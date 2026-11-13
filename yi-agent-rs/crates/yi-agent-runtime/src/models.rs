@@ -537,6 +537,108 @@ pub fn update_catalog_if<T>(
     update_catalog_inner(path, f)
 }
 
+/// 追加条目时对 `default_model` 的处理策略。
+///
+/// `Always`：这次写入的目的就是成为默认（首启引导、导入 `.env`）。
+/// `IfUnset`：只是多一条可选，已有默认绝不抢（TUI 向导）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultPolicy {
+    Always,
+    IfUnset,
+}
+
+/// 清单编辑失败。`NotFound` 表示请求的名字不在清单里（调用方据此给提示，
+/// 且此时**零落盘**）；`Io` 覆盖读不出/写不进/文件损坏。
+#[derive(Debug)]
+pub enum CatalogEditError {
+    NotFound(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for CatalogEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(name) => write!(f, "unknown model: {name}"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CatalogEditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFound(_) => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+/// 追加一条并返回**最终**显示名（重名时是 `X-2`/`X-3`）。
+///
+/// 去重、push 与默认的写入必须在同一把锁里：分开做时并发两次追加会挑到
+/// 同一个名字（与 `model_rpc::import_env` 同一理由）。
+pub fn append_model(
+    path: &Path,
+    entry: ModelEntry,
+    policy: DefaultPolicy,
+) -> Result<String, CatalogEditError> {
+    let base = entry.name.trim().to_string();
+    update_catalog(path, move |catalog| {
+        let mut name = base.clone();
+        let mut n = 2u32;
+        while catalog.models.iter().any(|m| m.name == name) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        let mut entry = entry;
+        entry.name = name.clone();
+        catalog.models.push(entry);
+        // `IfUnset` 只在「原本没有默认」时写入 —— 判据必须是写入前的状态，
+        // 所以这里先判后写，不能靠 `get_or_insert`。
+        if policy == DefaultPolicy::Always || catalog.default_model.is_none() {
+            catalog.default_model = Some(name.clone());
+        }
+        name
+    })
+    .map_err(CatalogEditError::Io)
+}
+
+/// 设（或清空）默认模型。`None` = 清空指针，解析时回落到 cfg。
+pub fn set_default_model(path: &Path, name: Option<&str>) -> Result<(), CatalogEditError> {
+    set_reference(path, name, |catalog, value| catalog.default_model = value)
+}
+
+/// 设（或清空）默认 subagent 模型。`None` = 跟随全局默认。
+pub fn set_subagent_model(path: &Path, name: Option<&str>) -> Result<(), CatalogEditError> {
+    set_reference(path, name, |catalog, value| catalog.subagent_model = value)
+}
+
+/// 两个 setter 的共同部分：存在性检查与写入在同一把锁里。
+///
+/// 存在性**必须**在锁内判：判完到落盘之间别的写者可能把它删掉，那就留下
+/// 一个悬空引用（解析时静默回退，用户看不见）。
+fn set_reference(
+    path: &Path,
+    name: Option<&str>,
+    apply: impl FnOnce(&mut ModelCatalog, Option<String>),
+) -> Result<(), CatalogEditError> {
+    let requested = name.map(str::to_string);
+    let outcome = update_catalog_if(path, |catalog| {
+        if let Some(name) = &requested
+            && !catalog.models.iter().any(|m| &m.name == name)
+        {
+            return None;
+        }
+        apply(catalog, requested.clone());
+        Some(())
+    })
+    .map_err(CatalogEditError::Io)?;
+    match outcome {
+        Some(()) => Ok(()),
+        None => Err(CatalogEditError::NotFound(requested.unwrap_or_default())),
+    }
+}
+
 fn update_catalog_inner<T>(
     path: &Path,
     f: impl FnOnce(&mut ModelCatalog) -> Option<T>,
@@ -1492,6 +1594,152 @@ mod tests {
         let b = watcher.current();
         assert_eq!(a.default_model.as_deref(), Some("PINNED"));
         assert!(std::sync::Arc::ptr_eq(&a, &b));
+    }
+
+    /// 追加到没有默认的清单：该条目成为默认（首次配置必须立刻可用）。
+    #[test]
+    fn append_model_if_unset_sets_the_default_when_there_is_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+
+        let name = append_model(&path, entry("A"), DefaultPolicy::IfUnset).unwrap();
+
+        assert_eq!(name, "A");
+        let catalog = load_catalog_from(&path);
+        assert_eq!(catalog.default_model.as_deref(), Some("A"));
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].api_key, "sk-secret-1234");
+    }
+
+    /// 已有默认时追加不得抢走它 —— 这是与 `import_settings_into_catalog`
+    /// （`Always`）的唯一行为差异。
+    #[test]
+    fn append_model_if_unset_does_not_steal_an_existing_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![entry("A")],
+                default_model: Some("A".into()),
+                subagent_model: None,
+            },
+        )
+        .unwrap();
+
+        let name = append_model(&path, entry("B"), DefaultPolicy::IfUnset).unwrap();
+
+        assert_eq!(name, "B");
+        let catalog = load_catalog_from(&path);
+        assert_eq!(catalog.default_model.as_deref(), Some("A"));
+        assert_eq!(catalog.models.len(), 2);
+    }
+
+    /// `Always` 无视已有默认：引导/导入的语义就是「这次导入成为默认」。
+    #[test]
+    fn append_model_always_policy_overwrites_the_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![entry("A")],
+                default_model: Some("A".into()),
+                subagent_model: Some("A".into()),
+            },
+        )
+        .unwrap();
+
+        let name = append_model(&path, entry("B"), DefaultPolicy::Always).unwrap();
+
+        let catalog = load_catalog_from(&path);
+        assert_eq!(name, "B");
+        assert_eq!(catalog.default_model.as_deref(), Some("B"));
+        // `subagent_model` 不归 append 管：它指向别的条目，动它就是擅自改配置。
+        assert_eq!(catalog.subagent_model.as_deref(), Some("A"));
+    }
+
+    /// 重名必须加后缀，且要用**这一次**刚挑到的名字，不能与并发写者撞车。
+    #[test]
+    fn append_model_dedupes_display_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+
+        let first = append_model(&path, entry("X"), DefaultPolicy::IfUnset).unwrap();
+        let second = append_model(&path, entry("X"), DefaultPolicy::IfUnset).unwrap();
+        let third = append_model(&path, entry("X"), DefaultPolicy::IfUnset).unwrap();
+
+        assert_eq!(first, "X");
+        assert_eq!(second, "X-2");
+        assert_eq!(third, "X-3");
+        assert_eq!(load_catalog_from(&path).models.len(), 3);
+    }
+
+    /// 未知名字必须报 NotFound 且**零落盘**：连 mtime 都不能动
+    /// （无谓 rename 会让所有 watcher 白重读一次）。
+    #[test]
+    fn set_default_model_rejects_an_unknown_name_without_writing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![entry("A")],
+                default_model: Some("A".into()),
+                subagent_model: None,
+            },
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let error = set_default_model(&path, Some("nope")).unwrap_err();
+
+        assert!(matches!(error, CatalogEditError::NotFound(ref name) if name == "nope"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    /// `None` 清空 subagent 覆盖 = 跟随全局默认（`subagent_entry` 的既有语义）。
+    #[test]
+    fn set_subagent_model_none_means_follow_global() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![entry("A"), entry("B")],
+                default_model: Some("A".into()),
+                subagent_model: None,
+            },
+        )
+        .unwrap();
+
+        set_subagent_model(&path, Some("B")).unwrap();
+        assert_eq!(
+            load_catalog_from(&path).subagent_model.as_deref(),
+            Some("B")
+        );
+
+        set_subagent_model(&path, None).unwrap();
+        assert_eq!(load_catalog_from(&path).subagent_model, None);
+    }
+
+    /// 坏文件绝不静默重建：重建会扔掉别的条目的密钥。
+    #[test]
+    fn append_model_refuses_to_overwrite_a_corrupt_catalog() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let broken = "{ this is not valid json";
+        std::fs::write(&path, broken).unwrap();
+
+        let error = append_model(&path, entry("A"), DefaultPolicy::IfUnset).unwrap_err();
+
+        assert!(matches!(error, CatalogEditError::Io(_)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     }
 }
 
