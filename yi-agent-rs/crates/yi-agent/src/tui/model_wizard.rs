@@ -25,6 +25,7 @@ use yi_agent_runtime::models::{ModelCatalog, ModelProvider, mask_key};
 use yi_agent_runtime::onboarding::{ConnectionOutcome, ModelSettings, validate_settings};
 
 use crate::tui::input::{InputAction, InputLine};
+use crate::tui::theme::TuiTheme;
 
 /// `/model` 的定位参数与保留字：这些名字的条目永远无法被选中，
 /// 所以向导必须在保存前拒绝，而不是静默存一个用户此后点不到的东西。
@@ -357,6 +358,159 @@ impl ModelWizard {
     }
 }
 
+/// 居中浮层。视觉语法与既有的 `render_runtime_notice_popup` 一致（`Clear` +
+/// 带边框 `Block`）：用户不必为同一个程序学两套画法。
+///
+/// 尺寸取「屏宽 - 4」封顶 78、屏高 - 4 封顶 20。上限是为了在超大终端里也别
+/// 变成一整屏；下限 40x10 保证中文提示不会被挤成竖排。
+pub fn render_model_wizard(
+    frame: &mut ratatui::Frame<'_>,
+    wizard: &ModelWizard,
+    catalog: &ModelCatalog,
+    area: ratatui::layout::Rect,
+    theme: TuiTheme,
+) {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span, Text};
+    use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+
+    let width = area.width.saturating_sub(4).clamp(40, 78);
+    let height = area.height.saturating_sub(4).clamp(10, 20);
+    // clamp 的下界可能大于终端本身（比如 20 列宽），再与终端尺寸取小，
+    // 否则浮层会画到屏幕外。
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    let box_area = ratatui::layout::Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 3,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, box_area);
+
+    // `TuiTheme` 只有颜色槽，没有现成的 `dim_style()`；样式在这里构造。
+    let dim = Style::new().fg(theme.fg_faint).add_modifier(Modifier::DIM);
+    let accent = Style::new().fg(theme.accent);
+    let warn = Style::new().fg(theme.warn);
+    let hint = |text: String| Line::from(Span::styled(text, dim));
+
+    let step = wizard.step();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    match step {
+        WizardStep::Provider => {
+            lines.push(Line::from("API 格式（↑/↓ 选择，Enter 下一步）:"));
+            for provider in [ModelProvider::Anthropic, ModelProvider::Openai] {
+                let selected = wizard.provider() == provider;
+                let mark = if selected { "●" } else { "○" };
+                let text = format!("  {mark} {}", provider.as_str());
+                lines.push(if selected {
+                    Line::from(Span::styled(text, accent))
+                } else {
+                    Line::from(text)
+                });
+            }
+            lines.push(hint("Esc 取消".to_string()));
+        }
+        WizardStep::ApiUrl => {
+            lines.push(Line::from("API 地址（留空 = 默认地址）:"));
+            lines.push(Line::from(format!("  > {}", wizard.api_url.buffer)));
+            lines.push(hint(format!(
+                "留空将使用 {}",
+                provider_default_url(wizard.provider())
+            )));
+            lines.push(hint("Enter 下一步 · Esc 上一步".to_string()));
+        }
+        WizardStep::Model => {
+            // 显示名 = 模型标识，所以这一步同时决定「条目叫什么」。
+            // 保留字与重名预警都必须在这里给：走到确认页再说就太晚了。
+            let typed = wizard.model.buffer.trim();
+            lines.push(Line::from(
+                "模型标识（provider 的 model 名，也是 `/model` 里的名字）:",
+            ));
+            lines.push(Line::from(format!("  > {typed}")));
+            if let Some(reason) = reserved_name_reason(typed) {
+                lines.push(Line::from(Span::styled(reason, warn)));
+            } else if let Some(final_name) = display_name_collision(catalog, typed) {
+                lines.push(Line::from(Span::styled(
+                    format!("将保存为 {final_name}（重名自动加后缀）"),
+                    warn,
+                )));
+            } else if typed.is_empty() {
+                lines.push(hint("例如 claude-sonnet-4-20250514 或 gpt-4o".to_string()));
+            }
+            lines.push(hint("Enter 下一步 · Esc 上一步".to_string()));
+        }
+        WizardStep::ApiKey => {
+            lines.push(Line::from("API 密钥:"));
+            let shown = if wizard.shows_plaintext_key() {
+                wizard.api_key.buffer.clone()
+            } else {
+                // 按字符数打码，不是按字节：中文或 emoji 的 key 不该让星号
+                // 数量对不上肉眼看到的长度。
+                "•".repeat(wizard.api_key.buffer.chars().count())
+            };
+            lines.push(Line::from(format!("  > {shown}")));
+            lines.push(hint(
+                "Ctrl+R 显示/隐藏 · Enter 下一步 · Esc 上一步".to_string(),
+            ));
+        }
+        WizardStep::Confirm => {
+            // `summary()` 永远给掩码——默认结果必须是安全的那一侧。明文只在
+            // 用户按了 Ctrl+R 之后由这里**显式**替换，替换点就只有这一处，
+            // 将来加别的渲染入口也不会顺手把明文漏出去。
+            let mut summary = wizard.summary(catalog);
+            if wizard.shows_plaintext_key() {
+                let plaintext = format!("API 密钥: {}", wizard.api_key.buffer);
+                if let Some(slot) = summary.iter_mut().find(|l| l.starts_with("API 密钥: ")) {
+                    *slot = plaintext;
+                }
+            }
+            lines.extend(summary.into_iter().map(Line::from));
+            match (&wizard.validation_error(catalog), wizard.probe_state()) {
+                // 配置本身不完整：说清哪里不完整，别提测试连接。
+                (Some(reason), _) => {
+                    lines.push(Line::from(Span::styled(
+                        format!("配置不完整: {reason}"),
+                        warn,
+                    )));
+                    lines.push(hint("Esc 返回修改".to_string()));
+                }
+                (None, ProbeState::Failed(reason)) => {
+                    lines.push(Line::from(Span::styled(
+                        format!("测试失败: {reason}"),
+                        warn,
+                    )));
+                    lines.push(hint("Enter 重试 · Esc 返回修改".to_string()));
+                }
+                (None, ProbeState::Running) => {
+                    lines.push(Line::from(Span::styled("正在测试连接…".to_string(), warn)));
+                    lines.push(hint("Esc 取消（不会保存任何东西）".to_string()));
+                }
+                (None, ProbeState::Idle) => {
+                    lines.push(Line::from("Enter 开始测试连接（测试通过才保存）"));
+                    lines.push(hint("Esc 返回上一步".to_string()));
+                }
+            }
+        }
+    }
+
+    // 内容可能长出框外（失败原因很长），裁到可视高度，避免 `Paragraph`
+    // 溢出压到边框上。不做滚动：一句原因够长了，裁剪比滚轮省心。
+    let body_height = usize::from(box_area.height.saturating_sub(2));
+    if lines.len() > body_height {
+        lines.truncate(body_height);
+    }
+
+    let title = format!("新增模型 · 第 {} 步 / 共 5 步", step.index());
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(title)),
+        box_area,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,5 +831,144 @@ mod tests {
         // 真的能走到确认页。
         wizard.handle_key(key(KeyCode::Enter), &catalog);
         assert_eq!(wizard.step(), WizardStep::ApiKey);
+    }
+
+    // ---- 渲染 ----
+
+    fn render_to_string(wizard: &ModelWizard, catalog: &ModelCatalog) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_model_wizard(f, wizard, catalog, area, TuiTheme::DARK);
+            })
+            .expect("draw the wizard");
+        let buffer = terminal.backend().buffer();
+        // CJK 字符在终端里占两个 cell：ratatui 把整串写进第一格、第二格留空。
+        // 逐格拼会把宽字符之间的空格也带上，`contains("第 1 步")` 就永远匹配
+        // 不到。所以跳过宽字符的续格，还原成人眼看到的那一行。
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            let mut x = 0u16;
+            while x < buffer.area.width {
+                let symbol = buffer[(x, y)].symbol();
+                out.push_str(symbol);
+                let width = unicode_width::UnicodeWidthStr::width(symbol).max(1);
+                x += u16::try_from(width).unwrap_or(1).max(1);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 走到确认页的公共前缀：Provider → ApiUrl(空) → Model → ApiKey → Confirm。
+    fn wizard_at_confirm(model: &str, api_key: &str) -> ModelWizard {
+        let catalog = catalog();
+        let mut wizard = ModelWizard::new(&catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_url
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // 空 → model
+        type_str(&mut wizard, model, &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_key
+        type_str(&mut wizard, api_key, &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → confirm
+        assert_eq!(wizard.step(), WizardStep::Confirm);
+        wizard
+    }
+
+    /// 密钥默认掩码：渲染出的字节里不得出现明文。
+    #[test]
+    fn api_key_is_masked_and_the_plaintext_never_renders() {
+        let catalog = catalog();
+        let wizard = wizard_at_confirm("claude-x", "sk-sentinel-ABCDEF");
+
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(
+            !rendered.contains("sentinel"),
+            "plaintext key leaked:\n{rendered}"
+        );
+        assert!(rendered.contains("••••CDEF"), "mask missing:\n{rendered}");
+    }
+
+    /// Ctrl+R 之后确认页应显示明文（用户显式要求核对）。
+    #[test]
+    fn plaintext_toggle_reveals_the_key_on_the_confirm_page() {
+        let catalog = catalog();
+        let mut wizard = wizard_at_confirm("claude-x", "sk-sentinel-ABCDEF");
+        wizard.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &catalog,
+        );
+
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(
+            rendered.contains("sentinel"),
+            "toggled key not shown:\n{rendered}"
+        );
+    }
+
+    /// 步骤指示与提示必须都在，且探测中显示「正在测试」。
+    #[test]
+    fn the_frame_shows_the_step_and_the_probe_state() {
+        let catalog = catalog();
+        let wizard = ModelWizard::new(&catalog);
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(rendered.contains("第 1 步"), "{rendered}");
+        assert!(rendered.contains("共 5 步"), "{rendered}");
+        assert!(rendered.contains("anthropic"), "{rendered}");
+        assert!(rendered.contains("openai"), "{rendered}");
+
+        // 探测只可能发生在配置合法的确认页；拿空配置强行置为 Running
+        // 测的是不存在的状态，渲染会（正确地）优先报「配置不完整」。
+        let mut wizard = wizard_at_confirm("claude-x", "sk-abc");
+        wizard.set_probe_running_for_test();
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(rendered.contains("正在测试"), "{rendered}");
+        assert!(rendered.contains("Esc 取消"), "{rendered}");
+    }
+
+    /// 探测失败：原因必须出现在框里，且可重试。
+    #[test]
+    fn a_failure_reason_is_drawn_in_the_frame() {
+        let catalog = catalog();
+        // 失败只可能发生在一次真的探测之后，而探测只可能从合法的确认页发起。
+        let mut wizard = wizard_at_confirm("claude-x", "sk-abc");
+        wizard.set_probe_running_for_test();
+        wizard.apply_probe_result(&ConnectionOutcome {
+            ok: false,
+            reason: Some("401 unauthorized".into()),
+        });
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(rendered.contains("401 unauthorized"), "{rendered}");
+        assert!(rendered.contains("Enter 重试"), "{rendered}");
+    }
+
+    /// 保留字必须在第 3 步就画出来，而不是等确认页。
+    #[test]
+    fn the_model_step_warns_about_a_reserved_name() {
+        let catalog = catalog();
+        let mut wizard = ModelWizard::new(&catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_url
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → model
+        type_str(&mut wizard, "default", &catalog);
+
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(rendered.contains("保留"), "{rendered}");
+    }
+
+    /// 重名时的最终名字要提前画出来，否则用户保存完才发现点不到。
+    #[test]
+    fn the_model_step_previews_the_suffixed_name() {
+        let catalog = catalog();
+        let mut wizard = ModelWizard::new(&catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_url
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → model
+        type_str(&mut wizard, "Dup", &catalog);
+
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(rendered.contains("Dup-2"), "{rendered}");
     }
 }
