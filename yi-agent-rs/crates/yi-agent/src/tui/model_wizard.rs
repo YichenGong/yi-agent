@@ -13,13 +13,6 @@
 //! 的结构加字段，代价大于收益；少了别名，条目名与 `/model <name>` 的参数
 //! 天然一致，用户不用记两套名字。
 
-// 本 crate 是纯 bin（没有 lib target），而接线是 Task 4（渲染）与 Task 5
-// （主循环）的事：在那之前这里的类型确实没有任何生产消费者，`-D warnings`
-// 会把整块报成 dead_code。逐项豁免要写十几个，且接线后还得逐个删回去，
-// 所以放在模块级，并在此写明**唯一**的消费方——一旦 Task 5 接线完成，
-// 这一行就该删掉，让编译器重新接管。
-#![allow(dead_code)] // consumed by Task 4 (render_model_wizard) and Task 5 (main loop)
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use yi_agent_runtime::models::{ModelCatalog, ModelProvider, mask_key};
 use yi_agent_runtime::onboarding::{ConnectionOutcome, ModelSettings, validate_settings};
@@ -245,6 +238,28 @@ impl ModelWizard {
                     .clone()
                     .unwrap_or_else(|| "未知原因".to_string()),
             );
+        }
+    }
+
+    /// 粘贴落进当前步的编辑器。确认页与选择页没有编辑器，直接忽略。
+    ///
+    /// 单独一个方法而不是 `field_mut_for_paste() -> &mut InputLine`：确认页
+    /// 需要「什么都不做」，返回一个假的编辑器（比如 `api_url`）会让粘贴
+    /// 悄悄写进用户看不到的字段。
+    pub fn insert_paste(&mut self, text: &str) {
+        // 探测进行中不接受编辑：那次探测用的是旧值，改字段只会让人以为
+        // 改了就生效。
+        if matches!(self.probe, ProbeState::Running) {
+            return;
+        }
+        let target = match self.step {
+            WizardStep::ApiUrl => Some(&mut self.api_url),
+            WizardStep::Model => Some(&mut self.model),
+            WizardStep::ApiKey => Some(&mut self.api_key),
+            WizardStep::Provider | WizardStep::Confirm => None,
+        };
+        if let Some(line) = target {
+            line.insert_str(text);
         }
     }
 

@@ -1084,6 +1084,11 @@ struct PopupStack {
     /// many turns into a long session, where a separator appended to the
     /// transcript appears off-screen and is never seen.
     runtime_notice_popup: Option<String>,
+    /// `/model add` 的向导。与 `runtime_popup` 平级：都是「吃掉所有按键的
+    /// 模态」，但向导只处理自己的状态机。
+    model_wizard: Option<crate::tui::model_wizard::ModelWizard>,
+    /// 进行中的连接测试。至多一个：向导同一时刻只有一次探测。
+    model_probe: Option<ModelProbe>,
 }
 
 impl PopupStack {
@@ -1094,6 +1099,105 @@ impl PopupStack {
             subagent_children: SubagentListState::default(),
             trace_streams: None,
             runtime_notice_popup: None,
+            model_wizard: None,
+            model_probe: None,
+        }
+    }
+}
+
+/// 一次进行中的连接测试。
+///
+/// 只持有 receiver：drop 掉它就没人收结果了，而 `test_connection` 自带 15 秒
+/// 上限，任务自己会结束，不会泄漏线程。
+struct ModelProbe {
+    rx: tokio::sync::oneshot::Receiver<yi_agent_runtime::onboarding::ConnectionOutcome>,
+}
+
+/// 处理向导返回的动作，返回需要下发的 driver 命令。
+///
+/// 只有「测试通过并落盘」这一条路径可能返回 `Some`。其余动作（关掉、取消
+/// 探测、发起探测）都只是向导内部状态，不碰盘、不碰 driver。
+fn handle_wizard_action(
+    action: crate::tui::model_wizard::WizardAction,
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+    models_path: &std::path::Path,
+    probe: &mut Option<ModelProbe>,
+    history: &mut HistoryState,
+    width: u16,
+) -> Option<crate::DriverControl> {
+    use crate::tui::model_wizard::WizardAction;
+    match action {
+        WizardAction::Pending | WizardAction::Close => None,
+        WizardAction::CancelProbe => {
+            // 丢弃 receiver：没人收结果，文件一个字节都不写。
+            *probe = None;
+            None
+        }
+        WizardAction::Probe(settings) => {
+            let handle = tokio::runtime::Handle::current();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let outcome = yi_agent_runtime::onboarding::test_connection(&settings).await;
+                let _ = tx.send(outcome);
+            });
+            *probe = Some(ModelProbe { rx });
+            None
+        }
+        WizardAction::Save(settings) => {
+            // `was_default` 必须在写盘**之前**读：写完清单里就有默认模型了，
+            // 之后再问「原本有没有」永远得到 true，首次配置的新用户会被
+            // 留在「加完却用不了」的状态里。
+            let was_default = catalog.default_model.is_some();
+            match yi_agent_runtime::models::append_model(
+                models_path,
+                yi_agent_runtime::models::ModelEntry {
+                    // 显示名 = 模型标识。`append_model` 自己处理重名后缀，
+                    // 它返回的名字才是盘上的真名。
+                    name: settings.model.clone(),
+                    provider: yi_agent_runtime::models::ModelProvider::parse(&settings.provider)
+                        .unwrap_or(yi_agent_runtime::models::ModelProvider::Openai),
+                    api_url: settings.api_url.clone(),
+                    model: settings.model.clone(),
+                    api_key: settings.api_key.clone(),
+                    api_style: None,
+                    reasoning_effort: None,
+                    reasoning_capabilities: None,
+                    context_length: None,
+                },
+                yi_agent_runtime::models::DefaultPolicy::IfUnset,
+            ) {
+                Ok(saved_name) => {
+                    if was_default {
+                        history.push(
+                            HistoryCell::Separator {
+                                label: Some(format!(
+                                    "已保存模型「{saved_name}」。本会话仍用当前模型；要切过去用 `/model {saved_name}`"
+                                )),
+                            },
+                            width,
+                        );
+                        None
+                    } else {
+                        history.push(
+                            HistoryCell::Separator {
+                                label: Some(format!("已保存模型「{saved_name}」并设为默认")),
+                            },
+                            width,
+                        );
+                        // 首次配置：本会话直接用它，否则用户会以为「加完却用不了」。
+                        Some(crate::DriverControl::SetModel(Some(saved_name)))
+                    }
+                }
+                Err(error) => {
+                    history.push(
+                        HistoryCell::Separator {
+                            label: Some(format!("保存失败: {error}")),
+                        },
+                        width,
+                    );
+                    None
+                }
+            }
         }
     }
 }
@@ -1249,6 +1353,9 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     let mut side_session = SideSession::new(theme);
     side_session.entry_id = entry_seed;
     let mut popup_stack = PopupStack::new();
+    // 清单路径只解析一次：向导写盘用的是它，而 `models_path()` 读环境变量，
+    // 每帧调一次既慢又可能在会话中途被改。
+    let models_path = yi_agent_runtime::models::models_path();
     // 三个终端行为开关的可变镜像。`config` 是启动快照，保存后它不会变，
     // 所以渲染与事件路径必须读这里。`live_controls` 的 `None` 表示宿主没有
     // 运行期设置源（旧行为）：镜像就冻结在启动值上。
@@ -1620,6 +1727,11 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 render_runtime_notice_popup(f, text, chunks[0]);
             }
 
+            // 向导画在 runtime popup 之上：它是最高优先级的模态。
+            if let Some(wizard) = &popup_stack.model_wizard {
+                crate::tui::model_wizard::render_model_wizard(f, wizard, catalog, chunks[0], theme);
+            }
+
             render_runtime_popup(
                 f,
                 &popup_stack.runtime_popup,
@@ -1652,6 +1764,36 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
             &workdir,
             layout.chunks[0].width,
         );
+
+        // 探测结果只在帧边界收：`test_connection` 自带 15 秒上限，绝不能
+        // 在渲染线程上 `block_on`（那会让界面冻结最多 15 秒）。
+        let probe_outcome = popup_stack
+            .model_probe
+            .as_mut()
+            .and_then(|probe| probe.rx.try_recv().ok());
+        if let Some(outcome) = probe_outcome {
+            popup_stack.model_probe = None;
+            if let Some(wizard) = popup_stack.model_wizard.as_mut() {
+                wizard.apply_probe_result(&outcome);
+                if outcome.ok {
+                    // 测试通过即保存：这是「验证后才落盘」的一次性流程，
+                    // 没有「测过了但先不存」这个中间态。
+                    let action = crate::tui::model_wizard::WizardAction::Save(wizard.settings());
+                    let command = handle_wizard_action(
+                        action,
+                        catalog,
+                        &models_path,
+                        &mut popup_stack.model_probe,
+                        history,
+                        layout.chunks[0].width,
+                    );
+                    if let Some(command) = command {
+                        let _ = channels.control.try_send(command);
+                    }
+                    popup_stack.model_wizard = None;
+                }
+            }
+        }
 
         // Poll for events with timeout (33ms → ~30hz refresh)
         match events.poll(Duration::from_millis(33))? {
@@ -1702,6 +1844,8 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         channels: &channels,
                         runtime_choice_tx: runtime_choice_tx.as_ref(),
                         layout: &layout,
+                        models_path: &models_path,
+                        catalog,
                     },
                 ) {
                     continue;
@@ -1828,6 +1972,11 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         // driver 以 `Notice` 告知(渲染在状态行)。
                         session_ui.effort_override = effort;
                     }
+                    KeyOutcome::OpenModelWizard => {
+                        popup_stack.model_wizard =
+                            Some(crate::tui::model_wizard::ModelWizard::new(catalog));
+                        popup_stack.model_probe = None;
+                    }
                     KeyOutcome::OpenAgentDetail(task_id) => {
                         if let Ok(socket) = crate::runtime_socket_for(&workdir) {
                             popup_stack.subagent_children = subagent_children_at(&socket);
@@ -1844,6 +1993,11 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 sync_popup(&mut popup_stack.popup, &input.buffer, PopupScope::Main);
             }
             Some(Event::Paste(text)) => {
+                // 向导开着时粘贴落进它当前那一步的编辑器，绝不进提示符。
+                if let Some(wizard) = popup_stack.model_wizard.as_mut() {
+                    wizard.insert_paste(&text);
+                    continue;
+                }
                 // 粘贴也必须按**可见会话**路由（spec §6.1）。旁支里把字节写进
                 // 父 input 是「粘贴一条 /back 结果父草稿变了」的直接原因；而走
                 // 父 `handle_paste` 还会被父的待审批守卫整条挡掉——旁支的粘贴
@@ -2924,6 +3078,8 @@ enum KeyOutcome {
     EffortChanged(Option<String>),
     /// Open the subagent tab directly on a task's read-only detail.
     OpenAgentDetail(String),
+    /// `/model add` 已打开向导（本地操作：不发消息，也不产生 driver 命令）。
+    OpenModelWizard,
 }
 
 /// Parses `/recover-root`'s argument.
@@ -2998,6 +3154,10 @@ struct InterceptContext<'a> {
     runtime_choice_tx:
         Option<&'a tokio::sync::mpsc::Sender<crate::tui::subagents::RuntimeStartupChoice>>,
     layout: &'a LayoutInfo,
+    /// `/model add` 向导写盘的清单路径。
+    models_path: &'a std::path::Path,
+    /// 向导用来判断名字撞车的清单快照。
+    catalog: &'a yi_agent_runtime::models::ModelCatalog,
 }
 
 /// 按键的前置拦截：Ctrl+P、运行时弹窗路由、启动提示。
@@ -3101,7 +3261,46 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
         channels,
         runtime_choice_tx,
         layout,
+        models_path,
+        catalog,
     } = ctx;
+    // 向导是**最高**优先级的模态：它开着的时候任何键都不许漏到输入行，
+    // 否则敲 "api" 会让 "api" 出现在提示符后面。放在 Ctrl+P 之前，是为了
+    // 连「打开一个弹窗」都被向导吞掉——两个模态同时活着只会让按键归属
+    // 变成猜谜。
+    if popup_stack.model_wizard.is_some() {
+        let key_action = popup_stack
+            .model_wizard
+            .as_mut()
+            .expect("just checked is_some")
+            .handle_key(key, catalog);
+        let close = matches!(key_action, crate::tui::model_wizard::WizardAction::Close);
+        let command = handle_wizard_action(
+            key_action,
+            catalog,
+            models_path,
+            &mut popup_stack.model_probe,
+            history,
+            layout.chunks[0].width,
+        );
+        if let Some(command) = command {
+            // try_send 而不是 blocking_send：向导在按键路径上，通道满（driver
+            // 卡住）时宁可丢掉这条命令让用户重试，也不能冻结界面。
+            if channels.control.try_send(command).is_err() {
+                history.push(
+                    HistoryCell::Separator {
+                        label: Some("模型切换未下发（driver 未就绪），请重试".to_string()),
+                    },
+                    layout.chunks[0].width,
+                );
+            }
+        }
+        if close {
+            popup_stack.model_wizard = None;
+            popup_stack.model_probe = None;
+        }
+        return true;
+    }
     // Ctrl+P opens the runtime popup (bash tasks tab) when no popup
     // is active. Tab then switches to the managed-processes tab.
     if key.code == KeyCode::Char('p')
@@ -4722,6 +4921,21 @@ fn handle_model_command(
             None
         }
         Some("default") => Some(crate::DriverControl::SetModel(None)),
+        // `add` 由 `execute_slash_command` 拦下（要开向导）；`set-default` /
+        // `set-subagent` 由各自的选择器处理。走到这里说明调用方没拦，报用法
+        // 比把它当成模型名去查更能说明问题。
+        Some(name @ ("add" | "set-default" | "set-subagent")) => {
+            history.push(
+                HistoryCell::Separator {
+                    label: Some(format!(
+                        "`/model {name}` 是子命令，不是模型名。用法: {}",
+                        SlashCommand::Model.argument_usage().unwrap_or("")
+                    )),
+                },
+                width,
+            );
+            None
+        }
         Some(name) => {
             if catalog.models.iter().any(|entry| entry.name == name) {
                 // 只下发显示名:driver 用自己的清单解析 provider/url/key,
@@ -4875,6 +5089,11 @@ fn execute_slash_command(
             // 清单是机器级全局文件（`~/.yi-agent/models.json`）；与 app-server 同口径，
             // 只在命令这一刻读。渲染与切换逻辑收在 `handle_model_command`/`render_model_list`，
             // 清单经参数注入，测试不碰进程级 HOME。
+            // `add` 要打开向导，而向导活在 `PopupStack` 里（本函数看不到），
+            // 所以只回一个意图信号，由 run_loop 打开。
+            if args.as_deref().map(str::trim) == Some("add") {
+                return KeyOutcome::OpenModelWizard;
+            }
             if let Some(command) =
                 handle_model_command(args.as_deref(), catalog, current_model_ref, history, width)
             {
@@ -15218,6 +15437,386 @@ mod tests {
                 r#"title:"""#.to_string(),
             ],
             "the empty title must be written strictly after the last cleanup step"
+        );
+    }
+    // ---- `/model add` 向导接线 ----
+
+    /// `/model add` 是纯本地操作：只开向导，不产出任何 driver 命令，
+    /// 更不能变成一次 `Submit`（那会把 "add" 当消息发给模型）。
+    #[test]
+    fn model_add_opens_the_wizard_and_never_submits() {
+        let catalog = model_catalog_for_tests();
+        let mut history = HistoryState::new();
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(1);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
+        let mut queued = crate::tui::queued::DeliveredInterjections::new();
+
+        let outcome = execute_slash_command(
+            SlashCommand::Model,
+            Some("add".into()),
+            &mut history,
+            80,
+            &CostTracker::default(),
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &std::env::temp_dir(),
+            &mut queued,
+            &yi_agent_mcp::McpManager::empty(),
+            &snapshot_for_tests(),
+            "test-model",
+            None,
+            &catalog,
+            None,
+            EffortSource::Unset,
+        );
+
+        assert_eq!(outcome, KeyOutcome::OpenModelWizard);
+        assert!(
+            control_rx.try_recv().is_err(),
+            "开向导不该下发任何 driver 命令"
+        );
+        assert!(
+            input_rx.try_recv().is_err(),
+            "开向导不该把 add 当消息发出去"
+        );
+    }
+
+    /// `set-default` / `set-subagent` 也不能被当成模型名。
+    #[test]
+    fn model_subcommands_are_not_mistaken_for_model_names() {
+        let catalog = model_catalog_for_tests();
+        let mut history = HistoryState::new();
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(4);
+        let mut queued = crate::tui::queued::DeliveredInterjections::new();
+
+        for sub in ["add", "set-default", "set-subagent"] {
+            let outcome = execute_slash_command(
+                SlashCommand::Model,
+                Some(sub.into()),
+                &mut history,
+                80,
+                &CostTracker::default(),
+                &input_tx,
+                &interrupt_tx,
+                &kill_tx,
+                &control_tx,
+                &std::env::temp_dir(),
+                &mut queued,
+                &yi_agent_mcp::McpManager::empty(),
+                &snapshot_for_tests(),
+                "test-model",
+                None,
+                &catalog,
+                None,
+                EffortSource::Unset,
+            );
+            // 三个子命令都不是清单里的名字：既不该被当成 SetModel(None)
+            // （那是 `default` 的语义），也不该当成模型名去查。
+            assert_ne!(
+                outcome,
+                KeyOutcome::ModelSelected(None),
+                "{sub} 不是 `default`，不该清空会话覆盖"
+            );
+            assert!(control_rx.try_recv().is_err(), "{sub} 不该下发 driver 命令");
+        }
+    }
+
+    /// 探测结果成功后才落盘：`handle_wizard_action(Save)` 写文件并回报
+    /// `SetModel`（当清单原本没有默认模型时）。
+    #[test]
+    fn saving_a_first_model_writes_the_catalog_and_selects_it() {
+        use crate::tui::model_wizard::{ModelWizard, WizardAction};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let models_path = dir.path().join("models.json");
+        // 空清单：没有默认模型，所以保存后本会话必须切过去。
+        let catalog = yi_agent_runtime::models::ModelCatalog::default();
+
+        let mut wizard = ModelWizard::new(&catalog);
+        // 填满五步，走到确认页并产生探测（只为拿到 settings）。
+        wizard.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &catalog,
+        );
+        wizard.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &catalog,
+        );
+        for ch in "claude-x".chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &catalog,
+            );
+        }
+        wizard.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &catalog,
+        );
+        for ch in "sk-secret-1234".chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &catalog,
+            );
+        }
+        wizard.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &catalog,
+        );
+
+        let mut history = HistoryState::new();
+        let mut probe = None;
+        let command = handle_wizard_action(
+            WizardAction::Save(wizard.settings()),
+            &catalog,
+            &models_path,
+            &mut probe,
+            &mut history,
+            80,
+        );
+
+        assert_eq!(
+            command,
+            Some(crate::DriverControl::SetModel(Some("claude-x".into()))),
+            "清单原本没有默认模型，本会话应直接用它"
+        );
+        let saved = yi_agent_runtime::models::load_catalog_from(&models_path);
+        assert_eq!(saved.models.len(), 1);
+        assert_eq!(saved.models[0].name, "claude-x");
+        assert_eq!(saved.default_model.as_deref(), Some("claude-x"));
+    }
+
+    /// 清单已有默认模型时，加一条新模型**不改**当前会话。
+    #[test]
+    fn saving_an_additional_model_leaves_the_current_session_alone() {
+        use crate::tui::model_wizard::{ModelWizard, WizardAction};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let models_path = dir.path().join("models.json");
+        // 先写一个已有默认模型的清单。
+        yi_agent_runtime::models::append_model(
+            &models_path,
+            yi_agent_runtime::models::ModelEntry {
+                name: "A".into(),
+                provider: yi_agent_runtime::models::ModelProvider::Anthropic,
+                api_url: "https://a.example".into(),
+                model: "model-a".into(),
+                api_key: "sk-secret-1234".into(),
+                api_style: None,
+                reasoning_effort: None,
+                reasoning_capabilities: None,
+                context_length: None,
+            },
+            yi_agent_runtime::models::DefaultPolicy::Always,
+        )
+        .unwrap();
+        let catalog = yi_agent_runtime::models::load_catalog_from(&models_path);
+        assert_eq!(catalog.default_model.as_deref(), Some("A"));
+
+        let mut wizard = ModelWizard::new(&catalog);
+        let enter = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        wizard.handle_key(enter, &catalog);
+        wizard.handle_key(enter, &catalog);
+        for ch in "B".chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &catalog,
+            );
+        }
+        wizard.handle_key(enter, &catalog);
+        for ch in "sk-secret-5678".chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &catalog,
+            );
+        }
+        wizard.handle_key(enter, &catalog);
+
+        let mut history = HistoryState::new();
+        let mut probe = None;
+        let command = handle_wizard_action(
+            WizardAction::Save(wizard.settings()),
+            &catalog,
+            &models_path,
+            &mut probe,
+            &mut history,
+            80,
+        );
+
+        assert_eq!(command, None, "已有默认模型时不该切换本会话");
+        let saved = yi_agent_runtime::models::load_catalog_from(&models_path);
+        assert_eq!(saved.models.len(), 2);
+        // 默认模型没被新条目抢走。
+        assert_eq!(saved.default_model.as_deref(), Some("A"));
+    }
+
+    /// 重名时落盘用的是带后缀的名字，`SetModel` 也必须用那个名字，
+    /// 否则本会话会指向一个盘上不存在的条目。
+    #[test]
+    fn a_colliding_name_is_saved_with_a_suffix_and_selected_by_that_name() {
+        use crate::tui::model_wizard::{ModelWizard, WizardAction};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let models_path = dir.path().join("models.json");
+        yi_agent_runtime::models::append_model(
+            &models_path,
+            yi_agent_runtime::models::ModelEntry {
+                name: "Dup".into(),
+                provider: yi_agent_runtime::models::ModelProvider::Anthropic,
+                api_url: "https://dup.example".into(),
+                model: "dup".into(),
+                api_key: "sk-secret-1234".into(),
+                api_style: None,
+                reasoning_effort: None,
+                reasoning_capabilities: None,
+                context_length: None,
+            },
+            yi_agent_runtime::models::DefaultPolicy::Always,
+        )
+        .unwrap();
+        // 清掉默认模型，让保存分支走「切换本会话」那条。
+        yi_agent_runtime::models::update_catalog(&models_path, |c| {
+            c.default_model = None;
+        })
+        .unwrap();
+        let catalog = yi_agent_runtime::models::load_catalog_from(&models_path);
+
+        let mut wizard = ModelWizard::new(&catalog);
+        let enter = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        wizard.handle_key(enter, &catalog);
+        wizard.handle_key(enter, &catalog);
+        for ch in "Dup".chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &catalog,
+            );
+        }
+        wizard.handle_key(enter, &catalog);
+        for ch in "sk-secret-9999".chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &catalog,
+            );
+        }
+        wizard.handle_key(enter, &catalog);
+
+        let mut history = HistoryState::new();
+        let mut probe = None;
+        let command = handle_wizard_action(
+            WizardAction::Save(wizard.settings()),
+            &catalog,
+            &models_path,
+            &mut probe,
+            &mut history,
+            80,
+        );
+
+        assert_eq!(
+            command,
+            Some(crate::DriverControl::SetModel(Some("Dup-2".into()))),
+            "必须用盘上的真名，而不是用户输入的 Dup"
+        );
+        let saved = yi_agent_runtime::models::load_catalog_from(&models_path);
+        assert_eq!(saved.models.len(), 2);
+        assert_eq!(saved.default_model.as_deref(), Some("Dup-2"));
+    }
+
+    /// 清单文件坏掉时保存必须报错退出，且**不能**把损坏文件覆盖成只有新条目。
+    #[test]
+    fn a_corrupt_catalog_makes_saving_fail_without_destroying_it() {
+        use crate::tui::model_wizard::{ModelWizard, WizardAction};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let models_path = dir.path().join("models.json");
+        std::fs::write(&models_path, "{not json").unwrap();
+        let catalog = yi_agent_runtime::models::ModelCatalog::default();
+
+        let mut wizard = ModelWizard::new(&catalog);
+        let enter = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        wizard.handle_key(enter, &catalog);
+        wizard.handle_key(enter, &catalog);
+        for ch in "claude-x".chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &catalog,
+            );
+        }
+        wizard.handle_key(enter, &catalog);
+        for ch in "sk-secret-1234".chars() {
+            wizard.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                &catalog,
+            );
+        }
+        wizard.handle_key(enter, &catalog);
+
+        let mut history = HistoryState::new();
+        let mut probe = None;
+        let command = handle_wizard_action(
+            WizardAction::Save(wizard.settings()),
+            &catalog,
+            &models_path,
+            &mut probe,
+            &mut history,
+            80,
+        );
+
+        assert_eq!(command, None);
+        assert_eq!(
+            std::fs::read_to_string(&models_path).unwrap(),
+            "{not json",
+            "损坏的文件绝不能因为保存而被覆盖"
         );
     }
 }
