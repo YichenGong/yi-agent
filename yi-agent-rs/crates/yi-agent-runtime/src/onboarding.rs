@@ -160,29 +160,25 @@ pub fn import_settings_into_catalog(
     // 空串会在读回时被 `parse_catalog` 丢弃（与 `migrate.rs` 同口径）。
     // 解析收敛在 `with_default_url`，保证探测与落盘同源。
     let api_url = settings.with_default_url().api_url;
-    let mut catalog = crate::models::load_catalog_from(models_path);
-    let base = settings.model.trim().to_string();
-    let mut name = base.clone();
-    let mut n = 2u32;
-    while catalog.models.iter().any(|m| m.name == name) {
-        name = format!("{base}-{n}");
-        n += 1;
-    }
-    catalog.models.push(crate::models::ModelEntry {
-        name: name.clone(),
-        provider,
-        api_url,
-        model: settings.model.trim().to_string(),
-        api_key: settings.api_key.clone(),
-        // 引导固化的是四个字段，通道两项不在此声明 → 保持默认。
-        api_style: None,
-        reasoning_effort: None,
-        reasoning_capabilities: None,
-        context_length: None,
-    });
-    catalog.default_model = Some(name.clone());
-    crate::models::save_catalog_to(models_path, &catalog).map_err(|e| e.to_string())?;
-    Ok(name)
+    // 去重与默认指针都收进 `append_model`：两处各写一份时，规则迟早分叉
+    // （一边 `-2` 后缀、另一边 `_2`）。`Always` 是本函数的既有语义。
+    crate::models::append_model(
+        models_path,
+        crate::models::ModelEntry {
+            name: settings.model.trim().to_string(),
+            provider,
+            api_url,
+            model: settings.model.trim().to_string(),
+            api_key: settings.api_key.clone(),
+            // 引导固化的是四个字段，通道两项不在此声明 → 保持默认。
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+        },
+        crate::models::DefaultPolicy::Always,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// 读结束标记。缺文件 / 不可读 / 损坏一律回 `false`（照常可能弹引导），
@@ -432,5 +428,75 @@ mod tests {
         let path = dir.path().join("preferences.json");
         std::fs::write(&path, "{ broken").unwrap();
         assert!(!load_dismissed(&path));
+    }
+
+    /// 委托改造的验收门禁：语义是「这次导入成为默认」，即使清单里已有默认。
+    /// 旧实现也如此，这条防止改造时误用 `IfUnset` 把行为改掉。
+    #[test]
+    fn import_settings_overwrites_an_existing_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        crate::models::save_catalog_to(
+            &path,
+            &ModelCatalog {
+                models: vec![ModelEntry {
+                    name: "old".into(),
+                    provider: ModelProvider::Openai,
+                    api_url: "https://api.openai.com/v1".into(),
+                    model: "old-model".into(),
+                    api_key: "sk-old".into(),
+                    api_style: None,
+                    reasoning_effort: None,
+                    reasoning_capabilities: None,
+                    context_length: None,
+                }],
+                default_model: Some("old".into()),
+                subagent_model: None,
+            },
+        )
+        .unwrap();
+
+        let name = import_settings_into_catalog(
+            &path,
+            &ModelSettings {
+                provider: "anthropic".into(),
+                model: "claude-x".into(),
+                api_url: String::new(),
+                api_key: "sk-new".into(),
+            },
+        )
+        .unwrap();
+
+        let catalog = crate::models::load_catalog_from(&path);
+        assert_eq!(name, "claude-x");
+        assert_eq!(catalog.default_model.as_deref(), Some("claude-x"));
+        // 空 api_url 仍按 provider 默认地址落盘（与 `with_default_url` 同源）。
+        assert_eq!(catalog.models[1].api_url, "https://api.anthropic.com");
+        assert_eq!(catalog.models.len(), 2);
+    }
+
+    /// 重名后缀与默认指针必须一次到位（旧实现的内联逻辑搬到原语后不得回归）。
+    #[test]
+    fn import_settings_dedupes_and_becomes_the_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let settings = ModelSettings {
+            provider: "openai".into(),
+            model: "dup".into(),
+            api_url: String::new(),
+            api_key: "sk-1".into(),
+        };
+
+        let first = import_settings_into_catalog(&path, &settings).unwrap();
+        let second = import_settings_into_catalog(&path, &settings).unwrap();
+
+        assert_eq!(first, "dup");
+        assert_eq!(second, "dup-2");
+        assert_eq!(
+            crate::models::load_catalog_from(&path)
+                .default_model
+                .as_deref(),
+            Some("dup-2")
+        );
     }
 }

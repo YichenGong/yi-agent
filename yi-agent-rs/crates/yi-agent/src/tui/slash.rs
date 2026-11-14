@@ -138,7 +138,7 @@ impl SlashCommand {
             // `default` 是保留字（清空会话覆盖、回落清单 default_model），因此
             // 清单里同名的条目永远无法通过 `/model` 选中（见
             // `handle_model_command` 与未知名提示文案）。
-            SlashCommand::Model => Some("[<name>|default]"),
+            SlashCommand::Model => Some("[<name>|default|add|set-default|set-subagent]"),
             // `default` 同 `/model` 是保留字（清空本会话覆盖、回落条目默认）。
             SlashCommand::Effort => Some("[none|minimal|low|medium|high|xhigh|max|default]"),
             SlashCommand::Runtime => Some("[ask|always|never]"),
@@ -1310,7 +1310,12 @@ mod tests {
             (SlashCommand::Message, "<task-id> <text>"),
             (SlashCommand::Cancel, "<task-id> [--recursive]"),
             // `default` 是保留字:清单里同名的条目无法被选中,用法文案据此列出。
-            (SlashCommand::Model, "[<name>|default]"),
+            // 三个子命令与保留字同列,因为它们在 `/model` 之后的位置上同样是
+            // 关键字而不是条目标识。
+            (
+                SlashCommand::Model,
+                "[<name>|default|add|set-default|set-subagent]",
+            ),
         ] {
             assert_eq!(command.argument_usage(), Some(usage));
             assert!(command.needs_arg());
