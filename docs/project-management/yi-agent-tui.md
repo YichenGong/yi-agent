@@ -1,5 +1,9 @@
 # yi-agent-tui
 
+## 模型管理代码复核
+
+- [x] 模型管理的模态与并发边界修复 — `tui/app.rs` 拦截选择器粘贴、空选择器零落盘、重读前固定会话选择，并显式处理首次新增后的切换下发失败；`models.rs::append_model_with_outcome` 返回锁内默认设置结果，避免旧快照误切当前会话；`tui/model_wizard.rs` 统一 Enter/Tab 保留字检查与最终名提示。验收：`cargo test -p yi-agent --bin yi-agent review_`（新增 9 条回归，8 条修复前已观察到失败，1 条保护 CLI 注入优先级）；`cargo test -p yi-agent --bin yi-agent 'tui::'`（794 passed）；`cargo test -p yi-agent-runtime --lib`（460 passed）；`cargo clippy -p yi-agent --all-targets --all-features -- -D warnings`。完整问题与证据见 [代码复核](../superpowers/reviews/2026-11-13-tui-model-management-code-review.md)。
+
 ## 一次性旁问退出（自动检查通过，真实终端验收未执行）
 
 - [ ] `/back` 与 `/side-close` 退出即销毁 — [plan](../superpowers/plans/2026-11-09-side-snapshot-lifecycle-impl.md) · [复核](../superpowers/reviews/2026-11-09-side-snapshot-lifecycle-spec-review.md) · [spec](../superpowers/specs/2026-11-09-side-snapshot-lifecycle-design.md) §4、§8、§9。自动部分已完成：`crates/yi-agent/src/side_driver.rs` 的 `SideDriverCommand::Leave { entry_id }` 校验当前 entry 后取消构造/runner 并在 10 秒窗口内排空销毁，`entry_matches` 让旧 entry 的迟到提交不落到新代；`tui/app.rs::leave_side_session` 清空 history/input/usage/pending 并投递 `Leave`。判据：`cargo test -p yi-agent --all-features --bins side_driver::tests::` 12 passed（含 `a_late_frame_from_an_older_entry_does_not_rebuild_a_view`、`leave_during_creation_cancels_and_creates_nothing`）；`cargo nextest run --all-features --profile ci -p yi-agent -E 'test(side_repair_pasted_back_needs_enter_and_sends_leave)'` 通过，`tui::app::notification_tests::side_repair_pasted_back_needs_enter_and_sends_leave` 断言 `/back` 必须发 `Leave` 且不触发父 interrupt/审批。变异证明见 [验收记录](../superpowers/reviews/2026-11-09-side-snapshot-lifecycle-acceptance.md) §3（`/back` 只导航 → 该用例变红；去掉旧 entry 检查 → 迟到帧用例变红）。工作树内 `just ci` exit 0（6325 passed + 50 passed）覆盖该 12 例。仍阻塞：真实终端路径未验收，本项保持未完成。

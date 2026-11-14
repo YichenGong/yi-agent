@@ -1092,6 +1092,15 @@ impl ModelState {
         self.catalog = yi_agent_runtime::models::load_catalog_from(&self.path);
     }
 
+    /// 清单默认值可以变，但运行中的 agent 不会因此重建。
+    /// 在丢弃旧快照之前固定会话选择，避免列表与 effort 偷偷跟随新默认。
+    fn reload_for_session(&mut self, current_ref: &mut Option<String>, model_injected: bool) {
+        if !model_injected && current_ref.is_none() {
+            *current_ref = self.catalog.default_model.clone();
+        }
+        self.reload();
+    }
+
     fn catalog(&self) -> &yi_agent_runtime::models::ModelCatalog {
         &self.catalog
     }
@@ -1201,6 +1210,31 @@ impl PopupStack {
     }
 }
 
+fn dispatch_saved_model(
+    command: crate::DriverControl,
+    channel: &tokio::sync::mpsc::Sender<crate::DriverControl>,
+    session: &mut SessionUi,
+    history: &mut HistoryState,
+    width: u16,
+) {
+    let selected = match &command {
+        crate::DriverControl::SetModel(name) => name.clone(),
+        _ => None,
+    };
+    match channel.try_send(command) {
+        Ok(()) => session.current_model_ref = selected,
+        Err(_) => history.push(
+            HistoryCell::Separator {
+                label: Some(format!(
+                    "模型已保存，但模型切换未下发（driver 未就绪）；请用 /model {} 重试",
+                    selected.as_deref().unwrap_or("default"),
+                )),
+            },
+            width,
+        ),
+    }
+}
+
 /// 一次进行中的连接测试。
 ///
 /// 只持有 receiver：drop 掉它就没人收结果了，而 `test_connection` 自带 15 秒
@@ -1215,7 +1249,7 @@ struct ModelProbe {
 /// 探测、发起探测）都只是向导内部状态，不碰盘、不碰 driver。
 fn handle_wizard_action(
     action: crate::tui::model_wizard::WizardAction,
-    catalog: &yi_agent_runtime::models::ModelCatalog,
+    _catalog: &yi_agent_runtime::models::ModelCatalog,
     models_path: &std::path::Path,
     probe: &mut Option<ModelProbe>,
     history: &mut HistoryState,
@@ -1240,11 +1274,8 @@ fn handle_wizard_action(
             None
         }
         WizardAction::Save(settings) => {
-            // `was_default` 必须在写盘**之前**读：写完清单里就有默认模型了，
-            // 之后再问「原本有没有」永远得到 true，首次配置的新用户会被
-            // 留在「加完却用不了」的状态里。
-            let was_default = catalog.default_model.is_some();
-            match yi_agent_runtime::models::append_model(
+            // 是否首次设默认必须与追加一起在锁内判断，不能用旧清单快照推断。
+            match yi_agent_runtime::models::append_model_with_outcome(
                 models_path,
                 yi_agent_runtime::models::ModelEntry {
                     // 显示名 = 模型标识。`append_model` 自己处理重名后缀，
@@ -1262,8 +1293,9 @@ fn handle_wizard_action(
                 },
                 yi_agent_runtime::models::DefaultPolicy::IfUnset,
             ) {
-                Ok(saved_name) => {
-                    if was_default {
+                Ok(outcome) => {
+                    let saved_name = outcome.name;
+                    if !outcome.became_default {
                         history.push(
                             HistoryCell::Separator {
                                 label: Some(format!(
@@ -1895,7 +1927,13 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         layout.chunks[0].width,
                     );
                     if let Some(command) = command {
-                        let _ = channels.control.try_send(command);
+                        dispatch_saved_model(
+                            command,
+                            &channels.control,
+                            &mut session_ui,
+                            history,
+                            layout.chunks[0].width,
+                        );
                     }
                     saved = true;
                 }
@@ -2031,8 +2069,14 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 // `/model` 的列表要反映盘上现状：桌面端或另一个 shell 可能
                 // 刚加了一条。只在真的敲了 `/model` 时重读，别的按键不付这个
                 // 代价（重读要 stat + parse 一个文件）。
-                if !side_session.in_side() && input.buffer.trim_start().starts_with("/model") {
-                    model_state.reload();
+                if !side_session.in_side()
+                    && key.code == KeyCode::Enter
+                    && input.buffer.split_whitespace().next() == Some("/model")
+                {
+                    model_state.reload_for_session(
+                        &mut session_ui.current_model_ref,
+                        config.model_injected,
+                    );
                 }
                 let max_offset = history.max_scroll_offset(history_text_width, history_area.height);
                 // 每次按键现算:覆盖刚被 `/effort` 改过,清单也可能被 `/model`
@@ -2117,6 +2161,10 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 // 向导开着时粘贴落进它当前那一步的编辑器，绝不进提示符。
                 if let Some(wizard) = popup_stack.model_wizard.as_mut() {
                     wizard.insert_paste(&text);
+                    continue;
+                }
+                if popup_stack.model_picker.is_some() {
+                    // 选择器没有编辑器；粘贴不能在取消后变成待发送的聊天草稿。
                     continue;
                 }
                 // 粘贴也必须按**可见会话**路由（spec §6.1）。旁支里把字节写进
@@ -3435,7 +3483,16 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                 KeyCode::Down | KeyCode::Char('j') => picker.move_down(),
                 KeyCode::Esc => close = true,
                 KeyCode::Enter => {
-                    let selected = picker.selected_name().flatten();
+                    let Some(selected) = picker.selected_name() else {
+                        history.push(
+                            HistoryCell::Separator {
+                                label: Some("没有可选模型，请先用 /model add 新增模型".into()),
+                            },
+                            layout.chunks[0].width,
+                        );
+                        popup_stack.model_picker = None;
+                        return true;
+                    };
                     let kind = picker.kind;
                     let result = match kind {
                         ModelPickerKind::Default => yi_agent_runtime::models::set_default_model(
@@ -15719,6 +15776,201 @@ mod tests {
             "the empty title must be written strictly after the last cleanup step"
         );
     }
+    // ---- 审查回归：模态、并发与当前会话 ----
+
+    #[test]
+    fn review_saved_model_dispatch_records_the_session_selection() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut session = SessionUi::new("fallback");
+        let mut history = HistoryState::new();
+        dispatch_saved_model(
+            crate::DriverControl::SetModel(Some("new-model".into())),
+            &tx,
+            &mut session,
+            &mut history,
+            80,
+        );
+        assert_eq!(session.current_model_ref.as_deref(), Some("new-model"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            crate::DriverControl::SetModel(Some("new-model".into()))
+        );
+    }
+
+    #[test]
+    fn review_full_control_channel_reports_unsent_model_switch() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(crate::DriverControl::SetModel(Some("queued".into())))
+            .unwrap();
+        let mut session = SessionUi::new("fallback");
+        let mut history = HistoryState::new();
+        dispatch_saved_model(
+            crate::DriverControl::SetModel(Some("new-model".into())),
+            &tx,
+            &mut session,
+            &mut history,
+            80,
+        );
+        assert!(
+            separator_labels(&history)
+                .iter()
+                .any(|s| s.contains("未下发"))
+        );
+        assert_eq!(session.current_model_ref, None);
+    }
+
+    #[test]
+    fn review_reloading_new_default_preserves_current_session_marker() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut state = ModelState::new(model_catalog_for_tests(), path.clone());
+        let mut current_ref = None;
+        let mut next = model_catalog_for_tests();
+        next.default_model = Some("B".into());
+        yi_agent_runtime::models::save_catalog_to(&path, &next).unwrap();
+        state.reload_for_session(&mut current_ref, false);
+        let text = render_model_list(state.catalog(), current_ref.as_deref());
+        let a = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("A "))
+            .unwrap();
+        let b = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("B "))
+            .unwrap();
+        assert!(a.contains("← 当前"), "{text}");
+        assert!(b.contains("默认") && !b.contains("← 当前"), "{text}");
+    }
+
+    #[test]
+    fn review_reload_does_not_override_an_injected_model() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut state = ModelState::new(model_catalog_for_tests(), dir.path().join("models.json"));
+        let mut current_ref = None;
+        state.reload_for_session(&mut current_ref, true);
+        assert_eq!(current_ref, None, "CLI 注入模型不能被清单默认变成显式覆盖");
+    }
+
+    #[test]
+    fn review_empty_default_picker_does_not_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut state = ModelState::new(Default::default(), path.clone());
+        let mut stack = PopupStack::new();
+        stack.model_picker = Some(ModelPicker::new(ModelPickerKind::Default, state.catalog()));
+        let manager = yi_agent_tools::ProcessManager::new(dir.path().to_path_buf());
+        let notifier = crate::tui::notify::Notifier::new(
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Unfocused,
+            &crate::tui::notify::TerminalEnv::from_process(),
+        );
+        let mut bookkeeping = LoopBookkeeping::new(None, &manager, notifier);
+        let mut history = HistoryState::new();
+        let (input, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control, _control_rx) = tokio::sync::mpsc::channel(1);
+        let (decision, _decision_rx) = tokio::sync::mpsc::channel(1);
+        let channels = TuiChannels::from_senders(&input, &interrupt, &kill, &control, &decision);
+        let layout = LayoutInfo {
+            chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
+        };
+        assert!(handle_key_intercepts(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut InterceptContext {
+                popup_stack: &mut stack,
+                loop_bk: &mut bookkeeping,
+                history: &mut history,
+                workdir: dir.path(),
+                process_manager: &manager,
+                channels: &channels,
+                runtime_choice_tx: None,
+                layout: &layout,
+                model_state: &mut state,
+            },
+        ));
+        assert!(!path.exists(), "无可选项不应创建或清空配置文件");
+        assert!(
+            separator_labels(&history)
+                .iter()
+                .any(|s| s.contains("/model add"))
+        );
+    }
+
+    #[test]
+    fn review_picker_paste_never_reaches_chat() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel(16);
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel(16);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel(8);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel(8);
+        let (decision_tx, _decision_rx) = tokio::sync::mpsc::channel(16);
+        let mut events = vec![
+            Event::Paste("/model set-subagent".into()),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Event::Paste("sk-sentinel-ABCDEF".into()),
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+        ];
+        events.reverse();
+        let source = ScriptedEvents {
+            events: Rc::new(RefCell::new(events)),
+        };
+        run_tui_with_backend_and_events(
+            &mut terminal,
+            &mut agent_rx,
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+            &Arc::new(AtomicBool::new(false)),
+            &source,
+            &snapshot_for_tests(),
+            &catalog_for_tests(),
+        )
+        .unwrap();
+        assert!(
+            input_rx.try_recv().is_err(),
+            "选择器中的粘贴不能变成聊天消息"
+        );
+    }
+
+    #[test]
+    fn review_saving_with_stale_empty_snapshot_does_not_switch_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        yi_agent_runtime::models::save_catalog_to(&path, &model_catalog_for_tests()).unwrap();
+        let mut history = HistoryState::new();
+        let command = handle_wizard_action(
+            crate::tui::model_wizard::WizardAction::Save(
+                yi_agent_runtime::onboarding::ModelSettings {
+                    provider: "openai".into(),
+                    model: "new-model".into(),
+                    api_url: "https://example.test/v1".into(),
+                    api_key: "sk-sentinel-ABCDEF".into(),
+                },
+            ),
+            &Default::default(),
+            &path,
+            &mut None,
+            &mut history,
+            80,
+        );
+        assert_eq!(
+            command, None,
+            "锁内已有默认模型，不得因旧快照而切换当前会话"
+        );
+        assert_eq!(
+            yi_agent_runtime::models::load_catalog_from(&path)
+                .default_model
+                .as_deref(),
+            Some("A")
+        );
+    }
+
     // ---- `/model add` 向导接线 ----
 
     /// `/model add` 是纯本地操作：只开向导，不产出任何 driver 命令，

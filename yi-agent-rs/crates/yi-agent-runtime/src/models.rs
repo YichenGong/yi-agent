@@ -582,6 +582,22 @@ pub fn append_model(
     entry: ModelEntry,
     policy: DefaultPolicy,
 ) -> Result<String, CatalogEditError> {
+    append_model_with_outcome(path, entry, policy).map(|outcome| outcome.name)
+}
+
+/// 锁内确定的追加结果，供 TUI 判断是否需要切换首次配置的会话。
+pub struct AppendModelOutcome {
+    pub name: String,
+    pub became_default: bool,
+}
+
+/// 与 `append_model` 相同，但同时返回本次是否设置了默认指针。
+/// 调用方不能通过写入前的旧快照推断这一点：其他进程可能已经设好默认。
+pub fn append_model_with_outcome(
+    path: &Path,
+    entry: ModelEntry,
+    policy: DefaultPolicy,
+) -> Result<AppendModelOutcome, CatalogEditError> {
     let base = entry.name.trim().to_string();
     update_catalog(path, move |catalog| {
         let mut name = base.clone();
@@ -595,10 +611,14 @@ pub fn append_model(
         catalog.models.push(entry);
         // `IfUnset` 只在「原本没有默认」时写入 —— 判据必须是写入前的状态，
         // 所以这里先判后写，不能靠 `get_or_insert`。
-        if policy == DefaultPolicy::Always || catalog.default_model.is_none() {
+        let became_default = policy == DefaultPolicy::Always || catalog.default_model.is_none();
+        if became_default {
             catalog.default_model = Some(name.clone());
         }
-        name
+        AppendModelOutcome {
+            name,
+            became_default,
+        }
     })
     .map_err(CatalogEditError::Io)
 }

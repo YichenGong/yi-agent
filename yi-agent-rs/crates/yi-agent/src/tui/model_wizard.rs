@@ -326,7 +326,7 @@ impl ModelWizard {
                     _ => InputAction::NotHandled,
                 };
                 match (action, key.code) {
-                    (InputAction::Submit, _) | (_, KeyCode::Enter) => {
+                    (InputAction::Submit, _) | (_, KeyCode::Enter | KeyCode::Tab) => {
                         // 显示名 = 模型标识，所以保留字在这一步就要拦住：等
                         // 走到确认页再说「这个名字存了也选不中」太晚了。
                         if self.step == WizardStep::Model
@@ -339,10 +339,6 @@ impl ModelWizard {
                     }
                     (_, KeyCode::Esc) => {
                         self.step = self.step.previous().unwrap_or(WizardStep::Provider);
-                        WizardAction::Pending
-                    }
-                    (_, KeyCode::Tab) => {
-                        self.advance();
                         WizardAction::Pending
                     }
                     _ => WizardAction::Pending,
@@ -444,7 +440,7 @@ pub fn render_model_wizard(
                 "模型标识（provider 的 model 名，也是 `/model` 里的名字）:",
             ));
             lines.push(Line::from(format!("  > {typed}")));
-            if let Some(reason) = reserved_name_reason(typed) {
+            if let Some(reason) = reserved_name_reason(&wizard.effective_name(catalog)) {
                 lines.push(Line::from(Span::styled(reason, warn)));
             } else if let Some(final_name) = display_name_collision(catalog, typed) {
                 lines.push(Line::from(Span::styled(
@@ -559,6 +555,30 @@ mod tests {
         for ch in text.chars() {
             wizard.handle_key(key(KeyCode::Char(ch)), catalog);
         }
+    }
+
+    #[test]
+    fn review_tab_cannot_bypass_reserved_model_validation() {
+        let catalog = catalog();
+        let mut wizard = ModelWizard::new(&catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog);
+        type_str(&mut wizard, "default", &catalog);
+        wizard.handle_key(key(KeyCode::Tab), &catalog);
+        assert_eq!(wizard.step(), WizardStep::Model);
+    }
+
+    #[test]
+    fn review_reserved_collision_renders_the_legal_final_name() {
+        let mut catalog = catalog();
+        catalog.models[0].name = "default".into();
+        let mut wizard = ModelWizard::new(&catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog);
+        type_str(&mut wizard, "default", &catalog);
+        let rendered = render_to_string(&wizard, &catalog);
+        assert!(rendered.contains("default-2"), "{rendered}");
+        assert!(!rendered.contains("永远选不中"), "{rendered}");
     }
 
     /// 预选：清单默认条目的 provider。
