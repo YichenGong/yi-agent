@@ -1071,6 +1071,36 @@ fn side_items_to_cells(
 
 /// 当前浮在最上层的东西：命令补全弹窗、运行时选择弹窗、子 agent 列表、
 /// trace 流、运行时提示。同一时刻通常只有一个非空，但它们各自独立开关。
+/// 本进程看到的模型清单。**可变**：本地写入后必须重读，否则
+/// 「`/model add` 成功了但列表里没有」是必然结果。
+struct ModelState {
+    catalog: yi_agent_runtime::models::ModelCatalog,
+    path: std::path::PathBuf,
+}
+
+impl ModelState {
+    /// 用启动时的清单播种。`path` 只用于重读，不在这里读盘：仓库里
+    /// `run_loop` 的调用点大多传的是内存清单（测试不该碰 HOME），入口处
+    /// 再读一次会把这些测试的清单冲掉。
+    fn new(catalog: yi_agent_runtime::models::ModelCatalog, path: std::path::PathBuf) -> Self {
+        Self { catalog, path }
+    }
+
+    /// 重读盘。坏文件按空清单处理（与 `load_catalog_from` 同语义），
+    /// 不让一次手改失误把界面卡死。
+    fn reload(&mut self) {
+        self.catalog = yi_agent_runtime::models::load_catalog_from(&self.path);
+    }
+
+    fn catalog(&self) -> &yi_agent_runtime::models::ModelCatalog {
+        &self.catalog
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
 struct PopupStack {
     popup: Option<CommandPopup>,
     runtime_popup: RuntimePopup,
@@ -1353,9 +1383,9 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     let mut side_session = SideSession::new(theme);
     side_session.entry_id = entry_seed;
     let mut popup_stack = PopupStack::new();
-    // 清单路径只解析一次：向导写盘用的是它，而 `models_path()` 读环境变量，
-    // 每帧调一次既慢又可能在会话中途被改。
-    let models_path = yi_agent_runtime::models::models_path();
+    // 清单状态：以启动快照播种，路径只解析一次（`models_path()` 读环境变量，
+    // 每帧调一次既慢又可能在会话中途被改）。写入后 `reload()`。
+    let mut model_state = ModelState::new(catalog.clone(), yi_agent_runtime::models::models_path());
     // 三个终端行为开关的可变镜像。`config` 是启动快照，保存后它不会变，
     // 所以渲染与事件路径必须读这里。`live_controls` 的 `None` 表示宿主没有
     // 运行期设置源（旧行为）：镜像就冻结在启动值上。
@@ -1729,7 +1759,13 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
 
             // 向导画在 runtime popup 之上：它是最高优先级的模态。
             if let Some(wizard) = &popup_stack.model_wizard {
-                crate::tui::model_wizard::render_model_wizard(f, wizard, catalog, chunks[0], theme);
+                crate::tui::model_wizard::render_model_wizard(
+                    f,
+                    wizard,
+                    model_state.catalog(),
+                    chunks[0],
+                    theme,
+                );
             }
 
             render_runtime_popup(
@@ -1773,6 +1809,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
             .and_then(|probe| probe.rx.try_recv().ok());
         if let Some(outcome) = probe_outcome {
             popup_stack.model_probe = None;
+            let mut saved = false;
             if let Some(wizard) = popup_stack.model_wizard.as_mut() {
                 wizard.apply_probe_result(&outcome);
                 if outcome.ok {
@@ -1781,8 +1818,8 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                     let action = crate::tui::model_wizard::WizardAction::Save(wizard.settings());
                     let command = handle_wizard_action(
                         action,
-                        catalog,
-                        &models_path,
+                        model_state.catalog(),
+                        model_state.path(),
                         &mut popup_stack.model_probe,
                         history,
                         layout.chunks[0].width,
@@ -1790,8 +1827,13 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                     if let Some(command) = command {
                         let _ = channels.control.try_send(command);
                     }
-                    popup_stack.model_wizard = None;
+                    saved = true;
                 }
+            }
+            if saved {
+                // 写入后立刻重读：下一帧的 `/model` 列表必须能看到它。
+                model_state.reload();
+                popup_stack.model_wizard = None;
             }
         }
 
@@ -1844,8 +1886,8 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         channels: &channels,
                         runtime_choice_tx: runtime_choice_tx.as_ref(),
                         layout: &layout,
-                        models_path: &models_path,
-                        catalog,
+                        models_path: model_state.path(),
+                        catalog: model_state.catalog(),
                     },
                 ) {
                     continue;
@@ -1917,12 +1959,18 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                     loop_bk.approval_mode = crate::tui::side::ApprovalInputMode::Decision;
                     loop_bk.saved_approval_draft = None;
                 }
+                // `/model` 的列表要反映盘上现状：桌面端或另一个 shell 可能
+                // 刚加了一条。只在真的敲了 `/model` 时重读，别的按键不付这个
+                // 代价（重读要 stat + parse 一个文件）。
+                if !side_session.in_side() && input.buffer.trim_start().starts_with("/model") {
+                    model_state.reload();
+                }
                 let max_offset = history.max_scroll_offset(history_text_width, history_area.height);
                 // 每次按键现算:覆盖刚被 `/effort` 改过,清单也可能被 `/model`
                 // 选中新条目——两者都不该缓存住。
                 let (current_effort, effort_source) = resolve_effort_state(
                     session_ui.effort_override.as_deref(),
-                    catalog,
+                    model_state.catalog(),
                     session_ui.current_model_ref.as_deref(),
                     config.model_injected,
                 );
@@ -1950,7 +1998,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         model: ModelContext {
                             model: &session_ui.current_model,
                             current_model_ref: session_ui.current_model_ref.as_deref(),
-                            catalog,
+                            catalog: model_state.catalog(),
                             current_effort: current_effort.as_deref(),
                             effort_source,
                         },
@@ -4734,28 +4782,50 @@ fn render_model_list(
     current_ref: Option<&str>,
 ) -> String {
     if catalog.models.is_empty() {
-        return "未配置模型清单（~/.yi-agent/models.json）。".to_string();
+        return "未配置模型清单（~/.yi-agent/models.json）。\n用 /model add 新增第一个模型。"
+            .to_string();
     }
     let mut text = String::from("模型清单:\n");
     for entry in &catalog.models {
-        // 无会话覆盖（启动、或刚 `/model default`）时,标记回落到清单的
-        // `default_model`;否则只标记用户选中的那一条显示名。
-        let selected = match current_ref {
+        // 三个标记是**正交**维度：默认与子 agent 是持久配置，`← 当前` 是本会话
+        // 选择。三者可以落在三条不同条目上，所以不能用 if/else 串成一条链。
+        let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
+        let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
+        // 无会话覆盖（启动、或刚 `/model default`）时回落到清单默认。
+        let is_current = match current_ref {
             Some(name) => entry.name == name,
-            None => catalog.default_model.as_deref() == Some(entry.name.as_str()),
+            None => is_default,
         };
-        let marker = if selected { " ← 当前" } else { "" };
+        let mut marks = Vec::new();
+        if is_default {
+            marks.push("默认");
+        }
+        if is_subagent {
+            marks.push("子 agent");
+        }
+        if is_current {
+            marks.push("← 当前");
+        }
+        let suffix = if marks.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", marks.join("  "))
+        };
         text.push_str(&format!(
             "  {}  provider={}  model={}{}\n",
             entry.name,
             entry.provider.as_str(),
             entry.model,
-            marker
+            suffix
         ));
     }
-    if let Some(default) = &catalog.default_model {
-        text.push_str(&format!("默认: {default}\n"));
+    match catalog.subagent_model.as_deref() {
+        Some(name) => text.push_str(&format!("子 agent: {name}\n")),
+        None => text.push_str("子 agent: 跟随全局默认\n"),
     }
+    text.push_str(
+        "提示: /model add 新增 · /model set-default · /model set-subagent · /model <name> 切换本会话",
+    );
     text
 }
 
@@ -15818,6 +15888,87 @@ mod tests {
             "{not json",
             "损坏的文件绝不能因为保存而被覆盖"
         );
+    }
+
+    // ---- Task 6: 清单可变状态与列表标记 ----
+
+    /// 写完盘后列表必须能看到新条目（启动快照会漏掉它）。
+    #[test]
+    fn model_list_shows_a_new_entry_after_a_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        // 以空清单播种，路径指向临时文件：`reload()` 之后才应该看到新条目。
+        let mut state = ModelState::new(
+            yi_agent_runtime::models::ModelCatalog::default(),
+            path.clone(),
+        );
+        assert!(state.catalog().models.is_empty());
+
+        yi_agent_runtime::models::append_model(
+            &path,
+            yi_agent_runtime::models::ModelEntry {
+                name: "Fresh".into(),
+                provider: yi_agent_runtime::models::ModelProvider::Openai,
+                api_url: "https://x/v1".into(),
+                model: "m".into(),
+                api_key: "sk-secret".into(),
+                api_style: None,
+                reasoning_effort: None,
+                reasoning_capabilities: None,
+                context_length: None,
+            },
+            yi_agent_runtime::models::DefaultPolicy::IfUnset,
+        )
+        .unwrap();
+
+        // 不重读时必须还是空清单：这条断言就是「快照会漏掉它」的证据。
+        assert!(
+            state.catalog().models.is_empty(),
+            "不 reload 就该看不到新条目"
+        );
+        state.reload();
+        assert_eq!(state.catalog().models.len(), 1);
+
+        let text = render_model_list(state.catalog(), None);
+        assert!(text.contains("Fresh"), "{text}");
+    }
+
+    /// 三个标记是正交的：默认、子 agent、本会话选择可以落在三条不同条目上。
+    #[test]
+    fn model_list_marks_default_and_subagent_separately_from_the_session_selection() {
+        let mut catalog = model_catalog_for_tests();
+        catalog.subagent_model = Some("C".into());
+        let text = render_model_list(&catalog, Some("B"));
+
+        let line_of = |name: &str| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with(name))
+                .unwrap_or_else(|| panic!("entry {name} missing:\n{text}"))
+                .to_string()
+        };
+        assert!(line_of("A").contains("默认"), "{text}");
+        assert!(!line_of("A").contains("← 当前"), "{text}");
+        assert!(line_of("B").contains("← 当前"), "{text}");
+        assert!(!line_of("B").contains("默认"), "{text}");
+        assert!(line_of("C").contains("子 agent"), "{text}");
+        // C 是子 agent，但本会话选的是 B：两者不能互相顶替。
+        assert!(!line_of("C").contains("← 当前"), "{text}");
+    }
+
+    /// 没有 subagent 覆盖时明确说「跟随全局默认」，而不是留空让人猜。
+    #[test]
+    fn model_list_states_that_subagents_follow_the_global_default() {
+        let catalog = model_catalog_for_tests();
+        let text = render_model_list(&catalog, None);
+        assert!(text.contains("子 agent: 跟随全局默认"), "{text}");
+        assert!(text.contains("/model add"), "{text}");
+    }
+
+    /// 空清单要给出下一步该做什么，而不是只说「没有」。
+    #[test]
+    fn an_empty_catalog_points_at_model_add() {
+        let text = render_model_list(&yi_agent_runtime::models::ModelCatalog::default(), None);
+        assert!(text.contains("/model add"), "{text}");
     }
 }
 
