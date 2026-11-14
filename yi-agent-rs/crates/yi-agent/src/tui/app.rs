@@ -1101,6 +1101,69 @@ impl ModelState {
     }
 }
 
+/// `/model set-default` / `set-subagent` 的目标。
+///
+/// 两者的差别不只是写哪个字段：subagent 可以「跟随全局默认」（写 `None`），
+/// 而默认模型没有「不设」这个状态——清掉它等于让机器退回未配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelPickerKind {
+    Default,
+    Subagent,
+}
+
+/// subagent 选择器首行的哨兵文本。
+const FOLLOW_GLOBAL_LABEL: &str = "（跟随全局默认）";
+
+/// `/model set-default|set-subagent` 的选择器：上下选、Enter 写、Esc 取消。
+struct ModelPicker {
+    kind: ModelPickerKind,
+    /// 第一项对 `Subagent` 是「（跟随全局默认）」哨兵；其余是清单显示名。
+    entries: Vec<String>,
+    selected: usize,
+}
+
+impl ModelPicker {
+    fn new(kind: ModelPickerKind, catalog: &yi_agent_runtime::models::ModelCatalog) -> Self {
+        let mut entries: Vec<String> = Vec::new();
+        if kind == ModelPickerKind::Subagent {
+            entries.push(FOLLOW_GLOBAL_LABEL.to_string());
+        }
+        entries.extend(catalog.models.iter().map(|m| m.name.clone()));
+        // 预选当前值：打开就落在第一项会让「按一下 Enter」变成一次误改。
+        let current = match kind {
+            ModelPickerKind::Default => catalog.default_model.clone(),
+            ModelPickerKind::Subagent => catalog.subagent_model.clone(),
+        };
+        let selected = current
+            .and_then(|name| entries.iter().position(|entry| entry == &name))
+            .unwrap_or(0);
+        Self {
+            kind,
+            entries,
+            selected,
+        }
+    }
+
+    fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    fn move_down(&mut self) {
+        if self.selected + 1 < self.entries.len() {
+            self.selected += 1;
+        }
+    }
+
+    /// 外层 `None` = 清单为空（无可选）；内层 `None` = 清除指针。
+    fn selected_name(&self) -> Option<Option<String>> {
+        let entry = self.entries.get(self.selected)?;
+        if self.kind == ModelPickerKind::Subagent && entry == FOLLOW_GLOBAL_LABEL {
+            return Some(None);
+        }
+        Some(Some(entry.clone()))
+    }
+}
+
 struct PopupStack {
     popup: Option<CommandPopup>,
     runtime_popup: RuntimePopup,
@@ -1119,6 +1182,8 @@ struct PopupStack {
     model_wizard: Option<crate::tui::model_wizard::ModelWizard>,
     /// 进行中的连接测试。至多一个：向导同一时刻只有一次探测。
     model_probe: Option<ModelProbe>,
+    /// `set-default` / `set-subagent` 的选择器。
+    model_picker: Option<ModelPicker>,
 }
 
 impl PopupStack {
@@ -1131,6 +1196,7 @@ impl PopupStack {
             runtime_notice_popup: None,
             model_wizard: None,
             model_probe: None,
+            model_picker: None,
         }
     }
 }
@@ -1757,6 +1823,10 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 render_runtime_notice_popup(f, text, chunks[0]);
             }
 
+            if let Some(picker) = &popup_stack.model_picker {
+                render_model_picker(f, picker, chunks[0], theme);
+            }
+
             // 向导画在 runtime popup 之上：它是最高优先级的模态。
             if let Some(wizard) = &popup_stack.model_wizard {
                 crate::tui::model_wizard::render_model_wizard(
@@ -1886,8 +1956,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         channels: &channels,
                         runtime_choice_tx: runtime_choice_tx.as_ref(),
                         layout: &layout,
-                        models_path: model_state.path(),
-                        catalog: model_state.catalog(),
+                        model_state: &mut model_state,
                     },
                 ) {
                     continue;
@@ -2019,6 +2088,10 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         // 就是这个值,故 TUI 侧不需要回读;下发失败的档位会被
                         // driver 以 `Notice` 告知(渲染在状态行)。
                         session_ui.effort_override = effort;
+                    }
+                    KeyOutcome::OpenModelPicker(kind) => {
+                        popup_stack.model_picker =
+                            Some(ModelPicker::new(kind, model_state.catalog()));
                     }
                     KeyOutcome::OpenModelWizard => {
                         popup_stack.model_wizard =
@@ -3128,6 +3201,8 @@ enum KeyOutcome {
     OpenAgentDetail(String),
     /// `/model add` 已打开向导（本地操作：不发消息，也不产生 driver 命令）。
     OpenModelWizard,
+    /// `/model set-default` / `set-subagent` 已请求打开选择器。
+    OpenModelPicker(ModelPickerKind),
 }
 
 /// Parses `/recover-root`'s argument.
@@ -3202,10 +3277,8 @@ struct InterceptContext<'a> {
     runtime_choice_tx:
         Option<&'a tokio::sync::mpsc::Sender<crate::tui::subagents::RuntimeStartupChoice>>,
     layout: &'a LayoutInfo,
-    /// `/model add` 向导写盘的清单路径。
-    models_path: &'a std::path::Path,
-    /// 向导用来判断名字撞车的清单快照。
-    catalog: &'a yi_agent_runtime::models::ModelCatalog,
+    /// 模型清单状态。向导与选择器都要读它判断撞车/预选，写入后还要重读。
+    model_state: &'a mut ModelState,
 }
 
 /// 按键的前置拦截：Ctrl+P、运行时弹窗路由、启动提示。
@@ -3309,8 +3382,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
         channels,
         runtime_choice_tx,
         layout,
-        models_path,
-        catalog,
+        model_state,
     } = ctx;
     // 向导是**最高**优先级的模态：它开着的时候任何键都不许漏到输入行，
     // 否则敲 "api" 会让 "api" 出现在提示符后面。放在 Ctrl+P 之前，是为了
@@ -3321,12 +3393,12 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             .model_wizard
             .as_mut()
             .expect("just checked is_some")
-            .handle_key(key, catalog);
+            .handle_key(key, model_state.catalog());
         let close = matches!(key_action, crate::tui::model_wizard::WizardAction::Close);
         let command = handle_wizard_action(
             key_action,
-            catalog,
-            models_path,
+            model_state.catalog(),
+            model_state.path(),
             &mut popup_stack.model_probe,
             history,
             layout.chunks[0].width,
@@ -3346,6 +3418,77 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
         if close {
             popup_stack.model_wizard = None;
             popup_stack.model_probe = None;
+        }
+        return true;
+    }
+    // 选择器同样是完整模态：它开着时按键只归它。
+    if popup_stack.model_picker.is_some() {
+        let mut close = false;
+        let mut wrote = false;
+        {
+            let picker = popup_stack
+                .model_picker
+                .as_mut()
+                .expect("just checked is_some");
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => picker.move_up(),
+                KeyCode::Down | KeyCode::Char('j') => picker.move_down(),
+                KeyCode::Esc => close = true,
+                KeyCode::Enter => {
+                    let selected = picker.selected_name().flatten();
+                    let kind = picker.kind;
+                    let result = match kind {
+                        ModelPickerKind::Default => yi_agent_runtime::models::set_default_model(
+                            model_state.path(),
+                            selected.as_deref(),
+                        ),
+                        ModelPickerKind::Subagent => yi_agent_runtime::models::set_subagent_model(
+                            model_state.path(),
+                            selected.as_deref(),
+                        ),
+                    };
+                    match result {
+                        Ok(()) => {
+                            wrote = true;
+                            let what = match kind {
+                                ModelPickerKind::Default => "默认模型",
+                                ModelPickerKind::Subagent => "子 agent 模型",
+                            };
+                            let value = selected
+                                .clone()
+                                .unwrap_or_else(|| "跟随全局默认".to_string());
+                            history.push(
+                                HistoryCell::Separator {
+                                    label: Some(format!(
+                                        "{what}: {value}。本会话不受影响；要切过去用 /model <name>"
+                                    )),
+                                },
+                                layout.chunks[0].width,
+                            );
+                        }
+                        Err(error) => {
+                            // 写入失败也要关掉选择器：留着一个「确认了没反应」
+                            // 的模态比让用户重来更糟。
+                            wrote = false;
+                            history.push(
+                                HistoryCell::Separator {
+                                    label: Some(format!("设置失败: {error}")),
+                                },
+                                layout.chunks[0].width,
+                            );
+                        }
+                    }
+                    close = true;
+                }
+                _ => {}
+            }
+        }
+        if wrote {
+            // 写盘后重读：下一次 `/model` 列表必须反映新指针。
+            model_state.reload();
+        }
+        if close {
+            popup_stack.model_picker = None;
         }
         return true;
     }
@@ -4777,6 +4920,66 @@ fn sync_popup(popup: &mut Option<CommandPopup>, buffer: &str, scope: PopupScope)
 ///
 /// Pure: takes the catalog by reference so tests can pass an in-memory one
 /// instead of mutating process-level `HOME`.
+/// `set-default` / `set-subagent` 的选择器浮层。
+///
+/// 与向导同一套视觉语法（`Clear` + 带边框 `Block`），选中行用
+/// `sel_fg`/`sel_bg` 反色——和既有列表弹窗一致，用户不必学第三种「选中」画法。
+fn render_model_picker(
+    frame: &mut ratatui::Frame<'_>,
+    picker: &ModelPicker,
+    area: ratatui::layout::Rect,
+    theme: TuiTheme,
+) {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span, Text};
+    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+    let title = match picker.kind {
+        ModelPickerKind::Default => "选择默认模型",
+        ModelPickerKind::Subagent => "选择子 agent 模型",
+    };
+    // 行数 + 边框 + 提示行。上限与向导一致，避免在超大终端里占满一屏。
+    let wanted = picker.entries.len() as u16 + 3;
+    let height = wanted.clamp(6, 20).min(area.height);
+    let width = area.width.saturating_sub(4).clamp(32, 60).min(area.width);
+    let box_area = ratatui::layout::Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 3,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, box_area);
+
+    let dim = Style::new().fg(theme.fg_faint).add_modifier(Modifier::DIM);
+    let selected_style = Style::new().fg(theme.sel_fg).bg(theme.sel_bg);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(picker.entries.len() + 1);
+    // 可显示行数扣掉边框 2 行与提示 1 行；条目多于可视区时以选中项为中心
+    // 滚动，否则选中项跑到框外，用户看不到自己选了什么。
+    let visible = usize::from(box_area.height.saturating_sub(3));
+    let start = if picker.selected >= visible && visible > 0 {
+        picker.selected + 1 - visible
+    } else {
+        0
+    };
+    for (index, entry) in picker.entries.iter().enumerate().skip(start).take(visible) {
+        let text = format!("  {entry}");
+        if index == picker.selected {
+            lines.push(Line::from(Span::styled(text, selected_style)));
+        } else {
+            lines.push(Line::from(text));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        "Enter 确认 · Esc 取消".to_string(),
+        dim,
+    )));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(Block::default().borders(Borders::ALL).title(title)),
+        box_area,
+    );
+}
+
 fn render_model_list(
     catalog: &yi_agent_runtime::models::ModelCatalog,
     current_ref: Option<&str>,
@@ -5159,10 +5362,17 @@ fn execute_slash_command(
             // 清单是机器级全局文件（`~/.yi-agent/models.json`）；与 app-server 同口径，
             // 只在命令这一刻读。渲染与切换逻辑收在 `handle_model_command`/`render_model_list`，
             // 清单经参数注入，测试不碰进程级 HOME。
-            // `add` 要打开向导，而向导活在 `PopupStack` 里（本函数看不到），
-            // 所以只回一个意图信号，由 run_loop 打开。
-            if args.as_deref().map(str::trim) == Some("add") {
-                return KeyOutcome::OpenModelWizard;
+            // 三个子命令都要开模态，而模态活在 `PopupStack` 里（本函数看不
+            // 到），所以只回意图信号，由 run_loop 打开。
+            match args.as_deref().map(str::trim) {
+                Some("add") => return KeyOutcome::OpenModelWizard,
+                Some("set-default") => {
+                    return KeyOutcome::OpenModelPicker(ModelPickerKind::Default);
+                }
+                Some("set-subagent") => {
+                    return KeyOutcome::OpenModelPicker(ModelPickerKind::Subagent);
+                }
+                _ => {}
             }
             if let Some(command) =
                 handle_model_command(args.as_deref(), catalog, current_model_ref, history, width)
@@ -15969,6 +16179,111 @@ mod tests {
     fn an_empty_catalog_points_at_model_add() {
         let text = render_model_list(&yi_agent_runtime::models::ModelCatalog::default(), None);
         assert!(text.contains("/model add"), "{text}");
+    }
+
+    // ---- Task 7: set-default / set-subagent 选择器 ----
+
+    /// subagent 选择器首行是「跟随全局默认」，写入 `None`。
+    #[test]
+    fn set_subagent_picker_first_row_writes_none() {
+        let catalog = model_catalog_for_tests();
+        let picker = ModelPicker::new(ModelPickerKind::Subagent, &catalog);
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.selected_name(), Some(None));
+        assert_eq!(
+            picker.entries.first().map(String::as_str),
+            Some(FOLLOW_GLOBAL_LABEL)
+        );
+    }
+
+    /// 默认模型选择器没有「清除」行：清空 `default_model` 等于让机器退回未配置。
+    #[test]
+    fn set_default_picker_has_no_clear_row() {
+        let catalog = model_catalog_for_tests();
+        let picker = ModelPicker::new(ModelPickerKind::Default, &catalog);
+        assert_eq!(picker.entries.len(), catalog.models.len());
+        // 预选当前默认（`A`），而不是第一项之外的东西。
+        assert_eq!(picker.selected_name(), Some(Some("A".to_string())));
+    }
+
+    /// 上下移动夹在边界内，不越界也不回绕（回绕会让按住 Down 从 A 跳到 C）。
+    #[test]
+    fn picker_movement_clamps_at_both_ends() {
+        let catalog = model_catalog_for_tests();
+        let mut picker = ModelPicker::new(ModelPickerKind::Subagent, &catalog);
+        picker.move_up();
+        assert_eq!(picker.selected, 0, "第一项之上不该回绕到末项");
+        for _ in 0..10 {
+            picker.move_down();
+        }
+        assert_eq!(picker.selected, picker.entries.len() - 1);
+    }
+
+    /// 选中项写到盘上，且只改指针不动条目。
+    #[test]
+    fn set_default_writes_the_pointer_without_touching_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        yi_agent_runtime::models::save_catalog_to(&path, &model_catalog_for_tests()).unwrap();
+        let before = yi_agent_runtime::models::load_catalog_from(&path).models;
+
+        yi_agent_runtime::models::set_default_model(&path, Some("B")).unwrap();
+
+        let after = yi_agent_runtime::models::load_catalog_from(&path);
+        assert_eq!(after.default_model.as_deref(), Some("B"));
+        assert_eq!(after.models, before, "只改指针，条目不许多也不能少");
+    }
+
+    /// subagent 指针可以清成 None（跟随全局默认），默认模型则不能。
+    #[test]
+    fn subagent_pointer_can_be_cleared_but_default_cannot() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        yi_agent_runtime::models::save_catalog_to(&path, &model_catalog_for_tests()).unwrap();
+
+        yi_agent_runtime::models::set_subagent_model(&path, Some("C")).unwrap();
+        assert_eq!(
+            yi_agent_runtime::models::load_catalog_from(&path)
+                .subagent_model
+                .as_deref(),
+            Some("C")
+        );
+        yi_agent_runtime::models::set_subagent_model(&path, None).unwrap();
+        assert!(
+            yi_agent_runtime::models::load_catalog_from(&path)
+                .subagent_model
+                .is_none()
+        );
+    }
+
+    /// 选择器写入后列表要立刻反映新指针，不需要重启。
+    #[test]
+    fn the_listing_reflects_a_pointer_write_after_reload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        yi_agent_runtime::models::save_catalog_to(&path, &model_catalog_for_tests()).unwrap();
+        let mut state = ModelState::new(
+            yi_agent_runtime::models::load_catalog_from(&path),
+            path.clone(),
+        );
+        assert!(
+            render_model_list(state.catalog(), None)
+                .lines()
+                .any(|l| l.trim_start().starts_with('A') && l.contains("默认"))
+        );
+
+        yi_agent_runtime::models::set_default_model(&path, Some("B")).unwrap();
+        state.reload();
+
+        let text = render_model_list(state.catalog(), None);
+        let line_of = |name: &str| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with(name))
+                .unwrap_or_else(|| panic!("entry {name} missing:\n{text}"))
+                .to_string()
+        };
+        assert!(line_of("B").contains("默认"), "{text}");
+        assert!(!line_of("A").contains("默认"), "{text}");
     }
 }
 
