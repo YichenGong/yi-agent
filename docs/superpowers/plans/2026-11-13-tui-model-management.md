@@ -535,7 +535,7 @@ onboarding path keeps its Always policy so its behaviour is unchanged."
   pub fn display_name_collision(catalog: &ModelCatalog, wanted: &str) -> Option<String>;
   pub fn reserved_name_reason(name: &str) -> Option<String>;
 
-  pub enum WizardStep { Provider, ApiUrl, Model, Name, ApiKey, Confirm }
+  pub enum WizardStep { Provider, ApiUrl, Model, ApiKey, Confirm } // 显示名 = 模型标识，不单独问
   pub enum WizardAction { Pending, Close, Probe(ModelSettings), CancelProbe, Save(ModelSettings) }
   pub struct ModelWizard { /* 私有字段 */ }
   impl ModelWizard {
@@ -545,8 +545,9 @@ onboarding path keeps its Always policy so its behaviour is unchanged."
       pub fn provider(&self) -> ModelProvider;
       pub fn shows_plaintext_key(&self) -> bool;
       pub fn probe_state(&self) -> ProbeState;
-      pub fn next_effective_name(&self, catalog: &ModelCatalog) -> String;
-      pub fn validation_error(&self) -> Option<String>;
+      pub fn effective_name(&self, catalog: &ModelCatalog) -> String;
+      pub fn summary(&self, catalog: &ModelCatalog) -> Vec<String>;
+      pub fn validation_error(&self, catalog: &ModelCatalog) -> Option<String>;
       pub fn handle_key(&mut self, key: KeyEvent, catalog: &ModelCatalog) -> WizardAction;
       pub fn apply_probe_result(&mut self, outcome: &ConnectionOutcome);
       pub fn settings(&self) -> ModelSettings;
@@ -633,8 +634,7 @@ mod tests {
         wizard.handle_key(key(KeyCode::Enter), &catalog); // 空 → 下一步
         assert_eq!(wizard.step(), WizardStep::Model);
         type_str(&mut wizard, "claude-x", &catalog);
-        wizard.handle_key(key(KeyCode::Enter), &catalog); // → name
-        wizard.handle_key(key(KeyCode::Enter), &catalog); // 默认名 = model
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_key
         assert_eq!(wizard.step(), WizardStep::ApiKey);
         type_str(&mut wizard, "sk-abc", &catalog);
         wizard.handle_key(key(KeyCode::Enter), &catalog); // → confirm
@@ -677,7 +677,9 @@ mod tests {
     fn collision_shows_the_name_it_will_be_saved_as() {
         let catalog = catalog();
         assert_eq!(display_name_collision(&catalog, "Dup").as_deref(), Some("Dup-2"));
-        assert_eq!(display_name_collision(&catalog, "Dup-2").as_deref(), Some("Dup-2-2"));
+        // `Dup-2` 本身没被占用，`append_model` 会原样写它 —— 预览必须与
+        // 落盘一致，不能再自作主张加一层后缀。
+        assert_eq!(display_name_collision(&catalog, "Dup-2"), None);
         assert_eq!(display_name_collision(&catalog, "Fresh"), None);
     }
 
@@ -721,11 +723,11 @@ mod tests {
     fn confirm_requires_a_valid_configuration() {
         let catalog = catalog();
         let mut wizard = ModelWizard::new(&catalog);
-        // 一路 Enter 到确认页，但 model/api_key 都是空的。
-        for _ in 0..3 {
+        // 一路 Enter 到确认页，但 model/api_key 都是空的（四步到确认页）。
+        for _ in 0..4 {
             wizard.handle_key(key(KeyCode::Enter), &catalog);
         }
-        assert!(wizard.validation_error().is_some());
+        assert!(wizard.validation_error(&catalog).is_some());
         assert_eq!(wizard.handle_key(key(KeyCode::Enter), &catalog), WizardAction::Pending);
     }
 }
@@ -800,21 +802,19 @@ pub enum WizardStep {
     Provider,
     ApiUrl,
     Model,
-    Name,
     ApiKey,
     Confirm,
 }
 
 impl WizardStep {
-    /// 步骤序号，用于「第 N 步 / 共 6 步」。
+    /// 步骤序号，用于「第 N 步 / 共 5 步」。
     pub fn index(self) -> usize {
         match self {
             Self::Provider => 1,
             Self::ApiUrl => 2,
             Self::Model => 3,
-            Self::Name => 4,
-            Self::ApiKey => 5,
-            Self::Confirm => 6,
+            Self::ApiKey => 4,
+            Self::Confirm => 5,
         }
     }
 
@@ -822,8 +822,7 @@ impl WizardStep {
         match self {
             Self::Provider => Some(Self::ApiUrl),
             Self::ApiUrl => Some(Self::Model),
-            Self::Model => Some(Self::Name),
-            Self::Name => Some(Self::ApiKey),
+            Self::Model => Some(Self::ApiKey),
             Self::ApiKey => Some(Self::Confirm),
             Self::Confirm => None,
         }
@@ -834,8 +833,7 @@ impl WizardStep {
             Self::Provider => None,
             Self::ApiUrl => Some(Self::Provider),
             Self::Model => Some(Self::ApiUrl),
-            Self::Name => Some(Self::Model),
-            Self::ApiKey => Some(Self::Name),
+            Self::ApiKey => Some(Self::Model),
             Self::Confirm => Some(Self::ApiKey),
         }
     }
@@ -866,14 +864,12 @@ pub enum WizardAction {
 pub struct ModelWizard {
     step: WizardStep,
     provider: ModelProvider,
-    /// 第 2-5 步各自的编辑器。分开存：回退再前进时不能丢已填内容。
+    /// 第 2-4 步各自的编辑器。分开存：回退再前进时不能丢已填内容。
+    ///
+    /// 没有独立的「显示名」编辑器：显示名就是 `model`（见 `effective_name`）。
     api_url: InputLine,
     model: InputLine,
-    name: InputLine,
     api_key: InputLine,
-    /// 名字字段是否被用户改过。没改过时它跟随第 3 步（`model`）实时同步，
-    /// 改过之后就不再覆盖用户的选择。
-    name_touched: bool,
     plaintext_key: bool,
     probe: ProbeState,
 }
@@ -892,9 +888,7 @@ impl ModelWizard {
             provider,
             api_url: InputLine::new(),
             model: InputLine::new(),
-            name: InputLine::new(),
             api_key: InputLine::new(),
-            name_touched: false,
             plaintext_key: false,
             probe: ProbeState::Idle,
         }
@@ -922,25 +916,19 @@ impl ModelWizard {
         match self.step {
             WizardStep::ApiUrl => &self.api_url,
             WizardStep::Model => &self.model,
-            WizardStep::Name => &self.name,
             WizardStep::ApiKey => &self.api_key,
             _ => &self.api_url,
         }
     }
 
-    /// 第 4 步将要保存的名字（含去重后缀）。需要清单，故由调用方传入。
-    pub fn next_effective_name(&self, catalog: &ModelCatalog) -> String {
-        let wanted = self.effective_name();
-        display_name_collision(catalog, &wanted).unwrap_or(wanted)
-    }
-
-    fn effective_name(&self) -> String {
-        let typed = self.name.buffer.trim();
-        if typed.is_empty() {
-            self.model.buffer.trim().to_string()
-        } else {
-            typed.to_string()
-        }
+    /// 将要保存的名字，含去重后缀。显示名 = 模型标识，所以在第 3 步填的
+    /// `model` 就是它；`catalog` 用于把重名的预测后缀算出来给用户看。
+    ///
+    /// 只此一个入口：确认页摘要、重名预告、以及 Task 5 落盘都用它，
+    /// 不许各处自行 `settings.model.trim()` 一遍。
+    pub fn effective_name(&self, catalog: &ModelCatalog) -> String {
+        let wanted = self.model.buffer.trim();
+        display_name_collision(catalog, wanted).unwrap_or_else(|| wanted.to_string())
     }
 
     /// 汇总成一份待探测/待写入的设置。空 api_url 按 provider 默认地址解析。
@@ -955,8 +943,11 @@ impl ModelWizard {
     }
 
     /// 当前配置能否提交；不能时返回一句给人看的原因。
-    pub fn validation_error(&self) -> Option<String> {
-        if let Some(reason) = reserved_name_reason(&self.effective_name()) {
+    ///
+    /// `catalog` 只用于保留字判定时算出真正会落盘的名字（重名会带后缀，
+    /// 而 `X-2` 不是保留字，所以判定必须针对最终名而不是原始输入）。
+    pub fn validation_error(&self, catalog: &ModelCatalog) -> Option<String> {
+        if let Some(reason) = reserved_name_reason(&self.effective_name(catalog)) {
             return Some(reason);
         }
         validate_settings(&self.settings())
@@ -1022,7 +1013,7 @@ impl ModelWizard {
                     WizardAction::Pending
                 }
                 KeyCode::Enter => {
-                    if let Some(_reason) = self.validation_error() {
+                    if let Some(_reason) = self.validation_error(catalog) {
                         // 校验失败不进入探测：一次注定 401 的请求只是浪费 15 秒。
                         return WizardAction::Pending;
                     }
@@ -1045,7 +1036,6 @@ impl ModelWizard {
                 let action = match self.step {
                     WizardStep::ApiUrl => self.api_url.handle_key(key),
                     WizardStep::Model => self.model.handle_key(key),
-                    WizardStep::Name => self.name.handle_key(key),
                     WizardStep::ApiKey => self.api_key.handle_key(key),
                     _ => InputAction::NotHandled,
                 };
@@ -1069,28 +1059,19 @@ impl ModelWizard {
     }
 
     fn advance(&mut self) {
-        // 名字字段没被显式改过时，跟随上游的 model 值。
-        if self.step == WizardStep::Model && !self.name_touched {
-            self.name.buffer = self.model.buffer.trim().to_string();
-            self.name.cursor = self.name.buffer.len();
-        }
-        if self.step == WizardStep::Name && !self.name.buffer.trim().is_empty() {
-            self.name_touched = true;
-        }
         if let Some(next) = self.step.next() {
             self.step = next;
         }
     }
 
-    /// 摘要行（确认页）：四项 + 掩码 key。
-    pub fn summary(&self) -> Vec<String> {
+    /// 摘要行（确认页）：四项 + 掩码 key。`catalog` 用于算出重名时的最终名。
+    pub fn summary(&self, catalog: &ModelCatalog) -> Vec<String> {
         let settings = self.settings();
-        let name = self.effective_name();
         vec![
             format!("API 格式: {}", self.provider.as_str()),
             format!("API 地址: {}", settings.api_url),
             format!("模型标识: {}", settings.model),
-            format!("显示名:   {name}"),
+            format!("将保存为: {}", self.effective_name(catalog)),
             format!("API 密钥: {}", mask_key(&settings.api_key)),
         ]
     }
@@ -1159,13 +1140,13 @@ layer never writes a file or sends a request."
     fn api_key_is_masked_and_the_plaintext_never_renders() {
         let catalog = catalog();
         let mut wizard = ModelWizard::new(&catalog);
-        // 填到确认页。
-        wizard.handle_key(key(KeyCode::Enter), &catalog);
-        wizard.handle_key(key(KeyCode::Enter), &catalog);
+        // 填到确认页（Provider → ApiUrl → Model → ApiKey → Confirm）。
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_url
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // 空 → model
         type_str(&mut wizard, "claude-x", &catalog);
-        wizard.handle_key(key(KeyCode::Enter), &catalog);
-        wizard.handle_key(key(KeyCode::Enter), &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_key
         type_str(&mut wizard, "sk-sentinel-ABCDEF", &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → confirm
 
         let rendered = render_to_string(&wizard, &catalog);
         assert!(!rendered.contains("sentinel"), "plaintext key leaked:\n{rendered}");
@@ -1178,11 +1159,12 @@ layer never writes a file or sends a request."
         let catalog = catalog();
         let mut wizard = ModelWizard::new(&catalog);
         wizard.handle_key(key(KeyCode::Enter), &catalog);
-        wizard.handle_key(key(KeyCode::Enter), &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_url
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // 空 → model
         type_str(&mut wizard, "claude-x", &catalog);
-        wizard.handle_key(key(KeyCode::Enter), &catalog);
-        wizard.handle_key(key(KeyCode::Enter), &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → api_key
         type_str(&mut wizard, "sk-sentinel-ABCDEF", &catalog);
+        wizard.handle_key(key(KeyCode::Enter), &catalog); // → confirm
         wizard.handle_key(
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
             &catalog,
@@ -1199,7 +1181,7 @@ layer never writes a file or sends a request."
         let mut wizard = ModelWizard::new(&catalog);
         let rendered = render_to_string(&wizard, &catalog);
         assert!(rendered.contains("第 1 步"), "{rendered}");
-        assert!(rendered.contains("共 6 步"), "{rendered}");
+        assert!(rendered.contains("共 5 步"), "{rendered}");
         assert!(rendered.contains("anthropic"), "{rendered}");
         assert!(rendered.contains("openai"), "{rendered}");
 
@@ -1260,7 +1242,7 @@ pub fn render_model_wizard(
 
     let step = wizard.step();
     let title = format!(
-        "新增模型 · 第 {} 步 / 共 6 步",
+        "新增模型 · 第 {} 步 / 共 5 步",
         step.index()
     );
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1292,21 +1274,17 @@ pub fn render_model_wizard(
             lines.push(hint("Enter 下一步 · Esc 上一步"));
         }
         WizardStep::Model => {
-            lines.push(Line::from("模型标识（provider 那边的 model 名）:"));
-            lines.push(Line::from(format!("  > {}", wizard.model.buffer)));
-            lines.push(hint("例如 claude-sonnet-4-20250514 或 gpt-4o"));
-            lines.push(hint("Enter 下一步 · Esc 上一步"));
-        }
-        WizardStep::Name => {
-            let typed = wizard.name.buffer.trim().to_string();
-            lines.push(Line::from("显示名（`/model` 里显示的名字）:"));
+            // 显示名 = 模型标识，所以这一步同时是「条目叫什么名字」。
+            // 保留字与重名预警都在这里给，等走到确认页就晚了。
+            let typed = wizard.model.buffer.trim();
+            lines.push(Line::from("模型标识（provider 那边的 model 名，也是 `/model` 里的名字）:"));
             lines.push(Line::from(format!("  > {typed}")));
-            if let Some(reason) = reserved_name_reason(&typed) {
+            if let Some(reason) = reserved_name_reason(typed) {
                 lines.push(Line::from(Span::styled(reason, warn)));
-            } else if let Some(final_name) = display_name_collision(catalog, &typed) {
+            } else if let Some(final_name) = display_name_collision(catalog, typed) {
                 lines.push(Line::from(format!("将保存为 {final_name}（重名自动加后缀）")));
-            } else if typed.is_empty() {
-                lines.push(hint("留空 = 用模型标识作显示名"));
+            } else {
+                lines.push(hint("例如 claude-sonnet-4-20250514 或 gpt-4o"));
             }
             lines.push(hint("Enter 下一步 · Esc 上一步"));
         }
@@ -1321,8 +1299,8 @@ pub fn render_model_wizard(
             lines.push(hint("Ctrl+R 显示/隐藏 · Enter 下一步 · Esc 上一步"));
         }
         WizardStep::Confirm => {
-            lines.extend(wizard.summary().into_iter().map(Line::from));
-            if let Some(reason) = wizard.validation_error() {
+            lines.extend(wizard.summary(catalog).into_iter().map(Line::from));
+            if let Some(reason) = wizard.validation_error(catalog) {
                 lines.push(Line::from(Span::styled(
                     format!("配置不完整: {reason}"),
                     warn,
@@ -1542,6 +1520,8 @@ fn handle_wizard_action(
         WizardAction::Save(settings) => {
             let (final_name, was_default) = {
                 let was_default = catalog.default_model.is_some();
+                // 显示名 = 模型标识：`append_model` 自己去重，所以 `name`
+                // 传模型标识即可，返回值才是盘上的真名（可能带 `-2`）。
                 match yi_agent_runtime::models::append_model(
                     models_path,
                     yi_agent_runtime::models::ModelEntry {
@@ -1572,8 +1552,8 @@ fn handle_wizard_action(
                     }
                 }
             };
-            // `final_name` 已是盘上的真名（含重名后缀）——用户在第 4 步已经
-            // 通过 `next_effective_name` 看过同一份预告，这里不再重算。
+            // `final_name` 是 `append_model` 实际写入的名字（含重名后缀），
+            // 比保存前算的预告更权威——并发写者可能在这期间又占了一个名字。
             let saved_name = final_name;
             if was_default {
                 history.push(
@@ -1688,7 +1668,6 @@ fn handle_wizard_action(
         match self.step {
             WizardStep::ApiUrl => &mut self.api_url,
             WizardStep::Model => &mut self.model,
-            WizardStep::Name => &mut self.name,
             WizardStep::ApiKey => &mut self.api_key,
             _ => &mut self.api_url,
         }
@@ -2362,7 +2341,7 @@ cd yi-agent-rs && cargo run -p yi-agent --bin yi-agent
 
 在 TUI 里依次验证并记录实际输出：
 
-1. `/model add` → 向导打开，标题显示「第 1 步 / 共 6 步」。
+1. `/model add` → 向导打开，标题显示「第 1 步 / 共 5 步」。
 2. 一路填完一个**故意写错的地址**（如 `https://127.0.0.1:9/v1`）→ Enter → 显示「正在测试连接…」→ 约 15 秒内出现失败原因，框内可读，按 Esc 能回第 2 步改地址。
 3. 测试中按 Esc → 立刻回到确认页，`ls /tmp/yi-agent-wizard-accept/.yi-agent/` 里**没有** `models.json`（或内容未变）。
 4. 填一个真实可用的条目 → 通过 → 自动保存 → 转录出现「已保存模型「X」并设为默认」。
@@ -2378,7 +2357,7 @@ cd yi-agent-rs && cargo run -p yi-agent --bin yi-agent
 在 `docs/project-management/yi-agent-tui.md` 的 `## Features` 列表末尾追加三条（每条都带可验证判据）：
 
 ```markdown
-- [x] `/model add` 新增模型向导 — `tui/model_wizard.rs` 六步（provider → api_url → model → 显示名 → API key → 确认/测试）强制连接测试，失败/取消均零落盘；落盘走 `models::append_model(DefaultPolicy::IfUnset)`（`yi-agent-runtime/src/models.rs`），首次配置场景同时下发 `DriverControl::SetModel`。验证：`cargo test -p yi-agent --bin yi-agent tui::model_wizard`、`cargo test -p yi-agent-runtime --lib append_model` — [设计](../superpowers/specs/2026-11-13-tui-model-management-design.md)
+- [x] `/model add` 新增模型向导 — `tui/model_wizard.rs` 五步（provider → api_url → model → API key → 确认/测试），显示名 = 模型标识强制连接测试，失败/取消均零落盘；落盘走 `models::append_model(DefaultPolicy::IfUnset)`（`yi-agent-runtime/src/models.rs`），首次配置场景同时下发 `DriverControl::SetModel`。验证：`cargo test -p yi-agent --bin yi-agent tui::model_wizard`、`cargo test -p yi-agent-runtime --lib append_model` — [设计](../superpowers/specs/2026-11-13-tui-model-management-design.md)
 - [x] `/model set-default` 与 `/model set-subagent` — 选择器写 `default_model` / `subagent_model`，只改指针不改当前会话；`set-subagent` 首项「（跟随全局默认）」写 `None`，被 daemon 的 `CatalogWatcher` 跟随（`yi-agent-subagent/src/attach.rs`）。验证：`cargo test -p yi-agent --bin yi-agent set_subagent_picker`、`cargo test -p yi-agent --bin yi-agent set_default_writes`
 - [x] 清单变更即时可见 — TUI 的 `ModelState` 在本地写入后与 `/model` 列表前重读盘（原先是启动快照，新增条目必须重启才可见）。验证：`cargo test -p yi-agent --bin yi-agent model_list_shows_a_new_entry_after_a_write`
 ```

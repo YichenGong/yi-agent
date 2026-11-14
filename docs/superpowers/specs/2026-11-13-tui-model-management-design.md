@@ -44,7 +44,7 @@ TUI 里现在**无法新增模型**，也无法设置默认模型与默认 subag
 
 **做：**
 
-- `/model add`：TUI 内五步向导（provider → api_url → model → 显示名 → API key），**强制连接测试**，成功才落盘。
+- `/model add`：TUI 内四步向导（provider → api_url → model → API key）+ 确认页，**强制连接测试**，成功才落盘。显示名就等于模型标识，不额外问。
 - `/model set-default [<name>]`：写 `default_model`；无参弹可上下选的选择器。
 - `/model set-subagent [<name>]`：写 `subagent_model`；选择器首项是「（跟随全局默认）」= `None`。
 - TUI 的清单从「启动快照」升级为「可变状态，写入后重读盘，其余时刻按需重读」。
@@ -88,20 +88,21 @@ TUI 里现在**无法新增模型**，也无法设置默认模型与默认 subag
 
 ### 4.2 `/model add` 向导
 
-五步 + 一个确认/测试态。每步顶部显示步骤序号与总步数，`Esc` 退回上一步（第 1 步 `Esc` 关闭向导，不写任何东西）。
+四步 + 一个确认/测试态。每步顶部显示步骤序号与总步数，`Esc` 退回上一步（第 1 步 `Esc` 关闭向导，不写任何东西）。
 
 | 步 | 字段 | 交互 | 校验 |
 |---|---|---|---|
 | 1 | provider | `↑`/`↓` 在 anthropic / openai 间选，默认预选清单默认条目已有的 provider（空清单默认 openai） | 二选一，无法输错 |
 | 2 | api_url | 文本；空 = 该 provider 默认地址（占位符直接显示将要使用的地址） | 非空时必须 `http://` / `https://` 开头（`onboarding::is_valid_api_url`） |
-| 3 | model | 文本，模型标识 | 非空 |
-| 4 | 显示名 | 文本，默认预填第 3 步的值 | 非空；不在保留字表内；重名不报错（见下） |
-| 5 | API key | 掩码渲染（每个字符一个 `*`），`Ctrl+R` 切换明文以便核对 | 非空 |
-| 6 | 确认 | 显示四项摘要（key 用 `mask_key`）+ 测试结果区域 | Enter 开始测试 |
+| 3 | model | 文本，模型标识 | 非空；不在保留字表内 |
+| 4 | API key | 掩码渲染（每个字符一个 `*`），`Ctrl+R` 切换明文以便核对 | 非空 |
+| 5 | 确认 | 显示四项摘要（key 用 `mask_key`）+ 测试结果区域 | Enter 开始测试 |
 
-**重名不报错，改为显示最终名字**：第 4 步实时显示「将保存为 `X-2`」。去重规则与 `onboarding.rs:167` 一致（`X` → `X-2` → `X-3`），用户提前看到结果，不必猜。这与首启问答的静默加后缀不同——向导里有空间提前告知。
+**不做自定义显示名，显示名 = 模型标识。** 这是刻意的取舍：`ModelSettings` 只有 `provider / model / api_url / api_key` 四项（`onboarding.rs:73`），探测、`.env` 导入、app-server 的 `onboarding/apply` 全都以它为单位。为了让用户在 TUI 里起一个别名而给这个三类调用方共用的结构加字段，代价大于收益；而少了别名，条目名与 `/model <name>` 的参数天然一致，用户不用记两套名字。
 
-**保留显示名**：`default`（`/model default` 是清覆盖）、`add`、`set-default`、`set-subagent`（是 `/model` 的定位参数）。这**四个**名字的条目**永远无法被选中**，所以必须拒绝并说明理由，而不是静默保存一个用户此后点不到的东西。
+**重名不报错，确认页显示最终名字**：确认页写「将保存为 `X-2`」。去重规则与 `append_model` 一致（`X` → `X-2` → `X-3`），用户在测连接之前就看到结果，不必猜。这与首启问答的静默加后缀不同——向导里有空间提前告知。
+
+**保留字必须拒绝**：`default`（`/model default` 是清覆盖）、`add`、`set-default`、`set-subagent`（是 `/model` 的定位参数）。由于显示名 = 模型标识，模型标识取这四个值时的条目**永远无法被选中**，所以在第 3 步就拒绝并说明理由，而不是静默保存一个用户此后点不到的东西。
 
 **空 `api_url` 的两份解析必须同源**：探测与落盘都走 `ModelSettings::with_default_url`（`onboarding.rs:85`）。这是既有约束（`onboarding.rs:157` `with_default_url`），向导不另写一遍。
 
