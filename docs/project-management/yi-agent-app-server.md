@@ -340,3 +340,15 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
   control-only 需要能力、无应答、远程无本地重启、字段不丢、JSON roundtrip、preview
   逐字段、真实 dispatcher 四条 —— 破坏性方法确实 `-32601`、谓词与 dispatcher 一致、
   状态帧不含凭据）
+
+- [x] 降级的托管会话把真因带给用户（`Activation::require_managed`）— 一个会话在
+  `attach_root` 阶段失败（daemon 正在 drain，拒绝了它的 root）后，用户只拿到固定文案
+  `managed subagent runtime is not ready; prepare this project and retry opening the conversation`，
+  而唯一有用的事实被锁在 `tooling_error` 里。现在该句后面**追加 `tooling_error` 的原文**，
+  与 `ipc_error_message` 补齐的 `Draining` / `AdmissionClosed` 一起，让「等下一代 daemon」
+  这条唯一可行的建议能真正落到用户眼前。可外发内容仍受下层约束：`ManagedAdmissionError`
+  与 guardian 的 `verify` 只点名 scope／daemon／root／client，`RootAuthorization` 的 `Debug`
+  手写 `<redacted>`，因此转发不披露 capability。代码：
+  `yi-agent-rs/crates/yi-agent-app-server/src/server/thread_index.rs:57`（`require_managed`），
+  判据：`cargo test -p yi-agent-app-server --lib a_degraded_managed_conversation_reports_its_cause`、
+  `--lib a_forwarded_cause_never_carries_the_capability`（后者钉住手写 `Debug` 的脱敏仍在）

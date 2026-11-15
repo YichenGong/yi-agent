@@ -7329,8 +7329,9 @@ fn a_managed_daemon_still_refuses_a_project_attach_that_names_no_client() {
     };
     // The code is the pre-existing one for an admission refusal; what this test
     // pins is that the fix did not turn "name nothing" into "name anything". The
-    // wire message is deliberately stripped for admission errors, so the code is
-    // the assertion that survives -- see `ipc_error_message`.
+    // wire message now carries the daemon's own reason for an `AdmissionClosed`
+    // (see `ipc_error_message`), but the *code* is still the assertion that
+    // survives, because the reason's wording is not part of the contract.
     assert_eq!(
         code,
         IpcErrorCode::Internal,
