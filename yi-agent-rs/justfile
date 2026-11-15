@@ -43,6 +43,15 @@ test-crate crate:
     bash scripts/test-tiers.sh crate {{crate}}
     cargo nextest run --all-features -p {{crate}} --profile ci
 
+# 测试计数门禁：证明「测试确实被调度了」，而不只是「文件里存在」。
+#
+# bug-list 记过一次真实事故：两个单元测试从未真正运行过。这类故障没有信号——
+# 全绿、覆盖率不掉、clippy 不说话。判据是比对基线（crates/<crate>/.test-count-baseline），
+# 出现基线里没有的 MISSING 就失败；新增测试不算失败，避免门禁被 --no-verify 绕过。
+# 基线由 `--update` 重写，改动后需人工确认再提交。
+test-count-check:
+    bash scripts/test-count-guard.sh
+
 # L2 改动相关的 crate：由 git diff 推断，再交给 nextest 的 rdeps() 扩展到反向依赖。
 # 默认基准是 merge-base 的两点 diff（含未提交改动）。
 # 用法：just test-affected            （对比 merge-base main HEAD）
@@ -103,6 +112,25 @@ ci-patch base="main" min="60":
     "$DC" "$LCOV_ABS/lcov.info" \
         --compare-branch="{{base}}" \
         --fail-under="{{min}}"
+
+# 单模块覆盖率下限：只卡「几乎没人测」的单点塌陷，不设全仓总阈值。
+#
+# 名单由实测选出（2026-11-16，`cargo llvm-cov -p yi-agent-app-server --lib`）：
+#   plugin_manager/service.rs      7.31%   588 行
+#   rpc/plugin_management.rs      38.78%  1390 行
+#   server/driver/turn_driver.rs  65.90%  1091 行
+# 同一份报告里 `server/transport/mod.rs`、`side_conversation/registry.rs` 覆盖率
+# 都不低，说明「文件长但 0 单测」不等于缺口——集成测试会真实跑到。名单靠实测，
+# 不靠行数猜。
+#
+# 为什么不进 ci：instrumented 全量重编每次 40 分钟起、占约 5 GB（实测）。塞进
+# ci 必被 --no-verify 绕过，等于没有。它是发布前/季度体检用的尺子。
+#
+# 生成 lcov 后再校验：
+#   CARGO_TARGET_DIR=$PWD/target/llvm-cov cargo llvm-cov -p yi-agent-app-server \
+#       --lib --lcov --output-path target/llvm-cov-driver/lcov.info
+coverage-floor lcov="target/llvm-cov-driver/lcov.info":
+    bash scripts/coverage-floor.sh {{lcov}}
 
 # 变异测试：只打三处安全关键模块（工具权限 / 文件路径边界 / 外部数据解析）。
 #
@@ -248,7 +276,7 @@ audit-deps-check:
 nightly-workflow-check:
     bash ../scripts/test_nightly_workflow.sh
 
-ci: fmt-check lint test build bindings-check secret-check npm-version-check ios-version-check release-env-check tag-gate-check plugin-release-check build-env-check release-targets-check-test model-setup-docs-check desktop-target-dir-check rebuild-install-check msrv-check eval-baseline-check nightly-workflow-check audit-deps-check reclaim-check affected-check audit
+ci: fmt-check lint test-count-check test build bindings-check secret-check npm-version-check ios-version-check release-env-check tag-gate-check plugin-release-check build-env-check release-targets-check-test model-setup-docs-check desktop-target-dir-check rebuild-install-check msrv-check eval-baseline-check nightly-workflow-check audit-deps-check reclaim-check affected-check audit
     @echo "CI passed"
 
 # Magpie agent 插件检查（需 Node）。刻意不进 `ci`：GitLab MR 的 `rust:latest`

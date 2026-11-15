@@ -1152,9 +1152,10 @@ where
             }
             ev = turn_rx.recv() => {
                 if let Some(TurnEvent::Finished { thread_id, turn_id, reply, lead_request_id }) = ev {
-                    if let Some(s) = threads.get_mut(&thread_id) {
-                        complete_session_turn(s, &turn_id);
-                    }
+                    // `complete_session_turn_async` 而不是只清占位：发 `finished_event`
+                    // 的站点里有一半是 driver 中途放弃本轮（写帧失败/断连/清理失败），
+                    // 它们不经过 `persist_and_finish_turn`，状态不会被置回 Idle。
+                    complete_session_turn_async(&mut threads, &hub, &thread_id, &turn_id).await;
                     // 组长那轮跑完 = 阻塞等待方的收口时刻。只回填**这一轮**替其跑
                     // 的那个 request_id(身份随事件带上来);这一轮若与任何等待方
                     // 无关(用户直接对组长说话),则谁都不回填。
@@ -1490,7 +1491,24 @@ where
     Ok(())
 }
 
-// Shared by the production consumer and its regression test.
-pub(crate) fn complete_session_turn(s: &mut crate::session::ThreadSession, turn_id: &str) {
-    s.finish_turn(turn_id);
+/// 收口一个**由 driver 自行放弃**的 turn：清占位，并把状态恢复为 `Idle`。
+///
+/// 为什么不能只调 [`ThreadSession::finish_turn`]：driver 有四个「中途放弃本轮」的
+/// 站点（写帧失败、反向请求序列化失败、发起客户端断连、checkpoint 清理失败），
+/// 它们在发完 `finished_event` 后直接 `return`，**不经过**
+/// `persist_and_finish_turn`（后者才是正常路径上置 Idle 的地方，
+/// 见 `turn/persist.rs`）。只清 `active_turn_id` 会让状态停在 `Running` /
+/// `AwaitingApproval`，而 `driver/mod.rs` 的 `busy_projects` 判据是
+/// `active_turn_id.is_some() || status != Idle`——于是该会话被**永久**判定为忙：
+/// `driver_tick` 不再认领它，空闲 runtime 回收永远等不到它，界面停在「运行中」。
+///
+/// 按身份回滚：占位仍属于 `turn_id` 才动状态，否则宁可什么都不做——另一个
+/// 正在跑的 turn 不该被这一轮的收尾改成 Idle。
+pub(crate) async fn complete_session_turn_async(
+    threads: &mut std::collections::HashMap<String, crate::session::ThreadSession>,
+    hub: &crate::broadcast::Broadcaster,
+    thread_id: &str,
+    turn_id: &str,
+) -> bool {
+    crate::server::turn::failure::rollback_turn(threads, hub, thread_id, turn_id).await
 }
