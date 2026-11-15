@@ -46,6 +46,19 @@ yi-agent 的会话持久化 crate。目标是保存和恢复 `yi-agent-core::Ses
   `cargo test -p yi-agent-store --lib lifecycle`（10 passed，含
   `a_global_drain_refuses_every_client_not_only_the_departing_one`、
   `one_client_leaving_does_not_start_a_global_drain`、`open_clients_counts_only_those_still_admitting`）
+- [x] 被拒绝的请求在线路上自我说明原因（`ipc_error_message` 补 `Draining` / `AdmissionClosed`）—
+  现场症状：一个会话的委派 root 装不上，用户只看到
+  `managed subagent runtime is not ready; prepare this project and retry opening the conversation`，
+  照着重试只会撞上同一个已关闭的代际。真因（`runtime is draining and rejects new admissions`）
+  只进了 daemon 自己的日志，因为 `ipc_error_message` 对这两个变体没有任何 arm，落到 `_ => None`，
+  线路上是 `Error { code: InvalidState, message: None }`。现在 `Draining` 回它自己的 Display、
+  `AdmissionClosed(reason)` 回 daemon 为调用方写好的那句（哪个 root / 哪个 client / 哪个项目）。
+  **可外发的边界不变**：`Draining` 无字段，`AdmissionClosed` 的 reason 由 daemon 面向调用方撰写，
+  而 `RootAuthorization` 的 `Debug` 是手写的 `<redacted>`，所以 capability 不会随之出行。
+  代码：`yi-agent-rs/crates/yi-agent-store/src/ipc/error.rs:163`（`Draining` arm）、`error.rs:174`
+  （`AdmissionClosed` arm），验证：`cargo test -p yi-agent-store --lib ipc::error::tests`
+  （`draining_names_its_cause_on_the_wire`、`admission_closed_keeps_the_reason_it_was_given`、
+  `a_schema_refusal_still_does_not_leak_its_detail`——最后一条守住「其余变体仍然剥离细节」）
 
 - [x] managed daemon 接纳以租约为据的 project attach（`authorize_attach_key`）—
   project attach 的 key 是 `project:<pid>:<path>:<uuid>`，按设计解析不到任何绑定；
