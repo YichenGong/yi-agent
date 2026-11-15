@@ -160,6 +160,23 @@ pub(crate) fn ipc_error_message(error: &IpcError) -> Option<String> {
         IpcError::Runtime(error @ RuntimeCoordinatorError::CodingRequiresGit { .. }) => {
             Some(error.to_string())
         }
+        // A draining generation refuses *everything*, and the refusal is only
+        // actionable if the client is told so. Observed in the field as a bare
+        // `invalid_state` with no message, which the app-server could only wrap in
+        // "retry opening the conversation" -- advice that cannot work, because this
+        // daemon never reopens admission. The client has to wait for the next
+        // generation instead, and this sentence is what says that.
+        IpcError::Runtime(error @ RuntimeCoordinatorError::Draining) => Some(error.to_string()),
+        // The reason is written by the daemon *for the caller* -- which root, which
+        // client, which project is still holding it. Withholding it leaves
+        // `invalid_state` naming neither the resource nor the fix. This is the arm
+        // that turns the observed `InvalidState` + `message: None` on an attach into
+        // something the caller can act on.
+        //
+        // `session_delegation::SessionFailureCode::AdmissionClosed` is *not* this
+        // variant: it travels as a typed `SessionDelegationRejected` response, so it
+        // never reaches here and must not be conflated with it.
+        IpcError::Runtime(RuntimeCoordinatorError::AdmissionClosed(reason)) => Some(reason.clone()),
         _ => None,
     }
 }
@@ -268,5 +285,60 @@ pub(crate) fn repository_error_code(error: &crate::repository::RepositoryError) 
         | crate::repository::RepositoryError::InvalidWatchdogSnapshot { .. }
         | crate::repository::RepositoryError::InvalidForegroundFact { .. }
         | crate::repository::RepositoryError::UnknownEventKind { .. } => IpcErrorCode::Internal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A draining generation is the one refusal whose cause is *actionable*: the
+    /// client must know to wait for the next daemon generation (or reopen the
+    /// conversation) rather than to retry into the same closed door.
+    ///
+    /// Filed because this exact shape reached a user as a bare
+    /// `Error { code: InvalidState, message: None }`, which app-server then wrapped
+    /// in "prepare this project and retry" -- advice that can never work while the
+    /// old daemon is still draining.
+    #[test]
+    fn draining_names_its_cause_on_the_wire() {
+        let message = ipc_error_message(&IpcError::Runtime(RuntimeCoordinatorError::Draining));
+        assert_eq!(
+            message.as_deref(),
+            Some("runtime is draining and rejects new admissions"),
+            "a draining refusal must explain itself; an opaque invalid_state sends the \
+             caller into a retry loop against a daemon that will never admit it"
+        );
+    }
+
+    /// The reason `AdmissionClosed` carries is written by the daemon for the caller
+    /// (which root, which client, which project), so dropping it loses the only part
+    /// that tells the caller what to change.
+    #[test]
+    fn admission_closed_keeps_the_reason_it_was_given() {
+        let message = ipc_error_message(&IpcError::Runtime(
+            RuntimeCoordinatorError::AdmissionClosed(
+                "root t-1 is still owned by an active client".into(),
+            ),
+        ));
+        assert_eq!(
+            message.as_deref(),
+            Some("root t-1 is still owned by an active client"),
+            "the daemon already phrased this for the caller; withholding it leaves \
+             invalid_state with no owner, root or project named"
+        );
+    }
+
+    /// The stripping rule still holds for everything else: a schema refusal carries
+    /// a path and a version range that must not travel to the client.
+    #[test]
+    fn a_schema_refusal_still_does_not_leak_its_detail() {
+        assert_eq!(
+            ipc_error_message(&IpcError::SchemaIncompatible(
+                "database at /Users/someone/.yi-agent/runtime.sqlite is version 99".into()
+            )),
+            None,
+            "disclosing the database path and version was never the intent"
+        );
     }
 }

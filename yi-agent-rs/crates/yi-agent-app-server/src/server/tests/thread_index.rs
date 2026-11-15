@@ -3107,3 +3107,65 @@ async fn writer_lock_does_not_block_subscriptions() {
     );
     h.shutdown().await;
 }
+
+/// A managed conversation that degraded must say *why*, not just "not ready".
+///
+/// Filed against a field report: a conversation landed on this path because its
+/// project daemon was `draining` and refused the root attach. The user was shown
+/// "prepare this project and retry opening the conversation" -- and retried into
+/// the same closed daemon, because the one fact that would have helped ("this
+/// generation is draining; wait for the next one") was inside `tooling_error` and
+/// got replaced by the fixed sentence here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_degraded_managed_conversation_reports_its_cause() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let activation = Activation {
+        built: build_test_agent(None, dir.path(), crate::thread_store::ThreadMode::Normal).unwrap(),
+        runtime: None,
+        tooling_error: Some(
+            "subagent root could not attach: daemon rejected the conversation root: \
+             Error { code: InvalidState, message: Some(\"runtime is draining and rejects \
+             new admissions\") }"
+                .to_string(),
+        ),
+    };
+    let error = match activation.require_managed(true) {
+        Ok(_) => panic!("a degraded managed conversation must not be published as ready"),
+        Err(error) => error,
+    };
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("draining"),
+        "the caller has to be able to tell a draining generation from a broken \
+         project, or the only advice anyone can give is 'retry', which cannot work: \
+         {rendered}"
+    );
+}
+
+/// Forwarding the cause must not forward a credential.
+///
+/// `require_managed` now appends `tooling_error`, whose `Daemon` arm can contain
+/// the daemon's own rendering of a refusal. `RootAuthorization` is the one value on
+/// this path that carries a live capability, and its `Debug` is hand-written to
+/// print `<redacted>`. This test pins that the hand-written `Debug` is what an
+/// operator (and therefore this error path) actually sees -- if it were ever
+/// replaced by a derive, the capability would start travelling to the UI.
+#[test]
+fn a_forwarded_cause_never_carries_the_capability() {
+    let authorization = yi_agent_lifecycle::types::RootAuthorization {
+        scope_key: "scope-1".into(),
+        daemon_instance_id: "daemon-1".into(),
+        client_run_id: "client-1".into(),
+        root_id: "root-1".into(),
+        capability: "rootcap1:super-secret-material".into(),
+    };
+    let rendered = format!("{authorization:?}");
+    assert!(
+        !rendered.contains("super-secret-material"),
+        "the capability must stay redacted in any diagnostic that can reach the UI: {rendered}"
+    );
+    assert!(
+        rendered.contains("root-1"),
+        "redaction must not cost the fields that make the message useful: {rendered}"
+    );
+}

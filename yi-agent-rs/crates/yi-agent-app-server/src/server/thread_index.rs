@@ -45,11 +45,20 @@ impl Activation {
     /// A desktop that promised managed delegation must not publish a successful
     /// session with the base (no-delegation) registry. Keep the optional fallback
     /// for embedded callers, but make managed failure retryable at the RPC edge.
-    /// The diagnostic stays in the trace; do not send raw authority errors to UI.
+    ///
+    /// The cause travels with the refusal. It used to be replaced by a fixed
+    /// sentence ("prepare this project and retry"), which was actively misleading in
+    /// the reported case: the daemon was `draining`, so every retry hit the same
+    /// closed generation and the one useful fact -- wait for the next one -- was
+    /// only ever in the trace. What may travel is bounded by what the layers below
+    /// put in `tooling_error`: `ManagedAdmissionError` and the guardian's `verify`
+    /// name a scope, a daemon, a root or a client, never the capability itself, so
+    /// no secret is disclosed by forwarding it.
     pub(crate) fn require_managed(self, required: bool) -> anyhow::Result<Self> {
-        if required && self.tooling_error.is_some() {
+        if required && let Some(cause) = self.tooling_error.as_deref() {
             anyhow::bail!(
-                "managed subagent runtime is not ready; prepare this project and retry opening the conversation"
+                "managed subagent runtime is not ready; prepare this project and retry \
+                 opening the conversation: {cause}"
             );
         }
         Ok(self)
