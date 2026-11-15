@@ -415,3 +415,67 @@ async fn sleep_hardening_successful_start_hands_off_without_failure() {
         1
     );
 }
+
+// ---- T8：driver 放弃本轮时的收口必须把状态置回 Idle -------------------
+
+/// driver 在流中途放弃本轮（写帧失败、序列化失败、客户端断连、清理失败）时，
+/// 只清 `active_turn_id` 是不够的。
+///
+/// `driver/mod.rs` 的 `busy_projects` 判据是
+/// `active_turn_id.is_some() || status != Idle`。若放弃时只清占位而不把状态
+/// 置回 Idle，该会话就会被**永久**判定为忙：`driver_tick` 不再认领它，空闲
+/// runtime 回收也永远等不到它。界面停在「运行中」，而盘上 checkpoint 已经被
+/// 清掉，重启后连 interrupted 都报不出来。
+///
+/// 因此 `TurnEvent::Finished` 的消费方（`complete_session_turn_async`）必须同时完成
+/// 两件事：清占位、恢复 Idle。
+#[tokio::test]
+async fn sleep_hardening_finished_event_restores_idle() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (mut session, _receiver) = test_session(dir.path(), "thread-a");
+    session.active_turn_id = Some("turn-1".into());
+    *session.status.lock().unwrap() = ThreadStatus::Running;
+    let status = Arc::clone(&session.status);
+    let mut threads = threads_of(session);
+
+    let hub = crate::broadcast::Broadcaster::new();
+    let completed = crate::server::transport::complete_session_turn_async(
+        &mut threads,
+        &hub,
+        "thread-a",
+        "turn-1",
+    )
+    .await;
+
+    assert!(completed, "the placeholder belongs to this turn");
+    assert!(threads["thread-a"].active_turn_id.is_none());
+    assert_eq!(
+        *status.lock().unwrap(),
+        ThreadStatus::Idle,
+        "an abandoned turn must not keep the thread looking busy forever"
+    );
+}
+
+/// 同一个 abandon 收口也必须按身份回滚：别的 turn 占了位时不得动它的状态。
+#[tokio::test]
+async fn sleep_hardening_finished_event_spares_a_foreign_turn() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (mut session, _receiver) = test_session(dir.path(), "thread-a");
+    session.active_turn_id = Some("new".into());
+    *session.status.lock().unwrap() = ThreadStatus::Running;
+    let status = Arc::clone(&session.status);
+    let mut threads = threads_of(session);
+
+    let hub = crate::broadcast::Broadcaster::new();
+    let completed = crate::server::transport::complete_session_turn_async(
+        &mut threads,
+        &hub,
+        "thread-a",
+        "old",
+    )
+    .await;
+
+    assert!(!completed, "a foreign turn is not ours to settle");
+    assert_eq!(threads["thread-a"].active_turn_id.as_deref(), Some("new"));
+    assert_eq!(*status.lock().unwrap(), ThreadStatus::Running);
+}
