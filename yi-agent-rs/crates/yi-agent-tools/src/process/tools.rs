@@ -58,7 +58,7 @@ impl Tool for ProcessStartTool {
                 },
                 "name": {
                     "type": "string",
-                    "description": "Optional unique human-friendly process name."
+                    "description": "Optional unique human-friendly process name. Empty strings and whitespace-only names are treated as omitted."
                 },
                 "cwd": {
                     "type": "string",
@@ -77,7 +77,7 @@ impl Tool for ProcessStartTool {
                 },
                 "ready_pattern": {
                     "type": "string",
-                    "description": "Optional stdout/stderr substring that marks the process ready."
+                    "description": "Optional stdout/stderr substring that marks the process ready. An empty string is treated as omitted; nonempty whitespace patterns are preserved."
                 },
                 "ready_timeout_sec": {
                     "type": "integer",
@@ -193,7 +193,7 @@ impl Tool for ProcessReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read buffered stdout and stderr from a managed background process. Provide exactly one of process_id or name. Omit the other field; do not use an empty string as a placeholder."
+        "Read buffered stdout and stderr from a managed background process. Provide exactly one nonblank process_id or name. Omit the other field; empty strings and whitespace-only values are treated as omitted."
     }
 
     fn schema(&self) -> Value {
@@ -265,7 +265,7 @@ impl Tool for ProcessKillTool {
     }
 
     fn description(&self) -> &str {
-        "Kill a managed background process. Provide exactly one of process_id or name. Omit the other field; do not use an empty string as a placeholder."
+        "Kill a managed background process. Provide exactly one nonblank process_id or name. Omit the other field; empty strings and whitespace-only values are treated as omitted."
     }
 
     fn schema(&self) -> Value {
@@ -302,6 +302,10 @@ fn selector_from_args(
     process_id: Option<String>,
     name: Option<String>,
 ) -> Result<ProcessSelector, String> {
+    // Providers may fill unused optional string fields with blank placeholders.
+    // Count only nonblank selectors, without rewriting meaningful names or ids.
+    let process_id = process_id.filter(|value| !value.trim().is_empty());
+    let name = name.filter(|value| !value.trim().is_empty());
     match (process_id, name) {
         (Some(process_id), None) => Ok(ProcessSelector::Id(process_id)),
         (None, Some(name)) => Ok(ProcessSelector::Name(name)),
@@ -314,11 +318,11 @@ fn process_selector_schema(extra_properties: Value) -> Value {
     let mut properties = serde_json::json!({
         "process_id": {
             "type": "string",
-            "description": "Optional managed process id returned by process_start or process_list. Provide exactly one of process_id or name; omit name when using process_id."
+            "description": "Optional managed process id returned by process_start or process_list. Provide exactly one of process_id or name; omit name when using process_id. Empty strings and whitespace-only values are treated as omitted."
         },
         "name": {
             "type": "string",
-            "description": "Optional unique managed process name. Provide exactly one of process_id or name; omit process_id when using name."
+            "description": "Optional unique managed process name. Provide exactly one of process_id or name; omit process_id when using name. Empty strings and whitespace-only values are treated as omitted."
         }
     });
     if let (Some(base), Some(extra)) = (properties.as_object_mut(), extra_properties.as_object()) {
@@ -397,6 +401,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn process_start_ignores_blank_optional_strings() {
+        for name in ["", " \t\n", " named process "] {
+            let temp = TempDir::new().unwrap();
+            let manager = ProcessManager::new(temp.path().to_path_buf());
+            let start = ProcessStartTool::new(manager.clone());
+            let read = ProcessReadTool::new(manager.clone());
+            let result = start.call(serde_json::json!({
+                "command": "sleep 30", "name": name, "ready_pattern": "", "ready_timeout_sec": 0,
+            })).await;
+            if result.is_error {
+                manager.shutdown().await.unwrap();
+                panic!("blank optional fields should be omitted: {}", text(&result));
+            }
+            let output: Value = serde_json::from_str(text(&result)).unwrap();
+            let args = if name == " named process " {
+                serde_json::json!({"name": name, "process_id": ""})
+            } else {
+                serde_json::json!({"process_id": output["process_id"], "name": name})
+            };
+            let readable = read.call(args).await;
+            manager.shutdown().await.unwrap();
+            assert!(!readable.is_error, "{}", text(&readable));
+            assert_eq!(
+                output["ready"], false,
+                "empty readiness pattern must not mark ready"
+            );
+            assert_eq!(output["status"]["state"], "running");
+            assert!(output["start_warning"].is_null());
+            if name == " named process " {
+                assert_eq!(output["name"], name, "preserve meaningful spaces in names");
+            } else {
+                assert!(
+                    output["name"].is_null(),
+                    "blank name should be absent: {output}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_start_rejects_overflowing_readiness_timeout_before_spawn() {
+        let temp = TempDir::new().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let start = ProcessStartTool::new(manager.clone());
+        let attempt =
+            tokio::spawn(async move {
+                start.call(serde_json::json!({
+                "command": "sleep 30", "ready_pattern": "never", "ready_timeout_sec": u64::MAX,
+            })).await
+            })
+            .await;
+        let processes = manager.list();
+        manager.shutdown().await.unwrap();
+        let result = attempt.expect("overflowing timeout must return an error, not panic");
+        assert!(result.is_error, "{}", text(&result));
+        assert!(
+            text(&result).contains("ready_timeout_sec"),
+            "{}",
+            text(&result)
+        );
+        assert!(
+            processes.is_empty(),
+            "invalid timeout must not spawn a child"
+        );
+    }
+
+    #[tokio::test]
     async fn process_read_rejects_zero_max_bytes() {
         let temp = TempDir::new().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
@@ -415,8 +486,17 @@ mod tests {
 
     #[tokio::test]
     async fn process_selector_argument_contract() {
-        // 四种合法 kill 输入各用独立 manager/进程，不复用已终止实例。
-        for kill_case in ["name", "id", "name-with-null", "id-with-null"] {
+        // 每种合法 kill 输入各用独立 manager/进程，不复用已终止实例。
+        for kill_case in [
+            "name",
+            "id",
+            "name-with-null",
+            "id-with-null",
+            "name-with-empty",
+            "id-with-empty",
+            "name-with-whitespace",
+            "id-with-whitespace",
+        ] {
             let temp = TempDir::new().unwrap();
             let manager = ProcessManager::new(temp.path().to_path_buf());
             let start = ProcessStartTool::new(manager.clone());
@@ -440,6 +520,10 @@ mod tests {
                 serde_json::json!({"name": "selector-contract"}),
                 serde_json::json!({"process_id": id, "name": null}),
                 serde_json::json!({"name": "selector-contract", "process_id": null}),
+                serde_json::json!({"process_id": id, "name": ""}),
+                serde_json::json!({"name": "selector-contract", "process_id": "", "cursor": 0, "max_bytes": 18000}),
+                serde_json::json!({"process_id": id, "name": " \t\n"}),
+                serde_json::json!({"name": "selector-contract", "process_id": " \t\n"}),
             ];
             for args in valid_reads {
                 let result = read.call(args).await;
@@ -461,19 +545,37 @@ mod tests {
                     "exactly one",
                 ),
                 (
-                    serde_json::json!({"process_id": "", "name": "selector-contract"}),
+                    serde_json::json!({"process_id": " \t\n", "name": ""}),
                     "exactly one",
                 ),
                 (
-                    serde_json::json!({"process_id": id, "name": ""}),
+                    serde_json::json!({"process_id": "", "name": " \t\n"}),
                     "exactly one",
                 ),
                 (
                     serde_json::json!({"process_id": "", "name": ""}),
                     "exactly one",
                 ),
-                (serde_json::json!({"process_id": ""}), "process not found"),
-                (serde_json::json!({"name": ""}), "process not found"),
+                (serde_json::json!({"process_id": ""}), "exactly one"),
+                (serde_json::json!({"name": ""}), "exactly one"),
+                (serde_json::json!({"process_id": " \t\n"}), "exactly one"),
+                (serde_json::json!({"name": " \t\n"}), "exactly one"),
+                (
+                    serde_json::json!({"process_id": 7, "name": "selector-contract"}),
+                    "invalid arguments",
+                ),
+                (
+                    serde_json::json!({"process_id": id, "name": false}),
+                    "invalid arguments",
+                ),
+                (
+                    serde_json::json!({"process_id": "missing-process"}),
+                    "process not found",
+                ),
+                (
+                    serde_json::json!({"name": "missing-process"}),
+                    "process not found",
+                ),
             ];
             for (args, want) in invalid {
                 let before = manager
@@ -511,6 +613,14 @@ mod tests {
                     serde_json::json!({"name": "selector-contract", "process_id": null})
                 }
                 "id-with-null" => serde_json::json!({"process_id": id, "name": null}),
+                "name-with-empty" => {
+                    serde_json::json!({"name": "selector-contract", "process_id": ""})
+                }
+                "id-with-empty" => serde_json::json!({"process_id": id, "name": ""}),
+                "name-with-whitespace" => {
+                    serde_json::json!({"name": "selector-contract", "process_id": " \t\n"})
+                }
+                "id-with-whitespace" => serde_json::json!({"process_id": id, "name": " \t\n"}),
                 _ => unreachable!(),
             };
             let killed = kill.call(kill_args).await;

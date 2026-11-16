@@ -1,5 +1,13 @@
 # Bug 列表
 
+- [x] Process 空选择器占位误报冲突与相邻参数/读取缺陷（2026-11-16）— read/kill 在 exactly-one 前忽略空/纯空白；start 的空名称/空 readiness 按未指定；零读取预算拒绝、陈旧游标正确报 truncated、RPC 非法分页参数不静默回退、超大 readiness deadline 不 panic。实现：`yi-agent-tools/src/process/{tools,manager}.rs`、`yi-agent-app-server/src/rpc/process.rs`；判据：Process 43 项、provider schema 1 项、Process RPC 6 项回归通过。逐项先红后绿证据见 [审查记录](testing/process-tools-audit-2026-11-16.md)。未替换正在运行的 app。
+
+- [ ] Process 受管 waiter/kill 句柄竞争（源码审查，2026-11-16；尚未做 guardian barrier 实测）— `process/manager.rs::spawn_waiter` 在 managed `try_exit().await` 期间 take 掉唯一 child，kill 可能看到空句柄并先报 Killed；改为 clone watcher 的方向需用阻塞 TryWait 响应的真 guardian 回归证明 kill 返回时已完成整组终止。不得靠伪造本地 child 状态宣称复现。[证据](testing/process-tools-audit-2026-11-16.md#additional-audit-findings-not-fixed-in-this-patch)。
+
+- [ ] Process 受管 IPC 错误被当作退出、终止错误未回报（源码审查，2026-11-16）— `process/manager.rs::SpawnedChild::try_exit` 把 managed `Err(_)` 映射为 `Some(None)`；`terminate` 忽略 guardian 终止错误。IPC 失败不等于进程退出，需明确状态/错误传播政策并通过失效 guardian channel 回归验证，不在本轮参数兼容 patch 内推断修复。[证据](testing/process-tools-audit-2026-11-16.md#additional-audit-findings-not-fixed-in-this-patch)。
+
+- [ ] 桌面 ProcessDetail 终止失败无 catch、确认按钮不能重试（源码审查，2026-11-16）— `desktop/src/components/ProcessDetail.tsx` 的确认回调在设 submitted 后 await `onKill`，失败跳过关闭且无 rejection 处理；App callback 只有 try/finally。完成判据：加入失败后显示错误且可重试的真实组件测试，消除未处理 promise rejection；尚未实现。[证据](testing/process-tools-audit-2026-11-16.md#additional-audit-findings-not-fixed-in-this-patch)。
+
 - [ ] Session 仍可能内容不全、切出去再切回来才显示更多正文或状态（2026-11-08）。本轮独立复现了历史窗口补页停顿和 cold running 会话被 live 游标跳过旧历史；验证了切回补正文/摘要的机制，队列满丢帧有代码证据但未证明用户现场发生。首次补偿异常已观察，唯一根因仍需判别性用例。修复方向及完成判据见 [spec](superpowers/specs/2026-11-08-session-completeness-repair-design.md) §4–§8（D01–D09、S01–S12、R01–R05），证据见 [诊断记录](superpowers/reports/2026-11-08-session-completeness-diagnosis.md)。**Spec 已完成三轮复核并修订为 rev2，配套 [数据 Plan](superpowers/plans/2026-11-08-session-completeness-repair-impl.md)、[显示 Plan](superpowers/plans/2026-11-08-session-display-convergence-impl.md)、[复核记录](superpowers/reports/2026-11-08-session-completeness-spec-review.md) 已写出；未修代码、未部署**；以下旧 spacer/窗口 owner 缺陷不反勾、不替代本轮验收。
 
 - [x] 桌面端打开会话看到的不是最新内容、且长会话里「明明有内容但画面空白」（用户报告：「每次打开session，用户看到的内容不是最新的」「发一条消息后，切到别的session再切回来才能看到最新的内容」「会有很多数据没有显示在画面上。甚至有些session画面明明有内容但就是空白的」，并指出主要是渲染问题）。**两个独立的渲染缺陷，都在真实浏览器复现确认。**

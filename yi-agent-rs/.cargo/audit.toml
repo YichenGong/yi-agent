@@ -17,11 +17,8 @@ ignore = [
     # ===== A 类：等 cargo update 修（本波不动 lock）=====
     # 复查条件：cargo update 那一波执行后逐条删除，删完仍红说明 update 未覆盖到。
     "RUSTSEC-2026-0258",  # h2 0.4.15：unbounded empty DATA frames → 0.4.20
-    "RUSTSEC-2026-0338",  # quinn-proto 0.11.16：zero-length STREAM frame panic → 0.11.19
-    "RUSTSEC-2026-0339",  # quinn-proto 0.11.16：connection ID retirement 无界增长 → 0.11.19
-    "RUSTSEC-2026-0340",  # quinn-proto 0.11.16：最小 ACK delay 触发 panic → 0.11.19
-    "RUSTSEC-2026-0341",  # quinn-proto 0.11.16：stream reassembly 内存耗尽 → 0.11.19
-    "RUSTSEC-2026-0342",  # quinn-proto 0.11.16：零长 DATAGRAM 绕过接收缓冲上限 → 0.11.19
+    # quinn-proto 五条旧豁免已于 2026-11-16 随精确升级到 0.11.19 移除；
+    # 同次 quinn-udp 精确升级到 0.5.16，覆盖新发现的三条 QUIC 公告。
     "RUSTSEC-2026-0285",  # rustls 0.23.42：TLS1.3 握手消息跨加密层级被接受 → 0.23.46
     "RUSTSEC-2026-0346",  # rustls 0.23.42：Debug 实现泄漏会话密钥 → 0.23.46
     "RUSTSEC-2026-0348",  # rustls 0.23.42：brotli 证书解压可先吃 1 GiB → 0.23.46

@@ -13,6 +13,15 @@ use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{err_response, ok_response, write_response};
 
+/// Optional pagination fields are typed rather than silently defaulting malformed input.
+/// Parse the whole params object, deliberately ignoring thread/process metadata and
+/// unknown fields; optional null values retain the semantics of omitted fields.
+#[derive(serde::Deserialize)]
+struct ProcessReadOptions {
+    cursor: Option<u64>,
+    max_bytes: Option<usize>,
+}
+
 /// 处理本域的一个 RPC 请求。
 ///
 /// 返回 [`Flow::Continue`] 表示「本域已应答,主循环回到下一轮」(等价于搬移前臂
@@ -72,6 +81,7 @@ pub(crate) async fn handle(
                 .params
                 .get("process_id")
                 .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
                 .map(str::to_string)
             else {
                 write_response(
@@ -91,12 +101,23 @@ pub(crate) async fn handle(
                 .await?;
                 return Ok(Flow::Continue);
             };
-            let cursor = req.params.get("cursor").and_then(|v| v.as_u64());
-            let max_bytes = req
-                .params
-                .get("max_bytes")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(64 * 1024) as usize;
+            let options: ProcessReadOptions = match serde_json::from_value(req.params.clone()) {
+                Ok(options) => options,
+                Err(err) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(
+                            id,
+                            RpcError::invalid_params(format!("invalid read arguments: {err}")),
+                        ),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            let cursor = options.cursor;
+            let max_bytes = options.max_bytes.unwrap_or(64 * 1024);
             match session
                 .process_manager
                 .read(
@@ -146,6 +167,7 @@ pub(crate) async fn handle(
                 .params
                 .get("process_id")
                 .and_then(|v| v.as_str())
+                .filter(|value| !value.trim().is_empty())
                 .map(str::to_string)
             else {
                 write_response(

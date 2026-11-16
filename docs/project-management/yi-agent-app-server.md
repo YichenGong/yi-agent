@@ -352,3 +352,5 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
   `yi-agent-rs/crates/yi-agent-app-server/src/server/thread_index.rs:57`（`require_managed`），
   判据：`cargo test -p yi-agent-app-server --lib a_degraded_managed_conversation_reports_its_cause`、
   `--lib a_forwarded_cause_never_carries_the_capability`（后者钉住手写 `Debug` 的脱敏仍在）
+
+- [x] Process RPC 分页参数严格校验（2026-11-16）— `src/rpc/process.rs::ProcessReadOptions` 对 cursor/max_bytes 类型化反序列化，负数、非整数、错误类型不再静默退回快照/默认值；read/kill 空/纯空白 process_id 按缺失拒绝，显式 null 分页值按省略处理；manager 的零 budget 防护通过 RPC 回 `invalid_params`。判据：`cargo test -p yi-agent-app-server --all-features --lib server::tests::process::process_`（6 passed；`process_list_and_read_observe_the_managers_the_factory_handed_over` 覆盖 6 组非法分页输入，先红于负游标返回成功快照）。[审查与证据](../testing/process-tools-audit-2026-11-16.md)。

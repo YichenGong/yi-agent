@@ -525,8 +525,12 @@ impl ProcessManager {
 
     pub async fn start(
         self: &Arc<Self>,
-        opts: ProcessStartOptions,
+        mut opts: ProcessStartOptions,
     ) -> Result<ProcessStartResult, String> {
+        // Optional blank names cannot be selected; an empty readiness substring
+        // would match even a process with no output. Treat these as omitted.
+        opts.name = opts.name.filter(|name| !name.trim().is_empty());
+        opts.ready_pattern = opts.ready_pattern.filter(|pattern| !pattern.is_empty());
         let command = opts.command.trim();
         if command.is_empty() {
             return Err("process command cannot be empty".into());
@@ -537,10 +541,15 @@ impl ProcessManager {
         if let Some(reason) = blocklist::is_blocked(command) {
             return Err(format!("blocked command: {reason}"));
         }
-        if opts.name.as_deref().is_some_and(str::is_empty) {
-            return Err("process name cannot be empty".into());
-        }
 
+        // A timeout is only used when a nonempty readiness pattern is requested.
+        if opts.ready_pattern.is_some()
+            && time::Instant::now()
+                .checked_add(Duration::from_secs(opts.ready_timeout_sec.unwrap_or(10)))
+                .is_none()
+        {
+            return Err("ready_timeout_sec is too large".into());
+        }
         let cwd = self.resolve_cwd(opts.cwd.as_ref())?;
         let (program, args) = self
             .sandbox
@@ -746,6 +755,9 @@ impl ProcessManager {
         cursor: Option<u64>,
         max_bytes: usize,
     ) -> Result<ProcessReadResult, String> {
+        if max_bytes == 0 {
+            return Err("max_bytes must be greater than 0".into());
+        }
         let process_id = self.selector_to_id(&selector)?;
         let processes = self.lock_processes();
         let process = processes
@@ -775,7 +787,7 @@ impl ProcessManager {
                 let floor = process.stdout.loss_floor().max(process.stderr.loss_floor());
                 let start = requested.max(floor);
                 let data_lost =
-                    process.stdout.lost_before(start) || process.stderr.lost_before(start);
+                    process.stdout.lost_before(requested) || process.stderr.lost_before(requested);
 
                 let available = process.output_cursor.saturating_sub(start) as usize;
                 let window = max_bytes.min(available);
@@ -1113,7 +1125,9 @@ impl ProcessManager {
         if self.output_contains(process_id, pattern) {
             return true;
         }
-        let deadline = time::Instant::now() + timeout;
+        let Some(deadline) = time::Instant::now().checked_add(timeout) else {
+            return false;
+        };
         loop {
             let now = time::Instant::now();
             if now >= deadline {
@@ -1680,6 +1694,68 @@ mod tests {
         // 只保留 4 字节会切在"文"中间,必须往前退到"字"。
         let page = buf.read_tail(4);
         assert_eq!(page.text, "字");
+    }
+
+    #[tokio::test]
+    async fn manager_read_reports_loss_before_retained_window() {
+        for stream in [StreamKind::Stdout, StreamKind::Stderr] {
+            let temp = tempfile::tempdir().unwrap();
+            let manager = ProcessManager::new(temp.path().to_path_buf());
+            let started = manager
+                .start(start_options("sleep 30", "trimmed"))
+                .await
+                .unwrap();
+            {
+                let mut processes = manager.lock_processes();
+                let process = processes.get_mut(&started.process_id).unwrap();
+                process.stdout = StreamRingBuffer::new(4);
+                process.stderr = StreamRingBuffer::new(4);
+            }
+            manager.append_output(&started.process_id, stream, b"abcdef");
+            let stale = manager
+                .read(ProcessSelector::Id(started.process_id.clone()), Some(0), 2)
+                .await
+                .unwrap();
+            let fresh = manager
+                .read(ProcessSelector::Id(started.process_id), Some(2), 2)
+                .await
+                .unwrap();
+            manager.shutdown().await.unwrap();
+
+            assert_eq!(format!("{}{}", stale.stdout, stale.stderr), "cd");
+            assert_eq!(stale.next_cursor, 4);
+            assert!(
+                stale.truncated,
+                "discarded prefix must be reported: {stale:?}"
+            );
+            assert!(
+                !fresh.truncated,
+                "reading from retained boundary loses no bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_read_rejects_zero_max_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let started = manager
+            .start(start_options("sleep 30", "zero-budget"))
+            .await
+            .unwrap();
+        manager.append_output(&started.process_id, StreamKind::Stdout, b"output");
+        let snapshot = manager
+            .read(ProcessSelector::Id(started.process_id.clone()), None, 0)
+            .await;
+        let page = manager
+            .read(ProcessSelector::Id(started.process_id), Some(0), 0)
+            .await;
+        manager.shutdown().await.unwrap();
+
+        for result in [snapshot, page] {
+            let err = result.expect_err("zero byte reads must fail rather than stall the cursor");
+            assert!(err.contains("max_bytes must be greater than 0"), "{err}");
+        }
     }
 
     #[tokio::test]
