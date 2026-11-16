@@ -390,6 +390,34 @@ async fn process_list_is_empty_for_a_fresh_thread_and_for_an_unknown_one() {
 }
 
 #[tokio::test]
+async fn process_rpc_treats_blank_process_ids_as_missing() {
+    let mut h = Harness::new();
+    let thread_id = start_thread(&mut h).await;
+    let mut id = 10;
+    for method in ["process/read", "process/kill"] {
+        for process_id in ["", " \t\n"] {
+            h.send(
+                &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id, "method": method,
+                    "params": {"thread_id": thread_id, "process_id": process_id}
+                })
+                .to_string(),
+            )
+            .await;
+            let response = read_response(&mut h, id).await;
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert_eq!(
+                response["error"]["message"], "missing process_id",
+                "{response}"
+            );
+            assert!(response["result"].is_null(), "{response}");
+            id += 1;
+        }
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn process_read_reports_an_unknown_process_as_an_error() {
     let mut h = Harness::new();
     let thread_id = start_thread(&mut h).await;
@@ -500,6 +528,56 @@ async fn process_list_and_read_observe_the_managers_the_factory_handed_over() {
     let second = read_response(&mut h, 5).await;
     assert!(second["error"].is_null(), "{second}");
     assert_eq!(second["result"]["stdout"].as_str().unwrap(), "", "{second}");
+
+    // 显式 null 仍等同未指定，额外字段不影响合法分页读取。
+    for (index, extra) in [
+        serde_json::json!({"cursor": null}),
+        serde_json::json!({"max_bytes": null}),
+        serde_json::json!({"cursor": null, "max_bytes": null, "client_note": "ignored"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 10 + index as u64;
+        let mut params =
+            serde_json::json!({"thread_id": thread_id, "process_id": started.process_id});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        h.send(&serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "process/read", "params": params}).to_string()).await;
+        let response = read_response(&mut h, id).await;
+        assert!(response["error"].is_null(), "{response}");
+        assert_eq!(response["result"]["stdout"], "alpha", "{response}");
+    }
+
+    // 非法分页参数必须报错，不能静默退回快照或默认预算。
+    for (index, extra) in [
+        serde_json::json!({"cursor": -1}),
+        serde_json::json!({"cursor": "3"}),
+        serde_json::json!({"cursor": 2.5}),
+        serde_json::json!({"max_bytes": -5}),
+        serde_json::json!({"max_bytes": "abc"}),
+        serde_json::json!({"max_bytes": 0}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 20 + index as u64;
+        let mut params =
+            serde_json::json!({"thread_id": thread_id, "process_id": started.process_id});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        h.send(&serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "process/read", "params": params}).to_string()).await;
+        let response = read_response(&mut h, id).await;
+        assert_eq!(
+            response["error"]["code"], -32602,
+            "invalid read parameters: {response}"
+        );
+        assert!(response["result"].is_null(), "{response}");
+    }
 
     let _ = held.shutdown().await;
     h.shutdown().await;
