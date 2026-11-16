@@ -34,7 +34,7 @@
 - [x] Update module completion criteria and index counts.
 - [x] Run `cargo fmt --all`, targeted tests, and independent diff review (including RPC follow-up review; no blocking findings).
 - [x] Obtain a passing complete `just ci` run. On latest baseline `54e5b523`, 6,523 normal and 50 slow tests plus all gates passed (exit 0). Final audit used local advisory cache after online retries failed; see audit document for the qualification.
-- [ ] Commit with `fix: normalize blank process selectors`, merge with `git merge --no-ff fix/process-empty-selector`, re-run `just ci`, and remove the merged worktree/branch. User explicitly requested the merge. Reclaim only confirmed inactive build garbage via `just reclaim`.
+- [x] Commit with `fix: normalize blank process selectors` (`6e54268d`), merge with `git merge --no-ff fix/process-empty-selector` (`5e52fae9`), and re-run complete `just ci` on `main` (exit 0). User explicitly requested the merge. Final worktree/branch cleanup follows the documentation-only verification-record merge; no further code changes or recompilation are needed.
 
 ### Task 3: Unblock required integration without bypassing CI
 
@@ -42,4 +42,4 @@
 - [x] Reproduce baseline audit failure and precisely upgrade existing `quinn-proto` to 0.11.19 and `quinn-udp` to 0.5.16; remove five covered old quinn-proto exemptions and add none.
 - [x] Confirm `just audit` returns 0 and default resolved dependency MSRV remains 1.89 (updated packages require 1.85); no `rust-version` bump needed.
 - [x] Record the upgrade in the CI module and synchronize index counts.
-- [ ] Confirm full pre-merge CI and post-merge CI pass before final completion.
+- [x] Confirm full pre-merge CI and post-merge CI pass before final completion (both exit 0; each includes 6,523 normal and 50 slow tests). Both final audits used the established local advisory-cache fallback after online retries failed; see audit document for the qualification.
