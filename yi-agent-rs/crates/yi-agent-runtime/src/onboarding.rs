@@ -283,6 +283,9 @@ fn failure(error: yi_agent_core::ProviderError) -> ConnectionOutcome {
         ProviderError::Auth(_) => "API 密钥无效或无权限".to_string(),
         ProviderError::InvalidRequest(_) => "模型标识不被该地址接受".to_string(),
         ProviderError::RateLimited => "请求过于频繁，请稍后重试".to_string(),
+        ProviderError::Connection(message) => {
+            format!("连接中断：{}", truncate(&message, 120))
+        }
         ProviderError::Network(message) => {
             let lower = message.to_ascii_lowercase();
             if lower.contains("timed out") || lower.contains("timeout") {

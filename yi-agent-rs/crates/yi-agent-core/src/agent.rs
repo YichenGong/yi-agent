@@ -992,9 +992,12 @@ fn retryable_provider_error_cause(error: &ProviderError) -> Option<RetryCause> {
         ProviderError::RateLimited => Some(RetryCause::RateLimited),
         ProviderError::Server(_) => Some(RetryCause::ServerError),
         ProviderError::Network(_) => Some(RetryCause::NetworkError),
-        ProviderError::Auth(_) | ProviderError::InvalidRequest(_) | ProviderError::Stream(_) => {
-            None
-        }
+        // Task 1 only introduces the classification; the retry policy for a
+        // connection break belongs to the agent loop change.
+        ProviderError::Connection(_)
+        | ProviderError::Auth(_)
+        | ProviderError::InvalidRequest(_)
+        | ProviderError::Stream(_) => None,
     }
 }
 
@@ -1548,9 +1551,9 @@ async fn think_phase(
         //
         // `Failed(Network)` is a load-bearing shorthand for "the request
         // deadline elapsed": the providers only classify a *timeout* as
-        // `Network` here, and keep every other transport break as `Stream`.
-        // Widening that classification would silently start retrying
-        // connection resets, which the design explicitly excludes.
+        // `Network` here, and keep every other transport break as
+        // `Connection`. Widening `Network` would silently start retrying true
+        // connection resets as deadlines.
         let retry_cause = match &attempt.1 {
             StreamEnd::Stopped(StopReason::Stalled) => Some(RetryCause::IdleStall),
             StreamEnd::Failed(ProviderError::Network(_)) => Some(RetryCause::RequestTimeout),

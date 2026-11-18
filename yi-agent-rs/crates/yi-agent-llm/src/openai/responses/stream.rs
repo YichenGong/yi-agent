@@ -43,24 +43,25 @@ where
     }
 
     fn parse_frame(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ProviderError> {
-        let data: Value = match serde_json::from_str(&frame.data) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(
-                    provider = "openai-responses",
-                    error = %e,
-                    data = %frame.data,
-                    "dropping malformed SSE JSON frame"
-                );
-                return Ok(vec![]);
-            }
-        };
+        let data: Value = serde_json::from_str(&frame.data).map_err(|e| {
+            // A malformed frame used to be dropped silently. That turns a broken
+            // stream into "ended without stop", losing both the cause and any
+            // chance of a classified retry.
+            self.stopped = true;
+            ProviderError::Stream(format!("invalid SSE JSON: {e}; data: {}", frame.data))
+        })?;
 
         Ok(self.map_data(&data))
     }
 
     /// 按 `data.type` 分派一帧。未知类型一律忽略（协议演进时保持宽容）。
     fn map_data(&mut self, data: &Value) -> Vec<ProviderEvent> {
+        // Once the stream reached a terminal state, nothing later may be
+        // surfaced: a failure followed by a stray delta or a success stop would
+        // make a broken response look whole.
+        if self.stopped {
+            return Vec::new();
+        }
         let mut events = Vec::new();
         let ty = data.get("type").and_then(Value::as_str).unwrap_or_default();
 
@@ -191,9 +192,6 @@ where
                 }
             }
             "response.completed" => {
-                if self.stopped {
-                    return events;
-                }
                 self.stopped = true;
 
                 // Usage 必须先于 Stop：下游一旦收到 Stop 就收口，晚到的 Usage 会丢。
@@ -207,6 +205,62 @@ where
                 events.push(ProviderEvent::Stop {
                     reason: StopReason::EndTurn,
                 });
+            }
+            // A failed response is a terminal transport/protocol failure, not a
+            // successful turn. It used to be ignored, so the stream closed
+            // without stop and the real cause disappeared.
+            "response.failed" => {
+                self.stopped = true;
+                events.push(ProviderEvent::StreamError(
+                    crate::stream_error::classify_stream_error(
+                        data.get("response")
+                            .and_then(|response| response.get("error"))
+                            .unwrap_or(&Value::Null),
+                    ),
+                ));
+            }
+            // Top-level error events are reported the same way.
+            "error" => {
+                self.stopped = true;
+                events.push(ProviderEvent::StreamError(
+                    crate::stream_error::classify_stream_error(
+                        data.get("error").unwrap_or(&Value::Null),
+                    ),
+                ));
+            }
+            // `response.incomplete` is a legitimate stop with an explanation:
+            // hitting the output-token cap is not a failure, and the agent loop
+            // already continues after `MaxTokens`.
+            "response.incomplete" => {
+                self.stopped = true;
+
+                if let Some(usage) = data
+                    .get("response")
+                    .and_then(|r| r.get("usage"))
+                    .filter(|u| !u.is_null())
+                {
+                    events.push(ProviderEvent::Usage(usage_from(usage)));
+                }
+                let reason = data
+                    .get("response")
+                    .and_then(|response| response.get("incomplete_details"))
+                    .and_then(|details| details.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match reason {
+                    "max_output_tokens" => events.push(ProviderEvent::Stop {
+                        reason: StopReason::MaxTokens,
+                    }),
+                    "content_filter" => events.push(ProviderEvent::Stop {
+                        reason: StopReason::Other("content_filter".to_string()),
+                    }),
+                    // An incomplete response with no explanation must not become
+                    // a successful stop: nothing tells the caller the answer is
+                    // whole.
+                    _ => events.push(ProviderEvent::StreamError(ProviderError::Stream(format!(
+                        "response ended incomplete: {reason}"
+                    )))),
+                }
             }
             // created / in_progress / content_part.* / output_text.done 等一律忽略。
             _ => {
@@ -290,6 +344,19 @@ mod tests {
         collect_chunks(&[body.as_bytes()]).await
     }
 
+    /// Stream items verbatim: an error frame is data under test, not a panic.
+    async fn collect_results(body: &str) -> Vec<Result<ProviderEvent, ProviderError>> {
+        let inner = stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::copy_from_slice(
+            body.as_bytes(),
+        ))]);
+        let mut s = ResponsesStream::new(inner);
+        let mut out = Vec::new();
+        while let Some(item) = s.next().await {
+            out.push(item);
+        }
+        out
+    }
+
     async fn collect_chunks(chunks: &[&[u8]]) -> Vec<ProviderEvent> {
         let inner = stream::iter(
             chunks
@@ -348,6 +415,126 @@ mod tests {
             matches!(&events[1], ProviderEvent::ToolUseDelta{ id, partial_json } if id == "call_1" && partial_json == "{}")
         );
         assert!(matches!(&events[2], ProviderEvent::ToolUseEnd{ id } if id == "call_1"));
+    }
+
+    #[tokio::test]
+    async fn failed_response_preserves_server_error() {
+        let events = collect_results(
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"overloaded\"}}}\n\n",
+        )
+        .await;
+        assert!(
+            matches!(events.as_slice(), [Ok(ProviderEvent::StreamError(ProviderError::Server(message)))] if message.contains("overloaded")),
+            "events: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_response_falls_back_to_a_nested_error_object() {
+        // Some gateways send `response.error` instead of `response.error.code`.
+        let events = collect_results(
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"capacity\",\"code\":\"server_error\"}}}\n\n",
+        )
+        .await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(ProviderEvent::StreamError(ProviderError::Server(_)))]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn top_level_error_event_is_surfaced() {
+        let events = collect_results(
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"code\":\"server_error\",\"message\":\"boom\"}}\n\n",
+        )
+        .await;
+        assert!(
+            matches!(events.as_slice(), [Ok(ProviderEvent::StreamError(ProviderError::Server(m)))] if m.contains("boom")),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_never_emits_a_successful_stop() {
+        let events = collect_results(
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"x\"}}}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        )
+        .await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|item| matches!(item, Ok(ProviderEvent::Stop { .. }))),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_max_output_tokens_emits_a_length_stop_with_usage_first() {
+        let events = collect_results(
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\n\n",
+        )
+        .await;
+        let events: Vec<ProviderEvent> = events.into_iter().map(|item| item.expect("ok")).collect();
+        assert!(
+            matches!(&events[0], ProviderEvent::Usage(usage) if usage.output_tokens == 4),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[1],
+                ProviderEvent::Stop {
+                    reason: StopReason::MaxTokens
+                }
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_content_filter_is_a_terminal_stop_not_a_retry() {
+        let events = collect_results(
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
+        )
+        .await;
+        let events: Vec<ProviderEvent> = events.into_iter().map(|item| item.expect("ok")).collect();
+        assert!(
+            matches!(
+                &events[0],
+                ProviderEvent::Stop {
+                    reason: StopReason::Other(_)
+                }
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_without_details_is_an_error_not_a_successful_stop() {
+        let events =
+            collect_results("data: {\"type\":\"response.incomplete\",\"response\":{}}\n\n").await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        assert!(
+            matches!(
+                &events[0],
+                Ok(ProviderEvent::StreamError(ProviderError::Stream(_)))
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_frame_is_a_stream_error_not_a_silent_drop() {
+        let events = collect_results("data: not json\n\n").await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        assert!(
+            matches!(&events[0], Err(ProviderError::Stream(message)) if message.contains("invalid SSE JSON")),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -484,14 +671,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drops_malformed_json_frame_without_killing_stream() {
+    async fn a_malformed_frame_terminates_the_stream_with_a_stream_error() {
+        // A dropped frame silently turns a broken stream into "ended without
+        // stop", losing the cause. The failure must be reported instead.
         let body = "event: response.output_text.delta\n\
             data: not json\n\n\
             event: response.output_text.delta\n\
             data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n";
-        let events = collect(body).await;
+        let events = collect_results(body).await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
         assert!(
-            matches!(&events[0], ProviderEvent::TextDelta(t) if t == "ok"),
+            matches!(&events[0], Err(ProviderError::Stream(message)) if message.contains("invalid SSE JSON")),
             "events: {events:?}"
         );
     }

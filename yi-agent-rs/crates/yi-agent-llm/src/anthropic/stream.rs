@@ -264,12 +264,13 @@ where
             }
             "message_stop" | "ping" => Ok(None),
             "error" => {
-                let msg = data
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error");
-                Err(ProviderError::Stream(msg.to_string()))
+                // The protocol reports failures as `error.type` (`overloaded_error`,
+                // `rate_limit_error`, ...). Mapping them all to `Stream` erased the
+                // difference between "the server is momentarily overloaded" and
+                // "this key is wrong", so a transient fault could never be retried.
+                Err(crate::stream_error::classify_stream_error(
+                    data.get("error").unwrap_or(&Value::Null),
+                ))
             }
             _ => Ok(None),
         }
@@ -486,8 +487,74 @@ mod tests {
         let events = collect_events(vec![bytes.as_slice()]).await;
         assert_eq!(events.len(), 1);
         match &events[0] {
-            Err(ProviderError::Stream(msg)) => assert_eq!(msg, "overloaded"),
+            // The type is absent from this frame, so it cannot be classified
+            // further; the message still carries the upstream text.
+            Err(ProviderError::Stream(msg)) => assert!(msg.contains("overloaded"), "got: {msg}"),
             _ => panic!("expected Stream error"),
+        }
+    }
+
+    #[tokio::test]
+    async fn classifies_overloaded_error_as_a_server_fault() {
+        let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        let bytes = body.to_string().into_bytes();
+        let events = collect_events(vec![bytes.as_slice()]).await;
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            Err(ProviderError::Server(msg)) => {
+                assert!(msg.contains("Overloaded"), "diagnostics: {msg}");
+                assert!(msg.contains("overloaded_error"), "diagnostics: {msg}");
+            }
+            other => panic!("expected a Server error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn classifies_an_api_error_as_a_server_fault() {
+        let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}\n\n";
+        let bytes = body.to_string().into_bytes();
+        let events = collect_events(vec![bytes.as_slice()]).await;
+        assert!(
+            matches!(&events[0], Err(ProviderError::Server(_))),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn classifies_rate_limit_and_auth_errors() {
+        for (error_type, expected) in [
+            ("rate_limit_error", "rate"),
+            ("authentication_error", "auth"),
+            ("permission_error", "auth"),
+            ("invalid_request_error", "invalid"),
+        ] {
+            let body = format!(
+                "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{error_type}\",\"message\":\"m\"}}}}\n\n"
+            );
+            let events = collect_events(vec![body.as_bytes()]).await;
+            let ok = matches!(
+                (expected, &events[0]),
+                ("rate", Err(ProviderError::RateLimited))
+                    | ("auth", Err(ProviderError::Auth(_)))
+                    | ("invalid", Err(ProviderError::InvalidRequest(_)))
+            );
+            assert!(ok, "{error_type} -> {expected}, got {:?}", events[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_error_type_stays_terminal_but_keeps_its_diagnostics() {
+        let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"mystery_error\",\"message\":\"what\"}}\n\n";
+        let bytes = body.to_string().into_bytes();
+        let events = collect_events(vec![bytes.as_slice()]).await;
+        match &events[0] {
+            Err(ProviderError::Stream(msg)) => {
+                assert!(
+                    msg.contains("mystery_error") && msg.contains("what"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("an unknown error must stay a Stream error, got {other:?}"),
         }
     }
 

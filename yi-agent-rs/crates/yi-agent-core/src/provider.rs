@@ -210,6 +210,12 @@ pub struct ProviderResponse {
 pub enum ProviderError {
     #[error("network error: {0}")]
     Network(String),
+    /// A non-timeout connection break: the peer reset or the stream ended
+    /// before the protocol produced a terminal event. Kept apart from
+    /// [`ProviderError::Network`], which the agent loop treats as a request
+    /// deadline; conflating them would misreport a reset as a timeout.
+    #[error("connection error: {0}")]
+    Connection(String),
     #[error("authentication failed: {0}")]
     Auth(String),
     #[error("rate limited")]
@@ -1239,6 +1245,10 @@ mod tests {
         assert_eq!(
             ProviderError::Network("conn refused".into()).to_string(),
             "network error: conn refused"
+        );
+        assert_eq!(
+            ProviderError::Connection("reset by peer".into()).to_string(),
+            "connection error: reset by peer"
         );
         assert_eq!(
             ProviderError::Auth("bad key".into()).to_string(),

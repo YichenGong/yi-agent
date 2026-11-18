@@ -724,7 +724,14 @@ impl WorkerWorkspaceRegistry for DaemonWorkspaceService {
 
 fn provider_retry_failure(error: &AgentError) -> Option<RetryFailure> {
     match error {
-        AgentError::Provider(ProviderError::Network(_)) => Some(RetryFailure::ProviderNetwork),
+        // A connection break is a transport condition, like `Network`: the
+        // runtime retry boundary already retries it within its attempt budget.
+        // (The core agent loop treats `Connection` as terminal for now; this
+        // mapping only preserves the pre-existing behaviour of non-timeout
+        // transport failures, which used to arrive here as `Stream`.)
+        AgentError::Provider(ProviderError::Network(_) | ProviderError::Connection(_)) => {
+            Some(RetryFailure::ProviderNetwork)
+        }
         AgentError::Provider(ProviderError::RateLimited) => Some(RetryFailure::ProviderRateLimited),
         AgentError::Provider(ProviderError::Server(_)) => Some(RetryFailure::ProviderServer),
         AgentError::Provider(ProviderError::Stream(_)) => Some(RetryFailure::ProviderStream),

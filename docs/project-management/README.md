@@ -10,7 +10,7 @@
 | 模块 | 完成 / 总计 | 详情 |
 |---|---|---|
 | yi-agent-core | 29 / 30 | [详情](./yi-agent-core.md) |
-| yi-agent-llm | 12 / 15 | [详情](./yi-agent-llm.md) |
+| yi-agent-llm | 14 / 17 | [详情](./yi-agent-llm.md) |
 | yi-agent-tools | 29 / 29 | [详情](./yi-agent-tools.md) |
 | yi-agent-skills | 9 / 9 | [详情](./yi-agent-skills.md) |
 | yi-agent-tui | 51 / 54 | [详情](./yi-agent-tui.md) · [旁问修复 spec](../superpowers/specs/2026-11-05-side-conversation-repair-design.md) |
