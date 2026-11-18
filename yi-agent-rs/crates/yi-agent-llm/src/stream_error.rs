@@ -60,9 +60,13 @@ enum Class {
 /// 2. `Auth` / `InvalidRequest` — deterministic conditions never become
 ///    retryable, even when a broad `rate_limit`/`server` label sits beside them.
 /// 3. `Server` / `RateLimited` — capacity conditions.
-/// 4. A generic placeholder (`error`, `invalid_request_error`, `unknown_error`)
-///    is only taken when nothing else is known; a precise `code` is preferred,
-///    but a generic `code` must never shadow a precise `type`.
+/// 4. A generic placeholder (`error`, `unknown_error`) is only taken when
+///    nothing else is known; a precise `code` is preferred, but a generic
+///    `code` must never shadow a precise `type`. (`invalid_request_error` is
+///    **not** a placeholder in this list: as a label it names a deterministic
+///    parameter error, so step 2 claims it before this step is reached. OpenAI
+///    does attach it as the `code` of an otherwise generic 400 frame, which is
+///    exactly why it must be classified at step 2 rather than lumped in here.)
 /// 5. Nothing recognised -> [`ProviderError::Stream`] (terminal).
 ///
 /// The upstream `message` is folded into the diagnostics string of every
@@ -483,6 +487,46 @@ mod tests {
                 assert!(message.contains("what"), "{message}");
             }
             other => panic!("an unknown error must stay terminal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_carrying_variant_keeps_every_structured_discriminator() {
+        // Task 1 minor M: only `Server` had a diagnostics-payload assertion.
+        // The payload matters for the other label-carrying variants too: an
+        // operator needs the original code/type/status whether the failure is
+        // deterministic (`Auth`, `InvalidRequest`) or terminal-unknown.
+        let cases = [
+            (
+                json!({"code": "invalid_api_key", "type": "authentication_error", "status": "401", "message": "bad key"}),
+                "auth",
+            ),
+            (
+                json!({"code": "context_length_exceeded", "type": "invalid_request_error", "status": "400", "message": "too long"}),
+                "invalid request",
+            ),
+        ];
+        for (frame, label) in cases {
+            match classify_stream_error(&frame) {
+                ProviderError::Auth(diagnostics) | ProviderError::InvalidRequest(diagnostics) => {
+                    let code = frame["code"].as_str().unwrap();
+                    let kind = frame["type"].as_str().unwrap();
+                    let status = frame["status"].as_str().unwrap();
+                    let message = frame["message"].as_str().unwrap();
+                    for expected in [
+                        format!("code={code}"),
+                        format!("type={kind}"),
+                        format!("status={status}"),
+                        message.to_string(),
+                    ] {
+                        assert!(
+                            diagnostics.contains(&expected),
+                            "{label}: diagnostics lost {expected:?}: {diagnostics}"
+                        );
+                    }
+                }
+                other => panic!("{label}: expected a payload-carrying variant, got {other:?}"),
+            }
         }
     }
 

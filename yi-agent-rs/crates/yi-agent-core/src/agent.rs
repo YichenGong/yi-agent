@@ -4970,6 +4970,13 @@ mod tests {
                 .any(|m| m.role == Role::Assistant),
             "no failed partial may be committed"
         );
+        // A spent budget ends the run exactly once, through the Error above —
+        // never an additional Done. Without this, a double terminal event
+        // (Error *and* Done) would still satisfy every other assertion.
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "an exhausted retry budget must not also report Done: {events:?}"
+        );
     }
 
     /// A rejection before the response and failures inside the response draw
@@ -5145,6 +5152,124 @@ mod tests {
         )));
     }
 
+    /// The *stall* limit governs the in-stream request-deadline path, so a
+    /// non-default non-zero value must bound it directly. Every attempt fails
+    /// with `Network`, exactly as a real request deadline arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_non_default_stall_limit_bounds_stream_timeout_retries() {
+        let failure = || {
+            vec![ProviderEvent::StreamError(ProviderError::Network(
+                "stream error: timed out".into(),
+            ))]
+        };
+        // Extra identical scripts so an accidental third call would be visible
+        // in `calls()` rather than silently falling back to a default stop.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            failure(),
+            failure(),
+            failure(),
+            failure(),
+        ]));
+        let config = AgentConfig {
+            think_stall_retry_limit: 1,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config);
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(
+            provider.calls(),
+            2,
+            "attempt 1 plus one retry, then the budget is spent"
+        );
+        let retries: Vec<(u16, u16, RetryCause)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry {
+                    attempt,
+                    max,
+                    cause,
+                    ..
+                } => Some((*attempt, *max, *cause)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retries,
+            vec![(1, 1, RetryCause::RequestTimeout)],
+            "exactly one notice, caused by the deadline, with the configured bound: {events:?}"
+        );
+        match events.last() {
+            Some(AgentEvent::Done {
+                reason: DoneReason::Interrupted { reason },
+            }) => assert_eq!(reason, "request timeout after 1 retries"),
+            other => panic!("expected the established interruption, got: {other:?}"),
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::Done { .. }))
+                .count(),
+            1,
+            "the spent budget must end the run exactly once: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Error(_))),
+            "a request deadline keeps its Interrupted wording, not an Error: {events:?}"
+        );
+        assert!(
+            !agent
+                .session()
+                .messages()
+                .iter()
+                .any(|m| m.role == Role::Assistant),
+            "no failed partial may be committed"
+        );
+    }
+
+    /// A success sitting behind the bound must never be fetched: with
+    /// `think_stall_retry_limit = 1` the run stops after the second failure even
+    /// though the provider would answer cleanly on the third call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stall_retry_bound_is_not_exceeded_when_a_later_call_would_succeed() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::StreamError(ProviderError::Network(
+                "stream error: timed out".into(),
+            ))],
+            vec![ProviderEvent::StreamError(ProviderError::Network(
+                "stream error: timed out".into(),
+            ))],
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let config = AgentConfig {
+            think_stall_retry_limit: 1,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config);
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(
+            provider.calls(),
+            2,
+            "the available third (successful) call must NOT be made"
+        );
+        assert!(
+            !format!("{:?}", agent.session().messages()).contains("fresh"),
+            "an unissued retry's content cannot be in the session"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::Interrupted { reason },
+            }) if reason == "request timeout after 1 retries"
+        ));
+    }
+
     /// Cancelling during a stream-failure backoff stops the run promptly.
     #[tokio::test(flavor = "multi_thread")]
     async fn agent_cancels_during_stream_failure_backoff() {
@@ -5193,6 +5318,14 @@ mod tests {
         assert!(
             !events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
             "a cancelled run must not also report Done"
+        );
+        // A cancelled run must not report the failure it was backing off from
+        // either: cancellation ends the turn, it is not an error. The
+        // request-time path has the symmetric assertion; pin it here too so a
+        // future refactor cannot fold a cancel into the error branch.
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Error(_))),
+            "a cancelled run must not also report an Error, got: {events:?}"
         );
     }
 
