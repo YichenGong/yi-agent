@@ -117,7 +117,7 @@ git commit -m "fix: classify provider stream failures"
 - Consumes: Task 1 的 `ProviderError::Connection(String)` 及协议分类；现有 `retryable_provider_error_cause(&ProviderError) -> Option<RetryCause>`、`stall_backoff_delay`、`AgentEvent::ProviderRetry`。
 - Produces: 临时流内失败遵守共享 retry budget；无 Stop EOF 为 `StreamEnd::Failed(ProviderError::Connection(...))`；超时保持 RequestTimeout 提示，Connection 使用既有 NetworkError 提示。
 
-- [ ] **Step 1: 写 core 回归用例、证明 red**
+- [x] **Step 1: 写 core 回归用例、证明 red**
 
 复用 ScriptedProvider、fast_stall_config、collect_events_async。示例：
 
@@ -144,7 +144,7 @@ cargo test --all-features -p yi-agent-core --lib agent_retries_a_stream_server_e
 
 预期 FAIL，其他回归先red再green；不能只更改旧断言而不执行。
 
-- [ ] **Step 2: 最小实现有界策略**
+- [x] **Step 2: 最小实现有界策略**
 
 ```rust
 ProviderError::Connection(_) => Some(RetryCause::NetworkError),
@@ -154,7 +154,7 @@ ProviderError::Connection(_) => Some(RetryCause::NetworkError),
 
 在 accumulator 缺 Stop 的 EOF 分支返回 Connection，而不是 Other。最终 Failed 错误统一在提交session之前处理，维持超时耗尽的现有 interruption提示兼容，其他失败报告原始ProviderError。所有 Failed 与 exhausted stall 的 partial 都不能commit或执行。每次重试保持operation请求快照和前面成功session消息。
 
-- [ ] **Step 3: 更新旧策略断言并跨层验收**
+- [x] **Step 3: 更新旧策略断言并跨层验收**
 
 connection reset 旧断言替换成可恢复typed Connection重试成功；非法 SSE仍Stream不可恢复。无Stop旧测试更新为失败，确认无其他正常provider依赖缺Stop作为成功。
 
@@ -167,7 +167,7 @@ cargo test --all-features -p yi-agent-app-server --lib provider_retry --jobs 2
 just test-affected
 ```
 
-- [ ] **Step 4: 更新文档、完整检查、提交**
+- [x] **Step 4: 更新文档、完整检查、提交**
 
 同步core与llm模块、索引计数；只在覆盖用例通过后标完成。设计状态从待实施更新为已实施并链接报告证据（持久报告放docs/superpowers/reports）。
 

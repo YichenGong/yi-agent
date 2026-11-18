@@ -982,26 +982,29 @@ fn stall_backoff_delay(base: std::time::Duration, attempt: u16) -> std::time::Du
 /// `None` when the failure is deterministic and resending cannot help.
 ///
 /// Resending is justified only for conditions that describe *the moment* rather
-/// than *the request*: server capacity (429), a server-side fault (5xx), or a
-/// request deadline. Measured on the real gateway: a `param`-bearing 400
-/// reproduced 10/10 times byte-identically, which is why `InvalidRequest` is
-/// excluded — retrying it would only triple the latency before the same
-/// failure.
+/// than *the request*: server capacity (429), a server-side fault (5xx), a
+/// request deadline, or a transport break. Measured on the real gateway: a
+/// `param`-bearing 400 reproduced 10/10 times byte-identically, which is why
+/// `InvalidRequest` is excluded — retrying it would only triple the latency
+/// before the same failure.
 ///
-/// `Connection` (a non-timeout transport break) is deliberately **not** retried
-/// here yet: the agent-loop retry policy for it is later work. This function
-/// only classifies; it does not claim the break is recoverable.
+/// This one classifier serves both failure points: a rejection *before* a stream
+/// exists (see the `call_stream` arm in `think_phase`) and a failure discovered
+/// *inside* the stream (see the `StreamEnd::Failed` handling). Keeping a single
+/// rule is what stops the two paths from drifting apart again.
+///
+/// `Connection` (a non-timeout transport break) reuses `NetworkError`: the
+/// existing `RetryCause` set already covers "the request never reached a usable
+/// response", and a new variant would force every exhaustive match (including
+/// the desktop bindings) to change for no added meaning.
 fn retryable_provider_error_cause(error: &ProviderError) -> Option<RetryCause> {
     match error {
         ProviderError::RateLimited => Some(RetryCause::RateLimited),
         ProviderError::Server(_) => Some(RetryCause::ServerError),
-        ProviderError::Network(_) => Some(RetryCause::NetworkError),
-        // Task 1 only introduces the classification; the retry policy for a
-        // connection break belongs to the agent loop change.
-        ProviderError::Connection(_)
-        | ProviderError::Auth(_)
-        | ProviderError::InvalidRequest(_)
-        | ProviderError::Stream(_) => None,
+        ProviderError::Network(_) | ProviderError::Connection(_) => Some(RetryCause::NetworkError),
+        ProviderError::Auth(_) | ProviderError::InvalidRequest(_) | ProviderError::Stream(_) => {
+            None
+        }
     }
 }
 
@@ -1237,6 +1240,90 @@ async fn abort_run(tx: &EventTx, inbox: &Option<InboxHandle>, session: &Arc<Mute
     let _ = tx.send(AgentEvent::Cancelled).await;
 }
 
+/// Announce and wait out one transient failure's backoff, consuming one unit of
+/// the shared retry budget.
+///
+/// Every retryable failure funnels through here — an outright rejection before
+/// a stream exists, and any transient failure discovered inside the stream —
+/// so the budget, the `ProviderRetry` notification, the lease release, the
+/// backoff schedule and the cancellation point can never drift apart. Two
+/// copies of this block is exactly how the request path and the stream path
+/// diverged before.
+///
+/// The turn lease is released *before* sleeping so a backoff never holds
+/// provider capacity; the retry takes a fresh lease but keeps the caller's
+/// immutable operation snapshot.
+///
+/// The return value must stay a three-way distinction: "not retried at all"
+/// (deterministic failure or exhausted budget) is decided by the caller before
+/// calling, "retry" continues the attempt loop, and "stopped" means a terminal
+/// event is already out. Collapsing "stopped" into the same branch as "not
+/// retried" made a cancelled run additionally report the failure it was
+/// backing off from.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_retry(
+    tx: &EventTx,
+    inbox: &Option<InboxHandle>,
+    session: &Arc<Mutex<Session>>,
+    config: &AgentConfig,
+    cancel_token: &CancellationToken,
+    turn: u32,
+    stall_retries: &mut u16,
+    cause: RetryCause,
+    limit: u16,
+    idle_secs: u64,
+    log_message: &'static str,
+    lease: Option<Box<dyn ProviderTurnLease>>,
+) -> RetryWait {
+    *stall_retries += 1;
+    let delay = stall_backoff_delay(config.think_stall_backoff_base, *stall_retries);
+    tracing::warn!(
+        turn,
+        attempt = *stall_retries,
+        max = limit,
+        delay_ms = delay.as_millis() as u64,
+        ?cause,
+        "{log_message}"
+    );
+    // Surface it: a silent backoff looks like a hang. `max`/`cause` come from
+    // the limit that actually applied to this failure, so the client can word
+    // the notice accurately.
+    if tx
+        .send(AgentEvent::ProviderRetry {
+            attempt: *stall_retries,
+            max: limit,
+            idle_secs,
+            cause,
+        })
+        .await
+        .is_err()
+    {
+        return RetryWait::Stopped; // Receiver dropped, stop the loop
+    }
+    drop(lease);
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => RetryWait::Retry,
+        _ = cancel_token.cancelled() => {
+            info!(turn, "agent loop cancelled during retry backoff");
+            // Same policy at every cancel point: keep the run's user prompt
+            // and completed round-trips, drop only a dangling tool_use.
+            abort_run(tx, inbox, session).await;
+            RetryWait::Stopped
+        }
+    }
+}
+
+/// What `wait_for_retry` decided for one transient failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryWait {
+    /// The budget was consumed and the backoff elapsed: take another attempt.
+    Retry,
+    /// The run is already over (receiver gone, or cancelled during the
+    /// backoff, whose terminal event is out). Callers must return `Stopped`
+    /// without emitting anything else.
+    Stopped,
+}
+
 /// How one THINK attempt hands control back to `run_loop`: fall through to the
 /// termination check, leave the run, or restart the turn. The last exists for
 /// `MaxTokens`, where the truncation prompt was already pushed into the session.
@@ -1451,51 +1538,40 @@ async fn think_phase(
                 }
                 Err(e) => {
                     warn!(turn, error = %e, "provider call failed");
-                    // A retryable outright rejection (429/5xx/network) is
-                    // retried with backoff instead of killing the turn: these
+                    // A retryable outright rejection (429/5xx/network/connection)
+                    // is retried with backoff instead of killing the turn: these
                     // are capacity/transport conditions, so resending the same
                     // request is the standard remedy. Deterministic failures
-                    // (InvalidRequest, Auth) get no such treatment.
+                    // (InvalidRequest, Auth, malformed Stream) get no such
+                    // treatment. This consumes the same budget as a stream-time
+                    // failure.
                     if let Some(cause) = retryable_provider_error_cause(&e)
-                        && stall_retries < config.provider_error_retry_limit {
-                            stall_retries += 1;
-                            let delay =
-                                stall_backoff_delay(config.think_stall_backoff_base, stall_retries);
-                            tracing::warn!(
-                                turn,
-                                attempt = stall_retries,
-                                max = config.provider_error_retry_limit,
-                                delay_ms = delay.as_millis() as u64,
-                                ?cause,
-                                "provider rejected the request transiently; retrying after backoff"
-                            );
-                            // Surface it: a silent backoff looks like a hang.
-                            if tx
-                                .send(AgentEvent::ProviderRetry {
-                                    attempt: stall_retries,
-                                    max: config.provider_error_retry_limit,
-                                    idle_secs: 0,
-                                    cause,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return ThinkOutcome::Stopped; // Receiver dropped, stop the loop
-                            }
-                            // Release the turn lease before sleeping: a retry
-                            // backoff must not hold provider capacity. The
-                            // retry takes a fresh lease but keeps `operation`.
-                            drop(provider_turn_lease);
-                            tokio::select! {
-                                _ = tokio::time::sleep(delay) => {}
-                                _ = cancel_token.cancelled() => {
-                                    info!(turn, "agent loop cancelled during retry backoff");
-                                    abort_run(tx, inbox, session).await;
-                                    return ThinkOutcome::Stopped;
-                                }
-                            }
-                            continue;
+                        && stall_retries < config.provider_error_retry_limit
+                    {
+                        match wait_for_retry(
+                            tx,
+                            inbox,
+                            session,
+                            config,
+                            cancel_token,
+                            turn,
+                            &mut stall_retries,
+                            cause,
+                            config.provider_error_retry_limit,
+                            0,
+                            "provider rejected the request transiently; retrying after backoff",
+                            provider_turn_lease,
+                        )
+                        .await
+                        {
+                            RetryWait::Retry => continue,
+                            // Cancelled (or receiver gone) during the backoff:
+                            // the terminal event is already out, so reporting
+                            // the rejection too would contradict it.
+                            RetryWait::Stopped => return ThinkOutcome::Stopped,
                         }
+                    }
+                    // Not retryable, or the budget was exhausted.
                     if tx
                         .send(AgentEvent::Error(AgentError::Provider(e)))
                         .await
@@ -1549,58 +1625,60 @@ async fn think_phase(
         // original operation snapshot.
         drop(provider_turn_lease);
 
-        // Two transient modes are retryable: an idle stall and a request
-        // deadline. Everything else (malformed SSE payloads, connection
-        // resets, auth failures) is terminal.
+        // Three transient outcomes are retryable: an idle stall, a request
+        // deadline, and any provider error the shared classifier deems
+        // transient (a 5xx/rate-limit/connection break that arrived *inside*
+        // the stream). Everything else — malformed SSE payloads, auth failures,
+        // invalid requests — is deterministic and terminal.
         //
-        // `Failed(Network)` is a load-bearing shorthand for "the request
-        // deadline elapsed": the providers only classify a *timeout* as
-        // `Network` here, and keep every other transport break as
-        // `Connection`. Widening `Network` would silently start retrying true
-        // connection resets as deadlines.
-        let retry_cause = match &attempt.1 {
-            StreamEnd::Stopped(StopReason::Stalled) => Some(RetryCause::IdleStall),
-            StreamEnd::Failed(ProviderError::Network(_)) => Some(RetryCause::RequestTimeout),
-            _ => None,
+        // Two shorthands matter here and must not be widened:
+        // - `Failed(Network)` means "the request deadline elapsed": the
+        //   providers classify only a *timeout* as `Network`, and every other
+        //   transport break as `Connection`. It keeps the `RequestTimeout`
+        //   cause (and therefore its interruption wording).
+        // - `Stalled` is a synthesized stop (no terminal event arrived), not a
+        //   provider error; it keeps the `IdleStall` cause.
+        //
+        // The classifier handles the rest through the SAME function the
+        // request-time path uses, so the two failure points cannot drift.
+        let (retry_cause, retry_limit) = match &attempt.1 {
+            StreamEnd::Stopped(StopReason::Stalled) => {
+                (Some(RetryCause::IdleStall), config.think_stall_retry_limit)
+            }
+            StreamEnd::Failed(ProviderError::Network(_)) => (
+                Some(RetryCause::RequestTimeout),
+                config.think_stall_retry_limit,
+            ),
+            StreamEnd::Failed(error) => (
+                retryable_provider_error_cause(error),
+                config.provider_error_retry_limit,
+            ),
+            StreamEnd::Stopped(_) => (None, 0),
         };
         if let Some(cause) = retry_cause
-            && stall_retries < config.think_stall_retry_limit
+            && stall_retries < retry_limit
         {
-            stall_retries += 1;
-            let delay = stall_backoff_delay(config.think_stall_backoff_base, stall_retries);
             let idle_secs = config.think_idle_timeout.map(|t| t.as_secs()).unwrap_or(0);
-            tracing::warn!(
+            match wait_for_retry(
+                tx,
+                inbox,
+                session,
+                config,
+                cancel_token,
                 turn,
-                attempt = stall_retries,
-                max = config.think_stall_retry_limit,
-                delay_ms = delay.as_millis() as u64,
-                ?cause,
-                "think phase failed transiently; retrying after backoff"
-            );
-            // Surface the retry: a silent backoff looks like a hang.
-            if tx
-                .send(AgentEvent::ProviderRetry {
-                    attempt: stall_retries,
-                    max: config.think_stall_retry_limit,
-                    idle_secs,
-                    cause,
-                })
-                .await
-                .is_err()
+                &mut stall_retries,
+                cause,
+                retry_limit,
+                idle_secs,
+                "think phase failed transiently; retrying after backoff",
+                None,
+            )
+            .await
             {
-                return ThinkOutcome::Stopped; // Receiver dropped, stop the loop
+                RetryWait::Retry => continue,
+                // Cancelled during the backoff: the terminal event is out.
+                RetryWait::Stopped => return ThinkOutcome::Stopped,
             }
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = cancel_token.cancelled() => {
-                    info!(turn, "agent loop cancelled during retry backoff");
-                    // Same policy as the other cancel points: keep the
-                    // run's user prompt and completed round-trips.
-                    abort_run(tx, inbox, session).await;
-                    return ThinkOutcome::Stopped;
-                }
-            }
-            continue;
         }
         break attempt;
     };
@@ -1615,10 +1693,15 @@ async fn think_phase(
     // Log the full accumulated response content at debug level (never repeats across turns).
     debug!(turn, content = ?content, "think: response");
 
-    // A non-retryable transport failure (malformed SSE payload, connection
-    // reset, ...) is terminal. Retryable timeouts never reach here: they
-    // either succeeded on a later attempt or exhausted the retry budget,
-    // in which case the terminal reason below explains it.
+    // A failure discovered inside the stream is terminal once the retry budget
+    // is spent (or if it was never retryable). This must be handled *before*
+    // any commit: a stream can end mid-tool-call, leaving an unpaired
+    // `tool_use` that would make the next provider request invalid, and a
+    // failed `thinking` block would be replayed without its credential.
+    //
+    // A request deadline keeps its established `Done::Interrupted` wording
+    // (emitted in the stop-reason match below); every other failure surfaces
+    // the original `ProviderError` exactly once.
     if let StreamEnd::Failed(error) = &end
         && !matches!(error, ProviderError::Network(_))
     {
@@ -1629,12 +1712,11 @@ async fn think_phase(
     }
 
     // An exhausted transient failure is terminal and its partial must NOT
-    // enter the session: a stream can end mid-tool-call, leaving an
-    // unpaired `tool_use` that would make the next provider request
-    // invalid. The same applies to a failed attempt (no valid stop).
+    // enter the session. This covers a stalled stream and *any* `Failed` end
+    // (timeout, connection break, server/rate-limit failure mid-stream).
     let exhausted_stall = matches!(end, StreamEnd::Stopped(StopReason::Stalled));
-    let exhausted_timeout = matches!(end, StreamEnd::Failed(ProviderError::Network(_)));
-    if !exhausted_stall && !exhausted_timeout {
+    let stream_failed = matches!(end, StreamEnd::Failed(_));
+    if !exhausted_stall && !stream_failed {
         // The committed message is charged as a whole (serialized envelope
         // included) *before* it enters the session. The in-flight fragment
         // leases are then released: they stood in for exactly this content
@@ -2814,18 +2896,17 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream::BoxStream;
 
-    /// Review I2/M9: `Connection` is classified but must not yet be retried by
-    /// the agent loop. This pins the boundary so a future change cannot widen
-    /// the retry surface by accident, and so the docs that say "classification
-    /// only" have a test behind them.
+    /// Task 2 pins the retry surface: a `Connection` break is now retried (the
+    /// old "classification only" boundary was lifted), a timeout keeps its
+    /// cause, and a malformed `Stream` payload stays terminal.
     #[test]
-    fn a_connection_break_is_classified_but_not_retried_yet() {
+    fn retry_cause_covers_transient_breaks_but_not_malformed_streams() {
         assert_eq!(
             super::retryable_provider_error_cause(&ProviderError::Connection(
                 "connection reset by peer".into()
             )),
-            None,
-            "the retry policy for a connection break is later work"
+            Some(RetryCause::NetworkError),
+            "a connection break reuses the existing network-error cause"
         );
         assert_eq!(
             super::retryable_provider_error_cause(&ProviderError::Network("timed out".into())),
@@ -2834,7 +2915,8 @@ mod tests {
         );
         assert_eq!(
             super::retryable_provider_error_cause(&ProviderError::Stream("bad json".into())),
-            None
+            None,
+            "a malformed stream payload is deterministic and stays terminal"
         );
     }
 
@@ -3248,6 +3330,10 @@ mod tests {
         fn recorded_requests(&self) -> Vec<crate::provider::ProviderRequest> {
             self.requests.lock().unwrap().clone()
         }
+
+        fn calls(&self) -> usize {
+            *self.call_index.lock().unwrap()
+        }
     }
 
     #[async_trait]
@@ -3265,6 +3351,82 @@ mod tests {
             });
             *idx += 1;
             Ok(futures::stream::iter(script).boxed())
+        }
+    }
+
+    /// Provider whose call *results* are scripted, so one test can drive an
+    /// outright rejection and an in-stream failure through the same retry
+    /// budget. It records every request it received for snapshot assertions.
+    struct ScriptedResultProvider {
+        steps: Vec<Result<Vec<ProviderEvent>, ProviderError>>,
+        call_index: std::sync::Mutex<usize>,
+        requests: std::sync::Mutex<Vec<crate::provider::ProviderRequest>>,
+    }
+
+    impl ScriptedResultProvider {
+        fn new(steps: Vec<Result<Vec<ProviderEvent>, ProviderError>>) -> Self {
+            Self {
+                steps,
+                call_index: std::sync::Mutex::new(0),
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn recorded_requests(&self) -> Vec<crate::provider::ProviderRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn calls(&self) -> usize {
+            *self.call_index.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedResultProvider {
+        async fn call_stream(
+            &self,
+            req: ProviderRequest,
+        ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+            self.requests.lock().unwrap().push(req);
+            let mut idx = self.call_index.lock().unwrap();
+            let step = self.steps.get(*idx).cloned().unwrap_or_else(|| {
+                Ok(vec![ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                }])
+            });
+            *idx += 1;
+            step.map(|events| futures::stream::iter(events).boxed())
+        }
+    }
+
+    /// Counts real executions. A failed attempt's half tool call must never
+    /// reach it, and an earlier completed tool must not be replayed.
+    struct CountingTool {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CountingTool {
+        fn name(&self) -> &str {
+            "count"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn description(&self) -> &str {
+            "Counts how many times it ran"
+        }
+        async fn call(&self, _args: serde_json::Value) -> ToolResult {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolResult::text("counted")
+        }
+        fn metadata(&self) -> ToolMetadata {
+            // Read-only on purpose: this test is about retry bookkeeping, not
+            // the post-mutation audit gate, which would add another request.
+            ToolMetadata {
+                read_only: true,
+                ..Default::default()
+            }
         }
     }
 
@@ -4585,34 +4747,660 @@ mod tests {
         }
     }
 
+    /// A transport break inside the stream (a typed `Connection`, i.e. a
+    /// dropped socket rather than a timeout) is transient: it is resent and the
+    /// turn completes. The old policy treated this as terminal; the regression
+    /// guard is the successful completion after one announced retry.
     #[tokio::test(flavor = "multi_thread")]
-    async fn agent_does_not_retry_a_connection_reset() {
-        // A transport break that is not a deadline stays `Stream` and must be
-        // terminal: only a timeout earns a retry (see the design's table).
-        let provider = Arc::new(ScriptedProvider::new(vec![vec![
-            ProviderEvent::TextDelta("partial".into()),
-            ProviderEvent::StreamError(ProviderError::Stream(
-                "stream error: connection reset by peer".into(),
-            )),
-        ]]));
+    async fn agent_retries_a_stream_connection_break_and_completes() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("stale".into()),
+                ProviderEvent::StreamError(ProviderError::Connection(
+                    "stream error: connection reset by peer".into(),
+                )),
+            ],
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
         let tools = Arc::new(ToolRegistry::new());
         let mut agent = Agent::new(provider, tools, fast_stall_config());
 
         let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
 
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                AgentEvent::Error(AgentError::Provider(ProviderError::Stream(_)))
-            )),
-            "a non-timeout transport break must be a terminal Error, got: {events:?}"
+        let causes: Vec<RetryCause> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry { cause, .. } => Some(*cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![RetryCause::NetworkError],
+            "a connection break reuses the existing network-error cause: {events:?}"
         );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+        assert!(
+            !format!("{:?}", agent.session().messages()).contains("stale"),
+            "the failed attempt's partial must not be committed"
+        );
+    }
+
+    /// The brief's canonical regression: a stream-level server fault followed
+    /// by a clean answer. Before this task the fault was terminal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_retries_a_stream_server_error_and_completes() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("stale".into()),
+                ProviderEvent::StreamError(ProviderError::Server("overloaded".into())),
+            ],
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), fast_stall_config());
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ProviderRetry {
+                cause: RetryCause::ServerError,
+                ..
+            }
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+        assert!(!format!("{:?}", agent.session().messages()).contains("stale"));
+    }
+
+    /// A rate limit delivered *inside* the stream (an SSE error frame) is just
+    /// as transient as an HTTP 429 before the response.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_retries_a_stream_rate_limit_and_completes() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("stale".into()),
+                ProviderEvent::StreamError(ProviderError::RateLimited),
+            ],
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), fast_stall_config());
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+        let causes: Vec<RetryCause> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry { cause, .. } => Some(*cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(causes, vec![RetryCause::RateLimited], "{events:?}");
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+    }
+
+    /// A stream that closes without any terminal `Stop` is an incomplete
+    /// response: the accumulator reports it as a typed `Connection` failure, and
+    /// the agent retries it instead of committing half an answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_retries_a_stream_that_ends_without_a_stop() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Natural EOF, no Stop event: the accumulator must classify it.
+            vec![ProviderEvent::TextDelta("stale".into())],
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), fast_stall_config());
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        let causes: Vec<RetryCause> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry { cause, .. } => Some(*cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![RetryCause::NetworkError],
+            "a no-Stop EOF must classify as a connection break and be retried: {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+        assert!(
+            !format!("{:?}", agent.session().messages()).contains("stale"),
+            "an incomplete response must never be committed"
+        );
+    }
+
+    /// Every attempt fails in-stream with the same server fault: the budget is
+    /// 3 retries (4 calls total), and the terminal error is reported exactly
+    /// once with the original classification.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_exhausts_stream_retries_then_reports_the_original_error() {
+        struct AlwaysStreamError {
+            calls: std::sync::Mutex<u32>,
+        }
+        #[async_trait]
+        impl Provider for AlwaysStreamError {
+            async fn call_stream(
+                &self,
+                _req: ProviderRequest,
+            ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+                *self.calls.lock().unwrap() += 1;
+                Ok(futures::stream::iter(vec![
+                    ProviderEvent::TextDelta("stale".into()),
+                    ProviderEvent::StreamError(ProviderError::Server("overloaded".into())),
+                ])
+                .boxed())
+            }
+        }
+
+        let provider = Arc::new(AlwaysStreamError {
+            calls: std::sync::Mutex::new(0),
+        });
+        let mut agent = Agent::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            fast_stall_config(),
+        );
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(
+            *provider.calls.lock().unwrap(),
+            4,
+            "initial attempt + 3 retries"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::ProviderRetry { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    AgentEvent::Error(AgentError::Provider(ProviderError::Server(_)))
+                ))
+                .count(),
+            1,
+            "the terminal error must be reported exactly once: {events:?}"
+        );
+        assert!(
+            !agent
+                .session()
+                .messages()
+                .iter()
+                .any(|m| m.role == Role::Assistant),
+            "no failed partial may be committed"
+        );
+    }
+
+    /// A rejection before the response and failures inside the response draw
+    /// from the SAME budget: a cause switch must not refill it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_shares_one_budget_across_request_and_stream_failures() {
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            Err(ProviderError::Server("500: boom".into())),
+            Ok(vec![ProviderEvent::StreamError(ProviderError::Network(
+                "stream error: timed out".into(),
+            ))]),
+            Ok(vec![ProviderEvent::StreamError(ProviderError::Server(
+                "overloaded".into(),
+            ))]),
+            Ok(vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let mut agent = Agent::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            fast_stall_config(),
+        );
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(provider.calls(), 4, "3 shared retries then success");
+        // Every retry resends the SAME immutable operation snapshot: no cause
+        // switch may mutate the request (e.g. drop a tool result or append a
+        // duplicate user message).
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 4);
+        let first = format!("{:?}", requests[0]);
+        assert!(
+            requests.iter().all(|req| format!("{req:?}") == first),
+            "each retry must resend the identical operation snapshot"
+        );
+        let causes: Vec<RetryCause> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry { cause, .. } => Some(*cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![
+                RetryCause::ServerError,
+                RetryCause::RequestTimeout,
+                RetryCause::ServerError
+            ],
+            "the budget is shared across causes: {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+    }
+
+    /// `provider_error_retry_limit = 0` still means "do not retry", now
+    /// including failures discovered inside the stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_provider_error_limit_disables_stream_retries() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::StreamError(ProviderError::Server(
+                "overloaded".into(),
+            ))],
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let config = AgentConfig {
+            provider_error_retry_limit: 0,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), config);
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
         assert!(
             !events
                 .iter()
                 .any(|e| matches!(e, AgentEvent::ProviderRetry { .. })),
-            "a non-timeout transport break must never be retried: {events:?}"
+            "a zero limit must disable stream retries: {events:?}"
         );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error(AgentError::Provider(ProviderError::Server(_)))
+        )));
+    }
+
+    /// `think_stall_retry_limit = 0` disables the timeout retry even though the
+    /// failure arrives as a classified stream error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_stall_limit_disables_stream_timeout_retries() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::StreamError(ProviderError::Network(
+                "stream error: timed out".into(),
+            ))],
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let config = AgentConfig {
+            think_stall_retry_limit: 0,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), config);
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ProviderRetry { .. })),
+            "a zero stall limit must disable the timeout retry: {events:?}"
+        );
+        match events.last() {
+            Some(AgentEvent::Done {
+                reason: DoneReason::Interrupted { reason },
+            }) => assert_eq!(reason, "request timeout after 0 retries"),
+            other => panic!("expected the established interruption, got: {other:?}"),
+        }
+    }
+
+    /// A non-default provider-error limit is honoured for stream failures too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_non_default_provider_error_limit_bounds_stream_retries() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::StreamError(ProviderError::Server(
+                "boom-1".into(),
+            ))],
+            vec![ProviderEvent::StreamError(ProviderError::Server(
+                "boom-2".into(),
+            ))],
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let config = AgentConfig {
+            provider_error_retry_limit: 1,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config);
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(
+            provider.calls(),
+            2,
+            "one retry is allowed, so two calls; the second failure ends the turn"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::ProviderRetry { .. }))
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error(AgentError::Provider(ProviderError::Server(m))) if m == "boom-2"
+        )));
+    }
+
+    /// Cancelling during a stream-failure backoff stops the run promptly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_cancels_during_stream_failure_backoff() {
+        struct AlwaysStreamError;
+        #[async_trait]
+        impl Provider for AlwaysStreamError {
+            async fn call_stream(
+                &self,
+                _req: ProviderRequest,
+            ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+                Ok(
+                    futures::stream::iter(vec![ProviderEvent::StreamError(ProviderError::Server(
+                        "overloaded".into(),
+                    ))])
+                    .boxed(),
+                )
+            }
+        }
+
+        // Long backoff so the cancel lands while sleeping between attempts.
+        let config = AgentConfig {
+            provider_error_retry_limit: 3,
+            think_stall_backoff_base: std::time::Duration::from_secs(30),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(
+            Arc::new(AlwaysStreamError),
+            Arc::new(ToolRegistry::new()),
+            config,
+        );
+
+        let stream = agent.run("hi".into()).await.unwrap();
+        // run() resets the cancel token, so capture it AFTER run() returns.
+        let cancel_token = agent.cancel_token();
+        let _handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            cancel_token.cancel();
+        });
+
+        let events = collect_events_async(stream).await;
+
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Cancelled)),
+            "expected Cancelled, got: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "a cancelled run must not also report Done"
+        );
+    }
+
+    /// Cancelling during a *request-time* (pre-stream) rejection backoff must
+    /// stop the run the same way as any other cancel point: `Cancelled` once,
+    /// and **no** terminal `Error` for the rejection it was backing off from.
+    /// The old code returned early from inside the backoff; folding both paths
+    /// into `wait_for_retry` made cancellation fall through to the `Error` arm,
+    /// reporting a failure for a run the user already stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_cancels_during_request_rejection_backoff_without_reporting_an_error() {
+        struct AlwaysRejects;
+        #[async_trait]
+        impl Provider for AlwaysRejects {
+            async fn call_stream(
+                &self,
+                _req: ProviderRequest,
+            ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
+                Err(ProviderError::Server("overloaded".into()))
+            }
+        }
+
+        let config = AgentConfig {
+            provider_error_retry_limit: 3,
+            think_stall_backoff_base: std::time::Duration::from_secs(30),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(
+            Arc::new(AlwaysRejects),
+            Arc::new(ToolRegistry::new()),
+            config,
+        );
+
+        let stream = agent.run("hi".into()).await.unwrap();
+        let cancel_token = agent.cancel_token();
+        let _handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            cancel_token.cancel();
+        });
+
+        let events = collect_events_async(stream).await;
+
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Cancelled)),
+            "expected Cancelled, got: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Error(AgentError::Provider(_)))),
+            "a cancelled run must not also report the rejection as an error: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+            "a cancelled run must not also report Done"
+        );
+    }
+
+    /// The side-effect guarantee: a failed attempt's text, thinking and half
+    /// tool call are neither committed nor executed, an earlier completed tool
+    /// is not replayed, the user message is recorded once, and the retry resends
+    /// the same immutable request snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_failure_never_commits_partial_or_replays_completed_tools() {
+        use crate::message::ThinkingToken;
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Round 1: one complete tool call that really runs.
+            vec![
+                ProviderEvent::ToolUseStart {
+                    id: "t1".into(),
+                    name: "count".into(),
+                },
+                ProviderEvent::ToolUseDelta {
+                    id: "t1".into(),
+                    partial_json: "{}".into(),
+                },
+                ProviderEvent::ToolUseEnd { id: "t1".into() },
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+            // Round 2, attempt 1: partial text, thinking, and a half tool call
+            // that must never execute, then a transient server fault.
+            vec![
+                ProviderEvent::TextDelta("stale".into()),
+                ProviderEvent::ThinkingBlock {
+                    text: "stale-thought".into(),
+                    token: ThinkingToken::Signature("SIG-STALE".into()),
+                },
+                ProviderEvent::ToolUseStart {
+                    id: "t2".into(),
+                    name: "count".into(),
+                },
+                ProviderEvent::ToolUseDelta {
+                    id: "t2".into(),
+                    partial_json: r#"{"half":"#.into(),
+                },
+                ProviderEvent::StreamError(ProviderError::Server("overloaded".into())),
+            ],
+            // Round 2, attempt 2: clean answer.
+            vec![
+                ProviderEvent::TextDelta("fresh".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(CountingTool {
+            calls: tool_calls.clone(),
+        }));
+        let mut agent = Agent::new(provider.clone(), Arc::new(tools), fast_stall_config());
+
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+        assert_eq!(
+            tool_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the completed tool runs once; the half tool call never runs"
+        );
+
+        let session = agent.session();
+        let rendered = format!("{:?}", session.messages());
+        assert!(
+            !rendered.contains("stale"),
+            "failed text leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("SIG-STALE"),
+            "failed thinking leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("\"t2\""),
+            "the half tool call leaked into the session: {rendered}"
+        );
+        assert_eq!(
+            session
+                .messages()
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .count(),
+            1,
+            "the user message must be recorded exactly once"
+        );
+
+        // The retried attempt resends byte-identical request state, and that
+        // state still carries round 1's completed tool round-trip.
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 3, "round 1 + failed attempt + retry");
+        assert_eq!(
+            format!("{:?}", requests[1]),
+            format!("{:?}", requests[2]),
+            "a retry must resend the same immutable request snapshot"
+        );
+        assert_eq!(
+            requests[2]
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .count(),
+            1,
+            "the retried request must not duplicate the user message"
+        );
+    }
+
+    /// A normal `MaxTokens` stop is not a failure and must never be retried.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_max_tokens_stop_is_not_retried() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("part".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::MaxTokens,
+                },
+            ],
+            vec![
+                ProviderEvent::TextDelta(" done".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+        ]));
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), fast_stall_config());
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ProviderRetry { .. })),
+            "MaxTokens is a normal stop, not a transient failure: {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+        let rendered = format!("{:?}", agent.session().messages());
+        assert!(rendered.contains("part"), "the truncated part is kept");
+        assert!(rendered.contains(" done"), "the continuation is kept");
     }
 
     #[tokio::test(flavor = "multi_thread")]

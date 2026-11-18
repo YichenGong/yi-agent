@@ -2,7 +2,7 @@
 
 日期：2026-11-19
 分支：`fix/provider-response-retry`
-状态：待用户审核；尚未实施。
+状态：已实施（Task 1 `51bb6421`/`1ed6d5a5`/`35eeac26`，Task 2 见 [实施与验收记录](../reports/2026-11-19-provider-response-retry-implementation.md)）。
 
 ## 目标
 
