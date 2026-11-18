@@ -43,6 +43,13 @@
 
 - [ ] **Step 1: 运行 clean baseline**
 
+> 状态（2026-11-19 最终收口）：**这一步未能按原样完成，标 `[ ]` 是如实记录。**
+> Task 1 开始时没有捕获改动前的真实基线数字；报告里出现的 `157` 是**实现后**的
+> 数量（见 `task-1-report.md` §3 的更正块），不是改动前基线。可用的 red 证据是
+> 「实现存在、新测试也在、但解析器被逐字节还原成旧语义」的复跑：
+> `139 passed; 18 failed`（`task-1-report.md` §3）。因此该步按「从未真正测量过
+> 改动前基线」保留 `[ ]`，不以事后数字冒充。
+
 ```bash
 export PATH="/Users/gongyichen/.rustup/toolchains/stable-aarch64-apple-darwin/bin:/Users/gongyichen/.cargo/bin:/opt/homebrew/bin:$PATH"
 cd yi-agent-rs
@@ -51,7 +58,7 @@ cargo test --all-features -p yi-agent-llm --lib --jobs 2
 
 基线非零先调查编译/环境/已有失败，不直接修改无关测试。
 
-- [ ] **Step 2: 写协议回归测试并运行证明失败**
+- [x] **Step 2: 写协议回归测试并运行证明失败**
 
 在 Responses tests 中复用 collect(body)：
 
@@ -71,7 +78,13 @@ cargo test --all-features -p yi-agent-llm --lib failed_response_preserves_server
 
 预期回归断言 FAIL，记录输出。其余新增测试逐组证明失败。
 
-- [ ] **Step 3: 最小实现协议分类**
+> 完成情况（2026-11-19）：24 条新测试（Anthropic 4 / Chat 4 / Responses 8 / SSE 1 /
+> `stream_error` 7）已写并取得 red：把四个解析器逐字节还原成旧语义后复跑
+> `cargo test --all-features -p yi-agent-llm --lib --jobs 2` = `139 passed; 18 failed`，
+> 随后按 `md5` 备份还原、复绿 158。详见 `task-1-report.md` §3。**限制如实保留**：
+> 这不是「实现前」的首次 red，而是「实现已存在、解析器被还原」的重放 red。
+
+- [x] **Step 3: 最小实现协议分类**
 
 新增类型：
 
@@ -82,7 +95,7 @@ Connection(String),
 
 共享分类器只检查结构化 code/type，不在 core 或分类器中匹配 message；保留 code/type/message 诊断。分别准确识别服务端故障、限流、认证/权限、参数；未知错误映射 Stream。Anthropic 使用 error 对象；Chat 检查顶层 error；Responses 处理 response.failed、error 和 response.incomplete，失败不得再发成功 Stop。若已有 stopped guard 可复用，避免失败后继续产生成功事件。SSE core 中 reqwest timeout 保持 Network；非 timeout 网络错误改 Connection。UTF-8/JSON/结构错误保持 Stream。更新 exhaustive matches 以编译，但 Connection 暂不纳入 agent 重试（Task 2 负责）。
 
-- [ ] **Step 4: 验证解析器与真实 mock HTTP 到事件链**
+- [x] **Step 4: 验证解析器与真实 mock HTTP 到事件链**
 
 ```bash
 cargo test --all-features -p yi-agent-llm --lib --jobs 2
@@ -91,7 +104,12 @@ cargo test --all-features -p yi-agent-llm --test provider_contract --test integr
 
 更新旧 overloaded 分类断言为 Server，保留 malformed SSE 的 Stream 断言。更新 llm 模块进度、准确统计索引。
 
-- [ ] **Step 5: 全门禁、自检、提交**
+> 完成情况（2026-11-19）：`cargo test --all-features -p yi-agent-llm --lib` = 158 passed；
+> `--test provider_contract --test integration --test openai_integration` = 18 / 18 / 7 passed；
+> `yi-agent-core --lib` 406、`yi-agent-subagent --lib` 191 均 green。旧 `overloaded`
+> 断言改为匹配 `Server` 诊断，malformed SSE 保留 `Stream`。详见 `task-1-report.md` §4。
+
+- [x] **Step 5: 全门禁、自检、提交**
 
 ```bash
 cargo fmt --all && just ci

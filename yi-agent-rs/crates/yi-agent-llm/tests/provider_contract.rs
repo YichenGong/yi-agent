@@ -622,8 +622,9 @@ async fn contract_agent_retries_a_stream_failure_then_completes() {
     }
 }
 
-/// 跨层验收（确定性错误）：真实的 400 invalid_request 不重试——一次调用即终止，
-/// 不消耗退避预算。这条与上一条互为约束：只有瞬时故障才重发。
+/// 跨层验收（确定性错误）：一条 HTTP 200 的 SSE 内 `invalid_request_error` 帧
+/// 不重试——一次调用即终止，不消耗退避预算。这条与上一条互为约束：只有瞬时故障
+/// 才重发。（这是**流内确定性无效请求**，不是 HTTP 400 的请求前拒绝。）
 #[tokio::test]
 async fn contract_agent_does_not_retry_a_deterministic_stream_error() {
     use wiremock::Request;

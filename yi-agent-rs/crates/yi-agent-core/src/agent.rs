@@ -1254,12 +1254,13 @@ async fn abort_run(tx: &EventTx, inbox: &Option<InboxHandle>, session: &Arc<Mute
 /// provider capacity; the retry takes a fresh lease but keeps the caller's
 /// immutable operation snapshot.
 ///
-/// The return value must stay a three-way distinction: "not retried at all"
-/// (deterministic failure or exhausted budget) is decided by the caller before
-/// calling, "retry" continues the attempt loop, and "stopped" means a terminal
-/// event is already out. Collapsing "stopped" into the same branch as "not
-/// retried" made a cancelled run additionally report the failure it was
-/// backing off from.
+/// `wait_for_retry` returns one of two [`RetryWait`] results; the third outcome
+/// ("not retried at all") never reaches it. That outcome — a deterministic
+/// failure or an exhausted budget — is decided by the caller *before* the call,
+/// together with "retry" (continue the attempt loop) and "stopped" (a terminal
+/// event is already out) it forms the caller's three-way choice. Collapsing
+/// "stopped" into the same branch as "not retried" made a cancelled run
+/// additionally report the failure it was backing off from.
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_retry(
     tx: &EventTx,
@@ -4862,6 +4863,10 @@ mod tests {
                 reason: DoneReason::EndTurn
             })
         ));
+        assert!(
+            !format!("{:?}", agent.session().messages()).contains("stale"),
+            "the failed attempt's partial must not be committed"
+        );
     }
 
     /// A stream that closes without any terminal `Stop` is an incomplete
@@ -5497,6 +5502,134 @@ mod tests {
             1,
             "the retried request must not duplicate the user message"
         );
+
+        // Round 1's completed tool round-trip must survive the failure in BOTH
+        // the session and the retried request — not just "no replay". The
+        // scripted provider does not validate protocol shape, so without this
+        // a regression that dropped the tool result could still pass the
+        // snapshot-equality check above (two equally-wrong requests).
+        fn tool_use(messages: &[Message], id: &str) -> Option<(usize, String, serde_json::Value)> {
+            messages.iter().enumerate().find_map(|(index, message)| {
+                message.content.iter().find_map(|block| match block {
+                    ContentBlock::ToolUse {
+                        id: tool_id,
+                        name,
+                        input,
+                    } if tool_id == id => Some((index, name.clone(), input.clone())),
+                    _ => None,
+                })
+            })
+        }
+        fn tool_result(messages: &[Message], id: &str) -> Option<(usize, bool, String)> {
+            messages.iter().enumerate().find_map(|(index, message)| {
+                message.content.iter().find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } if tool_use_id == id => {
+                        let text = content
+                            .iter()
+                            .find_map(|inner| match inner {
+                                ContentBlock::Text(text) => Some(text.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        Some((index, *is_error, text))
+                    }
+                    _ => None,
+                })
+            })
+        }
+        // Every tool_use in a transcript must have exactly one matching
+        // tool_result after it, and vice versa: a valid, ordered pairing.
+        fn assert_paired(messages: &[Message], where_: &str) {
+            let uses: Vec<(usize, String)> = messages
+                .iter()
+                .enumerate()
+                .flat_map(|(index, message)| {
+                    message.content.iter().filter_map(move |block| match block {
+                        ContentBlock::ToolUse { id, .. } => Some((index, id.clone())),
+                        _ => None,
+                    })
+                })
+                .collect();
+            let results: Vec<(usize, String)> = messages
+                .iter()
+                .enumerate()
+                .flat_map(|(index, message)| {
+                    message.content.iter().filter_map(move |block| match block {
+                        ContentBlock::ToolResult { tool_use_id, .. } => {
+                            Some((index, tool_use_id.clone()))
+                        }
+                        _ => None,
+                    })
+                })
+                .collect();
+            for (index, id) in &uses {
+                let matches: Vec<usize> = results
+                    .iter()
+                    .filter(|(_, result_id)| result_id == id)
+                    .map(|(result_index, _)| *result_index)
+                    .collect();
+                assert_eq!(
+                    matches.len(),
+                    1,
+                    "{where_}: tool_use {id} must have exactly one tool_result, got {matches:?} in {messages:?}"
+                );
+                assert!(
+                    matches[0] > *index,
+                    "{where_}: tool_result for {id} must follow its tool_use"
+                );
+            }
+            for (_, id) in &results {
+                assert!(
+                    uses.iter().any(|(_, use_id)| use_id == id),
+                    "{where_}: orphan tool_result for {id} in {messages:?}"
+                );
+            }
+        }
+
+        let session_messages = session.messages();
+        let (session_use_index, session_use_name, session_use_input) =
+            tool_use(session_messages, "t1")
+                .expect("round 1's completed tool_use t1 must be retained in the session");
+        assert_eq!(session_use_name, "count");
+        assert_eq!(session_use_input, serde_json::json!({}));
+        let (session_result_index, session_result_is_error, session_result_text) =
+            tool_result(session_messages, "t1")
+                .expect("round 1's matching tool_result for t1 must be retained in the session");
+        assert!(!session_result_is_error, "t1 completed successfully");
+        assert_eq!(session_result_text, "counted", "t1's real result is kept");
+        assert!(
+            session_result_index > session_use_index,
+            "the tool_result must follow its tool_use in the session"
+        );
+        assert_eq!(
+            session_messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == "t1"))
+                .count(),
+            1,
+            "t1 must appear exactly once in the session"
+        );
+        assert_paired(session_messages, "session");
+
+        let retry_messages = &requests[2].messages;
+        let (retry_use_index, retry_use_name, _) = tool_use(retry_messages, "t1")
+            .expect("the retried request must still carry round 1's tool_use t1");
+        assert_eq!(retry_use_name, "count");
+        let (retry_result_index, retry_result_is_error, retry_result_text) =
+            tool_result(retry_messages, "t1")
+                .expect("the retried request must still carry t1's tool_result");
+        assert!(!retry_result_is_error);
+        assert_eq!(retry_result_text, "counted");
+        assert!(
+            retry_result_index > retry_use_index,
+            "the retried request must keep the tool_use/tool_result order"
+        );
+        assert_paired(retry_messages, "retried request");
     }
 
     /// A normal `MaxTokens` stop is not a failure and must never be retried.

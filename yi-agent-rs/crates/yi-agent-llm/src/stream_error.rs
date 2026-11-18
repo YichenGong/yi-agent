@@ -105,9 +105,11 @@ pub(crate) fn classify_stream_error(error: &Value) -> ProviderError {
     }
 }
 
-/// Read one structured string field, trimming and lower-casing it. Empty
-/// strings are treated as absent: a gateway that serialises `"code": ""` means
-/// "no code", not "a code whose value is the empty string".
+/// Read one structured string field, trimming it. Empty strings are treated as
+/// absent: a gateway that serialises `"code": ""` means "no code", not "a code
+/// whose value is the empty string". Normalisation to lower case is *not* done
+/// here — [`classify_label`] lower-cases the normalised label, so `field` stays
+/// a pure accessor.
 fn field<'a>(error: &'a Value, name: &str) -> Option<&'a str> {
     error
         .get(name)

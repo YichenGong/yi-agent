@@ -246,9 +246,11 @@ mod tests {
     /// connection failure instead.
     ///
     /// Note on `Connection` and retry: the classification is independent of
-    /// any retry decision. The core agent loop currently treats `Connection`
-    /// as terminal (`retryable_provider_error_cause` -> `None`); whether it
-    /// should be retried is decided later, not by this variant.
+    /// any retry decision. The core agent loop maps `Connection` to
+    /// `RetryCause::NetworkError` (`retryable_provider_error_cause`) and resends
+    /// it within the shared bounded request-attempt budget, so a transient
+    /// transport break is recovered rather than ending the turn. This variant
+    /// only classifies; the retry policy lives in core.
     #[tokio::test]
     async fn a_transport_break_is_classified_as_a_connection_failure() {
         use bytes::Bytes;

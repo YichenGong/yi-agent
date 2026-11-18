@@ -1,8 +1,13 @@
 # Provider 响应失败有界重试 — 实施与验收记录（2026-11-19）
 
 关联：[设计 spec](../specs/2026-11-19-provider-response-retry-design.md) ·
-[实施计划](../plans/2026-11-19-provider-response-retry-impl.md) ·
-[Task 1 报告](../../../.superpowers/sdd/2026-11-19-provider-response-retry-impl/task-1-report.md)
+[实施计划](../plans/2026-11-19-provider-response-retry-impl.md)
+
+> **关联材料的可达性**：Task 1 报告、Task 2 报告、各 `logs/*.log`、`clean-env.sh`
+> 等都在 git-ignored 的 `.superpowers/sdd/2026-11-19-provider-response-retry-impl/`
+> 里，**只在本地 worktree 有效，clean checkout 中这些链接是死链**。本报告正文
+> 已内联每处结论所需的结果数量（pass/fail 计数），不依赖这些链接可点。复现方式
+> 用下文的可执行命令，不需要那份日志也能重跑。
 
 分支 `fix/provider-response-retry`，worktree
 `.worktrees/provider-response-retry`。Task 1 已交付
@@ -108,7 +113,7 @@ lease 在睡眠**之前**释放，退避期间不占 provider 容量；重试重
 | 验收点 | 测试 |
 |---|---|
 | 流内瞬时故障 ⇒ 重发一次、最终 `EndTurn`、无 `Interrupted/Error`、session 仅 1 条 user、只保留重试成功的文本 | `contract_agent_retries_a_stream_failure_then_completes` |
-| 确定性 400 不重试、仅 1 次请求、原始 `InvalidRequest` 上报 | `contract_agent_does_not_retry_a_deterministic_stream_error` |
+| 流内确定性无效请求（HTTP 200 的 SSE `invalid_request_error` 帧）不重试、仅 1 次请求、原始 `InvalidRequest` 上报 | `contract_agent_does_not_retry_a_deterministic_stream_error` |
 
 `yi-agent-rs/crates/yi-agent-app-server/src/translate.rs`：
 
@@ -122,8 +127,9 @@ lease 在睡眠**之前**释放，退避期间不占 provider 容量；重试重
 ## 3. TDD 证据（red → green）
 
 环境：每次都用 `clean-env.sh`（剥离所有继承的 `YI_AGENT_*`）+
-`LC_ALL=C` + `TMPDIR=/tmp` + worktree 自有 `target/`。日志在
-`.superpowers/sdd/2026-11-19-provider-response-retry-impl/logs/`。
+`LC_ALL=C` + `TMPDIR=/tmp` + worktree 自有 `target/`。日志在本地
+`.superpowers/sdd/2026-11-19-provider-response-retry-impl/logs/`（git-ignored，
+clean checkout 不可达）；下表把每个用例的结论数字直接写出，日志名只作本地追查用。
 
 | 用例 | red | green |
 |---|---|---|
@@ -213,22 +219,29 @@ HEAD 上旧的实现是从退避内部直接 `return ThinkOutcome::Stopped`，�
 环境：`clean-env.sh`（剥离全部 `YI_AGENT_*`）+ `LC_ALL=C` + `TMPDIR=/tmp` +
 worktree 自有 `target/`。
 
-权威日志：`logs/t2-ci-final2.log`，退出码 `0`（`logs/t2-ci-final2.exit`），
-末尾 `CI passed`。同一棵代码树的 `logs/t2-ci-2.log` 也是 `CI passed`。
+权威日志（本轮最终代码树，由控制器在**同一棵未提交树**上跑）：`controller-final-wave-ci.log`，
+退出码 `0`（`controller-final-wave-ci.exit`），末尾 `CI passed`，
+`6592 tests run: 6592 passed, 41 skipped`；bindings `50 tests run: 50 passed`。
+该次运行的代码树以 `git diff --binary` 前后取指纹比对，`controller-final-wave-before.patch`
+与 `controller-final-wave-after.patch` **逐字节相同**（`controller-final-wave-tree-match.exit`
+= `0`）。同树的 Task 2 运行 `logs/t2-ci-final2.log`（6589 passed）也是 `CI passed`。
 
 > 中间一次 `logs/t2-ci-final.log` 退出码 100，唯一失败是
 > `yi-agent-runtime` 的 `side_conversation::resources::tests::side_cleanup_failure_keeps_the_slot_and_a_retry_can_finish_it`
 > （`assert_eq!(host.slots_in_use(), 0)` 得到 1）。该 crate 本任务**零改动**
-> （`git status` 无 runtime 文件），单测连跑 8/8 通过，属既有对时序敏感的
-> flake；随后整条 `just ci` 复跑全绿。按规范先独占复跑再判断，未改任何门禁
-> 或测试来「修」它。
+> （`git status` 无 runtime 文件），该用例隔离运行 **8/8 通过**，随后整条
+> `just ci` 复跑全绿。**口径**：只如实记录「源文件未修改 + 隔离 8/8 + 全量复跑
+> green」这三个观察事实；它们**不构成因果证明**——未改动某个源文件、单例隔离
+> 通过、或全量重跑一次通过，都不能推出「与本改动无关」，也不能推出「既有
+> flake」。**失败原因未被证实**，本报告不把它归因为预存在缺陷、也不否认它与
+> 本改动相关。按规范先独占复跑再判断，未改任何门禁或测试来「修」它。
 
 | 门禁 | 结果 | 证据 |
 |---|---|---|
 | `fmt-check` | pass | `cargo fmt --all -- --check`（无输出） |
 | `lint` | pass | `cargo clippy --all-targets --all-features -- -D warnings`，13.83s 完成 |
 | `test-count-check` | pass | app-server 基线 1652 / 实际 1655，「多出 3 条未入基线」+「基线中的测试全部可被调度」（新增用例只增不减，符合门禁设计） |
-| `test` | pass | `cargo nextest run --all-features --workspace --profile ci`：**6589 tests run: 6589 passed, 41 skipped**（91.4s，`t2-ci-final2.log`） |
+| `test` | pass | `cargo nextest run --all-features --workspace --profile ci`：本轮最终代码树 **6592 tests run: 6592 passed, 41 skipped**（219.4s，`controller-final-wave-ci.log`）；Task 2 当时的运行是 **6589 tests run: 6589 passed, 41 skipped**（91.4s，`t2-ci-final2.log`），多出的 3 条是此后已提交的用例 |
 | `build` | pass | `cargo build --workspace` |
 | `bindings-check` | pass | `cargo nextest -p yi-agent-app-server export_bindings`：50 passed（无 bindings 变更） |
 | `secret-check` | pass | `secret-check passed` |
@@ -244,3 +257,67 @@ worktree 自有 `target/`。
 | `audit` | pass | `audit-deps.sh`（3 条允许的豁免警告） |
 
 结尾 `CI passed`。`fmt-check`→`audit` 全 22 项依赖全部通过。
+
+---
+
+## 6. 作用域界定：有界保证只覆盖 core provider 请求尝试循环
+
+独立全分支审查（I4）指出：「损坏 SSE 不重试」「不新增内外两层重试」在当前实现里
+只在 core 内成立，而在 subagent 调度边界上 `ProviderStream` 类别仍可重试。这不是
+遗漏，是**刻意保留的兼容范围**；本节把边界写清楚，不改任何调度策略。
+
+| 层次 | 代码 | 行为 | 本次是否改动 |
+|---|---|---|---|
+| provider 解析层 | `yi-agent-llm`（`stream_error.rs` + 三条流） | 把协议错误结构化分类为 `ProviderError`，`Stream` 为终结类 | 已改（Task 1） |
+| **core provider 请求尝试循环** | `yi-agent-core/src/agent.rs` 的 `wait_for_retry` + 共用 `stall_retries` | 首次之外共享 **3 次**重试预算；`Connection`/`Server`/`RateLimited`/`Network` 可重试，`Stream`/`Auth`/`InvalidRequest` 终结；损坏 SSE 在这里**不重试**；**不**新增第二层嵌套循环 | 已改（Task 2） |
+| 外层 subagent 调度（worker/task 级） | `yi-agent-subagent/src/lib.rs::provider_retry_failure` | 仍把 `Connection` 与 `Stream` 一并映射为 `ProviderStream`，**保持改造前的重试类别**；core 预算耗尽并上报原始 `ProviderError` 之后，调度器**仍可按既有策略再调度一次新的 worker 尝试** | **未改**（兼容映射，Task 1 已固定并由 `a_connection_break_keeps_the_retry_category_a_transport_break_had` 钉住） |
+
+因此本设计**只**主张以下三条，且**只**在 core provider 请求尝试循环内成立：
+
+1. 「首次 + 共享 3 次重试 = 最多 4 次 **core 请求尝试**」——**不是**系统级调用上限；
+2. 「损坏 SSE 在 core 内不重试」——**不是**「损坏输入在任何层都绝不重试」；
+3. 「不新增内外两层重试」——指本设计**没有**在 core 内部再套一层嵌套重试循环，
+   **不**表示调度层已被取消或收紧。
+
+调度层的重试预算、类别与 backoff 不在本次范围，未做任何行为变更。
+
+---
+
+## 7. 最终审查收口（2026-11-19 最后一轮增量修复）
+
+针对全分支独立审查（`final-review.log`）的 Important 项与本轮可立即处理的 Minor，
+只做「文档与测试」层面的收口，**不改生产策略**。
+
+| 审查项 | 处理 | 位置 / 证据 |
+|---|---|---|
+| **I1** `ProviderError::Connection` 文档说「clean EOF 不算 `Connection`，是后续工作」——与实现相反 | 改为明确说明 `accumulate_stream` 同时把**无 Stop 的 EOF** 合成为 `Failed(Connection("stream ended without a terminal stop"))`，两类都由 core 有界重试 | `yi-agent-rs/crates/yi-agent-core/src/provider.rs`（`Connection` 变体文档） |
+| **I1** `sse.rs` 测试文档说 core 把 `Connection` 当终结（`-> None`） | 改为 `Connection` 映射 `RetryCause::NetworkError` 并在共享有界预算内重发，本变体只负责分类 | `yi-agent-rs/crates/yi-agent-llm/src/sse.rs`（`a_transport_break_is_classified_as_a_connection_failure` 文档） |
+| **I1** `yi-agent-core.md` 旧条目仍写「连接重置仍终结不重试」 | 改为「非法 SSE 载荷仍终结不重试；连接重置与无 Stop 的 EOF 由下方流内重试项接管（`Connection` ⇒ `NetworkError`，有界重发）」 | `docs/project-management/yi-agent-core.md` |
+| **I3** 会话安全用例只断言「不重放」，未断言第 1 轮工具往返被保留 | 新增断言：会话与重试请求（`requests[2]`）**都**保留第 1 轮 `ToolUse{id:"t1",name:"count"}` 与其匹配 `ToolResult{tool_use_id:"t1"}`（内容 `counted`、非 error），且 `t1` 各恰出现一次、结果位于其 use 之后；另加整段转录的**成对性/顺序**断言（每个 tool_use 恰有一个后置 result，无孤儿 result） | `yi-agent-rs/crates/yi-agent-core/src/agent.rs::a_stream_failure_never_commits_partial_or_replays_completed_tools` |
+| **I3** 限流成功用例缺「失败 partial 不入会话」断言 | 补 `!session.contains("stale")`，与 Server/Connection 用例对称 | `agent_retries_a_stream_rate_limit_and_completes` |
+| **I4** 跨层调度语义未声明是否在范围内 | 只做**范围声明**（spec §修复范围、§自检；本报告 §6；core/llm 模块条目），**不改调度策略**：不主张系统级 4 次上限，也不主张「非法 SSE 任何层都不重试」 | 见本报告 §6 |
+| Minor `stream_error::field` 文档说「trim + 小写」，实际只 trim | 文档改为只 trim，说明小写由 `classify_label` 完成 | `yi-agent-rs/crates/yi-agent-llm/src/stream_error.rs` |
+| Minor 确定性对照用例被描述为「真实 400」 | 改为「HTTP 200 的 SSE 内确定性 `invalid_request_error` 帧（流内确定性无效请求）」 | `provider_contract.rs` 测试文档、本报告 §2、`yi-agent-llm.md` |
+| Minor `wait_for_retry` 文档称返回「三态」但 `RetryWait` 只有两态 | 文档澄清：它只返回两种结果，第三种「完全不重试」由调用方在调用前判定；不做重构 | `agent.rs::wait_for_retry` 文档 |
+| Minor Task 1 计划步骤未勾 | 勾选已完成步骤并写明证据；Step 1（改动前基线）**如实保留 `[ ]`**，因为原始基线从未捕获 | `docs/superpowers/plans/2026-11-19-provider-response-retry-impl.md` |
+| Minor 持久报告链接指向 git-ignored scratch | 在报告顶部与 §3 标注「本地有效、clean checkout 为死链」，并内联结论数字 | 本报告顶部、§3 |
+| Minor 运行时侧清理失败被称为「属既有」 | 软化为「源文件未改动 + 隔离 8/8 + 全量复跑 green，原因未证实」 | 本报告 §5 |
+
+**I3 断言的不可空泛性（变异验证，非伪造 red）。** 生产行为本已正确，故新断言
+首跑即通过。为证明它真的会失败，我临时把 `observe_phase` 中「写入 tool_results」
+的两行改成丢弃（**临时变异，仅用于验证**），再跑该用例即红：
+`panicked ... round 1's matching tool_result for t1 must be retained in the session`；
+随后 `agent.rs` 按 md5 逐字节还原（`80bcbeab727128f3bc2219db70675d9a` 前后一致）。
+
+**I2（验证项，非生产 bug）。** 在本次最终代码上完整跑 `just ci`（22 门禁），
+结果见本节下方；不以「预存在 / 已证明 flake」为由跳过任何门禁，也未改动那条
+无关的 health 测试。
+
+| 覆盖命令（`clean-env.sh` + `LC_ALL=C` + `TMPDIR=/tmp` + worktree target） | 结果 |
+|---|---|
+| `cargo test --all-features -p yi-agent-core --lib --jobs 2` | 421 passed |
+| `cargo test --all-features -p yi-agent-llm --lib --jobs 2` | 173 passed |
+| `cargo test --all-features -p yi-agent-llm --test provider_contract --jobs 2` | 9 passed |
+| `cargo test --all-features -p yi-agent-app-server --lib translate:: --jobs 2` | 57 passed |
+| `cargo fmt --all` | exit 0 |
+| `just ci` | exit **0**，`CI passed`；`6592 tests run: 6592 passed, 41 skipped`；bindings 50 passed（`controller-final-wave-ci.log`，同一未提交树，前后补丁逐字节相同） |
