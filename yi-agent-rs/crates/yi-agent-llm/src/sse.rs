@@ -91,7 +91,9 @@ impl SseLineParser {
 /// SSE 流共用的传输骨架。
 ///
 /// 持有行解析器、内部字节流与待发帧队列，并把传输层错误分类唯一化：
-/// 只有**超时**是可重试的 `Network`，其余传输中断归 `Stream`。
+/// 只有**超时**映射为 `Network`（agent 循环解释为「请求期限到达」），其余传输中断
+/// 映射为 `Connection`。二者分开是因为混用会把断连误报成 timeout；`Connection`
+/// 是否参与重试由上层策略决定，不在此处。
 ///
 /// 分类必须在 `is_timeout()` 上做：一个 reqwest deadline 的 `Display` 是
 /// "error decoding response body"，不含 "timed out" 文本，只有 `is_timeout()`
@@ -241,12 +243,18 @@ mod tests {
 
     /// A break that is not a deadline must not be reported as `Network`: the
     /// agent loop reads `Network` as "the request deadline elapsed". It is a
-    /// connection failure, which stays retryable through its own variant.
+    /// connection failure instead.
+    ///
+    /// Note on `Connection` and retry: the classification is independent of
+    /// any retry decision. The core agent loop currently treats `Connection`
+    /// as terminal (`retryable_provider_error_cause` -> `None`); whether it
+    /// should be retried is decided later, not by this variant.
     #[tokio::test]
     async fn a_transport_break_is_classified_as_a_connection_failure() {
         use bytes::Bytes;
-        // An invalid URL scheme fails without a response and is not a timeout —
-        // the realistic shape of a reset/DNS break.
+        // A request that cannot even be built yields a non-timeout
+        // `reqwest::Error`. That exercises the "any non-timeout transport
+        // error" branch; it is not a simulated TCP reset or DNS failure.
         let transport_error = reqwest::get("not-a-url").await.unwrap_err();
         assert!(
             !transport_error.is_timeout(),

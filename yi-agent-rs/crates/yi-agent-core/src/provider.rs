@@ -210,10 +210,14 @@ pub struct ProviderResponse {
 pub enum ProviderError {
     #[error("network error: {0}")]
     Network(String),
-    /// A non-timeout connection break: the peer reset or the stream ended
-    /// before the protocol produced a terminal event. Kept apart from
-    /// [`ProviderError::Network`], which the agent loop treats as a request
-    /// deadline; conflating them would misreport a reset as a timeout.
+    /// A non-timeout connection break: the peer reset, or a transport error
+    /// that arrived before the protocol produced a terminal event. Kept apart
+    /// from [`ProviderError::Network`], which the agent loop treats as a
+    /// request deadline; conflating them would misreport a reset as a timeout.
+    ///
+    /// Note: a *clean* EOF that ends before any stop event is not currently
+    /// reported as `Connection` — recognising that case is later work. Only an
+    /// actual transport error is classified here.
     #[error("connection error: {0}")]
     Connection(String),
     #[error("authentication failed: {0}")]

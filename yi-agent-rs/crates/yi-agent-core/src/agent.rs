@@ -983,10 +983,14 @@ fn stall_backoff_delay(base: std::time::Duration, attempt: u16) -> std::time::Du
 ///
 /// Resending is justified only for conditions that describe *the moment* rather
 /// than *the request*: server capacity (429), a server-side fault (5xx), or a
-/// transport failure that never produced a response. Measured on the real
-/// gateway: a `param`-bearing 400 reproduced 10/10 times byte-identically, which
-/// is why `InvalidRequest` is excluded — retrying it would only triple the
-/// latency before the same failure.
+/// request deadline. Measured on the real gateway: a `param`-bearing 400
+/// reproduced 10/10 times byte-identically, which is why `InvalidRequest` is
+/// excluded — retrying it would only triple the latency before the same
+/// failure.
+///
+/// `Connection` (a non-timeout transport break) is deliberately **not** retried
+/// here yet: the agent-loop retry policy for it is later work. This function
+/// only classifies; it does not claim the break is recoverable.
 fn retryable_provider_error_cause(error: &ProviderError) -> Option<RetryCause> {
     match error {
         ProviderError::RateLimited => Some(RetryCause::RateLimited),
@@ -2809,6 +2813,30 @@ mod tests {
     use crate::tool::{Tool, ToolMetadata, ToolRegistry, ToolResult};
     use async_trait::async_trait;
     use futures::stream::BoxStream;
+
+    /// Review I2/M9: `Connection` is classified but must not yet be retried by
+    /// the agent loop. This pins the boundary so a future change cannot widen
+    /// the retry surface by accident, and so the docs that say "classification
+    /// only" have a test behind them.
+    #[test]
+    fn a_connection_break_is_classified_but_not_retried_yet() {
+        assert_eq!(
+            super::retryable_provider_error_cause(&ProviderError::Connection(
+                "connection reset by peer".into()
+            )),
+            None,
+            "the retry policy for a connection break is later work"
+        );
+        assert_eq!(
+            super::retryable_provider_error_cause(&ProviderError::Network("timed out".into())),
+            Some(RetryCause::NetworkError),
+            "a timeout keeps its existing retry cause"
+        );
+        assert_eq!(
+            super::retryable_provider_error_cause(&ProviderError::Stream("bad json".into())),
+            None
+        );
+    }
 
     /// A host swaps the tool set for the *next* run; the run already in flight
     /// must keep the registry it started with.

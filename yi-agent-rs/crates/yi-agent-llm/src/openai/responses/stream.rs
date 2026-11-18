@@ -219,13 +219,20 @@ where
                     ),
                 ));
             }
-            // Top-level error events are reported the same way.
+            // Top-level error events are reported the same way. OpenAI's own
+            // stream sends this form *flat* (`{"type":"error","code":...,
+            // "message":...}`), while gateways may nest the details under
+            // `error`; classify the nested object when present, otherwise the
+            // envelope itself, or the flat code would be lost and every real
+            // failure would classify as unknown.
             "error" => {
                 self.stopped = true;
+                let error = data
+                    .get("error")
+                    .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
+                    .unwrap_or(data);
                 events.push(ProviderEvent::StreamError(
-                    crate::stream_error::classify_stream_error(
-                        data.get("error").unwrap_or(&Value::Null),
-                    ),
+                    crate::stream_error::classify_stream_error(error),
                 ));
             }
             // `response.incomplete` is a legitimate stop with an explanation:
@@ -241,25 +248,28 @@ where
                 {
                     events.push(ProviderEvent::Usage(usage_from(usage)));
                 }
-                let reason = data
+                let details = data
                     .get("response")
                     .and_then(|response| response.get("incomplete_details"))
                     .and_then(|details| details.get("reason"))
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
-                match reason {
-                    "max_output_tokens" => events.push(ProviderEvent::Stop {
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty());
+                match details {
+                    Some("max_output_tokens") => events.push(ProviderEvent::Stop {
                         reason: StopReason::MaxTokens,
                     }),
-                    "content_filter" => events.push(ProviderEvent::Stop {
+                    Some("content_filter") => events.push(ProviderEvent::Stop {
                         reason: StopReason::Other("content_filter".to_string()),
                     }),
-                    // An incomplete response with no explanation must not become
-                    // a successful stop: nothing tells the caller the answer is
-                    // whole.
-                    _ => events.push(ProviderEvent::StreamError(ProviderError::Stream(format!(
-                        "response ended incomplete: {reason}"
-                    )))),
+                    // An incomplete response with an unrecognised or missing
+                    // explanation must not become a successful stop: nothing
+                    // tells the caller the answer is whole. Naming the reason
+                    // explicitly (or "unknown" when absent) keeps the failure
+                    // diagnosable instead of silently discarded.
+                    other => events.push(ProviderEvent::StreamError(ProviderError::Stream(
+                        format!("response ended incomplete: {}", other.unwrap_or("unknown")),
+                    ))),
                 }
             }
             // created / in_progress / content_part.* / output_text.done 等一律忽略。
@@ -430,16 +440,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_response_falls_back_to_a_nested_error_object() {
-        // Some gateways send `response.error` instead of `response.error.code`.
+    async fn failed_response_without_any_structured_label_stays_terminal() {
+        // Review M4: the previous test claimed to cover a "fallback to the
+        // nested error object" but still carried `code: "server_error"`, so it
+        // proved nothing. With no structured code/type the failure is unknown,
+        // and an unknown error must stay terminal rather than be guessed from
+        // its message text.
         let events = collect_results(
-            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"capacity\",\"code\":\"server_error\"}}}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"server capacity\"}}}\n\n",
         )
         .await;
         assert!(
             matches!(
                 events.as_slice(),
-                [Ok(ProviderEvent::StreamError(ProviderError::Server(_)))]
+                [Ok(ProviderEvent::StreamError(ProviderError::Stream(_)))]
             ),
             "{events:?}"
         );
@@ -455,6 +469,73 @@ mod tests {
             matches!(events.as_slice(), [Ok(ProviderEvent::StreamError(ProviderError::Server(m)))] if m.contains("boom")),
             "{events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_flat_error_event_is_classified_from_its_own_envelope() {
+        // Review F2: OpenAI's own streaming error event is flat -
+        // `{"type":"error","code":"server_error","message":"..."}` - with no
+        // nested `error` object. Classifying only `data.error` sent every such
+        // frame down the "unknown" path.
+        let events = collect_results(
+            "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"overloaded\"}\n\n",
+        )
+        .await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(ProviderEvent::StreamError(ProviderError::Server(m)))] if m.contains("overloaded")
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flat_error_event_is_terminal_and_suppresses_a_following_success() {
+        // The flat form must latch the terminal guard exactly like the nested
+        // form, or a possibly-broken stream would still emit a success Stop.
+        let events = collect_results(
+            "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"boom\"}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        )
+        .await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        assert!(
+            matches!(
+                &events[0],
+                Ok(ProviderEvent::StreamError(ProviderError::Server(_)))
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn flat_error_codes_keep_their_terminal_classification() {
+        // A flat `invalid_api_key`/`rate_limit_exceeded`/unknown code must map
+        // exactly as the nested form does.
+        for (code, expected) in [
+            ("invalid_api_key", "auth"),
+            ("rate_limit_exceeded", "rate"),
+            ("mystery_code", "stream"),
+        ] {
+            let body =
+                format!("data: {{\"type\":\"error\",\"code\":\"{code}\",\"message\":\"m\"}}\n\n");
+            let events = collect_results(&body).await;
+            let ok = matches!(
+                (expected, events.as_slice()),
+                (
+                    "auth",
+                    [Ok(ProviderEvent::StreamError(ProviderError::Auth(_)))]
+                ) | (
+                    "rate",
+                    [Ok(ProviderEvent::StreamError(ProviderError::RateLimited))]
+                ) | (
+                    "stream",
+                    [Ok(ProviderEvent::StreamError(ProviderError::Stream(_)))]
+                )
+            );
+            assert!(ok, "{code} -> {expected}, got {events:?}");
+        }
     }
 
     #[tokio::test]
@@ -502,13 +583,22 @@ mod tests {
         )
         .await;
         let events: Vec<ProviderEvent> = events.into_iter().map(|item| item.expect("ok")).collect();
+        // Review M2: matching only `Other(_)` let any other reason pass. The
+        // assertion must name the exact reason.
         assert!(
             matches!(
                 &events[0],
                 ProviderEvent::Stop {
-                    reason: StopReason::Other(_)
-                }
+                    reason: StopReason::Other(reason)
+                } if reason == "content_filter"
             ),
+            "{events:?}"
+        );
+        // And a filtered answer must never be reported as a retryable failure.
+        assert!(
+            !events
+                .iter()
+                .any(|item| matches!(item, ProviderEvent::StreamError(_))),
             "{events:?}"
         );
     }
@@ -521,7 +611,28 @@ mod tests {
         assert!(
             matches!(
                 &events[0],
-                Ok(ProviderEvent::StreamError(ProviderError::Stream(_)))
+                Ok(ProviderEvent::StreamError(ProviderError::Stream(message)))
+                    if message.contains("incomplete") && message.contains("unknown")
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_with_an_explicitly_unknown_reason_is_a_stream_error() {
+        // Review M3: the previous test only covered a *missing*
+        // `incomplete_details`. An explicit unrecognised reason must also be
+        // reported as an error, and the reason must appear in the diagnostics.
+        let events = collect_results(
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"mystery\"}}}\n\n",
+        )
+        .await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        assert!(
+            matches!(
+                &events[0],
+                Ok(ProviderEvent::StreamError(ProviderError::Stream(message)))
+                    if message.contains("mystery")
             ),
             "{events:?}"
         );

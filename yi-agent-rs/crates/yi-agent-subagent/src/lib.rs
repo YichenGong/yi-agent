@@ -724,17 +724,21 @@ impl WorkerWorkspaceRegistry for DaemonWorkspaceService {
 
 fn provider_retry_failure(error: &AgentError) -> Option<RetryFailure> {
     match error {
-        // A connection break is a transport condition, like `Network`: the
-        // runtime retry boundary already retries it within its attempt budget.
-        // (The core agent loop treats `Connection` as terminal for now; this
-        // mapping only preserves the pre-existing behaviour of non-timeout
-        // transport failures, which used to arrive here as `Stream`.)
-        AgentError::Provider(ProviderError::Network(_) | ProviderError::Connection(_)) => {
-            Some(RetryFailure::ProviderNetwork)
+        // A timeout is the only transport condition that was always a
+        // `Network` failure.
+        AgentError::Provider(ProviderError::Network(_)) => Some(RetryFailure::ProviderNetwork),
+        // `Connection` is new as a *variant*, but not as a failure: a
+        // non-timeout transport break used to arrive here as `Stream` and was
+        // classified `ProviderStream`. Keeping that category preserves the
+        // runtime's existing retry budget, backoff and telemetry for exactly
+        // the same wire condition. Whether a connection break should be
+        // retried differently is a core-agent decision (Task 2), not something
+        // this compatibility shim may pre-empt.
+        AgentError::Provider(ProviderError::Connection(_) | ProviderError::Stream(_)) => {
+            Some(RetryFailure::ProviderStream)
         }
         AgentError::Provider(ProviderError::RateLimited) => Some(RetryFailure::ProviderRateLimited),
         AgentError::Provider(ProviderError::Server(_)) => Some(RetryFailure::ProviderServer),
-        AgentError::Provider(ProviderError::Stream(_)) => Some(RetryFailure::ProviderStream),
         AgentError::Provider(ProviderError::Auth(_) | ProviderError::InvalidRequest(_))
         | AgentError::ProviderTurnAdmission(_)
         // A failed settings snapshot is a controlled stop, not a transport
@@ -3073,6 +3077,46 @@ impl Tool for DaemonSpawnAgentTool {
 
 #[cfg(test)]
 mod tests {
+    /// Review I1: the runtime retry category for a non-timeout connection break
+    /// must be the one a non-timeout transport break already had. Before the
+    /// `Connection` variant existed those failures arrived as `Stream`, so
+    /// `ProviderStream` is the only compatible mapping; folding them into
+    /// `ProviderNetwork` would silently change the budget/backoff/telemetry of
+    /// the same wire event.
+    #[test]
+    fn a_connection_break_keeps_the_retry_category_a_transport_break_had() {
+        use super::provider_retry_failure;
+        use yi_agent_core::agent::AgentError;
+        use yi_agent_core::provider::ProviderError;
+        use yi_agent_store::schedule::RetryFailure;
+
+        assert_eq!(
+            provider_retry_failure(&AgentError::Provider(ProviderError::Connection(
+                "connection reset by peer".into()
+            ))),
+            Some(RetryFailure::ProviderStream),
+            "a connection break must keep the category a non-timeout transport break had"
+        );
+        assert_eq!(
+            provider_retry_failure(&AgentError::Provider(ProviderError::Network(
+                "timed out".into()
+            ))),
+            Some(RetryFailure::ProviderNetwork),
+            "a timeout is still the only Network failure"
+        );
+        assert_eq!(
+            provider_retry_failure(&AgentError::Provider(ProviderError::Stream(
+                "bad json".into()
+            ))),
+            Some(RetryFailure::ProviderStream)
+        );
+        assert_eq!(
+            provider_retry_failure(&AgentError::Provider(ProviderError::Auth("no key".into()))),
+            None,
+            "a credential failure is deterministic and must not be retried"
+        );
+    }
+
     /// An expired wait is not a refusal, and it is not a dead daemon.
     ///
     /// The model sees this text. "daemon rejected wait request: ... Resource

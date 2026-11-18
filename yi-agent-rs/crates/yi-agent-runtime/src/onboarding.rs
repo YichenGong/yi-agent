@@ -502,4 +502,27 @@ mod tests {
             Some("dup-2")
         );
     }
+
+    /// Review M9: a connection break must be reported as a connection problem,
+    /// not folded into the timeout ("连接超时") or the generic failure bucket.
+    #[test]
+    fn a_connection_break_reads_as_a_connection_problem() {
+        let outcome = failure(yi_agent_core::ProviderError::Connection(
+            "connection reset by peer".into(),
+        ));
+        assert!(!outcome.ok);
+        let reason = outcome.reason.expect("a failure carries a reason");
+        assert!(reason.starts_with("连接中断"), "got: {reason}");
+        assert!(reason.contains("connection reset by peer"), "got: {reason}");
+    }
+
+    /// A timeout still reads as a timeout: the new variant must not have
+    /// swallowed the `Network` wording.
+    #[test]
+    fn a_timeout_still_reads_as_a_timeout() {
+        let outcome = failure(yi_agent_core::ProviderError::Network(
+            "operation timed out".into(),
+        ));
+        assert_eq!(outcome.reason.as_deref(), Some("连接超时"));
+    }
 }

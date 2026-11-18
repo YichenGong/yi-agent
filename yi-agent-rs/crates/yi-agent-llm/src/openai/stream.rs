@@ -166,7 +166,21 @@ where
 
         // An error frame is terminal. Ignoring it let the stream continue and
         // report a later success Stop, hiding the failure entirely.
-        if let Some(error) = data.get("error").filter(|value| !value.is_null()) {
+        //
+        // OpenAI's stream protocol sends the error flat (`{"type":"error",
+        // "code":...,"message":...}`); some gateways nest it under `error`.
+        // Accept both, or a flat frame would be read as an ordinary chunk with
+        // no `choices` and silently ignored.
+        if let Some(error) = data
+            .get("error")
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                data.get("type")
+                    .and_then(Value::as_str)
+                    .filter(|kind| kind.eq_ignore_ascii_case("error"))
+                    .map(|_| &data)
+            })
+        {
             self.stopped = true;
             return Err(crate::stream_error::classify_stream_error(error));
         }
@@ -677,6 +691,36 @@ mod tests {
             );
             assert!(ok, "{code} -> {expected}, got {:?}", events[0]);
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_code_stays_terminal() {
+        // Review M6: the brief requires an unknown-code case. A code that is
+        // not recognised must not be promoted to a retryable fault, even when
+        // the surrounding `type` is unrecognised too.
+        let body = "data: {\"error\":{\"message\":\"m\",\"type\":\"some_type\",\"code\":\"mystery_code\"}}\n\n";
+        let events = collect_events(vec![body.as_bytes()]).await;
+        assert!(
+            matches!(&events[0], Err(ProviderError::Stream(_))),
+            "an unknown code must stay terminal, got {:?}",
+            events[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flat_error_frame_is_classified_too() {
+        // OpenAI's documented stream error is flat: `{"type":"error","code":
+        // "rate_limit_exceeded","message":"..."}`. It carries no nested
+        // `error` object, so classifying only the nested shape would let a real
+        // rate limit through unclassified.
+        let body =
+            "data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow\"}\n\n";
+        let events = collect_events(vec![body.as_bytes()]).await;
+        assert!(
+            matches!(&events[0], Err(ProviderError::RateLimited)),
+            "a flat error frame must be classified, got {:?}",
+            events[0]
+        );
     }
 
     #[tokio::test]

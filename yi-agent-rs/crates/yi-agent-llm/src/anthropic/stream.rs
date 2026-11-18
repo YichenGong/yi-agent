@@ -28,6 +28,10 @@ pub struct AnthropicStream<S> {
     /// 进行中的 thinking / redacted_thinking 块缓冲：index → 已累积内容。
     /// signature 分段到达，故必须缓冲到 content_block_stop 才能产出完整块。
     thinking_buffers: HashMap<usize, ThinkingBuffer>,
+    /// Latched once a terminal event (an error) has been emitted. A failure is
+    /// final: a later `message_delta`/`message_stop` must never turn a broken
+    /// response into a successful `Stop`.
+    stopped: bool,
 }
 
 /// 进行中的 thinking 块累积状态。
@@ -49,12 +53,18 @@ where
             block_ids: HashMap::new(),
             pending_stop: None,
             thinking_buffers: HashMap::new(),
+            stopped: false,
         }
     }
 
     /// Try to parse one SSE frame into a `ProviderEvent`.
     /// Returns `Ok(None)` for frames that don't emit an event (ping, message_start, etc).
     fn parse_frame(&mut self, frame: SseFrame) -> Result<Option<ProviderEvent>, ProviderError> {
+        // Already terminal: swallow everything that follows, so a stray frame
+        // cannot resurrect a failed response.
+        if self.stopped {
+            return Ok(None);
+        }
         let data: Value = serde_json::from_str(&frame.data).map_err(|e| {
             ProviderError::Stream(format!("invalid SSE JSON: {e}; data: {}", frame.data))
         })?;
@@ -268,6 +278,7 @@ where
                 // `rate_limit_error`, ...). Mapping them all to `Stream` erased the
                 // difference between "the server is momentarily overloaded" and
                 // "this key is wrong", so a transient fault could never be retried.
+                self.stopped = true;
                 Err(crate::stream_error::classify_stream_error(
                     data.get("error").unwrap_or(&Value::Null),
                 ))
@@ -556,6 +567,42 @@ mod tests {
             }
             other => panic!("an unknown error must stay a Stream error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_error_event_suppresses_a_later_successful_stop() {
+        // Review M9: the Anthropic parser itself must latch the terminal state.
+        // The client's `scan` guard also stops the stream, but relying on it
+        // alone means a parser-level test would show a success Stop after the
+        // failure — exactly the "looks complete" bug this task is fixing.
+        let body = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n\
+             event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n\
+             event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+             event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let events = collect_events(vec![body.as_bytes()]).await;
+
+        assert_eq!(
+            events.len(),
+            2,
+            "nothing may follow a terminal error: {events:?}"
+        );
+        assert!(
+            matches!(&events[0], Ok(ProviderEvent::TextDelta(text)) if text == "partial"),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[1],
+                Err(ProviderError::Server(message)) if message.contains("Overloaded")
+            ),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(ProviderEvent::Stop { .. }))),
+            "a failure must not be reported as a successful stop: {events:?}"
+        );
     }
 
     #[tokio::test]
