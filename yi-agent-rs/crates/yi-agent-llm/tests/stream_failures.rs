@@ -36,13 +36,89 @@ fn request() -> ProviderRequest {
 }
 
 fn anthropic(server: &MockServer) -> AnthropicProvider {
+    anthropic_at(server.uri())
+}
+
+fn anthropic_at(base_url: String) -> AnthropicProvider {
     AnthropicProvider::new(AnthropicProviderOpts {
-        base_url: Some(server.uri()),
+        base_url: Some(base_url),
         api_key: Some("test-key".to_string()),
         api_version: None,
         timeout: Some(Duration::from_secs(5)),
     })
     .expect("anthropic provider")
+}
+
+/// A loopback HTTP/1.1 server whose response is *shorter than its declared
+/// `Content-Length`*.
+///
+/// The response head is valid, so the request itself succeeds; the body starts
+/// with `prefix` (a well-formed SSE prefix) and then the socket is closed while
+/// `Content-Length: 100000` bytes are still owed. That is a genuine mid-stream
+/// transport break: the client parses real headers and real event bytes before
+/// the connection dies.
+///
+/// A wiremock/hyper fixture cannot produce this: hyper panics when a response
+/// body is shorter than the `Content-Length` it was told to advertise, so the
+/// failure surfaces as a request-builder error instead of a response-body
+/// error. Writing the socket by hand is what makes the case real.
+///
+/// The request is read in full (head plus declared body) before the response is
+/// written, so the client is never reset while still sending its request.
+fn serve_truncated_sse(prefix: &str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+    let addr = listener.local_addr().expect("read loopback address");
+    let prefix = prefix.to_string();
+
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept one request");
+        socket.set_read_timeout(Some(Duration::from_secs(5))).ok();
+
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break index + 4;
+            }
+            match std::io::Read::read(&mut socket, &mut chunk) {
+                Ok(0) => return,
+                Ok(n) => request.extend_from_slice(&chunk[..n]),
+                Err(_) => return,
+            }
+        };
+
+        // Drain the request body as well, so closing the socket cannot reset a
+        // request the client is still writing.
+        let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+        let declared_body: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0);
+        while request.len() < head_end + declared_body {
+            match std::io::Read::read(&mut socket, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => request.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+
+        let head = "HTTP/1.1 200 OK\r\n\
+                    content-type: text/event-stream\r\n\
+                    content-length: 100000\r\n\
+                    connection: close\r\n\
+                    \r\n";
+        std::io::Write::write_all(&mut socket, head.as_bytes()).expect("write response head");
+        std::io::Write::write_all(&mut socket, prefix.as_bytes()).expect("write body prefix");
+        std::io::Write::flush(&mut socket).expect("flush the body prefix");
+
+        // Let the client consume the bytes it was promised, then hang up with
+        // 100000 - prefix.len() bytes still owed.
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+    });
+
+    format!("http://{addr}")
 }
 
 /// Explicit `chat`: no `auto` probe, so no leading `Notice` can shift indices.
@@ -371,55 +447,69 @@ async fn responses_incomplete_max_tokens_ends_as_a_length_stop_not_a_failure() {
 #[tokio::test]
 async fn a_server_that_drops_the_connection_mid_stream_is_a_connection_failure() {
     // Review I4(c) / M7: a genuinely broken transport, not a request-builder
-    // error. The server declares a long body, writes only a prefix, then closes
-    // the connection. `reqwest` reports that as a non-timeout transport error,
-    // which must become `ProviderError::Connection`.
-    let body = "event: content_block_delta\n\
+    // error. A hand-written HTTP/1.1 server promises 100000 body bytes, sends
+    // valid headers plus one complete SSE event and a second partial event,
+    // then hangs up. The client must therefore have parsed real events before
+    // the break, and the break itself must classify as a non-timeout
+    // `ProviderError::Connection` and stop the stream.
+    let prefix = "event: content_block_delta\n\
             data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n\
             event: content_block_delta\n\
             data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"trunc";
-    let server = MockServer::start().await;
-    // Declaring a length longer than the bytes actually sent makes wiremock
-    // close the connection early: the client sees a body that ends before the
-    // promised length.
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(body)
-                .insert_header("content-length", "100000"),
-        )
-        .mount(&server)
-        .await;
+    let provider = anthropic_at(serve_truncated_sse(prefix));
 
-    let stream = anthropic(&server).call_stream(request()).await;
+    let events = drain(
+        provider
+            .call_stream(request())
+            .await
+            .expect("the response headers are valid, so the request itself succeeds"),
+    )
+    .await;
 
-    let events = match stream {
-        Ok(stream) => drain(stream).await,
-        // A transport failure before any response is also a connection failure.
-        Err(ProviderError::Connection(_)) => return,
-        Err(other) => panic!("expected a stream or a Connection failure, got {other:?}"),
-    };
+    // The valid prefix really was delivered: without this the test could pass
+    // on a connection that failed before any body arrived.
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TextDelta(text) if text == "partial")),
+        "the valid SSE prefix must be delivered before the break: {events:?}"
+    );
 
-    let failure = events.iter().find_map(|event| match event {
-        ProviderEvent::StreamError(error) => Some(error),
-        _ => None,
-    });
+    let failure = events
+        .iter()
+        .find_map(|event| match event {
+            ProviderEvent::StreamError(error) => Some(error),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected a typed Connection failure, got {events:?}"));
+
     match failure {
-        Some(ProviderError::Connection(message)) => {
+        ProviderError::Connection(message) => {
             assert!(!message.is_empty(), "diagnostics must not be empty");
+            // A truncated body is a transport break, not the request deadline.
+            assert!(
+                !message.contains("timed out"),
+                "a dropped connection must not be reported as a timeout: {message}"
+            );
         }
-        // Some platforms surface a truncated body as a clean EOF instead of an
-        // error. That case is explicitly out of scope for this task (a clean
-        // EOF without a stop is recognised later), so assert only that no
-        // successful stop was invented.
-        None => assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, ProviderEvent::Stop { .. })),
-            "a dropped connection must never look like a completed turn: {events:?}"
-        ),
-        Some(other) => panic!("expected a Connection failure, got {other:?}"),
+        other => panic!("expected a Connection failure, got {other:?}"),
     }
+
+    // Terminal behaviour: no success stop may follow the break, and nothing may
+    // be produced after it.
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Stop { .. })),
+        "a dropped connection must never look like a completed turn: {events:?}"
+    );
+    let failure_index = events
+        .iter()
+        .position(|event| matches!(event, ProviderEvent::StreamError(_)))
+        .expect("the failure index");
+    assert_eq!(
+        failure_index,
+        events.len() - 1,
+        "the failure must be the final event: {events:?}"
+    );
 }
