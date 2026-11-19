@@ -80,6 +80,98 @@ async fn next_notification_within(
     }
 }
 
+/// Read the next frame of `method` that also satisfies `want`, within `within`.
+///
+/// The single absolute deadline is the point: the callback's alternative is to
+/// reset a per-frame timeout on every irrelevant frame, which lets an
+/// arbitrarily long stream of unrelated frames (or a nested "wait for state,
+/// then read a frame" loop) silently stretch the bound past the 10s power tick.
+/// With one deadline, the whole selection is bounded no matter how many frames
+/// are skipped.
+///
+/// Selecting by payload instead of "the next frame after some state moved" is
+/// what removes the race: the published snapshot and the outbound frame queue
+/// advance on independent clocks, so a snapshot observed as degraded may still
+/// sit behind an older queued content frame. The frame itself says what it is.
+async fn next_notification_where_within(
+    h: &mut Harness,
+    method: &str,
+    within: std::time::Duration,
+    mut want: impl FnMut(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            panic!("no matching {method} frame within {within:?}");
+        }
+        let Some(frame) = h
+            .try_read_value(left.min(std::time::Duration::from_millis(200)))
+            .await
+        else {
+            continue;
+        };
+        if frame.get("method") == Some(&serde_json::json!(method)) && want(&frame) {
+            return frame;
+        }
+    }
+}
+
+/// 等到「已发布的快照」里健康状态等于 `expected`。
+///
+/// 与 `wait_for_published_max_turns` 同一手法、同一理由：判据回答的是「宿主内部
+/// 状态到位了吗」，帧只是它的下游。
+async fn wait_for_published_health(
+    binding: &RuntimeSettingsBinding,
+    expected: yi_agent_runtime::live_settings::HealthState,
+    within: std::time::Duration,
+) {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let actual = binding
+            .live
+            .published()
+            .map(|snapshot| snapshot.health.state);
+        if actual == Some(expected) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "已发布快照的 health 未达到 {expected:?}（{within:?} 内），实际 {actual:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// 观察者侧**非破坏性**探针：只用来给「泵确实发了这一帧」建栅栏。
+///
+/// 为什么不直接读 harness 的客户端：读它会把要留作「陈旧帧」的那一条消费掉，
+/// 本用例就再也证明不了交错。挂在同一个 hub 上的第二个客户端收到同一批全局帧，
+/// 读它不影响主客户端的队列。用 `register`（非 reliable）：它一旦被摘下也不会
+/// 让广播返回 `Closed`，故探针永远不会打断被测的泵。
+async fn probe_settings_changed(
+    rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
+    within: std::time::Duration,
+    mut want: impl FnMut(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            panic!("the probe did not see the expected settings/changed frame within {within:?}");
+        }
+        let Ok(frame) = tokio::time::timeout(left, rx.recv()).await else {
+            continue;
+        };
+        let Some(frame) = frame else {
+            panic!("the probe client was detached before the frame arrived");
+        };
+        if frame.get("method") == Some(&serde_json::json!("settings/changed")) && want(&frame) {
+            return frame;
+        }
+    }
+}
+
 /// 等到「已发布的快照」里该字段等于 `expected`。
 ///
 /// 用轮询已发布快照而不是等网络帧：这条判据要回答的是「宿主内部状态到位了吗」，
@@ -529,55 +621,148 @@ async fn an_external_edit_reaches_clients_through_the_observer() {
 /// legal shape for "re-read and look at health".
 #[tokio::test(flavor = "multi_thread")]
 async fn a_health_regression_is_broadcast_even_with_no_changed_keys() {
-    let (mut h, dir, binding) = with_live().await;
+    let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("settings.json");
 
-    // 基线：一份合法文件，并经 RPC 读一次（确保已发布）。
+    // The healthy baseline has to be on disk *before* the harness is built.
     //
-    // 与上面那条同理：**不等**基线帧。「取基线 → 订阅 → 补齐」可能把基线吸收
-    // 成起点，那条帧不会到来。这里改成先记下健康版内容的 revision（直接从
-    // 已发布快照取，不依赖网络帧），再等降级后的帧。
+    // That is the only way to get a content frame and a health frame that share
+    // one revision. The pump adopts "whatever is on disk now" as its baseline
+    // (`published() ?? refresh()`), so the file must already exist; editing it
+    // afterwards emits a real content frame, and corrupting it later keeps the
+    // last good content (same revision), so the two frames can only be told
+    // apart by their key sets -- exactly the interleaving this guards.
+    //
+    // Baseline is 4 and the external edit takes it to 5, so the final retained
+    // value is the 5 this test has always asserted. Writing the baseline over
+    // RPC instead is measured not to work: this process's `commit()` wakes only
+    // the internal watch (`notify()`), never `notify_external()`, so the pump's
+    // baseline never advances to the written content and no zero-key health
+    // frame exists at all.
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({"agent": {"max_turns": 4}})).unwrap(),
+    )
+    .unwrap();
+
+    let binding = binding(&dir);
+    let mut h = Harness::with_live_settings(binding.clone()).await;
+    initialize(&mut h).await;
+
+    // Non-destructive probe on the same hub: reading it does not consume the
+    // frame we deliberately leave queued for the main client. Registered with
+    // `register` (not `register_reliable`), so if it were ever detached the
+    // broadcast returns no `Closed` and the pump under test is never killed by
+    // the probe.
+    let probe_id = crate::broadcast::ClientId::ws(uuid::Uuid::new_v4());
+    let mut probe = h.hub.register(probe_id.clone());
+
+    // Confirm the healthy baseline is published before editing; otherwise the
+    // pump could absorb the edited content as its own starting point.
+    wait_for_published_max_turns(&binding, Some(4)).await;
+    wait_for_published_health(
+        &binding,
+        yi_agent_runtime::live_settings::HealthState::Healthy,
+        std::time::Duration::from_secs(4),
+    )
+    .await;
+
+    // A real external content change (4 -> 5) emits `changed_keys:
+    // ["agent.max_turns"]` and the frame stays queued for the main client
+    // because nothing reads it. That queued frame is the stale one this test
+    // has to ignore.
     std::fs::write(
         &path,
         serde_json::to_vec(&serde_json::json!({"agent": {"max_turns": 5}})).unwrap(),
     )
     .unwrap();
-    let _ = ask(&mut h, 40, "settings/read", serde_json::json!({})).await;
-    // 同上：先确认健康基线已发布，再去破坏文件。否则泵可能把「已损坏」当成
-    // 起点吸收掉，本用例就再也看不到降级帧。
+    // The probe confirms the pump really emitted that frame (and therefore that
+    // the pump loop is live); the main client's copy is still untouched.
+    let content_frame =
+        probe_settings_changed(&mut probe, std::time::Duration::from_secs(4), |frame| {
+            frame["params"]["changed_keys"] == serde_json::json!(["agent.max_turns"])
+        })
+        .await;
     wait_for_published_max_turns(&binding, Some(5)).await;
-    let healthy_revision = binding
-        .live
-        .published()
-        .expect("the baseline must be published before we corrupt the file")
-        .revision
-        .clone();
-
-    // Now corrupt it. Same settings, same revision: only health moves.
-    std::fs::write(&path, b"{ this is not json").unwrap();
-
-    // 只认「健康确实降级」之后的那一帧：保活拍与观察拍都会读盘，前者的语义
-    // 与本用例无关。判据用已发布快照的 health，而不是帧上的某个数字。
-    let mut note = next_notification_within(
-        &mut h,
-        "settings/changed",
+    wait_for_published_health(
+        &binding,
+        yi_agent_runtime::live_settings::HealthState::Healthy,
         std::time::Duration::from_secs(4),
     )
     .await;
-    loop {
-        let degraded = binding.live.published().is_some_and(|snapshot| {
-            snapshot.health.state == yi_agent_runtime::live_settings::HealthState::Degraded
-        });
-        if degraded {
-            break;
-        }
-        note = next_notification_within(
-            &mut h,
-            "settings/changed",
-            std::time::Duration::from_secs(2),
-        )
-        .await;
-    }
+    // The revision the degrade will keep: the last good content is now 5.
+    let healthy_revision = binding
+        .live
+        .published()
+        .expect("the content change must be published before we corrupt the file")
+        .revision
+        .clone();
+    // The queued stale frame carries *this same* revision. That is what makes a
+    // revision-only discriminant insufficient, and it is asserted rather than
+    // assumed.
+    assert_eq!(
+        content_frame["params"]["revision"], healthy_revision,
+        "the stale queued content frame must share the health frame's revision: \
+         {content_frame}"
+    );
+
+    // ONE absolute deadline for the whole post-corruption phase.
+    //
+    // It has to be established *before* the corruption, and both the health wait
+    // and the frame selection must draw from it. Two separate `from_secs(4)`
+    // calls would be two independent budgets (8s total), which is long enough
+    // for the 10s keepalive tick to interleave and let a disconnected observer
+    // pass. This is why the remaining time is recomputed from the same instant.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+
+    // Now corrupt the file. The content rolls back to the last good version
+    // (5 -> 5, same revision); only `health` flips. Its frame therefore shares
+    // its revision with the queued content frame above.
+    std::fs::write(&path, b"{ this is not json").unwrap();
+
+    // Pin the bad interleaving before touching the client queue: by the time we
+    // dequeue, the snapshot is *already* degraded while the stale content frame
+    // still sits at the head of the queue. That is the ordering the full-CI
+    // failure hit. Measured: without this gate the old selection logic passes in
+    // ~0.5s whenever the first dequeued frame happens to arrive before the
+    // degrade is published, so the regression would only bite under unlucky
+    // scheduling -- exactly the intermittency being fixed. With it, the old
+    // logic fails deterministically (see the durable report).
+    wait_for_published_health(
+        &binding,
+        yi_agent_runtime::live_settings::HealthState::Degraded,
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    )
+    .await;
+
+    // Select the degrade frame by its *own payload*, not by "whatever arrives
+    // next". The published snapshot (observer thread) and the outbound queue
+    // (pump) advance on independent clocks; the main client's queue still holds
+    // the content frame whose revision is the same. Taking the next frame and
+    // *then* asking "is the snapshot degraded?" pairs a content frame with a
+    // degraded snapshot -- the exact full-CI failure. So the predicate is on
+    // the frame: no logical keys *and* the healthy revision. Revision alone is
+    // not enough (the content frame shares it), hence both, and this also stops
+    // the baseline content frame from ever being accepted (its key set is
+    // non-empty).
+    //
+    // Draw the remaining time from the *same* deadline: the whole phase stays
+    // under 4s, well below the 10s keepalive tick. That tick also calls
+    // `refresh()` and can trigger the same external signal, so a longer bound
+    // would let "the observer/pump was never wired" pass. 4s can only be met by
+    // the 1s observe period.
+    let note = next_notification_where_within(
+        &mut h,
+        "settings/changed",
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        |frame| {
+            frame["params"]["changed_keys"] == serde_json::json!([])
+                && frame["params"]["revision"] == serde_json::json!(healthy_revision)
+        },
+    )
+    .await;
+
+    // The strong assertions stay: empty key set, content revision unmoved.
     assert_eq!(
         note["params"]["changed_keys"],
         serde_json::json!([]),
@@ -588,7 +773,8 @@ async fn a_health_regression_is_broadcast_even_with_no_changed_keys() {
         "the revision must not move when the content is unchanged: {note}"
     );
 
-    // 发布出来的快照确实是降级态，而不是我们只看了一条空帧。
+    // The published snapshot really is degraded (we did not just read an empty
+    // frame), and the last good max_turns is still 5.
     let published = binding.live.published().expect("the observer published");
     assert_eq!(
         published.health.state,
