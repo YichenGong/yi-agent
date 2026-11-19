@@ -963,7 +963,7 @@ mod tests {
 
     #[tokio::test]
     async fn compact_session_sends_handoff_prompt_and_rebuilds_valid_history() {
-        use crate::provider::{ProviderError, ProviderEvent};
+        use crate::provider::{ProviderError, ProviderEvent, StopReason};
         use async_trait::async_trait;
         use futures::stream::{BoxStream, StreamExt};
 
@@ -975,10 +975,15 @@ mod tests {
                 request: ProviderRequest,
             ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
                 *self.0.lock().unwrap() = Some(request);
-                Ok(
-                    futures::stream::iter(vec![ProviderEvent::TextDelta("checkpoint".into())])
-                        .boxed(),
-                )
+                Ok(futures::stream::iter(vec![
+                    ProviderEvent::TextDelta("checkpoint".into()),
+                    // A well-formed response ends with a terminal stop; a
+                    // stop-less stream is now an incomplete-response failure.
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn,
+                    },
+                ])
+                .boxed())
             }
         }
 

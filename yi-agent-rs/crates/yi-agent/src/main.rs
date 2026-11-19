@@ -7123,12 +7123,15 @@ mod tests {
                 BoxStream<'static, yi_agent_core::ProviderEvent>,
                 yi_agent_core::ProviderError,
             > {
-                Ok(
-                    futures::stream::iter(vec![yi_agent_core::ProviderEvent::TextDelta(
-                        "checkpoint".into(),
-                    )])
-                    .boxed(),
-                )
+                Ok(futures::stream::iter(vec![
+                    yi_agent_core::ProviderEvent::TextDelta("checkpoint".into()),
+                    // A well-formed response ends with a terminal stop; a
+                    // stop-less stream is an incomplete-response failure.
+                    yi_agent_core::ProviderEvent::Stop {
+                        reason: yi_agent_core::StopReason::EndTurn,
+                    },
+                ])
+                .boxed())
             }
         }
 

@@ -210,6 +210,20 @@ pub struct ProviderResponse {
 pub enum ProviderError {
     #[error("network error: {0}")]
     Network(String),
+    /// A non-timeout connection break: the peer reset, a transport error that
+    /// arrived before the protocol produced a terminal event, or a stream that
+    /// closed cleanly without ever delivering a stop event. Kept apart from
+    /// [`ProviderError::Network`], which the agent loop treats as a request
+    /// deadline; conflating them would misreport a reset as a timeout.
+    ///
+    /// [`accumulate_stream`] reports both cases as `Connection`: a transport
+    /// error surfaces through the stream itself, and a stop-less EOF is
+    /// synthesised into
+    /// `Failed(Connection("stream ended without a terminal stop"))` because a
+    /// response that never terminated is transport-incomplete, not a benign
+    /// end. The agent loop retries both like any other transient break.
+    #[error("connection error: {0}")]
+    Connection(String),
     #[error("authentication failed: {0}")]
     Auth(String),
     #[error("rate limited")]
@@ -440,7 +454,15 @@ where
         // Synthesize a stop reason so callers see a terminal signal.
         end = StreamEnd::Stopped(StopReason::Stalled);
     } else if !received_stop {
-        end = StreamEnd::Stopped(StopReason::Other("stream ended without stop".to_string()));
+        // A stream that closes without a terminal `Stop` is an *incomplete*
+        // response, not a benign end: the provider broke mid-answer, or a
+        // gateway truncated the body. Reporting it as `Other(..)` would let the
+        // agent commit half an answer (possibly a dangling tool call) and lose
+        // the cause. A typed `Connection` says "transport-wise the response
+        // never finished", which the agent loop retries like any other break.
+        end = StreamEnd::Failed(ProviderError::Connection(
+            "stream ended without a terminal stop".to_string(),
+        ));
         tracing::warn!(
             event_count,
             "accumulate_stream: stream ended without Stop event"
@@ -758,17 +780,28 @@ mod tests {
         assert_eq!(resp.stop_reason, StopReason::MaxTokens);
     }
 
+    /// A stream that closes without a terminal `Stop` is an *incomplete*
+    /// response, not a benign one: it is reported as a typed `Connection`
+    /// failure so the agent's retry loop can act on it. Committing half an
+    /// answer (possibly a dangling tool call) would corrupt the next request.
     #[tokio::test]
-    async fn accumulate_stream_eof_without_stop_is_abnormal() {
+    async fn accumulate_stream_eof_without_stop_is_a_connection_failure() {
         let stream = futures::stream::iter(vec![text_event("partial")]).boxed();
 
         let (content, end, _) = accumulate_stream(stream, |_| {}, None).await.unwrap();
 
+        // The partial is still returned so a caller may choose to show it...
         assert_eq!(content, vec![ContentBlock::Text("partial".into())]);
-        assert_eq!(
-            end,
-            StreamEnd::Stopped(StopReason::Other("stream ended without stop".into()))
-        );
+        // ...but the end is a failure, not `Other`.
+        match end {
+            StreamEnd::Failed(ProviderError::Connection(message)) => {
+                assert!(
+                    message.contains("stop"),
+                    "the diagnostic must name the missing stop, got: {message}"
+                );
+            }
+            other => panic!("a no-Stop EOF must be a Connection failure, got: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1167,7 +1200,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accumulate_stream_empty_without_stop_is_abnormal() {
+    async fn accumulate_stream_empty_without_stop_is_a_connection_failure() {
         let provider = MockProvider { events: vec![] };
         let stream = provider
             .call_stream(ProviderRequest {
@@ -1181,9 +1214,9 @@ mod tests {
             .unwrap();
         let (content, end, usage) = accumulate_stream(stream, |_| {}, None).await.unwrap();
         assert!(content.is_empty());
-        assert_eq!(
-            end,
-            StreamEnd::Stopped(StopReason::Other("stream ended without stop".into()))
+        assert!(
+            matches!(end, StreamEnd::Failed(ProviderError::Connection(_))),
+            "an empty no-Stop stream is an incomplete response, got: {end:?}"
         );
         assert!(usage.is_none());
     }
@@ -1239,6 +1272,10 @@ mod tests {
         assert_eq!(
             ProviderError::Network("conn refused".into()).to_string(),
             "network error: conn refused"
+        );
+        assert_eq!(
+            ProviderError::Connection("reset by peer".into()).to_string(),
+            "connection error: reset by peer"
         );
         assert_eq!(
             ProviderError::Auth("bad key".into()).to_string(),

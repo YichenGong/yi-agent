@@ -91,7 +91,9 @@ impl SseLineParser {
 /// SSE 流共用的传输骨架。
 ///
 /// 持有行解析器、内部字节流与待发帧队列，并把传输层错误分类唯一化：
-/// 只有**超时**是可重试的 `Network`，其余传输中断归 `Stream`。
+/// 只有**超时**映射为 `Network`（agent 循环解释为「请求期限到达」），其余传输中断
+/// 映射为 `Connection`。二者分开是因为混用会把断连误报成 timeout；`Connection`
+/// 是否参与重试由上层策略决定，不在此处。
 ///
 /// 分类必须在 `is_timeout()` 上做：一个 reqwest deadline 的 `Display` 是
 /// "error decoding response body"，不含 "timed out" 文本，只有 `is_timeout()`
@@ -144,11 +146,13 @@ where
                     // 回到循环：若这一批 feed 还有残留帧则先发完，否则返回 None。
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    // `Network`（超时）分支由 tests/integration.rs 的 request_timeout_is_a_total_deadline_not_an_idle_timeout 端到端覆盖。
+                    // 超时与断连必须分开：`Network` 被 agent 循环解释为「请求期限
+                    // 到达」，而 connection reset 不是期限问题。二者混用会把
+                    // 断连误报成 timeout，也会让断连失去可恢复的分类。
                     let error = if e.is_timeout() {
                         ProviderError::Network(format!("stream error: timed out: {e}"))
                     } else {
-                        ProviderError::Stream(format!("stream error: {e}"))
+                        ProviderError::Connection(format!("stream error: {e}"))
                     };
                     return Poll::Ready(Some(Err(error)));
                 }
@@ -234,6 +238,47 @@ mod tests {
                 assert!(msg.starts_with("invalid UTF-8 in SSE line: "), "got: {msg}")
             }
             other => panic!("expected Stream error, got {other:?}"),
+        }
+    }
+
+    /// A break that is not a deadline must not be reported as `Network`: the
+    /// agent loop reads `Network` as "the request deadline elapsed". It is a
+    /// connection failure instead.
+    ///
+    /// Note on `Connection` and retry: the classification is independent of
+    /// any retry decision. The core agent loop maps `Connection` to
+    /// `RetryCause::NetworkError` (`retryable_provider_error_cause`) and resends
+    /// it within the shared bounded request-attempt budget, so a transient
+    /// transport break is recovered rather than ending the turn. This variant
+    /// only classifies; the retry policy lives in core.
+    #[tokio::test]
+    async fn a_transport_break_is_classified_as_a_connection_failure() {
+        use bytes::Bytes;
+        // A request that cannot even be built yields a non-timeout
+        // `reqwest::Error`. That exercises the "any non-timeout transport
+        // error" branch; it is not a simulated TCP reset or DNS failure.
+        let transport_error = reqwest::get("not-a-url").await.unwrap_err();
+        assert!(
+            !transport_error.is_timeout(),
+            "the fixture must not be a timeout"
+        );
+        let inner = futures::stream::iter(vec![
+            Ok(Bytes::from_static(b"data: {}\n\n")),
+            Err(transport_error),
+        ]);
+        let mut core = SseStreamCore::new(inner);
+        let w = std::task::Waker::noop();
+        let mut cx = Context::from_waker(w);
+
+        assert!(matches!(
+            core.poll_next_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        match core.poll_next_frame(&mut cx) {
+            Poll::Ready(Some(Err(ProviderError::Connection(msg)))) => {
+                assert!(msg.starts_with("stream error: "), "got: {msg}");
+            }
+            other => panic!("expected a Connection failure, got {other:?}"),
         }
     }
 

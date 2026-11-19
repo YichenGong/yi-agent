@@ -164,6 +164,27 @@ where
             ProviderError::Stream(format!("invalid SSE JSON: {e}; data: {}", frame.data))
         })?;
 
+        // An error frame is terminal. Ignoring it let the stream continue and
+        // report a later success Stop, hiding the failure entirely.
+        //
+        // OpenAI's stream protocol sends the error flat (`{"type":"error",
+        // "code":...,"message":...}`); some gateways nest it under `error`.
+        // Accept both, or a flat frame would be read as an ordinary chunk with
+        // no `choices` and silently ignored.
+        if let Some(error) = data
+            .get("error")
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                data.get("type")
+                    .and_then(Value::as_str)
+                    .filter(|kind| kind.eq_ignore_ascii_case("error"))
+                    .map(|_| &data)
+            })
+        {
+            self.stopped = true;
+            return Err(crate::stream_error::classify_stream_error(error));
+        }
+
         let mut events = Vec::new();
 
         if let Some(usage) = data.get("usage")
@@ -634,6 +655,95 @@ mod tests {
         let events = collect_events(vec![bytes.as_slice()]).await;
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], Err(ProviderError::Stream(_))));
+    }
+
+    #[tokio::test]
+    async fn surfaces_a_nested_stream_error_instead_of_ignoring_it() {
+        let body = "data: {\"error\":{\"message\":\"overloaded\",\"type\":\"server_error\",\"code\":\"server_error\"}}\n\n";
+        let bytes = body.to_string().into_bytes();
+        let events = collect_events(vec![bytes.as_slice()]).await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        match &events[0] {
+            Err(ProviderError::Server(msg)) => assert!(msg.contains("overloaded"), "got: {msg}"),
+            other => panic!("expected a Server error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn classifies_openai_codes_apart() {
+        let cases = [
+            ("server_error", "server"),
+            ("rate_limit_exceeded", "rate"),
+            ("invalid_api_key", "auth"),
+            ("invalid_request_error", "invalid"),
+        ];
+        for (code, expected) in cases {
+            let body = format!(
+                "data: {{\"error\":{{\"message\":\"m\",\"type\":\"{code}\",\"code\":\"{code}\"}}}}\n\n"
+            );
+            let events = collect_events(vec![body.as_bytes()]).await;
+            let ok = matches!(
+                (expected, &events[0]),
+                ("server", Err(ProviderError::Server(_)))
+                    | ("rate", Err(ProviderError::RateLimited))
+                    | ("auth", Err(ProviderError::Auth(_)))
+                    | ("invalid", Err(ProviderError::InvalidRequest(_)))
+            );
+            assert!(ok, "{code} -> {expected}, got {:?}", events[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_code_stays_terminal() {
+        // Review M6: the brief requires an unknown-code case. A code that is
+        // not recognised must not be promoted to a retryable fault, even when
+        // the surrounding `type` is unrecognised too.
+        let body = "data: {\"error\":{\"message\":\"m\",\"type\":\"some_type\",\"code\":\"mystery_code\"}}\n\n";
+        let events = collect_events(vec![body.as_bytes()]).await;
+        assert!(
+            matches!(&events[0], Err(ProviderError::Stream(_))),
+            "an unknown code must stay terminal, got {:?}",
+            events[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flat_error_frame_is_classified_too() {
+        // OpenAI's documented stream error is flat: `{"type":"error","code":
+        // "rate_limit_exceeded","message":"..."}`. It carries no nested
+        // `error` object, so classifying only the nested shape would let a real
+        // rate limit through unclassified.
+        let body =
+            "data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow\"}\n\n";
+        let events = collect_events(vec![body.as_bytes()]).await;
+        assert!(
+            matches!(&events[0], Err(ProviderError::RateLimited)),
+            "a flat error frame must be classified, got {:?}",
+            events[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_quota_is_not_treated_as_a_transient_rate_limit() {
+        let body = "data: {\"error\":{\"message\":\"quota\",\"code\":\"insufficient_quota\"}}\n\n";
+        let events = collect_events(vec![body.as_bytes()]).await;
+        assert!(
+            matches!(&events[0], Err(ProviderError::InvalidRequest(_))),
+            "an exhausted quota must not be retried as rate limiting: {:?}",
+            events[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_frame_prevents_a_later_success_stop() {
+        let body = "data: {\"error\":{\"message\":\"boom\",\"code\":\"server_error\"}}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"never\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let events = collect_events(vec![body.to_string().into_bytes().as_slice()]).await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        assert!(
+            matches!(&events[0], Err(ProviderError::Server(_))),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]

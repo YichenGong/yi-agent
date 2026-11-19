@@ -10,6 +10,7 @@
 //!
 //! 全部默认运行，无需 API key。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use wiremock::matchers::{method, path};
@@ -28,6 +29,22 @@ enum Kind {
 }
 
 const KINDS: [Kind; 2] = [Kind::Anthropic, Kind::Openai];
+
+/// All three wire protocols for the cross-layer retry tests: the Anthropic
+/// Messages API, and the two distinct OpenAI endpoints (a chat error frame and
+/// a Responses `response.failed` frame have different parse chains).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channel {
+    Anthropic,
+    OpenaiChat,
+    OpenaiResponses,
+}
+
+const CHANNELS: [Channel; 3] = [
+    Channel::Anthropic,
+    Channel::OpenaiChat,
+    Channel::OpenaiResponses,
+];
 
 fn provider(kind: Kind, base_url: &str) -> Box<dyn Provider> {
     match kind {
@@ -76,6 +93,102 @@ fn request(tools: Vec<ToolSchema>) -> ProviderRequest {
         messages: vec![Message::user("go")],
         tools,
         params: GenParams::default(),
+    }
+}
+
+/// What one protocol needs to drive a cross-layer retry test: the path its
+/// client posts to, a first response carrying a transient in-stream failure,
+/// and a second response that ends cleanly.
+struct RetryScript {
+    path: &'static str,
+    failure_body: &'static str,
+    success_body: &'static str,
+}
+
+/// Drain an agent event stream to completion.
+async fn collect_agent_events(
+    mut stream: futures::stream::BoxStream<'static, yi_agent_core::AgentEvent>,
+) -> Vec<yi_agent_core::AgentEvent> {
+    use futures::StreamExt;
+    let mut out = Vec::new();
+    while let Some(event) = stream.next().await {
+        out.push(event);
+    }
+    out
+}
+
+fn retry_script(channel: Channel) -> RetryScript {
+    match channel {
+        Channel::Anthropic => RetryScript {
+            path: "/v1/messages",
+            failure_body: "event: content_block_delta\n\
+                 data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"stale\"}}\n\n\
+                 event: error\n\
+                 data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+            success_body: "event: content_block_start\n\
+                 data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                 event: content_block_delta\n\
+                 data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"fresh\"}}\n\n\
+                 event: content_block_stop\n\
+                 data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                 event: message_delta\n\
+                 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+                 event: message_stop\n\
+                 data: {\"type\":\"message_stop\"}\n\n",
+        },
+        Channel::OpenaiChat => RetryScript {
+            path: "/v1/chat/completions",
+            failure_body: "data: {\"choices\":[{\"delta\":{\"content\":\"stale\"}}]}\n\n\
+                 data: {\"error\":{\"message\":\"boom\",\"type\":\"server_error\",\"code\":\"server_error\"}}\n\n",
+            success_body: "data: {\"choices\":[{\"delta\":{\"content\":\"fresh\"}}]}\n\n\
+                 data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n\
+                 data: [DONE]\n\n",
+        },
+        Channel::OpenaiResponses => RetryScript {
+            path: "/v1/responses",
+            failure_body: "event: response.output_text.delta\n\
+                 data: {\"type\":\"response.output_text.delta\",\"delta\":\"stale\"}\n\n\
+                 event: response.failed\n\
+                 data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"overloaded\"}}}\n\n",
+            success_body: "event: response.output_text.delta\n\
+                 data: {\"type\":\"response.output_text.delta\",\"delta\":\"fresh\"}\n\n\
+                 event: response.completed\n\
+                 data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        },
+    }
+}
+
+fn retry_provider(channel: Channel, base_url: &str) -> Arc<dyn Provider> {
+    match channel {
+        Channel::Anthropic => Arc::new(
+            AnthropicProvider::new(AnthropicProviderOpts {
+                base_url: Some(base_url.to_string()),
+                api_key: Some("test-key".into()),
+                timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            })
+            .expect("anthropic provider"),
+        ),
+        Channel::OpenaiChat => Arc::new(
+            OpenaiProvider::new(OpenaiProviderOpts {
+                base_url: Some(format!("{base_url}/v1")),
+                api_key: Some("test-key".into()),
+                timeout: Some(Duration::from_secs(5)),
+                api_style: Some("chat".into()),
+                ..Default::default()
+            })
+            .expect("openai chat provider"),
+        ),
+        Channel::OpenaiResponses => Arc::new(
+            OpenaiProvider::new(OpenaiProviderOpts {
+                base_url: Some(format!("{base_url}/v1")),
+                api_key: Some("test-key".into()),
+                timeout: Some(Duration::from_secs(5)),
+                api_style: Some("responses".into()),
+                ..Default::default()
+            })
+            .expect("openai responses provider"),
+        ),
     }
 }
 
@@ -384,5 +497,202 @@ async fn contract_error_status_mapping() {
             );
             assert!(ok, "{kind:?} {status}: unexpected {err:?}");
         }
+    }
+}
+
+/// 跨层验收：真实 Provider + 真实 Agent 循环，wiremock 先返回一条带流内瞬时
+/// 故障的 SSE，再返回一条干净收尾的 SSE。
+///
+/// 断言的是分层契约，而不是 offer 文案：
+/// - 失败被分类为可重试并公告一次 `ProviderRetry`；
+/// - 最终成功结束（`Done::EndTurn`），没有 `Interrupted`/`Error`；
+/// - 重试确实重发了同一请求（服务端收到 2 次），用户消息没有重复；
+/// - 失败的 partial（"stale"）不进入会话，只有重试成功的文本留下。
+#[tokio::test]
+async fn contract_agent_retries_a_stream_failure_then_completes() {
+    use wiremock::Request;
+    use yi_agent_core::agent::AgentConfig;
+    use yi_agent_core::{Agent, AgentEvent, DoneReason, RetryCause, ToolRegistry};
+
+    for channel in CHANNELS {
+        let script = retry_script(channel);
+        let server = MockServer::start().await;
+        let failures: Arc<std::sync::atomic::AtomicUsize> =
+            Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&failures);
+        Mock::given(method("POST"))
+            .and(path(script.path))
+            .respond_with(move |_req: &Request| {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = if n == 0 {
+                    script.failure_body
+                } else {
+                    script.success_body
+                };
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body)
+            })
+            .mount(&server)
+            .await;
+
+        let agent_config = AgentConfig {
+            model: "test-model".into(),
+            // No idle timeout and a tight backoff: the failure is classified,
+            // not stalled, and the test must not wait seconds.
+            think_idle_timeout: None,
+            think_stall_backoff_base: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let mut agent = Agent::new(
+            retry_provider(channel, &server.uri()),
+            Arc::new(ToolRegistry::new()),
+            agent_config,
+        );
+        let events = collect_agent_events(agent.run("go".into()).await.unwrap()).await;
+
+        let causes: Vec<RetryCause> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderRetry { cause, .. } => Some(*cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![RetryCause::ServerError],
+            "{channel:?}: a stream-level 5xx must be retried: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Done {
+                    reason: DoneReason::EndTurn
+                })
+            ),
+            "{channel:?}: the retried turn must finish cleanly: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Done {
+                    reason: DoneReason::Interrupted { .. }
+                } | AgentEvent::Error(_)
+            )),
+            "{channel:?}: a transient stream failure must not surface as terminal: {events:?}"
+        );
+
+        // The failure really came from the wire (not a request rejection).
+        assert_eq!(
+            failures.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{channel:?}: the client must resend the request once"
+        );
+
+        let session = &agent.session();
+        let rendered = format!("{:?}", session.messages());
+        assert!(
+            !rendered.contains("stale"),
+            "{channel:?}: the failed partial must not be committed: {rendered}"
+        );
+        let assistants: Vec<String> = session
+            .messages()
+            .iter()
+            .filter(|message| message.role == yi_agent_core::Role::Assistant)
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistants,
+            vec!["fresh".to_string()],
+            "{channel:?}: only the retried answer is kept: {rendered}"
+        );
+        assert_eq!(
+            session
+                .messages()
+                .iter()
+                .filter(|message| message.role == yi_agent_core::Role::User)
+                .count(),
+            1,
+            "{channel:?}: the user message must be recorded exactly once"
+        );
+    }
+}
+
+/// 跨层验收（确定性错误）：一条 HTTP 200 的 SSE 内 `invalid_request_error` 帧
+/// 不重试——一次调用即终止，不消耗退避预算。这条与上一条互为约束：只有瞬时故障
+/// 才重发。（这是**流内确定性无效请求**，不是 HTTP 400 的请求前拒绝。）
+#[tokio::test]
+async fn contract_agent_does_not_retry_a_deterministic_stream_error() {
+    use wiremock::Request;
+    use yi_agent_core::agent::{AgentConfig, AgentError};
+    use yi_agent_core::{Agent, AgentEvent, ProviderError, ToolRegistry};
+
+    for channel in CHANNELS {
+        let script = retry_script(channel);
+        // A deterministic protocol error frame, same path and envelope as the
+        // transient case but a non-retryable code.
+        let failure_body = match channel {
+            Channel::Anthropic => {
+                "event: error\n\
+                 data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad param\"}}\n\n"
+            }
+            Channel::OpenaiChat => {
+                "data: {\"error\":{\"message\":\"bad param\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request_error\"}}\n\n"
+            }
+            Channel::OpenaiResponses => {
+                "event: response.failed\n\
+                 data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"bad param\"}}}\n\n"
+            }
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(script.path))
+            .respond_with(move |_req: &Request| {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(failure_body)
+            })
+            .mount(&server)
+            .await;
+
+        let agent_config = AgentConfig {
+            model: "test-model".into(),
+            think_idle_timeout: None,
+            think_stall_backoff_base: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let mut agent = Agent::new(
+            retry_provider(channel, &server.uri()),
+            Arc::new(ToolRegistry::new()),
+            agent_config,
+        );
+        let events = collect_agent_events(agent.run("go".into()).await.unwrap()).await;
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ProviderRetry { .. })),
+            "{channel:?}: a deterministic error must never be retried: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error(AgentError::Provider(ProviderError::InvalidRequest(_)))
+            )),
+            "{channel:?}: the classified error must surface: {events:?}"
+        );
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording is enabled by default");
+        assert_eq!(
+            requests.len(),
+            1,
+            "{channel:?}: a deterministic failure gets exactly one attempt"
+        );
     }
 }

@@ -9,6 +9,10 @@ pub mod openai;
 pub mod probe;
 pub mod sse;
 
+/// Shared classification of errors reported inside an SSE stream. Private: the
+/// mapping is an implementation detail, not a public API surface.
+mod stream_error;
+
 pub use anthropic::client::AnthropicProvider;
 pub use anthropic::client::AnthropicProviderOpts;
 

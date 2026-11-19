@@ -658,7 +658,7 @@ mod tests {
     use yi_agent_core::agent::{AgentError, DoneReason};
     use yi_agent_core::message::{ImageDetail, ImageSource, ThinkingToken};
     use yi_agent_core::permission::PermissionKind;
-    use yi_agent_core::provider::TokenUsage;
+    use yi_agent_core::provider::{ProviderError, TokenUsage};
     use yi_agent_core::tool::ToolResult;
 
     fn translator() -> Translator {
@@ -701,6 +701,65 @@ mod tests {
             ),
             "expected TurnRetry carrying the cause, got: {out:?}"
         );
+    }
+
+    /// A retry is still the same turn: the server announces `TurnRetry` and
+    /// emits **no** `TurnCompleted`. Closing the turn here would make the
+    /// client drop a turn that is about to succeed.
+    #[test]
+    fn provider_retry_does_not_finish_the_turn() {
+        let mut t = translator();
+        for attempt in 1..=3u16 {
+            let out = t.on_event(AgentEvent::ProviderRetry {
+                attempt,
+                max: 3,
+                idle_secs: 0,
+                cause: yi_agent_core::RetryCause::ServerError,
+            });
+            assert!(
+                !out.iter()
+                    .any(|n| matches!(n, Notification::TurnCompleted { .. })),
+                "attempt {attempt}: a retry must not complete the turn: {out:?}"
+            );
+        }
+    }
+
+    /// The terminal outcome lands exactly once, *after* the retries: the
+    /// successful `Done` (or the final `Error`) finishes the turn, and a failed
+    /// stream after retries produces one `TurnCompleted`, not one per attempt.
+    #[test]
+    fn a_stream_failure_finishes_the_turn_exactly_once_after_retries() {
+        let mut t = translator();
+        // Two transient retries...
+        let retry = t.on_event(AgentEvent::ProviderRetry {
+            attempt: 1,
+            max: 3,
+            idle_secs: 0,
+            cause: yi_agent_core::RetryCause::ServerError,
+        });
+        assert_eq!(retry.len(), 1, "only TurnRetry: {retry:?}");
+        // ...then the exhausted failure surfaces the original provider error.
+        let out = t.on_event(AgentEvent::Error(AgentError::Provider(
+            ProviderError::Server("overloaded".into()),
+        )));
+        let completed = out
+            .iter()
+            .filter(|n| matches!(n, Notification::TurnCompleted { .. }))
+            .count();
+        assert_eq!(
+            completed, 1,
+            "the terminal error finishes the turn once: {out:?}"
+        );
+        match out.last() {
+            Some(Notification::TurnCompleted { status, error, .. }) => {
+                assert!(matches!(status, TurnStatus::Failed));
+                assert!(
+                    error.as_deref().is_some_and(|e| e.contains("overloaded")),
+                    "the original provider error must be preserved: {error:?}"
+                );
+            }
+            other => panic!("expected a TurnCompleted, got: {other:?}"),
+        }
     }
 
     #[test]

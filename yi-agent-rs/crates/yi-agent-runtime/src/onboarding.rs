@@ -283,6 +283,9 @@ fn failure(error: yi_agent_core::ProviderError) -> ConnectionOutcome {
         ProviderError::Auth(_) => "API 密钥无效或无权限".to_string(),
         ProviderError::InvalidRequest(_) => "模型标识不被该地址接受".to_string(),
         ProviderError::RateLimited => "请求过于频繁，请稍后重试".to_string(),
+        ProviderError::Connection(message) => {
+            format!("连接中断：{}", truncate(&message, 120))
+        }
         ProviderError::Network(message) => {
             let lower = message.to_ascii_lowercase();
             if lower.contains("timed out") || lower.contains("timeout") {
@@ -498,5 +501,28 @@ mod tests {
                 .as_deref(),
             Some("dup-2")
         );
+    }
+
+    /// Review M9: a connection break must be reported as a connection problem,
+    /// not folded into the timeout ("连接超时") or the generic failure bucket.
+    #[test]
+    fn a_connection_break_reads_as_a_connection_problem() {
+        let outcome = failure(yi_agent_core::ProviderError::Connection(
+            "connection reset by peer".into(),
+        ));
+        assert!(!outcome.ok);
+        let reason = outcome.reason.expect("a failure carries a reason");
+        assert!(reason.starts_with("连接中断"), "got: {reason}");
+        assert!(reason.contains("connection reset by peer"), "got: {reason}");
+    }
+
+    /// A timeout still reads as a timeout: the new variant must not have
+    /// swallowed the `Network` wording.
+    #[test]
+    fn a_timeout_still_reads_as_a_timeout() {
+        let outcome = failure(yi_agent_core::ProviderError::Network(
+            "operation timed out".into(),
+        ));
+        assert_eq!(outcome.reason.as_deref(), Some("连接超时"));
     }
 }
