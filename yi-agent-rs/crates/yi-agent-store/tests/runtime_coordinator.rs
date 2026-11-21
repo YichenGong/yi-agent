@@ -1106,7 +1106,7 @@ fn due_schedule_creates_a_new_isolated_root_with_its_objective() {
         .unwrap();
     let delivery = serde_json::from_str::<serde_json::Value>(&detail.delivery_json).unwrap();
     assert_eq!(delivery["objective"], "Produce the scheduled report.");
-    assert_eq!(delivery["schedule_policy"]["runtime"]["max_turns"], 200);
+    assert_eq!(delivery["schedule_policy"]["runtime"]["max_turns"], 5000);
 }
 
 #[test]
@@ -2812,7 +2812,7 @@ async fn coordinator_seeds_watchdog_snapshots_for_root_and_child_attempts() {
             .attempt_watchdog_snapshot(&attempt)
             .unwrap()
             .expect("new attempts have a watchdog snapshot");
-        assert_eq!(snapshot.limits.max_turns, Some(200));
+        assert_eq!(snapshot.limits.max_turns, Some(5000));
         assert_eq!(snapshot.limits.max_wall_time_secs, Some(2_700));
         assert_eq!(snapshot.limits.max_idle_time_secs, Some(300));
         assert_eq!(snapshot.limits.max_provider_retries, Some(3));

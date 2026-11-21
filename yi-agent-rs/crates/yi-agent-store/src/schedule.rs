@@ -153,7 +153,7 @@ pub struct WatchdogLimits {
 impl Default for WatchdogLimits {
     fn default() -> Self {
         Self {
-            max_turns: Some(200),
+            max_turns: Some(5000),
             max_tokens: None,
             max_cost_micros: None,
             max_wall_time_secs: Some(2_700),
@@ -333,7 +333,7 @@ impl Default for SchedulePolicy {
         Self {
             runtime: RuntimePolicy {
                 max_resident_subagents: 4,
-                max_turns: 200,
+                max_turns: 5000,
                 max_wall_time_secs: 900,
                 read_only: true,
                 allow_coding: false,
