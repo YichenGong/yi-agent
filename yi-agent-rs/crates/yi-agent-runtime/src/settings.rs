@@ -252,7 +252,7 @@ pub static FIELDS: &[FieldSpec] = &[
         group: "agent",
         label: "最大轮次",
         field_type: FieldType::Number,
-        default_display: "200",
+        default_display: "5000",
         description: "一次对话里 agent 最多执行的轮数",
         options: &[],
         min: Some(1),

@@ -159,7 +159,7 @@ impl Default for AgentConfig {
         Self {
             model: "claude-sonnet-4-5".to_string(),
             system_prompt: Some(Self::default_system_prompt()),
-            max_turns: Some(200),
+            max_turns: Some(5000),
             gen_params: Default::default(),
             compact_threshold: Some(100_000),
             compact_user_budget_tokens: crate::compact::DEFAULT_COMPACT_USER_BUDGET_TOKENS,
@@ -7078,7 +7078,7 @@ mod tests {
     fn agent_config_default_model() {
         let config = AgentConfig::default();
         assert_eq!(config.model, "claude-sonnet-4-5");
-        assert_eq!(config.max_turns, Some(200));
+        assert_eq!(config.max_turns, Some(5000));
     }
 
     #[test]

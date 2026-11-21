@@ -1295,7 +1295,7 @@ async fn settings_read_over_rpc_reports_unset_fields_as_null() {
         .iter()
         .find(|f| f["key"] == "agent.max_turns")
         .expect("agent.max_turns must be listed");
-    assert_eq!(max_turns["default"], "200");
+    assert_eq!(max_turns["default"], "5000");
     assert!(
         max_turns["value"].is_null(),
         "a fresh instance has nothing set: {max_turns}"

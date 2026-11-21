@@ -71,7 +71,7 @@ pub const RESIDENT_SUBAGENTS_DEFAULT: u16 = 64;
 pub const DIRECT_CHILDREN_DEFAULT: u16 = 8;
 
 /// 一次对话里 agent 最多执行的轮数。
-pub const MAX_TURNS_DEFAULT: u32 = 200;
+pub const MAX_TURNS_DEFAULT: u32 = 5000;
 
 /// 触发自动压缩的上下文占比（百分数）。
 pub const COMPACT_RATIO_DEFAULT: u32 = 80;
@@ -920,7 +920,7 @@ mod tests {
     fn defaults_are_constants_not_scattered_literals() {
         // 提常量之前，这几行会编译失败——这正是本测试的用途：它钉住
         // 「默认值只有一个名字」，防止有人再往函数体里写裸字面量。
-        assert_eq!(MAX_TURNS_DEFAULT, 200);
+        assert_eq!(MAX_TURNS_DEFAULT, 5000);
         assert_eq!(COMPACT_RATIO_DEFAULT, 80);
         assert_eq!(COMPACT_USER_BUDGET_DEFAULT, 20_000);
         assert_eq!(COMPACT_TOOL_BUDGET_DEFAULT, 12_000);
@@ -1421,7 +1421,7 @@ mod tests {
         // 自己判断"未配置"并报可识别的错误,而不是凭空猜一个名字发出去。
         assert_eq!(config.model, "");
         assert_eq!(
-            config.max_turns, 200,
+            config.max_turns, 5000,
             "an interactive session must not be capped at a turn count a real \
              task exhausts; YI_AGENT_MAX_TURNS still overrides this"
         );
