@@ -124,11 +124,282 @@ export function parseArgs(argv) {
   return opts;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const opts = parseArgs(process.argv.slice(2));
+function chromePath() {
+  return (
+    process.env.CHROME_BIN ||
+    (process.platform === "darwin"
+      ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+      : "/usr/bin/google-chrome")
+  );
+}
+
+// Ask the kernel for a free port, then release it. Racy in principle, fine in
+// practice, and far better than hardcoding numbers the five sibling scripts
+// already claim.
+export async function freePort() {
+  const server = createServer();
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address();
+  await new Promise((done) => server.close(done));
+  return port;
+}
+
+export async function waitForOk(url, tries = 100) {
+  for (let n = 0; n < tries; n++) {
+    try {
+      const response = await fetch(url);
+      if (response.ok) return response;
+    } catch {
+      /* still starting */
+    }
+    await delay(100);
+  }
+  throw new Error(`timed out waiting for ${url}`);
+}
+
+export function spawnTree(cmd, args, children) {
+  const child = spawn(cmd, args, { cwd: root, stdio: ["ignore", "ignore", "pipe"] });
+  children.push(child);
+  child.stderr.on("data", () => {});
+  child.on("error", (error) => console.error(`spawn ${cmd}: ${error.message}`));
+  return child;
+}
+
+export async function startVite(children) {
+  const port = await freePort();
+  spawnTree(process.execPath, [
+    resolve(root, "node_modules/vite/bin/vite.js"),
+    "--port", String(port),
+    "--host", "127.0.0.1",
+  ], children);
+  await waitForOk(`http://127.0.0.1:${port}/scripts/browser/session-view.html`);
+  return { port, base: `http://127.0.0.1:${port}` };
+}
+
+export async function startChrome(children, profile, debugPort, url) {
+  spawnTree(chromePath(), [
+    "--headless=new",
+    "--no-first-run",
+    "--no-default-browser-check",
+    `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${profile}`,
+    url,
+  ], children);
+}
+
+// Chrome normalises some URLs (it adds a trailing `/` to `http://host:port`),
+// so an exact string compare is not enough for `--url` targets. Compare
+// normalised forms as a fallback, but never match a foreign target: picking the
+// wrong one silently screenshots the wrong page.
+function samePage(actual, expected) {
+  if (actual === expected) return true;
+  const strip = (value) => value.replace(/\/+$/, "");
+  return strip(actual) === strip(expected);
+}
+
+export async function openCdp(debugPort, expectedUrl) {
+  let target;
+  for (let n = 0; n < 100 && !target; n++) {
+    const list = await (await waitForOk(`http://127.0.0.1:${debugPort}/json/list`)).json();
+    target = list.find((entry) => entry.type === "page" && samePage(entry.url, expectedUrl));
+    if (!target) await delay(100);
+  }
+  if (!target) throw new Error(`Chrome never opened ${expectedUrl}`);
+
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((done, fail) => {
+    ws.addEventListener("open", done, { once: true });
+    ws.addEventListener("error", fail, { once: true });
+  });
+
+  let seq = 0;
+  const pending = new Map();
+  ws.addEventListener("message", (event) => {
+    const message = JSON.parse(event.data);
+    if (message.id) {
+      pending.get(message.id)?.(message);
+      pending.delete(message.id);
+    }
+  });
+
+  const call = (method, params = {}) =>
+    new Promise((ok, fail) => {
+      const id = ++seq;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        fail(new Error(`CDP timeout: ${method}`));
+      }, 10000);
+      pending.set(id, (message) => {
+        clearTimeout(timer);
+        message.error ? fail(new Error(`${method}: ${JSON.stringify(message.error)}`)) : ok(message.result);
+      });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+  const evaluate = async (expression) => {
+    const result = await call("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (result.exceptionDetails) {
+      throw new Error(`evaluate failed: ${JSON.stringify(result.exceptionDetails)}`);
+    }
+    return result.result.value;
+  };
+
+  await call("Runtime.enable");
+  await call("Page.enable");
+  return { call, evaluate, close: () => ws.close() };
+}
+
+// Count distinct colours in a PNG by decoding it inside the page we already
+// have open. A flat image means the capture missed content: `--selector`
+// without `captureBeyondViewport` yields exactly that, with correct dimensions
+// and a valid PNG header, so header checks alone cannot catch it.
+async function distinctColours(evaluate, bytes) {
+  const dataUrl = `data:image/png;base64,${bytes.toString("base64")}`;
+  return evaluate(`(async () => {
+    const response = await fetch(${JSON.stringify(dataUrl)});
+    const bitmap = await createImageBitmap(await response.blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0);
+    const { data } = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    const seen = new Set();
+    for (let i = 0; i < data.length; i += 4) {
+      seen.add((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]);
+    }
+    return seen.size;
+  })()`);
+}
+
+function pngSize(bytes) {
+  return { w: bytes.readUInt32BE(16), h: bytes.readUInt32BE(20) };
+}
+
+// `readyState === "complete"` fires before React has mounted the fixture, and a
+// capture taken that early is blank — which the colour guard would then reject
+// as a false failure. Fixture pages all mount into `#root`, so require it to
+// have children. `--url` targets may not have `#root`, so they keep the plain
+// readiness check plus whatever `--wait-for` asks for.
+function readyExpression(opts) {
+  const parts = [`document.readyState === "complete"`];
+  if (opts.target.kind === "page") {
+    parts.push(`(document.querySelector("#root")?.childElementCount ?? 0) > 0`);
+  }
+  if (opts.waitFor) {
+    parts.push(`Boolean(document.querySelector(${JSON.stringify(opts.waitFor)}))`);
+  }
+  return parts.join(" && ");
+}
+
+export async function drain(opts, children) {
+  const profile = await mkdtemp(resolve(tmpdir(), "yi-shot-"));
+  const debugPort = await freePort();
+  const results = [];
+  try {
+    const { base } = await startVite(children);
+    const url = opts.target.kind === "page" ? `${base}${PAGES[opts.target.name]}` : opts.target.url;
+    await startChrome(children, profile, debugPort, url);
+    const cdp = await openCdp(debugPort, url);
+    try {
+      const readyProbe = readyExpression(opts);
+      let ready = false;
+      for (let n = 0; n < 100 && !ready; n++) {
+        ready = await cdp.evaluate(readyProbe);
+        if (!ready) await delay(100);
+      }
+      if (!ready) throw new Error(`page never became ready: ${url}`);
+
+      for (const viewport of opts.viewports) {
+        await cdp.call("Emulation.setDeviceMetricsOverride", {
+          width: viewport.w,
+          height: viewport.h,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await delay(50);
+        for (const probe of opts.probes) await cdp.evaluate(probe);
+        if (opts.probes.length > 0) await delay(150);
+        await delay(opts.settleMs);
+
+        let params = { format: "png" };
+        if (opts.selector) {
+          const rect = await cdp.evaluate(`(() => {
+            const el = document.querySelector(${JSON.stringify(opts.selector)});
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height };
+          })()`);
+          if (!rect) throw new Error(`--selector matched nothing: ${opts.selector}`);
+          params = {
+            ...params,
+            clip: { ...rect, scale: 1 },
+            captureBeyondViewport: true,
+          };
+        } else if (opts.fullPage) {
+          params = { ...params, captureBeyondViewport: true };
+        }
+
+        const shot = await cdp.call("Page.captureScreenshot", params);
+        const bytes = Buffer.from(shot.data, "base64");
+        if (bytes.length === 0 || !bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+          throw new Error("capture did not return a PNG");
+        }
+        if (!opts.allowBlank) {
+          const colours = await distinctColours(cdp.evaluate, bytes);
+          if (colours <= 1) {
+            throw new Error(
+              `blank image for ${viewport.w}x${viewport.h} (single colour). ` +
+                `If this page is legitimately flat, pass --allow-blank.`,
+            );
+          }
+        }
+        results.push({ bytes, size: pngSize(bytes), viewport });
+      }
+    } finally {
+      cdp.close();
+    }
+  } finally {
+    for (const child of children) child.kill("SIGKILL");
+    await delay(300);
+    await rm(profile, { recursive: true, force: true });
+  }
+  return results;
+}
+
+function outputPath(opts, viewport) {
+  if (opts.out) return resolve(opts.out);
+  const label =
+    opts.target.kind === "page"
+      ? opts.target.name
+      : new URL(opts.target.url).hostname + new URL(opts.target.url).pathname.replace(/\//g, "_");
+  const dir = resolve(repoRoot, ".artifacts/shots");
+  return resolve(dir, `${label}-${viewport.w}x${viewport.h}.png`);
+}
+
+export async function main(argv) {
+  const opts = parseArgs(argv);
   if (opts.help) {
     console.log(USAGE);
-    process.exit(0);
+    return;
   }
-  console.log(JSON.stringify(opts));
+  const children = [];
+  const results = await drain(opts, children);
+  await mkdir(resolve(repoRoot, ".artifacts/shots"), { recursive: true });
+  for (const result of results) {
+    const path = outputPath(opts, result.viewport);
+    await writeFile(path, result.bytes);
+    console.log(`${path}  ${result.size.w}x${result.size.h}  ${result.bytes.length} bytes`);
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    await main(process.argv.slice(2));
+  } catch (error) {
+    console.error(`shot: ${error.message}`);
+    process.exit(1);
+  }
 }
