@@ -28,6 +28,12 @@ pub struct TurnSlot {
     closed: AtomicBool,
 }
 
+/// 编译期断言：slot 会被 `Arc` 共享给多个工具的线程，必须可跨线程。
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TurnSlot>();
+};
+
 impl TurnSlot {
     /// 生产入口：本回合的建立动作是 `driver.prepare_turn(turn_id)`。
     ///
@@ -87,8 +93,31 @@ impl TurnSlot {
     /// `NotReady` 故意不填：留给 `acquire` 在调用时重试一次，而不是把一次
     /// 瞬时失败当成这回合的最终结论。
     pub fn seed(&self, prepared: PreparedTurn) {
-        if let PreparedTurn::Ready { turn, execution } = prepared {
-            let _ = self.attempt.set(Ok((turn, execution)));
+        if let PreparedTurn::Ready { turn, execution } = prepared
+            && let Err(returned) = self.attempt.set(Ok((Arc::clone(&turn), execution)))
+        {
+            // `set` 失败只有两种来路：重复 seed，或 seed 与已经建立的
+            // `acquire` 撞车。两种情况下传进来的 turn 都不会再被使用，
+            // 所以这里就是它的最后一站：不关就等于在 daemon 那边留一个
+            // 本宿主永远不会再碰的“活” turn。
+            //
+            // 只关「不是 cell 里那份」的 turn：重复 seed 可能传同一个 `Arc`，
+            // 那时关它就等于把正在用的 turn 关掉，是误伤。
+            let stored = match self.attempt.get() {
+                Some(Ok((stored, _))) => Some(Arc::clone(stored)),
+                _ => None,
+            };
+            let stranded = !stored.is_some_and(|stored| Arc::ptr_eq(&stored, &turn));
+            if stranded {
+                turn.close_locally();
+            }
+            tracing::warn!(
+                turn_id = %self.turn_id,
+                stranded,
+                "the turn slot was already filled; the seeded turn is not in use"
+            );
+            // `returned` 持有刚尝试写入的那份 Arc，显式丢弃以释放引用。
+            drop(returned);
         }
     }
 
@@ -129,41 +158,248 @@ impl TurnSlot {
     }
 
     /// 拿到本回合可用的 turn；没有就当场建立一次。
+    ///
+    /// # 不要握着驱动的 `MutexGuard` 调它
+    ///
+    /// 建立动作会去取同一把 `Arc<Mutex<ThreadDelegation>>`，而
+    /// `std::sync::Mutex` 不可重入：调用方在持锁状态下进来会自己死锁。
     pub fn acquire(&self) -> Result<Turn, DelegationFailure> {
         // 本地先判：回合已关闭的调用不必再碰驱动，也不必排队等锁。
         if self.closed.load(Ordering::Acquire) {
-            return Err(DelegationFailure::Refused(
-                yi_agent_lifecycle::session_delegation::SessionFailure::new(
-                    yi_agent_lifecycle::session_delegation::SessionFailureCode::StaleTurn,
-                    format!("turn {} was closed locally", self.turn_id),
-                ),
-            ));
+            return Err(self.stale_turn());
         }
+        // 注意：`get_or_init` 在建立闭包 panic 时会留下空 cell，之后同一回合的
+        // `acquire` 会再跑一次 `prepare`，也就是重放 `begin_session_turn`。
+        // 这里不加 catch 层：闭包 panic 属于进程级缺陷，掩盖它比重放更危险。
         let attempt = self.attempt.get_or_init(&self.prepare);
+        if self.closed.load(Ordering::Acquire) {
+            // 关闭与建立之间有个窗口：`close_local` 在 cell 还空着时进来，它的
+            // `attempt.get()` 只能看到 `None`，于是什么都没关，随后这里才把
+            // turn 建起来。daemon 侧那一刻建的正是当前回合，它的写入会被接受，
+            // 所以必须在交出 client 之前补关一次，并给出同样的拒绝。
+            //
+            // 用 `is_closed` 判而不是无条件关：已建立的路径上 `close_local`
+            // 已经关过它了，这里再关一次只是重复写同一个标志；反过来，用
+            // “进函数时 cell 是否为空”来判断会漏掉 seed 与 close 撞车的路径。
+            if let Ok((turn, _)) = attempt
+                && !turn.is_closed()
+            {
+                turn.close_locally();
+            }
+            return Err(self.stale_turn());
+        }
         match attempt {
             Ok((turn, _)) => Ok(Arc::clone(turn)),
             Err(failure) => Err(failure.clone()),
         }
+    }
+
+    /// 回合已关闭时唯一的答复。与 `SessionTurnClient::ensure_open` 用同一个码，
+    /// 宿主不必为“slot 关了”再理解第三种说法。
+    fn stale_turn(&self) -> DelegationFailure {
+        DelegationFailure::Refused(yi_agent_lifecycle::session_delegation::SessionFailure::new(
+            yi_agent_lifecycle::session_delegation::SessionFailureCode::StaleTurn,
+            format!("turn {} was closed locally", self.turn_id),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::binding::RuntimeHandle;
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use yi_agent_lifecycle::foreground::{ExecutionIdentity, ExecutionKind, SecretCapability};
+    use yi_agent_lifecycle::session_delegation::{
+        SessionFailure, SessionFailureCode, SessionFence, SessionRef, SessionTurn,
+    };
 
-    /// 单飞：同一回合的并发 acquire 只允许建立一次。
+    /// 手搓一个不连任何 daemon 的 turn client：只关心它的 `closed` 标志。
+    fn fake_turn_client() -> SessionTurnClient {
+        SessionTurnClient::new(
+            RuntimeHandle {
+                socket_path: PathBuf::from("/tmp/yi-agent-turn-slot-test.sock"),
+                workspace_root: PathBuf::from("/tmp"),
+                session_id: "session-test".to_string(),
+                task_id: "task-test".to_string(),
+                capability: "binding-secret".to_string(),
+            },
+            SessionTurn {
+                fence: SessionFence {
+                    root: SessionRef {
+                        session_id: "session-test".to_string(),
+                        root_id: "root-test".to_string(),
+                    },
+                    generation: "generation-1".to_string(),
+                    binding_epoch: 1,
+                    driver_epoch: 1,
+                },
+                turn_id: "turn-test".to_string(),
+                capability: SecretCapability::new("turn-secret"),
+            },
+        )
+    }
+
+    fn fake_execution() -> ExecutionIdentity {
+        ExecutionIdentity {
+            execution_id: "execution-test".to_string(),
+            task_id: "task-test".to_string(),
+            attempt_id: "attempt-test".to_string(),
+            kind: ExecutionKind::Driver,
+        }
+    }
+
+    /// 取出 `StaleTurn` 的拒绝，别的失败都算不符合预期。
+    fn stale_turn_reason(failure: &DelegationFailure) -> String {
+        match failure {
+            DelegationFailure::Refused(SessionFailure { code, reason }) => {
+                assert_eq!(*code, SessionFailureCode::StaleTurn, "expected StaleTurn");
+                reason.clone()
+            }
+            other => panic!("expected a StaleTurn refusal, got {other:?}"),
+        }
+    }
+
+    /// 取失败侧。`Result::expect_err` 要求 `Ok` 侧实现 `Debug`，而
+    /// `SessionTurnClient` 故意不实现（它握着回合秘密），所以这里手写。
+    fn expect_failure(result: Result<Turn, DelegationFailure>) -> DelegationFailure {
+        match result {
+            Ok(_) => panic!("expected a failure"),
+            Err(failure) => failure,
+        }
+    }
+
+    /// 单飞：同一回合的重复 acquire 只允许建立一次，且缓存的是同一个失败。
     #[test]
     fn session_spawn_always_available_slot_establishes_once() {
         let calls = Arc::new(AtomicUsize::new(0));
         let slot = TurnSlot::for_test(Arc::clone(&calls), "no runtime");
         let first = slot.acquire();
         let second = slot.acquire();
-        assert!(first.is_err() && second.is_err());
+        // 失败也要被缓存：两次拿到的必须是同一份理由，而不是各自重新试一次。
+        let first = expect_failure(first);
+        let second = expect_failure(second);
+        assert_eq!(
+            first,
+            DelegationFailure::Unavailable("no runtime".to_string())
+        );
+        assert_eq!(first, second, "the cached failure must not be re-derived");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
             "the slot must try once per turn"
+        );
+    }
+
+    /// 单飞必须是跨线程的：并发进来的调用只能有一个真正建立。
+    #[test]
+    fn session_spawn_always_available_slot_is_single_flight_across_threads() {
+        const THREADS: usize = 8;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slot = TurnSlot::for_test_with(Arc::clone(&calls), || {
+            // 拖住建立动作，让所有线程都挤进 `get_or_init` 的窗口里。
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Err(DelegationFailure::Unavailable("no runtime".to_string()))
+        });
+        let gate = Barrier::new(THREADS);
+        let reasons = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let slot = Arc::clone(&slot);
+                    let gate = &gate;
+                    scope.spawn(move || {
+                        // 先对齐起跑线，再一起冲进 acquire。
+                        gate.wait();
+                        expect_failure(slot.acquire())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker thread panicked"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent acquires must establish the turn once"
+        );
+        let expected = DelegationFailure::Unavailable("no runtime".to_string());
+        for reason in &reasons {
+            assert_eq!(
+                reason, &expected,
+                "every thread must see the cached failure"
+            );
+        }
+    }
+
+    /// 关闭与建立撞车：`close_local` 在 cell 还空着时进来，之后建立起来的
+    /// turn 必须被补关，并且不能交给调用方。
+    #[test]
+    fn session_spawn_always_available_acquire_after_close_does_not_open_a_turn() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        // 包一层 `Mutex`：`mpsc::Sender` 不是 `Sync`，而建立闭包必须是 `Sync`。
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Barrier::new(2));
+        let produced = Arc::new(Mutex::new(Vec::new()));
+        let slot = {
+            let release = Arc::clone(&release);
+            let produced = Arc::clone(&produced);
+            TurnSlot::for_test_with(Arc::clone(&calls), move || {
+                let client = Arc::new(fake_turn_client());
+                produced
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(Arc::clone(&client));
+                // 建立已经进入（cell 仍空），把控制权交给测试去关回合。
+                let sender = entered_tx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .expect("the prepare closure ran twice");
+                sender.send(()).expect("the test is still waiting");
+                release.wait();
+                Ok((client, fake_execution()))
+            })
+        };
+        let raced = std::thread::scope(|scope| {
+            let worker_slot = Arc::clone(&slot);
+            let handle = scope.spawn(move || worker_slot.acquire());
+            // 建立动作确实已经进到窗口里，cell 这时还是空的。
+            entered_rx.recv().expect("the prepare closure never ran");
+            slot.close_local();
+            release.wait();
+            handle.join().expect("acquire thread panicked")
+        });
+        let failure = expect_failure(raced);
+        assert_eq!(
+            stale_turn_reason(&failure),
+            "turn turn-test was closed locally"
+        );
+        let produced = produced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(produced.len(), 1, "the slot must establish exactly once");
+        assert!(
+            produced[0].is_closed(),
+            "the turn opened after close_local must be closed locally"
+        );
+        drop(produced);
+
+        // 之后再来一次：仍然是拒绝，且不许重跑建立。
+        let again = expect_failure(slot.acquire());
+        assert_eq!(
+            stale_turn_reason(&again),
+            "turn turn-test was closed locally"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a closed slot must not prepare again"
         );
     }
 }
