@@ -405,6 +405,19 @@ kill <pid>
 - `yi-agent run` 子命令是端到端测试的载体:非交互式 drain `AgentEvent` 到
   stdout/stderr,`--json` 切换为 JSONL 供测试断言。
 
+## 桌面 UI 调试:先考虑截图
+
+改 `desktop/src/` 下的组件、CSS 或布局后,若需要**看到**界面实际渲染结果(布局塌陷、
+滚动几何、主题对比度、长会话结构),用项目级 skill `ui-screenshot`:
+
+- 它在 `.yi-agent/skills/ui-screenshot/SKILL.md`,随仓库分发,会话启动时名字与描述
+  会进入 skill catalog。
+- 底层是 `cd desktop && npm run shot -- --page <fixture>`。无 puppeteer、无系统
+  截图权限、不需要 sidecar:起一个 headless Chrome 走 CDP 出 PNG。
+- 产物在 `.artifacts/shots/`(已 gitignore),命令会打印绝对路径。
+- **边界**:headless Chrome 不是 WKWebView,截图能看布局与状态,**不能**当作原生
+  渲染的验收证据。
+
 ## 项目进度维护
 
 - **每完成一组需求,必须同步更新 `docs/project-management/` 下对应模块文件**,

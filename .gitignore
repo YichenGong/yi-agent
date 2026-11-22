@@ -26,8 +26,19 @@
 *.log
 
 # yi-agent runtime state under each project workdir
-# (unix socket, instance lock, runtime.sqlite and its -wal/-shm sidecars)
-.yi-agent/
+# (unix socket, instance lock, runtime.sqlite and its -wal/-shm sidecars).
+# Trailing `/*` rather than a bare `.yi-agent/`: excluding the directory itself
+# makes every `!` negation inside it a no-op, so the project skill would never
+# be committable. Matching the contents keeps the ignore, and the negations
+# below re-include exactly one subtree.
+#
+# `!.yi-agent/` is not redundant: a checkout may also list `/.yi-agent/` in its
+# (untracked, local) `.git/info/exclude`, which re-excludes the whole directory
+# and makes the `skills/` negation unreachable. Re-including the directory here
+# wins over that rule, because `.gitignore` takes precedence over `info/exclude`.
+.yi-agent/*
+!.yi-agent/
+!.yi-agent/skills/
 
 # Per-thread resume secrets the app-server writes under the workdir. Each file
 # holds a live `resume-*` capability, so committing one would publish a working
