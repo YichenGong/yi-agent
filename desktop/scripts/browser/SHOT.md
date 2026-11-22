@@ -17,6 +17,14 @@ npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
 `--settle` / `--out` / `--allow-blank` 及默认值）以 `node scripts/browser/shot.mjs --help`
 为准。
 
+## `--out` 与中断
+
+`--out` 指到还不存在的目录也能用：CLI 在启动 Chrome 之前就把父目录建好，所以
+`--out /tmp/new/dir/x.png` 不会白跑一整轮浏览器。
+
+运行中 Ctrl-C 会杀掉整棵 Chrome / Vite 进程树并删掉临时 profile 目录，退出码
+130；不会留下后台 Chrome、残留 Vite 或 `$TMPDIR/yi-shot-*`。
+
 ## 各 fixture 的状态钩子名不一样
 
 这是既有 fixture 的现状，不是笔误：
