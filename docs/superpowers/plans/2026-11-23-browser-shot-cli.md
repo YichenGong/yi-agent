@@ -943,7 +943,7 @@ git check-ignore --no-index, including a fresh clone with no info/exclude.
 | `--full-page` 尺寸语义 | Task 3 Step 1 断言 |
 | 空白图防护 | Task 2 Step 2 `distinctColours` |
 | 输出与清理 | Task 2 Step 3 `outputPath` + `finally` |
-| 失败行为（9 项） | Task 1 参数校验、Task 2 各 `throw` |
+| 失败行为（参数 7 项 + 运行期 9 项） | Task 1 参数校验、Task 2 各 `throw` |
 | 自检脚本（9 项） | Task 3 Step 1 |
 | 只增不改 | Task 1 Step 2 仅改 `package.json` |
 | 文档 | Task 4 |

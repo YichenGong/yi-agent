@@ -107,15 +107,30 @@ SIGINT / SIGTERM 会单独走一遍「杀进程树 + 删 profile」再以 130 �
 
 ## 失败行为
 
-以下情形全部非零退出、stderr 说明原因、**不留半张图**：
+全部非零退出、stderr 说明原因、**不留半张图**。分两组，第一组在启动 Chrome
+之前就拒绝，因而不浪费一次浏览器会话。
+
+**参数校验（`parseArgs`，不碰 Chrome）**
+
+- 缺少 target：`--page` 与 `--url` 都不给
+- `--page` 名字不在 `PAGES` 里
+- `--page` 与 `--url` 同时给出（此前是后者静默覆盖前者，改命令行时最容易踩）
+- `--out` 与多个 `--viewport` 同时给出（写哪个文件有歧义）
+- `--viewport` 格式不是 `WxH`、含非正数、或超过 8192x8192
+- `--settle` 不是非负数
+- 任何以 `--` 开头的未知参数，或需要值的参数后面没跟值
+
+**运行期（已启动 Vite / Chrome 之后）**
 
 - `CHROME_BIN` / 默认 Chrome 路径不存在
 - 端口获取失败，或 Vite / Chrome 启动后 10s 内不可用
-- CDP 单条命令超时（10s）
-- 页面 10s 内未 ready
-- `--probe` 表达式抛异常
-- `--selector` 匹配不到元素
-- `--page` 名字非法
+- CDP 单条命令超时（10s）或返回 `error`
+- `evaluate` 抛异常（`--probe` 表达式、`distinctColours` 取色）
+- 目标 URL 不可达（连接异常或非 2xx）
+- 页面 10s 内未 ready（未出现 `#root` 且有可见内容）
+- `--selector` 匹配不到元素，或命中零尺寸元素
+- 截图返回的不是 PNG、字节为空、或整图只有一种颜色（除非 `--allow-blank`）
+- `--out` 指向已存在的目录
 
 写文件后校验 PNG 魔数（`89 50 4E 47 0D 0A 1A 0A`）与字节数非零，避免报成功却
 产出空文件。
@@ -176,6 +191,10 @@ SIGINT / SIGTERM 会单独走一遍「杀进程树 + 删 profile」再以 130 �
 6. `--out` 指向不存在的多级目录 → 成功建目录并落盘（父目录在启动 Chrome 前创建）。
 7. `--viewport 0x0` → 非零退出（Chrome 会把零维度钳制成默认窗口，落一张错图却
    报成功，所以必须在参数层拒绝）。
+8. `--selector` 命中零尺寸元素（如 `display:none`）→ 非零退出并指名选择器。
+   Chrome 本来就会以 CDP 错误 `Cannot take screenshot with 0 width` 拒绝，但那是
+   跑到最后才报的、不含选择器的信息，所以在构造 clip 前先拦。
+9. 同时传 `--page` 与 `--url` → 非零退出（此前是后者静默覆盖前者）。
 
 该脚本**不进 `just ci`**：`desktop` 侧不在 Rust 门禁覆盖范围内，且它依赖本机
 Chrome。按需手动跑。

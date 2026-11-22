@@ -431,9 +431,10 @@ export async function drain(opts, children) {
             return { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height };
           })()`);
           if (!rect) throw new Error(`--selector matched nothing: ${opts.selector}`);
-          // Same failure class as a zero --viewport: a hidden or collapsed element
-          // reports width/height 0, Chrome clamps that, and the run would exit 0
-          // with an image of the wrong thing.
+          // A hidden or collapsed element reports width/height 0. Chrome then
+          // rejects the clip with an opaque CDP error ("Cannot take screenshot
+          // with 0 width") at the very end of the run; this names the selector
+          // instead. Unlike --viewport 0x0, this one fails loudly either way.
           if (rect.width < 1 || rect.height < 1) {
             throw new Error(
               `--selector matched a zero-size element (${rect.width}x${rect.height}): ${opts.selector}`,
