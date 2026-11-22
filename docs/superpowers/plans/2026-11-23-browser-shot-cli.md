@@ -576,7 +576,13 @@ try {
   console.log("PASS viewport capture is 400x300");
 
   const element = resolve(outDir, "element.png");
-  await shot(["--page", "session-view", "--selector", "[data-thread-id]", "--out", element]);
+  // `--viewport 400x300` is load-bearing, not decoration. The element is 650x500;
+  // with the default 1280x800 viewport it fits entirely inside, so removing
+  // `captureBeyondViewport` would still produce a correct render and this check
+  // would pass on the very bug it exists to catch (measured: 13240 bytes). Only
+  // when the viewport is smaller than the element does the outside strip paint
+  // white (measured: 2357 bytes at 400x300). Do not simplify this away.
+  await shot(["--page", "session-view", "--selector", "[data-thread-id]", "--viewport", "400x300", "--out", element]);
   const elementBytes = await readFile(element);
   const elementSize = pngSize(elementBytes);
   // The fixture's scroll container is 650x500 while the default viewport is
