@@ -3,7 +3,7 @@
 //
 // Run: cd desktop && npm run shot -- --page session-view --out /path/x.png
 import { spawn } from "node:child_process";
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -148,6 +148,11 @@ export async function freePort() {
 // Set by `spawnTree` when a child cannot start at all. Polling loops check it
 // so a dead child surfaces as its real cause instead of a generic timeout.
 let spawnFailure = null;
+
+// The temp Chrome profile currently on disk. `drain` removes it in a `finally`,
+// but a signal handler calls `process.exit` and that `finally` never runs, so
+// the handler needs its own handle to clean up synchronously.
+let liveProfile = null;
 
 // Children are spawned `detached`, so each is its own process-group leader.
 // Signalling the negative pid reaches the whole group; a plain `child.kill()`
@@ -356,6 +361,7 @@ export async function assertReachable(url) {
 
 export async function drain(opts, children) {
   const profile = await mkdtemp(resolve(tmpdir(), "yi-shot-"));
+  liveProfile = profile;
   const debugPort = await freePort();
   const results = [];
   try {
@@ -433,6 +439,7 @@ export async function drain(opts, children) {
     for (const child of children) killTree(child);
     await delay(300);
     await rm(profile, { recursive: true, force: true });
+    liveProfile = null;
   }
   return results;
 }
@@ -478,6 +485,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   let children = [];
   const bail = (signal) => {
     for (const child of children) killTree(child);
+    // `process.exit` skips pending `finally` blocks, so remove the temp Chrome
+    // profile here. `rmSync` is used because the handler is synchronous and the
+    // event loop is about to stop.
+    if (liveProfile) {
+      try {
+        rmSync(liveProfile, { recursive: true, force: true });
+      } catch {
+        /* best effort: a partial profile is better than a dead handler */
+      }
+      liveProfile = null;
+    }
     console.error(`shot: interrupted (${signal})`);
     process.exit(130);
   };
