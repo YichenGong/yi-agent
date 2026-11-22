@@ -18,6 +18,8 @@
 - **输出目录**：`.artifacts/shots/`，已被 `.gitignore:68` 的 `/.artifacts/` 覆盖，产物不入库。
 - **Chrome 路径**：`process.env.CHROME_BIN` 优先，macOS 默认 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`，Linux 默认 `/usr/bin/google-chrome`。
 - **所有失败路径非零退出，且不留下半张图。**
+- **项目级 skill 随仓库分发**：skill 落在 `.yi-agent/skills/ui-screenshot/SKILL.md`，必须被 git 跟踪。`.gitignore` 当前写的是 `.yi-agent/`（排除整个目录），这种写法会让目录内的 `!` 否定规则**失效**——已实测确认。必须改成 `.yi-agent/*` 加 `!.yi-agent/skills/`。
+- **SKILL.md 的 frontmatter 必须有 `name` 与 `description` 两个字段**，`name` 只能是小写字母、数字、连字符，不超 64 字符（`yi-agent-skills/src/model.rs:109`）。
 
 ---
 
@@ -28,6 +30,10 @@
 | `desktop/scripts/browser/shot.mjs` | 截图主程序：参数解析、进程编排、CDP 会话、空白图校验、落盘。 |
 | `desktop/scripts/browser/shot-check.mjs` | 自检：跑三种截图形态，断言尺寸/魔数/非空白，断言非法参数被拒、无残留进程。 |
 | `desktop/package.json` | 新增 `shot` 与 `shot:check` 两条 script。 |
+| `desktop/scripts/browser/SHOT.md` | 人读的完整参数文档，也是 skill 引用的权威来源。 |
+| `.yi-agent/skills/ui-screenshot/SKILL.md` | 项目级 skill：会话启动时把名字与一句话描述注入 catalog，提醒改桌面 UI 时用它。 |
+| `.gitignore` | 把 `.yi-agent/` 改成 `.yi-agent/*` + `!.yi-agent/skills/`，让 skill 随仓库分发。 |
+| `CLAUDE.md` | 加一小节指路，说明改桌面 UI 前先看该 skill。 |
 
 > 注：worktree 里 `desktop/node_modules` 不存在。执行前需软链主仓库的依赖：
 > `ln -sfn <主仓库>/desktop/node_modules desktop/node_modules`（`desktop/.gitignore:10` 已忽略该目录）。
@@ -710,6 +716,184 @@ git commit -m "docs(desktop): document the shot CLI and its two traps"
 
 ---
 
+### Task 5: 项目级 skill 与分发
+
+**Files:**
+- Create: `.yi-agent/skills/ui-screenshot/SKILL.md`
+- Modify: `.gitignore:29-30`
+- Modify: `CLAUDE.md`（在"项目进度维护"之前插入新小节）
+
+**Interfaces:**
+- 无代码接口。产物是会话启动时注入 `## Skills` catalog 的一条条目。
+
+- [ ] **Step 1: 改 `.gitignore`，让 skill 目录能被跟踪**
+
+当前 `.gitignore:28-30` 是：
+
+```
+# yi-agent runtime state under each project workdir
+# (unix socket, instance lock, runtime.sqlite and its -wal/-shm sidecars)
+.yi-agent/
+```
+
+改成：
+
+```
+# yi-agent runtime state under each project workdir
+# (unix socket, instance lock, runtime.sqlite and its -wal/-shm sidecars).
+# Trailing `/*` rather than a bare `.yi-agent/`: excluding the directory itself
+# makes every `!` negation inside it a no-op, so the project skill would never
+# be committable. Matching the contents keeps the ignore, and the negation below
+# re-includes exactly one subtree.
+.yi-agent/*
+!.yi-agent/skills/
+```
+
+- [ ] **Step 2: 验证忽略规则按预期工作**
+
+```sh
+cd /Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/yi-agent/.worktrees/browser-shot-cli
+mkdir -p .yi-agent/skills/ui-screenshot
+touch .yi-agent/skills/ui-screenshot/SKILL.md
+git check-ignore -v .yi-agent/threads/should-be-ignored.json || echo "NOT IGNORED (bad)"
+git check-ignore -v .yi-agent/skills/ui-screenshot/SKILL.md || echo "TRACKABLE (good)"
+```
+
+Expected：第一条打印 `.gitignore:...:.yi-agent/*` 的匹配（说明运行时状态仍被忽略）；
+第二条打印 `TRACKABLE (good)`（说明 skill 不在忽略列表里）。
+
+- [ ] **Step 3: 写 SKILL.md**
+
+创建 `.yi-agent/skills/ui-screenshot/SKILL.md`：
+
+```markdown
+---
+name: ui-screenshot
+description: Use when debugging or verifying the desktop UI's visual state - layout, scroll geometry, flex collapse, theming, or any "does this actually render" question. Captures the real component in headless Chrome and returns a PNG path you can view.
+---
+
+# 桌面 UI 截图
+
+## 何时用
+
+改动了 `desktop/src/` 下的组件、CSS 或布局，需要**看到**界面当前的样子时。
+典型信号：
+
+- 怀疑 flex 把某个 spacer 压成 0 高度，或滚动区几何不对
+- 改了主题色、字号缩放，想知道实际对比度与排版
+- 长会话/侧栏/审批卡片这类"只有真实浏览器才看得出对不对"的结构
+- 想确认某段 JSX 到底渲染成什么样，而不是只靠 jsdom 的断言
+
+**不适用**：jsdom 能测的逻辑、Rust 侧行为、以及需要原生 WKWebView 保真度的验收
+（headless Chrome 的布局引擎不是 WebKit，截图不能当作原生渲染的证据）。
+
+## 怎么用
+
+```sh
+cd desktop
+npm run shot -- --page session-view
+npm run shot -- --page session-view --probe "probe.select('B')" --viewport 430x932
+npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
+```
+
+命令会打印 PNG 的**绝对路径**，直接用图片查看工具或 `view_image` 看。产物落在
+仓库根的 `.artifacts/shots/`，已被 gitignore。
+
+完整参数见 `desktop/scripts/browser/SHOT.md`。
+
+## 五个 fixture 的钩子名不一样（既有现状，不是笔误）
+
+| fixture | 钩子 |
+| --- | --- |
+| `session-view` | `window.probe` |
+| `stream-live` | `window.probe` |
+| `transcript-window` | `window.probe` |
+| `session-completeness` | `window.displayProbe` |
+| `subagent-trace` | `window.traceProbe` |
+
+用 `--probe` 摆状态前先确认名字，否则会得到 `undefined is not a function`。
+
+## 两个坑
+
+1. **`--selector` 的裁剪必须带 `captureBeyondViewport`。** 不带的话，落在视口外的
+   部分不绘制，产出尺寸正确、PNG 头正确、**内容纯白**的图。CLI 已修好，并且落盘前
+   用"颜色数 > 1"校验拦截这类假阳性；真需要纯色图时加 `--allow-blank`。
+2. **`--full-page` 的宽度取内容的 `cssContentSize`，不是 `--viewport` 宽度。**
+
+## 完整 app 外壳截不到
+
+`App` 组件不接受 props，transport 在内部装配，纯浏览器里渲染完整外壳需要伪造
+sidecar 的 JSON-RPC 流。要看外壳就把 `--url` 指向正在跑的 dev server，由调用方
+保证那个页面可用。UI 调试绝大多数时候要看的组件本体，fixture 页已经覆盖。
+
+## 自检
+
+改了 `shot.mjs` 之后跑：
+
+```sh
+cd desktop
+npm run shot:check
+```
+
+它会覆盖视口/元素/整页三种形态，并强制验证空白图陷阱不会复发。
+```
+
+- [ ] **Step 4: 在 `CLAUDE.md` 加一节指路**
+
+在 `## 项目进度维护` 之前插入：
+
+```markdown
+## 桌面 UI 调试:先考虑截图
+
+改 `desktop/src/` 下的组件、CSS 或布局后,若需要**看到**界面实际渲染结果(布局塌陷、
+滚动几何、主题对比度、长会话结构),用项目级 skill `ui-screenshot`:
+
+- 它在 `.yi-agent/skills/ui-screenshot/SKILL.md`,随仓库分发,会话启动时名字与描述
+  会进入 skill catalog。
+- 底层是 `cd desktop && npm run shot -- --page <fixture>`。无 puppeteer、无系统
+  截图权限、不需要 sidecar:起一个 headless Chrome 走 CDP 出 PNG。
+- 产物在 `.artifacts/shots/`(已 gitignore),命令会打印绝对路径。
+- **边界**:headless Chrome 不是 WKWebView,截图能看布局与状态,**不能**当作原生
+  渲染的验收证据。
+```
+
+- [ ] **Step 5: 验证 skill 能被发现**
+
+```sh
+cd /Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/yi-agent/.worktrees/browser-shot-cli
+git add -A .yi-agent .gitignore CLAUDE.md
+git status --short
+```
+
+Expected：`.yi-agent/skills/ui-screenshot/SKILL.md`、`.gitignore`、`CLAUDE.md` 出现在待提交列表；
+`.yi-agent/` 下的 `threads/`、`logs/` 等运行时目录**不出现**。
+
+再确认 frontmatter 能被解析（`name` 只含小写字母与连字符，不超过 64 字符）：
+
+```sh
+head -4 .yi-agent/skills/ui-screenshot/SKILL.md
+```
+
+Expected：`---`、`name: ui-screenshot`、`description:` 一行、`---`。
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add .gitignore .yi-agent/skills CLAUDE.md
+git commit -m "feat: ship a project-level ui-screenshot skill
+
+The screenshot CLI is only useful if sessions know it exists. A project
+skill keeps that knowledge travelling with the checkout: only its name and
+one-line description enter the catalog, the body loads on demand.
+
+.gitignore moves from .yi-agent/ to .yi-agent/* plus a negation. Excluding
+the directory itself makes every ! rule inside it a no-op, so the skill
+could never be committed - verified before making the change.
+"
+```
+
+---
+
 ## Self-Review
 
 **Spec coverage：**
@@ -727,9 +911,16 @@ git commit -m "docs(desktop): document the shot CLI and its two traps"
 | 自检脚本（5 项） | Task 3 Step 1 |
 | 只增不改 | Task 1 Step 2 仅改 `package.json` |
 | 文档 | Task 4 |
+| 项目级 skill 随仓库分发 | Task 5 Step 1-3 |
+| `.gitignore` 否定规则生效 | Task 5 Step 1-2（实测过 `.yi-agent/` 写法会让 `!` 失效） |
+| 会话能发现 skill | Task 5 Step 4-5（catalog 注入靠 `name` + `description`） |
 
 **Placeholder scan：** 无 TBD / TODO / "类似 Task N"；每个代码步骤都带完整代码。
 
 **Type consistency：** `parseArgs` 返回的字段名（`probes`、`viewports`、`settleMs`、`allowBlank`）在 Task 2 的 `drain` 与 Task 3 的调用中一致；`openCdp` 返回的 `{ call, evaluate, close }` 在 `drain` 中按此解构。
+
+**Skill 描述的取舍：** `description` 是进入 catalog 的唯一内容，必须一句话说清
+"什么时候用它"。写成"截图工具"没用，写成"需要看到桌面 UI 实际渲染结果时"才会在
+正确的时机被触发。这一点已在 Task 5 Step 3 的 frontmatter 里落实。
 
 **已知的简化（明确记录，不是遗漏）：** `outputPath` 对 URL 目标用 hostname + pathname 生成 slug，未处理查询串差异——同一 URL 不同查询参数会覆盖同名文件。调试场景下这是可接受的取舍。
