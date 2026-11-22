@@ -164,15 +164,19 @@ secret、host、guardian 授权，每回合重建会让每次都是“新驱动�
 做法：把 `Option<ThreadDelegation>` 提升为 `Arc<std::sync::Mutex<ThreadDelegation>>`
 （会话级，跨回合同一份），回合循环与 slot 都通过它访问：
 
-- slot 内用 `tokio::sync::OnceCell<Arc<SessionTurnClient>>` 做单飞；
-- 建立路径在 `OnceCell::get_or_try_init` 里 `lock()` → `prepare_turn` → 释放，
+- slot 内用 `std::sync::OnceLock<Result<(Arc<SessionTurnClient>, ExecutionIdentity), DelegationFailure>>`
+  做单飞。**不用 `get_or_try_init`**：它失败不留值，同一回合的第二次调用会再发一次
+  `prepare`/`begin`，而 `begin_session_turn` 是写操作，重发就等于重放一次“结果不确定的写”，
+  与本设计「不确定的写不重放」自相矛盾。每回合只尝试一次，失败作为结论缓存到回合结束；
+- 建立路径在 `OnceLock::get_or_init`（同步）里 `lock()` → `prepare_turn` → 释放，
   **绝不跨 `.await` 持锁**（这也是选 `std::sync::Mutex` 而非 `tokio::sync::Mutex` 的原因：
   一旦有人不小心跨 await 持锁，编译期就会因为 `MutexGuard: !Send` 报错，而不是运行时死锁）；
 - 回合末的 `finish_turn` 同样经这把锁。
 
 这把锁只序列化“同一会话的委派驱动操作”，不保护 turn 秘密本身——turn 秘密仍由
 `SessionTurnClient` 的 fence 与 daemon 的 `validate_turn` 把关。两个并发调用被串行化
-之后，`OnceCell` 保证只 `prepare_turn` 一次，第二个调用拿到同一个 `Arc<SessionTurnClient>`。
+之后，`OnceLock` 保证只 `prepare_turn` 一次，第二个调用拿到同一份结果（成功则同一个
+`Arc<SessionTurnClient>`，失败则同一条失败，不再写第二次）。
 
 安全性依据：即使旧 turn 真的还开着，daemon 在 `begin_session_turn` 里会
 **整条覆盖** `state.turns[root]`（`runtime/session_delegation.rs:451-457`），
