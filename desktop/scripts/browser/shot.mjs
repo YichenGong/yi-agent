@@ -149,6 +149,22 @@ export async function freePort() {
 // so a dead child surfaces as its real cause instead of a generic timeout.
 let spawnFailure = null;
 
+// Children are spawned `detached`, so each is its own process-group leader.
+// Signalling the negative pid reaches the whole group; a plain `child.kill()`
+// would leave Chrome's helper processes and Vite's workers running.
+export function killTree(child) {
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    // Group already gone, or the child never got a pid.
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      /* nothing left to kill */
+    }
+  }
+}
+
 export async function waitForOk(url, tries = 100) {
   for (let n = 0; n < tries; n++) {
     if (spawnFailure) throw new Error(spawnFailure);
@@ -164,7 +180,14 @@ export async function waitForOk(url, tries = 100) {
 }
 
 export function spawnTree(cmd, args, children) {
-  const child = spawn(cmd, args, { cwd: root, stdio: ["ignore", "ignore", "pipe"] });
+  // `detached` puts the child in its own process group so `killTree` can signal
+  // the whole group. Without it, SIGKILL reaches only the direct child and Vite's
+  // own workers or Chrome's helpers survive the run.
+  const child = spawn(cmd, args, {
+    cwd: root,
+    stdio: ["ignore", "ignore", "pipe"],
+    detached: true,
+  });
   children.push(child);
   child.stderr.on("data", () => {});
   // Record the spawn failure rather than only logging it: the caller's polling
@@ -407,7 +430,7 @@ export async function drain(opts, children) {
       cdp.close();
     }
   } finally {
-    for (const child of children) child.kill("SIGKILL");
+    for (const child of children) killTree(child);
     await delay(300);
     await rm(profile, { recursive: true, force: true });
   }
@@ -424,15 +447,23 @@ function outputPath(opts, viewport) {
   return resolve(dir, `${label}-${viewport.w}x${viewport.h}.png`);
 }
 
-export async function main(argv) {
+// `children` is owned by the caller so a signal handler can kill whatever has
+// been spawned so far; default to a private array for direct `main` calls.
+export async function main(argv, children = []) {
   const opts = parseArgs(argv);
   if (opts.help) {
     console.log(USAGE);
     return;
   }
-  const children = [];
+  // Create the destination before launching Chrome. Discovering a missing
+  // directory only after a full capture wastes a whole Chrome session and
+  // reports ENOENT at the very end, which reads like a capture failure.
+  if (opts.out) {
+    await mkdir(dirname(resolve(opts.out)), { recursive: true });
+  } else {
+    await mkdir(resolve(repoRoot, ".artifacts/shots"), { recursive: true });
+  }
   const results = await drain(opts, children);
-  await mkdir(resolve(repoRoot, ".artifacts/shots"), { recursive: true });
   for (const result of results) {
     const path = outputPath(opts, result.viewport);
     await writeFile(path, result.bytes);
@@ -441,8 +472,19 @@ export async function main(argv) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // Ctrl-C must not orphan the browser. `drain` cleans up in a `finally`, but an
+  // unhandled SIGINT terminates the process before that runs, leaving Chrome and
+  // Vite alive (measured: 10 Chrome processes still running 20s later).
+  let children = [];
+  const bail = (signal) => {
+    for (const child of children) killTree(child);
+    console.error(`shot: interrupted (${signal})`);
+    process.exit(130);
+  };
+  process.on("SIGINT", () => bail("SIGINT"));
+  process.on("SIGTERM", () => bail("SIGTERM"));
   try {
-    await main(process.argv.slice(2));
+    await main(process.argv.slice(2), children);
   } catch (error) {
     console.error(`shot: ${error.message}`);
     process.exit(1);

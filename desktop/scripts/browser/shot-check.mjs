@@ -75,6 +75,14 @@ try {
   );
   console.log("PASS unmatched selector rejected");
 
+  // `--out` into a directory that does not exist yet must still work: the CLI
+  // creates the parent before launching Chrome. It previously ran a whole Chrome
+  // session and only then failed with ENOENT, which reads like a capture failure.
+  const nested = resolve(outDir, "a/b/deep.png");
+  await shot(["--page", "session-view", "--out", nested]);
+  assert.ok((await readFile(nested)).length > 4000, "nested --out must be created and written");
+  console.log("PASS nested --out directory is created");
+
   console.log("ALL PASS");
 } finally {
   await rm(outDir, { recursive: true, force: true });
