@@ -48,7 +48,7 @@ try {
   assert.deepEqual(elementSize, { w: 650, h: 500 }, "element capture must match the element rect");
   // Correct dimensions are not enough: without `captureBeyondViewport` Chrome
   // paints the out-of-viewport region white and still reports 650x500. That
-  // white frame measured 2357 bytes against 12776 for the real render, so a byte
+  // white frame measured 2357 bytes against 13263 for the real render, so a byte
   // floor is the cheap, deterministic guard.
   assert.ok(elementBytes.length > 4000, `element capture looks blank (${elementBytes.length} bytes)`);
   console.log(`PASS element capture is ${elementSize.w}x${elementSize.h}, ${elementBytes.length} bytes`);
