@@ -2177,8 +2177,10 @@ impl Tool for SessionTurnWaitAgentTool {
             return ToolResult::error("mode must be one, any, or all");
         }
         let mode = mode.to_owned();
-        // A read: it must keep working after this turn closed, so it uses
-        // `send_read` rather than the write gate.
+        // 用 `send_read` 而不是写门，是因为这是只读请求：它本身不带 `ensure_open`
+        // 门，daemon 按秘密判定，所以这一层读路径能跨过回合结束。
+        // 但工具层在这层之前就有 `acquire()` 门：回合结束（slot 关闭）后调用只会
+        // 得到 `StaleTurn`，走不到 `send_read`（spec §3.2）。
         let response = turn.send_read(|handle, _| yi_agent_store::ipc::IpcRequest::WaitAgent {
             session_id: handle.session_id.clone(),
             caller_task_id: handle.task_id.clone(),

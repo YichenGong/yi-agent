@@ -151,12 +151,14 @@ pub const DELEGATION_TOOL_NAMES: [&str; 5] = [
 
 /// 摘掉五个委派工具，并把这次 `prepared` 已经确定的失败原样交出。
 ///
-/// 会话没有委派驱动时用它（`--naked`、用户显式禁用委派、headless 没起运行时）：
-/// 没有驱动就没有 slot，不能凭空造一个，但装配期注册的旧实例仍必须摘掉——它们
-/// 不带回合，调用只会在 daemon 那边被 `SessionIdentityRequired` 拒掉。失败照旧
-/// 上报，`ready: false` 才是诚实的状态。
+/// 会话没有委派驱动时用它（`--naked`、用户显式禁用委派）：没有驱动就没有 slot，
+/// 不能凭空造一个，但装配期注册的旧实例仍必须摘掉——它们不带回合，调用只会在
+/// daemon 那边被 `SessionIdentityRequired` 拒掉。失败照旧上报，`ready: false` 才是
+/// 诚实的状态。
 ///
-/// 三个宿主共用这一份实现，免得“摘哪个名字、失败怎么算”各写一遍再漂移。
+/// 调用方只有两个：app-server（`turn_driver.rs`）与 TUI（`main.rs`）。headless
+/// 的 `run` 没有这条路径：整段装配被 `if let Some(runtime) = headless_runtime_ref`
+/// 门住，没有运行时，装配期也不会注册委派工具，因此无物可摘。
 pub fn strip_turn_tools(
     registry: &mut yi_agent_core::ToolRegistry,
     prepared: &PreparedTurn,

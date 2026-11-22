@@ -335,17 +335,14 @@ pub(crate) async fn run_thread_driver(
             }
         }
 
-        // Delegation for this turn. Order is deliberate: prepare/begin first, then
-        // install the tools, then announce. A client that sees `ready: true` can be
-        // sure `spawn_agent` will be accepted by the daemon, and a client that sees a
-        // failure gets a stable code instead of a tool that fails only when called.
-        // This block runs for *every* turn, root or no root. A thread without a
-        // delegation root must end up with no delegation tools at all: the
-        // assembly installs legacy instances, and leaving them in place would hand
-        // the model a `spawn_agent` that still answers -- the very "a settled
-        // history stopped delegation, yet the tools kept working" hole this change
-        // closes. The status is announced either way, so "I have no delegation" is
-        // a visible fact rather than a silent gap.
+        // 本回合的委派。顺序是刻意的：先 prepare/begin，再装工具，最后通报。客户端
+        // 看到 `ready: true`，就可以确定 `spawn_agent` 会被 daemon 接受。prepare 失败
+        // 时工具照旧装着，失败只作为数据返回；稳定码要等调用时由 slot 交给模型——
+        // 这是本次改动的要点，“这次没准备好”并不等于“这个会话不许委派”。
+        // 这段每个回合都跑，有没有 root 都跑。没有委派 root 的线程必须一个委派工具
+        // 都不剩：装配期注册的旧实例不带回合，留着就等于给模型一个“还能应答”的
+        // `spawn_agent`，而这正是本次要堵的洞——历史终结了委派，工具却还在应答。
+        // 两种情况下状态都会通报，所以“我没有委派”是可见的事实，而不是静默的缺口。
         if delegation.is_none()
             && let Some(root) = foreground_root.as_ref()
         {
