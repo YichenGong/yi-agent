@@ -15,6 +15,7 @@ pub mod managed_startup;
 pub mod session_delegation;
 pub mod session_identity;
 pub mod thread_root;
+pub mod turn_slot;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
