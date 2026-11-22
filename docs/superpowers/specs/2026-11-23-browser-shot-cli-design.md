@@ -119,36 +119,57 @@ npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
 
 ## 空白截图防护（实测得出的硬约束）
 
-实测中 `--selector` 漏掉 `captureBeyondViewport` 时，产物是 1319 字节的纯白图：
-魔数对、尺寸对、字节数非零，所有"校验"都通过，只有人眼能看出是空的。这类假阳性
-必须被自动化挡住，否则截图 CLI 会在最需要它的时候骗人。
+`--selector` 漏掉 `captureBeyondViewport` 时，落在视口外的区域不绘制：产物尺寸
+正确、PNG 魔数正确、字节数非零，只有人眼能看出内容是空的。这类假阳性必须被自动化
+挡住，否则截图 CLI 会在最需要它的时候骗人。
 
-所以 `shot.mjs` 在**每张图落盘前**、CDP 会话尚未关闭时，做一次非纯色校验：
+`shot.mjs` 在**每张图落盘前**、CDP 会话尚未关闭时，做一次非纯色校验：
 
 1. 把刚拿到的 PNG 字节转成 base64 data URL。
 2. `Runtime.evaluate` 一段脚本：`createImageBitmap` 画进 `OffscreenCanvas`，
    `getImageData` 后统计不同 RGB 三元组的数量。
 3. 颜色数 `<= 1` 即视为空白图，**非零退出并指出是哪张图**。
 
-提供 `--allow-blank` 跳过该校验：截"空状态"界面（例如没有会话时的会话列表）时
-画面本来就是纯色，这是合法需求，不是 bug。
+提供 `--allow-blank` 跳过该校验。
 
-这条校验放在 `shot.mjs` 里而不是自检脚本里，是因为它需要活着的 CDP 会话；放在
-生成路径上，意味着**任何一次截图都受保护**，而不只是自检时。
+### 这条守卫的边界：它挡不住上面那个 bug（实测）
+
+必须写清楚，否则读者会以为生成路径已经安全：
+
+| 图 | 颜色数 | 主导色占比 | 深色像素占比 |
+| --- | --- | --- | --- |
+| 缺陷白图（`--selector` 无 flag，视口 400x300） | 9 | 96.84% 白 | 0.00% |
+| 合法空状态（`session-view` 视口 400x300） | 9 | 91.44% 白 | 0.00% |
+
+缺陷白图**不是单色**（残留滚动条与边框），所以 `colours <= 1` 不触发，CLI 会以
+`rc=0` 把它落盘。而合法空状态的颜色指纹几乎一样，**任何能抓住 96.84% 的阈值都会
+误伤 91.44%**。结论：颜色统计无法区分「丢内容的假空白」与「合法的空界面」，不能靠
+调阈值解决。
+
+真正的回归防线是 `shot-check.mjs` 的元素截图断言（`--viewport 400x300` + 650x500
++ 字节地板），以及 `shot.mjs` 源码里那两处 `captureBeyondViewport: true`。运行时
+守卫只负责挡「整张图完全单色」这一类（例如视口错位截到空白页），它是有用的廉价
+兜底，不是这个 bug 的解药。
+
+这条校验放在 `shot.mjs` 而不是自检脚本里，是因为它需要活着的 CDP 会话。
 
 ## 自检脚本
 
 新增 `desktop/scripts/browser/shot-check.mjs`（`npm run shot:check`）：
 
 1. `--page session-view --viewport 400x300` → 退出码 0、文件存在、PNG 魔数正确、
-   PNG 头里的宽高等于 `400x300`、stdout 打印的路径可读。
-2. `--page session-view --selector '[data-thread-id]'` → 产出图的宽高等于元素的
-   `getBoundingClientRect()`（实测 650x500）；这条专防 `captureBeyondViewport`
-   被漏掉后"尺寸对但内容白"的回归。
-3. `--page session-view --full-page` → 产出图宽度等于内容宽度而非视口宽度
-   （见上文实测）。
+   PNG 头里的宽高等于 `400x300`。
+2. `--page session-view --selector '[data-thread-id]' --viewport 400x300` → 宽高等于
+   元素的 `getBoundingClientRect()`（实测 650x500），**且字节数 > 4000**。这条专防
+   `captureBeyondViewport` 被漏掉后"尺寸对但内容白"的回归。
+   **视口必须小于元素**：元素是 650x500，在默认 1280x800 视口下完全落在视口内，
+   flag 有无都一样（实测都是 13240 字节），这条断言就退化成永远通过。只有视口
+   小于元素时，视口外那条带才画白（400x300 实测 2357 字节 vs 正常 13263 字节）。
+   尺寸断言与字节断言互补：flag 缺失时尺寸仍是 650x500，只有字节地板能抓住。
+3. `--page session-view --viewport 400x300 --full-page` → 产出图宽度等于内容宽度
+   而非视口宽度（见上文实测，650 > 400）。
 4. `--page no-such-page` → 非零退出，且不产生新文件。
-5. 结束后 `ps` 中无残留 chrome/vite 子进程。
+5. `--selector '#definitely-not-here'` → 非零退出。
 
 该脚本**不进 `just ci`**：`desktop` 侧不在 Rust 门禁覆盖范围内，且它依赖本机
 Chrome。按需手动跑。
@@ -170,7 +191,10 @@ Chrome。按需手动跑。
 两条从实测里才浮出来的教训，已分别写进「执行链路」与「空白截图防护」：
 
 1. `--selector` 的 `captureBeyondViewport: true` 不是优化开关，是正确性开关。
-2. "PNG 魔数 + 尺寸 + 非零字节"这一套校验**挡不住**纯白图，必须验颜色数。
+2. "PNG 魔数 + 尺寸 + 非零字节"这一套校验**挡不住**这种白图。加颜色数校验也只是
+   部分缓解：缺陷图有 9 色（残留滚动条与边框），不是单色，`colours <= 1` 不触发；
+   而合法空状态同样只有 9 色、白底占比相近，调阈值必然误伤。真正的防线是自检里那条
+   元素截图断言，见「空白截图防护」。
 
 ## 风险与取舍
 
