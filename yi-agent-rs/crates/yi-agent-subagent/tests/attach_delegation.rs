@@ -1801,4 +1801,124 @@ fn session_spawn_always_available_refused_authority_stays_blocked() {
         }
         other => panic!("a refused authority must stay refused, got {other:?}"),
     }
+    // 确认关闭只针对“未确认的回合关闭”，不碰 guardian 的拒绝：它没有任何未确认
+    // 的关闭要清，所以这里是 no-op；清完之后下一次 prepare 仍是同一个拒绝，
+    // 不会被“重试”成别的东西。
+    driver
+        .confirm_previous_close()
+        .expect("nothing was left unconfirmed, so there is nothing to confirm");
+    assert!(
+        !driver.has_unconfirmed_turn(),
+        "a refusal is not an unconfirmed close, so confirming must not invent one"
+    );
+    match driver.prepare_turn("turn-refused-again") {
+        PreparedTurn::NotReady(DelegationFailure::Refused(failure)) => {
+            assert_eq!(format!("{:?}", failure.code), "AuthorityDenied");
+        }
+        other => panic!("a refusal must stay permanent across prepares, got {other:?}"),
+    }
+}
+
+/// S12: an unconfirmed close is retried on demand, not remembered forever.
+///
+/// The daemon's `end_session_turn` returns `Ok` for a turn it no longer knows
+/// (`session_delegation.rs:463-478`), so re-sending the same close after the
+/// daemon came back is idempotent -- and that is what turns "one lost reply
+/// poisoned this process for good" into "the next attempt confirms it".
+#[test]
+fn session_spawn_always_available_unconfirmed_close_is_cleared_by_confirming() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+    let models = isolated_models_path(repo.path());
+
+    let attached = Arc::new(
+        yi_agent_subagent::attach::attach_project_runtime(
+            &cfg,
+            runtime.path().to_path_buf(),
+            &models,
+        )
+        .expect("a clean git repo must attach"),
+    );
+    let socket = attached.socket_path.clone();
+    let binding = yi_agent_subagent::binding::RuntimeBinding::managed(
+        &cfg,
+        runtime.path().to_path_buf(),
+        models.clone(),
+        Arc::clone(&attached),
+    );
+    let root = ThreadRoot::from_handle(Arc::clone(&binding), attached.attached_root.clone());
+    let mut driver = yi_agent_subagent::delegation::ThreadDelegation::for_thread(
+        Arc::clone(&root),
+        &repo.path().join(".session-identities"),
+    );
+
+    // 1. 正常开一个回合。
+    let (turn, execution) = match driver.prepare_turn("turn-1") {
+        yi_agent_subagent::delegation::PreparedTurn::Ready { turn, execution } => (turn, execution),
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => {
+            panic!("the first turn must prepare: {failure:?}")
+        }
+    };
+    // 停止证明要在 daemon 还活着时记；否则后面的 `prepare` 会被另一个（正当的）
+    // `StopUnproven` 门挡住，本用例就分不清“未确认关闭已清掉”和“旧执行没结算”。
+    driver
+        .record_stopped(&execution, true, true)
+        .expect("a joined turn with stopped tool groups is a stop proof");
+
+    // 2. 把 daemon 停掉，再关这个回合 —— 关闭没有回执，于是记成“未确认”。
+    let _ = yi_agent_store::ipc::send_request(&socket, yi_agent_store::ipc::IpcRequest::Stop);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while matches!(
+        yi_agent_subagent::attach::probe_runtime(&socket),
+        yi_agent_subagent::attach::RuntimeProbe::Healthy
+    ) {
+        assert!(std::time::Instant::now() < deadline, "the daemon must stop");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    driver.finish_turn(&turn);
+    assert!(
+        driver.has_unconfirmed_turn(),
+        "a close without a reply must be recorded as unconfirmed"
+    );
+
+    // 前置条件：未确认期间，下一个回合必须仍被挡住 —— 这正是要清掉的那条阻断。
+    match driver.prepare_turn("turn-blocked") {
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(
+            yi_agent_subagent::delegation::DelegationFailure::Unavailable(reason),
+        ) => assert!(
+            reason.contains("was never confirmed closed"),
+            "the block must name the unconfirmed turn: {reason}"
+        ),
+        other => panic!("an unconfirmed close must block the next prepare, got {other:?}"),
+    }
+
+    // 3. daemon 回来（同伴起一个新的，与既有测试同一手法）。
+    let _fresh = yi_agent_subagent::attach::attach_project_runtime(
+        &cfg,
+        runtime.path().to_path_buf(),
+        &models,
+    )
+    .expect("a peer brings a fresh daemon up");
+
+    // 4. 确认必须清掉它，并且 afterward 的 prepare 不再被它挡住。
+    //    这一步重发的是 `EndSessionTurn`（对未知/已关闭回合幂等），绝不重放
+    //    `BeginSessionTurn`：后者会铸出新的权威，是真正的副作用。
+    driver
+        .confirm_previous_close()
+        .expect("a reachable daemon can confirm (or idempotently absorb) the close");
+    assert!(
+        !driver.has_unconfirmed_turn(),
+        "a confirmed close must be forgotten"
+    );
+    match driver.prepare_turn("turn-2") {
+        yi_agent_subagent::delegation::PreparedTurn::Ready { .. } => {}
+        // 这里的失败允许是别的门（例如换了 daemon 后旧执行没有停止证明），
+        // 但绝不能再是「上一回合的关闭未确认」——那才是本任务要清掉的永久阻断。
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => assert!(
+            !failure.reason().contains("was never confirmed closed"),
+            "a confirmed close must no longer block the next prepare, got {failure:?}"
+        ),
+    }
 }

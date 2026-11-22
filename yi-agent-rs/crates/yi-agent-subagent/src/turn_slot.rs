@@ -51,6 +51,11 @@ impl TurnSlot {
                 let mut guard = driver
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // 先给上一回合那次未确认的关闭一次机会：它原本是一条永不清除的
+                // 阻断，会让本进程内所有后续回合都派不出去。重发的是
+                // `EndSessionTurn`（对未知/已关闭回合幂等），不会重放
+                // `BeginSessionTurn`，所以这里没有新的副作用。
+                guard.confirm_previous_close()?;
                 match guard.prepare_turn(&owned) {
                     PreparedTurn::Ready { turn, execution } => Ok((turn, execution)),
                     PreparedTurn::NotReady(failure) => Err(failure),
@@ -92,10 +97,30 @@ impl TurnSlot {
     ///
     /// `NotReady` 故意不填：留给 `acquire` 在调用时重试一次，而不是把一次
     /// 瞬时失败当成这回合的最终结论。
+    ///
+    /// 已关闭的 slot 也不填（C1）：`install_turn_tools` 的顺序是「先 seed、再
+    /// 装工具」，而 `close_local()` 可能抢在这之前进来（用户中断、回合提前
+    /// 结束）。此时把 turn 装进 cell，就再没有人会关它——`close_local` 已经
+    /// 跑完，daemon 那边于是留着一个本宿主永不触碰的“活”回合。正确做法是
+    /// 不安装、只把传进来的 turn 就地关掉，cell 保持为空，`acquire()` 随后
+    /// 给出 `StaleTurn`。
     pub fn seed(&self, prepared: PreparedTurn) {
-        if let PreparedTurn::Ready { turn, execution } = prepared
-            && let Err(returned) = self.attempt.set(Ok((Arc::clone(&turn), execution)))
-        {
+        let PreparedTurn::Ready { turn, execution } = prepared else {
+            return;
+        };
+        if self.closed.load(Ordering::Acquire) {
+            // 已经是关闭态：这个 turn 不会交出去，所以就是它的最后一站。
+            // 判 `is_closed` 只为避免重复写同一个标志，语义不变。
+            if !turn.is_closed() {
+                turn.close_locally();
+            }
+            tracing::warn!(
+                turn_id = %self.turn_id,
+                "the turn slot is already closed; the seeded turn was closed instead"
+            );
+            return;
+        }
+        if let Err(returned) = self.attempt.set(Ok((Arc::clone(&turn), execution))) {
             // `set` 失败只有两种来路：重复 seed，或 seed 与已经建立的
             // `acquire` 撞车。两种情况下传进来的 turn 都不会再被使用，
             // 所以这里就是它的最后一站：不关就等于在 daemon 那边留一个
@@ -376,6 +401,45 @@ mod tests {
             calls.load(Ordering::SeqCst),
             0,
             "a closed slot must not even try to prepare"
+        );
+    }
+
+    /// C1: slot 先关、seed 后端上来，不能把这回合的 turn “装进”一个已关闭的 slot。
+    ///
+    /// `install_turn_tools` 的顺序是「先 `slot.seed(prepared)`，再装工具」。如果
+    /// `close_local()` 抢在这之前（用户中断、回合提前结束），而 `seed` 只看
+    /// `OnceLock` 空不空，它就会把 turn 装进去；此后 `close_local` 已经跑完，
+    /// 没人会再关这个 turn —— daemon 那边留一个本宿主永不触碰的“活”回合。
+    ///
+    /// 正确行为：已关闭的 slot 不安装任何尝试，只把传进来的 `Ready` turn 就地
+    /// 关掉（本地封），cell 保持为空，于是 `acquire()` 给出 `StaleTurn`。
+    #[test]
+    fn session_spawn_always_available_seed_after_close_is_not_installed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slot = TurnSlot::for_test(Arc::clone(&calls), "the daemon is down");
+        slot.close_local();
+        let seeded = Arc::new(fake_turn_client());
+        slot.seed(PreparedTurn::Ready {
+            turn: Arc::clone(&seeded),
+            execution: fake_execution(),
+        });
+        assert!(
+            seeded.is_closed(),
+            "a turn seeded into a closed slot must be closed, not left open"
+        );
+        assert!(
+            slot.execution().is_none(),
+            "a closed slot must not adopt the seeded attempt"
+        );
+        let failure = expect_failure(slot.acquire());
+        assert_eq!(
+            stale_turn_reason(&failure),
+            "turn turn-test was closed locally"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a closed slot must not prepare, seeded or not"
         );
     }
 

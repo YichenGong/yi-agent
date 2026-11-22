@@ -35,7 +35,7 @@ use yi_agent_lifecycle::foreground::{
     EvidenceSource, ExecutionIdentity, ForegroundFence, RootRef, SecretCapability, StopEvidence,
 };
 use yi_agent_lifecycle::session_delegation::{
-    SessionFailure, SessionIdentity, session_resume_digest,
+    SessionFailure, SessionIdentity, SessionTurn, session_resume_digest,
 };
 
 /// Why a turn could not be prepared for delegation.
@@ -209,7 +209,12 @@ pub struct ThreadDelegation {
     /// Set when a turn closed locally but the daemon never confirmed it. Until it
     /// is cleared, a new turn must not open: two open turns for one conversation
     /// would let the older one's tools keep writing.
-    unconfirmed_turn: Option<String>,
+    ///
+    /// Kept as the whole [`SessionTurn`], not just its id: `EndSessionTurn` takes
+    /// that structure, so re-sending the same close on confirmation needs the turn
+    /// exactly as it was opened. An id alone would demand a `turn_by_id` lookup
+    /// that does not exist.
+    unconfirmed_turn: Option<SessionTurn>,
     /// Set once a guardian refused this host. Kept so later turns do not keep
     /// asking, and so the refusal is reported instead of silently degrading.
     refused: Option<String>,
@@ -298,12 +303,15 @@ impl ThreadDelegation {
     /// No recorded authority means an embedded deployment: the host's own resume
     /// secret is the identity, which is what a TUI or a daemon worker has.
     pub fn prepare_turn(&mut self, turn_id: &str) -> PreparedTurn {
-        if let Some(unclosed) = self.unconfirmed_turn.as_deref() {
+        if let Some(unclosed) = self.unconfirmed_turn.as_ref() {
             // Never open a second turn while the previous one is unaccounted for:
             // its tools may still be mid-call, and the daemon would replace it
-            // underneath them.
+            // underneath them. This is a *retryable* gate, not a permanent one:
+            // `confirm_previous_close` clears it. A guardian refusal below is the
+            // opposite -- a decision, never retried.
             return PreparedTurn::NotReady(DelegationFailure::Unavailable(format!(
-                "turn {unclosed} was never confirmed closed"
+                "turn {} was never confirmed closed",
+                unclosed.turn_id
             )));
         }
         // A guardian that refused is a decision about this host, not a missing
@@ -493,7 +501,7 @@ impl ThreadDelegation {
         match host.finish_turn(turn) {
             Ok(()) => self.unconfirmed_turn = None,
             Err(error) => {
-                self.unconfirmed_turn = Some(turn.context().turn_id.clone());
+                self.unconfirmed_turn = Some(turn.context().clone());
                 tracing::warn!(
                     thread_id = %self.root.thread_id(),
                     turn_id = %turn.context().turn_id,
@@ -501,6 +509,46 @@ impl ThreadDelegation {
                     "the daemon did not confirm this turn's close"
                 );
             }
+        }
+    }
+
+    /// Whether the last turn's close was never confirmed by the daemon.
+    ///
+    /// Same question as [`SessionHost::has_unconfirmed_turn`] at the driver level;
+    /// both are kept, because a host can be rebuilt (a new daemon generation) while
+    /// the driver is what survives across turns.
+    pub fn has_unconfirmed_turn(&self) -> bool {
+        self.unconfirmed_turn.is_some()
+    }
+
+    /// 给上一回合那次未确认的关闭一次确认机会。
+    ///
+    /// `unconfirmed_turn` 原本没有清除路径：一旦置上，本进程内所有后续回合都会在
+    /// `prepare_turn` 开头被拒。而 daemon 的 `end_session_turn` 对已经关闭或不存在的
+    /// 回合都返回 `Ok`（`session_delegation.rs:463-478` 的 `let Some(open) = ... else
+    /// { return Ok(()) }`），所以这里重发同一请求是幂等且安全的。仍然不确认时保留
+    /// 该值，让调用方拿到结构化原因，而不是假装成功。
+    ///
+    /// 只重发 `EndSessionTurn`，绝不重发 `BeginSessionTurn`：后者会铸出一个新的回合
+    /// 权威，那才是真正的副作用。
+    pub fn confirm_previous_close(&mut self) -> Result<(), DelegationFailure> {
+        let Some(turn) = self.unconfirmed_turn.clone() else {
+            return Ok(());
+        };
+        let Some(host) = self.host.as_mut() else {
+            // 没有 host 就没有可发的关闭请求；但这次“未确认”并不因此变成永久阻断，
+            // 下一回合建立 host 后仍会再试一次。
+            return Err(DelegationFailure::Unavailable(
+                "no session host is prepared, so a close cannot be confirmed".to_string(),
+            ));
+        };
+        match host.end_turn(&turn) {
+            Ok(()) => {
+                self.unconfirmed_turn = None;
+                Ok(())
+            }
+            // 失败时保留：下一次确认还能再试，而不是把这次“仍然没确认”当成已清空。
+            Err(error) => Err(DelegationFailure::from_client(error)),
         }
     }
 

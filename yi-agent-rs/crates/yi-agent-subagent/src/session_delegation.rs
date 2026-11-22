@@ -202,8 +202,10 @@ pub struct SessionHost {
     /// The last turn this host opened and could not prove closed.
     ///
     /// A host that begins a new turn while this is set would be running two turns
-    /// for one conversation, so it refuses instead.
-    unclosed: Mutex<Option<String>>,
+    /// for one conversation, so it refuses instead. The whole [`SessionTurn`] is
+    /// kept, not just its id: confirming the close re-sends that exact structure,
+    /// and an id alone would need a lookup that does not exist.
+    unclosed: Mutex<Option<SessionTurn>>,
 }
 
 impl SessionHost {
@@ -350,7 +352,8 @@ impl SessionHost {
             .unclosed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .as_ref()
+            .map(|turn| turn.turn_id.clone())
         {
             // Refusing beats opening a second turn: the previous one's tools could
             // still be mid-call, and the daemon would replace it underneath them.
@@ -404,11 +407,34 @@ impl SessionHost {
     pub fn finish_turn(&mut self, turn: &SessionTurnClient) -> Result<(), SessionClientError> {
         turn.close_locally();
         let handle = turn.handle();
+        self.close_turn(&handle.socket_path, turn.context())
+    }
+
+    /// Closes a turn we only carry the durable record of.
+    ///
+    /// `end_session_turn` 对已关闭或不存在的回合都返回 `Ok`，所以这是在“本进程
+    /// 不确定上次是否关成功”时唯一安全的确认方式。它是幂等的：重发同一个请求
+    /// 不会铸出新的权威，因此可以放心用来清除“未确认的关闭”。
+    pub fn end_turn(&mut self, turn: &SessionTurn) -> Result<(), SessionClientError> {
+        // 打在容器 socket、以容器 `task_id` 为身份（`container_handle`），而不是
+        // `ThreadRoot` 的 handle：后者对 TUI/`run` 来说是应用根，另一个任务。
+        let handle = self.container_handle()?;
+        self.close_turn(&handle.socket_path, turn)
+    }
+
+    /// The one close path: record the outcome in `unclosed` and map the response.
+    ///
+    /// Both entry points differ only in which handle they send under, so keeping
+    /// one body here is what guarantees `finish_turn` and `end_turn` agree about
+    /// what counts as confirmed.
+    fn close_turn(
+        &mut self,
+        socket_path: &std::path::Path,
+        turn: &SessionTurn,
+    ) -> Result<(), SessionClientError> {
         match send_request(
-            &handle.socket_path,
-            IpcRequest::EndSessionTurn {
-                turn: turn.context().clone(),
-            },
+            socket_path,
+            IpcRequest::EndSessionTurn { turn: turn.clone() },
         ) {
             Ok(IpcResponse::SessionTurnClosed) => {
                 *self
@@ -423,16 +449,14 @@ impl SessionHost {
                 *self
                     .unclosed
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                    Some(turn.context().turn_id.clone());
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(turn.clone());
                 Err(failure_from_response(response))
             }
             Err(error) => {
                 *self
                     .unclosed
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                    Some(turn.context().turn_id.clone());
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(turn.clone());
                 Err(self.transport_failure(&error))
             }
         }
