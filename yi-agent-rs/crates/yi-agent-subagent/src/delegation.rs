@@ -434,10 +434,31 @@ impl ThreadDelegation {
                 execution,
             }),
             Err(error) => {
-                // The turn opened but cannot be accounted for: close it, so a
-                // registered-nothing turn does not linger as an open write window.
+                // 回合已经开了，却无法登记：就地关掉，别让一个“什么都没登记”的
+                // 回合留成写入窗口。
                 turn.close_locally();
-                let _ = host.finish_turn(&turn);
+                match host.finish_turn(&turn) {
+                    Ok(()) => {}
+                    Err(close_error) => {
+                        // 关闭也没确认（I4）：别把这颗失败丢掉。`SessionHost::unclosed`
+                        // 现在是一道永久闸门——`begin_turn` 见到它就拒——而 daemon 层的
+                        // `confirm_previous_close` 够不着它（driver 层的
+                        // `unconfirmed_turn` 这时还是 `None`）。丢掉这里，本进程往后
+                        // 每一个回合都会被这道闸门挡住，正是 Task 4 要清掉的那一类
+                        // “一条丢掉的回执毒死整个进程”。
+                        //
+                        // 记在 driver 层，`confirm_previous_close` 就能按同样的
+                        // `EndSessionTurn` 幂等语义重试一次。返回的仍是调用方要看的
+                        // 那个登记失败，关闭本身的不确定另走日志，不改变错误种类。
+                        self.unconfirmed_turn = Some(turn.context().clone());
+                        tracing::warn!(
+                            thread_id = %self.root.thread_id(),
+                            turn_id = %turn.context().turn_id,
+                            error = %close_error,
+                            "the daemon did not confirm the close of an unregistered turn"
+                        );
+                    }
+                }
                 Err(error)
             }
         }

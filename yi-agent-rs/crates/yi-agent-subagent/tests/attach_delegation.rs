@@ -1894,7 +1894,32 @@ fn session_spawn_always_available_unconfirmed_close_is_cleared_by_confirming() {
         other => panic!("an unconfirmed close must block the next prepare, got {other:?}"),
     }
 
-    // 3. daemon 回来（同伴起一个新的，与既有测试同一手法）。
+    // 3. daemon 仍没起来：确认必须失败，且**绝不**把那次未确认的关闭弄丢。
+    //    S12 的另一半：这不是“返回结构化失败就算数”，而是“失败之后阻断仍在”。
+    match driver.confirm_previous_close() {
+        Ok(()) => panic!("a daemon that is still down cannot confirm a close"),
+        Err(failure) => assert_eq!(
+            failure.code(),
+            "unavailable",
+            "a refused connect must read as unavailable, got {failure:?}"
+        ),
+    }
+    assert!(
+        driver.has_unconfirmed_turn(),
+        "a failed confirmation must keep the unconfirmed turn: dropping it here would \
+         silently forget a close the daemon never acknowledged"
+    );
+    match driver.prepare_turn("turn-still-blocked") {
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(
+            yi_agent_subagent::delegation::DelegationFailure::Unavailable(reason),
+        ) => assert!(
+            reason.contains("was never confirmed closed"),
+            "a failed confirmation must leave the block in place: {reason}"
+        ),
+        other => panic!("a failed confirmation must not unblock the next prepare, got {other:?}"),
+    }
+
+    // 4. daemon 回来（同伴起一个新的，与既有测试同一手法）。
     let _fresh = yi_agent_subagent::attach::attach_project_runtime(
         &cfg,
         runtime.path().to_path_buf(),
@@ -1902,7 +1927,7 @@ fn session_spawn_always_available_unconfirmed_close_is_cleared_by_confirming() {
     )
     .expect("a peer brings a fresh daemon up");
 
-    // 4. 确认必须清掉它，并且 afterward 的 prepare 不再被它挡住。
+    // 5. 确认必须清掉它，而且 afterward 的 prepare 不再被它挡住。
     //    这一步重发的是 `EndSessionTurn`（对未知/已关闭回合幂等），绝不重放
     //    `BeginSessionTurn`：后者会铸出新的权威，是真正的副作用。
     driver
@@ -1912,13 +1937,282 @@ fn session_spawn_always_available_unconfirmed_close_is_cleared_by_confirming() {
         !driver.has_unconfirmed_turn(),
         "a confirmed close must be forgotten"
     );
+    // 只认 `Ready`：`record_stopped` 已经把 `StopUnproven` 那扇门关掉了，所以这
+    // 里任何 `NotReady` 都说明“确认之后回合能建起来”没有成立。先前那版允许
+    // `NotReady` 只要理由里不含某句文案——那等于只要文案漂移就能静默通过，
+    // 恰好漏掉本任务要钉住的结果。
     match driver.prepare_turn("turn-2") {
         yi_agent_subagent::delegation::PreparedTurn::Ready { .. } => {}
-        // 这里的失败允许是别的门（例如换了 daemon 后旧执行没有停止证明），
-        // 但绝不能再是「上一回合的关闭未确认」——那才是本任务要清掉的永久阻断。
-        yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => assert!(
-            !failure.reason().contains("was never confirmed closed"),
-            "a confirmed close must no longer block the next prepare, got {failure:?}"
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => {
+            panic!("after the close is confirmed the next turn must prepare, got {failure:?}")
+        }
+    }
+}
+
+/// I2/S12: the *slot establishment path* confirms the previous close.
+///
+/// 上一条测试直接调 `driver.confirm_previous_close()`，于是把
+/// `turn_slot.rs` 里那句 `guard.confirm_previous_close()?;` 删掉它也照样绿——
+/// 而 S12 说的是“下一次 **slot 建立**先发一次 `EndSessionTurn`”。这条测试只走
+/// `TurnSlot::new` + `acquire()`，与生产完全同一条路：驱动被 `Mutex` 包着，
+/// 建立闭包跑的是真实代码，谁都替不了它。
+#[test]
+fn session_spawn_always_available_slot_establishment_confirms_the_previous_close() {
+    use std::sync::Mutex;
+
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+    let models = isolated_models_path(repo.path());
+
+    let attached = Arc::new(
+        yi_agent_subagent::attach::attach_project_runtime(
+            &cfg,
+            runtime.path().to_path_buf(),
+            &models,
+        )
+        .expect("a clean git repo must attach"),
+    );
+    let socket = attached.socket_path.clone();
+    let binding = yi_agent_subagent::binding::RuntimeBinding::managed(
+        &cfg,
+        runtime.path().to_path_buf(),
+        models.clone(),
+        Arc::clone(&attached),
+    );
+    let root = ThreadRoot::from_handle(Arc::clone(&binding), attached.attached_root.clone());
+    let mut driver = yi_agent_subagent::delegation::ThreadDelegation::for_thread(
+        Arc::clone(&root),
+        &repo.path().join(".session-identities"),
+    );
+
+    // 1. 正常开一个回合，并在 daemon 还活着时记下停止证明。
+    let (turn, execution) = match driver.prepare_turn("turn-1") {
+        yi_agent_subagent::delegation::PreparedTurn::Ready { turn, execution } => (turn, execution),
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => {
+            panic!("the first turn must prepare: {failure:?}")
+        }
+    };
+    driver
+        .record_stopped(&execution, true, true)
+        .expect("a joined turn with stopped tool groups is a stop proof");
+
+    // 2. 停 daemon，再关这个回合：回执丢了，于是记成未确认。
+    let _ = yi_agent_store::ipc::send_request(&socket, yi_agent_store::ipc::IpcRequest::Stop);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while matches!(
+        yi_agent_subagent::attach::probe_runtime(&socket),
+        yi_agent_subagent::attach::RuntimeProbe::Healthy
+    ) {
+        assert!(std::time::Instant::now() < deadline, "the daemon must stop");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    driver.finish_turn(&turn);
+    assert!(
+        driver.has_unconfirmed_turn(),
+        "a close without a reply must be recorded as unconfirmed"
+    );
+
+    // 3. daemon 回来。
+    let _fresh = yi_agent_subagent::attach::attach_project_runtime(
+        &cfg,
+        runtime.path().to_path_buf(),
+        &models,
+    )
+    .expect("a peer brings a fresh daemon up");
+
+    // 4. 只做“建立 slot”这一件事：没有 `confirm_previous_close()` 的显式调用。
+    let slot = yi_agent_subagent::turn_slot::TurnSlot::new(
+        Arc::new(Mutex::new(driver)),
+        "turn-2".to_string(),
+    );
+    slot.acquire().expect(
+        "slot establishment must confirm the previous close and then open this turn, \
+         which is what S12 promises the production path does",
+    );
+    // 5. 建立确实发生了，而且是本回合的 turn：清掉的“未确认”没有换成一次空手
+    //    归来，也没有把上一回合的 turn 交出去。
+    assert!(
+        slot.execution().is_some(),
+        "a successful acquire must expose the established execution"
+    );
+    let established = slot
+        .acquire()
+        .expect("the same slot keeps serving its turn");
+    assert_eq!(established.context().turn_id, "turn-2");
+}
+
+/// I4: a close that fails on the `register_execution` path must still be recorded,
+/// so the retryable gate wins over the permanent host gate.
+///
+/// 路径是 `prepare_turn` 的登记失败臂：回合已经开了，`register_execution` 却没成，
+/// 于是就地关掉。若那次关闭也没回执，`SessionHost::unclosed` 会置上——而它现在
+/// 是一道**永久**闸门（`begin_turn` 见到就拒），daemon 层的
+/// `confirm_previous_close` 又够不着它（driver 层 `unconfirmed_turn` 还是 `None`）。
+/// 等于“丢一条回执，本进程往后全废”，正是 Task 4 要清掉的那一类。
+///
+/// 构造方式：一个只在本测试里存在的假 daemon。它按协议答到
+/// `OpenSessionHostControl` 为止，随后**不答**登记帧。于是 `register_execution`
+/// 拿到的是传输失败（`begin_turn` 之前都成功），关闭请求也落在一个不再应答的
+/// 同伴上。全程没有真实 daemon，也不靠超时等待。
+#[test]
+fn session_spawn_always_available_unregistered_turn_close_failure_is_recorded() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let socket = yi_agent_store::ipc::socket_path_for(dir.path()).expect("a socket path");
+    std::fs::create_dir_all(socket.parent().unwrap()).expect("the socket directory");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the fake daemon binds");
+
+    let session_id = "session-i4".to_string();
+    let root_id = "root-i4".to_string();
+    let binding = yi_agent_subagent::binding::RuntimeBinding::fixed(
+        yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: socket.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            session_id: session_id.clone(),
+            task_id: root_id.clone(),
+            capability: "root-secret".to_string(),
+        },
+    );
+    let root = ThreadRoot::from_handle(
+        binding,
+        yi_agent_subagent::AttachedRoot {
+            session_id: session_id.clone(),
+            task_id: root_id.clone(),
+            capability: "root-secret".to_string(),
+            workspace: yi_agent_core::subagent::worker::WorkerWorkspace {
+                lease_id: yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+                repository_root: dir.path().to_path_buf(),
+                path: dir.path().to_path_buf(),
+                branch: "main".to_string(),
+                parent_branch: "main".to_string(),
+                base_commit: "0000000000000000000000000000000000000000".to_string(),
+            },
+        },
+    );
+    // 假 daemon 接受但从未应答的帧数：用来证明登记帧真的到达了同伴那边。
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // 这条线程随测试结束自然收摊：临时目录删掉后，`accept` 报错即返回。
+    let _server = {
+        let accepted = Arc::clone(&accepted);
+        let workspace = dir.path().to_path_buf();
+        let session_id = session_id.clone();
+        let root_id = root_id.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let Ok(cloned) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                let Ok(envelope) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let request_id = envelope["request_id"].clone();
+                let kind = envelope["command"]["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let mut reply = |result: serde_json::Value| {
+                    let frame = serde_json::json!({
+                        "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                        "request_id": request_id,
+                        "result": result,
+                    });
+                    let _ = stream.write_all(frame.to_string().as_bytes());
+                    let _ = stream.write_all(b"\n");
+                    let _ = stream.flush();
+                };
+                let fence = serde_json::json!({
+                    "root": { "session_id": session_id, "root_id": root_id },
+                    "generation": "1",
+                    "binding_epoch": 1,
+                    "driver_epoch": 1,
+                });
+                match kind.as_str() {
+                    // 探针与 attach：让“运行时还活着、容器就在那里”成立。
+                    "Status" => reply(serde_json::json!({
+                        "type": "Status", "high_water_event_id": 0
+                    })),
+                    "AttachSessionContainer" => reply(serde_json::json!({
+                        "type": "SessionContainerAttached",
+                        "root": { "session_id": session_id, "root_id": root_id },
+                        "workspace": {
+                            "lease_id": yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+                            "repository_root": workspace,
+                            "path": workspace,
+                            "branch": "main",
+                            "parent_branch": "main",
+                            "base_commit": "0000000000000000000000000000000000000000",
+                        },
+                    })),
+                    // 绑定与回合都必须“真的开了”，否则走的就不是登记失败臂。
+                    "PrepareSessionDelegation" => reply(serde_json::json!({
+                        "type": "SessionPrepared",
+                        "binding": { "fence": fence, "capability": "binding-secret" },
+                    })),
+                    "BeginSessionTurn" => reply(serde_json::json!({
+                        "type": "SessionTurnOpened",
+                        "turn": {
+                            "fence": fence,
+                            "turn_id": envelope["command"]["turn_id"],
+                            "capability": "turn-secret",
+                        },
+                    })),
+                    "OpenSessionHostControl" => reply(serde_json::json!({
+                        "type": "SessionHostControlReady"
+                    })),
+                    // 控制帧与登记帧走同一个连接、同一种按行读的读法：这里读掉的
+                    // 就是登记帧。**不答**它，登记于是以传输失败告终。
+                    _ => {
+                        accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        })
+    };
+
+    let mut driver = yi_agent_subagent::delegation::ThreadDelegation::for_thread(
+        Arc::clone(&root),
+        &dir.path().join(".session-identities"),
+    );
+
+    match driver.prepare_turn("turn-1") {
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => assert_eq!(
+            failure.code(),
+            "unavailable",
+            "an unanswered registration is a transport failure, got {failure:?}"
         ),
+        yi_agent_subagent::delegation::PreparedTurn::Ready { .. } => {
+            panic!("a registration the daemon never answered must not read as ready")
+        }
+    }
+    assert!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the control frame must actually have reached the fake daemon"
+    );
+    assert!(
+        driver.has_unconfirmed_turn(),
+        "a close the daemon never confirmed on the registration-failure path must be \
+         recorded at the driver level, or host-level `unclosed` blocks this process \
+         for good"
+    );
+    // 可重试的闸门必须排在**永久**闸门之前：下一次准备报的必须是那句靠确认就能
+    // 清掉的话，而不是 `begin_turn` 的“never proven closed”。
+    match driver.prepare_turn("turn-2") {
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(
+            yi_agent_subagent::delegation::DelegationFailure::Unavailable(reason),
+        ) => assert!(
+            reason.contains("was never confirmed closed"),
+            "the retryable gate must answer first, got {reason}"
+        ),
+        other => panic!("the next prepare must be blocked, and retryably, got {other:?}"),
     }
 }

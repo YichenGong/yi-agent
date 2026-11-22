@@ -26,6 +26,14 @@ pub struct TurnSlot {
     attempt: OnceLock<Attempt>,
     prepare: Prepare,
     closed: AtomicBool,
+    /// 测试缝隙：`seed` 在「已经读过 `closed`、还没安装」这个窗口里停一下。
+    ///
+    /// 只有本模块的 I1 竞态测试会填它。这个窗口只有一次 `set` 那么宽，靠线程
+    /// 调度去撞是撞不出来的；而它正是 `closed` 与安装顺序唯一可能倒置的地方，
+    /// 所以用一个显式的门把顺序钉死，而不是用 sleep 去赌。生产构建里这个字段
+    /// 根本不存在。
+    #[cfg(test)]
+    seed_window: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// 编译期断言：slot 会被 `Arc` 共享给多个工具的线程，必须可跨线程。
@@ -62,6 +70,8 @@ impl TurnSlot {
                 }
             }),
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            seed_window: None,
         }
     }
 
@@ -90,7 +100,26 @@ impl TurnSlot {
                 prepare()
             }),
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            seed_window: None,
         })
+    }
+
+    /// 给 `seed` 装一道测试门：安装前在「读过 `closed`」与 `set` 之间回调一次。
+    ///
+    /// 与 `for_test_with` 同一理由留在本模块：集成测试看不到它，也不该为了
+    /// 测试把它放成生产 API。
+    #[cfg(test)]
+    pub(crate) fn for_test_with_seed_window(
+        self: Arc<Self>,
+        window: Arc<dyn Fn() + Send + Sync>,
+    ) -> Arc<Self> {
+        // 这个缝隙只在测试的单线程建立阶段填一次：`seed` 之后读到的一直是它，
+        // 所以不必在构造里塞一个自引用的闭包。
+        let mut slot = Arc::try_unwrap(self)
+            .unwrap_or_else(|_| panic!("the seed window must be installed before sharing"));
+        slot.seed_window = Some(window);
+        Arc::new(slot)
     }
 
     /// 把宿主在回合开始时那次“尽力而为”的准备结果填进来。
@@ -104,6 +133,10 @@ impl TurnSlot {
     /// 跑完，daemon 那边于是留着一个本宿主永不触碰的“活”回合。正确做法是
     /// 不安装、只把传进来的 turn 就地关掉，cell 保持为空，`acquire()` 随后
     /// 给出 `StaleTurn`。
+    ///
+    /// 反过来也要成立（I1）：上面那次 `closed` 读与下面的安装之间还有一道缝，
+    /// `close_local()` 可能正落在这道缝里——它看到的 cell 还是空的，所以什么都没
+    /// 关。安装成功后必须再判一次 `closed` 并补关，否则同样留一个没人关的活回合。
     pub fn seed(&self, prepared: PreparedTurn) {
         let PreparedTurn::Ready { turn, execution } = prepared else {
             return;
@@ -115,34 +148,66 @@ impl TurnSlot {
                 turn.close_locally();
             }
             tracing::warn!(
-                turn_id = %self.turn_id,
+                turn_id = %turn.context().turn_id,
+                slot_turn_id = %self.turn_id,
                 "the turn slot is already closed; the seeded turn was closed instead"
             );
             return;
         }
-        if let Err(returned) = self.attempt.set(Ok((Arc::clone(&turn), execution))) {
-            // `set` 失败只有两种来路：重复 seed，或 seed 与已经建立的
-            // `acquire` 撞车。两种情况下传进来的 turn 都不会再被使用，
-            // 所以这里就是它的最后一站：不关就等于在 daemon 那边留一个
-            // 本宿主永远不会再碰的“活” turn。
-            //
-            // 只关「不是 cell 里那份」的 turn：重复 seed 可能传同一个 `Arc`，
-            // 那时关它就等于把正在用的 turn 关掉，是误伤。
-            let stored = match self.attempt.get() {
-                Some(Ok((stored, _))) => Some(Arc::clone(stored)),
-                _ => None,
-            };
-            let stranded = !stored.is_some_and(|stored| Arc::ptr_eq(&stored, &turn));
-            if stranded {
-                turn.close_locally();
+        // 测试门：正好站在「读过 `closed`」与 `set` 之间，让 I1 的竞态可复现。
+        #[cfg(test)]
+        if let Some(window) = self.seed_window.as_ref() {
+            window();
+        }
+        match self.attempt.set(Ok((Arc::clone(&turn), execution))) {
+            Ok(()) => {
+                // 安装成功也不算完：`closed` 是在这道门之前读的，`close_local()` 可能
+                // 正好落在「读到 false」与「装进 cell」之间。那一刻它的
+                // `attempt.get()` 只能看到空 cell，于是什么都没关；而 seed 之后
+                // 本回合可能一次 `acquire()` 都不会有（工具没被调用过），这个 turn
+                // 就永远没人关，daemon 那边留着一个本宿主不再触碰的“活”回合。
+                //
+                // 与 `acquire` 同一套补救：装完再判一次 `closed`，补关一次。判
+                // `is_closed` 保证最多关一次；只在 `set` 成功时补关，也保证绝不会
+                // 关到「不是 cell 里那份」的 turn（set 失败时 cell 里那一份可能正在用）。
+                //
+                // 顺序本身就是不变量：先读 `closed`（Acquire）、后关且 `close_local`
+                // 以 Release 写，所以要么这里看见关闭，要么它看见非空 cell 自己关掉，
+                // 两边不可能都漏。
+                if self.closed.load(Ordering::Acquire) && !turn.is_closed() {
+                    turn.close_locally();
+                    tracing::warn!(
+                        turn_id = %turn.context().turn_id,
+                        slot_turn_id = %self.turn_id,
+                        "the turn slot closed while seeding; the installed turn was closed too"
+                    );
+                }
             }
-            tracing::warn!(
-                turn_id = %self.turn_id,
-                stranded,
-                "the turn slot was already filled; the seeded turn is not in use"
-            );
-            // `returned` 持有刚尝试写入的那份 Arc，显式丢弃以释放引用。
-            drop(returned);
+            Err(returned) => {
+                // `set` 失败只有两种来路：重复 seed，或 seed 与已经建立的
+                // `acquire` 撞车。两种情况下传进来的 turn 都不会再被使用，
+                // 所以这里就是它的最后一站：不关就等于在 daemon 那边留一个
+                // 本宿主永远不会再碰的“活” turn。
+                //
+                // 只关「不是 cell 里那份」的 turn：重复 seed 可能传同一个 `Arc`，
+                // 那时关它就等于把正在用的 turn 关掉，是误伤。
+                let stored = match self.attempt.get() {
+                    Some(Ok((stored, _))) => Some(Arc::clone(stored)),
+                    _ => None,
+                };
+                let stranded = !stored.is_some_and(|stored| Arc::ptr_eq(&stored, &turn));
+                if stranded {
+                    turn.close_locally();
+                }
+                tracing::warn!(
+                    turn_id = %turn.context().turn_id,
+                    slot_turn_id = %self.turn_id,
+                    stranded,
+                    "the turn slot was already filled; the seeded turn is not in use"
+                );
+                // `returned` 持有刚尝试写入的那份 Arc，显式丢弃以释放引用。
+                drop(returned);
+            }
         }
     }
 
@@ -440,6 +505,87 @@ mod tests {
             calls.load(Ordering::SeqCst),
             0,
             "a closed slot must not prepare, seeded or not"
+        );
+    }
+
+    /// I1：`seed` 自己的「读 `closed` → 安装」窗口里撞进 `close_local`，也必须补关。
+    ///
+    /// 这是 C1 的另一半，也是最容易漏的一半：`close_local()` 进得来、却发现
+    /// cell 还空着，于是什么都没关；随后 `seed` 把 turn 装进 cell，而本回合未必
+    /// 再调任何工具，`acquire()` 也就不会来补这一刀。daemon 那边于是留着一个
+    /// 谁都不会关的“活”回合。
+    ///
+    /// 用 `for_test_with_seed_window` 把顺序钉死，而不是用 sleep 赌调度：回调
+    /// 正好发生在「读过 `closed`」与 `attempt.set` 之间，在那里关 slot 即可。
+    /// 生产构建里没有这个缝隙字段，所以这条测试是唯一能命中该窗口的入口。
+    #[test]
+    fn session_spawn_always_available_seed_racing_close_still_closes_the_turn() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Barrier::new(2));
+        // 回调跑在 seed 的线程上：报告「已进窗口」，等测试关完 slot 再放行。
+        // 只有 `Sender`/`Barrier` 这类 `Sync` 的东西才能进来。
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let window = {
+            let gate = Arc::clone(&gate);
+            Arc::new(move || {
+                let sender = entered
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .expect("the seed window ran twice");
+                sender.send(()).expect("the test is still waiting");
+                gate.wait();
+            })
+        };
+        // 必须在 clone 之前装：装缝隙要求 `Arc` 还是唯一的。
+        let slot = TurnSlot::for_test_with_seed_window(
+            TurnSlot::for_test_with(Arc::clone(&calls), || {
+                unreachable!("this test must never establish a turn, only seed one")
+            }),
+            window,
+        );
+        let seeded = Arc::new(fake_turn_client());
+        std::thread::scope(|scope| {
+            let handle = {
+                let slot = Arc::clone(&slot);
+                let seeded = Arc::clone(&seeded);
+                scope.spawn(move || {
+                    slot.seed(PreparedTurn::Ready {
+                        turn: seeded,
+                        execution: fake_execution(),
+                    });
+                })
+            };
+            entered_rx
+                .recv()
+                .expect("seed must stop inside its closed/install window");
+            // 此刻 seed 已经读到“未关闭”，但 cell 还是空的：close_local 只能
+            // 看到空 cell，于是它自己关不到任何东西。
+            slot.close_local();
+            gate.wait();
+            handle.join().expect("seed thread panicked")
+        });
+        // prepare 一次都不许跑：本测试的 turn 只能是 seed 交进来的那一个。
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "seed must not prepare anything"
+        );
+        assert!(
+            slot.execution().is_some(),
+            "the racing seed did install its attempt (the window is real)"
+        );
+        assert!(
+            seeded.is_closed(),
+            "a turn installed while the slot closed must be closed by seed's re-check, \
+             or the daemon is left with an open turn nobody owns"
+        );
+        // 之后照常拒绝，且不会重跑建立。
+        let failure = expect_failure(slot.acquire());
+        assert_eq!(
+            stale_turn_reason(&failure),
+            "turn turn-test was closed locally"
         );
     }
 

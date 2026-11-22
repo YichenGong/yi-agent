@@ -399,11 +399,11 @@ impl SessionHost {
         Ok(SessionTurnClient::new(handle, turn))
     }
 
-    /// Closes a turn. The local side closes first, always.
+    /// 关掉一个回合。本地一侧永远先关。
     ///
-    /// A transport failure here leaves the turn *unknown*, not open: the host
-    /// refuses to begin another turn until it is proven closed, because that is
-    /// the only safe reading of "we could not tell".
+    /// 这里的传输失败意味着这个回合的状态 *未知*，而不是开着：在它能被证明关掉
+    /// 之前，这个宿主不会开下一个回合——对“我们判断不出来”而言，这是唯一安全的
+    /// 读法。
     pub fn finish_turn(&mut self, turn: &SessionTurnClient) -> Result<(), SessionClientError> {
         turn.close_locally();
         let handle = turn.handle();
