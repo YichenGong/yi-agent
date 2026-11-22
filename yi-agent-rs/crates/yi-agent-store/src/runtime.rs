@@ -1803,6 +1803,29 @@ impl RuntimeCoordinator {
         objective: String,
     ) -> Result<(), RuntimeCoordinatorError> {
         self.authorize_application_root(session, root_task, capability)?;
+        // 会话容器的墓碑与历史状态是两件事：关闭是永久拒绝，历史只是证据。
+        // 子 agent（Execution）不查容器记录，保持原有行为。
+        let (role, closed) = {
+            let repository = self
+                .repository
+                .lock()
+                .expect("runtime repository mutex poisoned");
+            let role = repository.task_role(root_task)?;
+            let closed = if role == TaskRole::SessionContainer {
+                repository
+                    .session_container(root_task)?
+                    .is_some_and(|record| record.closed)
+            } else {
+                false
+            };
+            (role, closed)
+        };
+        if role == TaskRole::SessionContainer && closed {
+            return Err(RuntimeCoordinatorError::SessionDelegation {
+                code: yi_agent_lifecycle::session_delegation::SessionFailureCode::SessionClosed,
+                reason: format!("session {} is closed", root_task),
+            });
+        }
         let attempt = {
             let supervisor = self.supervisor(session)?;
             let supervisor = supervisor.lock().await;
@@ -1848,6 +1871,15 @@ impl RuntimeCoordinator {
                         RuntimeEvent::TaskStarted,
                     )?;
                 sync_foreground_root_running(&mut supervisor, root_task)?;
+                Ok(())
+            }
+            // 容器：任何历史状态都只意味着「本回合的委派上下文可用」，不是
+            // 「这个容器还在跑 worker」。只设 objective，不写库、不转状态。
+            other if role == TaskRole::SessionContainer => {
+                supervisor
+                    .set_objective(root_task, objective)
+                    .map_err(RuntimeCoordinatorError::Supervisor)?;
+                let _ = other;
                 Ok(())
             }
             _ => Err(RuntimeCoordinatorError::Supervisor(format!(
