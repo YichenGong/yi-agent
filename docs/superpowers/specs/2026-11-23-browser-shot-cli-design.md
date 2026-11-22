@@ -95,11 +95,14 @@ npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
 
 ## 输出与清理
 
-默认路径 `.artifacts/shots/<page|url>-<WxH>-<HHMMSS>.png`（`--page` 用页名，
-`--url` 用 host+path 的 slug）。跑完在 stdout 打印**绝对路径**，便于直接
-`view_image`。
+默认路径 `.artifacts/shots/<page|url>-<WxH>.png`（`--page` 用页名，
+`--url` 用 host+path 的 slug）。**文件名没有时间戳**：同一页 + 同一视口重复跑会
+覆盖同名文件，想保留多份用 `--out` 指定路径。跑完在 stdout 打印**绝对路径**，
+便于直接 `view_image`。
 
-`finally` 中：关闭 CDP socket、`kill` 全部子进程、`rm -rf` 临时 profile。这套流程
+`finally` 中：关闭 CDP socket、按进程组 `kill` 全部子进程、`rm -rf` 临时 profile。
+SIGINT / SIGTERM 会单独走一遍「杀进程树 + 删 profile」再以 130 退出——`process.exit`
+不会执行 `finally`，不这样做会遗留 Chrome 与临时 profile。这套流程
 现有脚本已验证，照抄。
 
 ## 失败行为
@@ -170,6 +173,9 @@ npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
    而非视口宽度（见上文实测，650 > 400）。
 4. `--page no-such-page` → 非零退出，且不产生新文件。
 5. `--selector '#definitely-not-here'` → 非零退出。
+6. `--out` 指向不存在的多级目录 → 成功建目录并落盘（父目录在启动 Chrome 前创建）。
+7. `--viewport 0x0` → 非零退出（Chrome 会把零维度钳制成默认窗口，落一张错图却
+   报成功，所以必须在参数层拒绝）。
 
 该脚本**不进 `just ci`**：`desktop` 侧不在 Rust 门禁覆盖范围内，且它依赖本机
 Chrome。按需手动跑。

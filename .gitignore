@@ -37,12 +37,14 @@
 #
 # The one subtree that IS committed is the project skill at the root:
 #   line 1  `.yi-agent/`        ignores the directory at every depth
-#   line 2  `.yi-agent/*`       re-ignores its contents (needed because a
-#                               directory-level ignore makes the `.gitignore`
-#                               `!` rules below unreachable)
-#   line 3  `!/.yi-agent/`      root-anchored: wins over a local
-#                               `.git/info/exclude` entry `/.yi-agent/`, which
-#                               would otherwise re-exclude the whole directory
+#   line 2  `.yi-agent/*`       re-ignores what is inside the root directory.
+#                               Without it, line 3 reopening the directory would
+#                               also expose runtime.sqlite and threads/.
+#   line 3  `!/.yi-agent/`      root-anchored: makes line 4 reachable (a
+#                               directory-level ignore is never descended into),
+#                               and wins over a local `.git/info/exclude` entry
+#                               `/.yi-agent/`, which would otherwise re-exclude
+#                               the whole directory
 #   line 4  `!/.yi-agent/skills/` re-includes just the skill subtree
 # Order matters. Verify with `git check-ignore --no-index -v <path>`: the skill
 # must print nothing, `runtime.sqlite` and any nested `.yi-agent/` must match.

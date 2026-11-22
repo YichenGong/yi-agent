@@ -56,6 +56,11 @@ headless Chrome 的布局引擎不是 WKWebView。截图能看布局和状态，
 渲染的验收证据。完整 app 外壳（`App.tsx`）不接受注入 transport，所以纯浏览器里
 渲染不出来；要看外壳就把 `--url` 指向正在跑的 dev server。
 
+`--url` 目标**没有内容就绪门**：CLI 只等 `document.readyState === "complete"`，
+不等你的页面把内容渲染出来。SPA 在 React 挂载前被截，整张图是单一背景色，空白
+守卫会以 `blank image` 报错（这是好事）；但**部分渲染**的中间态可能悄悄通过。
+对 dev server 截图时用 `--wait-for '<内容选择器>'` 明确等你要的那个元素。
+
 ## 自检
 
 ```sh

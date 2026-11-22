@@ -62,7 +62,9 @@ npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
 ## 完整 app 外壳截不到
 
 `App` 组件不接受 props，transport 在内部装配，纯浏览器里渲染完整外壳需要伪造
-sidecar 的 JSON-RPC 流。要看外壳就把 `--url` 指向正在跑的 dev server，由调用方
+sidecar 的 JSON-RPC 流。要看外壳就把 `--url` 指向正在跑的 dev server（它没有
+内容就绪门，只等 `readyState === "complete"`，所以对 dev server 截图时用
+`--wait-for '<选择器>'` 等目标元素，否则可能截到部分渲染的中间态），由调用方
 保证那个页面可用。UI 调试绝大多数时候要看的组件本体，fixture 页已经覆盖。
 
 ## 自检

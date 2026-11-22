@@ -18,7 +18,7 @@
 - **输出目录**：`.artifacts/shots/`，已被 `.gitignore:68` 的 `/.artifacts/` 覆盖，产物不入库。
 - **Chrome 路径**：`process.env.CHROME_BIN` 优先，macOS 默认 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`，Linux 默认 `/usr/bin/google-chrome`。
 - **所有失败路径非零退出，且不留下半张图。**
-- **项目级 skill 随仓库分发**：skill 落在 `.yi-agent/skills/ui-screenshot/SKILL.md`，必须被 git 跟踪。`.gitignore` 当前写的是 `.yi-agent/`（排除整个目录），这种写法会让目录内的 `!` 否定规则**失效**——已实测确认。必须改成 `.yi-agent/*` 加 `!.yi-agent/skills/`。
+- **项目级 skill 随仓库分发**：skill 落在 `.yi-agent/skills/ui-screenshot/SKILL.md`，必须被 git 跟踪。`.gitignore` 需要四条规则、顺序有意义：`.yi-agent/`（任意深度忽略目录）、`.yi-agent/*`（重忽略目录内容，否则根下运行时状态会漏）、`!/.yi-agent/`（根锚定，让下一条的否定可达，并压过本机 `.git/info/exclude` 里的 `/.yi-agent/`）、`!/.yi-agent/skills/`（只放行 skill）。**不能用 `.yi-agent/*` 顶替裸 `.yi-agent/`**：含内层斜杠会被锚定到仓库根，`desktop/.yi-agent/`、`yi-agent-rs/.yi-agent/` 等嵌套运行时状态会静默失去忽略。
 - **SKILL.md 的 frontmatter 必须有 `name` 与 `description` 两个字段**，`name` 只能是小写字母、数字、连字符，不超 64 字符（`yi-agent-skills/src/model.rs:109`）。
 
 ---
@@ -32,7 +32,7 @@
 | `desktop/package.json` | 新增 `shot` 与 `shot:check` 两条 script。 |
 | `desktop/scripts/browser/SHOT.md` | 人读的完整参数文档，也是 skill 引用的权威来源。 |
 | `.yi-agent/skills/ui-screenshot/SKILL.md` | 项目级 skill：会话启动时把名字与一句话描述注入 catalog，提醒改桌面 UI 时用它。 |
-| `.gitignore` | 把 `.yi-agent/` 改成 `.yi-agent/*` + `!.yi-agent/skills/`，让 skill 随仓库分发。 |
+| `.gitignore` | 写成 `.yi-agent/` + `.yi-agent/*` + `!/.yi-agent/` + `!/.yi-agent/skills/` 四条（顺序有意义），既让 skill 随仓库分发，又保持根与任意嵌套 `.yi-agent/` 的运行时状态被忽略。 |
 | `CLAUDE.md` | 加一小节指路，说明改桌面 UI 前先看该 skill。 |
 
 > 注：worktree 里 `desktop/node_modules` 不存在。执行前需软链主仓库的依赖：
@@ -756,12 +756,22 @@ git commit -m "docs(desktop): document the shot CLI and its two traps"
 ```
 # yi-agent runtime state under each project workdir
 # (unix socket, instance lock, runtime.sqlite and its -wal/-shm sidecars).
-# Trailing `/*` rather than a bare `.yi-agent/`: excluding the directory itself
-# makes every `!` negation inside it a no-op, so the project skill would never
-# be committable. Matching the contents keeps the ignore, and the negation below
-# re-includes exactly one subtree.
+# Four rules, and the order matters:
+#   line 1  `.yi-agent/`         ignores the directory at any depth
+#   line 2  `.yi-agent/*`        re-ignores its contents. A bare directory ignore
+#                                alone would leave the root runtime state
+#                                unignored once line 3 re-opens the directory.
+#   line 3  `!/.yi-agent/`       root-anchored: makes the negation below reachable
+#                                and wins over a local `.git/info/exclude`
+#                                `/.yi-agent/` entry
+#   line 4  `!/.yi-agent/skills/` re-includes just the project skill
+# A bare `.yi-agent/` cannot be replaced by `.yi-agent/*`: a pattern with an inner
+# slash is anchored to the repo root, so nested `desktop/.yi-agent/` and
+# `yi-agent-rs/.yi-agent/` would silently stop being ignored.
+.yi-agent/
 .yi-agent/*
-!.yi-agent/skills/
+!/.yi-agent/
+!/.yi-agent/skills/
 ```
 
 - [ ] **Step 2: 验证忽略规则按预期工作**
@@ -774,8 +784,10 @@ git check-ignore -v .yi-agent/threads/should-be-ignored.json || echo "NOT IGNORE
 git check-ignore -v .yi-agent/skills/ui-screenshot/SKILL.md || echo "TRACKABLE (good)"
 ```
 
-Expected：第一条打印 `.gitignore:...:.yi-agent/*` 的匹配（说明运行时状态仍被忽略）；
+Expected：第一条打印 `.gitignore:...:.yi-agent/*` 或 `:.yi-agent/` 的匹配（说明运行时状态仍被忽略）；
 第二条打印 `TRACKABLE (good)`（说明 skill 不在忽略列表里）。
+另外用 `--no-index` 复核嵌套路径仍被忽略：
+`git check-ignore --no-index -v desktop/.yi-agent/runtime.sqlite` 必须命中。
 
 - [ ] **Step 3: 写 SKILL.md**
 
@@ -909,9 +921,10 @@ The screenshot CLI is only useful if sessions know it exists. A project
 skill keeps that knowledge travelling with the checkout: only its name and
 one-line description enter the catalog, the body loads on demand.
 
-.gitignore moves from .yi-agent/ to .yi-agent/* plus a negation. Excluding
-the directory itself makes every ! rule inside it a no-op, so the skill
-could never be committed - verified before making the change.
+.gitignore gains an ordered four-rule block (.yi-agent/, .yi-agent/*,
+!/.yi-agent/, !/.yi-agent/skills/) so the project skill is committable while
+root and nested .yi-agent/ runtime state stay ignored - verified with
+git check-ignore --no-index, including a fresh clone with no info/exclude.
 "
 ```
 
@@ -930,8 +943,8 @@ could never be committed - verified before making the change.
 | `--full-page` 尺寸语义 | Task 3 Step 1 断言 |
 | 空白图防护 | Task 2 Step 2 `distinctColours` |
 | 输出与清理 | Task 2 Step 3 `outputPath` + `finally` |
-| 失败行为（7 项） | Task 1 参数校验、Task 2 各 `throw` |
-| 自检脚本（5 项） | Task 3 Step 1 |
+| 失败行为（9 项） | Task 1 参数校验、Task 2 各 `throw` |
+| 自检脚本（9 项） | Task 3 Step 1 |
 | 只增不改 | Task 1 Step 2 仅改 `package.json` |
 | 文档 | Task 4 |
 | 项目级 skill 随仓库分发 | Task 5 Step 1-3 |

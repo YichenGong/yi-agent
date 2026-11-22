@@ -93,6 +93,30 @@ try {
   );
   console.log("PASS zero viewport rejected");
 
+  // A hidden or collapsed element reports 0x0, and Chrome refuses such a clip
+  // with an opaque CDP error ("Cannot take screenshot with 0 width"). Fail early
+  // with a message that names the selector instead.
+  await assert.rejects(
+    shot([
+      "--page", "session-view",
+      "--probe", '(() => { const d = document.createElement("div"); d.id = "zero-probe"; d.style.display = "none"; document.body.appendChild(d); })()',
+      "--selector", "#zero-probe",
+      "--out", resolve(outDir, "zsel.png"),
+    ]),
+    /zero-size element/,
+    "a zero-size selector match must be rejected",
+  );
+  console.log("PASS zero-size selector rejected");
+
+  // Both targets given used to let the last one win silently, which is a
+  // coin-flip over which page you get when a command line is edited in place.
+  await assert.rejects(
+    shot(["--page", "session-view", "--url", "http://127.0.0.1:1/", "--out", resolve(outDir, "both.png")]),
+    /either --page or --url/,
+    "--page and --url together must be rejected",
+  );
+  console.log("PASS --page with --url rejected");
+
   console.log("ALL PASS");
 } finally {
   await rm(outDir, { recursive: true, force: true });

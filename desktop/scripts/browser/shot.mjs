@@ -3,7 +3,7 @@
 //
 // Run: cd desktop && npm run shot -- --page session-view --out /path/x.png
 import { spawn } from "node:child_process";
-import { accessSync, constants, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, rmSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -69,10 +69,12 @@ export function parseArgs(argv) {
         if (!Object.hasOwn(PAGES, name)) {
           throw new Error(`unknown --page "${name}". Valid: ${Object.keys(PAGES).join(", ")}`);
         }
+        if (opts.target) throw new Error("pass either --page or --url, not both");
         opts.target = { kind: "page", name };
         break;
       }
       case "--url":
+        if (opts.target) throw new Error("pass either --page or --url, not both");
         opts.target = { kind: "url", url: need() };
         break;
       case "--probe":
@@ -92,6 +94,9 @@ export function parseArgs(argv) {
           // screenshot reported as a success. Reject it at the argument layer.
           if (w < 1 || h < 1) {
             throw new Error(`bad --viewport "${part}", want positive WxH`);
+          }
+          if (w > 8192 || h > 8192) {
+            throw new Error(`bad --viewport "${part}", max 8192x8192`);
           }
           viewports.push({ w, h });
         }
@@ -262,9 +267,18 @@ export async function openCdp(debugPort, expectedUrl) {
   if (!target) throw new Error(`Chrome never opened ${expectedUrl}`);
 
   const ws = new WebSocket(target.webSocketDebuggerUrl);
+  // Every other wait on this path is bounded; this one was not. A socket that
+  // neither opens nor errors would hang the run with no diagnostic.
   await new Promise((done, fail) => {
-    ws.addEventListener("open", done, { once: true });
-    ws.addEventListener("error", fail, { once: true });
+    const timer = setTimeout(() => {
+      fail(new Error(`timed out opening a CDP socket to ${target.webSocketDebuggerUrl}`));
+    }, 10_000);
+    const finish = (fn) => (event) => {
+      clearTimeout(timer);
+      fn(event);
+    };
+    ws.addEventListener("open", finish(done), { once: true });
+    ws.addEventListener("error", finish(fail), { once: true });
   });
 
   let seq = 0;
@@ -370,9 +384,11 @@ export async function assertReachable(url) {
 export async function drain(opts, children) {
   const profile = await mkdtemp(resolve(tmpdir(), "yi-shot-"));
   liveProfile = profile;
-  const debugPort = await freePort();
   const results = [];
   try {
+    // Inside the try: if this throws, the finally below still removes the temp
+    // profile. Outside it, the profile leaked on the ordinary throw path.
+    const debugPort = await freePort();
     // Vite only serves fixture pages. A `--url` target is already someone
     // else's server, so starting Vite for it is pure overhead.
     let url;
@@ -415,6 +431,14 @@ export async function drain(opts, children) {
             return { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height };
           })()`);
           if (!rect) throw new Error(`--selector matched nothing: ${opts.selector}`);
+          // Same failure class as a zero --viewport: a hidden or collapsed element
+          // reports width/height 0, Chrome clamps that, and the run would exit 0
+          // with an image of the wrong thing.
+          if (rect.width < 1 || rect.height < 1) {
+            throw new Error(
+              `--selector matched a zero-size element (${rect.width}x${rect.height}): ${opts.selector}`,
+            );
+          }
           params = {
             ...params,
             clip: { ...rect, scale: 1 },
@@ -474,7 +498,14 @@ export async function main(argv, children = []) {
   // directory only after a full capture wastes a whole Chrome session and
   // reports ENOENT at the very end, which reads like a capture failure.
   if (opts.out) {
-    await mkdir(dirname(resolve(opts.out)), { recursive: true });
+    const dest = resolve(opts.out);
+    await mkdir(dirname(dest), { recursive: true });
+    // A directory here would only surface as EISDIR at the final writeFile,
+    // after a whole Chrome session -- the same wasted-run shape as a missing
+    // parent directory.
+    if (existsSync(dest) && statSync(dest).isDirectory()) {
+      throw new Error(`--out is a directory, want a file path: ${dest}`);
+    }
   } else {
     await mkdir(resolve(repoRoot, ".artifacts/shots"), { recursive: true });
   }
