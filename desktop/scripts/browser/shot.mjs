@@ -3,6 +3,7 @@
 //
 // Run: cd desktop && npm run shot -- --page session-view --out /path/x.png
 import { spawn } from "node:child_process";
+import { accessSync, constants } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -144,8 +145,13 @@ export async function freePort() {
   return port;
 }
 
+// Set by `spawnTree` when a child cannot start at all. Polling loops check it
+// so a dead child surfaces as its real cause instead of a generic timeout.
+let spawnFailure = null;
+
 export async function waitForOk(url, tries = 100) {
   for (let n = 0; n < tries; n++) {
+    if (spawnFailure) throw new Error(spawnFailure);
     try {
       const response = await fetch(url);
       if (response.ok) return response;
@@ -161,7 +167,11 @@ export function spawnTree(cmd, args, children) {
   const child = spawn(cmd, args, { cwd: root, stdio: ["ignore", "ignore", "pipe"] });
   children.push(child);
   child.stderr.on("data", () => {});
-  child.on("error", (error) => console.error(`spawn ${cmd}: ${error.message}`));
+  // Record the spawn failure rather than only logging it: the caller's polling
+  // loop would otherwise report a timeout pointing at the wrong cause.
+  child.on("error", (error) => {
+    spawnFailure = `failed to start ${cmd}: ${error.message}`;
+  });
   return child;
 }
 
@@ -177,7 +187,16 @@ export async function startVite(children) {
 }
 
 export async function startChrome(children, profile, debugPort, url) {
-  spawnTree(chromePath(), [
+  // Fail before spawning and before the CDP poll. Without this, a missing
+  // binary is logged as a spawn error and then masked by a 10s "timed out
+  // waiting for /json/list", which points the reader at the wrong thing.
+  const binary = chromePath();
+  try {
+    accessSync(binary, constants.X_OK);
+  } catch {
+    throw new Error(`chrome not found at ${binary} (set CHROME_BIN)`);
+  }
+  spawnTree(binary, [
     "--headless=new",
     "--no-first-run",
     "--no-default-browser-check",
@@ -294,13 +313,39 @@ function readyExpression(opts) {
   return parts.join(" && ");
 }
 
+// Chrome opens an error page for an unreachable URL and that page screenshots
+// fine, so a failed navigation would otherwise be reported as a success. The
+// colour guard cannot catch it: the error page is not flat. Probe first.
+export async function assertReachable(url) {
+  let response;
+  try {
+    response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  } catch (error) {
+    // Node puts the useful text in `cause.message` for fetch failures; the
+    // top-level `TypeError`/`fetch failed` alone tells the reader nothing.
+    const reason = error.cause?.code ?? error.cause?.message ?? error.name;
+    throw new Error(`target URL unreachable: ${url} (${reason})`);
+  }
+  if (!response.ok) {
+    throw new Error(`target URL unreachable: ${url} (HTTP ${response.status})`);
+  }
+}
+
 export async function drain(opts, children) {
   const profile = await mkdtemp(resolve(tmpdir(), "yi-shot-"));
   const debugPort = await freePort();
   const results = [];
   try {
-    const { base } = await startVite(children);
-    const url = opts.target.kind === "page" ? `${base}${PAGES[opts.target.name]}` : opts.target.url;
+    // Vite only serves fixture pages. A `--url` target is already someone
+    // else's server, so starting Vite for it is pure overhead.
+    let url;
+    if (opts.target.kind === "page") {
+      const { base } = await startVite(children);
+      url = `${base}${PAGES[opts.target.name]}`;
+    } else {
+      await assertReachable(opts.target.url);
+      url = opts.target.url;
+    }
     await startChrome(children, profile, debugPort, url);
     const cdp = await openCdp(debugPort, url);
     try {
