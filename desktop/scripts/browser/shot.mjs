@@ -85,7 +85,15 @@ export function parseArgs(argv) {
         for (const part of need().split(",")) {
           const match = /^(\d+)x(\d+)$/.exec(part.trim());
           if (!match) throw new Error(`bad --viewport "${part}", want WxH`);
-          viewports.push({ w: Number(match[1]), h: Number(match[2]) });
+          const w = Number(match[1]);
+          const h = Number(match[2]);
+          // Chrome silently clamps a zero dimension to its default window, so
+          // `--viewport 0x0` used to succeed with a 756x469 image -- a wrong
+          // screenshot reported as a success. Reject it at the argument layer.
+          if (w < 1 || h < 1) {
+            throw new Error(`bad --viewport "${part}", want positive WxH`);
+          }
+          viewports.push({ w, h });
         }
         break;
       }

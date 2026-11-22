@@ -83,6 +83,16 @@ try {
   assert.ok((await readFile(nested)).length > 4000, "nested --out must be created and written");
   console.log("PASS nested --out directory is created");
 
+  // Chrome clamps a zero viewport to its default window, so `0x0` used to
+  // "succeed" with a 756x469 image. A wrong screenshot reported as a success is
+  // the worst failure mode here, so zero dimensions must be rejected outright.
+  await assert.rejects(
+    shot(["--page", "session-view", "--viewport", "0x0", "--out", resolve(outDir, "zero.png")]),
+    /want positive WxH/,
+    "a zero viewport must be rejected, not clamped by Chrome",
+  );
+  console.log("PASS zero viewport rejected");
+
   console.log("ALL PASS");
 } finally {
   await rm(outDir, { recursive: true, force: true });
