@@ -1839,12 +1839,16 @@ fn detached_paused_application_root_can_reattach_activate_and_spawn() {
         .unwrap(),
         IpcResponse::TaskSpawned { .. }
     ));
+    // Activation of a container updates the in-memory objective only: the
+    // detached turn's `paused` row is history and stays exactly as the detach
+    // wrote it. (Before this rule the `paused` arm rewrote it to `running`.)
     assert_eq!(
         RuntimeRepository::open(&database)
             .unwrap()
             .task_state(&reattached_root.parse().unwrap())
             .unwrap(),
-        "running"
+        "paused",
+        "a re-attached paused container must keep its history"
     );
 }
 
@@ -7581,5 +7585,71 @@ fn session_spawn_always_available_execution_root_still_refuses_terminal_activati
     assert!(
         rendered.contains("cannot be activated"),
         "an execution root keeps its terminal refusal, got {code}: {rendered}"
+    );
+}
+
+/// S4: `paused` is a reachable container history (`detach_application_root`
+/// writes it and a re-attach never clears it). It is evidence like every other
+/// historical state, so activation must not rewrite it or reopen the attempt.
+#[test]
+fn session_spawn_always_available_paused_container_activates_without_rewriting_history() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let (daemon, _starts) = application_root_daemon(&directory, &database);
+    let workspace = std::path::PathBuf::from("/tmp/yi-agent-test-project");
+
+    let IpcResponse::ApplicationRootAttached {
+        session_id,
+        root_task_id,
+        message_capability,
+        ..
+    } = send_request(
+        daemon.socket_path(),
+        IpcRequest::AttachApplicationRoot {
+            idempotency_key: "always-available-paused".into(),
+            workspace,
+            extra_roots: Vec::new(),
+            client_run_id: None,
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected application root attachment");
+    };
+
+    // `paused`, plus a distinctive `delivery_json` that neither the old
+    // `"paused"` arm nor `activate_application_root_once` may touch. Written
+    // behind the daemon's back, the way a previous detach left it.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET state_json = 'paused', delivery_json = '{\"objective\":\"detached turn\"}'
+             WHERE id = ?1",
+            rusqlite::params![root_task_id],
+        )
+        .unwrap();
+    let paused = read_container_history(&database, &root_task_id);
+    assert_eq!(paused.0, "paused");
+    assert_eq!(paused.1, "{\"objective\":\"detached turn\"}");
+
+    assert_eq!(
+        send_request(
+            daemon.socket_path(),
+            IpcRequest::ActivateApplicationRoot {
+                session_id,
+                root_task_id: root_task_id.clone(),
+                capability: message_capability,
+                objective: "resume a detached turn".into(),
+            },
+        )
+        .unwrap(),
+        IpcResponse::ApplicationRootActivated,
+        "a paused container must activate: history is evidence, not a gate"
+    );
+
+    assert_eq!(
+        read_container_history(&database, &root_task_id),
+        paused,
+        "activation must not rewrite a paused container's state_json, delivery_json, or attempt"
     );
 }
