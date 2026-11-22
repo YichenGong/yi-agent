@@ -3,7 +3,7 @@
 //
 // Run: cd desktop && npm run shot -- --page session-view --out /path/x.png
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
@@ -62,7 +62,10 @@ export function parseArgs(argv) {
     switch (arg) {
       case "--page": {
         const name = need();
-        if (!(name in PAGES)) {
+        // `Object.hasOwn`, not `name in PAGES`: `in` walks the prototype chain, so
+        // `--page constructor` / `__proto__` / `toString` would pass validation and
+        // later resolve to a function instead of a fixture path.
+        if (!Object.hasOwn(PAGES, name)) {
           throw new Error(`unknown --page "${name}". Valid: ${Object.keys(PAGES).join(", ")}`);
         }
         opts.target = { kind: "page", name };
