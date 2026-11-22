@@ -30,7 +30,9 @@ npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
 命令会打印 PNG 的**绝对路径**，直接用图片查看工具或 `view_image` 看。产物落在
 仓库根的 `.artifacts/shots/`，已被 gitignore。
 
-完整参数见 `desktop/scripts/browser/SHOT.md`。
+完整参数见 `cd desktop && node scripts/browser/shot.mjs --help`（`--probe` / `--selector` /
+`--viewport` / `--full-page` / `--wait-for` / `--settle` / `--out` / `--allow-blank`），
+背景见 `desktop/scripts/browser/SHOT.md`。
 
 ## 五个 fixture 的钩子名不一样（既有现状，不是笔误）
 
@@ -42,7 +44,8 @@ npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
 | `session-completeness` | `window.displayProbe` |
 | `subagent-trace` | `window.traceProbe` |
 
-用 `--probe` 摆状态前先确认名字，否则会得到 `undefined is not a function`。
+用 `--probe` 摆状态前先确认名字，否则会得到一整串
+`shot: evaluate failed: {"exceptionDetails":…}`（里层是 `ReferenceError: probe is not defined` 之类）。
 
 ## 两个坑
 
@@ -52,7 +55,9 @@ npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
    `shot.mjs` 落盘前还有一道"颜色数 > 1"的守卫，但它**挡不住**这一种：缺陷图有
    9 色（残留滚动条与边框），不是单色；合法空状态同样是 9 色。调阈值会误伤正常图。
    真正的防线是自检里的元素截图断言，见「自检」。
-2. **`--full-page` 的宽度取内容的 `cssContentSize`，不是 `--viewport` 宽度。**
+2. **`--full-page` 的宽度取内容宽度，不是 `--viewport` 宽度。**（实现上只是给
+   `Page.captureScreenshot` 加 `captureBeyondViewport`，内容尺寸由 CDP 自己算；
+   实测 400x300 视口下产出 650x500。）
 
 ## 完整 app 外壳截不到
 

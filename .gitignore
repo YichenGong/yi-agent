@@ -27,18 +27,29 @@
 
 # yi-agent runtime state under each project workdir
 # (unix socket, instance lock, runtime.sqlite and its -wal/-shm sidecars).
-# Trailing `/*` rather than a bare `.yi-agent/`: excluding the directory itself
-# makes every `!` negation inside it a no-op, so the project skill would never
-# be committable. Matching the contents keeps the ignore, and the negations
-# below re-include exactly one subtree.
 #
-# `!.yi-agent/` is not redundant: a checkout may also list `/.yi-agent/` in its
-# (untracked, local) `.git/info/exclude`, which re-excludes the whole directory
-# and makes the `skills/` negation unreachable. Re-including the directory here
-# wins over that rule, because `.gitignore` takes precedence over `info/exclude`.
+# Every project workdir can produce one of these, not just the repo root, so the
+# rule must stay depth-independent: a bare `.yi-agent/` matches at any level. A
+# pattern with an inner slash (`.yi-agent/*`) would be anchored to the root and
+# silently stop ignoring `desktop/.yi-agent/`, `yi-agent-rs/.yi-agent/` and so
+# on -- where runtime.sqlite and plaintext resume credentials live. There is no
+# gate that catches that, only a careless `git add -A` later.
+#
+# The one subtree that IS committed is the project skill at the root:
+#   line 1  `.yi-agent/`        ignores the directory at every depth
+#   line 2  `.yi-agent/*`       re-ignores its contents (needed because a
+#                               directory-level ignore makes the `.gitignore`
+#                               `!` rules below unreachable)
+#   line 3  `!/.yi-agent/`      root-anchored: wins over a local
+#                               `.git/info/exclude` entry `/.yi-agent/`, which
+#                               would otherwise re-exclude the whole directory
+#   line 4  `!/.yi-agent/skills/` re-includes just the skill subtree
+# Order matters. Verify with `git check-ignore --no-index -v <path>`: the skill
+# must print nothing, `runtime.sqlite` and any nested `.yi-agent/` must match.
+.yi-agent/
 .yi-agent/*
-!.yi-agent/
-!.yi-agent/skills/
+!/.yi-agent/
+!/.yi-agent/skills/
 
 # Per-thread resume secrets the app-server writes under the workdir. Each file
 # holds a live `resume-*` capability, so committing one would publish a working

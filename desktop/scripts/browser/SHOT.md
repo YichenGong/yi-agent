@@ -13,6 +13,10 @@ npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
 
 产物默认落在仓库根的 `.artifacts/shots/`（已 gitignore），命令会打印绝对路径。
 
+完整选项（`--probe` / `--selector` / `--viewport` / `--full-page` / `--wait-for` /
+`--settle` / `--out` / `--allow-blank` 及默认值）以 `node scripts/browser/shot.mjs --help`
+为准。
+
 ## 各 fixture 的状态钩子名不一样
 
 这是既有 fixture 的现状，不是笔误：
@@ -34,7 +38,9 @@ npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
    注意运行时那个"颜色数 > 1"守卫**挡不住**这一种：缺陷图不是单色（残留滚动条和
    边框，实测 9 色），而合法的空状态界面同样只有 9 色。靠颜色统计调阈值只会误伤
    正常图。真正的防线是 `npm run shot:check` 里那条元素截图断言。
-2. **`--full-page` 的宽度取内容的 `cssContentSize`，不是 `--viewport` 宽度。**
+2. **`--full-page` 的宽度取内容宽度，不是 `--viewport` 宽度。**（实现上只是给
+   `Page.captureScreenshot` 加 `captureBeyondViewport`，内容尺寸由 CDP 自己算；
+   实测 400x300 视口下产出 650x500。）
 
 ## 边界
 
