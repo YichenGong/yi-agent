@@ -1,0 +1,81 @@
+// Self-check for the shot CLI. Verifies the three capture shapes plus the
+// failure paths that matter, because a screenshot tool that silently produces
+// a blank image is worse than no tool at all.
+//
+// Run: cd desktop && npm run shot:check
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const script = resolve(root, "scripts/browser/shot.mjs");
+const outDir = await mkdtemp(resolve(tmpdir(), "yi-shot-check-"));
+
+const pngSize = (bytes) => ({ w: bytes.readUInt32BE(16), h: bytes.readUInt32BE(20) });
+
+// Each invocation runs a real Chrome session, so give it room: the CLI's own
+// caps are 10s per CDP call and 10s for page readiness, plus Vite and Chrome
+// start-up. A short timeout here would report a slow machine as a broken CLI.
+async function shot(args) {
+  return run(process.execPath, [script, ...args], { cwd: root, timeout: 180_000 });
+}
+
+try {
+  const viewport = resolve(outDir, "viewport.png");
+  await shot(["--page", "session-view", "--viewport", "400x300", "--out", viewport]);
+  const viewportBytes = await readFile(viewport);
+  assert.deepEqual(pngSize(viewportBytes), { w: 400, h: 300 }, "viewport capture size");
+  console.log("PASS viewport capture is 400x300");
+
+  const element = resolve(outDir, "element.png");
+  // The viewport MUST be smaller than the element (650x500). At the default
+  // 1280x800 the element fits entirely inside the viewport, so
+  // `captureBeyondViewport` makes no difference and this test passes even with
+  // that flag deleted — measured: 13240 bytes either way. Shrinking the viewport
+  // to 400x300 puts 250px of the element outside it, which is the only condition
+  // under which the missing flag actually paints white (measured: 2357 bytes).
+  // Do not "simplify" this back to the default viewport; the trap disappears.
+  await shot(["--page", "session-view", "--selector", "[data-thread-id]", "--viewport", "400x300", "--out", element]);
+  const elementBytes = await readFile(element);
+  const elementSize = pngSize(elementBytes);
+  // The clip is honoured regardless of the flag, so dimensions always match the
+  // element rect. This asserts the clip itself was not ignored.
+  assert.deepEqual(elementSize, { w: 650, h: 500 }, "element capture must match the element rect");
+  // Correct dimensions are not enough: without `captureBeyondViewport` Chrome
+  // paints the out-of-viewport region white and still reports 650x500. That
+  // white frame measured 2357 bytes against 12776 for the real render, so a byte
+  // floor is the cheap, deterministic guard.
+  assert.ok(elementBytes.length > 4000, `element capture looks blank (${elementBytes.length} bytes)`);
+  console.log(`PASS element capture is ${elementSize.w}x${elementSize.h}, ${elementBytes.length} bytes`);
+
+  const full = resolve(outDir, "full.png");
+  await shot(["--page", "session-view", "--viewport", "400x300", "--full-page", "--out", full]);
+  const fullSize = pngSize(await readFile(full));
+  assert.ok(fullSize.w > 400, `full-page width must follow content, not viewport (got ${fullSize.w})`);
+  console.log(`PASS full-page width follows content: ${fullSize.w}`);
+
+  const before = (await readdir(outDir)).length;
+  await assert.rejects(
+    shot(["--page", "no-such-page", "--out", resolve(outDir, "never.png")]),
+    /unknown --page/,
+    "an invalid page must be rejected",
+  );
+  assert.equal((await readdir(outDir)).length, before, "a failed run must not leave a file");
+  console.log("PASS invalid page rejected without leaving output");
+
+  await assert.rejects(
+    shot(["--page", "session-view", "--selector", "#definitely-not-here", "--out", resolve(outDir, "n.png")]),
+    /matched nothing/,
+    "a selector that matches nothing must be rejected",
+  );
+  console.log("PASS unmatched selector rejected");
+
+  console.log("ALL PASS");
+} finally {
+  await rm(outDir, { recursive: true, force: true });
+}
