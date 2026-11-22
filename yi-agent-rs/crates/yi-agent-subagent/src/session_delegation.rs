@@ -422,11 +422,10 @@ impl SessionHost {
         self.close_turn(&handle.socket_path, turn)
     }
 
-    /// The one close path: record the outcome in `unclosed` and map the response.
+    /// 这是唯一的关闭路径：把结果记进 `unclosed`，并映射响应。
     ///
-    /// Both entry points differ only in which handle they send under, so keeping
-    /// one body here is what guarantees `finish_turn` and `end_turn` agree about
-    /// what counts as confirmed.
+    /// 两个入口只差在用什么 handle 发送，所以共用一份函数体，才能保证 `finish_turn`
+    /// 与 `end_turn` 对“什么算已确认”不会各说一套。
     fn close_turn(
         &mut self,
         socket_path: &std::path::Path,
