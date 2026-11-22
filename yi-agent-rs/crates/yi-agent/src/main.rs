@@ -4689,15 +4689,7 @@ fn run_tui_agent(
                             // 没有驱动就没有 slot，不能凭空造一个。但装配期注册的
                             // 旧实例仍要摘掉：它们不带回合，只会在 daemon 那边被
                             // 拒，留下它们就还是「工具在、但永远失败」的旧形状。
-                            for name in yi_agent_subagent::delegation::DELEGATION_TOOL_NAMES {
-                                registry.remove(name);
-                            }
-                            match &prepared {
-                                yi_agent_subagent::delegation::PreparedTurn::Ready { .. } => None,
-                                yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => {
-                                    Some(failure.clone())
-                                }
-                            }
+                            yi_agent_subagent::delegation::strip_turn_tools(&mut registry, &prepared)
                         }
                     };
                     (registry, failure, slot)

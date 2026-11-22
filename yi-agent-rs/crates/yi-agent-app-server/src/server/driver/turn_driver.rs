@@ -136,10 +136,9 @@ pub(crate) async fn run_thread_driver(
     // preparation fails runs the conversation without delegation and says so; it does
     // not leave a hook for the next turn to inherit.
     //
-    // Shared (`Arc<Mutex<..>>`) rather than owned: the driver lives across turns, but a
-    // `TurnSlot` needs to hand its own prepared turn back through the *same* driver at
-    // the end of each turn. Task 5 finishes that wiring; Task 3 only needs the shape
-    // that lets a slot be constructed here.
+    // 用共享的 `Arc<Mutex<..>>` 而不是独占的驱动：驱动跨回合存活，而 `TurnSlot`
+    // 需要在每个回合末把自己的 turn 交回**同一份**驱动。Task 5 会补上这条接线；
+    // Task 3 只需要这个形状，好让 slot 能在这里构造出来。
     let mut delegation: Option<Arc<std::sync::Mutex<crate::server::delegation::ThreadDelegation>>> =
         None;
 
@@ -363,31 +362,27 @@ pub(crate) async fn run_thread_driver(
         let mut registry = (*agent.tools()).clone();
         let caller = yi_agent_subagent::CallerContext::unbound();
         caller.bind(agent.session_handle());
-        // This turn's slot. The driver outlives the turn, the slot does not.
+        // 本回合的 slot：驱动比回合活得久，slot 不。
         //
-        // A conversation with a driver always gets a slot, even when the prepare
-        // fails: the tools stay installed and report the failure when called,
-        // because "could not prepare now" is not "this conversation may not
-        // delegate". A conversation with *no* driver gets no slot and therefore no
-        // tools -- that is the `--naked` / delegation-disabled case, which must
-        // still install nothing.
+        // 有驱动的会话永远拿得到 slot，哪怕准备失败：工具照样装着，失败在调用时
+        // 报出来，因为“这次没准备好”不等于“这个会话不许委派”。**没有**驱动的
+        // 会话拿不到 slot，因而也没有工具——那是 `--naked` / 显式禁用委派的
+        // 情形，必须依旧什么都不装。
         let slot = delegation.as_ref().map(|shared| {
             Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
                 Arc::clone(shared),
                 turn_id.clone(),
             ))
         });
-        // The lock is scoped to this synchronous block and never crosses `.await`:
-        // `std::sync::MutexGuard` is not `Send`, and the driver future is spawned.
-        // The block returns only plain data, so the guard is provably dead before
-        // the first `.await` below.
+        // 锁只覆盖这段同步块，绝不跨 `.await`：`std::sync::MutexGuard` 不是
+        // `Send`，而这个 driver future 是被 spawn 出去的。本块只交出普通数据，
+        // 所以 guard 在下面第一个 `.await` 之前必定已经死掉。
         // 本回合的 slot 也要留到回合末：`close_local` 之后,这一回合的工具再也
         // 不会借共享驱动开出第二个回合。Task 5 把它与 `finish` 一起收进 slot；
         // 这里先只做这一步。
         let delegation_slot = slot.clone();
-        // `delegation_turn` is the turn the prepare produced, if it produced one.
-        // A `NotReady` turn has nothing to retire, and the slot stays empty until a
-        // tool call establishes it.
+        // `delegation_turn` 是这次准备真正产出的 turn（产出了才有）。`NotReady`
+        // 的回合没有东西可退役，slot 会一直空着，直到某次工具调用把它建立起来。
         let (delegation_turn, failure): (
             Option<(
                 Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
@@ -450,11 +445,10 @@ pub(crate) async fn run_thread_driver(
                         )
                     }),
             };
-            // The capability this turn *really* has, kept beside the slot exactly as
-            // before. Task 5 replaces this bookkeeping with the slot's own
-            // `finish` / `execution`; doing that here would drag the whole end-of-turn
-            // path along with it. Nothing is established eagerly: a `NotReady` slot
-            // stays empty until a tool is actually called.
+            // 本回合**真正**拿到的能力，和以前一样摆在 slot 旁边。Task 5 会把这
+            // 份记账换成 slot 自己的 `finish` / `execution`；放在这里做会把整条
+            // 回合末路径一起拖进来。没有任何东西被提前建立：`NotReady` 的 slot
+            // 一直空着，直到真的有工具被调用。
             let ready_turn = match &prepared {
                 crate::server::delegation::PreparedTurn::Ready { turn, execution } => {
                     Some((Arc::clone(turn), execution.clone()))
@@ -475,15 +469,7 @@ pub(crate) async fn run_thread_driver(
                     // 仍然必须摘掉：它们不带回合，调用只会在 daemon 那边被
                     // `SessionIdentityRequired` 拒掉，而这正是本计划要关的洞。
                     // 失败原因照旧上报，`ready: false` 才是诚实的状态。
-                    for name in yi_agent_subagent::delegation::DELEGATION_TOOL_NAMES {
-                        registry.remove(name);
-                    }
-                    match &prepared {
-                        crate::server::delegation::PreparedTurn::Ready { .. } => None,
-                        crate::server::delegation::PreparedTurn::NotReady(failure) => {
-                            Some(failure.clone())
-                        }
-                    }
+                    yi_agent_subagent::delegation::strip_turn_tools(&mut registry, &prepared)
                 }
             };
             (ready_turn, failure)
@@ -517,8 +503,8 @@ pub(crate) async fn run_thread_driver(
                 if let Some(slot) = delegation_slot.as_ref() {
                     slot.close_local();
                 }
-                // `joined` is computed before the lock is taken: `stop_and_join` is
-                // an `.await`, and a `std::sync::MutexGuard` must never cross one.
+                // `joined` 在取锁之前就算好：`stop_and_join` 是个 `.await`，而
+                // `std::sync::MutexGuard` 绝不能跨过它。
                 if let (Some((turn, execution)), Some(shared)) =
                     (delegation_turn.as_ref(), delegation.as_ref())
                 {
@@ -527,10 +513,10 @@ pub(crate) async fn run_thread_driver(
                         None => false,
                     };
                     let tools_stopped = tools_stopped_since(&process_manager, $before);
-                    // The guard is dropped *inside* this block, before the `.await`
-                    // below. `std::sync::MutexGuard` is not `Send`, and the driver
-                    // future is spawned, so holding it into the notification would
-                    // make the whole driver non-`Send`.
+                    // guard 在这个块**里面**就释放了，在下面那个 `.await` 之前。
+                    // `std::sync::MutexGuard` 不是 `Send`，而 driver future 是被
+                    // spawn 出去的，把 guard 带进通知那一步会让整个 driver 不再是
+                    // `Send`。
                     let stopped = {
                         let mut delegation_guard = shared
                             .lock()

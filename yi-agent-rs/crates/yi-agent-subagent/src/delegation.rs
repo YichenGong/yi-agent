@@ -149,6 +149,27 @@ pub const DELEGATION_TOOL_NAMES: [&str; 5] = [
     "cancel_agent",
 ];
 
+/// 摘掉五个委派工具，并把这次 `prepared` 已经确定的失败原样交出。
+///
+/// 会话没有委派驱动时用它（`--naked`、用户显式禁用委派、headless 没起运行时）：
+/// 没有驱动就没有 slot，不能凭空造一个，但装配期注册的旧实例仍必须摘掉——它们
+/// 不带回合，调用只会在 daemon 那边被 `SessionIdentityRequired` 拒掉。失败照旧
+/// 上报，`ready: false` 才是诚实的状态。
+///
+/// 三个宿主共用这一份实现，免得“摘哪个名字、失败怎么算”各写一遍再漂移。
+pub fn strip_turn_tools(
+    registry: &mut yi_agent_core::ToolRegistry,
+    prepared: &PreparedTurn,
+) -> Option<DelegationFailure> {
+    for name in DELEGATION_TOOL_NAMES {
+        registry.remove(name);
+    }
+    match prepared {
+        PreparedTurn::Ready { .. } => None,
+        PreparedTurn::NotReady(failure) => Some(failure.clone()),
+    }
+}
+
 /// Installs this turn's delegation tools, replacing whatever was there.
 ///
 /// 摘掉旧实例是必须的：clone 来的实例绑的是上一回合的 slot。但**摘完一定重新装**，
@@ -162,15 +183,9 @@ pub fn install_turn_tools(
     thread_id: Option<String>,
     caller: crate::CallerContext,
 ) -> Option<DelegationFailure> {
-    for name in DELEGATION_TOOL_NAMES {
-        registry.remove(name);
-    }
     // 先按引用分离“有没有失败”，再把 prepared 交给 slot——不能 match 后再 move，
     // 那样 `prepared` 已经被移动进 match 的臂里。
-    let failure = match &prepared {
-        PreparedTurn::Ready { .. } => None,
-        PreparedTurn::NotReady(failure) => Some(failure.clone()),
-    };
+    let failure = strip_turn_tools(registry, &prepared);
     slot.seed(prepared);
     crate::register_session_turn_tools(registry, slot, controller, thread_id, caller);
     failure
@@ -633,19 +648,34 @@ mod tests {
         assert_eq!(store.load_or_create("thread-1").expect("stable"), secret);
     }
 
-    /// S4: a turn that could not prepare still offers all five tools. The failure
-    /// is a fact the tools report, not a reason to remove them.
+    /// S4: a turn that could not prepare still offers all five tools, and each of
+    /// them answers through *this* turn's slot -- not through whatever the registry
+    /// held before.
+    ///
+    /// 前半段（工具在）钉的是“准备失败不删工具”；后半段钉的是结果：宿主克隆来
+    /// 的注册表里还留着上一回合的五个实例，装完之后任何一个名字都不能再落到旧
+    /// 实例上（否则就是本计划要关的跨回合泄漏）。
+    ///
+    /// 注意这后半段断言的是**结果**而不是机制：`register` 是覆盖式写入，所以
+    /// 只“装”不“摘”也能让这条观测成立。真正单独钉住“摘”的是同模块里
+    /// `session_spawn_always_available_strip_removes_every_delegation_tool`——
+    /// 没有那一步时，一个安装路径漏装的名字会让旧实例继续留在表里。
     ///
     /// 放在本 crate 的测试模块里，而不是 `tests/` 下：`TurnSlot::for_test` 是
     /// `#[cfg(test)] pub(crate)`，集成测试看不到它，也不该为了测试把它放成生产 API。
-    #[test]
-    fn session_spawn_always_available_tools_survive_a_failed_prepare() {
+    #[tokio::test]
+    async fn session_spawn_always_available_tools_survive_a_failed_prepare() {
         let mut registry = yi_agent_core::ToolRegistry::new();
+        // 上一回合留下的五个实例：每个都带着一句独有的标记错误，只要调用打到
+        // 它们身上就一定会被认出来。
+        for name in DELEGATION_TOOL_NAMES {
+            registry.register(Arc::new(DummyDelegationTool { name }));
+        }
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let slot = crate::turn_slot::TurnSlot::for_test(Arc::clone(&calls), "daemon is down");
         let failure = install_turn_tools(
             &mut registry,
-            slot,
+            Arc::clone(&slot),
             PreparedTurn::NotReady(DelegationFailure::Unavailable("daemon is down".into())),
             yi_agent_tools::SandboxController::new(
                 yi_agent_core::autonomy::YoloSwitch::new(false),
@@ -656,11 +686,99 @@ mod tests {
             crate::CallerContext::unbound(),
         );
         assert!(failure.is_some(), "the failure is still reported");
+        // 1) 五个名字都还在：准备失败不删工具。
         for name in DELEGATION_TOOL_NAMES {
             assert!(
                 registry.get(name).is_some(),
                 "{name} must remain in the registry after a failed prepare"
             );
+        }
+        // 2) 而且没有一个还是旧的：本轮 slot 先本地关上，五个工具都该给出
+        //    `stale_turn`，而不是上一回合那个标记错误。
+        slot.close_local();
+        for name in DELEGATION_TOOL_NAMES {
+            let tool = registry.get(name).expect("asserted just above");
+            let result = tool.call(serde_json::json!({})).await;
+            assert!(result.is_error, "{name} on a closed slot must be an error");
+            let text = format!("{:?}", result.content);
+            assert!(
+                text.contains("stale_turn"),
+                "{name} must go through this turn's slot, not the previous \
+                 turn's instance; got {text}"
+            );
+            assert!(
+                !text.contains(DummyDelegationTool::MARKER),
+                "{name} is still the previous turn's instance: {text}"
+            );
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a closed slot must not prepare, so the dummy instances were never \
+             the ones answering"
+        );
+    }
+
+    /// 直接钉住“先摘”：`install_turn_tools` 的第一步必须让五个名字离开注册表。
+    ///
+    /// 这条不能用“装完之后旧实例还在不在”来替代：`register` 是覆盖式写入，
+    /// 顺序换成“先装后摘”或“干脆不摘”都可能被那条结果断言放过。这里只看
+    /// `strip_turn_tools` 自己的效果——摘干净的注册表里五个名字一个都不剩。
+    #[test]
+    fn session_spawn_always_available_strip_removes_every_delegation_tool() {
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        for name in DELEGATION_TOOL_NAMES {
+            registry.register(Arc::new(DummyDelegationTool { name }));
+        }
+        // 一个不属于委派集的工具，用它证明摘不是“清空注册表”。
+        registry.register(Arc::new(DummyDelegationTool {
+            name: "read_file_unrelated",
+        }));
+        let failure = strip_turn_tools(
+            &mut registry,
+            &PreparedTurn::NotReady(DelegationFailure::Unavailable("daemon is down".into())),
+        );
+        assert!(
+            failure.is_some(),
+            "the prepare failure is still reported when the tools are stripped"
+        );
+        for name in DELEGATION_TOOL_NAMES {
+            assert!(
+                registry.get(name).is_none(),
+                "{name} must be stripped, not merely overwritten"
+            );
+        }
+        assert!(
+            registry.get("read_file_unrelated").is_some(),
+            "stripping must not touch tools outside the delegation set"
+        );
+    }
+
+    /// 上一回合留下的委派实例：一被调用就报出独有的标记错误。
+    struct DummyDelegationTool {
+        name: &'static str,
+    }
+
+    impl DummyDelegationTool {
+        const MARKER: &'static str = "previous-turn instance";
+    }
+
+    #[async_trait::async_trait]
+    impl yi_agent_core::Tool for DummyDelegationTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "a delegation tool left over from a previous turn"
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        async fn call(&self, _args: serde_json::Value) -> yi_agent_core::ToolResult {
+            yi_agent_core::ToolResult::error(format!("{} {}", Self::MARKER, self.name))
         }
     }
 }

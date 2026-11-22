@@ -709,10 +709,21 @@ impl SessionTurnClient {
 
     /// Sends one read-only request, even after this turn was closed.
     ///
-    /// Reads are deliberately not gated on "still open": a run that ended must
-    /// still be able to read the results of the children it started, otherwise a
-    /// finished turn would make its own work unreadable. The daemon re-checks the
-    /// secret against the live binding, so a replaced driver's turn still fails.
+    /// This is the **client/daemon** layer, and it is narrower than it looks: a
+    /// closed turn may still *send* a read, because the daemon is the one that
+    /// decides, and it decides from the secret rather than from "still open" --
+    /// `is_issued_session_turn` only requires a secret this daemon minted, whose
+    /// fence still names the live binding and this generation. That is what makes
+    /// a conversation resumable instead of amnesiac: a run that ended can still
+    /// read the results of the children it started, and a replaced driver's turn
+    /// still fails because the new binding epoch invalidates every older secret.
+    ///
+    /// It does **not** mean the tool layer keeps working after a turn ends. The
+    /// five delegation tools get their turn from a `TurnSlot`, and spec §3.2 is
+    /// explicit: 回合结束时关闭（本地先封），之后任何调用只能得到 `StaleTurn`.
+    /// So `acquire()` refuses once the slot is closed, and `send_read` is never
+    /// reached -- this method's guarantee is about the client, not about what a
+    /// finished turn's tools may still do.
     pub fn send_read(
         &self,
         build: impl Fn(&RuntimeHandle, &SessionTurn) -> IpcRequest,

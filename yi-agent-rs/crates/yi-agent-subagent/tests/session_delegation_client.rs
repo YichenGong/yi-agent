@@ -280,10 +280,11 @@ async fn session_delegation_lifecycle_delayed_old_tool_cannot_borrow_new_turn() 
     // Turn A: the tool set a slow model call would be holding while it thinks.
     let turn_a = Arc::new(host.begin_turn("turn-a").unwrap());
     let execution_a = host.register_execution("turn-a").unwrap();
+    let slot_a = slot_with_turn(Arc::clone(&turn_a), execution_a, directory.path());
     let mut tools_a = ToolRegistry::new();
     register_session_turn_tools(
         &mut tools_a,
-        slot_with_turn(Arc::clone(&turn_a), execution_a, directory.path()),
+        Arc::clone(&slot_a),
         yi_agent_tools::SandboxController::new(
             yi_agent_core::autonomy::YoloSwitch::new(false),
             yi_agent_tools::SandboxMode::WorkspaceWrite,
@@ -311,16 +312,41 @@ async fn session_delegation_lifecycle_delayed_old_tool_cannot_borrow_new_turn() 
     };
     host.finish_turn(&turn_a).unwrap();
 
-    // Reading is not gated on "still open": a run that ended must be able to read
-    // what its children produced, so this must still work while no newer turn
-    // exists.
-    let old_inspect = tools_a.get("inspect_agent").expect("A has inspect_agent");
-    let read = old_inspect
+    // The spec splits this in two layers, and the old version of this test only
+    // exercised the first one by accident.
+    //
+    // 1) **client 层**：`send_read` 在回合本地关闭之后仍然能发。它在文档里承诺的
+    //    就是这一层——读不被“还开着吗”拦住，由 daemon 用秘密重新校验（见
+    //    `SessionTurnClient::send_read` 与 `is_issued_session_turn` 的文档）。
+    //    `finish_turn` 已经在客户端和服务端两侧都关掉了 turn-a，这里照样要能读。
+    let read = turn_a.send_read(|handle, _| IpcRequest::InspectChild {
+        session_id: handle.session_id.clone(),
+        caller_task_id: handle.task_id.clone(),
+        capability: handle.capability.clone(),
+        task_id: child.clone(),
+    });
+    assert!(
+        read.is_ok(),
+        "a closed turn must still be able to READ its child at the client layer, \
+         got {read:?}"
+    );
+
+    // 2) **tool 层**：回合真正结束时 slot 会被本地封上（宿主在回合末做的就是
+    //    `close_local`），之后**任何**调用只能得到 `StaleTurn`——这是 spec §3.2
+    //    的原话。所以下面那个 `inspect_agent` 不再有任何“能读”的例外。
+    slot_a.close_local();
+    let closed_inspect = tools_a.get("inspect_agent").expect("A has inspect_agent");
+    let refused_read = closed_inspect
         .call(json!({ "task_id": child, "include_diff": false }))
         .await;
     assert!(
-        !read.is_error,
-        "a closed turn must still be able to read its child, got {read:?}"
+        refused_read.is_error,
+        "a tool whose slot closed must not read, got {refused_read:?}"
+    );
+    let closed_text = format!("{:?}", refused_read.content);
+    assert!(
+        closed_text.contains("stale_turn"),
+        "a closed slot must answer with `stale_turn`, got {closed_text}"
     );
 
     // B opens -- and B gets a tool set of its own.
@@ -1094,5 +1120,129 @@ fn session_spawn_always_available_only_connect_is_retryable_after_repair() {
     assert!(
         !SessionClientError::Transport("the reply was lost".into()).never_reached_a_daemon(),
         "a lost reply may already have been applied: it must never be replayed"
+    );
+}
+
+/// S6 at the tool layer: once the turn's slot is closed, all five tools refuse.
+///
+/// 与 `session_delegation_lifecycle_delayed_old_tool_cannot_borrow_new_turn` 里
+/// 那半条 client 断言配对：那一半证明“回合结束了，读请求本身还能发出去”（daemon
+/// 按秘密判定），这一条证明“回合结束了，工具层面一个都不许再动”（spec §3.2：
+/// 回合结束时关闭（本地先封），之后任何调用只能得到 `StaleTurn`）。
+///
+/// 两边不是矛盾，是两个层次：旧测试以前之所以能断言“已关回合仍可 inspect”，
+/// 只是因为它的夹具从没调过 `slot.close_local()`，`acquire()` 一直拿到 Ok。
+/// 现在把本地封回合这一步补上，工具面的结论就与 spec 一致了。
+#[tokio::test]
+async fn session_spawn_always_available_closed_slot_tools_all_report_stale_turn() {
+    use serde_json::json;
+    use yi_agent_core::ToolRegistry;
+    use yi_agent_subagent::{CallerContext, register_session_turn_tools};
+
+    let directory = tempfile::tempdir().unwrap();
+    let daemon = daemon_in(&directory);
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let secret = SecretCapability::new("resume-closed-tools");
+    let root = conversation_root(&daemon, &workspace, "thread-closed-tools");
+    let attachment = attach_container(&root, &secret, "op-attach", true);
+    let mut host = SessionHost::new(
+        Arc::clone(&root),
+        SessionIdentity::Embedded(secret),
+        None,
+        attachment,
+    );
+    host.prepare("op-prepare").unwrap();
+    let turn = Arc::new(host.begin_turn("turn-1").unwrap());
+    let execution = host.register_execution("turn-1").unwrap();
+    let slot = slot_with_turn(Arc::clone(&turn), execution, directory.path());
+
+    let mut tools = ToolRegistry::new();
+    register_session_turn_tools(
+        &mut tools,
+        Arc::clone(&slot),
+        yi_agent_tools::SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            false,
+        ),
+        None,
+        CallerContext::unbound(),
+    );
+
+    // 回合结束：宿主做的就是这一步，同步、不取锁。
+    slot.close_local();
+
+    // 每个工具都给足参数，确保失败来自 `acquire()` 而不是参数校验。
+    let calls = [
+        ("spawn_agent", json!({ "task": "late", "fork": false })),
+        (
+            "send_message",
+            json!({ "recipient": "11111111-1111-1111-1111-111111111111", "message": "late" }),
+        ),
+        ("wait_agent", json!({ "mode": "any" })),
+        (
+            "inspect_agent",
+            json!({ "task_id": "11111111-1111-1111-1111-111111111111", "include_diff": false }),
+        ),
+        (
+            "cancel_agent",
+            json!({ "task_id": "11111111-1111-1111-1111-111111111111", "recursive": false }),
+        ),
+    ];
+    for (name, args) in calls {
+        let tool = tools
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} must exist"));
+        let result = tool.call(args).await;
+        assert!(
+            result.is_error,
+            "{name} must refuse once its slot closed, got {result:?}"
+        );
+        let text = format!("{:?}", result.content);
+        assert!(
+            text.contains("stale_turn"),
+            "{name} must carry `stale_turn`, got {text}"
+        );
+    }
+
+    // 反证：同一个 slot 在关闭前是能用的，所以上面失败的不是“工具永远坏”。
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_daemon = daemon_in(&fresh);
+    let fresh_workspace = fresh.path().join("project");
+    std::fs::create_dir_all(&fresh_workspace).unwrap();
+    let fresh_secret = SecretCapability::new("resume-open-tools");
+    let fresh_root = conversation_root(&fresh_daemon, &fresh_workspace, "thread-open-tools");
+    let fresh_attachment = attach_container(&fresh_root, &fresh_secret, "op-attach", true);
+    let mut fresh_host = SessionHost::new(
+        Arc::clone(&fresh_root),
+        SessionIdentity::Embedded(fresh_secret),
+        None,
+        fresh_attachment,
+    );
+    fresh_host.prepare("op-prepare").unwrap();
+    let fresh_turn = Arc::new(fresh_host.begin_turn("turn-open").unwrap());
+    let fresh_execution = fresh_host.register_execution("turn-open").unwrap();
+    let mut open_tools = ToolRegistry::new();
+    register_session_turn_tools(
+        &mut open_tools,
+        slot_with_turn(Arc::clone(&fresh_turn), fresh_execution, fresh.path()),
+        yi_agent_tools::SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            false,
+        ),
+        None,
+        CallerContext::unbound(),
+    );
+    let spawned = open_tools
+        .get("spawn_agent")
+        .expect("the open turn has spawn_agent")
+        .call(json!({ "task": "on time", "fork": false }))
+        .await;
+    assert!(
+        !spawned.is_error,
+        "an open slot must still spawn, got {spawned:?}"
     );
 }
