@@ -141,6 +141,40 @@ fn spawn_under_turn(
     turn.send(request).expect("the runtime socket answers")
 }
 
+/// A slot already holding a prepared turn, for the tests that drive a real daemon.
+///
+/// `TurnSlot::for_test` is `#[cfg(test)] pub(crate)` inside the crate, so an
+/// integration test builds the slot the production way and then seeds it: the
+/// prepare callback is never called, because `seed` fills the cell first.
+fn slot_with_turn(
+    turn: std::sync::Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
+    execution: yi_agent_lifecycle::foreground::ExecutionIdentity,
+    identity_directory: &Path,
+) -> std::sync::Arc<yi_agent_subagent::turn_slot::TurnSlot> {
+    let root = ThreadRoot::new(
+        yi_agent_subagent::binding::RuntimeBinding::fixed(
+            yi_agent_subagent::binding::RuntimeHandle {
+                socket_path: Path::new("/nonexistent/yi-agent-slot.sock").to_path_buf(),
+                workspace_root: identity_directory.to_path_buf(),
+                session_id: "slot-seed-session".to_string(),
+                task_id: "slot-seed-task".to_string(),
+                capability: "slot-seed-capability".to_string(),
+            },
+        ),
+        "slot-seed-thread",
+        identity_directory.to_path_buf(),
+        Vec::new(),
+    );
+    let driver =
+        yi_agent_subagent::delegation::ThreadDelegation::for_thread(root, identity_directory);
+    let slot = std::sync::Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+        std::sync::Arc::new(std::sync::Mutex::new(driver)),
+        turn.context().turn_id.clone(),
+    ));
+    slot.seed(yi_agent_subagent::delegation::PreparedTurn::Ready { turn, execution });
+    slot
+}
+
 fn config_for(repo: &Path) -> yi_agent_runtime::config::RuntimeConfig {
     yi_agent_runtime::config::RuntimeConfig {
         provider: "anthropic".into(),
@@ -245,12 +279,15 @@ fn a_clean_git_project_attaches_activates_delegates_and_detaches() {
         &repo.path().join(".session-identities"),
         "turn-attach",
     );
+    let identities = repo.path().join(".session-identities");
+    let slot = slot_with_turn(std::sync::Arc::clone(&turn), execution, &identities);
     let mut registry = yi_agent_core::ToolRegistry::new();
     let installed = yi_agent_subagent::delegation::install_turn_tools(
         &mut registry,
+        std::sync::Arc::clone(&slot),
         yi_agent_subagent::delegation::PreparedTurn::Ready {
             turn: std::sync::Arc::clone(&turn),
-            execution,
+            execution: slot.execution().expect("the slot holds the execution"),
         },
         yi_agent_tools::SandboxController::new(
             yi_agent_core::autonomy::YoloSwitch::new(false),
@@ -261,9 +298,8 @@ fn a_clean_git_project_attaches_activates_delegates_and_detaches() {
         yi_agent_subagent::CallerContext::unbound(),
     );
     assert!(
-        installed.is_ok(),
-        "a prepared turn installs the delegation tools: {:?}",
-        installed.err()
+        installed.is_none(),
+        "a prepared turn reports no failure: {installed:?}"
     );
     assert!(
         registry.names().contains(&"spawn_agent".to_string()),
@@ -1277,7 +1313,11 @@ async fn a_turn_whose_daemon_was_replaced_fails_instead_of_replaying() {
     let mut registry = yi_agent_core::ToolRegistry::new();
     yi_agent_subagent::register_session_turn_tools(
         &mut registry,
-        std::sync::Arc::clone(&turn),
+        slot_with_turn(
+            std::sync::Arc::clone(&turn),
+            _execution.clone(),
+            &repo.path().join(".session-identities"),
+        ),
         yi_agent_tools::SandboxController::new(
             yi_agent_core::autonomy::YoloSwitch::new(false),
             yi_agent_tools::SandboxMode::WorkspaceWrite,
@@ -1720,4 +1760,45 @@ fn a_current_daemon_reports_live_apply_support() {
         yi_agent_subagent::attach::LiveApplyProbe::Supported,
         "a daemon built from this tree applies settings live and must say so"
     );
+}
+
+/// S13: a guardian's "no" is a decision, not a transient failure. Tools stay
+/// installed, the call reports `authority_denied`, and nothing is retried.
+#[test]
+fn session_spawn_always_available_refused_authority_stays_blocked() {
+    use yi_agent_subagent::delegation::{DelegationFailure, PreparedTurn, ThreadDelegation};
+    use yi_agent_subagent::thread_root::ForegroundAuthority;
+
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+    let models = isolated_models_path(repo.path());
+    let attached = Arc::new(
+        yi_agent_subagent::attach::attach_project_runtime(
+            &cfg,
+            runtime.path().to_path_buf(),
+            &models,
+        )
+        .expect("a clean git repo must attach"),
+    );
+    let binding = yi_agent_subagent::binding::RuntimeBinding::managed(
+        &cfg,
+        runtime.path().to_path_buf(),
+        models,
+        Arc::clone(&attached),
+    );
+    let root = ThreadRoot::from_handle(Arc::clone(&binding), attached.attached_root.clone());
+    let mut driver =
+        ThreadDelegation::for_thread(Arc::clone(&root), &repo.path().join(".session-identities"));
+    driver.set_authority(ForegroundAuthority::Refused("no lease for you".into()));
+
+    match driver.prepare_turn("turn-refused") {
+        PreparedTurn::NotReady(DelegationFailure::Refused(failure)) => {
+            // `SessionFailureCode` 没有 `Display`，只有 `Debug` 与 serde 的
+            // `snake_case`。断言 `Debug`，避免为一个测试给生产类型加 impl。
+            assert_eq!(format!("{:?}", failure.code), "AuthorityDenied");
+        }
+        other => panic!("a refused authority must stay refused, got {other:?}"),
+    }
 }

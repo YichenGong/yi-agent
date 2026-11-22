@@ -149,34 +149,31 @@ pub const DELEGATION_TOOL_NAMES: [&str; 5] = [
     "cancel_agent",
 ];
 
-/// Installs a turn's capability into `registry`, replacing whatever was there.
+/// Installs this turn's delegation tools, replacing whatever was there.
 ///
-/// Takes the prepared turn by value so a `NotReady` cannot be mistaken for one
-/// that is merely unused: on failure nothing is registered and the conversation
-/// runs with no delegation tools at all.
+/// 摘掉旧实例是必须的：clone 来的实例绑的是上一回合的 slot。但**摘完一定重新装**，
+/// 无论 `prepared` 成不成功——工具的“在不在”不表达“能不能派”，后者由 daemon 在
+/// 每次写入时判定。失败只作为返回值上报。
 pub fn install_turn_tools(
     registry: &mut yi_agent_core::ToolRegistry,
+    slot: std::sync::Arc<crate::turn_slot::TurnSlot>,
     prepared: PreparedTurn,
     controller: yi_agent_tools::SandboxController,
     thread_id: Option<String>,
     caller: crate::CallerContext,
-) -> Result<(Arc<SessionTurnClient>, ExecutionIdentity), DelegationFailure> {
+) -> Option<DelegationFailure> {
     for name in DELEGATION_TOOL_NAMES {
         registry.remove(name);
     }
-    match prepared {
-        PreparedTurn::Ready { turn, execution } => {
-            crate::register_session_turn_tools(
-                registry,
-                Arc::clone(&turn),
-                controller,
-                thread_id,
-                caller,
-            );
-            Ok((turn, execution))
-        }
-        PreparedTurn::NotReady(failure) => Err(failure),
-    }
+    // 先按引用分离“有没有失败”，再把 prepared 交给 slot——不能 match 后再 move，
+    // 那样 `prepared` 已经被移动进 match 的臂里。
+    let failure = match &prepared {
+        PreparedTurn::Ready { .. } => None,
+        PreparedTurn::NotReady(failure) => Some(failure.clone()),
+    };
+    slot.seed(prepared);
+    crate::register_session_turn_tools(registry, slot, controller, thread_id, caller);
+    failure
 }
 
 /// The delegation driver for one conversation.
@@ -634,5 +631,36 @@ mod tests {
             "never inside the transcripts a fork copies"
         );
         assert_eq!(store.load_or_create("thread-1").expect("stable"), secret);
+    }
+
+    /// S4: a turn that could not prepare still offers all five tools. The failure
+    /// is a fact the tools report, not a reason to remove them.
+    ///
+    /// 放在本 crate 的测试模块里，而不是 `tests/` 下：`TurnSlot::for_test` 是
+    /// `#[cfg(test)] pub(crate)`，集成测试看不到它，也不该为了测试把它放成生产 API。
+    #[test]
+    fn session_spawn_always_available_tools_survive_a_failed_prepare() {
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = crate::turn_slot::TurnSlot::for_test(Arc::clone(&calls), "daemon is down");
+        let failure = install_turn_tools(
+            &mut registry,
+            slot,
+            PreparedTurn::NotReady(DelegationFailure::Unavailable("daemon is down".into())),
+            yi_agent_tools::SandboxController::new(
+                yi_agent_core::autonomy::YoloSwitch::new(false),
+                yi_agent_tools::SandboxMode::ReadOnly,
+                false,
+            ),
+            None,
+            crate::CallerContext::unbound(),
+        );
+        assert!(failure.is_some(), "the failure is still reported");
+        for name in DELEGATION_TOOL_NAMES {
+            assert!(
+                registry.get(name).is_some(),
+                "{name} must remain in the registry after a failed prepare"
+            );
+        }
     }
 }

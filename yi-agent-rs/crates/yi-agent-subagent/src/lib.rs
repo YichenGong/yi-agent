@@ -1818,29 +1818,33 @@ pub fn register_application_subagent_tools_in_thread(
 /// it is about to start, and never mutates the set a running turn already holds.
 /// That is what stops a slow tool call from borrowing the authority of the turn
 /// that replaced it -- it simply cannot see that turn.
+///
+/// 工具持有的是本回合的 slot 而不是已经建好的 turn：宿主在回合开始那次准备可能
+/// 失败（daemon 还没起来、授权还没拿到），那只是“这次没建起来”，不是“这回合不能
+/// 派”。真正的建立推迟到第一次调用，由 `TurnSlot::acquire` 单飞一次。
 pub fn register_session_turn_tools(
     registry: &mut ToolRegistry,
-    turn: Arc<crate::session_delegation::SessionTurnClient>,
+    slot: Arc<crate::turn_slot::TurnSlot>,
     controller: yi_agent_tools::SandboxController,
     thread_id: Option<String>,
     caller: CallerContext,
 ) {
     registry.register(Arc::new(SessionTurnSpawnAgentTool {
-        turn: Arc::clone(&turn),
+        slot: Arc::clone(&slot),
         controller,
         thread_id,
         caller,
     }));
     registry.register(Arc::new(SessionTurnSendMessageTool {
-        turn: Arc::clone(&turn),
+        slot: Arc::clone(&slot),
     }));
     registry.register(Arc::new(SessionTurnWaitAgentTool {
-        turn: Arc::clone(&turn),
+        slot: Arc::clone(&slot),
     }));
     registry.register(Arc::new(SessionTurnInspectAgentTool {
-        turn: Arc::clone(&turn),
+        slot: Arc::clone(&slot),
     }));
-    registry.register(Arc::new(SessionTurnCancelAgentTool { turn }));
+    registry.register(Arc::new(SessionTurnCancelAgentTool { slot }));
 }
 
 /// Turns a session-client failure into what the model should see.
@@ -1861,26 +1865,26 @@ fn session_tool_error(
 }
 
 struct SessionTurnSpawnAgentTool {
-    turn: Arc<crate::session_delegation::SessionTurnClient>,
+    slot: Arc<crate::turn_slot::TurnSlot>,
     controller: yi_agent_tools::SandboxController,
     thread_id: Option<String>,
     caller: CallerContext,
 }
 
 struct SessionTurnSendMessageTool {
-    turn: Arc<crate::session_delegation::SessionTurnClient>,
+    slot: Arc<crate::turn_slot::TurnSlot>,
 }
 
 struct SessionTurnWaitAgentTool {
-    turn: Arc<crate::session_delegation::SessionTurnClient>,
+    slot: Arc<crate::turn_slot::TurnSlot>,
 }
 
 struct SessionTurnInspectAgentTool {
-    turn: Arc<crate::session_delegation::SessionTurnClient>,
+    slot: Arc<crate::turn_slot::TurnSlot>,
 }
 
 struct SessionTurnCancelAgentTool {
-    turn: Arc<crate::session_delegation::SessionTurnClient>,
+    slot: Arc<crate::turn_slot::TurnSlot>,
 }
 
 /// Uploads a forked context over **this turn**, not over the root's old handle.
@@ -1987,6 +1991,16 @@ impl Tool for SessionTurnSpawnAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
+        let turn = match self.slot.acquire() {
+            Ok(turn) => turn,
+            Err(failure) => {
+                return ToolResult::error(format!(
+                    "delegation rejected spawn request: {} ({})",
+                    failure.reason(),
+                    failure.code()
+                ));
+            }
+        };
         let Some(task) = args.get("task").and_then(Value::as_str) else {
             return ToolResult::error("task is required");
         };
@@ -2011,17 +2025,17 @@ impl Tool for SessionTurnSpawnAgentTool {
         };
         // The local gate first, so a tool from a finished turn says so without a
         // round trip; the daemon re-checks the same turn regardless.
-        if let Err(error) = self.turn.ensure_open() {
+        if let Err(error) = turn.ensure_open() {
             return session_tool_error("spawn request", error);
         }
         let objective = task.to_string();
-        let fork_token = match session_fork_token(&args, &self.turn, &self.caller) {
+        let fork_token = match session_fork_token(&args, &turn, &self.caller) {
             Ok(token) => token,
             Err(error) => return error,
         };
         let thread_id = self.thread_id.clone();
         let mode = mode.as_str().to_string();
-        let response = self.turn.send(|handle, session_turn| {
+        let response = turn.send(|handle, session_turn| {
             yi_agent_store::ipc::IpcRequest::SpawnApplicationChild {
                 session_id: handle.session_id.clone(),
                 parent_task_id: handle.task_id.clone(),
@@ -2051,11 +2065,9 @@ impl Tool for SessionTurnSpawnAgentTool {
                 // token; drop the upload rather than leave its payload in the
                 // daemon for the rest of the generation.
                 if let Some(token) = fork_token.as_ref() {
-                    let _ =
-                        self.turn
-                            .send(|_, _| yi_agent_store::ipc::IpcRequest::AbortForkUpload {
-                                fork_token: token.clone(),
-                            });
+                    let _ = turn.send(|_, _| yi_agent_store::ipc::IpcRequest::AbortForkUpload {
+                        fork_token: token.clone(),
+                    });
                 }
                 let message = format_ipc_rejection("spawn request", &other);
                 ToolResult::error(coding_requires_git_payload(&message).unwrap_or(message))
@@ -2088,6 +2100,16 @@ impl Tool for SessionTurnSendMessageTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
+        let turn = match self.slot.acquire() {
+            Ok(turn) => turn,
+            Err(failure) => {
+                return ToolResult::error(format!(
+                    "delegation rejected message: {} ({})",
+                    failure.reason(),
+                    failure.code()
+                ));
+            }
+        };
         let Some(recipient) = args.get("recipient").and_then(Value::as_str) else {
             return ToolResult::error("recipient is required");
         };
@@ -2099,7 +2121,7 @@ impl Tool for SessionTurnSendMessageTool {
         }
         let recipient = recipient.to_owned();
         let message = message.to_owned();
-        match self.turn.send(|handle, session_turn| {
+        match turn.send(|handle, session_turn| {
             yi_agent_store::ipc::IpcRequest::SendApplicationMessage {
                 session_id: handle.session_id.clone(),
                 sender_task_id: handle.task_id.clone(),
@@ -2138,6 +2160,16 @@ impl Tool for SessionTurnWaitAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
+        let turn = match self.slot.acquire() {
+            Ok(turn) => turn,
+            Err(failure) => {
+                return ToolResult::error(format!(
+                    "delegation rejected wait request: {} ({})",
+                    failure.reason(),
+                    failure.code()
+                ));
+            }
+        };
         let Some(mode) = args.get("mode").and_then(Value::as_str) else {
             return ToolResult::error("mode is required");
         };
@@ -2147,15 +2179,13 @@ impl Tool for SessionTurnWaitAgentTool {
         let mode = mode.to_owned();
         // A read: it must keep working after this turn closed, so it uses
         // `send_read` rather than the write gate.
-        let response =
-            self.turn
-                .send_read(|handle, _| yi_agent_store::ipc::IpcRequest::WaitAgent {
-                    session_id: handle.session_id.clone(),
-                    caller_task_id: handle.task_id.clone(),
-                    capability: handle.capability.clone(),
-                    mode: mode.clone(),
-                    timeout_ms: Some(TUI_WAIT_AGENT_TIMEOUT_MS),
-                });
+        let response = turn.send_read(|handle, _| yi_agent_store::ipc::IpcRequest::WaitAgent {
+            session_id: handle.session_id.clone(),
+            caller_task_id: handle.task_id.clone(),
+            capability: handle.capability.clone(),
+            mode: mode.clone(),
+            timeout_ms: Some(TUI_WAIT_AGENT_TIMEOUT_MS),
+        });
         match response {
             Ok(yi_agent_store::ipc::IpcResponse::WaitCompleted {
                 status,
@@ -2197,6 +2227,16 @@ impl Tool for SessionTurnInspectAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
+        let turn = match self.slot.acquire() {
+            Ok(turn) => turn,
+            Err(failure) => {
+                return ToolResult::error(format!(
+                    "delegation rejected inspect request: {} ({})",
+                    failure.reason(),
+                    failure.code()
+                ));
+            }
+        };
         let Some(task_id) = args.get("task_id").and_then(Value::as_str) else {
             return ToolResult::error("task_id is required");
         };
@@ -2208,14 +2248,12 @@ impl Tool for SessionTurnInspectAgentTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let task_id = task_id.to_owned();
-        let response =
-            self.turn
-                .send_read(|handle, _| yi_agent_store::ipc::IpcRequest::InspectChild {
-                    session_id: handle.session_id.clone(),
-                    caller_task_id: handle.task_id.clone(),
-                    capability: handle.capability.clone(),
-                    task_id: task_id.clone(),
-                });
+        let response = turn.send_read(|handle, _| yi_agent_store::ipc::IpcRequest::InspectChild {
+            session_id: handle.session_id.clone(),
+            caller_task_id: handle.task_id.clone(),
+            capability: handle.capability.clone(),
+            task_id: task_id.clone(),
+        });
         let detail = match response {
             Ok(yi_agent_store::ipc::IpcResponse::TaskDetail(detail)) => detail,
             Ok(other) => return ToolResult::error(format_ipc_rejection("inspect request", &other)),
@@ -2230,11 +2268,9 @@ impl Tool for SessionTurnInspectAgentTool {
             "report": report,
         });
         if include_diff {
-            let diff = self
-                .turn
-                .send_read(|_, _| yi_agent_store::ipc::IpcRequest::ReadTaskDiff {
-                    task_id: task_id.clone(),
-                });
+            let diff = turn.send_read(|_, _| yi_agent_store::ipc::IpcRequest::ReadTaskDiff {
+                task_id: task_id.clone(),
+            });
             // A missing diff is not an inspect failure: the report above already
             // answered the question, and the diff is an optional extra.
             if let Ok(yi_agent_store::ipc::IpcResponse::TaskDiff {
@@ -2275,6 +2311,16 @@ impl Tool for SessionTurnCancelAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
+        let turn = match self.slot.acquire() {
+            Ok(turn) => turn,
+            Err(failure) => {
+                return ToolResult::error(format!(
+                    "delegation rejected cancel request: {} ({})",
+                    failure.reason(),
+                    failure.code()
+                ));
+            }
+        };
         let Some(task_id) = args.get("task_id").and_then(Value::as_str) else {
             return ToolResult::error("task_id is required");
         };
@@ -2286,7 +2332,7 @@ impl Tool for SessionTurnCancelAgentTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let task_id = task_id.to_owned();
-        match self.turn.send(
+        match turn.send(
             |handle, session_turn| yi_agent_store::ipc::IpcRequest::CancelChild {
                 session_id: handle.session_id.clone(),
                 caller_task_id: handle.task_id.clone(),

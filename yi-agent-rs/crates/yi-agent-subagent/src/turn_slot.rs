@@ -336,6 +336,49 @@ mod tests {
         }
     }
 
+    /// S5: a seeded failure is not a verdict. The first call still establishes,
+    /// and later calls share that one attempt.
+    #[test]
+    fn session_spawn_always_available_seeded_failure_still_establishes_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slot = TurnSlot::for_test(Arc::clone(&calls), "the seeded prepare failed");
+        // 回合开始那次尽力而为失败：`seed` 故意不写，slot 保持空白。
+        slot.seed(PreparedTurn::NotReady(DelegationFailure::Unavailable(
+            "the seeded prepare failed".into(),
+        )));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "seed must not prepare");
+
+        let first = slot.acquire();
+        let second = slot.acquire();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the first call establishes, the second shares the same attempt"
+        );
+        assert_eq!(
+            format!("{:?}", expect_failure(first)),
+            format!("{:?}", expect_failure(second))
+        );
+    }
+
+    /// S6: a closed slot refuses with the stable `StaleTurn` code and never prepares.
+    ///
+    /// 放在本 crate 的测试模块里：`for_test` 是 `#[cfg(test)] pub(crate)`，集成
+    /// 测试看不到它，也不该为了测试把它放成生产 API。
+    #[test]
+    fn session_spawn_always_available_closed_slot_reports_stale_turn() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slot = TurnSlot::for_test(Arc::clone(&calls), "the daemon is down");
+        slot.close_local();
+        let failure = expect_failure(slot.acquire());
+        assert_eq!(failure.code(), "stale_turn");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a closed slot must not even try to prepare"
+        );
+    }
+
     /// 关闭与建立撞车：`close_local` 在 cell 还空着时进来，之后建立起来的
     /// turn 必须被补关，并且不能交给调用方。
     #[test]

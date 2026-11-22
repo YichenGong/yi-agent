@@ -2121,18 +2121,27 @@ fn foreground_root_for_run(
 /// standing up the whole event loop.
 fn prepare_tui_turn_delegation(
     root: Arc<yi_agent_subagent::thread_root::ThreadRoot>,
-    delegation: &mut Option<yi_agent_subagent::delegation::ThreadDelegation>,
+    delegation: &mut Option<
+        std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+    >,
     identity_directory: &std::path::Path,
     turn_id: &str,
     authority: impl FnOnce() -> Option<yi_agent_subagent::thread_root::ForegroundAuthority>,
 ) -> yi_agent_subagent::delegation::PreparedTurn {
     if delegation.is_none() {
-        *delegation = Some(yi_agent_subagent::delegation::ThreadDelegation::for_thread(
-            Arc::clone(&root),
-            identity_directory,
-        ));
+        *delegation = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            yi_agent_subagent::delegation::ThreadDelegation::for_thread(
+                Arc::clone(&root),
+                identity_directory,
+            ),
+        )));
     }
-    let driver = delegation.as_mut().expect("just built");
+    // 锁只包住同步的 prepare：本函数是同步的，guard 不会跨 await。
+    let mut driver = delegation
+        .as_ref()
+        .expect("just built")
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if driver.authority().is_none()
         && let Some(authority) = authority()
     {
@@ -2932,7 +2941,14 @@ fn run_headless(
         // capability lives in this turn's tool set and is retired when the run ends,
         // which is what stops a slow call from spawning after the process is done.
         let turn_id_for_delegation = format!("run-turn-{}", uuid::Uuid::new_v4());
-        let mut delegation: Option<yi_agent_subagent::delegation::ThreadDelegation> = None;
+        // 本回合的 slot 要活到收尾：`close_local` 之后，这一回合的工具不再借驱动
+        // 开新回合。
+        let mut delegation_slot: Option<std::sync::Arc<yi_agent_subagent::turn_slot::TurnSlot>> =
+            None;
+        // 驱动是一次 `run` 的，但 slot 要把它包进 `Arc<Mutex<_>>` 共享给工具集。
+        let mut delegation: Option<
+            std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+        > = None;
         let mut delegation_turn: Option<(
             std::sync::Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
             yi_agent_lifecycle::foreground::ExecutionIdentity,
@@ -3004,7 +3020,7 @@ fn run_headless(
                 driver.set_authority(authority);
             }
             let prepared = driver.prepare_turn(&turn_id_for_delegation);
-            delegation = Some(driver);
+            delegation = Some(std::sync::Arc::new(std::sync::Mutex::new(driver)));
 
             let mut registry = (*agent.tools()).clone();
             let caller = yi_agent_subagent::CallerContext::unbound();
@@ -3014,23 +3030,41 @@ fn run_headless(
                 config.sandbox,
                 config.sandbox_promotable,
             );
-            match yi_agent_subagent::delegation::install_turn_tools(
+            // `run` 只有一轮，但工具照样持 slot：准备失败只是“这次没建起来”，
+            // 调用时由 slot 再建一次，失败原因随调用返回。
+            let slot = std::sync::Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+                std::sync::Arc::clone(
+                    delegation
+                        .as_ref()
+                        .expect("the delegation driver was just stored"),
+                ),
+                turn_id_for_delegation.clone(),
+            ));
+            delegation_slot = Some(std::sync::Arc::clone(&slot));
+            // 回合末的收尾仍用原来那份 (turn, execution)；改成 slot 的 `finish`
+            // 是 Task 6 的事，这里只把签名对齐。准备成功时才有 turn 可留，
+            // `NotReady` 不在这里建立——那是第一次调用的事。
+            if let yi_agent_subagent::delegation::PreparedTurn::Ready { turn, execution } =
+                &prepared
+            {
+                delegation_turn = Some((std::sync::Arc::clone(turn), execution.clone()));
+            }
+            let failure = yi_agent_subagent::delegation::install_turn_tools(
                 &mut registry,
+                std::sync::Arc::clone(&slot),
                 prepared,
                 controller,
                 session_store
                     .as_ref()
                     .map(|store| store.thread_id().to_string()),
                 caller,
-            ) {
-                Ok(installed) => delegation_turn = Some(installed),
-                Err(failure) => {
-                    eprintln!(
-                        "[yi-agent] 本轮无法委派子 agent ({}): {}",
-                        failure.code(),
-                        failure.reason()
-                    );
-                }
+            );
+            if let Some(failure) = failure {
+                eprintln!(
+                    "[yi-agent] 本轮无法委派子 agent ({}): {}",
+                    failure.code(),
+                    failure.reason()
+                );
             }
             agent.set_tools_for_next_run(std::sync::Arc::new(registry));
         }
@@ -3053,11 +3087,17 @@ fn run_headless(
                 // next host for a turn that never ran. `joined: false` says exactly
                 // that, and the daemon keeps it as unproven rather than believing a
                 // stop nobody observed.
-                if let (Some((turn, execution)), Some(driver)) =
-                    (delegation_turn.take(), delegation.as_mut())
+                if let Some(slot) = delegation_slot.as_ref() {
+                    slot.close_local();
+                }
+                if let (Some((turn, execution)), Some(shared)) =
+                    (delegation_turn.take(), delegation.as_ref())
                 {
-                    driver.finish_turn(&turn);
-                    let _ = driver.record_stopped(&execution, false, false);
+                    let mut guard = shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.finish_turn(&turn);
+                    let _ = guard.record_stopped(&execution, false, false);
                 }
                 return 1;
             }
@@ -3086,10 +3126,13 @@ fn run_headless(
         // run was joined, and the process groups it started are gone. Reporting a
         // `false` is legitimate: the daemon then keeps the execution unproven rather
         // than believing a stop nobody saw.
-        if let (Some((turn, execution)), Some(driver)) =
-            (delegation_turn.take(), delegation.as_mut())
+        // 先本地封回合：从这里起，这一回合的工具不再发出任何写入。
+        if let Some(slot) = delegation_slot.take() {
+            slot.close_local();
+        }
+        if let (Some((turn, execution)), Some(shared)) =
+            (delegation_turn.take(), delegation.as_ref())
         {
-            driver.finish_turn(&turn);
             let joined = match run_control.as_mut() {
                 Some(control) => control
                     .stop_and_join(std::time::Duration::from_secs(2))
@@ -3108,7 +3151,12 @@ fn run_headless(
                         | yi_agent_tools::ProcessStatus::FailedToStart { .. }
                 )
             });
-            if let Err(error) = driver.record_stopped(&execution, joined, tools_stopped) {
+            // 锁在 `.await` 之后才取：guard 不能跨 await。
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.finish_turn(&turn);
+            if let Err(error) = guard.record_stopped(&execution, joined, tools_stopped) {
                 eprintln!("[yi-agent] 本轮已结束，但停止状态未能上报: {error}");
             }
         }
@@ -3813,7 +3861,9 @@ fn run_tui_agent(
             // fact about the runtime, while delegation is a fact about *this* turn.
             // Nothing is inherited, so a turn that could not prepare cannot leave a
             // hook for the next one.
-            let mut delegation: Option<yi_agent_subagent::delegation::ThreadDelegation> = None;
+            let mut delegation: Option<
+                std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+            > = None;
             // The turn's capability and execution, retired on every exit path.
             let mut delegation_turn: Option<(
                 std::sync::Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
@@ -4559,7 +4609,9 @@ fn run_tui_agent(
                 // attach time are stripped either way, so nothing keeps answering
                 // `spawn_agent` after its own turn closed.
                 let turn_id_for_delegation = format!("tui-turn-{}", uuid::Uuid::new_v4());
-                let (tool_registry, delegation_failure) = {
+                // 本回合的 slot 也从这一块里带出来：它要活到收尾，`close_local`
+                // 之后这一回合的工具不再借共享驱动开新回合。
+                let (tool_registry, delegation_failure, delegation_slot) = {
                     let mut registry = (*current_tools).clone();
                     let prepared = match foreground_root.as_ref() {
                         Some(root) => {
@@ -4606,21 +4658,49 @@ fn run_tui_agent(
                         config.sandbox,
                         config.sandbox_promotable,
                     );
-                    match yi_agent_subagent::delegation::install_turn_tools(
-                        &mut registry,
-                        prepared,
-                        delegation_controller,
-                        session_store_for_driver
-                            .as_ref()
-                            .map(|store| store.thread_id().to_string()),
-                        caller,
-                    ) {
-                        Ok(installed) => {
-                            delegation_turn = Some(installed);
-                            (registry, None)
-                        }
-                        Err(failure) => (registry, Some(failure)),
+                    // 本回合的 slot：驱动跨回合，slot 不跨。准备失败只是把 slot
+                    // 留空，工具照样装——能不能派由 daemon 在每次写入时判定。
+                    let slot = delegation.as_ref().map(|shared| {
+                        std::sync::Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+                            std::sync::Arc::clone(shared),
+                            turn_id_for_delegation.clone(),
+                        ))
+                    });
+                    // 回合末的收尾仍用原来那份 (turn, execution)；换 `finish` 是
+                    // Task 6 的事。
+                    if let yi_agent_subagent::delegation::PreparedTurn::Ready {
+                        turn, execution, ..
+                    } = &prepared
+                    {
+                        delegation_turn = Some((std::sync::Arc::clone(turn), execution.clone()));
                     }
+                    let failure = match slot.as_ref() {
+                        Some(slot) => yi_agent_subagent::delegation::install_turn_tools(
+                            &mut registry,
+                            std::sync::Arc::clone(slot),
+                            prepared,
+                            delegation_controller,
+                            session_store_for_driver
+                                .as_ref()
+                                .map(|store| store.thread_id().to_string()),
+                            caller,
+                        ),
+                        None => {
+                            // 没有驱动就没有 slot，不能凭空造一个。但装配期注册的
+                            // 旧实例仍要摘掉：它们不带回合，只会在 daemon 那边被
+                            // 拒，留下它们就还是「工具在、但永远失败」的旧形状。
+                            for name in yi_agent_subagent::delegation::DELEGATION_TOOL_NAMES {
+                                registry.remove(name);
+                            }
+                            match &prepared {
+                                yi_agent_subagent::delegation::PreparedTurn::Ready { .. } => None,
+                                yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => {
+                                    Some(failure.clone())
+                                }
+                            }
+                        }
+                    };
+                    (registry, failure, slot)
                 };
                 if let Some(failure) = &delegation_failure {
                     // A visible fact, not a silent gap: the model may still try to
@@ -4828,10 +4908,13 @@ fn run_tui_agent(
                 // A `false` is not papered over: the daemon then keeps the execution
                 // unsettled and refuses the next driver, which is the correct answer
                 // for "a process may still be writing".
-                if let (Some((turn, execution)), Some(driver)) =
-                    (delegation_turn.take(), delegation.as_mut())
+                // 先本地封回合：从这里起，这一回合的工具不再发出任何写入。
+                if let Some(slot) = delegation_slot.as_ref() {
+                    slot.close_local();
+                }
+                if let (Some((turn, execution)), Some(shared)) =
+                    (delegation_turn.take(), delegation.as_ref())
                 {
-                    driver.finish_turn(&turn);
                     let joined = match run_control.as_mut() {
                         Some(control) => control
                             .stop_and_join(std::time::Duration::from_secs(2))
@@ -4855,7 +4938,16 @@ fn run_tui_agent(
                                     | yi_agent_tools::ProcessStatus::FailedToStart { .. }
                             )
                         });
-                    if let Err(error) = driver.record_stopped(&execution, joined, tools_stopped) {
+                    // 锁只包住这两步同步调用，`guard` 在下面那个 `.await` 之前就
+                    // 已经释放（块表达式只交出一个 `Result`）。
+                    let stopped = {
+                        let mut guard = shared
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.finish_turn(&turn);
+                        guard.record_stopped(&execution, joined, tools_stopped).err()
+                    };
+                    if let Some(error) = stopped {
                         // Never silent: an unrecorded stop is the difference between
                         // "the next turn works" and "the next turn is refused as
                         // StopUnproven".
@@ -5255,7 +5347,9 @@ mod tests {
             Some("thread-tui"),
         );
 
-        let mut delegation: Option<yi_agent_subagent::delegation::ThreadDelegation> = None;
+        let mut delegation: Option<
+            std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+        > = None;
         let identities = repo.path().join(".session-identities");
 
         let first = prepare_tui_turn_delegation(
@@ -5287,6 +5381,8 @@ mod tests {
         let application_root = delegation
             .as_ref()
             .expect("the prepares built the driver")
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .root()
             .root_task_id()
             .expect("the application root is attached");

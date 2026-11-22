@@ -135,7 +135,13 @@ pub(crate) async fn run_thread_driver(
     // fact about the runtime, while delegation is re-decided every turn. A turn whose
     // preparation fails runs the conversation without delegation and says so; it does
     // not leave a hook for the next turn to inherit.
-    let mut delegation: Option<crate::server::delegation::ThreadDelegation> = None;
+    //
+    // Shared (`Arc<Mutex<..>>`) rather than owned: the driver lives across turns, but a
+    // `TurnSlot` needs to hand its own prepared turn back through the *same* driver at
+    // the end of each turn. Task 5 finishes that wiring; Task 3 only needs the shape
+    // that lets a slot be constructed here.
+    let mut delegation: Option<Arc<std::sync::Mutex<crate::server::delegation::ThreadDelegation>>> =
+        None;
 
     // 每个 thread 一个 translator:item id 带 turn_id 前缀(`item-<turn_id>-<n>`),
     // 故即便 resume 后计数器归 1,新 item 也不会与回放的历史 id 冲突。
@@ -334,11 +340,6 @@ pub(crate) async fn run_thread_driver(
         // install the tools, then announce. A client that sees `ready: true` can be
         // sure `spawn_agent` will be accepted by the daemon, and a client that sees a
         // failure gets a stable code instead of a tool that fails only when called.
-        let mut delegation_turn: Option<(
-            Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
-            yi_agent_lifecycle::foreground::ExecutionIdentity,
-        )> = None;
-        //
         // This block runs for *every* turn, root or no root. A thread without a
         // delegation root must end up with no delegation tools at all: the
         // assembly installs legacy instances, and leaving them in place would hand
@@ -349,81 +350,143 @@ pub(crate) async fn run_thread_driver(
         if delegation.is_none()
             && let Some(root) = foreground_root.as_ref()
         {
-            delegation = Some(crate::server::delegation::ThreadDelegation::for_thread(
-                Arc::clone(root),
-                &store.session_identity_directory(),
-            ));
+            delegation = Some(Arc::new(std::sync::Mutex::new(
+                crate::server::delegation::ThreadDelegation::for_thread(
+                    Arc::clone(root),
+                    &store.session_identity_directory(),
+                ),
+            )));
         }
-        // Resolve managed vs embedded *before* preparing: a guardian's refusal must
-        // be reported as such, not silently replaced by the host's own secret. Asked
-        // once per conversation, because it is a property of the host's lease rather
-        // than of the turn.
-        //
-        // The source is chosen by `authority_source`, not by whether a guardian manager
-        // happens to exist. A managed conversation has no manager of its own -- its
-        // authority was brokered by the desktop shell and lives in the root's store --
-        // so keying this off `foreground_host` left every App conversation with no
-        // recorded authority, which the daemon then refused as a self-declared
-        // identity and which removed all five delegation tools.
-        let authority_failure = match delegation.as_mut() {
-            Some(driver) if driver.authority().is_none() => {
-                // Bound first: `authority_source` borrows the root, and asking the
-                // driver inline would hand it a temporary that dies at the end of
-                // the statement.
-                let root = driver.root();
-                let source = crate::server::delegation::authority_source(
-                    Some(&root),
-                    foreground_host.as_deref(),
-                );
-                match crate::server::delegation::resolve_authority(
-                    source,
-                    &format!("app-server:{}", turn_id),
-                ) {
-                    Ok(authority) => {
-                        driver.set_authority(authority);
-                        None
-                    }
-                    Err(reason) => Some(crate::server::delegation::DelegationFailure::Unavailable(
-                        reason,
-                    )),
-                }
-            }
-            // Already authorized, or no delegation root at all.
-            _ => None,
-        };
-        let prepared = match authority_failure {
-            Some(failure) => crate::server::delegation::PreparedTurn::NotReady(failure),
-            None => delegation
-                .as_mut()
-                .map(|driver| driver.prepare_turn(&turn_id))
-                .unwrap_or_else(|| {
-                    crate::server::delegation::PreparedTurn::NotReady(
-                        crate::server::delegation::DelegationFailure::Unavailable(
-                            "this conversation has no delegation root".to_string(),
-                        ),
-                    )
-                }),
-        };
         // A fresh registry per turn, never a mutation of the one a previous
         // turn's tools still hold: that is what stops a slow call from borrowing
         // the authority of the turn that replaced it.
         let mut registry = (*agent.tools()).clone();
         let caller = yi_agent_subagent::CallerContext::unbound();
         caller.bind(agent.session_handle());
-        let failure = match yi_agent_subagent::delegation::install_turn_tools(
-            &mut registry,
-            prepared,
-            sandbox.clone(),
-            Some(thread_id.clone()),
-            caller,
-        ) {
-            Ok(installed) => {
-                delegation_turn = Some(installed);
-                None
-            }
-            // Nothing was registered, so this turn ends up with no delegation
-            // tools at all -- the honest state for a turn that could not prepare.
-            Err(failure) => Some(failure),
+        // This turn's slot. The driver outlives the turn, the slot does not.
+        //
+        // A conversation with a driver always gets a slot, even when the prepare
+        // fails: the tools stay installed and report the failure when called,
+        // because "could not prepare now" is not "this conversation may not
+        // delegate". A conversation with *no* driver gets no slot and therefore no
+        // tools -- that is the `--naked` / delegation-disabled case, which must
+        // still install nothing.
+        let slot = delegation.as_ref().map(|shared| {
+            Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+                Arc::clone(shared),
+                turn_id.clone(),
+            ))
+        });
+        // The lock is scoped to this synchronous block and never crosses `.await`:
+        // `std::sync::MutexGuard` is not `Send`, and the driver future is spawned.
+        // The block returns only plain data, so the guard is provably dead before
+        // the first `.await` below.
+        // 本回合的 slot 也要留到回合末：`close_local` 之后,这一回合的工具再也
+        // 不会借共享驱动开出第二个回合。Task 5 把它与 `finish` 一起收进 slot；
+        // 这里先只做这一步。
+        let delegation_slot = slot.clone();
+        // `delegation_turn` is the turn the prepare produced, if it produced one.
+        // A `NotReady` turn has nothing to retire, and the slot stays empty until a
+        // tool call establishes it.
+        let (delegation_turn, failure): (
+            Option<(
+                Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
+                yi_agent_lifecycle::foreground::ExecutionIdentity,
+            )>,
+            Option<crate::server::delegation::DelegationFailure>,
+        ) = {
+            let mut delegation_guard = delegation.as_ref().map(|shared| {
+                shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            });
+            // Resolve managed vs embedded *before* preparing: a guardian's refusal
+            // must be reported as such, not silently replaced by the host's own
+            // secret. Asked once per conversation, because it is a property of the
+            // host's lease rather than of the turn.
+            //
+            // The source is chosen by `authority_source`, not by whether a guardian
+            // manager happens to exist. A managed conversation has no manager of its
+            // own -- its authority was brokered by the desktop shell and lives in the
+            // root's store -- so keying this off `foreground_host` left every App
+            // conversation with no recorded authority, which the daemon then refused
+            // as a self-declared identity and which removed all five delegation tools.
+            let authority_failure = match delegation_guard.as_deref_mut() {
+                Some(driver) if driver.authority().is_none() => {
+                    // Bound first: `authority_source` borrows the root, and asking the
+                    // driver inline would hand it a temporary that dies at the end of
+                    // the statement.
+                    let root = driver.root();
+                    let source = crate::server::delegation::authority_source(
+                        Some(&root),
+                        foreground_host.as_deref(),
+                    );
+                    match crate::server::delegation::resolve_authority(
+                        source,
+                        &format!("app-server:{}", turn_id),
+                    ) {
+                        Ok(authority) => {
+                            driver.set_authority(authority);
+                            None
+                        }
+                        Err(reason) => Some(
+                            crate::server::delegation::DelegationFailure::Unavailable(reason),
+                        ),
+                    }
+                }
+                // Already authorized, or no delegation root at all.
+                _ => None,
+            };
+            let prepared = match authority_failure {
+                Some(failure) => crate::server::delegation::PreparedTurn::NotReady(failure),
+                None => delegation_guard
+                    .as_deref_mut()
+                    .map(|driver| driver.prepare_turn(&turn_id))
+                    .unwrap_or_else(|| {
+                        crate::server::delegation::PreparedTurn::NotReady(
+                            crate::server::delegation::DelegationFailure::Unavailable(
+                                "this conversation has no delegation root".to_string(),
+                            ),
+                        )
+                    }),
+            };
+            // The capability this turn *really* has, kept beside the slot exactly as
+            // before. Task 5 replaces this bookkeeping with the slot's own
+            // `finish` / `execution`; doing that here would drag the whole end-of-turn
+            // path along with it. Nothing is established eagerly: a `NotReady` slot
+            // stays empty until a tool is actually called.
+            let ready_turn = match &prepared {
+                crate::server::delegation::PreparedTurn::Ready { turn, execution } => {
+                    Some((Arc::clone(turn), execution.clone()))
+                }
+                crate::server::delegation::PreparedTurn::NotReady(_) => None,
+            };
+            let failure = match slot.as_ref() {
+                Some(slot) => yi_agent_subagent::delegation::install_turn_tools(
+                    &mut registry,
+                    Arc::clone(slot),
+                    prepared,
+                    sandbox.clone(),
+                    Some(thread_id.clone()),
+                    caller,
+                ),
+                None => {
+                    // 没有驱动就没有 slot，不能凭空造一个。但装配期注册的旧实例
+                    // 仍然必须摘掉：它们不带回合，调用只会在 daemon 那边被
+                    // `SessionIdentityRequired` 拒掉，而这正是本计划要关的洞。
+                    // 失败原因照旧上报，`ready: false` 才是诚实的状态。
+                    for name in yi_agent_subagent::delegation::DELEGATION_TOOL_NAMES {
+                        registry.remove(name);
+                    }
+                    match &prepared {
+                        crate::server::delegation::PreparedTurn::Ready { .. } => None,
+                        crate::server::delegation::PreparedTurn::NotReady(failure) => {
+                            Some(failure.clone())
+                        }
+                    }
+                }
+            };
+            (ready_turn, failure)
         };
         agent.set_tools_for_next_run(Arc::new(registry));
         let notification = crate::protocol::Notification::DelegationStatusUpdated {
@@ -449,29 +512,50 @@ pub(crate) async fn run_thread_driver(
         // answer for "a process may still be writing".
         macro_rules! finish_delegation {
             ($run:expr, $before:expr) => {
-                if let (Some((turn, execution)), Some(driver)) =
-                    (delegation_turn.as_ref(), delegation.as_mut())
+                // 先本地封回合：从这里起，这一回合的工具不再发出任何写入。同步、
+                // 不取锁、不 await，因此与下面那段互不干扰。
+                if let Some(slot) = delegation_slot.as_ref() {
+                    slot.close_local();
+                }
+                // `joined` is computed before the lock is taken: `stop_and_join` is
+                // an `.await`, and a `std::sync::MutexGuard` must never cross one.
+                if let (Some((turn, execution)), Some(shared)) =
+                    (delegation_turn.as_ref(), delegation.as_ref())
                 {
-                    driver.finish_turn(turn);
-                    // `joined` is an observation, so it may only be claimed when the
-                    // control we hold really joined. Two cases are honestly *not*
-                    // joined:
-                    //
-                    // * `run_tracked_blocks` failed, so no control exists -- the
-                    //   execution never started, and "joined" would describe a task
-                    //   that was never created;
-                    // * `stop_and_join` returned an error (the root panicked), so the
-                    //   join has no result to point at.
-                    //
-                    // Reporting `joined: false` leaves the execution unsettled, which
-                    // is the correct answer: a later driver is refused instead of
-                    // being told a process that may still be writing is gone.
                     let joined = match $run.as_mut() {
                         Some(run) => run.stop_and_join(Duration::from_secs(2)).await.is_ok(),
                         None => false,
                     };
                     let tools_stopped = tools_stopped_since(&process_manager, $before);
-                    if let Err(error) = driver.record_stopped(execution, joined, tools_stopped) {
+                    // The guard is dropped *inside* this block, before the `.await`
+                    // below. `std::sync::MutexGuard` is not `Send`, and the driver
+                    // future is spawned, so holding it into the notification would
+                    // make the whole driver non-`Send`.
+                    let stopped = {
+                        let mut delegation_guard = shared
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let driver = &mut *delegation_guard;
+                        driver.finish_turn(turn);
+                        // `joined` is an observation, so it may only be claimed when
+                        // the control we hold really joined. Two cases are honestly
+                        // *not* joined:
+                        //
+                        // * `run_tracked_blocks` failed, so no control exists -- the
+                        //   execution never started, and "joined" would describe a
+                        //   task that was never created;
+                        // * `stop_and_join` returned an error (the root panicked), so
+                        //   the join has no result to point at.
+                        //
+                        // Reporting `joined: false` leaves the execution unsettled,
+                        // which is the correct answer: a later driver is refused
+                        // instead of being told a process that may still be writing
+                        // is gone.
+                        driver
+                            .record_stopped(execution, joined, tools_stopped)
+                            .err()
+                    };
+                    if let Some(error) = stopped {
                         // Never silent: a stop that could not be reported is the
                         // difference between "the next turn works" and "the next
                         // turn is refused as StopUnproven".

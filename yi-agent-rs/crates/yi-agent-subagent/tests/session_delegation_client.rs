@@ -144,6 +144,37 @@ fn attach_container(
     .expect("the container attaches")
 }
 
+/// A slot already holding one prepared turn, for the tool-set tests.
+///
+/// `TurnSlot::for_test` is `#[cfg(test)] pub(crate)` inside the crate, so an
+/// integration test builds a slot the production way and then seeds it: the
+/// prepare callback stays unused because `seed` fills the cell first.
+fn slot_with_turn(
+    turn: Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
+    execution: yi_agent_lifecycle::foreground::ExecutionIdentity,
+    directory: &Path,
+) -> Arc<yi_agent_subagent::turn_slot::TurnSlot> {
+    let root = ThreadRoot::new(
+        RuntimeBinding::fixed(RuntimeHandle {
+            socket_path: std::path::PathBuf::from("/nonexistent/yi-agent-slot.sock"),
+            workspace_root: directory.to_path_buf(),
+            session_id: "slot-seed-session".to_string(),
+            task_id: "slot-seed-task".to_string(),
+            capability: "slot-seed-capability".to_string(),
+        }),
+        "slot-seed-thread",
+        directory.to_path_buf(),
+        Vec::new(),
+    );
+    let driver = yi_agent_subagent::delegation::ThreadDelegation::for_thread(root, directory);
+    let slot = Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+        Arc::new(std::sync::Mutex::new(driver)),
+        turn.context().turn_id.clone(),
+    ));
+    slot.seed(yi_agent_subagent::delegation::PreparedTurn::Ready { turn, execution });
+    slot
+}
+
 /// The whole point: a `stalled` history must not stop a conversation delegating.
 ///
 /// The stored digest is written by the *first* attach, before any reply is read,
@@ -248,11 +279,11 @@ async fn session_delegation_lifecycle_delayed_old_tool_cannot_borrow_new_turn() 
 
     // Turn A: the tool set a slow model call would be holding while it thinks.
     let turn_a = Arc::new(host.begin_turn("turn-a").unwrap());
-    host.register_execution("turn-a").unwrap();
+    let execution_a = host.register_execution("turn-a").unwrap();
     let mut tools_a = ToolRegistry::new();
     register_session_turn_tools(
         &mut tools_a,
-        Arc::clone(&turn_a),
+        slot_with_turn(Arc::clone(&turn_a), execution_a, directory.path()),
         yi_agent_tools::SandboxController::new(
             yi_agent_core::autonomy::YoloSwitch::new(false),
             yi_agent_tools::SandboxMode::WorkspaceWrite,
@@ -293,11 +324,12 @@ async fn session_delegation_lifecycle_delayed_old_tool_cannot_borrow_new_turn() 
     );
 
     // B opens -- and B gets a tool set of its own.
-    let turn_b = host.begin_turn("turn-b").unwrap();
+    let turn_b = Arc::new(host.begin_turn("turn-b").unwrap());
+    let execution_b = host.register_execution("turn-b").unwrap();
     let mut tools_b = ToolRegistry::new();
     register_session_turn_tools(
         &mut tools_b,
-        Arc::new(turn_b),
+        slot_with_turn(Arc::clone(&turn_b), execution_b, directory.path()),
         yi_agent_tools::SandboxController::new(
             yi_agent_core::autonomy::YoloSwitch::new(false),
             yi_agent_tools::SandboxMode::WorkspaceWrite,
@@ -1046,5 +1078,21 @@ fn session_delegation_lifecycle_a_managed_container_attach_presents_the_brokered
     assert_eq!(
         attachment.root_id, root_id,
         "the container must be the root the guardian authorized"
+    );
+}
+
+/// S7: only "provably never reached a daemon" may be retried. A lost reply may
+/// already have started a child, so re-sending it would create a second one.
+#[test]
+fn session_spawn_always_available_only_connect_is_retryable_after_repair() {
+    use yi_agent_subagent::session_delegation::SessionClientError;
+
+    assert!(
+        SessionClientError::Connect("connection refused".into()).never_reached_a_daemon(),
+        "a refused connect wrote nothing, so a repair + one retry is safe"
+    );
+    assert!(
+        !SessionClientError::Transport("the reply was lost".into()).never_reached_a_daemon(),
+        "a lost reply may already have been applied: it must never be replayed"
     );
 }
