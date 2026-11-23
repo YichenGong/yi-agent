@@ -1803,6 +1803,40 @@ impl RuntimeCoordinator {
         objective: String,
     ) -> Result<(), RuntimeCoordinatorError> {
         self.authorize_application_root(session, root_task, capability)?;
+        // 会话容器的墓碑与历史状态是两件事：关闭是永久拒绝，历史只是证据。
+        // 子 agent（Execution）不查容器记录，保持原有行为。
+        let (role, closed) = {
+            let repository = self
+                .repository
+                .lock()
+                .expect("runtime repository mutex poisoned");
+            // A missing row defaults to `Execution`, mirroring the two sibling
+            // role lookups below (`authorize_container_write` and
+            // `authorize_issued_session_turn`). `authorize_application_root`
+            // already required the row, so this default is unreachable in
+            // practice; it is here so this site cannot silently disagree with
+            // the rest of the file about what a missing row means.
+            let role = repository
+                .task_role(root_task)
+                .or_else(|error| match error {
+                    RepositoryError::TaskNotFound { .. } => Ok(TaskRole::Execution),
+                    other => Err(other),
+                })?;
+            let closed = if role == TaskRole::SessionContainer {
+                repository
+                    .session_container(root_task)?
+                    .is_some_and(|record| record.closed)
+            } else {
+                false
+            };
+            (role, closed)
+        };
+        if role == TaskRole::SessionContainer && closed {
+            return Err(RuntimeCoordinatorError::SessionDelegation {
+                code: yi_agent_lifecycle::session_delegation::SessionFailureCode::SessionClosed,
+                reason: format!("session {} is closed", root_task),
+            });
+        }
         let attempt = {
             let supervisor = self.supervisor(session)?;
             let supervisor = supervisor.lock().await;
@@ -1833,6 +1867,23 @@ impl RuntimeCoordinator {
             .expect("runtime repository mutex poisoned")
             .task_state(root_task)?;
         match current_state.as_str() {
+            // 容器：历史状态只意味着「上一回合是怎么结束的」，不是「这个容器还在
+            // 跑 worker」。它必须在 `"running"` / `"paused"` 之前匹配，否则
+            // `paused`（`detach_application_root` 会写、re-attach 不清）会把历史
+            // 改写成 `running` 并动 attempt —— 那正是本任务禁止的。这里只设
+            // objective：不写库、不转状态、不开 attempt，也不碰
+            // `sync_foreground_root_running`。
+            _ if role == TaskRole::SessionContainer => {
+                supervisor
+                    .set_objective(root_task, objective)
+                    .map_err(RuntimeCoordinatorError::Supervisor)?;
+                Ok(())
+            }
+            // 只有 Execution 会走到这里：容器已经被上面那条 arm 接走了。
+            // 不设 objective 是有意的 —— 第一回合拥有 objective，attempt 一旦
+            // 开始跑，它的目标就是不可变的（见 `application_root_activation_keeps_the_first_objective`：
+            // 第二次 activation 的 objective 不覆盖第一次）。容器没有这个语义：
+            // 它的 objective 是「本回合的委派上下文」，所以每次 activation 都更新。
             "running" => {
                 sync_foreground_root_running(&mut supervisor, root_task)?;
                 Ok(())

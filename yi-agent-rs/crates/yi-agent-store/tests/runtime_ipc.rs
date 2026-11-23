@@ -16,6 +16,7 @@ use yi_agent_core::subagent::worker::{
     WorkerWorkspace, WorkerWorkspaceProvider,
 };
 use yi_agent_core::{AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, TaskId};
+use yi_agent_lifecycle::session_delegation::SessionFailureCode;
 use yi_agent_store::ipc::{
     Daemon, IpcErrorCode, IpcRequest, IpcResponse, PROTOCOL_VERSION, SubscriptionFilters,
     send_request, send_request_with_version, subscribe, subscribe_with_filters,
@@ -24,6 +25,7 @@ use yi_agent_store::repository::{
     RepositoryError, RuntimeCursorState, RuntimeEvent, RuntimeRepository,
 };
 use yi_agent_store::runtime::RuntimeCoordinator;
+use yi_agent_store::runtime::RuntimeCoordinatorError;
 
 struct RecordingWorkerFactory;
 
@@ -1837,12 +1839,16 @@ fn detached_paused_application_root_can_reattach_activate_and_spawn() {
         .unwrap(),
         IpcResponse::TaskSpawned { .. }
     ));
+    // Activation of a container updates the in-memory objective only: the
+    // detached turn's `paused` row is history and stays exactly as the detach
+    // wrote it. (Before this rule the `paused` arm rewrote it to `running`.)
     assert_eq!(
         RuntimeRepository::open(&database)
             .unwrap()
             .task_state(&reattached_root.parse().unwrap())
             .unwrap(),
-        "running"
+        "paused",
+        "a re-attached paused container must keep its history"
     );
 }
 
@@ -7336,5 +7342,314 @@ fn a_managed_daemon_still_refuses_a_project_attach_that_names_no_client() {
         code,
         IpcErrorCode::Internal,
         "an unattributed attach must still be refused (message: {message:?})"
+    );
+}
+
+/// S1: a container whose history says `stalled` must still be activatable, and
+/// activation must leave every historical fact untouched.
+#[test]
+fn session_spawn_always_available_stalled_container_activates_without_rewriting_history() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let (daemon, _starts) = application_root_daemon(&directory, &database);
+    let workspace = std::path::PathBuf::from("/tmp/yi-agent-test-project");
+
+    let IpcResponse::ApplicationRootAttached {
+        session_id,
+        root_task_id,
+        message_capability,
+        ..
+    } = send_request(
+        daemon.socket_path(),
+        IpcRequest::AttachApplicationRoot {
+            idempotency_key: "always-available-stalled".into(),
+            workspace,
+            extra_roots: Vec::new(),
+            client_run_id: None,
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected application root attachment");
+    };
+
+    // Rewrite history to `stalled` behind the daemon's back, the way a previous
+    // crashed turn left it. This is evidence, not a gate.
+    let before = read_container_history(&database, &root_task_id);
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET state_json = 'stalled' WHERE id = ?1",
+            rusqlite::params![root_task_id],
+        )
+        .unwrap();
+    let stalled = read_container_history(&database, &root_task_id);
+    assert_eq!(stalled.0, "stalled");
+
+    assert_eq!(
+        send_request(
+            daemon.socket_path(),
+            IpcRequest::ActivateApplicationRoot {
+                session_id,
+                root_task_id: root_task_id.clone(),
+                capability: message_capability,
+                objective: "resume after a stall".into(),
+            },
+        )
+        .unwrap(),
+        IpcResponse::ApplicationRootActivated,
+        "a stalled container must activate: history is evidence, not a gate"
+    );
+
+    assert_eq!(
+        read_container_history(&database, &root_task_id),
+        stalled,
+        "activation must not rewrite state_json, delivery_json, or the attempt"
+    );
+    assert_ne!(before, stalled);
+}
+
+/// Reads `(state_json, delivery_json, active_attempt_id, terminal_json)` for a
+/// container, so the assertion covers every fact activation must leave alone.
+fn read_container_history(
+    database: &std::path::Path,
+    root_task_id: &str,
+) -> (String, String, String, Option<String>) {
+    let connection = rusqlite::Connection::open(database).unwrap();
+    let (state, delivery, attempt): (String, String, String) = connection
+        .query_row(
+            "SELECT state_json, delivery_json, active_attempt_id FROM tasks WHERE id = ?1",
+            rusqlite::params![root_task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let terminal: Option<String> = connection
+        .query_row(
+            "SELECT terminal_json FROM attempts WHERE id = ?1",
+            rusqlite::params![attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    (state, delivery, attempt, terminal)
+}
+/// S2: the tombstone is a permanent refusal, and activation is the newest place
+/// that must honour it.
+#[test]
+fn session_spawn_always_available_closed_container_refuses_activation() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let (daemon, _starts) = application_root_daemon(&directory, &database);
+    let workspace = std::path::PathBuf::from("/tmp/yi-agent-test-project");
+
+    let IpcResponse::ApplicationRootAttached {
+        session_id,
+        root_task_id,
+        message_capability,
+        ..
+    } = send_request(
+        daemon.socket_path(),
+        IpcRequest::AttachApplicationRoot {
+            idempotency_key: "always-available-closed".into(),
+            workspace,
+            extra_roots: Vec::new(),
+            client_run_id: None,
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected application root attachment");
+    };
+
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE session_containers SET closed = 1 WHERE root_task_id = ?1",
+            rusqlite::params![root_task_id],
+        )
+        .unwrap();
+
+    // 线上只能看到框架的稳定错误码：`ActivateApplicationRoot` 的 arm 仍走
+    // `error_response`，`error_response` 刻意剥离原因（避免泄漏仓储/实现细节），
+    // 所以 `SessionClosed` 不会出现在 frame 里。这里断言的是「被拒」这个事实。
+    let response = send_request(
+        daemon.socket_path(),
+        IpcRequest::ActivateApplicationRoot {
+            session_id: session_id.clone(),
+            root_task_id: root_task_id.clone(),
+            capability: message_capability.clone(),
+            objective: "must not activate".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(response, IpcResponse::Error { .. }),
+        "a closed container must be refused on the wire, got {response:?}"
+    );
+
+    // 拒绝的**种类**只能在协调器边界上看到，而 Task 1 的契约正是这条类型化错误：
+    // 关闭必须报 `SessionDelegation { code: SessionClosed }`，不是笼统的 Supervisor。
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let error = runtime
+        .block_on(daemon.coordinator_for_test().activate_application_root(
+            &session_id.parse().unwrap(),
+            &root_task_id.parse().unwrap(),
+            &message_capability,
+            "must not activate".into(),
+        ))
+        .expect_err("a closed container must refuse activation");
+    match error {
+        RuntimeCoordinatorError::SessionDelegation { code, reason } => {
+            assert_eq!(
+                code,
+                SessionFailureCode::SessionClosed,
+                "a closed container must refuse with SessionClosed, got {code:?}: {reason}"
+            );
+        }
+        other => panic!("a closed container must be a typed SessionClosed refusal, got {other}"),
+    }
+}
+
+/// S3: an execution root keeps its old refusal. Only containers got the new
+/// "history is not a gate" rule.
+#[test]
+fn session_spawn_always_available_execution_root_still_refuses_terminal_activation() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let (daemon, _starts) = application_root_daemon(&directory, &database);
+    let workspace = std::path::PathBuf::from("/tmp/yi-agent-test-project");
+    let IpcResponse::ApplicationRootAttached {
+        session_id,
+        root_task_id,
+        message_capability,
+        ..
+    } = send_request(
+        daemon.socket_path(),
+        IpcRequest::AttachApplicationRoot {
+            idempotency_key: "always-available-exec".into(),
+            workspace,
+            extra_roots: Vec::new(),
+            client_run_id: None,
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected application root attachment");
+    };
+
+    // Turn the row into an execution-shaped task: no container record, terminal.
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute(
+            "UPDATE tasks SET role = 'execution', state_json = 'completed' WHERE id = ?1",
+            rusqlite::params![root_task_id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "DELETE FROM session_containers WHERE root_task_id = ?1",
+            rusqlite::params![root_task_id],
+        )
+        .unwrap();
+
+    let response = send_request(
+        daemon.socket_path(),
+        IpcRequest::ActivateApplicationRoot {
+            session_id: session_id.clone(),
+            root_task_id: root_task_id.clone(),
+            capability: message_capability.clone(),
+            objective: "must not activate".into(),
+        },
+    )
+    .unwrap();
+    // 与 S2 同理：原因在线上被剥离，只能看到框架错误码；这里在协调器边界读回
+    // 原句，证明 Execution 走的仍是老的 Supervisor 拒绝，没被容器分流顺手放宽。
+    let IpcResponse::Error { code, .. } = response else {
+        panic!("an execution root must keep its terminal refusal, got {response:?}");
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let error = runtime
+        .block_on(daemon.coordinator_for_test().activate_application_root(
+            &session_id.parse().unwrap(),
+            &root_task_id.parse().unwrap(),
+            &message_capability,
+            "must not activate".into(),
+        ))
+        .expect_err("an execution root must keep its terminal refusal");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("cannot be activated"),
+        "an execution root keeps its terminal refusal, got {code}: {rendered}"
+    );
+}
+
+/// S4: `paused` is a reachable container history (`detach_application_root`
+/// writes it and a re-attach never clears it). It is evidence like every other
+/// historical state, so activation must not rewrite it or reopen the attempt.
+#[test]
+fn session_spawn_always_available_paused_container_activates_without_rewriting_history() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let (daemon, _starts) = application_root_daemon(&directory, &database);
+    let workspace = std::path::PathBuf::from("/tmp/yi-agent-test-project");
+
+    let IpcResponse::ApplicationRootAttached {
+        session_id,
+        root_task_id,
+        message_capability,
+        ..
+    } = send_request(
+        daemon.socket_path(),
+        IpcRequest::AttachApplicationRoot {
+            idempotency_key: "always-available-paused".into(),
+            workspace,
+            extra_roots: Vec::new(),
+            client_run_id: None,
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected application root attachment");
+    };
+
+    // `paused`, plus a distinctive `delivery_json` that neither the old
+    // `"paused"` arm nor `activate_application_root_once` may touch. Written
+    // behind the daemon's back, the way a previous detach left it.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET state_json = 'paused', delivery_json = '{\"objective\":\"detached turn\"}'
+             WHERE id = ?1",
+            rusqlite::params![root_task_id],
+        )
+        .unwrap();
+    let paused = read_container_history(&database, &root_task_id);
+    assert_eq!(paused.0, "paused");
+    assert_eq!(paused.1, "{\"objective\":\"detached turn\"}");
+
+    assert_eq!(
+        send_request(
+            daemon.socket_path(),
+            IpcRequest::ActivateApplicationRoot {
+                session_id,
+                root_task_id: root_task_id.clone(),
+                capability: message_capability,
+                objective: "resume a detached turn".into(),
+            },
+        )
+        .unwrap(),
+        IpcResponse::ApplicationRootActivated,
+        "a paused container must activate: history is evidence, not a gate"
+    );
+
+    assert_eq!(
+        read_container_history(&database, &root_task_id),
+        paused,
+        "activation must not rewrite a paused container's state_json, delivery_json, or attempt"
     );
 }

@@ -35,7 +35,7 @@ use yi_agent_lifecycle::foreground::{
     EvidenceSource, ExecutionIdentity, ForegroundFence, RootRef, SecretCapability, StopEvidence,
 };
 use yi_agent_lifecycle::session_delegation::{
-    SessionFailure, SessionIdentity, session_resume_digest,
+    SessionFailure, SessionIdentity, SessionTurn, session_resume_digest,
 };
 
 /// Why a turn could not be prepared for delegation.
@@ -149,34 +149,48 @@ pub const DELEGATION_TOOL_NAMES: [&str; 5] = [
     "cancel_agent",
 ];
 
-/// Installs a turn's capability into `registry`, replacing whatever was there.
+/// 摘掉五个委派工具，并把这次 `prepared` 已经确定的失败原样交出。
 ///
-/// Takes the prepared turn by value so a `NotReady` cannot be mistaken for one
-/// that is merely unused: on failure nothing is registered and the conversation
-/// runs with no delegation tools at all.
-pub fn install_turn_tools(
+/// 会话没有委派驱动时用它（`--naked`、用户显式禁用委派）：没有驱动就没有 slot，
+/// 不能凭空造一个，但装配期注册的旧实例仍必须摘掉——它们不带回合，调用只会在
+/// daemon 那边被 `SessionIdentityRequired` 拒掉。失败照旧上报，`ready: false` 才是
+/// 诚实的状态。
+///
+/// 调用方只有两个：app-server（`turn_driver.rs`）与 TUI（`main.rs`）。headless
+/// 的 `run` 没有这条路径：整段装配被 `if let Some(runtime) = headless_runtime_ref`
+/// 门住，没有运行时，装配期也不会注册委派工具，因此无物可摘。
+pub fn strip_turn_tools(
     registry: &mut yi_agent_core::ToolRegistry,
-    prepared: PreparedTurn,
-    controller: yi_agent_tools::SandboxController,
-    thread_id: Option<String>,
-    caller: crate::CallerContext,
-) -> Result<(Arc<SessionTurnClient>, ExecutionIdentity), DelegationFailure> {
+    prepared: &PreparedTurn,
+) -> Option<DelegationFailure> {
     for name in DELEGATION_TOOL_NAMES {
         registry.remove(name);
     }
     match prepared {
-        PreparedTurn::Ready { turn, execution } => {
-            crate::register_session_turn_tools(
-                registry,
-                Arc::clone(&turn),
-                controller,
-                thread_id,
-                caller,
-            );
-            Ok((turn, execution))
-        }
-        PreparedTurn::NotReady(failure) => Err(failure),
+        PreparedTurn::Ready { .. } => None,
+        PreparedTurn::NotReady(failure) => Some(failure.clone()),
     }
+}
+
+/// Installs this turn's delegation tools, replacing whatever was there.
+///
+/// 摘掉旧实例是必须的：clone 来的实例绑的是上一回合的 slot。但**摘完一定重新装**，
+/// 无论 `prepared` 成不成功——工具的“在不在”不表达“能不能派”，后者由 daemon 在
+/// 每次写入时判定。失败只作为返回值上报。
+pub fn install_turn_tools(
+    registry: &mut yi_agent_core::ToolRegistry,
+    slot: std::sync::Arc<crate::turn_slot::TurnSlot>,
+    prepared: PreparedTurn,
+    controller: yi_agent_tools::SandboxController,
+    thread_id: Option<String>,
+    caller: crate::CallerContext,
+) -> Option<DelegationFailure> {
+    // 先按引用分离“有没有失败”，再把 prepared 交给 slot——不能 match 后再 move，
+    // 那样 `prepared` 已经被移动进 match 的臂里。
+    let failure = strip_turn_tools(registry, &prepared);
+    slot.seed(prepared);
+    crate::register_session_turn_tools(registry, slot, controller, thread_id, caller);
+    failure
 }
 
 /// The delegation driver for one conversation.
@@ -195,7 +209,12 @@ pub struct ThreadDelegation {
     /// Set when a turn closed locally but the daemon never confirmed it. Until it
     /// is cleared, a new turn must not open: two open turns for one conversation
     /// would let the older one's tools keep writing.
-    unconfirmed_turn: Option<String>,
+    ///
+    /// Kept as the whole [`SessionTurn`], not just its id: `EndSessionTurn` takes
+    /// that structure, so re-sending the same close on confirmation needs the turn
+    /// exactly as it was opened. An id alone would demand a `turn_by_id` lookup
+    /// that does not exist.
+    unconfirmed_turn: Option<SessionTurn>,
     /// Set once a guardian refused this host. Kept so later turns do not keep
     /// asking, and so the refusal is reported instead of silently degrading.
     refused: Option<String>,
@@ -284,12 +303,15 @@ impl ThreadDelegation {
     /// No recorded authority means an embedded deployment: the host's own resume
     /// secret is the identity, which is what a TUI or a daemon worker has.
     pub fn prepare_turn(&mut self, turn_id: &str) -> PreparedTurn {
-        if let Some(unclosed) = self.unconfirmed_turn.as_deref() {
+        if let Some(unclosed) = self.unconfirmed_turn.as_ref() {
             // Never open a second turn while the previous one is unaccounted for:
             // its tools may still be mid-call, and the daemon would replace it
-            // underneath them.
+            // underneath them. This is a *retryable* gate, not a permanent one:
+            // `confirm_previous_close` clears it. A guardian refusal below is the
+            // opposite -- a decision, never retried.
             return PreparedTurn::NotReady(DelegationFailure::Unavailable(format!(
-                "turn {unclosed} was never confirmed closed"
+                "turn {} was never confirmed closed",
+                unclosed.turn_id
             )));
         }
         // A guardian that refused is a decision about this host, not a missing
@@ -412,10 +434,31 @@ impl ThreadDelegation {
                 execution,
             }),
             Err(error) => {
-                // The turn opened but cannot be accounted for: close it, so a
-                // registered-nothing turn does not linger as an open write window.
+                // 回合已经开了，却无法登记：就地关掉，别让一个“什么都没登记”的
+                // 回合留成写入窗口。
                 turn.close_locally();
-                let _ = host.finish_turn(&turn);
+                match host.finish_turn(&turn) {
+                    Ok(()) => {}
+                    Err(close_error) => {
+                        // 关闭也没确认（I4）：别把这颗失败丢掉。`SessionHost::unclosed`
+                        // 现在是一道永久闸门——`begin_turn` 见到它就拒——而 daemon 层的
+                        // `confirm_previous_close` 够不着它（driver 层的
+                        // `unconfirmed_turn` 这时还是 `None`）。丢掉这里，本进程往后
+                        // 每一个回合都会被这道闸门挡住，正是 Task 4 要清掉的那一类
+                        // “一条丢掉的回执毒死整个进程”。
+                        //
+                        // 记在 driver 层，`confirm_previous_close` 就能按同样的
+                        // `EndSessionTurn` 幂等语义重试一次。返回的仍是调用方要看的
+                        // 那个登记失败，关闭本身的不确定另走日志，不改变错误种类。
+                        self.unconfirmed_turn = Some(turn.context().clone());
+                        tracing::warn!(
+                            thread_id = %self.root.thread_id(),
+                            turn_id = %turn.context().turn_id,
+                            error = %close_error,
+                            "the daemon did not confirm the close of an unregistered turn"
+                        );
+                    }
+                }
                 Err(error)
             }
         }
@@ -479,7 +522,7 @@ impl ThreadDelegation {
         match host.finish_turn(turn) {
             Ok(()) => self.unconfirmed_turn = None,
             Err(error) => {
-                self.unconfirmed_turn = Some(turn.context().turn_id.clone());
+                self.unconfirmed_turn = Some(turn.context().clone());
                 tracing::warn!(
                     thread_id = %self.root.thread_id(),
                     turn_id = %turn.context().turn_id,
@@ -487,6 +530,46 @@ impl ThreadDelegation {
                     "the daemon did not confirm this turn's close"
                 );
             }
+        }
+    }
+
+    /// Whether the last turn's close was never confirmed by the daemon.
+    ///
+    /// Same question as [`SessionHost::has_unconfirmed_turn`] at the driver level;
+    /// both are kept, because a host can be rebuilt (a new daemon generation) while
+    /// the driver is what survives across turns.
+    pub fn has_unconfirmed_turn(&self) -> bool {
+        self.unconfirmed_turn.is_some()
+    }
+
+    /// 给上一回合那次未确认的关闭一次确认机会。
+    ///
+    /// `unconfirmed_turn` 原本没有清除路径：一旦置上，本进程内所有后续回合都会在
+    /// `prepare_turn` 开头被拒。而 daemon 的 `end_session_turn` 对已经关闭或不存在的
+    /// 回合都返回 `Ok`（`session_delegation.rs:463-478` 的 `let Some(open) = ... else
+    /// { return Ok(()) }`），所以这里重发同一请求是幂等且安全的。仍然不确认时保留
+    /// 该值，让调用方拿到结构化原因，而不是假装成功。
+    ///
+    /// 只重发 `EndSessionTurn`，绝不重发 `BeginSessionTurn`：后者会铸出一个新的回合
+    /// 权威，那才是真正的副作用。
+    pub fn confirm_previous_close(&mut self) -> Result<(), DelegationFailure> {
+        let Some(turn) = self.unconfirmed_turn.clone() else {
+            return Ok(());
+        };
+        let Some(host) = self.host.as_mut() else {
+            // 没有 host 就没有可发的关闭请求；但这次“未确认”并不因此变成永久阻断，
+            // 下一回合建立 host 后仍会再试一次。
+            return Err(DelegationFailure::Unavailable(
+                "no session host is prepared, so a close cannot be confirmed".to_string(),
+            ));
+        };
+        match host.end_turn(&turn) {
+            Ok(()) => {
+                self.unconfirmed_turn = None;
+                Ok(())
+            }
+            // 失败时保留：下一次确认还能再试，而不是把这次“仍然没确认”当成已清空。
+            Err(error) => Err(DelegationFailure::from_client(error)),
         }
     }
 
@@ -634,5 +717,139 @@ mod tests {
             "never inside the transcripts a fork copies"
         );
         assert_eq!(store.load_or_create("thread-1").expect("stable"), secret);
+    }
+
+    /// S4: a turn that could not prepare still offers all five tools, and each of
+    /// them answers through *this* turn's slot -- not through whatever the registry
+    /// held before.
+    ///
+    /// 前半段（工具在）钉的是“准备失败不删工具”；后半段钉的是结果：宿主克隆来
+    /// 的注册表里还留着上一回合的五个实例，装完之后任何一个名字都不能再落到旧
+    /// 实例上（否则就是本计划要关的跨回合泄漏）。
+    ///
+    /// 注意这后半段断言的是**结果**而不是机制：`register` 是覆盖式写入，所以
+    /// 只“装”不“摘”也能让这条观测成立。真正单独钉住“摘”的是同模块里
+    /// `session_spawn_always_available_strip_removes_every_delegation_tool`——
+    /// 没有那一步时，一个安装路径漏装的名字会让旧实例继续留在表里。
+    ///
+    /// 放在本 crate 的测试模块里，而不是 `tests/` 下：`TurnSlot::for_test` 是
+    /// `#[cfg(test)] pub(crate)`，集成测试看不到它，也不该为了测试把它放成生产 API。
+    #[tokio::test]
+    async fn session_spawn_always_available_tools_survive_a_failed_prepare() {
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        // 上一回合留下的五个实例：每个都带着一句独有的标记错误，只要调用打到
+        // 它们身上就一定会被认出来。
+        for name in DELEGATION_TOOL_NAMES {
+            registry.register(Arc::new(DummyDelegationTool { name }));
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = crate::turn_slot::TurnSlot::for_test(Arc::clone(&calls), "daemon is down");
+        let failure = install_turn_tools(
+            &mut registry,
+            Arc::clone(&slot),
+            PreparedTurn::NotReady(DelegationFailure::Unavailable("daemon is down".into())),
+            yi_agent_tools::SandboxController::new(
+                yi_agent_core::autonomy::YoloSwitch::new(false),
+                yi_agent_tools::SandboxMode::ReadOnly,
+                false,
+            ),
+            None,
+            crate::CallerContext::unbound(),
+        );
+        assert!(failure.is_some(), "the failure is still reported");
+        // 1) 五个名字都还在：准备失败不删工具。
+        for name in DELEGATION_TOOL_NAMES {
+            assert!(
+                registry.get(name).is_some(),
+                "{name} must remain in the registry after a failed prepare"
+            );
+        }
+        // 2) 而且没有一个还是旧的：本轮 slot 先本地关上，五个工具都该给出
+        //    `stale_turn`，而不是上一回合那个标记错误。
+        slot.close_local();
+        for name in DELEGATION_TOOL_NAMES {
+            let tool = registry.get(name).expect("asserted just above");
+            let result = tool.call(serde_json::json!({})).await;
+            assert!(result.is_error, "{name} on a closed slot must be an error");
+            let text = format!("{:?}", result.content);
+            assert!(
+                text.contains("stale_turn"),
+                "{name} must go through this turn's slot, not the previous \
+                 turn's instance; got {text}"
+            );
+            assert!(
+                !text.contains(DummyDelegationTool::MARKER),
+                "{name} is still the previous turn's instance: {text}"
+            );
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a closed slot must not prepare, so the dummy instances were never \
+             the ones answering"
+        );
+    }
+
+    /// 直接钉住“先摘”：`install_turn_tools` 的第一步必须让五个名字离开注册表。
+    ///
+    /// 这条不能用“装完之后旧实例还在不在”来替代：`register` 是覆盖式写入，
+    /// 顺序换成“先装后摘”或“干脆不摘”都可能被那条结果断言放过。这里只看
+    /// `strip_turn_tools` 自己的效果——摘干净的注册表里五个名字一个都不剩。
+    #[test]
+    fn session_spawn_always_available_strip_removes_every_delegation_tool() {
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        for name in DELEGATION_TOOL_NAMES {
+            registry.register(Arc::new(DummyDelegationTool { name }));
+        }
+        // 一个不属于委派集的工具，用它证明摘不是“清空注册表”。
+        registry.register(Arc::new(DummyDelegationTool {
+            name: "read_file_unrelated",
+        }));
+        let failure = strip_turn_tools(
+            &mut registry,
+            &PreparedTurn::NotReady(DelegationFailure::Unavailable("daemon is down".into())),
+        );
+        assert!(
+            failure.is_some(),
+            "the prepare failure is still reported when the tools are stripped"
+        );
+        for name in DELEGATION_TOOL_NAMES {
+            assert!(
+                registry.get(name).is_none(),
+                "{name} must be stripped, not merely overwritten"
+            );
+        }
+        assert!(
+            registry.get("read_file_unrelated").is_some(),
+            "stripping must not touch tools outside the delegation set"
+        );
+    }
+
+    /// 上一回合留下的委派实例：一被调用就报出独有的标记错误。
+    struct DummyDelegationTool {
+        name: &'static str,
+    }
+
+    impl DummyDelegationTool {
+        const MARKER: &'static str = "previous-turn instance";
+    }
+
+    #[async_trait::async_trait]
+    impl yi_agent_core::Tool for DummyDelegationTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "a delegation tool left over from a previous turn"
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        async fn call(&self, _args: serde_json::Value) -> yi_agent_core::ToolResult {
+            yi_agent_core::ToolResult::error(format!("{} {}", Self::MARKER, self.name))
+        }
     }
 }

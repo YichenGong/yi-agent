@@ -388,3 +388,132 @@ fn session_delegation_lifecycle_restarted_host_still_spawns_in_the_same_conversa
         "resuming must adopt the conversation's container, not create another"
     );
 }
+
+/// Runs one `sqlite3` statement against the runtime database and returns stdout.
+///
+/// 本 crate 刻意没有 `rusqlite`（见 `tests/model_catalog_live_reload_e2e.rs` 开头的
+/// 说明），既有的 `tests/managed_production_integration.rs` 也是这么读库的。
+/// 直接读文件而不是走 IPC：断言的对象是「落盘的历史」，经进程查询可能被内存掩盖。
+fn sqlite(database: &std::path::Path, statement: &str) -> String {
+    let output = Command::new("sqlite3")
+        .arg(database)
+        .arg(statement)
+        .output()
+        .expect("sqlite3 must be installed; the assertion is about durable rows");
+    assert!(
+        output.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// S1 + S6 end to end: a container whose row says `stalled` still spawns.
+///
+/// The history is written directly into the database, because that is the only
+/// way to express "a previous process left this conversation stalled" without
+/// waiting for a real watchdog. Everything after that line is a real run of the
+/// real binary against the enforcing daemon.
+#[test]
+fn session_spawn_always_available_stalled_headless_container_still_spawns() {
+    let directory = tempfile::Builder::new()
+        .prefix("sdl-always")
+        .tempdir_in("/private/tmp")
+        .expect("a temp dir");
+    let gateway = SpawnGateway::start();
+    let runtime = directory.path().join("runtime");
+
+    // 第一次 run 建立容器（只关心它把容器写下来，不要求这一步 spawn 成功）。
+    let first = run_headless_once(directory.path(), &gateway, PARENT_SPAWN_ONCE, None);
+    assert!(
+        first.status.success(),
+        "first run stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let database = runtime_database(&runtime);
+    let root_task_id = sqlite(
+        &database,
+        "SELECT id FROM tasks WHERE role = 'session_container' LIMIT 1;",
+    );
+    assert!(
+        !root_task_id.is_empty(),
+        "the first run persisted one container"
+    );
+    // 把历史改成「上一次以 stalled 结束」。这正是真实的重启会留下的行：
+    // 探测者把上一回合判成停滞，而容器本身仍然开着。
+    sqlite(
+        &database,
+        &format!("UPDATE tasks SET state_json = 'stalled' WHERE id = '{root_task_id}';"),
+    );
+    let before = sqlite(
+        &database,
+        &format!(
+            "SELECT state_json || '|' || active_attempt_id FROM tasks WHERE id = '{root_task_id}';"
+        ),
+    );
+    assert!(
+        before.starts_with("stalled|"),
+        "history is evidence, and a test may write it: {before}"
+    );
+
+    // 续同一个会话再跑一次：这一步在旧实现上会因为 activation 被拒而丢掉工作。
+    let thread_id = yi_agent_app_server::thread_store::ThreadStore::new(directory.path())
+        .list()
+        .expect("list conversations")
+        .into_iter()
+        .next()
+        .map(|meta| meta.thread_id)
+        .expect("the first run wrote a conversation");
+    let second = run_headless_once(
+        directory.path(),
+        &gateway,
+        PARENT_SPAWN_AGAIN,
+        Some(&thread_id),
+    );
+    // 仅「spawn 成功」不足以证明修好了：工具会在首次调用时惰性建立回合，
+    // 所以 activation 被拒的旧实现也能跑完这一轮。要让这条测试真的成为回归
+    // 证据，必须钉住「daemon 接受了 activation」——旧实现正是在这里拒绝的。
+    let second_stderr = String::from_utf8_lossy(&second.stderr).to_string();
+    assert!(
+        second.status.success(),
+        "a stalled container must not abort the run; stderr: {second_stderr}"
+    );
+    assert!(
+        !second_stderr.contains("cannot be activated from state"),
+        "the daemon must accept activation of a container whose history says stalled; \
+         stderr: {second_stderr}"
+    );
+    let stdout_text = String::from_utf8_lossy(&second.stdout).to_string();
+    let events = common::parse_events(&stdout_text);
+    let spawn_results: Vec<_> = events
+        .iter()
+        .filter_map(|event| event.get("ToolResult"))
+        .filter(|result| result.to_string().contains("spawn"))
+        .collect();
+    assert!(
+        !spawn_results.is_empty(),
+        "the resumed run executed no spawn at all; stdout:\n{stdout_text}"
+    );
+    let refused: Vec<_> = spawn_results
+        .iter()
+        .filter(|result| result["result"]["is_error"] == serde_json::Value::Bool(true))
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "a stalled container must still delegate; the daemon refused: {refused:?}"
+    );
+
+    // 历史必须原样留着：activation 只在内存里设 objective，不写库、不转状态、
+    // 不动 active attempt。
+    let after = sqlite(
+        &database,
+        &format!(
+            "SELECT state_json || '|' || active_attempt_id FROM tasks WHERE id = '{root_task_id}';"
+        ),
+    );
+    assert_eq!(
+        after, before,
+        "activation must not rewrite state_json or the active attempt"
+    );
+}

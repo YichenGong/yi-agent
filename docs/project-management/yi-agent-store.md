@@ -76,3 +76,8 @@ yi-agent 的会话持久化 crate。目标是保存和恢复 `yi-agent-core::Ses
   `cargo nextest run --all-features -p yi-agent-store --test runtime_ipc`（118 passed，
   真实 socket 用例 `a_managed_daemon_admits_a_project_attach_over_the_wire_when_it_names_its_client`
   改用 `ClientLeased` 复现真实帧序）
+- [x] `activate_application_root` 按角色分流终态 — `runtime.rs`
+  `activate_application_root` / `sync_foreground_root_running`：`SessionContainer` 只拒
+  `SessionClosed`，终态返回成功且只更新内存 objective（不写 `tasks.state_json`、
+  不追加 attempt）；`Execution` 终态仍报原错误。验证
+  `cargo nextest run --all-features -p yi-agent-store -E 'test(session_spawn_always_available)'`

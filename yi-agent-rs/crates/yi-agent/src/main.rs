@@ -2121,18 +2121,27 @@ fn foreground_root_for_run(
 /// standing up the whole event loop.
 fn prepare_tui_turn_delegation(
     root: Arc<yi_agent_subagent::thread_root::ThreadRoot>,
-    delegation: &mut Option<yi_agent_subagent::delegation::ThreadDelegation>,
+    delegation: &mut Option<
+        std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+    >,
     identity_directory: &std::path::Path,
     turn_id: &str,
     authority: impl FnOnce() -> Option<yi_agent_subagent::thread_root::ForegroundAuthority>,
 ) -> yi_agent_subagent::delegation::PreparedTurn {
     if delegation.is_none() {
-        *delegation = Some(yi_agent_subagent::delegation::ThreadDelegation::for_thread(
-            Arc::clone(&root),
-            identity_directory,
-        ));
+        *delegation = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            yi_agent_subagent::delegation::ThreadDelegation::for_thread(
+                Arc::clone(&root),
+                identity_directory,
+            ),
+        )));
     }
-    let driver = delegation.as_mut().expect("just built");
+    // 锁只包住同步的 prepare：本函数是同步的，guard 不会跨 await。
+    let mut driver = delegation
+        .as_ref()
+        .expect("just built")
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if driver.authority().is_none()
         && let Some(authority) = authority()
     {
@@ -2827,7 +2836,10 @@ fn run_headless(
         {
             report_reclaimed_orphans_to_stderr(reclaimed);
         }
-        activate_headless_runtime_root(&runtime, &prompt_text)?;
+        if let Err(error) = activate_headless_runtime_root(&runtime, &prompt_text) {
+            // `run` 是一次性调用：不因激活失败丢掉整轮。工具常驻，调用时报告原因。
+            eprintln!("[yi-agent] 子 agent 运行时未激活: {error}");
+        }
         Some(runtime)
     } else {
         None
@@ -2932,11 +2944,15 @@ fn run_headless(
         // capability lives in this turn's tool set and is retired when the run ends,
         // which is what stops a slow call from spawning after the process is done.
         let turn_id_for_delegation = format!("run-turn-{}", uuid::Uuid::new_v4());
-        let mut delegation: Option<yi_agent_subagent::delegation::ThreadDelegation> = None;
-        let mut delegation_turn: Option<(
-            std::sync::Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
-            yi_agent_lifecycle::foreground::ExecutionIdentity,
-        )> = None;
+        // 本回合的 slot 要活到收尾：`close_local` 之后，这一回合的工具不再借驱动
+        // 开新回合。它同时也是这回合唯一的能力凭证——宿主不再并行持有一份
+        // `(turn, execution)`，收尾与停止证明都从 slot 取。
+        let mut delegation_slot: Option<std::sync::Arc<yi_agent_subagent::turn_slot::TurnSlot>> =
+            None;
+        // 驱动是一次 `run` 的，但 slot 要把它包进 `Arc<Mutex<_>>` 共享给工具集。
+        let mut delegation: Option<
+            std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+        > = None;
         if let Some(runtime) = headless_runtime_ref {
             // A managed run already holds the root its authority names; rebuilding one
             // here would re-attach the conversation under the stable `thread:<id>` key,
@@ -3004,7 +3020,7 @@ fn run_headless(
                 driver.set_authority(authority);
             }
             let prepared = driver.prepare_turn(&turn_id_for_delegation);
-            delegation = Some(driver);
+            delegation = Some(std::sync::Arc::new(std::sync::Mutex::new(driver)));
 
             let mut registry = (*agent.tools()).clone();
             let caller = yi_agent_subagent::CallerContext::unbound();
@@ -3014,23 +3030,36 @@ fn run_headless(
                 config.sandbox,
                 config.sandbox_promotable,
             );
-            match yi_agent_subagent::delegation::install_turn_tools(
+            // `run` 只有一轮，但工具照样持 slot：准备失败只是“这次没建起来”，
+            // 调用时由 slot 再建一次，失败原因随调用返回。
+            let slot = std::sync::Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+                std::sync::Arc::clone(
+                    delegation
+                        .as_ref()
+                        .expect("the delegation driver was just stored"),
+                ),
+                turn_id_for_delegation.clone(),
+            ));
+            delegation_slot = Some(std::sync::Arc::clone(&slot));
+            // 不在这里额外留一份 `(turn, execution)`：turn 与执行身份都是 slot 的
+            // 私有状态，回合末统一经 `slot.finish` / `slot.execution()` 取，否则
+            // 两份状态一旦不一致，就会出现「关掉的不是记着的那一个」。
+            let failure = yi_agent_subagent::delegation::install_turn_tools(
                 &mut registry,
+                std::sync::Arc::clone(&slot),
                 prepared,
                 controller,
                 session_store
                     .as_ref()
                     .map(|store| store.thread_id().to_string()),
                 caller,
-            ) {
-                Ok(installed) => delegation_turn = Some(installed),
-                Err(failure) => {
-                    eprintln!(
-                        "[yi-agent] 本轮无法委派子 agent ({}): {}",
-                        failure.code(),
-                        failure.reason()
-                    );
-                }
+            );
+            if let Some(failure) = failure {
+                eprintln!(
+                    "[yi-agent] 本轮无法委派子 agent ({}): {}",
+                    failure.code(),
+                    failure.reason()
+                );
             }
             agent.set_tools_for_next_run(std::sync::Arc::new(registry));
         }
@@ -3053,11 +3082,18 @@ fn run_headless(
                 // next host for a turn that never ran. `joined: false` says exactly
                 // that, and the daemon keeps it as unproven rather than believing a
                 // stop nobody observed.
-                if let (Some((turn, execution)), Some(driver)) =
-                    (delegation_turn.take(), delegation.as_mut())
-                {
-                    driver.finish_turn(&turn);
-                    let _ = driver.record_stopped(&execution, false, false);
+                if let (Some(slot), Some(shared)) = (delegation_slot.take(), delegation.as_ref()) {
+                    slot.close_local();
+                    // 锁在下面那个 `.await`（没有）—— 这里全是同步调用，guard 只
+                    // 包住 finish 与 record_stopped，不跨 await。
+                    let mut guard = shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let execution = slot.execution();
+                    slot.finish(&mut guard);
+                    if let Some(execution) = execution {
+                        let _ = guard.record_stopped(&execution, false, false);
+                    }
                 }
                 return 1;
             }
@@ -3086,30 +3122,40 @@ fn run_headless(
         // run was joined, and the process groups it started are gone. Reporting a
         // `false` is legitimate: the daemon then keeps the execution unproven rather
         // than believing a stop nobody saw.
-        if let (Some((turn, execution)), Some(driver)) =
-            (delegation_turn.take(), delegation.as_mut())
-        {
-            driver.finish_turn(&turn);
-            let joined = match run_control.as_mut() {
-                Some(control) => control
-                    .stop_and_join(std::time::Duration::from_secs(2))
-                    .await
-                    .is_ok(),
-                None => false,
-            };
-            let tools_stopped = process_manager.list().iter().all(|process| {
-                if processes_at_start.contains(&process.process_id) {
-                    return true;
+        // 先本地封回合：从这里起，这一回合的工具不再发出任何写入。
+        if let Some(slot) = delegation_slot.take() {
+            slot.close_local();
+            if let Some(shared) = delegation.as_ref() {
+                let joined = match run_control.as_mut() {
+                    Some(control) => control
+                        .stop_and_join(std::time::Duration::from_secs(2))
+                        .await
+                        .is_ok(),
+                    None => false,
+                };
+                let tools_stopped = process_manager.list().iter().all(|process| {
+                    if processes_at_start.contains(&process.process_id) {
+                        return true;
+                    }
+                    matches!(
+                        process.status,
+                        yi_agent_tools::ProcessStatus::Exited { .. }
+                            | yi_agent_tools::ProcessStatus::Killed
+                            | yi_agent_tools::ProcessStatus::FailedToStart { .. }
+                    )
+                });
+                // 锁在 `.await` 之后才取：guard 不能跨 await。执行身份也从 slot 取，
+                // 与 `finish` 看的是同一个 turn。
+                let mut guard = shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let execution = slot.execution();
+                slot.finish(&mut guard);
+                if let Some(execution) = execution
+                    && let Err(error) = guard.record_stopped(&execution, joined, tools_stopped)
+                {
+                    eprintln!("[yi-agent] 本轮已结束，但停止状态未能上报: {error}");
                 }
-                matches!(
-                    process.status,
-                    yi_agent_tools::ProcessStatus::Exited { .. }
-                        | yi_agent_tools::ProcessStatus::Killed
-                        | yi_agent_tools::ProcessStatus::FailedToStart { .. }
-                )
-            });
-            if let Err(error) = driver.record_stopped(&execution, joined, tools_stopped) {
-                eprintln!("[yi-agent] 本轮已结束，但停止状态未能上报: {error}");
             }
         }
 
@@ -3813,12 +3859,9 @@ fn run_tui_agent(
             // fact about the runtime, while delegation is a fact about *this* turn.
             // Nothing is inherited, so a turn that could not prepare cannot leave a
             // hook for the next one.
-            let mut delegation: Option<yi_agent_subagent::delegation::ThreadDelegation> = None;
-            // The turn's capability and execution, retired on every exit path.
-            let mut delegation_turn: Option<(
-                std::sync::Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
-                yi_agent_lifecycle::foreground::ExecutionIdentity,
-            )> = None;
+            let mut delegation: Option<
+                std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+            > = None;
             // 跨轮存活：committed 累计要连续，重建会把用量断在每轮边界上。
             // 跨轮存活：committed 累计要连续，重建会把用量断在每轮边界上。
             let mut turn_log = crate::turn_log::TurnLog::new(session_store_for_driver.as_ref().map(
@@ -4477,22 +4520,29 @@ fn run_tui_agent(
                 if !root_activated {
                     if let Some(TuiRuntimeSession::Attached(attached)) =
                         current_runtime.as_ref()
-                        && let Err(error) = activate_tui_runtime_root(
+                    {
+                        match activate_tui_runtime_root(
                             &attached.socket_path,
                             &attached.attached_root,
                             &text,
                         ) {
-                            let cause = error.to_string();
-                            tracing::warn!(
-                                %cause,
-                                "could not activate TUI runtime root; continuing without delegation"
-                            );
-                            let _ = agent_tx
-                                .send(runtime_unavailable_event("runtime activation", cause))
-                                .await;
-                            continue;
+                            Ok(()) => root_activated = true,
+                            Err(error) => {
+                                // 激活失败是诊断，不是丢 prompt 的理由：工具已常驻，
+                                // 调用时经 slot 自愈；下一回合仍会重试 activation。
+                                let cause = error.to_string();
+                                tracing::warn!(
+                                    %cause,
+                                    "could not activate TUI runtime root; continuing with this prompt"
+                                );
+                                let _ = agent_tx
+                                    .send(runtime_unavailable_event("runtime activation", cause))
+                                    .await;
+                            }
                         }
-                    root_activated = true;
+                    } else {
+                        root_activated = true;
+                    }
                 }
 
                 // Foreground activity is opened for this turn before any work runs,
@@ -4559,7 +4609,11 @@ fn run_tui_agent(
                 // attach time are stripped either way, so nothing keeps answering
                 // `spawn_agent` after its own turn closed.
                 let turn_id_for_delegation = format!("tui-turn-{}", uuid::Uuid::new_v4());
-                let (tool_registry, delegation_failure) = {
+                // 本回合的 slot 也从这一块里带出来：它要活到收尾，`close_local`
+                // 之后这一回合的工具不再借共享驱动开新回合。
+                // 本回合的 slot 是唯一的能力凭证：turn 与执行身份都是它的私有状态，
+                // 收尾从它取，宿主不再并行维护一份。
+                let (tool_registry, delegation_failure, mut delegation_slot) = {
                     let mut registry = (*current_tools).clone();
                     let prepared = match foreground_root.as_ref() {
                         Some(root) => {
@@ -4606,21 +4660,35 @@ fn run_tui_agent(
                         config.sandbox,
                         config.sandbox_promotable,
                     );
-                    match yi_agent_subagent::delegation::install_turn_tools(
-                        &mut registry,
-                        prepared,
-                        delegation_controller,
-                        session_store_for_driver
-                            .as_ref()
-                            .map(|store| store.thread_id().to_string()),
-                        caller,
-                    ) {
-                        Ok(installed) => {
-                            delegation_turn = Some(installed);
-                            (registry, None)
+                    // 本回合的 slot：驱动跨回合，slot 不跨。准备失败只是把 slot
+                    // 留空，工具照样装——能不能派由 daemon 在每次写入时判定。
+                    let slot = delegation.as_ref().map(|shared| {
+                        std::sync::Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+                            std::sync::Arc::clone(shared),
+                            turn_id_for_delegation.clone(),
+                        ))
+                    });
+                    // 不额外留 `(turn, execution)`：turn 与执行身份都是 slot 的私有
+                    // 状态，收尾统一经 `slot.finish` / `slot.execution()` 取。
+                    let failure = match slot.as_ref() {
+                        Some(slot) => yi_agent_subagent::delegation::install_turn_tools(
+                            &mut registry,
+                            std::sync::Arc::clone(slot),
+                            prepared,
+                            delegation_controller,
+                            session_store_for_driver
+                                .as_ref()
+                                .map(|store| store.thread_id().to_string()),
+                            caller,
+                        ),
+                        None => {
+                            // 没有驱动就没有 slot，不能凭空造一个。但装配期注册的
+                            // 旧实例仍要摘掉：它们不带回合，只会在 daemon 那边被
+                            // 拒，留下它们就还是「工具在、但永远失败」的旧形状。
+                            yi_agent_subagent::delegation::strip_turn_tools(&mut registry, &prepared)
                         }
-                        Err(failure) => (registry, Some(failure)),
-                    }
+                    };
+                    (registry, failure, slot)
                 };
                 if let Some(failure) = &delegation_failure {
                     // A visible fact, not a silent gap: the model may still try to
@@ -4828,50 +4896,68 @@ fn run_tui_agent(
                 // A `false` is not papered over: the daemon then keeps the execution
                 // unsettled and refuses the next driver, which is the correct answer
                 // for "a process may still be writing".
-                if let (Some((turn, execution)), Some(driver)) =
-                    (delegation_turn.take(), delegation.as_mut())
-                {
-                    driver.finish_turn(&turn);
-                    let joined = match run_control.as_mut() {
-                        Some(control) => control
-                            .stop_and_join(std::time::Duration::from_secs(2))
-                            .await
-                            .is_ok(),
-                        // The run never started, so no control exists and no join can
-                        // be claimed: `true` would describe a task that was never made.
-                        None => false,
-                    };
-                    let tools_stopped = process_manager_for_driver
-                        .list()
-                        .iter()
-                        .all(|process| {
-                            if processes_at_start.contains(&process.process_id) {
-                                return true;
+                // 先本地封回合：从这里起，这一回合的工具不再发出任何写入。
+                if let Some(slot) = delegation_slot.take() {
+                    slot.close_local();
+                    if let Some(shared) = delegation.as_ref() {
+                        let joined = match run_control.as_mut() {
+                            Some(control) => control
+                                .stop_and_join(std::time::Duration::from_secs(2))
+                                .await
+                                .is_ok(),
+                            // The run never started, so no control exists and no join
+                            // can be claimed: `true` would describe a task that was
+                            // never made.
+                            None => false,
+                        };
+                        let tools_stopped = process_manager_for_driver
+                            .list()
+                            .iter()
+                            .all(|process| {
+                                if processes_at_start.contains(&process.process_id) {
+                                    return true;
+                                }
+                                matches!(
+                                    process.status,
+                                    yi_agent_tools::ProcessStatus::Exited { .. }
+                                        | yi_agent_tools::ProcessStatus::Killed
+                                        | yi_agent_tools::ProcessStatus::FailedToStart { .. }
+                                )
+                            });
+                        // 锁只包住这几步同步调用，`guard` 在下面那个 `.await` 之前
+                        // 就已经释放（块表达式只交出一个 `Result`）。执行身份从
+                        // slot 取，与 `finish` 看的是同一个 turn。
+                        let stopped = {
+                            let mut guard = shared
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let execution = slot.execution();
+                            slot.finish(&mut guard);
+                            match execution {
+                                Some(execution) => {
+                                    guard.record_stopped(&execution, joined, tools_stopped).err()
+                                }
+                                None => None,
                             }
-                            matches!(
-                                process.status,
-                                yi_agent_tools::ProcessStatus::Exited { .. }
-                                    | yi_agent_tools::ProcessStatus::Killed
-                                    | yi_agent_tools::ProcessStatus::FailedToStart { .. }
-                            )
-                        });
-                    if let Err(error) = driver.record_stopped(&execution, joined, tools_stopped) {
-                        // Never silent: an unrecorded stop is the difference between
-                        // "the next turn works" and "the next turn is refused as
-                        // StopUnproven".
-                        tracing::warn!(
-                            turn_id = %turn.context().turn_id,
-                            %error,
-                            "the turn closed but its execution stop was not recorded"
-                        );
-                        let _ = agent_tx
-                            .send(yi_agent_core::AgentEvent::Notice {
-                                level: yi_agent_core::NoticeLevel::Warn,
-                                text: format!(
-                                    "本轮已结束，但停止状态未能上报给 daemon: {error}"
-                                ),
-                            })
-                            .await;
+                        };
+                        if let Some(error) = stopped {
+                            // Never silent: an unrecorded stop is the difference
+                            // between "the next turn works" and "the next turn is
+                            // refused as StopUnproven".
+                            tracing::warn!(
+                                turn_id = %slot.turn_id(),
+                                %error,
+                                "the turn closed but its execution stop was not recorded"
+                            );
+                            let _ = agent_tx
+                                .send(yi_agent_core::AgentEvent::Notice {
+                                    level: yi_agent_core::NoticeLevel::Warn,
+                                    text: format!(
+                                        "本轮已结束，但停止状态未能上报给 daemon: {error}"
+                                    ),
+                                })
+                                .await;
+                        }
                     }
                 }
                 is_running_clone.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -5255,7 +5341,9 @@ mod tests {
             Some("thread-tui"),
         );
 
-        let mut delegation: Option<yi_agent_subagent::delegation::ThreadDelegation> = None;
+        let mut delegation: Option<
+            std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+        > = None;
         let identities = repo.path().join(".session-identities");
 
         let first = prepare_tui_turn_delegation(
@@ -5287,6 +5375,8 @@ mod tests {
         let application_root = delegation
             .as_ref()
             .expect("the prepares built the driver")
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .root()
             .root_task_id()
             .expect("the application root is attached");
@@ -8425,5 +8515,89 @@ mod tests {
                 "{name} must call its managed dispatch before starting a daemon"
             );
         }
+    }
+
+    /// S8: a failed session activation is a diagnostic, never a reason to drop the
+    /// user's prompt or abort a one-shot run.
+    #[test]
+    fn session_spawn_always_available_hosts_keep_the_prompt_on_activation_failure() {
+        let source = include_str!("main.rs");
+
+        // 正向断言：旧文案「continuing without delegation」正是丢 prompt 的那条路径。
+        // 断言它已经消失、新文案存在，比「截一段文本里没有 continue」可靠得多
+        // （截取式断言很容易变成恒真）。
+        // 片段拼接：字面量写全会让这条断言匹配到它自己的源码。
+        let dropped = [
+            "could not activate TUI runtime root; continuing ",
+            "without delegation",
+        ]
+        .concat();
+        assert!(
+            !source.contains(&dropped),
+            "the old branch dropped the prompt; it must be gone"
+        );
+        assert!(
+            source.contains("could not activate TUI runtime root; continuing with this prompt"),
+            "the TUI must warn and then carry on with the prompt it already has"
+        );
+
+        // headless：不能再 `?` 掉整轮。
+        let headless = source
+            .split("fn run_headless(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("run_headless exists");
+        assert!(
+            !headless.contains("activate_headless_runtime_root(&runtime, &prompt_text)?;"),
+            "a failed headless activation must not abort the run"
+        );
+        assert!(
+            headless.contains(
+                "if let Err(error) = activate_headless_runtime_root(&runtime, &prompt_text)"
+            ),
+            "the headless activation failure must be handled, not propagated"
+        );
+    }
+
+    /// S9: the "tools are always installed" rule is about sessions that *have* a
+    /// delegation driver. A user who turned delegation off must still get no tools:
+    /// there is no driver to install them from, and that gate stays where it is.
+    #[test]
+    fn session_spawn_always_available_disabled_delegation_installs_no_tools() {
+        let source = include_str!("main.rs");
+        assert!(
+            source.contains("if subagents {"),
+            "headless must still gate the whole runtime on `--subagents`"
+        );
+        assert!(
+            source.contains("RuntimePreference::Never => RuntimeStartupIntent::DisabledNotice"),
+            "TUI `never` must still produce a notice instead of a runtime"
+        );
+    }
+
+    /// S10: the CLI's two hosts install through the one shared function, and neither
+    /// keeps a "failed prepare means no tools" branch.
+    #[test]
+    fn session_spawn_always_available_all_hosts_use_the_same_installer() {
+        let cli = include_str!("main.rs");
+        let installs = cli
+            .matches("yi_agent_subagent::delegation::install_turn_tools")
+            .count();
+        assert!(
+            installs >= 2,
+            "both the TUI and `run` paths must install through the shared function, found {installs}"
+        );
+        for needle in [
+            "fn prepare_tui_turn_delegation",
+            "fn build_headless_root_tools",
+        ] {
+            assert!(cli.contains(needle), "entry point missing: {needle}");
+        }
+        // 片段拼接，避免这条断言匹配到它自己的源码。
+        let skipped = ["Err(failure) => delegation", "_turn = None"].concat();
+        assert!(
+            !cli.contains(&skipped),
+            "a failed prepare must never skip installing the tools"
+        );
     }
 }

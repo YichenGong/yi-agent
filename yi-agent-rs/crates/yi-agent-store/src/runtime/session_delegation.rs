@@ -624,6 +624,14 @@ impl RuntimeCoordinator {
     /// secret to be one this daemon minted, whose fence still names the live
     /// binding and this generation. A replacement driver mints a new binding
     /// epoch, which invalidates every older turn secret by construction.
+    ///
+    /// This is the **daemon-side read gate**, and it is the reason a closed turn
+    /// client can still send a read (`SessionTurnClient::send_read`). It is not a
+    /// statement about the tool layer: the five delegation tools take their turn
+    /// from a per-turn `TurnSlot`, and once that slot is closed `acquire()` returns
+    /// `StaleTurn` locally, before any request reaches this check (spec §3.2:
+    /// 回合结束时关闭（本地先封），之后任何调用只能得到 `StaleTurn`). Narrow the
+    /// resumability argument to the read path it actually describes.
     pub(crate) fn is_issued_session_turn(
         &self,
         root_task_id: &TaskId,

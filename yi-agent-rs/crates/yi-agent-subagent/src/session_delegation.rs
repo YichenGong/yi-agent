@@ -202,8 +202,10 @@ pub struct SessionHost {
     /// The last turn this host opened and could not prove closed.
     ///
     /// A host that begins a new turn while this is set would be running two turns
-    /// for one conversation, so it refuses instead.
-    unclosed: Mutex<Option<String>>,
+    /// for one conversation, so it refuses instead. The whole [`SessionTurn`] is
+    /// kept, not just its id: confirming the close re-sends that exact structure,
+    /// and an id alone would need a lookup that does not exist.
+    unclosed: Mutex<Option<SessionTurn>>,
 }
 
 impl SessionHost {
@@ -350,7 +352,8 @@ impl SessionHost {
             .unclosed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .as_ref()
+            .map(|turn| turn.turn_id.clone())
         {
             // Refusing beats opening a second turn: the previous one's tools could
             // still be mid-call, and the daemon would replace it underneath them.
@@ -396,19 +399,41 @@ impl SessionHost {
         Ok(SessionTurnClient::new(handle, turn))
     }
 
-    /// Closes a turn. The local side closes first, always.
+    /// 关掉一个回合。本地一侧永远先关。
     ///
-    /// A transport failure here leaves the turn *unknown*, not open: the host
-    /// refuses to begin another turn until it is proven closed, because that is
-    /// the only safe reading of "we could not tell".
+    /// 这里的传输失败意味着这个回合的状态 *未知*，而不是开着：在它能被证明关掉
+    /// 之前，这个宿主不会开下一个回合——对“我们判断不出来”而言，这是唯一安全的
+    /// 读法。
     pub fn finish_turn(&mut self, turn: &SessionTurnClient) -> Result<(), SessionClientError> {
         turn.close_locally();
         let handle = turn.handle();
+        self.close_turn(&handle.socket_path, turn.context())
+    }
+
+    /// Closes a turn we only carry the durable record of.
+    ///
+    /// `end_session_turn` 对已关闭或不存在的回合都返回 `Ok`，所以这是在“本进程
+    /// 不确定上次是否关成功”时唯一安全的确认方式。它是幂等的：重发同一个请求
+    /// 不会铸出新的权威，因此可以放心用来清除“未确认的关闭”。
+    pub fn end_turn(&mut self, turn: &SessionTurn) -> Result<(), SessionClientError> {
+        // 打在容器 socket、以容器 `task_id` 为身份（`container_handle`），而不是
+        // `ThreadRoot` 的 handle：后者对 TUI/`run` 来说是应用根，另一个任务。
+        let handle = self.container_handle()?;
+        self.close_turn(&handle.socket_path, turn)
+    }
+
+    /// 这是唯一的关闭路径：把结果记进 `unclosed`，并映射响应。
+    ///
+    /// 两个入口只差在用什么 handle 发送，所以共用一份函数体，才能保证 `finish_turn`
+    /// 与 `end_turn` 对“什么算已确认”不会各说一套。
+    fn close_turn(
+        &mut self,
+        socket_path: &std::path::Path,
+        turn: &SessionTurn,
+    ) -> Result<(), SessionClientError> {
         match send_request(
-            &handle.socket_path,
-            IpcRequest::EndSessionTurn {
-                turn: turn.context().clone(),
-            },
+            socket_path,
+            IpcRequest::EndSessionTurn { turn: turn.clone() },
         ) {
             Ok(IpcResponse::SessionTurnClosed) => {
                 *self
@@ -423,16 +448,14 @@ impl SessionHost {
                 *self
                     .unclosed
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                    Some(turn.context().turn_id.clone());
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(turn.clone());
                 Err(failure_from_response(response))
             }
             Err(error) => {
                 *self
                     .unclosed
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                    Some(turn.context().turn_id.clone());
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(turn.clone());
                 Err(self.transport_failure(&error))
             }
         }
@@ -709,10 +732,21 @@ impl SessionTurnClient {
 
     /// Sends one read-only request, even after this turn was closed.
     ///
-    /// Reads are deliberately not gated on "still open": a run that ended must
-    /// still be able to read the results of the children it started, otherwise a
-    /// finished turn would make its own work unreadable. The daemon re-checks the
-    /// secret against the live binding, so a replaced driver's turn still fails.
+    /// This is the **client/daemon** layer, and it is narrower than it looks: a
+    /// closed turn may still *send* a read, because the daemon is the one that
+    /// decides, and it decides from the secret rather than from "still open" --
+    /// `is_issued_session_turn` only requires a secret this daemon minted, whose
+    /// fence still names the live binding and this generation. That is what makes
+    /// a conversation resumable instead of amnesiac: a run that ended can still
+    /// read the results of the children it started, and a replaced driver's turn
+    /// still fails because the new binding epoch invalidates every older secret.
+    ///
+    /// It does **not** mean the tool layer keeps working after a turn ends. The
+    /// five delegation tools get their turn from a `TurnSlot`, and spec §3.2 is
+    /// explicit: 回合结束时关闭（本地先封），之后任何调用只能得到 `StaleTurn`.
+    /// So `acquire()` refuses once the slot is closed, and `send_read` is never
+    /// reached -- this method's guarantee is about the client, not about what a
+    /// finished turn's tools may still do.
     pub fn send_read(
         &self,
         build: impl Fn(&RuntimeHandle, &SessionTurn) -> IpcRequest,

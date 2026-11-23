@@ -135,7 +135,12 @@ pub(crate) async fn run_thread_driver(
     // fact about the runtime, while delegation is re-decided every turn. A turn whose
     // preparation fails runs the conversation without delegation and says so; it does
     // not leave a hook for the next turn to inherit.
-    let mut delegation: Option<crate::server::delegation::ThreadDelegation> = None;
+    //
+    // 用共享的 `Arc<Mutex<..>>` 而不是独占的驱动：驱动跨回合存活，而 `TurnSlot`
+    // 需要在每个回合末把自己的 turn 交回**同一份**驱动。Task 5 会补上这条接线；
+    // Task 3 只需要这个形状，好让 slot 能在这里构造出来。
+    let mut delegation: Option<Arc<std::sync::Mutex<crate::server::delegation::ThreadDelegation>>> =
+        None;
 
     // 每个 thread 一个 translator:item id 带 turn_id 前缀(`item-<turn_id>-<n>`),
     // 故即便 resume 后计数器归 1,新 item 也不会与回放的历史 id 冲突。
@@ -330,100 +335,135 @@ pub(crate) async fn run_thread_driver(
             }
         }
 
-        // Delegation for this turn. Order is deliberate: prepare/begin first, then
-        // install the tools, then announce. A client that sees `ready: true` can be
-        // sure `spawn_agent` will be accepted by the daemon, and a client that sees a
-        // failure gets a stable code instead of a tool that fails only when called.
-        let mut delegation_turn: Option<(
-            Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
-            yi_agent_lifecycle::foreground::ExecutionIdentity,
-        )> = None;
-        //
-        // This block runs for *every* turn, root or no root. A thread without a
-        // delegation root must end up with no delegation tools at all: the
-        // assembly installs legacy instances, and leaving them in place would hand
-        // the model a `spawn_agent` that still answers -- the very "a settled
-        // history stopped delegation, yet the tools kept working" hole this change
-        // closes. The status is announced either way, so "I have no delegation" is
-        // a visible fact rather than a silent gap.
+        // 本回合的委派。顺序是刻意的：先 prepare/begin，再装工具，最后通报。客户端
+        // 看到 `ready: true`，就可以确定 `spawn_agent` 会被 daemon 接受。prepare 失败
+        // 时工具照旧装着，失败只作为数据返回；稳定码要等调用时由 slot 交给模型——
+        // 这是本次改动的要点，“这次没准备好”并不等于“这个会话不许委派”。
+        // 这段每个回合都跑，有没有 root 都跑。没有委派 root 的线程必须一个委派工具
+        // 都不剩：装配期注册的旧实例不带回合，留着就等于给模型一个“还能应答”的
+        // `spawn_agent`，而这正是本次要堵的洞——历史终结了委派，工具却还在应答。
+        // 两种情况下状态都会通报，所以“我没有委派”是可见的事实，而不是静默的缺口。
         if delegation.is_none()
             && let Some(root) = foreground_root.as_ref()
         {
-            delegation = Some(crate::server::delegation::ThreadDelegation::for_thread(
-                Arc::clone(root),
-                &store.session_identity_directory(),
-            ));
+            delegation = Some(Arc::new(std::sync::Mutex::new(
+                crate::server::delegation::ThreadDelegation::for_thread(
+                    Arc::clone(root),
+                    &store.session_identity_directory(),
+                ),
+            )));
         }
-        // Resolve managed vs embedded *before* preparing: a guardian's refusal must
-        // be reported as such, not silently replaced by the host's own secret. Asked
-        // once per conversation, because it is a property of the host's lease rather
-        // than of the turn.
-        //
-        // The source is chosen by `authority_source`, not by whether a guardian manager
-        // happens to exist. A managed conversation has no manager of its own -- its
-        // authority was brokered by the desktop shell and lives in the root's store --
-        // so keying this off `foreground_host` left every App conversation with no
-        // recorded authority, which the daemon then refused as a self-declared
-        // identity and which removed all five delegation tools.
-        let authority_failure = match delegation.as_mut() {
-            Some(driver) if driver.authority().is_none() => {
-                // Bound first: `authority_source` borrows the root, and asking the
-                // driver inline would hand it a temporary that dies at the end of
-                // the statement.
-                let root = driver.root();
-                let source = crate::server::delegation::authority_source(
-                    Some(&root),
-                    foreground_host.as_deref(),
-                );
-                match crate::server::delegation::resolve_authority(
-                    source,
-                    &format!("app-server:{}", turn_id),
-                ) {
-                    Ok(authority) => {
-                        driver.set_authority(authority);
-                        None
-                    }
-                    Err(reason) => Some(crate::server::delegation::DelegationFailure::Unavailable(
-                        reason,
-                    )),
-                }
-            }
-            // Already authorized, or no delegation root at all.
-            _ => None,
-        };
-        let prepared = match authority_failure {
-            Some(failure) => crate::server::delegation::PreparedTurn::NotReady(failure),
-            None => delegation
-                .as_mut()
-                .map(|driver| driver.prepare_turn(&turn_id))
-                .unwrap_or_else(|| {
-                    crate::server::delegation::PreparedTurn::NotReady(
-                        crate::server::delegation::DelegationFailure::Unavailable(
-                            "this conversation has no delegation root".to_string(),
-                        ),
-                    )
-                }),
-        };
         // A fresh registry per turn, never a mutation of the one a previous
         // turn's tools still hold: that is what stops a slow call from borrowing
         // the authority of the turn that replaced it.
         let mut registry = (*agent.tools()).clone();
         let caller = yi_agent_subagent::CallerContext::unbound();
         caller.bind(agent.session_handle());
-        let failure = match yi_agent_subagent::delegation::install_turn_tools(
-            &mut registry,
-            prepared,
-            sandbox.clone(),
-            Some(thread_id.clone()),
-            caller,
-        ) {
-            Ok(installed) => {
-                delegation_turn = Some(installed);
-                None
+        // 本回合的 slot：驱动比回合活得久，slot 不。
+        //
+        // 有驱动的会话永远拿得到 slot，哪怕准备失败：工具照样装着，失败在调用时
+        // 报出来，因为“这次没准备好”不等于“这个会话不许委派”。**没有**驱动的
+        // 会话拿不到 slot，因而也没有工具——那是 `--naked` / 显式禁用委派的
+        // 情形，必须依旧什么都不装。
+        let slot = delegation.as_ref().map(|shared| {
+            Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+                Arc::clone(shared),
+                turn_id.clone(),
+            ))
+        });
+        // 锁只覆盖这段同步块，绝不跨 `.await`：`std::sync::MutexGuard` 不是
+        // `Send`，而这个 driver future 是被 spawn 出去的。本块只交出普通数据，
+        // 所以 guard 在下面第一个 `.await` 之前必定已经死掉。
+        // `delegation_turn` 持的是**本回合的 slot**，不是准备结果里的 turn。
+        //
+        // 差别是决定性的：`prepare` 返回 `NotReady` 的回合，turn 仍可能在之后被
+        // 某次工具调用**惰性**建立起来（slot 的单飞建立）。若把退役依据钉在准备
+        // 结果上，这一路永远不进退役分支——`end_session_turn` 不发、`record_stopped`
+        // 不调，daemon 那边该执行一直停在 `starting`；下一次进程启动
+        // `settle_replaced_driver` 只能给 `StopUnproven`，此后再也派不出去。
+        // 所以回合末只认 slot：slot 没建立起 turn 就是「无事可退」（本来也没登记
+        // 任何执行），建立过就一定能拿到 `execution()` 和 `finish()`。
+        let mut delegation_turn: Option<Arc<yi_agent_subagent::turn_slot::TurnSlot>> = None;
+        let failure: Option<crate::server::delegation::DelegationFailure> = {
+            let mut delegation_guard = delegation.as_ref().map(|shared| {
+                shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            });
+            // Resolve managed vs embedded *before* preparing: a guardian's refusal
+            // must be reported as such, not silently replaced by the host's own
+            // secret. Asked once per conversation, because it is a property of the
+            // host's lease rather than of the turn.
+            //
+            // The source is chosen by `authority_source`, not by whether a guardian
+            // manager happens to exist. A managed conversation has no manager of its
+            // own -- its authority was brokered by the desktop shell and lives in the
+            // root's store -- so keying this off `foreground_host` left every App
+            // conversation with no recorded authority, which the daemon then refused
+            // as a self-declared identity and which removed all five delegation tools.
+            let authority_failure = match delegation_guard.as_deref_mut() {
+                Some(driver) if driver.authority().is_none() => {
+                    // Bound first: `authority_source` borrows the root, and asking the
+                    // driver inline would hand it a temporary that dies at the end of
+                    // the statement.
+                    let root = driver.root();
+                    let source = crate::server::delegation::authority_source(
+                        Some(&root),
+                        foreground_host.as_deref(),
+                    );
+                    match crate::server::delegation::resolve_authority(
+                        source,
+                        &format!("app-server:{}", turn_id),
+                    ) {
+                        Ok(authority) => {
+                            driver.set_authority(authority);
+                            None
+                        }
+                        Err(reason) => Some(
+                            crate::server::delegation::DelegationFailure::Unavailable(reason),
+                        ),
+                    }
+                }
+                // Already authorized, or no delegation root at all.
+                _ => None,
+            };
+            let prepared = match authority_failure {
+                Some(failure) => crate::server::delegation::PreparedTurn::NotReady(failure),
+                None => delegation_guard
+                    .as_deref_mut()
+                    .map(|driver| driver.prepare_turn(&turn_id))
+                    .unwrap_or_else(|| {
+                        crate::server::delegation::PreparedTurn::NotReady(
+                            crate::server::delegation::DelegationFailure::Unavailable(
+                                "this conversation has no delegation root".to_string(),
+                            ),
+                        )
+                    }),
+            };
+            match slot.as_ref() {
+                Some(slot) => {
+                    let failure = yi_agent_subagent::delegation::install_turn_tools(
+                        &mut registry,
+                        Arc::clone(slot),
+                        prepared,
+                        sandbox.clone(),
+                        Some(thread_id.clone()),
+                        caller,
+                    );
+                    // 无论准备成不成功都留下 slot：它是回合末唯一的退役依据。
+                    // 准备失败只是让 slot 一开始是空的，工具照样装着（`failure`
+                    // 随后用于通知，`ready: false` 才是诚实的状态）。
+                    delegation_turn = Some(Arc::clone(slot));
+                    failure
+                }
+                None => {
+                    // 没有驱动就没有 slot，不能凭空造一个。但装配期注册的旧实例
+                    // 仍然必须摘掉：它们不带回合，调用只会在 daemon 那边被
+                    // `SessionIdentityRequired` 拒掉，而这正是本计划要关的洞。
+                    // 失败原因照旧上报，`ready: false` 才是诚实的状态。
+                    yi_agent_subagent::delegation::strip_turn_tools(&mut registry, &prepared)
+                }
             }
-            // Nothing was registered, so this turn ends up with no delegation
-            // tools at all -- the honest state for a turn that could not prepare.
-            Err(failure) => Some(failure),
         };
         agent.set_tools_for_next_run(Arc::new(registry));
         let notification = crate::protocol::Notification::DelegationStatusUpdated {
@@ -449,50 +489,81 @@ pub(crate) async fn run_thread_driver(
         // answer for "a process may still be writing".
         macro_rules! finish_delegation {
             ($run:expr, $before:expr) => {
-                if let (Some((turn, execution)), Some(driver)) =
-                    (delegation_turn.as_ref(), delegation.as_mut())
-                {
-                    driver.finish_turn(turn);
-                    // `joined` is an observation, so it may only be claimed when the
-                    // control we hold really joined. Two cases are honestly *not*
-                    // joined:
-                    //
-                    // * `run_tracked_blocks` failed, so no control exists -- the
-                    //   execution never started, and "joined" would describe a task
-                    //   that was never created;
-                    // * `stop_and_join` returned an error (the root panicked), so the
-                    //   join has no result to point at.
-                    //
-                    // Reporting `joined: false` leaves the execution unsettled, which
-                    // is the correct answer: a later driver is refused instead of
-                    // being told a process that may still be writing is gone.
-                    let joined = match $run.as_mut() {
-                        Some(run) => run.stop_and_join(Duration::from_secs(2)).await.is_ok(),
-                        None => false,
-                    };
-                    let tools_stopped = tools_stopped_since(&process_manager, $before);
-                    if let Err(error) = driver.record_stopped(execution, joined, tools_stopped) {
-                        // Never silent: a stop that could not be reported is the
-                        // difference between "the next turn works" and "the next
-                        // turn is refused as StopUnproven".
-                        tracing::warn!(
-                            thread_id = %thread_id,
-                            turn_id = %turn.context().turn_id,
-                            %error,
-                            "the turn closed but its execution stop was not recorded"
-                        );
-                        let notice = crate::protocol::Notification::DelegationStatusUpdated {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn.context().turn_id.clone(),
-                            ready: false,
-                            failure: Some(crate::protocol::DelegationFailurePayload {
-                                code: "stop_unrecorded".to_string(),
-                                reason: format!(
-                                    "this turn's stop could not be reported to the daemon: {error}"
-                                ),
-                            }),
+                // 退役依据是**本回合的 slot**，不是准备结果：`NotReady` 的回合也
+                // 可能被某次工具调用惰性建立起 turn，那一份同样必须在这里退役。
+                // slot 没建立起 turn 就什么都不做——本来也没有执行被登记。
+                if let Some(slot) = delegation_turn.as_ref() {
+                    // 先本地封回合：从这里起，这一回合的工具不再发出任何写入。
+                    // 同步、不取锁、不 await，因此与下面那段互不干扰。
+                    slot.close_local();
+                    if let (Some(execution), Some(shared)) = (slot.execution(), delegation.as_ref())
+                    {
+                        // `joined` 在取锁之前就算好：`stop_and_join` 是个 `.await`，
+                        // 而 `std::sync::MutexGuard` 绝不能跨过它。
+                        let joined = match $run.as_mut() {
+                            Some(run) => run.stop_and_join(Duration::from_secs(2)).await.is_ok(),
+                            None => false,
                         };
-                        let _ = write_notification(&hub, &notice).await;
+                        let tools_stopped = tools_stopped_since(&process_manager, $before);
+                        // guard 在这个块**里面**就释放了，在下面那个 `.await` 之前。
+                        // `std::sync::MutexGuard` 不是 `Send`，而 driver future 是被
+                        // spawn 出去的，把 guard 带进通知那一步会让整个 driver 不再是
+                        // `Send`。
+                        //
+                        // 先 `finish`（daemon 侧关回合），再 `record_stopped`（退役执行），
+                        // 两步在同一把锁内按这个顺序。`finish` 收的是 `&mut
+                        // ThreadDelegation` 而不是自己取锁，否则就是同一把锁的二次加锁
+                        // ——`std::sync::Mutex` 不可重入，会当场死锁。
+                        let stopped = {
+                            let mut guard = shared
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let closed = slot.finish(&mut guard);
+                            // `joined` is an observation, so it may only be claimed when
+                            // the control we hold really joined. Two cases are honestly
+                            // *not* joined:
+                            //
+                            // * `run_tracked_blocks` failed, so no control exists -- the
+                            //   execution never started, and "joined" would describe a
+                            //   task that was never created;
+                            // * `stop_and_join` failed (the root panicked), so the join
+                            //   has no result to point at.
+                            //
+                            // Reporting `joined: false` leaves the execution unsettled,
+                            // which is the correct answer: a later driver is refused
+                            // instead of being told a process that may still be writing
+                            // is gone.
+                            if closed {
+                                guard
+                                    .record_stopped(&execution, joined, tools_stopped)
+                                    .err()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(error) = stopped {
+                            // Never silent: a stop that could not be reported is the
+                            // difference between "the next turn works" and "the next
+                            // turn is refused as StopUnproven".
+                            tracing::warn!(
+                                thread_id = %thread_id,
+                                turn_id = %slot.turn_id(),
+                                %error,
+                                "the turn closed but its execution stop was not recorded"
+                            );
+                            let notice = crate::protocol::Notification::DelegationStatusUpdated {
+                                thread_id: thread_id.clone(),
+                                turn_id: slot.turn_id().to_string(),
+                                ready: false,
+                                failure: Some(crate::protocol::DelegationFailurePayload {
+                                    code: "stop_unrecorded".to_string(),
+                                    reason: format!(
+                                        "this turn's stop could not be reported to the daemon: {error}"
+                                    ),
+                                }),
+                            };
+                            let _ = write_notification(&hub, &notice).await;
+                        }
                     }
                 }
             };
@@ -1151,5 +1222,145 @@ pub(crate) async fn run_thread_driver(
             turn.finish();
         }
         finish_delegation!(run_control, processes_at_start.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 取出某个 `macro_rules!` 的完整展开体：从名字后面的第一个 `{` 起按括号
+    /// 配对，直到深度归零。这样断言就能只针对这段代码，而不会被文件里其它
+    /// `.await` / `lock()` 干扰。
+    fn macro_body(source: &str, name: &str) -> String {
+        let start = source
+            .find(&format!("macro_rules! {name}"))
+            .unwrap_or_else(|| panic!("`{name}` must exist"));
+        let open = source[start..]
+            .find('{')
+            .map(|offset| start + offset)
+            .expect("a macro has a body");
+        let mut depth = 0usize;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return source[open..=open + offset].to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("`{name}` has no balanced body");
+    }
+
+    /// S4（app-server 一半）：driver 经同一条共享函数装工具，并且**不论准备结果**
+    /// 都保留本回合的 slot。以前是 `Ok(installed) / Err(failure)` 两分，失败那
+    /// 一支不注册工具——一次瞬时故障于是升级成整场会话没有 subagent。
+    #[test]
+    fn session_spawn_always_available_app_server_registers_tools_unconditionally() {
+        let source = include_str!("turn_driver.rs");
+        assert!(
+            source.contains("install_turn_tools"),
+            "the turn driver must install through the shared function"
+        );
+        assert!(
+            source.contains("delegation_turn = Some(Arc::clone(slot));"),
+            "the slot must be kept regardless of the prepare outcome"
+        );
+        // 本文件自己 `include_str!` 进来，所以被禁的旧写法必须用 `concat!` 拼出来：
+        // 直接写成一整串会匹配到自己这一行，断言就永远为假。
+        let old_split = concat!("Err(failure) => Some(", "failure),");
+        assert!(
+            !source.contains(old_split),
+            "the old `Ok(installed) / Err(failure)` split registered tools only on success"
+        );
+        // 工具装上还不够：`NotReady` 时若从准备结果里取 `(turn, execution)`，就没
+        // 有退役依据（惰性建立的 turn 会被漏掉）。工具注册与「留下 slot」必须
+        // 在同一个分支里发生，而不是各自按准备结果分叉。
+        let from_prepare = concat!("PreparedTurn::Ready { ", "turn, execution }");
+        assert!(
+            !source.contains(from_prepare),
+            "the install block must not unpack a turn out of the prepare result"
+        );
+    }
+
+    /// S5（app-server 一半）：回合末的退役依据必须是 slot，而不是准备结果。
+    ///
+    /// 这是本任务的关键洞：`prepare` 返回 `NotReady` 的回合，turn 可能被之后的
+    /// 某次工具调用**惰性**建立起来。旧代码把 `(turn, execution)` 从准备结果里
+    /// 取出，于是这一路永远不进退役分支——`end_session_turn` 不发、`record_stopped`
+    /// 不调，daemon 那边该执行一直停在 `starting`，下一次进程启动时
+    /// `settle_replaced_driver` 只能给 `StopUnproven`，此后再也派不出去。
+    ///
+    /// 这是**结构性**断言：它证明回合末只认 slot（服务端真实行为见集成层），
+    /// 不能证明一次真的惰性建立被退役。
+    #[test]
+    fn session_spawn_always_available_lazily_established_turn_is_retired() {
+        let source = include_str!("turn_driver.rs");
+        assert!(
+            source.contains(
+                "let mut delegation_turn: Option<Arc<yi_agent_subagent::turn_slot::TurnSlot>> = None;"
+            ),
+            "`delegation_turn` must hold the per-turn slot, so a lazily established turn is \
+             still retired"
+        );
+
+        let body = macro_body(source, "finish_delegation");
+        assert!(
+            body.contains("slot.close_local()"),
+            "the slot must be closed locally first, without taking the lock"
+        );
+        assert!(
+            body.contains("slot.execution()"),
+            "the execution must be read from the slot, not from the prepare result"
+        );
+        assert!(
+            body.contains("slot.finish(&mut guard)"),
+            "the turn must be finished from the slot under the driver's own guard"
+        );
+        assert!(
+            body.contains("record_stopped(&execution, joined, tools_stopped)"),
+            "the stop proof must be recorded for the role the slot established"
+        );
+
+        // 老形状（把准备结果里的 `(turn, execution)` 当成退役依据）必须彻底消失。
+        // 同样用 `concat!`：本文件包含自己，整串字面量会匹配到断言本身。
+        let prepare_tuple = concat!("Some((", "turn, execution))");
+        assert!(
+            !source.contains(prepare_tuple),
+            "retirement must not be derived from the prepare result any more"
+        );
+        let tuple_match = concat!("(", "delegation_turn.as_ref(), delegation.as_ref())");
+        assert!(
+            !source.contains(tuple_match),
+            "the slot must not be matched together with the driver in one tuple pattern"
+        );
+
+        // `.await` 在前、加锁在后：`std::sync::MutexGuard` 绝不跨 await。
+        let joined = body
+            .find("let joined")
+            .expect("the join must be computed before the lock");
+        let lock = body
+            .find(".lock()")
+            .expect("the driver must be locked for the turn's retirement");
+        let finish = body
+            .find("slot.finish(")
+            .expect("the turn must be finished from the slot");
+        assert!(
+            joined < lock,
+            "`stop_and_join` is an await, so it must be computed before the guard is taken"
+        );
+        assert!(
+            lock < finish,
+            "`slot.finish` needs the driver, so it must run under the guard taken above"
+        );
+
+        // 宏在回合主体的块表达式里展开：`return` 会退出整个 driver 函数，把落盘与
+        // 通知一起跳过。
+        assert!(
+            !body.contains("return"),
+            "the macro must not `return`: it expands inside the turn body"
+        );
     }
 }
