@@ -2358,19 +2358,3 @@ fn session_spawn_always_available_lazily_established_turn_is_retired_on_a_failed
          the daemon keeps a live turn for a host that will never touch it again"
     );
 }
-
-/// One `sqlite3` statement against the daemon's database, for the cases where the
-/// repository API has no reader (or where reading the row itself is the point).
-fn sqlite(database: &Path, statement: &str) -> String {
-    let output = std::process::Command::new("sqlite3")
-        .arg(database)
-        .arg(statement)
-        .output()
-        .expect("sqlite3 must be installed");
-    assert!(
-        output.status.success(),
-        "sqlite3 failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
