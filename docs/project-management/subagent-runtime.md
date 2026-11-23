@@ -409,3 +409,12 @@
   `authorized_clients()` 里合并租约那一行回退，该测试立即失败并报
   `... holds no root authorization on this daemon ... (project attach for app-run-...)`；
   恢复后通过。边界：只覆盖 stdio 协议层，真实 GUI 窗口（spec A10）仍需单独验收
+- [x] 会话容器不因历史终态失去委派能力 — 容器 activation 只看 `session_containers.closed`，
+  与 `tasks.state_json` 的 `stalled`/`completed`/`failed` 等历史无关；`Execution` 角色的
+  终态拒绝保持不变。端到端判据是写一行 `stalled` 后真实续跑仍能派出子 agent
+  （`session_spawn_always_available_stalled_headless_container_still_spawns`，
+  `crates/yi-agent/tests/session_delegation_lifecycle.rs`；它同时断言 stderr 里没有
+  `cannot be activated from state`，因为工具会靠 slot 惰性建立回合，只看 spawn 成败
+  在修复前后都会通过）。验证
+  `cargo nextest run --all-features -p yi-agent-store -E 'test(session_spawn_always_available)'`
+  与 `cargo nextest run --all-features -p yi-agent -E 'test(session_spawn_always_available)'`

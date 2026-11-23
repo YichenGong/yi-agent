@@ -41,7 +41,7 @@
 - `sync_foreground_root_running` 在 `other if other.is_terminal()` 处报 `terminal application root cannot be activated`（`runtime.rs:7124-7127`）。
 - `admit_session_container` 内部是 `reduce_task(AdmissionGranted)` → `transition(task, Running)`（`supervisor.rs:1998-2010`、`task.rs:1011`），而 `Stalled -> Running` 在 `can_transition_to` 里非法（`task.rs:168-219`）。**所以终态必须绕开它。**
 
-- [ ] **Step 1: 写失败测试（历史 stalled 可激活且不改历史）**
+- [x] **Step 1: 写失败测试（历史 stalled 可激活且不改历史）**
 
 在 `yi-agent-rs/crates/yi-agent-store/tests/runtime_ipc.rs` 末尾追加。该文件已 import `send_request`、`IpcRequest`、`IpcResponse`，并已有 `Daemon::start_with_factory` 的使用先例（见同文件 `application_root_activate_marks_the_foreground_root_running_without_starting_a_worker`）。
 
@@ -134,13 +134,13 @@ fn read_container_history(
 }
 ```
 
-- [ ] **Step 2: 运行测试，确认失败**
+- [x] **Step 2: 运行测试，确认失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-store -E 'test(session_spawn_always_available_stalled_container_activates_without_rewriting_history)'`
 
 Expected: FAIL，`send_request(...).unwrap()` panic，消息含 `application root cannot be activated from state stalled`。
 
-- [ ] **Step 3: 在 `activate_application_root` 里加 closed 检查与角色分流**
+- [x] **Step 3: 在 `activate_application_root` 里加 closed 检查与角色分流**
 
 把 `runtime.rs` 里 `activate_application_root` 的 `authorize_application_root(...)` 之后到函数结束，替换为：
 
@@ -232,13 +232,13 @@ Expected: FAIL，`send_request(...).unwrap()` panic，消息含 `application roo
     }
 ```
 
-- [ ] **Step 4: 运行测试，确认通过**
+- [x] **Step 4: 运行测试，确认通过**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-store -E 'test(session_spawn_always_available_stalled_container_activates_without_rewriting_history)'`
 
 Expected: PASS
 
-- [ ] **Step 5: 写失败测试（closed 容器仍被拒）**
+- [x] **Step 5: 写失败测试（closed 容器仍被拒）**
 
 在 `runtime_ipc.rs` 追加：
 
@@ -296,13 +296,13 @@ fn session_spawn_always_available_closed_container_refuses_activation() {
 }
 ```
 
-- [ ] **Step 6: 运行测试，确认它已通过（Step 3 已覆盖）**
+- [x] **Step 6: 运行测试，确认它已通过（Step 3 已覆盖）**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-store -E 'test(session_spawn_always_available_closed_container_refuses_activation)'`
 
 Expected: PASS。若 FAIL 且错误是 `TaskNotFound`，说明 `session_containers` 行尚未生成；先 `AttachApplicationRoot` 后立刻写 `closed`，不要插入 sleep。
 
-- [ ] **Step 7: 写失败测试（Execution 行为未变）**
+- [x] **Step 7: 写失败测试（Execution 行为未变）**
 
 在 `runtime_ipc.rs` 追加（用现有 `TextCompletionFactory`（`runtime_ipc.rs:281`）让子任务停在排队，只验证 activation 层的角色分流）：
 
@@ -366,13 +366,13 @@ fn session_spawn_always_available_execution_root_still_refuses_terminal_activati
 }
 ```
 
-- [ ] **Step 8: 运行测试；若 `role` 列名不同则先查真实 schema**
+- [x] **Step 8: 运行测试；若 `role` 列名不同则先查真实 schema**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-store -E 'test(session_spawn_always_available_execution_root_still_refuses_terminal_activation)'`
 
 若报 `no such column: role`，先执行 `sqlite3 <临时库> ".schema tasks"` 确认列名（本仓库 `tasks` 用 `role` 列，`task_role()` 读它）；按实际列名修正 SQL 后重跑。Expected: PASS。
 
-- [ ] **Step 9: 格式化并提交**
+- [x] **Step 9: 格式化并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cargo nextest run --all-features -p yi-agent-store -E 'test(session_spawn_always_available)'
@@ -405,7 +405,7 @@ git commit -m "feat(store): activate a container by role, not by its history"
 
 Task 5 的 `turn_driver.rs` 与 Task 6 的 TUI/headless 只改各自的 `Option<ThreadDelegation>` 声明与取锁方式，不改这个模块的对外面。
 
-- [ ] **Step 1: 写失败测试（单飞 + 建立失败仍返回原因）**
+- [x] **Step 1: 写失败测试（单飞 + 建立失败仍返回原因）**
 
 创建 `turn_slot.rs`，先只放测试与最小骨架：
 
@@ -428,13 +428,13 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 运行，确认失败**
+- [x] **Step 2: 运行，确认失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent -E 'test(session_spawn_always_available_slot_establishes_once)'`
 
 Expected: 编译失败，`TurnSlot` 未定义。
 
-- [ ] **Step 3: 实现 `TurnSlot`**
+- [x] **Step 3: 实现 `TurnSlot`**
 
 写入 `turn_slot.rs`：
 
@@ -597,13 +597,13 @@ impl TurnSlot {
 一次“结果不确定的写”，与本设计「不确定的写不重放」相矛盾。每回合只尝试一次，把失败也
 当作本回合的结论缓存到回合末；下一回合换新 slot，自然重新尝试。
 
-- [ ] **Step 4: 运行，确认通过**
+- [x] **Step 4: 运行，确认通过**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent -E 'test(session_spawn_always_available_slot_establishes_once)'`
 
 Expected: PASS
 
-- [ ] **Step 5: 格式化并提交**
+- [x] **Step 5: 格式化并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cargo nextest run --all-features -p yi-agent-subagent -E 'test(session_spawn_always_available_slot_establishes_once)'
@@ -625,7 +625,7 @@ git commit -m "feat(subagent): add a per-turn delegation slot with single-flight
 - Consumes: `TurnSlot`（Task 2）。
 - Produces: `pub fn register_session_turn_tools(registry: &mut ToolRegistry, slot: Arc<TurnSlot>, controller: SandboxController, thread_id: Option<String>, caller: CallerContext)`；`pub fn install_turn_tools(registry: &mut ToolRegistry, slot: Arc<TurnSlot>, prepared: PreparedTurn, controller: SandboxController, thread_id: Option<String>, caller: CallerContext) -> Option<DelegationFailure>`（返回值从 `Result` 改为可选失败，**永远会注册工具**）。
 
-- [ ] **Step 1: 写失败测试（准备失败时工具仍在) **
+- [x] **Step 1: 写失败测试（准备失败时工具仍在) **
 
 在 `attach_delegation.rs` 追加：
 
@@ -664,13 +664,13 @@ fn session_spawn_always_available_tools_survive_a_failed_prepare() {
 }
 ```
 
-- [ ] **Step 2: 运行，确认失败**
+- [x] **Step 2: 运行，确认失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent --test attach_delegation -E 'test(session_spawn_always_available_tools_survive_a_failed_prepare)'`
 
 Expected: 编译失败（`install_turn_tools` 签名不匹配 / `TurnSlot::for_test` 不可见）。
 
-- [ ] **Step 3: 改 `install_turn_tools`**
+- [x] **Step 3: 改 `install_turn_tools`**
 
 在 `delegation.rs` 里替换整个函数：
 
@@ -703,7 +703,7 @@ pub fn install_turn_tools(
 }
 ```
 
-- [ ] **Step 4: 改 `register_session_turn_tools` 与五个工具**
+- [x] **Step 4: 改 `register_session_turn_tools` 与五个工具**
 
 把 `register_session_turn_tools` 的 `turn: Arc<SessionTurnClient>` 参数换成
 `slot: std::sync::Arc<crate::turn_slot::TurnSlot>`，并把五个结构体字段改成
@@ -736,13 +736,13 @@ slot 的标记只在 `close_local()` 之后生效，而 `turn` 可能被别处�
 slot 还持有缓存 turn”这条路径一路走到 daemon 才被拒；保留则本地就能说出 `StaleTurn`，
 而且是同一条错误码，不会报两次（`acquire` 成功返回时才轮到它）。
 
-- [ ] **Step 5: 运行，确认通过**
+- [x] **Step 5: 运行，确认通过**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent --test attach_delegation -E 'test(session_spawn_always_available_tools_survive_a_failed_prepare)'`
 
 Expected: PASS
 
-- [ ] **Step 6: 修既有测试的编译错误**
+- [x] **Step 6: 修既有测试的编译错误**
 
 `install_turn_tools` / `register_session_turn_tools` 的调用点共有：
 `yi-agent-subagent/tests/attach_delegation.rs:249`、`:1278`、`session_delegation_client.rs:253`、`:298`、
@@ -755,7 +755,7 @@ Run: `cd yi-agent-rs && cargo check --all-features -p yi-agent-subagent --tests`
 
 Expected: 只剩测试调用点的参数错误，逐个修到通过。
 
-- [ ] **Step 7: 补 S5 —— 宿主 seed 失败后，调用仍会真正建立一次**
+- [x] **Step 7: 补 S5 —— 宿主 seed 失败后，调用仍会真正建立一次**
 
 S5 的实质是「工具存在 + 调用时才建立」：宿主在回合开始那次尽力而为的准备失败，
 `seed` 不会把失败写进 slot，于是 `acquire` 首次被调用时才执行建立动作，且只执行一次。
@@ -791,7 +791,7 @@ Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent -E
 Expected: PASS。真正「建立成功并 spawn」的路径由 Task 7 的端到端测试证明；
 这条只钉住 slot 的状态机（seed 不写、首次建立、之后共用）。
 
-- [ ] **Step 8: 补 S13 —— guardian 明确拒绝仍是阻断**
+- [x] **Step 8: 补 S13 —— guardian 明确拒绝仍是阻断**
 
 `refused` 是 guardian 对「这台宿主能否委派」作出的决定，不是瞬时故障，所以在
 `prepare_turn` 里永远先于任何重试返回 `AuthorityDenied`（`delegation.rs:296-303`）。
@@ -845,7 +845,7 @@ Expected: PASS。`ForegroundAuthority::Refused(String)` 定义在
 `yi-agent-subagent/src/thread_root.rs:157`（不在 crate 根，导入路径是
 `yi_agent_subagent::thread_root::ForegroundAuthority`）。
 
-- [ ] **Step 9: 补 S6 —— 已结束回合返回 `StaleTurn`，不借新回合的秘密**
+- [x] **Step 9: 补 S6 —— 已结束回合返回 `StaleTurn`，不借新回合的秘密**
 
 同一文件追加。这条与 S5 是一对：S5 证明「没准备好也能自愈」，S6 证明确实被关掉的回合
 不会再借出任何 turn。
@@ -874,7 +874,7 @@ Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent -E
 
 Expected: PASS（Task 2 的 `acquire` 已实现该判定）。
 
-- [ ] **Step 10: 补 S7 —— 只有 `Connect` 重试一次，`Transport`/`Timeout` 不重放**
+- [x] **Step 10: 补 S7 —— 只有 `Connect` 重试一次，`Transport`/`Timeout` 不重放**
 
 这条**不新增生产逻辑**：`ThreadDelegation::prepare_turn` 已经有
 `Err(error) if error.never_reached_a_daemon()` → `forget_session_container()` → `repair()`
@@ -909,7 +909,7 @@ Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent -E
 Expected: PASS。这一条若失败，说明有人放宽了 `never_reached_a_daemon()` 的判定，
 必须回退那处改动，而不是改测试。
 
-- [ ] **Step 11: 全量跑该 crate 测试并提交**
+- [x] **Step 11: 全量跑该 crate 测试并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cargo nextest run --all-features -p yi-agent-subagent
@@ -929,7 +929,7 @@ git commit -m "feat(subagent): keep delegation tools across a failed turn prepar
 **Interfaces:**
 - Produces: `ThreadDelegation::confirm_previous_close(&mut self) -> Result<(), DelegationFailure>`：若 `unconfirmed_turn` 为 `None` 返回 `Ok`；否则对该 turn id 发一次 `EndSessionTurn`（复用 `SessionHost::finish_turn` 的幂等语义），成功则清空并 `Ok`，失败则保留并返回 `Unavailable`。
 
-- [ ] **Step 1: 写失败测试（未确认的关闭可以被确认掉）**
+- [x] **Step 1: 写失败测试（未确认的关闭可以被确认掉）**
 
 在 `yi-agent-rs/crates/yi-agent-subagent/tests/attach_delegation.rs` 追加。该文件已有
 `init_git_repo` / `config_for` / `isolated_models_path` / `attach_project_runtime` /
@@ -1021,13 +1021,13 @@ fn session_spawn_always_available_unconfirmed_close_is_cleared_by_confirming() {
     }
 ```
 
-- [ ] **Step 2: 运行，确认失败**
+- [x] **Step 2: 运行，确认失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent -E 'test(session_spawn_always_available_unconfirmed_close_is_cleared_by_confirming)'`
 
 Expected: 编译失败（`confirm_previous_close` 不存在）。
 
-- [ ] **Step 3: 实现 `confirm_previous_close` 并接到 slot**
+- [x] **Step 3: 实现 `confirm_previous_close` 并接到 slot**
 
 先做数据结构改动，让“未确认的回合”保留完整 `SessionTurn`，而不只是一个 id。
 `IpcRequest::EndSessionTurn { turn: SessionTurn }` 需要的正是这个结构，存整条才能在
@@ -1154,13 +1154,13 @@ Expected: 编译失败（`confirm_previous_close` 不存在）。
 即 Task 2 的 `TurnSlot::new` 闭包在 Task 4 完成后长这个样子（`owned` 就是 Task 2 里
 `turn_id.clone()` 那个变量）。两处改动都落在同一个闭包里，所以 Task 4 只加三行。
 
-- [ ] **Step 4: 运行，确认通过**
+- [x] **Step 4: 运行，确认通过**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent -E 'test(session_spawn_always_available_unconfirmed_close_is_cleared_by_confirming)'`
 
 Expected: PASS
 
-- [ ] **Step 5: 格式化并提交**
+- [x] **Step 5: 格式化并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cargo nextest run --all-features -p yi-agent-subagent
@@ -1181,7 +1181,7 @@ git commit -m "fix(subagent): retry an unconfirmed turn close instead of blockin
 - Consumes: Task 2/3 的 `TurnSlot`、`install_turn_tools` 新签名。
 - Produces: 每个回合新建 `TurnSlot`；`DelegationStatusUpdated.ready` 语义不变（= `failure.is_none()`）。
 
-- [ ] **Step 1: 写失败测试（准备失败时通知为 not ready 但工具仍在）**
+- [x] **Step 1: 写失败测试（准备失败时通知为 not ready 但工具仍在）**
 
 在 `turn_driver.rs` 同一个文件末尾的 `#[cfg(test)] mod tests` 追加。`include_str!("turn_driver.rs")`
 与同目录 `main.rs:5720` 的既有手法一致（自指当前文件，路径不受模块布局影响）：
@@ -1207,13 +1207,13 @@ fn session_spawn_always_available_app_server_registers_tools_unconditionally() {
 }
 ```
 
-- [ ] **Step 2: 运行，确认失败**
+- [x] **Step 2: 运行，确认失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(session_spawn_always_available_app_server)'`
 
 Expected: FAIL
 
-- [ ] **Step 3: 改 driver 的安装段**
+- [x] **Step 3: 改 driver 的安装段**
 
 先解决所有权。`delegation` 目前是 `Option<ThreadDelegation>`，每回合
 `delegation.as_mut()` 就地使用（`authority()` / `set_authority` / `prepare_turn` /
@@ -1325,13 +1325,13 @@ Expected: FAIL
   两者都在加锁后才调用，因此 `finish` 必须接受 `&mut ThreadDelegation` 而不是自己
   取锁——否则就是同一把锁的二次加锁。
 
-- [ ] **Step 4: 运行，确认通过**
+- [x] **Step 4: 运行，确认通过**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(session_spawn_always_available_app_server)'`
 
 Expected: PASS
 
-- [ ] **Step 5: 跑整个 crate 并提交**
+- [x] **Step 5: 跑整个 crate 并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cargo nextest run --all-features -p yi-agent-app-server
@@ -1354,7 +1354,7 @@ git commit -m "feat(app-server): bind delegation tools to a per-turn slot"
 - Consumes: Task 2/3 的 `TurnSlot` 与新签名。
 - Produces: `prepare_tui_turn_delegation(...) -> (Arc<TurnSlot>, Option<DelegationFailure>)`；TUI/headless 的 `delegation_turn: Option<Arc<TurnSlot>>`。
 
-- [ ] **Step 1: 写失败测试（TUI 不再 continue / headless 不再 ?）**
+- [x] **Step 1: 写失败测试（TUI 不再 continue / headless 不再 ?）**
 
 在 `main.rs` 测试模块追加：
 
@@ -1394,13 +1394,13 @@ fn session_spawn_always_available_hosts_keep_the_prompt_on_activation_failure() 
 }
 ```
 
-- [ ] **Step 2: 运行，确认失败**
+- [x] **Step 2: 运行，确认失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(session_spawn_always_available_hosts_keep_the_prompt)'`
 
 Expected: FAIL
 
-- [ ] **Step 3: 改 TUI 的 activation 分支**
+- [x] **Step 3: 改 TUI 的 activation 分支**
 
 把 `if !root_activated { if let Some(...) && let Err(error) = activate_tui_runtime_root(...) { ... continue; } root_activated = true; }`
 改成：失败时只发事件、**不设** `root_activated`、**不** `continue`：
@@ -1433,7 +1433,7 @@ Expected: FAIL
                 }
 ```
 
-- [ ] **Step 4: 改 headless 的 activation 调用**
+- [x] **Step 4: 改 headless 的 activation 调用**
 
 把 `activate_headless_runtime_root(&runtime, &prompt_text)?;` 改为：
 
@@ -1444,13 +1444,13 @@ Expected: FAIL
         }
 ```
 
-- [ ] **Step 5: 运行，确认通过**
+- [x] **Step 5: 运行，确认通过**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(session_spawn_always_available_hosts_keep_the_prompt)'`
 
 Expected: PASS
 
-- [ ] **Step 6: 两个安装段改用 slot**
+- [x] **Step 6: 两个安装段改用 slot**
 
 先改 `prepare_tui_turn_delegation`（`main.rs:2122`，当前签名是
 `(&mut Option<ThreadDelegation>, ..) -> PreparedTurn`）。它必须同时给出「驱动」和
@@ -1516,7 +1516,7 @@ Task 5 Step 3 写的那套：先算 `joined`/`tools_stopped`，再加锁调
 `slot.finish(&mut driver)` 与 `driver.record_stopped(&execution, ..)`。
 `execution` 从 `slot.execution()` 取。
 
-- [ ] **Step 7: 补 S9 —— 用户显式禁用时工具不装配，且行为不变**
+- [x] **Step 7: 补 S9 —— 用户显式禁用时工具不装配，且行为不变**
 
 这一条**不新增生产代码**，它验证的是既有门控没有被「工具常驻」改坏：没有委派驱动
 就没有 `install_turn_tools` 的调用点，因此五个工具不会出现。三处门控分别是：
@@ -1551,7 +1551,7 @@ Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(se
 
 Expected: PASS
 
-- [ ] **Step 8: 补 S10 —— 三端装配路径都走同一常驻工具集**
+- [x] **Step 8: 补 S10 —— 三端装配路径都走同一常驻工具集**
 
 同为源码级断言：三端都必须调用 `install_turn_tools`，且都不再出现「失败就不装」的分支。
 这条把「统一」变成可检查的事实，而不是口头约定。
@@ -1586,7 +1586,7 @@ Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(se
 
 Expected: PASS
 
-- [ ] **Step 9: 补 S11 —— 子 agent（Execution）的委派装配不变**
+- [x] **Step 9: 补 S11 —— 子 agent（Execution）的委派装配不变**
 
 `Execution` 走的是 `register_attached_root_tools*` / `register_application_subagent_tools*`，
 本计划一个字都没改它。钉住两件事：装配路径没被 slot 化，终态仍 `ParentSettled`。
@@ -1629,7 +1629,7 @@ Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(se
 
 Expected: PASS
 
-- [ ] **Step 10: 跑整个 crate 并提交**
+- [x] **Step 10: 跑整个 crate 并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cargo nextest run --all-features -p yi-agent
@@ -1648,7 +1648,7 @@ git commit -m "fix(cli): keep the prompt when session activation fails"
 - Consumes: Task 1-6 的全部产物。
 - Produces: 无（仅测试）。
 
-- [ ] **Step 1: 写失败测试（真实 headless 二进制 + 历史 stalled）**
+- [x] **Step 1: 写失败测试（真实 headless 二进制 + 历史 stalled）**
 
 在 `yi-agent-rs/crates/yi-agent/tests/session_delegation_lifecycle.rs` 追加。该文件已有
 现成夹具，直接复用，不要新造：
@@ -1771,20 +1771,20 @@ fn session_spawn_always_available_stalled_headless_container_still_spawns() {
 新增 `rusqlite` dev-dependency——那条路会把这个 crate 的测试链接进一份 bundled
 SQLite，与它目前的刻意选择相反。
 
-- [ ] **Step 2: 运行，确认它在旧实现上失败**
+- [x] **Step 2: 运行，确认它在旧实现上失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent --test session_delegation_lifecycle -E 'test(session_spawn_always_available_stalled_headless_container_still_spawns)'`
 
 Expected: FAIL —— 第二次 run 的 stderr 里能看到 activation 被拒（`cannot be activated from state stalled`），并且 `spawn_agent` 的结果是错误。
 
-- [ ] **Step 3: 让测试通过（不改测试，只修生产代码残留）**
+- [x] **Step 3: 让测试通过（不改测试，只修生产代码残留）**
 
 Task 1-6 全部落地后这一步应当直接通过。若仍失败，读失败信息判断是哪一个残留：
 activation 分支、工具装配、还是 slot 建立。不要为了让测试变绿而放宽断言。
 
 Expected: PASS
 
-- [ ] **Step 4: 跑全仓相关 crate 并提交**
+- [x] **Step 4: 跑全仓相关 crate 并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cargo nextest run --all-features -p yi-agent -p yi-agent-store -p yi-agent-subagent -p yi-agent-app-server
@@ -1802,7 +1802,7 @@ git commit -m "test: prove a stalled container still spawns end to end"
 - Modify: `docs/project-management/yi-agent-store.md`（activation 状态机条目）
 - Modify: `docs/project-management/README.md`（模块索引里的“完成 / 总计”计数）
 
-- [ ] **Step 1: 更新项目进度文档**
+- [x] **Step 1: 更新项目进度文档**
 
 三个模块各加一条 `[x]`，每条都写可验证判据（文件 + 符号 + 测试名），不写
 主观描述。直接追加到各文件的 `## Features` 列表末尾（`subagent-runtime.md` 放在
@@ -1842,7 +1842,7 @@ git commit -m "test: prove a stalled container still spawns end to end"
 同步 `docs/project-management/README.md` 模块索引表的“完成 / 总计”：这三个模块
 各 +1 完成数（`yi-agent-subagent`、`subagent-runtime`、`yi-agent-store` 三行）。
 
-- [ ] **Step 2: 跑完整 CI**
+- [x] **Step 2: 跑完整 CI**
 
 ```bash
 cd yi-agent-rs && just ci
@@ -1850,14 +1850,14 @@ cd yi-agent-rs && just ci
 
 Expected: 全绿（22 道门禁）。若有失败，逐个修：`fmt-check` → `cargo fmt --all`；`lint` → 按 clippy 建议改；`test` → 修测试。
 
-- [ ] **Step 3: 提交文档**
+- [x] **Step 3: 提交文档**
 
 ```bash
 git add docs/project-management
 git commit -m "docs: record always-available session delegation as done"
 ```
 
-- [ ] **Step 4: 合并回 main**
+- [x] **Step 4: 合并回 main**
 
 ```bash
 cd /Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/yi-agent
@@ -1867,7 +1867,7 @@ cd yi-agent-rs && just ci
 
 Expected: 合并后 `just ci` 仍全绿。
 
-- [ ] **Step 5: 清理 worktree**
+- [x] **Step 5: 清理 worktree**
 
 ```bash
 cd /Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/yi-agent
