@@ -414,6 +414,11 @@ kill <pid>
   会进入 skill catalog。
 - 底层是 `cd desktop && npm run shot -- --page <fixture>`。无 puppeteer、无系统
   截图权限、不需要 sidecar:起一个 headless Chrome 走 CDP 出 PNG。
+- **`--viewport` 不能小于 fixture 宽度**,否则整屏空白(fixture 是固定宽度组件:
+  `session-view`/`stream-live` 650,`transcript-window`/`session-completeness` 900)。
+  气泡右对齐,视口更窄时内容整个落在视口外,只剩白底加滚动条——单色守卫抓不到
+  (实测 9 种颜色、退出 0)。CLI 会打 `warning: content is Npx wider than ...`,
+  看到就加宽视口或加 `--full-page`。
 - 产物在 `.artifacts/shots/`(已 gitignore),命令会打印绝对路径。
 - **边界**:headless Chrome 不是 WKWebView,截图能看布局与状态,**不能**当作原生
   渲染的验收证据。

@@ -463,6 +463,31 @@ export async function drain(opts, children) {
             );
           }
         }
+        // The single-colour guard misses the case that bit us first: four of the
+        // five fixtures are fixed-width (650 or 900) and right-align their
+        // bubbles, so a viewport narrower than the fixture puts the transcript
+        // offscreen and leaves `body` blank. The scrollbars still contribute 8
+        // off-white shades, so `colours` is 9 (> 1) and the run exits 0 with an
+        // empty picture -- measured identical at 2787 bytes for all four.
+        // Warn rather than throw: the self-check deliberately captures a
+        // 650-wide element through a 400x300 viewport to prove the blank-frame
+        // trap, and a narrow viewport is legitimate for `--selector` / `--full-page`
+        // (either clips to the element or scrolls to the content).
+        if (!opts.selector && !opts.fullPage) {
+          const overflow = await cdp.evaluate(
+            `document.documentElement.scrollWidth - window.innerWidth`,
+          );
+          if (overflow > 0) {
+            const hint =
+              opts.target.kind === "page"
+                ? ` This fixture is a fixed-width component; try a viewport at least ${overflow + viewport.w} wide, or add --full-page.`
+                : "";
+            process.stderr.write(
+              `shot: warning: content is ${overflow}px wider than the ${viewport.w}px viewport, ` +
+                `so the right-hand side is not in the image.${hint}\n`,
+            );
+          }
+        }
         results.push({ bytes, size: pngSize(bytes), viewport });
       }
     } finally {

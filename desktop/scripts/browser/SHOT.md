@@ -6,9 +6,9 @@
 ```sh
 cd desktop
 npm run shot -- --page session-view
-npm run shot -- --page session-view --probe "probe.select('B')" --viewport 430x932
+npm run shot -- --page session-view --probe "probe.select('B')" --viewport 700x932
 npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
-npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
+npm run shot -- --page transcript-window --viewport 900x932,1280x800 --full-page
 ```
 
 产物默认落在仓库根的 `.artifacts/shots/`（已 gitignore），命令会打印绝对路径。

@@ -54,9 +54,9 @@ UI 调试绝大多数要看的是组件本体（对话区、侧栏、气泡、�
 
 ```sh
 npm run shot -- --page session-view
-npm run shot -- --page session-view --probe "probe.select('B')" --viewport 430x932
+npm run shot -- --page session-view --probe "probe.select('B')" --viewport 700x932
 npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
-npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
+npm run shot -- --page transcript-window --viewport 900x932,1280x800 --full-page
 ```
 
 | 参数 | 含义 |
@@ -132,6 +132,20 @@ SIGINT / SIGTERM 会单独走一遍「杀进程树 + 删 profile」再以 130 �
 - 截图返回的不是 PNG、字节为空、或整图只有一种颜色（除非 `--allow-blank`）
 - `--out` 指向已存在的目录
 
+**只警告不失败的一种情形：内容比视口宽。** 这些 fixture 是固定宽度的组件
+（650 / 900），气泡右对齐。视口比 fixture 窄且没给 `--selector` / `--full-page` 时，
+正文整个落在视口右侧之外，图里只剩白底加滚动条。单色空白守卫**抓不到**：实测
+`430x932` 的产物有 9 种颜色（98.39% 纯白，另 8 种来自滚动条与边框），
+`distinctColours` > 1 所以放行；四个定宽 fixture（两个 650、两个 900）在该视口下
+都恰好是 2787 字节、退出 0。同一 fixture 在 `700x932` 下是 175 种颜色、15745 字节。因此在颜色守卫之后补一条：比较
+`document.documentElement.scrollWidth` 与 `window.innerWidth`，溢出时向 stderr 打
+`shot: warning: content is <N>px wider than the <W>px viewport ...`，并提示加宽视口
+或加 `--full-page`。
+
+**为什么是警告不是错误**：自检故意用 400x300 视口截 650 宽的元素来证明空白帧陷阱，
+报了错就会打断它；`--selector` 与 `--full-page` 下窄视口本就是合法用法（前者裁到
+元素，后者滚到内容），所以这两种情况不检查。
+
 写文件后校验 PNG 魔数（`89 50 4E 47 0D 0A 1A 0A`）与字节数非零，避免报成功却
 产出空文件。
 
@@ -195,6 +209,9 @@ SIGINT / SIGTERM 会单独走一遍「杀进程树 + 删 profile」再以 130 �
    Chrome 本来就会以 CDP 错误 `Cannot take screenshot with 0 width` 拒绝，但那是
    跑到最后才报的、不含选择器的信息，所以在构造 clip 前先拦。
 9. 同时传 `--page` 与 `--url` → 非零退出（此前是后者静默覆盖前者）。
+10. `--page session-view --viewport 430x932`（窄于 650 宽的 fixture）→ 退出 0、
+    stderr 含 `wider than the 430px viewport`，且文件照常写出（警告不阻断）。
+11. 同上视口加 `--full-page` → 不打该警告（合法绕法不能被噪音淹没）。
 
 该脚本**不进 `just ci`**：`desktop` 侧不在 Rust 门禁覆盖范围内，且它依赖本机
 Chrome。按需手动跑。

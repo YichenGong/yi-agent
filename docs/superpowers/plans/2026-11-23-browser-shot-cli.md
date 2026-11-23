@@ -208,7 +208,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 cd desktop
 npm run shot -- --page session-view
 npm run shot -- --page nope; echo "rc=$?"
-npm run shot -- --page session-view --viewport 430x932,1280x800 --full-page
+npm run shot -- --page session-view --viewport 700x932,1280x800 --full-page
 ```
 
 Expected：第一条打印含 `"kind":"page","name":"session-view"` 的 JSON；第二条 `rc=1` 且 stderr 含 `unknown --page "nope"`；第三条 `viewports` 为两项且 `fullPage:true`。
@@ -516,10 +516,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 
 ```sh
 cd desktop
-npm run shot -- --page session-view --viewport 430x932
+npm run shot -- --page session-view --viewport 700x932
 ```
 
-Expected：退出 0，打印一行 `<abs path> 430x932 <bytes> bytes`，文件存在且 `file` 报 PNG。
+Expected：退出 0，打印一行 `<abs path> 700x932 <bytes> bytes`，文件存在且 `file` 报 PNG。
 
 - [ ] **Step 5: 提交**
 
@@ -667,9 +667,9 @@ git commit -m "test(desktop): self-check the shot CLI, including the blank-captu
 ```sh
 cd desktop
 npm run shot -- --page session-view
-npm run shot -- --page session-view --probe "probe.select('B')" --viewport 430x932
+npm run shot -- --page session-view --probe "probe.select('B')" --viewport 700x932
 npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
-npm run shot -- --page transcript-window --viewport 430x932,1280x800 --full-page
+npm run shot -- --page transcript-window --viewport 900x932,1280x800 --full-page
 ```
 
 产物默认落在仓库根的 `.artifacts/shots/`（已 gitignore），命令会打印绝对路径。
@@ -819,7 +819,7 @@ description: Use when debugging or verifying the desktop UI's visual state - lay
 ```sh
 cd desktop
 npm run shot -- --page session-view
-npm run shot -- --page session-view --probe "probe.select('B')" --viewport 430x932
+npm run shot -- --page session-view --probe "probe.select('B')" --viewport 700x932
 npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
 ```
 
@@ -944,7 +944,7 @@ git check-ignore --no-index, including a fresh clone with no info/exclude.
 | 空白图防护 | Task 2 Step 2 `distinctColours` |
 | 输出与清理 | Task 2 Step 3 `outputPath` + `finally` |
 | 失败行为（参数 7 项 + 运行期 9 项） | Task 1 参数校验、Task 2 各 `throw` |
-| 自检脚本（9 项） | Task 3 Step 1 |
+| 自检脚本（11 项） | Task 3 Step 1 |
 | 只增不改 | Task 1 Step 2 仅改 `package.json` |
 | 文档 | Task 4 |
 | 项目级 skill 随仓库分发 | Task 5 Step 1-3 |
