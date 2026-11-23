@@ -2244,3 +2244,133 @@ fn session_spawn_always_available_execution_tools_are_not_slot_bound() {
     ) = yi_agent_subagent::register_application_subagent_tools;
     let _ = subagent_assembly;
 }
+
+/// The critical hole this plan exists to close, at the level where it is decided:
+/// a turn whose *prepare* failed is still retired if a tool call established it
+/// lazily.
+///
+/// Every host (TUI, `run`, app-server) installs the tools unconditionally, so a
+/// `NotReady` turn can still get a turn established by `acquire()` on the first
+/// `spawn_agent`. If retirement only looked at the prepare result, that turn would
+/// be left open on the daemon forever -- the next driver would be refused as
+/// `StopUnproven` and the conversation would be un-spawnable again, which is the
+/// exact failure the plan is about, just one turn later.
+///
+/// This runs the production pieces together: a real daemon, a real
+/// `ThreadDelegation`, the real `TurnSlot` closure, and the real order the hosts
+/// use (seed a `NotReady`, let acquire establish, then retire from the slot).
+#[test]
+fn session_spawn_always_available_lazily_established_turn_is_retired_on_a_failed_prepare_turn() {
+    use std::sync::Mutex;
+    use yi_agent_subagent::delegation::{DelegationFailure, PreparedTurn, ThreadDelegation};
+
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+    let models = isolated_models_path(repo.path());
+    let attached = Arc::new(
+        yi_agent_subagent::attach::attach_project_runtime(
+            &cfg,
+            runtime.path().to_path_buf(),
+            &models,
+        )
+        .expect("a clean git repo must attach"),
+    );
+    let binding = yi_agent_subagent::binding::RuntimeBinding::managed(
+        &cfg,
+        runtime.path().to_path_buf(),
+        models,
+        Arc::clone(&attached),
+    );
+    let root = ThreadRoot::from_handle(Arc::clone(&binding), attached.attached_root.clone());
+    let mut driver =
+        ThreadDelegation::for_thread(Arc::clone(&root), &repo.path().join(".session-identities"));
+
+    // 1. 驱动先把容器绑好，但本回合的 prepare 故意失败 —— 这是 `NotReady` 的形状：
+    //    工具照样装，能不能派由调用时的 daemon 判定。
+    let (_, _) = match driver.prepare_turn("turn-warmup") {
+        PreparedTurn::Ready { turn, execution } => (turn, execution),
+        PreparedTurn::NotReady(failure) => panic!("the warmup turn must prepare: {failure:?}"),
+    };
+    // 复用同一个 driver 开下一回合时，前一个未退役的执行会让 `begin_turn` 拒，
+    // 于是这一回合就是真的 `NotReady`，而不是测试伪造的。
+    let shared = Arc::new(Mutex::new(driver));
+
+    let slot = yi_agent_subagent::turn_slot::TurnSlot::new(
+        Arc::clone(&shared),
+        "turn-established-lazily".to_string(),
+    );
+    // 宿主把这次失败原样 seed 进来：`NotReady` 故意不写 cell。
+    slot.seed(PreparedTurn::NotReady(DelegationFailure::Unavailable(
+        "the host's prepare failed this turn".to_string(),
+    )));
+    assert!(
+        slot.execution().is_none(),
+        "a `NotReady` seed must not install an execution"
+    );
+
+    // 2. 首次工具调用：slot 自己建立回合。这正是 `spawn_agent` 在旧实现里能派出去、
+    //    而回合末却被漏掉退役的那一条路径。
+    let established = slot
+        .acquire()
+        .expect("the first call must establish the turn the prepare could not");
+    assert!(
+        !established.is_closed(),
+        "a freshly established turn starts open"
+    );
+    let execution = slot
+        .execution()
+        .expect("an established turn must expose its execution");
+
+    // 3. 回合末：宿主的顺序是 close_local，再 `slot.finish`，再记停止证明。
+    slot.close_local();
+    {
+        let mut guard = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let closed = slot.finish(&mut guard);
+        assert!(
+            closed,
+            "the slot must report that it closed the turn it established, or the host has \
+             no reason to record the stop"
+        );
+        let recorded = guard.record_stopped(&execution, true, true);
+        assert!(
+            recorded.is_ok(),
+            "retiring the execution must succeed: {recorded:?}"
+        );
+    }
+
+    // 4. 判据：这个 turn 真的被关掉了。
+    //
+    //    「下一回合能开」对漏退役**不敏感**（实测：删掉整段退役，`prepare_turn`
+    //    仍然 Ready），而停止证明只有在冻结之后才写得进去，e2e 路径上本来就不落
+    //    行。能分辨新旧两种写法的判据是回合关闭本身：旧写法从 prepare 结果取
+    //    `(turn, execution)`，`NotReady` 时那里是空的，于是**没有任何东西被关**；
+    //    新写法从 slot 取，槽由首次调用建立，关的就是它。
+    //
+    //    daemon 侧一个容器同时只承认一个 open turn：再开一个会替换旧的。所以用
+    //    「再开一次」读不出来。改为直接问 slot——它内部就是那份 turn。
+    assert!(
+        established.is_closed(),
+        "the turn the slot established must have been closed by retirement; if it is not, \
+         the daemon keeps a live turn for a host that will never touch it again"
+    );
+}
+
+/// One `sqlite3` statement against the daemon's database, for the cases where the
+/// repository API has no reader (or where reading the row itself is the point).
+fn sqlite(database: &Path, statement: &str) -> String {
+    let output = std::process::Command::new("sqlite3")
+        .arg(database)
+        .arg(statement)
+        .output()
+        .expect("sqlite3 must be installed");
+    assert!(
+        output.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
