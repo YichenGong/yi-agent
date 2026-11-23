@@ -117,6 +117,26 @@ try {
   );
   console.log("PASS --page with --url rejected");
 
+  // Ordered after the rejection cases so a warning can never be mistaken for a
+  // failure. A narrow viewport on a fixed-width fixture exits 0 with an almost
+  // empty image (2787 bytes for all four fixed-width fixtures, versus 13263 for a
+  // real render) and the single-colour guard cannot see it. The warning is the
+  // only signal, so pin both halves: it must appear when content overflows.
+  const narrow = await run(process.execPath, [
+    script, "--page", "session-view", "--viewport", "430x932", "--out", resolve(outDir, "narrow.png"),
+  ], { cwd: root, timeout: 180_000 });
+  assert.match(narrow.stderr, /wider than the 430px viewport/, "narrow viewport must warn");
+  assert.ok((await readFile(resolve(outDir, "narrow.png"))).length > 0, "warning must not block the write");
+  console.log("PASS narrow viewport warns instead of passing silently");
+
+  // The same viewport with --full-page scrolls to the content, so no warning:
+  // this keeps the guard from becoming noise on the legitimate workaround.
+  const scrolled = await run(process.execPath, [
+    script, "--page", "session-view", "--viewport", "430x932", "--full-page", "--out", resolve(outDir, "scrolled.png"),
+  ], { cwd: root, timeout: 180_000 });
+  assert.doesNotMatch(scrolled.stderr, /wider than/, "--full-page must not warn");
+  console.log("PASS --full-page clears the warning");
+
   console.log("ALL PASS");
 } finally {
   await rm(outDir, { recursive: true, force: true });

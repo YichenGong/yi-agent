@@ -23,9 +23,18 @@ description: Use when debugging or verifying the desktop UI's visual state - lay
 ```sh
 cd desktop
 npm run shot -- --page session-view
-npm run shot -- --page session-view --probe "probe.select('B')" --viewport 430x932
+npm run shot -- --page session-view --probe "probe.select('B')" --viewport 700x932
 npm run shot -- --url http://127.0.0.1:5173/ --selector '[data-thread-id]'
 ```
+
+**`--viewport` 必须不小于 fixture 宽度，否则整屏空白。** 这些 fixture 是固定宽度的
+组件：`session-view` / `stream-live` 650 宽，`transcript-window` /
+`session-completeness` 900 宽。消息气泡右对齐，视口比 fixture 窄时内容整个落在
+视口右侧之外，只剩白底加滚动条。产物仍有 9 种颜色（98% 是纯白，其余来自滚动条
+与边框），单色空白守卫拦不住，**但 CLI 会打一条 `warning: content is Npx wider
+than ...`** 指向这个
+问题。遇到它就加宽 `--viewport` 或加 `--full-page`（后者会滚到内容，产出图宽度
+变成内容宽度）。想看「窄视口下组件如何塌陷」是另一回事，那时警告正是预期。
 
 命令会打印 PNG 的**绝对路径**，直接用图片查看工具或 `view_image` 看。产物落在
 仓库根的 `.artifacts/shots/`，已被 gitignore。
