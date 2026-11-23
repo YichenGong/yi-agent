@@ -2216,3 +2216,31 @@ fn session_spawn_always_available_unregistered_turn_close_failure_is_recorded() 
         other => panic!("the next prepare must be blocked, and retryably, got {other:?}"),
     }
 }
+
+/// S11a: the strip list is exactly the five conversation tools, and the slot does
+/// not reach the child-side assembly (which registers its own instances).
+#[test]
+fn session_spawn_always_available_execution_tools_are_not_slot_bound() {
+    use yi_agent_subagent::delegation::DELEGATION_TOOL_NAMES;
+    assert_eq!(
+        DELEGATION_TOOL_NAMES,
+        [
+            "spawn_agent",
+            "send_message",
+            "wait_agent",
+            "inspect_agent",
+            "cancel_agent"
+        ],
+        "the strip list must stay exactly the five conversation tools"
+    );
+    // 子 agent 的装配仍走 `register_application_subagent_tools*`：签名里没有 slot，
+    // 也不在 `DELEGATION_TOOL_NAMES` 的摘除范围内。把函数指针钉成旧签名，
+    // 任何人给它加 slot 参数都会在这里编译失败。
+    let subagent_assembly: fn(
+        &mut yi_agent_core::ToolRegistry,
+        std::sync::Arc<yi_agent_subagent::thread_root::ThreadRoot>,
+        yi_agent_tools::SandboxController,
+        yi_agent_subagent::CallerContext,
+    ) = yi_agent_subagent::register_application_subagent_tools;
+    let _ = subagent_assembly;
+}
