@@ -132,6 +132,9 @@ const { clients, state, dragDrop, runtimeNative } = vi.hoisted(() => ({
     // `flags/list` 里 `side_conversation` 的值。默认**开**：既有的旁支用例
     // 假定能力可用；「关掉开关」的用例显式把它设成 false。
     sideConversationFlagEnabled: true,
+    // `flags/list` 里 `dynamic_island` 的值。默认**关**：既有用例都不该因为
+    // 多了一个浮窗上报而多出没预期的 invoke 调用。
+    islandFlagEnabled: false,
   },
   // 捕获 `@tauri-apps/api/webview` 注册的拖放 handler，供用例驱动事件。
   dragDrop: { fn: null as null | ((event: unknown) => void) },
@@ -187,6 +190,9 @@ vi.mock("@tauri-apps/api/core", () => ({
         ? runtimeNative.operation((args as { scopeKey: string }).scopeKey)
         : null;
     }
+    // 灵动岛的两条壳命令：jsdom 里没有真窗口，静默成功即可。调用本身已在上面的
+    // `calls.push` 里留痕，用例据此断言「发了什么」。
+    if (cmd === "island_report" || cmd === "island_set_enabled") return undefined;
     throw new Error(`no tauri host: ${cmd}`);
   },
 }));
@@ -480,6 +486,13 @@ vi.mock("./lib/rpc", () => ({
               expires_on: "2027-06-30",
               source: state.sideConversationFlagEnabled ? "file" : "default",
             },
+            {
+              name: "dynamic_island",
+              summary: "灵动岛",
+              enabled: state.islandFlagEnabled,
+              expires_on: "2027-06-30",
+              source: state.islandFlagEnabled ? "file" : "default",
+            },
           ],
         };
       }
@@ -489,6 +502,7 @@ vi.mock("./lib/rpc", () => ({
         const { name, enabled } = params as { name: string; enabled: boolean };
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
         if (name === "side_conversation") state.sideConversationFlagEnabled = enabled;
+        if (name === "dynamic_island") state.islandFlagEnabled = enabled;
         return { name, enabled };
       }
       if (method === "thread/lead") {
@@ -662,6 +676,7 @@ beforeEach(() => {
   // 实验开关也是逐用例的：有两条用例会把它拨关（本机/远端各一条），不复位
   // 会让后面的用例根本没进旁支——表现为「Send 按钮还在」这种看似 UI 的失败。
   state.sideConversationFlagEnabled = true;
+  state.islandFlagEnabled = false;
   dragDrop.fn = null;
   contentStore.current = null;
   contentStore.desktop = null;
@@ -8717,6 +8732,117 @@ describe("App runtime preparation wiring", () => {
     await waitFor(() => expect(clients.length).toBeGreaterThan(0));
     // 远端没有本机壳：本地命令一次都不该发。
     expect(runtimeNative.calls.filter((c) => c.cmd === "runtime_acquire_project")).toEqual([]);
+  });
+});
+
+/**
+ * 主窗口 → 灵动岛的接线（Task 9）。
+ *
+ * 这里断言的是「接线真的通」而不是「代码能编译」：开关关着时一次 IPC 都不该发；
+ * 开着时模型变了才发（去抖由 `islandModelsEqual` 承担）；拨开关必须调用
+ * `island_set_enabled`，否则用户会看到「开关拨了，浮窗没反应」。
+ */
+describe("App 灵动岛接线", () => {
+  /** 本用例以来发出的 `island_report` 的 model 载荷。 */
+  const reports = () =>
+    runtimeNative.calls
+      .filter((c) => c.cmd === "island_report")
+      .map((c) => (c.args as { model: unknown }).model);
+
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  function notify(method: string, params: unknown) {
+    act(() => {
+      for (const cb of state.notifHandlers) cb({ method, params });
+    });
+  }
+
+  it("sends nothing while the flag is off", async () => {
+    state.islandFlagEnabled = false;
+    await ready();
+    // 跑一轮、完成一轮——都是本会改变模型的事件，但开关关着就不该上报。
+    notify("thread/status/updated", { thread_id: "t1", status: "running" });
+    notify("turn/completed", {
+      thread_id: "t1",
+      turn_id: "u1",
+      status: "completed",
+      completed_at: 500,
+    });
+    expect(reports()).toEqual([]);
+  });
+
+  it("reports a running thread once the flag is on", async () => {
+    state.islandFlagEnabled = true;
+    await ready();
+    notify("thread/status/updated", { thread_id: "t1", status: "running" });
+    await waitFor(() => expect(reports().length).toBeGreaterThan(0));
+    const last = reports()[reports().length - 1];
+    expect(last).toEqual({
+      running: [{ threadId: "t1", title: "one" }],
+      finished: [],
+      finishedOverflow: 0,
+    });
+  });
+
+  it("reports a background completion (the store mutation React cannot see)", async () => {
+    state.islandFlagEnabled = true;
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    await ready();
+    // t2 在后台跑完：只改 store，`groups`/`pinned` 引用不变。依赖数组版 effect
+    // 会在这一步永远不触发——这正是「没有依赖数组」的理由。
+    notify("turn/completed", {
+      thread_id: "t2",
+      turn_id: "u2",
+      status: "completed",
+      completed_at: 700,
+    });
+    await waitFor(() =>
+      expect(
+        reports().some((m) => {
+          const model = m as { finished: Array<{ threadId: string; outcome: string }> };
+          return model.finished.some((f) => f.threadId === "t2" && f.outcome === "completed");
+        }),
+      ).toBe(true),
+    );
+  });
+
+  it("debounces repeated identical renders into one report", async () => {
+    state.islandFlagEnabled = true;
+    await ready();
+    notify("thread/status/updated", { thread_id: "t1", status: "running" });
+    await waitFor(() => expect(reports().length).toBeGreaterThan(0));
+    const after = reports().length;
+    // 再来几条「不改变模型」的通知：重渲染会发生，但模型没变，不该再发。
+    notify("thread/status/updated", { thread_id: "t1", status: "running" });
+    notify("thread/status/updated", { thread_id: "t1", status: "running" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(reports().length).toBe(after);
+  });
+
+  it("tells Rust to create or destroy the window when the flag is toggled", async () => {
+    // 握手读到的是关；用户随后在设置里拨开。
+    state.islandFlagEnabled = false;
+    await ready();
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "dynamic_island 开关" }),
+    );
+    await waitFor(() =>
+      expect(
+        runtimeNative.calls.some(
+          (c) => c.cmd === "island_set_enabled" && (c.args as { enabled?: boolean }).enabled === true,
+        ),
+      ).toBe(true),
+    );
   });
 });
 

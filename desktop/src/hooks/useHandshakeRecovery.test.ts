@@ -72,6 +72,7 @@ function harness(options: { failInitialize?: boolean; initializeDeferred?: boole
     setCurrentError: () => {},
     setBuildKind: () => {},
     setLeadAgentEnabled: () => {},
+    setIslandEnabled: () => {},
     watchmanTouchedRef: { current: true },
     setWatchmanEnabled: () => {},
     force: () => {},
