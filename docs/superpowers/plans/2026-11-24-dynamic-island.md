@@ -906,10 +906,39 @@ describe("DynamicIsland", () => {
     expect(region.textContent).not.toContain("个运行中");
   });
 
-  it("keeps the running marquee out of the live region", () => {
-    // 只有运行中时，岛的根上不该有任何 live region——否则轮播会持续播报。
+  // 播报区必须**先于内容存在**：live region 只在「节点已在 DOM、之后内容变化」
+  // 时才播报。若等第一条完成项到来时才插入 region，读屏软件普遍不播报，
+  // 而「任务跑完了」正是本功能存在的唯一理由。
+  it("mounts the live region before the first finished item arrives", () => {
+    const { rerender } = render(
+      <DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />,
+    );
+    // 只有运行中时，region 已经在 DOM 里，且是空的（不能把胶囊撑高）。
+    const region = screen.getByRole("status");
+    expect(region.textContent).toBe("");
+
+    rerender(
+      <DynamicIsland
+        model={{
+          running: [],
+          finished: [
+            { threadId: "f1", title: "刚刚跑完", outcome: "completed", completedAt: NOW - 1000 },
+          ],
+          finishedOverflow: 0,
+        }}
+        now={NOW}
+        onOpen={() => {}}
+      />,
+    );
+    // 同一个节点，内容变了——这才是会被播报的形态。
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region.textContent).toContain("刚刚跑完");
+  });
+
+  it("keeps the marquee out of the live region content", () => {
+    // 走马灯可以存在，但它的文字不能进播报区，否则每 4 秒重读一次。
     render(<DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />);
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("status").textContent ?? "").not.toContain("个运行中");
   });
 
   // 设计文档 §8.4：动效必须遵守「减少动态效果」。
@@ -1078,7 +1107,15 @@ export function FinishedRow({
 import { FinishedRow } from "./FinishedRow";
 import type { IslandFinished } from "../lib/island/model";
 
-/** 完成列表 + 「还有 N 个」。只排版，不判断要不要显示哪条。 */
+/**
+ * 完成列表 + 「还有 N 个」。只排版，不判断要不要显示哪条。
+ *
+ * **播报区必须常驻**（这是本组件最容易被改坏的地方）：ARIA live region 只在
+ * 「节点已经存在于 DOM、之后内容发生变化」时才会被播报。若在第一条完成项到来
+ * 时才插入整个 region，那是一次「带内容的新节点插入」，NVDA / JAWS / VoiceOver
+ * 普遍不播报 —— 正好废掉本功能存在的唯一理由。所以只要岛可见，region 就在，
+ * 空的时候用 `sr-only` 占位（零高度、不可见，不会把胶囊撑大）。
+ */
 export function FinishedList({
   items,
   overflow,
@@ -1090,12 +1127,15 @@ export function FinishedList({
   now: number;
   onOpen: (threadId: string) => void;
 }) {
-  if (items.length === 0) return null;
+  // 空时既要有节点，又不能占位：`sr-only` 是绝对定位的视觉隐藏，不产生高度。
+  const containerClass =
+    items.length === 0 ? "sr-only" : "flex flex-col gap-0.5 py-1";
+
   return (
     // 播报区放在这里而不是根节点：只播报「哪些任务跑完了」。`role="status"`
     // 的隐含 `aria-atomic="true"` 在这个范围内是我们想要的语义——列表一变就
     // 完整读一遍，而不是只读差异。
-    <div className="flex flex-col gap-0.5 py-1" role="status" aria-live="polite">
+    <div className={containerClass} role="status" aria-live="polite">
       {items.map((item) => (
         <FinishedRow key={item.threadId} item={item} now={now} onOpen={onOpen} />
       ))}
@@ -1221,6 +1261,7 @@ export function DynamicIsland({
         singleRow ? "rounded-full" : "rounded-2xl",
       ].join(" ")}
     >
+      {/* 无条件渲染：播报区要先于「第一条完成项」存在，否则读屏不会播报。 */}
       <FinishedList
         items={model.finished}
         overflow={model.finishedOverflow}
@@ -1352,7 +1393,6 @@ function IslandRoot() {
   useEffect(() => {
     const unlisten = listen<IslandModel>("island://model", (event) => {
       setModel(event.payload);
-      void reportSize();
     });
     return () => {
       void unlisten.then((fn) => fn());
@@ -1365,10 +1405,23 @@ function IslandRoot() {
   }, []);
 
   // 尺寸由 DOM 决定、由 Rust 设置：窗口大小必须贴着胶囊，否则透明窗口会
-  // 挡住下面一大片点击（设计文档 §6.3）。
+  // 挡住下面一片点击（设计文档 §6.3）。
+  //
+  // 用 ResizeObserver 而不是 `useEffect(..., [model])`：后者只在模型变化后量，
+  // 漏掉「模型没变但布局变了」的情况 —— 标题换行、字体加载完成、系统缩放变化
+  // 都会改高度。而且 `setModel` 之后同步量到的是**上一帧**的 DOM，那一次必然
+  // 量错。观察器在布局真正变化之后才回调，两种问题一起消失。
   useEffect(() => {
+    const root = document.getElementById("root");
+    if (!root) return;
+    const observer = new ResizeObserver(() => {
+      void reportSize();
+    });
+    observer.observe(root);
+    // 观察器只在变化时回调，首帧没有变化就不会触发，所以这里补量一次。
     void reportSize();
-  }, [model]);
+    return () => observer.disconnect();
+  }, []);
 
   const open = (threadId: string) => {
     void invoke("island_open_thread", { threadId });
@@ -1377,15 +1430,31 @@ function IslandRoot() {
   return <DynamicIsland model={model} now={now} onOpen={open} />;
 }
 
+/**
+ * 上一次真正发出去的尺寸。
+ *
+ * 必须有这个守卫，否则会成环：ResizeObserver 报告新高度 → 调 `island_resize`
+ * → 窗口变大 → 内容重排 → 观察器再报 → 再 IPC。而 `Math.ceil` 还会把亚像素
+ * 抖动放大成连续的 1px 变化。相同整数尺寸直接跳过，环就断了。
+ */
+let lastSize = "";
+
 /** 量出根节点尺寸交给 Rust。空模型时给 0，让 Rust 把窗口藏起来。 */
 async function reportSize(): Promise<void> {
   const root = document.getElementById("root");
   const width = root ? Math.ceil(root.getBoundingClientRect().width) : 0;
   const height = root ? Math.ceil(root.getBoundingClientRect().height) : 0;
+
+  const key = `${width}x${height}`;
+  if (key === lastSize) return;
+  lastSize = key;
+
   try {
     await invoke("island_resize", { width, height });
   } catch {
-    // 尺寸没设上不该让浮窗崩：下一帧模型变化会再试一次。
+    // 尺寸没设上不该让浮窗崩：下次尺寸变化会再试。同时清掉记录，让同一个
+    // 尺寸在下一次回调时还能重试。
+    lastSize = "";
   }
 }
 
