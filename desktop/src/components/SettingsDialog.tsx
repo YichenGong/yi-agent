@@ -69,6 +69,8 @@ export function SettingsDialog({
   runtimeSettingsSubscribe,
   mcpProjects,
   mcpDefaultProject,
+  mcpThreadId,
+  mcpThreadProject,
   pluginProjects,
   pluginDefaultProject,
   pluginProjectHandle,
@@ -161,6 +163,10 @@ export function SettingsDialog({
   mcpProjects?: string[];
   /** 「MCP」Tab 首选项目（当前对话的工作目录）。 */
   mcpDefaultProject?: string;
+  /** 「MCP」Tab：当前打开的会话，用于写盘后立刻重载它的工具集。 */
+  mcpThreadId?: string;
+  /** 「MCP」Tab：当前会话的工作目录，用于判断「选中项目就是它自己的项目」。 */
+  mcpThreadProject?: string;
   /** 中继地址预填。 */
   relayUrl?: string;
   /**
@@ -435,6 +441,8 @@ export function SettingsDialog({
                 call={mcpCall}
                 projects={mcpProjects ?? []}
                 defaultProject={mcpDefaultProject}
+                threadId={mcpThreadId}
+                threadProject={mcpThreadProject}
               />
             ) : active === "runtime" && runtimeSettingsCall ? (
               <SettingsRuntimeTab

@@ -1496,6 +1496,133 @@ async fn permission_request_ids_are_unique_across_threads() {
     h.shutdown().await;
 }
 
+/// 审批反向请求**必须**走不可丢投递：队列满时等待,而不是丢当前帧。
+///
+/// 现象回归:侧栏亮黄点(`awaiting_approval`)但弹窗永远不出现,只能等
+/// `PERMISSION_TIMEOUT` 按 Deny 自愈。
+///
+/// 状态帧(`thread/status/updated`)走 `write_notification` →
+/// `broadcast_await`,不会丢;而审批帧原先走 `broadcast_for` 的 `try_send`,
+/// reliable 客户端队列满时**丢当前帧、保留登记、无日志**。桌面端是
+/// `Feed::All` 且从不 `thread/subscribe`,逐字流(bash 每 4 KiB 一帧)能把
+/// 256 格队列瞬间灌满,于是「黄点在、弹窗不在」——与 bug-list 314 号
+/// `turn/completed` 被丢是同一根因。
+///
+/// 判据是**投递语义而不是时序巧合**:先灌满队列且**无人读取**,再触发审批;
+/// 修复前 `broadcast_for` 会瞬间返回并丢掉这一帧,于是队列里永远找不到
+/// `requestApproval`;修复后 driver 停在背压上,等读方腾出空位才入队。
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_request_survives_a_full_outbound_queue() {
+    use crate::broadcast::CLIENT_QUEUE;
+
+    let (prompt_tx, prompt_rx) = mpsc::channel::<TurnPrompt>(8);
+    let (_interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
+    let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(16);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+
+    // 不用 `test_hub`:它会把出口泵挂上去,**立刻**抽干队列,灌不满。
+    // 这里手工登记一个可靠客户端并且不读,复刻「宿主读得慢」的现场。
+    let hub = Arc::new(crate::broadcast::Broadcaster::new());
+    let client = crate::broadcast::ClientId::local();
+    let mut outbound = hub.register_reliable(client.clone());
+
+    let pending = Arc::new(Mutex::new(HashMap::new()));
+    let perm_seq = Arc::new(AtomicU64::new(1));
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(crate::thread_store::ThreadStore::new(store_dir.path()));
+    let (_session_tx, session_rx) = mpsc::channel::<SessionCommand>(8);
+    let built = build_permission_agent(
+        None,
+        std::path::Path::new("/tmp"),
+        crate::thread_store::ThreadMode::Normal,
+    )
+    .unwrap();
+    let handle = tokio::spawn(run_thread_driver(
+        "thread-1".into(),
+        built.agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        session_rx,
+        Arc::clone(&hub),
+        client,
+        turn_tx,
+        built.decision_tx,
+        Arc::clone(&pending),
+        Duration::from_secs(60),
+        Arc::clone(&perm_seq),
+        None,
+        store,
+        ThreadSession::new_status(),
+        built.provider,
+        built.config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        std::env::temp_dir(),
+        None,
+        built.sandbox.clone(),
+        Arc::clone(&built.process_manager),
+        None,
+    ));
+
+    // 灌满队列:模拟逐字流把 256 格填满。此刻**故意不读**。
+    for i in 0..CLIENT_QUEUE {
+        hub.broadcast(serde_json::json!({ "delta": i }));
+    }
+
+    prompt_tx
+        .send(TurnPrompt {
+            turn_id: "turn-1".into(),
+            prompt: "hi".into(),
+            activate: None,
+            attachments: Vec::new(),
+            image_blocks: Vec::new(),
+            image_refs: Vec::new(),
+            display_text: "hi".into(),
+            lead_request_id: None,
+        })
+        .await
+        .unwrap();
+
+    // 给 driver 充分的机会走到审批点。修复前它已经在 `broadcast_for` 丢掉这一帧
+    // 并进入 `AwaitingApproval`;修复后它停在背压上等。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        pending.lock().await.contains_key("perm-1"),
+        "the driver must have reached the approval point"
+    );
+
+    // 排空队列:搜索过程中必须找到 `requestApproval`。
+    // 修复前这一帧已被丢弃 → 找不到 → 红。
+    let mut found = false;
+    for _ in 0..(CLIENT_QUEUE + 32) {
+        let v = match tokio::time::timeout(Duration::from_secs(2), outbound.recv()).await {
+            Ok(Some(v)) => v,
+            _ => break,
+        };
+        if v.get("method").and_then(|m| m.as_str()) == Some("item/toolCall/requestApproval") {
+            assert_eq!(
+                v["id"], "perm-1",
+                "reverse request must carry the pending id"
+            );
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
+        "the approval frame must reach the client even when the queue was full: \
+         a yellow dot without a dialog strands the turn until the 300s timeout"
+    );
+
+    // 收尾:回一个决定,让 driver 退出而不是挂在审批等待上。
+    if let Some(tx) = pending.lock().await.remove("perm-1") {
+        let _ = tx.send(yi_agent_core::permission::Decision::Deny);
+    }
+    drop(prompt_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, handle).await;
+}
+
 /// 上一轮残留的中断信号不得取消当前 turn 的审批等待(同 `e6068b0` 的
 /// bug 类:中断必须按目标 turn id 过滤)。
 #[tokio::test(flavor = "multi_thread")]

@@ -78,6 +78,76 @@ describe("SettingsMcpTab", () => {
     });
   });
 
+  /**
+   * 开关必须点名**当前会话**才真的生效。
+   *
+   * `mcp/set` 只写盘；不传 `threadId` 时服务端不会让任何运行中的会话重载工具集，
+   * 于是用户「点了开关但这一轮还是用旧工具集」，只能等下一次重启。服务端对
+   * `threadId` 的重载用的是**该 thread 自己的工作目录**，所以只有当选中的项目
+   * 就是这个会话的项目时才点名——否则会去重载一个不相干的会话。
+   */
+  it("names the current thread when the selected project is its own", async () => {
+    const list = {
+      configured: true,
+      path: "/p/.yi-agent/mcp.json",
+      enabled: false,
+      servers: [{ name: "fs", kind: "stdio", enabled: false, command: "npx", tools: null }],
+    };
+    const call = vi.fn(async (_method: string, _params?: unknown) => list);
+    render(
+      <SettingsMcpTab
+        call={call}
+        projects={["/p"]}
+        defaultProject="/p"
+        threadId="t1"
+        threadProject="/p"
+      />,
+    );
+    fireEvent.click(await screen.findByRole("switch", { name: "全局 MCP 开关" }));
+
+    const setCall = call.mock.calls.find(([m]) => m === "mcp/set");
+    expect(setCall?.[1]).toMatchObject({ threadId: "t1" });
+  });
+
+  /** 选中的项目不是当前会话的项目时**不得**点名：那会重载错误的会话。 */
+  it("does not name the thread when another project is selected", async () => {
+    const mk = (path: string) => ({
+      configured: true,
+      path: `${path}/.yi-agent/mcp.json`,
+      enabled: false,
+      servers: [{ name: "fs", kind: "stdio", enabled: false, command: "npx", tools: null }],
+    });
+    const call = vi.fn(async (_method: string, params?: unknown) => {
+      const p = (params as { project?: string } | undefined)?.project;
+      return mk(p ?? "/p");
+    });
+    render(
+      <SettingsMcpTab
+        call={call}
+        projects={["/p", "/q"]}
+        defaultProject="/p"
+        threadId="t1"
+        threadProject="/p"
+      />,
+    );
+    fireEvent.change(await screen.findByRole("combobox", { name: "MCP 设置项目" }), {
+      target: { value: "/q" },
+    });
+    await vi.waitFor(() => {
+      const lists = call.mock.calls.filter(([m]) => m === "mcp/list");
+      const last = lists[lists.length - 1];
+      expect((last?.[1] as { project?: string } | undefined)?.project).toBe("/q");
+    });
+
+    fireEvent.click(await screen.findByRole("switch", { name: "全局 MCP 开关" }));
+    await vi.waitFor(() => expect(call.mock.calls.some(([m]) => m === "mcp/set")).toBe(true));
+
+    const setCalls = call.mock.calls.filter(([m]) => m === "mcp/set");
+    const last = setCalls[setCalls.length - 1];
+    expect(last?.[1]).toMatchObject({ project: "/q" });
+    expect(last?.[1]).not.toHaveProperty("threadId");
+  });
+
   it("rolls back and reports when the write is rejected", async () => {
     const call = vi.fn(async (method: string, _params: unknown) => {
       if (method === "mcp/set") throw new Error("denied");
