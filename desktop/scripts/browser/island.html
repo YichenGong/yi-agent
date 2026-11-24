@@ -1,0 +1,24 @@
+<!doctype html>
+<html data-theme="dark" data-font-scale="standard">
+  <head>
+    <meta charset="utf-8" />
+    <title>dynamic island fixture</title>
+    <style>
+      /* 模拟浮窗的真实底色：透明。截图里要能看出胶囊边界，靠的是组件自己的
+         边框与底色，不能靠页面底色。 */
+      html,
+      body {
+        background: #0a0a0a;
+        margin: 0;
+      }
+      #root {
+        display: inline-block;
+        padding: 24px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/scripts/browser/island.tsx"></script>
+  </body>
+</html>

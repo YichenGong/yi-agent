@@ -23,6 +23,9 @@ const PAGES = {
   "stream-live": "/scripts/browser/stream-live.html",
   "subagent-trace": "/scripts/browser/subagent-trace.html",
   "session-completeness": "/scripts/browser/session-completeness.html",
+  "island-idle": "/scripts/browser/island.html",
+  "island-running": "/scripts/browser/island.html",
+  "island-mixed": "/scripts/browser/island.html",
 };
 
 const USAGE = `Usage: npm run shot -- (--page <name> | --url <url>) [options]
