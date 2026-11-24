@@ -1462,8 +1462,15 @@ git commit -m "feat(island): 浮窗独立入口与多入口构建"
 
 **约束：**
 - 窗口 `label` 硬编码在 Rust（不能由前端指定，否则能绕过 capability）。
-- `island_report` 只接受 `main` 窗口的调用：用 `island_report` 的调用方校验走 capability（只在 `default.json` 授权）。
 - 三条命令必须同步进 `build.rs` 的 `APP_COMMANDS` 与对应 capability，否则 `tests/app_command_capability.rs` 会红。
+- **`default.json` 必须把三条全部放行，不是只放 `allow-island-report`。**
+  原因：`app_command_capability.rs` 的 `the_main_window_is_allowed_every_app_command`
+  要求主窗口 capability 覆盖 `generate_handler![]` 里的**每一条**命令，少一条直接红。
+  只加 `allow-island-report` 会让它报 `missing ["allow-island-open-thread",
+  "allow-island-resize"]`。
+- 既然主窗口也持有另外两条的权限，**真正的隔离不能只靠 capability**，必须由
+  Rust 侧校验调用方 label：`island_report` 只接受 `main`，`island_open_thread` /
+  `island_resize` 只接受 `dynamic-island`。见 Step 4b。
 
 - [ ] **Step 1: 写失败的 Rust 单测**
 
@@ -1701,6 +1708,7 @@ pub fn destroy_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
+// 先写这个最小版本，Step 4b 会加上调用方校验（签名改成 WebviewWindow）。
 #[tauri::command]
 pub fn island_report<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -1833,6 +1841,67 @@ pub fn island_report<R: tauri::Runtime>(
 }
 ```
 
+- [ ] **Step 4b: 按调用方 label 收权限**
+
+主窗口拿得到三条权限（Step 8 的要求），所以「谁能调哪条」必须在 Rust 里自己判。
+在 `island.rs` 加：
+
+```rust
+/// 只允许指定窗口调用。capability 是「窗口被允许调用哪些命令」，粒度到不了
+/// 「这条命令只许哪个窗口调」——所以在这里补。
+fn require_caller<R: tauri::Runtime>(
+    webview: &tauri::WebviewWindow<R>,
+    expected: &str,
+) -> Result<(), String> {
+    if webview.label() != expected {
+        return Err(format!(
+            "island command is only callable from `{expected}`, not `{}`",
+            webview.label()
+        ));
+    }
+    Ok(())
+}
+```
+
+三条命令的签名从 `app: tauri::AppHandle<R>` 改成同时接收调用方：
+
+```rust
+#[tauri::command]
+pub fn island_report<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    model: IslandModel,
+) -> Result<(), String> {
+    require_caller(&webview, crate::window::MAIN_WINDOW)?;
+    let app = webview.app_handle().clone();
+    if let Some(snapshot) = app.try_state::<IslandSnapshot>() {
+        snapshot.record(&model);
+    }
+    apply_model(&app, model).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn island_open_thread<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    thread_id: String,
+) -> Result<(), String> {
+    require_caller(&webview, ISLAND_WINDOW)?;
+    // …其余逻辑不变，`app` 换成 `webview.app_handle().clone()`
+}
+
+#[tauri::command]
+pub fn island_resize<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    require_caller(&webview, ISLAND_WINDOW)?;
+    // …其余逻辑不变
+}
+```
+
+Tauri 允许命令注入 `WebviewWindow` 参数（它实现 `CommandArg`），拿到的就是
+发起调用的那个窗口。
+
 - [ ] **Step 5: 跑 Rust 单测**
 
 ```bash
@@ -1902,11 +1971,17 @@ pub mod island;
     "island_resize",
 ```
 
-`desktop/src-tauri/capabilities/default.json` 的 `permissions` 末尾（`"allow-runtime-active-migration"` 之后）加：
+`desktop/src-tauri/capabilities/default.json` 的 `permissions` 末尾（`"allow-runtime-active-migration"` 之后）加**三条**：
 
 ```json
-    "allow-island-report"
+    "allow-island-report",
+    "allow-island-open-thread",
+    "allow-island-resize"
 ```
+
+三条都要加。少一条 `app_command_capability.rs` 就红——它要求主窗口放行
+`generate_handler![]` 里的每一条命令。多出来的两条不会削弱安全边界：真正的
+调用方校验在 Step 4b 的 `require_caller`。
 
 新建 `desktop/src-tauri/capabilities/dynamic-island.json`：
 
