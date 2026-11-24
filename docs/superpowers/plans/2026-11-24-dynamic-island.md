@@ -2339,8 +2339,19 @@ Expected: PASS。若 `ThreadSummary` 的必填字段与我写的不符，`tsc` �
   /**
    * 浮窗上报：模型变了才发。
    *
-   * `force` 是每次通知都会触发的 tick（流式输出期间每秒几十次），不做比较
-   * 会让浮窗每秒重排几十次（设计文档 §7.3）。
+   * **刻意不写依赖数组。** 这不是漏写：`status` / `unread` / `lastCompletedAt`
+   * 全挂在 `ThreadStore` 这个可变对象上，React 看不见它们的写入。
+   * `turn/completed` 只改 store 再调 `force()` 换一个 tick 让整棵树重绘，
+   * `groups` / `pinned` 两个数组的引用**不会变**。所以写成
+   * `useEffect(..., [sess.groups, sess.pinned])` 会让「任务跑完」这个核心事件
+   * 永远不进 effect——岛不再报告完成。要加依赖就必须先把 store 的变更
+   * 提升成 state，那是另一个量级的改动，不在本期。
+   *
+   * 每帧的代价已经量过：`collectIslandInputs` 是一次 `Map` 构建 + N 次
+   * `store.peek`（O(N)，N = 会话条数，量级几十到几百），微秒级。真正贵的是
+   * IPC，而 IPC 由下面的 `islandModelsEqual` 挡掉了（设计文档 §7.3）。
+   * 所以这里接受「每帧算一遍、变了才发」，不要再用 `useMemo` 包一层——
+   * 包了反而会因为依赖不全而漏掉完成事件。
    */
   const islandModelRef = useRef<IslandModel | null>(null);
   useEffect(() => {
