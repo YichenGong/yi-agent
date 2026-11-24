@@ -118,10 +118,39 @@ describe("DynamicIsland", () => {
     expect(region.textContent).not.toContain("个运行中");
   });
 
-  it("keeps the running marquee out of the live region", () => {
-    // 只有运行中时，岛的根上不该有任何 live region——否则轮播会持续播报。
+  // 播报区必须**先于内容存在**：live region 只在「节点已在 DOM、之后内容变化」
+  // 时才播报。若等第一条完成项到来时才插入 region，读屏软件普遍不播报，
+  // 而「任务跑完了」正是本功能存在的唯一理由。
+  it("mounts the live region before the first finished item arrives", () => {
+    const { rerender } = render(
+      <DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />,
+    );
+    // 只有运行中时，region 已经在 DOM 里，且是空的（不能把胶囊撑高）。
+    const region = screen.getByRole("status");
+    expect(region.textContent).toBe("");
+
+    rerender(
+      <DynamicIsland
+        model={{
+          running: [],
+          finished: [
+            { threadId: "f1", title: "刚刚跑完", outcome: "completed", completedAt: NOW - 1000 },
+          ],
+          finishedOverflow: 0,
+        }}
+        now={NOW}
+        onOpen={() => {}}
+      />,
+    );
+    // 同一个节点，内容变了——这才是会被播报的形态。
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region.textContent).toContain("刚刚跑完");
+  });
+
+  it("keeps the marquee out of the live region content", () => {
+    // 走马灯可以存在，但它的文字不能进播报区，否则每 4 秒重读一次。
     render(<DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />);
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("status").textContent ?? "").not.toContain("个运行中");
   });
 
   // 设计文档 §8.4：动效必须遵守「减少动态效果」。

@@ -35,6 +35,7 @@ export function DynamicIsland({
         singleRow ? "rounded-full" : "rounded-2xl",
       ].join(" ")}
     >
+      {/* 无条件渲染：播报区要先于「第一条完成项」存在，否则读屏不会播报。 */}
       <FinishedList
         items={model.finished}
         overflow={model.finishedOverflow}
