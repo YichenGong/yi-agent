@@ -9,6 +9,17 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(() => ({
   plugins: [react()],
 
+  // 两个 HTML 入口：`index.html` 是主窗口，`island.html` 是灵动岛浮窗。
+  // 不显式列出的话 Vite 只认 index.html，浮窗加载会 404。
+  build: {
+    rollupOptions: {
+      input: {
+        main: "index.html",
+        island: "island.html",
+      },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors
