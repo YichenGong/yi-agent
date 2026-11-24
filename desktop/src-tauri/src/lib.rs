@@ -2,6 +2,8 @@
 mod bridge;
 #[cfg(desktop)]
 mod foreground_root;
+#[cfg(desktop)]
+mod login_shell_path;
 // 正式容器与探针共用这一个入口：容器本身始终编译，`probe`/`run` 子模块
 // 由 `plugin-probe` feature 单独门控（见 `plugin_host/mod.rs`）。
 /// 桌面壳持有的 runtime 租约、退出屏障。
