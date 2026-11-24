@@ -74,6 +74,9 @@ const APP_COMMANDS: &[&str] = &[
     "foreground_root_recovery_prepare",
     "foreground_root_recovery_confirm",
     "foreground_root_recovery_operation",
+    "island_report",
+    "island_open_thread",
+    "island_resize",
 ];
 
 fn main() {

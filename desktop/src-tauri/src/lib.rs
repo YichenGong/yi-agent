@@ -4,14 +4,16 @@ mod bridge;
 mod foreground_root;
 // 正式容器与探针共用这一个入口：容器本身始终编译，`probe`/`run` 子模块
 // 由 `plugin-probe` feature 单独门控（见 `plugin_host/mod.rs`）。
-#[cfg(desktop)]
-pub mod plugin_host;
-#[cfg(desktop)]
-mod remote;
 /// 桌面壳持有的 runtime 租约、退出屏障。
 ///
 /// 必须由壳持有而不是 sidecar：App 的身份不能随 app-server 重启改变，残留的
 /// sidecar 也不能替一个已经退出的 App 续租。
+#[cfg(desktop)]
+pub mod island;
+#[cfg(desktop)]
+pub mod plugin_host;
+#[cfg(desktop)]
+mod remote;
 #[cfg(desktop)]
 pub mod runtime_lifecycle;
 pub mod runtime_management;
@@ -75,6 +77,9 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_shell::init())
         .manage(bridge::Sidecar::new())
+        // 浮窗的模型快照：`island_open_thread` 用它校验要被打开的会话确实
+        // 出现在浮窗当前看到的内容里。
+        .manage(island::IslandSnapshot::new())
         // 宿主状态与资源协议都要在 Builder 阶段就位：协议注册是 Builder
         // 方法，且窗口创建后禁止再注册。
         .manage(std::sync::Arc::clone(&plugin_host_state))
@@ -116,7 +121,10 @@ pub fn run() {
             plugin_host::host::close_plugin_view,
             plugin_host::host::plugin_committed_activation,
             bridge::plugin_host_identity,
-            bridge::plugin_bind_host
+            bridge::plugin_bind_host,
+            island::island_report,
+            island::island_open_thread,
+            island::island_resize
         ])
         .setup(|app| {
             // 先装生命周期状态：`spawn` 起的监督循环与窗口事件都可能立刻用到它。
@@ -125,6 +133,14 @@ pub fn run() {
             // Sizing is cosmetic: log and continue rather than fail launch.
             if let Err(err) = window::fit_main_window(app.handle()) {
                 eprintln!("[window] fit failed: {err}");
+            }
+            // 浮窗只在开关打开时才有意义；先建好并保持隐藏，等主窗口第一份
+            // 模型到达再显示（设计文档 §10「保活」）。失败只记日志：岛是
+            // 附加能力，不该让主窗口启动失败。
+            if yi_agent_flags::is_enabled(yi_agent_flags::registry::DYNAMIC_ISLAND_FLAG) {
+                if let Err(err) = island::ensure_window(app.handle()) {
+                    eprintln!("[island] window creation failed: {err}");
+                }
             }
             Ok(())
         });

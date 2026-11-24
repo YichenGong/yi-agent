@@ -1,0 +1,438 @@
+//! 灵动岛的窗口生命周期与模型分发。
+//!
+//! 三条边界（设计文档 §3.2 / §6）：
+//! 1. 主窗口是唯一数据源；浮窗不发业务 RPC，只回传「打开哪条会话」。
+//! 2. 窗口尺寸贴着内容；否则透明窗口会挡住屏幕上方一大片点击。
+//! 3. label 由这里硬编码，不由前端指定 —— capability 靠 label 授权。
+
+use serde::{Deserialize, Serialize};
+
+/// 浮窗的窗口 label。
+pub const ISLAND_WINDOW: &str = "dynamic-island";
+
+/// 屏幕顶部留白（逻辑像素）。菜单栏高度因机型而异，40 是安全值：
+/// 不会压住菜单栏，又足够贴近顶部。
+const TOP_MARGIN: f64 = 40.0;
+
+/// 浮窗初始尺寸。真实尺寸由前端测完经 `island_resize` 覆盖；
+/// 这里只是建窗时的一个合法初值，避免 0 尺寸窗口。
+const INITIAL_WIDTH: f64 = 320.0;
+const INITIAL_HEIGHT: f64 = 64.0;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IslandFinished {
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    pub title: String,
+    pub outcome: String,
+    #[serde(rename = "completedAt")]
+    pub completed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IslandRunning {
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IslandModel {
+    pub running: Vec<IslandRunning>,
+    pub finished: Vec<IslandFinished>,
+    #[serde(rename = "finishedOverflow")]
+    pub finished_overflow: u32,
+}
+
+impl IslandModel {
+    /// 空模型 = 该把窗口藏起来。
+    fn is_empty(&self) -> bool {
+        self.running.is_empty() && self.finished.is_empty()
+    }
+}
+
+/// 岛在屏幕上的逻辑坐标（左上角）。
+///
+/// 单独抽出来是为了可测：真实屏幕尺寸在 CI 上不可得，而这套算术
+/// （居中 + 夹取）恰恰是最容易写错的部分。
+pub fn centered_at_top(screen_width: f64, _screen_height: f64, island_width: f64) -> (f64, f64) {
+    // 夹到 0：窄屏上岛可能比屏幕还宽，负 x 会把窗口推到屏幕左侧之外，
+    // 用户会以为它没出现。
+    let x = ((screen_width - island_width) / 2.0).max(0.0);
+    (x, TOP_MARGIN)
+}
+
+/// 把模型交给浮窗：必要时建窗口、按内容设尺寸、定向推事件。
+///
+/// 空模型不销毁窗口，只隐藏 —— WebView 冷启动有几百毫秒白屏，反复建/销毁
+/// 会让岛在「有任务/没任务」之间肉眼可见地闪（设计文档 §10）。
+pub fn apply_model<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    model: IslandModel,
+) -> tauri::Result<()> {
+    use tauri::{Emitter, EventTarget, Manager};
+
+    let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
+        // 窗口由 `ensure_window` 在 setup 时建好；到这里还没有说明创建失败过，
+        // 直接放弃这一帧，不要在这里补建（那会把错误埋进事件循环）。
+        return Ok(());
+    };
+
+    if model.is_empty() {
+        window.hide()?;
+        return Ok(());
+    }
+
+    // 先推模型再显示：顺序反了会先看到上一帧的旧内容。
+    // 窗口真正的尺寸由前端测完通过 `island_resize` 设置（那里也会 `show`），
+    // 这里的 `show` 只保证「有内容就一定可见」。
+    app.emit_to(
+        EventTarget::AnyLabel {
+            label: ISLAND_WINDOW.to_string(),
+        },
+        "island://model",
+        model,
+    )?;
+    window.show()?;
+    Ok(())
+}
+
+/// 创建浮窗。只在 flag 打开时调用一次。
+///
+/// 属性逐条对应设计文档 §6.1，每一条都有实际后果，不要「简化」：
+/// - `transparent` + `macOSPrivateApi`：否则胶囊外是一块灰矩形。
+/// - `decorations(false)`：否则有标题栏。
+/// - `always_on_top`：否则切到别的 app 就看不见。
+/// - `skip_taskbar`：否则 Dock 里多一个窗口。
+/// - `focusable(false)` + `accept_first_mouse`：点击不夺走用户当前输入焦点，
+///   但第一次点击仍然生效（否则要点两下）。
+/// - `shadow(false)`：系统阴影会画出圆角矩形的边，破坏胶囊形状。
+/// - `visible_on_all_workspaces`：切 Space 时岛不消失。
+pub fn ensure_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
+    use tauri::Manager;
+
+    if app.get_webview_window(ISLAND_WINDOW).is_some() {
+        return Ok(());
+    }
+
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        ISLAND_WINDOW,
+        tauri::WebviewUrl::App("island.html".into()),
+    )
+    .title("Dynamic Island")
+    .inner_size(INITIAL_WIDTH, INITIAL_HEIGHT)
+    .transparent(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focusable(false)
+    .accept_first_mouse(true)
+    .shadow(false)
+    .visible_on_all_workspaces(true)
+    .resizable(false)
+    .visible(false)
+    .build()?;
+
+    // 位置：主显示器顶部居中。用主显示器而不是主窗口所在的那块：
+    // 用户把主窗口拖到副屏时，岛不该跟着跑过去（设计文档 §12）。
+    if let Some(monitor) = window.primary_monitor()? {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        let (x, y) = centered_at_top(
+            f64::from(size.width) / scale,
+            f64::from(size.height) / scale,
+            INITIAL_WIDTH,
+        );
+        window.set_position(tauri::LogicalPosition::new(x, y))?;
+    }
+
+    // 创建即隐藏：等第一份模型来了再显示，避免开关瞬间闪一个空框。
+    window.hide()?;
+    Ok(())
+}
+
+/// 销毁浮窗。flag 关掉时调用。
+pub fn destroy_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window(ISLAND_WINDOW) {
+        let _ = window.destroy();
+    }
+}
+
+/// 只允许指定窗口调用。capability 是「窗口被允许调用哪些命令」，粒度到不了
+/// 「这条命令只许哪个窗口调」——所以在这里补。
+///
+/// 必要性：`capabilities/default.json` 必须放行 `generate_handler![]` 里的每一条
+/// 命令（`tests/app_command_capability.rs` 强制），所以主窗口手里也有
+/// `island_open_thread` / `island_resize` 的权限；反过来浮窗也同理。真正「谁是
+/// 数据源、谁能开会话」的边界只能在这里判（设计文档 §3.2）。
+fn require_caller<R: tauri::Runtime>(
+    webview: &tauri::WebviewWindow<R>,
+    expected: &str,
+) -> Result<(), String> {
+    if webview.label() != expected {
+        return Err(format!(
+            "island command is only callable from `{expected}`, not `{}`",
+            webview.label()
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn island_report<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    model: IslandModel,
+) -> Result<(), String> {
+    use tauri::Manager;
+
+    require_caller(&webview, crate::window::MAIN_WINDOW)?;
+    let app = webview.app_handle().clone();
+
+    // 先记快照：`island_open_thread` 的校验依赖它，而校验可能在模型推送
+    // 之后立刻发生（用户点得快）。
+    if let Some(snapshot) = app.try_state::<IslandSnapshot>() {
+        snapshot.record(&model);
+    }
+    apply_model(&app, model).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn island_open_thread<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    thread_id: String,
+) -> Result<(), String> {
+    use tauri::{Emitter, EventTarget, Manager};
+
+    require_caller(&webview, ISLAND_WINDOW)?;
+    let app = webview.app_handle().clone();
+
+    // 先确认这条会话真的在浮窗当前看到的模型里。不校验的话，浮窗可以请求
+    // 打开任意 thread_id（设计文档 §7.1「权限收口点」）。
+    let known = app
+        .try_state::<IslandSnapshot>()
+        .map(|snapshot| snapshot.contains(&thread_id))
+        .unwrap_or(false);
+    if !known {
+        return Err(format!("unknown thread {thread_id}"));
+    }
+
+    // 转发给主窗口执行。主窗口负责 selectThread、markRead、前置窗口 ——
+    // 这些副作用只有它知道该怎么做（设计文档 §3.2）。
+    app.emit_to(
+        EventTarget::AnyLabel {
+            label: crate::window::MAIN_WINDOW.to_string(),
+        },
+        "island://open-thread",
+        thread_id,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 主窗口被别的 app 挡住时，切了会话用户也看不到。
+    if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW) {
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn island_resize<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    use tauri::Manager;
+
+    require_caller(&webview, ISLAND_WINDOW)?;
+    let app = webview.app_handle().clone();
+
+    let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
+        return Ok(());
+    };
+    // 0 尺寸是「我不需要显示」的信号，藏起来而不是设一个 0x0 的窗口
+    // （某些平台会对 0 尺寸报错）。
+    if width <= 0.0 || height <= 0.0 {
+        let _ = window.hide();
+        return Ok(());
+    }
+
+    // 尺寸贴着内容：透明窗口里多出来的每一像素都会挡住下面的点击
+    // （设计文档 §6.3），所以这里不做「最小宽度」之类的兜底。
+    window
+        .set_size(tauri::LogicalSize::new(width, height))
+        .map_err(|e| e.to_string())?;
+
+    // 设完正尺寸必须 `show()`，让尺寸自己把窗口叫回来。
+    //
+    // 不加这一句会有一个真实的时序坑：前端挂载时 `#root` 还是空的，首次测量
+    // 发的是 `0x0`，上面那段会 `hide()` 掉窗口。之后模型到达、内容渲染、观察器
+    // 报出真实尺寸 —— 如果这里不 `show()`，窗口就一直是隐藏的，只能等下一次
+    // 模型变化（`apply_model` 里的 `show()`）才重现。用户看到的是「岛该出现
+    // 却没出现」。加上这一句，正尺寸即可自愈，不依赖调用顺序。
+    window.show().map_err(|e| e.to_string())?;
+
+    if let Some(monitor) = window.primary_monitor().map_err(|e| e.to_string())? {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        let (x, y) = centered_at_top(
+            f64::from(size.width) / scale,
+            f64::from(size.height) / scale,
+            width,
+        );
+        window
+            .set_position(tauri::LogicalPosition::new(x, y))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 浮窗当前看到的模型快照。`island_open_thread` 用它校验 id 真实性。
+pub struct IslandSnapshot(std::sync::Mutex<IslandModel>);
+
+impl IslandSnapshot {
+    pub fn new() -> Self {
+        Self(std::sync::Mutex::new(IslandModel {
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        }))
+    }
+
+    /// 记下最新模型，供 `island_open_thread` 校验。
+    pub fn record(&self, model: &IslandModel) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = model.clone();
+        }
+    }
+
+    pub fn contains(&self, thread_id: &str) -> bool {
+        let Ok(guard) = self.0.lock() else {
+            return false;
+        };
+        guard.running.iter().any(|r| r.thread_id == thread_id)
+            || guard.finished.iter().any(|f| f.thread_id == thread_id)
+    }
+}
+
+impl Default for IslandSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_model_is_empty() {
+        let model = IslandModel {
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        };
+        assert!(model.is_empty());
+    }
+
+    #[test]
+    fn running_alone_is_not_empty() {
+        let model = IslandModel {
+            running: vec![IslandRunning {
+                thread_id: "a".into(),
+                title: "A".into(),
+            }],
+            finished: vec![],
+            finished_overflow: 0,
+        };
+        assert!(!model.is_empty());
+    }
+
+    // overflow 单独存在不算内容：它是「没有可见完成项」的计数，
+    // 渲染层永远不会只靠它出岛（模型推导保证 finished 非空）。
+    #[test]
+    fn overflow_without_rows_is_still_empty() {
+        let model = IslandModel {
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 2,
+        };
+        assert!(model.is_empty());
+    }
+
+    #[test]
+    fn the_window_label_is_the_documented_one() {
+        // 这个字符串同时出现在 capability 的 `windows` 与前端入口，
+        // 改它必须三处一起改，所以钉死。
+        assert_eq!(ISLAND_WINDOW, "dynamic-island");
+    }
+
+    // 居中位置：屏幕上宽 1440 时，宽 320 的岛应落在 x=560。
+    #[test]
+    fn centres_horizontally_at_the_top() {
+        let (x, y) = super::centered_at_top(1440.0, 900.0, 320.0);
+        assert_eq!(x, 560.0);
+        assert_eq!(y, TOP_MARGIN);
+    }
+
+    // 岛比屏幕还宽时（窄屏），x 不能是负数 —— 那会把窗口推到屏幕外。
+    #[test]
+    fn clamps_to_zero_when_wider_than_the_screen() {
+        let (x, _) = super::centered_at_top(200.0, 900.0, 320.0);
+        assert_eq!(x, 0.0);
+    }
+
+    // Step 4b 的安全边界：两边都持有所需 capability，所以「谁能调哪条」只能
+    // 靠 label 校验。这里断言它真的拒绝错窗口，否则那条边界只是注释。
+    #[test]
+    fn require_caller_rejects_the_other_window() {
+        let app = tauri::test::mock_app();
+        let main =
+            tauri::WebviewWindowBuilder::new(&app, crate::window::MAIN_WINDOW, Default::default())
+                .build()
+                .expect("mock window");
+
+        assert!(require_caller(&main, crate::window::MAIN_WINDOW).is_ok());
+        let rejected = require_caller(&main, ISLAND_WINDOW);
+        assert!(
+            rejected.is_err(),
+            "the main window must not be able to act as the island"
+        );
+        // 错误信息要能让排查的人一眼看出是调用方不对，而不是权限或参数。
+        assert!(rejected.unwrap_err().contains(ISLAND_WINDOW));
+    }
+
+    // 快照校验：只有当前模型里出现过的 thread 才能被「打开」。
+    #[test]
+    fn the_snapshot_only_knows_threads_it_was_given() {
+        let snapshot = IslandSnapshot::new();
+        assert!(!snapshot.contains("t1"));
+
+        snapshot.record(&IslandModel {
+            running: vec![IslandRunning {
+                thread_id: "t1".into(),
+                title: "A".into(),
+            }],
+            finished: vec![IslandFinished {
+                thread_id: "t2".into(),
+                title: "B".into(),
+                outcome: "done".into(),
+                completed_at: 0,
+            }],
+            finished_overflow: 0,
+        });
+
+        assert!(snapshot.contains("t1"), "a running row must be openable");
+        assert!(snapshot.contains("t2"), "a finished row must be openable");
+        assert!(!snapshot.contains("t3"));
+
+        // 模型换掉后旧 id 失效：点的应该是「现在看到的」那一条。
+        snapshot.record(&IslandModel {
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+        assert!(!snapshot.contains("t1"));
+    }
+}
