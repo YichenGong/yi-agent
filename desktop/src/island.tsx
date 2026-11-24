@@ -12,7 +12,11 @@ import { listen } from "@tauri-apps/api/event";
 
 import { DynamicIsland } from "./components/DynamicIsland";
 import type { IslandModel } from "./lib/island/model";
-import { applyCachedAppearance, watchAppearance } from "./lib/island/appearance";
+import {
+  applyCachedAppearance,
+  reconcileAppearance,
+  watchAppearance,
+} from "./lib/island/appearance";
 import "./index.css";
 
 // 外观必须在首帧前对齐主窗口：晚一步会先看到一闪的深色/标准字号。
@@ -53,7 +57,12 @@ function IslandRoot() {
   }, []);
 
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    // 这一秒一跳同时承担两件事：推进相对时间，以及顺带和主窗口的外观对账。
+    // 后者不能只靠 `storage` 事件（跨 WebView 是否派发不可靠），见 appearance.ts。
+    const timer = setInterval(() => {
+      setNow(Date.now());
+      reconcileAppearance();
+    }, 1000);
     return () => clearInterval(timer);
   }, []);
 

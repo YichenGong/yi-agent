@@ -7,6 +7,7 @@ import {
   applyCachedAppearance,
   applyFontScaleValue,
   applyThemeValue,
+  reconcileAppearance,
   watchAppearance,
 } from "./appearance";
 
@@ -101,6 +102,47 @@ describe("watchAppearance", () => {
     );
     expect(theme()).toBeUndefined();
     stop();
+  });
+});
+
+describe("reconcileAppearance", () => {
+  it("corrects a theme the island missed", () => {
+    // `storage` 事件在跨 WebView 时不保证派发，这条对账是兜底。
+    localStorage.setItem(THEME_STORAGE_KEY, "light");
+    document.documentElement.dataset.theme = "dark";
+    reconcileAppearance();
+    expect(theme()).toBe("light");
+  });
+
+  it("corrects a font scale the island missed", () => {
+    localStorage.setItem(FONT_SCALE_STORAGE_KEY, "large");
+    reconcileAppearance();
+    expect(scale()).toBe("large");
+  });
+
+  it("leaves the scale alone when the cache has no usable value", () => {
+    document.documentElement.dataset.fontScale = "small";
+    localStorage.setItem(FONT_SCALE_STORAGE_KEY, "huge");
+    reconcileAppearance();
+    expect(scale()).toBe("small");
+  });
+
+  it("is idempotent across repeated ticks", () => {
+    localStorage.setItem(THEME_STORAGE_KEY, "light");
+    localStorage.setItem(FONT_SCALE_STORAGE_KEY, "large");
+    reconcileAppearance();
+    const first = [theme(), scale()];
+    reconcileAppearance();
+    reconcileAppearance();
+    expect([theme(), scale()]).toEqual(first);
+  });
+
+  it("falls back to dark when the cache entry disappears", () => {
+    // 用户清掉缓存/退出登录后，浮窗必须自己回到默认，而不是停在亮色。
+    document.documentElement.dataset.theme = "light";
+    localStorage.removeItem(THEME_STORAGE_KEY);
+    reconcileAppearance();
+    expect(theme()).toBe("dark");
   });
 });
 

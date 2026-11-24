@@ -69,6 +69,44 @@ export function watchAppearance(): () => void {
   return () => window.removeEventListener("storage", onStorage);
 }
 
+/**
+ * 从缓存重对齐一次，**只在真的不同时才写**。
+ *
+ * 为什么除了 `storage` 事件还要这个：WebKit 里两个独立 `WKWebView` 是否互相
+ * 派发 `storage` 事件并不可靠（同一 `WKWebsiteDataStore` 共享存储，但事件
+ * 传播在跨 webview 时有已知缺失）。赌它成立的结果是「改了主题，浮窗一直不跟」，
+ * 而这正是验收第 10 条。所以浮窗用自己已有的 1 秒定时器顺带对一次账：
+ * 确定性、不引入新 IPC、也不需要给壳加一条命令。
+ *
+ * 先比较再写：每秒无条件写 dataset 会让属性赋值反复走一遍样式失效判定。
+ */
+export function reconcileAppearance(): void {
+  let wantedTheme = "dark";
+  try {
+    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    if (typeof raw === "string" && raw.trim().toLowerCase() === "light") {
+      wantedTheme = "light";
+    }
+  } catch {
+    /* 读不到就按默认深色对齐 */
+  }
+  if (document.documentElement.dataset.theme !== wantedTheme) {
+    document.documentElement.dataset.theme = wantedTheme;
+  }
+
+  let wantedScale: string | null = null;
+  try {
+    const scale = parseFontScale(localStorage.getItem(FONT_SCALE_STORAGE_KEY));
+    wantedScale = scale;
+  } catch {
+    wantedScale = null;
+  }
+  if (wantedScale === null) return;
+  if (document.documentElement.dataset.fontScale !== wantedScale) {
+    document.documentElement.dataset.fontScale = wantedScale;
+  }
+}
+
 /** 单值版本的写入口，拆出来是为了让 `watchAppearance` 的分支可测。 */
 export function applyThemeValue(raw: unknown): void {
   const light = typeof raw === "string" && raw.trim().toLowerCase() === "light";
