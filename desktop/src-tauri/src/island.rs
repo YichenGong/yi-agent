@@ -288,6 +288,39 @@ pub fn island_resize<R: tauri::Runtime>(
     Ok(())
 }
 
+/// 按实验开关建/销毁浮窗，让开合**立即生效**而不是等重启。
+///
+/// 为什么 `setup` 里读 flag 不够：`setup` 只跑一次。用户在设置里打开开关后
+/// 窗口不会自己出现，关掉后旧窗口也不会自己消失——用户看到的是「开关无效」。
+/// 设计文档 §9 明确要求改完立即生效，参照 `remote_ssh` 关闭即刻清理的既有做法。
+#[tauri::command]
+pub fn island_set_enabled<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    enabled: bool,
+) -> Result<(), String> {
+    use tauri::Manager;
+
+    // 只有主窗口能改：岛自己不能决定自己的存亡，别的 webview 也不行。
+    require_caller(&webview, crate::window::MAIN_WINDOW)?;
+    let app = webview.app_handle().clone();
+
+    if enabled {
+        ensure_window(&app).map_err(|e| e.to_string())?;
+    } else {
+        destroy_window(&app);
+        // 快照一起清掉：否则「打开某条会话」的校验会拿旧模型放行，
+        // 而岛的窗口已经不存在了。
+        if let Some(snapshot) = app.try_state::<IslandSnapshot>() {
+            snapshot.record(&IslandModel {
+                running: vec![],
+                finished: vec![],
+                finished_overflow: 0,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// 浮窗当前看到的模型快照。`island_open_thread` 用它校验 id 真实性。
 pub struct IslandSnapshot(std::sync::Mutex<IslandModel>);
 
@@ -325,6 +358,23 @@ impl Default for IslandSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 开关是「建/销毁窗口」的唯一驱动：`setup` 时读一次只能覆盖启动那一刻，
+    /// 用户中途开合开关必须也能生效（设计文档 §9「开关生效时机」）。
+    #[test]
+    fn the_enable_command_only_accepts_the_main_window() {
+        let app = tauri::test::mock_app();
+        let main =
+            tauri::WebviewWindowBuilder::new(&app, crate::window::MAIN_WINDOW, Default::default())
+                .build()
+                .expect("mock window");
+
+        assert!(require_caller(&main, crate::window::MAIN_WINDOW).is_ok());
+        assert!(
+            require_caller(&main, ISLAND_WINDOW).is_err(),
+            "the island must not be able to turn itself on or off"
+        );
+    }
 
     #[test]
     fn an_empty_model_is_empty() {

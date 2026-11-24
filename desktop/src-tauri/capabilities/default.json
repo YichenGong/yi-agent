@@ -51,6 +51,7 @@
     "allow-runtime-active-migration",
     "allow-island-report",
     "allow-island-open-thread",
-    "allow-island-resize"
+    "allow-island-resize",
+    "allow-island-set-enabled"
   ]
 }

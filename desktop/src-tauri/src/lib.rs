@@ -124,7 +124,8 @@ pub fn run() {
             bridge::plugin_bind_host,
             island::island_report,
             island::island_open_thread,
-            island::island_resize
+            island::island_resize,
+            island::island_set_enabled
         ])
         .setup(|app| {
             // 先装生命周期状态：`spawn` 起的监督循环与窗口事件都可能立刻用到它。
