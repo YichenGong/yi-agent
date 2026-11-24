@@ -1019,7 +1019,10 @@ const OUTCOME_ICON: Record<IslandOutcome, string> = {
 
 const OUTCOME_COLOR: Record<IslandOutcome, string> = {
   completed: "text-fg-muted",
-  failed: "text-red-400",
+  // 不能用 `text-red-400`：它是固定色 #f87171，压在浅色主题的 --raised(#e5e5e5)
+  // 上只有 2.2:1，看不清。`--trace-danger` 会随主题切换（深 #f87171 / 浅 #b91c1c），
+  // 两套主题下都 >= 5.1:1。这是仓库里唯一跨主题的红。
+  failed: "text-trace-danger",
   interrupted: "text-fg-subtle",
 };
 
