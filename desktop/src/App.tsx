@@ -100,6 +100,9 @@ import { uploadImage, isHeic } from "./lib/imageUpload";
 import { pickImageFiles } from "./lib/imagePicker";
 import { pluginProjectPaths } from "./lib/pluginSettings";
 import { writeWatchman } from "./lib/watchman";
+import { collectIslandInputs } from "./lib/islandBridge";
+import { buildIslandModel, type IslandModel } from "./lib/island/model";
+import { islandModelsEqual } from "./lib/island/report";
 import { threadStartParams, usesLocalPaths } from "./lib/threadStart";
 import {
   permissionModeFromResponse,
@@ -452,6 +455,13 @@ export default function App() {
   const [leadAgentEnabled, setLeadAgentEnabled] = useState<boolean | null>(
     null,
   );
+  /**
+   * 灵动岛开关（`flags/list` 里的 `dynamic_island`）。`null` = 还不知道。
+   *
+   * 与 `leadAgentEnabled` 同一套语义：只有 `=== true` 才算开，`null` 时
+   * 不创建浮窗（fail-closed，与 Rust 侧 `is_enabled` 同口径）。
+   */
+  const [islandEnabled, setIslandEnabled] = useState<boolean | null>(null);
   // 子 agent 暂留区:按对话隔离的折叠状态 + 用户是否收起了它。收起是纯 UI 选择,
   // 不进 store;数据本身仍随通知累积,展开即是当前值。
   const railStore = useRef(new SubagentRailStore()).current;
@@ -1022,6 +1032,23 @@ export default function App() {
         const read = (name: string) =>
           rows.find((row) => row.name === name)?.enabled === true;
         setLeadAgentEnabled(read("lead_agent"));
+        // 开关必须调用 Rust 侧立即建/销毁窗口（设计文档 §9「改完立即生效」）。
+        // 只回灌 state 的话，用户拨完开关界面毫无变化——窗口不会自己出现，
+        // 关掉后旧窗口也不会自己消失。失败只记日志：开关本身已经生效，
+        // 下一次启动 `setup` 会补建。
+        //
+        // 传的是刚读回的**权威值**而不是 `written.enabled`：宿主可能拒绝或
+        // 改写成别的值，拿请求里的值建窗口会与真实开关状态不一致。
+        const islandOn = read("dynamic_island");
+        setIslandEnabled(islandOn);
+        void (async () => {
+          try {
+            const { invoke } = await import("@tauri-apps/api/core");
+            await invoke("island_set_enabled", { enabled: islandOn });
+          } catch {
+            // 浏览器环境（vitest / 纯 web）没有这条命令，静默跳过。
+          }
+        })();
         // 关掉旁问开关时立刻清掉**本地**槽位的旁支视图。宿主那边的 `close_all`
         // 已经把它们都关了，界面上再挂着就是点不动的空壳（点进去只会得到
         // `side_not_found`）。
@@ -2344,6 +2371,7 @@ export default function App() {
       setCurrentError,
       setBuildKind,
       setLeadAgentEnabled,
+      setIslandEnabled,
       watchmanTouchedRef,
       setWatchmanEnabled,
       force,
@@ -3118,6 +3146,86 @@ export default function App() {
   const bannerItems = store
     .pendingApprovalsElsewhere()
     .filter((r) => !dismissedApprovals.current.has(r.id));
+
+  // 浮窗的跳转监听只注册一次，但 selectThread 每轮重绘都是新函数。
+  // 用 ref 转发，避免监听器捕获第一帧的旧实现。
+  const selectThreadRef = useRef(selectThread);
+  useEffect(() => {
+    selectThreadRef.current = selectThread;
+  }, [selectThread]);
+
+  /**
+   * 浮窗上报：模型变了才发。
+   *
+   * **刻意不写依赖数组。** 这不是漏写：`status` / `unread` / `lastCompletedAt`
+   * 全挂在 `ThreadStore` 这个可变对象上，React 看不见它们的写入。
+   * `turn/completed` 只改 store 再调 `force()` 换一个 tick 让整棵树重绘，
+   * `groups` / `pinned` 两个数组的引用**不会变**。所以写成
+   * `useEffect(..., [sess.groups, sess.pinned])` 会让「任务跑完」这个核心事件
+   * 永远不进 effect——岛不再报告完成。要加依赖就必须先把 store 的变更
+   * 提升成 state，那是另一个量级的改动，不在本期。
+   *
+   * 每帧的代价已经量过：`collectIslandInputs` 是一次 `Map` 构建 + N 次
+   * `store.peek`（O(N)，N = 会话条数，量级几十到几百），微秒级。真正贵的是
+   * IPC，而 IPC 由下面的 `islandModelsEqual` 挡掉了（设计文档 §7.3）。
+   * 所以这里接受「每帧算一遍、变了才发」，不要再用 `useMemo` 包一层——
+   * 包了反而会因为依赖不全而漏掉完成事件。
+   */
+  const islandModelRef = useRef<IslandModel | null>(null);
+  useEffect(() => {
+    // 开关没开就不上报：甚至不该让 Rust 侧多做一次比较。
+    if (islandEnabled !== true) {
+      islandModelRef.current = null;
+      return;
+    }
+    const next = buildIslandModel(
+      collectIslandInputs(sess.groups, sess.pinned, store),
+      sess.currentId,
+    );
+    if (islandModelsEqual(islandModelRef.current, next)) return;
+    // 先认下这一版再发：发不出去时下一帧会重算同一个模型，若这里不回退就会
+    // 判定「没变」而永不重试。所以 catch 里把它清空（等价于「没发成功」）。
+    islandModelRef.current = next;
+    void (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("island_report", { model: next });
+      } catch {
+        // 上报失败不该影响对话：浮窗是附属视图，下次模型变化会再试。
+        if (islandModelRef.current === next) islandModelRef.current = null;
+      }
+    })();
+  });
+
+  /**
+   * 浮窗要求打开某条会话。
+   *
+   * 复用 `selectThread` 而不是自己拼：它负责 markRead、按 running/warm/cold
+   * 选 readItems 或 resume、清旁支视图。漏任何一步都会让用户看到旧内容
+   * （设计文档 §5）。
+   */
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        const stop = await listen<string>("island://open-thread", (event) => {
+          void selectThreadRef.current(event.payload);
+        });
+        if (disposed) stop();
+        else unlisten = stop;
+      } catch {
+        // 浏览器环境（vitest / 纯 web）没有 Tauri 事件，静默跳过。
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // selectThread 每轮重建，但监听只注册一次：用 ref 读最新实现，
+    // 否则每次通知都会重装监听器。
+  }, []);
 
   // 首启的 iOS 没有远端配置时先配对：此时 transportFactory 会退回
   // tauriTransport()，而 iOS 上根本没有 Tauri IPC——继续往下渲染就是死路。

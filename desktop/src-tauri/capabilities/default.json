@@ -48,6 +48,11 @@
     "allow-runtime-migration-preview",
     "allow-runtime-migration-confirm",
     "allow-runtime-migration-operation",
-    "allow-runtime-active-migration"
+    "allow-runtime-active-migration",
+    "allow-island-report",
+    "allow-island-open-thread",
+    "allow-island-resize",
+    "allow-island-state",
+    "allow-island-set-enabled"
   ]
 }

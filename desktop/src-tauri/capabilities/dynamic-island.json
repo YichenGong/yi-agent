@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "dynamic-island",
+  "description": "The island window renders a pushed model and asks the host to open a thread. It gets no business RPC, no remote and no runtime commands: the island must not hold a backend connection of its own.",
+  "windows": ["dynamic-island"],
+  "permissions": [
+    "core:event:default",
+    "allow-island-open-thread",
+    "allow-island-resize",
+    "allow-island-state"
+  ]
+}

@@ -49,6 +49,8 @@ export interface HandshakeRecoveryDeps {
   setCurrentError: (msg: string) => void;
   setBuildKind: (v: "dev" | "nogit" | "release") => void;
   setLeadAgentEnabled: (v: boolean) => void;
+  /** 灵动岛开关（`flags/list` 里的 `dynamic_island`）。与组长开关同口径。 */
+  setIslandEnabled: (v: boolean) => void;
   /** 用户是否已拨过后台值守开关；拨过就不再被迟到的 read 覆盖。 */
   watchmanTouchedRef: React.MutableRefObject<boolean>;
   setWatchmanEnabled: (v: boolean) => void;
@@ -98,6 +100,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setCurrentError,
     setBuildKind,
     setLeadAgentEnabled,
+    setIslandEnabled,
     watchmanTouchedRef,
     setWatchmanEnabled,
     force,
@@ -158,21 +161,27 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         } catch {
           setBuildKind("release");
         }
-        // 组长开关：与 `build/info` 同一时机读一次。失败按关处理（fail-closed），
-        // 与 Rust 侧 `is_lead_agent_enabled(None)` 同一口径。
+        // 组长开关与灵动岛开关：与 `build/info` 同一时机读一次。失败按关处理
+        // （fail-closed），与 Rust 侧 `is_lead_agent_enabled(None)` /
+        // `is_enabled(None)` 同一口径。
         // 局部量而不是直接读 state：`setLeadAgentEnabled` 要下一次渲染才生效，
         // 而本函数后面的补建循环就在**这一轮**里跑，读 state 拿到的还是 `null`。
         let leadOn = false;
+        let islandOn = false;
         try {
           const flags = await globalReader.request<{
             flags?: Array<{ name?: unknown; enabled?: unknown }>;
           }>("flags/list", {});
-          const lead = (flags.flags ?? []).find((f) => f.name === "lead_agent");
-          leadOn = lead?.enabled === true;
+          const rows = flags.flags ?? [];
+          leadOn = rows.find((f) => f.name === "lead_agent")?.enabled === true;
+          islandOn = rows.find((f) => f.name === "dynamic_island")?.enabled === true;
         } catch {
+          // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
+          islandOn = false;
         }
         setLeadAgentEnabled(leadOn);
+        setIslandEnabled(islandOn);
         const settings = await client.request<{
           theme?: unknown;
           resident_daemon_watchman_enabled?: unknown;

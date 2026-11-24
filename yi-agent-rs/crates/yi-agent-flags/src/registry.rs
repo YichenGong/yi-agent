@@ -23,6 +23,9 @@ pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 /// 旁问（`/side`、`/btw`）的总开关。dev-only：stable 构建下恒关。
 pub const SIDE_CONVERSATION_FLAG: &str = "side_conversation";
 
+/// 灵动岛：macOS 屏幕上方常驻浮窗。dev-only：stable 构建下恒关。
+pub const DYNAMIC_ISLAND_FLAG: &str = "dynamic_island";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -41,6 +44,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: SIDE_CONVERSATION_FLAG,
         summary: "旁问：在主会话之外开一条只读临时分支（/side、/btw）",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: DYNAMIC_ISLAND_FLAG,
+        summary: "灵动岛：屏幕上方常驻浮窗，报告进行中与已完成的任务",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -109,6 +119,21 @@ mod tests {
         assert!(!def.owner.is_empty());
         assert_eq!(
             SIDE_CONVERSATION_FLAG, "side_conversation",
+            "the name is the flags.json key; renaming it after release orphans user settings"
+        );
+    }
+
+    #[test]
+    fn the_dynamic_island_flag_is_registered() {
+        let def = find(DYNAMIC_ISLAND_FLAG).expect("dynamic_island must be in the registry");
+        assert!(
+            !def.default,
+            "the dynamic island must default to off: it is dev-only"
+        );
+        assert!(!def.summary.is_empty(), "the settings page shows this line");
+        assert!(!def.owner.is_empty());
+        assert_eq!(
+            DYNAMIC_ISLAND_FLAG, "dynamic_island",
             "the name is the flags.json key; renaming it after release orphans user settings"
         );
     }
