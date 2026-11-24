@@ -1,9 +1,9 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { FONT_SCALE_STORAGE_KEY } from "../fontScale";
+import { THEME_STORAGE_KEY } from "../theme";
 import {
-  FONT_SCALE_STORAGE_KEY,
-  THEME_STORAGE_KEY,
   applyCachedAppearance,
   applyFontScaleValue,
   applyThemeValue,

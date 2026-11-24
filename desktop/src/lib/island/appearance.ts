@@ -16,7 +16,7 @@
  * 会把「浮窗是哑终端」这条边界弄脏。`localStorage` 天然同源共享，不需要新协议。
  */
 import { FONT_SCALE_STORAGE_KEY, parseFontScale } from "../fontScale";
-import { THEME_STORAGE_KEY, parseTheme } from "../theme";
+import { THEME_STORAGE_KEY } from "../theme";
 
 /** 把缓存里的外观应用到当前文档。缓存缺失/损坏时保持 HTML 里已有的默认值。 */
 export function applyCachedAppearance(): void {
@@ -118,6 +118,3 @@ export function applyFontScaleValue(raw: unknown): void {
   const scale = parseFontScale(raw);
   if (scale !== null) document.documentElement.dataset.fontScale = scale;
 }
-
-/** 仅供测试/调用方复用的 re-export，避免它们各自 import 两个模块。 */
-export { FONT_SCALE_STORAGE_KEY, THEME_STORAGE_KEY, parseFontScale, parseTheme };
