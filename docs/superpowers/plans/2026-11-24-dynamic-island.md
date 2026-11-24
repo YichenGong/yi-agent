@@ -2328,7 +2328,20 @@ Expected: PASS。若 `ThreadSummary` 的必填字段与我写的不符，`tsc` �
 （b）`flagsCall` 的 `flags/set` 回灌处（`:1021` 附近，`setLeadAgentEnabled(read("lead_agent"));` 之后）加：
 
 ```tsx
-        setIslandEnabled(read("dynamic_island"));
+        // 开关必须调用 Rust 侧立即建/销毁窗口（设计文档 §9「改完立即生效」）。
+        // 只回灌 state 的话，用户拨完开关界面毫无变化——窗口不会自己出现，
+        // 关掉后旧窗口也不会自己消失。失败只记日志：开关本身已经生效，
+        // 下一次启动 `setup` 会补建。
+        const islandOn = read("dynamic_island");
+        setIslandEnabled(islandOn);
+        void (async () => {
+          try {
+            const { invoke } = await import("@tauri-apps/api/core");
+            await invoke("island_set_enabled", { enabled: islandOn });
+          } catch {
+            // 浏览器环境（vitest / 纯 web）没有这条命令，静默跳过。
+          }
+        })();
 ```
 
 （c）把 `setIslandEnabled` 传给握手依赖。找到构造 `useHandshakeRecovery({...})` 实参的位置（搜索 `setLeadAgentEnabled,`），在它旁边加 `setIslandEnabled,`。
