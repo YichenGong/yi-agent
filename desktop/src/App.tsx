@@ -4407,6 +4407,10 @@ export default function App() {
         runtimeSettingsSubscribe={runtimeSettingsSubscribe}
         mcpProjects={pluginProjectPaths(sess.workspaces)}
         mcpDefaultProject={current?.info?.cwd}
+        // 写盘后立刻让**当前会话**重载工具集：不点名的话，服务端只写盘，
+        // 用户会以为开关没生效（这一轮仍用旧工具集，直到重启）。
+        mcpThreadId={sess.currentId ?? undefined}
+        mcpThreadProject={current?.info?.cwd}
         // 插件清单按项目安装，桌面侧车 app-server 的 workdir 却是 home，所以设置页
         // 必须把「要配置的项目」传下去。候选 = 最近目录 + 已登记看板；默认 = 当前
         // 对话的工作目录（没有对话时由面板回落到第一个候选，仍空则回落宿主 workdir）。

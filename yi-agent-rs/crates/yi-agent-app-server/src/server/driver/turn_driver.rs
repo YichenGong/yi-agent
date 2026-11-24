@@ -839,15 +839,24 @@ pub(crate) async fn run_thread_driver(
                             // 看到弹窗,谁先答谁生效,其余设备靠随后的
                             // `item/toolCall/approvalResolved` 广播关掉弹窗。
                             //
-                            // 断连语义:`broadcast` 是 `try_send`,不会像旧的
-                            // `reply` 那样在被寻址客户端已注销时返回 `Closed`。
-                            // 若发起客户端已断开,本轮不该继续等一个永远不会到的
-                            // 决定,故这里用 `is_connected` 复刻原判据——但仍要
-                            // 先把帧广播出去,让其它在线客户端(如第二台手机)能
-                            // 应答:发起方断线不等于该审批无人可答。
+                            // 断连语义:不再用 `try_send`。这一帧既是**唯一**能让
+                            // 用户看到弹窗的载体，也是本轮的阻塞点：丢了它，服务
+                            // 端照样把状态推到 `AwaitingApproval`（那条走
+                            // `write_notification` → `broadcast_await`，不会丢），
+                            // 于是侧栏亮起黄点、而弹窗永远不会出现，只能等
+                            // `PERMISSION_TIMEOUT` 超时按 Deny 自愈。桌面端是
+                            // `Feed::All` 且从不订阅，逐字流能把 256 格队列瞬间灌满
+                            // （bash 每 4 KiB 一帧），所以这条丢帧路径在真实使用中
+                            // 一定会踩到——与 bug-list 314 号 `turn/completed` 被丢
+                            // 是同一根因。
+                            //
+                            // 因此与状态帧同档：走带背压的 `broadcast_await`，队列
+                            // 满时等出口泵抽干而不是丢掉当前帧。代价是 driver 会在这里
+                            // 短暂等待，这是**正确**的——它本来就要停下来等用户决定。
+                            //
                             // 只推给"订阅了该 thread"的客户端 + 全收的客户端（桌面）：
                             // 没打开这个会话的手机不该被它的审批打断。
-                            hub.broadcast_for(Some(&thread_id), frame);
+                            let _ = hub.broadcast_await(Some(&thread_id), frame).await;
                             if !hub.is_connected(&client) {
                                 // 发起客户端已断开:与旧语义一致(写失败即收尾)。
                                 pending.lock().await.remove(&perm_id);

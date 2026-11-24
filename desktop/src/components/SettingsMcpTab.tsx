@@ -70,12 +70,23 @@ export function SettingsMcpTab({
   call,
   projects,
   defaultProject,
+  threadId,
+  threadProject,
 }: {
   call?: McpCall;
   /** 可选项目（绝对路径）。空表时面板回落宿主 workdir。 */
   projects: string[];
   /** 首选项目（当前对话的工作目录）。不在 `projects` 里时回落到第一个。 */
   defaultProject?: string;
+  /**
+   * 当前打开的会话。给出时，写盘会顺手让它重载工具集，不必等下一轮或重启。
+   *
+   * 只在所选项目**就是**该会话的项目时才点名：服务端重载用的是 thread 自己的
+   * workdir，与 `project` 参数无关，点错名会去重载一个不相干的会话。
+   */
+  threadId?: string;
+  /** 该会话的工作目录，用于判断上面的「同一个项目」。 */
+  threadProject?: string;
 }) {
   const [listed, setListed] = useState<McpList>(EMPTY);
   const [loading, setLoading] = useState(true);
@@ -158,11 +169,21 @@ export function SettingsMcpTab({
     }));
     void (async () => {
       try {
+        // 只有当选中的项目就是这个会话自己的项目时才点名重载。服务端按
+        // thread 的 workdir 重载，与 `project` 参数无关——点错名等于去刷新
+        // 一个不相干的会话。
+        const selectedProject = projectRef.current || undefined;
+        const sameProject =
+          threadId !== undefined &&
+          threadProject !== undefined &&
+          threadProject.trim() !== "" &&
+          selectedProject === threadProject.trim();
         const result = await setMcpEnabled(rpc, {
-          project: projectRef.current || undefined,
+          project: selectedProject,
           scope: target.scope,
           name: target.name,
           enabled: next,
+          threadId: sameProject ? threadId : undefined,
         });
         // 用服务端回读的整份视图覆盖本地，避免乐观值与磁盘分叉。
         setListed(result);
