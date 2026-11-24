@@ -621,6 +621,21 @@ fn sidecar_args(relay: Option<&str>) -> Vec<String> {
     args
 }
 
+/// 本地 sidecar 要额外继承的环境变量。
+///
+/// 目前只有 `PATH`：图形应用从 launchd 拿到的是一条极简 `PATH`，不含
+/// `node` / `npm` / `brew`，代理跑构建和前端命令时会 `command not found`。
+/// 登录 shell 的 `PATH` 由 [`crate::login_shell_path::resolve`] 在启动时探一次。
+///
+/// 空值**不注入**：把 `PATH` 设成空串会让子进程对所有命令都 `command not
+/// found`，比继承那条极简 `PATH` 更糟。探测失败时宁可什么都不做。
+fn sidecar_env(path: Option<&str>) -> Vec<(String, String)> {
+    match path.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => vec![("PATH".to_string(), value.to_string())],
+        None => Vec::new(),
+    }
+}
+
 /// The relay URL the sidecar should advertise.
 ///
 /// Two sources, in priority order: the `YI_AGENT_RELAY` environment variable
@@ -1292,6 +1307,13 @@ fn spawn_local_once(
     // 私有握手"，真正的边界是第一帧的秘密。远端槽位不设它——壳不向远端发送
     // 本地授权，也不该让远端进程出现一个永远等不到凭据的管理会话。
     cmd = cmd.env(crate::runtime_management::MANAGEMENT_ENV, "1");
+
+    // 从 Finder 启动时 `PATH` 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，代理跑
+    // `npm` / `node` / `brew` 会 `command not found`。登录 shell 才知道用户
+    // 真正的那份 `PATH`，所以启动时问它一次。失败就不注入，继承原值。
+    for (name, value) in sidecar_env(crate::login_shell_path::resolve().as_deref()) {
+        cmd = cmd.env(name, value);
+    }
 
     // A bundled app launched from Finder inherits `/` as its cwd, which would
     // make the agent's workdir (and its runtime directory) the filesystem root.
@@ -2357,6 +2379,25 @@ mod tests {
     #[test]
     fn instance_home_is_none_without_any_home() {
         assert_eq!(instance_home_from(None, None), None);
+    }
+
+    /// 探测到的 `PATH` 必须以 `PATH` 这个键交给 sidecar。
+    #[test]
+    fn sidecar_env_hands_the_probed_path_over() {
+        let env = sidecar_env(Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(
+            env,
+            vec![("PATH".to_string(), "/opt/homebrew/bin:/usr/bin".to_string())]
+        );
+    }
+
+    /// 没探测到时什么都不注入：空 `PATH` 会让子进程连 `/bin/ls` 都找不到，
+    /// 比继承 launchd 那条极简 `PATH` 更糟。
+    #[test]
+    fn sidecar_env_injects_nothing_when_the_probe_failed() {
+        assert!(sidecar_env(None).is_empty());
+        assert!(sidecar_env(Some("")).is_empty());
+        assert!(sidecar_env(Some("   ")).is_empty());
     }
 
     /// 桌面壳读的中继偏好必须与侧车实际读的那份是**同一个文件**。
