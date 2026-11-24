@@ -125,6 +125,7 @@ pub fn run() {
             island::island_report,
             island::island_open_thread,
             island::island_resize,
+            island::island_state,
             island::island_set_enabled
         ])
         .setup(|app| {

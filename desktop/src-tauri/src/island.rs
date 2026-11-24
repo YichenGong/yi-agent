@@ -288,6 +288,30 @@ pub fn island_resize<R: tauri::Runtime>(
     Ok(())
 }
 
+/// 浮窗加载完成后主动拉取当前模型。
+///
+/// 为什么需要它：模型只有推送（`island://model`）一条路，而 `listen()` 要等
+/// 页面 JS 跑起来才注册。窗口刚建好时 `island_report` 已经发出——那一帧
+/// 落在空处，岛会一直空白到下一次模型变化。用户看到的正是「开了开关，岛不出现」。
+/// 拉一次把当前快照补上，时序问题消失，不再依赖「推送恰好晚于监听」。
+#[tauri::command]
+pub fn island_state<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+) -> Result<IslandModel, String> {
+    use tauri::Manager;
+
+    require_caller(&webview, ISLAND_WINDOW)?;
+    Ok(webview
+        .app_handle()
+        .try_state::<IslandSnapshot>()
+        .map(|snapshot| snapshot.current())
+        .unwrap_or(IslandModel {
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        }))
+}
+
 /// 按实验开关建/销毁浮窗，让开合**立即生效**而不是等重启。
 ///
 /// 为什么 `setup` 里读 flag 不够：`setup` 只跑一次。用户在设置里打开开关后
@@ -340,6 +364,19 @@ impl IslandSnapshot {
         }
     }
 
+    /// 最新模型的一份拷贝。浮窗加载完成后主动拉一次，用来补上「推送早于监听」
+    /// 丢掉的那一帧。
+    pub fn current(&self) -> IslandModel {
+        match self.0.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => IslandModel {
+                running: vec![],
+                finished: vec![],
+                finished_overflow: 0,
+            },
+        }
+    }
+
     pub fn contains(&self, thread_id: &str) -> bool {
         let Ok(guard) = self.0.lock() else {
             return false;
@@ -358,6 +395,34 @@ impl Default for IslandSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 浮窗加载后主动拉取：返回的必须是最新记录的那一版，而不是空模型。
+    #[test]
+    fn the_snapshot_hands_back_the_latest_model() {
+        let snapshot = IslandSnapshot::new();
+        snapshot.record(&IslandModel {
+            running: vec![IslandRunning {
+                thread_id: "a".into(),
+                title: "A".into(),
+            }],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+        let pulled = snapshot.current();
+        assert_eq!(
+            pulled.running.len(),
+            1,
+            "the island must see the reported model"
+        );
+        assert_eq!(pulled.running[0].thread_id, "a");
+    }
+
+    /// 什么都没报过时拉到空模型：岛据此隐藏，而不是显示一个空壳。
+    #[test]
+    fn a_fresh_snapshot_is_empty() {
+        let pulled = IslandSnapshot::new().current();
+        assert!(pulled.is_empty());
+    }
 
     /// 开关是「建/销毁窗口」的唯一驱动：`setup` 时读一次只能覆盖启动那一刻，
     /// 用户中途开合开关必须也能生效（设计文档 §9「开关生效时机」）。

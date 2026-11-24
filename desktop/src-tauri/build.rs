@@ -77,6 +77,7 @@ const APP_COMMANDS: &[&str] = &[
     "island_report",
     "island_open_thread",
     "island_resize",
+    "island_state",
     "island_set_enabled",
 ];
 

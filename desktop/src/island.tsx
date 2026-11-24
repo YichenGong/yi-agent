@@ -12,7 +12,11 @@ import { listen } from "@tauri-apps/api/event";
 
 import { DynamicIsland } from "./components/DynamicIsland";
 import type { IslandModel } from "./lib/island/model";
+import { applyCachedAppearance, watchAppearance } from "./lib/island/appearance";
 import "./index.css";
+
+// 外观必须在首帧前对齐主窗口：晚一步会先看到一闪的深色/标准字号。
+applyCachedAppearance();
 
 const EMPTY: IslandModel = { running: [], finished: [], finishedOverflow: 0 };
 
@@ -22,11 +26,29 @@ function IslandRoot() {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    const unlisten = listen<IslandModel>("island://model", (event) => {
-      setModel(event.payload);
-    });
+    let disposed = false;
+    let stop: (() => void) | null = null;
+    void (async () => {
+      const unlisten = await listen<IslandModel>("island://model", (event) => {
+        setModel(event.payload);
+      });
+      if (disposed) {
+        unlisten();
+        return;
+      }
+      stop = unlisten;
+      // 订阅建立后再补拉一次：窗口可能在本页 JS 跑起来之前就已经收到过推送，
+      // 那一帧落在空处。只靠推送会有「开了开关岛不出现、直到下次模型变化」的
+      // 空窗期——这正是用户最容易撞上的第一次。
+      try {
+        setModel(await invoke<IslandModel>("island_state"));
+      } catch {
+        // 拉不到就继续等推送，不要因为这一次失败挡住后续。
+      }
+    })();
     return () => {
-      void unlisten.then((fn) => fn());
+      disposed = true;
+      stop?.();
     };
   }, []);
 
@@ -34,6 +56,10 @@ function IslandRoot() {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
+
+  // 主题/字号跟着主窗口走。两个 WebView 各一份 JS，主窗口改值只会写 localStorage，
+  // 「storage」事件是唯一能把它叫醒的通道（设计文档验收第 10 条）。
+  useEffect(() => watchAppearance(), []);
 
   // 尺寸由 DOM 决定、由 Rust 设置：窗口大小必须贴着胶囊，否则透明窗口会
   // 挡住下面一片点击（设计文档 §6.3）。
@@ -55,7 +81,9 @@ function IslandRoot() {
   }, []);
 
   const open = (threadId: string) => {
-    void invoke("island_open_thread", { threadId });
+    // 失败必须吃掉：主窗口侧的校验会拒绝「已不在当前模型里的 id」，那是一个
+    // 正常的竞态（用户点得比新模型到达更快），不是要弹给用户的错误。
+    void invoke("island_open_thread", { threadId }).catch(() => {});
   };
 
   return <DynamicIsland model={model} now={now} onOpen={open} />;
