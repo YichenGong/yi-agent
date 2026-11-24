@@ -27,13 +27,12 @@ export function DynamicIsland({
 
   return (
     <div
-      role="status"
-      aria-live="polite"
+      // 根节点刻意不挂 `role="status"`：它隐含 `aria-atomic="true"`，会把整个岛
+      // 当成一个原子区域——走马灯每 4 秒转一次就让读屏软件重读全岛，正好把
+      // 「任务跑完了」这条用户最需要的信息淹掉。播报区下沉到完成列表。
       className={[
         "w-full overflow-hidden border border-line-strong bg-panel text-fg shadow-lg",
         singleRow ? "rounded-full" : "rounded-2xl",
-        // 高度过渡而不是瞬间跳：岛从一行变多行时不能「啪」地弹一下。
-        "motion-safe:transition-[height] motion-safe:duration-200",
       ].join(" ")}
     >
       <FinishedList

@@ -108,9 +108,20 @@ describe("DynamicIsland", () => {
     expect(rows[1].textContent).toContain("✓");
   });
 
-  it("marks the root as a status region for assistive tech", () => {
+  it("marks the finished list as the status region for assistive tech", () => {
     render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByRole("status")).toBeTruthy();
+    const region = screen.getByRole("status");
+    // 播报区必须包含完成项（用户需要被告诉的就是这个）……
+    expect(region.textContent).toContain("迁移数据库");
+    // ……且不能包含走马灯：`role="status"` 隐含 `aria-atomic="true"`，走马灯
+    // 每 4 秒转一次会把完成提示重读冲掉。
+    expect(region.textContent).not.toContain("个运行中");
+  });
+
+  it("keeps the running marquee out of the live region", () => {
+    // 只有运行中时，岛的根上不该有任何 live region——否则轮播会持续播报。
+    render(<DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />);
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   // 设计文档 §8.4：动效必须遵守「减少动态效果」。
@@ -130,8 +141,8 @@ describe("DynamicIsland", () => {
 
 /**
  * 走马灯是用户点名的核心交互（「像走马灯一样播放这几个任务」），行为必须有测试
- * 钉住，不能只测「渲染出了 2 个运行中」。三条：会自己往前走、悬停停下、点击
- * 打开的是当前显示的那条。
+ * 钉住，不能只测「渲染出了 2 个运行中」。四条：会自己往前走、悬停停下、点击
+ * 打开的是当前显示的那条、单条不起定时器。
  *
  * 用 `vi.useFakeTimers` + `act(advanceTimersByTime)`，与 `ThreadSidebar.test.tsx:345`
  * 同一套做法（本仓库没有 user-event）。

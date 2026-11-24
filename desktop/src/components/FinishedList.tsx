@@ -15,7 +15,10 @@ export function FinishedList({
 }) {
   if (items.length === 0) return null;
   return (
-    <div className="flex flex-col gap-0.5 py-1">
+    // 播报区放在这里而不是根节点：只播报「哪些任务跑完了」。`role="status"`
+    // 的隐含 `aria-atomic="true"` 在这个范围内是我们想要的语义——列表一变就
+    // 完整读一遍，而不是只读差异。
+    <div className="flex flex-col gap-0.5 py-1" role="status" aria-live="polite">
       {items.map((item) => (
         <FinishedRow key={item.threadId} item={item} now={now} onOpen={onOpen} />
       ))}

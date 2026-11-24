@@ -45,6 +45,9 @@ export function RunningMarquee({
     <button
       type="button"
       className="flex w-full items-center gap-2 rounded-full px-3 py-1 text-left text-xs text-fg hover:bg-raised"
+      // 走马灯整体不进播报区：标题每 4 秒变一次，让它参与播报会把完成提示淹掉。
+      // 给它一个静态 aria-label，辅助技术仍能知道「有几个在跑」，但不会被打断。
+      aria-label={`${items.length} 个运行中`}
       // 设计文档 §5：悬停暂停，否则想点时它正好换走。
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
@@ -54,8 +57,8 @@ export function RunningMarquee({
       <span aria-hidden="true" className="shrink-0 text-fg-muted motion-safe:animate-pulse">
         ◐
       </span>
-      <span className="shrink-0 text-fg-muted">{`${items.length} 个运行中 ·`}</span>
-      <span className="min-w-0 flex-1 truncate">{shown.title}</span>
+      <span aria-hidden="true" className="shrink-0 text-fg-muted">{`${items.length} 个运行中 ·`}</span>
+      <span aria-hidden="true" className="min-w-0 flex-1 truncate">{shown.title}</span>
     </button>
   );
 }

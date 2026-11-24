@@ -44,7 +44,11 @@ export function FinishedRow({
       </span>
       {/* 长标题截断：岛宽固定，标题撑开会把时间挤没。 */}
       <span className="min-w-0 flex-1 truncate">{item.title}</span>
-      <span className="shrink-0 text-fg-subtle">{relativeTime(item.completedAt, now)}</span>
+      {/* 时间每分钟变一次。放在播报区里会让读屏软件每分钟重播整个列表，
+          所以对辅助技术隐藏——用户要的是「谁跑完了」，不是「几分钟前」。 */}
+      <span className="shrink-0 text-fg-subtle" aria-hidden="true">
+        {relativeTime(item.completedAt, now)}
+      </span>
     </button>
   );
 }
