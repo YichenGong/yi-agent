@@ -1703,6 +1703,8 @@ pub fn apply_model<R: tauri::Runtime>(
     }
 
     // 先推模型再显示：顺序反了会先看到上一帧的旧内容。
+    // 窗口真正的尺寸由前端测完通过 `island_resize` 设置（那里也会 `show`），
+    // 这里的 `show` 只保证「有内容就一定可见」。
     app.emit_to(
         EventTarget::AnyLabel {
             label: ISLAND_WINDOW.to_string(),
@@ -1845,6 +1847,15 @@ pub fn island_resize<R: tauri::Runtime>(
     window
         .set_size(tauri::LogicalSize::new(width, height))
         .map_err(|e| e.to_string())?;
+
+    // 设完正尺寸必须 `show()`，让尺寸自己把窗口叫回来。
+    //
+    // 不加这一句会有一个真实的时序坑：前端挂载时 `#root` 还是空的，首次测量
+    // 发的是 `0x0`，上面那段会 `hide()` 掉窗口。之后模型到达、内容渲染、观察器
+    // 报出真实尺寸 —— 如果这里不 `show()`，窗口就一直是隐藏的，只能等下一次
+    // 模型变化（`apply_model` 里的 `show()`）才重现。用户看到的是「岛该出现
+    // 却没出现」。加上这一句，正尺寸即可自愈，不依赖调用顺序。
+    window.show().map_err(|e| e.to_string())?;
 
     if let Some(monitor) = window.primary_monitor().map_err(|e| e.to_string())? {
         let scale = monitor.scale_factor();
