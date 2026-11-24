@@ -798,7 +798,7 @@ git commit -m "feat(island): 模型浅比较用于上报去抖"
 - 多行：`rounded-2xl`
 - 底色 `bg-panel`，边框 `border border-line-strong`
 - 完成项行高紧凑，`text-xs`；标题 `truncate` 防长标题撑宽
-- 图标：`✓` grey / `✗` red-400 / `⊘` fg-muted
+- 图标：`✓` fg-muted / `✗` trace-danger / `⊘` fg-subtle（与下方代码块的 `OUTCOME_COLOR` 一致；`✗` 不能用固定色 `red-400`，浅色主题下只有 2.2:1）
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -896,9 +896,20 @@ describe("DynamicIsland", () => {
     expect(rows[1].textContent).toContain("✓");
   });
 
-  it("marks the root as a status region for assistive tech", () => {
+  it("marks the finished list as the status region for assistive tech", () => {
     render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByRole("status")).toBeTruthy();
+    const region = screen.getByRole("status");
+    // 播报区必须包含完成项（用户需要被告诉的就是这个）……
+    expect(region.textContent).toContain("迁移数据库");
+    // ……且不能包含走马灯：`role="status"` 隐含 `aria-atomic="true"`，走马灯
+    // 每 4 秒转一次会把完成提示重读冲掉。
+    expect(region.textContent).not.toContain("个运行中");
+  });
+
+  it("keeps the running marquee out of the live region", () => {
+    // 只有运行中时，岛的根上不该有任何 live region——否则轮播会持续播报。
+    render(<DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />);
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   // 设计文档 §8.4：动效必须遵守「减少动态效果」。
@@ -918,8 +929,8 @@ describe("DynamicIsland", () => {
 
 /**
  * 走马灯是用户点名的核心交互（「像走马灯一样播放这几个任务」），行为必须有测试
- * 钉住，不能只测「渲染出了 2 个运行中」。三条：会自己往前走、悬停停下、点击
- * 打开的是当前显示的那条。
+ * 钉住，不能只测「渲染出了 2 个运行中」。四条：会自己往前走、悬停停下、点击
+ * 打开的是当前显示的那条、单条不起定时器。
  *
  * 用 `vi.useFakeTimers` + `act(advanceTimersByTime)`，与 `ThreadSidebar.test.tsx:345`
  * 同一套做法（本仓库没有 user-event）。
@@ -1049,7 +1060,11 @@ export function FinishedRow({
       </span>
       {/* 长标题截断：岛宽固定，标题撑开会把时间挤没。 */}
       <span className="min-w-0 flex-1 truncate">{item.title}</span>
-      <span className="shrink-0 text-fg-subtle">{relativeTime(item.completedAt, now)}</span>
+      {/* 时间每分钟变一次。放在播报区里会让读屏软件每分钟重播整个列表，
+          所以对辅助技术隐藏——用户要的是「谁跑完了」，不是「几分钟前」。 */}
+      <span className="shrink-0 text-fg-subtle" aria-hidden="true">
+        {relativeTime(item.completedAt, now)}
+      </span>
     </button>
   );
 }
@@ -1077,7 +1092,10 @@ export function FinishedList({
 }) {
   if (items.length === 0) return null;
   return (
-    <div className="flex flex-col gap-0.5 py-1">
+    // 播报区放在这里而不是根节点：只播报「哪些任务跑完了」。`role="status"`
+    // 的隐含 `aria-atomic="true"` 在这个范围内是我们想要的语义——列表一变就
+    // 完整读一遍，而不是只读差异。
+    <div className="flex flex-col gap-0.5 py-1" role="status" aria-live="polite">
       {items.map((item) => (
         <FinishedRow key={item.threadId} item={item} now={now} onOpen={onOpen} />
       ))}
@@ -1142,6 +1160,9 @@ export function RunningMarquee({
     <button
       type="button"
       className="flex w-full items-center gap-2 rounded-full px-3 py-1 text-left text-xs text-fg hover:bg-raised"
+      // 走马灯整体不进播报区：标题每 4 秒变一次，让它参与播报会把完成提示淹掉。
+      // 给它一个静态 aria-label，辅助技术仍能知道「有几个在跑」，但不会被打断。
+      aria-label={`${items.length} 个运行中`}
       // 设计文档 §5：悬停暂停，否则想点时它正好换走。
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
@@ -1151,8 +1172,8 @@ export function RunningMarquee({
       <span aria-hidden="true" className="shrink-0 text-fg-muted motion-safe:animate-pulse">
         ◐
       </span>
-      <span className="shrink-0 text-fg-muted">{`${items.length} 个运行中 ·`}</span>
-      <span className="min-w-0 flex-1 truncate">{shown.title}</span>
+      <span aria-hidden="true" className="shrink-0 text-fg-muted">{`${items.length} 个运行中 ·`}</span>
+      <span aria-hidden="true" className="min-w-0 flex-1 truncate">{shown.title}</span>
     </button>
   );
 }
@@ -1192,13 +1213,12 @@ export function DynamicIsland({
 
   return (
     <div
-      role="status"
-      aria-live="polite"
+      // 根节点刻意不挂 `role="status"`：它隐含 `aria-atomic="true"`，会把整个岛
+      // 当成一个原子区域——走马灯每 4 秒转一次就让读屏软件重读全岛，正好把
+      // 「任务跑完了」这条用户最需要的信息淹掉。播报区下沉到完成列表。
       className={[
         "w-full overflow-hidden border border-line-strong bg-panel text-fg shadow-lg",
         singleRow ? "rounded-full" : "rounded-2xl",
-        // 高度过渡而不是瞬间跳：岛从一行变多行时不能「啪」地弹一下。
-        "motion-safe:transition-[height] motion-safe:duration-200",
       ].join(" ")}
     >
       <FinishedList
