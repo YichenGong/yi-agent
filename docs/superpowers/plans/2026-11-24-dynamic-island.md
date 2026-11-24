@@ -532,7 +532,7 @@ git commit -m "feat(island): 相对时间格式化"
 **Interfaces:**
 - Produces: `function nextMarqueeIndex(current: number, length: number): number`
 
-**规则：** `length <= 0` 返回 0；否则 `(current + 1) % length`；`current` 越界时归 0。**注意**：渲染时仍需对 `length` 取模防止列表缩短后越界，见 Step 3 注释。
+**规则：** `length <= 0` 返回 0；否则 `(current + 1) % length`；`current` 越界时归 0。**注意**：渲染时用 `safeMarqueeIndex` 兜底，而不是对 `length` 取模 —— 取模会把过期索引悄悄映射到**另一条**会话上（索引 4、列表 5 条时取模仍是 4），而过期值并不携带「当前是谁」。见 Step 3 注释。
 
 - [ ] **Step 1: 写失败的测试**
 
