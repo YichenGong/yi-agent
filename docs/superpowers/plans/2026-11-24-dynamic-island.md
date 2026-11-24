@@ -806,10 +806,11 @@ git commit -m "feat(island): 模型浅比较用于上报去抖"
 
 ```tsx
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DynamicIsland } from "./DynamicIsland";
-import type { IslandModel } from "../lib/island/model";
+import { RunningMarquee } from "./RunningMarquee";
+import type { IslandModel, IslandRunning } from "../lib/island/model";
 
 const NOW = 1_700_000_000_000;
 
@@ -841,6 +842,10 @@ const mixed: IslandModel = {
 
 afterEach(cleanup);
 
+// 本工作区没有 `@testing-library/jest-dom`，`toBeInTheDocument` 不存在（会直接
+// 抛 TypeError）。断言只用 vitest 内置的 `toBeTruthy` / `toBeNull`，与
+// `StatusBar.test.tsx:38-39` 同一口径。
+
 describe("DynamicIsland", () => {
   it("renders nothing at all for an empty model", () => {
     const { container } = render(<DynamicIsland model={empty} now={NOW} onOpen={() => {}} />);
@@ -849,20 +854,20 @@ describe("DynamicIsland", () => {
 
   it("renders the running marquee when only running exists", () => {
     render(<DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByText(/2 个运行中/)).toBeInTheDocument();
+    expect(screen.getByText(/2 个运行中/)).toBeTruthy();
   });
 
   it("renders the finished list with an overflow hint", () => {
     render(<DynamicIsland model={finishedOnly} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByText("迁移数据库")).toBeInTheDocument();
-    expect(screen.getByText("补测试")).toBeInTheDocument();
-    expect(screen.getByText(/还有 1 个/)).toBeInTheDocument();
+    expect(screen.getByText("迁移数据库")).toBeTruthy();
+    expect(screen.getByText("补测试")).toBeTruthy();
+    expect(screen.getByText(/还有 1 个/)).toBeTruthy();
   });
 
   it("renders both sections when finished and running coexist", () => {
     render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByText("迁移数据库")).toBeInTheDocument();
-    expect(screen.getByText(/1 个运行中/)).toBeInTheDocument();
+    expect(screen.getByText("迁移数据库")).toBeTruthy();
+    expect(screen.getByText(/1 个运行中/)).toBeTruthy();
   });
 
   it("reports the clicked finished thread id", () => {
@@ -880,7 +885,7 @@ describe("DynamicIsland", () => {
       finishedOverflow: 0,
     };
     render(<DynamicIsland model={justNow} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByText("刚刚")).toBeInTheDocument();
+    expect(screen.getByText("刚刚")).toBeTruthy();
   });
 
   // 三种结果必须视觉可分（图标不同），否则用户看不出哪个失败了。
@@ -893,7 +898,7 @@ describe("DynamicIsland", () => {
 
   it("marks the root as a status region for assistive tech", () => {
     render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} />);
-    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeTruthy();
   });
 
   // 设计文档 §8.4：动效必须遵守「减少动态效果」。
@@ -908,6 +913,79 @@ describe("DynamicIsland", () => {
       }
     }
     expect(offenders, "use motion-safe:animate-* instead of a bare animate-*").toEqual([]);
+  });
+});
+
+/**
+ * 走马灯是用户点名的核心交互（「像走马灯一样播放这几个任务」），行为必须有测试
+ * 钉住，不能只测「渲染出了 2 个运行中」。三条：会自己往前走、悬停停下、点击
+ * 打开的是当前显示的那条。
+ *
+ * 用 `vi.useFakeTimers` + `act(advanceTimersByTime)`，与 `ThreadSidebar.test.tsx:345`
+ * 同一套做法（本仓库没有 user-event）。
+ */
+describe("RunningMarquee", () => {
+  const two: IslandRunning[] = [
+    { threadId: "r1", title: "重构登录模块" },
+    { threadId: "r2", title: "修复打包脚本" },
+  ];
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("rotates to the next title on its own", () => {
+    vi.useFakeTimers();
+    render(<RunningMarquee items={two} onOpen={() => {}} intervalMs={1000} />);
+    // 排序保证：r1 在前（`buildIslandModel` 按 threadId 排），先看到 r1。
+    expect(screen.getByText("重构登录模块")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(screen.getByText("修复打包脚本")).toBeTruthy();
+    // 走完一圈回到第一条。
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(screen.getByText("重构登录模块")).toBeTruthy();
+  });
+
+  it("pauses while hovered and resumes after leaving", () => {
+    vi.useFakeTimers();
+    const { container } = render(<RunningMarquee items={two} onOpen={() => {}} intervalMs={1000} />);
+    const root = container.firstElementChild as HTMLElement;
+    fireEvent.mouseEnter(root);
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    // 悬停期间一个字节都不许动，否则想点时正好换走（设计文档 §5）。
+    expect(screen.getByText("重构登录模块")).toBeTruthy();
+    fireEvent.mouseLeave(root);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(screen.getByText("修复打包脚本")).toBeTruthy();
+  });
+
+  it("opens the thread currently displayed, not the first one", () => {
+    vi.useFakeTimers();
+    const onOpen = vi.fn();
+    render(<RunningMarquee items={two} onOpen={onOpen} intervalMs={1000} />);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    fireEvent.click(screen.getByText("修复打包脚本"));
+    expect(onOpen).toHaveBeenCalledWith("r2");
+  });
+
+  it("does not start a timer for a single running thread", () => {
+    vi.useFakeTimers();
+    const onOpen = vi.fn();
+    render(<RunningMarquee items={[two[0]]} onOpen={onOpen} intervalMs={1000} />);
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(screen.getByText("重构登录模块")).toBeTruthy();
   });
 });
 ```
