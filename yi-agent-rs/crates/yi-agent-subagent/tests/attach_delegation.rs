@@ -2422,3 +2422,303 @@ fn session_spawn_always_available_a_failed_stop_report_is_remembered_until_it_su
         "a successful report must clear the pending retry"
     );
 }
+
+/// A fake daemon that serves exactly what one `prepare_turn` plus its control
+/// stream needs, with a programmable number of refused `Stopped` frames.
+///
+/// Two envelope shapes arrive on the **same connection**, so the read loop must
+/// not assume one line per connection:
+///
+/// * a plain request is `{"command": {"type": ...}}` (`RequestEnvelope`);
+/// * a control frame is `{"request": {"type": ...}}` (`SessionHostControlFrame`),
+///   sent only after `OpenSessionHostControl` was answered on that connection.
+///
+/// Control replies echo the **open** request id, not the control frame's own:
+/// `HostControl::request` reads each reply through `read_envelope(.., &self.request_id)`
+/// (`session_delegation.rs:615`), which rejects anything else as
+/// "the host control stream answered another request". A fake that echoed the
+/// frame id would make every control exchange fail with a protocol error and the
+/// tests would pass/fail for the wrong reason.
+struct FakeStopDaemon {
+    socket: std::path::PathBuf,
+    stopped_frames: Arc<std::sync::atomic::AtomicUsize>,
+    _dir: tempfile::TempDir,
+}
+
+fn fake_stop_daemon(refuse_first_stops: usize) -> FakeStopDaemon {
+    fake_stop_daemon_with(refuse_first_stops, None)
+}
+
+/// `refuse_prepare` makes `PrepareSessionDelegation` answer a structured refusal
+/// instead of a binding, which is how a `StopUnproven` prepare is reproduced.
+fn fake_stop_daemon_with(
+    refuse_first_stops: usize,
+    refuse_prepare: Option<(&'static str, &'static str)>,
+) -> FakeStopDaemon {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let socket = yi_agent_store::ipc::socket_path_for(dir.path()).expect("a socket path");
+    std::fs::create_dir_all(socket.parent().unwrap()).expect("the socket directory");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the fake daemon binds");
+    let stopped_frames = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&stopped_frames);
+    let workspace = dir.path().to_path_buf();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let Ok(cloned) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(cloned);
+            // The id `OpenSessionHostControl` was answered with. Every control
+            // reply on this connection must echo it.
+            let mut control_request_id: Option<serde_json::Value> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let fence = serde_json::json!({
+                    "root": { "session_id": "session-stop", "root_id": "root-stop" },
+                    "generation": "1", "binding_epoch": 1, "driver_epoch": 1,
+                });
+                // A plain request and a control frame are told apart by which key
+                // is present, never by shape guessing: both are JSON objects with
+                // a string id field.
+                let reply = if let Some(kind) = value["command"]["type"].as_str() {
+                    let result = match kind {
+                        "Status" => serde_json::json!({
+                            "type": "Status", "high_water_event_id": 0
+                        }),
+                        "AttachSessionContainer" => serde_json::json!({
+                            "type": "SessionContainerAttached",
+                            "root": { "session_id": "session-stop", "root_id": "root-stop" },
+                            "workspace": {
+                                "lease_id": yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+                                "repository_root": workspace,
+                                "path": workspace,
+                                "branch": "main",
+                                "parent_branch": "main",
+                                "base_commit": "0000000000000000000000000000000000000000",
+                            },
+                        }),
+                        "PrepareSessionDelegation" => match refuse_prepare {
+                            Some((code, reason)) => serde_json::json!({
+                                "type": "SessionDelegationRejected",
+                                "failure": { "code": code, "reason": reason },
+                            }),
+                            None => serde_json::json!({
+                                "type": "SessionPrepared",
+                                "binding": { "fence": fence, "capability": "binding-secret" },
+                            }),
+                        },
+                        "BeginSessionTurn" => serde_json::json!({
+                            "type": "SessionTurnOpened",
+                            "turn": {
+                                "fence": fence,
+                                "turn_id": value["command"]["turn_id"],
+                                "capability": "turn-secret",
+                            },
+                        }),
+                        "OpenSessionHostControl" => {
+                            control_request_id = Some(value["request_id"].clone());
+                            serde_json::json!({ "type": "SessionHostControlReady" })
+                        }
+                        // Answering an unexpected request keeps a mistake loud and
+                        // fast: a silent drop would surface as a 30s read timeout.
+                        other => serde_json::json!({
+                            "type": "Error",
+                            "code": "invalid_state",
+                            "message": format!("unexpected request {other}"),
+                        }),
+                    };
+                    serde_json::json!({
+                        "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                        "request_id": value["request_id"],
+                        "result": result,
+                    })
+                } else if let Some(kind) = value["request"]["type"].as_str() {
+                    let result = match kind {
+                        "Register" => serde_json::json!({
+                            "type": "SessionHostExecutionRegistered",
+                            "execution": {
+                                "execution_id": "exec-stop",
+                                "task_id": "root-stop",
+                                "attempt_id": "attempt-stop",
+                                "kind": "driver",
+                            },
+                        }),
+                        "Stopped" => {
+                            let seen = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                            if seen <= refuse_first_stops {
+                                serde_json::json!({
+                                    "type": "SessionDelegationRejected",
+                                    "failure": {
+                                        "code": "stop_unproven",
+                                        "reason": "the fake daemon refuses this stop",
+                                    },
+                                })
+                            } else {
+                                serde_json::json!({ "type": "SessionHostStopRecorded" })
+                            }
+                        }
+                        other => serde_json::json!({
+                            "type": "Error",
+                            "code": "invalid_state",
+                            "message": format!("unexpected control request {other}"),
+                        }),
+                    };
+                    let id = control_request_id
+                        .clone()
+                        .expect("a control frame must follow OpenSessionHostControl");
+                    serde_json::json!({
+                        "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                        "request_id": id,
+                        "result": result,
+                    })
+                } else {
+                    continue;
+                };
+                let _ = stream.write_all(reply.to_string().as_bytes());
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
+            }
+        }
+    });
+    FakeStopDaemon {
+        socket,
+        stopped_frames,
+        _dir: dir,
+    }
+}
+
+/// Builds a driver against the fake daemon, using the `fixed` binding so no real
+/// runtime attach happens.
+fn driver_against(fake: &FakeStopDaemon, dir: &std::path::Path) -> ThreadDelegationFixture {
+    let binding = yi_agent_subagent::binding::RuntimeBinding::fixed(
+        yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: fake.socket.clone(),
+            workspace_root: dir.to_path_buf(),
+            session_id: "session-stop".to_string(),
+            task_id: "root-stop".to_string(),
+            capability: "root-secret".to_string(),
+        },
+    );
+    let root = ThreadRoot::from_handle(
+        binding,
+        yi_agent_subagent::AttachedRoot {
+            session_id: "session-stop".to_string(),
+            task_id: "root-stop".to_string(),
+            capability: "root-secret".to_string(),
+            workspace: yi_agent_core::subagent::worker::WorkerWorkspace {
+                lease_id: yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+                repository_root: dir.to_path_buf(),
+                path: dir.to_path_buf(),
+                branch: "main".to_string(),
+                parent_branch: "main".to_string(),
+                base_commit: "0000000000000000000000000000000000000000".to_string(),
+            },
+        },
+    );
+    ThreadDelegationFixture {
+        driver: yi_agent_subagent::delegation::ThreadDelegation::for_thread(
+            root,
+            &dir.join(".session-identities"),
+        ),
+    }
+}
+
+struct ThreadDelegationFixture {
+    driver: yi_agent_subagent::delegation::ThreadDelegation,
+}
+
+/// A retry must really resend `Stopped`, and a success must clear the pending stop.
+#[test]
+fn session_spawn_always_available_the_next_turn_retries_a_pending_stop() {
+    use yi_agent_subagent::delegation::PreparedTurn;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(dir.path());
+    // The first `Stopped` is refused (a daemon that was busy at close time), the
+    // second is accepted.
+    let fake = fake_stop_daemon(1);
+    let mut fixture = driver_against(&fake, dir.path());
+
+    let (turn, execution) = match fixture.driver.prepare_turn("turn-1") {
+        PreparedTurn::Ready { turn, execution } => (turn, execution),
+        PreparedTurn::NotReady(failure) => panic!("the turn must prepare: {failure:?}"),
+    };
+    drop(turn);
+    fixture
+        .driver
+        .record_stopped(&execution, true, true)
+        .expect_err("the fake daemon refuses the first stop");
+    assert!(fixture.driver.has_unrecorded_stop());
+
+    // The retry carries a **fresh** observation: the join already happened and the
+    // groups are gone *now*, which is the production shape of "not dead at close
+    // time, dead before the next turn".
+    fixture
+        .driver
+        .retry_unrecorded_stop(true, true)
+        .expect("the second attempt is accepted");
+    assert!(
+        !fixture.driver.has_unrecorded_stop(),
+        "a successful retry must clear the pending stop"
+    );
+    assert_eq!(
+        fake.stopped_frames
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the retry must actually reach the daemon, not just clear local state"
+    );
+}
+
+/// `confirm_previous_close` is the per-turn preparation step (`TurnSlot::new`), so
+/// hanging the retry there is what makes it need no user action.
+#[test]
+fn session_spawn_always_available_confirming_a_close_also_retries_the_stop() {
+    use std::sync::Mutex;
+    use yi_agent_subagent::delegation::PreparedTurn;
+    use yi_agent_subagent::turn_slot::TurnSlot;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(dir.path());
+    let fake = fake_stop_daemon(1);
+    let mut fixture = driver_against(&fake, dir.path());
+
+    let (turn, execution) = match fixture.driver.prepare_turn("turn-1") {
+        PreparedTurn::Ready { turn, execution } => (turn, execution),
+        PreparedTurn::NotReady(failure) => panic!("the turn must prepare: {failure:?}"),
+    };
+    drop(turn);
+    fixture
+        .driver
+        .record_stopped(&execution, true, true)
+        .expect_err("the fake daemon refuses the first stop");
+    assert!(fixture.driver.has_unrecorded_stop());
+
+    let shared = Arc::new(Mutex::new(fixture.driver));
+    // The slot's prepare closure calls `confirm_previous_close()` before
+    // `prepare_turn`, which is the production order.
+    let slot = TurnSlot::new(Arc::clone(&shared), "turn-2");
+    let _ = slot.acquire().expect("the next turn must establish");
+    assert!(
+        !shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .has_unrecorded_stop(),
+        "retiring a turn must carry the pending stop retry with it"
+    );
+    assert_eq!(
+        fake.stopped_frames
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the automatic path must send a second Stopped"
+    );
+}

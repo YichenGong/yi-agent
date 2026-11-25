@@ -242,11 +242,6 @@ pub struct ThreadDelegation {
 ///
 /// 存的是"当时观测到的事实"，不是"当时的错误"：重发走的是同一条控制流请求，
 /// 要的是 `StopEvidence` 的入参，而不是上一次的失败原因。
-///
-/// `allow(dead_code)`：本 commit 只负责**记账**，读这些字段的重试在紧随其后的
-/// 一次改动里（`confirm_previous_close` 的补报）。留着一行显式的豁免，好过为
-/// 通过 lint 造一个没人调用的访问器。
-#[allow(dead_code)]
 struct UnrecordedStop {
     execution: ExecutionIdentity,
     joined: bool,
@@ -523,6 +518,28 @@ impl ThreadDelegation {
         self.unrecorded_stop.is_some()
     }
 
+    /// 用**新观测**补报一次未上报的停止。
+    ///
+    /// 收参数而不是复用存下来的快照：`tools_stopped` 是观测，会随时间变真。
+    /// 收尾时进程组还没死、下一回合前死了——这一类只有重新观测才 settle 得掉。
+    /// 重发的是 `Stopped`（`record_session_host_stop` 的条件更新，对已停止的行
+    /// 无副作用），不会铸新权威。
+    ///
+    /// 没有待补报的停止时是 no-op 的 `Ok`：调用方（`confirm_previous_close`）
+    /// 每个回合都调它，不该为此先查一次。
+    pub fn retry_unrecorded_stop(
+        &mut self,
+        joined: bool,
+        tools_stopped: bool,
+    ) -> Result<(), SessionClientError> {
+        let Some(pending) = self.unrecorded_stop.as_ref() else {
+            return Ok(());
+        };
+        let execution = pending.execution.clone();
+        // 走 `record_stopped`，让"失败要留住、成功要清空"只有一份实现。
+        self.record_stopped(&execution, joined, tools_stopped)
+    }
+
     /// 上报一次停止；不记账，记账由 [`Self::record_stopped`] 负责。
     fn try_record_stopped(
         &self,
@@ -603,6 +620,21 @@ impl ThreadDelegation {
     /// 只重发 `EndSessionTurn`，绝不重发 `BeginSessionTurn`：后者会铸出一个新的回合
     /// 权威，那才是真正的副作用。
     pub fn confirm_previous_close(&mut self) -> Result<(), DelegationFailure> {
+        // 未上报的停止和"回合关闭未确认"是同一类问题：都是"本进程欠 daemon 一个
+        // 结论"。共用这里，因为 `TurnSlot::new` 在每个新回合前都会调本函数，而
+        // 两个重发都是幂等的（关闭对已关闭回合返回 Ok，停止对已停止的行不改动）。
+        // 先补停止：它决定的是"下一任 driver 能不能接班"，比关闭更硬。
+        //
+        // 失败仍留在字段里，下一回合再试；这里不把它变成新的错误，否则一个已
+        // 收尾成功的回合会因为"补报失败"被误报成回合失败。
+        //
+        // 沿用**已存**的观测而不是重新观测：本函数拿不到进程管理器。对传输类
+        // 失败这已经够了（那些进程本来就不在了）；"当时还没死、现在死了"那一类
+        // 由持有进程管理器的调用方走 `retry_unrecorded_stop(joined, tools_stopped)`。
+        if let Some(pending) = self.unrecorded_stop.as_ref() {
+            let (joined, tools_stopped) = (pending.joined, pending.tools_stopped);
+            let _ = self.retry_unrecorded_stop(joined, tools_stopped);
+        }
         let Some(turn) = self.unconfirmed_turn.clone() else {
             return Ok(());
         };
