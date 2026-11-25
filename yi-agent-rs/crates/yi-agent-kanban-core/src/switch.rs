@@ -33,24 +33,13 @@ impl BoardSwitch {
     }
 }
 
-/// 宿主 `flags.json` 的路径：`$YI_AGENT_HOME/.yi-agent/flags.json`，未设则
-/// `$HOME/.yi-agent/flags.json`。
+/// 宿主 `flags.json` 的路径：`<实例根>/flags.json`。
 ///
-/// 与 `yi_agent_flags::store::flags_path` 保持一致的归一化：`YI_AGENT_HOME`
-/// 的末级若不是 `.yi-agent` 就补一层。看板刻意不依赖那个 crate（它要保持
-/// 通用、可独立测），所以这条规则在这里手写一份，由测试钉住。
+/// 与 `yi_agent_flags::store::flags_path` 逐字一致（含 `YI_AGENT_HOME` 的归一化）。
+/// 看板刻意不依赖那个 crate，所以规则在 `layout::instance_home` 里手写一份，
+/// 这里只负责拼文件名——两处各写一遍路径规则正是漂移的来源。
 pub fn host_flags_path() -> Option<PathBuf> {
-    let override_value = std::env::var_os("YI_AGENT_HOME").filter(|value| !value.is_empty());
-    if let Some(dir) = override_value {
-        let dir = PathBuf::from(dir);
-        if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-            return Some(dir.join("flags.json"));
-        }
-        return Some(dir.join(".yi-agent").join("flags.json"));
-    }
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".yi-agent").join("flags.json"))
+    crate::layout::instance_home().map(|root| root.join("flags.json"))
 }
 
 /// 两层解析：项目层覆盖全局层；两层都缺失 → 默认关闭。
