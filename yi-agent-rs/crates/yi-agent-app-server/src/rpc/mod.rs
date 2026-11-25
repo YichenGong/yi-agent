@@ -20,15 +20,12 @@ pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod onboarding;
 pub(crate) mod pair;
-pub(crate) mod plugin;
-pub(crate) mod plugin_management;
 pub(crate) mod process;
 pub(crate) mod remote;
 pub(crate) mod resident;
 pub(crate) mod runtime;
 pub(crate) mod side;
 pub(crate) mod skill;
-pub(crate) mod startup;
 pub(crate) mod thread;
 pub(crate) mod turn;
 pub(crate) mod ui;
@@ -168,110 +165,20 @@ pub(crate) enum Flow {
     Unknown,
 }
 
-/// [`Domain::Plugin`] 的 handler 所需的全部状态。
-///
-/// 与 [`AppState`] 的**关键区别**：这里没有一个 `&mut`，全是 owned/`Arc`，故整份
-/// 可 move 进 `tokio::spawn` 的任务。本域因此可以脱离主循环执行（主循环是
-/// 单 task，内联 `await` 会串行堵住所有 thread 的 RPC）。
-///
-/// 名字与字段都是通用的：本结构**不认识任何插件**，字段是「通用插件通道」需要
-/// 的宿主侧输入。原来的 `board_dir` / `board_launcher`（看板登记表与看板 daemon
-/// 的启动器）已随 `board/*` 域删除——通用通道不需要知道「看板」是什么。
-///
-/// `plugin/install` **不读**任何「启动时解析好的单一路径」——那样等于把某个插件名
-/// 写死进宿主。它按请求里的名字经 [`Self::resolve_plugin`] 逐次解析。原先的
-/// `plugin_command` 字段因此无人读，已删除：一个只写不读的字段只是把「宿主认识
-/// 某个插件」这件事藏起来，而不是消掉它。
-///
-/// 其余字段（`resident_dir` / `watchman_home` / `watchman_install`）：`resident_dir`
-/// 在 `board/*` 删除后暂时没有读者，保留因为它是通用常驻登记目录；`watchman_home`
-/// 与 `watchman_install` 由 `plugin/install` 的收尾读取（通用值守登录项）。
-/// `ui/*` 的开关臂经 [`AppState`] 也在用同一对句柄，其通用性不依赖看板。
-pub(crate) struct PluginChannelState {
-    pub(crate) hub: std::sync::Arc<crate::broadcast::Broadcaster>,
-    pub(crate) client: crate::broadcast::ClientId,
-    /// 发起这次请求的客户端权限。受管管理方法（`plugins/v1/*`）要求 `Admin`：
-    /// 装包、授权、激活动的是**宿主**的状态，一个只读观察者不该能做。
-    ///
-    /// 门禁在这里而不是在 `server.rs` 的 `ADMIN_METHODS` 常量里，因为那个常量
-    /// 按方法名字面量硬编码；`plugins/v1/*` 是前缀域，逐个列举会漏。
-    pub(crate) client_scope: crate::protocol::Scope,
-    /// 通用常驻登记目录。见结构文档：`board/*` 删除后暂无读者。
-    #[allow(dead_code)]
-    pub(crate) resident_dir: std::path::PathBuf,
-    pub(crate) theme_handle: crate::theme_tool::ThemeHandle,
-    /// 值守安装所针对的 home。由 `plugin/install` 的收尾读取。
-    pub(crate) watchman_home: std::path::PathBuf,
-    /// 受管插件的**实例根**：`plugins/registry.json`、`plugins/grants.json`、
-    /// `plugins/releases/**` 都在它下面。
-    ///
-    /// 之前这里错用了 `watchman_home`（= 真实 `$HOME`），于是 `plugins/v1/install`
-    /// 会把包装进 `~/plugins/`，与实例根下的登记表对不上。`watchman_home` 是
-    /// 「往哪个 `Library/LaunchAgents` 写」，和插件存储是两件事，不能共用一个字段。
-    pub(crate) plugin_home: std::path::PathBuf,
-    /// 官方目录文件。**按连接注入**而不是读进程环境变量。
-    ///
-    /// 进程级 `YI_AGENT_PLUGIN_CATALOG` 有两个毛病：同一进程里两个 app-server
-    /// 连接无法各自持有一份目录（远端与本地必须能指向不同源），以及并行测试
-    /// 会互相改写。按连接注入把这两件事一起修掉。
-    pub(crate) plugin_catalog: std::path::PathBuf,
-    /// 安装句柄。由 `plugin/install` 的收尾读取。
-    pub(crate) watchman_install: crate::server::WatchmanInstall,
-    /// 按名字解析插件可执行文件（`plugin/install` 的第二步）。见
-    /// [`crate::server::ResolvePlugin`]。
-    pub(crate) resolve_plugin: crate::server::ResolvePlugin,
-    /// 保证项目 daemon 在跑（`plugin/install` 的最后一步）。
-    ///
-    /// **必须可注入**：生产实现会 `spawn` 一个 detached `daemon serve` 并最多等
-    /// 10s 就绪；测试若走生产实现，会拿**测试二进制**当 daemon 拉起来、白等
-    /// 10s，还会在项目目录里留下 runtime socket。
-    pub(crate) ensure_daemon: crate::server::EnsureDaemon,
-    /// 卸载句柄。本域无方法卸载值守,故当前无处读它——但它是 brief 声明的接口
-    /// 字段,与安装句柄成对,保留以免日后加「卸载值守」方法时又要动本结构的形状。
-    #[allow(dead_code)]
-    pub(crate) watchman_uninstall: crate::server::WatchmanUninstall,
-    /// 本次连接是否是受管会话（本地 stdio 且带壳授权）。
-    ///
-    /// 受管会话的插件生命周期由 guardian + 真实 demand 决定，所以安装路径
-    /// **不能**再走 `ensure_daemon` 这条旧自愈通道：那条通道会拉起一个没人
-    /// 监督的 daemon，也正是 managed 要消掉的"后台自己起来"。同样不能承诺
-    /// "常驻值守会重试"——受管下没有那个重试，说了就是假话。
-    ///
-    /// 用「有没有壳授权」而不是「实例有没有迁移标记」作为判据：标记说的是这个
-    /// 实例以后归 managed 管，而这条连接此刻是否由一个持租约的壳代表，是另一件
-    /// 事；后者才决定这次安装有没有人能负责把插件真正跑起来。
-    pub(crate) managed_session: bool,
-    /// This process's effective bring-up policy, resolved once at the entry point.
-    ///
-    /// Distinct from `managed_session`, and neither substitutes for the other:
-    /// that one answers "may *this connection* be represented by the local shell",
-    /// this one answers "may *this host* start an unsupervised daemon at all".
-    /// A remote client on a managed host has no shell authority, so the
-    /// connection-level check alone would let it start an embedded daemon the
-    /// managed runtime is trying to retire.
-    pub(crate) bringup_policy: yi_agent_subagent::attach::BringUpPolicy,
-    /// 供 `plugin/query` 判断"插件是否被自己的 flag 关着"。
-    ///
-    /// `None` = 不判定。测试装配就是 `None`；要用真判定时注入一个指向临时
-    /// `flags.json` 的 [`crate::plugin_gate::Gate`]，别去读开发者的 `$HOME`。
-    pub(crate) plugin_gate: Option<crate::plugin_gate::Gate>,
-    /// detach 之后唯一需要回到主循环的信号：stdio `local` 写失败是致命的
-    /// （`driver_reports_finished_when_writer_fails` 钉死），而 detached 任务
-    /// 无法用 `?` 把它抛回去。
-    pub(crate) fatal_tx: tokio::sync::mpsc::Sender<anyhow::Error>,
-}
-
 /// 写一条响应；写失败（仅 stdio `local` 会失败）经 `fatal_tx` 上报主循环。
 ///
-/// `_id` 保留在签名里（brief 的接口），但回包 `resp` 自身已携带 request id，
-/// 故函数体无需读它。
+/// 生产里唯一的调用点是插件域 handler 的 detach 任务（它无法用 `?` 把错误抛回
+/// 主循环），已随插件平台删除。留作测试夹具：`server/tests/transport.rs` 用它在
+/// 主循环之外验证「写失败必须上报，不能被吞掉」。
+#[cfg(test)]
 pub(crate) async fn write_or_fatal(
-    state: &PluginChannelState,
-    _id: crate::protocol::RequestId,
+    hub: &std::sync::Arc<crate::broadcast::Broadcaster>,
+    client: &crate::broadcast::ClientId,
+    fatal_tx: &tokio::sync::mpsc::Sender<anyhow::Error>,
     resp: crate::protocol::ResponseEnvelope,
 ) {
-    if let Err(error) = crate::server::write_response(&state.hub, &state.client, resp).await {
-        let _ = state.fatal_tx.send(error).await;
+    if let Err(error) = crate::server::write_response(hub, client, resp).await {
+        let _ = fatal_tx.send(error).await;
     }
 }
 
@@ -292,8 +199,6 @@ pub(crate) enum Domain {
     Onboarding,
     /// `resident/*`(通用常驻登记:哪些项目要常驻 daemon)。
     Resident,
-    /// `plugin/*` 与 `plugins/*`。
-    Plugin,
     /// `image/*`(含分片上传)。
     Image,
     /// `workspace/*`。
@@ -339,7 +244,6 @@ pub(crate) fn domain_for(method: &str) -> Domain {
         Some("model") => Domain::Model,
         Some("onboarding") => Domain::Onboarding,
         Some("resident") => Domain::Resident,
-        Some("plugin") | Some("plugins") => Domain::Plugin,
         Some("image") => Domain::Image,
         Some("workspace") => Domain::Workspace,
         Some("process") => Domain::Process,

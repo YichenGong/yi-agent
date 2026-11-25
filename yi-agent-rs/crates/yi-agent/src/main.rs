@@ -9,7 +9,6 @@ mod llm_prefix;
 mod managed_runtime;
 mod managed_startup;
 mod onboarding_prompt;
-mod plugins_cmd;
 mod resume;
 mod schedule_intent;
 mod session_store;
@@ -115,8 +114,7 @@ fn is_managed_frontend_entry(command: Option<&Command>) -> bool {
             | Command::Pair { .. }
             | Command::Completions { .. }
             | Command::Flags { .. }
-            | Command::InternalRuntime { .. }
-            | Command::Plugins { .. },
+            | Command::InternalRuntime { .. },
         ) => false,
         // Any subcommand added later is not a managed frontend until somebody says
         // it is. Over-including is the failure that hands a manual command a
@@ -201,14 +199,6 @@ fn main() -> Result<()> {
             InternalRuntimeAction::Guardian => run_internal_guardian(),
             InternalRuntimeAction::Daemon => run_internal_daemon(),
         },
-        Some(Command::Plugins { ref action }) => {
-            // `exec` 是前台命令，退出码就是插件进程的退出码。
-            let code = plugins_cmd::run(action)?;
-            if code != 0 {
-                std::process::exit(code);
-            }
-            Ok(())
-        }
         Some(Command::Resident { ref action }) => match action {
             // 死循环（或 HOME 缺失时 exit），正常控制流不会回到这里。
             ResidentAction::Watch { interval_secs } => {

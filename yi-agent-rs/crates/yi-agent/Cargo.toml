@@ -25,7 +25,6 @@ yi-agent-app-server = { workspace = true }
 yi-agent-relay = { workspace = true }
 yi-agent-subagent = { workspace = true }
 yi-agent-supervisors = { path = "../yi-agent-supervisors" }
-yi-agent-plugins = { workspace = true }
 
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }

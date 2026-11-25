@@ -576,20 +576,11 @@ pub(crate) struct Harness {
     pub(crate) resident_dir: tempfile::TempDir,
     pairing: Arc<PairingState>,
     pub(crate) hub: Arc<crate::broadcast::Broadcaster>,
-    pub(crate) watchman_calls: WatchmanCalls,
     /// 调用方没指定 workdir 时由 Harness 生成的隔离目录。
     ///
     /// 必须持有所有权：`cfg` 只存 `PathBuf`，临时目录一旦在构造函数返回时
     /// 被删除，后续 `thread/start` 就写不进去。`None` 表示调用方自带 workdir。
     pub(crate) _fallback_workdir: Option<tempfile::TempDir>,
-    pub(crate) _watchman_home: tempfile::TempDir,
-    /// 本次连接的官方目录路径。测试要往它写一份目录再断言 RPC 读到的是这份。
-    ///
-    /// lib test 里读它的是 `plugin_remote_tests`（同为 lib 模块），但那里的
-    /// 用例经本文件编译不到同一份 `dead_code` 视图，故显式标注。
-    #[allow(dead_code)]
-    pub(crate) plugin_catalog: std::path::PathBuf,
-    pub(crate) skills_home_dir: tempfile::TempDir,
     pub(crate) lead_inbox: crate::lead::LeadInbox,
     pub(crate) lead_replies: crate::lead::LeadReplies,
     pub(crate) lead_control: crate::lead_control::LeadControlInbox,
@@ -602,8 +593,6 @@ pub(crate) struct Harness {
     /// handshake installed this session's identity" would pass against an empty one.
     pub(crate) managed: crate::server::ManagedSlot,
     pub(crate) thread_roots: crate::server::ThreadRoots,
-    pub(crate) plugins_dir: tempfile::TempDir,
-    pub(crate) daemon_calls: DaemonCalls,
     /// The host policy this harness installed. Kept (rather than dropped after
     /// wiring) so a test can assert on the exact choice without rebuilding it;
     /// no test reads it today, hence the allow.
@@ -618,8 +607,6 @@ pub(crate) struct Harness {
 }
 
 pub(crate) type WatchmanCalls = Arc<StdMutex<Vec<(bool, PathBuf)>>>;
-
-pub(crate) type DaemonCalls = Arc<StdMutex<Vec<PathBuf>>>;
 
 impl Harness {
     pub(crate) fn new() -> Self {
@@ -1052,26 +1039,6 @@ impl Harness {
             None,
         )
     }
-
-    pub(crate) async fn with_watchman(
-        cfg: RuntimeConfig,
-        install: WatchmanInstall,
-        uninstall: WatchmanUninstall,
-    ) -> Self {
-        Self::with_config_and_scope_and_watchman(
-            cfg,
-            build_test_agent,
-            PERMISSION_TIMEOUT,
-            Scope::Admin,
-            install,
-            uninstall,
-            Arc::new(StdMutex::new(Vec::new())),
-            false,
-            None,
-            Arc::new(|| true),
-        )
-    }
-
     fn with_config_and_scope<F>(
         cfg: RuntimeConfig,
         build: F,
@@ -1170,56 +1137,6 @@ impl Harness {
             None,
         )
     }
-
-    /// A harness on a host that declared `policy` instead of the default.
-    ///
-    /// Needed because the host policy and the connection's shell authority are
-    /// different questions: a test has to be able to build "managed host, plain
-    /// remote client" without touching process-wide state.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn with_host_policy(
-        policy: yi_agent_subagent::attach::BringUpPolicy,
-        scope: Scope,
-        instance_home: &Path,
-    ) -> Self {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
-        Self::with_bringup_in(
-            test_config(),
-            build_test_agent,
-            PERMISSION_TIMEOUT,
-            scope,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
-            false,
-            None,
-            Some(instance_home.to_path_buf()),
-            None,
-            Arc::new(yi_agent_subagent::binding::BringUpChoice {
-                policy,
-                expected: None,
-                instance_home: Some(instance_home.to_path_buf()),
-            }),
-            None,
-            Arc::new(|| true),
-            None,
-        )
-    }
-
     /// 见 [`Harness::with_scope_and_instance_home`]。`instance_home_override`
     /// 为 `Some` 时不再自造 tempdir，而是复用调用方给的根。
     ///
@@ -1283,7 +1200,7 @@ impl Harness {
         scope: Scope,
         install: WatchmanInstall,
         uninstall: WatchmanUninstall,
-        calls: WatchmanCalls,
+        _calls: WatchmanCalls,
         lead_agent_enabled: bool,
         side_registry: Option<Arc<crate::side_conversation::SideRegistry>>,
         instance_home_override: Option<PathBuf>,
@@ -1349,27 +1266,6 @@ impl Harness {
         // 值守的 home 也落在隔离目录里:安装/卸载经调用方注入的闭包,绝不
         // 触碰真实的 `~/Library/LaunchAgents`。
         let watchman_home = tempfile::TempDir::new().unwrap();
-        let catalog_path = watchman_home.path().join("plugins").join("catalog.json");
-        if let Some(parent) = catalog_path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        // 假的插件可执行目录:注入的解析器只在它里面找名字,故既不依赖本机
-        // 装了什么插件,也不必改动进程级 `PATH`(那会污染同进程的并行用例)。
-        let plugins_dir = tempfile::TempDir::new().unwrap();
-        let plugins_root = plugins_dir.path().to_path_buf();
-        let resolve_plugin: crate::server::ResolvePlugin = Arc::new(move |name: &str| {
-            let candidate = plugins_root.join(name);
-            candidate.is_file().then_some(candidate)
-        });
-        let daemon_calls: DaemonCalls = Arc::new(StdMutex::new(Vec::new()));
-        let daemon_log = Arc::clone(&daemon_calls);
-        let ensure_daemon: crate::server::EnsureDaemon = Arc::new(move |project: &Path| {
-            daemon_log
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(project.to_path_buf());
-            Ok(true)
-        });
         // skill 根同样落在隔离目录里:`skill/list` 不得枚举开发者真实的
         // `~/.yi-agent/skills`。
         let skills_home = tempfile::TempDir::new().unwrap();
@@ -1440,13 +1336,6 @@ impl Harness {
                 watchman_install: install,
                 watchman_uninstall: uninstall,
                 watchman_home: watchman_home.path().to_path_buf(),
-                // 官方目录也落隔离目录：`plugins/v1/catalog` 与 `assetRelease`
-                // 不得读开发者真实的 `~/.yi-agent/plugins/catalog.json`。
-                plugin_catalog: watchman_home.path().join("plugins").join("catalog.json"),
-                // 假插件目录 + 记账式 daemon 拉起:安装路径可测,且绝不真的
-                // `spawn` 一个 detached `daemon serve`。
-                resolve_plugin,
-                ensure_daemon,
                 // 与主循环**共享**同一份信箱(clone 共用同一个 broadcast
                 // sender):测试经 `lead_inbox` 直接投递的消息必须被主循环
                 // 收到,自造第二份会投进没人听的通道。
@@ -1470,10 +1359,6 @@ impl Harness {
             resident_dir,
             pairing,
             hub,
-            watchman_calls: calls,
-            _watchman_home: watchman_home,
-            plugin_catalog: catalog_path,
-            skills_home_dir: skills_home,
             lead_inbox,
             lead_replies,
             lead_control,
@@ -1481,8 +1366,6 @@ impl Harness {
             view_frames,
             managed,
             thread_roots,
-            plugins_dir,
-            daemon_calls,
             bringup,
             live_side_parents,
         }
@@ -1490,19 +1373,6 @@ impl Harness {
 
     pub(crate) fn hub(&self) -> Arc<crate::broadcast::Broadcaster> {
         Arc::clone(&self.hub)
-    }
-
-    pub(crate) fn skills_home(&self) -> std::path::PathBuf {
-        self.skills_home_dir.path().to_path_buf()
-    }
-
-    /// 本 harness 的实例根。
-    ///
-    /// 与 `skills_home` 取同一个隔离目录：`serve` 装配时 `instance_home` 就是这个
-    /// 值（见 `tests/mod.rs` 里 `RuntimeAttachments` 的构造），驱动闸门读授权表
-    /// 也必须读这里，否则测试会去碰开发者真实的 `~/.yi-agent`。
-    pub(crate) fn instance_home(&self) -> std::path::PathBuf {
-        self.skills_home_dir.path().to_path_buf()
     }
 
     pub(crate) fn pairing(&self) -> Arc<PairingState> {
@@ -2174,7 +2044,6 @@ fn write_meta(
     driver_ref: Option<&str>,
 ) {
     let meta = crate::thread_store::ThreadMeta {
-        plugin_bindings: Vec::new(),
         thread_id: id.into(),
         cwd: dir.to_string_lossy().into(),
         model: "m".into(),
@@ -2207,7 +2076,6 @@ fn write_meta(
 
 fn write_lead_meta(dir: &Path, id: &str) {
     let meta = crate::thread_store::ThreadMeta {
-        plugin_bindings: Vec::new(),
         thread_id: id.into(),
         cwd: dir.to_string_lossy().into(),
         model: String::new(),
@@ -2364,7 +2232,6 @@ fn tick_test_session(project: &Path, thread_id: &str, status: ThreadStatus) -> T
         cwd: project.display().to_string(),
         model: "test".to_string(),
         active_turn_id: None,
-        turn_permit: None,
         side_source: None,
         yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
         process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
@@ -3153,10 +3020,7 @@ impl MergedHarness {
                 watchman_install: Arc::new(|_exe: &Path, _home: &Path| Ok(())),
                 watchman_uninstall: Arc::new(|_home: &Path| Ok(())),
                 watchman_home: PathBuf::new(),
-                plugin_catalog: PathBuf::new(),
                 // 测试注入:同上,不拉起真实 daemon。
-                resolve_plugin: Arc::new(|_name: &str| -> Option<PathBuf> { None }),
-                ensure_daemon: Arc::new(|_project: &Path| -> Result<bool, String> { Ok(true) }),
                 lead_inbox: crate::lead::LeadInbox::new(),
                 lead_replies: crate::lead::LeadReplies::new(),
                 lead_control: crate::lead_control::LeadControlInbox::new(),
@@ -3310,96 +3174,6 @@ fn read_meta(cwd: &Path, tid: &str) -> serde_json::Value {
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     serde_json::from_str(&raw).unwrap()
-}
-
-// ---------------------------------------------------------------------------
-// `plugin/install`:宿主把一个插件装进一个项目（spec §4.4 方案 A 的宿主侧）。
-//
-// 全新项目没有 `.yi-agent/supervisors/<plugin>.json`，故它的插件不会被拉起，
-// `plugin/query` 也就够不着它——这个循环只能由宿主从外面打破。安装 = 让插件
-// 自述清单 + 写盘 + 打开开关，缺一都会得到一个「注册了、起来了、却永不推进」
-// 的插件。
-// ---------------------------------------------------------------------------
-
-fn write_fake_plugin(h: &Harness, name: &str, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = h.plugins_dir.path().join(name);
-    std::fs::write(&path, body).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
-    path
-}
-
-async fn send_install(h: &mut Harness, id: u64, project: &std::path::Path, plugin: &str) {
-    let params = serde_json::json!({
-        "project": project.to_string_lossy(),
-        "plugin": plugin,
-    });
-    h.send(
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "plugin/install",
-            "params": params,
-        })
-        .to_string(),
-    )
-    .await;
-}
-
-fn fake_plugin_printing(h: &Harness, name: &str, manifest: &str) -> std::path::PathBuf {
-    // 清单里含引号与换行，故用 `cat <<'EOF'`，避免 shell 再解释一遍。
-    write_fake_plugin(
-        h,
-        name,
-        &format!("#!/bin/sh\ncat <<'MANIFEST_EOF'\n{manifest}\nMANIFEST_EOF\n"),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// `plugin/uninstall`:`plugin/install` 的镜像。
-//
-// 用户右键「移除看板」原本只撤销常驻登记 + 删状态目录:daemon 还在跑、清单还
-// 在、开关还开着,于是插件下一拍就把目录重建出来——「移除」成了「重启」。这里
-// 钉死真正的卸载语义。
-// ---------------------------------------------------------------------------
-
-async fn send_uninstall(h: &mut Harness, id: u64, project: &std::path::Path, plugin: &str) {
-    let params = serde_json::json!({
-        "project": project.to_string_lossy(),
-        "plugin": plugin,
-    });
-    h.send(
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "plugin/uninstall",
-            "params": params,
-        })
-        .to_string(),
-    )
-    .await;
-}
-
-fn install_and_seed_plugin(h: &Harness, project: &std::path::Path, plugin: &str, switch_key: &str) {
-    let manifest = serde_json::json!({
-        "name": plugin,
-        "command": "/bin/true",
-        "switch_key": switch_key,
-    });
-    fake_plugin_printing(h, plugin, &manifest.to_string());
-    let dir = project.join(".yi-agent");
-    std::fs::create_dir_all(dir.join(plugin)).unwrap();
-    std::fs::write(dir.join(plugin).join("board.json"), "{}").unwrap();
-    std::fs::create_dir_all(dir.join("logs")).unwrap();
-    std::fs::write(dir.join("logs").join(format!("{plugin}.log")), "old").unwrap();
-    // 别人的键:卸载只该删自己那一个。
-    std::fs::write(
-        dir.join("preferences.json"),
-        r#"{"subagent_runtime":"always"}"#,
-    )
-    .unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -3558,10 +3332,6 @@ mod lead;
 mod management;
 #[cfg(test)]
 mod model_settings;
-#[cfg(test)]
-mod plugin_admission;
-#[cfg(test)]
-mod plugin_theme;
 #[cfg(test)]
 mod process;
 #[cfg(test)]

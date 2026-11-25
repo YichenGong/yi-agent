@@ -90,29 +90,6 @@ fn is_reserved_namespace(part: &str) -> bool {
     // 组长过滤掉、`ensure_lead_meta` 也会拒绝。插件只创建这两个目录。
     part == NAMESPACE || part == format!("{NAMESPACE}{MERGE_NAMESPACE_SUFFIX}")
 }
-
-/// 按**名字**在 `PATH` 上解析一个插件可执行文件。
-///
-/// 通用：调用方给插件名（`plugin/install` 的请求参数），宿主不知道那个插件是
-/// 干什么的。之所以要绝对路径：supervisor 清单里的 `command` 需要一条能解析的
-/// 命令，而裸插件名未必能。
-///
-/// 解析规则（与已删的那个看板 registry crate 的同名逻辑逐字一致，故插件装在哪儿
-/// 都不受影响）：Homebrew 前缀 (`/opt/homebrew/bin/<name>`) 优先，其次 `PATH` 上
-/// 第一个存在的同名可执行文件。
-///
-/// 解析不到**不是错误**：调用方回 `plugin_not_installed`，宿主自己照常运行。
-pub fn resolve_plugin_command(name: &str) -> Option<PathBuf> {
-    let homebrew = PathBuf::from("/opt/homebrew/bin").join(name);
-    if homebrew.is_file() {
-        return Some(homebrew);
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|entry| entry.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,24 +120,6 @@ mod tests {
         assert!(!is_driver_worktree(Path::new(
             "/p/.worktrees/kanban-merge-x/card-1"
         )));
-    }
-
-    /// 解析不到就回 `None`，不 panic：某个插件没装不该让宿主起不来。
-    #[test]
-    fn an_unknown_plugin_name_resolves_to_nothing() {
-        assert_eq!(
-            resolve_plugin_command("definitely-not-a-real-plugin-xyz"),
-            None
-        );
-    }
-
-    /// 名字存在时解析出的是**绝对路径**并以该名字结尾（`PATH` 上必有一个，如
-    /// `sh`）。这条钉的是「解析规则真的看 `PATH`」，不是 Homebrew 的硬编码。
-    #[test]
-    fn a_name_on_the_path_resolves_to_an_absolute_path() {
-        let resolved = resolve_plugin_command("sh").expect("`sh` is on every PATH");
-        assert!(resolved.is_absolute(), "{resolved:?}");
-        assert!(resolved.ends_with("sh"), "{resolved:?}");
     }
 
     #[test]

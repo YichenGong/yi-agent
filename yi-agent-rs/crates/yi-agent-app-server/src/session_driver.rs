@@ -504,18 +504,12 @@ pub(crate) async fn driver_step<L: SessionLauncher>(
     }
 }
 
-/// 声明了 `session_driver` 的插件名（按插件名排序，稳定）。
+/// 声明了 `session_driver` 的驱动源名（按名排序，稳定）。
 ///
-/// 读的是**通用**清单目录；宿主不认识任何具体插件。
-pub(crate) fn driver_plugins(scope: &Path) -> Vec<String> {
-    let dir = scope.join(".yi-agent").join("supervisors");
-    let mut names: Vec<String> = yi_agent_supervisors::manifest::load_manifests(&dir)
-        .into_iter()
-        .filter(|manifest| manifest.session_driver)
-        .map(|manifest| manifest.name)
-        .collect();
-    names.sort();
-    names
+/// 插件平台已移除，当前没有任何驱动源。框架保留：宿主内建驱动接入时
+/// 从这里返回内建的驱动声明，而不再读清单目录。
+pub(crate) fn driver_plugins(_scope: &Path) -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -1097,289 +1091,6 @@ mod tests {
         assert_eq!(sent[0]["threads"][1]["thread_id"], "done");
     }
 
-    /// 宿主与插件共用的 `driver/next` 线协议契约（**与插件 `service.rs` 的测试读的是
-    /// 同一份文件**，位于 `plugins/contracts/fixtures/`，与 `plugin-socket.json` 同一套做法）。
-    ///
-    /// 契约此前只存在于两侧手写的 JSON 字面量里：改一侧的字段名，两边测试照样全绿，
-    /// 而生产上宿主 `parse_action` 悄悄回 `None`（这一拍什么都不做）、插件的
-    /// `DriverResult` 反序列化失败（卡永远停在 `launching`）。这里把两侧钉到同一份
-    /// 检出文件上。
-    ///
-    /// `include_str!` 而非运行时读取：编译期依赖能同时钉住「文件还在不在」——契约
-    /// 被改名/删除时**编译**就失败，运行时读取会静默跳过而失去意义。它只作用于
-    /// `#[cfg(test)]`，`cargo build` 不受影响。
-    const DRIVER_CONTRACT: &str = include_str!("../../../contracts/fixtures/driver-protocol.json");
-
-    fn driver_contract() -> Value {
-        serde_json::from_str(DRIVER_CONTRACT).expect("契约必须是合法 JSON")
-    }
-
-    /// 宿主上送的完整快照与契约样例**逐字对齐**：键名、条数、`idle` 取值。
-    ///
-    /// 两侧读同一份文件（插件侧 `driver_observation.rs` 也 `include_str!` 它），
-    /// 所以这条同时钉住「宿主发的形状」与「插件期望的形状」不是各写各的。
-    #[test]
-    fn kanban_observation_contract_request_matches_the_host_payload() {
-        let contract = driver_contract();
-        let request = &contract["request"];
-        let loaded = request["loaded_threads"]
-            .as_array()
-            .expect("契约的 request 必须带 loaded_threads 样例");
-        assert!(!loaded.is_empty(), "样例不能是空的，否则形状没被钉住");
-
-        let facts: Vec<LoadedThreadFacts> = loaded
-            .iter()
-            .map(|fact| LoadedThreadFacts {
-                thread_id: fact["thread_id"].as_str().expect("thread_id").to_string(),
-                idle: fact["idle"].as_bool().expect("idle"),
-            })
-            .collect();
-        assert_eq!(
-            loaded_threads_payload(&facts),
-            Value::Array(loaded.clone()),
-            "宿主编码必须与契约样例逐字一致"
-        );
-
-        // 旧宿主样例：没有 `loaded_threads`，插件读成「没能力回答」。
-        assert!(
-            contract["legacy_request"].get("loaded_threads").is_none(),
-            "legacy_request 必须**不带**这个字段"
-        );
-        assert!(
-            contract["legacy_request"]["threads"].is_array(),
-            "legacy_request 仍要有旧 threads 数组"
-        );
-    }
-
-    /// 契约里插件那三种应答的字面量，宿主都必须解析得出来（`launch` / `append`
-    /// 解出字段，`{"action": null}` 解出「无事可做」）。宿主若改了 `parse_action`
-    /// 认的键名，这条就红。
-    #[test]
-    fn the_contract_answers_parse_into_the_actions_the_host_expects() {
-        let contract = driver_contract();
-        let answers = &contract["answers"];
-
-        let launch = parse_action(&answers["launch"]).expect("launch 字面量必须解析得出");
-        assert_eq!(launch.action_id, "act-2");
-        match launch.kind {
-            DriverActionKind::Launch {
-                workdir,
-                title,
-                objective,
-                driver_project,
-                driver_ref,
-                env,
-            } => {
-                assert_eq!(workdir, "/w/card-1");
-                assert_eq!(title, "item · a.spec");
-                assert_eq!(objective, "do the item");
-                assert_eq!(driver_project.as_deref(), Some("/proj"));
-                assert_eq!(driver_ref.as_deref(), Some("card-1"));
-                assert_eq!(
-                    env,
-                    vec![("PLUGIN_ITEM".to_string(), "card-1".to_string())],
-                    "插件的 env 必须原样透传，宿主不解释键名"
-                );
-            }
-            other => panic!("expected launch, got {other:?}"),
-        }
-
-        assert!(
-            answers.get("append").is_none(),
-            "append 已从契约里退役：合并由用户在会话里发话触发，插件不再追加一轮"
-        );
-
-        // 新动作：恢复原会话后追加。宿主必须解析出全部四个字段——尤其 `workdir`
-        // 是**原会话的定位目录**，漏解析会让宿主去目标树里找一个不存在的会话。
-        let resume = parse_action(&answers["resume_append"]).expect("resume_append 必须解析得出");
-        assert_eq!(resume.action_id, "act-resume");
-        match resume.kind {
-            DriverActionKind::ResumeAppend {
-                thread_id,
-                workdir,
-                objective,
-                env,
-            } => {
-                assert_eq!(thread_id, "thread-1");
-                assert_eq!(workdir, "/w/card");
-                assert_eq!(objective, "merge authorized");
-                assert_eq!(
-                    env,
-                    vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
-                    "resume_append 的 env 同样原样透传"
-                );
-            }
-            other => panic!("expected resume_append, got {other:?}"),
-        }
-
-        assert!(
-            parse_action(&answers["nothing"]).is_none(),
-            "`{{\"action\": null}}` 是「这一拍无事可做」的契约形状"
-        );
-    }
-
-    /// 契约里声明的能力必须与宿主实际发出的完全一致：宿主少报一个，插件就会
-    /// 把本来能做的动作当成不支持而永远排队；多报一个，插件会交出一个宿主执行
-    /// 不了的动作。
-    #[test]
-    fn the_contract_declares_exactly_the_actions_the_host_supports() {
-        let contract = driver_contract();
-        let declared = contract["request"]["capabilities"]["actions"]
-            .as_array()
-            .expect("契约必须钉住 capabilities.actions");
-        let declared: Vec<&str> = declared
-            .iter()
-            .map(|action| action.as_str().expect("能力名必须是字符串"))
-            .collect();
-        assert_eq!(declared, SUPPORTED_ACTIONS);
-    }
-
-    /// 契约里的失败样例必须能带上分类，且分类拼写与 `DriverErrorCode` 一致——
-    /// 插件按这些字符串分流「可安全退队」与「必须阻塞」，拼错一个就等于永不退队。
-    #[test]
-    fn the_contract_failure_sample_uses_a_known_error_code() {
-        let contract = driver_contract();
-        let failure = &contract["results"]["failure"];
-        let code = failure["error_code"]
-            .as_str()
-            .expect("失败样例必须带 error_code");
-        let known: Vec<&str> = [
-            DriverErrorCode::Busy,
-            DriverErrorCode::ThreadNotFound,
-            DriverErrorCode::WorkdirMissing,
-            DriverErrorCode::RestoreFailed,
-            DriverErrorCode::DeliveryFailed,
-        ]
-        .iter()
-        .map(DriverErrorCode::as_str)
-        .collect();
-        assert!(
-            known.contains(&code),
-            "契约里的 error_code `{code}` 不在已知分类 {:?} 里",
-            known
-        );
-        assert_eq!(code, DriverErrorCode::Busy.as_str());
-    }
-
-    /// 宿主**实际发出**的请求必须与契约里的 `request` 逐字一致：插件对
-    /// `threads[].thread_id` / `idle` 是手工解析的（`dispatch.rs`），`results[]`
-    /// 又由宿主手工编 JSON——两侧改名都不会有编译错误，只有这条对照会发现。
-    #[tokio::test]
-    async fn the_contract_request_matches_what_the_host_actually_sends() {
-        let contract = driver_contract();
-        let mut threads = vec![DriverThread {
-            thread_id: "thread-1".into(),
-            alive: true,
-        }];
-        let mut results = vec![ActionResult {
-            action_id: "act-1".into(),
-            ok: true,
-            thread_id: Some("thread-1".into()),
-            error: None,
-            error_code: None,
-        }];
-        let seen = std::sync::Mutex::new(Vec::new());
-        let query = |params: &Value| {
-            seen.lock().unwrap().push(params.clone());
-            Ok(json!({ "action": null }))
-        };
-        let mut launcher = FakeLauncher::default();
-        let idle = |thread_id: &str| thread_id == "thread-1";
-
-        driver_step(
-            &query,
-            &mut threads,
-            &mut results,
-            &mut launcher,
-            "test-plugin",
-            &idle,
-            3,
-            &[],
-        )
-        .await;
-
-        let sent = seen.lock().unwrap().clone();
-        assert_eq!(
-            sent[0]["threads"], contract["request"]["threads"],
-            "宿主发出的 threads[] 与契约必须逐字一致"
-        );
-        assert_eq!(
-            sent[0]["results"], contract["request"]["results"],
-            "宿主回报的 results[] 与契约必须逐字一致"
-        );
-        assert_eq!(
-            sent[0]["sessions"], contract["request"]["sessions"],
-            "宿主上报的全机运行会话数与契约必须逐字一致"
-        );
-    }
-
-    /// 全机运行数必须真的编进线上 payload，而不是被丢掉。
-    ///
-    /// 与会话表的具体构造解耦：`running_sessions` 的口径已由上面五条单测钉住，
-    /// 这里只钉「数出来的值确实进了 `sessions.running`」。
-    #[tokio::test]
-    async fn the_wire_carries_the_counted_running_sessions() {
-        let seen = std::sync::Mutex::new(Vec::new());
-        let query = |params: &Value| {
-            seen.lock().unwrap().push(params.clone());
-            Ok(json!({ "action": null }))
-        };
-        let mut driver_threads = Vec::new();
-        let mut results = Vec::new();
-        let mut launcher = FakeLauncher::default();
-        driver_step(
-            &query,
-            &mut driver_threads,
-            &mut results,
-            &mut launcher,
-            "example-plugin",
-            &nobody_idle(),
-            2,
-            &[],
-        )
-        .await;
-
-        let sent = seen.lock().unwrap().clone();
-        assert_eq!(
-            sent[0]["sessions"]["running"], 2,
-            "计出来的在跑数必须原样上线"
-        );
-    }
-
-    /// 能力必须真的编进每一拍请求。插件靠它决定「这张卡该不该现在派」——
-    /// 缺了这一块，插件会把所有动作当成不支持而永远只排队。
-    #[tokio::test]
-    async fn the_wire_declares_the_supported_actions() {
-        let seen = std::sync::Mutex::new(Vec::new());
-        let query = |params: &Value| {
-            seen.lock().unwrap().push(params.clone());
-            Ok(json!({ "action": null }))
-        };
-        let mut driver_threads = Vec::new();
-        let mut results = Vec::new();
-        let mut launcher = FakeLauncher::default();
-        driver_step(
-            &query,
-            &mut driver_threads,
-            &mut results,
-            &mut launcher,
-            "example-plugin",
-            &nobody_idle(),
-            0,
-            &[],
-        )
-        .await;
-
-        let sent = seen.lock().unwrap().clone();
-        assert_eq!(
-            sent[0]["capabilities"]["actions"],
-            json!(["launch", "append", "resume_append"]),
-            "宿主必须每拍声明它支持的动作"
-        );
-    }
-
-    /// 恢复原会话后追加：`launcher` 回的是**原** thread id，宿主必须原样回报，
-    /// 并把该 thread 登记进观测表（否则插件永远看不到它活着）。
     #[tokio::test]
     async fn a_resume_append_success_keeps_the_original_thread_identity() {
         let reply = json!({
@@ -1579,7 +1290,9 @@ mod tests {
     }
 
     #[test]
-    fn only_plugins_declaring_session_driver_are_returned() {
+    fn no_driver_source_is_declared_while_the_platform_is_gone() {
+        // 插件平台已移除：清单目录里放什么都没用，驱动源恒为空。
+        // 这条钉住「框架还在、但没有任何驱动源」这个当前事实。
         let dir = tempfile::tempdir().unwrap();
         let scope = dir.path();
         let manifests = scope.join(".yi-agent").join("supervisors");
@@ -1591,14 +1304,7 @@ mod tests {
                 "stop_when_disabled":false,"session_driver":true}"#,
         )
         .unwrap();
-        std::fs::write(
-            manifests.join("plain.json"),
-            r#"{"name":"plain","command":"/bin/p","args":[],"switch_key":"p",
-                "restart_backoff_ms":1000,"restart_backoff_max_ms":30000,
-                "stop_when_disabled":false}"#,
-        )
-        .unwrap();
 
-        assert_eq!(driver_plugins(scope), vec!["driver".to_string()]);
+        assert!(driver_plugins(scope).is_empty());
     }
 }

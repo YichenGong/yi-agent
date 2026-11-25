@@ -383,7 +383,9 @@ fn serve_inner_with_demand(
 /// `Some(shared set)` for a managed one.
 fn drive_supervision_with(
     layout: Layout,
-    scope: &Path,
+    // 转发表已随插件平台删除，监督线程不再需要项目作用域；参数保留到 Task 8
+    // 统一摘除 `WantedPlugins`。
+    _scope: &Path,
     kind: String,
     flags_path: Option<std::path::PathBuf>,
     wanted: Option<std::sync::Arc<WantedPlugins>>,
@@ -411,21 +413,12 @@ fn drive_supervision_with(
                 supervisor.set_wanted_plugins(wanted.snapshot());
             }
             supervisor.reconcile();
-            // 转发表只有运行中的、且声明了 query_socket 的插件才该出现；
-            // 每轮整体替换**本项目的分区**，停止或未声明的插件自然消失，
-            // 其他项目的路由不受影响。
-            yi_agent_store::ipc::register_plugin_sockets(scope, supervisor.query_sockets());
             std::thread::sleep(RECONCILE_INTERVAL);
         }
-        // 已经没有在跑的东西了，也就不该留下任何可转发的路由。
-        yi_agent_store::ipc::clear_plugin_sockets(scope);
         supervisor.stop_all();
     }));
     if outcome.is_err() {
-        tracing::error!("plugin supervision loop panicked; plugins are no longer supervised");
-        // 表里可能还留着本进程登记过的路由，清掉免得指向死 socket。只清本项目的
-        // 分区：其他项目的监督线程仍在跑，它们的路由不该被这里擦掉。
-        yi_agent_store::ipc::clear_plugin_sockets(scope);
+        tracing::error!("supervision loop panicked; supervised processes are no longer managed");
     }
 }
 

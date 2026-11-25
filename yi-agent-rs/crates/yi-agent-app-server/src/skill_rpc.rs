@@ -62,25 +62,13 @@ fn roots(project: &Path, home: &Path) -> Vec<(PathBuf, SkillScope)> {
     ]
 }
 
-/// 调用方给了非空 `project` 就用它，否则回落宿主 workdir——语义与 `plugin_scope` 一致，
-/// 理由也一致：桌面侧车的 workdir 是 home，设置页必须能把作用域指到它要看的项目。
-fn project_scope(host_workdir: &Path, params: &Value) -> PathBuf {
-    params
-        .get("project")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| host_workdir.to_path_buf())
-}
-
 /// canonicalize，失败则原样返回（路径不存在时仍要能比较出「不相等」）。
 fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn list(host_workdir: &Path, home: &Path, params: &Value) -> Result<Value, RpcError> {
-    let project = project_scope(host_workdir, params);
+    let project = crate::server::request_project_scope(host_workdir, params);
     let roots = roots(&project, home);
 
     let project_root = canonical_or_self(&roots[0].0);
@@ -157,7 +145,7 @@ fn read(host_workdir: &Path, home: &Path, params: &Value) -> Result<Value, RpcEr
         .filter(|value| !value.is_empty())
         .ok_or_else(|| RpcError::invalid_params("path required"))?;
 
-    let project = project_scope(host_workdir, params);
+    let project = crate::server::request_project_scope(host_workdir, params);
     let path = resolve_within(raw, &roots(&project, home))?;
 
     // 复用既有的正文读取（它会剥掉 frontmatter）。这里只读单个文本文件，故不需要

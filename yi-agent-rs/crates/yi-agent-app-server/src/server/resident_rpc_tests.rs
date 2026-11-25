@@ -41,34 +41,3 @@ async fn resident_list_is_empty_and_not_an_error_before_anything_registers() {
     assert!(response.get("error").is_none(), "{response}");
     h.shutdown().await;
 }
-
-/// 未登记的项目照样能被转发：通用通道不看登记表（门控已摘）。
-#[tokio::test(flavor = "multi_thread")]
-async fn plugin_query_answers_for_a_project_that_never_registered() {
-    let mut h = tests::Harness::new();
-    tests::initialize(&mut h).await;
-    // 未登记的目录也得能在磁盘上存在；用隔离 tempdir 造一个。
-    let project_dir = tempfile::TempDir::new().unwrap();
-    let project = project_dir.path().join("never-registered");
-    std::fs::create_dir_all(&project).unwrap();
-
-    let response = rpc(
-        &mut h,
-        2,
-        "plugin/query",
-        json!({
-            "project": project.to_string_lossy(),
-            "plugin": "example-plugin",
-            "method": "list",
-            "params": {},
-        }),
-    )
-    .await;
-
-    // 没有 daemon 在答，于是失败——但失败的理由是「拨不到」，不是「没有看板」。
-    assert_eq!(
-        response["error"]["data"]["code"], "daemon_unavailable",
-        "{response}"
-    );
-    h.shutdown().await;
-}

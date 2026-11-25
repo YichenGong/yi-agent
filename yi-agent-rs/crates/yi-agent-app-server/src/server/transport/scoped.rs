@@ -117,10 +117,6 @@ where
             watchman_install: production_watchman_install(),
             watchman_uninstall: production_watchman_uninstall(),
             watchman_home: home_dir(),
-            // 官方目录文件：按连接注入，不读进程环境变量（见字段文档）。
-            plugin_catalog: crate::rpc::plugin_management::default_catalog_path(),
-            resolve_plugin: Arc::new(crate::driver_worktree::resolve_plugin_command),
-            ensure_daemon: Arc::new(yi_agent_supervisors::daemon::ensure_running),
             // 进程一条组长信箱,由 `serve` 的主循环消费。
             lead_inbox: crate::lead::LeadInbox::new(),
             // 回信登记表与信箱同一实例范围:`blocking: true` 的 await 侧登记
@@ -240,10 +236,6 @@ where
             watchman_install: production_watchman_install(),
             watchman_uninstall: production_watchman_uninstall(),
             watchman_home: home_dir(),
-            // 官方目录文件：按连接注入，不读进程环境变量（见字段文档）。
-            plugin_catalog: crate::rpc::plugin_management::default_catalog_path(),
-            resolve_plugin: Arc::new(crate::driver_worktree::resolve_plugin_command),
-            ensure_daemon: Arc::new(yi_agent_supervisors::daemon::ensure_running),
             // 进程一条组长信箱,由 `serve` 的主循环消费。
             lead_inbox: crate::lead::LeadInbox::new(),
             // 回信登记表与信箱同一实例范围:`blocking: true` 的 await 侧登记

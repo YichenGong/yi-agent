@@ -236,11 +236,7 @@ fn every_production_entry_runs_the_migration_at_startup() {
 /// 对"我是不是受管前端"意见不一致**,正是本缺陷的成因。
 #[test]
 fn the_watch_loop_defers_to_the_managed_frontend_declaration() {
-    let bridge = include_str!("plugin_bridge.rs");
-    let production = bridge
-        .split("#[cfg(test)]")
-        .next()
-        .expect("plugin_bridge.rs must have a production part");
+    let production = include_str!("resident_watch.rs");
 
     assert!(
         production.contains("bringup.policy == yi_agent_subagent::attach::BringUpPolicy::Embedded"),

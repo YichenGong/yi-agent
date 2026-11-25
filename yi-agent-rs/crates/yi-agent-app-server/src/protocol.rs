@@ -158,43 +158,11 @@ impl RpcError {
     pub fn insufficient_scope(required: Scope) -> Self {
         Self::new(-32014, format!("insufficient scope: requires {required:?}"))
     }
-    /// A plugin-channel query that reached no answer.
-    ///
-    /// The numeric code is only a coarse fallback for clients that read nothing
-    /// else; `data.code` carries the stable vocabulary
-    /// (`daemon_unavailable` / `plugin_unavailable` /
-    /// `plugin_not_installed` / `plugin_rejected` / `plugin_disabled`) the UI
-    /// branches on, so a new
-    /// reason can be added without renumbering.
-    ///
-    /// **Generic on purpose.** The family used to be named after boards
-    /// (`board_query`) and carried a `board_not_created` arm, from when the host
-    /// gated the channel on "does this project have a board". The host no longer
-    /// knows what a board is: whether an answer exists is the daemon's business,
-    /// so "there is nothing here" is not an error the host can produce.
-    pub fn plugin_query_error(code: &'static str, message: impl Into<String>) -> Self {
-        let numeric = match code {
-            "daemon_unavailable" => -32021,
-            "plugin_unavailable" => -32022,
-            "plugin_not_installed" => -32023,
-            "plugin_rejected" => -32024,
-            // 功能开关关着。与 `plugin_unavailable` 分开：那个让人去查安装，
-            // 这个让人去设置页打开。
-            "plugin_disabled" => -32025,
-            _ => -32603,
-        };
-        Self {
-            code: numeric,
-            message: message.into(),
-            data: Some(serde_json::json!({ "code": code })),
-        }
-    }
-
     /// A `model/*` write named a model the catalog does not contain.
     ///
-    /// Same shape as [`RpcError::plugin_query_error`]: the numeric code is a coarse
-    /// fallback, `data.code = "model_not_found"` is the stable vocabulary the
-    /// UI branches on (`desktop/src/lib/models.ts`).
+    /// Same shape as [`RpcError::side`]: the numeric code is a coarse fallback,
+    /// `data.code = "model_not_found"` is the stable vocabulary the UI branches on
+    /// (`desktop/src/lib/models.ts`).
     pub fn model_not_found(name: &str) -> Self {
         Self {
             code: -32025,
@@ -206,7 +174,7 @@ impl RpcError {
     /// 客户端的上下文锚点已失效：该会话在它不知情时被 `/clear`，它手上持有的是
     /// 服务端**不存在**的内容，其可见上下文与服务端实际上下文结构性不一致。
     ///
-    /// 与 `plugin_query_error` / `model_not_found` 同族：数值码只是粗粒度兜底，
+    /// 与 `model_not_found` 同族：数值码只是粗粒度兜底，
     /// `data.code` 才是 UI 分支的稳定词汇。注意「锚点落后但仍在」**不是**本错误
     /// ——落后是两端并存的正常形状（spec §7.2）。
     pub fn stale_context(thread_id: &str) -> Self {
@@ -258,7 +226,7 @@ impl RpcError {
 
     /// A side-conversation failure, carrying a stable `data.reason`.
     ///
-    /// Same family shape as [`RpcError::plugin_query_error`]: the numeric code is a
+    /// Same family shape as [`RpcError::side`]: the numeric code is a
     /// coarse fallback, `data.reason` is the vocabulary the UI branches on. Codes
     /// live in `-3203x`/`-3204x`, which the table above does not use; the test
     /// `side_error_codes_are_unique_and_stable` pins that claim.
@@ -1399,45 +1367,8 @@ mod tests {
         assert!(matches!(req.id, RequestId::Num(1)));
     }
 
-    /// `plugin_rejected` is a new reason alongside `plugin_not_installed`; it
-    /// gets its own numeric fallback while every existing mapping stays put.
-    ///
-    /// The family lost its `board_not_created` arm when the host stopped gating
-    /// the channel on a board registry: the host can no longer answer "there is
-    /// nothing here". No surviving code was renumbered, so `-32020` is simply
-    /// retired rather than reused — reusing it would let an old client read a
-    /// new reason as "no board".
-    #[test]
-    fn plugin_query_error_numbers_each_reason_without_renumbering() {
-        assert_eq!(
-            RpcError::plugin_query_error("plugin_rejected", "no").code,
-            -32024
-        );
-        assert_eq!(
-            RpcError::plugin_query_error("plugin_not_installed", "no").code,
-            -32023
-        );
-        assert_eq!(
-            RpcError::plugin_query_error("plugin_unavailable", "no").code,
-            -32022
-        );
-        assert_eq!(
-            RpcError::plugin_query_error("daemon_unavailable", "no").code,
-            -32021
-        );
-        // The retired board reason must not come back through the catch-all.
-        assert_eq!(
-            RpcError::plugin_query_error("board_not_created", "no").code,
-            -32603,
-            "the retired reason must not keep a dedicated numeric code"
-        );
-        let unknown = RpcError::plugin_query_error("something_else", "no");
-        assert_eq!(unknown.code, -32603);
-        assert_eq!(unknown.data.unwrap()["code"], "something_else");
-    }
-
     /// `model_not_found` gets its own numeric code without renumbering the
-    /// board/plugin vocabulary; the UI only reads `data.code`.
+    /// existing vocabulary; the UI only reads `data.code`.
     #[test]
     fn model_capabilities_changed_notification_carries_method_and_payload() {
         let n = Notification::ModelCapabilitiesChanged {
@@ -1477,7 +1408,7 @@ mod tests {
     }
 
     /// 客户端上下文锚点失效（该会话在其不知情时被 clear）。数值码取下一个空位，
-    /// UI 只读 `data.code`——与 `plugin_query_error` / `model_not_found` 同一约定。
+    /// UI 只读 `data.code`——与 `model_not_found` 同一约定。
     #[test]
     fn stale_context_has_a_stable_numeric_code_and_reason() {
         let error = RpcError::stale_context("thread-a");
@@ -1510,10 +1441,6 @@ mod tests {
         assert_ne!(
             RpcError::stale_context("t").code,
             RpcError::model_not_found("m").code
-        );
-        assert_ne!(
-            RpcError::stale_context("t").code,
-            RpcError::plugin_query_error("plugin_rejected", "x").code
         );
     }
 

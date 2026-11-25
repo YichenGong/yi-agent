@@ -13,6 +13,27 @@ use std::sync::OnceLock;
 // 路径引用，避免后续搬移改变 `super::` 的含义。
 use crate::server::{WsDeviceRegistry, is_load_bearing};
 
+/// 请求的项目作用域：调用方给了非空 `project` 就用它，否则回落宿主 workdir。
+///
+/// 桌面侧车的 workdir 是 home，而 MCP / 技能面板都按「项目目录下的 `.yi-agent`」
+/// 定位配置，所以设置页必须能把作用域指到它要配置的那个项目。空串与纯空白都
+/// 视为未指定——面板里清空输入框不该把作用域挪到当前目录。
+///
+/// 只此一份实现：`mcp_rpc` 与 `skill_rpc` 都用它，避免「空白 project 怎么办」
+/// 这类细节在两处悄悄分叉。
+pub(crate) fn request_project_scope(
+    host_workdir: &std::path::Path,
+    params: &serde_json::Value,
+) -> std::path::PathBuf {
+    params
+        .get("project")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| host_workdir.to_path_buf())
+}
+
 /// `image/read` 每次回传的原始字节上限。传输帧上限 1 MiB,base64 膨胀 4/3 后
 /// 512 KiB 的原始块约 683 KiB,连同其它字段仍在单帧之内。
 pub(crate) const IMAGE_READ_CHUNK_BYTES: u64 = 512 * 1024;

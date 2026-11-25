@@ -389,7 +389,6 @@ pub(crate) async fn handle(
                     subagent_tx,
                     writer_lock,
                     // 准入许可随 turn 生命周期管理；新建/恢复会话时尚未申请。
-                    turn_permit: None,
                     side_source: side_source.clone(),
                 },
             );
