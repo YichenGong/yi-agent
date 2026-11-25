@@ -476,6 +476,26 @@ describe("RunningMarquee 运行指示器", () => {
     expect(container.textContent ?? "").not.toContain("◐");
   });
 
+  it("drives the spin with WAAPI (no CSS class) when the API is available", () => {
+    const created: Element[] = [];
+    // 桩必须装在 render 之前：`useSpinPhase` 走 `useLayoutEffect`，渲染提交阶段
+    // 就会调用 `element.animate`。
+    (Element.prototype as unknown as { animate?: unknown }).animate = function (this: Element) {
+      created.push(this);
+      return { currentTime: 0, cancel() {} } as unknown as Animation;
+    };
+    try {
+      const { container } = render(<RunningMarquee items={two} onOpen={() => {}} />);
+      const spinner = spinnerOf(container)!;
+      // 钉住主驱动：真的是圆环节点被 WAAPI 转动，而不是「碰巧长得像」。
+      expect(created).toContain(spinner);
+      // 只有一个驱动：WAAPI，不能再叠 CSS 类名。
+      expect(spinner.className).not.toContain("animate-spin");
+    } finally {
+      delete (Element.prototype as unknown as { animate?: unknown }).animate;
+    }
+  });
+
   it("falls back to a motion-safe CSS spin where WAAPI is unavailable", () => {
     // jsdom 没有 element.animate，supportsWaapi() 为 false，必须走兜底；
     // 且兜底类名要带 motion-safe: 前缀（既有测试禁止裸 animate-*）。
