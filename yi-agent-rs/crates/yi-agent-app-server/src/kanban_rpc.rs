@@ -26,6 +26,37 @@ pub(crate) enum ManifestOutcome {
     AlreadyCurrent { path: PathBuf },
 }
 
+/// 在 `PATH` 上找一个可执行文件，返回绝对路径。
+///
+/// 抽出来是为了测试能用一个必然不存在的名字验证「找不到就是找不到」，
+/// 而不必去伪造整个 `PATH`。
+fn resolve_named_binary(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// 解析当前构建的看板二进制。
+///
+/// 优先用与本进程**同目录**的那份：`cargo build` 把 workspace 所有 bin 放在
+/// 同一个 `target/<profile>/` 里，所以 app-server 旁边就是 `superpowers-kanban`。
+/// 这条优先于 `PATH`，因为用户机器上的 `PATH` 可能指向一个旧版本（插件平台
+/// 时代装到 `~/.cargo/bin` 的那种），那会让「改了代码却没生效」变成常态。
+pub(crate) fn resolve_kanban_binary() -> Option<PathBuf> {
+    const NAME: &str = "superpowers-kanban";
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(NAME);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    resolve_named_binary(NAME)
+}
+
 /// 构造清单。抽成纯函数，测试能直接比对字段而不写盘。
 fn manifest_json(kanban_bin: &Path) -> Value {
     json!({
@@ -122,6 +153,26 @@ mod tests {
             "an unchanged manifest must not be rewritten, got {second:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    /// 二进制找不到时必须返回 None，而不是编一个路径让 supervisor 反复重启失败。
+    #[test]
+    fn a_missing_binary_resolves_to_none() {
+        assert!(
+            resolve_named_binary("yi-agent-kanban-must-not-exist-9f3a").is_none(),
+            "an absent binary must resolve to None"
+        );
+    }
+
+    /// 找得到就返回绝对路径。
+    #[test]
+    fn an_existing_binary_resolves_to_an_absolute_path() {
+        let found = resolve_named_binary("sh").expect("`sh` is on PATH in any test env");
+        assert!(
+            found.is_absolute(),
+            "got a relative path: {}",
+            found.display()
+        );
     }
 
     /// 二进制换路径（重建后 target 变了）必须重写清单，否则会一直跑旧产物。
