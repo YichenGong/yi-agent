@@ -60,7 +60,7 @@ impl Tool for SkillTool {
 
     fn metadata(&self) -> ToolMetadata {
         ToolMetadata {
-            source: ToolSource::Plugin {
+            source: ToolSource::Extension {
                 name: "skills".to_string(),
             },
             requires_confirmation: false,

@@ -130,7 +130,7 @@ use yi_agent_core::{Tool, ToolMetadata, ToolResult, ToolSource};
 
 pub(crate) fn lead_memory_metadata() -> ToolMetadata {
     ToolMetadata {
-        source: ToolSource::Plugin {
+        source: ToolSource::Extension {
             name: "lead".to_string(),
         },
         requires_confirmation: false,

@@ -354,7 +354,7 @@ impl Tool for AskLeadTool {
 
     fn metadata(&self) -> ToolMetadata {
         ToolMetadata {
-            source: ToolSource::Plugin {
+            source: ToolSource::Extension {
                 name: "lead".to_string(),
             },
             requires_confirmation: false,
