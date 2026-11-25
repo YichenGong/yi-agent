@@ -1,25 +1,30 @@
-# superpowers-kanban（看板插件）
+# superpowers-kanban（看板）
 
 ## 模块说明
 
-`plugins/superpowers-kanban/` 是独立 workspace 的看板插件：把 spec+plan 排成队列，在
+`plugins/superpowers-kanban/` 是独立 workspace 的看板：把 spec+plan 排成队列，在
 限流窗口内按顺序起会话开发，跑完在原会话里申请合并名额。宿主（daemon / app-server /
-桌面）
+桌面）**不认识看板**：它只按 supervisor 清单守护进程、按 `session_driver` 每 3s 拉
+一拍 `driver/next`、执行看板给的通用动作（`launch` / `append`）。看板通过
+`superpowers-kanban manifest` 自述受管启动清单。
 
-**不认识看板**：它只按 supervisor 清单守护进程、按 `session_driver` 每 3s 拉一拍
-`driver/next`、执行插件给的通用动作（`launch` / `append`）。插件通过
-`superpowers-kanban manifest` 自述清单，宿主通用 `plugin/install` 消费。
+> **2026-11-25：自建插件平台整体移除。** 本看板不再以「插件」形式存在——没有发布
+> 签名/信任根、安装激活、配额、容器化视图与契约门禁那一套；`yi-agent-plugins` crate、
+> 桌面 `plugin_host`、前端插件 UI 与 `plugins/{contracts,sdk,fixtures}` 均已删除。看板
+> 保留为自己的 workspace（含迁入的 `sdk/` 与 `contract/`），宿主侧只保留通用的受管
+> 进程与 `session_driver` 框架。下文标 `[-]` 的条目是被这次移除带走的插件化能力。
 
-本模块文档只管**插件本体与它的 skill**；宿主侧的解耦改造记在
-`yi-agent-app-server.md`，桌面看板 UI 记在 `desktop.md`。
+本模块文档只管**看板本体与它的 skill**；宿主侧的解耦改造记在
+`yi-agent-app-server.md`，桌面记在 `desktop.md`。
 
 ## 范围边界
 
 **做什么：**
 - 卡片状态机与排队/并发窗口（`crates/superpowers-kanban-core`）
-- 插件与宿主的 socket 契约（`crates/superpowers-kanban-ipc`）
+- 看板与宿主的 socket 契约（`crates/superpowers-kanban-ipc`）
 - `run` 推进循环、一次性 CLI 动词、`driver/next` 决策（`crates/superpowers-kanban-runner`）
 - 面向模型的 `superpowers-kanban` skill（`skills/superpowers-kanban/SKILL.md`）
+- 自带的前端 SDK（`sdk/`）与两端共读的地址契约（`contract/`）
 
 **不做什么：**
 - 不写 spec / plan（上游是 `brainstorming` / `writing-plans`）
@@ -28,7 +33,7 @@
 
 ## Features
 
-- [ ] **daemon socket 契约同步修复** — 宿主 `cac5afe0` 已迁到实例目录，插件仍探测旧地址，误判 daemon 消失并反复退出。2026-11-09 已交付[修复 spec rev3](../superpowers/specs/2026-11-09-kanban-daemon-socket-contract-design.md)、[四轮复审记录](../superpowers/reviews/2026-11-09-kanban-daemon-socket-spec-review.md)与[8 任务实施计划 rev2](../superpowers/plans/2026-11-09-kanban-daemon-socket-contract-impl.md)，plan 已经[专项反复复审](../superpowers/reviews/2026-11-09-kanban-daemon-socket-plan-review.md)并修正生命周期/可见性、cwd 身份、SIGPIPE/计时、CI依赖及 Bash 3.2 假绿问题；设计与计划当前未发现未决阻断项。**代码完成（Task1–8 文档与隔离验收已提交），正式待确认**：自动矩阵、独立 app bundle（独立 `CFBundleIdentifier` + 绝对 `YI_AGENT_HOME` + 三层重签）、真 desktop/sidecar 进程、生产同构 supervisor 清单下的真插件二进制、120 秒同 PID 稳定、经真宿主转发的 12 次 `board/readSwitch`（12/12）均已通过；**正式插件安装/重启与 GUI 点击路径未执行**（人工检查点），见[验收记录](../superpowers/reports/2026-11-09-kanban-daemon-socket-validation.md)。不混同查询 IPC、PATH 或 worktree 授权问题。完成判据：该 spec §7 A01–A14、§8 隔离真机与获准后的正式部署复核全部有证据，含不跨 crate 依赖的真实函数进程对照、实例隔离、活宿主下插件 PID 稳定、单次探活 2 秒 IO 预算、空载三次失联退出（不承诺任意工作负载整进程硬上界）。实施后的验证入口：`cd yi-agent-rs && just plugin-daemon-socket-check && just plugin-check && just ci`。
+- [ ] **daemon socket 契约同步修复** — 宿主 `cac5afe0` 已迁到实例目录，插件仍探测旧地址，误判 daemon 消失并反复退出。2026-11-09 已交付[修复 spec rev3](../superpowers/specs/2026-11-09-kanban-daemon-socket-contract-design.md)、[四轮复审记录](../superpowers/reviews/2026-11-09-kanban-daemon-socket-spec-review.md)与[8 任务实施计划 rev2](../superpowers/plans/2026-11-09-kanban-daemon-socket-contract-impl.md)，plan 已经[专项反复复审](../superpowers/reviews/2026-11-09-kanban-daemon-socket-plan-review.md)并修正生命周期/可见性、cwd 身份、SIGPIPE/计时、CI依赖及 Bash 3.2 假绿问题；设计与计划当前未发现未决阻断项。**代码完成（Task1–8 文档与隔离验收已提交），正式待确认**：自动矩阵、独立 app bundle（独立 `CFBundleIdentifier` + 绝对 `YI_AGENT_HOME` + 三层重签）、真 desktop/sidecar 进程、生产同构 supervisor 清单下的真插件二进制、120 秒同 PID 稳定、经真宿主转发的 12 次 `board/readSwitch`（12/12）均已通过；**正式插件安装/重启与 GUI 点击路径未执行**（人工检查点），见[验收记录](../superpowers/reports/2026-11-09-kanban-daemon-socket-validation.md)。不混同查询 IPC、PATH 或 worktree 授权问题。完成判据：该 spec §7 A01–A14、§8 隔离真机与获准后的正式部署复核全部有证据，含不跨 crate 依赖的真实函数进程对照、实例隔离、活宿主下插件 PID 稳定、单次探活 2 秒 IO 预算、空载三次失联退出（不承诺任意工作负载整进程硬上界）。实施后的验证入口：`cd yi-agent-rs && just kanban-workspace-check && just ci`（跨端契约由 `cargo test -p superpowers-kanban-ipc --test daemon_socket_contract` 与 `cargo test -p yi-agent-lifecycle --test daemon_socket_contract` 两侧各跑一次守住）。
 
   - [x] Task1 公共路径契约与插件业务地址解析：`plugins/contracts/fixtures/daemon-socket.json` 冻结算法/优先级/后缀/目录/103 字节上限与 root 向量；`crates/superpowers-kanban-ipc/src/daemon_socket.rs` 复刻宿主 `scope.rs` 的 canonicalize-允许缺失尾部与 16 hex 摘要。判据：`cargo test -p superpowers-kanban-ipc --test daemon_socket_contract`（7 passed，含 `short_and_deep_use_instance_socket_directory`、`instance_priority_and_suffix_are_exact`、`canonical_spelling_and_missing_tail_match`、`non_utf8_and_length_are_raw_bytes`、`root_vector_and_fixture_schema_are_pinned`）；宿主侧 `cargo test -p yi-agent-lifecycle --test daemon_socket_contract`（3 passed，读同一 fixture 调真实 `scope::daemon_socket`）。旧「socket 在 runtime 目录旁 / TMPDIR 回退」daemon 断言已删除。
 
@@ -54,7 +59,7 @@
   判据与证据：K1–K17 逐条测试表见 `[plan 的 K1–K17 证据表](../superpowers/plans/2026-11-03-kanban-stale-observation-impl.md#k1k17-证据表2026-11-03)`（每条含测试函数、退出码、commit；真机列为待验收）。门禁实测：`just ci` 通过（nextest 4082 项全绿，含 msrv/audit/secret/bindings）、`cargo test -p superpowers-kanban-runner` 267+48、`-p superpowers-kanban-ipc` 30、`npx tsc --noEmit` + `npx vitest run` 2063/153 全绿、`git diff --check` 干净。变异证据：删宿主上送 → 4 failed；`normalize` 忽略完整快照 → 9 failed；删前置保存 → 6 failed。
   尚未完成（故本条不勾）：Task 8 Step 4/5 的独立实例真机验收——独立 bundle id + 绝对 `YI_AGENT_HOME` 打包、真实宿主重启后原卡未加载语义、手动打开原 thread 后下一 tick 角标消失、无额外 turn / 无新 thread ID、热表移除但保留历史只提示未加载、旧载荷下新 UI 只说未观测到。本会话已在真实插件二进制上验证 CLI 投影（`not_loaded` 带时间、旧 `alive:false` 与非法日期均落 `unknown`），但**未**在真实宿主 + 桌面实例上走完上述矩阵。验证入口：`cargo test -p yi-agent-app-server --lib kanban_observation_`、`cd plugins/superpowers-kanban && cargo test -p superpowers-kanban-runner`、`cd desktop && npx vitest run src/lib/kanbanObservation.test.ts`。
 
-- [ ] **完整插件独立发布** — 界面、执行程序与 skill 统一版本，通过通用宿主安装和加载；官方包校验、显式项目启用、安全更新及远端版本匹配均须通过。完成判据：[设计](../superpowers/specs/2026-11-02-kanban-independent-release-design.md) §13 的 A01–A20 全部验收项，尤其在同一 yi-agent 应用包下更新看板界面且主程序发布物摘要不变。
+- [-] **完整插件独立发布** — 已放弃（2026-11-25，随自建插件平台整体移除）。看板不再作为可独立安装/签名的插件发布，改为仓库内独立 workspace 构建。原完成判据保留作历史：[设计](../superpowers/specs/2026-11-02-kanban-independent-release-design.md) §13 的 A01–A20 全部验收项，尤其在同一 yi-agent 应用包下更新看板界面且主程序发布物摘要不变。
 
   T01–T24 已实现（宿主通用插件核心、受管安装/激活、桥与 SDK、看板迁移与旧安装接管）。T25 的 Step 1–3 已完成并可验证：`python3 -m unittest discover -s scripts/plugins -p 'test_check_host_boundary.py'`（10 passed）、`python3 scripts/plugins/check-host-boundary.py`（exit 0），宿主不再含看板专属路径。T26 Step 1–2 已完成：`plugin-pack`（确定性 tar.gz + 签名，`cargo test -p yi-agent-plugins --test pack` 4 passed）与插件发布 tag 门禁（`just plugin-release-check` 11 passed，已进 `just ci` 成为第 16 道门禁）。
 

@@ -72,7 +72,7 @@ path = "junit.xml"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = 'binary_id(yi-agent-supervisors::supervisor) + binary_id(yi-agent-supervisors::managed_launch)'
+filter = 'binary_id(yi-agent-supervisors::supervisor)'
 test-group = 'spawn-heavy'
 
 # ---------------------------------------------------------------------------
