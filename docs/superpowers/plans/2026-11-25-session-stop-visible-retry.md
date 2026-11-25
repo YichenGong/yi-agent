@@ -824,7 +824,10 @@ git commit -m "test: pin that a failed stop survives the turn on the shared driv
 **Files:**
 - Create: `desktop/src/lib/delegationStatus.ts`
 - Create: `desktop/src/lib/delegationStatus.test.ts`
-- Modify: `desktop/src/hooks/useNotificationRouter.ts`（收 `thread/delegationStatus/updated`）
+- Modify: `desktop/src/lib/threadStore.ts`（`ThreadView` 加一个字段 + `applyNotification` 一支）
+- Modify: `desktop/src/components/RuntimeActivationNotice.tsx` **不动**；新建
+  `desktop/src/components/DelegationWarningNotice.tsx`（照它的形状）
+- Modify: `desktop/src/App.tsx`（在 `RuntimeActivationNotice` 旁挂一个）
 
 **Interfaces:**
 - Consumes: 既有通知 `thread/delegationStatus/updated { thread_id, turn_id, ready, failure?: { code, reason } }`
@@ -832,9 +835,20 @@ git commit -m "test: pin that a failed stop survives the turn on the shared driv
   外零消费，已核实）
 - Produces:
   - `describeDelegationFailure(failure: { code: string; reason: string }): string`
-  - `delegationWarningFor(ready: boolean, failure: ...): string | null`
+  - `delegationWarningFor(ready, failure): string | null`
+  - `ThreadView.delegationWarning?: string | null`
 
-- [ ] **Step 1: 写失败测试**
+**落点为什么选这里（已核实，不要另起一套）：** 桌面端已有"某会话有问题，就挂一条
+横幅"的现成模式——`ThreadView.activationError`（`threadStore.ts:70`）+ 由
+`App.tsx:4153` 渲染的 `RuntimeActivationNotice`。本功能的可见性要求完全同型：
+按会话记账、只读固定文案、不阻塞输入。所以沿用同一套：字段加在 `ThreadView`，
+横幅照 `RuntimeActivationNotice` 组件写，挂载点放在它旁边。**不要**新建全局单例，
+也**不要**塞进 `session.lastError`（那是模型/运行错误的位置，混用会让用户分不清
+"这一轮失败了"和"这个会话不能派活"）。
+
+- [ ] **Step 1: 写失败测试（纯函数 + store 路由）**
+
+`desktop/src/lib/delegationStatus.test.ts`：
 
 ```ts
 import { describe, expect, it } from 'vitest'
@@ -876,12 +890,40 @@ describe('delegationWarningFor', () => {
 })
 ```
 
+`desktop/src/lib/threadStore.test.ts` 追加一条（该文件已有测试，沿用其构造方式）：
+
+```ts
+it('records a delegation warning per thread and clears it when ready', () => {
+  const store = new ThreadStore() // 或本文件既有的构造方式
+  const warn = {
+    method: 'thread/delegationStatus/updated',
+    params: {
+      thread_id: 't1',
+      turn_id: 'turn-1',
+      ready: false,
+      failure: { code: 'stop_unproven', reason: 'raw' },
+    },
+  }
+  expect(store.applyNotification(warn as never)).toBe(true)
+  expect(store.view('t1').delegationWarning).toContain('重启')
+
+  const ok = { ...warn, params: { ...warn.params, ready: true, failure: null } }
+  expect(store.applyNotification(ok as never)).toBe(true)
+  expect(store.view('t1').delegationWarning).toBeNull()
+})
+```
+
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `cd desktop && npm test -- src/lib/delegationStatus.test.ts`
 Expected: FAIL —— 模块不存在。
 
+Run: `cd desktop && npm test -- src/lib/threadStore.test.ts`
+Expected: FAIL —— `delegationWarning` 未定义。
+
 - [ ] **Step 3: 实现**
+
+`desktop/src/lib/delegationStatus.ts`：
 
 ```ts
 /**
@@ -917,27 +959,89 @@ export function delegationWarningFor(
 }
 ```
 
-在 `useNotificationRouter.ts` 里接上：把 `thread/delegationStatus/updated` 写到该
-会话的可见状态（沿用本文件既有"按 thread 记账"的写法；最小实现是
-`deps.setStatus(...)` 之外的独立一条状态，若本文件没有合适落点，则用
-`deps.force` 触发一次重渲染并把结果存进本路由模块内的 map，**不要**新建全局单例）。
+`threadStore.ts`：`ThreadView` 加字段（放在 `activationError` 之后）：
+
+```ts
+  /**
+   * 本会话最近一次"委派不可用"的原因（已格式化成可上屏的一句话）。
+   *
+   * 与 `activationError` 分开：那个说的是"运行环境没就绪"，这个说的是
+   * "这个会话不能派活"。混成一个字段，用户就分不清哪种问题该按哪个按钮。
+   */
+  delegationWarning?: string | null;
+```
+
+`newView()`（该文件里构造 `ThreadView` 的地方）补 `delegationWarning: null`。
+
+`applyNotification` 里加一支（放在 `thread/modelChanged` 等 `thread/*` 分支之间，
+**必须**在末尾把 `n.params.thread_id` 当值的写法之前，或显式 `return true`，避免
+被后续泛化分支吞掉）：
+
+```ts
+    if (n.method === "thread/delegationStatus/updated") {
+      const v = this.view(n.params.thread_id);
+      // 每次通知都覆盖，包括 `ready: true` 的清除：粘住旧警告会让用户看着
+      // 一条已经消失的问题。
+      v.delegationWarning = delegationWarningFor(n.params.ready, n.params.failure ?? null);
+      return true;
+    }
+```
+
+`desktop/src/components/DelegationWarningNotice.tsx`（照 `RuntimeActivationNotice`
+的形状，无按钮——这里没有可点的恢复动作）：
+
+```tsx
+export interface DelegationWarningNoticeProps {
+  /** 已格式化的文案；`null` 时不渲染。 */
+  warning: string | null;
+}
+
+/** 委派不可用时的固定文案横幅。没有重试按钮：恢复要么自动，要么需人工。 */
+export function DelegationWarningNotice({ warning }: DelegationWarningNoticeProps) {
+  if (!warning) return null;
+  return (
+    <div className="runtime-startup-notice" role="status">
+      <span className="runtime-startup-notice__text">{warning}</span>
+    </div>
+  );
+}
+```
+
+`App.tsx`：在 `RuntimeActivationNotice` 之后挂上，数据取当前会话的视图字段：
+
+```tsx
+            <DelegationWarningNotice
+              warning={current?.delegationWarning ?? null}
+            />
+```
+
+（`current` 是本组件里已有的当前 `ThreadView` 变量，紧邻的几个横幅都在用它；
+模块顶部补一行 import。）
 
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd desktop && npm test -- src/lib/delegationStatus.test.ts`
-Expected: PASS
+Run: `cd desktop && npm test -- src/lib/threadStore.test.ts`
+Expected: 都 PASS
 
 - [ ] **Step 5: 类型检查**
 
 Run: `cd desktop && npx tsc --noEmit`
 Expected: 无新错误
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 6: 视觉确认（可选，但建议）**
+
+改完横幅后若要确认渲染，用项目 skill `ui-screenshot`（`desktop/` 下
+`npm run shot`）。注意 `--viewport` 不得小于 fixture 宽度。
+
+- [ ] **Step 7: Commit**
 
 ```bash
 git add desktop/src/lib/delegationStatus.ts desktop/src/lib/delegationStatus.test.ts \
-        desktop/src/hooks/useNotificationRouter.ts
-git commit -m "feat(desktop): surface a delegation stop warning"
+        desktop/src/lib/threadStore.ts desktop/src/lib/threadStore.test.ts \
+        desktop/src/components/DelegationWarningNotice.tsx \
+        desktop/src/App.tsx
+git commit -m "feat(desktop): surface a delegation stop warning per thread"
 ```
 
 ---
@@ -950,7 +1054,7 @@ git commit -m "feat(desktop): surface a delegation stop warning"
 |---|---|---|
 | §4.4 收尾失败可见 + 自动重试一次 | Task 1、2、4 | 补报用新观测，见 Task 2 的说明 |
 | §4.4 错误文案说清后果 | Task 3 | 判据是 error code，不是本地字段（更正 1） |
-| §4.4 桌面 `ready:false` 可见 | Task 5 | |
+| §4.4 桌面 `ready:false` 可见 | Task 5 | 复用 `activationError` 同型的 per-thread 字段 + 横幅 |
 | §4.1 桌面托管 | **不在本计划**，阶段二 | |
 | §4.2 guardian 证明核销 | **不在本计划**，阶段二 | |
 | §5 存量人工解封 | **不在本计划**，阶段三 | 阶段一只让它可见，见"前置更正"表格 |
@@ -961,7 +1065,12 @@ git commit -m "feat(desktop): surface a delegation stop warning"
 **类型一致性：** `has_unrecorded_stop` / `retry_unrecorded_stop` / `record_stopped`
 在 Task 1-2 定义，Task 3-4 复用；`fake_stop_daemon` / `driver_against` /
 `FakeStopDaemon` 在 Task 2 定义，Task 3-4 复用；`describeDelegationFailure` /
-`delegationWarningFor` 在 Task 5 内自洽。
+`delegationWarningFor` 在 Task 5 定义，`threadStore` 的 `delegationWarning` 消费它。
+
+**落点已定，不留猜测：** Task 5 的每个文件、每条断言、挂载位置都写死了；不要求
+执行者在 `useNotificationRouter.ts` 里自己找位置（那一步原稿确实含糊，已改为在
+`ThreadStore.applyNotification` 里加一支，因为通知带 `thread_id`、需要 per-thread
+记账，而 `useNotificationRouter` 的职责是跨 store 的扇出）。
 
 **已消除的旧风险：** 原计划 Task 4 的"`shared` 与 `slot.finish` 是否同一实例"
 已核实为真，本计划不再要求执行者现场确认。
