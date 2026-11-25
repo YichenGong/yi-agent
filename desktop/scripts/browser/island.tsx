@@ -55,6 +55,13 @@ function Fixture() {
     idle: () => setModel(IDLE),
     running: () => setModel(RUNNING),
     mixed: () => setModel(MIXED),
+    // 宽度验证用：同一场景里换不同长度的标题，宽度必须恒定。
+    runningTitles: (titles: string[]) =>
+      setModel({
+        running: titles.map((title, i) => ({ threadId: `w${i}`, title })),
+        finished: [],
+        finishedOverflow: 0,
+      }),
   };
   return <DynamicIsland model={model} now={NOW} onOpen={() => {}} />;
 }
