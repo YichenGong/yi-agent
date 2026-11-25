@@ -51,6 +51,8 @@ export interface HandshakeRecoveryDeps {
   setLeadAgentEnabled: (v: boolean) => void;
   /** 灵动岛开关（`flags/list` 里的 `dynamic_island`）。与组长开关同口径。 */
   setIslandEnabled: (v: boolean) => void;
+  /** 看板开关（`flags/list` 里的 `superpowers_kanban`）。同口径 fail-closed。 */
+  setKanbanEnabled: (v: boolean) => void;
   /** 用户是否已拨过后台值守开关；拨过就不再被迟到的 read 覆盖。 */
   watchmanTouchedRef: React.MutableRefObject<boolean>;
   setWatchmanEnabled: (v: boolean) => void;
@@ -101,6 +103,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setBuildKind,
     setLeadAgentEnabled,
     setIslandEnabled,
+    setKanbanEnabled,
     watchmanTouchedRef,
     setWatchmanEnabled,
     force,
@@ -168,6 +171,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         // 而本函数后面的补建循环就在**这一轮**里跑，读 state 拿到的还是 `null`。
         let leadOn = false;
         let islandOn = false;
+        let kanbanOn = false;
         try {
           const flags = await globalReader.request<{
             flags?: Array<{ name?: unknown; enabled?: unknown }>;
@@ -175,13 +179,16 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           const rows = flags.flags ?? [];
           leadOn = rows.find((f) => f.name === "lead_agent")?.enabled === true;
           islandOn = rows.find((f) => f.name === "dynamic_island")?.enabled === true;
+          kanbanOn = rows.find((f) => f.name === "superpowers_kanban")?.enabled === true;
         } catch {
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
           islandOn = false;
+          kanbanOn = false;
         }
         setLeadAgentEnabled(leadOn);
         setIslandEnabled(islandOn);
+        setKanbanEnabled(kanbanOn);
         const settings = await client.request<{
           theme?: unknown;
           resident_daemon_watchman_enabled?: unknown;

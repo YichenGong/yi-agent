@@ -22,7 +22,13 @@ import type { RpcClient } from "../lib/rpc";
  * 这里不建真实 transport：夹具只回答握手真正读到的几个方法，其余一律拒绝，
  * 这样「握手多读了一个方法」会以失败的断言暴露，而不是静默通过。
  */
-function harness(options: { failInitialize?: boolean; initializeDeferred?: boolean } = {}) {
+function harness(
+  options: {
+    failInitialize?: boolean;
+    initializeDeferred?: boolean;
+    flags?: Array<{ name: string; enabled: boolean }>;
+  } = {},
+) {
   const events: string[] = [];
   let finishInitialize: (() => void) | null = null;
   const client = {
@@ -39,6 +45,10 @@ function harness(options: { failInitialize?: boolean; initializeDeferred?: boole
       }
       if (method === "build/info") return Promise.resolve({ build_kind: "release" });
       if (method === "ui/settings/read") return Promise.resolve({ theme: "dark" });
+      if (method === "flags/list") {
+        if (!options.flags) return Promise.reject(new Error("no flags fixture"));
+        return Promise.resolve({ flags: options.flags });
+      }
       if (method === "thread/listAll") return Promise.resolve({ groups: [] });
       return Promise.reject(new Error("unexpected RPC: " + method));
     },
@@ -73,6 +83,7 @@ function harness(options: { failInitialize?: boolean; initializeDeferred?: boole
     setBuildKind: () => {},
     setLeadAgentEnabled: () => {},
     setIslandEnabled: () => {},
+    setKanbanEnabled: (v: boolean) => events.push(`kanban:${v}`),
     watchmanTouchedRef: { current: true },
     setWatchmanEnabled: () => {},
     force: () => {},
@@ -95,6 +106,23 @@ function harness(options: { failInitialize?: boolean; initializeDeferred?: boole
 }
 
 describe("握手与轨迹就绪的顺序", () => {
+  it("开关在握手时读一次，看板开关按 fail-closed 回灌", async () => {
+    const { handshake, events } = harness({
+      flags: [
+        { name: "lead_agent", enabled: true },
+        { name: "superpowers_kanban", enabled: true },
+      ],
+    });
+    await handshake();
+    expect(events).toContain("kanban:true");
+  });
+
+  it("读不到 flags 时看板开关按关处理", async () => {
+    const { handshake, events } = harness();
+    await handshake();
+    expect(events).toContain("kanban:false");
+  });
+
   it("先声明开始，成功后才宣布就绪，并落在 connected 之前", async () => {
     const { handshake, events } = harness();
     await handshake();
