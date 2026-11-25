@@ -43,8 +43,11 @@ fn contract() -> Contract {
 
 fn from_hex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "odd hex length: {text}");
+    // `chunks(2)` 而非 `chunks_exact(2)`：后者在常量块宽下触发
+    // `clippy::chunks_exact_to_as_chunks`（`-D warnings` 下直接挡 CI），
+    // 与宿主侧探针的既有改法一致。上面的偶数长度断言保证每块都是两字节。
     text.as_bytes()
-        .chunks_exact(2)
+        .chunks(2)
         .map(|pair| {
             let pair = std::str::from_utf8(pair).unwrap();
             u8::from_str_radix(pair, 16).unwrap()

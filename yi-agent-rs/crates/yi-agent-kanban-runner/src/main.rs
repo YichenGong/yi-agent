@@ -1284,10 +1284,10 @@ fn sweep_one_socket(path: &std::path::Path) {
 fn sweep_stale_sockets(state_dir: &std::path::Path) {
     let direct = state_dir.join("superpowers-kanban.sock");
     sweep_one_socket(&direct);
-    if let Ok(resolved) = yi_agent_kanban_ipc::server::socket_path(state_dir) {
-        if resolved != direct {
-            sweep_one_socket(&resolved);
-        }
+    if let Ok(resolved) = yi_agent_kanban_ipc::server::socket_path(state_dir)
+        && resolved != direct
+    {
+        sweep_one_socket(&resolved);
     }
 }
 

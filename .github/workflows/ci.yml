@@ -63,7 +63,7 @@ jobs:
     # 看板已并入主 workspace（三个成员 crate），但仍需单独一个 job：
     #
     #   1. 它的门禁要 Node（UI 前端），不能塞进无 Node 的 Rust 镜像；
-    #   2. UI 工程尚未迁入 `yi-agent-rs/`，Rust 与 Node 两套工具链都要装；
+    #   2. Rust 与 Node 两套工具链都要装（UI 工程在 `yi-agent-rs/kanban/ui`）；
     #   3. **权限隔离**——这个 job 只跑在云端 ubuntu runner，不碰 self-hosted
     #      runner，也不接触任何签名密钥。云端不可信的 PR 代码因此拿不到发布
     #      私钥，即使它改了本文件也一样（密钥只在受保护环境的 release

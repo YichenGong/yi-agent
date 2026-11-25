@@ -179,22 +179,21 @@ fn dispatch_ledgered(
         .get("request_id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
+        && is_write(method)
     {
-        if is_write(method) {
-            let ledger = crate::operations::OperationLedger::open(state_dir);
-            return match ledger.settle(request_id, method, params, || {
-                dispatch_in(service, state_dir, home, global, method, params)
-            }) {
-                Ok(crate::operations::Settled::Executed { result }) => Ok(result),
-                Ok(crate::operations::Settled::Replayed { result }) => Ok(result),
-                Ok(crate::operations::Settled::PreviouslyRejected { error }) => Err(error),
-                // 受理过但结论不可知：如实报告，不重跑。（重跑正是这条规则要防的。）
-                Ok(crate::operations::Settled::Unknown) => Err(format!(
-                    "request {request_id} was accepted but its outcome is unknown;                      query `board/operation` instead of retrying"
-                )),
-                Err(error) => Err(error.to_string()),
-            };
-        }
+        let ledger = crate::operations::OperationLedger::open(state_dir);
+        return match ledger.settle(request_id, method, params, || {
+            dispatch_in(service, state_dir, home, global, method, params)
+        }) {
+            Ok(crate::operations::Settled::Executed { result }) => Ok(result),
+            Ok(crate::operations::Settled::Replayed { result }) => Ok(result),
+            Ok(crate::operations::Settled::PreviouslyRejected { error }) => Err(error),
+            // 受理过但结论不可知：如实报告，不重跑。（重跑正是这条规则要防的。）
+            Ok(crate::operations::Settled::Unknown) => Err(format!(
+                "request {request_id} was accepted but its outcome is unknown;                      query `board/operation` instead of retrying"
+            )),
+            Err(error) => Err(error.to_string()),
+        };
     }
 
     dispatch_in(service, state_dir, home, global, method, params)

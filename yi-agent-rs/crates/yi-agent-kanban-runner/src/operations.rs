@@ -271,12 +271,12 @@ impl OperationLedger {
         error: Option<String>,
     ) -> Result<(), LedgerError> {
         let key = Self::key(method, params);
-        if let Some(existing) = self.lookup(request_id)? {
-            if existing.key != key {
-                return Err(LedgerError::Conflict(format!(
-                    "requestId {request_id:?} was already used with a different method or params"
-                )));
-            }
+        if let Some(existing) = self.lookup(request_id)?
+            && existing.key != key
+        {
+            return Err(LedgerError::Conflict(format!(
+                "requestId {request_id:?} was already used with a different method or params"
+            )));
         }
         self.upsert(Entry {
             request_id: request_id.to_string(),

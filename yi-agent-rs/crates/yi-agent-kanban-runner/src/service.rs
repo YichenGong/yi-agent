@@ -601,18 +601,18 @@ impl BoardService {
         }
 
         // 3) 合并安全记录：它绑定的会话仍是本项目的一张卡在执行。
-        if let Some(record) = crate::merge_attempt::read(&self.state_dir)? {
-            if let Some(thread_id) = record.thread_id.as_deref() {
-                insert(thread_id);
-            }
+        if let Some(record) = crate::merge_attempt::read(&self.state_dir)?
+            && let Some(thread_id) = record.thread_id.as_deref()
+        {
+            insert(thread_id);
         }
 
         // 4) 待办的续跑身份：那是「这条指令要投给谁」的既有绑定。
         for (_, kind, _, resume_thread) in &pending {
-            if *kind == PendingKind::ResumeForMerge {
-                if let Some(thread_id) = resume_thread.as_deref() {
-                    insert(thread_id);
-                }
+            if *kind == PendingKind::ResumeForMerge
+                && let Some(thread_id) = resume_thread.as_deref()
+            {
+                insert(thread_id);
             }
         }
 
@@ -636,10 +636,9 @@ impl BoardService {
                 PendingKind::ResumeForMerge => {
                     if let (Some(reported), Some(expected)) =
                         (result.thread_id.as_deref(), resume_thread.as_deref())
+                        && reported == expected
                     {
-                        if reported == expected {
-                            insert(reported);
-                        }
+                        insert(reported);
                     }
                 }
             }
