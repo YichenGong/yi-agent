@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::managed::ManagedGuard;
 use crate::manifest::{SupervisorManifest, load_manifests};
 
 /// 监督运行所需的目录布局。目录名对外固定，方便清单的占位展开。
@@ -120,16 +119,6 @@ impl ChildLog {
     }
 }
 
-/// 受管清单的启动命令来源。
-enum ManagedCommand {
-    /// 宿主构造的受管命令。
-    Managed(Command),
-    /// 非受管清单：沿用清单自己的 `command` + `args`。
-    Unmanaged,
-    /// 受管清单但宿主拒绝了启动。**不回退**到清单命令。
-    Refused,
-}
-
 /// 按清单 + 开关键托管子进程。生命周期与 daemon 一致。
 pub struct Supervisor {
     layout: Layout,
@@ -149,31 +138,6 @@ pub struct Supervisor {
     /// **刻意不是 `#[cfg(test)]`**：`tests/` 下的集成测试编译的是普通 lib，
     /// `cfg(test)` 字段在那里根本不存在，注入也就无从谈起。
     flags_path: Option<PathBuf>,
-    /// 受管模式：清单名 → 受管启动器。
-    ///
-    /// 命中的清单**不再**按它自己的 `command`/`args` 启动。清单是插件自述的
-    /// 快照，受管插件有签名与授权，按快照启动等于把摘要检查和授权检查一起
-    /// 绕过——一份被改过的清单就能把宿主指到任意可执行文件上。
-    ///
-    /// 未命中的清单保持原有行为：`Layout`/`Supervisor` 仍然不认识任何插件，
-    /// 受管与否由装配点决定。
-    managed: BTreeMap<String, ManagedGuard>,
-    /// 受管插件对应的项目。清单名本身不带项目信息，而授权正是按项目记的。
-    managed_projects: BTreeMap<String, yi_agent_plugins::ProjectId>,
-    /// 受管插件的常驻 argv（`--` 之后的参数）。
-    managed_argv: BTreeMap<String, Vec<std::ffi::OsString>>,
-    /// 受管模式下"现在真的有人要用"的插件集合。
-    ///
-    /// `None` means *no demand gate*: this supervisor serves a manual or legacy
-    /// runtime, where a switch that is on is the whole answer, and demanding a
-    /// frontend would change behaviour nobody asked to change. `Some(set)` means
-    /// managed: configuration says what *may* run, and this says what *must*.
-    ///
-    /// The distinction matters most at startup. A managed daemon that trusted the
-    /// switch alone would start every enabled plugin before any client had a chance
-    /// to ask for one, which is precisely the "background process nobody wanted"
-    /// the managed runtime exists to remove.
-    wanted: Option<std::collections::BTreeSet<String>>,
 }
 
 impl Supervisor {
@@ -185,62 +149,15 @@ impl Supervisor {
             spawned: None,
             spawned_log: None,
             flags_path: None,
-            managed: BTreeMap::new(),
-            managed_projects: BTreeMap::new(),
-            managed_argv: BTreeMap::new(),
-            wanted: None,
-        }
-    }
-
-    /// Serve managed plugins from a live demand set instead of from the switches.
-    ///
-    /// A switch stays the *permission*; demand is the reason. A plugin that is on but
-    /// not wanted must not run, and one that is wanted but off must not either --
-    /// the second is not a bug to paper over, it is the user's configuration.
-    pub fn with_wanted_plugins(mut self, wanted: impl IntoIterator<Item = String>) -> Self {
-        self.wanted = Some(wanted.into_iter().collect());
-        self
-    }
-
-    /// Replace the wanted set, as a demand snapshot arriving mid-life would.
-    pub fn set_wanted_plugins(&mut self, wanted: impl IntoIterator<Item = String>) {
-        if let Some(current) = self.wanted.as_mut() {
-            *current = wanted.into_iter().collect();
         }
     }
 
     /// Whether this manifest should run right now.
     ///
-    /// Two independent questions, both required: the switch is the user's
-    /// permission, and the wanted set is somebody actually waiting. Conflating them
-    /// in either direction is wrong -- "on" is not demand, and demand cannot
-    /// override "off".
+    /// The switch is the user's permission and the only input: a manifest whose
+    /// switch is off never runs.
     pub fn should_run(&self, manifest: &SupervisorManifest) -> bool {
-        if !self.desired_on(manifest) {
-            return false;
-        }
-        match self.wanted.as_ref() {
-            None => true,
-            Some(wanted) => wanted.contains(&manifest.name),
-        }
-    }
-
-    /// 把这个清单名改成受管启动。
-    ///
-    /// 装配点负责决定"哪些插件是受管的"。本 crate 不认识插件，也不该在
-    /// 这里硬编码任何一个名字。
-    pub fn with_managed(
-        mut self,
-        manifest_name: impl Into<String>,
-        guard: ManagedGuard,
-        project: yi_agent_plugins::ProjectId,
-        argv: impl IntoIterator<Item = std::ffi::OsString>,
-    ) -> Self {
-        let name = manifest_name.into();
-        self.managed.insert(name.clone(), guard);
-        self.managed_projects.insert(name.clone(), project);
-        self.managed_argv.insert(name, argv.into_iter().collect());
-        self
+        self.desired_on(manifest)
     }
 
     /// 从指定的 `flags.json` 读开关。测试用；生产用 [`Supervisor::new`]。
@@ -390,31 +307,6 @@ impl Supervisor {
     }
 
     fn ensure_running(&mut self, manifest: &SupervisorManifest) {
-        // 维护闸门**先**判，且每次 reconcile 都重新问。
-        //
-        // 判在"是否已在运行"之前是有意的：维护开始后应当把后端停下，而不是
-        // 等它自己崩。只看重启路径会留下一个正在写数据的进程，而迁移正是要
-        // 独占它。这里不缓存结论——IPC 通知丢过一次，缓存就会把"正在维护"
-        // 记成"没在维护"。
-        if let Some(guard) = self.managed.get(&manifest.name) {
-            match guard.blocks_launch() {
-                Ok(true) => {
-                    self.stop(&manifest.name, "maintenance transaction is open");
-                    return;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    // 读不到闸门状态时必须**保守**：不能因为"读失败"就当它是
-                    // 关着的，那会在迁移期间拉起后端。
-                    self.stop(
-                        &manifest.name,
-                        &format!("cannot read maintenance state: {error}"),
-                    );
-                    return;
-                }
-            }
-        }
-
         // 幂等：已有实例在 `query_socket` 上应答 → 不重复 spawn。
         // 这从源头消除「健康孤儿持锁 + 监督器不断补位」的空转循环。
         if self.answers(manifest) {
@@ -493,31 +385,13 @@ impl Supervisor {
             .map(Stdio::from)
             .unwrap_or_else(Stdio::null);
 
-        let mut command = match self.managed_command(manifest) {
-            // 受管插件：程序、argv 与保留环境变量全部由宿主决定。清单里的
-            // `command` 与 `args` **不参与**——它们是插件自述的快照，用它们
-            // 启动等于把摘要与授权检查一起绕过。
-            ManagedCommand::Managed(command) => command,
-            ManagedCommand::Refused => {
-                // 受管清单被拒绝时**不**退回清单命令：那会把一次被拒绝的
-                // 启动变成一次成功的启动，而拒绝的理由（无授权/维护中/
-                // 完整性不符）恰恰是最需要被看见的信息。
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "the managed launcher refused this plugin",
-                ));
-            }
-            ManagedCommand::Unmanaged => {
-                let args = manifest.expand_args(
-                    &self.layout.workdir,
-                    &self.layout.state_dir(&manifest.name),
-                    &self.layout.runtime_dir,
-                );
-                let mut command = Command::new(&manifest.command);
-                command.args(args);
-                command
-            }
-        };
+        let args = manifest.expand_args(
+            &self.layout.workdir,
+            &self.layout.state_dir(&manifest.name),
+            &self.layout.runtime_dir,
+        );
+        let mut command = Command::new(&manifest.command);
+        command.args(args);
 
         let child = command
             .current_dir(&self.layout.workdir)
@@ -528,40 +402,6 @@ impl Supervisor {
         self.spawned = Some(child);
         self.spawned_log = Some(log);
         Ok(())
-    }
-
-    /// 受管清单走宿主入口，其余清单沿用它们自己的 `command`。
-    ///
-    /// 失败时退化成"不启动"而不是"按清单启动"：`spawn_and_track` 会把
-    /// 错误写进日志，用户能看到"插件没起来"及其原因。悄悄回退到清单里的
-    /// `command` 会让一条被拒绝的启动变成一次成功的启动，那正是最坏的形状。
-    fn managed_command(&self, manifest: &SupervisorManifest) -> ManagedCommand {
-        let Some(guard) = self.managed.get(&manifest.name) else {
-            return ManagedCommand::Unmanaged;
-        };
-        let Some(project) = self.managed_projects.get(&manifest.name) else {
-            tracing::warn!(
-                plugin = %manifest.name,
-                "managed plugin has no project; refusing to launch it"
-            );
-            return ManagedCommand::Refused;
-        };
-        let argv = self
-            .managed_argv
-            .get(&manifest.name)
-            .cloned()
-            .unwrap_or_default();
-        match guard.command_in(project, &argv, &self.layout.workdir) {
-            Ok(command) => ManagedCommand::Managed(command),
-            Err(error) => {
-                tracing::warn!(
-                    plugin = %manifest.name,
-                    %error,
-                    "the managed launcher refused to start this plugin"
-                );
-                ManagedCommand::Refused
-            }
-        }
     }
 
     /// 停掉一个子进程并记下原因。
@@ -600,42 +440,6 @@ mod tests {
         let manifest = SupervisorManifest::parse(&json).unwrap();
         std::fs::write(dir.join(format!("{name}.json")), &json).unwrap();
         manifest
-    }
-
-    /// Managed means "installed" is not "needed".
-    ///
-    /// A managed daemon that started every enabled plugin would spawn background
-    /// processes before any client could ask for one -- the exact thing the managed
-    /// runtime removes. The switch still has to be on, though: demand is not a way
-    /// to override the user's configuration.
-    #[test]
-    fn a_managed_plugin_runs_only_when_a_client_wants_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = write_manifest(dir.path(), "demo", "");
-        let mut supervisor = Supervisor::new(Layout::for_workdir(dir.path()), "dev".to_string());
-
-        // No demand gate at all (manual/legacy): the switch alone decides.
-        supervisor.wanted = None;
-        assert!(
-            !supervisor.should_run(&manifest),
-            "the switch is off here, so nothing may run"
-        );
-
-        // A demand gate with an empty set: installed and switched on is still not
-        // enough.
-        supervisor.wanted = Some(std::collections::BTreeSet::new());
-        assert!(
-            !supervisor.should_run(&manifest),
-            "a switched-on plugin nobody asked for must not run"
-        );
-
-        // Wanted, but the switch is off: the user's configuration wins.
-        supervisor.desired_on(&manifest);
-        supervisor.wanted = Some(["demo".to_string()].into_iter().collect());
-        assert!(
-            !supervisor.should_run(&manifest),
-            "demand cannot override a switch the user turned off"
-        );
     }
 
     #[test]

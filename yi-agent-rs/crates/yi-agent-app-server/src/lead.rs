@@ -172,11 +172,11 @@ pub fn ensure_lead_meta_with_baseline(
     cwd: &Path,
     sandbox_baseline: Option<crate::session_sandbox::SandboxBaseline>,
 ) -> std::io::Result<(ThreadMeta, bool)> {
-    // 插件 worktree(见 [`crate::plugin_worktree`])不是项目:它没有组长,也绝不能
+    // 插件 worktree(见 [`crate::driver_worktree`])不是项目:它没有组长,也绝不能
     // 有。堵在**落盘侧**是唯一能止住幽灵组长的地方——真机上已经落错的那些
     // (`role:"lead"` 且 `driver_project: None`,只有路径这条线索)由 `is_lead_meta`
     // 在读时过滤。
-    if crate::plugin_worktree::is_plugin_worktree(cwd) {
+    if crate::driver_worktree::is_driver_worktree(cwd) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} is a plugin worktree, not a project", cwd.display()),
@@ -197,7 +197,6 @@ pub fn ensure_lead_meta_with_baseline(
     // 最早者,故此后所有读取都收敛到同一个;下面的复读让本次响应也以它为准。
     let now = chrono::Utc::now().timestamp_millis();
     let meta = ThreadMeta {
-        plugin_bindings: Vec::new(),
         thread_id: format!("thread-lead-{}", uuid::Uuid::new_v4()),
         cwd: cwd.display().to_string(),
         model: String::new(), // 空 = 跟随全局默认,与「损坏重建」同款兜底
@@ -354,7 +353,7 @@ impl Tool for AskLeadTool {
 
     fn metadata(&self) -> ToolMetadata {
         ToolMetadata {
-            source: ToolSource::Plugin {
+            source: ToolSource::Extension {
                 name: "lead".to_string(),
             },
             requires_confirmation: false,
@@ -522,7 +521,6 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let store = ThreadStore::new(&project);
         let mut existing = ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: "thread-existing-lead".into(),
             cwd: project.display().to_string(),
             model: String::new(),

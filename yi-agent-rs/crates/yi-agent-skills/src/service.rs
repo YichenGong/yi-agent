@@ -52,7 +52,7 @@ impl SkillsService {
             path: root.path,
             scope: SkillScope::Managed,
             source: SkillSource::Managed {
-                plugin: root.plugin,
+                provider: root.provider,
                 version: root.version,
             },
         }));

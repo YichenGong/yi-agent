@@ -1,8 +1,7 @@
-//! 监督插件的胶水：把清单/开关驱动的进程管理，接上 daemon 的插件转发表。
+//! 托管子进程的监督胶水：把清单/开关驱动的进程管理接到宿主生命周期上。
 //!
-//! 机制本身在 `yi-agent-supervisors`（扫清单、按开关起停子进程），转发表本身在
-//! `yi-agent-store::ipc`（`register_plugin_sockets`）。这里只负责把两者接起来，
-//! 并规定**谁**该调用它：成功启动了 daemon 的那个进程。
+//! 机制本身在 `yi-agent-supervisors`（扫清单、按开关起停子进程）。这里规定
+//! **谁**该调用它：成功启动了 daemon 的那个进程。
 //!
 //! 之所以放在本 crate：`yi-agent`（TUI 与 `daemon serve`）与 `yi-agent-subagent`
 //! （桌面路径）都以它为上游依赖，放这里两端能共用且不成环。
@@ -21,54 +20,7 @@ pub struct SuperviseHandle {
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     supervising: bool,
-    /// The demand set this supervisor lives under, when it is managed.
-    ///
-    /// `None` for manual and legacy runtimes: the switch alone decides there, and
-    /// introducing demand would change behaviour that was never part of the managed
-    /// contract. A managed runtime gets `Some(shared set)` and can be told, from
-    /// anywhere in the process, that the set has changed.
-    wanted: Option<std::sync::Arc<WantedPlugins>>,
 }
-
-/// The wanted-plugin set, shared between whoever learns about demand and the
-/// supervisor thread that acts on it.
-///
-/// A lock rather than a channel because the supervisor reads it once per reconcile
-/// tick: a queue would need draining rules, and a missed message would leave a
-/// plugin running (or not) for a whole tick. The set is small and read often, which
-/// is what a mutex is for.
-#[derive(Debug, Default)]
-pub struct WantedPlugins {
-    inner: std::sync::Mutex<std::collections::BTreeSet<String>>,
-}
-
-impl WantedPlugins {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Replace the whole set, as a snapshot from the guardian does.
-    ///
-    /// A snapshot rather than a delta: a client that reconnects has no way to apply
-    /// changes it never saw, and the guardian is the one place that knows the full
-    /// answer.
-    pub fn replace(&self, wanted: impl IntoIterator<Item = String>) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = wanted.into_iter().collect();
-    }
-
-    pub fn snapshot(&self) -> Vec<String> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.iter().cloned().collect()
-    }
-}
-
 impl SuperviseHandle {
     /// 本进程是否真的在监督（用于测试与调用点自检）。
     pub fn is_supervising(&self) -> bool {
@@ -88,14 +40,6 @@ impl SuperviseHandle {
     /// 显式停止。等价于把它 drop 掉，只为让调用点读起来有意图。
     pub fn stop(mut self) {
         self.shutdown();
-    }
-
-    /// The demand set this supervisor is serving, when it is managed.
-    ///
-    /// Exposed so the code that learns about demand has one handle to publish
-    /// through instead of threading a second value alongside this one.
-    pub fn wanted(&self) -> Option<&std::sync::Arc<WantedPlugins>> {
-        self.wanted.as_ref()
     }
 }
 
@@ -155,7 +99,6 @@ pub fn idle() -> SuperviseHandle {
         stop: Arc::new(AtomicBool::new(false)),
         join: None,
         supervising: false,
-        wanted: None,
     }
 }
 
@@ -218,21 +161,6 @@ pub fn serve_without_manifest_refresh(
 ) -> SuperviseHandle {
     serve_inner(workdir, runtime_dir, flags_path, build_kind, None)
 }
-
-/// [`serve_managed`] without the manifest refresh, for tests that start fake plugins.
-///
-/// Same reasoning as [`serve_without_manifest_refresh`]: the fake children ignore
-/// their argv, so treating them as manifests would both write a false marker and
-/// burn the whole description budget waiting for an answer that never comes.
-pub fn serve_managed_without_manifest_refresh(
-    workdir: &Path,
-    runtime_dir: &Path,
-    wanted: std::sync::Arc<WantedPlugins>,
-    build_kind: Option<&str>,
-) -> SuperviseHandle {
-    serve_inner_with_demand(workdir, runtime_dir, None, build_kind, None, Some(wanted))
-}
-
 /// [`serve_with_environment`], but with the startup description budget spelled out.
 ///
 /// Same rule as [`serve_without_manifest_refresh`]: a seam for tests, not a
@@ -259,40 +187,6 @@ pub fn serve_with_manifest_budget(
         Some(describe_timeout),
     )
 }
-
-/// The managed entry point: plugins run only while somebody wants them.
-///
-/// A separate function rather than another parameter on [`serve`] because the two
-/// are different contracts, not two settings of one. A manual runtime's supervisor
-/// answers "which plugins are switched on", and changing that answer would break
-/// installs that never opted into managed lifecycle. This one answers "which
-/// plugins does a client need right now", and returns the handle that lets the
-/// caller publish a new answer as demand comes and goes.
-pub fn serve_managed(
-    workdir: &Path,
-    runtime_dir: &Path,
-    wanted: std::sync::Arc<WantedPlugins>,
-) -> SuperviseHandle {
-    serve_managed_with(workdir, runtime_dir, wanted, None)
-}
-
-/// [`serve_managed`] with the startup description budget spelled out.
-pub fn serve_managed_with(
-    workdir: &Path,
-    runtime_dir: &Path,
-    wanted: std::sync::Arc<WantedPlugins>,
-    describe_timeout: Option<std::time::Duration>,
-) -> SuperviseHandle {
-    serve_inner_with_demand(
-        workdir,
-        runtime_dir,
-        None,
-        None,
-        describe_timeout,
-        Some(wanted),
-    )
-}
-
 fn serve_inner(
     workdir: &Path,
     runtime_dir: &Path,
@@ -300,29 +194,6 @@ fn serve_inner(
     build_kind: Option<&str>,
     // The startup description budget; `None` means "do not refresh at all".
     describe_timeout: Option<std::time::Duration>,
-) -> SuperviseHandle {
-    serve_inner_with_demand(
-        workdir,
-        runtime_dir,
-        flags_path,
-        build_kind,
-        describe_timeout,
-        None,
-    )
-}
-
-/// [`serve_inner`] with the demand set decided *before* the thread starts.
-///
-/// That ordering is the requirement, not a detail: the first reconcile happens
-/// inside the spawned thread, so a gate installed after the spawn would leave that
-/// first pass ungated -- and an ungated first pass starts every switched-on plugin.
-fn serve_inner_with_demand(
-    workdir: &Path,
-    runtime_dir: &Path,
-    flags_path: Option<std::path::PathBuf>,
-    build_kind: Option<&str>,
-    describe_timeout: Option<std::time::Duration>,
-    wanted: Option<std::sync::Arc<WantedPlugins>>,
 ) -> SuperviseHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
@@ -334,59 +205,46 @@ fn serve_inner_with_demand(
     let kind = build_kind
         .map(str::to_string)
         .unwrap_or_else(|| yi_agent_flags::build_kind().to_string());
-    let thread_wanted = wanted.as_ref().map(std::sync::Arc::clone);
     let join = std::thread::spawn(move || {
-        drive_supervision_with(
-            layout,
-            &scope,
-            kind,
-            flags_path,
-            thread_wanted,
-            &flag,
-            |dir, stop| {
-                // 先校准清单再进循环。
-                //
-                // 清单是**安装那一刻**的快照，插件升级后没有任何东西会刷新它。旧快照
-                // 会让新逻辑读旧结论（`stop_when_disabled` 就是这样：用户关掉开关、进程
-                // 却还在跑，界面上也看不出原因）。放在循环外只做一次：自述要起子进程，
-                // 每 500ms 跑一遍是浪费；而"装完就改清单"的窗口由安装路径自己覆盖。
-                //
-                // 停止请求必须传进去：一次卡住的自述会让 handle 的 join 白等满
-                // 15 秒（后代持写端时更久）。刷新在 catch 之内，所以它在展开路上
-                // 留下的资源也由执行器的 guard 收口。
-                if let Some(describe_timeout) = describe_timeout {
-                    yi_agent_supervisors::refresh::refresh_and_log_with_budget(
-                        dir,
-                        describe_timeout,
-                        || stop.load(Ordering::SeqCst),
-                    );
-                }
-            },
-        );
+        drive_supervision_file(layout, &scope, kind, flags_path, &flag, |dir, stop| {
+            // 先校准清单再进循环。
+            //
+            // 清单是**安装那一刻**的快照，插件升级后没有任何东西会刷新它。旧快照
+            // 会让新逻辑读旧结论（`stop_when_disabled` 就是这样：用户关掉开关、进程
+            // 却还在跑，界面上也看不出原因）。放在循环外只做一次：自述要起子进程，
+            // 每 500ms 跑一遍是浪费；而"装完就改清单"的窗口由安装路径自己覆盖。
+            //
+            // 停止请求必须传进去：一次卡住的自述会让 handle 的 join 白等满
+            // 15 秒（后代持写端时更久）。刷新在 catch 之内，所以它在展开路上
+            // 留下的资源也由执行器的 guard 收口。
+            if let Some(describe_timeout) = describe_timeout {
+                yi_agent_supervisors::refresh::refresh_and_log_with_budget(
+                    dir,
+                    describe_timeout,
+                    || stop.load(Ordering::SeqCst),
+                );
+            }
+        });
     });
     SuperviseHandle {
         stop,
         join: Some(join),
         supervising: true,
-        wanted,
     }
 }
 
 /// 监督线程的主体：刷新（可注入，便于测 panic 路由）→ 对账循环 → 收口。
 ///
 /// `catch_unwind` 的位置**不在测试分支里**：真实刷新和生产对账循环共用同一条
-/// 展开保护，所以「刷新 panic 时清掉本项目的路由」不是只在测试里成立的行为。
+/// 展开保护，所以「刷新 panic 时监督线程不拖垮宿主」不是只在测试里成立的行为。
 /// The supervision thread: refresh, reconcile on a timer, then clean up.
-///
-/// `wanted` is `None` for a manual or legacy runtime, where the switch alone decides
-/// -- the historical contract, which this function must not quietly change -- and
-/// `Some(shared set)` for a managed one.
-fn drive_supervision_with(
+fn drive_supervision_file(
     layout: Layout,
-    scope: &Path,
+    // 项目作用域。转发表已随插件平台删除，本线程不再发布路由，但参数保留是为了
+    // 让调用点与测试的 intent（「这个线程服务哪个项目」）一目了然。
+    _scope: &Path,
     kind: String,
     flags_path: Option<std::path::PathBuf>,
-    wanted: Option<std::sync::Arc<WantedPlugins>>,
     flag: &AtomicBool,
     refresh: impl FnOnce(&Path, &AtomicBool),
 ) {
@@ -398,34 +256,14 @@ fn drive_supervision_with(
         if let Some(path) = flags_path {
             supervisor = supervisor.with_flags_path(path);
         }
-        if wanted.is_some() {
-            // Start empty: a managed daemon that started every switched-on plugin
-            // before any client asked would recreate the background load the managed
-            // runtime exists to remove.
-            supervisor = supervisor.with_wanted_plugins(std::iter::empty());
-        }
         while !flag.load(Ordering::SeqCst) {
-            if let Some(wanted) = wanted.as_ref() {
-                // A snapshot, so a reconcile always acts on one coherent answer
-                // rather than on whatever half of a change it happened to see.
-                supervisor.set_wanted_plugins(wanted.snapshot());
-            }
             supervisor.reconcile();
-            // 转发表只有运行中的、且声明了 query_socket 的插件才该出现；
-            // 每轮整体替换**本项目的分区**，停止或未声明的插件自然消失，
-            // 其他项目的路由不受影响。
-            yi_agent_store::ipc::register_plugin_sockets(scope, supervisor.query_sockets());
             std::thread::sleep(RECONCILE_INTERVAL);
         }
-        // 已经没有在跑的东西了，也就不该留下任何可转发的路由。
-        yi_agent_store::ipc::clear_plugin_sockets(scope);
         supervisor.stop_all();
     }));
     if outcome.is_err() {
-        tracing::error!("plugin supervision loop panicked; plugins are no longer supervised");
-        // 表里可能还留着本进程登记过的路由，清掉免得指向死 socket。只清本项目的
-        // 分区：其他项目的监督线程仍在跑，它们的路由不该被这里擦掉。
-        yi_agent_store::ipc::clear_plugin_sockets(scope);
+        tracing::error!("supervision loop panicked; supervised processes are no longer managed");
     }
 }
 
@@ -445,14 +283,10 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    /// The forwarding table is one process-wide static, and every `serve()` in
-    /// this module publishes to it. Running these tests in parallel would let
-    /// one supervisor's round overwrite another's, so they take turns.
-    ///
-    /// In production several supervisors **do** share the process (the desktop
-    /// app-server hosts one daemon per project), which is exactly why the table
-    /// is partitioned by project: publications from one project cannot reach
-    /// another's routes. The lock here only isolates assertions.
+    /// Several supervisors **do** share the process in production (the desktop
+    /// app-server hosts one daemon per project), and these tests start real child
+    /// processes. Running them in parallel would let one test's `exclusive` fixture
+    /// directory disappear under another's reconcile pass, so they take turns.
     static TABLE: Mutex<()> = Mutex::new(());
 
     fn exclusive() -> std::sync::MutexGuard<'static, ()> {
@@ -555,21 +389,27 @@ mod tests {
         false
     }
 
-    /// 本项目在转发表里的分区 key：与 `serve` 发布时用的是同一个值。
+    /// 本项目的 runtime 目录：`serve` 拿它当监督线程的项目身份。
     fn scope_of(workdir: &Path) -> PathBuf {
         Layout::for_workdir(workdir).runtime_dir
     }
 
-    /// 清掉可能由别的测试留下的路由，让断言只反映本次监督。
-    fn clear_table(workdir: &Path) {
-        yi_agent_store::ipc::clear_plugin_sockets(&scope_of(workdir));
+    /// 子进程是否还活着。`kill(pid, 0)` 只探存在性，不发信号。
+    fn pids_alive(marker: &Path) -> bool {
+        let Ok(raw) = std::fs::read_to_string(marker) else {
+            return false;
+        };
+        let Ok(pid) = raw.trim().parse::<i32>() else {
+            return false;
+        };
+        // SAFETY: signal 0 performs the permission/existence check only.
+        unsafe { libc::kill(pid, 0) == 0 }
     }
 
     #[test]
     fn a_served_project_starts_its_switched_on_child() {
         let _guard = exclusive();
         let dir = tempfile::tempdir().unwrap();
-        clear_table(dir.path());
         let marker = dir.path().join("child.pid");
         let (_child, flags) = armed_project(dir.path(), &marker);
 
@@ -581,104 +421,10 @@ mod tests {
         );
         handle.stop();
     }
-
-    /// A managed daemon must not start plugins nobody has asked for yet.
-    ///
-    /// This is the whole point of the demand gate, and the startup window is where
-    /// it is easiest to get wrong: the first reconcile happens inside the spawned
-    /// thread, so a gate installed after the spawn would leave exactly that first
-    /// pass ungated. A switched-on manifest plus an empty demand set must therefore
-    /// produce no child, and publishing demand must then start it.
-    #[test]
-    fn a_managed_supervisor_starts_nothing_until_demand_arrives() {
-        let _guard = exclusive();
-        let dir = tempfile::tempdir().unwrap();
-        clear_table(dir.path());
-        let marker = dir.path().join("child.pid");
-        let (_child, flags) = armed_project(dir.path(), &marker);
-
-        let wanted = std::sync::Arc::new(WantedPlugins::new());
-        let handle = serve_inner_with_demand(
-            dir.path(),
-            &scope_of(dir.path()),
-            Some(flags),
-            Some("dev"),
-            None,
-            Some(std::sync::Arc::clone(&wanted)),
-        );
-
-        // Give the loop several ticks: "nothing started" must be a stable fact, not
-        // a race won by asserting early.
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(
-            !marker.exists(),
-            "a switched-on plugin with no demand must not start"
-        );
-
-        wanted.replace(["demo".to_string()]);
-        assert!(
-            wait_for(&marker, SETTLE_BUDGET),
-            "demand must start the plugin the client asked for"
-        );
-
-        // Dropping demand must stop it again: the managed contract is that the
-        // process lives exactly as long as somebody needs it.
-        wanted.replace(std::iter::empty());
-        let gone = {
-            let deadline = Instant::now() + SETTLE_BUDGET;
-            while Instant::now() < deadline {
-                if yi_agent_store::ipc::plugin_socket_for(&scope_of(dir.path()), "demo").is_none() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            yi_agent_store::ipc::plugin_socket_for(&scope_of(dir.path()), "demo").is_none()
-        };
-        assert!(gone, "withdrawing demand must stop the plugin");
-        handle.stop();
-    }
-
-    #[test]
-    fn stopping_clears_the_forwarding_table() {
-        let _guard = exclusive();
-        let dir = tempfile::tempdir().unwrap();
-        clear_table(dir.path());
-        let marker = dir.path().join("child.pid");
-        let (_child, flags) = armed_project(dir.path(), &marker);
-
-        let handle = serve_armed(dir.path(), &flags);
-        assert!(wait_for(&marker, SETTLE_BUDGET));
-        // 运行中：清单声明了 query_socket 且进程在跑，路由必须出现。
-        // （先证明"表里本来有东西"，否则"停后被清空"是句空话。）
-        let registered = {
-            let deadline = Instant::now() + SETTLE_BUDGET;
-            while Instant::now() < deadline {
-                if yi_agent_store::ipc::plugin_socket_for(&scope_of(dir.path()), "demo").is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            yi_agent_store::ipc::plugin_socket_for(&scope_of(dir.path()), "demo")
-        };
-        assert!(
-            registered.is_some(),
-            "a running, socket-declaring plugin must be routable"
-        );
-
-        handle.stop();
-
-        // 停止后不得留下任何可转发的路由：否则请求会打到已死的 socket。
-        assert!(
-            yi_agent_store::ipc::plugin_socket_for(&scope_of(dir.path()), "demo").is_none(),
-            "the table must be empty after the supervisor stops"
-        );
-    }
-
     #[test]
     fn an_idle_handle_does_not_supervise() {
         let _guard = exclusive();
         let dir = tempfile::tempdir().unwrap();
-        clear_table(dir.path());
         let marker = dir.path().join("child.pid");
         let (_child, _flags) = armed_project(dir.path(), &marker);
 
@@ -699,7 +445,6 @@ mod tests {
     fn the_rule_supervises_only_what_this_process_started() {
         let _guard = exclusive();
         let owned_dir = tempfile::tempdir().unwrap();
-        clear_table(owned_dir.path());
         let owned_marker = owned_dir.path().join("child.pid");
         let (_owned_child, owned_flags) = armed_project(owned_dir.path(), &owned_marker);
 
@@ -713,7 +458,6 @@ mod tests {
         owned.stop();
 
         let borrowed_dir = tempfile::tempdir().unwrap();
-        clear_table(borrowed_dir.path());
         let borrowed_marker = borrowed_dir.path().join("child.pid");
         let (_borrowed_child, _borrowed_flags) =
             armed_project(borrowed_dir.path(), &borrowed_marker);
@@ -734,32 +478,24 @@ mod tests {
     fn dropping_the_handle_stops_supervision() {
         let _guard = exclusive();
         let dir = tempfile::tempdir().unwrap();
-        clear_table(dir.path());
         let marker = dir.path().join("child.pid");
         let (_child, flags) = armed_project(dir.path(), &marker);
 
         {
             let handle = serve_armed(dir.path(), &flags);
             assert!(wait_for(&marker, SETTLE_BUDGET));
-            // 路由在每轮对账末尾登记，与子进程写 marker 有竞态，所以轮询等它出现，
-            // 而不是假定"子进程一起来路由就到"。
-            let deadline = Instant::now() + SETTLE_BUDGET;
-            while Instant::now() < deadline
-                && yi_agent_store::ipc::plugin_socket_for(&scope_of(dir.path()), "demo").is_none()
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(
-                yi_agent_store::ipc::plugin_socket_for(&scope_of(dir.path()), "demo").is_some(),
-                "the route should be registered while the supervisor runs"
-            );
+            assert!(pids_alive(&marker), "the supervised child must be running");
             drop(handle); // 不调用 stop()，只靠 Drop
         }
 
-        // Drop 之后转发表必须已被清空：生命周期不依赖调用点的纪律。
+        // Drop 之后子进程必须已经不在：生命周期不依赖调用点的纪律。
+        let deadline = Instant::now() + SETTLE_BUDGET;
+        while Instant::now() < deadline && pids_alive(&marker) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
-            yi_agent_store::ipc::plugin_socket_for(&scope_of(dir.path()), "demo").is_none(),
-            "dropping the handle must clear the forwarding table"
+            !pids_alive(&marker),
+            "dropping the handle must stop the supervised child"
         );
     }
 
@@ -767,7 +503,6 @@ mod tests {
     fn a_project_without_manifests_is_harmless() {
         let _guard = exclusive();
         let dir = tempfile::tempdir().unwrap();
-        clear_table(dir.path());
         std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
 
         let handle = serve(dir.path(), &scope_of(dir.path()));
@@ -775,58 +510,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         handle.stop();
     }
-
-    /// 真实故障场景的回归：一个进程同时监督多个项目。
-    ///
-    /// 桌面 app-server 会为它碰过的每个项目起一个 daemon 和一个监督线程，而
-    /// 只有装了插件的那个项目有清单，其余项目每 500ms 发布一次空表。这些空表
-    /// 曾是**全局**替换，把看板的路由反复抹掉，于是查询在"能读到"和"插件未
-    /// 运行"之间抖动。
-    ///
-    /// 这里让两个项目真正并发跑满多轮：有插件的那个必须自始至终可路由。
-    #[test]
-    fn a_bare_project_supervising_beside_a_plugin_project_keeps_the_route() {
-        let _guard = exclusive();
-        let plugin_project = tempfile::tempdir().unwrap();
-        let bare_project = tempfile::tempdir().unwrap();
-        clear_table(plugin_project.path());
-        clear_table(bare_project.path());
-
-        let marker = plugin_project.path().join("child.pid");
-        let (_child, flags) = armed_project(plugin_project.path(), &marker);
-        // 没有 `.yi-agent/supervisors`：与桌面端那些从未装过插件的项目一致。
-        std::fs::create_dir_all(bare_project.path().join(".yi-agent")).unwrap();
-
-        let plugin_scope = scope_of(plugin_project.path());
-        let with_plugin = serve_armed(plugin_project.path(), &flags);
-        let bare = serve(bare_project.path(), &scope_of(bare_project.path()));
-
-        // 等到路由出现，然后跨过好几个对账周期持续观察：只要有任意一拍被
-        // 抹掉，就说明空表仍然在越权清别人的分区。
-        let deadline = Instant::now() + SETTLE_BUDGET;
-        while Instant::now() < deadline
-            && yi_agent_store::ipc::plugin_socket_for(&plugin_scope, "demo").is_none()
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            yi_agent_store::ipc::plugin_socket_for(&plugin_scope, "demo").is_some(),
-            "the plugin project must be routable"
-        );
-
-        let watched = Instant::now() + Duration::from_millis(1200);
-        while Instant::now() < watched {
-            assert!(
-                yi_agent_store::ipc::plugin_socket_for(&plugin_scope, "demo").is_some(),
-                "a neighbouring project's empty reconcile must not erase this route"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
-
-        bare.stop();
-        with_plugin.stop();
-    }
-
     // -----------------------------------------------------------------------
     // 真实刷新入口的停机验收（Task 3）
     // -----------------------------------------------------------------------
@@ -843,10 +526,6 @@ mod tests {
         let flags = fixture.arm_flags();
         let before = std::fs::read(&a.stored).unwrap();
         let scope = scope_of(fixture.workdir());
-        yi_agent_store::ipc::register_plugin_sockets(
-            &scope,
-            vec![("a".into(), a.query_socket.clone())],
-        );
         let handle = serve_with_environment(fixture.workdir(), &scope, Some(flags), Some("dev"));
         // 先证明 child 真的进入了自述阶段，再要求停止——否则这条用例可能在
         // 「还没来得及卡住」就通过。
@@ -875,10 +554,6 @@ mod tests {
             std::fs::read(&a.stored).unwrap(),
             before,
             "a cancelled description must leave the stored manifest alone"
-        );
-        assert!(
-            yi_agent_store::ipc::plugin_socket_for(&scope, "a").is_none(),
-            "this project's routes must be cleared on the way out"
         );
         assert!(!b.manifest_marker.exists(), "later plugins must not start");
         assert!(!b.run_marker.exists());
@@ -937,19 +612,9 @@ mod tests {
         assert!(parsed.stop_when_disabled);
         assert_eq!(std::fs::read(&a.stored).unwrap(), a_before);
 
-        // 路由必须真的可查询：连上去发一条请求，而不是只看文件存在。
-        let socket = {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                if let Some(path) = yi_agent_store::ipc::plugin_socket_for(&scope, "b") {
-                    break path;
-                }
-                assert!(Instant::now() < deadline, "b never became routable");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
+        // 必须真的可查询：连上去发一条请求，而不是只看 marker 存在。
         assert_eq!(
-            probe_plugin(&socket),
+            probe_plugin(&b.query_socket),
             serde_json::json!({"ok": true}),
             "the route must answer a real request"
         );
@@ -972,80 +637,5 @@ mod tests {
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         serde_json::from_str(line.trim()).expect("the plugin answers JSON")
-    }
-
-    /// 刷新 panic 时只清本项目的路由，别的项目不受影响。
-    #[test]
-    fn refresh_panic_clears_only_its_project_routes() {
-        let _guard = exclusive();
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let a_scope = scope_of(a.path());
-        let b_scope = scope_of(b.path());
-        yi_agent_store::ipc::register_plugin_sockets(
-            &a_scope,
-            [("a".to_owned(), a.path().join("a.sock"))]
-                .into_iter()
-                .collect(),
-        );
-        yi_agent_store::ipc::register_plugin_sockets(
-            &b_scope,
-            [("b".to_owned(), b.path().join("b.sock"))]
-                .into_iter()
-                .collect(),
-        );
-        drive_supervision_with(
-            Layout::for_workdir(a.path()),
-            &a_scope,
-            "dev".into(),
-            None,
-            None,
-            &AtomicBool::new(true),
-            |_, _| panic!("injected refresh panic"),
-        );
-        assert!(
-            yi_agent_store::ipc::plugin_socket_for(&a_scope, "a").is_none(),
-            "a panicking refresh must still clear this project's routes"
-        );
-        assert_eq!(
-            yi_agent_store::ipc::plugin_socket_for(&b_scope, "b"),
-            Some(b.path().join("b.sock")),
-            "another project's routes must survive"
-        );
-        yi_agent_store::ipc::clear_plugin_sockets(&b_scope);
-    }
-
-    /// 已经在停止、且没有走过任何对账时，收口分支仍要清本项目路由。
-    #[test]
-    fn an_already_stopped_loop_clears_its_project_routes() {
-        let _guard = exclusive();
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let a_scope = scope_of(a.path());
-        let b_scope = scope_of(b.path());
-        yi_agent_store::ipc::register_plugin_sockets(
-            &a_scope,
-            [("a".to_owned(), a.path().join("a.sock"))]
-                .into_iter()
-                .collect(),
-        );
-        yi_agent_store::ipc::register_plugin_sockets(
-            &b_scope,
-            [("b".to_owned(), b.path().join("b.sock"))]
-                .into_iter()
-                .collect(),
-        );
-        drive_supervision_with(
-            Layout::for_workdir(a.path()),
-            &a_scope,
-            "dev".into(),
-            None,
-            None,
-            &AtomicBool::new(true),
-            |_, _| {},
-        );
-        assert!(yi_agent_store::ipc::plugin_socket_for(&a_scope, "a").is_none());
-        assert!(yi_agent_store::ipc::plugin_socket_for(&b_scope, "b").is_some());
-        yi_agent_store::ipc::clear_plugin_sockets(&b_scope);
     }
 }

@@ -38,14 +38,6 @@ export interface LeaseDeps {
   activeProject: string | null;
   /** Every known thread's project and status. */
   threads: ReadonlyArray<{ cwd: string; status?: string }>;
-  /**
-   * Projects with a plugin view on screen.
-   *
-   * A board-only window has no thread, so this is the only reason its project is
-   * wanted at all. Omitting it would make the plugin wait for a runtime nobody
-   * kept alive.
-   */
-  pluginProjects?: ReadonlyArray<string>;
   /** A value that changes whenever the wanted set may have changed. */
   revision: string;
 }
@@ -307,7 +299,6 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
       wantedProjects({
         activeProject: deps.activeProject,
         threads: deps.threads,
-        pluginProjects: deps.pluginProjects,
       }),
     );
     // A held-but-blocked project must be acquirable again when the user asks,
@@ -319,7 +310,6 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
     const decision: LeaseDecision = leaseDecision({
       activeProject: deps.activeProject,
       threads: deps.threads,
-      pluginProjects: deps.pluginProjects,
       owned: ownedForDecision,
     });
     wanted.current = wantedNow;

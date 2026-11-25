@@ -5989,7 +5989,7 @@ mod tests {
     /// 条目能反序列化成 `DriverResult`。插件若改字段名，这两条就红——否则宿主
     /// `parse_action` 会悄悄回 `None`，或插件的 `DriverResult` 反序列化失败。
     const DRIVER_CONTRACT: &str =
-        include_str!("../../../../contracts/fixtures/driver-protocol.json");
+        include_str!("../../../../../yi-agent-rs/contracts/fixtures/driver-protocol.json");
 
     /// 契约里的**请求**字段名，插件手工解析 `driver/next` 参数时认的就是它们
     /// （`dispatch.rs`）。宿主改了发出侧的名字，这条会红。

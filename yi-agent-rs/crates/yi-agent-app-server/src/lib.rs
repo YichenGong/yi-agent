@@ -10,6 +10,7 @@ pub mod image_upload;
 pub mod lead;
 // 组长的写通道（lead→thread 的「取消 / 打回」），完全由 `build_runtime_tooling`
 // 注册的两个组长工具与主循环的 `select!` 消费分支接线。
+pub(crate) mod driver_worktree;
 pub mod flags_rpc;
 pub(crate) mod lead_control;
 pub mod lead_gate;
@@ -22,9 +23,6 @@ pub mod model_rpc;
 pub mod onboarding_rpc;
 pub mod pair_uri;
 pub mod pairing;
-pub mod plugin_gate;
-pub mod plugin_manager;
-pub(crate) mod plugin_worktree;
 /// 插件被自己的 flag 关掉的判定。与 `lead_gate` 同一手法：构造点算一次。
 pub(crate) mod power_busy;
 pub(crate) mod power_guard;

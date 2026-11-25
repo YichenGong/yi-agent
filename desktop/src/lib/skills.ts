@@ -1,18 +1,18 @@
 /**
- * 桌面与宿主之间的 skill 通道。形状与 `PluginRpc` / `ModelRpc` 一致。
+ * 桌面与宿主之间的 skill 通道。形状与 `ModelRpc` / `McpCall` 一致。
  *
  * 服务端返回的字段名保持原样（`groups` / `skills` / `roots` 与 `scope`），本模块
  * 只做一次形状收敛：坏行丢掉、缺失字段补空，绝不把半成品往下传——面板宁可少列，
- * 也不能因为一条脏数据整页崩掉（与 `pluginSettings.ts` 的 `parseDays` 同一取向）。
+ * 也不能因为一条脏数据整页崩掉（与 `mcp.ts` 的 `parseServers` 同一取向）。
  */
 export type SkillsRpc = <T = unknown>(method: string, params: unknown) => Promise<T>;
 
 /**
- * 非泛型的宿主/测试接缝（与 `PluginsCall` 同形的写法）。
+ * 非泛型的宿主/测试接缝（与 `McpCall` 同形的写法）。
  *
  * `SkillsRpc` 的「调用方自选返回类型」在编译期很好用，但 `vi.fn(async () => ...)`
  * 推断不出泛型函数，直接赋给 `SkillsRpc` 会报 TS2322。测试与宿主用这个非泛型形状，
- * 面板内部一次性断言补回泛型能力——与 `SettingsPluginsTab` 的既有做法一致。
+ * 面板内部一次性断言补回泛型能力——与 `SettingsMcpTab` 的既有做法一致。
  */
 export type SkillsCall = (method: string, params: unknown) => Promise<unknown>;
 

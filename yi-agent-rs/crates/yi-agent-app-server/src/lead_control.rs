@@ -211,7 +211,7 @@ async fn run_control(
     }
 }
 
-/// 两个写工具的元数据：与 `lead_remember` 同源（`ToolSource::Plugin { name: "lead" }`），
+/// 两个写工具的元数据：与 `lead_remember` 同源（`ToolSource::Extension { name: "lead" }`），
 /// `requires_confirmation: false`（后台无人值守时若需批准，功能就废了，spec §6）。
 /// **不设** `read_only`——它们是写动作。
 fn lead_control_metadata() -> ToolMetadata {

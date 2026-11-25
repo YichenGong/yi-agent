@@ -175,24 +175,11 @@ describe("acquire results are not leases", () => {
   });
 });
 
-describe("a plugin view is demand for its project", () => {
-  it("makes the project wanted before any thread exists", () => {
-    // A board-only view has no thread, so nothing else would ask for a runtime.
-    // Without this the plugin could never be started: the view waits for a
-    // service that no lease keeps alive.
-    const wanted = wantedProjects({
-      activeProject: null,
-      threads: [],
-      pluginProjects: ["/p/a"],
-    });
-    expect(wanted).toEqual(["/p/a"]);
-  });
-
+describe("a project is wanted only for a reason", () => {
   it("still ignores projects that only appear in the index", () => {
     const wanted = wantedProjects({
       activeProject: null,
       threads: [{ cwd: "/p/a", status: "idle" }],
-      pluginProjects: [],
     });
     expect(wanted).toEqual([]);
   });

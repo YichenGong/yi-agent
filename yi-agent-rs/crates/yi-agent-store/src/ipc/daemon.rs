@@ -370,10 +370,6 @@ impl Daemon {
                     IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
                 })?;
         }
-        // A fresh daemon starts with no plugin routes; the supervisor republishes
-        // them as soon as it reconciles. Only this project's routes are dropped:
-        // another project's daemon in the same process keeps serving.
-        clear_plugin_sockets(runtime_dir);
         // The socket now lives under the instance home, in a directory nothing else
         // creates; without it the bind fails with ENOENT, a worse failure than the
         // over-long path this layout replaced because ENOENT does not name its cause.
@@ -429,7 +425,7 @@ impl Daemon {
         let client_handlers = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
         let listener_handlers = Arc::clone(&client_handlers);
         let database_path = database_path.as_ref().to_path_buf();
-        let request_context = Arc::new(RequestContext::new(runtime_dir, &database_path)?);
+        let request_context = Arc::new(RequestContext::new(&database_path)?);
         let watched_runtime_dir = runtime_dir.to_path_buf();
         let cleanup_socket = socket_path.clone();
         let cleanup_lock = lock_path.clone();
@@ -846,9 +842,9 @@ pub(crate) fn remove_socket_if_same_inode(path: &Path, expected: Option<(u64, u6
 /// Wait until the listener is readable (a connection is pending) or the timeout
 /// elapses; the granularity matches [`DAEMON_ACCEPT_POLL`].
 ///
-/// The plugin side does the same: `poll(2)` replaces "non-blocking plus sleep",
-/// so a connection returns immediately rather than adding a blind 0-10ms wait to
-/// every request, while `thread_stop` still gets checked on a fixed cadence.
+/// `poll(2)` replaces "non-blocking plus sleep", so a connection returns
+/// immediately rather than adding a blind 0-10ms wait to every request, while
+/// `thread_stop` still gets checked on a fixed cadence.
 pub(crate) fn daemon_accept_wait(
     listener: &UnixListener,
     timeout: Duration,
@@ -1415,16 +1411,13 @@ pub(crate) struct RequestContext {
     repository: std::sync::Mutex<RuntimeRepository>,
     reconciled_at: std::sync::Mutex<Option<Instant>>,
     reconcile_window: Duration,
-    /// 本 daemon 的项目身份：它的 runtime 目录。插件路由按它分区，因为同一个
-    /// 进程可能替多个项目各起一个 daemon（桌面 app-server 就是如此）。
-    scope: PathBuf,
 }
 
 /// 同一窗口内的并发请求合并成一次对账。
 pub(crate) const RECONCILE_WINDOW: Duration = Duration::from_millis(5);
 
 impl RequestContext {
-    fn new(scope: &Path, database_path: &Path) -> Result<Self, IpcError> {
+    fn new(database_path: &Path) -> Result<Self, IpcError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1432,7 +1425,6 @@ impl RequestContext {
         Ok(Self {
             runtime,
             repository: std::sync::Mutex::new(repository),
-            scope: scope.to_path_buf(),
             reconciled_at: std::sync::Mutex::new(None),
             reconcile_window: RECONCILE_WINDOW,
         })
@@ -1472,68 +1464,6 @@ impl RequestContext {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
         Ok(())
     }
-}
-
-/// 维护屏障查询。
-///
-/// # 三条判定，顺序不能换
-///
-/// 1. **协议兼容**先判：对端太旧时它根本不会理解"closed"这个回答，而它
-///    自己的启动路径也不会来问。此时唯一安全的答复是明确拒绝，并告诉用户
-///    该升级哪一侧。把它读成"没有维护"会让旧 daemon 在迁移期间照常拉起
-///    后端——那正是这条协议要防的事。
-/// 2. 插件 id 必须可解析。解析失败不是"没有这个插件"，而是"我看不懂这条
-///    请求"，同样不能当成放行。
-/// 3. 最后才读磁盘。**每次都读**：内存里的结论在通知丢失、或事务由别的
-///    进程推进时，会与事实相反。
-fn plugin_maintenance(plugin: String, protocol: Option<u32>) -> Result<IpcResponse, IpcError> {
-    use crate::ipc::managed::{Compatibility, MaintenanceBarrier, MaintenanceState};
-
-    // 直接回 `IpcResponse::Error` 而不是 `Err(IpcError::...)`：`error_response`
-    // 刻意把 Io 类错误的 message 抹成 `None`，而这里必须把"升级哪一侧"
-    // 送到用户眼前——只说"validation failed"等于什么都没说。这与
-    // `CancelTask` 的处理方式一致：可预期的对端错误带上消息直接回。
-    let compatibility = Compatibility::check(protocol);
-    if !compatibility.is_supported() {
-        return Ok(IpcResponse::Error {
-            code: IpcErrorCode::Validation,
-            message: Some(format!(
-                "maintenance protocol {} is not supported by this daemon: {}",
-                protocol.unwrap_or(0),
-                compatibility.advice()
-            )),
-        });
-    }
-
-    let plugin = match crate::ipc::managed::parse_plugin(&plugin) {
-        Ok(plugin) => plugin,
-        Err(error) => {
-            return Ok(IpcResponse::Error {
-                code: IpcErrorCode::Validation,
-                message: Some(error.to_string()),
-            });
-        }
-    };
-
-    // 实例根可能不存在（测试、或宿主还没初始化）。没有实例根就**没有**
-    // 任何事务日志，因此结论是 `open`——但这是"确实没有记录"，
-    // 不是"读失败"，两者在 `MaintenanceState` 里必须分开。
-    let Some(home) = crate::paths::instance_home() else {
-        return Ok(IpcResponse::PluginMaintenanceStatus {
-            state: MaintenanceState::Open.as_str().to_string(),
-            transaction_id: None,
-            phase: None,
-            detail: Some("no instance home is configured; no transaction can be recorded".into()),
-        });
-    };
-
-    let status = MaintenanceBarrier::at(home).state(&plugin);
-    Ok(IpcResponse::PluginMaintenanceStatus {
-        state: status.state.as_str().to_string(),
-        transaction_id: status.transaction_id,
-        phase: status.phase,
-        detail: status.detail,
-    })
 }
 
 /// A session-delegation refusal, as the typed response the client branches on.
@@ -1825,15 +1755,6 @@ pub(crate) fn respond(
             std::io::ErrorKind::InvalidInput,
             "a host control stream cannot be opened on the one-shot request path",
         ))),
-        // Forwarded verbatim: the daemon never inspects `method` or `params`,
-        // and never invents a socket path - only a supervised plugin's declared
-        // socket is reachable, so this cannot serve as a local socket proxy.
-        IpcRequest::PluginQuery {
-            plugin,
-            method,
-            params,
-        } => forward_plugin_query(&context.scope, &plugin, &method, params),
-        IpcRequest::PluginMaintenance { plugin, protocol } => plugin_maintenance(plugin, protocol),
         IpcRequest::DeleteSchedule { schedule_id } => {
             if !context.with_repository(|repository| {
                 repository
@@ -2558,7 +2479,7 @@ mod request_context_tests {
     fn a_request_context_reuses_one_repository() {
         let dir = tempfile::tempdir().unwrap();
         let database_path = dir.path().join("runtime.sqlite");
-        let context = RequestContext::new(dir.path(), &database_path).expect("context builds");
+        let context = RequestContext::new(&database_path).expect("context builds");
         // 同一个连接可重复使用；两次读取给出同一个 schema 版本。
         let first = context
             .with_repository(|repository| repository.schema_version().map_err(IpcError::from))
@@ -2584,8 +2505,7 @@ mod request_context_tests {
         let factory: Arc<dyn AgentWorkerFactory> = Arc::new(UnavailableWorkerFactory);
         let coordinator =
             Arc::new(RuntimeCoordinator::open(&database_path, factory).expect("coordinator opens"));
-        let context =
-            Arc::new(RequestContext::new(dir.path(), &database_path).expect("context builds"));
+        let context = Arc::new(RequestContext::new(&database_path).expect("context builds"));
 
         let slow_context = Arc::clone(&context);
         let slow = thread::spawn(move || {

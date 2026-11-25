@@ -6,4 +6,4 @@
  * `complete` is load-bearing: `false` means every number is a lower bound, so a UI
  * must not render `running: 0` as "nothing is running".
  */
-export type ImpactCountsView = { clients: bigint, pendingClients: bigint, running: bigint, queued: bigint, plugins: bigint, complete: boolean, };
+export type ImpactCountsView = { clients: bigint, pendingClients: bigint, running: bigint, queued: bigint, complete: boolean, };

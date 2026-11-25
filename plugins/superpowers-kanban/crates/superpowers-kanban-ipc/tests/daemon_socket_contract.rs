@@ -10,7 +10,8 @@ use superpowers_kanban_ipc::daemon_socket::{
     DaemonSocketError, daemon_socket_for, daemon_socket_with_home, instance_home_from_values,
 };
 
-const CONTRACT: &str = include_str!("../../../../contracts/fixtures/daemon-socket.json");
+const CONTRACT: &str =
+    include_str!("../../../../../yi-agent-rs/contracts/fixtures/daemon-socket.json");
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

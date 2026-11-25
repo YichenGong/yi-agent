@@ -34,7 +34,7 @@ pub enum SkillSource {
     ///
     /// 带 `version` 是必须的：同一插件的 1.3.0 与 1.4.0 目录可能同时在磁盘上，
     /// 「属于哪个插件」还不足以说清这条 skill 是哪个发布里的那一份。
-    Managed { plugin: String, version: String },
+    Managed { provider: String, version: String },
 }
 
 impl SkillSource {
@@ -46,7 +46,7 @@ impl SkillSource {
     pub fn label(&self) -> String {
         match self {
             SkillSource::Local => "local".to_string(),
-            SkillSource::Managed { plugin, version } => format!("{plugin}@{version}"),
+            SkillSource::Managed { provider, version } => format!("{provider}@{version}"),
         }
     }
 }
@@ -56,7 +56,7 @@ impl SkillSource {
 pub struct ManagedRoot {
     /// 该发布的安装目录（绝对路径）。skill 直接从这里读，不复制。
     pub path: PathBuf,
-    pub plugin: String,
+    pub provider: String,
     pub version: String,
 }
 

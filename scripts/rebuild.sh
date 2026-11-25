@@ -5,7 +5,7 @@
 # 覆盖三个构建单元（都不走 CI 的发布流程）：
 #   A. yi-agent-rs/                 Rust workspace → yi-agent CLI
 #   B. desktop/                     Tauri 桌面 App（sidecar 拷 A 的产物）
-#   C. plugins/superpowers-kanban/  独立 workspace → 看板插件二进制
+#   C. plugins/superpowers-kanban/  独立 workspace → 看板二进制
 #
 # 不含：dmg/npm 发布、三平台交叉编译、中继 VPS、iOS 构建。iOS 需要 Xcode +
 # 真机/模拟器组件与 Apple 签名，与本机 dev 迭代不同路；构建方式见
@@ -15,7 +15,7 @@
 #   ./scripts/rebuild.sh             # A → B → C 全编（A 先于 B），默认装开发版
 #   ./scripts/rebuild.sh cli         # 只编 A，装到 ~/.local/bin/yi-agent-dev
 #   ./scripts/rebuild.sh desktop     # 只编 B（需 A 的产物已存在）
-#   ./scripts/rebuild.sh plugin      # 只编 C
+#   ./scripts/rebuild.sh plugin      # 只编 C（看板）
 #   ./scripts/rebuild.sh cli --profile stable
 #                                    # 编稳定版，覆盖 ~/.cargo/bin/yi-agent
 #   ./scripts/rebuild.sh cli --force # 跳过"无并发 cargo"检查（自担风险）
@@ -49,9 +49,9 @@ export PATH="/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/us
 # --- 常量 ----------------------------------------------------------------
 RS_DIR="$ROOT/yi-agent-rs"
 DESKTOP_DIR="$ROOT/desktop"
-PLUGIN_DIR="$ROOT/plugins/superpowers-kanban"
+KANBAN_DIR="$ROOT/plugins/superpowers-kanban"
 APP_DEST="/Applications/yi-agent.app"
-PLUGIN_BIN_DEST="/opt/homebrew/bin/superpowers-kanban"
+KANBAN_BIN_DEST="/opt/homebrew/bin/superpowers-kanban"
 SKILL_DEST="$HOME/.yi-agent/skills/superpowers-kanban/SKILL.md"
 
 # 三个安装落点。默认值就是生产位置；测试用环境变量把它们指到临时目录，
@@ -628,20 +628,20 @@ build_desktop() {
   echo "已安装 -> $APP_DEST"
 }
 
-# --- C. 看板插件 ----------------------------------------------------------
-build_plugin() {
-  log "C. 编译看板插件 (release)"
-  ( cd "$PLUGIN_DIR" && cargo build --release )
+# --- C. 看板 ------------------------------------------------------------
+build_kanban() {
+  log "C. 编译看板 (release)"
+  ( cd "$KANBAN_DIR" && cargo build --release )
 
-  local bin="$PLUGIN_DIR/target/release/superpowers-kanban"
+  local bin="$KANBAN_DIR/target/release/superpowers-kanban"
   [ -x "$bin" ] || die "未产出 $bin"
 
   # supervisor 清单里 command 硬编码了 /opt/homebrew/bin/superpowers-kanban。
-  install -m 0755 "$bin" "$PLUGIN_BIN_DEST"
-  echo "插件 -> $PLUGIN_BIN_DEST"
+  install -m 0755 "$bin" "$KANBAN_BIN_DEST"
+  echo "看板 -> $KANBAN_BIN_DEST"
 
   mkdir -p "$(dirname "$SKILL_DEST")"
-  cp "$PLUGIN_DIR/skills/superpowers-kanban/SKILL.md" "$SKILL_DEST"
+  cp "$KANBAN_DIR/skills/superpowers-kanban/SKILL.md" "$SKILL_DEST"
   echo "skill -> ${SKILL_DEST}（下一个会话生效）"
 }
 
@@ -651,9 +651,9 @@ summary() {
   for f in \
     "$RS_DIR/target/release/yi-agent" \
     "$DESKTOP_DIR/src-tauri/target/release/bundle/macos/yi-agent.app" \
-    "$PLUGIN_DIR/target/release/superpowers-kanban" \
+    "$KANBAN_DIR/target/release/superpowers-kanban" \
     "$APP_DEST" \
-    "$PLUGIN_BIN_DEST"
+    "$KANBAN_BIN_DEST"
   do
     [ -e "$f" ] && printf '  %s  %s\n' "$(stat -f '%Sm' -t '%m-%d %H:%M' "$f")" "$f"
   done
@@ -695,8 +695,8 @@ main() {
     stop)      preflight; stop_dependents stop; summary ;;
     cli)       preflight; stop_dependents cli; build_cli; summary ;;
     desktop)   preflight; stop_dependents desktop; build_desktop; summary ;;
-    plugin)    preflight; stop_dependents plugin; build_plugin; summary ;;
-    all)       preflight; stop_dependents all; build_cli; build_desktop; build_plugin; summary ;;
+    plugin)    preflight; stop_dependents plugin; build_kanban; summary ;;
+    all)       preflight; stop_dependents all; build_cli; build_desktop; build_kanban; summary ;;
   esac
 }
 

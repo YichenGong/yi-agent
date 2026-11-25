@@ -82,7 +82,7 @@ pub enum ToolSource {
     Mcp {
         server_name: String,
     },
-    Plugin {
+    Extension {
         name: String,
     },
 }
@@ -353,13 +353,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_source_plugin_variant() {
-        let source = ToolSource::Plugin {
+    fn tool_source_extension_variant() {
+        let source = ToolSource::Extension {
             name: "my-plugin".into(),
         };
         assert_eq!(
             source,
-            ToolSource::Plugin {
+            ToolSource::Extension {
                 name: "my-plugin".into()
             }
         );

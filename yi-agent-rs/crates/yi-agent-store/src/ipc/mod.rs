@@ -40,8 +40,6 @@ mod client;
 mod daemon;
 mod error;
 mod foreground;
-mod managed;
-mod plugin_socket;
 mod protocol;
 mod subscription;
 mod trace;
@@ -52,11 +50,6 @@ mod trace;
 pub(crate) use client::*;
 pub(crate) use daemon::*;
 pub(crate) use error::*;
-pub use managed::{
-    Compatibility, MAINTENANCE_PROTOCOL_VERSION, MaintenanceBarrier, MaintenanceRequest,
-    MaintenanceState, MaintenanceStatus,
-};
-pub(crate) use plugin_socket::*;
 pub(crate) use protocol::*;
 pub(crate) use subscription::*;
 pub(crate) use trace::*;
@@ -71,7 +64,6 @@ pub use error::IpcError;
 pub use foreground::{
     ForegroundBridge, code_of as foreground_failure_code, failure_of as foreground_failure,
 };
-pub use plugin_socket::{clear_plugin_sockets, plugin_socket_for, register_plugin_sockets};
 pub use protocol::{
     IpcCancelDelivery, IpcCancelLease, IpcCompletedChildReport, IpcErrorCode, IpcEvent,
     IpcEventPayload, IpcMailboxMessage, IpcPermissionDecision, IpcRequest, IpcResponse,

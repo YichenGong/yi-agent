@@ -14,7 +14,7 @@ import type { ThreadStore } from "../lib/threadStore";
  * `rpc` 是「取客户端」的 getter：未连接时返回 null，动作**静默返回**。这条语义
  * 逐字保留自搬移前（原为 `const c = clientRef.current; if (!c) return;`）：进程
  * 是附属视图，断线读不到不该在对话里留一条红字，更不该漏出一个没人 catch 的
- * rejection（故不学 `pluginCall` 那套 `Promise.reject` 接缝）。
+ * rejection（故不学 `hostCall` 那套 `Promise.reject` 接缝）。
  *
  * `store` 与 `force` 都是「回包归属」的判据，不是本 hook 的状态：后台 thread 的
  * `process/updated` 通知也会打到这里，只有 `store.currentId === threadId` 的回包

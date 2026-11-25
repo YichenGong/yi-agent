@@ -19,7 +19,6 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::server::{
     BuiltAgent, ProcessWatch, ProjectRuntimes, ServeLauncher, ThreadRoots, TurnEvent,
-    plugin_query_self,
 };
 
 /// 通用会话驱动的一轮:对每个「需要常驻 daemon」的项目、每个声明了
@@ -104,13 +103,6 @@ pub(crate) async fn driver_tick<F>(
     {
         return;
     }
-    // 驱动闸门只装配一次，本拍所有 (项目, 插件) 共用。取不到实例根时
-    // **不放行任何驱动动作**：一个猜不出的实例根意味着读不到真实授权表，
-    // 而"读不到就放行"正是这套闸门要防的事。
-    let gate = crate::plugin_manager::GrantGate::new(instance_home);
-    // 插件准入：本拍起出的所有会话共用一份（同一个实例根就是同一个准入表）。
-    // 它记录"哪些 turn 还没结束"，排空屏障靠它判断能不能关。
-    let admission = yi_agent_plugins::Admission::new(instance_home);
     for project in yi_agent_store::resident::list(resident_dir) {
         // 「没人可问」必须与「问了、失败了」在日志里分得开:项目已在常驻登记表里,
         // 却拿不出任何声明 `session_driver` 的插件(清单目录缺失,或里面每份清单都
@@ -191,50 +183,33 @@ pub(crate) async fn driver_tick<F>(
                 // 替所有项目写一遍 meta,并把「谁拉起组长」变成驱动器。`None`
                 // 是诚实取值:该 launcher 只负责起被驱动的会话。
                 lead_target: None,
-                // 驱动动作要过闸：只有持有该项目 Launch 授权的插件才能建会话。
-                driver_gate: Some(&gate as &dyn crate::session_driver::DriverGate),
-                // 起会话时还要写"绑了哪个发布"，故实例根一并交下去。
-                instance_home: Some(instance_home),
-                // 绑定与准入都在 `launch_inner` 里按本次解析结果填。
-                session_binding: None,
-                admission: Some(&admission),
+                // 驱动闸门：插件平台移除后没有授权表可读，故不设闸。
+                // `DriverGate` trait 本身保留，等内建驱动接入时再决定权限模型。
+                driver_gate: None,
                 #[cfg(test)]
                 before_prompt_send: None,
             };
-            // 查询闭包走**通用**插件通道(`plugin_query_self`):宿主只转发
-            // `method`/`params`,不解释应答,也不受任何看板登记表门控。
+            // 查询闭包是**驱动的对外询问**这一步。插件平台移除后宿主没有任何
+            // 可问的通道，故这里如实回一个错误：`driver_step` 会把它压成「这一拍
+            // 不推进」，日志能说明为什么。框架（`driver_step`/记账/回报）整块保留，
+            // 等宿主内建驱动接入后再换成真正的询问。
+            //
+            // 目前 `driver_plugins` 恒返回空表，所以本循环体在运行期不会执行；
+            // 保留它是为了让内建驱动接入时只需要改 `driver_plugins` 与这里的闭包。
             let scope = project.clone();
             let log_project = project.clone();
             let log_plugin = plugin.clone();
-            // 本拍插件的**原样应答**。`driver_step` 把「解析不出动作」与「插件说
-            // 无事可做」都压成 `None`,故要分辨第三种无声失败(问通了、字面能读、
-            // 但对不上契约)只能由调用方自己留一份原答——见下面 `None` 分支的日志。
-            // 闭包按引用捕获它(`driver_step` 只借 `&dyn Fn`,无 `'static` 要求),
-            // 故本拍结束即可读回,不必用线程局部量或全局状态。
             let last_answer: StdMutex<Option<serde_json::Value>> = StdMutex::new(None);
-            let query = |params: &serde_json::Value| {
-                match plugin_query_self(&scope, &plugin, "driver/next", params.clone()) {
-                    Ok(answer) => {
-                        *last_answer
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                            Some(answer.clone());
-                        Ok(answer)
-                    }
-                    Err(error) => {
-                        // `driver_step` 把查询失败整体吞成「这一拍不推进」(`Err(_) =>
-                        // return None`),它的签名与语义是插件契约的一部分,这里不改。
-                        // 但失败必须留痕:否则「问了、没打通」与「问了、插件说无事可做」
-                        // 在日志里完全同型,坏清单/daemon 掉线就成了无声停摆。
-                        eprintln!(
-                            "[app-server] driver tick: could not reach {} for {}: {}",
-                            log_plugin,
-                            log_project.display(),
-                            error.message
-                        );
-                        Err(error.message)
-                    }
-                }
+            let query = |_params: &serde_json::Value| {
+                let message = "no driver channel exists: the plugin platform is gone";
+                eprintln!(
+                    "[app-server] driver tick: cannot ask {} for {}: {}",
+                    log_plugin,
+                    log_project.display(),
+                    message
+                );
+                let _ = &scope;
+                Err(message.to_string())
             };
             let outcome = crate::session_driver::driver_step(
                 &query,

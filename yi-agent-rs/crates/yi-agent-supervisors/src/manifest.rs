@@ -114,13 +114,12 @@ impl SupervisorManifest {
         })
     }
 
-    /// 展开查询 socket 的占位符。未声明 → `None`。
-    /// 展开查询 socket 的占位符，并按**插件通道**的规则做长度回退。未声明 → `None`。
+    /// 展开查询 socket 的占位符，并按**socket 通道**的规则做长度回退。未声明 → `None`。
     ///
-    /// 深路径下直接拼接会超过 `sun_path` 上限，插件根本 bind 不上，而转发表若仍
-    /// 指向那条长路径，daemon 就会一直答「插件不可用」。规则必须与插件侧
-    /// `superpowers-kanban-ipc::socket::plugin_socket_for` 完全一致：哈希**展开后的
-    /// 直接路径**（不是目录），前缀 `plugin-`。两边拿到的是同一个字符串，因此对得上。
+    /// 深路径下直接拼接会超过 `sun_path` 上限，进程根本 bind 不上，调用方就会一直
+    /// 答「服务不可用」。规则是哈希**展开后的直接路径**（不是目录），前缀
+    /// `plugin-`：插件侧的 `superpowers-kanban-ipc::socket::plugin_socket_for` 用
+    /// 同一套规则，两边拿到同一个字符串才谈得上互通。
     pub fn query_socket_path(
         &self,
         workdir: &Path,
@@ -340,14 +339,14 @@ mod tests {
     }
 
     /// 读宿主与插件共用的 socket 契约（**与插件 `socket.rs` 是同一份文件**，
-    /// 位于 `plugins/contracts/fixtures/plugin-socket.json`）。
+    /// 位于 `plugins/superpowers-kanban/contract/plugin-socket.json`）。
     ///
     /// 运行时读取而非 `include_str!`：插件是可独立安装/卸载的，宿主单独 checkout
     /// 时这个目录可能不存在，编译期依赖会让宿主构建直接失败。这里文件缺失就
     /// 跳过——本测试锁的是「monorepo 内两侧一致」，不是宿主的构建前提。
     fn contract() -> Option<String> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../plugins/contracts/fixtures/plugin-socket.json");
+            .join("../../../plugins/superpowers-kanban/contract/plugin-socket.json");
         std::fs::read_to_string(path).ok()
     }
 

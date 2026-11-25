@@ -5,7 +5,7 @@
  */
 export type ImpactEntryView = { 
 /**
- * A stable category (`client`, `execution`, `plugin`, ...).
+ * A stable category (`client`, `execution`).
  */
 kind: string, id: string, 
 /**

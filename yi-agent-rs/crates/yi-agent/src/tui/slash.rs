@@ -44,7 +44,6 @@ pub enum SlashCommand {
     Daemon,
     Mcp,
     Runtime,
-    Plugins,
     RecoverRoot,
 }
 
@@ -77,7 +76,6 @@ impl SlashCommand {
             | Self::Compact
             | Self::Config
             | Self::Runtime
-            | Self::Plugins
             | Self::RecoverRoot => {
                 return None;
             }
@@ -99,7 +97,6 @@ impl SlashCommand {
             SlashCommand::Compact => "compact",
             SlashCommand::Config => "config",
             SlashCommand::Runtime => "runtime",
-            SlashCommand::Plugins => "plugins",
             SlashCommand::RecoverRoot => "recover-root",
             // 其余变体都由上面的 `control_spec()` 提前返回。
             _ => unreachable!("control commands return their name from the catalog"),
@@ -120,7 +117,6 @@ impl SlashCommand {
             SlashCommand::Compact => "压缩对话历史",
             SlashCommand::Config => "显示当前配置",
             SlashCommand::Runtime => "查看或设置子 Agent runtime 偏好",
-            SlashCommand::Plugins => "列出已安装插件 / 查看与设置插件配置",
             SlashCommand::RecoverRoot => {
                 "恢复卡死的前台会话根（先预览影响，再确认；不可用时可查看状态）"
             }
@@ -142,7 +138,6 @@ impl SlashCommand {
             // `default` 同 `/model` 是保留字（清空本会话覆盖、回落条目默认）。
             SlashCommand::Effort => Some("[none|minimal|low|medium|high|xhigh|max|default]"),
             SlashCommand::Runtime => Some("[ask|always|never]"),
-            SlashCommand::Plugins => Some("[<name> [set <key> <value>]]"),
             // Three separate steps, because each does strictly more than the last:
             // no argument or `status <id>` only reads, `prepare <id>` is the first
             // thing that stops work, and `confirm <id>` commits. A mistaken Enter
@@ -190,7 +185,6 @@ impl SlashCommand {
             SlashCommand::Daemon,
             SlashCommand::Mcp,
             SlashCommand::Runtime,
-            SlashCommand::Plugins,
             SlashCommand::RecoverRoot,
         ]
     }
@@ -229,9 +223,6 @@ impl SlashCommand {
     pub fn from_name(name: &str) -> Option<SlashCommand> {
         if name == "?" {
             return Some(Self::Help);
-        }
-        if name == "plugins" {
-            return Some(Self::Plugins);
         }
         Self::all().iter().copied().find(|cmd| cmd.name() == name)
     }
@@ -1567,16 +1558,6 @@ mod tests {
             render_mcp_status(true, &[("fs".into(), true), ("gh".into(), false)]),
             "MCP master: on\n  fs: on\n  gh: off\n"
         );
-    }
-
-    #[test]
-    fn plugins_is_a_known_command() {
-        assert_eq!(
-            SlashCommand::from_name("plugins"),
-            Some(SlashCommand::Plugins)
-        );
-        assert!(SlashCommand::all().contains(&SlashCommand::Plugins));
-        assert_eq!(SlashCommand::Plugins.name(), "plugins");
     }
 
     #[test]

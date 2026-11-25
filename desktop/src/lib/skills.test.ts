@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { listSkills, readSkill, SCOPE_LABELS, type SkillsRpc } from "./skills";
 
-/** 非泛型测试接缝 → `SkillsRpc`：与 `pluginSettings.test.ts` 同一约定（那里是 `as unknown as Rpc`）。 */
+/** 非泛型测试接缝 → `SkillsRpc`：与 `skills.test.ts` 的其余用例同一约定（`as unknown as Rpc`）。 */
 const rpc = (fn: (method: string, params: unknown) => Promise<unknown>) =>
   fn as unknown as SkillsRpc;
 

@@ -687,8 +687,8 @@ fn arm_plugin(repo: &Path, marker: &Path) -> std::path::PathBuf {
 /// 拥有 daemon 的进程必须监督插件。
 ///
 /// 这是修掉的那个缺口：内嵌 daemon（TUI 与桌面共用本路径）过去不监督，
-/// 于是"装了看板却永远 pending"。断言落在可观测的两端——子进程被拉起、
-/// 且 daemon 的转发表里出现它的路由。
+/// 于是"装了看板却永远 pending"。断言落在可观测的一端：子进程真的被拉起、
+/// 且一直活着（由监督循环负责起停）。
 #[test]
 fn a_process_that_owns_the_daemon_supervises_its_plugins() {
     use std::time::Instant;
@@ -731,19 +731,18 @@ fn a_process_that_owns_the_daemon_supervises_its_plugins() {
         "owning the daemon means spawning the switched-on plugin"
     );
 
-    // 且它可被路由：转发表里出现 demo（清单声明了 query_socket）。
-    let deadline = Instant::now() + CHILD_START_BUDGET;
-    let mut routable = false;
-    while Instant::now() < deadline {
-        if yi_agent_store::ipc::plugin_socket_for(runtime_dir.path(), "demo").is_some() {
-            routable = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // 且它一直活着：监督循环会在一轮对账里把它拉起来，之后就由它自己负责
+    // 起停。读 pid 再 `kill(pid, 0)` 只探存在性，不发信号。
+    std::thread::sleep(Duration::from_millis(300));
+    let pid: i32 = std::fs::read_to_string(&marker)
+        .expect("the child wrote its pid")
+        .trim()
+        .parse()
+        .expect("the child wrote a numeric pid");
+    // SAFETY: signal 0 performs the permission/existence check only.
     assert!(
-        routable,
-        "a running plugin that declares a query socket must become routable"
+        unsafe { libc::kill(pid, 0) } == 0,
+        "the supervised child must still be running"
     );
 }
 

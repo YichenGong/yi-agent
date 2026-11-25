@@ -8,15 +8,12 @@
  * forever, and a project the user left while it is still working must not be
  * released out from under that work.
  *
- * The rule is therefore exactly three sources of demand:
+ * The rule is therefore exactly two sources of demand:
  *
  * 1. the project of the **currently open** thread (the one the user is looking
  *    at),
  * 2. any project that has a thread **still working** (`running` or awaiting
- *    approval) — background work is a real reason to stay attached, and
- * 3. any project whose plugin view is on screen — a board-only view has no
- *    thread, so without this it would wait forever for a service no lease keeps
- *    alive.
+ *    approval) — background work is a real reason to stay attached.
  *
  * Everything else is not demand, including "it is in the recent list".
  */
@@ -29,8 +26,6 @@ export interface LeaseInput {
   activeProject: string | null;
   /** Every known thread's project and status (status may be missing). */
   threads: ReadonlyArray<{ cwd: string; status?: string }>;
-  /** Projects with a plugin view on screen. */
-  pluginProjects?: ReadonlyArray<string>;
   /** Projects this run already holds a lease for. */
   owned: ReadonlyArray<string>;
 }
@@ -106,7 +101,6 @@ export function normalizeProject(path: string): string {
 export function wantedProjects(input: {
   activeProject: string | null;
   threads: ReadonlyArray<{ cwd: string; status?: string }>;
-  pluginProjects?: ReadonlyArray<string>;
 }): string[] {
   const wanted = new Set<string>();
   if (input.activeProject) wanted.add(normalizeProject(input.activeProject));
@@ -114,9 +108,6 @@ export function wantedProjects(input: {
     if (thread.status && BUSY.has(thread.status)) {
       wanted.add(normalizeProject(thread.cwd));
     }
-  }
-  for (const project of input.pluginProjects ?? []) {
-    wanted.add(normalizeProject(project));
   }
   return [...wanted].sort();
 }

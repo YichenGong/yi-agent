@@ -50,7 +50,6 @@ function counts(over: Partial<RestartPreview["counts"]> = {}): RestartPreview["c
     pendingClients: 0n,
     running: 0n,
     queued: 0n,
-    plugins: 0n,
     complete: true,
     ...over,
   };
@@ -182,20 +181,17 @@ describe("when a second confirmation is needed", () => {
   it("always asks when the impact count is incomplete, since it may be larger", () => {
     expect(
       needsSecondConfirmation(
-        preview({ counts: counts({ clients: 1n, running: 0n, plugins: 0n, complete: false }) }),
+        preview({ counts: counts({ clients: 1n, running: 0n, complete: false }) }),
       ),
     ).toBe(true);
   });
 
   it("asks whenever anyone but this app is affected", () => {
     expect(
-      needsSecondConfirmation(preview({ counts: counts({ clients: 2n, running: 0n, plugins: 0n, complete: true }) })),
+      needsSecondConfirmation(preview({ counts: counts({ clients: 2n, running: 0n, complete: true }) })),
     ).toBe(true);
     expect(
-      needsSecondConfirmation(preview({ counts: counts({ clients: 1n, running: 1n, plugins: 0n, complete: true }) })),
-    ).toBe(true);
-    expect(
-      needsSecondConfirmation(preview({ counts: counts({ clients: 1n, running: 0n, plugins: 1n, complete: true }) })),
+      needsSecondConfirmation(preview({ counts: counts({ clients: 1n, running: 1n, complete: true }) })),
     ).toBe(true);
   });
 
@@ -206,7 +202,7 @@ describe("when a second confirmation is needed", () => {
 
   it("does not ask when only this app is connected and nothing is running", () => {
     expect(
-      needsSecondConfirmation(preview({ counts: counts({ clients: 1n, running: 0n, plugins: 0n, complete: true }) })),
+      needsSecondConfirmation(preview({ counts: counts({ clients: 1n, running: 0n, complete: true }) })),
     ).toBe(false);
   });
 

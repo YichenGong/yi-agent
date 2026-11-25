@@ -57,12 +57,12 @@ fn the_main_window_has_a_policy_at_all() {
     let csp = configured_csp();
     assert!(
         !csp.trim().is_empty(),
-        "`csp` is null/empty again; the plugin view boundary and the main window \
+        "`csp` is null/empty again; the main window \
          would both run without a policy"
     );
     assert!(
         !csp.contains('*'),
-        "the CSP contains a wildcard source, which would also widen the plugin \
+        "the CSP contains a wildcard source, which would widen the \
          view boundary: {csp}"
     );
 }
@@ -114,11 +114,11 @@ fn the_remote_transports_still_connect() {
 }
 
 #[test]
-fn plugin_views_are_embeddable_but_not_from_elsewhere() {
+fn the_main_window_embeds_nothing() {
     let map = directives(&configured_csp());
     assert!(
-        allows(&map, "frame-src", "plugin-asset:"),
-        "the main window embeds plugin views over the plugin-asset scheme"
+        allows(&map, "frame-src", "'none'"),
+        "nothing is embedded in the main window any more"
     );
     assert!(
         allows(&map, "frame-ancestors", "'none'"),
@@ -136,7 +136,7 @@ fn the_policy_blocks_the_implicit_exfiltration_routes() {
     assert!(allows(&map, "base-uri", "'self'"));
     assert!(allows(&map, "worker-src", "'none'"));
     // `frame-src` 必须显式给值：缺失时落到 default-src 'self'，
-    // 而那会让 `plugin-asset:` 被拒。
+    // 而那会允许同源嵌入，与「主窗口不嵌入任何东西」相反。
     assert!(!map.get("frame-src").map(Vec::is_empty).unwrap_or(true));
 }
 
@@ -150,22 +150,3 @@ fn inline_scripts_are_not_allowed_in_the_main_window() {
     );
 }
 
-#[test]
-fn the_plugin_view_policy_is_stricter_than_the_main_window() {
-    let main = directives(&configured_csp());
-    let view = directives(&desktop_lib::plugin_host::container::ContainerConfig::default().csp);
-    // 插件视图不允许任何网络、也不允许被嵌入别处。
-    assert!(allows(&view, "connect-src", "'self'"));
-    assert!(!allows(&view, "connect-src", "ws:"));
-    assert!(!allows(&view, "connect-src", "wss:"));
-    assert!(allows(&view, "frame-src", "'none'"));
-    assert!(allows(&view, "frame-ancestors", "'none'"));
-    // 主窗口的放行项不能出现在视图策略里。
-    for source in ["ws:", "wss:", "blob:", "data:"] {
-        assert!(
-            !allows(&view, "img-src", source) && !allows(&view, "connect-src", source),
-            "the view policy inherited `{source}` from the main window"
-        );
-    }
-    let _ = main;
-}

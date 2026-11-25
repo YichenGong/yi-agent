@@ -1,6 +1,6 @@
 //! 宿主侧对公共 daemon socket 契约的断言。
 //!
-//! 两侧读同一份 `plugins/contracts/fixtures/daemon-socket.json`，各自调用**真实**
+//! 两侧读同一份 `contracts/fixtures/daemon-socket.json`，各自调用**真实**
 //! 的生产函数。任何一侧改了规则而没同步，这里或插件侧的同名测试就会红。
 
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use yi_agent_lifecycle::scope;
 
-const CONTRACT: &str = include_str!("../../../../plugins/contracts/fixtures/daemon-socket.json");
+const CONTRACT: &str = include_str!("../../../contracts/fixtures/daemon-socket.json");
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

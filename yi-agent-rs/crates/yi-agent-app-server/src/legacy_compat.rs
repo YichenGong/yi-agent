@@ -8,7 +8,7 @@
 //! | [`LEGACY_BOARD_REGISTRY`] 迁移 | 老机器上 `boards.json` 里的项目是**用户的数据**；不迁移就等于升级后看板凭空消失（验收 §6.6） |
 //! | 旧 plist 标签的清理 | 不清理会在老机器上**同时跑两个值守**（见 [`yi_agent_supervisors::watchman::LEGACY_LABEL`]） |
 //! | 旧偏好键的读取 | 老机器上写下的「关掉登录自启」必须仍生效，否则开关静默复位（见 [`crate::settings_store::LEGACY_WATCHMAN_KEY`]） |
-//! | [`crate::plugin_worktree`] 的命名空间 | 幽灵组长的过滤与 worktree 回收的判据都靠它（真机已有 9 例幽灵组长） |
+//! | [`crate::driver_worktree`] 的命名空间 | 幽灵组长的过滤与 worktree 回收的判据都靠它（真机已有 9 例幽灵组长） |
 //!
 //! 每一项都必须活到「所有老环境都升级过一轮」为止。本模块把它们的**路径来源**
 //! 收成单一函数，好让「宿主只在一个地方知道那个名字」这个说法可被检查：

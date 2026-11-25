@@ -141,7 +141,8 @@ mod tests {
     use super::*;
 
     /// 与宿主共用的 IPC 协议版本契约（公共夹具，宿主 `yi-agent-store` 读同一份）。
-    const IPC_CONTRACT: &str = include_str!("../../../../contracts/fixtures/ipc-protocol.json");
+    const IPC_CONTRACT: &str =
+        include_str!("../../../../../yi-agent-rs/contracts/fixtures/ipc-protocol.json");
 
     #[test]
     fn the_plugin_speaks_the_version_the_shared_contract_declares() {

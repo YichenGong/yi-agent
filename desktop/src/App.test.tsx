@@ -79,12 +79,6 @@ const { clients, state, dragDrop, runtimeNative } = vi.hoisted(() => ({
       description: string;
       threadIds: string[];
     }>,
-    // Rejections keyed by RPC method, or by the inner `plugin/query` method
-    // ("switch.write", "list", …) so a test can fail exactly one board call.
-    rpcError: {} as Record<string, unknown>,
-    // Same shape as the host emits around Task 7: the structured board code
-    // rides in `data.code`, with only human wording in `message`.
-    hostError: {} as Record<string, { code: number; message: string; data?: unknown }>,
     // Per-test RPC override: method -> a data source for its response. Lets a
     // test hand back a pending promise so an in-flight request (e.g. the startup
     // theme read) can be interleaved with a notification or user action. Takes
@@ -577,12 +571,6 @@ vi.mock("./lib/rpc", () => ({
         };
       }
       if (method === "process/kill") return { ok: true };
-      if (method === "plugin/query") {
-        const inner = (params as { method?: string }).method ?? "";
-        const failure = state.hostError[inner] ?? state.rpcError[inner];
-        if (failure !== undefined) throw failure;
-        return {};
-      }
       return {};
     }
   },
@@ -649,8 +637,6 @@ beforeEach(() => {
   state.picks = [];
   state.groupWorkspaces = null;
   state.workspaceGroups = [];
-  state.rpcError = {};
-  state.hostError = {};
   state.dataSources = {};
   state.platformUa = "";
   state.processes = [];
@@ -2460,8 +2446,8 @@ describe("App settings & theme wiring", () => {
   });
 
   it("reads resident_daemon_watchman_enabled and writes it back from 设置 > 通用", async () => {
-    // 值守是宿主级设置，与主题同走 ui/settings/*（而不是带 project 的
-    // plugin/query）：这里只是把这趟 read 的值 stub 成 false；默认口径其实是开
+    // 值守是宿主级设置，与主题同走 ui/settings/*（而不是带 project 的项目级
+    // 查询）：这里只是把这趟 read 的值 stub 成 false；默认口径其实是开
     // （配置里没这个键也当开），点一下要写回 true。
     //
     // 值守服务所有项目，放在某个项目页里会让用户以为自己只对这个项目生效。
@@ -5734,8 +5720,7 @@ describe("App mobile local cache", () => {
   it("sends a contextAnchor and does not resend after stale_context", async () => {
     asRemote();
     contentStore.current = new MemoryContentStore();
-    // `turn/start` 报 stale_context（顶层方法用 dataSources 而非 rpcError，
-    // 后者只在 plugin/query 的内层分支被读）。
+    // `turn/start` 报 stale_context（顶层方法的失败由 dataSources 抛出）。
     state.dataSources["turn/start"] = () => {
       throw { code: -32026, data: { code: "stale_context" } };
     };

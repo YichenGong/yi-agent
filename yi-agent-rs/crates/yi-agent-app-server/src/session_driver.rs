@@ -195,10 +195,10 @@ fn parse_env(action: &Value) -> Vec<(String, String)> {
 ///
 /// 它必须与「解析不出动作」分得开：`parse_action` 对两者都返回 `None`，可它们的
 /// 日志价值完全相反——前者是正常空闲（每 3s 都会发生，记下来只会淹没日志），
-/// 后者是真的断链（字段漂移、插件比宿主新、应答不是约定形状）。没有这个判据，
+/// 后者是真的断链（字段漂移、驱动比宿主新、应答不是约定形状）。没有这个判据，
 /// 宿主只能「`None` 就当没事」，那正是静默停摆的现场。
 ///
-/// 只认契约形状（见 `plugins/contracts/fixtures/driver-protocol.json` 的 `answers.nothing`）：
+/// 只认契约形状（见 `yi-agent-rs/contracts/fixtures/driver-protocol.json` 的 `answers.nothing`）：
 /// 裸 `null`、`{}`、或 `action` 存在但非 null 都不是约定形状，一律算「说不清」，
 /// 由调用方记一行。
 pub(crate) fn is_explicit_no_action(value: &Value) -> bool {
@@ -504,18 +504,12 @@ pub(crate) async fn driver_step<L: SessionLauncher>(
     }
 }
 
-/// 声明了 `session_driver` 的插件名（按插件名排序，稳定）。
+/// 声明了 `session_driver` 的驱动源名（按名排序，稳定）。
 ///
-/// 读的是**通用**清单目录；宿主不认识任何具体插件。
-pub(crate) fn driver_plugins(scope: &Path) -> Vec<String> {
-    let dir = scope.join(".yi-agent").join("supervisors");
-    let mut names: Vec<String> = yi_agent_supervisors::manifest::load_manifests(&dir)
-        .into_iter()
-        .filter(|manifest| manifest.session_driver)
-        .map(|manifest| manifest.name)
-        .collect();
-    names.sort();
-    names
+/// 插件平台已移除，当前没有任何驱动源。框架保留：宿主内建驱动接入时
+/// 从这里返回内建的驱动声明，而不再读清单目录。
+pub(crate) fn driver_plugins(_scope: &Path) -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -1108,8 +1102,7 @@ mod tests {
     /// `include_str!` 而非运行时读取：编译期依赖能同时钉住「文件还在不在」——契约
     /// 被改名/删除时**编译**就失败，运行时读取会静默跳过而失去意义。它只作用于
     /// `#[cfg(test)]`，`cargo build` 不受影响。
-    const DRIVER_CONTRACT: &str =
-        include_str!("../../../../plugins/contracts/fixtures/driver-protocol.json");
+    const DRIVER_CONTRACT: &str = include_str!("../../../contracts/fixtures/driver-protocol.json");
 
     fn driver_contract() -> Value {
         serde_json::from_str(DRIVER_CONTRACT).expect("契约必须是合法 JSON")
@@ -1381,6 +1374,7 @@ mod tests {
 
     /// 恢复原会话后追加：`launcher` 回的是**原** thread id，宿主必须原样回报，
     /// 并把该 thread 登记进观测表（否则插件永远看不到它活着）。
+
     #[tokio::test]
     async fn a_resume_append_success_keeps_the_original_thread_identity() {
         let reply = json!({
@@ -1580,7 +1574,9 @@ mod tests {
     }
 
     #[test]
-    fn only_plugins_declaring_session_driver_are_returned() {
+    fn no_driver_source_is_declared_while_the_platform_is_gone() {
+        // 插件平台已移除：清单目录里放什么都没用，驱动源恒为空。
+        // 这条钉住「框架还在、但没有任何驱动源」这个当前事实。
         let dir = tempfile::tempdir().unwrap();
         let scope = dir.path();
         let manifests = scope.join(".yi-agent").join("supervisors");
@@ -1592,14 +1588,7 @@ mod tests {
                 "stop_when_disabled":false,"session_driver":true}"#,
         )
         .unwrap();
-        std::fs::write(
-            manifests.join("plain.json"),
-            r#"{"name":"plain","command":"/bin/p","args":[],"switch_key":"p",
-                "restart_backoff_ms":1000,"restart_backoff_max_ms":30000,
-                "stop_when_disabled":false}"#,
-        )
-        .unwrap();
 
-        assert_eq!(driver_plugins(scope), vec!["driver".to_string()]);
+        assert!(driver_plugins(scope).is_empty());
     }
 }

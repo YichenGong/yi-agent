@@ -139,18 +139,6 @@ pub struct ThreadMeta {
     /// 所有既有 meta 平白加一个 `null`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
-    /// 该会话绑定的插件发布（零或多条）。
-    ///
-    /// 语义是「这个会话当初是为哪个**具体的**发布建的」，不是「这个插件现在
-    /// 是什么版本」。两者必须分开：插件升级后，旧会话仍应带着它建时的版本，
-    /// 于是用它发起的调用会被判为 `StaleBinding` 并被要求重建会话；如果这里
-    /// 存的是「插件名」或「当前版本」，升级就会静默地把旧会话接到新版本上——
-    /// 那等于让一个没验证过的新版本继承旧会话的上下文与权限。
-    ///
-    /// 旧 meta 缺该字段时为空（`Vec` 的内建默认），即「普通会话，不绑插件」，
-    /// 这是**正确**的缺省而不是迁移遗留：绝大多数会话与插件无关。
-    #[serde(default)]
-    pub plugin_bindings: Vec<yi_agent_plugins::Binding>,
     /// The sandbox this conversation actually ran under when it started.
     ///
     /// Startup settings are the *default for new conversations*, so a saved
@@ -203,13 +191,13 @@ fn default_true() -> bool {
 
 /// 一条 meta 是否是**合法**组长:带组长角色,且不在插件 worktree 里。
 ///
-/// 插件 worktree（[`crate::plugin_worktree`]）不是项目,那里的 `role:"lead"` 只
+/// 插件 worktree（[`crate::driver_worktree`]）不是项目,那里的 `role:"lead"` 只
 /// 可能是误落盘(真机已有 9 例:卡片会话 `ask_lead` → `resolve_lead_target` 懒创建)。
 /// 把它当作非法,是为了让「谁是组长」在这一个函数里只有一种答案:`find_lead`、
 /// wire 上的 `role`、`is_lead_thread`、`listAll` 的分组全部引用它。
 pub fn is_lead_meta(meta: &ThreadMeta) -> bool {
     meta.role.as_deref() == Some(LEAD_ROLE)
-        && !crate::plugin_worktree::is_plugin_worktree(Path::new(&meta.cwd))
+        && !crate::driver_worktree::is_driver_worktree(Path::new(&meta.cwd))
 }
 
 /// 一次 turn 的 token 用量。
@@ -514,7 +502,6 @@ impl ThreadStore {
             });
 
         let meta = ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: new_id.to_string(),
             cwd: loaded.meta.cwd.clone(),
             model: loaded.meta.model.clone(),
@@ -1752,7 +1739,6 @@ fn rebuild_meta(id: &str, log: &Path, messages: &[Message]) -> ThreadMeta {
         .map(|d| d.as_millis() as i64)
         .unwrap_or_else(now_millis);
     ThreadMeta {
-        plugin_bindings: Vec::new(),
         thread_id: id.to_string(),
         cwd: String::new(),
         model: String::new(),
@@ -1964,7 +1950,6 @@ mod tests {
 
     fn meta(id: &str) -> ThreadMeta {
         ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: id.into(),
             cwd: "/tmp".into(),
             model: "m".into(),
@@ -2482,7 +2467,6 @@ mod tests {
                 "append_turn must reject escaping id {bad:?}"
             );
             let bad_meta = ThreadMeta {
-                plugin_bindings: Vec::new(),
                 thread_id: bad.into(),
                 role: None,
                 ..meta("placeholder")
@@ -3752,7 +3736,6 @@ mod tests {
 
     fn sample_meta(id: &str) -> ThreadMeta {
         ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: id.to_string(),
             cwd: "/tmp".into(),
             model: "m".into(),
@@ -4149,7 +4132,6 @@ mod tests {
     #[test]
     fn driver_fields_round_trip() {
         let meta = ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: "t1".into(),
             cwd: "/w".into(),
             model: "m".into(),
@@ -4204,7 +4186,6 @@ mod tests {
     #[test]
     fn the_new_keys_are_the_only_ones_written() {
         let meta = ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: "t1".into(),
             cwd: "/w".into(),
             model: "m".into(),
@@ -4261,7 +4242,6 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = ThreadStore::new(dir.path());
         let meta = ThreadMeta {
-            plugin_bindings: Vec::new(),
             extra_roots: vec!["/w/linked-b".into(), "/w/linked-c".into()],
             ..sample_meta("t-roots")
         };
@@ -4285,7 +4265,6 @@ mod tests {
         let store = ThreadStore::new(dir.path());
         let now = now_millis();
         let meta = ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: "t".into(),
             cwd: "/w".into(),
             model: "m".into(),
@@ -4415,7 +4394,6 @@ mod tests {
         let store = ThreadStore::new(dir.path());
 
         let lead = ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: "thread-lead-1".into(),
             cwd: dir.path().display().to_string(),
             model: "m".into(),
@@ -4499,7 +4477,6 @@ mod tests {
         for (id, created) in [("thread-lead-b", 20i64), ("thread-lead-a", 10i64)] {
             store
                 .create(&ThreadMeta {
-                    plugin_bindings: Vec::new(),
                     thread_id: id.into(),
                     cwd: dir.path().display().to_string(),
                     model: "m".into(),
@@ -4568,7 +4545,7 @@ mod tests {
     /// `find_lead` 必须无视它,否则该 worktree 会在侧栏里变成一个带组长的
     /// 顶层项目组。
     ///
-    /// 路径判据本身住在 [`crate::plugin_worktree`](它自己的单测覆盖各条路径),
+    /// 路径判据本身住在 [`crate::driver_worktree`](它自己的单测覆盖各条路径),
     /// 这里只钉「`is_lead_meta` 确实用了那个判据」。
     #[test]
     fn a_kanban_worktree_never_hosts_a_lead() {
@@ -5036,65 +5013,6 @@ mod tests {
         assert_eq!(
             loaded.meta.cwd, "/tmp/keep-me",
             "cwd 被冲成空串说明反序列化失败了，走了 rebuild_meta 兜底"
-        );
-    }
-
-    /// 旧 meta 没有 `plugin_bindings`：必须零迁移读成空表（普通会话）。
-    ///
-    /// 若缺 `#[serde(default)]`，反序列化会整份失败，`load` 走 `rebuild_meta`
-    /// 兜底——那会把 cwd 等字段一起冲掉。所以这里同时断言 cwd 还在。
-    #[test]
-    fn old_meta_without_plugin_bindings_reads_as_an_empty_list() {
-        let (_dir, s) = store();
-        std::fs::create_dir_all(&s.root).unwrap();
-        std::fs::write(
-            s.meta_path("thread-plain"),
-            r#"{"thread_id":"thread-plain","cwd":"/tmp/keep-me","model":"m","created_at":1,
-                "updated_at":1,"title":null,"permission_mode":"normal"}"#,
-        )
-        .unwrap();
-        let loaded = s.load("thread-plain").unwrap().expect("meta must parse");
-        assert!(
-            loaded.meta.plugin_bindings.is_empty(),
-            "a session that never bound a plugin has no bindings"
-        );
-        assert_eq!(
-            loaded.meta.cwd, "/tmp/keep-me",
-            "cwd 被冲成空串说明反序列化失败了，走了 rebuild_meta 兜底"
-        );
-    }
-
-    /// resume 一个插件会话：绑定的**具体版本与代次**必须原样回来。
-    ///
-    /// 这是"插件升级后旧会话被判陈旧"唯一的信息来源。若 resume 时把绑定丢了
-    /// （或改写成"当前版本"），旧会话就会被静默接到新版本上——正是设计里
-    /// 明确要避免的那条路。
-    #[test]
-    fn resuming_a_plugin_session_keeps_the_exact_plugin_binding() {
-        let (_dir, s) = store();
-        let binding = yi_agent_plugins::Binding {
-            host_id: "host-abc".into(),
-            release: yi_agent_plugins::ReleaseId {
-                plugin: yi_agent_plugins::PluginId::parse("example-plugin").unwrap(),
-                version: "1.4.0".into(),
-                target: "darwin-aarch64".into(),
-                sha256: "ab".repeat(32),
-            },
-            activation: 3,
-            project: yi_agent_plugins::ProjectId::parse("/tmp/project").unwrap(),
-            grant: 2,
-        };
-        let mut meta = meta("thread-plugin");
-        meta.cwd = "/tmp/project".into();
-        meta.plugin_bindings = vec![binding.clone()];
-        std::fs::create_dir_all(&s.root).unwrap();
-        s.create(&meta).unwrap();
-
-        let loaded = s.load("thread-plugin").unwrap().expect("meta must parse");
-        assert_eq!(
-            loaded.meta.plugin_bindings,
-            vec![binding],
-            "resume must not drop or rewrite the binding"
         );
     }
 

@@ -47,7 +47,6 @@ function preview(over: Partial<RestartPreview> = {}): RestartPreview {
       pendingClients: 0n,
       running: 0n,
       queued: 0n,
-      plugins: 0n,
       complete: true,
     },
     requiresSecondConfirmation: false,
@@ -128,7 +127,6 @@ describe("RuntimeVersionBanner", () => {
               pendingClients: 0n,
               running: 1n,
               queued: 0n,
-              plugins: 0n,
               complete: true,
             },
             entries: [
@@ -160,7 +158,6 @@ describe("RuntimeVersionBanner", () => {
               pendingClients: 0n,
               running: 0n,
               queued: 0n,
-              plugins: 0n,
               complete: false,
             },
           }),
@@ -227,7 +224,6 @@ function makeControl(over: {
           pendingClients: 0n,
           running,
           queued: 0n,
-          plugins: 0n,
           complete: true,
         },
         entries: Array.from({ length: Number(otherClients) }, (_unused, index) => ({

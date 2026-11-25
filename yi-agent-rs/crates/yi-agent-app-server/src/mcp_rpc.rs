@@ -42,10 +42,9 @@ pub fn handle_mcp_request_at(
 }
 
 fn list(host_workdir: &Path, params: &Value) -> Result<Value, RpcError> {
-    // 项目作用域**复用** `plugins/list` 的那份实现（`server.rs::plugin_scope`）：
-    // MCP / 插件 / 技能三处指的都是「项目目录下的 .yi-agent」，再抄第三份会让
-    // 三者在「空白 project 怎么办」「要不要 trim」这类细节上悄悄分叉。
-    let project = crate::server::plugin_scope(host_workdir, params);
+    // 项目作用域与技能面板共用一份实现：两者指的都是「项目目录下的
+    // .yi-agent」，各抄一份会让「空白 project 怎么办」这类细节悄悄分叉。
+    let project = crate::server::request_project_scope(host_workdir, params);
     let path = yi_agent_mcp::config_path(&project);
 
     let cfg = match McpConfig::load(&project) {
@@ -127,7 +126,7 @@ fn list(host_workdir: &Path, params: &Value) -> Result<Value, RpcError> {
 /// 返回的是**写盘之后**重新读出来的视图：面板据它更新，避免乐观更新与真实
 /// 状态分叉。写盘失败直接报错，不做「内存里改了、磁盘没改」的假成功。
 fn set(host_workdir: &Path, params: &Value) -> Result<Value, RpcError> {
-    let project = crate::server::plugin_scope(host_workdir, params);
+    let project = crate::server::request_project_scope(host_workdir, params);
     let enabled = params
         .get("enabled")
         .and_then(Value::as_bool)

@@ -32,7 +32,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// 宿主拥有的环境变量名。与 `plugins/contracts/fixtures/host-v1.json` 的
+/// 宿主拥有的环境变量名。与 `plugins/superpowers-kanban/contract/host-v1.json` 的
 /// `reservedEnv` 及宿主侧 `RESERVED_ENV` **逐字一致**；三处任一漂移，
 /// 插件就能覆盖一个本该保留的变量。
 pub const RESERVED_ENV: [&str; 3] = [
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn the_reserved_list_matches_the_published_contract() {
-        let contract = include_str!("../../../../contracts/fixtures/host-v1.json");
+        let contract = include_str!("../../../contract/host-v1.json");
         let value: serde_json::Value = serde_json::from_str(contract).expect("fixture parses");
         let declared: Vec<String> = value["reservedEnv"]
             .as_array()

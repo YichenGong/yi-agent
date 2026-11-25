@@ -5571,13 +5571,6 @@ fn execute_slash_command(
             history.push(HistoryCell::Separator { label: Some(label) }, width);
             KeyOutcome::None
         }
-        SlashCommand::Plugins => {
-            let lines = crate::tui::plugins::handle_plugins(workdir, args.as_deref().unwrap_or(""));
-            for line in lines {
-                history.push(HistoryCell::Separator { label: Some(line) }, width);
-            }
-            KeyOutcome::None
-        }
         SlashCommand::Mcp => {
             match parse_mcp_args(args.as_deref().unwrap_or("")) {
                 Ok(McpAction::Status) => {
@@ -17325,7 +17318,7 @@ mod notification_tests {
             );
         }
         // 主会话的管理命令绝不能出现在旁支候选里。
-        for hidden in ["clear", "model", "compact", "runtime", "plugins"] {
+        for hidden in ["clear", "model", "compact", "runtime"] {
             assert!(!names.contains(&hidden), "旁支候选不该列出 /{hidden}");
         }
     }

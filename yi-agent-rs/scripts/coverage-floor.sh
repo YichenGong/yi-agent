@@ -6,12 +6,10 @@
 # `justfile` 的 `ci-patch` 注释已经记录过这个结论：全仓行覆盖 87~90%，设总阈值
 # 只会被存量拉平、失去信号。真正要抓的是「某块逻辑几乎没人测」的单点塌陷。
 #
-# 为什么只卡三个模块
+# 为什么只卡一个模块
 # ---------------------------------------------------------------
 # 2026-11-16 实测（`cargo llvm-cov -p yi-agent-app-server --lib`）：
 #
-#   plugin_manager/service.rs       7.31%   588 行 —— 真缺口，PluginService 实现体
-#   rpc/plugin_management.rs       38.78%  1390 行 —— 真缺口，管理 RPC 全层
 #   server/driver/turn_driver.rs   65.90%  1091 行 —— 真缺口，本轮修复所在地
 #
 # 同一份报告里 `server/transport/mod.rs` 与 `side_conversation/registry.rs` 的
@@ -44,8 +42,6 @@ fi
 
 # <路径后缀> <最低行覆盖百分比>
 FLOORS=(
-    "plugin_manager/service.rs 5"
-    "rpc/plugin_management.rs 35"
     "server/driver/turn_driver.rs 60"
 )
 

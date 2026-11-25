@@ -4,7 +4,7 @@
 //! 分类抽成纯函数 `classify` 以便脱 git 单测。只服务带 `driver_ref` 的会话
 //! （驱动方给了不透明句柄的那些）；普通会话的 cwd 是用户项目目录，任何情况都不删。
 //!
-//! 路径与分支的**约定落点**住在 [`crate::plugin_worktree`]（含命名空间的归属裁定
+//! 路径与分支的**约定落点**住在 [`crate::driver_worktree`]（含命名空间的归属裁定
 //! 与理由）；本模块只消费它，不再自己拼字符串。
 
 use std::path::{Path, PathBuf};
@@ -87,7 +87,7 @@ pub enum WorktreeReclaim {
 /// 干净且已并入 → 可删；其余（脏/未并入/分支缺失）→ 破坏性。
 pub fn classify(
     is_card_session: bool,
-    under_plugin_worktree_dir: bool,
+    under_driver_worktree_dir: bool,
     in_worktree_list: bool,
     dirty: bool,
     branch: BranchState,
@@ -96,7 +96,7 @@ pub fn classify(
     if !is_card_session {
         return WorktreeReclaim::None;
     }
-    if !under_plugin_worktree_dir || !in_worktree_list {
+    if !under_driver_worktree_dir || !in_worktree_list {
         return WorktreeReclaim::Keep {
             path,
             reason: "cwd 不是本项目登记在册的插件 worktree，拒绝删除".to_string(),
@@ -119,7 +119,7 @@ pub fn classify(
 ///
 /// 入参名沿用通用元字段（旧名 `card_id`/`board_project`）：`driver_ref` 是驱动方给的
 /// **不透明**句柄，宿主只按既有约定拿它推导分支名（见
-/// [`crate::plugin_worktree::branch_name`]），不解释它的含义。
+/// [`crate::driver_worktree::branch_name`]），不解释它的含义。
 pub fn decide(
     driver_ref: Option<&str>,
     driver_project: Option<&str>,
@@ -137,7 +137,7 @@ pub fn decide(
     };
     let project_path = Path::new(project);
     let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let worktree_dir = crate::plugin_worktree::worktree_dir(project_path);
+    let worktree_dir = crate::driver_worktree::worktree_dir(project_path);
     let worktree_dir_canon = worktree_dir
         .canonicalize()
         .unwrap_or_else(|_| worktree_dir.clone());
@@ -147,7 +147,7 @@ pub fn decide(
         .unwrap_or_default()
         .trim()
         .is_empty();
-    let branch = crate::plugin_worktree::branch_name(&slugify(driver_ref));
+    let branch = crate::driver_worktree::branch_name(&slugify(driver_ref));
     let base = default_branch(project_path);
     let branch_state = if !git_ok(
         project_path,
@@ -266,12 +266,12 @@ mod tests {
     }
 
     /// 在插件 worktree 领地（`<project>/.worktrees/<ns>/<slug>`）建一块真
-    /// worktree，分支取 [`crate::plugin_worktree::branch_name`]。
-    fn add_plugin_worktree(project: &Path, card_id: &str) -> PathBuf {
+    /// worktree，分支取 [`crate::driver_worktree::branch_name`]。
+    fn add_driver_worktree(project: &Path, card_id: &str) -> PathBuf {
         let slug = slugify(card_id);
-        let path = crate::plugin_worktree::worktree_dir(project).join(&slug);
+        let path = crate::driver_worktree::worktree_dir(project).join(&slug);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let branch = crate::plugin_worktree::branch_name(&slug);
+        let branch = crate::driver_worktree::branch_name(&slug);
         assert!(
             Command::new("git")
                 .arg("-C")
@@ -322,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_keeps_when_not_a_plugin_worktree() {
+    fn classify_keeps_when_not_a_driver_worktree() {
         // 在 worktree list 里但不是看板 worktree 路径 → 硬保留。
         assert!(matches!(
             classify(true, false, true, false, BranchState::Merged, wt()),
@@ -364,7 +364,7 @@ mod tests {
     fn decide_deletes_a_clean_merged_card_worktree() {
         let dir = tempfile::TempDir::new().unwrap();
         let project = init_repo(&dir.path().join("proj").tap_mkdir());
-        let wt = add_plugin_worktree(&project, "card-1");
+        let wt = add_driver_worktree(&project, "card-1");
         let p = project.to_string_lossy().to_string();
         let got = decide(Some("card-1"), Some(&p), &wt);
         assert!(matches!(got, Reclaim::Delete { .. }), "{got:?}");
@@ -375,7 +375,7 @@ mod tests {
     fn decide_flags_a_dirty_card_worktree() {
         let dir = tempfile::TempDir::new().unwrap();
         let project = init_repo(&dir.path().join("proj").tap_mkdir());
-        let wt = add_plugin_worktree(&project, "card-1");
+        let wt = add_driver_worktree(&project, "card-1");
         std::fs::write(wt.join("scratch.txt"), "wip").unwrap();
         let p = project.to_string_lossy().to_string();
         let got = decide(Some("card-1"), Some(&p), &wt);
@@ -392,7 +392,7 @@ mod tests {
     fn decide_flags_an_unmerged_branch() {
         let dir = tempfile::TempDir::new().unwrap();
         let project = init_repo(&dir.path().join("proj").tap_mkdir());
-        let wt = add_plugin_worktree(&project, "card-1");
+        let wt = add_driver_worktree(&project, "card-1");
         // 分支上多一个未并入 main 的提交。
         std::fs::write(wt.join("more.txt"), "x").unwrap();
         git(&wt, &["add", "-A"]);
@@ -422,7 +422,7 @@ mod tests {
     fn remove_deletes_a_linked_worktree() {
         let dir = tempfile::TempDir::new().unwrap();
         let project = init_repo(&dir.path().join("proj").tap_mkdir());
-        let wt = add_plugin_worktree(&project, "card-1");
+        let wt = add_driver_worktree(&project, "card-1");
         remove(&wt, &project, false).expect("clean removal succeeds");
         assert!(!wt.exists(), "worktree dir is gone");
         assert!(

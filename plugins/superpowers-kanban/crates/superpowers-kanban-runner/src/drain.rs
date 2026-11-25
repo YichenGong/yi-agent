@@ -91,9 +91,9 @@ impl Drain {
 
 /// 宿主 lifecycle 日志的落点：`<instance_home>/plugins/lifecycle/<plugin>.json`。
 ///
-/// 与 `yi-agent-plugins::JournalStore::path` 同一个拼法。插件不链接那个 crate
-/// （对宿主零依赖），所以路径在这里重复一次；`drain.rs` 的测试用
-/// `include_str!` 读宿主契约里的阶段清单，两边漂移会红。
+/// 拼法沿用已移除的宿主平台（`JournalStore::path`），因为旧实例根下可能仍留着
+/// 待回收的日志目录。看板对宿主零依赖，所以路径在这里写死一次；阶段清单由
+/// `include_str!` 钉在 `lifecycle-v1.schema.json` 上，两边漂移会红。
 pub fn journal_path(instance_home: &Path) -> PathBuf {
     instance_home
         .join("plugins")
@@ -302,7 +302,8 @@ mod tests {
     fn the_phase_list_matches_the_host_schema() {
         // 与宿主 `plugins/contracts/lifecycle-v1.schema.json` 的枚举逐项一致。
         // include_str! 让它成为编译期依赖：契约改名而这里没跟，测试就红。
-        let schema = include_str!("../../../../contracts/lifecycle-v1.schema.json");
+        let schema =
+            include_str!("../../../../../yi-agent-rs/contracts/fixtures/lifecycle-v1.schema.json");
         let value: serde_json::Value = serde_json::from_str(schema).unwrap();
         let phases: Vec<&str> = value["properties"]["phase"]["enum"]
             .as_array()

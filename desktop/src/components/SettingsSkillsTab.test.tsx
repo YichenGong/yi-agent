@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { SettingsSkillsTab } from "./SettingsSkillsTab";
 import type { SkillsCall } from "../lib/skills";
 
-/** `vi.fn` 推断不出泛型签名，按既有约定一次性断言（同 `pluginSettings.test.ts`）。 */
+/** `vi.fn` 推断不出泛型签名，按既有约定一次性断言（同 `skills.test.ts`）。 */
 const seam = (fn: unknown) => fn as unknown as SkillsCall;
 
 afterEach(cleanup);

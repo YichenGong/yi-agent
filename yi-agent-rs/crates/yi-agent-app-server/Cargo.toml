@@ -37,10 +37,6 @@ yi-agent-supervisors = { path = "../yi-agent-supervisors" }
 # `runtime/status` reads the guardian's grant-free status frame. Dependency-light
 # by design (no SQLite, no provider), so this does not pull a second stack in.
 yi-agent-lifecycle = { path = "../yi-agent-lifecycle" }
-# 会话绑定（`ThreadMeta::plugin_bindings`）与 turn 准入（`TurnPermit`）。
-# 只用到 `Binding`/`Admission`/`TurnPermit` 与 `PluginError` 的种类判据，
-# 不链接任何插件实现。
-yi-agent-plugins = { path = "../yi-agent-plugins" }
 anyhow.workspace = true
 axum = { workspace = true, features = ["ws"] }
 # `lead::ensure_lead_meta` 给组长 meta 盖创建时间戳(epoch 毫秒)。与
@@ -73,11 +69,6 @@ uuid.workspace = true
 tempfile = "3"
 
 [dev-dependencies]
-# 端到端串联测试要跑**真插件**服务（判定、journal、锁全是真的），只把模型换成
-# mock。只有 dev-dependency：宿主生产代码不依赖看板类型，D4 的"宿主不认识看板"
-# 不被打破。
-superpowers-kanban-runner = { path = "../../../plugins/superpowers-kanban/crates/superpowers-kanban-runner" }
-superpowers-kanban-core = { path = "../../../plugins/superpowers-kanban/crates/superpowers-kanban-core" }
 # Endpoint stubbing for the `onboarding/*` connection probe tests.
 wiremock = "0.6"
 tokio-tungstenite = "0.29"

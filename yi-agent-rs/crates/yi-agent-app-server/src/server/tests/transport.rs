@@ -7,8 +7,6 @@ use super::*;
 /// 钉死），故本测试就是 detach 后的等价性证明。
 #[tokio::test]
 async fn write_or_fatal_reports_a_local_write_failure_on_the_fatal_channel() {
-    use std::path::{Path, PathBuf};
-
     let hub = crate::broadcast::Broadcaster::new();
     let local = crate::broadcast::ClientId::local();
     let _rx = hub.register(local.clone());
@@ -17,30 +15,12 @@ async fn write_or_fatal_reports_a_local_write_failure_on_the_fatal_channel() {
     hub.unregister(&local);
 
     let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::channel::<anyhow::Error>(1);
-    let state = crate::rpc::PluginChannelState {
-        hub: std::sync::Arc::new(hub),
-        client: local,
-        client_scope: crate::protocol::Scope::Admin,
-        resident_dir: PathBuf::new(),
-        theme_handle: crate::theme_tool::ThemeHandle::new(std::env::temp_dir()),
-        watchman_home: PathBuf::new(),
-        plugin_catalog: PathBuf::new(),
-        plugin_home: PathBuf::new(),
-        watchman_install: std::sync::Arc::new(|_exe: &Path, _home: &Path| -> Result<(), String> {
-            Ok(())
-        }),
-        resolve_plugin: std::sync::Arc::new(|_name: &str| -> Option<PathBuf> { None }),
-        ensure_daemon: std::sync::Arc::new(|_project: &Path| -> Result<bool, String> { Ok(true) }),
-        watchman_uninstall: std::sync::Arc::new(|_home: &Path| -> Result<(), String> { Ok(()) }),
-        plugin_gate: None,
-        managed_session: false,
-        bringup_policy: yi_agent_subagent::attach::BringUpPolicy::Embedded,
-        fatal_tx,
-    };
+    let hub = std::sync::Arc::new(hub);
 
     crate::rpc::write_or_fatal(
-        &state,
-        crate::protocol::RequestId::Num(1),
+        &hub,
+        &local,
+        &fatal_tx,
         crate::server::ok_response(crate::protocol::RequestId::Num(1), serde_json::json!({})),
     )
     .await;
@@ -138,11 +118,8 @@ async fn agent_factory_failure_returns_internal_error() {
             watchman_install: Arc::new(|_exe: &Path, _home: &Path| Ok(())),
             watchman_uninstall: Arc::new(|_home: &Path| Ok(())),
             watchman_home: PathBuf::new(),
-            plugin_catalog: PathBuf::new(),
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
-            resolve_plugin: Arc::new(|_name: &str| -> Option<PathBuf> { None }),
-            ensure_daemon: Arc::new(|_project: &Path| -> Result<bool, String> { Ok(true) }),
             lead_inbox: crate::lead::LeadInbox::new(),
             lead_replies: crate::lead::LeadReplies::new(),
             lead_control: crate::lead_control::LeadControlInbox::new(),

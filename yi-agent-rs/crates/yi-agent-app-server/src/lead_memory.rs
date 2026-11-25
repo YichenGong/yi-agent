@@ -130,7 +130,7 @@ use yi_agent_core::{Tool, ToolMetadata, ToolResult, ToolSource};
 
 pub(crate) fn lead_memory_metadata() -> ToolMetadata {
     ToolMetadata {
-        source: ToolSource::Plugin {
+        source: ToolSource::Extension {
             name: "lead".to_string(),
         },
         requires_confirmation: false,
@@ -531,7 +531,6 @@ mod tests {
 
     fn lead_test_meta(id: &str, role: Option<&str>) -> crate::thread_store::ThreadMeta {
         crate::thread_store::ThreadMeta {
-            plugin_bindings: Vec::new(),
             thread_id: id.into(),
             cwd: "/tmp".into(),
             model: "m".into(),

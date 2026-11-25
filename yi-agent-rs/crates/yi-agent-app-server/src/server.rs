@@ -76,6 +76,7 @@ pub(crate) use runtime_binding::{
 };
 
 pub(crate) mod rpc_io;
+pub(crate) use rpc_io::request_project_scope;
 pub(crate) mod task_bridge;
 pub(crate) mod watchers;
 
@@ -115,7 +116,7 @@ pub(crate) use thread_index::{
 pub use thread_index::saturate_u32;
 
 pub(crate) mod migration;
-pub(crate) mod plugin_bridge;
+pub(crate) mod resident_watch;
 pub(crate) mod watchman;
 
 #[allow(unused_imports)]
@@ -123,19 +124,15 @@ pub(crate) use migration::{
     migrate_legacy_model_keys_on_startup, migrate_legacy_registry_file,
     migrate_legacy_resident_requests_on_startup,
 };
-#[allow(unused_imports)]
-pub(crate) use plugin_bridge::{
-    PLUGIN_READY_TIMEOUT, PluginQueryError, PluginSummary, list_installed_plugins, plugin_query,
-    plugin_query_self, plugin_query_socket_ready, plugin_scope, project_arg,
-    spawn_resident_watch_loop,
-};
+#[cfg(test)]
+pub(crate) use watchman::ensure_watchman_installed_in;
 #[allow(unused_imports)]
 pub(crate) use watchman::{
-    PLUGIN_READY_POLL, agent_trace_row, ensure_watchman_installed, ensure_watchman_installed_in,
-    ensure_watchman_installed_until, production_watchman_install, production_watchman_uninstall,
-    project_has_plugin_manifest, should_evict, skills_home_from,
-    wait_for_plugin_query_socket_until, wait_for_plugin_query_socket_within, watchman_home_from,
+    agent_trace_row, production_watchman_install, production_watchman_uninstall,
+    project_has_plugin_manifest, should_evict, skills_home_from, watchman_home_from,
 };
+
+pub(crate) use resident_watch::spawn_resident_watch_loop;
 
 pub(crate) mod assembly;
 
@@ -469,16 +466,6 @@ pub(crate) struct RuntimeAttachments {
     /// 它是「往哪个 `Library/LaunchAgents` 写」与「读哪个 plist 判已装」的
     /// 唯一来源，抽出来测试才不会误判真实 home 里的安装状态。
     pub(crate) watchman_home: PathBuf,
-    /// 官方插件目录文件。**按连接注入**：同一进程里的两个 app-server（本地与
-    /// 远端，或多账号）必须能各自指向不同的官方源，而进程级
-    /// `YI_AGENT_PLUGIN_CATALOG` 只能有一个值。并行测试也靠它隔离。
-    pub(crate) plugin_catalog: PathBuf,
-    /// 按名字解析插件可执行文件（`plugin/install` 的第二步）。可注入的理由
-    /// 见 [`ResolvePlugin`]：靠改 `PATH` 来测会在并行用例间互相污染。
-    pub(crate) resolve_plugin: ResolvePlugin,
-    /// 拉起项目 daemon（`plugin/install` 的最后一步）。可注入的理由同
-    /// `watchman_install`：生产实现会真的 `spawn` 一个 detached 进程。
-    pub(crate) ensure_daemon: EnsureDaemon,
     /// 组长信箱:普通会话经 `ask_lead` 投递的消息进这里,主循环的
     /// `select!` 分支消费它。与 `theme`/`git_diff` 同样的注入理由——测试要在
     /// 主循环之外拿到**同一个**实例投递,自造一份会投进没人听的通道。
@@ -506,23 +493,6 @@ pub(crate) type WatchmanInstall = Arc<dyn Fn(&Path, &Path) -> Result<(), String>
 /// Removes the resident watchman under `home`; see
 /// [`yi_agent_supervisors::watchman::uninstall`].
 pub(crate) type WatchmanUninstall = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
-
-/// 按插件名解析可执行文件；生产即
-/// [`crate::plugin_worktree::resolve_plugin_command`]。
-///
-/// 之所以是做成一等可注入句柄、而不是让 handler 直接调那个函数：它的实现读
-/// `PATH`，而测「按请求里的名字解析」就必须让某个名字可解析。若靠改进程级
-/// `PATH`，同进程里并行跑的其它用例会在一小段窗口里看到假的 `PATH`（它们
-/// 可能正在 `spawn` 子进程）——那是**偶发**失败，不是确定性的证据。注入之后
-/// 测试完全不需要碰进程环境。
-pub(crate) type ResolvePlugin = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
-
-/// 保证某个项目有活着的 daemon；见
-/// [`yi_agent_supervisors::daemon::ensure_running`]。
-///
-/// 可注入的理由同 `watchman_install`：生产实现会 `spawn` 一个 detached 的
-/// `daemon serve` 并等待它就绪，测试里绝不能真的拉起进程。
-pub(crate) type EnsureDaemon = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
 
 #[cfg(test)]
 mod path_semantics_tests;
@@ -618,12 +588,6 @@ pub(crate) type WsDeviceRegistry =
 #[cfg(test)]
 mod resident_rpc_tests;
 
-#[cfg(test)]
-mod plugin_query_tests;
-
-#[cfg(test)]
-mod plugins_tests;
-
 mod driver_resume;
 
 #[cfg(test)]
@@ -641,9 +605,6 @@ mod git_diff_watcher_tests;
 
 #[cfg(test)]
 mod watchman_install_tests;
-
-#[cfg(test)]
-mod plugin_ready_tests;
 
 #[cfg(test)]
 mod evict_idle_tests;

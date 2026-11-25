@@ -18,13 +18,12 @@ use std::process::Command;
 /// 应用自定义命令的 ACL 清单。
 ///
 /// **为什么必须有它。** Tauri 只在三种情况下对自定义命令做 ACL 检查：命令是
-/// `plugin:` 命令、应用声明了 app manifest、或来源不是 local。`plugin-asset://`
-/// 是已注册协议，因此插件页面被判定为 local；本仓库原先没有 `permissions/`，
-/// `has_app_acl_manifest` 恒为 false。三者全不成立，于是 `rpc`、`set_relay_url`
-/// 等命令对插件页面**完全不经过 ACL**（实测可调用 `set_relay_url`）。
+/// `plugin:` 命令、应用声明了 app manifest、或来源不是 local。本仓库原先没有
+/// `permissions/`，`has_app_acl_manifest` 恒为 false，于是 `rpc`、`set_relay_url`
+/// 等命令**完全不经过 ACL**。
 ///
 /// 声明 manifest 后，自定义命令默认不被任何窗口允许，必须在 capability 里逐个
-/// 列出——这正是不想让插件窗口拿到的能力。新增 `bridge::*` 命令时必须同步加到
+/// 列出。新增 `bridge::*` 命令时必须同步加到
 /// 这里和 `capabilities/default.json`，否则主窗口会调不动它。
 /// Every command `invoke_handler` exposes must be listed here: declaring an app ACL
 /// manifest makes every custom command denied by default, so a missing entry is not
@@ -59,17 +58,10 @@ const APP_COMMANDS: &[&str] = &[
     "runtime_active_operation",
     "runtime_known_scopes",
     "runtime_scope_for_project",
-    "runtime_plugin_demand_acquire",
-    "runtime_plugin_demand_release",
     "runtime_migration_preview",
     "runtime_migration_confirm",
     "runtime_migration_operation",
     "runtime_active_migration",
-    "open_plugin_view",
-    "close_plugin_view",
-    "plugin_committed_activation",
-    "plugin_host_identity",
-    "plugin_bind_host",
     "foreground_root_recovery_inspect",
     "foreground_root_recovery_prepare",
     "foreground_root_recovery_confirm",

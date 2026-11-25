@@ -3919,40 +3919,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
-name = "superpowers-kanban-core"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "superpowers-kanban-ipc"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "superpowers-kanban-runner"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "superpowers-kanban-core",
- "superpowers-kanban-ipc",
- "toml",
-]
-
-[[package]]
 name = "symlink"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5301,7 +5267,6 @@ dependencies = [
  "yi-agent-flags",
  "yi-agent-lifecycle",
  "yi-agent-mcp",
- "yi-agent-plugins",
  "yi-agent-relay",
  "yi-agent-runtime",
  "yi-agent-store",
@@ -5329,8 +5294,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "superpowers-kanban-core",
- "superpowers-kanban-runner",
  "tar",
  "tempfile",
  "tokio",
@@ -5346,7 +5309,6 @@ dependencies = [
  "yi-agent-flags",
  "yi-agent-lifecycle",
  "yi-agent-mcp",
- "yi-agent-plugins",
  "yi-agent-power",
  "yi-agent-relay",
  "yi-agent-runtime",
@@ -5431,22 +5393,6 @@ dependencies = [
  "tracing",
  "wiremock",
  "yi-agent-core",
-]
-
-[[package]]
-name = "yi-agent-plugins"
-version = "0.1.15"
-dependencies = [
- "base64 0.22.1",
- "ed25519-dalek",
- "flate2",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5541,7 +5487,6 @@ dependencies = [
  "uuid",
  "yi-agent-core",
  "yi-agent-lifecycle",
- "yi-agent-plugins",
 ]
 
 [[package]]
@@ -5588,7 +5533,6 @@ dependencies = [
  "tracing",
  "yi-agent-flags",
  "yi-agent-lifecycle",
- "yi-agent-plugins",
  "yi-agent-store",
 ]
 

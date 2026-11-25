@@ -338,7 +338,6 @@ where
         resident_dir,
         skills_home,
         instance_home,
-        plugin_catalog,
         remote_dir,
         theme,
         git_diff,
@@ -346,8 +345,6 @@ where
         watchman_install,
         watchman_uninstall,
         watchman_home,
-        resolve_plugin,
-        ensure_daemon,
         lead_inbox,
         lead_replies,
         lead_control,
@@ -367,9 +364,6 @@ where
         // 闭包，因为用户会在运行中拨它（spec §3.2）。
         side_gate,
     } = attachments;
-    // 受管插件存储就是实例根：`plugins/v1/*` 的登记、授权、发布目录全在它下面。
-    // 与 `watchman_home`（真实 `$HOME`，只用于登录项）刻意分开。
-    let plugin_home = instance_home.clone();
     // 活跃父来源表:一个进程一份。driver 在会话 attach / 每轮刷新后把发布器放进
     // 这里,resolver 优先读它;只有父不在本进程驱动时才冷读磁盘。
     let live_parents = live_side_parents
@@ -414,9 +408,6 @@ where
     // driver task 会 clone 该 sender 上报 turn 完成事件;主循环持有它,
     // 保证 `turn_rx` 不会提前关闭。
     let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
-    // detach 出去的 plugin handler 唯一需要回到主循环的信号：stdio
-    // `local` 写失败是致命的（`?` 语义从前由内联 await 直接传播）。
-    let (fatal_tx, mut fatal_rx) = mpsc::channel::<anyhow::Error>(1);
 
     // 反向权限请求的等待登记表:key 为 `perm-<seq>`,value 为向 driver
     // 回传决定的 oneshot 端。主循环在读到客户端响应时据此路由。
@@ -940,65 +931,6 @@ where
                     crate::rpc::Domain::Onboarding => dispatch_domain!(crate::rpc::onboarding::handle),
                     crate::rpc::Domain::Resident => dispatch_domain!(crate::rpc::resident::handle),
                     crate::rpc::Domain::Runtime => dispatch_domain!(crate::rpc::runtime::handle),
-                    crate::rpc::Domain::Plugin => {
-                        // 门禁（initialize / scope）已在上面同步做完；这里只把
-                        // **处理** detach 出去。主循环是单 task，内联 await 会串行
-                        // 堵住所有 thread 的 RPC；主 runtime 是多线程的，故
-                        // `tokio::spawn` 让它在别的 worker 上跑、主循环立刻回到
-                        // `select!`。（`spawn_blocking(..).await` 做不到：主 task
-                        // 仍要 await 它返回。）
-                        let state = std::sync::Arc::new(crate::rpc::PluginChannelState {
-                            hub: std::sync::Arc::clone(&hub),
-                            client: client.clone(),
-                            client_scope,
-                            resident_dir: resident_dir.clone(),
-                            theme_handle: theme_handle.clone(),
-                            watchman_home: watchman_home.clone(),
-                            plugin_home: plugin_home.clone(),
-                            plugin_catalog: plugin_catalog.clone(),
-                            watchman_install: std::sync::Arc::clone(&watchman_install),
-                            watchman_uninstall: std::sync::Arc::clone(&watchman_uninstall),
-                            resolve_plugin: std::sync::Arc::clone(&resolve_plugin),
-                            ensure_daemon: std::sync::Arc::clone(&ensure_daemon),
-                            plugin_gate: crate::plugin_gate::Gate::from_process_environment(),
-                            // Read per request, like the shell authorization above:
-                            // `initialize` may arrive after this connection was
-                            // registered, and a cached value would tell the install
-                            // path "not managed" for a session the shell owns.
-                            managed_session: shell_authorizations
-                                .lock()
-                                .await
-                                .get(&client)
-                                .is_some(),
-                            // The host policy the entry point resolved, not the
-                            // connection's identity: a remote client must inherit
-                            // it, and its JSON cannot declare it.
-                            bringup_policy: bringup.policy,
-                            fatal_tx: fatal_tx.clone(),
-                        });
-                        let req = req.clone();
-                        let id = id.clone();
-                        tokio::spawn(async move {
-                            let result =
-                                crate::rpc::plugin::handle_shared(&state, &req, id.clone()).await;
-                            match result {
-                                Ok(crate::rpc::Flow::Continue) => {}
-                                // 域内兜底：与搬移前的原始 dispatch 逐字一致。
-                                Ok(crate::rpc::Flow::Unknown) => {
-                                    crate::rpc::write_or_fatal(
-                                        &state,
-                                        id.clone(),
-                                        err_response(id, RpcError::method_not_found(&req.method)),
-                                    )
-                                    .await;
-                                }
-                                Err(error) => {
-                                    let _ = state.fatal_tx.send(error).await;
-                                }
-                            }
-                        });
-                        continue;
-                    }
                     crate::rpc::Domain::Image => dispatch_domain!(crate::rpc::image::handle),
                     crate::rpc::Domain::Workspace => dispatch_domain!(crate::rpc::workspace::handle),
                     crate::rpc::Domain::Process => dispatch_domain!(crate::rpc::process::handle),
@@ -1181,7 +1113,6 @@ where
                     eprintln!("[app-server] side task panicked: {error}");
                 }
             }
-            Some(error) = fatal_rx.recv() => return Err(error),
             _ = power_ticker.tick() => {
                 // 保活拍仍然保留：`local_busy` 随会话状态变化、`remote_touch_busy`
                 // 随时间流逝过期，这两件事都不会产生设置事件，必须靠周期性重算。
@@ -1312,9 +1243,6 @@ where
                         lead_control_replies: &lead_control_replies,
                         lead_target: Some(delivery.lead),
                         // 组长路径（投递 / 写指令）：不绑插件、不设准入闸门、不落绑定。
-                        session_binding: None,
-                        admission: None,
-                        instance_home: None,
                         driver_gate: None,
                         #[cfg(test)]
                         before_prompt_send: None,
@@ -1378,9 +1306,6 @@ where
                     lead_control_replies: &lead_control_replies,
                     lead_target: Some(target),
                     // 组长路径（投递 / 写指令）：不绑插件、不设准入闸门、不落绑定。
-                    session_binding: None,
-                    admission: None,
-                    instance_home: None,
                     driver_gate: None,
                     #[cfg(test)]
                     before_prompt_send: None,
@@ -1435,9 +1360,6 @@ where
                     // 写指令不投递给组长，故没有 lead target。
                     lead_target: None,
                     // 组长路径（投递 / 写指令）：不绑插件、不设准入闸门、不落绑定。
-                    session_binding: None,
-                    admission: None,
-                    instance_home: None,
                     driver_gate: None,
                     #[cfg(test)]
                     before_prompt_send: None,

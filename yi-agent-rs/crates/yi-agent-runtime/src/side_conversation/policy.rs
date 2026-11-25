@@ -89,7 +89,7 @@ mod tests {
             ("web_fetch", yi_agent_core::ToolSource::Builtin),
             (
                 "read",
-                yi_agent_core::ToolSource::Plugin {
+                yi_agent_core::ToolSource::Extension {
                     name: "fake".into(),
                 },
             ),
