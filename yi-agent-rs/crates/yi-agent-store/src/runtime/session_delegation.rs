@@ -215,7 +215,7 @@ impl RuntimeCoordinator {
             return Err(RuntimeCoordinatorError::session_delegation(
                 SessionFailureCode::StopUnproven,
                 format!(
-                    "{} execution(s) of the previous driver are not proven stopped;                      a missing record is not a stop proof",
+                    "{} execution(s) of the previous driver are not proven stopped; a missing record is not a stop proof",
                     unsettled.len()
                 ),
             ));
