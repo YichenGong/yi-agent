@@ -39,6 +39,18 @@
 - 前端 SDK 与面板源码（`kanban/sdk/`、`kanban/ui/`，产物不入库）
 - 与宿主共读的地址/协议契约（`kanban/contract/`、`contracts/fixtures/`）
 
+**crate 布局（内建后）**：
+
+| crate / 目录 | 职责 | 验证入口 |
+|---|---|---|
+| `yi-agent-kanban-core` | 卡片状态机、`board.json`、inbox、租约、日历与开关解析（`switch.rs` / `layout.rs`） | `cargo test -p yi-agent-kanban-core`（120） |
+| `yi-agent-kanban-ipc` | 看板↔宿主 socket 契约与线协议；`PROTOCOL_VERSION` 与宿主 `yi-agent-store::ipc` 同步 | `cargo test -p yi-agent-kanban-ipc`（65 passed + 1 ignored 跨进程） |
+| `yi-agent-kanban-runner` | `run` 推进循环、一次性 CLI 动词、`driver/next` 决策；二进制名 `superpowers-kanban` | `cargo test -p yi-agent-kanban-runner`（429） |
+| `kanban/`（非 crate） | 看板自有资产：`plugin.json`、`contract/`、`skills/`、`supervisors/`、`README`、`INSTALL`、示例日历 | 随 crate 用 `include_str!` 编入，漂移即测试失败 |
+| `kanban/ui`、`kanban/sdk` | 看板面板源码与前端 SDK（构建产物不入库） | `just kanban-ui-check`（tsc + 167 vitest） |
+
+`just kanban-workspace-check` 一次跑三个 crate；`just kanban-check` 再加 UI。
+
 **不做什么：**
 - 不写 spec / plan（上游是 `brainstorming` / `writing-plans`）
 - 不在宿主里留任何看板专属代码路径
