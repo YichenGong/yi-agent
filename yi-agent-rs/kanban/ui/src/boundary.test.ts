@@ -159,18 +159,14 @@ describe("declared methods match the manifest", () => {
     }
   });
 
-  it("declares the two views the page serves", () => {
-    const kinds = manifest.views.map((view) => view.kind).sort();
-    expect(kinds).toEqual(["main", "settings"]);
-  });
-
-  it("names a program entry or none, but never a test root", () => {
-    // `plugin.json` is JSON, so TS narrows `program` to `null` from the literal.
-    // The assertion has to describe both shapes the manifest may take across
-    // T22 (view-only today, program-backed afterwards), not just today's.
-    const program = manifest.program as { entry: string } | null;
-    if (program !== null) {
-      expect(program.entry.endsWith("superpowers-kanban")).toBe(true);
-    }
+  it("still serves the two views the page renders", () => {
+    // `views` / `program` left the manifest when the self-built plugin platform
+    // was removed (2026-11-25): nothing reads those keys any more, and the
+    // board is now a workspace crate rather than an installable plugin. The
+    // capability they described did not disappear though — `App` still renders
+    // a `main` and a `settings` view — so that is what gets asserted.
+    const source = readFileSync(join(UI_ROOT, "App.tsx"), "utf8");
+    expect(source).toContain('view?: "main" | "settings"');
+    expect(source).toContain('view === "settings"');
   });
 });

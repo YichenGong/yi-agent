@@ -1,7 +1,7 @@
 /**
  * The business methods this plugin's backend declares.
  *
- * These strings must match `plugins/superpowers-kanban/plugin.json`'s `methods[]`
+ * These strings must match `kanban/plugin.json`'s `methods[]`
  * entries exactly: the host bridge refuses any method the manifest does not
  * declare, so a typo here fails closed at the boundary rather than reaching a
  * backend that might interpret the name differently.
