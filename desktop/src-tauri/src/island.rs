@@ -14,9 +14,10 @@ pub const ISLAND_WINDOW: &str = "dynamic-island";
 /// 不会压住菜单栏，又足够贴近顶部。
 const TOP_MARGIN: f64 = 40.0;
 
-/// 浮窗初始尺寸。真实尺寸由前端测完经 `island_resize` 覆盖；
-/// 这里只是建窗时的一个合法初值，避免 0 尺寸窗口。
-const INITIAL_WIDTH: f64 = 320.0;
+/// 浮窗初始宽度。必须与 `desktop/src/lib/island/model.ts` 的 `ISLAND_WIDTH_PX`
+/// 一致：`apply_model` 推模型后立刻 `show()`，不等前端 resize，两处不一致会在
+/// 每次「空闲 → 有内容」的首次显示时看到一次横向跳变（spec §3.3）。
+const INITIAL_WIDTH: f64 = 472.0;
 const INITIAL_HEIGHT: f64 = 64.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -549,5 +550,15 @@ mod tests {
             finished_overflow: 0,
         });
         assert!(!snapshot.contains("t1"));
+    }
+
+    #[test]
+    fn initial_width_matches_the_frontend_constant() {
+        // Rust 读不到 TS 常量，只能靠这条文本约定钉住。改前端 ISLAND_WIDTH_PX
+        // 时必须同步这里，否则首帧会以旧宽度出现再跳变。
+        assert_eq!(
+            INITIAL_WIDTH, 472.0,
+            "must match ISLAND_WIDTH_PX in model.ts"
+        );
     }
 }

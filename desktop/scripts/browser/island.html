@@ -11,8 +11,13 @@
         background: #0a0a0a;
         margin: 0;
       }
+      /* 与 island.html 同宽：fixture 必须模拟真实浮窗的固定宽度，否则截图与
+         宽度断言都在测一个不存在的布局。padding 只是给截图留白，不参与宽度
+         断言（断言量的是胶囊自身）。 */
       #root {
         display: inline-block;
+        width: 472px;
+        box-sizing: content-box;
         padding: 24px;
       }
     </style>
