@@ -340,6 +340,7 @@ DynamicIsland          // 根，接收模型、决定整体高度
 - 字号只用 `text-xs` / `text-sm`，自动跟随现有字号缩放机制（`index.css:151-165`）。
 - 动效必须 `motion-safe:` 前缀，遵守「减少动态效果」；参照 `CacheNotice.tsx:45` 与 `RollingNumber.tsx:28-31`。
 - 结果图标：完成 ✓、失败 ✗、中断 ⊘，颜色沿用侧栏映射（`ThreadSidebar.tsx:36-39`）。
+- 运行中指示器：与侧栏同款的 12px 旋转圆环（`size-3 rounded-full border-2 border-line-strong border-t-fg`），旋转走 `useSpinPhase`（WAAPI，相位锚定墙钟）；`prefers-reduced-motion` 时静止保留。见 [运行中指示器设计](./2026-11-25-island-spinner-design.md)。
 
 ### 8.5 浮窗主键与背景
 
