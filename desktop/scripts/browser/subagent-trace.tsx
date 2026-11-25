@@ -144,6 +144,11 @@ function rowsFor(scenario: Scenario): AgentTraceRow[] {
   }
 }
 
+/** 一行用量，形如 daemon 推送的三项；夹具用它验证紧凑数字与总计。 */
+function usage(inputTokens: number, outputTokens: number) {
+  return { inputTokens, outputTokens, cacheReadTokens: Math.round(inputTokens / 2) };
+}
+
 function rowFor(scenario: Scenario, overrides: Partial<SubagentRow> = {}): SubagentRow {
   const base: SubagentRow = {
     taskId: "task-a",
@@ -152,6 +157,7 @@ function rowFor(scenario: Scenario, overrides: Partial<SubagentRow> = {}): Subag
     lastStep: "正在读取 auth/session.ts",
     finished: false,
     parentTaskId: null,
+    usage: usage(9800, 2600),
   };
   if (scenario === "emptyMetadata") {
     // The real "server sent nothing" shape: `objective`/`lastStep` absent.
@@ -166,24 +172,63 @@ function rowFor(scenario: Scenario, overrides: Partial<SubagentRow> = {}): Subag
   return { ...base, ...overrides };
 }
 
+/** 一个三层委派树 + 一个独立根：引导线、末位拐角、层级角标都要有东西可画。 */
 function childrenFor(scenario: Scenario): SubagentRow[] {
   if (scenario !== "children") return [];
   return [
     {
       taskId: "task-a-1",
-      objective: "验证 token 刷新",
+      objective: "验证 token 刷新边界",
       state: "running",
       lastStep: "运行集成测试",
       finished: false,
       parentTaskId: "task-a",
+      usage: usage(6500, 1600),
+    },
+    {
+      taskId: "task-a-1-1",
+      objective: "补充并发刷新的竞态用例",
+      state: "waiting_for_permission",
+      lastStep: null,
+      finished: false,
+      parentTaskId: "task-a-1",
+      usage: usage(2400, 800),
+    },
+    {
+      taskId: "task-a-1-1-1",
+      objective: "第四层：验证刷新令牌被分布式锁串行化后的重试退避",
+      state: "waiting_for_children",
+      lastStep: null,
+      finished: false,
+      parentTaskId: "task-a-1-1",
+      usage: usage(1200, 400),
+    },
+    {
+      taskId: "task-a-1-1-1-1",
+      objective: "第五层：锁超时后的兜底路径",
+      state: "queued",
+      lastStep: null,
+      finished: false,
+      parentTaskId: "task-a-1-1-1",
+      usage: usage(0, 0),
     },
     {
       taskId: "task-a-2",
-      objective: "覆盖并发刷新场景",
+      objective: "覆盖 refresh cookie 配置",
       state: "completed",
       lastStep: null,
       finished: true,
       parentTaskId: "task-a",
+      usage: usage(2800, 400),
+    },
+    {
+      taskId: "task-b",
+      objective: "重构旧版中间件",
+      state: "blocked",
+      lastStep: null,
+      finished: true,
+      parentTaskId: null,
+      usage: usage(5600, 1200),
     },
   ];
 }
@@ -219,6 +264,8 @@ interface State {
    * be a different identity — which is what opening another task is.
    */
   viewKey: number;
+  /** When true the rail gets no rows, so the empty state is what renders. */
+  railEmpty: boolean;
 }
 
 let state: State = {
@@ -231,6 +278,7 @@ let state: State = {
   selected: "task-a",
   panelKey: 0,
   viewKey: 0,
+  railEmpty: false,
 };
 
 /** A re-render trigger the probe can call synchronously. */
@@ -256,7 +304,10 @@ function Fixture() {
   const selected = state.selected;
 
   // The panel mirrors the real app: the rail lists tasks, the detail replaces it.
-  const railRows = useMemo(() => [rowFor(scenario), ...childrenFor(scenario)], [scenario]);
+  const railRows = useMemo(
+    () => (state.railEmpty ? [] : [rowFor(scenario), ...childrenFor(scenario)]),
+    [scenario, state.railEmpty],
+  );
 
   const subscription = subscriptionOf(state);
 
@@ -459,6 +510,18 @@ Object.assign(window, {
         ?.getBoundingClientRect().width ?? 0;
     },
     loadScenario,
+    /** 回到列表视图：截图列表（汇总条 + 树）时用。 */
+    showList() {
+      mutate({ selected: null });
+    },
+    /** 清空列表：截「暂无子 agent」空态用。 */
+    showEmpty() {
+      mutate({ selected: null, scenario: "long", rows: [], railEmpty: true });
+    },
+    /** 打开某一行，切到轨迹视图。 */
+    openTask(taskId: string) {
+      mutate({ selected: taskId });
+    },
     /**
      * One authoritative snapshot with `blocks` folded blocks, as a session that
      * already has a long history would arrive. This is the only shape that can

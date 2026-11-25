@@ -223,19 +223,19 @@ cd .worktrees/desktop-subagent-uiux && git add desktop/src/lib/subagents.ts desk
   - `SubagentStatusIcon({ state, size?: "sm" | "md" })`
   - 升级后的 `SubagentRail`（紧凑线性树 + 顶部汇总/筛选条 + token 用量 + 空态）
 
-- [ ] **Step 1: 更新 `SubagentRail.test.tsx` 编写失败测试**
+- [x] **Step 1: 更新 `SubagentRail.test.tsx` 编写失败测试**
 
 保留既有核心契约测试（空态、点击回调、收起回调、`aria-current`、降级 `taskId`、共享状态表、paused 隐藏步骤、活跃保留步骤），并新增：
 - 父子嵌套渲染：子节点带有 `data-depth="1"`，深度 > 3 显示 `L4`/`L5` 层级角标
 - 顶部汇总与筛选条：显示 `全部 N` / `进行中 M` 与总 token（`formatCompact`）；点击 `进行中` 过滤列表；当活跃数变为 0 时自动回退到全部视图
 - 节点 token 用量：`> 0` 时显示紧凑数字，`=== 0` 时不显示
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd .worktrees/desktop-subagent-uiux/desktop && npx vitest run src/components/SubagentRail.test.tsx`
 Expected: FAIL
 
-- [ ] **Step 3: 实现 `SubagentStatusIcon.tsx` 与重设计的 `SubagentRail.tsx`**
+- [x] **Step 3: 实现 `SubagentStatusIcon.tsx` 与重设计的 `SubagentRail.tsx`**
 
 关键要点：
 - `SubagentStatusIcon`：活跃态用 `useSpinPhase` 驱动旋转圆环（`running` 实主色环、`waiting_*` `border-t-trace-warning`、`queued` `border-t-fg-muted`）；`success` 用 12/14px 对勾 SVG；`danger` 用叉号 SVG；中性非活跃用暂停/横杠 SVG；全部 `aria-hidden="true"`。
@@ -245,12 +245,12 @@ Expected: FAIL
   - 行内容：`SubagentStatusIcon` + 标题（`row.objective ?? shortTaskId(row.taskId)`，完整 `taskId` 在 `aria-label`）+ 右侧 token + hover `›`；副行在活跃有步骤时展示 `lastStep`，非正常状态或需要提示的状态展示语义标签（确保颜色不是唯一信号），`aria-label` 始终包含 `查看子 agent ${row.taskId}` 与状态文案。
   - 空态：居中展示小图标 + `暂无子 agent` + `委派子任务后，执行树与实时进展会显示在这里`。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd .worktrees/desktop-subagent-uiux/desktop && npx vitest run src/components/SubagentRail.test.tsx`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 cd .worktrees/desktop-subagent-uiux && git add desktop/src/components/SubagentStatusIcon.tsx desktop/src/components/SubagentRail.tsx desktop/src/components/SubagentRail.test.tsx && git commit -m "feat(desktop): redesign SubagentRail as compact linear tree with filter and usage"
