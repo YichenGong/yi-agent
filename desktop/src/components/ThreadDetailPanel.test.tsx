@@ -107,7 +107,15 @@ describe("ThreadDetailPanel", () => {
   it("shows the child list on the subagents tab and opens a card", () => {
     const onOpenTask = vi.fn();
     const rows = [
-      { taskId: "task-7", objective: "整理日志", state: "running", lastStep: "读文件", finished: false, parentTaskId: null },
+      {
+        taskId: "task-7",
+        objective: "整理日志",
+        state: "running",
+        lastStep: "读文件",
+        finished: false,
+        parentTaskId: null,
+        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+      },
     ];
     render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} onOpenTask={onOpenTask} />);
     fireEvent.click(screen.getByRole("button", { name: /查看子 agent task-7/ }));

@@ -4,10 +4,12 @@ import {
   childrenOf,
   isFinished,
   openTarget,
+  shortTaskId,
   SubagentRailStore,
   subagentState,
   TERMINAL_STATES,
   toRow,
+  totalTokens,
 } from "./subagents";
 
 /** 测试用的子任务。`usage` 恒为零：本文件测的是折叠逻辑，不关心用量。 */
@@ -240,5 +242,38 @@ describe("subagents folding", () => {
   it("computes a row's parent so the rail can be walked as a tree", () => {
     expect(toRow({ taskId: "a", state: "running", parentTaskId: "root", usage: ZERO_USAGE }).parentTaskId).toBe("root");
     expect(toRow({ taskId: "b", state: "running", usage: ZERO_USAGE }).parentTaskId).toBeNull();
+  });
+
+  it("carries the child's usage through to the row", () => {
+    const usage = { inputTokens: 1200, outputTokens: 340, cacheReadTokens: 5600 };
+    const folded = toRow({ taskId: "a", state: "running", usage });
+    expect(folded.usage).toEqual(usage);
+    expect(applyChildrenUpdated([{ taskId: "b", state: "completed", usage }])[0].usage).toEqual(usage);
+  });
+
+  it("falls back to zero usage when an old daemon omits it", () => {
+    // 老 daemon 不带 `usage` 字段时行仍要能渲染；零值让 `> 0` 判断自然隐藏用量。
+    const bare = toRow({ taskId: "a", state: "running" } as unknown as Parameters<typeof toRow>[0]);
+    expect(bare.usage).toEqual(ZERO_USAGE);
+  });
+
+  it("does not alias the caller's usage object into the row", () => {
+    const usage = { inputTokens: 1, outputTokens: 2, cacheReadTokens: 3 };
+    const folded = toRow({ taskId: "a", state: "running", usage });
+    usage.inputTokens = 99;
+    expect(folded.usage.inputTokens).toBe(1);
+  });
+
+  it("totals input plus output and leaves cache reads out of the user-facing number", () => {
+    expect(totalTokens({ inputTokens: 1200, outputTokens: 340, cacheReadTokens: 5600 })).toBe(1540);
+    expect(totalTokens(ZERO_USAGE)).toBe(0);
+    expect(totalTokens({ inputTokens: 0, outputTokens: 7, cacheReadTokens: 0 })).toBe(7);
+  });
+
+  it("shortens a task id to its first eight characters, keeping short ids whole", () => {
+    expect(shortTaskId("a31f9c20-4d1e-4f4a-9d1a-0b2c3d4e5f60")).toBe("a31f9c20");
+    expect(shortTaskId("task-a")).toBe("task-a");
+    expect(shortTaskId("12345678")).toBe("12345678");
+    expect(shortTaskId("")).toBe("");
   });
 });

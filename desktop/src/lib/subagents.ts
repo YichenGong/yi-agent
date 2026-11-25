@@ -6,9 +6,12 @@
  * shape is a rendering bug, but a rail that folds notifications wrongly is a
  * state bug, and the two deserve separate tests.
  */
-import type { AgentChild } from "./protocol";
+import type { AgentChild, AgentChildUsage } from "./protocol";
 
-/** A child as the rail shows it: identity, progress, and whether it is done. */
+/** The usage a row shows when the daemon sent none: zeroed, not absent. */
+const ZERO_USAGE: AgentChildUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+
+/** A child as the rail shows it: identity, progress, usage, and whether it is done. */
 export interface SubagentRow {
   taskId: string;
   objective: string | null;
@@ -18,6 +21,29 @@ export interface SubagentRow {
   finished: boolean;
   /** The row's own parent, used to find a task's direct children for drilling. */
   parentTaskId: string | null;
+  /** The child's cumulative usage, zeroed when the daemon did not report any. */
+  usage: AgentChildUsage;
+}
+
+/**
+ * The token figure the rail and the summary bar show.
+ *
+ * Input plus output only: that is the number the user asks for ("how much did
+ * this cost me in fresh tokens"). Cache reads are cheap and would inflate it by
+ * an order of magnitude, so the detail panel lists them separately.
+ */
+export function totalTokens(usage: AgentChildUsage): number {
+  return usage.inputTokens + usage.outputTokens;
+}
+
+/**
+ * A task id small enough to sit in a title or a meta line.
+ *
+ * Task ids are uuids the user cannot read; the first eight characters are
+ * enough to tell two of them apart and are the same prefix the daemon logs.
+ */
+export function shortTaskId(taskId: string): string {
+  return taskId.length <= 8 ? taskId : taskId.slice(0, 8);
 }
 
 /** How one execution state reads in the rail and the detail header. */
@@ -114,6 +140,9 @@ export function toRow(child: AgentChild): SubagentRow {
     lastStep: finished ? null : (child.lastStep ?? null),
     finished,
     parentTaskId: child.parentTaskId ?? null,
+    // Copied rather than referenced: the notification object outlives the row,
+    // and a later mutation of one must not silently rewrite a rendered row.
+    usage: { ...ZERO_USAGE, ...(child.usage ?? {}) },
   };
 }
 

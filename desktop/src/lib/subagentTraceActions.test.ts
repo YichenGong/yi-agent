@@ -48,6 +48,7 @@ function taskRow(state = "running", finished = false) {
     lastStep: null,
     finished,
     parentTaskId: null,
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
   };
 }
 

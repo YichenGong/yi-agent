@@ -25,6 +25,7 @@ function row(overrides: Partial<SubagentRow> = {}): SubagentRow {
     lastStep: "写入 TraceTimeline",
     finished: false,
     parentTaskId: null,
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
     ...overrides,
   };
 }
