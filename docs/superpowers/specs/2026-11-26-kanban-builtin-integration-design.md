@@ -214,6 +214,39 @@ app-server 只负责组装 `driver/next` 的 params。
 为什么是 trait 而非直接判权限：为了可测），但本次**不引入新的权限模型**——
 看板是内建的第一方组件，不需要准入闸门。
 
+**3.3.5 实验开关：看板只在开发版生效，且由宿主 flag 控制**
+
+新增宿主 flag `superpowers_kanban`，登记进 `yi-agent-flags` 的 `REGISTRY`。这样它会
+自动出现在设置页的「实验功能」列表里，用户拨开即可用——不需要改前端代码。
+
+**这个开关同时管两件事，且必须是同一个键**：
+
+1. **监督器要不要把看板 daemon 拉起来。** 不需要写代码：监督器读的是清单里的
+   `switch_key`（`supervisor.rs:190` 走 `status_for_switch_at`）。只要把内建清单的
+   `switch_key` 写成 `superpowers_kanban`，开关关闭时监督器自然不起进程。
+2. **看板要不要真的派活。** `dispatch.rs` 在挑卡前先读一次这个 flag，关闭时只做
+   观察与展示，不派发。
+
+**构建类型硬闸跟随既有规则，一行都不改。** `status_for_switch_at` 与 `status_at`
+在 `build_kind != "dev"` 时无条件返回 `(false, BuildKind)`。所以：
+
+- 开发版（`-dev+sha`）：开关可拨，拨开即可用。
+- 正式版（`release`）：开关恒关，看板既不启动也不派活。**用户要求「完全照现有规则，
+  只在开发版生效」，这里正是既有规则的天然结果**，不需要为看板加特例。
+
+**这推翻了注册表里一条旧断言，必须一并改掉。** `registry.rs` 现有：
+`a_plugin_switch_is_not_a_host_flag` 断言 `find("superpowers_kanban").is_none()`，
+理由写的是「插件自己的开关由插件在清单里声明，不进宿主注册表」。
+
+理由在搬家后不再成立：看板不再是「第三方插件」，而是随二进制发布的第一方组件，
+`switch_key` 与注册项同名正是设计意图（让监督器和派发逻辑读同一个键）。把该测试
+改成新断言 `the_kanban_flag_is_registered`，并在注释里写明「这条规则针对第三方插件，
+内建组件不受限」，避免以后有人照旧注释又把 flag 删掉。
+
+**`status_for_switch_at` 保留不动。** 它是给「清单声明了一个没登记的键」走的通用路径，
+搬家后没有调用者了，但它测的是「未知键一律当关」这条安全属性，删掉会丢掉那层保护。
+保留并在文档里注明用途，比删掉更安全。
+
 ### 3.4 清单安装：谁把清单放到用户机器上
 
 这是搬家后最容易漏的一环。今天两条路：
@@ -413,6 +446,10 @@ S5: just ci
 3. 关掉开关 → 看板进程被监督器停掉 → 宿主日志说明「看板未启用」，不再重复询问。
 4. 把看板 socket 删掉/占住 → 宿主日志必须给出 socket 路径与失败原因，
    且**不得**静默 continue。
+5. **开关的构建类型闸门**：开发版里拨开 `superpowers_kanban` → 派活生效；把这个键
+   在 `flags.json` 里写成 `true` 后跑正式版（`YI_AGENT_BUILD_KIND=release`）→
+   `flags status superpowers_kanban` 必须报 `release` 且 `source=build-kind`、
+   `enabled=false`，看板不启动也不派活。
 
 ### 4.3 验收 grep（应无命中）
 

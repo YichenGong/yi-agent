@@ -189,27 +189,71 @@ pub(crate) async fn driver_tick<F>(
                 #[cfg(test)]
                 before_prompt_send: None,
             };
-            // 查询闭包是**驱动的对外询问**这一步。插件平台移除后宿主没有任何
-            // 可问的通道，故这里如实回一个错误：`driver_step` 会把它压成「这一拍
-            // 不推进」，日志能说明为什么。框架（`driver_step`/记账/回报）整块保留，
-            // 等宿主内建驱动接入后再换成真正的询问。
+            // 查询闭包是**驱动的对外询问**这一步：连上该清单声明的查询 socket，
+            // 发一条 `driver/next`，把 `plugin.result` 的 value 交回 `driver_step`。
             //
-            // 目前 `driver_plugins` 恒返回空表，所以本循环体在运行期不会执行；
-            // 保留它是为了让内建驱动接入时只需要改 `driver_plugins` 与这里的闭包。
+            // 三种失败在这里各说各的，绝不含糊成「无事可做」：
+            //   1. 清单没有可用 socket（路径解析失败/超长）→ 说出为什么；
+            //   2. 连不上/超时 → 带 socket 路径与原错误；
+            //   3. 连上了但回 `plugin.error` 或形状不对 → 原样转达。
+            //
+            // 失败返回 `Err`，`driver_step` 会把它压成本拍不推进、`results` 保留
+            // 重发——这正是要的：查询失败不能让宿主误以为"插件说没事"。
             let scope = project.clone();
             let log_project = project.clone();
             let log_plugin = plugin.clone();
             let last_answer: StdMutex<Option<serde_json::Value>> = StdMutex::new(None);
-            let query = |_params: &serde_json::Value| {
-                let message = "no driver channel exists: the plugin platform is gone";
-                eprintln!(
-                    "[app-server] driver tick: cannot ask {} for {}: {}",
-                    log_plugin,
-                    log_project.display(),
-                    message
-                );
-                let _ = &scope;
-                Err(message.to_string())
+            let socket_for_this_plugin = yi_agent_supervisors::manifest::load_manifests(
+                &yi_agent_supervisors::supervisor::Layout::for_workdir(&project).manifests_dir(),
+            )
+            .into_iter()
+            .find(|manifest| manifest.name == plugin)
+            .and_then(|manifest| {
+                let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(&project);
+                let state_dir = layout.state_dir(&manifest.name);
+                manifest
+                    .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+                    .and_then(|resolved| resolved.ok())
+            });
+            let query = |params: &serde_json::Value| {
+                let Some(socket) = socket_for_this_plugin.as_deref() else {
+                    let message = format!(
+                        "{log_plugin} declares session_driver but no usable query socket, \
+                         so it cannot be asked"
+                    );
+                    eprintln!(
+                        "[app-server] driver tick: cannot ask {} for {}: {}",
+                        log_plugin,
+                        log_project.display(),
+                        message
+                    );
+                    return Err(message);
+                };
+                match yi_agent_supervisors::query_client::query(
+                    socket,
+                    "driver/next",
+                    params,
+                    yi_agent_supervisors::query_client::DEFAULT_TIMEOUT,
+                ) {
+                    Ok(answer) => {
+                        *last_answer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(answer.clone());
+                        Ok(answer)
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        eprintln!(
+                            "[app-server] driver tick: cannot ask {} for {}: {}",
+                            log_plugin,
+                            log_project.display(),
+                            message
+                        );
+                        let _ = &scope;
+                        Err(message)
+                    }
+                }
             };
             let outcome = crate::session_driver::driver_step(
                 &query,

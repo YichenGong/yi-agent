@@ -1,0 +1,61 @@
+{
+  "methods": [
+    {
+      "name": "board/list",
+      "effect": "Read"
+    },
+    {
+      "name": "board/enqueue",
+      "effect": "Write"
+    },
+    {
+      "name": "board/enqueuePrequeued",
+      "effect": "Write"
+    },
+    {
+      "name": "board/promote",
+      "effect": "Write"
+    },
+    {
+      "name": "board/readSwitch",
+      "effect": "Read"
+    },
+    {
+      "name": "board/writeSwitch",
+      "effect": "QuotaWrite"
+    },
+    {
+      "name": "board/prefs",
+      "effect": "Read"
+    },
+    {
+      "name": "board/storePrefs",
+      "effect": "QuotaWrite"
+    },
+    {
+      "name": "board/startLifecycle",
+      "effect": "Resident"
+    },
+    {
+      "name": "board/stopLifecycle",
+      "effect": "Resident"
+    },
+    {
+      "name": "board/operation",
+      "effect": "Read"
+    }
+  ],
+  "dependencies": {
+    "workflows": [
+      {
+        "name": "brainstorming"
+      },
+      {
+        "name": "writing-plans"
+      },
+      {
+        "name": "finishing-a-development-branch"
+      }
+    ]
+  }
+}

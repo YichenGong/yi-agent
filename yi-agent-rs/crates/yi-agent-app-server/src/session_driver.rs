@@ -506,10 +506,31 @@ pub(crate) async fn driver_step<L: SessionLauncher>(
 
 /// 声明了 `session_driver` 的驱动源名（按名排序，稳定）。
 ///
-/// 插件平台已移除，当前没有任何驱动源。框架保留：宿主内建驱动接入时
-/// 从这里返回内建的驱动声明，而不再读清单目录。
-pub(crate) fn driver_plugins(_scope: &Path) -> Vec<String> {
-    Vec::new()
+/// **通用发现，不认识任何具体插件**：扫描 `<scope>/.yi-agent/supervisors/` 下的
+/// 清单，挑出 `session_driver: true` 的那些，返回其 `name`。这正是监督器
+/// 「读通用字段、不读插件语义」的同一条原则在驱动侧的落点：把某个名字写死在
+/// 这里，等于让宿主替第三方插件预先登记，和「加插件不用改主程序」冲突。
+///
+/// **只返回清单存在且状态目录也在的**：清单可能残留（用户删了状态目录却忘删
+/// 清单），此时去问一个永远连不上的 socket，会让每 3 秒的 tick 都白等一次超时，
+/// 日志里还看不出这是配置残留。两个都在才认为"这个项目确实装了驱动源"。
+///
+/// 开关**不**在这里判定：开关关掉时监督器可能已经停了进程，但「进程不在」与
+/// 「该不该问」是两件事——问了连不上会如实报出 socket 路径与原因（见
+/// `server/driver/tick.rs` 的查询闭包），那比宿主预先猜测有用得多。
+pub(crate) fn driver_plugins(scope: &Path) -> Vec<String> {
+    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(scope);
+    let mut names: Vec<String> =
+        yi_agent_supervisors::manifest::load_manifests(&layout.manifests_dir())
+            .into_iter()
+            .filter(|manifest| manifest.session_driver)
+            .filter(|manifest| manifest.query_socket.is_some())
+            .filter(|manifest| layout.state_dir(&manifest.name).is_dir())
+            .map(|manifest| manifest.name)
+            .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
@@ -1574,9 +1595,10 @@ mod tests {
     }
 
     #[test]
-    fn no_driver_source_is_declared_while_the_platform_is_gone() {
-        // 插件平台已移除：清单目录里放什么都没用，驱动源恒为空。
-        // 这条钉住「框架还在、但没有任何驱动源」这个当前事实。
+    fn a_session_driver_manifest_is_discovered_once_its_state_dir_exists() {
+        // 驱动源由**清单的通用字段**发现，而不是宿主写死一个名字。
+        // 这条同时钉住两件事：`session_driver: true` + 有 query_socket +
+        // 状态目录存在，三者齐备才算"这个项目确实装了驱动源"。
         let dir = tempfile::tempdir().unwrap();
         let scope = dir.path();
         let manifests = scope.join(".yi-agent").join("supervisors");
@@ -1585,9 +1607,36 @@ mod tests {
             manifests.join("driver.json"),
             r#"{"name":"driver","command":"/bin/d","args":[],"switch_key":"d",
                 "restart_backoff_ms":1000,"restart_backoff_max_ms":30000,
-                "stop_when_disabled":false,"session_driver":true}"#,
+                "stop_when_disabled":false,"session_driver":true,
+                "query_socket":"{state_dir}/driver.sock"}"#,
         )
         .unwrap();
+
+        // 状态目录还不存在：只有清单残留，此时不该去问一个连不上的 socket。
+        assert!(
+            driver_plugins(scope).is_empty(),
+            "a leftover manifest without its state dir must not be treated as installed"
+        );
+
+        std::fs::create_dir_all(scope.join(".yi-agent").join("driver")).unwrap();
+        assert_eq!(driver_plugins(scope), vec!["driver".to_string()]);
+    }
+
+    #[test]
+    fn a_manifest_that_does_not_drive_sessions_is_not_a_driver_plugin() {
+        // `session_driver: false`（或干脆没有这个字段）的清单只被托管进程，
+        // 不被当成驱动源问话。
+        let dir = tempfile::tempdir().unwrap();
+        let scope = dir.path();
+        let manifests = scope.join(".yi-agent").join("supervisors");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("plain.json"),
+            r#"{"name":"plain","command":"/bin/p","args":[],"switch_key":"p",
+                "query_socket":"{state_dir}/plain.sock"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(scope.join(".yi-agent").join("plain")).unwrap();
 
         assert!(driver_plugins(scope).is_empty());
     }

@@ -17,6 +17,9 @@ members = [
     "crates/yi-agent-lifecycle",
     "crates/yi-agent-relay",
     "crates/yi-agent-power",
+    "crates/yi-agent-kanban-core",
+    "crates/yi-agent-kanban-ipc",
+    "crates/yi-agent-kanban-runner",
 ]
 
 [workspace.package]
@@ -44,6 +47,9 @@ yi-agent-supervisors = { path = "crates/yi-agent-supervisors" }
 yi-agent-lifecycle = { path = "crates/yi-agent-lifecycle" }
 yi-agent-relay = { path = "crates/yi-agent-relay" }
 yi-agent-power = { path = "crates/yi-agent-power" }
+yi-agent-kanban-core = { path = "crates/yi-agent-kanban-core" }
+yi-agent-kanban-ipc = { path = "crates/yi-agent-kanban-ipc" }
+yi-agent-kanban-runner = { path = "crates/yi-agent-kanban-runner" }
 
 # 共享公共依赖
 tokio = { version = "1", features = ["full"] }
