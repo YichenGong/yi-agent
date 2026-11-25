@@ -16,12 +16,12 @@ pub(crate) fn should_evict(facts: &IdleFacts, now: Instant, ttl: Duration) -> bo
     }
     now.duration_since(facts.last_active) >= ttl
 }
-/// 项目里是否有插件清单。
+/// 项目里是否有需要常驻的清单。
 ///
 /// 只看「目录里有没有 .json」，不解析内容：损坏的清单仍然意味着有人往这个项目
-/// 装了插件，回收 daemon 一样会打断它。宁可多留一个项目，也不误停插件。
+/// 装了受管进程，回收 daemon 一样会打断它。宁可多留一个项目，也不误停。
 pub(crate) fn project_has_plugin_manifest(project: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(yi_agent_supervisors::install::manifests_dir(project))
+    let Ok(entries) = std::fs::read_dir(yi_agent_supervisors::refresh::manifests_dir(project))
     else {
         return false;
     };

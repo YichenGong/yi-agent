@@ -102,7 +102,7 @@ fn an_idle_entry_is_removed_from_the_table_and_an_exempt_one_is_not() {
     let resident_project = tempfile::tempdir().unwrap();
 
     // plugin_project 装了一份清单（内容不重要，有 .json 就算装了插件）。
-    let manifests = yi_agent_supervisors::install::manifests_dir(plugin_project.path());
+    let manifests = yi_agent_supervisors::refresh::manifests_dir(plugin_project.path());
     std::fs::create_dir_all(&manifests).unwrap();
     std::fs::write(manifests.join("demo.json"), "{}").unwrap();
 
