@@ -186,10 +186,11 @@ impl ManagementClient {
     /// Delivers one inbound management response, or reports that it was not one.
     ///
     /// The caller (the stdio read loop) uses the return value to decide whether to
-    /// keep reading: `false` means this frame belongs to the business protocol. A
-    /// frame whose shape matches but whose id is unknown is consumed anyway -- an
+    /// keep reading: `false` means this frame belongs to the business protocol. An
+    /// unrecognised reply that carries `sidecar_epoch` is consumed anyway -- an
     /// unrecognised management response must not fall through to `app.emit`, where
-    /// the WebView could read the capability hanging off it.
+    /// the WebView could read the capability hanging off it. Carrying that stamp is
+    /// what distinguishes it from a business response that merely has a string id.
     pub fn accept_response(&self, value: &Value) -> bool {
         if !looks_like_management_response(value) {
             return false;
@@ -197,10 +198,26 @@ impl ManagementClient {
         let Some(id) = value.get("id").and_then(|id| id.as_str()) else {
             return false;
         };
+        // A reply is this channel's when it answers one of our own requests. Failing
+        // that, only `sidecar_epoch` can tell the two protocols apart: the shell
+        // stamps every management reply with it, and it never appears on a business
+        // frame.
+        //
+        // The shape test alone is not enough. An approval reply is
+        // `{"id":"perm-1","result":{...}}` -- no `method`, string id, `jsonrpc` --
+        // so it matches the shape while belonging to the business protocol. Consuming
+        // it here would strand the turn in `awaiting_approval`: the driver would wait
+        // for a decision that had already been sent and read past.
+        let claimed_by_epoch = value
+            .get("sidecar_epoch")
+            .and_then(|epoch| epoch.as_str())
+            .is_some();
         let mut pending = self.lock_pending();
         let Some(request) = pending.remove(id) else {
-            // A response nobody is waiting for. It is still a management frame.
-            return true;
+            // Either an unrecognised management reply (still ours: consuming it keeps
+            // a capability away from the WebView) or a business response that merely
+            // has a string id.
+            return claimed_by_epoch;
         };
         let arrived_epoch = value
             .get("sidecar_epoch")
@@ -487,6 +504,24 @@ mod tests {
         assert!(!client.accept_response(&serde_json::json!({
             "jsonrpc": "2.0",
             "method": "thread/started",
+        })));
+    }
+
+    /// An approval reply has a string id and no `method`, so it matches the
+    /// management *shape*. It is not one: the sidecar issued `perm-N` itself, no
+    /// shell reply is pending for it, and it carries no `sidecar_epoch`.
+    ///
+    /// Consuming it here strands the turn in `awaiting_approval` forever -- the
+    /// driver waits on a decision that never arrives, while the sidebar shows the
+    /// yellow approval dot and the run never resumes.
+    #[tokio::test]
+    async fn an_approval_reply_is_not_a_management_response() {
+        let recorder = Arc::new(Recorder::default());
+        let client = client(recorder);
+        assert!(!client.accept_response(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "result": { "decision": "allow_once" },
         })));
     }
 

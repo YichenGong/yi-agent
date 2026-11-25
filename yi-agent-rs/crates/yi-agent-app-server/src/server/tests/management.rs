@@ -982,6 +982,60 @@ async fn full_management_output_closes_instead_of_stalling_ingress() {
     );
 }
 
+/// An approval reply has no `method` and a string id, so it *looks* like a
+/// management response. If the read loop consumed it, the turn would stay in
+/// `awaiting_approval` forever: the driver's `decision_rx` would never fire and the
+/// sidebar would keep the yellow approval dot with nothing to advance it.
+///
+/// The line must therefore reach business dispatch, where `route_client_response`
+/// resolves the pending approval.
+#[tokio::test]
+async fn an_approval_reply_reaches_business_dispatch_with_management_attached() {
+    use crate::server::management_client::{HubWrite, ManagementClient};
+    use tokio::io::AsyncWriteExt;
+    let handle = Arc::new(ManagementHandle::new(CountingBackend::new(
+        Duration::ZERO,
+        connected(),
+    )));
+    let bootstrap = serde_json::from_str(&bootstrap_frame("s3cret", "epoch-1")).unwrap();
+    handle.session().lock().await.bootstrap(&bootstrap);
+    handle.fix_epoch("epoch-1");
+    let hub = Arc::new(crate::broadcast::Broadcaster::new());
+    let client = crate::broadcast::ClientId::local();
+    let _replies = hub.register_reliable(client.clone());
+    // Management must be *attached* for the interception to run at all; this is the
+    // difference between the passing harness round-trip and the wedged desktop.
+    let _outbound = handle.install_outbound(Arc::new(ManagementClient::new(
+        "s3cret",
+        "epoch-1",
+        Arc::new(HubWrite::new(Arc::clone(&hub), client.clone())),
+    )));
+    let (mut shell, reader) = tokio::io::duplex(8192);
+    let (tx, mut business) = tokio::sync::mpsc::channel(64);
+    let task = tokio::spawn(crate::server::transport::stdio::read_lines(
+        reader,
+        client,
+        tx,
+        None,
+        Some(handle),
+        hub,
+    ));
+    shell
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{\"decision\":\"allow_once\"}}\n",
+        )
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(1), business.recv())
+        .await
+        .expect("the approval reply must not be swallowed by management interception")
+        .expect("business dispatch stays open");
+    let value: serde_json::Value = serde_json::from_str(&line.1.unwrap()).unwrap();
+    assert_eq!(value["id"], "perm-1");
+    assert_eq!(value["result"]["decision"], "allow_once");
+    task.abort();
+}
+
 #[tokio::test]
 async fn saturated_business_ingress_still_delivers_private_authorize_responses() {
     use crate::server::management_client::{HubWrite, ManagementClient};
