@@ -5,7 +5,7 @@
 # 覆盖三个构建单元（都不走 CI 的发布流程）：
 #   A. yi-agent-rs/                 Rust workspace → yi-agent CLI
 #   B. desktop/                     Tauri 桌面 App（sidecar 拷 A 的产物）
-#   C. plugins/superpowers-kanban/  独立 workspace → 看板二进制
+#   C. yi-agent-rs/  看板三个成员 crate → 看板二进制（superpowers-kanban）
 #
 # 不含：dmg/npm 发布、三平台交叉编译、中继 VPS、iOS 构建。iOS 需要 Xcode +
 # 真机/模拟器组件与 Apple 签名，与本机 dev 迭代不同路；构建方式见
@@ -15,7 +15,7 @@
 #   ./scripts/rebuild.sh             # A → B → C 全编（A 先于 B），默认装开发版
 #   ./scripts/rebuild.sh cli         # 只编 A，装到 ~/.local/bin/yi-agent-dev
 #   ./scripts/rebuild.sh desktop     # 只编 B（需 A 的产物已存在）
-#   ./scripts/rebuild.sh plugin      # 只编 C（看板）
+#   ./scripts/rebuild.sh plugin      # 只编 C（看板，走 -p yi-agent-kanban-runner）
 #   ./scripts/rebuild.sh cli --profile stable
 #                                    # 编稳定版，覆盖 ~/.cargo/bin/yi-agent
 #   ./scripts/rebuild.sh cli --force # 跳过"无并发 cargo"检查（自担风险）
@@ -49,7 +49,8 @@ export PATH="/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/us
 # --- 常量 ----------------------------------------------------------------
 RS_DIR="$ROOT/yi-agent-rs"
 DESKTOP_DIR="$ROOT/desktop"
-KANBAN_DIR="$ROOT/plugins/superpowers-kanban"
+# 看板已是 `yi-agent-rs` 的成员 crate，不再有独立 workspace/target。
+KANBAN_DIR="$ROOT/yi-agent-rs"
 APP_DEST="/Applications/yi-agent.app"
 KANBAN_BIN_DEST="/opt/homebrew/bin/superpowers-kanban"
 SKILL_DEST="$HOME/.yi-agent/skills/superpowers-kanban/SKILL.md"
@@ -631,7 +632,9 @@ build_desktop() {
 # --- C. 看板 ------------------------------------------------------------
 build_kanban() {
   log "C. 编译看板 (release)"
-  ( cd "$KANBAN_DIR" && cargo build --release )
+  # 看板是主 workspace 的成员 crate，二进制名仍是 `superpowers-kanban`，
+  # 但产物落在 `yi-agent-rs/target/release/` 而不是插件目录下的独立 target。
+  ( cd "$KANBAN_DIR" && cargo build --release -p yi-agent-kanban-runner )
 
   local bin="$KANBAN_DIR/target/release/superpowers-kanban"
   [ -x "$bin" ] || die "未产出 $bin"
@@ -640,8 +643,9 @@ build_kanban() {
   install -m 0755 "$bin" "$KANBAN_BIN_DEST"
   echo "看板 -> $KANBAN_BIN_DEST"
 
+  # SKILL.md 随 crate 资产放在 `yi-agent-rs/kanban/skills/`。
   mkdir -p "$(dirname "$SKILL_DEST")"
-  cp "$KANBAN_DIR/skills/superpowers-kanban/SKILL.md" "$SKILL_DEST"
+  cp "$KANBAN_DIR/kanban/skills/superpowers-kanban/SKILL.md" "$SKILL_DEST"
   echo "skill -> ${SKILL_DEST}（下一个会话生效）"
 }
 
