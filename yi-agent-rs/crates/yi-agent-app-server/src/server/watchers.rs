@@ -156,6 +156,18 @@ pub(crate) async fn stream_trace(
         }
     }
 }
+/// Trimmed text, or `None` when there is nothing but whitespace.
+///
+/// A blank objective is not an objective: the client would render an empty
+/// bubble for `Some("  ")` and a real one for `None`, so normalize here rather
+/// than teaching every renderer to trim.
+fn non_blank(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// The children of one conversation, derived from a task-summary snapshot.
 ///
 /// A conversation is scoped by the `thread_id` the spawner bound into its tools,
@@ -173,11 +185,11 @@ pub(crate) fn children_for_thread(
         .filter(|task| task.thread_id.as_deref() == Some(thread_id))
         .map(|task| crate::protocol::AgentChild {
             task_id: task.task_id.clone(),
-            // `ListTaskSummaries` carries no objective; a later source can fill
-            // it without changing this shape.
-            objective: None,
+            // 委派时写下的目标，来自 `ListTaskSummaries`（v20 起持久化）。
+            objective: non_blank(task.objective.as_deref()),
             state: task.state.clone(),
-            last_step: None,
+            // 最新一条 trace 的一行摘要；静默/老 daemon 时为 `None`。
+            last_step: non_blank(task.last_step.as_deref()),
             parent_task_id: task.parent_task_id.clone(),
             // 用量随列表一起给：客户端因此不需要为每个子任务再问一次。
             usage: crate::protocol::AgentChildUsage {

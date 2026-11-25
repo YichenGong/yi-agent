@@ -51,6 +51,48 @@ fn children_for_thread_carries_task_usage() {
     );
 }
 
+/// 子任务列表项要把 daemon 报来的 `objective` / `last_step` 原样带给前端，
+/// 但纯空白必须先规范化成 `None`：UI 拿 `Some("  ")` 会渲染出一个空气泡。
+#[test]
+fn children_for_thread_forwards_objective_and_last_step_and_drops_blank() {
+    let mut named = summary("named", "running", Some("thread-a"));
+    named.objective = Some("  investigate the flaky test\t".into());
+    named.last_step = Some("reading watchers.rs".into());
+
+    // 只有空白（含空串）的值等于没值。
+    let mut blank = summary("blank", "running", Some("thread-a"));
+    blank.objective = Some("   \t\n ".into());
+    blank.last_step = Some("".into());
+
+    // 两个字段本来就是 `None` 的也照常是 `None`。
+    let mut absent = summary("absent", "running", Some("thread-a"));
+    absent.objective = None;
+    absent.last_step = None;
+
+    let children = children_for_thread(&[named, blank, absent], "thread-a");
+    assert_eq!(children.len(), 3);
+
+    assert_eq!(
+        children[0].objective.as_deref(),
+        Some("investigate the flaky test"),
+        "the objective is forwarded, trimmed of surrounding whitespace"
+    );
+    assert_eq!(
+        children[0].last_step.as_deref(),
+        Some("reading watchers.rs"),
+        "the last step is forwarded verbatim"
+    );
+
+    assert_eq!(
+        children[1].objective, None,
+        "whitespace-only is no objective"
+    );
+    assert_eq!(children[1].last_step, None, "an empty step is no step");
+
+    assert_eq!(children[2].objective, None);
+    assert_eq!(children[2].last_step, None);
+}
+
 /// 汇总对整份列表求和：已完成的子任务烧掉的 token 同样是这个会话的开销。
 #[test]
 fn subagent_totals_sums_every_child() {
