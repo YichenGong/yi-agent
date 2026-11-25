@@ -36,7 +36,7 @@ impl Layout {
     ///
     /// 由清单名派生而不是写死：这正是「监督器不认识具体插件」的落点。改名会
     /// 换目录，所以清单名是磁盘契约的一部分（插件侧
-    /// `superpowers-kanban-core::layout` 从 `state_dir` 反推项目根与偏好路径）。
+    /// `yi-agent-kanban-core::layout` 从 `state_dir` 反推项目根与偏好路径）。
     pub fn state_dir(&self, name: &str) -> PathBuf {
         self.state_base.join(name)
     }

@@ -7,7 +7,7 @@
 
 | 文件 | 消费方 |
 |---|---|
-| `fixtures/ipc-protocol.json` | `yi-agent-store`、`superpowers-kanban-ipc` |
-| `fixtures/daemon-socket.json` | `yi-agent-lifecycle`、`superpowers-kanban-ipc` |
-| `fixtures/driver-protocol.json` | `yi-agent-app-server`、`superpowers-kanban-runner` |
-| `fixtures/lifecycle-v1.schema.json` | `superpowers-kanban-runner` |
+| `fixtures/ipc-protocol.json` | `yi-agent-store`、`yi-agent-kanban-ipc` |
+| `fixtures/daemon-socket.json` | `yi-agent-lifecycle`、`yi-agent-kanban-ipc` |
+| `fixtures/driver-protocol.json` | `yi-agent-app-server`、`yi-agent-kanban-runner` |
+| `fixtures/lifecycle-v1.schema.json` | `yi-agent-kanban-runner` |

@@ -3,7 +3,7 @@
 完整安装步骤（含每步的预期输出与卸载）见 [INSTALL.md](INSTALL.md)。
 
 ## 安装
-1. 放入 `superpowers-kanban` 可执行文件（`cargo build -p superpowers-kanban-runner --release`，
+1. 放入 `superpowers-kanban` 可执行文件（`cargo build -p yi-agent-kanban-runner --release`，
    产物名为 `superpowers-kanban`）。
 2. 放入 `superpowers-kanban` skill 目录（安装到 `~/.yi-agent/skills/superpowers-kanban/`）。
 3. 把 `supervisors/superpowers-kanban.json` 复制到
