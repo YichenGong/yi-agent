@@ -2525,6 +2525,11 @@ fn fake_stop_daemon_with(
                                 "capability": "turn-secret",
                             },
                         }),
+                        // Closing a turn has to succeed, or `slot.finish` reports
+                        // `false` and the host has no reason to retire the
+                        // execution at all -- the test would then be asserting on a
+                        // path it never reached.
+                        "EndSessionTurn" => serde_json::json!({ "type": "SessionTurnClosed" }),
                         "OpenSessionHostControl" => {
                             control_request_id = Some(value["request_id"].clone());
                             serde_json::json!({ "type": "SessionHostControlReady" })
@@ -2822,5 +2827,80 @@ fn session_spawn_always_available_a_closed_session_reason_is_not_rewritten() {
         failure.reason(),
         "the user closed it",
         "only a StopUnproven refusal may gain the permanence sentence"
+    );
+}
+
+/// 会话的收尾顺序，在 subagent 这一层钉住：`close_local` → `slot.finish` → `record_stopped`。
+///
+/// 这是 app-server 的 `finish_delegation!` 宏内的顺序（`turn_driver.rs:536-556`）。
+/// 判据是"失败留在 driver 上"，因为 driver 比回合活得久：下一回合的
+/// `TurnSlot::new` 会从这个 driver 上把它捡起来补报。若 driver 是每回合新建的，
+/// 这条记忆会随回合一起丢掉——`turn_driver.rs:142` 的 `delegation` 在回合循环
+/// 外、只在 `is_none()` 时创建，所以它是同一个实例。
+///
+/// 之所以在 subagent 里钉而不是在 app-server 里：app-server 那条路要起整个
+/// driver 循环，测的是别的东西；这里能精确复刻"同一个 driver 被两个回合先后
+/// 触碰"这一条，且失败是 daemon 真的拒（`refuse_first_stops = 1`）。
+#[test]
+fn session_spawn_always_available_the_driver_keeps_a_failed_stop_across_turns() {
+    use std::sync::Mutex;
+
+    use yi_agent_subagent::delegation::ThreadDelegation;
+    use yi_agent_subagent::turn_slot::TurnSlot;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(dir.path());
+    let fake = fake_stop_daemon(1);
+    let fixture = driver_against(&fake, dir.path());
+    let driver: ThreadDelegation = fixture.driver;
+
+    let shared = Arc::new(Mutex::new(driver));
+    let slot = TurnSlot::new(Arc::clone(&shared), "turn-1");
+    let _ = slot.acquire().expect("the slot establishes the turn");
+    let execution = slot
+        .execution()
+        .expect("an established turn has an execution");
+
+    // 与 `finish_delegation!` 同序：先本地封回合，再 daemon 侧关，再退役执行。
+    slot.close_local();
+    assert!(
+        {
+            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            slot.finish(&mut guard)
+        },
+        "the slot must report that it closed the turn it established"
+    );
+    {
+        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .record_stopped(&execution, true, true)
+            .expect_err("the fake daemon refuses the first stop");
+    }
+    assert!(
+        shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_unrecorded_stop(),
+        "the failed stop must survive the turn, on the shared driver"
+    );
+
+    // 下一回合在同一份 driver 上开：`TurnSlot::new` 的准备闭包先补报，再开回合。
+    // 假 daemon 只拒第一次，所以这次应当被接受并清空。
+    let next = TurnSlot::new(Arc::clone(&shared), "turn-2");
+    let _ = next
+        .acquire()
+        .expect("the driver must be usable again once the pending stop is reported");
+    assert!(
+        !shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_unrecorded_stop(),
+        "the pending stop must be cleared by the next turn's report, not carried forever"
+    );
+    assert_eq!(
+        fake.stopped_frames
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the second Stopped must really have been sent to the daemon"
     );
 }
