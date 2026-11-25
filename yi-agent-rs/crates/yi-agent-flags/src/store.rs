@@ -98,6 +98,13 @@ pub fn read_at(path: &Path, name: &str) -> Result<Option<bool>, FlagError> {
 ///
 /// 拼写保护仍然存在，但落在**清单**这一层：`switch_key` 必填非空，且它决定
 /// 的是「这个插件该不该起」，读不到的键一律当作关——不会把未知键当成开。
+///
+/// # 为什么看板内建之后仍然保留
+///
+/// 看板现在是内建组件，它的 `switch_key` 与宿主注册项同名（[`crate::registry::KANBAN_FLAG`]），
+/// 走 [status_at] 也能读出正确值。但这条函数**不删**：它测的是「未知键一律当关」
+/// 这条安全属性，任何清单声明了一个没登记的键时都靠它守住「读不到不等于开」。
+/// 删掉它等于把这份保护连带丢掉，而收益只是少一个几十行的函数。
 pub fn status_for_switch_at(
     path: &Path,
     switch_key: &str,
