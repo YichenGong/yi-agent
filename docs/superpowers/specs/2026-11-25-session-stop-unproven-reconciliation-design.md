@@ -159,9 +159,9 @@ GuardianReclaimed {
 
 1. `reclaim-*.json` 里该 `client_run_id` 的 `result.stopped == true`
    且 `result.failures` 为空；
-2. 该 client 在**同一** `scope` 下**确实登记过至少一个进程**
-   （`processes.json` 中 `owner.frontend == client_run_id` 计数 > 0）——
-   这条专门排掉 §0 发现的空证明；
+2. 该 client 在**本次回收所在的那个 generation** 下确实登记过至少一个进程
+   （`processes.json` 中 `owner.frontend == client_run_id` 且
+   `generation == <该 reclaim 文件的 generation>`）；
 3. 未结算行的 **`tool_owner_run_id` == `client_run_id`**；
 4. 该行 `generation != self.generation`（当前进程的行永不动）。
 
@@ -173,9 +173,14 @@ GuardianReclaimed {
 
 **为什么这次是安全的（与 §0 的 HostGone 不同）**：`reclaim_owner` 只有在
 lease 过期或显式 release 后才运行，而它此前已 `close_client_admission`，
-所以该 client 不会再登记新进程；`stopped: true` 意味着 registry 确认它名下
-**每一个**组的成员都已不存在（`wait_until_stopped` 轮询 `is_stopped`）。
-"该 client 的所有组都证明清空"是本执行工具组的超集，因此可以退役这一行。
+所以该 client 不会再登记新进程；`stopped: true` 意味着
+`owner_is_stopped` 确认它名下**每一个非 Reclaimed 记录**的组都已清空。
+
+但**"该 client 在那次回收里登记过进程"不能只看 `processes.json` 的总数**：
+这个 journal 是单一文件，实测含 **112 个 generation** 的记录，`owner_is_stopped`
+也只是对"owner 相等且未 Reclaimed"的记录做判断。因此必须把"有登记"限定在
+**该 reclaim 文件自己声明的 generation**。否则一个历史上同名、早已回收的 client
+会让一次空回收被误判为非空。这条约束进验收（R12）。
 
 **残余风险（明确接受）**：心跳线程死掉但进程仍活着的宿主，会在回收后被认为是
 已停。这与今天已上线的 guardian quiescence 路径是同一个窗口，本设计不扩大它。
@@ -250,7 +255,9 @@ yi-agent runtime retire-execution --root <task_id> --reason "<text>"
 | R8 | 重试仍失败 → 错误文案含"上一轮停止未上报" | subagent |
 | R9 | `retire-execution` 遇到仍存活的登记组 → 拒绝并列出 pgid | cli |
 | R10 | `retire-execution` 成功 → 行变 `stopped`，evidence 为 `Operator`，审计日志含 reason | cli |
-| R11 | 老库升级后既有行 `owner_run_id` 无法匹配任何非空证明 → 行为与今天一致（仍阻断） | store |
+| R11 | 老库升级后既有行 `tool_owner_run_id` 为 NULL → 无法匹配任何非空证明，行为与今天一致（仍阻断） | store |
+| R12 | 同名 client 在**别的 generation** 有登记、本次回收 generation 无登记 → 判为空证明，不核销 | store/IPC |
+| R13 | schema 20 迁移后既有行 `tool_owner_run_id` 全为 NULL，无障碍启动 | store |
 
 ## 8. 迁移与兼容
 
