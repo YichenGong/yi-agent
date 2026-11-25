@@ -185,9 +185,15 @@ impl RuntimeRepository {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
             "UPDATE tasks
-             SET state_json = 'running', delivery_json = ?1, updated_at = CURRENT_TIMESTAMP
-             WHERE id = ?2 AND active_attempt_id = ?3 AND state_json = 'queued'",
-            params![delivery_json, task.to_string(), attempt.to_string()],
+             SET state_json = 'running', delivery_json = ?1, objective = ?2,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?3 AND active_attempt_id = ?4 AND state_json = 'queued'",
+            params![
+                delivery_json,
+                objective,
+                task.to_string(),
+                attempt.to_string()
+            ],
         )?;
         if changed == 0 {
             let exists = transaction.query_row(

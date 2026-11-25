@@ -731,6 +731,37 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), RepositoryError> {
         transaction.execute("INSERT INTO schema_migrations (version) VALUES (19)", [])?;
         transaction.commit()?;
     }
+
+    // v20：委派目标的独立列。
+    //
+    // 目标原本只存在于 `tasks.delivery_json` 的 `{"objective": ...}` 里，而
+    // `record_delivery` 交付时会把整列覆写成 `DeliveryReport`——已完成的子任务
+    // 因此丢掉自己的标题，列表行只剩裸 taskId。目标是与状态无关的元数据，必须
+    // 有自己的列，交付才只能改状态与报告、碰不到它。
+    //
+    // 回填只认可解析的文本目标：`json_valid` 挡住历史脏数据，`typeof(...)= 'text'`
+    // 挡住把数字/对象当标题写进去。`ALTER TABLE` 不可回滚（v16 已说明同一风险），
+    // 所以先探测再改，重放时不会因「列已存在」失败。
+    if current_version < 20 {
+        let transaction = connection.unchecked_transaction()?;
+        let has_column = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'objective')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_column {
+            transaction.execute_batch("ALTER TABLE tasks ADD COLUMN objective TEXT;")?;
+        }
+        transaction.execute_batch(
+            "UPDATE tasks
+             SET objective = json_extract(delivery_json, '$.objective')
+             WHERE objective IS NULL
+               AND json_valid(delivery_json)
+               AND typeof(json_extract(delivery_json, '$.objective')) = 'text';",
+        )?;
+        transaction.execute("INSERT INTO schema_migrations (version) VALUES (20)", [])?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 

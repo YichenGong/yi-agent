@@ -1574,6 +1574,8 @@ fn summary(
         role: "execution".to_string(),
         container_activity: "unknown".to_string(),
         historical_execution_state: None,
+        objective: None,
+        last_step: None,
     }
 }
 

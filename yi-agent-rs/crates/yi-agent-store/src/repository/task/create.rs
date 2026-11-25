@@ -101,8 +101,8 @@ impl RuntimeRepository {
             params![root.to_string()],
         )?;
         transaction.execute(
-            "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json, workspace_mode, model, inherited_sandbox, role)
-             VALUES (?1, ?2, NULL, 0, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json, workspace_mode, model, inherited_sandbox, role, objective)
+             VALUES (?1, ?2, NULL, 0, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 task.to_string(),
                 root.to_string(),
@@ -113,6 +113,7 @@ impl RuntimeRepository {
                 model,
                 inherited_sandbox.map(|value| value.as_str()),
                 role.as_str(),
+                objective,
             ],
         )?;
         insert_attempt(&transaction, attempt, task, attempt_number, state)?;
@@ -197,8 +198,8 @@ impl RuntimeRepository {
         let transaction = self.connection.transaction()?;
         let delivery_json = serde_json::to_string(&serde_json::json!({ "objective": objective }))?;
         transaction.execute(
-            "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json, workspace_mode, model, thread_id, inherited_sandbox)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json, workspace_mode, model, thread_id, inherited_sandbox, objective)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 task.to_string(),
                 root.to_string(),
@@ -211,6 +212,7 @@ impl RuntimeRepository {
                 model,
                 thread_id,
                 inherited_sandbox.map(|value| value.as_str()),
+                objective,
             ],
         )?;
         insert_attempt(&transaction, attempt, task, attempt_number, state)?;

@@ -194,8 +194,8 @@ impl RuntimeRepository {
     ) -> Result<(), RepositoryError> {
         let delivery_json = serde_json::to_string(&serde_json::json!({ "objective": objective }))?;
         let changed = self.connection.execute(
-            "UPDATE tasks SET delivery_json = ?1 WHERE id = ?2",
-            params![delivery_json, task.to_string()],
+            "UPDATE tasks SET delivery_json = ?1, objective = ?2 WHERE id = ?3",
+            params![delivery_json, objective, task.to_string()],
         )?;
         if changed == 0 {
             return Err(RepositoryError::TaskNotFound {
