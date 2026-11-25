@@ -110,7 +110,6 @@ pub struct ImpactCountsView {
     pub pending_clients: u64,
     pub running: u64,
     pub queued: u64,
-    pub plugins: u64,
     pub complete: bool,
 }
 
@@ -308,7 +307,6 @@ impl From<ImpactCounts> for ImpactCountsView {
             pending_clients: counts.pending_clients,
             running: counts.running,
             queued: counts.queued,
-            plugins: counts.plugins,
             complete: counts.complete,
         }
     }
@@ -604,7 +602,6 @@ mod tests {
                 pending_clients: 0,
                 running: 3,
                 queued: 0,
-                plugins: 1,
                 complete: false,
             },
             clients: Vec::new(),
@@ -768,7 +765,6 @@ mod tests {
             pending_clients: 1,
             running: 2,
             queued: 7,
-            plugins: 3,
             complete: true,
         };
         running.clients = vec![yi_agent_lifecycle::types::ClientSummary {
@@ -798,7 +794,6 @@ mod tests {
         assert_eq!(view.counts.pending_clients, 1);
         assert_eq!(view.counts.running, 2);
         assert_eq!(view.counts.queued, 7);
-        assert_eq!(view.counts.plugins, 3);
         assert!(view.counts.complete);
         assert_eq!(view.clients.len(), 1);
         assert_eq!(view.clients[0].client_run_id, "tui-1");
@@ -832,7 +827,6 @@ mod tests {
                 pending_clients: 1,
                 running: 3,
                 queued: 4,
-                plugins: 5,
                 complete: false,
             },
             entries: vec![yi_agent_lifecycle::types::ImpactEntry {

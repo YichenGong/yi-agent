@@ -25,12 +25,9 @@
 //!    the preview that is about to decide whether it is safe to stop everything.
 
 use yi_agent_lifecycle::leases::LeaseTable;
-use yi_agent_lifecycle::preview::{
-    ImpactInput, KIND_CLIENT, KIND_PENDING_CLIENT, KIND_PLUGIN, KIND_RUNNING,
-};
+use yi_agent_lifecycle::preview::{ImpactInput, KIND_CLIENT, KIND_PENDING_CLIENT, KIND_RUNNING};
 use yi_agent_lifecycle::types::{ArtifactIdentity, ImpactEntry, LeaseMode, RuntimeScope};
 
-use super::demands::PluginDemandTable;
 use super::guardian::{ProcessOwner, ProcessRecord, RecordState};
 
 /// What only the business daemon can answer.
@@ -105,7 +102,6 @@ pub struct CollectedImpact {
 pub fn collect(
     leases: &LeaseTable,
     registry: &[ProcessRecord],
-    demands: &PluginDemandTable,
     coordinator: CoordinatorImpact,
     fencable: bool,
     read_revision: impl Fn() -> u64,
@@ -155,18 +151,7 @@ pub fn collect(
         });
     }
 
-    // 3. Plugin demand the guardian's own table knows about. A plugin with demand
-    //    is a service a restart stops.
-    for plugin in demands.wanted_plugins() {
-        let owners = demands.owners(&plugin);
-        entries.push(ImpactEntry {
-            kind: KIND_PLUGIN.to_string(),
-            id: plugin,
-            owner: owners.first().cloned(),
-        });
-    }
-
-    // 4. What only the daemon knows, and only if it answered.
+    // 3. What only the daemon knows, and only if it answered.
     if coordinator.is_known() {
         entries.extend(coordinator.running.iter().cloned());
         entries.extend(coordinator.queued.iter().cloned());
@@ -297,20 +282,11 @@ mod tests {
     fn collect_with(
         leases: &LeaseTable,
         records: &[ProcessRecord],
-        demands: &PluginDemandTable,
         coordinator: CoordinatorImpact,
         revision: u64,
     ) -> Result<CollectedImpact, SnapshotRace> {
         let expected = coordinator.revision;
-        collect(
-            leases,
-            records,
-            demands,
-            coordinator,
-            true,
-            || revision,
-            || expected,
-        )
+        collect(leases, records, coordinator, true, || revision, || expected)
     }
 
     #[test]
@@ -318,14 +294,7 @@ mod tests {
         let mut leases = leases_with(&[("app", LeaseMode::Business), ("tui", LeaseMode::Business)]);
         leases.disconnected("tui", 1);
 
-        let collected = collect_with(
-            &leases,
-            &[],
-            &PluginDemandTable::new(),
-            CoordinatorImpact::unanswered(),
-            1,
-        )
-        .unwrap();
+        let collected = collect_with(&leases, &[], CoordinatorImpact::unanswered(), 1).unwrap();
 
         let kinds: Vec<&str> = collected
             .input
@@ -352,14 +321,8 @@ mod tests {
             // A stopped record is history, not impact.
             record("p3", ProcessOwner::frontend("app"), RecordState::Reclaimed),
         ];
-        let collected = collect_with(
-            &leases,
-            &records,
-            &PluginDemandTable::new(),
-            CoordinatorImpact::unanswered(),
-            1,
-        )
-        .unwrap();
+        let collected =
+            collect_with(&leases, &records, CoordinatorImpact::unanswered(), 1).unwrap();
 
         assert_eq!(collected.coordinator_revision, None);
         let running: Vec<&ImpactEntry> = collected
@@ -389,14 +352,8 @@ mod tests {
             ProcessOwner::frontend("gone"),
             RecordState::Running,
         )];
-        let collected = collect_with(
-            &leases,
-            &records,
-            &PluginDemandTable::new(),
-            CoordinatorImpact::unanswered(),
-            1,
-        )
-        .unwrap();
+        let collected =
+            collect_with(&leases, &records, CoordinatorImpact::unanswered(), 1).unwrap();
 
         assert!(
             collected
@@ -410,9 +367,6 @@ mod tests {
     #[test]
     fn coordinator_rows_are_included_only_when_the_daemon_answered() {
         let leases = leases_with(&[("app", LeaseMode::Business)]);
-        let mut demands = PluginDemandTable::new();
-        demands.acquire("app", "local-plugin");
-
         let known = CoordinatorImpact {
             revision: Some(9),
             running: vec![ImpactEntry {
@@ -427,7 +381,7 @@ mod tests {
             }],
             plugins: Vec::new(),
         };
-        let collected = collect_with(&leases, &[], &demands, known, 1).unwrap();
+        let collected = collect_with(&leases, &[], known, 1).unwrap();
         assert_eq!(collected.coordinator_revision, Some(9));
         assert!(
             collected
@@ -443,15 +397,6 @@ mod tests {
                 .iter()
                 .any(|entry| entry.id == "task-2")
         );
-        // The guardian's own plugin demand is listed too.
-        let plugins: Vec<&ImpactEntry> = collected
-            .input
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == KIND_PLUGIN)
-            .collect();
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0].id, "local-plugin");
     }
 
     /// A revision that moves mid-collection must discard the snapshot, not sign a
@@ -463,7 +408,6 @@ mod tests {
         let result = collect(
             &leases,
             &[],
-            &PluginDemandTable::new(),
             CoordinatorImpact::unanswered(),
             true,
             || {
@@ -493,15 +437,7 @@ mod tests {
             queued: Vec::new(),
             plugins: Vec::new(),
         };
-        let result = collect(
-            &leases,
-            &[],
-            &PluginDemandTable::new(),
-            answered,
-            true,
-            || 3,
-            || Some(8),
-        );
+        let result = collect(&leases, &[], answered, true, || 3, || Some(8));
         assert_eq!(
             result.unwrap_err(),
             SnapshotRace {
@@ -522,15 +458,7 @@ mod tests {
             queued: Vec::new(),
             plugins: Vec::new(),
         };
-        let result = collect(
-            &leases,
-            &[],
-            &PluginDemandTable::new(),
-            answered,
-            true,
-            || 3,
-            || None,
-        );
+        let result = collect(&leases, &[], answered, true, || 3, || None);
         assert!(result.is_err(), "a vanished answer must not be signed");
     }
 
@@ -540,7 +468,6 @@ mod tests {
         let collected = collect(
             &leases,
             &[],
-            &PluginDemandTable::new(),
             CoordinatorImpact::unanswered(),
             true,
             || 42,
@@ -556,22 +483,8 @@ mod tests {
             ("zulu", LeaseMode::Business),
             ("alpha", LeaseMode::Business),
         ]);
-        let first = collect_with(
-            &leases,
-            &[],
-            &PluginDemandTable::new(),
-            CoordinatorImpact::unanswered(),
-            1,
-        )
-        .unwrap();
-        let second = collect_with(
-            &leases,
-            &[],
-            &PluginDemandTable::new(),
-            CoordinatorImpact::unanswered(),
-            1,
-        )
-        .unwrap();
+        let first = collect_with(&leases, &[], CoordinatorImpact::unanswered(), 1).unwrap();
+        let second = collect_with(&leases, &[], CoordinatorImpact::unanswered(), 1).unwrap();
         assert_eq!(first.input.entries, second.input.entries);
         let ids: Vec<&str> = first
             .input

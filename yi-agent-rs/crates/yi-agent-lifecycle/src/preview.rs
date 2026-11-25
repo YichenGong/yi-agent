@@ -132,7 +132,6 @@ pub const KIND_CLIENT: &str = "client";
 pub const KIND_PENDING_CLIENT: &str = "pending-client";
 pub const KIND_RUNNING: &str = "execution";
 pub const KIND_QUEUED: &str = "queued";
-pub const KIND_PLUGIN: &str = "plugin";
 
 /// Counts, derived from the entry list.
 ///
@@ -149,7 +148,6 @@ fn derive_counts(entries: &[ImpactEntry]) -> ImpactCounts {
             KIND_PENDING_CLIENT => counts.pending_clients += 1,
             KIND_RUNNING => counts.running += 1,
             KIND_QUEUED => counts.queued += 1,
-            KIND_PLUGIN => counts.plugins += 1,
             // An unknown kind is still an affected thing. Counting it as nothing
             // would make a future producer's rows invisible in the numbers the UI
             // shows, which is the one direction that must not happen.
@@ -208,8 +206,7 @@ impl PreviewStore {
             || counts.clients > 1
             || counts.pending_clients > 0
             || counts.running > 0
-            || counts.queued > 0
-            || counts.plugins > 0;
+            || counts.queued > 0;
 
         let token = new_token();
         let snapshot_id = new_snapshot_id();
@@ -565,13 +562,7 @@ mod tests {
     #[test]
     fn another_client_running_work_or_a_plugin_all_need_a_second_confirmation() {
         let mut store = PreviewStore::new();
-        for kind in [
-            KIND_CLIENT,
-            KIND_PENDING_CLIENT,
-            KIND_RUNNING,
-            KIND_QUEUED,
-            KIND_PLUGIN,
-        ] {
+        for kind in [KIND_CLIENT, KIND_PENDING_CLIENT, KIND_RUNNING, KIND_QUEUED] {
             let mut input = idle();
             input.entries.push(entry(kind, "other"));
             let preview = store.preview(&grant("app"), context(1, Some(7)), input, Duration::ZERO);
@@ -585,7 +576,7 @@ mod tests {
                 KIND_PENDING_CLIENT => preview.counts.pending_clients,
                 KIND_RUNNING => preview.counts.running,
                 KIND_QUEUED => preview.counts.queued,
-                _ => preview.counts.plugins,
+                other => unreachable!("unexpected kind {other}"),
             };
             let expected = if kind == KIND_CLIENT { 2 } else { 1 };
             assert_eq!(counted, expected, "{kind} count");
