@@ -15,7 +15,7 @@ import type { RpcClient } from "../lib/rpc";
  * `rpc` 是「取客户端」的 getter：未连接时返回 null，动作**静默返回**。这条语义
  * 逐字保留自搬移前（原为 `const c = clientRef.current; if (!c) return;`）：diff 是
  * 附属视图，断线读不到不该在对话里留一条红字，更不该漏出一个没人 catch 的
- * rejection（故不学 `pluginCall` 那套 `Promise.reject` 接缝）。
+ * rejection（故不学 `hostCall` 那套 `Promise.reject` 接缝）。
  *
  * 面板的开合（`panelOpen`）不属于 diff：它是会话关注点的状态，由 `App.tsx` 在
  * 调用 `resetThreadDiff` 的现场自行收起（见那几处调用点）。

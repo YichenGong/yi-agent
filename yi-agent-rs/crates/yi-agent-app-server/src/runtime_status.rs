@@ -161,7 +161,7 @@ pub struct ImpactRevisionView {
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[serde(rename_all = "camelCase")]
 pub struct ImpactEntryView {
-    /// A stable category (`client`, `execution`, `plugin`, ...).
+    /// A stable category (`client`, `execution`).
     pub kind: String,
     pub id: String,
     /// `None` is "unattributed": a reason to be more careful, not less.

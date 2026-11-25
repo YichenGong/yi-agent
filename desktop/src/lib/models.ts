@@ -1,7 +1,7 @@
 /**
  * `model/*` 与 `thread/setModel` 的桌面端纯封装。
  *
- * 与 `boardIndex.ts` / `pluginSettings.ts` 同一层：不碰 React、不碰具体
+ * 与 `skills.ts` / `mcp.ts` 同一层：不碰 React、不碰具体
  * `RpcClient`，只把「调用意图」翻译成 `method` + `params`，并把宿主错误翻成
  * 一句可判定的谓词。形状取宿主 JSON-RPC 的线格式（`snake_case`），桌面端
  * 其余代码按字段直用，不做二次映射。

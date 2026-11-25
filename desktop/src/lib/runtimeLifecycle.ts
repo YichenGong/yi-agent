@@ -117,8 +117,7 @@ export function needsSecondConfirmation(preview: RestartPreview): boolean {
     counts.clients > 1 ||
     counts.pendingClients > 0 ||
     counts.running > 0 ||
-    counts.queued > 0 ||
-    counts.plugins > 0
+    counts.queued > 0
   );
 }
 

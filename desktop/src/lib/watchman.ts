@@ -3,22 +3,22 @@ import { RPC } from "./routes";
 /**
  * 宿主接缝的最小形状。
  *
- * 不用 `RpcCall`（带调用方自选返回类型的泛型）：`App` 拿到的 `pluginCall` 是
+ * 不用 `RpcCall`（带调用方自选返回类型的泛型）：`App` 拿到的 `hostCall` 是
  * 非泛型的 `(method, params) => Promise<unknown>`，泛型签名会让它无法直接赋值。
  * 这里只声明真正用到的部分。
  */
 export type RpcCallFn = (method: string, params: unknown) => Promise<unknown>;
 
 /**
- * 「后台值守」开关——宿主级设置，不是某个插件的项目设置。
+ * 「后台值守」开关——宿主级设置，不是某个项目的设置。
  *
  * 值守盯的是宿主上的常驻登记（谁该在开机/登录后起来），因此走
- * `ui/settings/*`，与主题同一条通道；`plugin/query` 带 `project`，答的是
+ * `ui/settings/*`，与主题同一条通道；项目级查询带 `project`，答的是
  * 「这个项目的队列」，与「宿主上有没有一个值守进程」是两码事。
  *
  * 这一层原先是看板开关模块的一部分。它本身不含任何看板语义——值守安装的是
  * 一个通用的登录项，服务所有已登记的常驻进程——所以随看板业务代码一起留在
- * 宿主是错的。这里只保留与插件无关的那部分。
+ * 宿主是错的。这里只保留与具体业务无关的那部分。
  */
 
 export const WATCHMAN_KEY = "resident_daemon_watchman_enabled";

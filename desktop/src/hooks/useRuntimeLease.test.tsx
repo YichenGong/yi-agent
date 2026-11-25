@@ -247,31 +247,11 @@ describe("useRuntimeLease: only real leases count", () => {
   });
 });
 
-describe("useRuntimeLease: plugin views are demand too", () => {
-  // The calls array is shared by the whole file and the hook's work is a promise
-  // chain. Unmounting and draining before each case keeps a previous test's tail
-  // from being read as this one's calls.
+describe("useRuntimeLease: only real demand is wanted", () => {
   beforeEach(async () => {
     cleanup();
     await flush();
     calls.length = 0;
-  });
-
-  it("acquires the project of a board-only plugin view", async () => {
-    // No thread exists for this project. Without `pluginProjects` nothing would ask
-    // for its runtime, and the board would wait forever for a service no lease keeps
-    // alive.
-    renderHook(() =>
-      useRuntimeLease(
-        deps({ activeProject: null, threads: [], pluginProjects: ["/p/board"], revision: "board" }),
-      ),
-    );
-    await flush();
-
-    expect(calls).toEqual([
-      { cmd: "runtime_acquire_project", args: { project: "/p/board" } },
-      { cmd: "runtime_scope_for_project", args: { project: "/p/board" } },
-    ]);
   });
 
   it("does not acquire a project that is only static sidebar history", async () => {
@@ -293,54 +273,6 @@ describe("useRuntimeLease: plugin views are demand too", () => {
       .map((call) => (call.args as { project: string }).project);
     expect(projects).toEqual(["/p/now"]);
     expect(projects).not.toContain("/p/old");
-  });
-
-  it("releases a project once its last plugin view leaves", async () => {
-    const { rerender } = renderHook((props: LeaseDeps) => useRuntimeLease(props), {
-      initialProps: deps({ activeProject: null, pluginProjects: ["/p/board"], revision: "board" }),
-    });
-    await flush();
-    calls.length = 0;
-
-    rerender(deps({ activeProject: null, pluginProjects: [], revision: "none" }));
-    await flush();
-
-    expect(calls).toEqual([
-      { cmd: "runtime_release_project", args: { scopeKey: "/p/board/.yi-agent/runtime" } },
-    ]);
-  });
-
-  it("keeps the lease while any other reason to want the project remains", async () => {
-    const { rerender } = renderHook((props: LeaseDeps) => useRuntimeLease(props), {
-      initialProps: deps({ activeProject: "/p/a", pluginProjects: ["/p/a"], revision: "a" }),
-    });
-    await flush();
-    calls.length = 0;
-
-    // The plugin view closed, but the conversation in the same project is still
-    // open: the project is still wanted.
-    rerender(deps({ activeProject: "/p/a", pluginProjects: [], revision: "a" }));
-    await flush();
-
-    expect(calls).toEqual([]);
-  });
-
-  it("acquires a plugin project once even with two views of it", async () => {
-    renderHook(() =>
-      useRuntimeLease(
-        deps({
-          activeProject: null,
-          pluginProjects: ["/p/board"],
-          revision: "board",
-        }),
-      ),
-    );
-    await flush();
-    calls.length = 0;
-
-    // Two views are aggregated into one project upstream, so the lease sees one
-    // entry; a second decision with the same set must not acquire again.
-    expect(calls).toEqual([]);
   });
 });
 

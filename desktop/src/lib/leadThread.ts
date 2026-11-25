@@ -1,12 +1,12 @@
 import type { ThreadSummary } from "./protocol";
 
 /**
- * Whether `cwd` is a kanban-plugin worktree: a card worktree
+ * Whether `cwd` is a kanban driver worktree: a card worktree
  * (`<project>/.worktrees/kanban/<slug>`) or the merge round's base worktree
  * (`<project>/.worktrees/kanban-merge/<slug>`, used when the base branch is not
  * checked out anywhere).
  *
- * Both are directories the plugin carved out for one card, so neither is a
+ * Both are directories the kanban driver carved out for one card, so neither is a
  * project and neither has a lead. Mirrors the server's `ThreadStore::is_kanban_worktree`
  * — the two must agree, or the sidebar would show a lead row the server no longer
  * considers one. A user's own `.worktrees/<branch>` is not in that namespace.

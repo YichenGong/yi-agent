@@ -98,7 +98,7 @@ import { writeSelectedThread } from "./lib/selectedThread";
 import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
 import { uploadImage, isHeic } from "./lib/imageUpload";
 import { pickImageFiles } from "./lib/imagePicker";
-import { pluginProjectPaths } from "./lib/pluginSettings";
+import { projectPaths } from "./lib/projectPaths";
 import { writeWatchman } from "./lib/watchman";
 import { collectIslandInputs } from "./lib/islandBridge";
 import { buildIslandModel, type IslandModel } from "./lib/island/model";
@@ -130,7 +130,6 @@ import {
 import { resolveSyncPlan, type SyncAction } from "./lib/syncPlan";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
 import { useRuntimeLease } from "./hooks/useRuntimeLease";
-import { usePluginDemand } from "./hooks/usePluginDemand";
 import { localRuntimeControl } from "./lib/runtimeLifecycle";
 import { useRuntimeScopeKey } from "./hooks/useRuntimeLifecycle";
 import { RuntimeVersionBanner } from "./components/RuntimeVersionBanner";
@@ -375,8 +374,8 @@ export default function App() {
    * 取当前的 RPC 客户端；未连接即 null。
    *
    * 供附属视图的读取（diff）当接缝：拿不到客户端就静默返回——附属视图断线读不到，
-   * 不该在对话里留一条红字，也不该漏出一个没人 catch 的 rejection（故不学
-   * `pluginCall` 那几个接缝的 `Promise.reject`）。只闭合 ref，空依赖即稳定。
+   * 不该在对话里留一条红字，也不该漏出一个没人 catch 的 rejection（故不学下面那几个
+   * 宿主接缝的 `Promise.reject`）。只闭合 ref，空依赖即稳定。
    */
   const rpc = useCallback(() => clientRef.current, []);
   // 首屏是否为「缺组长的项目目录」补建过组长。组长是项目级固定入口，一个进程
@@ -826,18 +825,12 @@ export default function App() {
     return cwd ? [{ cwd, status: view?.status }] : [];
   });
   const leaseActiveProject = store.current()?.info?.cwd ?? null;
-  // 屏幕上的插件视图也是需求来源：只有看板的窗口没有会话，别的判据都不会替
-  // 它的项目申请 runtime。消费者聚合在 native 侧（按「最后一个离开才停」），
-  // 这里只负责把「谁在看」交给壳。
-  const pluginProjects = usePluginDemand();
   const runtimeLease = useRuntimeLease({
     activeProject: leaseActiveProject,
     threads: leaseThreads,
-    pluginProjects,
     revision: wantedProjects({
       activeProject: leaseActiveProject,
       threads: leaseThreads,
-      pluginProjects,
     }).join("\n"),
   });
   // 准备反馈是"按项目"的：没有 scope（壳还没解析出来）时也要能显示原因与重试，
@@ -909,11 +902,11 @@ export default function App() {
   const watchmanTouchedRef = useRef(false);
 
   /**
-   * 插件 Tab 的宿主接缝。必须稳定：它只闭合 `clientRef`（一个 ref），所以
-   * 空依赖即可。若每次渲染都换新函数身份，插件面板的加载 effect 会跟着重跑，
-   * 看板的 2 秒轮询就把用户没保存的输入冲掉。
+   * 宿主级设置的 RPC 接缝（当前只给「后台值守」用）。必须稳定：它只闭合
+   * `clientRef`（一个 ref），所以空依赖即可。若每次渲染都换新函数身份，
+   * 消费方为它建立的重试/加载 effect 会跟着重跑。
    */
-  const pluginCall = useCallback(
+  const hostCall = useCallback(
     (method: string, params: unknown): Promise<unknown> => {
       const c = clientRef.current;
       if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
@@ -923,7 +916,7 @@ export default function App() {
   );
 
   /**
-   * 模型 Tab 的宿主接缝。理由同 `pluginCall`：只闭合 `clientRef`，空依赖即稳定；
+   * 模型 Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
    * 若每次渲染换新身份，「模型」面板的读取 effect 会跟着重跑，把用户没保存的
    * 编辑冲掉。
    */
@@ -937,7 +930,7 @@ export default function App() {
   );
 
   /**
-   * 「技能」Tab 的宿主接缝。理由同 `pluginCall`：只闭合 `clientRef`，空依赖即稳定；
+   * 「技能」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
    * 若每次渲染换新身份，技能面板的读取 effect 会跟着重跑，把已展开的正文与滚动
    * 位置一起冲掉。
    */
@@ -951,7 +944,7 @@ export default function App() {
   );
 
   /**
-   * 「MCP」Tab 的宿主接缝。理由同 `pluginCall`：只闭合 `clientRef`，空依赖即稳定；
+   * 「MCP」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖即稳定；
    * 若每次渲染换新身份，MCP 面板的读取 effect 会跟着重跑，把已展开的工具清单与
    * 折叠状态一起冲掉。
    */
@@ -1006,7 +999,7 @@ export default function App() {
   }, []);
 
   /**
-   * 「实验功能」Tab 的宿主接缝。理由同 `pluginCall`：只闭合 `clientRef`，空依赖
+   * 「实验功能」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖
    * 即稳定；换新身份会让面板的读取 effect 重跑。
    *
    * **写入成功后必须把开关值回灌到这里**。这些值原本只在握手时读一次，而用户
@@ -1095,7 +1088,7 @@ export default function App() {
   );
 
   /**
-   * 图片读取的宿主接缝（`image/read`）。理由同 `pluginCall`：只闭合 `clientRef`，
+   * 图片读取的宿主接缝（`image/read`）。理由同 `hostCall`：只闭合 `clientRef`，
    * 空依赖即稳定。`ChatView` 把它透传给每个气泡/工具卡的 `useImageData`，而那个
    * effect 依赖 `call`——一旦每次渲染换新函数身份，每张图都会重新分片拉取。
    */
@@ -3117,7 +3110,7 @@ export default function App() {
     // 一趟 ui/settings/read 在途（如重启重放的握手），它回来时必须让位。
     watchmanTouchedRef.current = true;
     try {
-      const result = await writeWatchman(pluginCall, next);
+      const result = await writeWatchman(hostCall, next);
       setWatchmanEnabled(next);
       setWatchmanWarning(result?.warning ?? null);
     } catch (error) {
@@ -3790,12 +3783,7 @@ export default function App() {
                 </svg>
               </button>
             )}
-            {/*
-            主区域没有插件专属页面。以前这里有一块"选中某个项目的看板"区域，
-            它是主程序替一个插件留的业务入口；现在插件的页面由插件自己的受管
-            视图渲染（`PluginView`），宿主不再知道任何卡片的形状。
-            这里只剩会话页。
-            */}
+            {/* 主区域只有会话页：没有按项目切换的业务视图。 */}
             <>
                 {sess.currentId !== null &&
                   ((offline && cachedAt.current.has(sess.currentId)) ||
@@ -4385,43 +4373,28 @@ export default function App() {
         remoteCall={(method, params) =>
           (clientRef.current as RpcClient).request(method, params)
         }
-        // 插件 Tab 同样走当前 transport（桌面 stdio = Admin），能调
-        // plugins/list 与 plugin/settings/*。用稳定的 `pluginCall`（见上），
-        // 别在这里内联箭头——否则每次 App 渲染都会换新身份，重跑面板的读取。
-        pluginCall={pluginCall}
         // 模型 Tab 同样走当前 transport（桌面 stdio = Admin），能调 model/*。
         // 用稳定的 `modelCall`（见上），别在这里内联箭头。
         modelCall={modelCall}
         // 技能三层根同样按项目解析（`<项目>/.yi-agent/skills`），候选与默认值直接
-        // 复用插件那份——两者指的都是「项目目录下的 .yi-agent」，来源分叉会让用户
-        // 在两个面板里看到不同的项目列表。
+        // 复用同一份项目列表——两者指的都是「项目目录下的 .yi-agent」，来源分叉会让
+        // 用户在两个面板里看到不同的项目列表。
         skillsCall={skillsCall}
-        skillsProjects={pluginProjectPaths(sess.workspaces)}
+        skillsProjects={projectPaths(sess.workspaces)}
         skillsDefaultProject={current?.info?.cwd}
         // MCP 的配置也是项目级文件（<项目>/.yi-agent/mcp.json），候选与默认值直接
-        // 复用插件/技能那份——三者指的都是「项目目录下的 .yi-agent」，来源分叉会让
-        // 用户在三个面板里看到不同的项目列表。
+        // 复用技能那份——两者指的都是「项目目录下的 .yi-agent」，来源分叉会让
+        // 用户在两个面板里看到不同的项目列表。
         mcpCall={mcpCall}
         websearchCall={websearchCall}
         runtimeSettingsCall={runtimeSettingsCall}
         runtimeSettingsSubscribe={runtimeSettingsSubscribe}
-        mcpProjects={pluginProjectPaths(sess.workspaces)}
+        mcpProjects={projectPaths(sess.workspaces)}
         mcpDefaultProject={current?.info?.cwd}
         // 写盘后立刻让**当前会话**重载工具集：不点名的话，服务端只写盘，
         // 用户会以为开关没生效（这一轮仍用旧工具集，直到重启）。
         mcpThreadId={sess.currentId ?? undefined}
         mcpThreadProject={current?.info?.cwd}
-        // 插件清单按项目安装，桌面侧车 app-server 的 workdir 却是 home，所以设置页
-        // 必须把「要配置的项目」传下去。候选 = 最近目录 + 已登记看板；默认 = 当前
-        // 对话的工作目录（没有对话时由面板回落到第一个候选，仍空则回落宿主 workdir）。
-        pluginProjects={pluginProjectPaths(sess.workspaces)}
-        pluginDefaultProject={current?.info?.cwd}
-        // 受管插件分区用的项目键。`ProjectId` 在实现里是 `ProjectResolver`
-        // 规范化后的绝对路径（`yi-agent-plugins/src/project.rs`），而
-        // `resolve_thread_cwd` 已经把会话 cwd 规范化过，所以会话的 cwd 就是
-        // 一个合法的受管项目键。没有当前会话时不传：宁可整节不出现，也不拿
-        // 一个猜出来的键去冒充已授权项目。
-        pluginProjectHandle={current?.info?.cwd || undefined}
         relayUrl={prefs.relayUrl}
         // 桌面（当前 transport 有侧车及其宿主）才给保存接缝；iOS 是个 ws 客户端。
         saveRelayUrl={isRemoteClient() ? undefined : prefs.saveRelayUrl}
