@@ -33,12 +33,14 @@ export function RunningMarquee({
   const [phase, setPhase] = useState<MarqueePhase>("idle");
   const [paused, setPaused] = useState(false);
 
-  // 旋转指示器（spec §4）。必须用 WAAPI 而不是 CSS 动画：这个组件每秒因 `now`
-  // 重渲染一次，翻页落地时还会重排 DOM，CSS 动画在两种情形下都会从头重放
-  // （圆环跳回 12 点）。useSpinPhase 把相位锚到墙钟，两种情形下都连续。
+  // 旋转指示器（spec §4）。用 WAAPI 有两个理由，都不是「CSS 在这里会重置」：
+  // 一是与侧栏 StatusBadge 的驱动机制一致（一致不只是长得像）；二是防御——
+  // 纯重渲染不会重启 CSS 动画，但只要圆环节点将来被移动或换位置，CSS 就会
+  // 从头重放，WAAPI 不会。今天唯一的重置路径是 running → 0 → 非 0（整块
+  // 卸载再挂载），那是预期且无害的。
   const spinnerRef = useRef<HTMLSpanElement>(null);
-  const motionReduced = prefersReducedMotion();
-  useSpinPhase(spinnerRef, !motionReduced);
+  const reduced = prefersReducedMotion();
+  useSpinPhase(spinnerRef, !reduced);
 
   // 用 threadId 序列做「列表是否换了」的判据，而不只是长度：三条换成另外三条
   // 时长度不变，但索引含义已完全不同。
@@ -84,7 +86,6 @@ export function RunningMarquee({
   const shownIndex = safeMarqueeIndex(index, items.length);
   const shown = items[shownIndex];
   const rows = marqueeRows(items, shownIndex, phase === "moving");
-  const reduced = prefersReducedMotion();
 
   return (
     <button
@@ -103,12 +104,12 @@ export function RunningMarquee({
         ref={spinnerRef}
         aria-hidden="true"
         data-island-spinner=""
-        // 与 ThreadSidebar 的 StatusBadge 同一形态：四边 line-strong、顶边 fg，
-        // 形成 12 点方向的缺口，转起来就是「缺口在跑」。
+        // 与 ThreadSidebar 的 StatusBadge 同一形态：四边 line-strong、顶边高亮
+        // （border-t-fg，亮边朝上 / 12 点方向），转起来就是「亮边在跑」。
         // 兜底只给 CSS 类名、且必须带 motion-safe:（既有测试禁止裸 animate-*）。
         className={[
           "shrink-0 rounded-full border-2 border-line-strong border-t-fg size-3",
-          !motionReduced && !supportsWaapi() ? "motion-safe:animate-spin" : "",
+          !reduced && !supportsWaapi() ? "motion-safe:animate-spin" : "",
         ]
           .filter(Boolean)
           .join(" ")}
