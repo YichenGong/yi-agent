@@ -444,3 +444,56 @@ describe("RunningMarquee 翻页", () => {
     }
   });
 });
+
+describe("RunningMarquee 运行指示器", () => {
+  const two: IslandRunning[] = [
+    { threadId: "r1", title: "重构登录模块" },
+    { threadId: "r2", title: "修复打包脚本" },
+  ];
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const spinnerOf = (container: HTMLElement) =>
+    container.querySelector("[data-island-spinner]") as HTMLElement | null;
+
+  it("renders a ring matching the sidebar indicator", () => {
+    const { container } = render(<RunningMarquee items={two} onOpen={() => {}} />);
+    const spinner = spinnerOf(container);
+    expect(spinner).toBeTruthy();
+    // 与 ThreadSidebar.tsx 的 StatusBadge 同一形态、同一尺寸（spec §3）。
+    const className = spinner!.className;
+    expect(className).toContain("size-3");
+    expect(className).toContain("rounded-full");
+    expect(className).toContain("border-2");
+    expect(className).toContain("border-t-fg");
+  });
+
+  it("no longer renders the static half-circle character", () => {
+    const { container } = render(<RunningMarquee items={two} onOpen={() => {}} />);
+    // 防止只改了一半：字符留着、圆环也加上了。
+    expect(container.textContent ?? "").not.toContain("◐");
+  });
+
+  it("falls back to a motion-safe CSS spin where WAAPI is unavailable", () => {
+    // jsdom 没有 element.animate，supportsWaapi() 为 false，必须走兜底；
+    // 且兜底类名要带 motion-safe: 前缀（既有测试禁止裸 animate-*）。
+    const { container } = render(<RunningMarquee items={two} onOpen={() => {}} />);
+    expect(spinnerOf(container)!.className).toContain("motion-safe:animate-spin");
+  });
+
+  it("keeps the ring but does not spin under prefers-reduced-motion", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    const { container } = render(<RunningMarquee items={two} onOpen={() => {}} />);
+    const spinner = spinnerOf(container);
+    // 静止保留：不隐藏、不换图标（spec §5）。
+    expect(spinner).toBeTruthy();
+    expect(spinner!.className).not.toContain("animate-spin");
+  });
+});
