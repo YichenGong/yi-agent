@@ -6,10 +6,6 @@
 //! 这里**不认识**看板的数据形状：`board/list` 的应答原样转交给桌面。宿主一旦
 //! 解析卡片字段，就等于把看板业务复制一份进宿主，下次看板改字段宿主得跟着改。
 
-// 清单部署这一组入口要到 Task 4（开关打开时确保清单已部署）才有调用方。
-// 在 Task 4 接线后删掉下面这个 allow。
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
