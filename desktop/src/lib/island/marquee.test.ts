@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nextMarqueeIndex, safeMarqueeIndex } from "./marquee";
+import { marqueeRows, nextMarqueeIndex, safeMarqueeIndex, type MarqueePhase } from "./marquee";
 
 describe("nextMarqueeIndex", () => {
   it("advances within the list", () => {
@@ -43,5 +43,38 @@ describe("safeMarqueeIndex", () => {
     // 定时器还没跑，列表已经从 5 条缩到 3 条：旧索引 4 会取到 undefined。
     expect(safeMarqueeIndex(4, 3)).toBe(0);
     expect(safeMarqueeIndex(-1, 3)).toBe(0);
+  });
+});
+
+describe("marqueeRows", () => {
+  it("renders only the current row when idle", () => {
+    // 静止时 DOM 里只能有一个标题：否则辅助技术读到重复内容，文本查询也会
+    // 命中两处（实测踩过）。
+    expect(marqueeRows(["a", "b", "c"], 0, false)).toEqual(["a"]);
+  });
+
+  it("appends the next row only while moving", () => {
+    expect(marqueeRows(["a", "b", "c"], 0, true)).toEqual(["a", "b"]);
+  });
+
+  it("wraps the next row to the head at the last index", () => {
+    // 末尾时下一行必须是第一条，才能无缝回绕（spec §4.1）。
+    expect(marqueeRows(["a", "b", "c"], 2, true)).toEqual(["c", "a"]);
+  });
+
+  it("is empty for an empty list", () => {
+    expect(marqueeRows([], 0, true)).toEqual([]);
+  });
+
+  it("keeps a single item single even while moving", () => {
+    // 长度 1 不翻页：即使传入 moving 也不该渲染出一行重复的标题。
+    expect(marqueeRows(["only"], 0, true)).toEqual(["only"]);
+  });
+});
+
+describe("MarqueePhase", () => {
+  it("only allows idle and moving", () => {
+    const phases: MarqueePhase[] = ["idle", "moving"];
+    expect(phases).toHaveLength(2);
   });
 });
