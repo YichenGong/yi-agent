@@ -527,9 +527,16 @@ pub(crate) mod kanban;
 Run: `cd yi-agent-rs && cargo nextest run -p yi-agent-app-server --lib`
 Expected: 全绿（lib 基线计数 +1，见 Step 8）。
 
-- [ ] **Step 8: 更新测试计数基线**
+- [ ] **Step 8: 确认无需更新测试基线**
 
-`grep -rn "1532" yi-agent-rs/crates/yi-agent-app-server/src/*.rs | head -3` 找到基线断言处，按实际通过的数目更新（上一个 kanban 集成 PR 用过同样的手法）。
+`crates/yi-agent-app-server/.test-count-baseline` 是**测试名清单**（一行一个
+`module::tests::name`），不是计数；`just test-count-check` 只在基线里的某个测试
+**消失**时失败，**新增测试不需要登记**（`justfile:50` 明说「新增测试不算失败，
+避免门禁被 --no-verify 绕过」）。所以本任务只要确认
+`bash scripts/test-count-guard.sh` 不报 MISSING 即可，不要改基线文件。
+
+Run: `cd yi-agent-rs && bash scripts/test-count-guard.sh`
+Expected: 通过，无 MISSING。
 
 - [ ] **Step 9: 提交**
 
@@ -634,7 +641,7 @@ pub(crate) fn deploy_for_switch(
     enabled: bool,
     kanban_bin: Option<&Path>,
 ) {
-    if enabled != true || name != "superpowers_kanban" {
+    if !enabled || name != "superpowers_kanban" {
         return;
     }
     let Some(bin) = kanban_bin else {
