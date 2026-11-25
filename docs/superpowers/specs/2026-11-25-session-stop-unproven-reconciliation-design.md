@@ -239,6 +239,23 @@ yi-agent runtime retire-execution --root <task_id> --reason "<text>"
 - 现有 `may_replace_driver(joined, tools_stopped)` 语义不变。
 - 不新增 `SessionFailureCode`；`StopUnproven` 的既有错误码不变。
 
+## 6.1 与 plugin 系统无关（已核实）
+
+这条缺口不经过 plugin 系统的任何一层，改它也不该动 plugin：
+
+- `yi-agent-plugins` 的 Cargo 说明写明"刻意不依赖 store / app-server / Tauri / 看板"，
+  实际依赖只有 serde / thiserror / ed25519 / tar / libc 一类基础库。
+- 该 crate 里 `grep session_delegation|StopEvidence|SessionHostControl|delegationStatus`
+  零命中；没有工具注册或调用拦截的介入点（唯一的 `spawn` 是注释里描述 flock 的子进程）。
+- 交叉引用也是零：`yi-agent-store` 的 `runtime/session_delegation.rs`、
+  `repository/session_container.rs`，以及 `yi-agent-supervisors` 的
+  `lifecycle/guardian.rs`、`lifecycle/reclaim.rs`，都不出现 `plugins::`。
+
+依赖方向是 plugin → 被宿主使用，而本缺口所在的链路是
+`host → subagent → store`（+ `supervisors` 的 guardian 证明），两者只在
+`yi-agent`（二进制装配层）汇合，但没有任何调用关系。因此本设计的两个阶段
+（托管改造、存量解封）都不需要 plugin 参与，也不会改变 plugin 的契约。
+
 ## 7. 验收矩阵
 
 前缀 `session_stop_reconcile`。
