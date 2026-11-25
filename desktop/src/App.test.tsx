@@ -129,6 +129,9 @@ const { clients, state, dragDrop, runtimeNative } = vi.hoisted(() => ({
     // `flags/list` 里 `dynamic_island` 的值。默认**关**：既有用例都不该因为
     // 多了一个浮窗上报而多出没预期的 invoke 调用。
     islandFlagEnabled: false,
+    // `flags/list` 里 `superpowers_kanban` 的值。默认**关**：既有用例都假定
+    // 会话页里没有看板面板（那时它还不存在）。开面板的用例显式设成 true。
+    kanbanFlagEnabled: false,
   },
   // 捕获 `@tauri-apps/api/webview` 注册的拖放 handler，供用例驱动事件。
   dragDrop: { fn: null as null | ((event: unknown) => void) },
@@ -487,6 +490,13 @@ vi.mock("./lib/rpc", () => ({
               expires_on: "2027-06-30",
               source: state.islandFlagEnabled ? "file" : "default",
             },
+            {
+              name: "superpowers_kanban",
+              summary: "看板",
+              enabled: state.kanbanFlagEnabled,
+              expires_on: "2027-06-30",
+              source: state.kanbanFlagEnabled ? "file" : "default",
+            },
           ],
         };
       }
@@ -497,6 +507,7 @@ vi.mock("./lib/rpc", () => ({
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
         if (name === "side_conversation") state.sideConversationFlagEnabled = enabled;
         if (name === "dynamic_island") state.islandFlagEnabled = enabled;
+        if (name === "superpowers_kanban") state.kanbanFlagEnabled = enabled;
         return { name, enabled };
       }
       if (method === "thread/lead") {
@@ -663,6 +674,7 @@ beforeEach(() => {
   // 会让后面的用例根本没进旁支——表现为「Send 按钮还在」这种看似 UI 的失败。
   state.sideConversationFlagEnabled = true;
   state.islandFlagEnabled = false;
+  state.kanbanFlagEnabled = false;
   dragDrop.fn = null;
   contentStore.current = null;
   contentStore.desktop = null;
@@ -8828,6 +8840,35 @@ describe("App 灵动岛接线", () => {
         ),
       ).toBe(true),
     );
+  });
+});
+
+describe("App 看板面板", () => {
+  it("开关关闭时会话页没有看板面板，也不发 kanban/board", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByText("one")).toBeTruthy(),
+    );
+    expect(screen.queryByRole("button", { name: /看板/ })).toBeNull();
+    expect(
+      clients[0].requests.some((r) => r.method === "kanban/board"),
+    ).toBe(false);
+  });
+
+  it("开关打开时出现折叠看板条，展开后显示四列", async () => {
+    state.kanbanFlagEnabled = true;
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "c1", title: "卡片一", state: "queued" }] },
+    });
+    render(<App />);
+    const toggle = await screen.findByRole("button", { name: /看板/ });
+    expect(
+      clients[0].requests.some((r) => r.method === "kanban/board"),
+    ).toBe(true);
+    fireEvent.click(toggle);
+    expect(screen.getByText("卡片一")).toBeTruthy();
+    expect(screen.getByText(/待处理/)).toBeTruthy();
   });
 });
 

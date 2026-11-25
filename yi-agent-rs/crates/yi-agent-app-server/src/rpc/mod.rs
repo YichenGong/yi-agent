@@ -16,6 +16,7 @@
 pub(crate) mod agent;
 pub(crate) mod flags;
 pub(crate) mod image;
+pub(crate) mod kanban;
 pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod onboarding;
@@ -213,6 +214,8 @@ pub(crate) enum Domain {
     Skill,
     /// `mcp/*`(设置页 MCP 面板:项目级 mcp.json + 工具 schema 缓存的只读视图)。
     Mcp,
+    /// `kanban/*`(会话页看板面板:只读取数)。
+    Kanban,
     /// `websearch/*`(设置页「网页搜索」面板:机器级 websearch.json 的读写与
     /// 连通性测试)。
     WebSearch,
@@ -252,6 +255,7 @@ pub(crate) fn domain_for(method: &str) -> Domain {
         Some("turn") => Domain::Turn,
         Some("skill") => Domain::Skill,
         Some("mcp") => Domain::Mcp,
+        Some("kanban") => Domain::Kanban,
         Some("websearch") => Domain::WebSearch,
         Some("flags") | Some("build") => Domain::Flags,
         Some("thread") => Domain::Thread,

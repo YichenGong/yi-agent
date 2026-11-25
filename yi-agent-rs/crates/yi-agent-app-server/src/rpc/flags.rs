@@ -1,5 +1,6 @@
 //! `flags/*` 与 `build/*` 域的 RPC 处理函数。
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::protocol::{RequestEnvelope, RequestId};
@@ -52,6 +53,23 @@ pub(crate) async fn handle(
                             registry.close_all().await;
                         });
                     }
+                    // 开关打开 = 允许看板干活。进程由 supervisor 按清单拉起，
+                    // 所以先把清单放到它读的位置。拿不到二进制也不报错
+                    // （见 `deploy_for_switch`）。
+                    let name = req
+                        .params
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let enabled = req
+                        .params
+                        .get("enabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let workdir = state.theme_handle.workdir().to_path_buf();
+                    let bin = crate::kanban_rpc::resolve_kanban_binary();
+                    deploy_for_switch(&workdir, &name, enabled, bin.as_deref());
                     write_response(state.hub, state.client, ok_response(id, value)).await?
                 }
                 Err(error) => {
@@ -62,6 +80,30 @@ pub(crate) async fn handle(
         _ => return Ok(Flow::Unknown),
     }
     Ok(Flow::Continue)
+}
+
+/// 打开看板开关时把监督清单部署到项目里。
+///
+/// 只处理「打开」这一个方向：关掉时清单留着，由 `stop_when_disabled` 让
+/// supervisor 停进程。删文件会让下次打开多一条排查路径，而它什么也没换来。
+///
+/// 找不到二进制时**静默跳过**，不把失败回给 `flags/set`：用户点一个开关不该
+/// 收到「你的构建缺个文件」。清单缺席会在 `kanban/board` 里如实报 unavailable。
+pub(crate) fn deploy_for_switch(
+    workdir: &Path,
+    name: &str,
+    enabled: bool,
+    kanban_bin: Option<&Path>,
+) {
+    if !enabled || name != "superpowers_kanban" {
+        return;
+    }
+    let Some(bin) = kanban_bin else {
+        return;
+    };
+    if let Err(error) = crate::kanban_rpc::ensure_supervisor_manifest(workdir, bin) {
+        tracing::warn!(%error, "cannot deploy the kanban supervisor manifest");
+    }
 }
 
 /// 这次 `flags/set` 是不是「把旁问关掉」。
@@ -78,6 +120,85 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    /// 打开看板开关必须让清单落到项目里。清单是 supervisor 拉起进程的唯一依据，
+    /// 少了它开关就只是个布尔值。
+    #[test]
+    fn enabling_the_kanban_switch_deploys_its_manifest() {
+        let workdir = tempfile::tempdir().unwrap();
+        deploy_for_switch(
+            workdir.path(),
+            "superpowers_kanban",
+            true,
+            Some(Path::new("/opt/kanban/superpowers-kanban")),
+        );
+        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(
+            path.is_file(),
+            "the manifest must exist after enabling: {}",
+            path.display()
+        );
+    }
+
+    /// 关掉开关不动清单：文件留着，进程由 `stop_when_disabled` 停掉。
+    /// 删文件会让下一次打开多一条「为什么没起来」的排查路径。
+    #[test]
+    fn disabling_the_kanban_switch_leaves_the_manifest_alone() {
+        let workdir = tempfile::tempdir().unwrap();
+        deploy_for_switch(
+            workdir.path(),
+            "superpowers_kanban",
+            true,
+            Some(Path::new("/opt/k")),
+        );
+        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+
+        deploy_for_switch(
+            workdir.path(),
+            "superpowers_kanban",
+            false,
+            Some(Path::new("/opt/k")),
+        );
+
+        assert!(path.is_file(), "disabling must not delete the manifest");
+    }
+
+    /// 别的开关不触发部署。
+    #[test]
+    fn another_switch_does_not_touch_the_kanban_manifest() {
+        let workdir = tempfile::tempdir().unwrap();
+        deploy_for_switch(
+            workdir.path(),
+            "lead_agent",
+            true,
+            Some(Path::new("/opt/k")),
+        );
+        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(
+            !path.exists(),
+            "an unrelated switch must not deploy the board"
+        );
+    }
+
+    /// 找不到二进制时静默跳过：开关仍然打开，只是进程起不来。
+    /// 这里不能报错——用户打开一个开关不该收到「你的构建缺个文件」。
+    #[test]
+    fn a_missing_binary_does_not_fail_the_switch() {
+        let workdir = tempfile::tempdir().unwrap();
+        deploy_for_switch(workdir.path(), "superpowers_kanban", true, None);
+        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(
+            !path.exists(),
+            "with no binary there is nothing to point a manifest at"
+        );
+    }
 
     #[test]
     fn turning_the_side_flag_off_is_recognized() {

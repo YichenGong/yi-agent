@@ -12,6 +12,7 @@ import { useEscapeKey } from "./ui/useEscapeKey";
 import { createHeightBook } from "./lib/heightBook";
 import { DEFAULT_LIMITS } from "./lib/transcriptWindow";
 import type { TranscriptWindowApi } from "./hooks/useTranscriptWindow";
+import type { RpcCall } from "./lib/rpcCall";
 import { useDiffState } from "./hooks/useDiffState";
 import { createNotificationRouter } from "./hooks/useNotificationRouter";
 import { createHandshakeRecovery } from "./hooks/useHandshakeRecovery";
@@ -43,6 +44,7 @@ import {
 
 import { transportFactory } from "./transportFactory";
 import { ChatView } from "./components/ChatView";
+import { KanbanPanel } from "./components/KanbanPanel";
 import { SideBackBar } from "./components/SideBackBar";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
@@ -462,6 +464,13 @@ export default function App() {
    * 不创建浮窗（fail-closed，与 Rust 侧 `is_enabled` 同口径）。
    */
   const [islandEnabled, setIslandEnabled] = useState<boolean | null>(null);
+  /**
+   * 看板开关（`flags/list` 里的 `superpowers_kanban`）。`null` = 还不知道。
+   *
+   * 与 `leadAgentEnabled` 同一套语义：只有 `=== true` 才算开。开关只在开发版
+   * 可能为真（闸门在 `yi-agent-flags::store`），所以前端不必再判 `buildKind`。
+   */
+  const [kanbanEnabled, setKanbanEnabled] = useState<boolean | null>(null);
   // 子 agent 暂留区:按对话隔离的折叠状态 + 用户是否收起了它。收起是纯 UI 选择,
   // 不进 store;数据本身仍随通知累积,展开即是当前值。
   const railStore = useRef(new SubagentRailStore()).current;
@@ -982,6 +991,20 @@ export default function App() {
       if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
       return c.request(method, params);
     },
+    [],
+  );
+
+  /**
+   * 「看板」面板的宿主接缝。理由同 `websearchCall`：只闭合 `clientRef`，空依赖
+   * 即稳定。稳定身份在这里尤其重要——`useKanbanBoard` 把 `call` 存进 ref，若
+   * 每次渲染都换新身份，面板的读取 effect 会跟着重跑并重复读盘。
+   */
+  const kanbanCall = useCallback(
+    ((method: string, params: unknown) => {
+      const c = clientRef.current;
+      if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
+      return c.request(method, params);
+    }) as RpcCall,
     [],
   );
 
@@ -2366,6 +2389,7 @@ export default function App() {
       setBuildKind,
       setLeadAgentEnabled,
       setIslandEnabled,
+      setKanbanEnabled,
       watchmanTouchedRef,
       setWatchmanEnabled,
       force,
@@ -3938,6 +3962,18 @@ export default function App() {
                       />
                     )}
                   </ErrorBoundary>
+                  {/*
+                   看板面板：开关关着、看板不可用、或还没读到应答时都渲染 null，
+                   会话页与没有这个功能时完全一致。放在转录列内是为了让它待在
+                   对话正文下方，而不是压在输入区上。
+                  */}
+                  {kanbanEnabled === true && (
+                    <KanbanPanel
+                      enabled
+                      call={kanbanCall}
+                      onOpenThread={(threadId) => void selectThread(threadId)}
+                    />
+                  )}
                   {/*
                    会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
                    （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里
