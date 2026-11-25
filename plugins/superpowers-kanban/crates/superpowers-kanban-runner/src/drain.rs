@@ -91,9 +91,9 @@ impl Drain {
 
 /// 宿主 lifecycle 日志的落点：`<instance_home>/plugins/lifecycle/<plugin>.json`。
 ///
-/// 与 `yi-agent-plugins::JournalStore::path` 同一个拼法。插件不链接那个 crate
-/// （对宿主零依赖），所以路径在这里重复一次；`drain.rs` 的测试用
-/// `include_str!` 读宿主契约里的阶段清单，两边漂移会红。
+/// 拼法沿用已移除的宿主平台（`JournalStore::path`），因为旧实例根下可能仍留着
+/// 待回收的日志目录。看板对宿主零依赖，所以路径在这里写死一次；阶段清单由
+/// `include_str!` 钉在 `lifecycle-v1.schema.json` 上，两边漂移会红。
 pub fn journal_path(instance_home: &Path) -> PathBuf {
     instance_home
         .join("plugins")
