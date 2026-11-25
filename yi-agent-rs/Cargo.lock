@@ -5396,22 +5396,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "yi-agent-plugins"
-version = "0.1.15"
-dependencies = [
- "base64 0.22.1",
- "ed25519-dalek",
- "flate2",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "yi-agent-power"
 version = "0.1.15"
 dependencies = [
