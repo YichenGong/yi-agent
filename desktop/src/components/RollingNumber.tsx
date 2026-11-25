@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { prefersReducedMotion } from "../lib/prefersReducedMotion";
 import {
   STRIP_BASE,
   type Direction,
@@ -23,11 +24,6 @@ function facePos(digit: number): number {
 
 function initialState(digits: number[]): DigitState[] {
   return digits.map((digit) => ({ pos: facePos(digit), ms: 0, delay: 0 }));
-}
-
-function prefersReducedMotion(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 /**
