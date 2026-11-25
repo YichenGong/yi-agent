@@ -17,12 +17,6 @@ pub enum IpcError {
     /// the other build, and the daemon must not write to it in the meantime.
     #[error("incompatible database schema: {0}")]
     SchemaIncompatible(String),
-    #[error("plugin {plugin} is not running or does not declare a query socket")]
-    PluginUnavailable { plugin: String },
-    #[error("plugin {plugin} did not answer within {seconds}s")]
-    PluginTimeout { plugin: String, seconds: u64 },
-    #[error("plugin {plugin} refused the query")]
-    PluginRefused { plugin: String },
     #[error("IPC frame exceeds {MAX_FRAME_BYTES} bytes")]
     FrameTooLarge,
     #[error("IPC response frame is truncated after {received} bytes (the peer closed mid-frame)")]
@@ -127,10 +121,6 @@ pub(crate) fn log_request_failure(request_id: &str, error: &IpcError) {
 pub(crate) fn ipc_error_message(error: &IpcError) -> Option<String> {
     match error {
         IpcError::Runtime(RuntimeCoordinatorError::Supervisor(message)) => Some(message.clone()),
-        IpcError::PluginUnavailable { plugin } => Some(format!("plugin {plugin} is not available")),
-        IpcError::PluginTimeout { plugin, seconds } => {
-            Some(format!("plugin {plugin} timed out after {seconds}s"))
-        }
         IpcError::Runtime(RuntimeCoordinatorError::Spawn(
             yi_agent_core::subagent::supervisor::SpawnError::DirectChildLimitReached { limit },
         )) => Some(format!("an agent may have at most {limit} direct children")),
@@ -243,10 +233,7 @@ pub(crate) fn ipc_error_code(error: &IpcError) -> IpcErrorCode {
         | IpcError::FrameTooLarge
         | IpcError::TruncatedFrame { .. }
         | IpcError::FrameWriteTimeout { .. } => IpcErrorCode::Validation,
-        IpcError::PluginUnavailable { .. } => IpcErrorCode::NotFound,
-        IpcError::PluginTimeout { .. } => IpcErrorCode::InvalidState,
         IpcError::SchemaIncompatible(_) => IpcErrorCode::InvalidState,
-        IpcError::PluginRefused { .. } => IpcErrorCode::Validation,
         IpcError::Remote { code, .. } => *code,
         _ => IpcErrorCode::Internal,
     }

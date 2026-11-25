@@ -453,36 +453,29 @@ pub(crate) fn write_request(
 }
 
 #[cfg(test)]
-mod kanban_observation_frame_limit_tests {
+mod frame_limit_tests {
     use super::*;
 
-    /// 完整会话快照（`loaded_threads`）变大之后，请求体不能被 IPC **截断**。
+    /// 请求体变大之后不能被 IPC **截断**。
     ///
-    /// 截断比报错危险得多：服务端会解析出一个少了尾巴的 JSON，要么整条拒绝
-    /// （看起来像插件不回答），要么在宽容解析下收下一个**假的**完整快照——
-    /// 于是「热表里没有某个会话」变成一次凭空的结论。这里构造一个确定超过
-    /// 1 MiB 的 `driver/next` 形状请求，断言客户端在写盘之前就报
-    /// `FrameTooLarge`，而不是把半截帧发出去。
+    /// 截断比报错危险得多：服务端会解析出一个少了尾巴的 JSON，要么整条拒绝，
+    /// 要么在宽容解析下收下一个**假的**请求——于是一条本该被拒绝的写入变成了
+    /// 一条内容不完整的成功。这里构造一个确定超过 1 MiB 的请求，断言客户端在
+    /// 写盘之前就报 `FrameTooLarge`，而不是把半截帧发出去。
     #[test]
-    fn kanban_observation_oversized_snapshot_is_refused_not_truncated() {
-        // 每个条目约 40 字节，3 万个 ID 稳稳超过 1 MiB。
-        let loaded: Vec<serde_json::Value> = (0..30_000)
-            .map(|index| {
-                serde_json::json!({
-                    "thread_id": format!("thread-{index:012}"),
-                    "idle": index % 2 == 0,
-                })
-            })
-            .collect();
-        let request = IpcRequest::PluginQuery {
-            plugin: "superpowers-kanban".into(),
-            method: "driver/next".into(),
-            params: serde_json::json!({
-                "threads": [],
-                "loaded_threads": loaded,
-                "results": [],
-                "sessions": {"running": 0},
-            }),
+    fn oversized_request_is_refused_not_truncated() {
+        // 约 1 MiB 的 objective 稳稳超过帧上限。
+        let objective = "x".repeat(2 * 1024 * 1024);
+        let request = IpcRequest::SpawnChild {
+            session_id: "session-1".into(),
+            parent_task_id: "task-1".into(),
+            objective,
+            session_turn: None,
+            mode: None,
+            model: None,
+            workdir: None,
+            sandbox: None,
+            fork_token: None,
         };
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut client = client;
