@@ -1,4 +1,4 @@
-//! 插件 worktree 的**通用路径约定**：`<project>/.worktrees/<namespace>/<slug>`。
+//! 驱动 worktree 的**通用路径约定**：`<project>/.worktrees/<namespace>/<slug>`。
 //!
 //! 一个插件替用户划出的隔离 worktree 不是「项目」：它没有组长，也不该在侧栏里
 //! 顶层成组。宿主需要一个判据把它们与**用户自己的** `.worktrees/<branch>` 分开
@@ -6,7 +6,7 @@
 //!
 //! # 归属裁定（spec §5.2，本任务落地）
 //!
-//! spec §5.2 给了三选一，本模块取 **(a)：保留为通用的「插件 worktree 路径前缀」
+//! spec §5.2 给了三选一，本模块取 **(a)：保留为通用的「驱动 worktree 路径前缀」
 //! 约定，只做命名中性化**。理由：
 //!
 //! - **(b) 改读会话 meta（`driver_project`）不可行**：判定必须能作用于**任意**
@@ -24,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// 插件 worktree 的保留命名空间（`.worktrees/<namespace>/<slug>`）。
+/// 驱动 worktree 的保留命名空间（`.worktrees/<namespace>/<slug>`）。
 ///
 /// 通用机制 + 一个**当前保留的名字**：宿主要能在纯路径判定里认出「这是插件划的
 /// 领地」，就必须知道保留名；名字来自当前唯一的此类插件。
@@ -50,7 +50,7 @@ fn worktrees_root(project: &Path) -> PathBuf {
     project.join(".worktrees")
 }
 
-/// 插件 worktree 的落点目录：`<project>/.worktrees/<NAMESPACE>`。
+/// 驱动 worktree 的落点目录：`<project>/.worktrees/<NAMESPACE>`。
 pub fn worktree_dir(project: &Path) -> PathBuf {
     worktrees_root(project).join(NAMESPACE)
 }
@@ -62,13 +62,13 @@ pub fn branch_name(slug: &str) -> String {
     format!("{NAMESPACE}/{slug}")
 }
 
-/// `cwd` 是否落在插件 worktree 领地内。
+/// `cwd` 是否落在驱动 worktree 领地内。
 ///
 /// 判据：路径中出现 `.worktrees` 之后**紧跟**的那一段是保留命名空间
 /// （`NAMESPACE` 本身或其 `-` 前缀族，如 `<NAMESPACE>-merge`）。用户自己的
 /// `.worktrees/<branch>` 只有一段、且名字不是保留名，故不受影响；
 /// `/p/kanban/x` 这类「目录名恰好叫 kanban 但不在 `.worktrees` 下」也不算。
-pub fn is_plugin_worktree(cwd: &Path) -> bool {
+pub fn is_driver_worktree(cwd: &Path) -> bool {
     let mut saw_worktrees = false;
     for part in cwd.components() {
         let std::path::Component::Normal(part) = part else {
@@ -119,28 +119,28 @@ mod tests {
 
     #[test]
     fn card_and_merge_worktrees_are_in_the_reserved_land() {
-        assert!(is_plugin_worktree(Path::new("/p/.worktrees/kanban/card-1")));
-        assert!(is_plugin_worktree(Path::new("/p/.worktrees/kanban")));
-        assert!(is_plugin_worktree(Path::new("/p/.worktrees/kanban-merge")));
-        assert!(is_plugin_worktree(Path::new(
+        assert!(is_driver_worktree(Path::new("/p/.worktrees/kanban/card-1")));
+        assert!(is_driver_worktree(Path::new("/p/.worktrees/kanban")));
+        assert!(is_driver_worktree(Path::new("/p/.worktrees/kanban-merge")));
+        assert!(is_driver_worktree(Path::new(
             "/p/.worktrees/kanban-merge/card-1"
         )));
     }
 
     #[test]
     fn a_users_own_worktree_is_not_reserved_land() {
-        assert!(!is_plugin_worktree(Path::new("/p")));
-        assert!(!is_plugin_worktree(Path::new("/p/.worktrees/other/x")));
-        assert!(!is_plugin_worktree(Path::new("/p/.worktrees/feature-x")));
+        assert!(!is_driver_worktree(Path::new("/p")));
+        assert!(!is_driver_worktree(Path::new("/p/.worktrees/other/x")));
+        assert!(!is_driver_worktree(Path::new("/p/.worktrees/feature-x")));
         // 只有 `.worktrees` 之后**紧跟**的那一段才算：目录名碰巧叫 kanban 不算。
-        assert!(!is_plugin_worktree(Path::new("/p/kanban/x")));
+        assert!(!is_driver_worktree(Path::new("/p/kanban/x")));
         // 前缀必须整段匹配，`kanbanx` 不是保留名。
-        assert!(!is_plugin_worktree(Path::new("/p/.worktrees/kanbanx/x")));
+        assert!(!is_driver_worktree(Path::new("/p/.worktrees/kanbanx/x")));
         // 只有一个 `-merge` 兄弟：`kanban-` 前缀族里的别的名字是用户的。
-        assert!(!is_plugin_worktree(Path::new(
+        assert!(!is_driver_worktree(Path::new(
             "/p/.worktrees/kanban-experiment"
         )));
-        assert!(!is_plugin_worktree(Path::new(
+        assert!(!is_driver_worktree(Path::new(
             "/p/.worktrees/kanban-merge-x/card-1"
         )));
     }

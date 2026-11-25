@@ -105,7 +105,7 @@ pub(crate) fn scan_workspace_metas(
                 continue;
             }
         };
-        if seed_lead && metas.is_empty() && !crate::plugin_worktree::is_plugin_worktree(path) {
+        if seed_lead && metas.is_empty() && !crate::driver_worktree::is_driver_worktree(path) {
             if let Err(e) =
                 crate::lead::ensure_lead_meta(&crate::thread_store::ThreadStore::new(path), path)
             {
@@ -164,10 +164,10 @@ fn build_list_all_response(
         // 「自己的会话」。真机上这类目录里还躺着一个误落盘的幽灵组长
         // (`role:"lead"`,`driver_project: None`)——若照旧把它算进 `own`,该
         // worktree 就会在侧栏里变成一个带「组长」行的顶层项目组(用户报的现象)。
-        let plugin_worktree = crate::plugin_worktree::is_plugin_worktree(Path::new(&dir));
+        let driver_worktree = crate::driver_worktree::is_driver_worktree(Path::new(&dir));
         // 该目录有「自己的」普通会话(或本就为空)才作为顶层组保留;
         // 否则它只是个看板 worktree,归拢后被抑制。
-        if !plugin_worktree && (!own.is_empty() || metas.is_empty()) {
+        if !driver_worktree && (!own.is_empty() || metas.is_empty()) {
             for m in own {
                 plain.entry(dir.clone()).or_default().push(summary(m));
             }

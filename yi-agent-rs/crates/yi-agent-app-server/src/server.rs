@@ -508,7 +508,7 @@ pub(crate) type WatchmanInstall = Arc<dyn Fn(&Path, &Path) -> Result<(), String>
 pub(crate) type WatchmanUninstall = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 /// 按插件名解析可执行文件；生产即
-/// [`crate::plugin_worktree::resolve_plugin_command`]。
+/// [`crate::driver_worktree::resolve_plugin_command`]。
 ///
 /// 之所以是做成一等可注入句柄、而不是让 handler 直接调那个函数：它的实现读
 /// `PATH`，而测「按请求里的名字解析」就必须让某个名字可解析。若靠改进程级

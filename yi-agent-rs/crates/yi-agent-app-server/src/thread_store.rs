@@ -203,13 +203,13 @@ fn default_true() -> bool {
 
 /// 一条 meta 是否是**合法**组长:带组长角色,且不在插件 worktree 里。
 ///
-/// 插件 worktree（[`crate::plugin_worktree`]）不是项目,那里的 `role:"lead"` 只
+/// 插件 worktree（[`crate::driver_worktree`]）不是项目,那里的 `role:"lead"` 只
 /// 可能是误落盘(真机已有 9 例:卡片会话 `ask_lead` → `resolve_lead_target` 懒创建)。
 /// 把它当作非法,是为了让「谁是组长」在这一个函数里只有一种答案:`find_lead`、
 /// wire 上的 `role`、`is_lead_thread`、`listAll` 的分组全部引用它。
 pub fn is_lead_meta(meta: &ThreadMeta) -> bool {
     meta.role.as_deref() == Some(LEAD_ROLE)
-        && !crate::plugin_worktree::is_plugin_worktree(Path::new(&meta.cwd))
+        && !crate::driver_worktree::is_driver_worktree(Path::new(&meta.cwd))
 }
 
 /// 一次 turn 的 token 用量。
@@ -4568,7 +4568,7 @@ mod tests {
     /// `find_lead` 必须无视它,否则该 worktree 会在侧栏里变成一个带组长的
     /// 顶层项目组。
     ///
-    /// 路径判据本身住在 [`crate::plugin_worktree`](它自己的单测覆盖各条路径),
+    /// 路径判据本身住在 [`crate::driver_worktree`](它自己的单测覆盖各条路径),
     /// 这里只钉「`is_lead_meta` 确实用了那个判据」。
     #[test]
     fn a_kanban_worktree_never_hosts_a_lead() {

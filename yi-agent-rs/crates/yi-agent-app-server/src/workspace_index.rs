@@ -74,7 +74,7 @@ impl WorkspaceIndex {
         self.read()
             .dirs
             .into_iter()
-            .filter(|dir| !crate::plugin_worktree::is_plugin_worktree(Path::new(dir)))
+            .filter(|dir| !crate::driver_worktree::is_driver_worktree(Path::new(dir)))
             .collect()
     }
 
@@ -458,7 +458,7 @@ mod tests {
     /// 「New thread」菜单只看**用户亲手加过**的目录：插件划出的 worktree
     /// （`.worktrees/kanban/<slug>`）由卡片会话顺带写进索引，必须不进这一份视图。
     #[test]
-    fn picker_list_hides_plugin_worktrees() {
+    fn picker_list_hides_driver_worktrees() {
         let (_d, idx) = index();
         idx.add(Path::new("/tmp/project")).unwrap();
         idx.add(Path::new("/tmp/project/.worktrees/kanban/card-1"))

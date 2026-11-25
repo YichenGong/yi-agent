@@ -172,11 +172,11 @@ pub fn ensure_lead_meta_with_baseline(
     cwd: &Path,
     sandbox_baseline: Option<crate::session_sandbox::SandboxBaseline>,
 ) -> std::io::Result<(ThreadMeta, bool)> {
-    // 插件 worktree(见 [`crate::plugin_worktree`])不是项目:它没有组长,也绝不能
+    // 插件 worktree(见 [`crate::driver_worktree`])不是项目:它没有组长,也绝不能
     // 有。堵在**落盘侧**是唯一能止住幽灵组长的地方——真机上已经落错的那些
     // (`role:"lead"` 且 `driver_project: None`,只有路径这条线索)由 `is_lead_meta`
     // 在读时过滤。
-    if crate::plugin_worktree::is_plugin_worktree(cwd) {
+    if crate::driver_worktree::is_driver_worktree(cwd) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} is a plugin worktree, not a project", cwd.display()),

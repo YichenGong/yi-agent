@@ -403,7 +403,7 @@ pub(crate) fn build_runtime_tooling(
     let lead_enabled = crate::lead_gate::is_lead_agent_enabled(lead_agent_enabled);
     let state_dir = Path::new(&project_key);
     let session_cwd = state_dir.parent().unwrap_or(state_dir);
-    if lead_enabled && !is_lead && !crate::plugin_worktree::is_plugin_worktree(session_cwd) {
+    if lead_enabled && !is_lead && !crate::driver_worktree::is_driver_worktree(session_cwd) {
         registry.register(Arc::new(
             // `project_key` 克隆而非 move:下面的 `if is_lead` 分支也要用它,而借用
             // 检查器不做「两分支互斥」的路径分析,任何一侧 move 都会让另一侧报
