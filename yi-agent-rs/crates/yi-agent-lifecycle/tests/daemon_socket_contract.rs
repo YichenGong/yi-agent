@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use yi_agent_lifecycle::scope;
 
-const CONTRACT: &str = include_str!("../../../../plugins/contracts/fixtures/daemon-socket.json");
+const CONTRACT: &str = include_str!("../../../contracts/fixtures/daemon-socket.json");
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

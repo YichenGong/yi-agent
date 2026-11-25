@@ -1139,8 +1139,7 @@ mod plugin_protocol_tests {
 
     use super::PROTOCOL_VERSION;
 
-    const IPC_CONTRACT: &str =
-        include_str!("../../../../../plugins/contracts/fixtures/ipc-protocol.json");
+    const IPC_CONTRACT: &str = include_str!("../../../../contracts/fixtures/ipc-protocol.json");
 
     fn declared_protocol_version() -> u32 {
         let contract: serde_json::Value =

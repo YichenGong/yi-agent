@@ -1108,8 +1108,7 @@ mod tests {
     /// `include_str!` 而非运行时读取：编译期依赖能同时钉住「文件还在不在」——契约
     /// 被改名/删除时**编译**就失败，运行时读取会静默跳过而失去意义。它只作用于
     /// `#[cfg(test)]`，`cargo build` 不受影响。
-    const DRIVER_CONTRACT: &str =
-        include_str!("../../../../plugins/contracts/fixtures/driver-protocol.json");
+    const DRIVER_CONTRACT: &str = include_str!("../../../contracts/fixtures/driver-protocol.json");
 
     fn driver_contract() -> Value {
         serde_json::from_str(DRIVER_CONTRACT).expect("契约必须是合法 JSON")
