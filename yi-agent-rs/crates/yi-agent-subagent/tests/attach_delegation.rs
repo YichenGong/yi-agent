@@ -2358,3 +2358,67 @@ fn session_spawn_always_available_lazily_established_turn_is_retired_on_a_failed
          the daemon keeps a live turn for a host that will never touch it again"
     );
 }
+
+/// 失败的停止上报必须被记住：它是"下一次开回合前还能补报"的唯一依据。
+///
+/// 用**真 daemon** 制造失败，不注入假错误：`joined=false` 会被 daemon 按
+/// `may_replace_driver` 拒成 `StopUnproven`（`session_delegation.rs:366-372`），
+/// 这是生产代码自己的判据，不是测试伪造的形状。
+/// 随后用 `joined=true, tools_stopped=true` 成功一次，证明"成功即清空"。
+#[test]
+fn session_spawn_always_available_a_failed_stop_report_is_remembered_until_it_succeeds() {
+    use yi_agent_subagent::delegation::{PreparedTurn, ThreadDelegation};
+
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+    let models = isolated_models_path(repo.path());
+    let attached = Arc::new(
+        yi_agent_subagent::attach::attach_project_runtime(
+            &cfg,
+            runtime.path().to_path_buf(),
+            &models,
+        )
+        .expect("a clean git repo must attach"),
+    );
+    let binding = yi_agent_subagent::binding::RuntimeBinding::managed(
+        &cfg,
+        runtime.path().to_path_buf(),
+        models,
+        Arc::clone(&attached),
+    );
+    let root = ThreadRoot::from_handle(Arc::clone(&binding), attached.attached_root.clone());
+    let mut driver =
+        ThreadDelegation::for_thread(Arc::clone(&root), &repo.path().join(".session-identities"));
+
+    let (turn, execution) = match driver.prepare_turn("turn-1") {
+        PreparedTurn::Ready { turn, execution } => (turn, execution),
+        PreparedTurn::NotReady(failure) => panic!("the turn must prepare: {failure:?}"),
+    };
+    drop(turn);
+    assert!(
+        !driver.has_unrecorded_stop(),
+        "nothing failed yet, so nothing is pending"
+    );
+
+    // 1. 一次必然被 daemon 拒绝的上报：`joined=false` 不是停止证明。
+    let refused = driver.record_stopped(&execution, false, true);
+    assert!(
+        refused.is_err(),
+        "a join that never happened must not be recorded as a stop"
+    );
+    assert!(
+        driver.has_unrecorded_stop(),
+        "the failed report must be kept, or the row stays unsettled forever"
+    );
+
+    // 2. 补一次成功：成功即清空，不能留下"永远重试"的幽灵。
+    driver
+        .record_stopped(&execution, true, true)
+        .expect("a joined turn with its tool groups gone is a stop proof");
+    assert!(
+        !driver.has_unrecorded_stop(),
+        "a successful report must clear the pending retry"
+    );
+}

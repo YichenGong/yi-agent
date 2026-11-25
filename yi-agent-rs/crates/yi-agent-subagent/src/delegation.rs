@@ -215,6 +215,13 @@ pub struct ThreadDelegation {
     /// exactly as it was opened. An id alone would demand a `turn_by_id` lookup
     /// that does not exist.
     unconfirmed_turn: Option<SessionTurn>,
+    /// 本回合要退役、但没能报成功的执行。
+    ///
+    /// 存在即意味着 daemon 那边这一行还是 unsettled：本进程一旦退出，下一任
+    /// driver 就会因为这一行被判 `StopUnproven`，而那时已经没有任何 host 能替
+    /// 它作证（`open_host_control` 要求 live binding）。所以必须在**本代之内**
+    /// 补报成功，补报点见 `confirm_previous_close`。
+    unrecorded_stop: Option<UnrecordedStop>,
     /// Set once a guardian refused this host. Kept so later turns do not keep
     /// asking, and so the refusal is reported instead of silently degrading.
     refused: Option<String>,
@@ -231,6 +238,21 @@ pub struct ThreadDelegation {
     managed_run_id: Option<String>,
 }
 
+/// 一次没能上报成功的停止，连同重发所需的全部事实。
+///
+/// 存的是"当时观测到的事实"，不是"当时的错误"：重发走的是同一条控制流请求，
+/// 要的是 `StopEvidence` 的入参，而不是上一次的失败原因。
+///
+/// `allow(dead_code)`：本 commit 只负责**记账**，读这些字段的重试在紧随其后的
+/// 一次改动里（`confirm_previous_close` 的补报）。留着一行显式的豁免，好过为
+/// 通过 lint 造一个没人调用的访问器。
+#[allow(dead_code)]
+struct UnrecordedStop {
+    execution: ExecutionIdentity,
+    joined: bool,
+    tools_stopped: bool,
+}
+
 impl ThreadDelegation {
     /// Builds the driver for one conversation.
     ///
@@ -244,6 +266,7 @@ impl ThreadDelegation {
             host: None,
             secret: None,
             unconfirmed_turn: None,
+            unrecorded_stop: None,
             refused: None,
             authority: None,
             managed_run_id: None,
@@ -476,6 +499,33 @@ impl ThreadDelegation {
     /// instead of being handed a session whose old turn may still be writing.
     pub fn record_stopped(
         &mut self,
+        execution: &ExecutionIdentity,
+        joined: bool,
+        tools_stopped: bool,
+    ) -> Result<(), SessionClientError> {
+        let result = self.try_record_stopped(execution, joined, tools_stopped);
+        if result.is_ok() {
+            self.unrecorded_stop = None;
+        } else {
+            // 失败即记账，包括"根本没有 host"这一路早退：没有 host 同样意味着
+            // 这一行没有任何进程能替它作证，下一任 driver 会因此被拒。
+            self.unrecorded_stop = Some(UnrecordedStop {
+                execution: execution.clone(),
+                joined,
+                tools_stopped,
+            });
+        }
+        result
+    }
+
+    /// Whether a stop this driver observed never made it to the daemon.
+    pub fn has_unrecorded_stop(&self) -> bool {
+        self.unrecorded_stop.is_some()
+    }
+
+    /// 上报一次停止；不记账，记账由 [`Self::record_stopped`] 负责。
+    fn try_record_stopped(
+        &self,
         execution: &ExecutionIdentity,
         joined: bool,
         tools_stopped: bool,
