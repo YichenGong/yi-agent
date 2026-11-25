@@ -195,10 +195,10 @@ fn parse_env(action: &Value) -> Vec<(String, String)> {
 ///
 /// 它必须与「解析不出动作」分得开：`parse_action` 对两者都返回 `None`，可它们的
 /// 日志价值完全相反——前者是正常空闲（每 3s 都会发生，记下来只会淹没日志），
-/// 后者是真的断链（字段漂移、插件比宿主新、应答不是约定形状）。没有这个判据，
+/// 后者是真的断链（字段漂移、驱动比宿主新、应答不是约定形状）。没有这个判据，
 /// 宿主只能「`None` 就当没事」，那正是静默停摆的现场。
 ///
-/// 只认契约形状（见 `plugins/contracts/fixtures/driver-protocol.json` 的 `answers.nothing`）：
+/// 只认契约形状（见 `yi-agent-rs/contracts/fixtures/driver-protocol.json` 的 `answers.nothing`）：
 /// 裸 `null`、`{}`、或 `action` 存在但非 null 都不是约定形状，一律算「说不清」，
 /// 由调用方记一行。
 pub(crate) fn is_explicit_no_action(value: &Value) -> bool {

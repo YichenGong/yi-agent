@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@yi-agent/plugin-sdk": "file:../../sdk",
+    "@yi-agent/plugin-sdk": "file:../sdk",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

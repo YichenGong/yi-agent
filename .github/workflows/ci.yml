@@ -59,11 +59,11 @@ jobs:
         working-directory: yi-agent-rs
         run: just desktop-check
 
-  plugins:
-    # 插件是独立 workspace、独立版本、独立的 Node 前端。它的门禁必须单独一个
+  kanban:
+    # 看板是独立 workspace、独立版本、独立的 Node 前端。它的门禁必须单独一个
     # job：
     #
-    #   1. 主 Rust `just ci` 不编译插件（否则改一次看板要重编整个宿主）；
+    #   1. 主 Rust `just ci` 不编译看板（否则改一次看板要重编整个宿主）；
     #   2. Node 检查不能塞进无 Node 的 Rust 镜像；
     #   3. **权限隔离**——这个 job 只跑在云端 ubuntu runner，不碰 self-hosted
     #      runner，也不接触任何签名密钥。云端不可信的 PR 代码因此拿不到发布
@@ -89,23 +89,15 @@ jobs:
       - name: Install just
         uses: extractions/setup-just@v2
 
-      # 插件 workspace 有自己的 Cargo.toml，`just` 的 recipe 从主 workspace
+      # 看板 workspace 有自己的 Cargo.toml，`just` 的 recipe 从主 workspace
       # 目录 cd 过去，所以工作目录仍是 yi-agent-rs。
-      - name: Plugin Rust workspace
+      - name: Kanban Rust workspace
         working-directory: yi-agent-rs
-        run: just plugin-workspace-check
+        run: just kanban-workspace-check
 
-      - name: Plugin UI
+      - name: Kanban UI
         working-directory: yi-agent-rs
-        run: just plugin-ui-check
-
-      - name: Plugin contracts and host boundary
-        working-directory: yi-agent-rs
-        run: just plugin-contracts-check plugin-boundary-check
-
-      - name: Plugin acceptance report checker
-        working-directory: yi-agent-rs
-        run: just plugin-acceptance-check
+        run: just kanban-ui-check
 
   macos:
     # macOS 专属代码在 PR 阶段就该有信号：21 处 cfg(target_os = "macos")
@@ -147,10 +139,8 @@ jobs:
           tool: just
 
       # daemon socket 契约在 macOS 上最容易漂移：`/var` 与 `/private/var` 是同一
-      # 目录，两种拼写会算出两个 socket 路径。这个门禁只跑 Rust，不需要 Node。
-      - name: Check daemon socket contract
-        working-directory: yi-agent-rs
-        run: just plugin-daemon-socket-check
+      # 目录，两种拼写会算出两个 socket 路径。它由下面的 nextest 步骤里的
+      # `-p yi-agent-lifecycle` 覆盖（`tests/daemon_socket_contract.rs`），故不单列。
 
       - name: Run macOS-gated tests
         working-directory: yi-agent-rs

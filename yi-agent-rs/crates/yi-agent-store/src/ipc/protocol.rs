@@ -1089,7 +1089,7 @@ mod plugin_protocol_tests {
     //! 1 而宿主已到 2：daemon 严格拒绝版本不匹配，于是"插件建会话"这条路一直是
     //! 断的（卡片永远停在 queued），而且不报错、只静默失败。
     //!
-    //! 对照物是 `plugins/contracts/fixtures/ipc-protocol.json`——**公共夹具**，
+    //! 对照物是 `yi-agent-rs/contracts/fixtures/ipc-protocol.json`——**公共夹具**，
     //! 不是某个插件的源码文件。主程序因此不依赖任何插件源码是否在树里：独立发布
     //! 之后宿主仍能验证自己与协议声明一致。
 
