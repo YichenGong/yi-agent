@@ -184,30 +184,6 @@ pub trait ControlBackend: Send + Sync + 'static {
             "this control backend cannot authorize a root",
         ))
     }
-
-    /// Tells the guardian that somebody does (or no longer does) want `plugin`.
-    ///
-    /// Uses the lease this shell already holds: demand is owner-bound, and a
-    /// "demand" that named its own owner would be a way to keep somebody else's
-    /// service alive. Returns `(wanted_after, changed)`.
-    ///
-    /// Defaulted to `Unsupported`, because a backend with no lease has nobody to
-    /// speak for -- that is the embedded/legacy runtime, where plugins are started
-    /// by the old supervisor rather than by demand.
-    fn note_plugin_demand(
-        &self,
-        scope: &RuntimeScope,
-        plugin: &str,
-        acquire: bool,
-        budget: Duration,
-    ) -> io::Result<(bool, bool)> {
-        let _ = (scope, plugin, acquire, budget);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this control backend cannot carry plugin demand",
-        ))
-    }
-
     /// Release the project and wait for the verified teardown, bounded by
     /// `budget`. A result that did not observe a stop must say `stopped: false`.
     fn release(
@@ -414,24 +390,6 @@ impl ControlBackend for SocketBackend {
         let lease = lock_lease(&lease)?;
         lease.authorize_root(intent, &Deadline::after(budget))
     }
-
-    fn note_plugin_demand(
-        &self,
-        scope: &RuntimeScope,
-        plugin: &str,
-        acquire: bool,
-        budget: Duration,
-    ) -> io::Result<(bool, bool)> {
-        let lease = self.lease_for(scope)?;
-        let lease = lock_lease(&lease)?;
-        let deadline = Deadline::after(budget);
-        if acquire {
-            lease.acquire_plugin_demand(plugin, &deadline)
-        } else {
-            lease.release_plugin_demand(plugin, &deadline)
-        }
-    }
-
     fn lease_for_scope(
         &self,
         scope: &RuntimeScope,
@@ -956,17 +914,6 @@ pub struct DesktopRuntimeManager {
     /// Set from the bootstrap answer, never from an incoming request: a caller
     /// that could name its own epoch could make a stale sidecar look current.
     sidecar_epoch: Mutex<Option<String>>,
-    /// Which consumers currently want a plugin service, per `(scope, plugin)`.
-    ///
-    /// The native side is where demand is aggregated because the guardian's demand
-    /// table stops a service when its *last* holder releases. A WebView that sent a
-    /// release per view would stop a service another view still uses, so the page
-    /// names consumers and the shell decides when "the last one" has left.
-    ///
-    /// Keeping it here also means a WebView reload does not drop demand it never
-    /// released: the consumers die with the page, but the shell still knows which
-    /// ones it was told about.
-    plugin_demand: Mutex<BTreeMap<String, BTreeMap<String, std::collections::BTreeSet<String>>>>,
 }
 
 impl DesktopRuntimeManager {
@@ -993,7 +940,6 @@ impl DesktopRuntimeManager {
             migration: Mutex::new(None),
             migrations: Mutex::new(BTreeMap::new()),
             sidecar_epoch: Mutex::new(None),
-            plugin_demand: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1068,77 +1014,6 @@ impl DesktopRuntimeManager {
     pub fn migration_channel(&self) -> Option<Arc<dyn MigrationChannel>> {
         self.migration.lock().ok().and_then(|guard| guard.clone())
     }
-
-    /// Records that one consumer wants `plugin` for `scope`.
-    ///
-    /// Returns whether the plugin became wanted *at all*, which is the only moment
-    /// the guardian has to be told to acquire: a second consumer is a local fact
-    /// and does not change the service.
-    pub fn note_plugin_demand(&self, scope_key: &str, plugin: &str, consumer: &str) -> bool {
-        let Ok(mut demand) = self.plugin_demand.lock() else {
-            return false;
-        };
-        let consumers = demand
-            .entry(scope_key.to_string())
-            .or_default()
-            .entry(plugin.to_string())
-            .or_default();
-        let was_wanted = !consumers.is_empty();
-        consumers.insert(consumer.to_string());
-        !was_wanted
-    }
-
-    /// Removes one consumer's demand.
-    ///
-    /// Returns whether that was the last consumer of that plugin, i.e. whether the
-    /// guardian must now be told to release. A consumer that never registered is
-    /// "not the last one", so an unbalanced release cannot stop a shared service.
-    pub fn drop_plugin_demand(&self, scope_key: &str, plugin: &str, consumer: &str) -> bool {
-        let Ok(mut demand) = self.plugin_demand.lock() else {
-            return false;
-        };
-        let Some(plugins) = demand.get_mut(scope_key) else {
-            return false;
-        };
-        let Some(consumers) = plugins.get_mut(plugin) else {
-            return false;
-        };
-        if !consumers.remove(consumer) {
-            return false;
-        }
-        if consumers.is_empty() {
-            plugins.remove(plugin);
-            if plugins.is_empty() {
-                demand.remove(scope_key);
-            }
-            return true;
-        }
-        false
-    }
-
-    /// Every plugin this shell believes is wanted for `scope`, for reconciliation.
-    pub fn wanted_plugins(&self, scope_key: &str) -> Vec<String> {
-        self.plugin_demand
-            .lock()
-            .map(|demand| {
-                demand
-                    .get(scope_key)
-                    .map(|plugins| plugins.keys().cloned().collect())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Forgets a whole scope's demand, without telling anyone.
-    ///
-    /// Used by the quit path: the releases it sends already stop the services, and
-    /// re-sending a demand release after the lease is gone would only fail.
-    pub fn forget_plugin_demand(&self, scope_key: &str) {
-        if let Ok(mut demand) = self.plugin_demand.lock() {
-            demand.remove(scope_key);
-        }
-    }
-
     /// The artifact this shell expects, when it could verify one.
     pub fn artifact(&self) -> Option<&ArtifactIdentity> {
         self.artifact.as_ref()
@@ -2143,15 +2018,6 @@ impl DesktopRuntimeManager {
             guard.clear();
             values
         };
-        // The leases are released below, which stops the services they were keeping
-        // alive. The local demand table would otherwise still claim those plugins are
-        // wanted: nothing reads it again after a quit, but a table left naming
-        // consumers that no longer exist is exactly the kind of stale state a later
-        // "why did this start?" investigation cannot explain.
-        for scope in &projects {
-            self.forget_plugin_demand(&scope.key);
-        }
-
         let mut set = tokio::task::JoinSet::new();
         for scope in projects {
             let backend = Arc::clone(&self.backend);
@@ -2799,7 +2665,6 @@ mod tests {
                     pending_clients: 0,
                     running: 1,
                     queued: 0,
-                    plugins: 0,
                     complete: false,
                 },
                 clients: vec![yi_agent_lifecycle::types::ClientSummary {
@@ -2833,7 +2698,6 @@ mod tests {
                     pending_clients: 0,
                     running: 1,
                     queued: 0,
-                    plugins: 0,
                     complete: false,
                 },
                 entries: vec![yi_agent_lifecycle::types::ImpactEntry {
@@ -3113,70 +2977,6 @@ mod tests {
         assert!(error.contains("not open in this app"), "{error}");
         let _ = dir;
     }
-
-    /// Demand is per consumer here because the guardian's rule is "the last holder
-    /// releases". If the shell forwarded every view's acquire, two views would make
-    /// the guardian believe two clients want one service.
-    #[test]
-    fn only_the_first_consumer_acquires_and_only_the_last_one_releases() {
-        let manager = DesktopRuntimeManager::new("app-run");
-        let scope_key = "/p/a/.yi-agent/runtime";
-
-        assert!(
-            manager.note_plugin_demand(scope_key, "board", "view-1"),
-            "the first consumer is the only one that changes the wanted set"
-        );
-        assert!(
-            !manager.note_plugin_demand(scope_key, "board", "view-2"),
-            "a second view joining must not be forwarded as a new acquire"
-        );
-        assert_eq!(manager.wanted_plugins(scope_key), vec!["board".to_string()]);
-
-        // One view closes: the service must stay, because the other still uses it.
-        assert!(
-            !manager.drop_plugin_demand(scope_key, "board", "view-1"),
-            "another consumer still wants it, so there is nothing to release"
-        );
-        assert_eq!(manager.wanted_plugins(scope_key), vec!["board".to_string()]);
-
-        assert!(
-            manager.drop_plugin_demand(scope_key, "board", "view-2"),
-            "the last consumer leaving is what releases the service"
-        );
-        assert!(manager.wanted_plugins(scope_key).is_empty());
-    }
-
-    /// An unbalanced release must not stop a service somebody else is using.
-    #[test]
-    fn a_consumer_that_never_registered_cannot_release() {
-        let manager = DesktopRuntimeManager::new("app-run");
-        let scope_key = "/p/a/.yi-agent/runtime";
-        assert!(manager.note_plugin_demand(scope_key, "board", "view-1"));
-        assert!(
-            !manager.drop_plugin_demand(scope_key, "board", "ghost"),
-            "an unknown consumer is not the last one"
-        );
-        assert_eq!(manager.wanted_plugins(scope_key), vec!["board".to_string()]);
-    }
-
-    /// Two projects with the same plugin name are two services.
-    #[test]
-    fn demand_is_scoped_per_project_not_per_plugin_name() {
-        let manager = DesktopRuntimeManager::new("app-run");
-        assert!(manager.note_plugin_demand("/p/a/.yi-agent/runtime", "board", "a"));
-        assert!(manager.note_plugin_demand("/p/b/.yi-agent/runtime", "board", "b"));
-        assert_eq!(
-            manager.wanted_plugins("/p/a/.yi-agent/runtime"),
-            vec!["board".to_string()]
-        );
-        assert!(manager.drop_plugin_demand("/p/a/.yi-agent/runtime", "board", "a"));
-        assert_eq!(
-            manager.wanted_plugins("/p/b/.yi-agent/runtime"),
-            vec!["board".to_string()],
-            "releasing one project's demand must not touch another's"
-        );
-    }
-
     // -- legacy migration ---------------------------------------------------
 
     /// A migration channel whose answers the test names, and which records calls.
@@ -3938,7 +3738,6 @@ mod tests {
                 pending_clients: 0,
                 running: 0,
                 queued: 0,
-                plugins: 0,
                 complete: false,
             },
             clients: Vec::new(),
@@ -4170,8 +3969,7 @@ mod tests {
     }
 
     /// A compatible build mismatch may hold a lease so the existing preview/confirm
-    /// flow can offer a switch, but it is never ready: no root, no business, no
-    /// plugin demand.
+    /// flow can offer a switch, but it is never ready: no root, no business.
     #[tokio::test]
     async fn a_compatible_version_mismatch_holds_a_lease_without_becoming_ready() {
         let dir = tempfile::tempdir().unwrap();
@@ -5003,38 +4801,6 @@ mod tests {
             "the refusal must name the reason"
         );
     }
-
-    /// A quit forgets the demand it was told about.
-    ///
-    /// The release below stops the services; a local table still naming consumers
-    /// that no longer exist would describe demand nothing can ever withdraw.
-    #[tokio::test]
-    async fn a_quit_forgets_local_plugin_demand() {
-        let dir = short_dir();
-        let project = real_scope(dir.path(), "alpha");
-        let guardian = LeaseGuardian::start(&project);
-        let manager = real_socket_manager(
-            &guardian,
-            PrepareOutcome::Connected(managed_identity(&project.key, "gen-1")),
-        );
-        manager
-            .ensure_project(&project, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert!(
-            manager.note_plugin_demand(&project.key, "board", "view-1"),
-            "the first consumer must be recorded as the first"
-        );
-
-        manager
-            .shutdown(Deadline::after(Duration::from_secs(2)))
-            .await;
-
-        // A new consumer after the quit starts a fresh count: the old one is gone,
-        // so this is again "the first".
-        assert!(manager.note_plugin_demand(&project.key, "board", "view-2"));
-    }
-
     /// A quit releases the lease it really holds, over the real socket.
     #[tokio::test]
     async fn a_quit_releases_a_real_lease() {
@@ -5548,7 +5314,6 @@ pub struct ImpactCountsView {
     pub pending_clients: u64,
     pub running: u64,
     pub queued: u64,
-    pub plugins: u64,
     pub complete: bool,
 }
 
@@ -5651,7 +5416,6 @@ fn counts_view(counts: &yi_agent_lifecycle::types::ImpactCounts) -> ImpactCounts
         pending_clients: counts.pending_clients,
         running: counts.running,
         queued: counts.queued,
-        plugins: counts.plugins,
         complete: counts.complete,
     }
 }
@@ -5737,7 +5501,6 @@ fn runtime_view(
                 pending_clients: 0,
                 running: 0,
                 queued: 0,
-                plugins: 0,
                 complete: false,
             },
             clients: Vec::new(),
@@ -6040,124 +5803,6 @@ pub fn runtime_registered_projects(state: tauri::State<'_, QuitState>) -> Vec<St
         .map(|scope| scope.key)
         .collect()
 }
-
-/// Declares that one UI consumer now wants `plugin`'s service for a project.
-///
-/// The page names a *consumer*, not a lease: demand has no credential and cannot
-/// keep a runtime alive on its own. The shell forwards only when this consumer is
-/// the first for that `(scope, plugin)` -- a second view joining changes nothing
-/// about the service, and a per-view acquire would make the native side's "last
-/// holder releases" rule mean something else.
-#[tauri::command]
-pub async fn runtime_plugin_demand_acquire(
-    state: tauri::State<'_, QuitState>,
-    scope_key: String,
-    plugin: String,
-    consumer: String,
-) -> Result<serde_json::Value, String> {
-    let scope = registered_scope(&state, &scope_key)?;
-    let manager = Arc::clone(&state.manager);
-    if plugin.trim().is_empty() || consumer.trim().is_empty() {
-        return Err("plugin demand needs both a plugin and a consumer".to_string());
-    }
-    let first = manager.note_plugin_demand(&scope.key, &plugin, &consumer);
-    let (wanted, changed) = if first {
-        let backend = Arc::clone(&manager.backend);
-        let scope_for_call = scope.clone();
-        let plugin_for_call = plugin.clone();
-        match tokio::task::spawn_blocking(move || {
-            backend.note_plugin_demand(&scope_for_call, &plugin_for_call, true, ACQUIRE_BUDGET)
-        })
-        .await
-        {
-            Ok(Ok(answer)) => answer,
-            // The local intent is kept even when the guardian cannot be told: the
-            // runtime may be coming up, and a dropped intent would leave the view
-            // waiting for a service nobody asked for.
-            Ok(Err(error)) => {
-                return Ok(serde_json::json!({
-                    "plugin": plugin,
-                    "wanted": true,
-                    "changed": true,
-                    "deferred": error.to_string(),
-                }))
-            }
-            Err(join) => {
-                return Ok(serde_json::json!({
-                    "plugin": plugin,
-                    "wanted": true,
-                    "changed": true,
-                    "deferred": format!("the demand task failed: {join}"),
-                }))
-            }
-        }
-    } else {
-        (true, false)
-    };
-    Ok(serde_json::json!({
-        "plugin": plugin,
-        "wanted": wanted,
-        "changed": changed,
-    }))
-}
-
-/// Withdraws one consumer's demand.
-///
-/// Only the last consumer of a plugin is forwarded as a release. A view closing
-/// while another view still uses the same service must not stop it.
-#[tauri::command]
-pub async fn runtime_plugin_demand_release(
-    state: tauri::State<'_, QuitState>,
-    scope_key: String,
-    plugin: String,
-    consumer: String,
-) -> Result<serde_json::Value, String> {
-    let scope = registered_scope(&state, &scope_key)?;
-    let manager = Arc::clone(&state.manager);
-    let last = manager.drop_plugin_demand(&scope.key, &plugin, &consumer);
-    if !last {
-        // Either another consumer still wants it, or this one never registered.
-        // Both mean "nothing to tell the guardian", and both must NOT be reported
-        // as a stop.
-        return Ok(serde_json::json!({
-            "plugin": plugin,
-            "wanted": true,
-            "changed": false,
-        }));
-    }
-    let backend = Arc::clone(&manager.backend);
-    let scope_for_call = scope.clone();
-    let plugin_for_call = plugin.clone();
-    let (wanted, changed) = match tokio::task::spawn_blocking(move || {
-        backend.note_plugin_demand(&scope_for_call, &plugin_for_call, false, ACQUIRE_BUDGET)
-    })
-    .await
-    {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(error)) => {
-            return Ok(serde_json::json!({
-                "plugin": plugin,
-                "wanted": false,
-                "changed": true,
-                "deferred": error.to_string(),
-            }))
-        }
-        Err(join) => {
-            return Ok(serde_json::json!({
-                "plugin": plugin,
-                "wanted": false,
-                "changed": true,
-                "deferred": format!("the demand task failed: {join}"),
-            }))
-        }
-    };
-    Ok(serde_json::json!({
-        "plugin": plugin,
-        "wanted": wanted,
-        "changed": changed,
-    }))
-}
-
 /// Read-only preview of migrating this project's legacy runtime to the shell's own.
 ///
 /// The target comes from the shell's verified manifest, never from the WebView: a
