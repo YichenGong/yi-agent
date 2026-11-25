@@ -343,10 +343,14 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // （`error` 无归属、由 store 归到当前会话，在此跳过）。其余 `agent/*`、
         // `ui/*` 通知已在上方分支提前返回。
         //
-        // `thread/readStateChanged` 是唯一能走到这里的纯元数据通知（标题/标签
-        // 都在上方提前返回）：它只带两个时间戳，没有会话内容可落。给它排一次
-        // 内容落盘纯属白写一次 IndexedDB。
-        if ("thread_id" in n.params && n.method !== "thread/readStateChanged") {
+        // `thread/readStateChanged` 与 `thread/delegationStatus/updated` 是仅有的
+        // 两条能走到这里的纯元数据通知（标题/标签都在上方提前返回）：两者都不带
+        // 会话内容，给它们排一次内容落盘纯属白写一次 IndexedDB。
+        if (
+          "thread_id" in n.params &&
+          n.method !== "thread/readStateChanged" &&
+          n.method !== "thread/delegationStatus/updated"
+        ) {
           schedulePersist(n.params.thread_id);
         }
         if (n.method === "turn/completed") void sess.refreshThreads();

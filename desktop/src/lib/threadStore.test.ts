@@ -402,4 +402,38 @@ describe("threadStore reasoning effort", () => {
     const s = new ThreadStore();
     expect(s.view("t1").syncError).toBeUndefined();
   });
+
+  it("records a delegation warning per thread and clears it when ready", () => {
+    const s = new ThreadStore();
+    const warn = {
+      method: "thread/delegationStatus/updated",
+      params: {
+        thread_id: "t1",
+        turn_id: "turn-1",
+        ready: false,
+        failure: { code: "stop_unproven", reason: "raw" },
+      },
+    } as const;
+    expect(s.applyNotification(warn as Notification)).toBe(true);
+    expect(s.view("t1").delegationWarning).toContain("重启");
+
+    const ok = { ...warn, params: { ...warn.params, ready: true, failure: null } };
+    expect(s.applyNotification(ok as Notification)).toBe(true);
+    expect(s.view("t1").delegationWarning).toBeNull();
+  });
+
+  it("leaves other threads untouched by a delegation warning", () => {
+    const s = new ThreadStore();
+    s.applyNotification({
+      method: "thread/delegationStatus/updated",
+      params: {
+        thread_id: "t1",
+        turn_id: "turn-1",
+        ready: false,
+        failure: { code: "stop_unrecorded", reason: "x" },
+      },
+    });
+    expect(s.view("t1").delegationWarning).toContain("上一轮");
+    expect(s.view("t2").delegationWarning).toBeNull();
+  });
 });

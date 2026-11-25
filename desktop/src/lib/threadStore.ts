@@ -1,4 +1,5 @@
 import { Session } from "./session";
+import { delegationWarningFor } from "./delegationStatus";
 import type { ApprovalRequest, Notification, ThreadStatus, ThreadSummary } from "./protocol";
 import type { ThreadMode } from "./threadPermissionMode";
 
@@ -68,6 +69,13 @@ export interface ThreadView {
   syncError?: string | null;
   /** Project preparation or runtime activation failed; never invalidates the transcript. */
   activationError?: string | null;
+  /**
+   * 本会话最近一次"委派不可用"的原因（已格式化成可上屏的一句话）。
+   *
+   * 与 `activationError` 分开：那个说的是"运行环境没就绪"，这个说的是
+   * "这个会话不能派活"。混成一个字段，用户就分不清哪种问题该按哪个按钮。
+   */
+  delegationWarning?: string | null;
 }
 
 /**
@@ -101,6 +109,7 @@ export class ThreadStore {
       reasoningEffort: null,
       draft: "",
       syncState: "synced",
+      delegationWarning: null,
     };
   }
 
@@ -240,6 +249,13 @@ export class ThreadStore {
       // 离开 awaiting_approval（决定 / 超时 / 中断）即清掉可能残留的审批框，
       // 否则超时后前端会留下一个点不掉的模态。
       if (n.params.status !== "awaiting_approval") v.approval = null;
+      return true;
+    }
+    if (n.method === "thread/delegationStatus/updated") {
+      const v = this.view(n.params.thread_id);
+      // 每次通知都覆盖，包括 `ready: true` 的清除：粘住旧警告会让用户看着
+      // 一条已经消失的问题。
+      v.delegationWarning = delegationWarningFor(n.params.ready, n.params.failure ?? null);
       return true;
     }
     if (n.method === "thread/modelChanged") {

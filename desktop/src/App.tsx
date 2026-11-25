@@ -136,6 +136,7 @@ import { useRuntimeScopeKey } from "./hooks/useRuntimeLifecycle";
 import { RuntimeVersionBanner } from "./components/RuntimeVersionBanner";
 import { RuntimeStartupNotice } from "./components/RuntimeStartupNotice";
 import { RuntimeActivationNotice } from "./components/RuntimeActivationNotice";
+import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
 import { ACQUIRE_FAILED_REASON, startupIssueReason } from "./lib/runtimeStartupIssue";
 import { wantedProjects } from "./lib/runtimeLease";
 import { subscribeDragDrop } from "./lib/dragDropSubscribe";
@@ -4158,6 +4159,7 @@ export default function App() {
               busy={Boolean(sess.currentId && activationRecoveries.current.has(sess.currentId))}
               onRetry={() => { void retryCurrentActivation(); }}
             />
+            <DelegationWarningNotice warning={current?.delegationWarning ?? null} />
             {/* 运行时版本横幅：与本功能无关，来自 main 的 daemon 生命周期计划。 */}
             {runtimeScopeKey !== null && runtimeControl !== null && (
               <RuntimeVersionBanner
