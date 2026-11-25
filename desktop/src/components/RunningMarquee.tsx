@@ -106,7 +106,12 @@ export function RunningMarquee({
           className="block"
           style={{
             transform: phase === "moving" ? "translateY(-1lh)" : "translateY(0px)",
-            transition: reduced ? "none" : `transform ${PAGE_DURATION_MS}ms ease`,
+            // 只在 moving 阶段开过渡。若 idle 也带过渡，落地时「两行变一行 + 偏移
+            // 从 -1lh 归零」会被浏览器当成一次新的过渡：先只剩一行且仍偏 -1lh
+            // （整行在裁切窗外，实测有整帧全空白），再从上方滑回来。视觉上是
+            // 「上滑 → 空白 → 下滑」，正是要避免的。归零必须瞬时完成，而 moving
+            // 起始那次偏移变化仍会被 after-change style 里的过渡接管，动画正常。
+            transition: reduced || phase !== "moving" ? "none" : `transform ${PAGE_DURATION_MS}ms ease`,
           }}
           onTransitionEnd={phase === "moving" ? advance : undefined}
         >

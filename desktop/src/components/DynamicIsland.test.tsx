@@ -310,6 +310,35 @@ describe("RunningMarquee 翻页", () => {
     }
   });
 
+  it("disables the transition while idle so landing is instant", () => {
+    // 实测过的坑：idle 也带 transition 时，落地瞬间「两行变一行 + 偏移从 -1lh
+    // 归零」会被当成一次新的过渡，先出现整帧全空白，再从上方滑回来（Chrome 逐帧
+    // 采样 min visible ratio 掉到 0）。归零必须瞬时完成。
+    vi.useFakeTimers();
+    try {
+      const { container } = render(<RunningMarquee items={three} onOpen={() => {}} />);
+      const track = () => container.querySelector("[data-marquee-track]") as HTMLElement;
+
+      // 静止时没有过渡。
+      expect(track().style.transition).toBe("none");
+
+      // 翻页中必须有过渡，否则动画根本不会发生。
+      act(() => {
+        vi.advanceTimersByTime(4000);
+      });
+      expect(track().style.transform).toContain("-1lh");
+      expect(track().style.transition).toContain("260ms");
+
+      // 落地后回到「无过渡」，下一次归零才不会补一段反向动画。
+      act(() => {
+        fireEvent.transitionEnd(track());
+      });
+      expect(track().style.transition).toBe("none");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("wraps from the last title back to the first without a gap", () => {
     vi.useFakeTimers();
     try {
