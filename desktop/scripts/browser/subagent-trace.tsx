@@ -322,7 +322,6 @@ function Fixture() {
         railRows={railRows}
         selectedTaskId={selected}
         onOpenTask={(taskId) => mutate({ selected: taskId })}
-        onLeaveTask={() => mutate({ selected: null })}
         traceProps={
           selected === null
             ? null
@@ -627,8 +626,10 @@ Object.assign(window, {
         anchorOffset: anchor.offset,
         messageReachable: messageReachable(),
         documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-        /** Whether the panel is pinned to the newest content (the "回到底部" button is hidden). */
-        following: [...document.querySelectorAll("button")].every((b) => b.textContent?.trim() !== "回到底部"),
+        /** Whether the panel is pinned to the newest content (the "回到最新 ↓" button is hidden). */
+        following: [...document.querySelectorAll("button")].every(
+          (b) => !(b.textContent ?? "").trim().startsWith("回到最新"),
+        ),
         scrollTop: el?.scrollTop ?? 0,
       };
     },

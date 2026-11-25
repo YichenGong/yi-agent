@@ -3973,7 +3973,8 @@ describe("relay handshake recovery wiring", () => {
 // 会话侧栏同级的独立列，取代了此前的「底部详情面板 + 独立子 agent 栏」两处：
 //  - 栏：状态栏图标开，栏页眉的「关闭」关——两条路都作用于同一个 `panelOpen`；
 //  - 子 agent 的卡片列表与轨迹详情都收在该栏的「子 agent」Tab 内（点卡片下钻、
-//    「返回子 agent 列表」退回），不再有单独的「收起子 agent」按钮。
+//    轨迹面包屑的「‹ 全部」退回），不再有单独的「收起子 agent」按钮，也不再有
+//    详情态外层那个重复的「← 返回子 agent 列表」。
 describe("App 会话详情栏的开合", () => {
   it("keeps the detail panel open when the same thread is selected again", async () => {
     // 重连与「点已选中的那一行」都会走 selectThread；会话没变就不该把右侧
@@ -4011,6 +4012,24 @@ describe("App 会话详情栏的开合", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "关闭详情" }));
     expect(screen.queryByLabelText("会话详情")).toBeNull();
+  });
+
+  it("状态栏入口在收起时也能看到有子 agent 在跑", async () => {
+    state.dataSources["agent/children/list"] = () => ({
+      children: [
+        { taskId: "task-1", objective: "整理日志", state: "running", lastStep: null },
+        { taskId: "task-2", objective: "写报告", state: "waiting_for_permission", lastStep: null },
+        { taskId: "task-3", objective: "已完成", state: "completed", lastStep: null },
+      ],
+    });
+    render(<App />);
+    const entry = await screen.findByLabelText("会话详情面板");
+
+    // 面板还收着：入口按钮本身就带着旋转环与活跃/总数。
+    await waitFor(() => expect(entry.textContent).toContain("2/3"));
+    const icon = entry.querySelector("[data-subagent-status-icon]");
+    expect(icon).not.toBeNull();
+    expect(icon!.getAttribute("data-variant")).toBe("ring");
   });
 
   it("栏宽度可拖拽调整", async () => {
@@ -4219,8 +4238,9 @@ describe("App 会话详情栏的开合", () => {
       params: { threadId: "t1", taskId: "task-1" },
     });
 
-    // 返回列表：卡片重新出现，且该任务的流已停。
-    fireEvent.click(screen.getByRole("button", { name: /返回任务列表/ }));
+    // 返回列表：退出的路只有轨迹自己的面包屑；卡片重新出现，且该任务的流已停。
+    expect(screen.queryByRole("button", { name: /返回子 agent 列表/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /全部/ }));
     expect(await screen.findByRole("button", { name: /查看子 agent task-1/ })).toBeTruthy();
     expect(screen.queryByText("开始工作")).toBeNull();
     await waitFor(() =>
@@ -4402,8 +4422,8 @@ describe("App 会话详情栏的开合", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Git Diff" }));
     expect(screen.queryByRole("button", { name: "确认停止" })).toBeNull();
 
-    // 回到子 agent Tab：不残留旧令牌，需要重新预览。
-    fireEvent.click(screen.getByRole("tab", { name: "子 agent" }));
+    // 回到子 agent Tab：不残留旧令牌，需要重新预览。Tab 名带活跃计数，故用匹配式。
+    fireEvent.click(screen.getByRole("tab", { name: /子 agent/ }));
     expect(await screen.findByRole("button", { name: "停止任务" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "确认停止" })).toBeNull();
   });

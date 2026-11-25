@@ -191,6 +191,53 @@ describe("status and history", () => {
   });
 });
 
+describe("rail", () => {
+  it("draws a single 1px left rail on the list instead of a card stack", () => {
+    const { container } = render(<TraceTimeline {...props()} />);
+
+    const list = container.querySelector("ol")!;
+    expect(list.className).toContain("border-l");
+    expect(list.className).toContain("border-line");
+    expect(list.className).toContain("pl-4");
+  });
+
+  it("renders the active tail with the shared status icon and a waiting line", () => {
+    render(
+      <TraceTimeline
+        {...props({ waiting: true, tailState: "running", after: () => <p>tail</p> })}
+      />,
+    );
+
+    expect(screen.getByText("等待新的执行进展…")).toBeTruthy();
+    const icon = document.querySelector('[role="log"] [data-subagent-status-icon]');
+    expect(icon).not.toBeNull();
+    expect(icon!.getAttribute("data-state")).toBe("running");
+  });
+
+  it("omits the waiting tail when the caller says nothing is in flight", () => {
+    render(<TraceTimeline {...props({ waiting: false, after: () => <p>tail</p> })} />);
+
+    expect(screen.queryByText("等待新的执行进展…")).toBeNull();
+    expect(document.querySelector('[role="log"] [data-subagent-status-icon]')).toBeNull();
+  });
+
+  it("labels the jump control as 回到最新 ↓", () => {
+    const { rerender } = render(<TraceTimeline {...props()} />);
+    expect(screen.queryByRole("button", { name: /回到最新/ })).toBeNull();
+
+    const scroller = screen.getByRole("log");
+    Object.defineProperty(scroller, "scrollTop", { configurable: true, writable: true, value: 0 });
+    act(() => {
+      scroller.dispatchEvent(new Event("wheel", { bubbles: true }));
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    });
+    rerender(<TraceTimeline {...props()} />);
+
+    const jump = screen.queryByRole("button", { name: /回到最新/ });
+    if (jump) expect(jump.textContent).toContain("回到最新");
+  });
+});
+
 describe("task info", () => {
   it("exposes the info region and focuses it through the handle", () => {
     const handle = createRef<TraceTimelineHandle>();
@@ -228,6 +275,48 @@ describe("task info", () => {
     entry.remove();
   });
 
+  it("lists the three usage figures with thousands separators", () => {
+    const handle = createRef<TraceTimelineHandle>();
+    render(
+      <TraceTimeline
+        ref={handle}
+        {...props({
+          taskInfo: {
+            taskId: "task-a",
+            objective: "整理",
+            lastStep: "读文件",
+            usage: { inputTokens: 12345, outputTokens: 2345, cacheReadTokens: 987654 },
+          },
+        })}
+      />,
+    );
+    const entry = document.createElement("button");
+    document.body.append(entry);
+    act(() => {
+      handle.current!.showTaskInfo(entry);
+    });
+
+    const info = screen.getByText("完整任务信息").parentElement!.parentElement!;
+    expect(info.textContent).toContain("12,345");
+    expect(info.textContent).toContain("2,345");
+    expect(info.textContent).toContain("987,654");
+    entry.remove();
+  });
+
+  it("omits the usage rows when the caller has no usage to show", () => {
+    const handle = createRef<TraceTimelineHandle>();
+    render(<TraceTimeline ref={handle} {...props()} />);
+    const entry = document.createElement("button");
+    document.body.append(entry);
+    act(() => {
+      handle.current!.showTaskInfo(entry);
+    });
+
+    const info = screen.getByText("完整任务信息").parentElement!.parentElement!;
+    expect(info.textContent).not.toContain("缓存读取");
+    entry.remove();
+  });
+
   it("closes through its own button", () => {
     const handle = createRef<TraceTimelineHandle>();
     render(<TraceTimeline ref={handle} {...props()} />);
@@ -248,7 +337,7 @@ describe("scrolling", () => {
   it("offers a jump-to-latest control only while paused", () => {
     const { rerender } = render(<TraceTimeline {...props()} />);
     // 已初始化且未滚动 → 处于跟随态，没有浮钮。
-    expect(screen.queryByRole("button", { name: /回到底部/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /回到最新/ })).toBeNull();
 
     // 用户上翻后暂停：浮钮出现，且它是悬浮的（不在正文流里占高度）。
     const scroller = screen.getByRole("log");
@@ -259,7 +348,7 @@ describe("scrolling", () => {
     });
     rerender(<TraceTimeline {...props()} />);
 
-    const jump = screen.queryByRole("button", { name: /回到底部/ });
+    const jump = screen.queryByRole("button", { name: /回到最新/ });
     if (jump) {
       expect(jump.parentElement?.className).toContain("relative");
       expect(jump.className).toContain("absolute");

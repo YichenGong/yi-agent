@@ -16,7 +16,8 @@ import { GitDiffView } from "./GitDiffView";
 import { SubagentRail } from "./SubagentRail";
 import { ProcessRail } from "./ProcessRail";
 import { ProcessDetail } from "./ProcessDetail";
-import type { SubagentRow } from "../lib/subagents";
+import { SubagentStatusIcon } from "./SubagentStatusIcon";
+import { subagentState, type SubagentRow } from "../lib/subagents";
 import type { ProcessInfo } from "../lib/protocol";
 import {
   clampPanelWidth,
@@ -34,7 +35,6 @@ export function ThreadDetailPanel({
   railRows,
   selectedTaskId,
   onOpenTask,
-  onLeaveTask,
   traceProps,
   diffProps,
   processProps,
@@ -48,8 +48,6 @@ export function ThreadDetailPanel({
   /** 正在下钻的任务；为 null 时「子 agent」Tab 显示卡片列表。 */
   selectedTaskId: string | null;
   onOpenTask: (taskId: string) => void;
-  /** 从某个任务的轨迹退回卡片列表。 */
-  onLeaveTask: () => void;
   /** 选中任务时的轨迹详情 props；`selectedTaskId` 为 null 时该位为 null。 */
   traceProps: ComponentProps<typeof SubagentTrace> | null;
   diffProps: ComponentProps<typeof GitDiffView>;
@@ -119,6 +117,10 @@ export function ThreadDetailPanel({
       tab === t ? "bg-panel text-fg" : "text-fg-muted hover:text-fg"
     }`;
 
+  // 有活跃子 agent 时 Tab 栏也要能看出来：栏收起时那是状态栏入口的事，
+  // 栏展开时用户眼睛在 Tab 栏上（spec §4.1）。
+  const activeCount = railRows.filter((r) => subagentState(r.state).active).length;
+
   return (
     <aside
       aria-label="会话详情"
@@ -141,10 +143,20 @@ export function ThreadDetailPanel({
             type="button"
             role="tab"
             aria-selected={tab === "subagents"}
-            className={tabClass("subagents")}
+            className={`flex items-center gap-1 ${tabClass("subagents")}`}
             onClick={() => onTabChange("subagents")}
           >
-            子 agent
+            <span>子 agent</span>
+            {activeCount > 0 ? (
+              <>
+                <SubagentStatusIcon state="running" size="sm" />
+                <span className="tabular-nums">
+                  {activeCount}/{railRows.length}
+                </span>
+              </>
+            ) : railRows.length > 0 ? (
+              <span className="tabular-nums"> {railRows.length}</span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -178,17 +190,12 @@ export function ThreadDetailPanel({
       <div className="flex min-h-0 flex-1 flex-col">
         {tab === "subagents" ? (
           selectedTaskId && traceProps ? (
-            <div className="flex min-h-0 flex-1 flex-col">
-              {/* 退回列表：卡片列表与轨迹详情同处一个 Tab，需要一条回去的路。 */}
-              <button
-                type="button"
-                className="self-start px-3 py-1 text-xs text-sky-300 hover:text-sky-200"
-                onClick={onLeaveTask}
-              >
-                ← 返回子 agent 列表
-              </button>
-              <SubagentTrace {...traceProps} />
-            </div>
+            /*
+              退回列表的路只有 `SubagentTrace` 的面包屑（`‹ 全部` → `onBack`，在
+              `App` 里本就绑到 `leaveSubagentTask`）。这里再画一个「← 返回子 agent
+              列表」就是同一个动作的第二个入口，只会让人犹豫点哪个。
+            */
+            <SubagentTrace {...traceProps} />
           ) : (
             <SubagentRail
               rows={railRows}

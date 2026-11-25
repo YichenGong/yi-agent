@@ -71,7 +71,7 @@ import {
   wireTotalsToTotals,
   wireUsageToUsage,
 } from "./lib/protocol";
-import { childrenOf, parentOf, SubagentRailStore } from "./lib/subagents";
+import { childrenOf, parentOf, subagentState, SubagentRailStore } from "./lib/subagents";
 import { traceTargetKey } from "./lib/subagentTraceSubscription";
 import {
   DEFAULT_TAG_NAMES,
@@ -138,6 +138,7 @@ import { RuntimeVersionBanner } from "./components/RuntimeVersionBanner";
 import { RuntimeStartupNotice } from "./components/RuntimeStartupNotice";
 import { RuntimeActivationNotice } from "./components/RuntimeActivationNotice";
 import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
+import { SubagentStatusIcon } from "./components/SubagentStatusIcon";
 import { ACQUIRE_FAILED_REASON, startupIssueReason } from "./lib/runtimeStartupIssue";
 import { wantedProjects } from "./lib/runtimeLease";
 import { subscribeDragDrop } from "./lib/dragDropSubscribe";
@@ -3540,6 +3541,17 @@ export default function App() {
     })();
 
   /**
+   * 状态栏入口上要显示的活跃子 agent 数量。
+   *
+   * 与 Tab 栏同一判据（`subagentState(...).active`）：栏收起时那颗入口图标是用户
+   * 唯一能感知「后台还在跑」的地方，判据若与栏内不一致，两处会给出不同答案。
+   */
+  const panelActiveChildren =
+    activeSide !== null
+      ? 0
+      : sess.railRows.filter((r) => subagentState(r.state).active).length;
+
+  /**
    * 状态栏里的会话标识（spec §4.1：只借**已有**文本位）。
    *
    * 只标三件事：我在旁支、它只读、怎么回去。父的审批状态也在这里简述一句——
@@ -4270,9 +4282,20 @@ export default function App() {
                       <path d="M9.1 5.8 11.3 8 9.1 10.2V5.8Z" />
                       <path d="M12.2 5.8 14.4 8l-2.2 2.2V5.8Z" />
                     </svg>
-                    {sess.railRows.length > 0 && (
-                      <span className="text-xs">{sess.railRows.length}</span>
-                    )}
+                    {/*
+                      收起时也要能看出后台有子 agent 在跑：有活跃的就在图标旁放一个
+                      迷你旋转环 + `活跃/总数`，全部结束只剩总数（spec §4.1）。
+                    */}
+                    {panelActiveChildren > 0 ? (
+                      <>
+                        <SubagentStatusIcon state="running" size="sm" />
+                        <span className="text-xs tabular-nums">
+                          {panelActiveChildren}/{sess.railRows.length}
+                        </span>
+                      </>
+                    ) : sess.railRows.length > 0 ? (
+                      <span className="text-xs tabular-nums">{sess.railRows.length}</span>
+                    ) : null}
                   </button>
                 ) : null
               }
@@ -4293,7 +4316,6 @@ export default function App() {
               railRows={railStore.get(sess.currentId)}
               selectedTaskId={trace.view.selected?.taskId ?? null}
               onOpenTask={(taskId) => openSubagentTask(sess.currentId!, taskId)}
-              onLeaveTask={leaveSubagentTask}
               traceProps={
                 trace.view.selected !== null && trace.view.actions !== null
                   ? {

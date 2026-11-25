@@ -88,7 +88,6 @@ const baseProps = {
   railRows: [],
   selectedTaskId: null,
   onOpenTask: () => {},
-  onLeaveTask: () => {},
   traceProps: null,
   diffProps,
   processProps,
@@ -122,22 +121,68 @@ describe("ThreadDetailPanel", () => {
     expect(onOpenTask).toHaveBeenCalledWith("task-7");
   });
 
-  it("shows the trace with a way back to the list when a task is selected", () => {
-    const onLeaveTask = vi.fn();
+  it("shows the trace without a second back button of its own", () => {
+    const onBack = vi.fn();
     render(
       <ThreadDetailPanel
         {...baseProps}
         tab="subagents"
         selectedTaskId="t1"
-        traceProps={traceProps}
-        onLeaveTask={onLeaveTask}
+        traceProps={{ ...traceProps, onBack }}
       />,
     );
     // 轨迹正文直接可见（不再有整条轨迹的展开门），且不显示卡片列表。
     expect(screen.getByText("first line")).toBeTruthy();
     expect(screen.queryByText("暂无子 agent")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /返回子 agent 列表/ }));
-    expect(onLeaveTask).toHaveBeenCalled();
+
+    // 外层重复的「← 返回子 agent 列表」已删除：退出的路只有轨迹自己的面包屑。
+    expect(screen.queryByRole("button", { name: /返回子 agent 列表/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /全部/ }));
+    // 面包屑的「‹ 全部」就是退回列表；App 把 `onBack` 绑到 `leaveSubagentTask`。
+    expect(onBack).toHaveBeenCalled();
+  });
+
+  describe("子 agent Tab 的计数", () => {
+    const railRow = (taskId: string, state: string) => ({
+      taskId,
+      objective: `任务 ${taskId}`,
+      state,
+      lastStep: null,
+      finished: state === "completed",
+      parentTaskId: null,
+      usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+    });
+
+    it("names the tab plainly when there are no children", () => {
+      render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={[]} />);
+      const tab = screen.getByRole("tab", { name: "子 agent" });
+      expect(tab.textContent).toBe("子 agent");
+    });
+
+    it("shows active over total with a spinning ring while any child is running", () => {
+      const rows = [
+        railRow("a", "running"),
+        railRow("b", "waiting_for_permission"),
+        railRow("c", "completed"),
+      ];
+      render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} />);
+
+      const tab = screen.getByRole("tab", { name: /子 agent/ });
+      expect(tab.textContent).toContain("2/3");
+      // 旋转环是共享状态图标，不是 Tab 自己画的一个点。
+      const icon = tab.querySelector("[data-subagent-status-icon]");
+      expect(icon).not.toBeNull();
+      expect(icon!.getAttribute("data-variant")).toBe("ring");
+    });
+
+    it("shows just the total once every child has settled", () => {
+      const rows = [railRow("a", "completed"), railRow("b", "failed")];
+      render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} />);
+
+      const tab = screen.getByRole("tab", { name: /子 agent/ });
+      expect(tab.textContent).toContain("子 agent 2");
+      expect(tab.querySelector("[data-subagent-status-icon]")).toBeNull();
+    });
   });
 
   it("shows the diff body on the diff tab", () => {
