@@ -107,11 +107,11 @@ fn resolve(
 mod tests {
     use super::*;
 
-    /// 宿主与插件共用的 socket 契约（同一份文件，位于
-    /// `plugins/contracts/fixtures/`，两端各自读它）。
+    /// 宿主与看板共用的 socket 契约（同一份文件，位于
+    /// `plugins/superpowers-kanban/contract/`，两端各自读它）。
     ///
     /// 这是"两侧规则不得漂移"的唯一权威：谁改了规则却没同步这里，测试就红。
-    const CONTRACT: &str = include_str!("../../../../contracts/fixtures/plugin-socket.json");
+    const CONTRACT: &str = include_str!("../../../contract/plugin-socket.json");
 
     fn contract_str(key: &str) -> String {
         let needle = format!("\"{key}\": \"");

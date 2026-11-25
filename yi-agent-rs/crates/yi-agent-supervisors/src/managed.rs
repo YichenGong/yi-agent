@@ -39,7 +39,7 @@ use yi_agent_plugins::{
 
 /// 宿主拥有的环境变量名。
 ///
-/// 与 `plugins/contracts/fixtures/host-v1.json` 的 `reservedEnv` 逐字一致。
+/// 与 `plugins/superpowers-kanban/contract/host-v1.json` 的 `reservedEnv` 逐字一致。
 /// 两者由 `reserved_env_matches_the_published_contract` 钉住：契约改了而这里
 /// 没改，宿主就会允许插件覆盖一个本该保留的变量。
 pub const RESERVED_ENV: [&str; 3] = [
@@ -914,7 +914,7 @@ mod tests {
         // crate 在 `yi-agent-rs/crates/<name>`，仓库根要再上溯一级。
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
-            .join("plugins/contracts/fixtures/host-v1.json");
+            .join("plugins/superpowers-kanban/contract/host-v1.json");
         let bytes = std::fs::read(&root).expect("the published host contract must be readable");
         let value: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
         let declared: Vec<String> = value["reservedEnv"]

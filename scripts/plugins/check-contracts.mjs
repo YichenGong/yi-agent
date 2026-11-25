@@ -23,6 +23,8 @@ const CONTRACTS_DIR = path.join(REPO_ROOT, "plugins", "contracts");
 // 已迁移到独立工程的插件：它们的发布清单不是 fixture，而是真会被安装的那份。
 const KANBAN_DIR = path.join(REPO_ROOT, "plugins", "superpowers-kanban");
 const KANBAN_MANIFEST = path.join(KANBAN_DIR, "plugin.json");
+// host-v1 契约随看板内建迁进它自有目录（宿主与看板两侧读同一份）。
+const HOST_CONTRACT = path.join(KANBAN_DIR, "contract", "host-v1.json");
 
 // ajv 只从 plugins/contracts 解析，且必须用它自己的 package.json 作为锚点。
 const contractsRequire = createRequire(path.join(CONTRACTS_DIR, "package.json"));
@@ -889,7 +891,7 @@ async function main() {
   const contracts = loadContracts();
   const fixtures = {
     manifest: readJSON(path.join(CONTRACTS_DIR, "fixtures", "manifest-v1.json")),
-    host: readJSON(path.join(CONTRACTS_DIR, "fixtures", "host-v1.json")),
+    host: readJSON(HOST_CONTRACT),
     bridge: readJSON(path.join(CONTRACTS_DIR, "fixtures", "bridge-v1.json")),
     lifecycle: readJSON(path.join(CONTRACTS_DIR, "fixtures", "lifecycle-v1.json")),
     root: readJSON(path.join(CONTRACTS_DIR, "fixtures", "root-v1.json")),

@@ -33,9 +33,13 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..", "..");
 const FIXTURES = path.join(REPO_ROOT, "plugins", "contracts", "fixtures");
+// host-v1 契约随看板内建迁进它自有目录，其余 fixture 仍在 contracts 下。
+const MOVED_FIXTURES = {
+  "host-v1.json": path.join(REPO_ROOT, "plugins", "superpowers-kanban", "contract", "host-v1.json"),
+};
 
 function fixture(name) {
-  return JSON.parse(readFileSync(path.join(FIXTURES, name), "utf8"));
+  return JSON.parse(readFileSync(MOVED_FIXTURES[name] ?? path.join(FIXTURES, name), "utf8"));
 }
 
 const contracts = loadContracts();
