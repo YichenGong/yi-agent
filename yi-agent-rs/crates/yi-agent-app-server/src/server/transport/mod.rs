@@ -941,6 +941,7 @@ where
                     crate::rpc::Domain::Flags => dispatch_domain!(crate::rpc::flags::handle),
                     crate::rpc::Domain::Remote => dispatch_domain!(crate::rpc::remote::handle),
                     crate::rpc::Domain::Mcp => dispatch_domain!(crate::rpc::mcp::handle),
+                    crate::rpc::Domain::Kanban => dispatch_domain!(crate::rpc::kanban::handle),
                     crate::rpc::Domain::WebSearch => dispatch_domain!(crate::rpc::websearch::handle),
                     crate::rpc::Domain::Thread => dispatch_domain!(crate::rpc::thread::handle),
                     crate::rpc::Domain::Side => dispatch_domain!(crate::rpc::side::handle),

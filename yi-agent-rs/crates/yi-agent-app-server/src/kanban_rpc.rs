@@ -6,8 +6,8 @@
 //! 这里**不认识**看板的数据形状：`board/list` 的应答原样转交给桌面。宿主一旦
 //! 解析卡片字段，就等于把看板业务复制一份进宿主，下次看板改字段宿主得跟着改。
 
-// Task 3/4 才会把这两个入口接到 RPC / 开关上；在此之前它们是活代码但没有调用方。
-// 接线完成后删掉这一行（连同 `mod kanban_rpc;` 上的 `mod` 可见性调整一起收尾）。
+// 清单部署这一组入口要到 Task 4（开关打开时确保清单已部署）才有调用方。
+// 在 Task 4 接线后删掉下面这个 allow。
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -24,6 +24,45 @@ const SWITCH_KEY: &str = "superpowers_kanban";
 pub(crate) enum ManifestOutcome {
     Deployed { path: PathBuf },
     AlreadyCurrent { path: PathBuf },
+}
+
+/// 读一次看板，把结果包成线格式。
+///
+/// 三态只有两种：`ok` 与 `unavailable`。后者**不是错误**——看板没注册、进程
+/// 没起来、socket 连不上，都是「现在没有板可看」，桌面隐藏面板即可。把它当错
+/// 误会让会话页在正常的启停过程中闪红。
+pub(crate) fn board_payload(workdir: &Path, timeout: std::time::Duration) -> Value {
+    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir);
+    let manifests = yi_agent_supervisors::manifest::load_manifests(&layout.manifests_dir());
+    let Some(manifest) = manifests.into_iter().find(|m| m.name == MANIFEST_NAME) else {
+        return json!({
+            "state": "unavailable",
+            "detail": format!(
+                "no `{MANIFEST_NAME}` manifest under {}",
+                layout.manifests_dir().display()
+            ),
+        });
+    };
+
+    let state_dir = layout.state_dir(&manifest.name);
+    let socket = match manifest.query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+    {
+        Some(Ok(path)) => path,
+        Some(Err(error)) => {
+            return json!({ "state": "unavailable", "detail": format!("unusable socket path: {error}") });
+        }
+        None => {
+            return json!({ "state": "unavailable", "detail": "the manifest declares no query_socket" });
+        }
+    };
+
+    match yi_agent_supervisors::query_client::query(&socket, "list", &json!({}), timeout) {
+        Ok(board) => json!({ "state": "ok", "board": board }),
+        Err(error) => json!({
+            "state": "unavailable",
+            "detail": format!("{}: {error}", socket.display()),
+        }),
+    }
 }
 
 /// 在 `PATH` 上找一个可执行文件，返回绝对路径。
@@ -110,6 +149,14 @@ pub(crate) fn ensure_supervisor_manifest(
 mod tests {
     use super::*;
 
+    /// 从已部署的清单文件读回它，避免测试重复写死占位替换逻辑。
+    fn supervisor_manifest(path: &Path) -> yi_agent_supervisors::manifest::SupervisorManifest {
+        yi_agent_supervisors::manifest::load_manifests(path.parent().unwrap())
+            .into_iter()
+            .find(|m| m.name == MANIFEST_NAME)
+            .expect("the deployed manifest must be loadable")
+    }
+
     /// 清单缺席时必须写出来，且能被既有加载器读回。
     #[test]
     fn a_missing_manifest_is_deployed_and_loadable() {
@@ -153,6 +200,94 @@ mod tests {
             "an unchanged manifest must not be rewritten, got {second:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    /// 清单缺失 → unavailable，且不是错误。桌面据此隐藏面板。
+    #[test]
+    fn a_missing_manifest_reports_unavailable() {
+        let workdir = tempfile::tempdir().unwrap();
+        let payload = board_payload(workdir.path(), std::time::Duration::from_millis(200));
+        assert_eq!(payload["state"], "unavailable");
+        assert!(
+            payload["detail"].as_str().unwrap().contains("manifest"),
+            "the detail must name the missing manifest: {payload}"
+        );
+    }
+
+    /// 清单在但 socket 不在（进程没跑）→ unavailable，detail 指出 socket。
+    ///
+    /// socket 路径要经 `query_socket_path` 算，不能假设它就是
+    /// `<state_dir>/superpowers-kanban.sock`：macOS 的 TMPDIR 本身就长，算上
+    /// 项目路径必然超过 `sun_path` 的 103 字节上限，解析器会把它重写成
+    /// `<tmp>/plugin-<hash>.sock`（看板侧用同一套规则 bind）。
+    #[test]
+    fn an_absent_socket_reports_unavailable_with_the_path() {
+        let workdir = tempfile::tempdir().unwrap();
+        let manifest = ensure_supervisor_manifest(workdir.path(), Path::new("/bin/true")).unwrap();
+        let ManifestOutcome::Deployed { path } = manifest else {
+            panic!("first call must deploy");
+        };
+        let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path());
+        let state_dir = layout.state_dir(MANIFEST_NAME);
+        let expected = supervisor_manifest(&path)
+            .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+            .expect("the deployed manifest declares a socket")
+            .expect("the socket path resolves");
+
+        let payload = board_payload(workdir.path(), std::time::Duration::from_millis(200));
+
+        assert_eq!(payload["state"], "unavailable");
+        let detail = payload["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&expected.display().to_string()),
+            "detail must name {expected:?}, got: {detail}"
+        );
+    }
+
+    /// 看板应答什么，宿主就转交什么——不解释、不改写。
+    #[test]
+    fn the_board_answer_is_relayed_verbatim() {
+        let workdir = tempfile::tempdir().unwrap();
+        let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path());
+        let deployed = ensure_supervisor_manifest(workdir.path(), Path::new("/bin/true")).unwrap();
+        let ManifestOutcome::Deployed { path } = deployed else {
+            panic!("first call must deploy");
+        };
+        let state_dir = layout.state_dir(MANIFEST_NAME);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        // 与看板侧 `plugin_socket_for` 同一套规则：短路径直通，长路径回退到
+        // `<tmp>/plugin-<hash>.sock`。照抄 `<state_dir>/*.sock` 会在 macOS 上谈崩。
+        let sock = supervisor_manifest(&path)
+            .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+            .expect("the deployed manifest declares a socket")
+            .expect("the socket path resolves");
+        if let Some(parent) = sock.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert!(
+                line.contains("\"plugin.query\""),
+                "unexpected request: {line}"
+            );
+            stream
+                .write_all(br#"{"type":"plugin.result","value":{"cards":[{"id":"c1"}]}}"#.as_ref())
+                .unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+
+        let payload = board_payload(workdir.path(), std::time::Duration::from_secs(2));
+        server.join().unwrap();
+
+        assert_eq!(payload["state"], "ok", "payload: {payload}");
+        assert_eq!(payload["board"]["cards"][0]["id"], "c1");
     }
 
     /// 二进制找不到时必须返回 None，而不是编一个路径让 supervisor 反复重启失败。
