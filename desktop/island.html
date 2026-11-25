@@ -27,8 +27,15 @@
         margin: 0;
         overflow: hidden;
       }
+      /*
+       * 固定宽度（见 ISLAND_WIDTH_PX）：宽度跟内容走时，走马灯换一条标题就
+       * 真的 resize 一次窗口，观感是「闪」。只固宽不固高 —— 高度必须继续贴
+       * 内容，否则单行形态下多出来的透明高度会吃掉下面窗口的点击（spec §3.2）。
+       * 不加 min-height：空态时 #root 必须量出 0 高，才能让窗口隐藏。
+       */
       #root {
-        display: inline-block;
+        display: block;
+        width: 472px;
       }
     </style>
   </head>

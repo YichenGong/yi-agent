@@ -106,3 +106,13 @@ describe("buildIslandModel", () => {
     expect(input.map((i) => i.threadId)).toEqual(["a", "b"]);
   });
 });
+
+import { ISLAND_WIDTH_PX } from "./model";
+
+describe("ISLAND_WIDTH_PX", () => {
+  it("is the fixed island width agreed in the spec", () => {
+    // 472 是实测的「混合形态 + 长标题」最大宽度。改这个数字必须同时改
+    // island.html 的 #root 与 island.rs 的 INITIAL_WIDTH（见 spec §3.1/§3.3）。
+    expect(ISLAND_WIDTH_PX).toBe(472);
+  });
+});

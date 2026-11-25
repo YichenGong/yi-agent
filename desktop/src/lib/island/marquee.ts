@@ -31,3 +31,30 @@ export function nextMarqueeIndex(current: number, length: number): number {
 export function safeMarqueeIndex(current: number, length: number): number {
   return indexIsUsable(current, length) ? current : 0;
 }
+
+/**
+ * 翻页的两个阶段。
+ *
+ * - `idle`：静止在 `index` 那一行，偏移为 0。
+ * - `moving`：正在向上平移一行。**`index` 在此期间不变**，所以第 `index` 行
+ *   始终在顶部、第 `index + 1` 行始终在它下面一格，平移目标恒定。
+ */
+export type MarqueePhase = "idle" | "moving";
+
+/**
+ * 翻页窗口里要渲染的行。
+ *
+ * **静止时只有当前行**（`moving === false`）：DOM 里永远只有一个标题，辅助技术
+ * 不会读到重复内容，点击也只会落到看得见的那一行。
+ *
+ * **翻页中才追加下一行**（`moving === true`）：此时才需要一行垫在下面。到末尾
+ * 时下一行取模回到第一条，所以任何 `index` 都有行可垫，不会露出空白。
+ */
+export function marqueeRows<T>(items: T[], index: number, moving: boolean): T[] {
+  if (items.length === 0) return [];
+  const current = items[index];
+  if (current === undefined) return [];
+  if (!moving || items.length === 1) return [current];
+  const next = items[(index + 1) % items.length] as T;
+  return [current, next];
+}
