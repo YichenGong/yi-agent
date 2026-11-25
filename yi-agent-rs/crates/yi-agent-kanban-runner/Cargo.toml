@@ -1,0 +1,23 @@
+[package]
+name = "yi-agent-kanban-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
+yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
+chrono = { workspace = true, features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+toml = "0.8"
+libc = "0.2"
+sha2 = "0.10"
+
+[[bin]]
+name = "superpowers-kanban"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile = "3"

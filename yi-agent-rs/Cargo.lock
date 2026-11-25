@@ -5350,6 +5350,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "yi-agent-kanban-core"
+version = "0.1.15"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "yi-agent-kanban-ipc"
+version = "0.1.15"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "yi-agent-kanban-runner"
+version = "0.1.15"
+dependencies = [
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "yi-agent-kanban-core",
+ "yi-agent-kanban-ipc",
+]
+
+[[package]]
 name = "yi-agent-lifecycle"
 version = "0.1.15"
 dependencies = [

@@ -60,11 +60,10 @@ jobs:
         run: just desktop-check
 
   kanban:
-    # 看板是独立 workspace、独立版本、独立的 Node 前端。它的门禁必须单独一个
-    # job：
+    # 看板已并入主 workspace（三个成员 crate），但仍需单独一个 job：
     #
-    #   1. 主 Rust `just ci` 不编译看板（否则改一次看板要重编整个宿主）；
-    #   2. Node 检查不能塞进无 Node 的 Rust 镜像；
+    #   1. 它的门禁要 Node（UI 前端），不能塞进无 Node 的 Rust 镜像；
+    #   2. Rust 与 Node 两套工具链都要装（UI 工程在 `yi-agent-rs/kanban/ui`）；
     #   3. **权限隔离**——这个 job 只跑在云端 ubuntu runner，不碰 self-hosted
     #      runner，也不接触任何签名密钥。云端不可信的 PR 代码因此拿不到发布
     #      私钥，即使它改了本文件也一样（密钥只在受保护环境的 release
@@ -79,7 +78,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plugins/superpowers-kanban
+          workspaces: yi-agent-rs
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -89,8 +88,7 @@ jobs:
       - name: Install just
         uses: extractions/setup-just@v2
 
-      # 看板 workspace 有自己的 Cargo.toml，`just` 的 recipe 从主 workspace
-      # 目录 cd 过去，所以工作目录仍是 yi-agent-rs。
+      # 看板 Rust 门禁已并入主 workspace，直接从主 workspace 目录跑。
       - name: Kanban Rust workspace
         working-directory: yi-agent-rs
         run: just kanban-workspace-check

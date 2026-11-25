@@ -329,24 +329,28 @@ runtime-lifecycle-check:
     cargo test -p yi-agent-subagent --test bringup_policy
     cargo test -p yi-agent-tools --test managed_bash
 
-# 看板 workspace 的独立门禁：看板有自己的 Cargo workspace 与版本号，
-# 主程序 `just ci` 不编译它（否则改一次看板就要重编整个宿主）。
+# 看板 Rust 门禁。看板已是主 workspace 的三个成员 crate
+# （yi-agent-kanban-core / -ipc / -runner），故这里直接按 `-p` 跑，不再需要
+# 独立的 target 目录与独立 `Cargo.lock`；`cargo fmt --all` 由上面的
+# `fmt-check` 一并覆盖，此处只跑测试。
 #
-# 刻意**不**进 `ci`：这里需要 Node（UI）与看板自己的 target 目录，塞进主
-# Rust 门禁会让没有 Node 的环境（GitLab MR 的 `rust:latest`）整条挂掉。
+# 刻意**不**进 `ci`：看板 UI 仍需 Node（见下面的 `kanban-ui-check`），塞进
+# 主 Rust 门禁会让没有 Node 的环境（GitLab MR 的 `rust:latest`）整条挂掉。
+# 这一条与「是否独立 workspace」无关，是 Node 依赖决定的。
 kanban-workspace-check:
-    cd ../plugins/superpowers-kanban && cargo fmt --all -- --check
-    cd ../plugins/superpowers-kanban && cargo test --workspace
+    cargo test -p yi-agent-kanban-core -p yi-agent-kanban-ipc -p yi-agent-kanban-runner
 
 # 看板 UI 门禁。与 `desktop-check` 同形：先构建 SDK（UI 的类型来自它的
 # `dist/`，全新 checkout 上不存在），再 `npm ci` 严格按 lock、`tsc --noEmit`
 # 查类型、`vitest run` 跑一次就退（不进 watch）。
+#
+# `sdk/` 与 `ui/` 随看板资产在 `kanban/{sdk,ui}`，与三个 crate 同属内建看板。
 kanban-ui-check:
-    cd ../plugins/superpowers-kanban/sdk && npm ci
-    cd ../plugins/superpowers-kanban/sdk && npm run build
-    cd ../plugins/superpowers-kanban/ui && npm ci
-    cd ../plugins/superpowers-kanban/ui && npx tsc --noEmit
-    cd ../plugins/superpowers-kanban/ui && npx vitest run
+    cd kanban/sdk && npm ci
+    cd kanban/sdk && npm run build
+    cd kanban/ui && npm ci
+    cd kanban/ui && npx tsc --noEmit
+    cd kanban/ui && npx vitest run
 
 # 看板的两个门禁一次跑完（本地用；CI 拆成独立 job 以便并行与隔离权限）。
 kanban-check: kanban-workspace-check kanban-ui-check

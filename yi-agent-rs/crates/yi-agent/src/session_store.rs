@@ -283,7 +283,7 @@ mod tests {
     /// `Busy`。实测：单线程跑 26 次零失败；并行满载 15 次偶发 1~3 次失败；
     /// 只跑 `session_store::tests` 20 次零失败，跑整个测试二进制才出现，
     /// 据此定位为释放时序而非逻辑错误（同 `docs/bug-list.md` 里
-    /// `superpowers-kanban-runner` `lease.rs` 的已知同类问题）。
+    /// `yi-agent-kanban-runner` `lease.rs` 的已知同类问题）。
     ///
     /// 只改测试：产品语义（冲突即 `Busy`，不阻塞）不动。
     fn reopen_within_a_bounded_wait(dir: &std::path::Path, id: &str) -> TuiSessionStore {

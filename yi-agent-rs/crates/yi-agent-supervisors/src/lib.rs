@@ -6,6 +6,7 @@
 pub mod daemon;
 pub mod lifecycle;
 pub mod manifest;
+pub mod query_client;
 pub mod refresh;
 pub mod supervisor;
 pub mod switch;

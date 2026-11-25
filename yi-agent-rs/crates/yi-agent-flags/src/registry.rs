@@ -26,6 +26,15 @@ pub const SIDE_CONVERSATION_FLAG: &str = "side_conversation";
 /// 灵动岛：macOS 屏幕上方常驻浮窗。dev-only：stable 构建下恒关。
 pub const DYNAMIC_ISLAND_FLAG: &str = "dynamic_island";
 
+/// 看板（superpowers-kanban）的总开关。dev-only：stable 构建下恒关。
+///
+/// 这个名字**同时是看板对宿主自述的 `switch_key`**（内建清单
+/// `yi-agent-rs/kanban/supervisors/superpowers-kanban.json`）。两处同名是刻意
+/// 设计：监督器只看这一个键决定要不要拉起看板进程，看板自己也只看这一个键决定
+/// 要不要派活——若拆成两个键，就会出现「进程起着但不干活」这种无法用单一开关
+/// 解释的状态。
+pub const KANBAN_FLAG: &str = "superpowers_kanban";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -51,6 +60,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: DYNAMIC_ISLAND_FLAG,
         summary: "灵动岛：屏幕上方常驻浮窗，报告进行中与已完成的任务",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: KANBAN_FLAG,
+        summary: "看板：把 spec/plan 派发成并行任务并回收（实验）",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -215,13 +231,33 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_switch_is_not_a_host_flag() {
-        // 插件自己的开关由插件在清单里声明 `switch_key` 并经受管生命周期推进，
-        // 不进宿主 flag 注册表——否则主程序就得替每个插件预先登记一个名字，
-        // 也和「加插件不用改主程序」直接冲突。
+    fn the_kanban_flag_is_registered() {
+        // 这条测试原先断言 `find("superpowers_kanban").is_none()`，理由是
+        // 「插件自己的开关由插件在清单里声明 `switch_key`，不进宿主注册表——
+        // 否则主程序就得替每个插件预先登记一个名字，也和『加插件不用改主程序』
+        // 直接冲突」。
+        //
+        // 那条理由**对第三方插件仍然成立**，但对看板不再成立：看板已内建为
+        // 随二进发布的第一方组件，不再是「加插件」，主程序本来就认识它。
+        // 而且它与清单 `switch_key` 同名（见 `KANBAN_FLAG` 的文档注释）正是
+        // 刻意设计——监督器与派发逻辑必须读同一个键。
+        //
+        // 所以这是一次**规则收窄**，不是规则废除：第三方插件依旧不该在这里
+        // 登记；只有内建第一方组件可以。看到这条注释时不要照旧断言把 flag 删掉。
+        let def = find(KANBAN_FLAG).expect("the built-in kanban must be a host flag");
         assert!(
-            find("superpowers_kanban").is_none(),
-            "per-plugin switches belong to the plugin manifest, not the host registry"
+            !def.default,
+            "the kanban must default to off: it is an experimental feature"
+        );
+        assert!(!def.summary.is_empty(), "the settings page shows this line");
+        assert!(
+            !def.owner.is_empty(),
+            "an expired flag needs someone to ask"
+        );
+        assert_eq!(
+            KANBAN_FLAG, "superpowers_kanban",
+            "the name is both the flags.json key and the manifest switch_key; \
+             changing one without the other silently disables the kanban"
         );
     }
 }

@@ -118,7 +118,7 @@ impl SupervisorManifest {
     ///
     /// 深路径下直接拼接会超过 `sun_path` 上限，进程根本 bind 不上，调用方就会一直
     /// 答「服务不可用」。规则是哈希**展开后的直接路径**（不是目录），前缀
-    /// `plugin-`：插件侧的 `superpowers-kanban-ipc::socket::plugin_socket_for` 用
+    /// `plugin-`：插件侧的 `yi-agent-kanban-ipc::socket::plugin_socket_for` 用
     /// 同一套规则，两边拿到同一个字符串才谈得上互通。
     pub fn query_socket_path(
         &self,
@@ -148,7 +148,7 @@ impl SupervisorManifest {
 
 /// 查询 socket 回退后仍超长。
 ///
-/// 与插件侧 `superpowers-kanban-ipc::socket::SocketPathError` 是同一件事的两份
+/// 与插件侧 `yi-agent-kanban-ipc::socket::SocketPathError` 是同一件事的两份
 /// 实现——插件零 `yi-agent-*` 依赖，规则只能各自手写，靠跨端一致性测试锁住。
 #[derive(Debug)]
 pub struct SocketPathTooLong {
@@ -338,15 +338,14 @@ mod tests {
         );
     }
 
-    /// 读宿主与插件共用的 socket 契约（**与插件 `socket.rs` 是同一份文件**，
-    /// 位于 `plugins/superpowers-kanban/contract/plugin-socket.json`）。
+    /// 读宿主与看板共用的 socket 契约（**与看板 `socket.rs` 是同一份文件**，
+    /// 位于 `yi-agent-rs/kanban/contract/plugin-socket.json`）。
     ///
-    /// 运行时读取而非 `include_str!`：插件是可独立安装/卸载的，宿主单独 checkout
-    /// 时这个目录可能不存在，编译期依赖会让宿主构建直接失败。这里文件缺失就
-    /// 跳过——本测试锁的是「monorepo 内两侧一致」，不是宿主的构建前提。
+    /// 运行时读取而非 `include_str!`：看得是「两侧文件是否一致」，不是宿主的
+    /// 构建前提；文件缺失就跳过，不把这条对照测试变成 supervisors 的编译依赖。
     fn contract() -> Option<String> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../plugins/superpowers-kanban/contract/plugin-socket.json");
+            .join("../../../kanban/contract/plugin-socket.json");
         std::fs::read_to_string(path).ok()
     }
 
