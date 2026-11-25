@@ -119,7 +119,7 @@ fn failure_from_client(error: SessionClientError) -> DelegationFailure {
         return DelegationFailure::Refused(session);
     }
     session.reason = format!(
-        "{}；该会话有一个旧执行没有被证明停止，委派会被持续拒绝（restarting the app will not clear it）",
+        "{}；该会话有一个旧执行没有被证明停止，委派会被持续拒绝，重启应用也无法清除",
         session.reason
     );
     DelegationFailure::Refused(session)

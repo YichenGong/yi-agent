@@ -2759,7 +2759,7 @@ fn session_spawn_always_available_stop_unproven_names_the_permanent_block() {
         "the daemon's own words must survive, got: {reason}"
     );
     assert!(
-        reason.contains("restart"),
+        reason.contains("重启"),
         "the reason must say the block survives a restart, got: {reason}"
     );
 }
@@ -2796,7 +2796,7 @@ fn session_spawn_always_available_stop_unproven_is_explained_after_a_repair() {
         panic!("a refused prepare must not start reading as ready");
     };
     assert_eq!(failure.reason(), again.reason());
-    assert!(again.reason().contains("restart"));
+    assert!(again.reason().contains("重启"));
 }
 
 /// A non-`StopUnproven` refusal must be left untouched.
