@@ -96,6 +96,35 @@ impl DelegationFailure {
     }
 }
 
+/// Turns a client error into a failure a host can report, naming what this layer
+/// knows about a `StopUnproven` refusal.
+///
+/// The sentence is appended on the **code**, never on local state: `StopUnproven`
+/// is produced only when a *new* driver replaces an old one
+/// (`session_delegation.rs:212-219`), and such a driver's own `unrecorded_stop` is
+/// necessarily empty -- it holds neither the old binding nor the old row. A
+/// local-state check would therefore never fire on the one path that needs it.
+///
+/// Why the extra words are justified at all: the block cannot be cleared from
+/// here. Proving the old execution stopped requires a live binding for its fence,
+/// and `open_host_control` refuses anything else (`session_delegation.rs:485-525`),
+/// so a restarted process has no way to send that proof. Saying only
+/// `stop_unproven` invites the one remedy that cannot work -- restarting the app.
+fn failure_from_client(error: SessionClientError) -> DelegationFailure {
+    let failure = DelegationFailure::from_client(error);
+    let DelegationFailure::Refused(mut session) = failure else {
+        return failure;
+    };
+    if session.code != yi_agent_lifecycle::session_delegation::SessionFailureCode::StopUnproven {
+        return DelegationFailure::Refused(session);
+    }
+    session.reason = format!(
+        "{}；该会话有一个旧执行没有被证明停止，委派会被持续拒绝（restarting the app will not clear it）",
+        session.reason
+    );
+    DelegationFailure::Refused(session)
+}
+
 /// What a turn's delegation preparation produced.
 ///
 /// `Ready` carries the turn client the tool set must hold. The other two carry a
@@ -383,14 +412,14 @@ impl ThreadDelegation {
                 self.root.forget_session_container();
                 if let Err(repair) = self.root.binding().repair() {
                     tracing::debug!(%repair, "could not repair the runtime for a session prepare");
-                    return PreparedTurn::NotReady(DelegationFailure::from_client(error));
+                    return PreparedTurn::NotReady(failure_from_client(error));
                 }
                 match self.establish(&identity, &secret, creation_digest.clone(), turn_id) {
                     Ok(ready) => ready,
-                    Err(error) => PreparedTurn::NotReady(DelegationFailure::from_client(error)),
+                    Err(error) => PreparedTurn::NotReady(failure_from_client(error)),
                 }
             }
-            Err(error) => PreparedTurn::NotReady(DelegationFailure::from_client(error)),
+            Err(error) => PreparedTurn::NotReady(failure_from_client(error)),
         }
     }
 

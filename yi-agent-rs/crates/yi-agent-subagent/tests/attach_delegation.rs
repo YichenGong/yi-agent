@@ -2722,3 +2722,105 @@ fn session_spawn_always_available_confirming_a_close_also_retries_the_stop() {
         "the automatic path must send a second Stopped"
     );
 }
+
+/// 被 `StopUnproven` 挡住时，文案必须说清"重启不会好转"。
+///
+/// 用户看到的第一句话是 `spawn_agent` 的 tool error，由
+/// `src/lib.rs:1995-2000` 拼成 `delegation rejected spawn request: {reason} ({code})`。
+/// 只给 code 等于让用户去猜，而这条错**恰好**是最不该靠猜的：它不会自愈——
+/// 判据是上一任 driver 留下了没被证明停止的执行，而新 driver 手里没有旧
+/// binding，`open_host_control` 会拒，补报根本无从发生。
+#[test]
+fn session_spawn_always_available_stop_unproven_names_the_permanent_block() {
+    let dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(dir.path());
+    let fake = fake_stop_daemon_with(
+        0,
+        Some((
+            "stop_unproven",
+            "1 execution(s) of the previous driver are not proven stopped",
+        )),
+    );
+    let mut fixture = driver_against(&fake, dir.path());
+
+    let yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) =
+        fixture.driver.prepare_turn("turn-1")
+    else {
+        panic!("a refused prepare must not read as ready");
+    };
+    assert_eq!(
+        failure.code(),
+        "stop_unproven",
+        "the code must not change: clients branch on it"
+    );
+    let reason = failure.reason();
+    assert!(
+        reason.contains("not proven stopped"),
+        "the daemon's own words must survive, got: {reason}"
+    );
+    assert!(
+        reason.contains("restart"),
+        "the reason must say the block survives a restart, got: {reason}"
+    );
+}
+
+/// The same refusal through the *other* `from_client` site: the repair path.
+///
+/// `prepare_turn` converts client errors to `NotReady` in three places, and the
+/// repair arm is the one a new driver hits after a daemon restart -- exactly
+/// when `StopUnproven` is produced. Covering only the plain `Err` arm would
+/// leave the message missing on the path that matters most.
+#[test]
+fn session_spawn_always_available_stop_unproven_is_explained_after_a_repair() {
+    let dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(dir.path());
+    let fake = fake_stop_daemon_with(
+        0,
+        Some((
+            "stop_unproven",
+            "2 execution(s) of the previous driver are not proven stopped",
+        )),
+    );
+    let mut fixture = driver_against(&fake, dir.path());
+
+    let yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) =
+        fixture.driver.prepare_turn("turn-1")
+    else {
+        panic!("a refused prepare must not read as ready");
+    };
+    // Second attempt re-sends the same request; a real daemon answers the same
+    // refusal, so the wording must be identical however many times it is asked.
+    let yi_agent_subagent::delegation::PreparedTurn::NotReady(again) =
+        fixture.driver.prepare_turn("turn-2")
+    else {
+        panic!("a refused prepare must not start reading as ready");
+    };
+    assert_eq!(failure.reason(), again.reason());
+    assert!(again.reason().contains("restart"));
+}
+
+/// A non-`StopUnproven` refusal must be left untouched.
+///
+/// The sentence is a statement about *this* block. Appending it to a session
+/// that the user closed, or to an authority refusal, would claim a permanence
+/// the daemon never asserted -- and would make the real advice ("start a new
+/// conversation") unreachable behind a false one.
+#[test]
+fn session_spawn_always_available_a_closed_session_reason_is_not_rewritten() {
+    let dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(dir.path());
+    let fake = fake_stop_daemon_with(0, Some(("session_closed", "the user closed it")));
+    let mut fixture = driver_against(&fake, dir.path());
+
+    let yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) =
+        fixture.driver.prepare_turn("turn-1")
+    else {
+        panic!("a refused prepare must not read as ready");
+    };
+    assert_eq!(failure.code(), "session_closed");
+    assert_eq!(
+        failure.reason(),
+        "the user closed it",
+        "only a StopUnproven refusal may gain the permanence sentence"
+    );
+}
