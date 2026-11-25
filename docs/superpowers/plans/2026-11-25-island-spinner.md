@@ -72,6 +72,26 @@ describe("RunningMarquee 运行指示器", () => {
     expect(container.textContent ?? "").not.toContain("◐");
   });
 
+  it("drives the spin with WAAPI (no CSS class) when the API is available", () => {
+    const created: Element[] = [];
+    // 桩必须装在 render 之前：`useSpinPhase` 走 `useLayoutEffect`，渲染提交阶段
+    // 就会调用 `element.animate`。
+    (Element.prototype as unknown as { animate?: unknown }).animate = function (this: Element) {
+      created.push(this);
+      return { currentTime: 0, cancel() {} } as unknown as Animation;
+    };
+    try {
+      const { container } = render(<RunningMarquee items={two} onOpen={() => {}} />);
+      const spinner = spinnerOf(container)!;
+      // 钉住主驱动：真的是圆环节点被 WAAPI 转动，而不是「碰巧长得像」。
+      expect(created).toContain(spinner);
+      // 只有一个驱动：WAAPI，不能再叠 CSS 类名。
+      expect(spinner.className).not.toContain("animate-spin");
+    } finally {
+      delete (Element.prototype as unknown as { animate?: unknown }).animate;
+    }
+  });
+
   it("falls back to a motion-safe CSS spin where WAAPI is unavailable", () => {
     // jsdom 没有 element.animate，supportsWaapi() 为 false，必须走兜底；
     // 且兜底类名要带 motion-safe: 前缀（既有测试禁止裸 animate-*）。
@@ -98,7 +118,7 @@ describe("RunningMarquee 运行指示器", () => {
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `cd desktop && npx vitest run src/components/DynamicIsland.test.tsx`
-Expected: FAIL —— 新增 4 例全部失败（`spinnerOf` 返回 null，读 `.className` 抛 `TypeError: Cannot read properties of null`；`toContain("◐")` 那条也会失败，因为此刻字符还在）。既有用例保持通过。
+Expected: FAIL —— 新增 5 例全部失败（`spinnerOf` 返回 null，读 `.className` 抛 `TypeError: Cannot read properties of null`；`toContain("◐")` 那条也会失败，因为此刻字符还在）。既有用例保持通过。
 
 - [ ] **Step 3: 改 import 与 hook 接线**
 
@@ -125,15 +145,17 @@ import type { IslandRunning } from "../lib/island/model";
 在组件体开头（`const [paused, setPaused] = useState(false);` 之后、`const rowsKey = ...` 之前）插入：
 
 ```tsx
-  // 旋转指示器（spec §4）。必须用 WAAPI 而不是 CSS 动画：这个组件每秒因 `now`
-  // 重渲染一次，翻页落地时还会重排 DOM，CSS 动画在两种情形下都会从头重放
-  // （圆环跳回 12 点）。useSpinPhase 把相位锚到墙钟，两种情形下都连续。
+  // 旋转指示器（spec §4）。用 WAAPI 有两个理由，都不是「CSS 在这里会重置」：
+  // 一是与侧栏 StatusBadge 的驱动机制一致（一致不只是长得像）；二是防御——
+  // 纯重渲染不会重启 CSS 动画，但只要圆环节点将来被移动或换位置，CSS 就会
+  // 从头重放，WAAPI 不会。今天唯一的重置路径是 running → 0 → 非 0（整块
+  // 卸载再挂载），那是预期且无害的。
   const spinnerRef = useRef<HTMLSpanElement>(null);
-  const motionReduced = prefersReducedMotion();
-  useSpinPhase(spinnerRef, !motionReduced);
+  const reduced = prefersReducedMotion();
+  useSpinPhase(spinnerRef, !reduced);
 ```
 
-**命名注意**：这里用 `motionReduced` 而不是 `reduced`，因为组件下方（`if (items.length === 0) return null;` 之后）已经有一个 `const reduced = prefersReducedMotion();` 供轨道的 `transition: none` 使用。**不要删除那一行**，也不要在此处用同名变量 —— 两者取同一函数、同一时刻的同一答案，重复调用无副作用（`matchMedia` 是纯读）。用不同名字是为了让 Step 6 之后无需改动任何既有行。
+**命名注意（实施时已调整）**：原计划新增独立变量 `motionReduced` 以避开与轨道那份 `reduced` 重复声明。实际实施改为**单一绑定** `reduced` 并放在组件体靠前处（早于 `if (items.length === 0) return null;`），删掉下方那份重复声明，三个使用点（`:43` `useSpinPhase`、`:112` 兜底类名、`:135` 轨道 `transition`）共用它。这样每帧只读一次 `matchMedia`，且行为完全不变。下文 Step 4 的代码块已按 as-built 写成 `reduced`。
 
 - [ ] **Step 4: 换掉图标节点**
 
@@ -153,11 +175,11 @@ import type { IslandRunning } from "../lib/island/model";
         aria-hidden="true"
         data-island-spinner=""
         // 与 ThreadSidebar 的 StatusBadge 同一形态：四边 line-strong、顶边 fg，
-        // 形成 12 点方向的缺口，转起来就是「缺口在跑」。
+        // 形成 12 点方向的顶边高亮，转起来就是「亮边绕着圈跑」。
         // 兜底只给 CSS 类名、且必须带 motion-safe:（既有测试禁止裸 animate-*）。
         className={[
           "shrink-0 rounded-full border-2 border-line-strong border-t-fg size-3",
-          !motionReduced && !supportsWaapi() ? "motion-safe:animate-spin" : "",
+          !reduced && !supportsWaapi() ? "motion-safe:animate-spin" : "",
         ]
           .filter(Boolean)
           .join(" ")}
@@ -167,7 +189,7 @@ import type { IslandRunning } from "../lib/island/model";
 - [ ] **Step 5: 跑测试确认通过**
 
 Run: `cd desktop && npx vitest run src/components/DynamicIsland.test.tsx`
-Expected: PASS —— 新增 4 例通过，既有全部用例（含 `does not animate unconditionally`）仍通过。
+Expected: PASS —— 新增 5 例通过（形态 / 旧字符已移除 / WAAPI 接线 / 兜底类名 / reduce 静止），既有全部用例（含 `does not animate unconditionally`）仍通过。
 
 - [ ] **Step 6: 跑翻转与纯函数回归，确认没碰坏翻页**
 
@@ -206,7 +228,7 @@ cd desktop && npm run shot -- --page island-running --viewport 720x400 --probe "
 
 用 `view_image` 看产物（路径会打印在输出里），确认：
 
-- 左侧是**有缺口的圆环**，不是 `◐`，也不是实心点；
+- 左侧是**顶边高亮的圆环**，不是 `◐`，也不是实心点；
 - 圆环在 24px 行高里垂直居中，不把胶囊撑高；
 - 胶囊宽度与改动前一致（内容宽 472）。
 
@@ -217,7 +239,7 @@ cd desktop && npm run shot -- --page island-running --viewport 720x400 --probe "
 在 `docs/superpowers/specs/2026-11-24-dynamic-island-design.md` 的 §8.4「视觉约定」列表末尾追加一条：
 
 ```markdown
-- 运行中指示器：与侧栏同款的 12px 旋转圆环（`size-3 rounded-full border-2 border-line-strong border-t-fg`），旋转走 `useSpinPhase`（WAAPI，相位锚定墙钟）；`prefers-reduced-motion` 时静止保留。见 [运行中指示器设计](./2026-11-25-island-spinner-design.md)。
+- 运行中指示器：与侧栏同款的 12px 旋转圆环（`size-3 rounded-full border-2 border-line-strong border-t-fg`），顶边高亮、亮边朝上（12 点方向），旋转走 `useSpinPhase`（WAAPI，相位锚定墙钟）；`prefers-reduced-motion` 时静止保留。见 [运行中指示器设计](./2026-11-25-island-spinner-design.md)。
 ```
 
 - [ ] **Step 3: 更新项目进度文档**
@@ -225,7 +247,7 @@ cd desktop && npm run shot -- --page island-running --viewport 720x400 --probe "
 在 `docs/project-management/desktop.md` 的灵动岛小节末尾（上一条「走马灯改向上翻页」之后）追加：
 
 ```markdown
-- [x] 灵动岛运行中指示器改用旋转圆环 — 把走马灯左侧静态的 `◐` 字符（`motion-safe:animate-pulse` 呼吸，半码宽字符上几乎看不出动）换成与 `ThreadSidebar` 的 `StatusBadge` 完全一致的 12px 圆环（`size-3 rounded-full border-2 border-line-strong border-t-fg`），缺口朝上、绕圈旋转。旋转复用 `useSpinPhase`（WAAPI，`currentTime` 锚到墙钟相位）而非 CSS `animate-spin`：该组件每秒因 `now` 重渲染、翻页落地还会重排 DOM，CSS 动画在这两种情形下都会把 `currentTime` 归零（圆环跳回 12 点），WAAPI 不会。无 WAAPI 环境（jsdom / 极老 webview）回退到 `motion-safe:animate-spin`（不是裸 `animate-spin`，既有测试 `does not animate unconditionally` 禁止裸类名）。`prefers-reduced-motion: reduce` 时圆环静止保留，不隐藏不换图标。判据：`cd desktop && npx vitest run src/components/DynamicIsland.test.tsx`（新增 4 例：圆环形态/字符已移除/WAAPI 兜底类名/reduce 下静止保留）；`npx vitest run` 全量；`npx tsc --noEmit`。设计见 [spec](../superpowers/specs/2026-11-25-island-spinner-design.md)。
+- [x] 灵动岛运行中指示器改用旋转圆环 — 把走马灯左侧静态的 `◐` 字符（`motion-safe:animate-pulse` 呼吸，半码宽字符上几乎看不出动）换成与 `ThreadSidebar` 的 `StatusBadge` 完全一致的 12px 圆环（`size-3 rounded-full border-2 border-line-strong border-t-fg`），顶边高亮、亮边朝上（12 点方向），亮边绕着圈跑。旋转复用 `useSpinPhase`（WAAPI，`currentTime` 锚到墙钟相位）而非 CSS `animate-spin`，理由是**驱动机制与侧栏一致**加**防御**（WAAPI 挂在元素上，节点将来被移动也不重启；CSS 会）。每秒 `now` 重渲染与翻页重排都**不会**重启 CSS 动画（React 就地复用同一 `<span>`；`[data-marquee-track]` 是圆环的兄弟子树）。今天真正会重置的路径只有 `running → 0 → 非 0`（整块卸载再挂载），属预期且无害。无 WAAPI 环境（jsdom / 极老 webview）回退到 `motion-safe:animate-spin`（不是裸 `animate-spin`，既有测试 `does not animate unconditionally` 禁止裸类名）。`prefers-reduced-motion: reduce` 时圆环静止保留，不隐藏不换图标。判据：`cd desktop && npx vitest run src/components/DynamicIsland.test.tsx`（新增 5 例：圆环形态/字符已移除/WAAPI 接线/兜底类名/reduce 下静止保留）；`npx vitest run` 全量；`npx tsc --noEmit`。设计见 [spec](../superpowers/specs/2026-11-25-island-spinner-design.md)。
 ```
 
 - [ ] **Step 4: 跑前端全量**
@@ -249,11 +271,11 @@ git commit -m "docs(island): 同步运行中指示器改为旋转圆环"
 | Spec 章节 | 落在哪个任务 |
 |---|---|
 | §3 用 12px 圆环（形态/否决其他方案） | Task 1 Step 4 |
-| §4 用 `useSpinPhase` 而非 CSS 动画（附两条根因） | Task 1 Step 3 + Step 4 |
-| §4.1 回退必须 `motion-safe:` | Task 1 Step 4 + 测试第 3 例 |
-| §5 减少动态效果静止保留、不隐藏不换图标 | Task 1 Step 4 + 测试第 4 例 |
+| §4 用 `useSpinPhase` 而非 CSS 动画（附两条真实理由） | Task 1 Step 3 + Step 4，测试第 3 例钉住接线 |
+| §4.1 回退必须 `motion-safe:` | Task 1 Step 4 + 测试第 4 例 |
+| §5 减少动态效果静止保留、不隐藏不换图标 | Task 1 Step 4 + 测试第 5 例 |
 | §6 不改翻页状态机 / 不动岛宽 / 不改 ThreadSidebar | Global Constraints + Task 1 Step 6 回归 |
-| §7.1 四条组件测试 | Task 1 Step 1 |
+| §7.1 五条新增组件测试 + 既有测试保持绿 | Task 1 Step 1 |
 | §7.2 截图人工确认 | Task 2 Step 1 |
 | §7.3 回归 | Task 2 Step 4 |
 | §8 风险（侧栏未处理 reduce，本轮不改） | Global Constraints 明令不改 `ThreadSidebar.tsx` |
@@ -270,11 +292,11 @@ git commit -m "docs(island): 同步运行中指示器改为旋转圆环"
 - `useSpinPhase(ref, active)` 在 Task 1 的 InterFaces 与 Step 3 调用一致（第二参为 `!reduced`）。
 - `supportsWaapi()` 无参、返回 `boolean`，Step 4 用 `!supportsWaapi()` 取反，与 `spinPhase.ts` 实际签名一致。
 - `data-island-spinner` 在 Step 4 的实现与 Step 1 的 `spinnerOf` 选择器里拼写一致。
-- 指示器用 `motionReduced`、轨道沿用既有的 `reduced`，两者不同名，故无需删除任何既有行，也不会 `cannot redeclare`。
+- 指示器与轨道共用**同一个** `reduced` 绑定（声明在组件体靠前处、早于 `return null`），下方重复声明已删除，故不存在 `cannot redeclare`，也不存在同帧内读两次 `matchMedia`。
 
 **4. 实跑核对过的环境事实**
 
 - `desktop/src/lib/useSpinPhase.ts` 导出 `useSpinPhase`，签名 `(ref, active)`：已读原文确认。
 - `desktop/src/lib/spinPhase.ts` 导出 `supportsWaapi`：已读原文确认。
 - jsdom 下 `window.matchMedia === undefined`、`Element.prototype.animate === undefined`：在 worktree 里写探针实测确认，因此「兜底类名」与「reduce 需 stub」两条断言成立。
-- `RunningMarquee` 现有 `const reduced = prefersReducedMotion();` 在 `RunningMarquee.tsx:78`，位于 `return (` 之前、`rows` 之后：已读原文确认；计划改为新变量名 `motionReduced`，避开重复声明，既有行零改动。
+- `RunningMarquee` 原有 `const reduced = prefersReducedMotion();`（旧位置在 `return null` 之后）：实施时上提到组件体靠前处并删除下方那份，三个使用点共用单一绑定（`RunningMarquee.tsx:42` 声明，`:43` / `:112` / `:135` 使用），无 TDZ 问题。

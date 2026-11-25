@@ -132,10 +132,15 @@ motion-safe:animate-spin
    （静止保留），且类名不含 `animate-spin`。
 4. **不减少时 jsdom 走兜底**：jsdom 无 WAAPI，故类名应含
    `motion-safe:animate-spin`（同时验证没写裸 `animate-spin`）。
-5. **既有测试保持绿**：`does not animate unconditionally` 必须继续通过（它会在
+5. **WAAPI 真的被接线**：桩 `Element.prototype.animate`（必须装在 `render()` 之前，
+   因为 `useSpinPhase` 在 `useLayoutEffect` 里就调用它），断言被记录的元素里含
+   `[data-island-spinner]`，且其类名不含 `animate-spin`；`finally` 里删掉桩。
+   这一条是**唯一**能发现「`useSpinPhase` 调用被删」的用例——删掉后其余四例仍全绿。
+6. **既有测试保持绿**：`does not animate unconditionally` 必须继续通过（它会在
    写成裸 `animate-spin` 时失败）。
 
-WAAPI 本身的行为已在 `src/lib/spinPhase.test.ts` 有 7 例覆盖，不在组件层重复测。
+WAAPI 的相位算术已在 `src/lib/spinPhase.test.ts` 有 7 例覆盖；第 5 条测的不是算术，
+是「组件有没有把它接上」，两者不重复。
 
 ### 7.2 截图（人工看一眼）
 
