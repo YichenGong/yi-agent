@@ -130,7 +130,7 @@ pub fn dispatch_with_service(
 /// `dispatch_in` 的 match 表抽取 IPC 方法清单，多出来的名字会被判为「源码里
 /// 存在但契约里没分类」，而它们本来就不该出现在旧协议的方法表里。
 ///
-/// 表必须与 `plugins/superpowers-kanban/plugin.json` 的 `methods` 逐条对应；
+/// 表必须与 `kanban/plugin.json` 的 `methods` 逐条对应；
 /// 漏一条会让那个方法在受管入口下报 `unknown method`，多一条则是死代码。
 fn bare_method(method: &str) -> &str {
     match method {

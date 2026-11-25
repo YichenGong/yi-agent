@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn the_phase_list_matches_the_host_schema() {
-        // 与宿主 `plugins/contracts/lifecycle-v1.schema.json` 的枚举逐项一致。
+        // 与宿主 `contracts/fixtures/lifecycle-v1.schema.json` 的枚举逐项一致。
         // include_str! 让它成为编译期依赖：契约改名而这里没跟，测试就红。
         let schema = include_str!("../../../contracts/fixtures/lifecycle-v1.schema.json");
         let value: serde_json::Value = serde_json::from_str(schema).unwrap();

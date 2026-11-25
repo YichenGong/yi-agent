@@ -1,7 +1,7 @@
 //! 插件侧对公共 daemon socket 契约的断言。
 //!
 //! 这里不使用任何宿主 crate：插件必须能独立安装。契约数据的唯一权威是
-//! `plugins/contracts/fixtures/daemon-socket.json`，宿主侧有同形测试读同一份。
+//! `contracts/fixtures/daemon-socket.json`，宿主侧有同形测试读同一份。
 
 use std::path::{Path, PathBuf};
 

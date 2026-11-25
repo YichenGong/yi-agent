@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     /// 宿主与插件共用的 `driver/next` 线协议契约（**与插件 `service.rs` 的测试读的是
-    /// 同一份文件**，位于 `plugins/contracts/fixtures/`，与 `plugin-socket.json` 同一套做法）。
+    /// 同一份文件**，位于 `contracts/fixtures/`，与 `plugin-socket.json` 同一套做法）。
     ///
     /// 契约此前只存在于两侧手写的 JSON 字面量里：改一侧的字段名，两边测试照样全绿，
     /// 而生产上宿主 `parse_action` 悄悄回 `None`（这一拍什么都不做）、插件的

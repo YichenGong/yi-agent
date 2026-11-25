@@ -8,7 +8,7 @@
 //!
 //! 本模块是宿主 `yi-agent-lifecycle::scope` 的**独立复刻**：插件不得依赖任何
 //! `yi-agent-*` crate，否则它无法独立安装。两侧用同一份公共夹具
-//! `plugins/contracts/fixtures/daemon-socket.json` 与跨进程真实函数对照锁死，
+//! `contracts/fixtures/daemon-socket.json` 与跨进程真实函数对照锁死，
 //! 任何一侧改了规则而没同步都会被测试拦住。
 //!
 //! 查询通道（`plugin-` 前缀、TMPDIR 回退）是另一套规则，原样保留在

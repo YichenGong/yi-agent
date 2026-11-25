@@ -6116,7 +6116,7 @@ mod tests {
     }
 
     /// 宿主与插件共用的 `driver/next` 契约（**与宿主 `session_driver.rs` 的测试读
-    /// 同一份公共夹具**，位于 `plugins/contracts/fixtures/`）。
+    /// 同一份公共夹具**，位于 `contracts/fixtures/`）。
     ///
     /// 这里钉住插件这一侧的两件事：① `DriverAction::to_json` 交出的形状与契约字面量
     /// **按值**相等（键序不是契约，故比较解析后的 `Value`）；② 契约里的 `results[]`

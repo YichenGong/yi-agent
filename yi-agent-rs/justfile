@@ -344,15 +344,13 @@ kanban-workspace-check:
 # `dist/`，全新 checkout 上不存在），再 `npm ci` 严格按 lock、`tsc --noEmit`
 # 查类型、`vitest run` 跑一次就退（不进 watch）。
 #
-# `sdk/` 与 `ui/` **尚未迁入** `yi-agent-rs/`：Rust crate 已并入主 workspace，
-# 但这两个 Node 工程仍在 `plugins/superpowers-kanban/` 下。迁移时同步改这里的
-# 两处路径即可。
+# `sdk/` 与 `ui/` 随看板资产在 `kanban/{sdk,ui}`，与三个 crate 同属内建看板。
 kanban-ui-check:
-    cd ../plugins/superpowers-kanban/sdk && npm ci
-    cd ../plugins/superpowers-kanban/sdk && npm run build
-    cd ../plugins/superpowers-kanban/ui && npm ci
-    cd ../plugins/superpowers-kanban/ui && npx tsc --noEmit
-    cd ../plugins/superpowers-kanban/ui && npx vitest run
+    cd kanban/sdk && npm ci
+    cd kanban/sdk && npm run build
+    cd kanban/ui && npm ci
+    cd kanban/ui && npx tsc --noEmit
+    cd kanban/ui && npx vitest run
 
 # 看板的两个门禁一次跑完（本地用；CI 拆成独立 job 以便并行与隔离权限）。
 kanban-check: kanban-workspace-check kanban-ui-check

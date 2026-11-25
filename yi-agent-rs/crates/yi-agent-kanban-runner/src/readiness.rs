@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 /// 清单里声明的一项上游依赖。
 ///
-/// 与 `plugins/contracts/manifest-v1.schema.json` 的 `dependencies.workflows[]`
+/// 与看板清单的 `dependencies.workflows[]`
 /// 同形：`range` 缺省表示"任何版本都算满足"。普通文件依赖用能力/命令契约表达，
 /// 不写成编造的 semver（G3 §7.2），所以这里**不做**版本比较——`range` 只作为
 /// 诊断里的事实回显，判断依据是"这个名字的技能根在不在"。
