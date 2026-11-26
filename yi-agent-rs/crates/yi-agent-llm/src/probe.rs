@@ -346,6 +346,146 @@ pub async fn probe_image_count(
     ImageCountVerdict::Fatal(format!("HTTP {status}: {}", truncate(&text, 160)))
 }
 
+/// 探测张数上限时依次尝试的张数（封顶 64）。
+///
+/// 64 是用户确认的探测上限：再往上加码对真实场景没有收益，只会多花请求。
+/// 这是**探测阶梯**，不是任何模型的上限——具体上限一律以上游原话为准。
+pub const IMAGE_PROBE_STEPS: [u32; 5] = [4, 8, 16, 32, 64];
+
+/// 图片计数探测的最终结论。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageLimitProbeOutcome {
+    /// 探测得出的上限；`None` = 没得出结论（见 `error`）。
+    pub max_images: Option<u32>,
+    /// 非空 = 本轮未能完成（鉴权/网络/预算耗尽/无法归因）。
+    pub error: Option<String>,
+}
+
+impl ImageLimitProbeOutcome {
+    /// 预算耗尽时的结论：已通过的档位仍是有价值的保守下界，别丢。
+    fn out_of_budget(last_ok: Option<u32>) -> Self {
+        Self {
+            max_images: last_ok,
+            // 已经拿到保守下界时，这不算失败——调用方照着保守值用即可。
+            error: last_ok.is_none().then(|| "探测总预算耗尽".to_string()),
+        }
+    }
+}
+
+/// 阶梯探测 + 二分收敛「最后一个通过的值」。
+///
+/// 优先级：网关点名上限 > 二分 > 全通过封顶 64。
+///
+/// `timeout` 是单请求超时，`total_budget` 是整轮（阶梯 + 二分）的墙钟预算：
+/// 超预算即停手，并保留已通过的档位作为保守下界——少放几张图是安全的，
+/// 误判成「支持」才会 400。
+pub async fn probe_image_limit(
+    target: &ImageCountProbeTarget<'_>,
+    timeout: Duration,
+    total_budget: Duration,
+) -> ImageLimitProbeOutcome {
+    let started = std::time::Instant::now();
+    let exhausted = |started: std::time::Instant| started.elapsed() >= total_budget;
+
+    let mut last_ok: Option<u32> = None;
+    let mut first_reject: Option<u32> = None;
+
+    for count in IMAGE_PROBE_STEPS {
+        if exhausted(started) {
+            return ImageLimitProbeOutcome::out_of_budget(last_ok);
+        }
+        match probe_image_count(target, count, timeout).await {
+            // 上游点名了上限：这是最权威的结论，立刻采信。
+            ImageCountVerdict::Limit(n) => {
+                return ImageLimitProbeOutcome {
+                    max_images: Some(n),
+                    error: None,
+                };
+            }
+            ImageCountVerdict::Accepted => last_ok = Some(count),
+            ImageCountVerdict::Rejected => {
+                first_reject = Some(count);
+                break;
+            }
+            ImageCountVerdict::Fatal(e) => {
+                return ImageLimitProbeOutcome {
+                    max_images: None,
+                    error: Some(e),
+                };
+            }
+        }
+    }
+
+    let Some(reject) = first_reject else {
+        // 全部档位都通过：记 64 作为「已确认的下界」。真实上限可能更高，但
+        // 保守值是正确的（少放图 ≠ 误拒），不必再往上加码浪费请求。
+        return ImageLimitProbeOutcome {
+            max_images: IMAGE_PROBE_STEPS.last().copied(),
+            error: None,
+        };
+    };
+
+    // 最小档位就被拒：先试 1 张作基线。连 1 张都被拒，说明拒绝与张数无关
+    // （如图片不被该模型支持），此时绝不能编造一个上限。
+    let mut low = last_ok.unwrap_or(0);
+    let mut high = reject;
+    if low == 0 {
+        if exhausted(started) {
+            return ImageLimitProbeOutcome::out_of_budget(None);
+        }
+        match probe_image_count(target, 1, timeout).await {
+            ImageCountVerdict::Limit(n) => {
+                return ImageLimitProbeOutcome {
+                    max_images: Some(n),
+                    error: None,
+                };
+            }
+            ImageCountVerdict::Accepted => low = 1,
+            ImageCountVerdict::Rejected => {
+                return ImageLimitProbeOutcome {
+                    max_images: None,
+                    error: Some("1 张图片的请求也被拒绝，无法归因".into()),
+                };
+            }
+            ImageCountVerdict::Fatal(e) => {
+                return ImageLimitProbeOutcome {
+                    max_images: None,
+                    error: Some(e),
+                };
+            }
+        }
+    }
+
+    // 不变式：low 已知通过（≥1），high 已知被拒，收敛到最后一个通过值。
+    while high - low > 1 {
+        if exhausted(started) {
+            return ImageLimitProbeOutcome::out_of_budget(Some(low));
+        }
+        let mid = low + (high - low) / 2;
+        match probe_image_count(target, mid, timeout).await {
+            ImageCountVerdict::Limit(n) => {
+                return ImageLimitProbeOutcome {
+                    max_images: Some(n),
+                    error: None,
+                };
+            }
+            ImageCountVerdict::Accepted => low = mid,
+            ImageCountVerdict::Rejected => high = mid,
+            ImageCountVerdict::Fatal(e) => {
+                return ImageLimitProbeOutcome {
+                    max_images: None,
+                    error: Some(e),
+                };
+            }
+        }
+    }
+
+    ImageLimitProbeOutcome {
+        max_images: Some(low),
+        error: None,
+    }
+}
+
 /// `auto` 的通道判定：只发一次 `/responses`，按「404/405 且 body 为空」
 /// 判定网关无该路由。判不出来（鉴权/网络）时返回可读原因。
 pub async fn detect_openai_channel(
@@ -776,5 +916,188 @@ mod tests {
                 "channel {channel:?} must carry exactly 3 images"
             );
         }
+    }
+
+    // ---- 阶梯探测（probe_image_limit） ----
+
+    /// 网关在第一个档位就点名上限：采信它，且不再往上加码。
+    /// `expect(1)` 是这条测试的重点：多问一次就是浪费一轮往返。
+    #[tokio::test]
+    async fn a_named_limit_on_the_first_step_stops_immediately() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"error":{"message":"too many images: maximum allowed for model m is 2, got 4"}}"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = probe_image_limit(
+            &image_target(&server.uri(), ProbeChannel::Chat),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(out.max_images, Some(2));
+        assert_eq!(out.error, None);
+    }
+
+    /// 全部档位都被接受：记 64 作为「探测下界」，而不是继续无限加码。
+    #[tokio::test]
+    async fn all_steps_accepted_caps_at_64() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
+            .mount(&server)
+            .await;
+        let out = probe_image_limit(
+            &image_target(&server.uri(), ProbeChannel::Chat),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(out.max_images, Some(64));
+        assert_eq!(out.error, None);
+    }
+
+    /// 鉴权失败这类「与张数无关」的错误必须中止整轮，不能记成上限。
+    #[tokio::test]
+    async fn a_fatal_stops_with_an_error_and_no_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(r#"{"error":"bad key"}"#))
+            .mount(&server)
+            .await;
+        let out = probe_image_limit(
+            &image_target(&server.uri(), ProbeChannel::Chat),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(out.max_images, None);
+        assert!(
+            out.error.is_some(),
+            "a fatal probe must be recorded as an error"
+        );
+    }
+
+    /// 被拒但错误体不给数字：二分收敛到「最后一个通过的值」，且请求次数有界。
+    #[tokio::test]
+    async fn a_reject_without_a_number_bisects_to_the_last_accepted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server = MockServer::start().await;
+        let counter = hits.clone();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &wiremock::Request| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = String::from_utf8_lossy(&req.body);
+                let n = body.matches(&TINY_PNG_B64[..24]).count();
+                if n <= 3 {
+                    ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n")
+                } else {
+                    ResponseTemplate::new(400)
+                        .set_body_string(r#"{"error":{"message":"too many images in request"}}"#)
+                }
+            })
+            .mount(&server)
+            .await;
+        let out = probe_image_limit(
+            &image_target(&server.uri(), ProbeChannel::Chat),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(out.max_images, Some(3));
+        let n = hits.load(Ordering::SeqCst);
+        assert!(n <= 10, "bisecting must stay bounded, got {n} requests");
+    }
+
+    /// 连 1 张都被拒：与张数无关的拒绝，记无法归因，**不能**编造一个上限。
+    #[tokio::test]
+    async fn a_reject_at_the_very_first_image_is_unattributable() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"error":{"message":"images are not supported for this model"}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let out = probe_image_limit(
+            &image_target(&server.uri(), ProbeChannel::Chat),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(out.max_images, None);
+        assert!(out.error.is_some());
+    }
+
+    /// 总预算耗尽时立停：既不能继续发请求，也不能把「还没试完」当成上限。
+    #[tokio::test]
+    async fn an_exhausted_budget_stops_without_fabricating_a_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
+            .mount(&server)
+            .await;
+        let out = probe_image_limit(
+            &image_target(&server.uri(), ProbeChannel::Chat),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(
+            out.max_images, None,
+            "an exhausted budget must not fabricate the 64 ceiling"
+        );
+        assert!(
+            out.error.is_some(),
+            "an exhausted budget must say why it stopped"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "an already-exhausted budget must not spend a single request"
+        );
+    }
+
+    /// 预算在阶梯中途耗尽：保留已通过的值，别把它丢掉。
+    ///
+    /// 用服务端固定延迟制造「确定性的预算耗尽」：第一次请求耗时 300ms，而总预算
+    /// 只有 100ms，因此跑完第一步（4 张通过）后就必然停手——不依赖机器快慢。
+    #[tokio::test]
+    async fn a_budget_that_runs_out_midway_keeps_the_last_accepted() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+        let out = probe_image_limit(
+            &image_target(&server.uri(), ProbeChannel::Chat),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(
+            out.max_images,
+            Some(4),
+            "the only accepted step (4) must be kept as a conservative lower bound"
+        );
+        let requests = server.received_requests().await.unwrap().len();
+        assert_eq!(
+            requests, 1,
+            "an exhausted budget must stop the ladder, got {requests} requests"
+        );
     }
 }
