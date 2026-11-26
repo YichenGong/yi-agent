@@ -159,9 +159,12 @@ app-server ──审批请求──▶ RpcClient.onApproval
 
 ### 6.1 行的形态
 
-等审批行与 `FinishedRow` 结构相同（整行是热区、标题截断、右侧辅助信息对读屏
-隐藏），差异只有三处：图标 `⏸`、右侧文字固定「待审批」、点击时用的是同一条
-`onOpen(threadId)`。
+等审批行与 `FinishedRow` 结构相同（整行是热区、标题截断），差异有三处：图标
+`⏸`、右侧文字固定「待审批」、点击时用的是同一条 `onOpen(threadId)`。
+
+右侧辅助信息**是否对读屏隐藏，两类条目相反**（见 §6.3）：已完成的相对时间要
+隐藏，等审批的固定标签要朗读。因此共用行外壳必须把它做成参数（
+`IslandRow` 的 `ariaMetaHidden`），不能统一写死。
 
 不复用 `FinishedRow` 本身：它按 `IslandOutcome` 查图标表，而等审批没有 outcome，
 硬塞一个进那个联合类型会让「三种结束状态」这个语义变脏。改为在同一组件内按
@@ -180,14 +183,22 @@ app-server ──审批请求──▶ RpcClient.onApproval
 
 - 图标 `aria-hidden="true"`，与 `✓✗⊘` 一致。
 - 右侧「待审批」是可见文本，读屏会读到，因此不需要额外的 `aria-label`。
+  这与已完成行的相对时间**刻意相反**：相对时间每分钟变一次，进了可访问名会让
+  读屏反复重播整张表，所以对辅助技术隐藏。共用行外壳用 `ariaMetaHidden` 参数
+  表达这个差异——已完成传 `true`，等审批不传（默认朗读）。
 - 整行仍是 `button`，键盘可达。
+
+> 这条容易在重构共享外壳时被抹平：若把 meta 统一设为 `aria-hidden`，读屏用户
+> 只会听到标题，分不出「卡着等你」与「已完成」——恰好废掉本功能存在的理由。
+> `DynamicIsland.test.tsx` 里 `exposes the awaiting label to assistive tech` 与
+> `keeps the finished relative time hidden from assistive tech` 两例互为一组钉子。
 
 ## 7. 会影响到的既有代码
 | 位置 | 改动 |
 |---|---|
 | `desktop/src/lib/island/model.ts` | `IslandInput` 加 `awaitingSince`；`IslandModel` 加 `awaiting`；`buildIslandModel` 三条互斥判据与新排序；`islandModelIsEmpty` 把 `awaiting` 计入非空 |
 | `desktop/src/lib/island/report.ts` | `islandModelsEqual` 比较 `awaiting` |
-| `desktop/src/lib/islandBridge.ts` | 从 `store.peek` 的 view 取 `approval` 并折算 `awaitingSince` |
+| `desktop/src/lib/islandBridge.ts` | 从 `store.peek` 的 view **透传** `awaitingSince`（不读 `approval`、不自造时间戳、不凭 `status` 推断） |
 | `desktop/src/lib/threadStore.ts` | `setApproval` 记录 `awaitingSince`；`clearApproval` 清掉它；**另外三处直接清 `approval` 的分支也要清**（见 §7.1） |
 | `desktop/src-tauri/src/island.rs` | `IslandModel` 加 `awaiting` 字段；`is_empty` 计入它 |
 | `desktop/src/components/FinishedList.tsx` | 改为渲染两类条目（或拆出 `IslandRow` 外壳） |
@@ -201,19 +212,23 @@ Rust 侧只加一个透传字段：判据全部在前端算，Rust 不认识「�
 这是本次最容易漏、且漏了后果最难看的地方：`awaitingSince` 一旦残留，岛会**永远**
 显示一条「待审批」，用户点进去却什么都没有。
 
-`ThreadView.approval` 目前有三条退出路径，全部要同时清 `awaitingSince`：
+`ThreadView.approval` 有四条退出路径，全部要同时清 `awaitingSince`：
 
 | 路径 | 位置 | 何时发生 |
 |---|---|---|
-| 状态帧离开 `awaiting_approval` | `threadStore.ts:251`（`if (n.params.status !== "awaiting_approval") v.approval = null`） | 用户做了决定、审批超时、或这一轮被中断 |
-| 显式清除 | `threadStore.ts:366`（`clearApproval`） | 主窗口提交决定后主动清 |
-| 进入 | `threadStore.ts:349`（`setApproval`） | 收到审批请求，记录时间 |
+| 状态帧离开 `awaiting_approval` | `threadStore.ts:263`（`if (n.params.status !== "awaiting_approval")` 分支里清 `approval` 与 `awaitingSince`） | 用户做了决定、审批超时、或这一轮被中断 |
+| 显式清除 | `threadStore.ts:382`（`clearApproval`） | 主窗口提交决定后主动清 |
+| 连接作废 | `threadStore.ts:445`（`forgetPushStatuses`，遍历全部 view） | sidecar 崩溃重启：审批请求是**一次性**反向阻塞推送，新进程既不重放它、也没有内存 agent 会用状态帧把会话带离 `awaiting_approval` |
 
 `drop(id)` 与 `reset()` 直接删掉整个 view / 清空全部 view，字段随之消失，不必额外处理。
 
-实现上把「记时间」与「清时间」放在同三个位置，并在 `threadStore.test.ts` 各钉一条
-断言（`setApproval` 后有值、三条退出路径后回到 `null`）。若只在 `clearApproval`
-里清，会漏掉第一条——超时或中断后岛会留下一个点不掉的幽灵条目。
+进入时记录时间的是 `setApproval`（`threadStore.ts:367`，仅当 `awaitingSince === null`
+时写，重复推送不重置计时）。
+
+实现上把「记时间」与「清时间」放在对应位置，并在 `threadStore.test.ts` 各钉一条
+断言（`setApproval` 后有值、各条退出路径后回到 `null`）。若只在 `clearApproval`
+里清，会漏掉第一条——超时或中断后岛会留下一个点不掉的幽灵条目；漏掉第三条则
+更糟：崩溃重启后那条审批没有任何东西能把它清掉，只能靠用户拨开关或重启 App。
 
 ## 8. 测试
 

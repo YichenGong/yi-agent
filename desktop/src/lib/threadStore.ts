@@ -418,7 +418,7 @@ export class ThreadStore {
   }
 
   /**
-   * 作废所有「来自推送」的运行状态：宿主进程已死，其推送不再成立。
+   * 作废所有「来自推送」的运行状态与待处理审批：宿主进程已死，其推送不再成立。
    *
    * 侧车退出后新进程对任何会话都不再持有内存 agent（全部退化为冷会话）。
    * `statusSource` 却会活过这次重连：`seed()` 不覆盖 `"live"` 的值，于是一条
@@ -431,8 +431,22 @@ export class ThreadStore {
    * 清 `statusSource` 而非直接改 `status`：清除后 `seed()` 会按下一份
    * `listAll` 快照重新落值，真实仍活着的会话也会随之从 `running` 复位——因为
    * 新进程会把它们真正重建（resume 或首次发送），此后推送再把状态标回 `"live"`。
+   *
+   * `approval` / `awaitingSince` 同样必须一起清，理由与上面**完全一致**，而且
+   * 比状态更严重：审批请求是一次性的反向**阻塞**推送（`turn_driver` 发完即停等
+   * 用户决定，客户端断开就作废本轮），主进程重启后没有任何 `thread/resume` /
+   * `listAll` / `subscribe` 会重放它。留着这条，岛会永久显示一条 `⏸ … 待审批`；
+   * 而 `IslandSnapshot::contains()` 认它，所以点击能跳转，跳进去却没有审批框。
+   * 新进程对那条会话又没有内存 agent，不会再有状态帧把它带离
+   * `awaiting_approval`，于是用户只能靠拨开关或重启 App 才能摆脱它。
+   *
+   * 遍历全部 view：崩溃重启让**所有**会话的审批一起失效，与当前选中哪一个无关。
    */
   forgetPushStatuses(): void {
     this.statusSource.clear();
+    for (const v of this.views.values()) {
+      v.approval = null;
+      v.awaitingSince = null;
+    }
   }
 }
