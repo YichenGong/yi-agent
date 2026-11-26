@@ -22,7 +22,7 @@ import { applyTheme, type Theme } from "../../src/lib/theme";
 import type { AgentTraceRow, ProcessInfo } from "../../src/lib/protocol";
 import type { TraceActionSnapshot } from "../../src/lib/subagentTraceActions";
 import type { TraceSubscriptionSnapshot } from "../../src/lib/subagentTraceSubscription";
-import type { SubagentRow } from "../../src/lib/subagents";
+import { activeSubagentCount, type SubagentRow } from "../../src/lib/subagents";
 import "../../src/index.css";
 
 type Scenario = "long" | "emptyMetadata" | "error" | "children" | "images";
@@ -320,6 +320,7 @@ function Fixture() {
         onTabChange={() => {}}
         onClose={() => {}}
         railRows={railRows}
+        activeCount={activeSubagentCount(railRows)}
         selectedTaskId={selected}
         onOpenTask={(taskId) => mutate({ selected: taskId })}
         traceProps={

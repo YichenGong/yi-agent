@@ -17,7 +17,7 @@ import { SubagentRail } from "./SubagentRail";
 import { ProcessRail } from "./ProcessRail";
 import { ProcessDetail } from "./ProcessDetail";
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
-import { subagentState, type SubagentRow } from "../lib/subagents";
+import type { SubagentRow } from "../lib/subagents";
 import type { ProcessInfo } from "../lib/protocol";
 import {
   clampPanelWidth,
@@ -33,6 +33,7 @@ export function ThreadDetailPanel({
   onTabChange,
   onClose,
   railRows,
+  activeCount,
   selectedTaskId,
   onOpenTask,
   traceProps,
@@ -45,6 +46,14 @@ export function ThreadDetailPanel({
   onClose: () => void;
   /** 本会话的子 agent 卡片列表。 */
   railRows: SubagentRow[];
+  /**
+   * 这批行里还在跑的数量，由 `App` 算好传进来。
+   *
+   * **不要**在这里重新过滤：状态栏入口显示的是同一个数，两处各自算一遍就必然
+   * 有机会分叉（入口曾在旁支视图里硬置 0，于是同一批子 agent 在入口写「N」、
+   * 在 Tab 栏写「active/N」）。计数只有一个来源，判据在 `activeSubagentCount`。
+   */
+  activeCount: number;
   /** 正在下钻的任务；为 null 时「子 agent」Tab 显示卡片列表。 */
   selectedTaskId: string | null;
   onOpenTask: (taskId: string) => void;
@@ -118,8 +127,7 @@ export function ThreadDetailPanel({
     }`;
 
   // 有活跃子 agent 时 Tab 栏也要能看出来：栏收起时那是状态栏入口的事，
-  // 栏展开时用户眼睛在 Tab 栏上（spec §4.1）。
-  const activeCount = railRows.filter((r) => subagentState(r.state).active).length;
+  // 栏展开时用户眼睛在 Tab 栏上（spec §4.1）。数与入口共用 `activeCount` 属性。
 
   return (
     <aside

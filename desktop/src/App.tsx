@@ -71,7 +71,12 @@ import {
   wireTotalsToTotals,
   wireUsageToUsage,
 } from "./lib/protocol";
-import { childrenOf, parentOf, subagentState, SubagentRailStore } from "./lib/subagents";
+import {
+  activeSubagentCount,
+  childrenOf,
+  parentOf,
+  SubagentRailStore,
+} from "./lib/subagents";
 import { traceTargetKey } from "./lib/subagentTraceSubscription";
 import {
   DEFAULT_TAG_NAMES,
@@ -3541,15 +3546,18 @@ export default function App() {
     })();
 
   /**
-   * 状态栏入口上要显示的活跃子 agent 数量。
+   * 右侧详情栏（「子 agent」Tab 栏）与状态栏入口共用的同一份行与活跃计数。
    *
-   * 与 Tab 栏同一判据（`subagentState(...).active`）：栏收起时那颗入口图标是用户
-   * 唯一能感知「后台还在跑」的地方，判据若与栏内不一致，两处会给出不同答案。
+   * 栏收起时那颗入口图标是用户唯一能感知「后台还在跑」的地方，所以两处的数字
+   * **必须**出自同一个判据。这里算一次，`ThreadDetailPanel` 只按 props 渲染，
+   * 不再自己过滤一遍——否则任一处的分支（例如早先入口在旁支视图硬置 0）都会让
+   * 同一批子 agent 在入口显示「N」、在 Tab 栏显示「active/N」。
+   *
+   * 旁支视图下也**不**特殊处理：面板显示的本来就是父会话的行（旁支里
+   * `sess.currentId` 仍是父），入口若单独回退到总数或 0，同样会与栏内打架。
    */
-  const panelActiveChildren =
-    activeSide !== null
-      ? 0
-      : sess.railRows.filter((r) => subagentState(r.state).active).length;
+  const panelRailRows = sess.railRows;
+  const panelActiveChildren = activeSubagentCount(panelRailRows);
 
   /**
    * 状态栏里的会话标识（spec §4.1：只借**已有**文本位）。
@@ -4267,7 +4275,7 @@ export default function App() {
                         );
                     }}
                     className={`flex items-center gap-1 rounded p-1 hover:bg-raised/50 hover:text-fg ${
-                      sess.railRows.length > 0
+                      panelRailRows.length > 0
                         ? "text-fg-muted"
                         : "text-fg-subtle"
                     } ${sess.panelOpen ? "bg-raised/40" : ""}`}
@@ -4290,11 +4298,11 @@ export default function App() {
                       <>
                         <SubagentStatusIcon state="running" size="sm" />
                         <span className="text-xs tabular-nums">
-                          {panelActiveChildren}/{sess.railRows.length}
+                          {panelActiveChildren}/{panelRailRows.length}
                         </span>
                       </>
-                    ) : sess.railRows.length > 0 ? (
-                      <span className="text-xs tabular-nums">{sess.railRows.length}</span>
+                    ) : panelRailRows.length > 0 ? (
+                      <span className="text-xs tabular-nums">{panelRailRows.length}</span>
                     ) : null}
                   </button>
                 ) : null
@@ -4313,7 +4321,8 @@ export default function App() {
               tab={sess.detailTab}
               onTabChange={changeDetailTab}
               onClose={() => closeSubagentPanel()}
-              railRows={railStore.get(sess.currentId)}
+              railRows={panelRailRows}
+              activeCount={panelActiveChildren}
               selectedTaskId={trace.view.selected?.taskId ?? null}
               onOpenTask={(taskId) => openSubagentTask(sess.currentId!, taskId)}
               traceProps={

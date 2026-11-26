@@ -86,6 +86,8 @@ const baseProps = {
   onTabChange: () => {},
   onClose: () => {},
   railRows: [],
+  // 计数由 `App` 算好传进来（与状态栏入口同源），面板不再自己过滤。
+  activeCount: 0,
   selectedTaskId: null,
   onOpenTask: () => {},
   traceProps: null,
@@ -165,7 +167,9 @@ describe("ThreadDetailPanel", () => {
         railRow("b", "waiting_for_permission"),
         railRow("c", "completed"),
       ];
-      render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} />);
+      render(
+        <ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} activeCount={2} />,
+      );
 
       const tab = screen.getByRole("tab", { name: /子 agent/ });
       expect(tab.textContent).toContain("2/3");
@@ -177,7 +181,9 @@ describe("ThreadDetailPanel", () => {
 
     it("shows just the total once every child has settled", () => {
       const rows = [railRow("a", "completed"), railRow("b", "failed")];
-      render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} />);
+      render(
+        <ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} activeCount={0} />,
+      );
 
       const tab = screen.getByRole("tab", { name: /子 agent/ });
       expect(tab.textContent).toContain("子 agent 2");

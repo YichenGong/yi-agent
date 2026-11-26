@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  activeSubagentCount,
   applyChildrenUpdated,
   childrenOf,
   isFinished,
@@ -31,6 +32,28 @@ const child = (
   objective: `objective of ${taskId}`,
   lastStep,
   usage: ZERO_USAGE,
+});
+
+describe("activeSubagentCount", () => {
+  it("counts exactly the rows the state table calls active", () => {
+    const rows = applyChildrenUpdated([
+      child("a", "running"),
+      child("b", "waiting_for_permission"),
+      child("c", "queued"),
+      child("d", "completed"),
+      child("e", "failed"),
+    ]);
+    // 与表同一判据：入口与 Tab 栏都调它，不各自过滤一遍。
+    expect(activeSubagentCount(rows)).toBe(3);
+    expect(activeSubagentCount(rows)).toBe(
+      rows.filter((r) => subagentState(r.state).active).length,
+    );
+  });
+
+  it("answers zero for an empty rail and for a fully settled one", () => {
+    expect(activeSubagentCount([])).toBe(0);
+    expect(activeSubagentCount(applyChildrenUpdated([child("a", "completed")]))).toBe(0);
+  });
 });
 
 describe("subagents folding", () => {

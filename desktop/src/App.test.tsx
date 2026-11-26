@@ -4032,6 +4032,43 @@ describe("App 会话详情栏的开合", () => {
     expect(icon!.getAttribute("data-variant")).toBe("ring");
   });
 
+  /**
+   * 入口与 Tab 栏是同一批子 agent 的两个视图，数字必须一致。
+   *
+   * 旁支视图是这条不变量最容易破的地方：那时 `sess.currentId` 仍是父会话，栏里
+   * 显示的也仍是父的行，可是入口曾在 `activeSide !== null` 时硬置 0，于是回退到
+   * 总数（「3」）而 Tab 栏写着「2/3」——同一批任务，两个答案。这条把两边一起钉住。
+   */
+  it("旁支视图下入口与 Tab 栏给出同一个活跃数", async () => {
+    state.sideSupported = true;
+    state.sideInstanceId = "host-test";
+    state.dataSources["agent/children/list"] = () => ({
+      children: [
+        { taskId: "task-1", objective: "整理日志", state: "running", lastStep: null },
+        { taskId: "task-2", objective: "写报告", state: "waiting_for_permission", lastStep: null },
+        { taskId: "task-3", objective: "已完成", state: "completed", lastStep: null },
+      ],
+    });
+    state.dataSources["agent/trace/watch"] = () => ({ rows: [], highWaterId: 0 });
+    render(<App />);
+
+    const entry = await screen.findByLabelText("会话详情面板");
+    fireEvent.click(entry);
+    const tab = await screen.findByRole("tab", { name: /子 agent/ });
+    await waitFor(() => expect(tab.textContent).toContain("2/3"));
+
+    // 进旁支：栏**不会**收起（它显示的是父会话的子 agent，spec §4.1 的入口也
+    // 仍挂在状态栏上）。
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/side" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+
+    // 两边仍是同一句话：活跃/总数，而不是一边「2/3」、一边只剩总数「3」。
+    expect(entry.textContent).toContain("2/3");
+    expect(screen.getByRole("tab", { name: /子 agent/ }).textContent).toContain("2/3");
+  });
+
   it("栏宽度可拖拽调整", async () => {
     render(<App />);
     fireEvent.click(await screen.findByLabelText("会话详情面板"));

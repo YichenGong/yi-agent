@@ -121,6 +121,18 @@ export function isFinished(state: string): boolean {
 }
 
 /**
+ * How many of these rows are still working.
+ *
+ * The rail that lists the rows and the status-bar entry that summarises them
+ * are two views of one answer, so the predicate lives here and neither surface
+ * re-derives it — a divergent branch (say, "the entry shows 0 while a side
+ * conversation is on screen") is exactly the bug this prevents.
+ */
+export function activeSubagentCount(rows: SubagentRow[]): number {
+  return rows.filter((row) => subagentState(row.state).active).length;
+}
+
+/**
  * Fold one child into a rail row.
  *
  * A finished child stays in the rail (the user may still want to read what it
