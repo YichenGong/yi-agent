@@ -23,6 +23,7 @@ const PAGES = {
   "stream-live": "/scripts/browser/stream-live.html",
   "subagent-trace": "/scripts/browser/subagent-trace.html",
   "session-completeness": "/scripts/browser/session-completeness.html",
+  "process-panel": "/scripts/browser/process-panel.html",
   "island-idle": "/scripts/browser/island.html",
   "island-running": "/scripts/browser/island.html",
   "island-mixed": "/scripts/browser/island.html",
@@ -39,6 +40,7 @@ const USAGE = `Usage: npm run shot -- (--page <name> | --url <url>) [options]
   --wait-for <css>     Also require this selector before capturing
   --settle <ms>        Extra wait after ready (default 250)
   --out <path>         Override output path (single pass only)
+  --theme <name>       Set document data-theme first (dark | light)
   --allow-blank        Accept an image that is a single flat colour
   --help               Show this text`;
 
@@ -53,6 +55,7 @@ export function parseArgs(argv) {
     settleMs: 250,
     out: null,
     allowBlank: false,
+    theme: null,
     help: false,
   };
   const viewports = [];
@@ -123,6 +126,14 @@ export function parseArgs(argv) {
       case "--allow-blank":
         opts.allowBlank = true;
         break;
+      case "--theme": {
+        const theme = need();
+        if (theme !== "dark" && theme !== "light") {
+          throw new Error(`bad --theme "${theme}", want dark or light`);
+        }
+        opts.theme = theme;
+        break;
+      }
       case "--help":
       case "-h":
         opts.help = true;
@@ -421,6 +432,14 @@ export async function drain(opts, children) {
           mobile: false,
         });
         await delay(50);
+        // Theme is applied by the CLI (not handed to each fixture's probe) so the
+        // same flag works for any page: a light capture on a dark fixture was
+        // previously impossible without a page-specific hook.
+        if (opts.theme !== null) {
+          await cdp.evaluate(
+            `document.documentElement.dataset.theme = ${JSON.stringify(opts.theme)}; true`,
+          );
+        }
         for (const probe of opts.probes) await cdp.evaluate(probe);
         if (opts.probes.length > 0) await delay(150);
         await delay(opts.settleMs);
@@ -512,7 +531,10 @@ function outputPath(opts, viewport) {
       ? opts.target.name
       : new URL(opts.target.url).hostname + new URL(opts.target.url).pathname.replace(/\//g, "_");
   const dir = resolve(repoRoot, ".artifacts/shots");
-  return resolve(dir, `${label}-${viewport.w}x${viewport.h}.png`);
+  // Without the theme in the name, a dark and a light capture of the same page and
+  // viewport would silently overwrite each other.
+  const theme = opts.theme === null ? "" : `-${opts.theme}`;
+  return resolve(dir, `${label}${theme}-${viewport.w}x${viewport.h}.png`);
 }
 
 // `children` is owned by the caller so a signal handler can kill whatever has
