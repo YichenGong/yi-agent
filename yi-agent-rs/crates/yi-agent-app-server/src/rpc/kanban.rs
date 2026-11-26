@@ -21,6 +21,16 @@ pub(crate) async fn handle(
     id: RequestId,
 ) -> anyhow::Result<Flow> {
     match req.method.as_str() {
+        // 哪些项目装了看板。纯只读盘，不碰进程、不碰清单。
+        "kanban/installed" => {
+            let installed = crate::kanban_install::installed_among(&projects_param(&req.params));
+            write_response(
+                state.hub,
+                state.client,
+                ok_response(id, serde_json::json!({ "installed": installed })),
+            )
+            .await?;
+        }
         // 看板：一次取全部卡片，列映射交给前端。
         //
         // 应答永远是 `ok` 信封，`state` 字段区分 `ok` / `unavailable`：
@@ -61,8 +71,30 @@ fn requested_project(state: &AppState<'_>, params: &serde_json::Value) -> Option
     Some(path)
 }
 
+/// 从请求里取 `projects` 列表。非数组、非字符串元素一律丢弃。
+///
+/// 为什么让前端传项目列表：侧栏可能只展示了一部分（分组折叠、附属根），宿主
+/// 不知道该画哪些行。传上来最简单，也避免宿主与侧栏各维护一份列表。
+///
+/// 空列表就是空列表，不退化成「全部项目」：那会让用户从没添加过看板的项目也
+/// 冒出入口，正是这次要消灭的行为。
+fn projects_param(params: &serde_json::Value) -> Vec<PathBuf> {
+    params
+        .get("projects")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
     use serde_json::json;
 
     /// 没有清单时回答 unavailable，且确实是 `ok` 信封——不是错误帧。
@@ -84,6 +116,30 @@ mod tests {
                 .and_then(|v| v.as_str())
                 .map(str::trim),
             Some("")
+        );
+    }
+
+    /// `kanban/installed` 的入参解析：只接受字符串，其它类型与缺失一律忽略。
+    ///
+    /// 这条钉的是**本任务新写的解析**。底层 `installed_among` 的过滤语义由
+    /// `kanban_install` 自己的测试覆盖，不在这里重复。
+    #[test]
+    fn installed_params_skip_non_strings_and_missing_lists() {
+        assert!(projects_param(&json!({})).is_empty());
+        assert!(projects_param(&json!({ "projects": "not-a-list" })).is_empty());
+        assert!(projects_param(&json!({ "projects": [1, null, true] })).is_empty());
+        assert_eq!(
+            projects_param(&json!({ "projects": ["/a", 2, "/b"] })),
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+    }
+
+    /// 空列表不能退化成「所有项目」——那会让侧栏画出全部项目的看板入口。
+    #[test]
+    fn an_empty_project_list_reports_nothing_installed() {
+        assert!(
+            crate::kanban_install::installed_among(&projects_param(&json!({ "projects": [] })))
+                .is_empty()
         );
     }
 }
