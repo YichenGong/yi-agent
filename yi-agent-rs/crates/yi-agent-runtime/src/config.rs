@@ -111,6 +111,12 @@ pub struct RuntimeConfig {
     pub compact_ratio: u32,
     /// 显式声明的上下文窗口（tokens）；`None` = 未声明（阈值用兜底长度算出）。
     pub model_context_length: Option<u32>,
+    /// 单请求图片张数上限（来自条目探测）；`None` = 未探测，不做张数裁剪。
+    ///
+    /// 与字节阈值不同：这是**协议**约束。上游网关按张数直接 400，超了请求根本
+    /// 发不出去，图片再小也没用。取值只能来自实测探测 —— 不猜、不给默认值：
+    /// 猜小了无端丢图，猜大了照样被拒。
+    pub model_max_images: Option<u32>,
     pub compact_user_budget_tokens: usize,
     pub compact_tool_budget_tokens: usize,
     pub yolo: bool,
@@ -473,6 +479,9 @@ impl RuntimeConfig {
                 compact_threshold,
                 compact_ratio,
                 model_context_length,
+                // 只有 `resolve_effective` 会填它：进程启动时还不知道默认条目
+                // 探测到了什么。缺省即「不限」，与上线前逐字一致。
+                model_max_images: None,
                 compact_user_budget_tokens,
                 compact_tool_budget_tokens,
                 yolo,
@@ -562,6 +571,7 @@ pub(crate) fn sample_config() -> RuntimeConfig {
         compact_threshold: 160_000,
         compact_ratio: 80,
         model_context_length: None,
+        model_max_images: None,
         compact_user_budget_tokens: 20_000,
         compact_tool_budget_tokens: 12_000,
         yolo: false,

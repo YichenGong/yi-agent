@@ -6958,6 +6958,7 @@ mod tests {
             compact_threshold: 160_000,
             compact_ratio: 80,
             model_context_length: None,
+            model_max_images: None,
             compact_user_budget_tokens: 8192,
             compact_tool_budget_tokens: 4096,
             yolo: false,

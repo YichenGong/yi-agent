@@ -139,6 +139,11 @@ pub struct AgentConfig {
     pub request_body_hard_limit: usize,
     /// 硬阈值降级时保留原始分辨率的最近图片张数（按不同 path 计）。默认 3。
     pub request_keep_full_images: usize,
+    /// 单请求图片张数上限；`None` = 不限（未探测）。见 `image_projection`。
+    ///
+    /// 与上面两个**字节**阈值不同，这是**协议**约束：上游按张数直接拒绝，
+    /// 图片再小也不管用。取值一律来自实测探测，缺省不猜。
+    pub request_max_images: Option<usize>,
     /// 第 2 级降级用的图片缩放器。`None` = 无法缩放，直接退到占位（第 3 级）。
     ///
     /// 实现放在能依赖图像编解码库的 crate（`yi-agent-tools`）：`core` 不引
@@ -175,6 +180,9 @@ impl Default for AgentConfig {
             request_body_soft_limit: 2 * 1024 * 1024,
             request_body_hard_limit: 8 * 1024 * 1024,
             request_keep_full_images: 3,
+            // 未探测 ⇒ 不限。缺省绝不能被换成某个「合理」张数：猜小了无端丢图，
+            // 猜大了照样被上游拒绝。
+            request_max_images: None,
             image_downscaler: None,
             preserve_thinking: true,
         }
@@ -1475,9 +1483,9 @@ async fn think_phase(
                     soft_limit: effective.request_body_soft_limit,
                     hard_limit: effective.request_body_hard_limit,
                     keep_full_images: effective.request_keep_full_images,
-                    // 单请求图片张数上限由上层配置链注入（Task 7）；此处缺省
-                    // 视为「不限」，与本字段上线前的行为逐字一致。
-                    max_images: None,
+                    // 单请求图片张数上限由配置链注入；缺省（`None`）= 不限，
+                    // 与本字段上线前的行为逐字一致。
+                    max_images: effective.request_max_images,
                 },
                 effective.image_downscaler.as_deref(),
             );
@@ -7298,6 +7306,7 @@ mod tests {
             request_body_soft_limit: 2 * 1024 * 1024,
             request_body_hard_limit: 8 * 1024 * 1024,
             request_keep_full_images: 3,
+            request_max_images: None,
             image_downscaler: None,
             preserve_thinking: true,
         };

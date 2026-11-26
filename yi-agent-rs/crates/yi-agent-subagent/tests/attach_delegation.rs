@@ -191,6 +191,7 @@ fn config_for(repo: &Path) -> yi_agent_runtime::config::RuntimeConfig {
         compact_threshold: 160_000,
         compact_ratio: 80,
         model_context_length: None,
+        model_max_images: None,
         compact_user_budget_tokens: 20_000,
         compact_tool_budget_tokens: 12_000,
         yolo: false,

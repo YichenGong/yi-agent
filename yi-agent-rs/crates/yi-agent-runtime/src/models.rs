@@ -966,6 +966,13 @@ pub fn resolve_effective(
             {
                 out.compact_threshold = length.saturating_mul(out.compact_ratio) / 100;
             }
+            // 图片张数上限来自探测，是**外部事实**而非用户偏好：探测到就照着裁，
+            // 没探到（`limits` 缺省、或探测失败而 `max_images` 为 `None`）就保持
+            // cfg 原值（正常是 `None` = 不限）。这里绝不能给失败探测补一个默认
+            // 张数——那等于用猜测去丢用户的图。
+            if let Some(limit) = entry.limits.as_ref().and_then(|limits| limits.max_images) {
+                out.model_max_images = Some(limit);
+            }
             out
         }
         None => cfg.clone(),
@@ -1955,6 +1962,7 @@ mod resolve_tests {
             compact_threshold: 1000,
             compact_ratio: 80,
             model_context_length: None,
+            model_max_images: None,
             compact_user_budget_tokens: 100,
             compact_tool_budget_tokens: 100,
             yolo: false,
@@ -2266,6 +2274,48 @@ mod resolve_tests {
         let out = resolve_effective(&cfg(), &cat, Some("B"));
         assert_eq!(out.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(out.api_style.as_str(), "responses");
+    }
+
+    #[test]
+    fn resolve_effective_carries_the_image_limit() {
+        let mut cat = catalog();
+        cat.models[1].limits = Some(ModelLimits {
+            max_images: Some(10),
+            probed_at: 1,
+            error: None,
+        });
+        let out = resolve_effective(&cfg(), &cat, Some("B"));
+        assert_eq!(out.model_max_images, Some(10));
+    }
+
+    /// 探测跑过了但**没得出结论**（`max_images: None`，`error` 有原因）⇒ 同样不裁剪。
+    ///
+    /// 这条挡的是最坏的一种「自作聪明」：把「探测失败」当成「上限 0」，于是每张图
+    /// 都被换掉，模型从此完全看不见任何图片。两者在数据上只差一层 `Option`，在这里
+    /// 必须分得清清楚楚。
+    #[test]
+    fn a_failed_image_probe_leaves_the_limit_unset() {
+        let base = cfg();
+        let mut cat = catalog();
+        cat.models[1].limits = Some(ModelLimits {
+            max_images: None,
+            probed_at: 7,
+            error: Some("HTTP 401".into()),
+        });
+        let out = resolve_effective(&base, &cat, Some("B"));
+        assert_eq!(
+            out.model_max_images, None,
+            "a failed probe must not be read as a zero-image limit"
+        );
+        assert_eq!(out.model_max_images, base.model_max_images);
+    }
+
+    /// 条目从未探测 ⇒ 保持 cfg 原值（正常是 `None`）。
+    #[test]
+    fn an_unprobed_entry_leaves_the_limit_alone() {
+        let base = cfg();
+        let out = resolve_effective(&base, &catalog(), Some("A"));
+        assert_eq!(out.model_max_images, base.model_max_images);
     }
 
     #[test]
