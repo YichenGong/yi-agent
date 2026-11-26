@@ -17,7 +17,9 @@ import { SubagentRail } from "./SubagentRail";
 import { ProcessRail } from "./ProcessRail";
 import { ProcessDetail } from "./ProcessDetail";
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
+import { ProcessStatusIcon } from "./ProcessStatusIcon";
 import type { SubagentRow } from "../lib/subagents";
+import { activeProcessCount, aggregateProcessStatus } from "../lib/processes";
 import type { ProcessInfo } from "../lib/protocol";
 import {
   clampPanelWidth,
@@ -137,6 +139,11 @@ export function ThreadDetailPanel({
 
   // 有活跃子 agent 时 Tab 栏也要能看出来：栏收起时那是状态栏入口的事，
   // 栏展开时用户眼睛在 Tab 栏上（spec §4.1）。数与入口共用 `activeCount` 属性。
+  //
+  // 后台进程同理：计数与汇总状态都在这里从同一份列表推出，与状态栏入口同一套
+  // 判据（`activeProcessCount` / `aggregateProcessStatus`），免得两处各说一套。
+  const activeProcesses = activeProcessCount(processProps.processes);
+  const processStatus = aggregateProcessStatus(processProps.processes);
 
   return (
     <aside
@@ -188,10 +195,20 @@ export function ThreadDetailPanel({
             type="button"
             role="tab"
             aria-selected={tab === "processes"}
-            className={tabClass("processes")}
+            className={`flex items-center gap-[3px] ${tabClass("processes")}`}
             onClick={() => onTabChange("processes")}
           >
-            后台进程{processProps.processes.length > 0 ? ` ${processProps.processes.length}` : ""}
+            <span>后台进程</span>
+            {activeProcesses > 0 ? (
+              <>
+                <ProcessStatusIcon status={processStatus} size="sm" />
+                <span className="tabular-nums">
+                  {activeProcesses}/{processProps.processes.length}
+                </span>
+              </>
+            ) : processProps.processes.length > 0 ? (
+              <span className="tabular-nums"> {processProps.processes.length}</span>
+            ) : null}
           </button>
           <button
             type="button"
