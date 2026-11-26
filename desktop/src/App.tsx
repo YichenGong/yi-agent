@@ -44,7 +44,6 @@ import {
 
 import { transportFactory } from "./transportFactory";
 import { ChatView } from "./components/ChatView";
-import { KanbanPanel } from "./components/KanbanPanel";
 import { ProjectKanban } from "./components/ProjectKanban";
 import { SideBackBar } from "./components/SideBackBar";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
@@ -481,11 +480,17 @@ export default function App() {
   /**
    * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
    *
-   * 与「会话页那条折叠看板栏」是两个入口、同一个数据：这里由用户从侧栏
-   * 右键点名打开，占满主区域；折叠栏留在会话正文下方。看板是项目级队列，
-   * 用户想看的是一个项目的板，不是某条会话的板。
+   * 由用户从侧栏右键（或项目下方那条常驻行）点名打开，占满主区域。看板是
+   * 项目级队列，用户想看的是一个项目的板，不是某条会话的板。
    */
   const [kanbanProject, setKanbanProject] = useState<string | null>(null);
+  /**
+   * 哪些项目装了看板（`<项目>/.yi-agent/superpowers-kanban/added.json` 存在）。
+   *
+   * 这是**唯一**的入口判据：未添加的项目不该有任何看板痕迹，也不该起进程。
+   * 从宿主读，不在前端自己推断——推断会与磁盘真相分叉。
+   */
+  const [kanbanAdded, setKanbanAdded] = useState<string[]>([]);
   // 子 agent 暂留区:按对话隔离的折叠状态 + 用户是否收起了它。收起是纯 UI 选择,
   // 不进 store;数据本身仍随通知累积,展开即是当前值。
   const railStore = useRef(new SubagentRailStore()).current;
@@ -1024,6 +1029,75 @@ export default function App() {
   );
 
   /**
+   * 重读「哪些项目装了看板」。
+   *
+   * 只问**侧栏里真实存在的项目**（`sess.groups` 的 workspace），不自行推断（推断
+   * 会与磁盘真相分叉）。用 `groups` 而不是 `workspaces`：看板入口挂在项目组头
+   * 上，而组头来自 `thread/listAll`；`workspace/list` 只是「最近目录」，可能为空
+   * 或缺少登记在册的项目，用它会让入口凭空不出现。
+   *
+   * 读失败就当没有：不显示一个未确认的入口，比显示一个点了会失败的入口好。
+   */
+  const refreshKanbanAdded = useCallback(async () => {
+    const projects = sess.groups.map((group) => group.workspace);
+    if (projects.length === 0) {
+      setKanbanAdded([]);
+      return;
+    }
+    const c = clientRef.current;
+    if (!c) {
+      setKanbanAdded([]);
+      return;
+    }
+    try {
+      const result = await c.request<{ installed?: string[] }>("kanban/installed", {
+        projects,
+      });
+      setKanbanAdded(result.installed ?? []);
+    } catch {
+      setKanbanAdded([]);
+    }
+  }, [sess.groups]);
+
+  /**
+   * 给某个项目装配看板。
+   *
+   * 宿主负责落 `added.json`、写监督清单并拉起该项目的看板进程——**只这一个
+   * 项目**。失败要把原因原样给用户看，否则点了没反应。
+   */
+  const addKanban = async (cwd: string) => {
+    const c = clientRef.current;
+    if (!c) return;
+    try {
+      await c.request("kanban/add", { project: cwd });
+      await refreshKanbanAdded();
+    } catch (e) {
+      setCurrentError(`添加看板失败：${formatError(e)}`);
+      force((v) => v + 1);
+    }
+  };
+
+  /**
+   * 移除某个项目的看板。卡片数据（`board.json` / `inbox/`）**一律保留**。
+   *
+   * 宿主拒绝时（还有卡在跑）必须把它的说明原样展示：只说「失败」的话，用户
+   * 不知道是卡在跑还是别的原因，也就无从处理。
+   */
+  const removeKanban = async (cwd: string) => {
+    const c = clientRef.current;
+    if (!c) return;
+    try {
+      await c.request("kanban/remove", { project: cwd });
+      // 移除的正是当前打开的那个项目时，把看板关掉，别留一块读不到数据的空板。
+      if (kanbanProject === cwd) setKanbanProject(null);
+      await refreshKanbanAdded();
+    } catch (e) {
+      setCurrentError(`移除看板失败：${formatError(e)}`);
+      force((v) => v + 1);
+    }
+  };
+
+  /**
    * `settings/changed` 的订阅接缝。
    *
    * 稳定身份（空依赖）是必须的：它只闭合 `clientRef`，故每次渲染都是同一个函数，
@@ -1090,6 +1164,9 @@ export default function App() {
         const kanbanOn = read("superpowers_kanban");
         setKanbanEnabled(kanbanOn);
         if (!kanbanOn) setKanbanProject(null);
+        // 开关拨开后要立刻知道「哪些项目已经装过」，否则菜单里全是「添加看板」。
+        // 拨关时不必清：未添加列表本就为空的语义由 `kanbanEnabled === true` 门控。
+        if (kanbanOn) void refreshKanbanAdded();
         // 关掉旁问开关时立刻清掉**本地**槽位的旁支视图。宿主那边的 `close_all`
         // 已经把它们都关了，界面上再挂着就是点不动的空壳（点进去只会得到
         // `side_not_found`）。
@@ -1316,6 +1393,16 @@ export default function App() {
   }, []);
 
   /**
+   * 项目列表变化即重读「哪些项目装了看板」。
+   *
+   * 依赖的是 `refreshKanbanAdded`（已闭包 `sess.workspaces`），故新增/移除项目
+   * 会自动重读。开关关着时也读：读取是只读的，且关掉开关后列表不参与渲染。
+   */
+  useEffect(() => {
+    void refreshKanbanAdded();
+  }, [refreshKanbanAdded]);
+
+  /**
    * 页面离开：**尽力**通知一次旁问退出（spec §6.4）。
    *
    * 与上面那条分开：那条只在远端客户端（有本地缓存）时才生效，而旁问的退出
@@ -1404,6 +1491,11 @@ export default function App() {
     id: string,
     opts?: { forceResume?: boolean; recovery?: boolean },
   ) => {
+    // 切会话 = 离开看板。看板是项目级视图、不持有任何会话状态，关掉它不丢数据；
+    // 而"点了会话却停在看板上"会让用户以为点击没生效。
+    // 放在这个唯一入口而不是侧栏每个点击处：旁支切换、搜索跳转、看板卡片跳转
+    // 都复用 `selectThread`，不会漏掉某条路径。
+    if (kanbanProject !== null) setKanbanProject(null);
     const prevId = store.currentId;
     if (prevId !== id) {
       selectionRevision.current += 1;
@@ -3836,6 +3928,10 @@ export default function App() {
                   ? (cwd: string) => setKanbanProject(cwd)
                   : undefined
               }
+              // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
+              kanbanAdded={kanbanEnabled === true ? kanbanAdded : []}
+              onAddKanban={kanbanEnabled === true ? addKanban : undefined}
+              onRemoveKanban={kanbanEnabled === true ? removeKanban : undefined}
               // 侧栏那行要能标出「当前看的就是这个项目的板」。
               activeKanbanProject={kanbanEnabled === true ? kanbanProject : null}
               isMobile={isMobile}
@@ -3870,14 +3966,14 @@ export default function App() {
               </button>
             )}
             {/*
-             项目看板：用户从侧栏右键点名打开时占满主区域。
+             项目看板：用户从侧栏点名打开时占满主区域。
 
-             与会话页的折叠看板栏是同一份数据、两个入口。放在这里而不是塞进
-             会话正文下方，是因为看板属于**项目**：一个项目的板不该跟着某条
-             会话的滚动位置走，也不该在没开会话时无处可看。
+             与会话页的折叠看板栏是同一份数据、两个入口（折叠栏已于 2026-11-26 删除）。
+             放在这里而不是塞进会话正文下方，是因为看板属于**项目**：一个项目的板不该
+             跟着某条会话的滚动位置走，也不该在没开会话时无处可看。
 
-             随手切换会话/旁支时保持打开——用户是来看板的，不是来切会话的。
-             关掉走板头的关闭按钮（见下方 `onClose`）。
+             点击任意会话即离开看板（见 `selectThread` 开头）：用户点了会话就是想看会话。
+             板头的「关闭看板」按钮仍保留，用于"不切会话、只想退出看板"的情形。
             */}
             {kanbanProject !== null && kanbanEnabled === true ? (
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -4057,18 +4153,6 @@ export default function App() {
                       />
                     )}
                   </ErrorBoundary>
-                  {/*
-                   看板面板：开关关着、看板不可用、或还没读到应答时都渲染 null，
-                   会话页与没有这个功能时完全一致。放在转录列内是为了让它待在
-                   对话正文下方，而不是压在输入区上。
-                  */}
-                  {kanbanEnabled === true && (
-                    <KanbanPanel
-                      enabled
-                      call={kanbanCall}
-                      onOpenThread={(threadId) => void selectThread(threadId)}
-                    />
-                  )}
                   {/*
                    会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
                    （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里

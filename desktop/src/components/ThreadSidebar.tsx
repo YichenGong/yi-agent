@@ -169,6 +169,9 @@ export function ThreadSidebar({
   onRemoveWorkspace,
   onBrowse,
   onOpenKanban,
+  kanbanAdded = [],
+  onAddKanban,
+  onRemoveKanban,
   activeKanbanProject = null,
   onOpenSettings,
   onLinkFolder,
@@ -227,6 +230,12 @@ export function ThreadSidebar({
    * 用例与不带看板的宿主行为完全不变。
    */
   onOpenKanban?: (cwd: string) => void;
+  /** 哪些项目装了看板（`added.json` 存在）。为空即没有任何看板入口。 */
+  kanbanAdded?: string[];
+  /** 为某个项目装配看板。缺省即不渲染「添加看板」。 */
+  onAddKanban?: (cwd: string) => void;
+  /** 移除某个项目的看板。缺省即不渲染「移除看板」。 */
+  onRemoveKanban?: (cwd: string) => void;
   /**
    * 当前正打开着哪个项目的看板（绝对路径）。
    *
@@ -1586,19 +1595,54 @@ export function ThreadSidebar({
                 New thread here
               </button>
             )}
-            {!isChild && onOpenKanban && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  closeMenus();
-                  onOpenKanban(g.workspace);
-                }}
-                className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-              >
-                打开看板
-              </button>
-            )}
+            {!isChild && (() => {
+              const added = kanbanAdded.includes(g.workspace);
+              if (!added && !onAddKanban) return null;
+              return (
+                <>
+                  {added ? (
+                    onOpenKanban && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          closeMenus();
+                          onOpenKanban(g.workspace);
+                        }}
+                        className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                      >
+                        打开看板
+                      </button>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeMenus();
+                        onAddKanban?.(g.workspace);
+                      }}
+                      className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                    >
+                      添加看板
+                    </button>
+                  )}
+                  {added && onRemoveKanban && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeMenus();
+                        onRemoveKanban(g.workspace);
+                      }}
+                      className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg-muted hover:bg-raised"
+                    >
+                      移除看板
+                    </button>
+                  )}
+                </>
+              );
+            })()}
             {isChild ? (
               <button
                 type="button"
@@ -1647,7 +1691,7 @@ export function ThreadSidebar({
           这个目录，而不是某个会话。只在主根渲染（附属根没有自己的板），且开关
           关闭时整行不存在（`onOpenKanban` 缺省）。
         */}
-        {!isChild && onOpenKanban && !isCollapsed && (
+        {!isChild && onOpenKanban && kanbanAdded.includes(g.workspace) && !isCollapsed && (
           <button
             type="button"
             data-kanban-row={g.workspace}

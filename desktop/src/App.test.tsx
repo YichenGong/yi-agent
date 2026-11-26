@@ -8973,38 +8973,6 @@ describe("App 灵动岛接线", () => {
   });
 });
 
-describe("App 看板面板", () => {
-  it("开关关闭时会话页没有看板面板，也不发 kanban/board", async () => {
-    render(<App />);
-    await waitFor(() =>
-      expect(screen.getByText("one")).toBeTruthy(),
-    );
-    expect(screen.queryByRole("button", { name: /看板/ })).toBeNull();
-    expect(
-      clients[0].requests.some((r) => r.method === "kanban/board"),
-    ).toBe(false);
-  });
-
-  it("开关打开时出现折叠看板条，展开后显示四列", async () => {
-    state.kanbanFlagEnabled = true;
-    state.dataSources["kanban/board"] = () => ({
-      state: "ok",
-      board: { cards: [{ id: "c1", title: "卡片一", state: "queued" }] },
-    });
-    render(<App />);
-    // 精确到会话页那块面板：侧栏项目下另有一个「看板」入口，只写 /看板/ 会命中它。
-    const toggle = await screen.findByRole("button", {
-      name: /会话页看板面板/,
-    });
-    expect(
-      clients[0].requests.some((r) => r.method === "kanban/board"),
-    ).toBe(true);
-    fireEvent.click(toggle);
-    expect(screen.getByText("卡片一")).toBeTruthy();
-    expect(screen.getByText(/待处理/)).toBeTruthy();
-  });
-});
-
 describe("App 项目看板入口", () => {
   /** 打开某个目录分组的右键菜单。 */
   const openGroupMenu = (ws: string) => {
@@ -9013,155 +8981,113 @@ describe("App 项目看板入口", () => {
     );
   };
 
-  it("开关打开时项目右键有「打开看板」，并带上该项目读板", async () => {
+  it("未添加的项目右键只有「添加看板」，且没有常驻行", async () => {
     state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/board"] = () => ({
-      state: "ok",
-      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
-    });
+    state.dataSources["kanban/installed"] = () => ({ installed: [] });
     render(<App />);
     await waitFor(() =>
       expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
     );
 
     openGroupMenu("/proj");
-    fireEvent.click(screen.getByText("打开看板"));
-
-    expect(await screen.findByText("项目卡")).toBeTruthy();
-    // 项目级看板必须点名项目；不点名就读到宿主自己的目录（永远 unavailable）。
-    expect(clients[0].requests).toContainEqual({
-      method: "kanban/board",
-      params: { project: "/proj" },
-    });
-  });
-
-  it("开关关闭时项目右键没有「打开看板」", async () => {
-    state.kanbanFlagEnabled = false;
-    state.groupWorkspaces = ["/proj"];
-    render(<App />);
-    await waitFor(() =>
-      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
-    );
-
-    openGroupMenu("/proj");
+    expect(screen.getByText("添加看板")).toBeTruthy();
     expect(screen.queryByText("打开看板")).toBeNull();
-  });
-
-  it("在设置里拨开开关后，右键立刻长出「打开看板」，无需重启", async () => {
-    // 开关初始关闭，同时让 flags/set 之后 flags/list 回读为开——真实宿主
-    // 会落盘，mock 必须照做。
-    state.kanbanFlagEnabled = false;
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/board"] = () => ({
-      state: "ok",
-      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
-    });
-    render(<App />);
-    await waitFor(() =>
-      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
-    );
-
-    // 拨之前：没有入口。
-    openGroupMenu("/proj");
-    expect(screen.queryByText("打开看板")).toBeNull();
-    fireEvent.keyDown(document.body, { key: "Escape" });
-
-    // 在设置里拨开。
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    const checkbox = (await screen.findByRole("checkbox", {
-      name: "superpowers_kanban 开关",
-    })) as HTMLInputElement;
-    fireEvent.click(checkbox);
-    // mock 宿主把新值写回，下一次 flags/list 读到的就是开。
-    state.kanbanFlagEnabled = true;
-    await waitFor(() => expect(clients[0].requests).toContainEqual(
-      expect.objectContaining({ method: "flags/set" }),
-    ));
-
-    // 拨之后：入口已经在，且能打开项目看板。
-    await waitFor(() => {
-      openGroupMenu("/proj");
-      expect(screen.queryByText("打开看板")).not.toBeNull();
-    });
-  });
-
-  it("开关打开时项目目录下方有常驻「看板」行，可点开该项目的板", async () => {
-    state.kanbanFlagEnabled = true;
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/board"] = () => ({
-      state: "ok",
-      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
-    });
-    render(<App />);
-    await waitFor(() =>
-      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
-    );
-
-    // 常驻行挂在组头之下，不需要右键就能看见。
-    const row = document.querySelector<HTMLElement>(
-      '[data-kanban-row="/proj"]',
-    );
-    expect(row).not.toBeNull();
-    fireEvent.click(row!);
-
-    expect(await screen.findByText("项目卡")).toBeTruthy();
-    expect(clients[0].requests).toContainEqual({
-      method: "kanban/board",
-      params: { project: "/proj" },
-    });
-  });
-
-  it("看板打开时那一行标出当前选中，关闭后取消", async () => {
-    state.kanbanFlagEnabled = true;
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
-    render(<App />);
-    await waitFor(() =>
-      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
-    );
-
-    const row = () =>
-      document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
-    expect(row()!.getAttribute("aria-current")).toBeNull();
-
-    fireEvent.click(row()!);
-    await waitFor(() => expect(row()!.getAttribute("aria-current")).toBe("page"));
-
-    fireEvent.click(screen.getByText("关闭看板"));
-    await waitFor(() => expect(row()!.getAttribute("aria-current")).toBeNull());
-  });
-
-  it("开关关闭时项目目录下方没有看板行", async () => {
-    state.kanbanFlagEnabled = false;
-    state.groupWorkspaces = ["/proj"];
-    render(<App />);
-    await waitFor(() =>
-      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
-    );
     expect(document.querySelector('[data-kanban-row="/proj"]')).toBeNull();
   });
 
-  it("点「关闭看板」回到会话页", async () => {
+  it("已添加的项目右键有「打开看板」与「移除看板」，并出现常驻行", async () => {
     state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/board"] = () => ({
-      state: "ok",
-      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
-    });
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    openGroupMenu("/proj");
+    expect(screen.getByText("打开看板")).toBeTruthy();
+    expect(screen.getByText("移除看板")).toBeTruthy();
+  });
+
+  it("点「添加看板」发 kanban/add 并点名项目", async () => {
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: [] });
     render(<App />);
     await waitFor(() =>
       expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
     );
 
     openGroupMenu("/proj");
-    fireEvent.click(screen.getByText("打开看板"));
+    fireEvent.click(screen.getByText("添加看板"));
+
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "kanban/add",
+        params: { project: "/proj" },
+      }),
+    );
+  });
+
+  it("移除被拒时把宿主的说明展示出来", async () => {
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/remove"] = () => {
+      throw new Error("还有 1 张卡在运行：正在跑。请先让它们结束再移除看板。");
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    openGroupMenu("/proj");
+    fireEvent.click(screen.getByText("移除看板"));
+
+    expect(await screen.findByText(/还有 1 张卡在运行/)).toBeTruthy();
+  });
+
+  it("全局开关关着时，未添加的项目右键没有看板项", async () => {
+    state.kanbanFlagEnabled = false;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: [] });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    openGroupMenu("/proj");
+    expect(screen.queryByText("添加看板")).toBeNull();
+    expect(screen.queryByText("打开看板")).toBeNull();
+  });
+
+  it("打开项目看板后点另一条会话，直接看到会话内容", async () => {
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    // 打开看板
+    fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
     expect(await screen.findByText("项目卡")).toBeTruthy();
 
-    fireEvent.click(screen.getByText("关闭看板"));
+    // 点另一条会话（夹具里默认有 "one"）
+    fireEvent.click(screen.getByText("one"));
+
+    // 看板必须消失，会话内容可见。
     await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
-    expect(screen.getByText("one")).toBeTruthy();
+    expect(screen.queryByText("关闭看板")).toBeNull();
   });
 });
 

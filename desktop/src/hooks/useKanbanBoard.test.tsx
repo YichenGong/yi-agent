@@ -1,10 +1,17 @@
 /** @vitest-environment jsdom */
-import { act, renderHook, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { renderHook, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useKanbanBoard } from "./useKanbanBoard";
 
 describe("useKanbanBoard", () => {
+  // 假定时器必须在每个用例后恢复：若某个用例在中途断言失败，它自己那行
+  // `vi.useRealTimers()` 就不会执行，泄漏出去的假定时器会让后面的用例集体超时，
+  // 把一条真实失败放大成四条。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("开关关闭时不发任何请求", () => {
     const call = vi.fn().mockResolvedValue({ state: "unavailable", detail: "x" });
     renderHook(() => useKanbanBoard({ enabled: false, call }));
@@ -24,12 +31,22 @@ describe("useKanbanBoard", () => {
     await waitFor(() => expect(result.current.payload?.state).toBe("unavailable"));
   });
 
-  it("默认折叠；toggle 能展开", () => {
-    const call = vi.fn().mockResolvedValue({ state: "ok", board: {} });
-    const { result } = renderHook(() => useKanbanBoard({ enabled: true, call }));
-    expect(result.current.expanded).toBe(false);
-    act(() => result.current.toggle());
-    expect(result.current.expanded).toBe(true);
+  it("启用后无需任何展开动作就开始定时重读", async () => {
+    vi.useFakeTimers();
+    const call = vi.fn().mockResolvedValue({ state: "ok", board: { cards: [] } });
+    const { unmount } = renderHook(() =>
+      useKanbanBoard({ enabled: true, call, intervalMs: 1000 }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(call).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(call).toHaveBeenCalledTimes(2);
+
+    unmount();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(call).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
   });
 
   it("开关关掉后停止请求", async () => {
