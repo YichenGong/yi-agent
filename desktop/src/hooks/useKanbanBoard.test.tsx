@@ -49,17 +49,19 @@ describe("useKanbanBoard", () => {
     vi.useRealTimers();
   });
 
-  it("开关关掉后停止请求", async () => {
+  it("开关关掉后停止请求，并清空已读到的板", async () => {
     const call = vi.fn().mockResolvedValue({ state: "ok", board: {} });
-    const { rerender } = renderHook(
+    const { rerender, result } = renderHook(
       ({ enabled }) => useKanbanBoard({ enabled, call, intervalMs: 10 }),
       { initialProps: { enabled: true } },
     );
-    await waitFor(() => expect(call).toHaveBeenCalled());
+    await waitFor(() => expect(result.current.payload).not.toBeNull());
     rerender({ enabled: false });
     const count = call.mock.calls.length;
     await new Promise((r) => setTimeout(r, 60));
     expect(call.mock.calls.length).toBe(count);
+    // 关闭时必须清空：留着上一次的板会在下次打开时先闪一帧旧数据。
+    expect(result.current.payload).toBeNull();
   });
 
   it("指定项目时把项目带给宿主", async () => {

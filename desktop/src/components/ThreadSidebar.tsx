@@ -1696,8 +1696,9 @@ export function ThreadSidebar({
             type="button"
             data-kanban-row={g.workspace}
             /*
-              无障碍名要与会话页折叠条（文本「看板」）区分开：两处都叫「看板」
-              时，读屏与测试都选不准目标。这里点明它打开的是什么。
+              无障碍名点明它打开的是什么（「打开 X 的看板」），这样读屏与测试都能
+              准确选中目标。<span> 里的文本是「看板」，只在行内可见，不构成名称歧义
+              ——会话页那条折叠看板栏已于 2026-11-26 删除，现在只剩这一处入口。
             */
             aria-label={`打开 ${basename(g.workspace)} 的看板`}
             aria-current={activeKanbanProject === g.workspace ? "page" : undefined}
