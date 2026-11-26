@@ -2257,3 +2257,384 @@ fn startup_migrates_legacy_model_keys_into_the_catalog() {
             .contains("\nMODEL_API_KEY=sk-old")
     );
 }
+
+/// 带 `n` 张图的用户消息。图片块无 `path`（不进去重路径，只受张数上限约束）。
+fn user_message_with_images(n: usize) -> yi_agent_core::Message {
+    let mut message = yi_agent_core::Message::user("看看这些图");
+    for index in 0..n {
+        message.content.push(yi_agent_core::ContentBlock::Image {
+            source: yi_agent_core::ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: format!("payload-{index}"),
+            },
+            detail: yi_agent_core::ImageDetail::High,
+            path: None,
+        });
+    }
+    message
+}
+
+/// 起一个真实 driver：会话里 `images` 张图，`request_max_images` 显式设为 `initial_cap`。
+///
+/// 基线必须**显式**给定。`AgentConfig::default()` 的张数缺省是 `Some(3)`，若沿用
+/// 它，测试就分不清「命令生效了」和「默认值本来就是这么大」——实测过一次：把
+/// 命令里的赋值改坏后，断言仍然看到 3，直到把基线设成 `None` 才暴露。
+fn spawn_driver_with_images(
+    images: usize,
+    initial_cap: Option<usize>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    mpsc::Sender<crate::session::SessionCommand>,
+    mpsc::Sender<crate::session::TurnPrompt>,
+    mpsc::Receiver<TurnEvent>,
+    Arc<std::sync::Mutex<Vec<usize>>>,
+) {
+    let (turn_tx, turn_rx) = mpsc::channel::<TurnEvent>(16);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r); // 本测试不看 writer 输出
+    let (hub, client) = test_hub(server_w);
+
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(crate::thread_store::ThreadStore::new(store_dir.path()));
+    std::mem::forget(store_dir); // 必须活到 driver 结束
+
+    let (prompt_tx, prompt_rx) = mpsc::channel::<crate::session::TurnPrompt>(8);
+    let (_interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
+    let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(8);
+    let (session_tx, session_rx) = mpsc::channel::<crate::session::SessionCommand>(8);
+
+    let counts: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // 自己装配 agent 而不是复用 `build_test_agent_with_provider`：后者的配置由
+    // `AgentConfig::default()` 决定，而本测试**必须**从指定的基线出发。改了
+    // `built.config` 也没用——agent 持有的是自己那份 clone。
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(ImageCountingProvider {
+        counts: Arc::clone(&counts),
+    });
+    let agent_config = yi_agent_core::AgentConfig {
+        model: crate::test_support::TEST_MODEL.to_string(),
+        request_max_images: initial_cap,
+        ..yi_agent_core::AgentConfig::default()
+    };
+    assert_eq!(
+        agent_config.request_max_images, initial_cap,
+        "the harness must start from the cap this test asked for"
+    );
+    let mut session = yi_agent_core::Session::new();
+    session.replace_messages(vec![user_message_with_images(images)]);
+    let agent = yi_agent_core::Agent::new(
+        Arc::clone(&provider),
+        Arc::new(yi_agent_core::ToolRegistry::new()),
+        agent_config.clone(),
+    )
+    .with_session(session);
+    assert_eq!(
+        agent.config().request_max_images,
+        initial_cap,
+        "the built agent must carry the requested baseline cap, not a default"
+    );
+
+    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(
+        "thread-hot-image-limit".into(),
+        agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(5),
+        Arc::new(AtomicU64::new(0)),
+        None,
+        store,
+        ThreadSession::new_status(),
+        provider,
+        agent_config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        std::env::temp_dir(),
+        None,
+        yi_agent_tools::SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        ),
+        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+        None,
+    ));
+
+    (handle, session_tx, prompt_tx, turn_rx, counts)
+}
+
+/// 一轮的 prompt；图片在会话里，故这里不带块。
+fn plain_prompt(turn_id: &str) -> crate::session::TurnPrompt {
+    crate::session::TurnPrompt {
+        turn_id: turn_id.into(),
+        prompt: "继续".into(),
+        activate: None,
+        attachments: Vec::new(),
+        image_blocks: Vec::new(),
+        image_refs: Vec::new(),
+        display_text: "继续".into(),
+        lead_request_id: None,
+    }
+}
+
+fn recorded_image_counts(counts: &Arc<std::sync::Mutex<Vec<usize>>>) -> Vec<usize> {
+    counts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 探测出的图片上限经真实 driver 生效，且**确实是它**在起作用。
+///
+/// 断言链：基线不限 → 第一轮 9 张（证明基线真的是不限，不是别处的默认值）
+/// → 投命令 → 第二轮 5 张。少了第一轮那个断言，命令失效时只要默认值恰好 ≤ 5
+/// 测试就会假绿（实测过）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hot_image_limit_applies_to_the_next_turn() {
+    const UPPER: usize = 5;
+    const IMAGES: usize = 9;
+    let (handle, session_tx, prompt_tx, mut turn_rx, counts) =
+        spawn_driver_with_images(IMAGES, None);
+
+    // 第一轮：基线不限，9 张应原样发出。
+    prompt_tx.send(plain_prompt("turn-1")).await.unwrap();
+    let event = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+        .await
+        .expect("the first turn must finish")
+        .expect("the turn channel must stay open");
+    assert!(
+        matches!(event, TurnEvent::Finished { .. }),
+        "the first turn must finish normally"
+    );
+    assert_eq!(
+        recorded_image_counts(&counts).first().copied(),
+        Some(IMAGES),
+        "with no cap the request must carry every image"
+    );
+
+    // 投递热生效命令。无回执，故以「下一轮结果」为观测点。
+    session_tx
+        .send(crate::session::SessionCommand::HotApplyImageLimit {
+            max_images: UPPER as u32,
+        })
+        .await
+        .unwrap();
+    // 给 driver 一个空闲窗口去消费这条命令。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 第二轮：必须按新上限裁剪。
+    prompt_tx.send(plain_prompt("turn-2")).await.unwrap();
+    let event = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+        .await
+        .expect("the second turn must finish")
+        .expect("the turn channel must stay open");
+    assert!(
+        matches!(event, TurnEvent::Finished { .. }),
+        "the second turn must finish normally"
+    );
+
+    let counts = recorded_image_counts(&counts);
+    assert!(
+        counts.len() >= 2,
+        "expected two provider calls, saw {counts:?}"
+    );
+    assert_eq!(
+        counts[1], UPPER,
+        "the second request must be capped at the probed limit {UPPER}, saw {counts:?}"
+    );
+
+    handle.abort();
+}
+
+/// 记录图片块数，并让**第一次对话调用**停在调用中途，直到测试放行。
+///
+/// 这是覆盖「忙时路径」的唯一办法：命令只有在 turn 真的还在跑的时候才会进
+/// `pending_session_command`。用一个秒回的 provider，等测试观察到第一次调用时
+/// 那一轮早已结束，命令走的是空闲路径——实测过，把忙时分支改成 panic 也抓不到。
+struct GatedImageCountingProvider {
+    counts: Arc<std::sync::Mutex<Vec<usize>>>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    first_call_taken: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for GatedImageCountingProvider {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
+        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
+            return Ok(futures::stream::iter(vec![
+                E::TextDelta("t".into()),
+                E::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ])
+            .boxed());
+        }
+        let images = req
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|block| matches!(block, yi_agent_core::ContentBlock::Image { .. }))
+            .count();
+        self.counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(images);
+
+        if !self
+            .first_call_taken
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // 本轮就卡在这里，直到测试确认命令已投递再放行。
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+
+        Ok(futures::stream::iter(vec![
+            E::TextDelta("ok".into()),
+            E::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ])
+        .boxed())
+    }
+}
+
+/// **忙时**投递的热生效命令：不打断本轮，且本轮落盘后被应用，下一轮按新上限。
+///
+/// 与 `a_hot_image_limit_does_not_disturb_a_running_turn` 的区别是这条真的让
+/// 第一轮卡在 provider 里，因此命令必然落到 `turn_driver.rs` 的
+/// `pending_session_command` 分支。断言链：第一轮 9 张 → 忙时投 5 → 第二轮 5 张。
+/// 若忙时分支被改成 panic、或暂存后被丢弃，`counts` 都会是 `[9, 9]`。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
+    const UPPER: usize = 5;
+    const IMAGES: usize = 9;
+
+    let counts: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(GatedImageCountingProvider {
+        counts: Arc::clone(&counts),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        first_call_taken: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(16);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, client) = test_hub(server_w);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(crate::thread_store::ThreadStore::new(store_dir.path()));
+    std::mem::forget(store_dir);
+
+    let (prompt_tx, prompt_rx) = mpsc::channel::<crate::session::TurnPrompt>(8);
+    let (_interrupt_tx, interrupt_rx) = mpsc::channel::<String>(8);
+    let (_interject_tx, interject_rx) = mpsc::channel::<InterjectionRequest>(8);
+    let (session_tx, session_rx) = mpsc::channel::<crate::session::SessionCommand>(8);
+
+    let agent_config = yi_agent_core::AgentConfig {
+        model: crate::test_support::TEST_MODEL.to_string(),
+        // 基线不限：第一轮必须发出全部 9 张，否则分不清命令有没有用。
+        request_max_images: None,
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let mut session = yi_agent_core::Session::new();
+    session.replace_messages(vec![user_message_with_images(IMAGES)]);
+    let agent = yi_agent_core::Agent::new(
+        Arc::clone(&provider) as Arc<dyn yi_agent_core::Provider>,
+        Arc::new(yi_agent_core::ToolRegistry::new()),
+        agent_config.clone(),
+    )
+    .with_session(session);
+
+    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(
+        "thread-hot-image-limit-busy".into(),
+        agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(5),
+        Arc::new(AtomicU64::new(0)),
+        None,
+        store,
+        ThreadSession::new_status(),
+        Arc::clone(&provider) as Arc<dyn yi_agent_core::Provider>,
+        agent_config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        std::env::temp_dir(),
+        None,
+        yi_agent_tools::SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        ),
+        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+        None,
+    ));
+
+    // 第一轮起来并卡在 provider 里。
+    prompt_tx.send(plain_prompt("turn-busy")).await.unwrap();
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the first turn must reach its provider call");
+
+    // 此刻 turn 真的在跑：命令必然落到忙时分支。
+    session_tx
+        .send(crate::session::SessionCommand::HotApplyImageLimit {
+            max_images: UPPER as u32,
+        })
+        .await
+        .unwrap();
+    // 给 driver 的内层 select 一个机会把它收下。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    provider.release.notify_one();
+
+    let event = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+        .await
+        .expect("the in-flight turn must finish after release")
+        .expect("the turn channel must stay open");
+    assert!(
+        matches!(event, TurnEvent::Finished { .. }),
+        "the in-flight turn must finish normally"
+    );
+
+    // 第二轮：暂存的命令已在本轮落盘后应用。
+    prompt_tx.send(plain_prompt("turn-after")).await.unwrap();
+    let next = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
+        .await
+        .expect("the follow-up turn must finish")
+        .expect("the turn channel must stay open");
+    assert!(
+        matches!(next, TurnEvent::Finished { .. }),
+        "the follow-up turn must finish normally"
+    );
+
+    let counts = recorded_image_counts(&counts);
+    assert_eq!(
+        counts,
+        vec![IMAGES, UPPER],
+        "the mid-turn command must be stored and applied at the turn boundary: {counts:?}"
+    );
+
+    handle.abort();
+}
