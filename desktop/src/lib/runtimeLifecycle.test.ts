@@ -266,9 +266,43 @@ describe("what the banner says", () => {
     expect(summary.cannotRestartReason).toContain("cannot verify");
   });
 
+  /**
+   * `controlOnly` is a runtime that can still be switched but must not run tasks.
+   * Offering the restart is the whole point of that class, so tightening
+   * `canRestart` to "verified evidence" must not take it away.
+   */
+  it("still offers a restart for a runtime whose protocol only supports control", () => {
+    const summary = summarise(status({ compatibility: "controlOnly" }));
+    expect(summary.canRestart).toBe(true);
+    expect(summary.cannotRestartReason).toBeNull();
+  });
+
   it("never claims compatibility for an unidentified runtime", () => {
     const summary = summarise(status({ compatibility: "unknown", message: null }));
     expect(summary.message).toContain("could not be identified");
+  });
+
+  /**
+   * The shell distinguishes "still starting" from "nobody answered" in `message`.
+   * The banner said "cannot be restarted from here" for both, which turned a first
+   * launch -- a runtime that had not been asked yet -- into a broken-runtime report.
+   * A starting runtime must keep telling the user it is starting, and must not
+   * explain why a restart is unavailable: there is nothing wrong to explain.
+   */
+  it("does not report a starting runtime as unidentified", () => {
+    const summary = summarise(
+      status({
+        compatibility: "unknown",
+        localRestartAvailable: false,
+        lifecycleManaged: false,
+        message:
+          "the background runtime for this project is still starting; this version banner will update once it answers",
+      }),
+    );
+    expect(summary.message).toContain("still starting");
+    expect(summary.message).not.toContain("could not be identified");
+    expect(summary.cannotRestartReason ?? "").not.toContain("could not be identified");
+    expect(summary.canRestart).toBe(false);
   });
 
   it("has a distinct sentence per compatibility class", () => {

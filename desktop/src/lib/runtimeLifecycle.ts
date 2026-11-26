@@ -130,6 +130,14 @@ function shouldShowBannerRaw(status: RuntimeStatusView): boolean {
 export interface StatusSummary {
   /** What the user sees as "current". */
   currentVersion: string | null;
+  /**
+   * What to render where the current version would go when there is none.
+   *
+   * Derived here rather than written in the component: the two cases are different
+   * claims -- "this runtime is unidentified" versus "it has not answered yet" --
+   * and a component that hard-coded one of them overrode the shell's own words.
+   */
+  headline: string;
   /** What the user sees as "expected". */
   expectedVersion: string | null;
   /** True only when comparable version evidence says the runtime is older. */
@@ -166,8 +174,14 @@ export function summarise(status: RuntimeStatusView): StatusSummary {
     // `unknown` first: this runtime could not be identified at all, so nothing may
     // be asserted about who started it. Falling through to the legacy sentence
     // would state a fact about a process nobody managed to read.
+    //
+    // A runtime that is still starting is also `unknown`, and the shell says so in
+    // `message`. It gets no reason at all: nothing failed, so a sentence explaining
+    // why the restart is impossible would describe a problem that does not exist.
     status.compatibility === "unknown"
-      ? "this runtime could not be identified, so it cannot be restarted from here"
+      ? preparing(status)
+        ? null
+        : "this runtime could not be identified, so it cannot be restarted from here"
       : // A legacy runtime is not ours to switch: it may be shared with a version of
         // yi-agent that knows nothing about this protocol, so "restart" would mean
         // killing someone else's process.
@@ -179,15 +193,46 @@ export function summarise(status: RuntimeStatusView): StatusSummary {
             ? "this build cannot verify the runtime it would switch to"
             : null;
 
+  // A restart needs *positive* evidence, not merely the absence of an objection.
+  // Reading "no reason given" as permission is how a runtime that had not been
+  // asked anything would offer to restart itself. The two classes that can be
+  // switched are the ones that answered *and* differ: a compatible mismatch, and a
+  // runtime whose business protocol is too old to run tasks but still speaks the
+  // control protocol.
+  const restartProvable =
+    (status.compatibility === "compatibleMismatch" || status.compatibility === "controlOnly") &&
+    status.lifecycleManaged &&
+    status.localRestartAvailable &&
+    status.expectedBuildId !== null;
+
   return {
     currentVersion: current,
+    headline: (status.message ?? "").length > 0 && preparing(status)
+      ? // The shell already explains that this runtime is starting; repeating
+        // "could not be identified" here would contradict it.
+        "This project's runtime"
+      : "The background runtime could not be identified",
     expectedVersion: expected,
     currentIsOlder,
     visible,
-    canRestart: visible && cannotRestartReason === null,
+    canRestart: visible && restartProvable && cannotRestartReason === null,
     cannotRestartReason,
     message: describeStatus(status),
   };
+}
+
+/**
+ * Whether the shell is still starting this project's runtime.
+ *
+ * Read from `message` because that is the only channel the two views share: the
+ * app-server's view and this shell's view are separate structs pinned to one
+ * generated TypeScript type, and adding a field to say "not ready yet" would change
+ * the wire shape of a read-only status the store already documents. The shell owns
+ * this exact sentence (see `PREPARING_MESSAGE`), so it is a value this codebase
+ * controls, not third-party text.
+ */
+function preparing(status: RuntimeStatusView): boolean {
+  return (status.message ?? "").toLowerCase().includes("still starting");
 }
 
 /** Compares dotted numeric versions; non-numeric tails compare as strings. */
