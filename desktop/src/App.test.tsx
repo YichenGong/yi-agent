@@ -6415,6 +6415,47 @@ describe("App 后台进程接线", () => {
   const readCount = () =>
     clients[0].requests.filter((r) => r.method === "process/read").length;
 
+  /**
+   * 状态栏那颗入口是栏收起时唯一能看出「后台还在跑」的地方。
+   *
+   * 它曾只反映子 agent：只有后台进程在跑时入口一片安静，用户以为没有东西在动。
+   * 下面两条把「只有进程」与「进程 + 子 agent 并存」两种组合钉住。
+   */
+  it("状态栏入口没有子 agent 时也能看到后台进程在跑", async () => {
+    state.processes = [runningProcess];
+    render(<App />);
+    const entry = await screen.findByLabelText("会话详情面板");
+
+    // 面板仍收着：入口自己带着进程图标与活跃/总数。
+    await waitFor(() => expect(entry.textContent).toContain("1/1"));
+    const icon = entry.querySelector("[data-process-status-icon]");
+    expect(icon).not.toBeNull();
+    expect(icon!.getAttribute("data-variant")).toBe("ring");
+    // 没有子 agent，就不该凭空多出一个子 agent 环。
+    expect(entry.querySelector("[data-subagent-status-icon]")).toBeNull();
+  });
+
+  it("状态栏入口同时显示活跃子 agent 与活跃后台进程", async () => {
+    state.processes = [runningProcess];
+    state.dataSources["agent/children/list"] = () => ({
+      children: [
+        { taskId: "task-1", objective: "整理日志", state: "running", lastStep: null },
+        { taskId: "task-2", objective: "已完成", state: "completed", lastStep: null },
+      ],
+    });
+    render(<App />);
+    const entry = await screen.findByLabelText("会话详情面板");
+
+    await waitFor(() => expect(entry.textContent).toContain("1/2"));
+    expect(entry.querySelector("[data-subagent-status-icon]")).not.toBeNull();
+    // 进程那一段是独立的图标 + 活跃数，不并进子 agent 的分子分母（spec §4.2：
+    // 子 agent 在跑时进程只报活跃条数，两个「分子/分母」并排会读成四个数字）。
+    await waitFor(() =>
+      expect(entry.querySelector("[data-process-status-icon]")).not.toBeNull(),
+    );
+    expect(entry.textContent).toContain("·1");
+  });
+
   it("shows the process tab and lists a process reported by process/list", async () => {
     state.processes = [runningProcess];
     render(<App />);
@@ -6467,7 +6508,7 @@ describe("App 后台进程接线", () => {
     await waitFor(() => expect(readCount()).toBeGreaterThan(0));
     expect(await screen.findByText(/ready on 3000/)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /关闭进程详情/ }));
+    fireEvent.click(screen.getByRole("button", { name: /返回进程列表/ }));
     const settled = readCount();
     // 轮询间隔 500ms:等 1.2s;若清理没生效,计数必然增长。
     await new Promise((r) => setTimeout(r, 1200));

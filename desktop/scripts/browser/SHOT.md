@@ -36,6 +36,18 @@ npm run shot -- --page transcript-window --viewport 900x932,1280x800 --full-page
 | `transcript-window` | `window.probe` |
 | `session-completeness` | `window.displayProbe` |
 | `subagent-trace` | `window.traceProbe` |
+| `process-panel` | `window.processProbe` |
+
+## 主题：`--theme dark|light`
+
+`--theme` 由 CLI 自己设 `document.documentElement.dataset.theme`，所以任何 fixture 都能用，
+不需要页面自带你切主题的钩子。输出名会自动带上主题（`<page>-<theme>-<WxH>.png`），否则
+同一页同一视口的深浅两张图会写到同一个路径、后一张静默覆盖前一张。
+
+```sh
+npm run shot -- --page process-panel --theme dark  --viewport 1200x760
+npm run shot -- --page process-panel --theme light --viewport 1200x760
+```
 
 ## 两个容易踩的坑
 
