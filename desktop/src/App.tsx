@@ -480,7 +480,8 @@ export default function App() {
   /**
    * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
    *
-   * 由用户从侧栏右键（或项目下方那条常驻行）点名打开，占满主区域。看板是
+   * 由用户从侧栏右键（或项目下方那条常驻行）点名打开，占满主区域（会话页里
+   * 那条折叠看板栏已于 2026-11-26 删除，这是桌面端唯一的看板视图）。看板是
    * 项目级队列，用户想看的是一个项目的板，不是某条会话的板。
    */
   const [kanbanProject, setKanbanProject] = useState<string | null>(null);
@@ -1037,9 +1038,15 @@ export default function App() {
    * 或缺少登记在册的项目，用它会让入口凭空不出现。
    *
    * 读失败就当没有：不显示一个未确认的入口，比显示一个点了会失败的入口好。
+   *
+   * 读的是 `sess.groupsRef` 而不是 `sess.groups`，因此本函数依赖数组为空、身份
+   * 稳定。这一点是必须的：`flagsCall` 的依赖数组也是空的，它在用户于设置里
+   * 拨开开关时会调用本函数。若这里闭包的是渲染期的 `sess.groups`，`flagsCall`
+   * 捕获的永远是首帧那一版（那时分组通常还是空数组），拨开开关后就会把
+   * 已添加项目全部判成未添加——右键菜单清一色「添加看板」。
    */
   const refreshKanbanAdded = useCallback(async () => {
-    const projects = sess.groups.map((group) => group.workspace);
+    const projects = sess.groupsRef.current.map((group) => group.workspace);
     if (projects.length === 0) {
       setKanbanAdded([]);
       return;
@@ -1057,7 +1064,7 @@ export default function App() {
     } catch {
       setKanbanAdded([]);
     }
-  }, [sess.groups]);
+  }, []);
 
   /**
    * 给某个项目装配看板。
@@ -1393,14 +1400,16 @@ export default function App() {
   }, []);
 
   /**
-   * 项目列表变化即重读「哪些项目装了看板」。
+   * `thread/listAll` 的分组变化时重读「哪些项目装了看板」。
    *
-   * 依赖的是 `refreshKanbanAdded`（已闭包 `sess.workspaces`），故新增/移除项目
-   * 会自动重读。开关关着时也读：读取是只读的，且关掉开关后列表不参与渲染。
+   * 这里必须显式依赖 `sess.groups`：`refreshKanbanAdded` 读的是 `groupsRef`、
+   * 身份稳定（依赖数组为空），只依赖它是不会在分组变化时重跑的。`sess.workspaces`
+   * （`workspace/list`）不参与：入口挂在组头上，而组头只来自 `thread/listAll`。
+   * 开关关着时也读：读取是只读的，且关掉开关后列表不参与渲染。
    */
   useEffect(() => {
     void refreshKanbanAdded();
-  }, [refreshKanbanAdded]);
+  }, [refreshKanbanAdded, sess.groups]);
 
   /**
    * 页面离开：**尽力**通知一次旁问退出（spec §6.4）。
@@ -3966,14 +3975,13 @@ export default function App() {
               </button>
             )}
             {/*
-             项目看板：用户从侧栏点名打开时占满主区域。
+             项目看板：用户从侧栏点名打开时占满主区域。这是桌面端**唯一**的看板视图
+             （会话页里那条折叠看板栏已于 2026-11-26 删除）。放在这里而不是塞进会话
+             正文下方，是因为看板属于**项目**：一个项目的板不该跟着某条会话的滚动位置
+             走，也不该在没开会话时无处可看。
 
-             与会话页的折叠看板栏是同一份数据、两个入口（折叠栏已于 2026-11-26 删除）。
-             放在这里而不是塞进会话正文下方，是因为看板属于**项目**：一个项目的板不该
-             跟着某条会话的滚动位置走，也不该在没开会话时无处可看。
-
-             点击任意会话即离开看板（见 `selectThread` 开头）：用户点了会话就是想看会话。
-             板头的「关闭看板」按钮仍保留，用于"不切会话、只想退出看板"的情形。
+             点击任意会话即离开看板（见 `selectThread` 开头）：用户点了会话就是想看
+             会话。板头的「关闭看板」按钮用于"不切会话、只想退出看板"的情形。
             */}
             {kanbanProject !== null && kanbanEnabled === true ? (
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
