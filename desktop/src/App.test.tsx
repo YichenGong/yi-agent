@@ -9064,6 +9064,31 @@ describe("App 项目看板入口", () => {
     expect(screen.queryByText("添加看板")).toBeNull();
     expect(screen.queryByText("打开看板")).toBeNull();
   });
+
+  it("打开项目看板后点另一条会话，直接看到会话内容", async () => {
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    // 打开看板
+    fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
+    expect(await screen.findByText("项目卡")).toBeTruthy();
+
+    // 点另一条会话（夹具里默认有 "one"）
+    fireEvent.click(screen.getByText("one"));
+
+    // 看板必须消失，会话内容可见。
+    await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
+    expect(screen.queryByText("关闭看板")).toBeNull();
+  });
 });
 
 describe("App 模块收集", () => {

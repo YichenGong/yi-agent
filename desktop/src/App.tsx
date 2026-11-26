@@ -1491,6 +1491,11 @@ export default function App() {
     id: string,
     opts?: { forceResume?: boolean; recovery?: boolean },
   ) => {
+    // 切会话 = 离开看板。看板是项目级视图、不持有任何会话状态，关掉它不丢数据；
+    // 而"点了会话却停在看板上"会让用户以为点击没生效。
+    // 放在这个唯一入口而不是侧栏每个点击处：旁支切换、搜索跳转、看板卡片跳转
+    // 都复用 `selectThread`，不会漏掉某条路径。
+    if (kanbanProject !== null) setKanbanProject(null);
     const prevId = store.currentId;
     if (prevId !== id) {
       selectionRevision.current += 1;
@@ -3961,14 +3966,14 @@ export default function App() {
               </button>
             )}
             {/*
-             项目看板：用户从侧栏右键点名打开时占满主区域。
+             项目看板：用户从侧栏点名打开时占满主区域。
 
-             与会话页的折叠看板栏是同一份数据、两个入口。放在这里而不是塞进
-             会话正文下方，是因为看板属于**项目**：一个项目的板不该跟着某条
-             会话的滚动位置走，也不该在没开会话时无处可看。
+             与会话页的折叠看板栏是同一份数据、两个入口（折叠栏已于 2026-11-26 删除）。
+             放在这里而不是塞进会话正文下方，是因为看板属于**项目**：一个项目的板不该
+             跟着某条会话的滚动位置走，也不该在没开会话时无处可看。
 
-             随手切换会话/旁支时保持打开——用户是来看板的，不是来切会话的。
-             关掉走板头的关闭按钮（见下方 `onClose`）。
+             点击任意会话即离开看板（见 `selectThread` 开头）：用户点了会话就是想看会话。
+             板头的「关闭看板」按钮仍保留，用于"不切会话、只想退出看板"的情形。
             */}
             {kanbanProject !== null && kanbanEnabled === true ? (
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
