@@ -4,6 +4,7 @@ import { isIos, isRemoteClient } from "./lib/platform";
 import { type StorageLike, storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
 import { SearchBar } from "./components/SearchBar";
+import { SessionErrorBanner } from "./components/SessionErrorBanner";
 import {
   useTranscriptSearch,
   SEARCH_DEBOUNCE_MS,
@@ -77,6 +78,7 @@ import {
   parentOf,
   SubagentRailStore,
 } from "./lib/subagents";
+import { activeProcessCount, aggregateProcessStatus } from "./lib/processes";
 import { traceTargetKey } from "./lib/subagentTraceSubscription";
 import {
   DEFAULT_TAG_NAMES,
@@ -144,6 +146,7 @@ import { RuntimeStartupNotice } from "./components/RuntimeStartupNotice";
 import { RuntimeActivationNotice } from "./components/RuntimeActivationNotice";
 import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
 import { SubagentStatusIcon } from "./components/SubagentStatusIcon";
+import { ProcessStatusIcon } from "./components/ProcessStatusIcon";
 import { ACQUIRE_FAILED_REASON, startupIssueReason } from "./lib/runtimeStartupIssue";
 import { wantedProjects } from "./lib/runtimeLease";
 import { subscribeDragDrop } from "./lib/dragDropSubscribe";
@@ -3701,6 +3704,16 @@ export default function App() {
   const panelActiveChildren = activeSubagentCount(panelRailRows);
 
   /**
+   * 后台进程的同一对数字：活跃条数与汇总状态。
+   *
+   * 与子 agent 同理，入口与 Tab 栏必须读同一份判据（`activeProcessCount` /
+   * `aggregateProcessStatus`）。入口此前只反映子 agent，于是「没有子 agent、只有
+   * 后台进程在跑」时它一片安静——用户以为没东西在动，spec §4.2 要求它也说这句话。
+   */
+  const panelActiveProcesses = activeProcessCount(proc.processes);
+  const panelProcessStatus = aggregateProcessStatus(proc.processes);
+
+  /**
    * 状态栏里的会话标识（spec §4.1：只借**已有**文本位）。
    *
    * 只标三件事：我在旁支、它只读、怎么回去。父的审批状态也在这里简述一句——
@@ -4079,16 +4092,9 @@ export default function App() {
                         // 旁支的正文是服务端的只读快照，**剥掉**图片与附件：
                         // 旁支不能调 `image/read`，也不该把父的字节流进来。
                         items={sideItemsForChat(conversation.view.items)}
-                        // 只放**这一轮**的失败（服务端在帧里给的）。操作失败
-                        // （关不掉、Stop 没发出去）属于「我刚才那一下」的反馈，
-                        // 统一走输入框上方那一条；两处都写会把同一句话说两遍。
-                        error={
-                          conversation.view.error !== null
-                            ? conversation.view.error.message ||
-                              conversation.view.error.reason ||
-                              "旁问这一轮失败了"
-                            : null
-                        }
+                        // 只放**这一轮**的失败（服务端在帧里给的）；UI 展示已统一
+                        // 停靠在输入框上方（SessionErrorBanner），此处不再在转录流末尾重复渲染。
+                        error={null}
                         // 旁支没有「重试」语义：它的正文来自快照，失败只说明
                         // 这一轮没答完，没有可以重放的请求。
                         retrying={null}
@@ -4125,7 +4131,7 @@ export default function App() {
                     ) : (
                       <ChatView
                         items={current?.session.items ?? []}
-                        error={current?.session.lastError ?? null}
+                        error={null}
                         retrying={current?.session.retrying ?? null}
                         threadId={sess.currentId}
                         // 稳定的 `imageCall`（见上），别在这里内联箭头：它会进
@@ -4254,6 +4260,33 @@ export default function App() {
                     )}
                   </p>
                 )}
+                {/*
+                 会话错误提示条：固定停靠在输入卡片正上方，而不是混在聊天记录最底端。
+                 无论当前处于顶部还是正在翻阅历史，错误都立刻可见，且支持复制与手动关闭。
+                */}
+                <SessionErrorBanner
+                  message={
+                    conversation.kind === "side"
+                      ? conversation.view.error !== null
+                        ? conversation.view.error.message ||
+                          conversation.view.error.reason ||
+                          "旁问这一轮失败了"
+                        : null
+                      : conversation.kind === "main"
+                        ? (current?.session.lastError ?? null)
+                        : null
+                  }
+                  onDismiss={
+                    conversation.kind === "main" && current?.session.lastError
+                      ? () => {
+                          if (current) {
+                            current.session.lastError = null;
+                            force((v) => v + 1);
+                          }
+                        }
+                      : undefined
+                  }
+                />
                 <MessageInput
                   // 侧栏里「这一轮在跑」指**当前显示的那条**会话在跑。
                   turnActive={
@@ -4457,7 +4490,7 @@ export default function App() {
                         );
                     }}
                     className={`flex items-center gap-1 rounded p-1 hover:bg-raised/50 hover:text-fg ${
-                      panelRailRows.length > 0
+                      panelRailRows.length > 0 || proc.processes.length > 0
                         ? "text-fg-muted"
                         : "text-fg-subtle"
                     } ${sess.panelOpen ? "bg-raised/40" : ""}`}
@@ -4473,8 +4506,8 @@ export default function App() {
                       <path d="M12.2 5.8 14.4 8l-2.2 2.2V5.8Z" />
                     </svg>
                     {/*
-                      收起时也要能看出后台有子 agent 在跑：有活跃的就在图标旁放一个
-                      迷你旋转环 + `活跃/总数`，全部结束只剩总数（spec §4.1）。
+                      收起时也要能看出后台有东西在跑：有活跃的就在图标旁放一个迷你
+                      状态图标 + `活跃/总数`，全部结束只剩总数（spec §4.1）。
                     */}
                     {panelActiveChildren > 0 ? (
                       <>
@@ -4485,6 +4518,29 @@ export default function App() {
                       </>
                     ) : panelRailRows.length > 0 ? (
                       <span className="text-xs tabular-nums">{panelRailRows.length}</span>
+                    ) : null}
+                    {/*
+                      后台进程这一段（spec §4.2）：子 agent 也在跑时，进程只报活跃
+                      条数（``2/3 · 1``）——两个分子分母并排会读成四个数字；只有
+                      进程时它才带自己的分母，因为此时它是唯一的信息源。
+                    */}
+                    {panelActiveProcesses > 0 ? (
+                      <>
+                        {panelRailRows.length > 0 && (
+                          <span aria-hidden="true" className="text-fg-faint">
+                            ·
+                          </span>
+                        )}
+                        <ProcessStatusIcon status={panelProcessStatus} size="sm" />
+                        <span className="text-xs tabular-nums">
+                          {panelActiveChildren > 0
+                            ? panelActiveProcesses
+                            : `${panelActiveProcesses}/${proc.processes.length}`}
+                        </span>
+                      </>
+                    ) : panelRailRows.length === 0 && proc.processes.length > 0 ? (
+                      // 两者都没活跃：沿用原有行为，退回到「有多少条历史」。
+                      <span className="text-xs tabular-nums">{proc.processes.length}</span>
                     ) : null}
                   </button>
                 ) : null

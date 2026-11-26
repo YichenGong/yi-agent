@@ -22,6 +22,17 @@ export interface ThreadView {
   /** 服务端权威的完成水位（epoch 毫秒）；0 = 从未完成过回合。 */
   lastCompletedAt: number;
   approval: ApprovalRequest | null;
+  /**
+   * 审批请求到达的本地时刻；`null` = 没有审批在等。
+   *
+   * 为什么记本地时间：协议里的审批请求不带创建时刻，而排序需要「卡了多久」。
+   * 后果是重启后计时归零、排序可能重排一次——不影响显示与否（spec §4.4）。
+   *
+   * 必须与 `approval` 同生共死：只在 `clearApproval` 里清会漏掉「状态帧离开
+   * awaiting_approval」（审批超时、用户决定、本轮中断都走那条），于是岛会留下
+   * 一条点进去什么都没有的「待审批」。
+   */
+  awaitingSince: number | null;
   /** 会话身份信息；`model_ref` 为会话的模型引用（null = 跟随全局默认）。 */
   info: { cwd: string; model: string; model_ref: string | null } | null;
   /** 服务端权威权限模式；null = 未知,勿当作 normal。 */
@@ -104,6 +115,7 @@ export class ThreadStore {
       lastReadAt: 0,
       lastCompletedAt: 0,
       approval: null,
+      awaitingSince: null,
       info: null,
       mode: null,
       reasoningEffort: null,
@@ -248,7 +260,10 @@ export class ThreadStore {
       if (n.params.status === "idle") v.session.clearTurn();
       // 离开 awaiting_approval（决定 / 超时 / 中断）即清掉可能残留的审批框，
       // 否则超时后前端会留下一个点不掉的模态。
-      if (n.params.status !== "awaiting_approval") v.approval = null;
+      if (n.params.status !== "awaiting_approval") {
+        v.approval = null;
+        v.awaitingSince = null;
+      }
       return true;
     }
     if (n.method === "thread/delegationStatus/updated") {
@@ -346,7 +361,10 @@ export class ThreadStore {
   }
 
   setApproval(r: ApprovalRequest): void {
-    this.view(r.params.thread_id).approval = r;
+    const v = this.view(r.params.thread_id);
+    v.approval = r;
+    // 同一请求重复推送不重置计时：否则岛上的排序会在每次重推时跳动。
+    if (v.awaitingSince === null) v.awaitingSince = Date.now();
   }
 
   /**
@@ -363,7 +381,10 @@ export class ThreadStore {
 
   clearApproval(threadId: string): void {
     const v = this.views.get(threadId);
-    if (v) v.approval = null;
+    if (v) {
+      v.approval = null;
+      v.awaitingSince = null;
+    }
   }
 
   /** 待确认、且不是当前查看的 thread（供全局横幅）。 */
@@ -397,7 +418,7 @@ export class ThreadStore {
   }
 
   /**
-   * 作废所有「来自推送」的运行状态：宿主进程已死，其推送不再成立。
+   * 作废所有「来自推送」的运行状态与待处理审批：宿主进程已死，其推送不再成立。
    *
    * 侧车退出后新进程对任何会话都不再持有内存 agent（全部退化为冷会话）。
    * `statusSource` 却会活过这次重连：`seed()` 不覆盖 `"live"` 的值，于是一条
@@ -410,8 +431,22 @@ export class ThreadStore {
    * 清 `statusSource` 而非直接改 `status`：清除后 `seed()` 会按下一份
    * `listAll` 快照重新落值，真实仍活着的会话也会随之从 `running` 复位——因为
    * 新进程会把它们真正重建（resume 或首次发送），此后推送再把状态标回 `"live"`。
+   *
+   * `approval` / `awaitingSince` 同样必须一起清，理由与上面**完全一致**，而且
+   * 比状态更严重：审批请求是一次性的反向**阻塞**推送（`turn_driver` 发完即停等
+   * 用户决定，客户端断开就作废本轮），主进程重启后没有任何 `thread/resume` /
+   * `listAll` / `subscribe` 会重放它。留着这条，岛会永久显示一条 `⏸ … 待审批`；
+   * 而 `IslandSnapshot::contains()` 认它，所以点击能跳转，跳进去却没有审批框。
+   * 新进程对那条会话又没有内存 agent，不会再有状态帧把它带离
+   * `awaiting_approval`，于是用户只能靠拨开关或重启 App 才能摆脱它。
+   *
+   * 遍历全部 view：崩溃重启让**所有**会话的审批一起失效，与当前选中哪一个无关。
    */
   forgetPushStatuses(): void {
     this.statusSource.clear();
+    for (const v of this.views.values()) {
+      v.approval = null;
+      v.awaitingSince = null;
+    }
   }
 }

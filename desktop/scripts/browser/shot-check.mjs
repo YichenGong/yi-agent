@@ -59,6 +59,33 @@ try {
   assert.ok(fullSize.w > 400, `full-page width must follow content, not viewport (got ${fullSize.w})`);
   console.log(`PASS full-page width follows content: ${fullSize.w}`);
 
+  // `--theme` is applied by the CLI, so it must work on any fixture without that
+  // page exposing a theme hook. The filename has to carry the theme as well:
+  // otherwise a dark and a light capture of the same page and viewport write to
+  // the same path and the second silently replaces the first.
+  const darkOut = resolve(outDir, "dark.png");
+  await shot(["--page", "process-panel", "--theme", "dark", "--viewport", "400x300", "--out", darkOut]);
+  const lightOut = resolve(outDir, "light.png");
+  await shot(["--page", "process-panel", "--theme", "light", "--viewport", "400x300", "--out", lightOut]);
+  const darkBytes = await readFile(darkOut);
+  const lightBytes = await readFile(lightOut);
+  assert.ok(darkBytes.length > 4000 && lightBytes.length > 4000, "themed captures must not be blank");
+  assert.ok(!darkBytes.equals(lightBytes), "--theme must actually change what is captured");
+
+  const named = await run(process.execPath, [
+    script, "--page", "process-panel", "--theme", "light", "--viewport", "400x300",
+  ], { cwd: root, timeout: 180_000 });
+  assert.match(named.stdout, /process-panel-light-400x300\.png/, "output name must include the theme");
+  await rm(resolve(root, "..", ".artifacts/shots/process-panel-light-400x300.png"), { force: true });
+  console.log("PASS --theme changes the capture and the output name");
+
+  await assert.rejects(
+    shot(["--page", "process-panel", "--theme", "solarized", "--out", resolve(outDir, "bad-theme.png")]),
+    /bad --theme/,
+    "an unknown theme must be rejected",
+  );
+  console.log("PASS unknown --theme rejected");
+
   const before = (await readdir(outDir)).length;
   await assert.rejects(
     shot(["--page", "no-such-page", "--out", resolve(outDir, "never.png")]),

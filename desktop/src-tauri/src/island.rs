@@ -37,8 +37,19 @@ pub struct IslandRunning {
     pub title: String,
 }
 
+/// 一条等待用户决定的会话。`awaiting_since` 只用于排序，Rust 侧不解释它。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IslandAwaiting {
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    pub title: String,
+    #[serde(rename = "awaitingSince")]
+    pub awaiting_since: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandModel {
+    pub awaiting: Vec<IslandAwaiting>,
     pub running: Vec<IslandRunning>,
     pub finished: Vec<IslandFinished>,
     #[serde(rename = "finishedOverflow")]
@@ -48,7 +59,7 @@ pub struct IslandModel {
 impl IslandModel {
     /// 空模型 = 该把窗口藏起来。
     fn is_empty(&self) -> bool {
-        self.running.is_empty() && self.finished.is_empty()
+        self.awaiting.is_empty() && self.running.is_empty() && self.finished.is_empty()
     }
 }
 
@@ -71,18 +82,49 @@ pub fn apply_model<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     model: IslandModel,
 ) -> tauri::Result<()> {
-    use tauri::{Emitter, EventTarget, Manager};
+    use tauri::Manager;
 
     let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
-        // 窗口由 `ensure_window` 在 setup 时建好；到这里还没有说明创建失败过，
-        // 直接放弃这一帧，不要在这里补建（那会把错误埋进事件循环）。
-        return Ok(());
+        if model.is_empty() {
+            // 空模型 + 没有窗口 = 什么都不用做。不在这里建一扇空窗。
+            return Ok(());
+        }
+        // 有内容却没有窗口 ⇒ 必须补建，不能丢掉这一帧。
+        //
+        // 为什么不能像早先那样直接放弃：窗口此前**只**在 `setup` 里按桌面壳
+        // 自己的 flag 判定创建，而前端上报与否依据的是 **sidecar** 的
+        // `flags/list`。两个二进制是各自独立构建的，构建类型一不一致（实测
+        // 打包结果：`/Applications/yi-agent.app` 的壳是 release、随包的
+        // sidecar 是 dev），壳侧 `is_enabled` 恒为假 ⇒ 永不建窗，前端却看到
+        // 「已开启」⇒ 每帧模型都在这里被静默丢弃。用户看到的就是「开关开着、
+        // 任务在跑、岛有时候出现有时候不出现」——只有等他手动拨一次开关
+        // （走 `island_set_enabled`）才会把窗口建出来。
+        //
+        // 「模型非空」本身就是前端认为功能已开的证据，所以这个时机是自洽的，
+        // 不需要把窗口的生死绑在另一个进程的开关判定上。
+        ensure_window(app)?;
+        let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
+            // 建了还是拿不到：真的失败了（窗口系统拒绝），这一帧只能放弃。
+            return Ok(());
+        };
+        return show_model(app, &window, model);
     };
 
     if model.is_empty() {
         window.hide()?;
         return Ok(());
     }
+
+    show_model(app, &window, model)
+}
+
+/// 把一帧非空模型推给已经存在的窗口并让它可见。
+fn show_model<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    model: IslandModel,
+) -> tauri::Result<()> {
+    use tauri::{Emitter, EventTarget};
 
     // 先推模型再显示：顺序反了会先看到上一帧的旧内容。
     // 窗口真正的尺寸由前端测完通过 `island_resize` 设置（那里也会 `show`），
@@ -307,6 +349,7 @@ pub fn island_state<R: tauri::Runtime>(
         .try_state::<IslandSnapshot>()
         .map(|snapshot| snapshot.current())
         .unwrap_or(IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 0,
@@ -337,6 +380,7 @@ pub fn island_set_enabled<R: tauri::Runtime>(
         // 而岛的窗口已经不存在了。
         if let Some(snapshot) = app.try_state::<IslandSnapshot>() {
             snapshot.record(&IslandModel {
+                awaiting: vec![],
                 running: vec![],
                 finished: vec![],
                 finished_overflow: 0,
@@ -352,6 +396,7 @@ pub struct IslandSnapshot(std::sync::Mutex<IslandModel>);
 impl IslandSnapshot {
     pub fn new() -> Self {
         Self(std::sync::Mutex::new(IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 0,
@@ -371,6 +416,7 @@ impl IslandSnapshot {
         match self.0.lock() {
             Ok(guard) => guard.clone(),
             Err(_) => IslandModel {
+                awaiting: vec![],
                 running: vec![],
                 finished: vec![],
                 finished_overflow: 0,
@@ -383,6 +429,7 @@ impl IslandSnapshot {
             return false;
         };
         guard.running.iter().any(|r| r.thread_id == thread_id)
+            || guard.awaiting.iter().any(|a| a.thread_id == thread_id)
             || guard.finished.iter().any(|f| f.thread_id == thread_id)
     }
 }
@@ -397,11 +444,51 @@ impl Default for IslandSnapshot {
 mod tests {
     use super::*;
 
+    /// 等审批行也是可点的（决策 6：与完成项同一条路径），所以快照校验必须认它。
+    /// 不认的后果是 `island_open_thread` 返回 `unknown thread`，而浮窗侧
+    /// `.catch(() => {})` 静默吞掉——用户点了像坏了一样，比不显示更糟。
+    #[test]
+    fn the_snapshot_accepts_an_awaiting_thread() {
+        let snapshot = IslandSnapshot::new();
+        snapshot.record(&IslandModel {
+            awaiting: vec![IslandAwaiting {
+                thread_id: "p1".into(),
+                title: "P".into(),
+                awaiting_since: 1000,
+            }],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+        assert!(
+            snapshot.contains("p1"),
+            "an awaiting thread is in the model the window shows, so it must pass the gate"
+        );
+    }
+
+    /// 反向：不在模型里的 id 仍要拒绝，守卫不能退化成「永远放行」。
+    #[test]
+    fn the_snapshot_rejects_an_unknown_thread() {
+        let snapshot = IslandSnapshot::new();
+        snapshot.record(&IslandModel {
+            awaiting: vec![IslandAwaiting {
+                thread_id: "p1".into(),
+                title: "P".into(),
+                awaiting_since: 1000,
+            }],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+        assert!(!snapshot.contains("other"));
+    }
+
     /// 浮窗加载后主动拉取：返回的必须是最新记录的那一版，而不是空模型。
     #[test]
     fn the_snapshot_hands_back_the_latest_model() {
         let snapshot = IslandSnapshot::new();
         snapshot.record(&IslandModel {
+            awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "a".into(),
                 title: "A".into(),
@@ -442,9 +529,103 @@ mod tests {
         );
     }
 
+    /// 有内容的模型必须自己把窗口建出来。
+    ///
+    /// 这是一条真实的失败路径的回归测试：「开关开着、任务在跑、岛上什么都没有」。
+    /// 窗口此前只在 `setup` 里按**桌面壳自己的** flag 判定创建，而前端读的是
+    /// **sidecar** 的 `flags/list`——两个二进制构建类型不一致时（实测：
+    /// `/Applications/yi-agent.app` 的壳是 release、带的 sidecar 是 dev），壳侧
+    /// 恒为关、前端恒为开，`apply_model` 就永远落在「没有窗口」这一支，把每一帧
+    /// 模型静默丢掉。只有用户手动拨一次开关（走 `island_set_enabled`）才会建窗，
+    /// 于是表现为「有时候出现有时候不出现」。
+    ///
+    /// 模型能送到这里，本身就是「前端认为功能已开」的证据，所以这里必须补建，
+    /// 而不是依赖某个更早的、可能与前端判据不一致的时机。
+    #[test]
+    fn a_non_empty_model_creates_the_window_it_reports_to() {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        assert!(
+            app.get_webview_window(ISLAND_WINDOW).is_none(),
+            "precondition: no island window yet"
+        );
+
+        apply_model(
+            app.handle(),
+            IslandModel {
+                awaiting: vec![],
+                running: vec![IslandRunning {
+                    thread_id: "a".into(),
+                    title: "A".into(),
+                }],
+                finished: vec![],
+                finished_overflow: 0,
+            },
+        )
+        .expect("apply_model must not fail");
+
+        let window = app
+            .get_webview_window(ISLAND_WINDOW)
+            .expect("a model with content must materialise the island window");
+        assert!(
+            window.is_visible().unwrap_or(false),
+            "the island must be visible once it has content"
+        );
+    }
+
+    /// 空模型不许建窗：否则「开关开着但从没跑过任务」也会留一扇隐形窗口。
+    #[test]
+    fn an_empty_model_does_not_create_a_window() {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        apply_model(
+            app.handle(),
+            IslandModel {
+                awaiting: vec![],
+                running: vec![],
+                finished: vec![],
+                finished_overflow: 0,
+            },
+        )
+        .expect("apply_model must not fail");
+        assert!(
+            app.get_webview_window(ISLAND_WINDOW).is_none(),
+            "nothing to show means no window at all"
+        );
+    }
+
+    /// 只有等审批时岛必须可见：这是本次功能的全部意义。
+    #[test]
+    fn awaiting_alone_is_not_empty() {
+        let model = IslandModel {
+            awaiting: vec![IslandAwaiting {
+                thread_id: "a".into(),
+                title: "A".into(),
+                awaiting_since: 1000,
+            }],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        };
+        assert!(!model.is_empty());
+    }
+
+    /// 前端推来的 JSON 必须能反序列化：字段名以 `awaitingSince` 上线。
+    #[test]
+    fn awaiting_deserialises_from_the_frontend_shape() {
+        let json = r#"{
+            "awaiting":[{"threadId":"a","title":"A","awaitingSince":1000}],
+            "running":[],"finished":[],"finishedOverflow":0
+        }"#;
+        let model: IslandModel = serde_json::from_str(json).expect("must parse");
+        assert_eq!(model.awaiting.len(), 1);
+        assert_eq!(model.awaiting[0].awaiting_since, 1000);
+    }
+
     #[test]
     fn an_empty_model_is_empty() {
         let model = IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 0,
@@ -455,6 +636,7 @@ mod tests {
     #[test]
     fn running_alone_is_not_empty() {
         let model = IslandModel {
+            awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "a".into(),
                 title: "A".into(),
@@ -470,6 +652,7 @@ mod tests {
     #[test]
     fn overflow_without_rows_is_still_empty() {
         let model = IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 2,
@@ -526,6 +709,7 @@ mod tests {
         assert!(!snapshot.contains("t1"));
 
         snapshot.record(&IslandModel {
+            awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "t1".into(),
                 title: "A".into(),
@@ -545,6 +729,7 @@ mod tests {
 
         // 模型换掉后旧 id 失效：点的应该是「现在看到的」那一条。
         snapshot.record(&IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 0,
