@@ -249,7 +249,10 @@ try {
     await evaluate("traceProbe.showList()");
     await wait(320);
     const anchored = await evaluate("traceProbe.focusTab(0)");
-    assert.ok(anchored, `header tabs missing at ${width}px`);
+    // A named record, not a bare stack: this assert used to sit outside any check().
+    check(`${width}px: there is a header tab to start tabbing from`, () => {
+      assert.equal(anchored, true, `header tabs missing at ${width}px`);
+    });
     await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
     await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
     await wait(120);
@@ -263,6 +266,17 @@ try {
       assert.ok(ring.outlineWidth >= 2, `tab "${ring.text}" ring is only ${ring.outlineWidth}px`);
       assert.ok(ring.outlineOffset <= 0,
         `tab "${ring.text}" ring offset is ${ring.outlineOffset}px, so it is drawn outside the box`);
+    });
+    check(`${width}px: the tab focus ring reaches 3:1 against what it sits on`, () => {
+      assert.ok(ring !== null, "Tab never landed on a header tab");
+      // SC 1.4.11: a focus indicator is a non-text component and needs 3:1. A grey
+      // ring on a grey surface is painted but not perceivable — that was the bug
+      // (`--line-strong` measured 1.73:1 on `--panel`), so this asserts the
+      // resolved paint, not the class name.
+      assert.ok(ring.ringContrast !== null, "could not resolve the ring colour");
+      assert.ok(ring.ringContrast >= 3,
+        `tab "${ring.text}" focus ring ${ring.outlineColor} on ${ring.background} is ` +
+          `${ring.ringContrast.toFixed(2)}:1, below the 3:1 floor for non-text contrast`);
     });
     check(`${width}px: the tab focus ring is not clipped by the tab strip`, () => {
       assert.ok(ring !== null, "Tab never landed on a header tab");
@@ -469,6 +483,47 @@ try {
   check("scrolling back to the end resumes following", () => {
     assert.equal(resumed.following, true, "following was not resumed");
     assert.ok(resumed.bottomGap <= 4, `bottom gap ${resumed.bottomGap}px`);
+  });
+
+  // ---- the jump-to-latest control ------------------------------------------
+  //
+  // Its label and its click-to-bottom behavior can only be proven here. In jsdom
+  // the control never mounts: it is gated on `!following`, `following` needs real
+  // scroll geometry to be turned off, and jsdom reports every box as 0x0. A jsdom
+  // test therefore only asserted `if (button) ...`, i.e. nothing at all — it was
+  // removed rather than left advertising coverage it did not have.
+  await evaluate("traceProbe.setPanelWidth(360)");
+  await evaluate("traceProbe.loadScenario('long')");
+  await wait(350);
+  const jumpWhileFollowing = await evaluate("traceProbe.jumpControl()");
+  check("the jump control stays hidden while the view follows", () => {
+    assert.equal(jumpWhileFollowing, null, "jump control mounted while following");
+  });
+  // A real wheel gesture, not an assigned scrollTop: the panel only trusts input
+  // events as a user gesture (see the file header).
+  await wheel(-900);
+  const jump = await evaluate("traceProbe.jumpControl()");
+  check("a paused view offers the jump control, labelled 回到最新 ↓", () => {
+    assert.ok(jump !== null, "jump control missing while paused");
+    assert.equal(jump.text, "回到最新 ↓", `jump control reads "${jump.text}"`);
+    // Screen readers get the glyph too, so the accessible name has to carry it.
+    assert.ok(jump.text.includes("↓"), "the down-arrow glyph is missing from the label");
+  });
+  await call("Input.dispatchMouseEvent", {
+    type: "mousePressed", x: jump.box.x, y: jump.box.y, button: "left", clickCount: 1,
+  });
+  await call("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x: jump.box.x, y: jump.box.y, button: "left", clickCount: 1,
+  });
+  await wait(350);
+  const afterJump = await metrics();
+  check("clicking the jump control returns the viewport to the bottom", () => {
+    assert.equal(afterJump.following, true, "the jump control did not resume following");
+    assert.ok(afterJump.bottomGap <= 4, `bottom gap ${afterJump.bottomGap}px after the jump`);
+  });
+  const jumpAfterClick = await evaluate("traceProbe.jumpControl()");
+  check("the jump control removes itself once the view is back at the bottom", () => {
+    assert.equal(jumpAfterClick, null, "jump control still mounted after returning to the bottom");
   });
 
   // ---- images growing after load -------------------------------------------

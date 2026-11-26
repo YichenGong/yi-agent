@@ -280,7 +280,7 @@ export function SubagentTrace({
               <li key={child.taskId}>
                 <button
                   type="button"
-                  aria-label={`进入子任务 ${child.objective ?? child.taskId}`}
+                  aria-label={`进入子任务 ${child.objective ?? shortTaskId(child.taskId)}`}
                   onClick={() => onDrill(child.taskId)}
                   className="flex w-full min-w-0 items-center gap-2 rounded px-1 py-1 text-left text-xs hover:bg-panel"
                 >
@@ -318,7 +318,6 @@ export function SubagentTrace({
         waiting={waiting}
         tailState={row?.state ?? "running"}
         onFallbackFocus={focusHeading}
-        after={() => null}
       />
 
       <TraceComposer

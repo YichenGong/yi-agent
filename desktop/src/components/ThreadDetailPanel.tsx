@@ -131,7 +131,7 @@ export function ThreadDetailPanel({
   // 画的，于是上下两条边被裁掉。负偏移等于环宽（2px）时整圈都落在 border box
   // 之内，裁不到。这与 `SubagentRail` 的行、筛选按钮是同一套约定。
   const tabClass = (t: Tab) =>
-    `shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-xs focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-line-strong ${
+    `shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-xs focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle ${
       tab === t ? "bg-panel text-fg" : "text-fg-muted hover:text-fg"
     }`;
 

@@ -25,7 +25,6 @@ function props(overrides: Partial<Parameters<typeof TraceTimeline>[0]> = {}) {
     taskInfo: { taskId: "task-a", objective: null, lastStep: null },
     status: null,
     onFallbackFocus: vi.fn(),
-    after: () => null,
     ...overrides,
   };
 }
@@ -173,16 +172,6 @@ describe("status and history", () => {
     expect(container.querySelector("ol")).not.toBeNull();
   });
 
-  it("renders the after slot inside the same scroller", () => {
-    const { container } = render(
-      <TraceTimeline {...props({ after: () => <p>子任务区</p> })} />,
-    );
-
-    expect(screen.getByText("子任务区")).toBeTruthy();
-    const scroller = container.querySelector("[data-trace-viewport]");
-    expect(scroller?.textContent).toContain("子任务区");
-  });
-
   it("renders every block through TraceEvent so raw payloads stay reachable", () => {
     const raw = decodeTraceRow(traceRow(9, "future_kind", { a: 1 }));
     render(<TraceTimeline {...props({ blocks: [raw] })} />);
@@ -204,7 +193,7 @@ describe("rail", () => {
   it("renders the active tail with the shared status icon and a waiting line", () => {
     render(
       <TraceTimeline
-        {...props({ waiting: true, tailState: "running", after: () => <p>tail</p> })}
+        {...props({ waiting: true, tailState: "running" })}
       />,
     );
 
@@ -215,26 +204,10 @@ describe("rail", () => {
   });
 
   it("omits the waiting tail when the caller says nothing is in flight", () => {
-    render(<TraceTimeline {...props({ waiting: false, after: () => <p>tail</p> })} />);
+    render(<TraceTimeline {...props({ waiting: false })} />);
 
     expect(screen.queryByText("等待新的执行进展…")).toBeNull();
     expect(document.querySelector('[role="log"] [data-subagent-status-icon]')).toBeNull();
-  });
-
-  it("labels the jump control as 回到最新 ↓", () => {
-    const { rerender } = render(<TraceTimeline {...props()} />);
-    expect(screen.queryByRole("button", { name: /回到最新/ })).toBeNull();
-
-    const scroller = screen.getByRole("log");
-    Object.defineProperty(scroller, "scrollTop", { configurable: true, writable: true, value: 0 });
-    act(() => {
-      scroller.dispatchEvent(new Event("wheel", { bubbles: true }));
-      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
-    });
-    rerender(<TraceTimeline {...props()} />);
-
-    const jump = screen.queryByRole("button", { name: /回到最新/ });
-    if (jump) expect(jump.textContent).toContain("回到最新");
   });
 });
 

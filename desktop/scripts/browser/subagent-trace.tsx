@@ -609,6 +609,23 @@ Object.assign(window, {
       const el = viewport();
       if (el) el.scrollTop = top;
     },
+    /**
+     * The floating "回到最新 ↓" control, or null while the view is following.
+     *
+     * It only mounts when the view is paused, so its presence *is* the paused
+     * state read from the paint rather than from internal state. `box` is where a
+     * real pointer click can be aimed.
+     */
+    jumpControl() {
+      const el = [...document.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => (button.textContent ?? "").trim().startsWith("回到最新")) ?? null;
+      if (el === null) return null;
+      const rect = el.getBoundingClientRect();
+      return {
+        text: (el.textContent ?? "").trim(),
+        box: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+      };
+    },
     /** Hit-test geometry for the panel's own viewport, used to aim real wheel input. */
     viewportBox() {
       const el = viewport();
@@ -799,8 +816,13 @@ Object.assign(window, {
      * compared with the scroller's box.
      *
      * `outlineStyle` also tells our ring apart from the UA default: ours resolves to
-     * `solid` (Tailwind vars), the browser's is `auto`. Returns null when focus is
-     * not on a tab, so a caller can tab until it is.
+     * `solid` (Tailwind vars), the browser's is `auto`.
+     *
+     * `ringContrast` answers the other half of WCAG 2.2 SC 1.4.11: a ring that is
+     * painted but invisible (1.73:1 grey on grey) is no focus indicator at all.
+     * Computed here because only the real engine knows what the ring colour actually
+     * resolved to and what it is sitting on. Returns null when focus is not on a
+     * tab, so a caller can tab until it is.
      */
     tabFocusRing() {
       const panel = document.querySelector<HTMLElement>('aside[aria-label="会话详情"]');
@@ -816,12 +838,30 @@ Object.assign(window, {
       // The ring occupies the band from `offset` to `offset + width` outward from
       // the border box, so its far edge sits this far outside the tab's own box.
       const reach = offset + width;
+      // 环的参照物是它自己所在的标签的底色：标签可能带 `bg-panel`（选中态）
+      // 或透明（未选中，底色来自父级），所以按整条祖先链合成成一种不透明色。
+      const fg = parseColor(style.outlineColor);
+      const bgColor = backgroundOf(active);
+      const ringContrast =
+        fg === null
+          ? null
+          : contrastOfColors(
+              [fg[0] * fg[3] + bgColor[0] * (1 - fg[3]),
+               fg[1] * fg[3] + bgColor[1] * (1 - fg[3]),
+               fg[2] * fg[3] + bgColor[2] * (1 - fg[3])],
+              [bgColor[0], bgColor[1], bgColor[2]],
+            );
       return {
         text: (active.textContent ?? "").trim(),
         focusVisible: active.matches(":focus-visible"),
         outlineStyle: style.outlineStyle,
         outlineWidth: width,
         outlineOffset: offset,
+        outlineColor: style.outlineColor,
+        // 环下面真实的底色（已把整条祖先链合成成一种不透明色），不是一个可能
+        // 为 `transparent` 的 `backgroundColor`——后者量不出对比度。
+        background: `rgb(${Math.round(bgColor[0])}, ${Math.round(bgColor[1])}, ${Math.round(bgColor[2])})`,
+        ringContrast,
         ringTop: rect.top - reach,
         ringBottom: rect.bottom + reach,
         ringLeft: rect.left - reach,
@@ -951,6 +991,16 @@ function backgroundOf(el: HTMLElement): [number, number, number, number] {
     ];
   }
   return base;
+}
+
+/** WCAG ratio between two already-composited opaque colours. */
+function contrastOfColors(
+  fg: [number, number, number],
+  bg: [number, number, number],
+): number {
+  const l1 = luminance([fg[0], fg[1], fg[2], 1]);
+  const l2 = luminance([bg[0], bg[1], bg[2], 1]);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
 function contrast(el: HTMLElement): { ratio: number; fg: string; bg: number[] } | null {

@@ -61,11 +61,14 @@ export interface StatePresentation {
 /**
  * The one table both the rail and the detail read.
  *
- * It mirrors the core's `TaskState::is_terminal` and the supervisor's
- * `task_state_label` one-for-one, so the desktop cannot drift from the TUI:
- * `queued` is live but not yet doing work, `paused` is live-but-idle (it must
- * not read as "working", nor be counted as in progress), and every wait state
- * is active because the task is still going to progress on its own.
+ * It covers every state the core reports — the same vocabulary as the
+ * supervisor's `task_state_label` — plus the two recovery spellings the store
+ * writes straight into `state_json` (`recovery_gated`, `recovery_attested`),
+ * which runtime hydration folds back into `RecoveryRequired`. So the desktop
+ * cannot drift from the TUI: `queued` is live but not yet doing work, `paused`
+ * is live-but-idle (it must not read as "working", nor be counted as in
+ * progress), and every wait state is active because the task is still going to
+ * progress on its own.
  *
  * Terminal here describes the current execution state only — it says nothing
  * about the container's lifetime, and whether a message can still be delivered
@@ -87,6 +90,13 @@ const STATE_PRESENTATION: Readonly<Record<string, StatePresentation>> = {
   failed: { label: "失败", tone: "danger", finished: true, active: false },
   cancelled: { label: "已取消", tone: "neutral", finished: true, active: false },
   recovery_required: { label: "需要恢复", tone: "danger", finished: true, active: false },
+  // `recovery_gated` and `recovery_attested` reach the desktop verbatim: the
+  // watchdog writes both straight into `tasks.state_json`, which is the column
+  // the child list reads. Runtime hydration folds all three into the one
+  // `TaskState::RecoveryRequired`, and so does this table — they are the same
+  // user-visible situation, and a parked task must not keep advertising a step.
+  recovery_gated: { label: "需要恢复", tone: "danger", finished: true, active: false },
+  recovery_attested: { label: "需要恢复", tone: "danger", finished: true, active: false },
 };
 
 /** What an unrecognised state reads as: unknown, neither terminal nor active. */
@@ -140,8 +150,9 @@ export function activeSubagentCount(rows: SubagentRow[]): number {
  * cancelled task reads as if it were still working.
  *
  * `objective` and `lastStep` are passed through as the server sent them,
- * including `null`: production does not populate them today, and inventing a
- * title or a step would be a lie the rail cannot back up.
+ * including `null`, which means "the server has nothing to say" rather than
+ * "empty". Inventing a title or a step would be a lie the rail cannot back up,
+ * so the row renders the absence instead of filling it.
  */
 export function toRow(child: AgentChild): SubagentRow {
   const finished = isFinished(child.state);

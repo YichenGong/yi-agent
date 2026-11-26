@@ -9,8 +9,10 @@
  * 2. **状态由详情层给**。加载中、空、失败、断线、刷新提示只有一处生成（`status`），
  *    这里不再造第二套空态，否则两个地方会给出互相矛盾的说法。有历史时即使是
  *    错误态也照常渲染历史：失败不该把用户正在读的东西抹掉。
- * 3. **滚动只有这一个**。`ol`、子任务区、完整信息都在同一个 `overflow-y-auto`
- *    容器里，页面本身不滚。多个滚动区会争夺滚轮，读长轨迹时最容易迷路。
+ * 3. **纵向滚动由这一个视口负责**。`ol` 与「完整任务信息」都挂在这个
+ *    `overflow-y-auto` 容器里，页面本身不滚，滚轮不会在多个纵向滚动区之间
+ *    被抢走。两处例外各自有自己的盒子，且都是「内容超出才滚」：轨迹上方的
+ *    子任务条（`max-h-40`）与单条事件体（`max-h-96`）。
  */
 import {
   forwardRef,
@@ -25,7 +27,7 @@ import {
 import type { ReactNode } from "react";
 
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
-import { TraceEvent, type TracePreserve } from "./TraceEvent";
+import { TraceEvent } from "./TraceEvent";
 import type { TraceBlock } from "../lib/subagentTraceModel";
 import type { TraceSubscriptionSnapshot } from "../lib/subagentTraceSubscription";
 import type { AgentChildUsage } from "../lib/protocol";
@@ -58,8 +60,6 @@ export interface TraceTimelineProps {
   waiting?: boolean;
   /** 尾部图标用哪个执行状态原文；缺省 `running`（最有代表性的活跃态）。 */
   tailState?: string;
-  /** Children area rendered inside the same scroller, after the timeline. */
-  after: (preserve: TracePreserve) => ReactNode;
 }
 
 export interface TraceTimelineHandle {
@@ -97,7 +97,7 @@ function initialWindow(identityKey: string): WindowState {
 
 export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>(
   function TraceTimeline(
-    { identityKey, phase, blocks, taskInfo, status, onFallbackFocus, waiting = false, tailState = "running", after },
+    { identityKey, phase, blocks, taskInfo, status, onFallbackFocus, waiting = false, tailState = "running" },
     ref,
   ) {
     const [window, setWindow] = useState<WindowState>(() => initialWindow(identityKey));
@@ -305,8 +305,6 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
                 </li>
               ) : null}
             </ol>
-
-            {after(scroll.preserve)}
           </div>
         </div>
 

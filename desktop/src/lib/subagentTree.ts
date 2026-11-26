@@ -173,8 +173,9 @@ export function buildSubagentTree(rows: readonly SubagentRow[]): SubagentTreeNod
  * The nodes whose state still counts as in progress.
  *
  * The filter runs over the flattened tree rather than the raw rows so the
- * surviving nodes keep their `depth` and `parent` — the rail uses those to show
- * "under <parent title>" without rebuilding anything.
+ * surviving nodes keep their `depth` and `visualDepth`, which is what the rail
+ * draws its guide columns from: filtering rows instead would re-root a surviving
+ * child at depth 0 and silently flatten the indentation the user was reading.
  */
 export function filterActiveNodes(nodes: readonly SubagentTreeNode[]): SubagentTreeNode[] {
   return nodes.filter((node) => subagentState(node.row.state).active);

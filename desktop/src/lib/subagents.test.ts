@@ -81,11 +81,15 @@ describe("subagents folding", () => {
       ["failed", "失败", "danger", true, false],
       ["cancelled", "已取消", "neutral", true, false],
       ["recovery_required", "需要恢复", "danger", true, false],
+      // 存储层把这两个拼写直接写进 `tasks.state_json`，也就是子任务列表读的那一列；
+      // 运行期把三者折回同一个 `TaskState::RecoveryRequired`，这里照同一判据呈现。
+      ["recovery_gated", "需要恢复", "danger", true, false],
+      ["recovery_attested", "需要恢复", "danger", true, false],
     ];
     for (const [state, label, tone, finished, active] of expected) {
       expect(subagentState(state)).toEqual({ label, tone, finished, active });
     }
-    expect(expected).toHaveLength(15);
+    expect(expected).toHaveLength(17);
   });
 
   it("classifies paused, terminal waits and unknown without counting them active", () => {
@@ -115,6 +119,8 @@ describe("subagents folding", () => {
       "failed",
       "cancelled",
       "recovery_required",
+      "recovery_gated",
+      "recovery_attested",
       "future_state",
       "",
     ];
@@ -140,6 +146,8 @@ describe("subagents folding", () => {
         "failed",
         "cancelled",
         "recovery_required",
+        "recovery_gated",
+        "recovery_attested",
       ].sort(),
     );
     for (const state of TERMINAL_STATES) {
@@ -155,7 +163,7 @@ describe("subagents folding", () => {
   });
 
   it("treats every terminal state core reports as finished", () => {
-    // spec §3.1 的 15 条状态；终态 9 条，其余 6 条都不是终态。
+    // 表里 17 条状态；终态 11 条，其余 6 条都不是终态。
     const terminal = [
       "completed",
       "completed_no_changes",
@@ -166,6 +174,8 @@ describe("subagents folding", () => {
       "failed",
       "cancelled",
       "recovery_required",
+      "recovery_gated",
+      "recovery_attested",
     ];
     const live = [
       "queued",
@@ -186,7 +196,7 @@ describe("subagents folding", () => {
     expect(isFinished("constructor")).toBe(false);
   });
 
-  it("clears lastStep for all nine terminal states", () => {
+  it("keeps a step for no terminal state, including the two recovery spellings", () => {
     const terminal = [
       "completed",
       "completed_no_changes",
@@ -197,6 +207,8 @@ describe("subagents folding", () => {
       "failed",
       "cancelled",
       "recovery_required",
+      "recovery_gated",
+      "recovery_attested",
     ];
     for (const state of terminal) {
       expect(toRow(child(`t-${state}`, state, "still running tests")).lastStep).toBeNull();
