@@ -935,6 +935,38 @@ mod tests {
         );
     }
 
+    /// 「按 path 计名额」的价值：让**不同的图**优先于**同一张图的旧副本**。
+    ///
+    /// `{b, a, a}` 上限 2。若纯按时间倒序数前 2 块，留下的是 `a, a`，旧的
+    /// `b` 被挤掉——模型永久失去一张它从没看过的图，换来的是一份重复。按 path
+    /// 计名额后，`b` 与最新的 `a` 各占一个，被替换的是 `a` 的多余旧副本。
+    #[test]
+    fn a_distinct_image_outranks_a_duplicate_copy_of_a_newer_one() {
+        let mut with_images = Message::user("imgs");
+        with_images.content = vec![
+            image("b.png", 100),
+            image("a.png", 100),
+            image("a.png", 100),
+        ];
+        let messages = vec![with_images];
+        let limits = ProjectionLimits {
+            soft_limit: usize::MAX,
+            hard_limit: usize::MAX,
+            keep_full_images: 0,
+            max_images: Some(2),
+        };
+
+        let projection = project_with(&messages, &limits, None);
+
+        assert_eq!(wire_image_count(&projection), 2);
+        let text = serde_json::to_string(&projection.messages).unwrap();
+        assert!(
+            text.contains("b.png"),
+            "the only copy of a distinct image must not be traded for a duplicate, got {text}"
+        );
+        assert_eq!(projection.placeheld, 1);
+    }
+
     /// 张数裁剪与字节阶梯可以同时发生：前者腾块数，后者缩/占位到字节预算内。
     #[test]
     fn a_count_trim_and_the_byte_ladder_can_both_apply() {
