@@ -164,6 +164,54 @@ pub(crate) fn ensure_supervisor_manifest(
     Ok(ManifestOutcome::Deployed { path })
 }
 
+/// 删掉一个项目的看板监督清单。进程由监督器的对账循环在下一次 tick 停掉
+/// （`supervisor.rs` 的 `manifest removed` 分支）。
+///
+/// 返回 `Ok(true)` 表示真的删了，`Ok(false)` 表示本来就没有——调用方据此决定
+/// 要不要把「移除」当成功。**不删任何看板数据。**
+// 调用方 `kanban/remove` RPC 在同分支的后续提交里接上（计划任务 6），接线后删除。
+#[allow(dead_code)]
+pub(crate) fn remove_supervisor_manifest(workdir: &Path) -> Result<bool, String> {
+    let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir)
+        .manifests_dir()
+        .join(format!("{MANIFEST_NAME}.json"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+    }
+}
+
+/// 清理「清单在、`added.json` 不在」的残留。
+///
+/// 这类项目的看板是本次改造前由 `flags/set` 批量部署出来的，没有用户的显式添加
+/// 记录。按新规则它们必须表现为「未添加」，于是清单要清掉（进程随之被停）。
+///
+/// **只删清单**：`board.json`、`inbox/`、卡片一律不动，用户重新添加就全回来。
+/// 返回被清理的项目路径，供实施记录与用户核对。
+// 调用方 `serve()` 的启动清理在同分支的后续提交里接上（计划任务 7），接线后删除。
+#[allow(dead_code)]
+pub(crate) fn sweep_orphan_manifests(projects: &[std::path::PathBuf]) -> Vec<String> {
+    let mut swept = Vec::new();
+    for project in projects {
+        if crate::kanban_install::is_added(project) {
+            continue;
+        }
+        match remove_supervisor_manifest(project) {
+            Ok(true) => swept.push(project.to_string_lossy().to_string()),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    project = %project.display(),
+                    "cannot sweep an orphan kanban manifest"
+                );
+            }
+        }
+    }
+    swept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +430,59 @@ mod tests {
             detail.contains("b.sock"),
             "the project's socket must be the one attempted, got: {detail}"
         );
+    }
+
+    /// 移除看板要能删掉清单；本来没有则不算错误（幂等）。
+    #[test]
+    fn removing_a_manifest_is_idempotent() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+
+        assert!(remove_supervisor_manifest(workdir.path()).unwrap());
+        assert!(!remove_supervisor_manifest(workdir.path()).unwrap());
+    }
+
+    /// 清单在、`added.json` 不在 = 改造前的残留。要清掉清单，且**不碰任何数据**。
+    #[test]
+    fn sweeping_removes_manifests_without_an_added_record() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+        let board = crate::kanban_install::added_path(workdir.path())
+            .parent()
+            .unwrap()
+            .join("board.json");
+        // 真实的改造前残留一定已经有状态目录（看板跑过），所以这里也建出来：
+        // 否则测不出「清理清单时不动同目录下的数据」。
+        std::fs::create_dir_all(board.parent().unwrap()).unwrap();
+        std::fs::write(&board, r#"{"cards":[],"next_order":0}"#).unwrap();
+
+        let swept = sweep_orphan_manifests(&[workdir.path().to_path_buf()]);
+
+        assert_eq!(swept, vec![workdir.path().to_string_lossy().to_string()]);
+        // 数据必须还在：清理只针对清单。
+        assert!(board.exists());
+        let manifest = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(!manifest.exists());
+    }
+
+    /// 有 `added.json` 的项目，清单不能被动。
+    #[test]
+    fn sweeping_leaves_properly_added_projects_alone() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+        crate::kanban_install::mark_added(workdir.path(), true).unwrap();
+
+        let swept = sweep_orphan_manifests(&[workdir.path().to_path_buf()]);
+
+        assert!(swept.is_empty());
+        let manifest = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(manifest.exists());
     }
 }
