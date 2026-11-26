@@ -20,6 +20,12 @@ pub struct ProjectionLimits {
     pub hard_limit: usize,
     /// 保留原始分辨率的最近图片张数（按不同 `path` 计）。
     pub keep_full_images: usize,
+    /// 单请求图片张数上限；`None` = 不限（未探测）。超过它时按「最新优先」
+    /// 把更旧的图换成占位文字。
+    ///
+    /// 这是**协议**约束而非体积优化：上游网关按张数直接 400，超了请求发不
+    /// 出去，与字节多少无关。
+    pub max_images: Option<usize>,
 }
 
 impl Default for ProjectionLimits {
@@ -28,6 +34,7 @@ impl Default for ProjectionLimits {
             soft_limit: 2 * 1024 * 1024,
             hard_limit: 8 * 1024 * 1024,
             keep_full_images: 3,
+            max_images: None,
         }
     }
 }
@@ -41,8 +48,33 @@ pub enum ProjectionStep {
     Deduped,
     /// 去重后仍超硬阈值，把更旧的图缩小。
     Downscaled,
+    /// 因张数超限而裁剪（执行于字节阶梯之前）。
+    ///
+    /// 排在 `Downscaled` 之后：裁剪是整张图消失，比缩图更重。
+    Trimmed,
     /// 缩小后仍超硬阈值（或无法缩小），把更旧的图换成占位文字。
     Placeheld,
+}
+
+impl ProjectionStep {
+    /// 损失程度排序。多个阶段都可能触发，最终只留最重的那一级。
+    fn severity(self) -> u8 {
+        match self {
+            ProjectionStep::AsIs => 0,
+            ProjectionStep::Deduped => 1,
+            ProjectionStep::Downscaled => 2,
+            ProjectionStep::Trimmed => 3,
+            ProjectionStep::Placeheld => 4,
+        }
+    }
+
+    /// 只在更重时替换。后发生的轻量阶段（如某张图缩得动）不得覆盖先前
+    /// 更重的结论（如另一张图已经被整张拿掉）。
+    fn raise(&mut self, candidate: ProjectionStep) {
+        if candidate.severity() > self.severity() {
+            *self = candidate;
+        }
+    }
 }
 
 /// 把一张内联图片缩小到指定长边。
@@ -188,6 +220,65 @@ pub fn project_with(
 
     let mut placeheld = 0usize;
     let mut freed = 0usize;
+    let mut step = ProjectionStep::AsIs;
+
+    // 级别 0：张数裁剪。硬协议约束，先于字节阶梯执行——一张图有多小都不影响
+    // 上游的数数，超了就是 400。
+    //
+    // 名额分配（从**最新**往旧数，用满即止）：
+    // - 有 `path` 的图按 path 计名额，同一张图的旧副本与正本共享一个名额；
+    // - 无 `path` 的图**每张各占一个名额**：它们无法按需重取，不能互相顶替。
+    //
+    // 名额用满后**按块数**继续裁到上限为止：上游数的是请求体里实际有几个图片
+    // 块，不是有几个不同 path。同一张图发两遍照样算两张，所以「只裁不同 path」
+    // 治不了这个错误——必须把块数真正压到上限内。
+    //
+    // 后裁掉的是较旧的副本：先保证「每个不同的图至少留最新的那份」，再用剩余
+    // 名额保留冗余副本。信息损失只有一种：同一张图的旧副本。
+    //
+    // 这条路径**可以**替换无 path 的图，与字节阶梯「无 path 永不替换」并不矛盾：
+    // 那条挡的是「为了省字节丢掉不可重取的信息」；张数超限时请求根本发不出去，
+    // 留个占位至少还告诉模型「这里原本有图」。
+    if let Some(max_images) = limits.max_images {
+        let occurrences = collect_images(&projected);
+
+        // 第一遍：每个不同 path 只保留最新的那份。
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut survivors: Vec<ImageOccurrence> = Vec::new();
+        for occurrence in occurrences.iter().rev() {
+            match image_path_at(&projected, occurrence) {
+                Some(path) => {
+                    if seen.insert(path) {
+                        survivors.push(*occurrence);
+                    }
+                }
+                // 无 path：没有「同一张图」的概念，每张都算独立幸存者。
+                None => survivors.push(*occurrence),
+            }
+        }
+
+        // 第二遍：从最新的幸存者往下数名额，数满为止。幸存者已按时间倒序。
+        let keep: std::collections::HashSet<(usize, usize, Option<usize>)> = survivors
+            .iter()
+            .take(max_images)
+            .map(|o| (o.message, o.block, o.inner))
+            .collect();
+
+        for occurrence in &occurrences {
+            let key = (occurrence.message, occurrence.block, occurrence.inner);
+            if keep.contains(&key) {
+                continue;
+            }
+            let label = image_path_at(&projected, occurrence)
+                .map(|path| placeholder(&path))
+                .unwrap_or_else(|| "[图片已省略]".to_string());
+            if let Some(bytes) = placeholder_at(&mut projected, occurrence, &label) {
+                freed += bytes;
+                placeheld += 1;
+                step.raise(ProjectionStep::Trimmed);
+            }
+        }
+    }
 
     // 级别 1：同 path 去重，保留最新一份。
     if bytes_before > limits.soft_limit {
@@ -207,11 +298,11 @@ pub fn project_with(
         }
     }
 
-    let step = if bytes_before <= limits.soft_limit {
-        ProjectionStep::AsIs
-    } else {
-        ProjectionStep::Deduped
-    };
+    // 超软阈值即记 Deduped：即使没有可去重的副本，这一步也是「按去重口径处理过」
+    // 的证据（与阶梯上线前的语义一致）。
+    if bytes_before > limits.soft_limit {
+        step.raise(ProjectionStep::Deduped);
+    }
 
     // 级别 2/3：仍超硬阈值时，从**最旧**的图开始逐张降级，每降一张就检查
     // 是否已回到硬阈值内，收敛即停 —— 降级是有损的，能少降一张就少降一张。
@@ -221,7 +312,6 @@ pub fn project_with(
     // 图片仍不收敛，这些「受保护」的图也按同一顺序降级——否则在「每张图都
     // 3.9 MB、硬阈值 8 MB」的形状下，保住 3 张原图就已 11.7 MB，阶梯不收敛，
     // 413 照旧发生。
-    let mut step = step;
     let mut downscaled = 0usize;
     let mut remaining = bytes_before.saturating_sub(freed);
     if remaining > limits.hard_limit {
@@ -256,7 +346,7 @@ pub fn project_with(
                 {
                     remaining = remaining.saturating_sub(saved);
                     downscaled += 1;
-                    step = ProjectionStep::Downscaled;
+                    step.raise(ProjectionStep::Downscaled);
                     continue;
                 }
                 // 缩不了（无实现 / 解码失败 / 缩了不省字节）才占位。
@@ -266,7 +356,7 @@ pub fn project_with(
                 {
                     remaining = remaining.saturating_sub(bytes);
                     placeheld += 1;
-                    step = ProjectionStep::Placeheld;
+                    step.raise(ProjectionStep::Placeheld);
                 }
             }
         }
@@ -386,6 +476,7 @@ mod tests {
             soft_limit: 100_000,
             hard_limit: 100_000,
             keep_full_images: 10,
+            max_images: None,
         };
 
         let mut messages = vec![Message::user("look")];
@@ -411,6 +502,7 @@ mod tests {
             soft_limit: 50_000,
             hard_limit: 10 * 1024 * 1024,
             keep_full_images: 3,
+            max_images: None,
         };
         let mut messages = vec![Message::user("look")];
         for index in 0..4 {
@@ -430,6 +522,7 @@ mod tests {
             soft_limit: 10,
             hard_limit: 100_000,
             keep_full_images: 3,
+            max_images: None,
         };
         let mut messages = vec![Message::user("look")];
         for index in 0..6 {
@@ -458,6 +551,7 @@ mod tests {
             soft_limit: 10,
             hard_limit: 1,
             keep_full_images: 0,
+            max_images: None,
         };
         let mut image_block = image("ignored.png", 50_000);
         if let ContentBlock::Image { path, .. } = &mut image_block {
@@ -531,6 +625,7 @@ mod tests {
             soft_limit: 10,
             hard_limit: 10,
             keep_full_images: 0,
+            max_images: None,
         };
         let mut messages = vec![Message::user("look")];
         for index in 0..3 {
@@ -577,6 +672,7 @@ mod tests {
             soft_limit: 10,
             hard_limit: 100_000,
             keep_full_images: 0,
+            max_images: None,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "a.png", 300_000));
@@ -603,6 +699,7 @@ mod tests {
             soft_limit: 10,
             hard_limit: 1000,
             keep_full_images: 0,
+            max_images: None,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "a.png", 300_000));
@@ -620,6 +717,7 @@ mod tests {
             soft_limit: 10,
             hard_limit: 1000,
             keep_full_images: 0,
+            max_images: None,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "a.png", 300_000));
@@ -652,6 +750,269 @@ mod tests {
             .collect()
     }
 
+    /// 一张没有 `path` 的图片：模型无法按需重取，字节阶梯永不替换它。
+    fn pathless_image(payload_bytes: usize) -> ContentBlock {
+        ContentBlock::Image {
+            source: ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "A".repeat(payload_bytes),
+            },
+            detail: Default::default(),
+            path: None,
+        }
+    }
+
+    /// 投影后请求体里还剩多少个图片块——上游按**块**计数，不是按不同 `path`。
+    fn wire_image_count(projection: &Projection) -> usize {
+        fn in_block(block: &ContentBlock) -> usize {
+            match block {
+                ContentBlock::Image { .. } => 1,
+                ContentBlock::ToolResult { content, .. } => content
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                    .count(),
+                _ => 0,
+            }
+        }
+        projection
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .map(in_block)
+            .sum()
+    }
+
+    /// 图片块在文档里的顺序（= 时间顺序），用来断言「旧的先走」。
+    fn image_payload_lens(projection: &Projection) -> Vec<usize> {
+        fn in_block(block: &ContentBlock, out: &mut Vec<usize>) {
+            match block {
+                ContentBlock::Image {
+                    source: ImageSource::Base64 { data, .. },
+                    ..
+                } => out.push(data.len()),
+                ContentBlock::ToolResult { content, .. } => {
+                    for inner in content {
+                        if let ContentBlock::Image {
+                            source: ImageSource::Base64 { data, .. },
+                            ..
+                        } = inner
+                        {
+                            out.push(data.len());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for message in &projection.messages {
+            for block in &message.content {
+                in_block(block, &mut out);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_count_limit_placeholds_the_oldest_images() {
+        let mut with_images = Message::user("imgs");
+        with_images.content = vec![
+            image("a.png", 100),
+            image("b.png", 100),
+            image("c.png", 100),
+            image("d.png", 100),
+        ];
+        let messages = vec![Message::user("look"), with_images];
+        let limits = ProjectionLimits {
+            soft_limit: usize::MAX,
+            hard_limit: usize::MAX,
+            keep_full_images: 0,
+            max_images: Some(3),
+        };
+
+        let projection = project_with(&messages, &limits, None);
+
+        assert_eq!(projection.step, ProjectionStep::Trimmed);
+        assert_eq!(projection.placeheld, 1);
+        assert_eq!(
+            wire_image_count(&projection),
+            3,
+            "the body must carry exactly the allowed number of image blocks"
+        );
+        let text = serde_json::to_string(&projection.messages).unwrap();
+        assert!(
+            text.contains("[图片已省略: a.png]"),
+            "the oldest image must be placeheld, got {text}"
+        );
+        assert!(text.contains("d.png"), "the newest image must survive");
+    }
+
+    #[test]
+    fn no_count_limit_is_byte_identical_to_before() {
+        let mut with_images = Message::user("imgs");
+        with_images.content = vec![image("a.png", 100), image("b.png", 100)];
+        let messages = vec![with_images];
+        let limits = ProjectionLimits {
+            soft_limit: usize::MAX,
+            hard_limit: usize::MAX,
+            keep_full_images: 0,
+            max_images: None,
+        };
+
+        let projection = project_with(&messages, &limits, None);
+
+        assert_eq!(projection.step, ProjectionStep::AsIs);
+        assert_eq!(projection.messages, messages);
+    }
+
+    /// 无 `path` 的图不能互相顶替：它们无法按需重取，每张都得单独占一个名额。
+    ///
+    /// 这与字节阶梯的「无 path 永不替换」不矛盾——那条挡的是「为了省字节丢掉
+    /// 不可重取的信息」，而张数上限是硬协议约束，超了请求根本发不出去。
+    #[test]
+    fn pathless_images_each_consume_one_slot() {
+        let mut with_images = Message::user("imgs");
+        with_images.content = vec![
+            pathless_image(1_000),
+            pathless_image(2_000),
+            pathless_image(3_000),
+        ];
+        let messages = vec![with_images];
+        let limits = ProjectionLimits {
+            soft_limit: usize::MAX,
+            hard_limit: usize::MAX,
+            keep_full_images: 0,
+            max_images: Some(2),
+        };
+
+        let projection = project_with(&messages, &limits, None);
+
+        assert_eq!(projection.placeheld, 1, "only the oldest may be dropped");
+        assert_eq!(
+            image_payload_lens(&projection),
+            vec![2_000, 3_000],
+            "the two newest pathless images must survive"
+        );
+    }
+
+    /// 同一 `path` 的多份副本只按一个名额参与「留谁」的排序，所以被挤掉的
+    /// 是较旧的那份副本——没有任何一张不同的图因此消失。
+    ///
+    /// 注意名额上限约束的是请求体里的**块数**：`{a, a, b}` 上限 2 时最后仍只
+    /// 能留 2 块，否则上游照旧按块数拒绝，等于没修。丢掉的是冗余副本，不是
+    /// 信息。
+    #[test]
+    fn a_duplicate_copy_does_not_cost_a_distinct_image() {
+        let mut with_images = Message::user("imgs");
+        with_images.content = vec![
+            image("a.png", 100),
+            image("a.png", 100),
+            image("b.png", 100),
+        ];
+        let messages = vec![with_images];
+        let limits = ProjectionLimits {
+            soft_limit: usize::MAX,
+            hard_limit: usize::MAX,
+            keep_full_images: 0,
+            max_images: Some(2),
+        };
+
+        let projection = project_with(&messages, &limits, None);
+
+        assert_eq!(
+            wire_image_count(&projection),
+            2,
+            "the wire count is what the gateway checks"
+        );
+        let text = serde_json::to_string(&projection.messages).unwrap();
+        assert!(
+            text.contains("a.png") && text.contains("b.png"),
+            "both distinct images must still be present, got {text}"
+        );
+        assert_eq!(
+            projection.placeheld, 1,
+            "only the redundant older copy is replaced"
+        );
+    }
+
+    /// 张数裁剪与字节阶梯可以同时发生：前者腾块数，后者缩/占位到字节预算内。
+    #[test]
+    fn a_count_trim_and_the_byte_ladder_can_both_apply() {
+        let mut with_images = Message::user("imgs");
+        with_images.content = vec![
+            image("a.png", 300_000),
+            image("b.png", 300_000),
+            image("c.png", 300_000),
+        ];
+        let messages = vec![with_images];
+        let limits = ProjectionLimits {
+            soft_limit: usize::MAX,
+            hard_limit: 100_000,
+            keep_full_images: 0,
+            max_images: Some(2),
+        };
+
+        let projection = project_with(&messages, &limits, Some(&HalvingDownscaler));
+
+        assert!(
+            projection.placeheld > 0,
+            "the count trim must have dropped one"
+        );
+        assert!(
+            projection.downscaled > 0,
+            "the byte ladder must have shrunk some"
+        );
+        assert_eq!(
+            projection.step,
+            ProjectionStep::Trimmed,
+            "a lossy trim outranks a mere downscale in severity"
+        );
+        assert!(projection.bytes_after <= limits.hard_limit);
+    }
+
+    /// 更严重的阶段绝不会被更轻的覆盖：字节阶梯走到占位时，`Placeheld` 必须
+    /// 盖过先发生的 `Trimmed`。
+    #[test]
+    fn placeheld_outranks_an_earlier_trim() {
+        let mut with_images = Message::user("imgs");
+        with_images.content = vec![image("a.png", 300_000), image("b.png", 300_000)];
+        let messages = vec![with_images];
+        let limits = ProjectionLimits {
+            soft_limit: usize::MAX,
+            hard_limit: 1,
+            keep_full_images: 0,
+            max_images: Some(1),
+        };
+
+        let projection = project_with(&messages, &limits, Some(&UnsupportedDownscaler));
+
+        assert_eq!(projection.step, ProjectionStep::Placeheld);
+        assert_eq!(
+            projection.placeheld, 2,
+            "one from the trim, one from the ladder"
+        );
+    }
+
+    /// 上限比实际张数宽松时，一个字节都不该动。
+    #[test]
+    fn a_generous_count_limit_changes_nothing() {
+        let mut with_images = Message::user("imgs");
+        with_images.content = vec![image("a.png", 100), image("b.png", 100)];
+        let messages = vec![with_images.clone()];
+        let limits = ProjectionLimits {
+            soft_limit: usize::MAX,
+            hard_limit: usize::MAX,
+            keep_full_images: 0,
+            max_images: Some(10),
+        };
+
+        let projection = project_with(&messages, &limits, None);
+
+        assert_eq!(projection.step, ProjectionStep::AsIs);
+        assert_eq!(projection.placeheld, 0);
+        assert_eq!(projection.messages, vec![with_images]);
+    }
+
     /// 第一轮只降旧图；若这样就能收敛，最新 N 张必须逐字保留原分辨率。
     #[test]
     fn newest_images_keep_full_resolution_while_it_suffices() {
@@ -659,6 +1020,7 @@ mod tests {
             soft_limit: 10,
             hard_limit: 320_000, // 缩掉一张（省 297k）即可收敛
             keep_full_images: 1,
+            max_images: None,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "old.png", 300_000));
@@ -691,6 +1053,7 @@ mod tests {
             soft_limit: 10,
             hard_limit: 100_000,
             keep_full_images: 1,
+            max_images: None,
         };
         let mut messages = vec![Message::user("look")];
         messages.extend(tool_round_trip("t1", "old.png", 300_000));

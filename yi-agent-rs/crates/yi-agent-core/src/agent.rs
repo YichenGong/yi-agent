@@ -1475,6 +1475,9 @@ async fn think_phase(
                     soft_limit: effective.request_body_soft_limit,
                     hard_limit: effective.request_body_hard_limit,
                     keep_full_images: effective.request_keep_full_images,
+                    // 单请求图片张数上限由上层配置链注入（Task 7）；此处缺省
+                    // 视为「不限」，与本字段上线前的行为逐字一致。
+                    max_images: None,
                 },
                 effective.image_downscaler.as_deref(),
             );
