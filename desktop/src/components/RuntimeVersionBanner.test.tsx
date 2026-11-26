@@ -116,6 +116,33 @@ describe("RuntimeVersionBanner", () => {
     expect(screen.queryByRole("button", { name: /restart runtime/i })).toBeNull();
   });
 
+  /**
+   * The exact banner a user reported: a project whose runtime had not answered yet
+   * was shown as an unidentified runtime that cannot be restarted. A starting
+   * runtime must render what the shell said, once, and must not add a second claim
+   * that it could not be identified.
+   */
+  it("shows a starting runtime as starting, not as an unidentified one", () => {
+    render(
+      <RuntimeVersionBannerView
+        state={state({
+          status: status({
+            compatibility: "unknown",
+            lifecycleManaged: false,
+            localRestartAvailable: false,
+            identity: {},
+            message:
+              "the background runtime for this project is still starting; this version banner will update once it answers",
+          } as unknown as Partial<RuntimeStatusView>),
+        })}
+        {...handlers()}
+      />,
+    );
+    expect(screen.getByText(/still starting/)).toBeTruthy();
+    expect(screen.queryByText(/could not be identified/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /restart runtime/i })).toBeNull();
+  });
+
   it("lists what a restart would interrupt before confirming", () => {
     const props = handlers();
     render(

@@ -1162,6 +1162,33 @@ impl DesktopRuntimeManager {
         }
     }
 
+    /// Whether a status read should describe `scope_key` as *still starting*.
+    ///
+    /// Only two cases qualify, and both mean "nothing was asked yet":
+    ///
+    /// * the shell registered the project and has not recorded an attempt (the few
+    ///   microseconds between `note_open` and the `starting` view), or
+    /// * the recorded attempt is `Starting`.
+    ///
+    /// Everything else is *not* preparing, and that matters: a runtime that reached
+    /// `managedReady` and then died is still an open project, but its runtime was
+    /// asked and did not answer, so reporting it as "still starting" would hide a
+    /// crash behind a reassuring sentence and never resolve.
+    pub fn is_preparing(&self, scope_key: &str) -> bool {
+        let known = self
+            .known
+            .lock()
+            .map(|guard| guard.contains_key(scope_key))
+            .unwrap_or(false);
+        if !known {
+            return false;
+        }
+        match self.state_for(scope_key) {
+            None => true,
+            Some(state) => state.view.state == AcquireState::Starting,
+        }
+    }
+
     /// Every scope this shell can describe: open projects, plus any still leased.
     pub fn known_scopes(&self) -> Vec<RuntimeScope> {
         let mut all: BTreeMap<String, RuntimeScope> = self
@@ -2961,6 +2988,87 @@ mod tests {
         assert!(!view["message"].as_str().unwrap().is_empty());
         assert_eq!(view["identity"]["mode"], "unknown");
         assert_eq!(view["counts"]["complete"], false);
+    }
+
+    /// A project this shell is still preparing is not "nobody answered".
+    ///
+    /// Opening a project registers the scope and *then* starts the runtime, and the
+    /// banner polls as soon as it has a key. Reading that window as "no runtime
+    /// answered ... cannot be restarted" tells the user their runtime is broken when
+    /// the shell has not finished starting it. The shell knows which of the two it is,
+    /// so the view must say it: `starting` is a state, not an absence of evidence.
+    #[test]
+    fn a_project_being_prepared_is_not_reported_as_having_no_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DesktopRuntimeManager::with_backend(
+            "app-run".to_string(),
+            RecordingControl::new() as Arc<dyn ControlBackend>,
+        )
+        .with_artifact(Some(artifact()));
+        let project = scope(dir.path(), "alpha");
+        // Exactly what `runtime_acquire_project` does before `ensure_project` runs.
+        manager.note_open(&project);
+
+        let view = runtime_view(&manager, &project, None, None).unwrap();
+        let message = view["message"].as_str().unwrap_or_default();
+        assert!(
+            !message.contains("no runtime answered"),
+            "a project the shell is preparing must not be reported as unanswered: {message}"
+        );
+        assert_eq!(view["compatibility"], "unknown");
+        assert_eq!(view["localRestartAvailable"], false);
+
+        // And the absence is still not claimed as a runtime: nothing is identified.
+        manager.forget_open(&project.key);
+        let after = runtime_view(&manager, &project, None, None).unwrap();
+        assert_eq!(
+            after["message"], "no runtime answered for this project",
+            "once the project is no longer known, the honest answer is that nobody answered"
+        );
+    }
+
+    /// A runtime that answered and then died is not "still starting".
+    ///
+    /// The project stays open, so a naive "the shell knows this scope" test would
+    /// report a crash as progress and never resolve. Only an attempt that is still
+    /// `Starting` (or none at all) may be described as preparing.
+    #[tokio::test]
+    async fn a_runtime_that_died_after_becoming_ready_is_not_still_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = scope(dir.path(), "alpha");
+        let wired = Wired::connected();
+        wired.manager.note_open(&project);
+        let view = wired
+            .manager
+            .ensure_project(&project, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(view.state, AcquireState::ManagedReady);
+        assert!(!wired.manager.is_preparing(&project.key));
+
+        // Nothing answers any more, but the project is still open: this is a
+        // runtime that stopped, not one that has not started.
+        let view = runtime_view(&wired.manager, &project, None, None).unwrap();
+        assert_eq!(view["message"], "no runtime answered for this project");
+        std::mem::forget(dir);
+    }
+
+    /// The WebView tells "still starting" from "nobody answered" by this phrase.
+    ///
+    /// The two sides share no field for it -- the status view is a read-only wire
+    /// shape both the shell and the app-server fill -- so the sentence *is* the
+    /// contract. Changing it without the other side would silently restore the old
+    /// misreport, which is exactly how this bug reached a user.
+    #[test]
+    fn the_preparing_message_keeps_the_phrase_the_banner_recognises() {
+        assert!(
+            PREPARING_MESSAGE.contains("still starting"),
+            "desktop/src/lib/runtimeLifecycle.ts matches this phrase: {PREPARING_MESSAGE}"
+        );
+        assert!(
+            !PREPARING_MESSAGE.contains("no runtime answered"),
+            "the preparing sentence must not reuse the unanswered one: {PREPARING_MESSAGE}"
+        );
     }
 
     /// A refusal from the shell is a permission-or-state answer, never a transport
@@ -5465,6 +5573,14 @@ fn runtime_preview_view(preview: yi_agent_lifecycle::types::RestartPreview) -> s
     serde_json::to_value(view).unwrap_or(serde_json::Value::Null)
 }
 
+/// What the banner says while the shell is still starting a project's runtime.
+///
+/// Distinct from "no runtime answered": the runtime has not been asked, so the user
+/// must not be told to look for a failure. This is the message a first launch shows
+/// for the seconds between registering a project and its guardian binding.
+pub const PREPARING_MESSAGE: &str =
+    "the background runtime for this project is still starting; this version banner will update once it answers";
+
 /// The status view this shell renders when the sidecar is down.
 ///
 /// `unreachable` is the explanation, and it is *not* a failure of the command: the
@@ -5507,9 +5623,17 @@ fn runtime_view(
             clients_next_cursor: None,
             active_operation: None,
             local_restart_available: false,
-            message: Some(
-                unreachable.unwrap_or_else(|| "no runtime answered for this project".to_string()),
-            ),
+            message: Some(unreachable.unwrap_or_else(|| {
+                if manager.is_preparing(&scope.key) {
+                    // The shell registered this project and has not finished
+                    // starting its runtime. Saying "no runtime answered" here
+                    // describes a failure that has not happened: nothing was
+                    // asked yet.
+                    PREPARING_MESSAGE.to_string()
+                } else {
+                    "no runtime answered for this project".to_string()
+                }
+            })),
         },
         Some(snapshot) => {
             // Same rule as the app-server: no verified expectation is `unknown`, not

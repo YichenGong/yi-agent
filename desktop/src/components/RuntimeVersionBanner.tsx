@@ -133,7 +133,7 @@ export function RuntimeVersionBannerView({
       <span className="min-w-0">
         {summary.currentVersion
           ? `Runtime ${summary.currentVersion}`
-          : "The background runtime could not be identified"}
+          : summary.headline}
         {summary.expectedVersion ? ` · app expects ${summary.expectedVersion}` : ""}
         {" — "}
         {summary.message}
