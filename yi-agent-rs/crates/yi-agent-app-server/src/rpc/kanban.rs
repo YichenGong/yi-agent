@@ -366,7 +366,7 @@ pub(crate) fn uninstall_project(
     crate::kanban_install::unmark_added(project)
 }
 
-/// 从请求里取项目根。缺省/空串/非字符串都当作「没说」，回退到宿主目录。///
+/// 从请求里取项目根。缺省/空串/非字符串都当作「没说」，回退到宿主目录。
 /// 不校验是否存在：不存在的目录会让清单查找失败并如实报 unavailable，这与
 /// 「项目已删除」是同一件事，不需要额外一条错误通道。也不 `canonicalize`：
 /// 用户登记的项目路径就是清单所在那一份，换成真实路径反而会指向 symlink 目标。

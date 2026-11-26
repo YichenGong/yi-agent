@@ -598,12 +598,21 @@ mod tests {
         // 否则测不出「清理清单时不动同目录下的数据」。
         std::fs::create_dir_all(board.parent().unwrap()).unwrap();
         std::fs::write(&board, r#"{"cards":[],"next_order":0}"#).unwrap();
+        // 用户明确要求 `inbox/` 也不能动：它装着还没进板的投递。
+        let inbox_file = board.parent().unwrap().join("inbox").join("note.json");
+        std::fs::create_dir_all(inbox_file.parent().unwrap()).unwrap();
+        std::fs::write(&inbox_file, r#"{"id":"n1","title":"待办"}"#).unwrap();
 
         let swept = sweep_orphan_manifests(&[workdir.path().to_path_buf()]);
 
         assert_eq!(swept, vec![workdir.path().to_string_lossy().to_string()]);
         // 数据必须还在：清理只针对清单。
         assert!(board.exists());
+        assert!(
+            inbox_file.exists(),
+            "inbox 下的投递不能随清理消失: {}",
+            inbox_file.display()
+        );
         let manifest = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
             .manifests_dir()
             .join("superpowers-kanban.json");

@@ -8,12 +8,8 @@
 //! 被删/写、随 `.yi-agent/supervisors/` 被清理而消失。若把「用户装过看板」也放在
 //! 清单里，清单丢失时用户的看板就凭空消失——那正是这次要消灭的行为。
 //!
-//! 本模块只被两个显式动作调用：添加、移除。没有任何自动流程会创建或删除它。
-
-// 本模块先落地「事实层」，调用方（`kanban_add` / `kanban_remove` / `kanban_installed`
-// 三个 RPC）在同一分支的后续提交里接上（见 lead_loop.rs 对预留取值的同一处理）。
-// 接线完成后这条 allow 必须删掉，否则会掩盖真正的死代码。
-#![allow(dead_code)]
+//! 只被三处显式调用：`kanban/add`（写记录）、`kanban/remove`（删记录）、
+//! `kanban/installed`（读记录）。没有任何自动流程会创建或删除它。
 
 use std::path::{Path, PathBuf};
 
