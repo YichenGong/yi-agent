@@ -1166,14 +1166,15 @@ export default function App() {
         // 「superpowers kanban」后界面上什么都不会发生——右键菜单不会长出
         // 「打开看板」，面板也不会出现，只能重启。读的是刚回读的权威值。
         //
-        // 关掉时把已打开的项目看板收起来：开关关了之后那块区域只会读到
-        // unavailable，留着就是一格「看板不可用」的死界面。
+        // 关掉时**不**收起已打开的项目看板：设计 §7.2 要求点进去看到
+        // 「看板已暂停：全局开关已关闭」，自动收掉等于把这句话也一并藏了，
+        // 用户只会觉得「我刚开着它自己没了」。
         const kanbanOn = read("superpowers_kanban");
         setKanbanEnabled(kanbanOn);
-        if (!kanbanOn) setKanbanProject(null);
-        // 开关拨开后要立刻知道「哪些项目已经装过」，否则菜单里全是「添加看板」。
-        // 拨关时不必清：未添加列表本就为空的语义由 `kanbanEnabled === true` 门控。
-        if (kanbanOn) void refreshKanbanAdded();
+        // 无论拨开还是拨关都要重新读「哪些项目已添加」：开关关着时已添加的项目
+        // 仍需在右键菜单里显示「看板已暂停」并允许移除（设计 §5.2），所以这份
+        // 列表不能由开关门控。
+        void refreshKanbanAdded();
         // 关掉旁问开关时立刻清掉**本地**槽位的旁支视图。宿主那边的 `close_all`
         // 已经把它们都关了，界面上再挂着就是点不动的空壳（点进去只会得到
         // `side_not_found`）。
@@ -2056,6 +2057,10 @@ export default function App() {
       trace.controller.close();
       sess.setPanelOpen(false);
       diff.resetThreadDiff();
+      // 新建会话也是导航：用户要看到的是新会话，而不是仍占满主区域的看板。
+      // `newThread` 与 `deleteThread` 都不经过 `selectThread`（那里是清看板的
+      // 唯一入口），所以这两条路径必须各自显式退出看板。
+      setKanbanProject(null);
       force((v) => v + 1);
       // Remote-only (S2): register the fresh thread in the subscription window
       // *now*. It picks a new id (not previously warm) and gets `warm` below, so
@@ -2356,6 +2361,9 @@ export default function App() {
       trace.controller.close();
       sess.setPanelOpen(false);
       diff.resetThreadDiff();
+      // 删掉当前会话也是导航：主区域若还占着项目看板，用户会以为删除没生效。
+      // 与 `newThread` 同理，这条路径不经过 `selectThread`。
+      setKanbanProject(null);
     }
     force((v) => v + 1);
     await sess.refreshThreads();
@@ -3931,18 +3939,23 @@ export default function App() {
               onRemoveWorkspace={removeWorkspace}
               onBrowse={onBrowse}
               // 右键项目 →「打开看板」：看板是项目级特性，入口就该在项目上。
-              // 只在开关为真时提供，否则点了也只会得到「不可用」。
-              onOpenKanban={
-                kanbanEnabled === true
-                  ? (cwd: string) => setKanbanProject(cwd)
-                  : undefined
-              }
+              //
+              // 不按开关门控：开关关着时已添加的项目也要能点开，进去看到
+              // 「看板已暂停」（设计 §5.2 / §7.2）。未添加的项目在开关关着时
+              // 仍然没有这个入口，因为 `onAddKanban` 才是被门控的那一个。
+              onOpenKanban={(cwd: string) => setKanbanProject(cwd)}
               // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
-              kanbanAdded={kanbanEnabled === true ? kanbanAdded : []}
+              //
+              // 注意 `kanbanAdded` 与 `onRemoveKanban` **不按开关门控**：设计 §5.2
+              // 要求「开关关着、项目已添加」时仍能看到看板已暂停、并且能移除它。
+              // 若这里跟着开关传空数组，用户就没法在关闭状态下清理自己添加过的看板。
+              kanbanAdded={kanbanAdded}
               onAddKanban={kanbanEnabled === true ? addKanban : undefined}
-              onRemoveKanban={kanbanEnabled === true ? removeKanban : undefined}
+              onRemoveKanban={removeKanban}
+              // 开关关着时右键显示「看板已暂停」，但常驻行仍在（设计 §7.2）。
+              kanbanPaused={kanbanEnabled !== true}
               // 侧栏那行要能标出「当前看的就是这个项目的板」。
-              activeKanbanProject={kanbanEnabled === true ? kanbanProject : null}
+              activeKanbanProject={kanbanProject}
               isMobile={isMobile}
               statusStale={offline}
               onOpenSettings={() => prefs.setSettingsOpen(true)}
@@ -3983,7 +3996,7 @@ export default function App() {
              点击任意会话即离开看板（见 `selectThread` 开头）：用户点了会话就是想看
              会话。板头的「关闭看板」按钮用于"不切会话、只想退出看板"的情形。
             */}
-            {kanbanProject !== null && kanbanEnabled === true ? (
+            {kanbanProject !== null ? (
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
                 <div className="flex shrink-0 items-center justify-between border-b border-line px-3 py-1">
                   <span className="truncate text-xs text-fg-muted" title={kanbanProject}>
@@ -3999,6 +4012,7 @@ export default function App() {
                 </div>
                 <ProjectKanban
                   enabled
+                  paused={kanbanEnabled !== true}
                   project={kanbanProject}
                   call={kanbanCall}
                   onOpenThread={(threadId) => {

@@ -9065,6 +9065,49 @@ describe("App 项目看板入口", () => {
     expect(screen.queryByText("打开看板")).toBeNull();
   });
 
+  it("开关关着但项目已添加时，右键显示已暂停并允许移除", async () => {
+    // 设计 §5.2 第三行：全局开关关掉只是让监督器停掉进程，用户添加过的项目
+    // 仍需可见、可移除。否则用户关一次开关就再也清理不掉自己添加的看板。
+    state.kanbanFlagEnabled = false;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/remove"] = () => ({ removed: true });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    openGroupMenu("/proj");
+    expect(screen.queryByText("添加看板")).toBeNull();
+    // 开关关着不能打开看板（那块区域只会读到 unavailable）。
+    expect(screen.queryByText("打开看板")).toBeNull();
+    // 但必须告诉用户「已添加、当前是暂停的」，并留出移除入口。
+    expect(screen.getByText("看板已暂停")).toBeTruthy();
+    fireEvent.click(screen.getByText("移除看板"));
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "kanban/remove",
+        params: { project: "/proj" },
+      }),
+    );
+  });
+
+  it("开关关着时常驻行仍在，点开显示看板已暂停", async () => {
+    // 设计 §7.2：「全局开关关着时该行仍显示（项目确实添加过），点击进入后显示
+    // 看板已暂停」。行消失的话，「我明明加过看板」这个事实对用户就不可见了。
+    state.kanbanFlagEnabled = false;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    render(<App />);
+
+    const row = () =>
+      document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
+    await waitFor(() => expect(row()).not.toBeNull());
+
+    fireEvent.click(row()!);
+    expect(await screen.findByText(/看板已暂停/)).toBeTruthy();
+  });
+
   it("在设置里拨开开关后，右键立刻长出「打开看板」，无需重启", async () => {
     // 这条同时守着两个回归：
     // 1. 拨完开关必须立刻重读「哪些项目装了看板」（不重启）。
@@ -9179,6 +9222,73 @@ describe("App 项目看板入口", () => {
     fireEvent.click(screen.getByText("one"));
 
     // 看板必须消失，会话内容可见。
+    await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
+    expect(screen.queryByText("关闭看板")).toBeNull();
+  });
+
+  it("打开项目看板后新建会话，也直接看到新会话", async () => {
+    // `newThread` 不经过 `selectThread`，清看板必须在那条路径里也做一次；
+    // 漏掉的话用户新建完还在看板上，会以为按钮没生效。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: "/proj", exists: true }],
+    });
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
+    expect(await screen.findByText("项目卡")).toBeTruthy();
+
+    // 新建会话（先选目录，再确认走了 thread/start）。
+    fireEvent.click(await screen.findByRole("button", { name: /new thread/i }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^proj$/ }));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
+    );
+
+    await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
+    expect(screen.queryByText("关闭看板")).toBeNull();
+  });
+
+  it("删除当前会话后不留在看板上", async () => {
+    // 与 `newThread` 同理：`deleteThread` 也不经过 `selectThread`。这里删的正是
+    // 当前会话，主区域若不退出看板，用户会以为删除没生效。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    // 先选中会话（让它成为当前会话），再看板。
+    fireEvent.click(screen.getByText("one"));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
+    expect(await screen.findByText("项目卡")).toBeTruthy();
+
+    // 删掉当前会话。
+    const row = screen.getByText("one");
+    fireEvent.mouseEnter(row.closest("[data-thread-id]") ?? row);
+    fireEvent.click(screen.getByRole("button", { name: /delete thread/i }));
+
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/delete")).toBe(true),
+    );
     await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
     expect(screen.queryByText("关闭看板")).toBeNull();
   });

@@ -27,17 +27,27 @@ import type { RpcCall } from "../lib/rpcCall";
 
 export function ProjectKanban({
   enabled,
+  paused = false,
   project,
   call,
   onOpenThread,
 }: {
   enabled: boolean;
+  /**
+   * 全局看板开关关着。
+   *
+   * 关着时监督器已把该项目的看板进程停掉，宿主的查询 socket 不会应答，
+   * 照常读只会得到一条「不可用：连不上」的底层错误——那对用户毫无信息量。
+   * 这里直接说清是开关导致的暂停，并告诉他打开开关就会恢复。
+   */
+  paused?: boolean;
   /** 哪个项目的看板（项目根绝对路径）。 */
   project: string;
   call: RpcCall;
   onOpenThread?: (threadId: string) => void;
 }) {
-  const { payload } = useKanbanBoard({ enabled, call, project });
+  // 暂停时不轮询：进程已被停掉，每秒去问只会白刷连接失败。
+  const { payload } = useKanbanBoard({ enabled: enabled && !paused, call, project });
 
   const cards = useMemo(
     () => (payload?.state === "ok" ? toCards(payload.board) : []),
@@ -57,7 +67,17 @@ export function ProjectKanban({
         <span className="text-xs text-fg-muted">{cards.length} 张卡</span>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        {payload === null ? (
+        {paused ? (
+          // 暂停优先于一切：开关关着时读到的必然是「连不上」，那条底层错误
+          // 会掩盖真正的原因（开关关了），所以这里不读也不显示它。
+          <div className="max-w-prose space-y-1">
+            <p className="text-sm text-fg">看板已暂停</p>
+            <p className="text-xs text-fg-muted">
+              全局开关已关闭，该项目的看板进程已被停掉。卡片数据仍然保留，
+              在设置里重新打开开关即可恢复。
+            </p>
+          </div>
+        ) : payload === null ? (
           // 还没读到第一份应答：说「正在读」，不要空白——用户刚点进来。
           <p className="text-xs text-fg-muted">正在读看板…</p>
         ) : payload.state === "unavailable" ? (
@@ -65,7 +85,7 @@ export function ProjectKanban({
             <p className="text-sm text-fg">看板不可用</p>
             <p className="text-xs break-all text-fg-muted">{payload.detail}</p>
             <p className="text-xs text-fg-muted">
-              看板进程由开关打开时部署的监督清单拉起；若刚打开开关，稍等片刻再刷新。
+              看板进程由添加看板时写入的监督清单拉起；刚添加完时可能要等几秒。
             </p>
           </div>
         ) : cards.length === 0 ? (
