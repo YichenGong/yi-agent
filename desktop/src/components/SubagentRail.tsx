@@ -18,7 +18,7 @@
  */
 import { type Ref, useState } from "react";
 import { formatCompact } from "../lib/compactNumber";
-import { buildSubagentTree, filterActiveNodes, type SubagentTreeNode } from "../lib/subagentTree";
+import { buildSubagentTree, type SubagentTreeNode } from "../lib/subagentTree";
 import { shortTaskId, subagentState, totalTokens, type SubagentRow } from "../lib/subagents";
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
 
@@ -270,18 +270,17 @@ export function SubagentRail({
 }) {
   const [filter, setFilter] = useState<"all" | "active">("all");
 
-  const tree = buildSubagentTree(rows);
-  const activeCount = rows.filter((row) => subagentState(row.state).active).length;
-  const activeNodes = filterActiveNodes(tree);
+  const activeRows = rows.filter((row) => subagentState(row.state).active);
+  const activeCount = activeRows.length;
 
   // 筛选只对「进行中」有意义：活跃数归零时自动退回全部，用户不会对着一个永远
   // 空着的列表——派生而不是 effect 同步，就不会有「先渲染空列表再回退」的一帧。
   const effectiveFilter = activeCount > 0 ? filter : "all";
   const nodes =
     effectiveFilter === "active"
-      ? // 重建一次：筛掉父节点后缩进与引导线必须跟着重算，否则会留下悬空的竖线。
-        buildSubagentTree(activeNodes.map((node) => node.row))
-      : tree;
+      ? // 按活跃行直接建树：筛掉父节点后缩进与引导线必须跟着重算，否则会留下悬空的竖线。
+        buildSubagentTree(activeRows)
+      : buildSubagentTree(rows);
 
   const totalUsage = rows.reduce((sum, row) => sum + rowTokens(row), 0);
 

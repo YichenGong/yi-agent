@@ -207,7 +207,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
     });
 
     const hasEarlier = window.initialised && blocks.length > visible.length;
-  const usage = taskInfo.usage ?? null;
+    const usage = taskInfo.usage ?? null;
 
     return (
       // 外层只负责定位浮钮：浮钮必须悬浮在视口之上，不能占正文流的空间，
