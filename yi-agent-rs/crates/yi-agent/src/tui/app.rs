@@ -6179,6 +6179,7 @@ fn daemon_agents_summary_at(
         yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
             session_id,
             active_only,
+            thread_id: None,
         },
     )
     .map_err(|error| error.to_string())?;
@@ -6207,6 +6208,7 @@ fn subagent_children_at(socket: &std::path::Path) -> SubagentListState {
         yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
             session_id: Some(root.session_id),
             active_only: false,
+            thread_id: None,
         },
     ) {
         Ok(response) => response,

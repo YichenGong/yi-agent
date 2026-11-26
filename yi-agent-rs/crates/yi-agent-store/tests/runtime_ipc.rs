@@ -2754,6 +2754,7 @@ fn daemon_lists_compact_task_summaries() {
         IpcRequest::ListTaskSummaries {
             session_id: Some(root.to_string()),
             active_only: false,
+            thread_id: None,
         },
     )
     .unwrap() else {
@@ -2770,6 +2771,7 @@ fn daemon_lists_compact_task_summaries() {
         IpcRequest::ListTaskSummaries {
             session_id: None,
             active_only: true,
+            thread_id: None,
         },
     )
     .unwrap() else {
@@ -5567,6 +5569,7 @@ fn an_autonomous_session_is_listed_after_a_daemon_restart() {
         IpcRequest::ListTaskSummaries {
             session_id: None,
             active_only: false,
+            thread_id: None,
         },
     )
     .unwrap();
@@ -5922,6 +5925,7 @@ fn cancelling_a_thread_cancels_only_its_own_children() {
             IpcRequest::ListTaskSummaries {
                 session_id: Some(session_id.clone()),
                 active_only: false,
+                thread_id: None,
             },
         )
         .unwrap() else {

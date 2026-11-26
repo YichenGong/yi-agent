@@ -214,6 +214,7 @@ fn task_snapshot(socket: &Path) -> String {
         IpcRequest::ListTaskSummaries {
             session_id: None,
             active_only: false,
+            thread_id: None,
         },
     )
     .expect("list runtime task summaries") else {
@@ -288,6 +289,7 @@ fn await_direct_child(socket: &Path, run: &mut RealAgentRun) -> String {
             IpcRequest::ListTaskSummaries {
                 session_id: None,
                 active_only: false,
+                thread_id: None,
             },
         )
         .expect("list runtime tasks");

@@ -226,6 +226,7 @@ fn all_task_ids(socket: &Path) -> Vec<String> {
         IpcRequest::ListTaskSummaries {
             session_id: None,
             active_only: false,
+            thread_id: None,
         },
     ) {
         Ok(IpcResponse::TaskSummaries { tasks }) => tasks.into_iter().map(|t| t.task_id).collect(),
@@ -240,6 +241,7 @@ fn direct_child_terminal_state(socket: &Path, before: &[String]) -> Option<Strin
         IpcRequest::ListTaskSummaries {
             session_id: None,
             active_only: false,
+            thread_id: None,
         },
     )
     .ok()?
@@ -273,6 +275,7 @@ fn task_snapshot(socket: &Path) -> String {
         IpcRequest::ListTaskSummaries {
             session_id: None,
             active_only: false,
+            thread_id: None,
         },
     ) else {
         return "could not list task summaries".into();

@@ -84,12 +84,20 @@ pub(crate) async fn watch_children(
             yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
                 session_id: None,
                 active_only: false,
+                thread_id: Some(thread_id.clone()),
             },
         ) {
             Ok(yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks }) => tasks,
+            Ok(other) => {
+                tracing::warn!(%thread_id, ?other, "children watch received non-summary response");
+                continue;
+            }
             // A daemon that is briefly unavailable is not a change; the next
             // poll will pick the list back up.
-            _ => continue,
+            Err(error) => {
+                tracing::warn!(%thread_id, %error, "children watch poll failed");
+                continue;
+            }
         };
         let current = children_for_thread(&tasks, &thread_id);
         if current == last {
@@ -430,6 +438,17 @@ mod tests {
                 }
                 let request: yi_agent_store::ipc::RequestEnvelope =
                     serde_json::from_str(&line).expect("watch sends well-formed IPC");
+                assert!(
+                    matches!(
+                        &request.command,
+                        yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
+                            thread_id: Some(t),
+                            ..
+                        } if t == "thread-a"
+                    ),
+                    "children watch must scope ListTaskSummaries to its own thread_id, got: {:?}",
+                    request.command
+                );
                 let tasks = if answered == 0 {
                     Vec::new()
                 } else {

@@ -355,6 +355,13 @@ pub enum IpcRequest {
         session_id: Option<String>,
         #[serde(default)]
         active_only: bool,
+        /// Optional conversation scope: when present, only tasks tagged with
+        /// this `thread_id` are returned. Keeping the filter on the daemon side
+        /// stops a single thread's view from growing with every historical
+        /// conversation in the same project (which otherwise blows past the
+        /// IPC frame cap). Omitted on older clients, which still see all tasks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
     },
     ReadTaskEvents {
         task_id: String,
