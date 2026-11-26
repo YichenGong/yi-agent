@@ -12,6 +12,9 @@
 //!   这里刻意不用 git tag 判定：Tauri 壳的版本号来自 `tauri.conf.json`，
 //!   与 workspace 的 tag 无强绑定，按 tag 猜只会让结果更难解释。
 
+#[path = "build_kind_agreement.rs"]
+mod build_kind_agreement;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -150,10 +153,43 @@ fn expected_runtime_build_id(kind: &str) -> String {
     // parser that assumes a particular spacing silently breaks on format changes.
     let identity: serde_json::Value = serde_json::from_str(&text)
         .unwrap_or_else(|error| panic!("unparseable sidecar identity output: {error}\n{text}"));
+    warn_on_build_kind_mismatch(kind, &identity, &binary);
     identity["build_id"]
         .as_str()
         .unwrap_or_else(|| panic!("no build_id in sidecar identity output: {text}"))
         .to_string()
+}
+
+/// 壳与它要打包的 sidecar 构建类型不一致时大声警告。
+///
+/// 为什么这条值得单独报出来：两者是**独立构建**的两个二进制，而「功能开关
+/// 是否开启」由各自进程独立判定。壳是 release 时 `yi_agent_flags` 的硬闸把
+/// 所有开关钉成关，于是 `setup` 不建灵动岛窗口；而随包的 sidecar 若是 dev，
+/// 它在 `flags/list` 里报到的是「已开启」。前端据此上报模型，落进「没有窗口」
+/// 那一支被静默丢掉——用户看到的就是「开关开着、任务在跑、岛有时候出现有时候
+/// 不出现」（实测就是这个组合）。
+///
+/// 判据本身在 `build_kind_agreement.rs`，与集成测试共用同一份代码。
+fn warn_on_build_kind_mismatch(kind: &str, identity: &serde_json::Value, binary: &Path) {
+    let version = identity["display_version"].as_str().unwrap_or("");
+    let shell = build_kind_agreement::BuildKind::from_shell_kind(kind);
+    let sidecar = build_kind_agreement::BuildKind::from_display_version(version);
+    if !build_kind_agreement::mismatched_gates(shell, sidecar) {
+        return;
+    }
+    println!(
+        "cargo:warning=build kind mismatch: shell is `{kind}` but the bundled sidecar \
+         reports `{version}` ({}). Feature flags are evaluated separately in each \
+         process, so experimental features (e.g. `dynamic_island`) may be reported as \
+         enabled by the daemon while this shell's hard gate keeps them off. \
+         Rebuild both with desktop/scripts/build-sidecar.sh {}.",
+        binary.display(),
+        if shell.flags_can_be_enabled() {
+            "debug"
+        } else {
+            "release"
+        },
+    );
 }
 
 /// Locate the sidecar this build would ship.

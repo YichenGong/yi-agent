@@ -71,18 +71,49 @@ pub fn apply_model<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     model: IslandModel,
 ) -> tauri::Result<()> {
-    use tauri::{Emitter, EventTarget, Manager};
+    use tauri::Manager;
 
     let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
-        // 窗口由 `ensure_window` 在 setup 时建好；到这里还没有说明创建失败过，
-        // 直接放弃这一帧，不要在这里补建（那会把错误埋进事件循环）。
-        return Ok(());
+        if model.is_empty() {
+            // 空模型 + 没有窗口 = 什么都不用做。不在这里建一扇空窗。
+            return Ok(());
+        }
+        // 有内容却没有窗口 ⇒ 必须补建，不能丢掉这一帧。
+        //
+        // 为什么不能像早先那样直接放弃：窗口此前**只**在 `setup` 里按桌面壳
+        // 自己的 flag 判定创建，而前端上报与否依据的是 **sidecar** 的
+        // `flags/list`。两个二进制是各自独立构建的，构建类型一不一致（实测
+        // 打包结果：`/Applications/yi-agent.app` 的壳是 release、随包的
+        // sidecar 是 dev），壳侧 `is_enabled` 恒为假 ⇒ 永不建窗，前端却看到
+        // 「已开启」⇒ 每帧模型都在这里被静默丢弃。用户看到的就是「开关开着、
+        // 任务在跑、岛有时候出现有时候不出现」——只有等他手动拨一次开关
+        // （走 `island_set_enabled`）才会把窗口建出来。
+        //
+        // 「模型非空」本身就是前端认为功能已开的证据，所以这个时机是自洽的，
+        // 不需要把窗口的生死绑在另一个进程的开关判定上。
+        ensure_window(app)?;
+        let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
+            // 建了还是拿不到：真的失败了（窗口系统拒绝），这一帧只能放弃。
+            return Ok(());
+        };
+        return show_model(app, &window, model);
     };
 
     if model.is_empty() {
         window.hide()?;
         return Ok(());
     }
+
+    show_model(app, &window, model)
+}
+
+/// 把一帧非空模型推给已经存在的窗口并让它可见。
+fn show_model<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    model: IslandModel,
+) -> tauri::Result<()> {
+    use tauri::{Emitter, EventTarget};
 
     // 先推模型再显示：顺序反了会先看到上一帧的旧内容。
     // 窗口真正的尺寸由前端测完通过 `island_resize` 设置（那里也会 `show`），
@@ -439,6 +470,69 @@ mod tests {
         assert!(
             require_caller(&main, ISLAND_WINDOW).is_err(),
             "the island must not be able to turn itself on or off"
+        );
+    }
+
+    /// 有内容的模型必须自己把窗口建出来。
+    ///
+    /// 这是一条真实的失败路径的回归测试：「开关开着、任务在跑、岛上什么都没有」。
+    /// 窗口此前只在 `setup` 里按**桌面壳自己的** flag 判定创建，而前端读的是
+    /// **sidecar** 的 `flags/list`——两个二进制构建类型不一致时（实测：
+    /// `/Applications/yi-agent.app` 的壳是 release、带的 sidecar 是 dev），壳侧
+    /// 恒为关、前端恒为开，`apply_model` 就永远落在「没有窗口」这一支，把每一帧
+    /// 模型静默丢掉。只有用户手动拨一次开关（走 `island_set_enabled`）才会建窗，
+    /// 于是表现为「有时候出现有时候不出现」。
+    ///
+    /// 模型能送到这里，本身就是「前端认为功能已开」的证据，所以这里必须补建，
+    /// 而不是依赖某个更早的、可能与前端判据不一致的时机。
+    #[test]
+    fn a_non_empty_model_creates_the_window_it_reports_to() {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        assert!(
+            app.get_webview_window(ISLAND_WINDOW).is_none(),
+            "precondition: no island window yet"
+        );
+
+        apply_model(
+            app.handle(),
+            IslandModel {
+                running: vec![IslandRunning {
+                    thread_id: "a".into(),
+                    title: "A".into(),
+                }],
+                finished: vec![],
+                finished_overflow: 0,
+            },
+        )
+        .expect("apply_model must not fail");
+
+        let window = app
+            .get_webview_window(ISLAND_WINDOW)
+            .expect("a model with content must materialise the island window");
+        assert!(
+            window.is_visible().unwrap_or(false),
+            "the island must be visible once it has content"
+        );
+    }
+
+    /// 空模型不许建窗：否则「开关开着但从没跑过任务」也会留一扇隐形窗口。
+    #[test]
+    fn an_empty_model_does_not_create_a_window() {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        apply_model(
+            app.handle(),
+            IslandModel {
+                running: vec![],
+                finished: vec![],
+                finished_overflow: 0,
+            },
+        )
+        .expect("apply_model must not fail");
+        assert!(
+            app.get_webview_window(ISLAND_WINDOW).is_none(),
+            "nothing to show means no window at all"
         );
     }
 
