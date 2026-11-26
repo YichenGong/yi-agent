@@ -1186,26 +1186,26 @@ pub(crate) async fn run_thread_driver(
         // 探测的上限先应用：它是纯配置改动、无回执、不影响历史，且必须在本轮
         // 落盘之后（否则正在跑的这轮会被改写语义）。用户命令若也在排队，随后
         // 执行并以它为准——用户的选择永远覆盖后台探测值。
-        if let Some(max_images) = pending_image_limit.take() {
-            if last_persist.is_ok() {
-                let (next_agent, applied) = apply_session_command(
-                    agent,
-                    SessionCommand::HotApplyImageLimit { max_images },
-                    &provider,
-                    &config,
-                    &store,
-                    &thread_id,
-                    &hub,
-                    &turn_tx,
-                    &status,
-                    mcp.as_ref(),
-                    &mcp_workdir,
-                    &mut pending_persistence,
-                )
-                .await;
-                agent = next_agent;
-                last_persist = last_persist.and(applied);
-            }
+        if let Some(max_images) = pending_image_limit.take()
+            && last_persist.is_ok()
+        {
+            let (next_agent, applied) = apply_session_command(
+                agent,
+                SessionCommand::HotApplyImageLimit { max_images },
+                &provider,
+                &config,
+                &store,
+                &thread_id,
+                &hub,
+                &turn_tx,
+                &status,
+                mcp.as_ref(),
+                &mcp_workdir,
+                &mut pending_persistence,
+            )
+            .await;
+            agent = next_agent;
+            last_persist = last_persist.and(applied);
         }
         if let Some(command) = pending_session_command.take() {
             if let Err(error) = &last_persist {

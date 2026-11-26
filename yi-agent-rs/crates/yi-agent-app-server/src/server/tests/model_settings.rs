@@ -181,7 +181,6 @@ async fn config_read_follows_the_session_model_override() {
 #[tokio::test]
 async fn set_model_command_rebuilds_with_the_new_model() {
     let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
-    let config = yi_agent_core::AgentConfig::default();
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r); // 本测试不看 writer 输出
     let (hub, _client) = test_hub(server_w);
@@ -199,6 +198,12 @@ async fn set_model_command_rebuilds_with_the_new_model() {
         std::path::PathBuf::from("/tmp/yi-agent-app-server-test"),
         Arc::new(|_cmd: &str| None),
     ));
+    // 起点带一个来自**旧条目**的上限：切模型必须重推它，否则新模型会按旧模型
+    // 的额度裁图（切到更宽的条目后仍在丢图）。
+    let config = yi_agent_core::AgentConfig {
+        request_max_images: Some(3),
+        ..yi_agent_core::AgentConfig::default()
+    };
     let (decision_tx, decision_rx) = mpsc::channel::<(u64, Decision)>(16);
     let rx_arc = Arc::new(Mutex::new(decision_rx));
     let mut agent = yi_agent_core::Agent::new(provider.clone(), tools.clone(), config.clone())
@@ -217,27 +222,6 @@ async fn set_model_command_rebuilds_with_the_new_model() {
     // 宿主把委派 caller 绑到这个 session `Arc`;换成新 Arc 会让 fork 读到被丢弃的记录。
     let caller = yi_agent_subagent::CallerContext::new(original_handle.clone());
     let _keep_decision_tx = decision_tx;
-
-    // 起点带一个来自**旧条目**的上限：切模型必须重推它，否则新模型会按旧模型
-    // 的额度裁图（切到更宽的条目后仍在丢图）。
-    let config = yi_agent_core::AgentConfig {
-        request_max_images: Some(3),
-        ..config
-    };
-    let mut agent = yi_agent_core::Agent::new(provider.clone(), tools.clone(), config.clone())
-        .with_permission(checker.clone(), rx_arc.clone());
-    agent
-        .session_handle()
-        .lock()
-        .unwrap()
-        .replace_messages(vec![
-            yi_agent_core::Message::user("first"),
-            yi_agent_core::Message::assistant(vec![yi_agent_core::ContentBlock::Text(
-                "reply".into(),
-            )]),
-        ]);
-    let original_handle = agent.session_handle();
-    let caller = yi_agent_subagent::CallerContext::new(original_handle.clone());
 
     // 新条目解析出的 cfg:仍是有效的 anthropic 配置,只是 model 与上限换了。
     let mut effective = crate::test_support::test_config();
