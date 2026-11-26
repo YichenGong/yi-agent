@@ -380,9 +380,31 @@ pub(crate) async fn apply_session_command(
             .await;
             let _ = reply.send(persisted.clone());
         }
-        // 执行语义（重建 agent 让新上限在下一轮边界生效）由后续任务的 Task 3
-        // 实现；这里只留占位，避免本任务把执行逻辑提前塞进来。
-        SessionCommand::HotApplyImageLimit { .. } => {}
+        SessionCommand::HotApplyImageLimit { max_images } => {
+            // 探测出的张数上限到了。上限不烤进 provider（URL/key/model 都未变），
+            // 故复用当前 provider，只换 `request_max_images` 后重建 agent
+            // ——与 `SetReasoningEffort` 的重建语义逐条一致。
+            //
+            // 三样必须原样保留：session `Arc`（否则委派 caller 读不到本会话）、
+            // 工具注册表、审批路径（checker + decision_rx）。
+            //
+            // **没有 reply**：这条命令由后台探测任务投递，没有调用方在等回执，
+            // 因此这里不 send、也不返回 Err——失败无从报告，也不该报告。
+            let mut next_config = agent.config().clone();
+            next_config.request_max_images = Some(max_images as usize);
+            let session_handle = agent.session_handle();
+            let tools = agent.tools();
+            let permission = agent.permission_checker();
+            let decision = agent.decision_rx();
+            let mut rebuilt = yi_agent_core::Agent::new(provider.clone(), tools, next_config)
+                .with_session_arc(session_handle);
+            if let (Some(checker), Some(rx)) = (permission, decision) {
+                rebuilt = rebuilt.with_permission(checker, rx);
+            }
+            rebuilt = carry_live_bindings(rebuilt, &agent);
+            tracing::info!(max_images, "session image limit applied from probe");
+            agent = rebuilt;
+        }
     }
     (agent, persisted)
 }

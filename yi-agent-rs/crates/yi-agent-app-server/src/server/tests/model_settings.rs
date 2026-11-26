@@ -391,6 +391,121 @@ async fn set_reasoning_effort_command_rebuilds_without_a_new_provider() {
     );
 }
 
+/// 探测出的图片张数上限到了 = 在两轮之间**重建** agent：只换
+/// `request_max_images`，provider 原样复用（上限不烤进 URL/key/model）。
+///
+/// 这条命令刻意没有回执——它由后台探测任务投递，没有调用方在等结果。所以这里
+/// 只能断言「返回 `Ok`」，不能像 effort 那条去 await 一个 reply channel。
+#[tokio::test]
+async fn a_hot_image_limit_command_rebuilds_with_only_the_cap_changed() {
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    // 起点取 `None`（未探测）：若实现漏了赋值，断言会停在 `None` 上而失败，
+    // 不会因为 fixture 自带一个值而蒙对。
+    let config = yi_agent_core::AgentConfig {
+        request_max_images: None,
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r); // 本测试不看 writer 输出
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+
+    let mut registry = yi_agent_core::ToolRegistry::new();
+    registry.register(Arc::new(FakeBash));
+    let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(registry);
+    let checker = Arc::new(yi_agent_core::permission::PermissionChecker::new(
+        yi_agent_core::permission::PermissionsConfig::default(),
+        yi_agent_core::autonomy::YoloSwitch::new(false),
+        std::path::PathBuf::from("/tmp/yi-agent-app-server-test"),
+        Arc::new(|_cmd: &str| None),
+    ));
+    let (decision_tx, decision_rx) = mpsc::channel::<(u64, Decision)>(16);
+    let rx_arc = Arc::new(Mutex::new(decision_rx));
+    let mut agent = yi_agent_core::Agent::new(provider.clone(), tools.clone(), config.clone())
+        .with_permission(checker.clone(), rx_arc.clone());
+    let original_handle = agent.session_handle();
+    let _keep_decision_tx = decision_tx;
+    assert_eq!(
+        agent.config().request_max_images,
+        None,
+        "the fixture starts with no probed cap"
+    );
+    // 记下与上限无关的字段，事后要断言它们没被顺手改掉。
+    let model_before = agent.config().model.clone();
+    let soft_before = agent.config().request_body_soft_limit;
+    let hard_before = agent.config().request_body_hard_limit;
+
+    let (agent, result) = apply_session_command(
+        agent,
+        SessionCommand::HotApplyImageLimit { max_images: 10 },
+        &provider,
+        &config,
+        &store,
+        "thread-hot-image-limit-1",
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        None,
+        &std::env::temp_dir(),
+        &mut Default::default(),
+    )
+    .await;
+
+    assert!(
+        result.is_ok(),
+        "a hot image limit must not report an error: {result:?}"
+    );
+    assert_eq!(
+        agent.config().request_max_images,
+        Some(10),
+        "the rebuilt agent must run under the probed cap"
+    );
+    // 上限是唯一该变的字段：重建顺手改掉别的设置会静默重置用户配置。
+    assert_eq!(
+        agent.config().model,
+        model_before,
+        "the rebuild must not touch the model"
+    );
+    assert_eq!(
+        agent.config().request_body_soft_limit,
+        soft_before,
+        "the rebuild must not touch the byte budget"
+    );
+    assert_eq!(
+        agent.config().request_body_hard_limit,
+        hard_before,
+        "the rebuild must not touch the byte budget"
+    );
+    // 三样必须原样保留，与 SetReasoningEffort 的重建语义一致。
+    assert!(
+        Arc::ptr_eq(&original_handle, &agent.session_handle()),
+        "the rebuild must reuse the session Arc, not swap in a new one"
+    );
+    assert!(
+        Arc::ptr_eq(&agent.tools(), &tools),
+        "the rebuild must keep the very same tool registry"
+    );
+    assert!(
+        Arc::ptr_eq(
+            &agent
+                .permission_checker()
+                .expect("the rebuild must re-attach the permission checker"),
+            &checker
+        ),
+        "the rebuild must keep the approval checker"
+    );
+    assert!(
+        agent.decision_rx().is_some(),
+        "the rebuild must keep the decision channel"
+    );
+    assert!(
+        turn_rx.try_recv().is_err(),
+        "a hot apply must not report a turn as finished"
+    );
+}
+
 /// provider 构造失败时(如未授权的 provider 名):回执 `Err`,且**原 agent 原样保留**,
 /// 绝不留下半重建状态(沿用既有重建的原子性)。
 #[tokio::test]
