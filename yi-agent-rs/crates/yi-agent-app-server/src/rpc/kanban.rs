@@ -1,14 +1,17 @@
 //! `kanban/*` 域的 RPC 处理函数。
 //!
-//! 只读域，权限档 `Observe`：看板是本地文件推导出来的事实，不含凭据。
-//! 省掉「哪些项目有权看看板」这个问题——与 `mcp/list`、`skill/list` 同档。
-//! 与它们同构：臂体在域内应答后回主循环下一轮，`_` 交回 `serve()`。
+//! 主档 `Observe`：看板是本地文件推导出来的事实，不含凭据。省掉「哪些项目有权
+//! 看看板」这个问题——与 `mcp/list`、`skill/list` 同档。与它们同构：臂体在域内
+//! 应答后回主循环下一轮，`_` 交回 `serve()`。
+//!
+//! 例外是 `kanban/add`：它写监督清单与「已添加」记录，与 `model/upsert` 同档
+//! 要求 `Control`，且只在 dev 构建开放。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::protocol::{RequestEnvelope, RequestId};
 use crate::rpc::{AppState, Flow};
-use crate::server::{ok_response, write_response};
+use crate::server::{err_response, ok_response, write_response};
 
 /// 读看板的超时。短是刻意的：调用方是桌面面板的一次刷新，等太久不如先显示
 /// 「不可用」——那是一个正常状态，不是失败。
@@ -30,6 +33,93 @@ pub(crate) async fn handle(
                 ok_response(id, serde_json::json!({ "installed": installed })),
             )
             .await?;
+        }
+        // 给单个项目装配看板。写操作，需要 Control。
+        //
+        // 只在 dev 构建开放：看板的二进制随 dev 构建分发，release 包里没有它，
+        // 让用户点到一个必然失败的按钮不如直接不存在这个方法。
+        "kanban/add" => {
+            if state.client_scope < crate::protocol::Scope::Control {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::insufficient_scope(
+                            crate::protocol::Scope::Control,
+                        ),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            if yi_agent_flags::build_kind() != "dev" {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::method_not_found("kanban/add"),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let Some(project) = req.params.get("project").and_then(|v| v.as_str()) else {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::invalid_params("`project` is required"),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            };
+            // 只认已登记项目：一个拼错的路径不该在那里凭空长出一个 .yi-agent。
+            if !state.workspaces.list().iter().any(|known| known == project) {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let Some(bin) = crate::kanban_rpc::resolve_kanban_binary() else {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::internal("找不到看板二进制，无法装配看板"),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            };
+            match install_project(Path::new(project), &bin) {
+                Ok(()) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        ok_response(id, serde_json::json!({ "ok": true })),
+                    )
+                    .await?
+                }
+                Err(error) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, crate::protocol::RpcError::internal(error)),
+                    )
+                    .await?
+                }
+            }
         }
         // 看板：一次取全部卡片，列映射交给前端。
         //
@@ -53,8 +143,41 @@ pub(crate) async fn handle(
     Ok(Flow::Continue)
 }
 
-/// 从请求里取项目根。缺省/空串/非字符串都当作「没说」，回退到宿主目录。
+/// 给**单个项目**装配看板：写监督清单，再记下「已添加」。
 ///
+/// 顺序是刻意的：先写清单、后写记录。反过来的话，清单写失败会留下一条
+/// 「已添加但没有清单」的记录，用户看到「装好了」却起不来进程。现在反过来失败
+/// 时最多留一份没人读的清单（无记录 = 未添加，界面不显示），无害且可重试。
+///
+/// **不**校验项目是否在 `workspaces.list()` 里——校验放在 RPC 臂，便于本函数
+/// 在测试里直接对临时目录调用。
+pub(crate) fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), String> {
+    if !kanban_bin.is_file() {
+        return Err(format!(
+            "看板二进制不存在：{}。请确认这是 dev 构建，或重新安装。",
+            kanban_bin.display()
+        ));
+    }
+    crate::kanban_rpc::ensure_supervisor_manifest(project, kanban_bin)?;
+    crate::kanban_install::mark_added(project, kanban_switch_on())
+}
+
+/// 全局开关当前是否打开。只写进 `added.json` 供排查，不参与决策。
+fn kanban_switch_on() -> bool {
+    yi_agent_flags::store::flags_path()
+        .map(|path| {
+            yi_agent_flags::store::status_for_switch_at(
+                &path,
+                "superpowers_kanban",
+                yi_agent_flags::build_kind(),
+                None,
+            )
+            .0
+        })
+        .unwrap_or(false)
+}
+
+/// 从请求里取项目根。缺省/空串/非字符串都当作「没说」，回退到宿主目录。///
 /// 不校验是否存在：不存在的目录会让清单查找失败并如实报 unavailable，这与
 /// 「项目已删除」是同一件事，不需要额外一条错误通道。也不 `canonicalize`：
 /// 用户登记的项目路径就是清单所在那一份，换成真实路径反而会指向 symlink 目标。
@@ -141,5 +264,53 @@ mod tests {
             crate::kanban_install::installed_among(&projects_param(&json!({ "projects": [] })))
                 .is_empty()
         );
+    }
+
+    /// 添加只影响指定项目：另一个项目连目录都不该被创建。
+    #[test]
+    fn adding_a_project_touches_only_that_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // `install_project` 会校验二进制存在，所以这里造一个真实文件当替身。
+        let bin = dir.path().join("fake-kanban");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh
+",
+        )
+        .unwrap();
+
+        let outcome = crate::rpc::kanban::install_project(&a, &bin);
+        assert!(outcome.is_ok(), "{outcome:?}");
+
+        assert!(crate::kanban_install::is_added(&a));
+        assert!(
+            yi_agent_supervisors::supervisor::Layout::for_workdir(&a)
+                .manifests_dir()
+                .join("superpowers-kanban.json")
+                .exists()
+        );
+        // 核心不变量。
+        assert!(!crate::kanban_install::is_added(&b));
+        assert!(!b.join(".yi-agent").exists());
+    }
+
+    /// 二进制不存在时不留半装状态：`added.json` 不能写。
+    #[test]
+    fn a_failed_install_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("x");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let outcome = crate::rpc::kanban::install_project(
+            &project,
+            std::path::Path::new("/nonexistent/kanban"),
+        );
+
+        assert!(outcome.is_err());
+        assert!(!crate::kanban_install::is_added(&project));
     }
 }
