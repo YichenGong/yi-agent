@@ -224,7 +224,9 @@ export function SubagentTrace({
             <h2
               ref={headingRef}
               tabIndex={-1}
-              className="line-clamp-2 min-w-0 break-words text-sm font-medium text-fg"
+              // 焦点是给屏幕阅读器的落点，不是视觉提示：h2 不可交互，浏览器默认
+              // 焦点环会在这块标题上画一个亮蓝圆角框，看着像选中状态出错。
+              className="line-clamp-2 min-w-0 break-words text-sm font-medium text-fg outline-none"
             >
               {titleOf(row, taskId)}
             </h2>

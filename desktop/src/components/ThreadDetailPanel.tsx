@@ -121,8 +121,12 @@ export function ThreadDetailPanel({
 
   useEffect(() => () => cleanupDrag.current?.(), []);
 
+  // 标签一律不换行。260px 最窄宽 + 大字号下「子 agent」会被折成「子 / agent」，
+  // 每个标签都变两行，行高从 20px 撑到 36px：折行必须禁掉。间距收到 `px-1` 后
+  // 三个标签在最窄最挤的格子里正好放得下；`overflow-x-auto` 只是兜底（更长的
+  // 计数出现时宁可横滑，也不让标题被切掉一半）。
   const tabClass = (t: Tab) =>
-    `rounded px-2 py-0.5 text-xs ${
+    `shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-xs ${
       tab === t ? "bg-panel text-fg" : "text-fg-muted hover:text-fg"
     }`;
 
@@ -145,13 +149,22 @@ export function ThreadDetailPanel({
           className="absolute inset-y-0 left-0 z-30 w-1.5 cursor-col-resize hover:bg-raised/50"
         />
       )}
-      <div className="flex items-center justify-between px-3 py-1.5">
-        <div role="tablist" className="flex items-center gap-1">
+      <div className="flex items-center justify-between gap-1 py-1.5 pl-2 pr-1.5">
+        {/*
+          标签条自己横向滚动：这是兜底，不是主路径。260px + 大字号下三个标签
+          刚好放得进一行，而标签一旦长过可用宽度（计数变多、文案变长），横滑至少
+          还能让每个标签完整可见——折成两行则会把行高翻倍、把标题切一半。
+          滚动容器需要 `min-w-0`，否则 flex 子项的最小内容宽度会阻止它收缩。
+        */}
+        <div
+          role="tablist"
+          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
+        >
           <button
             type="button"
             role="tab"
             aria-selected={tab === "subagents"}
-            className={`flex items-center gap-1 ${tabClass("subagents")}`}
+            className={`flex items-center gap-[3px] ${tabClass("subagents")}`}
             onClick={() => onTabChange("subagents")}
           >
             <span>子 agent</span>
@@ -188,10 +201,10 @@ export function ThreadDetailPanel({
         <button
           type="button"
           aria-label="关闭详情"
-          className="text-xs text-fg-subtle hover:text-fg-muted"
+          className="shrink-0 rounded px-1 text-xs text-fg-subtle hover:text-fg-muted"
           onClick={onClose}
         >
-          关闭
+          <span aria-hidden="true">✕</span>
         </button>
       </div>
 

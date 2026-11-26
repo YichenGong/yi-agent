@@ -194,6 +194,93 @@ try {
     }
   }
 
+  // ---- header tab strip stays on one line -------------------------------
+  //
+  // At the narrowest width the three tab labels used to wrap per character
+  // (`子 / agent`, `后台进 / 程`), which doubled the row height and read as a
+  // broken header. The tab strip now scrolls instead of wrapping, so what must
+  // hold is: every label is one line, nothing is clipped, and 关闭 stays outside
+  // the scroller.
+  for (const width of [260, 360, 720]) {
+    await evaluate("traceProbe.setTheme('dark')");
+    await evaluate(`traceProbe.setPanelWidth(${width})`);
+    await evaluate("traceProbe.loadScenario('children')");
+    await evaluate("traceProbe.showList()");
+    await wait(320);
+    const bar = await evaluate("traceProbe.tabBar()");
+    check(`${width}px: every header tab label stays on one line`, () => {
+      assert.ok(bar !== null, "tab strip not found");
+      for (const tab of bar.tabs) {
+        // ~20px single line, ~36px wrapped. Compare against the tallest expected
+        // single-line height rather than an exact pixel value so font metrics can
+        // drift a little without a false failure.
+        assert.ok(tab.height <= 24, `tab "${tab.text}" is ${tab.height}px tall (wrapped)`);
+        assert.equal(tab.whiteSpace, "nowrap", `tab "${tab.text}" may wrap`);
+      }
+    });
+    check(`${width}px: no header tab is clipped by the scroller`, () => {
+      assert.ok(bar.scrollerOverflow <= 1, `tab strip scrollWidth exceeds clientWidth by ${bar.scrollerOverflow}px`);
+    });
+    check(`${width}px: 关闭 stays outside the scrolling tab strip`, () => {
+      assert.ok(bar.closeLeft !== null, "close button missing");
+      assert.ok(bar.closeLeft >= bar.tablistRight - 1,
+        `close starts at ${bar.closeLeft}, tab strip ends at ${bar.tablistRight}`);
+      assert.ok(bar.closeLeft <= bar.panelRight, `close is outside the panel (${bar.closeLeft} > ${bar.panelRight})`);
+    });
+  }
+
+  // ---- depth badge aligns with the first title line ---------------------
+  //
+  // `L5` used to sit at the vertical centre of a two-line title, i.e. in the gap
+  // between the lines. It must share the top edge with the title's first line at
+  // both a one-line and a two-line title, at the narrowest and default widths.
+  for (const width of [260, 360]) {
+    await evaluate("traceProbe.setTheme('dark')");
+    await evaluate(`traceProbe.setPanelWidth(${width})`);
+    await evaluate("traceProbe.loadScenario('children')");
+    await evaluate("traceProbe.showList()");
+    await wait(320);
+    const badges = await evaluate("traceProbe.depthBadges()");
+    check(`${width}px: depth badges align with their title's first line`, () => {
+      assert.ok(badges.length > 0, "no depth badge rendered");
+      for (const badge of badges) {
+        assert.ok(Math.abs(badge.offset) <= 2,
+          `${badge.badge} is ${badge.offset}px off the title top (title ${badge.titleHeight}px tall)`);
+      }
+    });
+    if (width === 260) {
+      // Guards the regression's own premise. At 260px the deepest title is wide
+      // enough to wrap; if it ever stops wrapping, the alignment assertion above
+      // would pass trivially and this check says so instead of going quiet.
+      check("260px: at least one badge sits on a wrapped title", () => {
+        assert.ok(badges.some((badge) => badge.titleHeight >= 36),
+          "no wrapped title in the 260px tree; alignment was not exercised");
+      });
+    }
+  }
+
+  // ---- the focus target must not paint a ring ---------------------------
+  //
+  // Opening a task moves focus to the trace heading so screen-reader users land
+  // inside the panel. The heading is not interactive, so the browser default focus
+  // ring (a bright blue box) must not appear on it.
+  for (const theme of ["dark", "light"]) {
+    await evaluate(`traceProbe.setTheme(${JSON.stringify(theme)})`);
+    await evaluate("traceProbe.setPanelWidth(360)");
+    await evaluate("traceProbe.loadScenario('long')");
+    await wait(320);
+    const heading = await evaluate("traceProbe.headingFocus()");
+    check(`${theme}: the trace heading keeps programmatic focus`, () => {
+      assert.ok(heading !== null, "trace heading not found");
+      assert.equal(heading.focused, true, "heading did not take focus on open");
+      assert.equal(heading.tabIndex, "-1", "heading lost its programmatic focus target");
+    });
+    check(`${theme}: the trace heading paints no focus ring`, () => {
+      assert.equal(heading.outlineStyle, "none",
+        `heading outline is "${heading.outlineStyle}" (width ${heading.outlineWidth})`);
+    });
+  }
+
   // ---- long content: tables, code, error, children --------------------------
   await evaluate("traceProbe.setTheme('dark')");
   await evaluate("traceProbe.setScale('standard')");

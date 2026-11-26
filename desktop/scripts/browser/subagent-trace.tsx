@@ -778,6 +778,83 @@ Object.assign(window, {
           : document.getElementById(el.getAttribute("aria-controls") as string) !== null,
       }));
     },
+    /**
+     * Geometry of the header tab strip.
+     *
+     * `lineHeightPx` is what makes "did the label wrap?" measurable: a single-line
+     * tab is ~20px tall, a wrapped one ~36px. `clipped` compares the scroller's
+     * scrollWidth with its clientWidth, so a tab that got cut off is not silently
+     * accepted just because the row did not overflow the panel.
+     */
+    tabBar() {
+      const panel = document.querySelector<HTMLElement>('aside[aria-label="会话详情"]');
+      if (panel === null) return null;
+      const tablist = panel.querySelector<HTMLElement>('[role="tablist"]');
+      if (tablist === null) return null;
+      const tabs = [...tablist.querySelectorAll<HTMLElement>('[role="tab"]')].map((tab) => {
+        const rect = tab.getBoundingClientRect();
+        const style = getComputedStyle(tab);
+        return {
+          text: (tab.textContent ?? "").trim(),
+          height: Math.round(rect.height),
+          whiteSpace: style.whiteSpace,
+          scrollWidth: tab.scrollWidth,
+          clientWidth: tab.clientWidth,
+        };
+      });
+      const close = panel.querySelector<HTMLElement>('button[aria-label="关闭详情"]');
+      const tablistRect = tablist.getBoundingClientRect();
+      return {
+        tabs,
+        scrollerOverflow: tablist.scrollWidth - tablist.clientWidth,
+        tablistRight: Math.round(tablistRect.right),
+        closeLeft: close === null ? null : Math.round(close.getBoundingClientRect().left),
+        panelRight: Math.round(panel.getBoundingClientRect().right),
+      };
+    },
+    /**
+     * The trace heading is a programmatic focus target (`tabIndex={-1}`) so screen
+     * readers land in the panel. It is not an interactive control, so it must not
+     * paint a focus ring: the browser default is a bright blue box that reads as a
+     * broken selection state. Returns null when the heading is not mounted.
+     */
+    headingFocus() {
+      const heading = document.querySelector<HTMLElement>('aside[aria-label="会话详情"] h2');
+      if (heading === null) return null;
+      const style = getComputedStyle(heading);
+      return {
+        focused: document.activeElement === heading,
+        tabIndex: heading.getAttribute("tabindex"),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+        focusVisible: heading.matches(":focus-visible"),
+      };
+    },
+    /**
+     * Vertical offset between each depth badge (`L4`, `L5`, …) and the first line
+     * of its title. On a two-line title an `items-center` wrapper pushes the badge
+     * into the gap between the lines, which reads as a floating stray glyph.
+     */
+    depthBadges() {
+      const panel = document.querySelector<HTMLElement>('aside[aria-label="会话详情"]');
+      if (panel === null) return [];
+      const out: { badge: string; offset: number; titleHeight: number }[] = [];
+      for (const row of panel.querySelectorAll<HTMLElement>("button[data-depth]")) {
+        const title = row.querySelector<HTMLElement>(".line-clamp-2");
+        if (title === null) continue;
+        const badge = [...row.querySelectorAll<HTMLElement>("span")].find(
+          (span) => /^L\d+$/.test((span.textContent ?? "").trim()),
+        );
+        if (badge === undefined) continue;
+        out.push({
+          badge: (badge.textContent ?? "").trim(),
+          // Non-zero means the badge drifted away from the title's first line.
+          offset: Math.round((badge.getBoundingClientRect().top - title.getBoundingClientRect().top) * 10) / 10,
+          titleHeight: Math.round(title.getBoundingClientRect().height),
+        });
+      }
+      return out;
+    },
   },
 });
 

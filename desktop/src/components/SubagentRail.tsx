@@ -168,12 +168,19 @@ function TreeRow({
           <SubagentStatusIcon state={row.state} />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="flex min-w-0 items-center gap-1.5">
+          <span className="flex min-w-0 items-start gap-1.5">
             {depth > 3 ? (
               // 缩进到三层就停；从第四层（L5）起靠角标说清自己在第几层。
               // spec §4.2 的 `depth > 3` 就是这条界：L4 恰好还能靠缩进看懂，
               // 再往右缩会挤掉标题。
-              <span aria-hidden="true" className="shrink-0 font-mono text-[10px] text-fg-faint">
+              //
+              // `items-start` + `leading-5`：标题是 `text-sm` / 行高 20px 的
+              // `line-clamp-2`，折成两行时整块高 40px。居中对齐会把角标放到两行
+              // 之间的空白里；把角标行高也定成 20px 再顶端对齐，它才落在第一行。
+              <span
+                aria-hidden="true"
+                className="shrink-0 font-mono text-[10px] leading-5 text-fg-faint"
+              >
                 {`L${depth + 1}`}
               </span>
             ) : null}
