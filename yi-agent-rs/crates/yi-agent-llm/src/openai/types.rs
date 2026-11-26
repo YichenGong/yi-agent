@@ -174,6 +174,10 @@ fn user_content(blocks: &[ContentBlock]) -> OpenaiContent {
 impl From<ProviderRequest> for OpenaiRequest {
     fn from(req: ProviderRequest) -> Self {
         let mut messages: Vec<OpenaiMessage> = Vec::new();
+        // 一轮工具结果里的图片先攒着，等整轮 `tool` 消息写完再发一条 user 消息。
+        // OpenAI 要求同一轮的全部 tool 消息连续：图片夹在中间会被网关按
+        // `invalid_request_body` 拒掉（实测稳定 400）。
+        let mut pending_images: Vec<OpenaiContentPart> = Vec::new();
 
         if let Some(s) = req.system {
             messages.push(OpenaiMessage {
@@ -187,6 +191,17 @@ impl From<ProviderRequest> for OpenaiRequest {
         }
 
         for m in req.messages {
+            // 进入非 Tool 消息就把上一轮攒的图片一次性补发。
+            if m.role != Role::Tool && !pending_images.is_empty() {
+                messages.push(OpenaiMessage {
+                    role: "user".to_string(),
+                    name: None,
+                    content: Some(OpenaiContent::Parts(std::mem::take(&mut pending_images))),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+            }
             match m.role {
                 Role::System => {
                     for block in &m.content {
@@ -276,10 +291,9 @@ impl From<ProviderRequest> for OpenaiRequest {
                 Role::Tool => {
                     // OpenAI tool messages may only carry text, and all tool
                     // messages for one assistant turn must be contiguous.
-                    // Collect images and emit them afterwards in a single
-                    // user message (the only role that accepts image parts).
-                    let mut image_parts: Vec<OpenaiContentPart> = Vec::new();
-
+                    // Images therefore accumulate in `pending_images` and are
+                    // emitted once the whole round is written — emitting them
+                    // per message splits the contiguous tool block.
                     for block in m.content {
                         if let ContentBlock::ToolResult {
                             tool_use_id,
@@ -292,7 +306,7 @@ impl From<ProviderRequest> for OpenaiRequest {
                                 .iter()
                                 .any(|b| matches!(b, ContentBlock::Image { .. }));
                             if has_image {
-                                image_parts.extend(content.iter().filter_map(image_part));
+                                pending_images.extend(content.iter().filter_map(image_part));
                             }
 
                             let mut body = if is_error {
@@ -314,19 +328,18 @@ impl From<ProviderRequest> for OpenaiRequest {
                             });
                         }
                     }
-
-                    if !image_parts.is_empty() {
-                        messages.push(OpenaiMessage {
-                            role: "user".to_string(),
-                            name: None,
-                            content: Some(OpenaiContent::Parts(image_parts)),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            reasoning_content: None,
-                        });
-                    }
                 }
             }
+        }
+        if !pending_images.is_empty() {
+            messages.push(OpenaiMessage {
+                role: "user".to_string(),
+                name: None,
+                content: Some(OpenaiContent::Parts(pending_images)),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
         }
 
         Self {
@@ -766,6 +779,49 @@ mod tests {
         assert_eq!(msgs[1]["tool_call_id"], "c2");
         assert_eq!(msgs[2]["role"], "user");
         assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn consecutive_tool_messages_keep_tools_contiguous_across_images() {
+        // 连续两条 `Tool` 消息（压缩/续跑后常见）同属一轮：图片必须攒到该轮
+        // 结束再发一条 user 消息，否则中间插入的 user 会切断 tool 消息序列，
+        // 上游按 `invalid_request_body` 拒绝（实测稳定 400）。
+        let mk = |id: &str, data: &str| {
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: vec![
+                    ContentBlock::Text("viewed".into()),
+                    ContentBlock::Image {
+                        source: ImageSource::Base64 {
+                            media_type: "image/png".into(),
+                            data: data.into(),
+                        },
+                        detail: ImageDetail::High,
+                        path: None,
+                    },
+                ],
+                is_error: false,
+            }])
+        };
+        let req = ProviderRequest {
+            model: "gpt-4o".into(),
+            system: None,
+            messages: vec![mk("c1", "AAA"), mk("c2", "BBB"), Message::user("next")],
+            tools: vec![],
+            params: GenParams::default(),
+        };
+        let o: OpenaiRequest = req.into();
+        let json = serde_json::to_value(&o).unwrap();
+        let msgs = json["messages"].as_array().unwrap();
+
+        let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles,
+            vec!["tool", "tool", "user", "user"],
+            "both tool messages must precede the single image user message"
+        );
+        assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs[3]["content"], "next");
     }
 
     #[test]
