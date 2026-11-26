@@ -283,6 +283,34 @@ describe("ThreadStore", () => {
     expect(s.view("a").status).toBe("idle");
   });
 
+  it("drops a pending approval when the push stream is forgotten", () => {
+    const s = new ThreadStore();
+    s.setApproval(approval("perm-1", "a"));
+    expect(s.peek("a")!.awaitingSince).not.toBeNull();
+
+    // 审批请求是一次性反向阻塞推送：sidecar 崩溃重启后新进程既不会重放它，
+    // 也没有内存 agent 会用状态帧把会话带离 awaiting_approval。留着这条，
+    // 岛上就永久挂一条点进去没有审批框的「待审批」。
+    s.forgetPushStatuses();
+
+    expect(s.peek("a")!.approval).toBeNull();
+    expect(s.peek("a")!.awaitingSince).toBeNull();
+  });
+
+  it("forgets approvals on every thread, not just the selected one", () => {
+    const s = new ThreadStore();
+    s.setApproval(approval("perm-1", "a"));
+    s.setApproval(approval("perm-2", "b"));
+    s.select("a");
+
+    s.forgetPushStatuses();
+
+    // 崩溃重启让所有会话的审批一起失效，与「当前选中哪一个」无关。
+    expect(s.peek("a")!.approval).toBeNull();
+    expect(s.peek("b")!.approval).toBeNull();
+    expect(s.peek("b")!.awaitingSince).toBeNull();
+  });
+
   it("keeps an unsent draft per thread and returns it on switch-back", () => {
     const s = new ThreadStore();
     s.select("a");
@@ -435,5 +463,33 @@ describe("threadStore reasoning effort", () => {
     });
     expect(s.view("t1").delegationWarning).toContain("上一轮");
     expect(s.view("t2").delegationWarning).toBeNull();
+  });
+});
+
+describe("awaitingSince", () => {
+  it("records when an approval request arrives", () => {
+    const s = new ThreadStore();
+    const before = Date.now();
+    s.setApproval(approval("perm-1", "a"));
+    const since = s.peek("a")?.awaitingSince;
+    expect(since).not.toBeNull();
+    expect(since as number).toBeGreaterThanOrEqual(before);
+  });
+
+  it("clears awaitingSince when the status frame leaves awaiting_approval", () => {
+    const s = new ThreadStore();
+    s.setApproval(approval("perm-1", "a"));
+    s.applyNotification({
+      method: "thread/status/updated",
+      params: { thread_id: "a", status: "idle" },
+    });
+    expect(s.peek("a")?.awaitingSince).toBeNull();
+  });
+
+  it("clears awaitingSince when the approval is explicitly cleared", () => {
+    const s = new ThreadStore();
+    s.setApproval(approval("perm-1", "a"));
+    s.clearApproval("a");
+    expect(s.peek("a")?.awaitingSince).toBeNull();
   });
 });

@@ -13,6 +13,7 @@ const running = (id: string): IslandInput => ({
   unread: false,
   outcome: null,
   completedAt: 0,
+  awaitingSince: null,
 });
 
 /** 一条「跑完且未读」的输入。 */
@@ -23,12 +24,24 @@ const finished = (id: string, completedAt: number, outcome: IslandInput["outcome
   unread: true,
   outcome,
   completedAt,
+  awaitingSince: null,
+});
+
+/** 一条「在等审批」的输入：状态是 awaiting_approval，且带审批到达时刻。 */
+const awaiting = (id: string, awaitingSince: number): IslandInput => ({
+  threadId: id,
+  title: `title-${id}`,
+  status: "awaiting_approval",
+  unread: false,
+  outcome: null,
+  completedAt: 0,
+  awaitingSince,
 });
 
 describe("buildIslandModel", () => {
   it("returns an empty model when nothing is running and nothing is unread", () => {
     const m = buildIslandModel([], null);
-    expect(m).toEqual({ running: [], finished: [], finishedOverflow: 0 });
+    expect(m).toEqual({ awaiting: [], running: [], finished: [], finishedOverflow: 0 });
     expect(islandModelIsEmpty(m)).toBe(true);
   });
 
@@ -104,6 +117,87 @@ describe("buildIslandModel", () => {
     const input = [finished("a", 100), finished("b", 200)];
     buildIslandModel(input, null);
     expect(input.map((i) => i.threadId)).toEqual(["a", "b"]);
+  });
+
+  it("reports awaiting threads in their own bucket", () => {
+    const m = buildIslandModel([awaiting("a", 1000)], null);
+    expect(m.awaiting.map((x) => x.threadId)).toEqual(["a"]);
+    expect(m.running).toEqual([]);
+    expect(m.finished).toEqual([]);
+    expect(islandModelIsEmpty(m)).toBe(false);
+  });
+
+  it("does not also report an awaiting thread as finished", () => {
+    // 上一轮跑完没读 + 新一轮卡在审批：只能出现在等审批里（决策 8）。
+    const m = buildIslandModel(
+      [{ ...awaiting("a", 1000), unread: true, completedAt: 500 }],
+      null,
+    );
+    expect(m.awaiting.map((x) => x.threadId)).toEqual(["a"]);
+    expect(m.finished).toEqual([]);
+  });
+
+  it("does not also report an awaiting thread as running", () => {
+    const m = buildIslandModel([{ ...awaiting("a", 1000), status: "running" }], null);
+    expect(m.awaiting).toHaveLength(1);
+    expect(m.running).toEqual([]);
+  });
+
+  it("still shows the current thread while it awaits approval", () => {
+    // 决策 7：选中不等于正在看，任务此刻确实停着等你。
+    const m = buildIslandModel([awaiting("a", 1000)], "a");
+    expect(m.awaiting.map((x) => x.threadId)).toEqual(["a"]);
+  });
+
+  it("ignores the awaiting_approval status when no approval request arrived", () => {
+    // 决策 9：以收到的审批请求为准，否则点进去会没有审批框。
+    const m = buildIslandModel(
+      [{ ...awaiting("a", 1000), awaitingSince: null }],
+      null,
+    );
+    expect(m.awaiting).toEqual([]);
+    expect(islandModelIsEmpty(m)).toBe(true);
+  });
+
+  it("sorts awaiting longest-waiting first", () => {
+    const m = buildIslandModel([awaiting("b", 2000), awaiting("a", 1000)], null);
+    expect(m.awaiting.map((x) => x.threadId)).toEqual(["a", "b"]);
+  });
+
+  it("sorts awaiting by id when the timestamps tie", () => {
+    const m = buildIslandModel([awaiting("b", 1000), awaiting("a", 1000)], null);
+    expect(m.awaiting.map((x) => x.threadId)).toEqual(["a", "b"]);
+  });
+
+  it("gives awaiting priority within the shared three-row quota", () => {
+    const m = buildIslandModel(
+      [
+        awaiting("a1", 1000),
+        awaiting("a2", 2000),
+        awaiting("a3", 3000),
+        finished("f1", 500),
+      ],
+      null,
+    );
+    expect(m.awaiting).toHaveLength(3);
+    expect(m.finished).toEqual([]);
+    expect(m.finishedOverflow).toBe(1);
+  });
+
+  it("counts awaiting and finished together against the quota", () => {
+    const m = buildIslandModel(
+      [awaiting("a1", 1000), finished("f1", 500), finished("f2", 400), finished("f3", 300)],
+      null,
+    );
+    expect(m.awaiting).toHaveLength(1);
+    expect(m.finished).toHaveLength(2);
+    expect(m.finishedOverflow).toBe(1);
+  });
+
+  it("does not mutate the input array when awaiting is present", () => {
+    const inputs = [awaiting("b", 2000), awaiting("a", 1000)];
+    buildIslandModel(inputs, null);
+    expect(inputs.map((i) => i.threadId)).toEqual(["b", "a"]);
   });
 });
 

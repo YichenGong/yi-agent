@@ -22,7 +22,7 @@ import "./index.css";
 // 外观必须在首帧前对齐主窗口：晚一步会先看到一闪的深色/标准字号。
 applyCachedAppearance();
 
-const EMPTY: IslandModel = { running: [], finished: [], finishedOverflow: 0 };
+const EMPTY: IslandModel = { awaiting: [], running: [], finished: [], finishedOverflow: 0 };
 
 function IslandRoot() {
   const [model, setModel] = useState<IslandModel>(EMPTY);

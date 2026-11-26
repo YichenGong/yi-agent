@@ -2,15 +2,17 @@ import { describe, expect, it } from "vitest";
 import { islandModelsEqual } from "./report";
 import type { IslandModel } from "./model";
 
-const empty: IslandModel = { running: [], finished: [], finishedOverflow: 0 };
+const empty: IslandModel = { awaiting: [], running: [], finished: [], finishedOverflow: 0 };
 
 const withOneRunning: IslandModel = {
+  awaiting: [],
   running: [{ threadId: "a", title: "A" }],
   finished: [],
   finishedOverflow: 0,
 };
 
 const withOneFinished: IslandModel = {
+  awaiting: [],
   running: [],
   finished: [{ threadId: "a", title: "A", outcome: "completed", completedAt: 100 }],
   finishedOverflow: 0,
@@ -87,5 +89,59 @@ describe("islandModelsEqual", () => {
       finished: [{ ...withOneFinished.finished[0], threadId: "b" }],
     };
     expect(islandModelsEqual(withOneFinished, other)).toBe(false);
+  });
+
+  // 以下五条补的是「等审批」。与上面完成项同理：只留「出现 / 时间变了」两条时，
+  // 把 threadId 或 title 的比较删掉仍会全过 —— 而「另一条会话开始等审批了」
+  // 同样必须上报，否则岛还停在旧内容上。
+  it("detects an awaiting item appearing", () => {
+    const a: IslandModel = { awaiting: [], running: [], finished: [], finishedOverflow: 0 };
+    const b: IslandModel = {
+      awaiting: [{ threadId: "p1", title: "重构登录", awaitingSince: 1000 }],
+      running: [],
+      finished: [],
+      finishedOverflow: 0,
+    };
+    expect(islandModelsEqual(a, b)).toBe(false);
+  });
+
+  it("detects a changed awaiting timestamp", () => {
+    const mk = (since: number): IslandModel => ({
+      awaiting: [{ threadId: "p1", title: "重构登录", awaitingSince: since }],
+      running: [],
+      finished: [],
+      finishedOverflow: 0,
+    });
+    expect(islandModelsEqual(mk(1000), mk(2000))).toBe(false);
+  });
+
+  it("detects a changed awaiting thread id", () => {
+    const mk = (threadId: string): IslandModel => ({
+      awaiting: [{ threadId, title: "重构登录", awaitingSince: 1000 }],
+      running: [],
+      finished: [],
+      finishedOverflow: 0,
+    });
+    expect(islandModelsEqual(mk("p1"), mk("p2"))).toBe(false);
+  });
+
+  it("detects a changed awaiting title", () => {
+    const mk = (title: string): IslandModel => ({
+      awaiting: [{ threadId: "p1", title, awaitingSince: 1000 }],
+      running: [],
+      finished: [],
+      finishedOverflow: 0,
+    });
+    expect(islandModelsEqual(mk("重构登录"), mk("重构登录（改名）"))).toBe(false);
+  });
+
+  it("does not report a change when awaiting is identical", () => {
+    const mk = (): IslandModel => ({
+      awaiting: [{ threadId: "p1", title: "重构登录", awaitingSince: 1000 }],
+      running: [],
+      finished: [],
+      finishedOverflow: 0,
+    });
+    expect(islandModelsEqual(mk(), mk())).toBe(true);
   });
 });

@@ -44,6 +44,10 @@ export function collectIslandInputs(
       unread: view.unread,
       outcome,
       completedAt: view.lastCompletedAt,
+      // 审批到达时刻：`null` = 没有审批在等。岛用它判断「是否等审批」以及
+      // 排序（卡得最久的在上），而不是看 `status === "awaiting_approval"`——
+      // 状态帧可能先到，那一刻点进去还没有审批框。
+      awaitingSince: view.awaitingSince,
     });
   }
   return inputs;

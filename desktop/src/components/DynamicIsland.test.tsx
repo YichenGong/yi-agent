@@ -7,9 +7,10 @@ import type { IslandModel, IslandRunning } from "../lib/island/model";
 
 const NOW = 1_700_000_000_000;
 
-const empty: IslandModel = { running: [], finished: [], finishedOverflow: 0 };
+const empty: IslandModel = { awaiting: [], running: [], finished: [], finishedOverflow: 0 };
 
 const runningOnly: IslandModel = {
+  awaiting: [],
   running: [
     { threadId: "r1", title: "重构登录模块" },
     { threadId: "r2", title: "修复打包脚本" },
@@ -19,6 +20,7 @@ const runningOnly: IslandModel = {
 };
 
 const finishedOnly: IslandModel = {
+  awaiting: [],
   running: [],
   finished: [
     { threadId: "f1", title: "迁移数据库", outcome: "failed", completedAt: NOW - 60_000 },
@@ -28,7 +30,24 @@ const finishedOnly: IslandModel = {
 };
 
 const mixed: IslandModel = {
+  awaiting: [],
   running: [{ threadId: "r1", title: "重构登录模块" }],
+  finished: [{ threadId: "f1", title: "迁移数据库", outcome: "completed", completedAt: NOW - 60_000 }],
+  finishedOverflow: 0,
+};
+
+/** 只有一条等审批：岛必须显示，且是「待确认」类条目。 */
+const awaitingOnly: IslandModel = {
+  awaiting: [{ threadId: "p1", title: "重构登录模块", awaitingSince: NOW - 120_000 }],
+  running: [],
+  finished: [],
+  finishedOverflow: 0,
+};
+
+/** 等审批与已完成并存：用来钉顺序与共用播报区。 */
+const awaitingAndFinished: IslandModel = {
+  awaiting: [{ threadId: "p1", title: "重构登录模块", awaitingSince: NOW - 120_000 }],
+  running: [],
   finished: [{ threadId: "f1", title: "迁移数据库", outcome: "completed", completedAt: NOW - 60_000 }],
   finishedOverflow: 0,
 };
@@ -73,6 +92,7 @@ describe("DynamicIsland", () => {
 
   it("shows 刚才 for a just-finished item", () => {
     const justNow: IslandModel = {
+      awaiting: [],
       running: [],
       finished: [{ threadId: "f1", title: "刚跑完", outcome: "completed", completedAt: NOW - 1000 }],
       finishedOverflow: 0,
@@ -118,6 +138,73 @@ describe("DynamicIsland", () => {
     expect(region.textContent).not.toContain("个运行中");
   });
 
+  // 等审批是第三类条目（spec §4.2）：任务停住等用户决定，必须可见。
+  // 图标与已完成同色（`text-fg-muted`），靠形状区分——不做颜色强调。
+  it("renders an awaiting row with the pause icon and its label", () => {
+    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />);
+    expect(screen.getByText("重构登录模块")).toBeTruthy();
+    expect(screen.getByText("待审批")).toBeTruthy();
+    expect(screen.getByText("⏸")).toBeTruthy();
+  });
+
+  // spec §6.3：「待审批」是可见文本，读屏要能读到。这条必须按**可访问名**断言：
+  // `getByText` 默认不排除 `aria-hidden` 子树，用它测会在文本被隐藏时照样变绿，
+  // 于是读屏用户听到的只有标题，分不出「卡在等审批」还是「已完成」。
+  it("exposes the awaiting label to assistive tech", () => {
+    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />);
+    expect(screen.getByRole("button", { name: /待审批/ })).toBeTruthy();
+  });
+
+  // 与上一条互为对照：已完成的相对时间每分钟变一次，放进可访问名会让读屏
+  // 反复重播整表，所以必须继续对辅助技术隐藏。改 `IslandRow` 时容易把两者
+  // 一起放开，这条钉住「只放开固定标签」。
+  it("keeps the finished relative time hidden from assistive tech", () => {
+    render(<DynamicIsland model={finishedOnly} now={NOW} onOpen={() => {}} />);
+    // 视觉上仍在（1 分钟前是 f1 的水位）。
+    expect(screen.getByText("1 分钟前")).toBeTruthy();
+    // 但不得进入可访问名。
+    expect(screen.queryByRole("button", { name: /分钟前/ })).toBeNull();
+  });
+
+  // 决策 2：等审批整体排在已完成之上。只测「两类都渲染了」分不出先后，
+  // 所以直接比播报区内按钮的 DOM 顺序。
+  it("puts awaiting above finished", () => {
+    render(<DynamicIsland model={awaitingAndFinished} now={NOW} onOpen={() => {}} />);
+    const confirmRow = screen.getByTestId("island-confirm-row");
+    const finishedRow = screen.getByTestId("island-finished-row");
+    expect(confirmRow.textContent).toContain("重构登录模块");
+    expect(finishedRow.textContent).toContain("迁移数据库");
+    // DOCUMENT_POSITION_FOLLOWING = 已完成行排在等审批行之后。
+    expect(
+      confirmRow.compareDocumentPosition(finishedRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  // 两类条目共用一个播报区：审批到来时要被读出来，与完成提示同一语义。
+  it("keeps awaiting rows inside the same live region as finished", () => {
+    render(<DynamicIsland model={awaitingAndFinished} now={NOW} onOpen={() => {}} />);
+    const region = screen.getByRole("status");
+    expect(region.textContent).toContain("重构登录模块");
+    expect(region.textContent).toContain("迁移数据库");
+  });
+
+  // 决策 6：点等审批行与点完成项同一条路径——打开该会话并前置主窗口。
+  it("reports the clicked awaiting thread id", () => {
+    const onOpen = vi.fn();
+    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={onOpen} />);
+    fireEvent.click(screen.getByText("重构登录模块"));
+    expect(onOpen).toHaveBeenCalledWith("p1");
+  });
+
+  // 形状跟着「有没有待确认条目」走：只有运行中时是胶囊，出现等审批就是多行。
+  it("uses the multi-row shape when only awaiting exists", () => {
+    const { container } = render(
+      <DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />,
+    );
+    // `firstChild` 静态类型是 `ChildNode`，没有 `className`，断言成元素再读。
+    expect((container.firstChild as HTMLElement).className).toContain("rounded-2xl");
+  });
+
   // 播报区必须**先于内容存在**：live region 只在「节点已在 DOM、之后内容变化」
   // 时才播报。若等第一条完成项到来时才插入 region，读屏软件普遍不播报，
   // 而「任务跑完了」正是本功能存在的唯一理由。
@@ -132,6 +219,7 @@ describe("DynamicIsland", () => {
     rerender(
       <DynamicIsland
         model={{
+          awaiting: [],
           running: [],
           finished: [
             { threadId: "f1", title: "刚刚跑完", outcome: "completed", completedAt: NOW - 1000 },

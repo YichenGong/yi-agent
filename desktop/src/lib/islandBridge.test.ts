@@ -1,7 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { collectIslandInputs } from "./islandBridge";
 import { ThreadStore } from "./threadStore";
-import type { ThreadSummary, WorkspaceGroup } from "./protocol";
+import type { ApprovalRequest, ThreadSummary, WorkspaceGroup } from "./protocol";
+
+/** 造一条最小审批请求。`kind` 的合法值是一组枚举，别手写成别的字符串。 */
+const approval = (id: string, threadId: string): ApprovalRequest => ({
+  id,
+  params: {
+    thread_id: threadId,
+    turn_id: "u1",
+    request_id: 1,
+    tool_name: "bash",
+    tool_input: {},
+    prefix_suggestion: null,
+    kind: "Normal",
+  },
+});
 
 /** 造一条最小 ThreadSummary：只填必填字段，可选字段留空即「旧服务端」。 */
 function summary(id: string, title: string): ThreadSummary {
@@ -38,6 +52,8 @@ describe("collectIslandInputs", () => {
       unread: false,
       outcome: null,
       completedAt: 0,
+      // 没有审批请求在等，故为 null。
+      awaitingSince: null,
     });
   });
 
@@ -83,5 +99,24 @@ describe("collectIslandInputs", () => {
     const inputs = collectIslandInputs([group([summary("a", "A")])], [], store);
     expect(inputs[0].completedAt).toBe(12345);
     expect(inputs[0].unread).toBe(true);
+  });
+
+  it("carries awaitingSince through from the store", () => {
+    const store = new ThreadStore();
+    store.setApproval(approval("perm-1", "a"));
+    const inputs = collectIslandInputs([group([summary("a", "重构登录")])], [], store);
+    // 必须与 store 里的值相等，而不是「不为 null」：后者分不出真透传与本函数
+    // 就地造的 `Date.now()`。造出来的值每帧都变，`islandModelsEqual` 的去抖
+    // 就永不生效，等于每帧上报一次并让岛上排序抖动。
+    const since = store.peek("a")!.awaitingSince;
+    expect(since).not.toBeNull();
+    expect(inputs[0].awaitingSince).toBe(since);
+  });
+
+  it("reports null when no approval is waiting", () => {
+    const store = new ThreadStore();
+    store.view("a").status = "running";
+    const inputs = collectIslandInputs([group([summary("a", "重构登录")])], [], store);
+    expect(inputs[0].awaitingSince).toBeNull();
   });
 });
