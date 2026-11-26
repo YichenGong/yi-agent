@@ -509,4 +509,110 @@ mod tests {
 
         assert!(sessions_on_entry(&catalog, &sessions, "Neon").is_empty());
     }
+
+    /// 从「探测写回清单」一路走到「下一轮请求体真的变窄」。
+    ///
+    /// 这是本功能唯一一条**真端到端**用例，链路上每一环都是生产设施：真实
+    /// 主循环（`run_thread_driver`）、真实清单文件（`save_catalog_to` /
+    /// `load_catalog_from`）、真实活会话注册表（`LiveSessionRegistration`）、
+    /// 真实投递函数（`deliver_image_limit`）、真实请求裁剪（`Agent`）。
+    ///
+    /// 只把「探测」这一步换成直接给定结果——探测要打真实网络，但用户看到的
+    /// 那条链路（写回 → 归属 → 投递 → 轮次边界 → 请求体）一环都不能省。
+    ///
+    /// `recorded_image_counts` 记录的是 **provider 实际收到的图片块数**，不是
+    /// agent 的配置字段：配置对了而请求体没跟着变，用户照样会被上游 400 拒掉。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_result_reaches_the_next_request_body() {
+        use crate::server::tests::model_settings::{
+            plain_prompt, recorded_image_counts, spawn_driver_with_images,
+        };
+
+        const IMAGES: usize = 11;
+        const PROBED: u32 = 10;
+        const ENTRY: &str = "Neon";
+
+        // 一份真实清单：条目名就是会话选中的那个。
+        let dir = tempfile::TempDir::new().unwrap();
+        let models_path = dir.path().join("models.json");
+        yi_agent_runtime::models::save_catalog_to(
+            &models_path,
+            &ModelCatalog {
+                models: vec![entry(ENTRY)],
+                default_model: Some(ENTRY.to_string()),
+                subagent_model: None,
+            },
+        )
+        .unwrap();
+
+        // 真实主循环，基线不限：第一轮必须把 11 张原样发出去。
+        let (handle, session_tx, prompt_tx, mut turn_rx, counts) =
+            spawn_driver_with_images(IMAGES, None);
+
+        // 把这条 driver 的 thread 登记进真实的活会话表，**登记它的真实投递端**：
+        // 这样 `deliver_image_limit` 投出的命令真的落进主循环的 `session_rx`，
+        // 而不是被一个另开的 channel 接走。`model_ref` 是条目名，归属判定只看它，
+        // 不看 provider 或 URL。
+        let sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
+        let _guard = crate::live_sessions::LiveSessionRegistration::install(
+            std::sync::Arc::clone(&sessions),
+            "thread-hot-image-limit",
+            Some(ENTRY.to_string()),
+            session_tx.clone(),
+        );
+
+        // 第一轮：无上限，11 张原样发出（证明基线真的不限）。
+        prompt_tx.send(plain_prompt("turn-1")).await.unwrap();
+        let event = tokio::time::timeout(crate::test_support::EVENT_WAIT, turn_rx.recv())
+            .await
+            .expect("the first turn must finish")
+            .expect("the turn channel must stay open");
+        assert!(
+            matches!(event, crate::server::TurnEvent::Finished { .. }),
+            "the first turn must finish normally"
+        );
+        assert_eq!(
+            recorded_image_counts(&counts).first().copied(),
+            Some(IMAGES),
+            "with no cap the request must carry every image"
+        );
+
+        // 探测写回：清单里该条目得到上限 10（写的是真实文件）。
+        let mut probed_catalog = yi_agent_runtime::models::load_catalog_from(&models_path);
+        probed_catalog.models[0].limits = Some(yi_agent_runtime::models::ModelLimits {
+            max_images: Some(PROBED),
+            probed_at: 1,
+            error: None,
+        });
+        yi_agent_runtime::models::save_catalog_to(&models_path, &probed_catalog).unwrap();
+
+        // 真实投递：它自己重读清单、按条目名挑出该会话、把命令投进这条 driver
+        // 的真实投递端。这一行就是生产里探测结束后走的那一步。
+        deliver_image_limit(&models_path, ENTRY, Some(PROBED), Some(sessions.as_ref()));
+        // 给 driver 一个空闲窗口去消费这条命令（它此刻没有 turn 在跑）。
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // 第二轮：必须按探测出的上限裁剪。
+        prompt_tx.send(plain_prompt("turn-2")).await.unwrap();
+        let event = tokio::time::timeout(crate::test_support::EVENT_WAIT, turn_rx.recv())
+            .await
+            .expect("the second turn must finish")
+            .expect("the turn channel must stay open");
+        assert!(
+            matches!(event, crate::server::TurnEvent::Finished { .. }),
+            "the second turn must finish normally"
+        );
+
+        let counts = recorded_image_counts(&counts);
+        assert!(
+            counts.len() >= 2,
+            "expected two provider calls, saw {counts:?}"
+        );
+        assert_eq!(
+            counts[1], PROBED as usize,
+            "the probe result must reach the request body: {counts:?}"
+        );
+
+        handle.abort();
+    }
 }

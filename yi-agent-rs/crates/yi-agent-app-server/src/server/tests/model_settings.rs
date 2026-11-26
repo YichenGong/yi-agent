@@ -2259,7 +2259,7 @@ fn startup_migrates_legacy_model_keys_into_the_catalog() {
 }
 
 /// 带 `n` 张图的用户消息。图片块无 `path`（不进去重路径，只受张数上限约束）。
-fn user_message_with_images(n: usize) -> yi_agent_core::Message {
+pub(crate) fn user_message_with_images(n: usize) -> yi_agent_core::Message {
     let mut message = yi_agent_core::Message::user("看看这些图");
     for index in 0..n {
         message.content.push(yi_agent_core::ContentBlock::Image {
@@ -2281,7 +2281,7 @@ fn user_message_with_images(n: usize) -> yi_agent_core::Message {
 /// 命令里的赋值改坏后，断言仍然看到 3，直到把基线设成 `None` 才暴露。
 /// 驱动夹具的把手：任务句柄、两条命令通道、turn 事件流、以及 provider 记录的
 /// 每轮实际发出的图片数。
-type SpawnedImageDriver = (
+pub(crate) type SpawnedImageDriver = (
     tokio::task::JoinHandle<()>,
     mpsc::Sender<crate::session::SessionCommand>,
     mpsc::Sender<crate::session::TurnPrompt>,
@@ -2289,7 +2289,10 @@ type SpawnedImageDriver = (
     Arc<std::sync::Mutex<Vec<usize>>>,
 );
 
-fn spawn_driver_with_images(images: usize, initial_cap: Option<usize>) -> SpawnedImageDriver {
+pub(crate) fn spawn_driver_with_images(
+    images: usize,
+    initial_cap: Option<usize>,
+) -> SpawnedImageDriver {
     let (turn_tx, turn_rx) = mpsc::channel::<TurnEvent>(16);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r); // 本测试不看 writer 输出
@@ -2370,7 +2373,7 @@ fn spawn_driver_with_images(images: usize, initial_cap: Option<usize>) -> Spawne
 }
 
 /// 一轮的 prompt；图片在会话里，故这里不带块。
-fn plain_prompt(turn_id: &str) -> crate::session::TurnPrompt {
+pub(crate) fn plain_prompt(turn_id: &str) -> crate::session::TurnPrompt {
     crate::session::TurnPrompt {
         turn_id: turn_id.into(),
         prompt: "继续".into(),
@@ -2383,7 +2386,7 @@ fn plain_prompt(turn_id: &str) -> crate::session::TurnPrompt {
     }
 }
 
-fn recorded_image_counts(counts: &Arc<std::sync::Mutex<Vec<usize>>>) -> Vec<usize> {
+pub(crate) fn recorded_image_counts(counts: &Arc<std::sync::Mutex<Vec<usize>>>) -> Vec<usize> {
     counts
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

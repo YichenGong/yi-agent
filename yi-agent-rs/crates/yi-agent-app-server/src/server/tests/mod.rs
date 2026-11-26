@@ -395,7 +395,7 @@ impl yi_agent_core::Provider for CheckpointProvider {
     }
 }
 
-fn test_hub<W>(
+pub(crate) fn test_hub<W>(
     writer: W,
 ) -> (
     Arc<crate::broadcast::Broadcaster>,
@@ -3383,7 +3383,7 @@ mod lead;
 #[cfg(test)]
 mod management;
 #[cfg(test)]
-mod model_settings;
+pub(crate) mod model_settings;
 #[cfg(test)]
 mod process;
 #[cfg(test)]
