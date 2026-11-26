@@ -13,10 +13,18 @@ use serde_json::{Value, json};
 /// 清单名。与看板二进制的 `MANIFEST_NAME`、`switch_key` 是同一套约定。
 const MANIFEST_NAME: &str = "superpowers-kanban";
 /// 开关名。只在开发版可能为真，闸门在 `yi-agent-flags::store`。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
+#[allow(dead_code)]
 const SWITCH_KEY: &str = "superpowers_kanban";
 
 /// 部署结果。`AlreadyCurrent` 让调用方不必关心「写没写」，只需知道可用了。
 #[derive(Debug, PartialEq, Eq)]
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
+#[allow(dead_code)]
 pub(crate) enum ManifestOutcome {
     Deployed { path: PathBuf },
     AlreadyCurrent { path: PathBuf },
@@ -88,6 +96,10 @@ pub(crate) fn board_payload_for(
 ///
 /// 抽出来是为了测试能用一个必然不存在的名字验证「找不到就是找不到」，
 /// 而不必去伪造整个 `PATH`。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
+#[allow(dead_code)]
 fn resolve_named_binary(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -101,6 +113,10 @@ fn resolve_named_binary(name: &str) -> Option<PathBuf> {
 /// 同一个 `target/<profile>/` 里，所以 app-server 旁边就是 `superpowers-kanban`。
 /// 这条优先于 `PATH`，因为用户机器上的 `PATH` 可能指向一个旧版本（插件平台
 /// 时代装到 `~/.cargo/bin` 的那种），那会让「改了代码却没生效」变成常态。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
+#[allow(dead_code)]
 pub(crate) fn resolve_kanban_binary() -> Option<PathBuf> {
     const NAME: &str = "superpowers-kanban";
 
@@ -116,6 +132,10 @@ pub(crate) fn resolve_kanban_binary() -> Option<PathBuf> {
 }
 
 /// 构造清单。抽成纯函数，测试能直接比对字段而不写盘。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
+#[allow(dead_code)]
 fn manifest_json(kanban_bin: &Path) -> Value {
     json!({
         "name": MANIFEST_NAME,
@@ -140,6 +160,10 @@ fn manifest_json(kanban_bin: &Path) -> Value {
 ///
 /// `command` 必须是绝对路径：supervisor 用 daemon 的 `PATH` 拉子进程，
 /// 而构建产物在哪个 `target/` 下与那个 `PATH` 不保证一致。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
+#[allow(dead_code)]
 pub(crate) fn ensure_supervisor_manifest(
     workdir: &Path,
     kanban_bin: &Path,
