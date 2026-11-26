@@ -2291,6 +2291,7 @@ fn tick_test_session(project: &Path, thread_id: &str, status: ThreadStatus) -> T
         status: Arc::new(StdMutex::new(status)),
         subagent_tx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0,
         writer_lock: None,
+        live_session: None,
     }
 }
 

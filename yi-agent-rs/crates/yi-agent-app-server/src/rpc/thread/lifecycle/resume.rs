@@ -371,6 +371,16 @@ pub(crate) async fn handle(
                 )
             });
 
+            // 登记到活会话表，供后台探测把新探测出的图片上限投递进来。
+            let live_session = state.live_sessions.map(|sessions| {
+                crate::live_sessions::LiveSessionRegistration::install(
+                    Arc::clone(sessions),
+                    thread_id.clone(),
+                    loaded.meta.model_ref.clone(),
+                    session_tx.clone(),
+                )
+            });
+
             state.threads.insert(
                 thread_id.clone(),
                 ThreadSession {
@@ -390,6 +400,7 @@ pub(crate) async fn handle(
                     writer_lock,
                     // 准入许可随 turn 生命周期管理；新建/恢复会话时尚未申请。
                     side_source: side_source.clone(),
+                    live_session,
                 },
             );
 

@@ -368,6 +368,11 @@ where
     // 这里,resolver 优先读它;只有父不在本进程驱动时才冷读磁盘。
     let live_parents = live_side_parents
         .unwrap_or_else(|| std::sync::Arc::new(crate::side_conversation::LiveSideParents::new()));
+    // 活会话登记表:一个进程一份。探测在独立 task 里跑,拿不到主循环私有的
+    // `threads`(那是 `&mut HashMap`,借不进 `'static` task),故由会话在建立时
+    // 往这里登记一个只读句柄。空表是正常状态(还没开会话),探测会因此找不到
+    // 任何目标,不影响其它行为。
+    let live_sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
     // 旁支注册表:一个进程一份。注入的那份(测试)已经带好替身 resolver;生产
     // 在这里自建,resolver 用「按 threadId 定位 store 后严格冷读」那条路径。
     let side_registry = match side_registry {
@@ -905,6 +910,7 @@ where
                             remote_dir: &remote_dir,
                             relay_url: relay_url.as_deref(),
                             live_side_parents: Some(&live_parents),
+                            live_sessions: Some(&live_sessions),
                             side_registry: &side_registry,
                             side_tasks: &mut side_tasks,
                             side_replay: &side_replay,
@@ -1163,6 +1169,7 @@ where
                     lead_agent_enabled,
                     &instance_home,
                     Some(&live_parents),
+                    Some(&live_sessions),
                 )
                 .await;
 
@@ -1237,6 +1244,7 @@ where
                         git_diff: &git_diff_handle,
                         workspaces: &workspaces,
                         live_side_parents: Some(&live_parents),
+                        live_sessions: Some(&live_sessions),
                         build_agent: &build_agent,
                         lead_inbox: &lead_inbox,
                         lead_replies: &lead_replies,
@@ -1300,6 +1308,7 @@ where
                     git_diff: &git_diff_handle,
                     workspaces: &workspaces,
                     live_side_parents: Some(&live_parents),
+                    live_sessions: Some(&live_sessions),
                     build_agent: &build_agent,
                     lead_inbox: &lead_inbox,
                     lead_replies: &lead_replies,
@@ -1353,6 +1362,7 @@ where
                     git_diff: &git_diff_handle,
                     workspaces: &workspaces,
                     live_side_parents: Some(&live_parents),
+                    live_sessions: Some(&live_sessions),
                     build_agent: &build_agent,
                     lead_inbox: &lead_inbox,
                     lead_replies: &lead_replies,

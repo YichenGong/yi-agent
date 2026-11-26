@@ -79,6 +79,7 @@ fn test_session(project: &Path, thread_id: &str, turn: Option<&str>) -> ThreadSe
         status: Arc::new(StdMutex::new(ThreadStatus::Idle)),
         subagent_tx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0,
         writer_lock: None,
+        live_session: None,
     }
 }
 

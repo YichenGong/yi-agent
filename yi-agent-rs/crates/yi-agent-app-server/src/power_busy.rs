@@ -507,6 +507,7 @@ mod tests {
             subagent_tx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0,
             // busy 判定不碰会话写锁；这里只是补字段。
             writer_lock: None,
+            live_session: None,
         }
     }
 

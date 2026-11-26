@@ -214,6 +214,13 @@ pub struct ThreadSession {
     /// 于是不会有「开关关了但表里还有条目」这种状态。
     #[allow(dead_code)]
     pub(crate) side_source: Option<Arc<crate::side_conversation::LiveParentSource>>,
+    /// 本会话在宿主活会话表里的登记，供后台探测投递「图片上限热生效」。
+    ///
+    /// 与 `side_source` 同为纯 RAII 字段：它必须活到会话退出为止，drop 时按
+    /// 指针比较把自己摘掉（不会误删后来重建者装上的那份）。没有读取方——读它
+    /// 的是 `LiveSessions`。宿主不支持热生效时恒 `None`。
+    #[allow(dead_code)]
+    pub(crate) live_session: Option<Arc<crate::live_sessions::LiveSessionRegistration>>,
 }
 
 impl ThreadSession {

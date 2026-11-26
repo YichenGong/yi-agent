@@ -142,6 +142,15 @@ pub(crate) async fn handle(
             if let Some(session) = state.threads.get_mut(&thread_id) {
                 session.model = effective.model.clone();
             }
+            // 活会话表里的归属也要跟着改：它决定探测结果投给谁，拿旧条目名
+            // 会让这条会话收不到本该属于它的上限（并可能误收旧条目的）。与
+            // 上面那行同源，都是「内存视图与刚落盘的 meta 一致」。
+            //
+            // 冷 thread 不在表里，`set_model_ref` 对它是 no-op——它下次 resume
+            // 会从 meta 读到新选择。
+            if let Some(sessions) = state.live_sessions {
+                sessions.set_model_ref(&thread_id, name.clone());
+            }
             write_response(
                 state.hub,
                 state.client,

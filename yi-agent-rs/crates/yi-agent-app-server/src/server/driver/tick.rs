@@ -81,6 +81,7 @@ pub(crate) async fn driver_tick<F>(
     // 本进程正在驱动的父会话表（旁问来源）。驱动器起的会话同样是父会话，
     // 必须能被 `/side` 看到；`None` = 宿主无旁问能力。
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
+    live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
 ) where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -170,6 +171,7 @@ pub(crate) async fn driver_tick<F>(
                 git_diff,
                 workspaces,
                 live_side_parents,
+                live_sessions,
                 build_agent,
                 lead_inbox,
                 // 驱动器从不对组长投递,故回信登记表原样借入即可(签名要求)。

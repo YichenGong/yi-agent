@@ -472,6 +472,12 @@ pub(crate) struct AppState<'a> {
     /// 本进程正在驱动的父会话表（旁问来源）。`thread/start` 与 `thread/resume`
     /// 把发布器登记在这里，resolver 优先读它；`None` = 宿主无旁问能力。
     pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
+    /// 本进程正在驱动的会话表（只读视图），只给后台探测用。
+    ///
+    /// `threads` 本身是主循环私有的 `&mut HashMap`，借不进 `'static` 探测 task；
+    /// 这张表是它的影子：会话建立时登记、退出时按指针比较摘除。`None` = 该宿主
+    /// 不支持热生效（裸装配的测试、嵌入运行时），探测只广播不投递。
+    pub(crate) live_sessions: Option<&'a Arc<crate::live_sessions::LiveSessions>>,
     /// 旁支注册表。`Arc` 是进程级唯一实例:`open` 必须让桌面与手机拿到**同一个**
     /// runner,按连接各建一份就会给同一个父开两条供应商流。
     pub(crate) side_registry: &'a Arc<crate::side_conversation::SideRegistry>,

@@ -116,6 +116,7 @@ pub(crate) async fn handle(
                 state.models_path,
                 name,
                 entry.clone(),
+                live_index(state),
             );
             write_response(
                 state.hub,
@@ -173,6 +174,7 @@ pub(crate) fn spawn_probe(
     path: &std::path::Path,
     name: String,
     entry: yi_agent_runtime::models::ModelEntry,
+    live_sessions: Option<std::sync::Arc<dyn crate::live_sessions::LiveSessionIndex>>,
 ) {
     let hub = std::sync::Arc::clone(hub);
     let probes = probes.clone();
@@ -203,6 +205,9 @@ pub(crate) fn spawn_probe(
             .as_ref()
             .and_then(|m| m.reasoning_capabilities.clone());
         let limits = entry.and_then(|m| m.limits);
+        // `limits` 与 `name` 下一行都会被移进通知，投递段还要用它们。
+        let probed = name.clone();
+        let probed_max_images = limits.as_ref().and_then(|limits| limits.max_images);
         let _ = crate::server::write_notification(
             &hub,
             &crate::protocol::Notification::ModelCapabilitiesChanged {
@@ -212,7 +217,85 @@ pub(crate) fn spawn_probe(
             },
         )
         .await;
+
+        deliver_image_limit(&path, &probed, probed_max_images, live_sessions.as_deref());
     });
+}
+
+/// 让正在跑这条模型的会话在下一个轮次边界用上新上限——「探测完就热生效」，
+/// 不必等用户重启或重新选模型。
+///
+/// 只在上限确实得出时才投递：`None` 表示这次探测没有结论（通道不支持、超时、
+/// 上游没给出可解析的报错），此时保持不设限，不要拿 0 或猜测值去裁用户的
+/// 历史图片。
+///
+/// 从 `spawn_probe` 抽出来只为可测：探测本身要打真实网络，而这段决策逻辑
+/// ——「谁该收到」——不该只能靠端到端探测来验证。
+fn deliver_image_limit(
+    path: &std::path::Path,
+    probed: &str,
+    max_images: Option<u32>,
+    index: Option<&dyn crate::live_sessions::LiveSessionIndex>,
+) {
+    let (Some(max_images), Some(index)) = (max_images, index) else {
+        return;
+    };
+    // 重新读清单：调用方的 `entry` 已被移走，而条目归属必须在**最新**清单上
+    // 解析（探测写回刚刚改过这个文件）。两次读之间若又有一次写回，最多这次
+    // 用上一份稍旧的清单——代价是漏投一次，下次探测或下次装配会补上。
+    let catalog = yi_agent_runtime::models::load_catalog_from(path);
+    // 锁不许跨 await：`snapshot` 内部取完就放，此后只剩纯内存操作。
+    let sessions = index.snapshot();
+    for thread_id in sessions_on_entry(&catalog, &sessions, probed) {
+        // 投递失败（会话刚好退出，或它的通道满了）不是错误：那个会话下次
+        // 装配自然读到新值。
+        let _ = index.deliver(
+            &thread_id,
+            crate::session::SessionCommand::HotApplyImageLimit { max_images },
+        );
+    }
+}
+
+/// 挑出「当前生效条目就是 `probed` 这条」的会话 id。
+///
+/// 判定走 [`yi_agent_runtime::models::effective_entry_with_injection`] 这条
+/// **唯一规则**（会话覆盖 > 清单默认），而不是自己比 provider / api_url：同一
+/// provider 下常有多个条目指向同一个网关，按连接字段比会把同源的其它条目一起
+/// 改掉，而它们的探测结果可能根本不同。
+///
+/// `model_injected` 传 `false`：`--model` 注入的会话不来自清单，没有条目可
+/// 归属，自然也不该被某个条目的探测结果波及。
+///
+/// 会话覆盖指向一个已删除的条目时，该函数内部会回落到清单默认条目，因此这种
+/// 会话会跟着**默认条目**的探测结果走——这正是它当前真实的生效模型。
+fn sessions_on_entry(
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+    sessions: &[(String, Option<String>)],
+    probed: &str,
+) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|(_, model_ref)| {
+            yi_agent_runtime::models::effective_entry_with_injection(
+                catalog,
+                model_ref.as_deref(),
+                false,
+            )
+            .is_some_and(|entry| entry.name == probed)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// 探测投递用的只读句柄。`None` = 该宿主没有活会话登记表（裸装配的测试、
+/// 嵌入运行时），此时探测只广播、不投递，与热生效上线前逐字一致。
+fn live_index(
+    state: &crate::rpc::AppState<'_>,
+) -> Option<std::sync::Arc<dyn crate::live_sessions::LiveSessionIndex>> {
+    state.live_sessions.map(|sessions| {
+        std::sync::Arc::clone(sessions)
+            as std::sync::Arc<dyn crate::live_sessions::LiveSessionIndex>
+    })
 }
 
 /// upsert 成功后的探测判定。
@@ -257,5 +340,173 @@ fn maybe_probe_after_upsert(
         state.models_path,
         name.to_string(),
         entry.clone(),
+        live_index(state),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yi_agent_runtime::models::{ModelCatalog, ModelEntry, ModelProvider};
+
+    fn entry(name: &str) -> ModelEntry {
+        ModelEntry {
+            name: name.to_string(),
+            provider: ModelProvider::Openai,
+            api_url: "https://same.example/v1".to_string(),
+            model: name.to_lowercase(),
+            api_key: "k".to_string(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+            limits: None,
+        }
+    }
+
+    fn catalog(names: &[&str], default: &str) -> ModelCatalog {
+        ModelCatalog {
+            models: names.iter().map(|name| entry(name)).collect(),
+            default_model: Some(default.to_string()),
+            subagent_model: None,
+        }
+    }
+
+    fn sessions(pairs: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+        pairs
+            .iter()
+            .map(|(id, model_ref)| ((*id).to_string(), model_ref.map(str::to_string)))
+            .collect()
+    }
+
+    /// 判定只看条目名：三个条目共用同一个 provider 与 URL，仍只命中被探测的那个。
+    ///
+    /// 这条是「不能按 provider/URL 判定」的回归防线——按连接字段比会把同源
+    /// 的另外两条一起改掉。
+    #[test]
+    fn only_sessions_on_the_probed_entry_are_selected() {
+        let catalog = catalog(&["Neon", "Sol", "Luna"], "Luna");
+        let sessions = sessions(&[
+            ("t-neon", Some("Neon")),
+            ("t-sol", Some("Sol")),
+            ("t-default", None),
+        ]);
+
+        let chosen = sessions_on_entry(&catalog, &sessions, "Neon");
+
+        assert_eq!(chosen, vec!["t-neon".to_string()]);
+    }
+
+    /// 跟随全局默认的会话（`model_ref == None`），在默认条目被探测时也要命中。
+    #[test]
+    fn sessions_following_the_default_are_selected_when_the_default_is_probed() {
+        let catalog = catalog(&["Luna"], "Luna");
+        let sessions = sessions(&[("t-default", None)]);
+
+        let chosen = sessions_on_entry(&catalog, &sessions, "Luna");
+
+        assert_eq!(chosen, vec!["t-default".to_string()]);
+    }
+
+    /// 探测别的条目时，跟随默认的会话不该被牵连。
+    #[test]
+    fn following_the_default_does_not_match_an_unrelated_entry() {
+        let catalog = catalog(&["Neon", "Luna"], "Luna");
+        let sessions = sessions(&[("t-default", None), ("t-neon", Some("Neon"))]);
+
+        let chosen = sessions_on_entry(&catalog, &sessions, "Neon");
+
+        assert_eq!(chosen, vec!["t-neon".to_string()]);
+    }
+
+    /// 会话覆盖指向一个已删除的条目时，实际生效的是默认条目——此时它应当命中
+    /// 默认条目的探测，而不是被跳过。
+    #[test]
+    fn a_session_whose_override_vanished_falls_back_to_the_default() {
+        let catalog = catalog(&["Luna"], "Luna");
+        let sessions = sessions(&[("t-stale", Some("Deleted"))]);
+
+        let chosen = sessions_on_entry(&catalog, &sessions, "Luna");
+
+        assert_eq!(chosen, vec!["t-stale".to_string()]);
+    }
+
+    /// 端到端：探测得出上限后，只把命令投给当前生效条目就是它的会话。
+    ///
+    /// 走真实的磁盘清单 + 真实的注册表 + 真实的 `deliver_image_limit`，只把
+    /// 「探测」这一步换成直接给定结果——探测本身要打真实网络，但「谁该收到」
+    /// 这个决策不该只能靠端到端跑一次真实探测来验。
+    #[tokio::test]
+    async fn the_probe_result_is_delivered_only_to_sessions_on_that_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        yi_agent_runtime::models::save_catalog_to(&path, &catalog(&["Neon", "Sol"], "Sol"))
+            .unwrap();
+
+        let sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
+        let mut receivers = Vec::new();
+        let mut guards = Vec::new();
+        for (thread, model_ref) in [("t-neon", Some("Neon")), ("t-sol", Some("Sol"))] {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            guards.push(crate::live_sessions::LiveSessionRegistration::install(
+                std::sync::Arc::clone(&sessions),
+                thread,
+                model_ref.map(str::to_string),
+                tx,
+            ));
+            receivers.push((thread, rx));
+        }
+
+        deliver_image_limit(&path, "Neon", Some(10), Some(sessions.as_ref()));
+
+        for (thread, rx) in &mut receivers {
+            let got = rx.try_recv();
+            if *thread == "t-neon" {
+                match got.expect("the Neon session must be told") {
+                    crate::session::SessionCommand::HotApplyImageLimit { max_images } => {
+                        assert_eq!(max_images, 10)
+                    }
+                    _ => panic!("expected HotApplyImageLimit"),
+                }
+            } else {
+                assert!(
+                    got.is_err(),
+                    "a session on another entry must not be touched"
+                );
+            }
+        }
+    }
+
+    /// 探测没有结论时不投递任何人：`None` 是「不知道」，不是「0 张」。
+    #[tokio::test]
+    async fn an_inconclusive_probe_delivers_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        yi_agent_runtime::models::save_catalog_to(&path, &catalog(&["Neon"], "Neon")).unwrap();
+
+        let sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _guard = crate::live_sessions::LiveSessionRegistration::install(
+            std::sync::Arc::clone(&sessions),
+            "t-neon",
+            Some("Neon".to_string()),
+            tx,
+        );
+
+        deliver_image_limit(&path, "Neon", None, Some(sessions.as_ref()));
+
+        assert!(
+            rx.try_recv().is_err(),
+            "an unknown limit must leave the session unconstrained, not trim it to zero"
+        );
+    }
+
+    /// 清单为空（或被删光）时不选中任何人。
+    #[test]
+    fn an_empty_catalog_selects_nobody() {
+        let catalog = ModelCatalog::default();
+        let sessions = sessions(&[("t", None), ("t2", Some("Neon"))]);
+
+        assert!(sessions_on_entry(&catalog, &sessions, "Neon").is_empty());
+    }
 }

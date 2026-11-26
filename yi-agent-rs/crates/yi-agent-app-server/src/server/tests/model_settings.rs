@@ -423,7 +423,7 @@ async fn a_hot_image_limit_command_rebuilds_with_only_the_cap_changed() {
     ));
     let (decision_tx, decision_rx) = mpsc::channel::<(u64, Decision)>(16);
     let rx_arc = Arc::new(Mutex::new(decision_rx));
-    let mut agent = yi_agent_core::Agent::new(provider.clone(), tools.clone(), config.clone())
+    let agent = yi_agent_core::Agent::new(provider.clone(), tools.clone(), config.clone())
         .with_permission(checker.clone(), rx_arc.clone());
     let original_handle = agent.session_handle();
     let _keep_decision_tx = decision_tx;
@@ -2279,16 +2279,17 @@ fn user_message_with_images(n: usize) -> yi_agent_core::Message {
 /// 基线必须**显式**给定。`AgentConfig::default()` 的张数缺省是 `Some(3)`，若沿用
 /// 它，测试就分不清「命令生效了」和「默认值本来就是这么大」——实测过一次：把
 /// 命令里的赋值改坏后，断言仍然看到 3，直到把基线设成 `None` 才暴露。
-fn spawn_driver_with_images(
-    images: usize,
-    initial_cap: Option<usize>,
-) -> (
+/// 驱动夹具的把手：任务句柄、两条命令通道、turn 事件流、以及 provider 记录的
+/// 每轮实际发出的图片数。
+type SpawnedImageDriver = (
     tokio::task::JoinHandle<()>,
     mpsc::Sender<crate::session::SessionCommand>,
     mpsc::Sender<crate::session::TurnPrompt>,
     mpsc::Receiver<TurnEvent>,
     Arc<std::sync::Mutex<Vec<usize>>>,
-) {
+);
+
+fn spawn_driver_with_images(images: usize, initial_cap: Option<usize>) -> SpawnedImageDriver {
     let (turn_tx, turn_rx) = mpsc::channel::<TurnEvent>(16);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     drop(client_r); // 本测试不看 writer 输出
