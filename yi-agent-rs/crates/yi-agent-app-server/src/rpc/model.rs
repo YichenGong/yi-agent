@@ -160,8 +160,9 @@ pub(crate) async fn handle(
     Ok(Flow::Continue)
 }
 
-/// 探测后写回并广播。**不阻塞**调用方：一轮探测最长 30s，放在 RPC 的
-/// await 链上会把整个连接（以及同一 task 上的其它请求）堵死。
+/// 探测后写回并广播。**不阻塞**调用方：一轮探测最长约 60s（effort 与图片
+/// 张数各自记账，各 30s 预算），放在 RPC 的 await 链上会把整个连接（以及同一
+/// task 上的其它请求）堵死。
 ///
 /// `ProbeRegistry` 用 clone 而非引用移进 task：`AppState` 里的 `&ProbeRegistry`
 /// 活不过这个函数，而 `tokio::spawn` 要求 `'static`。内部是 `Arc<Mutex<..>>`，
@@ -192,16 +193,22 @@ pub(crate) fn spawn_probe(
             // 条目删了、或探测期间连接字段被改：旧结果作废，不广播。
             return;
         }
-        let caps = yi_agent_runtime::models::load_catalog_from(&path)
+        // 只读一次清单：`caps` 与 `limits` 必须来自**同一个**快照，否则两次
+        // `load_catalog_from` 之间若有一次写回，广播出去的会是半新半旧的组合。
+        let entry = yi_agent_runtime::models::load_catalog_from(&path)
             .models
             .into_iter()
-            .find(|m| m.name == name)
-            .and_then(|m| m.reasoning_capabilities);
+            .find(|m| m.name == name);
+        let caps = entry
+            .as_ref()
+            .and_then(|m| m.reasoning_capabilities.clone());
+        let limits = entry.and_then(|m| m.limits);
         let _ = crate::server::write_notification(
             &hub,
             &crate::protocol::Notification::ModelCapabilitiesChanged {
                 name,
                 reasoning_capabilities: caps,
+                limits,
             },
         )
         .await;

@@ -95,18 +95,43 @@ pub fn apply_probe_result(
 ) -> bool {
     // 必须走 `update_catalog_if`：探测在后台跑，写回时可能正有 RPC 在改同一份
     // 清单。裸的「读-改-写」会把并发的 `model/setDefault` 覆盖回去。
+    //
+    // 注意闭包语义：返回 `None` = 「什么都没变，别落盘」。因此**不能**用提前
+    // `return None` 来表达「这一半没写成」——那会把另一半已经写进内存的修改
+    // 一起丢掉。两半各自独立判定，只要任一有效就返回 `Some` 让整份落盘。
     update_catalog_if(path, |catalog| {
         let entry = catalog.models.iter_mut().find(|m| m.name == name)?;
         if entry_fingerprint(entry) != fingerprint {
             return None;
         }
-        // 未知通道名：宁可丢弃，也不把数据写到错误的槽位。
-        let slot = entry
-            .reasoning_capabilities
-            .get_or_insert_with(Default::default)
-            .channel_mut(&outcome.channel)?;
-        *slot = Some(outcome.capability);
-        Some(())
+
+        let mut wrote_anything = false;
+
+        // 前半：单请求图片张数上限。`outcome.limits == None` 表示「本轮没问出
+        // 结论」，此时**保留**已有记录——一次没探到不该抹掉上一次探到的。
+        if let Some(limits) = outcome.limits {
+            entry.limits = Some(limits);
+            wrote_anything = true;
+        }
+
+        // 后半：effort 能力槽位。未知通道名写不进去，但那是它自己的失败，
+        // 不该撤销上面已经写好的 limits。
+        //
+        // 先问「这个名字有没有槽位」再建容器：`get_or_insert_with` 会先造一个
+        // 全空的 `ReasoningCapabilities` 才发现名字不认识，留下一个看着像
+        // 「已探测、三通道皆无」的假记录。
+        let known_channel = matches!(outcome.channel.as_str(), "chat" | "responses" | "anthropic");
+        if known_channel
+            && let Some(slot) = entry
+                .reasoning_capabilities
+                .get_or_insert_with(Default::default)
+                .channel_mut(&outcome.channel)
+        {
+            *slot = Some(outcome.capability);
+            wrote_anything = true;
+        }
+
+        wrote_anything.then_some(())
     })
     .is_ok_and(|applied| applied.is_some())
 }
@@ -192,6 +217,9 @@ fn entry_view(entry: &ModelEntry) -> Value {
         // `None` = 未探测（或探测失败到无法归因）：UI 据此平铺全部档位，
         // 与探测功能上线前的行为一致。
         "reasoning_capabilities": entry.reasoning_capabilities,
+        // `None` = 从未探到单请求图片张数上限，按「不限」处理（与探测上线前
+        // 的行为一致）。有值时下游据此在发送副本上裁掉多余的图。
+        "limits": entry.limits,
         "has_key": !entry.api_key.is_empty(),
         "api_key_masked": mask_key(&entry.api_key),
     })
@@ -271,6 +299,18 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             None => None,
         };
 
+        let limits = match existing {
+            Some(i) => {
+                let old = &catalog.models[i];
+                let changed = old.provider != provider
+                    || old.api_url != api_url
+                    || old.model != model
+                    || old.api_style != api_style;
+                if changed { None } else { old.limits.clone() }
+            }
+            None => None,
+        };
+
         let entry = ModelEntry {
             name: name.clone(),
             provider,
@@ -281,6 +321,7 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             reasoning_effort,
             reasoning_capabilities,
             context_length: None,
+            limits,
         };
         match existing {
             Some(i) => catalog.models[i] = entry,
@@ -396,6 +437,7 @@ fn import_env(path: &Path, cfg: &RuntimeConfig) -> Result<Value, RpcError> {
             reasoning_effort: cfg.reasoning_effort.clone(),
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         });
         catalog.default_model = Some(name.clone());
         name
@@ -516,6 +558,7 @@ mod tests {
             compact_threshold: 160_000,
             compact_ratio: 80,
             model_context_length: None,
+            model_max_images: None,
             compact_user_budget_tokens: 20_000,
             compact_tool_budget_tokens: 12_000,
             yolo: false,
@@ -566,6 +609,30 @@ mod tests {
         .unwrap();
     }
 
+    fn set_limits(path: &Path, name: &str) {
+        update_catalog(path, |catalog| {
+            let entry = catalog
+                .models
+                .iter_mut()
+                .find(|m| m.name == name)
+                .expect("entry must exist");
+            entry.limits = Some(yi_agent_runtime::models::ModelLimits {
+                max_images: Some(10),
+                probed_at: 42,
+                error: None,
+            });
+        })
+        .unwrap();
+    }
+
+    fn limits_of(path: &Path, name: &str) -> Option<yi_agent_runtime::models::ModelLimits> {
+        load_catalog_from(path)
+            .models
+            .into_iter()
+            .find(|m| m.name == name)
+            .and_then(|m| m.limits)
+    }
+
     fn capabilities_of(
         path: &Path,
         name: &str,
@@ -575,6 +642,169 @@ mod tests {
             .into_iter()
             .find(|m| m.name == name)
             .and_then(|m| m.reasoning_capabilities)
+    }
+
+    /// 图片张数上限探测结果必须落盘（与能力槽位同一次闭包写入）。
+    #[test]
+    fn apply_probe_result_writes_limits() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        let entry = load_catalog_from(&path).models[0].clone();
+        let fingerprint = entry_fingerprint(&entry);
+        let applied = apply_probe_result(
+            &path,
+            "A",
+            &fingerprint,
+            ProbeOutcome {
+                channel: "chat".into(),
+                capability: yi_agent_runtime::models::ChannelCapability {
+                    supported: Vec::new(),
+                    probed_at: 0,
+                    error: None,
+                },
+                limits: Some(yi_agent_runtime::models::ModelLimits {
+                    max_images: Some(10),
+                    probed_at: 42,
+                    error: None,
+                }),
+            },
+        );
+        assert!(applied);
+        let landed = limits_of(&path, "A").expect("limits must land");
+        assert_eq!(landed.max_images, Some(10));
+        assert_eq!(landed.probed_at, 42);
+    }
+
+    /// 通道名无法归因时能力槽位写不进去，但张数上限**不得跟着丢**。
+    /// 两者是互相独立的结论，写入顺序必须让 limits 先落。
+    #[test]
+    fn a_limits_result_survives_an_unattributable_channel() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        let entry = load_catalog_from(&path).models[0].clone();
+        let fingerprint = entry_fingerprint(&entry);
+        apply_probe_result(
+            &path,
+            "A",
+            &fingerprint,
+            ProbeOutcome {
+                channel: "bogus-channel".into(),
+                capability: yi_agent_runtime::models::ChannelCapability::default(),
+                limits: Some(yi_agent_runtime::models::ModelLimits {
+                    max_images: Some(7),
+                    probed_at: 9,
+                    error: None,
+                }),
+            },
+        );
+        assert_eq!(
+            limits_of(&path, "A").and_then(|l| l.max_images),
+            Some(7),
+            "limits must not be discarded just because the channel name was unknown"
+        );
+        assert!(
+            capabilities_of(&path, "A").is_none(),
+            "an unknown channel must not create a capability slot"
+        );
+    }
+
+    /// 探测没得出上限时（`limits: None`）不得清掉既有的探测记录。
+    #[test]
+    fn a_probe_without_limits_leaves_the_previous_limits_alone() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        set_limits(&path, "A");
+        let fingerprint = entry_fingerprint(&load_catalog_from(&path).models[0]);
+        apply_probe_result(
+            &path,
+            "A",
+            &fingerprint,
+            ProbeOutcome {
+                channel: "anthropic".into(),
+                capability: yi_agent_runtime::models::ChannelCapability::default(),
+                limits: None,
+            },
+        );
+        assert_eq!(
+            limits_of(&path, "A").and_then(|l| l.max_images),
+            Some(10),
+            "a run that produced no limits must not erase the previous ones"
+        );
+    }
+
+    /// 前端靠 `model/list` 读到上限；视图里必须有这个键。
+    #[test]
+    fn entry_view_exposes_limits() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        set_limits(&path, "A");
+        let entry = load_catalog_from(&path).models[0].clone();
+        let view = entry_view(&entry);
+        assert_eq!(
+            view["limits"]["max_images"],
+            json!(10),
+            "the wire view must carry limits: {view}"
+        );
+    }
+
+    /// upsert 是整体替换：连接字段未变时必须继承已探测的上限，否则用户每在
+    /// 设置里点一次「保存」就会静默清空探测结果。
+    #[test]
+    fn upsert_keeps_limits_when_connection_fields_are_unchanged() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        set_limits(&path, "A");
+
+        // 只改 key（不参与连接身份判定）。
+        call(
+            &path,
+            "model/upsert",
+            json!({"name":"A","provider":"anthropic","api_url":"https://a","model":"m","api_key":"sk-new-9999"}),
+        )
+        .unwrap();
+
+        assert_eq!(
+            limits_of(&path, "A").and_then(|l| l.max_images),
+            Some(10),
+            "limits must survive a key-only change"
+        );
+    }
+
+    /// 连接字段任一变化 → 旧上限不再可信，必须清掉。
+    #[test]
+    fn upsert_clears_limits_when_connection_fields_change() {
+        for change in [
+            json!({"provider":"openai"}),
+            json!({"api_url":"https://b"}),
+            json!({"model":"m2"}),
+            json!({"api_style":"chat"}),
+        ] {
+            let (_dir, path) = catalog_path();
+            call(&path, "model/upsert", entry_json("A")).unwrap();
+            set_limits(&path, "A");
+
+            let mut payload = json!({
+                "name":"A","provider":"anthropic","api_url":"https://a","model":"m"
+            });
+            for (k, v) in change.as_object().unwrap() {
+                payload[k] = v.clone();
+            }
+            call(&path, "model/upsert", payload).unwrap();
+
+            assert!(
+                limits_of(&path, "A").is_none(),
+                "changing {change} must clear the probed limits"
+            );
+        }
+    }
+
+    /// 条目视图的默认形态：从未探测时 `limits` 为 null（UI 据此按不限处理）。
+    #[test]
+    fn an_unprobed_entry_reports_null_limits() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        let entry = load_catalog_from(&path).models[0].clone();
+        assert!(entry_view(&entry)["limits"].is_null());
     }
 
     /// 第一个条目成为默认：否则"新增了模型却仍然报未配置"会让人无从理解。
@@ -669,6 +899,7 @@ mod tests {
                 probed_at: 1,
                 error: None,
             },
+            limits: None,
         };
         assert!(!apply_probe_result(&path, "A", "stale", stale));
         assert!(
@@ -685,6 +916,7 @@ mod tests {
                 probed_at: 2,
                 error: None,
             },
+            limits: None,
         };
         assert!(apply_probe_result(&path, "A", &fingerprint, fresh));
         let caps = load_catalog_from(&path).models[0]
@@ -703,6 +935,7 @@ mod tests {
         let outcome = ProbeOutcome {
             channel: "anthropic".into(),
             capability: yi_agent_runtime::models::ChannelCapability::default(),
+            limits: None,
         };
         assert!(!apply_probe_result(&path, "A", &fingerprint, outcome));
     }
@@ -724,6 +957,7 @@ mod tests {
                     probed_at: 1,
                     error: None,
                 },
+                limits: None,
             },
         );
         apply_probe_result(
@@ -737,6 +971,7 @@ mod tests {
                     probed_at: 2,
                     error: None,
                 },
+                limits: None,
             },
         );
         let caps = load_catalog_from(&path).models[0]
@@ -790,6 +1025,7 @@ mod tests {
                     probed_at: 1,
                     error: None,
                 },
+                limits: None,
             },
         ));
 
@@ -844,6 +1080,7 @@ mod tests {
                         probed_at: 1,
                         error: None,
                     },
+                    limits: None,
                 },
             ),
             "a result from a superseded connection must be refused"
@@ -1110,6 +1347,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         });
         catalog.default_model = Some("gone".to_string());
         yi_agent_runtime::models::save_catalog_to(&path, &catalog).unwrap();

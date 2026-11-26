@@ -91,6 +91,7 @@ fn side_cold_config_resolves_the_catalog_instead_of_the_display_model() {
         reasoning_effort: Some("low".into()),
         reasoning_capabilities: None,
         context_length: Some(100_000),
+        limits: None,
     };
     let catalog = ModelCatalog {
         models: vec![

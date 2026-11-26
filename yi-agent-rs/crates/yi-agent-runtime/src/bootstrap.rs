@@ -477,6 +477,9 @@ pub fn build_agent_config(
         image_downscaler: Some(std::sync::Arc::new(
             yi_agent_tools::image_downscale::ImagePrepDownscaler::new(),
         )),
+        // 张数上限是**协议**约束，与上面按字节的降级各自独立：探测到的值一路
+        // 从条目带到这里，`None` = 未探测 ⇒ 不限（零回归）。
+        request_max_images: cfg.model_max_images.map(|n| n as usize),
         ..Default::default()
     }
 }
@@ -1031,6 +1034,31 @@ mod tests {
         cfg.reasoning_effort = Some("high".into());
         let ac = build_agent_config(&cfg, None);
         assert_eq!(ac.gen_params.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    /// 探测到的图片张数上限必须一路传到 `AgentConfig`。
+    ///
+    /// 这条是整条配置链的最后一环：`resolve_effective` 从条目取到值、`build_agent_config`
+    /// 转成 core 的类型。任一处漏掉，上限就静默失效 —— 而失效的表现是「请求照旧被
+    /// 400 拒绝」，从日志里几乎看不出是哪一环断的。
+    #[test]
+    fn build_agent_config_carries_the_image_limit() {
+        let mut cfg = sample_config();
+        cfg.model_max_images = Some(7);
+        let ac = build_agent_config(&cfg, None);
+        assert_eq!(ac.request_max_images, Some(7));
+    }
+
+    /// 未探测 ⇒ `None` ⇒ 不做张数裁剪（零回归）。
+    ///
+    /// 与 effort 那条同一个契约：缺省绝不能被变成某个「合理默认值」。猜小了会
+    /// 无端丢图，猜大了照样 400。
+    #[test]
+    fn unset_image_limit_stays_none() {
+        let mut cfg = sample_config();
+        cfg.model_max_images = None;
+        let ac = build_agent_config(&cfg, None);
+        assert_eq!(ac.request_max_images, None);
     }
 
     /// 未设置 effort ⇒ `None` ⇒ provider 不发该字段（零回归）。这条钉住的是

@@ -231,6 +231,7 @@ pub fn migrate_model_keys(env_path: &Path, models_path: &Path) -> MigrationOutco
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length,
+            limits: None,
         });
         catalog.default_model = Some(name.clone());
         if let Err(error) = crate::models::save_catalog_to(models_path, &catalog) {
@@ -712,6 +713,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         });
         crate::models::save_catalog_to(&models, &catalog).unwrap();
 

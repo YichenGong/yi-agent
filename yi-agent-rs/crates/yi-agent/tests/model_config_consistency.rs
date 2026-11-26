@@ -76,6 +76,7 @@ fn catalog_with_default() -> ModelCatalog {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         }],
         default_model: Some("shared".into()),
         subagent_model: None,

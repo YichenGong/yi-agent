@@ -80,6 +80,14 @@ pub struct ModelEntry {
     /// 该条目的上下文窗口（tokens）；`None` = 沿用 cfg 的既有阈值。
     #[serde(default)]
     pub context_length: Option<u32>,
+    /// 单请求图片张数上限的探测结果；`None` = 从未探测（行为与探测上线前一致）。
+    ///
+    /// 两条宽容语义：整个 `limits` 不是对象 → 按「未探测」处理；对象内部某个
+    /// 字段类型写错 → 只降级该字段。两种情形都**不会**让整条模型被跳过
+    /// （见 `de_optional_limits` / `de_optional_u32` / `de_u64_lossy` /
+    /// `de_optional_string`）。
+    #[serde(default, deserialize_with = "de_optional_limits")]
+    pub limits: Option<ModelLimits>,
 }
 
 /// 七档白名单，顺序即 UI 顺序（与 `desktop/src/lib/modelPicker.ts` 的
@@ -138,6 +146,27 @@ impl ReasoningCapabilities {
             .flatten()
             .any(|c| c.error.is_none())
     }
+}
+
+/// 单请求图片张数上限的探测结论。
+///
+/// 与 effort 能力不同，这是**模型**属性而非通道属性，故只存一份。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLimits {
+    /// 探测得出的上限；`None` = 本轮探测没得出结论（见 `error`）。
+    /// 非数字值读作 `None`（只降级该字段，不让整条模型被跳过）。
+    #[serde(
+        default,
+        deserialize_with = "de_optional_u32",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_images: Option<u32>,
+    /// 探测完成时间（Unix 秒）。坏值读作 0。
+    #[serde(default, deserialize_with = "de_u64_lossy")]
+    pub probed_at: u64,
+    /// 非空 = 该轮探测未能完成（鉴权/网络/无法归因），`max_images` 不可信。
+    #[serde(default, deserialize_with = "de_optional_string")]
+    pub error: Option<String>,
 }
 
 /// 条目实际会走的通道键：`chat` / `responses` / `anthropic`。
@@ -237,6 +266,21 @@ where
     Ok(value.and_then(|v| v.as_u64()).unwrap_or(0))
 }
 
+/// 非数字 / 负数 / 超出 `u32` → `None`。
+///
+/// 与 `de_u64_lossy` 同一条宽容口径：`limits` 对象内部某个字段类型写错，
+/// 只让**这个字段**降级，绝不把整条模型判为非法跳过——否则一个手写的
+/// `"max_images": "10"` 就会让清单里唯一那条模型消失。
+fn de_optional_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok()))
+}
+
 /// 非对象 / `null` → `None`；对象 → `Some(ReasoningCapabilities)`。
 fn de_optional_capabilities<'de, D>(
     deserializer: D,
@@ -261,6 +305,20 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|v| v.as_str().map(str::to_string)))
+}
+
+/// 非对象 / `null` → `None`；对象 → `Some(ModelLimits)`。
+fn de_optional_limits<'de, D>(deserializer: D) -> Result<Option<ModelLimits>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        Some(serde_json::Value::Object(_)) => serde_json::from_value(value.unwrap())
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        _ => Ok(None),
+    }
 }
 
 /// 反序列化时把非法 provider 变成错误，让整条被跳过（见 `load_catalog_from` 的逐条过滤）。
@@ -908,6 +966,13 @@ pub fn resolve_effective(
             {
                 out.compact_threshold = length.saturating_mul(out.compact_ratio) / 100;
             }
+            // 图片张数上限来自探测，是**外部事实**而非用户偏好：探测到就照着裁，
+            // 没探到（`limits` 缺省、或探测失败而 `max_images` 为 `None`）就保持
+            // cfg 原值（正常是 `None` = 不限）。这里绝不能给失败探测补一个默认
+            // 张数——那等于用猜测去丢用户的图。
+            if let Some(limit) = entry.limits.as_ref().and_then(|limits| limits.max_images) {
+                out.model_max_images = Some(limit);
+            }
             out
         }
         None => cfg.clone(),
@@ -981,6 +1046,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         }
     }
 
@@ -1553,6 +1619,114 @@ mod tests {
         assert!(caps.anthropic.is_none());
     }
 
+    /// 落盘再读回：三个字段都要原样存活。
+    ///
+    /// 只测解析（读）是不够的——`skip_serializing_if` / `deserialize_with` 这些
+    /// 属性一个看似无害的「整理」就能悄悄改掉写出或读回的形状，而下游（探测
+    /// 写回、投影裁剪）依赖的正是这个往返。
+    #[test]
+    fn limits_survive_a_disk_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let catalog = ModelCatalog {
+            models: vec![ModelEntry {
+                limits: Some(ModelLimits {
+                    max_images: Some(10),
+                    probed_at: 42,
+                    error: Some("x".into()),
+                }),
+                ..entry("A")
+            }],
+            default_model: Some("A".into()),
+            subagent_model: None,
+        };
+        save_catalog_to(&path, &catalog).unwrap();
+        let landed = load_catalog_from(&path);
+        let limits = landed.models[0]
+            .limits
+            .as_ref()
+            .expect("limits must survive save -> load");
+        assert_eq!(limits.max_images, Some(10));
+        assert_eq!(limits.probed_at, 42);
+        assert_eq!(limits.error.as_deref(), Some("x"));
+    }
+
+    /// 探测失败形态（`max_images` 缺省、`error` 有值）的写出形状。
+    ///
+    /// 两条相反的要求同时被钉住：`max_images` 为 `None` 时**必须省略**（旧文件
+    /// 的重写字节不变），而 `error` 有值时**必须写出**（否则失败原因丢了）。
+    #[test]
+    fn an_absent_max_images_is_omitted_but_error_is_written() {
+        let catalog = ModelCatalog {
+            models: vec![ModelEntry {
+                limits: Some(ModelLimits {
+                    max_images: None,
+                    probed_at: 7,
+                    error: Some("HTTP 401".into()),
+                }),
+                ..entry("A")
+            }],
+            default_model: Some("A".into()),
+            subagent_model: None,
+        };
+        let value = serde_json::to_value(&catalog).unwrap();
+        let limits = &value["models"][0]["limits"];
+        assert!(
+            limits.get("max_images").is_none(),
+            "max_images must be omitted when None, got {limits}"
+        );
+        assert_eq!(limits["error"], serde_json::json!("HTTP 401"));
+        assert_eq!(limits["probed_at"], serde_json::json!(7));
+    }
+
+    /// 对象**内部**字段类型错误时，只降级该字段，不让整条落空。
+    ///
+    /// 这是与 `de_u64_lossy` / `de_optional_string` 同一套宽容口径：`max_images`
+    /// 若是坏类型，只有它自己变 `None`；`probed_at` 坏变 0；`error` 坏变 `None`。
+    /// 整条模型必须存活（若它是唯一一条，否则 `load_catalog_from` 会返回空清单）。
+    #[test]
+    fn a_bad_field_inside_limits_degrades_that_field_not_the_entry() {
+        let json = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
+            "limits":{"max_images":"10","probed_at":"x","error":7}}]}"#;
+        let catalog = parse_catalog(json, Path::new("x")).unwrap();
+        assert_eq!(
+            catalog.models.len(),
+            1,
+            "entry must survive a wrong-typed inner field"
+        );
+        let limits = catalog.models[0]
+            .limits
+            .as_ref()
+            .expect("the object itself is valid, so limits must exist");
+        assert_eq!(
+            limits.max_images, None,
+            "a non-numeric max_images must degrade to None"
+        );
+        assert_eq!(
+            limits.probed_at, 0,
+            "a non-numeric probed_at must read as 0"
+        );
+        assert_eq!(limits.error, None, "a non-string error must read as None");
+    }
+
+    #[test]
+    fn limits_with_non_object_value_read_as_unprobed_not_dropped() {
+        // 坏值不能让整条模型被跳过（对齐 reasoning_capabilities 的宽容语义）。
+        // `null` 单列一次：它是最可能的手写/清空形态，且 `Option` +
+        // `deserialize_with` 的组合在它上面行为最微妙。
+        for raw in [r#""nope""#, r#"[]"#, r#"42"#, r#"null"#] {
+            let json = format!(
+                r#"{{"models":[{{"name":"A","provider":"openai","api_url":"https://a","model":"m","limits":{raw}}}]}}"#
+            );
+            let catalog = parse_catalog(&json, Path::new("x")).unwrap();
+            assert_eq!(catalog.models.len(), 1, "entry must survive: {raw}");
+            assert!(
+                catalog.models[0].limits.is_none(),
+                "a non-object limits must read as unprobed: {raw}"
+            );
+        }
+    }
+
     #[test]
     fn bad_capabilities_values_degrade_to_unknown_without_dropping_the_entry() {
         // 整份能力数据不是对象 → 视作未探测。
@@ -1788,6 +1962,7 @@ mod resolve_tests {
             compact_threshold: 1000,
             compact_ratio: 80,
             model_context_length: None,
+            model_max_images: None,
             compact_user_budget_tokens: 100,
             compact_tool_budget_tokens: 100,
             yolo: false,
@@ -1832,6 +2007,7 @@ mod resolve_tests {
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                limits: None,
             }],
             default_model: Some("catalog-only".into()),
             subagent_model: None,
@@ -1853,6 +2029,7 @@ mod resolve_tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         }
     }
 
@@ -2007,6 +2184,7 @@ mod resolve_tests {
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    limits: None,
                 },
                 ModelEntry {
                     name: "B".into(),
@@ -2018,6 +2196,7 @@ mod resolve_tests {
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    limits: None,
                 },
             ],
             default_model: Some("A".into()),
@@ -2095,6 +2274,48 @@ mod resolve_tests {
         let out = resolve_effective(&cfg(), &cat, Some("B"));
         assert_eq!(out.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(out.api_style.as_str(), "responses");
+    }
+
+    #[test]
+    fn resolve_effective_carries_the_image_limit() {
+        let mut cat = catalog();
+        cat.models[1].limits = Some(ModelLimits {
+            max_images: Some(10),
+            probed_at: 1,
+            error: None,
+        });
+        let out = resolve_effective(&cfg(), &cat, Some("B"));
+        assert_eq!(out.model_max_images, Some(10));
+    }
+
+    /// 探测跑过了但**没得出结论**（`max_images: None`，`error` 有原因）⇒ 同样不裁剪。
+    ///
+    /// 这条挡的是最坏的一种「自作聪明」：把「探测失败」当成「上限 0」，于是每张图
+    /// 都被换掉，模型从此完全看不见任何图片。两者在数据上只差一层 `Option`，在这里
+    /// 必须分得清清楚楚。
+    #[test]
+    fn a_failed_image_probe_leaves_the_limit_unset() {
+        let base = cfg();
+        let mut cat = catalog();
+        cat.models[1].limits = Some(ModelLimits {
+            max_images: None,
+            probed_at: 7,
+            error: Some("HTTP 401".into()),
+        });
+        let out = resolve_effective(&base, &cat, Some("B"));
+        assert_eq!(
+            out.model_max_images, None,
+            "a failed probe must not be read as a zero-image limit"
+        );
+        assert_eq!(out.model_max_images, base.model_max_images);
+    }
+
+    /// 条目从未探测 ⇒ 保持 cfg 原值（正常是 `None`）。
+    #[test]
+    fn an_unprobed_entry_leaves_the_limit_alone() {
+        let base = cfg();
+        let out = resolve_effective(&base, &catalog(), Some("A"));
+        assert_eq!(out.model_max_images, base.model_max_images);
     }
 
     #[test]

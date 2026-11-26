@@ -482,12 +482,24 @@ pub enum Notification {
     ///
     /// 用 `#[ts(type = "unknown")]` 而不是导入 runtime 类型：`ReasoningCapabilities`
     /// 定义在 `yi-agent-runtime`，那里不依赖 ts-rs，协议层也不该为它引入反向依赖。
+    /// `limits` 同理（同一个类型层面的事实，不是复制粘贴）。
+    ///
+    /// `limits` 是**同一轮探测的另一半结论**（单请求图片张数上限），与
+    /// `reasoning_capabilities` 同帧送达：分开发会让 UI 短暂停在「能力已刷新、
+    /// 上限仍未知」的错配状态。`None` = 尚未探测，键省略——「省略」与「已探测但
+    /// 无结论」在线上形状上必须能区分。
+    ///
+    /// 字段上不写 doc 注释：ts-rs 会把字段注释原样搬进生成的联合类型，把
+    /// `Notification.ts` 撑成一段没法读的注释块。
     #[serde(rename = "model/capabilitiesChanged")]
     ModelCapabilitiesChanged {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(type = "unknown")]
         reasoning_capabilities: Option<yi_agent_runtime::models::ReasoningCapabilities>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "unknown")]
+        limits: Option<yi_agent_runtime::models::ModelLimits>,
     },
     /// 该会话的标题已变（LLM 首轮生成成功写入）。
     ///
@@ -1381,6 +1393,7 @@ mod tests {
                 }),
                 ..Default::default()
             }),
+            limits: None,
         };
         let v = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
         assert_eq!(v["method"], "model/capabilitiesChanged");
@@ -1392,6 +1405,38 @@ mod tests {
         // 机器级清单属性：无 thread 键，恒推。
         assert!(n.thread_key().is_none());
         assert!(matches!(n.delivery(), Delivery::Global));
+    }
+
+    /// 同一条广播还要带上图片张数上限：它是同一轮探测的另一半结论。
+    ///
+    /// 两半必须同帧到达——分开发会让 UI 出现「能力已刷新、上限仍是未知」的
+    /// 中间态，用户看到的下拉与那颗「上限」标注来自不同时间点。
+    #[test]
+    fn capabilities_changed_carries_limits() {
+        let n = Notification::ModelCapabilitiesChanged {
+            name: "A".into(),
+            reasoning_capabilities: None,
+            limits: Some(yi_agent_runtime::models::ModelLimits {
+                max_images: Some(10),
+                probed_at: 42,
+                error: None,
+            }),
+        };
+        let v = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
+        assert_eq!(v["params"]["limits"]["max_images"], serde_json::json!(10));
+        assert_eq!(v["params"]["limits"]["probed_at"], serde_json::json!(42));
+        // 尚未探测时省略该键，而不是发一个 `null`：旧客户端本来就不读它，
+        // 而「省略」与「已探测但无结论」在线上形状上必须能区分。
+        let none = Notification::ModelCapabilitiesChanged {
+            name: "A".into(),
+            reasoning_capabilities: None,
+            limits: None,
+        };
+        let v = serde_json::to_value(NotificationEnvelope::new(&none)).unwrap();
+        assert!(
+            v["params"].get("limits").is_none(),
+            "an unprobed entry must omit limits: {v}"
+        );
     }
 
     #[test]

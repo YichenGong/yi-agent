@@ -2878,6 +2878,7 @@ fn seed_capabilities(models_path: &std::path::Path, name: &str, supported: &[&st
             ..Default::default()
         }),
         context_length: None,
+        limits: None,
     });
     catalog.default_model = Some(name.to_string());
     save_catalog_to(models_path, &catalog).unwrap();
@@ -2914,6 +2915,7 @@ fn model_catalog_entries(default_model: Option<&str>) -> yi_agent_runtime::model
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                limits: None,
             },
             ModelEntry {
                 name: "B".into(),
@@ -2925,6 +2927,7 @@ fn model_catalog_entries(default_model: Option<&str>) -> yi_agent_runtime::model
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                limits: None,
             },
         ],
         default_model: default_model.map(str::to_string),
