@@ -125,8 +125,13 @@ export function ThreadDetailPanel({
   // 每个标签都变两行，行高从 20px 撑到 36px：折行必须禁掉。间距收到 `px-1` 后
   // 三个标签在最窄最挤的格子里正好放得下；`overflow-x-auto` 只是兜底（更长的
   // 计数出现时宁可横滑，也不让标题被切掉一半）。
+  //
+  // 焦点环必须自带 `outline-offset-[-2px]`：`overflow-x-auto` 让标签条成了滚动
+  // 容器，而滚动容器会裁掉画在 border box 之外的东西——浏览器默认焦点环正是向外
+  // 画的，于是上下两条边被裁掉。负偏移等于环宽（2px）时整圈都落在 border box
+  // 之内，裁不到。这与 `SubagentRail` 的行、筛选按钮是同一套约定。
   const tabClass = (t: Tab) =>
-    `shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-xs ${
+    `shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-xs focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-line-strong ${
       tab === t ? "bg-panel text-fg" : "text-fg-muted hover:text-fg"
     }`;
 

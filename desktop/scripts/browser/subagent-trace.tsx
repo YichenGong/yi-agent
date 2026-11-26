@@ -779,6 +779,60 @@ Object.assign(window, {
       }));
     },
     /**
+     * Focus the header tab at `index`, so a real Tab keypress can then move the
+     * ring to its neighbour. Returns whether the tab existed.
+     */
+    focusTab(index: number) {
+      const tabs = document.querySelectorAll<HTMLElement>('[role="tablist"] [role="tab"]');
+      const tab = tabs[index];
+      if (tab === undefined) return false;
+      tab.focus();
+      return true;
+    },
+    /**
+     * Focus ring of whichever header tab currently has keyboard focus.
+     *
+     * The tab strip is a scroll container (`overflow-x-auto`), and a scroll
+     * container clips anything painted outside its content box — which is exactly
+     * where the browser default focus ring is drawn. So "is the ring visible?"
+     * cannot be answered by `outline-style` alone; the ring's outer edge has to be
+     * compared with the scroller's box.
+     *
+     * `outlineStyle` also tells our ring apart from the UA default: ours resolves to
+     * `solid` (Tailwind vars), the browser's is `auto`. Returns null when focus is
+     * not on a tab, so a caller can tab until it is.
+     */
+    tabFocusRing() {
+      const panel = document.querySelector<HTMLElement>('aside[aria-label="会话详情"]');
+      const tablist = panel?.querySelector<HTMLElement>('[role="tablist"]') ?? null;
+      const active = document.activeElement as HTMLElement | null;
+      if (tablist === null || active === null) return null;
+      if (active.getAttribute("role") !== "tab" || !tablist.contains(active)) return null;
+      const style = getComputedStyle(active);
+      const rect = active.getBoundingClientRect();
+      const listRect = tablist.getBoundingClientRect();
+      const width = Number.parseFloat(style.outlineWidth) || 0;
+      const offset = Number.parseFloat(style.outlineOffset) || 0;
+      // The ring occupies the band from `offset` to `offset + width` outward from
+      // the border box, so its far edge sits this far outside the tab's own box.
+      const reach = offset + width;
+      return {
+        text: (active.textContent ?? "").trim(),
+        focusVisible: active.matches(":focus-visible"),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: width,
+        outlineOffset: offset,
+        ringTop: rect.top - reach,
+        ringBottom: rect.bottom + reach,
+        ringLeft: rect.left - reach,
+        ringRight: rect.right + reach,
+        scrollerTop: listRect.top,
+        scrollerBottom: listRect.bottom,
+        scrollerLeft: listRect.left,
+        scrollerRight: listRect.right,
+      };
+    },
+    /**
      * Geometry of the header tab strip.
      *
      * `lineHeightPx` is what makes "did the label wrap?" measurable: a single-line

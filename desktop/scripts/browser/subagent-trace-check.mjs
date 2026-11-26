@@ -229,6 +229,56 @@ try {
     });
   }
 
+  // ---- the tab focus ring must survive the scrolling tab strip ----------
+  //
+  // The tab strip scrolls horizontally (`overflow-x-auto`), and a scroll container
+  // clips whatever is painted outside its content box. The tablist has no vertical
+  // padding, so the tabs fill it exactly — which means the browser's default ring,
+  // drawn *outward* from the border box, lost its top and bottom edges. The tabs
+  // now carry the same inset ring as the rail rows (`outline-offset: -2px` ==
+  // `outline-width: 2px`), so the whole ring lands inside the box.
+  //
+  // Reached the way a keyboard user does: focus is parked on the first tab, then a
+  // real Tab keypress moves it to the next one. The keypress matters — for buttons
+  // `:focus-visible` only matches on the keyboard path, and without it no ring is
+  // painted at all, so a programmatic focus alone would assert nothing.
+  for (const width of [260, 720]) {
+    await evaluate("traceProbe.setTheme('dark')");
+    await evaluate(`traceProbe.setPanelWidth(${width})`);
+    await evaluate("traceProbe.loadScenario('children')");
+    await evaluate("traceProbe.showList()");
+    await wait(320);
+    const anchored = await evaluate("traceProbe.focusTab(0)");
+    assert.ok(anchored, `header tabs missing at ${width}px`);
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await wait(120);
+    const ring = await evaluate("traceProbe.tabFocusRing()");
+    check(`${width}px: a keyboard-focused header tab paints its own ring`, () => {
+      assert.ok(ring !== null, "Tab did not leave focus on a header tab");
+      assert.equal(ring.focusVisible, true, `tab "${ring.text}" did not match :focus-visible`);
+      // `auto` is the browser default (1px, drawn outward); our ring is `solid`.
+      assert.equal(ring.outlineStyle, "solid",
+        `tab "${ring.text}" fell back to the UA ring (outline-style "${ring.outlineStyle}")`);
+      assert.ok(ring.outlineWidth >= 2, `tab "${ring.text}" ring is only ${ring.outlineWidth}px`);
+      assert.ok(ring.outlineOffset <= 0,
+        `tab "${ring.text}" ring offset is ${ring.outlineOffset}px, so it is drawn outside the box`);
+    });
+    check(`${width}px: the tab focus ring is not clipped by the tab strip`, () => {
+      assert.ok(ring !== null, "Tab never landed on a header tab");
+      const tol = 0.5;
+      assert.ok(ring.ringTop >= ring.scrollerTop - tol,
+        `ring top ${ring.ringTop} is above the strip top ${ring.scrollerTop}`);
+      assert.ok(ring.ringBottom <= ring.scrollerBottom + tol,
+        `ring bottom ${ring.ringBottom} is below the strip bottom ${ring.scrollerBottom}`);
+      assert.ok(ring.ringLeft >= ring.scrollerLeft - tol,
+        `ring left ${ring.ringLeft} is left of the strip left ${ring.scrollerLeft}`);
+      assert.ok(ring.ringRight <= ring.scrollerRight + tol,
+        `ring right ${ring.ringRight} is right of the strip right ${ring.scrollerRight}`);
+    });
+    await evaluate("document.activeElement instanceof HTMLElement && document.activeElement.blur()");
+  }
+
   // ---- depth badge aligns with the first title line ---------------------
   //
   // `L5` used to sit at the vertical centre of a two-line title, i.e. in the gap
