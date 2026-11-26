@@ -45,6 +45,7 @@ import {
 import { transportFactory } from "./transportFactory";
 import { ChatView } from "./components/ChatView";
 import { KanbanPanel } from "./components/KanbanPanel";
+import { ProjectKanban } from "./components/ProjectKanban";
 import { SideBackBar } from "./components/SideBackBar";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
@@ -477,6 +478,14 @@ export default function App() {
    * 可能为真（闸门在 `yi-agent-flags::store`），所以前端不必再判 `buildKind`。
    */
   const [kanbanEnabled, setKanbanEnabled] = useState<boolean | null>(null);
+  /**
+   * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
+   *
+   * 与「会话页那条折叠看板栏」是两个入口、同一个数据：这里由用户从侧栏
+   * 右键点名打开，占满主区域；折叠栏留在会话正文下方。看板是项目级队列，
+   * 用户想看的是一个项目的板，不是某条会话的板。
+   */
+  const [kanbanProject, setKanbanProject] = useState<string | null>(null);
   // 子 agent 暂留区:按对话隔离的折叠状态 + 用户是否收起了它。收起是纯 UI 选择,
   // 不进 store;数据本身仍随通知累积,展开即是当前值。
   const railStore = useRef(new SubagentRailStore()).current;
@@ -1072,6 +1081,15 @@ export default function App() {
             // 浏览器环境（vitest / 纯 web）没有这条命令，静默跳过。
           }
         })();
+        // 看板开关回灌。与上面两个开关同一理由：不回灌的话，用户在设置里拨开
+        // 「superpowers kanban」后界面上什么都不会发生——右键菜单不会长出
+        // 「打开看板」，面板也不会出现，只能重启。读的是刚回读的权威值。
+        //
+        // 关掉时把已打开的项目看板收起来：开关关了之后那块区域只会读到
+        // unavailable，留着就是一格「看板不可用」的死界面。
+        const kanbanOn = read("superpowers_kanban");
+        setKanbanEnabled(kanbanOn);
+        if (!kanbanOn) setKanbanProject(null);
         // 关掉旁问开关时立刻清掉**本地**槽位的旁支视图。宿主那边的 `close_all`
         // 已经把它们都关了，界面上再挂着就是点不动的空壳（点进去只会得到
         // `side_not_found`）。
@@ -3797,6 +3815,15 @@ export default function App() {
               onNew={onNew}
               onRemoveWorkspace={removeWorkspace}
               onBrowse={onBrowse}
+              // 右键项目 →「打开看板」：看板是项目级特性，入口就该在项目上。
+              // 只在开关为真时提供，否则点了也只会得到「不可用」。
+              onOpenKanban={
+                kanbanEnabled === true
+                  ? (cwd: string) => setKanbanProject(cwd)
+                  : undefined
+              }
+              // 侧栏那行要能标出「当前看的就是这个项目的板」。
+              activeKanbanProject={kanbanEnabled === true ? kanbanProject : null}
               isMobile={isMobile}
               statusStale={offline}
               onOpenSettings={() => prefs.setSettingsOpen(true)}
@@ -3828,7 +3855,41 @@ export default function App() {
                 </svg>
               </button>
             )}
-            {/* 主区域只有会话页：没有按项目切换的业务视图。 */}
+            {/*
+             项目看板：用户从侧栏右键点名打开时占满主区域。
+
+             与会话页的折叠看板栏是同一份数据、两个入口。放在这里而不是塞进
+             会话正文下方，是因为看板属于**项目**：一个项目的板不该跟着某条
+             会话的滚动位置走，也不该在没开会话时无处可看。
+
+             随手切换会话/旁支时保持打开——用户是来看板的，不是来切会话的。
+             关掉走板头的关闭按钮（见下方 `onClose`）。
+            */}
+            {kanbanProject !== null && kanbanEnabled === true ? (
+              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+                <div className="flex shrink-0 items-center justify-between border-b border-line px-3 py-1">
+                  <span className="truncate text-xs text-fg-muted" title={kanbanProject}>
+                    {kanbanProject.split("/").filter(Boolean).pop() ?? kanbanProject}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setKanbanProject(null)}
+                    className="shrink-0 rounded px-2 py-0.5 text-xs text-fg-muted hover:bg-raised hover:text-fg"
+                  >
+                    关闭看板
+                  </button>
+                </div>
+                <ProjectKanban
+                  enabled
+                  project={kanbanProject}
+                  call={kanbanCall}
+                  onOpenThread={(threadId) => {
+                    setKanbanProject(null);
+                    void selectThread(threadId);
+                  }}
+                />
+              </div>
+            ) : (
             <>
                 {sess.currentId !== null &&
                   ((offline && cachedAt.current.has(sess.currentId)) ||
@@ -4176,6 +4237,7 @@ export default function App() {
                   }
                 />
             </>
+            )}
             {/* 准备失败/未就绪：只显示固定文案；重试按钮仅本机壳有。 */}
             <RuntimeStartupNotice
               issues={runtimeLeaseIssues}

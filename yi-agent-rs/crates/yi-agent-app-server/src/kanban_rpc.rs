@@ -27,8 +27,31 @@ pub(crate) enum ManifestOutcome {
 /// 三态只有两种：`ok` 与 `unavailable`。后者**不是错误**——看板没注册、进程
 /// 没起来、socket 连不上，都是「现在没有板可看」，桌面隐藏面板即可。把它当错
 /// 误会让会话页在正常的启停过程中闪红。
+///
+/// 只在测试里用：生产路径都已改为按项目读取（[`board_payload_for`]）。留作
+/// 两参数形式的便利入口，让既有用例不必逐个补 `None`。
+#[cfg(test)]
 pub(crate) fn board_payload(workdir: &Path, timeout: std::time::Duration) -> Value {
-    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir);
+    board_payload_for(workdir, None, timeout)
+}
+
+/// 读一个项目的看板；`project` 为 `None` 时沿用 `workdir`。
+///
+/// # 为什么必须能指定项目
+///
+/// `workdir` 是**宿主进程自己的**目录（桌面 sidecar 的用户主目录）。看板却是
+/// **项目级**的：清单、状态目录、socket 全在 `<项目>/.yi-agent/` 下。只按宿主
+/// 目录找，永远找不到项目里那份清单，于是开关为真、界面却什么也没有。
+///
+/// 传入 `project` 后，清单查找与 socket 路径都按该项目解析。`workdir` 仍作为
+/// 回退保留，使不带参数的既有调用点（会话页面板、测试）行为不变。
+pub(crate) fn board_payload_for(
+    workdir: &Path,
+    project: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Value {
+    let root = project.unwrap_or(workdir);
+    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(root);
     let manifests = yi_agent_supervisors::manifest::load_manifests(&layout.manifests_dir());
     let Some(manifest) = manifests.into_iter().find(|m| m.name == MANIFEST_NAME) else {
         return json!({
@@ -321,6 +344,43 @@ mod tests {
         assert!(
             text.contains("/new/bin"),
             "manifest still points at the old binary: {text}"
+        );
+    }
+
+    /// 指定项目时读的是**那个项目**的清单，而不是宿主进程自己的目录。
+    ///
+    /// 这是「开关为真却看不到板」的根因：桌面 sidecar 的 workdir 是用户主目录，
+    /// 而清单由 supervisor 放在项目里。不带 `project` 时读的是宿主目录，于是
+    /// 永远 unavailable。
+    #[test]
+    fn a_project_argument_reads_that_projects_manifest() {
+        let host = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let project_dir = project.path().canonicalize().unwrap();
+        let manifests =
+            yi_agent_supervisors::supervisor::Layout::for_workdir(&project_dir).manifests_dir();
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("superpowers-kanban.json"),
+            r#"{"name":"superpowers-kanban","command":"/bin/true","args":[],
+                "switch_key":"superpowers_kanban","query_socket":"b.sock"}"#,
+        )
+        .unwrap();
+
+        let payload = board_payload_for(
+            host.path(),
+            Some(&project_dir),
+            std::time::Duration::from_millis(50),
+        );
+
+        let detail = payload["detail"].as_str().unwrap_or_default();
+        assert!(
+            !detail.contains("no `superpowers-kanban` manifest"),
+            "the project manifest exists, so it must not be reported missing: {detail}"
+        );
+        assert!(
+            detail.contains("b.sock"),
+            "the project's socket must be the one attempted, got: {detail}"
         );
     }
 }

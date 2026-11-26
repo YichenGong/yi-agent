@@ -23,10 +23,19 @@ export function useKanbanBoard({
   enabled,
   call,
   intervalMs = DEFAULT_INTERVAL_MS,
+  project,
 }: {
   enabled: boolean;
   call: RpcCall;
   intervalMs?: number;
+  /**
+   * 读哪个项目的看板。
+   *
+   * 看板是**项目级**的：卡片、supervisor 清单、查询 socket 全部在
+   * `<项目>/.yi-agent/` 下。不传就等于「宿主自己的目录」——桌面 sidecar 跑在
+   * 用户主目录，那里没有清单，于是永远 unavailable。项目级视图必须传。
+   */
+  project?: string | null;
 }) {
   const [payload, setPayload] = useState<KanbanBoardPayload | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -43,7 +52,10 @@ export function useKanbanBoard({
     let disposed = false;
     const read = async () => {
       try {
-        const next = (await callRef.current("kanban/board", {})) as KanbanBoardPayload;
+        const next = (await callRef.current(
+          "kanban/board",
+          project ? { project } : {},
+        )) as KanbanBoardPayload;
         if (!disposed) setPayload(next);
       } catch {
         // 传输层错误也按「不可用」处理：对用户而言与看板没起来是一回事。
@@ -54,18 +66,18 @@ export function useKanbanBoard({
     return () => {
       disposed = true;
     };
-  }, [enabled]);
+  }, [enabled, project]);
 
   useEffect(() => {
     if (!enabled || !expanded) return;
     const timer = setInterval(() => {
-      void callRef.current("kanban/board", {}).then(
+      void callRef.current("kanban/board", project ? { project } : {}).then(
         (next) => setPayload(next as KanbanBoardPayload),
         () => setPayload({ state: "unavailable", detail: "rpc failed" }),
       );
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [enabled, expanded, intervalMs]);
+  }, [enabled, expanded, intervalMs, project]);
 
   const toggle = useCallback(() => setExpanded((value) => !value), []);
 

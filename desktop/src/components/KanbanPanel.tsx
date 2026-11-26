@@ -47,6 +47,12 @@ export function KanbanPanel({
         type="button"
         onClick={toggle}
         aria-expanded={expanded}
+        /*
+          显式无障碍名：侧栏项目下也有一个「看板」入口（打开该项目的整页看板），
+          两处都只叫「看板」时读屏与测试都分不清目标是哪一个。这里点明是会话页
+          里那块面板，并带上卡片数（原本只写在可见文本里）。
+        */
+        aria-label={`会话页看板面板${cards.length > 0 ? `，${cards.length} 张卡` : ""}`}
         className="flex w-full items-center justify-between px-4 py-1.5 text-xs text-fg-muted hover:bg-raised"
       >
         <span>看板{cards.length > 0 ? ` · ${cards.length} 张卡` : ""}</span>

@@ -168,6 +168,8 @@ export function ThreadSidebar({
   onNew,
   onRemoveWorkspace,
   onBrowse,
+  onOpenKanban,
+  activeKanbanProject = null,
   onOpenSettings,
   onLinkFolder,
   onUnlinkFolder,
@@ -217,6 +219,21 @@ export function ThreadSidebar({
   onRemoveWorkspace: (cwd: string) => void;
   /** Open the native folder picker (App adds the dir + creates a thread). */
   onBrowse: () => void;
+  /**
+   * 打开某个项目的看板。
+   *
+   * 只在**主根**节点的菜单里出现：看板是项目级特性，附属根是「挂在某个主根
+   * 下的一组会话」，没有自己的看板。缺省不传即整项不渲染——这让既有的侧栏
+   * 用例与不带看板的宿主行为完全不变。
+   */
+  onOpenKanban?: (cwd: string) => void;
+  /**
+   * 当前正打开着哪个项目的看板（绝对路径）。
+   *
+   * 只用于把对应那一行标成选中态。侧栏里「我点的到底是哪个项目的板」必须
+   * 一眼可辨：主区域整页换成看板之后，侧栏是唯一的定位参照。
+   */
+  activeKanbanProject?: string | null;
   onOpenSettings: () => void;
   /** 把某个主根与用户选中的目录关联（由 App 弹原生目录选择器）。 */
   onLinkFolder: (primary: string) => void;
@@ -1569,6 +1586,19 @@ export function ThreadSidebar({
                 New thread here
               </button>
             )}
+            {!isChild && onOpenKanban && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeMenus();
+                  onOpenKanban(g.workspace);
+                }}
+                className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+              >
+                打开看板
+              </button>
+            )}
             {isChild ? (
               <button
                 type="button"
@@ -1609,6 +1639,37 @@ export function ThreadSidebar({
             )}
           </div>
         </Popover>
+        {/*
+          项目目录下方的常驻看板入口。
+
+          与右键菜单是同一动作的两条路：右键是「我知道这里有」，这一行是
+          「直接看得见」。看板属于项目，所以挂在组头之下、会话之上——它描述的是
+          这个目录，而不是某个会话。只在主根渲染（附属根没有自己的板），且开关
+          关闭时整行不存在（`onOpenKanban` 缺省）。
+        */}
+        {!isChild && onOpenKanban && !isCollapsed && (
+          <button
+            type="button"
+            data-kanban-row={g.workspace}
+            /*
+              无障碍名要与会话页折叠条（文本「看板」）区分开：两处都叫「看板」
+              时，读屏与测试都选不准目标。这里点明它打开的是什么。
+            */
+            aria-label={`打开 ${basename(g.workspace)} 的看板`}
+            aria-current={activeKanbanProject === g.workspace ? "page" : undefined}
+            onClick={() => onOpenKanban(g.workspace)}
+            className={`flex w-full items-center gap-1 py-1 pl-7 pr-2 text-left text-xs hover:bg-raised/50 focus:bg-raised/50 focus:outline-none ${
+              activeKanbanProject === g.workspace
+                ? "bg-raised/40 text-fg"
+                : "text-fg-subtle"
+            }`}
+          >
+            <span className="shrink-0 px-0.5" aria-hidden="true">
+              ▦
+            </span>
+            <span className="min-w-0 flex-1 truncate">看板</span>
+          </button>
+        )}
         {!isCollapsed && renderDriverThreads(g)}
         {!isCollapsed &&
           layoutWorkspace(g)

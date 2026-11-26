@@ -91,6 +91,14 @@ fn error_frame(message: &str) -> Vec<u8> {
 /// 就没有可防的对象。真正的判断依据是下面的 `read`：它会干净地返回 `Ok(0)`。
 /// 因此这里只忽略**这一类**失败，其余 I/O 错误照旧上报。
 fn serve_connection<D: Dispatch>(dispatch: &D, stream: UnixStream) -> std::io::Result<()> {
+    // 监听 socket 是非阻塞的（循环要能被 `keep_going` 打断），而 **accept 出来的
+    // 连接会继承这个标志**（macOS 实测：`O_NONBLOCK` 真被复制过去）。不显式改回
+    // 阻塞，下面 `read_until` 在请求还没到达时就返回 `EAGAIN`，于是每个查询都
+    // 报 "Resource temporarily unavailable"，看板永远查不出结果——这正是「开关
+    // 打开了、界面却什么都没有」的直接原因之一。
+    //
+    // 宿主侧 `guardian::prepare_control_stream` 早就这么做，此处此前漏了。
+    stream.set_nonblocking(false)?;
     if let Err(error) = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT)) {
         // EINVAL：对端已关闭（见上）。除了这一种，别的错误仍要冒泡。
         if error.raw_os_error() != Some(libc::EINVAL) {
@@ -422,6 +430,74 @@ mod tests {
             outcome.is_ok(),
             "a peer that left before sending anything is normal, got {outcome:?}"
         );
+    }
+
+    /// 每个被接受的连接都必须先改回**阻塞**，否则读请求会立即 EAGAIN。
+    ///
+    /// 这条回归针对 macOS 的具体行为：监听 socket 是 `set_nonblocking(true)`
+    /// 的（循环要能被 `keep_going` 打断），而 `accept` 出来的连接会**继承**
+    /// `O_NONBLOCK`。此时 `read_until` 在请求尚未到达时立刻返回
+    /// `Resource temporarily unavailable`，看板对每次查询都答不上来——实测表现
+    /// 就是「开关打开了、界面永远没有板」。Linux 不复制 `O_NONBLOCK`，所以这条
+    /// 缺陷在 Linux CI 上不会暴露，只能靠断言标志位守住。
+    #[test]
+    fn an_accepted_connection_is_made_blocking_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = socket_path(dir.path()).expect("temp dir fits");
+        let listener = UnixListener::bind(&socket).unwrap();
+        // 模拟 serve_with 的做法：先设为非阻塞再 accept。
+        listener.set_nonblocking(true).unwrap();
+
+        let client = {
+            let path = socket.clone();
+            std::thread::spawn(move || {
+                // 故意晚一点连、更晚一点写：非阻塞的读会在数据到达前就返回。
+                std::thread::sleep(Duration::from_millis(50));
+                let mut stream = UnixStream::connect(&path).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                stream
+                    .write_all(br#"{"type":"plugin.query","method":"list","params":{}}"#)
+                    .unwrap();
+                stream.write_all(b"\n").unwrap();
+                stream.flush().unwrap();
+                // 必须把应答读走再退出：否则服务端回写时会撞上已关闭的
+                // 对端（EPIPE），测试失败的原因就跑到别处去了。
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                assert!(!line.is_empty(), "the server must answer the late request");
+            })
+        };
+
+        // 等连接就绪再 accept。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (stream, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no connection arrived"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+
+        // 关键断言：继承来的 `O_NONBLOCK` 必须被清掉。
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0, "F_GETFL failed");
+        if cfg!(target_os = "macos") {
+            assert!(
+                flags & libc::O_NONBLOCK != 0,
+                "this test only proves something if the accepted socket really inherits O_NONBLOCK"
+            );
+        }
+
+        // 走一遍真正的服务路径：它必须把连接改成阻塞，然后读到那条晚到的请求。
+        let dispatch = fake();
+        serve_connection(dispatch.as_ref(), stream).unwrap();
+        client.join().unwrap();
     }
 
     /// 回归：accept 不再盲睡 200ms。三个**连续**查询的总耗时必须远小于
