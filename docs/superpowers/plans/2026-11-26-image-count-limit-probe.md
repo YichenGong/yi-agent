@@ -873,6 +873,31 @@ pub struct ProbeOutcome {
 
 > 注意：`probe_image_limit` 用的是 `PROBE_REQUEST_TIMEOUT`（单请求 10s），整轮最坏 6~10 次请求。现有 `spawn_probe` 的注释说「一轮最长 30s」需要同步改为「effort 与图片计数各自记账」。在 `probe_entry` 内对图片计数部分加一个总预算检查：累计耗时超过 `PROBE_TOTAL_BUDGET` 就提前返回当前 `last_ok`（或 `error: Some("探测预算耗尽")`）。
 
+**必须先处理的交接坑（Task 1 评审发现）**：`model_rpc.rs::upsert` 用整体替换
+（`catalog.models[i] = entry`）写入条目，且对 `reasoning_capabilities` 已有「连接字段
+未变则保留」的规则。`limits` 目前在那里被写死成 `None`——一旦本任务开始持久化探测
+结果，用户每次在设置里「编辑模型」或 `model/importEnv` 都会**静默清掉**已探测的上限。
+
+本任务必须同步给 `upsert` 加上同样的保留规则（与 `reasoning_capabilities` 并列）：
+
+```rust
+        let limits = match existing {
+            Some(i) => {
+                let old = &catalog.models[i];
+                let changed = old.provider != provider
+                    || old.api_url != api_url
+                    || old.model != model
+                    || old.api_style != api_style;
+                if changed { None } else { old.limits.clone() }
+            }
+            None => None,
+        };
+```
+
+并把构造点里的 `limits: None,` 改成 `limits,`。同时检查 `onboarding.rs` 与
+`tui/app.rs` 里同类「整体替换/新建」构造点：新建（原本不存在该条目）用 `None` 是对的，
+**替换已有条目**的必须继承旧值。`import_env` 若也是替换语义，一并处理。
+
 `model_rpc.rs::apply_probe_result`：在同一闭包里写 `limits`：
 
 ```rust
