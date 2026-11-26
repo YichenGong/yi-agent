@@ -164,6 +164,11 @@ pub(crate) async fn run_thread_driver(
     // 内层 select 期间收到的会话命令。此刻 turn 正在跑，不能改 agent，
     // 暂存到这里，等本轮收尾时执行（见 persist_and_finish_turn 之后的处理）。
     let mut pending_session_command: Option<SessionCommand> = None;
+    // 探测到的图片上限也走「本轮收尾后生效」，但**不占用户的槽**：
+    // `pending_session_command` 只有一个位置，探测若挤进去，同一轮里用户点的
+    // 切模型就会被回「另有一个会话命令待执行」——一个后台行为不该有能力拒绝
+    // 用户的显式操作。同一条目重复探测只留最新的一个值。
+    let mut pending_image_limit: Option<u32> = None;
     // Execution completion alone is not evidence that the final snapshot was saved.
     let mut last_persist: Result<(), String> = Ok(());
     let mut pending_persistence = crate::server::turn::persist::PendingPersistence::default();
@@ -1110,9 +1115,11 @@ pub(crate) async fn run_thread_driver(
                     }
                 }
                 Some(command) = session_rx.recv() => {
-                    // 本轮已有一个待执行命令时保留先到的那个,后到的直接拒绝,
-                    // 避免两端各自 await 一个永远不会有回应的 reply。
-                    if pending_session_command.is_some() {
+                    // 探测投递的上限先进自己的槽：它没有回执、也不该和用户的命令
+                    // 争那唯一的暂存位置。后到的覆盖先到的，只保留最新值。
+                    if let SessionCommand::HotApplyImageLimit { max_images } = command {
+                        pending_image_limit = Some(max_images);
+                    } else if pending_session_command.is_some() {
                         match command {
                             SessionCommand::Clear { reply } => {
                                 let _ = reply.send(Err("另有一个会话命令待执行".into()));
@@ -1137,10 +1144,8 @@ pub(crate) async fn run_thread_driver(
                             SessionCommand::ReloadMcp { reply } => {
                                 let _ = reply.send(Err("另有一个会话命令待执行".into()));
                             }
-                            // 没有回执可送：静默丢弃。探测结果晚到无所谓，下一个
-                            // 轮次边界还会有机会；这里若阻塞反而会拖住 driver。
-                            SessionCommand::HotApplyImageLimit { .. } => {}
-                        }
+                            // 已在上面单独接走，进不到这里；列出来只为 match 完整。
+                            SessionCommand::HotApplyImageLimit { .. } => {}                        }
                     } else {
                         pending_session_command = Some(command);
                     }
@@ -1177,6 +1182,31 @@ pub(crate) async fn run_thread_driver(
         .await;
 
         // 此刻本轮已经保存；暂存命令可以安全地变更上下文。
+        //
+        // 探测的上限先应用：它是纯配置改动、无回执、不影响历史，且必须在本轮
+        // 落盘之后（否则正在跑的这轮会被改写语义）。用户命令若也在排队，随后
+        // 执行并以它为准——用户的选择永远覆盖后台探测值。
+        if let Some(max_images) = pending_image_limit.take() {
+            if last_persist.is_ok() {
+                let (next_agent, applied) = apply_session_command(
+                    agent,
+                    SessionCommand::HotApplyImageLimit { max_images },
+                    &provider,
+                    &config,
+                    &store,
+                    &thread_id,
+                    &hub,
+                    &turn_tx,
+                    &status,
+                    mcp.as_ref(),
+                    &mcp_workdir,
+                    &mut pending_persistence,
+                )
+                .await;
+                agent = next_agent;
+                last_persist = last_persist.and(applied);
+            }
+        }
         if let Some(command) = pending_session_command.take() {
             if let Err(error) = &last_persist {
                 command.refuse(format!("turn could not be saved: {error}"));

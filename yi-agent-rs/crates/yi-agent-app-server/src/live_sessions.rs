@@ -33,11 +33,40 @@ use crate::session::SessionCommand;
 /// entries can point at the same gateway and resolve to the same string, yet
 /// have different limits.
 pub(crate) struct LiveSession {
-    pub(crate) model_ref: Option<String>,
+    /// Mutated in place by [`LiveSessions::set_model_ref`].
+    ///
+    /// In place, *not* by swapping in a new `Arc`: the registration guard holds
+    /// one `Arc` for the session's whole life, and removal is a pointer compare.
+    /// Swapping the map's `Arc` on every model switch would leave the guard
+    /// pointing at an entry that is no longer in the map, so its drop could
+    /// never remove the real one — every switched-then-closed session would
+    /// leak an entry that `snapshot()` keeps reporting.
+    model_ref: Mutex<Option<String>>,
     tx: tokio::sync::mpsc::Sender<SessionCommand>,
 }
 
 impl LiveSession {
+    fn new(model_ref: Option<String>, tx: tokio::sync::mpsc::Sender<SessionCommand>) -> Self {
+        Self {
+            model_ref: Mutex::new(model_ref),
+            tx,
+        }
+    }
+
+    fn model_ref(&self) -> Option<String> {
+        self.model_ref
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_model_ref(&self, model_ref: Option<String>) {
+        *self
+            .model_ref
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = model_ref;
+    }
+
     fn deliver(&self, command: SessionCommand) -> bool {
         // `try_send`, never `send`: a background probe must not stall on a full
         // channel, and a dropped result is harmless — the next probe or the next
@@ -67,22 +96,22 @@ impl LiveSessions {
 
     /// Point `thread` at a different catalogue entry after a model switch.
     ///
+    /// Mutates the existing entry in place, keeping the same `Arc`: the map and
+    /// the registration guard must keep pointing at the *same* allocation, or
+    /// the guard's drop-time pointer compare can never remove it (see
+    /// [`LiveSession::model_ref`]). Readers take the inner lock, so they never
+    /// observe a half-updated entry either.
+    ///
     /// A no-op for a thread that is not registered: cold threads have no live
     /// session to retarget, and their next build reads the new selection from
     /// meta anyway.
     pub(crate) fn set_model_ref(&self, thread: &str, model_ref: Option<String>) {
-        let mut inner = self
+        let inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Replace rather than mutate, so a snapshot taken concurrently cannot see
-        // a half-updated entry.
         if let Some(current) = inner.get(thread) {
-            let next = Arc::new(LiveSession {
-                model_ref,
-                tx: current.tx.clone(),
-            });
-            inner.insert(thread.to_string(), next);
+            current.set_model_ref(model_ref);
         }
     }
 
@@ -121,7 +150,7 @@ impl LiveSessionRegistration {
         tx: tokio::sync::mpsc::Sender<SessionCommand>,
     ) -> Arc<Self> {
         let thread = thread.into();
-        let session = Arc::new(LiveSession { model_ref, tx });
+        let session = Arc::new(LiveSession::new(model_ref, tx));
         sessions.publish(thread.clone(), Arc::clone(&session));
         Arc::new(Self {
             thread,
@@ -141,7 +170,7 @@ impl std::fmt::Debug for LiveSessionRegistration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveSessionRegistration")
             .field("thread", &self.thread)
-            .field("model_ref", &self.session.model_ref)
+            .field("model_ref", &self.session.model_ref())
             .finish()
     }
 }
@@ -166,7 +195,7 @@ impl LiveSessionIndex for LiveSessions {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .map(|(thread, session)| (thread.clone(), session.model_ref.clone()))
+            .map(|(thread, session)| (thread.clone(), session.model_ref()))
             .collect()
     }
 
@@ -235,23 +264,50 @@ mod tests {
         assert!(sessions.snapshot().is_empty());
     }
 
-    /// An exiting session must not take a newer registration for the same thread
-    /// down with it. This is the pointer compare, and it is the whole point of
-    /// owning the registration through a `Drop`.
+    /// A rebuild installs a *new* registration for the same thread; the old
+    /// guard dropping must not take the newer entry down with it. This is the
+    /// pointer compare, and it is the whole point of owning the registration
+    /// through a `Drop`.
     #[test]
     fn an_old_registration_cannot_remove_a_newer_one() {
         let sessions = Arc::new(LiveSessions::new());
         let (old, _old_rx) = registration(&sessions, "t1", Some("Neon"));
 
-        // A rebuild installs a replacement for the same thread…
-        sessions.set_model_ref("t1", Some("Sol".to_string()));
+        // A rebuild publishes a replacement (a second `install`, i.e. a second
+        // guard) for the same thread…
+        let (_new, _new_rx) = registration(&sessions, "t1", Some("Sol"));
 
-        // …and the old handle dropping must leave it alone.
+        // …and the old handle dropping must leave the new entry alone.
         drop(old);
 
         assert_eq!(
             sessions.snapshot(),
             vec![("t1".to_string(), Some("Sol".to_string()))]
+        );
+    }
+
+    /// A model switch must not orphan the entry: the guard still owns the same
+    /// allocation, so its drop has to remove it.
+    ///
+    /// Swapping in a new `Arc` on every switch would break exactly this — the
+    /// guard would point at a stale entry, `Arc::ptr_eq` would fail, and the
+    /// table would keep reporting a session that no longer exists.
+    #[test]
+    fn a_session_that_switched_models_is_still_removed_on_exit() {
+        let sessions = Arc::new(LiveSessions::new());
+        let (guard, _rx) = registration(&sessions, "t1", Some("Neon"));
+
+        sessions.set_model_ref("t1", Some("Sol".to_string()));
+        assert_eq!(
+            sessions.snapshot(),
+            vec![("t1".to_string(), Some("Sol".to_string()))]
+        );
+
+        drop(guard);
+
+        assert!(
+            sessions.snapshot().is_empty(),
+            "a switched-then-closed session must not leak an entry"
         );
     }
 

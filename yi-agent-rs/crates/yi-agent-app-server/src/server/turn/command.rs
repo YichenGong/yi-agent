@@ -221,6 +221,11 @@ pub(crate) async fn apply_session_command(
             // budget/system_prompt 等沿用原 config，避免切模型顺带重置别的设置）。
             let mut next_config = agent.config().clone();
             next_config.model = effective.model.clone();
+            // 图片张数上限是**模型属性**，必须跟着换：不同条目的上限可以不同，
+            // 沿用旧值会让新模型按旧模型的额度裁图（切到更宽松的条目后仍在丢图，
+            // 切到更严的条目则被上游 400 拒）。探测写回的热生效改的也是同一个
+            // 字段，两者必须同源——否则谁后写谁生效，行为取决于时序。
+            next_config.request_max_images = effective.model_max_images.map(|n| n as usize);
             // 三样必须原样保留：session `Arc`（否则委派 caller 读不到本会话）、
             // 工具注册表、审批路径（checker + decision_rx）。与
             // [`rebuild_thread_agent_with_theme`] 的语义一致。

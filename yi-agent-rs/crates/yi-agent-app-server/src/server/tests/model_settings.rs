@@ -218,9 +218,31 @@ async fn set_model_command_rebuilds_with_the_new_model() {
     let caller = yi_agent_subagent::CallerContext::new(original_handle.clone());
     let _keep_decision_tx = decision_tx;
 
-    // 新条目解析出的 cfg:仍是有效的 anthropic 配置,只是 model 换了。
+    // 起点带一个来自**旧条目**的上限：切模型必须重推它，否则新模型会按旧模型
+    // 的额度裁图（切到更宽的条目后仍在丢图）。
+    let config = yi_agent_core::AgentConfig {
+        request_max_images: Some(3),
+        ..config
+    };
+    let mut agent = yi_agent_core::Agent::new(provider.clone(), tools.clone(), config.clone())
+        .with_permission(checker.clone(), rx_arc.clone());
+    agent
+        .session_handle()
+        .lock()
+        .unwrap()
+        .replace_messages(vec![
+            yi_agent_core::Message::user("first"),
+            yi_agent_core::Message::assistant(vec![yi_agent_core::ContentBlock::Text(
+                "reply".into(),
+            )]),
+        ]);
+    let original_handle = agent.session_handle();
+    let caller = yi_agent_subagent::CallerContext::new(original_handle.clone());
+
+    // 新条目解析出的 cfg:仍是有效的 anthropic 配置,只是 model 与上限换了。
     let mut effective = crate::test_support::test_config();
     effective.model = "switched-model".into();
+    effective.model_max_images = Some(10);
 
     let (reply, answer) = oneshot::channel();
     agent = apply_session_command(
@@ -289,6 +311,12 @@ async fn set_model_command_rebuilds_with_the_new_model() {
     assert!(
         Arc::ptr_eq(&kept_rx, &rx_arc),
         "the rebuild must keep the decision channel"
+    );
+
+    assert_eq!(
+        agent.config().request_max_images,
+        Some(10),
+        "the rebuild must re-derive the image cap from the new entry, not keep the old one"
     );
 
     assert!(
@@ -2608,7 +2636,17 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
         })
         .await
         .unwrap();
-    // 给 driver 的内层 select 一个机会把它收下。
+    // 探测占用的是自己的槽，不许挤掉用户的命令：紧接着发的 SetPreserveThinking
+    // 必须拿到成功回执，而不是「另有一个会话命令待执行」。
+    let (preserve_tx, preserve_rx) = tokio::sync::oneshot::channel();
+    session_tx
+        .send(crate::session::SessionCommand::SetPreserveThinking {
+            preserve: true,
+            reply: preserve_tx,
+        })
+        .await
+        .unwrap();
+    // 给 driver 的内层 select 一个机会把两条都收下。
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     provider.release.notify_one();
@@ -2620,6 +2658,17 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
     assert!(
         matches!(event, TurnEvent::Finished { .. }),
         "the in-flight turn must finish normally"
+    );
+
+    // 用户命令必须被**执行**而不是被后台探测顶掉。
+    let preserve = tokio::time::timeout(EVENT_WAIT, preserve_rx)
+        .await
+        .expect("a user command queued behind a probe result must still be answered")
+        .expect("the reply channel must be fulfilled");
+    assert_eq!(
+        preserve,
+        Ok(()),
+        "a background probe must never make a user command fail"
     );
 
     // 第二轮：暂存的命令已在本轮落盘后应用。
