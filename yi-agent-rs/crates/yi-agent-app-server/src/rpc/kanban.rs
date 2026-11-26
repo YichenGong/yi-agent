@@ -250,11 +250,23 @@ fn kanban_switch_on() -> bool {
         .unwrap_or(false)
 }
 
-/// 板面里 `state == "running"` 的卡的展示名：优先 `title`，缺省退回 `id`。
+/// 板面里**真正在跑**的卡的展示名：优先 `title`，缺省退回 `id`。
 ///
 /// 判据刻意只取 `Running`：`Queued` 的卡没占并发槽位，移除后它们随数据留着、
 /// 重新添加时继续排队，不会丢任何工作。只有 `Running` 意味着有会话正在这个项目
 /// 里干活，中断它就是真的打断产出。
+///
+/// # 为什么排除 `stale`
+///
+/// `list` 除了 `state` 还透出 `stale`，语义是「卡写着 running，而当前宿主**明确
+/// 没有**加载它的执行会话」（见 `yi-agent-kanban-runner` 的 `observation::stale`）。
+/// 最典型的来源是宿主重启：卡停在 `running` 而不降级（这是有意行为，有测试钉住），
+/// 但那个会话已经不在本机，没有任何东西在推进它，也没有任何自动回收路径。
+///
+/// 把这种卡算作「在跑」会让移除被**永久**拒绝，而错误信息说「请先让它们结束」——
+/// 用户根本没有办法让它结束。这与用户要的「只拒绝真正在跑的卡」正好相反，所以
+/// 这里必须排除。`stale` 缺失或为 `false`（含 `unknown` 观测）仍按在跑处理：
+/// 宁可多问一句，也不误判「没在跑」而去停一个正在干活的进程。
 pub(crate) fn running_card_titles(board: &serde_json::Value) -> Vec<String> {
     board
         .get("cards")
@@ -263,6 +275,7 @@ pub(crate) fn running_card_titles(board: &serde_json::Value) -> Vec<String> {
             cards
                 .iter()
                 .filter(|card| card.get("state").and_then(|v| v.as_str()) == Some("running"))
+                .filter(|card| !card.get("stale").and_then(|v| v.as_bool()).unwrap_or(false))
                 .map(|card| {
                     card.get("title")
                         .and_then(|v| v.as_str())
@@ -449,6 +462,52 @@ mod tests {
             running_card_titles(&board),
             vec!["写文档".to_string(), "c3".to_string()]
         );
+    }
+
+    /// `stale` 的 running 卡不算在跑：它写着一张 running，但当前宿主明确没有
+    /// 加载它的会话（典型来源是宿主重启后卡不降级）。把它算在跑会让移除被永久
+    /// 拒绝，而用户无法让一张根本没在跑的卡「结束」。
+    #[test]
+    fn stale_running_cards_are_not_counted_as_running() {
+        let board = serde_json::json!({
+            "cards": [
+                { "id": "c1", "title": "宿主重启前的卡", "state": "running", "stale": true },
+                { "id": "c2", "title": "真的在跑", "state": "running", "stale": false },
+                { "id": "c3", "title": "没给 stale", "state": "running" },
+            ]
+        });
+        assert_eq!(
+            running_card_titles(&board),
+            vec!["真的在跑".to_string(), "没给 stale".to_string()],
+        );
+    }
+
+    /// 只剩 stale 的 running 卡时，移除应当**成功**——没有东西在跑，数据也不动。
+    #[test]
+    fn removing_succeeds_when_the_only_running_card_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-kanban");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        crate::rpc::kanban::install_project(dir.path(), &bin).unwrap();
+        let board_path = crate::kanban_install::added_path(dir.path())
+            .parent()
+            .unwrap()
+            .join("board.json");
+        let original = "{\"cards\":[{\"id\":\"c1\",\"state\":\"running\"}]}".as_bytes();
+        std::fs::write(&board_path, original).unwrap();
+        let board = serde_json::json!({
+            "cards": [{
+                "id": "c1",
+                "title": "宿主重启前的卡",
+                "state": "running",
+                "stale": true,
+            }]
+        });
+
+        uninstall_project(dir.path(), Some(&board)).unwrap();
+
+        assert!(!crate::kanban_install::is_added(dir.path()));
+        assert_eq!(std::fs::read(&board_path).unwrap(), original);
     }
 
     /// 有卡在跑 → 拒绝移除，且清单与记录都还在。
