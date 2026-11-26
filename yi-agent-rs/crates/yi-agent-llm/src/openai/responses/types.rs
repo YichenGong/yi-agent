@@ -32,7 +32,18 @@ pub struct Reasoning {
 
 pub fn responses_request_from(req: ProviderRequest) -> ResponsesRequest {
     let mut input: Vec<Value> = Vec::new();
+    // 本轮工具结果里的图片先攒着，等整轮 `function_call_output` 写完再发一条
+    // user item。上游要求同一轮的输出项连续：图片夹在中间会被网关按
+    // `invalid_request_body` 拒掉（一次并行看多张截图即触发，实测稳定 400）。
+    let mut pending_images: Vec<Value> = Vec::new();
     for m in &req.messages {
+        // 进入非 Tool 消息（或会话结束）就把上一轮攒的图片一次性补发。
+        if m.role != Role::Tool && !pending_images.is_empty() {
+            input.push(serde_json::json!({
+                "role": "user",
+                "content": std::mem::take(&mut pending_images)
+            }));
+        }
         match m.role {
             Role::User => input.push(user_item(&m.content)),
             Role::Assistant => {
@@ -107,8 +118,10 @@ pub fn responses_request_from(req: ProviderRequest) -> ResponsesRequest {
                         let is_error = *is_error;
 
                         // The responses `function_call_output` item carries text
-                        // only, so images travel in a following user item — the
-                        // same shape the chat channel uses (marker + user turn).
+                        // only, so images travel in a user item emitted *after*
+                        // the whole round (see `pending_images`). Emitting one
+                        // per result splits the contiguous output block, which
+                        // the gateway rejects as `invalid_request_body`.
                         let mut out = if is_error {
                             format!("error: {text}")
                         } else {
@@ -123,16 +136,19 @@ pub fn responses_request_from(req: ProviderRequest) -> ResponsesRequest {
                             "output": out
                         }));
                         if has_image {
-                            input.push(serde_json::json!({
-                                "role": "user",
-                                "content": image_parts(content)
-                            }));
+                            pending_images.extend(image_parts(content));
                         }
                     }
                 }
             }
             Role::System => { /* system 走 instructions */ }
         }
+    }
+    if !pending_images.is_empty() {
+        input.push(serde_json::json!({
+            "role": "user",
+            "content": pending_images
+        }));
     }
     let tools = req
         .tools
@@ -347,6 +363,124 @@ mod tests {
         assert_eq!(input[0]["output"], format!("error: boom{MARKER}"));
         assert_eq!(input[1]["role"], "user");
         assert_eq!(input[1]["content"][0]["type"], "input_image");
+    }
+
+    /// 一轮里并行多个带图工具（如一次看 6 张截图）时，上游要求该轮全部
+    /// `function_call_output` 连续；图片插在中间会被网关按
+    /// `invalid_request_body` 拒掉（实测 400，稳定复现）。
+    #[test]
+    fn parallel_image_tool_results_keep_outputs_contiguous() {
+        let req = base_request(vec![
+            Message::user("go"),
+            Message::assistant(vec![
+                ContentBlock::ToolUse {
+                    id: "call_1".into(),
+                    name: "view_image".into(),
+                    input: serde_json::json!({}),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_2".into(),
+                    name: "view_image".into(),
+                    input: serde_json::json!({}),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_3".into(),
+                    name: "view_image".into(),
+                    input: serde_json::json!({}),
+                },
+            ]),
+            Message::tool_results(vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    content: vec![ContentBlock::Text("a".into()), base64_image()],
+                    is_error: false,
+                },
+                ContentBlock::ToolResult {
+                    tool_use_id: "call_2".into(),
+                    content: vec![ContentBlock::Text("b".into()), base64_image()],
+                    is_error: false,
+                },
+                ContentBlock::ToolResult {
+                    tool_use_id: "call_3".into(),
+                    content: vec![ContentBlock::Text("c".into()), base64_image()],
+                    is_error: false,
+                },
+            ]),
+        ]);
+        let body = serde_json::to_value(responses_request_from(req)).unwrap();
+        let input = body["input"].as_array().unwrap();
+
+        let kinds: Vec<&str> = input
+            .iter()
+            .map(|item| {
+                if let Some(t) = item["type"].as_str() {
+                    t
+                } else {
+                    item["role"].as_str().unwrap_or("?")
+                }
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "user",
+                "function_call",
+                "function_call",
+                "function_call",
+                "function_call_output",
+                "function_call_output",
+                "function_call_output",
+                "user"
+            ],
+            "all outputs must be contiguous; images travel in one trailing user item"
+        );
+
+        // 三张图合并成一条 user item，顺序与调用顺序一致。
+        let images = input[7]["content"].as_array().unwrap();
+        assert_eq!(images.len(), 3);
+        assert!(images.iter().all(|p| p["type"] == "input_image"));
+    }
+
+    /// 连续两条 `Tool` 消息（压缩/续跑后常见）同属一轮：图片要一直汇总到最后，
+    /// 不能每条消息各发一个 user item，否则输出又被图片切开。
+    #[test]
+    fn consecutive_tool_messages_share_one_trailing_image_item() {
+        let req = base_request(vec![
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: vec![ContentBlock::Text("a".into()), base64_image()],
+                is_error: false,
+            }]),
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: "call_2".into(),
+                content: vec![ContentBlock::Text("b".into()), base64_image()],
+                is_error: false,
+            }]),
+            Message::user("next question"),
+        ]);
+        let body = serde_json::to_value(responses_request_from(req)).unwrap();
+        let input = body["input"].as_array().unwrap();
+
+        let kinds: Vec<&str> = input
+            .iter()
+            .map(|item| {
+                item["type"]
+                    .as_str()
+                    .unwrap_or(item["role"].as_str().unwrap_or("?"))
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "function_call_output",
+                "function_call_output",
+                "user",
+                "user"
+            ],
+            "images belong to one user item placed after the round, before the next message"
+        );
+        assert_eq!(input[2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(input[3]["content"][0]["text"], "next question");
     }
 
     #[test]
