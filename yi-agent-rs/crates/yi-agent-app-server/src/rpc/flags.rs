@@ -69,7 +69,21 @@ pub(crate) async fn handle(
                         .unwrap_or(false);
                     let workdir = state.theme_handle.workdir().to_path_buf();
                     let bin = crate::kanban_rpc::resolve_kanban_binary();
-                    deploy_for_switch(&workdir, &name, enabled, bin.as_deref());
+                    // 已登记项目：清单必须落到**每个**项目里，宿主目录只是其中一个
+                    // 候选（桌面 sidecar 的 workdir 是用户主目录，不是项目）。
+                    let projects: Vec<std::path::PathBuf> = state
+                        .workspaces
+                        .list()
+                        .into_iter()
+                        .map(std::path::PathBuf::from)
+                        .collect();
+                    deploy_for_switch_in_projects(
+                        &workdir,
+                        projects.iter().map(|p| p.as_path()),
+                        &name,
+                        enabled,
+                        bin.as_deref(),
+                    );
                     write_response(state.hub, state.client, ok_response(id, value)).await?
                 }
                 Err(error) => {
@@ -89,8 +103,38 @@ pub(crate) async fn handle(
 ///
 /// 找不到二进制时**静默跳过**，不把失败回给 `flags/set`：用户点一个开关不该
 /// 收到「你的构建缺个文件」。清单缺席会在 `kanban/board` 里如实报 unavailable。
+///
+/// 只在测试里用：生产路径改为按「宿主目录 + 全部已登记项目」部署
+/// （[`deploy_for_switch_in_projects`]）。
+#[cfg(test)]
 pub(crate) fn deploy_for_switch(
     workdir: &Path,
+    name: &str,
+    enabled: bool,
+    kanban_bin: Option<&Path>,
+) {
+    deploy_for_switch_in_projects(workdir, std::iter::empty(), name, enabled, kanban_bin);
+}
+
+/// [`deploy_for_switch`]，外加**已登记项目**的清单部署。
+///
+/// # 为什么宿主目录不够
+///
+/// 清单只对「清单所在的那个项目」有效：supervisor 按项目扫
+/// `<项目>/.yi-agent/supervisors/`，看板进程也按项目解析 state_dir。宿主进程
+/// 自己的 workdir 是用户主目录（桌面 sidecar 就跑在那里），在它下面部署
+/// 只是把清单写进了一个没人当项目看的地方——开关为真，项目里却什么都没有，
+/// 界面于是永远 unavailable。
+///
+/// 所以打开开关时，除了宿主目录（保留给「宿主就是一个项目」的 CLI 用法），
+/// 还要把清单落到每个已登记项目。项目列表由调用方注入：这一层不认识
+/// workspace 索引，测试也不必伪造整张表。
+///
+/// 单个项目失败只记日志、继续下一个：一个目录不可写不该让其余项目的看板
+/// 一起起不来，更不该把 `flags/set` 报成失败（开关本身已经写盘生效）。
+pub(crate) fn deploy_for_switch_in_projects<'a>(
+    workdir: &'a Path,
+    projects: impl IntoIterator<Item = &'a Path>,
     name: &str,
     enabled: bool,
     kanban_bin: Option<&Path>,
@@ -101,8 +145,10 @@ pub(crate) fn deploy_for_switch(
     let Some(bin) = kanban_bin else {
         return;
     };
-    if let Err(error) = crate::kanban_rpc::ensure_supervisor_manifest(workdir, bin) {
-        tracing::warn!(%error, "cannot deploy the kanban supervisor manifest");
+    for root in std::iter::once(workdir).chain(projects) {
+        if let Err(error) = crate::kanban_rpc::ensure_supervisor_manifest(root, bin) {
+            tracing::warn!(%error, project = %root.display(), "cannot deploy the kanban supervisor manifest");
+        }
     }
 }
 
@@ -164,6 +210,64 @@ mod tests {
         );
 
         assert!(path.is_file(), "disabling must not delete the manifest");
+    }
+
+    /// 已登记项目各自的清单都要部署。
+    ///
+    /// 这是「开关为真、项目里却什么都没有」的第二半根因：桌面 sidecar 的
+    /// workdir 是用户主目录，只在它下面部署对项目毫无用处。supervisor 按
+    /// **项目**扫 `<项目>/.yi-agent/supervisors/`，清单必须在项目里。
+    #[test]
+    fn enabling_the_kanban_switch_deploys_to_every_registered_project() {
+        let workdir = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+
+        deploy_for_switch_in_projects(
+            workdir.path(),
+            [a.path(), b.path()],
+            "superpowers_kanban",
+            true,
+            Some(Path::new("/opt/kanban/superpowers-kanban")),
+        );
+
+        for project in [a.path(), b.path()] {
+            let path = yi_agent_supervisors::supervisor::Layout::for_workdir(project)
+                .manifests_dir()
+                .join("superpowers-kanban.json");
+            assert!(
+                path.is_file(),
+                "every registered project needs its own manifest: {}",
+                path.display()
+            );
+        }
+    }
+
+    /// 一个项目写不进去，不连坐其余项目，也不把开关报成失败。
+    #[test]
+    fn one_unwritable_project_does_not_stop_the_others() {
+        let workdir = tempfile::tempdir().unwrap();
+        let ok = tempfile::tempdir().unwrap();
+        // 用一个「父级是普通文件」的假项目：创建子目录必然失败。
+        let blocked = tempfile::NamedTempFile::new().unwrap();
+        let blocked_project = blocked.path().join("proj");
+
+        deploy_for_switch_in_projects(
+            workdir.path(),
+            [blocked_project.as_path(), ok.path()],
+            "superpowers_kanban",
+            true,
+            Some(Path::new("/opt/kanban/superpowers-kanban")),
+        );
+
+        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(ok.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(
+            path.is_file(),
+            "a broken project must not stop the healthy one: {}",
+            path.display()
+        );
     }
 
     /// 别的开关不触发部署。

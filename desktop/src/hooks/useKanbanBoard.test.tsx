@@ -44,4 +44,28 @@ describe("useKanbanBoard", () => {
     await new Promise((r) => setTimeout(r, 60));
     expect(call.mock.calls.length).toBe(count);
   });
+
+  it("指定项目时把项目带给宿主", async () => {
+    const call = vi.fn().mockResolvedValue({ state: "ok", board: { cards: [] } });
+    renderHook(() =>
+      useKanbanBoard({ enabled: true, call, project: "/proj/a" }),
+    );
+    await waitFor(() => expect(call).toHaveBeenCalled());
+    expect(call).toHaveBeenCalledWith("kanban/board", { project: "/proj/a" });
+  });
+
+  it("换项目会重读，不沿用上一个项目的板", async () => {
+    const call = vi.fn().mockResolvedValue({ state: "ok", board: { cards: [] } });
+    const { rerender } = renderHook(
+      ({ project }) => useKanbanBoard({ enabled: true, call, project }),
+      { initialProps: { project: "/proj/a" } },
+    );
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/board", { project: "/proj/a" }),
+    );
+    rerender({ project: "/proj/b" });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/board", { project: "/proj/b" }),
+    );
+  });
 });

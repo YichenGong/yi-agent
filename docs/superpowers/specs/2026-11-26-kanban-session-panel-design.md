@@ -39,6 +39,28 @@
 - 不把看板 UI 资产（`kanban/ui/`）嵌进桌面构建。桌面只通过宿主取数据自理渲染。
 - 不做侧栏入口、独立主区域页面（用户明确选折叠面板）。
 
+> **2026-11-26 追加（推翻上面这条）**：初版只做会话页折叠面板，但用户实际打开
+> 开关后**什么也看不到**。实测追出三个真正的断层，并补上了用户点名的两个入口
+> （右键项目「打开看板」、项目目录下方常驻「看板」行）：
+>
+> 1. **`kanban/board` 读错了目录**。它按宿主进程自己的 `workdir` 找清单，而桌面
+>    sidecar 的 workdir 是用户主目录，项目清单却在 `<项目>/.yi-agent/supervisors/`。
+>    修法：`kanban/board` 接受 `project` 参数（`rpc/kanban.rs` 的
+>    `requested_project`），`board_payload_for` 按该项目解析清单与 socket。
+> 2. **清单只部署到宿主目录**。打开开关时 `flags/set` 只在 `workdir` 下写清单，
+>    所有已登记项目仍为空。修法：`deploy_for_switch_in_projects` 逐个项目部署，
+>    单个项目失败只记日志。
+> 3. **看板查询 IPC 在 macOS 上每次都失败**（最直接的一条）。监听 socket 是
+>    非阻塞的，而 `accept` 出来的连接会**继承 `O_NONBLOCK`**，`read_until` 在请求
+>    到达前就返回 `EAGAIN`，看板对每次查询都答不上来。修法：
+>    `kanban-ipc::server::serve_connection` 先 `set_nonblocking(false)`
+>    （宿主侧 `guardian::prepare_control_stream` 早已如此，此处漏了）。
+>
+> 实测证据：修复前连发两次查询，第二次 `Broken pipe`、看板日志刷
+> `query connection failed: Resource temporarily unavailable (os error 35)`；
+> 修复后连发五次全部 `plugin.result`，`board_payload_for(project)` 返回
+> `state: "ok"`。
+
 ## 3. 三个环节
 
 ### 3.1 进程托管：清单已存在，缺的是「部署它」
