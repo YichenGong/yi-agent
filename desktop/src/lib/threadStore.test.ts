@@ -437,3 +437,31 @@ describe("threadStore reasoning effort", () => {
     expect(s.view("t2").delegationWarning).toBeNull();
   });
 });
+
+describe("awaitingSince", () => {
+  it("records when an approval request arrives", () => {
+    const s = new ThreadStore();
+    const before = Date.now();
+    s.setApproval(approval("perm-1", "a"));
+    const since = s.peek("a")?.awaitingSince;
+    expect(since).not.toBeNull();
+    expect(since as number).toBeGreaterThanOrEqual(before);
+  });
+
+  it("clears awaitingSince when the status frame leaves awaiting_approval", () => {
+    const s = new ThreadStore();
+    s.setApproval(approval("perm-1", "a"));
+    s.applyNotification({
+      method: "thread/status/updated",
+      params: { thread_id: "a", status: "idle" },
+    });
+    expect(s.peek("a")?.awaitingSince).toBeNull();
+  });
+
+  it("clears awaitingSince when the approval is explicitly cleared", () => {
+    const s = new ThreadStore();
+    s.setApproval(approval("perm-1", "a"));
+    s.clearApproval("a");
+    expect(s.peek("a")?.awaitingSince).toBeNull();
+  });
+});

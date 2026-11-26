@@ -22,6 +22,17 @@ export interface ThreadView {
   /** 服务端权威的完成水位（epoch 毫秒）；0 = 从未完成过回合。 */
   lastCompletedAt: number;
   approval: ApprovalRequest | null;
+  /**
+   * 审批请求到达的本地时刻；`null` = 没有审批在等。
+   *
+   * 为什么记本地时间：协议里的审批请求不带创建时刻，而排序需要「卡了多久」。
+   * 后果是重启后计时归零、排序可能重排一次——不影响显示与否（spec §4.4）。
+   *
+   * 必须与 `approval` 同生共死：只在 `clearApproval` 里清会漏掉「状态帧离开
+   * awaiting_approval」（审批超时、用户决定、本轮中断都走那条），于是岛会留下
+   * 一条点进去什么都没有的「待审批」。
+   */
+  awaitingSince: number | null;
   /** 会话身份信息；`model_ref` 为会话的模型引用（null = 跟随全局默认）。 */
   info: { cwd: string; model: string; model_ref: string | null } | null;
   /** 服务端权威权限模式；null = 未知,勿当作 normal。 */
@@ -104,6 +115,7 @@ export class ThreadStore {
       lastReadAt: 0,
       lastCompletedAt: 0,
       approval: null,
+      awaitingSince: null,
       info: null,
       mode: null,
       reasoningEffort: null,
@@ -248,7 +260,10 @@ export class ThreadStore {
       if (n.params.status === "idle") v.session.clearTurn();
       // 离开 awaiting_approval（决定 / 超时 / 中断）即清掉可能残留的审批框，
       // 否则超时后前端会留下一个点不掉的模态。
-      if (n.params.status !== "awaiting_approval") v.approval = null;
+      if (n.params.status !== "awaiting_approval") {
+        v.approval = null;
+        v.awaitingSince = null;
+      }
       return true;
     }
     if (n.method === "thread/delegationStatus/updated") {
@@ -346,7 +361,10 @@ export class ThreadStore {
   }
 
   setApproval(r: ApprovalRequest): void {
-    this.view(r.params.thread_id).approval = r;
+    const v = this.view(r.params.thread_id);
+    v.approval = r;
+    // 同一请求重复推送不重置计时：否则岛上的排序会在每次重推时跳动。
+    if (v.awaitingSince === null) v.awaitingSince = Date.now();
   }
 
   /**
@@ -363,7 +381,10 @@ export class ThreadStore {
 
   clearApproval(threadId: string): void {
     const v = this.views.get(threadId);
-    if (v) v.approval = null;
+    if (v) {
+      v.approval = null;
+      v.awaitingSince = null;
+    }
   }
 
   /** 待确认、且不是当前查看的 thread（供全局横幅）。 */
