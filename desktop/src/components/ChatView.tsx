@@ -1098,13 +1098,16 @@ export function ChatView({
         style={{ height: spacerBottom }}
       />
       {retrying && (
-        <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
+        <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-[var(--trace-warning)]">
           {RETRY_CAUSE_LABELS[retrying.cause]} — retrying {retrying.attempt}/
           {retrying.max}…
         </div>
       )}
       {error && (
-        <div className="my-2 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300">
+        <div
+          role="alert"
+          className="my-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs leading-relaxed text-[var(--trace-danger)] whitespace-pre-wrap break-words"
+        >
           {error}
         </div>
       )}

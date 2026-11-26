@@ -4,6 +4,7 @@ import { isIos, isRemoteClient } from "./lib/platform";
 import { type StorageLike, storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
 import { SearchBar } from "./components/SearchBar";
+import { SessionErrorBanner } from "./components/SessionErrorBanner";
 import {
   useTranscriptSearch,
   SEARCH_DEBOUNCE_MS,
@@ -3961,16 +3962,9 @@ export default function App() {
                         // 旁支的正文是服务端的只读快照，**剥掉**图片与附件：
                         // 旁支不能调 `image/read`，也不该把父的字节流进来。
                         items={sideItemsForChat(conversation.view.items)}
-                        // 只放**这一轮**的失败（服务端在帧里给的）。操作失败
-                        // （关不掉、Stop 没发出去）属于「我刚才那一下」的反馈，
-                        // 统一走输入框上方那一条；两处都写会把同一句话说两遍。
-                        error={
-                          conversation.view.error !== null
-                            ? conversation.view.error.message ||
-                              conversation.view.error.reason ||
-                              "旁问这一轮失败了"
-                            : null
-                        }
+                        // 只放**这一轮**的失败（服务端在帧里给的）；UI 展示已统一
+                        // 停靠在输入框上方（SessionErrorBanner），此处不再在转录流末尾重复渲染。
+                        error={null}
                         // 旁支没有「重试」语义：它的正文来自快照，失败只说明
                         // 这一轮没答完，没有可以重放的请求。
                         retrying={null}
@@ -4007,7 +4001,7 @@ export default function App() {
                     ) : (
                       <ChatView
                         items={current?.session.items ?? []}
-                        error={current?.session.lastError ?? null}
+                        error={null}
                         retrying={current?.session.retrying ?? null}
                         threadId={sess.currentId}
                         // 稳定的 `imageCall`（见上），别在这里内联箭头：它会进
@@ -4148,6 +4142,33 @@ export default function App() {
                     )}
                   </p>
                 )}
+                {/*
+                 会话错误提示条：固定停靠在输入卡片正上方，而不是混在聊天记录最底端。
+                 无论当前处于顶部还是正在翻阅历史，错误都立刻可见，且支持复制与手动关闭。
+                */}
+                <SessionErrorBanner
+                  message={
+                    conversation.kind === "side"
+                      ? conversation.view.error !== null
+                        ? conversation.view.error.message ||
+                          conversation.view.error.reason ||
+                          "旁问这一轮失败了"
+                        : null
+                      : conversation.kind === "main"
+                        ? (current?.session.lastError ?? null)
+                        : null
+                  }
+                  onDismiss={
+                    conversation.kind === "main" && current?.session.lastError
+                      ? () => {
+                          if (current) {
+                            current.session.lastError = null;
+                            force((v) => v + 1);
+                          }
+                        }
+                      : undefined
+                  }
+                />
                 <MessageInput
                   // 侧栏里「这一轮在跑」指**当前显示的那条**会话在跑。
                   turnActive={
