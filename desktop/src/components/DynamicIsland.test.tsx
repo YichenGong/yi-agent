@@ -147,6 +147,25 @@ describe("DynamicIsland", () => {
     expect(screen.getByText("⏸")).toBeTruthy();
   });
 
+  // spec §6.3：「待审批」是可见文本，读屏要能读到。这条必须按**可访问名**断言：
+  // `getByText` 默认不排除 `aria-hidden` 子树，用它测会在文本被隐藏时照样变绿，
+  // 于是读屏用户听到的只有标题，分不出「卡在等审批」还是「已完成」。
+  it("exposes the awaiting label to assistive tech", () => {
+    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />);
+    expect(screen.getByRole("button", { name: /待审批/ })).toBeTruthy();
+  });
+
+  // 与上一条互为对照：已完成的相对时间每分钟变一次，放进可访问名会让读屏
+  // 反复重播整表，所以必须继续对辅助技术隐藏。改 `IslandRow` 时容易把两者
+  // 一起放开，这条钉住「只放开固定标签」。
+  it("keeps the finished relative time hidden from assistive tech", () => {
+    render(<DynamicIsland model={finishedOnly} now={NOW} onOpen={() => {}} />);
+    // 视觉上仍在（1 分钟前是 f1 的水位）。
+    expect(screen.getByText("1 分钟前")).toBeTruthy();
+    // 但不得进入可访问名。
+    expect(screen.queryByRole("button", { name: /分钟前/ })).toBeNull();
+  });
+
   // 决策 2：等审批整体排在已完成之上。只测「两类都渲染了」分不出先后，
   // 所以直接比播报区内按钮的 DOM 顺序。
   it("puts awaiting above finished", () => {

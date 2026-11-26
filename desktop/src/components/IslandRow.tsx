@@ -10,6 +10,7 @@ export function IslandRow({
   iconClassName,
   title,
   meta,
+  ariaMetaHidden = false,
   testId,
   threadId,
   onOpen,
@@ -17,8 +18,16 @@ export function IslandRow({
   icon: string;
   iconClassName: string;
   title: string;
-  /** 右侧辅助信息。对读屏隐藏：它每分钟会变一次，会让整表被反复重播。 */
+  /** 右侧辅助信息。 */
   meta: string;
+  /**
+   * 是否把右侧信息对辅助技术隐藏。默认 `false`（朗读）。
+   *
+   * 已完成行的相对时间必须传 `true`：它每分钟变一次，进了可访问名会让读屏
+   * 反复重播整张表。等审批行的「待审批」是固定标签，应当朗读——否则读屏
+   * 用户只听到标题，分不出「卡着等你」还是「已完成」。
+   */
+  ariaMetaHidden?: boolean;
   testId: string;
   threadId: string;
   onOpen: (threadId: string) => void;
@@ -37,9 +46,9 @@ export function IslandRow({
       </span>
       {/* 长标题截断：岛宽固定，标题撑开会把右侧信息挤没。 */}
       <span className="min-w-0 flex-1 truncate">{title}</span>
-      {/* 右侧信息每分钟可能变一次。放进播报区会让读屏软件每分钟重播整个列表，
-          所以对辅助技术隐藏。 */}
-      <span className="shrink-0 text-fg-subtle" aria-hidden="true">
+      {/* 是否隐藏由 `ariaMetaHidden` 决定：相对时间会变所以要隐藏，固定标签
+          应当朗读（spec §6.3）。 */}
+      <span className="shrink-0 text-fg-subtle" aria-hidden={ariaMetaHidden ? "true" : undefined}>
         {meta}
       </span>
     </button>
