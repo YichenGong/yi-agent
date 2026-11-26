@@ -115,6 +115,25 @@ export function activeProcessCount(processes: readonly ProcessInfo[]): number {
 }
 
 /**
+ * 一批进程合成的**一个**状态,只用于选图标形状(Tab 栏与状态栏入口)。
+ *
+ * 规则见 spec §4.1:只要有一个进程在 `starting` / `running`,那枚图标就该转起来,
+ * 因为「有东西在推进」比「有的已经就绪」更值得第一眼看到;全部只到 `ready` 时
+ * 才退成绿点。谁先谁后不该改变答案,所以这里只看有没有、不看顺序。
+ *
+ * 汇总只做这一层:计数仍走 `activeProcessCount`,调用方两处都读到同一个判据。
+ */
+export function aggregateProcessStatus(
+  processes: readonly ProcessInfo[],
+): { state: "running" | "ready" } {
+  for (const p of processes) {
+    const state = p.status.state;
+    if (state === "starting" || state === "running") return { state: "running" };
+  }
+  return { state: "ready" };
+}
+
+/**
  * 把完整列表拆成「活跃」与「已结束」两组,各自保持后端给的顺序。
  *
  * 后端 `ProcessManager::list()` 返回全部条目(只在启动失败或关闭时移除),

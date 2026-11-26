@@ -232,7 +232,59 @@ describe("ThreadDetailPanel", () => {
       />,
     );
     expect(screen.getByText(/ready on 3000/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: /关闭进程详情/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /返回进程列表/ })).toBeTruthy();
+  });
+
+  describe("后台进程 Tab 的计数", () => {
+    const proc = (id: string, state: string) => ({
+      process_id: id,
+      name: id,
+      pid: 1000,
+      command: `run ${id}`,
+      cwd: "/w",
+      status: { state },
+      ready: false,
+      on_exit: "kill" as const,
+      exit_code: null,
+      elapsed_sec: 1,
+    });
+
+    const tabWith = (processes: ReturnType<typeof proc>[]) => {
+      render(
+        <ThreadDetailPanel
+          {...baseProps}
+          tab="processes"
+          processProps={{ ...processProps, processes }}
+        />,
+      );
+      return screen.getByRole("tab", { name: /后台进程/ });
+    };
+
+    it("names the tab plainly when there are no processes", () => {
+      expect(tabWith([]).textContent).toBe("后台进程");
+    });
+
+    it("shows a spinning ring and active over total while a process is starting or running", () => {
+      const tab = tabWith([proc("a", "starting"), proc("b", "running"), proc("c", "exited")]);
+      expect(tab.textContent).toContain("2/3");
+      const icon = tab.querySelector("[data-process-status-icon]");
+      expect(icon).not.toBeNull();
+      expect(icon!.getAttribute("data-variant")).toBe("ring");
+    });
+
+    it("shows the ready dot when every active process is merely ready", () => {
+      const tab = tabWith([proc("a", "ready"), proc("b", "killed")]);
+      expect(tab.textContent).toContain("1/2");
+      const icon = tab.querySelector("[data-process-status-icon]");
+      expect(icon).not.toBeNull();
+      expect(icon!.getAttribute("data-variant")).toBe("ready");
+    });
+
+    it("shows just the total once every process has settled", () => {
+      const tab = tabWith([proc("a", "exited"), proc("b", "killed")]);
+      expect(tab.textContent).toContain("后台进程 2");
+      expect(tab.querySelector("[data-process-status-icon]")).toBeNull();
+    });
   });
 
   it("closes through the panel header", () => {

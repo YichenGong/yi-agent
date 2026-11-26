@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   activeProcessCount,
+  aggregateProcessStatus,
   countLines,
   formatElapsed,
   isActive,
@@ -212,6 +213,31 @@ describe("activeProcessCount", () => {
   it("is zero for an empty or fully finished list", () => {
     expect(activeProcessCount([])).toBe(0);
     expect(activeProcessCount([p("c", "exited"), p("d", "killed")])).toBe(0);
+  });
+});
+
+describe("aggregateProcessStatus", () => {
+  it("spins while any active process is starting or running", () => {
+    // `ready` 也在推进之外——一个就绪的服务不该让环转起来。
+    expect(aggregateProcessStatus([
+      p("a", "ready"),
+      p("b", "starting"),
+      p("c", "exited"),
+    ])).toEqual({ state: "running" });
+    expect(aggregateProcessStatus([p("a", "ready"), p("b", "running")])).toEqual({
+      state: "running",
+    });
+  });
+
+  it("falls back to the ready dot when every active process is merely ready", () => {
+    expect(aggregateProcessStatus([p("a", "ready"), p("b", "ready")])).toEqual({ state: "ready" });
+  });
+
+  it("prefers the spinning ring over the ready dot regardless of list order", () => {
+    // 顺序不该决定图标形状：先就绪后运行与反过来必须是同一个答案。
+    expect(aggregateProcessStatus([p("a", "ready"), p("b", "running")])).toEqual(
+      aggregateProcessStatus([p("b", "running"), p("a", "ready")]),
+    );
   });
 });
 

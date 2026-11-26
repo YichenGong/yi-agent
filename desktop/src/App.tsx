@@ -78,6 +78,7 @@ import {
   parentOf,
   SubagentRailStore,
 } from "./lib/subagents";
+import { activeProcessCount, aggregateProcessStatus } from "./lib/processes";
 import { traceTargetKey } from "./lib/subagentTraceSubscription";
 import {
   DEFAULT_TAG_NAMES,
@@ -145,6 +146,7 @@ import { RuntimeStartupNotice } from "./components/RuntimeStartupNotice";
 import { RuntimeActivationNotice } from "./components/RuntimeActivationNotice";
 import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
 import { SubagentStatusIcon } from "./components/SubagentStatusIcon";
+import { ProcessStatusIcon } from "./components/ProcessStatusIcon";
 import { ACQUIRE_FAILED_REASON, startupIssueReason } from "./lib/runtimeStartupIssue";
 import { wantedProjects } from "./lib/runtimeLease";
 import { subscribeDragDrop } from "./lib/dragDropSubscribe";
@@ -3592,6 +3594,16 @@ export default function App() {
   const panelActiveChildren = activeSubagentCount(panelRailRows);
 
   /**
+   * 后台进程的同一对数字：活跃条数与汇总状态。
+   *
+   * 与子 agent 同理，入口与 Tab 栏必须读同一份判据（`activeProcessCount` /
+   * `aggregateProcessStatus`）。入口此前只反映子 agent，于是「没有子 agent、只有
+   * 后台进程在跑」时它一片安静——用户以为没东西在动，spec §4.2 要求它也说这句话。
+   */
+  const panelActiveProcesses = activeProcessCount(proc.processes);
+  const panelProcessStatus = aggregateProcessStatus(proc.processes);
+
+  /**
    * 状态栏里的会话标识（spec §4.1：只借**已有**文本位）。
    *
    * 只标三件事：我在旁支、它只读、怎么回去。父的审批状态也在这里简述一句——
@@ -4351,7 +4363,7 @@ export default function App() {
                         );
                     }}
                     className={`flex items-center gap-1 rounded p-1 hover:bg-raised/50 hover:text-fg ${
-                      panelRailRows.length > 0
+                      panelRailRows.length > 0 || proc.processes.length > 0
                         ? "text-fg-muted"
                         : "text-fg-subtle"
                     } ${sess.panelOpen ? "bg-raised/40" : ""}`}
@@ -4367,8 +4379,8 @@ export default function App() {
                       <path d="M12.2 5.8 14.4 8l-2.2 2.2V5.8Z" />
                     </svg>
                     {/*
-                      收起时也要能看出后台有子 agent 在跑：有活跃的就在图标旁放一个
-                      迷你旋转环 + `活跃/总数`，全部结束只剩总数（spec §4.1）。
+                      收起时也要能看出后台有东西在跑：有活跃的就在图标旁放一个迷你
+                      状态图标 + `活跃/总数`，全部结束只剩总数（spec §4.1）。
                     */}
                     {panelActiveChildren > 0 ? (
                       <>
@@ -4379,6 +4391,29 @@ export default function App() {
                       </>
                     ) : panelRailRows.length > 0 ? (
                       <span className="text-xs tabular-nums">{panelRailRows.length}</span>
+                    ) : null}
+                    {/*
+                      后台进程这一段（spec §4.2）：子 agent 也在跑时，进程只报活跃
+                      条数（``2/3 · 1``）——两个分子分母并排会读成四个数字；只有
+                      进程时它才带自己的分母，因为此时它是唯一的信息源。
+                    */}
+                    {panelActiveProcesses > 0 ? (
+                      <>
+                        {panelActiveChildren > 0 && (
+                          <span aria-hidden="true" className="text-fg-faint">
+                            ·
+                          </span>
+                        )}
+                        <ProcessStatusIcon status={panelProcessStatus} size="sm" />
+                        <span className="text-xs tabular-nums">
+                          {panelActiveChildren > 0
+                            ? panelActiveProcesses
+                            : `${panelActiveProcesses}/${proc.processes.length}`}
+                        </span>
+                      </>
+                    ) : panelRailRows.length === 0 && proc.processes.length > 0 ? (
+                      // 两者都没活跃：沿用原有行为，退回到「有多少条历史」。
+                      <span className="text-xs tabular-nums">{proc.processes.length}</span>
                     ) : null}
                   </button>
                 ) : null
