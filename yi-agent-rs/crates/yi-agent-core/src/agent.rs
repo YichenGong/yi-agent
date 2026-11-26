@@ -182,7 +182,7 @@ impl Default for AgentConfig {
             request_keep_full_images: 3,
             // 未探测 ⇒ 不限。缺省绝不能被换成某个「合理」张数：猜小了无端丢图，
             // 猜大了照样被上游拒绝。
-            request_max_images: None,
+            request_max_images: Some(3),
             image_downscaler: None,
             preserve_thinking: true,
         }
@@ -3675,6 +3675,82 @@ mod tests {
             provider.recorded_requests().is_empty(),
             "an over-limit body must not be sent to the provider"
         );
+    }
+
+    /// 请求体必须遵守单请求图片张数上限：超出的旧图变占位，且会话历史逐字不变。
+    ///
+    /// 这是整套改动的价值终点。上游网关按**张数**拒绝请求
+    /// （`400 too many images: maximum allowed for model X is 10, got 11`），而
+    /// 十一张小截图的字节数远低于软阈值，字节阶梯一级都不会触发。没有这条裁剪，
+    /// 历史攒到第 11 张之后每一轮都会 400 —— 且因为历史图片每轮都要重发，这个
+    /// 状态是**粘滞**的，会话直接不可用。
+    ///
+    /// 字节阈值放到极宽，确保这条用例只测张数维度，不靠体积降级蒙对。
+    #[tokio::test]
+    async fn the_request_body_respects_the_image_limit() {
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let config = AgentConfig {
+            request_body_soft_limit: usize::MAX,
+            request_body_hard_limit: usize::MAX,
+            request_keep_full_images: 0,
+            request_max_images: Some(3),
+            ..Default::default()
+        };
+        let mut session = Session::new();
+        session.replace_messages(vec![{
+            let mut message = Message::user("imgs");
+            message.content = vec![
+                inline_image("a.png", 64),
+                inline_image("b.png", 64),
+                inline_image("c.png", 64),
+                inline_image("d.png", 64),
+            ];
+            message
+        }]);
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config)
+            .with_session(session);
+
+        let _ = collect_events_async(agent.run("continue".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        let sent = requests.last().expect("a request must be sent");
+        let images = count_images(&sent.messages);
+        assert!(
+            images <= 3,
+            "sent request carried {images} images, cap is 3"
+        );
+        let text = serde_json::to_string(&sent.messages).unwrap();
+        assert!(
+            text.contains("[图片已省略: a.png]"),
+            "the oldest image must be placeheld, got {text}"
+        );
+        assert!(
+            text.contains("d.png"),
+            "the newest image must survive, got {text}"
+        );
+    }
+
+    /// 数请求里真正的图片块数（含 `ToolResult.content` 内嵌的那些）。
+    ///
+    /// 上游数的是块数而不是不同 `path` 数：同一张图发两遍照样算两张。
+    fn count_images(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Image { .. } => 1,
+                        ContentBlock::ToolResult { content, .. } => content
+                            .iter()
+                            .filter(|inner| matches!(inner, ContentBlock::Image { .. }))
+                            .count(),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+            })
+            .sum()
     }
 
     /// 投影只改请求副本：`session` 里的历史必须逐字不变。
@@ -7306,7 +7382,7 @@ mod tests {
             request_body_soft_limit: 2 * 1024 * 1024,
             request_body_hard_limit: 8 * 1024 * 1024,
             request_keep_full_images: 3,
-            request_max_images: None,
+            request_max_images: Some(3),
             image_downscaler: None,
             preserve_thinking: true,
         };
