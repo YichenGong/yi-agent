@@ -335,10 +335,13 @@ pub enum ImageCountVerdict {
 }
 
 /// 8×8 的极小 PNG（内联 base64）。只用于探测计数上限，模型不会真去读它。
-const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAJUlEQVR42mNk+M9Qz0AEYBxVSF+FjG..." ;
+/// 8×8 灰度 PNG（内联 base64，96 字符）。只用于探测计数上限，模型不会真去读它。
+///
+/// 已用 python3 + zlib 生成并校验：8×8、8bit、RGB、filter 0。换图时必须确认
+/// 它仍能被上游解码，否则会得到与张数无关的 400。
+const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAD0lEQVR42mNowAEYhpYEAILzYAEllbNjAAAAAElFTkSuQmCC";
 ```
 
-> **实施提示**：上面这串只是占位示意，**必须**换成一张真实的 8×8 PNG 的 base64（可用 `python3 -c "import base64,struct,zlib;..."` 或直接用项目里已有的测试图片资产）。要求：长度尽量小（< 200 字符），能被上游解码，或即便它拒绝解码也不影响计数判定——但**不能**因为图片本身非法而返回与张数无关的 400。实现后先跑 Step 1 里 `a_2xx_means_accepted` 那条用例确认请求确实被接受。
 
 ```rust
 /// 从错误体里读「maximum allowed ... is N」。读不出返回 `None`。
@@ -1332,18 +1335,80 @@ cd yi-agent-rs && cargo fmt --all && cd .. && git add -A && git commit -m "feat:
 
 - [ ] **Step 1: 写一条端到端行为测试**
 
-在 `agent.rs` 的测试里，构造「上限 3、历史 4 张图」的会话，断言发出的请求里图片块 ≤ 3 张，且比 cap 更旧的图变占位：
+`agent.rs` 已有 `ScriptedProvider` + `provider.recorded_requests()`（见同文件 `oversized_body_is_refused_locally_instead_of_hitting_the_gateway` 与 `session_history_is_not_mutated_by_projection`），直接复用这套 harness，**不要**新造：
 
 ```rust
+/// 请求体必须遵守图片张数上限：超出的旧图变占位，且会话历史逐字不变。
 #[tokio::test]
 async fn the_request_body_respects_the_image_limit() {
-    // 复用现有 image_projection 测试的装配方式：把 request_max_images 设为 3，
-    // 历史放 4 张不同 path 的图，捕获发出的 ProviderRequest 断言图片数 ≤ 3。
-    // 具体装配参考同文件 request_body_hard_limit 相关用例。
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let config = AgentConfig {
+        // 字节闸放到很宽，确保这条用例只测张数维度。
+        request_body_soft_limit: usize::MAX,
+        request_body_hard_limit: usize::MAX,
+        request_keep_full_images: 0,
+        request_max_images: Some(3),
+        ..Default::default()
+    };
+    let mut session = Session::new();
+    session.replace_messages(vec![{
+        let mut m = Message::user("imgs");
+        m.content = vec![
+            image_block("a.png"),
+            image_block("b.png"),
+            image_block("c.png"),
+            image_block("d.png"),
+        ];
+        m
+    }]);
+    let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config)
+        .with_session(session);
+
+    let _ = collect_events_async(agent.run("continue".into()).await.unwrap()).await;
+
+    // 捕获实际发出的请求：图片块数量必须 ≤ 3，且最旧的 a.png 已变占位文字。
+    let requests = provider.recorded_requests();
+    let sent = requests.last().expect("a request must be sent");
+    let images = count_images(&sent.messages);
+    assert!(images <= 3, "sent request carried {images} images, cap is 3");
+    let text = serde_json::to_string(&sent.messages).unwrap();
+    assert!(text.contains("[图片已省略: a.png]"), "the oldest image must be placeheld");
+    assert!(text.contains("d.png"), "the newest image must survive");
 }
 ```
 
-> 实现提示：如果现有测试已有「捕获 provider 收到的请求」的 harness（`RequestTooLarge` 那条用例附近），直接复用；否则用 `project_with` 层面的等价断言（Task 6 已覆盖），本条可降级为「配置能传到调用点」的断言，避免为它新造 harness。
+同文件测试模块内补两个小辅助函数（若已有同名则复用，不要重复定义）：
+
+```rust
+fn image_block(path: &str) -> ContentBlock {
+    ContentBlock::Image {
+        source: crate::message::ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "A".repeat(64),
+        },
+        detail: Default::default(),
+        path: Some(path.to_string()),
+    }
+}
+
+fn count_images(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| {
+            m.content
+                .iter()
+                .map(|b| match b {
+                    ContentBlock::Image { .. } => 1,
+                    ContentBlock::ToolResult { content, .. } => {
+                        content.iter().filter(|c| matches!(c, ContentBlock::Image { .. })).count()
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>()
+        })
+        .sum()
+}
+```
 
 - [ ] **Step 2: 跑测试**
 
@@ -1390,6 +1455,6 @@ cd .. && git add -A && git commit -m "test+docs: 图片张数上限的端到端�
 | 验收 10-11（CI、进度文档） | Task 8 |
 | 风险：跨端类型同步 | Task 5 |
 
-**2. Placeholder scan**：Task 2 的 `TINY_PNG_B64` 是唯一带「实施提示」的地方，因为它必须是一张真实的图片字节——这是内容而非计划缺口，已写明取得方式与验收方式。Task 8 Step 1 的测试代码给了装配提示与降级方案，不算占位。
+**2. Placeholder scan**：无占位。`TINY_PNG_B64` 已是实测可用的真实 8×8 PNG base64；Task 8 的端到端用例已改成可编译的具体代码，复用同文件已有的 `ScriptedProvider` / `recorded_requests()`。
 
 **3. Type consistency**：`ModelLimits`（Task 1）在 Task 4/5/7 使用一致；`ImageCountVerdict` / `ImageLimitProbeOutcome` / `probe_image_count` / `probe_image_limit`（Task 2、3）在 Task 4 使用一致；`ProjectionStep::Trimmed`（Task 6）与 `request_max_images`（Task 7）命名前后一致。
