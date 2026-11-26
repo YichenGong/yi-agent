@@ -80,6 +80,10 @@ pub struct ModelEntry {
     /// 该条目的上下文窗口（tokens）；`None` = 沿用 cfg 的既有阈值。
     #[serde(default)]
     pub context_length: Option<u32>,
+    /// 单请求图片张数上限的探测结果；`None` = 从未探测（行为与探测上线前一致）。
+    /// 坏值按「未探测」处理，不让整条被跳过（见 `de_optional_limits`）。
+    #[serde(default, deserialize_with = "de_optional_limits")]
+    pub limits: Option<ModelLimits>,
 }
 
 /// 七档白名单，顺序即 UI 顺序（与 `desktop/src/lib/modelPicker.ts` 的
@@ -138,6 +142,22 @@ impl ReasoningCapabilities {
             .flatten()
             .any(|c| c.error.is_none())
     }
+}
+
+/// 单请求图片张数上限的探测结论。
+///
+/// 与 effort 能力不同，这是**模型**属性而非通道属性，故只存一份。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLimits {
+    /// 探测得出的上限；`None` = 本轮探测没得出结论（见 `error`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<u32>,
+    /// 探测完成时间（Unix 秒）。坏值读作 0。
+    #[serde(default, deserialize_with = "de_u64_lossy")]
+    pub probed_at: u64,
+    /// 非空 = 该轮探测未能完成（鉴权/网络/无法归因），`max_images` 不可信。
+    #[serde(default, deserialize_with = "de_optional_string")]
+    pub error: Option<String>,
 }
 
 /// 条目实际会走的通道键：`chat` / `responses` / `anthropic`。
@@ -261,6 +281,20 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|v| v.as_str().map(str::to_string)))
+}
+
+/// 非对象 / `null` → `None`；对象 → `Some(ModelLimits)`。
+fn de_optional_limits<'de, D>(deserializer: D) -> Result<Option<ModelLimits>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        Some(serde_json::Value::Object(_)) => serde_json::from_value(value.unwrap())
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        _ => Ok(None),
+    }
 }
 
 /// 反序列化时把非法 provider 变成错误，让整条被跳过（见 `load_catalog_from` 的逐条过滤）。
@@ -981,6 +1015,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         }
     }
 
@@ -1554,6 +1589,49 @@ mod tests {
     }
 
     #[test]
+    fn limits_roundtrip_and_bad_values_read_as_unprobed() {
+        // 正常值
+        let raw = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
+            "limits":{"max_images":10,"probed_at":42}}]}"#;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        std::fs::write(&path, raw).unwrap();
+        let catalog = load_catalog_from(&path);
+        let limits = catalog.models[0]
+            .limits
+            .as_ref()
+            .expect("limits must parse");
+        assert_eq!(limits.max_images, Some(10));
+        assert_eq!(limits.probed_at, 42);
+        assert_eq!(limits.error, None);
+
+        // 探测失败：max_images 无、error 有
+        let raw = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
+            "limits":{"probed_at":7,"error":"HTTP 401"}}]}"#;
+        std::fs::write(&path, raw).unwrap();
+        let limits = load_catalog_from(&path).models[0].limits.clone().unwrap();
+        assert_eq!(limits.max_images, None);
+        assert_eq!(limits.error.as_deref(), Some("HTTP 401"));
+    }
+
+    #[test]
+    fn limits_with_non_object_value_read_as_unprobed_not_dropped() {
+        // 坏值不能让整条模型被跳过（对齐 reasoning_capabilities 的宽容语义）。
+        let raw = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
+            "limits":"nope"}]}"#;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        std::fs::write(&path, raw).unwrap();
+        let catalog = load_catalog_from(&path);
+        assert_eq!(
+            catalog.models.len(),
+            1,
+            "model entry must survive a bad limits value"
+        );
+        assert_eq!(catalog.models[0].limits, None);
+    }
+
+    #[test]
     fn bad_capabilities_values_degrade_to_unknown_without_dropping_the_entry() {
         // 整份能力数据不是对象 → 视作未探测。
         for raw in [r#""nope""#, r#"[]"#, r#"42"#] {
@@ -1832,6 +1910,7 @@ mod resolve_tests {
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                limits: None,
             }],
             default_model: Some("catalog-only".into()),
             subagent_model: None,
@@ -1853,6 +1932,7 @@ mod resolve_tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         }
     }
 
@@ -2007,6 +2087,7 @@ mod resolve_tests {
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    limits: None,
                 },
                 ModelEntry {
                     name: "B".into(),
@@ -2018,6 +2099,7 @@ mod resolve_tests {
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    limits: None,
                 },
             ],
             default_model: Some("A".into()),

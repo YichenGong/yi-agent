@@ -6218,6 +6218,7 @@ mod tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         };
         // `/model Y`: Y declares no effort of its own.
         let catalog = ModelCatalog {
@@ -6330,6 +6331,7 @@ mod tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         };
         let catalog = ModelCatalog {
             models: vec![entry("Y", None), entry("Z", Some("low"))],
@@ -6418,6 +6420,7 @@ mod tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         };
         let make_catalog = |default: &str| ModelCatalog {
             models: vec![
@@ -6482,6 +6485,7 @@ mod tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         };
         let catalog = ModelCatalog {
             models: vec![
@@ -6552,6 +6556,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         };
         let catalog = |default: &str| ModelCatalog {
             models: vec![

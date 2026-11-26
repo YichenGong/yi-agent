@@ -281,6 +281,7 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             reasoning_effort,
             reasoning_capabilities,
             context_length: None,
+            limits: None,
         };
         match existing {
             Some(i) => catalog.models[i] = entry,
@@ -396,6 +397,7 @@ fn import_env(path: &Path, cfg: &RuntimeConfig) -> Result<Value, RpcError> {
             reasoning_effort: cfg.reasoning_effort.clone(),
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         });
         catalog.default_model = Some(name.clone());
         name
@@ -1110,6 +1112,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         });
         catalog.default_model = Some("gone".to_string());
         yi_agent_runtime::models::save_catalog_to(&path, &catalog).unwrap();

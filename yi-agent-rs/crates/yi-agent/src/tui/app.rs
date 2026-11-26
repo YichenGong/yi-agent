@@ -1290,6 +1290,7 @@ fn handle_wizard_action(
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    limits: None,
                 },
                 yi_agent_runtime::models::DefaultPolicy::IfUnset,
             ) {
@@ -14094,6 +14095,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         };
         ModelCatalog {
             models: vec![
@@ -16155,6 +16157,7 @@ mod tests {
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                limits: None,
             },
             yi_agent_runtime::models::DefaultPolicy::Always,
         )
@@ -16228,6 +16231,7 @@ mod tests {
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                limits: None,
             },
             yi_agent_runtime::models::DefaultPolicy::Always,
         )
@@ -16371,6 +16375,7 @@ mod tests {
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                limits: None,
             },
             yi_agent_runtime::models::DefaultPolicy::IfUnset,
         )

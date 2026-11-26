@@ -175,6 +175,7 @@ pub fn import_settings_into_catalog(
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         },
         crate::models::DefaultPolicy::Always,
     )
@@ -328,6 +329,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         });
         catalog.default_model = Some("entry".to_string());
         catalog
@@ -452,6 +454,7 @@ mod tests {
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    limits: None,
                 }],
                 default_model: Some("old".into()),
                 subagent_model: None,

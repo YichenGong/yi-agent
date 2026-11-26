@@ -539,6 +539,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         };
         ModelCatalog {
             models: vec![entry("A"), entry("Dup")],
@@ -845,6 +846,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            limits: None,
         });
 
         let mut wizard = ModelWizard::new(&catalog);
