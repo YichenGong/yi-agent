@@ -1499,14 +1499,28 @@ async fn think_phase(
                     turn,
                     "request images projected to fit the body budget"
                 );
+                // 提示要把**原因**说清：只说「省略了几张」，用户看到图片变少
+                // 却找不到理由——「省略」既可能是张数上限，也可能是字节阶梯的
+                // 去重/缩图/占位。`Trimmed` 是唯一由模型张数上限引起的降级，
+                // 此时补一句上限值；其余四级保持原文案逐字不变。
+                let cap_note = if projected.step == crate::image_projection::ProjectionStep::Trimmed
+                {
+                    match effective.request_max_images {
+                        Some(cap) => format!("（模型单请求最多 {cap} 张图片）"),
+                        None => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
                 let _ = tx.try_send(AgentEvent::Notice {
                     level: NoticeLevel::Info,
                     text: format!(
-                        "请求体 {} → {}（省略 {} 张、缩放 {} 张历史图片）",
+                        "请求体 {} → {}（省略 {} 张、缩放 {} 张历史图片）{}",
                         human_bytes(projected.bytes_before),
                         human_bytes(projected.bytes_after),
                         projected.placeheld,
-                        projected.downscaled
+                        projected.downscaled,
+                        cap_note
                     ),
                 });
             }
@@ -3727,6 +3741,62 @@ mod tests {
         assert!(
             text.contains("d.png"),
             "the newest image must survive, got {text}"
+        );
+    }
+
+    /// 张数超限被裁时，提示必须说明「因模型上限」并给出那个值。
+    ///
+    /// 只说「省略了几张」会让用户看到图片变少却找不到原因：「省略」既可能是
+    /// 张数上限，也可能是字节阶梯去重/缩图/占位。断言必须钉住**实际的上限
+    /// 数字**——只断言含「上限」二字，在 cap 为 `None` 时也会通过（那时代码
+    /// 根本不该带这段说明），钉不住东西。
+    #[tokio::test]
+    async fn a_trimmed_request_explains_the_model_image_cap() {
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        // 字节阈值放到极宽：本用例只测张数维度，不靠体积降级蒙对。
+        let config = AgentConfig {
+            request_body_soft_limit: usize::MAX,
+            request_body_hard_limit: usize::MAX,
+            request_keep_full_images: 0,
+            request_max_images: Some(10),
+            ..Default::default()
+        };
+        let mut session = Session::new();
+        session.replace_messages(vec![{
+            let mut message = Message::user("imgs");
+            message.content = (0..11)
+                .map(|index| inline_image(&format!("img{index}.png"), 64))
+                .collect();
+            message
+        }]);
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config)
+            .with_session(session);
+
+        let events = collect_events_async(agent.run("continue".into()).await.unwrap()).await;
+
+        let notice = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::Notice {
+                    level: NoticeLevel::Info,
+                    text,
+                } if text.contains("最多") => Some(text.clone()),
+                _ => None,
+            })
+            .expect("a trim must emit an info notice naming the model image cap");
+
+        assert!(
+            notice.contains("10"),
+            "the notice should name the actual limit, got: {notice}"
+        );
+        // 仍然只有一条提示：补的是原因，不是新增一条。
+        let notices = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Notice { .. }))
+            .count();
+        assert_eq!(
+            notices, 1,
+            "the trim must still emit exactly one notice, got {notices}: {events:?}"
         );
     }
 
