@@ -1776,6 +1776,16 @@ export default function App() {
         const view = store.peek(id);
         if (!view || view.session !== replaySession) return false;
         warm.current.add(id);
+        // 子 agent 列表必须**在这里**再拉一次。
+        //
+        // `selectThread` 开头的那次 `refreshSubagents` 跑在 resume 之前，而服务端的
+        // `agent/children/list` 先过 `require_known_thread`，`threads` 表又只在
+        // resume/start 时插入——那次请求必被 `-32011` 拒，拒绝被静默吞掉。服务端
+        // 现在会在 resume 里自己建守望者，所以推送链路已经通了；但推送只在列表
+        // **变化**时才发生（首帧被跳过，因为同一份表已经同步返回给调用方），因此
+        // 首屏这份列表仍得由客户端自己拉一次，否则右侧栏要等到下一次状态变化才
+        // 有内容。现在会话已登记，这一次拿得到真表。
+        void sess.refreshSubagents(id);
         // 对账完成：内容已是服务端权威，解禁发送并去掉"这是缓存"的标注（spec §5.1/§5.3）。
         view.syncState = "synced";
         cachedAt.current.delete(id);
@@ -1939,6 +1949,10 @@ export default function App() {
           ?.request("thread/subscribe", { threadIds: win })
           .catch(() => {});
       }
+      // 新会话的子 agent 列表：这条路径从不经过 `selectThread`，不在这里拉一次，
+      // 新会话里派出的子 agent 要等到下一次列表变化才会由推送带出来（服务端在
+      // `thread/start` 里已建好守望者，推送只在变化时发）。
+      void sess.refreshSubagents(t.thread_id);
       const gs = await sess.refreshThreads();
       if (gs !== null) {
         const v = store.view(t.thread_id);

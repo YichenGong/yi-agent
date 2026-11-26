@@ -16,6 +16,51 @@ pub(crate) fn trace_rows(
 ) -> Vec<crate::protocol::AgentTraceRow> {
     rows.into_iter().map(agent_trace_row).collect()
 }
+
+/// Start the conversation's child-list watch, unless one already runs.
+///
+/// Called from every point that has just made a thread usable — `thread/resume`,
+/// `thread/start`, and the list RPC itself. It used to live only in the list RPC,
+/// which meant the watch existed only if a client happened to ask for the list
+/// *after* the thread was registered: a cold-start client asks before its resume
+/// lands (the request is refused with `unknown thread`), and a brand-new thread
+/// never asks at all. In both cases nothing established the watch, so no
+/// `agent/children/updated` was ever pushed and the rail stayed frozen at
+/// whatever the first read returned.
+///
+/// Idempotent by the caller's map: an existing entry is reused, never replaced.
+pub(crate) fn ensure_children_watch(
+    hub: &Arc<crate::broadcast::Broadcaster>,
+    runtimes: &crate::server::ProjectRuntimes,
+    threads: &std::collections::HashMap<String, crate::server::ThreadSession>,
+    thread_id: &str,
+    initial: Vec<crate::protocol::AgentChild>,
+    watches: &mut std::collections::HashMap<String, crate::server::ChildrenWatch>,
+) {
+    if watches.contains_key(thread_id) {
+        return;
+    }
+    let Some(socket) = crate::server::socket_for_thread(runtimes, threads, thread_id) else {
+        // No attached runtime means nothing to observe yet; the next call (a
+        // resume that attaches, or a later list read) retries.
+        return;
+    };
+    // sender 取自 session：它由 driver 创建并与之同生共死。取不到（session 已
+    // 不在表里）时用一个孤儿 channel —— 汇总照旧发布，只是没有 driver 消费，
+    // 等价于没有 subagent 用量。
+    let subagent_tx = threads
+        .get(thread_id)
+        .map(|session| session.subagent_tx.clone())
+        .unwrap_or_else(|| tokio::sync::watch::channel(SubagentTotals::default()).0);
+    let task = tokio::spawn(watch_children(
+        Arc::clone(hub),
+        thread_id.to_string(),
+        socket,
+        initial,
+        subagent_tx,
+    ));
+    watches.insert(thread_id.to_string(), crate::server::ChildrenWatch { task });
+}
 /// Push the conversation's child list whenever it changes.
 ///
 /// The first frame is skipped: the caller has just answered the same question
@@ -245,5 +290,272 @@ pub(crate) async fn stop_thread_watches(
     }
     if let Some(watch) = processes.remove(thread_id) {
         watch.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    fn empty_runtimes() -> crate::server::ProjectRuntimes {
+        Arc::new(StdMutex::new(HashMap::new()))
+    }
+
+    fn session_at(dir: &std::path::Path, thread_id: &str) -> crate::server::ThreadSession {
+        let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (interject_tx, _interject_rx) = tokio::sync::mpsc::channel(1);
+        let (session_tx, _session_rx) = tokio::sync::mpsc::channel(1);
+        crate::server::ThreadSession {
+            thread_id: thread_id.to_string(),
+            cwd: dir.display().to_string(),
+            model: "test".to_string(),
+            active_turn_id: None,
+            side_source: None,
+            yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+            process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+            prompt_tx,
+            interrupt_tx,
+            interject_tx,
+            session_tx,
+            store: Arc::new(crate::thread_store::ThreadStore::new(dir)),
+            status: Arc::new(StdMutex::new(crate::protocol::ThreadStatus::Idle)),
+            subagent_tx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0,
+            writer_lock: None,
+            live_session: None,
+        }
+    }
+
+    /// 没有 attach 的项目 runtime 时不要建守望者：`watch_children` 只有 socket
+    /// 才能轮询，建出来也只会每 500ms 空转并永远推不出一帧。等到真正 attach 的
+    /// 那次调用（下一次 resume 或列表读取）再建。
+    #[tokio::test]
+    async fn ensure_children_watch_skips_when_no_runtime_is_attached() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut threads = HashMap::new();
+        threads.insert("thread-a".to_string(), session_at(dir.path(), "thread-a"));
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+        let mut watches = HashMap::new();
+
+        ensure_children_watch(
+            &hub,
+            &empty_runtimes(),
+            &threads,
+            "thread-a",
+            Vec::new(),
+            &mut watches,
+        );
+
+        assert!(
+            watches.is_empty(),
+            "no attached runtime means nothing to observe; a watch here would spin forever"
+        );
+    }
+
+    /// 有 attach 的项目 runtime 时必须真的建起来——这是右侧栏能收到
+    /// `agent/children/updated` 的唯一来源。
+    #[tokio::test]
+    async fn ensure_children_watch_starts_once_a_runtime_is_attached() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut threads = HashMap::new();
+        threads.insert("thread-a".to_string(), session_at(dir.path(), "thread-a"));
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+
+        // 一个 fixed binding：`current()` 恒给出这份句柄，而 `socket_for_thread`
+        // 只读 socket 路径的存在性，不去连它。
+        let handle = yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: dir.path().join("runtime.sock"),
+            workspace_root: dir.path().to_path_buf(),
+            session_id: "s".to_string(),
+            task_id: "t".to_string(),
+            capability: "c".to_string(),
+        };
+        let key = crate::server::project_key(dir.path());
+        let mut runtimes = HashMap::new();
+        runtimes.insert(
+            key,
+            Ok(yi_agent_subagent::binding::RuntimeBinding::fixed(handle)),
+        );
+        let runtimes: crate::server::ProjectRuntimes = Arc::new(StdMutex::new(runtimes));
+
+        let mut watches = HashMap::new();
+        ensure_children_watch(
+            &hub,
+            &runtimes,
+            &threads,
+            "thread-a",
+            Vec::new(),
+            &mut watches,
+        );
+
+        assert_eq!(watches.len(), 1, "an attached runtime must start the watch");
+        assert!(
+            !watches["thread-a"].task.is_finished(),
+            "the watch must still be polling"
+        );
+        if let Some(watch) = watches.remove("thread-a") {
+            watch.stop().await;
+        }
+    }
+
+    /// 建好守望者之后必须真的推得出 `agent/children/updated`——这是右侧栏看到
+    /// 状态变化的唯一来源。假 daemon 只说 IPC：第一次问列表时报「什么都没有」，
+    /// 之后报一个子任务，守望者应把第二份列表整份推出去。
+    ///
+    /// 起始快照传空，正是 `thread/resume` / `thread/start` 的用法：那两条路径
+    /// 没有同步回答过列表问题，所以第一轮轮询拿到的东西必须推出去，否则只建了
+    /// 一个永不发声的任务。
+    #[tokio::test]
+    async fn a_children_watch_started_at_thread_readiness_pushes_the_first_real_list() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket_path = dir.path().join("runtime.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        // 假 daemon：第一问回空表，之后回一个 running 子任务。
+        let server = std::thread::spawn(move || {
+            let mut answered = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut line = String::new();
+                if BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .is_err()
+                {
+                    continue;
+                }
+                let request: yi_agent_store::ipc::RequestEnvelope =
+                    serde_json::from_str(&line).expect("watch sends well-formed IPC");
+                let tasks = if answered == 0 {
+                    Vec::new()
+                } else {
+                    vec![yi_agent_store::ipc::IpcTaskSummary {
+                        task_id: "child-1".to_string(),
+                        state: "running".to_string(),
+                        is_root: false,
+                        parent_task_id: Some("root".to_string()),
+                        thread_id: Some("thread-a".to_string()),
+                        usage: yi_agent_store::ipc::IpcTaskUsage::default(),
+                        role: "execution".to_string(),
+                        container_activity: "unknown".to_string(),
+                        historical_execution_state: None,
+                        objective: Some("do the thing".to_string()),
+                        last_step: Some("running tests".to_string()),
+                    }]
+                };
+                answered += 1;
+                let reply = yi_agent_store::ipc::ResponseEnvelope {
+                    protocol_version: yi_agent_store::ipc::PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    event_id: None,
+                    event: None,
+                    result: yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks },
+                };
+                let body = serde_json::to_vec(&reply).unwrap();
+                let _ = stream.write_all(&body);
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
+            }
+        });
+
+        // 客户端：一个订阅了 thread-a 的连接，用来收推送。
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+        let client = crate::broadcast::ClientId::local();
+        let mut frames = hub.register_reliable(client.clone());
+        hub.subscribe(&client, vec!["thread-a".to_string()]);
+
+        let mut threads = HashMap::new();
+        threads.insert("thread-a".to_string(), session_at(dir.path(), "thread-a"));
+        let handle = yi_agent_subagent::binding::RuntimeHandle {
+            socket_path,
+            workspace_root: dir.path().to_path_buf(),
+            session_id: "s".to_string(),
+            task_id: "t".to_string(),
+            capability: "c".to_string(),
+        };
+        let mut runtimes = HashMap::new();
+        runtimes.insert(
+            crate::server::project_key(dir.path()),
+            Ok(yi_agent_subagent::binding::RuntimeBinding::fixed(handle)),
+        );
+        let runtimes: crate::server::ProjectRuntimes = Arc::new(StdMutex::new(runtimes));
+
+        let mut watches = HashMap::new();
+        ensure_children_watch(
+            &hub,
+            &runtimes,
+            &threads,
+            "thread-a",
+            Vec::new(),
+            &mut watches,
+        );
+
+        // 第二轮轮询（1000ms 处）才拿到真列表，故给足两轮的时间。
+        let pushed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = frames.recv().await.expect("the client stays registered");
+                if frame.get("method").and_then(|m| m.as_str()) == Some("agent/children/updated") {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the watch must push the first real list");
+
+        assert_eq!(pushed["params"]["threadId"], "thread-a");
+        assert_eq!(pushed["params"]["children"][0]["taskId"], "child-1");
+        assert_eq!(pushed["params"]["children"][0]["state"], "running");
+
+        if let Some(watch) = watches.remove("thread-a") {
+            watch.stop().await;
+        }
+        // 假 daemon 的线程随进程结束，不必在这里 join：它的 listener 仍持有
+        // 那份 inode，而 TempDir 已经把它从目录里摘掉了。
+        drop(server);
+    }
+
+    /// 幂等：已有守望者时不得替换。`thread/resume` 与列表 RPC 现在都会调用这个
+    /// 函数，若它见一次建一次，每读一次列表就会多一个轮询任务，且旧的无人 abort。
+    #[tokio::test]
+    async fn ensure_children_watch_keeps_the_existing_watch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut threads = HashMap::new();
+        threads.insert("thread-a".to_string(), session_at(dir.path(), "thread-a"));
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+
+        // 一个永不自己结束的占位 task，`abort` 之后才结束。
+        let existing = tokio::spawn(std::future::pending::<()>());
+        let existing_abort = existing.abort_handle();
+        let mut watches = HashMap::new();
+        watches.insert(
+            "thread-a".to_string(),
+            crate::server::ChildrenWatch { task: existing },
+        );
+
+        ensure_children_watch(
+            &hub,
+            &empty_runtimes(),
+            &threads,
+            "thread-a",
+            Vec::new(),
+            &mut watches,
+        );
+
+        assert_eq!(watches.len(), 1, "the caller's map must not grow");
+        assert!(
+            !existing_abort.is_finished(),
+            "the original watch must survive the second call"
+        );
+        assert!(
+            !watches["thread-a"].task.is_finished(),
+            "the map must still hold the original, running task"
+        );
+        if let Some(watch) = watches.remove("thread-a") {
+            watch.stop().await;
+        }
     }
 }

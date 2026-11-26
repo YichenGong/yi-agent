@@ -16,10 +16,9 @@ use serde_json::json;
 use crate::protocol::{RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    ChildrenWatch, TraceWatch, children_for_thread, err_response, forward_to_daemon,
+    TraceWatch, children_for_thread, ensure_children_watch, err_response, forward_to_daemon,
     list_task_summaries, ok_response, read_task_trace, require_known_thread, require_thread_id,
-    snapshot_for_watch, socket_for_thread, stop_trace_watch, stream_trace, watch_children,
-    write_response,
+    snapshot_for_watch, socket_for_thread, stop_trace_watch, stream_trace, write_response,
 };
 /// 处理本域的一个 RPC 请求。
 ///
@@ -53,32 +52,17 @@ pub(crate) async fn handle(
             // 而不是报错。桌面端的暂留区因此永远能渲染,turn 也照常跑。
             let snapshot = list_task_summaries(state.runtimes, state.threads, &thread_id);
             let children = children_for_thread(&snapshot.unwrap_or_default(), &thread_id);
-            // 首次拉取时建立守望者:此后列表变化由 agent/children/updated 推出,
-            // 客户端不必轮询。daemon 不可达时不建立(没有可观察的变化)。
-            if !state.children_watches.contains_key(&thread_id)
-                && let Some(socket) = socket_for_thread(state.runtimes, state.threads, &thread_id)
-            {
-                // sender 取自 session：它由 driver 创建并与之同生共死。
-                // 取不到（session 已不在表里）时用一个孤儿 channel —— 汇总
-                // 照旧发布，只是没有 driver 消费，等价于没有 subagent 用量。
-                let subagent_tx = state
-                    .threads
-                    .get(&thread_id)
-                    .map(|session| session.subagent_tx.clone())
-                    .unwrap_or_else(|| {
-                        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0
-                    });
-                let task = tokio::spawn(watch_children(
-                    Arc::clone(state.hub),
-                    thread_id.clone(),
-                    socket,
-                    children.clone(),
-                    subagent_tx,
-                ));
-                state
-                    .children_watches
-                    .insert(thread_id.clone(), ChildrenWatch { task });
-            }
+            // 守望者借此建立(已有则复用)。会话就绪的另外两个入口——`thread/resume`
+            // 与 `thread/start`——也会自己建一次，所以这里不再是唯一的机会：
+            // 冷启动的首拉发生在 resume 之前、必被拒，只靠这一臂就永远建不起来。
+            ensure_children_watch(
+                state.hub,
+                state.runtimes,
+                state.threads,
+                &thread_id,
+                children.clone(),
+                state.children_watches,
+            );
             write_response(
                 state.hub,
                 state.client,

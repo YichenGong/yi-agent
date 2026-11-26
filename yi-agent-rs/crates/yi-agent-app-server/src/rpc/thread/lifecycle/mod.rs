@@ -132,6 +132,7 @@ pub(crate) async fn handle(
                 state.threads,
                 state.pending_activation,
                 state.process_watches,
+                state.children_watches,
                 state.runtimes,
                 state.thread_roots,
                 state.managed,

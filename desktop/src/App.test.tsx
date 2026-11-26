@@ -4014,6 +4014,79 @@ describe("App 会话详情栏的开合", () => {
     expect(screen.queryByLabelText("会话详情")).toBeNull();
   });
 
+  /**
+   * 冷启动进入会话：子 agent 列表必须能拿到。
+   *
+   * 服务端的 `agent/children/list` 先过 `require_known_thread`，而 `threads`
+   * 表只在 resume/start 时插入；`selectThread` 的首拉发生在 resume **之前**，
+   * 必被拒（-32011），且拒绝被静默 catch。服务端现在在 resume 里自己建守望者，
+   * 推送因此通了；但推送只在列表**变化**时发，首屏这份仍要客户端在 resume
+   * 成功后再拉一次，否则右侧栏要空到下一次状态变化。
+   */
+  it("冷启动进入会话后仍能拿到子 agent 列表", async () => {
+    state.dataSources["agent/children/list"] = () => {
+      // 真实服务端：resume 之前线程不在表里，必然回未知线程。
+      const resumed = clients[0].requests.some((r) => r.method === "thread/resume");
+      if (!resumed) return Promise.reject({ code: -32011, message: "unknown thread: t1" });
+      return {
+        children: [
+          { taskId: "task-1", objective: "整理日志", state: "running", lastStep: "读文件" },
+        ],
+      };
+    };
+    render(<App />);
+
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    expect(await screen.findByRole("button", { name: /查看子 agent task-1/ })).toBeTruthy();
+  });
+
+  /**
+   * 新建会话后派生子 agent：右侧栏必须能收到列表。
+   *
+   * `thread/start` 之后不拉一次列表，新会话里派出的子 agent 就要等到下一次
+   * 列表变化才由推送带出来（服务端已在 `thread/start` 建好守望者，但首帧
+   * 只在变化时发）。
+   */
+  it("新建会话后能拿到子 agent 列表", async () => {
+    state.groupWorkspaces = ["/w"];
+    state.workspaceGroups = [];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: "/w", exists: true }],
+    });
+    runtimeNative.acquire = async (project) => ({
+      scopeKey: `${project}/.yi-agent/runtime`,
+      attemptId: `attempt-${project}`,
+      state: "managedReady",
+      retry: "doNotRetry",
+      held: true,
+    });
+    runtimeNative.scope = async (project) => `${project}/.yi-agent/runtime`;
+    // 服务端：只有已 start 的会话才认得。
+    state.dataSources["agent/children/list"] = (params) => {
+      const { threadId } = params as { threadId: string };
+      const started = clients[0].requests.some(
+        (r) => r.method === "thread/start",
+      );
+      if (!started) return Promise.reject({ code: -32011, message: `unknown thread: ${threadId}` });
+      return {
+        children: [
+          { taskId: "task-9", objective: "写报告", state: "queued", lastStep: null },
+        ],
+      };
+    };
+    render(<App />);
+    await screen.findByText("one");
+    // 侧栏「+ New thread」先开目录菜单，条目文案是目录名（basename）。
+    fireEvent.click(await screen.findByRole("button", { name: /new thread/i }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^w$/ }));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
+    );
+
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    expect(await screen.findByRole("button", { name: /查看子 agent task-9/ })).toBeTruthy();
+  });
+
   it("状态栏入口在收起时也能看到有子 agent 在跑", async () => {
     state.dataSources["agent/children/list"] = () => ({
       children: [
