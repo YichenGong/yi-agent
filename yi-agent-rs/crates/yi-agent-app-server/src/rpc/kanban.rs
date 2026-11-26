@@ -104,6 +104,23 @@ pub(crate) async fn handle(
             };
             match install_project(Path::new(project), &bin) {
                 Ok(()) => {
+                    // 装配成功后再拉 daemon：只有清单真的落地了，才值得为它起进程。
+                    // 放 `spawn_blocking`：`ensure_running` 会同步等到 daemon 就绪，
+                    // 直接在 async 臂里调用会卡住整个 RPC 循环。
+                    let project_owned = project.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        match wake_project_daemon(Path::new(&project_owned)) {
+                            Ok(started) => {
+                                tracing::info!(project = %project_owned, started, "kanban daemon woken")
+                            }
+                            Err(error) => tracing::warn!(
+                                project = %project_owned,
+                                %error,
+                                "kanban manifest written but the project daemon did not start; \
+                                 the board will come up the next time this project is opened"
+                            ),
+                        }
+                    });
                     write_response(
                         state.hub,
                         state.client,
@@ -249,6 +266,43 @@ pub(crate) fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), S
     crate::kanban_rpc::ensure_supervisor_manifest(project, kanban_bin)?;
     crate::kanban_install::mark_added(project, kanban_switch_on())
 }
+
+/// 为该项目的 daemon 申请一次启动，让它去读刚写好的清单并拉起看板进程。
+///
+/// # 为什么添加后必须做这一步
+///
+/// 看板进程由**该项目的 daemon** 里的监督线程按 `<项目>/.yi-agent/supervisors/`
+/// 拉起。没有 daemon 就没有人读清单：`kanban/board` 会一直回 `unavailable`，
+/// 用户看到的是「添加了却没反应」。而 daemon 只在三种时机启动：常驻登记表驱动的
+/// 值守循环、guardian 授租、或该项目第一次被打开会话。一个刚添加看板、又还没开
+/// 过会话的项目三种都占不上，所以要在这里显式拉一次。
+///
+/// `ensure_running` 是**幂等**的：daemon 已在跑就立刻返回，不会起第二个（守护
+/// 逻辑另有 instance lock）。失败只记日志、不让 `kanban/add` 失败——清单与记录
+/// 已经落盘，用户下次在该项目里开会话时仍会正常拉起，这个失败只是让「立刻可用」
+/// 退化成「下次可用」。
+pub(crate) fn wake_project_daemon(project: &Path) -> Result<bool, String> {
+    wake_project_daemon_within(project, DAEMON_WAKE_BUDGET)
+}
+
+/// [`wake_project_daemon`] 的预算可注入版本。
+///
+/// 测试用它传一个**已过期**的预算：`ensure_running` 会在 spawn 之前就返回
+/// （「预算已花完」），因此测试不会真的起一个孤儿进程。
+pub(crate) fn wake_project_daemon_within(
+    project: &Path,
+    budget: std::time::Duration,
+) -> Result<bool, String> {
+    yi_agent_supervisors::daemon::ensure_running_until(
+        project,
+        &yi_agent_lifecycle::deadline::Deadline::after(budget),
+    )
+}
+
+/// 添加看板后等 daemon 就绪的预算。取 10s：`ensure_running` 自身的就绪等待通常
+/// 在 1s 内，但冷启动一个 daemon（首次解析清单、建库）会更久。这里不为它牺牲
+/// 交互延迟：超时也只是「这次没等到」，不影响已经落盘的装配结果。
+const DAEMON_WAKE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 全局开关当前是否打开。只写进 `added.json` 供排查，不参与决策。
 fn kanban_switch_on() -> bool {
@@ -452,6 +506,31 @@ mod tests {
         assert!(
             crate::kanban_install::installed_among(&projects_param(&json!({ "projects": [] })))
                 .is_empty()
+        );
+    }
+
+    /// 添加后必须**尝试**为该项目的 daemon 申请启动，否则看板进程永远没人拉起。
+    ///
+    /// 这条守的是「接线还在」：真正的进程拉起由 supervisor 的集成测试覆盖，
+    /// 这里只断言我们确实把请求交给了 `ensure_running`，且它的失败是可返回的
+    /// 错误、没有静默伪装成功。传一个**已过期**的预算让它不 spawn 任何进程。
+    /// 有人把 `wake_project_daemon_within` 改成空实现时，`is_err` 会变红。
+    #[test]
+    fn waking_a_daemon_surfaces_a_failure_instead_of_claiming_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let outcome =
+            crate::rpc::kanban::wake_project_daemon_within(&project, std::time::Duration::ZERO);
+
+        assert!(
+            outcome.is_err(),
+            "an exhausted budget must be reported, not turned into a fake success: {outcome:?}"
+        );
+        assert!(
+            outcome.unwrap_err().contains("budget"),
+            "the error should say the budget was spent, proving `ensure_running` was reached"
         );
     }
 

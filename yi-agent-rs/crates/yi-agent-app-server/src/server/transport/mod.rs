@@ -607,14 +607,10 @@ where
     //
     // 放在进入请求循环之前：`workspaces` 此刻已就绪，且一次启动只跑一次。清单
     // 的删除**不做原子性或重试**——它是幂等的，下次启动再扫一遍即可。
-    let mut orphan_projects: Vec<std::path::PathBuf> = workspaces
-        .list()
-        .into_iter()
-        .map(std::path::PathBuf::from)
-        .collect();
-    // 宿主自己的目录也算一个项目：改造前 `flags/set` 给宿主工作目录也部署过
-    // 清单，只扫登记表会漏掉它（`supervisor.rs` 的进程是它在拉起）。
-    orphan_projects.push(cfg.workdir.clone());
+    let orphan_projects = crate::kanban_rpc::sweep_targets(
+        workspaces.list().into_iter().map(std::path::PathBuf::from),
+        &cfg.workdir,
+    );
     let swept = crate::kanban_rpc::sweep_orphan_manifests(&orphan_projects);
     if !swept.is_empty() {
         tracing::info!(

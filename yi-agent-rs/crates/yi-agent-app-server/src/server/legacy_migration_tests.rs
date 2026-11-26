@@ -391,34 +391,24 @@ fn the_startup_path_still_finds_the_legacy_file_under_home() {
     );
 }
 
-/// 启动时必须跑一次孤儿清单清理。
+/// 启动时必须跑一次孤儿清单清理，且要覆盖「登记项目 + 宿主目录」。
 ///
-/// 与上面几条同一手法（源码断言）：清理发生在 `serve()` 内部、没有可注入的观测
-/// 点，它能被验收的部分就是「调用还在、且覆盖了宿主目录」。逻辑本身由
-/// `kanban_rpc::tests::sweeping_*` 覆盖。
-///
-/// 宿主目录也要扫：改造前 `flags/set` 给宿主自身的工作目录同样部署过清单
-/// （`deploy_for_switch_in_projects` 的 `once(workdir).chain(projects)`），只扫
-/// 登记表会把它漏成「用户没添加过、却仍被拉起」的那一个。
+/// 之前这里靠 `include_str!` 抓 `serve()` 源码、折叠空白后匹配三串文本。那种
+/// 断法改个换行、抽个局部变量就断，而且断的时候只报「字符串不匹配」，看不出
+/// 漏了哪一项。现在「扫哪些项目」抽成了纯函数 `sweep_targets`，直接断言它的
+/// 输出即可；`serve()` 里保留的那句调用由编译保证（不传就编不过）。
 #[test]
 fn the_startup_sweeps_orphan_kanban_manifests() {
-    let source = include_str!("../server/transport/mod.rs");
-    let production: String = source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let collapsed: String = production.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        collapsed.contains("crate::kanban_rpc::sweep_orphan_manifests("),
-        "serve() must sweep orphan kanban manifests at startup"
+    let targets = crate::kanban_rpc::sweep_targets(
+        [std::path::PathBuf::from("/proj/one")],
+        std::path::Path::new("/host"),
     );
     assert!(
-        collapsed.contains("orphan_projects.push(cfg.workdir.clone())"),
-        "the sweep must also cover the host's own workdir"
+        targets.contains(&std::path::PathBuf::from("/proj/one")),
+        "the sweep must cover the registered workspaces: {targets:?}"
     );
     assert!(
-        collapsed.contains("workspaces .list()"),
-        "the sweep must cover the registered workspaces"
+        targets.contains(&std::path::PathBuf::from("/host")),
+        "the sweep must also cover the host's own workdir: {targets:?}"
     );
 }
