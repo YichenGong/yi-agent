@@ -8954,6 +8954,32 @@ describe("App 灵动岛接线", () => {
     expect(reports().length).toBe(after);
   });
 
+  /**
+   * 握手读到「开关是开的」时，必须让**壳**把窗口建出来。
+   *
+   * 这是那条真实失败路径的另一半：窗口此前只在壳的 `setup` 里按**壳自己的**
+   * 读法建，而前端的开关值来自 **sidecar**。两个二进制独立构建，构建类型一
+   * 不一致（实测打包结果：壳是 release、随包 sidecar 是 dev），壳侧恒为关、
+   * 前端恒为开 ⇒ 启动时不建窗，岛要等用户手动拨一次开关才出现。用户看到的是
+   * 「有时候出现有时候不出现」。
+   *
+   * 判据放在这里而不是只放 Rust 单测：Rust 侧只能证明「模型到了就会建窗」，
+   * 前端这一环证明「启动后模型真的会到」。
+   */
+  it("asks the shell to create the island window when the handshake reads the flag on", async () => {
+    state.islandFlagEnabled = true;
+    await ready();
+    await waitFor(() =>
+      expect(
+        runtimeNative.calls.some(
+          (c) =>
+            c.cmd === "island_set_enabled" &&
+            (c.args as { enabled?: boolean }).enabled === true,
+        ),
+      ).toBe(true),
+    );
+  });
+
   it("tells Rust to create or destroy the window when the flag is toggled", async () => {
     // 握手读到的是关；用户随后在设置里拨开。
     state.islandFlagEnabled = false;
