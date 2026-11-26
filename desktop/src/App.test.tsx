@@ -9065,6 +9065,99 @@ describe("App 项目看板入口", () => {
     expect(screen.queryByText("打开看板")).toBeNull();
   });
 
+  it("在设置里拨开开关后，右键立刻长出「打开看板」，无需重启", async () => {
+    // 这条同时守着两个回归：
+    // 1. 拨完开关必须立刻重读「哪些项目装了看板」（不重启）。
+    // 2. 那次重读必须用**当前**的项目列表。`flagsCall` 的依赖数组是空的，
+    //    若 `refreshKanbanAdded` 闭包了渲染期的 `sess.groups`，它捕获的永远是
+    //    首帧那一版（那时分组还是空数组）——项目列表为空就不问宿主，
+    //    `kanbanAdded` 被清空，已添加的项目也会显示成「添加看板」。
+    state.kanbanFlagEnabled = false;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    // 拨之前：开关关着，没有看板项。
+    openGroupMenu("/proj");
+    expect(screen.queryByText("打开看板")).toBeNull();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // 在设置里拨开。
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: "superpowers_kanban 开关",
+    })) as HTMLInputElement;
+    fireEvent.click(checkbox);
+    // mock 宿主把新值写回，下一次 `flags/list` 读到的就是开。
+    state.kanbanFlagEnabled = true;
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual(
+        expect.objectContaining({ method: "flags/set" }),
+      ),
+    );
+    // 关键断言：拨开后那次重读真的把项目列表问出去了。
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "kanban/installed",
+        params: { projects: ["/proj"] },
+      }),
+    );
+
+    // 拨之后：入口已经在，且是「打开看板」而不是「添加看板」。
+    openGroupMenu("/proj");
+    await waitFor(() => expect(screen.queryByText("打开看板")).not.toBeNull());
+    expect(screen.queryByText("添加看板")).toBeNull();
+  });
+
+  it("打开项目看板时 kanban/board 点名该项目", async () => {
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
+    expect(await screen.findByText("项目卡")).toBeTruthy();
+    // 项目级看板必须点名项目；不点名就读到宿主自己的目录（永远 unavailable），
+    // 这正是用户反馈「点了看板永远是空板」的成因。
+    expect(clients[0].requests).toContainEqual({
+      method: "kanban/board",
+      params: { project: "/proj" },
+    });
+  });
+
+  it("看板打开时对应侧栏行标 aria-current，关闭后取消", async () => {
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    const row = () =>
+      document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
+    await waitFor(() => expect(row()).not.toBeNull());
+    expect(row()!.getAttribute("aria-current")).toBeNull();
+
+    fireEvent.click(row()!);
+    await waitFor(() => expect(row()!.getAttribute("aria-current")).toBe("page"));
+
+    fireEvent.click(screen.getByText("关闭看板"));
+    await waitFor(() => expect(row()!.getAttribute("aria-current")).toBeNull());
+  });
+
   it("打开项目看板后点另一条会话，直接看到会话内容", async () => {
     state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
