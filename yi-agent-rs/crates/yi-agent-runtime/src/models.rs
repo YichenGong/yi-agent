@@ -81,7 +81,11 @@ pub struct ModelEntry {
     #[serde(default)]
     pub context_length: Option<u32>,
     /// 单请求图片张数上限的探测结果；`None` = 从未探测（行为与探测上线前一致）。
-    /// 坏值按「未探测」处理，不让整条被跳过（见 `de_optional_limits`）。
+    ///
+    /// 两条宽容语义：整个 `limits` 不是对象 → 按「未探测」处理；对象内部某个
+    /// 字段类型写错 → 只降级该字段。两种情形都**不会**让整条模型被跳过
+    /// （见 `de_optional_limits` / `de_optional_u32` / `de_u64_lossy` /
+    /// `de_optional_string`）。
     #[serde(default, deserialize_with = "de_optional_limits")]
     pub limits: Option<ModelLimits>,
 }
@@ -150,7 +154,12 @@ impl ReasoningCapabilities {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelLimits {
     /// 探测得出的上限；`None` = 本轮探测没得出结论（见 `error`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 非数字值读作 `None`（只降级该字段，不让整条模型被跳过）。
+    #[serde(
+        default,
+        deserialize_with = "de_optional_u32",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_images: Option<u32>,
     /// 探测完成时间（Unix 秒）。坏值读作 0。
     #[serde(default, deserialize_with = "de_u64_lossy")]
@@ -255,6 +264,21 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|v| v.as_u64()).unwrap_or(0))
+}
+
+/// 非数字 / 负数 / 超出 `u32` → `None`。
+///
+/// 与 `de_u64_lossy` 同一条宽容口径：`limits` 对象内部某个字段类型写错，
+/// 只让**这个字段**降级，绝不把整条模型判为非法跳过——否则一个手写的
+/// `"max_images": "10"` 就会让清单里唯一那条模型消失。
+fn de_optional_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok()))
 }
 
 /// 非对象 / `null` → `None`；对象 → `Some(ReasoningCapabilities)`。
@@ -1588,47 +1612,112 @@ mod tests {
         assert!(caps.anthropic.is_none());
     }
 
+    /// 落盘再读回：三个字段都要原样存活。
+    ///
+    /// 只测解析（读）是不够的——`skip_serializing_if` / `deserialize_with` 这些
+    /// 属性一个看似无害的「整理」就能悄悄改掉写出或读回的形状，而下游（探测
+    /// 写回、投影裁剪）依赖的正是这个往返。
     #[test]
-    fn limits_roundtrip_and_bad_values_read_as_unprobed() {
-        // 正常值
-        let raw = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
-            "limits":{"max_images":10,"probed_at":42}}]}"#;
+    fn limits_survive_a_disk_roundtrip() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("models.json");
-        std::fs::write(&path, raw).unwrap();
-        let catalog = load_catalog_from(&path);
+        let catalog = ModelCatalog {
+            models: vec![ModelEntry {
+                limits: Some(ModelLimits {
+                    max_images: Some(10),
+                    probed_at: 42,
+                    error: Some("x".into()),
+                }),
+                ..entry("A")
+            }],
+            default_model: Some("A".into()),
+            subagent_model: None,
+        };
+        save_catalog_to(&path, &catalog).unwrap();
+        let landed = load_catalog_from(&path);
+        let limits = landed.models[0]
+            .limits
+            .as_ref()
+            .expect("limits must survive save -> load");
+        assert_eq!(limits.max_images, Some(10));
+        assert_eq!(limits.probed_at, 42);
+        assert_eq!(limits.error.as_deref(), Some("x"));
+    }
+
+    /// 探测失败形态（`max_images` 缺省、`error` 有值）的写出形状。
+    ///
+    /// 两条相反的要求同时被钉住：`max_images` 为 `None` 时**必须省略**（旧文件
+    /// 的重写字节不变），而 `error` 有值时**必须写出**（否则失败原因丢了）。
+    #[test]
+    fn an_absent_max_images_is_omitted_but_error_is_written() {
+        let catalog = ModelCatalog {
+            models: vec![ModelEntry {
+                limits: Some(ModelLimits {
+                    max_images: None,
+                    probed_at: 7,
+                    error: Some("HTTP 401".into()),
+                }),
+                ..entry("A")
+            }],
+            default_model: Some("A".into()),
+            subagent_model: None,
+        };
+        let value = serde_json::to_value(&catalog).unwrap();
+        let limits = &value["models"][0]["limits"];
+        assert!(
+            limits.get("max_images").is_none(),
+            "max_images must be omitted when None, got {limits}"
+        );
+        assert_eq!(limits["error"], serde_json::json!("HTTP 401"));
+        assert_eq!(limits["probed_at"], serde_json::json!(7));
+    }
+
+    /// 对象**内部**字段类型错误时，只降级该字段，不让整条落空。
+    ///
+    /// 这是与 `de_u64_lossy` / `de_optional_string` 同一套宽容口径：`max_images`
+    /// 若是坏类型，只有它自己变 `None`；`probed_at` 坏变 0；`error` 坏变 `None`。
+    /// 整条模型必须存活（若它是唯一一条，否则 `load_catalog_from` 会返回空清单）。
+    #[test]
+    fn a_bad_field_inside_limits_degrades_that_field_not_the_entry() {
+        let json = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
+            "limits":{"max_images":"10","probed_at":"x","error":7}}]}"#;
+        let catalog = parse_catalog(json, Path::new("x")).unwrap();
+        assert_eq!(
+            catalog.models.len(),
+            1,
+            "entry must survive a wrong-typed inner field"
+        );
         let limits = catalog.models[0]
             .limits
             .as_ref()
-            .expect("limits must parse");
-        assert_eq!(limits.max_images, Some(10));
-        assert_eq!(limits.probed_at, 42);
-        assert_eq!(limits.error, None);
-
-        // 探测失败：max_images 无、error 有
-        let raw = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
-            "limits":{"probed_at":7,"error":"HTTP 401"}}]}"#;
-        std::fs::write(&path, raw).unwrap();
-        let limits = load_catalog_from(&path).models[0].limits.clone().unwrap();
-        assert_eq!(limits.max_images, None);
-        assert_eq!(limits.error.as_deref(), Some("HTTP 401"));
+            .expect("the object itself is valid, so limits must exist");
+        assert_eq!(
+            limits.max_images, None,
+            "a non-numeric max_images must degrade to None"
+        );
+        assert_eq!(
+            limits.probed_at, 0,
+            "a non-numeric probed_at must read as 0"
+        );
+        assert_eq!(limits.error, None, "a non-string error must read as None");
     }
 
     #[test]
     fn limits_with_non_object_value_read_as_unprobed_not_dropped() {
         // 坏值不能让整条模型被跳过（对齐 reasoning_capabilities 的宽容语义）。
-        let raw = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
-            "limits":"nope"}]}"#;
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("models.json");
-        std::fs::write(&path, raw).unwrap();
-        let catalog = load_catalog_from(&path);
-        assert_eq!(
-            catalog.models.len(),
-            1,
-            "model entry must survive a bad limits value"
-        );
-        assert_eq!(catalog.models[0].limits, None);
+        // `null` 单列一次：它是最可能的手写/清空形态，且 `Option` +
+        // `deserialize_with` 的组合在它上面行为最微妙。
+        for raw in [r#""nope""#, r#"[]"#, r#"42"#, r#"null"#] {
+            let json = format!(
+                r#"{{"models":[{{"name":"A","provider":"openai","api_url":"https://a","model":"m","limits":{raw}}}]}}"#
+            );
+            let catalog = parse_catalog(&json, Path::new("x")).unwrap();
+            assert_eq!(catalog.models.len(), 1, "entry must survive: {raw}");
+            assert!(
+                catalog.models[0].limits.is_none(),
+                "a non-object limits must read as unprobed: {raw}"
+            );
+        }
     }
 
     #[test]
