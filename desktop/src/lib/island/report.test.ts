@@ -2,15 +2,17 @@ import { describe, expect, it } from "vitest";
 import { islandModelsEqual } from "./report";
 import type { IslandModel } from "./model";
 
-const empty: IslandModel = { running: [], finished: [], finishedOverflow: 0 };
+const empty: IslandModel = { awaiting: [], running: [], finished: [], finishedOverflow: 0 };
 
 const withOneRunning: IslandModel = {
+  awaiting: [],
   running: [{ threadId: "a", title: "A" }],
   finished: [],
   finishedOverflow: 0,
 };
 
 const withOneFinished: IslandModel = {
+  awaiting: [],
   running: [],
   finished: [{ threadId: "a", title: "A", outcome: "completed", completedAt: 100 }],
   finishedOverflow: 0,

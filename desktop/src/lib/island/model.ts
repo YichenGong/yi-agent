@@ -20,7 +20,15 @@ export interface IslandRunning {
   title: string;
 }
 
+export interface IslandAwaiting {
+  threadId: string;
+  title: string;
+  /** 开始等的时刻（epoch 毫秒），排序用：卡得最久的在最上面。 */
+  awaitingSince: number;
+}
+
 export interface IslandModel {
+  awaiting: IslandAwaiting[];
   running: IslandRunning[];
   finished: IslandFinished[];
   /** 超过 {@link ISLAND_MAX_FINISHED} 的条数，渲染成「还有 N 个」。 */
@@ -36,6 +44,14 @@ export interface IslandInput {
   /** `null` = 服务端没给状态，按 completed 显示（不谎报失败）。 */
   outcome: IslandOutcome | null;
   completedAt: number;
+  /**
+   * 有审批请求在等用户决定时，记「何时开始等」的本地毫秒时间；否则 `null`。
+   *
+   * 判据用它而不是 `status === "awaiting_approval"`：状态帧与审批请求是两个
+   * 来源，状态可能先到（那一刻点进去还没有审批框）。以请求为准才能保证
+   * 「岛上说有事、点进去就真有事」。
+   */
+  awaitingSince: number | null;
 }
 
 /** 完成列表最多显示几条。设计文档 §4.3。 */
@@ -56,22 +72,32 @@ export const ISLAND_WIDTH_PX = 472;
 /**
  * 从扁平输入推导显示模型。
  *
- * 两条判据与侧栏徽标逐字一致（`App.tsx:3113`）：两处语义必须相同，否则用户会
- * 看到「侧栏有蓝点但岛上没有」。
+ * 三条判据互斥，与侧栏徽标的语义对齐：两处必须相同，否则用户会看到「侧栏有
+ * 蓝点但岛上没有」。等审批优先吸收一条会话——它同一时刻只有一个真实状态。
  */
 export function buildIslandModel(
   inputs: readonly IslandInput[],
   currentId: string | null,
 ): IslandModel {
+  const awaiting: IslandAwaiting[] = [];
   const running: IslandRunning[] = [];
   const finished: IslandFinished[] = [];
 
   for (const input of inputs) {
-    // 严格 running：awaiting_approval 在等人，没在干活（`lib/runningSessions.ts:12`）。
+    // 等审批优先吸收这条会话：一条会话同一时刻只有一个真实状态，
+    // 三处都显示会让人以为是三个任务（spec §4.2）。
+    if (input.awaitingSince !== null) {
+      awaiting.push({
+        threadId: input.threadId,
+        title: input.title,
+        awaitingSince: input.awaitingSince,
+      });
+      continue;
+    }
     if (input.status === "running") {
       running.push({ threadId: input.threadId, title: input.title });
     }
-    // 当前会话跑完不算「待关注」：用户正看着。
+    // 当前会话跑完不算「待关注」：用户正看着。等审批不受这条约束（决策 7）。
     if (input.unread && input.threadId !== currentId) {
       finished.push({
         threadId: input.threadId,
@@ -82,21 +108,40 @@ export function buildIslandModel(
     }
   }
 
+  // 卡得最久的在最上面；同值按 id，保证同一状态永远产出同一顺序。
+  awaiting.sort((a, b) =>
+    a.awaitingSince !== b.awaitingSince
+      ? a.awaitingSince - b.awaitingSince
+      : a.threadId < b.threadId
+        ? -1
+        : a.threadId > b.threadId
+          ? 1
+          : 0,
+  );
   // 稳定排序：运行中按 id。不能按状态变化重排，否则轮播顺序会跳（§4.3）。
   running.sort((a, b) => (a.threadId < b.threadId ? -1 : a.threadId > b.threadId ? 1 : 0));
   // 完成按时间倒序：最近的在最上面。
   finished.sort((a, b) => b.completedAt - a.completedAt);
 
-  const overflow = Math.max(0, finished.length - ISLAND_MAX_FINISHED);
+  // 共用配额，等审批先占位：审批永远不被挤掉，只可能挤掉已完成。
+  const awaitingShown = awaiting.slice(0, ISLAND_MAX_FINISHED);
+  const remaining = Math.max(0, ISLAND_MAX_FINISHED - awaitingShown.length);
+  const overflow =
+    awaiting.length - awaitingShown.length + Math.max(0, finished.length - remaining);
 
   return {
+    awaiting: awaitingShown,
     running,
-    finished: finished.slice(0, ISLAND_MAX_FINISHED),
+    finished: finished.slice(0, remaining),
     finishedOverflow: overflow,
   };
 }
 
 /** 空模型 = 浮窗该完全隐藏（设计文档 §2「空闲完全隐藏」）。 */
 export function islandModelIsEmpty(model: IslandModel): boolean {
-  return model.running.length === 0 && model.finished.length === 0;
+  return (
+    model.awaiting.length === 0 &&
+    model.running.length === 0 &&
+    model.finished.length === 0
+  );
 }

@@ -8910,6 +8910,7 @@ describe("App 灵动岛接线", () => {
     await waitFor(() => expect(reports().length).toBeGreaterThan(0));
     const last = reports()[reports().length - 1];
     expect(last).toEqual({
+      awaiting: [],
       running: [{ threadId: "t1", title: "one" }],
       finished: [],
       finishedOverflow: 0,
