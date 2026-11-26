@@ -121,6 +121,79 @@ pub(crate) async fn handle(
                 }
             }
         }
+        // 移除单个项目的看板。写操作，需要 Control；与 add 同样只在 dev 开放。
+        //
+        // 有卡在跑就拒绝：中断正在干活的会话是用户不想要的结果，宁可让他先处理完。
+        // 卡片数据、`board.json`、`inbox/` 一律不动，只删记录与清单。
+        "kanban/remove" => {
+            if state.client_scope < crate::protocol::Scope::Control {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::insufficient_scope(
+                            crate::protocol::Scope::Control,
+                        ),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            if yi_agent_flags::build_kind() != "dev" {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::method_not_found("kanban/remove"),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let Some(project) = req.params.get("project").and_then(|v| v.as_str()) else {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::invalid_params("`project` is required"),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            };
+            // 查一次板面：只有查得到才需要判断「有没有卡在跑」。
+            // 查不到有两种原因（进程没起 / 清单已不在），两者都意味着此刻不可能有卡
+            // 在这个项目里被推进——看板进程是唯一的推进者。
+            let payload = crate::kanban_rpc::board_payload_for(
+                state.theme_handle.workdir(),
+                Some(Path::new(project)),
+                BOARD_TIMEOUT,
+            );
+            let board = (payload.get("state").and_then(|v| v.as_str()) == Some("ok"))
+                .then(|| payload.get("board").cloned())
+                .flatten();
+            match uninstall_project(Path::new(project), board.as_ref()) {
+                Ok(()) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        ok_response(id, serde_json::json!({ "ok": true })),
+                    )
+                    .await?
+                }
+                Err(error) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, crate::protocol::RpcError::internal(error)),
+                    )
+                    .await?
+                }
+            }
+        }
         // 看板：一次取全部卡片，列映射交给前端。
         //
         // 应答永远是 `ok` 信封，`state` 字段区分 `ok` / `unavailable`：
@@ -175,6 +248,54 @@ fn kanban_switch_on() -> bool {
             .0
         })
         .unwrap_or(false)
+}
+
+/// 板面里 `state == "running"` 的卡的展示名：优先 `title`，缺省退回 `id`。
+///
+/// 判据刻意只取 `Running`：`Queued` 的卡没占并发槽位，移除后它们随数据留着、
+/// 重新添加时继续排队，不会丢任何工作。只有 `Running` 意味着有会话正在这个项目
+/// 里干活，中断它就是真的打断产出。
+pub(crate) fn running_card_titles(board: &serde_json::Value) -> Vec<String> {
+    board
+        .get("cards")
+        .and_then(|value| value.as_array())
+        .map(|cards| {
+            cards
+                .iter()
+                .filter(|card| card.get("state").and_then(|v| v.as_str()) == Some("running"))
+                .map(|card| {
+                    card.get("title")
+                        .and_then(|v| v.as_str())
+                        .filter(|title| !title.trim().is_empty())
+                        .map(str::to_string)
+                        .or_else(|| card.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                        .unwrap_or_else(|| "(未命名卡)".to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 移除一个项目的看板。`board` 为 `None` 表示查不到板面（进程没在跑）。
+///
+/// 有 `Running` 卡时**拒绝**并返回点名它们的错误，不落任何盘；否则删清单、
+/// 删记录，**不碰** `board.json` 与卡片。
+pub(crate) fn uninstall_project(
+    project: &Path,
+    board: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    if let Some(board) = board {
+        let running = running_card_titles(board);
+        if !running.is_empty() {
+            return Err(format!(
+                "还有 {} 张卡在运行：{}。请先让它们结束再移除看板。",
+                running.len(),
+                running.join("、")
+            ));
+        }
+    }
+    crate::kanban_rpc::remove_supervisor_manifest(project)?;
+    crate::kanban_install::unmark_added(project)
 }
 
 /// 从请求里取项目根。缺省/空串/非字符串都当作「没说」，回退到宿主目录。///
@@ -312,5 +433,81 @@ mod tests {
 
         assert!(outcome.is_err());
         assert!(!crate::kanban_install::is_added(&project));
+    }
+
+    /// 板面里有 running 卡时，取出它们的标题（`title` 缺省时退回 `id`）。
+    #[test]
+    fn running_cards_are_reported_by_title() {
+        let board = serde_json::json!({
+            "cards": [
+                { "id": "c1", "title": "写文档", "state": "running" },
+                { "id": "c2", "title": "排队中", "state": "queued" },
+                { "id": "c3", "state": "running" },
+            ]
+        });
+        assert_eq!(
+            running_card_titles(&board),
+            vec!["写文档".to_string(), "c3".to_string()]
+        );
+    }
+
+    /// 有卡在跑 → 拒绝移除，且清单与记录都还在。
+    #[test]
+    fn removing_with_a_running_card_is_refused_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-kanban");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        crate::rpc::kanban::install_project(dir.path(), &bin).unwrap();
+        let board = serde_json::json!({
+            "cards": [{ "id": "c1", "title": "正在跑", "state": "running" }]
+        });
+
+        let error = uninstall_project(dir.path(), Some(&board)).unwrap_err();
+
+        assert!(error.contains("正在跑"), "错误里必须点名卡：{error}");
+        assert!(crate::kanban_install::is_added(dir.path()));
+        assert!(
+            yi_agent_supervisors::supervisor::Layout::for_workdir(dir.path())
+                .manifests_dir()
+                .join("superpowers-kanban.json")
+                .exists()
+        );
+    }
+
+    /// 没有 running 卡 → 成功移除，且看板数据逐字节不变。
+    #[test]
+    fn removing_without_running_cards_keeps_the_board_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-kanban");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        crate::rpc::kanban::install_project(dir.path(), &bin).unwrap();
+        let board_path = crate::kanban_install::added_path(dir.path())
+            .parent()
+            .unwrap()
+            .join("board.json");
+        let original = "{\"cards\":[{\"id\":\"c1\",\"title\":\"已完成\",\"state\":\"done\"}],\"next_order\":1}"
+            .as_bytes();
+        std::fs::write(&board_path, original).unwrap();
+        let board = serde_json::json!({
+            "cards": [{ "id": "c1", "title": "已完成", "state": "done" }]
+        });
+
+        uninstall_project(dir.path(), Some(&board)).unwrap();
+
+        assert!(!crate::kanban_install::is_added(dir.path()));
+        assert_eq!(std::fs::read(&board_path).unwrap(), original);
+    }
+
+    /// 看板进程没起来（查询不到板面）时要能移除——它不可能有卡在跑。
+    #[test]
+    fn removing_works_when_the_board_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-kanban");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        crate::rpc::kanban::install_project(dir.path(), &bin).unwrap();
+
+        uninstall_project(dir.path(), None).unwrap();
+
+        assert!(!crate::kanban_install::is_added(dir.path()));
     }
 }
