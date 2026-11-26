@@ -37,8 +37,19 @@ pub struct IslandRunning {
     pub title: String,
 }
 
+/// 一条等待用户决定的会话。`awaiting_since` 只用于排序，Rust 侧不解释它。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IslandAwaiting {
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    pub title: String,
+    #[serde(rename = "awaitingSince")]
+    pub awaiting_since: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandModel {
+    pub awaiting: Vec<IslandAwaiting>,
     pub running: Vec<IslandRunning>,
     pub finished: Vec<IslandFinished>,
     #[serde(rename = "finishedOverflow")]
@@ -48,7 +59,7 @@ pub struct IslandModel {
 impl IslandModel {
     /// 空模型 = 该把窗口藏起来。
     fn is_empty(&self) -> bool {
-        self.running.is_empty() && self.finished.is_empty()
+        self.awaiting.is_empty() && self.running.is_empty() && self.finished.is_empty()
     }
 }
 
@@ -338,6 +349,7 @@ pub fn island_state<R: tauri::Runtime>(
         .try_state::<IslandSnapshot>()
         .map(|snapshot| snapshot.current())
         .unwrap_or(IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 0,
@@ -368,6 +380,7 @@ pub fn island_set_enabled<R: tauri::Runtime>(
         // 而岛的窗口已经不存在了。
         if let Some(snapshot) = app.try_state::<IslandSnapshot>() {
             snapshot.record(&IslandModel {
+                awaiting: vec![],
                 running: vec![],
                 finished: vec![],
                 finished_overflow: 0,
@@ -383,6 +396,7 @@ pub struct IslandSnapshot(std::sync::Mutex<IslandModel>);
 impl IslandSnapshot {
     pub fn new() -> Self {
         Self(std::sync::Mutex::new(IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 0,
@@ -402,6 +416,7 @@ impl IslandSnapshot {
         match self.0.lock() {
             Ok(guard) => guard.clone(),
             Err(_) => IslandModel {
+                awaiting: vec![],
                 running: vec![],
                 finished: vec![],
                 finished_overflow: 0,
@@ -433,6 +448,7 @@ mod tests {
     fn the_snapshot_hands_back_the_latest_model() {
         let snapshot = IslandSnapshot::new();
         snapshot.record(&IslandModel {
+            awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "a".into(),
                 title: "A".into(),
@@ -497,6 +513,7 @@ mod tests {
         apply_model(
             app.handle(),
             IslandModel {
+                awaiting: vec![],
                 running: vec![IslandRunning {
                     thread_id: "a".into(),
                     title: "A".into(),
@@ -524,6 +541,7 @@ mod tests {
         apply_model(
             app.handle(),
             IslandModel {
+                awaiting: vec![],
                 running: vec![],
                 finished: vec![],
                 finished_overflow: 0,
@@ -536,9 +554,38 @@ mod tests {
         );
     }
 
+    /// 只有等审批时岛必须可见：这是本次功能的全部意义。
+    #[test]
+    fn awaiting_alone_is_not_empty() {
+        let model = IslandModel {
+            awaiting: vec![IslandAwaiting {
+                thread_id: "a".into(),
+                title: "A".into(),
+                awaiting_since: 1000,
+            }],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        };
+        assert!(!model.is_empty());
+    }
+
+    /// 前端推来的 JSON 必须能反序列化：字段名以 `awaitingSince` 上线。
+    #[test]
+    fn awaiting_deserialises_from_the_frontend_shape() {
+        let json = r#"{
+            "awaiting":[{"threadId":"a","title":"A","awaitingSince":1000}],
+            "running":[],"finished":[],"finishedOverflow":0
+        }"#;
+        let model: IslandModel = serde_json::from_str(json).expect("must parse");
+        assert_eq!(model.awaiting.len(), 1);
+        assert_eq!(model.awaiting[0].awaiting_since, 1000);
+    }
+
     #[test]
     fn an_empty_model_is_empty() {
         let model = IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 0,
@@ -549,6 +596,7 @@ mod tests {
     #[test]
     fn running_alone_is_not_empty() {
         let model = IslandModel {
+            awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "a".into(),
                 title: "A".into(),
@@ -564,6 +612,7 @@ mod tests {
     #[test]
     fn overflow_without_rows_is_still_empty() {
         let model = IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 2,
@@ -620,6 +669,7 @@ mod tests {
         assert!(!snapshot.contains("t1"));
 
         snapshot.record(&IslandModel {
+            awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "t1".into(),
                 title: "A".into(),
@@ -639,6 +689,7 @@ mod tests {
 
         // 模型换掉后旧 id 失效：点的应该是「现在看到的」那一条。
         snapshot.record(&IslandModel {
+            awaiting: vec![],
             running: vec![],
             finished: vec![],
             finished_overflow: 0,
