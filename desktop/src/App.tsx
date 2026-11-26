@@ -4399,7 +4399,7 @@ export default function App() {
                     */}
                     {panelActiveProcesses > 0 ? (
                       <>
-                        {panelActiveChildren > 0 && (
+                        {panelRailRows.length > 0 && (
                           <span aria-hidden="true" className="text-fg-faint">
                             ·
                           </span>

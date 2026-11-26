@@ -411,7 +411,7 @@ export function ProcessDetail({
                   type="button"
                   onClick={confirmKill}
                   disabled={killing}
-                  className="rounded bg-trace-danger px-2 py-1 text-xs text-white disabled:cursor-not-allowed disabled:opacity-70"
+                  className="rounded bg-trace-danger px-2 py-1 text-xs font-medium text-surface disabled:cursor-not-allowed disabled:opacity-70"
                 >
                   {killing ? "终止中…" : "确认终止"}
                 </button>
