@@ -127,6 +127,7 @@ impl Host {
             git_diff: &self.git_diff,
             workspaces: &self.workspaces,
             live_side_parents: None,
+            live_sessions: None,
             build_agent,
             #[cfg(test)]
             before_prompt_send: None,

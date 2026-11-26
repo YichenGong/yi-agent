@@ -1290,6 +1290,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 shell_authorization: None,
                 client_scope: Scope::Admin,
                 live_side_parents: None,
+                live_sessions: None,
                 cfg: &cfg,
                 theme_handle: &theme,
                 models_path: &models_path,

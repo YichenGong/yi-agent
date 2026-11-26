@@ -93,6 +93,9 @@ pub(crate) async fn start_thread_core(
     // 宿主级「本进程正在驱动的父会话」表。`None` = 该宿主没有旁问能力(测试里
     // 的裸装配、开关关闭的宿主)；那时既不发布也不登记，与旁问不存在时逐字一致。
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
+    // 宿主级活会话表。`None` = 该宿主不支持探测热生效（裸装配的测试）；那时
+    // 不登记，探测只广播不投递，与热生效上线前逐字一致。
+    live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
 ) -> anyhow::Result<()> {
     let thread_store = Arc::new(crate::thread_store::ThreadStore::new(Path::new(cwd)));
 
@@ -178,7 +181,7 @@ pub(crate) async fn start_thread_core(
         pin_seq: None,
         driver_project: driver_project.map(str::to_string),
         driver_ref: driver_ref.map(str::to_string),
-        model_ref,
+        model_ref: model_ref.clone(),
         reasoning_effort: None,
         tag: None,
         // 新会话默认开启跨轮保留(与 `ThreadMeta` 的缺省语义一致)。
@@ -263,6 +266,19 @@ pub(crate) async fn start_thread_core(
         )
     });
 
+    // 登记到活会话表，供后台探测把新探测出的图片上限投递进来。放在
+    // `insert` 之前与 `side_source` 同理：表一出现，`thread/start` 的响应就
+    // 返回了，此刻探测就可能命中本会话。`LiveSessionRegistration::drop` 负责
+    // 在会话退出时摘除，故这里不需要任何清理路径。
+    let live_session = live_sessions.map(|sessions| {
+        crate::live_sessions::LiveSessionRegistration::install(
+            Arc::clone(sessions),
+            thread_id.clone(),
+            model_ref.clone(),
+            session_tx.clone(),
+        )
+    });
+
     threads.insert(
         thread_id.clone(),
         ThreadSession {
@@ -281,6 +297,7 @@ pub(crate) async fn start_thread_core(
             subagent_tx,
             writer_lock,
             side_source: side_source.clone(),
+            live_session,
         },
     );
 

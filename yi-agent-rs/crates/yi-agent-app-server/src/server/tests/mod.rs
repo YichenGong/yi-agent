@@ -109,6 +109,54 @@ impl yi_agent_core::Provider for RecordingProvider {
     }
 }
 
+/// 每次对话请求到的图片块数，按调用顺序记录。
+///
+/// 用来断言「下一轮请求真的按新上限裁剪」——只看 agent 的配置字段是不够的，
+/// 那个字段对了但请求体没跟着变，用户照样会被上游拒。
+struct ImageCountingProvider {
+    counts: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for ImageCountingProvider {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
+        // 标题生成那次调用与图片无关，别让它污染计数。
+        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
+            return Ok(futures::stream::iter(vec![
+                E::TextDelta("t".into()),
+                E::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ])
+            .boxed());
+        }
+        let images = req
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|block| matches!(block, yi_agent_core::ContentBlock::Image { .. }))
+            .count();
+        self.counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(images);
+        Ok(futures::stream::iter(vec![
+            E::TextDelta("ok".into()),
+            E::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ])
+        .boxed())
+    }
+}
+
 struct CapturingProvider {
     prompts: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -347,7 +395,7 @@ impl yi_agent_core::Provider for CheckpointProvider {
     }
 }
 
-fn test_hub<W>(
+pub(crate) fn test_hub<W>(
     writer: W,
 ) -> (
     Arc<crate::broadcast::Broadcaster>,
@@ -2245,6 +2293,7 @@ fn tick_test_session(project: &Path, thread_id: &str, status: ThreadStatus) -> T
         status: Arc::new(StdMutex::new(status)),
         subagent_tx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0,
         writer_lock: None,
+        live_session: None,
     }
 }
 
@@ -3336,7 +3385,7 @@ mod lead;
 #[cfg(test)]
 mod management;
 #[cfg(test)]
-mod model_settings;
+pub(crate) mod model_settings;
 #[cfg(test)]
 mod process;
 #[cfg(test)]

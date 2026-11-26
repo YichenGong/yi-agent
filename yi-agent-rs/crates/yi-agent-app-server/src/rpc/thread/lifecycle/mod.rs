@@ -167,6 +167,7 @@ pub(crate) async fn handle(
                 Vec::new(),
                 state.live_settings,
                 state.live_side_parents,
+                state.live_sessions,
             )
             .await
             {

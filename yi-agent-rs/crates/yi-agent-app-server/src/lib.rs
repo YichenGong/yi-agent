@@ -20,6 +20,7 @@ pub(crate) mod lead_index;
 pub(crate) mod lead_loop;
 pub mod lead_memory;
 pub(crate) mod legacy_compat;
+pub mod live_sessions;
 pub mod mcp_rpc;
 pub mod model_rpc;
 pub mod onboarding_rpc;

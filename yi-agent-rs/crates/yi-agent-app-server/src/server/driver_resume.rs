@@ -332,6 +332,17 @@ where
             )
         });
 
+        // 登记到活会话表，供后台探测把新探测出的图片上限投递进来。与
+        // `side_source` 同在 `insert` 之前：表一出现就可能被探测命中。
+        let live_session = self.live_sessions.map(|sessions| {
+            crate::live_sessions::LiveSessionRegistration::install(
+                Arc::clone(sessions),
+                thread_id.to_string(),
+                loaded.meta.model_ref.clone(),
+                session_tx.clone(),
+            )
+        });
+
         self.threads.insert(
             thread_id.to_string(),
             ThreadSession {
@@ -352,6 +363,7 @@ where
                 writer_lock,
                 // 准入许可随 turn 生命周期管理；驱动会话起会话时尚未申请。
                 side_source: side_source.clone(),
+                live_session,
             },
         );
 

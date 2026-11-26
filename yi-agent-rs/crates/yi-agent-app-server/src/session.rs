@@ -123,6 +123,17 @@ pub enum SessionCommand {
     ReloadMcp {
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// 后台探测出新图片张数上限后，让本会话在下一个轮次边界采用它。
+    ///
+    /// **没有 `reply`**：这条命令由探测任务投递，没有调用方在等结果，也不该
+    /// 因为会话正忙而让谁拿到一个永远不会被读取的回执。
+    ///
+    /// 与 [`SessionCommand::SetReasoningEffort`] 同构：上限不烤进 provider
+    /// （URL / key / model 都未变），故复用当前 provider 重建 agent。
+    HotApplyImageLimit {
+        /// 上游允许的单请求图片张数。
+        max_images: u32,
+    },
 }
 
 impl SessionCommand {
@@ -141,6 +152,9 @@ impl SessionCommand {
             | Self::ReloadMcp { reply } => {
                 let _ = reply.send(Err(error));
             }
+            // 没有回执可送：静默丢弃。图片上限是尽力而为的改进，落盘失败或
+            // 已有命令排队时跳过它，比让探测任务拿一个不存在的回执要好。
+            Self::HotApplyImageLimit { .. } => {}
         }
     }
 }
@@ -200,6 +214,13 @@ pub struct ThreadSession {
     /// 于是不会有「开关关了但表里还有条目」这种状态。
     #[allow(dead_code)]
     pub(crate) side_source: Option<Arc<crate::side_conversation::LiveParentSource>>,
+    /// 本会话在宿主活会话表里的登记，供后台探测投递「图片上限热生效」。
+    ///
+    /// 与 `side_source` 同为纯 RAII 字段：它必须活到会话退出为止，drop 时按
+    /// 指针比较把自己摘掉（不会误删后来重建者装上的那份）。没有读取方——读它
+    /// 的是 `LiveSessions`。宿主不支持热生效时恒 `None`。
+    #[allow(dead_code)]
+    pub(crate) live_session: Option<Arc<crate::live_sessions::LiveSessionRegistration>>,
 }
 
 impl ThreadSession {
@@ -239,8 +260,17 @@ mod tests {
             SessionCommand::ReloadMcp { .. } | SessionCommand::PauseWriter { .. } => {
                 panic!("expected Clear")
             }
+            SessionCommand::HotApplyImageLimit { .. } => panic!("expected Clear"),
         }
         assert_eq!(answer.await.unwrap(), Ok(()));
+    }
+
+    /// 后台投递的热生效命令没有回执通道，`refuse` 必须能安全吞掉它。
+    #[test]
+    fn refusing_a_hot_apply_command_is_silent_and_does_not_panic() {
+        // 没有 reply 可回，只能断言「不 panic」——这正是它的语义。
+        SessionCommand::HotApplyImageLimit { max_images: 10 }
+            .refuse("turn could not be saved".into());
     }
 
     #[tokio::test]
