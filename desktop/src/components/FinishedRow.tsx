@@ -37,6 +37,9 @@ export function FinishedRow({
       iconClassName={OUTCOME_COLOR[item.outcome]}
       title={item.title}
       meta={relativeTime(item.completedAt, now)}
+      // 相对时间每分钟变一次，进了可访问名会让读屏反复重播整表。
+      // 与等审批的固定标签「待审批」刻意相反，见 `IslandRow` 的参数说明。
+      ariaMetaHidden
       testId="island-finished-row"
       threadId={item.threadId}
       onOpen={onOpen}

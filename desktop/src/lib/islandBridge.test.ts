@@ -105,7 +105,12 @@ describe("collectIslandInputs", () => {
     const store = new ThreadStore();
     store.setApproval(approval("perm-1", "a"));
     const inputs = collectIslandInputs([group([summary("a", "重构登录")])], [], store);
-    expect(inputs[0].awaitingSince).not.toBeNull();
+    // 必须与 store 里的值相等，而不是「不为 null」：后者分不出真透传与本函数
+    // 就地造的 `Date.now()`。造出来的值每帧都变，`islandModelsEqual` 的去抖
+    // 就永不生效，等于每帧上报一次并让岛上排序抖动。
+    const since = store.peek("a")!.awaitingSince;
+    expect(since).not.toBeNull();
+    expect(inputs[0].awaitingSince).toBe(since);
   });
 
   it("reports null when no approval is waiting", () => {

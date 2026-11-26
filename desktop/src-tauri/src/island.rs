@@ -429,6 +429,7 @@ impl IslandSnapshot {
             return false;
         };
         guard.running.iter().any(|r| r.thread_id == thread_id)
+            || guard.awaiting.iter().any(|a| a.thread_id == thread_id)
             || guard.finished.iter().any(|f| f.thread_id == thread_id)
     }
 }
@@ -442,6 +443,45 @@ impl Default for IslandSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 等审批行也是可点的（决策 6：与完成项同一条路径），所以快照校验必须认它。
+    /// 不认的后果是 `island_open_thread` 返回 `unknown thread`，而浮窗侧
+    /// `.catch(() => {})` 静默吞掉——用户点了像坏了一样，比不显示更糟。
+    #[test]
+    fn the_snapshot_accepts_an_awaiting_thread() {
+        let snapshot = IslandSnapshot::new();
+        snapshot.record(&IslandModel {
+            awaiting: vec![IslandAwaiting {
+                thread_id: "p1".into(),
+                title: "P".into(),
+                awaiting_since: 1000,
+            }],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+        assert!(
+            snapshot.contains("p1"),
+            "an awaiting thread is in the model the window shows, so it must pass the gate"
+        );
+    }
+
+    /// 反向：不在模型里的 id 仍要拒绝，守卫不能退化成「永远放行」。
+    #[test]
+    fn the_snapshot_rejects_an_unknown_thread() {
+        let snapshot = IslandSnapshot::new();
+        snapshot.record(&IslandModel {
+            awaiting: vec![IslandAwaiting {
+                thread_id: "p1".into(),
+                title: "P".into(),
+                awaiting_since: 1000,
+            }],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+        assert!(!snapshot.contains("other"));
+    }
 
     /// 浮窗加载后主动拉取：返回的必须是最新记录的那一版，而不是空模型。
     #[test]
