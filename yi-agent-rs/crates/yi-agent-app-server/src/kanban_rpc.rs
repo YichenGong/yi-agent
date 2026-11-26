@@ -92,13 +92,56 @@ pub(crate) fn board_payload_for(
     }
 }
 
+/// 探测一个项目的看板进程：区分「没有在跑」与「问了但没答上」。
+///
+/// [`board_payload_for`] 把两者都压成 `unavailable`，这对只读面板是对的（都没板
+/// 可看），但对**移除**是危险的错误合并：清单不存在或进程没起时确实没有卡在跑，
+/// 可以放心移除；而 socket 连上了却超时，说明进程**正忙着**，此刻删清单会让监督
+/// 器停掉一个正在干活的看板，恰好打断用户要保住的产出。超时更容易发生在看板
+/// 忙碌时，所以这条路径必须能区分。
+#[derive(Debug)]
+pub(crate) enum BoardProbe {
+    /// 问到了板面。
+    Answered(Value),
+    /// 明确没有在跑：没有清单、清单没声明 socket、socket 路径不可用，或连不上
+    /// socket。看板进程是卡片唯一的推进者，没有它就一定没有卡在跑。
+    NotRunning,
+    /// 进程应该在跑，但这一问没答上（超时、对端提前关闭、应答不可读）。
+    /// 不能据此断言「没有卡在跑」。
+    Busy(String),
+}
+
+/// 探测 `root` 的看板进程。判据与 [`board_payload_for`] 共用同一套路径解析。
+pub(crate) fn probe_board(root: &Path, timeout: std::time::Duration) -> BoardProbe {
+    use yi_agent_supervisors::query_client::QueryError;
+
+    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(root);
+    let manifests = yi_agent_supervisors::manifest::load_manifests(&layout.manifests_dir());
+    let Some(manifest) = manifests.into_iter().find(|m| m.name == MANIFEST_NAME) else {
+        return BoardProbe::NotRunning;
+    };
+
+    let state_dir = layout.state_dir(&manifest.name);
+    let socket = match manifest.query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+    {
+        Some(Ok(path)) => path,
+        // 声明了 socket 却算不出可用路径：进程不可能在这个地址上应答。
+        Some(Err(_)) | None => return BoardProbe::NotRunning,
+    };
+
+    match yi_agent_supervisors::query_client::query(&socket, "list", &json!({}), timeout) {
+        Ok(board) => BoardProbe::Answered(board),
+        // 连不上 = 进程没起（或 socket 已随进程消失）。
+        Err(QueryError::Connect { .. }) => BoardProbe::NotRunning,
+        // 其余都是「可能连着、但这一问没成」：超时最常见。
+        Err(error) => BoardProbe::Busy(format!("{}: {error}", socket.display())),
+    }
+}
+
 /// 在 `PATH` 上找一个可执行文件，返回绝对路径。
 ///
 /// 抽出来是为了测试能用一个必然不存在的名字验证「找不到就是找不到」，
 /// 而不必去伪造整个 `PATH`。
-// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
-// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
-// 接线完成后这些 `allow` 应当删除。
 #[allow(dead_code)]
 fn resolve_named_binary(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -465,6 +508,80 @@ mod tests {
 
         assert!(remove_supervisor_manifest(workdir.path()).unwrap());
         assert!(!remove_supervisor_manifest(workdir.path()).unwrap());
+    }
+
+    /// 没有清单 = 看板进程不可能在跑，探测必须答 `NotRunning` 而不是「忙」。
+    #[test]
+    fn probing_without_a_manifest_reports_not_running() {
+        let workdir = tempfile::tempdir().unwrap();
+        match probe_board(workdir.path(), std::time::Duration::from_millis(50)) {
+            BoardProbe::NotRunning => {}
+            other => panic!("expected NotRunning, got {other:?}"),
+        }
+    }
+
+    /// 清单在但 socket 没人监听 = 进程没起，同样答 `NotRunning`（连不上）。
+    #[test]
+    fn probing_a_dead_socket_reports_not_running() {
+        let workdir = tempfile::tempdir().unwrap();
+        write_manifest_with_socket(workdir.path());
+        match probe_board(workdir.path(), std::time::Duration::from_millis(100)) {
+            BoardProbe::NotRunning => {}
+            other => panic!("expected NotRunning, got {other:?}"),
+        }
+    }
+
+    /// socket 连上了却不应答 = 进程正忙着。这绝不能当成「没在跑」：那会让移除
+    /// 停掉一个正在干活的看板。移除臂据此拒绝，所以探测必须答 `Busy`。
+    #[test]
+    fn probing_an_unresponsive_socket_reports_busy() {
+        let workdir = tempfile::tempdir().unwrap();
+        let socket = write_manifest_with_socket(workdir.path());
+
+        // 只 accept、不读不写：客户端会等到读超时。
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let held = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+
+        match probe_board(workdir.path(), std::time::Duration::from_millis(120)) {
+            BoardProbe::Busy(detail) => {
+                assert!(
+                    detail.contains(&socket.display().to_string()),
+                    "the busy detail must name the socket, got: {detail}"
+                );
+            }
+            other => panic!("expected Busy, got {other:?}"),
+        }
+        let _ = held.join();
+    }
+
+    /// 手写一份清单，`query_socket` 用 `{state_dir}` 占位，让探测走真实解析链。
+    ///
+    /// 返回**解析后**的 socket 路径：路径过长时会回退到 `$TMPDIR/plugin-<hash>.sock`，
+    /// 测试必须按同一套规则拿到真实位置，不能自己拼。
+    fn write_manifest_with_socket(workdir: &Path) -> PathBuf {
+        let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir);
+        let dir = layout.manifests_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = layout.state_dir(MANIFEST_NAME);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let manifest = json!({
+            "name": MANIFEST_NAME,
+            "command": "/nonexistent/superpowers-kanban",
+            "args": ["run"],
+            "switch_key": SWITCH_KEY,
+            "query_socket": "{state_dir}/superpowers-kanban.sock",
+        });
+        let encoded = serde_json::to_string_pretty(&manifest).unwrap();
+        std::fs::write(dir.join(format!("{MANIFEST_NAME}.json")), &encoded).unwrap();
+        yi_agent_supervisors::manifest::SupervisorManifest::parse(&encoded)
+            .expect("our own manifest parses")
+            .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+            .expect("declared")
+            .expect("a short enough socket path")
     }
 
     /// 清单在、`added.json` 不在 = 改造前的残留。要清掉清单，且**不碰任何数据**。
