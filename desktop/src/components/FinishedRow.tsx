@@ -1,3 +1,4 @@
+import { IslandRow } from "./IslandRow";
 import { relativeTime } from "../lib/island/time";
 import type { IslandFinished, IslandOutcome } from "../lib/island/model";
 
@@ -31,24 +32,14 @@ export function FinishedRow({
   onOpen: (threadId: string) => void;
 }) {
   return (
-    <button
-      type="button"
-      data-testid="island-finished-row"
-      // 岛是 alwaysOnTop 窗口里唯一可点的东西，整行都是热区，不做小图标点击。
-      className="flex w-full items-center gap-2 rounded px-3 py-1 text-left text-xs text-fg hover:bg-raised"
-      onClick={() => onOpen(item.threadId)}
+    <IslandRow
+      icon={OUTCOME_ICON[item.outcome]}
+      iconClassName={OUTCOME_COLOR[item.outcome]}
       title={item.title}
-    >
-      <span aria-hidden="true" className={`shrink-0 ${OUTCOME_COLOR[item.outcome]}`}>
-        {OUTCOME_ICON[item.outcome]}
-      </span>
-      {/* 长标题截断：岛宽固定，标题撑开会把时间挤没。 */}
-      <span className="min-w-0 flex-1 truncate">{item.title}</span>
-      {/* 时间每分钟变一次。放在播报区里会让读屏软件每分钟重播整个列表，
-          所以对辅助技术隐藏——用户要的是「谁跑完了」，不是「几分钟前」。 */}
-      <span className="shrink-0 text-fg-subtle" aria-hidden="true">
-        {relativeTime(item.completedAt, now)}
-      </span>
-    </button>
+      meta={relativeTime(item.completedAt, now)}
+      testId="island-finished-row"
+      threadId={item.threadId}
+      onOpen={onOpen}
+    />
   );
 }
