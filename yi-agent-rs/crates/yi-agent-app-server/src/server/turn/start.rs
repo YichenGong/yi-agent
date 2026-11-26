@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::protocol::SubagentTotals;
 use crate::server::{
     BuiltAgent, ProcessWatch, ProjectRuntimes, ThreadRoots, TurnEvent, attach_delegation,
-    run_thread_driver, watch_processes,
+    ensure_children_watch, run_thread_driver, watch_processes,
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
 use crate::workspace_index::WorkspaceIndex;
@@ -35,6 +35,10 @@ pub(crate) async fn start_thread_core(
     threads: &mut HashMap<String, ThreadSession>,
     pending_activation: &mut HashMap<String, Option<Arc<ThreadRoot>>>,
     process_watches: &mut HashMap<String, ProcessWatch>,
+    // 子 agent 列表守望者。与进程守望者同址：新会话登记进 `threads` 后立刻
+    // 建一次，否则一个新会话的子 agent 在右栏永远不出现（客户端从不主动拉，
+    // 只等 `agent/children/updated`）。
+    children_watches: &mut HashMap<String, crate::server::ChildrenWatch>,
     runtimes: &ProjectRuntimes,
     thread_roots: &ThreadRoots,
     // The shell-brokered authority, when this sidecar serves a desktop shell.
@@ -317,6 +321,20 @@ pub(crate) async fn start_thread_core(
         rx,
     ));
     process_watches.insert(thread_id.clone(), ProcessWatch { task: handle });
+
+    // 子 agent 列表守望者：与上面同一理由（登记之后立刻建）。此刻 `threads`
+    // 已有本会话，`socket_for_thread` 才解析得出项目 runtime。
+    //
+    // 起始快照给空：本路径没有同步回答过列表问题，首轮轮询得到的真表应当推出去；
+    // 也不在起会话的热路径上多插一次阻塞 IPC。
+    ensure_children_watch(
+        hub,
+        runtimes,
+        threads,
+        &thread_id,
+        Vec::new(),
+        children_watches,
+    );
 
     // 每个 thread 一个 driver task:独占 agent 与两个 receiver,
     // 串行驱动 turn。

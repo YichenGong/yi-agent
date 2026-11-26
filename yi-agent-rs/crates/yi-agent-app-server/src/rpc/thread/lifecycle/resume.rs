@@ -5,11 +5,11 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, TurnStatus};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay, err_response,
-    interrupt_and_wait_for_persist, ok_response, require_thread_id, run_thread_driver,
-    store_lookup, watch_processes, with_session_extra_roots, with_session_model_ref,
-    with_session_preserve_thinking, with_session_reasoning_effort, write_notification,
-    write_notification_await, write_response,
+    BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay, ensure_children_watch,
+    err_response, interrupt_and_wait_for_persist, ok_response, require_thread_id,
+    run_thread_driver, store_lookup, watch_processes, with_session_extra_roots,
+    with_session_model_ref, with_session_preserve_thinking, with_session_reasoning_effort,
+    write_notification, write_notification_await, write_response,
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
 use serde_json::json;
@@ -424,6 +424,27 @@ pub(crate) async fn handle(
             state
                 .process_watches
                 .insert(thread_id.clone(), ProcessWatch { task: handle });
+
+            // 子 agent 列表守望者也在这一刻建立。
+            //
+            // 不能只靠 `agent/children/list` 的臂去建：客户端在冷启动时先拉列表
+            // 再 resume，那次请求会被 `require_known_thread` 以 `unknown thread`
+            // 拒掉，而拒绝被客户端静默吞掉（附属视图不该打断对话）。结果就是
+            // 守望者从未存在，右侧栏此后收不到任何 `agent/children/updated`，
+            // 状态永远停在首帧。会话此刻刚登记进 `threads`，这里建才可靠。
+            //
+            // 起始快照给空:本路径并没有同步回答过「当前有哪些子 agent」这个问题,
+            // 所以第一轮轮询拿到真表时**应当**推出去(见 `watch_children` 首帧跳过
+            // 的前提)。顺带避开一次阻塞式 IPC —— resume 是热路径,daemon 卡住时
+            // 那次同步读会把它拖到 30 秒超时。
+            ensure_children_watch(
+                state.hub,
+                state.runtimes,
+                state.threads,
+                &thread_id,
+                Vec::new(),
+                state.children_watches,
+            );
 
             let driver_hub = Arc::clone(state.hub);
             let driver_client = state.client.clone();

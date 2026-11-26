@@ -93,6 +93,9 @@ pub(crate) struct ServeLauncher<'a, F> {
     pub(crate) threads: &'a mut HashMap<String, ThreadSession>,
     pub(crate) pending_activation: &'a mut HashMap<String, Option<Arc<ThreadRoot>>>,
     pub(crate) process_watches: &'a mut HashMap<String, ProcessWatch>,
+    /// 子 agent 列表守望者，与 `process_watches` 同址：被驱动的会话同样在登记后
+    /// 立刻建一次，否则它在右栏不会有任何状态更新。
+    pub(crate) children_watches: &'a mut HashMap<String, crate::server::ChildrenWatch>,
     /// 上传登记表：被驱动的会话不起于 RPC，但 `prepare_turn_core` 的签名要求它
     /// （`{type:"uploaded_image"}` 只可能来自 RPC；`driver/next` 的动作不带上传句柄）。
     pub(crate) uploads: &'a mut crate::image_upload::UploadRegistry,
@@ -313,6 +316,7 @@ where
             self.threads,
             self.pending_activation,
             self.process_watches,
+            self.children_watches,
             self.runtimes,
             self.thread_roots,
             self.managed,
@@ -707,6 +711,7 @@ where
             self.threads,
             self.pending_activation,
             self.process_watches,
+            self.children_watches,
             self.runtimes,
             self.thread_roots,
             self.managed,
