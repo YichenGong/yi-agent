@@ -248,6 +248,10 @@ fn session_delegation_lifecycle_binding_cas_and_rollback() {
 }
 
 /// Rebuilds the v18 shape so `open()` really runs the v19 migration.
+///
+/// Relative to the ceiling (`>= 19`), not just `= 19`: `migrate` gates on
+/// `MAX(version)`, so leaving a later row behind would short-circuit and skip
+/// v19 entirely — the test would then pass without exercising the upgrade.
 fn downgrade_to_v18(repository: &mut RuntimeRepository) {
     repository
         .connection
@@ -257,7 +261,8 @@ fn downgrade_to_v18(repository: &mut RuntimeRepository) {
              DROP TABLE session_binding_operations;
              DROP TABLE session_containers;
              ALTER TABLE tasks DROP COLUMN role;
-             DELETE FROM schema_migrations WHERE version = 19;",
+             ALTER TABLE tasks DROP COLUMN objective;
+             DELETE FROM schema_migrations WHERE version >= 19;",
         )
         .unwrap();
 }

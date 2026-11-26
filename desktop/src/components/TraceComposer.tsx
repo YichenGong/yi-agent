@@ -173,7 +173,7 @@ export function TraceComposer({
       className="shrink-0 border-t border-line px-3 py-2"
     >
       {value.error !== null ? (
-        <p role="alert" className="mb-1 text-xs text-danger">
+        <p role="alert" className="mb-1 text-xs text-trace-danger">
           {value.error}
         </p>
       ) : null}
@@ -223,7 +223,7 @@ export function TraceComposer({
                 ref={stopRef}
                 disabled={value.previewPending || value.confirmPending}
                 onClick={preview}
-                className="text-xs text-danger hover:opacity-80 disabled:opacity-50"
+                className="text-xs text-trace-danger hover:opacity-80 disabled:opacity-50"
               >
                 停止任务
               </button>
@@ -244,7 +244,7 @@ export function TraceComposer({
                   ? "停止该任务？"
                   : `将停止 ${scope} 个任务`}
             </span>
-            {expired ? <span className="text-xs text-warning">{EXPIRED}</span> : null}
+            {expired ? <span className="text-xs text-trace-warning">{EXPIRED}</span> : null}
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -253,7 +253,7 @@ export function TraceComposer({
                   noteFocusInsideConfirm();
                   void onConfirm().catch(() => {});
                 }}
-                className="text-xs text-danger hover:opacity-80 disabled:opacity-50"
+                className="text-xs text-trace-danger hover:opacity-80 disabled:opacity-50"
               >
                 确认停止
               </button>

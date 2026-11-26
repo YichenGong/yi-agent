@@ -1,7 +1,7 @@
 /** @vitest-environment node */
 import { describe, expect, it } from "vitest";
 // @ts-ignore -- node 内置模块;本包不依赖 @types/node
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 
 /**
  * 语义 token 的可读性门禁。
@@ -109,6 +109,88 @@ describe("semantic text contrast", () => {
             `${theme.name} step ${i} does not continue the hierarchy`,
           ).toBe(true);
         }
+      });
+    });
+  }
+});
+
+/**
+ * 焦点环的对比度门禁（WCAG 2.2 SC 1.4.11，非文字 3:1）。
+ *
+ * 为什么单独一条：焦点环曾用 `--line-strong`（深色 #404040）画，压在 `--surface`
+ * 上只有 1.91:1、压在 `--panel` 上 1.73:1——比改之前浏览器默认的蓝环（3.31:1）
+ * *更难看清*。文字对比度门禁抓不到它：那是边框色不是文字色，而这条环恰恰是
+ * 键盘用户唯一的「我现在在哪」信号。
+ *
+ * 所以这里钉的是「拿来做焦点环的 token 也必须过 3:1」，并且直接读 CSS 源码，
+ * 使新增一个不合格的环色在单测阶段就红。
+ */
+const FOCUS_FLOOR = 3;
+
+/**
+ * 组件里真正被用作 `outline-*` 的 token，从源码里扫出来。
+ *
+ * 硬编码一份白名单只能证明「我改过的那几个」合格；扫实际用法才能证明「此刻
+ * 没有任何一个焦点环用的是不合格的颜色」。`outline-none` / `outline-2` /
+ * `outline-offset-*` 不是颜色，按 token 前缀筛掉。
+ */
+function outlineTokensInUse(): string[] {
+  const files = readdirSync(dir, { recursive: true })
+    .map(String)
+    .filter((file) => /\.tsx$/.test(file) && !/\.test\.tsx$/.test(file));
+  const found = new Set<string>();
+  for (const file of files) {
+    const source = readFileSync(`${dir}/${file}`, "utf8");
+    for (const match of source.matchAll(/outline-(?:fg|line|surface|panel|raised)[a-z-]*/g)) {
+      found.add(`--${match[0].slice("outline-".length)}`);
+    }
+  }
+  return [...found].sort();
+}
+
+/** 拿来做焦点环的 token：既含登记过的，也含源码里实际用到的。 */
+const FOCUS_RINGS = ["--fg-subtle"];
+
+describe("focus ring contrast", () => {
+  for (const theme of themes) {
+    describe(theme.name, () => {
+      for (const ring of FOCUS_RINGS) {
+        it(`${ring} reaches ${FOCUS_FLOOR}:1 on every background it rings`, () => {
+          for (const bg of BACKGROUNDS) {
+            const value = contrast(theme.tokens[ring], theme.tokens[bg]);
+            expect(
+              value,
+              `${theme.name} focus ring ${ring}=${theme.tokens[ring]} on ${bg}=${theme.tokens[bg]}`,
+            ).toBeGreaterThanOrEqual(FOCUS_FLOOR);
+          }
+        });
+      }
+
+      it("every token the components use as an outline clears the non-text floor", () => {
+        const used = outlineTokensInUse();
+        expect(used.length, "no outline token found; did the scan break?").toBeGreaterThan(0);
+        for (const ring of used) {
+          expect(theme.tokens[ring], `${theme.name} uses ${ring} but it is not a defined token`)
+            .toMatch(/^#[0-9a-f]{6}$/);
+          for (const bg of BACKGROUNDS) {
+            const value = contrast(theme.tokens[ring], theme.tokens[bg]);
+            expect(
+              value,
+              `${theme.name} ${ring}=${theme.tokens[ring]} is used as an outline but only ` +
+                `${value.toFixed(2)}:1 on ${bg}=${theme.tokens[bg]}`,
+            ).toBeGreaterThanOrEqual(FOCUS_FLOOR);
+          }
+        }
+      });
+
+      it("does not ring focus with a token that fails the non-text floor", () => {
+        // 反向断言：把曾经的回归值钉成反面教材，避免有人「统一」回 line-strong。
+        const value = contrast(theme.tokens["--line-strong"], theme.tokens["--surface"]);
+        expect(
+          value,
+          `${theme.name} --line-strong on --surface is ${value.toFixed(2)}:1; ` +
+            "it is a border colour and must not be used for focus rings",
+        ).toBeLessThan(FOCUS_FLOOR);
       });
     });
   }

@@ -194,6 +194,157 @@ try {
     }
   }
 
+  // ---- header tab strip stays on one line -------------------------------
+  //
+  // At the narrowest width the three tab labels used to wrap per character
+  // (`子 / agent`, `后台进 / 程`), which doubled the row height and read as a
+  // broken header. The tab strip now scrolls instead of wrapping, so what must
+  // hold is: every label is one line, nothing is clipped, and 关闭 stays outside
+  // the scroller.
+  for (const width of [260, 360, 720]) {
+    await evaluate("traceProbe.setTheme('dark')");
+    await evaluate(`traceProbe.setPanelWidth(${width})`);
+    await evaluate("traceProbe.loadScenario('children')");
+    await evaluate("traceProbe.showList()");
+    await wait(320);
+    const bar = await evaluate("traceProbe.tabBar()");
+    check(`${width}px: every header tab label stays on one line`, () => {
+      assert.ok(bar !== null, "tab strip not found");
+      for (const tab of bar.tabs) {
+        // ~20px single line, ~36px wrapped. Compare against the tallest expected
+        // single-line height rather than an exact pixel value so font metrics can
+        // drift a little without a false failure.
+        assert.ok(tab.height <= 24, `tab "${tab.text}" is ${tab.height}px tall (wrapped)`);
+        assert.equal(tab.whiteSpace, "nowrap", `tab "${tab.text}" may wrap`);
+      }
+    });
+    check(`${width}px: no header tab is clipped by the scroller`, () => {
+      assert.ok(bar.scrollerOverflow <= 1, `tab strip scrollWidth exceeds clientWidth by ${bar.scrollerOverflow}px`);
+    });
+    check(`${width}px: 关闭 stays outside the scrolling tab strip`, () => {
+      assert.ok(bar.closeLeft !== null, "close button missing");
+      assert.ok(bar.closeLeft >= bar.tablistRight - 1,
+        `close starts at ${bar.closeLeft}, tab strip ends at ${bar.tablistRight}`);
+      assert.ok(bar.closeLeft <= bar.panelRight, `close is outside the panel (${bar.closeLeft} > ${bar.panelRight})`);
+    });
+  }
+
+  // ---- the tab focus ring must survive the scrolling tab strip ----------
+  //
+  // The tab strip scrolls horizontally (`overflow-x-auto`), and a scroll container
+  // clips whatever is painted outside its content box. The tablist has no vertical
+  // padding, so the tabs fill it exactly — which means the browser's default ring,
+  // drawn *outward* from the border box, lost its top and bottom edges. The tabs
+  // now carry the same inset ring as the rail rows (`outline-offset: -2px` ==
+  // `outline-width: 2px`), so the whole ring lands inside the box.
+  //
+  // Reached the way a keyboard user does: focus is parked on the first tab, then a
+  // real Tab keypress moves it to the next one. The keypress matters — for buttons
+  // `:focus-visible` only matches on the keyboard path, and without it no ring is
+  // painted at all, so a programmatic focus alone would assert nothing.
+  for (const width of [260, 720]) {
+    await evaluate("traceProbe.setTheme('dark')");
+    await evaluate(`traceProbe.setPanelWidth(${width})`);
+    await evaluate("traceProbe.loadScenario('children')");
+    await evaluate("traceProbe.showList()");
+    await wait(320);
+    const anchored = await evaluate("traceProbe.focusTab(0)");
+    // A named record, not a bare stack: this assert used to sit outside any check().
+    check(`${width}px: there is a header tab to start tabbing from`, () => {
+      assert.equal(anchored, true, `header tabs missing at ${width}px`);
+    });
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await wait(120);
+    const ring = await evaluate("traceProbe.tabFocusRing()");
+    check(`${width}px: a keyboard-focused header tab paints its own ring`, () => {
+      assert.ok(ring !== null, "Tab did not leave focus on a header tab");
+      assert.equal(ring.focusVisible, true, `tab "${ring.text}" did not match :focus-visible`);
+      // `auto` is the browser default (1px, drawn outward); our ring is `solid`.
+      assert.equal(ring.outlineStyle, "solid",
+        `tab "${ring.text}" fell back to the UA ring (outline-style "${ring.outlineStyle}")`);
+      assert.ok(ring.outlineWidth >= 2, `tab "${ring.text}" ring is only ${ring.outlineWidth}px`);
+      assert.ok(ring.outlineOffset <= 0,
+        `tab "${ring.text}" ring offset is ${ring.outlineOffset}px, so it is drawn outside the box`);
+    });
+    check(`${width}px: the tab focus ring reaches 3:1 against what it sits on`, () => {
+      assert.ok(ring !== null, "Tab never landed on a header tab");
+      // SC 1.4.11: a focus indicator is a non-text component and needs 3:1. A grey
+      // ring on a grey surface is painted but not perceivable — that was the bug
+      // (`--line-strong` measured 1.73:1 on `--panel`), so this asserts the
+      // resolved paint, not the class name.
+      assert.ok(ring.ringContrast !== null, "could not resolve the ring colour");
+      assert.ok(ring.ringContrast >= 3,
+        `tab "${ring.text}" focus ring ${ring.outlineColor} on ${ring.background} is ` +
+          `${ring.ringContrast.toFixed(2)}:1, below the 3:1 floor for non-text contrast`);
+    });
+    check(`${width}px: the tab focus ring is not clipped by the tab strip`, () => {
+      assert.ok(ring !== null, "Tab never landed on a header tab");
+      const tol = 0.5;
+      assert.ok(ring.ringTop >= ring.scrollerTop - tol,
+        `ring top ${ring.ringTop} is above the strip top ${ring.scrollerTop}`);
+      assert.ok(ring.ringBottom <= ring.scrollerBottom + tol,
+        `ring bottom ${ring.ringBottom} is below the strip bottom ${ring.scrollerBottom}`);
+      assert.ok(ring.ringLeft >= ring.scrollerLeft - tol,
+        `ring left ${ring.ringLeft} is left of the strip left ${ring.scrollerLeft}`);
+      assert.ok(ring.ringRight <= ring.scrollerRight + tol,
+        `ring right ${ring.ringRight} is right of the strip right ${ring.scrollerRight}`);
+    });
+    await evaluate("document.activeElement instanceof HTMLElement && document.activeElement.blur()");
+  }
+
+  // ---- depth badge aligns with the first title line ---------------------
+  //
+  // `L5` used to sit at the vertical centre of a two-line title, i.e. in the gap
+  // between the lines. It must share the top edge with the title's first line at
+  // both a one-line and a two-line title, at the narrowest and default widths.
+  for (const width of [260, 360]) {
+    await evaluate("traceProbe.setTheme('dark')");
+    await evaluate(`traceProbe.setPanelWidth(${width})`);
+    await evaluate("traceProbe.loadScenario('children')");
+    await evaluate("traceProbe.showList()");
+    await wait(320);
+    const badges = await evaluate("traceProbe.depthBadges()");
+    check(`${width}px: depth badges align with their title's first line`, () => {
+      assert.ok(badges.length > 0, "no depth badge rendered");
+      for (const badge of badges) {
+        assert.ok(Math.abs(badge.offset) <= 2,
+          `${badge.badge} is ${badge.offset}px off the title top (title ${badge.titleHeight}px tall)`);
+      }
+    });
+    if (width === 260) {
+      // Guards the regression's own premise. At 260px the deepest title is wide
+      // enough to wrap; if it ever stops wrapping, the alignment assertion above
+      // would pass trivially and this check says so instead of going quiet.
+      check("260px: at least one badge sits on a wrapped title", () => {
+        assert.ok(badges.some((badge) => badge.titleHeight >= 36),
+          "no wrapped title in the 260px tree; alignment was not exercised");
+      });
+    }
+  }
+
+  // ---- the focus target must not paint a ring ---------------------------
+  //
+  // Opening a task moves focus to the trace heading so screen-reader users land
+  // inside the panel. The heading is not interactive, so the browser default focus
+  // ring (a bright blue box) must not appear on it.
+  for (const theme of ["dark", "light"]) {
+    await evaluate(`traceProbe.setTheme(${JSON.stringify(theme)})`);
+    await evaluate("traceProbe.setPanelWidth(360)");
+    await evaluate("traceProbe.loadScenario('long')");
+    await wait(320);
+    const heading = await evaluate("traceProbe.headingFocus()");
+    check(`${theme}: the trace heading keeps programmatic focus`, () => {
+      assert.ok(heading !== null, "trace heading not found");
+      assert.equal(heading.focused, true, "heading did not take focus on open");
+      assert.equal(heading.tabIndex, "-1", "heading lost its programmatic focus target");
+    });
+    check(`${theme}: the trace heading paints no focus ring`, () => {
+      assert.equal(heading.outlineStyle, "none",
+        `heading outline is "${heading.outlineStyle}" (width ${heading.outlineWidth})`);
+    });
+  }
+
   // ---- long content: tables, code, error, children --------------------------
   await evaluate("traceProbe.setTheme('dark')");
   await evaluate("traceProbe.setScale('standard')");
@@ -332,6 +483,47 @@ try {
   check("scrolling back to the end resumes following", () => {
     assert.equal(resumed.following, true, "following was not resumed");
     assert.ok(resumed.bottomGap <= 4, `bottom gap ${resumed.bottomGap}px`);
+  });
+
+  // ---- the jump-to-latest control ------------------------------------------
+  //
+  // Its label and its click-to-bottom behavior can only be proven here. In jsdom
+  // the control never mounts: it is gated on `!following`, `following` needs real
+  // scroll geometry to be turned off, and jsdom reports every box as 0x0. A jsdom
+  // test therefore only asserted `if (button) ...`, i.e. nothing at all — it was
+  // removed rather than left advertising coverage it did not have.
+  await evaluate("traceProbe.setPanelWidth(360)");
+  await evaluate("traceProbe.loadScenario('long')");
+  await wait(350);
+  const jumpWhileFollowing = await evaluate("traceProbe.jumpControl()");
+  check("the jump control stays hidden while the view follows", () => {
+    assert.equal(jumpWhileFollowing, null, "jump control mounted while following");
+  });
+  // A real wheel gesture, not an assigned scrollTop: the panel only trusts input
+  // events as a user gesture (see the file header).
+  await wheel(-900);
+  const jump = await evaluate("traceProbe.jumpControl()");
+  check("a paused view offers the jump control, labelled 回到最新 ↓", () => {
+    assert.ok(jump !== null, "jump control missing while paused");
+    assert.equal(jump.text, "回到最新 ↓", `jump control reads "${jump.text}"`);
+    // Screen readers get the glyph too, so the accessible name has to carry it.
+    assert.ok(jump.text.includes("↓"), "the down-arrow glyph is missing from the label");
+  });
+  await call("Input.dispatchMouseEvent", {
+    type: "mousePressed", x: jump.box.x, y: jump.box.y, button: "left", clickCount: 1,
+  });
+  await call("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x: jump.box.x, y: jump.box.y, button: "left", clickCount: 1,
+  });
+  await wait(350);
+  const afterJump = await metrics();
+  check("clicking the jump control returns the viewport to the bottom", () => {
+    assert.equal(afterJump.following, true, "the jump control did not resume following");
+    assert.ok(afterJump.bottomGap <= 4, `bottom gap ${afterJump.bottomGap}px after the jump`);
+  });
+  const jumpAfterClick = await evaluate("traceProbe.jumpControl()");
+  check("the jump control removes itself once the view is back at the bottom", () => {
+    assert.equal(jumpAfterClick, null, "jump control still mounted after returning to the bottom");
   });
 
   // ---- images growing after load -------------------------------------------

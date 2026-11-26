@@ -770,6 +770,15 @@ pub struct IpcTaskSummary {
     /// A container's last attempt state, present only as history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub historical_execution_state: Option<String>,
+    /// The delegation goal this task was created for.
+    ///
+    /// `serde(default)` keeps a peer that predates v20 readable; the field is
+    /// omitted when absent so an old client sees no new key at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    /// A one-line description of the newest trace row, for live tasks only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_step: Option<String>,
 }
 
 fn default_task_role() -> String {

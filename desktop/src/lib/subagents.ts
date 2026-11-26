@@ -6,9 +6,12 @@
  * shape is a rendering bug, but a rail that folds notifications wrongly is a
  * state bug, and the two deserve separate tests.
  */
-import type { AgentChild } from "./protocol";
+import type { AgentChild, AgentChildUsage } from "./protocol";
 
-/** A child as the rail shows it: identity, progress, and whether it is done. */
+/** The usage a row shows when the daemon sent none: zeroed, not absent. */
+const ZERO_USAGE: AgentChildUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+
+/** A child as the rail shows it: identity, progress, usage, and whether it is done. */
 export interface SubagentRow {
   taskId: string;
   objective: string | null;
@@ -18,6 +21,29 @@ export interface SubagentRow {
   finished: boolean;
   /** The row's own parent, used to find a task's direct children for drilling. */
   parentTaskId: string | null;
+  /** The child's cumulative usage, zeroed when the daemon did not report any. */
+  usage: AgentChildUsage;
+}
+
+/**
+ * The token figure the rail and the summary bar show.
+ *
+ * Input plus output only: that is the number the user asks for ("how much did
+ * this cost me in fresh tokens"). Cache reads are cheap and would inflate it by
+ * an order of magnitude, so the detail panel lists them separately.
+ */
+export function totalTokens(usage: AgentChildUsage): number {
+  return usage.inputTokens + usage.outputTokens;
+}
+
+/**
+ * A task id small enough to sit in a title or a meta line.
+ *
+ * Task ids are uuids the user cannot read; the first eight characters are
+ * enough to tell two of them apart and are the same prefix the daemon logs.
+ */
+export function shortTaskId(taskId: string): string {
+  return taskId.length <= 8 ? taskId : taskId.slice(0, 8);
 }
 
 /** How one execution state reads in the rail and the detail header. */
@@ -35,11 +61,14 @@ export interface StatePresentation {
 /**
  * The one table both the rail and the detail read.
  *
- * It mirrors the core's `TaskState::is_terminal` and the supervisor's
- * `task_state_label` one-for-one, so the desktop cannot drift from the TUI:
- * `queued` is live but not yet doing work, `paused` is live-but-idle (it must
- * not read as "working", nor be counted as in progress), and every wait state
- * is active because the task is still going to progress on its own.
+ * It covers every state the core reports — the same vocabulary as the
+ * supervisor's `task_state_label` — plus the two recovery spellings the store
+ * writes straight into `state_json` (`recovery_gated`, `recovery_attested`),
+ * which runtime hydration folds back into `RecoveryRequired`. So the desktop
+ * cannot drift from the TUI: `queued` is live but not yet doing work, `paused`
+ * is live-but-idle (it must not read as "working", nor be counted as in
+ * progress), and every wait state is active because the task is still going to
+ * progress on its own.
  *
  * Terminal here describes the current execution state only — it says nothing
  * about the container's lifetime, and whether a message can still be delivered
@@ -61,6 +90,13 @@ const STATE_PRESENTATION: Readonly<Record<string, StatePresentation>> = {
   failed: { label: "失败", tone: "danger", finished: true, active: false },
   cancelled: { label: "已取消", tone: "neutral", finished: true, active: false },
   recovery_required: { label: "需要恢复", tone: "danger", finished: true, active: false },
+  // `recovery_gated` and `recovery_attested` reach the desktop verbatim: the
+  // watchdog writes both straight into `tasks.state_json`, which is the column
+  // the child list reads. Runtime hydration folds all three into the one
+  // `TaskState::RecoveryRequired`, and so does this table — they are the same
+  // user-visible situation, and a parked task must not keep advertising a step.
+  recovery_gated: { label: "需要恢复", tone: "danger", finished: true, active: false },
+  recovery_attested: { label: "需要恢复", tone: "danger", finished: true, active: false },
 };
 
 /** What an unrecognised state reads as: unknown, neither terminal nor active. */
@@ -95,6 +131,18 @@ export function isFinished(state: string): boolean {
 }
 
 /**
+ * How many of these rows are still working.
+ *
+ * The rail that lists the rows and the status-bar entry that summarises them
+ * are two views of one answer, so the predicate lives here and neither surface
+ * re-derives it — a divergent branch (say, "the entry shows 0 while a side
+ * conversation is on screen") is exactly the bug this prevents.
+ */
+export function activeSubagentCount(rows: SubagentRow[]): number {
+  return rows.filter((row) => subagentState(row.state).active).length;
+}
+
+/**
  * Fold one child into a rail row.
  *
  * A finished child stays in the rail (the user may still want to read what it
@@ -102,8 +150,9 @@ export function isFinished(state: string): boolean {
  * cancelled task reads as if it were still working.
  *
  * `objective` and `lastStep` are passed through as the server sent them,
- * including `null`: production does not populate them today, and inventing a
- * title or a step would be a lie the rail cannot back up.
+ * including `null`, which means "the server has nothing to say" rather than
+ * "empty". Inventing a title or a step would be a lie the rail cannot back up,
+ * so the row renders the absence instead of filling it.
  */
 export function toRow(child: AgentChild): SubagentRow {
   const finished = isFinished(child.state);
@@ -114,6 +163,9 @@ export function toRow(child: AgentChild): SubagentRow {
     lastStep: finished ? null : (child.lastStep ?? null),
     finished,
     parentTaskId: child.parentTaskId ?? null,
+    // Copied rather than referenced: the notification object outlives the row,
+    // and a later mutation of one must not silently rewrite a rendered row.
+    usage: { ...ZERO_USAGE, ...(child.usage ?? {}) },
   };
 }
 

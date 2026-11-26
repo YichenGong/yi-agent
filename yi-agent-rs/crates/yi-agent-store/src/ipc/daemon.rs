@@ -2270,6 +2270,8 @@ pub(crate) fn respond(
                     role: task.role,
                     container_activity: task.container_activity,
                     historical_execution_state: task.historical_execution_state,
+                    objective: task.objective,
+                    last_step: task.last_step,
                 })
                 .collect();
             Ok(IpcResponse::TaskSummaries { tasks })

@@ -56,13 +56,19 @@ mod watchdog;
 /// any migration, task recovery, or orphan reclamation. The old check
 /// (`current_version >= LATEST` means success) silently accepted a future schema
 /// and then ran statements against columns that may not mean what it assumes.
-pub const LATEST_SCHEMA_VERSION: i64 = 19;
+pub const LATEST_SCHEMA_VERSION: i64 = 20;
 
 /// Hard ceiling on the trace rows a single task may retain. A worker's trace is
 /// observation data, not history: it must stay bounded no matter how long the
 /// task runs, so `append_trace` trims the oldest rows in the same transaction
 /// that inserts the newest.
 pub const TRACE_MAX_ROWS_PER_TASK: usize = 2000;
+
+/// Ceiling on the derived one-line step a task list shows for a live task.
+///
+/// Measured in characters, not bytes: the steps are usually CJK, where a byte
+/// limit would cut the line roughly three times shorter.
+pub const TRACE_STEP_MAX_CHARS: usize = 80;
 
 /// How long a terminal task's trace survives before `prune_terminal_traces`
 /// may drop it. One day is long enough for a supervisor to read the tail of a
@@ -104,6 +110,15 @@ const TERMINAL_TASK_STATES: [&str; 11] = [
     "recovery_gated",
     "recovery_attested",
 ];
+
+/// Whether `state_json` is one of [`TERMINAL_TASK_STATES`].
+///
+/// The one predicate behind "this task is not moving": retention pruning and the
+/// derived `last_step` must agree on it, or a task list would claim progress for
+/// a task whose trace is already being collected.
+fn is_terminal_state(state: &str) -> bool {
+    TERMINAL_TASK_STATES.contains(&state)
+}
 
 /// The settled states whose lease may be released on sight.
 ///
@@ -475,6 +490,79 @@ pub struct PersistedTaskSummary {
     /// Kept separate so a UI can label it "last attempt" instead of showing a
     /// stale `stalled` as if it described the conversation's capability.
     pub historical_execution_state: Option<String>,
+    /// The delegation goal this task was created for, blank normalized to `None`.
+    ///
+    /// Stored in its own column since v20: `delivery_json` still holds a copy
+    /// while the task is pending, but `record_delivery` overwrites it with the
+    /// delivery report, so a finished child would otherwise lose its title.
+    pub objective: Option<String>,
+    /// A one-line description of the newest trace row, only for live tasks.
+    ///
+    /// Terminal and `paused` tasks derive none: their newest row describes work
+    /// that is no longer in progress, and showing it would read as "still doing
+    /// this". See [`summarize_trace_step`].
+    pub last_step: Option<String>,
+}
+
+/// Formats one trace row into a single short line for a task list.
+///
+/// The rules are per kind and deliberately narrow: an unknown kind, unparsable
+/// JSON or a missing field yields `None` rather than a guess, because a list
+/// that invents steps is worse than one that shows none. The result is folded to
+/// one line and truncated on a character boundary (never mid-codepoint) to
+/// [`TRACE_STEP_MAX_CHARS`].
+pub fn summarize_trace_step(kind: &str, payload_json: &str) -> Option<String> {
+    let payload: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    let field = |name: &str| payload.get(name).and_then(serde_json::Value::as_str);
+    let line = match kind {
+        "tool_call" => {
+            let name = field("name")?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            match first_line(field("summary").unwrap_or_default()) {
+                Some(summary) => format!("正在调用 {name} · {summary}"),
+                None => format!("正在调用 {name}"),
+            }
+        }
+        "tool_result" => {
+            let name = field("name")?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let is_error = payload
+                .get("is_error")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if is_error {
+                format!("{name} 执行出错")
+            } else {
+                format!("已收到 {name} 结果")
+            }
+        }
+        "assistant_text" => first_line(field("text")?)?,
+        "state_note" => first_line(field("note")?)?,
+        _ => return None,
+    };
+    Some(truncate_chars(&line, TRACE_STEP_MAX_CHARS))
+}
+
+/// The first line that has content after trimming, or `None` when every line is
+/// blank.
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// Truncates to at most `limit` characters, counting characters rather than
+/// bytes so a CJK step is never cut mid-codepoint.
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    text.chars().take(limit).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1320,7 +1408,7 @@ mod extra_roots_tests {
             LATEST_SCHEMA_VERSION as u32,
             crate::schema_compat::SUPPORTED_SCHEMA_MAX
         );
-        assert_eq!(LATEST_SCHEMA_VERSION, 19);
+        assert_eq!(LATEST_SCHEMA_VERSION, 20);
     }
 
     /// v16 records who last owned a root and why it ended.

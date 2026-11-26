@@ -36,6 +36,7 @@ function row(state = "running", finished = false, taskId = target.taskId): Subag
     lastStep: null,
     finished,
     parentTaskId: null,
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
   };
 }
 

@@ -3973,7 +3973,8 @@ describe("relay handshake recovery wiring", () => {
 // 会话侧栏同级的独立列，取代了此前的「底部详情面板 + 独立子 agent 栏」两处：
 //  - 栏：状态栏图标开，栏页眉的「关闭」关——两条路都作用于同一个 `panelOpen`；
 //  - 子 agent 的卡片列表与轨迹详情都收在该栏的「子 agent」Tab 内（点卡片下钻、
-//    「返回子 agent 列表」退回），不再有单独的「收起子 agent」按钮。
+//    轨迹面包屑的「‹ 全部」退回），不再有单独的「收起子 agent」按钮，也不再有
+//    详情态外层那个重复的「← 返回子 agent 列表」。
 describe("App 会话详情栏的开合", () => {
   it("keeps the detail panel open when the same thread is selected again", async () => {
     // 重连与「点已选中的那一行」都会走 selectThread；会话没变就不该把右侧
@@ -4011,6 +4012,61 @@ describe("App 会话详情栏的开合", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "关闭详情" }));
     expect(screen.queryByLabelText("会话详情")).toBeNull();
+  });
+
+  it("状态栏入口在收起时也能看到有子 agent 在跑", async () => {
+    state.dataSources["agent/children/list"] = () => ({
+      children: [
+        { taskId: "task-1", objective: "整理日志", state: "running", lastStep: null },
+        { taskId: "task-2", objective: "写报告", state: "waiting_for_permission", lastStep: null },
+        { taskId: "task-3", objective: "已完成", state: "completed", lastStep: null },
+      ],
+    });
+    render(<App />);
+    const entry = await screen.findByLabelText("会话详情面板");
+
+    // 面板还收着：入口按钮本身就带着旋转环与活跃/总数。
+    await waitFor(() => expect(entry.textContent).toContain("2/3"));
+    const icon = entry.querySelector("[data-subagent-status-icon]");
+    expect(icon).not.toBeNull();
+    expect(icon!.getAttribute("data-variant")).toBe("ring");
+  });
+
+  /**
+   * 入口与 Tab 栏是同一批子 agent 的两个视图，数字必须一致。
+   *
+   * 旁支视图是这条不变量最容易破的地方：那时 `sess.currentId` 仍是父会话，栏里
+   * 显示的也仍是父的行，可是入口曾在 `activeSide !== null` 时硬置 0，于是回退到
+   * 总数（「3」）而 Tab 栏写着「2/3」——同一批任务，两个答案。这条把两边一起钉住。
+   */
+  it("旁支视图下入口与 Tab 栏给出同一个活跃数", async () => {
+    state.sideSupported = true;
+    state.sideInstanceId = "host-test";
+    state.dataSources["agent/children/list"] = () => ({
+      children: [
+        { taskId: "task-1", objective: "整理日志", state: "running", lastStep: null },
+        { taskId: "task-2", objective: "写报告", state: "waiting_for_permission", lastStep: null },
+        { taskId: "task-3", objective: "已完成", state: "completed", lastStep: null },
+      ],
+    });
+    state.dataSources["agent/trace/watch"] = () => ({ rows: [], highWaterId: 0 });
+    render(<App />);
+
+    const entry = await screen.findByLabelText("会话详情面板");
+    fireEvent.click(entry);
+    const tab = await screen.findByRole("tab", { name: /子 agent/ });
+    await waitFor(() => expect(tab.textContent).toContain("2/3"));
+
+    // 进旁支：栏**不会**收起（它显示的是父会话的子 agent，spec §4.1 的入口也
+    // 仍挂在状态栏上）。
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/side" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+
+    // 两边仍是同一句话：活跃/总数，而不是一边「2/3」、一边只剩总数「3」。
+    expect(entry.textContent).toContain("2/3");
+    expect(screen.getByRole("tab", { name: /子 agent/ }).textContent).toContain("2/3");
   });
 
   it("栏宽度可拖拽调整", async () => {
@@ -4206,7 +4262,7 @@ describe("App 会话详情栏的开合", () => {
     render(<App />);
     // 卡片列表在「子 agent」Tab 内：打开栏即可见，点它下钻到轨迹。
     fireEvent.click(await screen.findByLabelText("会话详情面板"));
-    fireEvent.click(await screen.findByRole("button", { name: "查看子 agent task-1" }));
+    fireEvent.click(await screen.findByRole("button", { name: /查看子 agent task-1/ }));
 
     // 轨迹正文直接可见，没有「展开轨迹」这道门。
     expect(await screen.findByText("开始工作")).toBeTruthy();
@@ -4219,9 +4275,10 @@ describe("App 会话详情栏的开合", () => {
       params: { threadId: "t1", taskId: "task-1" },
     });
 
-    // 返回列表：卡片重新出现，且该任务的流已停。
-    fireEvent.click(screen.getByRole("button", { name: /返回任务列表/ }));
-    expect(await screen.findByRole("button", { name: "查看子 agent task-1" })).toBeTruthy();
+    // 返回列表：退出的路只有轨迹自己的面包屑；卡片重新出现，且该任务的流已停。
+    expect(screen.queryByRole("button", { name: /返回子 agent 列表/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /全部/ }));
+    expect(await screen.findByRole("button", { name: /查看子 agent task-1/ })).toBeTruthy();
     expect(screen.queryByText("开始工作")).toBeNull();
     await waitFor(() =>
       expect(clients[0].requests).toContainEqual({
@@ -4245,7 +4302,7 @@ describe("App 会话详情栏的开合", () => {
     state.dataSources["agent/trace/watch"] = () => ({ rows: [], highWaterId: 0 });
     render(<App />);
     fireEvent.click(await screen.findByLabelText("会话详情面板"));
-    fireEvent.click(await screen.findByRole("button", { name: "查看子 agent task-2" }));
+    fireEvent.click(await screen.findByRole("button", { name: /查看子 agent task-2/ }));
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "agent/trace/watch")).toBe(true),
     );
@@ -4306,7 +4363,7 @@ describe("App 会话详情栏的开合", () => {
       });
     render(<App />);
     fireEvent.click(await screen.findByLabelText("会话详情面板"));
-    fireEvent.click(await screen.findByRole("button", { name: "查看子 agent task-1" }));
+    fireEvent.click(await screen.findByRole("button", { name: /查看子 agent task-1/ }));
 
     // 换会话：面板收起，轨迹视图作废。
     fireEvent.click(screen.getByText("two"));
@@ -4338,7 +4395,7 @@ describe("App 会话详情栏的开合", () => {
     state.dataSources["agent/trace/watch"] = () => ({ rows: [], highWaterId: 0 });
     render(<App />);
     fireEvent.click(await screen.findByLabelText("会话详情面板"));
-    fireEvent.click(await screen.findByRole("button", { name: "查看子 agent task-1" }));
+    fireEvent.click(await screen.findByRole("button", { name: /查看子 agent task-1/ }));
     const box = (await screen.findByLabelText("向这个 agent 发送消息")) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "别丢我" } });
     expect(box.value).toBe("别丢我");
@@ -4362,7 +4419,7 @@ describe("App 会话详情栏的开合", () => {
     state.dataSources["agent/trace/watch"] = () => ({ rows: [], highWaterId: 0 });
     render(<App />);
     fireEvent.click(await screen.findByLabelText("会话详情面板"));
-    fireEvent.click(await screen.findByRole("button", { name: "查看子 agent task-1" }));
+    fireEvent.click(await screen.findByRole("button", { name: /查看子 agent task-1/ }));
     expect(await screen.findByLabelText("向这个 agent 发送消息")).toBeTruthy();
 
     // 换一台服务端：新实例的列表里没有这条会话，轨迹视图必须跟着作废。
@@ -4394,7 +4451,7 @@ describe("App 会话详情栏的开合", () => {
     });
     render(<App />);
     fireEvent.click(await screen.findByLabelText("会话详情面板"));
-    fireEvent.click(await screen.findByRole("button", { name: "查看子 agent task-1" }));
+    fireEvent.click(await screen.findByRole("button", { name: /查看子 agent task-1/ }));
     fireEvent.click(await screen.findByRole("button", { name: "停止任务" }));
     expect(await screen.findByRole("button", { name: "确认停止" })).toBeTruthy();
 
@@ -4402,8 +4459,8 @@ describe("App 会话详情栏的开合", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Git Diff" }));
     expect(screen.queryByRole("button", { name: "确认停止" })).toBeNull();
 
-    // 回到子 agent Tab：不残留旧令牌，需要重新预览。
-    fireEvent.click(screen.getByRole("tab", { name: "子 agent" }));
+    // 回到子 agent Tab：不残留旧令牌，需要重新预览。Tab 名带活跃计数，故用匹配式。
+    fireEvent.click(screen.getByRole("tab", { name: /子 agent/ }));
     expect(await screen.findByRole("button", { name: "停止任务" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "确认停止" })).toBeNull();
   });

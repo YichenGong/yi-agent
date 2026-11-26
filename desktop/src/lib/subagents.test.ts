@@ -1,13 +1,16 @@
 import { describe, it, expect } from "vitest";
 import {
+  activeSubagentCount,
   applyChildrenUpdated,
   childrenOf,
   isFinished,
   openTarget,
+  shortTaskId,
   SubagentRailStore,
   subagentState,
   TERMINAL_STATES,
   toRow,
+  totalTokens,
 } from "./subagents";
 
 /** 测试用的子任务。`usage` 恒为零：本文件测的是折叠逻辑，不关心用量。 */
@@ -29,6 +32,28 @@ const child = (
   objective: `objective of ${taskId}`,
   lastStep,
   usage: ZERO_USAGE,
+});
+
+describe("activeSubagentCount", () => {
+  it("counts exactly the rows the state table calls active", () => {
+    const rows = applyChildrenUpdated([
+      child("a", "running"),
+      child("b", "waiting_for_permission"),
+      child("c", "queued"),
+      child("d", "completed"),
+      child("e", "failed"),
+    ]);
+    // 与表同一判据：入口与 Tab 栏都调它，不各自过滤一遍。
+    expect(activeSubagentCount(rows)).toBe(3);
+    expect(activeSubagentCount(rows)).toBe(
+      rows.filter((r) => subagentState(r.state).active).length,
+    );
+  });
+
+  it("answers zero for an empty rail and for a fully settled one", () => {
+    expect(activeSubagentCount([])).toBe(0);
+    expect(activeSubagentCount(applyChildrenUpdated([child("a", "completed")]))).toBe(0);
+  });
 });
 
 describe("subagents folding", () => {
@@ -56,11 +81,15 @@ describe("subagents folding", () => {
       ["failed", "失败", "danger", true, false],
       ["cancelled", "已取消", "neutral", true, false],
       ["recovery_required", "需要恢复", "danger", true, false],
+      // 存储层把这两个拼写直接写进 `tasks.state_json`，也就是子任务列表读的那一列；
+      // 运行期把三者折回同一个 `TaskState::RecoveryRequired`，这里照同一判据呈现。
+      ["recovery_gated", "需要恢复", "danger", true, false],
+      ["recovery_attested", "需要恢复", "danger", true, false],
     ];
     for (const [state, label, tone, finished, active] of expected) {
       expect(subagentState(state)).toEqual({ label, tone, finished, active });
     }
-    expect(expected).toHaveLength(15);
+    expect(expected).toHaveLength(17);
   });
 
   it("classifies paused, terminal waits and unknown without counting them active", () => {
@@ -90,6 +119,8 @@ describe("subagents folding", () => {
       "failed",
       "cancelled",
       "recovery_required",
+      "recovery_gated",
+      "recovery_attested",
       "future_state",
       "",
     ];
@@ -115,6 +146,8 @@ describe("subagents folding", () => {
         "failed",
         "cancelled",
         "recovery_required",
+        "recovery_gated",
+        "recovery_attested",
       ].sort(),
     );
     for (const state of TERMINAL_STATES) {
@@ -130,7 +163,7 @@ describe("subagents folding", () => {
   });
 
   it("treats every terminal state core reports as finished", () => {
-    // spec §3.1 的 15 条状态；终态 9 条，其余 6 条都不是终态。
+    // 表里 17 条状态；终态 11 条，其余 6 条都不是终态。
     const terminal = [
       "completed",
       "completed_no_changes",
@@ -141,6 +174,8 @@ describe("subagents folding", () => {
       "failed",
       "cancelled",
       "recovery_required",
+      "recovery_gated",
+      "recovery_attested",
     ];
     const live = [
       "queued",
@@ -161,7 +196,7 @@ describe("subagents folding", () => {
     expect(isFinished("constructor")).toBe(false);
   });
 
-  it("clears lastStep for all nine terminal states", () => {
+  it("keeps a step for no terminal state, including the two recovery spellings", () => {
     const terminal = [
       "completed",
       "completed_no_changes",
@@ -172,6 +207,8 @@ describe("subagents folding", () => {
       "failed",
       "cancelled",
       "recovery_required",
+      "recovery_gated",
+      "recovery_attested",
     ];
     for (const state of terminal) {
       expect(toRow(child(`t-${state}`, state, "still running tests")).lastStep).toBeNull();
@@ -240,5 +277,38 @@ describe("subagents folding", () => {
   it("computes a row's parent so the rail can be walked as a tree", () => {
     expect(toRow({ taskId: "a", state: "running", parentTaskId: "root", usage: ZERO_USAGE }).parentTaskId).toBe("root");
     expect(toRow({ taskId: "b", state: "running", usage: ZERO_USAGE }).parentTaskId).toBeNull();
+  });
+
+  it("carries the child's usage through to the row", () => {
+    const usage = { inputTokens: 1200, outputTokens: 340, cacheReadTokens: 5600 };
+    const folded = toRow({ taskId: "a", state: "running", usage });
+    expect(folded.usage).toEqual(usage);
+    expect(applyChildrenUpdated([{ taskId: "b", state: "completed", usage }])[0].usage).toEqual(usage);
+  });
+
+  it("falls back to zero usage when an old daemon omits it", () => {
+    // 老 daemon 不带 `usage` 字段时行仍要能渲染；零值让 `> 0` 判断自然隐藏用量。
+    const bare = toRow({ taskId: "a", state: "running" } as unknown as Parameters<typeof toRow>[0]);
+    expect(bare.usage).toEqual(ZERO_USAGE);
+  });
+
+  it("does not alias the caller's usage object into the row", () => {
+    const usage = { inputTokens: 1, outputTokens: 2, cacheReadTokens: 3 };
+    const folded = toRow({ taskId: "a", state: "running", usage });
+    usage.inputTokens = 99;
+    expect(folded.usage.inputTokens).toBe(1);
+  });
+
+  it("totals input plus output and leaves cache reads out of the user-facing number", () => {
+    expect(totalTokens({ inputTokens: 1200, outputTokens: 340, cacheReadTokens: 5600 })).toBe(1540);
+    expect(totalTokens(ZERO_USAGE)).toBe(0);
+    expect(totalTokens({ inputTokens: 0, outputTokens: 7, cacheReadTokens: 0 })).toBe(7);
+  });
+
+  it("shortens a task id to its first eight characters, keeping short ids whole", () => {
+    expect(shortTaskId("a31f9c20-4d1e-4f4a-9d1a-0b2c3d4e5f60")).toBe("a31f9c20");
+    expect(shortTaskId("task-a")).toBe("task-a");
+    expect(shortTaskId("12345678")).toBe("12345678");
+    expect(shortTaskId("")).toBe("");
   });
 });

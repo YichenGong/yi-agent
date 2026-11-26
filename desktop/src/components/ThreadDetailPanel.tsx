@@ -16,6 +16,7 @@ import { GitDiffView } from "./GitDiffView";
 import { SubagentRail } from "./SubagentRail";
 import { ProcessRail } from "./ProcessRail";
 import { ProcessDetail } from "./ProcessDetail";
+import { SubagentStatusIcon } from "./SubagentStatusIcon";
 import type { SubagentRow } from "../lib/subagents";
 import type { ProcessInfo } from "../lib/protocol";
 import {
@@ -32,9 +33,9 @@ export function ThreadDetailPanel({
   onTabChange,
   onClose,
   railRows,
+  activeCount,
   selectedTaskId,
   onOpenTask,
-  onLeaveTask,
   traceProps,
   diffProps,
   processProps,
@@ -45,11 +46,17 @@ export function ThreadDetailPanel({
   onClose: () => void;
   /** 本会话的子 agent 卡片列表。 */
   railRows: SubagentRow[];
+  /**
+   * 这批行里还在跑的数量，由 `App` 算好传进来。
+   *
+   * **不要**在这里重新过滤：状态栏入口显示的是同一个数，两处各自算一遍就必然
+   * 有机会分叉（入口曾在旁支视图里硬置 0，于是同一批子 agent 在入口写「N」、
+   * 在 Tab 栏写「active/N」）。计数只有一个来源，判据在 `activeSubagentCount`。
+   */
+  activeCount: number;
   /** 正在下钻的任务；为 null 时「子 agent」Tab 显示卡片列表。 */
   selectedTaskId: string | null;
   onOpenTask: (taskId: string) => void;
-  /** 从某个任务的轨迹退回卡片列表。 */
-  onLeaveTask: () => void;
   /** 选中任务时的轨迹详情 props；`selectedTaskId` 为 null 时该位为 null。 */
   traceProps: ComponentProps<typeof SubagentTrace> | null;
   diffProps: ComponentProps<typeof GitDiffView>;
@@ -114,10 +121,22 @@ export function ThreadDetailPanel({
 
   useEffect(() => () => cleanupDrag.current?.(), []);
 
+  // 标签一律不换行。260px 最窄宽 + 大字号下「子 agent」会被折成「子 / agent」，
+  // 每个标签都变两行，行高从 20px 撑到 36px：折行必须禁掉。间距收到 `px-1` 后
+  // 三个标签在最窄最挤的格子里正好放得下；`overflow-x-auto` 只是兜底（更长的
+  // 计数出现时宁可横滑，也不让标题被切掉一半）。
+  //
+  // 焦点环必须自带 `outline-offset-[-2px]`：`overflow-x-auto` 让标签条成了滚动
+  // 容器，而滚动容器会裁掉画在 border box 之外的东西——浏览器默认焦点环正是向外
+  // 画的，于是上下两条边被裁掉。负偏移等于环宽（2px）时整圈都落在 border box
+  // 之内，裁不到。这与 `SubagentRail` 的行、筛选按钮是同一套约定。
   const tabClass = (t: Tab) =>
-    `rounded px-2 py-0.5 text-xs ${
+    `shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-xs focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle ${
       tab === t ? "bg-panel text-fg" : "text-fg-muted hover:text-fg"
     }`;
+
+  // 有活跃子 agent 时 Tab 栏也要能看出来：栏收起时那是状态栏入口的事，
+  // 栏展开时用户眼睛在 Tab 栏上（spec §4.1）。数与入口共用 `activeCount` 属性。
 
   return (
     <aside
@@ -135,16 +154,35 @@ export function ThreadDetailPanel({
           className="absolute inset-y-0 left-0 z-30 w-1.5 cursor-col-resize hover:bg-raised/50"
         />
       )}
-      <div className="flex items-center justify-between px-3 py-1.5">
-        <div role="tablist" className="flex items-center gap-1">
+      <div className="flex items-center justify-between gap-1 py-1.5 pl-2 pr-1.5">
+        {/*
+          标签条自己横向滚动：这是兜底，不是主路径。260px + 大字号下三个标签
+          刚好放得进一行，而标签一旦长过可用宽度（计数变多、文案变长），横滑至少
+          还能让每个标签完整可见——折成两行则会把行高翻倍、把标题切一半。
+          滚动容器需要 `min-w-0`，否则 flex 子项的最小内容宽度会阻止它收缩。
+        */}
+        <div
+          role="tablist"
+          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
+        >
           <button
             type="button"
             role="tab"
             aria-selected={tab === "subagents"}
-            className={tabClass("subagents")}
+            className={`flex items-center gap-[3px] ${tabClass("subagents")}`}
             onClick={() => onTabChange("subagents")}
           >
-            子 agent
+            <span>子 agent</span>
+            {activeCount > 0 ? (
+              <>
+                <SubagentStatusIcon state="running" size="sm" />
+                <span className="tabular-nums">
+                  {activeCount}/{railRows.length}
+                </span>
+              </>
+            ) : railRows.length > 0 ? (
+              <span className="tabular-nums"> {railRows.length}</span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -168,27 +206,22 @@ export function ThreadDetailPanel({
         <button
           type="button"
           aria-label="关闭详情"
-          className="text-xs text-fg-subtle hover:text-fg-muted"
+          className="shrink-0 rounded px-1 text-xs text-fg-subtle hover:text-fg-muted"
           onClick={onClose}
         >
-          关闭
+          <span aria-hidden="true">✕</span>
         </button>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col">
         {tab === "subagents" ? (
           selectedTaskId && traceProps ? (
-            <div className="flex min-h-0 flex-1 flex-col">
-              {/* 退回列表：卡片列表与轨迹详情同处一个 Tab，需要一条回去的路。 */}
-              <button
-                type="button"
-                className="self-start px-3 py-1 text-xs text-sky-300 hover:text-sky-200"
-                onClick={onLeaveTask}
-              >
-                ← 返回子 agent 列表
-              </button>
-              <SubagentTrace {...traceProps} />
-            </div>
+            /*
+              退回列表的路只有 `SubagentTrace` 的面包屑（`‹ 全部` → `onBack`，在
+              `App` 里本就绑到 `leaveSubagentTask`）。这里再画一个「← 返回子 agent
+              列表」就是同一个动作的第二个入口，只会让人犹豫点哪个。
+            */
+            <SubagentTrace {...traceProps} />
           ) : (
             <SubagentRail
               rows={railRows}

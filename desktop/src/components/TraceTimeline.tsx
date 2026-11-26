@@ -9,8 +9,10 @@
  * 2. **状态由详情层给**。加载中、空、失败、断线、刷新提示只有一处生成（`status`），
  *    这里不再造第二套空态，否则两个地方会给出互相矛盾的说法。有历史时即使是
  *    错误态也照常渲染历史：失败不该把用户正在读的东西抹掉。
- * 3. **滚动只有这一个**。`ol`、子任务区、完整信息都在同一个 `overflow-y-auto`
- *    容器里，页面本身不滚。多个滚动区会争夺滚轮，读长轨迹时最容易迷路。
+ * 3. **纵向滚动由这一个视口负责**。`ol` 与「完整任务信息」都挂在这个
+ *    `overflow-y-auto` 容器里，页面本身不滚，滚轮不会在多个纵向滚动区之间
+ *    被抢走。两处例外各自有自己的盒子，且都是「内容超出才滚」：轨迹上方的
+ *    子任务条（`max-h-40`）与单条事件体（`max-h-96`）。
  */
 import {
   forwardRef,
@@ -24,9 +26,11 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 
-import { TraceEvent, type TracePreserve } from "./TraceEvent";
+import { SubagentStatusIcon } from "./SubagentStatusIcon";
+import { TraceEvent } from "./TraceEvent";
 import type { TraceBlock } from "../lib/subagentTraceModel";
 import type { TraceSubscriptionSnapshot } from "../lib/subagentTraceSubscription";
+import type { AgentChildUsage } from "../lib/protocol";
 import { useTraceScroll } from "../hooks/useTraceScroll";
 
 /** How many blocks the first successful view and each "older" step mounts. */
@@ -36,6 +40,8 @@ export interface TraceTimelineTaskInfo {
   taskId: string;
   objective: string | null;
   lastStep: string | null;
+  /** 三项精确用量；调用方没有（行缺失）时为 null，此时不渲染用量行。 */
+  usage?: AgentChildUsage | null;
 }
 
 export interface TraceTimelineProps {
@@ -47,8 +53,13 @@ export interface TraceTimelineProps {
   /** The one status line: loading / empty / error / disconnected / refresh hint. */
   status: ReactNode;
   onFallbackFocus(): void;
-  /** Children area rendered inside the same scroller, after the timeline. */
-  after: (preserve: TracePreserve) => ReactNode;
+  /**
+   * 是否还有执行在途。true 时在竖轨末端画共享状态图标 + 「等待新的执行进展…」。
+   * 判据由详情层给（已知活动状态），这里不自己推断。
+   */
+  waiting?: boolean;
+  /** 尾部图标用哪个执行状态原文；缺省 `running`（最有代表性的活跃态）。 */
+  tailState?: string;
 }
 
 export interface TraceTimelineHandle {
@@ -56,6 +67,16 @@ export interface TraceTimelineHandle {
 }
 
 const NOT_PROVIDED = "服务端未提供";
+
+/**
+ * 精确 token 的千分位写法。
+ *
+ * 头部与列表用 `formatCompact`（`8.1k`，窄栏里读得快）；这里要的是**精确值**，
+ * 用户点开「完整任务信息」就是在问「到底用了多少」，压成 k 反而是丢信息。
+ */
+function thousands(n: number): string {
+  return n.toLocaleString("en-US");
+}
 
 /** Where the mounted window starts, by block key. */
 interface WindowState {
@@ -75,7 +96,10 @@ function initialWindow(identityKey: string): WindowState {
 }
 
 export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>(
-  function TraceTimeline({ identityKey, phase, blocks, taskInfo, status, onFallbackFocus, after }, ref) {
+  function TraceTimeline(
+    { identityKey, phase, blocks, taskInfo, status, onFallbackFocus, waiting = false, tailState = "running" },
+    ref,
+  ) {
     const [window, setWindow] = useState<WindowState>(() => initialWindow(identityKey));
     const [infoOpen, setInfoOpen] = useState(false);
     const scroll = useTraceScroll(identityKey, phase === "ready", onFallbackFocus);
@@ -183,6 +207,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
     });
 
     const hasEarlier = window.initialised && blocks.length > visible.length;
+    const usage = taskInfo.usage ?? null;
 
     return (
       // 外层只负责定位浮钮：浮钮必须悬浮在视口之上，不能占正文流的空间，
@@ -234,6 +259,16 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
                 <dd className="min-w-0 break-words text-fg">
                   {taskInfo.lastStep ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
                 </dd>
+                {usage !== null ? (
+                  <>
+                    <dt className="text-fg-subtle">输入</dt>
+                    <dd className="min-w-0 text-right font-mono text-fg">{thousands(usage.inputTokens)}</dd>
+                    <dt className="text-fg-subtle">输出</dt>
+                    <dd className="min-w-0 text-right font-mono text-fg">{thousands(usage.outputTokens)}</dd>
+                    <dt className="text-fg-subtle">缓存读取</dt>
+                    <dd className="min-w-0 text-right font-mono text-fg">{thousands(usage.cacheReadTokens)}</dd>
+                  </>
+                ) : null}
               </dl>
             </div>
 
@@ -247,15 +282,29 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
               </button>
             ) : null}
 
-            <ol ref={listRef} className="flex min-w-0 flex-col gap-2">
+            {/*
+              竖轨：1px 左边界 + 16px 左内距。每条事件的圆点由 `TraceEvent` 自己
+              贴在轨上（`-left-[19px]`），列表本身不再画卡片边框。
+            */}
+            <ol
+              ref={listRef}
+              className="relative ml-2 flex min-w-0 flex-col gap-3 border-l border-line pl-4"
+            >
               {visible.map((block) => (
                 <li key={block.key} data-trace-key={block.key} tabIndex={-1} className="min-w-0">
                   <TraceEvent block={block} onPreserve={scroll.preserve} />
                 </li>
               ))}
+              {waiting ? (
+                // 环就压在竖轨末端：它是这条轨「还在往前走」的信号，不是又一行内容。
+                <li data-trace-tail="" className="relative flex min-w-0 items-center">
+                  <span className="absolute -left-[22px] top-1/2 flex -translate-y-1/2">
+                    <SubagentStatusIcon state={tailState} size="sm" />
+                  </span>
+                  <span className="text-xs text-fg-faint">等待新的执行进展…</span>
+                </li>
+              ) : null}
             </ol>
-
-            {after(scroll.preserve)}
           </div>
         </div>
 
@@ -265,7 +314,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
             onClick={scroll.scrollToBottom}
             className="absolute bottom-2 right-3 rounded-full border border-line bg-raised px-3 py-1 text-xs text-fg-muted shadow hover:text-fg"
           >
-            回到底部
+            回到最新 ↓
           </button>
         ) : null}
       </div>

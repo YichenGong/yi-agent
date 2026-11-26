@@ -71,7 +71,12 @@ import {
   wireTotalsToTotals,
   wireUsageToUsage,
 } from "./lib/protocol";
-import { childrenOf, parentOf, SubagentRailStore } from "./lib/subagents";
+import {
+  activeSubagentCount,
+  childrenOf,
+  parentOf,
+  SubagentRailStore,
+} from "./lib/subagents";
 import { traceTargetKey } from "./lib/subagentTraceSubscription";
 import {
   DEFAULT_TAG_NAMES,
@@ -138,6 +143,7 @@ import { RuntimeVersionBanner } from "./components/RuntimeVersionBanner";
 import { RuntimeStartupNotice } from "./components/RuntimeStartupNotice";
 import { RuntimeActivationNotice } from "./components/RuntimeActivationNotice";
 import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
+import { SubagentStatusIcon } from "./components/SubagentStatusIcon";
 import { ACQUIRE_FAILED_REASON, startupIssueReason } from "./lib/runtimeStartupIssue";
 import { wantedProjects } from "./lib/runtimeLease";
 import { subscribeDragDrop } from "./lib/dragDropSubscribe";
@@ -3540,6 +3546,20 @@ export default function App() {
     })();
 
   /**
+   * 右侧详情栏（「子 agent」Tab 栏）与状态栏入口共用的同一份行与活跃计数。
+   *
+   * 栏收起时那颗入口图标是用户唯一能感知「后台还在跑」的地方，所以两处的数字
+   * **必须**出自同一个判据。这里算一次，`ThreadDetailPanel` 只按 props 渲染，
+   * 不再自己过滤一遍——否则任一处的分支（例如早先入口在旁支视图硬置 0）都会让
+   * 同一批子 agent 在入口显示「N」、在 Tab 栏显示「active/N」。
+   *
+   * 旁支视图下也**不**特殊处理：面板显示的本来就是父会话的行（旁支里
+   * `sess.currentId` 仍是父），入口若单独回退到总数或 0，同样会与栏内打架。
+   */
+  const panelRailRows = sess.railRows;
+  const panelActiveChildren = activeSubagentCount(panelRailRows);
+
+  /**
    * 状态栏里的会话标识（spec §4.1：只借**已有**文本位）。
    *
    * 只标三件事：我在旁支、它只读、怎么回去。父的审批状态也在这里简述一句——
@@ -4255,7 +4275,7 @@ export default function App() {
                         );
                     }}
                     className={`flex items-center gap-1 rounded p-1 hover:bg-raised/50 hover:text-fg ${
-                      sess.railRows.length > 0
+                      panelRailRows.length > 0
                         ? "text-fg-muted"
                         : "text-fg-subtle"
                     } ${sess.panelOpen ? "bg-raised/40" : ""}`}
@@ -4270,9 +4290,20 @@ export default function App() {
                       <path d="M9.1 5.8 11.3 8 9.1 10.2V5.8Z" />
                       <path d="M12.2 5.8 14.4 8l-2.2 2.2V5.8Z" />
                     </svg>
-                    {sess.railRows.length > 0 && (
-                      <span className="text-xs">{sess.railRows.length}</span>
-                    )}
+                    {/*
+                      收起时也要能看出后台有子 agent 在跑：有活跃的就在图标旁放一个
+                      迷你旋转环 + `活跃/总数`，全部结束只剩总数（spec §4.1）。
+                    */}
+                    {panelActiveChildren > 0 ? (
+                      <>
+                        <SubagentStatusIcon state="running" size="sm" />
+                        <span className="text-xs tabular-nums">
+                          {panelActiveChildren}/{panelRailRows.length}
+                        </span>
+                      </>
+                    ) : panelRailRows.length > 0 ? (
+                      <span className="text-xs tabular-nums">{panelRailRows.length}</span>
+                    ) : null}
                   </button>
                 ) : null
               }
@@ -4290,10 +4321,10 @@ export default function App() {
               tab={sess.detailTab}
               onTabChange={changeDetailTab}
               onClose={() => closeSubagentPanel()}
-              railRows={railStore.get(sess.currentId)}
+              railRows={panelRailRows}
+              activeCount={panelActiveChildren}
               selectedTaskId={trace.view.selected?.taskId ?? null}
               onOpenTask={(taskId) => openSubagentTask(sess.currentId!, taskId)}
-              onLeaveTask={leaveSubagentTask}
               traceProps={
                 trace.view.selected !== null && trace.view.actions !== null
                   ? {

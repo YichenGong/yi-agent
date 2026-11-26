@@ -217,9 +217,15 @@ impl RuntimeRepository {
             params![root.to_string()],
         )?;
         transaction.execute(
-            "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json)
-             VALUES (?1, ?2, NULL, 0, 'queued', 1, ?3, ?4)",
-            params![task.to_string(), root.to_string(), attempt.to_string(), delivery_json],
+            "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json, objective)
+             VALUES (?1, ?2, NULL, 0, 'queued', 1, ?3, ?4, ?5)",
+            params![
+                task.to_string(),
+                root.to_string(),
+                attempt.to_string(),
+                delivery_json,
+                definition.objective
+            ],
         )?;
         insert_attempt(&transaction, attempt, task, 1, "queued")?;
         let limits = WatchdogLimits {

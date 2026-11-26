@@ -22,7 +22,7 @@ import { applyTheme, type Theme } from "../../src/lib/theme";
 import type { AgentTraceRow, ProcessInfo } from "../../src/lib/protocol";
 import type { TraceActionSnapshot } from "../../src/lib/subagentTraceActions";
 import type { TraceSubscriptionSnapshot } from "../../src/lib/subagentTraceSubscription";
-import type { SubagentRow } from "../../src/lib/subagents";
+import { activeSubagentCount, type SubagentRow } from "../../src/lib/subagents";
 import "../../src/index.css";
 
 type Scenario = "long" | "emptyMetadata" | "error" | "children" | "images";
@@ -144,6 +144,11 @@ function rowsFor(scenario: Scenario): AgentTraceRow[] {
   }
 }
 
+/** 一行用量，形如 daemon 推送的三项；夹具用它验证紧凑数字与总计。 */
+function usage(inputTokens: number, outputTokens: number) {
+  return { inputTokens, outputTokens, cacheReadTokens: Math.round(inputTokens / 2) };
+}
+
 function rowFor(scenario: Scenario, overrides: Partial<SubagentRow> = {}): SubagentRow {
   const base: SubagentRow = {
     taskId: "task-a",
@@ -152,6 +157,7 @@ function rowFor(scenario: Scenario, overrides: Partial<SubagentRow> = {}): Subag
     lastStep: "正在读取 auth/session.ts",
     finished: false,
     parentTaskId: null,
+    usage: usage(9800, 2600),
   };
   if (scenario === "emptyMetadata") {
     // The real "server sent nothing" shape: `objective`/`lastStep` absent.
@@ -166,24 +172,63 @@ function rowFor(scenario: Scenario, overrides: Partial<SubagentRow> = {}): Subag
   return { ...base, ...overrides };
 }
 
+/** 一个三层委派树 + 一个独立根：引导线、末位拐角、层级角标都要有东西可画。 */
 function childrenFor(scenario: Scenario): SubagentRow[] {
   if (scenario !== "children") return [];
   return [
     {
       taskId: "task-a-1",
-      objective: "验证 token 刷新",
+      objective: "验证 token 刷新边界",
       state: "running",
       lastStep: "运行集成测试",
       finished: false,
       parentTaskId: "task-a",
+      usage: usage(6500, 1600),
+    },
+    {
+      taskId: "task-a-1-1",
+      objective: "补充并发刷新的竞态用例",
+      state: "waiting_for_permission",
+      lastStep: null,
+      finished: false,
+      parentTaskId: "task-a-1",
+      usage: usage(2400, 800),
+    },
+    {
+      taskId: "task-a-1-1-1",
+      objective: "第四层：验证刷新令牌被分布式锁串行化后的重试退避",
+      state: "waiting_for_children",
+      lastStep: null,
+      finished: false,
+      parentTaskId: "task-a-1-1",
+      usage: usage(1200, 400),
+    },
+    {
+      taskId: "task-a-1-1-1-1",
+      objective: "第五层：锁超时后的兜底路径",
+      state: "queued",
+      lastStep: null,
+      finished: false,
+      parentTaskId: "task-a-1-1-1",
+      usage: usage(0, 0),
     },
     {
       taskId: "task-a-2",
-      objective: "覆盖并发刷新场景",
+      objective: "覆盖 refresh cookie 配置",
       state: "completed",
       lastStep: null,
       finished: true,
       parentTaskId: "task-a",
+      usage: usage(2800, 400),
+    },
+    {
+      taskId: "task-b",
+      objective: "重构旧版中间件",
+      state: "blocked",
+      lastStep: null,
+      finished: true,
+      parentTaskId: null,
+      usage: usage(5600, 1200),
     },
   ];
 }
@@ -219,6 +264,8 @@ interface State {
    * be a different identity — which is what opening another task is.
    */
   viewKey: number;
+  /** When true the rail gets no rows, so the empty state is what renders. */
+  railEmpty: boolean;
 }
 
 let state: State = {
@@ -231,6 +278,7 @@ let state: State = {
   selected: "task-a",
   panelKey: 0,
   viewKey: 0,
+  railEmpty: false,
 };
 
 /** A re-render trigger the probe can call synchronously. */
@@ -256,7 +304,10 @@ function Fixture() {
   const selected = state.selected;
 
   // The panel mirrors the real app: the rail lists tasks, the detail replaces it.
-  const railRows = useMemo(() => [rowFor(scenario), ...childrenFor(scenario)], [scenario]);
+  const railRows = useMemo(
+    () => (state.railEmpty ? [] : [rowFor(scenario), ...childrenFor(scenario)]),
+    [scenario, state.railEmpty],
+  );
 
   const subscription = subscriptionOf(state);
 
@@ -269,9 +320,9 @@ function Fixture() {
         onTabChange={() => {}}
         onClose={() => {}}
         railRows={railRows}
+        activeCount={activeSubagentCount(railRows)}
         selectedTaskId={selected}
         onOpenTask={(taskId) => mutate({ selected: taskId })}
-        onLeaveTask={() => mutate({ selected: null })}
         traceProps={
           selected === null
             ? null
@@ -459,6 +510,18 @@ Object.assign(window, {
         ?.getBoundingClientRect().width ?? 0;
     },
     loadScenario,
+    /** 回到列表视图：截图列表（汇总条 + 树）时用。 */
+    showList() {
+      mutate({ selected: null });
+    },
+    /** 清空列表：截「暂无子 agent」空态用。 */
+    showEmpty() {
+      mutate({ selected: null, scenario: "long", rows: [], railEmpty: true });
+    },
+    /** 打开某一行，切到轨迹视图。 */
+    openTask(taskId: string) {
+      mutate({ selected: taskId });
+    },
     /**
      * One authoritative snapshot with `blocks` folded blocks, as a session that
      * already has a long history would arrive. This is the only shape that can
@@ -546,6 +609,23 @@ Object.assign(window, {
       const el = viewport();
       if (el) el.scrollTop = top;
     },
+    /**
+     * The floating "回到最新 ↓" control, or null while the view is following.
+     *
+     * It only mounts when the view is paused, so its presence *is* the paused
+     * state read from the paint rather than from internal state. `box` is where a
+     * real pointer click can be aimed.
+     */
+    jumpControl() {
+      const el = [...document.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => (button.textContent ?? "").trim().startsWith("回到最新")) ?? null;
+      if (el === null) return null;
+      const rect = el.getBoundingClientRect();
+      return {
+        text: (el.textContent ?? "").trim(),
+        box: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+      };
+    },
     /** Hit-test geometry for the panel's own viewport, used to aim real wheel input. */
     viewportBox() {
       const el = viewport();
@@ -564,8 +644,10 @@ Object.assign(window, {
         anchorOffset: anchor.offset,
         messageReachable: messageReachable(),
         documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-        /** Whether the panel is pinned to the newest content (the "回到底部" button is hidden). */
-        following: [...document.querySelectorAll("button")].every((b) => b.textContent?.trim() !== "回到底部"),
+        /** Whether the panel is pinned to the newest content (the "回到最新 ↓" button is hidden). */
+        following: [...document.querySelectorAll("button")].every(
+          (b) => !(b.textContent ?? "").trim().startsWith("回到最新"),
+        ),
         scrollTop: el?.scrollTop ?? 0,
       };
     },
@@ -713,6 +795,160 @@ Object.assign(window, {
           : document.getElementById(el.getAttribute("aria-controls") as string) !== null,
       }));
     },
+    /**
+     * Focus the header tab at `index`, so a real Tab keypress can then move the
+     * ring to its neighbour. Returns whether the tab existed.
+     */
+    focusTab(index: number) {
+      const tabs = document.querySelectorAll<HTMLElement>('[role="tablist"] [role="tab"]');
+      const tab = tabs[index];
+      if (tab === undefined) return false;
+      tab.focus();
+      return true;
+    },
+    /**
+     * Focus ring of whichever header tab currently has keyboard focus.
+     *
+     * The tab strip is a scroll container (`overflow-x-auto`), and a scroll
+     * container clips anything painted outside its content box — which is exactly
+     * where the browser default focus ring is drawn. So "is the ring visible?"
+     * cannot be answered by `outline-style` alone; the ring's outer edge has to be
+     * compared with the scroller's box.
+     *
+     * `outlineStyle` also tells our ring apart from the UA default: ours resolves to
+     * `solid` (Tailwind vars), the browser's is `auto`.
+     *
+     * `ringContrast` answers the other half of WCAG 2.2 SC 1.4.11: a ring that is
+     * painted but invisible (1.73:1 grey on grey) is no focus indicator at all.
+     * Computed here because only the real engine knows what the ring colour actually
+     * resolved to and what it is sitting on. Returns null when focus is not on a
+     * tab, so a caller can tab until it is.
+     */
+    tabFocusRing() {
+      const panel = document.querySelector<HTMLElement>('aside[aria-label="会话详情"]');
+      const tablist = panel?.querySelector<HTMLElement>('[role="tablist"]') ?? null;
+      const active = document.activeElement as HTMLElement | null;
+      if (tablist === null || active === null) return null;
+      if (active.getAttribute("role") !== "tab" || !tablist.contains(active)) return null;
+      const style = getComputedStyle(active);
+      const rect = active.getBoundingClientRect();
+      const listRect = tablist.getBoundingClientRect();
+      const width = Number.parseFloat(style.outlineWidth) || 0;
+      const offset = Number.parseFloat(style.outlineOffset) || 0;
+      // The ring occupies the band from `offset` to `offset + width` outward from
+      // the border box, so its far edge sits this far outside the tab's own box.
+      const reach = offset + width;
+      // 环的参照物是它自己所在的标签的底色：标签可能带 `bg-panel`（选中态）
+      // 或透明（未选中，底色来自父级），所以按整条祖先链合成成一种不透明色。
+      const fg = parseColor(style.outlineColor);
+      const bgColor = backgroundOf(active);
+      const ringContrast =
+        fg === null
+          ? null
+          : contrastOfColors(
+              [fg[0] * fg[3] + bgColor[0] * (1 - fg[3]),
+               fg[1] * fg[3] + bgColor[1] * (1 - fg[3]),
+               fg[2] * fg[3] + bgColor[2] * (1 - fg[3])],
+              [bgColor[0], bgColor[1], bgColor[2]],
+            );
+      return {
+        text: (active.textContent ?? "").trim(),
+        focusVisible: active.matches(":focus-visible"),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: width,
+        outlineOffset: offset,
+        outlineColor: style.outlineColor,
+        // 环下面真实的底色（已把整条祖先链合成成一种不透明色），不是一个可能
+        // 为 `transparent` 的 `backgroundColor`——后者量不出对比度。
+        background: `rgb(${Math.round(bgColor[0])}, ${Math.round(bgColor[1])}, ${Math.round(bgColor[2])})`,
+        ringContrast,
+        ringTop: rect.top - reach,
+        ringBottom: rect.bottom + reach,
+        ringLeft: rect.left - reach,
+        ringRight: rect.right + reach,
+        scrollerTop: listRect.top,
+        scrollerBottom: listRect.bottom,
+        scrollerLeft: listRect.left,
+        scrollerRight: listRect.right,
+      };
+    },
+    /**
+     * Geometry of the header tab strip.
+     *
+     * `lineHeightPx` is what makes "did the label wrap?" measurable: a single-line
+     * tab is ~20px tall, a wrapped one ~36px. `clipped` compares the scroller's
+     * scrollWidth with its clientWidth, so a tab that got cut off is not silently
+     * accepted just because the row did not overflow the panel.
+     */
+    tabBar() {
+      const panel = document.querySelector<HTMLElement>('aside[aria-label="会话详情"]');
+      if (panel === null) return null;
+      const tablist = panel.querySelector<HTMLElement>('[role="tablist"]');
+      if (tablist === null) return null;
+      const tabs = [...tablist.querySelectorAll<HTMLElement>('[role="tab"]')].map((tab) => {
+        const rect = tab.getBoundingClientRect();
+        const style = getComputedStyle(tab);
+        return {
+          text: (tab.textContent ?? "").trim(),
+          height: Math.round(rect.height),
+          whiteSpace: style.whiteSpace,
+          scrollWidth: tab.scrollWidth,
+          clientWidth: tab.clientWidth,
+        };
+      });
+      const close = panel.querySelector<HTMLElement>('button[aria-label="关闭详情"]');
+      const tablistRect = tablist.getBoundingClientRect();
+      return {
+        tabs,
+        scrollerOverflow: tablist.scrollWidth - tablist.clientWidth,
+        tablistRight: Math.round(tablistRect.right),
+        closeLeft: close === null ? null : Math.round(close.getBoundingClientRect().left),
+        panelRight: Math.round(panel.getBoundingClientRect().right),
+      };
+    },
+    /**
+     * The trace heading is a programmatic focus target (`tabIndex={-1}`) so screen
+     * readers land in the panel. It is not an interactive control, so it must not
+     * paint a focus ring: the browser default is a bright blue box that reads as a
+     * broken selection state. Returns null when the heading is not mounted.
+     */
+    headingFocus() {
+      const heading = document.querySelector<HTMLElement>('aside[aria-label="会话详情"] h2');
+      if (heading === null) return null;
+      const style = getComputedStyle(heading);
+      return {
+        focused: document.activeElement === heading,
+        tabIndex: heading.getAttribute("tabindex"),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+        focusVisible: heading.matches(":focus-visible"),
+      };
+    },
+    /**
+     * Vertical offset between each depth badge (`L4`, `L5`, …) and the first line
+     * of its title. On a two-line title an `items-center` wrapper pushes the badge
+     * into the gap between the lines, which reads as a floating stray glyph.
+     */
+    depthBadges() {
+      const panel = document.querySelector<HTMLElement>('aside[aria-label="会话详情"]');
+      if (panel === null) return [];
+      const out: { badge: string; offset: number; titleHeight: number }[] = [];
+      for (const row of panel.querySelectorAll<HTMLElement>("button[data-depth]")) {
+        const title = row.querySelector<HTMLElement>(".line-clamp-2");
+        if (title === null) continue;
+        const badge = [...row.querySelectorAll<HTMLElement>("span")].find(
+          (span) => /^L\d+$/.test((span.textContent ?? "").trim()),
+        );
+        if (badge === undefined) continue;
+        out.push({
+          badge: (badge.textContent ?? "").trim(),
+          // Non-zero means the badge drifted away from the title's first line.
+          offset: Math.round((badge.getBoundingClientRect().top - title.getBoundingClientRect().top) * 10) / 10,
+          titleHeight: Math.round(title.getBoundingClientRect().height),
+        });
+      }
+      return out;
+    },
   },
 });
 
@@ -755,6 +991,16 @@ function backgroundOf(el: HTMLElement): [number, number, number, number] {
     ];
   }
   return base;
+}
+
+/** WCAG ratio between two already-composited opaque colours. */
+function contrastOfColors(
+  fg: [number, number, number],
+  bg: [number, number, number],
+): number {
+  const l1 = luminance([fg[0], fg[1], fg[2], 1]);
+  const l2 = luminance([bg[0], bg[1], bg[2], 1]);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
 function contrast(el: HTMLElement): { ratio: number; fg: string; bg: number[] } | null {

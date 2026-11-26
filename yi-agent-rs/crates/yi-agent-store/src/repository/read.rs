@@ -70,7 +70,7 @@ impl RuntimeRepository {
         const ACTIVE: &str = "((t.role = 'session_container' AND COALESCE(c.closed, 0) = 0)
                    OR (t.role <> 'session_container' AND t.state_json NOT IN ('completed', 'completed_no_changes', 'failed', 'cancelled')))";
         let select = "SELECT t.id, t.state_json, t.parent_id IS NULL, t.parent_id, t.thread_id,
-                    t.role, c.closed
+                    t.role, c.closed, t.objective
              FROM tasks t LEFT JOIN session_containers c ON c.root_task_id = t.id";
         let (sql, parameters): (String, Vec<String>) = match (root_session_id, active_only) {
             (Some(session), false) => (
@@ -110,6 +110,10 @@ impl RuntimeRepository {
                     "unknown".to_string()
                 };
                 let historical_execution_state = is_container.then(|| state.clone());
+                // Blank is absence, not a title: a row written by the schedule
+                // path or an empty delegation would otherwise render as an
+                // empty clickable line.
+                let objective: Option<String> = row.get(7)?;
                 Ok(PersistedTaskSummary {
                     task_id: row.get(0)?,
                     state,
@@ -120,6 +124,10 @@ impl RuntimeRepository {
                     role,
                     container_activity,
                     historical_execution_state,
+                    objective: objective
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                    last_step: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()
@@ -135,7 +143,69 @@ impl RuntimeRepository {
                 summary.usage = *usage;
             }
         }
+
+        // 「当前步骤」只对还在动的任务有意义。终态与 `paused` 的最新一条 trace
+        // 描述的是**不再进行**的工作，展示出来会被读成「还在做这件事」，所以两者
+        // 一律不查、恒为 `None`。其余任务用一次批量查询取回，不做 N+1。
+        let active_ids: Vec<String> = summaries
+            .iter()
+            .filter(|summary| !is_terminal_state(&summary.state) && summary.state != "paused")
+            .map(|summary| summary.task_id.clone())
+            .collect();
+        let steps = self.latest_steps_for_tasks(&active_ids)?;
+        for summary in &mut summaries {
+            if let Some(step) = steps.get(&summary.task_id) {
+                summary.last_step = Some(step.clone());
+            }
+        }
         Ok(summaries)
+    }
+
+    /// 每个 task 最新一条 trace 的单行摘要。
+    ///
+    /// 一条 SQL 取回全部 task 的最新行（`MAX(id) GROUP BY task_id` 再自连接），
+    /// 而不是逐 task 查询：列表可能有几十个子任务，N+1 会把这个读路径变成几十次
+    /// 往返。解析失败的行跳过而非让整个列表失败——一行坏数据不该让其它子任务
+    /// 的标题一起消失。
+    fn latest_steps_for_tasks(
+        &self,
+        task_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>, RepositoryError> {
+        let mut steps = std::collections::HashMap::new();
+        if task_ids.is_empty() {
+            return Ok(steps);
+        }
+        let placeholders = (1..=task_ids.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT e.task_id, e.kind, e.payload_json
+             FROM task_trace_events e
+             JOIN (
+                 SELECT task_id, MAX(id) AS max_id
+                 FROM task_trace_events
+                 WHERE task_id IN ({placeholders})
+                 GROUP BY task_id
+             ) latest ON latest.task_id = e.task_id AND latest.max_id = e.id"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(task_ids.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(RepositoryError::Sql)?;
+        for (task_id, kind, payload_json) in rows {
+            if let Some(step) = summarize_trace_step(&kind, &payload_json) {
+                steps.insert(task_id, step);
+            }
+        }
+        Ok(steps)
     }
 
     /// 按 task 聚合其所有 attempt 的用量分项。
@@ -346,5 +416,291 @@ impl RuntimeRepository {
             tasks,
             events,
         })
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    /// Creates a child task through the production insert path, so the summary
+    /// reader starts from a row a real delegation would have written.
+    fn child_with_objective(
+        repository: &mut RuntimeRepository,
+        parent: &TaskId,
+        session: &RootSessionId,
+        objective: &str,
+    ) -> (TaskId, AttemptId) {
+        let child = TaskId::new();
+        let attempt = AttemptId::new();
+        repository
+            .create_child_task_with_attempt_and_objective(
+                &child,
+                session,
+                parent,
+                1,
+                &attempt,
+                1,
+                "running",
+                objective,
+                ChildWriteMode::Coding,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        (child, attempt)
+    }
+
+    #[test]
+    fn v19_database_migrates_to_v20_and_backfills_objective() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.sqlite");
+        RuntimeRepository::open(&path).unwrap();
+
+        // Roll the database back to the v19 shape: no `objective` column and no
+        // v20 version row, so the reopen has to really perform the upgrade and
+        // the backfill instead of finding the work already done.
+        let session = RootSessionId::new();
+        let task = TaskId::new();
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE tasks DROP COLUMN objective;
+                     DELETE FROM schema_migrations WHERE version >= 20;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO sessions (id, project_root, state, config_json)
+                     VALUES (?1, '', 'active', '{}')",
+                    params![session.to_string()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json,
+                                        contract_version, active_attempt_id, delivery_json)
+                     VALUES (?1, ?2, NULL, 0, 'running', 1, '', ?3)",
+                    params![
+                        task.to_string(),
+                        session.to_string(),
+                        r#"{"objective":"回填目标"}"#
+                    ],
+                )
+                .unwrap();
+        }
+
+        let repository = RuntimeRepository::open(&path).unwrap();
+        assert_eq!(repository.schema_version().unwrap(), 20);
+        let summaries = repository.task_summaries(None, false).unwrap();
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.task_id == task.to_string())
+            .expect("the backfilled task must still be listed");
+        assert_eq!(summary.objective.as_deref(), Some("回填目标"));
+    }
+
+    #[test]
+    fn task_summaries_preserves_objective_after_record_delivery() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        let session = RootSessionId::new();
+        let parent = TaskId::new();
+        repository
+            .create_task_with_attempt(&parent, &session, &AttemptId::new(), 1, "running")
+            .unwrap();
+        let (child, child_attempt) = child_with_objective(
+            &mut repository,
+            &parent,
+            &session,
+            "检查登录鉴权与会话恢复逻辑",
+        );
+        let delivery = DeliveryReport::coding(
+            "deadbeef",
+            "main",
+            yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+            "cargo test -p child",
+        );
+
+        repository
+            .record_delivery(&child, &child_attempt, &delivery)
+            .unwrap();
+
+        // Delivering overwrites `delivery_json` with the report, which is exactly
+        // why the objective has to live in its own column.
+        let detail = repository.task_detail(&child).unwrap();
+        assert!(!detail.delivery_json.contains("检查登录鉴权"));
+
+        let summaries = repository.task_summaries(None, false).unwrap();
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.task_id == child.to_string())
+            .unwrap();
+        assert_eq!(summary.state, "completed");
+        assert_eq!(
+            summary.objective.as_deref(),
+            Some("检查登录鉴权与会话恢复逻辑")
+        );
+        assert_eq!(
+            summary.last_step, None,
+            "a finished task has no current step"
+        );
+    }
+
+    #[test]
+    fn task_summaries_derives_latest_step_for_active_tasks_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        let session = RootSessionId::new();
+        let running = TaskId::new();
+        let paused = TaskId::new();
+        let completed = TaskId::new();
+        for (task, state) in [
+            (&running, "running"),
+            (&paused, "paused"),
+            (&completed, "completed"),
+        ] {
+            repository
+                .create_task_with_attempt(task, &session, &AttemptId::new(), 1, state)
+                .unwrap();
+        }
+
+        // Every task gets the same four kinds, so "only the running one has a
+        // step" cannot be explained by one of them having no trace at all.
+        for task in [&running, &paused, &completed] {
+            repository
+                .append_trace(
+                    task,
+                    "assistant_text",
+                    r#"{"type":"assistant_text","text":"先看会话恢复的入口\n第二行不该出现"}"#,
+                )
+                .unwrap();
+            repository
+                .append_trace(
+                    task,
+                    "tool_result",
+                    r#"{"type":"tool_result","name":"bash","is_error":false,"summary":"ok"}"#,
+                )
+                .unwrap();
+            repository
+                .append_trace(
+                    task,
+                    "state_note",
+                    r#"{"type":"state_note","note":"准备读取文件"}"#,
+                )
+                .unwrap();
+        }
+        // The newest row decides the step, and a multi-line summary keeps only
+        // its first line.
+        repository
+            .append_trace(
+                &running,
+                "tool_call",
+                r#"{"type":"tool_call","name":"read","summary":"src/auth/session.ts\n第二行不该出现"}"#,
+            )
+            .unwrap();
+
+        let summaries = repository.task_summaries(None, false).unwrap();
+        let last_step = |task: &TaskId| {
+            summaries
+                .iter()
+                .find(|summary| summary.task_id == task.to_string())
+                .unwrap()
+                .last_step
+                .clone()
+        };
+        assert_eq!(
+            last_step(&running).as_deref(),
+            Some("正在调用 read · src/auth/session.ts")
+        );
+        assert_eq!(last_step(&paused), None, "a paused task derives no step");
+        assert_eq!(
+            last_step(&completed),
+            None,
+            "a terminal task derives no step"
+        );
+    }
+
+    #[test]
+    fn summarize_trace_step_formats_each_known_kind() {
+        assert_eq!(
+            summarize_trace_step(
+                "tool_call",
+                r#"{"type":"tool_call","name":"bash","summary":"cargo test"}"#
+            )
+            .as_deref(),
+            Some("正在调用 bash · cargo test")
+        );
+        assert_eq!(
+            summarize_trace_step(
+                "tool_call",
+                r#"{"type":"tool_call","name":"bash","summary":"   "}"#
+            )
+            .as_deref(),
+            Some("正在调用 bash")
+        );
+        assert_eq!(
+            summarize_trace_step(
+                "tool_result",
+                r#"{"type":"tool_result","name":"bash","is_error":false,"summary":"ok"}"#
+            )
+            .as_deref(),
+            Some("已收到 bash 结果")
+        );
+        assert_eq!(
+            summarize_trace_step(
+                "tool_result",
+                r#"{"type":"tool_result","name":"bash","is_error":true,"summary":"boom"}"#
+            )
+            .as_deref(),
+            Some("bash 执行出错")
+        );
+        // The first *non-empty* line wins, with surrounding spaces trimmed.
+        assert_eq!(
+            summarize_trace_step(
+                "assistant_text",
+                r#"{"type":"assistant_text","text":"\n  第一行  \n第二行"}"#
+            )
+            .as_deref(),
+            Some("第一行")
+        );
+        assert_eq!(
+            summarize_trace_step(
+                "state_note",
+                r#"{"type":"state_note","note":"已暂停\n等待输入"}"#
+            )
+            .as_deref(),
+            Some("已暂停")
+        );
+
+        // Unknown kinds, malformed JSON and missing fields are all `None`: the
+        // summary never invents a step it cannot read.
+        assert_eq!(
+            summarize_trace_step("unknown_kind", r#"{"text":"x"}"#),
+            None
+        );
+        assert_eq!(summarize_trace_step("assistant_text", "not json"), None);
+        assert_eq!(
+            summarize_trace_step("tool_call", r#"{"summary":"x"}"#),
+            None
+        );
+        assert_eq!(
+            summarize_trace_step("state_note", r#"{"note":"   "}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn summarize_trace_step_truncates_to_eighty_characters_on_a_char_boundary() {
+        let text = "中".repeat(120);
+        let payload = serde_json::json!({ "type": "state_note", "note": text }).to_string();
+        let step = summarize_trace_step("state_note", &payload).unwrap();
+        assert_eq!(step.chars().count(), 80);
+        assert!(step.chars().all(|character| character == '中'));
+        assert!(!step.contains('\n'));
     }
 }

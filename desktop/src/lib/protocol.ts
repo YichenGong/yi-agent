@@ -65,6 +65,7 @@ export type { SideUsageWire } from "./generated/SideUsageWire";
 export type { SideTokenTotalsWire } from "./generated/SideTokenTotalsWire";
 export type { SideEffectiveConfigWire } from "./generated/SideEffectiveConfigWire";
 export type { AgentChild } from "./generated/AgentChild";
+export type { AgentChildUsage } from "./generated/AgentChildUsage";
 export type { AgentTraceRow } from "./generated/AgentTraceRow";
 
 /** `agent/children/list` 的响应。 */
