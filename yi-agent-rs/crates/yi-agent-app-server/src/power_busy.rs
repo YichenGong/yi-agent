@@ -158,6 +158,7 @@ pub(crate) fn daemon_busy(runtimes: &ProjectRuntimes) -> bool {
             yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
                 session_id: None,
                 active_only: true,
+                thread_id: None,
             },
             DAEMON_PROBE_TIMEOUT,
         );

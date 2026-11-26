@@ -62,6 +62,15 @@ impl RuntimeRepository {
         root_session_id: Option<&RootSessionId>,
         active_only: bool,
     ) -> Result<Vec<PersistedTaskSummary>, RepositoryError> {
+        self.task_summaries_filtered(root_session_id, active_only, None)
+    }
+
+    pub fn task_summaries_filtered(
+        &self,
+        root_session_id: Option<&RootSessionId>,
+        active_only: bool,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<PersistedTaskSummary>, RepositoryError> {
         // A container's `state_json` is the state of its last attempt, which is
         // history. Filtering "active" on it would hide a conversation that is
         // still open for delegation just because its last turn ended badly --
@@ -69,25 +78,35 @@ impl RuntimeRepository {
         // their own evidence: executions by state, containers by the container row.
         const ACTIVE: &str = "((t.role = 'session_container' AND COALESCE(c.closed, 0) = 0)
                    OR (t.role <> 'session_container' AND t.state_json NOT IN ('completed', 'completed_no_changes', 'failed', 'cancelled')))";
+        // Sidebar titles only ever render a short summary, while `tasks.objective`
+        // holds the full delegation prompt (often several KiB). Truncating on the
+        // summary read path keeps `ListTaskSummaries` well below the 1 MiB IPC
+        // frame cap without discarding the full objective stored in SQLite.
+        const SUMMARY_OBJECTIVE_MAX_CHARS: usize = 200;
+
         let select = "SELECT t.id, t.state_json, t.parent_id IS NULL, t.parent_id, t.thread_id,
                     t.role, c.closed, t.objective
              FROM tasks t LEFT JOIN session_containers c ON c.root_task_id = t.id";
-        let (sql, parameters): (String, Vec<String>) = match (root_session_id, active_only) {
-            (Some(session), false) => (
-                format!("{select} WHERE t.root_session_id = ?1 ORDER BY t.created_at, t.id"),
-                vec![session.to_string()],
-            ),
-            (None, true) => (
-                format!("{select} WHERE {ACTIVE} ORDER BY t.created_at, t.id"),
-                Vec::new(),
-            ),
-            (None, false) => (format!("{select} ORDER BY t.created_at, t.id"), Vec::new()),
-            (Some(session), true) => (
-                format!(
-                    "{select} WHERE t.root_session_id = ?1 AND {ACTIVE} ORDER BY t.created_at, t.id"
-                ),
-                vec![session.to_string()],
-            ),
+        let mut clauses: Vec<String> = Vec::new();
+        let mut parameters: Vec<String> = Vec::new();
+        if let Some(session) = root_session_id {
+            parameters.push(session.to_string());
+            clauses.push(format!("t.root_session_id = ?{}", parameters.len()));
+        }
+        if let Some(thread) = thread_id {
+            parameters.push(thread.to_string());
+            clauses.push(format!("t.thread_id = ?{}", parameters.len()));
+        }
+        if active_only {
+            clauses.push(ACTIVE.to_string());
+        }
+        let sql = if clauses.is_empty() {
+            format!("{select} ORDER BY t.created_at, t.id")
+        } else {
+            format!(
+                "{select} WHERE {} ORDER BY t.created_at, t.id",
+                clauses.join(" AND ")
+            )
         };
         let mut statement = self.connection.prepare(&sql)?;
         let mut summaries = statement
@@ -126,7 +145,8 @@ impl RuntimeRepository {
                     historical_execution_state,
                     objective: objective
                         .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty()),
+                        .filter(|value| !value.is_empty())
+                        .map(|value| truncate_chars(&value, SUMMARY_OBJECTIVE_MAX_CHARS)),
                     last_step: None,
                 })
             })?
@@ -702,5 +722,89 @@ mod summary_tests {
         assert_eq!(step.chars().count(), 80);
         assert!(step.chars().all(|character| character == '中'));
         assert!(!step.contains('\n'));
+    }
+
+    #[test]
+    fn task_summaries_filtered_narrows_to_matching_thread_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        let session = RootSessionId::new();
+        let parent = TaskId::new();
+        repository
+            .create_task_with_attempt(&parent, &session, &AttemptId::new(), 1, "running")
+            .unwrap();
+        let child_a = TaskId::new();
+        repository
+            .create_child_task_with_attempt_and_objective(
+                &child_a,
+                &session,
+                &parent,
+                1,
+                &AttemptId::new(),
+                1,
+                "running",
+                "thread a work",
+                ChildWriteMode::ReadOnly,
+                None,
+                Some("thread-a"),
+                None,
+            )
+            .unwrap();
+        let child_b = TaskId::new();
+        repository
+            .create_child_task_with_attempt_and_objective(
+                &child_b,
+                &session,
+                &parent,
+                1,
+                &AttemptId::new(),
+                1,
+                "running",
+                "thread b work",
+                ChildWriteMode::ReadOnly,
+                None,
+                Some("thread-b"),
+                None,
+            )
+            .unwrap();
+
+        let only_a = repository
+            .task_summaries_filtered(None, false, Some("thread-a"))
+            .unwrap();
+        assert_eq!(only_a.len(), 1);
+        assert_eq!(only_a[0].task_id, child_a.to_string());
+        assert_eq!(only_a[0].thread_id.as_deref(), Some("thread-a"));
+    }
+
+    #[test]
+    fn task_summaries_truncates_oversized_objective_on_a_char_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        let session = RootSessionId::new();
+        let parent = TaskId::new();
+        repository
+            .create_task_with_attempt(&parent, &session, &AttemptId::new(), 1, "running")
+            .unwrap();
+        let long_objective = format!("  {}  ", "调研".repeat(400));
+        let (child, _attempt) =
+            child_with_objective(&mut repository, &parent, &session, &long_objective);
+
+        let summaries = repository.task_summaries(Some(&session), false).unwrap();
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.task_id == child.to_string())
+            .unwrap();
+        let objective = summary
+            .objective
+            .as_deref()
+            .expect("objective must be present");
+        assert!(
+            objective.chars().count() <= 200,
+            "summary objective must stay compact so ListTaskSummaries does not blow past the IPC frame cap, got {} chars",
+            objective.chars().count()
+        );
+        assert!(objective.starts_with("调研"));
     }
 }

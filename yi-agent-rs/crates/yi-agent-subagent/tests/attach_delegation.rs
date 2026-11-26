@@ -1028,6 +1028,7 @@ async fn a_tool_repairs_a_daemon_that_died() {
         yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
             session_id: Some(handle.session_id.clone()),
             active_only: false,
+            thread_id: None,
         },
     )
     .expect("the socket answers");
@@ -1233,6 +1234,7 @@ async fn a_replaced_daemon_invalidates_the_cached_root() {
         yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
             session_id: Some(handle.session_id.clone()),
             active_only: false,
+            thread_id: None,
         },
     )
     .expect("the socket answers");
@@ -1265,6 +1267,7 @@ async fn a_turn_whose_daemon_was_replaced_fails_instead_of_replaying() {
             yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
                 session_id: Some(handle.session_id.clone()),
                 active_only: false,
+                thread_id: None,
             },
         )
         .expect("the socket answers");
@@ -1621,6 +1624,7 @@ fn a_single_shot_request_is_not_replayed_after_an_ambiguous_failure() {
             |handle| yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
                 session_id: Some(handle.session_id.clone()),
                 active_only: false,
+                thread_id: None,
             },
         )
         .expect_err("the peer read the request and never answered");
@@ -1662,6 +1666,7 @@ fn a_single_shot_request_is_not_replayed_after_an_ambiguous_failure() {
         |handle| yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
             session_id: Some(handle.session_id.clone()),
             active_only: false,
+            thread_id: None,
         },
     );
     let after_idempotent = drain(Duration::from_millis(500));

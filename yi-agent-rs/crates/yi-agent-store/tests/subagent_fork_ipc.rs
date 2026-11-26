@@ -290,6 +290,7 @@ fn session_task_count(socket: &std::path::Path, session: &str) -> usize {
         IpcRequest::ListTaskSummaries {
             session_id: Some(session.into()),
             active_only: false,
+            thread_id: None,
         },
     )
     .unwrap() else {

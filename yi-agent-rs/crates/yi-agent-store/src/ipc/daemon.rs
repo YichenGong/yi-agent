@@ -2248,6 +2248,7 @@ pub(crate) fn respond(
         IpcRequest::ListTaskSummaries {
             session_id,
             active_only,
+            thread_id,
         } => {
             let session_id = session_id
                 .as_deref()
@@ -2256,7 +2257,11 @@ pub(crate) fn respond(
             let tasks = context
                 .with_repository(|repository| {
                     repository
-                        .task_summaries(session_id.as_ref(), active_only)
+                        .task_summaries_filtered(
+                            session_id.as_ref(),
+                            active_only,
+                            thread_id.as_deref(),
+                        )
                         .map_err(IpcError::from)
                 })?
                 .into_iter()

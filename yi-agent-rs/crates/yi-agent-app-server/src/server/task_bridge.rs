@@ -73,6 +73,7 @@ pub(crate) fn list_task_summaries(
         yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
             session_id: None,
             active_only: false,
+            thread_id: Some(thread_id.to_string()),
         },
     )
     .map_err(|error| error.to_string())?;
