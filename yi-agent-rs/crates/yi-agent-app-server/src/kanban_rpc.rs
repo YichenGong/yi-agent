@@ -13,10 +13,16 @@ use serde_json::{Value, json};
 /// 清单名。与看板二进制的 `MANIFEST_NAME`、`switch_key` 是同一套约定。
 const MANIFEST_NAME: &str = "superpowers-kanban";
 /// 开关名。只在开发版可能为真，闸门在 `yi-agent-flags::store`。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
 const SWITCH_KEY: &str = "superpowers_kanban";
 
 /// 部署结果。`AlreadyCurrent` 让调用方不必关心「写没写」，只需知道可用了。
 #[derive(Debug, PartialEq, Eq)]
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
 pub(crate) enum ManifestOutcome {
     Deployed { path: PathBuf },
     AlreadyCurrent { path: PathBuf },
@@ -84,6 +90,52 @@ pub(crate) fn board_payload_for(
     }
 }
 
+/// 探测一个项目的看板进程：区分「没有在跑」与「问了但没答上」。
+///
+/// [`board_payload_for`] 把两者都压成 `unavailable`，这对只读面板是对的（都没板
+/// 可看），但对**移除**是危险的错误合并：清单不存在或进程没起时确实没有卡在跑，
+/// 可以放心移除；而 socket 连上了却超时，说明进程**正忙着**，此刻删清单会让监督
+/// 器停掉一个正在干活的看板，恰好打断用户要保住的产出。超时更容易发生在看板
+/// 忙碌时，所以这条路径必须能区分。
+#[derive(Debug)]
+pub(crate) enum BoardProbe {
+    /// 问到了板面。
+    Answered(Value),
+    /// 明确没有在跑：没有清单、清单没声明 socket、socket 路径不可用，或连不上
+    /// socket。看板进程是卡片唯一的推进者，没有它就一定没有卡在跑。
+    NotRunning,
+    /// 进程应该在跑，但这一问没答上（超时、对端提前关闭、应答不可读）。
+    /// 不能据此断言「没有卡在跑」。
+    Busy(String),
+}
+
+/// 探测 `root` 的看板进程。判据与 [`board_payload_for`] 共用同一套路径解析。
+pub(crate) fn probe_board(root: &Path, timeout: std::time::Duration) -> BoardProbe {
+    use yi_agent_supervisors::query_client::QueryError;
+
+    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(root);
+    let manifests = yi_agent_supervisors::manifest::load_manifests(&layout.manifests_dir());
+    let Some(manifest) = manifests.into_iter().find(|m| m.name == MANIFEST_NAME) else {
+        return BoardProbe::NotRunning;
+    };
+
+    let state_dir = layout.state_dir(&manifest.name);
+    let socket = match manifest.query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+    {
+        Some(Ok(path)) => path,
+        // 声明了 socket 却算不出可用路径：进程不可能在这个地址上应答。
+        Some(Err(_)) | None => return BoardProbe::NotRunning,
+    };
+
+    match yi_agent_supervisors::query_client::query(&socket, "list", &json!({}), timeout) {
+        Ok(board) => BoardProbe::Answered(board),
+        // 连不上 = 进程没起（或 socket 已随进程消失）。
+        Err(QueryError::Connect { .. }) => BoardProbe::NotRunning,
+        // 其余都是「可能连着、但这一问没成」：超时最常见。
+        Err(error) => BoardProbe::Busy(format!("{}: {error}", socket.display())),
+    }
+}
+
 /// 在 `PATH` 上找一个可执行文件，返回绝对路径。
 ///
 /// 抽出来是为了测试能用一个必然不存在的名字验证「找不到就是找不到」，
@@ -101,6 +153,9 @@ fn resolve_named_binary(name: &str) -> Option<PathBuf> {
 /// 同一个 `target/<profile>/` 里，所以 app-server 旁边就是 `superpowers-kanban`。
 /// 这条优先于 `PATH`，因为用户机器上的 `PATH` 可能指向一个旧版本（插件平台
 /// 时代装到 `~/.cargo/bin` 的那种），那会让「改了代码却没生效」变成常态。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
 pub(crate) fn resolve_kanban_binary() -> Option<PathBuf> {
     const NAME: &str = "superpowers-kanban";
 
@@ -116,6 +171,9 @@ pub(crate) fn resolve_kanban_binary() -> Option<PathBuf> {
 }
 
 /// 构造清单。抽成纯函数，测试能直接比对字段而不写盘。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
 fn manifest_json(kanban_bin: &Path) -> Value {
     json!({
         "name": MANIFEST_NAME,
@@ -140,6 +198,9 @@ fn manifest_json(kanban_bin: &Path) -> Value {
 ///
 /// `command` 必须是绝对路径：supervisor 用 daemon 的 `PATH` 拉子进程，
 /// 而构建产物在哪个 `target/` 下与那个 `PATH` 不保证一致。
+// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
+// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
+// 接线完成后这些 `allow` 应当删除。
 pub(crate) fn ensure_supervisor_manifest(
     workdir: &Path,
     kanban_bin: &Path,
@@ -162,6 +223,121 @@ pub(crate) fn ensure_supervisor_manifest(
     std::fs::write(&path, format!("{wanted}\n"))
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(ManifestOutcome::Deployed { path })
+}
+
+/// 删掉一个项目的看板监督清单。进程由监督器的对账循环在下一次 tick 停掉
+/// （`supervisor.rs` 的 `manifest removed` 分支）。
+///
+/// 返回 `Ok(true)` 表示真的删了，`Ok(false)` 表示本来就没有——调用方据此决定
+/// 要不要把「移除」当成功。**不删任何看板数据。**
+// 调用方 `kanban/remove` RPC 在同分支的后续提交里接上（计划任务 6），接线后删除。
+pub(crate) fn remove_supervisor_manifest(workdir: &Path) -> Result<bool, String> {
+    let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir)
+        .manifests_dir()
+        .join(format!("{MANIFEST_NAME}.json"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+    }
+}
+
+/// 清理「清单在、`added.json` 不在」的残留。
+///
+/// 这类项目的看板是本次改造前由 `flags/set` 批量部署出来的，没有用户的显式添加
+/// 记录。按新规则它们必须表现为「未添加」，于是清单要清掉（进程随之被停）。
+///
+/// **只删清单**：`board.json`、`inbox/`、卡片一律不动，用户重新添加就全回来。
+/// 返回被清理的项目路径，供实施记录与用户核对。
+pub(crate) fn sweep_orphan_manifests(projects: &[std::path::PathBuf]) -> Vec<String> {
+    sweep_orphan_manifests_with(projects, probe_board_short)
+}
+
+/// 启动清理要扫哪些项目。
+///
+/// 两处容易漏：
+///
+/// 1. **登记的 workspace 全要扫**——改造前的清单是「开关一开就批量部署」的
+///    派生物，散在每个登记项目里。
+/// 2. **宿主自己的工作目录也要扫**——`flags/set` 当年同样给它部署过清单，
+///    只扫登记表会把它漏成「用户没添加过却仍被拉起」的那一个。
+///
+/// 抽成纯函数是为了能被直接断言：原先的验收靠 `include_str!` + 空白折叠去匹配
+/// `serve()` 源码文本，改个换行或抽个局部变量就断，且断的时候只报「字符串不
+/// 匹配」，看不出到底漏了哪一项。
+pub(crate) fn sweep_targets(
+    registered: impl IntoIterator<Item = PathBuf>,
+    host_workdir: &Path,
+) -> Vec<PathBuf> {
+    let mut targets: Vec<PathBuf> = registered.into_iter().collect();
+    targets.push(host_workdir.to_path_buf());
+    targets
+}
+
+/// 清理时用的探测预算。
+///
+/// 启动清理发生在进入请求循环之前，拖太久会让整个 sidecar 迟迟不回话。本地
+/// unix socket 一问通常是毫秒级；这里给足余量，只为覆盖「进程正忙」的情形，
+/// 因为那种情形恰好也是**不该**删清单的情形。
+const SWEEP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn probe_board_short(root: &Path) -> BoardProbe {
+    probe_board(root, SWEEP_PROBE_TIMEOUT)
+}
+
+/// [`sweep_orphan_manifests`] 的可注入版本。
+///
+/// 探测要发真实 socket 询问，没法在纯文件系统夹具里造出来，所以把这一位抽成
+/// 参数：测试用它喂 `Answered` / `Busy` / `NotRunning`，生产用
+/// [`probe_board_short`]。
+pub(crate) fn sweep_orphan_manifests_with(
+    projects: &[std::path::PathBuf],
+    probe: impl Fn(&Path) -> BoardProbe,
+) -> Vec<String> {
+    let mut swept = Vec::new();
+    for project in projects {
+        if crate::kanban_install::is_added(project) {
+            continue;
+        }
+        // 先看一眼有没有卡真在跑。改造前批量部署过清单的项目里，有的正在推进
+        // 任务；只按「没有 added.json」就停进程，等于把用户跑到一半的产出静默
+        // 终止。删错了不可逆（进程被杀，卡的中间状态就丢了），所以这里一律往
+        // 保守方向判：没答上也算「可能在跑」。
+        match probe(project) {
+            BoardProbe::NotRunning => {}
+            BoardProbe::Answered(board) => {
+                let running = crate::rpc::kanban::running_card_titles(&board);
+                if !running.is_empty() {
+                    tracing::warn!(
+                        project = %project.display(),
+                        cards = ?running,
+                        "keeping an orphan kanban manifest: its board still has running cards"
+                    );
+                    continue;
+                }
+            }
+            BoardProbe::Busy(detail) => {
+                tracing::warn!(
+                    project = %project.display(),
+                    %detail,
+                    "keeping an orphan kanban manifest: the board did not answer"
+                );
+                continue;
+            }
+        }
+        match remove_supervisor_manifest(project) {
+            Ok(true) => swept.push(project.to_string_lossy().to_string()),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    project = %project.display(),
+                    "cannot sweep an orphan kanban manifest"
+                );
+            }
+        }
+    }
+    swept
 }
 
 #[cfg(test)]
@@ -382,5 +558,228 @@ mod tests {
             detail.contains("b.sock"),
             "the project's socket must be the one attempted, got: {detail}"
         );
+    }
+
+    /// 移除看板要能删掉清单；本来没有则不算错误（幂等）。
+    #[test]
+    fn removing_a_manifest_is_idempotent() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+
+        assert!(remove_supervisor_manifest(workdir.path()).unwrap());
+        assert!(!remove_supervisor_manifest(workdir.path()).unwrap());
+    }
+
+    /// 没有清单 = 看板进程不可能在跑，探测必须答 `NotRunning` 而不是「忙」。
+    #[test]
+    fn probing_without_a_manifest_reports_not_running() {
+        let workdir = tempfile::tempdir().unwrap();
+        match probe_board(workdir.path(), std::time::Duration::from_millis(50)) {
+            BoardProbe::NotRunning => {}
+            other => panic!("expected NotRunning, got {other:?}"),
+        }
+    }
+
+    /// 清单在但 socket 没人监听 = 进程没起，同样答 `NotRunning`（连不上）。
+    #[test]
+    fn probing_a_dead_socket_reports_not_running() {
+        let workdir = tempfile::tempdir().unwrap();
+        write_manifest_with_socket(workdir.path());
+        match probe_board(workdir.path(), std::time::Duration::from_millis(100)) {
+            BoardProbe::NotRunning => {}
+            other => panic!("expected NotRunning, got {other:?}"),
+        }
+    }
+
+    /// socket 连上了却不应答 = 进程正忙着。这绝不能当成「没在跑」：那会让移除
+    /// 停掉一个正在干活的看板。移除臂据此拒绝，所以探测必须答 `Busy`。
+    #[test]
+    fn probing_an_unresponsive_socket_reports_busy() {
+        let workdir = tempfile::tempdir().unwrap();
+        let socket = write_manifest_with_socket(workdir.path());
+
+        // 只 accept、不读不写：客户端会等到读超时。
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let held = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+
+        match probe_board(workdir.path(), std::time::Duration::from_millis(120)) {
+            BoardProbe::Busy(detail) => {
+                assert!(
+                    detail.contains(&socket.display().to_string()),
+                    "the busy detail must name the socket, got: {detail}"
+                );
+            }
+            other => panic!("expected Busy, got {other:?}"),
+        }
+        let _ = held.join();
+    }
+
+    /// 手写一份清单，`query_socket` 用 `{state_dir}` 占位，让探测走真实解析链。
+    ///
+    /// 返回**解析后**的 socket 路径：路径过长时会回退到 `$TMPDIR/plugin-<hash>.sock`，
+    /// 测试必须按同一套规则拿到真实位置，不能自己拼。
+    fn write_manifest_with_socket(workdir: &Path) -> PathBuf {
+        let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir);
+        let dir = layout.manifests_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = layout.state_dir(MANIFEST_NAME);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let manifest = json!({
+            "name": MANIFEST_NAME,
+            "command": "/nonexistent/superpowers-kanban",
+            "args": ["run"],
+            "switch_key": SWITCH_KEY,
+            "query_socket": "{state_dir}/superpowers-kanban.sock",
+        });
+        let encoded = serde_json::to_string_pretty(&manifest).unwrap();
+        std::fs::write(dir.join(format!("{MANIFEST_NAME}.json")), &encoded).unwrap();
+        yi_agent_supervisors::manifest::SupervisorManifest::parse(&encoded)
+            .expect("our own manifest parses")
+            .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+            .expect("declared")
+            .expect("a short enough socket path")
+    }
+
+    /// 清单在、`added.json` 不在 = 改造前的残留。要清掉清单，且**不碰任何数据**。
+    #[test]
+    fn sweeping_removes_manifests_without_an_added_record() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+        let board = crate::kanban_install::added_path(workdir.path())
+            .parent()
+            .unwrap()
+            .join("board.json");
+        // 真实的改造前残留一定已经有状态目录（看板跑过），所以这里也建出来：
+        // 否则测不出「清理清单时不动同目录下的数据」。
+        std::fs::create_dir_all(board.parent().unwrap()).unwrap();
+        std::fs::write(&board, r#"{"cards":[],"next_order":0}"#).unwrap();
+        // 用户明确要求 `inbox/` 也不能动：它装着还没进板的投递。
+        let inbox_file = board.parent().unwrap().join("inbox").join("note.json");
+        std::fs::create_dir_all(inbox_file.parent().unwrap()).unwrap();
+        std::fs::write(&inbox_file, r#"{"id":"n1","title":"待办"}"#).unwrap();
+
+        let swept = sweep_orphan_manifests(&[workdir.path().to_path_buf()]);
+
+        assert_eq!(swept, vec![workdir.path().to_string_lossy().to_string()]);
+        // 数据必须还在：清理只针对清单。
+        assert!(board.exists());
+        assert!(
+            inbox_file.exists(),
+            "inbox 下的投递不能随清理消失: {}",
+            inbox_file.display()
+        );
+        let manifest = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(!manifest.exists());
+    }
+
+    /// 启动清理必须扫「登记的项目 + 宿主自己的工作目录」两处。
+    #[test]
+    fn sweep_targets_cover_registered_projects_and_the_host_workdir() {
+        let targets = sweep_targets(
+            [PathBuf::from("/proj/a"), PathBuf::from("/proj/b")],
+            Path::new("/host"),
+        );
+
+        assert_eq!(
+            targets,
+            vec![
+                PathBuf::from("/proj/a"),
+                PathBuf::from("/proj/b"),
+                PathBuf::from("/host")
+            ],
+            "the host workdir must be swept too: flags/set used to deploy a manifest there"
+        );
+    }
+
+    /// 残留清单对应的看板若还有卡在跑，**不能**停它：那是用户的产出。
+    ///
+    /// 改造前批量部署过清单的项目里，真有看板在推进任务。只按 `added.json`
+    /// 缺失就删清单，等于下次启动把它们静默停掉——用户看到的是「我的卡跑到一半
+    /// 不见了」。所以清理前必须先问一次板面。
+    #[test]
+    fn sweeping_spares_a_project_whose_board_is_mid_run() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+
+        let swept = sweep_orphan_manifests_with(&[workdir.path().to_path_buf()], |_root| {
+            BoardProbe::Answered(json!({
+                "cards": [{ "id": "c1", "title": "正在跑的卡", "state": "running" }],
+            }))
+        });
+
+        assert!(
+            swept.is_empty(),
+            "a board with a running card must not be swept: {swept:?}"
+        );
+        let manifest = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(manifest.exists(), "the manifest was removed anyway");
+    }
+
+    /// 探测没答上（`Busy`）时按「可能在跑」处理，宁可不清理。
+    #[test]
+    fn sweeping_spares_a_project_when_the_probe_cannot_answer() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+
+        let swept = sweep_orphan_manifests_with(&[workdir.path().to_path_buf()], |_root| {
+            BoardProbe::Busy("timed out".to_string())
+        });
+
+        assert!(
+            swept.is_empty(),
+            "an unanswered probe must be treated as busy"
+        );
+        let manifest = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(manifest.exists());
+    }
+
+    /// 板面读到了、但只有已完成或 stale 的卡：可以清理。
+    #[test]
+    fn sweeping_proceeds_when_no_card_is_actually_running() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+
+        let swept = sweep_orphan_manifests_with(&[workdir.path().to_path_buf()], |_root| {
+            BoardProbe::Answered(json!({
+                "cards": [
+                    { "id": "c1", "title": "做完了", "state": "done" },
+                    { "id": "c2", "title": "旧的", "state": "running", "stale": true },
+                ],
+            }))
+        });
+
+        assert_eq!(swept, vec![workdir.path().to_string_lossy().to_string()]);
+    }
+
+    /// 有 `added.json` 的项目，清单不能被动。
+    #[test]
+    fn sweeping_leaves_properly_added_projects_alone() {
+        let workdir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/kanban/superpowers-kanban");
+        ensure_supervisor_manifest(workdir.path(), bin).unwrap();
+        crate::kanban_install::mark_added(workdir.path(), true).unwrap();
+
+        let swept = sweep_orphan_manifests(&[workdir.path().to_path_buf()]);
+
+        assert!(swept.is_empty());
+        let manifest = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(manifest.exists());
     }
 }

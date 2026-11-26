@@ -1,5 +1,7 @@
 //! `flags/*` 与 `build/*` 域的 RPC 处理函数。
 
+// 生产路径已不再直接拼路径；`deploy_for_switch_in_projects` 的签名仍要 `Path`。
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,37 +55,10 @@ pub(crate) async fn handle(
                             registry.close_all().await;
                         });
                     }
-                    // 开关打开 = 允许看板干活。进程由 supervisor 按清单拉起，
-                    // 所以先把清单放到它读的位置。拿不到二进制也不报错
-                    // （见 `deploy_for_switch`）。
-                    let name = req
-                        .params
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let enabled = req
-                        .params
-                        .get("enabled")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let workdir = state.theme_handle.workdir().to_path_buf();
-                    let bin = crate::kanban_rpc::resolve_kanban_binary();
-                    // 已登记项目：清单必须落到**每个**项目里，宿主目录只是其中一个
-                    // 候选（桌面 sidecar 的 workdir 是用户主目录，不是项目）。
-                    let projects: Vec<std::path::PathBuf> = state
-                        .workspaces
-                        .list()
-                        .into_iter()
-                        .map(std::path::PathBuf::from)
-                        .collect();
-                    deploy_for_switch_in_projects(
-                        &workdir,
-                        projects.iter().map(|p| p.as_path()),
-                        &name,
-                        enabled,
-                        bin.as_deref(),
-                    );
+                    // 开关只改配置。看板清单由用户显式添加某个项目时写入
+                    // （`kanban/add`），这里**不碰任何项目目录**——历史上这里会
+                    // 给宿主目录与每个已登记项目批量部署清单，于是开关一打开所有
+                    // 项目一起长出看板，那正是「看板默认就有」的根因。
                     write_response(state.hub, state.client, ok_response(id, value)).await?
                 }
                 Err(error) => {
@@ -96,60 +71,24 @@ pub(crate) async fn handle(
     Ok(Flow::Continue)
 }
 
-/// 打开看板开关时把监督清单部署到项目里。
+/// 看板开关**不再**部署任何监督清单。
 ///
-/// 只处理「打开」这一个方向：关掉时清单留着，由 `stop_when_disabled` 让
-/// supervisor 停进程。删文件会让下次打开多一条排查路径，而它什么也没换来。
+/// 历史行为是「开关一打开，就给宿主目录与每个已登记项目写清单」，于是关掉再打开
+/// 时所有项目一起长出看板——那正是「看板默认就有」的根因。
 ///
-/// 找不到二进制时**静默跳过**，不把失败回给 `flags/set`：用户点一个开关不该
-/// 收到「你的构建缺个文件」。清单缺席会在 `kanban/board` 里如实报 unavailable。
+/// 现在清单只能由 `kanban/add` 针对**单个项目**写入（见 `kanban_install` 与
+/// `rpc/kanban.rs`）。本函数保留为空壳，是为了让「打开开关」与「装配看板」这两件
+/// 事在代码里保持分离：读到这里的人不该以为开关还能顺手装点什么。
 ///
-/// 只在测试里用：生产路径改为按「宿主目录 + 全部已登记项目」部署
-/// （[`deploy_for_switch_in_projects`]）。
+/// 生产路径已无调用者，故只在测试构建下存在（回归测试要用它断言「什么也没写」）。
 #[cfg(test)]
-pub(crate) fn deploy_for_switch(
-    workdir: &Path,
-    name: &str,
-    enabled: bool,
-    kanban_bin: Option<&Path>,
-) {
-    deploy_for_switch_in_projects(workdir, std::iter::empty(), name, enabled, kanban_bin);
-}
-
-/// [`deploy_for_switch`]，外加**已登记项目**的清单部署。
-///
-/// # 为什么宿主目录不够
-///
-/// 清单只对「清单所在的那个项目」有效：supervisor 按项目扫
-/// `<项目>/.yi-agent/supervisors/`，看板进程也按项目解析 state_dir。宿主进程
-/// 自己的 workdir 是用户主目录（桌面 sidecar 就跑在那里），在它下面部署
-/// 只是把清单写进了一个没人当项目看的地方——开关为真，项目里却什么都没有，
-/// 界面于是永远 unavailable。
-///
-/// 所以打开开关时，除了宿主目录（保留给「宿主就是一个项目」的 CLI 用法），
-/// 还要把清单落到每个已登记项目。项目列表由调用方注入：这一层不认识
-/// workspace 索引，测试也不必伪造整张表。
-///
-/// 单个项目失败只记日志、继续下一个：一个目录不可写不该让其余项目的看板
-/// 一起起不来，更不该把 `flags/set` 报成失败（开关本身已经写盘生效）。
 pub(crate) fn deploy_for_switch_in_projects<'a>(
-    workdir: &'a Path,
-    projects: impl IntoIterator<Item = &'a Path>,
-    name: &str,
-    enabled: bool,
-    kanban_bin: Option<&Path>,
+    _workdir: &'a Path,
+    _projects: impl IntoIterator<Item = &'a Path>,
+    _name: &str,
+    _enabled: bool,
+    _kanban_bin: Option<&Path>,
 ) {
-    if !enabled || name != "superpowers_kanban" {
-        return;
-    }
-    let Some(bin) = kanban_bin else {
-        return;
-    };
-    for root in std::iter::once(workdir).chain(projects) {
-        if let Err(error) = crate::kanban_rpc::ensure_supervisor_manifest(root, bin) {
-            tracing::warn!(%error, project = %root.display(), "cannot deploy the kanban supervisor manifest");
-        }
-    }
 }
 
 /// 这次 `flags/set` 是不是「把旁问关掉」。
@@ -166,142 +105,67 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    /// 打开看板开关必须让清单落到项目里。清单是 supervisor 拉起进程的唯一依据，
-    /// 少了它开关就只是个布尔值。
-    #[test]
-    fn enabling_the_kanban_switch_deploys_its_manifest() {
-        let workdir = tempfile::tempdir().unwrap();
-        deploy_for_switch(
-            workdir.path(),
-            "superpowers_kanban",
-            true,
-            Some(Path::new("/opt/kanban/superpowers-kanban")),
-        );
-        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
-            .manifests_dir()
-            .join("superpowers-kanban.json");
-        assert!(
-            path.is_file(),
-            "the manifest must exist after enabling: {}",
-            path.display()
-        );
-    }
-
-    /// 关掉开关不动清单：文件留着，进程由 `stop_when_disabled` 停掉。
-    /// 删文件会让下一次打开多一条「为什么没起来」的排查路径。
-    #[test]
-    fn disabling_the_kanban_switch_leaves_the_manifest_alone() {
-        let workdir = tempfile::tempdir().unwrap();
-        deploy_for_switch(
-            workdir.path(),
-            "superpowers_kanban",
-            true,
-            Some(Path::new("/opt/k")),
-        );
-        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
-            .manifests_dir()
-            .join("superpowers-kanban.json");
-
-        deploy_for_switch(
-            workdir.path(),
-            "superpowers_kanban",
-            false,
-            Some(Path::new("/opt/k")),
-        );
-
-        assert!(path.is_file(), "disabling must not delete the manifest");
-    }
-
-    /// 已登记项目各自的清单都要部署。
+    /// 打开看板开关**不再**给任何项目部署清单。
     ///
-    /// 这是「开关为真、项目里却什么都没有」的第二半根因：桌面 sidecar 的
-    /// workdir 是用户主目录，只在它下面部署对项目毫无用处。supervisor 按
-    /// **项目**扫 `<项目>/.yi-agent/supervisors/`，清单必须在项目里。
+    /// 这是「看板默认就有」的回归测试：清单只能由用户显式添加某项目时写入。
     #[test]
-    fn enabling_the_kanban_switch_deploys_to_every_registered_project() {
+    fn enabling_the_kanban_switch_deploys_no_manifest_anywhere() {
         let workdir = tempfile::tempdir().unwrap();
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
 
         deploy_for_switch_in_projects(
             workdir.path(),
-            [a.path(), b.path()],
+            [a.path().to_path_buf(), b.path().to_path_buf()]
+                .iter()
+                .map(|p| p.as_path()),
             "superpowers_kanban",
             true,
             Some(Path::new("/opt/kanban/superpowers-kanban")),
         );
 
-        for project in [a.path(), b.path()] {
-            let path = yi_agent_supervisors::supervisor::Layout::for_workdir(project)
-                .manifests_dir()
-                .join("superpowers-kanban.json");
+        for root in [workdir.path(), a.path(), b.path()] {
+            let dir = yi_agent_supervisors::supervisor::Layout::for_workdir(root).manifests_dir();
             assert!(
-                path.is_file(),
-                "every registered project needs its own manifest: {}",
-                path.display()
+                !dir.join("superpowers-kanban.json").exists(),
+                "打开开关不该部署清单: {}",
+                dir.display()
             );
         }
     }
 
-    /// 一个项目写不进去，不连坐其余项目，也不把开关报成失败。
+    /// 任何一个开关、任何一种二进制解析结果，都不该凭空长出看板。
+    ///
+    /// 这一条把「开关本身」与「装配看板」彻底解耦：无论 `enabled` 真假、
+    /// 二进制找不找得到、是不是看板这个键，项目目录都保持干净。
     #[test]
-    fn one_unwritable_project_does_not_stop_the_others() {
-        let workdir = tempfile::tempdir().unwrap();
-        let ok = tempfile::tempdir().unwrap();
-        // 用一个「父级是普通文件」的假项目：创建子目录必然失败。
-        let blocked = tempfile::NamedTempFile::new().unwrap();
-        let blocked_project = blocked.path().join("proj");
+    fn no_switch_combination_writes_a_manifest() {
+        for name in ["superpowers_kanban", "lead_agent"] {
+            for enabled in [true, false] {
+                for bin in [Some(Path::new("/opt/k")), None] {
+                    let workdir = tempfile::tempdir().unwrap();
+                    let project = tempfile::tempdir().unwrap();
 
-        deploy_for_switch_in_projects(
-            workdir.path(),
-            [blocked_project.as_path(), ok.path()],
-            "superpowers_kanban",
-            true,
-            Some(Path::new("/opt/kanban/superpowers-kanban")),
-        );
+                    deploy_for_switch_in_projects(
+                        workdir.path(),
+                        [project.path()],
+                        name,
+                        enabled,
+                        bin,
+                    );
 
-        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(ok.path())
-            .manifests_dir()
-            .join("superpowers-kanban.json");
-        assert!(
-            path.is_file(),
-            "a broken project must not stop the healthy one: {}",
-            path.display()
-        );
-    }
-
-    /// 别的开关不触发部署。
-    #[test]
-    fn another_switch_does_not_touch_the_kanban_manifest() {
-        let workdir = tempfile::tempdir().unwrap();
-        deploy_for_switch(
-            workdir.path(),
-            "lead_agent",
-            true,
-            Some(Path::new("/opt/k")),
-        );
-        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
-            .manifests_dir()
-            .join("superpowers-kanban.json");
-        assert!(
-            !path.exists(),
-            "an unrelated switch must not deploy the board"
-        );
-    }
-
-    /// 找不到二进制时静默跳过：开关仍然打开，只是进程起不来。
-    /// 这里不能报错——用户打开一个开关不该收到「你的构建缺个文件」。
-    #[test]
-    fn a_missing_binary_does_not_fail_the_switch() {
-        let workdir = tempfile::tempdir().unwrap();
-        deploy_for_switch(workdir.path(), "superpowers_kanban", true, None);
-        let path = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir.path())
-            .manifests_dir()
-            .join("superpowers-kanban.json");
-        assert!(
-            !path.exists(),
-            "with no binary there is nothing to point a manifest at"
-        );
+                    for root in [workdir.path(), project.path()] {
+                        let dir = yi_agent_supervisors::supervisor::Layout::for_workdir(root)
+                            .manifests_dir();
+                        assert!(
+                            !dir.join("superpowers-kanban.json").exists(),
+                            "{name} enabled={enabled} bin={bin:?} 不该部署清单: {}",
+                            dir.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

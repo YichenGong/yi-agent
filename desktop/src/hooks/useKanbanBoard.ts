@@ -1,15 +1,18 @@
 /**
  * 读看板的一次刷新。
  *
- * 三条约束，都是为了让「开关关着」时会话页完全不受影响：
+ * 两条约束：
  *
  * 1. `enabled === false` 时**一格请求都不发**，也不建定时器。
- * 2. 折叠时停止轮询：面板收起来还在定时读盘是纯浪费。
- * 3. 读失败不改成一个错误态——`unavailable` 本来就是正常状态（进程没起来、
+ * 2. 读失败不改成一个错误态——`unavailable` 本来就是正常状态（进程没起来、
  *    清单还没部署），交给组件决定「不显示」。
+ *
+ * 看板是**用户点名打开**的一块常驻视图，所以启用后立即读一次、然后按
+ * `intervalMs` 一直重读：不刷新的话，「打开看板」和「看一张快照」没区别。
+ * 这里不再有折叠开关——会话页那条折叠栏已经删掉了。
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { RpcCall } from "../lib/rpcCall";
 
@@ -38,7 +41,6 @@ export function useKanbanBoard({
   project?: string | null;
 }) {
   const [payload, setPayload] = useState<KanbanBoardPayload | null>(null);
-  const [expanded, setExpanded] = useState(false);
   // `call` 的引用每次渲染都可能变；存进 ref，免得它成为 effect 依赖而反复重连。
   const callRef = useRef(call);
   callRef.current = call;
@@ -63,23 +65,12 @@ export function useKanbanBoard({
       }
     };
     void read();
+    const timer = setInterval(() => void read(), intervalMs);
     return () => {
       disposed = true;
+      clearInterval(timer);
     };
-  }, [enabled, project]);
+  }, [enabled, project, intervalMs]);
 
-  useEffect(() => {
-    if (!enabled || !expanded) return;
-    const timer = setInterval(() => {
-      void callRef.current("kanban/board", project ? { project } : {}).then(
-        (next) => setPayload(next as KanbanBoardPayload),
-        () => setPayload({ state: "unavailable", detail: "rpc failed" }),
-      );
-    }, intervalMs);
-    return () => clearInterval(timer);
-  }, [enabled, expanded, intervalMs, project]);
-
-  const toggle = useCallback(() => setExpanded((value) => !value), []);
-
-  return { payload, expanded, toggle };
+  return { payload };
 }

@@ -7,6 +7,8 @@ pub(crate) mod git_diff;
 pub mod git_diff_tool;
 pub mod group_store;
 pub mod image_upload;
+// 「这个项目装过看板」的权威事实：`added.json` 存在即已添加。
+pub(crate) mod kanban_install;
 // 看板面板的宿主侧支撑：部署监督清单 + 经 `plugin.query` 转发看板数据。
 pub(crate) mod kanban_rpc;
 pub mod lead;

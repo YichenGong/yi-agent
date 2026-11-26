@@ -337,8 +337,8 @@ async fn unknown_method_returns_method_not_found() {
     // 每个域模块实现了的方法都必须路由到它自己的域。这是 `domain_for` 那张
     // 手维护表的回归网:漏掉一个前缀不会编译报错、也不会让任何测试失败,只会
     // 把一个**本来能工作**的 RPC 静默降级成 `method_not_found`(`device/*`
-    // 在重构期间就是这么坏的)。共 70 行,覆盖除 `initialize`(由 `serve()`
-    // 自己处理)之外的全部域方法。
+    // 在重构期间就是这么坏的)。共 72 行,覆盖除 `initialize`(由 `serve()`
+    // 自己处理)之外的全部域方法。新增域方法时必须同步加一行。
     for (method, expected) in [
         // ---- Ui(`ui/*`,外加并入的 `config/read`) ----
         ("config/read", Domain::Ui),
@@ -393,6 +393,7 @@ async fn unknown_method_returns_method_not_found() {
         ("mcp/list", Domain::Mcp),
         // ---- Kanban(会话页看板面板:只读取数) ----
         ("kanban/board", Domain::Kanban),
+        ("kanban/installed", Domain::Kanban),
         // ---- Thread ----
         ("thread/clear", Domain::Thread),
         ("thread/compact", Domain::Thread),

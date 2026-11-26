@@ -599,6 +599,27 @@ where
         }};
     }
 
+    // 一次性清理改造前的残留：那时候清单是「开关一开就批量部署」的派生物，
+    // 没有用户的显式添加记录。按新规则它们必须表现为「未添加」。
+    //
+    // 只删清单，数据一律不动（用户重新添加就全回来）。失败不致命：清理不成功
+    // 最多是某个项目多一个没人读的清单，界面判据仍是 `added.json`。
+    //
+    // 放在进入请求循环之前：`workspaces` 此刻已就绪，且一次启动只跑一次。清单
+    // 的删除**不做原子性或重试**——它是幂等的，下次启动再扫一遍即可。
+    let orphan_projects = crate::kanban_rpc::sweep_targets(
+        workspaces.list().into_iter().map(std::path::PathBuf::from),
+        &cfg.workdir,
+    );
+    let swept = crate::kanban_rpc::sweep_orphan_manifests(&orphan_projects);
+    if !swept.is_empty() {
+        tracing::info!(
+            count = swept.len(),
+            projects = ?swept,
+            "swept orphan kanban manifests"
+        );
+    }
+
     let local_required = hub.is_connected(&crate::broadcast::ClientId::local());
     let mut local_health = tokio::time::interval(Duration::from_millis(200));
     loop {

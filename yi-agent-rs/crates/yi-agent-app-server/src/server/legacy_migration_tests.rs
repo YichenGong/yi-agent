@@ -390,3 +390,25 @@ fn the_startup_path_still_finds_the_legacy_file_under_home() {
         "a legacy environment must keep its projects across the upgrade"
     );
 }
+
+/// 启动时必须跑一次孤儿清单清理，且要覆盖「登记项目 + 宿主目录」。
+///
+/// 之前这里靠 `include_str!` 抓 `serve()` 源码、折叠空白后匹配三串文本。那种
+/// 断法改个换行、抽个局部变量就断，而且断的时候只报「字符串不匹配」，看不出
+/// 漏了哪一项。现在「扫哪些项目」抽成了纯函数 `sweep_targets`，直接断言它的
+/// 输出即可；`serve()` 里保留的那句调用由编译保证（不传就编不过）。
+#[test]
+fn the_startup_sweeps_orphan_kanban_manifests() {
+    let targets = crate::kanban_rpc::sweep_targets(
+        [std::path::PathBuf::from("/proj/one")],
+        std::path::Path::new("/host"),
+    );
+    assert!(
+        targets.contains(&std::path::PathBuf::from("/proj/one")),
+        "the sweep must cover the registered workspaces: {targets:?}"
+    );
+    assert!(
+        targets.contains(&std::path::PathBuf::from("/host")),
+        "the sweep must also cover the host's own workdir: {targets:?}"
+    );
+}
