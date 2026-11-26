@@ -44,7 +44,6 @@ import {
 
 import { transportFactory } from "./transportFactory";
 import { ChatView } from "./components/ChatView";
-import { KanbanPanel } from "./components/KanbanPanel";
 import { ProjectKanban } from "./components/ProjectKanban";
 import { SideBackBar } from "./components/SideBackBar";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
@@ -4057,18 +4056,6 @@ export default function App() {
                       />
                     )}
                   </ErrorBoundary>
-                  {/*
-                   看板面板：开关关着、看板不可用、或还没读到应答时都渲染 null，
-                   会话页与没有这个功能时完全一致。放在转录列内是为了让它待在
-                   对话正文下方，而不是压在输入区上。
-                  */}
-                  {kanbanEnabled === true && (
-                    <KanbanPanel
-                      enabled
-                      call={kanbanCall}
-                      onOpenThread={(threadId) => void selectThread(threadId)}
-                    />
-                  )}
                   {/*
                    会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
                    （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里

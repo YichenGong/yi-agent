@@ -8973,38 +8973,6 @@ describe("App 灵动岛接线", () => {
   });
 });
 
-describe("App 看板面板", () => {
-  it("开关关闭时会话页没有看板面板，也不发 kanban/board", async () => {
-    render(<App />);
-    await waitFor(() =>
-      expect(screen.getByText("one")).toBeTruthy(),
-    );
-    expect(screen.queryByRole("button", { name: /看板/ })).toBeNull();
-    expect(
-      clients[0].requests.some((r) => r.method === "kanban/board"),
-    ).toBe(false);
-  });
-
-  it("开关打开时出现折叠看板条，展开后显示四列", async () => {
-    state.kanbanFlagEnabled = true;
-    state.dataSources["kanban/board"] = () => ({
-      state: "ok",
-      board: { cards: [{ id: "c1", title: "卡片一", state: "queued" }] },
-    });
-    render(<App />);
-    // 精确到会话页那块面板：侧栏项目下另有一个「看板」入口，只写 /看板/ 会命中它。
-    const toggle = await screen.findByRole("button", {
-      name: /会话页看板面板/,
-    });
-    expect(
-      clients[0].requests.some((r) => r.method === "kanban/board"),
-    ).toBe(true);
-    fireEvent.click(toggle);
-    expect(screen.getByText("卡片一")).toBeTruthy();
-    expect(screen.getByText(/待处理/)).toBeTruthy();
-  });
-});
-
 describe("App 项目看板入口", () => {
   /** 打开某个目录分组的右键菜单。 */
   const openGroupMenu = (ws: string) => {
