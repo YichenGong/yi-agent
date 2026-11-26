@@ -7,9 +7,10 @@ import type { IslandModel, IslandRunning } from "../lib/island/model";
 
 const NOW = 1_700_000_000_000;
 
-const empty: IslandModel = { running: [], finished: [], finishedOverflow: 0 };
+const empty: IslandModel = { awaiting: [], running: [], finished: [], finishedOverflow: 0 };
 
 const runningOnly: IslandModel = {
+  awaiting: [],
   running: [
     { threadId: "r1", title: "重构登录模块" },
     { threadId: "r2", title: "修复打包脚本" },
@@ -19,6 +20,7 @@ const runningOnly: IslandModel = {
 };
 
 const finishedOnly: IslandModel = {
+  awaiting: [],
   running: [],
   finished: [
     { threadId: "f1", title: "迁移数据库", outcome: "failed", completedAt: NOW - 60_000 },
@@ -28,6 +30,7 @@ const finishedOnly: IslandModel = {
 };
 
 const mixed: IslandModel = {
+  awaiting: [],
   running: [{ threadId: "r1", title: "重构登录模块" }],
   finished: [{ threadId: "f1", title: "迁移数据库", outcome: "completed", completedAt: NOW - 60_000 }],
   finishedOverflow: 0,
@@ -73,6 +76,7 @@ describe("DynamicIsland", () => {
 
   it("shows 刚才 for a just-finished item", () => {
     const justNow: IslandModel = {
+      awaiting: [],
       running: [],
       finished: [{ threadId: "f1", title: "刚跑完", outcome: "completed", completedAt: NOW - 1000 }],
       finishedOverflow: 0,
@@ -132,6 +136,7 @@ describe("DynamicIsland", () => {
     rerender(
       <DynamicIsland
         model={{
+          awaiting: [],
           running: [],
           finished: [
             { threadId: "f1", title: "刚刚跑完", outcome: "completed", completedAt: NOW - 1000 },

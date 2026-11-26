@@ -38,6 +38,9 @@ describe("collectIslandInputs", () => {
       unread: false,
       outcome: null,
       completedAt: 0,
+      // Task 2 让 `awaitingSince` 成为必填字段；本分支还没接上真实来源
+      // （那是 Task 4），故此处恒为 null。
+      awaitingSince: null,
     });
   });
 
