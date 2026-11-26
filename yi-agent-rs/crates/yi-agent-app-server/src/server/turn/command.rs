@@ -380,6 +380,9 @@ pub(crate) async fn apply_session_command(
             .await;
             let _ = reply.send(persisted.clone());
         }
+        // 执行语义（重建 agent 让新上限在下一轮边界生效）由后续任务的 Task 3
+        // 实现；这里只留占位，避免本任务把执行逻辑提前塞进来。
+        SessionCommand::HotApplyImageLimit { .. } => {}
     }
     (agent, persisted)
 }

@@ -1137,6 +1137,9 @@ pub(crate) async fn run_thread_driver(
                             SessionCommand::ReloadMcp { reply } => {
                                 let _ = reply.send(Err("另有一个会话命令待执行".into()));
                             }
+                            // 没有回执可送：静默丢弃。探测结果晚到无所谓，下一个
+                            // 轮次边界还会有机会；这里若阻塞反而会拖住 driver。
+                            SessionCommand::HotApplyImageLimit { .. } => {}
                         }
                     } else {
                         pending_session_command = Some(command);
