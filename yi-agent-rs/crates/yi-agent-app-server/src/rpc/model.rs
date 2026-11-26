@@ -160,8 +160,9 @@ pub(crate) async fn handle(
     Ok(Flow::Continue)
 }
 
-/// 探测后写回并广播。**不阻塞**调用方：一轮探测最长 30s，放在 RPC 的
-/// await 链上会把整个连接（以及同一 task 上的其它请求）堵死。
+/// 探测后写回并广播。**不阻塞**调用方：一轮探测最长约 60s（effort 与图片
+/// 张数各自记账，各 30s 预算），放在 RPC 的 await 链上会把整个连接（以及同一
+/// task 上的其它请求）堵死。
 ///
 /// `ProbeRegistry` 用 clone 而非引用移进 task：`AppState` 里的 `&ProbeRegistry`
 /// 活不过这个函数，而 `tokio::spawn` 要求 `'static`。内部是 `Arc<Mutex<..>>`，
