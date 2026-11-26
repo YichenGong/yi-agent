@@ -36,6 +36,22 @@ const mixed: IslandModel = {
   finishedOverflow: 0,
 };
 
+/** 只有一条等审批：岛必须显示，且是「待确认」类条目。 */
+const awaitingOnly: IslandModel = {
+  awaiting: [{ threadId: "p1", title: "重构登录模块", awaitingSince: NOW - 120_000 }],
+  running: [],
+  finished: [],
+  finishedOverflow: 0,
+};
+
+/** 等审批与已完成并存：用来钉顺序与共用播报区。 */
+const awaitingAndFinished: IslandModel = {
+  awaiting: [{ threadId: "p1", title: "重构登录模块", awaitingSince: NOW - 120_000 }],
+  running: [],
+  finished: [{ threadId: "f1", title: "迁移数据库", outcome: "completed", completedAt: NOW - 60_000 }],
+  finishedOverflow: 0,
+};
+
 afterEach(cleanup);
 
 // 本工作区没有 `@testing-library/jest-dom`，`toBeInTheDocument` 不存在（会直接
@@ -120,6 +136,54 @@ describe("DynamicIsland", () => {
     // ……且不能包含走马灯：`role="status"` 隐含 `aria-atomic="true"`，走马灯
     // 每 4 秒转一次会把完成提示重读冲掉。
     expect(region.textContent).not.toContain("个运行中");
+  });
+
+  // 等审批是第三类条目（spec §4.2）：任务停住等用户决定，必须可见。
+  // 图标与已完成同色（`text-fg-muted`），靠形状区分——不做颜色强调。
+  it("renders an awaiting row with the pause icon and its label", () => {
+    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />);
+    expect(screen.getByText("重构登录模块")).toBeTruthy();
+    expect(screen.getByText("待审批")).toBeTruthy();
+    expect(screen.getByText("⏸")).toBeTruthy();
+  });
+
+  // 决策 2：等审批整体排在已完成之上。只测「两类都渲染了」分不出先后，
+  // 所以直接比播报区内按钮的 DOM 顺序。
+  it("puts awaiting above finished", () => {
+    render(<DynamicIsland model={awaitingAndFinished} now={NOW} onOpen={() => {}} />);
+    const confirmRow = screen.getByTestId("island-confirm-row");
+    const finishedRow = screen.getByTestId("island-finished-row");
+    expect(confirmRow.textContent).toContain("重构登录模块");
+    expect(finishedRow.textContent).toContain("迁移数据库");
+    // DOCUMENT_POSITION_FOLLOWING = 已完成行排在等审批行之后。
+    expect(
+      confirmRow.compareDocumentPosition(finishedRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  // 两类条目共用一个播报区：审批到来时要被读出来，与完成提示同一语义。
+  it("keeps awaiting rows inside the same live region as finished", () => {
+    render(<DynamicIsland model={awaitingAndFinished} now={NOW} onOpen={() => {}} />);
+    const region = screen.getByRole("status");
+    expect(region.textContent).toContain("重构登录模块");
+    expect(region.textContent).toContain("迁移数据库");
+  });
+
+  // 决策 6：点等审批行与点完成项同一条路径——打开该会话并前置主窗口。
+  it("reports the clicked awaiting thread id", () => {
+    const onOpen = vi.fn();
+    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={onOpen} />);
+    fireEvent.click(screen.getByText("重构登录模块"));
+    expect(onOpen).toHaveBeenCalledWith("p1");
+  });
+
+  // 形状跟着「有没有待确认条目」走：只有运行中时是胶囊，出现等审批就是多行。
+  it("uses the multi-row shape when only awaiting exists", () => {
+    const { container } = render(
+      <DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />,
+    );
+    // `firstChild` 静态类型是 `ChildNode`，没有 `className`，断言成元素再读。
+    expect((container.firstChild as HTMLElement).className).toContain("rounded-2xl");
   });
 
   // 播报区必须**先于内容存在**：live region 只在「节点已在 DOM、之后内容变化」
