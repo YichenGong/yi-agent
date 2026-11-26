@@ -54,7 +54,13 @@ export interface IslandInput {
   awaitingSince: number | null;
 }
 
-/** 完成列表最多显示几条。设计文档 §4.3。 */
+/**
+ * 待确认条目（等审批 + 已完成）合计最多显示几条。设计文档 §4.3。
+ *
+ * 名字里的 `FINISHED` 是历史遗留：本次改动把配额改成两类共用，等审批**先占位**、
+ * 剩余才给已完成（见 `buildIslandModel` 末尾）。`finished` 因此永远不超过这个数，
+ * 但 `awaiting` 用的也是它。
+ */
 export const ISLAND_MAX_FINISHED = 3;
 
 /**
@@ -72,8 +78,15 @@ export const ISLAND_WIDTH_PX = 472;
 /**
  * 从扁平输入推导显示模型。
  *
- * 三条判据互斥，与侧栏徽标的语义对齐：两处必须相同，否则用户会看到「侧栏有
- * 蓝点但岛上没有」。等审批优先吸收一条会话——它同一时刻只有一个真实状态。
+ * 三条判据互斥，且**与侧栏徽标刻意不同**（`desktop/src/lib/runningSessions.ts`
+ * 的 `countRunningSessions` 只数严格 `running`）：
+ *
+ * - 侧栏徽标对 `running` 与 `awaiting_approval` 都显示（两种都「有事」）；岛上
+ *   把等审批单列一类，所以它在这一点上与徽标一致（都不漏）。
+ * - 但 `running` 段严格按 `status === "running"`：等审批已在上一步 `continue`
+ *   被吸收，不会再落进来。这正是两者的差异——徽标看不到「哪一类」，岛要分开。
+ *
+ * 等审批优先吸收一条会话——它同一时刻只有一个真实状态。
  */
 export function buildIslandModel(
   inputs: readonly IslandInput[],
