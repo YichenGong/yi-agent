@@ -44,10 +44,10 @@ export function collectIslandInputs(
       unread: view.unread,
       outcome,
       completedAt: view.lastCompletedAt,
-      // 审批到达时刻由 Task 1 加进 `ThreadView`、由 Task 4 接到这里。本分支
-      // 只让整棵树能编译，故先给 `null`——未经本任务引入的那种「状态是
-      // awaiting_approval 但没有审批请求」的输入本来就该被判为不显示。
-      awaitingSince: null,
+      // 审批到达时刻：`null` = 没有审批在等。岛用它判断「是否等审批」以及
+      // 排序（卡得最久的在上），而不是看 `status === "awaiting_approval"`——
+      // 状态帧可能先到，那一刻点进去还没有审批框。
+      awaitingSince: view.awaitingSince,
     });
   }
   return inputs;
