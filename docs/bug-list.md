@@ -427,3 +427,18 @@
   验证（回退即红，已逐条实测）：`cargo test -p yi-agent-app-server --lib`（1659 passed，含新增 `server::tests::turn::approval_request_survives_a_full_outbound_queue`——灌满队列后断言审批帧仍送达；回退成 `broadcast_for` 后实测 FAILED、2.24s 报「the approval frame must reach the client even when the queue was full」）、`rpc::mcp::tests::mcp_set_reloads_on_the_selected_thread_in_the_background`（结构判据：`tokio::spawn` 必须在重载块内、`reply_rx.await` 不得落在 spawn 之外）；`cd desktop && npx vitest run`（`SettingsMcpTab.test.tsx` 12 passed，含「所选项目是自己时点名 thread / 是别的项目时不点名」；回退删掉 `threadId:` 后实测 1 failed）、`SettingsDialog` + `App` 390 passed、`npx tsc --noEmit`、`cargo fmt --all -- --check`、`cargo clippy -p yi-agent-app-server --all-targets -- -D warnings` 零告警。
 
   缺陷三的验证：`cargo test -p yi-agent-app-server --lib`（1534 passed）、`cargo test -p yi-agent-app-server --lib management`（51 passed）、`cargo fmt --all`、`cargo clippy -p yi-agent-app-server --all-targets --all-features` 无新增告警；另用隔离实例 + 真实模型跑 stdio 探针端到端复验一次。
+
+- [ ] 看板面板长时间显示「看板不可用 / `plugin-b16a6326f33a64c5.sock: cannot connect to the query socket at …: Connection refused (os error 61)`」，用户报告「持续了很久，后来又自己消失了」（2026-11-27 现场定位，**未修复**）。
+
+  **现象与归属判定。** 这条文案的唯一组装点是 `yi-agent-app-server/src/kanban_rpc.rs:88`（`format!("{}: {error}", socket.display())` 包住 `yi-agent-supervisors/src/query_client.rs:83` 的 `QueryError::Connect`），调用链是 `desktop/src/App.tsx:4028` → `ProjectKanban` → `useKanbanBoard`（5s 定频轮询，`useKanbanBoard.ts:23`）→ `rpc/kanban.rs:239` → `board_payload_for`。**不是** CLI 直连（该 crate 的 `query_client::query` 只有这三处调用点），也**不是**已随插件平台于 11-25 删除的 `plugin/query` 转发。`os error 61`（而非 `os error 2` / ENOENT）是关键指纹：socket 文件在、但没有 listener——因为监督器停进程用的是 `child.kill()`（`supervisor.rs:415`，SIGKILL），子进程来不及跑 `serve_with` 退出前的 `remove_file`。
+
+  **时间线（磁盘证据）。** `.yi-agent/logs/superpowers-kanban.log` 只有两行跨越 17 小时：`2026-11-26T22:57:22 stopped superpowers-kanban (switch off)` → `2026-11-27T15:51:55 started superpowers-kanban (pid 66398)`。中间 **16 小时 54 分无人监听该 socket**；`added.json` 的 `added_at` = `2026-11-27T15:51:35`，晚于应用启动（`desktop` 15:51:19），说明恢复靠的是**用户重新「添加看板」**，不是自愈。`processes.json` 同时期只有一个 guardian 记录被回收（`reclaim-guardian-39549`），旧 daemon 12:42 起、12:46 收，之后空到 15:51。
+
+  **根因（结构性，三个条件叠加成死区）。** 插件进程只由「项目 daemon 里的监督线程」按清单拉起（`yi-agent-runtime/src/supervise.rs:16`，500ms 对账，首轮立即执行）；而 daemon 只在三处被拉起，现场三条全不成立：
+  1. **应用内自愈循环被设计成跳过。** `resident_watch.rs:42` 算出 `embedded`，`watch.rs:138` 在 `!embedded` 时**直接 `return None`**——受管前端（本机 /Applications 版即如此）一个 daemon 都不起，理由是避免与 guardian 抢同一个 runtime socket。见本文件 11-09 那条 P1 的同一处判据。
+  2. **值守 watchman 被用户关掉。** `~/.yi-agent/preferences.json` 里 `resident_daemon_watchman_enabled: false`（`settings_store.rs:93` 是现行键；旧键 `board_watchman_enabled: true` 只作兜底读）。现在只在用户对该项目执行 `kanban/add` 时才写监督清单。
+  3. **桌面 build kind 虽为 dev（`0.1.15-dev+f2eb5b4a`，故 `kanban/add` 可用、`store.rs:114` 的 dev 闸门未拦），但看板数据查询走的是纯只读路径**：`kanban/board` 只调 `board_payload_for`，链上没有 `ensure_running`，不会自愈。
+
+  于是「开关为真 + 进程不在 + 该项目无活跃会话 + 值守关闭」时没有任何通道触发 reconcile；UI 每 5s 重读一次、无退避、永不放弃，把同一条底层错误稳定刷了 17 小时。另一个**独立的可观测缺口**：开关曾被关过（日志写 `switch off`），而 `ProjectKanban` 的「已暂停」分支依赖 UI 的 `kanbanEnabled`（`App.tsx:4028`），开关为真/未知时这个保护不生效，底层错误就直接露在面板上，把真正原因（进程没起）掩盖成一条 socket 报错。
+
+  **完成判据（修复时须满足）。** ① `kanban/board` 在 `Err(QueryError::Connect{..})` 时做一次有预算的 `ensure_running`（或等价的自愈入口），并新增回退即红的用例：清单在、socket 无人监听时，一次 `kanban/board` 之后 `lsof -U` 能看到该 socket 的 listener；② `Supervisor::stop` 在 kill 后清理清单声明的 query socket（含 `plugin-<hash>.sock` 回退路径），新增用例断言 stop 之后 `connect` 得到 ENOENT 而非 ECONNREFUSED；③ 面板在 `state=unavailable` 且错误为 `Connect` 时，文案指明「进程未在运行」，不把 `os error 61` 原文直接给用户；④ 端到端：隔离实例 + 关掉 watchman + 杀掉插件进程，打开看板，判定在 30s 内自动恢复，而不是等到用户重新添加。
