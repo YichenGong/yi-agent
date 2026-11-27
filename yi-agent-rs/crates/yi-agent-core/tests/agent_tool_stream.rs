@@ -32,9 +32,7 @@ impl Provider for DummyProvider {
         &self,
         _req: ProviderRequest,
     ) -> Result<futures::stream::BoxStream<'static, ProviderEvent>, ProviderError> {
-        let call = self
-            .calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if call > 0 {
             // 工具结果已经被消费：回一段纯文本并正常结束，循环到此为止。
             let events = vec![
