@@ -126,9 +126,10 @@ const { clients, state, dragDrop, runtimeNative } = vi.hoisted(() => ({
     // `flags/list` 里 `side_conversation` 的值。默认**开**：既有的旁支用例
     // 假定能力可用；「关掉开关」的用例显式把它设成 false。
     sideConversationFlagEnabled: true,
-    // `flags/list` 里 `dynamic_island` 的值。默认**关**：既有用例都不该因为
-    // 多了一个浮窗上报而多出没预期的 invoke 调用。
-    islandFlagEnabled: false,
+    // `ui/settings/read` 里 `dynamic_island_enabled` 的值。默认**关**：既有用例
+    // 都不该因为多了一个浮窗上报而多出没预期的 invoke 调用。灵动岛已从实验开关
+    // 毕业成 preferences 里的普通偏好，故不再由 `flags/list` 承载。
+    islandEnabledPreference: false,
     // `flags/list` 里 `superpowers_kanban` 的值。默认**关**：既有用例都假定
     // 会话页里没有看板面板（那时它还不存在）。开面板的用例显式设成 true。
     kanbanFlagEnabled: false,
@@ -484,13 +485,6 @@ vi.mock("./lib/rpc", () => ({
               source: state.sideConversationFlagEnabled ? "file" : "default",
             },
             {
-              name: "dynamic_island",
-              summary: "灵动岛",
-              enabled: state.islandFlagEnabled,
-              expires_on: "2027-06-30",
-              source: state.islandFlagEnabled ? "file" : "default",
-            },
-            {
               name: "superpowers_kanban",
               summary: "看板",
               enabled: state.kanbanFlagEnabled,
@@ -506,7 +500,6 @@ vi.mock("./lib/rpc", () => ({
         const { name, enabled } = params as { name: string; enabled: boolean };
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
         if (name === "side_conversation") state.sideConversationFlagEnabled = enabled;
-        if (name === "dynamic_island") state.islandFlagEnabled = enabled;
         if (name === "superpowers_kanban") state.kanbanFlagEnabled = enabled;
         return { name, enabled };
       }
@@ -534,7 +527,13 @@ vi.mock("./lib/rpc", () => ({
         const id = `new-${this.requests.length}`;
         return { thread_id: id, cwd: "/w", model: "m", permission_mode: "normal" };
       }
-      if (method === "ui/settings/read") return { theme: "dark", resident_daemon_watchman_enabled: true };
+      if (method === "ui/settings/read") {
+        return {
+          theme: "dark",
+          resident_daemon_watchman_enabled: true,
+          dynamic_island_enabled: state.islandEnabledPreference,
+        };
+      }
       // 「运行参数」Tab 的读：所有用例共用一个字段，够 App 层接线断言用。
       if (method === "settings/read") {
         return {
@@ -556,7 +555,15 @@ vi.mock("./lib/rpc", () => ({
           ],
         };
       }
-      if (method === "ui/settings/write") return { ok: true };
+      if (method === "ui/settings/write") {
+        // 真实宿主会落盘，下一次 read 就能读到新值。mock 必须照做，否则
+        // 「拨完开关，界面与握手要跟着变」这条路径根本测不出来。
+        const body = (params ?? {}) as { dynamic_island_enabled?: unknown };
+        if (typeof body.dynamic_island_enabled === "boolean") {
+          state.islandEnabledPreference = body.dynamic_island_enabled;
+        }
+        return { ok: true };
+      }
       if (method === "thread/setPermissionMode") {
         if (state.failSet) throw { code: -32011, message: "unknown thread" };
         return {};
@@ -673,7 +680,7 @@ beforeEach(() => {
   // 实验开关也是逐用例的：有两条用例会把它拨关（本机/远端各一条），不复位
   // 会让后面的用例根本没进旁支——表现为「Send 按钮还在」这种看似 UI 的失败。
   state.sideConversationFlagEnabled = true;
-  state.islandFlagEnabled = false;
+  state.islandEnabledPreference = false;
   state.kanbanFlagEnabled = false;
   dragDrop.fn = null;
   contentStore.current = null;
@@ -8904,11 +8911,14 @@ describe("App runtime preparation wiring", () => {
 });
 
 /**
- * 主窗口 → 灵动岛的接线（Task 9）。
+ * 主窗口 → 灵动岛的接线。
  *
  * 这里断言的是「接线真的通」而不是「代码能编译」：开关关着时一次 IPC 都不该发；
  * 开着时模型变了才发（去抖由 `islandModelsEqual` 承担）；拨开关必须调用
  * `island_set_enabled`，否则用户会看到「开关拨了，浮窗没反应」。
+ *
+ * 开关已从 `yi-agent-flags` 毕业：读写都走 `ui/settings/read|write` 的
+ * `dynamic_island_enabled`，界面入口是设置里的「特色功能」Tab。
  */
 describe("App 灵动岛接线", () => {
   /** 本用例以来发出的 `island_report` 的 model 载荷。 */
@@ -8916,6 +8926,21 @@ describe("App 灵动岛接线", () => {
     runtimeNative.calls
       .filter((c) => c.cmd === "island_report")
       .map((c) => (c.args as { model: unknown }).model);
+
+  /** 本用例以来发出的 `island_set_enabled` 的 enabled 值。 */
+  const shellToggles = () =>
+    runtimeNative.calls
+      .filter((c) => c.cmd === "island_set_enabled")
+      .map((c) => (c.args as { enabled?: boolean }).enabled);
+
+  /** 打开设置并进入「特色功能」页，取其中的灵动岛复选框。 */
+  async function openIslandToggle() {
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "特色功能" }));
+    return (await screen.findByRole("checkbox", {
+      name: "灵动岛开关",
+    })) as HTMLInputElement;
+  }
 
   async function ready() {
     render(<App />);
@@ -8930,8 +8955,8 @@ describe("App 灵动岛接线", () => {
     });
   }
 
-  it("sends nothing while the flag is off", async () => {
-    state.islandFlagEnabled = false;
+  it("sends nothing while the preference is off", async () => {
+    state.islandEnabledPreference = false;
     await ready();
     // 跑一轮、完成一轮——都是本会改变模型的事件，但开关关着就不该上报。
     notify("thread/status/updated", { thread_id: "t1", status: "running" });
@@ -8944,8 +8969,8 @@ describe("App 灵动岛接线", () => {
     expect(reports()).toEqual([]);
   });
 
-  it("reports a running thread once the flag is on", async () => {
-    state.islandFlagEnabled = true;
+  it("reports a running thread once the preference is on", async () => {
+    state.islandEnabledPreference = true;
     await ready();
     notify("thread/status/updated", { thread_id: "t1", status: "running" });
     await waitFor(() => expect(reports().length).toBeGreaterThan(0));
@@ -8959,7 +8984,7 @@ describe("App 灵动岛接线", () => {
   });
 
   it("reports a background completion (the store mutation React cannot see)", async () => {
-    state.islandFlagEnabled = true;
+    state.islandEnabledPreference = true;
     state.threads = [
       { thread_id: "t1", title: "one", permission_mode: "normal" },
       { thread_id: "t2", title: "two", permission_mode: "normal" },
@@ -8984,7 +9009,7 @@ describe("App 灵动岛接线", () => {
   });
 
   it("debounces repeated identical renders into one report", async () => {
-    state.islandFlagEnabled = true;
+    state.islandEnabledPreference = true;
     await ready();
     notify("thread/status/updated", { thread_id: "t1", status: "running" });
     await waitFor(() => expect(reports().length).toBeGreaterThan(0));
@@ -8996,48 +9021,109 @@ describe("App 灵动岛接线", () => {
     expect(reports().length).toBe(after);
   });
 
-  /**
-   * 握手读到「开关是开的」时，必须让**壳**把窗口建出来。
-   *
-   * 这是那条真实失败路径的另一半：窗口此前只在壳的 `setup` 里按**壳自己的**
-   * 读法建，而前端的开关值来自 **sidecar**。两个二进制独立构建，构建类型一
-   * 不一致（实测打包结果：壳是 release、随包 sidecar 是 dev），壳侧恒为关、
-   * 前端恒为开 ⇒ 启动时不建窗，岛要等用户手动拨一次开关才出现。用户看到的是
-   * 「有时候出现有时候不出现」。
-   *
-   * 判据放在这里而不是只放 Rust 单测：Rust 侧只能证明「模型到了就会建窗」，
-   * 前端这一环证明「启动后模型真的会到」。
-   */
-  it("asks the shell to create the island window when the handshake reads the flag on", async () => {
-    state.islandFlagEnabled = true;
+  it("adopts the preference from ui/settings/read (default off)", async () => {
+    // 缺省（宿主没这个键）必须当关，面板上也要如实显示关。
+    await ready();
+    const box = await openIslandToggle();
+    expect(box.checked).toBe(false);
+
+    // 宿主说有：界面要显示开（关掉设置再重开一份新的 App 实例）。
+    cleanup();
+    runtimeNative.calls.length = 0;
+    state.islandEnabledPreference = true;
+    await ready();
+    const on = await openIslandToggle();
+    expect(on.checked).toBe(true);
+  });
+
+  it("asks the shell to create the island window when the handshake reads the preference on", async () => {
+    // 壳启动时会按 preferences.json 建窗，但它建不出来的两种情形（窗口曾被销毁、
+    // 重连恢复）要靠握手自愈：读到开就调一次 `island_set_enabled`。
+    state.islandEnabledPreference = true;
     await ready();
     await waitFor(() =>
-      expect(
-        runtimeNative.calls.some(
-          (c) =>
-            c.cmd === "island_set_enabled" &&
-            (c.args as { enabled?: boolean }).enabled === true,
-        ),
-      ).toBe(true),
+      expect(shellToggles()).toContain(true),
     );
   });
 
-  it("tells Rust to create or destroy the window when the flag is toggled", async () => {
-    // 握手读到的是关；用户随后在设置里拨开。
-    state.islandFlagEnabled = false;
+  it("does not ask the shell for a window while the preference is off", async () => {
+    state.islandEnabledPreference = false;
     await ready();
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    fireEvent.click(
-      await screen.findByRole("checkbox", { name: "dynamic_island 开关" }),
+    // 关着时握手一次都不该发：给关着的开关建窗会让用户莫名其妙看到浮窗。
+    expect(shellToggles()).toEqual([]);
+  });
+
+  it("persists the toggle and tells the shell to create or destroy the window", async () => {
+    // 握手读到的是关；用户随后在「特色功能」里拨开。
+    state.islandEnabledPreference = false;
+    await ready();
+    const box = await openIslandToggle();
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { dynamic_island_enabled: true },
+      }),
     );
+    await waitFor(() => expect(shellToggles()).toContain(true));
+    // 开关本身也要跟着到开：否则界面与浮窗不同步。
     await waitFor(() =>
       expect(
-        runtimeNative.calls.some(
-          (c) => c.cmd === "island_set_enabled" && (c.args as { enabled?: boolean }).enabled === true,
-        ),
+        (screen.getByRole("checkbox", { name: "灵动岛开关" }) as HTMLInputElement).checked,
       ).toBe(true),
     );
+
+    // 再拨关：同样要落盘并让壳销毁窗口。
+    fireEvent.click(screen.getByRole("checkbox", { name: "灵动岛开关" }));
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { dynamic_island_enabled: false },
+      }),
+    );
+    await waitFor(() => expect(shellToggles()).toContain(false));
+  });
+
+  it("keeps the toggle off and surfaces the error when the write fails", async () => {
+    // 不做乐观更新：写盘失败时界面必须停在关，并给出原因。
+    state.islandEnabledPreference = false;
+    // 用 internal 的 code：-32000 是「中继上没有电脑」，会被翻译成连接文案。
+    state.dataSources["ui/settings/write"] = () =>
+      Promise.reject({ code: -32603, message: "preferences.json is read-only" });
+    await ready();
+    const box = await openIslandToggle();
+    fireEvent.click(box);
+    expect(
+      (await screen.findByRole("checkbox", { name: "灵动岛开关" }) as HTMLInputElement).checked,
+    ).toBe(false);
+    await waitFor(() =>
+      expect(screen.getByText(/preferences\.json is read-only/)).toBeTruthy(),
+    );
+    // 浮窗也不能被建出来：开关并未真正打开。
+    expect(shellToggles()).not.toContain(true);
+  });
+});
+
+describe("App 灵动岛与手机端", () => {
+  it("hides the island toggle on the phone but keeps the 特色功能 tab", async () => {
+    // 已配对的手机客户端：设置走两级导航，分类列表里必须有「特色功能」，
+    // 进去之后没有灵动岛开关（浮窗在桌面主机上）。
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+    render(<App />);
+    await waitFor(() => expect(clients.length).toBeGreaterThan(0));
+    fireEvent.click(await screen.findByRole("button", { name: "设置" }));
+    const row = document.querySelector(
+      '[data-settings-category="features"]',
+    ) as HTMLElement;
+    expect(row).toBeTruthy();
+    fireEvent.click(row);
+    expect(screen.queryByRole("checkbox", { name: "灵动岛开关" })).toBeNull();
+    expect(screen.getByText("当前没有适用于手机端的特色功能。")).toBeTruthy();
   });
 });
 

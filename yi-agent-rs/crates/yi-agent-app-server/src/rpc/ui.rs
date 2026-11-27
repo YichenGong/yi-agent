@@ -82,6 +82,10 @@ pub(crate) async fn handle(
             // preferences.json，故一并从同一个 workdir 读。未配置即
             // `null`，桌面首屏据此回填空串。
             let relay_url = crate::settings_store::load_relay_url(workdir);
+            // 灵动岛开关（「特色功能」页）：与 theme/值守/中继同处一个
+            // preferences.json，故一并从同一个 workdir 读。缺省 `false`。
+            let dynamic_island_enabled =
+                crate::settings_store::load_dynamic_island_enabled(workdir);
             // 标签显示名：与 theme/值守/中继同处一个 preferences.json，
             // 故同样从 workdir 读。只回**用户覆盖项**，默认名由前端持有。
             let tag_names = crate::settings_store::load_tag_names(workdir);
@@ -108,6 +112,7 @@ pub(crate) async fn handle(
                         // 看板语义留在宿主源码里（验收 §6.2）。
                         crate::settings_store::WATCHMAN_KEY: watchman_enabled,
                         "relay_url": relay_url,
+                        crate::settings_store::DYNAMIC_ISLAND_KEY: dynamic_island_enabled,
                         "tag_names": tag_names,
                         crate::settings_store::FONT_SCALE_DESKTOP_KEY: font_scale_desktop
                             .map(crate::settings_store::FontScale::as_str),
@@ -426,6 +431,29 @@ pub(crate) async fn handle(
             {
                 let workdir = state.theme_handle.workdir();
                 if let Err(error) = crate::settings_store::save_relay_url(workdir, value.as_str()) {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(error.to_string())),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            }
+
+            // `dynamic_island_enabled`（「特色功能」页的灵动岛开关）：与
+            // relay_url 同样只写自己那一半键。非布尔值不改动既有配置——与
+            // relay_url 对错类型的处理同一口径（静默改写是破坏性的）。
+            // 不与 theme/tag_names 的写入互相阻断：每个键各写各的。
+            if let Some(enabled) = req
+                .params
+                .get(crate::settings_store::DYNAMIC_ISLAND_KEY)
+                .and_then(|v| v.as_bool())
+            {
+                let workdir = state.theme_handle.workdir();
+                if let Err(error) =
+                    crate::settings_store::save_dynamic_island_enabled(workdir, enabled)
+                {
                     write_response(
                         state.hub,
                         state.client,

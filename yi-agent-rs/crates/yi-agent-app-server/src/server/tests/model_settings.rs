@@ -1641,6 +1641,93 @@ async fn ui_settings_read_reports_the_stored_relay_url() {
     h.shutdown().await;
 }
 
+/// 灵动岛开关：缺省返回 `false`（它是「特色功能」，不是默认行为）。
+///
+/// 这条用例穿过真实的 `ui/settings/read`：键名与 `settings_store` 常量之间
+/// 的接线错误（比如回成了 `dynamic_island`）只在 RPC 层能暴露出来。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_read_reports_dynamic_island_off_by_default() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["result"][crate::settings_store::DYNAMIC_ISLAND_KEY],
+        false,
+        "the island must default to off: {v}"
+    );
+    assert!(
+        v["result"]
+            .get(crate::settings_store::DYNAMIC_ISLAND_KEY)
+            .is_some(),
+        "key must be present even when unset: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 写 `dynamic_island_enabled` 后读回 `true`，且落盘可被桌面壳（另一个进程）
+/// 从 `preferences.json` 读回；随后写回 `false` 同样生效。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_then_read_round_trips_dynamic_island() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"dynamic_island_enabled":true}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+
+    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 3).await;
+    assert_eq!(
+        v["result"][crate::settings_store::DYNAMIC_ISLAND_KEY],
+        true,
+        "{v}"
+    );
+    assert!(
+        crate::settings_store::load_dynamic_island_enabled(dir.path()),
+        "the switch must be on disk for the desktop shell to read at startup"
+    );
+
+    // 同一请求里的其它键不被这场写入抹掉（反向：theme 也不抹掉灵动岛）。
+    h.send(r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"theme":"light"}}"#)
+        .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert!(
+        crate::settings_store::load_dynamic_island_enabled(dir.path()),
+        "a theme write must not clobber the island switch"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/write","params":{"dynamic_island_enabled":false}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 5).await;
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    assert!(
+        !crate::settings_store::load_dynamic_island_enabled(dir.path()),
+        "turning it off must land on disk"
+    );
+    assert_eq!(
+        crate::settings_store::load(dir.path()),
+        crate::settings_store::Theme::Light,
+        "the island write must not clobber the theme"
+    );
+    h.shutdown().await;
+}
+
 /// 未配置时 `relay_url` 是显式的 `null`（不是缺键）：桌面设置页据此回填空串，
 /// 缺键与 `null` 在 JSON 里对前端是两码事。
 #[tokio::test(flavor = "multi_thread")]

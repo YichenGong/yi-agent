@@ -14,6 +14,12 @@ use crate::remote::{run_remote, sh_quote};
 /// `yi_agent_app_server::settings_store::RELAY_URL_KEY`.
 const RELAY_URL_KEY: &str = "relay_url";
 
+/// `preferences.json` key for the Dynamic Island toggle. Mirrors
+/// `yi_agent_app_server::settings_store::DYNAMIC_ISLAND_KEY`: the frontend
+/// writes it through `ui/settings/write`, the shell reads it here at startup
+/// to decide whether to pre-create the island window.
+const DYNAMIC_ISLAND_KEY: &str = "dynamic_island_enabled";
+
 /// Classification of one line received on the sidecar's stdout.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -737,6 +743,36 @@ fn load_relay_url(instance_home: &Path) -> Option<String> {
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_string)
+}
+
+/// 灵动岛是否开启。缺实例 home 时按关闭处理——岛是附加能力，解析失败绝不能让
+/// 启动路径出现副作用。
+///
+/// 偏好已从 `yi-agent-flags` 的实验开关毕业为 `preferences.json` 里的正式键
+/// （设置 → 特色功能），因此这里直接读文件，不再问 flags 注册表。
+pub fn load_dynamic_island_enabled() -> bool {
+    let Some(home) = instance_home() else {
+        return false;
+    };
+    load_dynamic_island_enabled_in(&home)
+}
+
+/// Read `dynamic_island_enabled` from `<instance home>/preferences.json`.
+///
+/// Missing file, broken JSON, a missing key and a non-boolean value all read as
+/// `false` (the documented default). A bad preference must never surface as a
+/// startup error or as a spurious island window.
+fn load_dynamic_island_enabled_in(instance_home: &Path) -> bool {
+    let Some(text) = std::fs::read_to_string(preferences_path(instance_home)).ok() else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    value
+        .get(DYNAMIC_ISLAND_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 /// Write (or, for `None`/blank, remove) `relay_url` in the preferences
@@ -2354,6 +2390,80 @@ mod tests {
         );
         // 落点确认：写在 `<实例 home>/preferences.json`（sidecar 读的就是这份）。
         assert!(home.join("preferences.json").is_file());
+    }
+
+    /// 缺 `preferences.json`（全新安装）时灵动岛必须是关闭的。
+    #[test]
+    fn dynamic_island_is_off_without_a_preferences_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // 连 `<实例 home>` 目录本身都不存在：读文件失败也要落回 `false`。
+        let missing = dir.path().join("nope");
+        assert!(!load_dynamic_island_enabled_in(&missing));
+        assert!(!load_dynamic_island_enabled_in(dir.path()));
+    }
+
+    /// 显式 `true` / 显式 `false` 都必须如实读出——不靠「有键就算开」。
+    #[test]
+    fn dynamic_island_reads_explicit_booleans() {
+        for (body, expected) in [
+            (r#"{"dynamic_island_enabled":true}"#, true),
+            (r#"{"dynamic_island_enabled":false}"#, false),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(preferences_path(dir.path()), body).unwrap();
+            assert_eq!(
+                load_dynamic_island_enabled_in(dir.path()),
+                expected,
+                "body: {body}"
+            );
+        }
+    }
+
+    /// 非布尔值与损坏的 JSON 一律落回默认 `false`，绝不 panic 也绝不当作开启。
+    #[test]
+    fn dynamic_island_falls_back_to_off_on_broken_or_non_bool() {
+        for body in [
+            "not json",
+            "[]",
+            "null",
+            "{}",
+            r#"{"dynamic_island_enabled":"true"}"#,
+            r#"{"dynamic_island_enabled":1}"#,
+            r#"{"dynamic_island_enabled":null}"#,
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(preferences_path(dir.path()), body).unwrap();
+            assert!(!load_dynamic_island_enabled_in(dir.path()), "body: {body}");
+        }
+    }
+
+    /// 与其他偏好共存：`relay_url` / `theme` 在同一份文件里时互不影响，
+    /// 桌面壳读的键和 sidecar 写的键落在同一个对象上。
+    #[test]
+    fn dynamic_island_coexists_with_other_preferences() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        save_relay_url(home, Some("wss://instance/connect?session=i")).unwrap();
+        std::fs::write(
+            preferences_path(home),
+            serde_json::json!({
+                "relay_url": "wss://instance/connect?session=i",
+                "theme": "light",
+                "dynamic_island_enabled": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(load_dynamic_island_enabled_in(home));
+        assert_eq!(
+            load_relay_url(home).as_deref(),
+            Some("wss://instance/connect?session=i"),
+            "the island key must not shadow relay_url"
+        );
+        let text = std::fs::read_to_string(preferences_path(home)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value.get("theme").and_then(|v| v.as_str()), Some("light"));
     }
 
     /// sidecar 的 cwd 用实例 home 的父目录，而不是真实 `~`。

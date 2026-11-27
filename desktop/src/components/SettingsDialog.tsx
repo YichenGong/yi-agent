@@ -4,6 +4,7 @@ import type { KeyboardEvent } from "react";
 import type { Theme } from "../lib/theme";
 import type { FontScale } from "../lib/fontScale";
 import { SettingsGeneralTab } from "./SettingsGeneralTab";
+import { SettingsFeaturesTab } from "./SettingsFeaturesTab";
 import { SettingsRemoteTab, type RemoteCall } from "./SettingsRemoteTab";
 import {
   RemoteSettings,
@@ -26,6 +27,8 @@ import { DEFAULT_TAG_NAMES, type TagId } from "../lib/threadTags";
 /** 左侧 Tab 栏。加一个 Tab 只需往这张表里加项，再在下面渲染它的面板。 */
 const TABS = [
   { id: "general", label: "通用" },
+  // 正式版可见：灵动岛等内建特色功能不再受 build kind 闸门约束。
+  { id: "features", label: "特色功能" },
   { id: "runtime", label: "运行参数" },
   { id: "remote", label: "远程访问" },
   { id: "models", label: "模型" },
@@ -53,6 +56,8 @@ export function SettingsDialog({
   watchmanEnabled,
   onToggleWatchman,
   watchmanWarning,
+  dynamicIslandEnabled,
+  onToggleDynamicIsland,
   onClose,
   remoteCall,
   hostInvoke,
@@ -104,6 +109,12 @@ export function SettingsDialog({
   onToggleWatchman?: (next: boolean) => void;
   /** 值守安装/卸载失败的原因；空即无异常。 */
   watchmanWarning?: string | null;
+  /**
+   * 「特色功能」页的灵动岛开关。缺省 `undefined` 表示宿主没提供（手机端由宿主
+   * 显式不传）：此时该页不渲染这一项，而不是给一个拨不动的复选框。
+   */
+  dynamicIslandEnabled?: boolean;
+  onToggleDynamicIsland?: (next: boolean) => void;
   onClose: () => void;
   /** 「远程访问」Tab 的 RPC 接缝，由宿主注入；缺省时该 Tab 只读。 */
   remoteCall?: RemoteCall;
@@ -383,6 +394,14 @@ export function SettingsDialog({
                 watchmanEnabled={watchmanEnabled}
                 onToggleWatchman={onToggleWatchman}
                 watchmanWarning={watchmanWarning}
+              />
+            ) : active === "features" ? (
+              // 桌面端拨灵动岛；手机端由子组件自己按 isMobile 收成空状态
+              // （宿主本就不传开关，两处同时防呆）。
+              <SettingsFeaturesTab
+                isMobile={isMobile}
+                dynamicIslandEnabled={dynamicIslandEnabled}
+                onToggleDynamicIsland={onToggleDynamicIsland}
               />
             ) : active === "remote" && !isMobile ? (
               // 手机端整页不显示：「远程访问」配的是**桌面主机侧**的配对
