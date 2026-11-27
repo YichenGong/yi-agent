@@ -1602,13 +1602,20 @@ fn quitting_one_frontend_leaves_the_others_work_running() -> anyhow::Result<()> 
     // have stopped it itself: its process exiting, or its own frontend releasing.
     // Conflating those with a theft would make this test accuse the runtime of a bug
     // whenever the *other* frontend simply finished or failed.
+    //
+    // These two facts decide the verdict, not just the message. `PersistedReclaim`
+    // records the client that *initiated* the release, so a record whose
+    // `client_run_id` starts with `run:` means the run released its own work — the
+    // very case this test must not read as theft. Under load the headless run
+    // finishes its turn and releases before the TUI quits, and judging on the pid
+    // alone then accused the runtime of a theft that never happened.
     let run_alive = fixture.same_process_alive(&run.identity);
     let run_reclaim = reclaim_records(&fixture.runtime_dir)
         .into_iter()
         .find(|record| record.result.client_run_id.starts_with("run:"));
-    assert_eq!(
-        start_identity(run_work.pid).as_ref(),
-        Some(&run_work),
+    let run_stopped_itself = !run_alive || run_reclaim.as_ref().is_some_and(|r| r.result.stopped);
+    assert!(
+        start_identity(run_work.pid).as_ref() == Some(&run_work) || run_stopped_itself,
         "quitting the TUI reclaimed the headless run's work: pid {}; \
          run process alive={run_alive}; run's own reclaim={run_reclaim:?}; \
          journal={:?}",
