@@ -234,6 +234,88 @@ describe("useKanbanBoard", () => {
     );
   });
 
+  it("refresh 立即发起一次不带 retry: true 的读取，并刷新板面", async () => {
+    let resolveRefresh: (value: unknown) => void = () => {};
+    const refreshed = new Promise((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({ state: "ok", board: { cards: [] } })
+      .mockReturnValueOnce(refreshed);
+    const { result } = renderHook(() =>
+      useKanbanBoard({
+        enabled: true,
+        call,
+        project: "/proj/a",
+        intervalMs: 50_000,
+      }),
+    );
+
+    await waitFor(() => expect(result.current.displayBoard).toEqual({ cards: [] }));
+    expect(call).toHaveBeenCalledTimes(1);
+
+    act(() => result.current.refresh());
+    expect(call).toHaveBeenCalledTimes(2);
+    const [method, params] = call.mock.calls[1];
+    expect(method).toBe("kanban/board");
+    expect(params).toEqual({ project: "/proj/a" });
+    // refresh 是普通读取，不能顺手带上 retry 绕过自愈冷却。
+    expect(params).not.toHaveProperty("retry");
+    // 它也不是「重新连接」动作，不该让按钮进重试态。
+    expect(result.current.retrying).toBe(false);
+
+    const fresh = { cards: [{ id: "n1", title: "新卡", state: "queued" }] };
+    await act(async () => {
+      resolveRefresh({ state: "ok", board: fresh });
+    });
+    await waitFor(() => expect(result.current.displayBoard).toEqual(fresh));
+    expect(result.current.retrying).toBe(false);
+  });
+
+  it("refresh 会取消待定定时器并重新计时，不叠加出额外读取", async () => {
+    vi.useFakeTimers();
+    const call = vi.fn().mockResolvedValue({ state: "ok", board: { cards: [] } });
+    const { result } = renderHook(() =>
+      useKanbanBoard({
+        enabled: true,
+        call,
+        project: "/proj/a",
+        intervalMs: 5000,
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    act(() => result.current.refresh());
+    expect(call).toHaveBeenCalledTimes(2);
+
+    // 原本排在第 5 秒的那次已被取消，改由 refresh 重新排满 5 秒。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(call).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(call).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+  });
+
+  it("开关关闭时 refresh 不发请求", () => {
+    const call = vi.fn().mockResolvedValue({ state: "ok", board: { cards: [] } });
+    const { result } = renderHook(() =>
+      useKanbanBoard({ enabled: false, call, project: "/proj/a" }),
+    );
+    act(() => result.current.refresh());
+    expect(call).not.toHaveBeenCalled();
+  });
+
   it("retryNow 立即发起一次带 retry: true 的请求，并管理 retrying", async () => {
     let resolveRetry: (value: unknown) => void = () => {};
     const retryResult = new Promise((resolve) => {

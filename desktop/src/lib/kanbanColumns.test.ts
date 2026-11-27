@@ -59,6 +59,62 @@ describe("toCards", () => {
     expect(cards[0].stale).toBe(true);
   });
 
+  it("保留原始 state，并按它归类", () => {
+    const cards = toCards({
+      cards: [
+        { id: "m", state: "awaiting_merge" },
+        { id: "q", state: "merge_queued" },
+      ],
+    });
+    expect(cards.map((c) => [c.state, c.column])).toEqual([
+      ["awaiting_merge", "needDecision"],
+      ["merge_queued", "doing"],
+    ]);
+  });
+
+  it("缺失或非法 state 归为空串，仍落进 doing", () => {
+    const cards = toCards({ cards: [{ id: "x" }, { id: "y", state: 42 }] });
+    expect(cards.map((c) => c.state)).toEqual(["", ""]);
+    expect(cards.map((c) => c.column)).toEqual(["doing", "doing"]);
+  });
+
+  it("merging 只认 true，其余一律 false", () => {
+    const cards = toCards({
+      cards: [
+        { id: "a", state: "running", merging: true },
+        { id: "b", state: "running", merging: "true" },
+        { id: "c", state: "running", merging: 1 },
+        { id: "d", state: "running" },
+      ],
+    });
+    expect(cards.map((c) => c.merging)).toEqual([true, false, false, false]);
+  });
+
+  it("merge_queue_position 只保留正整数，并映到 mergeQueuePosition", () => {
+    const cards = toCards({
+      cards: [
+        { id: "a", state: "merge_queued", merge_queue_position: 1 },
+        { id: "b", state: "merge_queued", merge_queue_position: 2 },
+      ],
+    });
+    expect(cards.map((c) => c.mergeQueuePosition)).toEqual([1, 2]);
+  });
+
+  it.each([
+    ["缺失", undefined],
+    ["null", null],
+    ["0", 0],
+    ["负数", -1],
+    ["小数", 1.5],
+    ["字符串", "2"],
+    ["布尔", true],
+    ["NaN", Number.NaN],
+  ])("merge_queue_position 为%s时记为 undefined", (_label, value) => {
+    const card: Record<string, unknown> = { id: "a", state: "merge_queued" };
+    if (value !== undefined) card.merge_queue_position = value;
+    expect(toCards({ cards: [card] })[0].mergeQueuePosition).toBeUndefined();
+  });
+
   it("不认识的形状返回空数组，而不是抛错", () => {
     expect(toCards(null)).toEqual([]);
     expect(toCards({})).toEqual([]);
