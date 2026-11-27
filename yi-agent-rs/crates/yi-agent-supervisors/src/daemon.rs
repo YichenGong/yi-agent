@@ -31,15 +31,26 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// `YI_AGENT_RUNTIME_DIR` overrides it, which is what lets a development
 /// instance run beside a stable one in the same worktree: the instance lock and
 /// socket live in the runtime directory, so two daemons must not share it.
+///
+/// Resolved through `yi-agent-lifecycle`, the one rule every other component
+/// uses. Keeping a private copy of the join here is how a git linked worktree
+/// would end up pointing its supervised children at a socket the host daemon
+/// never bound.
 pub(crate) fn runtime_dir(project: &Path) -> PathBuf {
     runtime_dir_from(std::env::var_os("YI_AGENT_RUNTIME_DIR").as_deref(), project)
 }
 
+/// [`runtime_dir`] with the override passed in, and the environment left alone.
+///
+/// Kept separate because a caller that already holds an explicit value must not
+/// have a process-wide override reapplied on top of it: a test or a supervised
+/// child that names its own directory would otherwise be redirected at whatever
+/// daemon the surrounding session happens to be using.
 fn runtime_dir_from(override_dir: Option<&std::ffi::OsStr>, project: &Path) -> PathBuf {
     override_dir
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| project.join(".yi-agent").join("runtime"))
+        .unwrap_or_else(|| yi_agent_lifecycle::scope::default_runtime_directory(project))
 }
 
 /// Make sure `project` has a live daemon: reuse the one already answering,

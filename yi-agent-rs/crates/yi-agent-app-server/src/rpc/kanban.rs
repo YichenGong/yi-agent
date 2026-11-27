@@ -416,7 +416,7 @@ pub(crate) fn wake_project_daemon_with_policy(
                 "managed bring-up requires expected artifact identity; refusing to fall back to embedded"
                     .to_string()
             })?;
-            let runtime_dir = project.join(".yi-agent").join("runtime");
+            let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(project);
             std::fs::create_dir_all(&runtime_dir).map_err(|error| {
                 format!(
                     "cannot create project runtime dir {}: {error}",
