@@ -490,8 +490,9 @@ pub(crate) async fn run_thread_driver(
         //    started are gone.
         //
         // A `false` here is not a bug to paper over: the daemon then keeps the
-        // execution unsettled and refuses a later driver, which is the correct
-        // answer for "a process may still be writing".
+        // execution unsettled instead of being told a process that may still be
+        // writing is gone. The next driver takes over silently and clears that row,
+        // so reporting stays best-effort rather than blocking the session.
         macro_rules! finish_delegation {
             ($run:expr, $before:expr) => {
                 // 退役依据是**本回合的 slot**，不是准备结果：`NotReady` 的回合也
@@ -535,9 +536,10 @@ pub(crate) async fn run_thread_driver(
                             //   has no result to point at.
                             //
                             // Reporting `joined: false` leaves the execution unsettled,
-                            // which is the correct answer: a later driver is refused
-                            // instead of being told a process that may still be writing
-                            // is gone.
+                            // which is the correct answer: the daemon is never told that a
+                            // process which may still be writing is gone. A later driver
+                            // takes over silently and clears the unsettled row, so this
+                            // no longer blocks the session.
                             if closed {
                                 guard
                                     .record_stopped(&execution, joined, tools_stopped)
@@ -547,27 +549,15 @@ pub(crate) async fn run_thread_driver(
                             }
                         };
                         if let Some(error) = stopped {
-                            // Never silent: a stop that could not be reported is the
-                            // difference between "the next turn works" and "the next
-                            // turn is refused as StopUnproven".
+                            // 尽力而为，只留日志：新 driver 接管时会沉默清掉未结的
+                            // 执行行，所以一次没报成功的停止不再让下一回合被永久拒绝。
+                            // 既然不阻塞，就不该往 UI 推一条告警横幅。
                             tracing::warn!(
                                 thread_id = %thread_id,
                                 turn_id = %slot.turn_id(),
                                 %error,
-                                "the turn closed but its execution stop was not recorded"
+                                "the turn closed but its execution stop was not recorded (best-effort)"
                             );
-                            let notice = crate::protocol::Notification::DelegationStatusUpdated {
-                                thread_id: thread_id.clone(),
-                                turn_id: slot.turn_id().to_string(),
-                                ready: false,
-                                failure: Some(crate::protocol::DelegationFailurePayload {
-                                    code: "stop_unrecorded".to_string(),
-                                    reason: format!(
-                                        "this turn's stop could not be reported to the daemon: {error}"
-                                    ),
-                                }),
-                            };
-                            let _ = write_notification(&hub, &notice).await;
                         }
                     }
                 }
@@ -1403,6 +1393,28 @@ mod tests {
         assert!(
             !body.contains("return"),
             "the macro must not `return`: it expands inside the turn body"
+        );
+    }
+
+    /// 回合末的停止上报是**尽力而为**：失败只留一条 warn 日志，不再发
+    /// `DelegationStatusUpdated { ready: false, code: "stop_unrecorded" }`。
+    ///
+    /// 原因在 store/subagent 两侧的沉默接管：新的 driver 换上来时会清掉未结
+    /// 的执行行，所以一次失败的上报不再意味着「下一回合被永久拒绝」。既然
+    /// 不构成阻塞，就不该在 UI 上弹一条告警横幅。
+    ///
+    /// 结构性断言：只证明宏里不再拼这个 code，真实行为由集成层覆盖。
+    #[test]
+    fn finish_delegation_does_not_emit_stop_unrecorded_warning() {
+        let source = include_str!("turn_driver.rs");
+        let body = macro_body(source, "finish_delegation");
+        assert!(
+            !body.contains("stop_unrecorded"),
+            "stop recording is best-effort and must not emit a stop_unrecorded warning banner"
+        );
+        assert!(
+            body.contains("tracing::warn!"),
+            "a stop that could not be recorded must still leave a warn log"
         );
     }
 }
