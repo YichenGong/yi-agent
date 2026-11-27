@@ -439,11 +439,11 @@ describe("threadStore reasoning effort", () => {
         thread_id: "t1",
         turn_id: "turn-1",
         ready: false,
-        failure: { code: "stop_unproven", reason: "raw" },
+        failure: { code: "session_closed", reason: "session closed" },
       },
     } as const;
     expect(s.applyNotification(warn as Notification)).toBe(true);
-    expect(s.view("t1").delegationWarning).toContain("重启");
+    expect(s.view("t1").delegationWarning).toBe("session closed");
 
     const ok = { ...warn, params: { ...warn.params, ready: true, failure: null } };
     expect(s.applyNotification(ok as Notification)).toBe(true);
@@ -458,10 +458,10 @@ describe("threadStore reasoning effort", () => {
         thread_id: "t1",
         turn_id: "turn-1",
         ready: false,
-        failure: { code: "stop_unrecorded", reason: "x" },
+        failure: { code: "unavailable", reason: "daemon offline" },
       },
     });
-    expect(s.view("t1").delegationWarning).toContain("上一轮");
+    expect(s.view("t1").delegationWarning).toBe("daemon offline");
     expect(s.view("t2").delegationWarning).toBeNull();
   });
 });
