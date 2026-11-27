@@ -61,6 +61,33 @@ pub(crate) fn ensure_children_watch(
     ));
     watches.insert(thread_id.to_string(), crate::server::ChildrenWatch { task });
 }
+/// 这个轮询失败是否在说「那个守护进程已经不在了」。
+///
+/// 只认 `connect` 阶段就可能出现的失败——请求一个字节都没写出去，也没有任何
+/// 进程在监听那个路径。`TimedOut` / `WouldBlock` 必须留在外面：它们证明对端
+/// **接了连接**却迟迟不应答，那是忙，不是死；把忙当成死会让一次慢查询永久
+/// 停掉右侧栏的推送。`UnexpectedEof` / `TruncatedFrame` 同样在写入之后，属
+/// 含糊情形，继续轮询即可。
+///
+/// 同一判据在别处各有一份（`yi_agent_subagent::attach::is_dead_io`），这里不
+/// 复用是因为那份还带着「据此重启守护进程」的语义，而守望者只该安静退场。
+fn socket_is_gone(error: &yi_agent_store::ipc::IpcError) -> bool {
+    use std::io::ErrorKind;
+    use yi_agent_store::ipc::IpcError;
+    match error {
+        IpcError::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+        ),
+        _ => false,
+    }
+}
+
 /// Push the conversation's child list whenever it changes.
 ///
 /// The first frame is skipped: the caller has just answered the same question
@@ -92,8 +119,21 @@ pub(crate) async fn watch_children(
                 tracing::warn!(%thread_id, ?other, "children watch received non-summary response");
                 continue;
             }
-            // A daemon that is briefly unavailable is not a change; the next
-            // poll will pick the list back up.
+            // 守护进程「连不上」不是一次抖动，而是「它不在了」：会话所在项目
+            // 的 daemon 已退出，或整个 runtime 目录被删（worktree 被移除）。
+            // 这种状态不会自行恢复——恢复的路径是重新 attach，而那条路径会建
+            // 一个新的守望者——所以继续每 500ms 问一次只是在写日志：2026-11-27
+            // 两条孤儿会话一小时打掉 5 万条告警，占当天全部日志的 99%。
+            Err(error) if socket_is_gone(&error) => {
+                tracing::info!(
+                    %thread_id,
+                    %error,
+                    "children watch stopped: the daemon socket is gone"
+                );
+                return;
+            }
+            // 其余失败仍按「暂时不可用」处理：读超时只证明守护进程接了连接却
+            // 没应答（它正忙），下一轮还应当继续问。
             Err(error) => {
                 tracing::warn!(%thread_id, %error, "children watch poll failed");
                 continue;
@@ -535,6 +575,97 @@ mod tests {
         // 假 daemon 的线程随进程结束，不必在这里 join：它的 listener 仍持有
         // 那份 inode，而 TempDir 已经把它从目录里摘掉了。
         drop(server);
+    }
+
+    /// 播种时那条 socket 就已经不存在了（会话所在项目的守护进程早已退出、或
+    /// 其 runtime 目录被删），守望者必须自己结束，不能以 500ms 的节奏空转到本
+    /// 进程退出。
+    ///
+    /// 现场：2026-11-27 两条孤儿会话在一小时内打掉 5 万条 `children watch poll
+    /// failed`（占当天全部告警的 99%），`8641 条/分钟 ÷ 500ms × 2 个线程` 正好
+    /// 对上。日志被这类噪声淹没的同时，真问题反而看不见。
+    ///
+    /// 判据是**定向**的：只认「连不上或路径不存在」这类传输层失败，且必须在
+    /// 一次轮询内就放弃——不是攒够若干次失败再退，因为守护进程没了之后它不会
+    /// 自己回来（回来的路径是重新 attach，那会建一个新的守望者）。
+    #[tokio::test]
+    async fn a_children_watch_stops_itself_when_the_daemon_socket_is_already_gone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut threads = HashMap::new();
+        threads.insert("thread-a".to_string(), session_at(dir.path(), "thread-a"));
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+
+        // 句柄指向一个从未被 bind 过的路径：`socket_for_thread` 只看路径存在性，
+        // 因此守望者照建；但第一次 `connect` 必然 `NotFound`。
+        let handle = yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: dir.path().join("runtime.sock"),
+            workspace_root: dir.path().to_path_buf(),
+            session_id: "s".to_string(),
+            task_id: "t".to_string(),
+            capability: "c".to_string(),
+        };
+        let mut runtimes = HashMap::new();
+        runtimes.insert(
+            crate::server::project_key(dir.path()),
+            Ok(yi_agent_subagent::binding::RuntimeBinding::fixed(handle)),
+        );
+        let runtimes: crate::server::ProjectRuntimes = Arc::new(StdMutex::new(runtimes));
+
+        let mut watches = HashMap::new();
+        ensure_children_watch(
+            &hub,
+            &runtimes,
+            &threads,
+            "thread-a",
+            Vec::new(),
+            &mut watches,
+        );
+
+        // 一轮轮询是 500ms；给两轮的时间，足以区分「自己停了」与「还没开始」。
+        let watch = watches.remove("thread-a").expect("the watch is seeded");
+        let finished = tokio::time::timeout(std::time::Duration::from_millis(1500), watch.task)
+            .await
+            .is_ok();
+        assert!(
+            finished,
+            "a watch whose socket is already gone must stop itself, not poll forever"
+        );
+    }
+
+    /// 判据的边界：连不上 / 路径没了 / 对端已关，属「守护进程不在了」；
+    /// **读超时不属于这一类**。后者证明对端接了连接却没应答（它正忙），把它
+    /// 当成「死」会让一次慢查询永久停掉右侧栏推送——那正是 2026-11-01 让委派
+    /// 工具误判守护进程已死的同一个坑。
+    #[test]
+    fn only_a_failure_that_never_reached_the_daemon_counts_as_gone() {
+        use std::io::{Error, ErrorKind};
+        use yi_agent_store::ipc::IpcError;
+
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(
+                socket_is_gone(&IpcError::Io(Error::from(kind))),
+                "{kind:?} means nothing is listening any more"
+            );
+        }
+
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            assert!(
+                !socket_is_gone(&IpcError::Io(Error::from(kind))),
+                "{kind:?} proves the peer accepted and then went quiet: busy, not gone"
+            );
+        }
+
+        assert!(
+            !socket_is_gone(&IpcError::TruncatedFrame { received: 3 }),
+            "a truncated frame happened after the request was written; the next poll decides"
+        );
     }
 
     /// 幂等：已有守望者时不得替换。`thread/resume` 与列表 RPC 现在都会调用这个
