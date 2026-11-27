@@ -2740,20 +2740,6 @@ async fn accumulate_provider_stream(
     Ok((content, end, last_usage, leases))
 }
 
-/// Heuristic token estimate: ASCII ~4 chars/token, non-ASCII (CJK etc.) ~1.5 chars/token.
-fn estimate_tokens(text: &str) -> u32 {
-    let mut ascii = 0u32;
-    let mut non_ascii = 0u32;
-    for c in text.chars() {
-        if (c as u32) < 0x80 {
-            ascii += 1;
-        } else {
-            non_ascii += 1;
-        }
-    }
-    (ascii as f32 / 4.0 + non_ascii as f32 / 1.5) as u32
-}
-
 /// Combine the static configuration with one live operation snapshot.
 ///
 /// Only the five fields the snapshot owns are overridden. Model selection,
@@ -2777,7 +2763,6 @@ fn merge_static_and_live(
     effective
 }
 
-/// Estimate prefill tokens from the full request (system + tools + all messages).
 /// 人类可读的字节数，用于降级提示（`69.3 MB → 1.2 MB`）。
 fn human_bytes(bytes: usize) -> String {
     const KIB: f64 = 1024.0;
@@ -2792,40 +2777,7 @@ fn human_bytes(bytes: usize) -> String {
 }
 
 fn estimate_prefill_tokens(req: &crate::provider::ProviderRequest) -> u32 {
-    let mut total = req.system.as_deref().map(estimate_tokens).unwrap_or(0);
-    // Tools schema (name + description + input_schema JSON) is part of prefill.
-    for tool in &req.tools {
-        total += estimate_tokens(&tool.name);
-        total += estimate_tokens(&tool.description);
-        total += estimate_tokens(&tool.input_schema.to_string());
-    }
-    for msg in &req.messages {
-        for block in &msg.content {
-            match block {
-                crate::message::ContentBlock::Text(t) => total += estimate_tokens(t),
-                crate::message::ContentBlock::ToolUse { name, input, .. } => {
-                    total += estimate_tokens(name);
-                    total += estimate_tokens(&input.to_string());
-                }
-                crate::message::ContentBlock::ToolResult { content, .. } => {
-                    for b in content {
-                        if let crate::message::ContentBlock::Text(t) = b {
-                            total += estimate_tokens(t);
-                        }
-                    }
-                }
-                crate::message::ContentBlock::Image { .. } => {
-                    total += crate::compact::IMAGE_TOKEN_ESTIMATE as u32;
-                }
-                // 与 compact 的 estimate_block_tokens 口径一致：只按明文估算，
-                // 凭证不计入，否则状态栏估算与实际上下文漂移（spec §3.3）。
-                crate::message::ContentBlock::Thinking { text, .. } => {
-                    total += estimate_tokens(text);
-                }
-            }
-        }
-    }
-    total
+    u32::try_from(crate::token_estimate::estimate_request_tokens(req)).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -8595,29 +8547,6 @@ mod tests {
     }
 
     #[test]
-    fn estimate_tokens_ascii() {
-        // 8 ASCII chars → 8/4 = 2 tokens
-        assert_eq!(estimate_tokens("hello!!!"), 2);
-    }
-
-    #[test]
-    fn estimate_tokens_cjk() {
-        // 3 CJK chars → 3/1.5 = 2 tokens
-        assert_eq!(estimate_tokens("你好吗"), 2);
-    }
-
-    #[test]
-    fn estimate_tokens_mixed() {
-        // 4 ASCII + 3 CJK → 1 + 2 = 3 tokens
-        assert_eq!(estimate_tokens("hi!!你好吗"), 3);
-    }
-
-    #[test]
-    fn estimate_tokens_empty() {
-        assert_eq!(estimate_tokens(""), 0);
-    }
-
-    #[test]
     fn prefill_estimate_counts_image_tokens() {
         let req = crate::provider::ProviderRequest {
             model: "test-model".into(),
@@ -8638,7 +8567,38 @@ mod tests {
         };
         assert_eq!(
             estimate_prefill_tokens(&req),
-            crate::compact::IMAGE_TOKEN_ESTIMATE as u32
+            crate::token_estimate::IMAGE_TOKEN_ESTIMATE as u32
+        );
+    }
+
+    #[test]
+    fn prefill_estimate_counts_images_inside_tool_results() {
+        // `view_image` 把图片放在 ToolResult 里。旧实现只认 Text，
+        // 这类图片的 1844 token 被完全漏算。
+        let req = crate::provider::ProviderRequest {
+            model: "test-model".into(),
+            system: None,
+            messages: vec![crate::message::Message {
+                role: crate::message::Role::Tool,
+                content: vec![crate::message::ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: vec![crate::message::ContentBlock::Image {
+                        source: crate::message::ImageSource::Base64 {
+                            media_type: "image/png".into(),
+                            data: "AAAA".into(),
+                        },
+                        detail: crate::message::ImageDetail::High,
+                        path: None,
+                    }],
+                    is_error: false,
+                }],
+            }],
+            tools: Vec::new(),
+            params: crate::provider::GenParams::default(),
+        };
+        assert_eq!(
+            estimate_prefill_tokens(&req),
+            crate::token_estimate::IMAGE_TOKEN_ESTIMATE as u32
         );
     }
 

@@ -32,10 +32,6 @@ pub const DEFAULT_COMPACT_USER_BUDGET_TOKENS: usize = 20_000;
 /// Default amount of complete raw tool context retained by compaction.
 pub const DEFAULT_COMPACT_TOOL_BUDGET_TOKENS: usize = 12_000;
 
-/// 兼容重导出：`agent.rs` 的 prefill 估算还在用这个路径，Task 3 迁移后删除。
-/// 新代码请直接用 `crate::token_estimate::IMAGE_TOKEN_ESTIMATE`。
-pub use crate::token_estimate::IMAGE_TOKEN_ESTIMATE;
-
 #[derive(Debug, Clone)]
 struct ToolInteractionUnit {
     messages: Vec<Message>,
@@ -528,7 +524,7 @@ async fn compact_session_with_budgets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token_estimate::estimate_block_tokens;
+    use crate::token_estimate::{IMAGE_TOKEN_ESTIMATE, estimate_block_tokens};
     /// 迁移前 `compact.rs` 的单价（`div_ceil(4)` / `div_ceil(2,3)`）。
     /// 新单价更高 ⇒ 同预算下应保留得更少，绝不多留。
     fn legacy_message_tokens(message: &Message) -> usize {
