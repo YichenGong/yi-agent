@@ -1673,8 +1673,16 @@ fn build_usage_agent_for_resume() -> impl Fn(
     |session, cwd, mode| crate::server::tests::build_usage_agent_for_tests(session, cwd, mode)
 }
 
+/// A managed cold restore with **no** injected env has nothing it can lose.
+///
+/// It used to be refused outright, because "managed" was read as "an attach failure
+/// is never acceptable". That turned a slow or draining daemon into a conversation
+/// the user could not open at all. The rule now lives where the damage would
+/// actually happen -- an injected env (see the test below) -- so a restore with no
+/// env degrades: the objective still runs, and the missing capability is announced
+/// on this host's hub instead of being inferred by the caller.
 #[tokio::test(flavor = "multi_thread")]
-async fn managed_resume_append_without_env_refuses_degraded_delegation() {
+async fn managed_resume_append_without_env_restores_without_delegation() {
     struct RefusedRoot;
     impl yi_agent_subagent::managed_binding::ManagedRootAuthority for RefusedRoot {
         fn authorize(
@@ -1725,18 +1733,18 @@ async fn managed_resume_append_without_env_refuses_degraded_delegation() {
             env: vec![],
         },
     };
-    let error = SessionLauncher::launch(
+    SessionLauncher::launch(
         &mut host.launcher(&build_test_agent),
         "test-plugin",
         &action,
     )
     .await
-    .expect_err("managed recovery must not silently omit delegation");
-    assert_eq!(
-        failure_code(&error),
-        Some(crate::session_driver::DriverErrorCode::RestoreFailed)
+    .expect("no env means nothing to lose: the restore must not be refused");
+    assert!(
+        host.threads.contains_key(tid),
+        "a degraded restore is still a usable conversation"
     );
-    assert!(host.threads.is_empty());
+    // No root was published (the attach failed), so nothing may claim delegation.
     assert!(!host.thread_roots.lock().unwrap().contains_key(tid));
 }
 

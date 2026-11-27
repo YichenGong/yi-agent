@@ -312,7 +312,7 @@ where
 
         let hub = Arc::clone(self.hub);
         let client = crate::broadcast::ClientId::local();
-        start_thread_core(
+        let delegation_error = start_thread_core(
             self.threads,
             self.pending_activation,
             self.process_watches,
@@ -359,6 +359,16 @@ where
             self.live_sessions,
         )
         .await?;
+
+        // A degraded attach does not stop a driven session: the objective still has
+        // to be carried out, just without delegation. Say so on the wire, the same
+        // way `thread/start` does, so the client's sidebar is not left guessing.
+        if let Some(reason) = delegation_error
+            && let Err(error) =
+                crate::server::notify_delegation_unavailable(&hub, &thread_id, reason).await
+        {
+            tracing::warn!(thread_id = %thread_id, %error, "could not announce degraded delegation");
+        }
 
         // 侧栏显示的名片:插件给的 `看板 · <spec stem>`。不设的话,这个会话在
         // 首轮落盘前标题为空、用户只看到一串 thread id——「可见会话」就不成立了。
@@ -707,7 +717,7 @@ where
         // 冷启动:走与 `launch_inner` 相同的无帧内核(登记会话 + spawn driver)。
         let hub = Arc::clone(self.hub);
         let client = crate::broadcast::ClientId::local();
-        start_thread_core(
+        let delegation_error = start_thread_core(
             self.threads,
             self.pending_activation,
             self.process_watches,
@@ -748,6 +758,18 @@ where
             self.live_sessions,
         )
         .await?;
+
+        // 与被驱动会话同一条契约:装配降级不阻止投递,但必须在线上说出来。
+        if let Some(reason) = delegation_error
+            && let Err(error) =
+                crate::server::notify_delegation_unavailable(&hub, &target.thread_id, reason).await
+        {
+            tracing::warn!(
+                thread_id = %target.thread_id,
+                %error,
+                "could not announce degraded delegation"
+            );
+        }
 
         // 无帧地占好首个 turn,再自行投递 prompt——与 `launch_inner` 同一顺序。
         let params = json!({

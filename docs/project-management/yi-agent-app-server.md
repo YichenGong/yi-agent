@@ -341,17 +341,31 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
   逐字段、真实 dispatcher 四条 —— 破坏性方法确实 `-32601`、谓词与 dispatcher 一致、
   状态帧不含凭据）
 
-- [x] 降级的托管会话把真因带给用户（`Activation::require_managed`）— 一个会话在
-  `attach_root` 阶段失败（daemon 正在 drain，拒绝了它的 root）后，用户只拿到固定文案
-  `managed subagent runtime is not ready; prepare this project and retry opening the conversation`，
-  而唯一有用的事实被锁在 `tooling_error` 里。现在该句后面**追加 `tooling_error` 的原文**，
-  与 `ipc_error_message` 补齐的 `Draining` / `AdmissionClosed` 一起，让「等下一代 daemon」
-  这条唯一可行的建议能真正落到用户眼前。可外发内容仍受下层约束：`ManagedAdmissionError`
-  与 guardian 的 `verify` 只点名 scope／daemon／root／client，`RootAuthorization` 的 `Debug`
-  手写 `<redacted>`，因此转发不披露 capability。代码：
-  `yi-agent-rs/crates/yi-agent-app-server/src/server/thread_index.rs:57`（`require_managed`），
-  判据：`cargo test -p yi-agent-app-server --lib a_degraded_managed_conversation_reports_its_cause`、
-  `--lib a_forwarded_cause_never_carries_the_capability`（后者钉住手写 `Debug` 的脱敏仍在）
+- [x] 会话开启与委派装配解耦（2026-11-27，`Activation::require_managed` 已删除）— 旧门禁把
+  「托管装配失败」直接变成 RPC 拒绝，用户既打不开会话、也拿不到真因，重试只会撞上同一个
+  drain 中的 daemon。现在 `thread/start`、`thread/resume`、`driver_resume` 都不再依
+  `managed_authority.is_some()` 硬拒：装配降级时会话照常登记、落盘、回放历史，并在
+  `thread/started` 之后补发
+  `thread/delegationStatus/updated { turn_id: "", ready: false, failure: { code: "unavailable", reason } }`，
+  `reason` 逐字取自 `tooling_error`（`ManagedAdmissionError`／guardian `verify` 只点名
+  scope／daemon／root／client，`RootAuthorization` 的 `Debug` 手写 `<redacted>`，故不泄露
+  capability）。**唯一保留的硬失败**是 `driver_resume` 的冷装配：`!env.is_empty()` 而
+  `tooling_error` 有值时仍报 `RestoreFailed`（带 env 的合并轮不能落进拿不到卡片句柄的 shell）；
+  `env` 为空时降级但独播同一条警告。`start_thread_core` 返回类型改为
+  `anyhow::Result<Option<String>>`（`Ok(activation.tooling_error)`），驱动侧两处调用改成
+  广播警告而非 `let _ =` 丢弃。代码：
+  `src/server/thread_index.rs::notify_delegation_unavailable`、
+  `src/server/turn/start.rs:34`、`src/rpc/thread/lifecycle/mod.rs`、
+  `src/rpc/thread/lifecycle/resume.rs`、`src/server/driver_resume.rs`、
+  `src/server/driver/launcher.rs`。判据：
+  `cargo test -p yi-agent-app-server --lib`（1628 passed）；
+  `--lib thread_start_succeeds_and_emits_delegation_warning_when_managed_attach_fails`、
+  `--lib thread_resume_succeeds_and_emits_delegation_warning_when_managed_attach_fails`（警告在
+  `thread/started` 之后、`reason` 含真因、会话已进 `thread/list` 并落盘）、
+  `--lib managed_resume_append_without_env_restores_without_delegation`（无 env 降级成功）、
+  `--lib resume_append_refuses_to_drop_an_injected_environment`（带 env 仍 `RestoreFailed`）、
+  `--lib a_degraded_conversation_announces_the_attach_cause`、
+  `--lib a_forwarded_cause_never_carries_the_capability`
 
 - [x] Process RPC 分页参数严格校验（2026-11-16）— `src/rpc/process.rs::ProcessReadOptions` 对 cursor/max_bytes 类型化反序列化，负数、非整数、错误类型不再静默退回快照/默认值；read/kill 空/纯空白 process_id 按缺失拒绝，显式 null 分页值按省略处理；manager 的零 budget 防护通过 RPC 回 `invalid_params`。判据：`cargo test -p yi-agent-app-server --all-features --lib server::tests::process::process_`（6 passed；`process_list_and_read_observe_the_managers_the_factory_handed_over` 覆盖 6 组非法分页输入，先红于负游标返回成功快照）。[审查与证据](../testing/process-tools-audit-2026-11-16.md)。
 

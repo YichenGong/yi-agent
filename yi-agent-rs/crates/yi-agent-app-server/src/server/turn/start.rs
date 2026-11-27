@@ -100,7 +100,7 @@ pub(crate) async fn start_thread_core(
     // 宿主级活会话表。`None` = 该宿主不支持探测热生效（裸装配的测试）；那时
     // 不登记，探测只广播不投递，与热生效上线前逐字一致。
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let thread_store = Arc::new(crate::thread_store::ThreadStore::new(Path::new(cwd)));
 
     // 会话起点（默认 diff 基准）。**必须在 `attach_delegation` 之前算好并传进去**：
@@ -120,7 +120,6 @@ pub(crate) async fn start_thread_core(
     // 接线刻意放在这里(而非 `threads` 守卫之内),避免与其可变借用冲突。
     let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(Path::new(cwd));
     let managed_authority = crate::server::managed_snapshot(managed);
-    let require_managed = managed_authority.is_some();
     let activation = attach_delegation(
         runtimes,
         thread_roots,
@@ -148,7 +147,10 @@ pub(crate) async fn start_thread_core(
         Some(sandbox_baseline),
         built,
     );
-    let activation = activation.require_managed(require_managed)?;
+    // A degraded attach is no longer fatal: the conversation opens, and the
+    // caller announces the missing capability. Only the cold driver path can
+    // still refuse (when it was promised an injected environment).
+    let delegation_error = activation.tooling_error;
     let BuiltAgent {
         agent,
         provider,
@@ -371,5 +373,5 @@ pub(crate) async fn start_thread_core(
         side_source,
     ));
 
-    Ok(())
+    Ok(delegation_error)
 }
