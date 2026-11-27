@@ -131,10 +131,22 @@ describe("ProjectKanban", () => {
     expect(screen.getByText(/进行中 \(1\)/)).toBeTruthy();
   });
 
-  it("空队列时给出「暂无任务」而不是空四列", async () => {
+  it("空队列时四列框体与「暂无任务」占位都在，不是一片空白", async () => {
     const call = callWith({ state: "ok", board: { cards: [] } });
-    render(<ProjectKanban enabled project="/proj/a" call={call} />);
-    expect(await screen.findByText(/暂无任务/)).toBeTruthy();
+    const { container } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+
+    // 四列标题都在，且每列计数为 0——空队列也要让人看见「板子的形状」。
+    for (const title of ["排队中", "进行中", "待处理", "已完成"]) {
+      expect(await screen.findByText(`${title} (0)`)).toBeTruthy();
+    }
+    // 每列各有自己的占位，四份而不是一份。
+    expect(screen.getAllByText("暂无任务")).toHaveLength(4);
+    expect(screen.getByText("0 张卡")).toBeTruthy();
+    // 每列都有独立框体（边框 + 最小高度），空态不等于没渲染。
+    expect(container.querySelectorAll(".border-line")).not.toBeNull();
+    expect(container.querySelectorAll(".min-h-36")).toHaveLength(4);
   });
 
   it("卡片有会话时可点开", async () => {
@@ -209,5 +221,203 @@ describe("ProjectKanban", () => {
     expect(screen.getByText("撑着不倒的卡")).toBeTruthy();
     expect(screen.queryByText(/正在启动看板服务/)).toBeNull();
     vi.useRealTimers();
+  });
+
+  /**
+   * 合并工作流的公共桩：`kanban/board` 一律返回给定卡片，其它方法交给 `action`。
+   * 返回的 mock 也用来断言「点了动作之后有没有立刻重读板子」。
+   */
+  const boardWith =
+    (
+      cards: unknown[],
+      action?: (method: string, params: Record<string, unknown>) => unknown,
+    ) =>
+    vi.fn().mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === "kanban/board") return { state: "ok", board: { cards } };
+      return action ? action(method, params) : { status: "ok" };
+    });
+
+  const boardReads = (call: ReturnType<typeof boardWith>) =>
+    call.mock.calls.filter(([method]) => method === "kanban/board");
+
+  it("别处没在合并时 awaiting_merge 显示「合并」，点击调用 mergeRequest 并立即重读", async () => {
+    const call = boardWith([
+      { id: "c1", title: "待合并卡", state: "awaiting_merge" },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    const merge = await screen.findByRole("button", { name: "合并" });
+    const before = boardReads(call).length;
+    fireEvent.click(merge);
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/mergeRequest", {
+        project: "/proj/a",
+        cardId: "c1",
+      }),
+    );
+    // 合并请求改变的是板子状态，界面必须自己拉一次，不能等 5 秒轮询。
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+    // 这次重读是普通读取，不带 retry（retry 会绕过自愈冷却）。
+    const reads = boardReads(call);
+    expect(reads[reads.length - 1][1]).toEqual({ project: "/proj/a" });
+  });
+
+  it("已有卡在合并或已排队时，awaiting_merge 改显示「加入合并队列」", async () => {
+    const call = boardWith([
+      { id: "m1", title: "正在合并", state: "running", merging: true },
+      { id: "c1", title: "待合并卡", state: "awaiting_merge" },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(
+      await screen.findByRole("button", { name: "加入合并队列" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "合并" })).toBeNull();
+  });
+
+  it("排队中的卡在合并队列里时，awaiting_merge 也显示「加入合并队列」", async () => {
+    const call = boardWith([
+      { id: "q1", title: "排队卡", state: "merge_queued", merge_queue_position: 1 },
+      { id: "c1", title: "待合并卡", state: "awaiting_merge" },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(
+      await screen.findByRole("button", { name: "加入合并队列" }),
+    ).toBeTruthy();
+  });
+
+  it("merge_queued 显示 1-based 队列号，取消排队调用 mergeCancel 并重读", async () => {
+    const call = boardWith([
+      { id: "q1", title: "队首卡", state: "merge_queued", merge_queue_position: 1 },
+      { id: "q2", title: "第二张", state: "merge_queued", merge_queue_position: 2 },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("合并队列 #1")).toBeTruthy();
+    expect(screen.getByText("合并队列 #2")).toBeTruthy();
+
+    const before = boardReads(call).length;
+    const cancels = screen.getAllByRole("button", { name: "取消排队" });
+    fireEvent.click(cancels[1]);
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/mergeCancel", {
+        project: "/proj/a",
+        cardId: "q2",
+      }),
+    );
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+  });
+
+  it("没有队列号时兜底显示「合并排队中」，仍可取消", async () => {
+    const call = boardWith([
+      { id: "q1", title: "无号卡", state: "merge_queued" },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("合并排队中")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeTruthy();
+  });
+
+  it("正在合并的卡显示「合并中」，且不给取消按钮", async () => {
+    const call = boardWith([
+      { id: "m1", title: "正在合并", state: "running", merging: true },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("合并中")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "取消排队" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "合并" })).toBeNull();
+  });
+
+  it("mergeRequest 被 denied 时给出局部错误条，可关闭，且顺手重读板子", async () => {
+    const call = boardWith(
+      [{ id: "c1", title: "待合并卡", state: "awaiting_merge" }],
+      () => ({ status: "denied", reason: "card is already running" }),
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    const before = boardReads(call).length;
+    fireEvent.click(await screen.findByRole("button", { name: "合并" }));
+
+    expect(await screen.findByText("card is already running")).toBeTruthy();
+    // 被拒说明板子上的状态比界面新：必须立刻重读，而不是等下一轮轮询。
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    expect(screen.queryByText("card is already running")).toBeNull();
+  });
+
+  it("mergeRequest 传输出错时把错误信息放进局部错误条", async () => {
+    const call = boardWith(
+      [{ id: "c1", title: "待合并卡", state: "awaiting_merge" }],
+      () => {
+        throw new Error("socket closed");
+      },
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "合并" }));
+    expect(await screen.findByText("socket closed")).toBeTruthy();
+  });
+
+  it("请求进行中显示「提交中…」并挡住重复点击，成功后错误条清空", async () => {
+    let resolveRequest: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => {
+      resolveRequest = resolve;
+    });
+    let attempt = 0;
+    const call = vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/board") {
+        return {
+          state: "ok",
+          board: {
+            cards: [{ id: "c1", title: "待合并卡", state: "awaiting_merge" }],
+          },
+        };
+      }
+      attempt += 1;
+      if (attempt === 1) return { status: "denied", reason: "先失败一次" };
+      return pending;
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    // 先制造一条错误，验证成功路径会把它清掉。
+    fireEvent.click(await screen.findByRole("button", { name: "合并" }));
+    expect(await screen.findByText("先失败一次")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "合并" }));
+    const submitting = await screen.findByRole("button", { name: "提交中…" });
+    expect((submitting as HTMLButtonElement).disabled).toBe(true);
+
+    // 提交中再点一次也不该发出第二个请求。
+    fireEvent.click(submitting);
+    expect(
+      call.mock.calls.filter(([method]) => method === "kanban/mergeRequest").length,
+    ).toBe(2);
+
+    await act(async () => {
+      resolveRequest({ status: "ok" });
+    });
+    await waitFor(() => expect(screen.queryByText("先失败一次")).toBeNull());
+    expect(screen.getByRole("button", { name: "合并" })).toBeTruthy();
+  });
+
+  it("切换项目时清掉上一个项目残留的错误条", async () => {
+    const call = boardWith(
+      [{ id: "c1", title: "待合并卡", state: "awaiting_merge" }],
+      () => ({ status: "denied", reason: "旧项目的错误" }),
+    );
+    const { rerender } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "合并" }));
+    expect(await screen.findByText("旧项目的错误")).toBeTruthy();
+
+    rerender(<ProjectKanban enabled project="/proj/b" call={call} />);
+    expect(screen.queryByText("旧项目的错误")).toBeNull();
   });
 });
