@@ -2233,6 +2233,16 @@ impl Guardian {
         }
         self.daemon_lifeline = None;
         self.authorizations = None;
+        // The bridge and the ledger it talked to died with the daemon. Dropping the
+        // stream is how the peer learns its guardian has given up on it, and keeping
+        // either would let the next request write authority into a process that is no
+        // longer there -- a write that only fails later, as an opaque timeout.
+        self.bridge = None;
+        // A replacement daemon starts with an empty ledger, so every root this
+        // guardian vouched for in the old generation is a fact about a process that
+        // no longer exists. Keeping them would make the next prepare answer `Install`
+        // on the strength of a grant the new daemon has no record of.
+        self.root_authority.clear_for_daemon_reset();
         published
     }
 
@@ -3227,8 +3237,11 @@ fn forward_recovery(
         },
     };
     let sent = BridgeFrame::Recovery(Box::new(recovery));
+    // Correlated by nonce, like every other bridge request: the one shared stream can
+    // still hold a reply to an earlier request that timed out, and reading "the next
+    // frame" would hand that answer to this caller.
     let answer = guardian
-        .round_trip(&sent)
+        .round_trip_for_nonce(&sent, &nonce)
         .map_err(|error| (ControlErrorCode::Internal, error.to_string()))?
         .ok_or_else(|| {
             (
