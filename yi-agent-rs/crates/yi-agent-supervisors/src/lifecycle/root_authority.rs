@@ -261,6 +261,29 @@ impl RootAuthorityTable {
         self.installed.insert(root_id.to_string());
     }
 
+    /// Forgets which roots a daemon confirmed installing, keeping the grants.
+    ///
+    /// A newly attached bridge speaks to a daemon that has installed nothing yet, and
+    /// a `Renew` for a root it never installed is refused as missing authority. The
+    /// grants stay because they describe what *this guardian* vouched for, which no
+    /// daemon restart changes.
+    pub fn clear_installed(&mut self) {
+        self.installed.clear();
+    }
+
+    /// Forgets everything about the daemon this table was keeping in step with.
+    ///
+    /// Called when the daemon exits. Its replacement starts with an empty ledger, so
+    /// keeping `granted`, `installed`, or the revocation tombstones here would describe
+    /// a generation nobody is serving: the next prepare would answer `Install` for a
+    /// root the new daemon has no record of, and a stale tombstone would refuse a
+    /// sequence the new daemon would have accepted.
+    pub fn clear_for_daemon_reset(&mut self) {
+        self.granted.clear();
+        self.installed.clear();
+        self.revoked.clear();
+    }
+
     /// Answers one daemon challenge with the authority this guardian holds.
     ///
     /// The answer's sequence is the asked-for one or higher, never lower: a reply below
@@ -335,7 +358,12 @@ impl Guardian {
     /// Takes the stream rather than a borrowed one because the bridge has to outlive
     /// the call that set it up: a local would close the descriptor and tell the daemon
     /// its guardian is gone.
+    ///
+    /// Attaching is also the moment this guardian stops believing any daemon installed
+    /// its roots: the peer on the other end is a new generation with an empty ledger,
+    /// and a `Renew` for a root that generation never installed is refused outright.
     pub fn attach_bridge(&mut self, bridge: std::os::unix::net::UnixStream) {
+        self.root_authority.clear_installed();
         self.bridge = Some(bridge);
     }
 
@@ -486,7 +514,7 @@ impl Guardian {
             intent: intent.clone(),
             scope,
         };
-        let Some(answer) = self.round_trip(&prepare)? else {
+        let Some(answer) = self.round_trip_for_nonce(&prepare, &nonce)? else {
             return Ok(BridgeOutcome::TimedOut);
         };
         let authority_seq = match answer {
@@ -495,7 +523,11 @@ impl Guardian {
                 root_id: asked,
                 nonce: asked_nonce,
             } if asked == root_id && asked_nonce == nonce => authority_seq,
-            BridgeFrame::Denied { code, .. } => return Ok(BridgeOutcome::Denied { code }),
+            BridgeFrame::Denied {
+                code,
+                nonce: answered_nonce,
+                ..
+            } if answered_nonce == nonce => return Ok(BridgeOutcome::Denied { code }),
             // Any other frame is a peer that is not following the protocol. Saying so
             // is better than guessing which half of the exchange failed.
             other => {
@@ -545,33 +577,37 @@ impl Guardian {
         if let Some(grant) = self.root_authority.granted.get_mut(&root_id) {
             grant.last_authority_seq = authority_seq;
         }
-        // A renew changes admission, not the persisted identity, so the daemon answers
-        // it with nothing (see the daemon's `Renew` arm). Waiting for a frame there
-        // would turn a successful renew into a timed-out one, so the installed case
-        // stops after the send.
-        if matches!(message, AuthorityMessage::Renew { .. }) {
-            let sent = BridgeFrame::Authority(message);
-            self.send_bridge_frame(&sent)?;
-            return Ok(BridgeOutcome::Committed {
-                binding_epoch: stamp_binding_epoch,
-            });
-        }
+        // Both messages are answered. A `Renew` changes admission rather than the
+        // persisted identity, but the daemon still has to say whether it accepted: a
+        // send the guardian treated as success would report a renewal the daemon may
+        // have denied, and the unread denial would then answer whatever request came
+        // next on the one shared stream.
         let sent = BridgeFrame::Authority(message);
-        let Some(answer) = self.round_trip(&sent)? else {
+        let Some(answer) = self.round_trip_for_nonce(&sent, &nonce)? else {
             return Ok(BridgeOutcome::TimedOut);
         };
         match answer {
             BridgeFrame::Committed {
                 binding_epoch,
                 root_id: told,
-                ..
-            } if told == root_id => {
+                nonce: answered_nonce,
+            } if told == root_id && answered_nonce == nonce => {
                 self.roots_mut().mark_installed(&root_id);
                 let _ = operation_id;
                 Ok(BridgeOutcome::Committed { binding_epoch })
             }
-            BridgeFrame::Denied { code, .. } => Ok(BridgeOutcome::Denied { code }),
-            BridgeFrame::Refused { reason, .. } => Ok(BridgeOutcome::Refused { reason }),
+            BridgeFrame::Denied {
+                code,
+                nonce: answered_nonce,
+                ..
+            } if answered_nonce == nonce => Ok(BridgeOutcome::Denied { code }),
+            BridgeFrame::Refused {
+                reason,
+                nonce: answered_nonce,
+            } if answered_nonce == nonce => Ok(BridgeOutcome::Refused { reason }),
+            // A commit for a different root, or an answer under a nonce this exchange
+            // never used, is a peer that is not following the protocol. Saying so beats
+            // guessing which half of the exchange failed.
             other => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("the daemon answered an authority frame with {other:?}"),
@@ -579,26 +615,32 @@ impl Guardian {
         }
     }
 
-    /// Writes one frame and reads the next one, both inside [`PREPARE_BUDGET`].
+    /// Writes one frame and reads its answer, skipping answers to earlier requests.
     ///
-    /// `Ok(None)` means nothing arrived in time. The stream stays attached: one
-    /// silent peer is a failed request, not a reason to tear down a bridge that other
-    /// requests may still use.
-    pub(crate) fn round_trip(
+    /// The bridge is one shared stream, so a reply that arrived too late for its own
+    /// caller stays queued and would otherwise be handed to the next request. The
+    /// nonce is what tells the two apart: every reply names the nonce it answers, and
+    /// a reply naming a different one is not this exchange's answer.
+    ///
+    /// `Ok(None)` means nothing arrived inside [`PREPARE_BUDGET`], matching
+    /// [`Self::round_trip`]. A run of mismatched replies is bounded rather than
+    /// skipped forever: a peer that never names this nonce is out of sync, and
+    /// waiting out the budget on it would report a timeout where the truth is a
+    /// protocol violation.
+    pub(crate) fn round_trip_for_nonce(
         &mut self,
         frame: &BridgeFrame,
+        expected_nonce: &str,
     ) -> std::io::Result<Option<BridgeFrame>> {
         let Some(stream) = self.bridge.as_mut() else {
             return Ok(None);
         };
-        // The bridge is left non-blocking by `start_daemon` so a wedged peer cannot
-        // stall the control loop. That is the opposite of what a bounded exchange
-        // needs: `SO_RCVTIMEO` has no effect on a non-blocking socket, so a read would
-        // return `WouldBlock` at once and a healthy daemon would look dead. Blocking
-        // mode plus explicit timeouts is what gives a real deadline.
+        // Blocking mode plus explicit timeouts, for the same reason as `round_trip`:
+        // `SO_RCVTIMEO` has no effect on a non-blocking socket, so a read would return
+        // `WouldBlock` at once and a healthy daemon would look dead.
+        let deadline = Instant::now() + PREPARE_BUDGET;
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(PREPARE_BUDGET))?;
-        stream.set_read_timeout(Some(PREPARE_BUDGET))?;
         if let Err(error) = yi_agent_lifecycle::codec::write_frame(&mut *stream, frame) {
             if is_timeout(&error) {
                 return Ok(None);
@@ -607,13 +649,41 @@ impl Guardian {
             // still works would make every later request wait out its own timeout.
             return Err(error);
         }
-        match yi_agent_lifecycle::codec::read_frame(&mut *stream) {
-            Ok(raw) => {
-                let frame: BridgeFrame = yi_agent_lifecycle::codec::decode(&raw)?;
-                Ok(Some(frame))
+        let mut skipped = 0usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
             }
-            Err(error) if is_timeout(&error) => Ok(None),
-            Err(error) => Err(error),
+            stream.set_read_timeout(Some(remaining))?;
+            match yi_agent_lifecycle::codec::read_frame(&mut *stream) {
+                Ok(raw) => {
+                    let received: BridgeFrame = yi_agent_lifecycle::codec::decode(&raw)?;
+                    if let Some(got) = response_nonce(&received)
+                        && got != expected_nonce
+                    {
+                        skipped += 1;
+                        tracing::warn!(
+                            expected_nonce,
+                            got_nonce = got,
+                            skipped,
+                            "discarded stale bridge reply with mismatched nonce"
+                        );
+                        if skipped >= MAX_STALE_FRAMES_SKIPPED {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "bridge stayed out of sync after skipping {skipped} stale frames"
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    return Ok(Some(received));
+                }
+                Err(error) if is_timeout(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -623,11 +693,42 @@ impl Guardian {
     /// has nothing to tell, so the send is a no-op rather than an error: the frames
     /// exist to describe authority *to* the daemon, and with no daemon there is nobody
     /// who could be admitting work.
+    ///
+    /// The blocking mode and write timeout are set here rather than left to the caller:
+    /// `start_daemon` leaves the bridge non-blocking so the control loop cannot stall
+    /// on it, and a non-blocking write to a peer that stopped reading still blocks the
+    /// caller on the socket's send buffer instead of returning. A bounded write is the
+    /// only way a wedged daemon fails one request instead of wedging the guardian.
     pub fn send_bridge_frame(&mut self, frame: &BridgeFrame) -> std::io::Result<()> {
         let Some(stream) = self.bridge.as_mut() else {
             return Ok(());
         };
-        yi_agent_lifecycle::codec::write_frame(stream, frame)
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(PREPARE_BUDGET))?;
+        yi_agent_lifecycle::codec::write_frame(&mut *stream, frame)
+    }
+}
+
+/// How many replies naming another request this guardian will discard before it
+/// declares the bridge out of sync.
+///
+/// One shared stream means one stale reply is expected after any timeout. A long run
+/// of them means the two sides disagree about what is in flight, and skipping forever
+/// would turn that into a silent stall.
+const MAX_STALE_FRAMES_SKIPPED: usize = 16;
+
+/// The nonce a daemon-originated frame answers, if it answers one.
+///
+/// Only the daemon's replies carry a nonce. A frame without one is not an answer to
+/// anything this side asked, so it is never skipped on nonce grounds.
+fn response_nonce(frame: &BridgeFrame) -> Option<&str> {
+    match frame {
+        BridgeFrame::Challenge { nonce, .. }
+        | BridgeFrame::Committed { nonce, .. }
+        | BridgeFrame::Denied { nonce, .. }
+        | BridgeFrame::Refused { nonce, .. } => Some(nonce.as_str()),
+        BridgeFrame::RecoveryAnswer(answer) => Some(answer.nonce.as_str()),
+        BridgeFrame::Prepare { .. } | BridgeFrame::Authority(_) | BridgeFrame::Recovery(_) => None,
     }
 }
 
@@ -1006,6 +1107,278 @@ mod tests {
             Some(std::path::Path::new("/tmp/a"))
         );
         assert!(table.reservation("op-2").is_none());
+    }
+
+    /// A guardian wired to a bridge peer, with no daemon process behind it.
+    ///
+    /// The bridge tests below exercise the real writer, reader and budget: the peer
+    /// is a scripted stand-in for the daemon, not a stub of the guardian.
+    fn guardian_for_test(directory: &std::path::Path, generation: &str) -> Guardian {
+        let scope = yi_agent_lifecycle::types::RuntimeScope {
+            key: "scope-a".to_string(),
+            runtime_dir: directory.to_path_buf(),
+            project_key: "/project".to_string(),
+            instance_home: directory.to_path_buf(),
+        };
+        let artifact = yi_agent_lifecycle::types::ArtifactIdentity {
+            build_id: "test-build".to_string(),
+            display_version: "0.0.0".to_string(),
+            executable: "/usr/bin/true".into(),
+            sha256: "00".to_string(),
+            schema_min: 1,
+            schema_max: 1,
+            handover_version: 1,
+            business_protocol_min: 1,
+            business_protocol_max: 1,
+            capabilities: Vec::new(),
+        };
+        Guardian::new(scope, artifact, generation.to_string())
+    }
+
+    fn authorization_for(root_id: &str, client_run_id: &str) -> RootAuthorization {
+        RootAuthorization {
+            scope_key: "scope-a".to_string(),
+            daemon_instance_id: "daemon-1".to_string(),
+            client_run_id: client_run_id.to_string(),
+            root_id: root_id.to_string(),
+            capability: format!("capability-{root_id}"),
+        }
+    }
+
+    /// Records a grant the way `authorize_root` would, without needing a live lease.
+    fn grant_root(guardian: &mut Guardian, root_id: &str, client_run_id: &str) {
+        let request_intent = intent("op-grant", "thread:a", "/tmp/a");
+        guardian
+            .roots_mut()
+            .authorize(&AuthorizeRequest {
+                intent: &request_intent,
+                root_id,
+                client_run_id,
+                scope_key: "scope-a",
+                generation: "daemon-1",
+                existing_owner: None,
+                scope: RootAuthorityScope::Business,
+            })
+            .unwrap();
+    }
+
+    /// Reads one prepared frame and answers it the way the daemon does.
+    fn expect_prepare(peer: &mut std::os::unix::net::UnixStream) {
+        let raw = yi_agent_lifecycle::codec::read_frame(&mut *peer).expect("prepare frame");
+        let frame: BridgeFrame = yi_agent_lifecycle::codec::decode(&raw).expect("prepare decodes");
+        match frame {
+            BridgeFrame::Prepare {
+                nonce,
+                root_id,
+                requested_seq,
+                ..
+            } => {
+                assert_ne!(
+                    nonce, "stale-nonce-1",
+                    "the stale challenge was mistaken for this exchange"
+                );
+                yi_agent_lifecycle::codec::write_frame(
+                    &mut *peer,
+                    &BridgeFrame::Challenge {
+                        nonce,
+                        root_id,
+                        authority_seq: requested_seq,
+                    },
+                )
+                .expect("challenge written");
+            }
+            other => panic!("expected a prepare, got {other:?}"),
+        }
+    }
+
+    /// Reads the authority frame answering the challenge just sent.
+    fn expect_authority(peer: &mut std::os::unix::net::UnixStream) -> AuthorityMessage {
+        let raw = yi_agent_lifecycle::codec::read_frame(&mut *peer).expect("authority frame");
+        let frame: BridgeFrame =
+            yi_agent_lifecycle::codec::decode(&raw).expect("authority decodes");
+        match frame {
+            BridgeFrame::Authority(message) => message,
+            other => panic!("expected an authority frame, got {other:?}"),
+        }
+    }
+
+    fn expect_install(message: AuthorityMessage) -> AuthorityStamp {
+        match message {
+            AuthorityMessage::Install { stamp, .. } => stamp,
+            other => panic!("expected an install, got {other:?}"),
+        }
+    }
+
+    fn expect_renew(message: AuthorityMessage) -> AuthorityStamp {
+        match message {
+            AuthorityMessage::Renew { stamp } => stamp,
+            other => panic!("expected a renew, got {other:?}"),
+        }
+    }
+
+    /// The daemon's stale `Challenge` from a prepare that already timed out must not
+    /// be handed to the next exchange.
+    ///
+    /// A prepare that times out leaves its answer queued on the one shared stream.
+    /// Reading "the next frame" would then treat a challenge nobody is waiting for as
+    /// the answer to a different request, and the exchange would fail on a peer that
+    /// is behaving perfectly.
+    #[test]
+    fn exchange_skips_stale_challenge_frame_from_previous_timed_out_prepare() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut guardian = guardian_for_test(directory.path(), "guardian-1");
+        let (guardian_end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        // Left over from a prepare whose answer arrived too late for its own caller.
+        yi_agent_lifecycle::codec::write_frame(
+            &mut peer,
+            &BridgeFrame::Challenge {
+                nonce: "stale-nonce-1".to_string(),
+                root_id: "old-root".to_string(),
+                authority_seq: 1,
+            },
+        )
+        .unwrap();
+
+        let peer_thread = std::thread::spawn(move || {
+            expect_prepare(&mut peer);
+            let stamp = expect_install(expect_authority(&mut peer));
+            yi_agent_lifecycle::codec::write_frame(
+                &mut peer,
+                &BridgeFrame::Committed {
+                    nonce: stamp.challenge_nonce.clone(),
+                    root_id: stamp.root_id.clone(),
+                    binding_epoch: 1,
+                },
+            )
+            .expect("committed written");
+        });
+
+        guardian.attach_bridge(guardian_end);
+        grant_root(&mut guardian, "root-1", "run-1");
+        let authorization = authorization_for("root-1", "run-1");
+
+        let outcome = guardian
+            .exchange(
+                &authorization,
+                &intent("op-1", "thread:a", "/tmp/a"),
+                RootAuthorityScope::Business,
+                "op-1",
+            )
+            .expect("the exchange succeeded");
+        assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 1 });
+        peer_thread.join().unwrap();
+    }
+
+    /// A `Renew` is answered by the daemon, so the guardian has to read that answer.
+    ///
+    /// Leaving it unread keeps it on the stream for the *next* request, which is how
+    /// one denied renewal turns into a later exchange that reads somebody else's
+    /// answer.
+    #[test]
+    fn exchange_reads_renew_reply_and_does_not_leave_denied_frame_on_stream() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut guardian = guardian_for_test(directory.path(), "guardian-2");
+        let (guardian_end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let peer_thread = std::thread::spawn(move || {
+            // First exchange: a renewal of an installed root, which the daemon denies.
+            expect_prepare(&mut peer);
+            let stamp = expect_renew(expect_authority(&mut peer));
+            yi_agent_lifecycle::codec::write_frame(
+                &mut peer,
+                &BridgeFrame::Denied {
+                    nonce: stamp.challenge_nonce.clone(),
+                    root_id: stamp.root_id.clone(),
+                    code: yi_agent_lifecycle::foreground::ForegroundErrorCode::StaleAttempt,
+                },
+            )
+            .expect("denied written");
+
+            // Second exchange: a new root, installed from scratch.
+            expect_prepare(&mut peer);
+            let stamp = expect_install(expect_authority(&mut peer));
+            yi_agent_lifecycle::codec::write_frame(
+                &mut peer,
+                &BridgeFrame::Committed {
+                    nonce: stamp.challenge_nonce.clone(),
+                    root_id: stamp.root_id.clone(),
+                    binding_epoch: 2,
+                },
+            )
+            .expect("committed written");
+        });
+
+        guardian.attach_bridge(guardian_end);
+        grant_root(&mut guardian, "root-renew", "run-1");
+        guardian.roots_mut().mark_installed("root-renew");
+        let renewing = authorization_for("root-renew", "run-1");
+
+        let outcome = guardian
+            .exchange(
+                &renewing,
+                &intent("op-renew", "thread:a", "/tmp/a"),
+                RootAuthorityScope::Business,
+                "op-renew",
+            )
+            .expect("the renewal exchange succeeded");
+        assert_eq!(
+            outcome,
+            BridgeOutcome::Denied {
+                code: yi_agent_lifecycle::foreground::ForegroundErrorCode::StaleAttempt
+            }
+        );
+
+        // The denied frame was consumed by the renewal, so this exchange starts from a
+        // clean stream rather than reading somebody else's answer.
+        grant_root(&mut guardian, "root-fresh", "run-1");
+        let fresh = authorization_for("root-fresh", "run-1");
+        let outcome = guardian
+            .exchange(
+                &fresh,
+                &intent("op-fresh", "thread:b", "/tmp/b"),
+                RootAuthorityScope::Business,
+                "op-fresh",
+            )
+            .expect("the second exchange succeeded");
+        assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 2 });
+        peer_thread.join().unwrap();
+    }
+
+    /// A new bridge is a new daemon generation, and a reset daemon knows no roots.
+    ///
+    /// Keeping `installed` across either event would make the guardian send a `Renew`
+    /// for a root the daemon never installed, which the daemon refuses with
+    /// `RecoveryAuthorityMissing` -- after the host was already handed a capability.
+    #[test]
+    fn attach_bridge_and_daemon_reset_clear_installed_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut guardian = guardian_for_test(directory.path(), "guardian-3");
+        let (guardian_end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+
+        grant_root(&mut guardian, "root-a", "run-1");
+        guardian.roots_mut().mark_installed("root-a");
+        assert!(guardian.roots().is_installed("root-a"));
+
+        guardian.attach_bridge(guardian_end);
+        assert!(
+            !guardian.roots().is_installed("root-a"),
+            "a freshly attached bridge still believed the new daemon had installed a root"
+        );
+        // The grant itself survives: what the guardian vouched for is separate from
+        // what a particular daemon generation has accepted.
+        assert!(guardian.roots().grant("root-a").is_some());
+
+        guardian.roots_mut().mark_installed("root-a");
+        guardian.roots_mut().clear_for_daemon_reset();
+        assert!(
+            guardian.roots().grant("root-a").is_none(),
+            "a reset daemon left the guardian vouching for a root it never installed"
+        );
+        assert!(!guardian.roots().is_installed("root-a"));
+        drop(peer);
     }
 
     #[test]

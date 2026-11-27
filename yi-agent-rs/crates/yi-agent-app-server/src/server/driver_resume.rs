@@ -246,7 +246,6 @@ where
         }
         let sandbox_baseline = Some(resolved_baseline.baseline);
         let managed_authority = crate::server::managed_snapshot(self.managed);
-        let require_managed = managed_authority.is_some();
         let activation = attach_delegation(
             self.runtimes,
             self.thread_roots,
@@ -273,12 +272,12 @@ where
             sandbox_baseline,
             built,
         );
-        let activation = activation
-            .require_managed(require_managed)
-            .map_err(|error| failed(DriverErrorCode::RestoreFailed, error.to_string()))?;
         // spec §5.1:冷装配必须在**实际构造 bash 工具**时应用 env;装配失败就
         // 不得降级成「遗漏 env 的 BuiltAgent」再宣称成功。调用方带了 env 时,
         // 降级等于让合并命令落在一个拿不到卡片句柄的 shell 里,必须报错。
+        //
+        // 这是**唯一**保留的硬失败:没有 env 的冷恢复可以降级(没有委派也能
+        // 执行 objective),带了 env 的不行。
         if !env.is_empty()
             && let Some(reason) = &activation.tooling_error
         {
@@ -293,6 +292,11 @@ where
             ));
         }
 
+        // Whatever survives the env guard above is a degradation this host can
+        // accept: the objective is still carried out, without delegation. Kept
+        // until the driver is spawned, then announced, so the client learns the
+        // session is real *and* cannot spawn subagents.
+        let delegation_error = activation.tooling_error;
         let BuiltAgent {
             agent,
             provider,
@@ -416,6 +420,16 @@ where
             Arc::clone(&process_manager),
             side_source,
         ));
+
+        // Best-effort: the session is already registered and the driver is
+        // running, so a failed announcement must not undo a restore that
+        // otherwise succeeded.
+        if let Some(reason) = delegation_error
+            && let Err(error) =
+                crate::server::notify_delegation_unavailable(&hub, thread_id, reason).await
+        {
+            tracing::warn!(thread_id, %error, "could not announce degraded delegation");
+        }
 
         Ok(())
     }
