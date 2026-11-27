@@ -144,9 +144,24 @@ fn thread_fact<'a>(threads: &'a [ThreadFacts], thread_id: &str) -> Option<&'a Th
 /// `order` 再按 `id` 兜底，保证每次挑中的都是同一张。
 ///
 /// 这份比较**必须只有一处**：`promote_merge_queue` 用它挑队首，`list` 用它算
-/// 页面上的名次。各写一份，页面上写着「第 1 位」的卡和真正被推进的卡就会分家。
+/// 页面上的名次，`merge_request` 用它算回报的 `position`。各写一份，页面上写着
+/// 「第 1 位」的卡和真正被推进的卡就会分家。
 fn cmp_merge_queue_order(a: &Card, b: &Card) -> std::cmp::Ordering {
     (a.merge_queued_at, a.order, &a.id).cmp(&(b.merge_queued_at, b.order, &b.id))
+}
+
+/// `target` 前面还排着多少张 `MergeQueued` 卡（严格按 `cmp_merge_queue_order`）。
+///
+/// 注意两种呈现：`MergeRequest::Queued { position }` 是 **0-based 的前置数量**
+/// （0 = 现在就是队首），而 `list()` 里的 `merge_queue_position` 是 **1-based 的
+/// 展示序号**。它们同源（都数「排在我前面的」），但不要拿一个当另一个的入参。
+fn merge_queue_ahead(board: &Board, target: &Card) -> usize {
+    board
+        .cards()
+        .iter()
+        .filter(|other| other.state == CardState::MergeQueued)
+        .filter(|other| cmp_merge_queue_order(other, target) == std::cmp::Ordering::Less)
+        .count()
 }
 
 /// 一张排队合并卡这一拍该怎么处置（`promote_merge_queue` 的分派结果）。
@@ -2217,15 +2232,13 @@ impl BoardService {
                 return Ok(MergeRequest::Denied(format!("unknown card: {card_id}")));
             };
             // 已在队列里：幂等，报告当前名次。绝不能重写时间戳——那等于让重复
-            // 申请把自己排到队尾。
+            // 申请把自己排到队尾。名次判据与 `promote_merge_queue` / `list` 共用
+            // `cmp_merge_queue_order`：时间戳相同（或同为 `None` 的旧数据）时按
+            // `order` 再按 `id` 兜底，否则「回报的名次」会和「真被推进的那张」分家。
             if card.state == CardState::MergeQueued {
-                let position = board
-                    .cards()
-                    .iter()
-                    .filter(|other| other.state == CardState::MergeQueued)
-                    .filter(|other| other.merge_queued_at < card.merge_queued_at)
-                    .count();
-                return Ok(MergeRequest::Queued { position });
+                return Ok(MergeRequest::Queued {
+                    position: merge_queue_ahead(board, &card),
+                });
             }
             // 授权的唯一入口：用户发话 → 模型跑这个动词。所以卡必须已经
             // 「活儿干完了」(`awaiting_merge`)。别的状态说明调用方走错了路，
@@ -2237,18 +2250,21 @@ impl BoardService {
                     card.state
                 )));
             }
-            let position = board
-                .cards()
-                .iter()
-                .filter(|other| other.state == CardState::MergeQueued)
-                .count();
             board
                 .transition(&id, CardState::MergeQueued)
                 .map_err(|error| error.to_string())?;
             if let Some(card) = board.get_mut(&id) {
                 card.mark_merge_queued(chrono::Local::now());
             }
-            Ok(MergeRequest::Queued { position })
+            // 名次落在**写入之后**再数：入队时刻就是名次的第一个排序键，写之前
+            // 只能猜。判据与幂等分支、`promote_merge_queue`、`list` 共用同一份。
+            let queued = board
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| format!("card {card_id} vanished right after being queued"))?;
+            Ok(MergeRequest::Queued {
+                position: merge_queue_ahead(board, &queued),
+            })
         })
     }
 
@@ -2494,6 +2510,8 @@ impl BoardService {
             .visible()
             .filter(|card| card.state == CardState::MergeQueued)
             .collect();
+        // 元素是 `&&Card`，比较器收 `&Card`：这里的一次解引用是类型转换，不是
+        // 冗余闭包（直接写函数名会因 `&&Card` 与 `&Card` 不匹配而编译失败）。
         queued_for_merge.sort_by(|a, b| cmp_merge_queue_order(a, b));
         let merge_positions: std::collections::HashMap<&str, usize> = queued_for_merge
             .into_iter()
@@ -3805,6 +3823,73 @@ mod tests {
         service.merge_cancel("card-1").unwrap();
         assert_eq!(merge_position_of(&service, "card-1"), Value::Null);
         assert_eq!(merge_position_of(&service, "card-2"), json!(1));
+    }
+
+    /// 队列的并列兜底：`(merge_queued_at, order, id)` 三个键必须逐级生效。
+    ///
+    /// 现实里有两类并列：旧数据根本没有 `merge_queued_at`（全为 `None`），以及
+    /// 同一毫秒内连续入队（时间戳相同）。这时名次只能靠 `order`、再靠 `id` 定序。
+    /// 任何一处漏掉兜底，`list()` 的 1-based 名次与 `merge_request` 幂等返回的
+    /// 0-based 前置数量就会和 `promote_merge_queue` 挑出的队首分家。
+    #[test]
+    fn merge_queue_positions_break_ties_by_order_then_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+
+        // 同一时刻入队，`order` 与 `id` 顺序刻意相反：只有 `order` 生效才会排对。
+        let same_at = Local
+            .with_ymd_and_hms(2026, 10, 1, 9, 0, 0)
+            .single()
+            .unwrap();
+        // 最后三张是旧数据：时间戳同为 `None`，只能落在 `(order, id)` 上；
+        // 其中两张 `order` 也相同，专门压 `id` 这最后一层兜底。
+        let fixtures: [(&str, i64, Option<chrono::DateTime<Local>>); 6] = [
+            ("card-a", 3, Some(same_at)),
+            ("card-b", 2, Some(same_at)),
+            ("card-c", 1, Some(same_at)),
+            ("legacy-z", 4, None),
+            ("legacy-x", 5, None),
+            ("legacy-y", 5, None),
+        ];
+        persist::with_board(&service.state_dir, |board| {
+            for (id, order, queued_at) in fixtures {
+                board.enqueue(
+                    CardId::new(id),
+                    PathBuf::from(format!("{id}.spec.md")),
+                    PathBuf::from(format!("{id}.plan.md")),
+                    at(),
+                );
+                let card_id = CardId::new(id);
+                board
+                    .transition(&card_id, CardState::MergeQueued)
+                    .map_err(|error| error.to_string())?;
+                let card = board.get_mut(&card_id).expect("just enqueued");
+                card.order = order;
+                card.merge_queued_at = queued_at;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // 严格按 `(merge_queued_at, order, id)` 升序：`None` 时间戳在最前。
+        let expected = [
+            "legacy-z", "legacy-x", "legacy-y", "card-c", "card-b", "card-a",
+        ];
+        for (index, id) in expected.iter().enumerate() {
+            assert_eq!(
+                merge_position_of(&service, id),
+                json!(index + 1),
+                "{id} must sit at 1-based rank {} in the queue",
+                index + 1
+            );
+            // 幂等分支回报的是 0-based 的前置数量，与展示序号同源。
+            assert_eq!(
+                service.merge_request(id).unwrap(),
+                MergeRequest::Queued { position: index },
+                "{id} must report {index} cards ahead of it"
+            );
+        }
     }
 
     /// 正在合并的卡不占队列名次：它已经出队开跑了（`merge_queued_at` 也清了）。
