@@ -617,6 +617,7 @@ impl ProcessManager {
         let mut cmd = Command::new(&program);
         cmd.args(&args)
             .current_dir(&cwd)
+            .env_remove("YI_AGENT_RUNTIME_DIR")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
