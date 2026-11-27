@@ -1935,6 +1935,76 @@ fn a_symlinked_project_path_resolves_to_the_same_scope() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A git linked worktree is a *position*, not a project of its own.
+///
+/// The desktop shell leases the scope it opened -- the main checkout. A worktree
+/// that resolved to its own runtime directory would therefore send the sidecar
+/// to a daemon the guardian never vouched for, and the attach would be refused
+/// with `authority_denied` after a 30-second wait, leaving the conversation
+/// without `spawn_agent` for its whole life. Measured on a kanban card worktree
+/// on 2026-11-27.
+#[test]
+fn a_git_linked_worktree_resolves_to_the_same_scope_as_the_main_checkout() -> anyhow::Result<()> {
+    if std::env::var_os("YI_AGENT_RUNTIME_DIR").is_some() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let main_repo = dir.path().join("repo");
+    let instance_home = dir.path().join("instance");
+    std::fs::create_dir_all(&main_repo)?;
+    std::fs::create_dir_all(&instance_home)?;
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> anyhow::Result<()> {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed in {cwd:?}");
+        Ok(())
+    };
+    run_git(&main_repo, &["init", "-q"])?;
+    run_git(&main_repo, &["config", "user.email", "test@example.com"])?;
+    run_git(&main_repo, &["config", "user.name", "Test"])?;
+    std::fs::write(main_repo.join("file.txt"), "v1\n")?;
+    run_git(&main_repo, &["add", "file.txt"])?;
+    run_git(&main_repo, &["commit", "-q", "-m", "initial"])?;
+
+    let worktree = main_repo.join(".worktrees/kanban/card-1");
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "kanban/card-1",
+            worktree.to_str().unwrap(),
+        ],
+    )?;
+
+    let main_runtime = yi_agent_lifecycle::scope::runtime_directory(&main_repo);
+    let worktree_runtime = yi_agent_lifecycle::scope::runtime_directory(&worktree);
+    let main_scope = yi_agent_lifecycle::scope::resolve(&main_runtime, &main_repo, &instance_home)?;
+    let worktree_scope =
+        yi_agent_lifecycle::scope::resolve(&worktree_runtime, &worktree, &instance_home)?;
+
+    assert_eq!(
+        main_scope.key, worktree_scope.key,
+        "a worktree resolved to a different runtime directory; it would start a daemon \
+         the desktop never leased"
+    );
+    assert_eq!(main_scope.runtime_dir, worktree_scope.runtime_dir);
+    assert_eq!(
+        main_scope.project_key, worktree_scope.project_key,
+        "a worktree resolved to a different project; the scope claim would be a conflict"
+    );
+    assert_eq!(
+        yi_agent_lifecycle::scope::ScopeExt::conflict_with(&main_scope, &worktree_scope),
+        None,
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // A18: a stale or forged management frame reaches nothing.
 // ---------------------------------------------------------------------------
