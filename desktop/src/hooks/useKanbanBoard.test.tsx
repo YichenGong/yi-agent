@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useKanbanBoard } from "./useKanbanBoard";
@@ -86,5 +86,181 @@ describe("useKanbanBoard", () => {
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("kanban/board", { project: "/proj/b" }),
     );
+  });
+
+  it("冷启动（starting）时 1 秒后就再问一次，恢复后切回常规间隔", async () => {
+    vi.useFakeTimers();
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({ state: "unavailable", reason: "starting", detail: "booting" })
+      .mockResolvedValue({ state: "ok", board: { cards: [] } });
+    const { result } = renderHook(() =>
+      useKanbanBoard({ enabled: true, call, intervalMs: 5000, project: "/proj/a" }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+
+    // 常规间隔是 5s，但冷启动要抢在 1s 后就重试，否则用户盯着空白等五秒。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(999);
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(result.current.payload?.state).toBe("ok");
+
+    // 恢复后回到常规 5s，不再 1s 一次地白刷。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4999);
+    });
+    expect(call).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(call).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+  });
+
+  it("已有板面时单次 starting / busy 保留旧卡片并给出提示，连续超过两次才退出保底", async () => {
+    vi.useFakeTimers();
+    const board = { cards: [{ id: "c1", title: "旧卡", state: "queued" }] };
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({ state: "ok", board })
+      .mockResolvedValueOnce({ state: "unavailable", reason: "starting", detail: "booting" })
+      .mockResolvedValueOnce({ state: "unavailable", reason: "busy", detail: "slow" })
+      .mockResolvedValueOnce({ state: "unavailable", reason: "starting", detail: "booting" });
+    const { result } = renderHook(() =>
+      useKanbanBoard({ enabled: true, call, intervalMs: 5000, project: "/proj/a" }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.payload?.state).toBe("ok");
+    expect(result.current.displayBoard).toEqual(board);
+    expect(result.current.syncNotice).toBeNull();
+
+    // 第 1 次不可用：旧卡片必须还在，只给一条轻量提示。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(result.current.payload?.state).toBe("unavailable");
+    expect(result.current.displayBoard).toEqual(board);
+    expect(result.current.syncNotice).toBe("starting");
+
+    // 第 2 次（busy）：仍在保底窗口内，提示换成同步中。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(result.current.displayBoard).toEqual(board);
+    expect(result.current.syncNotice).toBe("busy");
+
+    // 第 3 次：超过阈值，退出保底，切回完整状态视图。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(result.current.syncNotice).toBeNull();
+    expect(result.current.displayBoard).toBeNull();
+    vi.useRealTimers();
+  });
+
+  it("收到 disabled 时立刻退出保底态，不再拿旧卡片顶着", async () => {
+    vi.useFakeTimers();
+    const board = { cards: [{ id: "c1", title: "旧卡", state: "queued" }] };
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({ state: "ok", board })
+      .mockResolvedValueOnce({ state: "unavailable", reason: "disabled", detail: "switch off" })
+      .mockResolvedValueOnce({ state: "unavailable", reason: "starting", detail: "booting" });
+    const { result } = renderHook(() =>
+      useKanbanBoard({ enabled: true, call, intervalMs: 5000, project: "/proj/a" }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.displayBoard).toEqual(board);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(result.current.syncNotice).toBeNull();
+    expect(result.current.displayBoard).toBeNull();
+
+    // 之后即使又读到 starting，也不能把旧项目/旧开关下的卡片翻出来。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(result.current.syncNotice).toBeNull();
+    expect(result.current.displayBoard).toBeNull();
+    vi.useRealTimers();
+  });
+
+  it("切换项目时立即清空已读到的板，不等新项目的应答", async () => {
+    let resolveSecond: (value: unknown) => void = () => {};
+    const second = new Promise((resolve) => {
+      resolveSecond = resolve;
+    });
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({ state: "ok", board: { cards: [{ id: "a1" }] } })
+      .mockReturnValueOnce(second);
+    const { rerender, result } = renderHook(
+      ({ project }) => useKanbanBoard({ enabled: true, call, project }),
+      { initialProps: { project: "/proj/a" } },
+    );
+
+    await waitFor(() =>
+      expect(result.current.displayBoard).toEqual({ cards: [{ id: "a1" }] }),
+    );
+
+    rerender({ project: "/proj/b" });
+    // 必须同步清空：留着 A 的卡片会让用户在 B 的板上看到别人的任务。
+    expect(result.current.payload).toBeNull();
+    expect(result.current.displayBoard).toBeNull();
+    expect(result.current.syncNotice).toBeNull();
+
+    await act(async () => {
+      resolveSecond({ state: "ok", board: { cards: [{ id: "b1" }] } });
+    });
+    await waitFor(() =>
+      expect(result.current.displayBoard).toEqual({ cards: [{ id: "b1" }] }),
+    );
+  });
+
+  it("retryNow 立即发起一次带 retry: true 的请求，并管理 retrying", async () => {
+    let resolveRetry: (value: unknown) => void = () => {};
+    const retryResult = new Promise((resolve) => {
+      resolveRetry = resolve;
+    });
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({ state: "unavailable", reason: "not_running", detail: "down" })
+      .mockReturnValueOnce(retryResult);
+    const { result } = renderHook(() =>
+      useKanbanBoard({ enabled: true, call, project: "/proj/a" }),
+    );
+
+    await waitFor(() => expect(result.current.payload?.state).toBe("unavailable"));
+    expect(result.current.retrying).toBe(false);
+
+    act(() => result.current.retryNow());
+    expect(call).toHaveBeenLastCalledWith("kanban/board", {
+      project: "/proj/a",
+      retry: true,
+    });
+    expect(result.current.retrying).toBe(true);
+
+    await act(async () => {
+      resolveRetry({ state: "ok", board: { cards: [] } });
+    });
+    await waitFor(() => expect(result.current.payload?.state).toBe("ok"));
+    expect(result.current.retrying).toBe(false);
   });
 });
