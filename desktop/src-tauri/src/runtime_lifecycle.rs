@@ -5647,7 +5647,11 @@ fn runtime_view(
                 identity: identity_view(&snapshot.identity),
                 expected_build_id: artifact.map(|artifact| artifact.build_id.clone()),
                 expected_display_version: artifact.map(|artifact| artifact.display_version.clone()),
-                message: status_message(&compatibility, lifecycle_managed),
+                message: status_message(
+                    &compatibility,
+                    lifecycle_managed,
+                    snapshot.identity.daemon_build_id.is_some(),
+                ),
                 compatibility,
                 lifecycle_managed,
                 counts: counts_view(&snapshot.counts),
@@ -5727,7 +5731,11 @@ fn classify_against(
 }
 
 /// The banner's sentence, matching the app-server's wording.
-fn status_message(compatibility: &str, lifecycle_managed: bool) -> Option<String> {
+fn status_message(
+    compatibility: &str,
+    lifecycle_managed: bool,
+    daemon_running: bool,
+) -> Option<String> {
     match compatibility {
         "sameBuild" => None,
         "compatibleMismatch" => Some(
@@ -5745,6 +5753,9 @@ fn status_message(compatibility: &str, lifecycle_managed: bool) -> Option<String
                 .to_string(),
         ),
         _ if !lifecycle_managed => Some("the running runtime could not be identified".to_string()),
+        _ if !daemon_running => {
+            Some("the background daemon is not running; recovering or restart required".to_string())
+        }
         _ => Some("the running runtime's build could not be verified".to_string()),
     }
 }

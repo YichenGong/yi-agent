@@ -198,6 +198,10 @@ impl Tool for BashTool {
             None => match Command::new(program)
                 .args(command_args)
                 .current_dir(&cwd)
+                // Strip internal runtime-routing overrides inherited from a managed
+                // daemon so user/agent commands (such as `cargo test`) never target
+                // the host project's live daemon by accident.
+                .env_remove("YI_AGENT_RUNTIME_DIR")
                 .envs(self.ctx.session_env().iter().cloned())
                 .process_group(0) // 自成进程组（pgid == 子进程 pid），与 yi-agent 隔离
                 // Dropping the agent's tool future must not leave the shell running.

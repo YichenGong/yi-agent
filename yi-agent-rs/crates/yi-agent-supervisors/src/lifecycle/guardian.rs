@@ -26,7 +26,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use yi_agent_lifecycle::deadline::Deadline;
@@ -432,6 +432,10 @@ impl ProcessRegistry {
             launcher.args(&command.args);
             // Tell the program the barrier is already behind it.
             launcher.env(READY_CONSUMED_ENV, "1");
+            // Do not leak the guardian's runtime-directory override into tool
+            // processes: a tool command (for example `cargo test`) would otherwise
+            // redirect its own temporary-project daemon calls onto the host daemon.
+            launcher.env_remove("YI_AGENT_RUNTIME_DIR");
             launcher
         } else {
             let mut direct = Command::new(&command.executable);
@@ -1363,6 +1367,9 @@ pub struct Guardian {
     /// Filling these from the guardian's own artifact would be the exact conflation
     /// of guardian and daemon identity that [`RuntimeIdentity`] exists to prevent.
     daemon: Option<GuardianDaemon>,
+    /// The most recently exited daemon that still needs its registry group reaped
+    /// before a replacement is spawned.
+    last_daemon: Option<GuardianDaemon>,
     /// The guardian's end of the daemon's authorization lifeline.
     ///
     /// Held for as long as the daemon should consider itself supervised. Dropping it
@@ -1429,6 +1436,7 @@ impl Guardian {
             previews: yi_agent_lifecycle::preview::PreviewStore::new(),
             coordinator: std::sync::Arc::new(super::preview::NoCoordinator),
             daemon: None,
+            last_daemon: None,
             daemon_lifeline: None,
             switches: None,
             reclaim,
@@ -2178,6 +2186,28 @@ impl Guardian {
         peeked == 0
     }
 
+    /// Reaps and restarts the managed daemon after [`Self::revoke_ready_if_gone`]
+    /// observed it gone, while keeping all existing business leases alive.
+    ///
+    /// Returns `Ok(())` once a fresh daemon has proven readiness and received the
+    /// current lease replay. If the daemon is still absent after a failure, the
+    /// guardian keeps serving its control socket so callers can inspect status.
+    pub fn recover_daemon_if_gone(&mut self, program: &Path, budget: Duration) -> io::Result<bool> {
+        if self.daemon.is_some() {
+            return Ok(false);
+        }
+        // Reclaim any lingering exited leader/group from the previous daemon
+        // before spawning its replacement, so the journal does not retain a
+        // stale `Running` record or a `<defunct>` zombie child.
+        if let Some(previous) = self.last_daemon.take()
+            && let Some(registry) = self.registry.as_ref()
+        {
+            reclaim_spawned(registry, &previous.instance_id, &previous.process_id);
+        }
+        self.start_daemon(program, budget)?;
+        Ok(true)
+    }
+
     /// Withdraws readiness when the daemon or its channel is gone.
     ///
     /// Deliberately only clears the *published* state: it does not signal anything and
@@ -2196,7 +2226,11 @@ impl Guardian {
         if !closed && !exited {
             return false;
         }
-        let published = self.daemon.take().is_some();
+        let taken = self.daemon.take();
+        let published = taken.is_some();
+        if let Some(daemon) = taken {
+            self.last_daemon = Some(daemon);
+        }
         self.daemon_lifeline = None;
         self.authorizations = None;
         published
@@ -2487,12 +2521,16 @@ pub fn serve_with_lifeline(
     // runtime". A start failure is recorded and the guardian keeps serving, because
     // refusing to serve would also take away the preview/status channel a user needs
     // to find out *why* the start failed.
+    let mut daemon_restart_after: Option<Instant> = None;
+    let mut daemon_restart_attempts: u32 = 0;
     if let Some(program) = daemon_program {
         // A start failure is recorded and the guardian keeps serving: refusing to
         // serve would also take away the status channel a user needs to find out why
         // the daemon did not start.
         if let Err(error) = guardian.start_daemon(program, START_DAEMON_BUDGET) {
             tracing::warn!(error = %error, "the managed daemon did not start; serving without it");
+            daemon_restart_attempts = 1;
+            daemon_restart_after = Some(Instant::now() + daemon_restart_backoff(1));
         }
     }
 
@@ -2529,6 +2567,10 @@ pub fn serve_with_lifeline(
                 scope = %guardian.scope.key,
                 "the managed daemon is no longer serving; withdrawing readiness"
             );
+            if daemon_program.is_some() {
+                daemon_restart_attempts = 0;
+                daemon_restart_after = Some(Instant::now());
+            }
         }
         let _ = guardian.maintain(lease_now());
         // The last client leaving ends this generation: the daemon is stopped with
@@ -2550,6 +2592,42 @@ pub fn serve_with_lifeline(
         // test-spawned guardian from serving a scope that no longer exists.
         if guardian.launcher_gone() && guardian.no_business_client() {
             break;
+        }
+        // While this guardian still has live demand and is configured to own a
+        // daemon, an unexpected daemon crash must not leave the scope permanently
+        // stuck with `daemon: None` (which looks like an unverified build to clients
+        // and blocks all threads/subagents). Reap the dead group and respawn with
+        // bounded backoff, replaying live leases onto the new daemon.
+        if let (Some(program), Some(restart_at)) = (daemon_program, daemon_restart_after)
+            && Instant::now() >= restart_at
+            && !guardian.no_business_client()
+        {
+            match guardian.recover_daemon_if_gone(program, START_DAEMON_BUDGET) {
+                Ok(true) => {
+                    tracing::info!(
+                        scope = %guardian.scope.key,
+                        "restarted managed daemon after unexpected exit"
+                    );
+                    daemon_restart_after = None;
+                    daemon_restart_attempts = 0;
+                }
+                Ok(false) => {
+                    daemon_restart_after = None;
+                    daemon_restart_attempts = 0;
+                }
+                Err(error) => {
+                    daemon_restart_attempts = daemon_restart_attempts.saturating_add(1);
+                    let delay = daemon_restart_backoff(daemon_restart_attempts);
+                    tracing::warn!(
+                        scope = %guardian.scope.key,
+                        attempt = daemon_restart_attempts,
+                        retry_in_secs = delay.as_secs(),
+                        error = %error,
+                        "failed to restart managed daemon; will retry"
+                    );
+                    daemon_restart_after = Some(Instant::now() + delay);
+                }
+            }
         }
     }
     // Bounded, and through the registry, so "stopped" means a verified-empty group
@@ -2576,6 +2654,12 @@ const STOP_DAEMON_BUDGET: Duration = Duration::from_secs(10);
 /// is noticed within a second or two of its window closing rather than whenever the
 /// next client happens to connect.
 const LEASE_MAINTENANCE_TICK: Duration = Duration::from_secs(1);
+
+/// Bounded exponential backoff between consecutive failed daemon restart attempts.
+fn daemon_restart_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    Duration::from_secs(1u64 << shift)
+}
 
 /// Re-checks that the artifact a token was minted for is still usable.
 ///
@@ -4485,5 +4569,15 @@ mod launcher_lifeline_tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn daemon_restart_backoff_is_bounded_exponential() {
+        assert_eq!(daemon_restart_backoff(1), Duration::from_secs(1));
+        assert_eq!(daemon_restart_backoff(2), Duration::from_secs(2));
+        assert_eq!(daemon_restart_backoff(3), Duration::from_secs(4));
+        assert_eq!(daemon_restart_backoff(4), Duration::from_secs(8));
+        assert_eq!(daemon_restart_backoff(5), Duration::from_secs(16));
+        assert_eq!(daemon_restart_backoff(99), Duration::from_secs(16));
     }
 }

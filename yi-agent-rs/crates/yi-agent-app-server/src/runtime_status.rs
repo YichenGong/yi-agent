@@ -486,6 +486,9 @@ fn message_for(
         Compatibility::Unknown if !lifecycle_managed => {
             Some("the running runtime could not be identified".to_string())
         }
+        Compatibility::Unknown if identity.daemon_build_id.is_none() => {
+            Some("the background daemon is not running; recovering or restart required".to_string())
+        }
         Compatibility::Unknown => {
             Some("the running runtime's build could not be verified".to_string())
         }
@@ -883,5 +886,33 @@ mod tests {
         assert!(json.get("lifecycleManaged").is_some(), "{json}");
         let back: RuntimeStatusView = serde_json::from_value(json).unwrap();
         assert_eq!(back, view);
+    }
+
+    /// A managed guardian whose daemon is absent must not tell the user that the
+    /// build "could not be verified": the build is known, the daemon is simply down.
+    #[test]
+    fn managed_guardian_without_daemon_reports_daemon_down_instead_of_unverified_build() {
+        let mut id = identity("b1", RuntimeMode::Managed);
+        id.daemon_instance_id = None;
+        id.daemon_build_id = None;
+        id.daemon_display_version = None;
+        id.business_protocol = None;
+
+        let status = view(
+            StatusSource {
+                scope_key: "/p/.ya/runtime".to_string(),
+                expected: Some(expected("b1")),
+                snapshot: Some(snapshot(id)),
+                unreachable: None,
+            },
+            false,
+        );
+
+        assert_eq!(status.compatibility, Compatibility::Unknown);
+        assert!(status.lifecycle_managed);
+        assert_eq!(
+            status.message.as_deref(),
+            Some("the background daemon is not running; recovering or restart required")
+        );
     }
 }

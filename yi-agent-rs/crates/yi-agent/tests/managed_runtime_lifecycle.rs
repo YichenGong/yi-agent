@@ -1050,6 +1050,70 @@ fn a_second_guardian_on_the_same_scope_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// If the managed daemon dies unexpectedly while a client holds a live business
+/// lease, the guardian must notice, reap the dead process group, and automatically
+/// respawn a replacement daemon with a fresh instance id instead of leaving the
+/// scope permanently stuck with `daemon_build_id: None`.
+#[test]
+fn a_guardian_restarts_its_daemon_after_unexpected_death() -> anyhow::Result<()> {
+    let mut harness = RuntimeHarness::start()?;
+    let _app = harness.client(ClientKind::App)?;
+
+    let initial_id = match ask(&harness.control_socket(), &ControlRequest::Identity) {
+        ControlResponse::Identity(identity) => identity,
+        other => panic!("expected initial identity, got {other:?}"),
+    };
+    let initial_instance = initial_id
+        .daemon_instance_id
+        .clone()
+        .expect("initial managed daemon must be running");
+    assert!(initial_id.daemon_build_id.is_some());
+
+    // Locate the managed daemon pid from the guardian's process journal and kill it
+    // abruptly (SIGKILL), simulating an OOM / fatal crash.
+    let journal_path = harness.runtime_dir.join("processes.json");
+    let journal_text = std::fs::read_to_string(&journal_path)?;
+    let journal: Vec<serde_json::Value> = serde_json::from_str(&journal_text)?;
+    let daemon_pid = journal
+        .iter()
+        .find_map(|record| {
+            let is_daemon = record.get("owner").and_then(|o| o.get("daemon")).is_some();
+            if is_daemon {
+                record.get("pid").and_then(|p| p.as_i64())
+            } else {
+                None
+            }
+        })
+        .expect("guardian journal must record the running daemon pid");
+
+    let rc = unsafe { libc::kill(daemon_pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(rc, 0, "failed to SIGKILL managed daemon pid {daemon_pid}");
+
+    // The guardian's maintenance loop ticks every second; wait for it to notice the
+    // dead daemon and bring up a new generation while keeping the client's lease.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let recovered = loop {
+        if let ControlResponse::Identity(identity) =
+            ask(&harness.control_socket(), &ControlRequest::Identity)
+            && identity.daemon_build_id.is_some()
+            && identity.daemon_instance_id.as_deref() != Some(initial_instance.as_str())
+        {
+            break identity;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "guardian did not automatically recover the managed daemon after SIGKILL"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(recovered.daemon_build_id, initial_id.daemon_build_id);
+    assert_ne!(
+        recovered.daemon_instance_id.as_deref(),
+        Some(initial_instance.as_str())
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The helper role, in this same binary.
 // ---------------------------------------------------------------------------

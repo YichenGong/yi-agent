@@ -42,11 +42,6 @@ fn runtime_dir_from(override_dir: Option<&std::ffi::OsStr>, project: &Path) -> P
         .unwrap_or_else(|| project.join(".yi-agent").join("runtime"))
 }
 
-/// Resolve the project's daemon socket path.
-fn socket_for(project: &Path) -> Result<PathBuf, yi_agent_store::ipc::IpcError> {
-    socket_path_for(&runtime_dir(project))
-}
-
 /// Make sure `project` has a live daemon: reuse the one already answering,
 /// otherwise spawn one detached and wait for it to come up.
 ///
@@ -144,9 +139,19 @@ pub fn wait_ready_until(project: &Path, limit: &yi_agent_lifecycle::deadline::De
 }
 
 fn wait_ready_for(project: &Path, limit: &yi_agent_lifecycle::deadline::Deadline) -> bool {
+    wait_ready_in_for(&runtime_dir(project), limit)
+}
+
+#[cfg(test)]
+fn wait_ready_in(runtime: &Path, timeout: Duration) -> bool {
+    let deadline = yi_agent_lifecycle::deadline::Deadline::after(timeout);
+    wait_ready_in_for(runtime, &deadline)
+}
+
+fn wait_ready_in_for(runtime: &Path, limit: &yi_agent_lifecycle::deadline::Deadline) -> bool {
     let deadline = Instant::now() + limit.remaining();
     loop {
-        if is_running(project) {
+        if is_running_in(runtime) {
             return true;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -162,7 +167,11 @@ fn wait_ready_for(project: &Path, limit: &yi_agent_lifecycle::deadline::Deadline
 /// "Answering" is the only honest signal available: the socket either accepts a
 /// `Status` request or it does not.
 pub fn is_running(project: &Path) -> bool {
-    let Ok(socket) = socket_for(project) else {
+    is_running_in(&runtime_dir(project))
+}
+
+fn is_running_in(runtime: &Path) -> bool {
+    let Ok(socket) = socket_path_for(runtime) else {
         // An unresolvable socket path means there is nothing to talk to.
         return false;
     };
@@ -174,18 +183,22 @@ pub fn is_running(project: &Path) -> bool {
 /// Idempotent: a project with no running daemon is already stopped. Errors only
 /// when a daemon keeps answering past [`STOP_TIMEOUT`].
 pub fn stop(project: &Path) -> Result<(), String> {
-    let socket = socket_for(project).map_err(|error| {
+    stop_in(&runtime_dir(project), project)
+}
+
+fn stop_in(runtime: &Path, project: &Path) -> Result<(), String> {
+    let socket = socket_path_for(runtime).map_err(|error| {
         format!(
             "cannot resolve the daemon socket for {}: {error}",
             project.display()
         )
     })?;
 
-    if is_running(project)
+    if is_running_in(runtime)
         && let Err(error) = send_request(&socket, IpcRequest::Stop)
     {
         // It died between the probe and the send: still a successful stop.
-        if !is_running(project) {
+        if !is_running_in(runtime) {
             return Ok(());
         }
         return Err(format!(
@@ -196,7 +209,7 @@ pub fn stop(project: &Path) -> Result<(), String> {
 
     let deadline = Instant::now() + STOP_TIMEOUT;
     loop {
-        if !is_running(project) {
+        if !is_running_in(runtime) {
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -222,10 +235,27 @@ mod tests {
     }
 
     #[test]
+    fn runtime_dir_from_uses_project_dir_when_override_is_absent_or_empty() {
+        let (_dir, project) = empty_project();
+        assert_eq!(
+            runtime_dir_from(None, &project),
+            project.join(".yi-agent").join("runtime")
+        );
+        assert_eq!(
+            runtime_dir_from(Some(std::ffi::OsStr::new("")), &project),
+            project.join(".yi-agent").join("runtime")
+        );
+    }
+
+    /// Regression test: running `cargo test -p yi-agent-supervisors` from a
+    /// subagent (which inherits `YI_AGENT_RUNTIME_DIR` pointing at the host
+    /// project's live daemon) must never target that host daemon via `stop()`.
+    #[test]
     fn a_project_with_no_daemon_is_not_running_and_never_becomes_ready() {
         let (_dir, project) = empty_project();
-        assert!(!is_running(&project));
-        assert!(!wait_ready(&project, Duration::from_millis(50)));
+        let runtime = runtime_dir_from(None, &project);
+        assert!(!is_running_in(&runtime));
+        assert!(!wait_ready_in(&runtime, Duration::from_millis(50)));
     }
 
     #[test]
@@ -233,7 +263,8 @@ mod tests {
         // `stop` is idempotent: it is called on removal paths that may already
         // have a quiet daemon, and must not turn that into a failure.
         let (_dir, project) = empty_project();
-        assert_eq!(stop(&project), Ok(()));
+        let runtime = runtime_dir_from(None, &project);
+        assert_eq!(stop_in(&runtime, &project), Ok(()));
     }
 
     #[test]
