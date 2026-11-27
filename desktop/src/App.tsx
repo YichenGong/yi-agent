@@ -1494,9 +1494,18 @@ export default function App() {
     }
   };
 
+  // 侧栏外部导航的一次性揭示请求（灵动岛 / 看板卡片 / 审批横幅 / fork）。
+  // 用显式 opt-in 而不是监听 `currentId`：重连重选、删除兜底同样会改它，
+  // 组件侧分不出来源，那些系统行为不该打散用户收拾好的折叠布局。
+  const [revealRequest, setRevealRequest] = useState<{
+    threadId: string;
+    nonce: number;
+  } | null>(null);
+  const revealNonce = useRef(0);
+
   const selectThread = async (
     id: string,
-    opts?: { forceResume?: boolean; recovery?: boolean },
+    opts?: { forceResume?: boolean; recovery?: boolean; reveal?: boolean },
   ) => {
     // 切会话 = 离开看板。看板是项目级视图、不持有任何会话状态，关掉它不丢数据；
     // 而"点了会话却停在看板上"会让用户以为点击没生效。
@@ -1526,6 +1535,11 @@ export default function App() {
     // 幂等收敛，掉一次只会让蓝点多留一会儿，不该阻塞切会话。
     markThreadRead(id);
     sess.setCurrentId(id);
+    // 只有调用点声明「这次是用户从侧栏外部导航过来」时才揭示：见函数上方注释。
+    if (opts?.reveal === true) {
+      revealNonce.current += 1;
+      setRevealRequest({ threadId: id, nonce: revealNonce.current });
+    }
     // 记到最后看的那条：下次冷启动据此复位（服务端列表仍是否存在的裁决者）。
     writeSelectedThread(localStorage, id);
     // 冷会话先拿缓存内容垫上（有则显示、无则空），随后 resume/readItems 覆盖。
@@ -2754,7 +2768,7 @@ export default function App() {
         // 预先写进**新会话**的草稿：输入框 value 直接读 view(id).draft，先写好
         // 才能在新会话首帧就显示。此刻 currentId 仍指向源会话，不能用 changeDraft。
         if (seed) store.setDraft(newId, seed);
-        await selectThread(newId);
+        await selectThread(newId, { reveal: true });
         break;
       }
       case "clear":
@@ -3409,7 +3423,7 @@ export default function App() {
       try {
         const { listen } = await import("@tauri-apps/api/event");
         const stop = await listen<string>("island://open-thread", (event) => {
-          void selectThreadRef.current(event.payload);
+          void selectThreadRef.current(event.payload, { reveal: true });
         });
         if (disposed) stop();
         else unlisten = stop;
@@ -3962,6 +3976,7 @@ export default function App() {
               groups={sess.groups}
               workspaces={sess.workspaces}
               currentId={sess.currentId}
+              revealRequest={revealRequest}
               pinned={sess.pinned}
               statuses={statuses}
               unread={unread}
@@ -4060,7 +4075,7 @@ export default function App() {
                   call={kanbanCall}
                   onOpenThread={(threadId) => {
                     setKanbanProject(null);
-                    void selectThread(threadId);
+                    void selectThread(threadId, { reveal: true });
                   }}
                 />
               </div>
@@ -4459,7 +4474,7 @@ export default function App() {
             )}
             <ApprovalBanner
               items={bannerItems}
-              onJump={(id) => void selectThread(id)}
+              onJump={(id) => void selectThread(id, { reveal: true })}
               onDismiss={() => {
                 for (const r of bannerItems)
                   dismissedApprovals.current.add(r.id);
