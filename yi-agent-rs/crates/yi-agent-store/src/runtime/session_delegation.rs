@@ -207,20 +207,12 @@ impl RuntimeCoordinator {
             return Ok(current.clone());
         }
 
-        // Everything below replaces a driver, so the old driver's executions must
-        // already be retired. This read is outside any lock that awaits: it is a
-        // local snapshot, re-checked by the transaction's own fence clauses.
-        let (unsettled, retired) = self.settle_replaced_driver(&root, &request)?;
-        if !unsettled.is_empty() {
-            return Err(RuntimeCoordinatorError::session_delegation(
-                SessionFailureCode::StopUnproven,
-                format!(
-                    "{} execution(s) of the previous driver are not proven stopped; a missing record is not a stop proof",
-                    unsettled.len()
-                ),
-            ));
-        }
-
+        // Everything below replaces a driver. That is a silent takeover: the old
+        // driver's unsettled executions are cleared inside
+        // `commit_session_binding`'s CAS transaction, below, so only the driver
+        // that actually wins the new epoch deletes them. The old driver's binding
+        // and turn capabilities stop working because the epochs moved, which is
+        // what keeps in-process exclusivity intact.
         let digest = request_digest(&request);
         let commit = SessionBindingCommit {
             root: request.root.clone(),
@@ -231,7 +223,6 @@ impl RuntimeCoordinator {
             generation: self.generation.clone(),
             resume_digest: request.replacement_resume_digest.clone(),
             consume_legacy_upgrade: matches!(request.identity, SessionIdentity::LegacyUpgrade(_)),
-            retired_executions: retired,
         };
         // The CAS lives in the transaction, so a race is decided there. Its refusal
         // is a *policy* answer for the caller -- "someone else committed first" --
@@ -655,94 +646,6 @@ impl RuntimeCoordinator {
             return Ok(false);
         }
         Ok(constant_time_eq(issued.capability.expose(), capability))
-    }
-
-    /// Verifies the stop proofs a prepare presents for the old driver's
-    /// executions, and reports the ones left unproven.
-    ///
-    /// A presented reference is an address, never a fact: every one is read back
-    /// from the durable evidence table and re-checked against the execution's own
-    /// fence. Otherwise a host could retire a live execution by naming a row that
-    /// was never written, or one that proves only the join.
-    fn settle_replaced_driver(
-        &self,
-        root: &TaskId,
-        request: &PrepareSession,
-    ) -> Result<
-        (
-            Vec<crate::repository::SessionHostExecution>,
-            Vec<crate::repository::RetiredHostExecution>,
-        ),
-        RuntimeCoordinatorError,
-    > {
-        let repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
-        let unsettled = repository
-            .unsettled_session_host_executions(root)
-            .map_err(lift_session_failure)?;
-        if unsettled.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let mut retired = Vec::new();
-        let mut missing = Vec::new();
-        for execution in &unsettled {
-            // Two places can hold this execution's proof, and both are legitimate:
-            //
-            // * the foreground evidence table, when the proof came from the
-            //   guardian's quiescence flow (the wire names it by `evidence_id`);
-            // * the execution row itself, when the host reported the stop on its own
-            //   control stream -- `record_host_execution_stop` writes it *there*, and
-            //   only there.
-            //
-            // Reading just the first table made every host-reported stop invisible,
-            // so a replaced driver was refused `StopUnproven` forever even though the
-            // daemon was holding the proof. Fall back to the row, and re-check every
-            // fence field below exactly as strictly: the row is data, not a permit.
-            let referenced = request
-                .stopped
-                .iter()
-                .find(|reference| reference.execution_id == execution.execution_id)
-                .map(|reference| repository.stop_evidence_by_id(root, &reference.evidence_id))
-                .transpose()?
-                .flatten();
-            let stored = match (referenced, execution.evidence_json.as_deref()) {
-                (Some(evidence), _) => Some(evidence),
-                (None, Some(json)) => Some(
-                    serde_json::from_str::<yi_agent_lifecycle::foreground::StopEvidence>(json)
-                        .map_err(|error| RuntimeCoordinatorError::SessionDelegation {
-                            code: SessionFailureCode::CorruptAttachment,
-                            reason: format!("a stored stop proof is unreadable: {error}"),
-                        })?,
-                ),
-                (None, None) => None,
-            };
-            let proof = stored;
-            let proven = proof.as_ref().is_some_and(|evidence| {
-                may_replace_driver(evidence.joined, evidence.tools_stopped)
-                    && evidence.execution.execution_id == execution.execution_id
-                    && evidence.execution.task_id == execution.root_task_id
-                    && evidence.fence.generation == execution.generation
-                    && evidence.fence.binding_epoch == execution.binding_epoch
-                    && evidence.fence.driver_epoch == execution.driver_epoch
-            });
-            match (proven, proof) {
-                (true, Some(evidence)) => retired.push(crate::repository::RetiredHostExecution {
-                    execution_id: execution.execution_id.clone(),
-                    evidence_json: serde_json::to_string(&evidence).map_err(|error| {
-                        RuntimeCoordinatorError::SessionDelegation {
-                            code: SessionFailureCode::CorruptAttachment,
-                            reason: format!("a stored stop proof is unreadable: {error}"),
-                        }
-                    })?,
-                    execution_set_version: execution.execution_set_version + 1,
-                }),
-                _ => missing.push(execution.clone()),
-            }
-        }
-        drop(repository);
-        Ok((missing, retired))
     }
 
     /// Turns on turn enforcement.

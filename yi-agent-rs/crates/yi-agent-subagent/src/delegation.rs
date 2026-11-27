@@ -96,35 +96,6 @@ impl DelegationFailure {
     }
 }
 
-/// Turns a client error into a failure a host can report, naming what this layer
-/// knows about a `StopUnproven` refusal.
-///
-/// The sentence is appended on the **code**, never on local state: `StopUnproven`
-/// is produced only when a *new* driver replaces an old one
-/// (`session_delegation.rs:212-219`), and such a driver's own `unrecorded_stop` is
-/// necessarily empty -- it holds neither the old binding nor the old row. A
-/// local-state check would therefore never fire on the one path that needs it.
-///
-/// Why the extra words are justified at all: the block cannot be cleared from
-/// here. Proving the old execution stopped requires a live binding for its fence,
-/// and `open_host_control` refuses anything else (`session_delegation.rs:485-525`),
-/// so a restarted process has no way to send that proof. Saying only
-/// `stop_unproven` invites the one remedy that cannot work -- restarting the app.
-fn failure_from_client(error: SessionClientError) -> DelegationFailure {
-    let failure = DelegationFailure::from_client(error);
-    let DelegationFailure::Refused(mut session) = failure else {
-        return failure;
-    };
-    if session.code != yi_agent_lifecycle::session_delegation::SessionFailureCode::StopUnproven {
-        return DelegationFailure::Refused(session);
-    }
-    session.reason = format!(
-        "{}；该会话有一个旧执行没有被证明停止，委派会被持续拒绝，重启应用也无法清除",
-        session.reason
-    );
-    DelegationFailure::Refused(session)
-}
-
 /// What a turn's delegation preparation produced.
 ///
 /// `Ready` carries the turn client the tool set must hold. The other two carry a
@@ -246,10 +217,11 @@ pub struct ThreadDelegation {
     unconfirmed_turn: Option<SessionTurn>,
     /// 本回合要退役、但没能报成功的执行。
     ///
-    /// 存在即意味着 daemon 那边这一行还是 unsettled：本进程一旦退出，下一任
-    /// driver 就会因为这一行被判 `StopUnproven`，而那时已经没有任何 host 能替
-    /// 它作证（`open_host_control` 要求 live binding）。所以必须在**本代之内**
-    /// 补报成功，补报点见 `confirm_previous_close`。
+    /// 存在即意味着 daemon 那边这一行还是 unsettled。它**不会**锁死会话：下一任
+    /// driver 接管时会在提交新 epoch 的同一事务里清掉这些行（见
+    /// `commit_session_binding`），所以补报是尽力而为，而不是自愈的唯一途径。
+    /// 仍要在**本代之内**补报，是因为干净收尾比留给接管者清理更准确——补报点见
+    /// `confirm_previous_close`。
     unrecorded_stop: Option<UnrecordedStop>,
     /// Set once a guardian refused this host. Kept so later turns do not keep
     /// asking, and so the refusal is reported instead of silently degrading.
@@ -412,14 +384,14 @@ impl ThreadDelegation {
                 self.root.forget_session_container();
                 if let Err(repair) = self.root.binding().repair() {
                     tracing::debug!(%repair, "could not repair the runtime for a session prepare");
-                    return PreparedTurn::NotReady(failure_from_client(error));
+                    return PreparedTurn::NotReady(DelegationFailure::from_client(error));
                 }
                 match self.establish(&identity, &secret, creation_digest.clone(), turn_id) {
                     Ok(ready) => ready,
-                    Err(error) => PreparedTurn::NotReady(failure_from_client(error)),
+                    Err(error) => PreparedTurn::NotReady(DelegationFailure::from_client(error)),
                 }
             }
-            Err(error) => PreparedTurn::NotReady(failure_from_client(error)),
+            Err(error) => PreparedTurn::NotReady(DelegationFailure::from_client(error)),
         }
     }
 
@@ -518,9 +490,11 @@ impl ThreadDelegation {
     /// caller's process manager) says every process group the turn left behind is
     /// gone. This module cannot see tool processes, so it must not guess them.
     ///
-    /// Passing a `false` is legitimate and useful: the daemon refuses the record,
-    /// the execution stays unsettled, and the next driver is told "unproven"
-    /// instead of being handed a session whose old turn may still be writing.
+    /// Passing a `false` is legitimate and useful: the daemon refuses the record
+    /// and the execution stays unsettled, which keeps the row honest about what was
+    /// observed. It is not a lockout -- a later driver takes over silently and
+    /// clears the unsettled rows -- so a refusal here costs accuracy, not the
+    /// conversation.
     pub fn record_stopped(
         &mut self,
         execution: &ExecutionIdentity,

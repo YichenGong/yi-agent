@@ -723,13 +723,15 @@ async fn session_delegation_lifecycle_managed_denial_never_falls_back_to_embedde
     );
 }
 
-/// An unsettled execution of the previous driver blocks a replacement.
+/// An unsettled execution of the previous driver no longer blocks a replacement.
 ///
-/// The blocking is the feature: without it a new host could take over while the
-/// old one's tools may still be writing, which is exactly what "no stop proof"
-/// must never permit.
+/// A missing stop proof is not evidence of a live process: after a crash or a
+/// daemon restart no host could ever supply one, so refusing the replacement
+/// turned every non-graceful exit into a permanent outage. The takeover is now
+/// silent and clears the leftover rows; in-process exclusivity still comes from
+/// the epoch bump, which invalidates the replaced driver's binding.
 #[tokio::test]
-async fn session_delegation_lifecycle_replacement_requires_a_stop_proof() {
+async fn session_delegation_lifecycle_replacement_silently_takes_over() {
     use yi_agent_lifecycle::foreground::SecretCapability;
     use yi_agent_lifecycle::session_delegation::{
         PrepareSession, SessionFailureCode, SessionIdentity, SessionRef, session_resume_digest,
@@ -792,14 +794,25 @@ async fn session_delegation_lifecycle_replacement_requires_a_stop_proof() {
     coordinator
         .record_host_execution(
             yi_agent_store::runtime::session_delegation::RegisterExecution {
-                root_task_id: attached.root_task_id,
+                root_task_id: attached.root_task_id.clone(),
                 fence: upgraded.fence.clone(),
                 turn_id: "turn-1".to_string(),
             },
         )
         .expect("an execution is registered before it starts");
 
-    let blocked = coordinator
+    let unsettled_before = coordinator
+        .repository_for_test()
+        .expect("the test may read the repository")
+        .unsettled_session_host_executions(&attached.root_task_id)
+        .unwrap()
+        .len();
+    assert_eq!(
+        unsettled_before, 1,
+        "the vanished host left exactly one unsettled execution behind"
+    );
+
+    let replacement = coordinator
         .prepare_session(PrepareSession {
             root: root.clone(),
             operation_id: "op-2".into(),
@@ -810,17 +823,38 @@ async fn session_delegation_lifecycle_replacement_requires_a_stop_proof() {
             replacement_resume_digest: None,
             stopped: Vec::new(),
         })
+        .expect("a new driver takes over silently even without a stop proof");
+    assert!(
+        replacement.fence.binding_epoch > upgraded.fence.binding_epoch,
+        "the takeover must take a new binding epoch"
+    );
+    assert!(
+        coordinator
+            .repository_for_test()
+            .expect("the test may read the repository")
+            .unsettled_session_host_executions(&attached.root_task_id)
+            .unwrap()
+            .is_empty(),
+        "the takeover must clear the replaced driver's unsettled rows"
+    );
+
+    // The replaced driver's binding is authority the coordinator no longer honours.
+    let stale = coordinator
+        .begin_session_turn(&upgraded, "turn-old")
         .unwrap_err();
     assert!(
         matches!(
-            blocked,
+            stale,
             yi_agent_store::runtime::RuntimeCoordinatorError::SessionDelegation {
-                code: SessionFailureCode::StopUnproven,
+                code: SessionFailureCode::StaleBinding,
                 ..
             }
         ),
-        "{blocked}"
+        "the replaced driver must not open a turn: {stale}"
     );
+    coordinator
+        .begin_session_turn(&replacement, "turn-new")
+        .expect("the new driver is immediately usable");
 }
 
 /// A stop proof the host reported on its own control stream must be readable by
@@ -900,6 +934,16 @@ async fn session_delegation_lifecycle_host_reported_stop_unblocks_the_next_drive
         )
         .expect("the host's own proof is recorded");
 
+    assert!(
+        coordinator
+            .repository_for_test()
+            .expect("coordinator repository")
+            .unsettled_session_host_executions(&attached.root_task_id)
+            .unwrap()
+            .is_empty(),
+        "recording a valid host stop proof must settle the execution row before takeover"
+    );
+
     coordinator
         .prepare_session(PrepareSession {
             root,
@@ -921,10 +965,11 @@ async fn session_delegation_lifecycle_host_reported_stop_unblocks_the_next_drive
 
 /// A host that could not join its run must not be able to call that a stop.
 ///
-/// The app-server now reports `joined: false` when `stop_and_join` errored or when
-/// no tracked run existed. That report has to be refused by the daemon: turning it
-/// into a settled row would let a process that may still be writing be treated as
-/// gone, and the next driver would take over underneath it.
+/// The app-server reports `joined: false` when `stop_and_join` errored or when no
+/// tracked run existed. That *report* stays refused: recording it as evidence would
+/// claim a proof the host does not have. What changed is the consequence -- an
+/// unjoined report no longer locks the session out, because the next driver takes
+/// over silently and clears the leftover rows.
 #[tokio::test]
 async fn session_delegation_lifecycle_an_unjoined_stop_is_not_a_stop_proof() {
     use yi_agent_lifecycle::foreground::{
@@ -1004,8 +1049,20 @@ async fn session_delegation_lifecycle_an_unjoined_stop_is_not_a_stop_proof() {
         "an unjoined execution must not be retired: {refused}"
     );
 
-    // And the session is not silently left open: the next driver is refused too.
-    let blocked = coordinator
+    // The refused report left the execution unsettled -- which is exactly the
+    // state a crashed daemon leaves. It must not block the next driver.
+    assert_eq!(
+        coordinator
+            .repository_for_test()
+            .expect("the test may read the repository")
+            .unsettled_session_host_executions(&attached.root_task_id)
+            .unwrap()
+            .len(),
+        1,
+        "a refused stop report leaves the row unsettled"
+    );
+
+    let replacement = coordinator
         .prepare_session(PrepareSession {
             root,
             operation_id: "op-second".into(),
@@ -1016,17 +1073,23 @@ async fn session_delegation_lifecycle_an_unjoined_stop_is_not_a_stop_proof() {
             replacement_resume_digest: None,
             stopped: Vec::new(),
         })
-        .unwrap_err();
+        .expect("the next driver takes over silently instead of being blocked");
     assert!(
-        matches!(
-            blocked,
-            yi_agent_store::runtime::RuntimeCoordinatorError::SessionDelegation {
-                code: SessionFailureCode::StopUnproven,
-                ..
-            }
-        ),
-        "an unproven execution must keep blocking the next driver: {blocked}"
+        replacement.fence.binding_epoch > binding.fence.binding_epoch,
+        "the takeover must take a new binding epoch"
     );
+    assert!(
+        coordinator
+            .repository_for_test()
+            .expect("the test may read the repository")
+            .unsettled_session_host_executions(&attached.root_task_id)
+            .unwrap()
+            .is_empty(),
+        "the takeover must clear the unsettled row"
+    );
+    coordinator
+        .begin_session_turn(&replacement, "turn-2")
+        .expect("the new driver is immediately usable");
 }
 
 /// A lease opens a connection; it does not authorize a root.

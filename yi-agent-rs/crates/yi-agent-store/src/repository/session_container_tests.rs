@@ -200,7 +200,6 @@ fn session_delegation_lifecycle_binding_cas_and_rollback() {
         generation: "gen-1".into(),
         resume_digest: Some("resume-1".into()),
         consume_legacy_upgrade: false,
-        retired_executions: Vec::new(),
     };
     let first = repository.commit_session_binding(&commit).unwrap();
     assert_eq!(first.binding_epoch, 1);
@@ -245,6 +244,168 @@ fn session_delegation_lifecycle_binding_cas_and_rollback() {
     repository.close_session_container(&root).unwrap();
     repository.close_session_container(&root).unwrap();
     assert!(repository.session_container(&root).unwrap().unwrap().closed);
+}
+
+/// Registers one unsettled execution row for `root`, as a driver that died.
+fn register_unsettled_execution(
+    repository: &mut RuntimeRepository,
+    root: &TaskId,
+    execution_id: &str,
+    phase: &str,
+) {
+    repository
+        .register_session_host_execution(&SessionHostExecution {
+            execution_id: execution_id.to_string(),
+            root_task_id: root.to_string(),
+            generation: "gen-1".into(),
+            binding_epoch: 1,
+            driver_epoch: 1,
+            turn_id: "turn-1".into(),
+            identity_json: "{}".into(),
+            phase: phase.into(),
+            evidence_json: None,
+            execution_set_version: 0,
+        })
+        .unwrap();
+}
+
+fn unsettled_count(repository: &RuntimeRepository, root: &TaskId) -> i64 {
+    repository
+        .execute_test_scalar(
+            "SELECT COUNT(*) FROM session_host_executions
+             WHERE root_task_id = ?1 AND phase IN ('starting','running','unknown')",
+            &root.to_string(),
+        )
+        .unwrap()
+}
+
+/// A commit that takes the next epoch is a takeover: the driver it replaced may
+/// have left `starting`/`running`/`unknown` rows behind, and they are cleared.
+///
+/// The rows are deleted rather than faked into `stopped`: a missing proof is not
+/// evidence of a live process, and keeping them would refuse every later driver
+/// forever. `stopped` rows are history and stay.
+#[test]
+fn session_delegation_lifecycle_commit_clears_unsettled_rows_on_takeover() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut repository = RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+    let (session, root, _) = seed_legacy_v18(&mut repository, "thread:takeover");
+    let root_ref = SessionRef {
+        session_id: session.to_string(),
+        root_id: root.to_string(),
+    };
+    let commit = SessionBindingCommit {
+        root: root_ref,
+        expected_binding_epoch: 0,
+        operation_id: "op-first".into(),
+        request_digest: "digest-first".into(),
+        owner_run_id: "host-run-1".into(),
+        generation: "gen-1".into(),
+        resume_digest: None,
+        consume_legacy_upgrade: false,
+    };
+    repository.commit_session_binding(&commit).unwrap();
+
+    register_unsettled_execution(&mut repository, &root, "exec-starting", "starting");
+    register_unsettled_execution(&mut repository, &root, "exec-running", "running");
+    register_unsettled_execution(&mut repository, &root, "exec-unknown", "unknown");
+    // A settled row is durable history, not an unsettled leftover.
+    repository
+        .connection
+        .execute(
+            "INSERT INTO session_host_executions
+                (execution_id, root_task_id, generation, binding_epoch, driver_epoch,
+                 turn_id, identity_json, phase, evidence_json, execution_set_version)
+             VALUES ('exec-stopped', ?1, 'gen-1', 1, 1, 'turn-1', '{}', 'stopped', '{}', 1)",
+            params![root.to_string()],
+        )
+        .unwrap();
+    assert_eq!(unsettled_count(&repository, &root), 3);
+
+    let takeover = SessionBindingCommit {
+        expected_binding_epoch: 1,
+        operation_id: "op-second".into(),
+        request_digest: "digest-second".into(),
+        owner_run_id: "host-run-2".into(),
+        ..commit
+    };
+    let record = repository
+        .commit_session_binding(&takeover)
+        .expect("a takeover must commit without a stop proof");
+    assert_eq!(record.binding_epoch, 2);
+    assert_eq!(record.driver_epoch, 2);
+    assert_eq!(record.owner_run_id.as_deref(), Some("host-run-2"));
+    assert_eq!(
+        unsettled_count(&repository, &root),
+        0,
+        "the takeover must clear the previous driver's unsettled rows"
+    );
+    assert_eq!(
+        repository
+            .execute_test_scalar(
+                "SELECT COUNT(*) FROM session_host_executions
+                 WHERE root_task_id = ?1 AND execution_id = 'exec-stopped'",
+                &root.to_string(),
+            )
+            .unwrap(),
+        1,
+        "a settled row is history and must survive the takeover"
+    );
+}
+
+/// A commit that loses the CAS must not delete anything.
+///
+/// The delete sits inside the same transaction, after the epoch check, exactly so
+/// a losing `prepare` cannot clear the rows of the driver that is still live.
+#[test]
+fn session_delegation_lifecycle_lost_cas_keeps_unsettled_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut repository = RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+    let (session, root, _) = seed_legacy_v18(&mut repository, "thread:lost-cas");
+    let root_ref = SessionRef {
+        session_id: session.to_string(),
+        root_id: root.to_string(),
+    };
+    let commit = SessionBindingCommit {
+        root: root_ref,
+        expected_binding_epoch: 0,
+        operation_id: "op-first".into(),
+        request_digest: "digest-first".into(),
+        owner_run_id: "host-run-1".into(),
+        generation: "gen-1".into(),
+        resume_digest: None,
+        consume_legacy_upgrade: false,
+    };
+    repository.commit_session_binding(&commit).unwrap();
+    register_unsettled_execution(&mut repository, &root, "exec-live", "running");
+    assert_eq!(unsettled_count(&repository, &root), 1);
+
+    // Still decided against epoch 0: this caller lost the CAS.
+    let loser = SessionBindingCommit {
+        operation_id: "op-loser".into(),
+        request_digest: "digest-loser".into(),
+        owner_run_id: "host-run-2".into(),
+        ..commit
+    };
+    match repository.commit_session_binding(&loser) {
+        Err(RepositoryError::SessionDelegation(failure)) => {
+            assert_eq!(failure.code, SessionFailureCode::StaleBinding)
+        }
+        other => panic!("expected StaleBinding, got {other:?}"),
+    }
+    assert_eq!(
+        unsettled_count(&repository, &root),
+        1,
+        "a refused CAS must leave the live driver's executions alone"
+    );
+    assert_eq!(
+        repository
+            .session_container(&root)
+            .unwrap()
+            .unwrap()
+            .binding_epoch,
+        1
+    );
 }
 
 /// Rebuilds the v18 shape so `open()` really runs the v19 migration.
