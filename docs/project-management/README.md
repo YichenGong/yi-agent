@@ -10,7 +10,7 @@
 | 模块 | 完成 / 总计 | 详情 |
 |---|---|---|
 | yi-agent-core | 32 / 34 | [详情](./yi-agent-core.md) · [流内重试 spec](../superpowers/specs/2026-11-19-provider-response-retry-design.md) · [plan](../superpowers/plans/2026-11-19-provider-response-retry-impl.md) |
-| yi-agent-llm | 17 / 20 | [详情](./yi-agent-llm.md) · [流内重试 spec](../superpowers/specs/2026-11-19-provider-response-retry-design.md) · [plan](../superpowers/plans/2026-11-19-provider-response-retry-impl.md) |
+| yi-agent-llm | 18 / 21 | [详情](./yi-agent-llm.md) · [流内重试 spec](../superpowers/specs/2026-11-19-provider-response-retry-design.md) · [plan](../superpowers/plans/2026-11-19-provider-response-retry-impl.md) |
 | yi-agent-tools | 29 / 29 | [详情](./yi-agent-tools.md) |
 | yi-agent-skills | 10 / 10 | [详情](./yi-agent-skills.md) |
 | yi-agent-tui | 51 / 54 | [详情](./yi-agent-tui.md) · [旁问修复 spec](../superpowers/specs/2026-11-05-side-conversation-repair-design.md) |
