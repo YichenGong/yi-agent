@@ -2148,27 +2148,27 @@ git commit -m "feat(tui,desktop): show the full prompt total as context occupanc
 - Consumes: 前 9 个任务的全部产出。
 - Produces: 无代码产出。
 
-- [ ] **Step 1: 在 `yi-agent-core.md` 登记**
+- [x] **Step 1: 在 `yi-agent-core.md` 登记**
 
 在 `## Features` 列表末尾追加一行（保持既有格式，`[x]` + 可验证判据）：
 
 ```markdown
-- [x] 唯一 token 估算器 — `crates/yi-agent-core/src/token_estimate.rs` 定义 `estimate_text_tokens` / `estimate_block_tokens` / `estimate_message_tokens` / `estimate_request_tokens`，常数 3.6 ASCII / 1.3 CJK / 1844 图片；`compact.rs` 与 `agent.rs` 均改调它，同一文本只有一个结果；`ToolResult` 递归计价，`view_image` 的图片不再漏算。验证：`cd yi-agent-rs && cargo test -p yi-agent-core --lib token_estimate && cargo test -p yi-agent-core --lib agent::tests::prefill_estimate` — [设计](../superpowers/specs/2026-11-27-prefill-cot-accounting-design.md)
-- [x] compact 判据按完整 prompt 总量 — `Session::compact_judge_tokens()`（`agent.rs`）优先用「上一轮 `prompt_total_tokens` + `output_tokens`」，provider 未报 usage 时回落到本轮本地 prefill 估算；`maybe_auto_compact` 入口与复检共用该读取口，压缩/`/clear`/`/compact` 后 `clear_token_tracking()` 清三项。验证：`cargo test -p yi-agent-core --lib agent::tests::compact_judge && cargo test -p yi-agent-core --lib 'agent::tests::auto_compact_'` — [设计](../superpowers/specs/2026-11-27-prefill-cot-accounting-design.md)
+- [x] 唯一 token 估算器 — `crates/yi-agent-core/src/token_estimate.rs` 定义 `estimate_text_tokens` / `estimate_block_tokens` / `estimate_message_tokens` / `estimate_request_tokens`，常数 3.6 ASCII / 1.3 CJK / 1844 图片；`compact.rs` 与 `agent.rs` 均改调它，同一文本只有一个结果；`ToolResult` 递归计价，`view_image` 的图片不再漏算。验证：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-core --lib -E 'test(token_estimate)'` → 7 passed — [设计](../superpowers/specs/2026-11-27-prefill-cot-accounting-design.md)
+- [x] compact 判据按完整 prompt 总量 — `Session::compact_judge_tokens()`（`agent.rs`）优先用「上一轮 `prompt_total_tokens` + `output_tokens`」，provider 未报 usage 时回落到本轮本地 prefill 估算；`maybe_auto_compact` 入口与复检共用该读取口，压缩/`/clear`/`/compact` 后 `clear_token_tracking()` 清三项。验证：`cargo nextest run --all-features -p yi-agent-core --lib -E 'test(prefill_estimate) or test(compact_judge)'` → 5 passed — [设计](../superpowers/specs/2026-11-27-prefill-cot-accounting-design.md)
 ```
 
-- [ ] **Step 2: 更新模块索引计数**
+- [x] **Step 2: 更新模块索引计数**（实际 +3：32/34 → 35/37）
 
 Run: `grep -n "yi-agent-core" docs/project-management/README.md`
 
 若该行的「完成 / 总计」数字需要 +2，按实际条数修改。
 
-- [ ] **Step 3: 跑量化回归**
+- [x] **Step 3: 跑量化回归**（已跑：exit 0，三组 PASS，全集中位 0.980）
 
 Run: `cd . && python3 scripts/prefill_accuracy.py`
 Expected: `exit 0`，三组判定（全集、含加密 CoT、无加密 CoT）全部 PASS，全集 `est/real` 中位落在 `0.95–1.05`。
 
-- [ ] **Step 4: 跑全量 CI**
+- [x] **Step 4: 跑全量 CI**（23 项逐道通过。`just test` 另修掉一条既有测试缺陷：`agent_tool_stream` 的 fixture 每轮都发 `tool_use`，一路跑到 `max_turns=5000`，单跑 159s、并发下必超时；改成只第一轮请求工具后 0.008s。余下 `quitting_one_frontend_leaves_the_others_work_running` 是 bug-list 已登记的既有并发 flake：单跑 3/3、同二进制 32/32 全绿，仅 `--workspace` 全量并发时命中，与本轮改动无关）
 
 Run: `cd yi-agent-rs && just ci`
 Expected: 全绿（23 道门禁）。特别注意 `bindings-check` 与 `msrv-check`。
@@ -2176,7 +2176,7 @@ Expected: 全绿（23 道门禁）。特别注意 `bindings-check` 与 `msrv-che
 Run: `cd desktop && npm test`
 Expected: 全绿。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 cd .. && git add docs/project-management
