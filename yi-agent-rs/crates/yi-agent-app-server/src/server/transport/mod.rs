@@ -410,6 +410,7 @@ where
     // 进程级探测去重表：整个主循环共用一份，`model/probe` 与 `model/upsert`
     // 的后台探测都从这里 `try_begin`。只活在内存里，重启即清空。
     let probes = crate::model_rpc::ProbeRegistry::default();
+    let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
     // driver task 会 clone 该 sender 上报 turn 完成事件;主循环持有它,
     // 保证 `turn_rx` 不会提前关闭。
     let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
@@ -894,6 +895,7 @@ where
                             settings_path: &settings_path,
                             live_settings: live_settings.as_ref(),
                             probes: &probes,
+                            kanban_wakes: &kanban_wakes,
                             onboarding_preferences_path: &onboarding_preferences_path,
                             watchman_home: &watchman_home,
                             resident_dir: &resident_dir,

@@ -104,21 +104,33 @@ pub(crate) async fn handle(
             };
             match install_project(Path::new(project), &bin) {
                 Ok(()) => {
+                    // 重新装配看板后清除旧的唤醒冷却，避免用户刚修好还要等退避窗口。
+                    state.kanban_wakes.reset(Path::new(project));
                     // 装配成功后再拉 daemon：只有清单真的落地了，才值得为它起进程。
-                    // 放 `spawn_blocking`：`ensure_running` 会同步等到 daemon 就绪，
-                    // 直接在 async 臂里调用会卡住整个 RPC 循环。
-                    let project_owned = project.to_string();
+                    // 放 `spawn_blocking`：同步等待 daemon 就绪，不能阻塞主 RPC 循环。
+                    let project_owned = PathBuf::from(project);
+                    let bringup = std::sync::Arc::clone(state.bringup);
+                    let wakes = state.kanban_wakes.clone();
                     tokio::task::spawn_blocking(move || {
-                        match wake_project_daemon(Path::new(&project_owned)) {
+                        let budget = wake_budget_for(&bringup);
+                        match wake_project_daemon_with_policy(&bringup, &project_owned, budget) {
                             Ok(started) => {
-                                tracing::info!(project = %project_owned, started, "kanban daemon woken")
+                                wakes.finish_ok(&project_owned);
+                                tracing::info!(
+                                    project = %project_owned.display(),
+                                    started,
+                                    "kanban daemon woken"
+                                );
                             }
-                            Err(error) => tracing::warn!(
-                                project = %project_owned,
-                                %error,
-                                "kanban manifest written but the project daemon did not start; \
-                                 the board will come up the next time this project is opened"
-                            ),
+                            Err(error) => {
+                                wakes.finish_err(&project_owned, error.clone());
+                                tracing::warn!(
+                                    project = %project_owned.display(),
+                                    %error,
+                                    "kanban manifest written but the project daemon did not start; \
+                                     the board will come up the next time this project is opened"
+                                );
+                            }
                         }
                     });
                     write_response(
@@ -236,11 +248,110 @@ pub(crate) async fn handle(
         // （桌面 sidecar 跑在用户主目录），按它找永远找不到清单。
         "kanban/board" => {
             let project = requested_project(state, &req.params);
-            let payload = crate::kanban_rpc::board_payload_for(
-                state.theme_handle.workdir(),
-                project.as_deref(),
-                BOARD_TIMEOUT,
-            );
+            let retry = req
+                .params
+                .get("retry")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let switch_on = kanban_switch_on();
+            let workdir = state.theme_handle.workdir().to_path_buf();
+            let project_for_probe = project.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::kanban_rpc::board_outcome_for(
+                    &workdir,
+                    project_for_probe.as_deref(),
+                    switch_on,
+                    BOARD_TIMEOUT,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| crate::kanban_rpc::BoardOutcome::Unavailable {
+                reason: crate::kanban_rpc::UnavailableReason::Error,
+                detail: format!("kanban board probe task failed: {error}"),
+            });
+
+            let payload = match outcome {
+                crate::kanban_rpc::BoardOutcome::Ok(board) => {
+                    if let Some(proj) = project.as_deref() {
+                        state.kanban_wakes.reset(proj);
+                    }
+                    serde_json::json!({ "state": "ok", "board": board })
+                }
+                crate::kanban_rpc::BoardOutcome::Unavailable { reason, detail } => {
+                    if let Some(proj) = project.as_deref()
+                        && should_auto_wake(
+                            state.is_remote,
+                            state.client_scope,
+                            state
+                                .workspaces
+                                .list()
+                                .iter()
+                                .any(|known| Path::new(known) == proj),
+                            proj.is_dir(),
+                            crate::kanban_install::is_added(proj),
+                            switch_on,
+                            reason,
+                        )
+                    {
+                        match state.kanban_wakes.try_claim(proj, retry) {
+                            crate::kanban_wake::ClaimOutcome::Claimed => {
+                                let project_owned = proj.to_path_buf();
+                                let bringup = std::sync::Arc::clone(state.bringup);
+                                let wakes = state.kanban_wakes.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let budget = wake_budget_for(&bringup);
+                                    match wake_project_daemon_with_policy(
+                                        &bringup,
+                                        &project_owned,
+                                        budget,
+                                    ) {
+                                        Ok(started) => {
+                                            wakes.finish_ok(&project_owned);
+                                            tracing::info!(
+                                                project = %project_owned.display(),
+                                                started,
+                                                "kanban daemon auto-woken on board read"
+                                            );
+                                        }
+                                        Err(error) => {
+                                            wakes.finish_err(&project_owned, error.clone());
+                                            tracing::warn!(
+                                                project = %project_owned.display(),
+                                                %error,
+                                                "kanban daemon auto-wake failed"
+                                            );
+                                        }
+                                    }
+                                });
+                                crate::kanban_rpc::unavailable_payload(
+                                    crate::kanban_rpc::UnavailableReason::Starting,
+                                    detail,
+                                )
+                            }
+                            crate::kanban_wake::ClaimOutcome::AlreadyInFlight => {
+                                crate::kanban_rpc::unavailable_payload(
+                                    crate::kanban_rpc::UnavailableReason::Starting,
+                                    detail,
+                                )
+                            }
+                            crate::kanban_wake::ClaimOutcome::CoolingDown { last_error } => {
+                                let combined = match last_error {
+                                    Some(err) if !err.is_empty() => {
+                                        format!("{detail} (last wake failed: {err})")
+                                    }
+                                    _ => detail,
+                                };
+                                crate::kanban_rpc::unavailable_payload(
+                                    crate::kanban_rpc::UnavailableReason::NotRunning,
+                                    combined,
+                                )
+                            }
+                        }
+                    } else {
+                        crate::kanban_rpc::unavailable_payload(reason, detail)
+                    }
+                }
+            };
             write_response(state.hub, state.client, ok_response(id, payload)).await?;
         }
         _ => return Ok(Flow::Unknown),
@@ -267,25 +378,94 @@ pub(crate) fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), S
     crate::kanban_install::mark_added(project, kanban_switch_on())
 }
 
-/// 为该项目的 daemon 申请一次启动，让它去读刚写好的清单并拉起看板进程。
-///
-/// # 为什么添加后必须做这一步
-///
-/// 看板进程由**该项目的 daemon** 里的监督线程按 `<项目>/.yi-agent/supervisors/`
-/// 拉起。没有 daemon 就没有人读清单：`kanban/board` 会一直回 `unavailable`，
-/// 用户看到的是「添加了却没反应」。而 daemon 只在三种时机启动：常驻登记表驱动的
-/// 值守循环、guardian 授租、或该项目第一次被打开会话。一个刚添加看板、又还没开
-/// 过会话的项目三种都占不上，所以要在这里显式拉一次。
-///
-/// `ensure_running` 是**幂等**的：daemon 已在跑就立刻返回，不会起第二个（守护
-/// 逻辑另有 instance lock）。失败只记日志、不让 `kanban/add` 失败——清单与记录
-/// 已经落盘，用户下次在该项目里开会话时仍会正常拉起，这个失败只是让「立刻可用」
-/// 退化成「下次可用」。
-pub(crate) fn wake_project_daemon(project: &Path) -> Result<bool, String> {
-    wake_project_daemon_within(project, DAEMON_WAKE_BUDGET)
+/// 受管模式拉起 guardian + managed daemon 的等待预算。
+const MANAGED_START_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 按当前 bring-up 策略选择拉起预算。
+fn wake_budget_for(bringup: &yi_agent_subagent::binding::BringUpChoice) -> std::time::Duration {
+    match bringup.policy {
+        yi_agent_subagent::attach::BringUpPolicy::Embedded => DAEMON_WAKE_BUDGET,
+        yi_agent_subagent::attach::BringUpPolicy::Managed => MANAGED_START_BUDGET,
+    }
 }
 
-/// [`wake_project_daemon`] 的预算可注入版本。
+/// 策略感知的项目 daemon 拉起入口：同时服务 `kanban/add` 与 `kanban/board` 按需自愈。
+///
+/// - `Embedded`：沿用 `yi_agent_supervisors::daemon::ensure_running_until`。
+/// - `Managed`：严禁静默降级为 embedded；必须具备 `instance_home` 与 `expected`，
+///   经 `ensure_managed`（`BringUpIntent::Business`）拉起受管 guardian + daemon。
+pub(crate) fn wake_project_daemon_with_policy(
+    bringup: &yi_agent_subagent::binding::BringUpChoice,
+    project: &Path,
+    budget: std::time::Duration,
+) -> Result<bool, String> {
+    use yi_agent_lifecycle::deadline::Deadline;
+    use yi_agent_subagent::attach::BringUpPolicy;
+    use yi_agent_supervisors::lifecycle::bringup::{
+        BringUpIntent, BringUpResult, ensure_managed, scope_for_existing,
+    };
+
+    match bringup.policy {
+        BringUpPolicy::Embedded => wake_project_daemon_within(project, budget),
+        BringUpPolicy::Managed => {
+            let instance_home = bringup.instance_home.as_deref().ok_or_else(|| {
+                "managed bring-up requires instance_home; refusing to fall back to embedded"
+                    .to_string()
+            })?;
+            let expected = bringup.expected.as_ref().ok_or_else(|| {
+                "managed bring-up requires expected artifact identity; refusing to fall back to embedded"
+                    .to_string()
+            })?;
+            let runtime_dir = project.join(".yi-agent").join("runtime");
+            std::fs::create_dir_all(&runtime_dir).map_err(|error| {
+                format!(
+                    "cannot create project runtime dir {}: {error}",
+                    runtime_dir.display()
+                )
+            })?;
+            let scope = scope_for_existing(&runtime_dir, project, instance_home)
+                .map_err(|error| format!("cannot resolve managed runtime scope: {error}"))?;
+            match ensure_managed(
+                &scope,
+                expected,
+                BringUpIntent::Business,
+                Deadline::after(budget),
+            ) {
+                Ok(BringUpResult::Connected { .. }) => Ok(true),
+                Ok(BringUpResult::VersionChoiceRequired { identity }) => Err(format!(
+                    "managed runtime version mismatch (running daemon build {})",
+                    identity.daemon_build_id.as_deref().unwrap_or("unknown")
+                )),
+                Ok(BringUpResult::ManualActionRequired { reason }) => {
+                    Err(format!("managed runtime requires manual action: {reason}"))
+                }
+                Err(error) => Err(format!("managed bring-up failed: {error}")),
+            }
+        }
+    }
+}
+
+/// `kanban/board` 按需自愈的 5 项门禁纯函数，便于单测逐条钉死。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_auto_wake(
+    is_remote: bool,
+    client_scope: crate::protocol::Scope,
+    workspace_known: bool,
+    project_exists: bool,
+    kanban_added: bool,
+    switch_on: bool,
+    reason: crate::kanban_rpc::UnavailableReason,
+) -> bool {
+    !is_remote
+        && client_scope >= crate::protocol::Scope::Control
+        && workspace_known
+        && project_exists
+        && kanban_added
+        && switch_on
+        && reason == crate::kanban_rpc::UnavailableReason::NotRunning
+}
+
+/// [`wake_project_daemon_within`]：内嵌模式的预算可注入版本。
 ///
 /// 测试用它传一个**已过期**的预算：`ensure_running` 会在 spawn 之前就返回
 /// （「预算已花完」），因此测试不会真的起一个孤儿进程。
@@ -788,5 +968,138 @@ mod tests {
         uninstall_project(dir.path(), None).unwrap();
 
         assert!(!crate::kanban_install::is_added(dir.path()));
+    }
+
+    /// 受管模式缺失 `instance_home` 或 `expected` 时必须明确报错，严禁静默降级为 embedded。
+    #[test]
+    fn managed_wake_refuses_when_prerequisites_missing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing_home = yi_agent_subagent::binding::BringUpChoice {
+            policy: yi_agent_subagent::attach::BringUpPolicy::Managed,
+            expected: None,
+            instance_home: None,
+        };
+        let err = wake_project_daemon_with_policy(
+            &missing_home,
+            dir.path(),
+            std::time::Duration::from_millis(50),
+        )
+        .expect_err("managed policy without instance_home must error");
+        assert!(err.contains("instance_home"), "err: {err}");
+
+        let missing_expected = yi_agent_subagent::binding::BringUpChoice {
+            policy: yi_agent_subagent::attach::BringUpPolicy::Managed,
+            expected: None,
+            instance_home: Some(dir.path().to_path_buf()),
+        };
+        let err = wake_project_daemon_with_policy(
+            &missing_expected,
+            dir.path(),
+            std::time::Duration::from_millis(50),
+        )
+        .expect_err("managed policy without expected identity must error");
+        assert!(err.contains("expected"), "err: {err}");
+    }
+
+    /// 按需自愈的 5 项门禁：任一条件不满足都返回 false，全部满足才返回 true。
+    #[test]
+    fn auto_wake_gate_checks_all_five_conditions() {
+        use crate::kanban_rpc::UnavailableReason;
+        use crate::protocol::Scope;
+
+        // 全部满足 -> true
+        assert!(should_auto_wake(
+            false,
+            Scope::Control,
+            true,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+        assert!(should_auto_wake(
+            false,
+            Scope::Admin,
+            true,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+
+        // 远端客户端 -> false
+        assert!(!should_auto_wake(
+            true,
+            Scope::Control,
+            true,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+        // 低权限 Observe -> false
+        assert!(!should_auto_wake(
+            false,
+            Scope::Observe,
+            true,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+        // 未登记项目 -> false
+        assert!(!should_auto_wake(
+            false,
+            Scope::Control,
+            false,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+        // 项目目录不存在 -> false
+        assert!(!should_auto_wake(
+            false,
+            Scope::Control,
+            true,
+            false,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+        // 未添加看板 -> false
+        assert!(!should_auto_wake(
+            false,
+            Scope::Control,
+            true,
+            true,
+            false,
+            true,
+            UnavailableReason::NotRunning
+        ));
+        // 开关关闭 -> false
+        assert!(!should_auto_wake(
+            false,
+            Scope::Control,
+            true,
+            true,
+            true,
+            false,
+            UnavailableReason::NotRunning
+        ));
+        // 非 NotRunning 状态（Busy / Disabled / NotAdded / Error / Starting）-> false
+        for reason in [
+            UnavailableReason::Busy,
+            UnavailableReason::Disabled,
+            UnavailableReason::NotAdded,
+            UnavailableReason::Error,
+            UnavailableReason::Starting,
+        ] {
+            assert!(
+                !should_auto_wake(false, Scope::Control, true, true, true, true, reason),
+                "reason {reason:?} must not trigger auto-wake"
+            );
+        }
     }
 }

@@ -63,6 +63,11 @@ struct RunningChild {
     backoff: Duration,
     /// 这个子进程的日志。随它存亡，`stop` 时先写事件再 kill。
     log: ChildLog,
+    /// 启动该子进程时按清单解析出的查询 socket 路径，`stop` 时据此定向清理。
+    ///
+    /// 必须缓存在这里而不是 `stop` 时重读清单：`reconcile` 在「清单被删除
+    /// (`manifest removed`)」分支调用 `stop` 时，磁盘上的清单已经不存在了。
+    query_socket: Option<PathBuf>,
     /// 它的退出是否已经记过。
     ///
     /// `reconcile` 每 500ms 跑一次，退出在退避窗口内会被反复观察到;但那是
@@ -344,6 +349,14 @@ impl Supervisor {
 
     /// spawn 并把新 child 连同退避值记进 `running`。
     fn spawn_and_track(&mut self, manifest: &SupervisorManifest, backoff: Duration) {
+        // 路径在这里算一次并缓存：`stop` 时清单可能已被删除，重读拿不到。
+        let query_socket = manifest
+            .query_socket_path(
+                &self.layout.workdir,
+                &self.layout.state_dir(&manifest.name),
+                &self.layout.runtime_dir,
+            )
+            .and_then(Result::ok);
         match self.spawn(manifest) {
             Ok(()) => {
                 let mut log = self.spawned_log.take().unwrap_or(ChildLog { file: None });
@@ -356,6 +369,7 @@ impl Supervisor {
                             last_started: Instant::now(),
                             backoff,
                             log,
+                            query_socket,
                             logged_exit: false,
                         },
                     );
@@ -407,6 +421,9 @@ impl Supervisor {
     /// 停掉一个子进程并记下原因。
     ///
     /// 先写日志再 kill：否则子进程的临终输出可能排在被杀之后丢失。
+    /// 进程确认退出后，再定向清理启动时缓存的 `query_socket`：`SIGKILL`
+    /// 不给子进程执行退出清理的机会，死 socket 文件会留在磁盘上，之后每次
+    /// 探测都 `ECONNREFUSED`，看板就永久显示「不可用」。
     fn stop(&mut self, name: &str, reason: &str) {
         if let Some(mut running) = self.running.remove(name) {
             running
@@ -414,6 +431,9 @@ impl Supervisor {
                 .write_line(&format!("stopped {name} ({reason})"));
             let _ = running.child.kill();
             let _ = running.child.wait();
+            if let Some(socket) = running.query_socket.as_deref() {
+                remove_stale_query_socket(socket, &mut running.log);
+            }
         }
     }
 
@@ -423,6 +443,54 @@ impl Supervisor {
         for name in names {
             self.stop(&name, "supervisor shutting down");
         }
+    }
+}
+
+/// 定向删除刚被停掉的子进程留下的 `query_socket` 文件。
+///
+/// 只删**这一个**路径——`$TMPDIR` 下的其它 `plugin-*.sock` 可能属于别的实例
+/// 或别的项目，扫描与批量删除会误杀它们。所以这里既没有目录遍历，也不做
+/// 任何模式匹配。
+///
+/// 两道防御：
+/// - `symlink_metadata` 而不是 `metadata`：不跟随符号链接，避免顺着链接删到
+///   别处；也保证判断与删除针对同一个路径项。
+/// - 只有 `file_type().is_socket()` 才删：清单把路径配成一个普通文件时，
+///   删它就是纯损失。
+///
+/// `NotFound` 静默忽略（子进程自己清理干净了，这很正常）；其它错误只记进
+/// 子进程日志，不 panic、不阻断 `stop_all`——监督器的主要职责是把进程收掉，
+/// 清缓存文件是善后。
+fn remove_stale_query_socket(path: &Path, log: &mut ChildLog) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_socket() {
+                    return;
+                }
+                if let Err(error) = std::fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    log.write_line(&format!(
+                        "could not remove stale query socket {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log.write_line(&format!(
+                "could not inspect query socket {}: {error}",
+                path.display()
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // 非 unix 平台没有 Unix socket 文件可言，这里无事可做。
+        let _ = (path, log);
     }
 }
 
@@ -440,6 +508,175 @@ mod tests {
         let manifest = SupervisorManifest::parse(&json).unwrap();
         std::fs::write(dir.join(format!("{name}.json")), &json).unwrap();
         manifest
+    }
+
+    /// 写一份**长驻**子进程清单（`sleep 60`），并声明 `query_socket`。
+    ///
+    /// 返回解析后的清单：测试用 [`SupervisorManifest::query_socket_path`] 自己
+    /// 算出真实路径，而不是手写拼接结果——长度回退规则改变时测试会跟着走。
+    fn write_long_running_manifest(
+        workdir: &Path,
+        name: &str,
+        query_socket: &str,
+    ) -> SupervisorManifest {
+        let dir = workdir.join(".yi-agent").join("supervisors");
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "name": name,
+            "command": "/bin/sh",
+            "args": ["-c", "sleep 60"],
+            "switch_key": format!("{name}_on"),
+            "restart_backoff_ms": 40,
+            "restart_backoff_max_ms": 160,
+            "stop_when_disabled": true,
+            "query_socket": query_socket,
+        })
+        .to_string();
+        let manifest = SupervisorManifest::parse(&json).unwrap();
+        std::fs::write(dir.join(format!("{name}.json")), &json).unwrap();
+        manifest
+    }
+
+    /// 写全局 `flags.json`（**不是**项目层 `preferences.json`）。
+    fn set_switch(workdir: &Path, switch_key: &str, on: bool) {
+        std::fs::create_dir_all(workdir.join(".yi-agent")).unwrap();
+        std::fs::write(
+            workdir.join(".yi-agent/flags.json"),
+            format!(r#"{{"flags":{{"{switch_key}":{on}}}}}"#),
+        )
+        .unwrap();
+    }
+
+    /// 指向项目内 `flags.json` 的监督器：测试绝不碰真实 `$YI_AGENT_HOME`。
+    fn supervisor_for(workdir: &Path) -> Supervisor {
+        Supervisor::new(Layout::for_workdir(workdir), "dev".to_string())
+            .with_flags_path(workdir.join(".yi-agent/flags.json"))
+    }
+
+    fn socket_of(manifest: &SupervisorManifest, layout: &Layout) -> PathBuf {
+        manifest
+            .query_socket_path(
+                &layout.workdir,
+                &layout.state_dir(&manifest.name),
+                &layout.runtime_dir,
+            )
+            .expect("manifest declares a query_socket")
+            .expect("tempdir path is short enough to stay as declared")
+    }
+
+    /// 该路径此刻是否是一个 Unix socket 文件（不跟随父路径之外的东西）。
+    fn is_socket(path: &Path) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_socket())
+            .unwrap_or(false)
+    }
+
+    /// 留下一个「死 socket」：`bind` 后立刻丢掉监听者，文件留在磁盘上但无人
+    /// 应答——这正是 `SIGKILL` 之后现场的形态。
+    fn leave_dead_socket(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+        assert!(
+            is_socket(path),
+            "test setup must leave a socket file behind"
+        );
+    }
+
+    #[test]
+    fn stop_removes_cached_query_socket_on_switch_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let layout = Layout::for_workdir(workdir);
+        let manifest =
+            write_long_running_manifest(workdir, "demo", "{workdir}/.yi-agent/demo.sock");
+        let socket = socket_of(&manifest, &layout);
+        leave_dead_socket(&socket);
+
+        set_switch(workdir, "demo_on", true);
+        let mut supervisor = supervisor_for(workdir);
+        supervisor.reconcile();
+        assert_eq!(
+            supervisor.running_count(),
+            1,
+            "switch on must spawn the long-running child"
+        );
+        assert!(is_socket(&socket), "the dead socket is still on disk");
+
+        set_switch(workdir, "demo_on", false);
+        supervisor.reconcile();
+        assert_eq!(
+            supervisor.running_count(),
+            0,
+            "switch off must stop the child"
+        );
+        assert!(
+            !socket.exists(),
+            "stopping the child must remove the stale query socket it left behind"
+        );
+        supervisor.stop_all();
+    }
+
+    #[test]
+    fn stop_removes_cached_query_socket_when_manifest_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let layout = Layout::for_workdir(workdir);
+        let manifest =
+            write_long_running_manifest(workdir, "demo", "{workdir}/.yi-agent/demo.sock");
+        let socket = socket_of(&manifest, &layout);
+        leave_dead_socket(&socket);
+
+        set_switch(workdir, "demo_on", true);
+        let mut supervisor = supervisor_for(workdir);
+        supervisor.reconcile();
+        assert_eq!(supervisor.running_count(), 1, "child must be running");
+
+        // `reconcile` 在这个分支里调 `stop` 时，清单已经不在了——所以 socket
+        // 路径必须来自 `spawn` 时的缓存，重读清单是拿不到的。
+        std::fs::remove_file(workdir.join(".yi-agent/supervisors/demo.json")).unwrap();
+        supervisor.reconcile();
+
+        assert_eq!(
+            supervisor.running_count(),
+            0,
+            "a removed manifest must stop its child"
+        );
+        assert!(
+            !socket.exists(),
+            "the stopped child's query socket must be cleaned up even though the manifest is gone"
+        );
+        supervisor.stop_all();
+    }
+
+    #[test]
+    fn stop_does_not_remove_regular_file_at_query_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let layout = Layout::for_workdir(workdir);
+        let manifest =
+            write_long_running_manifest(workdir, "demo", "{workdir}/.yi-agent/demo.sock");
+        let socket = socket_of(&manifest, &layout);
+        // 同一路径上放一个普通文件：清理必须按文件类型判断，不能一概 `remove_file`。
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::fs::write(&socket, "keep me").unwrap();
+        assert!(!is_socket(&socket), "test setup must leave a regular file");
+
+        set_switch(workdir, "demo_on", true);
+        let mut supervisor = supervisor_for(workdir);
+        supervisor.reconcile();
+        assert_eq!(supervisor.running_count(), 1, "child must be running");
+
+        set_switch(workdir, "demo_on", false);
+        supervisor.reconcile();
+
+        assert_eq!(supervisor.running_count(), 0, "child must be stopped");
+        assert_eq!(
+            std::fs::read_to_string(&socket).unwrap(),
+            "keep me",
+            "cleanup must only delete a real socket, never a regular file at the same path"
+        );
+        supervisor.stop_all();
     }
 
     #[test]
