@@ -103,7 +103,7 @@ const [revealRequest, setRevealRequest] = useState<{ threadId: string; nonce: nu
 **两阶段状态机（避免"已展开时永不滚动"或"刚展开时找不到行"）：**
 
 - **阶段 1（`useEffect` 监听 `revealRequest`）**：用 `lastHandledNonceRef` 去重；对新 nonce 执行三件事：
-  1. **清干扰态**：清空搜索 `query`、清空多选 `selected` 与 `selectionAnchor`（避免旧多选的 `ring-line-strong` 与底部多选栏盖过当前行高亮）、关闭打开中的右键/新建菜单（`menu` / `newMenuOpen`）。
+  1. **清干扰态**：清空搜索 `query`、清空多选 `selected` 与 `selectionAnchor`（避免旧多选的 `ring-line-strong` 与底部多选栏盖过当前行高亮）、关闭打开中的右键/新建菜单（`menu` / `newMenuOpen`）、退出行内重命名（`editingId = null`，避免旧输入框残留并卡住后续点击守卫）。
   2. **按渲染规则展开折叠层**（见下表）。
   3. **登记待滚动状态**：写入独立 state `pendingScroll: { threadId: string; nonce: number } | null`。即使四个折叠态均未变化（目录原本就已展开），`pendingScroll` 的状态更新仍保证触发一次 commit，确保阶段 2 必然执行。
 - **阶段 2（`useLayoutEffect` 监听 `[pendingScroll, collapsed, boardCollapsed, expandedGroups, pinnedCollapsed, query, groups]`）**：当 `pendingScroll` 非空时，在已完成 commit 的 DOM 中查找目标行并滚动，然后把 `pendingScroll` 置回 `null`。
@@ -131,6 +131,7 @@ const [revealRequest, setRevealRequest] = useState<{ threadId: string; nonce: nu
 
 - **行定位**：在侧栏滚动容器内遍历 `querySelectorAll("[data-thread-row]")`，用 `el.getAttribute("data-thread-row") === threadId` 取 DOM 顺序第一个匹配节点（不用模板字符串拼接 `[data-thread-row="${id}"]`，避免特殊字符抛 `DOMException` 且不依赖 jsdom 的 `CSS.escape`）。该属性在「置顶且属于某组」时不唯一，第一个是顶部 Pinned 区那一条，符合直觉。
 - **滚动计算**：用行与侧栏滚动容器的 `getBoundingClientRect` 差值直接写 `container.scrollTop`：
+  - 若容器尚未排版或处于隐藏状态（`boxRect.height === 0`，如手机端收起的抽屉或未打桩的 jsdom）：直接跳过并清空 `pendingScroll`，不做无意义的 `scrollTop` 写入。
   - 若行顶高于容器顶（`rowRect.top < boxRect.top`），或行高大于容器可见高度（`rowRect.height >= boxRect.height`）：`container.scrollTop += rowRect.top - boxRect.top`（对齐顶部）。
   - 否则若行底低于容器底（`rowRect.bottom > boxRect.bottom`）：`container.scrollTop += rowRect.bottom - boxRect.bottom`（对齐底部）。
   - 否则行已完整可见：跳过，避免无意义跳动。
@@ -164,7 +165,7 @@ handle（一个 prop 足够）。
 
 - 不给折叠状态加持久化（现在就是内存态，本次不动）。
 - 不改 Rust 侧：`island_open_thread` 已转发 `island://open-thread` 并前置
-  主窗口，缺口只在渲染层。
+  主窗口，缺口只在渲染层（主窗口被最小化时是否还原属既有窗口前置行为，不在本次范围内）。
 - 不给侧栏加键盘上下行导航（另一条线）。
 
 ## 6. 验证
@@ -184,6 +185,7 @@ handle（一个 prop 足够）。
 | 目标行在已展开目录中但在视口外 | 即使无折叠态变化，阶段 2 仍触发滚动 |
 | 多选态激活时触发 `revealRequest` | 多选被清空，目标行高亮不受旧多选干扰 |
 | `revealRequest` 为 `null` / 同 nonce | 不改变任何折叠状态 |
+| 组长行 / 未知 `threadId` 触发 `revealRequest` | 不报错、不误展开无关折叠目录 |
 | 当前行标记 | 普通行与组长行均带 `aria-current="true"` |
 
 滚动断言需要给测试环境补 `getBoundingClientRect` 的打桩（jsdom 全零矩形），
@@ -195,9 +197,9 @@ handle（一个 prop 足够）。
   这是本次要新增的测试基建），沿用 `tauriTransport.test.ts` 的"捕获监听器、
   用例手动触发"写法。
 - 用例：先收起含目标会话的目录 → 触发 `island://open-thread` → 该行出现并
-  带 `aria-current`。
-- 用例：看板卡片跳会话同样触发展开。
-- 用例：冷启动缓存预填**不**触发展开（防止把系统行为误当导航）。
+  带 `aria-current="true"`（旧行移除 `aria-current`）。
+- 用例：断线重连（`exited` → 新客户端建连并完成握手重放）**不**触发展开（防止把系统行为误当导航）。
+- 其余三个入口（看板卡片、审批横幅、fork）均复用同一个 `selectThread(id, { reveal: true })`，由完成判据的静态检查确认四处齐全。
 
 ### 6.3 手工验收
 
@@ -219,8 +221,7 @@ handle（一个 prop 足够）。
 
 - `docs/project-management/desktop.md`：灵动岛点击契约那条补"展开目录 + 滚动
   + 高亮"；`## Features` 下新增一条 feature 行，带可验证判据（代码位置）。
-- `docs/project-management/README.md`：desktop 行的计数 `148 / 172` →
-  `149 / 173`，并追加本 spec（及后续 plan）链接。
+- `docs/project-management/README.md`：按 `desktop.md` 实测条目校准 desktop 计数（`155 / 183` → `156 / 184`，原表停留在 `148 / 172`），并追加本 spec（及后续 plan）链接。
 - `docs/bug-list.md`：新增一条已修复条目，写清症状（岛点击后侧栏看不到会话）
   与根因（`selectThread` 不触碰侧栏折叠状态）。
 
@@ -232,7 +233,7 @@ handle（一个 prop 足够）。
   命中 4 处。
 - 系统行为不传：`useHandshakeRecovery.ts` 里零命中 `reveal: true`。
 - 侧栏新增分支的行为由 `npx vitest run src/components/ThreadSidebar.test.tsx`
-  覆盖，至少 8 条新用例通过。
+  覆盖，至少 10 条展开/边界新用例 + 滚动与 `aria-current` 用例全部通过。
 - 端到端接线由 `npx vitest run src/App.test.tsx` 覆盖，含
-  `island://open-thread` 触发与冷启动不触发两条。
+  `island://open-thread` 触发与断线重连不触发两条。
 - `cd desktop && npm test` 全绿；`cd desktop && npx tsc --noEmit` 无错。

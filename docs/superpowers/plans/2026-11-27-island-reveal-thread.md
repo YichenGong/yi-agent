@@ -31,9 +31,9 @@
 | `desktop/src/components/ThreadSidebar.tsx` | 新增 `revealRequest` prop、两阶段揭示状态机、`scrollRef`、`aria-current` | 修改 |
 | `desktop/src/components/ThreadSidebar.test.tsx` | 覆盖展开分支、滚动、nonce 去重、多选清理、`aria-current` | 修改 |
 | `desktop/src/App.tsx` | `selectThread` 的 `reveal` 选项、`revealRequest` state、四处调用点、prop 透传 | 修改 |
-| `desktop/src/App.test.tsx` | 新增 `@tauri-apps/api/event` mock；覆盖灵动岛/看板触发与冷启动不触发 | 修改 |
+| `desktop/src/App.test.tsx` | 新增 `@tauri-apps/api/event` mock；覆盖灵动岛触发与断线重连不触发 | 修改 |
 | `docs/project-management/desktop.md` | 灵动岛点击契约补「展开 + 滚动 + 高亮」；新增 feature 行 | 修改 |
-| `docs/project-management/README.md` | desktop 计数 `148 / 172` → `149 / 173`，追加 spec/plan 链接 | 修改 |
+| `docs/project-management/README.md` | 按 `desktop.md` 实测校准 desktop 计数（`155 / 183` → `156 / 184`），追加 spec/plan 链接 | 修改 |
 | `docs/bug-list.md` | 新增已修复条目 | 修改 |
 
 ---
@@ -45,7 +45,7 @@
 - Test: `desktop/src/components/ThreadSidebar.test.tsx`（文件末尾新增 describe）
 
 **Interfaces:**
-- Consumes: 既有 `groups`、`pinned`、`workspaceOfThread`（`:798`）、`groupsForThread`（`:809`）、`leadId`（`:1417`）、`setQuery`、`setSelected`、`setSelectionAnchor`、`setMenu`、`setNewMenuOpen`。
+- Consumes: 既有 `groups`、`pinned`、`workspaceOfThread`（`:798`）、`groupsForThread`（`:809`）、`leadId`（`:1417`）、`setQuery`、`setSelected`、`setSelectionAnchor`、`setMenu`、`setNewMenuOpen`、`setEditingId`。
 - Produces:
   - prop `revealRequest?: { threadId: string; nonce: number } | null`（默认 `null`）
   - state `pendingScroll: { threadId: string; nonce: number } | null`（Task 2 消费）
@@ -168,6 +168,57 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
 
     expect(container.querySelector("[data-selection-bar]")).toBeNull();
   });
+
+  it("行内重命名进行中收到 revealRequest 时退出重命名态", () => {
+    const { container, rerender } = renderSidebar({ currentId: "1" });
+    fireEvent.doubleClick(screen.getByText("alpha-thread"));
+    expect(container.querySelector("[data-rename-input]")).not.toBeNull();
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "2", revealRequest: reveal("2") })} />);
+
+    expect(container.querySelector("[data-rename-input]")).toBeNull();
+  });
+
+  it("组长行与未知 threadId 收到 revealRequest 时不报错、不误展开无关折叠目录", () => {
+    const leadGroups: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [
+          { ...thread("lead-1", "lead-thread", "/work/projA"), role: "lead" },
+          thread("1", "alpha-thread", "/work/projA"),
+        ],
+      },
+    ];
+    const { container, rerender } = renderSidebar({ groups: leadGroups, currentId: null });
+    fireEvent.click(container.querySelector('[aria-label="Collapse"]')!);
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    // 组长行常显在顶部，不应展开被收起的 projA 目录。
+    rerender(
+      <ThreadSidebar
+        {...sidebarProps({
+          groups: leadGroups,
+          currentId: "lead-1",
+          revealRequest: reveal("lead-1", 1),
+        })}
+      />,
+    );
+    expect(container.querySelector('[data-lead-row]')).not.toBeNull();
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    // 未知 threadId 静默跳过，同样不展开无关目录。
+    rerender(
+      <ThreadSidebar
+        {...sidebarProps({
+          groups: leadGroups,
+          currentId: "lead-1",
+          revealRequest: reveal("missing-id", 2),
+        })}
+      />,
+    );
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+  });
 });
 ```
 
@@ -237,12 +288,13 @@ prop 类型（`:272` 的注释块之后、`}) {` 之前）：
     const threadId = revealRequest.threadId;
 
     // 清干扰态：搜索会把目标行过滤掉，多选会让旧行的 ring 盖过当前行，
-    // 打开的菜单会挡住行本身。
+    // 打开的菜单会挡住行本身，未退出的行内重命名会拦截后续点击。
     setQuery("");
     setSelected(new Set());
     setSelectionAnchor(null);
     setMenu(null);
     setNewMenuOpen(false);
+    setEditingId(null);
 
     const isLead = leadId !== null && threadId === leadId;
     // 组长行常显在列表最顶部：没有折叠层可展开。
@@ -318,7 +370,7 @@ prop 类型（`:272` 的注释块之后、`}) {` 之前）：
 cd desktop && npx vitest run src/components/ThreadSidebar.test.tsx -t "ThreadSidebar reveal"
 ```
 
-Expected: PASS（8 条，均为展开/清干扰态断言，不含滚动）。
+Expected: PASS（10 条，均为展开/清干扰态/边界断言，不含滚动）。
 
 - [ ] **Step 6: 确认既有用例未回归**
 
@@ -477,15 +529,17 @@ Expected: FAIL，`scrollTop` 保持原值（阶段 2 尚未实现）。
     ).find((el) => el.getAttribute("data-thread-row") === pendingScroll.threadId);
     if (row !== undefined) {
       const boxRect = container.getBoundingClientRect();
-      const rowRect = row.getBoundingClientRect();
-      if (rowRect.top < boxRect.top || rowRect.height >= boxRect.height) {
-        // 行顶在视口之上，或行本身比视口还高：对齐顶部。
-        container.scrollTop += rowRect.top - boxRect.top;
-      } else if (rowRect.bottom > boxRect.bottom) {
-        // 行底在视口之下：对齐底部。
-        container.scrollTop += rowRect.bottom - boxRect.bottom;
+      if (boxRect.height > 0) {
+        const rowRect = row.getBoundingClientRect();
+        if (rowRect.top < boxRect.top || rowRect.height >= boxRect.height) {
+          // 行顶在视口之上，或行本身比视口还高：对齐顶部。
+          container.scrollTop += rowRect.top - boxRect.top;
+        } else if (rowRect.bottom > boxRect.bottom) {
+          // 行底在视口之下：对齐底部。
+          container.scrollTop += rowRect.bottom - boxRect.bottom;
+        }
+        // 否则已完整可见：不动，避免无意义跳动。
       }
-      // 否则已完整可见：不动，避免无意义跳动。
     }
     setPendingScroll(null);
   }, [pendingScroll, collapsed, boardCollapsed, expandedGroups, pinnedCollapsed, query, groups]);
@@ -505,7 +559,7 @@ Expected: FAIL，`scrollTop` 保持原值（阶段 2 尚未实现）。
 cd desktop && npx vitest run src/components/ThreadSidebar.test.tsx -t "ThreadSidebar reveal"
 ```
 
-Expected: PASS（12 条：Task 1 的 8 条 + 滚动 4 条）。
+Expected: PASS（14 条：Task 1 的 10 条 + 滚动 4 条）。
 
 - [ ] **Step 6: 全文件回归**
 
@@ -709,7 +763,11 @@ describe("App 侧栏揭示接线", () => {
 
     await fireIslandOpen("t2");
 
-    await waitFor(() => expect(document.querySelector('[data-thread-row="t2"]')).not.toBeNull());
+    await waitFor(() =>
+      expect(document.querySelector('[data-thread-row="t2"]')?.getAttribute("aria-current")).toBe(
+        "true",
+      ),
+    );
     expect(document.querySelector('[data-thread-row="t1"]')!.getAttribute("aria-current")).toBeNull();
   });
 
@@ -727,12 +785,15 @@ describe("App 侧栏揭示接线", () => {
     fireEvent.click(document.querySelector('[aria-label="Collapse"]')!);
     expect(document.querySelector('[aria-label="Expand"]')).not.toBeNull();
 
-    // 连接断开 → 握手重连 → 重选同一会话（不带 reveal）。
+    // 连接断开 → 新客户端建连 → 完成握手重放（含 thread/listAll 与重选同一会话，不带 reveal）。
     await waitFor(() => expect(state.statusHandlers.length).toBeGreaterThan(0));
     act(() => {
-      for (const cb of state.statusHandlers) cb({ state: "exited" });
+      for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 });
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => expect(clients.length).toBe(2));
+    await waitFor(() =>
+      expect(clients[1].requests.some((r) => r.method === "thread/listAll")).toBe(true),
+    );
 
     // 折叠状态必须原样保留：系统行为不该打散用户的布局。
     expect(document.querySelector('[aria-label="Expand"]')).not.toBeNull();
@@ -871,13 +932,13 @@ git commit -m "feat(desktop): 灵动岛/看板/审批横幅/fork 跳会话时请
 在 `desktop.md` 灵动岛小节最后一条（`:343`）之后插入：
 
 ```markdown
-- [x] **侧栏外部导航自动展开并滚动到目标会话** — 从灵动岛、看板卡片、审批横幅或 fork 跳进一条会话时，侧栏此前完全不参与导航：所在目录收起就看不到行、滚动在别处就不在视口、搜索激活就被过滤。现在 `selectThread` 增加 `reveal?: boolean`，四处入口显式传入；`ThreadSidebar` 新增 `revealRequest?: { threadId; nonce }`（`nonce` 保证重复点同一条仍会重跑），用两阶段状态机处理：阶段 1（`useEffect`）清空 `query`/`selected`/`selectionAnchor`/菜单，并按渲染规则**只增不减**地展开折叠层（置顶 → `pinnedCollapsed=false`；组框 → 目录 + `expandedGroups`；未置顶的驱动会话 → 目录 + `boardCollapsed`（该集合反极性，含即展开）；普通会话 → 目录）；阶段 2（`useLayoutEffect`）在 commit 后按 `getAttribute("data-thread-row")` 定位（不用模板串拼选择器），用 `getBoundingClientRect` 差值写侧栏容器的 `scrollTop`，已完整可见时跳过。`pendingScroll` 自身是 state，保证「目录本来就没折叠」时仍有一次 commit 后测量（否则永远滚不动）。当前行补 `aria-current="true"`（`renderThread` 与 `renderLeadRow` 两处），测试不依赖 class。
-  **判据**：`cd desktop && grep -c "reveal: true" src/App.tsx` 得 4；`grep -c "reveal: true" src/hooks/useHandshakeRecovery.ts` 得 0；`npx vitest run src/components/ThreadSidebar.test.tsx`（新增 15 例：目录/驱动小节/组框/置顶分区展开、搜索清空、nonce 去重、多选清理、向下/向上/已可见/超高行滚动、三处 `aria-current`）；`npx vitest run src/App.test.tsx -t "App 侧栏揭示接线"`（灵动岛触发、重连不触发）；`npm test` 与 `npx tsc --noEmit` 全绿。设计见 [spec](../superpowers/specs/2026-11-27-island-reveal-thread-design.md)、[plan](../superpowers/plans/2026-11-27-island-reveal-thread.md)。
+- [x] **侧栏外部导航自动展开并滚动到目标会话** — 从灵动岛、看板卡片、审批横幅或 fork 跳进一条会话时，侧栏此前完全不参与导航：所在目录收起就看不到行、滚动在别处就不在视口、搜索激活就被过滤。现在 `selectThread` 增加 `reveal?: boolean`，四处入口显式传入；`ThreadSidebar` 新增 `revealRequest?: { threadId; nonce }`（`nonce` 保证重复点同一条仍会重跑），用两阶段状态机处理：阶段 1（`useEffect`）清空 `query`/`selected`/`selectionAnchor`/菜单/`editingId`，并按渲染规则**只增不减**地展开折叠层（置顶 → `pinnedCollapsed=false`；组框 → 目录 + `expandedGroups`；未置顶的驱动会话 → 目录 + `boardCollapsed`（该集合反极性，含即展开）；普通会话 → 目录）；阶段 2（`useLayoutEffect`）在 commit 后按 `getAttribute("data-thread-row")` 定位（不用模板串拼选择器），容器高度为 0 时直接跳过，否则用 `getBoundingClientRect` 差值写侧栏容器的 `scrollTop`，已完整可见时跳过。`pendingScroll` 自身是 state，保证「目录本来就没折叠」时仍有一次 commit 后测量（否则永远滚不动）。当前行补 `aria-current="true"`（`renderThread` 与 `renderLeadRow` 两处），测试不依赖 class。
+  **判据**：`cd desktop && grep -c "reveal: true" src/App.tsx` 得 4；`grep -c "reveal: true" src/hooks/useHandshakeRecovery.ts` 得 0；`npx vitest run src/components/ThreadSidebar.test.tsx`（新增 17 例：目录/驱动小节/组框/置顶分区展开、搜索清空、nonce 去重、多选清理、重命名退出、组长行与未知 id 防御、向下/向上/已可见/超高行滚动、三处 `aria-current`）；`npx vitest run src/App.test.tsx -t "App 侧栏揭示接线"`（灵动岛触发、重连不触发）；`npm test` 与 `npx tsc --noEmit` 全绿。设计见 [spec](../superpowers/specs/2026-11-27-island-reveal-thread-design.md)、[plan](../superpowers/plans/2026-11-27-island-reveal-thread.md)。
 ```
 
 - [ ] **Step 3: 更新 README 索引**
 
-`docs/project-management/README.md:30`：`| desktop | 148 / 172 |` → `| desktop | 149 / 173 |`，并在该行的链接列表末尾追加：
+`docs/project-management/README.md:30`：按 `desktop.md` 实测勾选数校准（当前实际为 `155 / 183`，新增本条后为 `156 / 184`），`| desktop | 148 / 172 |` → `| desktop | 156 / 184 |`，并在该行的链接列表末尾追加：
 
 ```markdown
  · [侧栏揭示 spec](../superpowers/specs/2026-11-27-island-reveal-thread-design.md) · [plan](../superpowers/plans/2026-11-27-island-reveal-thread.md)
@@ -919,11 +980,10 @@ cd desktop && grep -n "reveal: true" src/App.tsx
 Expected: 4 行，分别对应 `:3412`、`:2757`、`:4063`、`:4462` 附近。
 
 ```bash
-cd desktop && grep -c "not test(/^real_/)" ../.config/nextest.toml || true
-grep -c "reveal: true" src/hooks/useHandshakeRecovery.ts || true
+cd desktop && grep -c "reveal: true" src/hooks/useHandshakeRecovery.ts || true
 ```
 
-Expected: 第二条输出 `0`。
+Expected: 输出 `0`。
 
 - [ ] **Step 3: 手工验收（真机）**
 
@@ -948,7 +1008,7 @@ Expected: 第二条输出 `0`。
 | §4.4 `aria-current` 两处 | Task 3 Step 3 |
 | §4.5 首次挂载 / null / 同 nonce 不触发 | Task 1 Step 4（`lastRevealNonceRef` 守卫）、Task 1 测试 |
 | §4.6 持久展开、清空搜索 | Task 1 Step 4（只增不减） |
-| §6.1 组件测试 8 类 | Task 1 / 2 / 3 测试（共 15 例） |
+| §6.1 组件测试 10 类 | Task 1 / 2 / 3 测试（共 17 例） |
 | §6.2 应用测试 | Task 4 Step 1 |
 | §6.3 手工验收 | Task 6 Step 3 |
 | §8 文档义务 | Task 5 |
