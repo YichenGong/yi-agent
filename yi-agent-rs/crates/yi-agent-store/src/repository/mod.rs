@@ -42,8 +42,7 @@ mod session_container;
 mod session_container_tests;
 
 pub use session_container::{
-    RetiredHostExecution, SessionBindingCommit, SessionContainerRecord, SessionHostExecution,
-    SessionHostStop,
+    SessionBindingCommit, SessionContainerRecord, SessionHostExecution, SessionHostStop,
 };
 mod task;
 mod trace;
