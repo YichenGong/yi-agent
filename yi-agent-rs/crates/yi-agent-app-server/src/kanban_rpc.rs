@@ -28,6 +28,71 @@ pub(crate) enum ManifestOutcome {
     AlreadyCurrent { path: PathBuf },
 }
 
+/// 看板不可用的细粒度原因。
+///
+/// 顶层线格式仍然只有 `state: "ok" | "unavailable"`（旧版远端前端可无缝消费）；
+/// `reason` 是向后兼容的新增可选字段，用于前端分层文案与后端自愈分流。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnavailableReason {
+    /// 项目 daemon / 看板进程正在启动中（刚触发拉起或 `in_flight`）。
+    Starting,
+    /// socket 不存在或连接被拒绝，服务未运行。
+    NotRunning,
+    /// socket 可连但读写超时（进程在忙或卡顿）。
+    Busy,
+    /// 全局开关 `superpowers_kanban` 为关。
+    Disabled,
+    /// 项目尚未添加看板（无清单且未记录 `added.json`）。
+    NotAdded,
+    /// 其它异常（socket 路径非法、清单缺 `query_socket`、传输/协议失败等）。
+    Error,
+}
+
+impl UnavailableReason {
+    /// 稳定的线协议字符串名，与桌面端 `KanbanUnavailableReason` 一一对应。
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            UnavailableReason::Starting => "starting",
+            UnavailableReason::NotRunning => "not_running",
+            UnavailableReason::Busy => "busy",
+            UnavailableReason::Disabled => "disabled",
+            UnavailableReason::NotAdded => "not_added",
+            UnavailableReason::Error => "error",
+        }
+    }
+}
+
+/// 读一次看板的结构化结果，供 `kanban/board` 决定是否触发按需自愈。
+#[derive(Debug)]
+pub(crate) enum BoardOutcome {
+    Ok(Value),
+    Unavailable {
+        reason: UnavailableReason,
+        detail: String,
+    },
+}
+
+/// 构造向后兼容的 `unavailable` 线协议载荷。
+pub(crate) fn unavailable_payload(reason: UnavailableReason, detail: impl Into<String>) -> Value {
+    json!({
+        "state": "unavailable",
+        "reason": reason.as_str(),
+        "detail": detail.into(),
+    })
+}
+
+/// 判断 `QueryError::Io` 的错误文案是否表示读写超时。
+///
+/// Unix socket 的读写超时在 macOS 上表现为 `EAGAIN (os error 35)`、在 Linux 上
+/// 为 `EAGAIN (os error 11)`（均带 `Resource temporarily unavailable`），也可能
+/// 直接报告 `timed out` / `would block`。
+fn io_message_is_timeout(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("would block")
+        || lower.contains("resource temporarily unavailable")
+}
+
 /// 读一次看板，把结果包成线格式。
 ///
 /// 三态只有两种：`ok` 与 `unavailable`。后者**不是错误**——看板没注册、进程
@@ -39,6 +104,79 @@ pub(crate) enum ManifestOutcome {
 #[cfg(test)]
 pub(crate) fn board_payload(workdir: &Path, timeout: std::time::Duration) -> Value {
     board_payload_for(workdir, None, timeout)
+}
+
+/// 读一个项目的看板并返回结构化 [`BoardOutcome`]；`project` 为 `None` 时沿用 `workdir`。
+///
+/// 当 `switch_on` 为 `false` 时，直接返回 [`UnavailableReason::Disabled`]，不触碰 socket。
+pub(crate) fn board_outcome_for(
+    workdir: &Path,
+    project: Option<&Path>,
+    switch_on: bool,
+    timeout: std::time::Duration,
+) -> BoardOutcome {
+    use yi_agent_supervisors::query_client::QueryError;
+
+    if !switch_on {
+        return BoardOutcome::Unavailable {
+            reason: UnavailableReason::Disabled,
+            detail: "superpowers_kanban switch is off".to_string(),
+        };
+    }
+
+    let root = project.unwrap_or(workdir);
+    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(root);
+    let manifests = yi_agent_supervisors::manifest::load_manifests(&layout.manifests_dir());
+    let Some(manifest) = manifests.into_iter().find(|m| m.name == MANIFEST_NAME) else {
+        let reason = if crate::kanban_install::is_added(root) {
+            UnavailableReason::Error
+        } else {
+            UnavailableReason::NotAdded
+        };
+        return BoardOutcome::Unavailable {
+            reason,
+            detail: format!(
+                "no `{MANIFEST_NAME}` manifest under {}",
+                layout.manifests_dir().display()
+            ),
+        };
+    };
+
+    let state_dir = layout.state_dir(&manifest.name);
+    let socket = match manifest.query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+    {
+        Some(Ok(path)) => path,
+        Some(Err(error)) => {
+            return BoardOutcome::Unavailable {
+                reason: UnavailableReason::Error,
+                detail: format!("unusable socket path: {error}"),
+            };
+        }
+        None => {
+            return BoardOutcome::Unavailable {
+                reason: UnavailableReason::Error,
+                detail: "the manifest declares no query_socket".to_string(),
+            };
+        }
+    };
+
+    match yi_agent_supervisors::query_client::query(&socket, "list", &json!({}), timeout) {
+        Ok(board) => BoardOutcome::Ok(board),
+        Err(error) => {
+            let reason = match &error {
+                QueryError::Connect { .. } => UnavailableReason::NotRunning,
+                QueryError::Io(message) if io_message_is_timeout(message) => {
+                    UnavailableReason::Busy
+                }
+                _ => UnavailableReason::Error,
+            };
+            // `QueryError::Connect` 自带完整 socket 路径，不再重复拼接。
+            BoardOutcome::Unavailable {
+                reason,
+                detail: error.to_string(),
+            }
+        }
+    }
 }
 
 /// 读一个项目的看板；`project` 为 `None` 时沿用 `workdir`。
@@ -56,37 +194,9 @@ pub(crate) fn board_payload_for(
     project: Option<&Path>,
     timeout: std::time::Duration,
 ) -> Value {
-    let root = project.unwrap_or(workdir);
-    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(root);
-    let manifests = yi_agent_supervisors::manifest::load_manifests(&layout.manifests_dir());
-    let Some(manifest) = manifests.into_iter().find(|m| m.name == MANIFEST_NAME) else {
-        return json!({
-            "state": "unavailable",
-            "detail": format!(
-                "no `{MANIFEST_NAME}` manifest under {}",
-                layout.manifests_dir().display()
-            ),
-        });
-    };
-
-    let state_dir = layout.state_dir(&manifest.name);
-    let socket = match manifest.query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
-    {
-        Some(Ok(path)) => path,
-        Some(Err(error)) => {
-            return json!({ "state": "unavailable", "detail": format!("unusable socket path: {error}") });
-        }
-        None => {
-            return json!({ "state": "unavailable", "detail": "the manifest declares no query_socket" });
-        }
-    };
-
-    match yi_agent_supervisors::query_client::query(&socket, "list", &json!({}), timeout) {
-        Ok(board) => json!({ "state": "ok", "board": board }),
-        Err(error) => json!({
-            "state": "unavailable",
-            "detail": format!("{}: {error}", socket.display()),
-        }),
+    match board_outcome_for(workdir, project, true, timeout) {
+        BoardOutcome::Ok(board) => json!({ "state": "ok", "board": board }),
+        BoardOutcome::Unavailable { reason, detail } => unavailable_payload(reason, detail),
     }
 }
 
@@ -131,8 +241,15 @@ pub(crate) fn probe_board(root: &Path, timeout: std::time::Duration) -> BoardPro
         Ok(board) => BoardProbe::Answered(board),
         // 连不上 = 进程没起（或 socket 已随进程消失）。
         Err(QueryError::Connect { .. }) => BoardProbe::NotRunning,
-        // 其余都是「可能连着、但这一问没成」：超时最常见。
-        Err(error) => BoardProbe::Busy(format!("{}: {error}", socket.display())),
+        // `QueryError::Connect` 自带完整 socket 路径，其它变体（如 Io）不含路径，
+        // 仅在缺失路径时附带一次，既不丢定位线索也不重复拼接。
+        Err(error) => {
+            let detail = match &error {
+                QueryError::Connect { .. } => error.to_string(),
+                _ => format!("{}: {error}", socket.display()),
+            };
+            BoardProbe::Busy(detail)
+        }
     }
 }
 
@@ -643,6 +760,202 @@ mod tests {
             .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
             .expect("declared")
             .expect("a short enough socket path")
+    }
+
+    // ---- 结构化 `reason` 分类（Task 2） ----
+
+    /// 死 socket 文件（bind 后 drop，文件留在盘上）= 进程没了。
+    ///
+    /// 连接被拒的 `QueryError::Connect` 在 Display 里已经带了路径，所以 `detail`
+    /// 里路径必须**只出现一次**：拼两次会让日志里同一路径出现两次，读不出
+    /// 「哪个是端口、哪个是原因」。
+    #[test]
+    fn board_outcome_classifies_connect_error_as_not_running_without_duplicate_path() {
+        let workdir = tempfile::tempdir().unwrap();
+        let socket = write_manifest_with_socket(workdir.path());
+        // bind 后立刻 drop：socket 文件留在盘上，但没人 listen。
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+
+        let outcome = board_outcome_for(
+            workdir.path(),
+            None,
+            true,
+            std::time::Duration::from_millis(200),
+        );
+
+        match outcome {
+            BoardOutcome::Unavailable { reason, detail } => {
+                assert_eq!(reason, UnavailableReason::NotRunning, "detail: {detail}");
+                let socket = socket.display().to_string();
+                assert_eq!(
+                    detail.matches(&socket).count(),
+                    1,
+                    "the socket path must appear exactly once in the detail: {detail}"
+                );
+            }
+            other => panic!("expected Unavailable(NotRunning), got {other:?}"),
+        }
+    }
+
+    /// socket 连上了却不回包 = 进程正忙着。桌面据此显示「响应较慢」而不是
+    /// 「暂时不可用」，所以判据必须与 [`probe_board`] 的 `Busy` 一致。
+    #[test]
+    fn board_outcome_classifies_timeout_as_busy() {
+        let workdir = tempfile::tempdir().unwrap();
+        let socket = write_manifest_with_socket(workdir.path());
+
+        // 只 accept、不读不写：客户端会等到读超时。
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let held = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+
+        let outcome = board_outcome_for(
+            workdir.path(),
+            None,
+            true,
+            std::time::Duration::from_millis(120),
+        );
+
+        match outcome {
+            BoardOutcome::Unavailable { reason, detail } => {
+                assert_eq!(reason, UnavailableReason::Busy, "detail: {detail}");
+            }
+            other => panic!("expected Unavailable(Busy), got {other:?}"),
+        }
+        let _ = held.join();
+    }
+
+    /// 开关为关 → `disabled`，且**根本不连 socket**。
+    ///
+    /// 「不连」是这里的关键：开关关着还去探测，等于把一次可能卡 3 秒的同步读
+    /// 放在渲染面板的热路径上。用非阻塞 accept 证明没有连接挂上来。
+    #[test]
+    fn board_outcome_returns_disabled_when_switch_off() {
+        let workdir = tempfile::tempdir().unwrap();
+        let socket = write_manifest_with_socket(workdir.path());
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let outcome = board_outcome_for(
+            workdir.path(),
+            None,
+            false,
+            std::time::Duration::from_millis(500),
+        );
+
+        match outcome {
+            BoardOutcome::Unavailable { reason, .. } => {
+                assert_eq!(reason, UnavailableReason::Disabled);
+            }
+            other => panic!("expected Unavailable(Disabled), got {other:?}"),
+        }
+        assert!(
+            listener.accept().is_err(),
+            "a disabled switch must not touch the socket"
+        );
+    }
+
+    /// 空项目目录（无清单、无 `added.json`）→ `not_added`。桌面据此提示
+    /// 「该项目尚未启用看板」，而不是让人去点重试。
+    #[test]
+    fn board_outcome_returns_not_added_when_manifest_missing_and_not_added() {
+        let workdir = tempfile::tempdir().unwrap();
+
+        let outcome = board_outcome_for(
+            workdir.path(),
+            None,
+            true,
+            std::time::Duration::from_millis(100),
+        );
+
+        match outcome {
+            BoardOutcome::Unavailable { reason, .. } => {
+                assert_eq!(reason, UnavailableReason::NotAdded);
+            }
+            other => panic!("expected Unavailable(NotAdded), got {other:?}"),
+        }
+    }
+
+    /// 清单缺失但用户**添加过** → `error`。记录还在、清单没了属于真异常，
+    /// 桌面该给「立即重试」；判成 `not_added` 会误导用户再添加一次。
+    #[test]
+    fn board_outcome_reports_error_when_an_added_project_lost_its_manifest() {
+        let workdir = tempfile::tempdir().unwrap();
+        crate::kanban_install::mark_added(workdir.path(), true).unwrap();
+
+        let outcome = board_outcome_for(
+            workdir.path(),
+            None,
+            true,
+            std::time::Duration::from_millis(100),
+        );
+
+        match outcome {
+            BoardOutcome::Unavailable { reason, .. } => {
+                assert_eq!(reason, UnavailableReason::Error);
+            }
+            other => panic!("expected Unavailable(Error), got {other:?}"),
+        }
+    }
+
+    /// 线名必须稳定：前端按这些字符串分流文案，改名等于让旧前端全部退化成兜底。
+    #[test]
+    fn unavailable_reasons_have_stable_wire_names() {
+        for (reason, expected) in [
+            (UnavailableReason::Starting, "starting"),
+            (UnavailableReason::NotRunning, "not_running"),
+            (UnavailableReason::Busy, "busy"),
+            (UnavailableReason::Disabled, "disabled"),
+            (UnavailableReason::NotAdded, "not_added"),
+            (UnavailableReason::Error, "error"),
+        ] {
+            assert_eq!(reason.as_str(), expected, "wire name of {reason:?}");
+        }
+    }
+
+    /// 线格式只有一个出口：`state` 仍是 `unavailable`，`reason` 必带。
+    #[test]
+    fn unavailable_payload_carries_state_reason_and_detail() {
+        let payload = unavailable_payload(UnavailableReason::Starting, "bring-up in flight");
+
+        assert_eq!(payload["state"], "unavailable");
+        assert_eq!(payload["reason"], "starting");
+        assert_eq!(payload["detail"], "bring-up in flight");
+    }
+
+    /// `board_payload_for` 是 `board_outcome_for` 的薄包装：签名不变，新字段带上。
+    #[test]
+    fn board_payload_for_carries_the_reason() {
+        let workdir = tempfile::tempdir().unwrap();
+
+        let payload =
+            board_payload_for(workdir.path(), None, std::time::Duration::from_millis(100));
+
+        assert_eq!(payload["state"], "unavailable");
+        assert_eq!(payload["reason"], "not_added");
+        assert!(payload["detail"].is_string(), "payload: {payload}");
+    }
+
+    /// 超时的文案判据要同时覆盖 macOS 与 Linux 的 `EAGAIN` 写法（unix socket
+    /// 的读写超时表现为 `EAGAIN`，不是 `ETIMEDOUT`）。
+    #[test]
+    fn an_io_timeout_message_is_recognized_on_macos_and_linux() {
+        assert!(io_message_is_timeout(
+            "cannot read the reply: Resource temporarily unavailable (os error 35)"
+        ));
+        assert!(io_message_is_timeout(
+            "cannot read the reply: Resource temporarily unavailable (os error 11)"
+        ));
+        assert!(io_message_is_timeout("cannot read the reply: timed out"));
+        assert!(!io_message_is_timeout(
+            "cannot connect to the query socket at /tmp/x.sock: Connection refused (os error 61)"
+        ));
+        assert!(!io_message_is_timeout(
+            "the peer closed the connection without replying"
+        ));
     }
 
     /// 清单在、`added.json` 不在 = 改造前的残留。要清掉清单，且**不碰任何数据**。
