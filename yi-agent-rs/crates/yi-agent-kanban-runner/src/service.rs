@@ -140,6 +140,15 @@ fn thread_fact<'a>(threads: &'a [ThreadFacts], thread_id: &str) -> Option<&'a Th
     threads.iter().find(|fact| fact.thread_id == thread_id)
 }
 
+/// 合并队列的先后判据：FIFO 只看入队时刻；同一时刻（旧数据没有时间戳）按
+/// `order` 再按 `id` 兜底，保证每次挑中的都是同一张。
+///
+/// 这份比较**必须只有一处**：`promote_merge_queue` 用它挑队首，`list` 用它算
+/// 页面上的名次。各写一份，页面上写着「第 1 位」的卡和真正被推进的卡就会分家。
+fn cmp_merge_queue_order(a: &Card, b: &Card) -> std::cmp::Ordering {
+    (a.merge_queued_at, a.order, &a.id).cmp(&(b.merge_queued_at, b.order, &b.id))
+}
+
 /// 一张排队合并卡这一拍该怎么处置（`promote_merge_queue` 的分派结果）。
 #[derive(Debug, Clone)]
 enum MergeBinding {
@@ -1161,10 +1170,8 @@ impl BoardService {
             return None;
         }
         // FIFO 只看入队时刻;同一时刻（旧数据没有时间戳）按 order 再按 id 兜底,
-        // 保证每拍挑中的是同一张。
-        candidates.sort_by(|a, b| {
-            (a.merge_queued_at, a.order, &a.id).cmp(&(b.merge_queued_at, b.order, &b.id))
-        });
+        // 保证每拍挑中的是同一张。判据与 `list` 报出的名次共用一份。
+        candidates.sort_by(cmp_merge_queue_order);
         let leases_dir = inner.leases_dir.clone()?;
         for card in candidates {
             // 实现卡要先确认能回到原会话,否则连名额都不该拿:一张缺绑定的卡
@@ -2480,6 +2487,19 @@ impl BoardService {
             };
         let drain = self.drain();
         let readiness = self.readiness();
+        // 合并队列名次：1-based，判据与 `promote_merge_queue` 挑队首的那份
+        // 完全一致。只数 `merge_queued`——已经在合并的那张卡是 `running`，
+        // 它已经出队，不该继续占着「第 1 位」，否则后面真在等的卡要从 2 开始。
+        let mut queued_for_merge: Vec<&Card> = board
+            .visible()
+            .filter(|card| card.state == CardState::MergeQueued)
+            .collect();
+        queued_for_merge.sort_by(|a, b| cmp_merge_queue_order(a, b));
+        let merge_positions: std::collections::HashMap<&str, usize> = queued_for_merge
+            .into_iter()
+            .enumerate()
+            .map(|(index, card)| (card.id.0.as_str(), index + 1))
+            .collect();
         json!({
             "merge_attempt": merge_attempt,
             "merge_blocked_reason": merge_blocked_reason,
@@ -2512,6 +2532,9 @@ impl BoardService {
                 // 它永远不写回卡片状态，只是个给人和桌面的角标。
                 // 排队时刻（FIFO 依据）。不在队列里就是 null。
                 "merge_queued_at": card.merge_queued_at.map(|at| at.to_rfc3339()),
+                // 在合并队列里排第几（1-based）。不在队列里（含已在合并的那张）
+                // 就是 null：名次是每拍重算的派生值，不落盘。
+                "merge_queue_position": merge_positions.get(card.id.0.as_str()).copied(),
                 // 谁在合并由 holder 说话，不靠状态：合并是一次会话回合，
                 // 回合期间卡就是 running。
                 "merging": holder
@@ -3719,6 +3742,115 @@ mod tests {
         assert_eq!(card(&service)["merging"], true);
         // 已经开跑，队列时间就清掉了。
         assert!(card(&service)["merge_queued_at"].is_null());
+    }
+
+    /// 读一张卡经 `list` 报出的合并队列名次。`null` 原样保留，好让断言能区分
+    /// 「不在队列里」与「排在第几」。
+    fn merge_position_of(service: &BoardService, id: &str) -> Value {
+        service.list()["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|card| card["id"] == id)
+            .unwrap_or_else(|| panic!("card {id} not on the board"))["merge_queue_position"]
+            .clone()
+    }
+
+    /// `merge_queue_position` 是给人看的名次：1-based，按 `(merge_queued_at, order, id)`
+    /// 升序——与 `promote_merge_queue` 挑队首的判据必须**是同一份**，否则页面上
+    /// 写着「第 1 位」的卡和实际被推进的卡会不是同一张。
+    #[test]
+    fn list_reports_one_based_merge_queue_positions_in_fifo_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        service.enqueue_card_for_test("card-3");
+        for id in ["card-1", "card-2", "card-3"] {
+            service
+                .set_state(id, CardState::AwaitingMerge, None)
+                .unwrap();
+        }
+
+        // 入队顺序与卡片 id 顺序刻意相反：名次只看入队时刻，不看 id / order。
+        service.merge_request("card-2").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        service.merge_request("card-1").unwrap();
+
+        assert_eq!(merge_position_of(&service, "card-2"), json!(1));
+        assert_eq!(merge_position_of(&service, "card-1"), json!(2));
+        assert_eq!(merge_position_of(&service, "card-3"), Value::Null);
+    }
+
+    /// 名次是**每拍重算**的派生值，不是写死在卡上的字段：前面那张退队之后，
+    /// 后面那张必须立刻显示 `1`，否则页面上会一直挂着过期名次。
+    #[test]
+    fn list_recomputes_merge_queue_positions_after_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        for id in ["card-1", "card-2"] {
+            service
+                .set_state(id, CardState::AwaitingMerge, None)
+                .unwrap();
+        }
+
+        service.merge_request("card-1").unwrap();
+        assert_eq!(merge_position_of(&service, "card-1"), json!(1));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        service.merge_request("card-2").unwrap();
+        assert_eq!(merge_position_of(&service, "card-2"), json!(2));
+
+        service.merge_cancel("card-1").unwrap();
+        assert_eq!(merge_position_of(&service, "card-1"), Value::Null);
+        assert_eq!(merge_position_of(&service, "card-2"), json!(1));
+    }
+
+    /// 正在合并的卡不占队列名次：它已经出队开跑了（`merge_queued_at` 也清了）。
+    /// 若把它算进去，用户在页面上会看到「第 1 位」永远被一张已经在合并的卡占着，
+    /// 后面真正在等的卡从 2 开始编号。
+    #[test]
+    fn a_running_merge_holds_the_gate_but_no_queue_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        service.enqueue_card_for_test("card-2");
+        service
+            .set_state("card-2", CardState::AwaitingMerge, None)
+            .unwrap();
+        service.merge_request("card-1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        service.merge_request("card-2").unwrap();
+        assert_eq!(merge_position_of(&service, "card-1"), json!(1));
+        assert_eq!(merge_position_of(&service, "card-2"), json!(2));
+
+        let action = service
+            .driver_step(&[], &[], None, &caps(&["resume_append"]))
+            .unwrap()
+            .expect("the queue head starts merging");
+        assert!(
+            matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+            "{action:?}"
+        );
+        assert!(
+            crate::merge_lock::read_holder(&service.state_dir).is_some(),
+            "the running merge holds the gate"
+        );
+
+        let cards = service.list();
+        let card = |id: &str| {
+            cards["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(card("card-1")["merging"], true);
+        assert_eq!(card("card-1")["merge_queue_position"], Value::Null);
+        assert_eq!(card("card-2")["merge_queue_position"], json!(1));
     }
 
     /// 名额只能由持有 flock 的进程放掉。合并回合一跑完，会话里那句
