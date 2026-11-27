@@ -8,6 +8,8 @@ use crate::{
     provider::{Provider, ProviderRequest},
 };
 
+use crate::token_estimate::estimate_message_tokens;
+
 /// Handoff-oriented structured summary prompt.
 const SUMMARY_PROMPT_TEMPLATE: &str = "\
 你正在执行 CONTEXT CHECKPOINT COMPACTION，为下一位继续任务的 LLM 写交接摘要。
@@ -30,12 +32,9 @@ pub const DEFAULT_COMPACT_USER_BUDGET_TOKENS: usize = 20_000;
 /// Default amount of complete raw tool context retained by compaction.
 pub const DEFAULT_COMPACT_TOOL_BUDGET_TOKENS: usize = 12_000;
 
-/// 单张图片的模型可见 token 估值。
-///
-/// 来源：codex `RESIZED_IMAGE_BYTES_ESTIMATE = 7373` 字节
-/// （`codex-rs core/src/context_manager/history.rs:526-530`），
-/// 按 4 bytes/token 上取整得 1844。
-pub const IMAGE_TOKEN_ESTIMATE: usize = 1844;
+/// 兼容重导出：`agent.rs` 的 prefill 估算还在用这个路径，Task 3 迁移后删除。
+/// 新代码请直接用 `crate::token_estimate::IMAGE_TOKEN_ESTIMATE`。
+pub use crate::token_estimate::IMAGE_TOKEN_ESTIMATE;
 
 #[derive(Debug, Clone)]
 struct ToolInteractionUnit {
@@ -68,38 +67,6 @@ pub enum CompactError {
     NoReduction,
     #[error("compacted history is invalid: {0}")]
     InvalidHistory(String),
-}
-
-/// Heuristic token estimate: ASCII text averages four characters per token;
-/// non-ASCII text averages 1.5 characters per token.
-fn estimate_text_tokens(text: &str) -> usize {
-    let mut ascii = 0usize;
-    let mut non_ascii = 0usize;
-    for character in text.chars() {
-        if character.is_ascii() {
-            ascii += 1;
-        } else {
-            non_ascii += 1;
-        }
-    }
-    ascii.div_ceil(4) + (non_ascii * 2).div_ceil(3)
-}
-
-fn estimate_block_tokens(block: &ContentBlock) -> usize {
-    match block {
-        ContentBlock::Text(text) => estimate_text_tokens(text),
-        ContentBlock::ToolUse { name, input, .. } => {
-            estimate_text_tokens(name) + estimate_text_tokens(&input.to_string())
-        }
-        ContentBlock::ToolResult { content, .. } => content.iter().map(estimate_block_tokens).sum(),
-        ContentBlock::Image { .. } => IMAGE_TOKEN_ESTIMATE,
-        // 凭证不计入用户预算（无法估算且不该计入），只按明文长度估算。
-        ContentBlock::Thinking { text, .. } => estimate_text_tokens(text),
-    }
-}
-
-fn estimate_message_tokens(message: &Message) -> usize {
-    message.content.iter().map(estimate_block_tokens).sum()
 }
 
 fn is_summary_message(message: &Message) -> bool {
@@ -561,6 +528,89 @@ async fn compact_session_with_budgets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::token_estimate::estimate_block_tokens;
+    /// 迁移前 `compact.rs` 的单价（`div_ceil(4)` / `div_ceil(2,3)`）。
+    /// 新单价更高 ⇒ 同预算下应保留得更少，绝不多留。
+    fn legacy_message_tokens(message: &Message) -> usize {
+        fn legacy_text(text: &str) -> usize {
+            let mut ascii = 0usize;
+            let mut non_ascii = 0usize;
+            for c in text.chars() {
+                if c.is_ascii() {
+                    ascii += 1;
+                } else {
+                    non_ascii += 1;
+                }
+            }
+            ascii.div_ceil(4) + (non_ascii * 2).div_ceil(3)
+        }
+        message
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(text) => legacy_text(text),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn stricter_prices_never_retain_more_user_messages() {
+        // 与 `select_retained_user_message` 同构的贪心循环：从最新往回装，
+        // 装得下就保留。两条路径的唯一差别就是单价。
+        fn greedy_count_with(
+            messages: &[Message],
+            budget: usize,
+            price: impl Fn(&Message) -> usize,
+        ) -> usize {
+            let mut used = 0usize;
+            let mut count = 0usize;
+            for message in messages.iter().rev() {
+                if message.role != Role::User || is_summary_message(message) {
+                    continue;
+                }
+                let estimate = price(message);
+                if used + estimate <= budget {
+                    used += estimate;
+                    count += 1;
+                }
+            }
+            count
+        }
+
+        let messages: Vec<Message> = (0..40)
+            .map(|i| Message::user(format!("{}{}", "a".repeat(120), "好".repeat(i * 3))))
+            .collect();
+        for budget in [200usize, 500, 1000, 4000] {
+            let retained = select_retained_user_message(&messages, budget)
+                .map(|(_, tokens)| tokens)
+                .unwrap_or(0);
+            let legacy_count = greedy_count_with(&messages, budget, |m| legacy_message_tokens(m));
+            let new_count = greedy_count_with(&messages, budget, estimate_message_tokens);
+            assert!(
+                retained <= budget,
+                "budget must still be respected: retained={retained} budget={budget}"
+            );
+            assert!(
+                new_count <= legacy_count,
+                "new prices must not retain more than legacy: budget={budget} \
+                 new={new_count} legacy={legacy_count}"
+            );
+        }
+    }
+
+    /// 直接锁定「单价确实变了」：旧常数下 120 个 ASCII 字符是 30 token，新常数下是 34。
+    /// 若哪一天有人把常数调回旧值，这条会红。
+    #[test]
+    fn a_pure_ascii_line_is_priced_higher_than_the_old_four_chars_rule() {
+        let message = Message::user("a".repeat(120));
+        assert_eq!(legacy_message_tokens(&message), 30, "旧公式 120/4 = 30");
+        assert_eq!(
+            estimate_message_tokens(&message),
+            34,
+            "新公式 ceil(120*5/18) = 34"
+        );
+    }
 
     #[test]
     fn format_messages_basic() {
@@ -666,8 +716,11 @@ mod tests {
         messages.extend(tool_unit("new", "fresh result"));
         messages.extend(tool_unit("latest", "latest result"));
 
+        // 预算按**新单价**给的：两个新单元各 12 token，合计 24 刚好装得下。
+        // 旧单价下这两个单元是 10 + 11 = 21，所以历史上写的是 21；单价收紧后
+        // 21 只够一个，测试意图（验证按 token 而非单元数裁剪）需要同步放大。
         let compacted = build_compacted_messages(
-            &plan_compaction(&messages, 20_000, 21).expect("must compact"),
+            &plan_compaction(&messages, 20_000, 24).expect("must compact"),
             "summary",
         )
         .unwrap();

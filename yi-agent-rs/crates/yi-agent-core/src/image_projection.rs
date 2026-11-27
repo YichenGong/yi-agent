@@ -2,7 +2,7 @@
 //!
 //! 为什么需要它：网关按**字节**拒绝请求（413 `upstream_error`），而 auto-compact
 //! 按 **token** 触发（`compact_threshold`）。长会话里内联图片的 base64 可达几十
-//! MB，token 估算却按每张 1844 计（`compact::IMAGE_TOKEN_ESTIMATE`），两个口径
+//! MB，token 估算却按每张 1844 计（`token_estimate::IMAGE_TOKEN_ESTIMATE`），两个口径
 //! 相差约三个数量级，于是压缩永不触发、请求直接超限。
 //!
 //! 本模块只在**发送副本**上做投影：`Session` 持有的历史与落盘的 `.jsonl` 逐字
