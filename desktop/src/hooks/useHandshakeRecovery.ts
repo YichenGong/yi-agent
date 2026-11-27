@@ -9,6 +9,7 @@ import { parseSyncPlan } from "../lib/syncPlan";
 import { parseTheme } from "../lib/theme";
 import { parseFontScale } from "../lib/fontScale";
 import { watchmanFromSettings } from "../lib/watchman";
+import { dynamicIslandFromSettings } from "../lib/dynamicIsland";
 import { resolveTagNames } from "../lib/threadTags";
 import { onboardingStatus } from "../lib/onboarding";
 import { readSelectedThread } from "../lib/selectedThread";
@@ -49,12 +50,25 @@ export interface HandshakeRecoveryDeps {
   setCurrentError: (msg: string) => void;
   setBuildKind: (v: "dev" | "nogit" | "release") => void;
   setLeadAgentEnabled: (v: boolean) => void;
-  /** 灵动岛开关（`flags/list` 里的 `dynamic_island`）。与组长开关同口径。 */
+  /**
+   * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。
+   *
+   * 它已经从 `yi-agent-flags` 毕业成 `preferences.json` 里的普通偏好，所以与
+   * 主题/值守同一趟 read 就能拿到，不再多发一次 `flags/list`。
+   */
   setIslandEnabled: (v: boolean) => void;
   /** 看板开关（`flags/list` 里的 `superpowers_kanban`）。同口径 fail-closed。 */
   setKanbanEnabled: (v: boolean) => void;
   /** 用户是否已拨过后台值守开关；拨过就不再被迟到的 read 覆盖。 */
   watchmanTouchedRef: React.MutableRefObject<boolean>;
+  /**
+   * 用户是否已拨过灵动岛开关。
+   *
+   * 与值守同一用途：重启重放握手时设置页可能已在屏上，read 在途期间用户拨下的
+   * 开关不能被这趟迟到的旧值悄悄拨回去。分开一个 ref 而不是复用值守那个：两者
+   * 是互不相干的开关，拨其中一个不该让另一个失去保护。
+   */
+  islandTouchedRef: React.MutableRefObject<boolean>;
   setWatchmanEnabled: (v: boolean) => void;
   force: (updater: (v: number) => number) => void;
   selectThread: (id: string, opts?: { forceResume?: boolean }) => Promise<void>;
@@ -105,6 +119,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setIslandEnabled,
     setKanbanEnabled,
     watchmanTouchedRef,
+    islandTouchedRef,
     setWatchmanEnabled,
     force,
     selectThread,
@@ -164,13 +179,14 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         } catch {
           setBuildKind("release");
         }
-        // 组长开关与灵动岛开关：与 `build/info` 同一时机读一次。失败按关处理
-        // （fail-closed），与 Rust 侧 `is_lead_agent_enabled(None)` /
-        // `is_enabled(None)` 同一口径。
+        // 组长开关与看板开关：与 `build/info` 同一时机读一次。失败按关处理
+        // （fail-closed），与 Rust 侧 `is_lead_agent_enabled(None)` 同一口径。
         // 局部量而不是直接读 state：`setLeadAgentEnabled` 要下一次渲染才生效，
         // 而本函数后面的补建循环就在**这一轮**里跑，读 state 拿到的还是 `null`。
+        //
+        // 灵动岛**不在这里**读：它已经从实验开关毕业成 `preferences.json` 里的
+        // 普通偏好，随下面 `ui/settings/read` 一起回来。
         let leadOn = false;
-        let islandOn = false;
         let kanbanOn = false;
         try {
           const flags = await globalReader.request<{
@@ -178,43 +194,18 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           }>("flags/list", {});
           const rows = flags.flags ?? [];
           leadOn = rows.find((f) => f.name === "lead_agent")?.enabled === true;
-          islandOn = rows.find((f) => f.name === "dynamic_island")?.enabled === true;
           kanbanOn = rows.find((f) => f.name === "superpowers_kanban")?.enabled === true;
         } catch {
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
-          islandOn = false;
           kanbanOn = false;
         }
         setLeadAgentEnabled(leadOn);
-        setIslandEnabled(islandOn);
         setKanbanEnabled(kanbanOn);
-        // 开关是开的时候必须让**壳**把浮窗建出来，不能指望壳自己的 `setup`。
-        //
-        // `setup` 里的建窗判定读的是**桌面壳**的 `yi_agent_flags::is_enabled`，
-        // 而上面这个 `islandOn` 来自 **sidecar** 的 `flags/list`。两者是两个
-        // 独立构建的二进制：构建类型不一致时（实测打包结果：
-        // `/Applications/yi-agent.app` 的壳是 release、随包 sidecar 是 dev），
-        // 壳侧恒为关 ⇒ 启动时不建窗，而前端恒为开 ⇒ 每帧模型都在「没有窗口」
-        // 那一支被静默丢掉。用户看到的就是「开关开着、任务在跑、岛有时候出现
-        // 有时候不出现」，只有手动拨一次开关（走 `island_set_enabled`）才会建。
-        //
-        // 幂等：`ensure_window` 见到窗口已存在就直接返回，重复握手没有副作用。
-        // 只在**本机**发：远端项目跑的是另一台机器的二进制，它报的开关描述的是
-        // 那台机器，拿它去建本机的窗口是错配。失败只记日志——浮窗是附加能力，
-        // 不该让握手失败。
-        if (islandOn && !isRemoteClient()) {
-          void (async () => {
-            try {
-              const { invoke } = await import("@tauri-apps/api/core");
-              await invoke("island_set_enabled", { enabled: true });
-            } catch {
-              // 浏览器环境（vitest / 纯 web）没有这条命令，静默跳过。
-            }
-          })();
-        }
         const settings = await client.request<{
           theme?: unknown;
+          /** 灵动岛开关：已从实验开关毕业成普通偏好（缺省关）。 */
+          dynamic_island_enabled?: unknown;
           resident_daemon_watchman_enabled?: unknown;
           /** 通用化之前的旧字段名：旧宿主仍只回它。 */
           board_watchman_enabled?: unknown;
@@ -253,6 +244,32 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           setWatchmanEnabled(
             watchmanFromSettings(settings as Record<string, unknown>),
           );
+        }
+        // 灵动岛：同一趟 read 里就有 `dynamic_island_enabled`，缺省关（fail-closed）。
+        // 只在用户还没拨过开关时采纳——重启重放握手时面板可能已在屏上。
+        if (!islandTouchedRef.current) {
+          const islandOn = dynamicIslandFromSettings(
+            settings as Record<string, unknown>,
+          );
+          setIslandEnabled(islandOn);
+          // 开关是开的时候必须让**壳**把浮窗建出来，不能指望壳自己的 `setup`。
+          //
+          // 壳在启动时按 `preferences.json` 建窗，但两种情形它建不出来：窗口在
+          // 运行中被销毁过（用户拨关过一次），或者重连恢复时前端才发现开关是开
+          // 的。这一步是自愈，幂等：`ensure_window` 见到窗口已存在直接返回。
+          //
+          // 只在**本机**发：远端项目跑的是另一台机器的二进制，浮窗属于用户面前
+          // 这台机器。失败只记日志——浮窗是附加能力，不该让握手失败。
+          if (islandOn && !isRemoteClient()) {
+            void (async () => {
+              try {
+                const { invoke } = await import("@tauri-apps/api/core");
+                await invoke("island_set_enabled", { enabled: true });
+              } catch {
+                // 浏览器环境（vitest / 纯 web）没有这条命令，静默跳过。
+              }
+            })();
+          }
         }
         // 标签显示名：服务端只回用户覆盖项，与默认名合并成完整 6 键。
         setTagNames(
