@@ -398,13 +398,19 @@ async fn session_delegation_lifecycle_delayed_old_tool_cannot_borrow_new_turn() 
     );
 }
 
-/// A replacement driver is admitted only after the previous execution is proven/// A replacement driver is admitted only after the previous execution is proven
-/// stopped, and the proof has to name *that* execution and fence.
+/// A replacement driver takes over silently, and the replaced driver's binding
+/// stops being usable the moment the new epoch is committed.
 ///
-/// This is the other half of "a settled conversation may always delegate": it may,
-/// but not by pretending the work of the previous driver ended when it did not.
+/// Two facts have to hold together, and neither is enough alone:
+///
+/// * The replacement is admitted even though the old driver left an unsettled
+///   execution: a crashed frontend must not lock its conversation out forever,
+///   and the old execution's stop can never be proven from a later process.
+/// * The old driver does **not** get a second life. Its binding names the previous
+///   `binding_epoch`, so every control request it sends is refused as
+///   `StaleBinding` -- in-process exclusivity survives the silent takeover.
 #[test]
-fn session_delegation_lifecycle_a_driver_is_replaced_only_with_a_stop_proof() {
+fn session_delegation_lifecycle_a_driver_takes_over_silently_and_the_old_binding_is_stale() {
     use yi_agent_lifecycle::foreground::{EvidenceSource, ForegroundFence, RootRef, StopEvidence};
 
     let directory = tempfile::tempdir().unwrap();
@@ -415,8 +421,6 @@ fn session_delegation_lifecycle_a_driver_is_replaced_only_with_a_stop_proof() {
     let secret = SecretCapability::new("resume-stop-proof");
     let root = conversation_root(&daemon, &workspace, "thread-stop-proof");
     let attachment = attach_container(&root, &secret, "op-attach", true);
-    let session_id = attachment.session_id.clone();
-    let root_id = attachment.root_id.clone();
     let mut first = SessionHost::new(
         Arc::clone(&root),
         SessionIdentity::Embedded(secret.clone()),
@@ -428,38 +432,56 @@ fn session_delegation_lifecycle_a_driver_is_replaced_only_with_a_stop_proof() {
     let execution = first
         .register_execution("turn-first")
         .expect("the first driver registers its execution");
+    let first_fence = first.binding_fence().expect("a prepared binding");
 
-    // A second host with no proof must not take over: an unaccounted execution
-    // is not the same thing as one that stopped.
+    // A second host with no stop proof takes over anyway. The daemon clears the
+    // replaced driver's unsettled rows inside the same CAS transaction that
+    // advances the epoch, so there is nothing left to prove.
     let mut second = SessionHost::new(
         Arc::clone(&root),
         SessionIdentity::Embedded(secret.clone()),
         None,
         attachment,
     );
-    match second.prepare("op-prepare-second") {
+    second
+        .prepare("op-prepare-second")
+        .expect("a replacement must take over even when the old execution is unsettled");
+    let second_fence = second.binding_fence().expect("a prepared binding");
+    assert!(
+        second_fence.binding_epoch > first_fence.binding_epoch,
+        "the takeover must advance the binding epoch, got {} -> {}",
+        first_fence.binding_epoch,
+        second_fence.binding_epoch
+    );
+
+    // The superseded driver is not merely "an old epoch": the turn it opens is
+    // refused with the one code a client branches on. That refusal is what keeps
+    // in-process exclusivity -- two drivers may exist, but only one holds the
+    // live binding.
+    match first.begin_turn("turn-after-takeover") {
+        Ok(_) => panic!("a replaced driver must not open a turn"),
         Err(SessionClientError::Rejected(failure)) => assert_eq!(
             failure.code,
-            SessionFailureCode::StopUnproven,
-            "an unproven execution must block the replacement, got {failure:?}"
+            SessionFailureCode::StaleBinding,
+            "a replaced driver must not open a turn, got {failure:?}"
         ),
-        other => panic!("a replacement without proof must be refused, got {other:?}"),
+        Err(other) => panic!("a replaced driver must not open a turn, got {other:?}"),
     }
-
-    // The proof has to name the right fence: a well-formed record about some
-    // other generation proves nothing about this one.
-    let fence = first.binding_fence().expect("a prepared binding");
-    let evidence = StopEvidence {
-        evidence_id: "evidence-1".into(),
+    // And the proof it would like to file is refused too. The host control stream
+    // answers an unrecognised binding with a redacted `conflict` at open
+    // (`ipc/daemon.rs`), so the code is not `StaleBinding`; what matters is that a
+    // replaced driver cannot retire the new driver's epoch.
+    let stale_evidence = StopEvidence {
+        evidence_id: "evidence-stale".into(),
         fence: ForegroundFence {
             root: RootRef {
-                session_id: session_id.clone(),
-                root_id: root_id.clone(),
+                session_id: first_fence.root.session_id.clone(),
+                root_id: first_fence.root.root_id.clone(),
                 attempt_id: execution.attempt_id.clone(),
             },
-            generation: "not-this-generation".into(),
-            binding_epoch: fence.binding_epoch,
-            driver_epoch: fence.driver_epoch,
+            generation: first_fence.generation.clone(),
+            binding_epoch: first_fence.binding_epoch,
+            driver_epoch: first_fence.driver_epoch,
         },
         execution: execution.clone(),
         attempt_id: execution.attempt_id.clone(),
@@ -468,38 +490,44 @@ fn session_delegation_lifecycle_a_driver_is_replaced_only_with_a_stop_proof() {
         tools_stopped: true,
         process_identity: None,
     };
-    match first.record_stopped(evidence) {
-        Err(SessionClientError::Rejected(failure)) => assert_eq!(
-            failure.code,
-            SessionFailureCode::StaleBinding,
-            "evidence about another fence must be refused, got {failure:?}"
-        ),
-        other => panic!("a foreign stop proof must be refused, got {other:?}"),
-    }
+    assert!(
+        first.record_stopped(stale_evidence).is_err(),
+        "a replaced driver must not be able to file a stop proof"
+    );
 
-    // And the honest proof is accepted.
-    let evidence = StopEvidence {
-        evidence_id: "evidence-2".into(),
+    // The driver that won the epoch is unaffected: it opens a turn and can file
+    // the proof for an execution of its own.
+    let second_turn = second
+        .begin_turn("turn-second")
+        .expect("the new driver opens a turn");
+    let second_execution = second
+        .register_execution("turn-second")
+        .expect("the new driver registers its execution");
+    second
+        .finish_turn(&second_turn)
+        .expect("turn-second closes");
+    let second_evidence = StopEvidence {
+        evidence_id: "evidence-second".into(),
         fence: ForegroundFence {
             root: RootRef {
-                session_id: session_id.clone(),
-                root_id: root_id.clone(),
-                attempt_id: execution.attempt_id.clone(),
+                session_id: second_fence.root.session_id.clone(),
+                root_id: second_fence.root.root_id.clone(),
+                attempt_id: second_execution.attempt_id.clone(),
             },
-            generation: fence.generation.clone(),
-            binding_epoch: fence.binding_epoch,
-            driver_epoch: fence.driver_epoch,
+            generation: second_fence.generation.clone(),
+            binding_epoch: second_fence.binding_epoch,
+            driver_epoch: second_fence.driver_epoch,
         },
-        execution,
-        attempt_id: "attempt-1".into(),
+        execution: second_execution,
+        attempt_id: "attempt-second".into(),
         source: EvidenceSource::Host,
         joined: true,
         tools_stopped: true,
         process_identity: None,
     };
-    first
-        .record_stopped(evidence)
-        .expect("the host's own proof is recorded");
+    second
+        .record_stopped(second_evidence)
+        .expect("the current driver's own proof is recorded");
 }
 
 /// The long-lived resume secret must never reach anything the daemon, a log or a
@@ -931,13 +959,15 @@ fn session_delegation_lifecycle_a_new_host_after_a_frontend_restart_delegates() 
     );
 }
 
-/// The honest refusal: a host that died with its turn still open leaves a
-/// `starting` row, and a new host must not pass that off as stopped.
+/// A host that died with its turn still open leaves a `starting` row; the next
+/// driver is admitted anyway and delegates normally.
 ///
-/// The spec is explicit here (7.2): an unproven old execution blocks the new
-/// writer, and a missing record is not a stop proof.
+/// The old execution cannot be *proven* stopped from a later process -- proving it
+/// needs a live binding for its fence, and that process is gone. So the fact that
+/// it is unproven must not be a lockout: the takeover clears the unsettled row
+/// instead of waiting for a proof that can never arrive.
 #[test]
-fn session_delegation_lifecycle_an_unproven_restart_is_refused_not_guessed() {
+fn session_delegation_lifecycle_a_crashed_restart_takes_over_and_delegates() {
     let directory = tempfile::tempdir().unwrap();
     let daemon = daemon_in(&directory);
     let workspace = directory.path().join("project");
@@ -966,17 +996,29 @@ fn session_delegation_lifecycle_an_unproven_restart_is_refused_not_guessed() {
     let restarted = conversation_root(&daemon, &workspace, "thread-crashed");
     let adopted = attach_container(&restarted, &secret, "op-attach-2", false);
     let mut second = SessionHost::new(restarted, SessionIdentity::Embedded(secret), None, adopted);
-    let error = second
+    second
         .prepare("op-prepare-2")
-        .expect_err("an unproven old execution must block the new driver");
-    match error {
-        SessionClientError::Rejected(failure) => assert_eq!(
-            failure.code,
-            SessionFailureCode::StopUnproven,
-            "the refusal must name the missing stop proof, got {failure:?}"
-        ),
-        other => panic!("a stop-unproven restart must be a daemon refusal, got {other:?}"),
-    }
+        .expect("an unproven old execution must not block the next driver");
+    let turn = second.begin_turn("turn-2").expect("a turn opens");
+    let response = turn
+        .send(|handle, turn| IpcRequest::SpawnApplicationChild {
+            session_id: handle.session_id.clone(),
+            parent_task_id: handle.task_id.clone(),
+            capability: handle.capability.clone(),
+            objective: "after a crashed frontend".into(),
+            mode: None,
+            model: None,
+            workdir: None,
+            thread_id: None,
+            sandbox: None,
+            fork_token: None,
+            session_turn: Some(turn.clone()),
+        })
+        .expect("the daemon answers");
+    assert!(
+        matches!(response, IpcResponse::TaskSpawned { .. }),
+        "a driver that took over from a crash must delegate again, got {response:?}"
+    );
 }
 
 /// A stop proof built the way the app-server builds one: host-reported, joined,
