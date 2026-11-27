@@ -934,6 +934,16 @@ async fn session_delegation_lifecycle_host_reported_stop_unblocks_the_next_drive
         )
         .expect("the host's own proof is recorded");
 
+    assert!(
+        coordinator
+            .repository_for_test()
+            .expect("coordinator repository")
+            .unsettled_session_host_executions(&attached.root_task_id)
+            .unwrap()
+            .is_empty(),
+        "recording a valid host stop proof must settle the execution row before takeover"
+    );
+
     coordinator
         .prepare_session(PrepareSession {
             root,
