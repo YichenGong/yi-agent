@@ -192,7 +192,10 @@ where
         let mut session = yi_agent_core::Session::new();
         // 恢复上次用量,使 auto-compact 在恢复后的首轮即生效(与 RPC resume 同源)。
         if let Some(usage) = &loaded.usage {
-            session.set_last_input_tokens(Some(usage.input_tokens));
+            session.set_last_input_tokens(Some(
+                usage.prompt_total_tokens.unwrap_or(usage.input_tokens),
+            ));
+            session.set_last_output_tokens(Some(usage.output_tokens));
         }
         session.replace_messages(loaded.messages);
 

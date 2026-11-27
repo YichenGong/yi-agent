@@ -39,6 +39,8 @@ struct UsageSnapshot {
     output_tokens: u32,
     cache_creation_input_tokens: u32,
     cache_read_input_tokens: u32,
+    /// `input_tokens` 是否不含缓存命中（Anthropic 原生为 true）。
+    input_tokens_exclude_cache: bool,
 }
 
 impl UsageSnapshot {
@@ -66,6 +68,7 @@ impl UsageSnapshot {
             self.output_tokens = usage.output_tokens;
             self.cache_creation_input_tokens = usage.cache_creation_input_tokens.unwrap_or(0);
             self.cache_read_input_tokens = usage.cache_read_input_tokens.unwrap_or(0);
+            self.input_tokens_exclude_cache = usage.input_tokens_exclude_cache;
         } else {
             // 同一次调用的后续事件:只覆盖事件携带的字段。
             if usage.output_tokens > 0 {
@@ -77,6 +80,9 @@ impl UsageSnapshot {
             if let Some(v) = usage.cache_read_input_tokens {
                 self.cache_read_input_tokens = v;
             }
+            // 严禁直接赋值：Anthropic `message_delta` 的标记是 false，
+            // 覆盖会把 `message_start` 的 true 冲掉。
+            self.input_tokens_exclude_cache |= usage.input_tokens_exclude_cache;
         }
     }
 }
@@ -214,6 +220,14 @@ impl Translator {
             output_tokens: self.usage.output_tokens,
             cache_creation_input_tokens: self.usage.cache_creation_input_tokens,
             cache_read_input_tokens: self.usage.cache_read_input_tokens,
+            prompt_total_tokens: if self.usage.input_tokens_exclude_cache {
+                self.usage
+                    .input_tokens
+                    .saturating_add(self.usage.cache_read_input_tokens)
+                    .saturating_add(self.usage.cache_creation_input_tokens)
+            } else {
+                self.usage.input_tokens
+            },
             total_input_tokens: totals.input_tokens,
             total_output_tokens: totals.output_tokens,
             total_cache_creation_input_tokens: totals.cache_creation_input_tokens,
@@ -1672,6 +1686,78 @@ mod tests {
             } => {
                 assert_eq!(*cache_creation_input_tokens, 0);
                 assert_eq!(*cache_read_input_tokens, 0);
+            }
+            other => panic!("expected TokenUsage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anthropic_split_events_still_derive_a_full_prompt_total() {
+        let mut t = translator();
+        // message_start：input 不含缓存，标记为 true。
+        let _ = t.on_event(AgentEvent::Usage {
+            model: "m".into(),
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 0,
+                cache_creation_input_tokens: Some(7),
+                cache_read_input_tokens: Some(900),
+                reasoning_tokens: None,
+                input_tokens_exclude_cache: true,
+            },
+        });
+        // message_delta：只带 output，标记为 false。
+        let out = t.on_event(AgentEvent::Usage {
+            model: "m".into(),
+            usage: TokenUsage {
+                input_tokens: 0,
+                output_tokens: 42,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+                reasoning_tokens: None,
+                input_tokens_exclude_cache: false,
+            },
+        });
+        match &out[0] {
+            Notification::TokenUsage {
+                input_tokens,
+                prompt_total_tokens,
+                output_tokens,
+                ..
+            } => {
+                assert_eq!(*input_tokens, 100, "计费口径不变");
+                assert_eq!(
+                    *prompt_total_tokens, 1007,
+                    "上下文口径必须是三项之和，且不被后到事件冲回 false"
+                );
+                assert_eq!(*output_tokens, 42);
+            }
+            other => panic!("expected TokenUsage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn openai_prompt_total_equals_input_tokens() {
+        let mut t = translator();
+        let out = t.on_event(AgentEvent::Usage {
+            model: "m".into(),
+            usage: TokenUsage {
+                input_tokens: 1234,
+                output_tokens: 5,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(600),
+                reasoning_tokens: None,
+                input_tokens_exclude_cache: false,
+            },
+        });
+        match &out[0] {
+            Notification::TokenUsage {
+                prompt_total_tokens,
+                input_tokens,
+                ..
+            } => {
+                assert_eq!(*prompt_total_tokens, 1234);
+                assert_eq!(*input_tokens, 1234);
             }
             other => panic!("expected TokenUsage, got {other:?}"),
         }

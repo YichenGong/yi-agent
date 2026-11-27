@@ -828,6 +828,7 @@ async fn resume_append_cold_restores_the_same_thread_and_history() {
             output_tokens: 7,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
         },
     );
 
@@ -920,6 +921,7 @@ async fn resume_append_cold_applies_the_restored_usage_to_the_built_agent() {
             output_tokens: 6,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
         },
     );
 
@@ -1270,6 +1272,7 @@ async fn resume_append_reports_a_busy_writer_lock() {
             output_tokens: 1,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
         },
     );
 
@@ -1462,6 +1465,7 @@ async fn resume_append_emits_thread_scoped_notifications_only() {
             output_tokens: 2,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
         },
     );
 
@@ -1552,6 +1556,7 @@ async fn resume_append_registers_the_thread_exactly_once() {
             output_tokens: 1,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
         },
     );
 
@@ -1700,6 +1705,7 @@ async fn managed_resume_append_without_env_refuses_degraded_delegation() {
             output_tokens: 1,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
         },
     );
     let mut store = yi_agent_subagent::managed_binding::RootAuthorityStore::new();
@@ -1771,6 +1777,7 @@ async fn resume_append_refuses_to_drop_an_injected_environment() {
             output_tokens: 1,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
         },
     );
 

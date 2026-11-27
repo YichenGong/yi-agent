@@ -3211,7 +3211,13 @@ fn route_event(
             registry.abort_all_running();
         }
         AgentEvent::Usage { model, usage } => {
-            statusbar.set_token_target(usage.input_tokens as u64, usage.output_tokens as u64);
+            // 上下文占用口径：Anthropic 原生通道的 `input_tokens` 不含缓存命中，
+            // 必须用派生值；OpenAI 系两者相等。`statusbar` 内部对 input 取 max，
+            // 因此 Anthropic 后续那条 `input_tokens == 0` 的 message_delta 不会闪回 0。
+            statusbar.set_token_target(
+                usage.prompt_total_tokens() as u64,
+                usage.output_tokens as u64,
+            );
             cost.record(model, usage);
         }
         AgentEvent::EstimatedPrefill(n) => {

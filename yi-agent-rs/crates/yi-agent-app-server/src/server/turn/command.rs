@@ -21,15 +21,10 @@ pub(crate) fn apply_session(
 ) {
     if let Some(s) = session {
         agent.set_session_messages(s.messages().to_vec());
-        // `set_session_messages` 只搬运消息,若不在此补写,resume 载入的
-        // `last_input_tokens` 会在live 句柄上归零,使上面的注释承诺的
-        // 「resume 后首轮 auto-compact 即生效」落空(`maybe_auto_compact`
-        // 读到 `None` 直接短路)。句柄仍是同一个 Arc,只是补一个字段。
-        agent
-            .session_handle()
-            .lock()
-            .unwrap()
-            .set_last_input_tokens(s.last_input_tokens());
+        // `set_session_messages` 只搬消息；用量基线必须一起搬，否则 resume 载入的
+        // 判据在 live 句柄上归零，`maybe_auto_compact` 首轮直接短路（读到 `None`）。
+        // 三项追踪（prompt 总量 / output / 本地估算）同源搬运，句柄仍是同一个 Arc。
+        agent.session_handle().lock().unwrap().adopt_token_state(&s);
     }
 }
 /// Carry the live-settings bindings from `source` onto a freshly rebuilt agent.
@@ -81,15 +76,15 @@ pub(crate) async fn apply_session_command(
         }
         SessionCommand::Clear { reply } => {
             agent.set_session_messages(Vec::new());
-            // `set_session_messages` 只换消息,不碰 `last_input_tokens`;若不在此清零,
-            // 清空后仍留着一个陈旧的(可能很大的)计数,`maybe_auto_compact` 会在下一轮
-            // 立刻误触发一次压缩。旧实现换的是全新 `Session`(计数为 `None`),这里补回
-            // 那个语义——与 CLI 的 `/clear` 路径一致。
+            // `set_session_messages` 只换消息，不碰三项用量追踪；若不在此清零，
+            // 清空后仍留着一个陈旧的（可能很大的）计数，`maybe_auto_compact` 会在
+            // 下一轮立刻误触发一次压缩。旧实现换的是全新 `Session`（计数为 `None`），
+            // 这里补回那个语义——与 CLI 的 `/clear` 路径一致。
             agent
                 .session_handle()
                 .lock()
                 .unwrap()
-                .set_last_input_tokens(None);
+                .clear_token_tracking();
             let truncate = store.truncate(thread_id);
             if let Err(e) = &truncate {
                 eprintln!("[app-server] failed to truncate thread log {thread_id}: {e}");
@@ -163,14 +158,14 @@ pub(crate) async fn apply_session_command(
                     // any `CallerContext` bound to it — stays valid.
                     agent.set_session_messages(compacted.messages().to_vec());
                     // The replaced session used to be brand new, so its token
-                    // count meant "no measurement yet". Keep that: a stale
+                    // tracking meant "no measurement yet". Keep that: a stale
                     // pre-compaction count would re-trigger auto-compaction on
                     // the very next turn.
                     agent
                         .session_handle()
                         .lock()
                         .unwrap()
-                        .set_last_input_tokens(None);
+                        .clear_token_tracking();
                     CompactOutcome::Compacted
                 }
                 Ok(None) => CompactOutcome::NotReduced,

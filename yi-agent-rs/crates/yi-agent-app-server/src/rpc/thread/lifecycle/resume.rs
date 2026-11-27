@@ -118,7 +118,9 @@ pub(crate) async fn handle(
             let mut session = yi_agent_core::Session::new();
             // 恢复上次用量,使 auto-compact 在 resume 后的首轮即生效。
             if let Some(u) = &loaded.usage {
-                session.set_last_input_tokens(Some(u.input_tokens));
+                session
+                    .set_last_input_tokens(Some(u.prompt_total_tokens.unwrap_or(u.input_tokens)));
+                session.set_last_output_tokens(Some(u.output_tokens));
             }
             session.replace_messages(std::mem::take(&mut loaded.messages));
 
@@ -598,6 +600,7 @@ async fn replay_history(
                 output_tokens: u.output_tokens,
                 cache_creation_input_tokens: u.cache_creation_input_tokens,
                 cache_read_input_tokens: u.cache_read_input_tokens,
+                prompt_total_tokens: u.prompt_total_tokens.unwrap_or(u.input_tokens),
                 total_input_tokens: totals.input_tokens,
                 total_output_tokens: totals.output_tokens,
                 total_cache_creation_input_tokens: totals.cache_creation_input_tokens,

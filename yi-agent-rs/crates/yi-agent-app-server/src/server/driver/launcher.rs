@@ -683,7 +683,10 @@ where
                         .collect();
                     let mut restored = yi_agent_core::Session::new();
                     if let Some(usage) = &loaded.usage {
-                        restored.set_last_input_tokens(Some(usage.input_tokens));
+                        restored.set_last_input_tokens(Some(
+                            usage.prompt_total_tokens.unwrap_or(usage.input_tokens),
+                        ));
+                        restored.set_last_output_tokens(Some(usage.output_tokens));
                     }
                     restored.replace_messages(loaded.messages);
                     // `apply_session` 而非 `with_session`:前者就地替换内容、保住 session

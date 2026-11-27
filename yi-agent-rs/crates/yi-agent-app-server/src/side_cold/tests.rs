@@ -73,6 +73,7 @@ fn seed_turn(store: &ThreadStore, id: &str, question: &str, answer: &str) {
                     output_tokens: 1,
                     cache_creation_input_tokens: 0,
                     cache_read_input_tokens: 0,
+                    prompt_total_tokens: None,
                 }),
                 usage_total: None,
                 messages,
