@@ -2443,6 +2443,77 @@ mod error_logging_tests {
         );
     }
 
+    /// A refusal is this daemon's own decision, not a fault, so it must not be
+    /// counted as an error.
+    ///
+    /// The field symptom: one client that could never be authorized retried
+    /// `AttachApplicationRoot` every 50ms for the whole 30s bring-up budget, and
+    /// every one of those ~600 refusals became its own ERROR line -- 556 of them
+    /// in a single 30-second trace file, which is what made a day of logs
+    /// unreadable. The refusal itself is correct and must keep its full cause;
+    /// only the severity was wrong.
+    #[test]
+    fn an_authority_refusal_is_logged_as_a_verdict_not_an_error() {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer = CapturedWriter(std::sync::Arc::clone(&captured));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let error = IpcError::Runtime(crate::runtime::RuntimeCoordinatorError::AuthorityDenied(
+            "client b701e68e holds no root authorization on this daemon".into(),
+        ));
+        log_request_failure("client-8", &error);
+
+        let logged = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("WARN"),
+            "an authority refusal is a verdict, so it must not be logged at ERROR: {logged}"
+        );
+        assert!(
+            !logged.contains("ERROR"),
+            "a refusal must not be counted as an error: {logged}"
+        );
+        assert!(
+            logged.contains("client-8"),
+            "the downgraded line must still name the request: {logged}"
+        );
+        assert!(
+            logged.contains("holds no root authorization"),
+            "the downgraded line must keep the whole cause: {logged}"
+        );
+    }
+
+    /// The downgrade must be narrow: only a refusal is a verdict.
+    ///
+    /// A wedged runtime that answers everything with `internal` used to leave no
+    /// trace at all, which is why this logging exists. If a refactor flattened
+    /// every failure to WARN, that defect would come back silently -- so the
+    /// boundary is pinned in both directions.
+    #[test]
+    fn a_real_failure_is_still_logged_at_error() {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer = CapturedWriter(std::sync::Arc::clone(&captured));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let error = IpcError::Repository(crate::repository::RepositoryError::TaskNotFound {
+            task: "task-4a11".into(),
+        });
+        log_request_failure("client-9", &error);
+
+        let logged = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("ERROR"),
+            "a failure that is not a verdict must stay at ERROR: {logged}"
+        );
+    }
+
     #[derive(Clone)]
     struct CapturedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 

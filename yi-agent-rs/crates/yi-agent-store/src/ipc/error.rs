@@ -110,7 +110,25 @@ pub(crate) fn error_response(error: &IpcError) -> IpcResponse {
 /// runtime that answers every request with `internal` leaves no trace, and the
 /// client can only report the opaque code. The full error goes here; the client
 /// still gets the stable code.
+///
+/// Severity follows the kind of answer, not the fact that it was a failure. A
+/// refusal (`authority_denied`) is this daemon's own verdict: it is correct, it
+/// is expected, and the client is supposed to act on it. Logging those at ERROR
+/// made a legitimate bounded retry unreadable -- one client polling every 50ms
+/// through a 30s bring-up budget wrote 556 ERROR lines about the same refusal
+/// into a single trace file, and the same shape accounted for essentially every
+/// ERROR line of that day. Everything else still is a defect and stays at ERROR.
 pub(crate) fn log_request_failure(request_id: &str, error: &IpcError) {
+    if ipc_error_code(error) == IpcErrorCode::AuthorityDenied {
+        // Still names the request and keeps the whole cause: the downgrade is
+        // about severity, never about losing what happened.
+        tracing::warn!(
+            request_id,
+            error = %error,
+            "request refused; the client acts on the stable error code"
+        );
+        return;
+    }
     tracing::error!(
         request_id,
         error = %error,

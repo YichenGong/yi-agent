@@ -18,6 +18,24 @@ use crate::binding::{RuntimeBinding, RuntimeHandle, is_liveness_error, is_stale_
 ///
 /// 修好运行时之后才走到这里，所以"再来一次"是真的可用；重点是先让调用方**检查**
 /// 上一次到底有没有发生，而不是闭着眼睛重放一个有副作用的请求。
+/// Whether a failed foreground request means the cached authority is no longer
+/// accepted, as opposed to the contract being unavailable here.
+///
+/// Only a refusal says that: `authority_denied` is the daemon answering about this
+/// credential. A transport failure says nothing about it (the request may never have
+/// arrived), and `Protocol` means the two ends disagree about the contract -- dropping
+/// a good capability because of either would turn a display problem into a conversation
+/// that has to re-broker for no reason.
+pub(crate) fn refused_the_cached_authority(
+    error: &crate::foreground::ForegroundClientError,
+) -> bool {
+    matches!(
+        error,
+        crate::foreground::ForegroundClientError::Rejected(failure)
+            if failure.code == yi_agent_lifecycle::foreground::ForegroundErrorCode::AuthorityDenied
+    )
+}
+
 pub(crate) fn ambiguous_delivery_hint() -> &'static str {
     "the runtime connection was replaced, but this request is not safe to replay: \
      it may already have been applied before the response was lost. The conversation \
@@ -967,6 +985,18 @@ impl ThreadRoot {
     /// `Ok(None)` means this runtime does not serve the contract; the caller keeps
     /// legacy semantics. The driver itself is returned so the host can open and close
     /// turns with it.
+    ///
+    /// A refusal (`authority_denied`) is treated as "this cached capability is no
+    /// longer the one the daemon accepts", and the entry is dropped so the next attach
+    /// re-brokers instead of replaying a credential that has already been answered. The
+    /// field symptom of not doing this: a conversation whose brokered capability had
+    /// gone stale bound, opened a turn and refreshed activity on *every* turn, was
+    /// refused all three times, and logged one `authority_denied` per request for the
+    /// life of the process -- the conversation kept working, so nothing else surfaced
+    /// the staleness. Revoking here is the same self-healing the attach path already
+    /// does for `no root authorization matches this capability`; a transport failure is
+    /// deliberately *not* treated this way, because it says nothing about the
+    /// credential.
     pub fn bind_foreground_driver(
         self: &Arc<Self>,
         authorization: RootAuthorization,
@@ -982,6 +1012,18 @@ impl ThreadRoot {
         ) {
             Ok(turn) => Ok(Some(turn)),
             Err(error) => {
+                if refused_the_cached_authority(&error)
+                    && let Some(context) = self.managed.as_ref()
+                {
+                    // By conversation, not by a hand-built key: a partial key matches
+                    // nothing and would leave the stale entry in place, making every
+                    // later turn fail identically.
+                    context.revoke_thread(&application_root_key(&self.thread_id));
+                    tracing::info!(
+                        thread_id = %self.thread_id,
+                        "daemon refused the brokered foreground authority; dropping it so the next attach re-brokers"
+                    );
+                }
                 tracing::debug!(%error, thread_id = %self.thread_id, "foreground driver unavailable");
                 Ok(None)
             }
@@ -1045,6 +1087,53 @@ mod tests {
     use crate::binding::RuntimeBinding;
     use yi_agent_core::subagent::task::WorkspaceLeaseId;
     use yi_agent_core::subagent::worker::WorkerWorkspace;
+
+    /// Only the daemon's own verdict may cost a conversation its brokered
+    /// capability.
+    ///
+    /// The field symptom this pins: a stale capability was refused on every turn,
+    /// and because nothing dropped it the same refusal repeated for the life of the
+    /// process. The fix is to re-broker -- but only on a refusal. A transport error
+    /// may mean the request never arrived, and a protocol disagreement says nothing
+    /// about the capability; dropping it there would cost a working conversation its
+    /// authority and force an unnecessary round trip.
+    #[test]
+    fn only_a_refusal_costs_the_conversation_its_cached_authority() {
+        use yi_agent_lifecycle::foreground::{ForegroundErrorCode, ForegroundFailure};
+
+        let refused = crate::foreground::ForegroundClientError::Rejected(ForegroundFailure::new(
+            ForegroundErrorCode::AuthorityDenied,
+            "the daemon refused the request",
+        ));
+        assert!(
+            refused_the_cached_authority(&refused),
+            "an authority refusal means this capability is no longer accepted"
+        );
+
+        let transport = crate::foreground::ForegroundClientError::Transport(
+            "connection reset mid-request".into(),
+        );
+        assert!(
+            !refused_the_cached_authority(&transport),
+            "a transport failure says nothing about the credential: the request may never have arrived"
+        );
+
+        let protocol = crate::foreground::ForegroundClientError::Protocol(
+            "unexpected response for a foreground request: invalid_state".into(),
+        );
+        assert!(
+            !refused_the_cached_authority(&protocol),
+            "a protocol disagreement is not the daemon refusing this capability"
+        );
+
+        let other_reason = crate::foreground::ForegroundClientError::Rejected(
+            ForegroundFailure::new(ForegroundErrorCode::StaleDriver, "the root moved on"),
+        );
+        assert!(
+            !refused_the_cached_authority(&other_reason),
+            "only authority_denied points at the credential; another refusal has its own remedy"
+        );
+    }
 
     fn fixed_binding() -> Arc<RuntimeBinding> {
         RuntimeBinding::fixed(RuntimeHandle {
