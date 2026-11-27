@@ -31,10 +31,21 @@ export const COLUMN_TITLES: Record<KanbanColumn, string> = {
 export interface KanbanCard {
   id: string;
   title: string;
+  /** 看板原始状态串（`awaiting_merge` / `merge_queued` / …），交互按它分流。 */
+  state: string;
   column: KanbanColumn;
   threadId?: string;
   /** 看板派生的展示角标：卡说 running 但会话没了。 */
   stale: boolean;
+  /** 看板说这张卡**正在**合并（`state == running` 且合并已启动）。 */
+  merging: boolean;
+  /**
+   * 合并队列里的位置，1 起算。
+   *
+   * 只有真正在等的 `merge_queued` 卡才有号；正在合并的那张不占号。缺失或非法
+   * （0 / 负数 / 小数 / 字符串）一律当没有，由界面回落成「合并排队中」。
+   */
+  mergeQueuePosition?: number;
 }
 
 /** 看板的 9 个状态 → 4 列。`pre_queued` 与 `queued` 同列：都还没进会话。 */
@@ -81,12 +92,25 @@ export function toCards(board: unknown): KanbanCard[] {
     const record = entry as Record<string, unknown>;
     const id = record.id;
     if (typeof id !== "string") continue;
+    const state = typeof record.state === "string" ? record.state : "";
+    // 队列号只认正整数：后端给 null 表示「不在队列」，而 0 / 负数 / 小数 /
+    // 字符串都只可能是契约漂移。与其把 `#0` 摆到用户面前，不如当成没有号。
+    const rawPosition = record.merge_queue_position;
+    const mergeQueuePosition =
+      typeof rawPosition === "number" &&
+      Number.isInteger(rawPosition) &&
+      rawPosition >= 1
+        ? rawPosition
+        : undefined;
     cards.push({
       id,
       title: titleOf(record, id),
-      column: columnForState(typeof record.state === "string" ? record.state : ""),
+      state,
+      column: columnForState(state),
       threadId: typeof record.thread_id === "string" ? record.thread_id : undefined,
       stale: record.stale === true,
+      merging: record.merging === true,
+      mergeQueuePosition,
     });
   }
   return cards;

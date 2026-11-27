@@ -15,6 +15,9 @@
  *    多等一秒难看得多。保留旧卡片，只给一条轻量提示（`syncNotice`）。
  * 6. 切换项目或关掉开关时**立即**清空 `payload` 与 `displayBoard`，绝不让上一个
  *    项目的卡片在新项目的板上闪一帧。
+ * 7. `refresh()` 是给「界面刚做过一个会改板子的动作」用的：取消待定定时器、
+ *    立刻读一次，然后照常重新计时。它与 `retryNow` 的区别在于**不带**
+ *    `retry: true`（那是绕过后端自愈冷却的排障动作），也不碰 `retrying`。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -223,5 +226,19 @@ export function useKanbanBoard({
     void run(true);
   }, []);
 
-  return { payload, displayBoard, syncNotice, retrying, retryNow };
+  /**
+   * 立即重读一次（不带 `retry: true`）。
+   *
+   * 用在「刚刚提交了一个会改板子的动作」之后：`run(false)` 会先取消待定定时器
+   * 再发请求，应答回来后照常排下一轮，所以不会因为手动刷新而多出并发读取。
+   * 它不表示「重新连接」，因此不碰 `retrying`——那是重试按钮的置灰状态。
+   */
+  const refresh = useCallback(() => {
+    if (!enabledRef.current) return;
+    const run = activeRunRef.current;
+    if (!run) return;
+    void run(false);
+  }, []);
+
+  return { payload, displayBoard, syncNotice, retrying, retryNow, refresh };
 }
