@@ -391,11 +391,19 @@
   **单跑对照（逐条实测）：** `cargo test -p yi-agent-app-server --lib -- <test_name>` 每条 **3/3 通过**（0.50~0.51s），带与不带继承的 `YI_AGENT_LOCAL_MANAGEMENT` 均通过。ws 用例的失败形态是 `transport error while waiting for the initialize response: Protocol(ResetWithoutClosingHandshake)`（`src/test_support.rs:54`）——握手期间对端连接被重置，典型的高负载下 accept/握手竞态，不是断言逻辑错。
   **触发形状：** 这些用例都真的开 ws 监听、走完整 initialize 握手或拉起 driver；全量时 1500+ 用例共享线程池，握手窗口被挤占即重置。**未做**：未加串行标记、未调超时。收敛应走独立串行 profile（`just ci` 之外的重集成入口），属独立决策。判定方法：全量红了先看失败集合是否与上一轮相同——相同才值得查代码。
 
-- [ ] P3 `yi-agent::managed_production_integration quitting_one_frontend_leaves_the_others_work_running` 在全量并发下偶发失败（2026-11-26 发现）。
+- [x] P3 `yi-agent::managed_production_integration quitting_one_frontend_leaves_the_others_work_running` 在全量并发下偶发失败（2026-11-26 发现，2026-11-27 修复）。
   **定性：测试自身的判别缺口，不是产品缺陷。** 失败断言是 `quitting the TUI reclaimed the headless run's work`，但同一份失败消息里已经带着反证：`run's own reclaim=Some(PersistedReclaim { client_run_id: "run:86674:…", stopped: true })`，且 `run process alive=true`。
   **语义依据（怎么读那条反证）：** `PersistedReclaim::client_run_id` 记的是**发起释放的那个 client**，不是「谁的活被回收」——`ClientLeases::release(&grant)` 走 `begin_client_reclaim(client)`，再用 `ProcessOwner::frontend(client)` 去停（`yi-agent-supervisors/src/lifecycle/reclaim.rs:342`、`:407`、`:428`）。所以 `client_run_id` 以 `run:` 开头就等价于「run 自己释放了自己的活」，正是该测试注释里点名要**排除**的第二种情况（「its own frontend releasing」）。
   **代码缺口：** `crates/yi-agent/tests/managed_production_integration.rs:1605-1610` 把 `run_alive` 与 `run_reclaim` 算出来**只拼进错误消息**，从未参与判断；注释写着「Before blaming the TUI … rule out the two ways the run could have stopped it itself」，实现里却没有这道排除。负载高时 headless run 先跑完回合、自行释放租约，断言就把它误判成被 TUI 抢走。
   **实测证据：** ① 单独跑该用例 3/3 通过（约 14.5s）；② 单独跑整个 `managed_production_integration` 二进制 3/3 通过；③ 全量 6723 个用例并发跑 5 轮：3 轮全绿、2 轮只红这一条（每次都是同一用例，形态一致）；④ 与本轮看板内建改动无关：`git diff 42ecc723 HEAD -- crates/yi-agent/tests/ crates/yi-agent/src/frontend_runtime_lease.rs crates/yi-agent-runtime/` 为空，该测试文件最后一次修改来自更早的 `6bcb34df`。
+  **已修复（2026-11-27）：** 把这道排除真正写进判据。`run_stopped_itself = !run_alive || run_reclaim.stopped`，断言改为「run 的进程还在 **或** run 自己停了」；两个事实此前只拼进错误消息，现在参与判决（`crates/yi-agent/tests/managed_production_integration.rs:1616`）。
+  **判别性证据（确定性，不靠负载）：** 在 `terminal.quit()` 之前插入一次 `wait_for_reclaim(runtime_dir, "run:", 90s)`，强制让 headless run 先自行跑完并释放——实测输出 `EXPERIMENT early run reclaim stopped=Some(true)`，即「run 自己释放」这一分支被稳定构造出来。同一场景下：
+  - **守卫生效**：修复后的断言 PASS（47.3s）；
+  - **变异即红**：把 `run_stopped_itself` 改成常量 `false`（回到修复前只比 pid）→ FAIL，且失败文本为 `run's own reclaim=Some(PersistedReclaim { client_run_id: "run:35554:…", stopped: true })`、`run process alive=true`，与线上 `just ci` 偶发的报错逐字同型。
+  两次只差这一行判据，排除并发与顺序解释。
+  **回归：** `cargo nextest run --all-features -p yi-agent --test managed_production_integration` **32/32 passed**；`cargo clippy -p yi-agent --all-targets --all-features -- -D warnings` 干净、`cargo fmt --all -- --check` 通过。
+  **未做：** 未调整任何等待预算、未加串行标记、未改 guardian 与 reclaim 的产品代码——这条从头到尾都是测试自己的判别缺口。
+
   **已知边界：** 只影响 `just ci` 的判断结果（偶尔判红），不影响产品行为；看板派发链路与三个 `yi-agent-kanban-*` crate **零依赖**于此路径（`Cargo.toml` 里不引用 `yi-agent-supervisors`/`-store`/`-runtime`），看板 614 个测试与 app-server driver 98 个测试独立全绿，故看板功能不受影响。
   **待修方向（未在本次实施）：** 在断言前用 `run_reclaim` 做实际分支——若 `client_run_id` 以 `run:` 开头且 `stopped`，则视为 run 自行释放，跳过「被抢」断言（或改为断言该记录存在且 TUI 的记录只停了自己）；同时把 `run_alive` 纳入判据。属测试改动，产品语义不动。
 - [x] 托管运行时上 `spawn_agent` / `wait_agent` 完全不工作（用户报告「subagent 不工作」，要求端到端修到功能正常）。**七个独立缺陷串在同一条链上**：任何一个单独存在都足以让委派失败，且多数被上游错误掩盖成一句无关的提示，所以只修其中一个不会让功能变好。
