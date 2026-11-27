@@ -352,13 +352,22 @@ pub fn instance_home_from_env(
 pub fn runtime_directory(project: &Path) -> PathBuf {
     match std::env::var_os("YI_AGENT_RUNTIME_DIR").filter(|value| !value.is_empty()) {
         Some(override_dir) => PathBuf::from(override_dir),
-        // A linked worktree resolves to its main checkout, so every worktree of
-        // one repository shares a single runtime -- and with it the guardian,
-        // the daemon and the frontend lease the desktop already holds.
-        None => runtime_project_root(project)
-            .join(".yi-agent")
-            .join("runtime"),
+        None => default_runtime_directory(project),
     }
+}
+
+/// [`runtime_directory`] with the environment left out of it.
+///
+/// Exists so a caller that resolves the override itself (the supervisor, which
+/// must expand a manifest placeholder from an explicitly passed value) still
+/// shares this one rule for the directory itself.
+pub fn default_runtime_directory(project: &Path) -> PathBuf {
+    // A linked worktree resolves to its main checkout, so every worktree of one
+    // repository shares a single runtime -- and with it the guardian, the daemon
+    // and the frontend lease the desktop already holds.
+    runtime_project_root(project)
+        .join(".yi-agent")
+        .join("runtime")
 }
 
 /// The guardian's control socket for a runtime directory.
