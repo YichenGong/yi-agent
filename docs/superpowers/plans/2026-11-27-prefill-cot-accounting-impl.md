@@ -65,7 +65,7 @@
   - `pub fn estimate_messages_tokens(messages: &[Message]) -> usize`
   - `pub fn estimate_request_tokens(req: &ProviderRequest) -> usize`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `token_estimate.rs` 末尾写（此时文件里只有 `//!` 注释和这些测试，模块尚未实现）：
 
@@ -238,12 +238,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib token_estimate`
 Expected: 编译失败 `error[E0433]: failed to resolve: use of undeclared crate or module`（因为 `lib.rs` 还没登记模块）。
 
-- [ ] **Step 3: 写实现**
+- [x] **Step 3: 写实现**
 
 `yi-agent-rs/crates/yi-agent-core/src/token_estimate.rs` 顶部替换为：
 
@@ -343,7 +343,7 @@ pub fn estimate_request_tokens(req: &ProviderRequest) -> usize {
 }
 ```
 
-- [ ] **Step 4: 在 `lib.rs` 登记模块**
+- [x] **Step 4: 在 `lib.rs` 登记模块**
 
 `yi-agent-rs/crates/yi-agent-core/src/lib.rs` 把 `pub mod thinking;` 之后插入一行（保持字母序）：
 
@@ -360,12 +360,12 @@ pub use token_estimate::{
 };
 ```
 
-- [ ] **Step 5: 跑测试确认通过**
+- [x] **Step 5: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib token_estimate`
 Expected: 7 个测试全 PASS。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
@@ -385,7 +385,7 @@ git commit -m "feat(core): add a single calibrated token estimator"
 - Consumes: Task 1 的 `crate::token_estimate::{estimate_message_tokens, estimate_block_tokens, IMAGE_TOKEN_ESTIMATE}`。
 - Produces: `compact::plan_compaction` / `compact_session` 签名与 `CompactionPlan` 访问器**不变**；`compact::IMAGE_TOKEN_ESTIMATE` 不再存在（外部引用已在前一任务迁走）。
 
-- [ ] **Step 1: 写失败测试（保留集合不变大）**
+- [x] **Step 1: 写失败测试（保留集合不变大）**
 
 在 `compact.rs` 的 `mod tests` 里追加：
 
@@ -475,7 +475,7 @@ git commit -m "feat(core): add a single calibrated token estimator"
     }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib compact::tests::a_pure_ascii_line_is_priced_higher_than_the_old_four_chars_rule`
 Expected: FAIL —— `left: 30, right: 30`（旧 `div_ceil(4)` 常数下 `estimate_message_tokens("a"*120)` 正好是 30，`new > 30` 不成立）。这条失败是本次迁移的**唯一目的**，方向明确。
@@ -483,7 +483,7 @@ Expected: FAIL —— `left: 30, right: 30`（旧 `div_ceil(4)` 常数下 `estim
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib compact::tests::stricter_prices_never_retain_more_user_messages`
 Expected: PASS（旧=旧，断言自然成立）。这条是迁移后防止「保留集合变大」的回归闸，不在迁移前失败。
 
-- [ ] **Step 3: 删私有实现，改用新模块**
+- [x] **Step 3: 删私有实现，改用新模块**
 
 `compact.rs` 删除第 73-103 行的 `estimate_text_tokens` / `estimate_block_tokens` / `estimate_message_tokens` 三个函数，以及第 38 行的 `pub const IMAGE_TOKEN_ESTIMATE: usize = 1844;`（连同它上面的文档注释）。文件顶部 `use` 区加：
 
@@ -509,11 +509,11 @@ pub use crate::token_estimate::IMAGE_TOKEN_ESTIMATE;
 
 Step 1 的两条测试**原样保留，不需要改一个字**——它们只依赖 `estimate_message_tokens` 这个名字，迁移后自动指向新模块的实现。
 
-- [ ] **Step 4: 更新 `image_projection.rs` 的文档引用**
+- [x] **Step 4: 更新 `image_projection.rs` 的文档引用**
 
 第 5 行把 ``（`compact::IMAGE_TOKEN_ESTIMATE`）`` 改为 ``（`token_estimate::IMAGE_TOKEN_ESTIMATE`）``。
 
-- [ ] **Step 5: 修既有测试 `retained_tool_suffix_uses_token_budget_not_unit_count` 的预算**
+- [x] **Step 5: 修既有测试 `retained_tool_suffix_uses_token_budget_not_unit_count` 的预算**
 
 **这是本次迁移唯一一处「存量测试必须改数字」的地方**（已实测：不改则 `compact::tests` 21 通过 / 1 失败）。该测试用 `plan_compaction(&messages, 20_000, 21)` 验证「按 token 而非单元数裁剪工具后缀」，注释里的 21 是**旧单价**下两个单元（10 + 11）之和。单价收紧后这两个单元变成 12 + 12，21 只够装一个，断言从 `["new","latest"]` 退化成 `["latest"]`。
 
@@ -532,7 +532,7 @@ Step 1 的两条测试**原样保留，不需要改一个字**——它们只依
 
 **判定依据（别用「差不多就行」糊过去）：** `tool_unit("new", "fresh result")` 在新单价下是 `8 + 4 = 12`，`tool_unit("latest","latest result")` 是 `8 + 4 = 12`。24 是能同时容纳两者并排除 231 token 的 `old` 单元的最小值。若你想验证这一点，把 24 换成 23 再跑一次，应当失败。
 
-- [ ] **Step 6: 跑测试确认通过**
+- [x] **Step 6: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib compact::`
 Expected: 全 PASS（含新增的 `stricter_prices_never_retain_more_user_messages` 与 `a_pure_ascii_line_is_priced_higher_than_the_old_four_chars_rule`）。
@@ -540,7 +540,7 @@ Expected: 全 PASS（含新增的 `stricter_prices_never_retain_more_user_messag
 Run: `cd yi-agent-rs && cargo build -p yi-agent-core`
 Expected: 无 `unused import` 警告（若报了，说明 `compact.rs` 顶部多导入了 `estimate_block_tokens`——它只该出现在 `mod tests` 里）。此时 `agent.rs` 仍通过临时重导出编译。
 
-- [ ] **Step 7: 提交**
+- [x] **Step 7: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
@@ -561,7 +561,7 @@ git commit -m "refactor(core): make compaction use the shared token estimator"
 - Consumes: `crate::token_estimate::estimate_request_tokens`、`crate::token_estimate::IMAGE_TOKEN_ESTIMATE`。
 - Produces: `fn estimate_prefill_tokens(req: &ProviderRequest) -> u32`（私有，保持原名，`think_phase` 与测试都调用它）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `agent.rs` 的 `mod tests` 里，把第 8596-8619 行的 4 个 `estimate_tokens_*` 测试**删除**（它们测的是旧常数，已迁到 `token_estimate` 模块）。保留并改写图片测试，追加一条 `ToolResult` 递归测试：
 
@@ -623,12 +623,12 @@ git commit -m "refactor(core): make compaction use the shared token estimator"
     }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib agent::tests::prefill_estimate_counts_images_inside_tool_results`
 Expected: FAIL，`left: 0, right: 1844`（旧实现只累加 `ContentBlock::Text`）。
 
-- [ ] **Step 3: 写实现**
+- [x] **Step 3: 写实现**
 
 删除 `agent.rs:2743-2755` 的 `estimate_tokens` 整个函数。把 `estimate_prefill_tokens` 重写为：
 
@@ -644,7 +644,7 @@ fn estimate_prefill_tokens(req: &crate::provider::ProviderRequest) -> u32 {
 
 **删掉 Task 2 留下的兼容重导出**：`compact.rs` 里的 `pub use crate::token_estimate::IMAGE_TOKEN_ESTIMATE;` 及其注释。`agent.rs` 此时已不再引用 `crate::compact::IMAGE_TOKEN_ESTIMATE`（两处测试已改指 `crate::token_estimate`），所以可以安全删除。验证方式见 Step 4 的 `cargo build`——若报 `unused import: pub use crate::token_estimate::IMAGE_TOKEN_ESTIMATE`，说明还有引用没改干净，用 `grep -rn "compact::IMAGE_TOKEN_ESTIMATE" yi-agent-rs/crates` 找出来。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib agent::tests::prefill_estimate`
 Expected: 2 个测试 PASS。
@@ -655,7 +655,7 @@ Expected: 无输出。
 Run: `cd yi-agent-rs && cargo build -p yi-agent-core`
 Expected: 无警告（`estimate_tokens` 与兼容重导出都已删除，且无残留引用）。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
@@ -679,7 +679,7 @@ git commit -m "fix(core): count images inside tool results in the prefill estima
   - `TokenUsage { input_tokens: u32, output_tokens: u32, cache_creation_input_tokens: Option<u32>, cache_read_input_tokens: Option<u32>, reasoning_tokens: Option<u32>, input_tokens_exclude_cache: bool }`（新字段 `#[serde(skip)]`，默认 `false`）
   - `TokenUsage::prompt_total_tokens(&self) -> u32`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `provider.rs` 的 `mod tests` 里追加：
 
@@ -750,12 +750,12 @@ git commit -m "fix(core): count images inside tool results in the prefill estima
     }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib provider::tests::prompt_total`
 Expected: 编译失败 `error[E0609]: no field 'input_tokens_exclude_cache'`。
 
-- [ ] **Step 3: 加字段与访问器**
+- [x] **Step 3: 加字段与访问器**
 
 `provider.rs` 的 `TokenUsage` 结构体改为：
 
@@ -803,7 +803,7 @@ pub struct TokenUsage {
         self.input_tokens_exclude_cache |= next.input_tokens_exclude_cache;
 ```
 
-- [ ] **Step 4: 更新生产代码的构造点**
+- [x] **Step 4: 更新生产代码的构造点**
 
 `yi-agent-llm/src/anthropic/stream.rs` 两处（`message_delta` 约 `:230`、`message_start` 约 `:267`）**都**加 `input_tokens_exclude_cache: true,`：
 
@@ -842,7 +842,7 @@ pub struct TokenUsage {
             }));
 ```
 
-- [ ] **Step 5: 用编译器兜出全部遗漏构造点**
+- [x] **Step 5: 用编译器兜出全部遗漏构造点**
 
 Run: `cd yi-agent-rs && cargo check --workspace --all-targets --all-features 2>&1 | grep -E "^error" | sort | uniq -c`
 
@@ -858,7 +858,7 @@ Run: `cd yi-agent-rs && cargo check --workspace --all-targets --all-features 2>&
 | `yi-agent/src/tui/cost.rs` | `:77, :78, :119, :126` | `false` |
 | `yi-agent/tests/eval/mod.rs` | `:9` | `false` |
 
-- [ ] **Step 6: 跑测试确认通过**
+- [x] **Step 6: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib provider::tests`
 Expected: 全 PASS，含新增的 4 条。
@@ -869,7 +869,7 @@ Expected: 0 error。
 Run: `cd yi-agent-rs && cargo test -p yi-agent-llm --lib`
 Expected: 全 PASS（Anthropic/OpenAI 用的 `..Default::default()` 不受影响）。
 
-- [ ] **Step 7: 提交**
+- [x] **Step 7: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
@@ -897,7 +897,7 @@ git commit -m "feat(core): track whether input_tokens excludes cache hits"
   - `Session::last_output_tokens(&self) -> Option<u32>`、`Session::set_last_output_tokens(&mut self, Option<u32>)`
   - `Session::last_request_estimate(&self) -> Option<u32>`、`Session::set_last_request_estimate(&mut self, Option<u32>)`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `agent.rs` 的 `mod tests` 里追加（`Session` 是公开 API，可直接单测）：
 
@@ -1082,12 +1082,12 @@ git commit -m "feat(core): track whether input_tokens excludes cache hits"
     }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib agent::tests::compact_judge`
 Expected: 编译失败 `no method named compact_judge_tokens`。
 
-- [ ] **Step 3: 给 `Session` 加字段与方法**
+- [x] **Step 3: 给 `Session` 加字段与方法**
 
 `agent.rs` 的 `Session` 改为：
 
@@ -1158,7 +1158,7 @@ pub struct Session {
     }
 ```
 
-- [ ] **Step 4: 接上 `think_phase` 的两处写入**
+- [x] **Step 4: 接上 `think_phase` 的两处写入**
 
 `agent.rs:1548` 附近改为：
 
@@ -1186,7 +1186,7 @@ pub struct Session {
     }
 ```
 
-- [ ] **Step 5: 统一 `maybe_auto_compact` 的两处读取**
+- [x] **Step 5: 统一 `maybe_auto_compact` 的两处读取**
 
 入口（`agent.rs:2551-2555`）改为：
 
@@ -1223,7 +1223,7 @@ pub struct Session {
                 });
 ```
 
-- [ ] **Step 6: 压缩成功后清三项**
+- [x] **Step 6: 压缩成功后清三项**
 
 `agent.rs:2656-2661` 的 `current.set_last_input_tokens(None);` 改为 `current.clear_token_tracking();`：
 
@@ -1235,7 +1235,7 @@ pub struct Session {
             }
 ```
 
-- [ ] **Step 7: 跑测试确认通过**
+- [x] **Step 7: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib agent::tests`
 Expected: 全 PASS。特别确认原有的 `auto_compact_*` 8 个测试仍绿（它们用 `Session::set_last_input_tokens(Some(...))` 直接把基线灌进去，语义未变）。
@@ -1243,7 +1243,7 @@ Expected: 全 PASS。特别确认原有的 `auto_compact_*` 8 个测试仍绿（
 Run: `cd yi-agent-rs && cargo test -p yi-agent-core --lib 'agent::tests::auto_compact_'`
 Expected: 全 PASS。
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
@@ -1270,7 +1270,7 @@ git commit -m "fix(core): judge compaction on full prompt plus next reply, with 
 
 > **执行顺序说明：** Task 8 会给 `TurnUsage` 加 `prompt_total_tokens: Option<u32>`。本任务里凡是**读** `TurnUsage` 来灌 `Session` 的地方，先写 `usage.input_tokens`，并在 Task 8 的 Step 6 统一切成 `usage.prompt_total_tokens.unwrap_or(usage.input_tokens)`。这样两个任务都能独立编译通过。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `yi-agent-app-server/src/server/tests/thread_lifecycle.rs` 的 `:1732` 附近那个已存在的用例中，追加三条断言（`loaded` 是刚 seed 好的 session）：
 
@@ -1330,14 +1330,14 @@ git commit -m "fix(core): judge compaction on full prompt plus next reply, with 
 
 > 该测试在 Task 8 之后会因 `TurnUsage` 多一个字段而需要补 `prompt_total_tokens: Some(100)`——Task 8 的 Step 6 一并处理。
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib restored_session_carries_the_full_compaction_baseline`
 Expected: `adopt_token_state` 已存在（Task 5），此测试应立即通过；真正失败的是下面这条：
 Run: `cd yi-agent-rs && cargo test -p yi-agent load_seed`
 Expected: 编译失败 `expected Option<u32>, found Option<SeedUsage>`（`load_seed` 返回的第二个元素形状变了，调用方还没适配）或 `no field prompt_total_tokens`。
 
-- [ ] **Step 3: 改 `session_store.rs` 的种子形状**
+- [x] **Step 3: 改 `session_store.rs` 的种子形状**
 
 ```rust
 /// resume 时带给新 session 的用量基线。
@@ -1370,7 +1370,7 @@ pub(crate) struct SeedUsage {
     }
 ```
 
-- [ ] **Step 4: 改 `main.rs` 的种子透传**
+- [x] **Step 4: 改 `main.rs` 的种子透传**
 
 `ResumeSeed`（`:2170`）字段改名：
 
@@ -1454,7 +1454,7 @@ fn seed_session_usage(
         );
 ```
 
-- [ ] **Step 5: 改 app-server 的三处恢复与两处清理**
+- [x] **Step 5: 改 app-server 的三处恢复与两处清理**
 
 `server/turn/command.rs:24-33`：
 
@@ -1498,7 +1498,7 @@ fn seed_session_usage(
             }
 ```
 
-- [ ] **Step 6: 跑测试确认通过**
+- [x] **Step 6: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib thread_lifecycle`
 Expected: 全 PASS。
@@ -1509,7 +1509,7 @@ Expected: 2 个测试 PASS。
 Run: `cd yi-agent-rs && cargo check --workspace --all-targets --all-features`
 Expected: 0 error。
 
-- [ ] **Step 7: 提交**
+- [x] **Step 7: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
@@ -1534,7 +1534,7 @@ git commit -m "fix(core): carry the full compaction baseline across resume and c
   - `Notification::TokenUsage { ..., prompt_total_tokens: u32 }`（wire 字段名 `prompt_total_tokens`）
   - `UsageSnapshot { ..., input_tokens_exclude_cache: bool }`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `translate.rs` 的 `mod tests` 里追加：
 
@@ -1612,12 +1612,12 @@ git commit -m "fix(core): carry the full compaction baseline across resume and c
     }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib translate::tests::anthropic_split_events_still_derive_a_full_prompt_total`
 Expected: 编译失败 `no field prompt_total_tokens`。
 
-- [ ] **Step 3: 改 `UsageSnapshot` 与派生**
+- [x] **Step 3: 改 `UsageSnapshot` 与派生**
 
 `translate.rs` 的 `UsageSnapshot` 加字段：
 
@@ -1678,7 +1678,7 @@ struct UsageSnapshot {
             },
 ```
 
-- [ ] **Step 4: 加协议字段**
+- [x] **Step 4: 加协议字段**
 
 `protocol.rs` 的 `Notification::TokenUsage` 在 `cache_read_input_tokens` 之后插入：
 
@@ -1690,7 +1690,7 @@ struct UsageSnapshot {
         prompt_total_tokens: u32,
 ```
 
-- [ ] **Step 5: 冷恢复回放透传**
+- [x] **Step 5: 冷恢复回放透传**
 
 `resume.rs:594` 的构造里加：
 
@@ -1701,7 +1701,7 @@ struct UsageSnapshot {
 
 （`TurnUsage.prompt_total_tokens` 在 Task 8 才加；本任务先写 `u.input_tokens`，Task 8 的 Step 6 改成上面的形式。若你按序执行到本任务时 Task 8 尚未做，这里写 `prompt_total_tokens: u.input_tokens,`。）
 
-- [ ] **Step 6: 补齐所有 `Notification::TokenUsage` 字面量**
+- [x] **Step 6: 补齐所有 `Notification::TokenUsage` 字面量**
 
 Run: `cd yi-agent-rs && cargo check --workspace --all-targets --all-features 2>&1 | grep -E "^error" | sort | uniq -c`
 
@@ -1711,7 +1711,7 @@ Run: `cd yi-agent-rs && cargo check --workspace --all-targets --all-features 2>&
         assert_eq!(v["params"]["prompt_total_tokens"], 300);
 ```
 
-- [ ] **Step 7: 重新生成 ts 绑定**
+- [x] **Step 7: 重新生成 ts 绑定**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server export_bindings`
 Expected: PASS，且 `desktop/src/lib/generated/Notification.ts`、`NotificationEnvelope.ts` 的 `thread/tokenUsage/updated` 变体里出现 `prompt_total_tokens: number`。
@@ -1719,7 +1719,7 @@ Expected: PASS，且 `desktop/src/lib/generated/Notification.ts`、`Notification
 Run: `cd yi-agent-rs && git diff --stat -- ../desktop/src/lib/generated`
 Expected: 恰好这两个文件有改动。**不要手改生成物。**
 
-- [ ] **Step 8: 跑测试确认通过**
+- [x] **Step 8: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib translate::tests`
 Expected: 全 PASS（含新增 2 条）。
@@ -1730,7 +1730,7 @@ Expected: 全 PASS。
 Run: `cd yi-agent-rs && cargo run -q --bin just -- bindings-check || just bindings-check`
 Expected: exit 0（`git diff --exit-code` 无差异，因为生成物已提交在下一步）。
 
-- [ ] **Step 9: 提交**
+- [x] **Step 9: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
@@ -1753,7 +1753,7 @@ git commit -m "feat(app-server): expose the full prompt total on the usage notif
 - Consumes: Task 7 的 `Notification::TokenUsage.prompt_total_tokens`。
 - Produces: `TurnUsage { model, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, prompt_total_tokens: Option<u32> }`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `thread_store.rs` 的 `mod tests` 里追加（放在已有 `usage_total` 反序列化测试旁）：
 
@@ -1798,12 +1798,12 @@ git commit -m "feat(app-server): expose the full prompt total on the usage notif
     }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib turn_usage`
 Expected: 编译失败 `no field prompt_total_tokens`。
 
-- [ ] **Step 3: 加字段**
+- [x] **Step 3: 加字段**
 
 `thread_store.rs` 的 `TurnUsage` 末尾追加：
 
@@ -1814,7 +1814,7 @@ Expected: 编译失败 `no field prompt_total_tokens`。
     pub prompt_total_tokens: Option<u32>,
 ```
 
-- [ ] **Step 4: 补齐全部构造点**
+- [x] **Step 4: 补齐全部构造点**
 
 Run: `cd yi-agent-rs && cargo check --workspace --all-targets --all-features 2>&1 | grep -E "^error" | sort | uniq -c`
 
@@ -1857,7 +1857,7 @@ Run: `cd yi-agent-rs && cargo check --workspace --all-targets --all-features 2>&
 
 `turn_log.rs` 同样在解构里加 `prompt_total_tokens,`，快照处写 `Some(prompt_total_tokens)`、累计处写 `None`。
 
-- [ ] **Step 5: 跑测试确认通过**
+- [x] **Step 5: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib turn_usage`
 Expected: 3 个测试 PASS。
@@ -1865,7 +1865,7 @@ Expected: 3 个测试 PASS。
 Run: `cd yi-agent-rs && cargo check --workspace --all-targets --all-features`
 Expected: 0 error。
 
-- [ ] **Step 6: 读侧切到派生字段（回填 Task 6 与 Task 7 的占位）**
+- [x] **Step 6: 读侧切到派生字段（回填 Task 6 与 Task 7 的占位）**
 
 四处恢复路径与两处种子生成改为优先读派生字段：
 
@@ -1900,14 +1900,14 @@ prompt_total_tokens: u.prompt_total_tokens.unwrap_or(u.input_tokens),
 
 并把 Task 6 的 `load_seed_reports_both_prompt_total_and_output` 测试里的 `TurnUsage` 字面量补上 `prompt_total_tokens: Some(100),`。
 
-- [ ] **Step 7: 跑全部相关测试**
+- [x] **Step 7: 跑全部相关测试**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib thread_lifecycle`
 Run: `cd yi-agent-rs && cargo test -p yi-agent load_seed`
 Run: `cd yi-agent-rs && cargo test -p yi-agent --lib turn_log`
 Expected: 全 PASS。
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
@@ -1930,7 +1930,7 @@ git commit -m "feat(app-server): persist the full prompt total per turn"
 - Consumes: Task 7 的 wire 字段 `prompt_total_tokens`；Task 4 的 `TokenUsage::prompt_total_tokens()`。
 - Produces: `Usage { model, input, output, cacheRead, cacheWrite, promptTotal? }`；`BuildUsageReport` 的 `context.used` 取 `promptTotal ?? input`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `desktop/src/lib/usageCommand.test.ts` 追加：
 
@@ -2021,7 +2021,7 @@ TUI 侧在 `yi-agent-rs/crates/yi-agent/src/tui/statusbar.rs` 的 `mod tests` �
     }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd desktop && npx vitest run src/lib/usageCommand.test.ts`
 Expected: FAIL —— `r.context.used` 是 `100`，期望 `1007`。
@@ -2029,7 +2029,7 @@ Expected: FAIL —— `r.context.used` 是 `100`，期望 `1007`。
 Run: `cd yi-agent-rs && cargo test -p yi-agent --lib statusbar`
 Expected: PASS。这条测试守的是「状态栏的输入口径」——它自己构造派生值，因此在 `app.rs` 接线之前就能通过；`app.rs` 的接线由 Step 4 的改动承担，并由 Step 5 的 `card`/`tui` 用例兜住。
 
-- [ ] **Step 3: 改 TUI**
+- [x] **Step 3: 改 TUI**
 
 `yi-agent-rs/crates/yi-agent/src/tui/app.rs:3213`：
 
@@ -2046,7 +2046,7 @@ Expected: PASS。这条测试守的是「状态栏的输入口径」——它自
         }
 ```
 
-- [ ] **Step 4: 改前端三处**
+- [x] **Step 4: 改前端三处**
 
 `desktop/src/lib/protocol.ts`：
 
@@ -2114,7 +2114,7 @@ export function wireUsageToUsage(u: WireUsage | null | undefined): Usage | null 
     context: { used: snapshot.promptTotal ?? snapshot.input, limit: contextLimit },
 ```
 
-- [ ] **Step 5: 跑测试确认通过**
+- [x] **Step 5: 跑测试确认通过**
 
 Run: `cd desktop && npx vitest run src/lib`
 Expected: 全 PASS。
@@ -2128,7 +2128,7 @@ Expected: 全 PASS（含新断言）。
 Run: `cd yi-agent-rs && cargo test -p yi-agent --lib tui::app`
 Expected: 全 PASS（`app.rs:3213` 的接线改动不破坏既有 `AgentEvent::Usage` 用例）。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all
