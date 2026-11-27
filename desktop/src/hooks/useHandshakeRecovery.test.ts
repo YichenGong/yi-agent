@@ -27,6 +27,10 @@ function harness(
     failInitialize?: boolean;
     initializeDeferred?: boolean;
     flags?: Array<{ name: string; enabled: boolean }>;
+    /** `ui/settings/read` 的额外字段（如 `dynamic_island_enabled`）。 */
+    settings?: Record<string, unknown>;
+    /** 模拟「用户已经拨过灵动岛开关」，此时握手不该覆盖它。 */
+    islandTouched?: boolean;
   } = {},
 ) {
   const events: string[] = [];
@@ -44,7 +48,8 @@ function harness(
         return Promise.resolve({});
       }
       if (method === "build/info") return Promise.resolve({ build_kind: "release" });
-      if (method === "ui/settings/read") return Promise.resolve({ theme: "dark" });
+      if (method === "ui/settings/read")
+        return Promise.resolve({ theme: "dark", ...(options.settings ?? {}) });
       if (method === "flags/list") {
         if (!options.flags) return Promise.reject(new Error("no flags fixture"));
         return Promise.resolve({ flags: options.flags });
@@ -82,9 +87,10 @@ function harness(
     setCurrentError: () => {},
     setBuildKind: () => {},
     setLeadAgentEnabled: () => {},
-    setIslandEnabled: () => {},
+    setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
     setKanbanEnabled: (v: boolean) => events.push(`kanban:${v}`),
     watchmanTouchedRef: { current: true },
+    islandTouchedRef: { current: options.islandTouched ?? false },
     setWatchmanEnabled: () => {},
     force: () => {},
     selectThread: async () => {},
@@ -121,6 +127,44 @@ describe("握手与轨迹就绪的顺序", () => {
     const { handshake, events } = harness();
     await handshake();
     expect(events).toContain("kanban:false");
+  });
+
+  it("从 ui/settings/read 采纳灵动岛开关，缺省关", async () => {
+    // 缺省（宿主没这个键）必须当关：旧实验开关用户升级后不该冒出浮窗。
+    const off = harness();
+    await off.handshake();
+    expect(off.events).toContain("island:false");
+
+    const on = harness({ settings: { dynamic_island_enabled: true } });
+    await on.handshake();
+    expect(on.events).toContain("island:true");
+  });
+
+  it("非布尔的灵动岛值按关处理", async () => {
+    const { handshake, events } = harness({
+      settings: { dynamic_island_enabled: "true" },
+    });
+    await handshake();
+    expect(events).toContain("island:false");
+  });
+
+  it("用户已经拨过灵动岛开关时，握手不再覆盖它", async () => {
+    const { handshake, events } = harness({
+      settings: { dynamic_island_enabled: true },
+      islandTouched: true,
+    });
+    await handshake();
+    // 一次都不该写：在途 read 的旧值会让开关弹回去。
+    expect(events.filter((e) => e.startsWith("island:"))).toEqual([]);
+  });
+
+  it("不再从 flags/list 读灵动岛（它已毕业成普通偏好）", async () => {
+    const { handshake, events } = harness({
+      flags: [{ name: "dynamic_island", enabled: true }],
+    });
+    await handshake();
+    // flags 里残留的旧键不许影响开关状态：只认 ui/settings/read。
+    expect(events).toContain("island:false");
   });
 
   it("先声明开始，成功后才宣布就绪，并落在 connected 之前", async () => {

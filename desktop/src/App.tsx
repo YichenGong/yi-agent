@@ -109,6 +109,7 @@ import { uploadImage, isHeic } from "./lib/imageUpload";
 import { pickImageFiles } from "./lib/imagePicker";
 import { projectPaths } from "./lib/projectPaths";
 import { writeWatchman } from "./lib/watchman";
+import { writeDynamicIsland } from "./lib/dynamicIsland";
 import { collectIslandInputs } from "./lib/islandBridge";
 import { buildIslandModel, type IslandModel } from "./lib/island/model";
 import { islandModelsEqual } from "./lib/island/report";
@@ -467,12 +468,20 @@ export default function App() {
     null,
   );
   /**
-   * 灵动岛开关（`flags/list` 里的 `dynamic_island`）。`null` = 还不知道。
+   * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。`null` = 还不知道。
    *
-   * 与 `leadAgentEnabled` 同一套语义：只有 `=== true` 才算开，`null` 时
-   * 不创建浮窗（fail-closed，与 Rust 侧 `is_enabled` 同口径）。
+   * 它已从实验开关毕业成 `preferences.json` 里的普通偏好：release 版同样可用，
+   * 缺省关。只有 `=== true` 才算开，`null` 时不创建浮窗（fail-closed，与 Rust
+   * 侧 `load_dynamic_island_enabled` 同口径）。
    */
   const [islandEnabled, setIslandEnabled] = useState<boolean | null>(null);
+  /**
+   * 用户是否已拨过灵动岛开关。
+   *
+   * 拨过之后，在途的 `ui/settings/read`（重启重放的握手）回来时不能再把开关
+   * 拨回旧值——用户的选择才是当前选择。与值守同一做法，但各自一个标记。
+   */
+  const islandTouchedRef = useRef(false);
   /**
    * 看板开关（`flags/list` 里的 `superpowers_kanban`）。`null` = 还不知道。
    *
@@ -1148,23 +1157,8 @@ export default function App() {
         const read = (name: string) =>
           rows.find((row) => row.name === name)?.enabled === true;
         setLeadAgentEnabled(read("lead_agent"));
-        // 开关必须调用 Rust 侧立即建/销毁窗口（设计文档 §9「改完立即生效」）。
-        // 只回灌 state 的话，用户拨完开关界面毫无变化——窗口不会自己出现，
-        // 关掉后旧窗口也不会自己消失。失败只记日志：开关本身已经生效，
-        // 下一次启动 `setup` 会补建。
-        //
-        // 传的是刚读回的**权威值**而不是 `written.enabled`：宿主可能拒绝或
-        // 改写成别的值，拿请求里的值建窗口会与真实开关状态不一致。
-        const islandOn = read("dynamic_island");
-        setIslandEnabled(islandOn);
-        void (async () => {
-          try {
-            const { invoke } = await import("@tauri-apps/api/core");
-            await invoke("island_set_enabled", { enabled: islandOn });
-          } catch {
-            // 浏览器环境（vitest / 纯 web）没有这条命令，静默跳过。
-          }
-        })();
+        // 灵动岛**不再**在这里处理：它已经毕业成 preferences.json 里的普通偏好，
+        // 由「特色功能」页走 `ui/settings/write` + `onToggleDynamicIsland`。
         // 看板开关回灌。与上面两个开关同一理由：不回灌的话，用户在设置里拨开
         // 「superpowers kanban」后界面上什么都不会发生——右键菜单不会长出
         // 「打开看板」，面板也不会出现，只能重启。读的是刚回读的权威值。
@@ -2541,6 +2535,7 @@ export default function App() {
       setIslandEnabled,
       setKanbanEnabled,
       watchmanTouchedRef,
+      islandTouchedRef,
       setWatchmanEnabled,
       force,
       selectThread,
@@ -3293,6 +3288,39 @@ export default function App() {
     }
   };
 
+  /**
+   * 切换灵动岛。不做乐观更新：写盘成功才改本地状态并让壳建/销毁浮窗，
+   * 失败时开关保持原状并把原因摆到主界面——静默会让人以为已经生效。
+   *
+   * 顺序不能反：先标记已触碰，再发写入。此刻若还有一趟 `ui/settings/read`
+   * 在途（重启重放的握手），它回来时必须让位给用户这次选择。
+   */
+  const onToggleDynamicIsland = async (next: boolean) => {
+    islandTouchedRef.current = true;
+    try {
+      await writeDynamicIsland(hostCall, next);
+    } catch (e) {
+      // `setCurrentError` 只改 session 对象、不触发渲染，与 `changeTheme` 的失败
+      // 分支同一处理：再要一个渲染 tick，红条才会真的出现在输入框上方。
+      setCurrentError(formatError(e));
+      force((v) => v + 1);
+      return;
+    }
+    setIslandEnabled(next);
+    // 立即建/销毁浮窗（设计文档「改完立即生效」）。只改 state 的话用户拨完
+    // 界面毫无变化——窗口不会自己出现，关掉后旧窗口也不会自己消失。
+    // `ensure_window` / `destroy_window` 都是幂等的；浏览器与手机端没有这条
+    // 命令，静默跳过。
+    void (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("island_set_enabled", { enabled: next });
+      } catch {
+        // 浏览器环境（vitest / 纯 web）没有这条命令，静默跳过。
+      }
+    })();
+  };
+
   // Sidebar badges: server-authoritative status per thread + unread marker for
   // threads that finished a turn while the user was looking elsewhere.
   const statuses = new Map<string, ThreadStatus>();
@@ -3342,7 +3370,9 @@ export default function App() {
   const islandModelRef = useRef<IslandModel | null>(null);
   useEffect(() => {
     // 开关没开就不上报：甚至不该让 Rust 侧多做一次比较。
-    if (islandEnabled !== true) {
+    // 手机端同样不上报：它可能连着已开灵动岛的桌面主机（那里 read 回来 `true`），
+    // 但浮窗在主机上，手机没有任何 IPC 可发——每帧白试一次 `island_report`。
+    if (isMobile || islandEnabled !== true) {
       islandModelRef.current = null;
       return;
     }
@@ -4674,6 +4704,10 @@ export default function App() {
         watchmanEnabled={isMobile ? undefined : watchmanEnabled}
         onToggleWatchman={isMobile ? undefined : (next) => void onToggleWatchman(next)}
         watchmanWarning={isMobile ? undefined : watchmanWarning}
+        // 「特色功能」页的灵动岛开关。**手机端整节不传**：浮窗是桌面上的东西，
+        // 手机上既看不到也拨不动（子组件同样按 isMobile 收成空状态，两处防呆）。
+        dynamicIslandEnabled={isMobile ? undefined : islandEnabled === true}
+        onToggleDynamicIsland={isMobile ? undefined : onToggleDynamicIsland}
         onClose={() => prefs.setSettingsOpen(false)}
         // 远程访问 Tab 走**当前 transport**（桌面 stdio = Admin），所以能调
         // pair/create、device/revoke；网络客户端会拿到 -32014，Tab 会提示权限。

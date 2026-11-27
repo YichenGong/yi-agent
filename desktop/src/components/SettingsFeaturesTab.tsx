@@ -1,0 +1,55 @@
+/**
+ * 「特色功能」页：内建在正式版里的可选功能，目前只有灵动岛一项。
+ *
+ * 与「实验功能」不是一回事：那边是 dev-only 的开关注册表（stable 上方法都不存在），
+ * 这边是跟主题、字号一样的宿主偏好，持久化在 `preferences.json`，release 版同样
+ * 可见、可用。
+ */
+export function SettingsFeaturesTab({
+  isMobile = false,
+  dynamicIslandEnabled,
+  onToggleDynamicIsland,
+}: {
+  /**
+   * 手机端：灵动岛是 macOS 桌面上的常驻浮窗，手机端既看不到也拨不动，故整项
+   * 不渲染，只留一句空状态。
+   */
+  isMobile?: boolean;
+  /**
+   * 灵动岛开关的当前值。缺省 `undefined` 表示宿主没提供该能力（或手机端由宿主
+   * 显式不传），此时不渲染这一项——拨不动的控件比不显示更糟。
+   */
+  dynamicIslandEnabled?: boolean;
+  onToggleDynamicIsland?: (next: boolean) => void;
+}) {
+  // 手机端没有可用的特色功能；即使宿主误传了开关状态也不渲染。
+  if (isMobile) {
+    return (
+      <section className="p-5">
+        <p className="text-sm text-fg-muted">当前没有适用于手机端的特色功能。</p>
+      </section>
+    );
+  }
+  const showIsland =
+    dynamicIslandEnabled !== undefined && onToggleDynamicIsland !== undefined;
+  return (
+    <section className="p-5">
+      {showIsland && (
+        <div>
+          <label className="flex items-center gap-3 text-sm">
+            <input
+              type="checkbox"
+              aria-label="灵动岛开关"
+              checked={dynamicIslandEnabled}
+              onChange={(event) => onToggleDynamicIsland(event.target.checked)}
+            />
+            <span>灵动岛</span>
+          </label>
+          <p className="mt-1 text-xs text-fg-subtle">
+            开启后在屏幕顶部显示常驻浮窗，实时展示进行中、待确认与已完成的任务。默认关闭。
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}

@@ -179,11 +179,13 @@ describe("SettingsDialog", () => {
     expect(saveTagName).toHaveBeenCalledWith("red", "紧急");
   });
 
-  it("lists all eight categories on the desktop", () => {
+  it("lists all nine categories on the desktop", () => {
     render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
     const names = screen.getAllByRole("tab").map((t) => t.textContent);
+    // 「特色功能」紧跟在「通用」之后、「运行参数」之前。
     expect(names).toEqual([
       "通用",
+      "特色功能",
       "运行参数",
       "远程访问",
       "模型",
@@ -192,6 +194,28 @@ describe("SettingsDialog", () => {
       "网页搜索",
       "标签",
     ]);
+  });
+
+  it("keeps 特色功能 visible and right after 通用 in a release build", () => {
+    // 灵动岛已从 dev-only 实验开关毕业为正式功能：release 版同样要能进这一页。
+    const call = vi.fn().mockResolvedValue({ flags: [] });
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        buildKind="release"
+        flagsCall={call}
+      />,
+    );
+    const names = screen.getAllByRole("tab").map((t) => t.textContent);
+    const features = names.indexOf("特色功能");
+    expect(features).toBeGreaterThanOrEqual(0);
+    expect(names.indexOf("通用")).toBeLessThan(features);
+    expect(features).toBeLessThan(names.indexOf("运行参数"));
+    // 实验功能仍然只在 dev 出现。
+    expect(screen.queryByRole("tab", { name: "实验功能" })).toBeNull();
   });
 
   it("hides the flags tab in a stable build", () => {
@@ -290,8 +314,8 @@ describe("SettingsDialog focus management & tab wiring", () => {
   it("moves selection with ArrowRight and keeps roving tabIndex", () => {
     render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
     const generalTab = screen.getByRole("tab", { name: "通用" });
-    // 「运行参数」紧跟在「通用」之后，故 ArrowRight 落在这里。
-    const remoteTab = screen.getByRole("tab", { name: "运行参数" });
+    // 「特色功能」紧跟在「通用」之后，故 ArrowRight 落在这里。
+    const remoteTab = screen.getByRole("tab", { name: "特色功能" });
     // tablist 只占一个 Tab 停靠点：选中的是 0，其余是 -1。
     expect(generalTab.getAttribute("tabindex")).toBe("0");
     expect(remoteTab.getAttribute("tabindex")).toBe("-1");
@@ -363,8 +387,10 @@ describe("SettingsDialog phone layout hooks", () => {
     const rows = Array.from(document.querySelectorAll("[data-settings-category]"));
     // 「远程访问」不在其中：它配的是桌面主机侧的配对与中继端点，手机端
     // 既铸不出配对码、也改不了另一台机器的侧车地址。
+    // 「特色功能」在手机上仍然出现（进入后是空状态），「远程访问」才整页不显示。
     expect(rows.map((r) => r.getAttribute("data-settings-category"))).toEqual([
       "general",
+      "features",
       "runtime",
       "models",
       "skills",
@@ -504,6 +530,40 @@ describe("SettingsDialog general tab per platform", () => {
       />,
     );
     expect(screen.getByLabelText("后台值守（开机自启）开关")).toBeTruthy();
+  });
+
+  it("renders the 特色功能 panel with the island toggle on the desktop", () => {
+    const onToggle = vi.fn();
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        dynamicIslandEnabled={false}
+        onToggleDynamicIsland={onToggle}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "特色功能" }));
+    const box = screen.getByRole("checkbox", { name: "灵动岛开关" }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+    expect(onToggle).toHaveBeenCalledWith(true);
+  });
+
+  it("keeps 特色功能 on the phone but hides the island toggle inside it", () => {
+    // 手机端的分类列表里必须有「特色功能」（与桌面同一份 Tab 表），进子页后
+    // 灵动岛整项消失、只剩一句空状态——浮窗是桌面上的东西。
+    render(
+      <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+    );
+    const row = document.querySelector(
+      '[data-settings-category="features"]',
+    ) as HTMLElement;
+    expect(row).toBeTruthy();
+    fireEvent.click(row);
+    expect(screen.queryByRole("checkbox", { name: "灵动岛开关" })).toBeNull();
+    expect(screen.getByText("当前没有适用于手机端的特色功能。")).toBeTruthy();
   });
 
   it("hides the watchman toggle on the phone, which cannot reach the host", () => {
