@@ -131,6 +131,8 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
     `dev-dependencies`）。
   - 门禁：`just ci` 通过（含 fmt、clippy --all-targets、bindings、msrv、audit）。
 
+- [x] **看板合并队列写操作 RPC 与可注入门禁** — `yi-agent-app-server/src/kanban_gate.rs` 抽出可注入开关门禁 `KanbanGate`（生产读 `flags.json` 的 `superpowers_kanban` 开关，测试注入句柄不触碰进程级 `OnceLock`）；`kanban_rpc::query_project_command` 提供通用写操作转发；`rpc/kanban.rs` 新增 `kanban/mergeRequest` 与 `kanban/mergeCancel` 两个 `Scope::Control` 方法，按权限校验 → 参数解析（非空 `project`/`cardId`）→ 开关检查 → 已登记项目校验 → socket 转发至看板 `merge_request`/`merge_cancel` 顺序执行。判据：`cd yi-agent-rs && cargo test -p yi-agent-app-server --lib kanban`（79 passed，含 `server::tests::kanban::*` 权限/未登记项目/转发/开关关闭 6 例）— [设计](../superpowers/specs/2026-11-27-kanban-empty-and-merge-ui-design.md)、[计划](../superpowers/plans/2026-11-27-kanban-empty-and-merge-ui.md)
+
 - [x] crate 骨架 + workspace 注册 — `yi-agent-rs/crates/yi-agent-app-server/`；`yi-agent-rs/Cargo.toml` members 含 `crates/yi-agent-app-server`
 - [x] JSON-RPC 2.0 信封：`RequestEnvelope` / `ResponseEnvelope`（均 `Serialize` + `Deserialize`）/ `RequestId`（num/str 兼容）/ `RpcError`（标准错误码 + `-32010`~`-32012` 业务错误码）— `src/protocol.rs:18` / `src/protocol.rs:28` / `src/protocol.rs:12` / `src/protocol.rs:62`
 - [x] 服务端 → 客户端通知 `Notification`（`thread/started`、`turn/started`、`thread/status/updated`、`item/*`、`turn/completed`、`thread/tokenUsage/updated`、`error`）、`NotificationEnvelope`（补齐 `jsonrpc:"2.0"` 字段）与 `TurnStatus` — `src/protocol.rs:107` / `src/protocol.rs:150` / `src/protocol.rs:167`

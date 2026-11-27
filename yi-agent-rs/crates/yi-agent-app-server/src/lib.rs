@@ -11,8 +11,9 @@ pub mod image_upload;
 pub(crate) mod kanban_install;
 // 看板面板的宿主侧支撑：部署监督清单 + 经 `plugin.query` 转发看板数据。
 pub(crate) mod kanban_rpc;
-// 项目看板按需自愈的去重与指数退避登记表。
+// 看板功能开关门禁（生产读 flags.json，测试可注入闭合句柄）。
 pub mod kanban_gate;
+// 项目看板按需自愈的去重与指数退避登记表。
 pub(crate) mod kanban_wake;
 pub mod lead;
 // 组长的写通道（lead→thread 的「取消 / 打回」），完全由 `build_runtime_tooling`
