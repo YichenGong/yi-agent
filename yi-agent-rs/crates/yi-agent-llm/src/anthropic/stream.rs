@@ -233,6 +233,8 @@ where
                         cache_creation_input_tokens: None,
                         cache_read_input_tokens: None,
                         reasoning_tokens: None,
+                        // Anthropic 原生：`input_tokens` 不含缓存命中。
+                        input_tokens_exclude_cache: true,
                     })));
                 }
 
@@ -270,6 +272,8 @@ where
                     cache_creation_input_tokens,
                     cache_read_input_tokens,
                     reasoning_tokens: None,
+                    // Anthropic 原生：`input_tokens` 不含缓存命中。
+                    input_tokens_exclude_cache: true,
                 })))
             }
             "message_stop" | "ping" => Ok(None),

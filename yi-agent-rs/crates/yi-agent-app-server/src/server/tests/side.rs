@@ -626,6 +626,7 @@ impl yi_agent_core::Provider for RecordingRequestProvider {
         Ok(Box::pin(futures::stream::iter(vec![
             ProviderEvent::TextDelta(self.reply.to_string()),
             ProviderEvent::Usage(TokenUsage {
+                input_tokens_exclude_cache: false,
                 input_tokens: 11,
                 output_tokens: 3,
                 cache_creation_input_tokens: None,

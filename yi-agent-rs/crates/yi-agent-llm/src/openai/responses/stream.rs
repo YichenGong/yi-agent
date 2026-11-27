@@ -306,6 +306,8 @@ fn usage_from(usage: &Value) -> TokenUsage {
         input_tokens,
         output_tokens,
         reasoning_tokens,
+        // OpenAI 的 `input_tokens` 已包含缓存命中，不是相加关系。
+        input_tokens_exclude_cache: false,
         ..Default::default()
     }
 }
