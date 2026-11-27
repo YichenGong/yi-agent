@@ -102,13 +102,12 @@ impl AttachedProjectRuntime {
     }
 }
 
-/// The project-local runtime directory. The TUI's slash commands and the CLI
-/// resolve the same location, so everything goes through here.
+/// The project-local runtime directory. The TUI's slash commands, the CLI, the
+/// app-server and the desktop shell all resolve through `yi-agent-lifecycle`, so
+/// they cannot disagree -- including for a git linked worktree, which shares the
+/// runtime of the checkout it was branched from.
 pub fn project_runtime_directory(workdir: &Path) -> PathBuf {
-    std::env::var_os("YI_AGENT_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workdir.join(".yi-agent/runtime"))
+    yi_agent_lifecycle::scope::runtime_directory(workdir)
 }
 
 /// Records the project-local state root in the shared git exclude.
@@ -1285,6 +1284,70 @@ mod tests {
         assert_ne!(
             project_runtime_directory(std::path::Path::new("/tmp/project-a")),
             project_runtime_directory(std::path::Path::new("/tmp/project-b")),
+        );
+    }
+
+    /// A git linked worktree must share the main repository's runtime directory:
+    /// the desktop shell only leases the main checkout's scope, so a worktree that
+    /// opened its own runtime would start a daemon that never vouched for the
+    /// sidecar and refused the attach with `authority_denied`.
+    #[test]
+    fn a_git_linked_worktree_shares_its_main_repository_runtime_directory() {
+        if std::env::var_os("YI_AGENT_RUNTIME_DIR").is_some() {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let main_repo = dir.path().join("repo");
+        std::fs::create_dir_all(&main_repo).unwrap();
+
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .status()
+                .expect("git must be installed for this test");
+            assert!(status.success(), "git {args:?} failed in {cwd:?}");
+        };
+        run_git(&main_repo, &["init", "-q"]);
+        run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+        run_git(&main_repo, &["config", "user.name", "Test"]);
+        std::fs::write(main_repo.join("README.md"), "hello\n").unwrap();
+        run_git(&main_repo, &["add", "README.md"]);
+        run_git(&main_repo, &["commit", "-q", "-m", "init"]);
+
+        let worktree = main_repo.join(".worktrees/kanban/card-1");
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "kanban/card-1",
+                worktree.to_str().unwrap(),
+            ],
+        );
+
+        let expected = yi_agent_lifecycle::scope::canonicalize_allowing_missing(&main_repo)
+            .unwrap()
+            .join(".yi-agent/runtime");
+        assert_eq!(
+            yi_agent_lifecycle::scope::canonicalize_allowing_missing(&project_runtime_directory(
+                &worktree
+            ))
+            .unwrap(),
+            expected,
+            "a worktree must land on the main checkout's runtime directory"
+        );
+        assert_eq!(
+            yi_agent_lifecycle::scope::canonicalize_allowing_missing(&project_runtime_directory(
+                &main_repo
+            ))
+            .unwrap(),
+            yi_agent_lifecycle::scope::canonicalize_allowing_missing(&project_runtime_directory(
+                &worktree
+            ))
+            .unwrap(),
         );
     }
 
