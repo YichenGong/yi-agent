@@ -375,6 +375,11 @@
   **回退即红（实测）：** 把 `management_surface` 里的 `cfg!(test) ||` 去掉后，同一条件下守卫测试与目标用例**同时变红**，且目标用例的失败文本与线上 `just ci` 逐字相同（`left: Null, right: -32603`，`{"error":"the local session has not completed its bootstrap","id":2,"jsonrpc":"2.0"}`）；把 `cfg!(test) ||` 加回即 3 passed。
   **验证：** 在**保留**继承变量（即原本必红的条件下）跑——`cargo test -p yi-agent-app-server --lib -- managed_surface_tests agent_factory_failure_returns_internal_error` → **3 passed**（0.51s，含两个守卫测试与目标用例）；全量 `cargo test -p yi-agent-app-server --lib` 里目标用例不再出现在失败集合中。**对照 main（未修）同一次全量：1496 passed / 1 failed，失败的正是本用例**；worktree 全量两次分别 1496/3 与 1498/1，两次失败集合互不相同（`resume_append_rolls_back_only_its_own_placeholder`、`a_failed_append_still_records_the_completion`、`a_pair_code_minted_by_another_instance_redeems_over_the_ws`），且这些单独跑（带与不带 `YI_AGENT_LOCAL_MANAGEMENT`）均 3/3 通过——是既有的并发 flake，与本次改动无关。
 
+- [x] `yi-agent-core --test agent_tool_stream` 的两个用例各自空跑 130~160 秒，全量并发下撞穿 nextest 180 秒上限变成 TIMEOUT（2026-11-27）
+  **根因在测试自身，不在被测代码。** `DummyProvider::call_stream`（`crates/yi-agent-core/tests/agent_tool_stream.rs`）**每一轮**都返回同一个 `tool_use`，而 agent 循环以「本回合是否出现 tool_use」判定是否继续，于是它一路跑到 `AgentConfig::default().max_turns = 5000` 才停：5000 轮 × 约 26ms 的每轮开销 ≈ 130 秒。
+  **取证：** 在 `main`（`faa0cac7`，不含本轮任何改动）上单跑同一条用例 **134.6 秒**通过；本 worktree 单跑 159.3 秒。两者都远超正常值，说明与本轮 token 记账改动无关。
+  **修复：** 给 `DummyProvider` 加调用计数，仅第一次请求工具，第二轮起只回一段文本并 `EndTurn`，循环随即结束。两条用例的断言（`ToolOutputDelta` 与 `ToolExit{Some(0)}` 都出现）一字未改，覆盖的仍是同一行为。单跑耗时 **159.3s → 0.008s**，全量并发下不再出现 TIMEOUT。
+
 - [ ] P3 `just ci` 偶发：`yi-agent --test managed_production_integration` 的 `quitting_one_frontend_leaves_the_others_work_running` 失败（A06：一个前端退出后不得回收别的前端的进程）。
   **定性：并发 flake，非逻辑错误。** 单独跑 **3/3 通过**（14.68s / 14.35s / 14.65s，`cargo test -p yi-agent --test managed_production_integration quitting_one_frontend_leaves_the_others_work_running`），每次远低于用例自己的 60s 预算；只在 `--workspace` 全量并发时命中，属既有 flake 而非本轮改动引入（本轮图片修复未触及 lifecycle/lease/reclaim 任何代码）。
   **触发形状：** 该用例是重型集成测试——会真的拉起 TUI（pty）与 headless 两个前端、两个 mock tool-calling 网关，并按**事实**等待 `await_two_owners_in_journal`（60s 预算）与 `wait_for_reclaim(..., RELEASE_BUDGET)`。全量并发时 guardian 记账与进程回收被其它 5000+ 用例挤占 CPU，等待预算用尽即断言失败。它的失败信息本身已经区分了「TUI 偷了 run 的工作」与「run 自己停了」，所以红的时候看 `failures`/`run_alive` 字段即可判定是不是预算耗尽。
