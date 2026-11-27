@@ -35,7 +35,11 @@ pub const MAX_SOCKET_PATH_BYTES: usize = 103;
 /// never silently share one runtime.
 pub fn resolve(runtime: &Path, project: &Path, instance_home: &Path) -> io::Result<RuntimeScope> {
     let runtime_dir = canonicalize_allowing_missing(runtime)?;
-    let project_key = canonicalize_allowing_missing(project)?;
+    // The project half is resolved through `runtime_project_root` so a linked
+    // worktree keys as the main checkout it belongs to. A worktree that keyed
+    // itself would claim a *second* project over one runtime, which the scope
+    // claim check (and the desktop shell's known scopes) correctly refuse.
+    let project_key = canonicalize_allowing_missing(&runtime_project_root(project))?;
     let instance_home = canonicalize_allowing_missing(instance_home)?;
 
     // The key is the canonical runtime directory. It is a string rather than a
@@ -47,6 +51,94 @@ pub fn resolve(runtime: &Path, project: &Path, instance_home: &Path) -> io::Resu
         project_key: project_key.to_string_lossy().into_owned(),
         instance_home,
     })
+}
+
+/// The repository root that owns the runtime scope for `project`.
+///
+/// A git linked worktree is the same project as the checkout it was branched
+/// from: git writes a `.git` *file* holding `gitdir: <path>` whose admin
+/// directory carries a `commondir` file pointing back at the main repository's
+/// `.git`. Mapping a worktree to that main root is what lets every worktree
+/// share one guardian, one daemon and one frontend lease instead of each
+/// starting an unauthorized runtime of its own -- the failure mode where a
+/// conversation inside a worktree silently loses delegation because the daemon
+/// it just started never vouched for its client.
+///
+/// Everything that is not a linked worktree is returned unchanged: a normal
+/// repository (`.git` is a directory), a plain directory, a bare repository
+/// (whose common dir is not named `.git`), and a submodule (which has no
+/// `commondir`, so it stays its own project rather than joining its parent).
+///
+/// This is a pure filesystem read: no `git` subprocess, because `lifecycle` is
+/// linked by the desktop shell and must stay light.
+pub fn runtime_project_root(project: &Path) -> PathBuf {
+    let start = canonicalize_allowing_missing(project).unwrap_or_else(|_| project.to_path_buf());
+    for directory in start.ancestors() {
+        let dot_git = directory.join(".git");
+        let Ok(metadata) = std::fs::metadata(&dot_git) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            // A normal checkout: this directory *is* the project.
+            return project.to_path_buf();
+        }
+        if metadata.is_file() {
+            // A linked worktree or a submodule. Only the former has a
+            // `commondir`, so a submodule falls through to the unchanged path.
+            if let Some(main_root) = linked_worktree_main_root(directory, &dot_git) {
+                return main_root;
+            }
+            return project.to_path_buf();
+        }
+    }
+    project.to_path_buf()
+}
+
+/// The main checkout a linked worktree belongs to, when `dot_git` really is one.
+///
+/// Returns `None` for anything that is not a plain `.git` file with a readable
+/// `commondir`, which keeps a malformed or foreign file on the unchanged path
+/// rather than inventing a project.
+fn linked_worktree_main_root(worktree_root: &Path, dot_git: &Path) -> Option<PathBuf> {
+    let contents = std::fs::read_to_string(dot_git).ok()?;
+    let gitdir_raw = contents
+        .lines()
+        .next()?
+        .trim()
+        .strip_prefix("gitdir:")?
+        .trim();
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let gitdir = Path::new(gitdir_raw);
+    let gitdir = if gitdir.is_absolute() {
+        gitdir.to_path_buf()
+    } else {
+        worktree_root.join(gitdir)
+    };
+    let gitdir = canonicalize_allowing_missing(&gitdir).ok()?;
+
+    // A linked worktree's admin directory always points back at the shared
+    // `.git`. A submodule's does not, which is exactly how the two are told
+    // apart without spawning `git`.
+    let commondir_raw = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let commondir_raw = commondir_raw.trim();
+    if commondir_raw.is_empty() {
+        return None;
+    }
+    let commondir = Path::new(commondir_raw);
+    let common_dir = if commondir.is_absolute() {
+        commondir.to_path_buf()
+    } else {
+        gitdir.join(commondir)
+    };
+    let common_dir = canonicalize_allowing_missing(&common_dir).ok()?;
+    if common_dir.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        // A bare repository keeps everything directly in the common dir; there is
+        // no checkout to share, so it stays its own project.
+        return None;
+    }
+    common_dir.parent().map(Path::to_path_buf)
 }
 
 /// Canonicalise `path`, tolerating a missing tail.
@@ -260,7 +352,12 @@ pub fn instance_home_from_env(
 pub fn runtime_directory(project: &Path) -> PathBuf {
     match std::env::var_os("YI_AGENT_RUNTIME_DIR").filter(|value| !value.is_empty()) {
         Some(override_dir) => PathBuf::from(override_dir),
-        None => project.join(".yi-agent").join("runtime"),
+        // A linked worktree resolves to its main checkout, so every worktree of
+        // one repository shares a single runtime -- and with it the guardian,
+        // the daemon and the frontend lease the desktop already holds.
+        None => runtime_project_root(project)
+            .join(".yi-agent")
+            .join("runtime"),
     }
 }
 
@@ -519,6 +616,99 @@ mod tests {
         let one = resolve(&dir.path().join("r1"), dir.path(), dir.path()).unwrap();
         let two = resolve(&dir.path().join("r2"), dir.path(), dir.path()).unwrap();
         assert_eq!(one.conflict_with(&two), None);
+    }
+
+    /// Creates a main repository + linked worktree layout on disk without invoking
+    /// the `git` binary: the contract under test is exactly `.git` (a file holding
+    /// `gitdir: …`) plus `<gitdir>/commondir`.
+    fn make_linked_worktree_fixture(root: &Path, relative_gitdir: bool) -> (PathBuf, PathBuf) {
+        let main_repo = root.join("main-repo");
+        let worktree_admin = main_repo.join(".git/worktrees/card-1");
+        std::fs::create_dir_all(&worktree_admin).unwrap();
+        std::fs::write(worktree_admin.join("commondir"), "../..\n").unwrap();
+
+        let worktree = main_repo.join(".worktrees/kanban/card-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let gitdir_value = if relative_gitdir {
+            "../../../.git/worktrees/card-1".to_string()
+        } else {
+            worktree_admin.display().to_string()
+        };
+        std::fs::write(worktree.join(".git"), format!("gitdir: {gitdir_value}\n")).unwrap();
+
+        (main_repo, worktree)
+    }
+
+    #[test]
+    fn linked_worktree_resolves_to_main_repository_root_for_absolute_and_relative_gitdir() {
+        for relative in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (main_repo, worktree) = make_linked_worktree_fixture(dir.path(), relative);
+            let expected = std::fs::canonicalize(&main_repo).unwrap();
+
+            assert_eq!(
+                runtime_project_root(&worktree),
+                expected,
+                "relative={relative}: a worktree root must map to its main repository"
+            );
+
+            let nested = worktree.join("crates/sub");
+            std::fs::create_dir_all(&nested).unwrap();
+            assert_eq!(
+                runtime_project_root(&nested),
+                expected,
+                "relative={relative}: a directory inside a worktree must map to the main repository"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_repo_non_git_and_submodule_keep_their_own_root() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A plain directory that is not a repository at all.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(runtime_project_root(&plain), plain);
+
+        // A normal repository, where `.git` is a directory.
+        let normal = dir.path().join("normal");
+        std::fs::create_dir_all(normal.join(".git")).unwrap();
+        assert_eq!(runtime_project_root(&normal), normal);
+
+        // A submodule: `.git` is a file pointing at `.git/modules/<name>`, and that
+        // admin directory has no `commondir`. It is its own project, not the parent's.
+        let super_repo = dir.path().join("super");
+        let module_gitdir = super_repo.join(".git/modules/sub");
+        std::fs::create_dir_all(&module_gitdir).unwrap();
+        let sub = super_repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        assert_eq!(runtime_project_root(&sub), sub);
+    }
+
+    #[test]
+    fn main_repo_and_linked_worktree_resolve_to_identical_runtime_scope() {
+        if std::env::var_os("YI_AGENT_RUNTIME_DIR").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (main_repo, worktree) = make_linked_worktree_fixture(dir.path(), false);
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let main_runtime = runtime_directory(&main_repo);
+        let worktree_runtime = runtime_directory(&worktree);
+        assert_eq!(
+            canonicalize_allowing_missing(&main_runtime).unwrap(),
+            canonicalize_allowing_missing(&worktree_runtime).unwrap(),
+            "a worktree must use the main repository's runtime directory"
+        );
+
+        let main_scope = resolve(&main_runtime, &main_repo, &home).unwrap();
+        let worktree_scope = resolve(&worktree_runtime, &worktree, &home).unwrap();
+        assert_eq!(main_scope, worktree_scope);
+        assert_eq!(main_scope.conflict_with(&worktree_scope), None);
     }
 
     #[test]
