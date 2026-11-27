@@ -9,10 +9,11 @@ use std::path::Path;
 
 /// 卡片会话**首轮**的 objective：把计划跑完、把集成选项摆给用户，并接管卡片状态。
 ///
-/// 文案是跨进程契约（宿主不复刻，spec §4.3），两处措辞不能删：
-/// `Never merge yourself`（合并要单独走名额，见 [`merge_objective`]）与
-/// 「你负责这张卡的状态」。后者是本次改造的核心——看板不再猜，模型不写状态
-/// 卡片就停在原处。
+/// 文案是跨进程契约（宿主不复刻，spec §4.3），三段措辞不能删：
+/// `Never merge yourself`（合并要单独走名额，见 [`merge_objective`]）、
+/// 并行偏好（`Prefer parallelism`，否则模型会把本来互不依赖的任务串成一串）
+/// 与「你负责这张卡的状态」。最后一段是本次改造的核心——看板不再猜，模型不写
+/// 状态卡片就停在原处。
 pub fn engagement_objective(card: &yi_agent_kanban_core::card::Card) -> String {
     engagement_objective_for_paths(
         &card.plan_path.display().to_string(),
@@ -27,7 +28,10 @@ pub fn engagement_objective_for_paths(plan_path: &str, spec_path: &str) -> Strin
          Work only in this worktree. Use superpowers:subagent-driven-development \
          (or superpowers:executing-plans) to execute it, then \
          superpowers:finishing-a-development-branch to present the integration \
-         options to the user. Never merge yourself. If you are blocked, report BLOCKED.\n\n\
+         options to the user. Prefer parallelism: when tasks can be developed by \
+         subagents independently, dispatch them in parallel unless a real \
+         dependency or shared mutable state forces serial order. \
+         Never merge yourself. If you are blocked, report BLOCKED.\n\n\
          You own this card's kanban state. The board never guesses it. Before you \
          end a turn, when you need a decision from the user, and when the work is \
          finished, say where the card stands: run \
@@ -161,11 +165,13 @@ mod tests {
         assert!(objective.contains("a.spec.md"));
         assert!(objective.contains("Never merge yourself"));
         assert!(objective.contains("BLOCKED"));
+        assert!(objective.contains("Prefer parallelism"), "{objective}");
     }
 
     /// 实现轮文案是契约（宿主不复刻，spec §4.3）：改动会静默改变所有新会话的
     /// 行为，所以这里逐字钉住。旧约束（`Never merge yourself` / `BLOCKED`）必须
-    /// 还在——新加的职责说明不能把它们挤掉。
+    /// 还在——新加的职责说明不能把它们挤掉。并行偏好同样钉住：它只陈述偏好，
+    /// 不解除任何依赖，也不许被写成「无条件并行」。
     #[test]
     fn the_engagement_objective_is_verbatim() {
         let board = board_with(&["a"]);
@@ -176,7 +182,10 @@ mod tests {
              Work only in this worktree. Use superpowers:subagent-driven-development \
              (or superpowers:executing-plans) to execute it, then \
              superpowers:finishing-a-development-branch to present the integration \
-             options to the user. Never merge yourself. If you are blocked, report BLOCKED.\n\n\
+             options to the user. Prefer parallelism: when tasks can be developed by \
+             subagents independently, dispatch them in parallel unless a real \
+             dependency or shared mutable state forces serial order. \
+             Never merge yourself. If you are blocked, report BLOCKED.\n\n\
              You own this card's kanban state. The board never guesses it. Before you \
              end a turn, when you need a decision from the user, and when the work is \
              finished, say where the card stands: run \
@@ -202,6 +211,26 @@ mod tests {
         assert!(objective.contains("SUPERPOWERS_KANBAN_CARD"), "{objective}");
         assert!(objective.contains("Never merge yourself"), "{objective}");
         assert!(objective.contains("BLOCKED"), "{objective}");
+    }
+
+    /// 并行偏好不能变成「无条件并行」：文案必须同时给出例外（真依赖 / 共享可
+    /// 变状态），否则模型可能把有依赖的任务也拆开并行，产出一堆互相踩的实现。
+    /// 也不许与「别自己合并」冲突——并行是开发阶段的事，合并仍走名额。
+    #[test]
+    fn the_parallel_preference_keeps_its_exceptions() {
+        let board = board_with(&["a"]);
+        let card = board.get(&CardId::new("a")).unwrap().clone();
+        let objective = engagement_objective(&card);
+        assert!(objective.contains("Prefer parallelism"), "{objective}");
+        assert!(
+            objective.contains("developed by subagents independently"),
+            "只有互相独立才并行: {objective}"
+        );
+        assert!(
+            objective.contains("dependency or shared mutable state"),
+            "必须留下串行的例外: {objective}"
+        );
+        assert!(objective.contains("Never merge yourself"), "{objective}");
     }
 
     /// 合并轮是**另一段**文案：明确要求执行合并、指名 source/base/workdir，
