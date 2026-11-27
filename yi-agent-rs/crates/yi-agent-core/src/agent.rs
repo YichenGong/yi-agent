@@ -39,7 +39,14 @@ pub trait ProviderTurnGate: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct Session {
     messages: Vec<Message>,
+    /// 上一轮实测的**完整 prompt 总量**（`TokenUsage::prompt_total_tokens()`，
+    /// 不含 output）。命名沿用历史，语义已在本次修正。
     last_input_tokens: Option<u32>,
+    /// 上一轮实测的 output 数：下一轮请求会把它重新带回上下文。
+    last_output_tokens: Option<u32>,
+    /// 最近一次发出的 prefill 本地估算（含 system 与 tools schema）。
+    /// 只在 provider 没报 usage 时作为 compact 判据的兜底。
+    last_request_estimate: Option<u32>,
 }
 
 impl Session {
@@ -61,6 +68,54 @@ impl Session {
 
     pub fn set_last_input_tokens(&mut self, tokens: Option<u32>) {
         self.last_input_tokens = tokens;
+    }
+
+    pub fn last_output_tokens(&self) -> Option<u32> {
+        self.last_output_tokens
+    }
+
+    pub fn set_last_output_tokens(&mut self, tokens: Option<u32>) {
+        self.last_output_tokens = tokens;
+    }
+
+    pub fn last_request_estimate(&self) -> Option<u32> {
+        self.last_request_estimate
+    }
+
+    pub fn set_last_request_estimate(&mut self, tokens: Option<u32>) {
+        self.last_request_estimate = tokens;
+    }
+
+    /// compact 判据的**唯一读取口**。
+    ///
+    /// 有实测值就用「上一轮的完整 prompt + 上一轮回复」——下一轮请求会带上那条
+    /// 回复，所以它也是下一轮 prefill 的一部分。没有实测值（provider 本轮没报
+    /// usage）才回落到本地估算。两者都不存在时才返回 `None`。
+    pub fn compact_judge_tokens(&self) -> Option<u32> {
+        if let Some(input) = self.last_input_tokens {
+            Some(input.saturating_add(self.last_output_tokens.unwrap_or(0)))
+        } else {
+            self.last_request_estimate
+        }
+    }
+
+    /// 压缩成功 / `/clear` / `/compact` 之后清空三项追踪。
+    ///
+    /// 留着旧值会让 `maybe_auto_compact` 在下一轮立刻二次触发。
+    pub fn clear_token_tracking(&mut self) {
+        self.last_input_tokens = None;
+        self.last_output_tokens = None;
+        self.last_request_estimate = None;
+    }
+
+    /// 把另一份 session 的用量追踪整体搬过来。
+    ///
+    /// `set_session_messages` 只搬消息，不搬这三个字段；漏搬会让 resume 载入的
+    /// 基线在 rebuild 后归零，auto-compact 首轮失效。
+    pub fn adopt_token_state(&mut self, other: &Session) {
+        self.last_input_tokens = other.last_input_tokens;
+        self.last_output_tokens = other.last_output_tokens;
+        self.last_request_estimate = other.last_request_estimate;
     }
 
     pub fn replace_messages(&mut self, messages: Vec<Message>) {
@@ -1546,6 +1601,15 @@ async fn think_phase(
             // activity before the provider returns real usage
             // (OpenAI-compatible APIs only send usage at stream end).
             let prefill_estimate = estimate_prefill_tokens(&request);
+            {
+                // 本轮发请求前：记下本次估算，并清掉上一轮的实测值。
+                // 若本轮 provider 不报 usage，下一轮的判据必须回落到这份估算，
+                // 而不是被上一轮的旧实测值遮蔽。
+                let mut current = session.lock().unwrap();
+                current.set_last_request_estimate(Some(prefill_estimate));
+                current.set_last_input_tokens(None);
+                current.set_last_output_tokens(None);
+            }
             let _ = tx.try_send(AgentEvent::EstimatedPrefill(prefill_estimate));
             operation = Some(request);
         }
@@ -1710,10 +1774,9 @@ async fn think_phase(
     };
 
     if let Some(usage) = last_usage {
-        session
-            .lock()
-            .unwrap()
-            .set_last_input_tokens(Some(usage.input_tokens));
+        let mut current = session.lock().unwrap();
+        current.set_last_input_tokens(Some(usage.prompt_total_tokens()));
+        current.set_last_output_tokens(Some(usage.output_tokens));
     }
 
     // Log the full accumulated response content at debug level (never repeats across turns).
@@ -2549,7 +2612,17 @@ async fn maybe_auto_compact(
         return (AutoCompact::Skipped, false);
     };
     let snapshot = session.lock().unwrap().clone();
-    match snapshot.last_input_tokens() {
+    let judge = snapshot.compact_judge_tokens();
+    if snapshot.last_input_tokens().is_none()
+        && let Some(estimate) = judge.filter(|tokens| *tokens >= threshold)
+    {
+        tracing::info!(
+            threshold,
+            estimate,
+            "compact judge falling back to local estimate: provider reported no usage"
+        );
+    }
+    match judge {
         Some(tokens) if tokens >= threshold => {}
         _ => return (AutoCompact::Skipped, false),
     }
@@ -2643,7 +2716,7 @@ async fn maybe_auto_compact(
                     session
                         .lock()
                         .unwrap()
-                        .last_input_tokens()
+                        .compact_judge_tokens()
                         .is_some_and(|tokens| tokens >= threshold)
                 });
             if !still_over_threshold {
@@ -2657,7 +2730,7 @@ async fn maybe_auto_compact(
             {
                 let mut current = session.lock().unwrap();
                 current.replace_messages(new_messages.clone());
-                current.set_last_input_tokens(None);
+                current.clear_token_tracking();
             }
             let _ = tx
                 .send(AgentEvent::AutoCompacting {
@@ -2740,20 +2813,6 @@ async fn accumulate_provider_stream(
     Ok((content, end, last_usage, leases))
 }
 
-/// Heuristic token estimate: ASCII ~4 chars/token, non-ASCII (CJK etc.) ~1.5 chars/token.
-fn estimate_tokens(text: &str) -> u32 {
-    let mut ascii = 0u32;
-    let mut non_ascii = 0u32;
-    for c in text.chars() {
-        if (c as u32) < 0x80 {
-            ascii += 1;
-        } else {
-            non_ascii += 1;
-        }
-    }
-    (ascii as f32 / 4.0 + non_ascii as f32 / 1.5) as u32
-}
-
 /// Combine the static configuration with one live operation snapshot.
 ///
 /// Only the five fields the snapshot owns are overridden. Model selection,
@@ -2777,7 +2836,6 @@ fn merge_static_and_live(
     effective
 }
 
-/// Estimate prefill tokens from the full request (system + tools + all messages).
 /// 人类可读的字节数，用于降级提示（`69.3 MB → 1.2 MB`）。
 fn human_bytes(bytes: usize) -> String {
     const KIB: f64 = 1024.0;
@@ -2792,40 +2850,7 @@ fn human_bytes(bytes: usize) -> String {
 }
 
 fn estimate_prefill_tokens(req: &crate::provider::ProviderRequest) -> u32 {
-    let mut total = req.system.as_deref().map(estimate_tokens).unwrap_or(0);
-    // Tools schema (name + description + input_schema JSON) is part of prefill.
-    for tool in &req.tools {
-        total += estimate_tokens(&tool.name);
-        total += estimate_tokens(&tool.description);
-        total += estimate_tokens(&tool.input_schema.to_string());
-    }
-    for msg in &req.messages {
-        for block in &msg.content {
-            match block {
-                crate::message::ContentBlock::Text(t) => total += estimate_tokens(t),
-                crate::message::ContentBlock::ToolUse { name, input, .. } => {
-                    total += estimate_tokens(name);
-                    total += estimate_tokens(&input.to_string());
-                }
-                crate::message::ContentBlock::ToolResult { content, .. } => {
-                    for b in content {
-                        if let crate::message::ContentBlock::Text(t) = b {
-                            total += estimate_tokens(t);
-                        }
-                    }
-                }
-                crate::message::ContentBlock::Image { .. } => {
-                    total += crate::compact::IMAGE_TOKEN_ESTIMATE as u32;
-                }
-                // 与 compact 的 estimate_block_tokens 口径一致：只按明文估算，
-                // 凭证不计入，否则状态栏估算与实际上下文漂移（spec §3.3）。
-                crate::message::ContentBlock::Thinking { text, .. } => {
-                    total += estimate_tokens(text);
-                }
-            }
-        }
-    }
-    total
+    u32::try_from(crate::token_estimate::estimate_request_tokens(req)).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -8595,29 +8620,6 @@ mod tests {
     }
 
     #[test]
-    fn estimate_tokens_ascii() {
-        // 8 ASCII chars → 8/4 = 2 tokens
-        assert_eq!(estimate_tokens("hello!!!"), 2);
-    }
-
-    #[test]
-    fn estimate_tokens_cjk() {
-        // 3 CJK chars → 3/1.5 = 2 tokens
-        assert_eq!(estimate_tokens("你好吗"), 2);
-    }
-
-    #[test]
-    fn estimate_tokens_mixed() {
-        // 4 ASCII + 3 CJK → 1 + 2 = 3 tokens
-        assert_eq!(estimate_tokens("hi!!你好吗"), 3);
-    }
-
-    #[test]
-    fn estimate_tokens_empty() {
-        assert_eq!(estimate_tokens(""), 0);
-    }
-
-    #[test]
     fn prefill_estimate_counts_image_tokens() {
         let req = crate::provider::ProviderRequest {
             model: "test-model".into(),
@@ -8638,8 +8640,88 @@ mod tests {
         };
         assert_eq!(
             estimate_prefill_tokens(&req),
-            crate::compact::IMAGE_TOKEN_ESTIMATE as u32
+            crate::token_estimate::IMAGE_TOKEN_ESTIMATE as u32
         );
+    }
+
+    #[test]
+    fn prefill_estimate_counts_images_inside_tool_results() {
+        // `view_image` 把图片放在 ToolResult 里。旧实现只认 Text，
+        // 这类图片的 1844 token 被完全漏算。
+        let req = crate::provider::ProviderRequest {
+            model: "test-model".into(),
+            system: None,
+            messages: vec![crate::message::Message {
+                role: crate::message::Role::Tool,
+                content: vec![crate::message::ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: vec![crate::message::ContentBlock::Image {
+                        source: crate::message::ImageSource::Base64 {
+                            media_type: "image/png".into(),
+                            data: "AAAA".into(),
+                        },
+                        detail: crate::message::ImageDetail::High,
+                        path: None,
+                    }],
+                    is_error: false,
+                }],
+            }],
+            tools: Vec::new(),
+            params: crate::provider::GenParams::default(),
+        };
+        assert_eq!(
+            estimate_prefill_tokens(&req),
+            crate::token_estimate::IMAGE_TOKEN_ESTIMATE as u32
+        );
+    }
+
+    #[test]
+    fn compact_judge_prefers_measured_prompt_plus_next_reply() {
+        let mut session = Session::new();
+        session.set_last_input_tokens(Some(1000));
+        session.set_last_output_tokens(Some(200));
+        session.set_last_request_estimate(Some(5000));
+        assert_eq!(
+            session.compact_judge_tokens(),
+            Some(1200),
+            "实测值优先，且要带上下一轮会多出来的那条回复"
+        );
+    }
+
+    #[test]
+    fn compact_judge_falls_back_to_the_local_estimate() {
+        let mut session = Session::new();
+        session.set_last_request_estimate(Some(5000));
+        assert_eq!(session.compact_judge_tokens(), Some(5000));
+    }
+
+    #[test]
+    fn compact_judge_is_none_without_any_measurement() {
+        assert_eq!(Session::new().compact_judge_tokens(), None);
+    }
+
+    #[test]
+    fn clear_token_tracking_drops_all_three() {
+        let mut session = Session::new();
+        session.set_last_input_tokens(Some(1));
+        session.set_last_output_tokens(Some(2));
+        session.set_last_request_estimate(Some(3));
+        session.clear_token_tracking();
+        assert_eq!(session.last_input_tokens(), None);
+        assert_eq!(session.last_output_tokens(), None);
+        assert_eq!(session.last_request_estimate(), None);
+    }
+
+    #[test]
+    fn adopt_token_state_copies_all_three() {
+        let mut source = Session::new();
+        source.set_last_input_tokens(Some(10));
+        source.set_last_output_tokens(Some(20));
+        source.set_last_request_estimate(Some(30));
+        let mut target = Session::new();
+        target.adopt_token_state(&source);
+        assert_eq!(target.compact_judge_tokens(), Some(30));
+        assert_eq!(target.last_request_estimate(), Some(30));
     }
 
     #[test]

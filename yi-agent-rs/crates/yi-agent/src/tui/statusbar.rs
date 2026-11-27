@@ -742,6 +742,25 @@ mod tests {
     }
 
     #[test]
+    fn statusbar_prefill_uses_the_full_prompt_total() {
+        let usage = yi_agent_core::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 5,
+            cache_creation_input_tokens: Some(7),
+            cache_read_input_tokens: Some(900),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: true,
+        };
+        let mut state = StatusBarState::default();
+        state.set_token_target(
+            usage.prompt_total_tokens() as u64,
+            usage.output_tokens as u64,
+        );
+        // 必须是完整 prompt 总量 1007，而不是 Anthropic 口径下的 100。
+        assert_eq!(state.target_input, 1007);
+    }
+
+    #[test]
     fn test_prefill_estimate_resets_per_call() {
         let mut s = StatusBarState::default();
         s.set_token_target(1000, 50);

@@ -212,6 +212,10 @@ pub struct TurnUsage {
     /// 命中 prompt cache 读取的 token;旧日志缺失按 0。
     #[serde(default)]
     pub cache_read_input_tokens: u32,
+    /// 该次调用的**完整 prompt 总量**;旧日志缺失时 `None`，读侧回退
+    /// `input_tokens`（与修复前的行为一致）。累计行不写（不是单次请求口径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_total_tokens: Option<u32>,
 }
 
 /// 一个 thread 的累计用量。`u64`：长会话里 input 很容易超过 `u32` 上限。
@@ -587,6 +591,7 @@ impl ThreadStore {
                 totals.cache_creation_input_tokens,
             ),
             cache_read_input_tokens: crate::server::saturate_u32(totals.cache_read_input_tokens),
+            prompt_total_tokens: None,
         };
         self.append_turn(
             new_id,
@@ -2913,6 +2918,45 @@ mod tests {
     }
 
     #[test]
+    fn turn_usage_without_prompt_total_still_deserializes() {
+        // 旧日志没有该字段：必须能读，且为 None（读侧回退 input_tokens）。
+        let json = r#"{"model":"m","input_tokens":10,"output_tokens":2}"#;
+        let u: TurnUsage = serde_json::from_str(json).unwrap();
+        assert_eq!(u.prompt_total_tokens, None);
+        assert_eq!(u.input_tokens, 10);
+    }
+
+    #[test]
+    fn turn_usage_round_trips_prompt_total() {
+        let u = TurnUsage {
+            model: "m".into(),
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 900,
+            prompt_total_tokens: Some(910),
+        };
+        let json = serde_json::to_string(&u).unwrap();
+        assert!(json.contains("\"prompt_total_tokens\":910"));
+        let back: TurnUsage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.prompt_total_tokens, Some(910));
+    }
+
+    #[test]
+    fn turn_usage_omits_prompt_total_when_absent() {
+        let u = TurnUsage {
+            model: "m".into(),
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            prompt_total_tokens: None,
+        };
+        let json = serde_json::to_string(&u).unwrap();
+        assert!(!json.contains("prompt_total_tokens"));
+    }
+
+    #[test]
     fn totals_sum_usage_total_across_turns() {
         let (_dir, s) = store();
         s.create(&meta("t1")).unwrap();
@@ -2924,6 +2968,7 @@ mod tests {
                 output_tokens: 1,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
+                prompt_total_tokens: None,
             }),
             usage_total: Some(TurnUsage {
                 model: "m".into(),
@@ -2931,6 +2976,7 @@ mod tests {
                 output_tokens: 2,
                 cache_creation_input_tokens: 3,
                 cache_read_input_tokens: 4,
+                prompt_total_tokens: None,
             }),
             messages: Vec::new(),
         };
@@ -2987,6 +3033,7 @@ mod tests {
             output_tokens: 2,
             cache_creation_input_tokens: 30,
             cache_read_input_tokens: 40,
+            prompt_total_tokens: None,
         };
         let s = serde_json::to_string(&u).unwrap();
         let back: TurnUsage = serde_json::from_str(&s).unwrap();
@@ -3430,6 +3477,7 @@ mod tests {
                         output_tokens: 50,
                         cache_creation_input_tokens: 0,
                         cache_read_input_tokens: 0,
+                        prompt_total_tokens: None,
                     }),
                     usage_total: Some(TurnUsage {
                         model: "m".into(),
@@ -3437,6 +3485,7 @@ mod tests {
                         output_tokens: 50,
                         cache_creation_input_tokens: 0,
                         cache_read_input_tokens: 0,
+                        prompt_total_tokens: None,
                     }),
                     messages: Vec::new(),
                 },

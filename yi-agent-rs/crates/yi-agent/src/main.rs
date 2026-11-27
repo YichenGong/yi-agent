@@ -2170,8 +2170,8 @@ async fn load_permission_checker_for_workdir_async(
 pub(crate) struct ResumeSeed {
     /// 已按 `forkable_messages` 截断、可直接种进 `Session` 的转录。
     pub messages: Vec<yi_agent_core::Message>,
-    /// 上次的 input token 数，让 auto-compact 在首轮即生效。
-    pub last_input_tokens: Option<u32>,
+    /// 上次的完整 prompt 总量与 output，让 auto-compact 在首轮即生效。
+    pub usage: Option<crate::session_store::SeedUsage>,
     /// 启动后立即发送的提示词。
     pub prompt: Option<String>,
     /// 已打开的 store（持有跨进程锁）。
@@ -2209,13 +2209,13 @@ fn run_resume(cli: Cli, spec: Option<String>, last: bool, prompt: Option<String>
     // OpenError 区分「被占用」与「不存在」：前者提示 fork，后者提示 threads。
     let session = crate::session_store::TuiSessionStore::open(&workdir, &thread_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (messages, last_input_tokens) = session.load_seed()?;
+    let (messages, usage) = session.load_seed()?;
 
     run_agent_with_seed(
         cli,
         Some(ResumeSeed {
             messages,
-            last_input_tokens,
+            usage,
             prompt,
             store: session,
         }),
@@ -2257,13 +2257,13 @@ fn run_fork(cli: Cli, spec: String, prompt: Option<String>) -> Result<()> {
 
     let session = crate::session_store::TuiSessionStore::open(&workdir, &created)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (messages, last_input_tokens) = session.load_seed()?;
+    let (messages, usage) = session.load_seed()?;
 
     run_agent_with_seed(
         cli,
         Some(ResumeSeed {
             messages,
-            last_input_tokens,
+            usage,
             prompt,
             store: session,
         }),
@@ -2887,16 +2887,16 @@ fn run_headless(
     // 读到未合流的旧状态。升格失败只记日志：`load` 自己也会合流 partial，
     // 消息不会丢，升格的意义是让磁盘也收尾。
     let mut seed_messages = Vec::new();
-    let mut seed_last_input = None;
+    let mut seed_usage = None;
     if let Some(store) = &session_store
         && resume.is_some()
     {
         if let Err(e) = store.promote_pending() {
             eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
         }
-        let (messages, last_input) = store.load_seed()?;
+        let (messages, usage) = store.load_seed()?;
         seed_messages = messages;
-        seed_last_input = last_input;
+        seed_usage = usage;
     }
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -2905,7 +2905,7 @@ fn run_headless(
         let decision_rx = Arc::new(tokio::sync::Mutex::new(decision_rx));
 
         let mut session = yi_agent_core::Session::from_messages(seed_messages);
-        session.set_last_input_tokens(seed_last_input);
+        seed_session_usage(&mut session, seed_usage);
         let session_handle = Arc::new(std::sync::Mutex::new(session));
 
         let mut agent = yi_agent_runtime::bootstrap::attach_live_source(
@@ -3472,16 +3472,26 @@ fn side_startup_source(
     provider: Arc<dyn Provider>,
     primary: std::path::PathBuf,
     initial_messages: &[yi_agent_core::Message],
-    initial_last_input: Option<u32>,
+    initial_usage: Option<crate::session_store::SeedUsage>,
 ) -> yi_agent_runtime::side_conversation::EffectiveSideSource {
     let mut seeded = yi_agent_core::Session::from_messages(initial_messages.to_vec());
-    seeded.set_last_input_tokens(initial_last_input);
+    seed_session_usage(&mut seeded, initial_usage);
     side_source_snapshot_with_session(
         agent_config,
         provider,
         primary,
         Arc::new(std::sync::Mutex::new(seeded)),
     )
+}
+
+/// 把 resume 载入的用量基线灌进 session。两字段同源写入，避免一个有一个没有。
+fn seed_session_usage(
+    session: &mut yi_agent_core::Session,
+    usage: Option<crate::session_store::SeedUsage>,
+) {
+    let Some(usage) = usage else { return };
+    session.set_last_input_tokens(Some(usage.prompt_total_tokens));
+    session.set_last_output_tokens(Some(usage.output_tokens));
 }
 
 /// 同上,但直接复用主 driver 真实持有的那个 session `Arc`。
@@ -3684,7 +3694,7 @@ fn run_tui_agent(
         // 会话存储：resume/fork 用调用方已打开的那份（它已持锁），
         // 否则现建一个新会话。建失败不阻断 TUI——只是这次会话不落盘，
         // 用户仍能对话。
-        let (initial_messages, initial_last_input, startup_prompt, seeded_store, replay_cells) =
+        let (initial_messages, initial_usage, startup_prompt, seeded_store, replay_cells) =
             match seed {
                 Some(seed) => {
                     // 回放要用落盘的 items，不是种进 session 的 messages：
@@ -3708,7 +3718,7 @@ fn run_tui_agent(
                         });
                     (
                         seed.messages,
-                        seed.last_input_tokens,
+                        seed.usage,
                         seed.prompt,
                         Some(Arc::new(seed.store)),
                         cells,
@@ -3780,7 +3790,7 @@ fn run_tui_agent(
                         Arc::clone(&provider),
                         snapshot_workdir.clone(),
                         &initial_messages,
-                        initial_last_input,
+                        initial_usage,
                     ),
                 ));
                 let handles = crate::side_driver::spawn_side_driver(
@@ -3867,7 +3877,7 @@ fn run_tui_agent(
             // 的 CallerContext 绑在它上面。resume 时用种子填进去；新会话等价于
             // 原来的空 session，行为零变化。
             let mut initial = yi_agent_core::Session::from_messages(initial_messages.clone());
-            initial.set_last_input_tokens(initial_last_input);
+            seed_session_usage(&mut initial, initial_usage);
             let session_handle = Arc::new(std::sync::Mutex::new(initial));
             let mut agent = yi_agent_runtime::bootstrap::attach_live_source(
                 yi_agent_core::Agent::new(
@@ -3918,7 +3928,7 @@ fn run_tui_agent(
                                 Arc::clone(&handle),
                             );
                             handle.lock().unwrap().replace_messages(Vec::new());
-                            handle.lock().unwrap().set_last_input_tokens(None);
+                            handle.lock().unwrap().clear_token_tracking();
                             // 持久化也要清：否则 resume 回来历史还在，与屏幕不符。
                             if let Some(store) = session_store_for_driver.as_ref()
                                 && let Err(e) = store.clear()
@@ -3983,7 +3993,7 @@ fn run_tui_agent(
                                     // yet". Keep that: a stale pre-compaction
                                     // count would re-trigger auto-compaction on
                                     // the very next turn.
-                                    handle.lock().unwrap().set_last_input_tokens(None);
+                                    handle.lock().unwrap().clear_token_tracking();
                                     // 持久化：只换上下文、不写 items——/compact 不改
                                     // 变用户可见的内容集合，回放时不该多出一段。
                                     if let Some(store) = session_store_for_driver.as_ref() {
@@ -5420,7 +5430,7 @@ mod tests {
             Arc::new(SideTestProvider),
             std::path::PathBuf::from("/tmp/proj"),
             session.messages(),
-            session.last_input_tokens(),
+            None,
         );
         let publisher = yi_agent_runtime::side_conversation::SideSourcePublisher::new(source);
         let snapshot = publisher.snapshot().await.expect("resume 历史必须可继承");

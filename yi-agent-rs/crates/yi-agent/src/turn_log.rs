@@ -72,6 +72,7 @@ impl TurnLog {
                     output_tokens,
                     cache_creation_input_tokens,
                     cache_read_input_tokens,
+                    prompt_total_tokens,
                     ..
                 } => {
                     self.usage = Some(TurnUsage {
@@ -80,6 +81,7 @@ impl TurnLog {
                         output_tokens,
                         cache_creation_input_tokens,
                         cache_read_input_tokens,
+                        prompt_total_tokens: Some(prompt_total_tokens),
                     });
                     let totals = t.turn_totals();
                     self.usage_total = Some(TurnUsage {
@@ -96,6 +98,8 @@ impl TurnLog {
                         cache_read_input_tokens: yi_agent_app_server::server::saturate_u32(
                             totals.cache_read_input_tokens,
                         ),
+                        // 累计行不是单次请求口径，不写派生值。
+                        prompt_total_tokens: None,
                     });
                 }
                 _ => {}

@@ -62,6 +62,7 @@ impl yi_agent_core::Provider for UsageProvider {
         let events = vec![
             yi_agent_core::provider::ProviderEvent::TextDelta("hi".into()),
             yi_agent_core::provider::ProviderEvent::Usage(yi_agent_core::provider::TokenUsage {
+                input_tokens_exclude_cache: false,
                 input_tokens: 1_234,
                 output_tokens: 56,
                 cache_creation_input_tokens: Some(7),

@@ -38,6 +38,26 @@ impl std::fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
+/// resume 时带给新 session 的用量基线。
+///
+/// 两个字段都要：只带 prompt 会让恢复后的判据少算上一轮回复；只带 input 会在
+/// Anthropic 原生通道上漏掉缓存命中部分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SeedUsage {
+    pub prompt_total_tokens: u32,
+    pub output_tokens: u32,
+}
+
+impl SeedUsage {
+    fn from_turn_usage(usage: &yi_agent_app_server::thread_store::TurnUsage) -> Self {
+        Self {
+            // 旧日志没有派生字段时回退到 input_tokens（与今天的口径完全一致）。
+            prompt_total_tokens: usage.prompt_total_tokens.unwrap_or(usage.input_tokens),
+            output_tokens: usage.output_tokens,
+        }
+    }
+}
+
 /// TUI 进程持有的会话句柄：store + 锁 + id。
 pub struct TuiSessionStore {
     store: ThreadStore,
@@ -212,17 +232,17 @@ impl TuiSessionStore {
     /// 会让下一轮请求带上一个没有配对结果的 tool_use——API 直接 400。
     /// 同一函数 fork 也在用，两处共享一条截断规则。
     ///
-    /// 返回的 `last_input_tokens` 让 auto-compact 在 resume 后的首轮即生效，
+    /// 返回的 `SeedUsage` 让 auto-compact 在 resume 后的首轮即生效，
     /// 不必等到第一次真实测量。
-    pub fn load_seed(&self) -> std::io::Result<(Vec<Message>, Option<u32>)> {
+    pub fn load_seed(&self) -> std::io::Result<(Vec<Message>, Option<SeedUsage>)> {
         let loaded = self
             .store
             .load(&self.thread_id)?
             .ok_or_else(|| std::io::Error::other("thread disappeared"))?;
         let session = yi_agent_core::Session::from_messages(loaded.messages);
         let seed = yi_agent_core::forkable_messages(&session);
-        let last_input = loaded.usage.as_ref().map(|u| u.input_tokens);
-        Ok((seed, last_input))
+        let usage = loaded.usage.as_ref().map(SeedUsage::from_turn_usage);
+        Ok((seed, usage))
     }
 
     /// 回放用：返回落盘的 items 与是否有崩溃残留的轮次。
@@ -586,6 +606,74 @@ mod tests {
             seed.len()
         );
         assert_eq!(seed[2].role, Role::User);
+    }
+
+    #[test]
+    fn turn_log_carries_the_full_prompt_total() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            yi_agent_app_server::thread_store::ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+        store
+            .append_turn(
+                &[],
+                &[Message::user("hi")],
+                Some(yi_agent_app_server::thread_store::TurnUsage {
+                    model: "m".into(),
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 900,
+                    prompt_total_tokens: Some(1000),
+                }),
+                None,
+            )
+            .unwrap();
+
+        let (_messages, usage) = store.load_seed().unwrap();
+        let usage = usage.expect("seed must carry usage");
+        assert_eq!(usage.prompt_total_tokens, 1000);
+        assert_eq!(usage.output_tokens, 40);
+    }
+
+    #[test]
+    fn load_seed_falls_back_to_input_when_the_log_predates_the_field() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            yi_agent_app_server::thread_store::ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+        store
+            .append_turn(
+                &[],
+                &[Message::user("hi")],
+                Some(yi_agent_app_server::thread_store::TurnUsage {
+                    model: "m".into(),
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    prompt_total_tokens: None,
+                }),
+                None,
+            )
+            .unwrap();
+
+        let (_messages, usage) = store.load_seed().unwrap();
+        assert_eq!(
+            usage.expect("seed must carry usage").prompt_total_tokens,
+            100,
+            "旧日志没有派生字段时必须回退 input_tokens"
+        );
     }
 
     #[test]

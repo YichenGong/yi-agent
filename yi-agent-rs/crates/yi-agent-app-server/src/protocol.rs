@@ -624,6 +624,11 @@ pub enum Notification {
         output_tokens: u32,
         cache_creation_input_tokens: u32,
         cache_read_input_tokens: u32,
+        /// 本轮最后一次调用的**完整 prompt 总量**（上下文占用口径）。
+        ///
+        /// 与 `input_tokens` 的区别只在 Anthropic 原生通道：后者不含缓存命中。
+        /// 客户端用它算「上下文还剩多少」，用 `input_tokens` 算钱。
+        prompt_total_tokens: u32,
         #[ts(type = "number")]
         total_input_tokens: u64,
         #[ts(type = "number")]
@@ -1601,6 +1606,7 @@ mod tests {
             output_tokens: 3,
             cache_creation_input_tokens: 100,
             cache_read_input_tokens: 200,
+            prompt_total_tokens: 300,
             total_input_tokens: 1_000,
             total_output_tokens: 300,
             total_cache_creation_input_tokens: 500,
@@ -1615,6 +1621,7 @@ mod tests {
         assert_eq!(v["params"]["output_tokens"], 3);
         assert_eq!(v["params"]["cache_creation_input_tokens"], 100);
         assert_eq!(v["params"]["cache_read_input_tokens"], 200);
+        assert_eq!(v["params"]["prompt_total_tokens"], 300);
         assert_eq!(v["params"]["total_input_tokens"], 1_000);
         assert_eq!(v["params"]["total_output_tokens"], 300);
         // subagent 三个值走 snake_case（与其它用量字段同款），且不并入 total_*。

@@ -134,6 +134,7 @@ describe("Session", () => {
         output_tokens: 3,
         cache_creation_input_tokens: 100,
         cache_read_input_tokens: 200,
+        prompt_total_tokens: 310,
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_cache_creation_input_tokens: 0,
@@ -149,6 +150,7 @@ describe("Session", () => {
       output: 3,
       cacheWrite: 100,
       cacheRead: 200,
+      promptTotal: 310,
     });
   });
 
@@ -168,6 +170,7 @@ describe("Session", () => {
         output_tokens: 3,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
+        prompt_total_tokens: 99,
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_cache_creation_input_tokens: 0,
@@ -178,7 +181,14 @@ describe("Session", () => {
       },
     });
     s.adoptPersistedUsage({ model: "old", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
-    expect(s.usage).toEqual({ model: "m2", input: 99, output: 3, cacheRead: 0, cacheWrite: 0 });
+    expect(s.usage).toEqual({
+      model: "m2",
+      input: 99,
+      output: 3,
+      cacheRead: 0,
+      cacheWrite: 0,
+      promptTotal: 99,
+    });
   });
 
   it("ignores a null persisted usage", () => {
@@ -211,17 +221,49 @@ describe("Session", () => {
     });
   });
 
+  it("maps prompt_total_tokens from the live usage notification", () => {
+    const s = new Session();
+    s.apply({
+      method: "thread/tokenUsage/updated",
+      params: {
+        thread_id: "t",
+        model: "m",
+        input_tokens: 100,
+        output_tokens: 5,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 900,
+        prompt_total_tokens: 1000,
+        total_input_tokens: 100,
+        total_output_tokens: 5,
+        total_cache_creation_input_tokens: 0,
+        total_cache_read_input_tokens: 900,
+        subagent_input_tokens: 0,
+        subagent_output_tokens: 0,
+        subagent_cache_read_tokens: 0,
+      },
+    } as unknown as Notification);
+    expect(s.usage?.promptTotal).toBe(1000);
+    expect(s.usage?.input).toBe(100);
+  });
+
   it("keeps the latest cumulative usage snapshot", () => {
     const s = new Session();
     s.apply({
       method: "thread/tokenUsage/updated",
-      params: { thread_id: "t", model: "m", input_tokens: 100, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 9, total_input_tokens: 100, total_output_tokens: 2, total_cache_creation_input_tokens: 0, total_cache_read_input_tokens: 9, subagent_input_tokens: 0, subagent_output_tokens: 0, subagent_cache_read_tokens: 0 },
+      params: { thread_id: "t", model: "m", input_tokens: 100, output_tokens: 0, cache_creation_input_tokens: 0, prompt_total_tokens: 109, cache_read_input_tokens: 9, total_input_tokens: 100, total_output_tokens: 2, total_cache_creation_input_tokens: 0, total_cache_read_input_tokens: 9, subagent_input_tokens: 0, subagent_output_tokens: 0, subagent_cache_read_tokens: 0 },
     });
     s.apply({
       method: "thread/tokenUsage/updated",
-      params: { thread_id: "t", model: "m", input_tokens: 100, output_tokens: 42, cache_creation_input_tokens: 0, cache_read_input_tokens: 9, total_input_tokens: 100, total_output_tokens: 42, total_cache_creation_input_tokens: 0, total_cache_read_input_tokens: 9, subagent_input_tokens: 0, subagent_output_tokens: 0, subagent_cache_read_tokens: 0 },
+      params: { thread_id: "t", model: "m", input_tokens: 100, output_tokens: 42, cache_creation_input_tokens: 0, prompt_total_tokens: 109, cache_read_input_tokens: 9, total_input_tokens: 100, total_output_tokens: 42, total_cache_creation_input_tokens: 0, total_cache_read_input_tokens: 9, subagent_input_tokens: 0, subagent_output_tokens: 0, subagent_cache_read_tokens: 0 },
     });
-    expect(s.usage).toEqual({ model: "m", input: 100, output: 42, cacheRead: 9, cacheWrite: 0 });
+    expect(s.usage).toEqual({
+      model: "m",
+      input: 100,
+      output: 42,
+      cacheRead: 9,
+      cacheWrite: 0,
+      promptTotal: 109,
+    });
   });
 
   it("keeps cumulative totals from the usage notification", () => {
@@ -235,6 +277,7 @@ describe("Session", () => {
         output_tokens: 2,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 5,
+        prompt_total_tokens: 15,
         total_input_tokens: 100,
         total_output_tokens: 20,
         total_cache_creation_input_tokens: 1,
@@ -245,7 +288,14 @@ describe("Session", () => {
       },
     });
     // 快照与累计是两套数：前者算上下文占用，后者是 `/usage` 与状态栏的主体。
-    expect(s.usage).toEqual({ model: "m", input: 10, output: 2, cacheRead: 5, cacheWrite: 0 });
+    expect(s.usage).toEqual({
+      model: "m",
+      input: 10,
+      output: 2,
+      cacheRead: 5,
+      cacheWrite: 0,
+      promptTotal: 15,
+    });
     expect(s.usageTotals).toEqual({ input: 100, output: 20, cacheRead: 50, cacheWrite: 1 });
   });
 
@@ -262,6 +312,7 @@ describe("Session", () => {
         output_tokens: 1,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
+        prompt_total_tokens: 1,
         total_input_tokens: 8,
         total_output_tokens: 2,
         total_cache_creation_input_tokens: 0,
@@ -287,6 +338,7 @@ describe("Session", () => {
         output_tokens: 2,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 5,
+        prompt_total_tokens: 15,
         total_input_tokens: 100,
         total_output_tokens: 20,
         total_cache_creation_input_tokens: 0,
@@ -315,6 +367,7 @@ describe("Session", () => {
         output_tokens: 1,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
+        prompt_total_tokens: 1,
         total_input_tokens: 1,
         total_output_tokens: 1,
         total_cache_creation_input_tokens: 0,
@@ -336,6 +389,7 @@ describe("Session", () => {
         output_tokens: 1,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
+        prompt_total_tokens: 1,
         total_input_tokens: 1,
         total_output_tokens: 1,
         total_cache_creation_input_tokens: 0,
@@ -485,7 +539,7 @@ describe("Session", () => {
     s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u1" } });
     s.apply({
       method: "thread/tokenUsage/updated",
-      params: { thread_id: "t", model: "m", input_tokens: 1, output_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, total_input_tokens: 1, total_output_tokens: 2, total_cache_creation_input_tokens: 0, total_cache_read_input_tokens: 0, subagent_input_tokens: 0, subagent_output_tokens: 0, subagent_cache_read_tokens: 0 },
+      params: { thread_id: "t", model: "m", input_tokens: 1, output_tokens: 2, cache_creation_input_tokens: 0, prompt_total_tokens: 1, cache_read_input_tokens: 0, total_input_tokens: 1, total_output_tokens: 2, total_cache_creation_input_tokens: 0, total_cache_read_input_tokens: 0, subagent_input_tokens: 0, subagent_output_tokens: 0, subagent_cache_read_tokens: 0 },
     });
     s.apply({ method: "error", params: { message: "boom" } });
     s.apply({

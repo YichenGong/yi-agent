@@ -1863,6 +1863,8 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
     // land it on the live handle, or the first post-resume turn's
     // auto-compact check reads `None` and short-circuits.
     loaded.set_last_input_tokens(Some(1234));
+    loaded.set_last_output_tokens(Some(250));
+    loaded.set_last_request_estimate(Some(4000));
     let rebuilt_loaded = rebuild_thread_agent_with_theme(bootstrapped, Some(loaded), test_theme());
     assert!(
         Arc::ptr_eq(&handle_c, &rebuilt_loaded.agent.session_handle()),
@@ -1877,6 +1879,17 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         rebuilt_loaded.agent.session().last_input_tokens(),
         Some(1234),
         "apply_session must carry the resumed input-token count onto the live handle"
+    );
+    // 三项追踪必须一起搬：只搬 prompt 会让恢复后的判据少算上一轮回复。
+    assert_eq!(
+        rebuilt_loaded.agent.session().compact_judge_tokens(),
+        Some(1484),
+        "apply_session must carry the full compaction baseline onto the live handle"
+    );
+    assert_eq!(
+        rebuilt_loaded.agent.session().last_request_estimate(),
+        Some(4000),
+        "the local estimate fallback must survive the rebuild too"
     );
 }
 
@@ -2837,6 +2850,7 @@ async fn history_first_fixture_with_usage_and_partial(
         output_tokens: 2,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
+        prompt_total_tokens: None,
     };
     let store = crate::thread_store::ThreadStore::new(&root);
     store

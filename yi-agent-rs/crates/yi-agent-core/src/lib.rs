@@ -15,6 +15,7 @@ pub mod subagent;
 pub(crate) mod system_prompt;
 pub mod thinking;
 pub mod title;
+pub mod token_estimate;
 pub mod tool;
 
 // Re-export most-used types at crate root.
@@ -55,6 +56,9 @@ pub use thinking::{message_has_tool_use, strip_thinking, strip_thinking_except_l
 pub use title::{
     TITLE_INSTRUCTIONS, TITLE_MATERIAL_SIDE_CHARS, TITLE_MAX_CHARS, build_title_material,
     generate_title, sanitize_title,
+};
+pub use token_estimate::{
+    IMAGE_TOKEN_ESTIMATE, estimate_messages_tokens, estimate_request_tokens, estimate_text_tokens,
 };
 pub use tool::{
     OutputStream, Tool, ToolEvent, ToolMetadata, ToolRegistry, ToolResult, ToolSchema, ToolSource,

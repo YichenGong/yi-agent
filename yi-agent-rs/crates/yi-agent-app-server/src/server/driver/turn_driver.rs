@@ -919,6 +919,7 @@ pub(crate) async fn run_thread_driver(
                                     output_tokens,
                                     cache_creation_input_tokens,
                                     cache_read_input_tokens,
+                                    prompt_total_tokens,
                                     ..
                                 } = &n
                                 {
@@ -928,6 +929,7 @@ pub(crate) async fn run_thread_driver(
                                         output_tokens: *output_tokens,
                                         cache_creation_input_tokens: *cache_creation_input_tokens,
                                         cache_read_input_tokens: *cache_read_input_tokens,
+                                        prompt_total_tokens: Some(*prompt_total_tokens),
                                     });
                                     // 同一条通知里带着translator 算好的累计量：本轮值随时
                                     // 刷新，turn 收尾时取最后一次（= 全部调用之和）。
@@ -942,6 +944,8 @@ pub(crate) async fn run_thread_driver(
                                         cache_read_input_tokens: saturate_u32(
                                             totals.cache_read_input_tokens,
                                         ),
+                                        // 累计行不是单次请求口径，不写派生值。
+                                        prompt_total_tokens: None,
                                     });
                                 }
                                 // 逐字流：仅当存在订阅者时合并；否则走原来的直发。

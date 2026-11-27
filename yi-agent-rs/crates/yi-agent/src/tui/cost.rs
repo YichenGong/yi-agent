@@ -76,6 +76,7 @@ mod tests {
 
     fn usage(input: u32, output: u32) -> TokenUsage {
         TokenUsage {
+            input_tokens_exclude_cache: false,
             input_tokens: input,
             output_tokens: output,
             cache_creation_input_tokens: None,
@@ -117,6 +118,7 @@ mod tests {
     fn record_accumulates_cache_fields() {
         let mut t = CostTracker::default();
         let u1 = TokenUsage {
+            input_tokens_exclude_cache: false,
             input_tokens: 100,
             output_tokens: 50,
             cache_creation_input_tokens: Some(20),
@@ -124,6 +126,7 @@ mod tests {
             reasoning_tokens: None,
         };
         let u2 = TokenUsage {
+            input_tokens_exclude_cache: false,
             input_tokens: 200,
             output_tokens: 30,
             cache_creation_input_tokens: Some(5),
