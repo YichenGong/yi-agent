@@ -1600,6 +1600,14 @@ export function ThreadSidebar({
   // 阶段 2：折叠状态已提交进 DOM 之后才量位置。依赖里带上四个折叠开关与
   // `query`/`groups`，是为了「展开改变了布局、行被推到别处」时也能重新对齐；
   // 而 `pendingScroll` 自身的 state 变化保证即使它们都没变也会跑一次。
+  //
+  // ⚠️ `pendingScroll` 必须留在 useState 里，不能图省事换成 ref。今天它看起来
+  // 「换成 ref 也照样滚」，是因为阶段 1 每次都 `setSelected(new Set())`——新引用，
+  // 必然弄脏一次 state，那次 commit 顺带把 ref 里的值送进本 effect。一旦有人
+  // 给阶段 1 的 setter 加上「没变就 bail out」的优化（例如
+  // `setSelected(prev => prev.size ? new Set() : prev)`），这个隐性依赖就断了，
+  // 折叠态全没变时不会有任何 commit，ref 版本会让揭示静默地不再滚动，而现有
+  // 用例**测不出来**（实测：state 版与 ref 版在单次 render 下 scrollTop 都是 164）。
   useLayoutEffect(() => {
     if (pendingScroll === null) return;
     const container = scrollRef.current;
