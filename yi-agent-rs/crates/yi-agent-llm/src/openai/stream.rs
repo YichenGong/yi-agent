@@ -241,8 +241,14 @@ where
                 if !self.stopped
                     && let Some(delta) = choice.get("delta")
                 {
-                    if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
-                        && !reasoning.is_empty()
+                    // DeepSeek 用 `reasoning_content`；vLLM 等 OpenAI 兼容服务用
+                    // `reasoning`（部分网关用 `reasoning_text`）。只认前者时，纯
+                    // 思考帧不产出任何事件：累加器看不到活动，60 秒后被判
+                    // `StopReason::Stalled` 并重试——思考越久越容易命中。
+                    if let Some(reasoning) = ["reasoning_content", "reasoning", "reasoning_text"]
+                        .iter()
+                        .find_map(|key| delta.get(*key).and_then(Value::as_str))
+                        .filter(|text| !text.is_empty())
                     {
                         self.reasoning_buffer.push_str(reasoning);
                         events.push(ProviderEvent::ReasoningDelta {
@@ -844,6 +850,111 @@ mod tests {
             "整条消息的 reasoning_content 汇总为一个块"
         );
         assert_eq!(token, yi_agent_core::ThinkingToken::None, "DeepSeek 无凭证");
+    }
+
+    /// vLLM (and several other OpenAI-compatible servers) stream the chain of
+    /// thought in `delta.reasoning`, not DeepSeek's `delta.reasoning_content`.
+    /// A chat-mode stream that only carries that key emitted **no** events at
+    /// all, so the accumulator saw a silent stream and the turn died as an
+    /// idle stall 60s in — exactly the "simple tasks work, hard tasks stall"
+    /// shape, because only long reasoning streams send that many frames.
+    #[tokio::test]
+    async fn parses_vllm_reasoning_field_as_reasoning_delta() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step \"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"reasoning\":\"one\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n";
+        let bytes = body.to_string().into_bytes();
+        let events: Vec<ProviderEvent> = collect_events(vec![bytes.as_slice()])
+            .await
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProviderEvent::ReasoningDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            vec!["step ", "one"],
+            "vLLM 的 reasoning 也必须进展示通道"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::TextDelta(t) if t == "answer")),
+            "正文不受影响: {events:?}"
+        );
+    }
+
+    /// The user-visible symptom this class of bug causes: a hard task streams
+    /// minutes of chain-of-thought, the accumulator sees no event, and the turn
+    /// is killed as an idle stall. Frames spaced well inside the idle window
+    /// must keep the stream alive.
+    #[tokio::test]
+    async fn reasoning_only_frames_keep_the_stream_from_stalling() {
+        use std::time::Duration;
+        use yi_agent_core::provider::{StreamEnd, accumulate_stream};
+
+        // Five frames, 20ms apart, with a 120ms idle window: any single gap is
+        // well inside the window, so only a parser that emits *no event* for a
+        // reasoning frame can trip the stall.
+        let frames: Vec<Vec<u8>> = (0..5)
+            .map(|i| {
+                format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"reasoning\":\"r{i}\"}}}}]}}\n\n"
+                )
+                .into_bytes()
+            })
+            .chain(std::iter::once(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n".to_vec(),
+            ))
+            .collect();
+
+        let stream = futures::stream::unfold(0usize, move |i| {
+            let frames = frames.clone();
+            async move {
+                if i >= frames.len() {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Some((
+                    Ok::<_, reqwest::Error>(Bytes::from(frames[i].clone())),
+                    i + 1,
+                ))
+            }
+        })
+        .boxed();
+
+        let events =
+            OpenaiStream::new(stream).map(|item| item.unwrap_or_else(ProviderEvent::StreamError));
+        let (content, end, _) =
+            accumulate_stream(events.boxed(), |_| {}, Some(Duration::from_millis(120)))
+                .await
+                .expect("stream must not fail");
+
+        assert_ne!(
+            end,
+            StreamEnd::Stopped(yi_agent_core::StopReason::Stalled),
+            "reasoning frames must count as activity"
+        );
+        assert!(
+            content
+                .iter()
+                .any(|b| matches!(b, yi_agent_core::ContentBlock::Text(t) if t == "done")),
+            "the answer text must survive: {content:?}"
+        );
+        assert!(
+            content
+                .iter()
+                .any(|b| matches!(b, yi_agent_core::ContentBlock::Thinking { text, .. } if text == "r0r1r2r3r4")),
+            "the reasoning must be accumulated, not dropped: {content:?}"
+        );
     }
 
     #[tokio::test]
