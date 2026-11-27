@@ -73,12 +73,25 @@ pub fn is_effort_rejection(status: u16, body: &str) -> bool {
     // 大小写不敏感：不同网关对 "Unsupported value" / "unsupported value" 的
     // 拼法不一致，而语义完全相同。字段名保持原样匹配（它总是小写）。
     let lower = body.to_ascii_lowercase();
+    // 认三种写法：JSON 字段名 `"reasoning_effort"`、Anthropic 的点号形态
+    // `reasoning.effort`，以及 vLLM 只在 message 自然语言里写的
+    // `reasoning effort`（实测形态见下一个单测）。三者都指同一个入参。
+    let names_effort = body.contains("\"reasoning_effort\"")
+        || body.contains("reasoning.effort")
+        || lower.contains("reasoning effort");
     matches!(status, 400 | 422)
-        && (body.contains("\"reasoning_effort\"") || body.contains("reasoning.effort"))
+        && names_effort
+        // 三种实测措辞：OpenAI 的 `Unsupported value`、horizon 的 `are not
+        // supported`、vLLM 的 `Supported types are ...`（正向枚举也同样是拒绝，
+        // 因为它只在请求的档不被接受时才出现）。
+        //
+        // 边界靠上一条的 effort 词组守：`reasoning is not supported` 说的是
+        // 「这个模型不做 reasoning」，不含 "reasoning effort"，故不会命中。
         && (lower.contains("supported value")
             || lower.contains("does not support")
             || lower.contains("not supported")
-            || lower.contains("unsupported"))
+            || lower.contains("unsupported")
+            || lower.contains("supported types"))
 }
 
 #[cfg(test)]
@@ -162,6 +175,35 @@ mod tests {
         // 真实 horizon 报错形态。
         let body = r#"{"error":{"message":"reasoning_effort are not supported for gpt-6-luna","param":"reasoning_effort"}}"#;
         assert!(is_effort_rejection(400, body));
+    }
+
+    /// vLLM (实测 Qwen3.8-Flash-Next，`/v1/chat/completions`) 拒绝档位时既不改
+    /// `param`、也不给字段名，只把字段名写进 message 的自然语言里：
+    ///
+    /// `Unexpected reasoning effort high. Supported types are xhigh (default),
+    ///  medium, and low.`
+    ///
+    /// 只按 `"reasoning_effort"`（带下划线的 JSON 字段名）匹配会漏判，后果有两层：
+    /// 探测把该档记成 `Indeterminate`（面板错误地显示「七档可用」），运行期
+    /// 「剥离 effort 重投」的自愈也不会触发 —— 用户选中被拒档位后整轮直接以
+    /// `InvalidRequest` 终止。
+    #[test]
+    fn vllm_effort_rejection_that_names_no_field_is_detected() {
+        let body = r#"{"error":{"message":"Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low.","type":"BadRequestError","param":null,"code":400}}"#;
+        assert!(
+            is_effort_rejection(400, body),
+            "vLLM 只在 message 里写 'reasoning effort' 也必须认"
+        );
+    }
+
+    /// 反向守卫：message 里出现 "reasoning" 和 "supported"，但讨论的不是 effort
+    /// 档位时（例如说 content 的 reasoning 不支持某种参数），不能被当成 effort
+    /// 拒绝，否则会误剥掉用户显式配置的档位。
+    #[test]
+    fn a_400_about_reasoning_but_not_effort_is_not_an_effort_rejection() {
+        let body =
+            r#"{"error":{"message":"reasoning is not supported for this model","param":null}}"#;
+        assert!(!is_effort_rejection(400, body));
     }
 
     #[test]
