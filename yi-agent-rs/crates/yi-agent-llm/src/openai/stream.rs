@@ -227,6 +227,8 @@ where
                 cache_creation_input_tokens,
                 cache_read_input_tokens,
                 reasoning_tokens: None,
+                // OpenAI 的 `prompt_tokens` 已包含缓存命中，不是相加关系。
+                input_tokens_exclude_cache: false,
             }));
         }
 

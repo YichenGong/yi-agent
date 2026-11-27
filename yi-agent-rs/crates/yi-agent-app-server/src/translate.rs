@@ -1451,6 +1451,7 @@ mod tests {
         let out = t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
+                input_tokens_exclude_cache: false,
                 input_tokens: 100,
                 output_tokens: 0,
                 cache_creation_input_tokens: None,
@@ -1627,6 +1628,7 @@ mod tests {
     fn usage_carries_cache_tokens() {
         let mut t = translator();
         let usage = TokenUsage {
+            input_tokens_exclude_cache: false,
             input_tokens: 3,
             output_tokens: 5,
             cache_creation_input_tokens: Some(100),
@@ -1682,6 +1684,7 @@ mod tests {
         let _ = t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
+                input_tokens_exclude_cache: true,
                 input_tokens: 100,
                 output_tokens: 0,
                 cache_creation_input_tokens: Some(7),
@@ -1693,6 +1696,7 @@ mod tests {
         let out = t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
+                input_tokens_exclude_cache: true,
                 input_tokens: 0,
                 output_tokens: 42,
                 cache_creation_input_tokens: None,
@@ -1760,6 +1764,7 @@ mod tests {
         let _ = t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
+                input_tokens_exclude_cache: false,
                 input_tokens: 100,
                 output_tokens: 0,
                 cache_creation_input_tokens: Some(7),
@@ -1779,6 +1784,7 @@ mod tests {
         let out = t.on_event(AgentEvent::Usage {
             model: "m".into(),
             usage: TokenUsage {
+                input_tokens_exclude_cache: false,
                 input_tokens: 150,
                 output_tokens: 0,
                 cache_creation_input_tokens: None,

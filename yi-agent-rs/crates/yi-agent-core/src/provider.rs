@@ -49,6 +49,13 @@ pub struct TokenUsage {
     pub cache_read_input_tokens: Option<u32>,
     /// 推理模型消耗的 reasoning token（responses 提供；chat 常为 None）。
     pub reasoning_tokens: Option<u32>,
+    /// `input_tokens` 是否**不含**缓存命中。
+    ///
+    /// Anthropic 原生为 `true`（真实 prompt 总量 = input + cache_read +
+    /// cache_creation）；OpenAI 系为 `false`（`prompt_tokens` 已含缓存）。
+    /// 只用于派生上下文占用口径，不参与计费、不落盘、不上线协议。
+    #[serde(skip)]
+    pub input_tokens_exclude_cache: bool,
 }
 
 impl TokenUsage {
@@ -81,6 +88,22 @@ impl TokenUsage {
         if next.reasoning_tokens.is_some() {
             self.reasoning_tokens = next.reasoning_tokens;
         }
+        // 同一次调用内标记恒定；OR 保证后到的事件（如 Anthropic
+        // `message_delta`，只带 output）不会把 true 冲回 false。
+        self.input_tokens_exclude_cache |= next.input_tokens_exclude_cache;
+    }
+
+    /// 本次请求的**完整 prompt 总量**（上下文占用口径）。
+    ///
+    /// 与 `input_tokens` 的区别只在 Anthropic 原生通道：那里的 `input_tokens`
+    /// 不含缓存命中部分。OpenAI 系的 `prompt_tokens` 已经包含缓存，直接返回。
+    pub fn prompt_total_tokens(&self) -> u32 {
+        if !self.input_tokens_exclude_cache {
+            return self.input_tokens;
+        }
+        self.input_tokens
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
     }
 }
 
@@ -596,6 +619,71 @@ mod tests {
     }
 
     #[test]
+    fn prompt_total_equals_input_when_cache_is_already_included() {
+        let u = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 20,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: Some(600),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: false,
+        };
+        assert_eq!(
+            u.prompt_total_tokens(),
+            1000,
+            "OpenAI 的 prompt_tokens 已含缓存，不得再加"
+        );
+    }
+
+    #[test]
+    fn prompt_total_sums_cache_when_input_excludes_it() {
+        let u = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 0,
+            cache_creation_input_tokens: Some(7),
+            cache_read_input_tokens: Some(900),
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: true,
+        };
+        assert_eq!(u.prompt_total_tokens(), 1007);
+    }
+
+    #[test]
+    fn prompt_total_treats_missing_cache_as_zero() {
+        let u = TokenUsage {
+            input_tokens: 42,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+            reasoning_tokens: None,
+            input_tokens_exclude_cache: true,
+        };
+        assert_eq!(u.prompt_total_tokens(), 42);
+    }
+
+    #[test]
+    fn merge_snapshot_never_demotes_the_exclude_cache_marker() {
+        let mut acc = TokenUsage {
+            input_tokens: 100,
+            cache_read_input_tokens: Some(900),
+            input_tokens_exclude_cache: true,
+            ..Default::default()
+        };
+        // Anthropic message_delta：input 为 0、标记未置（false）。
+        acc.merge_snapshot(&TokenUsage {
+            input_tokens: 0,
+            output_tokens: 42,
+            input_tokens_exclude_cache: false,
+            ..Default::default()
+        });
+        assert!(
+            acc.input_tokens_exclude_cache,
+            "后到的事件不得把 true 冲回 false"
+        );
+        assert_eq!(acc.prompt_total_tokens(), 1000);
+    }
+
+    #[test]
     fn merge_snapshot_some_overrides_none_and_vice_versa() {
         let mut acc = TokenUsage {
             cache_creation_input_tokens: None,
@@ -906,6 +994,7 @@ mod tests {
             cache_creation_input_tokens: None,
             cache_read_input_tokens: None,
             reasoning_tokens: Some(7),
+            input_tokens_exclude_cache: false,
         };
         assert_eq!(u.reasoning_tokens, Some(7));
     }
@@ -927,6 +1016,7 @@ mod tests {
             cache_creation_input_tokens: Some(10),
             cache_read_input_tokens: None,
             reasoning_tokens: None,
+            input_tokens_exclude_cache: false,
         };
         let e = ProviderEvent::Usage(u.clone());
         assert!(matches!(e, ProviderEvent::Usage(_)));
@@ -1312,6 +1402,7 @@ mod tests {
             cache_creation_input_tokens: Some(20),
             cache_read_input_tokens: Some(10),
             reasoning_tokens: None,
+            input_tokens_exclude_cache: false,
         };
         assert_eq!(u.cache_creation_input_tokens, Some(20));
         assert_eq!(u.cache_read_input_tokens, Some(10));
