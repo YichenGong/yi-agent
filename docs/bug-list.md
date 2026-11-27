@@ -386,6 +386,11 @@
   **触发形状：** 该用例是重型集成测试——会真的拉起 TUI（pty）与 headless 两个前端、两个 mock tool-calling 网关，并按**事实**等待 `await_two_owners_in_journal`（60s 预算）与 `wait_for_reclaim(..., RELEASE_BUDGET)`。全量并发时 guardian 记账与进程回收被其它 5000+ 用例挤占 CPU，等待预算用尽即断言失败。它的失败信息本身已经区分了「TUI 偷了 run 的工作」与「run 自己停了」，所以红的时候看 `failures`/`run_alive` 字段即可判定是不是预算耗尽。
   **未做：** 未改等待预算、未加串行标记。把预算调大只会掩盖问题并拖慢全部 CI；真要收敛应把它挪到独立的串行 profile（`just ci` 之外的重集成入口），那是独立决策，不在本次范围。复现只需全量并发跑几次；定性只需上面那条单跑命令 3/3 通过。
 
+- [ ] P3 `yi-agent-store::runtime_ipc a_wait_longer_than_the_client_deadline_still_completes` 在高负载全量的 `just ci` 里偶发失败（2026-11-27 发现）。
+  **定性：时序余量不足，不是等待逻辑回归。** 失败断言是 `this test only proves anything if the wait crossed the old bound: 26.759109292s`——它要求实测等待**超过 30s**，而这次只等到 26.76s。同一环境下单独跑该用例 `PASS [31.293s]`，说明等待本身能跨过旧上限；差值来自负载抖动。
+  **机制：** 用例靠 `std::thread::sleep(31_000ms)` 让子任务在旧上限之后才上报完成，再用 `elapsed > 30s` 断言等待确实跨过了旧边界（否则这条用例证明不了任何东西）。31s 与 30s 之间只有 1s 余量，而全量并发（本机 18 核、load average 28+，Chrome 占满核）下时钟与调度抖动足以把 31s 的 sleep 与等待完成挤到 26.76s 同一侧，断言随即失败。
+  **未做：** 未调大余量、未加串行标记。真收敛应把「供应商上报时刻」从真实 sleep 改成可控的注入点（让子任务完成时刻由测试显式驱动，而不是睡 31 秒），那是独立改造，不在本次范围。判定方法：单独跑 `cargo nextest run --all-features -p yi-agent-store -E 'test(a_wait_longer_than_the_client_deadline_still_completes)'` 通过即属本条。
+
 - [ ] P3 `yi-agent-app-server` 全量 lib 测试（1500+ 用例）偶发 1~3 个 ws/turn 用例失败，且每次失败集合不同。
   **定性：并发 flake，非逻辑错误。** 实测四轮全量（`cargo test -p yi-agent-app-server --lib`）的失败集合互不重叠：`resume_append_rolls_back_only_its_own_placeholder`、`a_failed_append_still_records_the_completion`、`a_pair_code_minted_by_another_instance_redeems_over_the_ws`（同一轮 3 个）→ 只有 `resume_append_rolls_back_only_its_own_placeholder` → 只有 `a_pair_code_is_redeemed_over_the_ws_and_yields_a_usable_token` → 全绿。**失败集合逐轮漂移本身就是并发 flake 的判别证据**：真缺陷会稳定复现同一组。
   **单跑对照（逐条实测）：** `cargo test -p yi-agent-app-server --lib -- <test_name>` 每条 **3/3 通过**（0.50~0.51s），带与不带继承的 `YI_AGENT_LOCAL_MANAGEMENT` 均通过。ws 用例的失败形态是 `transport error while waiting for the initialize response: Protocol(ResetWithoutClosingHandshake)`（`src/test_support.rs:54`）——握手期间对端连接被重置，典型的高负载下 accept/握手竞态，不是断言逻辑错。
