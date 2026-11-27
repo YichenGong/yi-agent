@@ -157,3 +157,5 @@ non_git_read_only_child` / `non_git_coding_child_is_refused_without_a_queued_row
 **验证命令：** `cargo test -p yi-agent-subagent`（含 `binding::` 单测与
 `application_tools_share_one_binding`；依赖真 socket 的 `probe_reports_healthy_on_status`
 需在可 bind Unix socket 的环境运行）
+- [x] 前台驱动被 `authority_denied` 拒绝时丢弃缓存授权，下一轮 attach 重新 broker（2026-11-27）— 判据 `refused_the_cached_authority`（`crates/yi-agent-subagent/src/thread_root.rs`）只把 `Rejected(AuthorityDenied)` 当作「凭据不再被接受」，命中即在 `bind_foreground_driver` 里 `revoke_thread`；`Transport`/`Protocol` 不丢。验证：`cargo test -p yi-agent-subagent --lib only_a_refusal_costs_the_conversation_its_cached_authority`（变异：放宽成 `Rejected(_)` 即红）。
+
