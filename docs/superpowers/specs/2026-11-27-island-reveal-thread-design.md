@@ -83,9 +83,9 @@ revealRequest?: { threadId: string; nonce: number } | null;
 const [revealRequest, setRevealRequest] = useState<{ threadId: string; nonce: number } | null>(null);
 ```
 
-`selectThread` 在 `opts.reveal === true` 时递增 nonce 并写入。
+`selectThread` 在 `opts.reveal === true` 时（与 `sess.setCurrentId(id)` 同位置）递增 nonce 并写入。若后续命中远端 `drop` 分支，侧栏找不到该行时会静默跳过，不报错。
 
-### 4.3 侧栏内部：两步，先展开后测量
+### 4.3 侧栏内部：两阶段，先展开后测量
 
 折叠层有四个独立开关，键与极性各不相同，必须分开处理：
 
@@ -96,53 +96,51 @@ const [revealRequest, setRevealRequest] = useState<{ threadId: string; nonce: nu
 | `expandedGroups` | group id | 在里面 = 展开 |
 | `pinnedCollapsed` | 无 | `true` = 收起 |
 
-第一步的展开**只增不减**：只做 `delete`（从"收起"集合里摘掉）、`add`（往
-"展开"集合里加入）、`set(false)`，绝不把某个开关朝着"收起"的方向写。这样
-再次导航到同一目录时状态不会来回抖，也不会把用户刚展开的组框又关掉。
+展开**只增不减**：只做 `delete`（从"收起"集合里摘掉）、`add`（往"展开"集合里加入）、`set(false)`，绝不把某个开关朝着"收起"的方向写。这样再次导航到同一目录时状态不会来回抖，也不会把用户刚展开的组框又关掉。
 
-实现上，每个开关各用一个函数式更新（`setCollapsed(prev => ...)`），只有真的
-发生变化时才返回新 Set，避免无谓重渲染。
+实现上，每个开关各用一个函数式更新（`setCollapsed(prev => ...)`），只有真的发生变化时才返回新 Set，避免无谓重渲染。
 
-**第一步：按会话的"主呈现位置"决定动哪几个。** 侧栏里一条会话可能出现在
-多个位置，但总有一个是它的归属：
+**两阶段状态机（避免"已展开时永不滚动"或"刚展开时找不到行"）：**
 
-| 会话类型 | 判定 | 需要展开 |
-|---|---|---|
-| 置顶 | 在 `pinned` 里 | Pinned 分区 |
-| 组长 | `leadId` | 无（常显，只需清搜索） |
-| 驱动会话 | `driver_ref` 非空 | 所属目录 + 驱动会话小节 |
-| 组成员 | 在某个 `SessionGroup.threadIds` 里 | 所属目录 + 所有包含它的组框 |
-| 普通 | 以上都不是 | 所属目录 |
+- **阶段 1（`useEffect` 监听 `revealRequest`）**：用 `lastHandledNonceRef` 去重；对新 nonce 执行三件事：
+  1. **清干扰态**：清空搜索 `query`、清空多选 `selected` 与 `selectionAnchor`（避免旧多选的 `ring-line-strong` 与底部多选栏盖过当前行高亮）、关闭打开中的右键/新建菜单（`menu` / `newMenuOpen`）。
+  2. **按渲染规则展开折叠层**（见下表）。
+  3. **登记待滚动状态**：写入独立 state `pendingScroll: { threadId: string; nonce: number } | null`。即使四个折叠态均未变化（目录原本就已展开），`pendingScroll` 的状态更新仍保证触发一次 commit，确保阶段 2 必然执行。
+- **阶段 2（`useLayoutEffect` 监听 `[pendingScroll, collapsed, boardCollapsed, expandedGroups, pinnedCollapsed, query, groups]`）**：当 `pendingScroll` 非空时，在已完成 commit 的 DOM 中查找目标行并滚动，然后把 `pendingScroll` 置回 `null`。
 
-分支是**并列判断、取并集**，不是互斥的 if/else 链：置顶且属于某个组框的会话
-在侧栏渲染两次（既有 spec 例外），必须两处都展开，否则可能出现「滚到了 Pinned
-区那一条，但框里那一条仍是收起的」这种自相矛盾的状态。
+**阶段 1 的展开判定（与渲染规则完全同构）：**
 
-组长会话判定为最高优先级：它常显在列表最顶部，不做任何展开。
+先判组长（`threadId === leadId`）：组长行常显在列表最顶部，不做任何折叠展开，直接进入清干扰态与滚动。
 
-驱动会话的「所属目录」由其 `cwd` 所在的 workspace 决定；组长与普通会话同理。
-若会话在 `groups` 里找不到归属（例如列表尚未刷新到它），只清搜索、不展开任何
-目录，滚动那一步会找不到行并静默跳过。
+其余会话按以下四条独立条件并列判定（不互斥，避免置顶驱动会话或置顶普通会话误展开它们并不渲染的小节/目录）：
 
-补充：附属根（linked child）小节不受父目录折叠影响（渲染是对顶层节点的
-`children.map`，没有折叠守卫），因此只需展开会话自己所属的那个 workspace 键。
+| 条件 | 需要展开 |
+|---|---|
+| 在 `pinned` 里（`inPinned`） | `pinnedCollapsed = false` |
+| 属于至少一个组框（复用 `groupsForThread(id)`） | 每个组框所属 workspace 从 `collapsed` 移除 + 对应 group id 加入 `expandedGroups` |
+| `!inPinned && thread.driver_ref` | 所属 workspace 从 `collapsed` 移除 + 加入 `boardCollapsed` |
+| `!inPinned && !thread.driver_ref` 且不在任何组框里 | 所属 workspace 从 `collapsed` 移除 |
 
-**第二步：滚动。** 展开状态提交后再测，用行与侧栏滚动容器的
-`getBoundingClientRect` 差值直接写 `scrollTop`。
+说明：
+- 置顶且属于某个组框的会话在侧栏渲染两次（既有 spec 例外），前两条同时命中，两处都会展开，避免出现「滚到了 Pinned 区那一条，但框里那一条仍是收起的」矛盾状态。
+- 置顶的驱动会话只在 Pinned 区渲染（`renderDriverThreads` 过滤 `!t.pinned`），只命中第 1 条，不会无意义地展开"驱动会话"小节。
+- 会话的「所属 workspace」按 `groups` 中包含该 `thread_id` 的 `WorkspaceGroup.workspace`（复用已有的 `workspaceOfThread`）确定，而非读 `t.cwd`（驱动会话的 `cwd` 可能是 worktree 路径）。若会话在 `groups` 与 `pinned` 里都找不到归属（例如列表尚未刷新到它），只清干扰态、不展开任何目录，阶段 2 找不到行时静默跳过。
+- 附属根（linked child）小节不受父目录折叠影响（渲染是对顶层节点的 `children.map`，没有折叠守卫），因此只需展开会话自己所属的那个 workspace 键。
 
-不用 `scrollIntoView()`：仓库已有明确先例（`useTraceScroll.ts` 注释）说明它
-会顺着可滚动祖先一路卷上去，把外层主对话也带走；jsdom 里也没有这个方法。
-行已完整可见时跳过，避免无意义跳动。
+**阶段 2 的行定位与滚动计算：**
 
-滚动目标取 DOM 顺序第一个 `[data-thread-row="<id>"]`。该选择器**不唯一**
-（置顶且属于某组的会话会渲染两次，是既有 spec 例外并被测试锁定），第一个
-是顶部 Pinned 区那一条，符合直觉。
+- **行定位**：在侧栏滚动容器内遍历 `querySelectorAll("[data-thread-row]")`，用 `el.getAttribute("data-thread-row") === threadId` 取 DOM 顺序第一个匹配节点（不用模板字符串拼接 `[data-thread-row="${id}"]`，避免特殊字符抛 `DOMException` 且不依赖 jsdom 的 `CSS.escape`）。该属性在「置顶且属于某组」时不唯一，第一个是顶部 Pinned 区那一条，符合直觉。
+- **滚动计算**：用行与侧栏滚动容器的 `getBoundingClientRect` 差值直接写 `container.scrollTop`：
+  - 若行顶高于容器顶（`rowRect.top < boxRect.top`），或行高大于容器可见高度（`rowRect.height >= boxRect.height`）：`container.scrollTop += rowRect.top - boxRect.top`（对齐顶部）。
+  - 否则若行底低于容器底（`rowRect.bottom > boxRect.bottom`）：`container.scrollTop += rowRect.bottom - boxRect.bottom`（对齐底部）。
+  - 否则行已完整可见：跳过，避免无意义跳动。
+- 不用 `scrollIntoView()`：仓库已有明确先例（`useTraceScroll.ts` 注释）说明它会顺着可滚动祖先一路卷上去，把外层主对话也带走；jsdom 里也没有这个方法。
 
 ### 4.4 高亮契约
 
-"当前会话"样式已存在（`bg-raised text-fg`），但不适合作为断言依据。给当前行
-补 `aria-current="true"`，让"该会话被展示出来"有稳定的可访问性契约，测试
-不依赖 class 字符串。
+"当前会话"样式已存在（`bg-raised text-fg`），但不适合作为断言依据。在 `renderThread` 与 `renderLeadRow` 两处渲染函数都补 `aria-current={active ? "true" : undefined}`（与 `ProcessRail` / `SubagentRail` 的 `"true"` 约定一致，区分看板行的 `aria-current="page"`），让"该会话被展示出来"有稳定的可访问性契约，测试不依赖 class 字符串。
+
+注：置顶且在组框里的会话渲染两行，两行都会带 `aria-current="true"`；断言时按行定位检查，不假设全文唯一。
 
 ### 4.5 首次挂载不触发
 
@@ -183,8 +181,10 @@ handle（一个 prop 足够）。
 | 置顶会话且 Pinned 分区被收起 | 传入后行出现 |
 | 搜索框激活且过滤掉了目标 | 传入后搜索被清空、行出现 |
 | 目标行已可见 | 滚动位置不变 |
+| 目标行在已展开目录中但在视口外 | 即使无折叠态变化，阶段 2 仍触发滚动 |
+| 多选态激活时触发 `revealRequest` | 多选被清空，目标行高亮不受旧多选干扰 |
 | `revealRequest` 为 `null` / 同 nonce | 不改变任何折叠状态 |
-| 当前行标记 | 该行带 `aria-current` |
+| 当前行标记 | 普通行与组长行均带 `aria-current="true"` |
 
 滚动断言需要给测试环境补 `getBoundingClientRect` 的打桩（jsdom 全零矩形），
 沿用 `App.test.tsx` 里已有的 `stubRect` 思路。
@@ -220,7 +220,7 @@ handle（一个 prop 足够）。
 - `docs/project-management/desktop.md`：灵动岛点击契约那条补"展开目录 + 滚动
   + 高亮"；`## Features` 下新增一条 feature 行，带可验证判据（代码位置）。
 - `docs/project-management/README.md`：desktop 行的计数 `148 / 172` →
-  `149 / 173`。
+  `149 / 173`，并追加本 spec（及后续 plan）链接。
 - `docs/bug-list.md`：新增一条已修复条目，写清症状（岛点击后侧栏看不到会话）
   与根因（`selectThread` 不触碰侧栏折叠状态）。
 
