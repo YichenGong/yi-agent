@@ -394,6 +394,8 @@ async fn unknown_method_returns_method_not_found() {
         // ---- Kanban(会话页看板面板:只读取数) ----
         ("kanban/board", Domain::Kanban),
         ("kanban/installed", Domain::Kanban),
+        ("kanban/mergeCancel", Domain::Kanban),
+        ("kanban/mergeRequest", Domain::Kanban),
         // ---- Thread ----
         ("thread/clear", Domain::Thread),
         ("thread/compact", Domain::Thread),
