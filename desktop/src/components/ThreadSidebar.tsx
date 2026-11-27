@@ -1595,6 +1595,39 @@ export function ThreadSidebar({
     setPendingScroll({ threadId, nonce: revealRequest.nonce });
   }, [revealRequest, pinned, groups, leadId, workspaceOfThread, groupsForThread]);
 
+  // 阶段 2：折叠状态已提交进 DOM 之后才量位置。依赖里带上四个折叠开关与
+  // `query`/`groups`，是为了「展开改变了布局、行被推到别处」时也能重新对齐；
+  // 而 `pendingScroll` 自身的 state 变化保证即使它们都没变也会跑一次。
+  useLayoutEffect(() => {
+    if (pendingScroll === null) return;
+    const container = scrollRef.current;
+    if (container === null) {
+      setPendingScroll(null);
+      return;
+    }
+    // 按属性值逐个比对，不用模板字符串拼选择器：thread_id 含引号/反斜杠时
+    // `[data-thread-row="..."]` 会抛 DOMException，jsdom 也没有 CSS.escape。
+    // 该属性在「置顶且属于某组」时不唯一，取 DOM 顺序第一个（顶部 Pinned 区）。
+    const row = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-thread-row]"),
+    ).find((el) => el.getAttribute("data-thread-row") === pendingScroll.threadId);
+    if (row !== undefined) {
+      const boxRect = container.getBoundingClientRect();
+      if (boxRect.height > 0) {
+        const rowRect = row.getBoundingClientRect();
+        if (rowRect.top < boxRect.top || rowRect.height >= boxRect.height) {
+          // 行顶在视口之上，或行本身比视口还高：对齐顶部。
+          container.scrollTop += rowRect.top - boxRect.top;
+        } else if (rowRect.bottom > boxRect.bottom) {
+          // 行底在视口之下：对齐底部。
+          container.scrollTop += rowRect.bottom - boxRect.bottom;
+        }
+        // 否则已完整可见：不动，避免无意义跳动。
+      }
+    }
+    setPendingScroll(null);
+  }, [pendingScroll, collapsed, boardCollapsed, expandedGroups, pinnedCollapsed, query, groups]);
+
   // 组长行与搜索结果同口径：复用 `filterThreadTree` 的匹配规则（同一份
   // haystack：标题 + 目录名 + 完整路径），避免出现「搜到了组内会话、组长却
   // 凭空消失」或反之的分歧。无查询时 `filterThreadTree` 原样返回，恒可见。
@@ -2061,7 +2094,7 @@ export function ThreadSidebar({
         </Popover>
       </div>
       {!isMobile && searchBar}
-      <div className="flex-1 overflow-y-auto">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto">
         {isMobile && searchBar}
         <div data-thread-list-content="" className="pr-4">
           {groupCount(groups) === 0 && !searching && (

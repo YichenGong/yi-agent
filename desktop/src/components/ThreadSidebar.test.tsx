@@ -2506,4 +2506,97 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
     );
     expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
   });
+
+  /** jsdom 的 rect 恒为 0；给滚动容器与目标行各打一份真矩形。 */
+  function stubScrollGeometry(
+    container: HTMLElement,
+    row: HTMLElement,
+    box: { top: number; height: number },
+    rowTop: number,
+    rowHeight = 32,
+  ) {
+    const scroller = container.querySelector<HTMLElement>(".overflow-y-auto")!;
+    scroller.getBoundingClientRect = () =>
+      ({
+        top: box.top,
+        bottom: box.top + box.height,
+        height: box.height,
+        left: 0,
+        right: 200,
+        width: 200,
+        x: 0,
+        y: box.top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    row.getBoundingClientRect = () =>
+      ({
+        top: rowTop,
+        bottom: rowTop + rowHeight,
+        height: rowHeight,
+        left: 0,
+        right: 200,
+        width: 200,
+        x: 0,
+        y: rowTop,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    return scroller;
+  }
+
+  it("目标行在视口下方时把侧栏滚下去", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1") })} />);
+
+    const row = container.querySelector<HTMLElement>('[data-thread-row="1"]')!;
+    const scroller = stubScrollGeometry(container, row, { top: 0, height: 400 }, 500);
+    (scroller as HTMLElement).scrollTop = 100;
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+
+    // 行底 532 超出容器底 400 → 向下滚 132。
+    expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(232);
+  });
+
+  it("目标行已完整可见时不改变滚动位置", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1") })} />);
+
+    const row = container.querySelector<HTMLElement>('[data-thread-row="1"]')!;
+    const scroller = stubScrollGeometry(container, row, { top: 0, height: 400 }, 100);
+    scroller.scrollTop = 100;
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+
+    expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(100);
+  });
+
+  it("目录本来就没折叠时仍然会滚动（不依赖折叠态变化触发重渲染）", () => {
+    // 不做任何折叠操作，直接 reveal：四个折叠态一个都没变。
+    const { container, rerender } = renderSidebar({
+      currentId: "1",
+      revealRequest: reveal("1"),
+    });
+    const row = container.querySelector<HTMLElement>('[data-thread-row="1"]')!;
+    // 容器顶 100、行顶 20：行在视口上方 80。初始 scrollTop 200。
+    const scroller = stubScrollGeometry(container, row, { top: 100, height: 400 }, 20);
+    scroller.scrollTop = 200;
+
+    // 只换 nonce，折叠态依旧一个都不变。
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+
+    expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(120);
+  });
+
+  it("行比容器还高时对齐顶部", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1") })} />);
+
+    const row = container.querySelector<HTMLElement>('[data-thread-row="1"]')!;
+    const scroller = stubScrollGeometry(container, row, { top: 0, height: 100 }, 300, 400);
+    scroller.scrollTop = 0;
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+
+    expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(300);
+  });
 });
