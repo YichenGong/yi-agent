@@ -296,7 +296,7 @@ pub(crate) async fn handle(
                 _ => "merge_cancel",
             };
             let forwarded = serde_json::json!({ "card_id": card_id });
-            let switch_on = kanban_switch_on();
+            let switch_on = (state.kanban_gate)();
             // socket 一问是同步阻塞的，不能放在主 RPC 循环上。
             let outcome = tokio::task::spawn_blocking(move || {
                 crate::kanban_rpc::query_project_command(
@@ -308,7 +308,9 @@ pub(crate) async fn handle(
                 )
             })
             .await
-            .unwrap_or_else(|error| Err(format!("看板合并任务失败：{error}")));
+            // 两个方法（`mergeRequest` / `mergeCancel`）共用这一臂，文案不能
+            // 只提「合并」——取消合并失败时那句话是错的。
+            .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
             let response = match outcome {
                 Ok(value) => ok_response(id, value),
                 Err(error) => err_response(id, crate::protocol::RpcError::internal(error)),
@@ -330,7 +332,7 @@ pub(crate) async fn handle(
                 .get("retry")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let switch_on = kanban_switch_on();
+            let switch_on = (state.kanban_gate)();
             let workdir = state.theme_handle.workdir().to_path_buf();
             let project_for_probe = project.clone();
             let outcome = tokio::task::spawn_blocking(move || {
@@ -562,18 +564,13 @@ pub(crate) fn wake_project_daemon_within(
 const DAEMON_WAKE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 全局开关当前是否打开。只写进 `added.json` 供排查，不参与决策。
+///
+/// 判定本身搬到了 [`crate::kanban_gate`]：那里是可注入的闭包，RPC 臂与
+/// `kanban/board` 的按需自愈都调注入的那一份，测试才走得进「开关为开」的路径。
+/// 这里保留一个进程级读取，只是因为 `install_project` 是在 RPC 臂之外被直接
+/// 调用的纯函数，没有 `AppState` 可借。
 fn kanban_switch_on() -> bool {
-    yi_agent_flags::store::flags_path()
-        .map(|path| {
-            yi_agent_flags::store::status_for_switch_at(
-                &path,
-                "superpowers_kanban",
-                yi_agent_flags::build_kind(),
-                None,
-            )
-            .0
-        })
-        .unwrap_or(false)
+    crate::kanban_gate::from_process_environment()
 }
 
 /// 板面里**真正在跑**的卡的展示名：优先 `title`，缺省退回 `id`。

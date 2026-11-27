@@ -1,10 +1,16 @@
-//! 看板面板的宿主侧支撑。
+//! 看板面板的宿主侧支撑：**读**与**写**两条通道。
 //!
-//! 两件事：把看板自述的监督清单部署到项目里（让既有 supervisor 管起进程），
-//! 以及经通用的 `plugin.query` 通道读一次看板数据。
+//! 读：[`board_outcome_for`] 经通用的 `plugin.query` 通道取一次看板数据，并把
+//! 「没板可看」压成 `unavailable` 这个正常状态。
+//!
+//! 写：[`query_project_command`] 把 `kanban/mergeRequest` / `kanban/mergeCancel`
+//! 转发给项目看板，返回明确的成败（用户点了按钮，必须知道到底排上没有）。
+//!
+//! 另外负责把看板自述的监督清单部署到项目里，让既有 supervisor 管起进程。
 //!
 //! 这里**不认识**看板的数据形状：`board/list` 的应答原样转交给桌面。宿主一旦
 //! 解析卡片字段，就等于把看板业务复制一份进宿主，下次看板改字段宿主得跟着改。
+//! 这条纪律对写命令同样成立：卡的状态、锁、队列顺序都在看板侧，宿主只转发。
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +23,12 @@ const MANIFEST_NAME: &str = "superpowers-kanban";
 // `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
 // 接线完成后这些 `allow` 应当删除。
 const SWITCH_KEY: &str = "superpowers_kanban";
+
+/// 开关名。与 [`crate::kanban_gate::KANBAN_FLAG`] 同源，供 gate 的对照测试引用。
+#[cfg(test)]
+pub(crate) fn switch_key() -> &'static str {
+    SWITCH_KEY
+}
 
 /// 部署结果。`AlreadyCurrent` 让调用方不必关心「写没写」，只需知道可用了。
 #[derive(Debug, PartialEq, Eq)]
@@ -1145,13 +1157,18 @@ mod tests {
     }
 
     // ---- `query_project_command`：合并 / 取消合并的转发（Task 2） ----
+    //
+    // 这一组只直接调本函数，**不经过** RPC 臂：它钉的是「宿主与看板之间那一行
+    // JSON 的形状」（帧结构、超时、清单/socket 解析、以及开关关闭时的拒绝）。
+    // 「RPC 名 → 看板方法名」这条映射由 `rpc/kanban.rs` 的臂决定，因此改由
+    // `server/tests/kanban.rs` 里走完整分派的用例覆盖；这里传进去的
+    // `merge_request` / `merge_cancel` 是**已经被映射好**的字面量。
 
     /// 转发合并指令：method 与 `card_id` 必须原样送到看板，应答原样交给调用方。
     ///
     /// 用真实 `UnixListener` 而不是伪造客户端，是因为这里要守的正是「宿主与看板
-    /// 之间那一行 JSON 的形状」。断言收到的是看板侧的 `merge_request`，而不是 RPC
-    /// 名 `kanban/mergeRequest`——两层名字一旦混掉，看板会答「未知方法」，用户看到
-    /// 的却只是「合并失败」，排障成本极高。
+    /// 之间那一行 JSON 的形状」：帧是 `plugin.query`、参数键是看板侧的 `card_id`、
+    /// 应答原样回传。方法名从参数进来，本用例传的就是映射后的 `merge_request`。
     #[test]
     fn query_project_command_relays_merge_request_over_socket() {
         let workdir = tempfile::tempdir().unwrap();
@@ -1198,8 +1215,8 @@ mod tests {
         );
     }
 
-    /// 取消合并走同一条通道，只是方法名不同。分开测是因为方法名是两臂各自的
-    /// 映射结果，写错一个只会在**那一个**按钮上表现为「未知方法」。
+    /// 取消合并走同一条通道，只是方法名不同：分开测是因为看板侧是两个独立
+    /// 方法，通道对两者的处理不该有差别（参数键、应答转交、错误映射都一样）。
     #[test]
     fn query_project_command_relays_merge_cancel_over_socket() {
         let workdir = tempfile::tempdir().unwrap();

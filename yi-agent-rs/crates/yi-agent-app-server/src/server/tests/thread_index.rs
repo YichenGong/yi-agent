@@ -577,6 +577,7 @@ async fn eof_exits_gracefully() {
         Arc::new(crate::broadcast::Broadcaster::new()),
         RuntimeAttachments {
             side_gate: Arc::new(|| true),
+            kanban_gate: Arc::new(|| false),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
             managed: Arc::new(StdMutex::new(None)),
@@ -674,6 +675,7 @@ async fn oversized_frame_returns_err() {
         Arc::new(crate::broadcast::Broadcaster::new()),
         RuntimeAttachments {
             side_gate: Arc::new(|| true),
+            kanban_gate: Arc::new(|| false),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
             managed: Arc::new(StdMutex::new(None)),

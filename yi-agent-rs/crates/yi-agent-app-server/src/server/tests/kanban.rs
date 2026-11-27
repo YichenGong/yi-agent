@@ -1,0 +1,413 @@
+use super::*;
+
+/// 一个能应答一条 `plugin.query` 的假看板，外加它收到的请求。
+///
+/// 用真实 `UnixListener` 而不是打桩 `query_client`：这里要守的是**两层名字的
+/// 拼接点**——JSON-RPC 的 `kanban/mergeRequest` 到底被翻译成哪个看板方法名、
+/// 参数被包成什么形状。打桩会把这段翻译整个跳过去，测到的只是「函数被调了」。
+struct FakeBoard {
+    /// 收到的第一行请求，等 `join` 之后才能读。
+    request: std::sync::Arc<std::sync::Mutex<String>>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeBoard {
+    /// 在一个临时项目里写下看板清单，并在清单声明的 socket 上起假看板。
+    fn serve(project: &Path, reply: &'static [u8]) -> Self {
+        let socket = write_manifest_with_socket(project);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let request = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = std::sync::Arc::clone(&request);
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut stream, _) = listener.accept().expect("the RPC must reach the board");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            *seen.lock().unwrap_or_else(|p| p.into_inner()) = line;
+            stream.write_all(reply).unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+        Self {
+            request,
+            server: Some(server),
+        }
+    }
+
+    /// 等假看板收完工，取出它收到的请求首个 JSON 帧。
+    fn received(mut self) -> serde_json::Value {
+        self.server
+            .take()
+            .expect("join is called once")
+            .join()
+            .expect("the fake board must not panic");
+        let text = self
+            .request
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        serde_json::from_str(text.trim())
+            .unwrap_or_else(|error| panic!("the board got invalid JSON ({error}): {text}"))
+    }
+}
+
+/// 写下看板清单，并返回清单声明的 socket 路径。
+///
+/// socket 路径必须经清单解析：`{state_dir}` 展开后可能超过 `sun_path` 的 103
+/// 字节上限，此时两侧都会改写成 `$TMPDIR/plugin-<sha256[..16]>.sock`。自己拼
+/// `<state_dir>/*.sock` 在 macOS 上必然谈崩。
+fn write_manifest_with_socket(project: &Path) -> PathBuf {
+    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(project);
+    let manifests = layout.manifests_dir();
+    std::fs::create_dir_all(&manifests).unwrap();
+    let state_dir = layout.state_dir("superpowers-kanban");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let document = serde_json::json!({
+        "name": "superpowers-kanban",
+        "command": "/nonexistent/superpowers-kanban",
+        "args": ["run"],
+        "switch_key": "superpowers_kanban",
+        "query_socket": "{state_dir}/superpowers-kanban.sock",
+    });
+    let encoded = serde_json::to_string_pretty(&document).unwrap();
+    std::fs::write(manifests.join("superpowers-kanban.json"), &encoded).unwrap();
+    let socket = yi_agent_supervisors::manifest::SupervisorManifest::parse(&encoded)
+        .expect("our own manifest parses")
+        .query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+        .expect("the manifest declares a socket")
+        .expect("a short enough socket path");
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    socket
+}
+
+/// 起一个 `Control` 客户端，并把 `project` 登记进它的工作区索引。
+///
+/// 登记必须走 RPC（`workspace/add`）而不是直接改 `WorkspaceIndex`：`mergeRequest`
+/// 的门禁读的是 `state.workspaces.list()`，也就是宿主**自己**维护的那份索引。
+async fn control_harness_with_project(project: &Path, switch_on: bool) -> Harness {
+    let mut h = Harness::with_scope_and_kanban(Scope::Control, switch_on).await;
+    initialize(&mut h).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "workspace/add",
+            "params": { "path": project },
+        })
+        .to_string(),
+    )
+    .await;
+    let added = read_response(&mut h, 2).await;
+    assert!(
+        added.get("error").is_none(),
+        "workspace/add failed: {added}"
+    );
+    h
+}
+
+/// `Observe` 不能改卡：两个写方法都必须回 `insufficient_scope`（-32014）。
+///
+/// 门禁放在方法名分派之后、参数解析之前，所以这条用例连 `project` 都不传：拒绝
+/// 的理由必须是权限，而不是「参数不对」。
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_scope_cannot_merge_or_cancel() {
+    let mut h = Harness::with_scope(Scope::Observe).await;
+    initialize(&mut h).await;
+
+    for (id, method) in [(2u64, "kanban/mergeRequest"), (3, "kanban/mergeCancel")] {
+        h.send(
+            &serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} })
+                .to_string(),
+        )
+        .await;
+        let v = read_response(&mut h, id).await;
+        assert_eq!(
+            v["error"]["code"], -32014,
+            "`{method}` must be refused for scope Observe: {v}"
+        );
+        assert!(
+            v.get("result").is_none(),
+            "a refused write must not carry a result: {v}"
+        );
+    }
+    h.shutdown().await;
+}
+
+/// 未登记的 `project` 必须在连 socket 之前就被拒：`invalid_params`（-32602）。
+///
+/// 两个方法各测一遍。这条挡的是「拼错的路径」：如果放行，宿主会去那个不存在
+/// 的目录里找清单、再连一个不存在的 socket，用户看到的是「看板服务未运行」——
+/// 完全指不到真正的问题（项目名打错了）。所以断言的不只是「报错」，而是
+/// **报错码是参数类**，且文案点名了那个项目。
+///
+/// 第二个项目在同一份 harness 里登记后再问：错误码不再是 -32602（此时它确实
+/// 已登记，拒绝来自「该项目尚未启用看板」）。这一步是为了证明前一半的拒绝真的
+/// 由「登记与否」触发，而不是被别的门禁顺带挡住。
+#[tokio::test(flavor = "multi_thread")]
+async fn control_scope_rejects_an_unregistered_project() {
+    let mut h = Harness::with_scope_and_kanban(Scope::Control, true).await;
+    initialize(&mut h).await;
+
+    // `workspace/add` 存的是 canonical 路径，门禁是逐字比较——所以请求里也必须
+    // 用 canonical 路径（桌面拿到的就是 `workspace/list` 里那一份）。
+    let unknown_dir = tempfile::tempdir().unwrap();
+    let unknown = unknown_dir.path().canonicalize().unwrap();
+    for (id, method) in [(2u64, "kanban/mergeRequest"), (3, "kanban/mergeCancel")] {
+        h.send(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": { "project": unknown, "cardId": "c1" },
+            })
+            .to_string(),
+        )
+        .await;
+        let v = read_response(&mut h, id).await;
+        assert_eq!(
+            v["error"]["code"], -32602,
+            "an unregistered project must be invalid_params for `{method}`: {v}"
+        );
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("未知项目"),
+            "the error must name the unknown project after `{method}`: {v}"
+        );
+    }
+
+    let known_dir = tempfile::tempdir().unwrap();
+    let known = known_dir.path().canonicalize().unwrap();
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "workspace/add",
+            "params": { "path": known },
+        })
+        .to_string(),
+    )
+    .await;
+    let added = read_response(&mut h, 4).await;
+    assert!(
+        added.get("error").is_none(),
+        "workspace/add failed: {added}"
+    );
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "kanban/mergeRequest",
+            "params": { "project": known, "cardId": "c1" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 5).await;
+    assert_ne!(
+        v["error"]["code"], -32602,
+        "a registered project must not be refused by the workspace gate: {v}"
+    );
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("尚未启用看板"),
+        "the refusal must now come from the missing board: {v}"
+    );
+
+    h.shutdown().await;
+}
+
+/// 完整的 RPC 分派：`kanban/mergeRequest` 必须把 `merge_request` 送到看板。
+///
+/// 断言四件事，每一件单独坏了都会让用户的「合并」按钮失效：
+/// 1. 帧的 `method` 是看板侧的 `merge_request`（不是 RPC 名）；
+/// 2. 参数只有 `card_id`，值是用户点的那张卡；
+/// 3. 应答原样回到调用方（宿主不解释、不改写）；
+/// 4. 走的是**清单声明的那个 socket**——`FakeBoard` 只 bind 那一个。
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_request_forwards_merge_request_and_relays_the_answer() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"status":"queued","position":1}}"#,
+    );
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/mergeRequest",
+            "params": { "project": project_dir, "cardId": "card-7" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+
+    let frame = board.received();
+    assert_eq!(
+        frame["method"], "merge_request",
+        "the RPC name must be translated to the board's method: {frame}"
+    );
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({ "card_id": "card-7" }),
+        "the board must receive exactly the card id, under the board's own key: {frame}"
+    );
+    assert_eq!(
+        frame["type"], "plugin.query",
+        "unexpected frame shape: {frame}"
+    );
+
+    assert!(v.get("error").is_none(), "the merge must succeed: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "status": "queued", "position": 1 }),
+        "the board's answer must be relayed verbatim: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 同上，`kanban/mergeCancel` → `merge_cancel`。
+///
+/// 分开测是因为两个方法名是两条独立的映射：写错一条只会让**那一个**按钮表现
+/// 为「未知方法」，另一条仍然正常。
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_cancel_forwards_merge_cancel_and_relays_the_answer() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"status":"cancelled"}}"#,
+    );
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/mergeCancel",
+            "params": { "project": project_dir, "cardId": "card-9" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+
+    let frame = board.received();
+    assert_eq!(
+        frame["method"], "merge_cancel",
+        "the RPC name must be translated to the board's method: {frame}"
+    );
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({ "card_id": "card-9" }),
+        "the board must receive exactly the card id, under the board's own key: {frame}"
+    );
+
+    assert!(v.get("error").is_none(), "the cancel must succeed: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "status": "cancelled" }),
+        "the board's answer must be relayed verbatim: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 开关关着时这两个方法必须直接拒绝，**根本不连 socket**。
+///
+/// 用非阻塞 `accept` 证明没有连接挂上来：一次「不该发生的写操作」连探测都不该
+/// 有——它会把一次可能卡 3 秒的同步读写放进按钮的响应路径。所以这里不用
+/// `FakeBoard`（它会 accept 一条连接），而是自己 bind 一个只观察的 socket。
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_is_refused_without_touching_the_socket_when_the_switch_is_off() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let socket = write_manifest_with_socket(&project_dir);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut h = control_harness_with_project(&project_dir, false).await;
+    for (id, method) in [(3u64, "kanban/mergeRequest"), (4, "kanban/mergeCancel")] {
+        h.send(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": { "project": project_dir, "cardId": "card-1" },
+            })
+            .to_string(),
+        )
+        .await;
+        let v = read_response(&mut h, id).await;
+        assert_eq!(
+            v["error"]["code"], -32603,
+            "a disabled switch must refuse `{method}`: {v}"
+        );
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("开关已关闭"),
+            "the error must say the switch is off for `{method}`: {v}"
+        );
+    }
+    assert!(
+        listener.accept().is_err(),
+        "a disabled switch must not touch the socket"
+    );
+    h.shutdown().await;
+}
+
+/// 开关是**每请求现读**的，不是装配时的快照：同一条连接上先关后开即可证明。
+///
+/// 这条挡的是一类很容易犯的错——把开关在装配时算成一个 `bool` 传下来，于是用户
+/// 在设置里拨完之后必须重启 sidecar。用户看不到「为什么我开了还是不生效」。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_switch_is_read_per_request() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let socket = write_manifest_with_socket(&project_dir);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut h = control_harness_with_project(&project_dir, false).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/mergeRequest",
+            "params": { "project": project_dir, "cardId": "card-1" },
+        })
+        .to_string(),
+    )
+    .await;
+    let refused = read_response(&mut h, 3).await;
+    assert_eq!(
+        refused["error"]["code"], -32603,
+        "the switch starts off in this harness: {refused}"
+    );
+
+    // 拨开，**不**重建连接。
+    h.kanban_switch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "kanban/mergeRequest",
+            "params": { "project": project_dir, "cardId": "card-1" },
+        })
+        .to_string(),
+    )
+    .await;
+    let after = read_response(&mut h, 4).await;
+    let message = after["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.contains("开关已关闭"),
+        "the gate must be re-read per request, not snapshotted at assembly: {after}"
+    );
+    h.shutdown().await;
+}
