@@ -260,21 +260,45 @@ impl ForegroundBridge {
                     },
                 },
             ),
-            BridgeFrame::Authority(message @ AuthorityMessage::Renew { .. })
-            | BridgeFrame::Authority(message @ AuthorityMessage::RevokeOwner { .. })
-            | BridgeFrame::Authority(message @ AuthorityMessage::Drain { .. }) => {
-                // A renewal and a revocation change admission, not the persisted
-                // identity: the row was written by the install and a revoked root keeps
-                // its classification so the next start can still explain it.
-                let root = root_of(&message);
-                match self.authority.apply(&message, now) {
-                    Ok(()) => None,
-                    Err(error) => root.map(|root| BridgeFrame::Denied {
-                        nonce: String::new(),
-                        root_id: root.to_string(),
+            // A renewal changes admission, not the persisted identity, so the daemon
+            // answers it with a frame rather than a write: the guardian waits on one,
+            // and both halves of the answer carry the challenge nonce so a reply can be
+            // matched to the round trip that asked for it.
+            BridgeFrame::Authority(message @ AuthorityMessage::Renew { .. }) => {
+                let AuthorityMessage::Renew { stamp } = &message else {
+                    unreachable!("matched a Renew above")
+                };
+                Some(match self.authority.apply(&message, now) {
+                    Ok(()) => {
+                        self.pending.remove(&stamp.challenge_nonce);
+                        BridgeFrame::Committed {
+                            nonce: stamp.challenge_nonce.clone(),
+                            root_id: stamp.root_id.clone(),
+                            binding_epoch: stamp.binding_epoch,
+                        }
+                    }
+                    Err(error) => BridgeFrame::Denied {
+                        nonce: stamp.challenge_nonce.clone(),
+                        root_id: stamp.root_id.clone(),
                         code: code_of(&error),
-                    }),
+                    },
+                })
+            }
+            // One-way notifications: the guardian does not read a reply for these
+            // frames. Answering a rejection would leave an unread frame on the stream
+            // and desynchronize the next Prepare/Install round trip, so the refusal is
+            // logged instead. A revoked root also keeps its persisted classification so
+            // the next start can still explain it.
+            BridgeFrame::Authority(message @ AuthorityMessage::RevokeOwner { .. })
+            | BridgeFrame::Authority(message @ AuthorityMessage::Drain { .. }) => {
+                if let Err(error) = self.authority.apply(&message, now) {
+                    tracing::warn!(
+                        root_id = root_of(&message).unwrap_or(""),
+                        ?error,
+                        "daemon rejected a one-way authority notification; suppressing reply frame"
+                    );
                 }
+                None
             }
             // The daemon sends these; a guardian echoing one is confused, and silence
             // is the honest reply.
@@ -784,6 +808,98 @@ mod tests {
             BridgeFrame::Challenge { authority_seq, .. } => assert_eq!(authority_seq, 1),
             other => panic!("unexpected answer: {other:?}"),
         }
+    }
+
+    #[test]
+    fn renew_replies_with_committed_on_success_and_denied_with_nonce_on_failure() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+
+        // Renewing an uninstalled root must return Denied carrying the stamp's
+        // challenge_nonce: the guardian correlates the reply by that nonce, so an
+        // empty one is indistinguishable from "no reply at all".
+        let answer = bridge.handle(
+            BridgeFrame::Authority(AuthorityMessage::Renew {
+                stamp: stamp("nonce-renew-fail", ROOT, 1, 1),
+            }),
+            &mut repo,
+            now,
+        );
+        assert!(matches!(
+            answer,
+            Some(BridgeFrame::Denied { ref nonce, ref root_id, .. })
+                if nonce == "nonce-renew-fail" && root_id == ROOT
+        ));
+
+        // Install first, then renew after a second prepare: Renew must return
+        // Committed with the matching nonce.
+        let seq1 = match bridge
+            .handle(prepare_frame("nonce-install", ROOT, "op-1"), &mut repo, now)
+            .unwrap()
+        {
+            BridgeFrame::Challenge { authority_seq, .. } => authority_seq,
+            other => panic!("expected Challenge, got {other:?}"),
+        };
+        assert!(matches!(
+            bridge.handle(install_frame("nonce-install", ROOT, seq1), &mut repo, now),
+            Some(BridgeFrame::Committed { ref nonce, binding_epoch: 1, .. })
+                if nonce == "nonce-install"
+        ));
+        let seq2 = match bridge
+            .handle(
+                prepare_frame("nonce-renew-ok", ROOT, "op-2"),
+                &mut repo,
+                now,
+            )
+            .unwrap()
+        {
+            BridgeFrame::Challenge { authority_seq, .. } => authority_seq,
+            other => panic!("expected Challenge, got {other:?}"),
+        };
+        let renew_answer = bridge.handle(
+            BridgeFrame::Authority(AuthorityMessage::Renew {
+                stamp: stamp("nonce-renew-ok", ROOT, seq2, 1),
+            }),
+            &mut repo,
+            now,
+        );
+        assert!(matches!(
+            renew_answer,
+            Some(BridgeFrame::Committed { ref nonce, binding_epoch: 1, .. })
+                if nonce == "nonce-renew-ok"
+        ));
+    }
+
+    #[test]
+    fn fire_and_forget_revoke_owner_and_drain_never_emit_reply_frames() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+
+        // Even with a wrong generation (so `authority.apply` returns Err), no reply
+        // frame is emitted: the guardian does not read one for these frames, so a
+        // reply here would sit on the stream and desynchronize the next exchange.
+        let revoke_reply = bridge.handle(
+            BridgeFrame::Authority(AuthorityMessage::RevokeOwner {
+                owner: "run-1".into(),
+                generation: "wrong-gen".into(),
+                authority_seq: 1,
+            }),
+            &mut repo,
+            now,
+        );
+        assert!(revoke_reply.is_none());
+
+        let drain_reply = bridge.handle(
+            BridgeFrame::Authority(AuthorityMessage::Drain {
+                generation: "wrong-gen".into(),
+                authority_seq: 1,
+            }),
+            &mut repo,
+            now,
+        );
+        assert!(drain_reply.is_none());
     }
 
     #[test]
