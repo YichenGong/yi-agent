@@ -2613,14 +2613,14 @@ async fn maybe_auto_compact(
     };
     let snapshot = session.lock().unwrap().clone();
     let judge = snapshot.compact_judge_tokens();
-    if snapshot.last_input_tokens().is_none() {
-        if let Some(estimate) = judge.filter(|tokens| *tokens >= threshold) {
-            tracing::info!(
-                threshold,
-                estimate,
-                "compact judge falling back to local estimate: provider reported no usage"
-            );
-        }
+    if snapshot.last_input_tokens().is_none()
+        && let Some(estimate) = judge.filter(|tokens| *tokens >= threshold)
+    {
+        tracing::info!(
+            threshold,
+            estimate,
+            "compact judge falling back to local estimate: provider reported no usage"
+        );
     }
     match judge {
         Some(tokens) if tokens >= threshold => {}

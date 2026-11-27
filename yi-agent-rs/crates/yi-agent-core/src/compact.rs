@@ -581,7 +581,7 @@ mod tests {
             let retained = select_retained_user_message(&messages, budget)
                 .map(|(_, tokens)| tokens)
                 .unwrap_or(0);
-            let legacy_count = greedy_count_with(&messages, budget, |m| legacy_message_tokens(m));
+            let legacy_count = greedy_count_with(&messages, budget, legacy_message_tokens);
             let new_count = greedy_count_with(&messages, budget, estimate_message_tokens);
             assert!(
                 retained <= budget,

@@ -172,7 +172,6 @@ mod tests {
             detail: ImageDetail::High,
             path: None,
         };
-        assert!(IMAGE_TOKEN_ESTIMATE > 0);
         assert_eq!(estimate_block_tokens(&img), IMAGE_TOKEN_ESTIMATE);
     }
 
