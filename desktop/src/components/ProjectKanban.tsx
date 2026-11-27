@@ -6,8 +6,9 @@
  * 一块面板不该抢位置，而用户要看板时是点名要看某个项目的板。
  *
  * 本组件是**项目级**视图，由用户主动打开（右键已添加的项目 →「打开看板」）。
- * 既然是用户点名要看的，空白就是信息缺失：不可用要说原因，空队列要说「暂无
- * 任务」，而不是留一片让人以为界面坏了的白。
+ * 既然是用户点名要看的，空白就是信息缺失：不可用要说原因，空队列要**看见四
+ * 个列框**，而不是留一片让人以为界面坏了的白。四列是看板的固定形状，空板也
+ * 该画出来——用户需要知道「板子在、只是还没卡」，而不是猜自己有没有连上。
  *
  * 但「不可用」有好几种，用户该做的事完全不同，所以文案按 `reason` 分流：
  * 冷启动是正常的等待，开关关了要去设置里打开，进程挂了才需要「立即重试」。
@@ -17,9 +18,13 @@
  * 数据来源是宿主接口，且必须带 `project`：看板的状态目录、清单与查询 socket
  * 都在 `<项目>/.yi-agent/` 下，而桌面 sidecar 的 workdir 是用户主目录，不带
  * 项目就永远读不到。
+ *
+ * 合并动作（`mergeRequest` / `mergeCancel`）的反馈是**局部**的：它只针对某张
+ * 卡的一次点击，不该占满整页的错误位置（`setCurrentError` 是给「这一屏读不出来
+ * 了」用的）。被拒时板子上的状态多半已经比界面新，所以顺手重读一次。
  */
 
-import { useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   type KanbanBoardPayload,
@@ -28,6 +33,7 @@ import {
 import {
   COLUMN_ORDER,
   COLUMN_TITLES,
+  type KanbanCard,
   boardColumns,
   toCards,
 } from "../lib/kanbanColumns";
@@ -48,6 +54,17 @@ const SYNC_NOTICE_TEXT = {
   starting: "看板服务启动中…",
   busy: "正在同步…",
 } as const;
+
+/** 某张卡正在进行的动作，用于挡住重复点击并切换按钮文案。 */
+type PendingAction = "request" | "cancel";
+
+/** 合并动作的应答形状：被拒时后端给 `reason`，用来解释为什么不能合并。 */
+type MergeActionResult = { status?: string; reason?: string } | null | undefined;
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
 
 export function ProjectKanban({
   enabled,
@@ -71,18 +88,181 @@ export function ProjectKanban({
   onOpenThread?: (threadId: string) => void;
 }) {
   // 暂停时不轮询：进程已被停掉，每秒去问只会白刷连接失败。
-  const { payload, displayBoard, syncNotice, retrying, retryNow } = useKanbanBoard(
-    { enabled: enabled && !paused, call, project },
-  );
+  const { payload, displayBoard, syncNotice, retrying, retryNow, refresh } =
+    useKanbanBoard({ enabled: enabled && !paused, call, project });
 
   const cards = useMemo(() => toCards(displayBoard), [displayBoard]);
   const columns = useMemo(() => boardColumns(cards), [cards]);
+
+  /** 按 `card.id` 记在途动作：挡重复点击，并让按钮显示「提交中…」。 */
+  const [pendingCards, setPendingCards] = useState<Record<string, PendingAction>>(
+    {},
+  );
+  /** 局部错误条。刻意不走 `setCurrentError`：它不是整页故障。 */
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  /**
+   * 当前绑定的项目。异步应答回来时用它校验「项目还没被切走」——否则 A 项目的
+   * 失败提示会飘到 B 项目的板子上。
+   */
+  const projectRef = useRef(project);
+  projectRef.current = project;
+
+  // 换项目就清掉上一个项目的在途标记与错误条：它们只对旧项目有意义。
+  useEffect(() => {
+    setPendingCards({});
+    setActionError(null);
+  }, [project]);
+
+  // 看板开关关掉时也清一遍，避免开关重开后先闪一条旧错误。
+  useEffect(() => {
+    if (!enabled) {
+      setPendingCards({});
+      setActionError(null);
+    }
+  }, [enabled]);
+
+  /** 把动作结果收敛成一句可读的话；`ok` 返回 null（没有错误）。 */
+  const resultError = useCallback(
+    (result: MergeActionResult, fallback: string): string | null => {
+      if (result && typeof result === "object" && result.status === "denied") {
+        return result.reason && result.reason.trim() !== ""
+          ? result.reason
+          : fallback;
+      }
+      return null;
+    },
+    [],
+  );
+
+  const runAction = useCallback(
+    async (
+      cardId: string,
+      kind: PendingAction,
+      method: "kanban/mergeRequest" | "kanban/mergeCancel",
+      deniedFallback: string,
+    ) => {
+      if (pendingCards[cardId]) return;
+      const boundProject = project;
+      setPendingCards((prev) => ({ ...prev, [cardId]: kind }));
+      try {
+        const result = (await call(method, {
+          project: boundProject,
+          cardId,
+        })) as MergeActionResult;
+        if (projectRef.current !== boundProject) return;
+        const denied = resultError(result, deniedFallback);
+        if (denied !== null) {
+          setActionError(denied);
+          // 被拒说明板面已经比界面新，立刻重读而不是等下一轮轮询。
+          refresh();
+          return;
+        }
+        setActionError(null);
+        refresh();
+      } catch (error) {
+        if (projectRef.current !== boundProject) return;
+        setActionError(errorText(error));
+        // 传输层/后端拒绝同样是「板面已经比界面新」：典型是点取消时 daemon
+        // 恰好已把这卡拉起来合并（`merge_cancel` 拒绝），此时看板应立刻显示
+        // 「合并中」，而不是停在旧的「取消排队」上等下一轮轮询。
+        refresh();
+      } finally {
+        if (projectRef.current === boundProject) {
+          setPendingCards((prev) => {
+            if (!(cardId in prev)) return prev;
+            const next = { ...prev };
+            delete next[cardId];
+            return next;
+          });
+        }
+      }
+    },
+    [call, pendingCards, project, refresh, resultError],
+  );
+
+  const handleMergeRequest = useCallback(
+    (cardId: string) => {
+      void runAction(cardId, "request", "kanban/mergeRequest", "无法合并这张卡");
+    },
+    [runAction],
+  );
+
+  const handleMergeCancel = useCallback(
+    (cardId: string) => {
+      void runAction(cardId, "cancel", "kanban/mergeCancel", "无法取消排队");
+    },
+    [runAction],
+  );
+
+  /**
+   * 已有一张卡在合并或已在队列里时，合并要排队：按钮改说「加入合并队列」。
+   * 计算的是**整块板**，不只是当前列——队列是全局的。
+   */
+  const mergeBusy = cards.some(
+    (card) => card.merging || card.state === "merge_queued",
+  );
 
   if (!enabled) return null;
 
   const unavailable: Extract<KanbanBoardPayload, { state: "unavailable" }> | null =
     payload?.state === "unavailable" ? payload : null;
   const reason = unavailable?.reason;
+
+  const renderCardActions = (card: KanbanCard) => {
+    const pending = pendingCards[card.id];
+
+    if (card.merging) {
+      // 正在合并：只报状态，不给任何操作——这时取消没有语义（不是排队）。
+      return (
+        <span className="rounded bg-raised px-1.5 py-0.5 text-[11px] text-fg-muted">
+          合并中
+        </span>
+      );
+    }
+
+    if (card.state === "merge_queued") {
+      return (
+        <div className="mt-1 flex items-center justify-between gap-2">
+          <span className="truncate rounded bg-raised px-1.5 py-0.5 text-[11px] text-fg-muted">
+            {card.mergeQueuePosition != null
+              ? `合并队列 #${card.mergeQueuePosition}`
+              : "合并排队中"}
+          </span>
+          <button
+            type="button"
+            disabled={pending === "cancel"}
+            onClick={() => handleMergeCancel(card.id)}
+            className="shrink-0 rounded border border-line px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
+          >
+            {pending === "cancel" ? "取消中…" : "取消排队"}
+          </button>
+        </div>
+      );
+    }
+
+    if (card.state === "awaiting_merge") {
+      const pendingRequest = pending === "request";
+      return (
+        <div className="mt-1 flex items-center justify-end">
+          <button
+            type="button"
+            disabled={pendingRequest}
+            onClick={() => handleMergeRequest(card.id)}
+            className="shrink-0 rounded border border-line px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
+          >
+            {pendingRequest
+              ? "提交中…"
+              : mergeBusy
+                ? "加入合并队列"
+                : "合并"}
+          </button>
+        </div>
+      );
+    }
+
+    return null;
+  };
 
   return (
     <section
@@ -157,36 +337,70 @@ export function ProjectKanban({
             </button>
             <Diagnostics detail={payload.detail} />
           </div>
-        ) : cards.length === 0 ? (
-          <p className="text-xs text-fg-muted">暂无任务</p>
         ) : (
-          <div className="grid grid-cols-4 gap-3">
-            {COLUMN_ORDER.map((column) => (
-              <div key={column} className="min-w-0">
-                <div className="mb-2 text-xs font-medium text-fg-muted">
-                  {COLUMN_TITLES[column]}
-                  {columns[column].length > 0 ? ` (${columns[column].length})` : ""}
-                </div>
-                <ul className="space-y-1">
-                  {columns[column].map((card) => (
-                    <li key={card.id}>
-                      <button
-                        type="button"
-                        disabled={!card.threadId || !onOpenThread}
-                        onClick={() =>
-                          card.threadId && onOpenThread?.(card.threadId)
-                        }
-                        className="w-full truncate rounded border border-line px-2 py-1 text-left text-xs hover:bg-raised disabled:cursor-default disabled:opacity-70"
-                        title={card.title}
-                      >
-                        {card.title}
-                        {card.stale ? " · 已失联" : ""}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+          // 读到板面就画四列——空队列也画。四列是看板的固定形状，空态只把
+          // 列内换成占位，不让整块区域塌成一行字。
+          <div className="space-y-2">
+            {actionError !== null && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-2 rounded border border-line bg-raised/60 px-2 py-1.5 text-xs text-fg"
+              >
+                <span className="break-all">{actionError}</span>
+                <button
+                  type="button"
+                  aria-label="关闭错误提示"
+                  onClick={() => setActionError(null)}
+                  className="shrink-0 rounded px-1 text-fg-muted hover:bg-raised hover:text-fg"
+                >
+                  ×
+                </button>
               </div>
-            ))}
+            )}
+            <div className="grid grid-cols-4 gap-3">
+              {COLUMN_ORDER.map((column) => (
+                <div
+                  key={column}
+                  className="flex min-h-36 min-w-0 flex-col rounded-md border border-line bg-raised/30 p-2.5"
+                >
+                  <div className="mb-2 flex items-baseline justify-between text-xs font-medium text-fg-muted">
+                    <span>
+                      {COLUMN_TITLES[column]} ({columns[column].length})
+                    </span>
+                  </div>
+                  {columns[column].length === 0 ? (
+                    <p className="py-4 text-center text-xs text-fg-muted">暂无任务</p>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {columns[column].map((card) => (
+                        <li
+                          key={card.id}
+                          className="rounded border border-line bg-surface px-2 py-1.5 text-xs"
+                        >
+                          {/*
+                            标题单独一个按钮：整张卡外面不能是按钮，否则合并 /
+                            取消排队这些按钮会嵌在里面（非法的 <button> 嵌套）。
+                          */}
+                          <button
+                            type="button"
+                            disabled={!card.threadId || !onOpenThread}
+                            onClick={() =>
+                              card.threadId && onOpenThread?.(card.threadId)
+                            }
+                            className="w-full truncate text-left text-xs hover:underline disabled:cursor-default disabled:no-underline"
+                            title={card.title}
+                          >
+                            {card.title}
+                            {card.stale ? " · 已失联" : ""}
+                          </button>
+                          {renderCardActions(card)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

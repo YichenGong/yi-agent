@@ -394,6 +394,8 @@ async fn unknown_method_returns_method_not_found() {
         // ---- Kanban(会话页看板面板:只读取数) ----
         ("kanban/board", Domain::Kanban),
         ("kanban/installed", Domain::Kanban),
+        ("kanban/mergeCancel", Domain::Kanban),
+        ("kanban/mergeRequest", Domain::Kanban),
         // ---- Thread ----
         ("thread/clear", Domain::Thread),
         ("thread/compact", Domain::Thread),
@@ -575,6 +577,7 @@ async fn eof_exits_gracefully() {
         Arc::new(crate::broadcast::Broadcaster::new()),
         RuntimeAttachments {
             side_gate: Arc::new(|| true),
+            kanban_gate: Arc::new(|| false),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
             managed: Arc::new(StdMutex::new(None)),
@@ -672,6 +675,7 @@ async fn oversized_frame_returns_err() {
         Arc::new(crate::broadcast::Broadcaster::new()),
         RuntimeAttachments {
             side_gate: Arc::new(|| true),
+            kanban_gate: Arc::new(|| false),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
             managed: Arc::new(StdMutex::new(None)),

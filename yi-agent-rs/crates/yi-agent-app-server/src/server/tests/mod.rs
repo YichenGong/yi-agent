@@ -652,6 +652,12 @@ pub(crate) struct Harness {
     /// 会让「`thread/start` 之后旁问能立刻读到活跃父」这条断言在空表上永远
     /// 失败得莫名其妙。
     pub(crate) live_side_parents: Arc<crate::side_conversation::LiveSideParents>,
+    /// 看板开关的可翻转句柄。只有 [`Harness::with_scope_and_kanban`] 会填它；
+    /// 其余构造器给一个恒 `false` 的初值（它们不看板）。
+    ///
+    /// 留成字段而不是闭包里藏一个私有 `Arc`：用例要在**同一条连接**上先关后开，
+    /// 验证「开关是每请求现读的」——那正是把它做成判定函数而不是快照的理由。
+    pub(crate) kanban_switch: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) type WatchmanCalls = Arc<StdMutex<Vec<(bool, PathBuf)>>>;
@@ -729,6 +735,59 @@ impl Harness {
             Some(registry),
             Arc::new(|| true),
         )
+    }
+
+    /// 看板写操作（`kanban/mergeRequest` / `kanban/mergeCancel`）的 RPC 级用例用。
+    ///
+    /// 必须注入而不是拨 `flags.json`：生效判定要求 `build_kind == "dev"`，而本
+    /// crate 的 lib 测试从不注入 build info（恒为 `"release"`），写文件也只会
+    /// 得到「关」——那样「转发给看板」这条主干永远走不到。
+    ///
+    /// 开关是**可翻转的**：用例可以在同一条连接上先关后开，验证判定是每请求
+    /// 现读的，而不是装配时的快照。
+    #[allow(dead_code)]
+    pub(crate) async fn with_scope_and_kanban(scope: Scope, enabled: bool) -> Self {
+        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
+        let install_calls = Arc::clone(&calls);
+        let uninstall_calls = Arc::clone(&calls);
+        let switch = Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+        let gate: crate::kanban_gate::KanbanGate = {
+            let switch = Arc::clone(&switch);
+            Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let mut harness = Self::with_bringup_in(
+            test_config(),
+            build_test_agent,
+            PERMISSION_TIMEOUT,
+            scope,
+            Arc::new(move |_exe: &Path, home: &Path| {
+                install_calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((true, home.to_path_buf()));
+                Ok(())
+            }),
+            Arc::new(move |home: &Path| {
+                uninstall_calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((false, home.to_path_buf()));
+                Ok(())
+            }),
+            calls,
+            false,
+            None,
+            None,
+            None,
+            Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
+            None,
+            // 旁问与看板是两件事：旁问沿用既有默认（开）。
+            Arc::new(|| true),
+            Some(gate),
+            None,
+        );
+        harness.kanban_switch = switch;
+        harness
     }
 
     /// 与 [`Harness::with_scope`] 相同，但实例根由调用方钉死。
@@ -1181,6 +1240,8 @@ impl Harness {
             // 默认静态装配；只有 `with_live_settings` 才注入共享实例。
             None,
             side_gate,
+            // 默认生产判定：既有用例不涉看板写操作。
+            None,
             // 默认自建活父表；只有垂直集成才注入宿主那一份。
             None,
         )
@@ -1235,6 +1296,8 @@ impl Harness {
             Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
             live_settings,
             side_gate,
+            // 默认生产判定：既有用例不涉看板写操作。
+            None,
             live_side_parents,
         )
     }
@@ -1256,6 +1319,9 @@ impl Harness {
         bringup: Arc<yi_agent_subagent::binding::BringUpChoice>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
         side_gate: crate::side_gate::SideGate,
+        // 看板开关。`None` = 用生产判定（lib 测试里恒为关）。需要走「转发给
+        // 看板」那条主干的用例必须显式注入：那条判定链要求 dev 构建。
+        kanban_gate: Option<crate::kanban_gate::KanbanGate>,
         // 活跃父来源表:注入优先。垂直集成必须让 side 的 resolver 查**宿主自己**
         // 发布的那一份;自造第二份,测到的只是替身。
         live_side_parents: Option<Arc<crate::side_conversation::LiveSideParents>>,
@@ -1270,6 +1336,11 @@ impl Harness {
             + Sync
             + 'static,
     {
+        let kanban_gate =
+            kanban_gate.unwrap_or_else(|| Arc::new(crate::kanban_gate::from_process_environment));
+        // 可翻转句柄。默认关：既有用例不看板写操作。`with_scope_and_kanban`
+        // 会把注入的那个开关的 `Arc` 换进来，让用例能中途拨它。
+        let kanban_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (client_w, server_r) = tokio::io::duplex(64 * 1024);
         let (server_w, client_r) = tokio::io::duplex(64 * 1024);
         let index_dir = tempfile::TempDir::new().unwrap();
@@ -1365,6 +1436,7 @@ impl Harness {
                 // 旁支默认**开**：既有 side 测试全部假定能力可用（spec §6）。
                 // 需要关的用例走 `with_scope_side_flag_and_registry`。
                 side_gate,
+                kanban_gate,
                 // 引导的 .env / preferences 也落在隔离目录里:onboarding/*
                 // 不得写开发者真实的 `~/.yi-agent`。
                 onboarding_preferences_path: index_dir.path().join("preferences.json"),
@@ -1416,6 +1488,8 @@ impl Harness {
             thread_roots,
             bringup,
             live_side_parents,
+            // 由 `with_scope_and_kanban` 覆写；其余构造器不看板。
+            kanban_switch,
         }
     }
 
@@ -3067,6 +3141,7 @@ impl MergedHarness {
                 // 第二套 harness（`serve_scoped_with_loopback`）也要能跑 side
                 // 测试：默认开，关掉的用例自行构造。
                 side_gate: Arc::new(|| true),
+                kanban_gate: Arc::new(|| false),
                 theme,
                 git_diff: crate::git_diff_tool::GitDiffHandle::new(),
                 view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -3380,6 +3455,7 @@ mod assembly;
 mod compact_blocking;
 #[cfg(test)]
 mod image;
+mod kanban;
 #[cfg(test)]
 mod lead;
 #[cfg(test)]

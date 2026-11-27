@@ -238,6 +238,85 @@ pub(crate) async fn handle(
                 }
             }
         }
+        // 合并 / 取消合并：把用户的动作原样转发给项目看板。
+        //
+        // 写操作（看板会改卡的状态、动合并闸门），所以要求 `Control`。
+        //
+        // 宿主**不判断**能不能合并：卡的状态、锁、队列顺序都在看板侧，宿主只做
+        // 「找到那个项目的 socket、转发、把应答交回去」。在这里复制一份业务判断，
+        // 就等于两份规则迟早不一致。
+        "kanban/mergeRequest" | "kanban/mergeCancel" => {
+            if state.client_scope < crate::protocol::Scope::Control {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::insufficient_scope(
+                            crate::protocol::Scope::Control,
+                        ),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let (project, card_id) = match parse_card_command_params(&req.params) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, crate::protocol::RpcError::invalid_params(error)),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            // 只认已登记项目：拼错的路径不该让宿主去别处找清单、连 socket。
+            if !state
+                .workspaces
+                .list()
+                .iter()
+                .any(|known| known == &project)
+            {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            // RPC 名是宿主的对外契约，看板方法名是内部的；两层名字在这里对齐。
+            let kanban_method = match req.method.as_str() {
+                "kanban/mergeRequest" => "merge_request",
+                _ => "merge_cancel",
+            };
+            let forwarded = serde_json::json!({ "card_id": card_id });
+            let switch_on = (state.kanban_gate)();
+            // socket 一问是同步阻塞的，不能放在主 RPC 循环上。
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::kanban_rpc::query_project_command(
+                    Path::new(&project),
+                    switch_on,
+                    kanban_method,
+                    &forwarded,
+                    BOARD_TIMEOUT,
+                )
+            })
+            .await
+            // 两个方法（`mergeRequest` / `mergeCancel`）共用这一臂，文案不能
+            // 只提「合并」——取消合并失败时那句话是错的。
+            .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
+            let response = match outcome {
+                Ok(value) => ok_response(id, value),
+                Err(error) => err_response(id, crate::protocol::RpcError::internal(error)),
+            };
+            write_response(state.hub, state.client, response).await?;
+        }
         // 看板：一次取全部卡片，列映射交给前端。
         //
         // 应答永远是 `ok` 信封，`state` 字段区分 `ok` / `unavailable`：
@@ -253,7 +332,7 @@ pub(crate) async fn handle(
                 .get("retry")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let switch_on = kanban_switch_on();
+            let switch_on = (state.kanban_gate)();
             let workdir = state.theme_handle.workdir().to_path_buf();
             let project_for_probe = project.clone();
             let outcome = tokio::task::spawn_blocking(move || {
@@ -485,18 +564,13 @@ pub(crate) fn wake_project_daemon_within(
 const DAEMON_WAKE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 全局开关当前是否打开。只写进 `added.json` 供排查，不参与决策。
+///
+/// 判定本身搬到了 [`crate::kanban_gate`]：那里是可注入的闭包，RPC 臂与
+/// `kanban/board` 的按需自愈都调注入的那一份，测试才走得进「开关为开」的路径。
+/// 这里保留一个进程级读取，只是因为 `install_project` 是在 RPC 臂之外被直接
+/// 调用的纯函数，没有 `AppState` 可借。
 fn kanban_switch_on() -> bool {
-    yi_agent_flags::store::flags_path()
-        .map(|path| {
-            yi_agent_flags::store::status_for_switch_at(
-                &path,
-                "superpowers_kanban",
-                yi_agent_flags::build_kind(),
-                None,
-            )
-            .0
-        })
-        .unwrap_or(false)
+    crate::kanban_gate::from_process_environment()
 }
 
 /// 板面里**真正在跑**的卡的展示名：优先 `title`，缺省退回 `id`。
@@ -617,6 +691,24 @@ fn requested_project(state: &AppState<'_>, params: &serde_json::Value) -> Option
     Some(path)
 }
 
+/// 解析 `kanban/mergeRequest` / `kanban/mergeCancel` 的入参：`project` 与 `cardId`。
+///
+/// 两者都必须是非空白字符串。**先 trim 再判空**：桌面端从 DOM/URL 拼出来的路径
+/// 偶尔带首尾空格，而 `"  "` 这种值若当合法路径用，会变成一个既不存在也不报错的
+/// 项目。错误文案只点名缺的那一个字段，前端能直接显示给用户。
+fn parse_card_command_params(params: &serde_json::Value) -> Result<(String, String), String> {
+    let required = |key: &str| -> Result<String, String> {
+        params
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("`{key}` is required"))
+    };
+    Ok((required("project")?, required("cardId")?))
+}
+
 /// 从请求里取 `projects` 列表。非数组、非字符串元素一律丢弃。
 ///
 /// 为什么让前端传项目列表：侧栏可能只展示了一部分（分组折叠、附属根），宿主
@@ -662,6 +754,36 @@ mod tests {
                 .and_then(|v| v.as_str())
                 .map(str::trim),
             Some("")
+        );
+    }
+
+    /// `kanban/mergeRequest` / `kanban/mergeCancel` 的入参解析。
+    ///
+    /// 缺字段、非字符串、纯空白都必须拒绝，且错误只点名出问题的那一个；合法值
+    /// 要**去掉首尾空白**再往下传——合并指令最终会被拼进一个路径，带空格的路径
+    /// 会在清单查找时变成「项目没有看板」，用户完全看不出是被空格害的。
+    #[test]
+    fn parse_card_command_params_requires_project_and_card_id() {
+        // 缺失。
+        assert_eq!(
+            parse_card_command_params(&json!({})).unwrap_err(),
+            "`project` is required"
+        );
+        assert_eq!(
+            parse_card_command_params(&json!({ "project": "/p" })).unwrap_err(),
+            "`cardId` is required"
+        );
+
+        // 空白与错类型同样拒绝。
+        assert!(parse_card_command_params(&json!({ "project": "   ", "cardId": "c1" })).is_err());
+        assert!(parse_card_command_params(&json!({ "project": "/p", "cardId": " \t " })).is_err());
+        assert!(parse_card_command_params(&json!({ "project": 1, "cardId": "c1" })).is_err());
+        assert!(parse_card_command_params(&json!({ "project": "/p", "cardId": null })).is_err());
+
+        // 合法值：去掉首尾空白。
+        assert_eq!(
+            parse_card_command_params(&json!({ "project": " /p/x ", "cardId": " c1 " })).unwrap(),
+            ("/p/x".to_string(), "c1".to_string())
         );
     }
 

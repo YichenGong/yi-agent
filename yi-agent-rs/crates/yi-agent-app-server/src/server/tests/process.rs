@@ -1282,6 +1282,8 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         // 具名局部变量：`&Arc<closure>` 不会自动擦成 `&SideGate`，且在结构体
         // 字面量里取临时值引用要靠生命周期延长，显式绑定更清楚。
         let side_gate: crate::side_gate::SideGate = Arc::new(|| true);
+        // 本用例只走 `agent/trace/unwatch`：看板写操作不可达，恒关。
+        let kanban_gate: crate::kanban_gate::KanbanGate = Arc::new(|| false);
         let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
         let flow = {
             let mut state = crate::rpc::AppState {
@@ -1333,6 +1335,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 lead_control_replies: &lead_control_replies,
                 lead_agent_enabled: false,
                 side_gate: &side_gate,
+                kanban_gate: &kanban_gate,
                 side_registry: &side_registry,
                 side_tasks: &mut side_tasks,
                 side_replay: &side_replay,
