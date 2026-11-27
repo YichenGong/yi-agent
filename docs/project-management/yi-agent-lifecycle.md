@@ -259,3 +259,28 @@
   含 `registering_a_business_lease_tells_the_daemon_before_any_root_exists`
   （注册后确实推出一帧 `ClientLeased`，且此刻 ledger 里没有任何 capability）与
   `a_lease_only_observer_is_not_announced_to_the_daemon`
+
+- [x] git linked worktree 与主仓库共享同一 runtime scope（`scope::runtime_project_root` /
+  `linked_worktree_main_root` / `default_runtime_directory`）— 看板卡片在
+  `<项目>/.worktrees/kanban/<slug>` 起会话时，旧实现把该 worktree 当成一个**新项目**：
+  `project_key` 取 worktree 路径、runtime 目录取 `<worktree>/.yi-agent/runtime`，于是
+  app-server 冷启了一个新 guardian/daemon；而桌面壳只为**主仓库 scope** 注册过租约，
+  新 daemon 的 `AttachApplicationRoot` 被 `authority_denied` 拒绝并重试 30s，
+  `require_managed` 硬门禁判失败，会话因此丢掉 `spawn_agent`。修复：`runtime_project_root`
+  把 linked worktree（及其任意子目录）解析到它所属的主检出——纯文件读取，读 `.git`
+  文件首行 `gitdir:` 与 `<gitdir>/commondir`，**不起 `git` 子进程**（本 crate 被桌面壳
+  链接，必须保持轻量）；`resolve` 用它算 `project_key`、`runtime_directory` 用它算默认
+  runtime 目录，从而一处复用 guardian、daemon 与前端租约。安全边界逐条保持原样：普通
+  仓库（`.git` 是目录）、非 git 目录、submodule（无 `commondir`）、bare 仓库（common dir
+  不叫 `.git`）全部返回原路径；`YI_AGENT_RUNTIME_DIR` 仍是最高优先级。
+  同轮收拢此前散落 4 处的 `.yi-agent/runtime` 拼接：`yi-agent-subagent::attach::
+  project_runtime_directory`、`yi-agent-app-server::rpc::kanban::wake_project_daemon_with_policy`
+  与 `yi-agent-supervisors::daemon`（保留 `runtime_dir_from` 作为显式 override 薄包装，
+  供清单占位展开与测试隔离）全部改经 lifecycle。判据：`cargo test -p yi-agent-lifecycle --lib`
+  （含 `runtime_project_root` 的 linked worktree／子目录／普通仓库／submodule／bare 五臂）、
+  `cargo test -p yi-agent-supervisors --lib`（215）、`cargo test -p yi-agent-subagent --lib`（204）、
+  `cargo test -p yi-agent-app-server --lib`（1627）、
+  `cargo test -p yi-agent --test managed_production_integration`（新增真 `git worktree add`
+  场景的一致性用例）；`just ci` 全绿（6880 passed / 0 failed）。设计见
+  [spec](../superpowers/specs/2026-11-27-worktree-shared-runtime-scope-design.md)、
+  [plan](../superpowers/plans/2026-11-27-worktree-shared-runtime-scope.md)。
