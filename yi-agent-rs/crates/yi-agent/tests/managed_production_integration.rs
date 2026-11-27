@@ -3508,6 +3508,7 @@ fn a_root_authorization_carrying_a_foreign_epoch_is_refused() -> anyhow::Result<
     }))?;
 
     let deadline = Instant::now() + START_BUDGET;
+    let mut captured_notifications = Vec::new();
     let answer = loop {
         anyhow::ensure!(
             Instant::now() < deadline,
@@ -3585,17 +3586,81 @@ fn a_root_authorization_carrying_a_foreign_epoch_is_refused() -> anyhow::Result<
         if frame.get("id").and_then(|v| v.as_str()) == Some("start-stale") {
             break frame;
         }
+        captured_notifications.push(frame);
     };
 
-    // The refusal has to be an RPC error, not a success that quietly ran without
-    // delegation: a "started" answer here is the bug this whole file exists for.
-    assert!(
-        answer.get("error").is_some(),
-        "a root authorization from a foreign generation was accepted: {answer}"
+    // A forged foreign-epoch authorization must not bind a delegation capability,
+    // while `thread/start` itself still opens degraded and announces the refusal
+    // via `delegation/statusUpdated`.
+    let thread_id = answer
+        .get("result")
+        .and_then(|result| result.get("thread_id"))
+        .and_then(|id| id.as_str())
+        .ok_or_else(|| anyhow::anyhow!("expected degraded thread/start result, got: {answer}"))?
+        .to_string();
+
+    let matches_delegation_status = |frame: &serde_json::Value| {
+        frame.get("method").and_then(|v| v.as_str()) == Some("thread/delegationStatus/updated")
+            && frame
+                .get("params")
+                .and_then(|p| p.get("thread_id"))
+                .and_then(|v| v.as_str())
+                == Some(thread_id.as_str())
+    };
+    let delegation_status = if let Some(found) = captured_notifications
+        .into_iter()
+        .find(|frame| matches_delegation_status(frame))
+    {
+        found
+    } else {
+        let status_deadline = Instant::now() + START_BUDGET;
+        loop {
+            anyhow::ensure!(
+                Instant::now() < status_deadline,
+                "never received delegation/statusUpdated after stale-epoch refusal; sidecar stderr tail: {}",
+                sidecar.pipes.stderr_tail()
+            );
+            let frame = sidecar
+                .read_frame(status_deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "{error}; sidecar stderr tail: {}",
+                        sidecar.pipes.stderr_tail()
+                    )
+                })?;
+            if matches_delegation_status(&frame) {
+                break frame;
+            }
+        }
+    };
+    let params = delegation_status
+        .get("params")
+        .ok_or_else(|| anyhow::anyhow!("missing params in {delegation_status}"))?;
+    assert_eq!(
+        params.get("ready").and_then(|v| v.as_bool()),
+        Some(false),
+        "a foreign-epoch authorization must leave delegation unready: {delegation_status}"
     );
+    let failure = params
+        .get("failure")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "expected delegation failure detail after stale-epoch refusal: {delegation_status}"
+            )
+        })?;
+    assert_eq!(
+        failure.get("code").and_then(|v| v.as_str()),
+        Some("unavailable"),
+        "expected unavailable failure code: {delegation_status}"
+    );
+    let reason = failure
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     assert!(
-        answer.get("result").is_none(),
-        "a refused authorization still produced a ready session: {answer}"
+        !reason.is_empty(),
+        "expected non-empty refusal reason: {delegation_status}"
     );
     assert!(
         !shell.lease.is_lost(),
