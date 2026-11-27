@@ -41,7 +41,14 @@ completed_at?: number | null, } } | { "method": "turn/interjectionsReturned", "p
 /**
  * Why the turn is being retried: `"idle_stall"` or `"request_timeout"`.
  */
-cause: string, } } | { "method": "thread/tokenUsage/updated", "params": { thread_id: string, model: string, input_tokens: number, output_tokens: number, cache_creation_input_tokens: number, cache_read_input_tokens: number, total_input_tokens: number, total_output_tokens: number, total_cache_creation_input_tokens: number, total_cache_read_input_tokens: number, 
+cause: string, } } | { "method": "thread/tokenUsage/updated", "params": { thread_id: string, model: string, input_tokens: number, output_tokens: number, cache_creation_input_tokens: number, cache_read_input_tokens: number, 
+/**
+ * 本轮最后一次调用的**完整 prompt 总量**（上下文占用口径）。
+ *
+ * 与 `input_tokens` 的区别只在 Anthropic 原生通道：后者不含缓存命中。
+ * 客户端用它算「上下文还剩多少」，用 `input_tokens` 算钱。
+ */
+prompt_total_tokens: number, total_input_tokens: number, total_output_tokens: number, total_cache_creation_input_tokens: number, total_cache_read_input_tokens: number, 
 /**
  * 本会话所有 subagent 的累计，**不并入** `total_*`。
  *

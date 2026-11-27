@@ -877,6 +877,9 @@ export class Session {
           output: notification.params.output_tokens,
           cacheWrite: notification.params.cache_creation_input_tokens ?? 0,
           cacheRead: notification.params.cache_read_input_tokens ?? 0,
+          // 实时路径不走 `wireUsageToUsage`，必须在这里直接映射，
+          // 否则活跃会话的 `promptTotal` 恒为 undefined。
+          promptTotal: notification.params.prompt_total_tokens,
         };
         // 累计值缺省时保持 `null`（老服务端），界面回退到快照显示。
         const totals = notification.params.total_input_tokens;

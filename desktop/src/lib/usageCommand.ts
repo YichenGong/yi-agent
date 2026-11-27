@@ -90,7 +90,8 @@ export function buildUsageReport(
   return {
     title: totals ? "Token 用量" : "本轮用量",
     model: snapshot.model,
-    context: { used: snapshot.input, limit: contextLimit },
+    // 上下文占用要含缓存命中；计费行（session/totals）继续用 `input`。
+    context: { used: snapshot.promptTotal ?? snapshot.input, limit: contextLimit },
     session,
     subagent: subagentRows,
     cost: formatCost(estimateCost(billable)),

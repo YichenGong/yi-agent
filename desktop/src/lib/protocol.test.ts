@@ -33,6 +33,18 @@ describe("wireUsageToUsage", () => {
     ).toEqual({ model: "claude-sonnet-4", input: 10, output: 2, cacheRead: 4, cacheWrite: 3 });
   });
 
+  it("maps prompt_total_tokens on the cold-restore path", () => {
+    const u = wireUsageToUsage({
+      model: "m",
+      input_tokens: 100,
+      output_tokens: 5,
+      cache_read_input_tokens: 900,
+      prompt_total_tokens: 1000,
+    });
+    expect(u?.promptTotal).toBe(1000);
+    expect(u?.input).toBe(100);
+  });
+
   it("returns null for a missing snapshot", () => {
     expect(wireUsageToUsage(null)).toBeNull();
     expect(wireUsageToUsage(undefined)).toBeNull();

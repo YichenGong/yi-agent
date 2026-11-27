@@ -12,6 +12,23 @@ const base = {
 const totals = { input: 1_234_567, output: 8_900, cacheRead: 2_000_000, cacheWrite: 60 };
 
 describe("buildUsageReport", () => {
+  it("uses the full prompt total for context occupancy when present", () => {
+    const r = buildUsageReport(
+      { ...base, input: 100, promptTotal: 1007 },
+      totals,
+      null,
+      { compactThreshold: 160_000 },
+    );
+    // 上下文占用要含缓存命中；计费行仍用累计的 input。
+    expect(r.context).toEqual({ used: 1007, limit: 160_000 });
+    expect(r.session.rows[0]).toEqual({ label: "Input", value: 1_234_567 });
+  });
+
+  it("falls back to input when the server predates the field", () => {
+    const r = buildUsageReport(base, totals, null, { compactThreshold: 160_000 });
+    expect(r.context).toEqual({ used: 12_345, limit: 160_000 });
+  });
+
   it("reports the session's cumulative counters and names itself as such", () => {
     const r = buildUsageReport(base, totals, null, { compactThreshold: 160_000 });
     expect(r.title).toBe("Token 用量");

@@ -211,6 +211,31 @@ describe("Session", () => {
     });
   });
 
+  it("maps prompt_total_tokens from the live usage notification", () => {
+    const s = new Session();
+    s.apply({
+      method: "thread/tokenUsage/updated",
+      params: {
+        thread_id: "t",
+        model: "m",
+        input_tokens: 100,
+        output_tokens: 5,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 900,
+        prompt_total_tokens: 1000,
+        total_input_tokens: 100,
+        total_output_tokens: 5,
+        total_cache_creation_input_tokens: 0,
+        total_cache_read_input_tokens: 900,
+        subagent_input_tokens: 0,
+        subagent_output_tokens: 0,
+        subagent_cache_read_tokens: 0,
+      },
+    } as unknown as Notification);
+    expect(s.usage?.promptTotal).toBe(1000);
+    expect(s.usage?.input).toBe(100);
+  });
+
   it("keeps the latest cumulative usage snapshot", () => {
     const s = new Session();
     s.apply({

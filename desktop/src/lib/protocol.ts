@@ -177,6 +177,11 @@ export interface Usage {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /**
+   * 完整 prompt 总量(上下文占用口径)。`input` 在 Anthropic 原生通道上不含缓存。
+   * 老服务端不发送时为 `undefined`,展示层回退 `input`。
+   */
+  promptTotal?: number;
 }
 
 /**
@@ -191,6 +196,7 @@ export interface WireUsage {
   output_tokens: number;
   cache_creation_input_tokens?: number;
   cache_read_input_tokens?: number;
+  prompt_total_tokens?: number;
 }
 
 /** 会话累计用量（客户端形状）。`cacheWrite` 计入总量与成本，但不单独展示。 */
@@ -251,6 +257,7 @@ export function wireUsageToUsage(u: WireUsage | null | undefined): Usage | null 
     output: u.output_tokens,
     cacheRead: u.cache_read_input_tokens ?? 0,
     cacheWrite: u.cache_creation_input_tokens ?? 0,
+    promptTotal: u.prompt_total_tokens,
   };
 }
 
