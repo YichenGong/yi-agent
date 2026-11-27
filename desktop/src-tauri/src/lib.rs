@@ -2,14 +2,14 @@
 mod bridge;
 #[cfg(desktop)]
 mod foreground_root;
-#[cfg(desktop)]
-mod login_shell_path;
 /// 桌面壳持有的 runtime 租约、退出屏障。
 ///
 /// 必须由壳持有而不是 sidecar：App 的身份不能随 app-server 重启改变，残留的
 /// sidecar 也不能替一个已经退出的 App 续租。
 #[cfg(desktop)]
 pub mod island;
+#[cfg(desktop)]
+mod login_shell_path;
 #[cfg(desktop)]
 mod remote;
 #[cfg(desktop)]
@@ -108,7 +108,11 @@ pub fn run() {
             // 浮窗只在开关打开时才有意义；先建好并保持隐藏，等主窗口第一份
             // 模型到达再显示（设计文档 §10「保活」）。失败只记日志：岛是
             // 附加能力，不该让主窗口启动失败。
-            if yi_agent_flags::is_enabled(yi_agent_flags::registry::DYNAMIC_ISLAND_FLAG) {
+            //
+            // 灵动岛已从 `yi-agent-flags` 的实验开关毕业为正式偏好：开关存在
+            // `preferences.json` 的 `dynamic_island_enabled` 键（设置 →「特色
+            // 功能」写入，默认关闭），因此这里直接读那份文件，不再问 flags 注册表。
+            if bridge::load_dynamic_island_enabled() {
                 if let Err(err) = island::ensure_window(app.handle()) {
                     eprintln!("[island] window creation failed: {err}");
                 }
