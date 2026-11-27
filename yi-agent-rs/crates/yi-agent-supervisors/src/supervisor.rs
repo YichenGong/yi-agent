@@ -471,13 +471,13 @@ fn remove_stale_query_socket(path: &Path, log: &mut ChildLog) {
                 if !metadata.file_type().is_socket() {
                     return;
                 }
-                if let Err(error) = std::fs::remove_file(path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        log.write_line(&format!(
-                            "could not remove stale query socket {}: {error}",
-                            path.display()
-                        ));
-                    }
+                if let Err(error) = std::fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    log.write_line(&format!(
+                        "could not remove stale query socket {}: {error}",
+                        path.display()
+                    ));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

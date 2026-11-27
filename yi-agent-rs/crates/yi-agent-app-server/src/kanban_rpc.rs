@@ -189,6 +189,7 @@ pub(crate) fn board_outcome_for(
 ///
 /// 传入 `project` 后，清单查找与 socket 路径都按该项目解析。`workdir` 仍作为
 /// 回退保留，使不带参数的既有调用点（会话页面板、测试）行为不变。
+#[cfg(test)]
 pub(crate) fn board_payload_for(
     workdir: &Path,
     project: Option<&Path>,
