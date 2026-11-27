@@ -163,6 +163,10 @@ export function ProjectKanban({
       } catch (error) {
         if (projectRef.current !== boundProject) return;
         setActionError(errorText(error));
+        // 传输层/后端拒绝同样是「板面已经比界面新」：典型是点取消时 daemon
+        // 恰好已把这卡拉起来合并（`merge_cancel` 拒绝），此时看板应立刻显示
+        // 「合并中」，而不是停在旧的「取消排队」上等下一轮轮询。
+        refresh();
       } finally {
         if (projectRef.current === boundProject) {
           setPendingCards((prev) => {

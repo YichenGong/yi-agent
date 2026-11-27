@@ -6,7 +6,12 @@ import { ProjectKanban } from "./ProjectKanban";
 
 const callWith = (payload: unknown) => vi.fn().mockResolvedValue(payload);
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // 假定时器必须在每个用例后复位：断言失败时用例内的恢复语句不会执行，
+  // 泄漏到后续用例会让 waitFor / findBy* 全部超时，掩盖真正的失败原因。
+  vi.useRealTimers();
+});
 
 describe("ProjectKanban", () => {
   it("关闭时什么都不渲染，也不发请求", () => {
@@ -145,7 +150,8 @@ describe("ProjectKanban", () => {
     expect(screen.getAllByText("暂无任务")).toHaveLength(4);
     expect(screen.getByText("0 张卡")).toBeTruthy();
     // 每列都有独立框体（边框 + 最小高度），空态不等于没渲染。
-    expect(container.querySelectorAll(".border-line")).not.toBeNull();
+    // 4 个列框 + 卡片区的 1 个分隔线，至少 4 条 .border-line。
+    expect(container.querySelectorAll(".border-line").length).toBeGreaterThanOrEqual(4);
     expect(container.querySelectorAll(".min-h-36")).toHaveLength(4);
   });
 
@@ -350,7 +356,7 @@ describe("ProjectKanban", () => {
     expect(screen.queryByText("card is already running")).toBeNull();
   });
 
-  it("mergeRequest 传输出错时把错误信息放进局部错误条", async () => {
+  it("mergeRequest 传输出错时把错误信息放进局部错误条，并立刻重读板子", async () => {
     const call = boardWith(
       [{ id: "c1", title: "待合并卡", state: "awaiting_merge" }],
       () => {
@@ -359,8 +365,16 @@ describe("ProjectKanban", () => {
     );
     render(<ProjectKanban enabled project="/proj/a" call={call} />);
 
+    const before = boardReads(call).length;
     fireEvent.click(await screen.findByRole("button", { name: "合并" }));
     expect(await screen.findByText("socket closed")).toBeTruthy();
+
+    // 拒绝同样意味着板面比界面新（典型：点取消时 daemon 已拉起合并），
+    // 所以必须立刻重读一次，而不是停在旧状态等下一轮轮询。
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+    // 这次重读是普通读取：retry 会绕过后端自愈冷却，只有「立即重试」才该带。
+    const reads = boardReads(call);
+    expect(reads[reads.length - 1][1]).toEqual({ project: "/proj/a" });
   });
 
   it("请求进行中显示「提交中…」并挡住重复点击，成功后错误条清空", async () => {
