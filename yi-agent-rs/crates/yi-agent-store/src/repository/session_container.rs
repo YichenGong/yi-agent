@@ -41,19 +41,6 @@ pub struct SessionBindingCommit {
     /// Set only for the one prepare that spends a legacy capability. Re-checked
     /// inside the transaction so two concurrent upgrades cannot both succeed.
     pub consume_legacy_upgrade: bool,
-    /// Executions of the driver being replaced, each with the trusted evidence
-    /// that retired it. Written in the same transaction as the new epochs: a
-    /// binding that moved while its predecessor still reads `running` would be
-    /// claiming a stop the daemon never proved.
-    pub retired_executions: Vec<RetiredHostExecution>,
-}
-
-/// One old-generation execution retired by the commit that replaces its driver.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RetiredHostExecution {
-    pub execution_id: String,
-    pub evidence_json: String,
-    pub execution_set_version: u64,
 }
 
 /// The evidence one host records for one of its own executions.
@@ -255,30 +242,17 @@ impl RuntimeRepository {
                 i64::from(commit.consume_legacy_upgrade),
             ],
         )?;
-        for retired in &commit.retired_executions {
-            let changed = transaction.execute(
-                "UPDATE session_host_executions
-                 SET phase = 'stopped', evidence_json = ?2, execution_set_version = ?3
-                 WHERE execution_id = ?1
-                   AND root_task_id = ?4
-                   AND phase IN ('starting','running','unknown')",
-                params![
-                    retired.execution_id,
-                    retired.evidence_json,
-                    retired.execution_set_version,
-                    commit.root.root_id,
-                ],
-            )?;
-            if changed == 0 {
-                return Err(RepositoryError::SessionDelegation(SessionFailure::new(
-                    SessionFailureCode::CorruptAttachment,
-                    format!(
-                        "execution {} is not a live execution of this container",
-                        retired.execution_id
-                    ),
-                )));
-            }
-        }
+        // Unsettled executions of the driver being replaced are cleared silently,
+        // in this same transaction so a losing CAS never deletes the active
+        // driver's rows. A missing stop proof is not evidence of a live process,
+        // and a permanent refusal here is what made a crashed daemon lock its own
+        // session out forever.
+        transaction.execute(
+            "DELETE FROM session_host_executions
+             WHERE root_task_id = ?1
+               AND phase IN ('starting','running','unknown')",
+            params![commit.root.root_id],
+        )?;
         transaction.execute(
             "INSERT INTO session_binding_operations
                 (root_task_id, operation_id, request_digest, generation,
@@ -384,7 +358,9 @@ impl RuntimeRepository {
     /// Executions of one container that are not proven stopped.
     ///
     /// `unknown` is included on purpose: it is the honest record of "we lost the
-    /// channel". Treating it as absent would turn a missing proof into permission.
+    /// channel". These rows do not block a new driver -- `commit_session_binding`
+    /// clears them as part of a takeover -- but they are still the diagnostic
+    /// answer to "what did the replaced driver leave behind".
     pub fn unsettled_session_host_executions(
         &self,
         root: &TaskId,
@@ -404,8 +380,9 @@ impl RuntimeRepository {
     /// Registers one execution of the current driver before it starts.
     ///
     /// Written first, answered second: a host that dies between the two leaves a
-    /// `starting` row, which blocks the next driver rather than silently passing
-    /// for "never started".
+    /// `starting` row, so the next driver can see that an execution was begun
+    /// rather than assume it never started. Such a row is cleared by the takeover
+    /// commit that replaces that driver; it is not a permanent lockout.
     pub fn register_session_host_execution(
         &mut self,
         execution: &SessionHostExecution,

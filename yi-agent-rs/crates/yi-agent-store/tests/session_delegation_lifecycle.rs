@@ -1010,15 +1010,17 @@ fn session_delegation_lifecycle_closed_container_stays_closed_across_restart() {
     );
 }
 
-/// C6: a rebind is blocked by anything not proven stopped, and inspecting must not
-/// stop it.
+/// C6: an unsettled execution does not lock the session out; the next driver takes
+/// over and the rows are cleared, while the old binding stops working.
 ///
 /// The dangerous shape is the *unknown* driver: the daemon lost the channel, so it
-/// has no proof the old execution ended. Treating "no record" as "stopped" would
-/// hand the next driver a live tree it does not own. And a read must be inert: no
-/// stop, no phase change.
+/// has no proof the old execution ended. Refusing the replacement forever turned
+/// every crash into a permanent outage -- a missing proof is not evidence of a live
+/// process, and after a restart no process could ever supply one. So the takeover is
+/// silent; what still protects the tree is that the old binding and its turn are
+/// invalidated by the new epoch. And a read must be inert: no stop, no phase change.
 #[test]
-fn session_delegation_lifecycle_unproven_old_execution_blocks_rebind() {
+fn session_delegation_lifecycle_unproven_old_execution_yields_to_takeover() {
     let fixture = Fixture::new();
     let (root, secret) = fixture.attach("unproven");
     let binding = fixture
@@ -1066,13 +1068,39 @@ fn session_delegation_lifecycle_unproven_old_execution_blocks_rebind() {
         "inspect must not have retired the execution"
     );
 
-    assert_eq!(
-        fixture
-            .prepare(&root, &secret, "second-host", "op-second", 1)
-            .unwrap_err(),
-        SessionFailureCode::StopUnproven,
-        "an unproven old execution must block the next driver"
+    let replacement = fixture
+        .prepare(&root, &secret, "second-host", "op-second", 1)
+        .expect("a new driver must silently take over an unsettled old execution");
+    assert!(
+        replacement.fence.binding_epoch > binding.fence.binding_epoch,
+        "the takeover must take a new binding epoch"
     );
+    assert!(
+        fixture
+            .repository()
+            .unsettled_session_host_executions(&root_id)
+            .unwrap()
+            .is_empty(),
+        "the takeover must clear the unsettled rows the old driver left"
+    );
+
+    // The old binding is authority the daemon no longer honours: only the new
+    // driver may open a turn, which is what keeps in-process exclusivity intact.
+    let response = send_request(
+        fixture.socket(),
+        IpcRequest::BeginSessionTurn {
+            binding: binding.clone(),
+            turn_id: "turn-old".into(),
+        },
+    )
+    .unwrap();
+    let IpcResponse::SessionDelegationRejected { failure, .. } = response else {
+        panic!("the replaced driver must not open a turn, got {response:?}");
+    };
+    assert_eq!(failure.code, SessionFailureCode::StaleBinding);
+
+    // And the session is usable again immediately: the new driver opens its turn.
+    let _new_turn = fixture.open_turn(&replacement, "turn-new");
 }
 
 /// C8: no IPC entry point may let an execution borrow the container route.
@@ -1329,7 +1357,6 @@ fn session_delegation_lifecycle_concurrent_prepare_commits_once() {
         generation: "generation-1".to_string(),
         resume_digest: None,
         consume_legacy_upgrade: false,
-        retired_executions: Vec::new(),
     };
 
     let mut repository = fixture.repository();
