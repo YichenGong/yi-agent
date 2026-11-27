@@ -165,6 +165,32 @@ pub fn save_relay_url(workdir: &Path, url: Option<&str>) -> std::io::Result<()> 
     read_write_key(workdir, RELAY_URL_KEY, value)
 }
 
+/// 灵动岛开关的偏好键。写入 `<workdir>/.yi-agent/preferences.json`，
+/// 桌面壳（`desktop/src-tauri/src/bridge.rs`）启动时也直接读这个键。
+pub const DYNAMIC_ISLAND_KEY: &str = "dynamic_island_enabled";
+
+/// 灵动岛开关。缺省 `false`——它是「特色功能」，用户没表态时不开浮窗。
+///
+/// 坏文件 / 缺键 / 非布尔一律回退 `false`，与 [`load_relay_url`] 的容错策略
+/// 一致：坏偏好绝不把浮窗打开。
+pub fn load_dynamic_island_enabled(workdir: &Path) -> bool {
+    let path = preferences_path(workdir);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get(DYNAMIC_ISLAND_KEY).and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+/// 写灵动岛开关：与 [`save`] 同一约定——读-改-写、保留无关键、原子替换。
+pub fn save_dynamic_island_enabled(workdir: &Path, enabled: bool) -> std::io::Result<()> {
+    set_object_value(
+        workdir,
+        DYNAMIC_ISLAND_KEY,
+        serde_json::Value::Bool(enabled),
+    )
+}
+
 /// 颜色标签显示名覆盖（`preferences.json` 的 `tag_names` 键）。
 pub const TAG_NAMES_KEY: &str = "tag_names";
 
@@ -698,6 +724,48 @@ mod tests {
             load_relay_url(dir.path()).as_deref(),
             Some("wss://r/connect?session=x")
         );
+    }
+
+    /// 灵动岛开关（[`DYNAMIC_ISLAND_KEY`]）的读写。
+    ///
+    /// 关键语义：**默认关闭**（它是「特色功能」，不是默认行为），且与
+    /// theme / 值守开关同处一个 `preferences.json` 时互不覆盖。
+    #[test]
+    fn dynamic_island_defaults_to_off_and_round_trips() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(!load_dynamic_island_enabled(dir.path()), "default is off");
+        save_dynamic_island_enabled(dir.path(), true).unwrap();
+        assert!(load_dynamic_island_enabled(dir.path()));
+        // 与 theme / 值守开关共存，三方写路径不得互相覆盖。
+        save(dir.path(), Theme::Light).unwrap();
+        save_watchman_enabled(dir.path(), false).unwrap();
+        assert!(
+            load_dynamic_island_enabled(dir.path()),
+            "theme/watchman writes must not clobber the island switch"
+        );
+        assert_eq!(load(dir.path()), Theme::Light);
+        assert!(!load_watchman_enabled(dir.path()));
+        save_dynamic_island_enabled(dir.path(), false).unwrap();
+        assert!(!load_dynamic_island_enabled(dir.path()));
+        // 反向：关掉灵动岛不得抹掉 theme / 值守开关。
+        assert_eq!(load(dir.path()), Theme::Light);
+        assert!(!load_watchman_enabled(dir.path()));
+    }
+
+    /// 坏文件 / 缺键 / 非布尔一律回退「关闭」——坏偏好绝不把浮窗打开。
+    #[test]
+    fn dynamic_island_falls_back_to_off_on_broken_or_non_bool() {
+        for body in [
+            "not json",
+            "{}",
+            r#"{"dynamic_island_enabled":"yes"}"#,
+            r#"{"dynamic_island_enabled":null}"#,
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
+            std::fs::write(preferences_path(dir.path()), body).unwrap();
+            assert!(!load_dynamic_island_enabled(dir.path()), "body: {body}");
+        }
     }
 
     #[test]
