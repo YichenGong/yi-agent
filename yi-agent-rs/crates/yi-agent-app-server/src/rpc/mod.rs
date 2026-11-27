@@ -332,6 +332,9 @@ pub(crate) struct AppState<'a> {
     /// 后台探测共用同一张表，保证同名条目的探测不会并发跑两轮。它只是内存态，
     /// 每个 app-server 进程一份（见 `serve()` 里的构造）。
     pub(crate) probes: &'a crate::model_rpc::ProbeRegistry,
+    /// 进程内项目看板按需自愈的去重与退避登记表：`kanban/board` 与 `kanban/add`
+    /// 共用同一张表，避免轮询并发拉起多个 daemon 或在故障时打爆宿主机。
+    pub(crate) kanban_wakes: &'a crate::kanban_wake::KanbanWakeRegistry,
     /// 引导是否已关闭的标记文件路径。搬移前臂里的
     /// `onboarding_preferences_path`。
     pub(crate) onboarding_preferences_path: &'a Path,
