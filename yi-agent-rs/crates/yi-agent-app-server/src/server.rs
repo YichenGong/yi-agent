@@ -411,6 +411,14 @@ pub(crate) struct RuntimeAttachments {
     /// 生产构造点统一调 [`crate::side_gate::from_process_environment`]；测试直接
     /// 给闭包，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
     pub(crate) side_gate: crate::side_gate::SideGate,
+    /// 看板开关。同样用**判定函数**：用户会在设置里拨它，装配时算一次的快照
+    /// 会让「关掉」在已运行的宿主上失效。
+    ///
+    /// 之所以可注入：判定链要求 `build_kind == "dev"`，而 lib 测试从不注入
+    /// build info（恒为 `release`），在 RPC 臂里直接读会让「开关为开」那条主干
+    /// 永远走不到。生产构造点统一传
+    /// [`crate::kanban_gate::from_process_environment`]。
+    pub(crate) kanban_gate: crate::kanban_gate::KanbanGate,
     /// Where `preferences.json` lives, for the `onboarding_dismissed` marker.
     /// Injectable for the same reason `models_path` is: dismissing the first-run
     /// guide must never touch the developer's real preferences file.

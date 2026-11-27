@@ -1,10 +1,16 @@
-//! 看板面板的宿主侧支撑。
+//! 看板面板的宿主侧支撑：**读**与**写**两条通道。
 //!
-//! 两件事：把看板自述的监督清单部署到项目里（让既有 supervisor 管起进程），
-//! 以及经通用的 `plugin.query` 通道读一次看板数据。
+//! 读：[`board_outcome_for`] 经通用的 `plugin.query` 通道取一次看板数据，并把
+//! 「没板可看」压成 `unavailable` 这个正常状态。
+//!
+//! 写：[`query_project_command`] 把 `kanban/mergeRequest` / `kanban/mergeCancel`
+//! 转发给项目看板，返回明确的成败（用户点了按钮，必须知道到底排上没有）。
+//!
+//! 另外负责把看板自述的监督清单部署到项目里，让既有 supervisor 管起进程。
 //!
 //! 这里**不认识**看板的数据形状：`board/list` 的应答原样转交给桌面。宿主一旦
 //! 解析卡片字段，就等于把看板业务复制一份进宿主，下次看板改字段宿主得跟着改。
+//! 这条纪律对写命令同样成立：卡的状态、锁、队列顺序都在看板侧，宿主只转发。
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +23,12 @@ const MANIFEST_NAME: &str = "superpowers-kanban";
 // `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
 // 接线完成后这些 `allow` 应当删除。
 const SWITCH_KEY: &str = "superpowers_kanban";
+
+/// 开关名。与 [`crate::kanban_gate::KANBAN_FLAG`] 同源，供 gate 的对照测试引用。
+#[cfg(test)]
+pub(crate) fn switch_key() -> &'static str {
+    SWITCH_KEY
+}
 
 /// 部署结果。`AlreadyCurrent` 让调用方不必关心「写没写」，只需知道可用了。
 #[derive(Debug, PartialEq, Eq)]
@@ -252,6 +264,53 @@ pub(crate) fn probe_board(root: &Path, timeout: std::time::Duration) -> BoardPro
             BoardProbe::Busy(detail)
         }
     }
+}
+
+/// 向**某个项目**的看板发一条会改状态的动作指令（合并 / 取消合并）。
+///
+/// 与 [`board_outcome_for`] 的区别只有一个：那边把「没板可看」压成 `unavailable`
+/// 这个**正常状态**，这里要的是明确的成败——用户点了「合并」，必须知道到底排上
+/// 没有。所以本函数返回 `Result`，失败带一句能直接展示给用户的中文。
+///
+/// 仍然**不解释**业务结论：`merge_request` 回 `{status:"denied", reason}` 之类的
+/// 判断留在看板侧，宿主只做转发。
+pub(crate) fn query_project_command(
+    project: &Path,
+    switch_on: bool,
+    method: &str,
+    params: &Value,
+    timeout: std::time::Duration,
+) -> Result<Value, String> {
+    use yi_agent_supervisors::query_client::QueryError;
+
+    if !switch_on {
+        return Err("全局看板开关已关闭，无法执行合并操作".to_string());
+    }
+
+    let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(project);
+    let manifests = yi_agent_supervisors::manifest::load_manifests(&layout.manifests_dir());
+    let Some(manifest) = manifests.into_iter().find(|m| m.name == MANIFEST_NAME) else {
+        return Err("该项目尚未启用看板".to_string());
+    };
+
+    let state_dir = layout.state_dir(&manifest.name);
+    let socket = match manifest.query_socket_path(&layout.workdir, &state_dir, &layout.runtime_dir)
+    {
+        Some(Ok(path)) => path,
+        Some(Err(error)) => return Err(format!("看板查询通道路径无效：{error}")),
+        None => return Err("看板清单未声明查询通道".to_string()),
+    };
+
+    yi_agent_supervisors::query_client::query(&socket, method, params, timeout).map_err(|error| {
+        match &error {
+            // 连不上 = 进程没起。这是用户最可能遇到的一种，文案要告诉他等一会再试。
+            QueryError::Connect { .. } => "看板服务未运行，请稍后重试".to_string(),
+            QueryError::Io(message) if io_message_is_timeout(message) => {
+                "看板服务响应超时，请稍后重试".to_string()
+            }
+            _ => format!("看板操作失败：{error}"),
+        }
+    })
 }
 
 /// 在 `PATH` 上找一个可执行文件，返回绝对路径。
@@ -1095,5 +1154,177 @@ mod tests {
             .manifests_dir()
             .join("superpowers-kanban.json");
         assert!(manifest.exists());
+    }
+
+    // ---- `query_project_command`：合并 / 取消合并的转发（Task 2） ----
+    //
+    // 这一组只直接调本函数，**不经过** RPC 臂：它钉的是「宿主与看板之间那一行
+    // JSON 的形状」（帧结构、超时、清单/socket 解析、以及开关关闭时的拒绝）。
+    // 「RPC 名 → 看板方法名」这条映射由 `rpc/kanban.rs` 的臂决定，因此改由
+    // `server/tests/kanban.rs` 里走完整分派的用例覆盖；这里传进去的
+    // `merge_request` / `merge_cancel` 是**已经被映射好**的字面量。
+
+    /// 转发合并指令：method 与 `card_id` 必须原样送到看板，应答原样交给调用方。
+    ///
+    /// 用真实 `UnixListener` 而不是伪造客户端，是因为这里要守的正是「宿主与看板
+    /// 之间那一行 JSON 的形状」：帧是 `plugin.query`、参数键是看板侧的 `card_id`、
+    /// 应答原样回传。方法名从参数进来，本用例传的就是映射后的 `merge_request`。
+    #[test]
+    fn query_project_command_relays_merge_request_over_socket() {
+        let workdir = tempfile::tempdir().unwrap();
+        let socket = write_manifest_with_socket(workdir.path());
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert!(
+                line.contains("\"method\":\"merge_request\""),
+                "the kanban method must be `merge_request`, got: {line}"
+            );
+            assert!(
+                line.contains("\"card_id\":\"c1\""),
+                "the card id must be forwarded verbatim, got: {line}"
+            );
+            stream
+                .write_all(
+                    br#"{"type":"plugin.result","value":{"status":"queued","position":1}}"#
+                        .as_ref(),
+                )
+                .unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+
+        let value = query_project_command(
+            workdir.path(),
+            true,
+            "merge_request",
+            &json!({ "card_id": "c1" }),
+            std::time::Duration::from_secs(2),
+        );
+        server.join().unwrap();
+
+        assert_eq!(
+            value.unwrap(),
+            json!({ "status": "queued", "position": 1 }),
+            "the board answer must be relayed verbatim"
+        );
+    }
+
+    /// 取消合并走同一条通道，只是方法名不同：分开测是因为看板侧是两个独立
+    /// 方法，通道对两者的处理不该有差别（参数键、应答转交、错误映射都一样）。
+    #[test]
+    fn query_project_command_relays_merge_cancel_over_socket() {
+        let workdir = tempfile::tempdir().unwrap();
+        let socket = write_manifest_with_socket(workdir.path());
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert!(
+                line.contains("\"method\":\"merge_cancel\""),
+                "the kanban method must be `merge_cancel`, got: {line}"
+            );
+            assert!(
+                line.contains("\"card_id\":\"c2\""),
+                "the card id must be forwarded verbatim, got: {line}"
+            );
+            stream
+                .write_all(br#"{"type":"plugin.result","value":{"status":"cancelled"}}"#.as_ref())
+                .unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+
+        let value = query_project_command(
+            workdir.path(),
+            true,
+            "merge_cancel",
+            &json!({ "card_id": "c2" }),
+            std::time::Duration::from_secs(2),
+        );
+        server.join().unwrap();
+
+        assert_eq!(value.unwrap(), json!({ "status": "cancelled" }));
+    }
+
+    /// 开关关闭时直接拒绝，且**不碰 socket**：合并是会改状态的动作，开关关着还去
+    /// 连一次，等于给一个不该发生的操作留了发起入口。
+    #[test]
+    fn query_project_command_rejects_when_switch_off() {
+        let workdir = tempfile::tempdir().unwrap();
+        let socket = write_manifest_with_socket(workdir.path());
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let error = query_project_command(
+            workdir.path(),
+            false,
+            "merge_request",
+            &json!({ "card_id": "c1" }),
+            std::time::Duration::from_millis(500),
+        )
+        .expect_err("a disabled switch must refuse the command");
+
+        assert!(
+            error.contains("开关已关闭"),
+            "the error must say the switch is off: {error}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "a disabled switch must not touch the socket"
+        );
+    }
+
+    /// 项目没有看板清单 → 明确说「尚未启用」，不去猜 socket 在哪。
+    #[test]
+    fn query_project_command_rejects_when_manifest_missing() {
+        let workdir = tempfile::tempdir().unwrap();
+
+        let error = query_project_command(
+            workdir.path(),
+            true,
+            "merge_request",
+            &json!({ "card_id": "c1" }),
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("a project without a manifest must refuse the command");
+
+        assert!(
+            error.contains("尚未启用看板"),
+            "the error must say the board is not enabled: {error}"
+        );
+    }
+
+    /// socket 连不上（进程没起）→ 文案要点出「服务未运行」，而不是抛一句英文
+    /// 的 IO 错误给用户。
+    #[test]
+    fn query_project_command_reports_an_unreachable_socket_clearly() {
+        let workdir = tempfile::tempdir().unwrap();
+        // 清单在、socket 文件从未 bind：典型的「看板进程没起来」。
+        let socket = write_manifest_with_socket(workdir.path());
+        assert!(!socket.exists(), "the fixture must not bind the socket");
+
+        let error = query_project_command(
+            workdir.path(),
+            true,
+            "merge_request",
+            &json!({ "card_id": "c1" }),
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("an unreachable socket must be reported");
+
+        assert!(
+            error.contains("看板服务未运行"),
+            "the error must explain that the service is not running: {error}"
+        );
     }
 }
