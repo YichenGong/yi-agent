@@ -47,8 +47,9 @@ yi-agent 的会话持久化 crate。目标是保存和恢复 `yi-agent-core::Ses
   `a_global_drain_refuses_every_client_not_only_the_departing_one`、
   `one_client_leaving_does_not_start_a_global_drain`、`open_clients_counts_only_those_still_admitting`）
 - [x] 被拒绝的请求在线路上自我说明原因（`ipc_error_message` 补 `Draining` / `AdmissionClosed`）—
-  现场症状：一个会话的委派 root 装不上，用户只看到
-  `managed subagent runtime is not ready; prepare this project and retry opening the conversation`，
+  现场症状：一个会话的委派 root 装不上，用户当时只看到一句固定的拒绝文案
+  （「prepare this project and retry opening the conversation」，该门禁已于 2026-11-27 移除，
+  会话现在照常打开并单独播报真因，见 `yi-agent-app-server.md`），
   照着重试只会撞上同一个已关闭的代际。真因（`runtime is draining and rejects new admissions`）
   只进了 daemon 自己的日志，因为 `ipc_error_message` 对这两个变体没有任何 arm，落到 `_ => None`，
   线路上是 `Error { code: InvalidState, message: None }`。现在 `Draining` 回它自己的 Display、

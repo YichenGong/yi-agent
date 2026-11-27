@@ -6,8 +6,8 @@ use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, TurnSt
 use crate::rpc::{AppState, Flow};
 use crate::server::{
     BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay, ensure_children_watch,
-    err_response, interrupt_and_wait_for_persist, ok_response, require_thread_id,
-    run_thread_driver, store_lookup, watch_processes, with_session_extra_roots,
+    err_response, interrupt_and_wait_for_persist, notify_delegation_unavailable, ok_response,
+    require_thread_id, run_thread_driver, store_lookup, watch_processes, with_session_extra_roots,
     with_session_model_ref, with_session_preserve_thinking, with_session_reasoning_effort,
     write_notification, write_notification_await, write_response,
 };
@@ -258,7 +258,6 @@ pub(crate) async fn handle(
                 tracing::warn!(thread_id, %error, "could not persist the resolved sandbox baseline");
             }
             let managed_authority = crate::server::managed_snapshot(state.managed);
-            let require_managed = managed_authority.is_some();
             let activation = attach_delegation(
                 state.runtimes,
                 state.thread_roots,
@@ -289,18 +288,11 @@ pub(crate) async fn handle(
                 Some(resolved_baseline.baseline),
                 built,
             );
-            let activation = match activation.require_managed(require_managed) {
-                Ok(activation) => activation,
-                Err(error) => {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
-                    return Ok(Flow::Continue);
-                }
-            };
+            // Re-opening a conversation whose delegation did not attach is still a
+            // re-open: history replays, the user can read and type. The missing
+            // capability is announced after `thread/started`, not turned into a
+            // refusal the user can only retry into the same closed daemon.
+            let delegation_error = activation.tooling_error;
             let BuiltAgent {
                 agent,
                 provider,
@@ -490,6 +482,9 @@ pub(crate) async fn handle(
                 },
             )
             .await?;
+            if let Some(reason) = delegation_error {
+                notify_delegation_unavailable(state.hub, &thread_id, reason).await?;
+            }
             if !history_first {
                 // Legacy broadcast path: unchanged wire ordering and filtering.
                 replay_history(state, &thread_id, &mut loaded, None).await?;

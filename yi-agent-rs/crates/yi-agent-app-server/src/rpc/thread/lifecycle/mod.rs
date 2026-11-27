@@ -6,9 +6,10 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    err_response, linked_extra_roots, ok_response, resolve_thread_cwd, start_thread_core,
-    with_session_extra_roots, with_session_model_ref, with_session_preserve_thinking,
-    with_session_reasoning_effort, write_notification, write_response,
+    err_response, linked_extra_roots, notify_delegation_unavailable, ok_response,
+    resolve_thread_cwd, start_thread_core, with_session_extra_roots, with_session_model_ref,
+    with_session_preserve_thinking, with_session_reasoning_effort, write_notification,
+    write_response,
 };
 use serde_json::json;
 use std::path::Path;
@@ -128,7 +129,7 @@ pub(crate) async fn handle(
             // 内核负责「attach_delegation → 建 driver 通道 → insert 到
             // `threads` → spawn 守望者与 driver」;RPC 层的通知与响应仍在
             // 本分支完成,与抽取前逐字一致。
-            if let Err(error) = start_thread_core(
+            let delegation_error = match start_thread_core(
                 state.threads,
                 state.pending_activation,
                 state.process_watches,
@@ -172,14 +173,17 @@ pub(crate) async fn handle(
             )
             .await
             {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::internal(error.to_string())),
-                )
-                .await?;
-                return Ok(Flow::Continue);
-            }
+                Ok(delegation_error) => delegation_error,
+                Err(error) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(error.to_string())),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
 
             write_notification(
                 state.hub,
@@ -191,6 +195,12 @@ pub(crate) async fn handle(
                 },
             )
             .await?;
+            // The conversation is open whether or not delegation attached. Say so
+            // right after `thread/started`, so a client that shows the conversation
+            // also knows it cannot spawn subagents yet -- and why.
+            if let Some(reason) = delegation_error {
+                notify_delegation_unavailable(state.hub, &thread_id, reason).await?;
+            }
             write_response(
                 state.hub,
                 state.client,

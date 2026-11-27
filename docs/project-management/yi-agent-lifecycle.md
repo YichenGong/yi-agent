@@ -266,7 +266,9 @@
   `project_key` 取 worktree 路径、runtime 目录取 `<worktree>/.yi-agent/runtime`，于是
   app-server 冷启了一个新 guardian/daemon；而桌面壳只为**主仓库 scope** 注册过租约，
   新 daemon 的 `AttachApplicationRoot` 被 `authority_denied` 拒绝并重试 30s，
-  `require_managed` 硬门禁判失败，会话因此丢掉 `spawn_agent`。修复：`runtime_project_root`
+  当时的 `require_managed` 硬门禁判失败，会话因此丢掉 `spawn_agent`（该门禁已于
+  2026-11-27 移除：现在会话照常打开并单独播报 `unavailable`，见 `yi-agent-app-server.md`）。
+  修复：`runtime_project_root`
   把 linked worktree（及其任意子目录）解析到它所属的主检出——纯文件读取，读 `.git`
   文件首行 `gitdir:` 与 `<gitdir>/commondir`，**不起 `git` 子进程**（本 crate 被桌面壳
   链接，必须保持轻量）；`resolve` 用它算 `project_key`、`runtime_directory` 用它算默认

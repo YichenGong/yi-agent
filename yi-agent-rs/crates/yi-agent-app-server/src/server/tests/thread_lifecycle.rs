@@ -22,40 +22,152 @@ fn install_refused_desktop_authority(h: &Harness) {
     }));
 }
 
+/// Collect frames until the response with `id` arrives.
+///
+/// Both `thread/start` and `thread/resume` write every notification for this
+/// request *before* its response (`thread/started`, then any delegation warning,
+/// then the response), so stopping at the response captures the whole exchange
+/// without guessing a frame count. The deadline is the harness's own event wait:
+/// under a full-suite run the attach can take a while, so a short idle timeout
+/// would abort the pump before the first frame was even written.
+async fn pump_until_response(h: &mut Harness, id: u64) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + EVENT_WAIT;
+    let mut frames = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "no response for id {id} within the event wait: {frames:?}"
+        );
+        let frame = tokio::time::timeout(remaining, h.read_value())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("no response for id {id} within the event wait: {frames:?}")
+            });
+        let answered = frame.get("id") == Some(&serde_json::json!(id));
+        frames.push(frame);
+        if answered {
+            return frames;
+        }
+    }
+}
+
+fn method_of(frame: &serde_json::Value) -> Option<&str> {
+    frame.get("method").and_then(|m| m.as_str())
+}
+
+fn index_of(frames: &[serde_json::Value], want: &str) -> Option<usize> {
+    frames.iter().position(|f| method_of(f) == Some(want))
+}
+
+/// A managed conversation whose attach failed still opens, and says why.
+///
+/// This is the whole contract of the decoupling: a desktop that promised managed
+/// delegation no longer gets a refused request it can only retry into the same
+/// closed daemon. The conversation is registered, persisted, and announced
+/// normally; the missing capability travels as its own notification, carrying the
+/// daemon's real reason so the user can act on it.
 #[tokio::test(flavor = "multi_thread")]
-async fn managed_thread_start_refuses_a_silently_degraded_agent() {
-    let mut h = Harness::new();
+async fn thread_start_succeeds_and_emits_delegation_warning_when_managed_attach_fails() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
     initialize(&mut h).await;
     install_refused_desktop_authority(&h);
     h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
         .await;
-    let response = loop {
-        let frame = h.read_value().await;
-        assert_ne!(
-            frame["method"], "thread/started",
-            "a failed managed attach must not publish a ready session"
-        );
-        if frame["id"] == 2 {
-            break frame;
-        }
-    };
+
+    let frames = pump_until_response(&mut h, 2).await;
+    let response = frames
+        .iter()
+        .find(|f| f.get("id") == Some(&serde_json::json!(2)))
+        .unwrap_or_else(|| panic!("thread/start must answer: {frames:?}"));
     assert!(
-        response.get("error").is_some(),
-        "managed tooling is mandatory, not a successful no-tools session: {response}"
+        response.get("error").is_none(),
+        "a degraded managed attach must open the conversation, not refuse it: {response}"
     );
-    // The failure is an RPC result, not a connection failure.
+    let thread_id = response["result"]["thread_id"]
+        .as_str()
+        .expect("a successful thread/start must carry the thread id")
+        .to_string();
+
+    assert!(
+        index_of(&frames, "thread/started").is_some(),
+        "the conversation must still be announced: {frames:?}"
+    );
+    let warning_at = index_of(&frames, "thread/delegationStatus/updated")
+        .unwrap_or_else(|| panic!("a degraded attach must announce itself: {frames:?}"));
+    assert!(
+        index_of(&frames, "thread/started").unwrap() < warning_at,
+        "the warning must follow thread/started, or a client shows 'ready' first: {frames:?}"
+    );
+    let warning = &frames[warning_at]["params"];
+    assert_eq!(warning["thread_id"], serde_json::json!(thread_id));
+    assert_eq!(
+        warning["turn_id"], "",
+        "this is a fact about the conversation, not about a turn"
+    );
+    assert_eq!(warning["ready"], false);
+    assert_eq!(warning["failure"]["code"], "unavailable");
+    let reason = warning["failure"]["reason"]
+        .as_str()
+        .expect("the warning must carry a reason");
+    assert!(
+        reason.contains("fixture root preparation refused"),
+        "the reason must be the attach cause itself, not a fixed sentence: {reason}"
+    );
+
+    // Registered and persisted: a warning is not a half-open conversation.
     h.send(r#"{"jsonrpc":"2.0","id":3,"method":"thread/list","params":{}}"#)
         .await;
-    let response = h.read_value().await;
-    assert_eq!(response["id"], 3);
-    assert_eq!(response["result"]["threads"], serde_json::json!([]));
+    let listed = read_response(&mut h, 3).await;
+    let listed_ids: Vec<&str> = listed["result"]["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| {
+            ["thread_id", "threadId"]
+                .iter()
+                .filter_map(|key| t.get(*key).and_then(|v| v.as_str()))
+        })
+        .collect();
+    assert!(
+        listed_ids.contains(&thread_id.as_str()),
+        "the opened conversation must be in thread/list: {listed}"
+    );
+    let persisted = crate::thread_store::ThreadStore::new(dir.path())
+        .load(&thread_id)
+        .expect("load must not fail");
+    assert!(
+        persisted.is_some(),
+        "the opened conversation must be persisted, or it vanishes on restart"
+    );
     h.shutdown().await;
 }
 
+/// The same contract on `thread/resume`: history still replays, and the warning
+/// follows `thread/started`.
 #[tokio::test(flavor = "multi_thread")]
-async fn managed_resume_reports_attach_failure_after_read_only_history() {
+async fn thread_resume_succeeds_and_emits_delegation_warning_when_managed_attach_fails() {
     let mut h = Harness::new();
-    let tid = start_thread(&mut h).await;
+    initialize(&mut h).await;
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
+        .await;
+    let tid = read_thread_start_response(&mut h, 2).await;
+
+    // One persisted turn, so the replay has something real to prove.
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"remember me"}}]}}}}"#
+    ))
+    .await;
+    loop {
+        let v = h.read_value().await;
+        if method_of(&v) == Some("turn/completed") {
+            break;
+        }
+    }
+
     let binding = yi_agent_subagent::binding::RuntimeBinding::fixed(
         yi_agent_subagent::binding::RuntimeHandle {
             socket_path: h.resident_dir.path().join("unused.sock"),
@@ -71,40 +183,61 @@ async fn managed_resume_reports_attach_failure_after_read_only_history() {
         .unwrap()
         .insert(tid.clone(), Arc::clone(&old_root));
     install_refused_desktop_authority(&h);
+
     h.send(
         &serde_json::json!({"jsonrpc":"2.0","id":4,"method":"thread/resume","params":{
-            "threadId":tid,"historyFirst":true,"historyToken":"managed-retry"
+            "threadId":tid,"historyFirst":true,"historyToken":"degraded-resume"
         }})
         .to_string(),
     )
     .await;
-    let mut history_ready = false;
-    let response = loop {
-        let frame = h.read_value().await;
-        if frame["method"] == "thread/historyReady" {
-            history_ready = true;
-            assert_eq!(frame["params"]["request_token"], "managed-retry");
-        }
-        if frame["id"] == 4 {
-            break frame;
-        }
-    };
+
+    let frames = pump_until_response(&mut h, 4).await;
+    let response = frames
+        .iter()
+        .find(|f| f.get("id") == Some(&serde_json::json!(4)))
+        .unwrap_or_else(|| panic!("thread/resume must answer: {frames:?}"));
     assert!(
-        history_ready,
-        "runtime failure must not hide readable history"
+        response.get("error").is_none(),
+        "a degraded managed resume must re-open the conversation: {response}"
+    );
+    assert_eq!(response["result"]["thread_id"], serde_json::json!(tid));
+
+    let history_ready = frames
+        .iter()
+        .find(|f| method_of(f) == Some("thread/historyReady"))
+        .unwrap_or_else(|| panic!("readable history must still be announced: {frames:?}"));
+    assert_eq!(
+        history_ready["params"]["request_token"], "degraded-resume",
+        "the history grant must belong to this request"
     );
     assert!(
-        response.get("error").is_some(),
-        "a degraded managed resume must not become warm: {response}"
+        frames.iter().any(
+            |f| f.get("method").and_then(|m| m.as_str()) == Some("item/completed")
+                || f.get("method").and_then(|m| m.as_str()) == Some("items/completed")
+        ),
+        "the replayed transcript must still arrive: {frames:?}"
     );
-    assert!(Arc::ptr_eq(
-        h.thread_roots
-            .lock()
-            .unwrap()
-            .get(&tid)
-            .expect("failed resume must retain the old root"),
-        &old_root,
-    ));
+
+    let started_at = index_of(&frames, "thread/started")
+        .unwrap_or_else(|| panic!("thread/started must be delivered: {frames:?}"));
+    let warning_at = index_of(&frames, "thread/delegationStatus/updated")
+        .unwrap_or_else(|| panic!("a degraded resume must announce itself: {frames:?}"));
+    assert!(
+        started_at < warning_at,
+        "the warning must follow thread/started: {frames:?}"
+    );
+    let warning = &frames[warning_at]["params"];
+    assert_eq!(warning["thread_id"], serde_json::json!(tid));
+    assert_eq!(warning["turn_id"], "");
+    assert_eq!(warning["ready"], false);
+    assert_eq!(warning["failure"]["code"], "unavailable");
+    assert!(
+        warning["failure"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("fixture root preparation refused")),
+        "the reason must name the attach cause: {warning}"
+    );
     h.shutdown().await;
 }
 

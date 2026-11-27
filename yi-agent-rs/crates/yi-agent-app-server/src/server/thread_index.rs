@@ -41,28 +41,36 @@ pub(crate) struct Activation {
     pub(crate) tooling_error: Option<String>,
 }
 
-impl Activation {
-    /// A desktop that promised managed delegation must not publish a successful
-    /// session with the base (no-delegation) registry. Keep the optional fallback
-    /// for embedded callers, but make managed failure retryable at the RPC edge.
-    ///
-    /// The cause travels with the refusal. It used to be replaced by a fixed
-    /// sentence ("prepare this project and retry"), which was actively misleading in
-    /// the reported case: the daemon was `draining`, so every retry hit the same
-    /// closed generation and the one useful fact -- wait for the next one -- was
-    /// only ever in the trace. What may travel is bounded by what the layers below
-    /// put in `tooling_error`: `ManagedAdmissionError` and the guardian's `verify`
-    /// name a scope, a daemon, a root or a client, never the capability itself, so
-    /// no secret is disclosed by forwarding it.
-    pub(crate) fn require_managed(self, required: bool) -> anyhow::Result<Self> {
-        if required && let Some(cause) = self.tooling_error.as_deref() {
-            anyhow::bail!(
-                "managed subagent runtime is not ready; prepare this project and retry \
-                 opening the conversation: {cause}"
-            );
-        }
-        Ok(self)
-    }
+/// Tell the client this conversation is open but cannot delegate *yet*.
+///
+/// Written immediately after `thread/started`, and only when the attach degraded:
+/// the conversation is real (it is registered, persisted, and usable for chat), so
+/// the honest state is "open, no delegation", never a refused request the user can
+/// only retry into a daemon that will refuse again for the same reason. The cause
+/// travels verbatim, because the one fact that helps ("this generation is draining;
+/// wait for the next one") is only ever in `tooling_error`.
+///
+/// `turn_id` is empty and `ready` is `false`: this is a fact about the conversation,
+/// not about a turn. A turn that later manages to prepare delegation announces its
+/// own status with a real `turn_id` (see `turn_driver`).
+pub(crate) async fn notify_delegation_unavailable(
+    hub: &crate::broadcast::Broadcaster,
+    thread_id: &str,
+    reason: String,
+) -> anyhow::Result<()> {
+    write_notification(
+        hub,
+        &Notification::DelegationStatusUpdated {
+            thread_id: thread_id.to_string(),
+            turn_id: String::new(),
+            ready: false,
+            failure: Some(crate::protocol::DelegationFailurePayload {
+                code: "unavailable".to_string(),
+                reason,
+            }),
+        },
+    )
+    .await
 }
 /// The scope key a conversation in `cwd` belongs to.
 ///
