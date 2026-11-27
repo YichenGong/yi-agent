@@ -2599,4 +2599,47 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
 
     expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(300);
   });
+
+  it("当前会话行带 aria-current，其它行为 null", () => {
+    const { container } = renderSidebar({ currentId: "1" });
+    const active = container.querySelector('[data-thread-row="1"]')!;
+    const other = container.querySelector('[data-thread-row="2"]')!;
+    expect(active.getAttribute("aria-current")).toBe("true");
+    expect(other.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("组长行也带 aria-current", () => {
+    const leadGroups: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [{ ...thread("L", "lead-thread", "/work/projA"), role: "lead" }],
+      },
+    ];
+    const { container } = renderSidebar({
+      groups: leadGroups,
+      currentId: "L",
+      leadAgentEnabled: true,
+    });
+    const leadRow = container.querySelector("[data-lead-row]")!;
+    expect(leadRow.getAttribute("aria-current")).toBe("true");
+  });
+
+  it("置顶且在组框里的会话两行都带 aria-current", () => {
+    const p = pinnedThread("b", "pinned-in-box");
+    const grouped: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [p],
+        groups: [{ id: "grp-b", name: "G", description: "", threadIds: ["b"] }],
+      },
+    ];
+    const { container } = renderSidebar({ groups: grouped, pinned: [p], currentId: "b" });
+    // 先展开组框才能看到框内那一行。
+    fireEvent.click(container.querySelector('[aria-label="展开分组 G"]')!);
+    const rows = container.querySelectorAll('[data-thread-row="b"]');
+    expect(rows.length).toBe(2);
+    for (const r of Array.from(rows)) expect(r.getAttribute("aria-current")).toBe("true");
+  });
 });

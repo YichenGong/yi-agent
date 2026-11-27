@@ -1048,6 +1048,7 @@ export function ThreadSidebar({
         key={t.thread_id}
         {...dataAttr}
         data-thread-row={t.thread_id}
+        aria-current={active ? "true" : undefined}
         // 指针拖拽：按下先只记起点，越过 4px 阈值才算拖（否则仍是点击）。
         onPointerDown={
           dragging
@@ -1448,6 +1449,7 @@ export function ThreadSidebar({
         key={t.thread_id}
         data-lead-row=""
         data-thread-row={t.thread_id}
+        aria-current={active ? "true" : undefined}
         onClick={(e) => {
           if (editingId) return;
           // 与普通会话行同一套多选语义：多选是"临时搭建的动作上下文"，
