@@ -89,9 +89,9 @@ ContentBlock::ToolResult { content, .. } => {
 
 加密 CoT 占真实 prompt 的中位份额是 **32.5%**（median 119,303 字符 ≈ 29,826 token，对 median 95,970 的真实 input）。若它真被计费，含 CoT 组的比值应显著高于无 CoT 组。实测差值只有 **+0.010**，在噪声内。
 
-**方法二：相邻轮差分回归（消掉固定开销）**
+**方法二：相邻轮差分回归（消掉固定开销，一次性调研验证）**
 
-同一线程内相邻两轮取差分，固定开销（system + tools）自动抵消，再用最小二乘分离两个系数：
+同一线程内相邻两轮取差分，固定开销（system + tools）自动抵消，再用最小二乘分离两个系数（该回归为调研期一次性验证，不编入常驻回归脚本；`scripts/prefill_accuracy.py` 以组间中位差 `cot_group_delta` 和双子集门禁作为常驻回归）：
 
 ```
 Δreal = -64 + 1.185 × Δplain + 0.038 × Δencrypted_cot
@@ -135,7 +135,9 @@ TUI 的 `estimate_prefill_tokens` 统计口径是 **system + tools schema + 全�
 | 项目指令（`CLAUDE.md`） | 11,801 | 4,252 | 5,785 |
 | skills catalog（18 个） | 4,219 | 25 | 1,071 |
 | tools 描述 + schema（26 个） | 12,960 | 1 | 3,241 |
-| **固定开销合计** | **33,180** | **4,284** | **11,151** |
+| **固定开销合计（保守下界）** | **33,180** | **4,284** | **11,151** |
+
+注：该固定开销是**保守下界**。运行时 `skills/src/service.rs` 渲染 catalog 还会追加标题行与每条 skill 的绝对路径（约 +1.2k ASCII），`live_settings/prompt.rs` 的 `stable_tail` 还会追加 `## Environment`（cwd 与日期，约 +0.2k ASCII），合计比脚本重构多约 1.2k–1.5k ASCII（新常数下约 +350–420 tokens，在 50k+ prompt 中占比 < 1%）。
 
 真实值取自 140 个 `cache_read == 0` 的 turn（此时 `input_tokens` 就是纯未缓存 prompt 大小，无缓存干扰）。
 
@@ -244,8 +246,8 @@ fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 
 **迁移方式：**
 
-- `compact.rs` 三处私有实现（`estimate_text_tokens` / `estimate_block_tokens` / `estimate_message_tokens`）删除，改为 `use crate::token_estimate::*`。
-- `agent.rs::estimate_tokens` 删除；`estimate_prefill_tokens` 改为调用 `estimate_messages_tokens`。
+- `compact.rs` 三处私有实现（`estimate_text_tokens` / `estimate_block_tokens` / `estimate_message_tokens`）删除，改为 `use crate::token_estimate::*`（模块内测试 `compact.rs:1094` 直接调用 `estimate_block_tokens`，通过 `use` 导入继续有效）。`IMAGE_TOKEN_ESTIMATE` 移至 `token_estimate.rs`，在 `compact.rs` 保留 `pub use crate::token_estimate::IMAGE_TOKEN_ESTIMATE;` 或同步更新 `agent.rs:2818,8641` 与 `image_projection.rs:5` 的引用。
+- `agent.rs::estimate_tokens` 删除；`estimate_prefill_tokens` 改为调用 `estimate_messages_tokens`；`agent.rs:8597-8615` 测旧 4.0/1.5 常数的 4 个 `estimate_tokens_*` 测试迁入 `token_estimate.rs` 并按新常数更新。
 - **`compact.rs` 的常数变化会改变预算行为**（这是有意的，但要明确）：`DEFAULT_COMPACT_USER_BUDGET_TOKENS = 20_000`、`DEFAULT_COMPACT_TOOL_BUDGET_TOKENS = 12_000`（`compact.rs:29-31`）是按旧单价定的。单价收紧 10%~13% 后，同样的字节数会被估成更多 token，压缩会**更早**触发。方向安全，但需在 §5.1 加一条断言：**对同一历史，plan_compaction 选出的保留集合不会变大**（预算更紧只会少留，不会多留）。
 
 ### 3.2 `Thinking` 的定价：保持现状
@@ -259,7 +261,8 @@ fn estimate_thinking_tokens(text: &str, token: &ThinkingToken) -> usize {
         ThinkingToken::Redacted(data) => estimate_text_tokens(data),
         // 明文上行；signature 的上行开销未建模（见 §2 非目标）。
         ThinkingToken::Signature(_) => estimate_text_tokens(text),
-        // 仅带 tool_use 时上行，按全量明文计是上界（宁可早压缩）。
+        // 仅当所在消息带 tool_use 时以 reasoning_content 上行；不带 tool_use 时实际不上行，
+        // 这里按全量明文计是保守上界（宁可早压缩，见 §2 非目标）。
         ThinkingToken::None => estimate_text_tokens(text),
     }
 }
@@ -299,76 +302,93 @@ impl TokenUsage {
 }
 ```
 
-赋值点（生产代码仅两处，其余为测试替身，`Default` 即 `false`）：
+赋值点（生产代码）：
 
-- `yi-agent-llm/src/anthropic/stream.rs:267-273`（`message_start`）：置 `true`。
-- `yi-agent-llm/src/openai/stream.rs:224-230`、`openai/responses/stream.rs:292-309`：保持 `false`。
+- `yi-agent-llm/src/anthropic/stream.rs:267-273`（`message_start`）与 `:230-236`（`message_delta`）：**两处均置 `true`**。必须两处都设，否则 `message_delta` 带着 `false` 进入合并路径会把标记冲掉。
+- `yi-agent-llm/src/openai/stream.rs:224-230`、`openai/responses/stream.rs:291-309`：保持 `false`。
 
-`merge_snapshot` 同步该标记：后到的 `true` 覆盖 `false`（同通道内恒定，合并只是防御）。
+`TokenUsage::merge_snapshot`（`provider.rs:68-84`）同步该标记：`self.input_tokens_exclude_cache |= other.input_tokens_exclude_cache`（同通道内恒定，OR 保证后到的事件不会把 `true` 冲回 `false`）。
 
 **新增字段的编译影响（必须一次改完，否则全仓编译失败）：**
 
-`TokenUsage` 只有 `Clone/Default/PartialEq/Serialize`，**没有 `Deserialize`**，所以不存在反序列化遗漏。但以下**逐字段穷举构造**必须补 `input_tokens_exclude_cache: false`：
+`TokenUsage` 只有 `Clone/Default/PartialEq/Serialize`，**没有 `Deserialize`**，所以不存在反序列化遗漏。全仓不带 `..Default::default()` 的**逐字段穷举构造**共约 16 处，均需补 `input_tokens_exclude_cache: false`（Anthropic 两处为 `true`）：
 
-- `yi-agent-core/src/provider.rs:903`、`:924`、`:1309`
-- `yi-agent-app-server/src/server/tests/mod.rs:64`
-- `yi-agent-app-server/src/server/tests/side.rs:628`
-- `yi-agent-app-server/src/translate.rs` 内多处测试构造
+- 生产代码：`anthropic/stream.rs:230,267`、`openai/stream.rs:224`、`openai/responses/stream.rs:291`
+- 测试代码：`provider.rs:565,571,587,591,600,605,903,924,1309`、`yi-agent-subagent/src/lib.rs:4143`、`yi-agent/src/tui/cost.rs:77,78,119,126`、`app-server/src/server/tests/side.rs:628`、`app-server/src/translate.rs:1453,1629,1684,1695,1762,1781`、`app-server/tests/eval/mod.rs:9`（实现时以 `cargo check --workspace --all-targets --all-features` 为准）
 
 **边界：** 该字段**不得**进入 `thread/tokenUsage/updated` 的 `input_tokens` 语义，也**不得**落盘（`#[serde(skip)]` 已保证后者；前者由 §3.6 的派生字段承担）。
 
 ### 3.4 prefill 显示的取值
 
-`tui/app.rs:3214`：
+`tui/app.rs:3213-3214`：
 
 ```rust
 statusbar.set_token_target(usage.prompt_total_tokens() as u64, usage.output_tokens as u64);
 ```
 
-`EstimatedPrefill` 的估算值本身已是「完整请求体」口径（system + tools + 投影后 messages），无需再调整。`statusbar.rs:37` 的 `max` 语义保持不变。
+`EstimatedPrefill` 的估算值本身已是「完整请求体」口径（system + tools + 投影后 messages），无需再调整。注意 Anthropic 单次调用会先后发出 `message_start`（带 input/cache）与 `message_delta`（`input_tokens == 0`，其 `prompt_total_tokens()` 为 0）；状态栏不会闪回 0 是因为 `statusbar.rs:36-40` 对 `target_input` 取 `max`，实现时必须保持该 `max` 语义。
 
-### 3.5 compact 判据的三处修正
+### 3.5 compact 判据的四处修正
 
-**(a) 用完整 prompt 总量。** `agent.rs:1716` 的写入改为 `usage.prompt_total_tokens()`。字段名与类型不变，只在来源处归一。（§1.7）
+**字段语义分离：** `Session` 当前的 `last_input_tokens` 同时被 `maybe_auto_compact` 的入口判据（`agent.rs:2552`）与生成摘要后的 `still_over_threshold` 复检（`agent.rs:2646`）读取，且被会话恢复路径（`launcher.rs:696`、`driver_resume.rs:195`）写入。为避免把 `output_tokens` 混进名叫 `last_input_tokens` 的字段导致语义漂移，设计明确如下：
 
-**(b) 补上下一轮会带上的 assistant 回复。** 记录的语义是"上一轮请求的完整 prompt"，但下一轮请求还会带上那一轮的 assistant 回复：
-
-```rust
-let tokens = usage.prompt_total_tokens().saturating_add(usage.output_tokens);
-```
-
-**(c) 无 usage 时用估算兜底。** `Session` 增加 `last_request_estimate: Option<u32>`，在发出 `AgentEvent::EstimatedPrefill` 的同一处写入（`agent.rs:1548-1549`）。`maybe_auto_compact` 取值改为：
+- `Session` 保留 `last_input_tokens: Option<u32>`，语义升级为**上一轮实测的完整 prompt 总量**（`usage.prompt_total_tokens()`，不含 output）。
+- `Session` 新增 `last_output_tokens: Option<u32>`（记录上一轮 `usage.output_tokens`）与 `last_request_estimate: Option<u32>`（记录最近一次发出的本地 prefill 估算）。
+- 新增辅助方法 `Session::compact_judge_tokens(&self) -> Option<u32>`，作为 `maybe_auto_compact` 入口（`:2552`）与复检（`:2646`）的**唯一读取口**：
 
 ```rust
-let observed = snapshot.last_input_tokens().or(snapshot.last_request_estimate());
-match observed {
-    Some(tokens) if tokens >= threshold => {}
-    _ => return (AutoCompact::Skipped, false),
+pub fn compact_judge_tokens(&self) -> Option<u32> {
+    if let Some(input) = self.last_input_tokens {
+        Some(input.saturating_add(self.last_output_tokens.unwrap_or(0)))
+    } else {
+        self.last_request_estimate
+    }
 }
 ```
 
-兜底值天然包含 system 与 tools schema（估算点持有完整 `ProviderRequest`，而 `maybe_auto_compact` 拿不到），无需新增参数。
+**(a) 用完整 prompt 总量 + 下一轮会带上的 assistant 回复。** `agent.rs:1716` 收到真实 usage 时写入 `set_last_input_tokens(Some(usage.prompt_total_tokens()))` 与 `set_last_output_tokens(Some(usage.output_tokens))`。`compact_judge_tokens()` 把两者相加作为下轮触发判据。会话恢复路径（`launcher.rs:696`、`driver_resume.rs:195`）同步写入 `usage.prompt_total_tokens.unwrap_or(usage.input_tokens)` 与 `usage.output_tokens`，保持冷恢复与热会话口径一致。
 
-走兜底路径时打一条日志：`tracing::info!(threshold, estimate, "compact judge falling back to local estimate: provider reported no usage")`。
+**(b) 每轮发请求前重置实测值，防旧值遮蔽兜底。** 在发出 `AgentEvent::EstimatedPrefill` 的同一处（`agent.rs:1548-1549`）：
+1. 写入 `set_last_request_estimate(Some(estimated))`；
+2. 同时将 `set_last_input_tokens(None)`、`set_last_output_tokens(None)`。
 
-**(d) 压缩成功后的清理。** `replace_messages` 后仍 `set_last_input_tokens(None)`，同时清 `last_request_estimate`（否则会用旧估算立即二次触发）。
+这样：
+- 若本轮 provider 正常返回 usage，`:1716` 会写入本轮实测值，下一轮 `compact_judge_tokens()` 用实测值；
+- 若本轮 provider **未**返回 usage（无论是从不报 usage 还是第 N+1 轮间歇缺 usage），`last_input_tokens` 已被清为 `None`，下一轮 `compact_judge_tokens()` 必然回落到本轮的 `last_request_estimate`，不会被 Turn N 的旧实测值遮蔽。
+
+兜底值天然包含 system 与 tools schema（估算点持有完整 `ProviderRequest`，而 `maybe_auto_compact` 拿不到），无需新增参数。走兜底路径（`last_input_tokens.is_none()` 且 `last_request_estimate.is_some()`）时打一条日志：`tracing::info!(threshold, estimate, "compact judge falling back to local estimate: provider reported no usage")`。
+
+**(c) `maybe_auto_compact` 两处读取统一走 `compact_judge_tokens()`。** 入口（`agent.rs:2552`）与摘要生成后的 `still_over_threshold` 复检（`agent.rs:2646`）都调用 `compact_judge_tokens()`，两者口径严格一致。
+
+**(d) 压缩成功、`/clear`、`/compact` 后的清理。** `replace_messages` 后（`agent.rs:2660`）以及 `/clear`、`/compact` 命令处（`server/turn/command.rs:92,173`）同时清 `last_input_tokens`、`last_output_tokens`、`last_request_estimate`（统一封装为 `Session::clear_token_tracking(&mut self)`），避免旧估算在压缩后立即二次触发。
 
 ### 3.6 桌面端同步
 
-**服务端通知**（`app-server/src/protocol.rs:619` 的 `TokenUsage` 变体）追加派生字段：
+**服务端通知**（`app-server/src/protocol.rs:620` 的 `TokenUsage` 变体）追加派生字段：
 
 ```rust
 /// 本轮最后一次调用的**完整 prompt 总量**（上下文占用口径）。
 /// 与 `input_tokens` 的区别仅在 Anthropic 原生通道（后者不含缓存）。
-#[ts(type = "number")]
 prompt_total_tokens: u32,
 ```
 
-**派生点必须用合并后的快照，不能用单个事件。** `UsageSnapshot`（`translate.rs:31-39`）当前**不保存** `input_tokens_exclude_cache`。必须：
+（`u32` 在 `ts-rs` 中默认导出为 TS `number`，无需额外 `#[ts(type = "number")]`。）
+
+修改 `protocol.rs` 后**必须**重新导出 TS 绑定：
+
+```bash
+cargo nextest run --all-features -p yi-agent-app-server export_bindings
+```
+
+更新 `desktop/src/lib/generated/Notification.ts` 与 `NotificationEnvelope.ts`，保证 `just ci` 的 `bindings-check` 门禁通过。
+
+**派生点必须用合并后的快照，不能用单个事件。** `UsageSnapshot`（`translate.rs:36-42`）当前不保存 `input_tokens_exclude_cache`。必须：
 
 1. `UsageSnapshot` 增加 `input_tokens_exclude_cache: bool`；
-2. `merge()` 的两个分支都写入该标记；
-3. `usage_notification()` 用**快照上的**四个字段计算派生值：
+2. `UsageSnapshot::merge()`（`translate.rs:61-80`）：
+   - `input_tokens > 0`（新调用替换分支）：`self.input_tokens_exclude_cache = usage.input_tokens_exclude_cache;`
+   - `else`（同调用后续事件，如 Anthropic `message_delta`，`input_tokens == 0`）：`self.input_tokens_exclude_cache |= usage.input_tokens_exclude_cache;`（**严禁直接赋值覆盖**，防止未标记事件把 `true` 冲回 `false`）；
+3. `usage_notification()` 用**快照上的**字段计算派生值：
 
 ```rust
 prompt_total_tokens: if self.usage.input_tokens_exclude_cache {
@@ -380,11 +400,13 @@ prompt_total_tokens: if self.usage.input_tokens_exclude_cache {
 },
 ```
 
-不能用 `usage.prompt_total_tokens()` 直接取单个事件：Anthropic 的缓存字段在 `message_start` 到达，若该事件被后续 `message_delta` 判为「新调用」就会丢字段——按快照计算才与 `input_tokens` 的口径一致。
+这样与 `input_tokens` 同源派生，且在 Anthropic `message_start` + `message_delta` 两阶段合并后仍保持完整的 cache 总量。
 
 `total_*` 四个累计字段**不变**（计费口径）。
 
-**落盘**（`thread_store.rs:205` 的 `TurnUsage`）追加：
+**冷恢复回放点：** `rpc/thread/lifecycle/resume.rs:589` 构造 `Notification::TokenUsage` 时，透传 `prompt_total_tokens: u.prompt_total_tokens.unwrap_or(u.input_tokens)`。
+
+**落盘**（`thread_store.rs:203-216` 的 `TurnUsage`）追加：
 
 ```rust
 /// 完整 prompt 总量；旧日志缺失时回退到 `input_tokens`。
@@ -392,15 +414,21 @@ prompt_total_tokens: if self.usage.input_tokens_exclude_cache {
 pub prompt_total_tokens: Option<u32>,
 ```
 
-**注意 `TurnUsage` 的 derive 与 `TokenUsage` 不同**：`TurnUsage` 实现了 `Deserialize`（`thread_store.rs:204`），所以新字段必须带 `#[serde(default)]`，否则旧日志整条记录反序列化失败。`TokenUsage` 没有 `Deserialize`，其新字段的 `#[serde(skip)]` 只是防御性写法。
+**注意 `TurnUsage` 的 derive**：`TurnUsage` 实现了 `Deserialize` 且**没有 `Default`**，因此新字段必须带 `#[serde(default)]`（保证旧日志反序列化兼容），且全仓所有构造点必须补齐该字段：
 
-唯一生产构造点是 `server/driver/turn_driver.rs:924`（从 `Notification::TokenUsage` 解构构建），在那里一并写入。使冷会话恢复（`thread/readItems` / `thread/resume` 回放 `usage`）也能显示正确占用。
+- `server/driver/turn_driver.rs:925`（单轮快照 `last_usage`）：`prompt_total_tokens: Some(*prompt_total_tokens)`；
+- `server/driver/turn_driver.rs:935`（累计 `turn_usage_total`）：`prompt_total_tokens: None`（累计行不是单次请求上下文口径）；
+- `thread_store.rs:578`（fork 时的 `usage_total`）：`prompt_total_tokens: None`（`loaded.usage` 原样透传）；
+- `yi-agent/src/turn_log.rs:77,85`（TUI 落盘日志）：快照处写 `Some(prompt_total_tokens)`，累计处写 `None`；
+- 测试构造点：`thread_store.rs`、`server/tests/thread_lifecycle.rs`、`session_driver_tests.rs`、`side_cold/tests.rs` 等。
 
 **前端：**
 
-- `desktop/src/lib/protocol.ts`：`Usage`（`:174`）加 `promptTotal?: number`；`WireUsage`（`:188`）加 `prompt_total_tokens?: number`；`wireUsageToUsage`（`:246`）映射 `promptTotal: u.prompt_total_tokens`。三者都在同一个文件里，无需改 `session.ts`。
+- `desktop/src/lib/protocol.ts`：`Usage`（`:174`）加 `promptTotal?: number`；`WireUsage`（`:188`）加 `prompt_total_tokens?: number`；`wireUsageToUsage`（`:246`）映射 `promptTotal: u.prompt_total_tokens`。
+- `desktop/src/lib/session.ts:873-880`：实时处理 `thread/tokenUsage/updated` 通知时，同步写入 `promptTotal: notification.params.prompt_total_tokens`（该路径不经过 `wireUsageToUsage`，必须直接映射，否则实时会话下 `usage.promptTotal` 恒为 `undefined`）。
 - `desktop/src/lib/usageCommand.ts:93` 的 `context.used` 改为 `snapshot.promptTotal ?? snapshot.input`。
 - 计费行（`sessionRowsFrom` / `estimateCost`，`usageCommand.ts:56-89`）**继续用 `input`**，不受影响。
+- 桌面端测试更新：`desktop/src/App.test.tsx:1618,1657,1713`、`desktop/src/lib/session.test.ts`、`desktop/src/lib/protocol.test.ts`、`desktop/src/lib/usageCommand.test.ts`。
 
 ---
 
@@ -433,17 +461,20 @@ pub prompt_total_tokens: Option<u32>,
 
 **`agent.rs`：**
 
+- 迁出并更新 `agent.rs:8597-8615` 原先测试 4.0/1.5 旧常数的 4 个 `estimate_tokens_*` 用例；更新 `prefill_estimate_counts_image_tokens`（`:8620-8642`）的 `IMAGE_TOKEN_ESTIMATE` 路径。
 - 无 usage 时 `maybe_auto_compact` 用 `last_request_estimate` 触发（构造只发 Delta、不发 Usage 的 `Provider`，断言 `AutoCompacting` 仍出现）。
-- 压缩成功后 `last_request_estimate` 被清空，不会立即二次压缩。
+- 间歇无 usage（Turn 1 有 usage、Turn 2 无 usage）时，Turn 2 不被 Turn 1 的旧 `last_input_tokens` 遮蔽，按 Turn 2 的 `last_request_estimate` 触发。
+- 压缩成功后 `clear_token_tracking()` 清空三项追踪字段，不会立即二次压缩。
+- `still_over_threshold` 复检（`:2646`）与入口判据（`:2552`）均使用 `compact_judge_tokens()`。
 
 **`compact.rs`：**
 
 - 对同一输入历史，新实现选出的保留集合**不大于**旧实现（预算更紧只少留不多留）。
 
-**`translate.rs` / `usageCommand.test.ts`：**
+**`translate.rs` / `session.test.ts` / `usageCommand.test.ts`：**
 
-- 通知携带 `prompt_total_tokens`；`context.used` 取该字段；旧日志（无该字段）回退 `input`。
-- Anthropic 快照（`exclude_cache = true`）派生值为三项之和；OpenAI 快照等于 `input_tokens`。
+- 通知携带 `prompt_total_tokens`；Anthropic `message_start`（`exclude_cache = true`）后跟 `message_delta`（`input_tokens = 0`）时，快照派生值仍保持三项之和（不被冲回 `false`）；OpenAI 快照等于 `input_tokens`。
+- 桌面端实时通知（`session.ts:873`）与冷恢复（`wireUsageToUsage`）两条路径都能写入 `usage.promptTotal`，`context.used` 取该字段；旧日志（无该字段）回退 `input`。
 
 ### 5.2 真机量化回归
 
@@ -482,21 +513,31 @@ pub prompt_total_tokens: Option<u32>,
 
 | 文件 | 改动 |
 | --- | --- |
-| `yi-agent-core/src/token_estimate.rs` | **新增**：唯一估算器（校准后的整数常数） |
-| `yi-agent-core/src/lib.rs` | 导出模块 |
-| `yi-agent-core/src/compact.rs` | 删三处私有估算，改调用新模块；`IMAGE_TOKEN_ESTIMATE` 移入新模块 |
-| `yi-agent-core/src/agent.rs` | 删 `estimate_tokens`；改 `estimate_prefill_tokens`；`Session` 加 `last_request_estimate`；`maybe_auto_compact` 取值与兜底 |
-| `yi-agent-core/src/provider.rs` | `TokenUsage` 加标记字段与 `prompt_total_tokens()`；`merge_snapshot` 同步标记 |
-| `yi-agent-llm/src/anthropic/stream.rs` | 置 `input_tokens_exclude_cache = true` |
-| `yi-agent-app-server/src/protocol.rs` | 通知加 `prompt_total_tokens` |
-| `yi-agent-app-server/src/translate.rs` | `UsageSnapshot` 携带标记并派生 |
-| `yi-agent-app-server/src/thread_store.rs` | `TurnUsage` 加 `prompt_total_tokens`（兼容可选） |
-| `yi-agent-app-server/src/server/driver/turn_driver.rs` | 构造 `TurnUsage` 时写入新字段 |
-| `yi-agent/src/tui/app.rs` | 状态栏取 `prompt_total_tokens()` |
-| `desktop/src/lib/protocol.ts` | `Usage` / `WireUsage` 加字段 |
-| `desktop/src/lib/protocol.ts` | `wireUsageToUsage` 映射（该函数在 protocol.ts:246，不在 session.ts） |
-| `desktop/src/lib/usageCommand.ts` | `context.used` 取派生字段 |
-| `scripts/prefill_accuracy.py` | 落地本设计的量化回归工具（需按 §5.2 的四条要求修正） |
+| `yi-agent-core/src/token_estimate.rs` | **新增**：唯一估算器（校准后的整数常数 + `IMAGE_TOKEN_ESTIMATE`） |
+| `yi-agent-core/src/lib.rs` | 导出 `token_estimate` 模块 |
+| `yi-agent-core/src/compact.rs` | 删三处私有估算，改调用新模块；`IMAGE_TOKEN_ESTIMATE` 迁入新模块（重导出或改调用点） |
+| `yi-agent-core/src/image_projection.rs` | 更新 `IMAGE_TOKEN_ESTIMATE` 文档引用 |
+| `yi-agent-core/src/agent.rs` | 删 `estimate_tokens`；改 `estimate_prefill_tokens`；`Session` 加 `last_output_tokens` / `last_request_estimate` / `compact_judge_tokens()` / `clear_token_tracking()`；`maybe_auto_compact` 两处读取统一走 `compact_judge_tokens()` |
+| `yi-agent-core/src/provider.rs` | `TokenUsage` 加 `input_tokens_exclude_cache` 与 `prompt_total_tokens()`；`merge_snapshot` 用 `\|=` 同步标记；更新文件内测试构造 |
+| `yi-agent-llm/src/anthropic/stream.rs` | `message_start`（`:267`）与 `message_delta`（`:230`）两处均置 `input_tokens_exclude_cache = true` |
+| `yi-agent-llm/src/openai/stream.rs`、`openai/responses/stream.rs` | 补齐 `input_tokens_exclude_cache: false` |
+| `yi-agent-subagent/src/lib.rs`、`yi-agent/src/tui/cost.rs`、`app-server/tests/eval/mod.rs`、`app-server/src/server/tests/side.rs` | 补齐穷举 `TokenUsage` 测试构造的 `input_tokens_exclude_cache: false` |
+| `yi-agent-app-server/src/protocol.rs` | `Notification::TokenUsage` 加 `prompt_total_tokens: u32` |
+| `desktop/src/lib/generated/Notification.ts`、`NotificationEnvelope.ts` | 跑 `export_bindings` 重新生成（`just ci` 的 `bindings-check` 门禁要求） |
+| `yi-agent-app-server/src/translate.rs` | `UsageSnapshot` 携带标记（替换分支直接赋值、合并分支 `\|=`）并派生 `prompt_total_tokens`；更新测试构造 |
+| `yi-agent-app-server/src/thread_store.rs` | `TurnUsage` 加 `prompt_total_tokens: Option<u32>`（`#[serde(default)]`）；更新 fork 构造（`:578`）与测试 |
+| `yi-agent-app-server/src/server/driver/turn_driver.rs` | `:925` 快照写 `Some(*prompt_total_tokens)`，`:935` 累计写 `None` |
+| `yi-agent-app-server/src/rpc/thread/lifecycle/resume.rs` | `:589` 回放 `Notification::TokenUsage` 透传 `prompt_total_tokens` |
+| `yi-agent-app-server/src/server/driver/launcher.rs`、`server/driver_resume.rs` | 恢复 session 时写入 `prompt_total_tokens.unwrap_or(input_tokens)` 与 `output_tokens` |
+| `yi-agent-app-server/src/server/turn/command.rs` | `:92,173` `/clear` 与 `/compact` 改调 `clear_token_tracking()` |
+| `yi-agent/src/turn_log.rs` | `:77,85` TUI 落盘 `TurnUsage` 同步写入 `prompt_total_tokens` |
+| `yi-agent/src/tui/app.rs` | `:3213-3214` 状态栏取 `prompt_total_tokens()` |
+| `desktop/src/lib/protocol.ts` | `Usage` / `WireUsage` 加字段；`wireUsageToUsage` 映射 `promptTotal` |
+| `desktop/src/lib/session.ts` | `:873-880` 实时处理 `thread/tokenUsage/updated` 映射 `promptTotal` |
+| `desktop/src/lib/usageCommand.ts` | `:93` `context.used` 取 `snapshot.promptTotal ?? snapshot.input` |
+| `desktop/src/App.test.tsx`、`desktop/src/lib/{session,protocol,usageCommand}.test.ts` | 同步通知字面量与单测 |
+| `docs/project-management/` | 按仓库规范登记新模块 `token_estimate.rs`（同步更新 `README.md` 索引，视是否新增 crate 而定；同 crate 新模块在 `yi-agent-core.md` 补充条目） |
+| `scripts/prefill_accuracy.py` | 落地本设计的量化回归工具（含主组与双 CoT 子集显式门禁） |
 
 `yi-agent-store` 的计费累加路径**不动**。
 

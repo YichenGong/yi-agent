@@ -61,20 +61,6 @@ def div_ceil(a: int, b: int) -> int:
     return -(-a // b)
 
 
-def estimate_text(text: str, ascii_ratio, cjk_ratio) -> int:
-    if not isinstance(text, str):
-        return 0
-    a = n = 0
-    for ch in text:
-        if ord(ch) < 0x80:
-            a += 1
-        else:
-            n += 1
-    an, ad = ascii_ratio
-    cn, cd = cjk_ratio
-    return div_ceil(a * ad, an) + div_ceil(n * cd, cn)
-
-
 # ---------------------------------------------------------------------------
 # 日志解析
 # ---------------------------------------------------------------------------
@@ -150,12 +136,12 @@ def request_messages(messages):
     """本轮最后一次调用的 prompt = 轮末快照去掉末尾连续的 Assistant。
 
     方法学要求 1。含工具循环的轮次里，末尾可能连续多条 Assistant，
-    全部去掉才是那次调用的真实请求历史。
+    全部去掉才是那次调用的真实请求历史。若全部为 Assistant 则返回空列表。
     """
     end = len(messages)
     while end > 0 and messages[end - 1].get("role") == "Assistant":
         end -= 1
-    return messages[:end] if end > 0 else messages
+    return messages[:end]
 
 
 @dataclass
@@ -165,12 +151,6 @@ class Turn:
     cache_read: int
     cache_creation: int
     counts: Counts
-    message_count: int
-
-    @property
-    def uncached_prompt(self) -> int:
-        """真实 prompt 大小，仅在 cache_read == 0 时有意义。"""
-        return self.real_input
 
 
 def load_turns(log_dirs) -> list[Turn]:
@@ -215,7 +195,6 @@ def load_turns(log_dirs) -> list[Turn]:
                             cache_read=cache_read,
                             cache_creation=cache_creation,
                             counts=acc,
-                            message_count=len(req),
                         )
                     )
     return turns
@@ -271,8 +250,8 @@ def _tools_payload(repo: Path) -> str:
     return "".join(chunks)
 
 
-def fixed_overhead(repo: Path, extra_skill_roots) -> Counts:
-    """system prompt + 项目指令 + skills catalog + tools schema。"""
+def fixed_overhead(repo: Path) -> Counts:
+    """system prompt + 项目指令 + skills catalog + tools schema（保守下界）。"""
     acc = Counts()
 
     prompt_src = _read(repo / "yi-agent-rs/crates/yi-agent-core/src/system_prompt.rs")
@@ -289,7 +268,7 @@ def fixed_overhead(repo: Path, extra_skill_roots) -> Counts:
             acc.chars(_read(path))
             break
 
-    roots = [".yi-agent/skills", "~/.yi-agent/skills", *extra_skill_roots]
+    roots = [".yi-agent/skills", "~/.yi-agent/skills"]
     acc.chars(_skill_catalog(roots))
     acc.chars(_tools_payload(repo))
     return acc
@@ -306,12 +285,11 @@ class Stats:
     n: int
     median: float
     p10: float
-    p90: float = 0.0
-    minimum: float = 0.0
-    maximum: float = 0.0
+    p90: float
+    checked: bool = False
 
 
-def summarize(label: str, values: list[float]) -> Stats | None:
+def summarize(label: str, values: list[float], *, checked: bool = False) -> Stats | None:
     if not values:
         return None
     v = sorted(values)
@@ -321,8 +299,7 @@ def summarize(label: str, values: list[float]) -> Stats | None:
         median=statistics.median(v),
         p10=v[len(v) // 10],
         p90=v[9 * len(v) // 10],
-        minimum=v[0],
-        maximum=v[-1],
+        checked=checked,
     )
 
 
@@ -388,7 +365,7 @@ def report(args) -> int:
         print("未找到可用的会话日志。", file=sys.stderr)
         return 1
 
-    fixed = fixed_overhead(repo, [])
+    fixed = fixed_overhead(repo)
 
     # 方法学要求 3：只评价未缓存 turn。
     uncached = [t for t in turns if t.cache_read == 0 and t.real_input >= 2000]
@@ -402,30 +379,35 @@ def report(args) -> int:
         summarize(
             "old /4,/1.5 · messages only（假象）",
             [ratio(t, fixed, (OLD_ASCII_NUM, OLD_ASCII_DEN), (OLD_CJK_NUM, OLD_CJK_DEN), tui=False) for t in uncached],
+            checked=False,
         )
     )
     groups.append(
         summarize(
             "old /4,/1.5 · TUI 口径（修复前基线）",
             [ratio(t, fixed, (OLD_ASCII_NUM, OLD_ASCII_DEN), (OLD_CJK_NUM, OLD_CJK_DEN), tui=True) for t in uncached],
+            checked=False,
         )
     )
     groups.append(
         summarize(
             "new /3.6,/1.3 · TUI 口径（修复后）",
             [ratio(t, fixed, (NEW_ASCII_NUM, NEW_ASCII_DEN), (NEW_CJK_NUM, NEW_CJK_DEN), tui=True) for t in uncached],
+            checked=True,
         )
     )
     groups.append(
         summarize(
             "  ├─ 无加密 CoT",
             [ratio(t, fixed, (NEW_ASCII_NUM, NEW_ASCII_DEN), (NEW_CJK_NUM, NEW_CJK_DEN), tui=True) for t in no_cot],
+            checked=True,
         )
     )
     groups.append(
         summarize(
             "  └─ 含加密 CoT",
             [ratio(t, fixed, (NEW_ASCII_NUM, NEW_ASCII_DEN), (NEW_CJK_NUM, NEW_CJK_DEN), tui=True) for t in has_cot],
+            checked=True,
         )
     )
     groups = [g for g in groups if g]
@@ -433,15 +415,21 @@ def report(args) -> int:
     # CoT 是否被计费的直接检验（差分回归的简化版：组间对比）
     cot_delta = None
     if has_cot and no_cot:
-        old_med = statistics.median(
+        no_cot_med = statistics.median(
             ratio(t, fixed, (OLD_ASCII_NUM, OLD_ASCII_DEN), (OLD_CJK_NUM, OLD_CJK_DEN), tui=False)
             for t in no_cot
         )
-        with_med = statistics.median(
+        with_cot_med = statistics.median(
             ratio(t, fixed, (OLD_ASCII_NUM, OLD_ASCII_DEN), (OLD_CJK_NUM, OLD_CJK_DEN), tui=False)
             for t in has_cot
         )
-        cot_delta = with_med - old_med
+        cot_delta = with_cot_med - no_cot_med
+
+    failures = [
+        g.label.strip()
+        for g in groups
+        if g.checked and not (TARGET_LO <= g.median <= TARGET_HI)
+    ]
 
     if args.json:
         payload = {
@@ -459,7 +447,7 @@ def report(args) -> int:
             "groups": [g.__dict__ for g in groups],
             "target": [TARGET_LO, TARGET_HI],
             "cot_group_delta": cot_delta,
-            "failures": [g.label for g in groups if g.label.startswith("new") and not (TARGET_LO <= g.median <= TARGET_HI)],
+            "failures": failures,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     elif not args.quiet:
@@ -477,7 +465,7 @@ def report(args) -> int:
         print("-" * 78)
         for g in groups:
             verdict = ""
-            if g.label.startswith("new"):
+            if g.checked:
                 verdict = "PASS" if TARGET_LO <= g.median <= TARGET_HI else "FAIL"
             print(f"{g.label:<36}{g.n:>6}{g.median:>9.3f}{g.p10:>8.3f}{g.p90:>8.3f}  {verdict}")
         print()
@@ -488,11 +476,6 @@ def report(args) -> int:
                 f"（接近 0 证明加密 CoT 不占 prompt token）"
             )
 
-    failures = [
-        g.label
-        for g in groups
-        if g.label.startswith("new") and not (TARGET_LO <= g.median <= TARGET_HI)
-    ]
     if failures and not args.json:
         print(f"\n未达标: {', '.join(failures)}")
     return 1 if failures else 0
