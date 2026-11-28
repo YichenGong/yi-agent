@@ -72,7 +72,7 @@ function harness() {
     force: () => {},
     markThreadRead: () => {},
     schedulePersist: () => {},
-    selectThread: async () => {},
+    selectThread: async () => "unknown" as const,
     notifySyncActivity: () => {},
     disposed: false,
     scheduleReconnect: () => {},
@@ -80,6 +80,7 @@ function harness() {
     acceptSideNotification: () => {},
     trace,
     changeDetailTab: () => {},
+    setListSynced: () => {},
   });
 
   // 把 router 挂到那条客户端上，并取出它注册的回调。

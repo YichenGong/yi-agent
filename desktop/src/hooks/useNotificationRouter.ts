@@ -1,4 +1,5 @@
 import type { RpcClient } from "../lib/rpc";
+import type { SelectPath } from "../lib/handshakePerf";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
 import type { useSettingsState } from "./useSettingsState";
@@ -60,7 +61,22 @@ export interface NotificationRouterDeps {
   force: (updater: (v: number) => number) => void;
   markThreadRead: (id: string) => void;
   schedulePersist: (id: string) => void;
-  selectThread: (id: string, opts?: { forceResume?: boolean }) => Promise<void>;
+  /**
+   * 服务端列表是否已对账（`thread/listAll` 成功）。
+   *
+   * 连接被判为 `exited` 时复位成「未同步」：新进程不记得任何会话，手上那份列表
+   * 与缓存徽标都随之过期（spec §4.5）。
+   */
+  setListSynced: (v: boolean) => void;
+  /**
+   * 切（并加载）一个会话，返回它走的那条路径（供握手耗时日志用）。
+   *
+   * 路由只关心「切过去了」，不读返回值，故这里是宽类型：返回值被丢弃。
+   */
+  selectThread: (
+    id: string,
+    opts?: { forceResume?: boolean },
+  ) => Promise<SelectPath>;
   /**
    * 该 thread 收到了活动（任意帧），用来给 resume 的停滞检测续命。
    * 只在 `ownsThreadView` 判定之后调用——非活动槽位的帧不写本视图，用它们
@@ -128,6 +144,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     acceptSideNotification,
     trace,
     changeDetailTab,
+    setListSynced,
   } = deps;
 
   const sideRouter = new SideConversationRouter(sideStore);
@@ -381,6 +398,8 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // 重启 App:等新进程起来、状态回到 connecting 时重新握手。断开时清掉
         // warm 缓存,免得切回旧对话时跳过 resume(新进程并不记得任何会话)。
         if (s.state === "exited" && !disposed) {
+          // 这条连接的列表对账结论到此作废：新进程还没给过列表（spec §4.5）。
+          setListSynced(false);
           // 先让轨迹知道这条连接没了：它的在途 watch 与预览都随连接作废，
           // 但已读到的历史与草稿留着——用户没走，等重连后手动 retry 即可。
           const traceSource = trace.connectionFor(client, slot);

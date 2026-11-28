@@ -5950,6 +5950,28 @@ describe("App mobile local cache", () => {
     });
   });
 
+  it("carries a sync-index entry into the very first initialize", async () => {
+    asRemote();
+    // 只预置**同步索引**，不写 IndexedDB：证明首帧 hints 不依赖异步的 IDB 遍历。
+    // 这正是本任务的动机——建连比 IDB 扫描快时，hints 曾经是空的。
+    localStorage.setItem(
+      "yi-agent.contentMetaIndex",
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { threadId: "t-sync", savedAt: 42, lastServerItemId: "i9", trimmed: false, contentEpoch: 7 },
+        ],
+      }),
+    );
+    render(<App />);
+    await waitFor(() => {
+      const init = clients[0].requests.find((r) => r.method === "initialize");
+      const hints = (init?.params as { resumeHints?: Array<{ threadId: string }> })
+        ?.resumeHints;
+      expect(hints?.map((h) => h.threadId)).toContain("t-sync");
+    });
+  });
+
   it("does not send resumeHints from the desktop path", async () => {
     // 不调 asRemote()：桌面路径。
     render(<App />);
@@ -6106,6 +6128,57 @@ describe("App mobile offline UX", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByLabelText("Thread status")).toBeTruthy());
     expect(screen.getByLabelText("Thread status").getAttribute("data-stale")).toBe("true");
+  });
+
+  it("keeps the stale badge and send gate on a connected-but-unsynced mobile client", async () => {
+    asRemote();
+    seed("running", "t1");
+    // `initialize` 立刻成功（状态栏「已连接」），但列表永远不回来 ⇒ 尚未对账。
+    state.dataSources["thread/listAll"] = () => new Promise(() => {});
+    render(<App />);
+    // 1) 连接态已就绪：状态栏不再停在「正在连接…」。
+    await waitFor(() =>
+      expect(document.querySelector(".app-statusbar")?.textContent).toContain("已连接"),
+    );
+    // 2) 但缓存徽标仍在：列表没到，屏上还是缓存快照。
+    expect(document.querySelector('[data-stale="true"]')).not.toBeNull();
+    // 3) 发送被拦，草稿保留。
+    const box = await screen.findByPlaceholderText(/Type a message/);
+    fireEvent.change(box, { target: { value: "wait for sync" } });
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false),
+    );
+    expect((box as HTMLTextAreaElement).value).toBe("wait for sync");
+  });
+
+  it("does not mark desktop cached badges stale when the list is unsynced", async () => {
+    // 桌面路径（不调 asRemote）：`setListSynced` 也走 false，但这三道闸门都套了
+    // `isRemoteClient()`，桌面端行为必须与改造前一致（spec §4.5）。
+    //
+    // 桌面读的是**另一个**缓存键。写错键会让会话根本不出现、徽标自然也不 stale，
+    // 那样这条用例会空转通过——断言必须钉在「行确实渲染出来了」之上。
+    localStorage.setItem(
+      "yi-agent.desktop.threadListCache",
+      JSON.stringify({
+        version: 1, savedAt: Date.now(), selectedId: "t1", pinned: [],
+        groups: [{ workspace: "/w", exists: true, threads: [
+          { thread_id: "t1", cwd: "/w", model: "m", created_at: 0, updated_at: 0, title: "desk-one", permission_mode: "normal", status: "running" },
+        ] }],
+      }),
+    );
+    state.dataSources["thread/listAll"] = () => new Promise(() => {});
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector(".app-statusbar")?.textContent).toContain("已连接"),
+    );
+    // 行必须先存在（证明我们真的在看一个「有缓存内容」的桌面首屏）。
+    await waitFor(() => expect(screen.getByText("desk-one")).toBeTruthy());
+    // 状态点必须真的渲染出来（它是 stale 唯一的表现形式）：没有它，下面那条
+    // `[data-stale=true] 为 null` 只是「什么都没画」，不是「画了但没标脏」。
+    const dot = screen.getByLabelText("Thread status");
+    expect(dot.getAttribute("data-status")).toBe("running");
+    expect(dot.getAttribute("data-stale")).toBeNull();
   });
 
   it("refuses to send while offline and keeps the draft", async () => {
@@ -6873,9 +6946,16 @@ describe("App 同步状态机（手机端黑屏）", () => {
     render(<App />);
     await waitFor(() => expect(resumeCount()).toBe(1));
     expect(document.body.textContent).toContain("正在同步");
-    expect(document.querySelector(".app-statusbar")?.textContent).not.toContain("已连接");
+    // 握手改造后「连接态」与「内容就绪」是两件事：`initialize` 一回来状态栏就是
+    // 「已连接」，而这条会话的历史还没到对账点。所以「已连接」不再是「可发送」的
+    // 同义词——发送闸门看的是 syncState，本用例钉的正是这条闸门仍然有效。
+    expect(document.querySelector(".app-statusbar")?.textContent).toContain("已连接");
     typeAndSendOnDesktop("not ready");
     expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false);
+    // 草稿必须留着：拦住发送是为了让人重试，不是把用户写的话吞掉。
+    expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "not ready",
+    );
   });
 
   it("desktop does not time out already-loaded history while runtime preparation continues", async () => {

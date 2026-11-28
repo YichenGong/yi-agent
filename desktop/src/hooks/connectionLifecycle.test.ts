@@ -74,6 +74,7 @@ function harness(overrides: { transportThrows?: boolean } = {}) {
     },
     serverBindingGeneration: () => 3,
     nextTraceConnectionGeneration: () => registered.length + 1,
+    setListSynced: () => {},
   });
   return { lifecycle, order, registered, wiring };
 }
@@ -122,6 +123,7 @@ describe("connectionLifecycle 的轨迹来源登记", () => {
       },
       serverBindingGeneration: () => 0,
       nextTraceConnectionGeneration: () => 1,
+      setListSynced: () => {},
     });
 
     lifecycle.connect();

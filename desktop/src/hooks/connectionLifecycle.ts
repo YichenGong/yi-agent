@@ -68,6 +68,13 @@ export interface ConnectionLifecycleDeps {
   /** 下一条连接的代际号（单调递增，跨槽位共享）。 */
   nextTraceConnectionGeneration: () => number;
   /**
+   * 服务端列表是否已对账（`thread/listAll` 成功）。
+   *
+   * 新连接 = 新一轮对账：换槽位时必须先复位成「未同步」，否则上一次连接留下
+   * 的 `true` 会让手机端在列表还没到时就允许发送（spec §4.5）。
+   */
+  setListSynced: (v: boolean) => void;
+  /**
    * 旁支绑定登记处。
    *
    * 手机为每个远端项目各建一条连接，每条都要**独立**解析自己的能力位与宿主
@@ -123,6 +130,7 @@ export function createConnectionLifecycle(
     onTraceConnection,
     serverBindingGeneration,
     nextTraceConnectionGeneration,
+    setListSynced,
   } = deps;
 
   /**
@@ -136,6 +144,8 @@ export function createConnectionLifecycle(
   const connectSlot = (slot: Slot = LOCAL_SLOT): RpcClient => {
     // 新连接 = 新的对账周期：为「none 缓存会话」的静默补齐重新开账（见 `toppedUp`）。
     toppedUp.current.clear();
+    // 同上：这一轮还没拿到列表，先按「未同步」处理（spec §4.5）。
+    setListSynced(false);
     const client: RpcClient = new RpcClient(transportFactory({ slot }), (raw) =>
       recoveryRef.current!(raw, client, slot),
     );
