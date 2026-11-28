@@ -966,31 +966,37 @@ impl BoardService {
                 }
                 return Ok(());
             };
+            // 盘上那条记录对不上（迟到的旧回报、或人工恢复过）：整条忽略。
+            // 卡片映射也不写——写它等于把一张卡的 thread 记到另一次动作上。
+            let Some(current) = matching else {
+                return Ok(());
+            };
             persist::with_board(&self.state_dir, |board| {
                 board
                     .set_thread_id(&pending.card_id, thread_id.to_string())
                     .map_err(|error| error.to_string())
             })?;
-            if let Some(current) = matching {
-                let accepted = crate::merge_attempt::MergeAttemptRecord {
-                    thread_id: Some(thread_id.to_string()),
-                    phase: crate::merge_attempt::MergePhase::Accepted,
-                    ..current.clone()
-                };
-                crate::merge_attempt::save(&self.state_dir, &accepted)?;
-                let mut inner = self.lock();
-                let tick = inner.driver_tick_seq;
-                inner.merge_accepted_on_tick = Some(tick);
-            }
+            let accepted = crate::merge_attempt::MergeAttemptRecord {
+                thread_id: Some(thread_id.to_string()),
+                phase: crate::merge_attempt::MergePhase::Accepted,
+                ..current.clone()
+            };
+            crate::merge_attempt::save(&self.state_dir, &accepted)?;
+            let mut inner = self.lock();
+            let tick = inner.driver_tick_seq;
+            inner.merge_accepted_on_tick = Some(tick);
             return Ok(());
         }
-        // 失败：会话没起来。只回收**本次**那条记录的资源。
+        // 失败：会话没起来。记录还在时按 (card, action) 精确回收本次那条。
         if let Some(current) = matching {
             self.release_dispatch_resources(&current.card_id, &current.action_id);
             return Ok(());
         }
-        // 记录已经不在了（迟到的旧回报、或人工恢复过）：卡片状态不动——模型什么
-        // 都没做，看板不该替它编一个。
+        // 记录已经不在了（迟到的旧回报、或人工恢复过）。卡片状态不动——模型什么
+        // 都没做，看板不该替它编一个。但名额可能仍在本进程手里（记录被外部清掉
+        // 的情况），所以这里必须让 `merge_finish` 兜一次底：记录不存在时它会真的
+        // 放门，否则本项目的合并门就永久卡死了。
+        let _ = self.merge_finish(&pending.card_id.0);
         Ok(())
     }
 
@@ -5517,6 +5523,74 @@ mod tests {
                 Ok(crate::merge_lock::MergeAttempt::Granted(_))
             )),
             "a failed launch must hand the gate back for the next merge"
+        );
+    }
+
+    /// 盘上记录对不上的成功回报必须整条忽略：连 `card → thread` 映射都不能写。
+    ///
+    /// 记录被外部清掉（人工恢复、另一个进程收尾）之后再到的旧回报，若仍然写
+    /// `set_thread_id`，就等于把一张卡的 thread 记到一次已经不存在的动作上；
+    /// 之后任何按 thread 归属的判断都会认错人。
+    #[test]
+    fn standalone_merge_launch_ok_ignores_a_result_without_a_matching_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        let (card_id, action_id) =
+            dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
+        // 外部把记录抹掉：这一回报从此没有归属。
+        std::fs::remove_file(service.state_dir.join("merge.attempt.json")).unwrap();
+
+        service
+            .driver_step(
+                &[],
+                &[launch_result(&action_id, true, Some("thread-stale"))],
+                None,
+                &no_caps(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            thread_of(&service, &card_id),
+            None,
+            "a stale ok must not attach a thread to the card"
+        );
+        assert!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .is_none(),
+            "an unowned ok must not resurrect a safety record"
+        );
+    }
+
+    /// 记录已经被抹掉时到达的失败回报，仍然必须把名额还回去。
+    ///
+    /// 没有这一步兜底，`merge_gate` 会永久卡在本进程手里：记录是 `merge_finish`
+    /// 唯一的「还要等」依据，记录不在时它本来就该放门。
+    #[test]
+    fn standalone_merge_launch_failure_still_releases_the_gate_without_a_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        let (_card_id, action_id) =
+            dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
+        std::fs::remove_file(service.state_dir.join("merge.attempt.json")).unwrap();
+
+        service
+            .driver_step(
+                &[],
+                &[launch_result(&action_id, false, None)],
+                None,
+                &no_caps(),
+            )
+            .unwrap();
+
+        assert!(
+            wait_until(|| matches!(
+                crate::merge_lock::acquire_with_holder(&service.state_dir, "other"),
+                Ok(crate::merge_lock::MergeAttempt::Granted(_))
+            )),
+            "a failed launch must hand the gate back even when its record is gone"
         );
     }
 
