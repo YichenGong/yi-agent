@@ -1065,7 +1065,8 @@ impl ThreadStore {
         }))
     }
 
-    /// 列出所有 thread 的 meta,按 `updated_at` 降序。
+    /// 列出所有 thread 的 meta,按 [`ThreadMeta::sort_key`] 降序（用户最后一次输入
+    /// 时间;旧 meta 回落 `updated_at`）。
     ///
     /// 只读 `*.meta.json`;损坏的 meta 跳过并记 stderr。目录不存在视为空。
     pub fn list(&self) -> io::Result<Vec<ThreadMeta>> {
@@ -1089,8 +1090,8 @@ impl ThreadStore {
             }
         }
         out.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.sort_key()
+                .cmp(&a.sort_key())
                 .then_with(|| a.thread_id.cmp(&b.thread_id))
         });
         Ok(out)
@@ -2622,6 +2623,54 @@ mod tests {
         }
         let ids: Vec<String> = s.list().unwrap().into_iter().map(|m| m.thread_id).collect();
         assert_eq!(ids, vec!["thread-new", "thread-mid", "thread-old"]);
+    }
+
+    /// 核心判据：排序键是「用户最后一次输入」，不是 `updated_at`。
+    ///
+    /// 构造：A 的 `updated_at` 更晚（模型刚跑完），但用户更早跟它说话；
+    /// B 的 `updated_at` 更早，但用户刚刚跟它说话。用户视角 B 应该排前面。
+    /// 回退 `list()` 的 `sort_key()`（改回比 `updated_at`）即红。
+    #[test]
+    fn list_orders_by_last_input_at_not_updated_at() {
+        let (_d, s) = store();
+
+        let mut a = meta("thread-a");
+        a.updated_at = 9_000;
+        a.last_input_at = 1_000;
+        s.create(&a).unwrap();
+
+        let mut b = meta("thread-b");
+        b.updated_at = 5_000;
+        b.last_input_at = 8_000;
+        s.create(&b).unwrap();
+
+        let ids: Vec<String> = s.list().unwrap().into_iter().map(|m| m.thread_id).collect();
+        assert_eq!(
+            ids,
+            vec!["thread-b", "thread-a"],
+            "the thread the user spoke to most recently must come first"
+        );
+    }
+
+    /// 旧 meta（无 `last_input_at`）必须回落到 `updated_at`，升级不得重排。
+    ///
+    /// 两条都是 0；如果实现改成直接比 `last_input_at`，两者会退化成按
+    /// `thread_id` 排序，`thread-new`（updated_at 更大）就不再排第一 —— 即红。
+    #[test]
+    fn list_falls_back_to_updated_at_for_legacy_meta() {
+        let (_d, s) = store();
+        for (id, updated) in [("thread-old", 10), ("thread-new", 30)] {
+            let mut m = meta(id);
+            m.updated_at = updated;
+            m.last_input_at = 0;
+            s.create(&m).unwrap();
+        }
+        let ids: Vec<String> = s.list().unwrap().into_iter().map(|m| m.thread_id).collect();
+        assert_eq!(
+            ids,
+            vec!["thread-new", "thread-old"],
+            "legacy meta must keep the updated_at order"
+        );
     }
 
     #[test]
