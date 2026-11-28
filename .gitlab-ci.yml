@@ -40,7 +40,8 @@ ci-push:
     - export PATH="$HOME/.local/bin:$PATH"
     - just --version 2>/dev/null || curl -sSf https://just.systems/install.sh | sh -s -- --to "$HOME/.local/bin"
     - just --version
-    - just ci
+    - mkdir -p "$HOME/ci-log/$CI_JOB_ID"
+    - set -o pipefail; just ci 2>&1 | tee "$HOME/ci-log/$CI_JOB_ID/1-justci.log"
     # 三个发布目标都必须真的能编译。这一条是本 job 独有的缺口：
     #   - `just ci` 只编 host 目标，而 Mac mini 的 host 是 macOS；
     #   - GitHub 的 ubuntu job 虽然原生编 Linux，但那条路径只在 PR 上触发，
