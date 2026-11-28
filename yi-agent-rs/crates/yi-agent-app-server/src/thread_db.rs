@@ -4,12 +4,6 @@
 //! `(thread_id, item_id)`) from latest-only LLM `thread_context` (`messages_json`),
 //! so paginated reads never deserialize conversation context snapshots.
 //!
-//! Currently exercised only by this module's unit tests: the `ThreadStore`
-//! wiring that consumes it lands in the next task. Until then every item here is
-//! legitimately unreachable from non-test code, so the module opts out of
-//! dead-code analysis rather than carrying a per-item allow.
-#![allow(dead_code)]
-
 use std::io;
 use std::path::PathBuf;
 
@@ -466,6 +460,26 @@ impl ThreadDb {
         })
     }
 
+    /// Usage/totals plus the row count, with no items decoded.
+    ///
+    /// `read_items_page` needs the scalar context columns and `COUNT(*)` for its
+    /// bookkeeping even on branches whose items come entirely from the
+    /// uncommitted partial or not at all. Reading them without touching
+    /// `item_json` (let alone `messages_json`) keeps those branches cheap.
+    pub(crate) fn read_page_meta(&self, thread_id: &str) -> io::Result<DbPageResult> {
+        let conn = self.open_conn()?;
+        let (usage, totals) = Self::read_usage_and_totals(&conn, thread_id)?;
+        let total_count = Self::count_items(&conn, thread_id)?;
+        Ok(DbPageResult {
+            items: Vec::new(),
+            has_older: false,
+            total_count,
+            anchor_missing: false,
+            usage,
+            totals,
+        })
+    }
+
     pub(crate) fn load_full(&self, thread_id: &str, strict: bool) -> io::Result<DbFullThread> {
         if !self.exists() {
             return Ok(DbFullThread {
@@ -699,6 +713,22 @@ mod tests {
 
         assert!(db.delete_thread("t1").unwrap());
         assert!(!db.has_thread_data("t1").unwrap());
+    }
+
+    /// A fresh store has no DB file yet, so `load_full` takes its `!self.exists()`
+    /// early return rather than the `ctx_row == None` branch that
+    /// `append_tail_before_after_and_delete` exercises once the file exists.
+    #[test]
+    fn load_full_on_a_store_without_a_db_file_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ThreadDb::new(dir.path().join("threads.db"));
+        assert!(!db.exists(), "no DB file has been created yet");
+        let full = db.load_full("never-written", true).unwrap();
+        assert!(full.items.is_empty());
+        assert!(full.messages.is_empty());
+        assert!(full.usage.is_none());
+        assert!(!full.has_rows);
+        assert_eq!(full.totals.input_tokens, 0);
     }
 
     #[test]
