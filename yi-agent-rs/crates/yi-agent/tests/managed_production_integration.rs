@@ -174,15 +174,10 @@ impl IsolatedRuntimeFixture {
             agent_root.join("preferences.json"),
             br#"{"onboarding_dismissed":true}"#,
         )?;
-        // The TUI resolves the *project's* runtime choice from the project-local
-        // preferences, not the instance one. Without this it opens a modal asking
-        // whether to enable the runtime and never reaches the lease -- the test
-        // would then be measuring a dialog, not the entry point.
-        std::fs::create_dir_all(workdir.join(".yi-agent"))?;
-        std::fs::write(
-            workdir.join(".yi-agent/preferences.json"),
-            br#"{"subagent_runtime":"always"}"#,
-        )?;
+        // The TUI attaches the local subagent runtime unconditionally, so the
+        // project needs no `subagent_runtime` preference file at all. Leaving
+        // `workdir/.yi-agent/` absent is the point: this fixture now also proves
+        // a brand-new project reaches the entry point without a startup modal.
 
         let artifact = artifact_of_this_build()?;
         Ok(Self {

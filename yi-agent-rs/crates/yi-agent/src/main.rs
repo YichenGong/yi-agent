@@ -1671,28 +1671,6 @@ fn runtime_unavailable_event(stage: &str, cause: impl Into<String>) -> yi_agent_
     }
 }
 
-/// Maps the persisted runtime preference to what the TUI should do on launch.
-///
-/// The preference file is the single source of truth: a missing or malformed
-/// file reads as `Ask`, so existing users keep today's behaviour.
-fn startup_intent_for(
-    workdir: &std::path::Path,
-) -> Option<crate::tui::subagents::RuntimeStartupIntent> {
-    use crate::tui::runtime_prefs::{self, RuntimePreference};
-    use crate::tui::subagents::RuntimeStartupIntent;
-
-    Some(match runtime_prefs::load(workdir) {
-        RuntimePreference::Ask => RuntimeStartupIntent::Prompt,
-        RuntimePreference::Always => RuntimeStartupIntent::AutoStart,
-        RuntimePreference::Never => RuntimeStartupIntent::DisabledNotice {
-            reason: format!(
-                "已禁用子 Agent 委派（{}: never）；用 /runtime 开启",
-                runtime_prefs::preferences_path(workdir).display()
-            ),
-        },
-    })
-}
-
 /// Brings up the subagent runtime for this TUI session.
 ///
 /// **This function cannot fail**, and that is deliberate. Its return type used to
@@ -3575,8 +3553,6 @@ fn run_tui_agent(
         // control channel is consumed at prompt boundaries, and a kill has to
         // land while the tool is actually running.
         let (kill_tx, mut kill_rx) = mpsc::channel::<String>(8);
-        let (runtime_choice_tx, mut runtime_choice_rx) =
-            mpsc::channel::<crate::tui::subagents::RuntimeStartupChoice>(1);
         let runtime_detach = Arc::new(std::sync::Mutex::new(None::<(
             std::path::PathBuf,
             crate::tui::subagents::AttachedRoot,
@@ -3588,22 +3564,9 @@ fn run_tui_agent(
         ));
         let is_running = Arc::new(AtomicBool::new(false));
 
-        // `always` reuses the existing attach path by pre-seeding the choice the
-        // driver would otherwise wait for. Capacity is 1 and nothing has been
-        // sent yet, so `try_send` cannot fail here.
-        let runtime_intent = startup_intent_for(&workdir);
-        if matches!(
-            runtime_intent,
-            Some(crate::tui::subagents::RuntimeStartupIntent::AutoStart)
-        ) {
-            let _ = runtime_choice_tx
-                .try_send(crate::tui::subagents::RuntimeStartupChoice::Start);
-        }
-
         enum DriverInput {
             Prompt(Option<String>),
             Control(Option<DriverControl>),
-            RuntimeChoice(Option<crate::tui::subagents::RuntimeStartupChoice>),
         }
 
         // Spawn agent driver task (stays on the async runtime)
@@ -3644,11 +3607,6 @@ fn run_tui_agent(
         // into it too, so both the snapshot and the TUI call site need values built
         // before the closure and a cloned workdir.
         let snapshot_workdir = workdir.clone();
-        let runtime_preference = match crate::tui::runtime_prefs::load(&snapshot_workdir) {
-            crate::tui::runtime_prefs::RuntimePreference::Ask => "ask",
-            crate::tui::runtime_prefs::RuntimePreference::Always => "always",
-            crate::tui::runtime_prefs::RuntimePreference::Never => "never",
-        };
 
         let tui_config = crate::tui::slash::TuiConfigSnapshot {
             provider: config.provider.clone(),
@@ -3659,8 +3617,6 @@ fn run_tui_agent(
             max_turns: config.max_turns,
             compact_threshold: config.compact_threshold,
             mcp_master: mcp.master(),
-            runtime_preference: runtime_preference.to_string(),
-            runtime_preference_path: crate::tui::runtime_prefs::preferences_path(&snapshot_workdir),
             notifications: config.notifications,
             // 归一化：配置里的非法值（手改 settings.json）按默认处理，同时
             // 保证 `/config` 显示的是规范串而不是用户写错的原文。
@@ -3907,12 +3863,256 @@ fn run_tui_agent(
                 &driver_workdir,
             );
 
+            // The TUI has no runtime preference: the local subagent runtime is
+            // attached unconditionally, exactly once, before the driver starts
+            // serving prompts. `run_tui` renders its first frame on another
+            // thread, so a slow attach never delays the UI; a prompt typed
+            // meanwhile waits in `input_rx` until the loop below starts.
+            //
+            // A failure here degrades to a session without delegation: the
+            // `SubagentRuntimeUnavailable` event draws the dismissible notice
+            // in the TUI, and the transcript stays usable.
+            match attach_tui_runtime(
+                &cli,
+                &config,
+                session_store_for_driver
+                    .as_ref()
+                    .map(|store| store.thread_id()),
+            ) {
+                TuiRuntimeSession::Unavailable { reason } => {
+                    tracing::warn!(
+                        cause = %reason,
+                        "subagent runtime unavailable; continuing without delegation"
+                    );
+                    let _ = agent_tx
+                        .send(runtime_unavailable_event("runtime attach", reason))
+                        .await;
+                }
+                TuiRuntimeSession::Attached(attached) => {
+                    let AttachedTuiRuntime {
+                        socket_path,
+                        attached_root,
+                        embedded_daemon,
+                        supervisor,
+                        managed,
+                    } = *attached;
+                    // Captured before the fields are consumed by the
+                    // tooling rebuild below: the foreground root needs
+                    // the same socket and root triple the tools were
+                    // handed.
+                    let socket_path_for_foreground = socket_path.clone();
+                    let attached_root_for_foreground = attached_root.clone();
+                    let runtime_workdir_for_foreground =
+                        attached_root.workspace.path.clone();
+                    if let Some(daemon) = &embedded_daemon {
+                        tracing::info!("embedded subagent runtime started for TUI");
+                        // A started daemon may have swept orphaned
+                        // tasks. The count goes through the event
+                        // stream so the TUI draws it in the
+                        // transcript; printing it here would write
+                        // into a live frame and smear the input box.
+                        let reclaimed = daemon.reclaimed_orphans();
+                        if reclaimed > 0 {
+                            tracing::info!(
+                                reclaimed,
+                                "reclaimed orphaned subagent tasks"
+                            );
+                            let _ = agent_tx
+                                .send(
+                                    yi_agent_core::AgentEvent::OrphanedTasksReclaimed {
+                                        count: reclaimed,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                    *runtime_detach_for_driver
+                        .lock()
+                        .expect("runtime detach mutex poisoned") = Some((
+                        socket_path.clone(),
+                        attached_root.clone(),
+                    ));
+                    crate::tui::subagents::set_current_attached_root(
+                        attached_root.clone(),
+                    );
+                    let runtime_workdir = attached_root.workspace.path.clone();
+                    // A managed session already holds its lease, its root
+                    // authority and its spawn channel: they were taken in
+                    // order by `attach_managed_tui_runtime`, *before* any
+                    // root was attached. Registering here would be a second
+                    // frontend for one process, and asking for a channel
+                    // again would open one the start did not gate on -- so
+                    // the managed arm reuses what the start proved.
+                    //
+                    // The embedded arm keeps its historical shape: no
+                    // guardian answers, so `register` reports `None` and the
+                    // tools spawn directly, which is correct when this
+                    // process owns the daemon.
+                    let (lease_handle, managed_owner) = match &managed {
+                        Some(start) => (
+                            Some(start.admitted.lease.clone()),
+                            Some(start.owner.clone()),
+                        ),
+                        None => {
+                            let lease = crate::frontend_lease::FrontendLeaseHandle::register(
+                                &runtime_directory_for(&runtime_workdir),
+                                yi_agent_lifecycle::types::ClientKind::Tui,
+                                crate::frontend_lease::new_client_run_id("tui"),
+                            )
+                            .ok()
+                            .flatten();
+                            let owner = lease
+                                .as_ref()
+                                .and_then(|lease| lease.managed_owner());
+                            (lease, owner)
+                        }
+                    };
+                    // The process manager is upgraded only after the
+                    // rebuild succeeds (see below). Upgrading it here
+                    // would leave it owned by a lease this arm may
+                    // still have to release, and a released lease
+                    // refuses every later channel -- so the tools
+                    // would fail one by one, minutes later.
+                    let managed_for_process = managed_owner.clone();
+                    let mut next_registry = build_tui_root_tools(
+                        &base_registry,
+                        &config,
+                        socket_path.clone(),
+                        &attached_root,
+                        caller_for_attach.clone(),
+                        &mcp_for_driver,
+                        managed.as_deref(),
+                    );
+                    mcp_for_driver.refresh_registry(&mut next_registry);
+                    let next_tools = Arc::new(next_registry);
+                    match load_permission_checker_for_workdir_async(runtime_workdir, &config).await {
+                        Ok(next_checker) => {
+                            // Reuse the session Arc across the
+                            // rebuild, then bind the caller to it,
+                            // so `spawn_agent{fork}` reads this
+                            // conversation live.
+                            let handle = agent.session_handle();
+                            current_tools = next_tools;
+                            current_checker = next_checker;
+                            agent = live.rebuild(
+                                Arc::clone(&current_tools),
+                                Arc::clone(&current_checker),
+                                Arc::clone(&rebuild_decision_rx),
+                                Arc::clone(&handle),
+                            );
+                            caller_for_attach.bind(handle);
+                            // The process tools were registered at
+                            // startup, before this session had an
+                            // owner. Upgrade the *same* manager so
+                            // later `process_start` calls belong to
+                            // this frontend too; rebuilding it would
+                            // drop the handles to anything already
+                            // running.
+                            if let Some((policy, spawner)) = managed_for_process
+                            {
+                                process_manager_for_driver
+                                    .adopt_managed(policy, spawner);
+                            }
+                            // The lease was taken above, before the
+                            // tools were built; hand it to the driver
+                            // now that the rebuild succeeded. A
+                            // runtime with a guardian counts this
+                            // process as a frontend, and without the
+                            // lease its work would be reclaimed as
+                            // abandoned after 30 s of tool calls.
+                            if let Some(lease) = lease_handle {
+                                *frontend_lease_for_driver
+                                    .lock()
+                                    .expect("frontend lease mutex poisoned") =
+                                    Some(lease);
+                            }
+                            // On the managed path the root was built from
+                            // the authorization the start already holds, so
+                            // the foreground driver binds on that authority
+                            // rather than asking for a second one. The
+                            // embedded path keeps building a root from the
+                            // attached handle, exactly as before.
+                            let managed_root =
+                                managed.as_ref().map(|start| {
+                                    Arc::clone(&start.root)
+                                });
+                            current_runtime =
+                                Some(TuiRuntimeSession::Attached(Box::new(
+                                    AttachedTuiRuntime {
+                                        socket_path,
+                                        attached_root,
+                                        embedded_daemon,
+                                        supervisor,
+                                        managed,
+                                    },
+                                )));
+                            root_activated = false;
+                            // A managed start already built this
+                            // conversation's root from the authority it
+                            // obtained, so use that one: rebuilding it here
+                            // would attach the same conversation twice.
+                            foreground_root = Some(match managed_root {
+                                Some(root) => root,
+                                // Embedded: the runtime is attached, so
+                                // this conversation now has a root a host
+                                // could drive. Whether it *may* is the
+                                // guardian's answer, asked on the first
+                                // turn (the authorization carries the
+                                // objective's operation, which does not
+                                // exist yet).
+                                None => build_tui_foreground_root(
+                                    &runtime_workdir_for_foreground,
+                                    socket_path_for_foreground.clone(),
+                                    attached_root_for_foreground.clone(),
+                                    session_store_for_driver
+                                        .as_ref()
+                                        .map(|store| store.thread_id()),
+                                ),
+                            });
+                            foreground = None;
+                        }
+                        Err(error) => {
+                            // The rebuild failed, so nothing here
+                            // holds a managed owner. Give the lease
+                            // back rather than dropping it: a
+                            // dropped lease stops renewing, and the
+                            // guardian would then reclaim work for a
+                            // frontend that is still running. Off the
+                            // driver task so a slow guardian cannot
+                            // stall the UI.
+                            if let Some(lease) = lease_handle {
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = lease.release();
+                                });
+                            }
+                            if let Some((socket, root)) = runtime_detach_for_driver
+                                .lock()
+                                .expect("runtime detach mutex poisoned")
+                                .take()
+                            {
+                                detach_tui_runtime_root(&socket, &root);
+                            }
+                            let cause = error.to_string();
+                            tracing::warn!(
+                                %cause,
+                                "subagent runtime attach failed; continuing without delegation"
+                            );
+                            let _ = agent_tx
+                                .send(runtime_unavailable_event(
+                                    "runtime attach",
+                                    cause,
+                                ))
+                                .await;
+                        }
+                    }
+                }
+            }
+
             loop {
-                // Wait for user input, runtime startup choice, or a control command.
+                // Wait for a prompt or a control command.
                 let input = tokio::select! {
                     biased;
                     cmd = control_rx.recv() => DriverInput::Control(cmd),
-                    choice = runtime_choice_rx.recv() => DriverInput::RuntimeChoice(choice),
                     text = input_rx.recv() => DriverInput::Prompt(text),
                 };
 
@@ -4267,253 +4467,6 @@ fn run_tui_agent(
                                 })
                                 .await;
                         }
-                    }
-                    continue;
-                }
-
-                if let DriverInput::RuntimeChoice(choice) = input {
-                    match choice {
-                        Some(crate::tui::subagents::RuntimeStartupChoice::Start) => {
-                            match attach_tui_runtime(
-                                &cli,
-                                &config,
-                                session_store_for_driver
-                                    .as_ref()
-                                    .map(|store| store.thread_id()),
-                            ) {
-                                TuiRuntimeSession::Unavailable { reason } => {
-                                    tracing::warn!(
-                                        cause = %reason,
-                                        "subagent runtime unavailable; continuing without delegation"
-                                    );
-                                    let _ = agent_tx
-                                        .send(runtime_unavailable_event("runtime attach", reason))
-                                        .await;
-                                }
-                                TuiRuntimeSession::Attached(attached) => {
-                                    let AttachedTuiRuntime {
-                                        socket_path,
-                                        attached_root,
-                                        embedded_daemon,
-                                        supervisor,
-                                        managed,
-                                    } = *attached;
-                                    // Captured before the fields are consumed by the
-                                    // tooling rebuild below: the foreground root needs
-                                    // the same socket and root triple the tools were
-                                    // handed.
-                                    let socket_path_for_foreground = socket_path.clone();
-                                    let attached_root_for_foreground = attached_root.clone();
-                                    let runtime_workdir_for_foreground =
-                                        attached_root.workspace.path.clone();
-                                    if let Some(daemon) = &embedded_daemon {
-                                        tracing::info!("embedded subagent runtime started for TUI");
-                                        // A started daemon may have swept orphaned
-                                        // tasks. The count goes through the event
-                                        // stream so the TUI draws it in the
-                                        // transcript; printing it here would write
-                                        // into a live frame and smear the input box.
-                                        let reclaimed = daemon.reclaimed_orphans();
-                                        if reclaimed > 0 {
-                                            tracing::info!(
-                                                reclaimed,
-                                                "reclaimed orphaned subagent tasks"
-                                            );
-                                            let _ = agent_tx
-                                                .send(
-                                                    yi_agent_core::AgentEvent::OrphanedTasksReclaimed {
-                                                        count: reclaimed,
-                                                    },
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                    *runtime_detach_for_driver
-                                        .lock()
-                                        .expect("runtime detach mutex poisoned") = Some((
-                                        socket_path.clone(),
-                                        attached_root.clone(),
-                                    ));
-                                    crate::tui::subagents::set_current_attached_root(
-                                        attached_root.clone(),
-                                    );
-                                    let runtime_workdir = attached_root.workspace.path.clone();
-                                    // A managed session already holds its lease, its root
-                                    // authority and its spawn channel: they were taken in
-                                    // order by `attach_managed_tui_runtime`, *before* any
-                                    // root was attached. Registering here would be a second
-                                    // frontend for one process, and asking for a channel
-                                    // again would open one the start did not gate on -- so
-                                    // the managed arm reuses what the start proved.
-                                    //
-                                    // The embedded arm keeps its historical shape: no
-                                    // guardian answers, so `register` reports `None` and the
-                                    // tools spawn directly, which is correct when this
-                                    // process owns the daemon.
-                                    let (lease_handle, managed_owner) = match &managed {
-                                        Some(start) => (
-                                            Some(start.admitted.lease.clone()),
-                                            Some(start.owner.clone()),
-                                        ),
-                                        None => {
-                                            let lease = crate::frontend_lease::FrontendLeaseHandle::register(
-                                                &runtime_directory_for(&runtime_workdir),
-                                                yi_agent_lifecycle::types::ClientKind::Tui,
-                                                crate::frontend_lease::new_client_run_id("tui"),
-                                            )
-                                            .ok()
-                                            .flatten();
-                                            let owner = lease
-                                                .as_ref()
-                                                .and_then(|lease| lease.managed_owner());
-                                            (lease, owner)
-                                        }
-                                    };
-                                    // The process manager is upgraded only after the
-                                    // rebuild succeeds (see below). Upgrading it here
-                                    // would leave it owned by a lease this arm may
-                                    // still have to release, and a released lease
-                                    // refuses every later channel -- so the tools
-                                    // would fail one by one, minutes later.
-                                    let managed_for_process = managed_owner.clone();
-                                    let mut next_registry = build_tui_root_tools(
-                                        &base_registry,
-                                        &config,
-                                        socket_path.clone(),
-                                        &attached_root,
-                                        caller_for_attach.clone(),
-                                        &mcp_for_driver,
-                                        managed.as_deref(),
-                                    );
-                                    mcp_for_driver.refresh_registry(&mut next_registry);
-                                    let next_tools = Arc::new(next_registry);
-                                    match load_permission_checker_for_workdir_async(runtime_workdir, &config).await {
-                                        Ok(next_checker) => {
-                                            // Reuse the session Arc across the
-                                            // rebuild, then bind the caller to it,
-                                            // so `spawn_agent{fork}` reads this
-                                            // conversation live.
-                                            let handle = agent.session_handle();
-                                            current_tools = next_tools;
-                                            current_checker = next_checker;
-                                            agent = live.rebuild(
-                                                Arc::clone(&current_tools),
-                                                Arc::clone(&current_checker),
-                                                Arc::clone(&rebuild_decision_rx),
-                                                Arc::clone(&handle),
-                                            );
-                                            caller_for_attach.bind(handle);
-                                            // The process tools were registered at
-                                            // startup, before this session had an
-                                            // owner. Upgrade the *same* manager so
-                                            // later `process_start` calls belong to
-                                            // this frontend too; rebuilding it would
-                                            // drop the handles to anything already
-                                            // running.
-                                            if let Some((policy, spawner)) = managed_for_process
-                                            {
-                                                process_manager_for_driver
-                                                    .adopt_managed(policy, spawner);
-                                            }
-                                            // The lease was taken above, before the
-                                            // tools were built; hand it to the driver
-                                            // now that the rebuild succeeded. A
-                                            // runtime with a guardian counts this
-                                            // process as a frontend, and without the
-                                            // lease its work would be reclaimed as
-                                            // abandoned after 30 s of tool calls.
-                                            if let Some(lease) = lease_handle {
-                                                *frontend_lease_for_driver
-                                                    .lock()
-                                                    .expect("frontend lease mutex poisoned") =
-                                                    Some(lease);
-                                            }
-                                            // On the managed path the root was built from
-                                            // the authorization the start already holds, so
-                                            // the foreground driver binds on that authority
-                                            // rather than asking for a second one. The
-                                            // embedded path keeps building a root from the
-                                            // attached handle, exactly as before.
-                                            let managed_root =
-                                                managed.as_ref().map(|start| {
-                                                    Arc::clone(&start.root)
-                                                });
-                                            current_runtime =
-                                                Some(TuiRuntimeSession::Attached(Box::new(
-                                                    AttachedTuiRuntime {
-                                                        socket_path,
-                                                        attached_root,
-                                                        embedded_daemon,
-                                                        supervisor,
-                                                        managed,
-                                                    },
-                                                )));
-                                            root_activated = false;
-                                            // A managed start already built this
-                                            // conversation's root from the authority it
-                                            // obtained, so use that one: rebuilding it here
-                                            // would attach the same conversation twice.
-                                            foreground_root = Some(match managed_root {
-                                                Some(root) => root,
-                                                // Embedded: the runtime is attached, so
-                                                // this conversation now has a root a host
-                                                // could drive. Whether it *may* is the
-                                                // guardian's answer, asked on the first
-                                                // turn (the authorization carries the
-                                                // objective's operation, which does not
-                                                // exist yet).
-                                                None => build_tui_foreground_root(
-                                                    &runtime_workdir_for_foreground,
-                                                    socket_path_for_foreground.clone(),
-                                                    attached_root_for_foreground.clone(),
-                                                    session_store_for_driver
-                                                        .as_ref()
-                                                        .map(|store| store.thread_id()),
-                                                ),
-                                            });
-                                            foreground = None;
-                                        }
-                                        Err(error) => {
-                                            // The rebuild failed, so nothing here
-                                            // holds a managed owner. Give the lease
-                                            // back rather than dropping it: a
-                                            // dropped lease stops renewing, and the
-                                            // guardian would then reclaim work for a
-                                            // frontend that is still running. Off the
-                                            // driver task so a slow guardian cannot
-                                            // stall the UI.
-                                            if let Some(lease) = lease_handle {
-                                                tokio::task::spawn_blocking(move || {
-                                                    let _ = lease.release();
-                                                });
-                                            }
-                                            if let Some((socket, root)) = runtime_detach_for_driver
-                                                .lock()
-                                                .expect("runtime detach mutex poisoned")
-                                                .take()
-                                            {
-                                                detach_tui_runtime_root(&socket, &root);
-                                            }
-                                            let cause = error.to_string();
-                                            tracing::warn!(
-                                                %cause,
-                                                "subagent runtime attach failed; continuing without delegation"
-                                            );
-                                            let _ = agent_tx
-                                                .send(runtime_unavailable_event(
-                                                    "runtime attach",
-                                                    cause,
-                                                ))
-                                                .await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Some(crate::tui::subagents::RuntimeStartupChoice::ContinueWithoutDelegation) => {
-                            tracing::info!("TUI subagent runtime disabled by user choice");
-                        }
-                        None => break,
                     }
                     continue;
                 }
@@ -5014,10 +4967,6 @@ fn run_tui_agent(
                 decision_tx,
                 is_running,
                 agent_config.model.clone(),
-                runtime_intent,
-                // The driver's `RuntimeChoice(None) => break` means this sender
-                // must outlive the session: dropping it would end the run.
-                Some(runtime_choice_tx),
                 process_manager,
                 workdir.clone(),
                 mcp,
@@ -7956,65 +7905,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn preference_maps_to_startup_intent() {
-        use crate::tui::runtime_prefs::{RuntimePreference, save};
-        use crate::tui::subagents::RuntimeStartupIntent;
-
-        let dir = tempfile::TempDir::new().unwrap();
-
-        save(dir.path(), RuntimePreference::Ask).unwrap();
-        assert!(matches!(
-            startup_intent_for(dir.path()),
-            Some(RuntimeStartupIntent::Prompt)
-        ));
-
-        save(dir.path(), RuntimePreference::Always).unwrap();
-        assert!(matches!(
-            startup_intent_for(dir.path()),
-            Some(RuntimeStartupIntent::AutoStart)
-        ));
-
-        save(dir.path(), RuntimePreference::Never).unwrap();
-        assert!(matches!(
-            startup_intent_for(dir.path()),
-            Some(RuntimeStartupIntent::DisabledNotice { .. })
-        ));
-    }
-
-    #[test]
-    fn never_notice_is_chinese_and_points_at_the_command() {
-        use crate::tui::runtime_prefs::{RuntimePreference, save};
-        use crate::tui::subagents::RuntimeStartupIntent;
-
-        let dir = tempfile::TempDir::new().unwrap();
-        save(dir.path(), RuntimePreference::Never).unwrap();
-        let Some(RuntimeStartupIntent::DisabledNotice { reason }) = startup_intent_for(dir.path())
-        else {
-            panic!("never must produce a disabled notice");
-        };
-        assert!(reason.contains("/runtime"), "reason: {reason}");
-        assert!(reason.contains("已禁用"), "reason: {reason}");
-    }
-
-    #[test]
-    fn reading_the_intent_does_not_create_the_preference_directory() {
-        use crate::tui::runtime_prefs::preferences_path;
-        use crate::tui::subagents::RuntimeStartupIntent;
-
-        let dir = tempfile::TempDir::new().unwrap();
-        // A project that never opted in has no `.yi-agent/`. Deriving the
-        // startup intent must stay read-only: creating the directory would
-        // dirty every project the user merely launched the TUI in.
-        assert!(matches!(
-            startup_intent_for(dir.path()),
-            Some(RuntimeStartupIntent::Prompt)
-        ));
-        assert!(
-            !preferences_path(dir.path()).exists(),
-            "deriving the startup intent must not create .yi-agent/"
-        );
-    }
     // --- a wedged daemon must not survive a restart ---
 
     use std::io::{BufRead, BufReader, Write};
@@ -8575,8 +8465,9 @@ mod tests {
     }
 
     /// S9: the "tools are always installed" rule is about sessions that *have* a
-    /// delegation driver. A user who turned delegation off must still get no tools:
-    /// there is no driver to install them from, and that gate stays where it is.
+    /// delegation driver. The headless host still gates the whole runtime on
+    /// `--subagents`; the TUI has no preference to gate on any more, because the
+    /// local subagent runtime is attached unconditionally on launch.
     #[test]
     fn session_spawn_always_available_disabled_delegation_installs_no_tools() {
         let source = include_str!("main.rs");
@@ -8584,9 +8475,12 @@ mod tests {
             source.contains("if subagents {"),
             "headless must still gate the whole runtime on `--subagents`"
         );
+        // The needle is assembled at run time so this assertion's own text
+        // cannot satisfy (or defeat) it.
+        let preference_needle = concat!("RuntimePreference", "::Never");
         assert!(
-            source.contains("RuntimePreference::Never => RuntimeStartupIntent::DisabledNotice"),
-            "TUI `never` must still produce a notice instead of a runtime"
+            !source.contains(preference_needle),
+            "TUI subagent runtime is always on and must not gate on a runtime preference"
         );
     }
 

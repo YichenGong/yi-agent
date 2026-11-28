@@ -204,10 +204,6 @@ pub fn run_tui(
     decision_tx: tokio::sync::mpsc::Sender<(u64, yi_agent_core::permission::Decision)>,
     is_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     model: String,
-    runtime_intent: Option<crate::tui::subagents::RuntimeStartupIntent>,
-    runtime_choice_tx: Option<
-        tokio::sync::mpsc::Sender<crate::tui::subagents::RuntimeStartupChoice>,
-    >,
     process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
     workdir: std::path::PathBuf,
     mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
@@ -278,8 +274,6 @@ pub fn run_tui(
         &is_running,
         &CrosstermEventSource,
         &model,
-        runtime_intent,
-        runtime_choice_tx,
         process_manager,
         workdir,
         mcp,
@@ -488,8 +482,6 @@ fn snapshot_for_tests() -> TuiConfigSnapshot {
         max_turns: 200,
         compact_threshold: 160_000,
         mcp_master: true,
-        runtime_preference: "ask".into(),
-        runtime_preference_path: std::path::PathBuf::from("/tmp/proj/.yi-agent/preferences.json"),
         notifications: true,
         notification_method: "auto".into(),
         notification_condition: "unfocused".into(),
@@ -545,8 +537,6 @@ pub fn run_tui_with_backend<B: Backend>(
         is_running,
         &CrosstermEventSource,
         "test-model",
-        None,
-        None,
         yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         workdir.to_path_buf(),
         yi_agent_mcp::McpManager::empty(),
@@ -632,8 +622,6 @@ pub fn run_tui_with_backend_and_events_themed<B: Backend, E: EventSource>(
         is_running,
         events,
         "test-model",
-        None,
-        None,
         yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         std::env::temp_dir(),
         yi_agent_mcp::McpManager::empty(),
@@ -643,42 +631,6 @@ pub fn run_tui_with_backend_and_events_themed<B: Backend, E: EventSource>(
         &mut title,
     )
     .map(|_dropped| ())
-}
-
-/// Body lines of the runtime startup dialog.
-///
-/// Kept as a function so the narrow-terminal test renders exactly what the live
-/// UI renders — a duplicated literal could drift and hide a clipping bug.
-///
-/// Keep every line's **display width** (CJK counts as 2 columns) within
-/// `BOX_WIDTH - 2` = 56, or it needs `Wrap` to fold. The key legend is 58 columns
-/// on purpose: it must fold into two lines, and the test below locks that in.
-fn runtime_prompt_lines() -> Vec<ratatui::text::Line<'static>> {
-    vec![
-        ratatui::text::Line::raw("启动后可以直接用自然语言创建和管理子 Agent。"),
-        ratatui::text::Line::raw("此选择会被记住，可用 /runtime 修改。"),
-        ratatui::text::Line::raw("若未能启用，重启 yi-agent 后可用。"),
-        ratatui::text::Line::raw(""),
-        ratatui::text::Line::raw("[y] 启动并记住"),
-        ratatui::text::Line::raw("[n] 跳过并记住    [Esc] 本次跳过（不记住）"),
-    ]
-}
-
-/// Persists a runtime preference, but never blocks the session on failure.
-fn persist_runtime_choice(
-    workdir: &std::path::Path,
-    pref: crate::tui::runtime_prefs::RuntimePreference,
-    history: &mut HistoryState,
-    width: u16,
-) {
-    if let Err(error) = crate::tui::runtime_prefs::save(workdir, pref) {
-        history.push(
-            HistoryCell::Separator {
-                label: Some(format!("无法保存偏好（本次仍然生效）: {error}")),
-            },
-            width,
-        );
-    }
 }
 
 /// 会话级 UI 状态：用户选的模型与 effort、状态栏、成本累计。
@@ -1345,10 +1297,6 @@ struct LoopBookkeeping {
     saved_approval_draft: Option<String>,
     queued: crate::tui::queued::DeliveredInterjections,
     task_registry: RunningTaskRegistry,
-    runtime_intent: Option<crate::tui::subagents::RuntimeStartupIntent>,
-    /// `DisabledNotice` prints exactly one line, on the first frame, once the
-    /// history width is known.
-    runtime_notice_pending: bool,
     process_events: tokio::sync::broadcast::Receiver<yi_agent_tools::ProcessEvent>,
     process_snapshots: Vec<yi_agent_tools::ManagedProcessSnapshot>,
     process_outputs: std::collections::HashMap<String, yi_agent_tools::ProcessReadResult>,
@@ -1364,7 +1312,6 @@ struct LoopBookkeeping {
 
 impl LoopBookkeeping {
     fn new(
-        runtime_intent: Option<crate::tui::subagents::RuntimeStartupIntent>,
         process_manager: &yi_agent_tools::ProcessManager,
         notifier: crate::tui::notify::Notifier,
     ) -> Self {
@@ -1374,11 +1321,6 @@ impl LoopBookkeeping {
             saved_approval_draft: None,
             queued: crate::tui::queued::DeliveredInterjections::new(),
             task_registry: RunningTaskRegistry::new(),
-            runtime_notice_pending: matches!(
-                runtime_intent,
-                Some(crate::tui::subagents::RuntimeStartupIntent::DisabledNotice { .. })
-            ),
-            runtime_intent,
             process_events: process_manager.subscribe(),
             process_snapshots: process_manager.list(),
             process_outputs: std::collections::HashMap::new(),
@@ -1404,10 +1346,6 @@ fn run_loop<B: Backend, E: EventSource>(
     is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     events: &E,
     model: &str,
-    runtime_intent: Option<crate::tui::subagents::RuntimeStartupIntent>,
-    runtime_choice_tx: Option<
-        tokio::sync::mpsc::Sender<crate::tui::subagents::RuntimeStartupChoice>,
-    >,
     process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
     workdir: std::path::PathBuf,
     mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
@@ -1427,8 +1365,6 @@ fn run_loop<B: Backend, E: EventSource>(
         is_running,
         events,
         model,
-        runtime_intent,
-        runtime_choice_tx,
         process_manager,
         workdir,
         mcp,
@@ -1450,10 +1386,6 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     is_running: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     events: &E,
     model: &str,
-    runtime_intent: Option<crate::tui::subagents::RuntimeStartupIntent>,
-    runtime_choice_tx: Option<
-        tokio::sync::mpsc::Sender<crate::tui::subagents::RuntimeStartupChoice>,
-    >,
     process_manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
     workdir: std::path::PathBuf,
     mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
@@ -1508,7 +1440,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
             &crate::tui::notify::TerminalEnv::from_process(),
         )
     };
-    let mut loop_bk = LoopBookkeeping::new(runtime_intent, &process_manager, notifier);
+    let mut loop_bk = LoopBookkeeping::new(&process_manager, notifier);
     // 观察线程的租约必须活到本循环结束：`Drop` 即停线程，挂在某个帧或某次
     // 请求上会让「别的进程改了设置」在本进程里永远看不到。
     let mut settings_lease = config.live.as_ref().map(|live| live.start_observing());
@@ -1740,20 +1672,6 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
             queued_height,
         );
 
-        if loop_bk.runtime_notice_pending {
-            loop_bk.runtime_notice_pending = false;
-            if let Some(crate::tui::subagents::RuntimeStartupIntent::DisabledNotice { reason }) =
-                &loop_bk.runtime_intent
-            {
-                history.push(
-                    HistoryCell::Separator {
-                        label: Some(reason.clone()),
-                    },
-                    layout.chunks[0].width,
-                );
-            }
-        }
-
         let active_process_count = loop_bk
             .process_snapshots
             .iter()
@@ -1826,32 +1744,6 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 theme,
             );
             f.render_widget(input_line, chunks[INPUT_CHUNK]);
-
-            if let Some(crate::tui::subagents::RuntimeStartupIntent::Prompt) =
-                &loop_bk.runtime_intent
-            {
-                let box_w = 58u16.min(chunks[0].width.saturating_sub(4));
-                let box_h = 10u16.min(chunks[0].height.max(1));
-                let box_x = chunks[0].x + (chunks[0].width.saturating_sub(box_w)) / 2;
-                let box_y = chunks[0].y + (chunks[0].height.saturating_sub(box_h)) / 3;
-                let box_area = ratatui::layout::Rect {
-                    x: box_x,
-                    y: box_y,
-                    width: box_w,
-                    height: box_h,
-                };
-                f.render_widget(Clear, box_area);
-                f.render_widget(
-                    ratatui::widgets::Paragraph::new(runtime_prompt_lines())
-                        .wrap(ratatui::widgets::Wrap { trim: true })
-                        .block(
-                            ratatui::widgets::Block::default()
-                                .borders(ratatui::widgets::Borders::ALL)
-                                .title("启动本地 Agent Runtime?"),
-                        ),
-                    box_area,
-                );
-            }
 
             if let Some(text) = &popup_stack.runtime_notice_popup {
                 render_runtime_notice_popup(f, text, chunks[0]);
@@ -1994,7 +1886,6 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         workdir: &workdir,
                         process_manager: &process_manager,
                         channels: &channels,
-                        runtime_choice_tx: runtime_choice_tx.as_ref(),
                         layout: &layout,
                         model_state: &mut model_state,
                     },
@@ -3330,8 +3221,6 @@ struct InterceptContext<'a> {
     workdir: &'a std::path::Path,
     process_manager: &'a yi_agent_tools::ProcessManager,
     channels: &'a TuiChannels,
-    runtime_choice_tx:
-        Option<&'a tokio::sync::mpsc::Sender<crate::tui::subagents::RuntimeStartupChoice>>,
     layout: &'a LayoutInfo,
     /// 模型清单状态。向导与选择器都要读它判断撞车/预选，写入后还要重读。
     model_state: &'a mut ModelState,
@@ -3436,7 +3325,6 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
         workdir,
         process_manager,
         channels,
-        runtime_choice_tx,
         layout,
         model_state,
     } = ctx;
@@ -3610,48 +3498,6 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
     // than the nuisance it reports, so the key clears the alert and
     // still reaches the input handling below.
     popup_stack.runtime_notice_popup = None;
-    if let Some(crate::tui::subagents::RuntimeStartupIntent::Prompt) = &loop_bk.runtime_intent {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                persist_runtime_choice(
-                    workdir,
-                    crate::tui::runtime_prefs::RuntimePreference::Always,
-                    history,
-                    layout.chunks[0].width,
-                );
-                if let Some(tx) = &runtime_choice_tx {
-                    let _ = tx.blocking_send(crate::tui::subagents::RuntimeStartupChoice::Start);
-                }
-                loop_bk.runtime_intent = None;
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                persist_runtime_choice(
-                    workdir,
-                    crate::tui::runtime_prefs::RuntimePreference::Never,
-                    history,
-                    layout.chunks[0].width,
-                );
-                if let Some(tx) = &runtime_choice_tx {
-                    let _ = tx.blocking_send(
-                        crate::tui::subagents::RuntimeStartupChoice::ContinueWithoutDelegation,
-                    );
-                }
-                loop_bk.runtime_intent = None;
-            }
-            // Esc means "skip this time"; it must NOT overwrite the
-            // stored preference, so the next launch asks again.
-            KeyCode::Esc => {
-                if let Some(tx) = &runtime_choice_tx {
-                    let _ = tx.blocking_send(
-                        crate::tui::subagents::RuntimeStartupChoice::ContinueWithoutDelegation,
-                    );
-                }
-                loop_bk.runtime_intent = None;
-            }
-            _ => {}
-        }
-        return true;
-    }
     false
 }
 
@@ -5542,39 +5388,6 @@ fn execute_slash_command(
                     }
                 }
                 Err(error) => error,
-            };
-            history.push(HistoryCell::Separator { label: Some(label) }, width);
-            KeyOutcome::None
-        }
-        SlashCommand::Runtime => {
-            use crate::tui::runtime_prefs::{self, RuntimePreference};
-            let label = match crate::tui::slash::parse_runtime_args(args.as_deref().unwrap_or("")) {
-                Ok(crate::tui::slash::RuntimeAction::Status) => {
-                    let current = runtime_prefs::load(workdir);
-                    format!(
-                        "子 Agent runtime 偏好: {}（来源: {}）; 重启后生效",
-                        match current {
-                            RuntimePreference::Ask => "ask",
-                            RuntimePreference::Always => "always",
-                            RuntimePreference::Never => "never",
-                        },
-                        runtime_prefs::preferences_path(workdir).display()
-                    )
-                }
-                Ok(crate::tui::slash::RuntimeAction::Set(pref)) => {
-                    match runtime_prefs::save(workdir, pref) {
-                        Ok(()) => format!(
-                            "已设为 {}（重启后生效）",
-                            match pref {
-                                RuntimePreference::Ask => "ask",
-                                RuntimePreference::Always => "always",
-                                RuntimePreference::Never => "never",
-                            }
-                        ),
-                        Err(error) => format!("无法保存偏好: {error}"),
-                    }
-                }
-                Err(usage) => usage,
             };
             history.push(HistoryCell::Separator { label: Some(label) }, width);
             KeyOutcome::None
@@ -8142,8 +7955,6 @@ mod tests {
             &is_running,
             &source,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             std::env::temp_dir(),
             yi_agent_mcp::McpManager::empty(),
@@ -8231,8 +8042,6 @@ mod tests {
             &is_running,
             &source,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             std::env::temp_dir(),
             yi_agent_mcp::McpManager::empty(),
@@ -8297,8 +8106,6 @@ mod tests {
             &is_running,
             &source,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             std::env::temp_dir(),
             yi_agent_mcp::McpManager::empty(),
@@ -8374,8 +8181,6 @@ mod tests {
             &is_running,
             &source,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             std::env::temp_dir(),
             yi_agent_mcp::McpManager::empty(),
@@ -8510,8 +8315,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -8591,8 +8394,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -8689,8 +8490,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -8812,8 +8611,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -8917,8 +8714,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -9390,8 +9185,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -9705,8 +9498,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -10051,8 +9842,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -10077,69 +9866,6 @@ mod tests {
         // 主 store 的 thread id 与回放 hint 仍是主会话，不是旁支。
         assert_eq!(thread_id, store.thread_id());
         let _ = side_cmd_rx.try_recv();
-    }
-
-    #[test]
-    fn runtime_start_prompt_sends_start_choice_before_accepting_chat_input() {
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
-        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
-        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
-        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-        let (decision_tx, _decision_rx) =
-            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
-        let (runtime_choice_tx, mut runtime_choice_rx) = tokio::sync::mpsc::channel(1);
-        let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let events = ScriptedEvents {
-            events: Rc::new(RefCell::new(vec![
-                Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
-                Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
-            ])),
-        };
-        let project = tempfile::TempDir::new().unwrap();
-
-        let mut title = crate::tui::title::TitleHandle::disabled();
-        run_loop(
-            &mut terminal,
-            &mut agent_rx,
-            &mut HistoryState::new(),
-            &mut InputLine::new(),
-            TuiChannels::from_senders(
-                &input_tx,
-                &interrupt_tx,
-                &kill_tx,
-                &control_tx,
-                &decision_tx,
-            ),
-            &is_running,
-            &events,
-            "test-model",
-            Some(crate::tui::subagents::RuntimeStartupIntent::Prompt),
-            Some(runtime_choice_tx),
-            yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-            project.path().to_path_buf(),
-            yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            &catalog_for_tests(),
-            TuiTheme::DARK,
-            &mut title,
-        )
-        .unwrap();
-
-        assert_eq!(
-            runtime_choice_rx.try_recv().unwrap(),
-            crate::tui::subagents::RuntimeStartupChoice::Start
-        );
-        assert!(
-            input_rx.try_recv().is_err(),
-            "startup choice must not be sent as chat input"
-        );
-        assert_eq!(
-            crate::tui::runtime_prefs::load(project.path()),
-            crate::tui::runtime_prefs::RuntimePreference::Always
-        );
     }
 
     /// The alert must not eat the keystroke that dismisses it. A popup that
@@ -10192,8 +9918,6 @@ mod tests {
             &is_running,
             &events,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -10209,128 +9933,6 @@ mod tests {
             "hi",
             "the dismiss key was swallowed instead of reaching the input line"
         );
-    }
-
-    #[test]
-    fn runtime_start_prompt_can_continue_without_delegation() {
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
-        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
-        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
-        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-        let (decision_tx, _decision_rx) =
-            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
-        let (runtime_choice_tx, mut runtime_choice_rx) = tokio::sync::mpsc::channel(1);
-        let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let events = ScriptedEvents {
-            events: Rc::new(RefCell::new(vec![
-                Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
-                Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
-            ])),
-        };
-        let project = tempfile::TempDir::new().unwrap();
-
-        let mut title = crate::tui::title::TitleHandle::disabled();
-        run_loop(
-            &mut terminal,
-            &mut agent_rx,
-            &mut HistoryState::new(),
-            &mut InputLine::new(),
-            TuiChannels::from_senders(
-                &input_tx,
-                &interrupt_tx,
-                &kill_tx,
-                &control_tx,
-                &decision_tx,
-            ),
-            &is_running,
-            &events,
-            "test-model",
-            Some(crate::tui::subagents::RuntimeStartupIntent::Prompt),
-            Some(runtime_choice_tx),
-            yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-            project.path().to_path_buf(),
-            yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            &catalog_for_tests(),
-            TuiTheme::DARK,
-            &mut title,
-        )
-        .unwrap();
-
-        assert_eq!(
-            runtime_choice_rx.try_recv().unwrap(),
-            crate::tui::subagents::RuntimeStartupChoice::ContinueWithoutDelegation
-        );
-        assert!(
-            input_rx.try_recv().is_err(),
-            "skip choice must not be sent as chat input"
-        );
-        assert_eq!(
-            crate::tui::runtime_prefs::load(project.path()),
-            crate::tui::runtime_prefs::RuntimePreference::Never
-        );
-    }
-
-    #[test]
-    fn escape_skips_runtime_for_this_session_without_persisting() {
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
-        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
-        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
-        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-        let (decision_tx, _decision_rx) =
-            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
-        let (runtime_choice_tx, mut runtime_choice_rx) = tokio::sync::mpsc::channel(1);
-        let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let events = ScriptedEvents {
-            events: Rc::new(RefCell::new(vec![
-                Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
-                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            ])),
-        };
-        let project = tempfile::TempDir::new().unwrap();
-
-        let mut title = crate::tui::title::TitleHandle::disabled();
-        run_loop(
-            &mut terminal,
-            &mut agent_rx,
-            &mut HistoryState::new(),
-            &mut InputLine::new(),
-            TuiChannels::from_senders(
-                &input_tx,
-                &interrupt_tx,
-                &kill_tx,
-                &control_tx,
-                &decision_tx,
-            ),
-            &is_running,
-            &events,
-            "test-model",
-            Some(crate::tui::subagents::RuntimeStartupIntent::Prompt),
-            Some(runtime_choice_tx),
-            yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-            project.path().to_path_buf(),
-            yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            &catalog_for_tests(),
-            TuiTheme::DARK,
-            &mut title,
-        )
-        .unwrap();
-
-        // Session behaviour matches "n": delegation is not enabled this run.
-        assert_eq!(
-            runtime_choice_rx.try_recv().unwrap(),
-            crate::tui::subagents::RuntimeStartupChoice::ContinueWithoutDelegation
-        );
-        // ...but Esc must not write a preference: the next launch asks again.
-        assert!(!crate::tui::runtime_prefs::preferences_path(project.path()).exists());
-        assert!(input_rx.try_recv().is_err());
     }
 
     /// Collects every `Separator` label pushed into history.
@@ -10390,54 +9992,23 @@ mod tests {
         }
     }
 
+    /// 首次启动不再弹「启动本地 Agent Runtime?」对话框：本地子 Agent runtime
+    /// 现在无条件拉起，用户没有可选的分支。
+    ///
+    /// 这条测试同时钉住两件互相依赖的事：
+    /// 1. 输入直接进普通输入行——按 `y` 不会被某个模态吞掉，也不会被当成
+    ///    「启动 runtime」的选择。
+    /// 2. 项目里遗留的 `{"subagent_runtime":"never"}` 被完全忽略，且文件
+    ///    逐字节保持不变（TUI 既不读也不写这段偏好）。
     #[test]
-    fn runtime_start_prompt_is_fully_visible_at_supported_widths() {
-        // (terminal width, requested box width, box height) — 40 exercises
-        // folding of the legend line; 80 covers the common case where the text
-        // fits the box.
-        for (term_w, box_w, box_h) in [(40u16, 58u16, 10u16), (80, 58, 10)] {
-            let backend = TestBackend::new(term_w, 24);
-            let mut terminal = Terminal::new(backend).unwrap();
-            // Mirror the live clamp in `run_loop` (`58.min(width - 4)`): ratatui's
-            // buffer panics ("index outside of buffer") if the rendered area is
-            // wider than the terminal, so a raw 58-wide rect is not a valid model
-            // of a 40-column terminal.
-            let effective_w = box_w.min(term_w.saturating_sub(4));
-            let area = ratatui::layout::Rect::new(0, 0, effective_w, box_h);
-            terminal
-                .draw(|f| {
-                    f.render_widget(
-                        ratatui::widgets::Paragraph::new(runtime_prompt_lines())
-                            .wrap(ratatui::widgets::Wrap { trim: true }),
-                        area,
-                    );
-                })
-                .unwrap();
+    fn launch_has_no_runtime_prompt_and_ignores_legacy_preferences_file() {
+        let project = tempfile::TempDir::new().unwrap();
+        let prefs_dir = project.path().join(".yi-agent");
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        let prefs_path = prefs_dir.join("preferences.json");
+        let legacy = r#"{"subagent_runtime":"never","superpowers_board":true}"#;
+        std::fs::write(&prefs_path, legacy).unwrap();
 
-            let rendered = terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect::<String>();
-            // ratatui paints the second cell of every wide CJK glyph as a blank
-            // continuation cell, so the raw buffer reads "启 动 并 记 住".
-            // Compare glyphs without whitespace: the property under test is that
-            // no glyph is dropped at the right edge, and clipping still removes
-            // one, so the assertion keeps its teeth.
-            let rendered: String = rendered.chars().filter(|c| !c.is_whitespace()).collect();
-
-            // Tail of every selectable option must survive; clipping would drop it.
-            assert!(rendered.contains("启动并记住"), "width {term_w}");
-            assert!(rendered.contains("跳过并记住"), "width {term_w}");
-            assert!(rendered.contains("本次跳过"), "width {term_w}");
-            assert!(rendered.contains("不记住"), "width {term_w}");
-        }
-    }
-
-    #[test]
-    fn disabled_notice_prints_the_reason_into_history_only() {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
@@ -10447,24 +10018,24 @@ mod tests {
         let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
         let (decision_tx, _decision_rx) =
             tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
-        let (runtime_choice_tx, mut runtime_choice_rx) = tokio::sync::mpsc::channel(1);
         let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reason = "已按偏好禁用本地 Agent Runtime";
-        let events = ScriptedEvents {
-            events: Rc::new(RefCell::new(vec![Event::Key(KeyEvent::new(
-                KeyCode::Char('q'),
-                KeyModifiers::CONTROL,
-            ))])),
-        };
-        let project = tempfile::TempDir::new().unwrap();
-        let mut history = HistoryState::new();
+        // `ScriptedEvents` pops from the back, so push the delivery order
+        // reversed: `y`, Enter, then Ctrl+Q.
+        let events = Rc::new(RefCell::new(vec![
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        ]));
+        let source = ScriptedEvents { events };
 
+        let mut history = HistoryState::new();
+        let mut input = InputLine::new();
         let mut title = crate::tui::title::TitleHandle::disabled();
         run_loop(
             &mut terminal,
             &mut agent_rx,
             &mut history,
-            &mut InputLine::new(),
+            &mut input,
             TuiChannels::from_senders(
                 &input_tx,
                 &interrupt_tx,
@@ -10473,14 +10044,8 @@ mod tests {
                 &decision_tx,
             ),
             &is_running,
-            &events,
+            &source,
             "test-model",
-            Some(
-                crate::tui::subagents::RuntimeStartupIntent::DisabledNotice {
-                    reason: reason.to_string(),
-                },
-            ),
-            Some(runtime_choice_tx),
             yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
             project.path().to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -10491,74 +10056,32 @@ mod tests {
         )
         .unwrap();
 
-        // Exactly one line explains why delegation is off for this launch.
-        assert_eq!(separator_labels(&history), vec![reason.to_string()]);
-        // Nothing was asked and nothing was written: a disabled notice is not a
-        // user decision, so it must not touch the stored preference.
-        assert!(runtime_choice_rx.try_recv().is_err());
-        assert!(!crate::tui::runtime_prefs::preferences_path(project.path()).exists());
-        assert!(input_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn auto_start_intent_asks_nothing_and_persists_nothing() {
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
-        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<String>(16);
-        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
-        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-        let (decision_tx, _decision_rx) =
-            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
-        let (runtime_choice_tx, mut runtime_choice_rx) = tokio::sync::mpsc::channel(1);
-        let is_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // A "y" would answer a prompt; AutoStart must never show one, so this key
-        // must stay free for ordinary chat input instead.
-        let events = ScriptedEvents {
-            events: Rc::new(RefCell::new(vec![
-                Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
-                Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
-            ])),
-        };
-        let project = tempfile::TempDir::new().unwrap();
-        let mut history = HistoryState::new();
-
-        let mut title = crate::tui::title::TitleHandle::disabled();
-        run_loop(
-            &mut terminal,
-            &mut agent_rx,
-            &mut history,
-            &mut InputLine::new(),
-            TuiChannels::from_senders(
-                &input_tx,
-                &interrupt_tx,
-                &kill_tx,
-                &control_tx,
-                &decision_tx,
-            ),
-            &is_running,
-            &events,
-            "test-model",
-            Some(crate::tui::subagents::RuntimeStartupIntent::AutoStart),
-            Some(runtime_choice_tx),
-            yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
-            project.path().to_path_buf(),
-            yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            &catalog_for_tests(),
-            TuiTheme::DARK,
-            &mut title,
-        )
-        .unwrap();
-
-        // No dialog, no choice (main.rs pre-seeds `Start`), no notice, no write.
-        let _ = runtime_choice_rx.try_recv();
-        assert!(separator_labels(&history).is_empty());
-        assert!(!crate::tui::runtime_prefs::preferences_path(project.path()).exists());
+        // 1. 渲染缓冲区不该出现启动对话框的标题。
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<Vec<_>>()
+            .join("");
         assert!(
-            input_rx.try_recv().is_err(),
-            "an unsubmitted 'y' must not reach the agent as chat input"
+            !rendered.contains("启动本地 Agent Runtime"),
+            "the startup dialog must be gone: {rendered}"
+        );
+
+        // 2. `y` 走的是普通输入行，被回车一并提交给 agent。
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            "y",
+            "a plain 'y' must reach the input line, not be swallowed by a modal"
+        );
+
+        // 3. 遗留偏好文件一字节都没被动过。
+        assert_eq!(
+            std::fs::read_to_string(&prefs_path).unwrap(),
+            legacy,
+            "the TUI must never rewrite <workdir>/.yi-agent/preferences.json"
         );
     }
 
@@ -10717,8 +10240,6 @@ mod tests {
             &is_running,
             &source,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             std::env::temp_dir(),
             yi_agent_mcp::McpManager::empty(),
@@ -12680,8 +12201,6 @@ mod tests {
             &is_running,
             &source,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             std::env::temp_dir(),
             yi_agent_mcp::McpManager::empty(),
@@ -15152,140 +14671,6 @@ mod tests {
         }
     }
 
-    // ----- /runtime slash command tests -----
-
-    #[test]
-    fn runtime_status_reports_preference_and_its_source_path() {
-        let project = tempfile::TempDir::new().unwrap();
-        let mut history = HistoryState::new();
-        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
-        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
-        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-        let mut queued = crate::tui::queued::DeliveredInterjections::new();
-
-        let outcome = execute_slash_command(
-            SlashCommand::Runtime,
-            None,
-            &mut history,
-            80,
-            &CostTracker::default(),
-            &input_tx,
-            &interrupt_tx,
-            &kill_tx,
-            &control_tx,
-            project.path(),
-            &mut queued,
-            &yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            "test-model",
-            None,
-            &catalog_for_tests(),
-            None,
-            EffortSource::Unset,
-        );
-
-        assert_eq!(outcome, KeyOutcome::None);
-        match history.cells.last().unwrap() {
-            HistoryCell::Separator { label: Some(label) } => {
-                assert!(label.contains("ask"), "missing default value: {label}");
-                assert!(
-                    label.contains("preferences.json"),
-                    "status must name its source file: {label}"
-                );
-            }
-            other => panic!("expected a Separator, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn runtime_set_persists_the_preference_and_reports_it() {
-        let project = tempfile::TempDir::new().unwrap();
-        let mut history = HistoryState::new();
-        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
-        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
-        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-        let mut queued = crate::tui::queued::DeliveredInterjections::new();
-
-        let outcome = execute_slash_command(
-            SlashCommand::Runtime,
-            Some("never".into()),
-            &mut history,
-            80,
-            &CostTracker::default(),
-            &input_tx,
-            &interrupt_tx,
-            &kill_tx,
-            &control_tx,
-            project.path(),
-            &mut queued,
-            &yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            "test-model",
-            None,
-            &catalog_for_tests(),
-            None,
-            EffortSource::Unset,
-        );
-
-        assert_eq!(outcome, KeyOutcome::None);
-        assert_eq!(
-            crate::tui::runtime_prefs::load(project.path()),
-            crate::tui::runtime_prefs::RuntimePreference::Never,
-            "/runtime never must persist"
-        );
-        match history.cells.last().unwrap() {
-            HistoryCell::Separator { label: Some(label) } => assert!(
-                label.contains("never"),
-                "confirmation must name the new value: {label}"
-            ),
-            other => panic!("expected a Separator, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn runtime_rejects_bad_args_with_usage_without_touching_the_file() {
-        let project = tempfile::TempDir::new().unwrap();
-        let mut history = HistoryState::new();
-        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
-        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
-        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
-        let mut queued = crate::tui::queued::DeliveredInterjections::new();
-
-        let outcome = execute_slash_command(
-            SlashCommand::Runtime,
-            Some("sometimes".into()),
-            &mut history,
-            80,
-            &CostTracker::default(),
-            &input_tx,
-            &interrupt_tx,
-            &kill_tx,
-            &control_tx,
-            project.path(),
-            &mut queued,
-            &yi_agent_mcp::McpManager::empty(),
-            &snapshot_for_tests(),
-            "test-model",
-            None,
-            &catalog_for_tests(),
-            None,
-            EffortSource::Unset,
-        );
-
-        assert_eq!(outcome, KeyOutcome::None);
-        assert_eq!(
-            separator_labels(&history),
-            vec!["用法: /runtime [ask|always|never]".to_string()]
-        );
-        assert!(
-            !crate::tui::runtime_prefs::preferences_path(project.path()).exists(),
-            "a rejected argument must not create a preference file"
-        );
-    }
-
     #[test]
     fn route_event_usage_records_to_tracker() {
         let mut registry = RunningTaskRegistry::new();
@@ -15857,8 +15242,6 @@ mod tests {
             &is_running,
             &source,
             "test-model",
-            None,
-            None,
             yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             workdir.to_path_buf(),
             yi_agent_mcp::McpManager::empty(),
@@ -16101,7 +15484,7 @@ mod tests {
             crate::tui::notify::Condition::Unfocused,
             &crate::tui::notify::TerminalEnv::from_process(),
         );
-        let mut bookkeeping = LoopBookkeeping::new(None, &manager, notifier);
+        let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
         let mut history = HistoryState::new();
         let (input, _input_rx) = tokio::sync::mpsc::channel(1);
         let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
@@ -16121,7 +15504,6 @@ mod tests {
                 workdir: dir.path(),
                 process_manager: &manager,
                 channels: &channels,
-                runtime_choice_tx: None,
                 layout: &layout,
                 model_state: &mut state,
             },
@@ -16868,29 +16250,6 @@ mod runtime_restart_notice_tests {
             "the version wrapped onto its own line, away from the remedy it qualifies"
         );
     }
-
-    /// The startup dialog is the only place a first-time user learns what
-    /// happens after pressing `y`. Starting the runtime costs a daemon spawn,
-    /// and a session that cannot start one cannot delegate at all until the
-    /// process is restarted -- so the dialog must say so up front instead of
-    /// leaving the user staring at a bare error afterwards.
-    #[test]
-    fn startup_prompt_states_that_a_restart_is_needed() {
-        let text: String = runtime_prompt_lines()
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            text.contains("重启"),
-            "the dialog never mentions a restart: {text}"
-        );
-    }
 }
 
 /// 终端通知的纯逻辑：事件 → 候选通知、焦点 → 是否发送。
@@ -17063,7 +16422,7 @@ mod notification_tests {
             crate::tui::notify::Condition::Unfocused,
             &crate::tui::notify::TerminalEnv::from_process(),
         );
-        let loop_bk = LoopBookkeeping::new(None, &process_manager, notifier);
+        let loop_bk = LoopBookkeeping::new(&process_manager, notifier);
         (loop_bk, title, probe)
     }
 
