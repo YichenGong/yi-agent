@@ -30,11 +30,12 @@
 - `yi-agent-rs/crates/yi-agent-app-server/src/rpc/thread/content/meta_cache.rs` — `list_dir` 排序、测试
 - `yi-agent-rs/crates/yi-agent-app-server/src/server/thread_index.rs` — `collect_pinned` 排序、`thread_summary_json_with_status` 出 `last_input_at`
 - `yi-agent-rs/crates/yi-agent-app-server/src/server/turn/mod.rs` — `prepare_turn_core` 落盘
+- `yi-agent-rs/crates/yi-agent-app-server/src/server/driver/launcher.rs` — 组长热路径 `deliver_to_lead` 补落盘
 - `yi-agent-rs/crates/yi-agent-app-server/src/rpc/turn.rs` — `turn/interject` 落盘
 - `yi-agent-rs/crates/yi-agent-app-server/src/server/turn/start.rs` — `ThreadMeta` 字面量补字段
-- 其余 `ThreadMeta` 字面量（`lead.rs` / `lead_memory.rs` / `lead_index.rs` / `side_cold/tests.rs` / `side_conversation/*/tests.rs` / `session_driver_tests.rs` / `server/tests/*.rs` / `yi-agent/src/resume.rs` / `yi-agent/src/session_store.rs` / `protocol.rs`）— 机械补 `last_input_at: 0`
+- 其余 `ThreadMeta` 字面量（`lead.rs` / `lead_memory.rs` / `lead_index.rs` / `side_cold/tests.rs` / `side_conversation/*/tests.rs` / `session_driver_tests.rs` / `server/tests/*.rs` / `yi-agent/src/resume.rs` / `yi-agent/src/session_store.rs`）— 机械补 `last_input_at: 0`
 - `desktop/src/lib/protocol.ts` — `ThreadSummary.last_input_at`
-- `desktop/src/hooks/useNotificationRouter.ts` — `turn/started` 重拉、`running` 放宽
+- `desktop/src/hooks/useNotificationRouter.ts` — `running` 放宽
 - `desktop/src/App.tsx` — `send` 成功后重拉
 - `desktop/src/components/ThreadSidebar.tsx` — 时间标签口径（2 处调用点）
 - `docs/project-management/yi-agent-app-server.md`、`docs/project-management/desktop.md` — 登记
@@ -151,7 +152,7 @@ Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib --no-run 2>&1 | 
 
 对输出的每一处 `missing field 'last_input_at'`，在其 `ThreadMeta { ... }` 字面量里 `last_completed_at:` 之后补 `last_input_at: 0,`。
 
-**以编译器报错为准，不要凭本清单的记忆（行号会漂）。** 需要改的文件（`grep -rl "last_completed_at: 0" crates/` 的实际结果，共 16 个）：
+**以编译器报错为准，不要凭本清单的记忆（行号会漂）。** 需要改的文件（`grep -rl "last_completed_at: 0" crates/` 的实际结果，共 17 个）：
 
 ```
 crates/yi-agent-app-server/src/thread_store.rs            # 生产 2 处 + 测试夹具多处
@@ -645,10 +646,11 @@ cd .. && git add -A && git commit -m "feat(app-server): add ThreadStore::mark_in
 
 ---
 
-### Task 6: 在 `prepare_turn_core` 里落盘（三条起轮路径的唯一汇聚点）
+### Task 6: 在 `prepare_turn_core` 与组长热路径 `deliver_to_lead` 里落盘
 
 **Files:**
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/server/turn/mod.rs:270-280`
+- Modify: `yi-agent-rs/crates/yi-agent-app-server/src/server/driver/launcher.rs:639-667`
 - Test: `yi-agent-rs/crates/yi-agent-app-server/src/server/tests/turn.rs`
 
 **Interfaces:**
@@ -720,23 +722,26 @@ async fn a_finished_turn_does_not_bump_last_input_at() {
         .as_i64()
         .expect("stamped at turn start");
 
-    // 同一轮继续读到 `turn/completed`，再等落盘彻底完成——不能另起一轮
-    // （那会撞 `TurnInProgress`，且新的一轮本该再写一次排序键）。
+    // 同一轮继续读到 `turn/completed`，再轮询等落盘彻底完成——不能另起一轮
+    // （那会撞 `TurnInProgress`，且新的一轮本该再写一次排序键），也不用固定 sleep。
     h.read_until_turn_completed().await;
-    // `turn/completed` 先于 `persist_and_finish_turn` 的 `touch` 与
-    // `mark_turn_completed`，故要给它跑完的时间窗口再看盘。
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let deadline = std::time::Instant::now() + EVENT_WAIT;
+    let after = loop {
+        let meta = read_meta(dir.path(), &tid);
+        if meta["last_completed_at"].as_i64().unwrap_or(0) > 0 {
+            break meta;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn must finish persisting last_completed_at within EVENT_WAIT: {meta}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
 
-    let after = read_meta(dir.path(), &tid);
     assert_eq!(
         after["last_input_at"].as_i64(),
         Some(at_input),
         "finishing a turn must not move the ordering key: {after}"
-    );
-    // 反向确认这一轮确实跑完了（否则上面的断言只是「还没结束」的假绿）。
-    assert!(
-        after["last_completed_at"].as_i64().unwrap_or(0) > 0,
-        "the turn must actually have finished: {after}"
     );
 
     h.shutdown().await;
@@ -796,6 +801,36 @@ Expected: `turn_started_arrives_after_last_input_at_is_persisted` FAIL（`last_i
     }
 ```
 
+- [ ] **Step 3b: 补组长热路径 `deliver_to_lead`（`launcher.rs:639-667`）**
+
+`deliver_to_lead` 在组长已在线时直接 `session.prompt_tx.send(...)` 返回，绕过 `prepare_turn_core`。
+把 `launcher.rs:663-666` 的：
+
+```rust
+            return match send {
+                Ok(()) => Ok(target.thread_id),
+                Err(_) => Err(anyhow::anyhow!("lead driver is gone")),
+            };
+```
+
+改成：
+
+```rust
+            return match send {
+                Ok(()) => {
+                    // 组长热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
+                    if let Err(e) = session.store.mark_input(&target.thread_id) {
+                        eprintln!(
+                            "[app-server] failed to record last_input_at for {}: {e}",
+                            target.thread_id
+                        );
+                    }
+                    Ok(target.thread_id)
+                }
+                Err(_) => Err(anyhow::anyhow!("lead driver is gone")),
+            };
+```
+
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib turn_started_arrives_after_last_input_at_is_persisted a_finished_turn_does_not_bump_last_input_at`
@@ -835,7 +870,7 @@ cd .. && git add -A && git commit -m "feat(app-server): stamp last_input_at in p
 ```rust
 /// 中途追加也是「用户输入」，同样要把会话顶到最前。
 ///
-/// `turn/interject` 不开新轮、不发 `turn/started`，前端那两处刷新触发都覆盖不到
+/// `turn/interject` 不开新轮、不发 `turn/started` 也不重推 `running`，前端只靠 `send` 成功分支重拉；
 /// 它——只有服务端这个写入点能让它参与排序。删掉本次落盘即红。
 #[tokio::test(flavor = "multi_thread")]
 async fn interjecting_records_last_input_at() {
@@ -1105,13 +1140,10 @@ async fn list_all_orders_by_last_input_at() {
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib list_all_reports_last_input_at list_all_orders_by_last_input_at`
 
-Expected: 两条都 FAIL。
+Expected:
 
-- `list_all_reports_last_input_at`：`watermark_of` 在 `find_listed(...)["last_input_at"]` 上 panic（字段还不存在）。
-- `list_all_orders_by_last_input_at`：两条 meta 的 `updated_at` 与 `last_input_at` 先后相反，旧排序（按 `updated_at`）给出 `["thread-old-input", "thread-fresh-input"]`，断言 `pos(fresh) < pos(old)` 不成立。
-
-> 第二条是**确定性**构造（直接落两条 meta，不靠两轮的时间间隔），所以它必须红。
-> 若它意外通过了，说明 `meta_cache` 的排序已被别处改过——回去核对 Task 3，不要放宽断言。
+- `list_all_reports_last_input_at`：FAIL，`watermark_of` 在 `find_listed(...)["last_input_at"]` 上 panic（字段尚未经 wire 输出）。
+- `list_all_orders_by_last_input_at`：PASS（`meta_cache::list_dir` 的排序已在 Task 3 改完，本条是 `thread/listAll` 端到端顺序回归断言，不要求此处先红）。
 
 - [ ] **Step 3: 加 wire 字段**
 
@@ -1269,10 +1301,10 @@ git add -A && git commit -m "feat(desktop): show last_input_at in the sidebar ro
 
 ---
 
-### Task 10: 前端三处列表刷新触发
+### Task 10: 前端两处列表刷新触发
 
 **Files:**
-- Modify: `desktop/src/hooks/useNotificationRouter.ts:207-219`（放宽 running 条件）、`turn/started` 分支
+- Modify: `desktop/src/hooks/useNotificationRouter.ts:207-219`（放宽 running 条件）
 - Modify: `desktop/src/App.tsx:3486-3491`（`send` 成功分支）
 - Test: `desktop/src/hooks/useNotificationRouter.test.ts`、`desktop/src/App.test.tsx`
 
@@ -1315,23 +1347,12 @@ git add -A && git commit -m "feat(desktop): show last_input_at in the sidebar ro
 并把 `harness()` 的返回值（`:88`）改成 `return { trace, railStore, handlers, connection, client, router, sess };`
 （`WorkspaceGroup` / `ThreadSummary` 从 `../lib/protocol` 导入，若该文件尚未导入则补上 type import）。
 
-然后在文件里插入两个用例：
+然后在文件里插入用例：
 
 ```ts
-  it("re-lists threads when a turn starts", () => {
-    const { handlers, sess } = harness();
-
-    handlers.notification!({
-      method: "turn/started",
-      params: { thread_id: "t1", turn_id: "turn-1" },
-    });
-
-    expect(sess.refreshThreads).toHaveBeenCalled();
-  });
-
   /**
-   * 驱动/看板轮不发 `turn/started`（投递不是客户端请求），只恒推
-   * `thread/status/updated(running)`。旧条件要求「该 thread 还不在列表里」，
+   * 任何端发起 `turn/start` 或看板驱动轮启动时，服务端都会经 `Delivery::List`
+   * 全端推 `thread/status/updated(running)`。旧条件要求「该 thread 还不在列表里」，
    * 于是已知会话起轮时不重拉——顺序滞后到 turn/completed。
    */
   it("re-lists threads when a known thread starts running", () => {
@@ -1351,25 +1372,11 @@ git add -A && git commit -m "feat(desktop): show last_input_at in the sidebar ro
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cd desktop && npx vitest run src/hooks/useNotificationRouter.test.ts -t "re-lists threads"`
+Run: `cd desktop && npx vitest run src/hooks/useNotificationRouter.test.ts -t "re-lists threads when a known thread starts running"`
 
-Expected: 两条都 FAIL（`refreshThreads` 未被调用）。
+Expected: FAIL（`refreshThreads` 未被调用）。
 
-- [ ] **Step 3: 加 `turn/started` 重拉**
-
-在 `useNotificationRouter.ts` 里、`thread/groupsChanged` 分支（`:330-333`）之后插入：
-
-```ts
-        if (n.method === "turn/started") {
-          // 有一轮开跑 ⇒ 这一行刚刚被用户（或驱动方）投递了输入，侧栏顺序已变。
-          // `turn/started` 是 `Delivery::Content`（按订阅过滤），所以这里只覆盖
-          // 「正在看这个会话的客户端」；本端发送后的重拉在 App 的 `send` 里。
-          void sess.refreshThreads();
-          return;
-        }
-```
-
-- [ ] **Step 4: 放宽 `running` 的重拉条件**
+- [ ] **Step 3: 放宽 `running` 的重拉条件**
 
 把 `useNotificationRouter.ts:207-219` 的：
 
@@ -1395,30 +1402,30 @@ Expected: 两条都 FAIL（`refreshThreads` 未被调用）。
           // 起轮即重拉：**所有**客户端都会收到这条帧（`Delivery::List`），
           // 而侧栏顺序的键是「用户最后一次输入」，起轮正是它变化的时刻。
           //
-          // 这里刻意不再要求「该 thread 还不在列表里」：驱动/看板轮不发
-          // `turn/started`，只有这条帧能覆盖它们；而 `thread/listAll` 走
-          // `ThreadMetaCache`（按 mtime+len 命中），未变更的 meta 不读盘，
-          // 每次起轮多一次拉取的代价可接受。
+          // 不再要求「该 thread 还不在列表里」：看板/远端起轮时 `turn/started`
+          // 按订阅过滤（`Delivery::Content`），只有这条帧能全端覆盖；也刻意不在
+          // `turn/started` 上重复触发（否则一次发送并发打出多余请求，且绝不能在
+          // `turn/started` 上提前 return 跳过 `store.applyNotification`）。
+          // `thread/listAll` 走 `ThreadMetaCache`（按 mtime+len 命中），代价可接受。
           void sess.refreshThreads();
         }
 ```
 
-- [ ] **Step 5: 跑路由测试确认通过**
+- [ ] **Step 4: 跑路由测试确认通过**
 
 Run: `cd desktop && npx vitest run src/hooks/useNotificationRouter.test.ts`
 
 Expected: PASS 全部。
 
-- [ ] **Step 6: 写 App 层的发送后重拉测试**
+- [ ] **Step 5: 写 App 层的发送后重拉测试（成功重拉 + 失败不重拉）**
 
 在 `App.test.tsx` 里、`still uses turn/start when the thread is idle` 之后插入：
 
 ```tsx
   /**
-   * 发完消息立刻重排：不等 `turn/completed`，也不等 `turn/started` 的订阅。
-   *
-   * 服务端在 `prepare_turn_core` 里就落了盘，响应返回时新顺序已可读。
-   * 这里用「发送前后 `thread/listAll` 的请求数递增」来钉住。
+   * 发完消息立刻重排：不等 `turn/completed`，也不依赖 `running` 通知
+   * （`turn/interject` 时会话已在 running，不再重推）。
+   * 服务端在 `prepare_turn_core` / `turn/interject` 里就落了盘，响应返回时新顺序已可读。
    */
   it("re-lists threads right after a successful send", async () => {
     render(<App />);
@@ -1438,18 +1445,40 @@ Expected: PASS 全部。
     );
     await waitFor(() => expect(listAllCount()).toBeGreaterThan(before));
   });
+
+  it("does not re-list threads when send fails", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    const origRequest = clients[0].request.bind(clients[0]);
+    clients[0].request = async (method: string, params?: unknown) => {
+      if (method === "turn/start") throw { code: -32010, message: "turn in progress" };
+      return origRequest(method, params);
+    };
+    const listAllCount = () =>
+      clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+
+    const before = listAllCount();
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+
+    await waitFor(() => expect(screen.getByText(/turn in progress/i)).toBeTruthy());
+    expect(listAllCount()).toBe(before);
+  });
 ```
 
 > 计数照抄本文件既有写法（`:974` 用 `clients[0].requests.filter((r) => r.method === "thread/listAll").length`），
 > 不要新造 helper。
 
-- [ ] **Step 7: 跑确认失败**
+- [ ] **Step 6: 跑确认失败**
 
 Run: `cd desktop && npx vitest run src/App.test.tsx -t "re-lists threads right after a successful send"`
 
 Expected: FAIL。
 
-- [ ] **Step 8: 在 `send` 成功分支加重拉**
+- [ ] **Step 7: 在 `send` 成功分支加重拉**
 
 把 `App.tsx:3486-3491` 的：
 
@@ -1467,21 +1496,21 @@ Expected: FAIL。
         // 成功才清空该会话的待发附件（本地路径），服务端已把它们落库。
         setPending((prev) => ({ ...prev, [id]: [] }));
         if (store.peek(id)?.draft === text) store.setDraft(id, "");
-        // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` 里
-        // 就落了盘，此刻重拉即读到新顺序。不依赖 `turn/completed`（那要等整轮
-        // 跑完），也不依赖 `turn/started` 通知（`turn/interject` 根本不发）。
+        // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` /
+        // `turn/interject` 里就落了盘，此刻重拉即读到新顺序（尤其 `turn/interject`
+        // 时会话已在 running，不再重推 `thread/status/updated`）。
         void sess.refreshThreads();
         force(v => v + 1);
         return true;
 ```
 
-- [ ] **Step 9: 跑测试确认通过**
+- [ ] **Step 8: 跑测试确认通过**
 
-Run: `cd desktop && npx vitest run src/App.test.tsx -t "re-lists threads right after a successful send"`
+Run: `cd desktop && npx vitest run src/App.test.tsx -t "re-lists threads right after a successful send|does not re-list threads when send fails"`
 
-Expected: PASS。
+Expected: PASS 2 tests。
 
-- [ ] **Step 10: 提交**
+- [ ] **Step 9: 提交**
 
 ```bash
 git add -A && git commit -m "feat(desktop): re-list threads as soon as a turn starts"
@@ -1545,7 +1574,7 @@ Expected: 23 项全绿。
 在 `docs/project-management/desktop.md` 插入对应 `[x]` 条目，覆盖：
 
 - `ThreadSummary.last_input_at`（可选，`0`/缺失回落 `updated_at`，用 `||` 不用 `??`）
-- 三处刷新：`send` 成功、`turn/started`、`thread/status/updated(running)`（说明后者是全端覆盖驱动轮的唯一触发）
+- 两处刷新：`send` 成功、`thread/status/updated(running)`（说明后者是全端覆盖远端/驱动轮的触发，刻意不在 `turn/started` 上重复触发）
 - 侧栏时间标签改口径（`sidebarAge(t)` 两处调用点）
 - 判据：`npx vitest run src/hooks/useNotificationRouter.test.ts src/components/ThreadSidebar.test.tsx src/App.test.tsx && npx tsc --noEmit`
 
@@ -1570,10 +1599,10 @@ git add -A && git commit -m "docs: record last_input_at sidebar ordering"
 | §4.1 新字段 | Task 1 |
 | §4.2 排序收敛（三处） | Task 2、3、4 |
 | §4.3 `mark_input` | Task 5 |
-| §5.1 `prepare_turn_core` 写入点 | Task 6 |
+| §5.1 `prepare_turn_core` + 组长热路径写入点 | Task 6 |
 | §5.2 `turn/interject` 写入点 | Task 7 |
 | §5.3 刻意不动 | Task 1 Step 5 注释、Task 11 Step 5 文档 |
-| §5.4 前端三处刷新 | Task 10 |
+| §5.4 前端两处刷新 | Task 10 |
 | §5.5 时间标签 | Task 9 |
 | §6 wire 与类型 | Task 8、Task 9 Step 3 |
 | §7 已知限制 | Task 11 Step 5、6 文档 |

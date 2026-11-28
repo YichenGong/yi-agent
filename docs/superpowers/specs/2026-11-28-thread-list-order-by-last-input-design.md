@@ -62,11 +62,12 @@ out.sort_by(|a, b| {
 
 `ThreadStore::list()`（`thread_store.rs:1065-1069`）另有一份同形排序。**只改其中一份，桌面主列表完全不受影响**——这正是本设计最容易踩空的地方。两份都必须改用同一个排序键定义。
 
-### 3.2 【必须修正】看板/插件驱动的轮不发 `turn/started`
+### 3.2 【必须修正】`turn/started` 按订阅过滤，且组长热路径绕过 `prepare_turn_core`
 
-`turn/started` 是 `Delivery::Content`（`protocol.rs:831` 的 `_ => Delivery::Content`），按会话订阅过滤；且驱动路径（`server/driver/launcher.rs:534` 附近注释）**刻意不发** `turn/started`——投递不是客户端请求，不编造开始事件。
+核对源码发现两处与初始假设不符的事实：
 
-因此「等 `turn/started` 再重拉」只覆盖 RPC 轮的订阅方。但驱动轮会恒推 `thread/status/updated(Running)`（`Delivery::List`，`protocol.rs:815`），`useNotificationRouter.ts:209-219` 已有一条「未知 thread + running ⇒ 重拉」的逻辑，只是被「未知」这个条件限制住了。要覆盖驱动轮，需要放宽该条件（见 §5.4）。
+1. **`turn/started` 无法覆盖未订阅客户端与组长投递。** 看板/插件的 `prepare_and_deliver`（`launcher.rs:511-540`）实际上会发 `turn/started` 和 `thread/status/updated(Running)`，真正刻意不发 `turn/started`（也不发 `status`）的是组长投递 `deliver_to_lead`（`launcher.rs:614-616`、`:798`）。但即便看板发了 `turn/started`，它属于 `Delivery::Content`（`protocol.rs:831`），按会话订阅过滤——没打开该会话的客户端根本收不到。而 `thread/status/updated(Running)` 是 `Delivery::List`（`protocol.rs:815`）全端推送，`useNotificationRouter.ts:209-219` 已有一条「未知 thread + running ⇒ 重拉」，放宽去掉「未知」限制即可全端覆盖所有 `turn/start` 与看板驱动轮，且不需要再对 `turn/started` 重复触发（见 §5.4）。
+2. **组长热路径绕过 `prepare_turn_core`。** `deliver_to_lead` 在组长已在线（warm，`launcher.rs:639-667`）时直接 `session.prompt_tx.send(...)` 并返回，只有冷启动（`:786`）才走 `prepare_turn_core`。按方案 B「任何一轮开跑都算」，warm 路径必须在 `send` 成功后补记 `mark_input`（见 §5.1）。
 
 ### 3.3 【必须记录】新增字段会让 40 处 `ThreadMeta` 字面量构造编译失败
 
@@ -130,9 +131,9 @@ pub fn mark_input(&self, id: &str) -> io::Result<Option<i64>> { /* 同 mark_turn
 
 ## 5. 写入点与刷新点
 
-### 5.1 写入点 1：`prepare_turn_core`
+### 5.1 写入点 1：`prepare_turn_core` + 组长热路径 `deliver_to_lead`
 
-这是 `turn/start`（RPC）、看板 `launch`、组长投递三条起轮路径的**唯一汇聚点**（调用点：`server/turn/mod.rs:419`、`server/driver/launcher.rs:474`、`:786`）。
+`prepare_turn_core` 是 `turn/start`（RPC）、看板 `launch`、组长**冷启动**投递的汇聚点（调用点：`server/turn/mod.rs:419`、`server/driver/launcher.rs:474`、`:786`）。
 
 落点必须在**占住 `active_turn_id` 之后**（`server/turn/mod.rs:278`），理由有二：
 
@@ -154,7 +155,9 @@ if let Err(e) = store.mark_input(&thread_id) {
 }
 ```
 
-同步落盘（`update_meta_with` 内部就是 `std::fs` 阻塞 IO，与既有 `touch` / `rename` 一致），**在任何帧发出之前**完成。因此 RPC 路径上「客户端收到 `turn/started` 再重拉」必然读到新顺序。
+同步落盘（`update_meta_with` 内部就是 `std::fs` 阻塞 IO，与既有 `touch` / `rename` 一致），**在任何帧发出之前**完成。因此 RPC 路径上「客户端收到 `turn/started` / `thread/status/updated(running)` 或响应后再重拉」必然读到新顺序。
+
+**组长热路径补充（`launcher.rs:639-667`）：** 组长已在线时 `deliver_to_lead` 直接 `session.prompt_tx.send(...)`，不走 `prepare_turn_core`。按方案 B「任何一轮开跑都算」，在 `send` 返回 `Ok(())` 之后同样调用 `session.store.mark_input(&target.thread_id)`（写失败记 stderr、不阻断投递）。
 
 ### 5.2 写入点 2：`turn/interject` 投递成功之后
 
@@ -178,22 +181,23 @@ if let Some(session) = state.threads.get(&thread_id)
 - `updated_at` 的刷新点全部保留（改名、换模型、回合开始、回合结束）。它的「最近活跃」语义仍被 `lead_loop`（`lead_loop.rs:48` 的 `max_by_key(|s| s.updated_at)`）与其它读取方使用。
 - 置顶分区仍以 `pin_seq` 第一优先。
 - 未读判定仍是 `last_completed_at > last_read_at`。
-- `thread/start` 建 meta 时不写 `last_input_at`（新会话建完立刻会走首轮 `prepare_turn_core`，那时写；建 meta 那一刻用户还没输入任何东西）。
+- `thread/start` 建 meta 时不写 `last_input_at`（建 meta 那一刻用户还没输入任何东西；`last_input_at == 0` 会经 `sort_key()` 回落到 `updated_at = now`，因此新建空会话仍排在最前，首轮 `prepare_turn_core` 时再正式写入）。
 
-### 5.4 前端：三处刷新触发
+### 5.4 前端：两处刷新触发
 
-**(a) 本端发送成功后立即重拉。** `desktop/src/App.tsx:3486-3491` 的 `send` 成功分支加一次 `void sess.refreshThreads()`。放在这里而不是等通知，是因为：
+**(a) 本端发送成功后立即重拉。** `desktop/src/App.tsx:3486-3491` 的 `send` 成功分支加一次 `void sess.refreshThreads()`。放在这里是因为：
 
-- 服务端 `mark_input` 在 `prepare_turn_core` 里就落了盘，响应返回时已可读到新顺序；
-- `turn/interject` 不发 `turn/started`，只有这条路径能覆盖它。
+- 服务端 `mark_input` 在 `prepare_turn_core` / `turn/interject` 里就落了盘，响应返回时已可读到新顺序；
+- `turn/interject` 往在途回合追加时会话已经是 `running`，不再推送 `thread/status/updated(running)`，只有发送成功分支能覆盖它；
+- 发送失败（如 `turn_in_progress`）不进入该分支，不会白拉列表。
 
-**(b) `turn/started` 到达时重拉。** 覆盖「另一端订阅着这个会话时发消息」的情形（`Delivery::Content` 按订阅过滤，所以只有正在看这个会话的客户端会收到）。加在 `useNotificationRouter.ts` 的公共分支。
+**(b) 放宽 `thread/status/updated(running)` 的重拉条件。** 把 `useNotificationRouter.ts:209-219` 现有的「**未知** thread + running ⇒ 重拉」放宽为「running ⇒ 重拉」，即删掉那两个 `!sess.groupsRef.current.some(...)` / `!sess.pinnedRef.current.some(...)` 条件。`thread/status/updated` 是 `Delivery::List` 全端推送，既覆盖「另一端发起 `turn/start`」，也覆盖「看板/插件驱动轮（即使当前未订阅该会话）」。
 
-**(c) 放宽 `thread/status/updated(running)` 的重拉条件。** 这是为看板/驱动轮补的：驱动轮不发 `turn/started`，但恒推 `running`。把 `useNotificationRouter.ts:209-219` 现有的「**未知** thread + running ⇒ 重拉」放宽为「running ⇒ 重拉」，即删掉那两个 `!sess.groupsRef.current.some(...)` / `!sess.pinnedRef.current.some(...)` 条件。
+**刻意不另加 `turn/started` 重拉：** 凡发 `turn/started` 的路径（`start_turn_core_inner` 与 `launcher::prepare_and_deliver`）紧跟着都会发 `thread/status/updated(Running)`，再在 `turn/started` 上加重拉完全冗余，还会导致本端一次发送并发打出 3 次 `thread/listAll`（`refreshThreads` 无 in-flight 合并）。同时注意 `turn/started` 在 `useNotificationRouter.ts` 里必须继续走到 `store.applyNotification(n)`（`session.ts:899` 靠它置 `turnActive = true`），绝不能提前 `return`。
 
-代价是每次起轮多一次 `thread/listAll`。可接受：`listAll` 走 `ThreadMetaCache`（按 `(mtime, len)` 命中缓存，`meta_cache.rs:36-42`），未变更的 meta 不读盘；且起轮频率远低于内容帧频率。
+代价是每次起轮多一次 `thread/listAll`（本端 `turn/start` 时 (a) 与 (b) 各触发一次；远端或驱动轮只触发 (b) 一次）。可接受：`listAll` 走 `ThreadMetaCache`（按 `(mtime, len)` 命中缓存，`meta_cache.rs:36-42`），未变更的 meta 不读盘；且起轮频率远低于内容帧频率。
 
-> 若担心抖动，可退化为只保留 (a) + (b)，把 (c) 留作后续。但那样「看板/驱动轮」这一支的顺序仍会滞后到 `turn/completed`，与本设计的第 1 条目标只覆盖一半。**推荐保留 (c)**。
+> 若后续需要进一步消除本端 `turn/start` 时 (a)+(b) 的双触发，可在 `useSessionState.ts` 给 `refreshThreads` 加 in-flight 合并，或把 (a) 收窄到 `method === "turn/interject"`。本次保持简单直接。
 
 ### 5.5 前端：相对时间标签改用同一口径
 
@@ -216,9 +220,10 @@ sidebarAge(at)
 
 ## 7. 已知限制（如实记录）
 
-1. **未订阅该会话的客户端，顺序滞后到 `turn/completed`。** 按 §5.4 的 (b)(c)：本端发消息立刻重排（(a)）；订阅着该会话的远端靠 `turn/started`（(b)）；任何端起轮都恒推 `running`，故 (c) 生效后**所有在线端**都会在起轮瞬间重拉——实际上 (c) 补上了跨端。前提是 `thread/status/updated` 恒推（`Delivery::List` 已确认）。
+1. **组长投递与远端 `turn/interject` 的即时重排。** 按 §5.4 的 (a)(b)：本端发消息（含 `turn/interject`）靠 (a) 立刻重排；远端 `turn/start` 与看板驱动轮恒推 `thread/status/updated(running)`（`Delivery::List`），靠 (b) 全端即时重排。唯独「组长投递（不推 `status`）」与「远端 `turn/interject`（已在 `running`，不重推 `status`）」在其他端会滞后到 `turn/completed`（不新增 wire 通知是既定非目标）。
 2. **同一轮内不会二次重排。** `last_input_at` 只在输入时刻写一次，回合结束的 `touch` 不再影响排序。这正是「钉住回合结束不再重排」的测试判据。
 3. **`lead_index::list_summaries` 会跟着变。** 它直接调 `store.list()`（`lead_index.rs:156`），因此组长看到的「我手下有谁」顺序也会变成按输入时间——与侧栏一致，不视为回归（§4.2 已把定义收敛到一处，这是预期的连带效果）。若日后需要保留活跃度排序，应显式改那一处调用，不能在 `list()` 里分叉。
+4. **跨 worktree 折拢的看板驱动会话（`cards`）暂不跨目录混排。** `build_list_all_response`（`list_all.rs:182-201`）按工作区目录遍历顺序收集 `cards` 并 `append` 到 `plain` 之后，单个 worktree 内已按 `sort_key()` 排序，但不同卡片 worktree 折拢进同一项目组时仍保持目录顺序。本次不改该折拢结构。
 
 ## 8. 测试判据（TDD，先红后绿）
 
@@ -261,10 +266,9 @@ sidebarAge(at)
 
 | 测试 | 说明 |
 |---|---|
-| `useNotificationRouter.test.ts`：`re-lists threads when a turn starts` | 收到 `turn/started` ⇒ `refreshThreads` 被调用（§5.4 b）。 |
-| 同上：`re-lists threads when a known thread starts running` | 收到已知 thread 的 `thread/status/updated(running)` ⇒ 重拉（§5.4 c，回退「未知」条件即红）。 |
-| `App.test.tsx`：`re-lists threads right after a successful send` | `turn/start` 成功 ⇒ `thread/listAll` 被再次请求；失败（`turn_in_progress`）则**不**重拉。 |
-| `ThreadSidebar.test.tsx`：`prefers last_input_at for the row timestamp` | 同一行 `updated_at=1000`、`last_input_at=9000`（相对时间不同档），断言显示的是后者；`last_input_at` 缺省/0 时回落 `updated_at`。 |
+| `useNotificationRouter.test.ts`：`re-lists threads when a known thread starts running` | 收到已知 thread 的 `thread/status/updated(running)` ⇒ 重拉（§5.4 b，回退「未知」条件即红）。 |
+| `App.test.tsx`：`re-lists threads right after a successful send` | `turn/start` 成功 ⇒ `thread/listAll` 被再次请求；失败（如 `turn_in_progress`）则**不**重拉（§5.4 a）。 |
+| `ThreadSidebar.test.tsx`：`prefers last_input_at for the row age` | 同一行 `updated_at` 与 `last_input_at` 相对时间不同档，断言显示后者；`last_input_at` 缺省/0 时回落 `updated_at`。 |
 
 ## 9. 验收命令
 
@@ -284,4 +288,4 @@ npx tsc --noEmit
 ## 10. 文档同步
 
 - `docs/project-management/yi-agent-app-server.md`：登记 `ThreadMeta.last_input_at` / `ThreadMeta::sort_key()` / `ThreadStore::mark_input` / 三处排序收敛 / 两个写入点。
-- `docs/project-management/desktop.md`：登记三处刷新触发（send 成功、`turn/started`、`running` 放宽）与侧栏时间标签改口径。
+- `docs/project-management/desktop.md`：登记两处刷新触发（send 成功、`running` 放宽）与侧栏时间标签改口径。
