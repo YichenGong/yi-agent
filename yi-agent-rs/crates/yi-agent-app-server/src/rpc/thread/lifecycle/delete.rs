@@ -251,7 +251,7 @@ pub(crate) async fn handle(
                 None => json!({}),
             };
             write_response(state.hub, state.client, ok_response(id, body)).await?;
-            // 真正删掉了才广播。本臂此前有四个早返回（scope / 缺 threadId /
+            // 真正删掉了才广播。本臂此前有五类早返回（scope / 缺 threadId /
             // 未知会话 / `needs_confirmation` / 中断或删盘失败），它们都走不到这里
             // ——那正是「被拒绝的删除不该让所有端白拉一次列表」的保证。
             let _ = write_notification(state.hub, &Notification::ListChanged {}).await;

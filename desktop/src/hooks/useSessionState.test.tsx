@@ -73,4 +73,52 @@ describe("useSessionState view anchors", () => {
     act(() => result.current.forgetView("t1"));
     expect(result.current.anchorFor("t1")).toBeUndefined();
   });
+
+  it("coalesces concurrent refreshThreads calls on the same client, then allows a new call after completion", async () => {
+    let resolveFirst!: (value: unknown) => void;
+    let resolveSecond!: (value: unknown) => void;
+    const request = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise((done) => { resolveFirst = done; }))
+      .mockImplementationOnce(() => new Promise((done) => { resolveSecond = done; }));
+    const client = { request } as unknown as RpcClient;
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => client,
+        store: new ThreadStore(),
+        force: vi.fn(),
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: null,
+        pairingVersion: 0,
+      }),
+    );
+
+    let p1!: Promise<unknown>;
+    let p2!: Promise<unknown>;
+    act(() => {
+      p1 = result.current.refreshThreads();
+      p2 = result.current.refreshThreads();
+    });
+    // 发起端写 RPC 后的主动刷新与广播回来的 thread/listChanged 撞在一起时，只发一次 listAll。
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(p1).toBe(p2);
+
+    await act(async () => {
+      resolveFirst({ groups: [{ workspace: "/a", exists: true, threads: [] }], pinned: [] });
+      await Promise.all([p1, p2]);
+    });
+
+    // 上一轮完成后，新的刷新必须正常发出第二次请求。
+    let p3!: Promise<unknown>;
+    act(() => {
+      p3 = result.current.refreshThreads();
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveSecond({ groups: [{ workspace: "/b", exists: true, threads: [] }], pinned: [] });
+      await p3;
+    });
+    expect(result.current.groups).toEqual([{ workspace: "/b", exists: true, threads: [] }]);
+  });
 });
