@@ -4658,3 +4658,74 @@ async fn a_finished_turn_does_not_bump_last_input_at() {
 
     h.shutdown().await;
 }
+
+/// 中途追加也是「用户输入」，同样要把会话顶到最前。
+///
+/// `turn/interject` 不开新轮、不发 `turn/started` 也不重推 `running`，前端只靠 `send` 成功分支重拉；
+/// 它——只有服务端这个写入点能让它参与排序。删掉本次落盘即红。
+#[tokio::test(flavor = "multi_thread")]
+async fn interjecting_records_last_input_at() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let provider = Arc::new(GatedToolProvider {
+        conversation_calls: AtomicUsize::new(0),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        later_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // `gated_lead_factory` 只做一件事：把 provider 包进
+    // `build_test_agent_with_provider`。名字带 lead 但逻辑与组长无关，直接复用，
+    // 不另写一个同形闭包。
+    let mut h = Harness::with_config(
+        cfg,
+        gated_lead_factory(Arc::clone(&provider)),
+        PERMISSION_TIMEOUT,
+    );
+    let tid = start_thread(&mut h).await;
+
+    // 起一轮并等它进到 provider 调用（即 `active_turn_id` 已占、turn 在跑）。
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 820, "method": "turn/start",
+            "params": { "threadId": tid, "input": [{ "type": "text", "text": "first" }] },
+        })
+        .to_string(),
+    )
+    .await;
+    let _ = read_notification(&mut h, "turn/started").await;
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the turn must reach the provider");
+
+    let before = read_meta(dir.path(), &tid)["last_input_at"]
+        .as_i64()
+        .expect("stamped by turn/start");
+    // 让时间戳确实能前进：毫秒精度下同一次 tick 内两次写入可能相等。
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 821, "method": "turn/interject",
+            "params": { "threadId": tid, "input": [{ "type": "text", "text": "mid" }] },
+        })
+        .to_string(),
+    )
+    .await;
+    let accepted = read_response(&mut h, 821).await;
+    assert!(
+        accepted.get("error").is_none(),
+        "the interjection must be accepted: {accepted}"
+    );
+
+    let after = read_meta(dir.path(), &tid)["last_input_at"]
+        .as_i64()
+        .expect("still stamped");
+    assert!(
+        after > before,
+        "an interjection is user input and must advance the ordering key: {after} <= {before}"
+    );
+
+    provider.release.notify_waiters();
+    h.shutdown().await;
+}
