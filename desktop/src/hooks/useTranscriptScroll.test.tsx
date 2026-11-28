@@ -143,3 +143,151 @@ describe("useTranscriptScroll: owner 稳定性", () => {
     expect(result.current.isFollowing()).toBe(true);
   });
 });
+
+describe("useTranscriptScroll: 上滑防颤抖与 ResizeObserver 增量观察", () => {
+  it("用户上滑后再执行 planLayout（无上方位移）不得把 scrollTop 拽回旧位置", () => {
+    const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "t1" }));
+    const { el, state } = mount(result.current, {
+      scrollHeight: 6000,
+      clientHeight: 400,
+      scrollTop: 5000,
+    });
+    // 给容器放两条带几何坐标的消息行（jsdom 下手动 mock getBoundingClientRect）。
+    el.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 400, left: 0, right: 600, width: 600, height: 400 }) as DOMRect;
+    const row = document.createElement("div");
+    row.dataset.itemId = "m-100";
+    row.getBoundingClientRect = () =>
+      ({
+        top: 4990 - state.scrollTop,
+        bottom: 5090 - state.scrollTop,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 100,
+      }) as DOMRect;
+    el.appendChild(row);
+
+    // 建立初始非贴底状态和 lastLayout(scrollTop=5000)。
+    act(() => {
+      result.current.releaseFollow();
+      result.current.planLayout();
+    });
+    expect(state.scrollTop).toBe(5000);
+
+    // 用户向上滑动 80px 到 4920。
+    act(() => {
+      state.scrollTop = 4920;
+    });
+    scroll(el);
+
+    // 紧接着一次 planLayout（例如渲染/观察器触发），内容未位移，不能把用户拽回 5000。
+    let written: number | null = null;
+    act(() => {
+      written = result.current.planLayout();
+    });
+    expect(written).toBeNull();
+    expect(state.scrollTop).toBe(4920);
+  });
+
+  it("重渲染时 ResizeObserver 不全量 disconnect/re-observe，且忽略初始基线回调", () => {
+    const origRO = globalThis.ResizeObserver;
+    const origRAF = globalThis.requestAnimationFrame;
+    const observeCalls: Element[] = [];
+    const unobserveCalls: Element[] = [];
+    let disconnectCount = 0;
+    let roCallback: ResizeObserverCallback | null = null;
+
+    class FakeRO implements ResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        roCallback = cb;
+      }
+      observe(target: Element) {
+        observeCalls.push(target);
+        // 模拟浏览器规范：每次 observe 都会触发一次初始回调。
+        roCallback?.(
+          [
+            {
+              target,
+              contentRect: { height: 100, width: 600 } as DOMRectReadOnly,
+            } as unknown as ResizeObserverEntry,
+          ],
+          this,
+        );
+      }
+      unobserve(target: Element) {
+        unobserveCalls.push(target);
+      }
+      disconnect() {
+        disconnectCount += 1;
+      }
+    }
+
+    let layoutChangeCount = 0;
+    globalThis.ResizeObserver = FakeRO;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      const { result, rerender } = renderHook(
+        ({ tick }: { tick: number }) => {
+          void tick;
+          return useTranscriptScroll({
+            ownerKey: "t1",
+            onLayoutChange: () => {
+              layoutChangeCount += 1;
+            },
+          });
+        },
+        { initialProps: { tick: 0 } },
+      );
+
+      const { el } = mount(result.current, {
+        scrollHeight: 3000,
+        clientHeight: 400,
+        scrollTop: 500,
+      });
+      const row = document.createElement("div");
+      row.dataset.itemId = "m-1";
+      el.appendChild(row);
+
+      // 第一次渲染让新行进入观察集合。
+      rerender({ tick: 1 });
+      const observeAfterFirst = observeCalls.length;
+      const disconnectAfterFirst = disconnectCount;
+      // 首次 observe 只是建立基线，不应触发 onLayoutChange。
+      expect(layoutChangeCount).toBe(0);
+
+      // 节点集合不变的普通重渲染：不应 disconnect，也不应重复 observe 已有节点。
+      rerender({ tick: 2 });
+      expect(disconnectCount).toBe(disconnectAfterFirst);
+      expect(observeCalls.length).toBe(observeAfterFirst);
+      expect(layoutChangeCount).toBe(0);
+
+      // 当行高度真实变化（例如图片迟到/工具卡展开）时，必须触发 onLayoutChange。
+      act(() => {
+        roCallback?.(
+          [
+            {
+              target: row,
+              contentRect: { height: 240, width: 600 } as DOMRectReadOnly,
+            } as unknown as ResizeObserverEntry,
+          ],
+          {} as ResizeObserver,
+        );
+      });
+      expect(layoutChangeCount).toBe(1);
+
+      // 卸载行后应 unobserve 而不是全量 disconnect。
+      row.remove();
+      rerender({ tick: 3 });
+      expect(unobserveCalls).toContain(row);
+      expect(disconnectCount).toBe(disconnectAfterFirst);
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      globalThis.requestAnimationFrame = origRAF;
+    }
+  });
+});
