@@ -1822,6 +1822,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 if in_side { &side_session.input } else { input },
                 loop_bk.pending_quit,
                 chunks[INPUT_CHUNK].width,
+                chunks[INPUT_CHUNK].height,
                 theme,
             );
             f.render_widget(input_line, chunks[INPUT_CHUNK]);
@@ -6320,6 +6321,7 @@ fn build_input_line_with(
     input: &InputLine,
     pending_quit: bool,
     area_width: u16,
+    area_height: u16,
     theme: TuiTheme,
 ) -> Paragraph<'static> {
     let prefix = Span::styled(
@@ -6339,12 +6341,35 @@ fn build_input_line_with(
         ]))
         .style(Style::new().bg(theme.input_bg).fg(theme.fg));
     }
-    let lines = wrap_input_buffer(&input.buffer, input.cursor, &prefix, area_width);
-    let mut padded = Vec::with_capacity(lines.len() + 2);
+    let (lines, cursor_row) =
+        wrap_input_buffer_with_cursor(&input.buffer, input.cursor, &prefix, area_width);
+    let visible_rows = area_height.saturating_sub(INPUT_CARD_PADDING * 2).max(1) as usize;
+    let window = visible_input_window(&lines, cursor_row, visible_rows);
+    let mut padded = Vec::with_capacity(window.len() + 2);
     padded.push(Line::from(""));
-    padded.extend(lines);
+    padded.extend(window.iter().cloned());
     padded.push(Line::from(""));
     Paragraph::new(Text::from(padded)).style(Style::new().bg(theme.input_bg).fg(theme.fg))
+}
+
+/// Slice `lines` to at most `visible_rows` so the row holding `cursor_row` is
+/// always inside the rendered window.
+///
+/// When the wrapped input exceeds the card's text viewport, anchoring the
+/// window to `cursor_row` scrolls earlier lines off the top as the user types
+/// at the bottom, and scrolls back up when the cursor moves toward the start.
+fn visible_input_window<'a>(
+    lines: &'a [Line<'static>],
+    cursor_row: usize,
+    visible_rows: usize,
+) -> &'a [Line<'static>] {
+    if lines.len() <= visible_rows || visible_rows == 0 {
+        return lines;
+    }
+    let clamped_cursor = cursor_row.min(lines.len().saturating_sub(1));
+    let start = (clamped_cursor + 1).saturating_sub(visible_rows);
+    let end = (start + visible_rows).min(lines.len());
+    &lines[start..end]
 }
 
 /// Number of terminal lines the input card occupies, including its two padding
@@ -6444,6 +6469,18 @@ fn wrap_input_buffer(
     prefix: &Span<'static>,
     area_width: u16,
 ) -> Vec<Line<'static>> {
+    wrap_input_buffer_with_cursor(buffer, cursor, prefix, area_width).0
+}
+
+/// Like [`wrap_input_buffer`], also returning the 0-based wrapped row index
+/// containing `cursor` so the input card can scroll its viewport to keep the
+/// cursor visible.
+fn wrap_input_buffer_with_cursor(
+    buffer: &str,
+    cursor: usize,
+    prefix: &Span<'static>,
+    area_width: u16,
+) -> (Vec<Line<'static>>, usize) {
     let first_avail = (area_width as usize)
         .saturating_sub(INPUT_PREFIX_WIDTH)
         .max(1);
@@ -6456,55 +6493,68 @@ fn wrap_input_buffer(
 
     // Helper to build spans for a chunk of text, applying cursor_style to the
     // character at the cursor byte offset if it falls within this chunk.
-    // Returns a Vec of spans (without prefix — caller adds prefix).
-    let build_spans = |text: &str, chunk_start: usize| -> Vec<Span<'static>> {
-        // Note: an empty chunk still needs the cursor render below, so a blank
-        // line (or the position after a trailing '\n') can show it.
-        // Find if cursor is within this chunk
-        // Cursor byte offset relative to chunk start
-        let cursor_rel = cursor.checked_sub(chunk_start);
-        match cursor_rel {
-            Some(rel) if rel <= text.len() => {
-                // Cursor is at or after chunk start, within or at end of text.
-                // If rel == text.len(), cursor is at end — we need a cursor
-                // on the "empty" position after last char. We render a space
-                // with cursor style.
-                let before = &text[..rel];
-                let after = &text[rel..];
-                if after.is_empty() {
-                    // Cursor at end of text: render text normally, then a
-                    // cursor-styled space to show the cursor position.
-                    vec![
-                        Span::raw(before.to_string()),
-                        Span::styled(" ", cursor_style),
-                    ]
-                } else {
-                    // Cursor is on the first char of `after`
-                    let (cursor_char, rest) = after
-                        .char_indices()
-                        .next()
-                        .map(|(i, c)| (&after[..i + c.len_utf8()], &after[i + c.len_utf8()..]))
-                        .unwrap_or(("", after));
-                    vec![
-                        Span::raw(before.to_string()),
-                        Span::styled(cursor_char.to_string(), cursor_style),
-                        Span::raw(rest.to_string()),
-                    ]
+    // Returns `(spans, contains_cursor)` (without prefix — caller adds prefix).
+    //
+    // `is_segment_end` distinguishes a soft-wrapped chunk from the last chunk
+    // of a newline-delimited segment: when `cursor == chunk_start + text.len()`
+    // at a soft wrap boundary, the cursor belongs to the first char of the
+    // *next* wrapped row rather than rendering a duplicate cursor at the end of
+    // this row.
+    let build_spans =
+        |text: &str, chunk_start: usize, is_segment_end: bool| -> (Vec<Span<'static>>, bool) {
+            // Note: an empty chunk still needs the cursor render below, so a blank
+            // line (or the position after a trailing '\n') can show it.
+            // Cursor byte offset relative to chunk start
+            let cursor_rel = cursor.checked_sub(chunk_start);
+            match cursor_rel {
+                Some(rel) if rel < text.len() || (is_segment_end && rel == text.len()) => {
+                    // Cursor is at or after chunk start, within or (at segment end)
+                    // right after text.
+                    let before = &text[..rel];
+                    let after = &text[rel..];
+                    if after.is_empty() {
+                        // Cursor at end of text: render text normally, then a
+                        // cursor-styled space to show the cursor position.
+                        (
+                            vec![
+                                Span::raw(before.to_string()),
+                                Span::styled(" ", cursor_style),
+                            ],
+                            true,
+                        )
+                    } else {
+                        // Cursor is on the first char of `after`
+                        let (cursor_char, rest) = after
+                            .char_indices()
+                            .next()
+                            .map(|(i, c)| (&after[..i + c.len_utf8()], &after[i + c.len_utf8()..]))
+                            .unwrap_or(("", after));
+                        (
+                            vec![
+                                Span::raw(before.to_string()),
+                                Span::styled(cursor_char.to_string(), cursor_style),
+                                Span::raw(rest.to_string()),
+                            ],
+                            true,
+                        )
+                    }
+                }
+                _ => {
+                    // Cursor not in this chunk
+                    (vec![Span::raw(text.to_string())], false)
                 }
             }
-            _ => {
-                // Cursor not in this chunk
-                vec![Span::raw(text.to_string())]
-            }
-        }
-    };
+        };
 
     // Empty buffer: show the cursor at position 0 as a styled space.
     if buffer.is_empty() {
-        return vec![Line::from(vec![
-            prefix.clone(),
-            Span::styled(" ", cursor_style),
-        ])];
+        return (
+            vec![Line::from(vec![
+                prefix.clone(),
+                Span::styled(" ", cursor_style),
+            ])],
+            0,
+        );
     }
     // Split by explicit newlines first: a pasted multi-line block used to be
     // one span holding raw '\n's, which renders as a single over-wide (and
@@ -6518,6 +6568,7 @@ fn wrap_input_buffer(
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut cursor_row: Option<usize> = None;
     for (seg_start, segment) in raw_lines {
         let mut current = String::new();
         let mut current_width = 0usize;
@@ -6534,7 +6585,10 @@ fn wrap_input_buffer(
             };
             if current_width + ch_width > avail && !current.is_empty() {
                 let chunk = std::mem::take(&mut current);
-                let spans = build_spans(&chunk, chunk_start);
+                let (spans, has_cursor) = build_spans(&chunk, chunk_start, false);
+                if has_cursor {
+                    cursor_row = Some(lines.len());
+                }
                 let mut all_spans = if lines.is_empty() {
                     vec![prefix.clone()]
                 } else {
@@ -6550,7 +6604,10 @@ fn wrap_input_buffer(
         }
         // Push the segment's final chunk, even when empty, so blank lines and
         // the trailing cursor position survive.
-        let spans = build_spans(&current, chunk_start);
+        let (spans, has_cursor) = build_spans(&current, chunk_start, true);
+        if has_cursor {
+            cursor_row = Some(lines.len());
+        }
         let mut all_spans = if lines.is_empty() {
             vec![prefix.clone()]
         } else {
@@ -6564,7 +6621,8 @@ fn wrap_input_buffer(
         let all_spans = vec![prefix.clone(), Span::styled(" ", cursor_style)];
         lines.push(Line::from(all_spans));
     }
-    lines
+    let resolved_cursor_row = cursor_row.unwrap_or_else(|| lines.len().saturating_sub(1));
+    (lines, resolved_cursor_row)
 }
 
 #[cfg(test)]
@@ -11027,8 +11085,8 @@ mod tests {
     #[test]
     fn input_card_uses_input_bg() {
         let input = InputLine::new();
-        let dark = build_input_line_with(&input, false, 40, TuiTheme::DARK);
-        let light = build_input_line_with(&input, false, 40, TuiTheme::LIGHT);
+        let dark = build_input_line_with(&input, false, 40, 3, TuiTheme::DARK);
+        let light = build_input_line_with(&input, false, 40, 3, TuiTheme::LIGHT);
         // The card is three rows: padding / text / padding. Render the whole
         // card so the padding rows are inspected too, not just the text row.
         let area = ratatui::layout::Rect::new(0, 0, 40, 3);
@@ -11058,7 +11116,7 @@ mod tests {
     fn input_card_pads_one_blank_row_each_side() {
         let mut input = InputLine::new();
         input.insert_str("hello");
-        let paragraph = build_input_line_with(&input, false, 20, TuiTheme::DARK);
+        let paragraph = build_input_line_with(&input, false, 20, 3, TuiTheme::DARK);
         let area = ratatui::layout::Rect::new(0, 0, 20, 3);
         let mut buf = ratatui::buffer::Buffer::empty(area);
         ratatui::widgets::Widget::render(paragraph, area, &mut buf);
@@ -11104,7 +11162,7 @@ mod tests {
     #[test]
     fn pending_quit_keeps_the_three_row_card() {
         let input = InputLine::new();
-        let light = build_input_line_with(&input, true, 40, TuiTheme::LIGHT);
+        let light = build_input_line_with(&input, true, 40, 3, TuiTheme::LIGHT);
         let area = ratatui::layout::Rect::new(0, 0, 40, 3);
         let mut buf = ratatui::buffer::Buffer::empty(area);
         ratatui::widgets::Widget::render(light, area, &mut buf);
@@ -11127,6 +11185,176 @@ mod tests {
         assert!(hint.contains("再按Ctrl+C退出"), "{hint:?}");
         // Padding cells inherit the paragraph foreground, not the hint's `warn`.
         assert_eq!(buf[(39, 0)].fg, TuiTheme::LIGHT.fg);
+    }
+
+    /// When wrapped input exceeds `INPUT_MAX_TEXT_LINES` and the cursor is at
+    /// the bottom, the input card must scroll down so the cursor row and the
+    /// bottom lines remain visible, while preserving both top and bottom
+    /// padding rows.
+    #[test]
+    fn long_multiline_input_scrolls_to_keep_cursor_at_bottom_visible() {
+        let mut input = InputLine::new();
+        // 10 explicit lines -> exceeds INPUT_MAX_TEXT_LINES (6).
+        let text = (1..=10)
+            .map(|i| format!("line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        input.insert_str(&text);
+        assert_eq!(input.cursor, input.buffer.len());
+
+        let width = 30u16;
+        let card_height = INPUT_MAX_TEXT_LINES + INPUT_CARD_PADDING * 2;
+        let paragraph = build_input_line_with(&input, false, width, card_height, TuiTheme::DARK);
+        let area = ratatui::layout::Rect::new(0, 0, width, card_height);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(paragraph, area, &mut buf);
+
+        let rows: Vec<String> = (0..card_height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+
+        // Top and bottom padding rows must remain blank.
+        assert_eq!(rows[0], "", "top padding row must stay blank: {rows:?}");
+        assert_eq!(
+            rows[(card_height - 1) as usize],
+            "",
+            "bottom padding row must stay blank: {rows:?}"
+        );
+        // The last 6 lines (line-05 .. line-10) must be visible, and line-01..04 scrolled off.
+        assert_eq!(rows[1], "line-05", "visible window top: {rows:?}");
+        assert_eq!(rows[6], "line-10", "visible window bottom: {rows:?}");
+    }
+
+    /// When the cursor moves back to the start of a long multiline input, the
+    /// viewport must scroll back up so the cursor and the top `"> "` prefix
+    /// are visible again.
+    #[test]
+    fn long_multiline_input_scrolls_up_when_cursor_moves_to_top() {
+        let mut input = InputLine::new();
+        let text = (1..=10)
+            .map(|i| format!("line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        input.insert_str(&text);
+        input.cursor = 0; // Home / Ctrl+A
+
+        let width = 30u16;
+        let card_height = INPUT_MAX_TEXT_LINES + INPUT_CARD_PADDING * 2;
+        let paragraph = build_input_line_with(&input, false, width, card_height, TuiTheme::DARK);
+        let area = ratatui::layout::Rect::new(0, 0, width, card_height);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(paragraph, area, &mut buf);
+
+        let rows: Vec<String> = (0..card_height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+
+        assert_eq!(rows[0], "", "top padding row must stay blank: {rows:?}");
+        assert_eq!(
+            rows[(card_height - 1) as usize],
+            "",
+            "bottom padding row must stay blank: {rows:?}"
+        );
+        assert_eq!(
+            rows[1], "> line-01",
+            "cursor at top shows line-01: {rows:?}"
+        );
+        assert_eq!(rows[6], "line-06", "bottom of top window: {rows:?}");
+    }
+
+    /// Soft-wrapped single long line (> 6 wrapped rows) also scrolls to keep
+    /// the typed tail and cursor visible, and moving the cursor into the middle
+    /// keeps the cursor row inside the visible window.
+    #[test]
+    fn long_wrapped_input_keeps_cursor_row_visible() {
+        let mut input = InputLine::new();
+        // Width 12: first row fits 10 chars, continuation rows fit 12 chars.
+        // 10 + 9*12 = 118 chars -> 10 wrapped rows, with distinct tail "TAIL".
+        let text = format!("{}{}", "a".repeat(114), "TAIL");
+        input.insert_str(&text);
+
+        let width = 12u16;
+        let card_height = INPUT_MAX_TEXT_LINES + INPUT_CARD_PADDING * 2;
+        let paragraph = build_input_line_with(&input, false, width, card_height, TuiTheme::DARK);
+        let area = ratatui::layout::Rect::new(0, 0, width, card_height);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(paragraph, area, &mut buf);
+
+        let rows: Vec<String> = (0..card_height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+
+        assert_eq!(rows[0], "");
+        assert_eq!(rows[(card_height - 1) as usize], "");
+        assert!(
+            rows.iter().any(|r| r.contains("TAIL")),
+            "tail of long wrapped input must be visible: {rows:?}"
+        );
+
+        // Move cursor to the middle (row index 4: after 10 + 3*12 = 46 chars)
+        // and verify a REVERSED cursor cell is actually rendered inside the card.
+        input.cursor = 50;
+        let mid_paragraph =
+            build_input_line_with(&input, false, width, card_height, TuiTheme::DARK);
+        let mut mid_buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(mid_paragraph, area, &mut mid_buf);
+        let has_cursor = (1..card_height - 1)
+            .any(|y| (0..width).any(|x| mid_buf[(x, y)].modifier.contains(Modifier::REVERSED)));
+        assert!(
+            has_cursor,
+            "cursor must remain visible when moved to middle"
+        );
+    }
+
+    /// Even on a very short terminal where `chunks[INPUT_CHUNK].height` is
+    /// smaller than `INPUT_MAX_TEXT_LINES + 2`, the visible text window follows
+    /// the actual allocated card height instead of assuming 6 rows.
+    #[test]
+    fn input_scroll_respects_actual_allocated_height() {
+        let mut input = InputLine::new();
+        let text = (1..=8)
+            .map(|i| format!("row-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        input.insert_str(&text);
+
+        let width = 20u16;
+        // Allocated height = 4 -> 2 text rows + 2 padding rows.
+        let card_height = 4u16;
+        let paragraph = build_input_line_with(&input, false, width, card_height, TuiTheme::DARK);
+        let area = ratatui::layout::Rect::new(0, 0, width, card_height);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(paragraph, area, &mut buf);
+
+        let rows: Vec<String> = (0..card_height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+
+        assert_eq!(rows, vec!["", "row-7", "row-8", ""]);
     }
 
     /// Whole-frame acceptance: with the light theme, no cell may be painted with
