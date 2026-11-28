@@ -182,4 +182,39 @@ describe("sessionCache", () => {
     expect(byWs("/a")).toBe(600);   // 新的全留
     expect(byWs("/b")).toBe(400);   // 老的只留 400
   });
+
+  it("caps by last_input_at when present, falling back to updated_at for legacy entries", () => {
+    const s = memStorage();
+    // 1000 条旧会话：模型刚跑完（updated_at 很高），但用户很久没说话（last_input_at 很早）。
+    const stale = Array.from({ length: 1000 }, (_, i) => ({
+      ...thread(`old-${i}`),
+      updated_at: 90_000 + i,
+      last_input_at: 1_000 + i,
+    }));
+    // 刚发过消息的新会话：updated_at 仍低，但 last_input_at 最新 ⇒ 必须留进缓存。
+    const fresh = {
+      ...thread("fresh-input"),
+      updated_at: 5_000,
+      last_input_at: 50_000,
+    };
+    // 旧 meta（last_input_at === 0）：回落 updated_at（60_000 > stale 的 1_000..1_999）⇒ 也必须留进缓存。
+    const legacy = {
+      ...thread("legacy-zero"),
+      updated_at: 60_000,
+      last_input_at: 0,
+    };
+    writeListCache(
+      s,
+      [{ workspace: "/w", exists: true, threads: [...stale, fresh, legacy] }],
+      [],
+      null,
+    );
+    const raw = JSON.parse(s.map.get(THREAD_LIST_CACHE_KEY)!);
+    const ids: string[] = raw.groups[0].threads.map((t: ThreadSummary) => t.thread_id);
+    expect(ids).toHaveLength(1000);
+    expect(ids).toContain("fresh-input");
+    expect(ids).toContain("legacy-zero");
+    expect(ids).not.toContain("old-0");
+    expect(ids).not.toContain("old-1");
+  });
 });

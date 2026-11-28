@@ -589,7 +589,8 @@ impl ThreadStore {
             last_read_at: 0,
             last_completed_at: 0,
             // 新会话的用户输入时间为空：策略同 `last_completed_at`——不继承源会话的
-            // 「最后一次说话」，新会话在用户第一次对它说话前不参与排序。
+            // 「最后一次说话」；在用户第一次对它说话前，`sort_key()` 会回落到
+            // `updated_at`（即 `now`），让刚 fork 出来的会话先排在最前便于立即找到。
             last_input_at: 0,
         };
         // 路径重写与目录复制必须一起做：只复制不改引用，工具按旧路径读不到文件。
