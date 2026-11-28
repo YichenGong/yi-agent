@@ -78,11 +78,16 @@ function IslandRoot() {
   const collapseTimer = useRef<number | null>(null);
   // `ResizeObserver` 的回调闭包里要看到**最新**阶段，但观察器只该挂一次。
   // 用 ref 转一手，避免每次阶段变化都重建观察器（重建会丢一帧的观测）。
+  //
+  // 为什么放 `useLayoutEffect` 而不是渲染期直接赋值：渲染期写 ref 在并发渲染下
+  // 不安全（一次被放弃的渲染也可能已经把 ref 改掉，观察器随后会读到那个没提交
+  // 的阶段）。layout effect 只在提交后运行，读到的值一定与 DOM 一致。
   const phaseRef = useRef<IslandPhase>("hidden");
-  phaseRef.current = phase;
-  // 同上：观察器只挂一次，却要在回调里读到最新刘海几何。
   const screenRef = useRef<ScreenNotchInfo>(DEFAULT_SCREEN_NOTCH);
-  screenRef.current = screen;
+  useLayoutEffect(() => {
+    phaseRef.current = phase;
+    screenRef.current = screen;
+  }, [phase, screen]);
 
   const empty = islandModelIsEmpty(model);
   // 两个展开驱动源取并集：悬停或自动 peek，任一为真就展开。

@@ -769,6 +769,31 @@ describe("DynamicIsland 刘海形态", () => {
     expect(onEnd).toHaveBeenCalledTimes(1);
   });
 
+  it("ignores transitionend bubbling up from a descendant while collapsing", () => {
+    // `transitionend` 会冒泡。岛体的 width/border-radius 过渡结束也会冒到根节点
+    // 的 handler 上；不筛 `target` 就会在子元素先结束时提前缩窗，把根节点还没
+    // 跑完的宽度动画裁掉（真实表现是收起动画「跳」一下）。
+    // 这条断言在没有 `event.target !== event.currentTarget` 判断时必红：用岛体
+    // 派发事件，根节点 handler 会收到同一次冒泡。
+    const onEnd = vi.fn();
+    render(
+      <DynamicIsland
+        model={mixed}
+        now={NOW}
+        onOpen={() => {}}
+        screen={MBP14}
+        phase="collapsing"
+        onCollapseTransitionEnd={onEnd}
+      />,
+    );
+    fireEvent.transitionEnd(screen.getByTestId("island-body"));
+    expect(onEnd).not.toHaveBeenCalled();
+
+    // 同一阶段里根节点自己结束时仍然要通知，否则收起根本落不了地。
+    fireEvent.transitionEnd(screen.getByTestId("island-root"));
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
   it("forwards hover enter and leave from the island root", () => {
     // 悬停是展开的主驱动源之一（spec §4.1）：必须在根节点上就能收到，而不是
     // 只有某一条内部行可悬停。缺这一条时「移入不展开」不会让任何断言变红。

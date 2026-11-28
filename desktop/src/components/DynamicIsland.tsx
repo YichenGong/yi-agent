@@ -90,9 +90,14 @@ export function DynamicIsland({
       style={{ width: rootWidth, transition: rootTransition }}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
-      onTransitionEnd={() => {
+      onTransitionEnd={(event) => {
         // 只有「正在收回」才把动画结束当成缩窗信号；展开/静止态的过渡结束
         // 不应该通知任何人（父组件据此决定是否缩原生窗口）。
+        //
+        // 必须确认事件发自根节点本身：`transitionend` 会**冒泡**，岛体的
+        // width / border-radius 过渡结束同样会冒到这里来。不筛 `target` 的话，
+        // 子元素先结束时就会提前缩窗，把还没跑完的根节点宽度动画裁掉。
+        if (event.target !== event.currentTarget) return;
         if (phase === "collapsing") onCollapseTransitionEnd?.();
       }}
     >
