@@ -2,7 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import islandHtml from "../../../island.html?raw";
 
-import { parseTheme, resolveTheme, SYSTEM_LIGHT_QUERY, THEME_STORAGE_KEY } from "../theme";
+import { parseTheme, resolveTheme, THEME_STORAGE_KEY } from "../theme";
+import {
+  inlineHeadScripts,
+  matchMediaFor,
+  runScriptSource,
+  scriptDecision,
+} from "../antiFlashTestHarness";
 
 /**
  * 浮窗首帧防闪。
@@ -16,38 +22,6 @@ import { parseTheme, resolveTheme, SYSTEM_LIGHT_QUERY, THEME_STORAGE_KEY } from 
  * 不复制不重写，所以改坏那份 HTML 本用例即红。它此前不存在，正是「主窗口改成
  * 跟随系统、浮窗的脚本还停在只有 light」这种错位能溜过去的原因。
  */
-function inlineHeadScripts(htmlText: string): string[] {
-  return [...htmlText.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
-}
-
-/** 只认浅色查询的 matchMedia 实现；`light` 决定 `matches`。 */
-function matchMediaFor(light: boolean) {
-  return (query: string) => ({
-    matches: query === SYSTEM_LIGHT_QUERY ? light : false,
-    media: query,
-  });
-}
-
-/**
- * 用给定环境执行真实脚本源码。
- *
- * 必须显式注入 `window`：jsdom 在追加 inline script 时用**自己的 vm realm**，
- * 那里看不到 `vi.stubGlobal` 打的补丁（`antiFlash.test.ts` 里有同样的记录）。
- */
-function runScriptSource(source: string, windowStub: unknown): void {
-  const run = new Function(
-    "window",
-    "localStorage",
-    "document",
-    `"use strict";\n${source}`,
-  );
-  run(windowStub, localStorage, document);
-}
-
-/** 脚本只把 <html> 标成 light，其余一律保持 CSS 默认的深色。 */
-function scriptDecision(): "light" | "dark" {
-  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
-}
 
 const STORED_VALUES: Array<string | null> = [
   "light",

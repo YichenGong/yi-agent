@@ -143,6 +143,35 @@ describe("watchSystemTheme", () => {
     expect(remove).toHaveBeenCalledTimes(1);
   });
 
+  it("supports the legacy addListener/removeListener API and falls back to mql.matches", () => {
+    // 老 WebKit 没有 addEventListener，且回调可能不带 event；两条边界一起钉住。
+    let handler: ((event?: { matches: boolean }) => void) | null = null;
+    const remove = vi.fn();
+    let currentMatches = false;
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      get matches() {
+        return currentMatches;
+      },
+      media: query,
+      addListener: (cb: (event?: { matches: boolean }) => void) => {
+        handler = cb;
+      },
+      removeListener: remove,
+    }));
+
+    const seen: string[] = [];
+    const stop = watchSystemTheme((resolved) => seen.push(resolved));
+
+    expect(handler).not.toBeNull();
+    currentMatches = true;
+    handler!();
+    handler!({ matches: false });
+    expect(seen).toEqual(["light", "dark"]);
+
+    stop();
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
   it("is a no-op cleanup where matchMedia is unavailable", () => {
     expect(typeof window.matchMedia).toBe("undefined");
     const stop = watchSystemTheme(() => {

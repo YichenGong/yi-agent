@@ -72,8 +72,9 @@ export function watchSystemTheme(
     return () => {};
   }
   const mql = window.matchMedia(SYSTEM_LIGHT_QUERY);
-  const handler = (event: MediaQueryListEvent) => {
-    onChange(event.matches ? "light" : "dark");
+  const handler = (event?: MediaQueryListEvent) => {
+    const isLight = event?.matches ?? mql.matches;
+    onChange(isLight ? "light" : "dark");
   };
   // 老 WebKit 只有 `addListener`：两条路都留着，返回的清理函数与订阅方式配对。
   if (typeof mql.addEventListener === "function") {

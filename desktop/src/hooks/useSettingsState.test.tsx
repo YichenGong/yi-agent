@@ -162,42 +162,34 @@ describe("useSettingsState theme", () => {
   it("follows the system appearance live while the preference is auto", () => {
     const system = systemAppearance(false);
     vi.stubGlobal("matchMedia", system.matchMedia);
-    try {
-      mount();
-      expect(document.documentElement.dataset.theme).toBe("dark");
+    mount();
+    expect(document.documentElement.dataset.theme).toBe("dark");
 
-      system.set(true);
-      expect(document.documentElement.dataset.theme).toBe("light");
+    system.set(true);
+    expect(document.documentElement.dataset.theme).toBe("light");
 
-      system.set(false);
-      expect(document.documentElement.dataset.theme).toBe("dark");
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    system.set(false);
+    expect(document.documentElement.dataset.theme).toBe("dark");
   });
 
   it("stops following the system once the user pins dark or light", () => {
     const system = systemAppearance(true);
     vi.stubGlobal("matchMedia", system.matchMedia);
-    try {
-      const hook = mount();
-      expect(document.documentElement.dataset.theme).toBe("light");
+    const hook = mount();
+    expect(document.documentElement.dataset.theme).toBe("light");
 
-      act(() => hook.result.current.changeTheme("dark"));
-      expect(document.documentElement.dataset.theme).toBe("dark");
-      // 取消订阅：否则系统一换色，用户刚锁定的深色就被悄悄改掉。
-      expect(system.listenerCount).toBe(0);
+    act(() => hook.result.current.changeTheme("dark"));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    // 取消订阅：否则系统一换色，用户刚锁定的深色就被悄悄改掉。
+    expect(system.listenerCount).toBe(0);
 
-      system.set(true);
-      expect(document.documentElement.dataset.theme).toBe("dark");
+    system.set(true);
+    expect(document.documentElement.dataset.theme).toBe("dark");
 
-      // 切回 auto 要继续跟随，且此刻的解析结果立刻生效。
-      act(() => hook.result.current.changeTheme("auto"));
-      expect(document.documentElement.dataset.theme).toBe("light");
-      expect(system.listenerCount).toBe(1);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    // 切回 auto 要继续跟随，且此刻的解析结果立刻生效。
+    act(() => hook.result.current.changeTheme("auto"));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(system.listenerCount).toBe(1);
   });
 
   it("writes auto to the host when the user picks follow-system", () => {
