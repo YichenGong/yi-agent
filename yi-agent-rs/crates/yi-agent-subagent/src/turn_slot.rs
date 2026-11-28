@@ -120,8 +120,8 @@ impl TurnSlot {
                 let mut guard = refresh_driver
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // 不调 `confirm_previous_close`：那一对欠账是欠旧代次 daemon 的，
-                // 而 `refresh_turn_for_stale_generation` 已经把它们清掉了。
+                // 不补报上一回合的停止证据：那是欠旧代次 daemon 的账，而
+                // `refresh_turn_for_stale_generation` 已经把它清掉了。
                 match guard.refresh_turn_for_stale_generation(&refresh_turn_id) {
                     PreparedTurn::Ready { turn, execution } => Ok((turn, execution)),
                     PreparedTurn::NotReady(failure) => Err(failure),
