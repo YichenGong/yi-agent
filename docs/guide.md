@@ -80,7 +80,7 @@ yi-agent
 
 | 操作 | 作用 |
 | --- | --- |
-| 输入 `/` | 唤出命令菜单：`/help` `/model` `/cost` `/clear` `/compact` `/config` `/runtime` `/mcp` `/quit` |
+| 输入 `/` | 唤出命令菜单：`/help` `/model` `/cost` `/clear` `/compact` `/config` `/mcp` `/quit` |
 | `Ctrl+P` | 打开运行面板：Bash 任务 / 托管进程 / 子 agent 轨迹 |
 | `Esc` | 打断正在跑的这一轮（不会退出程序） |
 | `Ctrl+C` 两次 | 退出 |
@@ -157,8 +157,9 @@ yi-agent --provider openai --api-key sk-... --model gpt-4o
 
 黑名单命令在任何模式下都会被拦下。
 
-**关于子 agent 运行时。** 首次在 TUI 里派生子 agent 时它会问你，之后用
-`/runtime always` / `/runtime never` / `/runtime ask` 决定是否自动启动本地运行时。
+**关于子 agent 运行时。** TUI 启动时会自动拉起本地子 agent 运行时,不需要
+任何配置或确认。若拉起失败(例如本机无法运行 daemon),TUI 会显示一条可关闭的
+提示,本次会话照常可用,只是不能派生子 agent。
 
 ## 接入 MCP server
 

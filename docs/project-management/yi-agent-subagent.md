@@ -34,8 +34,8 @@ worker 工厂、daemon 客户端（attach / activate / detach）与六个委派�
 - 不做 daemon 本身（`yi-agent-store` 负责持久化、IPC、调度）
 - 不做「当前 root」的单例：TUI 用进程级单例（一进程一 root），app-server 用 per-cwd
   缓存（一进程多项目），二者刻意不同，故由各应用自己持有
-- 不做 attach 的决策（是否启用、何时询问用户）：TUI 由
-  `tui/runtime_prefs.rs` 的三态偏好决定，app-server 直接尝试并降级
+- 不做 attach 的决策（是否启用、何时询问用户）：TUI 启动即无条件 attach（原先
+  由 `tui/runtime_prefs.rs` 的三态偏好决定，该模块已删除），app-server 直接尝试并降级
 
 ## Features
 
