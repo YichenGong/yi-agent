@@ -11,12 +11,14 @@
         background: #0a0a0a;
         margin: 0;
       }
-      /* 与 island.html 同宽：fixture 必须模拟真实浮窗的固定宽度，否则截图与
-         宽度断言都在测一个不存在的布局。padding 只是给截图留白，不参与宽度
-         断言（断言量的是胶囊自身）。 */
+      /* 与 island.html 一致：宽度跟内容走（`fit-content`），高度也贴内容。
+         以前这里硬写 472px，等于把展开态宽度写给布局，宽度断言量到的就是这
+         个常量而不是组件的真实尺寸——紧凑态（368/220）根本量不出来，断言
+         反而成了自我实现。padding 只是给截图留白，不参与宽度断言（断言量的
+         是胶囊自身，会减掉 padding）。 */
       #root {
-        display: inline-block;
-        width: 472px;
+        display: block;
+        width: fit-content;
         box-sizing: content-box;
         padding: 24px;
       }
