@@ -2109,6 +2109,15 @@ fn foreground_root_for_run(
 ///
 /// Extracted rather than inlined so the per-turn rule is testable without
 /// standing up the whole event loop.
+///
+/// Authority follows the same per-turn rule, and a *refusal* is the interesting
+/// half: an accepted authority (`Managed` / `Embedded`) is kept, because asking
+/// again could only be answered by a different decision than the one this
+/// conversation already runs under. A **recorded refusal** is provisional -- the
+/// guardian may simply have been asked before the shell finished registering its
+/// lease -- so it is re-asked on the next turn. Gating on "no authority at all"
+/// instead would freeze the first answer for the life of the process and leave an
+/// interactive conversation unable to delegate until it restarts.
 fn prepare_tui_turn_delegation(
     root: Arc<yi_agent_subagent::thread_root::ThreadRoot>,
     delegation: &mut Option<
@@ -2132,7 +2141,7 @@ fn prepare_tui_turn_delegation(
         .expect("just built")
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if driver.authority().is_none()
+    if driver.needs_authority_resolution()
         && let Some(authority) = authority()
     {
         driver.set_authority(authority);
