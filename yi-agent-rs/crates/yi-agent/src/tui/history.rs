@@ -3548,16 +3548,21 @@ mod tests {
                 20,
             );
         }
-        let slight_total = slight.total_lines(19);
+        let slight_total = slight.flattened_line_count(19);
         assert!(slight_total > 1);
         let slight_height = (slight_total - 1) as u16;
+        let slight_text_width = slight.text_width(20, slight_height);
+        let slight_max_offset = slight.max_scroll_offset(slight_text_width, slight_height);
+        assert_eq!(
+            slight_max_offset, 1,
+            "slight overflow fixture must exceed viewport by exactly 1 line"
+        );
         assert_eq!(
             thumb_rows(&slight, 20, slight_height).last(),
             Some(&(slight_height - 1)),
             "slight overflow at bottom should touch the last row"
         );
-        let slight_text_width = slight.text_width(20, slight_height);
-        slight.scroll_offset = slight.max_scroll_offset(slight_text_width, slight_height);
+        slight.scroll_offset = slight_max_offset;
         assert_eq!(
             thumb_rows(&slight, 20, slight_height).first(),
             Some(&0),
