@@ -2294,10 +2294,26 @@ impl BoardService {
         })
     }
 
+    /// 卡片是否已经**明确收尾**，这是自动放门的前提之一。
+    ///
+    /// 只认模型/用户明确写下的收尾状态。`Running` 与所有排队态（`PreQueued` /
+    /// `Queued` / `MergeQueued`）都不算：它们要么说明活儿还没干完，要么说明还有
+    /// 一次合并排在前面。旧判据是「只要不再是 `Running`」，于是模型早写一个
+    /// `done`、或卡片退回合队列，都能把还在写目标树的合并放走（spec §3.2）。
+    fn is_merge_settled_state(state: CardState) -> bool {
+        matches!(
+            state,
+            CardState::Done
+                | CardState::Failed
+                | CardState::Cancelled
+                | CardState::NeedsYou
+                | CardState::AwaitingMerge
+        )
+    }
+
     /// 释放合并名额。**不碰 git、不改卡片状态**。
     ///
-    /// 合并成没成由模型自己看 git 判断并 `state <card> done`；这里只回答「名额
-    /// 还在不在我手上」。`Cleared` 表示本进程根本没持有名额（别人的合并、或
+    /// 合并成没成由模型自己看 git 判断并 `state <card> done`；这里只回答「名额    /// 还在不在我手上」。`Cleared` 表示本进程根本没持有名额（别人的合并、或
     /// 已经释放过一次），不是错误。
     pub fn merge_finish(&self, card_id: &str) -> Result<MergeFinish, String> {
         // 安全记录还在:这一轮有没有结束不是调用方说了算。daemon 会在
@@ -2369,21 +2385,25 @@ impl BoardService {
         let Some(card) = board.get(&card_id) else {
             return;
         };
-        // "卡确实收尾了"= 存在、绑定的 thread/workdir 都没被换过、且已离开
-        // Running。绑定变了说明这张卡已经在过另一种生活,本次记录不再是它的。
+        // "卡确实收尾了"= 存在、绑定的 thread/workdir 都没被换过、且已进入一个
+        // **明确的收尾状态**。绑定变了说明这张卡已经在过另一种生活,本次记录不再
+        // 是它的；排队态（含 `MergeQueued`）不是收尾,`Running` 更不是。
         let binding_holds = card.thread_id.as_deref() == record.thread_id.as_deref()
             && card.workdir.as_ref() == Some(&record.expected_workdir);
-        let finished = binding_holds && card.state != CardState::Running;
+        let finished = binding_holds && Self::is_merge_settled_state(card.state);
         // 只认**这个** thread 的观测:别的会话 idle 不能证明它在写的那棵树停了。
         let fact = record
             .thread_id
             .as_deref()
             .and_then(|thread_id| thread_fact(threads, thread_id));
-        let pending = self
-            .lock()
-            .pending_actions
-            .values()
-            .any(|pending| pending.kind == PendingKind::ResumeForMerge);
+        // 本进程还有合并动作在飞（实现卡续跑、或独立合并卡的首次 Launch）:
+        // 结果都没回来,谈不上结束。
+        let pending = self.lock().pending_actions.values().any(|pending| {
+            matches!(
+                pending.kind,
+                PendingKind::ResumeForMerge | PendingKind::LaunchForMerge
+            )
+        });
         let accepted_on_tick = self.lock().merge_accepted_on_tick;
         if can_release_merge(
             &record.phase,
@@ -2589,13 +2609,75 @@ impl BoardService {
         })
     }
 
-    /// daemon 启动时的合并安全检查（spec §8.3）。
+    /// daemon 启动时的合并安全检查与**接管**（spec §8.3 / 本需求 §3.1）。
     ///
     /// **只能由 daemon 在取得 `plugin.lock` 之后、开始回答查询之前调用。**
     /// 不能放进 `BoardService::new`：CLI 也会构造 service，那样一次 `list` 就会
     /// 把一个活跃 attempt 标成 uncertain、误伤正在合并的项目。
+    ///
+    /// 三种结局：
+    ///
+    /// - 没有残留 → `Ok(None)`；
+    /// - 无法自动结算（`Pending` 已降级 / `Uncertain` / 孤儿 holder）→
+    ///   `Ok(Some(reason))`，本项目所有合并继续阻塞，等人工核对；
+    /// - 上一进程已经受理（`Accepted`）→ **接管**：非阻塞地重新取得
+    ///   `merge.lock`（holder 刷新为本进程 pid），并把 `merge_accepted_on_tick`
+    ///   记为 `Some(0)`。
+    ///
+    /// 为什么 `Some(0)` 是安全的：`driver_tick_seq` 在新进程里从 `0` 开始，第一次
+    /// `driver_step` 推进到 `1`，于是 `can_release_merge` 的 `tick_seq > accepted`
+    /// 依然成立——受理发生在上一进程，任何新进程收到的宿主观测都严格晚于它。
+    /// 这样重启路径复用同一个纯判据，不必为它单开一条分支。
+    ///
+    /// 接管失败（锁被别的活进程持有 / 锁 I/O 出错）时降级为 `Uncertain`：不能
+    /// 假装拿到了名额，而那条记录的归属又确实不明。
     pub fn recover_merge_attempt_on_startup(&self) -> Result<Option<String>, String> {
-        crate::merge_attempt::block_on_startup(&self.state_dir)
+        match crate::merge_attempt::inspect_on_startup(&self.state_dir)? {
+            crate::merge_attempt::StartupCheck::Clear => Ok(None),
+            crate::merge_attempt::StartupCheck::Blocked(reason) => Ok(Some(reason)),
+            crate::merge_attempt::StartupCheck::Adopted(record) => {
+                match crate::merge_lock::acquire_with_holder(&self.state_dir, &record.card_id) {
+                    Ok(crate::merge_lock::MergeAttempt::Granted(lock))
+                    | Ok(crate::merge_lock::MergeAttempt::Reclaimed(lock)) => {
+                        let mut inner = self.lock();
+                        inner.merge_gate = Some(lock);
+                        // 见函数注释：新进程的第一拍是 1，严格晚于它。
+                        inner.merge_accepted_on_tick = Some(0);
+                        Ok(Some(format!(
+                            "adopted in-flight accepted merge attempt for {} (action {}); \
+                             waiting for the session to finish and become idle",
+                            record.card_id, record.action_id
+                        )))
+                    }
+                    Ok(crate::merge_lock::MergeAttempt::Busy { card_id, pid }) => {
+                        let uncertain = crate::merge_attempt::MergeAttemptRecord {
+                            phase: crate::merge_attempt::MergePhase::Uncertain,
+                            ..record
+                        };
+                        crate::merge_attempt::save(&self.state_dir, &uncertain)?;
+                        let reason = format!(
+                            "a merge attempt for {} was accepted before restart (action {}), \
+                             but the merge gate is held by pid {pid} ({card_id}); marked uncertain",
+                            uncertain.card_id, uncertain.action_id
+                        );
+                        Ok(Some(reason))
+                    }
+                    Err(error) => {
+                        let uncertain = crate::merge_attempt::MergeAttemptRecord {
+                            phase: crate::merge_attempt::MergePhase::Uncertain,
+                            ..record
+                        };
+                        crate::merge_attempt::save(&self.state_dir, &uncertain)?;
+                        let reason = format!(
+                            "could not adopt merge gate for {} (action {}): {error}; \
+                             marked uncertain",
+                            uncertain.card_id, uncertain.action_id
+                        );
+                        Ok(Some(reason))
+                    }
+                }
+            }
+        }
     }
 
     /// 看板上未被占用的合并卡 id（供 dispatch / CLI 共用）。
@@ -4102,6 +4184,265 @@ mod tests {
         assert!(
             action.is_none(),
             "an unsettled attempt must stop every new merge: {action:?}"
+        );
+    }
+
+    /// 一条 `Accepted` 记录，且绑定与卡片**当前**的 thread/workdir 一致。
+    ///
+    /// 重启场景里那条记录是上一进程写的，`expected_workdir` 是它当时快照下的
+    /// 开发树。用 `/dev/tree` 之类的假路径会让放门判据的绑定校验永远不过，测的
+    /// 就不再是本需求要验的那条路径。
+    fn attempt_bound_to(
+        service: &BoardService,
+        card: &str,
+        action: &str,
+        phase: crate::merge_attempt::MergePhase,
+    ) -> crate::merge_attempt::MergeAttemptRecord {
+        let board = persist::load_board_strict(&service.state_dir.join("board.json")).unwrap();
+        let live = board
+            .get(&CardId::new(card))
+            .expect("the card is on the board")
+            .clone();
+        crate::merge_attempt::MergeAttemptRecord {
+            version: crate::merge_attempt::ATTEMPT_VERSION,
+            action_id: action.to_string(),
+            card_id: card.to_string(),
+            thread_id: live.thread_id.clone(),
+            expected_workdir: live.workdir.clone().expect("the card has a workdir"),
+            phase,
+            merge_queued_at: None,
+        }
+    }
+
+    /// 重启前**已受理**（`Accepted`）的合并：新 daemon 必须接管它，并在卡片收尾
+    /// 且宿主报告该会话 `alive && idle` 之后自动放门——而不是把门永久锁死。
+    ///
+    /// 这条测试是本次需求的回归锁，四个阶段各自钉住一条安全判据：
+    /// 1. 重启接管：记录仍是 `Accepted`，holder 刷新成本进程 pid；
+    /// 2. 卡还在 `Running`（即便会话已空闲）→ 不放门；
+    /// 3. 卡已 `Done` 但会话仍忙 → 不放门；
+    /// 4. 卡 `Done` + 会话 `alive && idle` → 清记录、清 holder，并推进排队中的
+    ///    下一张合并卡。
+    #[test]
+    fn accepted_merge_survives_restart_and_releases_once_done_and_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        // 上一进程留下的 holder：pid 0 永远不会被当作存活进程。
+        std::fs::write(
+            service.state_dir.join("merge.lock.holder"),
+            r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
+        )
+        .unwrap();
+        // 重启前这张卡正在跑合并回合。
+        service
+            .set_state("card-1", CardState::Running, None)
+            .unwrap();
+        let record = attempt_bound_to(
+            &service,
+            "card-1",
+            "act-old",
+            crate::merge_attempt::MergePhase::Accepted,
+        );
+        crate::merge_attempt::save(&service.state_dir, &record).unwrap();
+        // 第二张已授权、正在排队的合并卡：它必须等到第一张真的结算完才动。
+        service.enqueue_card_for_test("card-2");
+        persist::with_board(&service.state_dir, |board| {
+            let id = CardId::new("card-2");
+            board
+                .set_thread_id(&id, "thread-2".to_string())
+                .map_err(|error| error.to_string())?;
+            board
+                .set_workdir(&id, PathBuf::from("/dev/tree-2"))
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        service
+            .set_state("card-2", CardState::AwaitingMerge, None)
+            .unwrap();
+        service.merge_request("card-2").unwrap();
+
+        // 1) 接管：已受理的记录原样保留，holder 被刷新为当前进程。
+        let reason = service
+            .recover_merge_attempt_on_startup()
+            .unwrap()
+            .expect("adoption must be reported");
+        assert!(reason.contains("adopted"), "{reason}");
+        assert_eq!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .expect("the attempt stays on record"),
+            record,
+            "an accepted attempt must not be demoted on restart"
+        );
+        assert_eq!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .expect("the adopted gate is recorded")
+                .pid,
+            std::process::id(),
+            "adoption must refresh the holder to this daemon"
+        );
+
+        // 2) 卡还在跑：会话即使已空闲也不放门。
+        assert_eq!(state_of(&service, "card-1"), "running");
+        assert!(
+            resume_action(&service, &[facts("thread-1", true, true)]).is_none(),
+            "a running merge must keep the gate"
+        );
+        assert!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .is_some(),
+            "the attempt stays accepted while the card is still running"
+        );
+
+        // 3) 卡已收尾，但会话还忙：仍不放门。
+        service.set_state("card-1", CardState::Done, None).unwrap();
+        assert!(
+            resume_action(&service, &[facts("thread-1", false, true)]).is_none(),
+            "a busy session must keep the gate"
+        );
+        assert!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .is_some(),
+            "the attempt stays accepted while the session is busy"
+        );
+
+        // 4) 收尾 + 明确空闲：放门，并把排队中的第二张合并卡推进去。
+        let action = resume_action(&service, &[facts("thread-1", true, true)])
+            .expect("the next queued merge starts once the gate is released");
+        assert!(
+            matches!(action, DriverAction::ResumeAppend { ref card_id, ref thread_id, .. }
+                if card_id == "card-2" && thread_id == "thread-2"),
+            "the next merge must resume its own session: {action:?}"
+        );
+        assert_eq!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .map(|next| next.card_id),
+            Some("card-2".to_string()),
+            "the first attempt is settled and replaced by the next one"
+        );
+        assert_eq!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .map(|holder| holder.card_id),
+            Some("card-2".to_string()),
+            "the gate moved to the next merge"
+        );
+    }
+
+    /// 重启接管后原会话已经死了（app-server 也重启了）：不能替它放门，转
+    /// `Uncertain` 交人工核对。
+    #[test]
+    fn accepted_merge_after_restart_becomes_uncertain_when_session_is_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        service
+            .set_state("card-1", CardState::Running, None)
+            .unwrap();
+        crate::merge_attempt::save(
+            &service.state_dir,
+            &attempt_bound_to(
+                &service,
+                "card-1",
+                "act-old",
+                crate::merge_attempt::MergePhase::Accepted,
+            ),
+        )
+        .unwrap();
+        service.recover_merge_attempt_on_startup().unwrap();
+        service.set_state("card-1", CardState::Done, None).unwrap();
+        assert!(
+            resume_action(&service, &[facts("thread-1", true, false)]).is_none(),
+            "a dead session must not release the gate"
+        );
+        assert_eq!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .expect("the record blocks rather than disappears")
+                .phase,
+            crate::merge_attempt::MergePhase::Uncertain
+        );
+        assert_eq!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .map(|holder| holder.card_id),
+            Some("card-1".to_string()),
+            "an uncertain attempt keeps holding the gate"
+        );
+    }
+
+    /// 重启接管时合并锁已被**别的活进程**持有：不能假装接管成功，降级为
+    /// `Uncertain` 并说明原因。
+    #[test]
+    fn accepted_merge_after_restart_blocks_as_uncertain_when_lock_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        crate::merge_attempt::save(
+            &service.state_dir,
+            &attempt_for(
+                "card-1",
+                "act-old",
+                crate::merge_attempt::MergePhase::Accepted,
+            ),
+        )
+        .unwrap();
+        let held = crate::merge_lock::acquire(&service.state_dir).expect("test holds the gate");
+        let reason = service
+            .recover_merge_attempt_on_startup()
+            .unwrap()
+            .expect("a busy gate must be reported");
+        assert!(reason.contains("uncertain"), "{reason}");
+        assert_eq!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .expect("the record stays as evidence")
+                .phase,
+            crate::merge_attempt::MergePhase::Uncertain
+        );
+        drop(held);
+    }
+
+    /// 重启后卡片仍停在合并排队态：那不是「合并收尾了」，既不放门也不重派。
+    #[test]
+    fn accepted_merge_after_restart_does_not_release_while_card_is_merge_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        crate::merge_attempt::save(
+            &service.state_dir,
+            &attempt_for(
+                "card-1",
+                "act-old",
+                crate::merge_attempt::MergePhase::Accepted,
+            ),
+        )
+        .unwrap();
+        service.recover_merge_attempt_on_startup().unwrap();
+        // 卡片回到合并队列（用户改主意又排了一次）。
+        persist::with_board(&service.state_dir, |board| {
+            board
+                .transition(&CardId::new("card-1"), CardState::MergeQueued)
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+        assert!(
+            resume_action(&service, &[facts("thread-1", true, true)]).is_none(),
+            "a merge-queued card is not a settled merge, and must not be redispatched"
+        );
+        let record = crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .expect("the attempt must stay accepted");
+        assert_eq!(record.phase, crate::merge_attempt::MergePhase::Accepted);
+        assert_eq!(
+            record.action_id, "act-old",
+            "the attempt is never re-minted"
         );
     }
 
