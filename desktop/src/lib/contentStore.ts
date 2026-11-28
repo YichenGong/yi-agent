@@ -1,6 +1,7 @@
 import type { Item } from "./protocol";
 import { DB_NAME, DB_VERSION, STORE_NAME } from "./cacheDb";
 import { ensureCacheScopeClean } from "./cacheScope";
+import { toContentMetaItem, type ContentMetaItem } from "./contentMetaIndex";
 
 /** Per-entry cap: how large a single thread's cached transcript may get. */
 export const MAX_ENTRY_BYTES = 1024 * 1024;
@@ -257,7 +258,16 @@ export interface PersistOptions {
  * 只有 `persistContent` 自己知道发生了什么，必须由它回报。
  */
 export type PersistOutcome =
-  | { action: "written"; fingerprint: string; evicted: string[] }
+  | {
+      action: "written";
+      fingerprint: string;
+      evicted: string[];
+      /**
+       * 本次真正写下去的那份元数据。调用方据此同步 `localStorage` 索引，
+       * 不必自己重算 `savedAt` / `trimmed`（重算就会与盘上不一致）。
+       */
+      meta: ContentMetaItem;
+    }
   | { action: "deleted" }
   | { action: "skipped" };
 
@@ -334,5 +344,6 @@ export async function persistContent(
     action: "written",
     fingerprint: contentFingerprintOf(entry.items, entry.lastServerItemId, entry.contentEpoch),
     evicted,
+    meta: toContentMetaItem(entry),
   };
 }

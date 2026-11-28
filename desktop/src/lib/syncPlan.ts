@@ -6,7 +6,6 @@
  * still valid: the server knows which threads it deleted and whether the
  * client's anchor still exists in its log, and says so explicitly.
  */
-import type { ContentEntry } from "./contentStore";
 import type { ThreadSummary } from "./protocol";
 
 export type SyncAction = "full" | "none" | "drop";
@@ -57,7 +56,14 @@ export function parseSyncPlan(
 export function resolveSyncPlan(opts: {
   plan: Map<string, { action: SyncAction; epoch: number }>;
   summary?: ThreadSummary | null;
-  cached?: ContentEntry | null;
+  /**
+   * Structural slice of a cache entry: only the two fields this module reads.
+   *
+   * Narrow on purpose — the caller now keeps `ContentMetaItem` (the sync-index
+   * projection) rather than the full `ContentEntry`, and naming the whole entry
+   * type here would force that cache back to carrying transcript items.
+   */
+  cached?: { contentEpoch?: number | null; trimmed: boolean } | null;
 }): SyncAction {
   // `epoch` 只在 plan 未覆盖该会话时用作兜底比较；plan 覆盖时一律以服务端
   // 裁决为准（服务端已经用 hint 里的 epoch 与真实日志算过）。

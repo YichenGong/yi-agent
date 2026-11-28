@@ -133,11 +133,18 @@ import {
   normalizeForCache,
   persistContent,
   type AsyncContentStore,
-  type ContentEntry,
   type PersistOptions,
   type PersistOutcome,
 } from "./lib/contentStore";
+import {
+  contentMetaKeyFor,
+  readContentMetaIndex,
+  toContentMetaItem,
+  writeContentMetaIndex,
+  type ContentMetaItem,
+} from "./lib/contentMetaIndex";
 import { resolveSyncPlan, type SyncAction } from "./lib/syncPlan";
+import type { SelectPath } from "./lib/handshakePerf";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
 import { useRuntimeLease } from "./hooks/useRuntimeLease";
 import { localRuntimeControl } from "./lib/runtimeLifecycle";
@@ -439,6 +446,23 @@ export default function App() {
     {},
   );
   const [status, setStatus] = useState<string>("connecting");
+  /**
+   * 服务端列表是否已对账（`thread/listAll` 成功过一次）。
+   *
+   * 与 `status === "connected"` 是**两件事**：连接就绪发生在 `initialize` 回来时，
+   * 而列表可能还没到。手机上「未同步」意味着点开的可能是缓存快照、发送可能落进
+   * 一个已不存在的会话，所以这三道 UI 闸门（缓存徽标、未读点、发送拦截）都看它，
+   * 而不是看连接态（spec §4.5）。
+   *
+   * 桌面端不受影响：这三道闸门都套了 `isRemoteClient()`。
+   */
+  const [listSynced, setListSynced] = useState(false);
+  const listSyncedRef = useRef(false);
+  /** 同步写 ref + state：`send()` 这类同步路径读的都是 ref。 */
+  const updateListSynced = useCallback((v: boolean) => {
+    listSyncedRef.current = v;
+    setListSynced(v);
+  }, []);
   // 首屏先画快照。Desktop local 使用独立键，绝不读配对远端的列表。
   const initialListCache = useRef(
     isRemoteClient() ? readListCache() : readListCache(localStorage, DESKTOP_THREAD_LIST_CACHE_KEY),
@@ -511,6 +535,15 @@ export default function App() {
   const isMobile = useIsMobile();
   // 手机端离线 = 尚未握手成功。桌面端恒为 false（不显示缓存相关 UI）。
   const offline = isRemoteClient() && status !== "connected";
+  /**
+   * 「手上的内容可能与服务端不一致」的**远端**判据（spec §4.5）。
+   *
+   * `!listSynced` 只对远端有意义：桌面端 `offline` 恒为 false，若把
+   * `!listSynced` 也算进去，桌面端会在整个握手窗口、以及 `thread/listAll` 每次
+   * 失败后永久挂着缓存徽标——而桌面端本地模式下读的本来就是权威内容。spec §4.5
+   * 把这三道闸门明确限定在远端，桌面端行为保持不变。
+   */
+  const syncStale = isRemoteClient() && !listSynced;
   // 正文快照：本地 desktop 与配对 remote 分库。非 local 槽位不缓存。
   const contentStoreRef = useRef<AsyncContentStore | null>(null);
   const getContentStore = (): AsyncContentStore =>
@@ -524,8 +557,44 @@ export default function App() {
   const persistTimers = useRef(new Map<string, number>());
   // 内容来自缓存、尚未被服务端覆盖的会话 → 其 `savedAt`（供离线提示）。
   const cachedAt = useRef(new Map<string, number>());
-  /** 每个会话的缓存元数据（epoch / 游标 / 是否被裁剪），用于组装 hints 与裁决。 */
-  const cacheMetaRef = useRef(new Map<string, ContentEntry>());
+  /**
+   * 每个会话的缓存元数据（epoch / 游标 / 是否被裁剪），用于组装 hints 与裁决。
+   *
+   * 值类型是 `ContentMetaItem`（hints 真正需要的五个字段），不是整条
+   * `ContentEntry`：它同时是 `localStorage` 同步索引的镜像，两边必须同形。
+   *
+   * **挂载时同步读 `localStorage`**：首次 `initialize` 的 `resumeHints` 必须与建连
+   * 在同一拍带上，而下面的 IDB 遍历是异步的。借 `useState` 惰性初始化保证只在
+   * 挂载时解析一次（直接写在 `useRef(...)` 参数里会在每次渲染都重跑 JSON.parse）。
+   * 读不到就退回空表（见 contentMetaIndex）。
+   */
+  const [initialContentMeta] = useState(() => {
+    const seeded = new Map<string, ContentMetaItem>();
+    if (isRemoteClient() || activeSlotRef.current === LOCAL_SLOT) {
+      for (const m of readContentMetaIndex(
+        localStorage,
+        contentMetaKeyFor(!isRemoteClient()),
+      )) {
+        seeded.set(m.threadId, m);
+      }
+    }
+    return seeded;
+  });
+  const cacheMetaRef = useRef(initialContentMeta);
+
+  /**
+   * 把内存镜像整份写回同步索引。
+   *
+   * 每次内存镜像变化后都必须调用：漏掉一处，冷启的 `resumeHints` 就会少一条，
+   * 那条会话退化为全量 `thread/resume`（缓存快路径失效，但不会出错）。
+   */
+  const syncMetaIndex = () => {
+    writeContentMetaIndex(
+      localStorage,
+      cacheMetaRef.current.values(),
+      contentMetaKeyFor(!isRemoteClient()),
+    );
+  };
   // Once authority has spoken, even an empty transcript beats a late disk read.
   const confirmedHistory = useRef(new WeakSet<Session>());
   /**
@@ -560,7 +629,10 @@ export default function App() {
             store.peek(id)?.session !== session ||
             (session && confirmedHistory.current.has(session))) return;
         // 记下元数据供 hints 与裁决使用（即使本次不注入内容）。
-        cacheMetaRef.current.set(entry.threadId, entry);
+        // 投影成 `ContentMetaItem`（不带 items/bytes），并同步回写索引：下一次
+        // 冷启的首帧 hints 就靠这份同步镜像。
+        cacheMetaRef.current.set(entry.threadId, toContentMetaItem(entry));
+        syncMetaIndex();
         const v = store.peek(id);
         if (!v) return;
         // 已被判过过期（世代变化）⇒ 绝不把旧内容注回（spec §6.4）。
@@ -599,12 +671,17 @@ export default function App() {
   useEffect(() => {
     if (!canCacheContent()) return;
     const cs = getContentStore();
+    // 快照挂载时从 `localStorage` 播种进来的条目引用：遍历完 IDB 后，若某条在
+    // IDB 中已不存在、且遍历期间没有被新的写入替换掉，说明是僵尸条目，必须剪掉。
+    const seededAtMount = new Map(cacheMetaRef.current);
     void (async () => {
       try {
+        const seenInIdb = new Set<string>();
         for (const id of await cs.keys()) {
           const entry = await cs.read(id);
           if (entry) {
-            cacheMetaRef.current.set(entry.threadId, entry);
+            seenInIdb.add(entry.threadId);
+            cacheMetaRef.current.set(entry.threadId, toContentMetaItem(entry));
             // 用盘上条目反算指纹，而不是留空。留空的话冷启后第一次 flushAll
             // 会把每个有缓存的会话都重写一遍、savedAt 全部抬到当下，又一次
             // 抹平 LRU。entry.items 已是归一化后的写入结果，与写入时记下的
@@ -615,6 +692,14 @@ export default function App() {
             );
           }
         }
+        // IDB 是权威、索引只是镜像：删掉只在旧索引里残留、IDB 已不存在且未被本轮
+        // 新写入覆盖的僵尸条目，再整份写回 `localStorage`。
+        for (const [id, seededItem] of seededAtMount) {
+          if (!seenInIdb.has(id) && cacheMetaRef.current.get(id) === seededItem) {
+            cacheMetaRef.current.delete(id);
+          }
+        }
+        syncMetaIndex();
       } catch {
         /* hints 是优化：读失败就按"没有缓存"声明 */
       }
@@ -671,11 +756,21 @@ export default function App() {
       // 只有 persistContent 成功返回才更新「盘上是什么」；顺序不可颠倒。
       if (outcome.action === "deleted") {
         persistedFp.current.delete(id);
+        cacheMetaRef.current.delete(id);
+        syncMetaIndex();
       } else if (outcome.action === "written") {
         persistedFp.current.set(id, outcome.fingerprint);
-        // LRU 被淘汰的会话已从盘上消失，指纹必须跟着删。留着的话，`flushAll`
-        // 会判「它与盘上一致、没变过」而跳过，它再也写不回来。
-        for (const gone of outcome.evicted) persistedFp.current.delete(gone);
+        // 元数据用 `persistContent` 真正写下去的那份（含它算出的 savedAt 与
+        // trimmed）：在这里重新组装必然与盘上不一致，hints 就会与缓存对不上。
+        cacheMetaRef.current.set(id, outcome.meta);
+        // LRU 被淘汰的会话已从盘上消失，指纹与元数据都必须跟着删。留着的话，
+        // `flushAll` 会判「它与盘上一致、没变过」而跳过，它再也写不回来；
+        // 而 hints 会为一条盘上并不存在的缓存做声明。
+        for (const gone of outcome.evicted) {
+          persistedFp.current.delete(gone);
+          cacheMetaRef.current.delete(gone);
+        }
+        syncMetaIndex();
       }
       // skipped：盘上没动过，persistedFp 保持原值。
       return outcome;
@@ -689,6 +784,7 @@ export default function App() {
     cacheMetaRef.current.delete(id);
     cachedAt.current.delete(id);
     persistedFp.current.delete(id);      // 新增：否则指纹会永久偏旧
+    syncMetaIndex();
     void getContentStore().delete(id).catch(() => {});
   };
 
@@ -1503,10 +1599,16 @@ export default function App() {
   } | null>(null);
   const revealNonce = useRef(0);
 
+  /**
+   * 切（并加载）一个会话。
+   *
+   * 返回值是**走了哪条路径**（`SelectPath`），只用于握手耗时日志：服务端快路径
+   * 是否真的命中，靠 `cache_none` / `full_resume` 的比例就能看出来。
+   */
   const selectThread = async (
     id: string,
     opts?: { forceResume?: boolean; recovery?: boolean; reveal?: boolean },
-  ) => {
+  ): Promise<SelectPath> => {
     // 切会话 = 离开看板。看板是项目级视图、不持有任何会话状态，关掉它不丢数据；
     // 而"点了会话却停在看板上"会让用户以为点击没生效。
     // 放在这个唯一入口而不是侧栏每个点击处：旁支切换、搜索跳转、看板卡片跳转
@@ -1625,13 +1727,14 @@ export default function App() {
           cachedAt.current.delete(id);
           persistedFp.current.delete(id);   // store.peek 已为 undefined，
                                             // flushContent 会提前返回，不会自己清
+          syncMetaIndex();                  // 同上：flushContent 不会替它清索引
           if (sess.currentIdRef.current === id) {
             const first =
               sess.pinned[0] ?? sess.groups.flatMap((g) => g.threads)[0];
-            if (first)
-              void selectThread(first.thread_id);
+            if (first) return selectThread(first.thread_id);
+            return "empty";
           }
-          return;
+          return "unknown";
         }
         const epoch = planEntry?.epoch ?? summary?.content_epoch ?? 0;
         if (action === "none" && cached) {
@@ -1743,11 +1846,12 @@ export default function App() {
       }
       // Already warm, or caught up via readItems above → view-only swap.
       // `forceResume` 例外：全量重同步必须落到下面的 resume 分支（spec §7.3）。
-      if ((inWindow || running) && !opts?.forceResume) return;
+      if ((inWindow || running) && !opts?.forceResume)
+        return running ? "running_read" : noneNeedsCatchUp ? "cache_none" : "warm";
     }
     if (running && !isRemoteClient()) {
       // A concurrent full read must not reset the resume's replay-id collector.
-      if (inFlightResume.current.has(id)) return;
+      if (inFlightResume.current.has(id)) return "running_read";
       // 桌面端同样成立：**看**一个运行中的会话绝不走 `thread/resume`（resume 会先
       // 中断在跑的 turn），改用只读的 `thread/readItems` 补齐内容。
       // 快照仅是提示；首次确认必须取全量，不能把先到的 live tail 当成完整历史。
@@ -1793,16 +1897,18 @@ export default function App() {
           }
         })();
       }
-      return;
+      return "running_read";
     }
     if (
       (warm.current.has(id) || inFlightResume.current.has(id)) &&
       !opts?.forceResume
     ) {
-      return; // warm → 只切视图
+      // warm → 只切视图。其中 plan 判 `none` 的缓存会话单独记成 `cache_none`：
+      // 那正是快路径命中的样本，与「本来就在订阅窗口里」的 warm 不是一回事。
+      return noneNeedsCatchUp ? "cache_none" : "warm";
     }
     const c = clientRef.current;
-    if (!c) return;
+    if (!c) return "unknown";
     const slot = activeSlotRef.current;
     const revision = selectionRevision.current;
     const localPreparation = !isRemoteClient() && usesLocalPaths(slot);
@@ -1991,6 +2097,8 @@ export default function App() {
     });
     force((v) => v + 1);
     await (opts?.recovery ? activation : Promise.race([activation, historyReady]));
+    // 走到这里说明这是一次全量 resume（缓存快路径的早退都在上面）。
+    return "full_resume";
   };
 
   // Explicit failed-activation recovery never replays a failed send intent.
@@ -2530,6 +2638,7 @@ export default function App() {
       acceptSideNotification: sideApi.accept,
       trace: trace.controller,
       changeDetailTab,
+      setListSynced: updateListSynced,
     });
     const handshake = createHandshakeRecovery({
       activeSlotRef,
@@ -2558,6 +2667,7 @@ export default function App() {
       resetAttempt: () => {
         attempt.current = 0;
       },
+      setListSynced: updateListSynced,
       buildResumeHints,
       sideStore: sideStoreRef.current,
       sideExits,
@@ -2621,6 +2731,7 @@ export default function App() {
         connectionGenerationRef.current += 1;
         return connectionGenerationRef.current;
       },
+      setListSynced: updateListSynced,
     });
     connectRemoteTargetsRef = lifecycle.connectRemoteTargets;
     scheduleReconnectRef = lifecycle.scheduleReconnect;
@@ -2836,6 +2947,14 @@ export default function App() {
     const connecting = !isRemoteClient() && status !== "connected";
     if (offline || connecting) {
       store.view(id).session.lastError = "正在连接，请稍候";
+      force((v) => v + 1);
+      return false;
+    }
+    // 已连上但列表还没对过账（spec §4.5）：屏上是缓存快照，此刻发出去的消息会
+    // 落进一个可能已被别的端删掉的会话。**只拦远端**：桌面端本地模式下没有这层
+    // 不一致，保持原有行为。
+    if (isRemoteClient() && !listSyncedRef.current) {
+      store.view(id).session.lastError = "正在同步，请稍候";
       force((v) => v + 1);
       return false;
     }
@@ -3342,7 +3461,7 @@ export default function App() {
   // 离线时不画未读点（spec §3.2）：此时列表来自本地缓存，两个水位都是上次同步
   // 的快照。缓存里「未读」可能早就被另一台设备读掉了，画出来是在误导用户；而
   // 手机离线时的蓝点尤其容易与桌面矛盾——那正是要修的现象。宁可少画一个点。
-  const hideUnread = isMobile && offline;
+  const hideUnread = isMobile && (offline || syncStale);
   for (const g of sess.groups)
     for (const t of g.threads) {
       const v = store.peek(t.thread_id);
@@ -4015,7 +4134,7 @@ export default function App() {
               // 侧栏那行要能标出「当前看的就是这个项目的板」。
               activeKanbanProject={kanbanProject}
               isMobile={isMobile}
-              statusStale={offline}
+              statusStale={offline || syncStale}
               onOpenSettings={() => prefs.setSettingsOpen(true)}
               onLinkFolder={linkFolder}
               onUnlinkFolder={unlinkFolder}

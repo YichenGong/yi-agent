@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { StorageLike } from "./remoteConfig";
 import { THREAD_LIST_CACHE_KEY } from "./sessionCache";
 import { SELECTED_THREAD_KEY } from "./selectedThread";
+import { CONTENT_META_INDEX_KEY } from "./contentMetaIndex";
 import {
   CACHE_SCOPE_KEY,
   __setClearThreadContent,
@@ -35,9 +36,11 @@ describe("cacheScope", () => {
     const s = memStorage();
     s.setItem(THREAD_LIST_CACHE_KEY, "keep-me");
     s.setItem(SELECTED_THREAD_KEY, "t1");
+    s.setItem(CONTENT_META_INDEX_KEY, "keep-meta");
     syncCacheScope(s);
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBe("keep-me");
     expect(s.getItem(SELECTED_THREAD_KEY)).toBe("t1");
+    expect(s.getItem(CONTENT_META_INDEX_KEY)).toBe("keep-meta");
     expect(s.getItem(CACHE_SCOPE_KEY)).toBeNull();
     await ensureCacheScopeClean();
     expect(clears).toBe(0);
@@ -53,25 +56,29 @@ describe("cacheScope", () => {
     await ensureCacheScopeClean();
 
     s.setItem(THREAD_LIST_CACHE_KEY, "list");
+    s.setItem(CONTENT_META_INDEX_KEY, "meta");
     clears = 0;
     syncCacheScope(s);                       // 第二次：相等，什么都不做
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBe("list");
+    expect(s.getItem(CONTENT_META_INDEX_KEY)).toBe("meta");
     await ensureCacheScopeClean();
     expect(clears).toBe(0);                  // 无脏标记 → 一次都不清
   });
 
-  it("clears both localStorage keys and marks IDB dirty when the url changes", async () => {
+  it("clears all cached localStorage keys and marks IDB dirty when the url changes", async () => {
     const s = memStorage();
     bind(s, "wss://relay-a.test/ws");
     syncCacheScope(s);
     s.setItem(THREAD_LIST_CACHE_KEY, "list");
     s.setItem(SELECTED_THREAD_KEY, "t1");
+    s.setItem(CONTENT_META_INDEX_KEY, "meta");
 
     bind(s, "wss://relay-b.test/ws");
     syncCacheScope(s);
 
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBeNull();
     expect(s.getItem(SELECTED_THREAD_KEY)).toBeNull();
+    expect(s.getItem(CONTENT_META_INDEX_KEY)).toBeNull();
     expect(JSON.parse(s.getItem(CACHE_SCOPE_KEY)!)).toBe("wss://relay-b.test/ws");
 
     await ensureCacheScopeClean();
@@ -82,8 +89,10 @@ describe("cacheScope", () => {
     const s = memStorage();
     bind(s, "wss://relay.test/ws");
     s.setItem(THREAD_LIST_CACHE_KEY, "list");
+    s.setItem(CONTENT_META_INDEX_KEY, "meta");
     syncCacheScope(s);
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBeNull();
+    expect(s.getItem(CONTENT_META_INDEX_KEY)).toBeNull();
   });
 
   it("treats a throwing getItem as 'not a remote client'", () => {
@@ -110,9 +119,11 @@ describe("cacheScope", () => {
     bind(s, "wss://relay.test/ws");
     syncCacheScope(s);
     s.setItem(THREAD_LIST_CACHE_KEY, "list");
+    s.setItem(CONTENT_META_INDEX_KEY, "meta");
     clears = 0;
     await resetCacheScope(s);
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBe("list");
+    expect(s.getItem(CONTENT_META_INDEX_KEY)).toBe("meta");
     expect(clears).toBe(0);
   });
 
@@ -122,12 +133,14 @@ describe("cacheScope", () => {
     syncCacheScope(s);
     s.setItem(THREAD_LIST_CACHE_KEY, "list");
     s.setItem(SELECTED_THREAD_KEY, "t1");
+    s.setItem(CONTENT_META_INDEX_KEY, "meta");
     bind(s, "wss://relay-b.test/ws");
 
     await resetCacheScope(s);
 
     expect(s.getItem(THREAD_LIST_CACHE_KEY)).toBeNull();
     expect(s.getItem(SELECTED_THREAD_KEY)).toBeNull();
+    expect(s.getItem(CONTENT_META_INDEX_KEY)).toBeNull();
     expect(clears).toBe(1);
     expect(JSON.parse(s.getItem(CACHE_SCOPE_KEY)!)).toBe("wss://relay-b.test/ws");
   });

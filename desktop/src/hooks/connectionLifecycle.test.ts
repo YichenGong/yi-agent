@@ -74,6 +74,7 @@ function harness(overrides: { transportThrows?: boolean } = {}) {
     },
     serverBindingGeneration: () => 3,
     nextTraceConnectionGeneration: () => registered.length + 1,
+    setListSynced: () => {},
   });
   return { lifecycle, order, registered, wiring };
 }
@@ -96,6 +97,39 @@ describe("connectionLifecycle 的轨迹来源登记", () => {
     });
     expect(registered[0].client).toBe(client);
     expect(wiring[0]).toEqual({ client, slot: LOCAL_SLOT });
+  });
+
+  it("只对活动槽位复位列表对账状态，副项目建连不动它", () => {
+    // 手机上每个远端项目各一条连接。副项目建连/重连时若把「已对账」抹掉，
+    // 主项目就会永久停在「未同步」，发送被永久拦住。
+    const calls: boolean[] = [];
+    const registryRef = { current: new ClientRegistry<{ dispose(): void }>() };
+    const lifecycle = createConnectionLifecycle({
+      activeSlotRef: { current: "remote-a" },
+      clientRef: { current: null },
+      registryRef: registryRef as never,
+      restartTimer: { current: null },
+      attempt: { current: 0 },
+      disposed: () => false,
+      toppedUp: { current: new Set<string>() },
+      setStatus: () => {},
+      transportFactory: () => ({}) as never,
+      recoveryRef: { current: null },
+      handshake: async () => {},
+      wireClient: () => {},
+      sideStore: {} as never,
+      onTraceConnection: () => {},
+      serverBindingGeneration: () => 0,
+      nextTraceConnectionGeneration: () => 1,
+      setListSynced: (v: boolean) => calls.push(v),
+    });
+
+    // 副项目：不该产生任何复位。
+    lifecycle.reconnectSlot("remote-b");
+    expect(calls).toEqual([]);
+    // 活动槽位：必须复位。
+    lifecycle.reconnectSlot("remote-a");
+    expect(calls).toEqual([false]);
   });
 
   it("中继自愈钩子带上发起它的那条连接与槽位", async () => {
@@ -122,6 +156,7 @@ describe("connectionLifecycle 的轨迹来源登记", () => {
       },
       serverBindingGeneration: () => 0,
       nextTraceConnectionGeneration: () => 1,
+      setListSynced: () => {},
     });
 
     lifecycle.connect();
