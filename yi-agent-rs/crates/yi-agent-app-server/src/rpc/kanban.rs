@@ -317,6 +317,83 @@ pub(crate) async fn handle(
             };
             write_response(state.hub, state.client, response).await?;
         }
+        // 在线恢复一条不确定的合并（spec §3.3 B）。与 `mergeRequest` 同一套
+        // Control 权限、已登记项目校验与转发模式；真正的四条拒绝理由（必须是
+        // uncertain、卡号/动作号对上、主仓库 git 干净、Running 卡必须给结论）
+        // 都在看板侧，这里只转发。
+        "kanban/mergeRecover" => {
+            if state.client_scope < crate::protocol::Scope::Control {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::insufficient_scope(
+                            crate::protocol::Scope::Control,
+                        ),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let parsed = match parse_merge_recover_params(&req.params) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, crate::protocol::RpcError::invalid_params(error)),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            if !state
+                .workspaces
+                .list()
+                .iter()
+                .any(|known| known == &parsed.project)
+            {
+                let project = &parsed.project;
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            // 看板方法的入参是 snake_case；`target_state` 缺失时**整条不写**，
+            // 让看板区分「没给结论」与「给了空值」——前者在卡仍 Running 时要拒绝。
+            let mut forwarded = serde_json::json!({
+                "card_id": parsed.card_id,
+                "action_id": parsed.action_id,
+            });
+            if let Some(target_state) = parsed.target_state {
+                forwarded["target_state"] = serde_json::Value::String(target_state);
+            }
+            let project = parsed.project;
+            let switch_on = (state.kanban_gate)();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::kanban_rpc::query_project_command(
+                    Path::new(&project),
+                    switch_on,
+                    "merge_recover",
+                    &forwarded,
+                    BOARD_TIMEOUT,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
+            let response = match outcome {
+                Ok(value) => ok_response(id, value),
+                Err(error) => err_response(id, crate::protocol::RpcError::internal(error)),
+            };
+            write_response(state.hub, state.client, response).await?;
+        }
         // 看板：一次取全部卡片，列映射交给前端。
         //
         // 应答永远是 `ok` 信封，`state` 字段区分 `ok` / `unavailable`：
@@ -696,6 +773,52 @@ fn requested_project(state: &AppState<'_>, params: &serde_json::Value) -> Option
 /// 两者都必须是非空白字符串。**先 trim 再判空**：桌面端从 DOM/URL 拼出来的路径
 /// 偶尔带首尾空格，而 `"  "` 这种值若当合法路径用，会变成一个既不存在也不报错的
 /// 项目。错误文案只点名缺的那一个字段，前端能直接显示给用户。
+/// `kanban/mergeRecover` 的入参：`project` / `cardId` / `actionId` 必填，
+/// `targetState` 可选且只允许 `done` | `needs_you`。
+///
+/// 这一层只做**形状**校验：某个 attempt 到底能不能恢复、卡片该落到什么状态，
+/// 全在看板侧判断。宿主复制一份业务规则，两份迟早不一致。
+fn parse_merge_recover_params(params: &serde_json::Value) -> Result<MergeRecoverParams, String> {
+    let required = |key: &str| -> Result<String, String> {
+        params
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("`{key}` is required"))
+    };
+    let target_state = match params.get("targetState") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) => match value.trim() {
+            "done" => Some("done".to_string()),
+            "needs_you" => Some("needs_you".to_string()),
+            other => {
+                return Err(format!(
+                    "`targetState` must be `done` or `needs_you`, got {other:?}"
+                ));
+            }
+        },
+        Some(_) => return Err("`targetState` must be a string".to_string()),
+    };
+    Ok(MergeRecoverParams {
+        project: required("project")?,
+        card_id: required("cardId")?,
+        action_id: required("actionId")?,
+        target_state,
+    })
+}
+
+/// `kanban/mergeRecover` 解析后的入参。字段名用 snake_case，与看板的
+/// `merge_recover` 方法一致；转发时不需要再改名。
+#[derive(Debug)]
+struct MergeRecoverParams {
+    project: String,
+    card_id: String,
+    action_id: String,
+    target_state: Option<String>,
+}
+
 fn parse_card_command_params(params: &serde_json::Value) -> Result<(String, String), String> {
     let required = |key: &str| -> Result<String, String> {
         params
@@ -784,6 +907,77 @@ mod tests {
         assert_eq!(
             parse_card_command_params(&json!({ "project": " /p/x ", "cardId": " c1 " })).unwrap(),
             ("/p/x".to_string(), "c1".to_string())
+        );
+    }
+
+    /// `kanban/mergeRecover` 的入参解析：三个必填项、一个可选的受限枚举。
+    ///
+    /// 这条钉的是**形状**判据：谁负责恢复判定（看板）不该被这里重复一遍，但
+    /// 「缺字段」「targetState 拼错」必须在这里就挡掉，不能变成一次注定失败的
+    /// socket 往返。
+    #[test]
+    fn parse_merge_recover_params_requires_three_fields_and_a_known_target() {
+        // 三个必填项逐个缺失。
+        for (missing, expected) in [
+            ("project", "`project` is required"),
+            ("cardId", "`cardId` is required"),
+            ("actionId", "`actionId` is required"),
+        ] {
+            let mut params = json!({ "project": "/p", "cardId": "c1", "actionId": "a1" });
+            params.as_object_mut().unwrap().remove(missing);
+            assert_eq!(
+                parse_merge_recover_params(&params).unwrap_err(),
+                expected,
+                "missing {missing}"
+            );
+        }
+        // 空白与错类型同样拒绝。
+        assert!(
+            parse_merge_recover_params(
+                &json!({ "project": " ", "cardId": "c1", "actionId": "a1" })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_merge_recover_params(&json!({ "project": 1, "cardId": "c1", "actionId": "a1" }))
+                .is_err()
+        );
+
+        // 合法值去掉首尾空白；targetState 两种拼写都接受。
+        let parsed = parse_merge_recover_params(&json!({
+            "project": " /p/x ", "cardId": " c1 ", "actionId": " a1 ", "targetState": "needs_you",
+        }))
+        .unwrap();
+        assert_eq!(parsed.project, "/p/x");
+        assert_eq!(parsed.card_id, "c1");
+        assert_eq!(parsed.action_id, "a1");
+        assert_eq!(parsed.target_state.as_deref(), Some("needs_you"));
+
+        // 缺失与 null 都表示「没给结论」，不能变成空串。
+        for params in [
+            json!({ "project": "/p", "cardId": "c1", "actionId": "a1" }),
+            json!({ "project": "/p", "cardId": "c1", "actionId": "a1", "targetState": null }),
+        ] {
+            assert_eq!(
+                parse_merge_recover_params(&params).unwrap().target_state,
+                None
+            );
+        }
+
+        // 其它取值一律拒绝，且错误里点名两个合法值。
+        let error = parse_merge_recover_params(&json!({
+            "project": "/p", "cardId": "c1", "actionId": "a1", "targetState": "running",
+        }))
+        .unwrap_err();
+        assert!(
+            error.contains("done") && error.contains("needs_you"),
+            "{error}"
+        );
+        assert!(
+            parse_merge_recover_params(&json!({
+                "project": "/p", "cardId": "c1", "actionId": "a1", "targetState": 7,
+            }))
+            .is_err()
         );
     }
 
