@@ -5,8 +5,7 @@
  * The runtime treats a registration as "a frontend is using this project", so the
  * shell must not register whatever merely appears in the sidebar. A project the
  * user opened last week and never returned to must not keep a daemon alive
- * forever, and a project the user left while it is still working must not be
- * released out from under that work.
+ * forever.
  *
  * The rule is therefore exactly two sources of demand:
  *
@@ -15,7 +14,9 @@
  * 2. any project that has a thread **still working** (`running` or awaiting
  *    approval) — background work is a real reason to stay attached.
  *
- * Everything else is not demand, including "it is in the recent list".
+ * Everything else is not demand, including "it is in the recent list". Demand
+ * only ever *adds* a project: once a project's daemon is opened during a desktop
+ * session it stays leased until the app exits (see [`leaseDecision`]).
  */
 
 /** Thread states that mean the runtime is still doing work in that project. */
@@ -112,6 +113,23 @@ export function wantedProjects(input: {
   return [...wanted].sort();
 }
 
+/**
+ * What to acquire and release so the shell's leases match demand.
+ *
+ * Acquire only: every wanted project not yet owned. `release` is always empty
+ * during a session -- an opened project's daemon stays resident until the desktop
+ * app exits, when `runtime_lifecycle.rs::shutdown` releases every held lease in
+ * parallel within its quit grace.
+ *
+ * This is deliberate, not an oversight. Thread status is a poor proxy for "this
+ * project is still in use": `spawn_agent` is asynchronous, so a parent turn
+ * returns to `idle` while its children keep running. Releasing on that drop took
+ * the daemon's business-active count to zero, and the guardian then began an
+ * irreversible drain -- up to 84 restarts a day, each one killing live workers.
+ *
+ * Keeping N projects open costs N resident daemons; that is the accepted
+ * trade-off (see the design spec) for never killing work out from under a user.
+ */
 export function leaseDecision(input: LeaseInput): LeaseDecision {
   const wanted = new Set(wantedProjects(input));
 
@@ -120,13 +138,8 @@ export function leaseDecision(input: LeaseInput): LeaseDecision {
   for (const project of wanted) {
     if (!owned.has(project)) acquire.push(project);
   }
-  const release: string[] = [];
-  for (const project of owned) {
-    if (!wanted.has(project)) release.push(project);
-  }
   // Deterministic order: the side effects run in this order, and a stable order
   // makes a log of the switches readable.
   acquire.sort();
-  release.sort();
-  return { acquire, release };
+  return { acquire, release: [] };
 }
