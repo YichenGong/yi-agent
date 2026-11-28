@@ -1461,6 +1461,27 @@ impl ThreadStore {
         Ok(updated.map(|_| new_value))
     }
 
+    /// 记录一次**用户输入**（回合开始或中途追加），返回写入后的值。
+    ///
+    /// 与 [`Self::mark_turn_completed`] 同口径：取 `max(旧值, now)`，故乱序调用、
+    /// 时钟回拨、同一轮的两条路径都走一遍，都不会让排序键倒退。
+    ///
+    /// 有意**不**刷新 `updated_at`：那个字段的语义是「会话最近活跃」，仍被
+    /// `lead_loop` 的唤醒判据与其它读取方使用，混合进来只会让两处语义都失真。
+    ///
+    /// 返回 `None` 表示 thread 不存在或 meta 不可读。
+    pub fn mark_input(&self, id: &str) -> io::Result<Option<i64>> {
+        let mut new_value = 0;
+        let updated = self.update_meta_with(id, |meta| {
+            let next = meta.last_input_at.max(now_millis());
+            let advanced = next != meta.last_input_at;
+            meta.last_input_at = next;
+            new_value = meta.last_input_at;
+            advanced
+        })?;
+        Ok(updated.map(|_| new_value))
+    }
+
     /// 直接把已读水位写成给定值。**仅供测试**模拟「时钟回拨后再标记」。
     #[cfg(test)]
     pub fn set_last_read_at_for_test(&self, id: &str, at: i64) -> io::Result<()> {
@@ -2670,6 +2691,31 @@ mod tests {
             ids,
             vec!["thread-new", "thread-old"],
             "legacy meta must keep the updated_at order"
+        );
+    }
+
+    #[test]
+    fn mark_input_is_monotonic_and_no_op_for_unknown_id() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+
+        let first = s.mark_input("thread-a").unwrap().expect("known thread");
+        assert!(first > 0, "an input stamp must be a real timestamp");
+
+        // 把盘上的值回拨到更早，再标记一次：必须取 max，不得倒退。
+        s.update_meta("thread-a", |m| m.last_input_at = first - 1_000)
+            .unwrap();
+        let second = s.mark_input("thread-a").unwrap().expect("known thread");
+        assert!(
+            second >= first,
+            "last_input_at must never move backwards: {second} < {first}"
+        );
+
+        // 未知 id：`Ok(None)`，且不得凭空造出 meta 文件。
+        assert!(s.mark_input("thread-missing").unwrap().is_none());
+        assert!(
+            !s.meta_path("thread-missing").exists(),
+            "marking an unknown thread must not create a meta file"
         );
     }
 
