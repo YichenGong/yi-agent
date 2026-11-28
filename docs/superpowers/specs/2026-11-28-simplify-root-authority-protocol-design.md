@@ -62,7 +62,7 @@ InvalidRequest: the daemon refused the install: StaleAttempt
    - 保留：`scope_key: String`、`generation: String`、`owner: String`、`root_id: String`、`binding_epoch: u64`、`nonce: String`（原 `challenge_nonce` 更名，用于一问一答帧关联）、`remaining_lease_ms: u64`、`authority_scope: RootAuthorityScope`、`workspace: std::path::PathBuf`（原从 `Prepare.intent.workspace` 传入，现随 `Install` 一次带齐）。
    - 移除：`authority_seq`、`challenge_nonce`。
 2. **`AuthorityMessage`** 精简为三个变体：
-   - `Install { stamp: AuthorityStamp, authorization: RootAuthorization }`（请求-响应，幂等 upsert）
+   - `Install { stamp: AuthorityStamp, authorization: Box<RootAuthorization> }`（请求-响应，幂等 upsert）。授权体装箱是必须的：它比其它变体宽约四倍，而不装箱会让每个变体、以及包着它们的 `BridgeFrame` 都按最宽的那个对齐，撑大这条每帧都要过一次的内核通道消息。
    - `RevokeOwner { owner: String, generation: String }`（单向通知，恒不回帧）
    - `Drain { generation: String }`（单向通知，恒不回帧）
    - 移除：`Renew`。
@@ -127,7 +127,8 @@ InvalidRequest: the daemon refused the install: StaleAttempt
      - 若已有 `existing_owner` 且 `existing_owner != client_run_id`，拒绝；
      - 若 `self.granted.get(root_id)` 存在且 `existing.client_run_id == client_run_id`：保持 `binding_epoch = existing.binding_epoch` 不变；否则 `binding_epoch = 1`；
      - 生成新 `capability`，写入 `self.granted`。
-   - `revoke_owner(client_run_id)`：直接从 `self.granted` 移除该客户端所有条目，返回是否至少移除了一条（`bool` 或 `Vec<String>`）。
+   - `revoke_owner(client_run_id)`：直接从 `self.granted` 移除该客户端所有条目，返回移除掉的 root id 列表（`Vec<String>`），供 `RevokeOwner` 只做一次通知用。
+   - `AuthorizeRequest` 删除 `intent` 字段：两阶段方案里它只被用来把 `workspace` 存进 `reserved`，单步之后根 id 与 workspace 都由调用方直接带进 `Install`，表里不再有第二个消费者，留着只会诱使后续实现又把它当状态用。
    - `clear_for_daemon_reset()`：直接 `self.granted.clear()`。
 2. **`Guardian::exchange`** 简化为单次往返：
    - 若 `self.bridge.is_none()`，返回 `Ok(BridgeOutcome::NoBridge)`；
