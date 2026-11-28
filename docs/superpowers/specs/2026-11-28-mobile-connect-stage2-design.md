@@ -118,6 +118,8 @@
 ## 3. 前端设计（`desktop/src/`，仅作用于远端客户端 `isRemoteClient()`）
 
 > 桌面端（stdio 本地模式）保持现有 `historyFirst` 路径不变，第二阶段所有只读冷开、裁剪缓存复用与懒激活逻辑均收敛在 `isRemoteClient()` 分支或受其门控。
+>
+> **与第一阶段产物的衔接**：第一阶段已在 `main` 合入 `ContentMetaItem` / `contentMetaIndex`（同步元数据索引）、`SelectPath` / `handshakePerf`（控制台耗时打点）以及 `listSynced` 列表对账闸门。第二阶段直接基于这些结构演进：`cacheMetaRef` 保持 `ContentMetaItem` 形态，`persistContent` 写盘时返回的 `outcome.meta.trimmed` 会自动同步到 `localStorage` 元数据索引；`SelectPath` 新增 `"readonly_tail"` 路径值以区分第二阶段的只读尾部冷开与老的 `"full_resume"`。
 
 ### 3.1 会话模型扩展（`desktop/src/lib/session.ts` & `desktop/src/lib/threadStore.ts`）
 
@@ -162,8 +164,9 @@
      - 保持现有的静默尾部补齐（`thread/readItems` 带 `afterItemId`）逻辑，把离线期间的新增尾部补齐。
      - 若用户不往上翻，就永远不拉头部；向上滚到顶部时自动用 `oldestItemId` 分页补拉。
 
-3. **写回缓存的 `trimmed` 语义对齐**
-   - `ContentStore` 在持久化时，若本次写盘裁剪了头部 **或者** `view.hasOlder === true`（说明内存里本来就只有尾部），写盘标记 `trimmed = true`。这样下次冷启动重新读入缓存时，仍知道头部还有更早历史可供上翻。
+3. **写回缓存的 `trimmed` 语义对齐（联动第一阶段同步元数据索引）**
+   - `ContentStore` 在持久化时，若本次写盘裁剪了头部 **或者** `view.hasOlder === true`（说明内存里本来就只有尾部），写盘标记 `trimmed = true`。
+   - 第一阶段的 `persistContent` 会直接把 `entry.trimmed` 投影进返回的 `outcome.meta`（`ContentMetaItem`）并经 `syncMetaIndex()` 写回 `localStorage`，因此下次冷启时同步索引天然知道该会话头部被裁过、恢复后自动置 `hasOlder = true`。
 
 ---
 
@@ -182,7 +185,7 @@
      - 期间设置 `syncState = "syncing"`；返回后 `upsertItems(r.items)`、采纳 `usage`/`totals`，并写入：
        - 若响应包含 `hasOlder`（新服务端）：`view.hasOlder = Boolean(r.hasOlder)`，`view.oldestItemId = r.oldestItemId ?? firstServerItemId(v.session.items)`。
        - 若响应不含 `hasOlder`（老服务端降级）：`view.hasOlder = false`，`view.oldestItemId = null`。
-     - 完成后 `syncState = "synced"`，清除 `cachedAt` 标注，刷盘缓存。
+     - 完成后 `syncState = "synced"`，清除 `cachedAt` 标注，刷盘缓存（透传 `hasOlder`），返回 `SelectPath` 为 `"readonly_tail"` 供第一阶段 `handshakePerf` 统计。
      - `runtimeState` 置为：若此时会话状态为 `running` / `awaiting_approval` 则为 `"active"`，否则为 `"cold"`。
 3. **例外：`forceResume`（`stale_context` 锚点失效强制重对账）**
    - 手机端收到 `stale_context` 时，同样走「清空 + 只读尾部 `limit: 60` 重拉」即可恢复视图；若此前已是 `active`，按需轻量激活或保持热态，不再回放全量历史。
