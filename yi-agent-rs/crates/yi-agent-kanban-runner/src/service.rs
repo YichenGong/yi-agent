@@ -2371,7 +2371,8 @@ impl BoardService {
 
     /// 释放合并名额。**不碰 git、不改卡片状态**。
     ///
-    /// 合并成没成由模型自己看 git 判断并 `state <card> done`；这里只回答「名额    /// 还在不在我手上」。`Cleared` 表示本进程根本没持有名额（别人的合并、或
+    /// 合并成没成由模型自己看 git 判断并 `state <card> done`；这里只回答「名额
+    /// 还在不在我手上」。`Cleared` 表示本进程根本没持有名额（别人的合并、或
     /// 已经释放过一次），不是错误。
     pub fn merge_finish(&self, card_id: &str) -> Result<MergeFinish, String> {
         // 安全记录还在:这一轮有没有结束不是调用方说了算。daemon 会在
