@@ -83,6 +83,20 @@ max-threads = 1
 filter = 'binary_id(yi-agent-supervisors::supervisor) + binary_id(yi-agent::managed_production_integration)'
 test-group = 'spawn-heavy'
 
+# `two_concurrent_prepares_yield_one_runtime` 需要 fork 两个 sidecar 并等它们
+# 各回一个帧，而帧的产出要经过 runtime 启动。它已经进了 `spawn-heavy`（与
+# supervisor 串行），但串行只保证组内不重叠——组外仍有上千条测试在跑。GitLab
+# ci-push 实测（2026-11-28，6954 条全量并跑）：这条在 90s 的 START_BUDGET 内
+# 一帧未出，同一时刻同批的 view_image 测试从 <1s 被拖到 24~35s，说明机器整体
+# 被压满、子进程排不到 CPU。单跑 2.97s。
+#
+# `threads-required` 让 nextest 只有在拿得到 12 个并发槽位时才启动它：既不会
+# 与几千条测试抢 CPU，也不必整包串行（该二进制 32 条，串行代价 36s）。
+# 判据不变，预算不变，只是让它跑在机器相对空闲的窗口里。
+[[profile.default.overrides]]
+filter = 'test(two_concurrent_prepares_yield_one_runtime)'
+threads-required = 12
+
 # 另有两条「依赖真实 OS 调度、写成固定超时轮询」的测试，在全量并跑时也会红。
 # 它们不在上面两个二进制里，所以按 `test()` 精确点名，不整包串行（两个二进制
 # 加起来近 1800 条，整包串行的代价无法接受）。

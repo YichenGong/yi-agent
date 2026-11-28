@@ -20,6 +20,23 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
+# 统一的 curl 包装：强制 HTTP/1.1 + 重试。
+#
+# 为什么必须显式 `--http1.1`：GitHub 侧偶发 `HTTP/2 framing layer error`
+# （curl 退出码 16），不是 4xx/5xx，`--retry` 默认也不重试它。v0.1.17 的
+# `Update Homebrew tap` 就是这样以 exit 16 失败：npm 与 Release 资产都已发好，
+# 只差这一步，整条 Release 标红。HTTP/1.1 没有分帧层，从根上避开这类错误。
+#
+# `--retry-all-errors` 让重试覆盖「连接已建立但传输中断」的情形，否则
+# `--retry` 只重试连接阶段的失败。
+gh_curl() {
+  curl --http1.1 \
+       --retry 5 \
+       --retry-delay 2 \
+       --retry-all-errors \
+       "$@"
+}
+
 # 使用 mktemp 创建临时文件,带 trap 清理
 FORMULA_FILE=$(mktemp /tmp/yi-agent.XXXXXX.rb)
 trap 'rm -f "$FORMULA_FILE"' EXIT
@@ -28,9 +45,9 @@ trap 'rm -f "$FORMULA_FILE"' EXIT
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"
 
 echo "Fetching SHA256 files from $BASE_URL..."
-INTEL_MAC_SHA=$(curl -sfL "$BASE_URL/yi-agent-x86_64-apple-darwin.tar.gz.sha256")
-ARM_MAC_SHA=$(curl -sfL "$BASE_URL/yi-agent-aarch64-apple-darwin.tar.gz.sha256")
-LINUX_SHA=$(curl -sfL "$BASE_URL/yi-agent-x86_64-unknown-linux-gnu.tar.gz.sha256")
+INTEL_MAC_SHA=$(gh_curl -sfL "$BASE_URL/yi-agent-x86_64-apple-darwin.tar.gz.sha256")
+ARM_MAC_SHA=$(gh_curl -sfL "$BASE_URL/yi-agent-aarch64-apple-darwin.tar.gz.sha256")
+LINUX_SHA=$(gh_curl -sfL "$BASE_URL/yi-agent-x86_64-unknown-linux-gnu.tar.gz.sha256")
 
 if [ -z "$INTEL_MAC_SHA" ] || [ -z "$ARM_MAC_SHA" ] || [ -z "$LINUX_SHA" ]; then
   echo "ERROR: 无法获取 SHA256,可能 Release 资产未上传完成"
@@ -82,7 +99,7 @@ CONTENT=$(base64 < "$FORMULA_FILE" | tr -d '\n')
 # 获取当前文件 SHA(支持首次创建场景)
 echo "Checking for existing formula in $TAP_REPO..."
 FILE_SHA=""
-RESPONSE=$(curl -sfL \
+RESPONSE=$(gh_curl -sfL \
   -H "Authorization: token $TAP_REPO_TOKEN" \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/repos/$TAP_REPO/contents/Formula/yi-agent.rb" 2>/dev/null) || true
@@ -108,7 +125,7 @@ fi
 
 echo "Updating Formula/yi-agent.rb to version $VERSION..."
 
-RESPONSE=$(curl -sfL \
+RESPONSE=$(gh_curl -sfL \
   -X PUT \
   -H "Authorization: token $TAP_REPO_TOKEN" \
   -H "Accept: application/vnd.github+json" \
