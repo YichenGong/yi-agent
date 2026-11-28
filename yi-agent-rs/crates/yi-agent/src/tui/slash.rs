@@ -484,7 +484,7 @@ impl TuiLiveView {
 /// Read-only, secret-free view of the running session's configuration.
 ///
 /// Assembled once in `main.rs` from `RuntimeConfig` / `AgentConfig` / the MCP
-/// manager / the persisted runtime preference. The model is **not** stored here:
+/// manager. The model is **not** stored here:
 /// `/model` can change it mid-session, so `render` takes the live value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiConfigSnapshot {

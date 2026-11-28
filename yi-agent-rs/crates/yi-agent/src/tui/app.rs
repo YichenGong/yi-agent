@@ -16237,6 +16237,30 @@ mod runtime_restart_notice_tests {
             "the version wrapped onto its own line, away from the remedy it qualifies"
         );
     }
+}
+
+/// 终端通知的纯逻辑：事件 → 候选通知、焦点 → 是否发送。
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+    use crate::tui::history::HistoryState;
+
+    #[test]
+    fn turn_complete_uses_last_assistant_text() {
+        use yi_agent_core::DoneReason;
+        let mut state = NotificationState::new();
+        let mut history = HistoryState::new();
+        history.push_event(AgentEvent::AssistantText("已完成重构".into()), 80);
+
+        state.observe(
+            &AgentEvent::Done {
+                reason: DoneReason::EndTurn,
+            },
+            &history,
+            true,
+        );
+        assert_eq!(state.pending_text(), Some("已完成重构"));
+    }
 
     #[test]
     fn turn_complete_without_text_falls_back() {

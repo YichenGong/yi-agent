@@ -4109,7 +4109,7 @@ fn run_tui_agent(
             }
 
             loop {
-                // Wait for user input, runtime startup choice, or a control command.
+                // Wait for a prompt or a control command.
                 let input = tokio::select! {
                     biased;
                     cmd = control_rx.recv() => DriverInput::Control(cmd),
