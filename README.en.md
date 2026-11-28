@@ -32,6 +32,11 @@ brew install YichenGong/yi-agent/yi-agent
 > `--registry=https://registry.npmjs.org` explicitly. Mirrors lag behind; a
 > missing platform subpackage shows up as `Platform package ... not installed`.
 
+> If `yi-agent` is not found after install: for npm, run
+> `export PATH="$(npm prefix -g)/bin:$PATH"` (and add it to `~/.zshrc` / `~/.bashrc`);
+> for Homebrew, run `eval "$(brew shellenv)"`, or `brew link --overwrite yi-agent`
+> if an existing binary blocks linking.
+
 The desktop app, offline dmg, and building from source are covered in the user
 guide ([docs/guide.md](docs/guide.md), Chinese).
 

@@ -59,6 +59,10 @@ jobs:
         working-directory: yi-agent-rs
         run: just desktop-check
 
+      - name: npm link-bin PATH self-heal unit tests
+        working-directory: yi-agent-rs
+        run: just npm-link-bin-check
+
   kanban:
     # 看板已并入主 workspace（三个成员 crate），但仍需单独一个 job：
     #

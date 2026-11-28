@@ -28,6 +28,11 @@ brew install YichenGong/yi-agent/yi-agent
 > 国内网络建议显式指定官方源 `--registry=https://registry.npmjs.org`。第三方镜像
 > 同步有延迟，缺平台子包时会报 `Platform package ... not installed`。
 
+> 若安装后提示 `command not found: yi-agent`：npm 渠道执行
+> `export PATH="$(npm prefix -g)/bin:$PATH"`（并写入 `~/.zshrc` / `~/.bashrc`）；
+> Homebrew 渠道执行 `eval "$(brew shellenv)"`，若路径被占用则执行
+> `brew link --overwrite yi-agent`。
+
 桌面 App、内网 dmg、从源码构建等其它安装方式见
 [使用指南](docs/guide.md#其余安装方式)。
 
