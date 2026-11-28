@@ -109,10 +109,12 @@ run_stubbed_main() {
 
 # 用例 A：成功路径必须 exit 0，且不留临时文件。
 #
-# 用 find 而不是 `ls glob` 计数：无匹配时 `ls` 返回非 0，在 set -e + pipefail 下
-# 会直接中断整个测试脚本；find 无匹配时仍返回 0。
+# 用 find /tmp/（带尾斜杠）而不是 `find /tmp` 或 `ls glob` 计数：
+#   - macOS 上 /tmp 是指向 private/tmp 的符号链接，`find /tmp` 默认不跟随起始符号链接
+#     而恒返回 0，加尾斜杠才能在 macOS 和 Linux 两端都真正枚举目录内文件；
+#   - 无匹配时 `ls` 返回非 0 会在 set -e + pipefail 下中断脚本，find 无匹配仍返回 0。
 count_tmp_rb() {
-  find /tmp -maxdepth 1 -name 'yi-agent.*.rb' 2>/dev/null | wc -l | tr -d ' '
+  find /tmp/ -maxdepth 1 -name 'yi-agent.*.rb' 2>/dev/null | wc -l | tr -d ' '
 }
 
 tmp_before="$(count_tmp_rb)"

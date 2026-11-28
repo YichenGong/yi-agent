@@ -320,6 +320,30 @@ test('run: silently skips when no writable candidate dir exists in PATH', () => 
   }
 });
 
+test('isNpmOwnedLink: refuses when realpathSync fails with non-ENOENT error', () => {
+  const root = makeTempDir();
+  try {
+    const realTarget = path.join(root, 'real-bin');
+    fs.writeFileSync(realTarget, 'x', { mode: 0o755 });
+    const link = path.join(root, 'yi-agent');
+    fs.symlinkSync(realTarget, link);
+
+    const origRealpath = fs.realpathSync;
+    fs.realpathSync = () => {
+      const err = new Error('permission denied');
+      err.code = 'EACCES';
+      throw err;
+    };
+    try {
+      assert.equal(isNpmOwnedLink(link), false);
+    } finally {
+      fs.realpathSync = origRealpath;
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // --- exit-0 invariant: spawn the real entry point, never fail `npm install` ---
 
 test('invariant: non-global install exits 0 with no output', () => {

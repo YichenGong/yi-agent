@@ -111,8 +111,10 @@ function isNpmOwnedLink(linkPath) {
     if (real.includes(NPM_PKG_MARKER)) {
       return true;
     }
-  } catch (_) {
-    return true;
+  } catch (e) {
+    // Only treat ENOENT (broken symlink via TOCTOU) as safe to replace;
+    // EACCES / ELOOP / etc. mean ownership cannot be proven, so refuse.
+    return Boolean(e && e.code === 'ENOENT');
   }
   return false;
 }
