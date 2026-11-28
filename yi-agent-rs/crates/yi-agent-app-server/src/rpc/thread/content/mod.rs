@@ -17,6 +17,119 @@ use std::sync::Arc;
 pub(crate) mod diff_read;
 pub(crate) mod list_all;
 
+/// 向上翻页（`beforeItemId`）在调用方未给 `limit` 时的一页条数。
+const DEFAULT_BEFORE_PAGE_LIMIT: usize = 200;
+/// 任何模式的 `limit` 上限：防止一次请求把整段历史经中继重发。
+const MAX_READ_ITEMS_LIMIT: usize = 500;
+
+/// `thread/readItems` 一次切片的结果（纯数据，便于单测）。
+struct ReadItemsSlice {
+    items: Vec<crate::protocol::Item>,
+    has_older: bool,
+    oldest_item_id: Option<String>,
+    total_count: usize,
+    anchor_missing: bool,
+}
+
+/// 按请求参数切出本次要回传的 items。
+///
+/// 四种模式互斥，优先顺序见设计 §2.1：
+/// 1. `after`（增量尾部，保持既有语义；锚点缺失时退化为全量，若有 `limit` 则取尾部）；
+/// 2. `before`（向上翻页；锚点缺失时返回空并标记 `anchor_missing`）；
+/// 3. 仅 `limit`（尾部窗口）；
+/// 4. 三者皆无（老客户端全量）。
+fn slice_read_items(
+    all: Vec<crate::protocol::Item>,
+    after: Option<&str>,
+    before: Option<&str>,
+    limit: Option<usize>,
+) -> ReadItemsSlice {
+    let total_count = all.len();
+    let clamped_limit = limit.map(|n| n.clamp(1, MAX_READ_ITEMS_LIMIT));
+
+    if let Some(aid) = after {
+        return match all.iter().position(|it| item_id(it) == Some(aid)) {
+            Some(i) => {
+                let items: Vec<_> = all.into_iter().skip(i + 1).collect();
+                let oldest_item_id = items.first().and_then(item_id).map(str::to_string);
+                ReadItemsSlice {
+                    items,
+                    has_older: false,
+                    oldest_item_id,
+                    total_count,
+                    anchor_missing: false,
+                }
+            }
+            None => {
+                // 锚点缺失（可能被 compact 丢弃）：退化为返回全部；若给了 `limit`
+                // 则只取尾部 `limit` 条，并如实计算 `hasOlder`。
+                let start = clamped_limit
+                    .map(|l| total_count.saturating_sub(l))
+                    .unwrap_or(0);
+                let items: Vec<_> = all.into_iter().skip(start).collect();
+                let oldest_item_id = items.first().and_then(item_id).map(str::to_string);
+                ReadItemsSlice {
+                    items,
+                    has_older: start > 0,
+                    oldest_item_id,
+                    total_count,
+                    anchor_missing: false,
+                }
+            }
+        };
+    }
+
+    if let Some(bid) = before {
+        return match all.iter().position(|it| item_id(it) == Some(bid)) {
+            Some(idx) => {
+                let page_limit = clamped_limit.unwrap_or(DEFAULT_BEFORE_PAGE_LIMIT);
+                let start = idx.saturating_sub(page_limit);
+                // `items[start..idx]`：保持从旧到新，且不含锚点自身。
+                let items: Vec<_> = all.into_iter().skip(start).take(idx - start).collect();
+                let oldest_item_id = items.first().and_then(item_id).map(str::to_string);
+                ReadItemsSlice {
+                    items,
+                    has_older: start > 0,
+                    oldest_item_id,
+                    total_count,
+                    anchor_missing: false,
+                }
+            }
+            // 未命中锚点（期间历史被压缩/清空）：让前端重置分页并按尾部重拉。
+            None => ReadItemsSlice {
+                items: Vec::new(),
+                has_older: false,
+                oldest_item_id: None,
+                total_count,
+                anchor_missing: true,
+            },
+        };
+    }
+
+    if let Some(page_limit) = clamped_limit {
+        let start = total_count.saturating_sub(page_limit);
+        let items: Vec<_> = all.into_iter().skip(start).collect();
+        let oldest_item_id = items.first().and_then(item_id).map(str::to_string);
+        return ReadItemsSlice {
+            items,
+            has_older: start > 0,
+            oldest_item_id,
+            total_count,
+            anchor_missing: false,
+        };
+    }
+
+    // 全量兼容模式（老客户端路径）：行为与改造前一致。
+    let oldest_item_id = all.first().and_then(item_id).map(str::to_string);
+    ReadItemsSlice {
+        items: all,
+        has_older: false,
+        oldest_item_id,
+        total_count,
+        anchor_missing: false,
+    }
+}
+
 /// 本组认领的 method。`threads` 是 `thread/list` 的旧名，同一个臂兼收二者，
 /// 故调用方按 `thread/list` 分派、归属判断要把它算进来。
 pub(crate) fn owns(method: &str) -> bool {
@@ -279,10 +392,25 @@ pub(crate) async fn handle(
                 .get("afterItemId")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let before = req
+                .params
+                .get("beforeItemId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let limit = req
+                .params
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n as usize);
             let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
-            let loaded = match store.load(&thread_id) {
-                Ok(Some(l)) => l,
-                Ok(None) => {
+            // 读盘移出事件主循环：大 `.jsonl` 的解析会阻塞其它 RPC 与推送。
+            // `ThreadStore` 是 `Arc`，clone 一份句柄进阻塞线程即可。
+            let load_store = Arc::clone(&store);
+            let load_tid = thread_id.clone();
+            let loaded = match tokio::task::spawn_blocking(move || load_store.load(&load_tid)).await
+            {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) => {
                     write_response(
                         state.hub,
                         state.client,
@@ -291,11 +419,20 @@ pub(crate) async fn handle(
                     .await?;
                     return Ok(Flow::Continue);
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     write_response(
                         state.hub,
                         state.client,
                         err_response(id, RpcError::internal(e.to_string())),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+                Err(join_err) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(join_err.to_string())),
                     )
                     .await?;
                     return Ok(Flow::Continue);
@@ -309,30 +446,123 @@ pub(crate) async fn handle(
             // 同一份 `load` 已经算出的累计量：客户端拿到它才能显示「会话累计」，
             // 而不是只能拿最后一轮快照近似。
             let loaded_totals = loaded.totals;
-            let items: Vec<crate::protocol::Item> = match after {
-                Some(aid) => match loaded
-                    .items
-                    .iter()
-                    .position(|it| item_id(it) == Some(aid.as_str()))
-                {
-                    // 找到锚点：只给它之后的部分。
-                    Some(i) => loaded.items.into_iter().skip(i + 1).collect(),
-                    // 锚点缺失（可能被 compact 丢弃）：返回全部，由客户端按 id 去重。
-                    None => loaded.items,
-                },
-                None => loaded.items,
-            };
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(
-                    id,
-                    json!({ "items": items, "usage": loaded_usage, "totals": loaded_totals }),
-                ),
-            )
-            .await?;
+            let slice = slice_read_items(loaded.items, after.as_deref(), before.as_deref(), limit);
+            let mut result = json!({
+                "items": slice.items,
+                "usage": loaded_usage,
+                "totals": loaded_totals,
+                "hasOlder": slice.has_older,
+                "oldestItemId": slice.oldest_item_id,
+                "totalCount": slice.total_count,
+            });
+            // 仅锚点缺失时附带；省略即表示 false（设计 §2.1）。
+            if slice.anchor_missing {
+                result["anchorMissing"] = json!(true);
+            }
+            write_response(state.hub, state.client, ok_response(id, result)).await?;
         }
         _ => return Ok(Flow::Unknown),
     }
     Ok(Flow::Continue)
+}
+
+#[cfg(test)]
+mod read_items_tests {
+    use super::*;
+    use crate::protocol::Item;
+
+    fn make_items(n: usize) -> Vec<Item> {
+        (0..n)
+            .map(|i| Item::UserMessage {
+                id: format!("item-{i}"),
+                text: format!("msg-{i}"),
+                attachments: vec![],
+                images: vec![],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tail_window_slices_last_n_and_sets_has_older() {
+        let slice = slice_read_items(make_items(10), None, None, Some(4));
+        assert_eq!(slice.items.len(), 4);
+        assert_eq!(item_id(&slice.items[0]), Some("item-6"));
+        assert_eq!(item_id(&slice.items[3]), Some("item-9"));
+        assert!(slice.has_older);
+        assert_eq!(slice.oldest_item_id.as_deref(), Some("item-6"));
+        assert_eq!(slice.total_count, 10);
+        assert!(!slice.anchor_missing);
+    }
+
+    #[test]
+    fn tail_window_when_limit_covers_all_sets_has_older_false() {
+        let slice = slice_read_items(make_items(4), None, None, Some(60));
+        assert_eq!(slice.items.len(), 4);
+        assert!(!slice.has_older);
+        assert_eq!(slice.oldest_item_id.as_deref(), Some("item-0"));
+        assert_eq!(slice.total_count, 4);
+    }
+
+    #[test]
+    fn before_item_id_pages_backward_until_start() {
+        let all = make_items(10);
+        let p1 = slice_read_items(all.clone(), None, Some("item-6"), Some(4));
+        assert_eq!(p1.items.len(), 4);
+        assert_eq!(item_id(&p1.items[0]), Some("item-2"));
+        assert_eq!(item_id(&p1.items[3]), Some("item-5"));
+        assert!(p1.has_older);
+        assert_eq!(p1.oldest_item_id.as_deref(), Some("item-2"));
+
+        let p2 = slice_read_items(all, None, Some("item-2"), Some(4));
+        assert_eq!(p2.items.len(), 2);
+        assert_eq!(item_id(&p2.items[0]), Some("item-0"));
+        assert_eq!(item_id(&p2.items[1]), Some("item-1"));
+        assert!(!p2.has_older);
+        assert_eq!(p2.oldest_item_id.as_deref(), Some("item-0"));
+    }
+
+    #[test]
+    fn before_item_id_missing_sets_anchor_missing() {
+        let slice = slice_read_items(make_items(5), None, Some("gone"), Some(10));
+        assert!(slice.items.is_empty());
+        assert!(!slice.has_older);
+        assert!(slice.anchor_missing);
+        assert_eq!(slice.oldest_item_id, None);
+    }
+
+    #[test]
+    fn after_item_id_preserves_legacy_incremental_semantics() {
+        let slice = slice_read_items(make_items(5), Some("item-2"), None, None);
+        assert_eq!(slice.items.len(), 2);
+        assert_eq!(item_id(&slice.items[0]), Some("item-3"));
+        assert!(!slice.has_older);
+    }
+
+    #[test]
+    fn after_item_id_missing_with_limit_caps_to_tail() {
+        let slice = slice_read_items(make_items(10), Some("gone"), None, Some(3));
+        assert_eq!(slice.items.len(), 3);
+        assert_eq!(item_id(&slice.items[0]), Some("item-7"));
+        assert!(slice.has_older);
+    }
+
+    #[test]
+    fn no_params_returns_all_for_legacy_clients() {
+        let slice = slice_read_items(make_items(5), None, None, None);
+        assert_eq!(slice.items.len(), 5);
+        assert!(!slice.has_older);
+        assert_eq!(slice.total_count, 5);
+    }
+
+    #[test]
+    fn empty_thread_and_limit_clamping() {
+        let empty = slice_read_items(vec![], None, None, Some(60));
+        assert!(empty.items.is_empty());
+        assert!(!empty.has_older);
+        assert_eq!(empty.oldest_item_id, None);
+
+        let zero_limit = slice_read_items(make_items(5), None, None, Some(0));
+        assert_eq!(zero_limit.items.len(), 1);
+        assert!(zero_limit.has_older);
+    }
 }

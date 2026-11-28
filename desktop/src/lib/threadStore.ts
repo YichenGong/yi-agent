@@ -3,6 +3,14 @@ import { delegationWarningFor } from "./delegationStatus";
 import type { ApprovalRequest, Notification, ThreadStatus, ThreadSummary } from "./protocol";
 import type { ThreadMode } from "./threadPermissionMode";
 
+/**
+ * 一条会话的运行环境激活状态（见 `ThreadView.runtimeState`）。
+ *
+ * 放在这里而不是 `App.tsx`：`ThreadView` 是它的归属容器，分页/懒激活的几个
+ * 调用点（`App.tsx`、`ChatView` 的宿主接线）都需要这个类型。
+ */
+export type RuntimeState = "cold" | "activating" | "active";
+
 /** 单个 thread 的客户端视图：会话 + 服务端权威状态 + 未读 + 待处理审批。 */
 export interface ThreadView {
   session: Session;
@@ -81,6 +89,31 @@ export interface ThreadView {
   /** Project preparation or runtime activation failed; never invalidates the transcript. */
   activationError?: string | null;
   /**
+   * 这一条会话的运行环境（服务端内存里的 agent）当前的激活状态。
+   *
+   * 手机端冷开只看尾部历史时**不建运行环境**——那是「打开即慢」的主因。只有在
+   * 用户真正要做依赖它的事（发消息、看 diff、看视图帧、看子任务）时才轻量激活。
+   * 桌面端恒为 `"active"`：stdio 本地模式没有冷开路径，也不需要懒激活。
+   *
+   * - `cold`：服务端可能没有这条会话的内存 agent（重连后一律保守回到这里）。
+   * - `activating`：`thread/resume` 在途。
+   * - `active`：服务端已持有 agent，可以直接 `turn/start`。
+   */
+  runtimeState: RuntimeState;
+  /**
+   * 当前已加载历史的前面是否还有更早的条目（服务端 `hasOlder`）。
+   *
+   * 老服务端不返回 `hasOlder`，故缺字段一律当作 `false`：不显示「加载更早」，
+   * 行为与第一阶段完全一致。裁剪缓存（`trimmed`）命中时由调用方置 `true`。
+   */
+  hasOlder: boolean;
+  /** 当前已加载的最旧一条**服务端** item 的 id，作为 `beforeItemId` 翻页锚点。 */
+  oldestItemId: string | null;
+  /** 向上翻页是否在途（防重入，同时驱动顶部状态条）。 */
+  loadingOlder: boolean;
+  /** 上次向上翻页失败的原因（已格式化）；非空时顶部状态条显示「重试」。 */
+  olderError: string | null;
+  /**
    * 本会话最近一次"委派不可用"的原因（已格式化成可上屏的一句话）。
    *
    * 与 `activationError` 分开：那个说的是"运行环境没就绪"，这个说的是
@@ -97,6 +130,7 @@ export interface ThreadView {
  */
 export class ThreadStore {
   private views = new Map<string, ThreadView>();
+  private readonly defaultRuntimeState: RuntimeState;
   /**
    * Which source last wrote each thread's `status`: `"live"` for the
    * `thread/status/updated` push stream (authoritative), `"snapshot"` for a
@@ -106,6 +140,10 @@ export class ThreadStore {
    */
   private statusSource = new Map<string, "live" | "snapshot">();
   currentId: string | null = null;
+
+  constructor(defaultRuntimeState: RuntimeState = "active") {
+    this.defaultRuntimeState = defaultRuntimeState;
+  }
 
   private create(): ThreadView {
     return {
@@ -122,6 +160,13 @@ export class ThreadStore {
       draft: "",
       syncState: "synced",
       delegationWarning: null,
+      // 桌面端默认 active（stdio 本地模式恒能 resume）；远端构造时传 "cold"，
+      // 避免命中本地缓存（cache_none）的冷会话被误判成已激活而跳过懒激活。
+      runtimeState: this.defaultRuntimeState,
+      hasOlder: false,
+      oldestItemId: null,
+      loadingOlder: false,
+      olderError: null,
     };
   }
 
@@ -385,6 +430,37 @@ export class ThreadStore {
       v.approval = null;
       v.awaitingSince = null;
     }
+  }
+
+  /**
+   * 重置某会话的向上翻页窗口：世代变化、`/clear`、`compact`、`anchorMissing`
+   * 之后调用（spec §3.1「重置规则」统一收口在这里，避免每个调用点各写一遍
+   * 而漏掉某一项）。
+   *
+   * **不动会话内容**——重置的是游标与加载态，不是用户正在读的消息。也不创建
+   * 视图：对一个不存在的会话「重置分页」没有任何意义，凭空建一个反而会让它
+   * 出现在 `ids()` 里。
+   */
+  resetPagination(id: string): void {
+    const v = this.views.get(id);
+    if (!v) return;
+    v.hasOlder = false;
+    v.oldestItemId = null;
+    v.loadingOlder = false;
+    v.olderError = null;
+  }
+
+  /**
+   * 把所有会话的 `runtimeState` 统一置成给定值。
+   *
+   * 唯一的生产用途是断线重连：新建 client 后服务端内存里的 `state.threads` 可能
+   * 已经随旧进程消失，任何「我以为它已激活」的记忆都不可信，故远端一律保守
+   * 回到 `"cold"`，下次操作再按需轻量激活。桌面端传 `"active"`。
+   *
+   * **不动分页态与内容**：那两者描述的是本地已经拿到的历史，与运行环境是两回事。
+   */
+  resetAllRuntimeStates(state: RuntimeState): void {
+    for (const v of this.views.values()) v.runtimeState = state;
   }
 
   /** 待确认、且不是当前查看的 thread（供全局横幅）。 */

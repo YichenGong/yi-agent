@@ -493,3 +493,73 @@ describe("awaitingSince", () => {
     expect(s.peek("a")?.awaitingSince).toBeNull();
   });
 });
+
+describe("ThreadView pagination and runtime state", () => {
+  it("initialises the new fields with desktop-safe defaults", () => {
+    const s = new ThreadStore();
+    const v = s.view("t1");
+    // Default "active": the desktop build has no cold-open path and must never
+    // show an activation prompt for a thread it can always resume.
+    expect(v.runtimeState).toBe("active");
+    expect(v.hasOlder).toBe(false);
+    expect(v.oldestItemId).toBeNull();
+    expect(v.loadingOlder).toBe(false);
+    expect(v.olderError).toBeNull();
+  });
+
+  it("initialises views with the configured defaultRuntimeState for remote clients", () => {
+    const s = new ThreadStore("cold");
+    expect(s.view("t1").runtimeState).toBe("cold");
+  });
+
+  it("resetPagination clears the window state but leaves content alone", () => {
+    const s = new ThreadStore();
+    const v = s.view("t1");
+    v.session.upsertItems([{ type: "userMessage", id: "i-1", text: "one" }]);
+    v.hasOlder = true;
+    v.oldestItemId = "i-1";
+    v.loadingOlder = true;
+    v.olderError = "boom";
+
+    s.resetPagination("t1");
+
+    const after = s.view("t1");
+    expect(after.hasOlder).toBe(false);
+    expect(after.oldestItemId).toBeNull();
+    expect(after.loadingOlder).toBe(false);
+    expect(after.olderError).toBeNull();
+    // Resetting the paging cursor must not throw away what the user is reading.
+    expect(after.session.items.map((i) => i.id)).toEqual(["i-1"]);
+  });
+
+  it("resetPagination is a no-op for an unknown thread", () => {
+    const s = new ThreadStore();
+    // Must not create a view as a side effect of a reset.
+    s.resetPagination("never-seen");
+    expect(s.peek("never-seen")).toBeUndefined();
+  });
+
+  it("resetAllRuntimeStates demotes every remote view to cold on reconnect", () => {
+    const s = new ThreadStore();
+    const a = s.view("a");
+    const b = s.view("b");
+    a.runtimeState = "active";
+    b.runtimeState = "activating";
+
+    s.resetAllRuntimeStates("cold");
+
+    expect(s.view("a").runtimeState).toBe("cold");
+    expect(s.view("b").runtimeState).toBe("cold");
+  });
+
+  it("resetAllRuntimeStates leaves pagination and content untouched", () => {
+    const s = new ThreadStore();
+    const v = s.view("a");
+    v.hasOlder = true;
+    v.oldestItemId = "i-9";
+    s.resetAllRuntimeStates("active");
+    expect(s.view("a").runtimeState).toBe("active");
+    expect(s.view("a").hasOlder).toBe(true);
+    expect(s.view("a").oldestItemId).toBe("i-9");
+  });
+});

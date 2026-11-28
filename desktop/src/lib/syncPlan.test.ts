@@ -58,9 +58,10 @@ describe("resolveSyncPlan", () => {
     ).toBe("full");
   });
 
-  it("forces a full resume when the cached entry was trimmed", () => {
-    // 服务端正确地说 none（同 epoch），但本地缓存丢过头部——照 none 跳过 resume
-    // 会让用户静默看到被截断的会话（spec §4.2 例外）。
+  it("keeps none for a trimmed cache and defers the head gap to paging", () => {
+    // 服务端正确地说 none（同 epoch），本地缓存丢过头部。第二阶段起这**不再**
+    // 强制降级为 full：只拉尾部而不是整段重放，正是「长会话冷开慢」的主因。
+    // 头部缺口改由 `hasOlder` + 向上翻页按需补齐（spec §3.2），缓存照常复用。
     const plan = parseSyncPlan({ syncPlan: [{ threadId: "t1", action: "none", epoch: 3 }] });
     expect(
       resolveSyncPlan({
@@ -68,7 +69,7 @@ describe("resolveSyncPlan", () => {
         summary: summary({ content_epoch: 3 }),
         cached: entry({ contentEpoch: 3, trimmed: true }),
       }),
-    ).toBe("full");
+    ).toBe("none");
   });
 
   it("lets the server's full verdict win even when the epochs look equal", () => {
@@ -132,7 +133,7 @@ describe("resolveSyncPlan", () => {
     ).toBe("full");
   });
 
-  it("says none only when a known epoch matches and nothing is trimmed", () => {
+  it("says none when a known epoch matches, whether or not the cache was trimmed", () => {
     const plan = parseSyncPlan({ syncPlan: [] });
     expect(
       resolveSyncPlan({

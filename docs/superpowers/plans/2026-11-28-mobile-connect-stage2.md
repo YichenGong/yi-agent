@@ -44,7 +44,7 @@
   - Response: `{ items: Item[], usage: Option<TurnUsage>, totals: UsageTotals, hasOlder: bool, oldestItemId?: string, totalCount: number, anchorMissing?: bool }`
   - Pure helper: `fn slice_read_items(all: Vec<Item>, after: Option<&str>, before: Option<&str>, limit: Option<usize>) -> ReadItemsSlice`
 
-- [ ] **Step 1: 在 `content/mod.rs` 提取纯切片结构与函数签名，先写失败单测**
+- [x] **Step 1: 在 `content/mod.rs` 提取纯切片结构与函数签名，先写失败单测**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/rpc/thread/content/mod.rs` 末尾添加 `#[cfg(test)] mod tests` 覆盖全部 4 种模式和边界条件：
 
@@ -151,12 +151,12 @@ mod read_items_tests {
 }
 ```
 
-- [ ] **Step 2: 运行测试确认编译失败（`slice_read_items` 尚未定义）**
+- [x] **Step 2: 运行测试确认编译失败（`slice_read_items` 尚未定义）**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib read_items_tests`
 Expected: FAIL with `cannot find function slice_read_items`
 
-- [ ] **Step 3: 实现 `slice_read_items` 并在 `"thread/readItems"` 中接入分页 + `spawn_blocking`**
+- [x] **Step 3: 实现 `slice_read_items` 并在 `"thread/readItems"` 中接入分页 + `spawn_blocking`**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/rpc/thread/content/mod.rs` 实现：
 
@@ -265,12 +265,12 @@ fn slice_read_items(
 2. 将 `store.load(&thread_id)` 放入 `tokio::task::spawn_blocking(move || store.load(&tid)).await`，分别处理 `JoinError`、`Ok(Err(e))`、`Ok(Ok(None))`、`Ok(Ok(Some(l)))`。
 3. 调用 `slice_read_items(loaded.items, after.as_deref(), before.as_deref(), limit)`，拼装响应 JSON（`items`, `usage`, `totals`, `hasOlder`, `oldestItemId`, `totalCount`, 当 `anchor_missing` 为真时附带 `"anchorMissing": true`）。
 
-- [ ] **Step 4: 运行测试验证通过**
+- [x] **Step 4: 运行测试验证通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib read_items_tests`
 Expected: PASS (8 passed)
 
-- [ ] **Step 5: 格式化并提交**
+- [x] **Step 5: 格式化并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cd ..
@@ -293,7 +293,7 @@ git commit -m "feat(app-server): add pagination and spawn_blocking to thread/rea
     - If thread is already in `state.threads` and `session.cwd` exists, do NOT interrupt an active turn and do NOT replay history; return current `thread_id`, `cwd`, `model`, `model_ref`, `permission_mode`, `reasoning_effort`, `preserve_thinking` immediately.
     - If thread is cold (not in `state.threads`), load & build agent & register in `state.threads` & promote pending partial & emit `thread/started`, but skip `replay_history` (no `items/completed` frames broadcast).
 
-- [ ] **Step 1: 在 `thread_lifecycle.rs` 编写两个失败测试**
+- [x] **Step 1: 在 `thread_lifecycle.rs` 编写两个失败测试**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/server/tests/thread_lifecycle.rs` 添加测试：
 1. `resume_with_skip_history_activates_without_replaying_items`: 预置包含历史消息的冷会话，发 `thread/resume` 带 `{"threadId": tid, "skipHistory": true}`，断言响应成功且含 `thread_id` / `permission_mode` / `model`，且收到的通知流中**不含任何 `items/completed`**，且之后紧接发 `turn/start` 或检查 `threads` 状态正常工作。
@@ -301,12 +301,12 @@ git commit -m "feat(app-server): add pagination and spawn_blocking to thread/rea
 
 （遵循 `thread_lifecycle.rs` 现有 harness 写法，先 grep 该文件已有 `thread/resume` 测试模板复用。）
 
-- [ ] **Step 2: 运行新增测试确认失败**
+- [x] **Step 2: 运行新增测试确认失败**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib resume_with_skip_history`
 Expected: FAIL（当前实现仍会广播 `items/completed`）
 
-- [ ] **Step 3: 在 `resume.rs` 实现 `skipHistory` 逻辑**
+- [x] **Step 3: 在 `resume.rs` 实现 `skipHistory` 逻辑**
 
 1. 解析 `let skip_history = req.params.get("skipHistory").and_then(serde_json::Value::as_bool) == Some(true);`。
 2. 在 `cwd` 目录检查之后、调用 `interrupt_and_wait_for_persist` 之前增加「已热且 `skip_history`」快速返回分支：
@@ -315,12 +315,12 @@ Expected: FAIL（当前实现仍会广播 `items/completed`）
 3. 在冷加载路径中：`let history_first = !skip_history && ...`；在 `490` 行把 `if !history_first { replay_history(...).await?; }` 改为 `if !history_first && !skip_history { replay_history(...).await?; }`。
 4. `if loaded.pending_turn { thread_store.promote_partial(&thread_id) ... }` 保持不变，确保崩溃残留的未收尾 turn 仍安全升格落盘。
 
-- [ ] **Step 4: 运行测试验证通过**
+- [x] **Step 4: 运行测试验证通过**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent-app-server --lib resume_with_skip_history && cargo test -p yi-agent-app-server --lib thread_lifecycle`
 Expected: PASS
 
-- [ ] **Step 5: 格式化并提交**
+- [x] **Step 5: 格式化并提交**
 
 ```bash
 cd yi-agent-rs && cargo fmt --all && cd ..
@@ -352,7 +352,7 @@ git commit -m "feat(app-server): add skipHistory option to thread/resume for laz
   - `ThreadStore.resetPagination(id: string): void`
   - `ThreadStore.resetAllRuntimeStates(state: RuntimeState): void`
 
-- [ ] **Step 1: 在 `session.test.ts` 和 `threadStore.test.ts` 写失败测试**
+- [x] **Step 1: 在 `session.test.ts` 和 `threadStore.test.ts` 写失败测试**
 
 在 `desktop/src/lib/session.test.ts` 添加：
 
@@ -392,12 +392,12 @@ describe("Session.prependItems", () => {
 
 在 `desktop/src/lib/threadStore.test.ts` 添加测试验证 `ThreadView` 初始值、`resetPagination` 和 `resetAllRuntimeStates("cold")`。
 
-- [ ] **Step 2: 运行前端测试确认失败**
+- [x] **Step 2: 运行前端测试确认失败**
 
 Run: `cd desktop && npx vitest run src/lib/session.test.ts src/lib/threadStore.test.ts`
 Expected: FAIL with `s.prependItems is not a function`
 
-- [ ] **Step 3: 实现 `Session.prependItems`、`firstServerItemId` 与 `ThreadView` 字段**
+- [x] **Step 3: 实现 `Session.prependItems`、`firstServerItemId` 与 `ThreadView` 字段**
 
 在 `desktop/src/lib/session.ts` 实现：
 
@@ -436,12 +436,12 @@ Expected: FAIL with `s.prependItems is not a function`
 - 在 `ThreadView` 接口与 `createView` 工厂初始化：`runtimeState: "active"`, `hasOlder: false`, `oldestItemId: null`, `loadingOlder: false`, `olderError: null`。
 - 添加 `resetPagination(id: string)` 与 `resetAllRuntimeStates(state: RuntimeState)` 方法。
 
-- [ ] **Step 4: 运行测试验证通过**
+- [x] **Step 4: 运行测试验证通过**
 
 Run: `cd desktop && npx vitest run src/lib/session.test.ts src/lib/threadStore.test.ts`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add desktop/src/lib/session.ts desktop/src/lib/session.test.ts desktop/src/lib/threadStore.ts desktop/src/lib/threadStore.test.ts
@@ -484,30 +484,30 @@ git commit -m "feat(desktop): add Session.prependItems and ThreadView pagination
   ```
   当服务端未返回 `hasOlder`（老版电脑端）时，`derivePaginationFromRead` 返回 `{ hasOlder: false, oldestItemId: null }`；当 `res.hasOlder === true` 且 `res.items.length === 0`（异常防死循环）时也返回 `hasOlder: false`。
 
-- [ ] **Step 1: 更新 `syncPlan.test.ts`、`contentStore.test.ts` 并新建 `remoteHistory.test.ts`**
+- [x] **Step 1: 更新 `syncPlan.test.ts`、`contentStore.test.ts` 并新建 `remoteHistory.test.ts`**
 
 1. 在 `desktop/src/lib/syncPlan.test.ts`：把原先断言「`trimmed: true` 覆盖 `none` 为 `full`」的用例更新为断言「`trimmed: true` 保持 `none`（由按需上翻补齐头部）」。
 2. 在 `desktop/src/lib/contentStore.test.ts`：新增测试，验证 `persistContent(store, "t1", session, { hasOlder: true })` 即使未触发字节裁剪，写盘的 `entry.trimmed` 仍为 `true`。
 3. 新建 `desktop/src/lib/remoteHistory.test.ts`：验证新服务端分页字段解析、老服务端缺失 `hasOlder` 降级、空数组防死循环。
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd desktop && npx vitest run src/lib/syncPlan.test.ts src/lib/contentStore.test.ts src/lib/remoteHistory.test.ts`
 Expected: FAIL
 
-- [ ] **Step 3: 实现改动**
+- [x] **Step 3: 实现改动**
 
 1. `desktop/src/lib/syncPlan.ts`：移除 `if (verdict === "none" && opts.cached?.trimmed) return "full";`，同步更新注释说明头部缺口由 `hasOlder` + 向上翻页按需补齐。
 2. `desktop/src/lib/contentStore.ts`：在 `PersistOptions` 新增 `hasOlder?: boolean`，写盘时 `const trimmed = rawTrimmed || Boolean(options.hasOlder);`（确保返回的 `outcome.meta.trimmed` 同样为 `true`，供第一阶段 `syncMetaIndex()` 写回 `localStorage`）。
 3. `desktop/src/lib/handshakePerf.ts`：在 `SelectPath` 联合类型中新增 `"readonly_tail"`。
 4. 新建 `desktop/src/lib/remoteHistory.ts` 实现 `ReadItemsResponse` 与 `derivePaginationFromRead`。
 
-- [ ] **Step 4: 运行测试验证通过**
+- [x] **Step 4: 运行测试验证通过**
 
 Run: `cd desktop && npx vitest run src/lib/syncPlan.test.ts src/lib/contentStore.test.ts src/lib/remoteHistory.test.ts`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add desktop/src/lib/syncPlan.ts desktop/src/lib/syncPlan.test.ts desktop/src/lib/contentStore.ts desktop/src/lib/contentStore.test.ts desktop/src/lib/handshakePerf.ts desktop/src/lib/remoteHistory.ts desktop/src/lib/remoteHistory.test.ts
@@ -538,7 +538,7 @@ git commit -m "feat(desktop): allow trimmed cache reuse and add remoteHistory pa
     - `hasOlder` → 可点击按钮「加载更早消息」（点击调 `onLoadOlder`）
   - 头部 `prependItems` 后通过现有 `findAnchor` / `planLayout` 保持用户当前阅读位置不跳动（无需新增第二条 `scrollTop` 写入路径；确认 `anchorIds` 依赖 `items.length` + `structuralVersion` 已覆盖头部插入）。
 
-- [ ] **Step 1: 在 `ChatView.test.tsx` 编写失败测试**
+- [x] **Step 1: 在 `ChatView.test.tsx` 编写失败测试**
 
 添加测试覆盖：
 1. `hasOlder: true` 时渲染「加载更早消息」按钮，点击触发 `onLoadOlder`。
@@ -546,23 +546,23 @@ git commit -m "feat(desktop): allow trimmed cache reuse and add remoteHistory pa
 3. `olderError` 非空时渲染错误提示与「重试」按钮，点击触发 `onLoadOlder`。
 4. `hasOlder: false` 且无加载/错误时不渲染任何顶部条（桌面端零视觉变化）。
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd desktop && npx vitest run src/components/ChatView.test.tsx`
 Expected: FAIL
 
-- [ ] **Step 3: 在 `ChatView.tsx` 实现 props、自动触发与顶部状态条**
+- [x] **Step 3: 在 `ChatView.tsx` 实现 props、自动触发与顶部状态条**
 
 1. 在 `ChatView` props 接口增加 `hasOlder?: boolean`、`loadingOlder?: boolean`、`olderError?: string | null`、`onLoadOlder?: () => void`。
 2. 在现有 `onScroll` 监听或独立 `useEffect` 中监听滚动近顶：当 `win.start === 0 && hasOlder && !loadingOlder && !olderError && onLoadOlder && el.scrollTop <= DEFAULT_LIMITS.bufferPx` 时调用 `onLoadOlder()`。
 3. 在 `<div ref={spacerTopRef} ... />` 上方渲染顶部状态条（使用 `shrink-0` 防止 flex 压缩）。
 
-- [ ] **Step 4: 运行测试验证通过**
+- [x] **Step 4: 运行测试验证通过**
 
 Run: `cd desktop && npx vitest run src/components/ChatView.test.tsx`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add desktop/src/components/ChatView.tsx desktop/src/components/ChatView.test.tsx
@@ -592,7 +592,7 @@ git commit -m "feat(desktop): add load-older banner and scroll-top trigger in Ch
   - `ensureRuntimeActive(threadId: string): Promise<boolean>`
   - `useDiffState` 新增可选参数 `ensureActive?: (threadId: string) => Promise<boolean>`，在发 `thread/diff/read` / `thread/view/read` 前调用。
 
-- [ ] **Step 1: 在 `App.test.tsx` 编写第二阶段端到端交互失败测试**
+- [x] **Step 1: 在 `App.test.tsx` 编写第二阶段端到端交互失败测试**
 
 在 `desktop/src/App.test.tsx` 远端模式测试块中新增 6 个核心测试：
 1. **远端冷开只读尾部**：冷开一个未缓存会话时，只发 `thread/readItems({ threadId, limit: 60 })`，**不发 `thread/resume`**；服务端返回 `hasOlder: true, oldestItemId: "i-41"` 后显示「加载更早消息」入口。
@@ -602,12 +602,12 @@ git commit -m "feat(desktop): add load-older banner and scroll-top trigger in Ch
 5. **激活等待取消与失败重试**：激活期间切会话或改草稿取消本次发送；激活失败保留草稿且再次点击发送可重试。
 6. **重连重置与辅助视图懒激活**：断线重连后 `runtimeState` 重置为 `"cold"`；在只读态打开 Diff 面板时先触发 `thread/resume({ skipHistory: true })` 再发 `thread/diff/read`。
 
-- [ ] **Step 2: 运行新增测试确认失败**
+- [x] **Step 2: 运行新增测试确认失败**
 
 Run: `cd desktop && npx vitest run src/App.test.tsx -t "stage2|懒激活|只读尾部|裁剪缓存"`
 Expected: FAIL
 
-- [ ] **Step 3: 在 `useDiffState.ts` 和 `App.tsx` 实现完整闭环**
+- [x] **Step 3: 在 `useDiffState.ts` 和 `App.tsx` 实现完整闭环**
 
 1. **`desktop/src/hooks/useDiffState.ts`**：
    - 增加可选回调 `ensureActive?: (threadId: string) => Promise<boolean>`。
@@ -637,12 +637,12 @@ Expected: FAIL
      - 连接重建（`connect()` / `useHandshakeRecovery` 新建 client 时）调 `store.resetAllRuntimeStates(isRemoteClient() ? "cold" : "active")`。
    - **透传 `ChatView` props**：`hasOlder={current?.hasOlder}`、`loadingOlder={current?.loadingOlder}`、`olderError={current?.olderError}`、`onLoadOlder={() => currentId && void loadOlderItems(currentId)}`。
 
-- [ ] **Step 4: 运行前端全量单测与构建验证**
+- [x] **Step 4: 运行前端全量单测与构建验证**
 
 Run: `cd desktop && npm test && npm run build`
 Expected: PASS（全部 vitest 用例绿灯 + Vite 构建成功）
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add desktop/src/hooks/useDiffState.ts desktop/src/App.tsx desktop/src/App.test.tsx
@@ -656,17 +656,17 @@ git commit -m "feat(desktop): switch remote cold open to paged readItems with la
 **Files:**
 - Modify: `docs/project-management/` 下对应模块进度（如有登记相关优化项）
 
-- [ ] **Step 1: 跑后端完整门禁**
+- [x] **Step 1: 跑后端完整门禁**
 
 Run: `cd yi-agent-rs && cargo fmt --all && just ci`
 Expected: PASS（23 道门禁全绿）
 
-- [ ] **Step 2: 跑前端完整测试与构建**
+- [x] **Step 2: 跑前端完整测试与构建**
 
 Run: `cd desktop && npm test && npm run build`
 Expected: PASS
 
-- [ ] **Step 3: 检查 git diff 确认无敏感信息、无意外修改 `DEFAULT_LIMITS`**
+- [x] **Step 3: 检查 git diff 确认无敏感信息、无意外修改 `DEFAULT_LIMITS`**
 
 Run: `git diff main -- desktop/src/lib/transcriptWindow.ts`
 Expected: 空 diff（未改动已确认参数）
