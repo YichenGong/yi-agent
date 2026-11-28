@@ -53,5 +53,88 @@ if command -v ruby >/dev/null 2>&1; then
   fi
 fi
 
+# --- main() 退出契约回归测试 -------------------------------------------------
+#
+# 背景：曾经的实现在 main() 里把 formula_file 声明成 local，EXIT trap 却在
+# main() 返回后才触发。那时 local 已销毁，`set -u` 下 trap 体读它会报
+# "formula_file: unbound variable"，让一次**完全成功**的发布步骤以 1 退出，
+# 并在成功路径上泄漏临时文件。下面的用例真跑 main() 的成功路径，锁定两点：
+#   (1) 退出码必须是 0；
+#   (2) 临时文件必须被清理（不得泄漏）。
+#
+# 只 stub 需联网的 gh_curl；jq / base64 / mktemp / tr 都用真实实现，保证跑的是
+# 与生产同构的代码路径。全程离线、确定性。
+run_stubbed_main() {
+  # $1 = 运行模式："success" 走成功路径；"error" 让 SHA 取空，main 在创建临时
+  # 文件之前就以 exit 1 退出（验证既有的「取不到 SHA 必须失败」契约没被改动）。
+  local mode="$1"
+  bash -c '
+    set -euo pipefail
+    source "$1"
+    TAP_REPO_TOKEN=stub
+    if [ "$2" = "success" ]; then
+      gh_curl() {
+        case "$*" in
+          *".sha256")
+            case "$*" in
+              *x86_64-apple-darwin*) printf "intelsha\n" ;;
+              *aarch64-apple-darwin*) printf "armsha\n" ;;
+              *linux*) printf "linuxsha\n" ;;
+            esac ;;
+          *"-X PUT"*) printf "{\"content\":{\"url\":\"stub\"}}\n" ;;
+          *) printf "" ;;
+        esac
+      }
+      main v0.1.18 0.1.18
+    else
+      gh_curl() { printf ""; }
+      main v0.1.18 0.1.18
+    fi
+  ' _ "$TAP_SCRIPT" "$mode"
+}
+
+# 用例 A：成功路径必须 exit 0，且不留临时文件。
+#
+# 用 find 而不是 `ls glob` 计数：无匹配时 `ls` 返回非 0，在 set -e + pipefail 下
+# 会直接中断整个测试脚本；find 无匹配时仍返回 0。
+count_tmp_rb() {
+  find /tmp -maxdepth 1 -name 'yi-agent.*.rb' 2>/dev/null | wc -l | tr -d ' '
+}
+
+tmp_before="$(count_tmp_rb)"
+st=0
+run_stubbed_main success >/dev/null 2>&1 || st=$?
+if [ "$st" -eq 0 ]; then
+  pass=$((pass + 1))
+else
+  echo "FAIL: successful main() run exited $st (expected 0; EXIT trap likely reads an out-of-scope local)" >&2
+  fail=$((fail + 1))
+fi
+tmp_after="$(count_tmp_rb)"
+if [ "$tmp_after" -le "$tmp_before" ]; then
+  pass=$((pass + 1))
+else
+  echo "FAIL: successful main() run leaked a temp file (before=$tmp_before after=$tmp_after)" >&2
+  fail=$((fail + 1))
+fi
+
+# 用例 B：错误路径必须 exit 非 0（仍是既有契约），且同样清理临时文件。
+tmp_before="$(count_tmp_rb)"
+st=0
+run_stubbed_main error >/dev/null 2>&1 || st=$?
+if [ "$st" -ne 0 ]; then
+  pass=$((pass + 1))
+else
+  echo "FAIL: error-path main() run exited 0 (expected non-zero when SHA is missing)" >&2
+  fail=$((fail + 1))
+fi
+tmp_after="$(count_tmp_rb)"
+if [ "$tmp_after" -le "$tmp_before" ]; then
+  pass=$((pass + 1))
+else
+  echo "FAIL: error-path main() run leaked a temp file (before=$tmp_before after=$tmp_after)" >&2
+  fail=$((fail + 1))
+fi
+
 echo "homebrew-formula-check: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

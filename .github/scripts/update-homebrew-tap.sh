@@ -110,10 +110,15 @@ main() {
     exit 1
   fi
 
-  # 使用 mktemp 创建临时文件,带 trap 清理
-  local formula_file
+  # 使用 mktemp 创建临时文件,带 trap 清理。
+  #
+  # formula_file 刻意**不做 local**：EXIT trap 在 main() 返回之后才触发，那时
+  # main() 作用域里的 local 已经销毁，`set -u` 下读它会报 "unbound variable" 并
+  # 让整个进程以 1 退出——一次完全成功的发布步骤因此被误判为失败，且临时文件在
+  # 成功路径上泄漏。保持为全局变量，trap 才能读到；再用 `${formula_file:-}` 兜底，
+  # 确保即使赋值前就退出也不会踩 set -u。
   formula_file=$(mktemp /tmp/yi-agent.XXXXXX.rb)
-  trap 'rm -f "$formula_file"' EXIT
+  trap 'rm -f "${formula_file:-}"' EXIT
 
   # 从刚上传的 GitHub Release 下载 SHA256 文件
   local base_url="https://github.com/$repo/releases/download/$tag"
