@@ -93,11 +93,13 @@ pub(crate) fn scan_workspace_metas(
     let mut out = Vec::with_capacity(dirs.len());
     for dir in dirs {
         let path = Path::new(dir);
+        let store = crate::thread_store::ThreadStore::new(path);
         if !path.is_dir() {
+            super::meta_cache::global_meta_cache().evict_dir(store.root());
             out.push((dir.clone(), None));
             continue;
         }
-        let mut metas = match crate::thread_store::ThreadStore::new(path).list() {
+        let mut metas = match super::meta_cache::global_meta_cache().list_dir(store.root()) {
             Ok(metas) => metas,
             Err(e) => {
                 eprintln!("[app-server] thread/listAll failed to list {dir}: {e}");
@@ -106,14 +108,14 @@ pub(crate) fn scan_workspace_metas(
             }
         };
         if seed_lead && metas.is_empty() && !crate::driver_worktree::is_driver_worktree(path) {
-            if let Err(e) =
-                crate::lead::ensure_lead_meta(&crate::thread_store::ThreadStore::new(path), path)
-            {
+            if let Err(e) = crate::lead::ensure_lead_meta(&store, path) {
                 eprintln!("[app-server] thread/listAll could not ensure a lead for {dir}: {e}");
             }
             // 新落的组长 meta 并入本轮列举结果，否则「本目录的会话」是懒创建
             // **之前**的快照，刚种下的组长在这次响应里就不可见。
-            if let Ok(fresh) = crate::thread_store::ThreadStore::new(path).list() {
+            //
+            // 同样走缓存：新文件不在缓存里，会被自动读入并记住，不需特判。
+            if let Ok(fresh) = super::meta_cache::global_meta_cache().list_dir(store.root()) {
                 metas = fresh;
             }
         }

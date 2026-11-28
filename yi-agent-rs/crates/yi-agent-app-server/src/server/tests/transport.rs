@@ -960,3 +960,24 @@ async fn a_handshake_claiming_a_forged_shell_is_ignored() {
     assert!(v["result"].get("shell").is_none());
     h.shutdown().await;
 }
+
+/// 前台切回的轻量探活：`ping` 是零 IO 的存活证明，手机端据此决定「免重连」。
+///
+/// 它必须坐在 `!client_initialized` 闸之后：未握手的连接收到 `-32010` 正是
+/// 前端要的「该重新握手」信号；已完成握手的连接才拿得到 `{ "ok": true }`。
+#[tokio::test(flavor = "multi_thread")]
+async fn ping_requires_initialize_and_returns_ok_after_handshake() {
+    let mut h = Harness::new();
+    let before = rpc(&mut h, 1, "ping", json!({})).await;
+    assert_eq!(
+        before["error"]["code"], -32010,
+        "ping before initialize must be rejected as not-initialized: {before}"
+    );
+
+    let init = rpc(&mut h, 2, "initialize", json!({})).await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let after = rpc(&mut h, 3, "ping", json!({})).await;
+    assert_eq!(after["result"], json!({ "ok": true }));
+    h.shutdown().await;
+}

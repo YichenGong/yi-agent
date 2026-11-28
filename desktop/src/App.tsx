@@ -3068,6 +3068,45 @@ export default function App() {
         return connectionGenerationRef.current;
       },
       setListSynced: updateListSynced,
+      // 前台探活判定「连接还活着」后的静默刷新（stage 3 spec §3.1 第 3 条）。
+      //
+      // 只在**活动槽位**上做：副项目手上那份列表属于它自己的视图，拿它覆盖
+      // 当前项目会让侧栏闪一下别的项目。连接已被换掉（探活期间重连过）时也
+      // 直接放弃——那次的结论已经过期。
+      onSlotAlive: (slot, client) => {
+        if (slot !== activeSlotRef.current || client !== clientRef.current) return;
+        // 列表：`refreshThreads` 自己吞错并返回 null，绝不会把 `listSynced`
+        // 打回 false，所以既不会拦住发送，也不会闪出「尚未同步」的提示。
+        void sess.refreshThreads();
+        // 当前会话尾部：切后台期间的回合可能已跑完，静默补一次差量。不挂
+        // 「正在同步」，不打断在途回合；失败就当没发生（真故障走断连路径）。
+        const id = sess.currentIdRef.current;
+        if (!id) return;
+        const view = store.peek(id);
+        if (!view || view.syncState === "syncing" || inFlightResume.current.has(id)) return;
+        const after = view.session.lastServerItemId;
+        void (async () => {
+          try {
+            const r = await client.request<{
+              items: Item[];
+              usage?: WireUsage | null;
+              totals?: WireTotals | null;
+            }>(
+              "thread/readItems",
+              after ? { threadId: id, afterItemId: after } : { threadId: id },
+            );
+            const v = store.peek(id);
+            // 期间换了会话/连接：这批条目属于旧视图，丢弃。
+            if (!v || v !== view || clientRef.current !== client) return;
+            v.session.upsertItems(r.items);
+            v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
+            v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+            force((n) => n + 1);
+          } catch {
+            // 静默：补齐是附加能力，读失败就保留已有内容。
+          }
+        })();
+      },
     });
     connectRemoteTargetsRef = lifecycle.connectRemoteTargets;
     scheduleReconnectRef = lifecycle.scheduleReconnect;

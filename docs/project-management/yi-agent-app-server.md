@@ -76,6 +76,7 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
 - 权限审批反向请求（服务端 → 客户端请求 / 客户端响应）
 - CLI 子命令 `yi-agent app-server`（装配 runtime 并驱动 stdio 循环）
 - 会话持久化与历史方法（`thread/list` / `thread/listAll` / `thread/readItems` / `thread/resume` / `thread/rename` / `thread/delete`，落 `<每个 thread 的 cwd>/.yi-agent/threads/`）
+- 轻量存活探活 `ping`（零磁盘 IO，回 `{"ok": true}`；未握手时按既有门禁回 `-32010`），供客户端前台切回时判定连接是否仍然可用
 - 全局「最近目录」索引（`~/.yi-agent/workspaces.json`）与 `workspace/list` / `workspace/add` / `workspace/remove`
 - 每个 thread 独立工作目录：`thread/start` 接受 `cwd`，agent 与 `ThreadStore` 按该 cwd 构建
 - 附件落盘与回收：`turn/start` 的 `attachment` block 复制进 `<cwd>/.yi-agent/attachments/<thread_id>/`，随 `thread/delete` 清理

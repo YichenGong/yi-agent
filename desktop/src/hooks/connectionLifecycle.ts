@@ -75,6 +75,18 @@ export interface ConnectionLifecycleDeps {
    */
   setListSynced: (v: boolean) => void;
   /**
+   * 该槽位被确认**仍然存活**（探活成功，或老电脑端回 `-32601`）。
+   *
+   * 存活时绝不重建连接，只让 App 静默刷新一次列表与当前会话尾部（stage 3
+   * spec §3.1 第 3 条）。缺省不做事：没接这条线的调用方行为不变。
+   */
+  onSlotAlive?: (slot: Slot, client: RpcClient) => void;
+  /**
+   * 探活超时（毫秒）。缺省 {@link FOREGROUND_PROBE_TIMEOUT_MS}；单测注入短超时
+   * 以便配合 fake timers，不必真的等 1.5s。
+   */
+  probeTimeoutMs?: number;
+  /**
    * 旁支绑定登记处。
    *
    * 手机为每个远端项目各建一条连接，每条都要**独立**解析自己的能力位与宿主
@@ -97,17 +109,36 @@ export interface ConnectionLifecycle {
   /**
    * iOS 从后台切回前台时 socket 常已被系统静默掐断，状态不会自己回来。
    *
-   * 前台唤醒一律重建客户端重连：延迟在这条路径上毫无价值。这里故意**不看**
-   * `connected`——被后台掐断的 socket 可能没有 close/exited 事件，于是那个标志
-   * 会陈旧地停在 true（半开连接），信它就会把恰恰要修的场景漏过去。
+   * 先发一次 1.5s 超时的 `"ping"` 探活（stage 3 spec §3.1）：连接仍健康就**不**
+   * 销毁重建，只经 `onSlotAlive` 静默刷新；超时（半开连接）、传输错误或
+   * `-32010`（未初始化）才兜底重连。延迟在这条路径上没有价值，所以重连仍然
+   * 立刻发生，只是不再无条件发生。
    *
-   * 只在可见性事件上触发，正常会话不受影响；`reconnectNow` 先清在途定时器，
-   * 再替换当前客户端，因此不会并发两条连接。
+   * 这里故意**不看** `connected`——被后台掐断的 socket 可能没有 close/exited
+   * 事件，于是那个标志会陈旧地停在 true（半开连接），信它就会把恰恰要修的场景
+   * 漏过去。这正是探活存在的理由。
    *
-   * 遍历**所有**槽位：被后台掐断的远端连接不会自己恢复。只重连当前槽位会让
+   * 遍历**所有**槽位：被后台掐断的远端连接不会自己恢复。只探/只重连当前槽位会让
    * 用户切回其它项目时的前几个请求全部失败。
    */
   onForegroundWake: () => void;
+}
+
+/** 前台探活的超时（毫秒）：超过它没有回包就判半开连接（stage 3 spec §3.1）。 */
+export const FOREGROUND_PROBE_TIMEOUT_MS = 1500;
+
+/**
+ * 老版电脑端不认识 `"ping"`，会回 `-32601 method not found`。
+ *
+ * 那**不是**连接故障：帧能往返本身证明这条连接是活的、且已完成初始化。判成
+ * 失效就会把「老电脑端」变成「每次切前台都重连」，正是本阶段要消灭的抖动。
+ */
+export function isProbeAliveError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { code?: unknown }).code === -32601
+  );
 }
 
 export function createConnectionLifecycle(
@@ -131,6 +162,8 @@ export function createConnectionLifecycle(
     serverBindingGeneration,
     nextTraceConnectionGeneration,
     setListSynced,
+    onSlotAlive,
+    probeTimeoutMs = FOREGROUND_PROBE_TIMEOUT_MS,
   } = deps;
 
   /**
@@ -298,15 +331,81 @@ export function createConnectionLifecycle(
     attempt.current += 1;
   };
 
+  /**
+   * 正在探活的槽位。
+   *
+   * 防重入的理由是具体的：用户快速连切前后台会在几毫秒内触发多次
+   * `visibilitychange`，没有它就会并发发出多条 `"ping"`、并可能在第一条还没
+   * 结论时就重建连接——探活本身成了抖动源。
+   */
+  const probingSlots = new Set<Slot>();
+
+  /**
+   * 对一个槽位做前台探活：`"ping"` 与 `probeTimeoutMs` 赛跑。
+   *
+   * 存活 → `onSlotAlive`（不重建任何东西）；超时/其它错误 → 兜底重连。两条
+   * 分支都先确认「期间没有 dispose、也没有别的路径换掉这个槽位的客户端」，
+   * 否则会用一次过期探活的结论去动一条已经不属于它的连接。
+   *
+   * 活动槽位走 `reconnectNow`（它管主退避定时器与 `clientRef`），其它槽位走
+   * `reconnectSlot(slot)` 只重建自己，互不影响。
+   */
+  const probeSlot = async (slot: Slot) => {
+    if (probingSlots.has(slot)) return;
+    const existing = registryRef.current.get(slot);
+    // 没有客户端 = 这个槽位本来就没连上，探活无从谈起，直接按原逻辑重连。
+    if (!existing) {
+      if (slot === activeSlotRef.current) reconnectNow();
+      else reconnectSlot(slot);
+      return;
+    }
+    probingSlots.add(slot);
+    try {
+      let timer: number | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(
+          () => reject(new Error("foreground probe timed out")),
+          probeTimeoutMs,
+        );
+      });
+      let alive: boolean;
+      try {
+        // `requestRaw`（不是 `request`）：后者会把 `-32010` 自愈成一次重新握手，
+        // 让「服务端已换进程、旧 socket 失效」看起来像探活成功。spec §3.1 要求
+        // 这一情形判失效并走重连。
+        await Promise.race([existing.requestRaw("ping", {}), timeout]);
+        alive = true;
+      } catch (err) {
+        alive = isProbeAliveError(err);
+      } finally {
+        if (timer !== undefined) window.clearTimeout(timer);
+      }
+      // 探活期间被卸载、或该槽位已被别的路径换掉：这次结论已经过期，丢掉。
+      if (disposed() || registryRef.current.get(slot) !== existing) return;
+      if (alive) {
+        onSlotAlive?.(slot, existing);
+        return;
+      }
+      // `reconnectNow` / `reconnectSlot` 自己吞掉同步异常（transport 建不起来的
+      // 那条路径会 `setStatus` + 退避，而不是往外抛）。故这里无需 `try/catch`，
+      // 也不必 await：`probeSlot` 自身是 `void` 调用的（见 `onForegroundWake`）。
+      if (slot === activeSlotRef.current) reconnectNow();
+      else reconnectSlot(slot);
+    } finally {
+      probingSlots.delete(slot);
+    }
+  };
+
   const onForegroundWake = () => {
     if (document.visibilityState !== "visible" || disposed()) return;
     attempt.current = 0;
     const slots = registryRef.current.keys();
-    if (slots.length <= 1) {
+    // 一条连接都没有：没有可探的对象，退回原语义立刻建连接。
+    if (slots.length === 0) {
       reconnectNow();
       return;
     }
-    for (const slot of slots) reconnectSlot(slot);
+    for (const slot of slots) void probeSlot(slot);
   };
 
   return {

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 pub(crate) mod diff_read;
 pub(crate) mod list_all;
+pub(crate) mod meta_cache;
 
 /// 向上翻页（`beforeItemId`）在调用方未给 `limit` 时的一页条数。
 const DEFAULT_BEFORE_PAGE_LIMIT: usize = 200;
