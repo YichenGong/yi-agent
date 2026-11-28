@@ -863,7 +863,12 @@ impl BoardService {
             let Some(pending) = self.take_pending(&result.action_id) else {
                 continue;
             };
-            if pending.kind == PendingKind::ResumeForMerge {
+            // 两种合并动作都会「结算一次合并」：实现卡的续跑，以及独立合并卡的
+            // 首次 Launch。后者过去漏在这里，于是它放门之后就允许同一拍再派一张。
+            if matches!(
+                pending.kind,
+                PendingKind::ResumeForMerge | PendingKind::LaunchForMerge
+            ) {
                 settled_merge = true;
             }
             // 迁移失败不再把条目放回：能失败的都是**不会再成功**的那种
@@ -905,35 +910,88 @@ impl BoardService {
                     .unwrap_or_else(|| "launch failed".to_string());
                 self.mark_terminal(&pending.card_id.0, "failed", Some(&reason))
             }
-            // 为独立合并卡开出的会话回来了：**只**落 `card_id → thread_id`
-            // 映射（D5），不碰状态——那张卡的状态由模型自己维护。
-            // 回报没带 thread id 就无从记账，维持原样（与 `Launch` 同型）。
-            (PendingKind::LaunchForMerge, true) => match result.thread_id.as_deref() {
-                Some(thread_id) => persist::with_board(&self.state_dir, |board| {
-                    board
-                        .set_thread_id(&pending.card_id, thread_id.to_string())
-                        .map_err(|error| error.to_string())
-                }),
-                None => {
-                    eprintln!(
-                        "superpowers-kanban: merge launch of {} reported ok without a thread_id",
-                        pending.card_id
-                    );
-                    Ok(())
-                }
-            },
-            // 会话**从没起来**：合并名额还抱在本进程手里，却没有会话去用它。
-            // 立刻放掉，否则这个项目的合并会永远开不了局。状态不动——模型
-            // 什么都没做，看板不该替它编一个。
-            (PendingKind::LaunchForMerge, false) => {
-                let _ = self.merge_finish(&pending.card_id.0);
-                Ok(())
-            }
+            // 独立合并卡的会话回报：成功要升格安全记录（否则它永远停在
+            // `Pending`，放门判据永远不会满足），失败要真的把资源还回去。
+            (PendingKind::LaunchForMerge, ok) => self.settle_standalone_merge(pending, result, ok),
             // 续跑原会话的结果。**所有分支都必须先证明这条结果属于我刚才发的那
             // 一次**:动作 id 之外再核对绑定,迟到的旧结果、串线的结果才伤不到
             // 当前的 attempt（spec §6.10）。
             (PendingKind::ResumeForMerge, ok) => self.settle_resume_merge(pending, result, ok),
         }
+    }
+
+    /// 结算一次独立合并卡（`LaunchForMerge`）的回报。
+    ///
+    /// 独立合并卡与实现卡的关键差别：`dispatch_standalone` 写安全记录时还**没有**
+    /// `thread_id`（新会话要等宿主回报），所以记录是 `Pending`。这条回报就是那个
+    /// 缺口：
+    ///
+    /// - **成功**：落 `card_id → thread_id` 映射，把记录升到 `Accepted` 并回填
+    ///   `thread_id`，再把 `merge_accepted_on_tick` 记成本拍。少了任何一步，记录都
+    ///   会停在 `Pending`，而 `can_release_merge` 只对 `Accepted` 放门——这个项目的
+    ///   合并门就再也开不了局。
+    /// - **失败**：会话从没起来，记录与名额都不该留着。这里**不能**用
+    ///   `merge_finish`：记录还在时它只回 `Waiting`，名额会永久卡在本进程。
+    ///
+    /// 两条分支都先证明这条回报属于**盘上那一条**记录（`card` + `action` 都对得上），
+    /// 迟到的旧回报对不上时什么都不做。
+    fn settle_standalone_merge(
+        &self,
+        pending: &PendingAction,
+        result: &DriverResult,
+        ok: bool,
+    ) -> Result<(), String> {
+        let current = crate::merge_attempt::read(&self.state_dir)?;
+        let matching = current
+            .as_ref()
+            .filter(|rec| rec.action_id == result.action_id && rec.card_id == pending.card_id.0);
+        if ok {
+            let thread_id = result
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let Some(thread_id) = thread_id else {
+                // 会话确实起了，但它不在宿主的 `threads` 里，谁也对不上。留一条
+                // `Pending` 会让放门判据永远等不到，只能交人工。
+                eprintln!(
+                    "superpowers-kanban: merge launch of {} reported ok without a thread_id",
+                    pending.card_id
+                );
+                if let Some(current) = matching {
+                    return self.mark_merge_uncertain(
+                        current,
+                        "standalone merge launch reported ok without a thread_id",
+                    );
+                }
+                return Ok(());
+            };
+            persist::with_board(&self.state_dir, |board| {
+                board
+                    .set_thread_id(&pending.card_id, thread_id.to_string())
+                    .map_err(|error| error.to_string())
+            })?;
+            if let Some(current) = matching {
+                let accepted = crate::merge_attempt::MergeAttemptRecord {
+                    thread_id: Some(thread_id.to_string()),
+                    phase: crate::merge_attempt::MergePhase::Accepted,
+                    ..current.clone()
+                };
+                crate::merge_attempt::save(&self.state_dir, &accepted)?;
+                let mut inner = self.lock();
+                let tick = inner.driver_tick_seq;
+                inner.merge_accepted_on_tick = Some(tick);
+            }
+            return Ok(());
+        }
+        // 失败：会话没起来。只回收**本次**那条记录的资源。
+        if let Some(current) = matching {
+            self.release_dispatch_resources(&current.card_id, &current.action_id);
+            return Ok(());
+        }
+        // 记录已经不在了（迟到的旧回报、或人工恢复过）：卡片状态不动——模型什么
+        // 都没做，看板不该替它编一个。
+        Ok(())
     }
 
     /// 结算一次 `ResumeAppend` 的回报。
@@ -5308,6 +5366,156 @@ mod tests {
         assert!(
             matches!(action, DriverAction::Launch { ref card_id, .. } if *card_id == delivered),
             "{action:?}"
+        );
+    }
+
+    /// 排一张独立合并卡（`add-merge` 那种）并经真实通路把它派出去，返回
+    /// `(card_id, action_id)`。
+    fn dispatch_standalone_merge_for_test(
+        service: &BoardService,
+        project: &std::path::Path,
+        source: &str,
+    ) -> (String, String) {
+        git_run(project, &["branch", source]);
+        crate::dispatch::dispatch_with_service(
+            service,
+            &service.state_dir,
+            None,
+            "enqueue_merge",
+            &json!({ "source": source }),
+        )
+        .unwrap();
+        service.consume_inbox(chrono::Local::now());
+        let action = resume_action(service, &[]).expect("a standalone merge launches");
+        let DriverAction::Launch {
+            action_id, card_id, ..
+        } = action
+        else {
+            panic!("a standalone merge must use Launch");
+        };
+        (card_id, action_id)
+    }
+
+    fn launch_result(action_id: &str, ok: bool, thread_id: Option<&str>) -> DriverResult {
+        DriverResult {
+            action_id: action_id.to_string(),
+            ok,
+            thread_id: thread_id.map(str::to_string),
+            error: if ok {
+                None
+            } else {
+                Some("launch failed".to_string())
+            },
+            error_code: None,
+        }
+    }
+
+    /// 独立合并卡的成功回报必须把安全记录从 `Pending` 升到 `Accepted` 并回填
+    /// `thread_id`；随后卡片收尾 + 会话 `alive && idle` 就能自动放门。
+    ///
+    /// 旧实现只写 `card_id → thread_id`，记录永远停在 `Pending`，而 `Pending`
+    /// 在放门判据里是**不会**被释放的——那张独立合并卡的合并门于是永远开不了局。
+    #[test]
+    fn standalone_merge_launch_ok_promotes_attempt_to_accepted_and_releases_on_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        let (card_id, action_id) =
+            dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
+
+        // 派发那一刻记录是 `Pending`，还没有 thread。
+        let pending = crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .expect("dispatching records the attempt");
+        assert_eq!(pending.phase, crate::merge_attempt::MergePhase::Pending);
+        assert_eq!(pending.action_id, action_id);
+        assert_eq!(pending.thread_id, None);
+
+        // 宿主回报成功 + 新会话 id。
+        service
+            .driver_step(
+                &[facts("thread-m1", false, true)],
+                &[launch_result(&action_id, true, Some("thread-m1"))],
+                None,
+                &no_caps(),
+            )
+            .unwrap();
+        let accepted = crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .expect("the attempt stays on record");
+        assert_eq!(accepted.phase, crate::merge_attempt::MergePhase::Accepted);
+        assert_eq!(accepted.thread_id.as_deref(), Some("thread-m1"));
+        assert_eq!(thread_of(&service, &card_id).as_deref(), Some("thread-m1"));
+        assert!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .is_some(),
+            "the gate is still held while the merge turn runs"
+        );
+
+        // 卡片收尾、会话空闲 → 自动放门。
+        service.set_state(&card_id, CardState::Done, None).unwrap();
+        service
+            .driver_step(&[facts("thread-m1", true, true)], &[], None, &no_caps())
+            .unwrap();
+        assert!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .is_none(),
+            "a settled standalone merge must clear its attempt"
+        );
+        assert!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .is_none(),
+            "a settled standalone merge must hand the gate back"
+        );
+    }
+
+    /// 独立合并卡的启动失败回报必须把安全记录、holder、gate 与租约一起还回去。
+    ///
+    /// 旧实现调的是 `merge_finish`，而记录还在时它只会返回 `Waiting`——名额于是
+    /// 永久卡在本进程手里，本项目再也不能合并。
+    #[test]
+    fn standalone_merge_launch_failure_clears_attempt_and_releases_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        let (_card_id, action_id) =
+            dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
+        assert!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .is_some()
+        );
+
+        service
+            .driver_step(
+                &[],
+                &[launch_result(&action_id, false, None)],
+                None,
+                &no_caps(),
+            )
+            .unwrap();
+
+        assert!(
+            crate::merge_attempt::read(&service.state_dir)
+                .unwrap()
+                .is_none(),
+            "a failed launch must not leave a safety record behind"
+        );
+        assert!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .is_none(),
+            "a failed launch must clear its holder record"
+        );
+        assert!(
+            wait_until(|| matches!(
+                crate::merge_lock::acquire_with_holder(&service.state_dir, "other"),
+                Ok(crate::merge_lock::MergeAttempt::Granted(_))
+            )),
+            "a failed launch must hand the gate back for the next merge"
         );
     }
 
