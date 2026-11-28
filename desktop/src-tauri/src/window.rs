@@ -249,6 +249,29 @@ mod tests {
         assert!(!hide_on_close_is_our_window("other"));
     }
 
+    /// 主窗口不得锁死深色外观。
+    ///
+    /// `theme: "Dark"` 会把 macOS 的 `NSWindow.appearance` 钉死，于是 WKWebView 里的
+    /// `prefers-color-scheme` **永远**报深色——前端的「跟随系统」再正确也读不到系统
+    /// 真实外观。`backgroundColor` 同理：浅色系统下会在首帧前闪一下黑底。
+    ///
+    /// 断言的是**提交进仓库的那份 JSON**，因为它就是打包进应用的配置；改回硬编码
+    /// 会让这条测试直接变红，而不是等到用户报告「自动档没反应」。
+    #[test]
+    fn main_window_does_not_lock_theme_so_prefers_color_scheme_follows_os() {
+        let raw = include_str!("../tauri.conf.json");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
+        let win = &config["app"]["windows"][0];
+        assert!(
+            win.get("theme").is_none(),
+            "locking window.theme breaks prefers-color-scheme auto theme"
+        );
+        assert!(
+            win.get("backgroundColor").is_none(),
+            "hardcoding a dark backgroundColor flashes black under light OS appearance"
+        );
+    }
+
     /// Guards the one thing two sources of truth can silently disagree on: the
     /// config opens the window, `fit_main_window` then resizes it. A mismatch
     /// shows up as a visible jump at launch.

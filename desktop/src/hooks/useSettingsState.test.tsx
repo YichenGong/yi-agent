@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { useSettingsState } from "./useSettingsState";
 import { FONT_SCALE_STORAGE_KEY, type FontScale } from "../lib/fontScale";
+import { SYSTEM_LIGHT_QUERY } from "../lib/theme";
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   localStorage.clear();
   delete document.documentElement.dataset.fontScale;
   delete document.documentElement.dataset.theme;
@@ -113,5 +115,91 @@ describe("useSettingsState font scale", () => {
       hook.result.current.setFontScaleFromServer(stored);
     });
     expect(hook.result.current.fontScale).toBe("large");
+  });
+});
+
+/**
+ * 主题：默认「跟随系统」，并且只有 `auto` 才订阅系统外观。
+ *
+ * 这几条用例的核心是**取消订阅**：手动锁定深浅色之后，系统外观再怎么变都不该
+ * 影响界面。只断言「auto 时跟随」会漏掉这条——跟随逻辑本来就在跑，问题恰恰
+ * 出在它没被停掉。
+ */
+describe("useSettingsState theme", () => {
+  /** 一个可手动触发的 `matchMedia` 替身：既能回当前值，也能推 change 事件。 */
+  function systemAppearance(initiallyLight: boolean) {
+    const listeners = new Set<(event: { matches: boolean }) => void>();
+    let light = initiallyLight;
+    const matchMedia = (query: string) => ({
+      get matches() {
+        return query === SYSTEM_LIGHT_QUERY ? light : false;
+      },
+      media: query,
+      addEventListener: (_: string, cb: (event: { matches: boolean }) => void) => {
+        listeners.add(cb);
+      },
+      removeEventListener: (_: string, cb: (event: { matches: boolean }) => void) => {
+        listeners.delete(cb);
+      },
+    });
+    return {
+      matchMedia,
+      set(lightNow: boolean) {
+        light = lightNow;
+        for (const cb of [...listeners]) act(() => cb({ matches: lightNow }));
+      },
+      get listenerCount() {
+        return listeners.size;
+      },
+    };
+  }
+
+  it("defaults to auto when nothing is cached", () => {
+    // 新用户的默认体验是跟随系统，而不是替他们挑一个深色。
+    expect(mount().result.current.theme).toBe("auto");
+  });
+
+  it("follows the system appearance live while the preference is auto", () => {
+    const system = systemAppearance(false);
+    vi.stubGlobal("matchMedia", system.matchMedia);
+    mount();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    system.set(true);
+    expect(document.documentElement.dataset.theme).toBe("light");
+
+    system.set(false);
+    expect(document.documentElement.dataset.theme).toBe("dark");
+  });
+
+  it("stops following the system once the user pins dark or light", () => {
+    const system = systemAppearance(true);
+    vi.stubGlobal("matchMedia", system.matchMedia);
+    const hook = mount();
+    expect(document.documentElement.dataset.theme).toBe("light");
+
+    act(() => hook.result.current.changeTheme("dark"));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    // 取消订阅：否则系统一换色，用户刚锁定的深色就被悄悄改掉。
+    expect(system.listenerCount).toBe(0);
+
+    system.set(true);
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    // 切回 auto 要继续跟随，且此刻的解析结果立刻生效。
+    act(() => hook.result.current.changeTheme("auto"));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(system.listenerCount).toBe(1);
+  });
+
+  it("writes auto to the host when the user picks follow-system", () => {
+    const rpc = okRpc();
+    const hook = mount({ rpc });
+    act(() => hook.result.current.changeTheme("auto"));
+    expect(rpc.calls).toContainEqual({
+      method: "ui/settings/write",
+      params: { theme: "auto" },
+    });
+    expect(hook.result.current.theme).toBe("auto");
   });
 });

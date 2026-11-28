@@ -13,13 +13,29 @@ describe("SettingsDialog", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("shows the 通用 tab with both theme choices", () => {
+  it("shows the 通用 tab with all three theme choices", () => {
     render(
       <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(screen.getByRole("tab", { name: "通用" })).toBeTruthy();
+    // 三档都要在：少了「跟随系统」，自动档就无处可选。
+    expect(screen.getByRole("button", { name: "跟随系统" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "深色" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "浅色" }).getAttribute("aria-pressed")).toBe("false");
+    expect(
+      screen.getByRole("button", { name: "跟随系统" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+  });
+
+  it("shows follow-system as pressed when the preference is auto", () => {
+    render(
+      <SettingsDialog open theme="auto" onThemeChange={() => {}} onClose={() => {}} />,
+    );
+    expect(
+      screen.getByRole("button", { name: "跟随系统" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(screen.getByRole("button", { name: "深色" }).getAttribute("aria-pressed")).toBe("false");
     expect(screen.getByRole("button", { name: "浅色" }).getAttribute("aria-pressed")).toBe("false");
   });
 

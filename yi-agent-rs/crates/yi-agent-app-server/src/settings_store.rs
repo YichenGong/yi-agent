@@ -7,11 +7,17 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// 桌面端主题。默认深色（与改动前的现状一致）。
+/// 桌面端主题。默认跟随系统（`auto`）。
+///
+/// 三态**偏好**与二态**渲染**是两件事：这里存的是偏好（`auto` 是合法值），
+/// 最终落到 DOM 的 `data-theme` 只有 `dark` / `light`，解析在前端
+/// （`desktop/src/lib/theme.ts` 的 `resolveTheme`）。后端不认识系统外观，
+/// 也不该假装认识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
     #[default]
+    Auto,
     Dark,
     Light,
 }
@@ -19,16 +25,21 @@ pub enum Theme {
 impl Theme {
     pub fn as_str(self) -> &'static str {
         match self {
+            Theme::Auto => "auto",
             Theme::Dark => "dark",
             Theme::Light => "light",
         }
     }
 
-    /// 大小写与空白不敏感；未知值一律回退 `Dark`。
+    /// 大小写与空白不敏感；未知值一律回退 `Auto`。
+    ///
+    /// 折成 `auto` 而不是 `dark`：坏值最安全的归宿是「跟随用户的系统」，
+    /// 那既不会把浅色系统留在深色界面上，也符合新用户的默认体验。
     pub fn parse(s: &str) -> Theme {
         match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Theme::Dark,
             "light" => Theme::Light,
-            _ => Theme::Dark,
+            _ => Theme::Auto,
         }
     }
 }
@@ -38,24 +49,24 @@ pub fn preferences_path(workdir: &Path) -> PathBuf {
     workdir.join(".yi-agent").join("preferences.json")
 }
 
-/// 读主题。缺文件 / 不可读 / 损坏一律回退 `Dark`——坏偏好绝不阻断启动。
+/// 读主题。缺文件 / 不可读 / 损坏 / 缺 `theme` 键一律回退 `Auto`——坏偏好绝不阻断启动。
 ///
 /// 缺文件是正常情形,不打日志;
 /// 文件存在却读不出来或解析不了则 `tracing::warn!`(两类措辞不同),否则
-/// 「我的主题总是复位」在日志里无从诊断。回退值不变。
+/// 「我的主题总是复位」在日志里无从诊断。
 pub fn load(workdir: &Path) -> Theme {
     let path = preferences_path(workdir);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         // 缺文件是首次运行的正常情形,不是故障,不打日志。
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Theme::Dark,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Theme::Auto,
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 path = %path.display(),
                 "could not read the theme preference; using the default"
             );
-            return Theme::Dark;
+            return Theme::Auto;
         }
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
@@ -63,14 +74,14 @@ pub fn load(workdir: &Path) -> Theme {
             .get("theme")
             .and_then(|v| v.as_str())
             .map(Theme::parse)
-            .unwrap_or(Theme::Dark),
+            .unwrap_or(Theme::Auto),
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 path = %path.display(),
                 "invalid theme preference; using the default"
             );
-            Theme::Dark
+            Theme::Auto
         }
     }
 }
@@ -579,25 +590,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_file_defaults_to_dark() {
+    fn missing_file_defaults_to_auto() {
         let dir = tempfile::TempDir::new().unwrap();
-        assert_eq!(load(dir.path()), Theme::Dark);
+        assert_eq!(load(dir.path()), Theme::Auto);
     }
 
     #[test]
     fn save_then_load_round_trips() {
         let dir = tempfile::TempDir::new().unwrap();
-        save(dir.path(), Theme::Light).unwrap();
-        assert_eq!(load(dir.path()), Theme::Light);
+        for theme in [Theme::Light, Theme::Dark, Theme::Auto] {
+            save(dir.path(), theme).unwrap();
+            assert_eq!(load(dir.path()), theme);
+        }
     }
 
     #[test]
-    fn malformed_and_unknown_values_fall_back_to_dark() {
+    fn malformed_and_unknown_values_fall_back_to_auto() {
         for body in ["not json", "{\"theme\":\"bogus\"}", "[]", "{\"theme\":5}"] {
             let dir = tempfile::TempDir::new().unwrap();
             std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
             std::fs::write(preferences_path(dir.path()), body).unwrap();
-            assert_eq!(load(dir.path()), Theme::Dark, "body: {body}");
+            assert_eq!(load(dir.path()), Theme::Auto, "body: {body}");
         }
     }
 
@@ -622,8 +635,11 @@ mod tests {
     fn parsing_is_case_insensitive() {
         assert_eq!(Theme::parse("LIGHT"), Theme::Light);
         assert_eq!(Theme::parse("dark"), Theme::Dark);
+        assert_eq!(Theme::parse("AUTO"), Theme::Auto);
         assert_eq!(Theme::parse("  light "), Theme::Light);
-        assert_eq!(Theme::parse(""), Theme::Dark);
+        assert_eq!(Theme::parse("  dark "), Theme::Dark);
+        assert_eq!(Theme::parse(""), Theme::Auto);
+        assert_eq!(Theme::parse("sepia"), Theme::Auto);
     }
 
     /// `save` 之后目录里只该剩最终的 `preferences.json`,不留临时文件。
@@ -824,7 +840,7 @@ mod warning_tests {
     fn a_missing_file_is_not_logged() {
         let dir = tempfile::TempDir::new().unwrap();
         let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Dark);
+        assert_eq!(theme, Theme::Auto);
         assert!(
             logged.is_empty(),
             "a genuinely missing file must not warn: {logged}"
@@ -833,12 +849,12 @@ mod warning_tests {
 
     /// 存在却读不出来(这里把 `preferences.json` 造成目录):必须 warn 且指明路径。
     #[test]
-    fn an_unreadable_file_is_logged_and_falls_back_to_dark() {
+    fn an_unreadable_file_is_logged_and_falls_back_to_auto() {
         let dir = tempfile::TempDir::new().unwrap();
         let prefs = dir.path().join(".yi-agent").join("preferences.json");
         std::fs::create_dir_all(&prefs).unwrap(); // 目录 → read_to_string 失败且非 NotFound
         let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Dark);
+        assert_eq!(theme, Theme::Auto);
         assert!(logged.contains("WARN"), "must be a warning: {logged}");
         assert!(
             logged.contains("preferences.json"),
@@ -856,12 +872,12 @@ mod warning_tests {
 
     /// 存在但损坏(非法 JSON):必须 warn 且与「读失败」措辞可区分。
     #[test]
-    fn a_corrupt_file_is_logged_and_falls_back_to_dark() {
+    fn a_corrupt_file_is_logged_and_falls_back_to_auto() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
         std::fs::write(preferences_path(dir.path()), "not json at all").unwrap();
         let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Dark);
+        assert_eq!(theme, Theme::Auto);
         assert!(logged.contains("WARN"), "must be a warning: {logged}");
         assert!(
             logged.contains("preferences.json"),

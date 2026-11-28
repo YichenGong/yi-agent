@@ -330,6 +330,7 @@ pub(crate) async fn handle(
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 match requested.trim().to_ascii_lowercase().as_str() {
+                    "auto" => Some(crate::settings_store::Theme::Auto),
                     "dark" => Some(crate::settings_store::Theme::Dark),
                     "light" => Some(crate::settings_store::Theme::Light),
                     other => {
@@ -339,7 +340,7 @@ pub(crate) async fn handle(
                             err_response(
                                 id,
                                 RpcError::invalid_params(format!(
-                                    "unsupported theme '{other}': expected 'dark' or 'light'"
+                                    "unsupported theme '{other}': expected 'auto', 'dark' or 'light'"
                                 )),
                             ),
                         )

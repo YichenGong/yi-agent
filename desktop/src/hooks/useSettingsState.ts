@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { isRemoteClient } from "../lib/platform";
-import { applyTheme, readCachedTheme, type Theme } from "../lib/theme";
+import {
+  applyTheme,
+  readCachedTheme,
+  watchSystemTheme,
+  type Theme,
+} from "../lib/theme";
 import {
   applyFontScale,
   defaultFontScale,
@@ -94,14 +99,15 @@ export function useSettingsState({
   // 经 Tauri `set_relay_url` 落盘并触发侧车重启。
   const [relayUrl, setRelayUrl] = useState("");
   // 首屏先用缓存渲染，连上后以 ui/settings/read 的权威值为准。
-  const [theme, setTheme] = useState<Theme>(() => readCachedTheme() ?? "dark");
+  // 默认「跟随系统」：没有缓存的新用户不该被替着挑一个深色。
+  const [theme, setTheme] = useState<Theme>(() => readCachedTheme() ?? "auto");
   // 挂载后主题是否已被更新的选择触碰过（ui/settings/updated 通知或用户
   // changeTheme）。首屏 read 在途时若被触碰，read 返回的旧值不得覆盖它。
   const themeTouchedRef = useRef(false);
   // 服务端已确认（或首屏 read 采纳）的主题，即「乐观更新可以回退到」的基线。
   // 用 ref 而非 state：写失败的回调读到的是最新基线，而不是某次调用时刻的
   // 陈旧闭包值——否则并发写会退回到中间态（见 changeTheme）。
-  const confirmedThemeRef = useRef<Theme>(readCachedTheme() ?? "dark");
+  const confirmedThemeRef = useRef<Theme>(readCachedTheme() ?? "auto");
 
   // 字号档位：与主题同构（乐观更新 + 写失败回退），但**按平台分键**。
   // 初值先看首屏缓存，没有才用本平台默认——这样手机首帧就是小档，不会先按
@@ -202,6 +208,10 @@ export function useSettingsState({
 
   useEffect(() => {
     applyTheme(theme);
+    // 只有「跟随系统」才订阅系统外观：手动锁定深/浅色后，系统再换色也不该
+    // 影响界面。effect 的清理函数就是取消订阅本身，故切走即停。
+    if (theme !== "auto") return;
+    return watchSystemTheme(() => applyTheme("auto"));
   }, [theme]);
 
   useEffect(() => {

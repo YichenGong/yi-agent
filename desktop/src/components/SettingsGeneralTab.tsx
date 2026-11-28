@@ -1,7 +1,9 @@
 import type { Theme } from "../lib/theme";
 import { FONT_SCALES, type FontScale } from "../lib/fontScale";
 
+// 顺序即优先级：默认档排最前，用户第一眼看到的就是自己现在的状态。
 const CHOICES: Array<{ value: Theme; label: string }> = [
+  { value: "auto", label: "跟随系统" },
   { value: "dark", label: "深色" },
   { value: "light", label: "浅色" },
 ];
@@ -63,7 +65,7 @@ export function SettingsGeneralTab({
         })}
       </div>
       <p className="mt-4 text-xs text-fg-subtle">
-        也可以直接对话让 Yi-Agent 切换主题，例如「帮我切成浅色」。
+        也可以直接对话让 Yi-Agent 切换主题，例如「帮我切成浅色」或「主题跟随系统」。
       </p>
       {showFontScale && (
         <div className="mt-8 border-t border-line pt-6">
