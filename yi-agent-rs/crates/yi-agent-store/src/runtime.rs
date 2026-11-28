@@ -4774,12 +4774,6 @@ impl RuntimeCoordinator {
         self.foreground_commit_gate.is_frozen(root)
     }
 
-    /// Reserves one root through the bridge's own `Prepare`, as a guardian does.
-    ///
-    /// Test support only. A reservation is the only place the pair "this root, this
-    /// project" is recorded before an install spends it, so a fixture that wants to
-    /// prove the attach gate reads it has to create a real one.
-    #[cfg(any(test, feature = "foreground-test-support"))]
     /// Installs one root's authority through the bridge, as a guardian does.
     ///
     /// Test support only. The install is the only step that records the pair "this
@@ -4838,7 +4832,6 @@ impl RuntimeCoordinator {
         }
     }
 
-    #[cfg(any(test, feature = "foreground-test-support"))]
     #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn install_foreground_authority_for_test(
         &self,
@@ -5175,8 +5168,8 @@ impl RuntimeCoordinator {
 
     /// Notes that a new bridge connection was accepted.
     ///
-    /// Challenges issued to the previous connection are dropped by the table itself:
-    /// an answer to a question nobody is waiting for must not be honoured.
+    /// Notes that a new guardian bridge was accepted, reopening admission so the
+    /// guardian can re-install whatever roots it still vouches for.
     pub fn bridge_reconnected(&self) {
         self.with_foreground_bridge(|bridge| bridge.bridge_reconnected());
     }
@@ -5184,7 +5177,7 @@ impl RuntimeCoordinator {
     /// Notes that the bridge reached EOF, closing admission for managed roots.
     ///
     /// Closing is one-way on purpose: a crashed guardian is not a decision to revoke,
-    /// so nothing is tombstoned, but nothing new is admitted either.
+    /// so persisted classifications stay intact, but nothing new is admitted either.
     pub fn bridge_closed(&self) {
         self.with_foreground_bridge(|bridge| bridge.bridge_eof());
     }
@@ -6435,7 +6428,6 @@ impl RuntimeCoordinator {
     /// Test hook mirroring the guardian's own step: when an owner is revoked, the host
     /// that still holds the conversation's capability may be issued a recovery scope to
     /// break the stop/authorize cycle. Only the scope and owner change.
-    #[cfg(any(test, feature = "foreground-test-support"))]
     #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn install_recovery_authority_for_test(
         &self,

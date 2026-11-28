@@ -2966,12 +2966,16 @@ fn serve_authorize_root(
             &authorization,
             intent,
             yi_agent_lifecycle::foreground::RootAuthorityScope::Business,
-            &intent.operation_id,
         ) {
             Ok(super::root_authority::BridgeOutcome::Committed { .. }) => {
                 ControlResponse::RootAuthorized(authorization)
             }
             Ok(super::root_authority::BridgeOutcome::NoBridge) => {
+                // Roll back a newly-introduced grant when there is no bridge to install
+                // it on, matching every other non-committed outcome below.
+                if introduced_grant {
+                    guardian.roots_mut().forget(&root_id);
+                }
                 // Embedded or guardian-less runtimes keep the pre-existing behaviour
                 // and say so: the spec's promise is limited to supported managed
                 // entries, and pretending otherwise would make an unsupported runtime

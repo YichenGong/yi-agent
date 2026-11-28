@@ -372,18 +372,18 @@ impl Guardian {
         authorization: &RootAuthorization,
         intent: &RootBindIntent,
         scope: RootAuthorityScope,
-        operation_id: &str,
     ) -> std::io::Result<BridgeOutcome> {
         if self.bridge.is_none() {
             return Ok(BridgeOutcome::NoBridge);
         }
-        let _ = operation_id;
         let nonce = new_capability_nonce();
         let root_id = authorization.root_id.clone();
-        // The lease this install may claim is the one this guardian can still verify at
-        // the moment it sends, not the one it had when the intent was formed. A zero
-        // lease is a real answer: the daemon refuses it rather than installing an
-        // authority that is already expired.
+        // Grant a full `LEASE_EXPIRY` window whenever this guardian still holds a grant
+        // for `(root_id, owner)`, or zero if the grant is already gone (the daemon
+        // refuses a zero-lease install). The guardian already validated the client's
+        // business lease before calling `exchange`; `LeaseTable` does not expose
+        // per-client remaining duration, so this is bounded by one `LEASE_EXPIRY` window
+        // from daemon receipt.
         let remaining = self
             .root_authority
             .granted
@@ -445,11 +445,10 @@ impl Guardian {
     /// nonce is what tells the two apart: every reply names the nonce it answers, and
     /// a reply naming a different one is not this exchange's answer.
     ///
-    /// `Ok(None)` means nothing arrived inside [`PREPARE_BUDGET`], matching
-    /// [`Self::round_trip`]. A run of mismatched replies is bounded rather than
-    /// skipped forever: a peer that never names this nonce is out of sync, and
-    /// waiting out the budget on it would report a timeout where the truth is a
-    /// protocol violation.
+    /// `Ok(None)` means nothing arrived inside [`PREPARE_BUDGET`]. A run of mismatched
+    /// replies is bounded rather than skipped forever: a peer that never names this nonce
+    /// is out of sync, and waiting out the budget on it would report a timeout where the
+    /// truth is a protocol violation.
     pub(crate) fn round_trip_for_nonce(
         &mut self,
         frame: &BridgeFrame,
@@ -458,9 +457,9 @@ impl Guardian {
         let Some(stream) = self.bridge.as_mut() else {
             return Ok(None);
         };
-        // Blocking mode plus explicit timeouts, for the same reason as `round_trip`:
-        // `SO_RCVTIMEO` has no effect on a non-blocking socket, so a read would return
-        // `WouldBlock` at once and a healthy daemon would look dead.
+        // Blocking mode plus explicit timeouts: `SO_RCVTIMEO` has no effect on a
+        // non-blocking socket, so a read would return `WouldBlock` at once and a healthy
+        // daemon would look dead.
         let deadline = Instant::now() + PREPARE_BUDGET;
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(PREPARE_BUDGET))?;
@@ -870,7 +869,6 @@ mod tests {
                 &authorization,
                 &intent("op-1", "thread:a", "/tmp/a"),
                 RootAuthorityScope::Business,
-                "op-1",
             )
             .expect("the exchange succeeded");
         assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 1 });
@@ -915,7 +913,6 @@ mod tests {
                 &denied,
                 &intent("op-denied", "thread:a", "/tmp/a"),
                 RootAuthorityScope::Business,
-                "op-denied",
             )
             .expect("the denial exchange succeeded");
         assert_eq!(
@@ -932,7 +929,6 @@ mod tests {
                 &fresh,
                 &intent("op-fresh", "thread:b", "/tmp/b"),
                 RootAuthorityScope::Business,
-                "op-fresh",
             )
             .expect("the second exchange succeeded");
         assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 1 });
@@ -990,7 +986,6 @@ mod tests {
                     &authorization,
                     &intent(operation, "thread:a", "/tmp/a"),
                     RootAuthorityScope::Business,
-                    operation,
                 )
                 .expect("both exchanges succeed");
             assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 1 });
@@ -1035,7 +1030,6 @@ mod tests {
                 &authorization,
                 &intent("op-1", "thread:a", "/tmp/a"),
                 RootAuthorityScope::Business,
-                "op-1",
             )
             .unwrap();
         assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 1 });

@@ -196,6 +196,10 @@ impl ForegroundBridge {
                 stamp,
                 authorization,
             }) => {
+                // Capture the previous in-memory entry before mutating the table so a
+                // denied classification step (for example `RecoveryOnly` on an unknown
+                // root) cannot leave a phantom or overwritten authority behind.
+                let previous = self.authority.snapshot_entry(&stamp.root_id);
                 let result = self
                     .authority
                     .apply(
@@ -206,11 +210,15 @@ impl ForegroundBridge {
                         now,
                     )
                     .and_then(|()| {
-                        self.record_classification(
+                        let classified = self.record_classification(
                             repository,
                             &stamp.root_id,
                             stamp.authority_scope,
-                        )
+                        );
+                        if classified.is_err() {
+                            self.authority.restore_entry(&stamp.root_id, previous);
+                        }
+                        classified
                     });
                 Some(match result {
                     Ok(()) => BridgeFrame::Committed {
@@ -341,9 +349,10 @@ impl ForegroundBridge {
     /// would permanently bar the user's conversation. A reconnect re-installs whatever
     /// the guardian still vouches for, which the install is idempotent about.
     pub fn bridge_eof(&mut self) -> Vec<String> {
+        let closed = self.authority.authorized_roots();
         self.closed = true;
         self.authority.close_all_admission();
-        Vec::new()
+        closed
     }
 
     /// A newly accepted bridge reopens admission; authorities are re-installed by the
@@ -633,6 +642,12 @@ mod tests {
             }
             other => panic!("unexpected answer: {other:?}"),
         }
+        // A denied install must roll back its in-memory entry rather than leaving a
+        // phantom authority behind for a root the daemon refused to admit.
+        assert!(
+            bridge.authority().installed_identity(ROOT).is_none(),
+            "refused recovery install must not leave an authority entry in memory"
+        );
     }
 
     #[test]
@@ -806,7 +821,8 @@ mod tests {
             .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
             .unwrap();
         assert!(bridge.admits(ROOT, "run-1", now));
-        bridge.bridge_eof();
+        let closed = bridge.bridge_eof();
+        assert_eq!(closed, vec![ROOT.to_string()]);
         assert!(bridge.is_closed());
         assert!(!bridge.admits(ROOT, "run-1", now));
         // A frame from a guardian that is gone is refused, not applied.
@@ -817,7 +833,7 @@ mod tests {
                 ..
             })
         ));
-        // Nothing was tombstoned: the reconnect re-installs at the same epoch.
+        // Closing admission did not revoke the root: reconnecting re-installs at the same epoch.
         bridge.bridge_reconnected();
         assert!(matches!(
             bridge.handle(install_frame("n3", ROOT, "run-1"), &mut repo, now),

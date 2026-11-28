@@ -146,7 +146,7 @@ impl AuthorityTable {
                     // A revocation from another generation names roots this daemon
                     // never authorized; applying it would revoke nothing and hide that
                     // fact behind an `Ok`.
-                    return Err(ForegroundError::StaleDriver);
+                    return Err(ForegroundError::StaleAttempt);
                 }
                 self.authorities
                     .retain(|_, authority| &authority.client_run_id != owner);
@@ -154,7 +154,7 @@ impl AuthorityTable {
             }
             AuthorityMessage::Drain { generation } => {
                 if generation != &self.generation {
-                    return Err(ForegroundError::StaleDriver);
+                    return Err(ForegroundError::StaleAttempt);
                 }
                 self.authorities.clear();
                 Ok(())
@@ -298,7 +298,37 @@ impl AuthorityTable {
     pub fn close_all_admission(&mut self) {
         self.authorities.clear();
     }
+
+    /// Snapshot of one root's installed entry, for rollback when a persistence step
+    /// fails after `apply` succeeded.
+    pub(super) fn snapshot_entry(&self, root: &str) -> Option<InstalledAuthoritySnapshot> {
+        self.authorities
+            .get(root)
+            .cloned()
+            .map(InstalledAuthoritySnapshot)
+    }
+
+    /// Restores a root's installed entry to a previously captured snapshot.
+    pub(super) fn restore_entry(
+        &mut self,
+        root: &str,
+        snapshot: Option<InstalledAuthoritySnapshot>,
+    ) {
+        match snapshot {
+            Some(InstalledAuthoritySnapshot(entry)) => {
+                self.authorities.insert(root.to_string(), entry);
+            }
+            None => {
+                self.authorities.remove(root);
+            }
+        }
+    }
 }
+
+/// Opaque snapshot of one `AuthorityTable` entry, used only by `ForegroundBridge` to
+/// roll back an in-memory install if the accompanying repository write is refused.
+#[derive(Clone, Debug)]
+pub(super) struct InstalledAuthoritySnapshot(InstalledAuthority);
 
 /// SHA-256 of a capability, as the table stores it.
 fn digest_of_capability(capability: &str) -> [u8; 32] {
@@ -522,7 +552,22 @@ mod tests {
                 now,
             )
             .expect_err("a revocation from another generation names roots this daemon never had");
-        assert_eq!(error, ForegroundError::StaleDriver);
+        assert_eq!(error, ForegroundError::StaleAttempt);
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_drain_from_another_generation_is_stale() {
+        let mut table = table();
+        let now = Instant::now();
+        let error = table
+            .apply(
+                &AuthorityMessage::Drain {
+                    generation: "gen-2".into(),
+                },
+                now,
+            )
+            .expect_err("a drain from another generation must not touch this daemon");
+        assert_eq!(error, ForegroundError::StaleAttempt);
     }
 
     #[test]
