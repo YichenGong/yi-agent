@@ -2024,7 +2024,7 @@ fn upload_forked_context_via_turn(
         .map_err(|error| ForkUploadFailure::Error(session_tool_error("fork upload", error)))?;
     if is_stale_generation_response(&response) {
         // Refused at the entry point: no token exists and nothing was written.
-        return Err(ForkUploadFailure::StaleGeneration);
+        return Err(ForkUploadFailure::StaleGeneration(Box::new(response)));
     }
     let token = match response {
         yi_agent_store::ipc::IpcResponse::ForkUploadStarted { fork_token } => fork_token,
@@ -2073,7 +2073,7 @@ fn upload_forked_context_via_turn(
 /// refused at the daemon's entry point, so nothing was written and the whole spawn
 /// can be retried on a fresh turn. Every other failure is a veto.
 enum ForkUploadFailure {
-    StaleGeneration,
+    StaleGeneration(Box<yi_agent_store::ipc::IpcResponse>),
     Error(ToolResult),
 }
 
@@ -2096,7 +2096,9 @@ fn session_fork_token(
             // A daemon restart is not "forking is unavailable": the caller refreshes
             // the turn and uploads again, so a default fork keeps inheriting context
             // across a restart instead of silently degrading to an unforked spawn.
-            Err(ForkUploadFailure::StaleGeneration) => Err(ForkUploadFailure::StaleGeneration),
+            Err(ForkUploadFailure::StaleGeneration(response)) => {
+                Err(ForkUploadFailure::StaleGeneration(response))
+            }
             Err(ForkUploadFailure::Error(error)) => {
                 tracing::warn!(
                     ?error,
@@ -2123,16 +2125,6 @@ impl Tool for SessionTurnSpawnAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
-        let turn = match self.slot.acquire() {
-            Ok(turn) => turn,
-            Err(failure) => {
-                return ToolResult::error(format!(
-                    "delegation rejected spawn request: {} ({})",
-                    failure.reason(),
-                    failure.code()
-                ));
-            }
-        };
         let Some(task) = args.get("task").and_then(Value::as_str) else {
             return ToolResult::error("task is required");
         };
@@ -2155,10 +2147,13 @@ impl Tool for SessionTurnSpawnAgentTool {
             Ok(sandbox) => sandbox,
             Err(error) => return error,
         };
+        let mut turn = match self.slot.acquire() {
+            Ok(turn) => turn,
+            Err(failure) => return delegation_acquire_error("spawn request", failure),
+        };
         let objective = task.to_string();
         let thread_id = self.thread_id.clone();
         let mode = mode.as_str().to_string();
-        let mut turn = turn;
         // One flag for the whole call, not one per request: this spawn may issue
         // two IPCs (`BeginForkUpload` and `SpawnApplicationChild`), and a daemon
         // that restarts between them must still cost only a single rebuild.
@@ -2173,12 +2168,9 @@ impl Tool for SessionTurnSpawnAgentTool {
                 Ok(token) => token,
                 // The upload itself was refused as stale: rebuild the turn and run
                 // the upload again against the new daemon. Nothing was written.
-                Err(ForkUploadFailure::StaleGeneration) => {
+                Err(ForkUploadFailure::StaleGeneration(response)) => {
                     if retried {
-                        return ToolResult::error(
-                            "daemon rejected fork upload: the turn still belongs to an older \
-                             daemon generation after one refresh",
-                        );
+                        return ToolResult::error(format_ipc_rejection("fork upload", &response));
                     }
                     tracing::info!(
                         "daemon rejected fork upload with StaleGeneration; refreshing turn and retrying once"

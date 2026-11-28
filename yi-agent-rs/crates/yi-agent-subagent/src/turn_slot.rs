@@ -442,8 +442,9 @@ impl TurnSlot {
                         (None, _) => true,
                         // 换代刷新：只有 slot 里已经不是那份被拒的 turn 才算数。
                         (Some(stale), Some((current, _))) => !Arc::ptr_eq(current, stale),
-                        // 空 slot 或上一次就失败：没有可复用的东西，重建。
-                        (Some(_), None) => false,
+                        // 针对 `stale` 的一次刷新刚刚落地为失败：并发等待者直接
+                        // 复用这次单飞失败，不再串行重跑 `refresh` 制造重试风暴。
+                        (Some(_), None) => true,
                     };
                     if reusable {
                         return attempt.clone();
@@ -1184,5 +1185,61 @@ mod tests {
             2,
             "the second refresh actually re-ran the closure"
         );
+    }
+
+    /// Concurrent threads hitting `refresh_if_stale` when the rebuild *fails*
+    /// must share that single failure instead of serially retrying N times.
+    #[test]
+    fn refresh_if_stale_shares_failure_single_flight_across_threads() {
+        const THREADS: usize = 8;
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let turn_1 = Arc::new(fake_turn_client());
+        let slot = {
+            let turn_1 = Arc::clone(&turn_1);
+            let refresh_calls = Arc::clone(&refresh_calls);
+            TurnSlot::for_test_with_refresh(
+                Arc::clone(&prepare_calls),
+                move || Ok((Arc::clone(&turn_1), fake_execution())),
+                move || {
+                    refresh_calls.fetch_add(1, Ordering::SeqCst);
+                    // 拖住失败的刷新，让所有线程都挤进 `Establishing` 等待队列。
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    Err(DelegationFailure::Unavailable(
+                        "daemon unavailable after restart".to_string(),
+                    ))
+                },
+            )
+        };
+        let seed = slot.acquire().expect("seed the slot before the race");
+        assert!(Arc::ptr_eq(&seed, &turn_1));
+
+        let gate = Barrier::new(THREADS);
+        let failures: Vec<DelegationFailure> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let slot = Arc::clone(&slot);
+                    let stale = Arc::clone(&seed);
+                    let gate = &gate;
+                    scope.spawn(move || {
+                        gate.wait();
+                        expect_failure(slot.refresh_if_stale(&stale))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker thread panicked"))
+                .collect()
+        });
+
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            1,
+            "a failed refresh must not trigger a serial retry storm across waiting threads"
+        );
+        for failure in &failures {
+            assert_eq!(failure.code(), "unavailable");
+        }
     }
 }

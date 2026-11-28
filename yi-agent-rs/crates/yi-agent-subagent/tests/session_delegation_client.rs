@@ -1316,7 +1316,7 @@ struct RestartableDaemon {
 }
 
 impl RestartableDaemon {
-    fn new(thread: &str) -> Self {
+    fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let runtime_dir = root.path().join("runtime");
         let database = root.path().join("runtime.sqlite");
@@ -1325,7 +1325,6 @@ impl RestartableDaemon {
         let identities = root.path().join("identities");
         // The identity directory is per test, so `ThreadDelegation::for_thread`
         // mints (and re-reads) one stable resume secret across replacements.
-        let _ = thread;
         let daemon = Self::start(&runtime_dir, &database, &workspace);
         Self {
             _root: root,
@@ -1445,7 +1444,7 @@ fn mid_turn_daemon_restart_refreshes_and_retries_spawn_seamlessly() {
     use std::sync::Mutex;
     use yi_agent_subagent::delegation::{PreparedTurn, ThreadDelegation};
 
-    let mut fixture = RestartableDaemon::new("thread-mid-turn");
+    let mut fixture = RestartableDaemon::new();
     // The secret must come from the same store the driver reads, or the refresh
     // path re-attaches with a credential the container's stored digest does not
     // match and the recovery fails with `authority_denied` instead.
@@ -1715,6 +1714,81 @@ fn scripted_daemon(spawn_answers: Vec<SpawnAnswer>) -> ScriptedDaemon {
                             "OpenSessionHostControl" => {
                                 control_request_id = Some(value["request_id"].clone());
                                 Some(serde_json::json!({ "type": "SessionHostControlReady" }))
+                            }
+                            "SendApplicationMessage" => {
+                                let answer = script
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .pop_front()
+                                    .unwrap_or(SpawnAnswer::Stale);
+                                match answer {
+                                    SpawnAnswer::Stale => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "stale_generation",
+                                            "reason": "the turn belongs to an older daemon generation",
+                                        },
+                                    })),
+                                    SpawnAnswer::Spawned(_) => {
+                                        Some(serde_json::json!({ "type": "MessageQueued" }))
+                                    }
+                                    SpawnAnswer::DropConnection => None,
+                                    SpawnAnswer::Closed => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "session_closed",
+                                            "reason": "the container was closed",
+                                        },
+                                    })),
+                                    SpawnAnswer::AuthorityDenied => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "authority_denied",
+                                            "reason": "the turn belongs to another container",
+                                        },
+                                    })),
+                                }
+                            }
+                            "InspectChild" => {
+                                let answer = script
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .pop_front()
+                                    .unwrap_or(SpawnAnswer::Stale);
+                                match answer {
+                                    SpawnAnswer::Stale => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "stale_generation",
+                                            "reason": "the turn belongs to an older daemon generation",
+                                        },
+                                    })),
+                                    SpawnAnswer::Spawned(task) => Some(serde_json::json!({
+                                        "type": "TaskDetail",
+                                        "task_id": task,
+                                        "session_id": "session-scripted",
+                                        "parent_task_id": "root-scripted",
+                                        "depth": 1,
+                                        "state": "running",
+                                        "delivery_json": "null",
+                                        "terminal_json": null,
+                                    })),
+                                    SpawnAnswer::DropConnection => None,
+                                    SpawnAnswer::Closed => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "session_closed",
+                                            "reason": "the container was closed",
+                                        },
+                                    })),
+                                    SpawnAnswer::AuthorityDenied => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "authority_denied",
+                                            "reason": "the turn belongs to another container",
+                                        },
+                                    })),
+                                }
                             }
                             "SpawnApplicationChild" => {
                                 let answer = script
@@ -2169,6 +2243,65 @@ fn mid_turn_transport_and_other_rejections_do_not_retry() {
         daemon.count("command:BeginSessionTurn"),
         1,
         "a transport failure may already have started the child, so it must not be resent: {:?}",
+        daemon.seen()
+    );
+}
+
+/// Directly exercises `send_write_with_stale_refresh` (`send_message`) and
+/// `send_read_with_stale_refresh` (`inspect_agent`) on `StaleGeneration`:
+/// each refreshes the turn once and retries once.
+#[test]
+fn mid_turn_write_and_read_helpers_refresh_and_retry_once_on_stale_generation() {
+    // 1. Write helper: `send_message` hits StaleGeneration -> refreshes once -> succeeds.
+    let daemon = scripted_daemon(vec![SpawnAnswer::Stale, SpawnAnswer::Spawned("ignored")]);
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tools, _driver) = scripted_turn_tools(&daemon, directory.path(), "thread-write-helper");
+    let sent = block_on(tools.get("send_message").unwrap().call(serde_json::json!({
+        "recipient": "11111111-1111-1111-1111-111111111111",
+        "message": "ping across restart",
+    })));
+    assert!(
+        !sent.is_error,
+        "send_message must succeed after one stale refresh: {sent:?}"
+    );
+    assert_eq!(
+        daemon.count("command:BeginSessionTurn"),
+        2,
+        "send_message must refresh the turn once: {:?}",
+        daemon.seen()
+    );
+    assert_eq!(
+        daemon.count("command:SendApplicationMessage"),
+        2,
+        "send_message must replay the write once: {:?}",
+        daemon.seen()
+    );
+
+    // 2. Read helper: `inspect_agent` hits StaleGeneration -> refreshes once -> succeeds.
+    let daemon = scripted_daemon(vec![
+        SpawnAnswer::Stale,
+        SpawnAnswer::Spawned("11111111-1111-1111-1111-111111111111"),
+    ]);
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tools, _driver) = scripted_turn_tools(&daemon, directory.path(), "thread-read-helper");
+    let inspected = block_on(tools.get("inspect_agent").unwrap().call(serde_json::json!({
+        "task_id": "11111111-1111-1111-1111-111111111111",
+        "include_diff": false,
+    })));
+    assert!(
+        !inspected.is_error,
+        "inspect_agent must succeed after one stale refresh: {inspected:?}"
+    );
+    assert_eq!(
+        daemon.count("command:BeginSessionTurn"),
+        2,
+        "inspect_agent must refresh the turn once: {:?}",
+        daemon.seen()
+    );
+    assert_eq!(
+        daemon.count("command:InspectChild"),
+        2,
+        "inspect_agent must replay the read once: {:?}",
         daemon.seen()
     );
 }
