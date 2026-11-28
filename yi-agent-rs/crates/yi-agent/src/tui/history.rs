@@ -1425,12 +1425,14 @@ impl<'a> Widget for HistoryView<'a> {
         if show_scrollbar {
             let max_offset = total.saturating_sub(visible_height);
             let top_origin_position = max_offset.saturating_sub(effective_offset);
-            let mut scrollbar_state = ScrollbarState::new(total)
+            let mut scrollbar_state = ScrollbarState::new(max_offset.saturating_add(1))
                 .viewport_content_length(visible_height)
                 .position(top_origin_position);
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .thumb_symbol("█")
                 .track_symbol(Some(" "))
+                .begin_symbol(None)
+                .end_symbol(None)
                 .render(area, buf, &mut scrollbar_state);
         }
     }
@@ -3384,7 +3386,7 @@ mod tests {
         for y in 0..5 {
             let symbol = buffer[(19, y)].symbol();
             assert!(
-                matches!(symbol, " " | "█" | "▲" | "▼"),
+                matches!(symbol, " " | "█"),
                 "history text must not use the scrollbar column at row {y}: {symbol:?}"
             );
         }
@@ -3490,8 +3492,8 @@ mod tests {
         let bottom_rows = thumb_rows(&state);
         assert_eq!(
             bottom_rows.last(),
-            Some(&3),
-            "offset zero puts thumb at bottom"
+            Some(&4),
+            "offset zero puts thumb flush with the bottom row"
         );
 
         let text_width = state.text_width(20, 5);
@@ -3499,8 +3501,96 @@ mod tests {
         let top_rows = thumb_rows(&state);
         assert_eq!(
             top_rows.first(),
-            Some(&1),
-            "larger offsets move thumb upward"
+            Some(&0),
+            "max offset puts thumb flush with the top row"
+        );
+    }
+
+    #[test]
+    fn scrollbar_reaches_bottom_edge_for_slight_and_large_overflow() {
+        let thumb_rows = |state: &HistoryState, width: u16, height: u16| {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    frame.render_widget(
+                        HistoryView {
+                            state,
+                            width: area.width,
+                            theme: TuiTheme::DARK,
+                        },
+                        area,
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let col = width - 1;
+            for y in 0..height {
+                let sym = buf[(col, y)].symbol();
+                assert!(
+                    matches!(sym, " " | "█"),
+                    "unexpected scrollbar symbol at row {y}: {sym:?}"
+                );
+            }
+            (0..height)
+                .filter(|&y| buf[(col, y)].symbol() == "█")
+                .collect::<Vec<_>>()
+        };
+
+        // Slight overflow: 1 line taller than the viewport.
+        let mut slight = HistoryState::new();
+        for row in 0..4 {
+            slight.push(
+                HistoryCell::UserMessage {
+                    text: format!("row {row}"),
+                },
+                20,
+            );
+        }
+        let slight_total = slight.flattened_line_count(19);
+        assert!(slight_total > 1);
+        let slight_height = (slight_total - 1) as u16;
+        let slight_text_width = slight.text_width(20, slight_height);
+        let slight_max_offset = slight.max_scroll_offset(slight_text_width, slight_height);
+        assert_eq!(
+            slight_max_offset, 1,
+            "slight overflow fixture must exceed viewport by exactly 1 line"
+        );
+        assert_eq!(
+            thumb_rows(&slight, 20, slight_height).last(),
+            Some(&(slight_height - 1)),
+            "slight overflow at bottom should touch the last row"
+        );
+        slight.scroll_offset = slight_max_offset;
+        assert_eq!(
+            thumb_rows(&slight, 20, slight_height).first(),
+            Some(&0),
+            "slight overflow at top should touch row 0"
+        );
+
+        // Large overflow: 200 cells in a 10-row viewport.
+        let mut large = HistoryState::new();
+        for row in 0..200 {
+            large.push(
+                HistoryCell::UserMessage {
+                    text: format!("row {row}"),
+                },
+                20,
+            );
+        }
+        let large_height = 10u16;
+        assert_eq!(
+            thumb_rows(&large, 20, large_height).last(),
+            Some(&(large_height - 1)),
+            "large overflow at bottom should touch the last row"
+        );
+        let large_text_width = large.text_width(20, large_height);
+        large.scroll_offset = large.max_scroll_offset(large_text_width, large_height);
+        assert_eq!(
+            thumb_rows(&large, 20, large_height).first(),
+            Some(&0),
+            "large overflow at top should touch row 0"
         );
     }
 
