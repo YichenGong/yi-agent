@@ -1027,6 +1027,10 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
             let worker_thread = std::thread::Builder::new()
                 .name("yi-agent-subagent-worker".into())
                 .spawn(move || {
+                    // The panic fallback needs its own handle: the body below moves
+                    // `reporter` into the closures the event loop builds.
+                    let panic_reporter = reporter.clone();
+                    run_worker_guarding_panics(panic_reporter, move || {
                     let Ok(runtime) = tokio::runtime::Runtime::new() else {
                         reporter.report_failure("could not initialize subagent runtime");
                         return;
@@ -1331,6 +1335,7 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
                             }
                         }
                     });
+                    });
                 })
                 .map_err(|error| {
                     WorkerError::Startup(format!("could not start worker thread: {error}"))
@@ -1352,6 +1357,44 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
             Ok(handle)
         })
     }
+}
+
+/// Runs a worker thread's body with panics turned into a reported failure.
+///
+/// A worker thread has no caller to unwind into: on a shared daemon the thread
+/// simply disappears and its task keeps looking alive until the watchdog reaps
+/// it. Catching the panic here converts it into the one thing the parent can act
+/// on -- a `Failed` event naming the panic -- so the task fails immediately,
+/// with a message a user can read, instead of silently.
+///
+/// `AssertUnwindSafe` is deliberate: this closure is the end of the thread, and
+/// nothing observes its state after an unwind. The alternative (proving every
+/// captured value is unwind-safe) would buy nothing here.
+fn run_worker_guarding_panics<F>(reporter: WorkerHandle, body: F)
+where
+    F: FnOnce(),
+{
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        reporter.report_failure(format!(
+            "subagent worker panicked: {}",
+            panic_message(&payload)
+        ));
+    }
+}
+
+/// The message a caught panic carried, when it carried one Rust can read.
+///
+/// `panic!` payloads are `&'static str` or `String` for every ordinary panic;
+/// anything else is a custom payload a caller built, and there is nothing to say
+/// about it beyond "it panicked".
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_string();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "non-string panic payload".to_string()
 }
 
 /// A short rendering of a tool call's input for the trace: `bash` shows the
@@ -3277,6 +3320,55 @@ impl Tool for DaemonSpawnAgentTool {
                     }
                 });
         spawn_outcome(response, &handle.socket_path, &fork_token, &objective)
+    }
+}
+
+#[cfg(test)]
+mod worker_panic_isolation_tests {
+    use super::*;
+    use yi_agent_core::subagent::worker::WorkerEvent;
+
+    /// A panicking worker must fail its own task, not the whole daemon.
+    ///
+    /// On a shared daemon there is no user at the terminal to notice the thread
+    /// disappeared: without this, the task simply stops reporting and stays
+    /// "running" until the watchdog reaps it. The failure has to be *reported*,
+    /// and it has to name the panic so the parent can tell it from a normal error.
+    #[test]
+    fn a_worker_panic_is_reported_as_a_failure() {
+        let handle = WorkerHandle::new(tokio_util::sync::CancellationToken::new());
+
+        run_worker_guarding_panics(handle.clone(), || {
+            panic!("the provider stream exploded");
+        });
+
+        let events = handle.take_events();
+        let failed = events
+            .iter()
+            .find_map(|event| match event {
+                WorkerEvent::Failed(message) => Some(message.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a panic must be reported as a failure, got {events:?}"));
+        assert!(
+            failed.contains("subagent worker panicked"),
+            "the failure must say what happened: {failed}"
+        );
+        assert!(
+            failed.contains("the provider stream exploded"),
+            "the failure must carry the panic message: {failed}"
+        );
+    }
+
+    /// A worker that returns normally must not be reported as failed.
+    #[test]
+    fn a_worker_that_returns_reports_nothing() {
+        let handle = WorkerHandle::new(tokio_util::sync::CancellationToken::new());
+        run_worker_guarding_panics(handle.clone(), || {});
+        assert!(
+            handle.take_events().is_empty(),
+            "a clean return must not invent a failure"
+        );
     }
 }
 
