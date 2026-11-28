@@ -507,6 +507,11 @@ describe("ThreadView pagination and runtime state", () => {
     expect(v.olderError).toBeNull();
   });
 
+  it("initialises views with the configured defaultRuntimeState for remote clients", () => {
+    const s = new ThreadStore("cold");
+    expect(s.view("t1").runtimeState).toBe("cold");
+  });
+
   it("resetPagination clears the window state but leaves content alone", () => {
     const s = new ThreadStore();
     const v = s.view("t1");

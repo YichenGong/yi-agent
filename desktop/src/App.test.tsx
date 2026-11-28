@@ -10026,4 +10026,74 @@ describe("App remote stage2 paged history + lazy activation", () => {
         { skipHistory?: boolean }).skipHistory,
     ).toBe(true);
   });
+
+  it("lazily activates on first send even when cold open hit a cache_none entry", async () => {
+    asRemote();
+    // 命中本地缓存且服务端判 none：不走 readonly_tail，而是 cache_none 早退。
+    // 远端视图必须默认 runtimeState="cold"，不能因为跳过 readonly_tail 而保持
+    // "active" 导致首次发送直接跳过 thread/resume({ skipHistory: true })。
+    state.dataSources["initialize"] = () =>
+      Promise.resolve({
+        serverInfo: {}, protocolVersion: 1, capabilities: {},
+        syncPlan: [{ threadId: "t1", action: "none", epoch: 3, reason: "match" }],
+      });
+    state.dataSources["thread/readItems"] = () => ({ items: [], hasOlder: false });
+    state.dataSources["thread/resume"] = (params) => resumeOk((params as { threadId: string }).threadId);
+    contentStore.current = new MemoryContentStore();
+    await contentStore.current.write({
+      threadId: "t1", savedAt: Date.now(), lastServerItemId: "i-1", contentEpoch: 3,
+      items: [item("i-1", "cached only")], trimmed: false, bytes: 1,
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("cached only")).toBeTruthy());
+    expect(resumes()).toHaveLength(0);
+
+    typeMobile("hello from cached");
+    clickSend();
+    await waitFor(() => expect(resumes()).toHaveLength(1));
+    expect((resumes()[0].params as { skipHistory?: boolean }).skipHistory).toBe(true);
+    await waitFor(() => expect(requests("turn/start").length).toBeGreaterThan(0));
+  });
+
+  it("times out a stalled cold-open tail read and shows retry affordance", async () => {
+    vi.useFakeTimers();
+    try {
+      asRemote();
+      // 尾部读永不 settle：15s 后看门狗必须把骨架屏收敛到失败态并允许重试。
+      state.dataSources["thread/readItems"] = () => new Promise(() => {});
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(document.querySelector('[data-testid="sync-skeleton"]')).toBeTruthy();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(document.querySelector('[data-testid="sync-failed"]')).toBeTruthy();
+      expect(screen.getByRole("button", { name: "重试" })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("activates before /clear and clears pagination banner afterwards", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-60", "tail item")], hasOlder: true, oldestItemId: "i-60",
+    });
+    state.dataSources["thread/resume"] = (params) => resumeOk((params as { threadId: string }).threadId);
+    state.dataSources["thread/clear"] = () => ({});
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("tail item")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "加载更早消息" })).toBeTruthy();
+
+    typeMobile("/clear");
+    clickSend();
+    await waitFor(() => expect(requests("thread/clear").length).toBe(1));
+    expect(resumes()).toHaveLength(1);
+    expect((resumes()[0].params as { skipHistory?: boolean }).skipHistory).toBe(true);
+    const methods = clients[0].requests.map((r) => r.method);
+    expect(methods.indexOf("thread/resume")).toBeLessThan(methods.indexOf("thread/clear"));
+    // 清空后分页状态一并重置，顶部不能残留「加载更早消息」按钮。
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "加载更早消息" })).toBeNull(),
+    );
+  });
 });

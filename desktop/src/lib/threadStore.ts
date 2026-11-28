@@ -130,6 +130,7 @@ export interface ThreadView {
  */
 export class ThreadStore {
   private views = new Map<string, ThreadView>();
+  private readonly defaultRuntimeState: RuntimeState;
   /**
    * Which source last wrote each thread's `status`: `"live"` for the
    * `thread/status/updated` push stream (authoritative), `"snapshot"` for a
@@ -139,6 +140,10 @@ export class ThreadStore {
    */
   private statusSource = new Map<string, "live" | "snapshot">();
   currentId: string | null = null;
+
+  constructor(defaultRuntimeState: RuntimeState = "active") {
+    this.defaultRuntimeState = defaultRuntimeState;
+  }
 
   private create(): ThreadView {
     return {
@@ -155,9 +160,9 @@ export class ThreadStore {
       draft: "",
       syncState: "synced",
       delegationWarning: null,
-      // 默认 active：视角是桌面端（stdio 本地模式永远能 resume），远端调用方
-      // 在自己的冷开/重连路径上显式改成 `"cold"`。
-      runtimeState: "active",
+      // 桌面端默认 active（stdio 本地模式恒能 resume）；远端构造时传 "cold"，
+      // 避免命中本地缓存（cache_none）的冷会话被误判成已激活而跳过懒激活。
+      runtimeState: this.defaultRuntimeState,
       hasOlder: false,
       oldestItemId: null,
       loadingOlder: false,

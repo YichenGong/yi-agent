@@ -222,7 +222,12 @@ export { REPAIR_REMOVED_TEXT } from "./lib/repairCopy";
 export default function App() {
   // Per-thread state lives in a mutable store; the `force` tick is how React
   // learns that a view changed (the views are mutated in place, not setState'd).
-  const storeRef = useRef(new ThreadStore());
+  // 远端默认 "cold"：命中本地缓存（cache_none）的会话不会走 readonly_tail，若默认
+  // "active" 会让首次发送/看 diff/压缩跳过懒激活直接撞 unknown_thread。
+  const storeRef = useRef<ThreadStore | null>(null);
+  if (storeRef.current === null) {
+    storeRef.current = new ThreadStore(isRemoteClient() ? "cold" : "active");
+  }
   const store = storeRef.current;
   const [, force] = useState(0);
   // 转录区 boundary 的重试计数：boundary 的 hasError 一旦置位就粘住，
@@ -1909,6 +1914,32 @@ export default function App() {
         const v = store.view(id);
         const slot = activeSlotRef.current;
         v.syncState = "syncing";
+        // 停掉该会话可能残留的旧看门狗，避免旧计时器误伤本次冷开。
+        syncWatchdogs.current.get(id)?.stop();
+        let settled = false;
+        const currentAttempt = () =>
+          !settled &&
+          clientRef.current === tailClient &&
+          store.peek(id) === v &&
+          activeSlotRef.current === slot;
+        const clearWatchdog = (wd: Watchdog) => {
+          wd.stop();
+          if (syncWatchdogs.current.get(id) === wd) {
+            syncWatchdogs.current.delete(id);
+          }
+        };
+        const watchdog = createWatchdog(SYNC_IDLE_TIMEOUT_MS, () => {
+          if (!currentAttempt()) return;
+          settled = true;
+          clearWatchdog(watchdog);
+          if (v.session.items.length === 0) {
+            failSync(id, "内容加载超时，请重试");
+          } else {
+            v.syncState = "synced";
+            force((n) => n + 1);
+          }
+        });
+        syncWatchdogs.current.set(id, watchdog);
         force((n) => n + 1);
         void (async () => {
           try {
@@ -1916,9 +1947,10 @@ export default function App() {
               threadId: id,
               limit: DEFAULT_LIMITS.initialSize,
             });
-            // 快照校验：切了客户端、会话被换掉或删掉、或已换到别的槽位 ⇒ 丢弃。
-            if (clientRef.current !== tailClient || store.peek(id) !== v ||
-                activeSlotRef.current !== slot) return;
+            // 快照校验：切了客户端、会话被换掉或删掉、已换到别的槽位、或已超时 ⇒ 丢弃。
+            if (!currentAttempt()) return;
+            settled = true;
+            clearWatchdog(watchdog);
             v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
             // 这条路径上不会有 live 用量通知（冷开、不 resume）：不垫上服务端回传的
             // 上一轮快照，`/usage` 就永远显示「没有用量」。
@@ -1935,26 +1967,22 @@ export default function App() {
             // 服务端必然已持有它（否则无从运行），故记 active——这样 `send()` 不会
             // 去清掉一条合法设置的 activationError，也不会白发一次 skipHistory。
             v.runtimeState = running ? "active" : "cold";
-            void flushContent(id);
+            // 当服务端明确告知没有更早历史时，本次尾部读就是权威快照：若会话已在
+            // 服务端被清空（items 为空），`authoritative: true` 会清掉本地残留缓存。
+            void flushContent(id, { authoritative: !pg.hasOlder });
             force((n) => n + 1);
           } catch (e) {
-            if (clientRef.current !== tailClient || store.peek(id) !== v) return;
+            if (!currentAttempt()) return;
+            settled = true;
+            clearWatchdog(watchdog);
             // 失败态与 resume 路径同口径：有内容不打扰（保留已渲染的缓存/实时尾巴），
             // 一片空白才显示失败占位，并给用户一个重试入口。
             if (v.session.items.length === 0) {
-              v.syncState = "failed";
-              v.syncError = formatError(e);
-              // 必须把会话摘出订阅窗口，否则它是死路一条：进入本函数时
-              // `subWindow.current.touch(id)` 已把它记进窗口，而上方的早退判据是
-              // `inWindow || running`。不摘掉，用户再点多少次都被那个早退挡回去，
-              // 永远没有重试机会（`failSync` 的注释记着同一条约定，resume 路径靠它）。
-              // 有内容时不摘：那不是失败态的会话，不该被移出热窗口。
-              subWindow.current.forget(id);
-              warm.current.delete(id);
+              failSync(id, formatError(e));
             } else {
               v.syncState = "synced";
+              force((n) => n + 1);
             }
-            force((n) => n + 1);
           }
         })();
         return "readonly_tail";
@@ -3191,9 +3219,18 @@ export default function App() {
         break;
       }
       case "clear":
+        // 服务端 `thread/clear` 查 `state.threads`，只读冷态会报 unknown_thread；
+        // 先轻量激活，失败就明确告知并保留界面。
+        if (isRemoteClient() && !(await ensureRuntimeActive(id))) {
+          accepted = false;
+          session.notice("运行环境尚未就绪，清空已取消");
+          break;
+        }
         try {
           await c.request("thread/clear", { threadId: id });
           session.reset();
+          // 历史已清空：分页状态随之作废，否则顶部会残留「加载更早消息」按钮。
+          store.resetPagination(id);
           // 清空是服务端权威的「历史没了」:本地内容缓存也必须跟着删,否则下次
           // 冷启预填会把刚清掉的内容画回来。
           deleteCachedContent(id);
@@ -3220,8 +3257,11 @@ export default function App() {
               threadId: id,
             },
           );
-          if (r.status === "compacted") session.notice("对话已压缩");
-          else if (r.status === "not_reduced")
+          if (r.status === "compacted") {
+            // 压缩会重写历史，旧的 `oldestItemId` 锚点已失效，必须重置分页状态。
+            store.resetPagination(id);
+            session.notice("对话已压缩");
+          } else if (r.status === "not_reduced")
             session.notice("无需压缩：历史太短");
           else {
             accepted = false;
