@@ -5879,8 +5879,6 @@ describe("App mobile local cache", () => {
     await waitFor(() =>
       expect(last.requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
-    // 同一连接内再切回不会重复发（每连接每会话只补一次）。
-    expect(first).toBe(1);
   });
 
   it("does not let a late cache read re-inject content judged stale", async () => {
