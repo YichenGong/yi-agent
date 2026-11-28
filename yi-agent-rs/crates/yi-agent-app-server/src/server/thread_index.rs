@@ -538,14 +538,23 @@ pub(crate) fn thread_status(
 }
 /// 跨工作目录收集已置顶的 thread meta，按置顶分区契约排序：
 /// `pin_seq` 降序（越大越靠前），`updated_at` 降序，`thread_id` 升序。
+///
+/// 走进程级 `ThreadMetaCache` 而不是 `ThreadStore::list()`：`thread/listAll` 在
+/// 同一个请求里先 `scan_workspace_metas` 再调这里，扫的是同一批 `.meta.json`。
+/// 直接 `list()` 会把每个文件在本请求内完整读盘 + 反序列化**第二遍**，会话一多
+/// 就是手机端每次刷新列表白等的一遍全盘扫描。语义（只认 `*.meta.json`、损坏文件
+/// 记一行 stderr 后跳过、排序契约）与 `ThreadStore::list()` 逐字一致。
 pub(crate) fn collect_pinned(workspaces: &WorkspaceIndex) -> Vec<crate::thread_store::ThreadMeta> {
     let mut out = Vec::new();
     for dir in workspaces.list() {
         let path = Path::new(&dir);
+        let store = crate::thread_store::ThreadStore::new(path);
         if !path.is_dir() {
+            // 目录已删：把它的缓存条目一并清掉，否则同名目录重建后可能拿到旧 meta。
+            crate::rpc::thread::content::meta_cache::global_meta_cache().evict_dir(store.root());
             continue;
         }
-        match crate::thread_store::ThreadStore::new(path).list() {
+        match crate::rpc::thread::content::meta_cache::global_meta_cache().list_dir(store.root()) {
             Ok(metas) => out.extend(metas.into_iter().filter(|m| m.pin_seq.is_some())),
             Err(e) => eprintln!("[app-server] collect_pinned failed to list {dir}: {e}"),
         }
@@ -969,5 +978,154 @@ mod tests {
             ("t-stale".to_string(), SyncAction::Full, "epoch_changed", 9)
         );
         assert_eq!(plan[1], ("t-ok".to_string(), SyncAction::None, "match", 7));
+    }
+
+    /// `collect_pinned` 必须复用进程级 `ThreadMetaCache`。
+    ///
+    /// `thread/listAll` 末尾就是「先 `scan_workspace_metas` 再 `collect_pinned`」，
+    /// 二者扫的是同一批 `.meta.json`。`collect_pinned` 若自己走
+    /// `ThreadStore::list()`，同一份文件在一次请求里被完整读盘 + 反序列化两遍——
+    /// 会话一多，手机端每次刷新列表都白等这一遍全盘扫描。
+    ///
+    /// **判据不能只看 `disk_reads()` 计数**，也不能旁路读缓存来自证：那个计数器
+    /// 只在缓存内部自增（绕过缓存的实现根本不碰它），而「缓存里是旧值」对绕过
+    /// 缓存的实现也同样成立。故这里必须从 **`collect_pinned` 的返回值**取证：
+    /// 把置顶项 `.meta.json` 的内容换掉、同时把 `(mtime, len)` 指纹原样还原，
+    /// 于是「走缓存」读到旧标题、「直接读盘」读到新标题——两者在返回值上分得开。
+    #[test]
+    fn collect_pinned_reuses_meta_cache() {
+        use crate::rpc::thread::content::meta_cache::global_meta_cache;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let threads = root.join(".yi-agent/threads");
+        std::fs::create_dir_all(&threads).unwrap();
+
+        let base = crate::thread_store::ThreadMeta {
+            thread_id: "t-pinned".into(),
+            cwd: root.to_string_lossy().into(),
+            model: "m".into(),
+            created_at: 1,
+            updated_at: 10,
+            title: Some("title-old".into()),
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq: Some(7),
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            preserve_thinking: true,
+            extra_roots: Vec::new(),
+            role: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+        };
+        let plain = crate::thread_store::ThreadMeta {
+            thread_id: "t-plain".into(),
+            title: Some("plain".into()),
+            pin_seq: None,
+            updated_at: 20,
+            ..base.clone()
+        };
+        for m in [&base, &plain] {
+            std::fs::write(
+                threads.join(format!("{}.meta.json", m.thread_id)),
+                serde_json::to_vec(m).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let store = crate::thread_store::ThreadStore::new(&root);
+        // 预热：与 `thread/listAll` 的真实顺序一致（先扫目录，再收置顶）。
+        let scanned = global_meta_cache()
+            .list_dir(store.root())
+            .expect("warm-up scan must succeed");
+        assert_eq!(scanned.len(), 2, "both metas must be visible");
+        let before = global_meta_cache().disk_reads();
+
+        // 换内容、还原指纹：磁盘上是 title-new，缓存里仍是 title-old。
+        let pinned_path = threads.join("t-pinned.meta.json");
+        let meta_before = std::fs::metadata(&pinned_path).unwrap();
+        let original_mtime = meta_before.modified().unwrap();
+        let original_len = meta_before.len();
+        std::fs::write(
+            &pinned_path,
+            serde_json::to_vec(&crate::thread_store::ThreadMeta {
+                title: Some("title-new".into()),
+                ..base.clone()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&pinned_path).unwrap().len(),
+            original_len,
+            "the two titles must serialize to the same length, or the cache misses for a good reason"
+        );
+        {
+            let f = std::fs::File::options()
+                .write(true)
+                .open(&pinned_path)
+                .unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+                .unwrap();
+        }
+
+        let workspaces = WorkspaceIndex::new(dir.path().join("index.json"));
+        workspaces.add(&root).unwrap();
+        let out = collect_pinned(&workspaces);
+        assert_eq!(out.len(), 1, "only the pinned thread is returned: {out:?}");
+        assert_eq!(out[0].thread_id, "t-pinned");
+        assert_eq!(
+            out[0].title.as_deref(),
+            Some("title-old"),
+            "collect_pinned must go through ThreadMetaCache; reading the file directly would return title-new"
+        );
+        assert_eq!(
+            global_meta_cache().disk_reads(),
+            before,
+            "a warm cache must be reused: collect_pinned parsed the metas again"
+        );
+
+        // 缓存只能省读盘，不能把结果钉死在旧值上：真实写盘（指纹变了）后必须立刻
+        // 看到新内容，否则取消置顶/改标题后列表会一直是旧行。
+        std::fs::write(
+            &pinned_path,
+            serde_json::to_vec(&crate::thread_store::ThreadMeta {
+                title: Some("title-brand-new-longer".into()),
+                ..base.clone()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let out = collect_pinned(&workspaces);
+        assert_eq!(
+            out[0].title.as_deref(),
+            Some("title-brand-new-longer"),
+            "a real content change must invalidate the cache entry"
+        );
+
+        // 取消置顶必须立刻从结果里消失（而不是靠缓存里那份旧 pin_seq）。
+        std::fs::write(
+            &pinned_path,
+            serde_json::to_vec(&crate::thread_store::ThreadMeta {
+                pin_seq: None,
+                title: Some("title-brand-new-longer".into()),
+                ..base.clone()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let out = collect_pinned(&workspaces);
+        assert!(
+            out.is_empty(),
+            "unpinning must drop it from the list: {out:?}"
+        );
     }
 }
