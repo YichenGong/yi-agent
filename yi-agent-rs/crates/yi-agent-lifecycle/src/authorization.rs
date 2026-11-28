@@ -511,38 +511,31 @@ impl AuthorizationLedger {
 
 /// Where a daemon draws the line when it has a guardian.
 ///
-/// `Unmanaged` is not "permissive by accident": a daemon without a lifeline has no
-/// guardian to ask, and its callers are the CLI and the tests, whose attach
-/// behaviour must not change. `Managed` is the case the design is about.
+/// Attach admission is local trust in both variants: the daemon socket is created
+/// under a `0o700` directory with `0o600` permissions, so a peer that can connect
+/// is already the local user. The variants are kept because the rest of the
+/// daemon uses [`AttachAuthority::is_managed`] to know a guardian is present, and
+/// because the wire protocols and tests already name `Managed`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AttachAuthority {
-    /// No guardian: legacy behaviour, unchanged.
+    /// No guardian.
     #[default]
     Unmanaged,
-    /// A guardian spoke; only the clients it authorized may attach.
+    /// A guardian spoke. The set is retained for diagnostics only; it does not
+    /// gate local attaches (see [`AttachAuthority::admits`]).
     Managed(BTreeSet<ClientRunId>),
 }
 
 impl AttachAuthority {
     /// Whether an attach from `client` may proceed.
     ///
-    /// An empty managed set is a refusal, not a pass: a guardian exists and has
-    /// authorized nobody yet, so admitting an attach would be accepting an owner
-    /// the guardian never vouched for.
-    pub fn admits(&self, client: &str) -> Result<(), String> {
-        match self {
-            Self::Unmanaged => Ok(()),
-            Self::Managed(clients) => {
-                if clients.contains(client) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "client {client} holds no root authorization on this daemon; \
-                         the guardian did not authorize it"
-                    ))
-                }
-            }
-        }
+    /// Always `Ok`, for both variants. The Unix socket is the boundary: it lives in
+    /// a `0o700` directory and is itself `0o600`, so requiring a guardian-issued
+    /// entry before attaching could only refuse peers the socket had already
+    /// admitted. In practice it turned startup races and post-restart reconnects
+    /// into `AuthorityDenied` loops with no security gained.
+    pub fn admits(&self, _client: &str) -> Result<(), String> {
+        Ok(())
     }
 
     pub fn is_managed(&self) -> bool {
@@ -866,20 +859,32 @@ mod tests {
         assert!(AttachAuthority::Unmanaged.admits("anything").is_ok());
     }
 
+    /// A managed daemon admits local clients without a pre-registered entry.
+    ///
+    /// The daemon socket is already isolated by user-only filesystem permissions
+    /// (`0o700` directory, `0o600` socket), so a client that reached it is already
+    /// the local user. Requiring a guardian entry first turned startup races and
+    /// post-restart reconnects into `AuthorityDenied`, which is what this test
+    /// pins against.
     #[test]
-    fn a_managed_daemon_admits_only_authorized_clients() {
+    fn a_managed_daemon_admits_a_local_client_without_a_whitelist_entry() {
         let authority = AttachAuthority::Managed(BTreeSet::from(["app-run-1".to_string()]));
         authority.admits("app-run-1").unwrap();
-        let error = authority.admits("app-run-2").unwrap_err();
-        assert!(error.contains("no root authorization"), "{error}");
+        authority
+            .admits("app-run-2")
+            .expect("a local client must be admitted even when the guardian named it differently");
     }
 
-    /// A guardian that has authorized nobody yet must not read as "no guardian":
-    /// that would be the exact confusion the state exists to prevent.
+    /// An empty managed set still admits: the guardian existing is what matters,
+    /// not which clients it happened to authorize, since the socket is the
+    /// boundary. It must still report `is_managed`, though -- the type is how the
+    /// rest of the daemon knows a guardian is present.
     #[test]
-    fn an_empty_managed_set_refuses_everyone() {
+    fn an_empty_managed_set_admits_and_still_reads_as_managed() {
         let authority = AttachAuthority::Managed(BTreeSet::new());
-        assert!(authority.admits("app-run-1").is_err());
+        authority
+            .admits("any-local-client")
+            .expect("an empty managed set is the local-trust case, not a refusal");
         assert!(authority.is_managed());
     }
 }
