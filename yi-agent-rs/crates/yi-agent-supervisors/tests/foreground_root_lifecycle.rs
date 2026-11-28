@@ -323,42 +323,31 @@ impl Drop for BridgeFixture {
 /// Answers bridge frames the way the daemon does, so the fixture exercises the real
 /// exchange instead of a stub that always agrees.
 ///
-/// Two rules, both taken from the daemon's own state machine: a `Prepare` yields a
-/// `Challenge` carrying the sequence it will accept, and an `Authority` yields
-/// `Committed` with the epoch it would write. Anything else ends the peer, because a
+/// One rule, taken from the daemon's own state machine: an `Install` yields
+/// `Committed` with the epoch the frame carried. Anything else ends the peer, because a
 /// protocol surprise in a fixture must fail the test rather than be swallowed.
 fn answer_as_daemon(mut stream: std::os::unix::net::UnixStream) {
     use std::io::Write;
     use yi_agent_lifecycle::foreground::BridgeFrame;
-    let mut epoch = 1u64;
     while let Ok(raw) = yi_agent_lifecycle::codec::read_frame(&mut stream) {
         let Ok(frame) = yi_agent_lifecycle::codec::decode::<BridgeFrame>(&raw) else {
             return;
         };
         let answer = match frame {
-            BridgeFrame::Prepare {
-                nonce,
-                root_id,
-                requested_seq,
-                ..
-            } => BridgeFrame::Challenge {
-                nonce,
-                root_id,
-                authority_seq: requested_seq,
-            },
-            // The nonce and root must echo the challenge the guardian answered: the
-            // guardian refuses a commit that names a different root, which is the same
-            // check the daemon performs in the other direction.
+            // The nonce and root must echo the install: the guardian refuses a commit
+            // that names a different root, which is the same check the daemon performs
+            // in the other direction.
             BridgeFrame::Authority(message) => {
                 let stamp = match &message {
-                    yi_agent_lifecycle::foreground::AuthorityMessage::Install { stamp, .. }
-                    | yi_agent_lifecycle::foreground::AuthorityMessage::Renew { stamp } => stamp,
+                    yi_agent_lifecycle::foreground::AuthorityMessage::Install { stamp, .. } => {
+                        stamp
+                    }
                     _ => return,
                 };
                 BridgeFrame::Committed {
-                    nonce: stamp.challenge_nonce.clone(),
+                    nonce: stamp.nonce.clone(),
                     root_id: stamp.root_id.clone(),
-                    binding_epoch: epoch,
+                    binding_epoch: stamp.binding_epoch,
                 }
             }
             // Recovery answers echo the nonce and report what this stand-in decided.
@@ -425,7 +414,6 @@ fn answer_as_daemon(mut stream: std::os::unix::net::UnixStream) {
             }
             _ => return,
         };
-        epoch += 1;
         if yi_agent_lifecycle::codec::write_frame(&mut stream, &answer).is_err() {
             return;
         }
@@ -483,6 +471,34 @@ fn foreground_root_lifecycle_business_lease_binds_root() {
     assert!(!authorization.capability.contains(&intent.thread_key));
     // Nothing about it may be replayed as a lease.
     assert_ne!(authorization.capability, fixture.business.credential);
+}
+
+/// The defect reported from the desktop: a client authorizing the same thread twice
+/// was refused with `StaleAttempt` because the guardian bumped the binding epoch and
+/// the daemon compared it against the one it had installed.
+///
+/// Two authorizations of one live thread are a normal retry, not a takeover, so both
+/// must commit and both must name the same root.
+#[test]
+fn foreground_root_lifecycle_the_same_client_may_authorize_its_thread_twice() {
+    let mut fixture = BridgeFixture::start();
+    let first = fixture.intent("retry-1");
+    let second = fixture.intent("retry-2");
+
+    let authorized = fixture
+        .authorize_business(&first)
+        .expect("the first authorization commits");
+    let again = fixture
+        .authorize_business(&second)
+        .expect("a retry by the same client is not a stale attempt");
+
+    assert_eq!(
+        authorized.root_id, again.root_id,
+        "both attempts name the same thread, so both must resolve to the same root"
+    );
+    // The capability is derived from (client, root), so a retry re-derives the same
+    // secret instead of minting a second live credential for one root.
+    assert_eq!(authorized.capability, again.capability);
 }
 
 #[test]

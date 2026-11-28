@@ -160,19 +160,19 @@ pub struct AuthorityStamp {
 pub enum AuthorityMessage {
     /// Install (or re-install) authority for one root. Idempotent: the same owner may
     /// send this as often as it likes and each send refreshes the capability and lease.
+    ///
+    /// The authorization is boxed because it is four times the size of every other
+    /// variant: the frame is one transient message, and inlining the credential would
+    /// make each variant -- and each `BridgeFrame` around it -- carry that width
+    /// whether or not it is an install.
     Install {
         stamp: AuthorityStamp,
-        authorization: crate::types::RootAuthorization,
+        authorization: Box<crate::types::RootAuthorization>,
     },
     /// Withdraw every root one client owns. Fire-and-forget: the daemon never answers.
-    RevokeOwner {
-        owner: String,
-        generation: String,
-    },
+    RevokeOwner { owner: String, generation: String },
     /// Withdraw every root in this generation. Fire-and-forget: the daemon never answers.
-    Drain {
-        generation: String,
-    },
+    Drain { generation: String },
 }
 
 /// One frame on the private guardian <-> daemon authority bridge.

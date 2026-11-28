@@ -4780,6 +4780,12 @@ impl RuntimeCoordinator {
     /// project" is recorded before an install spends it, so a fixture that wants to
     /// prove the attach gate reads it has to create a real one.
     #[cfg(any(test, feature = "foreground-test-support"))]
+    /// Installs one root's authority through the bridge, as a guardian does.
+    ///
+    /// Test support only. The install is the only step that records the pair "this
+    /// root, this project", so a fixture that wants to prove the attach gate reads it
+    /// has to perform a real install.
+    #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn reserve_foreground_root_for_test(
         &self,
         root_id: &str,
@@ -4788,37 +4794,51 @@ impl RuntimeCoordinator {
         intent: yi_agent_lifecycle::foreground::RootBindIntent,
         scope: yi_agent_lifecycle::foreground::RootAuthorityScope,
     ) -> Result<(), RuntimeCoordinatorError> {
-        use yi_agent_lifecycle::foreground::BridgeFrame;
+        use yi_agent_lifecycle::foreground::{AuthorityMessage, AuthorityStamp, BridgeFrame};
 
         let now = Instant::now();
+        let capability = format!("reserve-only-{}", Uuid::new_v4());
+        let authorization = yi_agent_lifecycle::types::RootAuthorization {
+            scope_key: scope_key.to_string(),
+            daemon_instance_id: self.generation.clone(),
+            client_run_id: client_run_id.to_string(),
+            root_id: root_id.to_string(),
+            capability: capability.clone(),
+        };
+        let stamp = AuthorityStamp {
+            scope_key: scope_key.to_string(),
+            generation: self.generation.clone(),
+            owner: client_run_id.to_string(),
+            root_id: root_id.to_string(),
+            binding_epoch: 1,
+            nonce: Uuid::new_v4().to_string(),
+            remaining_lease_ms: 30_000,
+            authority_scope: scope,
+            workspace: intent.workspace.clone(),
+        };
         let answer = self.with_foreground_bridge(|bridge| {
             let mut repository = self
                 .repository
                 .lock()
                 .expect("runtime repository mutex poisoned");
             bridge.handle(
-                BridgeFrame::Prepare {
-                    nonce: Uuid::new_v4().to_string(),
-                    root_id: root_id.to_string(),
-                    client_run_id: client_run_id.to_string(),
-                    scope_key: scope_key.to_string(),
-                    generation: self.generation.clone(),
-                    requested_seq: 1,
-                    intent,
-                    scope,
-                },
+                BridgeFrame::Authority(AuthorityMessage::Install {
+                    stamp,
+                    authorization: Box::new(authorization),
+                }),
                 &mut repository,
                 now,
             )
         });
         match answer {
-            Some(BridgeFrame::Challenge { .. }) => Ok(()),
+            Some(BridgeFrame::Committed { .. }) => Ok(()),
             other => Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                "the bridge refused the reservation: {other:?}"
+                "the bridge refused the install: {other:?}"
             ))),
         }
     }
 
+    #[cfg(any(test, feature = "foreground-test-support"))]
     #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn install_foreground_authority_for_test(
         &self,
@@ -4830,52 +4850,12 @@ impl RuntimeCoordinator {
             AuthorityMessage, AuthorityStamp, BridgeFrame, RootAuthorityScope,
         };
 
-        let now = Instant::now();
-        let nonce = Uuid::new_v4().to_string();
-        let capability = format!("cap-{}-{root_id}", Uuid::new_v4());
-        // The challenge (and therefore the deadline) is issued by the bridge itself, then
-        // the install answers with the nonce it was given. Awaiting the real pair is what
-        // exercises `consume_challenge`, the deadline and the tombstone checks.
-        let authority_seq = {
-            // Bridge before repository, the same order `bind_foreground_driver` takes
-            // them: two paths that disagree would be a deadlock waiting for a test that
-            // runs them concurrently.
-            let challenge = self.with_foreground_bridge(|bridge| {
-                let mut repository = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned");
-                bridge.handle(
-                    BridgeFrame::Prepare {
-                        nonce: nonce.clone(),
-                        root_id: root_id.to_string(),
-                        client_run_id: client_run_id.to_string(),
-                        scope_key: "test-scope".into(),
-                        generation: self.generation.clone(),
-                        requested_seq: 1,
-                        intent: intent.clone(),
-                        scope: RootAuthorityScope::Business,
-                    },
-                    &mut repository,
-                    now,
-                )
-            });
-            match challenge {
-                Some(BridgeFrame::Challenge { authority_seq, .. }) => authority_seq,
-                other => {
-                    return Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                        "the bridge refused the prepare: {other:?}"
-                    )));
-                }
-            }
-        };
-
         let authorization = yi_agent_lifecycle::types::RootAuthorization {
             scope_key: "test-scope".into(),
             daemon_instance_id: self.generation.clone(),
             client_run_id: client_run_id.to_string(),
             root_id: root_id.to_string(),
-            capability,
+            capability: format!("cap-{}-{root_id}", Uuid::new_v4()),
         };
         let stamp = AuthorityStamp {
             scope_key: "test-scope".into(),
@@ -4883,11 +4863,12 @@ impl RuntimeCoordinator {
             owner: client_run_id.to_string(),
             root_id: root_id.to_string(),
             binding_epoch: 1,
-            authority_seq,
-            challenge_nonce: nonce,
+            nonce: Uuid::new_v4().to_string(),
             remaining_lease_ms: 30_000,
             authority_scope: RootAuthorityScope::Business,
+            workspace: intent.workspace.clone(),
         };
+        let now = Instant::now();
         let answer = self.with_foreground_bridge(|bridge| {
             let mut repository = self
                 .repository
@@ -4896,7 +4877,7 @@ impl RuntimeCoordinator {
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
-                    authorization: authorization.clone(),
+                    authorization: Box::new(authorization.clone()),
                 }),
                 &mut repository,
                 now,
@@ -4911,12 +4892,12 @@ impl RuntimeCoordinator {
     }
 
     /// Installs one already-minted authorization through the bridge, as the guardian
-    /// does between `Prepare` and the host's attach.
+    /// does before the host's attach.
     ///
     /// Test support only. The difference from
     /// [`Self::install_foreground_authority_for_test`] is the capability: this one
     /// installs the secret the caller will present, so a fixture can follow the real
-    /// order -- mint, reserve, install, attach -- without inventing a second secret.
+    /// order -- mint, install, attach -- without inventing a second secret.
     #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn install_given_authorization_for_test(
         &self,
@@ -4928,47 +4909,16 @@ impl RuntimeCoordinator {
         };
 
         let now = Instant::now();
-        let nonce = Uuid::new_v4().to_string();
-        let authority_seq = {
-            let challenge = self.with_foreground_bridge(|bridge| {
-                let mut repository = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned");
-                bridge.handle(
-                    BridgeFrame::Prepare {
-                        nonce: nonce.clone(),
-                        root_id: authorization.root_id.clone(),
-                        client_run_id: authorization.client_run_id.clone(),
-                        scope_key: authorization.scope_key.clone(),
-                        generation: self.generation.clone(),
-                        requested_seq: 1,
-                        intent,
-                        scope: RootAuthorityScope::Business,
-                    },
-                    &mut repository,
-                    now,
-                )
-            });
-            match challenge {
-                Some(BridgeFrame::Challenge { authority_seq, .. }) => authority_seq,
-                other => {
-                    return Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                        "the bridge refused the prepare: {other:?}"
-                    )));
-                }
-            }
-        };
         let stamp = AuthorityStamp {
             scope_key: authorization.scope_key.clone(),
             generation: self.generation.clone(),
             owner: authorization.client_run_id.clone(),
             root_id: authorization.root_id.clone(),
             binding_epoch: 1,
-            authority_seq,
-            challenge_nonce: nonce,
+            nonce: Uuid::new_v4().to_string(),
             remaining_lease_ms: 30_000,
             authority_scope: RootAuthorityScope::Business,
+            workspace: intent.workspace.clone(),
         };
         let answer = self.with_foreground_bridge(|bridge| {
             let mut repository = self
@@ -4978,7 +4928,7 @@ impl RuntimeCoordinator {
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
-                    authorization: authorization.clone(),
+                    authorization: Box::new(authorization.clone()),
                 }),
                 &mut repository,
                 now,
@@ -5008,6 +4958,17 @@ impl RuntimeCoordinator {
     /// Test hook only: a production entry point that minted authority from a thread
     /// key would be the "guess the thread key" bypass the spec forbids.
     #[cfg(any(test, feature = "foreground-test-support"))]
+    /// Authorizes, installs and attaches one managed conversation root.
+    ///
+    /// The steps are the production ones and in the production order -- authorize,
+    /// install, then attach -- so the fixture exercises the install commit and the
+    /// attach gate together. The root id is a digest of scope and thread key, exactly
+    /// as the guardian derives it, which is what makes the fixture able to catch a
+    /// gate that mistakes the id for a directory.
+    ///
+    /// Test hook only: a production entry point that minted authority from a thread
+    /// key would be the "guess the thread key" bypass the spec forbids.
+    #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn admit_managed_root_for_test(
         &self,
         thread_key: &str,
@@ -5032,8 +4993,6 @@ impl RuntimeCoordinator {
         bytes.copy_from_slice(&digest[..16]);
         let root_id = Uuid::from_bytes(bytes).to_string();
 
-        let now = Instant::now();
-        let nonce = Uuid::new_v4().to_string();
         let intent = RootBindIntent {
             operation_id: format!("managed-root:{thread_key}"),
             thread_key: thread_key.to_string(),
@@ -5041,37 +5000,6 @@ impl RuntimeCoordinator {
             extra_roots: Vec::new(),
             previous_root_capability: None,
         };
-        let authority_seq = {
-            let challenge = self.with_foreground_bridge(|bridge| {
-                let mut repository = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned");
-                bridge.handle(
-                    BridgeFrame::Prepare {
-                        nonce: nonce.clone(),
-                        root_id: root_id.clone(),
-                        client_run_id: client_run_id.to_string(),
-                        scope_key: "test-scope".into(),
-                        generation: self.generation.clone(),
-                        requested_seq: 1,
-                        intent,
-                        scope: RootAuthorityScope::Business,
-                    },
-                    &mut repository,
-                    now,
-                )
-            });
-            match challenge {
-                Some(BridgeFrame::Challenge { authority_seq, .. }) => authority_seq,
-                other => {
-                    return Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                        "the bridge refused the prepare: {other:?}"
-                    )));
-                }
-            }
-        };
-
         let authorization = yi_agent_lifecycle::types::RootAuthorization {
             scope_key: "test-scope".into(),
             daemon_instance_id: self.generation.clone(),
@@ -5085,11 +5013,12 @@ impl RuntimeCoordinator {
             owner: client_run_id.to_string(),
             root_id,
             binding_epoch: 1,
-            authority_seq,
-            challenge_nonce: nonce,
+            nonce: Uuid::new_v4().to_string(),
             remaining_lease_ms: 30_000,
             authority_scope: RootAuthorityScope::Business,
+            workspace: intent.workspace.clone(),
         };
+        let now = Instant::now();
         let answer = self.with_foreground_bridge(|bridge| {
             let mut repository = self
                 .repository
@@ -5098,7 +5027,7 @@ impl RuntimeCoordinator {
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
-                    authorization: authorization.clone(),
+                    authorization: Box::new(authorization.clone()),
                 }),
                 &mut repository,
                 now,
@@ -5181,9 +5110,7 @@ impl RuntimeCoordinator {
                     // refused update is already a refusal the guardian will see. Making
                     // this fatal would turn a bookkeeping failure into a lost install.
                     let _ = self.apply_authority_update(
-                        yi_agent_lifecycle::authorization::AuthorizationUpdate::Bind(Box::new(
-                            authorization,
-                        )),
+                        yi_agent_lifecycle::authorization::AuthorizationUpdate::Bind(authorization),
                     );
                 }
                 answer
@@ -5348,7 +5275,7 @@ impl RuntimeCoordinator {
             if bridge
                 .authority()
                 .installed_identity(&authorization.root_id)
-                .is_none_or(|(_, scope_key, _, _)| scope_key != authorization.scope_key)
+                .is_none_or(|(_, scope_key, _)| scope_key != authorization.scope_key)
             {
                 // The scope key is how the bridge remembers which project an authority
                 // belongs to. An authorization that carries a different one was issued
@@ -5657,7 +5584,7 @@ impl RuntimeCoordinator {
             if bridge
                 .authority()
                 .installed_identity(&authorization.root_id)
-                .is_none_or(|(_, scope_key, _, _)| scope_key != authorization.scope_key)
+                .is_none_or(|(_, scope_key, _)| scope_key != authorization.scope_key)
             {
                 // Same rule as a bind: a capability carried under another scope's key
                 // was issued for a different project decision.
@@ -6226,7 +6153,7 @@ impl RuntimeCoordinator {
             if bridge
                 .authority()
                 .installed_identity(root_id)
-                .is_none_or(|(_, scope_key, _, _)| scope_key != authorization.scope_key)
+                .is_none_or(|(_, scope_key, _)| scope_key != authorization.scope_key)
             {
                 return Err(RuntimeCoordinatorError::AuthorityDenied(
                     root_id.to_string(),
@@ -6509,6 +6436,7 @@ impl RuntimeCoordinator {
     /// that still holds the conversation's capability may be issued a recovery scope to
     /// break the stop/authorize cycle. Only the scope and owner change.
     #[cfg(any(test, feature = "foreground-test-support"))]
+    #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn install_recovery_authority_for_test(
         &self,
         previous: &yi_agent_lifecycle::types::RootAuthorization,
@@ -6517,53 +6445,16 @@ impl RuntimeCoordinator {
             AuthorityMessage, AuthorityStamp, BridgeFrame, RootAuthorityScope,
         };
         let now = Instant::now();
-        let nonce = Uuid::new_v4().to_string();
-        let authority_seq = {
-            let challenge = self.with_foreground_bridge(|bridge| {
-                let mut repository = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned");
-                bridge.handle(
-                    BridgeFrame::Prepare {
-                        nonce: nonce.clone(),
-                        root_id: previous.root_id.clone(),
-                        client_run_id: previous.client_run_id.clone(),
-                        scope_key: previous.scope_key.clone(),
-                        generation: self.generation.clone(),
-                        requested_seq: 1,
-                        intent: yi_agent_lifecycle::foreground::RootBindIntent {
-                            operation_id: "recovery-scope".into(),
-                            thread_key: "recovery-thread".into(),
-                            workspace: std::path::PathBuf::from("/tmp"),
-                            extra_roots: Vec::new(),
-                            previous_root_capability: None,
-                        },
-                        scope: RootAuthorityScope::RecoveryOnly,
-                    },
-                    &mut repository,
-                    now,
-                )
-            });
-            match challenge {
-                Some(BridgeFrame::Challenge { authority_seq, .. }) => authority_seq,
-                other => {
-                    return Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                        "the bridge refused the recovery prepare: {other:?}"
-                    )));
-                }
-            }
-        };
         let stamp = AuthorityStamp {
             scope_key: previous.scope_key.clone(),
             generation: self.generation.clone(),
             owner: previous.client_run_id.clone(),
             root_id: previous.root_id.clone(),
             binding_epoch: 1,
-            authority_seq,
-            challenge_nonce: nonce,
+            nonce: Uuid::new_v4().to_string(),
             remaining_lease_ms: 30_000,
             authority_scope: RootAuthorityScope::RecoveryOnly,
+            workspace: std::path::PathBuf::from("/tmp"),
         };
         let answer = self.with_foreground_bridge(|bridge| {
             let mut repository = self
@@ -6573,7 +6464,7 @@ impl RuntimeCoordinator {
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
-                    authorization: previous.clone(),
+                    authorization: Box::new(previous.clone()),
                 }),
                 &mut repository,
                 now,

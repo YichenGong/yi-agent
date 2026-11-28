@@ -259,7 +259,7 @@ fn foreground_root_lifecycle_authority_messages_round_trip() {
     };
     let message = AuthorityMessage::Install {
         stamp: stamp.clone(),
-        authorization,
+        authorization: Box::new(authorization),
     };
     let frame = encode(&message).unwrap();
     let decoded: AuthorityMessage = decode(&frame).unwrap();

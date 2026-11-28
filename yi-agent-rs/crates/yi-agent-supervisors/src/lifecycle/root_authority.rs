@@ -6,9 +6,10 @@
 //! 1. **Root authority that the guardian is willing to vouch for.** A root may only be
 //!    authorized by a client that holds a live `Business` lease; a `LeaseOnly`
 //!    observer, a released client, and a tool process all fail the same check.
-//! 2. **Answering the daemon's challenges.** The daemon owns the clock (see
-//!    `BridgeFrame::Challenge`), so this side only answers questions it was asked, and
-//!    only ever with the sequence number the question named or a higher one.
+//! 2. **Telling the daemon about it, once, idempotently.** The daemon owns the durable
+//!    decision; this side sends one `Install` and reads one answer. Re-installing the
+//!    same root by the same owner is legal and refreshes the lease -- which is what
+//!    makes a legitimate retry a retry instead of a takeover attempt.
 //!
 //! The capabilities here are per root and generated at authorization time. Nothing is
 //! derived from a thread key: the key is a lookup, and possession of it buys nothing.
@@ -18,8 +19,7 @@ use std::time::{Duration, Instant};
 
 use yi_agent_lifecycle::deadline::Deadline;
 use yi_agent_lifecycle::foreground::{
-    AuthorityMessage, AuthorityRefusal, AuthorityStamp, BridgeFrame, RootAuthorityScope,
-    RootBindIntent,
+    AuthorityMessage, AuthorityStamp, BridgeFrame, RootAuthorityScope, RootBindIntent,
 };
 use yi_agent_lifecycle::leases::LEASE_EXPIRY;
 use yi_agent_lifecycle::types::RootAuthorization;
@@ -32,7 +32,6 @@ use super::guardian::Guardian;
 /// look alike (scope key, root id, generation, owner), and a caller that swapped two of
 /// them would compile and then authorize the wrong root.
 pub struct AuthorizeRequest<'a> {
-    pub intent: &'a RootBindIntent,
     pub root_id: &'a str,
     pub client_run_id: &'a str,
     pub scope_key: &'a str,
@@ -52,8 +51,6 @@ pub struct GrantedRoot {
     pub scope: RootAuthorityScope,
     /// The `<redacted>`-printing capability handed to the host.
     pub capability: yi_agent_lifecycle::foreground::SecretCapability,
-    /// The last sequence this guardian issued, so a re-answer never goes backwards.
-    pub last_authority_seq: u64,
 }
 
 impl GrantedRoot {
@@ -63,29 +60,15 @@ impl GrantedRoot {
     }
 }
 
-/// The guardian's authorization table plus the answers it owes the daemon.
+/// The guardian's authorization table.
+///
+/// One map, deliberately. Everything else the previous design kept here (`installed`,
+/// `reserved`, `revoked`) was bookkeeping for a two-phase handshake over a channel that
+/// cannot reorder: one local socketpair, one serialised control loop. The daemon's
+/// install is idempotent and its answer is the only fact this side needs.
 #[derive(Debug, Default)]
 pub struct RootAuthorityTable {
     granted: HashMap<String, GrantedRoot>,
-    /// Roots whose authorization was withdrawn, with the sequence that withdrew it.
-    ///
-    /// Kept after the grant is gone because the *daemon* still has to be told, and a
-    /// revocation that could not be delivered must be retried rather than forgotten.
-    revoked: HashMap<String, u64>,
-    /// Roots reserved by an in-flight prepare, keyed by their operation id.
-    reserved: HashMap<String, ReservedRoot>,
-    /// Roots the daemon has confirmed it installed.
-    ///
-    /// Not the same set as `granted`: a grant is minted by a prepare, and only the
-    /// daemon's `Committed` answer proves the install landed. Keeping them apart is what
-    /// lets a retried bind answer `Install` again after a crash between the two.
-    installed: std::collections::HashSet<String>,
-}
-
-#[derive(Clone, Debug)]
-struct ReservedRoot {
-    root_id: String,
-    workspace: std::path::PathBuf,
 }
 
 impl RootAuthorityTable {
@@ -106,33 +89,27 @@ impl RootAuthorityTable {
         self.granted.get(root_id)
     }
 
-    /// Withdraws every root a client owned, returning them with the sequence that
-    /// withdrew them.
+    /// Withdraws every root a client owned, returning them.
     ///
-    /// The sequence is one past the last one issued, so any message generated before
-    /// this decision is refused by the daemon even if it arrives afterwards.
-    pub fn revoke_owner(&mut self, client_run_id: &str) -> Vec<(String, u64)> {
-        let roots: Vec<String> = self.roots_of(client_run_id);
-        let mut revoked = Vec::new();
-        for root in roots {
-            if let Some(grant) = self.granted.remove(&root) {
-                let seq = grant.last_authority_seq.saturating_add(1);
-                self.revoked.insert(root.clone(), seq);
-                revoked.push((root, seq));
-            }
+    /// The daemon is told separately (`RevokeOwner` is one fire-and-forget message for
+    /// the whole owner); this is the local half, and it comes first so a frame that
+    /// arrives afterwards cannot re-admit a client the guardian has already forgotten.
+    pub fn revoke_owner(&mut self, client_run_id: &str) -> Vec<String> {
+        let roots = self.roots_of(client_run_id);
+        for root in &roots {
+            self.granted.remove(root);
         }
-        revoked
+        roots
     }
 
     /// Forgets a grant this guardian could not finish handing out.
     ///
-    /// Used when minting or pushing fails after `authorize` already recorded the
-    /// grant. Leaving it behind would be worse than a plain leak: the next attempt
-    /// for the same root would see an owner and bump its binding epoch, so a retried
-    /// prepare would look like a takeover of a root that never existed.
+    /// Used when minting or installing fails after `authorize` already recorded the
+    /// grant. Leaving it behind would be worse than a plain leak: the table would
+    /// vouch for a root no daemon ever installed, and `revoke_owner` would later
+    /// report a withdrawal of something that was never there.
     pub fn forget(&mut self, root_id: &str) {
         self.granted.remove(root_id);
-        self.installed.remove(root_id);
     }
 
     /// Grants authority for `intent`, or refuses.
@@ -140,9 +117,13 @@ impl RootAuthorityTable {
     /// `existing_owner` is what an already-bound root reports: a root bound to a live
     /// client may not be taken over by another one, even with a valid lease. That is
     /// the check that stops "guess the thread key" from becoming "steal the session".
+    ///
+    /// Re-authorizing by the *same* client keeps its `binding_epoch`. Bumping it here
+    /// was the defect that made a retry look like a takeover: the daemon compares the
+    /// epoch it installed against the one it is sent, and a bump turned every second
+    /// authorization of a live conversation into a `StaleAttempt`.
     pub fn authorize(&mut self, request: &AuthorizeRequest<'_>) -> Result<GrantedRoot, String> {
         let AuthorizeRequest {
-            intent,
             root_id,
             client_run_id,
             scope_key,
@@ -156,14 +137,11 @@ impl RootAuthorityTable {
                  a different client cannot take it over"
             ));
         }
-        // A revoked root may come back, but only with a sequence above the revocation.
-        // Starting at `revoked + 1` is what makes a queued frame for the old authority
-        // lose against the new one instead of racing it.
         let binding_epoch = self
             .granted
             .get(root_id)
-            .map(|grant| grant.binding_epoch.saturating_add(1))
-            .unwrap_or(1);
+            .filter(|grant| grant.belongs_to(client_run_id))
+            .map_or(1, |grant| grant.binding_epoch);
         let capability = yi_agent_lifecycle::foreground::SecretCapability::new(format!(
             "root-{}-{}-{}",
             root_id,
@@ -177,37 +155,9 @@ impl RootAuthorityTable {
             binding_epoch,
             scope,
             capability,
-            last_authority_seq: self
-                .revoked
-                .get(root_id)
-                .map_or(1, |seq| seq.saturating_add(1)),
         };
         self.granted.insert(root_id.to_string(), grant.clone());
-        self.reserved.insert(
-            intent.operation_id.clone(),
-            ReservedRoot {
-                root_id: root_id.to_string(),
-                workspace: intent.workspace.clone(),
-            },
-        );
         Ok(grant)
-    }
-
-    /// The reservation an operation id already holds, if any.
-    ///
-    /// Used to make a retried prepare idempotent: the same operation must resolve to the
-    /// same root rather than creating a second one.
-    pub fn reservation(&self, operation_id: &str) -> Option<String> {
-        self.reserved
-            .get(operation_id)
-            .map(|reserved| reserved.root_id.clone())
-    }
-
-    /// The workspace a reserved operation was created for.
-    pub fn reservation_workspace(&self, operation_id: &str) -> Option<&std::path::Path> {
-        self.reserved
-            .get(operation_id)
-            .map(|reserved| reserved.workspace.as_path())
     }
 
     /// The authorization the host was given for a root.
@@ -232,7 +182,7 @@ impl RootAuthorityTable {
     /// the daemon verifies a capability by re-deriving it from the generation secret
     /// it shares with the guardian's authorization ledger. Handing a client the value
     /// minted here would therefore produce an authorization that no daemon accepts --
-    /// the attach gate answers "the guard an never issued this capability" and the
+    /// the attach gate answers "the guardian never issued this capability" and the
     /// failure surfaces as an opaque refusal at attach time.
     ///
     /// So the ledger mints, and this table adopts. The grant stays the local record of
@@ -245,80 +195,14 @@ impl RootAuthorityTable {
         Ok(())
     }
 
-    /// Whether this root has ever been installed into a daemon, as far as this
-    /// guardian's table knows.
-    ///
-    /// The distinction decides which frame answers a challenge, and getting it wrong is
-    /// silent: a `Renew` for a root the daemon has never installed is refused with
-    /// `RecoveryAuthorityMissing`, so the host would be handed a capability that the
-    /// daemon will never accept.
-    pub fn is_installed(&self, root_id: &str) -> bool {
-        self.installed.contains(root_id)
-    }
-
-    /// Marks a root as installed once the daemon confirmed the commit.
-    pub fn mark_installed(&mut self, root_id: &str) {
-        self.installed.insert(root_id.to_string());
-    }
-
-    /// Forgets which roots a daemon confirmed installing, keeping the grants.
-    ///
-    /// A newly attached bridge speaks to a daemon that has installed nothing yet, and
-    /// a `Renew` for a root it never installed is refused as missing authority. The
-    /// grants stay because they describe what *this guardian* vouched for, which no
-    /// daemon restart changes.
-    pub fn clear_installed(&mut self) {
-        self.installed.clear();
-    }
-
     /// Forgets everything about the daemon this table was keeping in step with.
     ///
-    /// Called when the daemon exits. Its replacement starts with an empty ledger, so
-    /// keeping `granted`, `installed`, or the revocation tombstones here would describe
-    /// a generation nobody is serving: the next prepare would answer `Install` for a
-    /// root the new daemon has no record of, and a stale tombstone would refuse a
-    /// sequence the new daemon would have accepted.
+    /// Called when the daemon exits and when a new bridge is attached. Its replacement
+    /// starts with an empty authority ledger, so keeping these grants would make the
+    /// guardian vouch for roots the new daemon has no record of. The next
+    /// authorization re-establishes them with a single install.
     pub fn clear_for_daemon_reset(&mut self) {
         self.granted.clear();
-        self.installed.clear();
-        self.revoked.clear();
-    }
-
-    /// Answers one daemon challenge with the authority this guardian holds.
-    ///
-    /// The answer's sequence is the asked-for one or higher, never lower: a reply below
-    /// the question would be refused by the daemon anyway, and replying high is what
-    /// makes the withdrawal sequence authoritative.
-    pub fn answer_challenge(
-        &mut self,
-        nonce: &str,
-        root_id: &str,
-        authority_seq: u64,
-        generation: &str,
-        remaining_lease: Duration,
-        daemon_instance_id: &str,
-    ) -> BridgeFrame {
-        let Some(grant) = self.granted.get_mut(root_id) else {
-            return BridgeFrame::Refused {
-                nonce: nonce.to_string(),
-                reason: AuthorityRefusal::NoOwner,
-            };
-        };
-        let seq = authority_seq.max(grant.last_authority_seq);
-        grant.last_authority_seq = seq;
-        let stamp = AuthorityStamp {
-            scope_key: grant.scope_key.clone(),
-            generation: generation.to_string(),
-            owner: grant.client_run_id.clone(),
-            root_id: grant.root_id.clone(),
-            binding_epoch: grant.binding_epoch,
-            authority_seq: seq,
-            challenge_nonce: nonce.to_string(),
-            remaining_lease_ms: u64::try_from(remaining_lease.as_millis()).unwrap_or(u64::MAX),
-            authority_scope: grant.scope,
-        };
-        let _ = daemon_instance_id;
-        BridgeFrame::Authority(AuthorityMessage::Renew { stamp })
     }
 }
 
@@ -359,11 +243,11 @@ impl Guardian {
     /// the call that set it up: a local would close the descriptor and tell the daemon
     /// its guardian is gone.
     ///
-    /// Attaching is also the moment this guardian stops believing any daemon installed
-    /// its roots: the peer on the other end is a new generation with an empty ledger,
-    /// and a `Renew` for a root that generation never installed is refused outright.
+    /// Attaching is also the moment this guardian stops vouching for the previous
+    /// daemon's roots: the peer on the other end is a new generation with an empty
+    /// ledger, and a grant recorded for the old one describes a process nobody serves.
     pub fn attach_bridge(&mut self, bridge: std::os::unix::net::UnixStream) {
-        self.root_authority.clear_installed();
+        self.root_authority.clear_for_daemon_reset();
         self.bridge = Some(bridge);
     }
 
@@ -447,8 +331,8 @@ impl Guardian {
     /// Withdraws every root a client owned and tells the daemon, in that order.
     ///
     /// Revoking locally first is what makes the withdrawal authoritative: a message
-    /// that later arrives at the daemon is refused by its tombstone, not by a race with
-    /// this table. The daemon write can then fail without the local state disagreeing
+    /// that later arrives at the daemon cannot re-admit a client this table has already
+    /// forgotten. The daemon write can then fail without the local state disagreeing
     /// about who may admit work.
     ///
     /// Returns an error when the daemon could not be told and there *was* authority to
@@ -476,17 +360,13 @@ impl Guardian {
         Ok(frame)
     }
 
-    /// Runs one prepare/install exchange with the daemon.
+    /// Installs one root's authority with a single round trip.
     ///
-    /// The order is the security property, so it lives in one place:
-    ///
-    /// 1. the daemon reserves the root and issues the challenge (it owns the clock);
-    /// 2. this guardian answers that challenge with the capability it minted;
-    /// 3. only the daemon's `Committed` frame proves the install landed.
-    ///
-    /// A guardian that reported the binding on its own send would be describing an
-    /// intent, not a fact. Returns [`BridgeOutcome::NoBridge`] for a runtime with no
-    /// guardian-started daemon, which is a normal embedded state rather than an error.
+    /// One message, one answer. The daemon is the one that decides and records; a
+    /// guardian that reported the binding on its own send would be describing an
+    /// intent, not a fact, which is why the return value is the daemon's answer rather
+    /// than the send's result. Returns [`BridgeOutcome::NoBridge`] for a runtime with
+    /// no guardian-started daemon, which is a normal embedded state, not an error.
     pub fn exchange(
         &mut self,
         authorization: &RootAuthorization,
@@ -497,92 +377,41 @@ impl Guardian {
         if self.bridge.is_none() {
             return Ok(BridgeOutcome::NoBridge);
         }
+        let _ = operation_id;
         let nonce = new_capability_nonce();
         let root_id = authorization.root_id.clone();
-        let requested_seq = self
-            .root_authority
-            .granted
-            .get(&root_id)
-            .map_or(1, |grant| grant.last_authority_seq);
-        let prepare = BridgeFrame::Prepare {
-            nonce: nonce.clone(),
-            root_id: root_id.clone(),
-            client_run_id: authorization.client_run_id.clone(),
-            scope_key: authorization.scope_key.clone(),
-            generation: authorization.daemon_instance_id.clone(),
-            requested_seq,
-            intent: intent.clone(),
-            scope,
-        };
-        let Some(answer) = self.round_trip_for_nonce(&prepare, &nonce)? else {
-            return Ok(BridgeOutcome::TimedOut);
-        };
-        let authority_seq = match answer {
-            BridgeFrame::Challenge {
-                authority_seq,
-                root_id: asked,
-                nonce: asked_nonce,
-            } if asked == root_id && asked_nonce == nonce => authority_seq,
-            BridgeFrame::Denied {
-                code,
-                nonce: answered_nonce,
-                ..
-            } if answered_nonce == nonce => return Ok(BridgeOutcome::Denied { code }),
-            // Any other frame is a peer that is not following the protocol. Saying so
-            // is better than guessing which half of the exchange failed.
-            other => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("the daemon answered a prepare with {other:?}"),
-                ));
-            }
-        };
-
-        // The lease this answer may claim is the one the guardian can still verify at
-        // the moment it answers, not the one it had when the prepare was sent.
+        // The lease this install may claim is the one this guardian can still verify at
+        // the moment it sends, not the one it had when the intent was formed. A zero
+        // lease is a real answer: the daemon refuses it rather than installing an
+        // authority that is already expired.
         let remaining = self
             .root_authority
             .granted
             .get(&root_id)
             .filter(|grant| grant.belongs_to(&authorization.client_run_id))
-            .map(|_| LEASE_EXPIRY)
-            .unwrap_or(Duration::ZERO);
-        let stamp_binding_epoch = self
-            .root_authority
-            .granted
-            .get(&root_id)
-            .map_or(1, |grant| grant.binding_epoch);
+            .map_or(Duration::ZERO, |_| LEASE_EXPIRY);
         let stamp = AuthorityStamp {
             scope_key: authorization.scope_key.clone(),
             generation: authorization.daemon_instance_id.clone(),
             owner: authorization.client_run_id.clone(),
             root_id: root_id.clone(),
-            binding_epoch: stamp_binding_epoch,
-            authority_seq,
-            challenge_nonce: nonce.clone(),
+            binding_epoch: self
+                .root_authority
+                .granted
+                .get(&root_id)
+                .map_or(1, |grant| grant.binding_epoch),
+            nonce: nonce.clone(),
             remaining_lease_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
             authority_scope: scope,
+            // Carried on the install because the attach that follows still has to
+            // answer "was this capability issued for this project", and the root id (a
+            // digest) cannot answer it.
+            workspace: intent.workspace.clone(),
         };
-        // A root the daemon has never installed needs an `Install`; a later bind of the
-        // same root needs a `Renew`, because an install for an already-installed root
-        // would be a second classification of the same container.
-        let message = if self.roots().is_installed(&root_id) {
-            AuthorityMessage::Renew { stamp }
-        } else {
-            AuthorityMessage::Install {
-                stamp,
-                authorization: authorization.clone(),
-            }
-        };
-        if let Some(grant) = self.root_authority.granted.get_mut(&root_id) {
-            grant.last_authority_seq = authority_seq;
-        }
-        // Both messages are answered. A `Renew` changes admission rather than the
-        // persisted identity, but the daemon still has to say whether it accepted: a
-        // send the guardian treated as success would report a renewal the daemon may
-        // have denied, and the unread denial would then answer whatever request came
-        // next on the one shared stream.
-        let sent = BridgeFrame::Authority(message);
+        let sent = BridgeFrame::Authority(AuthorityMessage::Install {
+            stamp,
+            authorization: Box::new(authorization.clone()),
+        });
         let Some(answer) = self.round_trip_for_nonce(&sent, &nonce)? else {
             return Ok(BridgeOutcome::TimedOut);
         };
@@ -592,8 +421,6 @@ impl Guardian {
                 root_id: told,
                 nonce: answered_nonce,
             } if told == root_id && answered_nonce == nonce => {
-                self.roots_mut().mark_installed(&root_id);
-                let _ = operation_id;
                 Ok(BridgeOutcome::Committed { binding_epoch })
             }
             BridgeFrame::Denied {
@@ -601,16 +428,12 @@ impl Guardian {
                 nonce: answered_nonce,
                 ..
             } if answered_nonce == nonce => Ok(BridgeOutcome::Denied { code }),
-            BridgeFrame::Refused {
-                reason,
-                nonce: answered_nonce,
-            } if answered_nonce == nonce => Ok(BridgeOutcome::Refused { reason }),
             // A commit for a different root, or an answer under a nonce this exchange
             // never used, is a peer that is not following the protocol. Saying so beats
             // guessing which half of the exchange failed.
             other => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("the daemon answered an authority frame with {other:?}"),
+                format!("the daemon answered an install with {other:?}"),
             )),
         }
     }
@@ -723,12 +546,11 @@ const MAX_STALE_FRAMES_SKIPPED: usize = 16;
 /// anything this side asked, so it is never skipped on nonce grounds.
 fn response_nonce(frame: &BridgeFrame) -> Option<&str> {
     match frame {
-        BridgeFrame::Challenge { nonce, .. }
-        | BridgeFrame::Committed { nonce, .. }
-        | BridgeFrame::Denied { nonce, .. }
-        | BridgeFrame::Refused { nonce, .. } => Some(nonce.as_str()),
+        BridgeFrame::Committed { nonce, .. } | BridgeFrame::Denied { nonce, .. } => {
+            Some(nonce.as_str())
+        }
         BridgeFrame::RecoveryAnswer(answer) => Some(answer.nonce.as_str()),
-        BridgeFrame::Prepare { .. } | BridgeFrame::Authority(_) | BridgeFrame::Recovery(_) => None,
+        BridgeFrame::Authority(_) | BridgeFrame::Recovery(_) => None,
     }
 }
 
@@ -740,7 +562,7 @@ fn response_nonce(frame: &BridgeFrame) -> Option<&str> {
 /// the control loop that owns every other client's lease.
 pub const PREPARE_BUDGET: Duration = Duration::from_secs(2);
 
-/// The outcome of one prepare/install exchange over the private bridge.
+/// The outcome of one install exchange over the private bridge.
 ///
 /// A struct rather than the raw frame so the caller cannot mistake "the guardian sent
 /// an install" for "the daemon committed": only [`Self::Committed`] carries the epoch
@@ -753,12 +575,8 @@ pub enum BridgeOutcome {
     Denied {
         code: yi_agent_lifecycle::foreground::ForegroundErrorCode,
     },
-    /// The guardian refused to vouch for this root.
-    Refused {
-        reason: yi_agent_lifecycle::foreground::AuthorityRefusal,
-    },
     /// No answer arrived inside the budget. Distinct from a refusal: a request that
-    /// timed out must not be reported as "the guardian said no".
+    /// timed out must not be reported as "the daemon said no".
     TimedOut,
     /// The bridge is not attached (an embedded runtime, or a daemon that never started).
     NoBridge,
@@ -773,13 +591,9 @@ impl BridgeOutcome {
                 std::io::ErrorKind::PermissionDenied,
                 format!("the daemon refused the install: {code:?}"),
             ),
-            Self::Refused { reason } => std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("this guardian will not vouch for the root: {reason:?}"),
-            ),
             Self::TimedOut => std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "the daemon did not answer the authority prepare in time",
+                "the daemon did not answer the authority install in time",
             ),
             Self::NoBridge => std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -791,98 +605,31 @@ impl BridgeOutcome {
 
 /// The deadline a bridge answer must arrive within.
 ///
-/// The daemon uses [`yi_agent_store::ipc::authority::CHALLENGE_TTL`]; the guardian must
-/// answer well inside it or the daemon will (correctly) refuse a late answer.
+/// The daemon expires an install's lease from its own receipt time; the guardian must
+/// therefore answer well inside the lease or the daemon will (correctly) refuse a late
+/// install as already expired.
 pub const BRIDGE_ANSWER_BUDGET: Duration = Duration::from_secs(2);
-
-/// A challenge the guardian has seen, for logging and for the ordering assertion.
-#[derive(Clone, Debug)]
-pub struct SeenChallenge {
-    pub nonce: String,
-    pub root_id: String,
-    pub authority_seq: u64,
-    pub seen_at: Instant,
-}
-
-impl SeenChallenge {
-    pub fn new(nonce: &str, root_id: &str, authority_seq: u64) -> Self {
-        Self {
-            nonce: nonce.to_string(),
-            root_id: root_id.to_string(),
-            authority_seq,
-            seen_at: Instant::now(),
-        }
-    }
-}
-
-/// Answers a frame, or explains why it cannot.
-///
-/// Kept as a free function so the socket loop stays a loop: the parsing and the policy
-/// are testable without a socket, and the loop's only job is to move bytes.
-pub fn answer(
-    table: &mut RootAuthorityTable,
-    frame: &BridgeFrame,
-    generation: &str,
-    daemon_instance_id: &str,
-    remaining_lease: Duration,
-) -> Option<BridgeFrame> {
-    match frame {
-        BridgeFrame::Challenge {
-            nonce,
-            root_id,
-            authority_seq,
-        } => Some(table.answer_challenge(
-            nonce,
-            root_id,
-            *authority_seq,
-            generation,
-            remaining_lease,
-            daemon_instance_id,
-        )),
-        // The daemon never asks the guardian to answer an authority frame; if it does,
-        // the peer is confused and silence is the honest reply. The same goes for the
-        // frames only the daemon may originate: answering one would be a guardian
-        // inventing a commit.
-        BridgeFrame::Authority(_)
-        | BridgeFrame::Refused { .. }
-        | BridgeFrame::Prepare { .. }
-        | BridgeFrame::Committed { .. }
-        | BridgeFrame::Denied { .. }
-        // Recovery frames travel guardian -> daemon and are answered there; a daemon
-        // asking the guardian to answer one is confused.
-        | BridgeFrame::Recovery(_)
-        | BridgeFrame::RecoveryAnswer(_) => None,
-    }
-}
 
 /// Builds the revocation frame a release owes the daemon.
 ///
 /// One `RevokeOwner` per client rather than one frame per root: the daemon withdraws
 /// by owner, and a per-root message stream would leave a window where some roots of a
-/// gone client were still admitted. The sequence is the highest of the per-root
-/// withdrawals, so the frame also outranks anything the client had already queued.
+/// gone client were still admitted.
 ///
 /// `None` when there is nothing to revoke, which is not a failure: a client that never
 /// held a root owes the daemon no message.
 pub fn revocation_frame(
     client_run_id: &str,
-    revoked: &[(String, u64)],
+    revoked: &[String],
     generation: &str,
 ) -> Option<BridgeFrame> {
-    let seq = revoked.iter().map(|(_, seq)| *seq).max()?;
+    if revoked.is_empty() {
+        return None;
+    }
     Some(BridgeFrame::Authority(AuthorityMessage::RevokeOwner {
         owner: client_run_id.to_string(),
         generation: generation.to_string(),
-        authority_seq: seq,
     }))
-}
-
-/// Answers one challenge with a refusal rather than an installation.
-pub fn refusal(nonce: &str, reason: AuthorityRefusal) -> BridgeFrame {
-    BridgeFrame::Refused {
-        nonce: nonce.to_string(),
-        reason,
-    }
 }
 
 /// A deadline for reading one bridge answer, derived from the caller's budget.
@@ -905,26 +652,25 @@ mod tests {
         }
     }
 
+    fn request<'a>(
+        root_id: &'a str,
+        client_run_id: &'a str,
+        existing_owner: Option<&'a str>,
+    ) -> AuthorizeRequest<'a> {
+        AuthorizeRequest {
+            root_id,
+            client_run_id,
+            scope_key: "scope",
+            generation: "gen-1",
+            existing_owner,
+            scope: RootAuthorityScope::Business,
+        }
+    }
+
     #[test]
     fn foreground_root_lifecycle_authorize_mints_a_capability_not_derivable_from_the_key() {
         let mut table = RootAuthorityTable::new();
-        let granted = table
-            .authorize(&AuthorizeRequest {
-                intent: &intent("op-1", "thread:a", "/tmp/a"),
-
-                root_id: "root-1",
-
-                client_run_id: "run-1",
-
-                scope_key: "scope",
-
-                generation: "gen-1",
-
-                existing_owner: None,
-
-                scope: RootAuthorityScope::Business,
-            })
-            .unwrap();
+        let granted = table.authorize(&request("root-1", "run-1", None)).unwrap();
         let exposed = granted.capability.expose();
         assert_ne!(exposed, "thread:a");
         assert!(!exposed.contains("thread:a"));
@@ -936,177 +682,72 @@ mod tests {
     fn foreground_root_lifecycle_another_client_cannot_take_over_a_live_root() {
         let mut table = RootAuthorityTable::new();
         let error = table
-            .authorize(&AuthorizeRequest {
-                intent: &intent("op-2", "thread:a", "/tmp/a"),
-
-                root_id: "root-1",
-
-                client_run_id: "run-2",
-
-                scope_key: "scope",
-
-                generation: "gen-1",
-
-                existing_owner: Some("run-1"),
-
-                scope: RootAuthorityScope::Business,
-            })
+            .authorize(&request("root-1", "run-2", Some("run-1")))
             .unwrap_err();
         assert!(error.contains("cannot take it over"), "{error}");
         assert!(table.grant("root-1").is_none());
     }
 
+    /// The defect this refactor exists for: the same client asking twice must keep the
+    /// epoch it already had, not mint a new one that reads as a takeover.
     #[test]
-    fn foreground_root_lifecycle_the_same_owner_may_renew_its_own_root() {
+    fn foreground_root_lifecycle_the_same_owner_reauthorizes_without_bumping_the_epoch() {
         let mut table = RootAuthorityTable::new();
-        table
-            .authorize(&AuthorizeRequest {
-                intent: &intent("op-1", "thread:a", "/tmp/a"),
-
-                root_id: "root-1",
-
-                client_run_id: "run-1",
-
-                scope_key: "scope",
-
-                generation: "gen-1",
-
-                existing_owner: None,
-
-                scope: RootAuthorityScope::Business,
-            })
+        let first = table.authorize(&request("root-1", "run-1", None)).unwrap();
+        assert_eq!(first.binding_epoch, 1);
+        let second = table
+            .authorize(&request("root-1", "run-1", Some("run-1")))
             .unwrap();
-        let regranted = table
-            .authorize(&AuthorizeRequest {
-                intent: &intent("op-1", "thread:a", "/tmp/a"),
-
-                root_id: "root-1",
-
-                client_run_id: "run-1",
-
-                scope_key: "scope",
-
-                generation: "gen-1",
-
-                existing_owner: Some("run-1"),
-
-                scope: RootAuthorityScope::Business,
-            })
-            .unwrap();
-        // A re-authorization of the same root bumps the binding epoch: any driver bound
-        // under the old epoch must re-bind, which is what makes a resume safe.
-        assert_eq!(regranted.binding_epoch, 2);
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_revocation_issues_a_sequence_above_the_last_answer() {
-        let mut table = RootAuthorityTable::new();
-        table
-            .authorize(&AuthorizeRequest {
-                intent: &intent("op-1", "thread:a", "/tmp/a"),
-
-                root_id: "root-1",
-
-                client_run_id: "run-1",
-
-                scope_key: "scope",
-
-                generation: "gen-1",
-
-                existing_owner: None,
-
-                scope: RootAuthorityScope::Business,
-            })
-            .unwrap();
-        let frame =
-            table.answer_challenge("n1", "root-1", 4, "gen-1", Duration::from_secs(30), "d");
-        match frame {
-            BridgeFrame::Authority(AuthorityMessage::Renew { stamp }) => {
-                assert_eq!(stamp.authority_seq, 4)
-            }
-            other => panic!("unexpected answer: {other:?}"),
-        }
-        let revoked = table.revoke_owner("run-1");
-        assert_eq!(revoked, vec![("root-1".to_string(), 5)]);
-        assert!(table.grant("root-1").is_none());
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_a_challenge_for_an_unknown_root_is_refused() {
-        let mut table = RootAuthorityTable::new();
-        let frame = answer(
-            &mut table,
-            &BridgeFrame::Challenge {
-                nonce: "n1".into(),
-                root_id: "root-9".into(),
-                authority_seq: 1,
-            },
-            "gen-1",
-            "daemon-1",
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        assert_eq!(refusal("n1", AuthorityRefusal::NoOwner), frame);
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_an_answer_never_goes_below_the_asked_sequence() {
-        let mut table = RootAuthorityTable::new();
-        table
-            .authorize(&AuthorizeRequest {
-                intent: &intent("op-1", "thread:a", "/tmp/a"),
-
-                root_id: "root-1",
-
-                client_run_id: "run-1",
-
-                scope_key: "scope",
-
-                generation: "gen-1",
-
-                existing_owner: None,
-
-                scope: RootAuthorityScope::Business,
-            })
-            .unwrap();
-        // A challenge that names a higher sequence than this guardian has issued wins:
-        // the daemon knows about withdrawals this side may have missed.
-        let frame =
-            table.answer_challenge("n1", "root-1", 42, "gen-1", Duration::from_secs(30), "d");
-        match frame {
-            BridgeFrame::Authority(AuthorityMessage::Renew { stamp }) => {
-                assert_eq!(stamp.authority_seq, 42)
-            }
-            other => panic!("unexpected answer: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_reservations_are_keyed_by_operation() {
-        let mut table = RootAuthorityTable::new();
-        table
-            .authorize(&AuthorizeRequest {
-                intent: &intent("op-1", "thread:a", "/tmp/a"),
-
-                root_id: "root-1",
-
-                client_run_id: "run-1",
-
-                scope_key: "scope",
-
-                generation: "gen-1",
-
-                existing_owner: None,
-
-                scope: RootAuthorityScope::Business,
-            })
-            .unwrap();
-        assert_eq!(table.reservation("op-1").as_deref(), Some("root-1"));
+        assert_eq!(second.binding_epoch, 1, "a retry is not a new binding");
+        // The newest capability is the one that speaks for the root.
+        assert_ne!(first.capability.expose(), second.capability.expose());
         assert_eq!(
-            table.reservation_workspace("op-1"),
-            Some(std::path::Path::new("/tmp/a"))
+            table.grant("root-1").unwrap().capability.expose(),
+            second.capability.expose()
         );
-        assert!(table.reservation("op-2").is_none());
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_a_revocation_drops_every_root_of_that_client() {
+        let mut table = RootAuthorityTable::new();
+        table.authorize(&request("root-1", "run-1", None)).unwrap();
+        table.authorize(&request("root-2", "run-1", None)).unwrap();
+        let revoked = table.revoke_owner("run-1");
+        assert_eq!(revoked.len(), 2);
+        assert!(table.grant("root-1").is_none());
+        assert!(table.grant("root-2").is_none());
+        assert!(table.revoke_owner("run-1").is_empty());
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_revoke_owner_leaves_another_clients_root_alone() {
+        let mut table = RootAuthorityTable::new();
+        table.authorize(&request("root-1", "run-1", None)).unwrap();
+        table.authorize(&request("root-2", "run-2", None)).unwrap();
+        table.revoke_owner("run-1");
+        assert!(table.grant("root-2").is_some());
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_a_daemon_reset_forgets_every_grant() {
+        let mut table = RootAuthorityTable::new();
+        table.authorize(&request("root-1", "run-1", None)).unwrap();
+        table.clear_for_daemon_reset();
+        assert!(table.grant("root-1").is_none());
+        assert!(table.roots_of("run-1").is_empty());
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_a_revocation_names_the_owner_not_the_roots() {
+        let frame =
+            revocation_frame("run-1", &["root-1".into(), "root-2".into()], "gen-1").unwrap();
+        match frame {
+            BridgeFrame::Authority(AuthorityMessage::RevokeOwner { owner, generation }) => {
+                assert_eq!((owner.as_str(), generation.as_str()), ("run-1", "gen-1"));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        assert!(revocation_frame("run-1", &[], "gen-1").is_none());
     }
 
     /// A guardian wired to a bridge peer, with no daemon process behind it.
@@ -1147,11 +788,9 @@ mod tests {
 
     /// Records a grant the way `authorize_root` would, without needing a live lease.
     fn grant_root(guardian: &mut Guardian, root_id: &str, client_run_id: &str) {
-        let request_intent = intent("op-grant", "thread:a", "/tmp/a");
         guardian
             .roots_mut()
             .authorize(&AuthorizeRequest {
-                intent: &request_intent,
                 root_id,
                 client_run_id,
                 scope_key: "scope-a",
@@ -1162,97 +801,53 @@ mod tests {
             .unwrap();
     }
 
-    /// Reads one prepared frame and answers it the way the daemon does.
-    fn expect_prepare(peer: &mut std::os::unix::net::UnixStream) {
-        let raw = yi_agent_lifecycle::codec::read_frame(&mut *peer).expect("prepare frame");
-        let frame: BridgeFrame = yi_agent_lifecycle::codec::decode(&raw).expect("prepare decodes");
-        match frame {
-            BridgeFrame::Prepare {
-                nonce,
-                root_id,
-                requested_seq,
-                ..
-            } => {
-                assert_ne!(
-                    nonce, "stale-nonce-1",
-                    "the stale challenge was mistaken for this exchange"
-                );
-                yi_agent_lifecycle::codec::write_frame(
-                    &mut *peer,
-                    &BridgeFrame::Challenge {
-                        nonce,
-                        root_id,
-                        authority_seq: requested_seq,
-                    },
-                )
-                .expect("challenge written");
-            }
-            other => panic!("expected a prepare, got {other:?}"),
-        }
+    /// Reads the single install frame and answers it the way the daemon does.
+    fn expect_install_and_commit<S: std::io::Read + std::io::Write>(peer: &mut S, epoch: u64) {
+        let raw = yi_agent_lifecycle::codec::read_frame(peer).expect("install frame");
+        let frame: BridgeFrame = yi_agent_lifecycle::codec::decode(&raw).expect("install decodes");
+        let BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. }) = frame else {
+            panic!("expected an install, got {frame:?}");
+        };
+        assert_ne!(
+            stamp.nonce, "stale-nonce-1",
+            "the stale reply was mistaken for this exchange"
+        );
+        yi_agent_lifecycle::codec::write_frame(
+            peer,
+            &BridgeFrame::Committed {
+                nonce: stamp.nonce.clone(),
+                root_id: stamp.root_id.clone(),
+                binding_epoch: epoch,
+            },
+        )
+        .expect("committed written");
     }
 
-    /// Reads the authority frame answering the challenge just sent.
-    fn expect_authority(peer: &mut std::os::unix::net::UnixStream) -> AuthorityMessage {
-        let raw = yi_agent_lifecycle::codec::read_frame(&mut *peer).expect("authority frame");
-        let frame: BridgeFrame =
-            yi_agent_lifecycle::codec::decode(&raw).expect("authority decodes");
-        match frame {
-            BridgeFrame::Authority(message) => message,
-            other => panic!("expected an authority frame, got {other:?}"),
-        }
-    }
-
-    fn expect_install(message: AuthorityMessage) -> AuthorityStamp {
-        match message {
-            AuthorityMessage::Install { stamp, .. } => stamp,
-            other => panic!("expected an install, got {other:?}"),
-        }
-    }
-
-    fn expect_renew(message: AuthorityMessage) -> AuthorityStamp {
-        match message {
-            AuthorityMessage::Renew { stamp } => stamp,
-            other => panic!("expected a renew, got {other:?}"),
-        }
-    }
-
-    /// The daemon's stale `Challenge` from a prepare that already timed out must not
-    /// be handed to the next exchange.
+    /// A reply left on the stream by a request that already timed out must not be
+    /// handed to the next exchange.
     ///
-    /// A prepare that times out leaves its answer queued on the one shared stream.
-    /// Reading "the next frame" would then treat a challenge nobody is waiting for as
-    /// the answer to a different request, and the exchange would fail on a peer that
-    /// is behaving perfectly.
+    /// The bridge is one shared stream, so reading "the next frame" would treat a
+    /// stale answer as the answer to a different request, and the exchange would fail
+    /// on a peer that is behaving perfectly.
     #[test]
-    fn exchange_skips_stale_challenge_frame_from_previous_timed_out_prepare() {
+    fn exchange_skips_a_stale_reply_from_a_previous_timed_out_request() {
         let directory = tempfile::tempdir().unwrap();
         let mut guardian = guardian_for_test(directory.path(), "guardian-1");
         let (guardian_end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
-        // Left over from a prepare whose answer arrived too late for its own caller.
         yi_agent_lifecycle::codec::write_frame(
             &mut peer,
-            &BridgeFrame::Challenge {
+            &BridgeFrame::Denied {
                 nonce: "stale-nonce-1".to_string(),
                 root_id: "old-root".to_string(),
-                authority_seq: 1,
+                code: yi_agent_lifecycle::foreground::ForegroundErrorCode::AuthorityDenied,
             },
         )
         .unwrap();
 
         let peer_thread = std::thread::spawn(move || {
-            expect_prepare(&mut peer);
-            let stamp = expect_install(expect_authority(&mut peer));
-            yi_agent_lifecycle::codec::write_frame(
-                &mut peer,
-                &BridgeFrame::Committed {
-                    nonce: stamp.challenge_nonce.clone(),
-                    root_id: stamp.root_id.clone(),
-                    binding_epoch: 1,
-                },
-            )
-            .expect("committed written");
+            expect_install_and_commit(&mut peer, 1);
         });
 
         guardian.attach_bridge(guardian_end);
@@ -1271,59 +866,47 @@ mod tests {
         peer_thread.join().unwrap();
     }
 
-    /// A `Renew` is answered by the daemon, so the guardian has to read that answer.
+    /// A denied install is consumed, so the next exchange starts from a clean stream.
     ///
-    /// Leaving it unread keeps it on the stream for the *next* request, which is how
-    /// one denied renewal turns into a later exchange that reads somebody else's
-    /// answer.
+    /// Leaving it unread keeps it there for the *next* request, which is how one
+    /// refused install turns into a later exchange reading somebody else's answer.
     #[test]
-    fn exchange_reads_renew_reply_and_does_not_leave_denied_frame_on_stream() {
+    fn exchange_consumes_a_denial_and_the_next_exchange_still_commits() {
         let directory = tempfile::tempdir().unwrap();
         let mut guardian = guardian_for_test(directory.path(), "guardian-2");
         let (guardian_end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
         let peer_thread = std::thread::spawn(move || {
-            // First exchange: a renewal of an installed root, which the daemon denies.
-            expect_prepare(&mut peer);
-            let stamp = expect_renew(expect_authority(&mut peer));
+            let raw = yi_agent_lifecycle::codec::read_frame(&mut peer).expect("install frame");
+            let frame: BridgeFrame =
+                yi_agent_lifecycle::codec::decode(&raw).expect("install decodes");
+            let BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. }) = frame else {
+                panic!("expected an install, got {frame:?}");
+            };
             yi_agent_lifecycle::codec::write_frame(
                 &mut peer,
                 &BridgeFrame::Denied {
-                    nonce: stamp.challenge_nonce.clone(),
+                    nonce: stamp.nonce.clone(),
                     root_id: stamp.root_id.clone(),
                     code: yi_agent_lifecycle::foreground::ForegroundErrorCode::StaleAttempt,
                 },
             )
             .expect("denied written");
-
-            // Second exchange: a new root, installed from scratch.
-            expect_prepare(&mut peer);
-            let stamp = expect_install(expect_authority(&mut peer));
-            yi_agent_lifecycle::codec::write_frame(
-                &mut peer,
-                &BridgeFrame::Committed {
-                    nonce: stamp.challenge_nonce.clone(),
-                    root_id: stamp.root_id.clone(),
-                    binding_epoch: 2,
-                },
-            )
-            .expect("committed written");
+            expect_install_and_commit(&mut peer, 1);
         });
 
         guardian.attach_bridge(guardian_end);
-        grant_root(&mut guardian, "root-renew", "run-1");
-        guardian.roots_mut().mark_installed("root-renew");
-        let renewing = authorization_for("root-renew", "run-1");
-
+        grant_root(&mut guardian, "root-denied", "run-1");
+        let denied = authorization_for("root-denied", "run-1");
         let outcome = guardian
             .exchange(
-                &renewing,
-                &intent("op-renew", "thread:a", "/tmp/a"),
+                &denied,
+                &intent("op-denied", "thread:a", "/tmp/a"),
                 RootAuthorityScope::Business,
-                "op-renew",
+                "op-denied",
             )
-            .expect("the renewal exchange succeeded");
+            .expect("the denial exchange succeeded");
         assert_eq!(
             outcome,
             BridgeOutcome::Denied {
@@ -1331,8 +914,6 @@ mod tests {
             }
         );
 
-        // The denied frame was consumed by the renewal, so this exchange starts from a
-        // clean stream rather than reading somebody else's answer.
         grant_root(&mut guardian, "root-fresh", "run-1");
         let fresh = authorization_for("root-fresh", "run-1");
         let outcome = guardian
@@ -1343,69 +924,110 @@ mod tests {
                 "op-fresh",
             )
             .expect("the second exchange succeeded");
-        assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 2 });
+        assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 1 });
         peer_thread.join().unwrap();
     }
 
     /// A new bridge is a new daemon generation, and a reset daemon knows no roots.
     ///
-    /// Keeping `installed` across either event would make the guardian send a `Renew`
-    /// for a root the daemon never installed, which the daemon refuses with
-    /// `RecoveryAuthorityMissing` -- after the host was already handed a capability.
+    /// Keeping the grants would leave this guardian vouching for roots that the new
+    /// daemon has no record of, which it would refuse at the first attach.
     #[test]
-    fn attach_bridge_and_daemon_reset_clear_installed_roots() {
+    fn attach_bridge_and_a_daemon_reset_forget_every_grant() {
         let directory = tempfile::tempdir().unwrap();
         let mut guardian = guardian_for_test(directory.path(), "guardian-3");
         let (guardian_end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
 
         grant_root(&mut guardian, "root-a", "run-1");
-        guardian.roots_mut().mark_installed("root-a");
-        assert!(guardian.roots().is_installed("root-a"));
+        assert!(guardian.roots().grant("root-a").is_some());
 
         guardian.attach_bridge(guardian_end);
         assert!(
-            !guardian.roots().is_installed("root-a"),
-            "a freshly attached bridge still believed the new daemon had installed a root"
-        );
-        // The grant itself survives: what the guardian vouched for is separate from
-        // what a particular daemon generation has accepted.
-        assert!(guardian.roots().grant("root-a").is_some());
-
-        guardian.roots_mut().mark_installed("root-a");
-        guardian.roots_mut().clear_for_daemon_reset();
-        assert!(
             guardian.roots().grant("root-a").is_none(),
-            "a reset daemon left the guardian vouching for a root it never installed"
+            "a freshly attached bridge still vouched for the previous daemon's roots"
         );
-        assert!(!guardian.roots().is_installed("root-a"));
+
+        grant_root(&mut guardian, "root-a", "run-1");
+        guardian.roots_mut().clear_for_daemon_reset();
+        assert!(guardian.roots().grant("root-a").is_none());
         drop(peer);
     }
 
+    /// Two authorizations of the same live root must both commit at the same epoch.
+    ///
+    /// This is the end-to-end shape of the reported defect: the guardian asked twice,
+    /// bumped the epoch, and the daemon answered `StaleAttempt`. With the epoch stable
+    /// and the install idempotent, both round trips succeed.
     #[test]
-    fn foreground_root_lifecycle_the_bridge_never_answers_authority_echoes() {
-        let mut table = RootAuthorityTable::new();
-        let echoed = BridgeFrame::Authority(AuthorityMessage::Renew {
-            stamp: AuthorityStamp {
-                scope_key: "scope".into(),
-                generation: "gen-1".into(),
-                owner: "run-1".into(),
-                root_id: "root-1".into(),
-                binding_epoch: 1,
-                authority_seq: 1,
-                challenge_nonce: "n1".into(),
-                remaining_lease_ms: 1000,
-                authority_scope: RootAuthorityScope::Business,
-            },
+    fn exchange_commits_twice_at_the_same_epoch_for_one_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut guardian = guardian_for_test(directory.path(), "guardian-4");
+        let (guardian_end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let peer_thread = std::thread::spawn(move || {
+            expect_install_and_commit(&mut peer, 1);
+            expect_install_and_commit(&mut peer, 1);
         });
-        assert!(
-            answer(
-                &mut table,
-                &echoed,
-                "gen-1",
-                "daemon-1",
-                Duration::from_secs(30)
+
+        guardian.attach_bridge(guardian_end);
+        for operation in ["op-1", "op-2"] {
+            grant_root(&mut guardian, "root-1", "run-1");
+            let authorization = authorization_for("root-1", "run-1");
+            let outcome = guardian
+                .exchange(
+                    &authorization,
+                    &intent(operation, "thread:a", "/tmp/a"),
+                    RootAuthorityScope::Business,
+                    operation,
+                )
+                .expect("both exchanges succeed");
+            assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 1 });
+        }
+        peer_thread.join().unwrap();
+    }
+
+    /// A re-authorization must not bump the epoch that `exchange` stamps onto the wire.
+    #[test]
+    fn exchange_stamps_the_epoch_the_grant_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut guardian = guardian_for_test(directory.path(), "guardian-5");
+        let (guardian_end, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let peer_thread = std::thread::spawn(move || {
+            let raw = yi_agent_lifecycle::codec::read_frame(&mut peer).expect("install frame");
+            let frame: BridgeFrame =
+                yi_agent_lifecycle::codec::decode(&raw).expect("install decodes");
+            let BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. }) = frame else {
+                panic!("expected an install, got {frame:?}");
+            };
+            assert_eq!(stamp.binding_epoch, 1);
+            assert_eq!(stamp.workspace, std::path::PathBuf::from("/tmp/a"));
+            assert_eq!(stamp.owner, "run-1");
+            yi_agent_lifecycle::codec::write_frame(
+                &mut peer,
+                &BridgeFrame::Committed {
+                    nonce: stamp.nonce.clone(),
+                    root_id: stamp.root_id.clone(),
+                    binding_epoch: stamp.binding_epoch,
+                },
             )
-            .is_none()
-        );
+            .expect("committed written");
+        });
+
+        guardian.attach_bridge(guardian_end);
+        grant_root(&mut guardian, "root-1", "run-1");
+        let authorization = authorization_for("root-1", "run-1");
+        let outcome = guardian
+            .exchange(
+                &authorization,
+                &intent("op-1", "thread:a", "/tmp/a"),
+                RootAuthorityScope::Business,
+                "op-1",
+            )
+            .unwrap();
+        assert_eq!(outcome, BridgeOutcome::Committed { binding_epoch: 1 });
+        peer_thread.join().unwrap();
     }
 }
