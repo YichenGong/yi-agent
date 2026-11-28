@@ -177,9 +177,18 @@ describe("reconcileAppearance", () => {
 });
 
 describe("single-value appliers", () => {
-  it("treats a null theme as dark", () => {
+  it("falls back to the dark default when auto meets an unreadable system", () => {
+    // `null` 现在解析成 `auto`，而 jsdom 没有 `matchMedia`，于是落到兜底深色。
+    // 断言的是「兜底值仍是深色」，而不是「null 就是深色」——后者是旧语义。
     applyThemeValue(null);
     expect(theme()).toBe("dark");
+  });
+
+  it("renders light for a null preference when auto meets a light system", () => {
+    // 反证上一条不是巧合：同一个 null 在浅色系统下必须变浅。
+    vi.stubGlobal("matchMedia", systemAppearance(true).matchMedia);
+    applyThemeValue(null);
+    expect(theme()).toBe("light");
   });
 
   it("does not clear the scale on an unknown value", () => {

@@ -9,9 +9,20 @@
     <title>Dynamic Island</title>
     <script>
       // 与主窗口同一份主题缓存，否则会一个亮一个暗。浮窗读同一个键，不写。
+      //
+      // 浮窗有自己的 HTML 入口，所以这段必须和 index.html 首帧脚本一样认得
+      // `auto`：只认字面量 "light" 的话，默认档（跟随系统）在浅色系统下会先画
+      // 一帧深色，等 JS bundle 里的 applyCachedAppearance() 才纠正——那一瞬可见。
+      // islandAntiFlash.test.ts 逐条比对它与 parseTheme + resolveTheme 等价。
       try {
         var t = localStorage.getItem("app.theme");
-        if (typeof t === "string" && t.trim().toLowerCase() === "light") {
+        var norm = typeof t === "string" ? t.trim().toLowerCase() : "";
+        var isLight =
+          norm === "light" ||
+          (norm !== "dark" &&
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-color-scheme: light)").matches);
+        if (isLight) {
           document.documentElement.dataset.theme = "light";
         }
       } catch (e) {}
