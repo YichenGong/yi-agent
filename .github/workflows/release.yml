@@ -373,20 +373,43 @@ jobs:
           # 必须显式指定官方源：开发机上 `registry` 常指向国内镜像，而镜像是
           # 异步同步的，刚发布的版本要过一阵才出现——用默认配置核对会把「已
           # 发布」误判成「缺失」（本项目 `~/.npmrc` 就是 npmmirror）。
+          #
+          # 必须轮询，不能查一次就判死：`npm publish` 返回 0 只代表注册表
+          # **接受**这次发布，它自己会打印
+          #   "Your package is being processed and may take a few minutes to
+          #    become available."
+          # 实测 v0.1.16 的四个包在 06:00:33 / 06:00:47 / 06:01:29 / 06:03:27
+          # 陆续可见，跨度约 3 分钟；而旧的单次核对在 publish 刚返回时立刻
+          # 查询，于是四个包全判「缺失」，Release 整条流水线标红——产物其实
+          # 全都上了。现在最多等 15 分钟（30 次 x 30 秒），只有超时仍缺才算
+          # 真失败。
           REG="https://registry.npmjs.org"
           V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          missing=""
+          PKGS=""
           for d in yi-agent-cli/platforms/*/; do
-            n="@yi-agent/yi-agent-$(basename "$d")@$V"
-            npm view "$n" --registry="$REG" >/dev/null 2>&1 || missing="$missing $n"
+            PKGS="$PKGS @yi-agent/yi-agent-$(basename "$d")@$V"
           done
-          npm view "@yi-agent/yi-agent@$V" --registry="$REG" >/dev/null 2>&1 \
-            || missing="$missing @yi-agent/yi-agent@$V"
-          if [ -n "$missing" ]; then
-            echo "::error title=npm-publish::not on registry:$missing"
-            exit 1
-          fi
-          echo "::notice title=npm-publish::all $V packages are on the registry"
+          PKGS="$PKGS @yi-agent/yi-agent@$V"
+          attempt=1
+          max_attempts=30
+          while :; do
+            missing=""
+            for n in $PKGS; do
+              npm view "$n" --registry="$REG" >/dev/null 2>&1 \
+                || missing="$missing $n"
+            done
+            if [ -z "$missing" ]; then
+              echo "::notice title=npm-publish::all $V packages are on the registry (attempt $attempt)"
+              break
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error title=npm-publish::still missing after $((max_attempts * 30))s:$missing"
+              exit 1
+            fi
+            echo "attempt $attempt/$max_attempts: waiting for registry propagation of:$missing"
+            attempt=$((attempt + 1))
+            sleep 30
+          done
 
       - name: Update Homebrew tap
         env:
