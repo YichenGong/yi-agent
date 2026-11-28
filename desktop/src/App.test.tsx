@@ -9574,6 +9574,61 @@ describe("App 项目看板入口", () => {
     await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
     expect(screen.queryByText("关闭看板")).toBeNull();
   });
+
+  it("打开项目看板时隐藏后台会话的委派警告，切回会话后恢复", async () => {
+    // 用户报的现象：看板页底部出现 `this conversation has no delegation root`。
+    // 那不是看板的错——它属于**当前选中**的后台会话，只是横幅渲染在了看板页上。
+    // 会话级提示必须在切到看板时随会话分支整体卸载，切回时恢复（不清状态）。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.threads = [{ thread_id: "t-degraded", title: "降级会话", permission_mode: "normal" }];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    // 选中该会话，并注入委派降级通知。
+    fireEvent.click(screen.getByText("降级会话"));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    act(() => {
+      for (const cb of state.notifHandlers)
+        cb({
+          method: "thread/delegationStatus/updated",
+          params: {
+            thread_id: "t-degraded",
+            turn_id: "",
+            ready: false,
+            failure: {
+              code: "unavailable",
+              reason: "this conversation has no delegation root",
+            },
+          },
+        });
+    });
+
+    // 会话页上可见（`unavailable` 的中文主文案）。
+    await waitFor(() =>
+      expect(screen.getByText("当前会话暂无法委派子 agent")).toBeTruthy(),
+    );
+
+    // 切到项目看板：会话级委派警告不应再渲染。
+    fireEvent.click(document.querySelector<HTMLElement>('[data-kanban-row="/proj"]')!);
+    await waitFor(() =>
+      expect(screen.queryByText("当前会话暂无法委派子 agent")).toBeNull(),
+    );
+
+    // 切回该会话：警告恢复可见（状态没被清掉）。
+    fireEvent.click(screen.getByText("降级会话"));
+    await waitFor(() =>
+      expect(screen.getByText("当前会话暂无法委派子 agent")).toBeTruthy(),
+    );
+  });
 });
 
 describe("App 模块收集", () => {

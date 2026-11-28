@@ -4553,12 +4553,32 @@ export default function App() {
                     ) : null
                   }
                 />
+                {/*
+                 会话级提示：只说「这条会话」的事，因此随会话分支一起卸载。
+                 它们曾经跟在三元之外，于是一个后台会话的委派降级横幅会悬在
+                 项目看板页底部，让用户以为是看板在报错。
+                */}
+                <RuntimeActivationNotice
+                  local={!isRemoteClient() && usesLocalPaths(activeSlotRef.current)}
+                  failed={Boolean((current?.activationError ||
+                    (sess.currentId && activationRecoveries.current.has(sess.currentId))) &&
+                    current?.status !== "running" && current?.status !== "awaiting_approval")}
+                  busy={Boolean(sess.currentId && activationRecoveries.current.has(sess.currentId))}
+                  onRetry={() => { void retryCurrentActivation(); }}
+                />
+                <DelegationWarningNotice warning={current?.delegationWarning ?? null} />
             </>
             )}
             {/* 准备失败/未就绪：只显示固定文案；重试按钮仅本机壳有。 */}
             <RuntimeStartupNotice
               issues={runtimeLeaseIssues}
-              project={blockedStartupProject ?? leaseActiveProject}
+              // 看板页只认显式阻塞的项目：后台会话的 cwd 不是看板的项目，
+              // 回退到它会把无关会话的启动失败带到看板上。
+              project={
+                kanbanProject !== null
+                  ? blockedStartupProject
+                  : (blockedStartupProject ?? leaseActiveProject)
+              }
               local={runtimeControl !== null}
               onRetry={(project) => {
                 if (project === blockedStartupProject) {
@@ -4574,15 +4594,6 @@ export default function App() {
                 // 没有 scope 的失败在重试后仍要能说明原因，故不清掉兜底项目。
               }}
             />
-            <RuntimeActivationNotice
-              local={!isRemoteClient() && usesLocalPaths(activeSlotRef.current)}
-              failed={Boolean((current?.activationError ||
-                (sess.currentId && activationRecoveries.current.has(sess.currentId))) &&
-                current?.status !== "running" && current?.status !== "awaiting_approval")}
-              busy={Boolean(sess.currentId && activationRecoveries.current.has(sess.currentId))}
-              onRetry={() => { void retryCurrentActivation(); }}
-            />
-            <DelegationWarningNotice warning={current?.delegationWarning ?? null} />
             {/* 运行时版本横幅：与本功能无关，来自 main 的 daemon 生命周期计划。 */}
             {runtimeScopeKey !== null && runtimeControl !== null && (
               <RuntimeVersionBanner
