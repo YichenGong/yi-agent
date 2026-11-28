@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { Session } from "./session";
-import type { Notification } from "./protocol";
+import type { Item, Notification } from "./protocol";
 
 describe("Session", () => {
   it("appends a user message locally", () => {
@@ -1574,5 +1574,59 @@ describe("Session structuralVersion", () => {
     const before = s.structuralVersion;
     s.dropLocalUserMessage("oops");
     expect(s.structuralVersion).toBeGreaterThan(before);
+  });
+});
+
+describe("Session.prependItems", () => {
+  it("prepends older items in chronological order without touching lastServerItemId", () => {
+    const s = new Session();
+    s.upsertItems([
+      { type: "userMessage", id: "i-3", text: "third" },
+      { type: "agentMessage", id: "i-4", text: "fourth" },
+    ]);
+    const prevVersion = s.structuralVersion;
+    const inserted = s.prependItems([
+      { type: "userMessage", id: "i-1", text: "first" },
+      { type: "agentMessage", id: "i-2", text: "second" },
+      { type: "userMessage", id: "i-3", text: "dup-third" },
+    ]);
+    expect(inserted).toBe(2);
+    expect(s.items.map((i) => i.id)).toEqual(["i-1", "i-2", "i-3", "i-4"]);
+    expect(s.lastServerItemId).toBe("i-4");
+    expect(s.firstServerItemId()).toBe("i-1");
+    expect(s.structuralVersion).toBeGreaterThan(prevVersion);
+  });
+
+  it("normalizes userInterjection when prepending and skips all-duplicate batches", () => {
+    const s = new Session();
+    s.upsertItems([{ type: "userMessage", id: "i-2", text: "two" }]);
+    const inserted = s.prependItems([
+      { type: "userInterjection", id: "i-1", text: "one" } as Item,
+    ]);
+    expect(inserted).toBe(1);
+    expect(s.items[0]).toMatchObject({ type: "userMessage", id: "i-1", text: "one" });
+    expect(s.prependItems([{ type: "userMessage", id: "i-1", text: "one" }])).toBe(0);
+  });
+});
+
+describe("Session.firstServerItemId", () => {
+  it("skips local echoes, notices and reasoning blocks at the head", () => {
+    const s = new Session();
+    s.notice("local notice");
+    s.addUserMessage("optimistic echo");
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t", text: "thinking", kind: "Content" },
+    });
+    s.upsertItems([{ type: "agentMessage", id: "srv-1", text: "answer" }]);
+
+    // A reasoning block or local item must never become the paging cursor.
+    expect(s.firstServerItemId()).toBe("srv-1");
+  });
+
+  it("returns null when only local items are present", () => {
+    const s = new Session();
+    s.notice("just a notice");
+    expect(s.firstServerItemId()).toBeNull();
   });
 });

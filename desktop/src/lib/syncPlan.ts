@@ -47,11 +47,15 @@ export function parseSyncPlan(
  * version on either side degrades to a conservative full resume (a missing
  * field is never read as "consistent" — spec §4.3).
  *
- * The one client-side override: a *trimmed* cache entry is incomplete even
- * when the server (correctly) says `none`, so it must still be replayed in
- * full — otherwise the user silently sees a truncated conversation. This only
- * depends on what the client itself knows (whether it trimmed), so it needs
- * nothing from the wire (spec §4.2).
+ * The client used to add one override: a *trimmed* cache entry was incomplete
+ * even when the server (correctly) said `none`, so it was forced up to `full`.
+ * That made every cold open of a long conversation replay the whole transcript
+ * — the single biggest cost the mobile loading work set out to remove. Since
+ * stage 2 the head gap is carried by pagination instead: a `none` verdict is
+ * honoured, the cached tail renders immediately, and the missing head is pulled
+ * on demand via `hasOlder` + `beforeItemId` (spec §3.2). The verdict is back to
+ * meaning exactly one thing — whether the cached content belongs to the
+ * server's current epoch.
  */
 export function resolveSyncPlan(opts: {
   plan: Map<string, { action: SyncAction; epoch: number }>;
@@ -62,6 +66,11 @@ export function resolveSyncPlan(opts: {
    * Narrow on purpose — the caller now keeps `ContentMetaItem` (the sync-index
    * projection) rather than the full `ContentEntry`, and naming the whole entry
    * type here would force that cache back to carrying transcript items.
+   *
+   * `trimmed` is **no longer consulted** by the verdict (see the note above the
+   * function): it describes where the client's content came from, not whether it
+   * is stale. It stays in the shape because callers pass `ContentMetaItem`
+   * verbatim and the field is still meaningful to them.
    */
   cached?: { contentEpoch?: number | null; trimmed: boolean } | null;
 }): SyncAction {
@@ -85,7 +94,7 @@ export function resolveSyncPlan(opts: {
           : "full";
   }
 
-  // 客户端例外：本地缓存被裁剪过 ⇒ 即使裁决是 none 也必须全量补齐头部。
-  if (verdict === "none" && opts.cached?.trimmed) return "full";
+  // 不再有「裁剪即全量」的客户端例外：`none` 只回答「缓存内容是否仍属于服务端的
+  // 当前世代」，被裁掉的头部由 `hasOlder` + 向上翻页按需补齐（spec §3.2）。
   return verdict;
 }

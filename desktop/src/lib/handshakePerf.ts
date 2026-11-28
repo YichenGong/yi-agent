@@ -2,6 +2,12 @@ export type SelectPath =
   | "cache_none"
   | "running_read"
   | "full_resume"
+  /**
+   * 手机端冷开只读尾部加载（第二阶段）：只发 `thread/readItems({ limit })`，
+   * **不** `thread/resume`，因而不建运行环境。与 `full_resume` 分开计数，
+   * 否则「冷开到底走了哪条路」在耗时日志里就分辨不出来（spec §3.3）。
+   */
+  | "readonly_tail"
   | "warm"
   | "empty"
   | "unknown";

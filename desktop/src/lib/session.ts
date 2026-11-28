@@ -646,6 +646,63 @@ export class Session {
   }
 
   /**
+   * The first item id that is genuinely the server's — the paging cursor for
+   * `thread/readItems({ beforeItemId })` when the head of the transcript is
+   * already loaded.
+   *
+   * Local pseudo items must never become that cursor: a `notice` and a
+   * `reasoning` block are minted by this client, and the optimistic echo
+   * (`local-*`) is not on the server at all. Sending one would come back as
+   * `anchorMissing` and reset the window for no reason.
+   */
+  firstServerItemId(): string | null {
+    for (const item of this.items) {
+      if (item.type !== "notice" && item.type !== "reasoning" && !Session.isLocalId(item.id)) {
+        return item.id;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Prepend a batch of **older** items fetched via
+   * `thread/readItems({ beforeItemId })`, keeping chronological order.
+   *
+   * The mirror image of {@link upsertItems}: that one extends the tail and owns
+   * {@link lastServerItemId}; this one extends the head and must **not** touch
+   * it — a backward page says nothing about how far the tail cursor has come,
+   * and moving it would make the next catch-up skip everything in between.
+   *
+   * De-duplicates by protocol `id` because a page can overlap what is already
+   * rendered (the server slice is inclusive of nothing, but a concurrent live
+   * push or a previous page may already have added some of these). Returns the
+   * number actually inserted.
+   */
+  prependItems(items: Item[]): number {
+    if (items.length === 0) return 0;
+    const existing = new Set(this.items.map((i) => i.id));
+    const toInsert: Item[] = [];
+    for (const item of items) {
+      // Same normalisation as `upsertItems`: a mid-turn interjection renders as
+      // a user bubble, so a backward page must not introduce a second shape.
+      const normalized: Item =
+        item.type === "userInterjection"
+          ? { type: "userMessage", id: item.id, text: item.text }
+          : item;
+      if (existing.has(normalized.id)) continue;
+      existing.add(normalized.id);
+      toInsert.push(normalized);
+    }
+    if (toInsert.length === 0) return 0;
+    // Pages arrive oldest→newest within the page, so a plain unshift of the
+    // batch keeps the transcript chronological. Reasoning runs are left alone:
+    // they concern the tail, and a head insert cannot break the open block.
+    this.items.unshift(...toInsert);
+    this.structuralVersion += 1;
+    return toInsert.length;
+  }
+
+  /**
    * Drop local user bubbles that duplicate a server user message in the replay.
    *
    * `send` pushes a local echo before the server replies; once the server's own
