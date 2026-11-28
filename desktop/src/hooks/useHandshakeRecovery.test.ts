@@ -142,7 +142,7 @@ function harness(
       }),
     connectRemoteTargets: async () => {},
     scheduleReconnect: () => events.push("reconnect"),
-    resetAttempt: () => {},
+    resetAttempt: () => events.push("resetAttempt"),
     buildResumeHints: () => ({}),
     sideStore: { bind: () => {} } as never,
     onTraceHandshakeStart: () => {
@@ -392,5 +392,33 @@ describe("两阶段握手：连接态与内容加载解耦", () => {
     expect(h.events.filter((e) => e.startsWith("island:"))).toEqual([]);
     // 被取代的一轮静默丢弃：不输出耗时，避免日志混淆。
     expect(h.perfSummaries).toEqual([]);
+  });
+});
+
+describe("重连退避计数在何时清零", () => {
+  // 阶段 1 就清零会让「initialize 能通、thread/listAll 一直失败」的服务端
+  // 半死状态下退避永远停在 500ms，变成每 500ms 一轮的疯狂重试。
+  it("thread/listAll 成功后才清零退避计数", async () => {
+    const h = harness();
+    await h.handshake();
+
+    expect(h.events).toContain("resetAttempt");
+    // 清零必须晚于「列表已同步」：两者都在 listAll 成功之后。
+    expect(h.events.indexOf("resetAttempt")).toBeGreaterThan(
+      h.events.indexOf("listSynced:true"),
+    );
+  });
+
+  it("thread/listAll 失败时不清零退避计数", async () => {
+    const h = harness({
+      methods: {
+        "thread/listAll": () => Promise.reject(new Error("list down")),
+      },
+    });
+
+    await h.handshake();
+
+    expect(h.events).toContain("reconnect");
+    expect(h.events).not.toContain("resetAttempt");
   });
 });

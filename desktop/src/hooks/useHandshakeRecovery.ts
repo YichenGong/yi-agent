@@ -251,7 +251,8 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // **立即宣告连接就绪**：登记、transport 连上、`initialize` 回来，这三件
       // 事都已完成——此后任何 watch 都不会再撞 `-32010`。列表与设置属于「内容
       // 加载」，不该让状态栏继续停在「正在连接…」（spec §3.1）。
-      resetAttempt();
+      //
+      // 退避计数**不在这里**清零，见 listAll 成功处的 `resetAttempt()`。
       // 就绪必须在 `setStatus("connected")` 之前：轨迹侧看到 ready 才挂 watch。
       onTraceHandshakeReady(client, epoch);
       setStatus("connected");
@@ -470,6 +471,10 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           );
         // 列表已经是服务端的权威快照：缓存徽标可以撤掉，发送也不再需要拦。
         setListSynced(true);
+        // 退避计数到此才算清零：`initialize` 能通、只有 `thread/listAll` 一直
+        // 失败时（服务端半死），计数若在阶段 1 就归零，重连会永远停在 500ms
+        // 疯狂重试。放在这里则 500→1s→2s→…→10s 正常增长。
+        resetAttempt();
         // 手机端：为每个可用远端项目各建一条连接（spec §4.6）。
         //
         // 桌面机上有 N 个远端项目，各自一个 app-server、各占一条 relay session。
