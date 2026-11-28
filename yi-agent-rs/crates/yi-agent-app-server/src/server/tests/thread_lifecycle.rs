@@ -3183,3 +3183,236 @@ async fn a_remote_client_asking_for_history_first_gets_the_legacy_order() {
     );
     h.shutdown().await;
 }
+
+/// Build a **cold** thread on disk: meta + one persisted turn, no live session.
+///
+/// Used by the `skipHistory` tests: the thread must not be in `state.threads`,
+/// yet must carry real history so "did it replay?" is a meaningful question.
+fn seed_cold_thread_with_history(dir: &std::path::Path, tid: &str, n: usize) -> Vec<String> {
+    let store = crate::thread_store::ThreadStore::new(dir);
+    store
+        .create(&crate::thread_store::ThreadMeta {
+            thread_id: tid.into(),
+            cwd: dir.to_string_lossy().into(),
+            model: "m".into(),
+            created_at: 0,
+            updated_at: 0,
+            title: Some("cold".into()),
+            permission_mode: crate::thread_store::ThreadMode::Yolo,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            preserve_thinking: true,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            sandbox_baseline: None,
+            forked_from: None,
+            extra_roots: Vec::new(),
+            role: None,
+        })
+        .unwrap();
+    let items: Vec<crate::protocol::Item> = (0..n)
+        .map(|i| crate::protocol::Item::AgentMessage {
+            id: format!("cold-item-{i}"),
+            text: format!("m{i}"),
+        })
+        .collect();
+    store
+        .append_turn(
+            tid,
+            &crate::thread_store::TurnLine::Turn {
+                items: items.clone(),
+                usage: None,
+                usage_total: None,
+                messages: Vec::new(),
+            },
+        )
+        .unwrap();
+    items.iter().filter_map(item_id_owned).collect()
+}
+
+/// `skipHistory: true` on a cold thread must still activate it (build the agent,
+/// register it, answer with the config) but must NOT replay the transcript.
+///
+/// The whole point of the lazy-activation path: a phone opening a long
+/// conversation gets its tail from `thread/readItems` and activates the runtime
+/// only when it sends; a full replay on activation would be the transfer we are
+/// trying to avoid.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_with_skip_history_activates_without_replaying_items() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    let tid = "cold-skip-history";
+    let history_ids = seed_cold_thread_with_history(dir.path(), tid, 5);
+
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"thread/resume","params":{{"threadId":"{tid}","skipHistory":true}}}}"#
+    ))
+    .await;
+
+    // Every notification for the request precedes its response, so stopping at
+    // the response captures the whole exchange.
+    let frames = pump_until_response(&mut h, 4).await;
+
+    let response = frames
+        .iter()
+        .find(|f| f.get("id") == Some(&serde_json::json!(4)))
+        .unwrap_or_else(|| panic!("thread/resume must answer: {frames:?}"));
+    assert!(
+        response.get("error").is_none(),
+        "skipHistory activation must succeed: {response}"
+    );
+    assert_eq!(response["result"]["thread_id"], serde_json::json!(tid));
+    assert_eq!(
+        response["result"]["permission_mode"],
+        serde_json::json!("yolo"),
+        "the persisted permission mode must be reported: {response}"
+    );
+    assert!(
+        response["result"]["model"].is_string(),
+        "the effective model must be reported: {response}"
+    );
+
+    // The core assertion: no transcript on the wire.
+    let replayed: Vec<&serde_json::Value> = frames
+        .iter()
+        .filter(|f| {
+            matches!(
+                method_of(f),
+                Some("item/completed") | Some("items/completed")
+            )
+        })
+        .collect();
+    assert!(
+        replayed.is_empty(),
+        "skipHistory must not replay items, got {} frame(s): {replayed:?}",
+        replayed.len()
+    );
+    // Sanity: the history really was there to replay.
+    assert!(!history_ids.is_empty());
+    assert!(
+        index_of(&frames, "thread/started").is_some(),
+        "activation still announces thread/started: {frames:?}"
+    );
+
+    // And the thread is now usable: a hot `skipHistory` resume answers again
+    // with the same config and still replays nothing.
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"thread/resume","params":{{"threadId":"{tid}","skipHistory":true}}}}"#
+    ))
+    .await;
+    let again = pump_until_response(&mut h, 5).await;
+    let second = again
+        .iter()
+        .find(|f| f.get("id") == Some(&serde_json::json!(5)))
+        .expect("the hot skipHistory resume must answer");
+    assert!(second.get("error").is_none(), "{second}");
+    assert_eq!(
+        second["result"]["permission_mode"],
+        serde_json::json!("yolo")
+    );
+
+    h.shutdown().await;
+}
+
+/// Control: without `skipHistory` the same cold thread still replays its items.
+///
+/// Pins that the new field is the *only* thing that suppresses the replay —
+/// existing clients keep the legacy behaviour byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_without_skip_history_still_replays_items() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    let tid = "cold-full-replay";
+    let history_ids = seed_cold_thread_with_history(dir.path(), tid, 5);
+
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"thread/resume","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+
+    let replayed = collect_replayed_items(&mut h, 4).await;
+    let replayed_ids: std::collections::HashSet<&str> =
+        replayed.iter().filter_map(item_id).collect();
+    for id in &history_ids {
+        assert!(
+            replayed_ids.contains(id.as_str()),
+            "a plain resume must still replay every item; {id} missing"
+        );
+    }
+
+    h.shutdown().await;
+}
+
+/// A hot `skipHistory` resume must never interrupt an in-flight turn.
+///
+/// The phone sends this on the first message; a user may have started a turn
+/// from another client moments earlier. Lazy activation is preparation, not
+/// navigation, so `interrupt_and_wait_for_persist` must not run (design §2.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_history_resume_does_not_interrupt_a_running_turn() {
+    let mut h = Harness::with_factory(build_slow_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"hi"}}]}}}}"#
+    ))
+    .await;
+    loop {
+        let v = h.read_value().await;
+        if v.get("method").and_then(|m| m.as_str()) == Some("turn/started") {
+            break;
+        }
+    }
+
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"thread/resume","params":{{"threadId":"{tid}","skipHistory":true}}}}"#
+    ))
+    .await;
+    // The slow provider streams item/delta continuously; find the response by id.
+    let mut resp = None;
+    for _ in 0..64 {
+        let v = h.read_value().await;
+        if v.get("id") == Some(&serde_json::json!(4)) {
+            resp = Some(v);
+            break;
+        }
+    }
+    let v = resp.expect("a hot skipHistory resume must respond");
+    assert!(v.get("error").is_none(), "skipHistory 已热不应出错: {v}");
+    assert_eq!(v["result"]["thread_id"], serde_json::json!(tid));
+
+    // If the resume had interrupted the turn, no further deltas would arrive.
+    let mut deltas_after = 0usize;
+    for _ in 0..40 {
+        let n = h.read_value().await;
+        match n.get("method").and_then(|m| m.as_str()) {
+            Some("item/delta") => {
+                deltas_after += 1;
+                if deltas_after >= 2 {
+                    break;
+                }
+            }
+            Some("turn/completed") => break,
+            _ => {}
+        }
+    }
+    assert!(
+        deltas_after >= 2,
+        "skipHistory 之后回合必须仍在跑（仍产生 item/delta），实际 {deltas_after} 段"
+    );
+    h.shutdown().await;
+}

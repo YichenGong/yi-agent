@@ -29,6 +29,13 @@ pub(crate) async fn handle(
             else {
                 return Ok(Flow::Continue);
             };
+            // 懒激活（手机端第二阶段）：只重建/复用运行环境，不回放历史。
+            // 缺省 false ⇒ 老客户端路径完全不变（设计 §2.2）。
+            let skip_history = req
+                .params
+                .get("skipHistory")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
             // Design §8:内存中的 thread 知道其权威 cwd,若目标目录已被删除,
             // 必须明确报错,而不是经 store_lookup 回退到 cfg.workdir(那会让
             // 后续 load 落空,退化成含混的 -32011,甚至悄悄换到别的目录)。
@@ -54,6 +61,53 @@ pub(crate) async fn handle(
             // 优先用内存中该 thread 的权威 store(与其 driver 共享 lock),
             // 冷 thread 才按全局索引 / cfg.workdir 定位,再从中载入历史。
             let thread_store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
+            // 已热 + `skipHistory`：只把当前配置回给调用方。
+            //
+            // 必须在 `interrupt_and_wait_for_persist` 之前：那条路径会中断在途
+            // turn，而懒激活是纯准备动作，绝不该打断用户正在跑的回合（设计
+            // §2.2「不打断」与 §4.4）。也不重放历史、不发 `thread/started`——
+            // 客户端本来就有这条会话。
+            if skip_history && let Some(existing) = state.threads.get(&thread_id) {
+                // 内存里的会话只带 cwd/model/yolo；其余三项在 meta 上。
+                let (model_ref, permission_mode, reasoning_effort, preserve_thinking) =
+                    match thread_store.read_meta(&thread_id) {
+                        Ok(Some(meta)) => (
+                            meta.model_ref,
+                            meta.permission_mode,
+                            meta.reasoning_effort,
+                            meta.preserve_thinking,
+                        ),
+                        // meta 读不出来不该让懒激活失败：用内存里能确定的值兜底。
+                        Ok(None) | Err(_) => (
+                            None,
+                            if existing.yolo.get() {
+                                crate::thread_store::ThreadMode::Yolo
+                            } else {
+                                crate::thread_store::ThreadMode::Normal
+                            },
+                            None,
+                            true,
+                        ),
+                    };
+                write_response(
+                    state.hub,
+                    state.client,
+                    ok_response(
+                        id,
+                        json!({
+                            "thread_id": existing.thread_id,
+                            "cwd": existing.cwd,
+                            "model": existing.model,
+                            "model_ref": model_ref,
+                            "permission_mode": permission_mode,
+                            "reasoning_effort": reasoning_effort,
+                            "preserve_thinking": preserve_thinking,
+                        }),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
             // 若该 thread 仍在内存且有活跃 turn,先请求中断,再等待 driver
             // 落盘完成,否则紧随 turn/completed 的 resume 会读到尚未写入
             // 的历史。详见 `interrupt_and_wait_for_persist`。
@@ -487,7 +541,7 @@ pub(crate) async fn handle(
             if let Some(reason) = delegation_error {
                 notify_delegation_unavailable(state.hub, &thread_id, reason).await?;
             }
-            if !history_first {
+            if !history_first && !skip_history {
                 // Legacy broadcast path: unchanged wire ordering and filtering.
                 replay_history(state, &thread_id, &mut loaded, None).await?;
             }
