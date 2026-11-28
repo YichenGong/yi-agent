@@ -19,12 +19,7 @@ export function DelegationWarningNotice({ warning }: DelegationWarningNoticeProp
 
   return (
     <div className="runtime-startup-notice" role="status" title={warning.detail}>
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <span className="runtime-startup-notice__text">{warning.message}</span>
-        {expanded && warning.detail && (
-          <code className="break-all font-mono text-[11px] opacity-80">{warning.detail}</code>
-        )}
-      </div>
+      <span className="runtime-startup-notice__text">{warning.message}</span>
       {warning.detail && (
         <button
           type="button"
@@ -34,6 +29,9 @@ export function DelegationWarningNotice({ warning }: DelegationWarningNoticeProp
         >
           {expanded ? "收起" : "详情"}
         </button>
+      )}
+      {expanded && warning.detail && (
+        <code className="block break-all font-mono text-[11px] opacity-80">{warning.detail}</code>
       )}
     </div>
   );
