@@ -733,6 +733,9 @@ pub(crate) fn thread_summary_json_with_status(
         "model_ref": m.model_ref,
         "created_at": m.created_at,
         "updated_at": m.updated_at,
+        // 侧栏排序键（用户最后一次输入时间）。客户端据此把相对时间显示与
+        // 服务端顺序对齐；`0` = 旧 meta，客户端须回落 `updated_at`。
+        "last_input_at": m.last_input_at,
         "title": m.title,
         "permission_mode": m.permission_mode,
         "pinned": m.pin_seq.is_some(),

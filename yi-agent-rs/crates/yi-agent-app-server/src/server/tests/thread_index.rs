@@ -3235,3 +3235,95 @@ fn collect_pinned_orders_by_last_input_inside_the_pinned_partition() {
         "pin_seq stays first, then last_input_at"
     );
 }
+
+/// 排序键必须随列表下发，否则客户端无法解释顺序、也无法把相对时间显示对齐。
+#[tokio::test(flavor = "multi_thread")]
+async fn list_all_reports_last_input_at() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    let listed = list_all(&mut h).await;
+    assert_eq!(
+        watermark_of(&listed, &tid, "last_input_at"),
+        0,
+        "a fresh thread has no user input yet: {listed}"
+    );
+
+    run_a_turn_and_wait_for_persist(&mut h, dir.path(), &tid, "hello").await;
+    let listed = list_all(&mut h).await;
+    assert!(
+        watermark_of(&listed, &tid, "last_input_at") > 0,
+        "a turn stamps the user's input time: {listed}"
+    );
+
+    h.shutdown().await;
+}
+
+/// 顺序也要经 wire 体现出来（不能只有字段、顺序还是旧的）。
+///
+/// 刻意**不**靠「跑两轮再比先后」：两轮间隔可能小于 `updated_at` 的毫秒精度，
+/// 那样新旧两种排序都会给出同一个结果，测试会恒真。这里直接落两条 meta，
+/// 让 `updated_at` 与 `last_input_at` 的先后**相反**，结论唯一确定。
+#[tokio::test(flavor = "multi_thread")]
+async fn list_all_orders_by_last_input_at() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // 让目录先进入工作区索引，`thread/listAll` 才会扫到它。
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let _ = start_thread(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let mk = |id: &str, updated: i64, input: i64| {
+        let m = crate::thread_store::ThreadMeta {
+            thread_id: id.to_string(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model: "m".into(),
+            created_at: 1,
+            updated_at: updated,
+            title: Some(id.to_string()),
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            preserve_thinking: true,
+            extra_roots: Vec::new(),
+            role: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: input,
+            forked_from: None,
+            sandbox_baseline: None,
+        };
+        store.create(&m).unwrap();
+    };
+    // `thread-old-input` 的 updated_at 更新（模型刚跑完），但用户早已不再说话；
+    // `thread-fresh-input` 的 updated_at 更旧，但用户刚刚说话 ⇒ 它必须排前。
+    mk("thread-old-input", 9_000, 1_000);
+    mk("thread-fresh-input", 5_000, 8_000);
+
+    let listed = list_all(&mut h).await;
+    let order: Vec<String> = listed["result"]["groups"]
+        .as_array()
+        .expect("thread/listAll must answer with groups")
+        .iter()
+        .flat_map(|g| g["threads"].as_array().cloned().unwrap_or_default())
+        .map(|t| t["thread_id"].as_str().unwrap().to_string())
+        .collect();
+    let pos = |id: &str| order.iter().position(|x| x == id).expect("listed");
+    assert!(
+        pos("thread-fresh-input") < pos("thread-old-input"),
+        "the thread with the newest user input must come first: {order:?}"
+    );
+
+    h.shutdown().await;
+}
