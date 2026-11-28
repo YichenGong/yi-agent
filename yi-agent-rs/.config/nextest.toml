@@ -108,6 +108,15 @@ test-group = 'spawn-heavy'
 filter = 'binary_id(yi-agent-app-server) and test(side_conversation::registry::tests::side_second_turn_is_accepted_after_the_first_completes)'
 test-group = 'spawn-heavy'
 
+# `two_concurrent_prepares_yield_one_runtime` 的等待预算是 240s（见测试里的
+# RACE_BUDGET 注释：它 fork 两个 sidecar，全量并跑时曾 90s 一帧未出）。default
+# 的 slow-timeout 是 60s x 3 = 180s，会在测试自己放弃之前把它杀掉，那样失败信息
+# 会变成「nextest terminated it」而不是测试断言，反而看不清原因。这里把该用例
+# 的终止阈值抬到 6 个周期（360s），仍在 RACE_BUDGET 之后，不掩盖真正的挂死。
+[[profile.default.overrides]]
+filter = 'test(two_concurrent_prepares_yield_one_runtime)'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
 [[profile.default.overrides]]
 filter = 'binary_id(yi-agent-lifecycle) and test(client::tests::a_refused_heartbeat_marks_the_lease_lost_without_retrying)'
 test-group = 'spawn-heavy'

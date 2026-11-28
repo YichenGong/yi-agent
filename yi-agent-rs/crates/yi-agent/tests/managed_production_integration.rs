@@ -50,6 +50,20 @@ use yi_agent_lifecycle::types::ArtifactIdentity;
 /// A managed start is allowed to take a while; it is not allowed to hang.
 const START_BUDGET: Duration = Duration::from_secs(90);
 
+/// Two concurrent prepares against one project, under a busy machine.
+///
+/// This is deliberately larger than [`START_BUDGET`]: the test forks *two*
+/// sidecars and waits for both to bring up one runtime, so it pays the bring-up
+/// cost twice while every other test binary on the host is also running.
+///
+/// Measured on the GitLab Mac mini (14 cores, 2026-11-28, 6954 tests in parallel):
+/// the sibling `view_image` tests went from under a second to 24–35 s in the same
+/// window, i.e. the host was oversubscribed by roughly 35x, and this test reached
+/// its 90 s budget without a single frame. Run alone it takes 3 s. 35 x 3 ≈ 105 s,
+/// so 90 s was simply under-provisioned for the contended case; 240 s leaves room
+/// for a worse window without weakening anything the test asserts.
+const RACE_BUDGET: Duration = Duration::from_secs(240);
+
 /// A quitting client must release inside this budget. The lease itself expires at
 /// 30 s, so a longer budget would let expiry produce the same observation and hide
 /// a release that never happened.
@@ -1875,8 +1889,8 @@ fn two_concurrent_prepares_yield_one_runtime() -> anyhow::Result<()> {
         "params": params()?,
     }))?;
 
-    let answer_a = read_until_id(&mut first, "race-a", START_BUDGET)?;
-    let answer_b = read_until_id(&mut second, "race-b", START_BUDGET)?;
+    let answer_a = read_until_id(&mut first, "race-a", RACE_BUDGET)?;
+    let answer_b = read_until_id(&mut second, "race-b", RACE_BUDGET)?;
     for (label, answer) in [("a", &answer_a), ("b", &answer_b)] {
         anyhow::ensure!(
             answer.get("error").is_none(),
