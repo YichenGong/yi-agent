@@ -462,6 +462,11 @@ pub(crate) enum SyncAction {
 /// 判定按优先级短路（spec §4.2）：不存在 → drop；epoch 不符 → full；
 /// 锚点缺失 → full；否则 none。返回的末位是服务端 epoch（`drop` 时 0），
 /// 免得调用方为写 `syncPlan` 的 `epoch` 字段再查一次库。
+///
+/// 生产路径已改走 [`plan_sync_lazy`]（epoch 不符时不该再去读 `.jsonl`），本函数
+/// 保留为「一次性算好两个值」的等价形状及其既有单测——那些测试钉的是**判定
+/// 优先级**本身，与查询时机无关，仍然有价值。
+#[allow(dead_code)]
 pub(crate) fn plan_sync(
     hints: &[SyncHint],
     server: &dyn Fn(&str) -> Option<(u64, bool)>,
@@ -484,6 +489,35 @@ pub(crate) fn plan_sync(
     }
     out
 }
+/// 与 [`plan_sync`] 同义，但把「服务端 epoch」与「锚点是否仍在」拆成两次惰性
+/// 查询，`has_anchor` **只在 epoch 一致时**才被调用。
+///
+/// 为什么要拆：`epoch` 不一致时客户端本来就要做全量，锚点是否还在无关紧要。
+/// 而在 `initialize` 的握手路径上，`has_anchor` 意味着打开并扫描该会话的
+/// `.jsonl`——一个已经确定要全量的会话完全不该付这笔 IO。`plan_sync` 做不到
+/// 这点，它的 `server` 闭包必须一次性算出 `(epoch, anchor_present)`。
+pub(crate) fn plan_sync_lazy(
+    hints: &[SyncHint],
+    server_epoch: &dyn Fn(&str) -> Option<u64>,
+    has_anchor: &dyn Fn(&str, &str) -> bool,
+) -> Vec<(String, SyncAction, &'static str, u64)> {
+    let mut out = Vec::with_capacity(hints.len());
+    for h in hints {
+        let (action, reason, epoch) = match server_epoch(&h.thread_id) {
+            None => (SyncAction::Drop, "deleted", 0),
+            Some(epoch) if epoch != h.content_epoch => (SyncAction::Full, "epoch_changed", epoch),
+            Some(epoch) => match h.last_item_id.as_deref() {
+                Some(anchor) if !has_anchor(&h.thread_id, anchor) => {
+                    (SyncAction::Full, "anchor_missing", epoch)
+                }
+                _ => (SyncAction::None, "match", epoch),
+            },
+        };
+        out.push((h.thread_id.clone(), action, reason, epoch));
+    }
+    out
+}
+
 /// 解析 `initialize` 的 `resumeHints`。上限 20 条（按 `cachedAt` 降序取，缺
 /// `cachedAt` 视为 0），超出截断——声明必须是"非常小的数据量"（spec §4.1）。
 /// 任何畸形条目静默跳过：声明是优化，不该让握手失败。
@@ -735,5 +769,55 @@ pub(crate) async fn require_thread_id(
             .await?;
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `plan_sync_lazy` 的核心收益：`epoch` 已经不一致时，客户端本来就要全量，
+    /// 再去打开 `.jsonl` 校验锚点纯属浪费 IO。用一个计数器把「没有调用」钉死，
+    /// 光断言动作是 `Full` 证明不了这一点（调用了也还是 `Full`）。
+    #[test]
+    fn plan_sync_lazy_skips_anchor_lookup_when_epoch_differs() {
+        let hints = vec![
+            SyncHint {
+                thread_id: "t-stale".into(),
+                content_epoch: 1,
+                last_item_id: Some("anchor-not-in-log".into()),
+            },
+            SyncHint {
+                thread_id: "t-ok".into(),
+                content_epoch: 7,
+                last_item_id: Some("anchor-1".into()),
+            },
+        ];
+        let calls = AtomicUsize::new(0);
+        let plan = plan_sync_lazy(
+            &hints,
+            &|id| match id {
+                "t-stale" => Some(9),
+                "t-ok" => Some(7),
+                _ => None,
+            },
+            &|id, anchor| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    id, "t-ok",
+                    "anchor lookup must only happen for matching epochs"
+                );
+                assert_eq!(anchor, "anchor-1");
+                true
+            },
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            plan[0],
+            ("t-stale".to_string(), SyncAction::Full, "epoch_changed", 9)
+        );
+        assert_eq!(plan[1], ("t-ok".to_string(), SyncAction::None, "match", 7));
     }
 }

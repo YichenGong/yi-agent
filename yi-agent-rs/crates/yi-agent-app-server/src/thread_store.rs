@@ -5,7 +5,7 @@
 //! - `<thread_id>.meta.json` 可变,整体原子重写
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -267,6 +267,26 @@ pub enum TurnLine {
         usage_total: Option<TurnUsage>,
         #[serde(default)]
         messages: Vec<Message>,
+    },
+}
+
+/// `.jsonl` 一行的**极轻量投影**：只解析出 item 的 `id`。
+///
+/// `contains_item_id` 只需要判断某个 id 在不在，不需要 message 正文、usage 或
+/// 工具调用参数。走完整的 `TurnLine` 会把整份历史反序列化进内存——20 条 hint
+/// 的握手对账上就是几十次全量解析，而这里每个 item 只留一个字符串。
+#[derive(serde::Deserialize)]
+struct IdOnlyItem {
+    id: Option<String>,
+}
+
+/// `TurnLine` 的 id-only 投影。tag 必须与落盘格式一致（`snake_case` 的 `turn`）。
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum IdOnlyTurnLine {
+    Turn {
+        #[serde(default)]
+        items: Vec<IdOnlyItem>,
     },
 }
 
@@ -1280,14 +1300,62 @@ impl ThreadStore {
     /// 读真实 `.jsonl` 而非信任 meta 的 `last_item_id` 冗余：冗余由
     /// `persist_and_finish_turn` 维护，`promote_partial` 不维护它，故它可能偏旧；
     /// 而「锚点是否仍在」是正确性判据，必须读权威来源。
+    ///
+    /// 但「读权威来源」不等于「整份反序列化」。这里逐行流式扫描、只投影出 item
+    /// 的 id，并先做**子串预筛**：不含目标串的行连 JSON 都不解析。命中即早退，
+    /// 内存只保留一行，不再是整份历史。语义与旧的 `read_log` 版本逐条等价——
+    /// 损坏行跳过、未提交的 `.partial.json` 兜底。
     pub fn contains_item_id(&self, id: &str, item_id: &str) -> io::Result<bool> {
         if !valid_id(id) {
             return Err(invalid_id(id));
         }
-        let (items, _, _, _) = self.read_log(id);
-        Ok(items
-            .iter()
-            .any(|it| crate::server::item_id(it) == Some(item_id)))
+        match std::fs::File::open(self.log_path(id)) {
+            Ok(file) => {
+                for line in io::BufReader::new(file).lines() {
+                    let line = match line {
+                        Ok(line) => line,
+                        // 读错误与旧实现等价：旧版把整个文件读成字符串，出错只是
+                        // 记 stderr 并当成空日志（`read_log` 的行为），故这里也
+                        // 停下扫描、走后面的 partial 兜底 + `false`。
+                        Err(e) => {
+                            eprintln!("[app-server] failed to read thread log ({id}): {e}");
+                            break;
+                        }
+                    };
+                    // 子串预筛：绝大多数行不含目标 id，省掉 JSON 解析。
+                    if !line.contains(item_id) {
+                        continue;
+                    }
+                    match serde_json::from_str::<IdOnlyTurnLine>(&line) {
+                        Ok(IdOnlyTurnLine::Turn { items }) => {
+                            if items.iter().any(|it| it.id.as_deref() == Some(item_id)) {
+                                return Ok(true);
+                            }
+                        }
+                        // 损坏行跳过（与 `read_log` 一致），绝不让一行坏数据
+                        // 把整次锚点判定带崩。
+                        Err(e) => {
+                            eprintln!("[app-server] skipping corrupt thread log line ({id}): {e}")
+                        }
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("[app-server] failed to read thread log ({id}): {e}"),
+        }
+        // 主日志未命中：未提交的 checkpoint 里的 item 仍算「在」，否则崩溃恢复
+        // 后客户端会被误判成锚点缺失而做一次没必要的全量。
+        Ok(self.read_partial(id).is_some_and(|partial| {
+            partial
+                .items
+                .iter()
+                .any(|it| crate::server::item_id(it) == Some(item_id))
+        }))
+    }
+
+    /// 该 thread 的主日志文件是否存在（用于无 meta 的极老会话兜底判定「还在」）。
+    pub fn log_exists(&self, id: &str) -> bool {
+        valid_id(id) && self.log_path(id).exists()
     }
 
     /// 写入会话的颜色标签（`None` = 清除）。
@@ -4871,6 +4939,92 @@ mod tests {
         // 客户端多补一次，也不同意为锚点仍在）。
         let (_d, s) = store();
         assert!(!s.contains_item_id("never-created", "a-1").unwrap());
+    }
+
+    #[test]
+    fn contains_item_id_does_not_false_positive_on_body_text() {
+        // 轻量扫描先做子串预筛再精确校验。正文里出现别的 item id **字符串**
+        // 时若只靠子串就判命中，客户端会被骗成「锚点仍在」而漏掉一次全量。
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![Item::UserMessage {
+                    id: "msg-1".into(),
+                    text: "mentioning item-999 in text".into(),
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                }],
+                vec![],
+            ),
+        )
+        .unwrap();
+
+        assert!(s.contains_item_id("thread-a", "msg-1").unwrap());
+        assert!(
+            !s.contains_item_id("thread-a", "item-999").unwrap(),
+            "an id-shaped substring in a message body is not an item id"
+        );
+    }
+
+    #[test]
+    fn contains_item_id_skips_corrupt_lines_and_finds_partial() {
+        // 两条等价性判据：损坏行只是被跳过（不许中断扫描），未提交的
+        // `.partial.json` 里的 item 仍算「在」（崩溃恢复后锚点不该被判缺失）。
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![Item::AgentMessage {
+                    id: "a-1".into(),
+                    text: "hi".into(),
+                }],
+                vec![],
+            ),
+        )
+        .unwrap();
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(s.log_path("thread-a"))
+            .unwrap();
+        log.write_all(b"{ not json\n").unwrap();
+        drop(log);
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![Item::AgentMessage {
+                    id: "a-2".into(),
+                    text: "after the corrupt line".into(),
+                }],
+                vec![],
+            ),
+        )
+        .unwrap();
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-pending".into(),
+                items: vec![Item::AgentMessage {
+                    id: "p-1".into(),
+                    text: "pending".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(s.contains_item_id("thread-a", "a-1").unwrap());
+        assert!(
+            s.contains_item_id("thread-a", "a-2").unwrap(),
+            "a corrupt line must not abort the scan"
+        );
+        assert!(
+            s.contains_item_id("thread-a", "p-1").unwrap(),
+            "an uncommitted partial must still count as present"
+        );
+        assert!(!s.contains_item_id("thread-a", "nope").unwrap());
     }
 
     #[test]

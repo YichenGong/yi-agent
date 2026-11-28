@@ -4,6 +4,7 @@
 
 pub(crate) mod notifications;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,10 +47,11 @@ use crate::server::{
     DRIVER_TICK, EVICT_IDLE_AFTER, LEAD_LOOP_SENDER, LEAD_TICK, POWER_TICK, ProcessWatch,
     RuntimeAttachments, ServeLauncher, SyncAction, TraceWatch, TurnEvent, attached_runtimes,
     decision_label, driver_tick, err_response, evict_idle_runtimes, lead_tick_once, ok_response,
-    parse_resume_hints, plan_sync, resolve_lead_target, route_client_response,
+    parse_resume_hints, plan_sync_lazy, resolve_lead_target, route_client_response,
     settle_pending_lead_replies, store_lookup, take_changed_digests, write_notification,
     write_response,
 };
+use crate::thread_store::ThreadMeta;
 pub(crate) mod scoped;
 pub(crate) mod stdio;
 
@@ -1031,29 +1033,87 @@ where
                         // 新增往返——initialize 是连上那一刻必发的帧。仅手机端会带
                         // `resumeHints`；桌面/老客户端不带 ⇒ 空 plan，零回归。
                         let hints = parse_resume_hints(req.params.get("resumeHints"));
-                        let by_id = |id: &str| {
+                        let hint_anchors: HashMap<String, Option<String>> = hints
+                            .iter()
+                            .map(|h| (h.thread_id.clone(), h.last_item_id.clone()))
+                            .collect();
+                        // 定位每条 hint 的 store 必须在这里做：`threads` / `workspaces`
+                        // / `cfg` 是主循环的借用，进不了 `spawn_blocking`。先快照成
+                        // 拥有所有权的 `Arc<ThreadStore>`，之后整段对账就能整体挪出
+                        // 主循环——20 条 hint 的磁盘 IO 不再堵住 `turn/interrupt`。
+                        let stores_by_id: HashMap<String, Arc<crate::thread_store::ThreadStore>> =
                             hints
                                 .iter()
-                                .find(|h| h.thread_id == id)
-                                .and_then(|h| h.last_item_id.as_deref())
+                                .map(|h| {
+                                    (
+                                        h.thread_id.clone(),
+                                        store_lookup(&threads, &workspaces, &cfg, &h.thread_id),
+                                    )
+                                })
+                                .collect();
+                        // 空 hints（桌面端、老客户端）不启动 task：省掉一次
+                        // `spawn_blocking` 的调度与 await，握手帧形状也保持不变。
+                        let plan = if hints.is_empty() {
+                            Vec::new()
+                        } else {
+                            tokio::task::spawn_blocking(move || {
+                                // 每条 thread 本轮只读一次 meta：`server_epoch` 与
+                                // `has_anchor` 都要它，重复读等于白付一次盘。用
+                                // `RefCell` 而不是 `let mut`：`plan_sync_lazy` 的两个
+                                // 闭包是 `Fn`（不拿 `&mut`），共享缓存只能走内部可变性。
+                                let metas: RefCell<HashMap<String, Option<ThreadMeta>>> =
+                                    RefCell::new(HashMap::new());
+                                let meta_of = |id: &str| -> Option<ThreadMeta> {
+                                    if let Some(hit) = metas.borrow().get(id) {
+                                        return hit.clone();
+                                    }
+                                    let read = stores_by_id
+                                        .get(id)
+                                        .and_then(|s| s.read_meta(id).ok().flatten());
+                                    metas.borrow_mut().insert(id.to_string(), read.clone());
+                                    read
+                                };
+                                plan_sync_lazy(
+                                    &hints,
+                                    // 有 meta ⇒ 它的 epoch 就是权威值（握手只读几百
+                                    // 字节）。没有 meta 但日志还在 ⇒ 无 meta 的极老
+                                    // 会话，按 epoch 0 处理，别误判成「已删除」。
+                                    &|id| match meta_of(id) {
+                                        Some(meta) => Some(meta.content_epoch),
+                                        None => stores_by_id
+                                            .get(id)
+                                            .filter(|s| s.log_exists(id))
+                                            .map(|_| 0),
+                                    },
+                                    // 锚点校验：`last_item_id` 由正常回合落盘维护，命中
+                                    // 即说明锚点就是最新落盘项——直接判定「仍在」，
+                                    // 一个字节的 `.jsonl` 都不用读。未命中再流式轻扫。
+                                    // 读失败按「仍在」处理（与旧实现一致）：宁可让
+                                    // 客户端少做一次全量，也不要因一次 IO 抖动误判失效。
+                                    &|id, anchor| {
+                                        if meta_of(id).and_then(|m| m.last_item_id).as_deref()
+                                            == Some(anchor)
+                                        {
+                                            return true;
+                                        }
+                                        match hint_anchors.get(id) {
+                                            Some(Some(_)) => stores_by_id
+                                                .get(id)
+                                                .map(|s| {
+                                                    s.contains_item_id(id, anchor).unwrap_or(true)
+                                                })
+                                                .unwrap_or(true),
+                                            // hint 的锚点为 null（该会话从未有过 item）：
+                                            // 视为「仍在」。把「还没有内容」当成「锚点
+                                            // 缺失」会平白触发一次全量。
+                                            _ => true,
+                                        }
+                                    },
+                                )
+                            })
+                            .await
+                            .unwrap_or_default()
                         };
-                        let plan = plan_sync(&hints, &|id| {
-                            // 定位该 thread 的 store：内存里的 thread 用它自己的
-                            // （与 driver 共享锁），冷 thread 走全局索引。
-                            let store = store_lookup(&threads, &workspaces, &cfg, id);
-                            let loaded = store.load(id).ok().flatten()?;
-                            // 锚点校验读真实 jsonl（`contains_item_id`），不信任 meta
-                            // 的 `last_item_id` 冗余。仅在 hint 真的带了 `lastItemId`
-                            // 时才查盘；hint 的锚点为 null（该会话从未有过 item）时
-                            // 视为"仍在"——否则会把"还没有内容"误判成"锚点缺失"而
-                            // 平白触发一次全量。读失败同样按"仍在"处理：宁可让客户端
-                            // 少做一次全量，也不要因一次 IO 抖动误判为失效。
-                            let anchor_present = match by_id(id) {
-                                Some(anchor) => store.contains_item_id(id, anchor).unwrap_or(true),
-                                None => true,
-                            };
-                            Some((loaded.meta.content_epoch, anchor_present))
-                        });
                         let sync_plan: Vec<serde_json::Value> = plan
                             .into_iter()
                             .map(|(thread_id, action, reason, epoch)| {
