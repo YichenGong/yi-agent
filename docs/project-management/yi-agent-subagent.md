@@ -171,7 +171,7 @@ non_git_read_only_child` / `non_git_coding_child_is_refused_without_a_queued_row
   `session_spawn_always_available_unregistered_turn_close_failure_does_not_lock_out_next_turn`、
   `session_spawn_always_available_rejected_close_does_not_block_next_prepare`
   （`tests/attach_delegation.rs`；第 1、3、4 条覆盖传输断连 / 登记失败补偿 / 拒绝回执三条路径且在把闸门加回去时变红，第 2 条覆盖 `TurnSlot` 端到端恢复）；验证
-  `cargo nextest run --all-features -p yi-agent-subagent`（285 passed）—
+  `cargo nextest run --all-features -p yi-agent-subagent`（298 passed）—
   [spec](../superpowers/specs/2026-11-28-remove-unconfirmed-turn-gate-design.md) ·
   [plan](../superpowers/plans/2026-11-28-remove-unconfirmed-turn-gate.md)
 
