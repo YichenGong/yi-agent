@@ -751,9 +751,14 @@ async fn side_second_turn_is_accepted_after_the_first_completes() {
     // `yi-agent-runtime/src/side_conversation/runner.rs:47`) 等核心任务 join
     // 完，`finish()` 也必须等这次 join 才发布 `Completed`。原来只给 2s，比产品
     // 允许的收尾时间还短，于是宿主机稍有负载就误报失败——实测未改动的 main 上
-    // 10 次里 4 次失败，窗口放到 6s 后 10/10 通过。这里取 10s 留一倍余量；
-    // 断言强度不变，仍然要求本轮确实收尾。
-    const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    // 10 次里 4 次失败，窗口放到 6s 后 10/10 通过。
+    //
+    // 10s 仍然不够。GitLab 的 ci-push 会把 6954 条测试一起跑（Mac mini / 14 核 /
+    // 负载约 8.75），这条在 10.05s 到期时仍未 idle，单跑只要 0.868s。也就是说
+    // 这里等的是「调度」而不是「逻辑」：真实的 5s join 加上排队，10s 余量被吃掉。
+    // 取 30s（产品的 6 倍）。断言强度不变：仍要求本轮确实收尾，真没收尾的话
+    // 30s 到期照样失败。
+    const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     let deadline = std::time::Instant::now() + IDLE_WAIT;
     let mut idle = false;
     while std::time::Instant::now() < deadline {
