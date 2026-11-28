@@ -33,11 +33,13 @@ import {
 import {
   COLUMN_ORDER,
   COLUMN_TITLES,
+  DONE_COLLAPSED_LIMIT,
   type KanbanCard,
   type KanbanMergeBlock,
   boardColumns,
   parseMergeBlock,
   toCards,
+  visibleDoneCards,
 } from "../lib/kanbanColumns";
 import type { RpcCall } from "../lib/rpcCall";
 
@@ -211,6 +213,12 @@ export function ProjectKanban({
   const [actionError, setActionError] = useState<string | null>(null);
   /** 一次在线解锁正在进行：挡住重复点击。 */
   const [recovering, setRecovering] = useState(false);
+  /**
+   * 「已完成」列是否展开。看板上的终态卡只增不减，全量铺开会把整块看板拉得
+   * 很长；默认只留最新 {@link DONE_COLLAPSED_LIMIT} 张，其余藏在一个按钮后面。
+   * 展开态不持久化：切项目或重开看板都回到折叠。
+   */
+  const [doneExpanded, setDoneExpanded] = useState(false);
 
   /**
    * 当前绑定的项目。异步应答回来时用它校验「项目还没被切走」——否则 A 项目的
@@ -220,10 +228,13 @@ export function ProjectKanban({
   projectRef.current = project;
 
   // 换项目就清掉上一个项目的在途标记与错误条：它们只对旧项目有意义。
+  // 「已完成」的展开态也一并收掉：新项目该从折叠态开始，而不是继承上一个项目
+  // 的展开动作。
   useEffect(() => {
     setPendingCards({});
     setActionError(null);
     setRecovering(false);
+    setDoneExpanded(false);
   }, [project]);
 
   // 看板开关关掉时也清一遍，避免开关重开后先闪一条旧错误。
@@ -232,8 +243,17 @@ export function ProjectKanban({
       setPendingCards({});
       setActionError(null);
       setRecovering(false);
+      setDoneExpanded(false);
     }
   }, [enabled]);
+
+  // 已完成卡缩容到不超过折叠上限时，自动归回折叠态，避免后续重新超过上限时
+  // 沿用旧的展开状态。
+  useEffect(() => {
+    if (columns.done.length <= DONE_COLLAPSED_LIMIT) {
+      setDoneExpanded(false);
+    }
+  }, [columns.done.length]);
 
   /** 把动作结果收敛成一句可读的话；`ok` 返回 null（没有错误）。 */
   const resultError = useCallback(
@@ -532,48 +552,71 @@ export function ProjectKanban({
               />
             )}
             <div className="grid grid-cols-4 gap-3">
-              {COLUMN_ORDER.map((column) => (
-                <div
-                  key={column}
-                  className="flex min-h-36 min-w-0 flex-col rounded-md border border-line bg-raised/30 p-2.5"
-                >
-                  <div className="mb-2 flex items-baseline justify-between text-xs font-medium text-fg-muted">
-                    <span>
-                      {COLUMN_TITLES[column]} ({columns[column].length})
-                    </span>
-                  </div>
-                  {columns[column].length === 0 ? (
-                    <p className="py-4 text-center text-xs text-fg-muted">暂无任务</p>
-                  ) : (
-                    <ul className="space-y-1.5">
-                      {columns[column].map((card) => (
-                        <li
-                          key={card.id}
-                          className="rounded border border-line bg-surface px-2 py-1.5 text-xs"
-                        >
-                          {/*
-                            标题单独一个按钮：整张卡外面不能是按钮，否则合并 /
-                            取消排队这些按钮会嵌在里面（非法的 <button> 嵌套）。
-                          */}
+              {COLUMN_ORDER.map((column) => {
+                const allCards = columns[column];
+                // 只有「已完成」列折叠：其余三列是活的队列，越少越好，藏起来
+                // 反而误事。列头计数始终给总数，折叠只影响列表里画几张。
+                const isDone = column === "done";
+                const shownCards = isDone
+                  ? visibleDoneCards(allCards, doneExpanded)
+                  : allCards;
+                const hiddenCount = isDone
+                  ? Math.max(0, allCards.length - DONE_COLLAPSED_LIMIT)
+                  : 0;
+                return (
+                  <div
+                    key={column}
+                    className="flex min-h-36 min-w-0 flex-col rounded-md border border-line bg-raised/30 p-2.5"
+                  >
+                    <div className="mb-2 flex items-baseline justify-between text-xs font-medium text-fg-muted">
+                      <span>
+                        {COLUMN_TITLES[column]} ({allCards.length})
+                      </span>
+                    </div>
+                    {allCards.length === 0 ? (
+                      <p className="py-4 text-center text-xs text-fg-muted">暂无任务</p>
+                    ) : (
+                      <>
+                        <ul className="space-y-1.5">
+                          {shownCards.map((card) => (
+                            <li
+                              key={card.id}
+                              className="rounded border border-line bg-surface px-2 py-1.5 text-xs"
+                            >
+                              {/*
+                                标题单独一个按钮：整张卡外面不能是按钮，否则合并 /
+                                取消排队这些按钮会嵌在里面（非法的 <button> 嵌套）。
+                              */}
+                              <button
+                                type="button"
+                                disabled={!card.threadId || !onOpenThread}
+                                onClick={() =>
+                                  card.threadId && onOpenThread?.(card.threadId)
+                                }
+                                className="w-full truncate text-left text-xs hover:underline disabled:cursor-default disabled:no-underline"
+                                title={card.title}
+                              >
+                                {card.title}
+                                {card.stale ? " · 已失联" : ""}
+                              </button>
+                              {renderCardActions(card)}
+                            </li>
+                          ))}
+                        </ul>
+                        {hiddenCount > 0 && (
                           <button
                             type="button"
-                            disabled={!card.threadId || !onOpenThread}
-                            onClick={() =>
-                              card.threadId && onOpenThread?.(card.threadId)
-                            }
-                            className="w-full truncate text-left text-xs hover:underline disabled:cursor-default disabled:no-underline"
-                            title={card.title}
+                            onClick={() => setDoneExpanded((prev) => !prev)}
+                            className="mt-2 w-full rounded border border-line px-2 py-1 text-center text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
                           >
-                            {card.title}
-                            {card.stale ? " · 已失联" : ""}
+                            {doneExpanded ? "收起" : `展开其余 ${hiddenCount} 张`}
                           </button>
-                          {renderCardActions(card)}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              ))}
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

@@ -600,4 +600,149 @@ describe("ProjectKanban", () => {
       screen.queryByRole("button", { name: "转为待处理并解锁" }),
     ).toBeNull();
   });
+
+  it("已完成列超过 10 张时默认只展示最新 10 张，可展开全部并收起", async () => {
+    // 故意按旧到新顺序传入，验证界面展示的是最新完成的 10 张（#12..#3）。
+    const doneCards = Array.from({ length: 12 }, (_, i) => {
+      const n = i + 1;
+      const minute = String(n).padStart(2, "0");
+      return {
+        id: `d-${n}`,
+        title: `已完成卡 #${n}`,
+        state: "done",
+        terminal_at: `2026-11-29T10:${minute}:00+08:00`,
+      };
+    });
+    const call = boardWith(doneCards);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    // 列头与顶部计数始终反映总数 12。
+    expect(await screen.findByText("已完成 (12)")).toBeTruthy();
+    expect(screen.getByText("12 张卡")).toBeTruthy();
+
+    // 默认展示最新 10 张（#12 到 #3），最早的 #1、#2 被折叠。
+    expect(screen.getByText("已完成卡 #12")).toBeTruthy();
+    expect(screen.getByText("已完成卡 #3")).toBeTruthy();
+    expect(screen.queryByText("已完成卡 #2")).toBeNull();
+    expect(screen.queryByText("已完成卡 #1")).toBeNull();
+
+    // 点击展开其余 2 张 → 全部 12 张可见，按钮变为「收起」。
+    fireEvent.click(screen.getByRole("button", { name: "展开其余 2 张" }));
+    expect(screen.getByText("已完成卡 #2")).toBeTruthy();
+    expect(screen.getByText("已完成卡 #1")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /展开其余/ })).toBeNull();
+
+    // 再次点击「收起」→ 回到最新 10 张。
+    fireEvent.click(screen.getByRole("button", { name: "收起" }));
+    expect(screen.getByText("已完成卡 #12")).toBeTruthy();
+    expect(screen.queryByText("已完成卡 #1")).toBeNull();
+    expect(screen.getByRole("button", { name: "展开其余 2 张" })).toBeTruthy();
+  });
+
+  it("已完成列不超过 10 张时不显示展开/收起按钮", async () => {
+    const doneCards = Array.from({ length: 10 }, (_, i) => ({
+      id: `d-${i + 1}`,
+      title: `已完成卡 #${i + 1}`,
+      state: "done",
+    }));
+    const call = boardWith(doneCards);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("已完成 (10)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /展开其余/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "收起" })).toBeNull();
+  });
+
+  it("切换项目后已完成列重置为折叠态", async () => {
+    const makeDone = (prefix: string) =>
+      Array.from({ length: 11 }, (_, i) => ({
+        id: `${prefix}-${i + 1}`,
+        title: `${prefix} 卡 #${i + 1}`,
+        state: "done",
+        terminal_at: `2026-11-29T10:${String(i + 1).padStart(2, "0")}:00+08:00`,
+      }));
+    const call = vi
+      .fn()
+      .mockImplementation(async (_method: string, params: unknown) => {
+        const project = (params as { project?: string })?.project;
+        return {
+          state: "ok",
+          board: { cards: makeDone(project === "/proj/b" ? "B" : "A") },
+        };
+      });
+
+    const { rerender } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "展开其余 1 张" }));
+    expect(screen.getByText("A 卡 #1")).toBeTruthy();
+
+    rerender(<ProjectKanban enabled project="/proj/b" call={call} />);
+    expect(await screen.findByText("B 卡 #11")).toBeTruthy();
+    expect(screen.queryByText("B 卡 #1")).toBeNull();
+    expect(screen.getByRole("button", { name: "展开其余 1 张" })).toBeTruthy();
+  });
+
+  it("关闭并重新打开看板后已完成列重置为折叠态", async () => {
+    const doneCards = Array.from({ length: 11 }, (_, i) => ({
+      id: `d-${i + 1}`,
+      title: `已完成卡 #${i + 1}`,
+      state: "done",
+      terminal_at: `2026-11-29T10:${String(i + 1).padStart(2, "0")}:00+08:00`,
+    }));
+    const call = boardWith(doneCards);
+
+    const { rerender } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "展开其余 1 张" }));
+    expect(screen.getByText("已完成卡 #1")).toBeTruthy();
+
+    rerender(<ProjectKanban enabled={false} project="/proj/a" call={call} />);
+    rerender(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("已完成卡 #11")).toBeTruthy();
+    expect(screen.queryByText("已完成卡 #1")).toBeNull();
+    expect(screen.getByRole("button", { name: "展开其余 1 张" })).toBeTruthy();
+  });
+
+  it("已完成列缩容至不超过 10 张再增至超过 10 张时回到折叠态", async () => {
+    vi.useFakeTimers();
+    const makeDone = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: `d-${i + 1}`,
+        title: `已完成卡 #${i + 1}`,
+        state: "done",
+        terminal_at: `2026-11-29T10:${String(i + 1).padStart(2, "0")}:00+08:00`,
+      }));
+    let currentCount = 11;
+    const call = vi.fn().mockImplementation(async () => ({
+      state: "ok",
+      board: { cards: makeDone(currentCount) },
+    }));
+
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "展开其余 1 张" }));
+    expect(screen.getByText("已完成卡 #1")).toBeTruthy();
+
+    // 缩容到 5 张后下一轮轮询：按钮消失，展开态自动重置。
+    currentCount = 5;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByText("已完成 (5)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "收起" })).toBeNull();
+
+    // 再次增至 11 张后下一轮轮询：应回到默认折叠态。
+    currentCount = 11;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByText("已完成 (11)")).toBeTruthy();
+    expect(screen.queryByText("已完成卡 #1")).toBeNull();
+    expect(screen.getByRole("button", { name: "展开其余 1 张" })).toBeTruthy();
+  });
 });
