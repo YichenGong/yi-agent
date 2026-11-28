@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const { spawnSync } = require('node:child_process');
+
 const {
   shouldRun,
   resolveNpmBinDir,
@@ -14,6 +16,18 @@ const {
   pickWritableCandidateDir,
   run,
 } = require('./link-bin.js');
+
+const LINK_BIN = path.resolve(__dirname, 'link-bin.js');
+
+// Run the real entry point (`require.main === module` path) in a child process so
+// the exit-0 invariant — the task's single hard constraint — is actually guarded.
+function spawnLinkBin(env, extraNodeArgs = [], cwd) {
+  return spawnSync(
+    process.execPath,
+    [...extraNodeArgs, LINK_BIN],
+    { encoding: 'utf8', env, cwd: cwd || path.dirname(LINK_BIN) }
+  );
+}
 
 function makeTempDir(prefix = 'yi-agent-link-bin-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -301,6 +315,60 @@ test('run: silently skips when no writable candidate dir exists in PATH', () => 
     });
 
     assert.equal(res.action, 'skipped');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- exit-0 invariant: spawn the real entry point, never fail `npm install` ---
+
+test('invariant: non-global install exits 0 with no output', () => {
+  const root = makeTempDir();
+  try {
+    const env = { ...process.env };
+    delete env.npm_config_global;
+    delete env.npm_config_prefix;
+    const res = spawnLinkBin(env, [], root);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    assert.equal(res.stderr, '');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('invariant: injected internal failure exits 0 and warns on stderr', () => {
+  const root = makeTempDir();
+  try {
+    const { prefix, pkgDir } = setupFakeNpmPrefix(root);
+    const home = path.join(root, 'home');
+    const localBin = path.join(home, '.local', 'bin');
+    fs.mkdirSync(localBin, { recursive: true });
+
+    // Preload forces `run()` to reach ensureSymlink (no existing yi-agent on PATH)
+    // and then throw there, exercising main()'s catch-and-warn path.
+    const preload = path.join(root, 'break-symlink.js');
+    fs.writeFileSync(
+      preload,
+      "'use strict';\n" +
+        "const fs = require('fs');\n" +
+        "fs.symlinkSync = () => { throw new Error('injected symlink failure'); };\n" +
+        "fs.renameSync = () => { throw new Error('injected rename failure'); };\n"
+    );
+
+    const env = {
+      ...process.env,
+      npm_config_global: 'true',
+      npm_config_prefix: prefix,
+      PATH: localBin,
+      HOME: home,
+    };
+    const res = spawnLinkBin(env, ['-r', preload], root);
+
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    assert.match(res.stderr, /PATH link skipped/);
+    assert.match(res.stderr, /injected symlink failure/);
+    // Nothing was written into the candidate dir (the symlink threw).
+    assert.equal(fs.existsSync(path.join(localBin, 'yi-agent')), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

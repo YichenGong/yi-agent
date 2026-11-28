@@ -4,9 +4,14 @@
 // Invariant: NEVER exit non-zero. Any failure here must not break CLI installation.
 'use strict';
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
+// Bare specifiers, not `node:fs` etc.: this file runs as a postinstall on whatever
+// Node the user has, and package.json declares `engines.node >= 14`. The `node:`
+// protocol needs >= 14.18, and a throw here happens at module load — before
+// main()'s try/catch — which would fail `npm install`. Bare requires load on every
+// supported Node. entry.js uses bare requires for the same reason.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const BIN_NAME = 'yi-agent';
 const NPM_PKG_MARKER = `${path.sep}@yi-agent${path.sep}yi-agent`;
