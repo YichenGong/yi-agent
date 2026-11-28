@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::protocol::{RequestEnvelope, RequestId, RpcError};
+use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
-use crate::server::{err_response, ok_response, write_response};
+use crate::server::{err_response, ok_response, write_notification, write_response};
 
 /// 处理本域的一个 RPC 请求。
 ///
@@ -137,7 +137,10 @@ pub(crate) async fn handle(
                                 state.client,
                                 ok_response(id, json!({ "path": value })),
                             )
-                            .await?
+                            .await?;
+                            // 另一端要多出一个项目组，只能靠重拉列表得知。
+                            let _ =
+                                write_notification(state.hub, &Notification::ListChanged {}).await;
                         }
                         Err(e) => {
                             write_response(
@@ -171,7 +174,11 @@ pub(crate) async fn handle(
             let key = std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
             match state.workspaces.remove(&key) {
                 Ok(()) => {
-                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?
+                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    // 另一端少一个项目组。`remove` 幂等（目录本就不在索引里也回
+                    // `Ok(())`），故这里可能多发一次「重拉」——代价只是一次廉价
+                    // 扫描，换来的是「移除后原地不动的另一台设备也收敛」。
+                    let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
                 Err(e) => {
                     write_response(

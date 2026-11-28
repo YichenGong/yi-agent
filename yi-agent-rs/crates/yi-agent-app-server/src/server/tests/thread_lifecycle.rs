@@ -1700,7 +1700,8 @@ async fn thread_ops_target_thread_cwd_not_global_workdir() {
         "params": { "path": d_dir.to_string_lossy() },
     });
     h.send(&remove.to_string()).await;
-    let v = h.read_value().await;
+    // 成功后会跟一条 `thread/listChanged` 广播，故按 id 等响应帧。
+    let v = read_response(&mut h, 3).await;
     assert_eq!(v["id"], 3);
     assert!(
         v.get("error").is_none(),
@@ -1712,7 +1713,8 @@ async fn thread_ops_target_thread_cwd_not_global_workdir() {
         r#"{{"jsonrpc":"2.0","id":4,"method":"thread/rename","params":{{"threadId":"{tid}","title":"scoped"}}}}"#
     ))
     .await;
-    let v = h.read_value().await;
+    // 成功后会跟一条 `thread/titleChanged` 广播，故按 id 等响应帧。
+    let v = read_response(&mut h, 4).await;
     assert_eq!(v["id"], 4);
     assert!(v.get("error").is_none(), "rename must succeed: {v}");
 
@@ -1731,7 +1733,8 @@ async fn thread_ops_target_thread_cwd_not_global_workdir() {
         r#"{{"jsonrpc":"2.0","id":5,"method":"thread/delete","params":{{"threadId":"{tid}"}}}}"#
     ))
     .await;
-    let v = h.read_value().await;
+    // 成功后会跟一条 `thread/listChanged` 广播，故按 id 等响应帧。
+    let v = read_response(&mut h, 5).await;
     assert_eq!(v["id"], 5);
     assert!(v.get("error").is_none(), "delete must succeed: {v}");
     assert!(

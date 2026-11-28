@@ -530,6 +530,16 @@ pub enum Notification {
     /// 恰好匹配「列表要实时」。
     #[serde(rename = "thread/groupsChanged")]
     GroupsChanged { workspace: String },
+    /// 会话列表**结构**发生变化（删除、分叉、置顶/重排、工作区增删）。
+    ///
+    /// 与 `thread/groupsChanged` 同族：它描述的是整份列表的结构，不属于任何一条
+    /// 会话，故 `thread_key()` 为 `None`。与 `thread/titleChanged`、
+    /// `thread/tagChanged` 的「就地落笔」不同，这里没有比整份列表更小的权威值
+    /// （谁能看见哪一行取决于分组、置顶区与工作区集合），故只作为「该重拉了」的
+    /// 提示，客户端收到后重拉 `thread/listAll`；而 `Delivery::List` 恒推，恰好
+    /// 匹配「远端订阅客户端也必须立刻看到」。
+    #[serde(rename = "thread/listChanged")]
+    ListChanged {},
     /// 非致命运行期告知（通道回退 / effort 降级），状态栏级一行提示。
     ///
     /// 与 `turn/retry` 同为**内容层**（按 thread 路由）：它描述的是某条会话这一次
@@ -785,6 +795,7 @@ impl Notification {
             | Notification::TagNamesUpdated { .. }
             | Notification::ModelCapabilitiesChanged { .. }
             | Notification::GroupsChanged { .. }
+            | Notification::ListChanged {}
             | Notification::Error { .. } => None,
         }
     }
@@ -820,6 +831,7 @@ impl Notification {
             | Notification::TitleChanged { .. }
             | Notification::TagChanged { .. }
             | Notification::GroupsChanged { .. }
+            | Notification::ListChanged {}
             | Notification::ReadStateChanged { .. }
             | Notification::TurnCompleted { .. } => Delivery::List,
             Notification::UiSettingsUpdated { .. }
@@ -1761,6 +1773,22 @@ mod tests {
         let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
         assert_eq!(v["method"], "thread/groupsChanged");
         assert_eq!(v["params"]["workspace"], "/p");
+        assert_eq!(n.delivery(), Delivery::List);
+        assert_eq!(n.thread_key(), None);
+    }
+
+    /// 列表结构变更通知的 wire 形状：`thread/listChanged`，参数为空对象。
+    ///
+    /// 它与 `thread/groupsChanged` 同形：不带 thread_id（它描述的是整份列表的
+    /// 结构，不属于任何一条会话），故 `thread_key()` 为 `None`；但必须在列表层
+    /// 恒推——远端订阅客户端只订阅寥寥几条暖会话，若按内容层过滤，别的客户端
+    /// 删除/分叉/置顶后这边永远收不到信号。
+    #[test]
+    fn list_changed_notification_is_list_delivery_with_no_thread_key() {
+        let n = Notification::ListChanged {};
+        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
+        assert_eq!(v["method"], "thread/listChanged");
+        assert_eq!(v["params"], serde_json::json!({}));
         assert_eq!(n.delivery(), Delivery::List);
         assert_eq!(n.thread_key(), None);
     }

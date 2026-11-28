@@ -571,3 +571,25 @@ describe("ThreadView pagination and runtime state", () => {
     expect(s.view("a").oldestItemId).toBe("i-9");
   });
 });
+
+describe("applyNotification: list-level notifications without a thread_id", () => {
+  it("swallows thread/listChanged instead of falling through to the current view", () => {
+    // 服务端在删除/分叉/置顶/重排/工作区增删之后广播这条帧，它**不带** thread_id
+    // （改的是整份列表的结构）。App 另有分支重拉 `thread/listAll`；store 只负责
+    // 别把它漏进下面的兜底分支——那里会按 `n.params.thread_id` 取会话，而这个
+    // 变体没有该字段，等于往 `undefined` 这个假会话里写正文。
+    const s = new ThreadStore();
+    s.view("t1");
+
+    const changed = s.applyNotification({
+      method: "thread/listChanged",
+      params: {},
+    } as Notification);
+
+    expect(changed).toBe(false);
+    // 关键判据：兜底分支会 `this.view(undefined)` **凭空造出一个会话**。它一旦
+    // 出现在 `ids()` 里，App 的列表/切会话逻辑就会面对一个 id 为 undefined 的
+    // 幽灵行。返回值 false 两种实现都满足，故必须断言这一点才抓得住漏写。
+    expect(s.ids()).toEqual(["t1"]);
+  });
+});

@@ -145,31 +145,54 @@ export function useSessionState({
     writeListCache(localStorage, groups, pinned, currentId, DESKTOP_THREAD_LIST_CACHE_KEY);
   }, [groups, pinned, currentId, cacheLocal]);
 
-  const refreshThreads = async (): Promise<WorkspaceGroup[] | null> => {
+  // 同一个客户端上正在飞的 `thread/listAll` 请求（只合并并发中的请求，不跨
+  // 客户端复用）。发起端在写 RPC 返回后自己会调一次 `refreshThreads()`，紧接着
+  // 服务端广播的 `thread/listChanged` 又会触发一次——两条撞在一起时直接复用同一
+  // 个在飞 promise，只发一次 RPC，同时避免后回来的旧响应覆盖新列表。
+  // 如果当前请求已结束，下一次调用正常发新请求（不会用旧快照挡住真正的二次变更）。
+  const inFlightRefreshRef = useRef<{
+    client: RpcClient;
+    promise: Promise<WorkspaceGroup[] | null>;
+  } | null>(null);
+
+  const refreshThreads = (): Promise<WorkspaceGroup[] | null> => {
     const c = rpc();
-    if (!c) return null;
-    try {
-      const r = await c.request<{ groups: WorkspaceGroup[]; pinned?: ThreadSummary[] }>(
-        "thread/listAll",
-        {},
-      );
-      // A late list belongs to the connection that requested it, not whichever
-      // host is active now. Never render or persist another host's response.
-      if (rpc() !== c) return null;
-      setGroups(r.groups);
-      setPinned(r.pinned ?? []);
-      // seed 喂全集：置顶项仍在分组里，所以不会漏；store 的视图与侧栏的分区
-      // 划分无关（状态徽章、未读点都按 thread_id 查 store）。
-      store.seed(r.groups.flatMap((g) => g.threads));
-      if (isRemoteClient()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId);
-      else if (cacheLocal?.()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId, DESKTOP_THREAD_LIST_CACHE_KEY);
-      return r.groups;
-    } catch {
-      // 列表刷新失败不打断对话。返回 null 表示"未知":调用方必须把 null
-      // 当作未知处理,不得回退成 normal。注意权限模式不会因此自动恢复——
-      // 它保持未知,直到下一次切换线程时重新从 listAll 回读。
-      return null;
+    if (!c) return Promise.resolve(null);
+    if (inFlightRefreshRef.current?.client === c) {
+      return inFlightRefreshRef.current.promise;
     }
+    const promise = (async (): Promise<WorkspaceGroup[] | null> => {
+      try {
+        const r = await c.request<{ groups: WorkspaceGroup[]; pinned?: ThreadSummary[] }>(
+          "thread/listAll",
+          {},
+        );
+        // A late list belongs to the connection that requested it, not whichever
+        // host is active now. Never render or persist another host's response.
+        if (rpc() !== c) return null;
+        setGroups(r.groups);
+        setPinned(r.pinned ?? []);
+        // seed 喂全集：置顶项仍在分组里，所以不会漏；store 的视图与侧栏的分区
+        // 划分无关（状态徽章、未读点都按 thread_id 查 store）。
+        store.seed(r.groups.flatMap((g) => g.threads));
+        if (isRemoteClient()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId);
+        else if (cacheLocal?.()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId, DESKTOP_THREAD_LIST_CACHE_KEY);
+        return r.groups;
+      } catch {
+        // 列表刷新失败不打断对话。返回 null 表示"未知":调用方必须把 null
+        // 当作未知处理,不得回退成 normal。注意权限模式不会因此自动恢复——
+        // 它保持未知,直到下一次切换线程时重新从 listAll 回读。
+        return null;
+      }
+    })();
+    const entry = { client: c, promise };
+    inFlightRefreshRef.current = entry;
+    void promise.finally(() => {
+      if (inFlightRefreshRef.current === entry) {
+        inFlightRefreshRef.current = null;
+      }
+    });
+    return promise;
   };
 
   const refreshWorkspaces = async () => {

@@ -451,12 +451,14 @@ async fn workspace_add_list_remove_round_trip() {
     let add = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"workspace/add",
         "params":{"path": cwd.to_string_lossy()}});
     h.send(&add.to_string()).await;
-    let v = h.read_value().await;
+    // `workspace/add` / `remove` 成功后会跟一条 `thread/listChanged` 广播，故按 id
+    // 等响应帧，而不是「读下一帧」。
+    let v = read_response(&mut h, 2).await;
     assert_eq!(v["result"]["path"], cwd.to_string_lossy().to_string());
 
     h.send(r#"{"jsonrpc":"2.0","id":3,"method":"workspace/list","params":{}}"#)
         .await;
-    let v = h.read_value().await;
+    let v = read_response(&mut h, 3).await;
     assert_eq!(
         v["result"]["workspaces"][0]["path"],
         cwd.to_string_lossy().to_string()
@@ -466,12 +468,12 @@ async fn workspace_add_list_remove_round_trip() {
     let rm = serde_json::json!({"jsonrpc":"2.0","id":4,"method":"workspace/remove",
         "params":{"path": cwd.to_string_lossy()}});
     h.send(&rm.to_string()).await;
-    let v = h.read_value().await;
+    let v = read_response(&mut h, 4).await;
     assert!(v.get("result").is_some());
 
     h.send(r#"{"jsonrpc":"2.0","id":5,"method":"workspace/list","params":{}}"#)
         .await;
-    let v = h.read_value().await;
+    let v = read_response(&mut h, 5).await;
     assert_eq!(
         v["result"]["workspaces"].as_array().unwrap().len(),
         0,
@@ -490,7 +492,8 @@ async fn workspace_list_marks_missing_directory() {
     let add = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"workspace/add",
         "params":{"path": cwd.to_string_lossy()}});
     h.send(&add.to_string()).await;
-    let v = h.read_value().await;
+    // 成功后会跟一条 `thread/listChanged` 广播，故按 id 等响应帧。
+    let v = read_response(&mut h, 2).await;
     assert_eq!(v["result"]["path"], cwd.to_string_lossy().to_string());
 
     // 目录在磁盘上消失后,索引仍保留该条目,但 list 必须标记 exists=false。
@@ -498,7 +501,7 @@ async fn workspace_list_marks_missing_directory() {
 
     h.send(r#"{"jsonrpc":"2.0","id":3,"method":"workspace/list","params":{}}"#)
         .await;
-    let v = h.read_value().await;
+    let v = read_response(&mut h, 3).await;
     assert_eq!(
         v["result"]["workspaces"][0]["path"],
         cwd.to_string_lossy().to_string()
@@ -520,7 +523,8 @@ async fn workspace_remove_accepts_alternate_path() {
     let add = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"workspace/add",
         "params":{"path": cwd.to_string_lossy()}});
     h.send(&add.to_string()).await;
-    let v = h.read_value().await;
+    // 成功后会跟一条 `thread/listChanged` 广播，故按 id 等响应帧。
+    let v = read_response(&mut h, 2).await;
     assert_eq!(v["result"]["path"], cwd.to_string_lossy().to_string());
 
     // 用与存储值不同、但 canonicalize 后等价的路径 remove,必须命中同一条目。
@@ -532,12 +536,12 @@ async fn workspace_remove_accepts_alternate_path() {
     let rm = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"workspace/remove",
         "params":{"path": alternate}});
     h.send(&rm.to_string()).await;
-    let v = h.read_value().await;
+    let v = read_response(&mut h, 3).await;
     assert!(v.get("result").is_some(), "remove must succeed: {v}");
 
     h.send(r#"{"jsonrpc":"2.0","id":4,"method":"workspace/list","params":{}}"#)
         .await;
-    let v = h.read_value().await;
+    let v = read_response(&mut h, 4).await;
     assert_eq!(
         v["result"]["workspaces"].as_array().unwrap().len(),
         0,
@@ -1333,7 +1337,8 @@ async fn thread_delete_removes_files_and_unknown_is_error() {
         r#"{{"jsonrpc":"2.0","id":3,"method":"thread/delete","params":{{"threadId":"{tid}"}}}}"#
     ))
     .await;
-    let v = h.read_value().await;
+    // 删除成功后会跟着一条 `thread/listChanged` 广播，故按 id 等响应帧。
+    let v = read_response(&mut h, 3).await;
     assert!(v.get("error").is_none(), "delete must succeed: {v}");
     assert!(
         !dir.path()
@@ -1348,7 +1353,7 @@ async fn thread_delete_removes_files_and_unknown_is_error() {
         r#"{{"jsonrpc":"2.0","id":4,"method":"thread/delete","params":{{"threadId":"{tid}"}}}}"#
     ))
     .await;
-    let v = h.read_value().await;
+    let v = read_response(&mut h, 4).await;
     assert_eq!(v["error"]["code"], -32011);
     h.shutdown().await;
 }
@@ -3172,4 +3177,204 @@ fn a_forwarded_cause_never_carries_the_capability() {
         rendered.contains("root-1"),
         "redaction must not cost the fields that make the message useful: {rendered}"
     );
+}
+
+/// 等待某条响应帧，把**中途读到的**通知原样收集并按需断言。
+///
+/// `read_response` 只返回匹配 id 的那一帧，途中的通知被丢掉；这里需要「响应之后
+/// 到了哪条通知」，又不能让顺序变成「先读通知再读响应」（服务端先 `write_response`
+/// 再广播，顺序本身就是要钉住的契约）。故只收集、不重排。
+async fn read_response_collecting(
+    h: &mut Harness,
+    want: u64,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let mut seen = Vec::new();
+    for _ in 0..64 {
+        let v = h.read_value().await;
+        if v.get("id") == Some(&serde_json::json!(want)) {
+            return (v, seen);
+        }
+        seen.push(v);
+    }
+    panic!("no response frame for id {want}");
+}
+
+fn methods_of(frames: &[serde_json::Value]) -> Vec<String> {
+    frames
+        .iter()
+        .filter_map(|v| v.get("method").and_then(|m| m.as_str()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 列表层变更必须广播给**所有**客户端（含 `Feed::Only(...)` 的远端订阅端）。
+///
+/// 这条测试是「手机端删除/分叉/置顶后另一端看不到」那个 bug 的回归锁：七个写路径
+/// 缺通知时，发起端靠自己的 `refreshThreads()` 照旧正确，故只有从**旁路客户端**
+/// 的视角断言才抓得到——本用例的每条断言都读 `h.client_r`，也就是与发起请求的
+/// 客户端不同的那条连接。
+#[tokio::test(flavor = "multi_thread")]
+async fn list_mutation_rpcs_broadcast_notifications_to_clients() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_cfg(cfg).await;
+    let tid = start_thread(&mut h).await;
+
+    // ① thread/rename → thread/titleChanged（就地更新，不必重拉列表）。
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":21,"method":"thread/rename","params":{{"threadId":"{tid}","title":"改名后"}}}}"#
+    ))
+    .await;
+    let (renamed, seen) = read_response_collecting(&mut h, 21).await;
+    assert!(
+        renamed.get("error").is_none(),
+        "rename must succeed: {renamed}"
+    );
+    // 顺序契约：广播在 `write_response` **之后**。响应帧之前的帧里若已出现
+    // `thread/titleChanged`，说明广播被挪到了应答之前，客户端可能先看到新标题
+    // 再收到「rename 成功」，失败路径的语义就变了。
+    assert!(
+        !methods_of(&seen).contains(&"thread/titleChanged".to_string()),
+        "the broadcast must follow the response frame: {seen:?}"
+    );
+    let title_changed = read_notification(&mut h, "thread/titleChanged").await;
+    assert_eq!(title_changed["params"]["thread_id"], tid.as_str());
+    assert_eq!(title_changed["params"]["title"], "改名后");
+
+    // ② thread/setPinned → thread/listChanged。
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":22,"method":"thread/setPinned","params":{{"threadId":"{tid}","pinned":true}}}}"#
+    ))
+    .await;
+    let (pinned, _) = read_response_collecting(&mut h, 22).await;
+    assert!(
+        pinned.get("error").is_none(),
+        "setPinned must succeed: {pinned}"
+    );
+    read_notification(&mut h, "thread/listChanged").await;
+
+    // ③ thread/reorderPinned（必须恰为全部置顶项）→ thread/listChanged。
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":23,"method":"thread/reorderPinned","params":{{"threadIds":["{tid}"]}}}}"#
+    ))
+    .await;
+    let (reordered, _) = read_response_collecting(&mut h, 23).await;
+    assert!(
+        reordered.get("error").is_none(),
+        "reorderPinned must succeed: {reordered}"
+    );
+    read_notification(&mut h, "thread/listChanged").await;
+
+    // ④ thread/fork → thread/listChanged（另一端点立刻拉出新分叉会话）。
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":24,"method":"thread/fork","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+    let (forked, _) = read_response_collecting(&mut h, 24).await;
+    assert!(forked.get("error").is_none(), "fork must succeed: {forked}");
+    read_notification(&mut h, "thread/listChanged").await;
+
+    // ⑤ workspace/add → thread/listChanged（另一端多出一个项目组）。
+    let other = tempfile::TempDir::new().unwrap();
+    let other_path = other.path().canonicalize().unwrap();
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":25,"method":"workspace/add","params":{{"path":"{}"}}}}"#,
+        other_path.display()
+    ))
+    .await;
+    let (added, _) = read_response_collecting(&mut h, 25).await;
+    assert!(
+        added.get("error").is_none(),
+        "workspace/add must succeed: {added}"
+    );
+    read_notification(&mut h, "thread/listChanged").await;
+
+    // ⑥ workspace/remove → thread/listChanged（另一端项目组消失）。
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":26,"method":"workspace/remove","params":{{"path":"{}"}}}}"#,
+        other_path.display()
+    ))
+    .await;
+    let (removed, _) = read_response_collecting(&mut h, 26).await;
+    assert!(
+        removed.get("error").is_none(),
+        "workspace/remove must succeed: {removed}"
+    );
+    read_notification(&mut h, "thread/listChanged").await;
+
+    // ⑦ thread/delete → thread/listChanged（另一方端的该行消失）。
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":27,"method":"thread/delete","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+    let (deleted, _) = read_response_collecting(&mut h, 27).await;
+    assert!(
+        deleted.get("error").is_none(),
+        "delete must succeed: {deleted}"
+    );
+    read_notification(&mut h, "thread/listChanged").await;
+
+    h.shutdown().await;
+}
+
+/// 两条**没有改动任何东西**的路径不得广播：`needs_confirmation` 与错误分支。
+///
+/// 没有这条负向断言，把广播放在 `needs_confirmation` 早返回之前也能让上面那条
+/// 测试全绿——可用户会看到「点了删除、列表先刷一遍、然后弹确认框」，被拒绝的
+/// 请求还会让所有端白拉一次 `thread/listAll`。
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_list_mutations_do_not_broadcast() {
+    let project_dir = tempfile::TempDir::new().unwrap();
+    let project = git_project(&project_dir.path().join("proj"));
+    let wt = git_kanban_worktree(&project, "card-1");
+    // 脏 worktree ⇒ 未 force 的删除必须走 needs_confirmation。
+    std::fs::write(wt.join("scratch.txt"), "wip").unwrap();
+    write_meta(
+        &wt,
+        "t-card",
+        "看板 · card-1",
+        Some(&project.to_string_lossy()),
+        Some("card-1"),
+    );
+
+    let mut h = Harness::new();
+    initialize(&mut h).await;
+    add_workspace(&mut h, 11, &wt.to_string_lossy()).await;
+
+    // ① needs_confirmation：真正删掉之前不能广播。
+    h.send(r#"{"jsonrpc":"2.0","id":31,"method":"thread/delete","params":{"threadId":"t-card"}}"#)
+        .await;
+    let (pending, _) = read_response_collecting(&mut h, 31).await;
+    assert_eq!(
+        pending["result"]["status"], "needs_confirmation",
+        "{pending}"
+    );
+
+    // ② workspace/remove 的错误分支：移除一个从未登记的目录是幂等成功的，
+    //    故这里用「加入一个不存在的目录」触发的 -32602 来代替——它同样什么都
+    //    没改，且必须在 `Ok(())` 分支之外。
+    h.send(r#"{"jsonrpc":"2.0","id":32,"method":"workspace/add","params":{"path":"/definitely/not/a/dir/xyz"}}"#)
+        .await;
+    let (rejected, _) = read_response_collecting(&mut h, 32).await;
+    assert!(
+        rejected.get("error").is_some(),
+        "must be rejected: {rejected}"
+    );
+
+    // 负等待：上面两条都读过响应帧了，此刻流里若还有帧，只能是**本不该有**的广播。
+    let mut leaked = Vec::new();
+    while let Some(v) = h
+        .try_read_value(std::time::Duration::from_millis(400))
+        .await
+    {
+        leaked.push(v);
+    }
+    assert!(
+        !methods_of(&leaked)
+            .iter()
+            .any(|m| m == "thread/listChanged"),
+        "rejected mutations must not broadcast thread/listChanged: {leaked:?}"
+    );
+    h.shutdown().await;
 }
