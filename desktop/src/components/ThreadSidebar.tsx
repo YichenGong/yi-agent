@@ -47,8 +47,12 @@ function unreadDotClass(status: TurnStatus): string {
  * 关键是不能编造数字——0 会被 `formatRelativeTime` 判为未知，旧实现则算出
  * 20758d（用户报的「20xxxd」）。
  */
-function sidebarAge(updatedAt: number): string {
-  const label = formatRelativeTime(updatedAt);
+function sidebarAge(t: ThreadSummary): string {
+  // 排序键与服务端一致：有输入时间就用它，否则回落 `updated_at`。
+  // 必须用 `||`：旧服务端不发该字段（undefined）与新服务端对旧 meta 发 0
+  // 都要回落，`??` 只处理前者。
+  const at = t.last_input_at || t.updated_at;
+  const label = formatRelativeTime(at);
   return label === RELATIVE_TIME_UNKNOWN ? "" : label;
 }
 
@@ -60,9 +64,9 @@ function sidebarAge(updatedAt: number): string {
  * 1. **Status flips** (running → awaiting_approval → running once per permission
  *    prompt): handled by rendering the *same* element in both states instead of
  *    two mutually exclusive ones.
- * 2. **Row reorders**: the sidebar list is server-sorted by `updated_at` desc, so
- *    whenever any thread's `updated_at` bumps (another thread finishes a turn,
- *    gets renamed, changes model, …) this row is *moved* in the DOM — React
+ * 2. **Row reorders**: the sidebar list is server-sorted by `last_input_at`
+ *    (falling back to `updated_at`) desc, so whenever another thread receives
+ *    user input this row is *moved* in the DOM — React
  *    applies a keyed reorder as `insertBefore` on a mounted node. A CSS animation
  *    restarts from `currentTime = 0` on any such move, which snaps the ring back
  *    to 12 o'clock: the visible "回退". Preserving the node's *identity* does not
@@ -735,7 +739,7 @@ export function ThreadSidebar({
    * A 组那批，B 组的成员不动——"拖出这个框"就是它字面的意思。
    *
    * 落点只看会话行，目录标题与空白处都不认（它们不是会话，当落点等于让用户猜）。
-   * 落点是哪一行也不影响结果：顺序仍由 `updated_at` 决定，本次不做排序。
+   * 落点是哪一行也不影响结果：顺序仍由服务端排序键（`last_input_at || updated_at`）决定，本次不做排序。
    */
   const dropOutOfGroup = () => {
     const ids = dragPayload;
@@ -855,7 +859,7 @@ export function ThreadSidebar({
   /**
    * 一个分组框：标题常显、描述只在展开时显示、成员缩进一档。
    *
-   * 框是**纯视图**：成员仍随服务端的 `updated_at` 排序，框本身没有自己的排序
+   * 框是**纯视图**：成员仍随服务端的排序键（`last_input_at || updated_at`）排序，框本身没有自己的排序
    * 状态（spec 明确不做手动排序），这样「记得住」靠的是位置稳定，而不是靠
    * 用户维护顺序。
    */
@@ -1197,7 +1201,7 @@ export function ThreadSidebar({
                   {t.title ?? "(untitled)"}
                 </div>
               </div>
-              <div className="text-xs text-fg-faint">{sidebarAge(t.updated_at)}</div>
+              <div className="text-xs text-fg-faint">{sidebarAge(t)}</div>
             </div>
             {un && !active && (
               <span
@@ -1479,7 +1483,7 @@ export function ThreadSidebar({
               {t.title ?? "(untitled)"}
             </div>
           </div>
-          <div className="text-xs text-fg-faint">{sidebarAge(t.updated_at)}</div>
+          <div className="text-xs text-fg-faint">{sidebarAge(t)}</div>
         </div>
         {un && !active && (
           <span

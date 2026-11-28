@@ -661,7 +661,16 @@ where
                 })
                 .await;
             return match send {
-                Ok(()) => Ok(target.thread_id),
+                Ok(()) => {
+                    // 组长热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
+                    if let Err(e) = session.store.mark_input(&target.thread_id) {
+                        eprintln!(
+                            "[app-server] failed to record last_input_at for {}: {e}",
+                            target.thread_id
+                        );
+                    }
+                    Ok(target.thread_id)
+                }
                 Err(_) => Err(anyhow::anyhow!("lead driver is gone")),
             };
         }

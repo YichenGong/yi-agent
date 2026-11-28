@@ -92,6 +92,14 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
 
 ## Features
 
+- [x] **侧栏会话列表按「用户最后一次输入时间」排序** — 设计见 [2026-11-28-thread-list-order-by-last-input-design.md](../superpowers/specs/2026-11-28-thread-list-order-by-last-input-design.md)，计划见 [同名 plan](../superpowers/plans/2026-11-28-thread-list-order-by-last-input.md)。根因：`updated_at` 在回合**结束**落盘时再刷一次，于是它实质是「模型最后输出时间」，列表按它降序就变成「发消息不跳、跑完才跳」。
+  - **新字段与唯一定义**：`ThreadMeta.last_input_at: i64`（`#[serde(default)]`，`0` = 旧 meta，`src/thread_store.rs` 紧随 `last_completed_at`）+ `ThreadMeta::sort_key()`（有输入时间用它，否则回落 `updated_at`，`src/thread_store.rs` 的 `impl ThreadMeta`）。**三处排序全部收敛到它**：`ThreadStore::list`、`ThreadMetaCache::list_dir`（`thread/listAll` 的真实路径——只改 `list()` 会让桌面主列表完全不变）、`collect_pinned` 第二键（`pin_seq` 仍第一优先）。
+  - **写入点**：`ThreadStore::mark_input(&self, id) -> io::Result<Option<i64>>` 取 `max(旧值, now)` 单调、**刻意不刷 `updated_at``；两处落盘——`prepare_turn_core`（占住 `active_turn_id` 之后、任何帧发出之前，覆盖 `turn/start` / 看板 `launch` / 组长冷启动）与 `turn/interject` 投递成功后（该路径不发 `turn/started`，只能靠服务端落盘）；组长热路径 `deliver_to_lead` 绕过 `prepare_turn_core`，单独补记。
+  - **刻意不动**：`updated_at` 的全部刷新点、`lead_loop` 活跃度判据、未读判定（`last_completed_at > last_read_at`）、`pin_seq` 优先。
+  - **wire**：`thread_summary_json_with_status` 增 `last_input_at`，`thread/list` / `thread/listAll` / `collect_pinned` 三条路径同时生效。
+  - 判据：`cd yi-agent-rs && cargo test -p yi-agent-app-server --lib -- thread_store::tests::list_ thread_store::tests::mark_input thread_store::tests::sort_key meta_cache::tests::list_dir_`；`cargo test -p yi-agent-app-server --lib -- turn_started_arrives_after_last_input_at a_finished_turn_does_not_bump_last_input_at interjecting_records_last_input_at list_all_reports_last_input_at collect_pinned_orders_by_last_input`。
+  - 已知连带效果（预期，非回归）：`lead_index::list_summaries` 直接调 `store.list()`，组长看到的「手下有谁」也随之按输入时间排序；看板跨 worktree 折拢的 `cards` 仍按目录顺序收集（本次不改该折拢结构）。
+
 - [x] Desktop `/side` 正文与失败反馈修复 — `src/side_conversation/registry.rs::turn_start` 在启动前准备 ledger/transcript，成功后提交并广播问题；`source.rs::read_cold_parent` 按父会话模型选择与当前清单解析完整 provider 配置，而非复制显示模型串。runtime 定向回归 90 passed、app-server 105 passed；同步 main 后前端全套 2390 passed。真实 CLI → React App → Chrome 及隔离原生 WKWebView 均已验收问题、流式回答、完成回答及安全失败提示。三次独立审查无桌面路径阻断项；代码已合入 main（修复 `17b0d199` / 合并 `11905c86`），提交前、固定合并提交及 main 上的完整 `just ci` 均退出 0，合并后审计成功联网更新；独立签名 App 的原生复验再次通过，正式 App 未部署。复验：`cargo test -p yi-agent-app-server --lib side_`；见 [回归记录](../testing/side-transcript-feedback-regression.md)。
 
 - [x] **长历史 WebSocket 出口有界背压** — `broadcast.rs::Broadcaster::broadcast_await` 对历史与关键通知并发等待客户端入队：本地出口保持可靠等待，WebSocket 最多等待 10 秒，持续停滞才摘除，并由 `ws.rs` 的连接检测关闭；实时逐字流策略不变。判据：`cd yi-agent-rs && cargo test -p yi-agent-app-server --lib a_critical_notification_survives_a_full_outbound_queue`（本地/WS 满队列后关键帧完整送达）、`cargo test -p yi-agent-app-server --lib a_stalled_ws_is_removed_after_fast_clients_receive_the_critical_frame`（快端先收到当前帧、慢端有界剔除）。长历史完整生效还需更新中继和手机前端，见 [升级说明](../../deploy/relay/README.md)。真机弱网验收尚未执行。

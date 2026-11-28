@@ -1423,6 +1423,57 @@ describe("App parallel threads", () => {
     expect(clients[0].requests.map((r) => r.method)).not.toContain("turn/interject");
   });
 
+  /**
+   * 发完消息立刻重排：不等 `turn/completed`，也不依赖 `running` 通知
+   * （`turn/interject` 时会话已在 running，不再重推）。
+   * 服务端在 `prepare_turn_core` / `turn/interject` 里就落了盘，响应返回时新顺序已可读。
+   */
+  it("re-lists threads right after a successful send", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    const listAllCount = () =>
+      clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+
+    const before = listAllCount();
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(true),
+    );
+    await waitFor(() => expect(listAllCount()).toBeGreaterThan(before));
+  });
+
+  it("does not re-list threads when send fails", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    // 两种送法都失败 ⇒ 走不到成功分支，故不该多拉一次列表。
+    state.rejectCode = { "turn/interject": -32013, "turn/start": -32012 };
+    const listAllCount = () =>
+      clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+
+    const before = listAllCount();
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "doomed" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+
+    // 两种送法都试过 ⇒ 发送彻底失败。此时再断言没有多拉列表：
+    // 用「两种请求都已发出」作为同步点，避免对异步 refreshThreads 竞态。
+    await waitFor(() => {
+      const methods = clients[0].requests.map((r) => r.method);
+      expect(methods).toContain("turn/start");
+      expect(methods).toContain("turn/interject");
+    });
+    // 草稿仍在（没被当成已发送清掉），进一步证明走的是失败分支。
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("doomed");
+    expect(listAllCount()).toBe(before);
+  });
+
   it("keeps each thread's unsent draft out of the others", async () => {
     state.threads = [
       { thread_id: "t1", title: "one", permission_mode: "normal" },

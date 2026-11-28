@@ -102,6 +102,13 @@
 
 ## Features
 
+### 侧栏按「用户最后一次输入时间」排序
+
+- [x] `ThreadSummary.last_input_at?: number | null`（`src/lib/protocol.ts`，紧随 `last_completed_at`）——**侧栏排序键**，`0`/缺失 = 旧服务端或旧 meta，必须回落 `updated_at`。回落**用 `||` 不用 `??`**：旧服务端不发字段是 `undefined`，新服务端对旧 meta 发数值 `0`，`??` 只处理前者（`desktop/src/components/ThreadSidebar.tsx` 的 `sidebarAge(t)`，两个调用点）。
+- [x] **两处列表刷新触发** — (a) `send` 成功分支即 `void sess.refreshThreads()`（`src/App.tsx`）：服务端在 `prepare_turn_core` / `turn/interject` 就落了盘，响应返回时新顺序已可读，且 `turn/interject` 时会话已在 running、不再重推 status；(b) `useNotificationRouter.ts` 把「**未知** thread + `running` ⇒ 重拉」放宽为「`running` ⇒ 重拉」，因为 `thread/status/updated` 是 `Delivery::List` 全端推送，能覆盖远端 `turn/start` 与看板/驱动轮（`turn/started` 按订阅过滤，覆盖不到）。**刻意不在 `turn/started` 上重复触发**（否则一次发送并发打出多余请求，且绝不能在 `turn/started` 上提前 return 跳过 `store.applyNotification`）。
+- 代价：本端 `turn/start` 时 (a)(b) 各触发一次，远端/驱动轮只触发 (b)；`thread/listAll` 走 `ThreadMetaCache`（按 `mtime+len` 命中），可接受。
+- 判据：`cd desktop && npx vitest run src/hooks/useNotificationRouter.test.ts src/components/ThreadSidebar.test.tsx src/App.test.tsx && npx tsc --noEmit`。
+
 ### 桌面 UI 截图 CLI（headless Chrome + CDP）
 
 - [x] 不依赖系统截图、puppeteer 或 sidecar 的 UI 截图工具 — `desktop/scripts/browser/shot.mjs`（`npm run shot`）。动态取端口起 Vite，再起 headless Chrome 走 CDP `Page.captureScreenshot`，产物落仓库根 `.artifacts/shots/`（已 gitignore），stdout 打印绝对路径。支持 `--page <fixture>` / `--url` / `--selector` / `--viewport WxH`（可逗号分隔多个）/ `--full-page` / `--probe` / `--wait-for` / `--settle` / `--out` / `--allow-blank`；零新增 npm 依赖（全为 `node:` 内置模块）。失败路径快速失败且不留文件：Chrome 缺失 0.49s 报 `chrome not found at <path> (set CHROME_BIN)`，不可达 `--url` 0.34s rc=1 报 `target URL unreachable`（此前会 rc=0 截下 Chrome 自己的错误页）。

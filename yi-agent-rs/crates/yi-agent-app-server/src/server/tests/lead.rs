@@ -74,6 +74,7 @@ fn only_the_lead_sees_the_memory_tools() {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
             role: None,
@@ -210,6 +211,7 @@ fn only_the_lead_sees_the_view_tools() {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         })
@@ -1214,6 +1216,7 @@ async fn a_lead_thread_never_calls_the_title_model_even_without_a_title() {
                 anchor_sha: None,
                 last_read_at: 0,
                 last_completed_at: 0,
+                last_input_at: 0,
                 forked_from: None,
                 sandbox_baseline: None,
                 extra_roots: Vec::new(),
@@ -1689,6 +1692,7 @@ fn the_lead_does_not_get_ask_lead() {
         anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
+        last_input_at: 0,
         forked_from: None,
         sandbox_baseline: None,
     };

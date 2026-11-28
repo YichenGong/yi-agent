@@ -77,7 +77,7 @@ impl ThreadMetaCache {
 
     /// 列出 `threads_dir` 下的全部 meta，语义与 `ThreadStore::list()` 逐字一致：
     /// 只认 `*.meta.json`、损坏文件打一行 stderr 后跳过、按
-    /// `(updated_at desc, thread_id asc)` 排序。
+    /// `(sort_key desc, thread_id asc)` 排序。
     ///
     /// 与 `list()` 的唯一差别是：未变更的文件直接复用缓存里的 `ThreadMeta`，
     /// 不打开文件、不反序列化。
@@ -184,8 +184,8 @@ impl ThreadMetaCache {
         }
 
         out.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.sort_key()
+                .cmp(&a.sort_key())
                 .then_with(|| a.thread_id.cmp(&b.thread_id))
         });
         Ok(out)
@@ -312,6 +312,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         }
@@ -358,6 +359,40 @@ mod tests {
         assert_eq!(ids(&metas), vec!["a-tie", "c-tie", "b-old"]);
         assert_eq!(metas[0].title.as_deref(), Some("tie-a"));
         assert_eq!(cache.disk_reads(), 3, "each meta file must be read once");
+    }
+
+    /// 写一份带 `last_input_at` 的 meta。复用 `meta()` 夹具，只覆盖该字段——
+    /// 不另造一份完整字面量，否则以后每加一个字段都要改两处。
+    fn write_meta_with_input(dir: &Path, id: &str, updated_at: i64, last_input_at: i64) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut m = meta(id, updated_at, id);
+        m.last_input_at = last_input_at;
+        std::fs::write(
+            dir.join(format!("{id}.meta.json")),
+            serde_json::to_vec(&m).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// `thread/listAll` 走这里，不走 `ThreadStore::list()`。
+    ///
+    /// 只改 `list()` 不改这里时，主列表顺序完全不变——这正是本设计要求
+    /// 三处排序收敛的原因。回退 `list_dir` 的 `sort_key()` 即红。
+    #[test]
+    fn list_dir_orders_by_last_input_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let threads = dir.path();
+        // a: updated_at 很新、输入很早；b: updated_at 很旧、输入很新。
+        write_meta_with_input(threads, "thread-a", 9_000, 1_000);
+        write_meta_with_input(threads, "thread-b", 5_000, 8_000);
+
+        let cache = ThreadMetaCache::new();
+        let metas = cache.list_dir(threads).unwrap();
+        assert_eq!(
+            ids(&metas),
+            vec!["thread-b", "thread-a"],
+            "the cached listing must use the same order as ThreadStore::list"
+        );
     }
 
     #[test]

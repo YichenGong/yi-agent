@@ -178,6 +178,16 @@ pub(crate) async fn handle(
                 .await?;
                 return Ok(Flow::Continue);
             }
+            // 中途追加也是「用户输入」：让这条会话立刻排到侧栏最前。
+            //
+            // 这条路径**不发 `turn/started`**（不开新轮，只是往在途回合里追加），
+            // 故前端那两处刷新触发都覆盖不到它——排序信号只能由服务端在这里落盘。
+            // 失败不写：`send` 已经失败说明 driver 不在了，这一句没有送达。
+            if let Some(session) = state.threads.get(&thread_id)
+                && let Err(e) = session.store.mark_input(&thread_id)
+            {
+                eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
+            }
             write_response(
                 state.hub,
                 state.client,

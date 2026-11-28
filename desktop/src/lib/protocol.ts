@@ -168,6 +168,14 @@ export interface ThreadSummary {
   last_read_at?: number | null;
   /** 最近一次**回合结束**的时间（epoch 毫秒）。`0` = 从未完成过回合。 */
   last_completed_at?: number | null;
+  /**
+   * 用户**最后一次输入**的时间（epoch 毫秒），**侧栏排序键**。
+   *
+   * 与 `updated_at` 分开：`updated_at` 实质是「模型最后输出时间」，而这一列
+   * 要回答的是「我最后一次跟它说话是什么时候」。`0` 或缺失 = 旧服务端/旧 meta，
+   * 必须回落 `updated_at`（用 `||`，不能用 `??`）。
+   */
+  last_input_at?: number | null;
 }
 
 /** Token 用量(前端归一化后)。`cacheWrite` = 写入 cache,`cacheRead` = 命中 cache。 */

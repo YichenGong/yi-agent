@@ -121,12 +121,13 @@ export function writeListCache(
 }
 
 /**
- * 按**全局 `updated_at` 降序**保留前 `LIST_CACHE_MAX_THREADS` 条非置顶会话。
+ * 按**全局排序键降序**（`last_input_at || updated_at`，与服务端 `sort_key()` 一致）
+ * 保留前 `LIST_CACHE_MAX_THREADS` 条非置顶会话。
  *
  * 为什么不能按 `groups` 的遍历顺序截断：服务端 `list()` 产出的是全局降序
- * （`thread_store.rs:459-463`），但装进 `groups` 后变成「按 workspace 分组、
+ * （`thread_store.rs`），但装进 `groups` 后变成「按 workspace 分组、
  * 组内各自降序」，组与组之间没有可比顺序。按遍历顺序砍会让排在后面的 workspace
- * 整块消失，哪怕它们刚更新过。
+ * 整块消失，哪怕它们刚有用户输入。
  *
  * `pinned` 不占限额，但它们的 id 必须计入保留集合：置顶项按约定仍留在各自分组
  * 的 `threads` 里，若不计入，某个「组内成员全是置顶」的分组会被判成空组而丢弃，
@@ -137,10 +138,11 @@ function capListCache(
   pinned: ThreadSummary[],
 ): { groups: WorkspaceGroup[]; truncated: boolean } {
   const keep = new Set(pinned.map((t) => t.thread_id));
+  const sortKey = (t: ThreadSummary) => t.last_input_at || t.updated_at;
   const candidates = groups
     .flatMap((g) => g.threads)
     .filter((t) => !t.pinned && !keep.has(t.thread_id))
-    .sort((a, b) => b.updated_at - a.updated_at);
+    .sort((a, b) => sortKey(b) - sortKey(a));
 
   let truncated = false;
   for (const t of candidates.slice(0, LIST_CACHE_MAX_THREADS)) keep.add(t.thread_id);

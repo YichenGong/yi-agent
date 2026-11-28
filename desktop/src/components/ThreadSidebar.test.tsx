@@ -2342,6 +2342,52 @@ describe("ThreadSidebar relative time", () => {
     });
     expect(container.textContent).toContain("5d");
   });
+
+  /**
+   * 排序键换成 `last_input_at` 之后，显示口径必须跟着换。
+   *
+   * 不换的话会出现「显示 1 分钟前的排在显示 5 分钟前的下面」——顺序与显示
+   * 自相矛盾，用户会认为排序坏了。回退 `sidebarAge(t.updated_at)` 即红。
+   */
+  it("prefers last_input_at for the row age", () => {
+    const now = Date.now();
+    const { container } = renderSidebar({
+      groups: [
+        {
+          workspace: "/work/projA",
+          exists: true,
+          threads: [
+            {
+              ...thread("1", "fresh", "/work/projA"),
+              // 模型 5 分钟前才收尾，但用户 1 分钟前说过话 ⇒ 显示 1m。
+              updated_at: now - 5 * 60_000,
+              last_input_at: now - 60_000,
+            },
+          ],
+        },
+      ],
+    });
+    expect(container.textContent).toContain("1m");
+    expect(container.textContent).not.toContain("5m");
+  });
+
+  it("falls back to updated_at when last_input_at is missing or zero", () => {
+    const now = Date.now();
+    const base = { ...thread("1", "legacy", "/work/projA"), updated_at: now - 5 * 60_000 };
+    const { container } = renderSidebar({
+      groups: [{ workspace: "/work/projA", exists: true, threads: [base] }],
+    });
+    expect(container.textContent).toContain("5m");
+    cleanup();
+
+    // 新服务端对旧 meta 发的是数值 0：`??` 不会回落，`||` 才会。
+    const { container: zero } = renderSidebar({
+      groups: [
+        { workspace: "/work/projA", exists: true, threads: [{ ...base, last_input_at: 0 }] },
+      ],
+    });
+    expect(zero.textContent).toContain("5m");
+  });
 });
 
 describe("ThreadSidebar reveal（侧栏外部导航）", () => {

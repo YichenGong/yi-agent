@@ -268,7 +268,7 @@ pub(crate) async fn prepare_turn_core(
     }
 
     // 占位(复制成功之后)。
-    {
+    let store = {
         let Some(session) = threads.get_mut(&thread_id) else {
             return Err(TurnPrepareError::UnknownThread(thread_id));
         };
@@ -276,6 +276,21 @@ pub(crate) async fn prepare_turn_core(
             return Err(TurnPrepareError::TurnInProgress(thread_id));
         }
         session.active_turn_id = Some(turn_id.clone());
+        Arc::clone(&session.store)
+    };
+    // 记录「用户最后一次输入」——侧栏排序键。
+    //
+    // **必须在这里**，有两个理由：
+    // 1. 本函数是 `turn/start`（RPC）、看板 `launch`、组长投递三条起轮路径的
+    //    唯一汇聚点；放在任何调用方都会漏掉另外两条。
+    // 2. 必须在占位**之后**：之前的所有失败返回（未知会话 / 撞上在跑的轮 /
+    //    附件或图片不可用）都不该算「用户输入有效」。占位之后到返回之间没有
+    //    任何失败点，故「占位成功 ⇔ 这一轮真的会起」。
+    //
+    // 同步落盘、且在所有帧发出之前完成，因此客户端收到 `turn/started` 再重拉
+    // 列表绝不读到旧顺序。写失败不阻断起轮（与 `touch` 同口径）。
+    if let Err(e) = store.mark_input(&thread_id) {
+        eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
     }
     let activate = pending_activation.get(&thread_id).cloned().flatten();
     // prompt 送进模型时带上附件清单;气泡文本仍是原话(见 `display_text`)。

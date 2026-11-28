@@ -131,6 +131,14 @@ pub struct ThreadMeta {
     /// 回合结束，不写本字段。
     #[serde(default)]
     pub last_completed_at: i64,
+    /// 用户**最后一次输入**的时间（epoch 毫秒）。`0` = 未知（本字段上线前的旧 meta）。
+    ///
+    /// 与 `updated_at` 分开记：`updated_at` 在回合**结束**落盘时也会刷新，故它实质是
+    /// 「模型最后输出时间」；而侧栏要的是「我最后一次跟它说话的时间」。两者在一轮里
+    /// 必然不同（结束晚于开始），这就是「发消息不跳、跑完才跳」的根因。
+    /// 旧 meta 缺字段读成 0，由 `sort_key()` 回落 `updated_at`（零迁移）。
+    #[serde(default)]
+    pub last_input_at: i64,
     /// 从哪个 thread fork 而来。**仅用于展示**，任何读取路径都不看它。
     ///
     /// 既有 meta 文件都没有这个字段。`Option<T>` 在 serde 里缺失即 `None`，
@@ -180,6 +188,21 @@ impl ThreadMeta {
     /// 新建会话）恒为 `false`——不能因为缺字段就让人凭空看到蓝点。
     pub fn is_unread(&self) -> bool {
         self.last_completed_at > self.last_read_at
+    }
+
+    /// 列表排序键。
+    ///
+    /// **全系统唯一**的列表顺序定义：`ThreadStore::list`、`ThreadMetaCache::list_dir`
+    /// 与 `collect_pinned` 都必须用它，缺一处就会有一条列表路径顺序不一致。
+    ///
+    /// 旧 meta 没有 `last_input_at`（= 0）时回落 `updated_at`，保证升级后既有会话的
+    /// 相对顺序不变——不能因为新增字段就让所有旧会话按 id 重排。
+    pub fn sort_key(&self) -> i64 {
+        if self.last_input_at > 0 {
+            self.last_input_at
+        } else {
+            self.updated_at
+        }
     }
 }
 
@@ -565,6 +588,10 @@ impl ThreadStore {
             anchor_sha: loaded.meta.anchor_sha.clone(),
             last_read_at: 0,
             last_completed_at: 0,
+            // 新会话的用户输入时间为空：策略同 `last_completed_at`——不继承源会话的
+            // 「最后一次说话」；在用户第一次对它说话前，`sort_key()` 会回落到
+            // `updated_at`（即 `now`），让刚 fork 出来的会话先排在最前便于立即找到。
+            last_input_at: 0,
         };
         // 路径重写与目录复制必须一起做：只复制不改引用，工具按旧路径读不到文件。
         rewrite_attachment_paths(&mut loaded, from, new_id);
@@ -1039,7 +1066,8 @@ impl ThreadStore {
         }))
     }
 
-    /// 列出所有 thread 的 meta,按 `updated_at` 降序。
+    /// 列出所有 thread 的 meta,按 [`ThreadMeta::sort_key`] 降序（用户最后一次输入
+    /// 时间;旧 meta 回落 `updated_at`）。
     ///
     /// 只读 `*.meta.json`;损坏的 meta 跳过并记 stderr。目录不存在视为空。
     pub fn list(&self) -> io::Result<Vec<ThreadMeta>> {
@@ -1063,8 +1091,8 @@ impl ThreadStore {
             }
         }
         out.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.sort_key()
+                .cmp(&a.sort_key())
                 .then_with(|| a.thread_id.cmp(&b.thread_id))
         });
         Ok(out)
@@ -1429,6 +1457,27 @@ impl ThreadStore {
             let advanced = next != meta.last_completed_at;
             meta.last_completed_at = next;
             new_value = meta.last_completed_at;
+            advanced
+        })?;
+        Ok(updated.map(|_| new_value))
+    }
+
+    /// 记录一次**用户输入**（回合开始或中途追加），返回写入后的值。
+    ///
+    /// 与 [`Self::mark_turn_completed`] 同口径：取 `max(旧值, now)`，故乱序调用、
+    /// 时钟回拨、同一轮的两条路径都走一遍，都不会让排序键倒退。
+    ///
+    /// 有意**不**刷新 `updated_at`：那个字段的语义是「会话最近活跃」，仍被
+    /// `lead_loop` 的唤醒判据与其它读取方使用，混合进来只会让两处语义都失真。
+    ///
+    /// 返回 `None` 表示 thread 不存在或 meta 不可读。
+    pub fn mark_input(&self, id: &str) -> io::Result<Option<i64>> {
+        let mut new_value = 0;
+        let updated = self.update_meta_with(id, |meta| {
+            let next = meta.last_input_at.max(now_millis());
+            let advanced = next != meta.last_input_at;
+            meta.last_input_at = next;
+            new_value = meta.last_input_at;
             advanced
         })?;
         Ok(updated.map(|_| new_value))
@@ -1848,6 +1897,7 @@ fn rebuild_meta(id: &str, log: &Path, messages: &[Message]) -> ThreadMeta {
         anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
+        last_input_at: 0,
         forked_from: None,
         sandbox_baseline: None,
     }
@@ -2058,6 +2108,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         }
@@ -2594,6 +2645,94 @@ mod tests {
         }
         let ids: Vec<String> = s.list().unwrap().into_iter().map(|m| m.thread_id).collect();
         assert_eq!(ids, vec!["thread-new", "thread-mid", "thread-old"]);
+    }
+
+    /// 核心判据：排序键是「用户最后一次输入」，不是 `updated_at`。
+    ///
+    /// 构造：A 的 `updated_at` 更晚（模型刚跑完），但用户更早跟它说话；
+    /// B 的 `updated_at` 更早，但用户刚刚跟它说话。用户视角 B 应该排前面。
+    /// 回退 `list()` 的 `sort_key()`（改回比 `updated_at`）即红。
+    #[test]
+    fn list_orders_by_last_input_at_not_updated_at() {
+        let (_d, s) = store();
+
+        let mut a = meta("thread-a");
+        a.updated_at = 9_000;
+        a.last_input_at = 1_000;
+        s.create(&a).unwrap();
+
+        let mut b = meta("thread-b");
+        b.updated_at = 5_000;
+        b.last_input_at = 8_000;
+        s.create(&b).unwrap();
+
+        let ids: Vec<String> = s.list().unwrap().into_iter().map(|m| m.thread_id).collect();
+        assert_eq!(
+            ids,
+            vec!["thread-b", "thread-a"],
+            "the thread the user spoke to most recently must come first"
+        );
+    }
+
+    /// 旧 meta（无 `last_input_at`）必须回落到 `updated_at`，升级不得重排。
+    ///
+    /// 两条都是 0；如果实现改成直接比 `last_input_at`，两者会退化成按
+    /// `thread_id` 排序，`thread-new`（updated_at 更大）就不再排第一 —— 即红。
+    #[test]
+    fn list_falls_back_to_updated_at_for_legacy_meta() {
+        let (_d, s) = store();
+        for (id, updated) in [("thread-old", 10), ("thread-new", 30)] {
+            let mut m = meta(id);
+            m.updated_at = updated;
+            m.last_input_at = 0;
+            s.create(&m).unwrap();
+        }
+        let ids: Vec<String> = s.list().unwrap().into_iter().map(|m| m.thread_id).collect();
+        assert_eq!(
+            ids,
+            vec!["thread-new", "thread-old"],
+            "legacy meta must keep the updated_at order"
+        );
+    }
+
+    #[test]
+    fn mark_input_is_monotonic_and_no_op_for_unknown_id() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+
+        let first = s.mark_input("thread-a").unwrap().expect("known thread");
+        assert!(first > 0, "an input stamp must be a real timestamp");
+
+        // 把盘上的值回拨到更早，再标记一次：必须取 max，不得倒退。
+        s.update_meta("thread-a", |m| m.last_input_at = first - 1_000)
+            .unwrap();
+        let second = s.mark_input("thread-a").unwrap().expect("known thread");
+        assert!(
+            second >= first,
+            "last_input_at must never move backwards: {second} < {first}"
+        );
+
+        // 未知 id：`Ok(None)`，且不得凭空造出 meta 文件。
+        assert!(s.mark_input("thread-missing").unwrap().is_none());
+        assert!(
+            !s.meta_path("thread-missing").exists(),
+            "marking an unknown thread must not create a meta file"
+        );
+    }
+
+    #[test]
+    fn sort_key_prefers_last_input_when_present() {
+        let mut m = meta("thread-a");
+        m.updated_at = 20;
+        m.last_input_at = 10;
+        assert_eq!(m.sort_key(), 10, "an input stamp outranks updated_at");
+
+        m.last_input_at = 0;
+        assert_eq!(
+            m.sort_key(),
+            20,
+            "legacy meta (no input stamp) falls back to updated_at"
+        );
     }
 
     #[test]
@@ -3888,6 +4027,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         }
@@ -4284,6 +4424,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         };
@@ -4338,6 +4479,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         };
@@ -4417,6 +4559,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         };
@@ -4546,6 +4689,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         };
@@ -4629,6 +4773,7 @@ mod tests {
                     anchor_sha: None,
                     last_read_at: 0,
                     last_completed_at: 0,
+                    last_input_at: 0,
                     forked_from: None,
                     sandbox_baseline: None,
                 })

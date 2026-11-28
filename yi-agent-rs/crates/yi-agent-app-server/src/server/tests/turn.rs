@@ -955,6 +955,7 @@ async fn toggling_preserve_off_persists_a_stripped_transcript() {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
             extra_roots: Vec::new(),
@@ -1074,6 +1075,7 @@ async fn a_turn_while_off_persists_without_credentials() {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
             extra_roots: Vec::new(),
@@ -1180,6 +1182,7 @@ async fn a_turn_with_default_retention_persists_the_session_verbatim() {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
             extra_roots: Vec::new(),
@@ -2115,6 +2118,7 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
             extra_roots: Vec::new(),
@@ -2233,6 +2237,7 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
             extra_roots: Vec::new(),
@@ -4567,4 +4572,160 @@ async fn dropping_a_writer_pause_resumes_the_original_session() {
         "early return must resume, not stop, the old writer"
     );
     assert!(threads.contains_key("t"));
+}
+
+/// **客户端收到 `turn/started` 时，`last_input_at` 必须已经在盘上。**
+///
+/// 这是「发完消息立刻重拉列表就能读到新顺序」的唯一保证：如果落盘点被挪到
+/// 响应之后、或挪到 driver 里，客户端收到 `turn/started` 再拉列表就会读到旧值，
+/// 侧栏于是要等下一轮才跳。把落盘从 `prepare_turn_core` 移到别处即红。
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_started_arrives_after_last_input_at_is_persisted() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 800, "method": "turn/start",
+            "params": { "threadId": tid, "input": [{ "type": "text", "text": "hello" }] },
+        })
+        .to_string(),
+    )
+    .await;
+
+    // 精确卡在 `turn/started` 到达的那一刻读磁盘——后面发生的任何写入都不算数。
+    let started = read_notification(&mut h, "turn/started").await;
+    assert_eq!(started["params"]["thread_id"].as_str(), Some(tid.as_str()));
+
+    let meta = read_meta(dir.path(), &tid);
+    assert!(
+        meta["last_input_at"].as_i64().unwrap_or(0) > 0,
+        "last_input_at must already be on disk when turn/started arrives: {meta}"
+    );
+
+    h.shutdown().await;
+}
+
+/// **回合结束的 `touch` 不得再推动排序键。**
+///
+/// 这是「钉住回合结束不再重排」的反向判据：排序键只在输入时刻写一次，
+/// 否则窗口长时间的会话仍会在跑完时跳回最前，正是要修的旧行为。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_turn_does_not_bump_last_input_at() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 810, "method": "turn/start",
+            "params": { "threadId": tid, "input": [{ "type": "text", "text": "hello" }] },
+        })
+        .to_string(),
+    )
+    .await;
+    let _ = read_notification(&mut h, "turn/started").await;
+    let at_input = read_meta(dir.path(), &tid)["last_input_at"]
+        .as_i64()
+        .expect("stamped at turn start");
+
+    // 同一轮继续读到 `turn/completed`，再轮询等落盘彻底完成——不能另起一轮
+    // （那会撞 `TurnInProgress`，且新的一轮本该再写一次排序键），也不用固定 sleep。
+    h.read_until_turn_completed().await;
+    let deadline = std::time::Instant::now() + EVENT_WAIT;
+    let after = loop {
+        let meta = read_meta(dir.path(), &tid);
+        if meta["last_completed_at"].as_i64().unwrap_or(0) > 0 {
+            break meta;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn must finish persisting last_completed_at within EVENT_WAIT: {meta}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(
+        after["last_input_at"].as_i64(),
+        Some(at_input),
+        "finishing a turn must not move the ordering key: {after}"
+    );
+
+    h.shutdown().await;
+}
+
+/// 中途追加也是「用户输入」，同样要把会话顶到最前。
+///
+/// `turn/interject` 不开新轮、不发 `turn/started` 也不重推 `running`，前端只靠 `send` 成功分支重拉；
+/// 它——只有服务端这个写入点能让它参与排序。删掉本次落盘即红。
+#[tokio::test(flavor = "multi_thread")]
+async fn interjecting_records_last_input_at() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let provider = Arc::new(GatedToolProvider {
+        conversation_calls: AtomicUsize::new(0),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        later_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    // `gated_lead_factory` 只做一件事：把 provider 包进
+    // `build_test_agent_with_provider`。名字带 lead 但逻辑与组长无关，直接复用，
+    // 不另写一个同形闭包。
+    let mut h = Harness::with_config(
+        cfg,
+        gated_lead_factory(Arc::clone(&provider)),
+        PERMISSION_TIMEOUT,
+    );
+    let tid = start_thread(&mut h).await;
+
+    // 起一轮并等它进到 provider 调用（即 `active_turn_id` 已占、turn 在跑）。
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 820, "method": "turn/start",
+            "params": { "threadId": tid, "input": [{ "type": "text", "text": "first" }] },
+        })
+        .to_string(),
+    )
+    .await;
+    let _ = read_notification(&mut h, "turn/started").await;
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the turn must reach the provider");
+
+    let before = read_meta(dir.path(), &tid)["last_input_at"]
+        .as_i64()
+        .expect("stamped by turn/start");
+    // 让时间戳确实能前进：毫秒精度下同一次 tick 内两次写入可能相等。
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 821, "method": "turn/interject",
+            "params": { "threadId": tid, "input": [{ "type": "text", "text": "mid" }] },
+        })
+        .to_string(),
+    )
+    .await;
+    let accepted = read_response(&mut h, 821).await;
+    assert!(
+        accepted.get("error").is_none(),
+        "the interjection must be accepted: {accepted}"
+    );
+
+    let after = read_meta(dir.path(), &tid)["last_input_at"]
+        .as_i64()
+        .expect("still stamped");
+    assert!(
+        after > before,
+        "an interjection is user input and must advance the ordering key: {after} <= {before}"
+    );
+
+    provider.release.notify_waiters();
+    h.shutdown().await;
 }
