@@ -9912,5 +9912,26 @@ describe("App foreground wake probe", () => {
     expect(count(clients[0], "thread/listAll")).toBe(listBefore + 1);
     expect(clients.length).toBe(1);
   });
+
+  it("silently reads an empty thread without afterItemId when foreground probe succeeds", async () => {
+    asRemote();
+    state.pingAnswers = ["ok"];
+    state.threads = [{ thread_id: "t-empty", title: "empty", permission_mode: "normal" }];
+    render(<App />);
+    await settle();
+    expect(clients.length).toBe(1);
+    // 空会话此时 lastServerItemId 为 null。切去后台期间另一端发了消息，切回前台
+    // 探活存活后应发不带 afterItemId 的 `thread/readItems` 把新内容补出来。
+    const readsBefore = count(clients[0], "thread/readItems");
+
+    goForeground();
+    await settle();
+
+    expect(count(clients[0], "ping")).toBe(1);
+    expect(count(clients[0], "thread/readItems")).toBe(readsBefore + 1);
+    const tailReads = clients[0].requests.filter((r) => r.method === "thread/readItems");
+    expect(tailReads[tailReads.length - 1]!.params).toEqual({ threadId: "t-empty" });
+    expect(clients.length).toBe(1);
+  });
 });
 

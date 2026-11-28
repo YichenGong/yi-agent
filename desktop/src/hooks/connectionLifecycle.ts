@@ -347,15 +347,15 @@ export function createConnectionLifecycle(
    * 分支都先确认「期间没有 dispose、也没有别的路径换掉这个槽位的客户端」，
    * 否则会用一次过期探活的结论去动一条已经不属于它的连接。
    *
-   * `singleSlot` 为真时走 `reconnectNow`（活动槽位 + 单退避定时器那条路径），
-   * 否则只重建这一个槽位，别的槽位不受影响。
+   * 活动槽位走 `reconnectNow`（它管主退避定时器与 `clientRef`），其它槽位走
+   * `reconnectSlot(slot)` 只重建自己，互不影响。
    */
-  const probeSlot = async (slot: Slot, singleSlot: boolean) => {
+  const probeSlot = async (slot: Slot) => {
     if (probingSlots.has(slot)) return;
     const existing = registryRef.current.get(slot);
     // 没有客户端 = 这个槽位本来就没连上，探活无从谈起，直接按原逻辑重连。
     if (!existing) {
-      if (singleSlot) reconnectNow();
+      if (slot === activeSlotRef.current) reconnectNow();
       else reconnectSlot(slot);
       return;
     }
@@ -389,7 +389,7 @@ export function createConnectionLifecycle(
       // `reconnectNow` / `reconnectSlot` 自己吞掉同步异常（transport 建不起来的
       // 那条路径会 `setStatus` + 退避，而不是往外抛）。故这里无需 `try/catch`，
       // 也不必 await：`probeSlot` 自身是 `void` 调用的（见 `onForegroundWake`）。
-      if (singleSlot) reconnectNow();
+      if (slot === activeSlotRef.current) reconnectNow();
       else reconnectSlot(slot);
     } finally {
       probingSlots.delete(slot);
@@ -405,13 +405,7 @@ export function createConnectionLifecycle(
       reconnectNow();
       return;
     }
-    // 单槽位用 `reconnectNow`（它管退避定时器与 `clientRef`），多槽位各自重连，
-    // 互不影响。
-    if (slots.length === 1) {
-      void probeSlot(slots[0], true);
-      return;
-    }
-    for (const slot of slots) void probeSlot(slot, false);
+    for (const slot of slots) void probeSlot(slot);
   };
 
   return {

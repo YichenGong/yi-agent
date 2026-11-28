@@ -2747,16 +2747,18 @@ export default function App() {
         const id = sess.currentIdRef.current;
         if (!id) return;
         const view = store.peek(id);
-        if (!view || view.syncState === "syncing") return;
+        if (!view || view.syncState === "syncing" || inFlightResume.current.has(id)) return;
         const after = view.session.lastServerItemId;
-        if (!after) return;
         void (async () => {
           try {
             const r = await client.request<{
               items: Item[];
               usage?: WireUsage | null;
               totals?: WireTotals | null;
-            }>("thread/readItems", { threadId: id, afterItemId: after });
+            }>(
+              "thread/readItems",
+              after ? { threadId: id, afterItemId: after } : { threadId: id },
+            );
             const v = store.peek(id);
             // 期间换了会话/连接：这批条目属于旧视图，丢弃。
             if (!v || v !== view || clientRef.current !== client) return;

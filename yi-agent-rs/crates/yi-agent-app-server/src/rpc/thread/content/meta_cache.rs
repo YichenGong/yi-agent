@@ -191,6 +191,14 @@ impl ThreadMetaCache {
         Ok(out)
     }
 
+    /// 移除某个目录的缓存条目（例如工作区目录已被删除，外层跳过 `list_dir` 时）。
+    pub(crate) fn evict_dir(&self, threads_dir: &Path) {
+        self.dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(threads_dir);
+    }
+
     /// 累计读盘尝试次数（测试专用，用来证明第二次调用没碰盘）。
     #[cfg(test)]
     pub(crate) fn disk_reads(&self) -> usize {
@@ -593,5 +601,18 @@ mod tests {
             cache.contains_key("fresh"),
             "a scan must not evict a file another scan discovered after our snapshot"
         );
+    }
+
+    #[test]
+    fn evict_dir_removes_cached_entries_for_a_deleted_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        write_meta(dir.path(), "t1", 10, "first");
+        let cache = ThreadMetaCache::new();
+
+        assert_eq!(ids(&cache.list_dir(dir.path()).unwrap()), vec!["t1"]);
+        assert_eq!(cache.cached_files(dir.path()), 1);
+
+        cache.evict_dir(dir.path());
+        assert_eq!(cache.cached_files(dir.path()), 0);
     }
 }

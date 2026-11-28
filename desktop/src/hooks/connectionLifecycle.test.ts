@@ -425,4 +425,22 @@ describe("connectionLifecycle 的前台探活", () => {
     expect(constructed.length).toBe(h.clientsBefore);
     expect(h.handshakes).toHaveLength(0);
   });
+
+  it("仅剩非活动槽位时探活失败：重连该非活动槽位而不是误重连活动槽位", async () => {
+    probe.queue = ["hang"];
+    const h = probeHarness({ aliveSlots: ["remote-a"] });
+    const oldRemote = h.registryRef.current.get("remote-a");
+    // 活动槽位（LOCAL_SLOT）已被摘掉，注册表里只剩副槽位 remote-a。
+    h.registryRef.current.remove(LOCAL_SLOT);
+    expect(h.registryRef.current.keys()).toEqual(["remote-a"]);
+
+    h.lifecycle.onForegroundWake();
+    await vi.advanceTimersByTimeAsync(50);
+    await settleIo();
+
+    expect(constructed.length).toBe(h.clientsBefore + 1);
+    expect(h.registryRef.current.get("remote-a")).not.toBe(oldRemote);
+    expect(h.registryRef.current.get("remote-a")).toBeDefined();
+    expect(h.registryRef.current.get(LOCAL_SLOT)).toBeUndefined();
+  });
 });

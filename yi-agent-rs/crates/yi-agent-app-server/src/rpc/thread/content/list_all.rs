@@ -93,11 +93,12 @@ pub(crate) fn scan_workspace_metas(
     let mut out = Vec::with_capacity(dirs.len());
     for dir in dirs {
         let path = Path::new(dir);
+        let store = crate::thread_store::ThreadStore::new(path);
         if !path.is_dir() {
+            super::meta_cache::global_meta_cache().evict_dir(store.root());
             out.push((dir.clone(), None));
             continue;
         }
-        let store = crate::thread_store::ThreadStore::new(path);
         let mut metas = match super::meta_cache::global_meta_cache().list_dir(store.root()) {
             Ok(metas) => metas,
             Err(e) => {
