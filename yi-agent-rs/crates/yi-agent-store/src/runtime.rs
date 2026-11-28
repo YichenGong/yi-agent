@@ -2926,6 +2926,209 @@ impl RuntimeCoordinator {
         Ok(())
     }
 
+    /// Resumes the children a daemon restart interrupted, once, at boot.
+    ///
+    /// The startup sweep parks every interrupted execution in
+    /// `recovery_required`, which is terminal: nothing schedules it again, so
+    /// without this it sits there forever and its parent waits on a child that
+    /// can never answer. There are two honest outcomes and this applies whichever
+    /// one is true:
+    ///
+    /// * the factory can run work, so the child is resumed and gets a fresh
+    ///   attempt -- the delegation the user asked for continues by itself;
+    /// * it cannot (or resuming fails), so the child is failed with a reason that
+    ///   says *why*, which is the only form `wait_agent` / `inspect_agent` can
+    ///   act on. A parked task that never reports is a hang, not a status.
+    ///
+    /// Supervisor state, not supervisor objects, is the source of truth here:
+    /// boot has no supervisors yet (they are hydrated lazily when a host
+    /// re-attaches), so the interrupted set has to come from the store.
+    ///
+    /// Managed roots are skipped. Their admission is closed at boot and only a
+    /// fresh authorization reopens it, so a project connection that comes back
+    /// will re-attach; treating every heartbeat as "interrupted" would churn
+    /// conversations that are merely idle.
+    ///
+    /// Never fails: this runs during startup, and refusing to boot because one
+    /// child could not be tidied would be a worse outcome than a daemon that
+    /// starts and reports what it could not recover.
+    pub async fn auto_recover_interrupted_children(&self) {
+        let interrupted = match lock_unpoisoned(&self.repository).interrupted_children() {
+            Ok(interrupted) => interrupted,
+            Err(error) => {
+                tracing::warn!(%error, "could not list interrupted subagents at startup");
+                return;
+            }
+        };
+        if interrupted.is_empty() {
+            return;
+        }
+        let resumable = self.factory.is_available();
+        let mut resumed = 0usize;
+        let mut failed = 0usize;
+        for (session, task) in interrupted {
+            // A resumed child is only worth starting under a supervisor that
+            // exists; boot has none, so one is hydrated on demand. A factory that
+            // cannot run work fails instead of instantiating a supervisor no
+            // worker will ever be attached to.
+            if resumable && self.ensure_attached_supervisor(&session) {
+                match self.resume_task(&session, &task).await {
+                    Ok(()) => {
+                        resumed += 1;
+                        tracing::info!(%task, %session, "resumed an interrupted subagent after restart");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %task,
+                            %session,
+                            %error,
+                            "an interrupted subagent could not be resumed; failing it instead"
+                        );
+                    }
+                }
+            }
+            if self.fail_interrupted_child(&session, &task).await {
+                failed += 1;
+            }
+        }
+        if resumed > 0 || failed > 0 {
+            tracing::info!(
+                resumed,
+                failed,
+                "startup recovery settled interrupted subagents"
+            );
+        }
+    }
+
+    /// Hydrates the supervisor for `session` from the store, if it is not there yet.
+    ///
+    /// Returns whether the session now has one. The supervisor a boot-time resume
+    /// needs is the same one a host re-attach builds, so this deliberately routes
+    /// through the one hydration path rather than constructing a second, subtly
+    /// different supervisor for recovery.
+    fn ensure_attached_supervisor(&self, session: &RootSessionId) -> bool {
+        if lock_unpoisoned(&self.supervisors).contains_key(session) {
+            return true;
+        }
+        let attachment =
+            lock_unpoisoned(&self.repository).application_root_attachment_for_session(session);
+        let Ok(Some(attachment)) = attachment else {
+            return false;
+        };
+        self.ensure_application_root_supervisor(&attachment).is_ok()
+    }
+
+    /// Fails one interrupted child with a reason that names the restart, and
+    /// persists both the task and its active attempt.
+    ///
+    /// `RecoveryRequired` has no outgoing edge in the state machine -- it is a
+    /// parked, resumable state, and parking is the whole contract. So there is no
+    /// "fail it in place" shortcut: the only legal route back to a settled state is
+    /// `RecoveryRequired -> Queued -> Running -> Failed`, i.e. a successor attempt
+    /// that is admitted and then dies at once. That is honest, too: the attempt row
+    /// then records a real retry that could not proceed, which is what an operator
+    /// reading the durable history should see.
+    ///
+    /// Every step is mirrored in memory and in the repository, in the same order
+    /// `resume_task` uses, so a reduce error can never leave the daemon holding a
+    /// state the row disagrees with.
+    async fn fail_interrupted_child(&self, session: &RootSessionId, task: &TaskId) -> bool {
+        if !self.ensure_attached_supervisor(session) {
+            // Nothing can be said about a task whose session no longer hydrates;
+            // the orphan sweep is the path that owns those rows.
+            tracing::warn!(
+                %task,
+                %session,
+                "an interrupted subagent belongs to a session that no longer hydrates; leaving it to the orphan sweep"
+            );
+            return false;
+        }
+        let Ok(supervisor) = self.supervisor(session) else {
+            return false;
+        };
+        let mut supervisor = supervisor.lock().await;
+        if supervisor.task(task).is_none() {
+            return false;
+        }
+        // Step 1: park -> queued, with a fresh attempt. This is the reducer's own
+        // retry path, so the in-memory task and the successor id stay in step.
+        let Ok(successor) = supervisor.retry_task(task) else {
+            return false;
+        };
+        if lock_unpoisoned(&self.repository)
+            .activate_successor_attempt(
+                task,
+                &successor.id,
+                successor.number,
+                "queued",
+                RuntimeEvent::TaskQueued,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        // Step 2: queued -> running. `start_task` is the same admission a scheduled
+        // worker gets; nothing starts a real worker here, the attempt is only being
+        // advanced far enough to carry a terminal failure.
+        if supervisor.start_task(task).is_err() {
+            return false;
+        }
+        let evidence = match serde_json::to_string(&serde_json::json!({
+            "reason": "interrupted_by_restart",
+            "error": INTERRUPTED_CHILD_MESSAGE,
+        })) {
+            Ok(evidence) => evidence,
+            Err(_) => return false,
+        };
+        // Step 3: commit the failure on the successor attempt. Leases the
+        // interrupted attempt still held are released by this same transaction,
+        // which is what stops a dead child from pinning a workspace.
+        let committed = lock_unpoisoned(&self.repository)
+            .transition_task_and_attempt_with_terminal(
+                task,
+                &successor.id,
+                "failed",
+                RuntimeEvent::TaskFailed,
+                &evidence,
+            );
+        // In memory the task is still `Running`, so the reducer will accept the
+        // failure. Doing this even when the commit above reported an error keeps
+        // the daemon's view terminal: a child reported as failed in memory while
+        // its row still says queued is recoverable on the next open, whereas a
+        // child left `Running` in memory with no worker is a hang.
+        let cascaded = supervisor
+            .fail_task(task, INTERRUPTED_CHILD_MESSAGE)
+            .unwrap_or_default();
+        let victims: Vec<TaskId> = cascaded.into_iter().filter(|id| id != task).collect();
+        drop(supervisor);
+        if committed.is_err() {
+            // The successor guard could not match (a concurrent writer moved the
+            // row), so force the label without the attempt guard. Losing the exact
+            // attempt row is acceptable; leaving the task non-terminal is not.
+            let forced = lock_unpoisoned(&self.repository).transition_task(
+                task,
+                "failed",
+                RuntimeEvent::TaskFailed,
+            );
+            if forced.is_err() {
+                tracing::warn!(
+                    %task,
+                    %session,
+                    "could not persist the failure of an interrupted subagent"
+                );
+                return false;
+            }
+        }
+        let _ = self.persist_cascaded_tasks(victims);
+        tracing::info!(
+            %task,
+            %session,
+            "failed an interrupted subagent that could not be resumed after restart"
+        );
+        true
+    }
+
     /// Applies a durable watchdog terminal decision and stops the corresponding
     /// worker. The repository transaction is the authority for duplicate scans.
     pub async fn record_watchdog_terminal(
@@ -6478,6 +6681,13 @@ fn resolve_extra_roots(explicit: Option<&[String]>, parent: Option<&[String]>) -
         None => parent.map(<[String]>::to_vec).unwrap_or_default(),
     }
 }
+
+/// What an interrupted child is told when a restart stopped it and nothing could
+/// bring it back. It names the reason rather than saying "failed": the parent is
+/// the reader, and "interrupted by a daemon restart" is a different decision
+/// (retry the work) from "the worker crashed" (investigate).
+const INTERRUPTED_CHILD_MESSAGE: &str =
+    "interrupted by daemon restart and could not be automatically resumed";
 
 fn worker_failure_terminal_json(message: &str) -> Result<String, RuntimeCoordinatorError> {
     const MAX_ERROR_BYTES: usize = 4 * 1024;
