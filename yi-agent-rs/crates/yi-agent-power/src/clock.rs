@@ -293,8 +293,17 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    /// 生产代码用的是 `CLOCK_MONOTONIC_RAW`，它**把睡眠算进去**（读数 ≈ 自启动
+    /// 以来的墙钟流逝）；`CLOCK_UPTIME_RAW` 只算唤醒时间。`is_suspicious` 正是
+    /// 依赖这一点：跨一次睡眠时 `dt_wall - dt_mono ≈ 0`，睡眠才不会被误判成
+    /// 「时钟停走」。
+    ///
+    /// 所以这条测试要钉的是「raw 含睡眠、uptime 不含」，而不是「raw > uptime」。
+    /// 后者隐含「这台机器睡过」：本机累计睡过 41055 秒所以差值很大，而 Mac mini
+    /// runner 从不休眠（差值 3 微秒）就必然失败——同一份代码两台机器一绿一红，
+    /// 测的是机器习惯而不是语义。这里改用 `kern.boottime` 做机器无关的核对。
     #[test]
-    fn raw_monotonic_differs_from_uptime_raw_on_macos() {
+    fn raw_monotonic_includes_sleep_and_uptime_does_not() {
         fn read(id: libc::clockid_t) -> Option<Duration> {
             let mut ts = libc::timespec {
                 tv_sec: 0,
@@ -306,9 +315,48 @@ mod tests {
                 Duration::from_secs(ts.tv_sec as u64) + Duration::from_nanos(ts.tv_nsec as u64)
             })
         }
+
+        /// 本次开机的墙钟时刻（UNIX 秒）。
+        fn boot_epoch() -> Duration {
+            let out = std::process::Command::new("sysctl")
+                .args(["-n", "kern.boottime"])
+                .output()
+                .expect("sysctl must run");
+            let text = String::from_utf8_lossy(&out.stdout);
+            // 形态是 `{ sec = 1795532254, usec = 658107 } Tue Nov 24 ...`。
+            // sec 只到秒，所以下面的容差按秒给。
+            let sec: u64 = text
+                .split("sec = ")
+                .nth(1)
+                .and_then(|rest| rest.split(',').next())
+                .and_then(|v| v.trim().parse().ok())
+                .expect("kern.boottime carries a sec field");
+            Duration::from_secs(sec)
+        }
+
         let raw = read(libc::CLOCK_MONOTONIC_RAW).expect("CLOCK_MONOTONIC_RAW must work");
         let uptime = read(libc::CLOCK_UPTIME_RAW).expect("CLOCK_UPTIME_RAW must work");
-        assert!(raw > uptime, "raw={raw:?} uptime={uptime:?}");
+        let wall_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("wall clock must be after the epoch");
+
+        // (1) raw 含睡眠：`boot + raw` 必须回到「现在」。sleep 0 秒与 sleep 11 小时
+        // 的机器都成立，这才是机器无关的判据。容差 10s 覆盖 boottime 的秒截断。
+        let since_boot = boot_epoch() + raw;
+        let skew = since_boot.abs_diff(wall_now);
+        assert!(
+            skew < Duration::from_secs(10),
+            "CLOCK_MONOTONIC_RAW 应当把睡眠算进去（≈ 自启动以来的墙钟流逝）：\
+             boot={:?} raw={raw:?} wall_now={wall_now:?} skew={skew:?}",
+            boot_epoch()
+        );
+
+        // (2) uptime 不含睡眠：它不可能超过 raw。从未休眠时两者相等，所以是 `<=`。
+        assert!(
+            uptime <= raw + Duration::from_secs(1),
+            "CLOCK_UPTIME_RAW 是唤醒时间，不该超过含睡眠的 raw：raw={raw:?} uptime={uptime:?}"
+        );
+
         assert_eq!(read(7), None, "CLOCK_BOOTTIME must not exist on macOS");
     }
 }

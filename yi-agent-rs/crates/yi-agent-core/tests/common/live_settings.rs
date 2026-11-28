@@ -125,6 +125,12 @@ impl Provider for RecordingProvider {
                 .map_err(|_| ProviderError::Network("provider barrier closed".into()))?
                 .forget();
         }
+        // `fetch_update` 在 rustc 1.100 起被标记为 deprecated（重命名为
+        // `try_update`），而 `try_update` 需要 1.100 才稳定，workspace 声明的
+        // MSRV 是 1.89（`just msrv-check` 会用 1.89 真编一遍）。两者无法同时
+        // 满足，所以保留 `fetch_update` 并就地豁免：这是测试辅助代码，语义没变。
+        // 等 MSRV 抬到 1.100 后应改为 `try_update` 并删掉这行 allow。
+        #[allow(deprecated)]
         if self
             .reject_remaining
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
