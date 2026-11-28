@@ -25,16 +25,26 @@ afterEach(() => {
   localStorage.clear();
 });
 
+/**
+ * 灵动岛固定纯黑，不再跟随主窗口主题（设计文档 §3.1）。
+ *
+ * 这组用例全部围绕「即使缓存/事件里写着 light，岛也必须是 dark」来写：物理
+ * 摄像头刘海是纯黑硬件，岛一旦变亮，中间那块刘海占位就会露出一条白色断层，
+ * 观感直接崩掉。所以主题这条路径必须钉死，而不是「大概率是深色」。
+ */
 describe("applyCachedAppearance", () => {
-  it("applies a cached light theme", () => {
+  it("stays dark even when the cache says light", () => {
     localStorage.setItem(THEME_STORAGE_KEY, "light");
     applyCachedAppearance();
-    expect(theme()).toBe("light");
+    expect(theme()).toBe("dark");
+  });
+
+  it("sets dark explicitly when nothing is cached", () => {
+    applyCachedAppearance();
+    expect(theme()).toBe("dark");
   });
 
   it("treats a corrupt theme value as dark rather than leaving it unset", () => {
-    // 岛的底色是 `bg-panel`，未设主题时 CSS 变量取默认深色，但显式写下来
-    // 才能和主窗口的行为对齐（主窗口的坏值也停在深色）。
     localStorage.setItem(THEME_STORAGE_KEY, "purple");
     applyCachedAppearance();
     expect(theme()).toBe("dark");
@@ -56,14 +66,14 @@ describe("applyCachedAppearance", () => {
 });
 
 describe("watchAppearance", () => {
-  it("follows a theme change made by the main window", () => {
+  it("ignores a theme change made by the main window", () => {
     applyCachedAppearance();
     expect(theme()).toBe("dark");
     const stop = watchAppearance();
     window.dispatchEvent(
       new StorageEvent("storage", { key: THEME_STORAGE_KEY, newValue: "light" }),
     );
-    expect(theme()).toBe("light");
+    expect(theme()).toBe("dark");
     stop();
   });
 
@@ -80,7 +90,7 @@ describe("watchAppearance", () => {
     localStorage.setItem(THEME_STORAGE_KEY, "light");
     const stop = watchAppearance();
     localStorage.clear();
-    // key === null 表示被清空：按默认值重读，主题回到深色。
+    // key === null 表示被清空：按默认值重读，主题仍是岛自己的深色。
     window.dispatchEvent(new StorageEvent("storage", { key: null }));
     expect(theme()).toBe("dark");
     stop();
@@ -90,9 +100,9 @@ describe("watchAppearance", () => {
     const stop = watchAppearance();
     stop();
     window.dispatchEvent(
-      new StorageEvent("storage", { key: THEME_STORAGE_KEY, newValue: "light" }),
+      new StorageEvent("storage", { key: FONT_SCALE_STORAGE_KEY, newValue: "small" }),
     );
-    expect(theme()).toBeUndefined();
+    expect(scale()).toBeUndefined();
   });
 
   it("ignores unrelated keys", () => {
@@ -106,12 +116,17 @@ describe("watchAppearance", () => {
 });
 
 describe("reconcileAppearance", () => {
-  it("corrects a theme the island missed", () => {
+  it("forces dark back when the theme was mutated to light", () => {
     // `storage` 事件在跨 WebView 时不保证派发，这条对账是兜底。
+    document.documentElement.dataset.theme = "light";
     localStorage.setItem(THEME_STORAGE_KEY, "light");
-    document.documentElement.dataset.theme = "dark";
     reconcileAppearance();
-    expect(theme()).toBe("light");
+    expect(theme()).toBe("dark");
+  });
+
+  it("sets dark when the theme is missing altogether", () => {
+    reconcileAppearance();
+    expect(theme()).toBe("dark");
   });
 
   it("corrects a font scale the island missed", () => {
@@ -137,6 +152,26 @@ describe("reconcileAppearance", () => {
     expect([theme(), scale()]).toEqual(first);
   });
 
+  it("does not rewrite an already-dark theme", async () => {
+    // 每秒无条件写 dataset 会让属性赋值反复走一遍样式失效判定，先比较再写。
+    const seen: string[] = [];
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => seen.push(theme() ?? ""));
+    observer.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+    try {
+      reconcileAppearance();
+      // MutationObserver 的回调走微任务队列，等一拍才能看到这次的写入。
+      await Promise.resolve();
+      expect(seen).toEqual(["dark"]);
+      reconcileAppearance();
+      reconcileAppearance();
+      await Promise.resolve();
+      expect(seen).toEqual(["dark"]);
+    } finally {
+      observer.disconnect();
+    }
+  });
+
   it("falls back to dark when the cache entry disappears", () => {
     // 用户清掉缓存/退出登录后，浮窗必须自己回到默认，而不是停在亮色。
     document.documentElement.dataset.theme = "light";
@@ -149,6 +184,13 @@ describe("reconcileAppearance", () => {
 describe("single-value appliers", () => {
   it("treats a null theme as dark", () => {
     applyThemeValue(null);
+    expect(theme()).toBe("dark");
+  });
+
+  it("pins the theme to dark whatever the incoming value is", () => {
+    applyThemeValue("light");
+    expect(theme()).toBe("dark");
+    applyThemeValue("dark");
     expect(theme()).toBe("dark");
   });
 

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta
@@ -7,15 +7,6 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
     <title>Dynamic Island</title>
-    <script>
-      // 与主窗口同一份主题缓存，否则会一个亮一个暗。浮窗读同一个键，不写。
-      try {
-        var t = localStorage.getItem("app.theme");
-        if (typeof t === "string" && t.trim().toLowerCase() === "light") {
-          document.documentElement.dataset.theme = "light";
-        }
-      } catch (e) {}
-    </script>
     <style>
       /*
        * 透明窗口的前提是页面也透明。漏掉这条，窗口透明了但页面铺了一层底色，
@@ -28,14 +19,19 @@
         overflow: hidden;
       }
       /*
-       * 固定宽度（见 ISLAND_WIDTH_PX）：宽度跟内容走时，走马灯换一条标题就
-       * 真的 resize 一次窗口，观感是「闪」。只固宽不固高 —— 高度必须继续贴
-       * 内容，否则单行形态下多出来的透明高度会吃掉下面窗口的点击（spec §3.2）。
+       * 宽度不再固定（原先硬写 472px）。现在岛有两种形态：收起态贴着物理刘海
+       * 只露出左右两翼（~220-368px），展开态是 472px 岛体加两侧 10px 耳角
+       * （492px）。写死宽度会把收起态顶到 472px，两翼之外多出大片纯黑，直接
+       * 压在菜单栏上。
+       *
+       * `fit-content` 让 #root 跟着内容走，具体宽度由岛容器自己声明（见
+       * `DynamicIsland` 的 inline style）。仍然只约束宽度：高度必须继续贴内容，
+       * 否则多出来的透明高度会吃掉下面窗口的点击（spec §3.2）。
        * 不加 min-height：空态时 #root 必须量出 0 高，才能让窗口隐藏。
        */
       #root {
         display: block;
-        width: 472px;
+        width: fit-content;
       }
     </style>
   </head>
