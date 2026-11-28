@@ -116,6 +116,76 @@ export function toCards(board: unknown): KanbanCard[] {
   return cards;
 }
 
+/**
+ * 看板顶层的「合并被卡住」视图。
+ *
+ * 两种卡法，用户该做的事完全不同，所以做成可区分联合而不是一个布尔：
+ *
+ * - `uncertain`：有一条真实存在、内容可读的合并记录停在 `uncertain`。它**可以
+ *   在线解锁**（`kanban/mergeRecover`），需要 `cardId` + `actionId` 两个坐标。
+ * - `corrupt`：盘上的记录/持有者读不出来（坏 JSON、孤儿 holder）。界面能做的
+ *   只有解释原因，绝不提供一键删除——删掉一份读不懂的安全门等于放行第二次合并。
+ *
+ * `phase` 为 `pending` / `accepted` 时**不是**阻塞：那是一次正常进行中的合并，
+ * 卡片上照常显示「合并中」即可。
+ */
+export type KanbanMergeBlock =
+  | {
+      kind: "uncertain";
+      cardId: string;
+      actionId: string;
+      threadId?: string;
+      reason?: string;
+    }
+  | { kind: "corrupt"; reason: string };
+
+/** 非空字符串才有意义；空白与错类型一律当成「没给」。 */
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== ""
+    ? value.trim()
+    : undefined;
+}
+
+/**
+ * 从整份看板应答里取出「合并被卡住」的视图。
+ *
+ * 优先级：可解锁的 `uncertain` 高于不可自动处理的 `corrupt`——同一份应答里两者
+ * 都在只可能是后端拼装出错，此时**能做事的那条**更该被摆出来。
+ *
+ * `uncertain` 缺 `card_id` / `action_id` 时退化成 `null` 而不是半个 block：解锁
+ * 调用两个坐标缺一不可，交半个出去只会让按钮点下去必然报错。
+ */
+export function parseMergeBlock(board: unknown): KanbanMergeBlock | null {
+  if (typeof board !== "object" || board === null) return null;
+  const record = board as {
+    merge_attempt?: unknown;
+    merge_blocked_reason?: unknown;
+  };
+
+  const attempt = record.merge_attempt;
+  if (typeof attempt === "object" && attempt !== null) {
+    const entry = attempt as Record<string, unknown>;
+    if (entry.phase === "uncertain") {
+      const cardId = nonEmptyString(entry.card_id);
+      const actionId = nonEmptyString(entry.action_id);
+      if (cardId !== undefined && actionId !== undefined) {
+        return {
+          kind: "uncertain",
+          cardId,
+          actionId,
+          threadId: nonEmptyString(entry.thread_id),
+          reason: nonEmptyString(entry.reason),
+        };
+      }
+    }
+  }
+
+  const blocked = nonEmptyString(record.merge_blocked_reason);
+  if (blocked !== undefined) return { kind: "corrupt", reason: blocked };
+
+  return null;
+}
+
 /** 按列分组，列内保持传入顺序（看板给的顺序就是 FIFO 顺序）。 */
 export function boardColumns(
   cards: KanbanCard[],
