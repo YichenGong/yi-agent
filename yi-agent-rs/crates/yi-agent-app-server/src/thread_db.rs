@@ -790,7 +790,7 @@ impl ThreadDb {
     /// iteration, turning a passive observation into a stream of write
     /// transactions that contend with the very writer it is waiting for — and,
     /// at suite scale, starving unrelated timing-sensitive tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn observe_item_count(&self, thread_id: &str) -> io::Result<usize> {
         let Some(conn) = open_read_only(&self.path)? else {
             return Ok(0);
@@ -799,7 +799,7 @@ impl ThreadDb {
     }
 
     /// See [`ThreadDb::observe_item_count`]. Loose decode, like `load_full(.., false)`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn observe_full(&self, thread_id: &str) -> io::Result<Option<DbFullThread>> {
         let Some(conn) = open_read_only(&self.path)? else {
             return Ok(None);

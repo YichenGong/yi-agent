@@ -98,10 +98,18 @@ fn only_thread_id(dir: &Path) -> String {
     ids.remove(0)
 }
 
+/// 该会话已落盘多少轮。
+///
+/// 迁移后历史在 SQLite 里、`.jsonl` 已改名走，所以不能再数日志行。判据改成
+/// 「库里有多少条用户消息」：每轮恰好产出一条 `userMessage`，与旧实现一行一个
+/// `Turn` 一一对应，因此断言里的 1 / 2 / 3 含义不变。
 fn turn_count(dir: &Path, id: &str) -> usize {
-    let log = std::fs::read_to_string(threads_dir(dir).join(format!("{id}.jsonl"))).unwrap();
-    log.lines()
-        .filter(|l| l.contains("\"type\":\"turn\""))
+    let store = yi_agent_app_server::thread_store::ThreadStore::new(dir);
+    store
+        .persisted_item_jsons_for_test(id)
+        .expect("the thread's items must be readable from SQLite")
+        .iter()
+        .filter(|item| item.get("type").and_then(|t| t.as_str()) == Some("userMessage"))
         .count()
 }
 
@@ -164,19 +172,29 @@ fn resumed_session_carries_the_previous_turns() {
             .success()
     );
 
-    let log = std::fs::read_to_string(threads_dir(dir.path()).join(format!("{id}.jsonl"))).unwrap();
-    let turns: Vec<&str> = log
-        .lines()
-        .filter(|l| l.contains("\"type\":\"turn\""))
+    // 迁移后 `.jsonl` 不再被写：改为从 SQLite 读库里的 item 与最新 messages 快照。
+    let store = yi_agent_app_server::thread_store::ThreadStore::new(dir.path());
+    let (items, messages) = store
+        .persisted_full_for_test(&id)
+        .expect("the thread's history must be readable from SQLite");
+    let user_texts: Vec<&str> = items
+        .iter()
+        .filter(|item| item.get("type").and_then(|t| t.as_str()) == Some("userMessage"))
+        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
         .collect();
-    assert_eq!(turns.len(), 2);
-    // 第二个 turn 的 messages 必须包含第一个 turn 的内容——这就是 resume
-    // 真的把历史种进 session 了，而不是开了个新会话。
+    assert_eq!(
+        user_texts.len(),
+        2,
+        "两轮各留下一条用户消息: {user_texts:?}"
+    );
+    // 第二轮的 messages 快照必须包含第一轮的内容——这就是 resume 真的把历史
+    // 种进 session 了，而不是开了个新会话。
+    let snapshot = serde_json::to_string(&messages).expect("messages serialize");
     assert!(
-        turns[1].contains("第一个问题"),
+        snapshot.contains("第一个问题"),
         "第二轮落盘的 messages 里应带着第一轮的历史"
     );
-    assert!(turns[1].contains("第二个问题"));
+    assert!(snapshot.contains("第二个问题"));
 }
 
 /// 不存在的会话必须报错退出，而不是静默开一个新的。

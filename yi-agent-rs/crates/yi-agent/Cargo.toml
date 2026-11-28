@@ -21,7 +21,9 @@ yi-agent-lifecycle = { workspace = true }
 yi-agent-flags = { workspace = true }
 yi-agent-web = { workspace = true }
 yi-agent-runtime = { workspace = true }
-yi-agent-app-server = { workspace = true }
+# `test-support` 暴露 `ThreadStore` 的只读观察钩子：迁移后 `.jsonl` 不再被写，
+# 集成测试不能再靠读文件判断「是否落盘」。该 feature 只加测试钩子、不改生产语义。
+yi-agent-app-server = { workspace = true, features = ["test-support"] }
 yi-agent-relay = { workspace = true }
 yi-agent-subagent = { workspace = true }
 yi-agent-supervisors = { path = "../yi-agent-supervisors" }

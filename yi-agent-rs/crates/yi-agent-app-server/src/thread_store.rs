@@ -1611,14 +1611,14 @@ impl ThreadStore {
 
     /// 该 thread 在 SQLite 里已落盘多少条 item。**仅供测试**：集成测试用它观察
     /// 「turn 是否真的落盘了」——迁移后 `.jsonl` 不再被写，不能再靠读文件判断。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persisted_item_count_for_test(&self, id: &str) -> io::Result<usize> {
         self.db().observe_item_count(id)
     }
 
     /// 该 thread 已落盘的 item，按 `seq` 升序、原始 JSON 形态。**仅供测试**：
     /// 取代过去「读 `<id>.jsonl` 第一行再取 `items`」的观察方式。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persisted_item_jsons_for_test(&self, id: &str) -> io::Result<Vec<serde_json::Value>> {
         let full = self.db().observe_full(id)?;
         full.unwrap_or_else(crate::thread_db::DbFullThread::empty)
@@ -1630,7 +1630,7 @@ impl ThreadStore {
 
     /// 该 thread 已落盘的 item 与最新 `messages` 快照。**仅供测试**：需要同时
     /// 断言 items 与 messages 的用例（如 `turn/completed` 的落盘形状）用它。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persisted_full_for_test(
         &self,
         id: &str,
@@ -1651,7 +1651,7 @@ impl ThreadStore {
     /// 「把一份已落盘的历史挪到另一个 thread 名」不能再靠改名 `.jsonl`，需要一个
     /// 与 `append_turn` 同构、但不经过 `ensure_migrated` 的搬移手段（播种用例要
     /// 造出「原 id 下已无任何痕迹」的冷启动形态）。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rename_thread_rows_for_test(&self, from: &str, to: &str) -> io::Result<()> {
         let db_path = self.root.join("threads.db");
         if !db_path.exists() {
