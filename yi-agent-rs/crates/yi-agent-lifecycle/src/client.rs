@@ -1108,9 +1108,21 @@ mod tests {
         )
         .expect("register");
         lease.start_heartbeat().expect("start the heartbeat");
-        // The heartbeat interval is real time; the window is short enough for a test
-        // because one refusal is terminal.
-        let waited = Deadline::after(HEARTBEAT_INTERVAL + Duration::from_secs(3));
+        // The heartbeat interval is real time: the thread sleeps a full
+        // HEARTBEAT_INTERVAL before its first renewal, so the earliest possible
+        // refusal is at 5s. The old window was INTERVAL + 3s, i.e. 8s total — only
+        // 3s of slack over a real 5s timer plus a socket round trip.
+        //
+        // That slack is not enough on a loaded host. GitLab's ci-push runs the
+        // whole 6954-test workspace at once (Mac mini, 14 cores, load ~8.75) and
+        // this test expired at 8.11s with `is_lost()` still false, while passing
+        // in ~5.7s when run alone. Nothing about the lease logic is wrong: the
+        // timer had simply not fired yet because the process was not scheduled.
+        //
+        // Give it a real margin (INTERVAL x 3). A genuinely missing renewal still
+        // fails — it would have to stay lost=false for 15s, three times the
+        // interval it is supposed to renew at.
+        let waited = Deadline::after(HEARTBEAT_INTERVAL * 3);
         while !lease.is_lost() && !waited.is_expired() {
             std::thread::sleep(Duration::from_millis(50));
         }
