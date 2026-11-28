@@ -1303,8 +1303,15 @@ impl ThreadStore {
     ///
     /// 但「读权威来源」不等于「整份反序列化」。这里逐行流式扫描、只投影出 item
     /// 的 id，并先做**子串预筛**：不含目标串的行连 JSON 都不解析。命中即早退，
-    /// 内存只保留一行，不再是整份历史。语义与旧的 `read_log` 版本逐条等价——
-    /// 损坏行跳过、未提交的 `.partial.json` 兜底。
+    /// 内存只保留一行，不再是整份历史。
+    ///
+    /// 与旧的 `read_log` 版本有一处**刻意的语义放宽**，不是等价重构：旧实现
+    /// 只扫主 `.jsonl`，未提交的 `.partial.json` 一律不算「在」；本实现扫完主
+    /// 日志未命中后会再查 partial，命中即判存在（spec §2.2.1：崩溃恢复后的锚点
+    /// 不该被误判缺失）。后果是调用方的语义也一起放宽——尤其是 `turn/start` 的
+    /// `contextAnchor` 校验：锚点只存在于未提交 partial 时，以前报
+    /// `stale_context`，现在放行。这是有意为之（更宽容的一侧），`thread_store`
+    /// 里有测试钉住。
     pub fn contains_item_id(&self, id: &str, item_id: &str) -> io::Result<bool> {
         if !valid_id(id) {
             return Err(invalid_id(id));
@@ -1314,9 +1321,11 @@ impl ThreadStore {
                 for line in io::BufReader::new(file).lines() {
                     let line = match line {
                         Ok(line) => line,
-                        // 读错误与旧实现等价：旧版把整个文件读成字符串，出错只是
-                        // 记 stderr 并当成空日志（`read_log` 的行为），故这里也
-                        // 停下扫描、走后面的 partial 兜底 + `false`。
+                        // 读错误与旧实现在**这一分支**上等价：旧版把整个文件读成
+                        // 字符串，出错只是记 stderr 并当成空日志（`read_log` 的
+                        // 行为），故这里也停下扫描、走后面的 partial 兜底 +
+                        // `false`。（整个函数并不与旧实现等价——见上面的 partial
+                        // 放宽说明。）
                         Err(e) => {
                             eprintln!("[app-server] failed to read thread log ({id}): {e}");
                             break;
@@ -1345,6 +1354,11 @@ impl ThreadStore {
         }
         // 主日志未命中：未提交的 checkpoint 里的 item 仍算「在」，否则崩溃恢复
         // 后客户端会被误判成锚点缺失而做一次没必要的全量。
+        //
+        // 这是相对旧实现的**刻意放宽**（旧实现只扫主日志，partial 里的 item 一律
+        // 不算「在」）。它同时放宽了 `turn/start` 的 `contextAnchor` 校验：锚点只在
+        // 未提交 partial 里时由「拒绝」变为「放行」。spec §2.2.1 明确要求这样，
+        // 且有测试钉住这条后果。
         Ok(self.read_partial(id).is_some_and(|partial| {
             partial
                 .items
@@ -5025,6 +5039,55 @@ mod tests {
             "an uncommitted partial must still count as present"
         );
         assert!(!s.contains_item_id("thread-a", "nope").unwrap());
+    }
+
+    #[test]
+    fn contains_item_id_reports_a_partial_only_anchor_as_present() {
+        // 钉住「相对旧实现的刻意放宽」这一条后果，而不是只钉它没崩。
+        //
+        // 旧实现（39da3943 的 `read_log` 版本）只扫主 `.jsonl`，partial 里的 id
+        // 一律判「缺失」。新实现查 partial 后判「在」，于是**只存在于未提交
+        // partial** 的锚点由「缺失」变为「在」。`rpc/turn.rs` 的 `contextAnchor`
+        // 网关正是 `contains_item_id` 的第二个调用方，所以这里的变化直接等于
+        // 「未提交 partial 里的锚点不再报 stale_context」。
+        //
+        // 主日志刻意非空（与锚点无关），证明命中确实来自 partial 而非空日志兜底。
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![Item::AgentMessage {
+                    id: "committed-1".into(),
+                    text: "already on the main log".into(),
+                }],
+                vec![],
+            ),
+        )
+        .unwrap();
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-crashed".into(),
+                items: vec![Item::AgentMessage {
+                    id: "partial-only".into(),
+                    text: "never committed".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 主日志里的照常命中。
+        assert!(s.contains_item_id("thread-a", "committed-1").unwrap());
+        // 只存在于未提交 partial 的也算「在」——这是本用例要钉的语义放宽。
+        assert!(
+            s.contains_item_id("thread-a", "partial-only").unwrap(),
+            "an anchor living only in an uncommitted partial counts as present \
+             (deliberate widening; drives turn/start contextAnchor acceptance)"
+        );
+        // 两边都没有的仍然是「缺失」，别把放宽误扩成「什么都算在」。
+        assert!(!s.contains_item_id("thread-a", "nowhere").unwrap());
     }
 
     #[test]

@@ -1033,10 +1033,6 @@ where
                         // 新增往返——initialize 是连上那一刻必发的帧。仅手机端会带
                         // `resumeHints`；桌面/老客户端不带 ⇒ 空 plan，零回归。
                         let hints = parse_resume_hints(req.params.get("resumeHints"));
-                        let hint_anchors: HashMap<String, Option<String>> = hints
-                            .iter()
-                            .map(|h| (h.thread_id.clone(), h.last_item_id.clone()))
-                            .collect();
                         // 定位每条 hint 的 store 必须在这里做：`threads` / `workspaces`
                         // / `cfg` 是主循环的借用，进不了 `spawn_blocking`。先快照成
                         // 拥有所有权的 `Arc<ThreadStore>`，之后整段对账就能整体挪出
@@ -1087,32 +1083,38 @@ where
                                     },
                                     // 锚点校验：`last_item_id` 由正常回合落盘维护，命中
                                     // 即说明锚点就是最新落盘项——直接判定「仍在」，
-                                    // 一个字节的 `.jsonl` 都不用读。未命中再流式轻扫。
+                                    // 这条快路径一个字节的 `.jsonl` 都不用读。**未命中则
+                                    // 落到下面流式轻扫**（快路径省的是常见情形，不是全部）。
                                     // 读失败按「仍在」处理（与旧实现一致）：宁可让
                                     // 客户端少做一次全量，也不要因一次 IO 抖动误判失效。
+                                    //
+                                    // 注意本闭包只会在 hint 带非空锚点且 epoch 一致时被调用
+                                    // （见 `plan_sync_lazy`），故这里无需再判 hint 的锚点是否
+                                    // 为 `None`。
                                     &|id, anchor| {
                                         if meta_of(id).and_then(|m| m.last_item_id).as_deref()
                                             == Some(anchor)
                                         {
                                             return true;
                                         }
-                                        match hint_anchors.get(id) {
-                                            Some(Some(_)) => stores_by_id
-                                                .get(id)
-                                                .map(|s| {
-                                                    s.contains_item_id(id, anchor).unwrap_or(true)
-                                                })
-                                                .unwrap_or(true),
-                                            // hint 的锚点为 null（该会话从未有过 item）：
-                                            // 视为「仍在」。把「还没有内容」当成「锚点
-                                            // 缺失」会平白触发一次全量。
-                                            _ => true,
-                                        }
+                                        stores_by_id
+                                            .get(id)
+                                            .map(|s| s.contains_item_id(id, anchor).unwrap_or(true))
+                                            .unwrap_or(true)
                                     },
                                 )
                             })
                             .await
-                            .unwrap_or_default()
+                            // `JoinError` 有两种（task panic、task 被取消），都拿不到
+                            // plan。握手绝不能因此失败，但**也不能静默**：空 plan 等于
+                            // 「每条 hint 都 Keep」，客户端会悄悄保留过期缓存，而
+                            // `initialize` 照样回成功。记一条 stderr 让失败可见。
+                            .unwrap_or_else(|error| {
+                                eprintln!(
+                                    "[app-server] initialize syncPlan reconciliation failed: {error}"
+                                );
+                                Vec::new()
+                            })
                         };
                         let sync_plan: Vec<serde_json::Value> = plan
                             .into_iter()

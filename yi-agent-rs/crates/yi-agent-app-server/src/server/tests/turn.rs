@@ -2612,6 +2612,62 @@ async fn turn_start_with_a_same_epoch_but_absent_anchor_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn turn_start_accepts_an_anchor_that_lives_only_in_an_uncommitted_partial() {
+    // 钉住「相对旧实现的刻意放宽」在 `turn/start` 这一层的**可观察后果**。
+    //
+    // 旧实现里 `contains_item_id` 只扫主 `.jsonl`，所以只存在于未提交
+    // `.partial.json` 的锚点会被判「缺失」→ `stale_context`。spec §2.2.1 要求
+    // partial 兜底（崩溃恢复后的锚点不该被误判缺失），于是这里改为**放行**。
+    // 这不是回归，是故意选的更宽容一侧；本用例让这个行为变化可见。
+    //
+    // 负向控制已有 `turn_start_with_a_same_epoch_but_absent_anchor_is_rejected`
+    // 覆盖（两边都没有的锚点仍拒），故这里只钉正向。
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    // 手工落一份「崩溃残留」的 checkpoint：其中 item 从未被 append 到主 jsonl。
+    let partial = dir
+        .path()
+        .join(".yi-agent/threads")
+        .join(format!("{tid}.partial.json"));
+    std::fs::write(
+        &partial,
+        serde_json::to_vec(&json!({
+            "turn_id": "turn-crashed",
+            "items": [{
+                "type": "agentMessage",
+                "id": "partial-only-item",
+                "text": "never committed to the main log",
+            }],
+            "messages": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let resp = rpc(
+        &mut h,
+        76,
+        "turn/start",
+        json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": "next" }],
+            "contextAnchor": { "contentEpoch": 0, "lastItemId": "partial-only-item" },
+        }),
+    )
+    .await;
+    assert!(
+        resp.get("error").is_none(),
+        "an anchor present only in an uncommitted partial must be accepted \
+         (deliberate widening, spec §2.2.1): {resp}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn thread_compact_is_rejected_while_a_turn_is_running() {
     let mut h = Harness::with_factory(build_slow_agent, PERMISSION_TIMEOUT);
     let tid = start_thread(&mut h).await;
