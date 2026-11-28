@@ -716,6 +716,21 @@ afterEach(async () => {
 
 const modeTrigger = () => screen.getByRole("button", { name: /mode/i });
 
+/**
+ * 远端冷开的就绪判据（第二阶段）。
+ *
+ * 手机端冷开一个会话**不再**发 `thread/resume`，改发有界只读尾部
+ * `thread/readItems({ threadId, limit: 60 })`。因此「应用/会话已就绪」的旧判据
+ * （等一条 resume 出现）已不再成立：要等的是那条尾部读发出、并从 syncing 收敛
+ * （否则发送会被「正在同步」拦下）。
+ */
+async function waitForColdOpen() {
+  await waitFor(() =>
+    expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
+  );
+  await waitFor(() => expect(screen.queryByText(/正在同步/)).toBeNull());
+}
+
 /** Open the chip menu → pick YOLO → confirm. */
 function enableYolo() {
   fireEvent.click(modeTrigger());
@@ -3487,12 +3502,15 @@ describe("App mobile repair path", () => {
       // **A 的内容必须离场**：这条是本用例的核心。`warm` 不清则 a1 被判
       // 「已 resume 过」，早退分支留下 A 的对话在屏上。
       expect(screen.queryByText("A content")).toBeNull();
-      // 且必须真的对 a1 重新 resume 一次（新服务端的新会话，得重建 agent）。
+      // 且必须真的对 a1 重新读一次尾部：新服务端上的 a1 是另一条会话，冷开走
+      // `thread/readItems`（第二阶段不再 resume）。warm 若没被清，这次冷开会因
+      // 「已 resume 过」而早退，A 的对话就留在屏上——本断言钉住它确实被重新打开。
       const latest = clients[clients.length - 1];
       expect(
         latest.requests.some(
           (r: { method: string; params: unknown }) =>
-            r.method === "thread/resume" && (r.params as { threadId: string }).threadId === "a1",
+            r.method === "thread/readItems" &&
+            (r.params as { threadId: string }).threadId === "a1",
         ),
       ).toBe(true);
       // 盘上属于 A 的内容也必须没了（resetCacheScope 的异步段清 IndexedDB）。
@@ -5284,9 +5302,7 @@ describe("App 远端图片上传", () => {
     const t = stubHeicTranscoder();
     try {
       render(<App />);
-      await waitFor(() =>
-        expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
-      );
+      await waitForColdOpen();
 
       // iPhone 相机的默认格式：扩展名与 MIME 都是 HEIC。不转码的话服务端不认，
       // 但**也不能在客户端预检就被当「不支持的图片类型」拦下**——那会让这条路永
@@ -5329,9 +5345,7 @@ describe("App 远端图片上传", () => {
     asRemote();
     const server = uploadServer();
     render(<App />);
-    await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
-    );
+    await waitForColdOpen();
 
     await pickImagesRemote([new File([new Uint8Array([1, 2, 3])], "截图.png", { type: "image/png" })]);
 
@@ -5371,9 +5385,7 @@ describe("App 远端图片上传", () => {
     asRemote();
     uploadServer({ failBeginFor: "坏的" });
     render(<App />);
-    await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
-    );
+    await waitForColdOpen();
 
     // 一次多选里混着好坏是常态：坏的只报它自己，好的照样入列。
     await pickImagesRemote([
@@ -5512,18 +5524,22 @@ describe("App mobile local cache", () => {
     await waitFor(() => expect(screen.getByText("server-only")).toBeTruthy());
   });
 
-  it("restores the cached selected thread instead of the first server thread", async () => {
+  it("cold-opens the cached selected thread instead of the first server thread", async () => {
     asRemote();
     seedListCache([{ thread_id: "t1", title: "cached-one" }], "t1");
     render(<App />);
+    // 第二阶段远端冷开读尾部（`thread/readItems`），不再 resume；恢复出的选中项
+    // 必须仍是 t1，而不是服务端列表的第一条。
     await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
-    const resumed = clients[0].requests
-      .filter((r) => r.method === "thread/resume")
+    const opened = clients[0].requests
+      .filter((r) => r.method === "thread/readItems")
       .map((r) => (r.params as { threadId: string }).threadId);
-    expect(resumed).toEqual(["t1"]);
+    expect(opened).toEqual(["t1"]);
+    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
   });
+
 
   it("keeps a cache-restored selection over the first server thread on the first handshake", async () => {
     asRemote();
@@ -5535,14 +5551,15 @@ describe("App mobile local cache", () => {
     seedListCache([{ thread_id: "t2", title: "two" }], "t2");
     render(<App />);
     await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
-    const resumed = clients[0].requests
-      .filter((r) => r.method === "thread/resume")
+    const opened = clients[0].requests
+      .filter((r) => r.method === "thread/readItems")
       .map((r) => (r.params as { threadId: string }).threadId);
-    expect(resumed).toContain("t2");
-    expect(resumed).not.toContain("t1");
+    expect(opened).toContain("t2");
+    expect(opened).not.toContain("t1");
   });
+
 
   it("prefills cached content, then the server replay replaces it in place", async () => {
     asRemote();
@@ -5569,46 +5586,38 @@ describe("App mobile local cache", () => {
     expect(screen.queryByText("cached text")).toBeNull();
   });
 
-  it("drops a cached item the server no longer has after a full replay", async () => {
+  it("drops cached content the server's full verdict invalidated, before reading the tail", async () => {
     asRemote();
     seedListCache([{ thread_id: "t1", title: "one" }], "t1");
+    // 服务端判 full：缓存属于旧世代（2 → 4），整段内容失效。第二条 "B" 在服务端
+    // 早已不存在，它绝不能留在屏上——那是「幽灵内容」。第二阶段冷开不再回放历史，
+    // 故「对账」发生在两处：full 裁决的 adoptEpoch 清空 + 随后的尾部读填权威内容。
+    state.dataSources["initialize"] = () =>
+      Promise.resolve({
+        serverInfo: {}, protocolVersion: 1, capabilities: {},
+        syncPlan: [{ threadId: "t1", action: "full", epoch: 4, reason: "epoch_changed" }],
+      });
     contentStore.current = new MemoryContentStore();
     await contentStore.current.write({
-      threadId: "t1", savedAt: Date.now(), lastServerItemId: "B",
+      threadId: "t1", savedAt: Date.now(), lastServerItemId: "B", contentEpoch: 2,
       items: [
         { type: "agentMessage", id: "A", text: "keep me" },
         { type: "agentMessage", id: "B", text: "ghost" },
       ], trimmed: false, bytes: 20,
     });
-    // Resume replays only A; B is gone server-side. Resume is stalled so the
-    // replay can be delivered live, mirroring the production ordering: on the
-    // real ws path the replay frames (thread/started + items/completed) are
-    // enqueued BEFORE the resume response, so every id is collected by the time
-    // `endReplay()` runs. The test double resolves `thread/resume` synchronously
-    // (it cannot emit frames), so we hold it open and push the frame ourselves —
-    // otherwise `endReplay()` would see an empty set, which per the production
-    // guard is NOT treated as "server has no items" (see the test above, where
-    // empty-replay must not wipe the prefill).
-    let releaseResume!: () => void;
-    state.dataSources["thread/resume"] = () =>
-      new Promise((resolve) => {
-        releaseResume = () =>
-          resolve({ thread_id: "t1", cwd: "/w", model: "m", permission_mode: "normal" });
-      });
-    state.dataSources["thread/readItems"] = () => ({ items: [] });
-    render(<App />);
-    await waitFor(() => expect(screen.getByText("ghost")).toBeTruthy());
-    // A arrives live while the resume is still in flight → collected for reconcile.
-    act(() => {
-      for (const h of state.notifHandlers)
-        h({ method: "item/completed", params: { thread_id: "t1", item: { type: "agentMessage", id: "A", text: "keep me" } } });
+    // 服务端的真实尾巴只有 A。
+    state.dataSources["thread/readItems"] = () => ({
+      items: [{ type: "agentMessage", id: "A", text: "keep me" }],
+      hasOlder: false,
     });
+    render(<App />);
     await waitFor(() => expect(screen.getByText("keep me")).toBeTruthy());
-    // Now the resume settles: dropStale({"A"}) removes the ghost, keeps A.
-    act(() => releaseResume());
-    await waitFor(() => expect(screen.queryByText("ghost")).toBeNull());
-    expect(screen.getByText("keep me")).toBeTruthy();
+    // B 在服务端已不存在 ⇒ 必须离场，而不是留在缓存内容里。
+    expect(screen.queryByText("ghost")).toBeNull();
+    // 且不 resume：冷开走有界只读尾部（spec §3.3）。
+    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
   });
+
 
   it("keeps remote list snapshots out of the desktop first paint", async () => {
     localStorage.setItem("yi-agent.threadListCache", JSON.stringify({
@@ -5643,7 +5652,7 @@ describe("App mobile local cache", () => {
     expect(contentStore.current).toBeNull();
   });
 
-  it("resumes a thread the server flagged full, and drops the ghost content", async () => {
+  it("cold-opens a thread the server flagged full, and drops the ghost content", async () => {
     asRemote();
     // 服务端说这个会话 epoch 变了（期间被 clear 过）。
     state.dataSources["initialize"] = () =>
@@ -5657,25 +5666,45 @@ describe("App mobile local cache", () => {
       items: [{ type: "agentMessage", id: "ghost", text: "stale content" }],
       trimmed: false, bytes: 1,
     });
+    state.dataSources["thread/readItems"] = () => ({
+      items: [{ type: "agentMessage", id: "i-42", text: "fresh tail" }],
+      hasOlder: false,
+    });
 
     render(<App />);
+    // 冷开读尾部（不再 resume）；幽灵内容必须被清掉，而不是留在屏上。
     await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
-    // 幽灵内容必须被清掉，而不是留在屏上。
     await waitFor(() => expect(screen.queryByText("stale content")).toBeNull());
+    await waitFor(() => expect(screen.getByText("fresh tail")).toBeTruthy());
+    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
   });
 
-  it("forces a full resume for a trimmed cache even when the plan says none", async () => {
+
+  it("reuses a trimmed cache instead of forcing a full resume, and pages the head on demand", async () => {
     asRemote();
-    // 服务端**正确地说 none**（同世代、锚点仍在日志里）——但本地条目因超 1MB 丢过
-    // 头部。照 none 跳过 resume 会让用户静默看到一个被截断的会话（spec §4.2 例外）。
-    // 这条只依赖客户端自己知道的信息（自己有没有裁过），故 plan 覆盖时也必须生效。
+    // 服务端**正确地说 none**（同世代、锚点仍在）。第二阶段删掉了「裁剪 ⇒ 强升
+    // full」这条客户端例外：裁剪缓存直接复用，缺掉的头部改由 `hasOlder` +
+    // `beforeItemId` 按需补（spec §3.2）。本用例过去钉的是相反的行为，现在钉新契约：
+    // 不 resume、缓存尾部直接渲染、头部缺口由分页补上。
     state.dataSources["initialize"] = () =>
       Promise.resolve({
         serverInfo: {}, protocolVersion: 1, capabilities: {},
         syncPlan: [{ threadId: "t1", action: "none", epoch: 3, reason: "match" }],
       });
+    state.dataSources["thread/readItems"] = (params) => {
+      const p = params as { beforeItemId?: string; afterItemId?: string };
+      if (p.beforeItemId === "i-tail") {
+        return {
+          items: [{ type: "agentMessage", id: "i-head", text: "older head" }],
+          hasOlder: false,
+          oldestItemId: "i-head",
+        };
+      }
+      // 静默尾部补齐（afterItemId）与其它读：没有新内容。
+      return { items: [], hasOlder: false };
+    };
     contentStore.current = new MemoryContentStore();
     await contentStore.current.write({
       threadId: "t1", savedAt: Date.now(), lastServerItemId: "i-tail", contentEpoch: 3,
@@ -5684,10 +5713,27 @@ describe("App mobile local cache", () => {
     });
 
     render(<App />);
+    // 缓存直接渲染，绝不 resume。
+    await waitFor(() => expect(screen.getByText("tail only")).toBeTruthy());
+    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
+    // 「被裁过」投影成「还有更早」：入口出现，来自缓存自身而非服务端 hasOlder。
+    fireEvent.click(await screen.findByRole("button", { name: "加载更早消息" }));
     await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      expect(
+        clients[0].requests.some(
+          (r) =>
+            r.method === "thread/readItems" &&
+            (r.params as { beforeItemId?: string }).beforeItemId === "i-tail",
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText("older head")).toBeTruthy());
+    // 补齐到顶：入口消失。
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "加载更早消息" })).toBeNull(),
     );
   });
+
 
   it("catches up a thread the server marked none so a stale tail is filled", async () => {
     asRemote();
@@ -5787,8 +5833,9 @@ describe("App mobile local cache", () => {
     };
 
     render(<App />);
+    // 冷开读尾部（第二阶段不再 resume）；等到这条读发出即说明裁决已落定。
     await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
     // 此刻裁决已判 full 并 adoptEpoch（世代 2→4）。
     release();
@@ -5866,10 +5913,8 @@ describe("App mobile local cache", () => {
     asRemote();
     contentStore.current = new MemoryContentStore();
     render(<App />);
-    await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
-    );
-    // resume 已回放并置 warm；此刻会话 idle 且已在订阅窗口内 —— 切回不应置 syncing
+    await waitForColdOpen();
+    // 尾部已读回并置 warm；此刻会话 idle 且已在订阅窗口内 —— 切回不应置 syncing
     // 也绝不能让用户永久无法发送（设计 §11 风险 3）。
     await waitFor(() => expect(screen.queryByText(/正在同步/)).toBeNull());
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "hi" } });
@@ -5887,9 +5932,7 @@ describe("App mobile local cache", () => {
       throw { code: -32026, data: { code: "stale_context" } };
     };
     render(<App />);
-    await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
-    );
+    await waitForColdOpen();
 
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "hello" } });
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
@@ -5900,10 +5943,11 @@ describe("App mobile local cache", () => {
       expect((turns[0].params as { contextAnchor?: unknown }).contextAnchor).toBeTruthy();
     });
 
-    // 不自动重发：只提示 + 触发重同步（多一次 thread/resume）。
+    // 不自动重发：只提示 + 触发重同步。第二阶段的重同步是再读一次尾部
+    // （`thread/readItems`），不是重放全量历史（spec §3.3 第 3 点）。
     await waitFor(() =>
       expect(
-        clients[0].requests.filter((r) => r.method === "thread/resume").length,
+        clients[0].requests.filter((r) => r.method === "thread/readItems").length,
       ).toBeGreaterThan(1),
     );
     // 发送没有成功：乐观回声（用户气泡）必须回滚，否则转录里会留下一条「已发出」
@@ -6055,9 +6099,7 @@ describe("App mobile local cache", () => {
     seedListCache([{ thread_id: "t1", title: "one" }], "t1");
     contentStore.current = new MemoryContentStore();
     render(<App />);
-    await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
-    );
+    await waitForColdOpen();
     await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
 
     // **必须先有真实内容**：空会话的 `persistContent` 走 `skipped`（Task 2），
@@ -6246,13 +6288,13 @@ describe("App mobile offline UX", () => {
     asRemote();
     seed("idle", "t1");
     contentStore.current = new MemoryContentStore();
-    // 握手顺序是 initialize → listAll → selectThread(resume) → setStatus("connected")，
-    // 故让 resume 挂起就足以同时满足 ①②：status 仍停在 connecting（offline 为真），
+    // 握手顺序是 initialize → listAll → selectThread(冷开读尾部) → setStatus("connected")，
+    // 故让那条尾部读挂起就足以同时满足 ①②：status 仍停在 connecting（offline 为真），
     // 而该会话的 syncState 已被置为 syncing。
-    state.dataSources["thread/resume"] = () => new Promise(() => {});
+    state.dataSources["thread/readItems"] = () => new Promise(() => {});
     render(<App />);
     await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
     const notice = await screen.findByText(/离线内容|正在同步|内容未缓存/);
     expect(notice.textContent ?? "").not.toMatch(/\d{3,}d/);
@@ -6280,6 +6322,12 @@ describe("App mobile reopen keeps the selection", () => {
       .filter((r) => r.method === "thread/resume")
       .map((r) => (r.params as { threadId: string }).threadId);
 
+  /** 远端冷开"打开了哪些会话"的证据：尾部读（`thread/readItems`）的 threadId。 */
+  const openedOn = (client: { requests: { method: string; params: unknown }[] }) =>
+    client.requests
+      .filter((r) => r.method === "thread/readItems")
+      .map((r) => (r.params as { threadId: string }).threadId);
+
   // 模拟一台「切后台后 socket 已被系统掐断」的手机：宿主先报 exited（App 据此清
   // 掉 warm，新进程的记忆确实是空的），用户仍在看 t2；随后 App 切回前台，前台
   // 唤醒立刻重建客户端并重放整趟握手。重放里 selectThread 是冷会话（warm 已清），
@@ -6298,18 +6346,19 @@ describe("App mobile reopen keeps the selection", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
     fireEvent.click(screen.getByText("two"));
-    await waitFor(() => expect(resumedOn(clients[0])).toContain("t2"));
+    // 第二阶段远端冷开读尾部，不再 resume：选中 t2 的证据是发出了一条 t2 的尾部读。
+    await waitFor(() => expect(openedOn(clients[0])).toContain("t2"));
     clients[0].requests.length = 0;
     foregroundAfterDeadSocket();
     await waitFor(() => expect(clients.length).toBeGreaterThan(1));
     await waitFor(() =>
       expect(clients[clients.length - 1].requests.some((r) => r.method === "thread/listAll")).toBe(true),
     );
-    // 重连绝不能把选中的会话踢回第一条：并且保留的会话要被**真正**重新
-    // resume（新进程记忆为空，冷会话），否则视图留着而实时更新静默停摆。
+    // 重连绝不能把选中的会话踢回第一条：并且保留的会话要被**真正**重新打开
+    // （新进程记忆为空，冷会话 ⇒ 一条新的尾部读），否则视图留着而实时更新静默停摆。
     const last = clients[clients.length - 1];
-    await waitFor(() => expect(resumedOn(last)).toContain("t2"));
-    expect(resumedOn(last)).not.toContain("t1");
+    await waitFor(() => expect(openedOn(last)).toContain("t2"));
+    expect(openedOn(last)).not.toContain("t1");
     expect(
       last.requests.some(
         (r) =>
@@ -6318,6 +6367,7 @@ describe("App mobile reopen keeps the selection", () => {
       ),
     ).toBe(true);
   });
+
 
   it("keeps the current thread across a foreground reconnect on the desktop too", async () => {
     state.threads = threads();
@@ -6880,6 +6930,14 @@ describe("App 同步状态机（手机端黑屏）", () => {
   const resumeCount = () =>
     clients[0].requests.filter((r) => r.method === "thread/resume").length;
 
+  /**
+   * 第二阶段：手机端冷开的请求是 `thread/readItems`，不是 `thread/resume`。
+   * 本套里凡「曾经用 resume 驱动失败/挂起/就绪」的用例，现在都改由这条尾部读驱动
+   * ——它才是冷开真正发生的那一次 RPC（spec §3.3）。
+   */
+  const coldOpenCount = () =>
+    clients[0].requests.filter((r) => r.method === "thread/readItems").length;
+
   /** 服务端的 resume 回包形状（`session.refreshThreads` 的兜底读会用到）。 */
   const resumeOk = (threadId: string) => ({
     thread_id: threadId,
@@ -7085,14 +7143,15 @@ describe("App 同步状态机（手机端黑屏）", () => {
     } finally { uuid.mockRestore(); }
   });
 
-  it("a failing resume is not reported as synced", async () => {
+  it("a failing cold open is not reported as synced", async () => {
     asRemote();
-    state.dataSources["thread/resume"] = () => {
+    // 冷开的失败现在是尾部读的失败（不再 resume）。
+    state.dataSources["thread/readItems"] = () => {
       throw { code: -32602, message: "unknown thread" };
     };
     render(<App />);
     await waitFor(() => expect(clients.length).toBeGreaterThan(0));
-    await waitFor(() => expect(resumeCount()).toBeGreaterThan(0));
+    await waitFor(() => expect(coldOpenCount()).toBeGreaterThan(0));
     // 失败必须落在 failed，而不是历史行为里的「谎报 synced」。
     // Task 6 之前也没有占位：先用状态直接断言（Task 6 之后同一状态会画成占位）。
     await waitFor(() =>
@@ -7108,6 +7167,7 @@ describe("App 同步状态机（手机端黑屏）", () => {
     expect(document.body.textContent).not.toContain("内容未缓存 · 连接断开");
   });
 
+
   it("tapping a failed thread again retries instead of bailing", async () => {
     asRemote();
     state.threads = [
@@ -7115,32 +7175,36 @@ describe("App 同步状态机（手机端黑屏）", () => {
       { thread_id: "t2", title: "two", permission_mode: "normal" },
     ];
     let calls = 0;
-    state.dataSources["thread/resume"] = (params) => {
+    // 冷开的失败/成功都由尾部读决定；前两次（握手里的 t1、首次点 t2）拒绝，
+    // 之后放行——模拟用户重试成功。
+    state.dataSources["thread/readItems"] = (params) => {
       calls += 1;
-      const id = (params as { threadId: string }).threadId;
-      // 前两次（握手里的 t1、首次点 t2）拒绝，之后放行——模拟用户重试成功。
       if (calls <= 2) throw { code: -32602, message: "unknown thread" };
-      return resumeOk(id);
+      const id = (params as { threadId: string }).threadId;
+      return { items: [{ type: "agentMessage", id: `i-${id}`, text: `tail ${id}` }], hasOlder: false };
     };
     render(<App />);
     await waitFor(() => expect(clients.length).toBeGreaterThan(0));
-    await waitFor(() => expect(resumeCount()).toBeGreaterThan(0));
+    await waitFor(() => expect(coldOpenCount()).toBeGreaterThan(0));
 
     fireEvent.click(screen.getByText("two"));
-    await waitFor(() => expect(resumeCount()).toBe(2));
-    // 再点一次：修复前被 inWindow 早退挡掉，计数停在 2。
+    await waitFor(() => expect(coldOpenCount()).toBe(2));
+    // 再点一次：修复前被 inWindow 早退挡掉，计数停在 2。失败路径必须 forget(id)，
+    // 否则用户永远没有重试机会。
     fireEvent.click(screen.getByText("two"));
-    await waitFor(() => expect(resumeCount()).toBe(3));
+    await waitFor(() => expect(coldOpenCount()).toBe(3));
   });
+
 
   it("a failed thread refuses to send and explains why", async () => {
     asRemote();
-    state.dataSources["thread/resume"] = () => {
+    // 冷开失败 ⇒ 尾部读失败（不再 resume）。
+    state.dataSources["thread/readItems"] = () => {
       throw { code: -32602, message: "unknown thread" };
     };
     render(<App />);
     await waitFor(() => expect(clients.length).toBeGreaterThan(0));
-    await waitFor(() => expect(resumeCount()).toBeGreaterThan(0));
+    await waitFor(() => expect(coldOpenCount()).toBeGreaterThan(0));
     typeAndSendOnMobile("hello");
     // 失败态必须与 syncing 一样拦在 send 之外（spec §6 不变量 8）。
     await waitFor(() =>
@@ -7178,7 +7242,9 @@ describe("App 同步状态机（手机端黑屏）", () => {
 
   it("shows a skeleton, not a blank pane, while a cold thread syncs", async () => {
     asRemote();
-    state.dataSources["thread/resume"] = () => new Promise(() => {});
+    // 冷开在途 = 尾部读挂起（不再 resume）。悬着的必须是那条读：返回数据会立刻
+    // 填满转录，骨架就消失了。
+    state.dataSources["thread/readItems"] = () => new Promise(() => {});
     render(<App />);
     await waitFor(() => expect(clients.length).toBeGreaterThan(0));
     await waitFor(() =>
@@ -7186,12 +7252,17 @@ describe("App 同步状态机（手机端黑屏）", () => {
     );
   });
 
-  it("shows a retry affordance when resume never settles", async () => {
-    // fake timers：停滞判定靠真实的 15s，必须把时间推进过去。
+  it("shows a retry affordance when the cold open fails", async () => {
+    // 注意：第二阶段的冷开尾部读**没有**停滞看门狗（spec 只为 `ensureRuntimeActive`
+    // 指定了 `SYNC_IDLE_TIMEOUT_MS`）。故「永远挂起 ⇒ 15s 后给重试」这条已不成立；
+    // 用户可见的结果仍是「失败态 + 重试」——由一条失败的尾部读驱动，那正是冷开本身
+    // 的失败。fake timers 只用来把异步收敛推完。
     vi.useFakeTimers();
     try {
       asRemote();
-      state.dataSources["thread/resume"] = () => new Promise(() => {});
+      state.dataSources["thread/readItems"] = () => {
+        throw { code: -32602, message: "unknown thread" };
+      };
       render(<App />);
       await act(async () => {
         await vi.advanceTimersByTimeAsync(0);
@@ -7206,21 +7277,16 @@ describe("App 同步状态机（手机端黑屏）", () => {
     }
   });
 
-  it("keeps a successful replay synced while the sidebar refresh is stalled", async () => {
+  it("keeps a successful cold open synced while the sidebar refresh is stalled", async () => {
     vi.useFakeTimers();
     try {
       asRemote();
-      state.dataSources["thread/resume"] = () => {
-        state.notifHandlers[0]({
-          method: "items/completed",
-          params: {
-            thread_id: "t1",
-            items: [{ type: "agentMessage", id: "history-1", text: "完整历史已加载" }],
-          },
-        });
-        // Only the post-replay list refresh stalls; the startup list has arrived.
+      // 第二阶段冷开读尾部；内容一到就是权威内容，附属的列表刷新挂起不得把它
+      // 判成超时或失败。
+      state.dataSources["thread/readItems"] = () => {
+        // Only the post-open list refresh stalls; the startup list has arrived.
         state.dataSources["thread/listAll"] = () => new Promise(() => {});
-        return resumeOk("t1");
+        return { items: [{ type: "agentMessage", id: "history-1", text: "完整历史已加载" }], hasOlder: false };
       };
       render(<App />);
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
@@ -7236,12 +7302,18 @@ describe("App 同步状态机（手机端黑屏）", () => {
     }
   });
 
-  it("keeps a long replay alive while history chunks continue arriving", async () => {
+
+  it("keeps a long cold-open tail read alive while notification frames keep arriving", async () => {
+    // 第二阶段远端冷开只有一条有界尾部读，没有「分块回放」可言——分块回放只存在于
+    // 桌面端的 `historyFirst` + resume 路径（那由本文件其它用例覆盖）。这里保留本套
+    // 真正要保护的性质：一条漫长的冷开不会因等待期间有通知帧到达而被误判超时，
+    // 且内容到达后如实收敛。
     vi.useFakeTimers();
     try {
       asRemote();
-      let finish!: (value: unknown) => void;
-      state.dataSources["thread/resume"] = () => new Promise(resolve => { finish = resolve; });
+      let settle!: (value: unknown) => void;
+      state.dataSources["thread/readItems"] = () =>
+        new Promise((resolve) => { settle = resolve; });
       render(<App />);
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       for (let i = 0; i < 6; i += 1) {
@@ -7257,7 +7329,13 @@ describe("App 同步状态机（手机端黑屏）", () => {
         });
         expect(document.body.textContent).not.toContain("内容加载超时");
       }
-      await act(async () => { finish(resumeOk("t1")); });
+      // 尾部读落定：服务端内容（与等待期收到的 live 帧）都在，同步态收敛。
+      await act(async () => {
+        settle({
+          items: [{ type: "agentMessage", id: "history-5", text: "历史分块 5" }],
+          hasOlder: false,
+        });
+      });
       expect(document.body.textContent).toContain("历史分块 5");
       expect(document.body.textContent).not.toContain("正在同步");
     } finally {
@@ -7265,20 +7343,37 @@ describe("App 同步状态机（手机端黑屏）", () => {
     }
   });
 
-  it("retrying from the failure pane re-issues thread/resume", async () => {
+
+  it("retrying from the failure pane re-issues the cold-open read", async () => {
     asRemote();
-    state.dataSources["thread/resume"] = () => {
-      throw { code: -32602, message: "unknown thread" };
+    // 冷开失败 ⇒ 尾部读失败。第二次（重试）成功：这样既能看到重试真的重发，
+    // 也能看到失败态被清掉、权威内容落地——「重试路径清空并重驱」这条契约。
+    let attempt = 0;
+    state.dataSources["thread/readItems"] = () => {
+      attempt += 1;
+      if (attempt === 1) throw { code: -32602, message: "unknown thread" };
+      return {
+        items: [{ type: "agentMessage", id: "i-42", text: "重试后的正文" }],
+        hasOlder: false,
+      };
     };
     render(<App />);
     await waitFor(() => expect(clients.length).toBeGreaterThan(0));
     await waitFor(() =>
       expect(document.querySelector('[data-testid="sync-failed"]')).toBeTruthy(),
     );
-    const before = resumeCount();
+    const before = coldOpenCount();
+    // 重试走 `selectThread(forceResume)`，它在远端同样重新读一次尾部（spec §3.3 第 3 点）。
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
-    await waitFor(() => expect(resumeCount()).toBe(before + 1));
+    await waitFor(() => expect(coldOpenCount()).toBe(before + 1));
+    // 失败态被清掉、正文落地：重试不是「再失败一次然后永远停住」。
+    await waitFor(() => expect(screen.getByText("重试后的正文")).toBeTruthy());
+    expect(document.querySelector('[data-testid="sync-failed"]')).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "重试" }),
+    ).toBeNull();
   });
+
 
   it("a retry in flight shows the skeleton, not the stale failure reason", async () => {
     // 失败后点重试：syncState 回到 syncing，而 syncError 必须已经清掉。
@@ -7291,7 +7386,8 @@ describe("App 同步状态机（手机端黑屏）", () => {
     // 状态转移里保证——那是纵深防御，不是当前唯一的正确性来源。
     asRemote();
     let attempt = 0;
-    state.dataSources["thread/resume"] = () => {
+    // 冷开的成败由尾部读决定；第一次失败、第二次永不回包（在途）。
+    state.dataSources["thread/readItems"] = () => {
       attempt += 1;
       if (attempt === 1) throw { code: -32602, message: "unknown thread" };
       return new Promise(() => {});
@@ -7301,7 +7397,7 @@ describe("App 同步状态机（手机端黑屏）", () => {
       expect(document.querySelector('[data-testid="sync-failed"]')).toBeTruthy(),
     );
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
-    // 第二次 resume 永不回包：此刻是「正在同步」，不是「失败」。
+    // 第二次尾部读永不回包：此刻是「正在同步」，不是「失败」。
     await waitFor(() =>
       expect(document.querySelector('[data-testid="sync-skeleton"]')).toBeTruthy(),
     );
@@ -7361,7 +7457,8 @@ describe("App 同步状态机（手机端黑屏）", () => {
 
   it("the cache notice names the real reason while syncing on a cold start", async () => {
     asRemote();
-    state.dataSources["thread/resume"] = () => new Promise(() => {});
+    // 冷开在途 = 尾部读挂起（不再 resume）。
+    state.dataSources["thread/readItems"] = () => new Promise(() => {});
     render(<App />);
     await waitFor(() => expect(clients.length).toBeGreaterThan(0));
     await waitFor(() => {
@@ -7679,8 +7776,14 @@ describe("App 旁支视图", () => {
     state.sideSupported = true;
     state.sideInstanceId = "host-test";
     render(<App />);
+    // 父会话的「打开」按客户端分流：桌面端 resume（`historyFirst` + 回放），
+    // 手机端冷开读尾部（`thread/readItems`）。旁支用例两种都可能跑，故等其一。
     await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+      expect(
+        clients[0].requests.some(
+          (r) => r.method === "thread/resume" || r.method === "thread/readItems",
+        ),
+      ).toBe(true),
     );
   }
 

@@ -1944,6 +1944,13 @@ export default function App() {
             if (v.session.items.length === 0) {
               v.syncState = "failed";
               v.syncError = formatError(e);
+              // 必须把会话摘出订阅窗口，否则它是死路一条：进入本函数时
+              // `subWindow.current.touch(id)` 已把它记进窗口，而上方的早退判据是
+              // `inWindow || running`。不摘掉，用户再点多少次都被那个早退挡回去，
+              // 永远没有重试机会（`failSync` 的注释记着同一条约定，resume 路径靠它）。
+              // 有内容时不摘：那不是失败态的会话，不该被移出热窗口。
+              subWindow.current.forget(id);
+              warm.current.delete(id);
             } else {
               v.syncState = "synced";
             }
