@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   SessionGroup,
   ThreadSummary,
@@ -180,6 +180,7 @@ export function ThreadSidebar({
   isMobile = false,
   statusStale = false,
   leadAgentEnabled = true,
+  revealRequest = null,
 }: {
   groups: WorkspaceGroup[];
   /** Recent dirs for the New-thread dropdown. */
@@ -270,6 +271,14 @@ export function ThreadSidebar({
    * 所有既有侧栏渲染突然少一行组长。生产路径由 `App` 显式传入真实开关值。
    */
   leadAgentEnabled?: boolean;
+  /**
+   * 侧栏外部导航（灵动岛点击 / 看板卡片 / 审批横幅 / fork）的一次性请求：
+   * 把该会话所在的折叠层全部展开、清掉搜索与多选、滚到该行。
+   *
+   * `nonce` 必需：再次点开同一条会话时 `threadId` 不变，没有它就不会重跑。
+   * 缺省 `null`：既有用法（含全部既有测试）行为逐字节不变。
+   */
+  revealRequest?: { threadId: string; nonce: number } | null;
 }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -327,6 +336,15 @@ export function ThreadSidebar({
   >(null);
   // 组框的展开集合（键为 group id）：与 workspace 折叠分开，折叠目录不等于折叠组。
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  // 外部导航的两阶段揭示：阶段 1 展开折叠层并登记本状态，阶段 2 在 DOM
+  // 提交后量位置并滚动。`pendingScroll` 自身是 state，所以即使一个折叠
+  // 开关都没变（目录本来就展开），也保证有一次 commit 后的测量机会。
+  const [pendingScroll, setPendingScroll] = useState<{
+    threadId: string;
+    nonce: number;
+  } | null>(null);
+  const lastRevealNonceRef = useRef<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   /**
    * 是否有修饰键（Cmd/Ctrl/Shift）正被按住。
    *
@@ -1030,6 +1048,7 @@ export function ThreadSidebar({
         key={t.thread_id}
         {...dataAttr}
         data-thread-row={t.thread_id}
+        aria-current={active ? "true" : undefined}
         // 指针拖拽：按下先只记起点，越过 4px 阈值才算拖（否则仍是点击）。
         onPointerDown={
           dragging
@@ -1430,6 +1449,7 @@ export function ThreadSidebar({
         key={t.thread_id}
         data-lead-row=""
         data-thread-row={t.thread_id}
+        aria-current={active ? "true" : undefined}
         onClick={(e) => {
           if (editingId) return;
           // 与普通会话行同一套多选语义：多选是"临时搭建的动作上下文"，
@@ -1492,6 +1512,131 @@ export function ThreadSidebar({
   }, [workspaces]);
   // 搜索期间忽略折叠状态；三个 Set 全程不被写入，清空后原样恢复。
   const pinnedCollapsedNow = searching ? false : pinnedCollapsed;
+
+  // 阶段 1：只在这里写折叠与干扰态。展开**只增不减**——只从收起集合里摘、
+  // 只往展开集合里加、只置 false，绝不把用户刚展开的东西关掉。
+  useEffect(() => {
+    if (revealRequest === null) return;
+    if (lastRevealNonceRef.current === revealRequest.nonce) return;
+    lastRevealNonceRef.current = revealRequest.nonce;
+    const threadId = revealRequest.threadId;
+
+    // 清干扰态：搜索会把目标行过滤掉，多选会让旧行的 ring 盖过当前行，
+    // 打开的菜单会挡住行本身，未退出的行内重命名会拦截后续点击。
+    setQuery("");
+    setSelected(new Set());
+    setSelectionAnchor(null);
+    setMenu(null);
+    setNewMenuOpen(false);
+    setEditingId(null);
+
+    const isLead = leadId !== null && threadId === leadId;
+    // 组长行常显在列表最顶部：没有折叠层可展开。
+    if (isLead) {
+      setPendingScroll({ threadId, nonce: revealRequest.nonce });
+      return;
+    }
+
+    const inPinned = pinned.some((t) => t.thread_id === threadId);
+    const owner = workspaceOfThread(threadId);
+    const boxes = groupsForThread(threadId);
+    const summary =
+      pinned.find((t) => t.thread_id === threadId) ??
+      groups.flatMap((g) => g.threads).find((t) => t.thread_id === threadId) ??
+      null;
+
+    // ① 置顶分区
+    if (inPinned) setPinnedCollapsed(false);
+
+    // ② 组框：目录与框本身是两个键，都要展开。与渲染同构——置顶但在框里的
+    //    会话在 Pinned 区与框内各出现一次，必须两处都可见。
+    for (const { workspace, group } of boxes) {
+      setCollapsed((prev) => {
+        if (!prev.has(workspace)) return prev;
+        const next = new Set(prev);
+        next.delete(workspace);
+        return next;
+      });
+      setExpandedGroups((prev) => {
+        if (prev.has(group.id)) return prev;
+        const next = new Set(prev);
+        next.add(group.id);
+        return next;
+      });
+    }
+
+    // ③ 驱动会话：只有未置顶的才由「驱动会话」小节渲染（那里过滤 !t.pinned），
+    //    置顶的只在 Pinned 区出现，故不展开该小节。
+    if (!inPinned && summary?.driver_ref) {
+      if (owner !== null) {
+        setCollapsed((prev) => {
+          if (!prev.has(owner)) return prev;
+          const next = new Set(prev);
+          next.delete(owner);
+          return next;
+        });
+        setBoardCollapsed((prev) => {
+          if (prev.has(owner)) return prev;
+          const next = new Set(prev);
+          next.add(owner);
+          return next;
+        });
+      }
+    }
+
+    // ④ 普通会话（未置顶、非驱动、不在任何组框里）：只展开所在目录。
+    if (!inPinned && !summary?.driver_ref && boxes.length === 0 && owner !== null) {
+      setCollapsed((prev) => {
+        if (!prev.has(owner)) return prev;
+        const next = new Set(prev);
+        next.delete(owner);
+        return next;
+      });
+    }
+
+    setPendingScroll({ threadId, nonce: revealRequest.nonce });
+  }, [revealRequest, pinned, groups, leadId, workspaceOfThread, groupsForThread]);
+
+  // 阶段 2：折叠状态已提交进 DOM 之后才量位置。依赖里带上四个折叠开关与
+  // `query`/`groups`，是为了「展开改变了布局、行被推到别处」时也能重新对齐；
+  // 而 `pendingScroll` 自身的 state 变化保证即使它们都没变也会跑一次。
+  //
+  // ⚠️ `pendingScroll` 必须留在 useState 里，不能图省事换成 ref。今天它看起来
+  // 「换成 ref 也照样滚」，是因为阶段 1 每次都 `setSelected(new Set())`——新引用，
+  // 必然弄脏一次 state，那次 commit 顺带把 ref 里的值送进本 effect。一旦有人
+  // 给阶段 1 的 setter 加上「没变就 bail out」的优化（例如
+  // `setSelected(prev => prev.size ? new Set() : prev)`），这个隐性依赖就断了，
+  // 折叠态全没变时不会有任何 commit，ref 版本会让揭示静默地不再滚动，而现有
+  // 用例**测不出来**（实测：state 版与 ref 版在单次 render 下 scrollTop 都是 164）。
+  useLayoutEffect(() => {
+    if (pendingScroll === null) return;
+    const container = scrollRef.current;
+    if (container === null) {
+      setPendingScroll(null);
+      return;
+    }
+    // 按属性值逐个比对，不用模板字符串拼选择器：thread_id 含引号/反斜杠时
+    // `[data-thread-row="..."]` 会抛 DOMException，jsdom 也没有 CSS.escape。
+    // 该属性在「置顶且属于某组」时不唯一，取 DOM 顺序第一个（顶部 Pinned 区）。
+    const row = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-thread-row]"),
+    ).find((el) => el.getAttribute("data-thread-row") === pendingScroll.threadId);
+    if (row !== undefined) {
+      const boxRect = container.getBoundingClientRect();
+      if (boxRect.height > 0) {
+        const rowRect = row.getBoundingClientRect();
+        if (rowRect.top < boxRect.top || rowRect.height >= boxRect.height) {
+          // 行顶在视口之上，或行本身比视口还高：对齐顶部。
+          container.scrollTop += rowRect.top - boxRect.top;
+        } else if (rowRect.bottom > boxRect.bottom) {
+          // 行底在视口之下：对齐底部。
+          container.scrollTop += rowRect.bottom - boxRect.bottom;
+        }
+        // 否则已完整可见：不动，避免无意义跳动。
+      }
+    }
+    setPendingScroll(null);
+  }, [pendingScroll, collapsed, boardCollapsed, expandedGroups, pinnedCollapsed, query, groups]);
 
   // 组长行与搜索结果同口径：复用 `filterThreadTree` 的匹配规则（同一份
   // haystack：标题 + 目录名 + 完整路径），避免出现「搜到了组内会话、组长却
@@ -1959,7 +2104,7 @@ export function ThreadSidebar({
         </Popover>
       </div>
       {!isMobile && searchBar}
-      <div className="flex-1 overflow-y-auto">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto">
         {isMobile && searchBar}
         <div data-thread-list-content="" className="pr-4">
           {groupCount(groups) === 0 && !searching && (

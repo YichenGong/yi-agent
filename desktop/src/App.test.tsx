@@ -15,7 +15,7 @@ type ThreadSeed = {
   driver_ref?: string;
 };
 
-const { clients, state, dragDrop, runtimeNative } = vi.hoisted(() => ({
+const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() => ({
   clients: [] as Array<{
     requests: { method: string; params: unknown }[];
     // The recovery hook the App injects as `RpcClient`'s 2nd constructor arg.
@@ -136,6 +136,9 @@ const { clients, state, dragDrop, runtimeNative } = vi.hoisted(() => ({
   },
   // 捕获 `@tauri-apps/api/webview` 注册的拖放 handler，供用例驱动事件。
   dragDrop: { fn: null as null | ((event: unknown) => void) },
+  // 捕获 `@tauri-apps/api/event` 注册的监听器，供用例手动触发灵动岛事件。
+  // `App` 用动态 import 订阅 `island://open-thread`，故必须在模块边界桩掉它。
+  tauriEvents: { handlers: new Map<string, (e: { payload: unknown }) => void>() },
 }));
 
 // 内容缓存模块级替换：每个用例本地/远端各一份内存实现。App 懒建，故用
@@ -606,6 +609,15 @@ vi.mock("@tauri-apps/api/webview", () => ({
   }),
 }));
 
+// 灵动岛跳转事件走动态 import 的 `@tauri-apps/api/event`。桩掉后在
+// `tauriEvents.handlers` 留痕，用例手动触发 `island://open-thread`。
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (event: string, handler: (e: { payload: unknown }) => void) => {
+    tauriEvents.handlers.set(event, handler);
+    return () => tauriEvents.handlers.delete(event);
+  },
+}));
+
 /** jsdom 的 rect 恒为 0，落点判定需要一个真矩形。 */
 function stubRect(el: HTMLElement, r: { left: number; top: number; right: number; bottom: number }) {
   el.getBoundingClientRect = () =>
@@ -683,6 +695,7 @@ beforeEach(() => {
   state.islandEnabledPreference = false;
   state.kanbanFlagEnabled = false;
   dragDrop.fn = null;
+  tauriEvents.handlers.clear();
   contentStore.current = null;
   contentStore.desktop = null;
   Element.prototype.scrollIntoView = vi.fn();
@@ -9452,5 +9465,68 @@ describe("App 模块收集", () => {
   it("App 模块可导入", async () => {
     const module = await import("./App");
     expect(typeof module.default).toBe("function");
+  });
+});
+
+describe("App 侧栏揭示接线", () => {
+  /** 手动触发灵动岛发来的跳转事件。 */
+  async function fireIslandOpen(threadId: string) {
+    await waitFor(() => expect(tauriEvents.handlers.has("island://open-thread")).toBe(true));
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({ payload: threadId });
+    });
+  }
+
+  it("灵动岛点击后展开所在目录并标出该行", async () => {
+    state.islandEnabledPreference = true;
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 收起第一个目录，让目标行从 DOM 消失。
+    fireEvent.click(document.querySelector('[aria-label="Collapse"]')!);
+    expect(document.querySelector('[data-thread-row="t2"]')).toBeNull();
+
+    await fireIslandOpen("t2");
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-thread-row="t2"]')?.getAttribute("aria-current")).toBe(
+        "true",
+      ),
+    );
+    expect(document.querySelector('[data-thread-row="t1"]')!.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("断线重连重选同一会话不触发展开（折叠布局保留）", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 用户手动收起一个目录。
+    fireEvent.click(document.querySelector('[aria-label="Collapse"]')!);
+    expect(document.querySelector('[aria-label="Expand"]')).not.toBeNull();
+
+    // 连接断开 → 新客户端建连 → 完成握手重放（含 thread/listAll 与重选同一会话，不带 reveal）。
+    await waitFor(() => expect(state.statusHandlers.length).toBeGreaterThan(0));
+    act(() => {
+      for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 });
+    });
+    await waitFor(() => expect(clients.length).toBe(2));
+    await waitFor(() =>
+      expect(clients[1].requests.some((r) => r.method === "thread/listAll")).toBe(true),
+    );
+
+    // 折叠状态必须原样保留：系统行为不该打散用户的布局。
+    expect(document.querySelector('[aria-label="Expand"]')).not.toBeNull();
   });
 });

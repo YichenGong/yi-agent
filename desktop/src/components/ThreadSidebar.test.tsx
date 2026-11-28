@@ -2343,3 +2343,303 @@ describe("ThreadSidebar relative time", () => {
     expect(container.textContent).toContain("5d");
   });
 });
+
+describe("ThreadSidebar reveal（侧栏外部导航）", () => {
+  const reveal = (threadId: string, nonce = 1) => ({ threadId, nonce });
+
+  it("展开被收起目录并让目标行出现", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    // 先收起 projA（其下是 alpha-thread / id=1）。
+    fireEvent.click(container.querySelector('[aria-label="Collapse"]')!);
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1") })} />);
+
+    expect(container.querySelector('[data-thread-row="1"]')).not.toBeNull();
+  });
+
+  it("展开默认收起的「驱动会话」小节（该 Set 是反极性）", () => {
+    const driverGroups: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [{ ...thread("d1", "driver-thread", "/work/projA"), driver_ref: "kanban" }],
+      },
+    ];
+    const { container, rerender } = renderSidebar({ groups: driverGroups, currentId: null });
+    // 默认收起：行不在 DOM 里。
+    expect(container.querySelector('[data-thread-row="d1"]')).toBeNull();
+
+    rerender(
+      <ThreadSidebar
+        {...sidebarProps({ groups: driverGroups, currentId: "d1", revealRequest: reveal("d1") })}
+      />,
+    );
+
+    expect(container.querySelector('[data-thread-row="d1"]')).not.toBeNull();
+  });
+
+  it("展开折叠的组框让成员行出现", () => {
+    const grouped: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [thread("1", "alpha-thread", "/work/projA")],
+        groups: [{ id: "grp-1", name: "登录模块", description: "", threadIds: ["1"] }],
+      },
+    ];
+    const { container, rerender } = renderSidebar({ groups: grouped, currentId: null });
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    rerender(
+      <ThreadSidebar
+        {...sidebarProps({ groups: grouped, currentId: "1", revealRequest: reveal("1") })}
+      />,
+    );
+
+    expect(container.querySelector('[data-thread-row="1"]')).not.toBeNull();
+  });
+
+  it("置顶分区被收起时展开它", () => {
+    const p = pinnedThread("9", "pinned-nine");
+    const { container, rerender } = renderSidebar({ pinned: [p], currentId: null });
+    fireEvent.click(container.querySelector('[aria-label="Collapse pinned"]')!);
+    expect(container.querySelector('[data-pinned-row]')).toBeNull();
+
+    rerender(
+      <ThreadSidebar {...sidebarProps({ pinned: [p], currentId: "9", revealRequest: reveal("9") })} />,
+    );
+
+    expect(container.querySelector('[data-pinned-row]')).not.toBeNull();
+  });
+
+  it("清空搜索让被过滤掉的目标行重新出现", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    fireEvent.change(container.querySelector('input[type="search"]')!, {
+      target: { value: "no-such-thing" },
+    });
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1") })} />);
+
+    expect(container.querySelector('[data-thread-row="1"]')).not.toBeNull();
+  });
+
+  it("同一个 nonce 不重复展开（去重），新 nonce 才重跑", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 1) })} />);
+    // 用户手动收起，同 nonce 不应把它重新展开。
+    fireEvent.click(container.querySelector('[aria-label="Collapse"]')!);
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 1) })} />);
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+    expect(container.querySelector('[data-thread-row="1"]')).not.toBeNull();
+  });
+
+  it("revealRequest 为 null 时不改变折叠状态", () => {
+    const { container } = renderSidebar({ currentId: "1", revealRequest: null });
+    fireEvent.click(container.querySelector('[aria-label="Collapse"]')!);
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+  });
+
+  it("多选态被清空，目标行不会被旧多选的 ring 盖过", () => {
+    const { container, rerender } = renderSidebar({ currentId: "1" });
+    // Cmd+点 beta-thread（id=2）进入多选：选择条出现。
+    fireEvent.click(container.querySelector('[data-thread-row="2"]')!, { metaKey: true });
+    expect(container.querySelector("[data-selection-bar]")).not.toBeNull();
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "2", revealRequest: reveal("2") })} />);
+
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+  });
+
+  it("行内重命名进行中收到 revealRequest 时退出重命名态", () => {
+    const { container, rerender } = renderSidebar({ currentId: "1" });
+    fireEvent.doubleClick(screen.getByText("alpha-thread"));
+    expect(container.querySelector("[data-rename-input]")).not.toBeNull();
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "2", revealRequest: reveal("2") })} />);
+
+    expect(container.querySelector("[data-rename-input]")).toBeNull();
+  });
+
+  it("组长行与未知 threadId 收到 revealRequest 时不报错、不误展开无关折叠目录", () => {
+    const leadGroups: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [
+          { ...thread("lead-1", "lead-thread", "/work/projA"), role: "lead" },
+          thread("1", "alpha-thread", "/work/projA"),
+        ],
+      },
+    ];
+    const { container, rerender } = renderSidebar({ groups: leadGroups, currentId: null });
+    fireEvent.click(container.querySelector('[aria-label="Collapse"]')!);
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    // 组长行常显在顶部，不应展开被收起的 projA 目录。
+    rerender(
+      <ThreadSidebar
+        {...sidebarProps({
+          groups: leadGroups,
+          currentId: "lead-1",
+          revealRequest: reveal("lead-1", 1),
+        })}
+      />,
+    );
+    expect(container.querySelector('[data-lead-row]')).not.toBeNull();
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+
+    // 未知 threadId 静默跳过，同样不展开无关目录。
+    rerender(
+      <ThreadSidebar
+        {...sidebarProps({
+          groups: leadGroups,
+          currentId: "lead-1",
+          revealRequest: reveal("missing-id", 2),
+        })}
+      />,
+    );
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+  });
+
+  /** jsdom 的 rect 恒为 0；给滚动容器与目标行各打一份真矩形。 */
+  function stubScrollGeometry(
+    container: HTMLElement,
+    row: HTMLElement,
+    box: { top: number; height: number },
+    rowTop: number,
+    rowHeight = 32,
+  ) {
+    const scroller = container.querySelector<HTMLElement>(".overflow-y-auto")!;
+    scroller.getBoundingClientRect = () =>
+      ({
+        top: box.top,
+        bottom: box.top + box.height,
+        height: box.height,
+        left: 0,
+        right: 200,
+        width: 200,
+        x: 0,
+        y: box.top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    row.getBoundingClientRect = () =>
+      ({
+        top: rowTop,
+        bottom: rowTop + rowHeight,
+        height: rowHeight,
+        left: 0,
+        right: 200,
+        width: 200,
+        x: 0,
+        y: rowTop,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    return scroller;
+  }
+
+  it("目标行在视口下方时把侧栏滚下去", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1") })} />);
+
+    const row = container.querySelector<HTMLElement>('[data-thread-row="1"]')!;
+    const scroller = stubScrollGeometry(container, row, { top: 0, height: 400 }, 500);
+    (scroller as HTMLElement).scrollTop = 100;
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+
+    // 行底 532 超出容器底 400 → 向下滚 132。
+    expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(232);
+  });
+
+  it("目标行已完整可见时不改变滚动位置", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1") })} />);
+
+    const row = container.querySelector<HTMLElement>('[data-thread-row="1"]')!;
+    const scroller = stubScrollGeometry(container, row, { top: 0, height: 400 }, 100);
+    scroller.scrollTop = 100;
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+
+    expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(100);
+  });
+
+  it("目录本来就没折叠时仍然会滚动（不依赖折叠态变化触发重渲染）", () => {
+    // 不做任何折叠操作，直接 reveal：四个折叠态一个都没变。
+    const { container, rerender } = renderSidebar({
+      currentId: "1",
+      revealRequest: reveal("1"),
+    });
+    const row = container.querySelector<HTMLElement>('[data-thread-row="1"]')!;
+    // 容器顶 100、行顶 20：行在视口上方 80。初始 scrollTop 200。
+    const scroller = stubScrollGeometry(container, row, { top: 100, height: 400 }, 20);
+    scroller.scrollTop = 200;
+
+    // 只换 nonce，折叠态依旧一个都不变。
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+
+    expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(120);
+  });
+
+  it("行比容器还高时对齐顶部", () => {
+    const { container, rerender } = renderSidebar({ currentId: null });
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1") })} />);
+
+    const row = container.querySelector<HTMLElement>('[data-thread-row="1"]')!;
+    const scroller = stubScrollGeometry(container, row, { top: 0, height: 100 }, 300, 400);
+    scroller.scrollTop = 0;
+
+    rerender(<ThreadSidebar {...sidebarProps({ currentId: "1", revealRequest: reveal("1", 2) })} />);
+
+    expect((container.querySelector(".overflow-y-auto") as HTMLElement).scrollTop).toBe(300);
+  });
+
+  it("当前会话行带 aria-current，其它行为 null", () => {
+    const { container } = renderSidebar({ currentId: "1" });
+    const active = container.querySelector('[data-thread-row="1"]')!;
+    const other = container.querySelector('[data-thread-row="2"]')!;
+    expect(active.getAttribute("aria-current")).toBe("true");
+    expect(other.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("组长行也带 aria-current", () => {
+    const leadGroups: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [{ ...thread("L", "lead-thread", "/work/projA"), role: "lead" }],
+      },
+    ];
+    const { container } = renderSidebar({
+      groups: leadGroups,
+      currentId: "L",
+      leadAgentEnabled: true,
+    });
+    const leadRow = container.querySelector("[data-lead-row]")!;
+    expect(leadRow.getAttribute("aria-current")).toBe("true");
+  });
+
+  it("置顶且在组框里的会话两行都带 aria-current", () => {
+    const p = pinnedThread("b", "pinned-in-box");
+    const grouped: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [p],
+        groups: [{ id: "grp-b", name: "G", description: "", threadIds: ["b"] }],
+      },
+    ];
+    const { container } = renderSidebar({ groups: grouped, pinned: [p], currentId: "b" });
+    // 先展开组框才能看到框内那一行。
+    fireEvent.click(container.querySelector('[aria-label="展开分组 G"]')!);
+    const rows = container.querySelectorAll('[data-thread-row="b"]');
+    expect(rows.length).toBe(2);
+    for (const r of Array.from(rows)) expect(r.getAttribute("aria-current")).toBe("true");
+  });
+});
