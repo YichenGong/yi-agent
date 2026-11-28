@@ -359,6 +359,73 @@ async fn run_turn_collecting_delegation(
     (announced, frames)
 }
 
+/// Run one more turn on an already-used conversation, retrying a back-to-back
+/// refusal.
+///
+/// The server refuses `turn/start` with "turn already in progress" until it
+/// clears `active_turn_id`, and that can happen after `turn/completed` is
+/// broadcast. Any test that starts turns on one conversation in sequence has to
+/// retry, which is why `session_delegation_lifecycle_app_server_prepares_every_turn`
+/// does the same. Retrying is the honest way to express "the previous turn is
+/// over" rather than guessing at the order of two independent events.
+async fn run_followup_turn_collecting_delegation(
+    h: &mut Harness,
+    tid: &str,
+    id: u64,
+) -> serde_json::Value {
+    for attempt in 0..100 {
+        h.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"again"}}]}}}}"#
+        ))
+        .await;
+        // Read up to the answer, remembering whether it was a refusal.
+        let mut accepted_or_refused: Option<bool> = None;
+        let mut announced: Option<serde_json::Value> = None;
+        let deadline = std::time::Instant::now() + EVENT_WAIT;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "turn {id} never answered and never completed"
+            );
+            let frame = tokio::time::timeout(remaining, h.read_value())
+                .await
+                .unwrap_or_else(|_| panic!("turn {id} never answered and never completed"));
+            if frame.get("id") == Some(&serde_json::json!(id)) {
+                let accepted = frame.get("error").is_none();
+                accepted_or_refused = Some(accepted);
+                // A refused turn emits no turn/completed: it never started, so there
+                // is nothing to finish. Stop reading as soon as the answer is known.
+                if !accepted {
+                    break;
+                }
+            }
+            if method_of(&frame) == Some("thread/delegationStatus/updated")
+                && frame["params"]["turn_id"]
+                    .as_str()
+                    .is_some_and(|turn| !turn.is_empty())
+            {
+                announced = Some(frame["params"].clone());
+            }
+            if method_of(&frame) == Some("turn/completed") {
+                break;
+            }
+        }
+        match accepted_or_refused {
+            Some(true) => {
+                return announced
+                    .unwrap_or_else(|| panic!("an accepted turn announces its delegation state"));
+            }
+            Some(false) => {
+                assert!(attempt < 99, "turn {id} was never accepted");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            None => panic!("turn {id} completed without answering"),
+        }
+    }
+    unreachable!("the loop either returns or asserts")
+}
+
 /// A conversation that could not attach at `thread/start` recovers on the next
 /// turn, as soon as the cause is gone -- not on the next process launch.
 ///
@@ -434,6 +501,32 @@ async fn degraded_thread_reattaches_delegation_root_on_next_turn_when_runtime_re
     assert!(
         last_round.iter().any(|name| name == "spawn_agent"),
         "the reattached turn's registry must offer spawn_agent, got {last_round:?}"
+    );
+
+    // A healed conversation stays healed. Making the cause bad again is what makes
+    // this decisive: a driver that re-ran the attach would consume the refusal here
+    // and drop back to `ready: false`, while a conversation that already holds a
+    // root never asks again.
+    install_refused_desktop_authority(&h);
+    let healed = run_followup_turn_collecting_delegation(&mut h, &tid, 5).await;
+    assert_eq!(
+        healed["ready"],
+        serde_json::json!(true),
+        "a healed conversation must not re-derive a delegation it already has: {healed}"
+    );
+    assert!(
+        healed["failure"].is_null(),
+        "a healed conversation carries no failure on later turns: {healed}"
+    );
+    let healed_round = rounds
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .last()
+        .cloned()
+        .expect("the follow-up turn must have reached the provider");
+    assert!(
+        healed_round.iter().any(|name| name == "spawn_agent"),
+        "a healed conversation keeps offering spawn_agent, got {healed_round:?}"
     );
     h.shutdown().await;
 }
