@@ -1436,6 +1436,7 @@ impl BoardService {
             expected_workdir: ledger.expected_workdir.clone(),
             phase: crate::merge_attempt::MergePhase::Pending,
             merge_queued_at: ledger.merge_queued_at,
+            reason: None,
         };
         let staged = persist::with_board(&self.state_dir, |board| {
             // CAS:重验这一张仍是 MergeQueued、绑定与原入队时间都没被换过。
@@ -1574,6 +1575,7 @@ impl BoardService {
             expected_workdir: workdir.clone(),
             phase: crate::merge_attempt::MergePhase::Pending,
             merge_queued_at: card.merge_queued_at,
+            reason: None,
         };
         // 与 `dispatch_resume` 同一顺序:先在内存里迁移,再写安全记录,最后才是
         // 看板提交。记录在前意味着崩溃留下「有记录、卡未 Running」——阻塞而非重派。
@@ -2700,6 +2702,25 @@ impl BoardService {
         match crate::merge_attempt::inspect_on_startup(&self.state_dir)? {
             crate::merge_attempt::StartupCheck::Clear => Ok(None),
             crate::merge_attempt::StartupCheck::Blocked(reason) => Ok(Some(reason)),
+            // 暂时沿用最保守的旧行为（降级为 `Uncertain` 并阻塞）。任务 2 会把它
+            // 换成「卡片已收尾 + 主仓库干净 → 自动收敛」的判定。
+            crate::merge_attempt::StartupCheck::Pending(record) => {
+                let uncertain = crate::merge_attempt::MergeAttemptRecord {
+                    phase: crate::merge_attempt::MergePhase::Uncertain,
+                    reason: Some(format!(
+                        "a merge attempt for {} was still pending when the plugin restarted \
+                         (action {}); merges are blocked until it is confirmed by hand",
+                        record.card_id, record.action_id
+                    )),
+                    ..record
+                };
+                crate::merge_attempt::save(&self.state_dir, &uncertain)?;
+                Ok(Some(format!(
+                    "a merge attempt for {} was still pending when the plugin restarted \
+                     (action {}); merges are blocked until it is confirmed by hand",
+                    uncertain.card_id, uncertain.action_id
+                )))
+            }
             crate::merge_attempt::StartupCheck::Adopted(record) => {
                 match crate::merge_lock::acquire_with_holder(&self.state_dir, &record.card_id) {
                     Ok(crate::merge_lock::MergeAttempt::Granted(lock))
@@ -4200,6 +4221,7 @@ mod tests {
             expected_workdir: PathBuf::from("/dev/tree"),
             phase,
             merge_queued_at: None,
+            reason: None,
         }
     }
 
@@ -4276,6 +4298,7 @@ mod tests {
             expected_workdir: live.workdir.clone().expect("the card has a workdir"),
             phase,
             merge_queued_at: None,
+            reason: None,
         }
     }
 
@@ -6303,6 +6326,7 @@ mod tests {
                 expected_workdir: project.canonicalize().unwrap(),
                 phase: crate::merge_attempt::MergePhase::Uncertain,
                 merge_queued_at: None,
+                reason: None,
             },
         )
         .unwrap();
