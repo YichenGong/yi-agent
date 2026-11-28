@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 pub(crate) mod diff_read;
 pub(crate) mod list_all;
+pub(crate) mod meta_cache;
 
 /// 本组认领的 method。`threads` 是 `thread/list` 的旧名，同一个臂兼收二者，
 /// 故调用方按 `thread/list` 分派、归属判断要把它算进来。
