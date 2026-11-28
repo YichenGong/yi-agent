@@ -62,8 +62,12 @@ fi
 #   (1) 退出码必须是 0；
 #   (2) 临时文件必须被清理（不得泄漏）。
 #
-# 只 stub 需联网的 gh_curl；jq / base64 / mktemp / tr 都用真实实现，保证跑的是
-# 与生产同构的代码路径。全程离线、确定性。
+# stub 的只有两样都落在被测契约之外的东西：需联网的 gh_curl，和只做 JSON 编解码
+# 的 jq。jq 必须 stub —— 本门禁已进 `just ci`，而 GitLab 的 `ci-mr` 跑在
+# `image: rust:latest`(buildpack-deps:bookworm) 上，该镜像只有
+# ca-certificates/curl/gnupg/netbase/wget 与编译工具链，**没有 jq**；不 stub 就
+# 会让每次 MR 都在这里 exit 127。base64/mktemp/tr 属 coreutils 基础包，各平台必
+# 有，保留真实实现以维持与生产的同构。全程离线、确定性。
 run_stubbed_main() {
   # $1 = 运行模式："success" 走成功路径；"error" 让 SHA 取空，main 在创建临时
   # 文件之前就以 exit 1 退出（验证既有的「取不到 SHA 必须失败」契约没被改动）。
@@ -72,6 +76,16 @@ run_stubbed_main() {
     set -euo pipefail
     source "$1"
     TAP_REPO_TOKEN=stub
+    # jq 只负责把内容包成 GitHub contents API 的 JSON：-n 造 payload、-e 断言
+    # .content.url 存在、-r 取已有文件 sha。三种调用形态逐一对应 stubbed 语义，
+    # 使本用例不再要求镜像预装 jq（原因见上方注释）。
+    jq() {
+      case " $* " in
+        *" -e "*) return 0 ;;
+        *" -n "*) printf "{}\n" ;;
+        *) printf "" ;;
+      esac
+    }
     if [ "$2" = "success" ]; then
       gh_curl() {
         case "$*" in
