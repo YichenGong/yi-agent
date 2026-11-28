@@ -560,20 +560,29 @@ export default function App() {
   /**
    * 每个会话的缓存元数据（epoch / 游标 / 是否被裁剪），用于组装 hints 与裁决。
    *
-   * 类型是 `ContentMetaItem`（hints 真正需要的五个字段），不是整条 `ContentEntry`：
-   * 它同时是 `localStorage` 同步索引的镜像，两边必须同形。
+   * 值类型是 `ContentMetaItem`（hints 真正需要的五个字段），不是整条
+   * `ContentEntry`：它同时是 `localStorage` 同步索引的镜像，两边必须同形。
    *
-   * **初值同步读 `localStorage`**：首次 `initialize` 的 `resumeHints` 必须与建连在
-   * 同一拍带上，而下面的 IDB 遍历是异步的。读不到就退回空表（见 contentMetaIndex）。
+   * **初始化函数里同步读 `localStorage`**：首次 `initialize` 的 `resumeHints` 必须
+   * 与建连在同一拍带上，而下面的 IDB 遍历是异步的。初始化函数只在挂载时跑一次
+   * ——直接把 `readContentMetaIndex(...)` 写在 `useRef` 参数里会在**每次渲染**都
+   * 解析一遍 JSON。读不到就退回空表（见 contentMetaIndex）。
    */
-  const cacheMetaRef = useRef(
-    new Map<string, ContentMetaItem>(
-      (isRemoteClient() || activeSlotRef.current === LOCAL_SLOT
-        ? readContentMetaIndex(localStorage, contentMetaKeyFor(!isRemoteClient()))
-        : []
-      ).map((m) => [m.threadId, m] as const),
-    ),
-  );
+  // `useState` 的初始化函数只在挂载时跑一次；直接把 `readContentMetaIndex(...)`
+  // 写在 `useRef` 参数里会在**每次渲染**都解析一遍那份 JSON。
+  const [initialContentMeta] = useState(() => {
+    const seeded = new Map<string, ContentMetaItem>();
+    if (isRemoteClient() || activeSlotRef.current === LOCAL_SLOT) {
+      for (const m of readContentMetaIndex(
+        localStorage,
+        contentMetaKeyFor(!isRemoteClient()),
+      )) {
+        seeded.set(m.threadId, m);
+      }
+    }
+    return seeded;
+  });
+  const cacheMetaRef = useRef(initialContentMeta);
 
   /**
    * 把内存镜像整份写回同步索引。
