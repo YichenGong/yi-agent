@@ -1,8 +1,8 @@
 /** @vitest-environment jsdom */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FONT_SCALE_STORAGE_KEY } from "../fontScale";
-import { THEME_STORAGE_KEY } from "../theme";
+import { SYSTEM_LIGHT_QUERY, THEME_STORAGE_KEY } from "../theme";
 import {
   applyCachedAppearance,
   applyFontScaleValue,
@@ -22,8 +22,38 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   localStorage.clear();
+  delete document.documentElement.dataset.theme;
 });
+
+/** 一个可手动触发 change 的 `matchMedia` 替身（浮窗也要跟随系统）。 */
+function systemAppearance(initiallyLight: boolean) {
+  const listeners = new Set<(event: { matches: boolean }) => void>();
+  let light = initiallyLight;
+  const matchMedia = (query: string) => ({
+    get matches() {
+      return query === SYSTEM_LIGHT_QUERY ? light : false;
+    },
+    media: query,
+    addEventListener: (_: string, cb: (event: { matches: boolean }) => void) => {
+      listeners.add(cb);
+    },
+    removeEventListener: (_: string, cb: (event: { matches: boolean }) => void) => {
+      listeners.delete(cb);
+    },
+  });
+  return {
+    matchMedia,
+    set(lightNow: boolean) {
+      light = lightNow;
+      for (const cb of [...listeners]) cb({ matches: lightNow });
+    },
+    get listenerCount() {
+      return listeners.size;
+    },
+  };
+}
 
 describe("applyCachedAppearance", () => {
   it("applies a cached light theme", () => {
@@ -157,5 +187,78 @@ describe("single-value appliers", () => {
     expect(scale()).toBe("large");
     applyFontScaleValue("nonsense");
     expect(scale()).toBe("large");
+  });
+});
+
+/**
+ * 「跟随系统」在浮窗上的表现。
+ *
+ * 浮窗是独立 WebView，拿不到主窗口的状态，只认 localStorage + 系统外观。若它不
+ * 跟随，用户会看到「主窗口浅了、浮窗还是黑的」——这正是外观同步要防的那类错位。
+ */
+describe("appearance under the auto preference", () => {
+  it("renders light on first paint when auto meets a light system", () => {
+    vi.stubGlobal("matchMedia", systemAppearance(true).matchMedia);
+    localStorage.setItem(THEME_STORAGE_KEY, "auto");
+    applyCachedAppearance();
+    expect(theme()).toBe("light");
+  });
+
+  it("renders dark on first paint when auto meets a dark system", () => {
+    vi.stubGlobal("matchMedia", systemAppearance(false).matchMedia);
+    localStorage.setItem(THEME_STORAGE_KEY, "auto");
+    applyCachedAppearance();
+    expect(theme()).toBe("dark");
+  });
+
+  it("treats a missing cache entry as auto and follows the system", () => {
+    vi.stubGlobal("matchMedia", systemAppearance(true).matchMedia);
+    applyCachedAppearance();
+    expect(theme()).toBe("light");
+  });
+
+  it("resolves an explicit dark/light cache without consulting the system", () => {
+    vi.stubGlobal("matchMedia", systemAppearance(true).matchMedia);
+    localStorage.setItem(THEME_STORAGE_KEY, "dark");
+    applyCachedAppearance();
+    expect(theme()).toBe("dark");
+
+    localStorage.setItem(THEME_STORAGE_KEY, "light");
+    vi.stubGlobal("matchMedia", systemAppearance(false).matchMedia);
+    applyCachedAppearance();
+    expect(theme()).toBe("light");
+  });
+
+  it("follows live system changes while the preference is auto, until stopped", () => {
+    const system = systemAppearance(false);
+    vi.stubGlobal("matchMedia", system.matchMedia);
+    localStorage.setItem(THEME_STORAGE_KEY, "auto");
+    applyCachedAppearance();
+    expect(theme()).toBe("dark");
+
+    const stop = watchAppearance();
+    system.set(true);
+    expect(theme()).toBe("light");
+    system.set(false);
+    expect(theme()).toBe("dark");
+
+    stop();
+    expect(system.listenerCount).toBe(0);
+    system.set(true);
+    expect(theme()).toBe("dark");
+  });
+
+  it("reconciles to the current system appearance when the cache says auto", () => {
+    vi.stubGlobal("matchMedia", systemAppearance(true).matchMedia);
+    localStorage.setItem(THEME_STORAGE_KEY, "auto");
+    document.documentElement.dataset.theme = "dark";
+    reconcileAppearance();
+    expect(theme()).toBe("light");
+  });
+
+  it("resolves auto in the single-value applier too", () => {
+    vi.stubGlobal("matchMedia", systemAppearance(true).matchMedia);
+    applyThemeValue("auto");
+    expect(theme()).toBe("light");
   });
 });

@@ -16,19 +16,19 @@
  * 会把「浮窗是哑终端」这条边界弄脏。`localStorage` 天然同源共享，不需要新协议。
  */
 import { FONT_SCALE_STORAGE_KEY, parseFontScale } from "../fontScale";
-import { THEME_STORAGE_KEY } from "../theme";
+import {
+  parseTheme,
+  resolveTheme,
+  THEME_STORAGE_KEY,
+  watchSystemTheme,
+} from "../theme";
 
 /** 把缓存里的外观应用到当前文档。缓存缺失/损坏时保持 HTML 里已有的默认值。 */
 export function applyCachedAppearance(): void {
   try {
-    const theme = localStorage.getItem(THEME_STORAGE_KEY);
-    // `parseTheme` 是「坏值也认一个」，直接读原始串更贴近主窗口首屏脚本：
-    // 只有明确写 "light" 才切亮色，其余一律保持深色。
-    if (typeof theme === "string" && theme.trim().toLowerCase() === "light") {
-      document.documentElement.dataset.theme = "light";
-    } else {
-      document.documentElement.dataset.theme = "dark";
-    }
+    // 与主窗口首屏脚本同一套解析：缓存存的是**偏好**（可能为 auto），这里按
+    // 当前系统外观解析成深/浅。浮窗是独立 WebView，自己看不到主窗口的决定。
+    applyThemeValue(localStorage.getItem(THEME_STORAGE_KEY));
   } catch {
     /* 受限环境读不到 localStorage：保持默认深色 */
   }
@@ -66,7 +66,14 @@ export function watchAppearance(): () => void {
     }
   };
   window.addEventListener("storage", onStorage);
-  return () => window.removeEventListener("storage", onStorage);
+  // 偏好为 auto 时，系统换色没有 `storage` 事件可等（localStorage 根本没变），
+  // 只能自己订阅系统外观。手动锁定深/浅色时 `reconcileAppearance` 读出固定值，
+  // 这条订阅只是空转，不会改坏任何东西。
+  const stopSystem = watchSystemTheme(() => reconcileAppearance());
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    stopSystem();
+  };
 }
 
 /**
@@ -83,10 +90,9 @@ export function watchAppearance(): () => void {
 export function reconcileAppearance(): void {
   let wantedTheme = "dark";
   try {
-    const raw = localStorage.getItem(THEME_STORAGE_KEY);
-    if (typeof raw === "string" && raw.trim().toLowerCase() === "light") {
-      wantedTheme = "light";
-    }
+    wantedTheme = resolveTheme(
+      parseTheme(localStorage.getItem(THEME_STORAGE_KEY)),
+    );
   } catch {
     /* 读不到就按默认深色对齐 */
   }
@@ -109,8 +115,7 @@ export function reconcileAppearance(): void {
 
 /** 单值版本的写入口，拆出来是为了让 `watchAppearance` 的分支可测。 */
 export function applyThemeValue(raw: unknown): void {
-  const light = typeof raw === "string" && raw.trim().toLowerCase() === "light";
-  document.documentElement.dataset.theme = light ? "light" : "dark";
+  document.documentElement.dataset.theme = resolveTheme(parseTheme(raw));
 }
 
 /** `null` / 未知值不覆盖：宁可停在当前档位，也不要跳回一个用户没选过的档。 */

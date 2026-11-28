@@ -23,6 +23,41 @@ describe("SettingsGeneralTab", () => {
     expect(onThemeChange).toHaveBeenCalledWith("light");
   });
 
+  it("offers follow-system first, then dark, then light", () => {
+    // 顺序是产品决定：默认档排最前，用户第一眼看到的就是自己现在的状态。
+    render(<SettingsGeneralTab theme="auto" onThemeChange={() => {}} />);
+    const labels = screen
+      .getAllByRole("button")
+      .map((button) => button.textContent)
+      .filter((text) => ["跟随系统", "深色", "浅色"].includes(text ?? ""));
+    expect(labels).toEqual(["跟随系统", "深色", "浅色"]);
+  });
+
+  it("reports auto when the user picks follow-system", () => {
+    const onThemeChange = vi.fn();
+    render(<SettingsGeneralTab theme="dark" onThemeChange={onThemeChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "跟随系统" }));
+    expect(onThemeChange).toHaveBeenCalledWith("auto");
+  });
+
+  it("mentions following the system in the conversational hint", () => {
+    render(<SettingsGeneralTab theme="auto" onThemeChange={() => {}} />);
+    expect(screen.getByText(/主题跟随系统/)).toBeTruthy();
+  });
+
+  it("marks exactly the active choice as pressed", () => {
+    render(<SettingsGeneralTab theme="auto" onThemeChange={() => {}} />);
+    for (const [label, pressed] of [
+      ["跟随系统", "true"],
+      ["深色", "false"],
+      ["浅色", "false"],
+    ]) {
+      expect(
+        screen.getByRole("button", { name: label }).getAttribute("aria-pressed"),
+      ).toBe(pressed);
+    }
+  });
+
   it("shows the watchman toggle when the host offers it", () => {
     render(
       <SettingsGeneralTab

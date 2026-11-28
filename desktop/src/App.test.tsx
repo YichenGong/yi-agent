@@ -2307,6 +2307,21 @@ describe("App settings & theme wiring", () => {
     expect(document.documentElement.dataset.theme).toBe("light");
   });
 
+  it("writes follow-system when the settings dialog picks it", async () => {
+    // 自动档是这次新增的第三档：它必须和深/浅色一样真的写进宿主，
+    // 否则「跟随系统」只在本机生效，重启就被 preferences.json 里的旧值盖回去。
+    render(<App />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(screen.getByRole("button", { name: "跟随系统" }));
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { theme: "auto" },
+      }),
+    );
+  });
+
   it("routes settings/changed to the settings tab that subscribes on that client", async () => {
     // 端到端接线：宿主推 `settings/changed` → 设置页的订阅回调被调用。
     // 这条通知**没有** thread_id，如果路由走到会话过滤分支就会被静默丢弃。
