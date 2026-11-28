@@ -21,8 +21,51 @@ pub fn engagement_objective(card: &yi_agent_kanban_core::card::Card) -> String {
     )
 }
 
+/// [`engagement_objective`] 的「带看板落点」形态：`driver_step` 用它。
+///
+/// 比 [`engagement_objective`] 多一层保险——把这张卡的 `card_id` 与绝对
+/// `state_dir` 写进兜底命令。`--self` 依赖 shell 被注入了环境变量，冷恢复或
+/// shell 环境丢失时它就不灵；显式命令让模型在任何情况下都能写回状态。
+pub fn engagement_objective_in(
+    card: &yi_agent_kanban_core::card::Card,
+    state_dir: &Path,
+) -> String {
+    engagement_objective_for_paths_in(
+        &card.plan_path.display().to_string(),
+        &card.spec_path.display().to_string(),
+        &card.id.0,
+        state_dir,
+    )
+}
+
 /// [`engagement_objective`] 的路径形态：给「卡片已不在本拍快照里」的退化情形用。
 pub fn engagement_objective_for_paths(plan_path: &str, spec_path: &str) -> String {
+    engagement_objective_for_paths_in(plan_path, spec_path, "", Path::new(""))
+}
+
+/// 实现轮 objective 的完整形态：`card_id`/`state_dir` 非空时附上显式兜底命令。
+///
+/// 文案是跨进程契约（宿主不复刻，spec §4.3），三段措辞不能删：`Never merge
+/// yourself`（合并要单独走名额）、并行偏好（`Prefer parallelism`，否则模型会把
+/// 互相独立的任务串成一串）、以及「你负责这张卡的状态」。第二段是本次改造的
+/// 核心——看板**不会**自动检测 `awaiting_merge`，必须由本会话在结束回合前主动
+/// 写，且给出 `--self` 与显式 `--state-dir` 双保险。
+pub fn engagement_objective_for_paths_in(
+    plan_path: &str,
+    spec_path: &str,
+    card_id: &str,
+    state_dir: &Path,
+) -> String {
+    let fallback = if !card_id.is_empty() && !state_dir.as_os_str().is_empty() {
+        let quoted_card = shell_quote(card_id);
+        let quoted_state = shell_quote(&state_dir.display().to_string());
+        format!(
+            " If those env vars are missing (for example after a session restore), run \
+             `superpowers-kanban state {quoted_card} <state> --state-dir {quoted_state}`."
+        )
+    } else {
+        String::new()
+    };
     format!(
         "Implement the plan at {plan_path} following its spec at {spec_path}. \
          Work only in this worktree. Use superpowers:subagent-driven-development \
@@ -32,13 +75,18 @@ pub fn engagement_objective_for_paths(plan_path: &str, spec_path: &str) -> Strin
          subagents independently, dispatch them in parallel unless a real \
          dependency or shared mutable state forces serial order. \
          Never merge yourself. If you are blocked, report BLOCKED.\n\n\
-         You own this card's kanban state. The board never guesses it. Before you \
-         end a turn, when you need a decision from the user, and when the work is \
-         finished, say where the card stands: run \
+         You own this card's kanban state. The board cannot detect `awaiting_merge` \
+         or any other state on its own, and never guesses it. Before ending your \
+         turn, you MUST update the card state via CLI: run \
          `superpowers-kanban state --self <state>` (the plugin injects \
-         SUPERPOWERS_KANBAN_CARD into your shell). Use `awaiting_merge` when the \
-         plan is done, `needs_you` when you are waiting on the user, and `done` \
-         only once it is really merged."
+         SUPERPOWERS_KANBAN_CARD and SUPERPOWERS_KANBAN_STATE_DIR into your shell).{fallback} \
+         Specifically: run `superpowers-kanban state --self awaiting_merge` as soon \
+         as the plan implementation and verification are complete and ready for \
+         review/merge; run `superpowers-kanban state --self needs_you --detail '<reason>'` \
+         when you are waiting on a user decision or intervention; run \
+         `superpowers-kanban state --self failed --detail '<reason>'` when an \
+         environment blocker prevents progress; and only use `done` once the branch \
+         is actually merged (do not write `done` in this implementation turn)."
     )
 }
 
@@ -173,6 +221,58 @@ mod tests {
     /// 还在——新加的职责说明不能把它们挤掉。并行偏好同样钉住：它只陈述偏好，
     /// 不解除任何依赖，也不许被写成「无条件并行」。
     #[test]
+    fn engagement_objective_in_includes_explicit_state_dir_fallback_and_awaiting_merge_rule() {
+        let board = board_with(&["card-1"]);
+        let card = board.get(&CardId::new("card-1")).unwrap().clone();
+        let objective = engagement_objective_in(
+            &card,
+            Path::new("/repo with space/.yi-agent/superpowers-kanban"),
+        );
+
+        assert!(objective.contains("Never merge yourself"), "{objective}");
+        assert!(objective.contains("BLOCKED"), "{objective}");
+        assert!(objective.contains("Prefer parallelism"), "{objective}");
+        assert!(objective.contains("SUPERPOWERS_KANBAN_CARD"), "{objective}");
+        assert!(
+            objective.contains("SUPERPOWERS_KANBAN_STATE_DIR"),
+            "{objective}"
+        );
+        assert!(
+            objective.contains("superpowers-kanban state --self awaiting_merge"),
+            "{objective}"
+        );
+        assert!(
+            objective.contains(
+                "superpowers-kanban state 'card-1' <state> --state-dir \
+                 '/repo with space/.yi-agent/superpowers-kanban'"
+            ),
+            "{objective}"
+        );
+        assert!(objective.contains("needs_you"), "{objective}");
+        assert!(objective.contains("failed"), "{objective}");
+    }
+
+    /// `state_dir` 含空格或单引号时，兜底命令必须经 `shell_quote` 转义，不能让
+    /// 模型拿到一条会被 shell 拆开的命令（spec §4 测试策略）。
+    #[test]
+    fn engagement_objective_in_quotes_a_state_dir_with_spaces_and_quotes() {
+        let board = board_with(&["card-1"]);
+        let card = board.get(&CardId::new("card-1")).unwrap().clone();
+        let objective = engagement_objective_in(&card, Path::new("/p/a'b c/.yi-agent/kanban"));
+        assert!(
+            objective.contains(
+                "superpowers-kanban state 'card-1' <state> --state-dir \
+                 '/p/a'\"'\"'b c/.yi-agent/kanban'"
+            ),
+            "{objective}"
+        );
+    }
+
+    /// 实现轮文案是契约（宿主不复刻，spec §4.3）：改动会静默改变所有新会话的
+    /// 行为，所以这里逐字钉住。旧约束（`Never merge yourself` / `BLOCKED`）必须
+    /// 还在——新加的职责说明不能把它们挤掉。并行偏好同样钉住：它只陈述偏好，
+    /// 不解除任何依赖，也不许被写成「无条件并行」。
+    #[test]
     fn the_engagement_objective_is_verbatim() {
         let board = board_with(&["a"]);
         let card = board.get(&CardId::new("a")).unwrap().clone();
@@ -186,13 +286,18 @@ mod tests {
              subagents independently, dispatch them in parallel unless a real \
              dependency or shared mutable state forces serial order. \
              Never merge yourself. If you are blocked, report BLOCKED.\n\n\
-             You own this card's kanban state. The board never guesses it. Before you \
-             end a turn, when you need a decision from the user, and when the work is \
-             finished, say where the card stands: run \
+             You own this card's kanban state. The board cannot detect `awaiting_merge` \
+             or any other state on its own, and never guesses it. Before ending your \
+             turn, you MUST update the card state via CLI: run \
              `superpowers-kanban state --self <state>` (the plugin injects \
-             SUPERPOWERS_KANBAN_CARD into your shell). Use `awaiting_merge` when the \
-             plan is done, `needs_you` when you are waiting on the user, and `done` \
-             only once it is really merged."
+             SUPERPOWERS_KANBAN_CARD and SUPERPOWERS_KANBAN_STATE_DIR into your shell). \
+             Specifically: run `superpowers-kanban state --self awaiting_merge` as soon \
+             as the plan implementation and verification are complete and ready for \
+             review/merge; run `superpowers-kanban state --self needs_you --detail '<reason>'` \
+             when you are waiting on a user decision or intervention; run \
+             `superpowers-kanban state --self failed --detail '<reason>'` when an \
+             environment blocker prevents progress; and only use `done` once the branch \
+             is actually merged (do not write `done` in this implementation turn)."
         );
     }
 
