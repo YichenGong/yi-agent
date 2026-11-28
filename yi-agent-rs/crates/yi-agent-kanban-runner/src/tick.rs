@@ -216,10 +216,9 @@ mod tests {
         assert!(objective.contains("Prefer parallelism"), "{objective}");
     }
 
-    /// 实现轮文案是契约（宿主不复刻，spec §4.3）：改动会静默改变所有新会话的
-    /// 行为，所以这里逐字钉住。旧约束（`Never merge yourself` / `BLOCKED`）必须
-    /// 还在——新加的职责说明不能把它们挤掉。并行偏好同样钉住：它只陈述偏好，
-    /// 不解除任何依赖，也不许被写成「无条件并行」。
+    /// 带看板落点的实现轮文案：保留旧契约（`Never merge yourself` / `BLOCKED` /
+    /// `Prefer parallelism`），同时要求主动回写 `awaiting_merge` / `needs_you` /
+    /// `failed`，并在环境变量缺失时给出带显式 `--state-dir` 的兜底命令。
     #[test]
     fn engagement_objective_in_includes_explicit_state_dir_fallback_and_awaiting_merge_rule() {
         let board = board_with(&["card-1"]);

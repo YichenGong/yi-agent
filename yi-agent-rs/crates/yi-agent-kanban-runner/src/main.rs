@@ -3292,6 +3292,27 @@ mod tests {
         );
     }
 
+    /// 半套受管 binding 必须继续报错，绝不能因为 `SUPERPOWERS_KANBAN_STATE_DIR`
+    /// 存在就静默吞掉错误并回退到环境变量。
+    #[test]
+    fn default_state_dir_errors_on_partial_managed_binding_even_with_state_dir_env() {
+        let err = resolve_default_state_dir(
+            |name| match name {
+                "YI_AGENT_PLUGIN_BINDING" => Some("/bound-repo:1:1:Write".into()),
+                "SUPERPOWERS_KANBAN_STATE_DIR" => {
+                    Some("/other/.yi-agent/superpowers-kanban".into())
+                }
+                _ => None,
+            },
+            || Ok(PathBuf::from("/cwd")),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("YI_AGENT_HOME") || err.contains("YI_AGENT_PLUGIN_INSTANCE"),
+            "unexpected error: {err}"
+        );
+    }
+
     /// 显式 `--state-dir` 仍然最高优先：测试与多项目场景靠它绕开全部默认推断。
     #[test]
     fn cli_state_dir_flag_overrides_superpowers_kanban_state_dir_env() {

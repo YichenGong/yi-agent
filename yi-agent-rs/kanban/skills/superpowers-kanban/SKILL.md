@@ -144,8 +144,6 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
   有了绑定或 `SUPERPOWERS_KANBAN_STATE_DIR`，插件自己就落对了，不用 `cd`。
 - **受管但绑定残缺**（宿主启动脚本改了、插件没跟上）：插件**拒绝启动**并指出缺哪
   一项。这是故意的——猜一个项目会让写入落到错的地方，不要自己补环境变量猜项目。
-- 以上都不能靠 cwd 在 worktree 里"猜"到主仓库——靠的是绑定或
-  `SUPERPOWERS_KANBAN_STATE_DIR`，不是 cd。
 
 判断自己属于哪种：`superpowers-kanban workdir` 会打印当前状态目录对应的项目根。
 若它打出的路径长在 `.worktrees/` 下，说明你在没有绑定的 shell 里裸跑了命令——

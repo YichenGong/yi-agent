@@ -8172,8 +8172,9 @@ mod tests {
                     )),
                     "{env:?}"
                 );
+                let quoted_state = crate::tick::shell_quote(&expected_state_dir);
                 assert!(
-                    objective.contains(&format!("--state-dir '{expected_state_dir}'")),
+                    objective.contains(&format!("--state-dir {quoted_state}")),
                     "{objective}"
                 );
                 assert!(
