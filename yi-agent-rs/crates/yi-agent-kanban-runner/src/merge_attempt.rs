@@ -277,49 +277,71 @@ pub fn recover_offline(
     ))
 }
 
+/// 启动检查的结论。它把「磁盘上留下了什么」与「新 daemon 该怎么做」分开：
+/// 调用方不必再自己解释一份记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupCheck {
+    /// 没有残留：没有记录，也没有孤儿 holder。
+    Clear,
+    /// 一条**已受理**（`Accepted`）的合并。动作在上一进程里已经交给宿主，
+    /// 所以它不该被降级：新 daemon 可以接管它，等卡片收尾且会话 `alive && idle`
+    /// 再放门（接管 `merge.lock` 由调用方完成）。
+    Adopted(MergeAttemptRecord),
+    /// 无法自动结算，本项目所有合并继续阻塞。原因给人和日志看。
+    Blocked(String),
+}
+
 /// daemon 启动时的安全检查（spec §8.3）。
 ///
 /// 必须在取得 `plugin.lock`、开始回答 `driver/next` **之前**调用：此时还没有任何
-/// 新合并可能被派出去。发现残留记录就把它标成 `uncertain` 并阻塞本项目所有合并；
-/// 旧版留下的、没有记录却仍有 holder 的情况同样阻塞。
+/// 新合并可能被派出去。它只做判断，不碰 `merge.lock`：接管（或降级）是调用方的
+/// 事，因为只有 daemon 知道自己能否在此时取得那把 flock。
+///
+/// 分支顺序是契约的一部分：
+///
+/// 1. 先读记录。坏读**报错**——绝不能当成「没有记录」，那等于放行第二个合并。
+/// 2. `Pending`：动作可能已经交出，也可能没有。降级为 `Uncertain` 并阻塞。
+/// 3. `Uncertain`：保持原样，阻塞。
+/// 4. `Accepted`：原样交给调用方接管（`read` 已校验它必带非空 `thread_id`）。
+/// 5. 只有在**完全没有记录**时才看 holder：旧版留下的孤儿 holder 同样阻塞。
 ///
 /// 绝不因为"旧 pid 已经死了"就清掉它：pid 死亡 ≠ 那次合并没在写目标树。
-pub fn block_on_startup(state_dir: &Path) -> Result<Option<String>, String> {
-    let mut reason = None;
+pub fn inspect_on_startup(state_dir: &Path) -> Result<StartupCheck, String> {
     match read(state_dir)? {
-        Some(record) if record.phase != MergePhase::Uncertain => {
+        Some(record) if record.phase == MergePhase::Pending => {
             let uncertain = MergeAttemptRecord {
                 phase: MergePhase::Uncertain,
                 ..record
             };
             save(state_dir, &uncertain)?;
-            reason = Some(format!(
-                "a merge attempt for {} was still in flight when the plugin restarted \
+            return Ok(StartupCheck::Blocked(format!(
+                "a merge attempt for {} was still pending when the plugin restarted \
                  (action {}); merges are blocked until it is confirmed by hand",
                 uncertain.card_id, uncertain.action_id
-            ));
+            )));
         }
-        Some(record) => {
-            reason = Some(format!(
+        Some(record) if record.phase == MergePhase::Uncertain => {
+            return Ok(StartupCheck::Blocked(format!(
                 "a merge attempt for {} is uncertain (action {}); merges are blocked until it is \
                  confirmed by hand",
                 record.card_id, record.action_id
-            ));
+            )));
+        }
+        Some(record) => {
+            // `read` 已校验 `Accepted` 必带非空 `thread_id`。
+            return Ok(StartupCheck::Adopted(record));
         }
         None => {}
     }
     // 旧版残留:有 holder、没有 journal。不得假定 flock 空闲等于旧工具已退出。
     match crate::merge_lock::read_holder_strict(state_dir)? {
-        Some(holder) if reason.is_none() => {
-            reason = Some(format!(
-                "a merge holder record for {} was left behind without a merge attempt record; \
-                 confirm by hand that its tools have stopped",
-                holder.card_id
-            ));
-        }
-        _ => {}
+        Some(holder) => Ok(StartupCheck::Blocked(format!(
+            "a merge holder record for {} was left behind without a merge attempt record; \
+             confirm by hand that its tools have stopped",
+            holder.card_id
+        ))),
+        None => Ok(StartupCheck::Clear),
     }
-    Ok(reason)
 }
 
 #[cfg(test)]
@@ -497,6 +519,49 @@ mod tests {
             Some(original),
             "a failed write must not destroy the record it was replacing"
         );
+    }
+
+    #[test]
+    fn startup_inspection_keeps_accepted_record_for_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let accepted = record(MergePhase::Accepted);
+        save(dir.path(), &accepted).unwrap();
+
+        let outcome = inspect_on_startup(dir.path()).unwrap();
+        assert_eq!(outcome, StartupCheck::Adopted(accepted.clone()));
+        assert_eq!(read(dir.path()).unwrap(), Some(accepted));
+    }
+
+    #[test]
+    fn startup_inspection_marks_pending_as_uncertain_and_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &record(MergePhase::Pending)).unwrap();
+
+        let outcome = inspect_on_startup(dir.path()).unwrap();
+        assert!(matches!(outcome, StartupCheck::Blocked(_)));
+        let on_disk = read(dir.path()).unwrap().unwrap();
+        assert_eq!(on_disk.phase, MergePhase::Uncertain);
+    }
+
+    #[test]
+    fn startup_inspection_blocks_on_uncertain_and_orphaned_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &record(MergePhase::Uncertain)).unwrap();
+        assert!(matches!(
+            inspect_on_startup(dir.path()).unwrap(),
+            StartupCheck::Blocked(_)
+        ));
+
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("merge.lock.holder"),
+            r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_on_startup(dir2.path()).unwrap(),
+            StartupCheck::Blocked(msg) if msg.contains("holder")
+        ));
     }
 
     #[test]
