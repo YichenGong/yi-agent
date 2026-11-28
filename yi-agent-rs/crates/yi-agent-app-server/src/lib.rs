@@ -58,6 +58,8 @@ pub mod skill_rpc;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod theme_tool;
+/// IM 式会话存储（`<threads_dir>/threads.db`）：展示消息表与 LLM 上下文快照分离。
+pub(crate) mod thread_db;
 pub mod thread_store;
 pub mod translate;
 pub mod transport;

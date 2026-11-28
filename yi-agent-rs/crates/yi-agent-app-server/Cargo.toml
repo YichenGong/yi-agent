@@ -67,6 +67,8 @@ uuid.workspace = true
 # 缓冲区(64 KiB)时死锁——我们在轮询 try_wait、没人读管道,`git diff` 的输出
 # 又常态超过 64 KiB。
 tempfile = "3"
+# IM 式会话消息存储（threads.db），与 `yi-agent-store` 复用同一版本与特性集。
+rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
 
 [dev-dependencies]
 # Endpoint stubbing for the `onboarding/*` connection probe tests.
