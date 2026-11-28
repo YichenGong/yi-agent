@@ -40,7 +40,8 @@ ci-push:
     - export PATH="$HOME/.local/bin:$PATH"
     - just --version 2>/dev/null || curl -sSf https://just.systems/install.sh | sh -s -- --to "$HOME/.local/bin"
     - just --version
-    - just ci
+    - mkdir -p "$HOME/ci-log/$CI_JOB_ID"
+    - set -o pipefail; just ci 2>&1 | tee "$HOME/ci-log/$CI_JOB_ID/1-justci.log"
     # 三个发布目标都必须真的能编译。这一条是本 job 独有的缺口：
     #   - `just ci` 只编 host 目标，而 Mac mini 的 host 是 macOS；
     #   - GitHub 的 ubuntu job 虽然原生编 Linux，但那条路径只在 PR 上触发，
@@ -52,7 +53,7 @@ ci-push:
     # `Build & package all platforms` 步退 1，npm 与 Homebrew 全部 skipped。
     # mac-mini 已装 zig（release 需要），所以这里可以直接跑完整门禁。
     - source scripts/setup-build-env.sh
-    - just release-targets-check
+    - set -o pipefail; just release-targets-check 2>&1 | tee "$HOME/ci-log/$CI_JOB_ID/2-targets.log"
     # 共享运行时生命周期的真进程验收。放在 `just ci` 之后单独跑，理由同
     # GitHub 侧：这些目标会真的 fork guardian／daemon／子进程，混进 `just ci`
     # 的 nextest 批量运行后，失败定位与超时预算都会变得难以解释。
@@ -61,7 +62,7 @@ ci-push:
     # `rust:latest`，而进程组语义（以及 `kill(-pgid, 0)` 对只剩 zombie 的自有组
     # 返回 EPERM 这类事实）在 Linux 与 macOS 上不等价 —— 在云端跑通不代表 macOS
     # 上成立，那正是本期要验证的部分。
-    - just runtime-lifecycle-check
+    - set -o pipefail; just runtime-lifecycle-check 2>&1 | tee "$HOME/ci-log/$CI_JOB_ID/3-lifecycle.log"
 
 # MR(Merge Request)走云端 runner
 ci-mr:
@@ -129,7 +130,7 @@ release:macos-dmg:
   tags:
     - mac-mini
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^diag-/  # 诊断 tag 不发布
   # 同一 tag 不并发发布（重跑安全，脚本内已做建/改 Release 的分支）
   resource_group: release-macos-dmg
   interruptible: false
