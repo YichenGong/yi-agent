@@ -23,6 +23,8 @@ const target = {
 
 function harness() {
   const trace = createSubagentTraceController();
+  // 列表刷新的次数是这两个用例唯一要断言的副作用；默认空实现会让断言无从写起。
+  const refreshThreads = vi.fn();
   const railStore = new SubagentRailStore();
   const handlers = {
     notification: null as null | ((n: unknown) => void),
@@ -51,19 +53,22 @@ function harness() {
   };
   trace.setConnection(connection);
   trace.setConnectionReady(connection, true);
+  const sess = {
+    groupsRef: { current: [] as unknown[] },
+    pinnedRef: { current: [] as unknown[] },
+    currentIdRef: { current: "t1" },
+    refreshThreads,
+  };
   const router = createNotificationRouter({
     activeSlotRef: { current: LOCAL_SLOT },
-    sess: {
-      groupsRef: { current: [] },
-      pinnedRef: { current: [] },
-      currentIdRef: { current: "t1" },
-      refreshThreads: () => {},
-    } as never,
+    sess: sess as never,
     prefs: { repairingRef: { current: false }, repairDismissedRef: { current: false } } as never,
     diff: {} as never,
     proc: {} as never,
     railStore,
-    store: {} as never,
+    // 假 store 也要有 applyNotification：`thread/started` 这类帧在刷新列表之后
+    // 会继续交给它落笔（不提前 return），缺这个方法会直接 TypeError。
+    store: { applyNotification: () => false } as never,
     subWindow: { current: {} } as never,
     toppedUp: { current: new Set<string>() },
     warm: { current: new Set<string>() },
@@ -86,7 +91,7 @@ function harness() {
   // 把 router 挂到那条客户端上，并取出它注册的回调。
   router(client as unknown as RpcClient, LOCAL_SLOT);
 
-  return { trace, railStore, handlers, connection, client, router };
+  return { trace, railStore, handlers, connection, client, router, refreshThreads, sess };
 }
 
 /** 等 watch 落定：帧只在订阅进入 ready 之后才会被接受。 */
@@ -180,5 +185,59 @@ describe("通知路由与轨迹控制器的接线", () => {
 
     // 行列表与动作记录里的终态一致：控制器据此关掉停止入口。
     expect(railStore.get("t1")[0].finished).toBe(true);
+  });
+});
+
+describe("列表结构变更的通知路由", () => {
+  it("refreshes thread list on thread/listChanged", async () => {
+    // 另一台设备删除/分叉/置顶后，本端只有靠这条帧才可能知道列表变了。
+    const { handlers, refreshThreads } = harness();
+
+    handlers.notification!({ method: "thread/listChanged", params: {} });
+
+    expect(refreshThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes thread list on thread/started for an unknown thread", async () => {
+    // `thread/start` 只广播 `thread/started`（列表层恒推）。帧里若有本端从未
+    // 见过的会话，说明另一台设备刚建了会话——必须重拉列表，否则手机侧栏要等到
+    // 那条会话跑完一轮（`turn/completed`）才可能出现。
+    const { handlers, refreshThreads } = harness();
+
+    handlers.notification!({
+      method: "thread/started",
+      params: { thread_id: "t-new", cwd: "/p", model: "m" },
+    });
+
+    expect(refreshThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not refresh thread list on thread/started when the thread is already known", async () => {
+    // `thread/resume` 会重新广播 `thread/started`，本端自己新建的会话也在列表里。
+    // 已知会话不该再触发一次 `thread/listAll`——那会让每次切回会话都白拉一份列表。
+    const { handlers, refreshThreads, sess } = harness();
+    sess.groupsRef.current = [
+      { cwd: "/p", threads: [{ thread_id: "t-known", title: "known" }] },
+    ] as never;
+
+    handlers.notification!({
+      method: "thread/started",
+      params: { thread_id: "t-known", cwd: "/p", model: "m" },
+    });
+
+    expect(refreshThreads).not.toHaveBeenCalled();
+  });
+
+  it("does not refresh thread list on thread/started for a thread that is pinned", async () => {
+    // 置顶区是列表之外的第二个归属地：会话只出现在 pinned 里时同样算「已知」。
+    const { handlers, refreshThreads, sess } = harness();
+    sess.pinnedRef.current = [{ thread_id: "t-pinned" }] as never;
+
+    handlers.notification!({
+      method: "thread/started",
+      params: { thread_id: "t-pinned", cwd: "/p", model: "m" },
+    });
+
+    expect(refreshThreads).not.toHaveBeenCalled();
   });
 });

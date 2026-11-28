@@ -218,6 +218,27 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         ) {
           void sess.refreshThreads();
         }
+        // 另一台设备新建了会话：`thread/start` 只广播 `thread/started`（列表层
+        // 恒推），帧里的会话本端却从没见过。此时必须重拉列表，否则手机侧栏要等
+        // 那条会话跑完一轮（`turn/completed`）才可能长出这一行。
+        //
+        // 已知会话（`thread/resume` 重新广播、或本端自己刚建的）不重复拉，否则
+        // 每次切回会话都白拉一份列表。判据与上面 `thread/status/updated` 那条
+        // 一致：groups 或 pinned 里出现过就算已知。
+        //
+        // **不提前 return**：这一帧还要交给 `store.applyNotification` 写入标题/
+        // 模型等信息并重渲染，与 `thread/status/updated(running)` 的处理方式一致。
+        if (
+          n.method === "thread/started" &&
+          !sess.groupsRef.current.some((g) =>
+            g.threads.some((t) => t.thread_id === n.params.thread_id),
+          ) &&
+          !sess.pinnedRef.current.some(
+            (t) => t.thread_id === n.params.thread_id,
+          )
+        ) {
+          void sess.refreshThreads();
+        }
         // 子 agent 的通知不进 ThreadStore:它们是对话的附属视图,不是对话本身。
         if (n.method === "agent/children/updated") {
           railStore.applyNotification(n.params.threadId, n.params.children);
@@ -328,6 +349,16 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         if (n.method === "thread/groupsChanged") {
           // 分组变更：通知只带 workspace（组表可能很大），重拉列表即可。
           // 与 tag/title 的「就地落笔」不同——这里没有比整份组表更小的权威值。
+          void sess.refreshThreads();
+          return;
+        }
+        if (n.method === "thread/listChanged") {
+          // 列表**结构**变更（删除/分叉/置顶/重排/工作区增删）。与 groupsChanged
+          // 同理：谁能看见哪一行取决于分组、置顶区与工作区集合，没有比整份列表
+          // 更小的权威值，故只作「该重拉了」的提示。
+          //
+          // 这条帧是远端（尤其 iOS）唯一能收到的那类信号：发起端自己会在 RPC
+          // 返回后主动刷新，没有这条帧时另一端只能停在旧列表上。
           void sess.refreshThreads();
           return;
         }

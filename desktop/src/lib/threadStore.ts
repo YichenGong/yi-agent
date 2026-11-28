@@ -365,6 +365,13 @@ export class ThreadStore {
       // 重拉 `thread/listAll`，这里只负责别把它漏到下面的兜底分支里。
       return false;
     }
+    if (n.method === "thread/listChanged") {
+      // 列表**结构**变更（删除/分叉/置顶/重排/工作区增删）：它同样不带
+      // thread_id，属于整份列表。App/router 收到后会重拉 `thread/listAll`；
+      // 这里只需挡住它，别让它落进下面那个按 `n.params.thread_id` 取会话的
+      // 兜底分支——那等于往 `undefined` 这个假会话里写正文。
+      return false;
+    }
     if (n.method === "error") {
       // 无 thread 归属的全局错误归当前 thread。
       return this.current()?.session.apply(n) ?? false;
