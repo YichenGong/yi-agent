@@ -32,6 +32,8 @@
       #root {
         display: block;
         width: fit-content;
+        /* 展开/收起过渡期间原生窗口比 #root 宽，居中才能保持贴齐物理刘海中心。 */
+        margin: 0 auto;
       }
     </style>
   </head>

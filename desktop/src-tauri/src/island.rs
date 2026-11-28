@@ -69,6 +69,9 @@ impl IslandModel {
 /// §2.3）。菜单栏层级由 `island_macos::configure_notch_window` 抬到
 /// `NSMainMenuWindowLevel + 3`，不再靠留白躲开菜单栏。
 pub fn position_for_notch(screen_width: f64, window_width: f64) -> (f64, f64) {
+    if !screen_width.is_finite() || !window_width.is_finite() {
+        return (0.0, 0.0);
+    }
     // 夹到 0：窄屏上岛可能比屏幕还宽，负 x 会把窗口推到屏幕左侧之外，
     // 用户会以为它没出现。
     let x = ((screen_width - window_width) / 2.0).max(0.0);
@@ -388,9 +391,9 @@ pub fn island_resize<R: tauri::Runtime>(
     let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
         return Ok(());
     };
-    // 0 尺寸是「我不需要显示」的信号，藏起来而不是设一个 0x0 的窗口
-    // （某些平台会对 0 尺寸报错）。
-    if width <= 0.0 || height <= 0.0 {
+    // 0 或非有限尺寸是「我不需要显示」的信号，藏起来而不是设一个异常尺寸
+    // （NaN / Inf 会绕过 `<= 0.0` 判断并导致底层窗口定位异常）。
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         let _ = window.hide();
         return Ok(());
     }
@@ -783,6 +786,13 @@ mod tests {
         let (x, y) = position_for_notch(400.0, 492.0);
         assert_eq!(x, 0.0);
         assert_eq!(y, 0.0);
+    }
+
+    #[test]
+    fn position_for_notch_handles_non_finite_inputs_safely() {
+        assert_eq!(position_for_notch(f64::NAN, 492.0), (0.0, 0.0));
+        assert_eq!(position_for_notch(1512.0, f64::INFINITY), (0.0, 0.0));
+        assert_eq!(position_for_notch(f64::NEG_INFINITY, 220.0), (0.0, 0.0));
     }
 
     #[test]

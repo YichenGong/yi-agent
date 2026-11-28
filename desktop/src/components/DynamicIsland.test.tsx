@@ -872,4 +872,19 @@ describe("DynamicIsland 刘海形态", () => {
     expect(screen.getByTestId("island-root").style.width).toBe("492px");
     expect(screen.getByTestId("island-body").style.width).toBe("472px");
   });
+
+  it("omits the divider above RunningMarquee when only running tasks exist", () => {
+    const { container } = render(
+      <DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} phase="expanded" />,
+    );
+    const body = screen.getByTestId("island-body");
+    expect(body.querySelector(".border-t")).toBeNull();
+    expect(container.textContent).toContain("2 个运行中");
+  });
+
+  it("shows the divider above RunningMarquee when upper items coexist with running tasks", () => {
+    render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} phase="expanded" />);
+    const body = screen.getByTestId("island-body");
+    expect(body.querySelector(".border-t")).toBeTruthy();
+  });
 });

@@ -98,8 +98,6 @@ pub fn query_primary_notch_info() -> Option<ScreenNotchInfo> {
 /// 将灵动岛窗口提升至菜单栏之上并配置多 Space / 全屏辅助集合行为。
 #[cfg(target_os = "macos")]
 pub fn configure_notch_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
-    use objc2_app_kit::{NSMainMenuWindowLevel, NSWindow, NSWindowCollectionBehavior};
-
     // 先用 `ns_view` 做一次指针有效性判断，再取 `ns_window`：`ns_window()`
     // 内部会对 view 发 `window` 消息，遇到假指针时**在 Tauri 内部**就段错误，
     // 我们来不及拦。
@@ -113,14 +111,31 @@ pub fn configure_notch_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R
     if (ns_view_ptr as usize) < 0x1000 {
         return;
     }
+
+    // AppKit 的 NSWindow 修改必须在主线程执行；若当前已在主线程直接配置，
+    // 否则派发回主线程，避免后台线程触发 Main Thread Checker 或未定义行为。
+    if objc2::MainThreadMarker::new().is_some() {
+        apply_notch_window_config(window);
+    } else {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            apply_notch_window_config(&win);
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_notch_window_config<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    use objc2_app_kit::{NSMainMenuWindowLevel, NSWindow, NSWindowCollectionBehavior};
+
     let Ok(ns_window_ptr) = window.ns_window() else {
         return;
     };
     if ns_window_ptr.is_null() {
         return;
     }
-    // SAFETY: Tauri 保证 `ns_window()` 返回有效的 `NSWindow` 指针，且 `ensure_window`
-    // 在主线程/窗口创建路径中调用；只配置 level 与 collectionBehavior，不转移所有权。
+    // SAFETY: 调用方已保证在主线程执行，Tauri 保证 `ns_window()` 返回有效的 `NSWindow`
+    // 指针；只配置 level 与 collectionBehavior，不转移所有权。
     let ns_window = unsafe { &*(ns_window_ptr as *const NSWindow) };
     ns_window.setLevel(NSMainMenuWindowLevel + 3);
     ns_window.setCollectionBehavior(

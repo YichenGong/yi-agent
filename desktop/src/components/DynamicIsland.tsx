@@ -82,6 +82,10 @@ export function DynamicIsland({
     ? "none"
     : `width ${easing}, border-radius ${easing}`;
 
+  // 上半区是否有实际条目：只有 running 时 FinishedList 渲染为空节点，
+  // 此时不应在 RunningMarquee 顶部画一条悬空的分割线。
+  const hasUpperSection = model.awaiting.length > 0 || model.finished.length > 0;
+
   return (
     <div
       data-testid="island-root"
@@ -161,7 +165,7 @@ export function DynamicIsland({
           )
         ) : (
           model.running.length > 0 && (
-            <div className="border-t border-white/10">
+            <div className={hasUpperSection ? "border-t border-white/10" : undefined}>
               <RunningMarquee items={model.running} onOpen={onOpen} />
             </div>
           )

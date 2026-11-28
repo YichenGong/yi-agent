@@ -102,12 +102,16 @@ function IslandRoot() {
   // ── 订阅：模型 + 屏幕几何 ────────────────────────────────────────────────
   useEffect(() => {
     let disposed = false;
+    let modelPushed = false;
+    let screenPushed = false;
     const stops: Array<() => void> = [];
     void (async () => {
       const unlistenModel = await listen<IslandModel>("island://model", (event) => {
+        modelPushed = true;
         setModel(event.payload);
       });
       const unlistenScreen = await listen<ScreenNotchInfo>("island://screen", (event) => {
+        screenPushed = true;
         setScreen(event.payload);
       });
       if (disposed) {
@@ -121,15 +125,20 @@ function IslandRoot() {
       // 那一帧落在空处。只靠推送会有「开了开关岛不出现、直到下次模型变化」的
       // 空窗期——这正是用户最容易撞上的第一次。
       //
+      // 若拉取在途期间已经收到更新的推送（`modelPushed` / `screenPushed`），
+      // 必须丢弃较旧的快照结果，避免回写覆盖最新状态。
+      //
       // 两条拉取各自 try/catch：屏幕几何拉不到不该挡住模型（反之亦然），
       // 它们来自两份互不依赖的状态。
       try {
-        setModel(await invoke<IslandModel>("island_state"));
+        const initialModel = await invoke<IslandModel>("island_state");
+        if (!disposed && !modelPushed) setModel(initialModel);
       } catch {
         // 拉不到就继续等推送，不要因为这一次失败挡住后续。
       }
       try {
-        setScreen(await invoke<ScreenNotchInfo>("island_screen_info"));
+        const initialScreen = await invoke<ScreenNotchInfo>("island_screen_info");
+        if (!disposed && !screenPushed) setScreen(initialScreen);
       } catch {
         // 同上：拿不到刘海信息就按无刘海排布，等 `island://screen` 补上。
       }
@@ -234,16 +243,27 @@ function IslandRoot() {
     // 过渡中不归这里管：窗口冻结，尺寸由两端阶段负责。
     if (phase === "collapsing") return;
 
-    // `expanding` / `expanded` / `compact`：宽高都按当前阶段定，量高度即可。
-    void reportSize(widthForPhase(phase, screen), measureHeight());
+    if (phase !== "expanding") {
+      // `expanded` / `compact`：宽高都按当前阶段定，量高度即可。
+      void reportSize(widthForPhase(phase, screen), measureHeight());
+      return;
+    }
 
-    if (phase !== "expanding") return;
-    // 撑好窗口的下一帧再宣告展开：留一帧让浏览器按新视口重排，
-    // 过渡才是从紧凑宽开始的，而不是在一个已经 492 宽的视口里瞬变。
-    const frame = window.requestAnimationFrame(() => {
-      setPhase("expanded");
+    // `expanding`：先等原生窗口真正撑到展开尺寸，再在下一帧宣告进入 `expanded`，
+    // 保证扩窗完成前 `ResizeObserver` 保持静音，且浏览器有完整视口进行重排。
+    let cancelled = false;
+    let frame: number | null = null;
+    void reportSize(widthForPhase(phase, screen), measureHeight()).finally(() => {
+      if (cancelled) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        setPhase("expanded");
+      });
     });
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      cancelled = true;
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
     // `screen` 进依赖：切主屏/插拔外接屏会改紧凑态宽度（368 ↔ 220），
     // 不重新上报窗口就会停在旧尺寸。
   }, [phase, empty, screen]);
