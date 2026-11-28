@@ -145,7 +145,12 @@ export function createConnectionLifecycle(
     // 新连接 = 新的对账周期：为「none 缓存会话」的静默补齐重新开账（见 `toppedUp`）。
     toppedUp.current.clear();
     // 同上：这一轮还没拿到列表，先按「未同步」处理（spec §4.5）。
-    setListSynced(false);
+    //
+    // **只对活动槽位复位**：手机上每个远端项目各有一条连接（见
+    // `connectRemoteTargets`），若每条连接都复位，副项目建连会把「主项目的列表
+    // 已对账」这个结论抹掉——它的握手若一直失败，主项目就永久停在「未同步」，
+    // 发送被永久拦住。这个布尔描述的是活动槽位手上那份列表。
+    if (slot === activeSlotRef.current) setListSynced(false);
     const client: RpcClient = new RpcClient(transportFactory({ slot }), (raw) =>
       recoveryRef.current!(raw, client, slot),
     );

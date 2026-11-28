@@ -399,7 +399,8 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // warm 缓存,免得切回旧对话时跳过 resume(新进程并不记得任何会话)。
         if (s.state === "exited" && !disposed) {
           // 这条连接的列表对账结论到此作废：新进程还没给过列表（spec §4.5）。
-          setListSynced(false);
+          // 同样只算活动槽位：副项目的连接退出不代表主项目那份列表过期了。
+          if (slot === activeSlotRef.current) setListSynced(false);
           // 先让轨迹知道这条连接没了：它的在途 watch 与预览都随连接作废，
           // 但已读到的历史与草稿留着——用户没走，等重连后手动 retry 即可。
           const traceSource = trace.connectionFor(client, slot);
