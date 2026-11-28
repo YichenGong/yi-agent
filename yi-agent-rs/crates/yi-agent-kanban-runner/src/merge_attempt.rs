@@ -344,32 +344,6 @@ pub fn inspect_on_startup(state_dir: &Path) -> Result<StartupCheck, String> {
     }
 }
 
-/// **接管之前**的启动行为，保留给尚未接管的调用方。
-///
-/// 与 [`inspect_on_startup`] 的唯一差别是 `Adopted` 分支：这里把已受理的记录也
-/// 降级成 `Uncertain`。这正是本需求要修掉的缺陷（合并中重启会把门永久锁死）。
-/// 目前唯一的调用方 [`crate::service::BoardService::recover_merge_attempt_on_startup`]
-/// 正在被改为直接使用 `inspect_on_startup` 并接管 `Accepted`；改完这个函数就
-/// 没有调用者了，届时应当删除，而不是留着两套启动语义。
-pub fn block_on_startup(state_dir: &Path) -> Result<Option<String>, String> {
-    match inspect_on_startup(state_dir)? {
-        StartupCheck::Clear => Ok(None),
-        StartupCheck::Blocked(reason) => Ok(Some(reason)),
-        StartupCheck::Adopted(record) => {
-            let uncertain = MergeAttemptRecord {
-                phase: MergePhase::Uncertain,
-                ..record
-            };
-            save(state_dir, &uncertain)?;
-            Ok(Some(format!(
-                "a merge attempt for {} was still in flight when the plugin restarted \
-                 (action {}); merges are blocked until it is confirmed by hand",
-                uncertain.card_id, uncertain.action_id
-            )))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
