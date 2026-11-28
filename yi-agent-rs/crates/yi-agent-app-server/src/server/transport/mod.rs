@@ -1109,6 +1109,17 @@ where
                         }
                         write_response(&hub, &client, ok_response(id, response)).await?;
                     }
+                    // 前台切回的**轻量探活**：零磁盘 IO、零锁竞争、不碰
+                    // `threads` / `workspaces`。手机端每次从后台切回都先发它，
+                    // 活着的连接因此**不必**被销毁重连（省掉一轮建连与握手）。
+                    //
+                    // 刻意放在 `!client_initialized` 闸（本函数上方）之后而不是
+                    // 自己再判一次：闸先跑，未握手的连接拿到 `-32010`，前端据此
+                    // 判定「该重新握手」——这正是它要的重连触发条件。老电脑端没有
+                    // 这个 method，会回 `-32601`，前端同样视为「连接活着」。
+                    "ping" => {
+                        write_response(&hub, &client, ok_response(id, json!({ "ok": true }))).await?;
+                    }
                     _ => {
                         write_response(&hub, &client, err_response(id, RpcError::method_not_found(&method)))
                             .await?;
