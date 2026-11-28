@@ -9,6 +9,8 @@ mod foreground_root;
 #[cfg(desktop)]
 pub mod island;
 #[cfg(desktop)]
+pub mod island_macos;
+#[cfg(desktop)]
 mod login_shell_path;
 #[cfg(desktop)]
 mod remote;
