@@ -2828,6 +2828,10 @@ impl BoardService {
                 // 它永远不写回卡片状态，只是个给人和桌面的角标。
                 // 排队时刻（FIFO 依据）。不在队列里就是 null。
                 "merge_queued_at": card.merge_queued_at.map(|at| at.to_rfc3339()),
+                // 入队时刻与进入终态的时刻：桌面端靠它们把「已完成」列按最新完成
+                // 在前排序。`enqueued_at` 始终存在；`terminal_at` 只有终态卡才有。
+                "enqueued_at": card.enqueued_at.to_rfc3339(),
+                "terminal_at": card.terminal_at.map(|at| at.to_rfc3339()),
                 // 在合并队列里排第几（1-based）。不在队列里（含已在合并的那张）
                 // 就是 null：名次是每拍重算的派生值，不落盘。
                 "merge_queue_position": merge_positions.get(card.id.0.as_str()).copied(),
@@ -4261,6 +4265,44 @@ mod tests {
         service.merge_cancel("card-1").unwrap();
         assert_eq!(merge_position_of(&service, "card-1"), Value::Null);
         assert_eq!(merge_position_of(&service, "card-2"), json!(1));
+    }
+
+    /// `list` 透出 `enqueued_at` 与 `terminal_at`：桌面端靠它们把「已完成」列按最新完成在前排序。
+    #[test]
+    fn list_exposes_enqueued_at_and_terminal_at_as_rfc3339() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        service.enqueue_card_for_test("card-2");
+        service.set_state("card-1", CardState::Done, None).unwrap();
+
+        let cards = service.list()["cards"].as_array().unwrap().clone();
+        let card = |id: &str| {
+            cards
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .unwrap_or_else(|| panic!("card {id} missing from list"))
+        };
+
+        let done = card("card-1");
+        let queued = card("card-2");
+
+        for entry in [done, queued] {
+            let enqueued = entry["enqueued_at"]
+                .as_str()
+                .expect("enqueued_at must be an RFC3339 string");
+            chrono::DateTime::parse_from_rfc3339(enqueued)
+                .expect("enqueued_at must parse as RFC3339");
+        }
+
+        let terminal = done["terminal_at"]
+            .as_str()
+            .expect("terminal card must expose terminal_at");
+        chrono::DateTime::parse_from_rfc3339(terminal).expect("terminal_at must parse as RFC3339");
+        assert!(
+            queued["terminal_at"].is_null(),
+            "non-terminal card must report null terminal_at"
+        );
     }
 
     /// 队列的并列兜底：`(merge_queued_at, order, id)` 三个键必须逐级生效。
