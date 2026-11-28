@@ -5783,11 +5783,15 @@ describe("App mobile local cache", () => {
     await waitFor(() => expect(screen.getByText("fresh tail")).toBeTruthy());
   });
 
-  it("re-tops-up a none thread after a reconnect (socket died, process survived)", async () => {
+  it("re-tops-up a none thread on a live foreground wake without reconnecting", async () => {
     asRemote();
-    // 场景：socket 被系统掐断但 sidecar 未退出（经中继的瞬断 / 切回前台），
-    // 于是 `exited` 不触发、`subWindow` 不清。此时若只按订阅窗口判定是否补齐，
-    // warm idle 会话会**永远停在缓存尾部**——正是 C2 的残留缺口。
+    // 场景：切回前台时连接**仍然活着**（前一节 `onForegroundWake` 的 `"ping"`
+    // 探活判存活）。此时不得重建连接，但覆盖「切后台期间的回合可能已跑完」，
+    // 仍要静默补一次当前会话的尾部差量。
+    //
+    // 这条替代了旧实现里「每次切回一律重连、于是靠重连顺带重补」的行为：
+    // 新版判定存活后**没有**重建，故补齐必须单独走 `onSlotAlive`，否则
+    // warm idle 会话会永远停在缓存尾部（C2 的残留缺口）。
     state.dataSources["initialize"] = () =>
       Promise.resolve({
         serverInfo: {}, protocolVersion: 1, capabilities: {},
@@ -5822,6 +5826,23 @@ describe("App mobile local cache", () => {
     // 且补的是**差量**：带上原连接的尾部游标。
     const reads = clients[0].requests.filter((r) => r.method === "thread/readItems");
     expect(reads[reads.length - 1]!.params).toEqual({ threadId: "t1", afterItemId: "i-old" });
+
+    // 再切回一次：连接依旧存活，故**仍然**不重建，并再补一次差量。
+    //
+    // 这里有意断言「每次都补」而不是「每连接只补一次」：`onSlotAlive` 是前台
+    // 探活的直通路径，不参与 `toppedUp` 的每连接每会话去重（那套只服务于
+    // resume 路径的静默补齐）。重复补是安全的——`readItems` 是只读差量、
+    // `upsertItems` 按 id 幂等——所以每次切回都对齐一次尾部是本路径的**真实**
+    // 契约。若将来到此也加去重，这条会失败并迫使改动者显式面对该决定。
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() =>
+      expect(
+        clients[0].requests.filter((r) => r.method === "thread/readItems").length,
+      ).toBe(3),
+    );
+    expect(clients.length).toBe(1);
+    const reads2 = clients[0].requests.filter((r) => r.method === "thread/readItems");
+    expect(reads2[reads2.length - 1]!.params).toEqual({ threadId: "t1", afterItemId: "i-old" });
   });
 
   it("re-tops-up a none thread on a new connection after a foreground reconnect", async () => {

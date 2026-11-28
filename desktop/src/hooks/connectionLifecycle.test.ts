@@ -357,8 +357,13 @@ describe("connectionLifecycle 的前台探活", () => {
   });
 
   it("多槽位：存活槽位不重建，超时槽位单独重连", async () => {
+    // `probe.queue` 按**探活调用顺序**出队，故本用例依赖「local 先于 remote-a」。
+    // 该顺序由 `ClientRegistry` 是 `Map`、`keys()` 保持插入序保证，而
+    // `probeHarness` 先建 local。此处显式断言这条前置条件：将来若 `keys()`
+    // 改成别的顺序，失败信息会直接指向原因，而不是变成一条看不懂的断言。
     probe.queue = ["ok", "hang"];
     const h = probeHarness({ aliveSlots: ["remote-a"] });
+    expect(h.registryRef.current.keys()).toEqual([LOCAL_SLOT, "remote-a"]);
     const local = h.registryRef.current.get(LOCAL_SLOT);
 
     h.lifecycle.onForegroundWake();
@@ -373,5 +378,26 @@ describe("connectionLifecycle 的前台探活", () => {
     expect(constructed.length).toBe(h.clientsBefore + 1);
     expect(h.handshakes).toHaveLength(1);
     expect(h.registryRef.current.get(LOCAL_SLOT)).toBe(local);
+  });
+
+  it("探活期间组件被卸载：存活结论也不得回调已卸载的组件", async () => {
+    // spec §3.1 第 2 条的最后一个校验：结论回来时若 `disposed()` 已置位，
+    // 这次探活已经过期，不能再碰已卸载的组件。
+    //
+    // 钉的是**存活**分支：失效分支的 `reconnectNow()` 自己有 `disposed()`
+    // 早退，所以那条路径即使少了这个 guard 也看不出差别（曾实测：删掉 guard
+    // 后断 TO 半开场景仍全绿，是个空洞用例）。存活分支没有任何下游兜底，
+    // 少了 guard 就会对一个已卸载组件调用 `onSlotAlive`。
+    const h = probeHarness();
+    probe.queue = ["ok"];
+
+    h.lifecycle.onForegroundWake();
+    h.setDisposed(true);
+    await settleIo();
+
+    expect(h.slotAlive).toHaveLength(0);
+    // 全程没有任何重建：存活本就不该重建，guard 也不该误触发重连。
+    expect(constructed.length).toBe(h.clientsBefore);
+    expect(h.handshakes).toHaveLength(0);
   });
 });

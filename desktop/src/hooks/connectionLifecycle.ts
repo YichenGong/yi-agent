@@ -383,6 +383,9 @@ export function createConnectionLifecycle(
         onSlotAlive?.(slot, existing);
         return;
       }
+      // `reconnectNow` / `reconnectSlot` 自己吞掉同步异常（transport 建不起来的
+      // 那条路径会 `setStatus` + 退避，而不是往外抛）。故这里无需 `try/catch`，
+      // 也不必 await：`probeSlot` 自身是 `void` 调用的（见 `onForegroundWake`）。
       if (singleSlot) reconnectNow();
       else reconnectSlot(slot);
     } finally {
