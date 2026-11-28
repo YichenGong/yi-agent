@@ -63,33 +63,58 @@ struct TranscriptScan {
     tail_items: Vec<crate::protocol::Item>,
 }
 
-/// 逐行**流式**扫描某 thread 的 `.jsonl`（绝不把整份转录读进内存）。
+/// 扫某 thread 的转录：迁移过的走 SQLite，未迁移的仍流式读 `.jsonl`。
 ///
-/// - `Ok(None)` = 该 id 在本 store 内既无 meta 也无 jsonl（绝不读项目外路径）。
-///   判定用 `ThreadStore::exists`（只查文件是否存在），**不**用 `load`——后者正是
-///   本函数要避开的整读。
-/// - 文件缺失视为空；损坏行跳过并记 stderr（与 `ThreadStore::read_log` 的既有宽容
-///   口径一致，不让一行坏数据废掉整个列表）。
+/// - `Ok(None)` = 该 id 在本 store 内既无 meta 也无历史（绝不读项目外路径）。
+///   判定用 `ThreadStore::exists`（只查 SQLite 行与文件是否存在），**不**用 `load`
+///   ——后者正是本函数要避开的整读。
+/// - 两条分支都**不**触发迁移、**不**写盘：组长工具是只读观察者。
+/// - 损坏行跳过并记 stderr（与 `ThreadStore::read_log` 的既有宽容口径一致，不让
+///   一行坏数据废掉整个列表）。
 /// - `keep_tail = 0` 时不留尾部窗口（列表只要计数与最后结论，内存更省）。
 fn scan_transcript(
     project_root: &Path,
     thread_id: &str,
     keep_tail: usize,
 ) -> std::io::Result<Option<TranscriptScan>> {
-    use std::collections::VecDeque;
-    use std::io::BufRead;
-
     let store = crate::thread_store::ThreadStore::new(project_root);
     if !store.exists(thread_id) {
         return Ok(None);
     }
-    let path = store.root().join(format!("{thread_id}.jsonl"));
+
+    // 未迁移的历史仍在 `.jsonl` 里：保留原来的流式分支，让迁移前的会话照常可用。
+    let legacy = store.root().join(format!("{thread_id}.jsonl"));
+    if legacy.exists() {
+        return scan_legacy_log(&legacy, keep_tail).map(Some);
+    }
+
+    // 已迁移：先尝试只读打开，再取数。`open_read_only` 不会创建文件。
+    let Some(conn) = crate::thread_db::open_read_only(&store.root().join("threads.db"))? else {
+        // 没有 DB 也没有 `.jsonl`：exists 只可能由 meta 命中（极老的空会话）。
+        return Ok(Some(TranscriptScan {
+            total_items: 0,
+            last_agent_text: None,
+            tail_items: Vec::new(),
+        }));
+    };
+    let scan = crate::thread_db::scan(&conn, thread_id, keep_tail)?;
+    Ok(Some(TranscriptScan {
+        total_items: scan.total_items,
+        last_agent_text: scan.last_agent_text,
+        tail_items: scan.tail_items,
+    }))
+}
+
+/// 迁移前的流式分支：逐行扫描 `.jsonl`，绝不把整份转录读进内存。
+fn scan_legacy_log(path: &Path, keep_tail: usize) -> std::io::Result<TranscriptScan> {
+    use std::collections::VecDeque;
+    use std::io::BufRead;
 
     let mut total_items = 0usize;
     let mut last_agent_text: Option<String> = None;
     let mut tail: VecDeque<crate::protocol::Item> = VecDeque::new();
 
-    match std::fs::File::open(&path) {
+    match std::fs::File::open(path) {
         Ok(file) => {
             for line in std::io::BufReader::new(file).lines() {
                 let line = match line {
@@ -130,11 +155,11 @@ fn scan_transcript(
         Err(e) => return Err(e),
     }
 
-    Ok(Some(TranscriptScan {
+    Ok(TranscriptScan {
         total_items,
         last_agent_text,
         tail_items: tail.into_iter().collect(),
-    }))
+    })
 }
 
 /// 列出本项目（本 store）的 thread 概览，按 `updated_at` 降序。

@@ -1609,6 +1609,71 @@ impl ThreadStore {
         Ok(())
     }
 
+    /// 该 thread 在 SQLite 里已落盘多少条 item。**仅供测试**：集成测试用它观察
+    /// 「turn 是否真的落盘了」——迁移后 `.jsonl` 不再被写，不能再靠读文件判断。
+    #[cfg(test)]
+    pub fn persisted_item_count_for_test(&self, id: &str) -> io::Result<usize> {
+        self.db().observe_item_count(id)
+    }
+
+    /// 该 thread 已落盘的 item，按 `seq` 升序、原始 JSON 形态。**仅供测试**：
+    /// 取代过去「读 `<id>.jsonl` 第一行再取 `items`」的观察方式。
+    #[cfg(test)]
+    pub fn persisted_item_jsons_for_test(&self, id: &str) -> io::Result<Vec<serde_json::Value>> {
+        let full = self.db().observe_full(id)?;
+        full.unwrap_or_else(crate::thread_db::DbFullThread::empty)
+            .items
+            .iter()
+            .map(|it| serde_json::to_value(it).map_err(io_err))
+            .collect()
+    }
+
+    /// 该 thread 已落盘的 item 与最新 `messages` 快照。**仅供测试**：需要同时
+    /// 断言 items 与 messages 的用例（如 `turn/completed` 的落盘形状）用它。
+    #[cfg(test)]
+    pub fn persisted_full_for_test(
+        &self,
+        id: &str,
+    ) -> io::Result<(Vec<serde_json::Value>, Vec<yi_agent_core::Message>)> {
+        let full = self
+            .db()
+            .observe_full(id)?
+            .unwrap_or_else(crate::thread_db::DbFullThread::empty);
+        let items = full
+            .items
+            .iter()
+            .map(|it| serde_json::to_value(it).map_err(io_err))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((items, full.messages))
+    }
+
+    /// 把 SQLite 里某 thread 的全部行改挂到另一个 id 下。**仅供测试**：迁移后
+    /// 「把一份已落盘的历史挪到另一个 thread 名」不能再靠改名 `.jsonl`，需要一个
+    /// 与 `append_turn` 同构、但不经过 `ensure_migrated` 的搬移手段（播种用例要
+    /// 造出「原 id 下已无任何痕迹」的冷启动形态）。
+    #[cfg(test)]
+    pub fn rename_thread_rows_for_test(&self, from: &str, to: &str) -> io::Result<()> {
+        let db_path = self.root.join("threads.db");
+        if !db_path.exists() {
+            return Ok(());
+        }
+        let db_err = |e: rusqlite::Error| io::Error::other(format!("thread db error: {e}"));
+        let mut conn = rusqlite::Connection::open(&db_path).map_err(db_err)?;
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "UPDATE thread_items SET thread_id = ?2 WHERE thread_id = ?1",
+            rusqlite::params![from, to],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "UPDATE thread_context SET thread_id = ?2 WHERE thread_id = ?1",
+            rusqlite::params![from, to],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
     /// 更新该 thread 的模型覆盖选择（清单里的显示名），保留其余 meta 字段。
     ///
     /// 走与 `rename` / `set_permission_mode` 相同的 `update_meta` 读-改-写锁与

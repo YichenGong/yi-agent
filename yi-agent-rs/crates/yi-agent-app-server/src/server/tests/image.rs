@@ -190,18 +190,13 @@ async fn turn_start_with_an_image_injects_an_image_block_and_an_item_ref() {
 
     // 落盘回合里也必须带上 images 引用：resume 回放时气泡要能重新渲染出图。
     let _ = h.read_until_turn_completed().await;
-    let jsonl = std::fs::read_to_string(
-        workdir
-            .path()
-            .join(".yi-agent")
-            .join("threads")
-            .join(format!("{tid}.jsonl")),
-    )
-    .expect("the thread log must exist after a completed turn");
-    let line: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
-    let opened = &line["items"][0];
-    assert_eq!(opened["type"], "userMessage", "{line}");
-    assert_eq!(opened["images"][0]["path"], rel, "{line}");
+    // 迁移后历史落在 SQLite 里：直接从库里取落盘 item，不再读 `.jsonl`。
+    let persisted = crate::thread_store::ThreadStore::new(workdir.path())
+        .persisted_item_jsons_for_test(&tid)
+        .expect("the thread's items must be on disk after a completed turn");
+    let opened = &persisted[0];
+    assert_eq!(opened["type"], "userMessage", "{opened}");
+    assert_eq!(opened["images"][0]["path"], rel, "{opened}");
     assert_eq!(opened["images"][0]["size"], src.metadata().unwrap().len());
     h.shutdown().await;
 }
@@ -213,7 +208,7 @@ async fn turn_start_with_an_image_injects_an_image_block_and_an_item_ref() {
 /// 真正会暴露问题的是**被重编码**的图：这里用一张宽 4096px 的 PNG，`High`
 /// 档（最长边 2048）必然触发降采样重编码，载荷与文件大小不再相等。
 ///
-/// 同时断言落盘的 `.jsonl` 开启项与实时 `item/started` 开启项**是同一个数**：
+/// 同时断言落盘的开启项与实时 `item/started` 开启项**是同一个数**：
 /// 两者若各算各的（一个读文件、一个量载荷）就会分叉，这正是被修复的缺陷。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_re_encoded_image_persists_the_stored_file_size() {
@@ -299,16 +294,11 @@ async fn a_re_encoded_image_persists_the_stored_file_size() {
 
     // 落盘开启项：与实时开启项必须是同一个数（一份来源）。
     let _ = h.read_until_turn_completed().await;
-    let jsonl = std::fs::read_to_string(
-        workdir
-            .path()
-            .join(".yi-agent")
-            .join("threads")
-            .join(format!("{tid}.jsonl")),
-    )
-    .expect("the thread log must exist after a completed turn");
-    let line: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
-    let opened = &line["items"][0];
+    // 迁移后历史落在 SQLite 里：直接从库里取落盘 item，不再读 `.jsonl`。
+    let persisted = crate::thread_store::ThreadStore::new(workdir.path())
+        .persisted_item_jsons_for_test(&tid)
+        .expect("the thread's items must be on disk after a completed turn");
+    let opened = &persisted[0];
     assert_eq!(opened["images"][0]["path"], rel.as_str(), "{opened}");
     assert_eq!(
         opened["images"][0]["size"].as_u64(),
@@ -329,7 +319,7 @@ async fn a_re_encoded_image_persists_the_stored_file_size() {
 /// - 存盘内容逐字节等于分块拼接;staging 已被清掉;
 /// - `turn/start` 用 `{type:"uploaded_image", uploadId}` 摄取后,开启项
 ///   `images[0].size` 是**文件长度**而非 base64 载荷长度(用真正被重编码的
-///   夹具把两者分开),且落盘 `.jsonl` 与实时开启项报同一个数。
+///   夹具把两者分开),且落盘项与实时开启项报同一个数。
 #[tokio::test(flavor = "multi_thread")]
 async fn an_uploaded_image_round_trips_through_commit_and_turn_start() {
     use base64::Engine as _;
@@ -466,16 +456,11 @@ async fn an_uploaded_image_round_trips_through_commit_and_turn_start() {
 
     // 落盘开启项与实时开启项必须同源(同一个数)。
     let _ = h.read_until_turn_completed().await;
-    let jsonl = std::fs::read_to_string(
-        workdir
-            .path()
-            .join(".yi-agent")
-            .join("threads")
-            .join(format!("{tid}.jsonl")),
-    )
-    .expect("the thread log must exist after a completed turn");
-    let line: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
-    let opened = &line["items"][0];
+    // 迁移后历史落在 SQLite 里：直接从库里取落盘 item，不再读 `.jsonl`。
+    let persisted = crate::thread_store::ThreadStore::new(workdir.path())
+        .persisted_item_jsons_for_test(&tid)
+        .expect("the thread's items must be on disk after a completed turn");
+    let opened = &persisted[0];
     assert_eq!(opened["images"][0]["path"], rel.as_str(), "{opened}");
     assert_eq!(
         opened["images"][0]["size"].as_u64(),
@@ -487,7 +472,7 @@ async fn an_uploaded_image_round_trips_through_commit_and_turn_start() {
     // 同一行里的 `messages` 是原样留存的会话(供 resume),其中的内容块本就带
     // base64,那是 Task 5 既有且必需的行为。
     assert!(
-        !serde_json::to_string(&line["items"])
+        !serde_json::to_string(&persisted)
             .unwrap()
             .contains(&payload_base64),
         "no base64 may ever appear in an Item"

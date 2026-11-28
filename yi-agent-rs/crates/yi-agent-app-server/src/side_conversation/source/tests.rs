@@ -249,12 +249,20 @@ async fn side_open_corrupt_parent_is_refused_not_skipped() {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(ThreadStore::new(dir.path()));
     seed(&store, "p1", "q1", "a1");
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(store.log_path("p1"))
-        .unwrap()
-        .write_all(b"{bad\n")
-        .unwrap();
+    // 迁移后历史在 SQLite 里：把 seq 最小的那条 item_json 写坏。
+    {
+        let conn = rusqlite::Connection::open(store.root().join("threads.db")).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE thread_items SET item_json = '{bad'
+                 WHERE thread_id = 'p1' AND seq = (
+                     SELECT MIN(seq) FROM thread_items WHERE thread_id = 'p1'
+                 )",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
     let resolver = ThreadStoreResolver::new(store, base_config(dir.path()), Default::default());
 
     let error = resolver
@@ -282,20 +290,34 @@ async fn side_open_cold_parent_bounds_retries_when_the_parent_keeps_changing() {
     let log = store.log_path("p1");
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let bump = counter.clone();
+    let churn_store = Arc::clone(&store);
     let churn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         // Append a real turn each time so the stamp genuinely differs (a no-op
         // write would let the retry succeed and prove nothing).
+        //
+        // 迁移后历史在 SQLite 里：往 `.jsonl` 追加既不会被读到、也不改变任何
+        // 指纹，重试就不再是「父变了」而是空转。这里改为真的落一轮，走
+        // `append_turn`（它写 SQLite，`db` 指纹随之变化）。
         let n = bump.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let line = serde_json::to_vec(&TurnLine::Turn {
-            items: Vec::new(),
-            usage: None,
-            usage_total: None,
-            messages: vec![yi_agent_core::Message::user(format!("churn {n}"))],
-        })
-        .unwrap();
-        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        file.write_all(&line).unwrap();
-        file.write_all(b"\n").unwrap();
+        let _ = &log;
+        churn_store
+            .append_turn(
+                "p1",
+                &TurnLine::Turn {
+                    // A real turn always produces display items; include one so the
+                    // append is indistinguishable from an ordinary turn.
+                    items: vec![crate::protocol::Item::UserMessage {
+                        id: format!("user-churn-{n}"),
+                        text: format!("churn {n}"),
+                        attachments: Vec::new(),
+                        images: Vec::new(),
+                    }],
+                    usage: None,
+                    usage_total: None,
+                    messages: vec![yi_agent_core::Message::user(format!("churn {n}"))],
+                },
+            )
+            .expect("the churn turn must persist");
     });
 
     let resolver = ThreadStoreResolver::new(store, base_config(dir.path()), Default::default())
@@ -332,8 +354,6 @@ async fn side_published_source_is_a_consistent_snapshot() {
         &publisher.current().unwrap().session
     ));
 }
-
-use std::io::Write;
 
 /// A live parent is authoritative: the side must see what the running
 /// conversation has, not the last flush, and must reuse its provider object.

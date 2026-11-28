@@ -5,14 +5,129 @@
 //! so paginated reads never deserialize conversation context snapshots.
 //!
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use yi_agent_core::Message;
 
 use crate::protocol::Item;
 use crate::server::item_id;
 use crate::thread_store::{TurnLine, TurnUsage, UsageTotals};
+
+/// How many newest rows [`ThreadDb::scan`] will walk looking for the last
+/// non-empty agent message before giving up.
+///
+/// A thread whose tail is a long run of tool calls (or whose items are all
+/// user/system) would otherwise make the lead's `list_threads` scan the whole
+/// transcript — exactly the unbounded read this card removes. Giving up
+/// degrades the summary to "no last text", which is the same outcome as the old
+/// streaming reader hitting its own limit.
+const LAST_AGENT_TEXT_SCAN_LIMIT: usize = 400;
+
+/// A bounded, display-only scan of one thread: item count, last agent text, and
+/// optionally the newest `keep_tail` items.
+///
+/// Deliberately never touches `messages_json`: this backs the lead's read-only
+/// tools, which must not pay for the conversation-context snapshots.
+#[derive(Debug)]
+pub(crate) struct TranscriptScan {
+    pub total_items: usize,
+    pub last_agent_text: Option<String>,
+    /// Oldest→newest, at most `keep_tail` entries.
+    pub tail_items: Vec<Item>,
+}
+
+/// Cheap SQLite-side identity, used by `side_cold` to detect a parent that
+/// changed while its snapshot was being assembled.
+///
+/// After lazy migration `<id>.jsonl` no longer exists, so a purely file-based
+/// stamp would report "unchanged" on every retry for exactly the threads this
+/// design is about. `(COUNT(*), MAX(seq), length(messages_json))` moves on any
+/// item append, truncate, clear, or context rewrite — all without reading or
+/// decoding a single payload. `length()` is a scalar over the stored blob, so
+/// this stays cheap; it deliberately does **not** hash and re-serialize it.
+pub(crate) fn db_fingerprint(conn: &Connection, thread_id: &str) -> io::Result<(u64, i64, i64)> {
+    let (count, max_seq): (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT COUNT(*), MAX(seq) FROM thread_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_err)?;
+    let ctx_len: i64 = conn
+        .query_row(
+            "SELECT COALESCE(length(messages_json), -1) FROM thread_context WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?
+        .unwrap_or(-1);
+    Ok((count.max(0) as u64, max_seq.unwrap_or(0), ctx_len))
+}
+
+/// Open an existing database strictly read-only.
+///
+/// `Ok(None)` when the file does not exist: `side_cold` and `lead_index` are
+/// read-only observers, and a cold read of an untouched workspace must not
+/// create `threads.db`. Never runs the `CREATE TABLE` batch — a schema that
+/// predates a column has to surface as an error, not be silently "repaired".
+///
+/// WAL handling, because a cold read must also not *create* files:
+/// - No `-wal` beside the database ⇒ every connection closed cleanly, so the WAL
+///   was checkpointed into the main file. Open with `immutable=1`, which reads
+///   the file alone: no `-shm`, no `-wal`, nothing written.
+/// - `-wal` present ⇒ a live writer may hold committed data there. `immutable=1`
+///   would silently skip it and hand back a stale history, so fall back to a
+///   normal read-only open. That does create the `-shm`/`-wal` sidecars (SQLite
+///   needs them to read a WAL), which is the safe trade: correct over pristine.
+pub(crate) fn open_read_only(path: &Path) -> io::Result<Option<Connection>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if !wal_path(path).exists() {
+        flags |= OpenFlags::SQLITE_OPEN_URI;
+    }
+    let target: std::borrow::Cow<'_, Path> = if flags.contains(OpenFlags::SQLITE_OPEN_URI) {
+        // Percent-encode so a path containing `?` or `#` still parses as a URI.
+        let encoded: String = path
+            .to_string_lossy()
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => {
+                    (b as char).to_string()
+                }
+                other => format!("%{other:02X}"),
+            })
+            .collect();
+        std::borrow::Cow::Owned(std::path::PathBuf::from(format!(
+            "file:{encoded}?immutable=1"
+        )))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    // The file can disappear between the check and the open; treat that as "no
+    // database" rather than as a hard failure.
+    match Connection::open_with_flags(&*target, flags) {
+        Ok(conn) => {
+            // A read-only connection still parses `-wal`; set the same busy
+            // timeout the writer uses so a checkpoint in progress parks instead
+            // of failing.
+            conn.busy_timeout(std::time::Duration::from_millis(5000))
+                .map_err(db_err)?;
+            Ok(Some(conn))
+        }
+        Err(_) if !path.exists() => Ok(None),
+        Err(e) => Err(db_err(e)),
+    }
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-wal");
+    PathBuf::from(name)
+}
 
 #[derive(Debug)]
 pub(crate) struct DbPageResult {
@@ -31,6 +146,19 @@ pub(crate) struct DbFullThread {
     pub usage: Option<TurnUsage>,
     pub totals: UsageTotals,
     pub has_rows: bool,
+}
+
+impl DbFullThread {
+    /// No database at all — every field at its empty value.
+    pub(crate) fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            messages: Vec::new(),
+            usage: None,
+            totals: UsageTotals::default(),
+            has_rows: false,
+        }
+    }
 }
 
 pub(crate) struct ThreadDb {
@@ -89,6 +217,101 @@ fn decode_desc_page(
     raw_desc.reverse();
     let items = decode_items(raw_desc.into_iter().map(Ok), thread_id, false)?;
     Ok((items, has_older))
+}
+
+/// Whether this thread has any row in either table, over an open connection.
+pub(crate) fn has_thread_data_on(conn: &Connection, thread_id: &str) -> io::Result<bool> {
+    let has_items: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id = ?1 LIMIT 1)",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    if has_items {
+        return Ok(true);
+    }
+    let has_ctx: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_context WHERE thread_id = ?1 LIMIT 1)",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(has_ctx)
+}
+
+/// Bounded, display-only scan used by `lead_index`.
+///
+/// Loose decode (a corrupt row is skipped and logged, matching `read_log`), and
+/// never reads `messages_json`.
+pub(crate) fn scan(
+    conn: &Connection,
+    thread_id: &str,
+    keep_tail: usize,
+) -> io::Result<TranscriptScan> {
+    let total_items: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM thread_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+
+    let last_agent_text = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT item_json FROM thread_items
+                 WHERE thread_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT ?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![thread_id, LAST_AGENT_TEXT_SCAN_LIMIT as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(db_err)?;
+        let mut found = None;
+        for row in rows {
+            let raw = row.map_err(db_err)?;
+            match serde_json::from_str::<Item>(&raw) {
+                Ok(Item::AgentMessage { text, .. }) if !text.trim().is_empty() => {
+                    found = Some(text);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[app-server] skipping corrupt db item ({thread_id}): {e}"),
+            }
+        }
+        found
+    };
+
+    let tail_items = if keep_tail == 0 {
+        Vec::new()
+    } else {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT item_json FROM thread_items
+                 WHERE thread_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT ?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![thread_id, keep_tail as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(db_err)?;
+        let (items, _) = decode_desc_page(rows, thread_id, keep_tail)?;
+        items
+    };
+
+    Ok(TranscriptScan {
+        total_items: total_items.max(0) as usize,
+        last_agent_text,
+        tail_items,
+    })
 }
 
 impl ThreadDb {
@@ -482,15 +705,23 @@ impl ThreadDb {
 
     pub(crate) fn load_full(&self, thread_id: &str, strict: bool) -> io::Result<DbFullThread> {
         if !self.exists() {
-            return Ok(DbFullThread {
-                items: Vec::new(),
-                messages: Vec::new(),
-                usage: None,
-                totals: UsageTotals::default(),
-                has_rows: false,
-            });
+            return Ok(DbFullThread::empty());
         }
         let conn = self.open_conn()?;
+        Self::load_full_from(&conn, thread_id, strict)
+    }
+
+    /// The decode half of [`ThreadDb::load_full`], over an already-open
+    /// connection.
+    ///
+    /// Split out so `side_cold` can run it on a **read-only** connection: a cold
+    /// read of a migrated parent must not create the database or take the writer
+    /// lock.
+    pub(crate) fn load_full_from(
+        conn: &Connection,
+        thread_id: &str,
+        strict: bool,
+    ) -> io::Result<DbFullThread> {
         let (saw_item_row, items) = {
             let mut stmt = conn
                 .prepare_cached(
@@ -551,6 +782,31 @@ impl ThreadDb {
         })
     }
 
+    /// Test-only observation over a **read-only** connection.
+    ///
+    /// The integration harness polls these in tight loops (every 20 ms) while a
+    /// live writer is appending. Going through [`ThreadDb::open_conn`] would
+    /// re-run the `PRAGMA journal_mode = WAL` + `CREATE TABLE` batch on every
+    /// iteration, turning a passive observation into a stream of write
+    /// transactions that contend with the very writer it is waiting for — and,
+    /// at suite scale, starving unrelated timing-sensitive tests.
+    #[cfg(test)]
+    pub(crate) fn observe_item_count(&self, thread_id: &str) -> io::Result<usize> {
+        let Some(conn) = open_read_only(&self.path)? else {
+            return Ok(0);
+        };
+        Self::count_items(&conn, thread_id)
+    }
+
+    /// See [`ThreadDb::observe_item_count`]. Loose decode, like `load_full(.., false)`.
+    #[cfg(test)]
+    pub(crate) fn observe_full(&self, thread_id: &str) -> io::Result<Option<DbFullThread>> {
+        let Some(conn) = open_read_only(&self.path)? else {
+            return Ok(None);
+        };
+        Self::load_full_from(&conn, thread_id, false).map(Some)
+    }
+
     pub(crate) fn contains_item_id(&self, thread_id: &str, target_id: &str) -> io::Result<bool> {
         if !self.exists() {
             return Ok(false);
@@ -564,24 +820,7 @@ impl ThreadDb {
             return Ok(false);
         }
         let conn = self.open_conn()?;
-        let has_items: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id = ?1 LIMIT 1)",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if has_items {
-            return Ok(true);
-        }
-        let has_ctx: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM thread_context WHERE thread_id = ?1 LIMIT 1)",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        Ok(has_ctx)
+        has_thread_data_on(&conn, thread_id)
     }
 
     pub(crate) fn delete_thread(&self, thread_id: &str) -> io::Result<bool> {

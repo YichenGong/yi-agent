@@ -1941,16 +1941,16 @@ async fn sleep_hardening_cold_lead_prompt_failure_rolls_back_without_fabricating
             .join(format!("{lead_id}.meta.json")),
     )
     .unwrap();
-    std::fs::rename(
-        workdir
-            .join(".yi-agent/threads")
-            .join(format!("{seed}.jsonl")),
-        workdir
-            .join(".yi-agent/threads")
-            .join(format!("{lead_id}.jsonl")),
-    )
-    .unwrap();
-    // 播种那一轮自己会写完成水位；冷投递不得改动它。
+    // 迁移后历史在 SQLite 里：把 seed 的行改挂到 `lead_id` 下，等价于旧的
+    // 「把 `.jsonl` 改名」。搬完 `seed` 名下已无任何痕迹，构成冷启动形态。
+    let seed_store = crate::thread_store::ThreadStore::new(&workdir);
+    seed_store
+        .rename_thread_rows_for_test(&seed, &lead_id)
+        .expect("the seed's rows must move to the lead id");
+    assert!(
+        seed_store.persisted_item_count_for_test(&lead_id).unwrap() > 0,
+        "the seed turn's items must now live under the lead id"
+    ); // 播种那一轮自己会写完成水位；冷投递不得改动它。
     // （上面已把文件改名成 `lead_id`，所以按新 id 读。）
     let watermark_before = crate::thread_store::ThreadStore::new(&workdir)
         .read_meta(&lead_id)

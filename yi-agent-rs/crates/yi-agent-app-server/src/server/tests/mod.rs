@@ -2618,18 +2618,21 @@ fn recording_agent_factory(
 }
 
 async fn wait_for_lead_turn_to_settle(workdir: &Path, thread_id: &str, texts: &[&str]) {
-    let log = workdir
-        .join(".yi-agent/threads")
-        .join(format!("{thread_id}.jsonl"));
     let partial = workdir
         .join(".yi-agent/threads")
         .join(format!("{thread_id}.partial.json"));
+    let store = crate::thread_store::ThreadStore::new(workdir);
     let deadline = std::time::Instant::now() + EVENT_WAIT;
     loop {
-        let appended = std::fs::read_to_string(&log)
-            .map(|line| texts.iter().all(|t| line.contains(t)))
+        // 迁移后 `.jsonl` 不再被写：落盘判据改成 SQLite 里的 item。
+        let appended = store
+            .persisted_item_jsons_for_test(thread_id)
+            .map(|items| {
+                let joined: String = items.iter().map(|it| it.to_string()).collect();
+                texts.iter().all(|t| joined.contains(t))
+            })
             .unwrap_or(false);
-        let loaded = crate::thread_store::ThreadStore::new(workdir)
+        let loaded = store
             .load(thread_id)
             .ok()
             .flatten()
@@ -2698,13 +2701,15 @@ async fn run_a_turn_and_wait_for_persist(
         .to_string(),
     )
     .await;
-    let log = workdir
-        .join(".yi-agent/threads")
-        .join(format!("{tid}.jsonl"));
+    let store = crate::thread_store::ThreadStore::new(workdir);
     let deadline = tokio::time::Instant::now() + EVENT_WAIT;
     let mut persisted = false;
     while tokio::time::Instant::now() < deadline {
-        if std::fs::read_to_string(&log).is_ok_and(|t| !t.trim().is_empty()) {
+        // 迁移后 `.jsonl` 不再被写：落盘判据改成 SQLite 里确有该 thread 的 item。
+        if store
+            .persisted_item_count_for_test(tid)
+            .is_ok_and(|n| n > 0)
+        {
             persisted = true;
             break;
         }

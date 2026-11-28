@@ -2,7 +2,6 @@
 //!
 //! 每条测试都对应 spec §5.1 的一条硬要求：拒绝损坏、不修复写回、不改父文件。
 
-use std::io::Write;
 use std::path::Path;
 
 use super::*;
@@ -43,6 +42,27 @@ fn meta(id: &str) -> ThreadMeta {
         forked_from: None,
         sandbox_baseline: None,
     }
+}
+
+/// 把该 thread 在 SQLite 里 seq 最小的那条 `item_json` 改写成一串坏 JSON。
+///
+/// 迁移之后 `.jsonl` 不再承载历史，所以「损坏一行」只能在库里制造。写入坏数据
+/// 绕过了 `ThreadDb` 的序列化（它只会写合法 JSON），正是模拟磁盘损坏/截断。
+fn corrupt_first_item_json(store: &ThreadStore, id: &str) {
+    let conn = rusqlite::Connection::open(store.root().join("threads.db")).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE thread_items SET item_json = '{oops'
+             WHERE thread_id = ?1 AND seq = (
+                 SELECT MIN(seq) FROM thread_items WHERE thread_id = ?1
+             )",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    assert_eq!(
+        changed, 1,
+        "the thread must have at least one row to corrupt"
+    );
 }
 
 /// 写一条完整的历史轮次：一条用户消息 + 一条助手回复。
@@ -137,16 +157,12 @@ fn side_cold_snapshot_rejects_a_corrupt_log_instead_of_skipping() {
     let (_dir, store) = store();
     store.create(&meta("p1")).unwrap();
     seed_turn(&store, "p1", "q1", "a1");
-    // 追加一行坏数据。宽松的 load() 会跳过它并正常返回——正是这里不能接受的。
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(store.log_path("p1"))
-        .unwrap();
-    file.write_all(b"{oops\n").unwrap();
-    drop(file);
+    // 迁移后历史在 SQLite 里：把一行 item_json 写坏。宽松的 load() 会跳过它并
+    // 正常返回——正是这里不能接受的。
+    corrupt_first_item_json(&store, "p1");
 
     let loose = store.load("p1").unwrap().expect("loose load still works");
-    assert_eq!(loose.messages.len(), 2, "the loose path skips the bad line");
+    assert_eq!(loose.messages.len(), 2, "the loose path skips the bad row");
 
     let error = store
         .read_side_snapshot_strict("p1")
@@ -229,15 +245,18 @@ fn side_cold_snapshot_leaves_every_parent_file_untouched() {
         )
         .unwrap();
 
-    let paths = [
-        store.meta_path("p1"),
-        store.log_path("p1"),
-        store.partial_path("p1"),
-    ];
+    // 迁移后主日志已被改名走：`.jsonl` 不该再存在，历史在 SQLite 里。
+    assert!(
+        !store.log_path("p1").exists(),
+        "append_turn migrates the legacy log away"
+    );
+    let paths = [store.meta_path("p1"), store.partial_path("p1")];
     let before: Vec<Vec<u8>> = paths
         .iter()
         .map(|path| std::fs::read(path).unwrap())
         .collect();
+    let db_path = store.root().join("threads.db");
+    let db_before = std::fs::read(&db_path).expect("the turn migrated into threads.db");
 
     store.read_side_snapshot_strict("p1").unwrap().unwrap();
 
@@ -246,6 +265,11 @@ fn side_cold_snapshot_leaves_every_parent_file_untouched() {
         .map(|path| std::fs::read(path).unwrap())
         .collect();
     assert_eq!(before, after, "a cold read must never rewrite the parent");
+    assert_eq!(
+        db_before,
+        std::fs::read(&db_path).expect("the cold read must leave threads.db alone"),
+        "a cold read must not write to threads.db either"
+    );
 
     // The partial must still be there: a cold read does not promote it either.
     assert!(store.partial_path("p1").exists());

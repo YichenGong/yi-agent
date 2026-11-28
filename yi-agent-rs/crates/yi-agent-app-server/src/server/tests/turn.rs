@@ -2046,27 +2046,25 @@ async fn turn_completion_persists_items_and_messages() {
         }
     }
 
-    let log = dir
-        .path()
-        .join(".yi-agent/threads")
-        .join(format!("{tid}.jsonl"));
     // 落盘是尽力而为且发生在 driver 写完 turn/completed 之后,故轮询等待。
-    let mut text = String::new();
+    // 迁移后一「行」就是 SQLite 里的一轮：读库即可，不再读 `.jsonl`。
+    let observing_store = crate::thread_store::ThreadStore::new(dir.path());
+    let mut persisted: Option<(Vec<serde_json::Value>, Vec<yi_agent_core::Message>)> = None;
     let deadline = tokio::time::Instant::now() + EVENT_WAIT;
     while tokio::time::Instant::now() < deadline {
-        match std::fs::read_to_string(&log) {
-            Ok(t) if !t.trim().is_empty() => {
-                text = t;
-                break;
-            }
-            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        if let Ok((items, messages)) = observing_store.persisted_full_for_test(&tid)
+            && !items.is_empty()
+        {
+            persisted = Some((items, messages));
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!text.is_empty(), "turn must be persisted");
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 1, "one turn = one line");
+    let (items, messages) = persisted.expect("turn must be persisted");
+    let text = serde_json::to_string(&items).unwrap();
+    let messages_text = serde_json::to_string(&messages).unwrap();
 
-    // 第一行必须含合成的 userMessage item 与 agent 回复。
+    // 落盘的 item 必须含合成的 userMessage item 与 agent 回复。
     assert!(
         text.contains(r#""type":"userMessage""#),
         "missing user item: {text}"
@@ -2077,8 +2075,8 @@ async fn turn_completion_persists_items_and_messages() {
         "missing agent item: {text}"
     );
     assert!(
-        text.contains(r#""role":"User""#),
-        "missing core message: {text}"
+        messages_text.contains(r#""role":"User""#),
+        "missing core message: {messages_text}"
     );
 
     h.shutdown().await;
@@ -2338,14 +2336,15 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
     }
 
     // 落盘是尽力而为且发生在 driver 收尾之后（见既有持久化测试），故轮询等待。
-    let log = dir
-        .path()
-        .join(".yi-agent/threads")
-        .join(format!("{tid}.jsonl"));
+    // 迁移后主存储是 SQLite：等崩溃轮的 item 出现在库里。
+    let observing_store = crate::thread_store::ThreadStore::new(dir.path());
     let mut text = String::new();
     let deadline = tokio::time::Instant::now() + EVENT_WAIT;
     while tokio::time::Instant::now() < deadline {
-        text = std::fs::read_to_string(&log).unwrap_or_default();
+        text = observing_store
+            .persisted_item_jsons_for_test(tid)
+            .map(|items| serde_json::to_string(&items).unwrap())
+            .unwrap_or_default();
         if text.contains("item-turn-t2-1") {
             break;
         }
@@ -2353,9 +2352,7 @@ async fn resume_promotes_the_crashed_turn_so_a_later_turn_cannot_drop_it() {
     }
     assert!(
         text.contains("item-turn-t2-1") && text.contains("half"),
-        "the recovered crashed turn must survive a later turn on disk; \
-         log now contains {} turn(s): {text}",
-        text.lines().filter(|l| !l.trim().is_empty()).count()
+        "the recovered crashed turn must survive a later turn in the store: {text}"
     );
 
     // 冷 load：崩溃轮的内容仍在，且只一份。
@@ -3784,7 +3781,11 @@ async fn the_persisted_completion_is_not_later_than_the_broadcast_one() {
 /// 也在流里看到了输出。若把完成时刻的记账绑在 append 成功分支上，这一轮在未读
 /// 口径里就凭空消失——另一端重连后看不到任何「有新内容」的提示，直到下一轮跑完。
 ///
-/// 失败注入：把 `<thread>.jsonl` 换成一个**目录**，`OpenOptions::append` 必然失败。
+/// 失败注入：把 `threads.db` 换成一个**目录**，`Connection::open` 必然失败。
+///
+/// 迁移后一轮的落盘是一次 SQLite 事务，不再追加 `.jsonl`，所以故障必须注入到
+/// 这条新路径上：原来的「把 `<thread>.jsonl` 换成目录」对 SQLite 没有任何影响，
+/// 测试会静默变成「append 成功」而失去意义。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_append_still_records_the_completion() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -3793,11 +3794,8 @@ async fn a_failed_append_still_records_the_completion() {
     let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
     let tid = start_thread(&mut h).await;
 
-    let log = dir
-        .path()
-        .join(".yi-agent/threads")
-        .join(format!("{tid}.jsonl"));
-    std::fs::create_dir_all(&log).expect("sabotage: the log path becomes a directory");
+    let db_path = dir.path().join(".yi-agent/threads").join("threads.db");
+    std::fs::create_dir_all(&db_path).expect("sabotage: the db path becomes a directory");
 
     h.send(
         &serde_json::json!({
@@ -3837,12 +3835,15 @@ async fn a_failed_append_still_records_the_completion() {
             "unsaved turn must refuse {method}: {response}"
         );
         assert!(
-            log.is_dir(),
+            db_path.is_dir(),
             "failed barrier must preserve original storage"
         );
     }
 
-    let partial = log.with_extension("partial.json");
+    let partial = dir
+        .path()
+        .join(".yi-agent/threads")
+        .join(format!("{tid}.partial.json"));
     let recovered: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&partial).expect("final checkpoint retained"),
     )
@@ -3854,7 +3855,7 @@ async fn a_failed_append_still_records_the_completion() {
             .iter()
             .any(|item| item["type"] == "agentMessage")
     );
-    std::fs::remove_dir(&log).unwrap();
+    std::fs::remove_dir(&db_path).unwrap();
     h.send(
         &serde_json::json!({"id":937,"method":"thread/resume","params":{"threadId":tid}})
             .to_string(),
@@ -3866,9 +3867,12 @@ async fn a_failed_append_still_records_the_completion() {
         "repairing storage must allow a real persistence retry: {response}"
     );
     assert!(
-        std::fs::read_to_string(&log)
+        crate::thread_store::ThreadStore::new(dir.path())
+            .persisted_item_jsons_for_test(&tid)
             .unwrap()
-            .contains("agentMessage")
+            .iter()
+            .any(|item| item["type"] == "agentMessage"),
+        "the retained record must reach the store once storage is repaired"
     );
 
     h.shutdown().await;
