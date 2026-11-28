@@ -144,6 +144,7 @@ import {
   type ContentMetaItem,
 } from "./lib/contentMetaIndex";
 import { resolveSyncPlan, type SyncAction } from "./lib/syncPlan";
+import { derivePaginationFromRead, type ReadItemsResponse } from "./lib/remoteHistory";
 import type { SelectPath } from "./lib/handshakePerf";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
 import { useRuntimeLease } from "./hooks/useRuntimeLease";
@@ -642,6 +643,13 @@ export default function App() {
         v.session.lastServerItemId =
           v.session.lastServerItemId ?? entry.lastServerItemId;
         cachedAt.current.set(id, entry.savedAt);
+        // 从一条被裁过的缓存恢复：头部缺口是分页的事，与「缓存是否过期」无关。
+        // 这里也置一次（不只是 `none` 裁决路径），因为增量补齐的会话不会经过那一支；
+        // 冷开在 readItems 回来后会按服务端 `hasOlder` 覆盖它（spec §3.2 第 2 点）。
+        if (entry.trimmed) {
+          v.hasOlder = true;
+          v.oldestItemId = v.oldestItemId ?? v.session.firstServerItemId();
+        }
         force((n) => n + 1);
       })
       .catch(() => {
@@ -752,7 +760,13 @@ export default function App() {
     const v = store.peek(id);
     if (!v) return null;                      // 会话已不存在（如刚被 drop）
     try {
-      const outcome = await persistContent(getContentStore(), id, v.session, options);
+      // 内存里只持有尾部时也要让条目带上 `trimmed`（见 `PersistOptions.hasOlder`）：
+      // 否则下次冷启会误以为头部齐全，永远不显示「加载更早消息」，用户静默看到一段
+      // 从中间开始的会话（spec §3.2 第 3 点）。
+      const outcome = await persistContent(getContentStore(), id, v.session, {
+        ...options,
+        hasOlder: v.hasOlder === true,
+      });
       // 只有 persistContent 成功返回才更新「盘上是什么」；顺序不可颠倒。
       if (outcome.action === "deleted") {
         persistedFp.current.delete(id);
@@ -897,6 +911,9 @@ export default function App() {
       // 点卡片即回到右栏：打开栏并把 Tab 拨回「子 agent」（它可能正停在 Git Diff）。
       sess.setPanelOpen(true);
       sess.setDetailTab("subagents");
+      // 手机端只读态下 `agent/*` 会被 `require_known_thread` 拒：先轻量激活。刻意
+      // **不 await**——轨迹控制器自己会重试，等它只会让点击多一顿。
+      if (isRemoteClient()) void ensureRuntimeActiveRef.current(threadId);
       trace.controller.open({
         slot: activeSlotRef.current,
         serverBindingGeneration: serverBindingGeneration(activeSlotRef.current),
@@ -1031,7 +1048,22 @@ export default function App() {
   // 会话级 diff 关注点（快照/加载态/错误/下钻态 + 归属判据）整体搬进 hook，
   // 见 `hooks/useDiffState.ts`。面板开合不在这里：它属会话关注点，由下面几处
   // 调用点在重置 diff 的同一现场自己收起。
-  const diff = useDiffState({ rpc, currentIdRef: sess.currentIdRef });
+  // `ensureRuntimeActive` 定义在本函数更靠后的位置（它要读 `selectThread` 那一片的
+  // 状态）；而 `diff` 必须早在这里创建。用 ref 桥接拿到最新实现——与
+  // `notifySyncActivity` / `sideApiRef` 同一模式，避免 const 的 TDZ。
+  const ensureRuntimeActiveRef = useRef<(threadId: string) => Promise<boolean>>(
+    async () => true,
+  );
+  const diff = useDiffState({
+    rpc,
+    currentIdRef: sess.currentIdRef,
+    // 手机端在只读态打开 Diff/视图帧时先轻量激活运行环境：那些 RPC 在服务端先过
+    // `require_known_thread`，冷会话会被拒（spec §3.5 触发点清单）。桌面端不注入
+    // ——stdio 本地模式没有冷开路径，行为逐字节不变。
+    ensureActive: isRemoteClient()
+      ? (threadId: string) => ensureRuntimeActiveRef.current(threadId)
+      : undefined,
+  });
   // 后台值守是**宿主级**设置（登录项），不属于任何插件。以前它挂在看板 hook
   // 里，随看板一起被删掉了；这里只留它自己的三样东西。
   const [watchmanEnabled, setWatchmanEnabled] = useState<boolean | undefined>(
@@ -1698,13 +1730,12 @@ export default function App() {
         const resolved =
           planEntry?.action ??
           resolveSyncPlan({ plan: syncPlanRef.current, summary, cached });
-        // 客户端例外必须在**调用点**再判一次：`resolveSyncPlan` 内部那条同名例外
-        // 会被 `planEntry?.action` 短路掉（plan 覆盖该会话时根本不进那个函数），
-        // 于是「缓存被裁剪过 ⇒ 即使服务端正确地说 none 也要全量补齐头部」就失效，
-        // 用户会静默看到一个被截断的会话（spec §4.2 例外）。这条只依赖客户端自己
-        // 知道的信息（自己有没有裁过），故与 plan 是否覆盖无关。
-        const action: SyncAction =
-          resolved === "none" && cached?.trimmed ? "full" : resolved;
+        // 第二阶段（spec §3.2）删掉了这里唯一的客户端例外：过去「缓存被裁过 ⇒ 即使
+        // 服务端正确判 none 也强升 full」。那条规则让每个长会话的冷开都要整段重放，
+        // 正是本阶段要消除的最大开销。头部的缺口改由分页承载——缓存尾部直接渲染，
+        // 缺的头在下方按 `hasOlder` + `beforeItemId` 按需补（见 `loadOlderItems`）。
+        // 故裁决重新只回答一个问题：缓存内容是否仍属于服务端当前世代。
+        const action: SyncAction = resolved;
         // 把缓存条目的已知世代先记为本地已知世代：否则本会话首见时
         // `session.contentEpoch` 仍是 null，`full`（世代已变）会被 adoptEpoch
         // 当作"首见"只记录、不作废，幽灵内容留在屏上（spec §4.2）。
@@ -1745,9 +1776,21 @@ export default function App() {
           view.session.adoptEpoch(epoch, cached.lastServerItemId);
           warm.current.add(id);
           noneNeedsCatchUp = true;
+          // 被裁过的缓存：头部本来就不在盘上。把这一事实投影成分页态，冷开即可
+          // 显示「加载更早消息」并按需补头（spec §3.2 第 2 点）。游标必须是
+          // **服务端** id，故取 `firstServerItemId()`（跳过 notice/reasoning/local-*）
+          // 而不是首条 item——那段可能正是本地伪项。README:在 adoptEpoch 之后取，
+          // 这样 `lastServerItemId` 已经是缓存锚点。
+          if (cached.trimmed) {
+            view.hasOlder = true;
+            view.oldestItemId = view.session.firstServerItemId();
+          }
         } else {
           // full：按世代作废。epoch 取服务端的权威值（0 仅表示"未知"，用于触发作废）。
           view.session.adoptEpoch(epoch, null);
+          // 内容整段作废 ⇒ 分页游标也失效：留着旧游标会去翻一段已不存在的历史。
+          // `forceResume`（stale_context）同样走这里，符合 spec §3.3 第 3 点。
+          store.resetPagination(id);
         }
       }
     }
@@ -1848,6 +1891,74 @@ export default function App() {
       // `forceResume` 例外：全量重同步必须落到下面的 resume 分支（spec §7.3）。
       if ((inWindow || running) && !opts?.forceResume)
         return running ? "running_read" : noneNeedsCatchUp ? "cache_none" : "warm";
+
+      // 第二阶段（spec §3.3）：冷开一个远端会话**不再 resume**。resume 会在服务端
+      // 建出完整 agent 运行环境（系统提示词、工具、MCP、工作区）并把整条长历史切片
+      // 回放——用户只是想看一眼最近几条消息，却要等完整初始化 + 全量中继传输。
+      // 改为只读尾部：一条有界的 `thread/readItems({ limit })`，零运行环境开销；
+      // 运行环境留到用户真正要发消息/看 diff 时再轻量激活（`ensureRuntimeActive`）。
+      //
+      // 只有**真正冷**的会话走这里：命中缓存（`none`）的会话上方已置 warm 并做过
+      // 静默尾部补齐，不能再被这里当成冷开——那会用一次范围受限的尾部读覆盖掉
+      // 缓存已经渲染好的内容与其 `hasOlder`（裁剪缓存的头部缺口就丢了）。
+      // `forceResume` 例外：它必须重新读一次尾部（spec §3.3 第 3 点）。
+      //
+      // 块 A 已为 full/forceResume 做过 adoptEpoch + resetPagination，这里只补内容。
+      const tailClient = clientRef.current;
+      if (tailClient && (!warm.current.has(id) || opts?.forceResume)) {
+        const v = store.view(id);
+        const slot = activeSlotRef.current;
+        v.syncState = "syncing";
+        force((n) => n + 1);
+        void (async () => {
+          try {
+            const r = await tailClient.request<ReadItemsResponse>("thread/readItems", {
+              threadId: id,
+              limit: DEFAULT_LIMITS.initialSize,
+            });
+            // 快照校验：切了客户端、会话被换掉或删掉、或已换到别的槽位 ⇒ 丢弃。
+            if (clientRef.current !== tailClient || store.peek(id) !== v ||
+                activeSlotRef.current !== slot) return;
+            v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
+            // 这条路径上不会有 live 用量通知（冷开、不 resume）：不垫上服务端回传的
+            // 上一轮快照，`/usage` 就永远显示「没有用量」。
+            v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
+            v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+            const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
+            v.hasOlder = pg.hasOlder;
+            v.oldestItemId = pg.oldestItemId;
+            v.syncState = "synced";
+            cachedAt.current.delete(id);
+            confirmedHistory.current.add(v.session);
+            warm.current.add(id);
+            // 只读态：服务端可能没有这条会话的内存 agent。但若会话正在跑/待审批，
+            // 服务端必然已持有它（否则无从运行），故记 active——这样 `send()` 不会
+            // 去清掉一条合法设置的 activationError，也不会白发一次 skipHistory。
+            v.runtimeState = running ? "active" : "cold";
+            void flushContent(id);
+            force((n) => n + 1);
+          } catch (e) {
+            if (clientRef.current !== tailClient || store.peek(id) !== v) return;
+            // 失败态与 resume 路径同口径：有内容不打扰（保留已渲染的缓存/实时尾巴），
+            // 一片空白才显示失败占位，并给用户一个重试入口。
+            if (v.session.items.length === 0) {
+              v.syncState = "failed";
+              v.syncError = formatError(e);
+              // 必须把会话摘出订阅窗口，否则它是死路一条：进入本函数时
+              // `subWindow.current.touch(id)` 已把它记进窗口，而上方的早退判据是
+              // `inWindow || running`。不摘掉，用户再点多少次都被那个早退挡回去，
+              // 永远没有重试机会（`failSync` 的注释记着同一条约定，resume 路径靠它）。
+              // 有内容时不摘：那不是失败态的会话，不该被移出热窗口。
+              subWindow.current.forget(id);
+              warm.current.delete(id);
+            } else {
+              v.syncState = "synced";
+            }
+            force((n) => n + 1);
+          }
+        })();
+        return "readonly_tail";
+      }
     }
     if (running && !isRemoteClient()) {
       // A concurrent full read must not reset the resume's replay-id collector.
@@ -2123,6 +2234,197 @@ export default function App() {
   };
 
   /**
+   * 向上翻页：补拉当前已加载历史**前面**的那一页（spec §3.4 第 2 点）。
+   *
+   * 与冷开尾部读取互补：尾部读只拿 `initialSize`（60）条，头部更早的历史按需
+   * 用 `beforeItemId` 分页补（`pageSize` 200）。这是一次纯只读读，**绝不**建运行
+   * 环境，也绝不碰 `lastServerItemId`（`prependItems` 只动头部）。
+   *
+   * 竞态防护就是快照三件套：发起时的 `(client, epoch, cursor)`。返回后任一变化
+   * （换了连接、世代被作废、游标已被别的流程推进）都说明这一页已经不该落进当前
+   * 视图——静默丢弃比错拼一段历史安全得多。
+   */
+  const loadOlderItems = async (id: string): Promise<void> => {
+    const v = store.peek(id);
+    const client = clientRef.current;
+    if (!isRemoteClient() || !v || !client) return;
+    if (!v.hasOlder || v.loadingOlder || !v.oldestItemId) return;
+    const epoch = v.session.contentEpoch;
+    const cursor = v.oldestItemId;
+    v.loadingOlder = true;
+    v.olderError = null;
+    force((n) => n + 1);
+    // 仍是「同一次翻页」的判据：连接、会话实例、世代、游标四者未变。
+    const stillCurrent = () =>
+      clientRef.current === client && store.peek(id) === v &&
+      v.session.contentEpoch === epoch && v.oldestItemId === cursor;
+    try {
+      const r = await client.request<ReadItemsResponse>("thread/readItems", {
+        threadId: id,
+        beforeItemId: cursor,
+        limit: DEFAULT_LIMITS.pageSize,
+      });
+      if (!stillCurrent()) return;
+      if (r.anchorMissing) {
+        // 锚点已不在服务端日志里（期间被压缩/重写）：游标作废，重置分页并按尾部
+        // 重新拉一次，用户仍能继续往前翻（spec §3.4）。
+        store.resetPagination(id);
+        await readTailIntoView(id, v.session, DEFAULT_LIMITS.initialSize);
+        return;
+      }
+      const added = v.session.prependItems(Array.isArray(r.items) ? r.items : []);
+      const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
+      // 空页却仍说「还有更早」：服务端异常，若照信就会永远重发同一条空请求。
+      v.hasOlder = added === 0 && (r.items?.length ?? 0) === 0 ? false : pg.hasOlder;
+      v.oldestItemId = pg.oldestItemId;
+      v.olderError = null;
+    } catch (e) {
+      if (!stillCurrent()) return;
+      v.olderError = formatError(e);
+    } finally {
+      // 只清**当前那个**视图的在途标记：会话被换掉时新视图有自己的状态。
+      if (clientRef.current === client && store.peek(id) === v) {
+        v.loadingOlder = false;
+        force((n) => n + 1);
+      }
+    }
+  };
+
+  /**
+   * 把尾部 `limit` 条读进某个视图（供 anchorMissing 重拉与冷开共用口径）。
+   *
+   * 只负责内容与分页元数据；调用方自己决定 `syncState` / `runtimeState`。快照
+   * 判据同样在返回后复查，任何更换都丢弃。
+   */
+  const readTailIntoView = async (
+    id: string,
+    target: Session,
+    limit: number,
+  ): Promise<void> => {
+    const client = clientRef.current;
+    if (!client) return;
+    const v = store.peek(id);
+    if (!v || v.session !== target) return;
+    const r = await client.request<ReadItemsResponse>("thread/readItems", {
+      threadId: id,
+      limit,
+    });
+    if (clientRef.current !== client || store.peek(id) !== v || v.session !== target) return;
+    v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
+    const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
+    v.hasOlder = pg.hasOlder;
+    v.oldestItemId = pg.oldestItemId;
+    force((n) => n + 1);
+  };
+
+  /**
+   * 轻量激活运行环境（spec §3.5）。
+   *
+   * 手机端冷开只读历史时**不**建 agent；只有用户真正要做依赖它的动作（发消息、
+   * 看 diff、看子任务）时才发一次 `thread/resume({ skipHistory: true })`——建环境
+   * 但**跳过历史回放**，避免把已经读过的那段再传一遍。
+   *
+   * 返回 `true` 表示服务端现在持有这条会话的 agent，可以直接 `turn/start`。
+   *
+   * 并发复用走 `pendingResumes`：连点两次只发一条 resume，也顺带让 `send()` 里既有
+   * 的那套等待块（提示语、保留草稿、切会话取消、就绪自动续发）原样接管。
+   */
+  const ensureRuntimeActive = async (id: string): Promise<boolean> => {
+    if (!isRemoteClient()) return true;
+    const existingView = store.peek(id);
+    if (!existingView) return false;
+    if (existingView.runtimeState === "active") return true;
+    // 正在跑/待审批的会话，服务端必然已持有 agent（否则无从运行）；顺手记成
+    // active，后续调用直接命中上面的快速路径。
+    if (existingView.status === "running" || existingView.status === "awaiting_approval") {
+      existingView.runtimeState = "active";
+      return true;
+    }
+    // 已有一次在途激活（可能是另一个调用点发起的）：复用同一个结果，不重发。
+    const pending = pendingResumes.current.get(id);
+    if (pending) return pending.activation;
+    const c = clientRef.current;
+    if (!c) return false;
+    const view = existingView;
+    let resolveActivation: (ok: boolean) => void = () => {};
+    const activation = new Promise<boolean>((res) => { resolveActivation = res; });
+    let token: string;
+    try { token = globalThis.crypto?.randomUUID?.() ?? ""; } catch { token = ""; }
+    if (!token) token = `activation-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    // 先登记再发请求：`send()` 紧随其后读 `pendingResumes`，必须当场拿到这一条。
+    // `historyReady` 是空实现——轻量激活不回放任何历史，没有「历史就绪」这回事；
+    // `send()` 只用 `activation`，不碰 `historyReady`（见其等待块）。
+    pendingResumes.current.set(id, {
+      token, client: c, phase: "replaying", allowWaitingSend: true,
+      historyReady: () => {}, activation,
+    });
+    view.runtimeState = "activating";
+    view.activationError = null;
+    force((n) => n + 1);
+    let timer: number | undefined;
+    try {
+      const resumed = await Promise.race([
+        c.request<{ permission_mode?: ThreadMode; reasoning_effort?: string | null }>(
+          "thread/resume",
+          { threadId: id, skipHistory: true },
+        ),
+        new Promise<"timeout">((resolve) => {
+          timer = window.setTimeout(() => resolve("timeout"), SYNC_IDLE_TIMEOUT_MS);
+        }),
+      ]);
+      if (resumed === "timeout") throw new Error("timeout");
+      // 期间会话被换掉/删掉/换了连接：不覆盖更新的状态，按观察到的事实作答。
+      if (clientRef.current !== c || pendingResumes.current.get(id)?.token !== token) {
+        resolveActivation(false);
+        return false;
+      }
+      const now = store.peek(id);
+      if (now !== view) {
+        // 视图被替换：新视图自己会重算。回复 true，因为服务端此刻确实已持有它。
+        resolveActivation(true);
+        return true;
+      }
+      warm.current.add(id);
+      view.runtimeState = "active";
+      view.activationError = null;
+      const fromResponse = permissionModeFromResponse(resumed);
+      if (fromResponse !== null) view.mode = fromResponse;
+      view.reasoningEffort =
+        typeof resumed.reasoning_effort === "string" ? resumed.reasoning_effort : null;
+      force((n) => n + 1);
+      resolveActivation(true);
+      return true;
+    } catch (e) {
+      const timedOut = e instanceof Error && e.message === "timeout";
+      if (clientRef.current === c && pendingResumes.current.get(id)?.token === token) {
+        const now = store.peek(id);
+        // 等待期间会话开跑了（别的端启动）：服务端已持有它，不当作失败。
+        if (now === view && !(now.status === "running" || now.status === "awaiting_approval")) {
+          now.runtimeState = "cold";
+          now.activationError = timedOut ? "运行环境激活超时，请重试" : formatError(e);
+          force((n) => n + 1);
+        } else if (now === view) {
+          now.runtimeState = "active";
+          force((n) => n + 1);
+          resolveActivation(true);
+          return true;
+        }
+      }
+      resolveActivation(false);
+      return false;
+    } finally {
+      window.clearTimeout(timer);
+      // 只摘**自己**这条：另一趟并发的激活（token 不同）不得被本趟删掉。
+      if (pendingResumes.current.get(id)?.token === token) {
+        pendingResumes.current.delete(id);
+      }
+      force((n) => n + 1);
+    }
+  };
+
+  ensureRuntimeActiveRef.current = ensureRuntimeActive;
+
+  /**
    * 新建会话。`cwd` 只在**本地**槽位下发送（见 `threadStartParams`）：远端
    * 模式下本机路径在远端机器上不存在，送过去只会让 `canonicalize` 失败。
    */
@@ -2156,6 +2458,8 @@ export default function App() {
         reasoning_effort?: string | null;
       }>("thread/start", threadStartParams(cwd, activeSlotRef.current));
       warm.current.add(t.thread_id);
+      // 新建即已建出运行环境 ⇒ 免激活（spec §3.5 触发点清单）。
+      store.view(t.thread_id).runtimeState = "active";
       store.view(t.thread_id).info = {
         cwd: t.cwd,
         model: t.model,
@@ -2702,6 +3006,10 @@ export default function App() {
         // and never starts its own activation.
         const previous = registryRef.current.get(connection.slot);
         if (previous && previous !== connection.client) {
+          // 新 client 装上即重连：服务端可能已随旧进程重启，内存里的 `state.threads`
+          // 不复存在，任何「我以为它已激活」的记忆都不可信。远端一律保守回到
+          // `cold`，下次操作按需轻量激活；桌面端保持 `active`（恒能 resume）。
+          store.resetAllRuntimeStates(isRemoteClient() ? "cold" : "active");
           for (const [id, pending] of pendingResumes.current) {
             if (pending.client !== previous) continue;
             syncWatchdogs.current.get(id)?.stop();
@@ -2898,6 +3206,13 @@ export default function App() {
         }
         break;
       case "compact":
+        // 压缩要在服务端跑 agent 上下文：只读态先轻量激活，失败就明确告知并放弃
+        // （不静默发一条必被 -32011 拒的请求）。
+        if (isRemoteClient() && !(await ensureRuntimeActive(id))) {
+          accepted = false;
+          session.notice("运行环境尚未就绪，压缩已取消");
+          break;
+        }
         try {
           const r = await c.request<{ status?: string; error?: string }>(
             "thread/compact",
@@ -2957,6 +3272,16 @@ export default function App() {
       store.view(id).session.lastError = "正在同步，请稍候";
       force((v) => v + 1);
       return false;
+    }
+    // 冷态首次发送：先轻量激活运行环境（不重放历史）。**先清掉**上次失败留下的
+    // `activationError`，这样紧随其后的早退不会挡住重试（spec §3.5：再次点击发送
+    // 会自动重试激活）。`ensureRuntimeActive` 同步登记 `pendingResumes`，
+    // `allowWaitingSend: true`，下面的等待块因此能原样接管「等待提示 + 保留草稿 +
+    // 切会话/改草稿取消 + 就绪自动续发」。running 的会话 `runtimeState` 已是
+    // active（冷开分支与快速路径都保证），不会走到这里。
+    if (isRemoteClient() && store.peek(id)?.runtimeState === "cold") {
+      store.view(id).activationError = null;
+      void ensureRuntimeActive(id);
     }
     const activationError = store.peek(id)?.activationError;
     if (activationError) {
@@ -4316,6 +4641,14 @@ export default function App() {
                         }
                         // 内容是否仍在从服务端补齐：冷会话回放分帧到达，恢复要能分清
                         // "还没到"（继续等）与"真的没了"（回退到底部）。
+                        // 向上翻页入口（spec §3.4）：仅主视图透传；旁支快照没有分页。
+                        hasOlder={current?.hasOlder}
+                        loadingOlder={current?.loadingOlder}
+                        olderError={current?.olderError}
+                        onLoadOlder={() => {
+                          const id = sess.currentId;
+                          if (id) void loadOlderItems(id);
+                        }}
                         syncing={
                           sess.currentId
                             ? store.peek(sess.currentId)?.syncState === "syncing"
