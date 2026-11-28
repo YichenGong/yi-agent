@@ -443,7 +443,11 @@ describe("threadStore reasoning effort", () => {
       },
     } as const;
     expect(s.applyNotification(warn as Notification)).toBe(true);
-    expect(s.view("t1").delegationWarning).toBe("session closed");
+    expect(s.view("t1").delegationWarning).toEqual({
+      code: "session_closed",
+      message: "当前会话已关闭，无法委派子 agent",
+      detail: "session_closed: session closed",
+    });
 
     const ok = { ...warn, params: { ...warn.params, ready: true, failure: null } };
     expect(s.applyNotification(ok as Notification)).toBe(true);
@@ -461,7 +465,11 @@ describe("threadStore reasoning effort", () => {
         failure: { code: "unavailable", reason: "daemon offline" },
       },
     });
-    expect(s.view("t1").delegationWarning).toBe("daemon offline");
+    expect(s.view("t1").delegationWarning).toEqual({
+      code: "unavailable",
+      message: "当前会话暂无法委派子 agent",
+      detail: "unavailable: daemon offline",
+    });
     expect(s.view("t2").delegationWarning).toBeNull();
   });
 });

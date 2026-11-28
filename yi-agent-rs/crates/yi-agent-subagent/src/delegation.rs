@@ -223,14 +223,19 @@ pub struct ThreadDelegation {
     /// 仍要在**本代之内**补报，是因为干净收尾比留给接管者清理更准确——补报点见
     /// `confirm_previous_close`。
     unrecorded_stop: Option<UnrecordedStop>,
-    /// Set once a guardian refused this host. Kept so later turns do not keep
-    /// asking, and so the refusal is reported instead of silently degrading.
-    refused: Option<String>,
-    /// The foreground authority for this conversation, asked once.
+    /// Set when the guardian refused this host on the most recent ask.
     ///
-    /// `None` means "not asked yet". Asking once matches the guardian's contract
-    /// (a bind, not a turn) and keeps a transient refusal from being retried into
-    /// a different answer.
+    /// Kept so the *current* turn reports `AuthorityDenied` instead of silently
+    /// degrading to the embedded resume secret. Cleared by an accepted authority
+    /// on a later turn; unlike the authority itself it is never sticky.
+    refused: Option<String>,
+    /// The foreground authority for this conversation, as last resolved.
+    ///
+    /// `None` means "not asked yet". Once an *accepted* answer (`Managed` or
+    /// `Embedded`) is recorded it is never re-asked, which matches the guardian's
+    /// contract (a bind, not a turn). A `Refused` answer is provisional: the next
+    /// turn asks again, so a startup lease race heals instead of disabling the
+    /// conversation until restart (see [`Self::needs_authority_resolution`]).
     authority: Option<ForegroundAuthority>,
     /// The run id a managed authorization was minted for.
     ///
@@ -282,20 +287,40 @@ impl ThreadDelegation {
     /// Records the authority this host resolved, asking nothing itself.
     ///
     /// Asking is the caller's job because only the caller holds the guardian
-    /// connection. Recording is idempotent: the first answer stands, so a
-    /// transient refusal cannot be retried until it changes into permission.
+    /// connection. Recording is idempotent **once an answer is accepted**: the
+    /// first `Managed` or `Embedded` answer stands for the life of the driver, so
+    /// a later turn cannot talk an already-authorized conversation out of its
+    /// authority. A `Refused` answer is a *provisional* answer, not a decision
+    /// about the host: it is recorded (so this turn reports `AuthorityDenied`
+    /// rather than silently degrading to the resume secret) but the next turn may
+    /// ask again and overwrite it. That is what lets a desktop-shell startup race
+    /// heal instead of costing the conversation delegation until restart.
     pub fn set_authority(&mut self, authority: ForegroundAuthority) {
-        if self.authority.is_some() {
+        if !self.needs_authority_resolution() {
             return;
         }
         match &authority {
             ForegroundAuthority::Managed(authorization) => {
                 self.managed_run_id = Some(authorization.client_run_id.clone());
+                self.refused = None;
             }
-            ForegroundAuthority::Refused(reason) => self.refused = Some(reason.clone()),
-            ForegroundAuthority::Embedded => {}
+            ForegroundAuthority::Refused(reason) => {
+                self.refused = Some(reason.clone());
+            }
+            ForegroundAuthority::Embedded => {
+                self.refused = None;
+            }
         }
         self.authority = Some(authority);
+    }
+
+    /// Whether the caller should (re-)ask the authority source before preparing a turn.
+    ///
+    /// `true` before any authority is recorded, and `true` when the previous attempt
+    /// was refused (e.g. a startup lease race). Once an accepted authority (`Managed`
+    /// or `Embedded`) is recorded this returns `false` for the life of the driver.
+    pub fn needs_authority_resolution(&self) -> bool {
+        matches!(self.authority, None | Some(ForegroundAuthority::Refused(_)))
     }
 
     /// The conversation this driver serves.
@@ -326,16 +351,18 @@ impl ThreadDelegation {
             // Never open a second turn while the previous one is unaccounted for:
             // its tools may still be mid-call, and the daemon would replace it
             // underneath them. This is a *retryable* gate, not a permanent one:
-            // `confirm_previous_close` clears it. A guardian refusal below is the
-            // opposite -- a decision, never retried.
+            // `confirm_previous_close` clears it. A guardian refusal below is also
+            // retryable, but only across turns: it is cleared by re-resolving the
+            // authority, never by confirming a close.
             return PreparedTurn::NotReady(DelegationFailure::Unavailable(format!(
                 "turn {} was never confirmed closed",
                 unclosed.turn_id
             )));
         }
-        // A guardian that refused is a decision about this host, not a missing
-        // feature: delegation is refused and the conversation keeps running. Falling
-        // back to the resume secret here would answer "no" with "yes".
+        // A guardian that refused is not a missing feature: delegation is refused and
+        // the conversation keeps running. Falling back to the resume secret here
+        // would answer "no" with "yes". The refusal only governs *this* turn --
+        // `needs_authority_resolution` lets the next turn ask again.
         if let Some(reason) = self.refused.as_deref() {
             return PreparedTurn::NotReady(DelegationFailure::Refused(SessionFailure::new(
                 yi_agent_lifecycle::session_delegation::SessionFailureCode::AuthorityDenied,
@@ -776,6 +803,66 @@ mod tests {
             ForegroundAuthority::Embedded,
             ForegroundAuthority::Refused("policy said no".into())
         );
+    }
+
+    /// A refusal is retryable: only an *accepted* authority locks the driver for good.
+    ///
+    /// A desktop shell registers its lease while the sidecar attaches, so the first
+    /// turn of a fresh launch can lose that race and be refused. Locking on the very
+    /// first answer turned one startup race into a conversation that could never
+    /// delegate again. A refusal must therefore stay reportable but re-askable, while
+    /// an accepted answer (`Managed` or `Embedded`) stands for the life of the driver.
+    #[test]
+    fn refused_authority_can_recover_when_guardian_later_allows() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = ThreadRoot::new(
+            crate::binding::RuntimeBinding::fixed(crate::binding::RuntimeHandle {
+                socket_path: dir.path().join("no-listener.sock"),
+                workspace_root: dir.path().to_path_buf(),
+                session_id: "unit-session".to_string(),
+                task_id: "unit-task".to_string(),
+                capability: "unit-capability".to_string(),
+            }),
+            "unit-thread",
+            dir.path().to_path_buf(),
+            Vec::new(),
+        );
+        let mut driver =
+            ThreadDelegation::for_thread(root, &dir.path().join(".session-identities"));
+
+        assert!(
+            driver.needs_authority_resolution(),
+            "nothing has been asked yet"
+        );
+        driver.set_authority(ForegroundAuthority::Refused("startup race".into()));
+        assert!(
+            driver.needs_authority_resolution(),
+            "a refusal must allow re-asking on the next turn"
+        );
+
+        // While refused, `prepare_turn` must report AuthorityDenied and never fall
+        // back to the embedded resume secret.
+        match driver.prepare_turn("turn-refused") {
+            PreparedTurn::NotReady(DelegationFailure::Refused(failure)) => {
+                assert_eq!(
+                    failure.code,
+                    yi_agent_lifecycle::session_delegation::SessionFailureCode::AuthorityDenied
+                );
+            }
+            _ => panic!("expected AuthorityDenied while refused"),
+        }
+
+        // Once resolved to Embedded (or Managed), the refusal clears and locks.
+        driver.set_authority(ForegroundAuthority::Embedded);
+        assert!(
+            !driver.needs_authority_resolution(),
+            "an accepted authority is locked for this driver"
+        );
+
+        // A later refusal must not overwrite an already-accepted authority.
+        driver.set_authority(ForegroundAuthority::Refused("late refusal".into()));
+        assert!(!driver.needs_authority_resolution());
+        assert_eq!(driver.authority(), Some(&ForegroundAuthority::Embedded));
     }
 
     /// A credential must never live inside the directory a fork copies.

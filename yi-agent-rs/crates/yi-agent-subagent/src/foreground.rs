@@ -617,9 +617,6 @@ pub struct ForegroundHost {
     /// Authorizations by root key. The queue is per process because a bind needs the
     /// same authorization across a retry around the host's own reconnection.
     authorized: std::sync::Mutex<std::collections::HashMap<String, RootAuthorization>>,
-    /// Refusals by root key. A refusal is a decision, not a transient state: asking
-    /// again on the next turn would let one "no" be answered "yes" by retrying.
-    refused: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Confirmation tokens issued to this host by its own `prepare`, by operation id.
     ///
     /// Kept here rather than handed back to the caller because a token that crossed
@@ -693,17 +690,18 @@ impl ForegroundHost {
         Self {
             lease,
             authorized: std::sync::Mutex::new(std::collections::HashMap::new()),
-            refused: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    /// This root's authorization, asking the guardian only the first time.
+    /// This root's authorization, reusing a cached one when the guardian already said yes.
     ///
-    /// Cached on purpose. The guardian mints a *new* capability on every authorize, so
-    /// asking per turn would churn the authority table and -- worse -- let one transient
-    /// refusal disable a conversation that was already reporting. `None` means the
-    /// guardian said no (or is not there), which the host treats as legacy semantics.
+    /// Authorizations are cached on purpose: the guardian mints a *new* capability on
+    /// every authorize, so asking again after a "yes" would churn the authority table
+    /// for a conversation that was already reporting. `None` means there is no
+    /// authorization to present (no guardian, or a refusal) and the host treats it as
+    /// legacy semantics -- a caller that needs to tell "refused" from "no guardian"
+    /// must use [`Self::authority`] instead.
     pub fn authorization(
         &self,
         root: &Arc<crate::thread_root::ThreadRoot>,
@@ -717,21 +715,18 @@ impl ForegroundHost {
     /// Delegation needs it: "no guardian" is embedded mode and may fall back to this
     /// host's own secret, while "the guardian refused" must not. Flattening both to
     /// `None` is precisely how a policy refusal turned into permission.
+    ///
+    /// Only *authorizations* are cached. A refusal is returned as-is and asked again
+    /// next time: caching it turned one startup race into a conversation that could
+    /// never delegate again, because retrying "no" is how a transient refusal is told
+    /// apart from a policy. The refusal still cannot become permission here -- it is
+    /// always reported as `Refused`, never flattened to `Embedded`.
     pub fn authority(
         &self,
         root: &Arc<crate::thread_root::ThreadRoot>,
         operation_id: &str,
     ) -> Result<crate::thread_root::ForegroundAuthority, String> {
         let key = crate::thread_root::application_root_key(root.thread_id());
-        if let Some(existing) = self
-            .refused
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
-            .cloned()
-        {
-            return Ok(crate::thread_root::ForegroundAuthority::Refused(existing));
-        }
         let mut authorized = self
             .authorized
             .lock()
@@ -763,10 +758,6 @@ impl ForegroundHost {
                 Ok(crate::thread_root::ForegroundAuthority::Embedded)
             }
             crate::thread_root::ForegroundAuthority::Refused(reason) => {
-                self.refused
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(key, reason.clone());
                 Ok(crate::thread_root::ForegroundAuthority::Refused(reason))
             }
         }

@@ -525,6 +525,21 @@ pub(crate) async fn handle(
                 sandbox,
                 Arc::clone(&process_manager),
                 side_source,
+                // A degraded re-open is still a re-open; this is how a later turn
+                // retries the attach with this conversation's resolved baseline.
+                Some(crate::server::thread_index::DelegationReattacher::new(
+                    state.runtimes,
+                    state.thread_roots,
+                    state.managed,
+                    state.models_path,
+                    state.bringup,
+                    state.cfg,
+                    &cwd,
+                    &thread_id,
+                    &extra_roots,
+                    state.live_settings,
+                    Some(resolved_baseline.baseline),
+                )),
             ));
 
             // 回放:thread/started → 若干批量 items/completed → 最近用量 → 响应。

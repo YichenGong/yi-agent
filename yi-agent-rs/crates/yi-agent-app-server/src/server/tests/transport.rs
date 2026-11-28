@@ -251,6 +251,7 @@ async fn driver_reports_finished_when_writer_fails() {
         built.sandbox.clone(),
         Arc::clone(&built.process_manager),
         None,
+        None,
     ));
 
     prompt_tx
@@ -332,6 +333,7 @@ async fn idle_driver_serves_a_session_command_without_a_new_turn() {
         None,
         built.sandbox.clone(),
         Arc::clone(&built.process_manager),
+        None,
         None,
     ));
 

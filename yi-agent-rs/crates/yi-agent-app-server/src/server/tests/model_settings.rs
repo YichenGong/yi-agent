@@ -644,6 +644,7 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
         built.sandbox.clone(),
         Arc::clone(&built.process_manager),
         None,
+        None,
     ));
 
     let mut effective = crate::test_support::test_config();
@@ -2466,6 +2467,7 @@ pub(crate) fn spawn_driver_with_images(
         ),
         yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         None,
+        None,
     ));
 
     (handle, session_tx, prompt_tx, turn_rx, counts)
@@ -2691,6 +2693,7 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
             true,
         ),
         yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+        None,
         None,
     ));
 

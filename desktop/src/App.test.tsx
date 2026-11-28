@@ -9493,6 +9493,16 @@ describe("App 灵动岛与手机端", () => {
 });
 
 describe("App 项目看板入口", () => {
+  // 与 `App runtime preparation wiring` 里同名 helper 同形：本 describe 不共享
+  // 那个作用域，故单独留一份最小版本。
+  const blockedAcquire = (project: string) => ({
+    scopeKey: `${project}/.yi-agent/runtime`,
+    attemptId: `attempt-${project}`,
+    state: "blocked",
+    retry: "backoff",
+    reason: "/Users/secret/project/.yi-agent/runtime refused",
+    held: true,
+  });
   /** 打开某个目录分组的右键菜单。 */
   const openGroupMenu = (ws: string) => {
     fireEvent.contextMenu(
@@ -9810,6 +9820,136 @@ describe("App 项目看板入口", () => {
     );
     await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
     expect(screen.queryByText("关闭看板")).toBeNull();
+  });
+
+  it("打开项目看板时隐藏后台会话的委派警告与激活失败提示，切回会话后恢复", async () => {
+    // 用户报的现象：看板页底部出现 `this conversation has no delegation root`。
+    // 那不是看板的错——它属于**当前选中**的后台会话，只是横幅渲染在了看板页上。
+    // 会话级提示必须在切到看板时随会话分支整体卸载，切回时恢复（不清状态）。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.threads = [{ thread_id: "t-degraded", title: "降级会话", permission_mode: "normal" }];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    // 选中该会话，并注入委派降级通知。
+    fireEvent.click(screen.getByText("降级会话"));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    act(() => {
+      for (const cb of state.notifHandlers)
+        cb({
+          method: "thread/delegationStatus/updated",
+          params: {
+            thread_id: "t-degraded",
+            turn_id: "",
+            ready: false,
+            failure: {
+              code: "unavailable",
+              reason: "this conversation has no delegation root",
+            },
+          },
+        });
+    });
+
+    // 会话页上可见（`unavailable` 的中文主文案）。
+    await waitFor(() =>
+      expect(screen.getByText("当前会话暂无法委派子 agent")).toBeTruthy(),
+    );
+
+    // 切到项目看板：会话级委派警告不应再渲染。
+    fireEvent.click(document.querySelector<HTMLElement>('[data-kanban-row="/proj"]')!);
+    await waitFor(() =>
+      expect(screen.queryByText("当前会话暂无法委派子 agent")).toBeNull(),
+    );
+
+    // 切回该会话：警告恢复可见（状态没被清掉）。
+    fireEvent.click(screen.getByText("降级会话"));
+    await waitFor(() =>
+      expect(screen.getByText("当前会话暂无法委派子 agent")).toBeTruthy(),
+    );
+  });
+
+  it("打开项目看板时隐藏后台会话的激活失败提示，切回会话后恢复", async () => {
+    // 与上一条同源：`RuntimeActivationNotice` 也属于「这条会话」，不是看板的
+    // 状态。它曾和三元的会话分支一起被放在三元之外，于是运行环境激活失败时
+    // 看板页底部会凭空出现一个「准备运行环境并重试」——点了只会去重试另一个
+    // 页面上看不见的会话。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.threads = [{ thread_id: "t-blocked", title: "受阻会话", permission_mode: "normal" }];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    // 激活失败的唯一来源：本机准备这个项目时壳回了 `blocked`。
+    runtimeNative.acquire = async (project) => blockedAcquire(project);
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    // 会话页上先证明 fixture 是活的：重试按钮真的出现了。
+    fireEvent.click(screen.getByText("受阻会话"));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "准备运行环境并重试" }),
+      ).toBeTruthy(),
+    );
+
+    // 切到项目看板：会话级激活失败提示不应再渲染。
+    fireEvent.click(document.querySelector<HTMLElement>('[data-kanban-row="/proj"]')!);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "准备运行环境并重试" }),
+      ).toBeNull(),
+    );
+
+    // 切回该会话：提示恢复可见（失败状态没被清掉）。
+    fireEvent.click(screen.getByText("受阻会话"));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "准备运行环境并重试" }),
+      ).toBeTruthy(),
+    );
+  });
+
+  it("看板的启动提示只认显式阻塞的项目，不继承后台会话的租约项目", async () => {
+    // spec §5 第 4 条第二点：看板是项目级视图，`RuntimeStartupNotice` 在它上面
+    // 只该认 `blockedStartupProject`（用户此刻新建时被闸门拦下的项目）。若回落到
+    // `leaseActiveProject`，一个后台会话的启动失败就会在完全无关的看板页上报错。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.threads = [{ thread_id: "t-blocked", title: "受阻会话", permission_mode: "normal" }];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    runtimeNative.acquire = async (project) => blockedAcquire(project);
+    const startupSentence = "本机运行环境未能就绪，项目暂时无法运行工具";
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    // 会话页上先证明 fixture 是活的：租约项目 `/proj` 确实带着这条启动失败。
+    fireEvent.click(screen.getByText("受阻会话"));
+    await waitFor(() => expect(screen.getByText(startupSentence)).toBeTruthy());
+
+    // 切到同一项目的看板：那句启动失败不该跟着 `leaseActiveProject` 飘过来。
+    fireEvent.click(document.querySelector<HTMLElement>('[data-kanban-row="/proj"]')!);
+    await waitFor(() =>
+      expect(screen.queryByText(startupSentence)).toBeNull(),
+    );
+
+    // 切回该会话：启动失败仍属于它，恢复可见。
+    fireEvent.click(screen.getByText("受阻会话"));
+    await waitFor(() => expect(screen.getByText(startupSentence)).toBeTruthy());
   });
 });
 

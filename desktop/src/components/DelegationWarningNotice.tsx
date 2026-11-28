@@ -1,14 +1,38 @@
+import { useEffect, useState } from "react";
+import type { DelegationWarning } from "../lib/delegationStatus";
+
 export interface DelegationWarningNoticeProps {
-  /** 已格式化的文案；`null` 时不渲染。 */
-  warning: string | null;
+  /** 结构化委派警告；`null` 时不渲染。 */
+  warning: DelegationWarning | null;
 }
 
-/** 委派不可用时的固定文案横幅。没有重试按钮：恢复要么自动，要么需人工。 */
+/** 委派不可用时的会话级横幅：主文案简短中文，原始诊断默认折叠。 */
 export function DelegationWarningNotice({ warning }: DelegationWarningNoticeProps) {
+  const [expanded, setExpanded] = useState(false);
+  const warningKey = warning ? `${warning.code}\0${warning.detail}` : "";
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [warningKey]);
+
   if (!warning) return null;
+
   return (
-    <div className="runtime-startup-notice" role="status">
-      <span className="runtime-startup-notice__text">{warning}</span>
+    <div className="runtime-startup-notice" role="status" title={warning.detail}>
+      <span className="runtime-startup-notice__text">{warning.message}</span>
+      {warning.detail && (
+        <button
+          type="button"
+          className="runtime-startup-notice__retry"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          {expanded ? "收起" : "详情"}
+        </button>
+      )}
+      {expanded && warning.detail && (
+        <code className="block break-all font-mono text-[11px] opacity-80">{warning.detail}</code>
+      )}
     </div>
   );
 }
