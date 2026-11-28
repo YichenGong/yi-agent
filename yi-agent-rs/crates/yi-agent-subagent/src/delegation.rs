@@ -35,7 +35,7 @@ use yi_agent_lifecycle::foreground::{
     EvidenceSource, ExecutionIdentity, ForegroundFence, RootRef, SecretCapability, StopEvidence,
 };
 use yi_agent_lifecycle::session_delegation::{
-    SessionFailure, SessionIdentity, SessionTurn, session_resume_digest,
+    SessionFailure, SessionIdentity, session_resume_digest,
 };
 
 /// Why a turn could not be prepared for delegation.
@@ -206,22 +206,13 @@ pub struct ThreadDelegation {
     host: Option<SessionHost>,
     /// The resume secret for this conversation, loaded once.
     secret: Option<SecretCapability>,
-    /// Set when a turn closed locally but the daemon never confirmed it. Until it
-    /// is cleared, a new turn must not open: two open turns for one conversation
-    /// would let the older one's tools keep writing.
-    ///
-    /// Kept as the whole [`SessionTurn`], not just its id: `EndSessionTurn` takes
-    /// that structure, so re-sending the same close on confirmation needs the turn
-    /// exactly as it was opened. An id alone would demand a `turn_by_id` lookup
-    /// that does not exist.
-    unconfirmed_turn: Option<SessionTurn>,
     /// 本回合要退役、但没能报成功的执行。
     ///
     /// 存在即意味着 daemon 那边这一行还是 unsettled。它**不会**锁死会话：下一任
     /// driver 接管时会在提交新 epoch 的同一事务里清掉这些行（见
     /// `commit_session_binding`），所以补报是尽力而为，而不是自愈的唯一途径。
     /// 仍要在**本代之内**补报，是因为干净收尾比留给接管者清理更准确——补报点见
-    /// `confirm_previous_close`。
+    /// `flush_unrecorded_stop`。
     unrecorded_stop: Option<UnrecordedStop>,
     /// Set when the guardian refused this host on the most recent ask.
     ///
@@ -266,7 +257,6 @@ impl ThreadDelegation {
             identities,
             host: None,
             secret: None,
-            unconfirmed_turn: None,
             unrecorded_stop: None,
             refused: None,
             authority: None,
@@ -347,18 +337,6 @@ impl ThreadDelegation {
     /// No recorded authority means an embedded deployment: the host's own resume
     /// secret is the identity, which is what a TUI or a daemon worker has.
     pub fn prepare_turn(&mut self, turn_id: &str) -> PreparedTurn {
-        if let Some(unclosed) = self.unconfirmed_turn.as_ref() {
-            // Never open a second turn while the previous one is unaccounted for:
-            // its tools may still be mid-call, and the daemon would replace it
-            // underneath them. This is a *retryable* gate, not a permanent one:
-            // `confirm_previous_close` clears it. A guardian refusal below is also
-            // retryable, but only across turns: it is cleared by re-resolving the
-            // authority, never by confirming a close.
-            return PreparedTurn::NotReady(DelegationFailure::Unavailable(format!(
-                "turn {} was never confirmed closed",
-                unclosed.turn_id
-            )));
-        }
         // A guardian that refused is not a missing feature: delegation is refused and
         // the conversation keeps running. Falling back to the resume secret here
         // would answer "no" with "yes". The refusal only governs *this* turn --
@@ -553,29 +531,16 @@ impl ThreadDelegation {
             }),
             Err(error) => {
                 // 回合已经开了，却无法登记：就地关掉，别让一个“什么都没登记”的
-                // 回合留成写入窗口。
+                // 回合留成写入窗口。关闭失败只打日志，不锁死后续回合：下一次
+                // `begin_turn` 会用新凭证覆盖旧回合。
                 turn.close_locally();
-                match host.finish_turn(&turn) {
-                    Ok(()) => {}
-                    Err(close_error) => {
-                        // 关闭也没确认（I4）：别把这颗失败丢掉。`SessionHost::unclosed`
-                        // 现在是一道永久闸门——`begin_turn` 见到它就拒——而 daemon 层的
-                        // `confirm_previous_close` 够不着它（driver 层的
-                        // `unconfirmed_turn` 这时还是 `None`）。丢掉这里，本进程往后
-                        // 每一个回合都会被这道闸门挡住，正是 Task 4 要清掉的那一类
-                        // “一条丢掉的回执毒死整个进程”。
-                        //
-                        // 记在 driver 层，`confirm_previous_close` 就能按同样的
-                        // `EndSessionTurn` 幂等语义重试一次。返回的仍是调用方要看的
-                        // 那个登记失败，关闭本身的不确定另走日志，不改变错误种类。
-                        self.unconfirmed_turn = Some(turn.context().clone());
-                        tracing::warn!(
-                            thread_id = %self.root.thread_id(),
-                            turn_id = %turn.context().turn_id,
-                            error = %close_error,
-                            "the daemon did not confirm the close of an unregistered turn"
-                        );
-                    }
+                if let Err(close_error) = host.finish_turn(&turn) {
+                    tracing::warn!(
+                        thread_id = %self.root.thread_id(),
+                        turn_id = %turn.context().turn_id,
+                        error = %close_error,
+                        "the daemon did not confirm the close of an unregistered turn"
+                    );
                 }
                 Err(error)
             }
@@ -627,7 +592,7 @@ impl ThreadDelegation {
     /// 重发的是 `Stopped`（`record_session_host_stop` 的条件更新，对已停止的行
     /// 无副作用），不会铸新权威。
     ///
-    /// 没有待补报的停止时是 no-op 的 `Ok`：调用方（`confirm_previous_close`）
+    /// 没有待补报的停止时是 no-op 的 `Ok`：调用方（`flush_unrecorded_stop`）
     /// 每个回合都调它，不该为此先查一次。
     pub fn retry_unrecorded_stop(
         &mut self,
@@ -680,7 +645,11 @@ impl ThreadDelegation {
         })
     }
 
-    /// Closes the turn, recording an unconfirmed close so the next turn refuses.
+    /// Closes the turn locally first and best-effort notifies the daemon.
+    ///
+    /// A failed daemon close is logged but does not block the next turn:
+    /// local writes are already fenced off, and the next `begin_turn` mints
+    /// a fresh capability that supersedes this turn on the daemon.
     pub fn finish_turn(&mut self, turn: &SessionTurnClient) {
         let Some(host) = self.host.as_mut() else {
             return;
@@ -688,72 +657,29 @@ impl ThreadDelegation {
         // Local close first, always, so this turn's tools stop even if the daemon
         // never answers.
         turn.close_locally();
-        match host.finish_turn(turn) {
-            Ok(()) => self.unconfirmed_turn = None,
-            Err(error) => {
-                self.unconfirmed_turn = Some(turn.context().clone());
-                tracing::warn!(
-                    thread_id = %self.root.thread_id(),
-                    turn_id = %turn.context().turn_id,
-                    %error,
-                    "the daemon did not confirm this turn's close"
-                );
-            }
+        if let Err(error) = host.finish_turn(turn) {
+            tracing::warn!(
+                thread_id = %self.root.thread_id(),
+                turn_id = %turn.context().turn_id,
+                %error,
+                "the daemon did not confirm this turn's close"
+            );
         }
     }
 
-    /// Whether the last turn's close was never confirmed by the daemon.
+    /// 尽力补报上一回合未上报成功的停止证据（非阻塞）。
     ///
-    /// Same question as [`SessionHost::has_unconfirmed_turn`] at the driver level;
-    /// both are kept, because a host can be rebuilt (a new daemon generation) while
-    /// the driver is what survives across turns.
-    pub fn has_unconfirmed_turn(&self) -> bool {
-        self.unconfirmed_turn.is_some()
-    }
-
-    /// 给上一回合那次未确认的关闭一次确认机会。
+    /// `TurnSlot::new` 在每个新回合准备前都会调用本函数。重发的是 `Stopped`
+    /// （`record_session_host_stop` 的条件更新，对已停止的行无副作用），不会铸新权威。
+    /// 失败仍留在 `unrecorded_stop` 里供下一回合再试，不阻断当前回合。
     ///
-    /// `unconfirmed_turn` 原本没有清除路径：一旦置上，本进程内所有后续回合都会在
-    /// `prepare_turn` 开头被拒。而 daemon 的 `end_session_turn` 对已经关闭或不存在的
-    /// 回合都返回 `Ok`（`session_delegation.rs:463-478` 的 `let Some(open) = ... else
-    /// { return Ok(()) }`），所以这里重发同一请求是幂等且安全的。仍然不确认时保留
-    /// 该值，让调用方拿到结构化原因，而不是假装成功。
-    ///
-    /// 只重发 `EndSessionTurn`，绝不重发 `BeginSessionTurn`：后者会铸出一个新的回合
-    /// 权威，那才是真正的副作用。
-    pub fn confirm_previous_close(&mut self) -> Result<(), DelegationFailure> {
-        // 未上报的停止和"回合关闭未确认"是同一类问题：都是"本进程欠 daemon 一个
-        // 结论"。共用这里，因为 `TurnSlot::new` 在每个新回合前都会调本函数，而
-        // 两个重发都是幂等的（关闭对已关闭回合返回 Ok，停止对已停止的行不改动）。
-        // 先补停止：它决定的是"下一任 driver 能不能接班"，比关闭更硬。
-        //
-        // 失败仍留在字段里，下一回合再试；这里不把它变成新的错误，否则一个已
-        // 收尾成功的回合会因为"补报失败"被误报成回合失败。
-        //
-        // 沿用**已存**的观测而不是重新观测：本函数拿不到进程管理器。对传输类
-        // 失败这已经够了（那些进程本来就不在了）；"当时还没死、现在死了"那一类
-        // 由持有进程管理器的调用方走 `retry_unrecorded_stop(joined, tools_stopped)`。
+    /// 沿用**已存**的观测而不是重新观测：本函数拿不到进程管理器。对传输类
+    /// 失败这已经够了（那些进程本来就不在了）；"当时还没死、现在死了"那一类
+    /// 由持有进程管理器的调用方走 `retry_unrecorded_stop(joined, tools_stopped)`。
+    pub fn flush_unrecorded_stop(&mut self) {
         if let Some(pending) = self.unrecorded_stop.as_ref() {
             let (joined, tools_stopped) = (pending.joined, pending.tools_stopped);
             let _ = self.retry_unrecorded_stop(joined, tools_stopped);
-        }
-        let Some(turn) = self.unconfirmed_turn.clone() else {
-            return Ok(());
-        };
-        let Some(host) = self.host.as_mut() else {
-            // 没有 host 就没有可发的关闭请求；但这次“未确认”并不因此变成永久阻断，
-            // 下一回合建立 host 后仍会再试一次。
-            return Err(DelegationFailure::Unavailable(
-                "no session host is prepared, so a close cannot be confirmed".to_string(),
-            ));
-        };
-        match host.end_turn(&turn) {
-            Ok(()) => {
-                self.unconfirmed_turn = None;
-                Ok(())
-            }
-            // 失败时保留：下一次确认还能再试，而不是把这次“仍然没确认”当成已清空。
-            Err(error) => Err(DelegationFailure::from_client(error)),
         }
     }
 

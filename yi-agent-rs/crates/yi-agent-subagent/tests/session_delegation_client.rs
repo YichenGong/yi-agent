@@ -226,7 +226,6 @@ fn session_delegation_lifecycle_a_container_spawns_through_a_prepared_turn() {
     }
 
     host.finish_turn(&turn).expect("turn-1 closes");
-    assert!(!host.has_unconfirmed_turn());
 
     // A closed turn is closed locally too: a tool that outlived the turn cannot
     // borrow a newer one, because it only ever holds this snapshot.
@@ -653,9 +652,8 @@ fn session_delegation_lifecycle_a_superseded_turn_cannot_spawn() {
     host.prepare("op-prepare").unwrap();
     let stale = host.begin_turn("turn-1").unwrap();
     let live = host.begin_turn("turn-2").unwrap();
-    // `turn-1` is opened on the same host from outside `begin_turn`'s unclosed
-    // guard only by a second host in production; here the daemon's own rule is
-    // what the assertion is about, so send the stale turn straight to the wire.
+    // Both turns are opened on the same host; the daemon's own rule is what the
+    // assertion is about, so send the superseded turn straight to the wire.
     stale.close_locally();
     // A real old tool holds *its own* turn secret, so that is what it presents.
     // Presenting the newer turn's secret instead would be a different bug (a tool
@@ -919,7 +917,6 @@ fn session_delegation_lifecycle_a_new_host_after_a_frontend_restart_delegates() 
         .expect("the first execution is registered");
     let fence = first.binding_fence().expect("a prepared binding");
     first.finish_turn(&first_turn).expect("turn-1 closes");
-    assert!(!first.has_unconfirmed_turn());
     first
         .record_stopped(stop_evidence(&fence, &execution))
         .expect("the first execution is retired");
