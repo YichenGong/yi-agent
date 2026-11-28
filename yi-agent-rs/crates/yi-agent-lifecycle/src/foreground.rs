@@ -126,10 +126,13 @@ pub enum RootAuthorityScope {
 
 /// The admission facts the guardian installs alongside a root authorization.
 ///
-/// `challenge_nonce` and `remaining_lease_ms` are the guard against a queued
-/// message outliving the lease it proves: the daemon records `t0` when it emits the
-/// challenge and computes the conservative deadline as `t0 + remaining_lease_ms`,
-/// never "receipt time + the full window".
+/// `nonce` is the correlation key for the one request/response round trip this frame
+/// belongs to: the guardian answers a reply only when its nonce matches, so a late
+/// reply from a timed-out exchange cannot be mistaken for the current one.
+///
+/// `remaining_lease_ms` is the guard against a message outliving the lease it proves.
+/// The daemon records its own receipt instant and computes the conservative deadline
+/// as `receipt + remaining_lease_ms`, never "receipt time + the full window".
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityStamp {
     pub scope_key: String,
@@ -137,81 +140,48 @@ pub struct AuthorityStamp {
     pub owner: String,
     pub root_id: String,
     pub binding_epoch: u64,
-    pub authority_seq: u64,
-    pub challenge_nonce: String,
+    pub nonce: String,
     pub remaining_lease_ms: u64,
     pub authority_scope: RootAuthorityScope,
+    /// The project the install's intent named.
+    ///
+    /// Carried on the install because it is the only place a root id (a digest) can be
+    /// joined to "which project this authority belongs to"; the attach that follows has
+    /// to answer that question and the digest cannot.
+    pub workspace: std::path::PathBuf,
 }
 
-/// One ordered message on the private guardian -> daemon authority bridge.
+/// One message on the private guardian -> daemon authority bridge.
 ///
 /// This is not a business IPC variant: the daemon accepts it only from the inherited
 /// descriptor created at bring-up, never from the public socket, so a tool holding a
 /// managed-spawn channel cannot install authority for itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthorityMessage {
+    /// Install (or re-install) authority for one root. Idempotent: the same owner may
+    /// send this as often as it likes and each send refreshes the capability and lease.
     Install {
         stamp: AuthorityStamp,
         authorization: crate::types::RootAuthorization,
     },
-    Renew {
-        stamp: AuthorityStamp,
-    },
+    /// Withdraw every root one client owns. Fire-and-forget: the daemon never answers.
     RevokeOwner {
         owner: String,
         generation: String,
-        authority_seq: u64,
     },
+    /// Withdraw every root in this generation. Fire-and-forget: the daemon never answers.
     Drain {
         generation: String,
-        authority_seq: u64,
     },
 }
 
 /// One frame on the private guardian <-> daemon authority bridge.
 ///
-/// The bridge is bidirectional, and that is not an accident of convenience: the
-/// deadline bound only works if the *daemon* decides when the clock started. So the
-/// daemon asks first ([`Self::Challenge`]), records the instant locally, and only then
-/// accepts an [`AuthorityMessage`] that answers it.
-///
-/// The guardian must never send an `Authority` frame it was not asked for, and the
-/// daemon must never accept one that no challenge covers. A one-way "install" frame
-/// would let a replayed message outlive the lease that justified it.
+/// One `Authority(Install)` frame is answered by exactly one `Committed` or `Denied`
+/// frame, matched by `nonce`. The one-way notifications (`RevokeOwner`, `Drain`) are
+/// never answered, so they cannot leave an unread frame on the stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BridgeFrame {
-    /// Guardian -> daemon: "the host wants authority for this root under this
-    /// operation".
-    ///
-    /// Nothing is installed by this frame. It only lets the daemon reserve the root,
-    /// check what it already knows, and *then* issue the [`Self::Challenge`] whose
-    /// issue instant starts the deadline clock. A guardian that instead pushed an
-    /// `Authority` frame first would be choosing its own deadline.
-    Prepare {
-        nonce: String,
-        root_id: String,
-        client_run_id: String,
-        scope_key: String,
-        generation: String,
-        /// The lowest sequence the daemon will accept an answer at. Derived from its
-        /// tombstones, so a revocation that already happened cannot be undone by a
-        /// message the guardian had queued.
-        requested_seq: u64,
-        intent: RootBindIntent,
-        /// Whether the request is for business authority or for the narrower
-        /// recovery-only scope.
-        scope: RootAuthorityScope,
-    },
-    /// Daemon -> guardian: "validate authority for this root under this nonce".
-    ///
-    /// `authority_seq` tells the guardian the lowest sequence it may use; a guardian
-    /// that answers with an older one is refused, which is what keeps a
-    /// post-revocation sequence from being reused.
-    Challenge {
-        nonce: String,
-        root_id: String,
-        authority_seq: u64,
-    },
     /// Daemon -> guardian: the install was validated and committed in the same step.
     ///
     /// This is the only frame that answers "is this root now managed". A guardian that
@@ -222,23 +192,14 @@ pub enum BridgeFrame {
         root_id: String,
         binding_epoch: u64,
     },
-    /// Daemon -> guardian: the prepare could not proceed, with a wire-safe reason.
+    /// Daemon -> guardian: the install could not proceed, with a wire-safe reason.
     Denied {
         nonce: String,
         root_id: String,
         code: ForegroundErrorCode,
     },
-    /// Guardian -> daemon: the ordered authority message answering a challenge.
+    /// Guardian -> daemon: one ordered authority message.
     Authority(AuthorityMessage),
-    /// Guardian -> daemon: what it could not do, so the wait ends explicitly.
-    ///
-    /// Without this the daemon's prepare would have to time out to learn that the
-    /// guardian refused, and a refusal would be indistinguishable from a wedged
-    /// guardian.
-    Refused {
-        nonce: String,
-        reason: AuthorityRefusal,
-    },
     /// Guardian -> daemon: run one recovery control operation for a root.
     ///
     /// Recovery reaches the daemon over this bridge rather than the business socket
@@ -324,20 +285,6 @@ pub enum BridgeRecoveryOutcome {
     Status(Option<RecoveryOperationStatus>),
     /// The operation could not run, for a whitelisted reason.
     Failed(ForegroundErrorCode),
-}
-
-/// Why the guardian declined to answer a challenge.
-///
-/// Whitelisted phrases only: this crosses a process boundary into a log line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthorityRefusal {
-    /// The guardian serves a different generation or scope than the daemon asks about.
-    WrongGeneration,
-    /// The asking root has no live owner the guardian knows of.
-    NoOwner,
-    /// The guardian could not reach its lease table in time; retry is meaningful.
-    Unavailable,
 }
 
 /// One explicit recovery request for a root whose attempt was settled by mistake.
