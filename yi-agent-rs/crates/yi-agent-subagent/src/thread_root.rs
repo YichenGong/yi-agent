@@ -42,12 +42,6 @@ pub(crate) fn ambiguous_delivery_hint() -> &'static str {
      root has been re-attached; check whether the change happened before retrying."
 }
 
-pub(crate) fn stale_root_hint() -> &'static str {
-    "the conversation root was replaced by a restarted runtime and has been \
-     re-attached; the request was NOT re-sent because it changes daemon state. \
-     Retry this call once."
-}
-
 /// 这是否一个"请求根本没写出去"的失败。
 ///
 /// `connect` 在写任何字节之前就失败了，所以服务端不可能已经执行它。与之相对的
@@ -780,12 +774,15 @@ impl ThreadRoot {
     ///
     /// 三条分支：
     /// 1. 传输层失败（`is_liveness_error`）：`Idempotent` 修好运行时后重发一次；
-    ///    `SingleShot` **只修连接，不重发**。过去这里不看策略、无条件重发，等于把
-    ///    "请求根本没送达"当成已知事实——而 `is_liveness_error` 也覆盖
+    ///    `SingleShot` **只修连接，不重发**。`is_liveness_error` 也覆盖
     ///    `TimedOut` 和 `UnexpectedEof`：服务端可能已经执行完，只是应答没回来。
-    ///    对 spawn/发消息这类请求，重发的代价是真实的第二次副作用。
-    /// 2. 身份层失败（`is_stale_root_response`）：丢弃缓存 root、修好运行时；
-    ///    `Idempotent` 重发一次，`SingleShot` 返回 [`stale_root_hint`]。
+    ///    对 spawn/发消息这类请求，重发的代价是真实的第二次副作用。唯一例外是
+    ///    "请求根本没写出去"（[`never_left_the_client`]），那种情形重发是安全的。
+    /// 2. 身份层失败（`is_stale_root_response`）：daemon **明确拒绝**了这次请求
+    ///    （root 属于旧 generation / 没有授权），也就是证明它没有执行。丢弃缓存
+    ///    root、修好运行时后**一律重发一次**，`Idempotent` 与 `SingleShot` 相同：
+    ///    拒绝是应答而不是丢失，重发不可能造成第二次副作用。这正是 `spawn_agent`
+    ///    在 daemon 重启后还能继续工作的关键。
     /// 3. 其余：原样返回，绝不重试。
     pub(crate) fn send_as_root<F>(
         &self,
@@ -806,9 +803,6 @@ impl ThreadRoot {
                 if let Err(error) = self.binding.repair() {
                     tracing::debug!(%error, "could not repair the runtime for a stale root");
                     return Ok(response);
-                }
-                if policy == RetryPolicy::SingleShot {
-                    return Err(stale_root_hint().to_string());
                 }
                 // 缓存已被清空，`handle()` 会先 `attach()` 再取句柄：重挂到
                 // 修好后的 runtime 上。这里只重发一次，没有递归。
