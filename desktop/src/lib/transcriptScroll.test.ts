@@ -273,4 +273,81 @@ describe("TranscriptScrollCoordinator: 纠正必须用锚点自己的坐标", ()
       ),
     ).toEqual({ kind: "write", top: 5240, following: false });
   });
+
+  it("用户上滑后触发 planLayout 不能用旧 lastLayout 把视口拽回去", () => {
+    // 回归：长历史往上滑时，帧 T 的 planLayout 记下了 lastLayout(scrollTop=5000)，
+    // 帧 T+1 用户上滑到 4920 后触发了重渲染/ResizeObserver -> planLayout。
+    // 若 acceptUserScroll 只清 readingAnchor 却留着旧 lastLayout，planLayout 会
+    // 回退到 lastLayout.anchor 并把用户硬拽回 5000，形成反复颤抖。
+    const c = atRest();
+    const firstLayout = layout({
+      generation: 1,
+      scrollTop: 5000,
+      anchor: { itemId: "i-200", offset: -10 },
+      anchorTop: 4990,
+      positions: { "i-200": 4990 },
+    });
+    c.planLayout(firstLayout);
+    c.acceptLayout(firstLayout);
+
+    // 用户向上滚动 80px 到 4920（未传锚点，例如视口在空白区或纯位置滚动）。
+    c.acceptUserScroll(4920, 9000);
+
+    // 随后同一帧或下一帧触发 planLayout，内容坐标没有变化。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 2,
+          scrollTop: 4920,
+          anchor: { itemId: "i-200", offset: 70 },
+          anchorTop: 4990,
+          positions: { "i-200": 4990 },
+        }),
+      ),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("用户上滑带最新锚点后，翻页只补偿上方真实增高、不回拉用户滚动位移", () => {
+    const c = atRest();
+    const firstLayout = layout({
+      generation: 1,
+      scrollTop: 5000,
+      anchor: { itemId: "i-200", offset: -10 },
+      anchorTop: 4990,
+      positions: { "i-200": 4990 },
+    });
+    c.planLayout(firstLayout);
+    c.acceptLayout(firstLayout);
+
+    // 用户向上滚到 4920，此时 i-200 相对视口顶偏移变成 4990 - 4920 = +70。
+    c.acceptUserScroll(4920, 9000, { itemId: "i-200", offset: 70 });
+
+    // 1) 无上方位移的 planLayout 不应写 scrollTop。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 2,
+          scrollTop: 4920,
+          anchor: { itemId: "i-200", offset: 70 },
+          anchorTop: 4990,
+          positions: { "i-200": 4990 },
+        }),
+      ),
+    ).toEqual({ kind: "none" });
+
+    // 2) 向上翻页使上方真实增高 300px（i-200 从 4990 下移到 5290）：
+    //    应精确补偿到 4920 + 300 = 5220，而不是回拉到 5000 + 300 = 5300。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 3,
+          maxTop: 9300,
+          scrollTop: 4920,
+          anchor: { itemId: "i-200", offset: 70 },
+          anchorTop: 5290,
+          positions: { "i-200": 5290 },
+        }),
+      ),
+    ).toEqual({ kind: "write", top: 5220, following: false });
+  });
 });

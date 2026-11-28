@@ -92,6 +92,9 @@ function readAnchor(el: HTMLElement): {
   };
 }
 
+/** 尺寸变化小于该阈值视为亚像素噪声，不触发重决策。 */
+const RESIZE_EPSILON_PX = 0.5;
+
 export function useTranscriptScroll({
   ownerKey,
   onUserScroll,
@@ -206,6 +209,10 @@ export function useTranscriptScroll({
   }, [write]);
 
   const observerRef = useRef<ResizeObserver | null>(null);
+  /** 当前已挂到 `ResizeObserver` 的节点集合，用于增量 diff，避免每次渲染 disconnect。 */
+  const observedRef = useRef<Set<Element>>(new Set());
+  /** 每个被观察节点上次已知高度，用于过滤 `observe()` 触发的首次基线回调与亚像素噪声。 */
+  const observedHeightsRef = useRef<WeakMap<Element, number>>(new WeakMap());
   const currentTop = useCallback(() => elRef.current?.scrollTop ?? 0, []);
   const hasPendingRestore = useCallback(() => coordRef.current?.hasPendingRestore() ?? false, []);
 
@@ -231,15 +238,45 @@ export function useTranscriptScroll({
         return;
       }
       echoRef.current = null;
+      // 若此前还没有真实布局基线（例如刚挂载、或 jsdom 里 metrics 晚于首帧安装），
+      // 在用户滚动前先记下此刻的真实几何，保证紧随其后的窗口变化能算出正确 Δ。
+      if (coord && max > 0 && (coord.lastGeometry()?.maxTop ?? 0) <= 0) {
+        const { anchor, anchorTop, positions } = readAnchor(el);
+        coord.acceptLayout({
+          owner: coord.owner,
+          generation: layoutGenerationRef.current,
+          maxTop: max,
+          scrollTop: top,
+          anchor,
+          anchorTop,
+          positions,
+        });
+      }
       coord?.acceptUserScroll(top, max);
       userScrollRef.current?.();
     };
     el.addEventListener("scroll", onScroll, { passive: true });
 
     let observer: ResizeObserver | null = null;
+    let frame: number | null = null;
+    const observed = observedRef.current;
+    const heights = observedHeightsRef.current;
+    observed.clear();
     if (typeof ResizeObserver !== "undefined") {
-      let frame: number | null = null;
-      observer = new ResizeObserver(() => {
+      observer = new ResizeObserver((entries) => {
+        // 只在某个已观察节点的高度相对上次已知值真实变化时才调度重决策：
+        // 首次 `observe()` 的基线回调不会触发无效 `planLayout()`。
+        let heightChanged = false;
+        for (const entry of entries) {
+          const target = entry.target;
+          const nextHeight = entry.contentRect.height;
+          const prevHeight = heights.get(target);
+          heights.set(target, nextHeight);
+          if (prevHeight !== undefined && Math.abs(nextHeight - prevHeight) >= RESIZE_EPSILON_PX) {
+            heightChanged = true;
+          }
+        }
+        if (!heightChanged) return;
         // 尺寸变化（图片迟到、工具卡展开、窗口旋转）同样要重新决策；
         // 合并到一帧，避免逐条回调各写一次位置。
         if (frame !== null) return;
@@ -250,29 +287,54 @@ export function useTranscriptScroll({
       });
       observerRef.current = observer;
       observer.observe(el);
+      observed.add(el);
     }
 
     return () => {
       el.removeEventListener("scroll", onScroll);
       observer?.disconnect();
       observerRef.current = null;
+      observed.clear();
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+        frame = null;
+      }
     };
   }, [ownerKey, mounted]);
 
   /**
-   * 观察集合必须跟着**当前**挂载区走。
+   * 观察集合必须跟着**当前**挂载区走，但必须做增量 diff，绝不能每次渲染
+   * `disconnect()` 全量重绑：
    *
-   * 旧实现只在挂载时观察一次，翻页/切窗口后新挂载的行没人看：图片迟到把锚点行
-   * 推下去时不会有人重新决策，视口就停在旧位置（实测恢复 1312 却停在 1012）。
-   * spacer 也要看——它是「未挂载区间」高度变化的唯一信号。
+   * - 旧实现只在挂载时观察一次，翻页后新挂载的行没人看；
+   * - 粗暴 `disconnect()` + 重新 `observe()` 全部 400 行，会在每次重渲染的下一帧
+   *   引发全量初始 `ResizeObserver` 回调，在用户上滑期间不断调度额外 `planLayout()`。
+   * 增量 diff 只对新挂载节点 `observe`、对已卸载节点 `unobserve`。
    */
   useEffect(() => {
     const el = elRef.current;
     const observer = observerRef.current;
     if (!el || !observer) return;
-    observer.disconnect();
-    observer.observe(el);
-    for (const node of el.querySelectorAll("[data-item-id], [data-spacer]")) observer.observe(node);
+    const observed = observedRef.current;
+    const heights = observedHeightsRef.current;
+    const current = new Set<Element>();
+    current.add(el);
+    for (const node of el.querySelectorAll("[data-item-id], [data-spacer]")) {
+      current.add(node);
+    }
+    for (const node of observed) {
+      if (!current.has(node)) {
+        observer.unobserve(node);
+        observed.delete(node);
+        heights.delete(node);
+      }
+    }
+    for (const node of current) {
+      if (!observed.has(node)) {
+        observer.observe(node);
+        observed.add(node);
+      }
+    }
   });
 
   return {

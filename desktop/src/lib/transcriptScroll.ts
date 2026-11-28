@@ -83,6 +83,19 @@ export class TranscriptScrollCoordinator {
   private readingAnchor: ViewAnchor | null = null;
   private lastWrite: number | null = null;
 
+  /**
+   * 上一次**有效**锚点参考（用于计算布局变化引起的纯位移 Δ）。
+   *
+   * 注意 `userScrolledSinceLayout` 与它的关系：
+   * - 用户滚动后，旧 `lastLayout` 里的 `offset`（相对旧 `scrollTop`）已经过期，
+   *   绝不能再用 `heldTop - oldOffset`（会把用户刚滚出的距离拽回去）。
+   * - 但若用户滚动时没有同步传入新锚点，我们仍保留 `lastLayout.positions` 用于
+   *   计算「这条消息自身在内容坐标系中移动了多少（`newTop - oldTop`）」，并仅在
+   *   **内容自身确实发生位移**（`|delta| >= WRITE_EPSILON_PX`）时按 `scrollTop + delta`
+   *   补偿；若内容未位移（`delta === 0`），绝不写 `scrollTop`。
+   */
+  private userScrolledSinceLayout = false;
+
   /** 最近一次布局几何（诊断与「每次布局维护上一份」的落点）。 */
   private lastLayout: ScrollLayout | null = null;
 
@@ -99,15 +112,26 @@ export class TranscriptScrollCoordinator {
    *
    * 只有**用户**把视口拖到底部才恢复跟随；程序化写入走 `acknowledgeWrite`，
    * 那条路径永远不会改变意图。
+   *
+   * 用户滚动后，旧 `lastLayout` 记录的是滚动之前的视口偏移，必须立即作废，
+   * 否则紧接着的一次 `planLayout`（翻页、重渲染或 ResizeObserver）会回退到
+   * `lastLayout.anchor`，把用户刚滚出的位移当成漂移拽回原位（反复颤抖）。
+   * 若调用方同步提供了此刻的真实可视锚点 `anchor`，则直接接管为新基准，
+   * 这样后续翻页只补偿上方真实增高 Δ，绝不回拉用户滚动。
    */
-  acceptUserScroll(top: number, maxTop: number): void {
+  acceptUserScroll(top: number, maxTop: number, anchor?: ViewAnchor | null): void {
     // 用户一旦自己滚动，未完成的恢复就作废：再写一次会把人拽走。
     this.pendingRestore = null;
+    this.userScrolledSinceLayout = true;
     const atBottom = maxTop - top <= 1;
-    if (atBottom) this.followingIntent = true;
-    else this.followingIntent = false;
-    // 用户接管位置后，之前记住的锚点不再有效：继续按它纠正就是把用户拽回去。
-    this.readingAnchor = null;
+    if (atBottom) {
+      this.followingIntent = true;
+      this.readingAnchor = null;
+      this.lastLayout = null;
+    } else {
+      this.followingIntent = false;
+      this.readingAnchor = anchor ?? null;
+    }
   }
 
   /** 放弃跟随但不动视口（恢复阅读位置后必须调用，否则下一个 delta 会拽回底部）。 */
@@ -166,6 +190,7 @@ export class TranscriptScrollCoordinator {
   acceptLayout(layout: ScrollLayout): void {
     if (layout.owner !== this.owner) return;
     this.lastLayout = layout;
+    this.userScrolledSinceLayout = false;
   }
 
   /**
@@ -175,6 +200,7 @@ export class TranscriptScrollCoordinator {
    */
   holdAnchor(anchor: ViewAnchor): void {
     this.readingAnchor = anchor;
+    this.userScrolledSinceLayout = false;
   }
 
   /** 决定这一次布局要不要写位置、写到哪里。 */
@@ -209,17 +235,12 @@ export class TranscriptScrollCoordinator {
     // `anchorTop`：那是「当前视口顶那条」的位置，布局变化后往往是另一条消息，
     // 拿它减保存的偏移会算出完全错误的落点（实测把 5300 算成 10300）。
     if (!this.followingIntent) {
-      const held = this.readingAnchor ?? this.lastLayout?.anchor ?? null;
-      if (held !== null) {
-        // 回退顺序：这条消息自己的坐标 -> 阅读锚点坐标 -> 视口顶那条的坐标。
-        // 后两者只在「视口顶正好是持有的那一条」时等价，所以排在自己坐标之后；
-        // 但它们也是刚恢复/刚提交布局那一刻唯一可用的信息。
+      if (this.readingAnchor !== null) {
+        const held = this.readingAnchor;
         const heldTop =
           layout.positions?.[held.itemId] ??
           layout.readingAnchorTop ??
-          (this.readingAnchor !== null && this.readingAnchor.itemId === layout.anchor?.itemId
-            ? layout.anchorTop
-            : null);
+          (held.itemId === layout.anchor?.itemId ? layout.anchorTop : null);
         if (heldTop !== null && heldTop !== undefined) {
           const desired = heldTop - held.offset;
           if (
@@ -227,6 +248,51 @@ export class TranscriptScrollCoordinator {
             desired <= maxTop
           ) {
             return this.write(clamp(desired, 0, maxTop), false);
+          }
+        }
+      } else if (this.lastLayout !== null && !this.userScrolledSinceLayout) {
+        // 没有显式 readingAnchor 且用户自上次布局以来没有滚动过：
+        // 用上一次布局的视口顶锚点做纯内容增高补偿（例如上方新增内容/翻页）。
+        // 一旦用户主动滚动过（`userScrolledSinceLayout === true`），旧 `lastLayout`
+        // 里的 `offset` 已过期，绝不能再用它把用户刚滚出的距离拽回原位。
+        const held = this.lastLayout.anchor;
+        if (held !== null) {
+          const heldTop =
+            layout.positions?.[held.itemId] ??
+            layout.readingAnchorTop ??
+            (held.itemId === layout.anchor?.itemId ? layout.anchorTop : null);
+          if (heldTop !== null && heldTop !== undefined) {
+            const desired = heldTop - held.offset;
+            if (
+              Math.abs(desired - layout.scrollTop) >= WRITE_EPSILON_PX &&
+              desired <= maxTop
+            ) {
+              return this.write(clamp(desired, 0, maxTop), false);
+            }
+          }
+        }
+      } else if (this.lastLayout !== null && this.userScrolledSinceLayout) {
+        // 用户刚滚过、且尚未有新的 readingAnchor 时：
+        // 只有当**本次视口顶那条消息**与**上次布局时**在内容坐标系中的位置
+        // 真的发生了位移（`newTop !== prevTop`），才按 `scrollTop + (newTop - prevTop)`
+        // 补偿内容自身的位移；若它自身没动（`delta === 0`，即只有用户在滚动），
+        // 绝不写 `scrollTop`。
+        // 守卫：若上次布局时尚未有有效坐标（`lastLayout.maxTop <= 0`，如 jsdom
+        // 首帧 mock 里 `scrollTop` 尚未挂载），不能把差值当成真实位移。
+        const refId = layout.anchor?.itemId ?? null;
+        if (refId !== null && this.lastLayout.maxTop > 0) {
+          const prevTop = this.lastLayout.positions?.[refId];
+          const nextTop = layout.positions?.[refId];
+          if (
+            prevTop !== undefined &&
+            nextTop !== undefined &&
+            Math.abs(nextTop - prevTop) >= WRITE_EPSILON_PX
+          ) {
+            const delta = nextTop - prevTop;
+            const desired = layout.scrollTop + delta;
+            if (desired >= 0 && desired <= maxTop) {
+              return this.write(clamp(desired, 0, maxTop), false);
+            }
           }
         }
       }
