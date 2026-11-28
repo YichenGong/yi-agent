@@ -13,10 +13,14 @@
   "bin": {
     "yi-agent": "entry.js"
   },
+  "scripts": {
+    "postinstall": "node link-bin.js",
+    "test": "node --test test-link-bin.js"
+  },
   "optionalDependencies": {
     "@yi-agent/yi-agent-darwin-x64": "0.1.0",
     "@yi-agent/yi-agent-darwin-arm64": "0.1.0",
     "@yi-agent/yi-agent-linux-x64": "0.1.0"
   },
-  "files": ["entry.js"]
+  "files": ["entry.js", "link-bin.js"]
 }
