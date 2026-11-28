@@ -2138,3 +2138,132 @@ describe("active search hit is marked in the mounted window", () => {
     expect(rowB?.querySelector("[data-search-active]")).not.toBeNull();
   });
 });
+
+describe("ChatView load-older banner (stage 2)", () => {
+  /**
+   * jsdom 没有布局：滚动容器需要一个**可写**的 `scrollTop`（布局协调器会写它），
+   * 以及真实的 `scrollHeight`/`clientHeight`。只给 getter 会让 `planLayout` 的
+   * 写入抛错——这正是本文件别处用 get/set 成对桩的原因。
+   */
+  function installBannerLayout(container: HTMLElement, scrollTop: number): HTMLElement {
+    const scroller = container.querySelector("[data-transcript-scroller]") as HTMLElement;
+    const state = { scrollTop };
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 3000 });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 600 });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => state.scrollTop,
+      set: (v: number) => {
+        state.scrollTop = v;
+      },
+    });
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, left: 0, bottom: 600, right: 0, width: 0, height: 600, x: 0, y: 0, toJSON() {} }) as DOMRect;
+    return scroller;
+  }
+
+  // 分页状态由 `App.tsx` 的 `ThreadView` 拥有，`ChatView` 只负责呈现与触发。
+  // 这套用例钉住三件事：入口必须可点（短内容/未触发滚动时的手动兜底）、
+  // 加载中不得重复触发（否则一次上翻会打出多个 `thread/readItems`）、
+  // 三个标志全假时**一个节点都不多**（桌面端零视觉变化）。
+
+  it("renders the manual entry and calls onLoadOlder when clicked", () => {
+    const onLoadOlder = vi.fn();
+    render(<ChatView items={items()} threadId="t1" hasOlder onLoadOlder={onLoadOlder} />);
+    const button = screen.getByRole("button", { name: "加载更早消息" });
+    fireEvent.click(button);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the loading state and never re-triggers while loading", async () => {
+    const onLoadOlder = vi.fn();
+    const list = items();
+    const { container } = render(
+      <ChatView
+        items={list}
+        threadId="t1"
+        hasOlder
+        loadingOlder
+        onLoadOlder={onLoadOlder}
+      />,
+    );
+    expect(screen.getByText("正在加载更早消息…")).toBeTruthy();
+    // 加载中的状态条不是按钮：没有可点的入口。
+    expect(screen.queryByRole("button", { name: "加载更早消息" })).toBeNull();
+
+    // 已经到达最头部（窗口 start === 0）并滚到顶，也不得再次触发。
+    const scroller = installBannerLayout(container, 0);
+    fireEvent.scroll(scroller);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(onLoadOlder).not.toHaveBeenCalled();
+  });
+
+  it("renders the error text with a retry button that re-triggers", () => {
+    const onLoadOlder = vi.fn();
+    render(
+      <ChatView
+        items={items()}
+        threadId="t1"
+        hasOlder
+        olderError="网络中断"
+        onLoadOlder={onLoadOlder}
+      />,
+    );
+    expect(screen.getByText(/网络中断/)).toBeTruthy();
+    const retry = screen.getByRole("button", { name: "重试" });
+    fireEvent.click(retry);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders no banner at all when there is nothing older to load", () => {
+    // 桌面端 / 已加载完整会话：零视觉变化是这里唯一的判据。
+    const { container } = render(<ChatView items={items()} threadId="t1" />);
+    expect(screen.queryByText("正在加载更早消息…")).toBeNull();
+    expect(screen.queryByText("加载更早消息")).toBeNull();
+    expect(screen.queryByText("重试")).toBeNull();
+    // 状态条本身带 stable 标记，一个都不该出现。
+    expect(container.querySelectorAll("[data-load-older-banner]").length).toBe(0);
+  });
+
+  it("auto-triggers when the window is at the head and scrolled to the top", async () => {
+    // 窗口已在最头部（条目数少于一屏时 `win.start === 0`）且用户滚到顶部：
+    // 无需点击，自动补拉更早历史。
+    const onLoadOlder = vi.fn();
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+    try {
+      const { container } = render(
+        <ChatView items={items()} threadId="t1" hasOlder onLoadOlder={onLoadOlder} />,
+      );
+      const scroller = installBannerLayout(container, 0);
+      fireEvent.scroll(scroller);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+      expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not auto-trigger when the reader is below the top", async () => {
+    const onLoadOlder = vi.fn();
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+    try {
+      const { container } = render(
+        <ChatView items={items()} threadId="t1" hasOlder onLoadOlder={onLoadOlder} />,
+      );
+      const scroller = installBannerLayout(container, 4000);
+      fireEvent.scroll(scroller);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+      expect(onLoadOlder).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

@@ -449,6 +449,10 @@ export function ChatView({
   isRemote = false,
   windowApiRef,
   activeHit,
+  hasOlder = false,
+  loadingOlder = false,
+  olderError = null,
+  onLoadOlder,
 }: {
   items: (Item | NoticeItem | ReasoningItem)[];
   error?: string | null;
@@ -532,6 +536,24 @@ export function ChatView({
    * 内容恒来自服务端，加骨架会改变既有观感（设计 §4.3 判定顺序第二条）。
    */
   isRemote?: boolean;
+  /**
+   * 前面是否还有未加载的更早历史（远端只读尾部冷开 / 裁剪缓存复用后为 `true`）。
+   *
+   * 由 `App.tsx` 的 `ThreadView.hasOlder` 提供；桌面端与已加载完整的会话恒为
+   * `false`，此时本组件**不渲染任何新节点**（零视觉变化）。
+   */
+  hasOlder?: boolean;
+  /** 是否正在向上翻页加载更早历史（命中时为真，用于防重入与呈现加载态）。 */
+  loadingOlder?: boolean;
+  /** 上次向上翻页失败的原因；非 null 时呈现错误与「重试」。 */
+  olderError?: string | null;
+  /**
+   * 请求加载一屏更早历史。滚动到顶时自动调用，也由顶部状态条的按钮手动调用。
+   *
+   * 宿主负责防重入与竞态校验（`App.loadOlderItems`）；本组件在
+   * `loadingOlder` 为真时**绝不**再调它。
+   */
+  onLoadOlder?: () => void;
 }) {
   // 布局归属 = **只有会话身份**。换会话时上一条的位置不属于这一条（继承它正是
   // 「切到等长会话却停在中段」的成因），所以必须重建协调器。
@@ -701,6 +723,42 @@ export function ChatView({
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => el.removeEventListener("scroll", onScroll);
   }, [nudge]);
+
+  // **向上翻页的触发点**（stage 2）。与上面那个 `nudge` 监听职责不同（那个只把
+  // 滚动交给窗口收敛器），这里是「已到达内存数据的最头部且用户滚近顶部」→ 向
+  // 宿主补拉更早一屏。
+  //
+  // 判据里的 `win.start === 0` 必须是**当前的**窗口起点，但监听器不该因窗口每
+  // 次变动就重挂；故经由 ref 读取最新值，见下。
+  const headStateRef = useRef({
+    atHead: false,
+    hasOlder: false,
+    loadingOlder: false,
+    olderError: null as string | null,
+    onLoadOlder: undefined as (() => void) | undefined,
+  });
+  headStateRef.current = {
+    atHead: win.start === 0,
+    hasOlder,
+    loadingOlder,
+    olderError,
+    onLoadOlder,
+  };
+  useEffect(() => {
+    const el = elRef.current;
+    if (!el) return;
+    const maybeLoadOlder = () => {
+      const s = headStateRef.current;
+      // 四个前置条件缺一不可：已到最头部、确实还有更早历史、没有在途请求、
+      // 没有未处理的错误（错误态交给用户点「重试」，不自动重试造成抖动）。
+      if (!s.atHead || !s.hasOlder || s.loadingOlder || s.olderError !== null) return;
+      if (!s.onLoadOlder) return;
+      if (el.scrollTop > DEFAULT_LIMITS.bufferPx) return;
+      s.onLoadOlder();
+    };
+    el.addEventListener("scroll", maybeLoadOlder, { passive: true });
+    return () => el.removeEventListener("scroll", maybeLoadOlder);
+  }, []);
 
   // 给「当前命中」的那一个 `mark` 打标，CSS 靠它把当前命中画得比其余更实。
   // 必须在渲染落地后做：`mark` 由 rehype 插件产出，随 query 变化被整体替换，
@@ -1063,6 +1121,44 @@ export function ChatView({
           而 spacer 没有内容、`min-height: auto` 也解析成 0，于是它会被压成 0 高度
           ——占位完全失效，`scrollHeight` 只剩已挂载部分，滚动条比例失真，滚到
           未挂载区间就是一片空白（真实浏览器实测：样式 53984px，实际 0px）。 */}
+      {/* 更早历史的入口 / 进度 / 失败重试（stage 2）。放在头部 spacer **之前**：
+          spacer 是未挂载区间的占位高度，这条状态条属于"头部之上还能再拉什么"，
+          必须始终可见，不能被 spacer 推到视口外。
+          `shrink-0` 与 spacer 同理：容器是 flex-col，不写会被压成 0 高。
+          三个标志全假时**一个节点都不渲染**（桌面端零视觉变化）。 */}
+      {(hasOlder || loadingOlder || olderError !== null) && (
+        <div
+          data-load-older-banner=""
+          className="shrink-0 py-1 text-center text-xs"
+        >
+          {loadingOlder ? (
+            <span className="text-fg-subtle">正在加载更早消息…</span>
+          ) : olderError !== null ? (
+            <span className="inline-flex items-center gap-2 text-[var(--trace-danger)]">
+              <span className="whitespace-pre-wrap break-words">{olderError}</span>
+              {onLoadOlder && (
+                <button
+                  type="button"
+                  onClick={onLoadOlder}
+                  className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
+                >
+                  重试
+                </button>
+              )}
+            </span>
+          ) : (
+            onLoadOlder && (
+              <button
+                type="button"
+                onClick={onLoadOlder}
+                className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
+              >
+                加载更早消息
+              </button>
+            )
+          )}
+        </div>
+      )}
       <div
         ref={spacerTopRef}
         data-spacer="top"
