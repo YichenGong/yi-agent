@@ -40,28 +40,24 @@ ci-push:
     - export PATH="$HOME/.local/bin:$PATH"
     - just --version 2>/dev/null || curl -sSf https://just.systems/install.sh | sh -s -- --to "$HOME/.local/bin"
     - just --version
-    - just ci
-    # 三个发布目标都必须真的能编译。这一条是本 job 独有的缺口：
-    #   - `just ci` 只编 host 目标，而 Mac mini 的 host 是 macOS；
-    #   - GitHub 的 ubuntu job 虽然原生编 Linux，但那条路径只在 PR 上触发，
-    #     直推 main 时并不经过；
-    #   - 于是「某 crate 用了只有 macOS 才有的 API、却没有 cfg 隔离」在
-    #     tag 之前完全不可见。
-    # v0.1.14 就是这么翻车的：两个 darwin 目标各 1m17s 成功，linux 目标因为
-    # `libc::getpeereid` / `proc_bsdinfo` 找不到而编译失败，整条 release 在
-    # `Build & package all platforms` 步退 1，npm 与 Homebrew 全部 skipped。
-    # mac-mini 已装 zig（release 需要），所以这里可以直接跑完整门禁。
-    - source scripts/setup-build-env.sh
-    - just release-targets-check
-    # 共享运行时生命周期的真进程验收。放在 `just ci` 之后单独跑，理由同
-    # GitHub 侧：这些目标会真的 fork guardian／daemon／子进程，混进 `just ci`
-    # 的 nextest 批量运行后，失败定位与超时预算都会变得难以解释。
-    #
-    # 只放在 Mac mini 这条 push 路径上，云端 `ci-mr` 不跑：它用的是 Linux
-    # `rust:latest`，而进程组语义（以及 `kill(-pgid, 0)` 对只剩 zombie 的自有组
-    # 返回 EPERM 这类事实）在 Linux 与 macOS 上不等价 —— 在云端跑通不代表 macOS
-    # 上成立，那正是本期要验证的部分。
-    - just runtime-lifecycle-check
+    - |
+      LOGD="$HOME/ci-log/$CI_JOB_ID"
+      mkdir -p "$LOGD"
+      echo "DIAG start job=$CI_JOB_ID commit=$CI_COMMIT_SHA $(date)" | tee "$LOGD/diag.log"
+      run() {
+        name="$1"; shift
+        set -o pipefail
+        if "$@" 2>&1 | tee -a "$LOGD/$name.log"; then
+          echo "DIAG $name rc=0" >> "$LOGD/diag.log"
+        else
+          rc=$?
+          echo "DIAG $name rc=$rc (FAILED)" >> "$LOGD/diag.log"
+          exit "$rc"
+        fi
+      }
+      run 1-ci just ci
+      run 2-rel just release-targets-check
+      run 3-life just runtime-lifecycle-check
 
 # MR(Merge Request)走云端 runner
 ci-mr:
