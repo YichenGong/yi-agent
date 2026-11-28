@@ -196,17 +196,24 @@ describe("boardColumns", () => {
     ]);
   });
 
-  it("done 列缺少 terminal_at 时回退到 enqueued_at，且有时间的排在无时间之前", () => {
+  it("done 列缺少或非法 terminal_at 时回退到 enqueued_at，且有时间的排在无时间之前", () => {
     const cards = toCards({
       cards: [
         { id: "no-time-1", state: "done" },
         { id: "enqueued-only", state: "done", enqueued_at: "2026-11-29T11:00:00+08:00" },
+        {
+          id: "invalid-terminal",
+          state: "done",
+          enqueued_at: "2026-11-29T11:30:00+08:00",
+          terminal_at: "not-a-timestamp",
+        },
         { id: "with-terminal", state: "done", enqueued_at: "2026-11-29T09:00:00+08:00", terminal_at: "2026-11-29T12:00:00+08:00" },
         { id: "no-time-2", state: "done" },
       ],
     });
     expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
       "with-terminal",
+      "invalid-terminal",
       "enqueued-only",
       "no-time-2",
       "no-time-1",

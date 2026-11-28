@@ -247,6 +247,14 @@ export function ProjectKanban({
     }
   }, [enabled]);
 
+  // 已完成卡缩容到不超过折叠上限时，自动归回折叠态，避免后续重新超过上限时
+  // 沿用旧的展开状态。
+  useEffect(() => {
+    if (columns.done.length <= DONE_COLLAPSED_LIMIT) {
+      setDoneExpanded(false);
+    }
+  }, [columns.done.length]);
+
   /** 把动作结果收敛成一句可读的话；`ok` 返回 null（没有错误）。 */
   const resultError = useCallback(
     (result: MergeActionResult, fallback: string): string | null => {
