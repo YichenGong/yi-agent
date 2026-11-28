@@ -46,6 +46,7 @@
     "allow-island-open-thread",
     "allow-island-resize",
     "allow-island-state",
+    "allow-island-screen-info",
     "allow-island-set-enabled"
   ]
 }

@@ -100,6 +100,19 @@ pub fn query_primary_notch_info() -> Option<ScreenNotchInfo> {
 pub fn configure_notch_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     use objc2_app_kit::{NSMainMenuWindowLevel, NSWindow, NSWindowCollectionBehavior};
 
+    // 先用 `ns_view` 做一次指针有效性判断，再取 `ns_window`：`ns_window()`
+    // 内部会对 view 发 `window` 消息，遇到假指针时**在 Tauri 内部**就段错误，
+    // 我们来不及拦。
+    //
+    // 为什么会有假指针：`tauri::test` 的 MockRuntime 用 `NonNull::from(&())`
+    // 的地址（1）冒充 AppKit view。真实 AppKit 指针远高于 0x1000，用这个下界
+    // 就能把单测里的 mock 窗口挡掉——对一个占位地址发 objc 消息必然 SIGSEGV。
+    let Ok(ns_view_ptr) = window.ns_view() else {
+        return;
+    };
+    if (ns_view_ptr as usize) < 0x1000 {
+        return;
+    }
     let Ok(ns_window_ptr) = window.ns_window() else {
         return;
     };
