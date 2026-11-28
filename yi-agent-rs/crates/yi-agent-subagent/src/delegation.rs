@@ -998,7 +998,26 @@ mod tests {
         slot.close_local();
         for name in DELEGATION_TOOL_NAMES {
             let tool = registry.get(name).expect("asserted just above");
-            let result = tool.call(serde_json::json!({})).await;
+            // 合法参数：工具现在先校验参数再碰 slot（`session_spawn_always_available`
+            // 计划要求如此），用空对象会被参数校验先拦住，就测不到“打到哪个 slot”。
+            let args = match name {
+                "spawn_agent" => serde_json::json!({ "task": "late", "fork": false }),
+                "send_message" => serde_json::json!({
+                    "recipient": "11111111-1111-1111-1111-111111111111",
+                    "message": "late",
+                }),
+                "wait_agent" => serde_json::json!({ "mode": "any" }),
+                "inspect_agent" => serde_json::json!({
+                    "task_id": "11111111-1111-1111-1111-111111111111",
+                    "include_diff": false,
+                }),
+                "cancel_agent" => serde_json::json!({
+                    "task_id": "11111111-1111-1111-1111-111111111111",
+                    "recursive": false,
+                }),
+                other => panic!("unexpected delegation tool {other}"),
+            };
+            let result = tool.call(args).await;
             assert!(result.is_error, "{name} on a closed slot must be an error");
             let text = format!("{:?}", result.content);
             assert!(
