@@ -59,11 +59,8 @@ impl TurnSlot {
                 let mut guard = driver
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // 先给上一回合那次未确认的关闭一次机会：它原本是一条永不清除的
-                // 阻断，会让本进程内所有后续回合都派不出去。重发的是
-                // `EndSessionTurn`（对未知/已关闭回合幂等），不会重放
-                // `BeginSessionTurn`，所以这里没有新的副作用。
-                guard.confirm_previous_close()?;
+                // 尽力补报上一回合未上报成功的停止证据（幂等、非阻塞）。
+                guard.flush_unrecorded_stop();
                 match guard.prepare_turn(&owned) {
                     PreparedTurn::Ready { turn, execution } => Ok((turn, execution)),
                     PreparedTurn::NotReady(failure) => Err(failure),

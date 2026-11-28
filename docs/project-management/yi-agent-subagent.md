@@ -154,6 +154,26 @@ non_git_read_only_child` / `non_git_coding_child_is_refused_without_a_queued_row
   （`tests/attach_delegation.rs`，真实 daemon；实测跳过退役即变红）。验证
   `cargo nextest run --all-features -p yi-agent-subagent -E 'test(session_spawn_always_available)'`
 
+- [x] 移除客户端 `unconfirmed_turn` / `unclosed` 阻断闸门（2026-11-28）— `SessionHost`
+  不再因 `EndSessionTurn` 丢回执而 latch `unclosed`（`src/session_delegation.rs`：字段、
+  `begin_turn` 开头的检查、`has_unconfirmed_turn`、`end_turn`、`close_turn` 全部删除，
+  `finish_turn` 只做「本地先关 + 尽力通知 + 返回错误供日志」）；`ThreadDelegation` 同样
+  删除 `unconfirmed_turn` 与 `confirm_previous_close`，改为非阻塞的
+  `flush_unrecorded_stop`（`src/delegation.rs`），`TurnSlot::new` 的准备闭包改调它
+  （`src/turn_slot.rs`）。**为什么不需要闸门**：`turn.close_locally()` 在发 IPC 之前就
+  同步封死旧回合的工具写权限，daemon 的 `begin_session_turn` 又会用新 capability 原子
+  覆盖旧回合（旧凭证的写入被 `StaleTurn` 拒），两重保护无条件成立，所以「上一回合关闭
+  未确认」不构成开新回合的理由。收益：`turn_driver` 直接调 `prepare_turn` 时不再因一条
+  丢掉的回执弹出虚假的 `delegationStatus { ready: false }`，daemon 重启后也不会被永久
+  卡死。`unrecorded_stop` 的补报语义完整保留。判据：
+  `session_spawn_always_available_unconfirmed_close_does_not_block_next_prepare`、
+  `session_spawn_always_available_slot_establishment_recovers_after_unconfirmed_close`、
+  `session_spawn_always_available_unregistered_turn_close_failure_does_not_lock_out_next_turn`
+  （`tests/attach_delegation.rs`；三条都在把闸门加回去时变红）；验证
+  `cargo nextest run --all-features -p yi-agent-subagent`（284 passed）—
+  [spec](../superpowers/specs/2026-11-28-remove-unconfirmed-turn-gate-design.md) ·
+  [plan](../superpowers/plans/2026-11-28-remove-unconfirmed-turn-gate.md)
+
 **验证命令：** `cargo test -p yi-agent-subagent`（含 `binding::` 单测与
 `application_tools_share_one_binding`；依赖真 socket 的 `probe_reports_healthy_on_status`
 需在可 bind Unix socket 的环境运行）

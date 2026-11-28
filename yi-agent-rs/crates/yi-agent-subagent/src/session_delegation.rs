@@ -199,13 +199,6 @@ pub struct SessionHost {
     host_run_id: String,
     attached: SessionContainerAttachment,
     live: Mutex<Option<SessionBinding>>,
-    /// The last turn this host opened and could not prove closed.
-    ///
-    /// A host that begins a new turn while this is set would be running two turns
-    /// for one conversation, so it refuses instead. The whole [`SessionTurn`] is
-    /// kept, not just its id: confirming the close re-sends that exact structure,
-    /// and an id alone would need a lookup that does not exist.
-    unclosed: Mutex<Option<SessionTurn>>,
 }
 
 impl SessionHost {
@@ -247,7 +240,6 @@ impl SessionHost {
             host_run_id,
             attached,
             live: Mutex::new(None),
-            unclosed: Mutex::new(None),
         }
     }
 
@@ -347,21 +339,12 @@ impl SessionHost {
     }
 
     /// Opens one turn and returns the client the tools run under.
+    ///
+    /// Opening a turn needs no proof that the previous one was closed: the local
+    /// close already fenced that turn's tools off, and the daemon's
+    /// `begin_session_turn` atomically supersedes it with this turn's fresh
+    /// capability.
     pub fn begin_turn(&mut self, turn_id: &str) -> Result<SessionTurnClient, SessionClientError> {
-        if let Some(unclosed) = self
-            .unclosed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|turn| turn.turn_id.clone())
-        {
-            // Refusing beats opening a second turn: the previous one's tools could
-            // still be mid-call, and the daemon would replace it underneath them.
-            return Err(SessionClientError::Rejected(SessionFailure::new(
-                SessionFailureCode::AdmissionClosed,
-                format!("turn {unclosed} was never proven closed"),
-            )));
-        }
         if self
             .live
             .lock()
@@ -399,74 +382,25 @@ impl SessionHost {
         Ok(SessionTurnClient::new(handle, turn))
     }
 
-    /// 关掉一个回合。本地一侧永远先关。
+    /// Closes one turn. Always closes locally first so this turn's tools cannot
+    /// issue further writes even if the daemon does not answer.
     ///
-    /// 这里的传输失败意味着这个回合的状态 *未知*，而不是开着：在它能被证明关掉
-    /// 之前，这个宿主不会开下一个回合——对“我们判断不出来”而言，这是唯一安全的
-    /// 读法。
+    /// A transport or rejection error is returned for logging, but does not block
+    /// opening a subsequent turn: the next `begin_turn` mints a fresh capability
+    /// and atomically supersedes any prior turn on the daemon.
     pub fn finish_turn(&mut self, turn: &SessionTurnClient) -> Result<(), SessionClientError> {
         turn.close_locally();
         let handle = turn.handle();
-        self.close_turn(&handle.socket_path, turn.context())
-    }
-
-    /// Closes a turn we only carry the durable record of.
-    ///
-    /// `end_session_turn` 对已关闭或不存在的回合都返回 `Ok`，所以这是在“本进程
-    /// 不确定上次是否关成功”时唯一安全的确认方式。它是幂等的：重发同一个请求
-    /// 不会铸出新的权威，因此可以放心用来清除“未确认的关闭”。
-    pub fn end_turn(&mut self, turn: &SessionTurn) -> Result<(), SessionClientError> {
-        // 打在容器 socket、以容器 `task_id` 为身份（`container_handle`），而不是
-        // `ThreadRoot` 的 handle：后者对 TUI/`run` 来说是应用根，另一个任务。
-        let handle = self.container_handle()?;
-        self.close_turn(&handle.socket_path, turn)
-    }
-
-    /// 这是唯一的关闭路径：把结果记进 `unclosed`，并映射响应。
-    ///
-    /// 两个入口只差在用什么 handle 发送，所以共用一份函数体，才能保证 `finish_turn`
-    /// 与 `end_turn` 对“什么算已确认”不会各说一套。
-    fn close_turn(
-        &mut self,
-        socket_path: &std::path::Path,
-        turn: &SessionTurn,
-    ) -> Result<(), SessionClientError> {
         match send_request(
-            socket_path,
-            IpcRequest::EndSessionTurn { turn: turn.clone() },
+            &handle.socket_path,
+            IpcRequest::EndSessionTurn {
+                turn: turn.context().clone(),
+            },
         ) {
-            Ok(IpcResponse::SessionTurnClosed) => {
-                *self
-                    .unclosed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                Ok(())
-            }
-            Ok(response) => {
-                // A refusal is still a decision about this turn; the local close
-                // stands, and the caller learns the daemon did not confirm it.
-                *self
-                    .unclosed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(turn.clone());
-                Err(failure_from_response(response))
-            }
-            Err(error) => {
-                *self
-                    .unclosed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(turn.clone());
-                Err(self.transport_failure(&error))
-            }
+            Ok(IpcResponse::SessionTurnClosed) => Ok(()),
+            Ok(response) => Err(failure_from_response(response)),
+            Err(error) => Err(self.transport_failure(&error)),
         }
-    }
-
-    /// Whether a turn was closed locally but the daemon never confirmed it.
-    pub fn has_unconfirmed_turn(&self) -> bool {
-        self.unclosed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
     }
 
     /// Registers this turn's execution before it does any work.
