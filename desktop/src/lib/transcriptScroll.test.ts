@@ -460,4 +460,35 @@ describe("TranscriptScrollCoordinator: 流式滑动纯内容位移补偿", () =>
       ),
     ).toEqual({ kind: "none" });
   });
+
+  it("越界被守卫拦住时不提前覆写基线，后续空间足够时仍能补上这笔位移", () => {
+    const c = atRest();
+    c.holdAnchor({ itemId: "i-200", offset: 40 }, 4990);
+
+    // 上方增高 +300px，但此刻 maxTop 只有 5100，放不下 4880 + 300 = 5180。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 2,
+          maxTop: 5100,
+          scrollTop: 4880,
+          readingAnchorTop: 5290,
+          positions: { "i-200": 5290 },
+        }),
+      ),
+    ).toEqual({ kind: "none" });
+
+    // 下一帧 maxTop 增长到 9300，空间已足够，必须仍以 4990 为基线补回 +300 -> 5180。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 3,
+          maxTop: 9300,
+          scrollTop: 4880,
+          readingAnchorTop: 5290,
+          positions: { "i-200": 5290 },
+        }),
+      ),
+    ).toEqual({ kind: "write", top: 5180, following: false });
+  });
 });

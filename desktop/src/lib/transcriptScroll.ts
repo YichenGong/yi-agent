@@ -245,14 +245,21 @@ export class TranscriptScrollCoordinator {
         const currTop = this.topOf(layout, heldId, true);
         const baseTop = this.readingAnchorBaseTop ?? this.topOf(this.lastLayout, heldId);
         if (currTop !== null) {
-          this.readingAnchorBaseTop = currTop;
-          if (baseTop !== null && Math.abs(currTop - baseTop) >= WRITE_EPSILON_PX) {
-            const delta = currTop - baseTop;
-            const desired = layout.scrollTop + delta;
-            if (desired >= 0 && desired <= maxTop) {
-              return this.write(clamp(desired, 0, maxTop), false);
-            }
+          if (baseTop === null) {
+            this.readingAnchorBaseTop = currTop;
+            return { kind: "none" };
           }
+          const delta = currTop - baseTop;
+          if (Math.abs(delta) < WRITE_EPSILON_PX) {
+            this.readingAnchorBaseTop = currTop;
+            return { kind: "none" };
+          }
+          const desired = layout.scrollTop + delta;
+          if (desired >= 0 && desired <= maxTop) {
+            this.readingAnchorBaseTop = currTop;
+            return this.write(desired, false);
+          }
+          // 越界未写入时保留原基线，避免把尚未补偿的位移悄悄吞掉。
           return { kind: "none" };
         }
       }
@@ -268,9 +275,10 @@ export class TranscriptScrollCoordinator {
           if (Math.abs(delta) >= WRITE_EPSILON_PX) {
             const desired = layout.scrollTop + delta;
             if (desired >= 0 && desired <= maxTop) {
-              return this.write(clamp(desired, 0, maxTop), false);
+              return this.write(desired, false);
             }
           }
+          // 找到第一条在前后布局中都有坐标的共同参照行即定案，不换别的候选重试。
           break;
         }
       }
