@@ -36,8 +36,8 @@ export interface TranscriptScrollApi {
   isFollowing: () => boolean;
   /** 请求把某个锚点恢复到它当初的视口偏移。 */
   requestRestore: (anchor: ViewAnchor) => void;
-  /** 用户滚动后重新采集到的阅读锚点。 */
-  holdAnchor: (anchor: ViewAnchor) => void;
+  /** 用户滚动后重新采集到的阅读锚点（以及量出的内容坐标，可省）。 */
+  holdAnchor: (anchor: ViewAnchor, anchorTop?: number | null) => void;
   /**
    * 执行一次布局决策；返回实际写入的位置（`null` = 本次不写）。
    *
@@ -172,8 +172,8 @@ export function useTranscriptScroll({
     coordRef.current?.requestRestore(anchor);
   }, []);
 
-  const holdAnchor = useCallback((anchor: ViewAnchor) => {
-    coordRef.current?.holdAnchor(anchor);
+  const holdAnchor = useCallback((anchor: ViewAnchor, anchorTop?: number | null) => {
+    coordRef.current?.holdAnchor(anchor, anchorTop);
   }, []);
 
   const planLayout = useCallback((): number | null => {
