@@ -4551,7 +4551,15 @@ export default function App() {
                 type="button"
                 aria-label="会话列表"
                 aria-expanded={sess.sidebarOpen}
-                onClick={() => sess.setSidebarOpen(true)}
+                onClick={() => {
+                  sess.setSidebarOpen(true);
+                  // 打开列表等于用户说「我要看最新的列表」：已连接就顺手对账一次，
+                  // 兜住其它端改过列表而本端没收到（或漏收）通知的情况。离线时不发
+                  // ——`refreshThreads` 走 `rpc()`，没有客户端时只会安静地返回 null。
+                  if (clientRef.current !== null && status === "connected") {
+                    void sess.refreshThreads();
+                  }
+                }}
                 // 手机上的唯一会话入口：44px 触控目标（Apple HIG），浮在主列左上角，
                 // 不再占一条常驻的左侧竖条——抽屉本身是 fixed 离屏的，收起时聊天区
                 // 因此能拿满整宽。顶部让位内边距由 .app-main 提供（见 index.css），

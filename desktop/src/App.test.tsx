@@ -3972,6 +3972,57 @@ describe("App mobile layout (phone client)", () => {
   });
 });
 
+// 打开抽屉时顺手静默对账一次列表。
+//
+// 手机端的会话列表默认收在抽屉里，其它端新建/删除/改名会话时它不会自己刷新
+// （见 `docs/superpowers/specs/2026-11-28-ios-thread-list-sync-design.md` §3.4）。
+// 打开抽屉是用户表达「我要看列表」的最强信号，此刻拉一次是零成本的兜底。
+// 只在已连接时拉：未连接时 `refreshThreads` 也发不出去，但别白开一次请求路径。
+describe("App mobile sidebar drawer refreshes the list", () => {
+  /** 持久化 relay 绑定 —— 这正是 `isRemoteClient()` 为真的信号。 */
+  const asRemote = () =>
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+
+  const listCalls = () => clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+
+  it("opens mobile sidebar on a connected client and re-lists threads", async () => {
+    asRemote();
+    const { container } = render(<App />);
+    // 先等握手真的走通：`status` 停在 `connected` 是这次刷新的前提。
+    await waitFor(() =>
+      expect(document.querySelector(".app-statusbar")?.textContent).toContain("已连接"),
+    );
+    const before = listCalls();
+
+    fireEvent.click(screen.getByLabelText("会话列表"));
+
+    expect(container.querySelector(".app-sidebar")!.className).toContain("sidebar-open");
+    await waitFor(() => expect(listCalls()).toBe(before + 1));
+  });
+
+  it("opens mobile sidebar while offline without re-listing threads", async () => {
+    asRemote();
+    // 悬停 `initialize`：握手永远走不到 `connected`，等价「已配对但连不上」。
+    state.dataSources["initialize"] = () => new Promise(() => {});
+    const { container } = render(<App />);
+    await waitFor(() => expect(screen.getByLabelText("会话列表")).toBeTruthy());
+    // 没连上的连接连首屏那次 `thread/listAll` 都没发过。
+    expect(listCalls()).toBe(0);
+
+    fireEvent.click(screen.getByLabelText("会话列表"));
+    expect(container.querySelector(".app-sidebar")!.className).toContain("sidebar-open");
+
+    // 给在途的微任务/请求一拍时间：若实现漏了连接判断，这里会多出一条。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(listCalls()).toBe(0);
+  });
+});
+
 // 包裹会话栏的 div 必须自带高度约束（flex + min-h-0）。它无条件存在，桌面端只是
 // 没有手机类名；一旦退回块级容器，`aside` 会按内容取高并溢出这一行，把文档整体
 // 撑高——内层 `flex-1 overflow-y-auto` 因此永不滚动，整页却能上下滑动（回归）。
