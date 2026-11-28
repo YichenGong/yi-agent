@@ -487,9 +487,20 @@ impl ThreadDelegation {
         creation_digest: Option<String>,
         turn_id: &str,
     ) -> Result<PreparedTurn, SessionClientError> {
-        let attached = self
-            .root
-            .attach_session_container(identity, turn_id, creation_digest)?;
+        // Every establish is one binding-commit *attempt*, and the daemon keys
+        // committed attempts on this id: reusing one id for a different commit is
+        // refused as `OwnerConflict` ("already committed with a different request").
+        // The turn id cannot serve as that id, because a turn may now establish more
+        // than once -- a mid-turn daemon replacement rebuilds the same turn -- and
+        // the second attempt would collide with the first. A fresh id per attempt is
+        // what keeps the id honouring its one real job, de-duplicating *retries of
+        // the same* commit after a lost reply; concurrency safety does not depend on
+        // it, because the daemon decides a takeover race on the binding epoch inside
+        // its own CAS transaction.
+        let operation_id = format!("{turn_id}:{}", uuid::Uuid::new_v4());
+        let attached =
+            self.root
+                .attach_session_container(identity, &operation_id, creation_digest)?;
         // A host is reused across turns: a new `SessionHost` per turn would look like
         // a driver replacement every time and demand a stop proof that has nothing to
         // prove. It is rebuilt when the daemon generation moved -- a restarted daemon
@@ -524,7 +535,11 @@ impl ThreadDelegation {
         // A stale binding after a restart is exactly what `prepare` fixes, so a
         // failure here is reported but the host is kept: the next turn retries
         // against the same root rather than rebuilding from scratch.
-        host.prepare(turn_id)?;
+        // The prepare's own operation id is per-attempt for the same reason as the
+        // attach above: the daemon de-duplicates a replayed commit by
+        // `(root, operation_id)`, so a turn that legitimately establishes twice must
+        // not present the same id twice.
+        host.prepare(&format!("{turn_id}:{}", uuid::Uuid::new_v4()))?;
         let turn = host.begin_turn(turn_id)?;
         // Register *before* the tools exist. The durable `starting` row is what
         // keeps the next driver honest if this process dies mid-turn: without it a
