@@ -4,6 +4,7 @@ import {
   COLUMN_ORDER,
   COLUMN_TITLES,
   boardColumns,
+  parseMergeBlock,
   toCards,
 } from "./kanbanColumns";
 
@@ -146,5 +147,98 @@ describe("boardColumns", () => {
       ["doing", "done", "needDecision", "queued"].sort(),
     );
     expect(columns.queued).toEqual([]);
+  });
+});
+
+describe("parseMergeBlock", () => {
+  it("没有 merge_attempt 也没有阻塞原因时返回 null", () => {
+    expect(parseMergeBlock({ cards: [] })).toBeNull();
+    expect(parseMergeBlock({ cards: [], merge_attempt: null })).toBeNull();
+    expect(
+      parseMergeBlock({ cards: [], merge_blocked_reason: null }),
+    ).toBeNull();
+    expect(parseMergeBlock(null)).toBeNull();
+    expect(parseMergeBlock("nope")).toBeNull();
+  });
+
+  it("进行中的合并（pending / accepted）不是阻塞", () => {
+    for (const phase of ["pending", "accepted"]) {
+      expect(
+        parseMergeBlock({
+          merge_attempt: { phase, card_id: "c1", action_id: "a1" },
+        }),
+      ).toBeNull();
+    }
+  });
+
+  it("uncertain 时给出可解锁的坐标与原因", () => {
+    expect(
+      parseMergeBlock({
+        merge_attempt: {
+          phase: "uncertain",
+          card_id: "c1",
+          action_id: "act-1",
+          thread_id: "t-1",
+          reason: "merge session unloaded while main repo still has MERGE_HEAD",
+        },
+      }),
+    ).toEqual({
+      kind: "uncertain",
+      cardId: "c1",
+      actionId: "act-1",
+      threadId: "t-1",
+      reason: "merge session unloaded while main repo still has MERGE_HEAD",
+    });
+  });
+
+  it("uncertain 但缺 card_id 或 action_id 时退化为 null（不能交半个坐标出去）", () => {
+    expect(
+      parseMergeBlock({
+        merge_attempt: { phase: "uncertain", action_id: "a1" },
+      }),
+    ).toBeNull();
+    expect(
+      parseMergeBlock({ merge_attempt: { phase: "uncertain", card_id: "c1" } }),
+    ).toBeNull();
+    expect(
+      parseMergeBlock({
+        merge_attempt: { phase: "uncertain", card_id: "  ", action_id: "a1" },
+      }),
+    ).toBeNull();
+  });
+
+  it("uncertain 没有 reason / thread_id 时两个字段都缺省，不写空串", () => {
+    const block = parseMergeBlock({
+      merge_attempt: { phase: "uncertain", card_id: "c1", action_id: "a1" },
+    });
+    expect(block).toEqual({
+      kind: "uncertain",
+      cardId: "c1",
+      actionId: "a1",
+      threadId: undefined,
+      reason: undefined,
+    });
+  });
+
+  it("merge_blocked_reason 给出不可自动处理的 corrupt", () => {
+    expect(
+      parseMergeBlock({
+        merge_blocked_reason: "the merge attempt record is corrupt",
+      }),
+    ).toEqual({
+      kind: "corrupt",
+      reason: "the merge attempt record is corrupt",
+    });
+    // 空白字符串不算阻塞。
+    expect(parseMergeBlock({ merge_blocked_reason: "   " })).toBeNull();
+  });
+
+  it("两者同时出现时优先给可解锁的 uncertain", () => {
+    expect(
+      parseMergeBlock({
+        merge_attempt: { phase: "uncertain", card_id: "c1", action_id: "a1" },
+        merge_blocked_reason: "an orphan holder is still on disk",
+      })?.kind,
+    ).toBe("uncertain");
   });
 });

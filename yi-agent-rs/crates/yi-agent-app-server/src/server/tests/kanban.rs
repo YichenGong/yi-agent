@@ -318,6 +318,206 @@ async fn merge_cancel_forwards_merge_cancel_and_relays_the_answer() {
     h.shutdown().await;
 }
 
+/// 完整的 RPC 分派：`kanban/mergeRecover` 必须把 `merge_recover` 送到看板，
+/// 且带上 `target_state`（有就给、没有就整条不写）。
+///
+/// 「没有就整条不写」是这条用例的重点：看板要靠 **字段缺失** 区分「调用方没给
+/// 结论」（卡仍 Running 时必须拒绝）与「给了个空值」。若这里写成 `null`，
+/// 那张仍在跑的卡就会被当成「人已经决定过了」。
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_recover_forwards_merge_recover_with_and_without_a_target_state() {
+    // 有 targetState：原样送 `target_state`。
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"status":"recovered","card_id":"card-1","action_id":"act-1","card_state":"done"}}"#,
+    );
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/mergeRecover",
+            "params": {
+                "project": project_dir,
+                "cardId": "card-1",
+                "actionId": "act-1",
+                "targetState": "done",
+            },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+    let frame = board.received();
+    assert_eq!(
+        frame["method"], "merge_recover",
+        "the RPC name must be translated to the board's method: {frame}"
+    );
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({
+            "card_id": "card-1",
+            "action_id": "act-1",
+            "target_state": "done",
+        }),
+        "the board must receive snake_case params: {frame}"
+    );
+    assert!(v.get("error").is_none(), "the recovery must succeed: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({
+            "status": "recovered",
+            "card_id": "card-1",
+            "action_id": "act-1",
+            "card_state": "done",
+        }),
+        "the board's answer must be relayed verbatim: {v}"
+    );
+    h.shutdown().await;
+
+    // 无 targetState：`target_state` 必须完全不出现。
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"status":"recovered","card_id":"card-2","action_id":"act-2","card_state":null}}"#,
+    );
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/mergeRecover",
+            "params": { "project": project_dir, "cardId": "card-2", "actionId": "act-2" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+    let frame = board.received();
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({ "card_id": "card-2", "action_id": "act-2" }),
+        "an absent targetState must not be forwarded as null: {frame}"
+    );
+    let params = frame["params"].as_object().expect("params is an object");
+    assert!(
+        !params.contains_key("target_state"),
+        "an absent targetState must leave the key out entirely: {frame}"
+    );
+    assert!(v.get("error").is_none(), "the recovery must succeed: {v}");
+    h.shutdown().await;
+}
+
+/// `kanban/mergeRecover` 的参数与项目门禁：缺一项、给了非法 `targetState`、
+/// 或项目没登记，都必须在**碰 socket 之前**拒绝。
+///
+/// 不做「先连上再让看板报错」：一个写操作不该为一次注定被拒的调用去探测进程。
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_recover_refuses_bad_params_and_unknown_projects_before_connecting() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let socket = write_manifest_with_socket(&project_dir);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    let cases = [
+        (
+            10u64,
+            serde_json::json!({ "cardId": "c1", "actionId": "a1" }),
+            "`project` is required",
+        ),
+        (
+            11,
+            serde_json::json!({ "project": project_dir, "actionId": "a1" }),
+            "`cardId` is required",
+        ),
+        (
+            12,
+            serde_json::json!({ "project": project_dir, "cardId": "c1" }),
+            "`actionId` is required",
+        ),
+        (
+            13,
+            serde_json::json!({ "project": project_dir, "cardId": "   ", "actionId": "a1" }),
+            "`cardId` is required",
+        ),
+    ];
+    for (id, params, expected) in cases {
+        h.send(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "kanban/mergeRecover",
+                "params": params,
+            })
+            .to_string(),
+        )
+        .await;
+        let v = read_response(&mut h, id).await;
+        assert_eq!(
+            v["error"]["code"], -32602,
+            "missing fields must be invalid_params (id {id}): {v}"
+        );
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(expected),
+            "the error must explain what is missing (id {id}): {v}"
+        );
+    }
+
+    // 非法 targetState：只接受 done / needs_you。
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "kanban/mergeRecover",
+            "params": {
+                "project": project_dir, "cardId": "c1", "actionId": "a1",
+                "targetState": "awaiting_merge",
+            },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 20).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("done") && message.contains("needs_you"),
+        "the error must name both valid targets: {v}"
+    );
+
+    // 未登记项目：拒绝，且错误里点名它。
+    let unknown_dir = tempfile::tempdir().unwrap();
+    let unknown = unknown_dir.path().canonicalize().unwrap();
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "kanban/mergeRecover",
+            "params": { "project": unknown, "cardId": "c1", "actionId": "a1" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 21).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("未知项目"), "{v}");
+
+    // 以上每一步都必须在连 socket 之前被拒。
+    assert!(
+        listener.accept().is_err(),
+        "a rejected request must never touch the board socket"
+    );
+
+    h.shutdown().await;
+}
+
 /// 开关关着时这两个方法必须直接拒绝，**根本不连 socket**。
 ///
 /// 用非阻塞 `accept` 证明没有连接挂上来：一次「不该发生的写操作」连探测都不该

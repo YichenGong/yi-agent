@@ -52,6 +52,13 @@ pub struct MergeAttemptRecord {
     pub phase: MergePhase,
     /// 卡片入队时刻。退回队列时用它**保留原顺位**。
     pub merge_queued_at: Option<DateTime<Local>>,
+    /// 为什么这条记录停在 `Uncertain`。没有原因就是 `None`（旧版记录读出来也是
+    /// `None`）；有原因时它会一直跟着记录，供 `list` 与桌面端直接展示。
+    ///
+    /// `skip_serializing_if` 让「没有原因」不写进 JSON：v1 记录的字节形状在
+    /// 绝大多数情况下保持不变，升级不会把每条旧记录改写成新格式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 fn attempt_path(state_dir: &Path) -> PathBuf {
@@ -287,6 +294,13 @@ pub enum StartupCheck {
     /// 所以它不该被降级：新 daemon 可以接管它，等卡片收尾且会话 `alive && idle`
     /// 再放门（接管 `merge.lock` 由调用方完成）。
     Adopted(MergeAttemptRecord),
+    /// 一条停在 `Pending` 的记录：动作**可能**已经交出去了，也可能没有。
+    ///
+    /// 本模块不做结论——「能不能自动收敛」取决于卡片是否已收尾、主仓库是否
+    /// 干净，而这两份上下文只在 [`crate::service::BoardService`] 手里。所以这里
+    /// 原样把记录交出去，且**不落盘**：服务层判断成功后要能 CAS 删掉这条
+    /// `Pending`，若我们提前改写成 `Uncertain`，`clear_if_matches` 就再也对不上。
+    Pending(MergeAttemptRecord),
     /// 无法自动结算，本项目所有合并继续阻塞。原因给人和日志看。
     Blocked(String),
 }
@@ -300,7 +314,8 @@ pub enum StartupCheck {
 /// 分支顺序是契约的一部分：
 ///
 /// 1. 先读记录。坏读**报错**——绝不能当成「没有记录」，那等于放行第二个合并。
-/// 2. `Pending`：动作可能已经交出，也可能没有。降级为 `Uncertain` 并阻塞。
+/// 2. `Pending`：动作可能已经交出，也可能没有。**原样交给服务层**决策，
+///    由它结合卡片状态与主仓库 git 状态判断能否自动收敛（见 [`StartupCheck::Pending`]）。
 /// 3. `Uncertain`：保持原样，阻塞。
 /// 4. `Accepted`：原样交给调用方接管（`read` 已校验它必带非空 `thread_id`）。
 /// 5. 只有在**完全没有记录**时才看 holder：旧版留下的孤儿 holder 同样阻塞。
@@ -309,16 +324,7 @@ pub enum StartupCheck {
 pub fn inspect_on_startup(state_dir: &Path) -> Result<StartupCheck, String> {
     match read(state_dir)? {
         Some(record) if record.phase == MergePhase::Pending => {
-            let uncertain = MergeAttemptRecord {
-                phase: MergePhase::Uncertain,
-                ..record
-            };
-            save(state_dir, &uncertain)?;
-            return Ok(StartupCheck::Blocked(format!(
-                "a merge attempt for {} was still pending when the plugin restarted \
-                 (action {}); merges are blocked until it is confirmed by hand",
-                uncertain.card_id, uncertain.action_id
-            )));
+            return Ok(StartupCheck::Pending(record));
         }
         Some(record) if record.phase == MergePhase::Uncertain => {
             return Ok(StartupCheck::Blocked(format!(
@@ -358,6 +364,7 @@ mod tests {
             expected_workdir: PathBuf::from("/tmp/project/card-1"),
             phase,
             merge_queued_at: Local.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).single(),
+            reason: None,
         }
     }
 
@@ -532,15 +539,44 @@ mod tests {
         assert_eq!(read(dir.path()).unwrap(), Some(accepted));
     }
 
+    /// `Pending` 不再由本模块直接降级：它把记录原样交给 `BoardService` 决策
+    /// （那个层才有 `project_root` 与 `board.json` 上下文）。这里必须**不落盘**，
+    /// 否则服务层没有机会判断「卡片已收尾 + 主仓库干净」而自动收敛。
     #[test]
-    fn startup_inspection_marks_pending_as_uncertain_and_blocks() {
+    fn startup_inspection_returns_pending_record_for_service_decision() {
         let dir = tempfile::tempdir().unwrap();
-        save(dir.path(), &record(MergePhase::Pending)).unwrap();
-
+        let saved = record(MergePhase::Pending);
+        save(dir.path(), &saved).unwrap();
         let outcome = inspect_on_startup(dir.path()).unwrap();
-        assert!(matches!(outcome, StartupCheck::Blocked(_)));
-        let on_disk = read(dir.path()).unwrap().unwrap();
-        assert_eq!(on_disk.phase, MergePhase::Uncertain);
+        assert_eq!(outcome, StartupCheck::Pending(saved.clone()));
+        assert_eq!(
+            read(dir.path()).unwrap(),
+            Some(saved),
+            "PENDING must be left on disk for the service layer to settle"
+        );
+    }
+
+    /// 旧版 v1 记录没有 `reason` 字段：必须无损反序列化为 `None`，
+    /// 否则升级后每条历史记录都会读坏、把项目永久锁死。
+    #[test]
+    fn v1_record_without_reason_deserializes_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_v1 = serde_json::json!({
+            "version": ATTEMPT_VERSION,
+            "action_id": "action-1",
+            "card_id": "card-1",
+            "thread_id": "thread-1",
+            "expected_workdir": "/tmp/project/card-1",
+            "phase": "uncertain",
+            "merge_queued_at": null
+        });
+        std::fs::write(
+            dir.path().join(ATTEMPT_FILE),
+            serde_json::to_vec(&legacy_v1).unwrap(),
+        )
+        .unwrap();
+        let loaded = read(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.reason, None);
     }
 
     #[test]

@@ -34,7 +34,9 @@ import {
   COLUMN_ORDER,
   COLUMN_TITLES,
   type KanbanCard,
+  type KanbanMergeBlock,
   boardColumns,
+  parseMergeBlock,
   toCards,
 } from "../lib/kanbanColumns";
 import type { RpcCall } from "../lib/rpcCall";
@@ -66,6 +68,113 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
+/** 一次在线解锁可能需要的两种结论：卡仍 `running` 时必须二选一。 */
+type RecoverTarget = "done" | "needs_you";
+
+/**
+ * 顶部「合并待确认 / 合并状态异常」提示条（spec §3.4 C）。
+ *
+ * 它**独立于四列**：被卡住的那张卡可能已经归档或被删掉，四列里根本没有它，
+ * 但合并队列仍然停着——把入口绑在卡片上等于让人无处可点。
+ */
+function MergeBlockBanner({
+  block,
+  card,
+  recovering,
+  onOpenThread,
+  onRecover,
+}: {
+  block: KanbanMergeBlock;
+  /** 看板里能找得到的那张卡；找不到就是 `undefined`（已归档 / 已删）。 */
+  card: KanbanCard | undefined;
+  recovering: boolean;
+  onOpenThread?: (threadId: string) => void;
+  onRecover: (
+    block: Extract<KanbanMergeBlock, { kind: "uncertain" }>,
+    targetState?: RecoverTarget,
+  ) => void;
+}) {
+  const buttonClass =
+    "shrink-0 rounded border border-line px-2 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60";
+  const secondaryClass =
+    "shrink-0 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-raised hover:text-fg";
+
+  if (block.kind === "corrupt") {
+    return (
+      <div className="space-y-1 rounded border border-line bg-raised/60 px-2.5 py-2">
+        <p className="text-xs font-medium text-fg">合并状态异常</p>
+        <p className="break-all text-[11px] text-fg-muted">{block.reason}</p>
+        <p className="text-[11px] text-fg-muted">
+          盘上的合并记录无法读取，无法在线清理。请先确认没有合并进程在运行，
+          再检查项目的合并状态文件（需要人工处理，界面不会替你删除）。
+        </p>
+      </div>
+    );
+  }
+
+  // 卡片仍在跑：解锁前必须替它定一个结局，否则等于让界面替模型编结论。
+  const running = card?.state === "running";
+  const threadId = block.threadId;
+  return (
+    <div
+      role="status"
+      className="space-y-1 rounded border border-line bg-raised/60 px-2.5 py-2"
+    >
+      <div className="flex items-baseline justify-between gap-2">
+        <p className="truncate text-xs font-medium text-fg">
+          合并待确认
+          <span className="ml-1.5 font-normal text-fg-muted">
+            {card?.title ?? block.cardId}
+          </span>
+        </p>
+        {threadId && onOpenThread && (
+          <button
+            type="button"
+            onClick={() => onOpenThread(threadId)}
+            className={secondaryClass}
+          >
+            打开会话
+          </button>
+        )}
+      </div>
+      <p className="break-all text-[11px] text-fg-muted">
+        {block.reason ??
+          "上次合并在重启或异常中断后未能自动确认，合并队列已暂停。"}
+      </p>
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
+        {running ? (
+          <>
+            <button
+              type="button"
+              disabled={recovering}
+              onClick={() => onRecover(block, "needs_you")}
+              className={buttonClass}
+            >
+              {recovering ? "解锁中…" : "转为待处理并解锁"}
+            </button>
+            <button
+              type="button"
+              disabled={recovering}
+              onClick={() => onRecover(block, "done")}
+              className={buttonClass}
+            >
+              {recovering ? "解锁中…" : "标为已完成并解锁"}
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={recovering}
+            onClick={() => onRecover(block)}
+            className={buttonClass}
+          >
+            {recovering ? "解锁中…" : "确认并解锁"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
 export function ProjectKanban({
   enabled,
   paused = false,
@@ -100,6 +209,8 @@ export function ProjectKanban({
   );
   /** 局部错误条。刻意不走 `setCurrentError`：它不是整页故障。 */
   const [actionError, setActionError] = useState<string | null>(null);
+  /** 一次在线解锁正在进行：挡住重复点击。 */
+  const [recovering, setRecovering] = useState(false);
 
   /**
    * 当前绑定的项目。异步应答回来时用它校验「项目还没被切走」——否则 A 项目的
@@ -112,6 +223,7 @@ export function ProjectKanban({
   useEffect(() => {
     setPendingCards({});
     setActionError(null);
+    setRecovering(false);
   }, [project]);
 
   // 看板开关关掉时也清一遍，避免开关重开后先闪一条旧错误。
@@ -119,6 +231,7 @@ export function ProjectKanban({
     if (!enabled) {
       setPendingCards({});
       setActionError(null);
+      setRecovering(false);
     }
   }, [enabled]);
 
@@ -195,13 +308,57 @@ export function ProjectKanban({
     [runAction],
   );
 
+  /** 顶层的「合并被卡住」视图：`uncertain` 可在线解锁，`corrupt` 只能解释。 */
+  const mergeBlock = useMemo(
+    () => parseMergeBlock(displayBoard),
+    [displayBoard],
+  );
+
+  /**
+   * 在线解锁一条 `uncertain` 的合并。卡片仍 `running` 时必须带结论（`done` /
+   * `needs_you`），否则不带 `targetState`。
+   *
+   * 成功后立刻 `refresh()`：记录被删掉了，界面再显示「合并待确认」就是撒谎。
+   * 失败时同样重读——典型失败原因是主仓库还有 `MERGE_HEAD`，而那句错误本身
+   * 才是用户该看到的，板面不必停在旧状态。
+   */
+  const handleMergeRecover = useCallback(
+    async (
+      block: Extract<KanbanMergeBlock, { kind: "uncertain" }>,
+      targetState?: "done" | "needs_you",
+    ) => {
+      if (recovering) return;
+      const boundProject = project;
+      setRecovering(true);
+      try {
+        await call("kanban/mergeRecover", {
+          project: boundProject,
+          cardId: block.cardId,
+          actionId: block.actionId,
+          ...(targetState === undefined ? {} : { targetState }),
+        });
+        if (projectRef.current !== boundProject) return;
+        setActionError(null);
+        refresh();
+      } catch (error) {
+        if (projectRef.current !== boundProject) return;
+        setActionError(errorText(error));
+        refresh();
+      } finally {
+        if (projectRef.current === boundProject) setRecovering(false);
+      }
+    },
+    [call, project, recovering, refresh],
+  );
+
   /**
    * 已有一张卡在合并或已在队列里时，合并要排队：按钮改说「加入合并队列」。
-   * 计算的是**整块板**，不只是当前列——队列是全局的。
+   * 计算的是**整块板**，不只是当前列——队列是全局的。合并被卡住（`uncertain`
+   * / `corrupt`）时也算「忙」：此时队列已经暂停，别的卡按钮不该说「合并」。
    */
-  const mergeBusy = cards.some(
-    (card) => card.merging || card.state === "merge_queued",
-  );
+  const mergeBusy =
+    mergeBlock !== null ||
+    cards.some((card) => card.merging || card.state === "merge_queued");
 
   if (!enabled) return null;
 
@@ -209,6 +366,14 @@ export function ProjectKanban({
     payload?.state === "unavailable" ? payload : null;
   const reason = unavailable?.reason;
 
+  /**
+   * 被卡住的那张卡（如果能找到）。找不到不代表不用解锁：卡可能已经归档，
+   * 但合并队列仍然停着，所以提示条本身不依赖它存在。
+   */
+  const blockedCard =
+    mergeBlock !== null && mergeBlock.kind === "uncertain"
+      ? cards.find((card) => card.id === mergeBlock.cardId)
+      : undefined;
   const renderCardActions = (card: KanbanCard) => {
     const pending = pendingCards[card.id];
 
@@ -356,6 +521,15 @@ export function ProjectKanban({
                   ×
                 </button>
               </div>
+            )}
+            {mergeBlock !== null && (
+              <MergeBlockBanner
+                block={mergeBlock}
+                card={blockedCard}
+                recovering={recovering}
+                onOpenThread={onOpenThread}
+                onRecover={handleMergeRecover}
+              />
             )}
             <div className="grid grid-cols-4 gap-3">
               {COLUMN_ORDER.map((column) => (

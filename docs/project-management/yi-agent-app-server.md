@@ -385,4 +385,5 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
   只是不应答，误判会永久停掉推送）。判据：`cargo test -p yi-agent-app-server --lib
   server::watchers`（6 passed，含 `a_children_watch_stops_itself_when_the_daemon_socket_is_already_gone`、
   `only_a_failure_that_never_reached_the_daemon_counts_as_gone`；两条均经变异验证红/绿）。
+- [x] **`kanban/mergeRecover` RPC** — 宿主侧新增一条 `Scope::Control` 只读转写臂，把前端的「确认并解锁」转发到看板 `merge_recover`：校验非空 `project` / `cardId` / `actionId`、确认项目已登记、`targetState` 只接受 `done` / `needs_you`，然后透传；看板不在线时报 `no running plugin answered`，与其它看板写操作一致。前端据此在线解掉卡住的合并，而不是让用户去命令行跑离线恢复。判据：`cd yi-agent-rs && cargo test -p yi-agent-app-server --lib kanban`（含 `kanban/mergeRecover` 的权限、未登记项目、转发与开关关闭用例）— [设计](../superpowers/specs/2026-11-28-kanban-merge-uncertain-ux-design.md)、[计划](../superpowers/plans/2026-11-28-kanban-merge-uncertain-ux.md)。实现：`crates/yi-agent-app-server/src/rpc/kanban.rs:324`
 

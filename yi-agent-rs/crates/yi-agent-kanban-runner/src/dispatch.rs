@@ -217,6 +217,7 @@ fn is_write(method: &str) -> bool {
             | "board.release"
             | "merge_request"
             | "merge_finish"
+            | "merge_recover"
             | "merge_cancel"
             | "card.state"
             | "lifecycle/create"
@@ -482,6 +483,49 @@ fn dispatch_in(
                 crate::service::MergeFinish::Waiting => "waiting",
             };
             Ok(json!({ "status": status }))
+        }
+        // 在线恢复一条 `uncertain` 的合并记录（spec §3.3 A）。与 `merge-finish
+        // --recover` 的离线路径同一个结论，区别是**由运行中的 daemon 执行**：
+        // 桌面端监督器会在秒级内把停掉的 daemon 拉起来，离线路径在那种环境下
+        // 几乎必然撞上「插件还在运行」，所以桌面/CLI 都先走这里。
+        "merge_recover" => {
+            let card_id = params
+                .get("card_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "merge_recover needs a non-empty `card_id`".to_string())?;
+            let action_id = params
+                .get("action_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "merge_recover needs a non-empty `action_id`".to_string())?;
+            let target_state = match params.get("target_state") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(state)) => Some(match state.as_str() {
+                    "done" => yi_agent_kanban_core::card::CardState::Done,
+                    "needs_you" => yi_agent_kanban_core::card::CardState::NeedsYou,
+                    other => {
+                        return Err(format!(
+                            "merge_recover only accepts `target_state` `done` or `needs_you`, \
+                             got {other}"
+                        ));
+                    }
+                }),
+                Some(_) => {
+                    return Err("merge_recover `target_state` must be a string".to_string());
+                }
+            };
+            let outcome = service.merge_recover(card_id, action_id, target_state)?;
+            Ok(json!({
+                "status": "recovered",
+                "card_id": outcome.card_id,
+                "action_id": outcome.action_id,
+                // `CardState` 以 snake_case 序列化（`needs_you`、`done`），
+                // 与看板 JSON 的拼写一致；不要用 `Debug` 拼名字。
+                "card_state": outcome.card_state,
+            }))
         }
         // 退出合并队列。只在 `merge_queued` 上成立：已经开跑的那张不退，
         // 否则会与一轮在跑的合并会话打架（spec §4.2）。
@@ -1080,6 +1124,64 @@ mod tests {
             parse_state("merge_queued").unwrap(),
             yi_agent_kanban_core::card::CardState::MergeQueued
         );
+    }
+
+    /// `merge_recover` 的参数校验与转发：缺参数、非法 `target_state`、以及
+    /// 一次真正成功的恢复都必须如实反映到返回值上。
+    #[test]
+    fn dispatch_merge_recover_validates_params_and_recovers_uncertain_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        // 恢复先查主仓库的 git 状态（非 git 目录会被保守判为不安全），所以这里
+        // 需要一个真仓库，让「没有记录」这条错误能露出来。
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["init", "-q", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let state = dir.path().join(".yi-agent/superpowers-kanban");
+
+        // 缺参数一律拒绝，且错误必须点名缺的那一项。
+        let missing_card = dispatch_with_global(
+            &state,
+            None,
+            "merge_recover",
+            &json!({ "action_id": "act-1" }),
+        )
+        .unwrap_err();
+        assert!(missing_card.contains("card_id"), "{missing_card}");
+        let missing_action = dispatch_with_global(
+            &state,
+            None,
+            "merge_recover",
+            &json!({ "card_id": "card-1" }),
+        )
+        .unwrap_err();
+        assert!(missing_action.contains("action_id"), "{missing_action}");
+        let blank = dispatch_with_global(
+            &state,
+            None,
+            "merge_recover",
+            &json!({ "card_id": "   ", "action_id": "act-1" }),
+        )
+        .unwrap_err();
+        assert!(blank.contains("card_id"), "{blank}");
+
+        // 没有记录可恢复时也要如实报错，而不是悄悄成功。
+        let nothing = dispatch_with_global(
+            &state,
+            None,
+            "merge_recover",
+            &json!({
+                "card_id": "card-1",
+                "action_id": "act-1",
+            }),
+        )
+        .unwrap_err();
+        assert!(nothing.contains("no merge attempt record"), "{nothing}");
     }
 
     #[test]

@@ -29,6 +29,18 @@ use yi_agent_kanban_core::switch::{
 use yi_agent_kanban_runner::client::BoardDaemon;
 use yi_agent_kanban_runner::service::BoardService;
 
+/// `merge-finish --recover` 的三个参数。
+///
+/// `ack_stopped` 由离线路径强制校验（它要确认插件进程确实停了）；在线路径
+/// 不需要它——daemon 自己在跑，正是「不要求人停进程」的那条路。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoverArgs {
+    action_id: String,
+    ack_stopped: bool,
+    /// `--state done|needs_you`：卡片仍 `Running` 时必须二选一。
+    target_state: Option<String>,
+}
+
 #[derive(Debug)]
 struct Args {
     /// supervisor 清单仍传 `--runtime-dir`，所以 CLI 必须继续接受它；但插件已不再
@@ -162,9 +174,13 @@ enum Subcommand {
     MergeFinish {
         state_dir: PathBuf,
         card_id: String,
-        /// 离线人工恢复一条未结算的合并记录。必须与 `--attempt`、`--ack-stopped`
+        /// 人工恢复一条未结算的合并记录。必须与 `--attempt`、`--ack-stopped`
         /// 一起用；普通调用绝不走这条路。
-        recover: Option<(String, bool)>,
+        ///
+        /// 第三个字段是 `--state`：只对「卡片仍 `Running`」的那一次恢复有意
+        /// 意义——不给出结论就不许替它决定。`daemon` 在跑时送在线恢复，不在
+        /// 时才退回离线路径。
+        recover: Option<RecoverArgs>,
     },
     /// 退出合并队列。只在 `merge_queued` 上成立——已经开跑的合并不能退。
     MergeCancel {
@@ -197,7 +213,7 @@ const USAGE: &str =
   add-merge      <source> [--base <ref>] [--state-dir <d>]
   merge-request <card-id> [--state-dir <d>]
   merge-finish  <card-id> [--state-dir <d>]
-  merge-finish  <card-id> --recover --attempt <action-id> --ack-stopped --state-dir <d>
+  merge-finish  <card-id> --recover --attempt <action-id> [--ack-stopped] [--state done|needs_you] [--state-dir <d>]
   merge-cancel  <card-id> [--state-dir <d>]
   done          <card-id> [--state-dir <d>]
   state         <card-id> <state> [--detail <t>] | --self <state> [--detail <t>] [--state-dir <d>]
@@ -394,6 +410,7 @@ where
             let mut recover = false;
             let mut attempt = None;
             let mut ack_stopped = false;
+            let mut target_state = None;
             if verb == "merge-finish" {
                 let mut kept = Vec::new();
                 let mut tokens = rest.into_iter();
@@ -407,6 +424,17 @@ where
                                 .ok_or_else(|| "--attempt needs an action id".to_string())?;
                             attempt = Some(value);
                         }
+                        "--state" => {
+                            let value = tokens
+                                .next()
+                                .ok_or_else(|| "--state needs `done` or `needs_you`".to_string())?;
+                            if !matches!(value.as_str(), "done" | "needs_you") {
+                                return Err(format!(
+                                    "--state only accepts `done` or `needs_you`, got {value}"
+                                ));
+                            }
+                            target_state = Some(value);
+                        }
                         _ => kept.push(token),
                     }
                 }
@@ -419,17 +447,22 @@ where
             if let Some(extra) = rest.next() {
                 return Err(format!("{verb} takes one card id, got an extra: {extra}"));
             }
-            if !recover && (attempt.is_some() || ack_stopped) {
+            if !recover && (attempt.is_some() || ack_stopped || target_state.is_some()) {
                 return Err(
-                    "--attempt and --ack-stopped are only meaningful with --recover".to_string(),
+                    "--attempt, --ack-stopped and --state are only meaningful with --recover"
+                        .to_string(),
                 );
             }
             let recover = if recover {
                 let action_id = attempt.ok_or_else(|| {
                     "merge-finish --recover needs --attempt <action-id>".to_string()
                 })?;
-                // `--ack-stopped` 缺省为 false，由恢复函数再拒一次（双保险）。
-                Some((action_id, ack_stopped))
+                Some(RecoverArgs {
+                    action_id,
+                    // `--ack-stopped` 缺省为 false，由离线恢复函数再拒一次（双保险）。
+                    ack_stopped,
+                    target_state,
+                })
             } else {
                 None
             };
@@ -992,6 +1025,138 @@ fn command_merge_request(state_dir: &std::path::Path, card_id: &str) -> Result<S
 /// 它**不**判断合并成没成——那要你自己看 git（例如
 /// `git merge-base --is-ancestor <source> <base>`），然后
 /// `superpowers-kanban state <card> done`。
+/// 向运行中的 daemon 发一条 `plugin.query`，读回一行应答。
+///
+/// 回 `None` 表示**确定没有 daemon 在听**（socket 不存在或拒绝连接）；这正是
+/// 退回离线路径的唯一凭据。其它错误（连上了却不说话、回帧坏了）一律回
+/// `Some(Err)`，因为那时「有没有执行」不可知，静默改走离线路径会把一次已经
+/// 发生的恢复重做一遍。
+fn query_live_daemon(
+    state_dir: &std::path::Path,
+    method: &str,
+    params: &serde_json::Value,
+) -> Option<Result<serde_json::Value, String>> {
+    use std::io::{BufRead, BufReader, Write};
+
+    let socket = match yi_agent_kanban_ipc::server::socket_path(state_dir) {
+        Ok(socket) => socket,
+        // 解析不出地址只可能是配置错误，不是「daemon 恰好不在」。
+        Err(error) => return Some(Err(format!("could not resolve the query socket: {error}"))),
+    };
+    let mut stream = match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return None;
+        }
+        Err(error) => {
+            return Some(Err(format!(
+                "could not connect to the plugin at {}: {error}",
+                socket.display()
+            )));
+        }
+    };
+    // 有界应答：daemon 卡住时不该让 CLI 永远挂着。
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let request = serde_json::json!({ "type": "plugin.query", "method": method, "params": params });
+    if let Err(error) = writeln!(stream, "{request}") {
+        return Some(Err(format!("could not send the query: {error}")));
+    }
+    if let Err(error) = stream.flush() {
+        return Some(Err(format!("could not flush the query: {error}")));
+    }
+    let mut line = String::new();
+    match BufReader::new(stream).read_line(&mut line) {
+        Ok(0) => Some(Err(
+            "the plugin closed the connection without answering".to_string()
+        )),
+        Ok(_) => Some(decode_query_reply(&line)),
+        Err(error) => Some(Err(format!("could not read the plugin's reply: {error}"))),
+    }
+}
+
+/// 把一行 `plugin.result` / `plugin.error` 解成 `Result<Value, String>`。
+fn decode_query_reply(line: &str) -> Result<serde_json::Value, String> {
+    let reply: serde_json::Value = serde_json::from_str(line.trim())
+        .map_err(|error| format!("malformed reply from the plugin: {error}"))?;
+    match reply.get("type").and_then(serde_json::Value::as_str) {
+        Some("plugin.result") => Ok(reply
+            .get("value")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)),
+        Some("plugin.error") => Err(reply
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the plugin reported an error")
+            .to_string()),
+        other => Err(format!("unexpected reply type from the plugin: {other:?}")),
+    }
+}
+
+/// `merge-finish --recover`：先问运行中的 daemon，连不上才退回离线路径。
+///
+/// 之所以在线优先：桌面端的监督器会在几百毫秒内把停掉的 daemon 拉起来，
+/// 「先停进程再恢复」在那种环境下几乎必然撞上「插件还在运行」。在线路径由
+/// daemon 自己在 `plugin.lock` 下完成，既不必停进程，也不会与重启抢跑。
+fn command_merge_recover(
+    state_dir: &std::path::Path,
+    card_id: &str,
+    args: &RecoverArgs,
+) -> Result<String, String> {
+    let mut params = serde_json::json!({
+        "card_id": card_id,
+        "action_id": args.action_id,
+    });
+    if let Some(target) = &args.target_state {
+        params["target_state"] = serde_json::Value::String(target.clone());
+    }
+    match query_live_daemon(state_dir, "merge_recover", &params) {
+        Some(Ok(value)) => Ok(format_recover_outcome(card_id, &value)),
+        // 连上了但出错：结论未知，不能改走离线重做一遍。
+        Some(Err(error)) => Err(error),
+        None => {
+            // 没有 daemon 在听：离线路径会自己校验 ack_stopped 与各种阻塞条件。
+            if let Some(target) = &args.target_state {
+                // 离线恢复不做状态迁移：卡片仍 `Running` 时先在离线路径上把结论
+                // 记下来，再交回给人确认，比在 `plugin.lock` 之外悄悄改状态安全。
+                return Err(format!(
+                    "no running plugin answered; `--state {target}` needs the online recovery \
+                     path. Start the plugin, or first decide the outcome with \
+                     `superpowers-kanban state {card_id} {target}` and then recover offline"
+                ));
+            }
+            yi_agent_kanban_runner::merge_attempt::recover_offline(
+                state_dir,
+                card_id,
+                &args.action_id,
+                args.ack_stopped,
+            )
+        }
+    }
+}
+
+/// 把 `merge_recover` 的 JSON 结果说成一句话。
+fn format_recover_outcome(card_id: &str, value: &serde_json::Value) -> String {
+    let action_id = value
+        .get("action_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match value.get("card_state").and_then(serde_json::Value::as_str) {
+        Some(state) => format!(
+            "recovered\nremoved the merge attempt record for {card_id} ({action_id}); \
+             the card is now {state}"
+        ),
+        None => format!(
+            "recovered\nremoved the merge attempt record for {card_id} ({action_id}); \
+             the card is no longer on the board"
+        ),
+    }
+}
+
 fn command_merge_finish(state_dir: &std::path::Path, card_id: &str) -> Result<String, String> {
     let value = yi_agent_kanban_runner::dispatch::dispatch(
         state_dir,
@@ -1198,14 +1363,7 @@ fn main() {
             card_id,
             recover,
         } => match recover {
-            Some((action_id, ack_stopped)) => {
-                yi_agent_kanban_runner::merge_attempt::recover_offline(
-                    &state_dir,
-                    &card_id,
-                    &action_id,
-                    ack_stopped,
-                )
-            }
+            Some(args) => command_merge_recover(&state_dir, &card_id, &args),
             None => command_merge_finish(&state_dir, &card_id),
         },
         Subcommand::MergeCancel { state_dir, card_id } => {
@@ -1476,10 +1634,11 @@ fn run_daemon(args: Args) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, Subcommand, command_add, command_add_merge, command_archive, command_done,
-        command_list, command_manifest, command_merge_request, command_prequeued, command_promote,
-        command_purge, command_set_switch, default_state_dir, effective_interval, manifest_json,
-        parse_subcommand, sweep_one_socket, sweep_stale_sockets,
+        Duration, RecoverArgs, Subcommand, command_add, command_add_merge, command_archive,
+        command_done, command_list, command_manifest, command_merge_recover, command_merge_request,
+        command_prequeued, command_promote, command_purge, command_set_switch, decode_query_reply,
+        default_state_dir, effective_interval, manifest_json, parse_subcommand, sweep_one_socket,
+        sweep_stale_sockets,
     };
     use yi_agent_kanban_core::switch::SwitchValue;
 
@@ -1828,6 +1987,7 @@ mod tests {
                 expected_workdir: std::path::PathBuf::from("/w/card-1"),
                 phase: MergePhase::Uncertain,
                 merge_queued_at: None,
+                reason: None,
             },
         )
         .unwrap();
@@ -2071,10 +2231,67 @@ mod tests {
                 "/s",
             ]),
             Ok(Subcommand::MergeFinish {
-                recover: Some((ref action_id, true)),
+                recover: Some(RecoverArgs {
+                    action_id: ref parsed,
+                    ack_stopped: true,
+                    target_state: None,
+                }),
                 ..
-            }) if action_id == "act-1"
+            }) if parsed == "act-1"
         ));
+        // `--state` 只接受 done / needs_you，且必须与 --recover 同用。
+        for (spelling, expected) in [("done", "done"), ("needs_you", "needs_you")] {
+            assert!(
+                matches!(
+                    parse(&[
+                        "merge-finish",
+                        "card-1",
+                        "--recover",
+                        "--attempt",
+                        "act-1",
+                        "--state",
+                        spelling,
+                        "--state-dir",
+                        "/s",
+                    ]),
+                    Ok(Subcommand::MergeFinish {
+                        recover: Some(RecoverArgs {
+                            target_state: Some(ref parsed),
+                            ..
+                        }),
+                        ..
+                    }) if parsed == expected
+                ),
+                "--state {spelling} must parse through"
+            );
+        }
+        assert!(
+            parse(&[
+                "merge-finish",
+                "card-1",
+                "--recover",
+                "--attempt",
+                "act-1",
+                "--state",
+                "awaiting_merge",
+                "--state-dir",
+                "/s",
+            ])
+            .is_err(),
+            "--state only accepts done or needs_you"
+        );
+        assert!(
+            parse(&[
+                "merge-finish",
+                "card-1",
+                "--state",
+                "done",
+                "--state-dir",
+                "/s"
+            ])
+            .is_err(),
+            "--state is only meaningful with --recover"
+        );
         // 普通 finish 不能被顺手带上恢复语义。
         assert!(matches!(
             parse(&["merge-finish", "card-1", "--state-dir", "/s"]),
@@ -2110,6 +2327,121 @@ mod tests {
         // 别的动词不吃这些开关。
         assert!(parse(&["merge-request", "card-1", "--recover"]).is_err());
         assert!(parse(&["merge-cancel", "card-1", "--ack-stopped"]).is_err());
+    }
+
+    /// 起一个只答一条的假插件 socket，回 `reply`，并把收到的请求行交回给测试。
+    fn serve_one_reply(
+        state_dir: &std::path::Path,
+        reply: serde_json::Value,
+    ) -> (std::path::PathBuf, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let socket = yi_agent_kanban_ipc::server::socket_path(state_dir)
+            .expect("temp state dir fits the socket path");
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut line).unwrap();
+                tx.send(line).unwrap();
+                let mut stream = stream;
+                writeln!(stream, "{reply}").unwrap();
+                let _ = stream.flush();
+            }
+        });
+        (socket, rx)
+    }
+
+    /// daemon 在跑时，`--recover` 必须走在线路径：把 `merge_recover` 发过去，
+    /// 并按回复报告结果，而不是去抢 `plugin.lock` 做离线恢复。
+    #[test]
+    fn recover_queries_the_live_daemon_instead_of_going_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_socket, requests) = serve_one_reply(
+            dir.path(),
+            serde_json::json!({
+                "type": "plugin.result",
+                "value": { "status": "recovered", "card_id": "card-1",
+                           "action_id": "act-1", "card_state": "needs_you" },
+            }),
+        );
+        let message = command_merge_recover(
+            dir.path(),
+            "card-1",
+            &RecoverArgs {
+                action_id: "act-1".to_string(),
+                // 在线路径不需要人先停进程，所以确认位可以不传。
+                ack_stopped: false,
+                target_state: Some("needs_you".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(message.contains("recovered"), "{message}");
+        assert!(message.contains("needs_you"), "{message}");
+
+        let line = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(request["type"], "plugin.query");
+        assert_eq!(request["method"], "merge_recover");
+        assert_eq!(request["params"]["card_id"], "card-1");
+        assert_eq!(request["params"]["action_id"], "act-1");
+        assert_eq!(request["params"]["target_state"], "needs_you");
+    }
+
+    /// 没有 daemon 在听时必须退回离线路径（它自己会拒掉没有 `--ack-stopped`
+    /// 的调用）。"连不上" 是唯一允许改走离线的证据。
+    #[test]
+    fn recover_falls_back_to_the_offline_path_when_no_daemon_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = command_merge_recover(
+            dir.path(),
+            "card-1",
+            &RecoverArgs {
+                action_id: "act-1".to_string(),
+                ack_stopped: false,
+                target_state: None,
+            },
+        )
+        .expect_err("offline recovery without an acknowledgement must be refused");
+        assert!(error.contains("ack-stopped"), "{error}");
+    }
+
+    /// `--state` 是状态迁移，离线路径不做：明确告诉调用方去起插件或先改状态。
+    #[test]
+    fn recover_offline_refuses_to_apply_a_target_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = command_merge_recover(
+            dir.path(),
+            "card-1",
+            &RecoverArgs {
+                action_id: "act-1".to_string(),
+                ack_stopped: true,
+                target_state: Some("done".to_string()),
+            },
+        )
+        .expect_err("offline recovery must not silently change the card state");
+        assert!(error.contains("online"), "{error}");
+        assert!(error.contains("state"), "{error}");
+    }
+
+    /// 应答帧的解码：`plugin.result` 取 `value`，`plugin.error` 取 `error`，
+    /// 其余一律报错。这是在线路径唯一读错就会「把失败当成功」的地方。
+    #[test]
+    fn decode_query_reply_reads_results_errors_and_rejects_unknown_frames() {
+        let ok = decode_query_reply(r#"{"type":"plugin.result","value":{"status":"recovered"}}"#)
+            .unwrap();
+        assert_eq!(ok["status"], "recovered");
+
+        let error = decode_query_reply(r#"{"type":"plugin.error","error":"boom"}"#).unwrap_err();
+        assert_eq!(error, "boom");
+
+        assert!(decode_query_reply(r#"{"type":"plugin.other"}"#).is_err());
+        assert!(decode_query_reply("not json").is_err());
     }
 
     #[test]

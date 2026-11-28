@@ -179,6 +179,83 @@ pub fn cleanup(wt: &BaseWorktree) {
         .output();
 }
 
+/// 主仓库是否正在执行 git 写入，或停在未完成事务（merge/rebase/cherry-pick/
+/// revert）里。
+///
+/// 这是「重启后能不能自动放门」的关键判据之一：会话没了不等于目标树一致，
+/// 只有主仓库确实没有未完成的 git 事务时，自动收敛才是安全的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetGitState {
+    Clean,
+    InProgress(Vec<&'static str>),
+}
+
+/// 「正在写入 / 停在事务中途」的标记。前四个覆盖 merge、rebase、cherry-pick、
+/// revert，`index.lock` 覆盖任何正在写索引的 git 进程。
+const IN_PROGRESS_GIT_MARKERS: [&str; 7] = [
+    "index.lock",
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+];
+
+/// 只读检查主仓库 `.git` 目录是否存在进行中的事务标记。
+///
+/// 用 `rev-parse --git-dir` 解析而不是直接拼 `project_root/.git`：后者在
+/// worktree / 子模块里是**指针文件**，拼出来的路径根本没有那些标记，于是
+/// 「不干净」会被误判成「干净」。探测失败一律返回 `Err`，调用方必须保守
+/// 视为不安全——宁可让人确认一次，也不能在可能在写树的 git 进程旁边放门。
+///
+/// 刻意**不**看 `git status` 是否干净：用户临时笔记、未跟踪文件都不代表合并
+/// 出了事，把它们当阻塞只会制造噪音。
+pub fn check_target_git_clean(project_root: &Path) -> Result<TargetGitState, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(project_root)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .map_err(|error| {
+            format!(
+                "failed to probe git dir in {}: {error}",
+                project_root.display()
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "git rev-parse --git-dir failed in {}: {stderr}",
+            project_root.display()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return Err(format!(
+            "git rev-parse --git-dir returned empty output in {}",
+            project_root.display()
+        ));
+    }
+    let git_dir = {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            project_root.join(path)
+        }
+    };
+    let found: Vec<&'static str> = IN_PROGRESS_GIT_MARKERS
+        .into_iter()
+        .filter(|marker| git_dir.join(marker).exists())
+        .collect();
+    if found.is_empty() {
+        Ok(TargetGitState::Clean)
+    } else {
+        Ok(TargetGitState::InProgress(found))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +366,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         repo(dir.path());
         assert!(!source_branch_exists(dir.path(), "kanban/nope"));
+    }
+
+    /// 主仓库 git 干净判据：非 git 目录必须报错（保守视为不安全），干净仓库返回
+    /// `Clean`，七种「有事务在进行 / 正在写入」的标记各自被识别出来。
+    #[test]
+    fn target_git_clean_reports_clean_in_progress_markers_and_non_git_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Non-git directory must return Err (conservatively unsafe).
+        assert!(check_target_git_clean(dir.path()).is_err());
+
+        // Initialize a real git repo.
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            check_target_git_clean(dir.path()).unwrap(),
+            TargetGitState::Clean
+        );
+
+        let git_dir = dir.path().join(".git");
+        for marker in [
+            "index.lock",
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ] {
+            let path = git_dir.join(marker);
+            std::fs::write(&path, b"marker").unwrap();
+            assert_eq!(
+                check_target_git_clean(dir.path()).unwrap(),
+                TargetGitState::InProgress(vec![marker]),
+                "marker {marker} must be detected"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+        for dir_marker in ["rebase-merge", "rebase-apply"] {
+            let path = git_dir.join(dir_marker);
+            std::fs::create_dir(&path).unwrap();
+            assert_eq!(
+                check_target_git_clean(dir.path()).unwrap(),
+                TargetGitState::InProgress(vec![dir_marker]),
+                "dir marker {dir_marker} must be detected"
+            );
+            std::fs::remove_dir(&path).unwrap();
+        }
+        assert_eq!(
+            check_target_git_clean(dir.path()).unwrap(),
+            TargetGitState::Clean
+        );
     }
 }

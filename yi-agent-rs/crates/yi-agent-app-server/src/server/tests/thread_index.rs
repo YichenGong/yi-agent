@@ -395,6 +395,7 @@ async fn unknown_method_returns_method_not_found() {
         ("kanban/board", Domain::Kanban),
         ("kanban/installed", Domain::Kanban),
         ("kanban/mergeCancel", Domain::Kanban),
+        ("kanban/mergeRecover", Domain::Kanban),
         ("kanban/mergeRequest", Domain::Kanban),
         // ---- Thread ----
         ("thread/clear", Domain::Thread),

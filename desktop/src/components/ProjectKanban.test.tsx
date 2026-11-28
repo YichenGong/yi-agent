@@ -233,19 +233,24 @@ describe("ProjectKanban", () => {
    * 合并工作流的公共桩：`kanban/board` 一律返回给定卡片，其它方法交给 `action`。
    * 返回的 mock 也用来断言「点了动作之后有没有立刻重读板子」。
    */
-  const boardWith =
-    (
-      cards: unknown[],
-      action?: (method: string, params: Record<string, unknown>) => unknown,
-    ) =>
-    vi.fn().mockImplementation(async (method: string, params: Record<string, unknown>) => {
-      if (method === "kanban/board") return { state: "ok", board: { cards } };
-      return action ? action(method, params) : { status: "ok" };
-    });
+  const boardWith = (
+    cards: unknown[],
+    action?: (method: string, params: Record<string, unknown>) => unknown,
+    extraBoard: Record<string, unknown> = {},
+  ) =>
+    vi
+      .fn()
+      .mockImplementation(
+        async (method: string, params: Record<string, unknown>) => {
+          if (method === "kanban/board") {
+            return { state: "ok", board: { cards, ...extraBoard } };
+          }
+          return action ? action(method, params) : { status: "ok" };
+        },
+      );
 
   const boardReads = (call: ReturnType<typeof boardWith>) =>
     call.mock.calls.filter(([method]) => method === "kanban/board");
-
   it("别处没在合并时 awaiting_merge 显示「合并」，点击调用 mergeRequest 并立即重读", async () => {
     const call = boardWith([
       { id: "c1", title: "待合并卡", state: "awaiting_merge" },
@@ -433,5 +438,166 @@ describe("ProjectKanban", () => {
 
     rerender(<ProjectKanban enabled project="/proj/b" call={call} />);
     expect(screen.queryByText("旧项目的错误")).toBeNull();
+  });
+
+  /**
+   * 一次重启后卡住的合并：卡已 `done`、`merging` 为 false，顶层带着 `uncertain`
+   * 的记录。这正是「明明已完成却顶着合并中标签、且队列全停」的那种状态。
+   */
+  const uncertainExtra = {
+    merge_attempt: {
+      phase: "uncertain",
+      card_id: "c1",
+      action_id: "act-1",
+      thread_id: "t-1",
+      reason: "merge session unloaded while main repo still has MERGE_HEAD",
+    },
+  };
+
+  it("uncertain + 卡已 done：不显示「合并中」，顶部给出原因与「确认并解锁」", async () => {
+    const call = boardWith(
+      [{ id: "c1", title: "已完成的卡", state: "done", thread_id: "t-1" }],
+      undefined,
+      uncertainExtra,
+    );
+    const onOpenThread = vi.fn();
+    render(
+      <ProjectKanban
+        enabled
+        project="/proj/a"
+        call={call}
+        onOpenThread={onOpenThread}
+      />,
+    );
+
+    expect(await screen.findByText("合并待确认")).toBeTruthy();
+    expect(
+      screen.getByText(
+        /merge session unloaded while main repo still has MERGE_HEAD/,
+      ),
+    ).toBeTruthy();
+    // 卡已收尾：只给「确认并解锁」，不该再让用户替它选结局。
+    expect(screen.getByRole("button", { name: "确认并解锁" })).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "标为已完成并解锁" }),
+    ).toBeNull();
+    // 卡上不再出现误导性的「合并中」。
+    expect(screen.queryByText("合并中")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "打开会话" }));
+    expect(onOpenThread).toHaveBeenCalledWith("t-1");
+
+    const before = boardReads(call).length;
+    fireEvent.click(screen.getByRole("button", { name: "确认并解锁" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/mergeRecover", {
+        project: "/proj/a",
+        cardId: "c1",
+        actionId: "act-1",
+      }),
+    );
+    // 解锁后必须立刻重读，不能等下一轮轮询才让提示条消失。
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+  });
+
+  it("合并阻塞时别的 awaiting_merge 卡显示「加入合并队列」（mergeBusy）", async () => {
+    const call = boardWith(
+      [
+        { id: "c1", title: "已完成的卡", state: "done" },
+        { id: "c2", title: "待合并卡", state: "awaiting_merge" },
+      ],
+      undefined,
+      uncertainExtra,
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(
+      await screen.findByRole("button", { name: "加入合并队列" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "合并" })).toBeNull();
+  });
+
+  it("uncertain + 卡仍 running：两个带结论的解锁按钮各自带上 targetState", async () => {
+    const call = boardWith(
+      [{ id: "c1", title: "还在跑的卡", state: "running", merging: false }],
+      undefined,
+      uncertainExtra,
+    );
+    const { unmount } = render(
+      <ProjectKanban enabled project="/proj/a" call={call} />,
+    );
+
+    expect(await screen.findByText("合并待确认")).toBeTruthy();
+    // 卡还在跑就不能给「确认并解锁」：那等于替它编一个结局。
+    expect(screen.queryByRole("button", { name: "确认并解锁" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /标为已完成并解锁/ }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/mergeRecover", {
+        project: "/proj/a",
+        cardId: "c1",
+        actionId: "act-1",
+        targetState: "done",
+      }),
+    );
+    unmount();
+
+    const call2 = boardWith(
+      [{ id: "c1", title: "还在跑的卡", state: "running", merging: false }],
+      undefined,
+      uncertainExtra,
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call2} />);
+    expect(await screen.findByText("合并待确认")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /转为待处理并解锁/ }));
+    await waitFor(() =>
+      expect(call2).toHaveBeenCalledWith("kanban/mergeRecover", {
+        project: "/proj/a",
+        cardId: "c1",
+        actionId: "act-1",
+        targetState: "needs_you",
+      }),
+    );
+  });
+
+  it("mergeRecover 被拒时把后端原因放进错误条，并顺手重读", async () => {
+    const call = boardWith(
+      [{ id: "c1", title: "已完成的卡", state: "done" }],
+      () => {
+        throw new Error(
+          "main repository still has in-progress git state (MERGE_HEAD); finish or abort that git operation first",
+        );
+      },
+      uncertainExtra,
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    const before = boardReads(call).length;
+    fireEvent.click(await screen.findByRole("button", { name: "确认并解锁" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("MERGE_HEAD");
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+    // 失败时提示条还在：解锁没有成功，界面不能假装它消失了。
+    expect(screen.getByText("合并待确认")).toBeTruthy();
+  });
+
+  it("merge_blocked_reason 存在时给出「合并状态异常」，且没有任何解锁按钮", async () => {
+    const call = boardWith([], undefined, {
+      merge_blocked_reason: "the merge attempt record is corrupt",
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("合并状态异常")).toBeTruthy();
+    expect(
+      screen.getByText(/the merge attempt record is corrupt/),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "确认并解锁" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "标为已完成并解锁" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "转为待处理并解锁" }),
+    ).toBeNull();
   });
 });
