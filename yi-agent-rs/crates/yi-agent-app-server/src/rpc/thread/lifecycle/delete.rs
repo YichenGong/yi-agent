@@ -2,12 +2,12 @@
 //!
 //! 从 `rpc/thread/mod.rs` 的 `handle()` 逐字搬出。
 
-use crate::protocol::{RequestEnvelope, RequestId, RpcError, Scope, ThreadStatus};
+use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope, ThreadStatus};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
     ThreadCancelOutcome, cancel_thread_children, detach_unused_runtimes, err_response,
     interrupt_and_wait_for_persist, ok_response, require_thread_id, stop_thread_watches,
-    store_lookup, thread_cwd, worktree_json, write_response,
+    store_lookup, thread_cwd, worktree_json, write_notification, write_response,
 };
 use crate::session::SessionCommand;
 use serde_json::json;
@@ -251,6 +251,10 @@ pub(crate) async fn handle(
                 None => json!({}),
             };
             write_response(state.hub, state.client, ok_response(id, body)).await?;
+            // 真正删掉了才广播。本臂此前有四个早返回（scope / 缺 threadId /
+            // 未知会话 / `needs_confirmation` / 中断或删盘失败），它们都走不到这里
+            // ——那正是「被拒绝的删除不该让所有端白拉一次列表」的保证。
+            let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
         }
         "thread/fork" => {
             // 与 `thread/rename` / `thread/delete` 同档：Control 本就能
@@ -346,6 +350,9 @@ pub(crate) async fn handle(
                         ok_response(id, json!({ "thread_id": created, "title": title })),
                     )
                     .await?;
+                    // 新分叉会话以 Idle 落盘、不广播 `thread/started`（它没起
+                    // session），故只有这一条提示能让其它端把它拉进列表。
+                    let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
                 // `WouldBlock` 时 message 已是 `ThreadBusy` 的中文（「会话 X 正被
                 // 另一个 yi-agent 实例使用」），原样上抛，客户端不必再翻译。

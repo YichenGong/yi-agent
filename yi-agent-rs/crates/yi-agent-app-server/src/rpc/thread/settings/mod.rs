@@ -75,6 +75,17 @@ pub(crate) async fn handle(
             {
                 Ok(true) => {
                     write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    // 标题改完就广播：客户端已支持 `thread/titleChanged` 的**就地**
+                    // 更新，因此另一端（尤其 iOS）不必为一次改名重拉整份列表。
+                    // 放在应答之后且忽略单次广播错误，主请求的成功/失败语义不变。
+                    let _ = write_notification(
+                        state.hub,
+                        &Notification::TitleChanged {
+                            thread_id: thread_id.clone(),
+                            title,
+                        },
+                    )
+                    .await;
                 }
                 Ok(false) => {
                     write_response(
@@ -121,6 +132,9 @@ pub(crate) async fn handle(
             {
                 Ok(true) => {
                     write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    // 置顶状态与置顶区顺序同时变化、没有比整份列表更小的权威值，
+                    // 故只发「该重拉了」的提示；`Delivery::List` 恒推给远端订阅端。
+                    let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
                 Ok(false) => {
                     write_response(
@@ -343,6 +357,9 @@ pub(crate) async fn handle(
             match err {
                 None => {
                     write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    // 全部写盘成功之后才广播：中途失败时列表只改了一半，那时发
+                    // 「重拉」只会让各端看到一份半成品。
+                    let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
                 Some(e) => {
                     write_response(state.hub, state.client, err_response(id, e)).await?;
