@@ -1,5 +1,6 @@
 import { Session } from "./session";
 import { delegationWarningFor } from "./delegationStatus";
+import type { DelegationWarning } from "./delegationStatus";
 import type { ApprovalRequest, Notification, ThreadStatus, ThreadSummary } from "./protocol";
 import type { ThreadMode } from "./threadPermissionMode";
 
@@ -86,7 +87,7 @@ export interface ThreadView {
    * 与 `activationError` 分开：那个说的是"运行环境没就绪"，这个说的是
    * "这个会话不能派活"。混成一个字段，用户就分不清哪种问题该按哪个按钮。
    */
-  delegationWarning?: string | null;
+  delegationWarning?: DelegationWarning | null;
 }
 
 /**
