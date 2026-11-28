@@ -23,6 +23,8 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // App re-handshakes the *current* client (see the "relay handshake
     // recovery" suite). Its arg is the raw request fn the real client passes.
     recover?: ((raw: (m: string, a: unknown) => Promise<unknown>) => Promise<void>) | null;
+    /** 该连接是否已被宿主判死（见 mock 的 `dead`）。 */
+    dead?: boolean;
   }>,
   // 本机壳命令的替身。App 测试跑在没有 Tauri host 的 jsdom 里，真 `invoke`
   // 会直接抛错——那正是既有用例的既有环境。默认保持同样的抛错，只有显式设了
@@ -133,6 +135,13 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // `flags/list` 里 `superpowers_kanban` 的值。默认**关**：既有用例都假定
     // 会话页里没有看板面板（那时它还不存在）。开面板的用例显式设成 true。
     kanbanFlagEnabled: false,
+    // 前台探活 `"ping"` 的答案，按客户端连接代际排队（第 n 个客户端取第 n 项，
+    // 超出则用末项）。默认 `"hang"`：等价「半开连接 / 老 code 没有分支」——
+    // 只关心别的东西、从不到前台的用例因此完全不受影响。
+    pingAnswers: ["hang"] as Array<"ok" | "method_not_found" | "error" | "hang">,
+    // 已建立的客户端个数。客户端按它取 `pingAnswers` 的下标，故「新连接」是否
+    // 被探活可以精确到某一条连接，而不用依赖数组下标猜测。
+    connectionCount: 0,
   },
   // 捕获 `@tauri-apps/api/webview` 注册的拖放 handler，供用例驱动事件。
   dragDrop: { fn: null as null | ((event: unknown) => void) },
@@ -206,6 +215,19 @@ vi.mock("./lib/rpc", () => ({
   RpcClient: class {
     requests: { method: string; params: unknown }[] = [];
     listCalls = 0;
+    /**
+     * 这条连接的序号（从 1 起），`pingAnswers` 按它取值。
+     *
+     * 必须有「按连接」的粒度：前台探活的对象是**具体某条**连接。模拟「切后台
+     * 期间 socket 被掐断」时，要让旧连接回包失败、重连后的新连接正常，只能
+     * 落在连接这一层；用全局开关会让两种判断互相污染。
+     */
+    readonly gen: number;
+    /**
+     * 该连接是否已被宿主判死（`exited` 或 `dispose`）。真实的半开 socket 上，
+     * 请求会 reject 而不是永远挂着——探活据此判失效并兜底重连。
+     */
+    dead = false;
     // The recovery hook the App passes as the 2nd ctor arg (see the
     // "relay handshake recovery wiring" suite).
     recover: ((raw: (m: string, a: unknown) => Promise<unknown>) => Promise<void>) | null = null;
@@ -219,6 +241,7 @@ vi.mock("./lib/rpc", () => ({
       recover?: (raw: (m: string, a: unknown) => Promise<unknown>) => Promise<void>,
     ) {
       clients.push(this);
+      this.gen = state.connectionCount++;
       if (recover) this.recover = recover;
     }
     private track(list: unknown[], cb: unknown) {
@@ -239,6 +262,7 @@ vi.mock("./lib/rpc", () => ({
       return this.track(state.statusHandlers, cb);
     }
     dispose() {
+      this.dead = true;
       for (const { list, cb } of this.registered) {
         const i = list.indexOf(cb);
         if (i >= 0) list.splice(i, 1);
@@ -252,6 +276,26 @@ vi.mock("./lib/rpc", () => ({
       }
     }
     async request(method: string, params: unknown) {
+      // 前台探活先于记录判定：关掉的连接不再接受任何请求（真实 socket 同理），
+      // 若在这里照常记录，正文循环也会看见一条来自死连接的 ping。
+      if (method === "ping") {
+        if (this.dead) throw new ConnectionError("disconnected", "rpc client disposed");
+        const answers = () => state.pingAnswers;
+        const seq = answers();
+        const answer = seq[Math.min(this.gen, seq.length - 1)] ?? "hang";
+        this.requests.push({ method, params });
+        switch (answer) {
+          case "ok":
+            return { ok: true };
+          // 老电脑端：连接活着，只是不认识这个方法。
+          case "method_not_found":
+            throw { code: -32601, message: "method not found" };
+          case "error":
+            throw { code: -32010, message: "server not initialized" };
+          case "hang":
+            return new Promise(() => {});
+        }
+      }
       this.requests.push({ method, params });
       const forced = state.rejectCode[method];
       if (forced !== undefined) throw { code: forced, message: `forced ${forced}` };
@@ -641,6 +685,7 @@ import App, { REPAIR_REMOVED_TEXT } from "./App";
 import { MemoryContentStore } from "./lib/contentStore";
 import { __setClearThreadContent } from "./lib/cacheScope";
 import { nextReconnectDelay } from "./lib/reconnect";
+import { FOREGROUND_PROBE_TIMEOUT_MS } from "./hooks/connectionLifecycle";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
 
@@ -694,6 +739,8 @@ beforeEach(() => {
   state.sideConversationFlagEnabled = true;
   state.islandEnabledPreference = false;
   state.kanbanFlagEnabled = false;
+  state.pingAnswers = ["hang"];
+  state.connectionCount = 0;
   dragDrop.fn = null;
   tauriEvents.handlers.clear();
   contentStore.current = null;
@@ -2675,12 +2722,20 @@ describe("App reconnect resilience", () => {
     await waitMounted();
     await flush();
     expect(state.notifHandlers.length).toBe(1);
+    // 切回前台时 socket 已被系统掐断（半开连接）：探活会失败，于是兜底重连，
+    // 这正是本用例要观察的「重建后��监听必须被摘掉」。不给答案 = 半开挂死。
+    // （活着的连接现在**不**重建，见本套里的 ping 探活用例。）
 
     // 切后台再回前台:App 重建客户端(新 transport + 新监听)。真实环境里旧
     // transport 在未 dispose 时会继续投递同一帧,于是逐字流被应用两次——文本
     // 重复,直到 item/completed 按 id 整条替换才"收敛"。
     act(() => {
       document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flush();
+    // 探活 1500ms 之后才判超时并重建客户端。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(FOREGROUND_PROBE_TIMEOUT_MS);
     });
     await flush();
     expect(clients.length).toBe(2);
@@ -2876,7 +2931,7 @@ describe("App reconnect resilience", () => {
     ).toBe(true);
   });
 
-  it("reconnects immediately when the app returns to the foreground", async () => {
+  it("reconnects on foreground wake when the connection is provably dead", async () => {
     render(<App />);
     await waitMounted();
     expect(clients.length).toBe(1);
@@ -2891,7 +2946,9 @@ describe("App reconnect resilience", () => {
     act(() => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    // 前台唤醒 = 立刻重连,不等退避。
+    // 已判死的连接上探活必然失败（mock 在 `dead` 时直接 reject，与真实 socket
+    // 一致）→ 立即兜底重连，不等退避。
+    await flush();
     expect(clients.length).toBe(2);
     await flush();
     expect(clients[1].requests.some((r) => r.method === "initialize")).toBe(true);
@@ -2905,8 +2962,9 @@ describe("App reconnect resilience", () => {
     expect(screen.getByText("已连接")).toBeTruthy();
 
     // iOS 场景:切后台期间 socket 被系统静默掐断,却没有 close/exited 事件,
-    // 于是 `connected` 一直停在 true。回到前台时不能信这个陈旧标志,必须重建
-    // 客户端重新握手——这正是本特性存在的理由。
+    // 于是 `connected` 一直停在 true。回到前台时不能信这个陈旧标志——判活的
+    // 唯一依据是**真的发一次请求**。半开连接不会回包，探活超时后必须重建
+    // 客户端并重放一整趟握手。（`pingAnswers` 保持默认的 "hang" = 半开。）
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       get: () => "visible",
@@ -2914,8 +2972,14 @@ describe("App reconnect resilience", () => {
     act(() => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
+    // 探活以 1500ms 为上限：到点前一个客户端都不新建。
+    await flush();
+    expect(clients.length).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(FOREGROUND_PROBE_TIMEOUT_MS);
+    });
 
-    // 新客户端立刻出现(不等任何退避),并对它重放一整趟握手。
+    // 超时 → 新客户端出现（不等退避），并对它重放一整趟握手。
     expect(clients.length).toBe(2);
     await flush();
     expect(clients[1].requests.filter((r) => r.method === "initialize").length).toBe(1);
@@ -5742,16 +5806,59 @@ describe("App mobile local cache", () => {
       expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
     const first = clients[0].requests.filter((r) => r.method === "thread/readItems").length;
+    expect(first).toBe(1);
 
-    // 前台唤醒重建客户端（没有 exited）。新连接必须为这个会话**再补一次**。
+    // 活着的前台切回：**不重建**连接，静默补一次当前会话尾部。
+    state.pingAnswers = ["ok"];
     Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
     act(() => document.dispatchEvent(new Event("visibilitychange")));
-    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    await waitFor(() =>
+      expect(
+        clients[0].requests.filter((r) => r.method === "thread/readItems").length,
+      ).toBe(2),
+    );
+    // 存活路径绝不新建客户端：这是本阶段要消灭的抖动。
+    expect(clients.length).toBe(1);
+    // 且补的是**差量**：带上原连接的尾部游标。
+    const reads = clients[0].requests.filter((r) => r.method === "thread/readItems");
+    expect(reads[reads.length - 1]!.params).toEqual({ threadId: "t1", afterItemId: "i-old" });
+  });
+
+  it("re-tops-up a none thread on a new connection after a foreground reconnect", async () => {
+    asRemote();
+    // 半开连接（切后台期间 socket 被掐断、没有 exited）：探活超时 → 兜底重连，
+    // 新连接必须为这个会话**再补一次**尾部。
+    state.pingAnswers = ["hang"];
+    // 服务端裁决 none：缓存不必作废，但可能落后于尾部 ⇒ 静默补齐。
+    state.dataSources["initialize"] = () =>
+      Promise.resolve({
+        serverInfo: {}, protocolVersion: 1, capabilities: {},
+        syncPlan: [{ threadId: "t1", action: "none", epoch: 3, reason: "match" }],
+      });
+    state.dataSources["thread/readItems"] = () => ({ items: [] });
+    contentStore.current = new MemoryContentStore();
+    await contentStore.current.write({
+      threadId: "t1", savedAt: Date.now(), lastServerItemId: "i-old", contentEpoch: 3,
+      items: [{ type: "agentMessage", id: "i-old", text: "cached head" }],
+      trimmed: false, bytes: 1,
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
+    );
+    const first = clients[0].requests.filter((r) => r.method === "thread/readItems").length;
+    expect(first).toBe(1);
+
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    // 本套用真实定时器：探活要真的走满 1.5s 才判半开（超时预算宽于它）。
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1), { timeout: 4000 });
     const last = clients[clients.length - 1];
     await waitFor(() =>
       expect(last.requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
-    // 且**同一连接内**再切回不会重复发（每连接每会话只补一次）。
+    // 同一连接内再切回不会重复发（每连接每会话只补一次）。
     expect(first).toBe(1);
   });
 
@@ -9645,3 +9752,138 @@ describe("App 侧栏揭示接线", () => {
     expect(document.querySelector('[aria-label="Expand"]')).not.toBeNull();
   });
 });
+
+/**
+ * 前台切回探活（stage 3 spec §3.1）：连上后用户切去别的 App 几秒再回来。
+ *
+ * 旧行为是一律销毁重连——白等一轮建连与握手、界面闪一下。新语义先发一次
+ * 1.5s 超时的 `"ping"`：通了就什么都不重建，只静默刷新列表与当前会话尾部。
+ */
+describe("App foreground wake probe", () => {
+  const asRemote = () =>
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+
+  const goForeground = () => {
+    Object.defineProperty(document, "visibilityState", {
+      value: "visible",
+      configurable: true,
+    });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+  };
+
+  /**
+   * 冲掉在途的微任务与 0ms 定时器。
+   *
+   * 本套用假定时器，`waitFor` 的轮询不会自己推进时间，故不能靠它等异步落地
+   * ——必须显式 `advanceTimersByTimeAsync(0)`（与本文件其它假定时器套同一手法）。
+   */
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    }
+  };
+
+  const count = (client: (typeof clients)[number], method: string) =>
+    client.requests.filter((r) => r.method === method).length;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("probes and silently refreshes instead of reconnecting when the connection is alive", async () => {
+    asRemote();
+    // 连接活着：第一条连接上的 ping 回 ok。
+    state.pingAnswers = ["ok"];
+    state.threads = [{ thread_id: "t1", title: "one", permission_mode: "normal" }];
+    render(<App />);
+
+    await settle();
+    expect(clients.length).toBe(1);
+    expect(count(clients[0], "thread/listAll")).toBeGreaterThan(0);
+    // 冷会话走的是 `thread/resume` 全量回放，首屏本就不发 readItems。给它一个
+    // 尾部游标（`lastServerItemId`）：静默补齐是**差量**，要靠它才有起点。
+    expect(count(clients[0], "thread/readItems")).toBe(0);
+    await act(async () => {
+      for (const cb of state.notifHandlers) {
+        cb({
+          method: "item/completed",
+          params: {
+            thread_id: "t1",
+            item: { type: "agentMessage", id: "i-1", text: "hello" },
+          },
+        });
+      }
+    });
+    await settle();
+
+    const listBefore = count(clients[0], "thread/listAll");
+    const readsBefore = count(clients[0], "thread/readItems");
+    const initsBefore = count(clients[0], "initialize");
+
+    goForeground();
+    await settle();
+
+    // 探活成功：静默拉一次列表，并按尾部游标补一次差量。
+    expect(count(clients[0], "ping")).toBe(1);
+    expect(count(clients[0], "thread/listAll")).toBe(listBefore + 1);
+    expect(count(clients[0], "thread/readItems")).toBe(readsBefore + 1);
+    const tailReads = clients[0].requests.filter((r) => r.method === "thread/readItems");
+    expect(tailReads[tailReads.length - 1]!.params).toEqual({ threadId: "t1", afterItemId: "i-1" });
+
+    // 全程没有新建客户端、没有再握手。
+    expect(clients.length).toBe(1);
+    expect(count(clients[0], "initialize")).toBe(initsBefore);
+  });
+
+  it("reconnects when the probe times out on a half-open socket", async () => {
+    asRemote();
+    // 半开连接：不回包。探活 1.5s 后判失效。
+    state.pingAnswers = ["hang"];
+    render(<App />);
+    await settle();
+    expect(clients.length).toBe(1);
+    expect(count(clients[0], "thread/listAll")).toBeGreaterThan(0);
+
+    goForeground();
+    // 探活窗口内不重连。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(FOREGROUND_PROBE_TIMEOUT_MS - 1);
+    });
+    expect(clients.length).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    await settle();
+    expect(clients.length).toBe(2);
+    expect(count(clients[1], "initialize")).toBe(1);
+  });
+
+  it("keeps an old desktop alive when ping answers method-not-found", async () => {
+    asRemote();
+    // 老电脑端：没有 `"ping"`，回 -32601。帧能往返就说明连接活着。
+    state.pingAnswers = ["method_not_found"];
+    render(<App />);
+    await settle();
+    expect(clients.length).toBe(1);
+    const listBefore = count(clients[0], "thread/listAll");
+    expect(listBefore).toBeGreaterThan(0);
+
+    goForeground();
+    await settle();
+
+    // 判为存活：列表照常刷新，但绝不重连。
+    expect(count(clients[0], "ping")).toBe(1);
+    expect(count(clients[0], "thread/listAll")).toBe(listBefore + 1);
+    expect(clients.length).toBe(1);
+  });
+});
+

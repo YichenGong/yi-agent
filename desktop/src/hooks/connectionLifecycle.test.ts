@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClientRegistry } from "../lib/clientRegistry";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
@@ -18,22 +18,52 @@ import type { TraceConnection } from "../lib/subagentTraceSubscription";
  */
 type CapturedRecover = ((raw: (m: string, a: unknown) => Promise<unknown>) => Promise<void>) | null;
 
-const { constructed } = vi.hoisted(() => ({
+/** 一次 `"ping"` 探活该给出什么答案。前台唤醒用例靠它分流。 */
+type ProbeAnswer = "ok" | "method_not_found" | "error" | "hang";
+
+const { constructed, probe } = vi.hoisted(() => ({
   constructed: [] as Array<{
     recover: CapturedRecover;
     disposed: boolean;
+    requests: { method: string; params: unknown }[];
   }>,
+  // 默认 `hang`（不回应）：只关心轨迹登记的既有用例从不碰 `onForegroundWake`。
+  probe: {
+    /** 按调用顺序出队；空则用 `fallback`。 */
+    queue: [] as string[],
+    fallback: "hang" as string,
+  },
 }));
 
 vi.mock("../lib/rpc", () => ({
   RpcClient: class {
-    readonly record: { recover: CapturedRecover; disposed: boolean };
+    readonly record: {
+      recover: CapturedRecover;
+      disposed: boolean;
+      requests: { method: string; params: unknown }[];
+    };
     constructor(
       _transport: unknown,
       recover?: (raw: (m: string, a: unknown) => Promise<unknown>) => Promise<void>,
     ) {
-      this.record = { recover: recover ?? null, disposed: false };
+      this.record = { recover: recover ?? null, disposed: false, requests: [] };
       constructed.push(this.record);
+    }
+    async request(method: string, params: unknown) {
+      this.record.requests.push({ method, params });
+      if (method !== "ping") return {};
+      const answer = (probe.queue.shift() ?? probe.fallback) as ProbeAnswer;
+      switch (answer) {
+        case "ok":
+          return { ok: true };
+        // 老电脑端：连接活着，只是不认识这个方法。
+        case "method_not_found":
+          throw { code: -32601, message: "method not found" };
+        case "error":
+          throw { code: -32010, message: "server not initialized" };
+        case "hang":
+          return new Promise(() => {});
+      }
     }
     dispose() {
       this.record.disposed = true;
@@ -175,5 +205,173 @@ describe("connectionLifecycle 的轨迹来源登记", () => {
     const { lifecycle, registered } = harness({ transportThrows: true });
     expect(() => lifecycle.connect()).toThrow();
     expect(registered).toHaveLength(0);
+  });
+});
+
+/**
+ * 前台切回的探活与分流（stage 3 spec §3.1）。
+ *
+ * 旧行为是「一到前台就销毁重连」——用户切去微信几秒回来也要再等一轮建连与
+ * 握手。新语义先发一次 1.5s 超时的 `"ping"`：通了就什么都不重建，只是静默
+ * 刷新；超时/连接错才兜底重连。
+ */
+function probeHarness(opts: { aliveSlots?: Slot[]; disposed?: boolean } = {}) {
+  const alive = new Set<Slot>(opts.aliveSlots ?? []);
+  const handshakes: unknown[] = [];
+  const slotAlive: Array<{ slot: Slot; client: unknown }> = [];
+  let disposed = opts.disposed ?? false;
+  const registryRef = { current: new ClientRegistry<{ dispose(): void }>() };
+  const activeSlotRef = { current: LOCAL_SLOT };
+  const lifecycle = createConnectionLifecycle({
+    activeSlotRef,
+    clientRef: { current: null },
+    registryRef: registryRef as never,
+    restartTimer: { current: null },
+    attempt: { current: 0 },
+    disposed: () => disposed,
+    toppedUp: { current: new Set<string>() },
+    setStatus: () => {},
+    transportFactory: () => ({}) as never,
+    recoveryRef: { current: null },
+    handshake: async (client) => {
+      handshakes.push(client);
+    },
+    wireClient: () => {},
+    sideStore: {} as never,
+    onTraceConnection: () => {},
+    serverBindingGeneration: () => 0,
+    nextTraceConnectionGeneration: () => 1,
+    setListSynced: () => {},
+    onSlotAlive: (slot, client) => slotAlive.push({ slot, client }),
+    // 短超时：用例推进 fake timers 到位即可，不必真的等 1.5s。
+    probeTimeoutMs: 50,
+  });
+  // 预先按槽位建好连接，模拟「App 已连上本地 + N 个远端项目」。
+  // 必须走 `connectSlot`：注册表里要放的是**真的**（被 mock 替换的）RpcClient
+  // 实例，否则 `probeSlot` 拿到的对象没有 `.request`，探活会走异常分支。
+  for (const slot of new Set<Slot>([LOCAL_SLOT, ...alive])) {
+    lifecycle.connectSlot(slot);
+  }
+  const clientsBefore = constructed.length;
+  const setDisposed = (v: boolean) => {
+    disposed = v;
+  };
+  return {
+    lifecycle,
+    registryRef,
+    handshakes,
+    slotAlive,
+    clientsBefore,
+    setDisposed,
+    // 只数既有连接上的 ping：重连后新建的客户端不算探活。
+    pingRequests: () =>
+      constructed
+        .slice(0, clientsBefore)
+        .flatMap((r) => r.requests.filter((q) => q.method === "ping")),
+  };
+}
+
+const settleIo = async () => {
+  // 让 `Promise.race` 的落定分支跑完（真实 rpc mock 的 request 是 async）。
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+};
+
+describe("connectionLifecycle 的前台探活", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    probe.queue.length = 0;
+    probe.fallback = "hang";
+    Object.defineProperty(document, "visibilityState", {
+      value: "visible",
+      configurable: true,
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("ping 成功即视为存活：不重建连接，只回调 onSlotAlive", async () => {
+    probe.queue = ["ok"];
+    const h = probeHarness();
+    const existing = h.registryRef.current.get(LOCAL_SLOT);
+
+    h.lifecycle.onForegroundWake();
+    await settleIo();
+
+    expect(h.pingRequests()).toHaveLength(1);
+    // 存活 = 一个客户端都不新建、不跑握手。
+    expect(constructed.length).toBe(h.clientsBefore);
+    expect(h.handshakes).toHaveLength(0);
+    expect(h.slotAlive).toEqual([{ slot: LOCAL_SLOT, client: existing }]);
+  });
+
+  it("老电脑端返回 -32601（method not found）同样判为存活", async () => {
+    probe.queue = ["method_not_found"];
+    const h = probeHarness();
+
+    h.lifecycle.onForegroundWake();
+    await settleIo();
+
+    expect(constructed.length).toBe(h.clientsBefore);
+    expect(h.slotAlive).toHaveLength(1);
+    expect(h.slotAlive[0].slot).toBe(LOCAL_SLOT);
+  });
+
+  it("探活超时：兜底重建客户端并重新握手", async () => {
+    // fallback = hang：这条连接半开，永不回包。
+    const h = probeHarness();
+
+    h.lifecycle.onForegroundWake();
+    await vi.advanceTimersByTimeAsync(50);
+    await settleIo();
+
+    expect(constructed.length).toBe(h.clientsBefore + 1);
+    expect(h.handshakes).toHaveLength(1);
+    expect(h.slotAlive).toHaveLength(0);
+  });
+
+  it("探活返回 -32010 / 连接错误：同样兜底重连", async () => {
+    probe.queue = ["error"];
+    const h = probeHarness();
+
+    h.lifecycle.onForegroundWake();
+    await settleIo();
+
+    expect(constructed.length).toBe(h.clientsBefore + 1);
+    expect(h.handshakes).toHaveLength(1);
+    expect(h.slotAlive).toHaveLength(0);
+  });
+
+  it("探活在途时重复触发：防重入，不并发发第二次 ping", async () => {
+    probe.queue = ["ok"];
+    const h = probeHarness();
+
+    h.lifecycle.onForegroundWake();
+    h.lifecycle.onForegroundWake();
+    h.lifecycle.onForegroundWake();
+    await settleIo();
+
+    // 三条可见性事件只换来一次探活；否则手机快速连切前后台就是探活风暴。
+    expect(h.pingRequests()).toHaveLength(1);
+    expect(h.slotAlive).toHaveLength(1);
+  });
+
+  it("多槽位：存活槽位不重建，超时槽位单独重连", async () => {
+    probe.queue = ["ok", "hang"];
+    const h = probeHarness({ aliveSlots: ["remote-a"] });
+    const local = h.registryRef.current.get(LOCAL_SLOT);
+
+    h.lifecycle.onForegroundWake();
+    // 两个槽位都发了探活。第一个（local）立刻回 ok；第二个（remote-a）挂着。
+    expect(h.pingRequests()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(50);
+    await settleIo();
+
+    // 存活的本地槽位：原实例不动，回调带上它。
+    expect(h.slotAlive).toEqual([{ slot: LOCAL_SLOT, client: local }]);
+    // 只有超时的远端槽位被重建（一个新的客户端 + 一次握手），本地没有。
+    expect(constructed.length).toBe(h.clientsBefore + 1);
+    expect(h.handshakes).toHaveLength(1);
+    expect(h.registryRef.current.get(LOCAL_SLOT)).toBe(local);
   });
 });
