@@ -2188,6 +2188,7 @@ fn write_meta(
         anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
+        last_input_at: 0,
         sandbox_baseline: None,
         forked_from: None,
 
@@ -2222,6 +2223,7 @@ fn write_lead_meta(dir: &Path, id: &str) {
         anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
+        last_input_at: 0,
         forked_from: None,
         sandbox_baseline: None,
     };

@@ -131,6 +131,14 @@ pub struct ThreadMeta {
     /// 回合结束，不写本字段。
     #[serde(default)]
     pub last_completed_at: i64,
+    /// 用户**最后一次输入**的时间（epoch 毫秒）。`0` = 未知（本字段上线前的旧 meta）。
+    ///
+    /// 与 `updated_at` 分开记：`updated_at` 在回合**结束**落盘时也会刷新，故它实质是
+    /// 「模型最后输出时间」；而侧栏要的是「我最后一次跟它说话的时间」。两者在一轮里
+    /// 必然不同（结束晚于开始），这就是「发消息不跳、跑完才跳」的根因。
+    /// 旧 meta 缺字段读成 0，由 `sort_key()` 回落 `updated_at`（零迁移）。
+    #[serde(default)]
+    pub last_input_at: i64,
     /// 从哪个 thread fork 而来。**仅用于展示**，任何读取路径都不看它。
     ///
     /// 既有 meta 文件都没有这个字段。`Option<T>` 在 serde 里缺失即 `None`，
@@ -180,6 +188,21 @@ impl ThreadMeta {
     /// 新建会话）恒为 `false`——不能因为缺字段就让人凭空看到蓝点。
     pub fn is_unread(&self) -> bool {
         self.last_completed_at > self.last_read_at
+    }
+
+    /// 列表排序键。
+    ///
+    /// **全系统唯一**的列表顺序定义：`ThreadStore::list`、`ThreadMetaCache::list_dir`
+    /// 与 `collect_pinned` 都必须用它，缺一处就会有一条列表路径顺序不一致。
+    ///
+    /// 旧 meta 没有 `last_input_at`（= 0）时回落 `updated_at`，保证升级后既有会话的
+    /// 相对顺序不变——不能因为新增字段就让所有旧会话按 id 重排。
+    pub fn sort_key(&self) -> i64 {
+        if self.last_input_at > 0 {
+            self.last_input_at
+        } else {
+            self.updated_at
+        }
     }
 }
 
@@ -565,6 +588,9 @@ impl ThreadStore {
             anchor_sha: loaded.meta.anchor_sha.clone(),
             last_read_at: 0,
             last_completed_at: 0,
+            // 新会话的用户输入时间为空：策略同 `last_completed_at`——不继承源会话的
+            // 「最后一次说话」，新会话在用户第一次对它说话前不参与排序。
+            last_input_at: 0,
         };
         // 路径重写与目录复制必须一起做：只复制不改引用，工具按旧路径读不到文件。
         rewrite_attachment_paths(&mut loaded, from, new_id);
@@ -1848,6 +1874,7 @@ fn rebuild_meta(id: &str, log: &Path, messages: &[Message]) -> ThreadMeta {
         anchor_sha: None,
         last_read_at: 0,
         last_completed_at: 0,
+        last_input_at: 0,
         forked_from: None,
         sandbox_baseline: None,
     }
@@ -2058,6 +2085,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         }
@@ -2594,6 +2622,21 @@ mod tests {
         }
         let ids: Vec<String> = s.list().unwrap().into_iter().map(|m| m.thread_id).collect();
         assert_eq!(ids, vec!["thread-new", "thread-mid", "thread-old"]);
+    }
+
+    #[test]
+    fn sort_key_prefers_last_input_when_present() {
+        let mut m = meta("thread-a");
+        m.updated_at = 20;
+        m.last_input_at = 10;
+        assert_eq!(m.sort_key(), 10, "an input stamp outranks updated_at");
+
+        m.last_input_at = 0;
+        assert_eq!(
+            m.sort_key(),
+            20,
+            "legacy meta (no input stamp) falls back to updated_at"
+        );
     }
 
     #[test]
@@ -3888,6 +3931,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         }
@@ -4284,6 +4328,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         };
@@ -4338,6 +4383,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         };
@@ -4417,6 +4463,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         };
@@ -4546,6 +4593,7 @@ mod tests {
             anchor_sha: None,
             last_read_at: 0,
             last_completed_at: 0,
+            last_input_at: 0,
             forked_from: None,
             sandbox_baseline: None,
         };
@@ -4629,6 +4677,7 @@ mod tests {
                     anchor_sha: None,
                     last_read_at: 0,
                     last_completed_at: 0,
+                    last_input_at: 0,
                     forked_from: None,
                     sandbox_baseline: None,
                 })

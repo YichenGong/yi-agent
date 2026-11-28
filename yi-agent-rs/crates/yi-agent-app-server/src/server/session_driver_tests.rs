@@ -780,6 +780,7 @@ fn resume_meta(
         anchor_sha: Some("deadbeef".into()),
         last_read_at: 0,
         last_completed_at: 0,
+        last_input_at: 0,
         sandbox_baseline: None,
         forked_from: None,
     };
