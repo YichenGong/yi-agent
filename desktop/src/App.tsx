@@ -3487,6 +3487,10 @@ export default function App() {
         // 成功才清空该会话的待发附件（本地路径），服务端已把它们落库。
         setPending((prev) => ({ ...prev, [id]: [] }));
         if (store.peek(id)?.draft === text) store.setDraft(id, "");
+        // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` /
+        // `turn/interject` 里就落了盘，此刻重拉即读到新顺序（尤其 `turn/interject`
+        // 时会话已在 running，不再重推 `thread/status/updated`）。
+        void sess.refreshThreads();
         force(v => v + 1);
         return true;
       } catch (e) {

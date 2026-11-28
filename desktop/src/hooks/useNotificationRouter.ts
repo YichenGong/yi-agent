@@ -202,20 +202,15 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           deps.onHistoryReady?.(client, n.params.thread_id, n.params.request_token);
           return;
         }
-        // A driven session is created outside the desktop's thread/start RPC, so
-        // it may not exist in the cached groups when its first Running status
-        // arrives. Pull the authoritative list once for an unknown thread; waiting
-        // for turn/completed leaves running board cards invisible for the whole run.
-        if (
-          n.method === "thread/status/updated" &&
-          n.params.status === "running" &&
-          !sess.groupsRef.current.some((g) =>
-            g.threads.some((t) => t.thread_id === n.params.thread_id),
-          ) &&
-          !sess.pinnedRef.current.some(
-            (t) => t.thread_id === n.params.thread_id,
-          )
-        ) {
+        if (n.method === "thread/status/updated" && n.params.status === "running") {
+          // 起轮即重拉：**所有**客户端都会收到这条帧（`Delivery::List`），
+          // 而侧栏顺序的键是「用户最后一次输入」，起轮正是它变化的时刻。
+          //
+          // 不只是「未知 thread」才重拉：看板/远端起轮时 `turn/started`
+          // 按订阅过滤（`Delivery::Content`），只有这条帧能全端覆盖；也刻意不在
+          // `turn/started` 上重复触发（否则一次发送并发打出多余请求，且绝不能在
+          // `turn/started` 上提前 return 跳过 `store.applyNotification`）。
+          // `thread/listAll` 走 `ThreadMetaCache`（按 mtime+len 命中），代价可接受。
           void sess.refreshThreads();
         }
         // 子 agent 的通知不进 ThreadStore:它们是对话的附属视图,不是对话本身。

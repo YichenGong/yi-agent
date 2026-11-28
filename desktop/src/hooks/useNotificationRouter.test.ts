@@ -6,6 +6,7 @@ import { createSubagentTraceController } from "./useSubagentTrace";
 import { SubagentRailStore } from "../lib/subagents";
 import { LOCAL_SLOT } from "../lib/slots";
 import type { RpcClient } from "../lib/rpc";
+import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
 
 /**
  * 路由层只负责一件事：**把帧连同送它来的那条连接一起交给控制器**。
@@ -51,19 +52,22 @@ function harness() {
   };
   trace.setConnection(connection);
   trace.setConnectionReady(connection, true);
+  const sess = {
+    groupsRef: { current: [] as WorkspaceGroup[] },
+    pinnedRef: { current: [] as ThreadSummary[] },
+    currentIdRef: { current: "t1" },
+    refreshThreads: vi.fn(),
+  };
   const router = createNotificationRouter({
     activeSlotRef: { current: LOCAL_SLOT },
-    sess: {
-      groupsRef: { current: [] },
-      pinnedRef: { current: [] },
-      currentIdRef: { current: "t1" },
-      refreshThreads: () => {},
-    } as never,
+    sess: sess as never,
     prefs: { repairingRef: { current: false }, repairDismissedRef: { current: false } } as never,
     diff: {} as never,
     proc: {} as never,
     railStore,
-    store: {} as never,
+    // 路由会把非早退的帧交给 `store.applyNotification`；`thread/status/updated`
+    // 正是这一类，故这里必须给出真实可调用的方法而不是空对象。
+    store: { applyNotification: () => false } as never,
     subWindow: { current: {} } as never,
     toppedUp: { current: new Set<string>() },
     warm: { current: new Set<string>() },
@@ -86,7 +90,7 @@ function harness() {
   // 把 router 挂到那条客户端上，并取出它注册的回调。
   router(client as unknown as RpcClient, LOCAL_SLOT);
 
-  return { trace, railStore, handlers, connection, client, router };
+  return { trace, railStore, handlers, connection, client, router, sess };
 }
 
 /** 等 watch 落定：帧只在订阅进入 ready 之后才会被接受。 */
@@ -180,5 +184,24 @@ describe("通知路由与轨迹控制器的接线", () => {
 
     // 行列表与动作记录里的终态一致：控制器据此关掉停止入口。
     expect(railStore.get("t1")[0].finished).toBe(true);
+  });
+
+  /**
+   * 任何端发起 `turn/start` 或看板驱动轮启动时，服务端都会经 `Delivery::List`
+   * 全端推 `thread/status/updated(running)`。旧条件要求「该 thread 还不在列表里」，
+   * 于是已知会话起轮时不重拉——顺序滞后到 turn/completed。
+   */
+  it("re-lists threads when a known thread starts running", () => {
+    const { handlers, sess } = harness();
+    sess.groupsRef.current = [
+      { workspace: "/w", exists: true, threads: [{ thread_id: "t1" } as never] },
+    ];
+
+    handlers.notification!({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "running" },
+    });
+
+    expect(sess.refreshThreads).toHaveBeenCalled();
   });
 });
