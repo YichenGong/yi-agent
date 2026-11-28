@@ -397,8 +397,9 @@ pub(crate) async fn run_thread_driver(
             });
             // Resolve managed vs embedded *before* preparing: a guardian's refusal
             // must be reported as such, not silently replaced by the host's own
-            // secret. Asked once per conversation, because it is a property of the
-            // host's lease rather than of the turn.
+            // secret. An *accepted* answer is kept for the life of the conversation
+            // because it is a property of the host's lease rather than of the turn;
+            // a refusal is re-asked here every turn, so a startup lease race heals.
             //
             // The source is chosen by `authority_source`, not by whether a guardian
             // manager happens to exist. A managed conversation has no manager of its
@@ -407,7 +408,7 @@ pub(crate) async fn run_thread_driver(
             // conversation with no recorded authority, which the daemon then refused
             // as a self-declared identity and which removed all five delegation tools.
             let authority_failure = match delegation_guard.as_deref_mut() {
-                Some(driver) if driver.authority().is_none() => {
+                Some(driver) if driver.needs_authority_resolution() => {
                     // Bound first: `authority_source` borrows the root, and asking the
                     // driver inline would hand it a temporary that dies at the end of
                     // the statement.

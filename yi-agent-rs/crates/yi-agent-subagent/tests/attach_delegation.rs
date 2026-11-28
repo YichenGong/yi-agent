@@ -1767,8 +1767,12 @@ fn a_current_daemon_reports_live_apply_support() {
     );
 }
 
-/// S13: a guardian's "no" is a decision, not a transient failure. Tools stay
-/// installed, the call reports `authority_denied`, and nothing is retried.
+/// S13: a guardian's "no" is never downgraded to embedded, and it is not cleared by
+/// confirming a close. Tools stay installed and the call reports `authority_denied`.
+///
+/// Retrying is a *cross-turn* fact (`ThreadDelegation::needs_authority_resolution`
+/// lets the driver re-ask next turn); it is never smuggled in through a close
+/// confirmation, which is the only thing this test drives.
 #[test]
 fn session_spawn_always_available_refused_authority_stays_blocked() {
     use yi_agent_subagent::delegation::{DelegationFailure, PreparedTurn, ThreadDelegation};
@@ -1807,8 +1811,8 @@ fn session_spawn_always_available_refused_authority_stays_blocked() {
         other => panic!("a refused authority must stay refused, got {other:?}"),
     }
     // 确认关闭只针对“未确认的回合关闭”，不碰 guardian 的拒绝：它没有任何未确认
-    // 的关闭要清，所以这里是 no-op；清完之后下一次 prepare 仍是同一个拒绝，
-    // 不会被“重试”成别的东西。
+    // 的关闭要清，所以这里是 no-op；清完之后下一次 prepare 仍是同一个拒绝。
+    // 拒绝的解除只走「下一回合重新询问权威」，绝不走确认关闭。
     driver
         .confirm_previous_close()
         .expect("nothing was left unconfirmed, so there is nothing to confirm");
