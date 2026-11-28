@@ -4554,9 +4554,9 @@ export default function App() {
                   }
                 />
                 {/*
-                 会话级提示：只说「这条会话」的事，因此随会话分支一起卸载。
-                 它们曾经跟在三元之外，于是一个后台会话的委派降级横幅会悬在
-                 项目看板页底部，让用户以为是看板在报错。
+                  会话级提示：只说「这条会话」的事，因此随会话分支一起卸载。
+                  它们曾经跟在三元之外，于是一个后台会话的委派降级横幅会悬在
+                  项目看板页底部，让用户以为是看板在报错。
                 */}
                 <RuntimeActivationNotice
                   local={!isRemoteClient() && usesLocalPaths(activeSlotRef.current)}
