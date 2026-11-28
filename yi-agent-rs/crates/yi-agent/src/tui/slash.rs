@@ -1,7 +1,6 @@
 //! Slash command definitions and popup state for the TUI.
 
 use crate::control_commands::{CommandSpec, ControlCommand};
-use crate::tui::runtime_prefs::RuntimePreference;
 
 /// The seven reasoning-effort tiers, in ascending order.
 ///
@@ -43,7 +42,6 @@ pub enum SlashCommand {
     Budget,
     Daemon,
     Mcp,
-    Runtime,
     RecoverRoot,
 }
 
@@ -75,7 +73,6 @@ impl SlashCommand {
             | Self::Cost
             | Self::Compact
             | Self::Config
-            | Self::Runtime
             | Self::RecoverRoot => {
                 return None;
             }
@@ -96,7 +93,6 @@ impl SlashCommand {
             SlashCommand::Cost => "cost",
             SlashCommand::Compact => "compact",
             SlashCommand::Config => "config",
-            SlashCommand::Runtime => "runtime",
             SlashCommand::RecoverRoot => "recover-root",
             // 其余变体都由上面的 `control_spec()` 提前返回。
             _ => unreachable!("control commands return their name from the catalog"),
@@ -116,7 +112,6 @@ impl SlashCommand {
             SlashCommand::Cost => "显示 token 使用量",
             SlashCommand::Compact => "压缩对话历史",
             SlashCommand::Config => "显示当前配置",
-            SlashCommand::Runtime => "查看或设置子 Agent runtime 偏好",
             SlashCommand::RecoverRoot => {
                 "恢复卡死的前台会话根（先预览影响，再确认；不可用时可查看状态）"
             }
@@ -137,7 +132,6 @@ impl SlashCommand {
             SlashCommand::Model => Some("[<name>|default|add|set-default|set-subagent]"),
             // `default` 同 `/model` 是保留字（清空本会话覆盖、回落条目默认）。
             SlashCommand::Effort => Some("[none|minimal|low|medium|high|xhigh|max|default]"),
-            SlashCommand::Runtime => Some("[ask|always|never]"),
             // Three separate steps, because each does strictly more than the last:
             // no argument or `status <id>` only reads, `prepare <id>` is the first
             // thing that stops work, and `confirm <id>` commits. A mistaken Enter
@@ -184,7 +178,6 @@ impl SlashCommand {
             SlashCommand::Budget,
             SlashCommand::Daemon,
             SlashCommand::Mcp,
-            SlashCommand::Runtime,
             SlashCommand::RecoverRoot,
         ]
     }
@@ -508,8 +501,6 @@ pub struct TuiConfigSnapshot {
     pub max_turns: u32,
     pub compact_threshold: u32,
     pub mcp_master: bool,
-    pub runtime_preference: String,
-    pub runtime_preference_path: std::path::PathBuf,
     /// 是否发送终端通知。
     pub notifications: bool,
     /// 配置里的协议值（`auto` / `osc9` / `bel`）。
@@ -535,7 +526,7 @@ impl TuiConfigSnapshot {
     /// `/model` switch shows up here without re-reading anything.
     pub fn render(&self, model: &str) -> String {
         format!(
-            "当前配置:\n  provider: {}\n  model: {}\n  workdir: {}\n  sandbox: {}\n  yolo: {}\n  max_turns: {}\n  compact_threshold: {}\n  mcp master: {}\n  subagent runtime: {}（{}）",
+            "当前配置:\n  provider: {}\n  model: {}\n  workdir: {}\n  sandbox: {}\n  yolo: {}\n  max_turns: {}\n  compact_threshold: {}\n  mcp master: {}",
             self.provider,
             model,
             self.workdir.display(),
@@ -544,8 +535,6 @@ impl TuiConfigSnapshot {
             self.max_turns,
             self.compact_threshold,
             if self.mcp_master { "on" } else { "off" },
-            self.runtime_preference,
-            self.runtime_preference_path.display(),
         ) + &format!(
             "\n\n  terminal notify: {}（method={} → {}, condition={}）",
             if self.notifications { "on" } else { "off" },
@@ -595,26 +584,6 @@ impl TuiConfigSnapshot {
             ));
         }
         text
-    }
-}
-
-/// A parsed `/runtime` action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeAction {
-    /// Show the current preference and its source.
-    Status,
-    /// Persist a new preference.
-    Set(RuntimePreference),
-}
-
-/// Parse `/runtime` arguments. Returns a user-facing usage error on bad input.
-pub fn parse_runtime_args(args: &str) -> Result<RuntimeAction, String> {
-    match args.split_whitespace().collect::<Vec<_>>().as_slice() {
-        [] | ["status"] => Ok(RuntimeAction::Status),
-        ["ask"] => Ok(RuntimeAction::Set(RuntimePreference::Ask)),
-        ["always"] => Ok(RuntimeAction::Set(RuntimePreference::Always)),
-        ["never"] => Ok(RuntimeAction::Set(RuntimePreference::Never)),
-        _ => Err("用法: /runtime [ask|always|never]".into()),
     }
 }
 
@@ -1341,16 +1310,9 @@ mod tests {
     }
 
     #[test]
-    fn runtime_command_is_registered_with_usage() {
-        assert_eq!(
-            SlashCommand::from_name("runtime"),
-            Some(SlashCommand::Runtime)
-        );
-        assert_eq!(
-            SlashCommand::Runtime.argument_usage(),
-            Some("[ask|always|never]")
-        );
-        assert!(SlashCommand::all().contains(&SlashCommand::Runtime));
+    fn runtime_command_is_not_registered() {
+        assert_eq!(SlashCommand::from_name("runtime"), None);
+        assert!(SlashCommand::all().iter().all(|c| c.name() != "runtime"));
     }
 
     /// `/effort` 接受七档、`default`、空参（=status），拒绝白名单外的值。
@@ -1441,36 +1403,6 @@ mod tests {
         assert!(SlashCommand::all().contains(&SlashCommand::Effort));
         assert!(help_text(None).contains("/effort"));
         assert!(help_text(Some("effort")).contains("/effort"));
-    }
-
-    #[test]
-    fn parse_runtime_args_accepts_status_and_every_state() {
-        assert_eq!(parse_runtime_args(""), Ok(RuntimeAction::Status));
-        assert_eq!(parse_runtime_args("status"), Ok(RuntimeAction::Status));
-        assert_eq!(
-            parse_runtime_args("ask"),
-            Ok(RuntimeAction::Set(RuntimePreference::Ask))
-        );
-        assert_eq!(
-            parse_runtime_args("always"),
-            Ok(RuntimeAction::Set(RuntimePreference::Always))
-        );
-        assert_eq!(
-            parse_runtime_args("never"),
-            Ok(RuntimeAction::Set(RuntimePreference::Never))
-        );
-    }
-
-    #[test]
-    fn parse_runtime_args_rejects_unknown_input() {
-        assert_eq!(
-            parse_runtime_args("sometimes"),
-            Err("用法: /runtime [ask|always|never]".into())
-        );
-        assert_eq!(
-            parse_runtime_args("always never"),
-            Err("用法: /runtime [ask|always|never]".into())
-        );
     }
 
     #[test]
@@ -1687,10 +1619,6 @@ mod tests {
             max_turns: 200,
             compact_threshold: 160_000,
             mcp_master: true,
-            runtime_preference: "ask".into(),
-            runtime_preference_path: std::path::PathBuf::from(
-                "/tmp/proj/.yi-agent/preferences.json",
-            ),
             notifications: true,
             notification_method: "auto".into(),
             notification_condition: "unfocused".into(),
@@ -1814,6 +1742,17 @@ mod tests {
         assert!(!text.contains("TUI-SECRET"), "leaked: {text}");
     }
 
+    /// `/runtime` 已删除：本地子 Agent runtime 在 TUI 启动时无条件拉起，
+    /// 用户没有可配置的开关，`/config` 也就不该再显示一项假的可配置状态。
+    #[test]
+    fn config_render_omits_subagent_runtime_preference() {
+        let rendered = snapshot_without_live().render("m");
+        assert!(
+            !rendered.contains("subagent runtime"),
+            "config must not advertise a removed preference: {rendered}"
+        );
+    }
+
     /// 没有绑定的宿主不显示这一段：多印"当前值"会让用户以为保存立即生效。
     #[test]
     fn config_without_a_binding_omits_the_live_block() {
@@ -1831,8 +1770,6 @@ mod tests {
             max_turns: 200,
             compact_threshold: 160_000,
             mcp_master: true,
-            runtime_preference: "ask".into(),
-            runtime_preference_path: std::path::PathBuf::from("/tmp/proj/.y"),
             notifications: true,
             notification_method: "auto".into(),
             notification_condition: "unfocused".into(),

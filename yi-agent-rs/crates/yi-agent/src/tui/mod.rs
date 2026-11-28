@@ -12,7 +12,6 @@ pub mod notify;
 pub mod process_popup;
 pub mod queued;
 pub mod replay;
-pub mod runtime_prefs;
 pub mod side;
 pub mod slash;
 pub mod state;

@@ -5,26 +5,6 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(test)]
 use crate::tui::slash::SlashCommand;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RuntimeStartupChoice {
-    Start,
-    ContinueWithoutDelegation,
-}
-
-/// What the TUI should do about the local subagent runtime on launch.
-///
-/// Chosen by `main.rs` from the persisted preference (§`runtime_prefs`), so the
-/// UI layer never reads the preference file itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RuntimeStartupIntent {
-    /// Show the yes/no dialog and wait for the user.
-    Prompt,
-    /// Do not start; show one separator line explaining why.
-    DisabledNotice { reason: String },
-    /// Start without asking; `main.rs` pre-seeds `RuntimeStartupChoice::Start`.
-    AutoStart,
-}
-
 pub use yi_agent_subagent::binding::{RuntimeBinding, RuntimeHandle};
 pub use yi_agent_subagent::thread_root::ThreadRoot;
 pub use yi_agent_subagent::{AttachedRoot, CallerContext, register_attached_root_tools};
