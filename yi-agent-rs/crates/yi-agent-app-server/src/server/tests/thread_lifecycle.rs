@@ -241,6 +241,349 @@ async fn thread_resume_succeeds_and_emits_delegation_warning_when_managed_attach
     h.shutdown().await;
 }
 
+// ---------------------------------------------------------------------------
+// Per-turn root reattachment (backend D2).
+//
+// A conversation whose attach failed at `thread/start` opens degraded on
+// purpose -- the decoupling promise. But it then has no root for the rest of the
+// process, so every turn announces the same generic sentence. These two tests
+// pin the two halves of the fix: the next turn retries the attach and recovers
+// as soon as the cause is gone, and while it is still gone the reported reason
+// is the real cause rather than the sentence that hides it.
+// ---------------------------------------------------------------------------
+
+/// Records the tool names each *conversation* request carried.
+///
+/// Title generation runs concurrently after a turn and mounts no tools; counting
+/// it would let `rounds.last()` land on a toolless request and make "this turn
+/// had `spawn_agent`" fail for the wrong reason.
+struct ReattachToolProbe {
+    rounds: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for ReattachToolProbe {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
+            return Ok(Box::pin(futures::stream::iter(vec![
+                yi_agent_core::provider::ProviderEvent::TextDelta("t".into()),
+                yi_agent_core::provider::ProviderEvent::Stop {
+                    reason: yi_agent_core::provider::StopReason::EndTurn,
+                },
+            ])));
+        }
+        self.rounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(req.tools.iter().map(|t| t.name.clone()).collect());
+        Ok(Box::pin(futures::stream::iter(vec![
+            yi_agent_core::provider::ProviderEvent::TextDelta("ok".into()),
+            yi_agent_core::provider::ProviderEvent::Stop {
+                reason: yi_agent_core::provider::StopReason::EndTurn,
+            },
+        ])))
+    }
+}
+
+/// Start a degraded conversation and return its id plus the frames that opened it.
+async fn start_degraded_thread(h: &mut Harness) -> (String, Vec<serde_json::Value>) {
+    initialize(h).await;
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
+        .await;
+    let frames = pump_until_response(h, 2).await;
+    let response = frames
+        .iter()
+        .find(|f| f.get("id") == Some(&serde_json::json!(2)))
+        .unwrap_or_else(|| panic!("thread/start must answer: {frames:?}"));
+    assert!(
+        response.get("error").is_none(),
+        "a degraded managed attach must open the conversation: {response}"
+    );
+    let tid = response["result"]["thread_id"]
+        .as_str()
+        .expect("a successful thread/start carries the thread id")
+        .to_string();
+    (tid, frames)
+}
+
+/// Run one turn and collect the delegation announcement it made for itself.
+///
+/// Returns `(announcement, frames)`: a turn whose delegation root is missing still
+/// runs and completes, so every frame up to `turn/completed` is this turn's.
+async fn run_turn_collecting_delegation(
+    h: &mut Harness,
+    tid: &str,
+    id: u64,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"go"}}]}}}}"#
+    ))
+    .await;
+    let deadline = std::time::Instant::now() + EVENT_WAIT;
+    let mut frames: Vec<serde_json::Value> = Vec::new();
+    let mut announced: Option<serde_json::Value> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "no turn/completed within the event wait: {frames:?}"
+        );
+        let frame = tokio::time::timeout(remaining, h.read_value())
+            .await
+            .unwrap_or_else(|_| panic!("no turn/completed within the event wait: {frames:?}"));
+        let method = method_of(&frame).map(str::to_string);
+        let done = method.as_deref() == Some("turn/completed");
+        if method.as_deref() == Some("thread/delegationStatus/updated") {
+            // The per-turn announcement names a turn; the conversation-level one
+            // (from `thread/start`) has an empty `turn_id`.
+            if frame["params"]["turn_id"]
+                .as_str()
+                .is_some_and(|turn| !turn.is_empty())
+            {
+                announced = Some(frame["params"].clone());
+            }
+        }
+        frames.push(frame);
+        if done {
+            break;
+        }
+    }
+    let announced = announced
+        .unwrap_or_else(|| panic!("every turn announces its delegation state: {frames:?}"));
+    (announced, frames)
+}
+
+/// Run one more turn on an already-used conversation, retrying a back-to-back
+/// refusal.
+///
+/// The server refuses `turn/start` with "turn already in progress" until it
+/// clears `active_turn_id`, and that can happen after `turn/completed` is
+/// broadcast. Any test that starts turns on one conversation in sequence has to
+/// retry, which is why `session_delegation_lifecycle_app_server_prepares_every_turn`
+/// does the same. Retrying is the honest way to express "the previous turn is
+/// over" rather than guessing at the order of two independent events.
+async fn run_followup_turn_collecting_delegation(
+    h: &mut Harness,
+    tid: &str,
+    id: u64,
+) -> serde_json::Value {
+    for attempt in 0..100 {
+        h.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"again"}}]}}}}"#
+        ))
+        .await;
+        // Read up to the answer, remembering whether it was a refusal.
+        let mut accepted_or_refused: Option<bool> = None;
+        let mut announced: Option<serde_json::Value> = None;
+        let deadline = std::time::Instant::now() + EVENT_WAIT;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "turn {id} never answered and never completed"
+            );
+            let frame = tokio::time::timeout(remaining, h.read_value())
+                .await
+                .unwrap_or_else(|_| panic!("turn {id} never answered and never completed"));
+            if frame.get("id") == Some(&serde_json::json!(id)) {
+                let accepted = frame.get("error").is_none();
+                accepted_or_refused = Some(accepted);
+                // A refused turn emits no turn/completed: it never started, so there
+                // is nothing to finish. Stop reading as soon as the answer is known.
+                if !accepted {
+                    break;
+                }
+            }
+            if method_of(&frame) == Some("thread/delegationStatus/updated")
+                && frame["params"]["turn_id"]
+                    .as_str()
+                    .is_some_and(|turn| !turn.is_empty())
+            {
+                announced = Some(frame["params"].clone());
+            }
+            if method_of(&frame) == Some("turn/completed") {
+                break;
+            }
+        }
+        match accepted_or_refused {
+            Some(true) => {
+                return announced
+                    .unwrap_or_else(|| panic!("an accepted turn announces its delegation state"));
+            }
+            Some(false) => {
+                assert!(attempt < 99, "turn {id} was never accepted");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            None => panic!("turn {id} completed without answering"),
+        }
+    }
+    unreachable!("the loop either returns or asserts")
+}
+
+/// A conversation that could not attach at `thread/start` recovers on the next
+/// turn, as soon as the cause is gone -- not on the next process launch.
+///
+/// This is the whole point of retrying per turn: the desktop shell registers its
+/// lease while the sidecar attaches, so the first conversation of a fresh launch
+/// can lose that race. A driver that only tried once kept `foreground_root = None`
+/// for the life of the process, and every turn said "this conversation has no
+/// delegation root" no matter how healthy the daemon became.
+#[tokio::test(flavor = "multi_thread")]
+async fn degraded_thread_reattaches_delegation_root_on_next_turn_when_runtime_recovers() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let rounds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = Arc::clone(&rounds);
+    let mut h = Harness::with_config(
+        cfg,
+        move |session, cwd, mode| {
+            build_test_agent_with_provider(
+                Arc::new(ReattachToolProbe {
+                    rounds: Arc::clone(&probe),
+                }),
+                session,
+                cwd,
+                mode,
+            )
+        },
+        PERMISSION_TIMEOUT,
+    );
+    install_refused_desktop_authority(&h);
+    let (tid, frames) = start_degraded_thread(&mut h).await;
+
+    // The start is degraded, and says so about the conversation, not a turn.
+    let warning_at = index_of(&frames, "thread/delegationStatus/updated")
+        .unwrap_or_else(|| panic!("a degraded start must announce itself: {frames:?}"));
+    assert_eq!(
+        frames[warning_at]["params"]["ready"],
+        serde_json::json!(false),
+        "the start must open degraded: {frames:?}"
+    );
+    assert!(
+        !h.thread_roots.lock().unwrap().contains_key(&tid),
+        "a degraded start must not publish a root it could not attach"
+    );
+
+    // The cause is gone before the next turn, in the shape the real healing takes:
+    // the shell's authority is no longer the one that refuses. The retry reads the
+    // slot *now* rather than a snapshot taken when the driver was spawned -- that
+    // is the whole reason the snapshot is not captured up front -- so the next
+    // attach runs unmanaged, against the fixture daemon that is really there.
+    *h.managed.lock().unwrap() = None;
+
+    let (announced, _) = run_turn_collecting_delegation(&mut h, &tid, 3).await;
+    assert_eq!(
+        announced["ready"],
+        serde_json::json!(true),
+        "the turn that heals the conversation must announce a ready delegation: {announced}"
+    );
+    assert!(
+        announced["failure"].is_null(),
+        "a reattached turn carries no failure: {announced}"
+    );
+    assert!(
+        h.thread_roots.lock().unwrap().contains_key(&tid),
+        "a successful reattach must publish the conversation's root"
+    );
+    let last_round = rounds
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .last()
+        .cloned()
+        .expect("the turn must have reached the provider");
+    assert!(
+        last_round.iter().any(|name| name == "spawn_agent"),
+        "the reattached turn's registry must offer spawn_agent, got {last_round:?}"
+    );
+
+    // A healed conversation stays healed. Making the cause bad again is what makes
+    // this decisive: a driver that re-ran the attach would consume the refusal here
+    // and drop back to `ready: false`, while a conversation that already holds a
+    // root never asks again.
+    install_refused_desktop_authority(&h);
+    let healed = run_followup_turn_collecting_delegation(&mut h, &tid, 5).await;
+    assert_eq!(
+        healed["ready"],
+        serde_json::json!(true),
+        "a healed conversation must not re-derive a delegation it already has: {healed}"
+    );
+    assert!(
+        healed["failure"].is_null(),
+        "a healed conversation carries no failure on later turns: {healed}"
+    );
+    let healed_round = rounds
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .last()
+        .cloned()
+        .expect("the follow-up turn must have reached the provider");
+    assert!(
+        healed_round.iter().any(|name| name == "spawn_agent"),
+        "a healed conversation keeps offering spawn_agent, got {healed_round:?}"
+    );
+    h.shutdown().await;
+}
+
+/// A conversation that still cannot attach keeps running, and the reason it
+/// reports is the real one -- never the sentence that hides it.
+///
+/// `"this conversation has no delegation root"` is the fallback for a driver that
+/// has no root *and no way to ask for one*. Reporting it for a conversation whose
+/// reattach just failed with "the guardian refused" throws away the only fact the
+/// user can act on.
+#[tokio::test(flavor = "multi_thread")]
+async fn degraded_thread_reports_real_reattach_cause_when_runtime_still_unavailable() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    // Left refused for the whole test: the attach cannot succeed on any turn.
+    install_refused_desktop_authority(&h);
+    let (tid, _) = start_degraded_thread(&mut h).await;
+
+    let (announced, frames) = run_turn_collecting_delegation(&mut h, &tid, 3).await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| method_of(f) == Some("turn/completed")),
+        "a conversation without delegation must still complete its turn: {frames:?}"
+    );
+    assert_eq!(
+        announced["ready"],
+        serde_json::json!(false),
+        "an unreattached turn is not ready: {announced}"
+    );
+    assert_eq!(announced["failure"]["code"], "unavailable");
+    let reason = announced["failure"]["reason"]
+        .as_str()
+        .expect("the announcement must carry a reason");
+    assert!(
+        !reason.contains("this conversation has no delegation root"),
+        "the reason must be the real attach cause, not the generic sentence: {reason}"
+    );
+    assert!(
+        reason.starts_with("subagent runtime unavailable:")
+            || reason.starts_with("subagent root could not attach:"),
+        "the reason must name the failing attach stage: {reason}"
+    );
+    assert!(
+        reason.contains("fixture root preparation refused"),
+        "the reason must carry the underlying cause verbatim: {reason}"
+    );
+    assert!(
+        !h.thread_roots.lock().unwrap().contains_key(&tid),
+        "a failed reattach must not publish a root"
+    );
+    h.shutdown().await;
+}
+
 /// 新建会话时，`show_git_diff` 的默认基准必须落在**本会话的起点**上。
 ///
 /// 只有走真实 `thread/start` 才验得出：起点在 `start_thread_core` 里取（那时

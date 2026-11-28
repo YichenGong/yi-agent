@@ -371,6 +371,22 @@ pub(crate) async fn start_thread_core(
         sandbox,
         Arc::clone(&process_manager),
         side_source,
+        // A degraded attach opens the conversation anyway; this is how a later turn
+        // retries it once the cause (a startup lease race, a daemon still coming up)
+        // is gone, instead of staying rootless until the process restarts.
+        Some(crate::server::thread_index::DelegationReattacher::new(
+            runtimes,
+            thread_roots,
+            managed,
+            models_path,
+            bringup,
+            cfg,
+            cwd,
+            &thread_id,
+            &extra_roots,
+            live_settings,
+            Some(sandbox_baseline),
+        )),
     ));
 
     Ok(delegation_error)

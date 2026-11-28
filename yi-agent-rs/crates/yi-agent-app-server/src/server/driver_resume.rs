@@ -422,6 +422,22 @@ where
             sandbox,
             Arc::clone(&process_manager),
             side_source,
+            // The cold restore already tolerates a degraded attach; this lets a
+            // later turn retry it under this conversation's own sandbox baseline
+            // rather than the process default.
+            Some(crate::server::thread_index::DelegationReattacher::new(
+                self.runtimes,
+                self.thread_roots,
+                self.managed,
+                self.models_path,
+                self.bringup,
+                self.cfg,
+                &cwd,
+                thread_id,
+                &extra_roots,
+                self.live_settings,
+                sandbox_baseline,
+            )),
         ));
 
         // Best-effort: the session is already registered and the driver is

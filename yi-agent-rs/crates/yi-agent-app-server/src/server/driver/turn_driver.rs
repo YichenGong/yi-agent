@@ -116,6 +116,19 @@ pub(crate) async fn run_thread_driver(
     // every exit path (return, panic, task abort) unpublishes without a cleanup
     // call we could forget.
     side_source: Option<Arc<crate::side_conversation::LiveParentSource>>,
+    // How to retry this conversation's delegation attach on a later turn.
+    //
+    // `None` means "this driver must never try": a `--naked` host, a bare test
+    // driver, and any conversation that was never meant to delegate. Those keep
+    // byte-identical behaviour and still report `this conversation has no
+    // delegation root`, which is the truth for them.
+    //
+    // `Some` is captured once when the driver is spawned, from the same inputs the
+    // initial attach was given: a conversation that opened degraded because the
+    // shell had not yet registered its lease must be able to heal on a later turn,
+    // under the identity it would have had, instead of staying rootless until the
+    // process restarts.
+    reattacher: Option<crate::server::thread_index::DelegationReattacher>,
 ) {
     // Foreground authority is per *process*, so it is resolved once -- lazily, from
     // the first root this thread is handed -- and kept for the life of the driver. A
@@ -238,7 +251,7 @@ pub(crate) async fn run_thread_driver(
         let Some(TurnPrompt {
             turn_id,
             prompt,
-            activate,
+            mut activate,
             attachments: turn_attachments,
             image_blocks,
             image_refs,
@@ -287,6 +300,49 @@ pub(crate) async fn run_thread_driver(
         // root -- no delegation tools -- for the whole life of the process. Later
         // turns now re-arm instead, and the bring-up path already knows how to wait
         // out a peer that is still starting.
+        // A conversation whose attach failed when it opened has no root for the
+        // rest of the process, so every turn would report the same generic
+        // sentence even after the cause (a startup lease race, a daemon still
+        // coming up) is long gone. Retry before activating: the retry either
+        // yields the root this turn activates through, or records the real reason
+        // so the announcement below can say what actually failed.
+        //
+        // Guarded on both halves being absent. `foreground_root` means a previous
+        // turn already attached; `activate` means this turn was handed one at
+        // `thread/start`. The reattacher itself is `None` for the drivers that must
+        // never do this (`--naked`, bare test drivers), so the guard below is the
+        // only place that decides -- and those callers cannot reach it.
+        let mut reattach_error: Option<String> = None;
+        if foreground_root.is_none()
+            && activate.is_none()
+            && let Some(reattacher) = reattacher.as_ref()
+        {
+            let attempt = reattacher.clone();
+            // Blocking on purpose, like activation: the attach takes a std mutex and
+            // may wait on the daemon, and this is an async task.
+            match tokio::task::spawn_blocking(move || attempt.try_attach_root()).await {
+                Ok(Ok(root)) => {
+                    tracing::info!(
+                        %thread_id,
+                        "reattached the delegation root of a degraded conversation"
+                    );
+                    activate = Some(root);
+                }
+                Ok(Err(cause)) => {
+                    tracing::warn!(
+                        %thread_id,
+                        %cause,
+                        "delegation root reattach failed; a later turn will retry"
+                    );
+                    reattach_error = Some(cause);
+                }
+                Err(error) => {
+                    let cause = format!("delegation root reattach task failed: {error}");
+                    tracing::warn!(%thread_id, %cause);
+                    reattach_error = Some(cause);
+                }
+            }
+        }
         if !activation_attempted && let Some(binding) = activate {
             // Kept so every turn after this one can still report activity: the
             // activation happens once per thread, so later prompts carry `None`.
@@ -397,8 +453,9 @@ pub(crate) async fn run_thread_driver(
             });
             // Resolve managed vs embedded *before* preparing: a guardian's refusal
             // must be reported as such, not silently replaced by the host's own
-            // secret. Asked once per conversation, because it is a property of the
-            // host's lease rather than of the turn.
+            // secret. An *accepted* answer is kept for the life of the conversation
+            // because it is a property of the host's lease rather than of the turn;
+            // a refusal is re-asked here every turn, so a startup lease race heals.
             //
             // The source is chosen by `authority_source`, not by whether a guardian
             // manager happens to exist. A managed conversation has no manager of its
@@ -407,7 +464,7 @@ pub(crate) async fn run_thread_driver(
             // conversation with no recorded authority, which the daemon then refused
             // as a self-declared identity and which removed all five delegation tools.
             let authority_failure = match delegation_guard.as_deref_mut() {
-                Some(driver) if driver.authority().is_none() => {
+                Some(driver) if driver.needs_authority_resolution() => {
                     // Bound first: `authority_source` borrows the root, and asking the
                     // driver inline would hand it a temporary that dies at the end of
                     // the statement.
@@ -437,10 +494,16 @@ pub(crate) async fn run_thread_driver(
                 None => delegation_guard
                     .as_deref_mut()
                     .map(|driver| driver.prepare_turn(&turn_id))
+                    // The generic sentence is only the truth for a conversation that
+                    // was never meant to delegate (or has no driver at all). A turn
+                    // that just tried and failed says what actually went wrong, or
+                    // the user cannot act on it.
                     .unwrap_or_else(|| {
                         crate::server::delegation::PreparedTurn::NotReady(
                             crate::server::delegation::DelegationFailure::Unavailable(
-                                "this conversation has no delegation root".to_string(),
+                                reattach_error.take().unwrap_or_else(|| {
+                                    "this conversation has no delegation root".to_string()
+                                }),
                             ),
                         )
                     }),

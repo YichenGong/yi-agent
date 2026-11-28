@@ -611,6 +611,7 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
         built.sandbox.clone(),
         Arc::clone(&built.process_manager),
         None,
+        None,
     ));
 
     // 上一轮残留的中断(属于 turn-0)必须被忽略。
@@ -1282,6 +1283,7 @@ async fn driver_uses_unique_item_ids_across_turns() {
         built.sandbox.clone(),
         Arc::clone(&built.process_manager),
         None,
+        None,
     ));
 
     let mut client_r = BufReader::new(client_r);
@@ -1560,6 +1562,7 @@ async fn approval_request_survives_a_full_outbound_queue() {
         built.sandbox.clone(),
         Arc::clone(&built.process_manager),
         None,
+        None,
     ));
 
     // 灌满队列:模拟逐字流把 256 格填满。此刻**故意不读**。
@@ -1668,6 +1671,7 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
         None,
         built.sandbox.clone(),
         Arc::clone(&built.process_manager),
+        None,
         None,
     ));
 
@@ -2427,6 +2431,7 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
         None,
         built.sandbox.clone(),
         Arc::clone(&built.process_manager),
+        None,
         None,
     ));
 
@@ -4351,6 +4356,7 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
             true,
         ),
         yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+        None,
         None,
     ));
 
