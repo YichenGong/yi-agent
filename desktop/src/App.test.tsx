@@ -9645,3 +9645,282 @@ describe("App 侧栏揭示接线", () => {
     expect(document.querySelector('[aria-label="Expand"]')).not.toBeNull();
   });
 });
+
+// 第二阶段（spec §3.3-§3.5）：手机端冷开只读尾部、向上翻页、懒激活运行环境。
+// 全部只在 `isRemoteClient()` 为真时生效；桌面端（stdio 本地模式）仍走
+// `historyFirst` + `thread/resume`，本套断言与桌面端无关。
+describe("App remote stage2 paged history + lazy activation", () => {
+  /** 持久化 relay 绑定 —— 这正是 `isRemoteClient()` 为真的信号。 */
+  const asRemote = () =>
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+
+  const requests = (method: string) =>
+    clients[0].requests.filter((r) => r.method === method);
+
+  const resumes = () => requests("thread/resume");
+
+  /** `thread/readItems` 的入参，按调用顺序。 */
+  const reads = () =>
+    requests("thread/readItems").map((r) => r.params as {
+      threadId: string;
+      limit?: number;
+      beforeItemId?: string;
+      afterItemId?: string;
+    });
+
+  const typeMobile = (text: string) => {
+    const box = document.querySelector("textarea") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: text } });
+  };
+  const clickSend = () => fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+  /** 服务端的 resume 回包形状。 */
+  const resumeOk = (threadId: string) => ({
+    thread_id: threadId,
+    cwd: "/w",
+    model: "m",
+    permission_mode: "normal",
+  });
+
+  const item = (id: string, text: string) => ({ type: "agentMessage" as const, id, text });
+
+  it("cold-opens a remote thread with a bounded readItems and never resumes", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-42", "tail message")],
+      hasOlder: true,
+      oldestItemId: "i-41",
+    });
+    render(<App />);
+
+    await waitFor(() => expect(reads().length).toBeGreaterThan(0));
+    // 只发一条有界尾部读：limit 就是 DEFAULT_LIMITS.initialSize（60）。
+    expect(reads()).toEqual([{ threadId: "t1", limit: 60 }]);
+    // 冷开**绝不**建运行环境。
+    expect(resumes()).toHaveLength(0);
+    // 服务端说还有更早的 → 顶部入口出现。
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "加载更早消息" })).toBeTruthy(),
+    );
+    expect(screen.getByText("tail message")).toBeTruthy();
+  });
+
+  it("reuses a trimmed cache without resuming and keeps hasOlder", async () => {
+    asRemote();
+    // 服务端正确判 none（同世代、锚点仍在）：第二阶段不再因 trimmed 强升 full。
+    state.dataSources["initialize"] = () =>
+      Promise.resolve({
+        serverInfo: {}, protocolVersion: 1, capabilities: {},
+        syncPlan: [{ threadId: "t1", action: "none", epoch: 3, reason: "match" }],
+      });
+    state.dataSources["thread/readItems"] = (params) => {
+      const p = params as { afterItemId?: string };
+      return p.afterItemId
+        ? { items: [item("i-tail", "fresh tail")], hasOlder: false }
+        : { items: [], hasOlder: false };
+    };
+    // 同步元数据索引与内容缓存必须**都**预置：冷启首帧的 hints 只读
+    // `localStorage` 那份同步镜像（cacheMetaRef 的 IDB 遍历是异步的）。只写 IDB
+    // 会让裁决无从播种缓存世代，用例退化成「什么都没验」。
+    const savedAt = Date.now();
+    localStorage.setItem(
+      "yi-agent.contentMetaIndex",
+      JSON.stringify({
+        version: 1,
+        entries: [{
+          threadId: "t1", savedAt, lastServerItemId: "i-head",
+          trimmed: true, contentEpoch: 3,
+        }],
+      }),
+    );
+    contentStore.current = new MemoryContentStore();
+    await contentStore.current.write({
+      threadId: "t1", savedAt, lastServerItemId: "i-head", contentEpoch: 3,
+      items: [item("i-head", "cached head")], trimmed: true, bytes: 1,
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("cached head")).toBeTruthy());
+    // 裁剪缓存直接渲染，且**不** resume。
+    expect(resumes()).toHaveLength(0);
+    // 头部缺口以分页承载：入口必须出现（来自 trimmed，不依赖服务端 hasOlder）。
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "加载更早消息" })).toBeTruthy(),
+    );
+    // 尾部仍静默补齐（afterItemId 指向缓存锚点）。
+    await waitFor(() => expect(reads().some((r) => r.afterItemId === "i-head")).toBe(true));
+  });
+
+  it("pages upward with beforeItemId and hides the entry when hasOlder is false", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = (params) => {
+      const p = params as { beforeItemId?: string; afterItemId?: string };
+      if (p.beforeItemId === "i-41") {
+        return { items: [item("i-1", "older message")], hasOlder: false, oldestItemId: "i-1" };
+      }
+      if (p.afterItemId) return { items: [], hasOlder: false };
+      return {
+        items: [item("i-42", "tail message")],
+        hasOlder: true,
+        oldestItemId: "i-41",
+      };
+    };
+    render(<App />);
+    const button = await screen.findByRole("button", { name: "加载更早消息" });
+    fireEvent.click(button);
+
+    await waitFor(() =>
+      expect(reads().some((r) => r.beforeItemId === "i-41")).toBe(true),
+    );
+    const page = reads().find((r) => r.beforeItemId === "i-41")!;
+    expect(page.threadId).toBe("t1");
+    expect(page.limit).toBe(200);
+    // 旧条目拼在头部、新条目仍在。
+    await waitFor(() => expect(screen.getByText("older message")).toBeTruthy());
+    expect(screen.getByText("tail message")).toBeTruthy();
+    // hasOlder=false → 入口消失。
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "加载更早消息" })).toBeNull(),
+    );
+    // 翻页绝不发 resume。
+    expect(resumes()).toHaveLength(0);
+  });
+
+  it("resets pagination and re-reads the tail when the page anchor is missing", async () => {
+    asRemote();
+    let tailReads = 0;
+    state.dataSources["thread/readItems"] = (params) => {
+      const p = params as { beforeItemId?: string; afterItemId?: string; limit?: number };
+      if (p.beforeItemId === "i-41") return { items: [], hasOlder: false, anchorMissing: true };
+      if (p.afterItemId) return { items: [], hasOlder: false };
+      if (p.limit === 60) {
+        tailReads += 1;
+        // 首次冷开给出分页元数据；anchorMissing 之后的那次重拉给新的尾部。
+        return tailReads === 1
+          ? { items: [item("i-42", "tail message")], hasOlder: true, oldestItemId: "i-41" }
+          : { items: [item("i-99", "rewritten tail")], hasOlder: false, oldestItemId: "i-99" };
+      }
+      return { items: [], hasOlder: false };
+    };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "加载更早消息" }));
+
+    await waitFor(() => expect(tailReads).toBe(2));
+    await waitFor(() => expect(screen.getByText("rewritten tail")).toBeTruthy());
+    // 重置后 hasOlder=false：入口不再出现。
+    expect(screen.queryByRole("button", { name: "加载更早消息" })).toBeNull();
+    expect(resumes()).toHaveLength(0);
+  });
+
+  it("activates the runtime lazily on the first send, then reuses it", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+    });
+    state.dataSources["thread/resume"] = (params) => resumeOk((params as { threadId: string }).threadId);
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+    expect(resumes()).toHaveLength(0);
+
+    typeMobile("hello there");
+    clickSend();
+    await waitFor(() => expect(requests("turn/start").length).toBe(1));
+    // 恰好一次轻量激活：skipHistory，不带 historyFirst。
+    expect(resumes()).toHaveLength(1);
+    const resume = resumes()[0].params as { threadId: string; skipHistory?: boolean; historyFirst?: boolean };
+    expect(resume.threadId).toBe("t1");
+    expect(resume.skipHistory).toBe(true);
+    expect(resume.historyFirst).toBeUndefined();
+    // resume 必须先于 turn/start。
+    const methods = clients[0].requests.map((r) => r.method);
+    expect(methods.indexOf("thread/resume")).toBeLessThan(methods.indexOf("turn/start"));
+
+    // 第二次发送不再激活（runtimeState 已是 active）。
+    typeMobile("second message");
+    clickSend();
+    await waitFor(() => expect(requests("turn/start").length).toBe(2));
+    expect(resumes()).toHaveLength(1);
+  });
+
+  it("keeps the draft when activation fails and retries with another skipHistory resume", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+    });
+    let attempt = 0;
+    state.dataSources["thread/resume"] = (params) => {
+      attempt += 1;
+      if (attempt === 1) throw { code: -32602, message: "unknown thread" };
+      return resumeOk((params as { threadId: string }).threadId);
+    };
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+
+    typeMobile("keep my draft");
+    clickSend();
+    await waitFor(() => expect(resumes()).toHaveLength(1));
+    // 失败：草稿保留、一条 turn 都不发。
+    await waitFor(() =>
+      expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe("keep my draft"),
+    );
+    expect(requests("turn/start")).toHaveLength(0);
+
+    // 再次发送清掉旧 activationError 并重试激活，成功后继续发出。
+    clickSend();
+    await waitFor(() => expect(resumes()).toHaveLength(2));
+    expect((resumes()[1].params as { skipHistory?: boolean }).skipHistory).toBe(true);
+    await waitFor(() => expect(requests("turn/start").length).toBe(1));
+  });
+
+  it("resets runtimeState on reconnect and activates before reading the diff", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+    });
+    state.dataSources["thread/resume"] = (params) => resumeOk((params as { threadId: string }).threadId);
+    state.dataSources["thread/diff/read"] = () => ({
+      base: null, baseKind: "none", mergeBase: null, commits: [], files: [],
+      unifiedDiff: "", truncated: false,
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+
+    // 在只读态打开 Git Diff（手机端没有那个常驻图标，走既有的程序化聚焦入口，
+    // 它与用户点 Tab 共用 `changeDetailTab` → `diff.loadThreadDiff`）。
+    // 必须先轻量激活，再读 diff。
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({ method: "ui/gitDiff/focus", params: { threadId: "t1", note: null } });
+      }
+    });
+    await waitFor(() => expect(requests("thread/diff/read").length).toBeGreaterThan(0));
+    expect(resumes()).toHaveLength(1);
+    expect((resumes()[0].params as { skipHistory?: boolean }).skipHistory).toBe(true);
+    const methods = clients[0].requests.map((r) => r.method);
+    expect(methods.indexOf("thread/resume")).toBeLessThan(methods.indexOf("thread/diff/read"));
+
+    // 断线重连：新客户端把 runtimeState 保守重置为 cold，
+    // 于是下一次发送又要激活一次。
+    act(() => {
+      for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 });
+    });
+    await waitFor(() => expect(clients.length).toBe(2));
+    await waitFor(() =>
+      expect(clients[1].requests.some((r) => r.method === "thread/readItems")).toBe(true),
+    );
+    typeMobile("after reconnect");
+    clickSend();
+    await waitFor(() =>
+      expect(
+        clients[1].requests.filter((r) => r.method === "thread/resume").length,
+      ).toBe(1),
+    );
+    expect(
+      (clients[1].requests.find((r) => r.method === "thread/resume")?.params as
+        { skipHistory?: boolean }).skipHistory,
+    ).toBe(true);
+  });
+});

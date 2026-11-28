@@ -56,7 +56,7 @@ export function derivePaginationFromRead(
   if (typeof res.hasOlder !== "boolean") {
     return { hasOlder: false, oldestItemId: null };
   }
-  if (res.hasOlder && res.items.length === 0) {
+  if (res.hasOlder && (res.items?.length ?? 0) === 0) {
     return { hasOlder: false, oldestItemId: null };
   }
   return {

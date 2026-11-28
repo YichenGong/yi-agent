@@ -23,11 +23,23 @@ import type { RpcClient } from "../lib/rpc";
 export function useDiffState({
   rpc,
   currentIdRef,
+  ensureActive,
 }: {
   /** 取当前的 RPC 客户端；未连接即 null（各动作据此静默返回）。 */
   rpc: () => RpcClient | null;
   /** 当前会话 id 的 live 影子（App 维护，与本 hook 只读共享）。 */
   currentIdRef: { current: string | null };
+  /**
+   * 手机端的懒激活接缝（spec §3.5）：`thread/diff/read` / `thread/view/read` 在
+   * 服务端先过 `require_known_thread`，只读态（`runtimeState === "cold"`）的会话
+   * 会被拒。所以发请求前先确保运行环境已激活。
+   *
+   * 返回 `false` 表示激活失败/超时：此时**保留面板原状**直接返回，既不写错误也
+   * 不清空快照——激活失败说的是运行环境，不是「这条会话没有 diff」。
+   *
+   * 桌面端不传（stdio 本地模式没有冷会话，行为逐字节不变）。
+   */
+  ensureActive?: (threadId: string) => Promise<boolean>;
 }) {
   // 会话级 diff 快照与它的加载态/提交下钻态，全部由面板消费。
   const [threadDiff, setThreadDiff] = useState<ThreadDiffResult | null>(null);
@@ -70,6 +82,7 @@ export function useDiffState({
   const loadThreadDiff = async (threadId: string, base?: string | null) => {
     const c = rpc();
     if (!c) return;
+    if (ensureActive && !(await ensureActive(threadId))) return;
     diffReqRef.current += 1;
     const token = diffReqRef.current;
     const owned = () => token === diffReqRef.current && threadId === currentIdRef.current;
@@ -116,6 +129,7 @@ export function useDiffState({
   const openCommit = async (threadId: string, sha: string) => {
     const c = rpc();
     if (!c) return;
+    if (ensureActive && !(await ensureActive(threadId))) return;
     try {
       const r = await c.request<DiffTextResult>("thread/diff/read", { threadId, commit: sha });
       if (threadId !== currentIdRef.current) return;
@@ -145,6 +159,7 @@ export function useDiffState({
   const loadViewFrame = async (threadId: string, refresh = false) => {
     const c = rpc();
     if (!c) return;
+    if (ensureActive && !(await ensureActive(threadId))) return;
     viewReqRef.current += 1;
     const token = viewReqRef.current;
     const owned = () => token === viewReqRef.current && threadId === currentIdRef.current;
@@ -172,6 +187,7 @@ export function useDiffState({
   const loadFile = async (threadId: string, path: string) => {
     const c = rpc();
     if (!c) return;
+    if (ensureActive && !(await ensureActive(threadId))) return;
     try {
       const r = await c.request<DiffTextResult>("thread/diff/read", { threadId, path });
       if (threadId !== currentIdRef.current) return;
