@@ -5,6 +5,27 @@ README 只保留安装与核心功能。这里放细节：其余安装方式、�
 
 ## 其余安装方式
 
+### 安装后找不到 yi-agent 命令
+
+装完了却提示 `command not found: yi-agent`，通常是包的 bin 目录不在 `PATH` 里：
+
+- **npm 渠道**：把全局 bin 目录加进 `PATH`，并写进 shell 配置让新终端也生效。
+
+  ```bash
+  export PATH="$(npm prefix -g)/bin:$PATH"
+  ```
+
+- **Homebrew 渠道**：先确认 `brew shellenv` 已加载；若已有同名文件占着链接位置，
+  用 `brew link --overwrite yi-agent` 重新链接。
+
+  ```bash
+  eval "$(brew shellenv)"
+  brew link --overwrite yi-agent
+  ```
+
+另外注意：装包时若漏了 `-g`，包会装进当前目录的 `./node_modules/.bin`，而不是
+全局 `PATH`，只能在项目里用 `npx yi-agent` 或该目录下的相对路径调用。
+
 ### 直接下载
 
 到 [Releases](https://github.com/YichenGong/yi-agent/releases) 下载对应平台的
