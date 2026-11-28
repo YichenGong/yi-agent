@@ -10,6 +10,12 @@
 
 /* 语义色 token。组件只引用这些语义名，不写字面色阶，切 data-theme 即整体换肤。 */
 :root {
+  /*
+   * 原生控件（滚动条、表单、textarea 的插入符、日期选择器）由浏览器按
+   * `color-scheme` 决定画深还是画浅，它们不读我们的 CSS 变量。不声明的话，
+   * 浅色主题下滚动条仍是深色 UI，与整页观感割裂。
+   */
+  color-scheme: dark;
   --surface: #0a0a0a;
   --panel: #171717;
   --raised: #262626;
@@ -56,6 +62,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --surface: #ffffff;
   --panel: #f5f5f5;
   --raised: #e5e5e5;
