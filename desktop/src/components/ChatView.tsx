@@ -992,7 +992,10 @@ export function ChatView({
       // 用户自己滚到的新位置就是新的阅读锚点：此后锚点**上方**内容长高
       // （图片迟到、工具卡展开）必须把它纠正回来，否则视口会整体位移。
       // 贴底时不持锚点——那是「跟随」而不是「阅读中某一屏」。
-      if (next !== null) holdAnchorRef.current?.(next);
+      if (next !== null) {
+        const anchorTop = boxes.find((b) => b.id === next.itemId)?.top ?? null;
+        holdAnchorRef.current?.(next, anchorTop);
+      }
     };
 
     const onScroll = () => {

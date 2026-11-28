@@ -1412,14 +1412,16 @@ describe("ChatView auto-scroll", () => {
       scroller = container.firstElementChild as HTMLElement;
       rerender(<ChatView items={list} threadId="A" anchor={anchorA} />);
 
-      // 用户自己往上翻。
+      // 用户自己往上翻到 500（放弃了原恢复锚点 a10）。
       state.scrollTop = 500;
       fireEvent.scroll(scroller);
-      // 接着上方内容变高：校正必须让位。
+      // 接着上方 a0 长高 300px（100 -> 400）：
+      // 不能被旧锚点 a10 的偏移拽回 1312，而是按内容坐标系真实位移 +300 补偿到 800，
+      // 既 100% 保留用户刚滚出的位置，又让当前正在读的 a5 在屏幕里静止不动。
       rebuild(400);
       rerender(<ChatView items={list} threadId="A" anchor={anchorA} />);
       await act(async () => { await new Promise((r) => setTimeout(r, 150)); });
-      expect(state.scrollTop).toBe(500);
+      expect(state.scrollTop).toBe(800);
     } finally {
       proto.getBoundingClientRect = saved.rect;
       for (const [name, desc] of [

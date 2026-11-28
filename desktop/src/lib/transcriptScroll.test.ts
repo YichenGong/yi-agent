@@ -351,3 +351,144 @@ describe("TranscriptScrollCoordinator: 纠正必须用锚点自己的坐标", ()
     ).toEqual({ kind: "write", top: 5220, following: false });
   });
 });
+
+describe("TranscriptScrollCoordinator: 流式滑动纯内容位移补偿", () => {
+  it("路径 A：holdAnchor 后用户触控板滑动（未先收到 scroll 事件），锚点自身坐标未变时绝不回拉", () => {
+    const c = atRest();
+    const L1 = layout({
+      generation: 1,
+      scrollTop: 5000,
+      anchor: { itemId: "i-200", offset: -10 },
+      anchorTop: 4990,
+      positions: { "i-199": 4890, "i-200": 4990, "i-201": 5090 },
+    });
+    c.planLayout(L1);
+    c.acceptLayout(L1);
+
+    // capture() 在 scrollTop=4950 时调用 holdAnchor，此时 i-200 的内容坐标是 4990。
+    c.holdAnchor({ itemId: "i-200", offset: 40 }, 4990);
+
+    // 触控板惯性继续滑动到 4880，scroll 事件尚未派发前流式 delta 触发 planLayout。
+    // i-200 自身内容坐标仍是 4990（上方零位移），绝不能把 scrollTop 拽回 4950。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 2,
+          maxTop: 9040,
+          scrollTop: 4880,
+          anchor: { itemId: "i-199", offset: 10 },
+          anchorTop: 4890,
+          readingAnchorTop: 4990,
+          positions: { "i-199": 4890, "i-200": 4990, "i-201": 5090 },
+        }),
+      ),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("路径 B：流式重绘 acceptLayout 后用户继续滑动（未先收到 scroll 事件），内容未位移时绝不回拉", () => {
+    const c = atRest();
+    const L1 = layout({
+      generation: 1,
+      scrollTop: 5000,
+      anchor: { itemId: "i-200", offset: -10 },
+      anchorTop: 4990,
+      positions: { "i-199": 4890, "i-200": 4990 },
+    });
+    c.planLayout(L1);
+    c.acceptLayout(L1);
+
+    // 帧 1：用户滑到 4920，scroll 事件先到，流式 delta 随后触发 planLayout + acceptLayout。
+    c.acceptUserScroll(4920, 9000);
+    const L2 = layout({
+      generation: 2,
+      maxTop: 9020,
+      scrollTop: 4920,
+      anchor: { itemId: "i-199", offset: -30 },
+      anchorTop: 4890,
+      positions: { "i-198": 4790, "i-199": 4890, "i-200": 4990 },
+    });
+    expect(c.planLayout(L2)).toEqual({ kind: "none" });
+    c.acceptLayout(L2);
+
+    // 帧 2：触控板惯性继续滑到 4840，在 scroll 事件派发前下一个流式 delta 触发 planLayout。
+    // 内容坐标未变，绝不能被拽回 4920。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 3,
+          maxTop: 9060,
+          scrollTop: 4840,
+          anchor: { itemId: "i-198", offset: -50 },
+          anchorTop: 4790,
+          positions: { "i-198": 4790, "i-199": 4890, "i-200": 4990 },
+        }),
+      ),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("滑动竞态期间若上方真的增高 300px，只补偿 +300 且保留用户刚滑出的位移，且不重复补偿", () => {
+    const c = atRest();
+    c.holdAnchor({ itemId: "i-200", offset: 40 }, 4990);
+
+    // 用户从 4950 滑到 4880，同时上方翻页使 i-200 从 4990 下移到 5290（真实增高 +300）。
+    // 正确落点是 4880 + 300 = 5180，而不是回拉到 4950 + 300 = 5250。
+    const L2 = layout({
+      generation: 2,
+      maxTop: 9300,
+      scrollTop: 4880,
+      anchor: { itemId: "i-199", offset: 310 },
+      anchorTop: 5190,
+      readingAnchorTop: 5290,
+      positions: { "i-199": 5190, "i-200": 5290 },
+    });
+    expect(c.planLayout(L2)).toEqual({ kind: "write", top: 5180, following: false });
+    c.acceptLayout({ ...L2, scrollTop: 5180 });
+    c.acknowledgeWrite(5180, 9300);
+
+    // 紧接着下一次无位移 planLayout 不得再次补偿同一笔 300px。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 3,
+          maxTop: 9320,
+          scrollTop: 5180,
+          anchor: { itemId: "i-200", offset: 110 },
+          anchorTop: 5290,
+          readingAnchorTop: 5290,
+          positions: { "i-199": 5190, "i-200": 5290 },
+        }),
+      ),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("越界被守卫拦住时不提前覆写基线，后续空间足够时仍能补上这笔位移", () => {
+    const c = atRest();
+    c.holdAnchor({ itemId: "i-200", offset: 40 }, 4990);
+
+    // 上方增高 +300px，但此刻 maxTop 只有 5100，放不下 4880 + 300 = 5180。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 2,
+          maxTop: 5100,
+          scrollTop: 4880,
+          readingAnchorTop: 5290,
+          positions: { "i-200": 5290 },
+        }),
+      ),
+    ).toEqual({ kind: "none" });
+
+    // 下一帧 maxTop 增长到 9300，空间已足够，必须仍以 4990 为基线补回 +300 -> 5180。
+    expect(
+      c.planLayout(
+        layout({
+          generation: 3,
+          maxTop: 9300,
+          scrollTop: 4880,
+          readingAnchorTop: 5290,
+          positions: { "i-200": 5290 },
+        }),
+      ),
+    ).toEqual({ kind: "write", top: 5180, following: false });
+  });
+});

@@ -290,4 +290,104 @@ describe("useTranscriptScroll: 上滑防颤抖与 ResizeObserver 增量观察", 
       globalThis.requestAnimationFrame = origRAF;
     }
   });
+
+  it("流式重绘与触控板滑动竞态（holdAnchor 后 scrollTop 移动且未先派发 scroll）绝不回拉", () => {
+    const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "t1" }));
+    const { el, state } = mount(result.current, {
+      scrollHeight: 6000,
+      clientHeight: 400,
+      scrollTop: 5000,
+    });
+    el.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 400, left: 0, right: 600, width: 600, height: 400 }) as DOMRect;
+    let rowContentTop = 4990;
+    const row = document.createElement("div");
+    row.dataset.itemId = "m-100";
+    row.getBoundingClientRect = () =>
+      ({
+        top: rowContentTop - state.scrollTop,
+        bottom: rowContentTop + 100 - state.scrollTop,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 100,
+      }) as DOMRect;
+    el.appendChild(row);
+
+    // 1) 建立非贴底状态与阅读锚点（模拟 ChatView capture() 传入锚点坐标）。
+    act(() => {
+      result.current.releaseFollow();
+      result.current.holdAnchor({ itemId: "m-100", offset: -10 }, rowContentTop);
+      result.current.planLayout();
+    });
+    expect(state.scrollTop).toBe(5000);
+
+    // 2) 触控板继续上滑到 4910，但 scroll 事件尚未派发前，流式回复在下方追加内容并触发 planLayout。
+    let written: number | null = null;
+    act(() => {
+      state.scrollHeight = 6120;
+      state.scrollTop = 4910;
+      written = result.current.planLayout();
+    });
+    expect(written).toBeNull();
+    expect(state.scrollTop).toBe(4910);
+
+    // 3) 随后上方真实增高 200px（rowContentTop 从 4990 变成 5190）：应从 4910 补偿到 5110。
+    act(() => {
+      rowContentTop = 5190;
+      state.scrollHeight = 6320;
+      written = result.current.planLayout();
+    });
+    expect(written).toBe(5110);
+    expect(state.scrollTop).toBe(5110);
+  });
+
+  it("holdAnchor 传入的锚点坐标就是基线：随后上方增高当帧补偿，不多等一帧", () => {
+    // 判别性：`lastLayout` 里没有这条消息（采集时它还没挂载），所以只传 `anchor` 的
+    // `holdAnchor` 建不出基线。若 hook 吞掉了 `anchorTop`，第一次 `planLayout` 只能
+    // 「建基线」并返回 null，视口会滞后一帧；透传则当帧就按真实位移补偿。
+    const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "t1" }));
+    const { el, state } = mount(result.current, {
+      scrollHeight: 6000,
+      clientHeight: 400,
+      scrollTop: 5000,
+    });
+    el.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 400, left: 0, right: 600, width: 600, height: 400 }) as DOMRect;
+
+    // 1) 还没有任何消息行时先落一份几何：它的 positions 是空的。
+    act(() => {
+      result.current.releaseFollow();
+      result.current.planLayout();
+    });
+    expect(state.scrollTop).toBe(5000);
+
+    // 2) capture() 在 m-100 内容坐标 5190 时持锚点（调用方已量出该坐标）。
+    act(() => {
+      state.scrollTop = 4910;
+      result.current.holdAnchor({ itemId: "m-100", offset: -280 }, 5190);
+    });
+    expect(state.scrollTop).toBe(4910);
+
+    // 3) 锚点上方真实增高 200px（5190 -> 5390）后立刻 planLayout：应补偿到 5110。
+    const row = document.createElement("div");
+    row.dataset.itemId = "m-100";
+    row.getBoundingClientRect = () =>
+      ({
+        top: 5390 - state.scrollTop,
+        bottom: 5490 - state.scrollTop,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 100,
+      }) as DOMRect;
+    el.appendChild(row);
+    let written: number | null = null;
+    act(() => {
+      state.scrollHeight = 6320;
+      written = result.current.planLayout();
+    });
+    expect(written).toBe(5110);
+    expect(state.scrollTop).toBe(5110);
+  });
 });
