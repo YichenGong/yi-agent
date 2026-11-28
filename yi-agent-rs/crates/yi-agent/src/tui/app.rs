@@ -10028,22 +10028,35 @@ mod tests {
         ]));
         let source = ScriptedEvents { events };
 
-        run_tui_with_backend_and_events(
+        let mut history = HistoryState::new();
+        let mut input = InputLine::new();
+        let mut title = crate::tui::title::TitleHandle::disabled();
+        run_loop(
             &mut terminal,
             &mut agent_rx,
-            &input_tx,
-            &interrupt_tx,
-            &kill_tx,
-            &control_tx,
-            &decision_tx,
+            &mut history,
+            &mut input,
+            TuiChannels::from_senders(
+                &input_tx,
+                &interrupt_tx,
+                &kill_tx,
+                &control_tx,
+                &decision_tx,
+            ),
             &is_running,
             &source,
+            "test-model",
+            yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
+            project.path().to_path_buf(),
+            yi_agent_mcp::McpManager::empty(),
             &snapshot_for_tests(),
             &catalog_for_tests(),
+            TuiTheme::DARK,
+            &mut title,
         )
         .unwrap();
 
-        // 1. 任何一帧都不该出现启动对话框的标题。
+        // 1. 渲染缓冲区不该出现启动对话框的标题。
         let rendered: String = terminal
             .backend()
             .buffer()

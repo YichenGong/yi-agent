@@ -1,8 +1,7 @@
 //! 主题偏好：读写 `<workdir>/.yi-agent/preferences.json` 的 `theme` 键。
 //!
-//! 该文件是共享的（`subagent_runtime`、`example_plugin_switch` 也写它），因此
-//! 写必须是读-改-写并保留无关键；落盘用「临时文件 + rename」保证原子性，
-//! 与 `yi-agent/src/tui/runtime_prefs.rs` 同一约定。
+//! 该文件是共享的（kanban 插件开关、历史遗留键等也可能在其中），因此
+//! 写必须是读-改-写并保留无关键；落盘用「临时文件 + rename」保证原子性。
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +40,7 @@ pub fn preferences_path(workdir: &Path) -> PathBuf {
 
 /// 读主题。缺文件 / 不可读 / 损坏一律回退 `Dark`——坏偏好绝不阻断启动。
 ///
-/// 与 `yi-agent/src/tui/runtime_prefs.rs` 同一约定:缺文件是正常情形,不打日志;
+/// 缺文件是正常情形,不打日志;
 /// 文件存在却读不出来或解析不了则 `tracing::warn!`(两类措辞不同),否则
 /// 「我的主题总是复位」在日志里无从诊断。回退值不变。
 pub fn load(workdir: &Path) -> Theme {
@@ -386,7 +385,7 @@ fn read_write_key(
     }
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(object))
         .map_err(std::io::Error::other)?;
-    // 临时名逐次唯一:同一目录可能有并发写者(runtime_prefs、kanban 的 scaffold
+    // 临时名逐次唯一:同一目录可能有并发写者(kanban 的 scaffold 等
     // 写的是同一个 `preferences.json`),固定名会互相截断。
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = temp_path_for(&dir, seq);
@@ -405,7 +404,7 @@ static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// 一次写入所用的临时文件名:`preferences.json.<pid>.<seq>.tmp`。
 ///
 /// 与 `thread_store::write_atomic` 同一约定。`preferences.json` 是共享文件
-/// (`runtime_prefs` 与 kanban 的 `scaffold` 也写它):固定的
+/// (kanban 的 `scaffold` 等也写它):固定的
 /// `preferences.json.tmp` 会让并发写者互相截断、或把对方刚写的内容 rename
 /// 成自己的结果。最终的 `preferences.json` 与「读-改-写 + rename」不变。
 fn temp_path_for(dir: &Path, seq: u64) -> PathBuf {
