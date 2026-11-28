@@ -9,6 +9,8 @@ mod foreground_root;
 #[cfg(desktop)]
 pub mod island;
 #[cfg(desktop)]
+pub mod island_macos;
+#[cfg(desktop)]
 mod login_shell_path;
 #[cfg(desktop)]
 mod remote;
@@ -59,6 +61,8 @@ pub fn run() {
         // 浮窗的模型快照：`island_open_thread` 用它校验要被打开的会话确实
         // 出现在浮窗当前看到的内容里。
         .manage(island::IslandSnapshot::new())
+        // 最近一次探测到的主屏刘海几何：屏幕变化时据此判断要不要推 island://screen。
+        .manage(island::IslandScreenSnapshot::new())
         .invoke_handler(tauri::generate_handler![
             bridge::rpc,
             bridge::rpc_respond,
@@ -95,6 +99,7 @@ pub fn run() {
             island::island_open_thread,
             island::island_resize,
             island::island_state,
+            island::island_screen_info,
             island::island_set_enabled
         ])
         .setup(|app| {

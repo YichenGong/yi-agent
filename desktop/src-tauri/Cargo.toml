@@ -57,6 +57,15 @@ yi-agent-flags = { path = "../../yi-agent-rs/crates/yi-agent-flags" }
 # 所以它必须是桌面自己的依赖，而不是经 supervisors 间接获得（那会拖进 SQLite）。
 yi-agent-lifecycle = { path = "../../yi-agent-rs/crates/yi-agent-lifecycle" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# 物理刘海探测与 NSWindow 层级：必须直接持有 AppKit 绑定，Tauri 的
+# `always_on_top` 只到 `NSFloatingWindowLevel`(3)，压不住菜单栏(24)。
+# 版本刻意与 Cargo.lock 现有条目对齐（objc2 0.6.4 / objc2-app-kit 0.3.2 /
+# objc2-foundation 0.3.2），不引入新的依赖树。
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSScreen"] }
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "objc2-core-foundation"] }
+
 [dev-dependencies]
 # Bridge tests write/read `preferences.json` in a throwaway home.
 tempfile = "3"

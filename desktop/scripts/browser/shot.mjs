@@ -24,6 +24,7 @@ const PAGES = {
   "subagent-trace": "/scripts/browser/subagent-trace.html",
   "session-completeness": "/scripts/browser/session-completeness.html",
   "process-panel": "/scripts/browser/process-panel.html",
+  "island": "/scripts/browser/island.html",
   "island-idle": "/scripts/browser/island.html",
   "island-running": "/scripts/browser/island.html",
   "island-mixed": "/scripts/browser/island.html",

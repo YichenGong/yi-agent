@@ -73,6 +73,7 @@ const APP_COMMANDS: &[&str] = &[
     "island_open_thread",
     "island_resize",
     "island_state",
+    "island_screen_info",
     "island_set_enabled",
 ];
 

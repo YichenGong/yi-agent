@@ -10,15 +10,12 @@ use serde::{Deserialize, Serialize};
 /// 浮窗的窗口 label。
 pub const ISLAND_WINDOW: &str = "dynamic-island";
 
-/// 屏幕顶部留白（逻辑像素）。菜单栏高度因机型而异，40 是安全值：
-/// 不会压住菜单栏，又足够贴近顶部。
-const TOP_MARGIN: f64 = 40.0;
-
-/// 浮窗初始宽度。必须与 `desktop/src/lib/island/model.ts` 的 `ISLAND_WIDTH_PX`
-/// 一致：`apply_model` 推模型后立刻 `show()`，不等前端 resize，两处不一致会在
-/// 每次「空闲 → 有内容」的首次显示时看到一次横向跳变（spec §3.3）。
-const INITIAL_WIDTH: f64 = 472.0;
-const INITIAL_HEIGHT: f64 = 64.0;
+/// 浮窗初始宽度。与前端收起态（无刘海）总宽 `220px` 一致：`apply_model`
+/// 推模型后立刻 `show()`，不等前端 resize，两处不一致会在每次「空闲 → 有内容」
+/// 的首次显示时看到一次横向跳变（spec §3.3）。展开/有刘海时的真实尺寸随后由
+/// 前端测量经 `island_resize` 设置。
+const INITIAL_WIDTH: f64 = 220.0;
+const INITIAL_HEIGHT: f64 = 32.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandFinished {
@@ -67,11 +64,108 @@ impl IslandModel {
 ///
 /// 单独抽出来是为了可测：真实屏幕尺寸在 CI 上不可得，而这套算术
 /// （居中 + 夹取）恰恰是最容易写错的部分。
-pub fn centered_at_top(screen_width: f64, _screen_height: f64, island_width: f64) -> (f64, f64) {
+///
+/// `y` 恒为 `0.0`：岛要包住物理摄像头刘海，必须紧贴屏幕绝对顶边（设计文档
+/// §2.3）。菜单栏层级由 `island_macos::configure_notch_window` 抬到
+/// `NSMainMenuWindowLevel + 3`，不再靠留白躲开菜单栏。
+pub fn position_for_notch(screen_width: f64, window_width: f64) -> (f64, f64) {
+    if !screen_width.is_finite() || !window_width.is_finite() {
+        return (0.0, 0.0);
+    }
     // 夹到 0：窄屏上岛可能比屏幕还宽，负 x 会把窗口推到屏幕左侧之外，
     // 用户会以为它没出现。
-    let x = ((screen_width - island_width) / 2.0).max(0.0);
-    (x, TOP_MARGIN)
+    let x = ((screen_width - window_width) / 2.0).max(0.0);
+    (x, 0.0)
+}
+
+/// 旧签名保留（`ensure_window` / `island_resize` / 测试仍在用）。
+/// `screen_height` 不参与计算：纵向恒贴顶边。
+pub fn centered_at_top(screen_width: f64, _screen_height: f64, island_width: f64) -> (f64, f64) {
+    position_for_notch(screen_width, island_width)
+}
+
+/// 最近一次探测到的主屏刘海几何，用于在屏幕变化（外接屏插拔/切主屏）时推送。
+pub struct IslandScreenSnapshot(std::sync::Mutex<crate::island_macos::ScreenNotchInfo>);
+
+impl IslandScreenSnapshot {
+    pub fn new() -> Self {
+        Self(std::sync::Mutex::new(
+            crate::island_macos::ScreenNotchInfo::default(),
+        ))
+    }
+
+    pub fn current(&self) -> crate::island_macos::ScreenNotchInfo {
+        self.0.lock().map(|g| *g).unwrap_or_default()
+    }
+
+    /// 只有几何真的变了才返回 `true`，调用方据此决定要不要推 `island://screen`。
+    /// `show_model` / `island_resize` 每帧都会走到这里，无条件推送会把事件流灌满。
+    pub fn update_if_changed(&self, next: crate::island_macos::ScreenNotchInfo) -> bool {
+        let Ok(mut guard) = self.0.lock() else {
+            return false;
+        };
+        if *guard == next {
+            return false;
+        }
+        *guard = next;
+        true
+    }
+}
+
+impl Default for IslandScreenSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 取当前主屏刘海几何；拿不到 AppKit 数据（非 macOS / 非主线程）时退回
+/// monitor 尺寸，只填 `screenWidth`。岛靠它决定贴哪条边、居中到哪。
+fn resolve_screen_info<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> crate::island_macos::ScreenNotchInfo {
+    if let Some(info) = crate::island_macos::query_primary_notch_info() {
+        return info;
+    }
+    let screen_width = window
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| f64::from(m.size().width) / m.scale_factor())
+        .unwrap_or(0.0);
+    crate::island_macos::ScreenNotchInfo {
+        has_notch: false,
+        notch_width: 0.0,
+        notch_height: 0.0,
+        screen_width,
+    }
+}
+
+/// 探测一次屏幕几何，变化时推给浮窗，并把本次结果返回给调用方用于定位。
+///
+/// 为什么要"探测 + 推送"绑在一起：插拔外接屏或切换主屏后，浮窗的刘海占位
+/// 必须跟着变，否则会留一块不存在的空白（或漏掉真实刘海）。唯一的探测时机
+/// 就是这里——`show_model` 与 `island_resize` 都会经过。
+fn sync_screen_info<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+) -> crate::island_macos::ScreenNotchInfo {
+    use tauri::{Emitter, EventTarget, Manager};
+
+    let info = resolve_screen_info(window);
+    let changed = app
+        .try_state::<IslandScreenSnapshot>()
+        .map(|snap| snap.update_if_changed(info))
+        .unwrap_or(false);
+    if changed {
+        let _ = app.emit_to(
+            EventTarget::AnyLabel {
+                label: ISLAND_WINDOW.to_string(),
+            },
+            "island://screen",
+            info,
+        );
+    }
+    info
 }
 
 /// 把模型交给浮窗：必要时建窗口、按内容设尺寸、定向推事件。
@@ -136,6 +230,9 @@ fn show_model<R: tauri::Runtime>(
         "island://model",
         model,
     )?;
+    // 每次真正要显示之前对一次屏幕几何：插拔外接屏 / 切主屏后，浮窗的刘海
+    // 占位与居中位置都要跟着变（设计文档 §2.3）。
+    sync_screen_info(app, window);
     window.show()?;
     Ok(())
 }
@@ -177,16 +274,16 @@ pub fn ensure_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
     .visible(false)
     .build()?;
 
-    // 位置：主显示器顶部居中。用主显示器而不是主窗口所在的那块：
+    // 层级必须在这里抬一次：Tauri 的 `always_on_top(true)` 只到
+    // `NSFloatingWindowLevel`(3)，会被菜单栏(24)压住，也盖不住物理刘海
+    // （设计文档 §2.1）。
+    crate::island_macos::configure_notch_window(&window);
+
+    // 位置：主显示器顶部居中、紧贴 y=0。用主显示器而不是主窗口所在的那块：
     // 用户把主窗口拖到副屏时，岛不该跟着跑过去（设计文档 §12）。
-    if let Some(monitor) = window.primary_monitor()? {
-        let scale = monitor.scale_factor();
-        let size = monitor.size();
-        let (x, y) = centered_at_top(
-            f64::from(size.width) / scale,
-            f64::from(size.height) / scale,
-            INITIAL_WIDTH,
-        );
+    let info = sync_screen_info(app, &window);
+    if info.screen_width > 0.0 {
+        let (x, y) = position_for_notch(info.screen_width, INITIAL_WIDTH);
         window.set_position(tauri::LogicalPosition::new(x, y))?;
     }
 
@@ -294,9 +391,9 @@ pub fn island_resize<R: tauri::Runtime>(
     let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
         return Ok(());
     };
-    // 0 尺寸是「我不需要显示」的信号，藏起来而不是设一个 0x0 的窗口
-    // （某些平台会对 0 尺寸报错）。
-    if width <= 0.0 || height <= 0.0 {
+    // 0 或非有限尺寸是「我不需要显示」的信号，藏起来而不是设一个异常尺寸
+    // （NaN / Inf 会绕过 `<= 0.0` 判断并导致底层窗口定位异常）。
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         let _ = window.hide();
         return Ok(());
     }
@@ -316,19 +413,29 @@ pub fn island_resize<R: tauri::Runtime>(
     // 却没出现」。加上这一句，正尺寸即可自愈，不依赖调用顺序。
     window.show().map_err(|e| e.to_string())?;
 
-    if let Some(monitor) = window.primary_monitor().map_err(|e| e.to_string())? {
-        let scale = monitor.scale_factor();
-        let size = monitor.size();
-        let (x, y) = centered_at_top(
-            f64::from(size.width) / scale,
-            f64::from(size.height) / scale,
-            width,
-        );
+    // 每次改尺寸都顺带对一次屏幕几何并重新居中：宽度变了，居中位置就得跟着变；
+    // 屏幕本身变了，刘海占位也要同步（设计文档 §2.3 / §4.2）。
+    let info = sync_screen_info(&app, &window);
+    if info.screen_width > 0.0 {
+        let (x, y) = position_for_notch(info.screen_width, width);
         window
             .set_position(tauri::LogicalPosition::new(x, y))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// 浮窗启动时主动拉一次屏幕几何，补上「推送早于监听」丢掉的那一帧
+/// （与 `island_state` 同一个理由）。同时刷新缓存快照并推送变化。
+#[tauri::command]
+pub fn island_screen_info<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+) -> Result<crate::island_macos::ScreenNotchInfo, String> {
+    use tauri::Manager;
+
+    require_caller(&webview, ISLAND_WINDOW)?;
+    let app = webview.app_handle().clone();
+    Ok(sync_screen_info(&app, &webview))
 }
 
 /// 浮窗加载完成后主动拉取当前模型。
@@ -667,12 +774,48 @@ mod tests {
         assert_eq!(ISLAND_WINDOW, "dynamic-island");
     }
 
-    // 居中位置：屏幕上宽 1440 时，宽 320 的岛应落在 x=560。
     #[test]
-    fn centres_horizontally_at_the_top() {
+    fn position_for_notch_centers_at_top_edge() {
+        let (x, y) = position_for_notch(1512.0, 368.0);
+        assert_eq!(x, 572.0);
+        assert_eq!(y, 0.0);
+    }
+
+    #[test]
+    fn position_for_notch_clamps_negative_x_on_narrow_screen() {
+        let (x, y) = position_for_notch(400.0, 492.0);
+        assert_eq!(x, 0.0);
+        assert_eq!(y, 0.0);
+    }
+
+    #[test]
+    fn position_for_notch_handles_non_finite_inputs_safely() {
+        assert_eq!(position_for_notch(f64::NAN, 492.0), (0.0, 0.0));
+        assert_eq!(position_for_notch(1512.0, f64::INFINITY), (0.0, 0.0));
+        assert_eq!(position_for_notch(f64::NEG_INFINITY, 220.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn screen_snapshot_reports_changes_only_when_different() {
+        let snap = IslandScreenSnapshot::new();
+        let notch = crate::island_macos::ScreenNotchInfo {
+            has_notch: true,
+            notch_width: 180.0,
+            notch_height: 38.0,
+            screen_width: 1512.0,
+        };
+        assert!(snap.update_if_changed(notch));
+        assert!(!snap.update_if_changed(notch));
+        assert_eq!(snap.current(), notch);
+    }
+
+    // 居中位置：屏幕上宽 1440 时，宽 320 的岛应落在 x=560，且恒贴 y=0
+    // （菜单栏层级已由 `configure_notch_window` 抬到菜单栏之上，不再靠留白）。
+    #[test]
+    fn centres_horizontally_at_the_top_edge() {
         let (x, y) = super::centered_at_top(1440.0, 900.0, 320.0);
         assert_eq!(x, 560.0);
-        assert_eq!(y, TOP_MARGIN);
+        assert_eq!(y, 0.0);
     }
 
     // 岛比屏幕还宽时（窄屏），x 不能是负数 —— 那会把窗口推到屏幕外。
@@ -738,12 +881,19 @@ mod tests {
     }
 
     #[test]
-    fn initial_width_matches_the_frontend_constant() {
-        // Rust 读不到 TS 常量，只能靠这条文本约定钉住。改前端 ISLAND_WIDTH_PX
-        // 时必须同步这里，否则首帧会以旧宽度出现再跳变。
+    fn initial_width_matches_the_compact_no_notch_width() {
+        // Rust 读不到 TS 常量，只能靠这条文本约定钉住。首帧窗口宽度必须是
+        // **收起态（无刘海）总宽** = COMPACT_NO_NOTCH_BODY_WIDTH_PX(200)
+        // + 2 * ISLAND_EAR_WIDTH_PX(10)，见 `desktop/src/lib/island/notch.ts`。
+        // 展开态与有刘海收起态的真实宽度随后由前端测量经 `island_resize` 设置，
+        // 所以这里不再钉展开态的 `ISLAND_BODY_WIDTH_PX`(472)。
         assert_eq!(
-            INITIAL_WIDTH, 472.0,
-            "must match ISLAND_WIDTH_PX in model.ts"
+            INITIAL_WIDTH, 220.0,
+            "must match compact no-notch total width in notch.ts"
+        );
+        assert_eq!(
+            INITIAL_HEIGHT, 32.0,
+            "must match COMPACT_MIN_HEIGHT_PX in notch.ts"
         );
     }
 }

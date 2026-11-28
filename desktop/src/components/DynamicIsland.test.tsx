@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DynamicIsland } from "./DynamicIsland";
 import { RunningMarquee } from "./RunningMarquee";
 import type { IslandModel, IslandRunning } from "../lib/island/model";
+import type { ScreenNotchInfo } from "../lib/island/notch";
 
 const NOW = 1_700_000_000_000;
 
@@ -196,13 +197,18 @@ describe("DynamicIsland", () => {
     expect(onOpen).toHaveBeenCalledWith("p1");
   });
 
-  // 形状跟着「有没有待确认条目」走：只有运行中时是胶囊，出现等审批就是多行。
-  it("uses the multi-row shape when only awaiting exists", () => {
-    const { container } = render(
-      <DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />,
-    );
-    // `firstChild` 静态类型是 `ChildNode`，没有 `className`，断言成元素再读。
-    expect((container.firstChild as HTMLElement).className).toContain("rounded-2xl");
+  // 形态由阶段决定（spec §3.1）：顶部永远平贴 y=0、无上圆角；区别只在底部
+  // 圆角与是否带侧/底边框。旧实现在这里断言 `rounded-2xl`（无刘海胶囊的均匀
+  // 圆角），与「贴顶包住摄像头刘海」的新形态直接冲突，故按 spec 改写：
+  // 默认 phase="expanded" 时底部是 `rounded-b-[22px]` 且带边框。
+  it("uses the expanded notch shape when only awaiting exists", () => {
+    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={() => {}} />);
+    const body = screen.getByTestId("island-body");
+    expect(body.className).toContain("rounded-b-[22px]");
+    expect(body.className).toContain("bg-black");
+    // 顶部必须平直：不能有任何上圆角，否则贴不到 y=0。
+    expect(body.className).not.toContain("rounded-t-");
+    expect(body.className).not.toContain("rounded-2xl");
   });
 
   // 播报区必须**先于内容存在**：live region 只在「节点已在 DOM、之后内容变化」
@@ -248,13 +254,47 @@ describe("DynamicIsland", () => {
     const { container } = render(<DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />);
     const offenders: string[] = [];
     for (const node of container.querySelectorAll("*")) {
-      for (const className of node.className.split(/\s+/)) {
+      // SVG 元素的 `className` 是 `SVGAnimatedString` 而不是字符串（耳角是 SVG），
+      // 直接 `.split` 会抛 TypeError。统一读 `class` 属性，两类节点同一口径。
+      for (const className of readClassNames(node)) {
         if (className.startsWith("animate-")) offenders.push(className);
       }
     }
     expect(offenders, "use motion-safe:animate-* instead of a bare animate-*").toEqual([]);
   });
+
+  /**
+   * 耳角必须镜像对称、纯黑。几何已在实现里逐点采样验证过，这里钉住「左右都渲染
+   * 且都 aria-hidden」——它们一旦进了可访问树，读屏会多念两个无意义节点。
+   */
+  it("renders mirrored decorative ears that stay out of the accessibility tree", () => {
+    render(<DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} />);
+    const left = screen.getByTestId("island-ear-left");
+    const right = screen.getByTestId("island-ear-right");
+    expect(left.getAttribute("aria-hidden")).toBe("true");
+    expect(right.getAttribute("aria-hidden")).toBe("true");
+    // 左耳贴岛体左边、右耳贴右边：DOM 顺序必须是 左耳 → 岛体 → 右耳。
+    const body = screen.getByTestId("island-body");
+    expect(left.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(body.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // 两枚 SVG 各自一条纯黑 path，且路径不是同一串（不是复制粘贴的一侧）。
+    const leftD = left.querySelector("path")!.getAttribute("d");
+    const rightD = right.querySelector("path")!.getAttribute("d");
+    expect(left.querySelector("path")!.getAttribute("fill")).toBe("#000000");
+    expect(right.querySelector("path")!.getAttribute("fill")).toBe("#000000");
+    expect(leftD).not.toBe(rightD);
+  });
 });
+
+/** 取元素的所有类名：HTML 走 `className`，SVG 走 `SVGAnimatedString.baseVal`。 */
+function readClassNames(node: Element): string[] {
+  const value = node.className;
+  const raw =
+    typeof value === "string"
+      ? value
+      : (value as unknown as { baseVal?: string }).baseVal ?? "";
+  return raw.split(/\s+/).filter(Boolean);
+}
 
 /**
  * 走马灯是用户点名的核心交互（「像走马灯一样播放这几个任务」），行为必须有测试
@@ -603,5 +643,248 @@ describe("RunningMarquee 运行指示器", () => {
     // 静止保留：不隐藏、不换图标（spec §5）。
     expect(spinner).toBeTruthy();
     expect(spinner!.className).not.toContain("animate-spin");
+  });
+});
+
+/**
+ * 刘海形态（spec §3.2 / §3.3 / §4.2）。四块独立可测的职责：
+ * 收起态三段排布与像素宽、无刘海回落、展开态顶部安全区、live region 常驻，
+ * 外加收回动画结束的回调时机。
+ */
+describe("DynamicIsland 刘海形态", () => {
+  /** 典型 14" MacBook Pro：刘海 180x38。 */
+  const MBP14: ScreenNotchInfo = {
+    hasNotch: true,
+    notchWidth: 180,
+    notchHeight: 38,
+    screenWidth: 1512,
+  };
+
+  it("shows wing / notch spacer / wing in compact mode on a notch display", () => {
+    render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="compact" />,
+    );
+    expect(screen.getByTestId("island-compact")).toBeTruthy();
+    const spacer = screen.getByTestId("island-notch-spacer");
+    // `Math.round(180)` -> "180px"：物理摄像头必须被原样让出来。
+    expect(spacer.style.width).toBe("180px");
+    // 收起态不再铺开正文：行仍在 DOM 里（播报区常驻），但被 sr-only 藏起，
+    // 因此「视觉上只露两翼」靠的是祖先的 sr-only，而不是卸载内容。
+    expect(screen.getByText("迁移数据库").closest(".sr-only")).toBeTruthy();
+  });
+
+  it("falls back to a compact pill without a spacer on non-notch displays", () => {
+    render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} phase="compact" />);
+    expect(screen.getByTestId("island-compact")).toBeTruthy();
+    // 无刘海时中间不留空洞：没有占位节点，两翼 justify-between 分居两端。
+    expect(screen.queryByTestId("island-notch-spacer")).toBeNull();
+    // 主体宽 200 + 两侧耳角 = 220。
+    expect(screen.getByTestId("island-root").style.width).toBe("220px");
+    expect(screen.getByTestId("island-body").style.width).toBe("200px");
+  });
+
+  it("expands the compact bar on click via onCompactClick", () => {
+    const onCompactClick = vi.fn();
+    render(
+      <DynamicIsland
+        model={mixed}
+        now={NOW}
+        onOpen={() => {}}
+        screen={MBP14}
+        phase="compact"
+        onCompactClick={onCompactClick}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("island-compact"));
+    expect(onCompactClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("reserves the physical notch height as a black header above the list", () => {
+    render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="expanded" />,
+    );
+    const header = screen.getByTestId("island-notch-header");
+    // 38px：第一条任务必须落在物理摄像头下方，不被它遮住。
+    expect(header.style.height).toBe("38px");
+    // DOM 顺序：安全区在第一条列表行之前。
+    const headerPos = header.compareDocumentPosition(screen.getByText("迁移数据库"));
+    expect(headerPos & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("uses only a 10px top inset on non-notch displays when expanded", () => {
+    render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} phase="expanded" />);
+    expect(screen.getByTestId("island-notch-header").style.height).toBe("10px");
+  });
+
+  it("keeps the live region mounted while compact so announcements are not missed", () => {
+    render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="compact" />,
+    );
+    // 收起态必须有 role="status"，且它的祖先带着 sr-only（视觉隐藏但仍在树里）。
+    const region = screen.getByRole("status");
+    expect(region.closest(".sr-only")).toBeTruthy();
+    expect(region.textContent).toContain("迁移数据库");
+  });
+
+  it("keeps one live region node across compact -> expanded (no remount)", () => {
+    // 形态切换不能在 DOM 里重建播报区：重建即「新节点带内容插入」，
+    // 读屏普遍不播报，正好丢掉「任务在等你」这条最该说的信息。
+    const { rerender } = render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="compact" />,
+    );
+    const region = screen.getByRole("status");
+    rerender(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="expanded" />,
+    );
+    expect(screen.getByRole("status")).toBe(region);
+  });
+
+  it("reports the collapse transition end only while collapsing", () => {
+    const onEnd = vi.fn();
+    const { rerender } = render(
+      <DynamicIsland
+        model={mixed}
+        now={NOW}
+        onOpen={() => {}}
+        screen={MBP14}
+        phase="collapsing"
+        onCollapseTransitionEnd={onEnd}
+      />,
+    );
+    fireEvent.transitionEnd(screen.getByTestId("island-root"));
+    expect(onEnd).toHaveBeenCalledTimes(1);
+
+    // 展开/静止态的过渡结束不通知任何人：否则父组件会在扩窗动画期间缩窗。
+    rerender(
+      <DynamicIsland
+        model={mixed}
+        now={NOW}
+        onOpen={() => {}}
+        screen={MBP14}
+        phase="expanded"
+        onCollapseTransitionEnd={onEnd}
+      />,
+    );
+    fireEvent.transitionEnd(screen.getByTestId("island-root"));
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores transitionend bubbling up from a descendant while collapsing", () => {
+    // `transitionend` 会冒泡。岛体的 width/border-radius 过渡结束也会冒到根节点
+    // 的 handler 上；不筛 `target` 就会在子元素先结束时提前缩窗，把根节点还没
+    // 跑完的宽度动画裁掉（真实表现是收起动画「跳」一下）。
+    // 这条断言在没有 `event.target !== event.currentTarget` 判断时必红：用岛体
+    // 派发事件，根节点 handler 会收到同一次冒泡。
+    const onEnd = vi.fn();
+    render(
+      <DynamicIsland
+        model={mixed}
+        now={NOW}
+        onOpen={() => {}}
+        screen={MBP14}
+        phase="collapsing"
+        onCollapseTransitionEnd={onEnd}
+      />,
+    );
+    fireEvent.transitionEnd(screen.getByTestId("island-body"));
+    expect(onEnd).not.toHaveBeenCalled();
+
+    // 同一阶段里根节点自己结束时仍然要通知，否则收起根本落不了地。
+    fireEvent.transitionEnd(screen.getByTestId("island-root"));
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards hover enter and leave from the island root", () => {
+    // 悬停是展开的主驱动源之一（spec §4.1）：必须在根节点上就能收到，而不是
+    // 只有某一条内部行可悬停。缺这一条时「移入不展开」不会让任何断言变红。
+    const onMouseEnter = vi.fn();
+    const onMouseLeave = vi.fn();
+    render(
+      <DynamicIsland
+        model={mixed}
+        now={NOW}
+        onOpen={() => {}}
+        screen={MBP14}
+        phase="compact"
+        onMouseEnter={onMouseEnter}
+        onMouseLeave={onMouseLeave}
+      />,
+    );
+    const root = screen.getByTestId("island-root");
+    fireEvent.mouseEnter(root);
+    fireEvent.mouseLeave(root);
+    expect(onMouseEnter).toHaveBeenCalledTimes(1);
+    expect(onMouseLeave).toHaveBeenCalledTimes(1);
+  });
+
+  it("animates width with the spec's expand easing and drops it under reduced motion", () => {
+    // 过渡时长/曲线是 spec §4.2 的明文数值：展开 220ms、收起 180ms。写错不会让
+    // 任何功能测试变红，只会让动画观感变形，所以单独钉住。
+    const { unmount } = render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="expanded" />,
+    );
+    expect(screen.getByTestId("island-body").style.transition).toContain("220ms");
+    expect(screen.getByTestId("island-body").style.transition).toContain("border-radius");
+    unmount();
+
+    render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="collapsing" />,
+    );
+    expect(screen.getByTestId("island-body").style.transition).toContain("180ms");
+  });
+
+  it("disables the transition entirely under prefers-reduced-motion", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="expanded" />,
+    );
+    expect(screen.getByTestId("island-body").style.transition).toBe("none");
+    expect(screen.getByTestId("island-root").style.transition).toBe("none");
+    vi.unstubAllGlobals();
+  });
+
+  it("renders nothing when the phase is hidden", () => {
+    const { container } = render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} phase="hidden" />,
+    );
+    expect(container.firstChild).toBeNull();
+  });
+
+  it("uses the collapsed shape and width while collapsing", () => {
+    render(
+      <DynamicIsland model={mixed} now={NOW} onOpen={() => {}} screen={MBP14} phase="collapsing" />,
+    );
+    // 收回中：先切紧凑形态（小圆角），窗口尺寸由父组件在动画结束后再缩。
+    const body = screen.getByTestId("island-body");
+    expect(body.className).toContain("rounded-b-[14px]");
+    // 紧凑宽度：180 + 84*2 = 348 主体，+20 耳角 = 368 总宽。
+    expect(screen.getByTestId("island-root").style.width).toBe("368px");
+    expect(body.style.width).toBe("348px");
+  });
+
+  it("expands to 492px total (472 body + two 10px ears)", () => {
+    render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} phase="expanded" />);
+    expect(screen.getByTestId("island-root").style.width).toBe("492px");
+    expect(screen.getByTestId("island-body").style.width).toBe("472px");
+  });
+
+  it("omits the divider above RunningMarquee when only running tasks exist", () => {
+    const { container } = render(
+      <DynamicIsland model={runningOnly} now={NOW} onOpen={() => {}} phase="expanded" />,
+    );
+    const body = screen.getByTestId("island-body");
+    expect(body.querySelector(".border-t")).toBeNull();
+    expect(container.textContent).toContain("2 个运行中");
+  });
+
+  it("shows the divider above RunningMarquee when upper items coexist with running tasks", () => {
+    render(<DynamicIsland model={mixed} now={NOW} onOpen={() => {}} phase="expanded" />);
+    const body = screen.getByTestId("island-body");
+    expect(body.querySelector(".border-t")).toBeTruthy();
   });
 });
