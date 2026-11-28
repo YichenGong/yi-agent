@@ -537,7 +537,7 @@ pub(crate) fn thread_status(
         .unwrap_or(ThreadStatus::Idle)
 }
 /// 跨工作目录收集已置顶的 thread meta，按置顶分区契约排序：
-/// `pin_seq` 降序（越大越靠前），`updated_at` 降序，`thread_id` 升序。
+/// `pin_seq` 降序（越大越靠前），[`ThreadMeta::sort_key`] 降序，`thread_id` 升序。
 pub(crate) fn collect_pinned(workspaces: &WorkspaceIndex) -> Vec<crate::thread_store::ThreadMeta> {
     let mut out = Vec::new();
     for dir in workspaces.list() {
@@ -553,7 +553,7 @@ pub(crate) fn collect_pinned(workspaces: &WorkspaceIndex) -> Vec<crate::thread_s
     out.sort_by(|a, b| {
         b.pin_seq
             .cmp(&a.pin_seq)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.sort_key().cmp(&a.sort_key()))
             .then_with(|| a.thread_id.cmp(&b.thread_id))
     });
     out

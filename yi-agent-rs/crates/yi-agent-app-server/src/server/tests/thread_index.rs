@@ -3173,3 +3173,65 @@ fn a_forwarded_cause_never_carries_the_capability() {
         "redaction must not cost the fields that make the message useful: {rendered}"
     );
 }
+
+/// 置顶分区内部也必须按「用户最后一次输入」排序，且 `pin_seq` 仍是第一优先。
+///
+/// 回退 `collect_pinned` 的第二键（改回比 `updated_at`）即红；把 `pin_seq`
+/// 从第一优先降级同样红（那是另一条不该被牵连的契约）。
+#[test]
+fn collect_pinned_orders_by_last_input_inside_the_pinned_partition() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path();
+    let store = crate::thread_store::ThreadStore::new(workdir);
+
+    // 带置顶档位写一条 meta。`cwd` 必须是 workdir 本身，否则
+    // `ThreadStore::new(path).list()` 不会在它下面找到这条。
+    let mk = |id: &str, pin: i64, updated: i64, input: i64| {
+        let m = crate::thread_store::ThreadMeta {
+            thread_id: id.to_string(),
+            cwd: workdir.to_string_lossy().into_owned(),
+            model: "m".into(),
+            created_at: 1,
+            updated_at: updated,
+            title: Some(id.to_string()),
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq: Some(pin),
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            preserve_thinking: true,
+            extra_roots: Vec::new(),
+            role: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: input,
+            forked_from: None,
+            sandbox_baseline: None,
+        };
+        store.create(&m).unwrap();
+    };
+
+    // 同一 pin 档位：按输入时间，不按 updated_at。
+    mk("thread-late-input", 5, 9_000, 1_000);
+    mk("thread-recent-input", 5, 5_000, 8_000);
+    // 更高 pin 档位：必须排在最前，无论输入时间多早。
+    mk("thread-top", 9, 1_000, 500);
+
+    let idx = crate::workspace_index::WorkspaceIndex::new(dir.path().join("workspaces.json"));
+    idx.add(workdir).unwrap();
+
+    let ids: Vec<String> = collect_pinned(&idx)
+        .into_iter()
+        .map(|m| m.thread_id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["thread-top", "thread-recent-input", "thread-late-input"],
+        "pin_seq stays first, then last_input_at"
+    );
+}
