@@ -412,13 +412,13 @@ impl ThreadDelegation {
     /// * the container address names the generation that just went away;
     /// * the cached `SessionHost` holds a binding that daemon no longer knows, and
     ///   re-sending it would be refused forever;
-    /// * `unconfirmed_turn` / `unrecorded_stop` are debts to a process that no
-    ///   longer exists -- its replacement clears unsettled rows on takeover, so
-    ///   keeping them here would only block this rebuild.
+    /// * `unrecorded_stop` is a debt to a process that no longer exists -- its
+    ///   replacement clears unsettled rows on takeover, so keeping it here would
+    ///   only block this rebuild. There is no client-side unconfirmed-close state
+    ///   left to drop: the close is fenced locally before any IPC.
     pub fn refresh_turn_for_stale_generation(&mut self, turn_id: &str) -> PreparedTurn {
         self.root.forget_session_container();
         self.host = None;
-        self.unconfirmed_turn = None;
         self.unrecorded_stop = None;
 
         if matches!(self.authority, Some(ForegroundAuthority::Managed(_))) {
