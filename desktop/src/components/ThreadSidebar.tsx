@@ -47,8 +47,12 @@ function unreadDotClass(status: TurnStatus): string {
  * 关键是不能编造数字——0 会被 `formatRelativeTime` 判为未知，旧实现则算出
  * 20758d（用户报的「20xxxd」）。
  */
-function sidebarAge(updatedAt: number): string {
-  const label = formatRelativeTime(updatedAt);
+function sidebarAge(t: ThreadSummary): string {
+  // 排序键与服务端一致：有输入时间就用它，否则回落 `updated_at`。
+  // 必须用 `||`：旧服务端不发该字段（undefined）与新服务端对旧 meta 发 0
+  // 都要回落，`??` 只处理前者。
+  const at = t.last_input_at || t.updated_at;
+  const label = formatRelativeTime(at);
   return label === RELATIVE_TIME_UNKNOWN ? "" : label;
 }
 
@@ -1197,7 +1201,7 @@ export function ThreadSidebar({
                   {t.title ?? "(untitled)"}
                 </div>
               </div>
-              <div className="text-xs text-fg-faint">{sidebarAge(t.updated_at)}</div>
+              <div className="text-xs text-fg-faint">{sidebarAge(t)}</div>
             </div>
             {un && !active && (
               <span
@@ -1479,7 +1483,7 @@ export function ThreadSidebar({
               {t.title ?? "(untitled)"}
             </div>
           </div>
-          <div className="text-xs text-fg-faint">{sidebarAge(t.updated_at)}</div>
+          <div className="text-xs text-fg-faint">{sidebarAge(t)}</div>
         </div>
         {un && !active && (
           <span
