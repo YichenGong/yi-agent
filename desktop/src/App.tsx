@@ -2290,7 +2290,18 @@ export default function App() {
   const loadOlderItems = async (id: string): Promise<void> => {
     const v = store.peek(id);
     const client = clientRef.current;
-    if (!isRemoteClient() || !v || !client) return;
+    const remote = isRemoteClient();
+    // 页长按客户端取值：远端经 relay 走 `REMOTE_HISTORY_LIMITS`（20/10），桌面本地
+    // 仍用 `DEFAULT_LIMITS`（200/60）。桌面目前被下面的 `!remote` 早退挡在分页之外，
+    // 但 `else` 分支必须留成桌面口径——否则一旦那道门被放松，桌面会静默拿到远端的
+    // 小页长，正是 spec §3 非目标（"桌面行为必须不变"）要防的。
+    const pageLimit = remote
+      ? REMOTE_HISTORY_LIMITS.pageSize
+      : DEFAULT_LIMITS.pageSize;
+    const tailLimit = remote
+      ? REMOTE_HISTORY_LIMITS.initialSize
+      : DEFAULT_LIMITS.initialSize;
+    if (!remote || !v || !client) return;
     if (!v.hasOlder || v.loadingOlder || !v.oldestItemId) return;
     const epoch = v.session.contentEpoch;
     const cursor = v.oldestItemId;
@@ -2305,14 +2316,14 @@ export default function App() {
       const r = await client.request<ReadItemsResponse>("thread/readItems", {
         threadId: id,
         beforeItemId: cursor,
-        limit: REMOTE_HISTORY_LIMITS.pageSize,
+        limit: pageLimit,
       });
       if (!stillCurrent()) return;
       if (r.anchorMissing) {
         // 锚点已不在服务端日志里（期间被压缩/重写）：游标作废，重置分页并按尾部
         // 重新拉一次，用户仍能继续往前翻（spec §3.4）。
         store.resetPagination(id);
-        await readTailIntoView(id, v.session, REMOTE_HISTORY_LIMITS.initialSize);
+        await readTailIntoView(id, v.session, tailLimit);
         return;
       }
       const added = v.session.prependItems(Array.isArray(r.items) ? r.items : []);

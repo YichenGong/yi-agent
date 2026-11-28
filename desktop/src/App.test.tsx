@@ -5972,6 +5972,13 @@ describe("App mobile local cache", () => {
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
+    // 带游标的补齐同样有界：走 `afterItemId` 的差量读也必须带
+    // `REMOTE_HISTORY_LIMITS.initialSize`（10），否则服务端可以回无边界的增量
+    // （brief Step 3.2 要求 with / without `afterItemId` 两种形态都被钉住；
+    // 无游标的形态见 "catches a cold running thread up ..."）。
+    expect(
+      clients[0].requests.find((r) => r.method === "thread/readItems")?.params,
+    ).toEqual({ threadId: "t1", afterItemId: "i-old", limit: 10 });
     await waitFor(() => expect(screen.getByText("fresh tail")).toBeTruthy());
   });
 
@@ -8881,6 +8888,42 @@ describe("App desktop history snapshot", () => {
     await waitFor(() => expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true));
     expect(clients[0].requests.find((r) => r.method === "thread/readItems")?.params).toEqual({ threadId: "t1" });
     expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
+  });
+
+  it("never pages a desktop trimmed cache with the remote page size", async () => {
+    // 回归（fix round 1）：`loadOlderItems` 的两个 limit 改成"按客户端分支"后，桌面端
+    // 必须仍然落在 `DEFAULT_LIMITS`（200/60），绝不落到远端的 20/10。
+    //
+    // 桌面端的裁剪缓存也会置 `hasOlder`，于是「加载更早消息」入口在桌面端同样出现
+    // （与远端同一套 UI）。这里端到端钉住它的代价：点击后**不发任何**
+    // `thread/readItems`——`loadOlderItems` 开头的 `isRemoteClient()` 门把桌面挡在
+    // 翻页之外。若有人删掉那道门（让桌面也走分页），本用例立刻会看到一条带 limit 的
+    // 读，从而迫使改动者显式决定桌面端该用哪个页长（200，不是 20）。
+    await seed();
+    const entry = (await contentStore.desktop!.read("t1"))!;
+    await contentStore.desktop!.write({ ...entry, trimmed: true });
+    // resume 挂起：本次只关心分页入口，不掺入回放对内容的改写。
+    state.dataSources["thread/resume"] = () => new Promise(() => {});
+    state.dataSources["thread/readItems"] = () => ({ items: [], hasOlder: false });
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("desktop cached text")).toBeTruthy());
+    const button = await screen.findByRole("button", { name: "加载更早消息" });
+    const before = clients[0].requests.length;
+    fireEvent.click(button);
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const reads = clients[0].requests
+      .slice(before)
+      .filter((r) => r.method === "thread/readItems");
+    // 桌面端不翻页：既没有远端页长（20）、也没有桌面页长（200）的读发出。
+    expect(reads).toEqual([]);
+    // 明确把「远端页长泄漏到桌面」这一具体失败形态也钉住。
+    expect(
+      clients[0].requests.some(
+        (r) =>
+          r.method === "thread/readItems" &&
+          (r.params as { limit?: number }).limit === 20,
+      ),
+    ).toBe(false);
   });
 
   it("fetches the full running history even when cache metadata arrives late", async () => {
