@@ -494,19 +494,31 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         // 根本没有已选会话时，才回落第一条。
         // 回落顺序：当前会话 → 上次选中的（冷启动没有当前会话）→ 列表第一条。
         // 记住值同样要过服务端列表这一关：会话可能已被别的端删掉。
-        selectPromise = (async (): Promise<SelectPath | void> => {
+        selectPromise = (async (): Promise<SelectPath> => {
           const keptId = sess.currentIdRef.current ?? readSelectedThread();
           const kept =
             keptId !== null &&
             list.groups.some((g) =>
               g.threads.some((t) => t.thread_id === keptId),
             );
-          if (kept) return selectThread(keptId!);
-          const first =
-            (list.pinned ?? [])[0] ?? list.groups.flatMap((g) => g.threads)[0];
-          if (first) return selectThread(first.thread_id);
-          // 否则保持空态,等用户选目录新建(设计 §7.2:不再自动在 $HOME 建对话)。
-          return undefined;
+          let path: SelectPath;
+          if (kept) {
+            path = (await selectThread(keptId!)) ?? "unknown";
+          } else {
+            const first =
+              (list.pinned ?? [])[0] ?? list.groups.flatMap((g) => g.threads)[0];
+            if (first) {
+              path = (await selectThread(first.thread_id)) ?? "unknown";
+            } else {
+              // 否则保持空态,等用户选目录新建(设计 §7.2:不再自动在 $HOME 建对话)。
+              path = "empty";
+            }
+          }
+          // `selectMs` 必须在 selectThread 自己完成的那一刻打点，不能等外面
+          // `Promise.all` 里最慢的辅助元数据接口（如 workspace/list）一起收口，
+          // 否则 `selectMs` 会把无关接口的延迟算进去。
+          if (!isStale()) perf.markSelect(path);
+          return path;
         })();
         // 失败姿态与改造前一致：`selectThread` 抛错同样进外层 catch（上报 +
         // 排队重连）。先挂一个空 catch 只是不让它在被 await 之前被 Node 判成
@@ -527,13 +539,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // 所以放在两者都结算之后。**不 await**：补组长是锦上添花，绝不能推迟首屏
       // 或扣住 selectThread；失败一律忽略。
       if (!isStale() && listSnapshot !== null) {
-        ensureLeadBackfill(client, leadOn, listSnapshot);
+        ensureLeadBackfill(client, leadOn, listSnapshot, isStale);
       }
 
-      const selectPath: SelectPath = (await selectPromise) ?? "unknown";
+      await selectPromise;
       // 被新一轮连接取代：静默丢弃这一轮（不输出耗时，免得日志混淆）。
       if (isStale()) return;
-      perf.markSelect(selectPath);
       finish(true);
     } catch (e) {
       // 被取代的旧连接不该弹错误、也不该排队重连——新连接正在接管。
@@ -563,6 +574,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     client: RpcClient,
     leadOn: boolean,
     list: { groups: WorkspaceGroup[] },
+    isStale: () => boolean,
   ): void {
     if (leadEnsured.current || !leadOn) return;
     if (activeSlotRef.current !== LOCAL_SLOT) return;
@@ -573,17 +585,20 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     leadEnsured.current = true;
     void (async () => {
       for (const g of needsLead) {
+        if (isStale()) return;
         try {
           await client.request("thread/lead", { cwd: g.workspace });
         } catch {
           // 单个目录补建失败只影响它自己的组长条目，继续下一个。
         }
       }
+      if (isStale()) return;
       try {
         const patched = await client.request<{
           groups: WorkspaceGroup[];
           pinned?: ThreadSummary[];
         }>("thread/listAll", {});
+        if (isStale()) return;
         sess.setGroups(patched.groups);
         store.seed(patched.groups.flatMap((g) => g.threads));
       } catch {

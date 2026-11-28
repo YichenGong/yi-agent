@@ -5950,10 +5950,12 @@ describe("App mobile local cache", () => {
     });
   });
 
-  it("carries a sync-index entry into the very first initialize", async () => {
+  it("carries a sync-index entry into the very first initialize and prunes zombies after IDB hydration", async () => {
     asRemote();
-    // 只预置**同步索引**，不写 IndexedDB：证明首帧 hints 不依赖异步的 IDB 遍历。
-    // 这正是本任务的动机——建连比 IDB 扫描快时，hints 曾经是空的。
+    // 只预置**同步索引**，不写 IndexedDB：
+    // 1) 首帧 `initialize` 必须立即带上该条目（不依赖异步 IDB 遍历）；
+    // 2) 随后的 IDB 水合发现盘上其实没有 `t-sync` 时，必须把它从同步索引里清掉，
+    //    避免僵尸条目永远留着、每次冷启都错报给服务端。
     localStorage.setItem(
       "yi-agent.contentMetaIndex",
       JSON.stringify({
@@ -5969,6 +5971,11 @@ describe("App mobile local cache", () => {
       const hints = (init?.params as { resumeHints?: Array<{ threadId: string }> })
         ?.resumeHints;
       expect(hints?.map((h) => h.threadId)).toContain("t-sync");
+    });
+    await waitFor(() => {
+      const raw = localStorage.getItem("yi-agent.contentMetaIndex");
+      const parsed = raw ? JSON.parse(raw) : null;
+      expect(parsed?.entries ?? []).toEqual([]);
     });
   });
 
@@ -6130,11 +6137,15 @@ describe("App mobile offline UX", () => {
     expect(screen.getByLabelText("Thread status").getAttribute("data-stale")).toBe("true");
   });
 
-  it("keeps the stale badge and send gate on a connected-but-unsynced mobile client", async () => {
+  it("keeps the stale badge and send gate on a connected-but-unsynced mobile client, then clears once synced", async () => {
     asRemote();
     seed("running", "t1");
-    // `initialize` 立刻成功（状态栏「已连接」），但列表永远不回来 ⇒ 尚未对账。
-    state.dataSources["thread/listAll"] = () => new Promise(() => {});
+    // `initialize` 立刻成功（状态栏「已连接」），但先扣住 `thread/listAll` ⇒ 尚未对账。
+    let resolveList!: (value: unknown) => void;
+    state.dataSources["thread/listAll"] = () =>
+      new Promise((resolve) => {
+        resolveList = resolve;
+      });
     render(<App />);
     // 1) 连接态已就绪：状态栏不再停在「正在连接…」。
     await waitFor(() =>
@@ -6150,6 +6161,30 @@ describe("App mobile offline UX", () => {
       expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false),
     );
     expect((box as HTMLTextAreaElement).value).toBe("wait for sync");
+    // 4) `thread/listAll` 返回后对账完成：缓存徽标消失。
+    resolveList({
+      groups: [
+        {
+          workspace: "/w",
+          exists: true,
+          threads: [
+            {
+              thread_id: "t1",
+              cwd: "/w",
+              model: "m",
+              created_at: 0,
+              updated_at: 0,
+              title: "one",
+              permission_mode: "normal",
+              status: "running",
+            },
+          ],
+        },
+      ],
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-stale="true"]')).toBeNull(),
+    );
   });
 
   it("does not mark desktop cached badges stale when the list is unsynced", async () => {

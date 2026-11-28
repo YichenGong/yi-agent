@@ -65,7 +65,7 @@ describe("cacheScope", () => {
     expect(clears).toBe(0);                  // 无脏标记 → 一次都不清
   });
 
-  it("clears both localStorage keys and marks IDB dirty when the url changes", async () => {
+  it("clears all cached localStorage keys and marks IDB dirty when the url changes", async () => {
     const s = memStorage();
     bind(s, "wss://relay-a.test/ws");
     syncCacheScope(s);

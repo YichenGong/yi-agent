@@ -51,7 +51,10 @@ export function toContentMetaItem(
     savedAt: entry.savedAt,
     lastServerItemId: entry.lastServerItemId ?? null,
     trimmed: entry.trimmed === true,
-    contentEpoch: typeof entry.contentEpoch === "number" ? entry.contentEpoch : null,
+    contentEpoch:
+      typeof entry.contentEpoch === "number" && Number.isFinite(entry.contentEpoch)
+        ? entry.contentEpoch
+        : null,
   };
 }
 

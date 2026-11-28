@@ -563,13 +563,11 @@ export default function App() {
    * 值类型是 `ContentMetaItem`（hints 真正需要的五个字段），不是整条
    * `ContentEntry`：它同时是 `localStorage` 同步索引的镜像，两边必须同形。
    *
-   * **初始化函数里同步读 `localStorage`**：首次 `initialize` 的 `resumeHints` 必须
-   * 与建连在同一拍带上，而下面的 IDB 遍历是异步的。初始化函数只在挂载时跑一次
-   * ——直接把 `readContentMetaIndex(...)` 写在 `useRef` 参数里会在**每次渲染**都
-   * 解析一遍 JSON。读不到就退回空表（见 contentMetaIndex）。
+   * **挂载时同步读 `localStorage`**：首次 `initialize` 的 `resumeHints` 必须与建连
+   * 在同一拍带上，而下面的 IDB 遍历是异步的。借 `useState` 惰性初始化保证只在
+   * 挂载时解析一次（直接写在 `useRef(...)` 参数里会在每次渲染都重跑 JSON.parse）。
+   * 读不到就退回空表（见 contentMetaIndex）。
    */
-  // `useState` 的初始化函数只在挂载时跑一次；直接把 `readContentMetaIndex(...)`
-  // 写在 `useRef` 参数里会在**每次渲染**都解析一遍那份 JSON。
   const [initialContentMeta] = useState(() => {
     const seeded = new Map<string, ContentMetaItem>();
     if (isRemoteClient() || activeSlotRef.current === LOCAL_SLOT) {
@@ -673,11 +671,16 @@ export default function App() {
   useEffect(() => {
     if (!canCacheContent()) return;
     const cs = getContentStore();
+    // 快照挂载时从 `localStorage` 播种进来的条目引用：遍历完 IDB 后，若某条在
+    // IDB 中已不存在、且遍历期间没有被新的写入替换掉，说明是僵尸条目，必须剪掉。
+    const seededAtMount = new Map(cacheMetaRef.current);
     void (async () => {
       try {
+        const seenInIdb = new Set<string>();
         for (const id of await cs.keys()) {
           const entry = await cs.read(id);
           if (entry) {
+            seenInIdb.add(entry.threadId);
             cacheMetaRef.current.set(entry.threadId, toContentMetaItem(entry));
             // 用盘上条目反算指纹，而不是留空。留空的话冷启后第一次 flushAll
             // 会把每个有缓存的会话都重写一遍、savedAt 全部抬到当下，又一次
@@ -689,8 +692,13 @@ export default function App() {
             );
           }
         }
-        // IDB 是权威、索引只是镜像：遍历完全部条目后整份重写一次，
-        // 顺势清掉索引里已被淘汰/删除的僵尸条目。
+        // IDB 是权威、索引只是镜像：删掉只在旧索引里残留、IDB 已不存在且未被本轮
+        // 新写入覆盖的僵尸条目，再整份写回 `localStorage`。
+        for (const [id, seededItem] of seededAtMount) {
+          if (!seenInIdb.has(id) && cacheMetaRef.current.get(id) === seededItem) {
+            cacheMetaRef.current.delete(id);
+          }
+        }
         syncMetaIndex();
       } catch {
         /* hints 是优化：读失败就按"没有缓存"声明 */
@@ -1723,8 +1731,8 @@ export default function App() {
           if (sess.currentIdRef.current === id) {
             const first =
               sess.pinned[0] ?? sess.groups.flatMap((g) => g.threads)[0];
-            if (first)
-              void selectThread(first.thread_id);
+            if (first) return selectThread(first.thread_id);
+            return "empty";
           }
           return "unknown";
         }

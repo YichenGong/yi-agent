@@ -422,3 +422,49 @@ describe("重连退避计数在何时清零", () => {
     expect(h.events).not.toContain("resetAttempt");
   });
 });
+
+describe("握手耗时埋点的准确性", () => {
+  it("selectMs 在 selectThread 完成时打点，不被慢辅助元数据接口拖长", async () => {
+    vi.useFakeTimers();
+    try {
+      const slowSettings = deferred<Record<string, unknown>>();
+      const h = harness({
+        methods: {
+          "ui/settings/read": () => slowSettings.promise,
+          "thread/listAll": () =>
+            Promise.resolve({
+              groups: [
+                { workspace: "/w", exists: true, threads: [{ thread_id: "t1" }] },
+              ],
+            }),
+        },
+        selectThread: async () => "cache_none",
+      });
+
+      const run = h.handshake();
+      // 让 initialize → thread/listAll → selectThread 全部完成，此时慢接口还没回来。
+      await vi.advanceTimersByTimeAsync(20);
+      // 模拟辅助接口比 selectThread 晚 2000ms 才返回。
+      await vi.advanceTimersByTimeAsync(2000);
+      slowSettings.resolve({ theme: "dark" });
+      await run;
+
+      expect(h.perfSummaries).toHaveLength(1);
+      const summary = h.perfSummaries[0];
+      expect(summary.selectPath).toBe("cache_none");
+      expect(summary.selectMs).not.toBeNull();
+      // selectMs 应该远小于总耗时（不能把 2000ms 的 ui/settings/read 算进来）。
+      expect(summary.selectMs!).toBeLessThan(500);
+      expect(summary.totalMs).toBeGreaterThanOrEqual(2000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("列表为空时 selectPath 记为 empty 而不是 unknown", async () => {
+    const h = harness();
+    await h.handshake();
+    expect(h.perfSummaries).toHaveLength(1);
+    expect(h.perfSummaries[0].selectPath).toBe("empty");
+  });
+});
