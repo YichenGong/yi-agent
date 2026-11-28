@@ -231,6 +231,7 @@ export function ProjectKanban({
     if (!enabled) {
       setPendingCards({});
       setActionError(null);
+      setRecovering(false);
     }
   }, [enabled]);
 
@@ -307,7 +308,7 @@ export function ProjectKanban({
     [runAction],
   );
 
-/** 顶层的「合并被卡住」视图：`uncertain` 可在线解锁，`corrupt` 只能解释。 */
+  /** 顶层的「合并被卡住」视图：`uncertain` 可在线解锁，`corrupt` 只能解释。 */
   const mergeBlock = useMemo(
     () => parseMergeBlock(displayBoard),
     [displayBoard],

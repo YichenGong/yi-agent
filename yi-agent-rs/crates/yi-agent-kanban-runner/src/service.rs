@@ -2484,7 +2484,11 @@ impl BoardService {
                 // 卡已被归档/清掉：人已经核对过，允许清记录（与离线恢复同一条底线）。
                 None => None,
             };
-            crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id)?;
+            if !crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id)? {
+                return Err(format!(
+                    "merge attempt {action_id} for {card_id} changed before it could be cleared"
+                ));
+            }
             Ok(next_state)
         })?;
         {
@@ -2987,29 +2991,21 @@ impl BoardService {
                         )))
                     }
                     Ok(crate::merge_lock::MergeAttempt::Busy { card_id, pid }) => {
-                        let uncertain = crate::merge_attempt::MergeAttemptRecord {
-                            phase: crate::merge_attempt::MergePhase::Uncertain,
-                            ..record
-                        };
-                        crate::merge_attempt::save(&self.state_dir, &uncertain)?;
                         let reason = format!(
                             "a merge attempt for {} was accepted before restart (action {}), \
                              but the merge gate is held by pid {pid} ({card_id}); marked uncertain",
-                            uncertain.card_id, uncertain.action_id
+                            record.card_id, record.action_id
                         );
+                        self.mark_merge_uncertain(&record, &reason)?;
                         Ok(Some(reason))
                     }
                     Err(error) => {
-                        let uncertain = crate::merge_attempt::MergeAttemptRecord {
-                            phase: crate::merge_attempt::MergePhase::Uncertain,
-                            ..record
-                        };
-                        crate::merge_attempt::save(&self.state_dir, &uncertain)?;
                         let reason = format!(
                             "could not adopt merge gate for {} (action {}): {error}; \
                              marked uncertain",
-                            uncertain.card_id, uncertain.action_id
+                            record.card_id, record.action_id
                         );
+                        self.mark_merge_uncertain(&record, &reason)?;
                         Ok(Some(reason))
                     }
                 }
@@ -4769,13 +4765,11 @@ mod tests {
             .unwrap()
             .expect("a busy gate must be reported");
         assert!(reason.contains("uncertain"), "{reason}");
-        assert_eq!(
-            crate::merge_attempt::read(&service.state_dir)
-                .unwrap()
-                .expect("the record stays as evidence")
-                .phase,
-            crate::merge_attempt::MergePhase::Uncertain
-        );
+        let on_disk = crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .expect("the record stays as evidence");
+        assert_eq!(on_disk.phase, crate::merge_attempt::MergePhase::Uncertain);
+        assert_eq!(on_disk.reason.as_deref(), Some(reason.as_str()));
         drop(held);
     }
 

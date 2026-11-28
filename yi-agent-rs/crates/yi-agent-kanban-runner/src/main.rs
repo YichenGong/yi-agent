@@ -1124,7 +1124,9 @@ fn command_merge_recover(
                 // 离线恢复不做状态迁移：卡片仍 `Running` 时先在离线路径上把结论
                 // 记下来，再交回给人确认，比在 `plugin.lock` 之外悄悄改状态安全。
                 return Err(format!(
-                    "no running plugin answered; `--state {target}` needs the online recovery                      path. Start the plugin, or first decide the outcome with                      `superpowers-kanban state {card_id} {target}` and then recover offline"
+                    "no running plugin answered; `--state {target}` needs the online recovery \
+                     path. Start the plugin, or first decide the outcome with \
+                     `superpowers-kanban state {card_id} {target}` and then recover offline"
                 ));
             }
             yi_agent_kanban_runner::merge_attempt::recover_offline(
@@ -1145,10 +1147,12 @@ fn format_recover_outcome(card_id: &str, value: &serde_json::Value) -> String {
         .unwrap_or("");
     match value.get("card_state").and_then(serde_json::Value::as_str) {
         Some(state) => format!(
-            "recovered\nremoved the merge attempt record for {card_id} ({action_id});              the card is now {state}"
+            "recovered\nremoved the merge attempt record for {card_id} ({action_id}); \
+             the card is now {state}"
         ),
         None => format!(
-            "recovered\nremoved the merge attempt record for {card_id} ({action_id});              the card is no longer on the board"
+            "recovered\nremoved the merge attempt record for {card_id} ({action_id}); \
+             the card is no longer on the board"
         ),
     }
 }
