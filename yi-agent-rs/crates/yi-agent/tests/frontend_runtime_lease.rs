@@ -552,14 +552,14 @@ fn one_frontend_leaving_does_not_reclaim_anothers_work() {
 #[test]
 fn a_tui_exit_releases_its_lease() {
     let fixture = Fixture::new();
-    // `always` pre-seeds the runtime choice, so the TUI does not sit on a modal
-    // dialog waiting for input we are not going to send.
-    std::fs::create_dir_all(fixture.workdir.join(".yi-agent")).unwrap();
-    std::fs::write(
-        fixture.workdir.join(".yi-agent/preferences.json"),
-        br#"{"subagent_runtime":"always"}"#,
-    )
-    .unwrap();
+    // The TUI attaches the local subagent runtime unconditionally, so a
+    // brand-new project must reach it without anybody answering a startup
+    // dialog. The instance home still carries the onboarding state written by
+    // `Fixture::new`; the *project* must have no runtime preference of its own.
+    assert!(
+        !fixture.workdir.join(".yi-agent/preferences.json").exists(),
+        "the project must not need a `subagent_runtime` preference to attach"
+    );
     let _guardian = GuardianFixture::start(&fixture);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let port = listener.local_addr().unwrap().port();
@@ -594,6 +594,41 @@ fn a_tui_exit_releases_its_lease() {
         record.result.failures
     );
     terminal.reap();
+}
+
+/// A legacy `{"subagent_runtime":"never"}` must not disable, delay or rewrite
+/// anything: the TUI still attaches the runtime at launch and leaves the file
+/// byte-for-byte alone.
+///
+/// This is the regression guard for the removed preference. Without it, a
+/// reintroduced read of that key would silently bring back "never means no
+/// delegation", and a reintroduced write would silently rewrite a user's file
+/// that other tools (such as the kanban board) also keep keys in.
+#[test]
+fn a_tui_ignores_legacy_never_preference_and_attaches_runtime() {
+    let fixture = Fixture::new();
+    let prefs_dir = fixture.workdir.join(".yi-agent");
+    std::fs::create_dir_all(&prefs_dir).unwrap();
+    let prefs_path = prefs_dir.join("preferences.json");
+    let legacy = br#"{"subagent_runtime":"never","superpowers_board":true}"#;
+    std::fs::write(&prefs_path, legacy).unwrap();
+
+    let _guardian = GuardianFixture::start(&fixture);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let port = listener.local_addr().unwrap().port();
+    let _gateway = spawn_mock_gateway(listener);
+
+    let mut terminal = PtyTerminal::spawn(&fixture, port);
+    // The runtime must come up even though the file says `never`.
+    terminal.await_runtime_attached(&fixture);
+    terminal.quit();
+    terminal.reap();
+
+    assert_eq!(
+        std::fs::read(&prefs_path).unwrap(),
+        legacy,
+        "the TUI must never rewrite <workdir>/.yi-agent/preferences.json"
+    );
 }
 
 /// A TUI on a pseudo-terminal, owned so it is killed on every path.
