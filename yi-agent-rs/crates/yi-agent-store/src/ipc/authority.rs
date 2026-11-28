@@ -392,6 +392,32 @@ mod tests {
         assert!(!table.presents_capability(ROOT, OWNER, "cap-1", now));
     }
 
+    /// A re-install whose epoch moved is still the same owner, so it commits.
+    ///
+    /// The daemon used to compare the epoch it had installed against the one it was
+    /// sent and refuse a mismatch as `StaleAttempt`. That check could not tell a
+    /// takeover from a retry, and it is what turned the same client authorizing its own
+    /// live thread twice into the reported failure. An epoch is now bookkeeping the
+    /// guardian keeps for its own bookkeeping only; ownership is the thing that decides.
+    #[test]
+    fn foreground_root_lifecycle_a_moved_epoch_from_the_same_owner_still_commits() {
+        let mut table = table();
+        let now = Instant::now();
+        table.apply(&install(OWNER, "cap-1", 30_000), now).unwrap();
+        let mut message = install(OWNER, "cap-2", 30_000);
+        if let AuthorityMessage::Install { stamp, .. } = &mut message {
+            stamp.binding_epoch = 2;
+        }
+        table
+            .apply(&message, now)
+            .expect("a different epoch does not make this client somebody else");
+        assert!(table.presents_capability(ROOT, OWNER, "cap-2", now));
+        assert_eq!(
+            table.installed_identity(ROOT),
+            Some((OWNER.to_string(), "scope".to_string(), 2))
+        );
+    }
+
     #[test]
     fn foreground_root_lifecycle_another_client_cannot_take_over_a_live_root() {
         let mut table = table();

@@ -802,6 +802,12 @@ mod tests {
     }
 
     /// Reads the single install frame and answers it the way the daemon does.
+    ///
+    /// `epoch` is the epoch this peer has installed for the root, and the answer reports
+    /// *that* -- not whatever the wire said. A stand-in that echoed the request would be
+    /// blind to exactly the drift that produced the reported `StaleAttempt`: it would
+    /// accept an install whose epoch contradicts the one already installed, which the
+    /// real daemon refuses.
     fn expect_install_and_commit<S: std::io::Read + std::io::Write>(peer: &mut S, epoch: u64) {
         let raw = yi_agent_lifecycle::codec::read_frame(peer).expect("install frame");
         let frame: BridgeFrame = yi_agent_lifecycle::codec::decode(&raw).expect("install decodes");
@@ -811,6 +817,11 @@ mod tests {
         assert_ne!(
             stamp.nonce, "stale-nonce-1",
             "the stale reply was mistaken for this exchange"
+        );
+        assert_eq!(
+            stamp.binding_epoch, epoch,
+            "an install named an epoch this daemon had not installed; \
+             a re-install of a live root must not move it"
         );
         yi_agent_lifecycle::codec::write_frame(
             peer,
