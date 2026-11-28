@@ -305,29 +305,37 @@ desktop-check:
 # `runtime_process_helper` 是固定 `#[ignore]` 的 OS fixture，只由 harness 用
 # `--exact --ignored` 启动；默认运行与 `--run-ignored all` 都必须排除它
 # （见 .config/nextest.toml 的 default-filter）。
+#
+# **每条都要带 `--all-features`。** `cargo test` 默认不打开可选 feature，而
+# `yi-agent-store` 的 `foreground-test-support` 门控了
+# `reserve_foreground_root_for_test` 这类测试辅助方法。漏掉它以
+# `error[E0599]: no method named ... found` 直接编译失败 —— 不是测试红，是整个
+# 目标编不出来。这条一直没被发现，是因为本 recipe 只在 GitLab 的 `ci-push` 里跑
+# （GitHub 的 macos job 已不再调用它），而 `just ci` 的 nextest 步骤带
+# `--all-features`，走的是另一条路径。
 runtime-lifecycle-check:
-    cargo test -p yi-agent --test managed_runtime_lifecycle
-    cargo test -p yi-agent --test managed_roles
-    cargo test -p yi-agent --test frontend_runtime_lease
-    cargo test -p yi-agent-supervisors --test managed_bringup
-    cargo test -p yi-agent-supervisors --test managed_process_groups
-    cargo test -p yi-agent-supervisors --test managed_channel
-    cargo test -p yi-agent-supervisors --test managed_channel_authority
-    cargo test -p yi-agent-store --test managed_attach_authority
-    cargo test -p yi-agent-supervisors --test client_reclamation
-    cargo test -p yi-agent-supervisors --test execution_admission
-    cargo test -p yi-agent-supervisors --test guardian_control
-    cargo test -p yi-agent-supervisors --test guardian_status
-    cargo test -p yi-agent-supervisors --test guardian_handover
-    cargo test -p yi-agent-supervisors --test runtime_switch
-    cargo test -p yi-agent-supervisors --test runtime_migration
-    cargo test -p yi-agent-supervisors --test runtime_scope
-    cargo test -p yi-agent-supervisors --test runtime_restart_preview
-    cargo test -p yi-agent-subagent --test executor_isolation
-    cargo test -p yi-agent-subagent --test executor_bridge
-    cargo test -p yi-agent-subagent --test executor_gate
-    cargo test -p yi-agent-subagent --test bringup_policy
-    cargo test -p yi-agent-tools --test managed_bash
+    cargo test -p yi-agent --test managed_runtime_lifecycle --all-features
+    cargo test -p yi-agent --test managed_roles --all-features
+    cargo test -p yi-agent --test frontend_runtime_lease --all-features
+    cargo test -p yi-agent-supervisors --test managed_bringup --all-features
+    cargo test -p yi-agent-supervisors --test managed_process_groups --all-features
+    cargo test -p yi-agent-supervisors --test managed_channel --all-features
+    cargo test -p yi-agent-supervisors --test managed_channel_authority --all-features
+    cargo test -p yi-agent-store --test managed_attach_authority --all-features
+    cargo test -p yi-agent-supervisors --test client_reclamation --all-features
+    cargo test -p yi-agent-supervisors --test execution_admission --all-features
+    cargo test -p yi-agent-supervisors --test guardian_control --all-features
+    cargo test -p yi-agent-supervisors --test guardian_status --all-features
+    cargo test -p yi-agent-supervisors --test guardian_handover --all-features
+    cargo test -p yi-agent-supervisors --test runtime_switch --all-features
+    cargo test -p yi-agent-supervisors --test runtime_migration --all-features
+    cargo test -p yi-agent-supervisors --test runtime_scope --all-features
+    cargo test -p yi-agent-supervisors --test runtime_restart_preview --all-features
+    cargo test -p yi-agent-subagent --test executor_isolation --all-features
+    cargo test -p yi-agent-subagent --test executor_bridge --all-features
+    cargo test -p yi-agent-subagent --test executor_gate --all-features
+    cargo test -p yi-agent-subagent --test bringup_policy --all-features
+    cargo test -p yi-agent-tools --test managed_bash --all-features
 
 # 看板 Rust 门禁。看板已是主 workspace 的三个成员 crate
 # （yi-agent-kanban-core / -ipc / -runner），故这里直接按 `-p` 跑，不再需要

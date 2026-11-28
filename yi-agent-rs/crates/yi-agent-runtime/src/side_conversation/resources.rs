@@ -451,18 +451,42 @@ impl SideHostResources {
                 }
             };
             let complete = outcome.is_complete();
-            // Publish before freeing the slot, so a caller that sees a free slot
-            // can never observe a still-pending receipt.
-            let _ = sender.send(outcome);
-            if complete && let Some(host) = weak.upgrade() {
-                let mut slots = host.slots.lock().unwrap();
-                let matching = slots
-                    .get(&side_id)
-                    .map(|held| held.dir == dir)
-                    .unwrap_or(false);
-                if matching {
+            // Free the slot and publish the terminal state under the same lock.
+            //
+            // Callers rely on both directions of one invariant: "receipt says
+            // `Complete`" and "the slot is free" must never disagree.
+            //
+            //  * `registry.rs` step 6 waits on the receipt and then treats the slot
+            //    as reclaimed ("Only now: forget the generation, release the
+            //    parent"), so `Complete` has to imply a free slot.
+            //  * `finish_failed_construction` and the quota itself read the slot
+            //    table, so a free slot has to imply the receipt already flipped.
+            //
+            // Publishing first left the first direction false: a caller could see
+            // `Complete` while `slots_in_use()` still counted a directory that no
+            // longer existed. That is exactly what made
+            // `side_cleanup_failure_keeps_the_slot_and_a_retry_can_finish_it` pass
+            // alone and fail inside a full `just ci` — the window is microseconds
+            // wide and only load widens it enough to lose.
+            //
+            // Doing both inside the lock closes it in both directions: a waiter
+            // woken by the send cannot observe the table until the removal is
+            // visible, and a caller that finds a free slot must have acquired the
+            // lock after the send. `Failed` still keeps the slot, so the quota goes
+            // on counting a directory that really is still there.
+            {
+                let host = weak.upgrade();
+                let mut slots = host.as_ref().map(|host| host.slots.lock().unwrap());
+                if let Some(slots) = slots.as_mut()
+                    && complete
+                    && slots
+                        .get(&side_id)
+                        .map(|held| held.dir == dir)
+                        .unwrap_or(false)
+                {
                     slots.remove(&side_id);
                 }
+                let _ = sender.send(outcome);
             }
             live.fetch_sub(1, Ordering::SeqCst);
         });
