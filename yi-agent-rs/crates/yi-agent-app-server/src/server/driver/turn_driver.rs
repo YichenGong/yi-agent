@@ -343,7 +343,14 @@ pub(crate) async fn run_thread_driver(
                 }
             }
         }
-        if !activation_attempted && let Some(binding) = activate {
+        // Pick whichever root has not been activated yet: either the one supplied
+        // on this turn (from `pending_activation` or this turn's reattach), or a
+        // previously reattached `foreground_root` whose first `activate` call failed.
+        // Without the fallback, a reattached thread whose first `activate` fails
+        // would never retry because `pending_activation` still holds `None`.
+        let activation_target =
+            pending_activation_target(activation_attempted, activate, foreground_root.as_ref());
+        if let Some(binding) = activation_target {
             // Kept so every turn after this one can still report activity: the
             // activation happens once per thread, so later prompts carry `None`.
             foreground_root = Some(Arc::clone(&binding));
@@ -1324,8 +1331,28 @@ pub(crate) async fn run_thread_driver(
     }
 }
 
+/// Decides which root (if any) needs `activate()` on this turn.
+///
+/// A thread that opened normally keeps its root in `pending_activation`, so every
+/// turn passes `Some(root)` until `activation_attempted` turns `true`. A degraded
+/// thread that recovered via `DelegationReattacher` has `None` in
+/// `pending_activation`, so after the first turn stores the reattached root in
+/// `foreground_root`, later turns receive `activate = None`. Falling back to
+/// `foreground_root` keeps activation retries working for both paths alike.
+fn pending_activation_target(
+    activation_attempted: bool,
+    activate: Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
+    foreground_root: Option<&Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
+) -> Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>> {
+    if activation_attempted {
+        return None;
+    }
+    activate.or_else(|| foreground_root.cloned())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
     /// 取出某个 `macro_rules!` 的完整展开体：从名字后面的第一个 `{` 起按括号
     /// 配对，直到深度归零。这样断言就能只针对这段代码，而不会被文件里其它
     /// `.await` / `lock()` 干扰。
@@ -1482,6 +1509,45 @@ mod tests {
         assert!(
             body.contains("tracing::warn!"),
             "a stop that could not be recorded must still leave a warn log"
+        );
+    }
+
+    #[test]
+    fn pending_activation_target_retries_reattached_root_when_first_activate_failed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = yi_agent_subagent::thread_root::ThreadRoot::new(
+            yi_agent_subagent::binding::RuntimeBinding::fixed(
+                yi_agent_subagent::binding::RuntimeHandle {
+                    socket_path: dir.path().join("daemon.sock"),
+                    workspace_root: dir.path().to_path_buf(),
+                    session_id: "sess".to_string(),
+                    task_id: "task".to_string(),
+                    capability: "cap".to_string(),
+                },
+            ),
+            "thread-1",
+            dir.path().to_path_buf(),
+            Vec::new(),
+        );
+
+        // Turn 1 (reattached): `activate` is Some, `foreground_root` is None.
+        let turn1 = pending_activation_target(false, Some(Arc::clone(&root)), None);
+        assert!(turn1.is_some(), "reattached turn must activate its root");
+
+        // Turn 2 after turn 1's `activate()` failed: `pending_activation` still
+        // holds None so `activate` is None, while `foreground_root` holds the
+        // reattached root and `activation_attempted` is still false.
+        let turn2 = pending_activation_target(false, None, Some(&root));
+        assert!(
+            turn2.is_some(),
+            "a reattached root whose first activate failed must retry on the next turn"
+        );
+
+        // Once activation succeeds, neither `activate` nor `foreground_root` re-runs it.
+        let turn3 = pending_activation_target(true, Some(Arc::clone(&root)), Some(&root));
+        assert!(
+            turn3.is_none(),
+            "an already-activated thread must not re-run activate"
         );
     }
 }
