@@ -824,8 +824,15 @@ impl BoardService {
                         .unwrap_or_default();
                     crate::tick::merge_objective(&source, &base, &claim.workdir)
                 } else {
-                    card.map(crate::tick::engagement_objective)
-                        .unwrap_or_else(|| crate::tick::engagement_objective_for_paths("", ""))
+                    card.map(|card| crate::tick::engagement_objective_in(card, &self.state_dir))
+                        .unwrap_or_else(|| {
+                            crate::tick::engagement_objective_for_paths_in(
+                                "",
+                                "",
+                                &claim.card_id,
+                                &self.state_dir,
+                            )
+                        })
                 };
                 let action_id = self.mint_action_id();
                 let card_id = CardId::new(claim.card_id.clone());
@@ -843,9 +850,9 @@ impl BoardService {
                     workdir: claim.workdir,
                     title: claim.title,
                     objective,
-                    // `state --self` 用它，省得模型手写卡片 id。键名是插件的，
+                    // `state --self` 认卡号 + 定位主仓库看板。键名是插件的，
                     // 宿主只把它塞进 bash 的环境。
-                    env: vec![("SUPERPOWERS_KANBAN_CARD".to_string(), claim.card_id)],
+                    env: self.session_env(&claim.card_id),
                 }))
             }
             Ok(None) => Ok(None),
@@ -1543,7 +1550,7 @@ impl BoardService {
                 &target,
                 &self.state_dir,
             ),
-            env: vec![("SUPERPOWERS_KANBAN_CARD".to_string(), card.id.0.clone())],
+            env: self.session_env(&card.id.0),
         })
     }
 
@@ -1645,7 +1652,7 @@ impl BoardService {
             ),
             workdir,
             title: String::new(),
-            env: vec![("SUPERPOWERS_KANBAN_CARD".to_string(), card.id.0.clone())],
+            env: self.session_env(&card.id.0),
         })
     }
 
@@ -1801,6 +1808,22 @@ impl BoardService {
 
     fn locked_cards(&self) -> Vec<Card> {
         persist::read_board(&self.state_dir).cards().to_vec()
+    }
+
+    /// 卡片会话由插件注入的环境变量：卡号 + 主仓库看板状态目录。
+    ///
+    /// 两个都要。`SUPERPOWERS_KANBAN_CARD` 让 `state --self` 认出是哪张卡；
+    /// `SUPERPOWERS_KANBAN_STATE_DIR` 让 CLI 在 worktree 的 cwd 下仍能找到主仓库
+    /// 看板——没有它，`default_state_dir()` 会退回 cwd，落到一块不存在的空看板，
+    /// `state --self awaiting_merge` 报 `unknown card`。键名是插件的，宿主只透传。
+    fn session_env(&self, card_id: &str) -> Vec<(String, String)> {
+        vec![
+            ("SUPERPOWERS_KANBAN_CARD".to_string(), card_id.to_string()),
+            (
+                "SUPERPOWERS_KANBAN_STATE_DIR".to_string(),
+                self.state_dir.to_string_lossy().into_owned(),
+            ),
+        ]
     }
 
     /// 新动作 id。带 `action_nonce`（pid + 时间戳）才不会与上一进程遗留的
@@ -5653,12 +5676,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = project_with_worktree(dir.path());
         let (service, _source) = service_with_merge_bound_card(&project);
+        let expected_state_dir = service.state_dir.to_string_lossy().into_owned();
         service.merge_request("card-1").unwrap();
         // 缺观测:允许尝试,最终由宿主的 busy 判断兜底。
         let action = resume_action(&service, &[]).expect("a cold resume must be attempted");
+        let DriverAction::ResumeAppend { thread_id, env, .. } = action else {
+            panic!("expected ResumeAppend, got a different action");
+        };
+        assert_eq!(thread_id, "thread-1");
+        // 续跑回合也带 state_dir:合并完成要写回 `done`,同样靠它定位主仓库看板。
         assert!(
-            matches!(action, DriverAction::ResumeAppend { ref thread_id, .. } if thread_id == "thread-1"),
-            "{action:?}"
+            env.contains(&(
+                "SUPERPOWERS_KANBAN_STATE_DIR".to_string(),
+                expected_state_dir
+            )),
+            "{env:?}"
         );
     }
 
@@ -6111,6 +6143,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = project_with_worktree(dir.path());
         let service = service_with_card(&project);
+        let expected_state_dir = service.state_dir.to_string_lossy().into_owned();
         git_run(&project, &["branch", "feat/manual"]);
         // 独立合并卡就是 `add-merge` 投递的那种:没有实现计划,本来就没有
         // "原会话"可回,所以它必须继续走 `Launch`（spec §6.8）。
@@ -6131,9 +6164,17 @@ mod tests {
             .and_then(|card| card["id"].as_str().map(str::to_string))
             .expect("the merge card was delivered");
         let action = resume_action(&service, &[]).expect("a standalone merge launches");
+        let DriverAction::Launch { card_id, env, .. } = action else {
+            panic!("a standalone merge must use Launch");
+        };
+        assert_eq!(card_id, delivered);
+        // 独立合并卡的 Launch 也带 state_dir:合并收尾写 `done` 靠它定位看板。
         assert!(
-            matches!(action, DriverAction::Launch { ref card_id, .. } if *card_id == delivered),
-            "{action:?}"
+            env.contains(&(
+                "SUPERPOWERS_KANBAN_STATE_DIR".to_string(),
+                expected_state_dir
+            )),
+            "{env:?}"
         );
     }
 
@@ -8095,6 +8136,54 @@ mod tests {
             crate::managed::rejected_env([("SUPERPOWERS_KANBAN_CARD", "card-1")]).is_empty(),
             "non-reserved keys pass through"
         );
+    }
+
+    /// `Launch` 的 `env` 必须同时带上卡号与**主仓库看板状态目录**：卡片会话的
+    /// cwd 在 worktree 里，只有把 state_dir 注入进去，`state --self` 才能命中
+    /// 主仓库看板（否则落到空看板报 `unknown card`）。objective 也要带显式
+    /// `--state-dir` 兜底命令，冷恢复时 env 丢了也能写回。
+    #[test]
+    fn launch_action_injects_state_dir_env_and_fallback_in_objective() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = service_with_card(&project);
+        let expected_state_dir = service.state_dir.to_string_lossy().into_owned();
+
+        let action = service
+            .driver_step(&[], &[], None, &no_caps())
+            .unwrap()
+            .expect("should launch queued card");
+
+        match action {
+            DriverAction::Launch {
+                card_id,
+                objective,
+                env,
+                ..
+            } => {
+                assert!(
+                    env.contains(&("SUPERPOWERS_KANBAN_CARD".to_string(), card_id.clone())),
+                    "{env:?}"
+                );
+                assert!(
+                    env.contains(&(
+                        "SUPERPOWERS_KANBAN_STATE_DIR".to_string(),
+                        expected_state_dir.clone()
+                    )),
+                    "{env:?}"
+                );
+                let quoted_state = crate::tick::shell_quote(&expected_state_dir);
+                assert!(
+                    objective.contains(&format!("--state-dir {quoted_state}")),
+                    "{objective}"
+                );
+                assert!(
+                    crate::managed::rejected_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                        .is_empty()
+                );
+            }
+            other => panic!("expected Launch, got {other:?}"),
+        }
     }
 }
 

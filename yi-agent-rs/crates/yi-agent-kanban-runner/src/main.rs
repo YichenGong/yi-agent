@@ -68,24 +68,57 @@ fn effective_interval(cli: Option<Duration>, state_dir: &std::path::Path) -> Dur
     Duration::from_secs(secs)
 }
 
+/// 会话自己这块看板的落点，由看板服务注入。
+///
+/// 插件平台下线后宿主不再注入 `YI_AGENT_PLUGIN_BINDING`，于是"项目从哪来"少
+/// 了一层：卡片会话跑在 `.worktrees/kanban/<card>` 里，cwd 不是项目，拿它推
+/// 默认目录会指向一块不存在的空看板，`state --self awaiting_merge` 直接报
+/// `unknown card`。这个变量就是补那层：由服务在起会话时告诉 CLI 看板在哪。
+const STATE_DIR_ENV: &str = "SUPERPOWERS_KANBAN_STATE_DIR";
+
 /// 默认状态目录：`<项目>/.yi-agent/superpowers-kanban`。
 ///
 /// **项目从哪来取决于模式**（设计 §7.3：不能默认为 worktree cwd，那会让会话
-/// 写到另一块看板）：
+/// 写到另一块看板），优先级从高到低：
 ///
-/// - 受管（宿主注入了 binding）：项目 = binding 里的项目。一张卡的会话跑在
-///   `.worktrees/<card>` 里，cwd 根本不是项目。
-/// - standalone（无 binding，用户手动敲命令）：项目 = cwd，并沿用 supervisor
-///   清单里 `{state_dir}` 的取值。
+/// 1. 受管（宿主注入了 binding）：项目 = binding 里的项目。项目归属只能来自
+///    binding，环境变量不能改写它。
+/// 2. `SUPERPOWERS_KANBAN_STATE_DIR`：看板服务给卡片会话注入的权威落点。
+///    空值当作没设——空字符串会变成空 `PathBuf`，之后所有写入都落到相对路径。
+/// 3. standalone（无 binding，用户手动敲命令）：项目 = cwd，并沿用 supervisor
+///    清单里 `{state_dir}` 的取值。
 ///
 /// `--state-dir` 一律可覆盖（测试与多项目场景用）。
 fn default_state_dir() -> Result<PathBuf, String> {
-    if let Some(project) = managed_project()? {
-        return Ok(project.join(".yi-agent").join("superpowers-kanban"));
+    resolve_default_state_dir(
+        |name| std::env::var(name).ok(),
+        || {
+            std::env::current_dir()
+                .map_err(|error| format!("could not read the current directory: {error}"))
+        },
+    )
+}
+
+/// `default_state_dir` 的纯函数内核：环境与 cwd 都注入，测试不必碰进程状态。
+fn resolve_default_state_dir(
+    lookup: impl Fn(&str) -> Option<String>,
+    cwd: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    match yi_agent_kanban_runner::managed::context_from_env(&lookup) {
+        Ok(Some(context)) => {
+            return Ok(context
+                .binding
+                .project
+                .join(".yi-agent")
+                .join("superpowers-kanban"));
+        }
+        Ok(None) => {}
+        Err(error) => return Err(error.to_string()),
     }
-    std::env::current_dir()
-        .map(|cwd| cwd.join(".yi-agent").join("superpowers-kanban"))
-        .map_err(|error| format!("could not read the current directory: {error}"))
+    if let Some(dir) = lookup(STATE_DIR_ENV).filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(cwd()?.join(".yi-agent").join("superpowers-kanban"))
 }
 
 /// 受管模式下的绑定项目（standalone 时 `None`）。
@@ -1636,10 +1669,12 @@ mod tests {
     use super::{
         Duration, RecoverArgs, Subcommand, command_add, command_add_merge, command_archive,
         command_done, command_list, command_manifest, command_merge_recover, command_merge_request,
-        command_prequeued, command_promote, command_purge, command_set_switch, decode_query_reply,
-        default_state_dir, effective_interval, manifest_json, parse_subcommand, sweep_one_socket,
-        sweep_stale_sockets,
+        command_prequeued, command_promote, command_purge, command_set_switch, command_state,
+        decode_query_reply, default_state_dir, effective_interval, manifest_json, parse_subcommand,
+        resolve_default_state_dir, sweep_one_socket, sweep_stale_sockets,
     };
+    use std::path::PathBuf;
+
     use yi_agent_kanban_core::switch::SwitchValue;
 
     fn parse(tokens: &[&str]) -> Result<Subcommand, String> {
@@ -3203,5 +3238,171 @@ mod tests {
                  will not load the skill at all"
             );
         }
+    }
+    /// `SUPERPOWERS_KANBAN_STATE_DIR` 是会话自己这块看板的权威落点：卡片会话的
+    /// cwd 在 `.worktrees/kanban/<card>` 里，拿 cwd 推默认目录会指向一块不存在
+    /// 的空看板，`state --self awaiting_merge` 就会报 `unknown card`。
+    #[test]
+    fn default_state_dir_uses_superpowers_kanban_state_dir_over_cwd() {
+        let dir = resolve_default_state_dir(
+            |name| match name {
+                "SUPERPOWERS_KANBAN_STATE_DIR" => Some("/repo/.yi-agent/superpowers-kanban".into()),
+                _ => None,
+            },
+            || Ok(PathBuf::from("/repo/.worktrees/kanban/card-1")),
+        )
+        .unwrap();
+        assert_eq!(dir, PathBuf::from("/repo/.yi-agent/superpowers-kanban"));
+    }
+
+    /// 空值不是路径：`Some("")` 必须被当作「没设」，否则会解析成空 PathBuf，
+    /// 之后所有 board 操作都落在 cwd 相对的空路径上。
+    #[test]
+    fn default_state_dir_ignores_empty_superpowers_kanban_state_dir() {
+        let dir = resolve_default_state_dir(
+            |name| match name {
+                "SUPERPOWERS_KANBAN_STATE_DIR" => Some(String::new()),
+                _ => None,
+            },
+            || Ok(PathBuf::from("/repo")),
+        )
+        .unwrap();
+        assert_eq!(dir, PathBuf::from("/repo/.yi-agent/superpowers-kanban"));
+    }
+
+    /// 受管绑定优先于环境变量：插件被宿主拉起时，项目归属只能来自 binding。
+    #[test]
+    fn default_state_dir_prefers_managed_binding_over_state_dir_env() {
+        let dir = resolve_default_state_dir(
+            |name| match name {
+                "YI_AGENT_HOME" => Some("/home/.yi-agent".into()),
+                "YI_AGENT_PLUGIN_INSTANCE" => Some("inst-1".into()),
+                "YI_AGENT_PLUGIN_BINDING" => Some("/bound-repo:1:1:Write".into()),
+                "SUPERPOWERS_KANBAN_STATE_DIR" => {
+                    Some("/other/.yi-agent/superpowers-kanban".into())
+                }
+                _ => None,
+            },
+            || Ok(PathBuf::from("/cwd")),
+        )
+        .unwrap();
+        assert_eq!(
+            dir,
+            PathBuf::from("/bound-repo/.yi-agent/superpowers-kanban")
+        );
+    }
+
+    /// 半套受管 binding 必须继续报错，绝不能因为 `SUPERPOWERS_KANBAN_STATE_DIR`
+    /// 存在就静默吞掉错误并回退到环境变量。
+    #[test]
+    fn default_state_dir_errors_on_partial_managed_binding_even_with_state_dir_env() {
+        let err = resolve_default_state_dir(
+            |name| match name {
+                "YI_AGENT_PLUGIN_BINDING" => Some("/bound-repo:1:1:Write".into()),
+                "SUPERPOWERS_KANBAN_STATE_DIR" => {
+                    Some("/other/.yi-agent/superpowers-kanban".into())
+                }
+                _ => None,
+            },
+            || Ok(PathBuf::from("/cwd")),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("YI_AGENT_HOME") || err.contains("YI_AGENT_PLUGIN_INSTANCE"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// 显式 `--state-dir` 仍然最高优先：测试与多项目场景靠它绕开全部默认推断。
+    #[test]
+    fn cli_state_dir_flag_overrides_superpowers_kanban_state_dir_env() {
+        let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::set(
+            "SUPERPOWERS_KANBAN_STATE_DIR",
+            "/env/.yi-agent/superpowers-kanban",
+        );
+        let parsed = parse(&[
+            "state",
+            "--self",
+            "awaiting_merge",
+            "--state-dir",
+            "/flag/.yi-agent/superpowers-kanban",
+        ])
+        .unwrap();
+        match parsed {
+            Subcommand::State { state_dir, .. } => {
+                assert_eq!(
+                    state_dir,
+                    PathBuf::from("/flag/.yi-agent/superpowers-kanban")
+                );
+            }
+            other => panic!("expected State, got {other:?}"),
+        }
+    }
+
+    /// 端到端：会话在 worktree 里敲 `state --self awaiting_merge`，靠
+    /// `SUPERPOWERS_KANBAN_STATE_DIR` 落到项目主看板，并真的把卡片推进状态。
+    #[test]
+    fn state_self_from_worktree_updates_main_board_via_state_dir_env() {
+        let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let main_state_dir = dir.path().join("repo/.yi-agent/superpowers-kanban");
+        std::fs::create_dir_all(&main_state_dir).unwrap();
+        let worktree = dir.path().join("repo/.worktrees/kanban/card-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        yi_agent_kanban_runner::persist::with_board(&main_state_dir, |board| {
+            let id = yi_agent_kanban_core::card::CardId::new("card-1");
+            board.enqueue(
+                id.clone(),
+                PathBuf::from("spec.md"),
+                PathBuf::from("plan.md"),
+                chrono::Local::now(),
+            );
+            board
+                .transition(&id, yi_agent_kanban_core::card::CardState::Running)
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 受管上下文不参与这条路径：显式确认进程里没有半套 binding 干扰。
+        let _home = EnvVarGuard::unset("YI_AGENT_HOME");
+        let _host = EnvVarGuard::unset("YI_AGENT_PLUGIN_INSTANCE");
+        let _binding = EnvVarGuard::unset("YI_AGENT_PLUGIN_BINDING");
+        let _cwd = SetCurrentDir::new(&worktree);
+        let _card = EnvVarGuard::set("SUPERPOWERS_KANBAN_CARD", "card-1");
+        let _state_env = EnvVarGuard::set(
+            "SUPERPOWERS_KANBAN_STATE_DIR",
+            main_state_dir.to_str().unwrap(),
+        );
+        let parsed = parse(&["state", "--self", "awaiting_merge"]).unwrap();
+        let (resolved_state_dir, card_id, state, detail) = match parsed {
+            Subcommand::State {
+                state_dir,
+                card_id,
+                state,
+                detail,
+            } => (state_dir, card_id, state, detail),
+            other => panic!("expected State, got {other:?}"),
+        };
+        assert_eq!(resolved_state_dir, main_state_dir);
+        let out = command_state(
+            &resolved_state_dir,
+            card_id.as_deref(),
+            &state,
+            detail.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(out, "card-1 -> awaiting_merge");
+
+        let board = yi_agent_kanban_runner::persist::load_board(&main_state_dir.join("board.json"));
+        assert_eq!(
+            board
+                .get(&yi_agent_kanban_core::card::CardId::new("card-1"))
+                .unwrap()
+                .state,
+            yi_agent_kanban_core::card::CardState::AwaitingMerge
+        );
     }
 }
