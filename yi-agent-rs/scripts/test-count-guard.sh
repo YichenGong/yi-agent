@@ -40,9 +40,26 @@ trap 'rm -f "$tmp"' EXIT
 
 # `--profile ci` 会被 default-filter 影响，这一点正是门禁要测的：若某条测试
 # 被 filter 吞掉，它就不会出现在这份清单里。
-if ! cargo nextest list -p "$CRATE" --all-features --profile ci 2>/dev/null \
-    | awk -v c="$CRATE" '$1 == c { print $2 }' | sort -u > "$tmp"; then
-    echo "test-count-guard: nextest list 失败（编译不过？）" >&2
+#
+# **必须关掉颜色。** `nextest list` 的输出在着色时形如
+#   \033[35;1myi-agent-app-server\033[0m \033[36mattachments::tests\033[0m...
+# 于是 awk 的第一列是 "\033[35;1myi-agent-app-server\033[0m" 而不是
+# "yi-agent-app-server"，`$1 == c` 一条都匹配不上，这份清单变成空。
+# 后果极隐蔽：门禁不会说「解析失败」，而是拿空清单去比对基线，把 1649 条
+# 测试全部报成 MISSING，看上去像测试被删了。
+#
+# 这不是假想。`.gitlab-ci.yml` 的全局变量里有 `CARGO_TERM_COLOR: "always"`，
+# GitLab 的 ci-push 因此一直红：本地（无颜色）通过，CI（有颜色）每次都在
+# test-count-check 步失败。所以这里显式 `--color never`，不依赖调用方环境——
+# 门禁的正确性不该由「谁在什么 TERM 下调用」决定。
+#
+# 同时用 `printenv PIPESTATUS` 式的做法把 nextest 自己的退出码取出来：管道
+# 的退出码是最后一个命令（sort）的，nextest 失败会被 sort 的成功掩盖。
+# 那种情况下清单同样是空的，报错信息却指向「测试消失」而非「没列出来」。
+listing="$(cargo nextest list -p "$CRATE" --all-features --profile ci --color never 2>/dev/null \
+    | awk -v c="$CRATE" '$1 == c { print $2 }' | sort -u > "$tmp"; echo "${PIPESTATUS[0]}")"
+if [ "$listing" != "0" ]; then
+    echo "test-count-guard: nextest list 失败（rc=$listing，编译不过或 target 目录被并发占用？）" >&2
     exit 1
 fi
 
