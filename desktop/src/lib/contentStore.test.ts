@@ -210,6 +210,30 @@ describe("persistContent", () => {
     expect(await store.keys()).toEqual([]);
   });
 
+  it("marks the persisted entry trimmed when the caller reports unloaded head history", async () => {
+    const store = new MemoryContentStore();
+    const session = new Session();
+    session.upsertItems([msg("s1", "only the tail")]);
+    // 内容远小于字节预算，`applyTrim` 什么也没裁；但内存里本来就只有尾部
+    // （缓存命中 trimmed 条目、或只拉了尾部 60 条），盘上必须**继续**标记
+    // trimmed——否则下次冷启会误以为头部齐全，永远不去翻页补头部。
+    const outcome = await persistContent(store, "t1", session, { hasOlder: true });
+    const entry = await store.read("t1");
+    expect(entry?.trimmed).toBe(true);
+    // 第一阶段把它投影进 ContentMetaItem 并经 syncMetaIndex 写回 localStorage，
+    // 所以返回值也必须一致，不能只改盘上条目。
+    expect(outcome.action).toBe("written");
+    if (outcome.action === "written") expect(outcome.meta.trimmed).toBe(true);
+  });
+
+  it("leaves the trimmed flag false when there is no unloaded head history", async () => {
+    const store = new MemoryContentStore();
+    const session = new Session();
+    session.upsertItems([msg("s1", "whole history")]);
+    await persistContent(store, "t1", session, { hasOlder: false });
+    expect((await store.read("t1"))?.trimmed).toBe(false);
+  });
+
   it("deletes the entry on an authoritative empty result", async () => {
     const store = new MemoryContentStore();
     await store.write({
