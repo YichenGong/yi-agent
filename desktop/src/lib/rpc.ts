@@ -187,6 +187,18 @@ export class RpcClient {
     }
   }
 
+  /**
+   * 一次请求往返，**不带** `-32010` 自愈。
+   *
+   * 探活（前台切回的 `"ping"`）必须走这里：自愈会在 `-32010` 时先重新握手再
+   * 重发，于是「服务端换了进程、旧 socket 已失效」会被伪装成「握手成功」，
+   * 探活遂判存活、既不重连也不刷新（spec §3.1 要求这种情形判失效）。
+   * 用原始路径，`-32010` 照常抛给调用方，由它决定重连。
+   */
+  async requestRaw<T = unknown>(method: string, params: unknown): Promise<T> {
+    return await this.requestOnce<T>(method, params);
+  }
+
   /** 一次请求往返，不含 `-32010` 自愈。 */
   private async requestOnce<T>(method: string, params: unknown): Promise<T> {
     const id = this.nextId++;

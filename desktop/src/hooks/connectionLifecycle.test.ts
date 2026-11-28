@@ -25,7 +25,7 @@ const { constructed, probe } = vi.hoisted(() => ({
   constructed: [] as Array<{
     recover: CapturedRecover;
     disposed: boolean;
-    requests: { method: string; params: unknown }[];
+    requests: { method: string; params: unknown; via?: string }[];
   }>,
   // 默认 `hang`（不回应）：只关心轨迹登记的既有用例从不碰 `onForegroundWake`。
   probe: {
@@ -40,7 +40,7 @@ vi.mock("../lib/rpc", () => ({
     readonly record: {
       recover: CapturedRecover;
       disposed: boolean;
-      requests: { method: string; params: unknown }[];
+      requests: { method: string; params: unknown; via?: string }[];
     };
     constructor(
       _transport: unknown,
@@ -50,7 +50,15 @@ vi.mock("../lib/rpc", () => ({
       constructed.push(this.record);
     }
     async request(method: string, params: unknown) {
-      this.record.requests.push({ method, params });
+      this.record.requests.push({ method, params, via: "request" });
+      return this.answer(method);
+    }
+    /** 与 `request` 同语义，但不做 `-32010` 自愈——探活要的正是这个行为。 */
+    async requestRaw(method: string, params: unknown) {
+      this.record.requests.push({ method, params, via: "requestRaw" });
+      return this.answer(method);
+    }
+    private async answer(method: string) {
       if (method !== "ping") return {};
       const answer = (probe.queue.shift() ?? probe.fallback) as ProbeAnswer;
       switch (answer) {
@@ -328,6 +336,23 @@ describe("connectionLifecycle 的前台探活", () => {
     expect(constructed.length).toBe(h.clientsBefore + 1);
     expect(h.handshakes).toHaveLength(1);
     expect(h.slotAlive).toHaveLength(0);
+  });
+
+  it("探活必须走不再自愈的原始请求路径", async () => {
+    // `RpcClient.request` 收到 `-32010` 会先重新握手再重发（rpc.ts 的自愈）。
+    // 探活若走那条路径，服务端换个进程后手机看到的是「握手成功」而不是
+    // 「这条连接已失效」：旧 socket 被悄悄复用，既不重连也不刷新，
+    // 与 spec §3.1「旧 socket 收到 -32010 ⇒ 探活判失效」相反。
+    probe.queue = ["ok"];
+    const h = probeHarness();
+
+    h.lifecycle.onForegroundWake();
+    await settleIo();
+
+    const client = constructed[constructed.length - 1]!;
+    // 走 request 就等于把 -32010 交给自愈吞掉。
+    expect(client.requests.map((r) => r.via)).not.toContain("request");
+    expect(client.requests.filter((r) => r.method === "ping").every((r) => r.via === "requestRaw")).toBe(true);
   });
 
   it("探活返回 -32010 / 连接错误：同样兜底重连", async () => {

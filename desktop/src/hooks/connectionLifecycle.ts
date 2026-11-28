@@ -370,7 +370,10 @@ export function createConnectionLifecycle(
       });
       let alive: boolean;
       try {
-        await Promise.race([existing.request("ping", {}), timeout]);
+        // `requestRaw`（不是 `request`）：后者会把 `-32010` 自愈成一次重新握手，
+        // 让「服务端已换进程、旧 socket 失效」看起来像探活成功。spec §3.1 要求
+        // 这一情形判失效并走重连。
+        await Promise.race([existing.requestRaw("ping", {}), timeout]);
         alive = true;
       } catch (err) {
         alive = isProbeAliveError(err);

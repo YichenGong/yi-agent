@@ -275,6 +275,14 @@ vi.mock("./lib/rpc", () => ({
         reject(new ConnectionError("disconnected", "rpc client disposed"));
       }
     }
+    /**
+     * 探活走的不自愈入口（`RpcClient.requestRaw`）。这个假实现从不模拟
+     * `-32010` 自愈，所以两个入口同语义；分开写是为了让探活的调用路径
+     * 在类型上成立，而不是靠假实现替真实客户端兜底。
+     */
+    async requestRaw(method: string, params: unknown) {
+      return this.request(method, params);
+    }
     async request(method: string, params: unknown) {
       // 前台探活先于记录判定：关掉的连接不再接受任何请求（真实 socket 同理），
       // 若在这里照常记录，正文循环也会看见一条来自死连接的 ping。
