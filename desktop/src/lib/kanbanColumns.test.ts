@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   COLUMN_ORDER,
   COLUMN_TITLES,
+  DONE_COLLAPSED_LIMIT,
   boardColumns,
   parseMergeBlock,
   toCards,
+  visibleDoneCards,
 } from "./kanbanColumns";
 
 describe("toCards", () => {
@@ -116,6 +118,36 @@ describe("toCards", () => {
     expect(toCards({ cards: [card] })[0].mergeQueuePosition).toBeUndefined();
   });
 
+  it("解析 enqueued_at 与 terminal_at，空白或非字符串归为 undefined", () => {
+    const cards = toCards({
+      cards: [
+        {
+          id: "a",
+          state: "done",
+          enqueued_at: "2026-11-29T09:00:00+08:00",
+          terminal_at: "2026-11-29T10:00:00+08:00",
+        },
+        {
+          id: "b",
+          state: "done",
+          enqueued_at: "   ",
+          terminal_at: null,
+        },
+        {
+          id: "c",
+          state: "done",
+          enqueued_at: 123,
+          terminal_at: false,
+        },
+      ],
+    });
+    expect(cards.map((c) => [c.enqueuedAt, c.terminalAt])).toEqual([
+      ["2026-11-29T09:00:00+08:00", "2026-11-29T10:00:00+08:00"],
+      [undefined, undefined],
+      [undefined, undefined],
+    ]);
+  });
+
   it("不认识的形状返回空数组，而不是抛错", () => {
     expect(toCards(null)).toEqual([]);
     expect(toCards({})).toEqual([]);
@@ -147,6 +179,83 @@ describe("boardColumns", () => {
       ["doing", "done", "needDecision", "queued"].sort(),
     );
     expect(columns.queued).toEqual([]);
+  });
+
+  it("done 列按 terminal_at 倒序（最新完成在前），跨时区按绝对时刻比较", () => {
+    const cards = toCards({
+      cards: [
+        { id: "old", state: "done", terminal_at: "2026-11-29T10:00:00+08:00" }, // 02:00 UTC
+        { id: "newest", state: "failed", terminal_at: "2026-11-29T03:00:00Z" }, // 03:00 UTC
+        { id: "mid", state: "cancelled", terminal_at: "2026-11-29T10:30:00+08:00" }, // 02:30 UTC
+      ],
+    });
+    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
+      "newest",
+      "mid",
+      "old",
+    ]);
+  });
+
+  it("done 列缺少 terminal_at 时回退到 enqueued_at，且有时间的排在无时间之前", () => {
+    const cards = toCards({
+      cards: [
+        { id: "no-time-1", state: "done" },
+        { id: "enqueued-only", state: "done", enqueued_at: "2026-11-29T11:00:00+08:00" },
+        { id: "with-terminal", state: "done", enqueued_at: "2026-11-29T09:00:00+08:00", terminal_at: "2026-11-29T12:00:00+08:00" },
+        { id: "no-time-2", state: "done" },
+      ],
+    });
+    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
+      "with-terminal",
+      "enqueued-only",
+      "no-time-2",
+      "no-time-1",
+    ]);
+  });
+
+  it("旧 daemon 无时间字段时，done 列按原顺序倒序兜底（后入队在前）", () => {
+    const cards = toCards({
+      cards: [
+        { id: "first", state: "done" },
+        { id: "second", state: "done" },
+        { id: "third", state: "done" },
+      ],
+    });
+    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
+      "third",
+      "second",
+      "first",
+    ]);
+  });
+});
+
+describe("visibleDoneCards", () => {
+  const makeDone = (count: number) =>
+    toCards({
+      cards: Array.from({ length: count }, (_, i) => ({
+        id: `d-${i + 1}`,
+        state: "done",
+      })),
+    });
+
+  it("默认上限为 10", () => {
+    expect(DONE_COLLAPSED_LIMIT).toBe(10);
+  });
+
+  it("未超过 10 张时折叠与展开返回全部", () => {
+    const empty = makeDone(0);
+    expect(visibleDoneCards(empty, false)).toEqual([]);
+    const ten = makeDone(10);
+    expect(visibleDoneCards(ten, false)).toHaveLength(10);
+    expect(visibleDoneCards(ten, true)).toHaveLength(10);
+  });
+
+  it("超过 10 张时折叠返回前 10 张，展开返回全部", () => {
+    const eleven = makeDone(11);
+    expect(visibleDoneCards(eleven, false).map((c) => c.id)).toEqual(
+      eleven.slice(0, 10).map((c) => c.id),
+    );
+    expect(visibleDoneCards(eleven, true)).toHaveLength(11);
   });
 });
 

@@ -8,8 +8,10 @@
  * `done`。放进 `done` 会让人误以为完成了而漏掉，放进 `doing` 最坏只是「看着
  * 还在跑」。
  *
- * 列内**不排序**：看板的应答里没有 `enqueued_at` / `order` / `terminal_at`，
- * 想排序就得改看板的输出契约（那是另一件事）。首版按看板给的顺序原样排。
+ * 列内排序：`queued` / `doing` / `needDecision` 保持看板给的顺序（那是 FIFO
+ * 顺序）；只有 `done` 列按**最新完成在前**重排——排序键取 `terminalAt ??
+ * enqueuedAt`，两者皆无（旧 daemon）时按传入顺序倒序兜底。`done` 列只留最新
+ * {@link DONE_COLLAPSED_LIMIT} 张可见，详见 {@link visibleDoneCards}。
  */
 
 export type KanbanColumn = "queued" | "doing" | "needDecision" | "done";
@@ -27,6 +29,11 @@ export const COLUMN_TITLES: Record<KanbanColumn, string> = {
   needDecision: "待处理",
   done: "已完成",
 };
+
+/**
+ * 「已完成」列默认只展示这么多张。超过时由界面提供展开 / 收起。
+ */
+export const DONE_COLLAPSED_LIMIT = 10;
 
 export interface KanbanCard {
   id: string;
@@ -46,6 +53,12 @@ export interface KanbanCard {
    * （0 / 负数 / 小数 / 字符串）一律当没有，由界面回落成「合并排队中」。
    */
   mergeQueuePosition?: number;
+  /**
+   * 入队时刻（RFC3339）。旧版 daemon 不返回，故为可选——`done` 排序的兜底键。
+   */
+  enqueuedAt?: string;
+  /** 终态时刻（RFC3339）。非终态卡与旧版 daemon 下缺省，为 `done` 的首选排序键。 */
+  terminalAt?: string;
 }
 
 /** 看板的 9 个状态 → 4 列。`pre_queued` 与 `queued` 同列：都还没进会话。 */
@@ -111,6 +124,8 @@ export function toCards(board: unknown): KanbanCard[] {
       stale: record.stale === true,
       merging: record.merging === true,
       mergeQueuePosition,
+      enqueuedAt: nonEmptyString(record.enqueued_at),
+      terminalAt: nonEmptyString(record.terminal_at),
     });
   }
   return cards;
@@ -186,7 +201,27 @@ export function parseMergeBlock(board: unknown): KanbanMergeBlock | null {
   return null;
 }
 
-/** 按列分组，列内保持传入顺序（看板给的顺序就是 FIFO 顺序）。 */
+/** 时间串 → 毫秒；缺失或无法解析（`NaN` / 非有限）时为 `null`。 */
+function parseTimestampMs(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** 「已完成」列的排序键：终态时刻优先，缺省回退到入队时刻。 */
+function doneTimestampMs(card: KanbanCard): number | null {
+  return parseTimestampMs(card.terminalAt) ?? parseTimestampMs(card.enqueuedAt);
+}
+
+/**
+ * 按列分组。`queued` / `doing` / `needDecision` 保持传入顺序（看板给的顺序
+ * 就是 FIFO 顺序）；`done` 列按最新完成在前重排。
+ *
+ * `done` 的降序规则：
+ * - 两边都有时间戳且不等：毫秒数大的在前；
+ * - 一边有时间戳一边没有：有时间的在前；
+ * - 都没有或相等：按传入下标倒序（旧 daemon 无时间字段时，后入队的仍在前）。
+ */
 export function boardColumns(
   cards: KanbanCard[],
 ): Record<KanbanColumn, KanbanCard[]> {
@@ -196,6 +231,38 @@ export function boardColumns(
     needDecision: [],
     done: [],
   };
-  for (const card of cards) columns[card.column].push(card);
+  const doneIndexed: Array<{
+    card: KanbanCard;
+    index: number;
+    ms: number | null;
+  }> = [];
+  for (let index = 0; index < cards.length; index += 1) {
+    const card = cards[index];
+    if (card.column === "done") {
+      doneIndexed.push({ card, index, ms: doneTimestampMs(card) });
+    } else {
+      columns[card.column].push(card);
+    }
+  }
+  doneIndexed.sort((left, right) => {
+    if (left.ms !== null && right.ms !== null && left.ms !== right.ms) {
+      return right.ms - left.ms;
+    }
+    if (left.ms !== null && right.ms === null) return -1;
+    if (left.ms === null && right.ms !== null) return 1;
+    return right.index - left.index;
+  });
+  columns.done = doneIndexed.map((item) => item.card);
   return columns;
+}
+
+/**
+ * 「已完成」列的可见切片：折叠时只留最新 {@link DONE_COLLAPSED_LIMIT} 张，
+ * 展开时全部返回。纯函数，展开态由调用方持有。
+ */
+export function visibleDoneCards(
+  done: KanbanCard[],
+  expanded: boolean,
+): KanbanCard[] {
+  return expanded ? done : done.slice(0, DONE_COLLAPSED_LIMIT);
 }
