@@ -1288,3 +1288,1020 @@ async fn session_spawn_always_available_closed_slot_tools_all_report_stale_turn(
         "an open slot must still spawn, got {spawned:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Mid-turn daemon replacement (spec §5.2).
+//
+// A long turn holds one `SessionTurnClient` for its whole life. If the runtime
+// daemon is replaced mid-turn, every write under the old turn is refused at the
+// daemon's entry point with `StaleGeneration`. These tests pin the recovery the
+// tools implement: rebuild the turn once, replay the request once, never retry
+// anything else.
+// ---------------------------------------------------------------------------
+
+/// A daemon a test can stop and replace over the *same* database and socket.
+///
+/// Replacing it is what makes the state reachable: `Daemon::stop` does not close
+/// session containers, so the replacement serves a brand-new generation over a
+/// conversation whose container survived -- exactly the state whose writes are
+/// refused with `StaleGeneration`.
+struct RestartableDaemon {
+    /// Held so the runtime, database and workspace live as long as the daemon.
+    _root: tempfile::TempDir,
+    runtime_dir: PathBuf,
+    database: PathBuf,
+    workspace: PathBuf,
+    identities: PathBuf,
+    daemon: Daemon,
+}
+
+impl RestartableDaemon {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let runtime_dir = root.path().join("runtime");
+        let database = root.path().join("runtime.sqlite");
+        let workspace = root.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let identities = root.path().join("identities");
+        // The identity directory is per test, so `ThreadDelegation::for_thread`
+        // mints (and re-reads) one stable resume secret across replacements.
+        let daemon = Self::start(&runtime_dir, &database, &workspace);
+        Self {
+            _root: root,
+            runtime_dir,
+            database,
+            workspace,
+            identities,
+            daemon,
+        }
+    }
+
+    /// The constructor every shipping host uses: a container write must name an
+    /// open turn. The lenient default would let these tests pass for the wrong
+    /// reason, because a stale-turn write would simply be admitted.
+    fn start(runtime_dir: &Path, database: &Path, workspace: &Path) -> Daemon {
+        Daemon::start_with_factory_enforcing_session_turns(
+            runtime_dir,
+            database,
+            Arc::new(Fixture {
+                workspace: workspace.to_path_buf(),
+            }),
+        )
+        .expect("the daemon starts")
+    }
+
+    /// Stops this daemon and starts a replacement over the same database.
+    ///
+    /// The binding is `fixed`, so the socket path does not move: the conversation
+    /// keeps reaching the same node, whose generation silently advanced.
+    fn replace(&mut self) {
+        self.daemon.stop().expect("the old daemon stops cleanly");
+        self.daemon = Self::start(&self.runtime_dir, &self.database, &self.workspace);
+    }
+
+    fn root_of(&self, thread_id: &str) -> Arc<ThreadRoot> {
+        conversation_root(&self.daemon, &self.workspace, thread_id)
+    }
+}
+
+/// The one `ContentBlock::Text` a successful tool result carries.
+fn text_of(result: &yi_agent_core::ToolResult) -> String {
+    match result.content.as_slice() {
+        [yi_agent_core::ContentBlock::Text(text)] => text.clone(),
+        other => panic!("expected one text block, got {other:?}"),
+    }
+}
+
+/// The five conversation tools, wired exactly as a host wires them.
+fn turn_tools(
+    slot: Arc<yi_agent_subagent::turn_slot::TurnSlot>,
+    caller: yi_agent_subagent::CallerContext,
+) -> yi_agent_core::ToolRegistry {
+    let mut registry = yi_agent_core::ToolRegistry::new();
+    yi_agent_subagent::register_session_turn_tools(
+        &mut registry,
+        slot,
+        yi_agent_tools::SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            false,
+        ),
+        None,
+        caller,
+    );
+    registry
+}
+
+/// Drives the async tools from a sync test.
+///
+/// The sync shape is forced: `Daemon::start` builds and drives its own runtime,
+/// so it panics when called from inside a `#[tokio::test]`. The reactor exists
+/// only while a tool call runs, so a test can stop and start daemons in between.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the test reactor initializes")
+        .block_on(future)
+}
+
+/// Spawn and return the daemon's child id, asserting the tool reported `queued`.
+fn spawn_queued(tools: &yi_agent_core::ToolRegistry, task: &str, fork: bool) -> serde_json::Value {
+    let spawned = block_on(
+        tools
+            .get("spawn_agent")
+            .expect("spawn_agent is registered")
+            .call(serde_json::json!({ "task": task, "fork": fork })),
+    );
+    assert!(
+        !spawned.is_error,
+        "spawn_agent({task:?}, fork={fork}) must succeed: {spawned:?}"
+    );
+    let payload: serde_json::Value = serde_json::from_str(&text_of(&spawned)).unwrap();
+    assert_eq!(
+        payload["status"], "queued",
+        "a spawn reports queued: {payload}"
+    );
+    payload
+}
+
+/// Spec §5.2.1: a daemon replaced mid-turn costs the conversation nothing.
+///
+/// The turn was minted by generation A. The replacement has never heard of it, so
+/// every write is refused with `StaleGeneration` at the entry point -- provably
+/// before any side effect. The tools rebuild the turn and replay once, so the
+/// model sees `queued`, not an error.
+///
+/// The fork half is the delicate one: an upload token lives in the old daemon's
+/// memory, so the retry has to upload again rather than resend a spawn naming a
+/// token the replacement never issued.
+///
+/// Not a `#[tokio::test]`: `Daemon::start` drives its own runtime internally and
+/// panics if one is already running on the thread. The tools only need a reactor
+/// while they *run*, and the harness for that starts one outside any daemon.
+#[test]
+fn mid_turn_daemon_restart_refreshes_and_retries_spawn_seamlessly() {
+    use std::sync::Mutex;
+    use yi_agent_subagent::delegation::{PreparedTurn, ThreadDelegation};
+
+    let mut fixture = RestartableDaemon::new();
+    // The secret must come from the same store the driver reads, or the refresh
+    // path re-attaches with a credential the container's stored digest does not
+    // match and the recovery fails with `authority_denied` instead.
+    let secret = SessionIdentityStore::new(fixture.identities.clone())
+        .load_or_create("thread-mid-turn")
+        .expect("the conversation mints a resume secret");
+    let root = fixture.root_of("thread-mid-turn");
+    let attachment = attach_container(&root, &secret, "op-attach-mid-turn", true);
+    let mut host = SessionHost::new(
+        Arc::clone(&root),
+        SessionIdentity::Embedded(secret.clone()),
+        None,
+        attachment,
+    );
+    host.prepare("op-prepare-mid-turn").unwrap();
+    let turn = Arc::new(host.begin_turn("turn-1").unwrap());
+    let execution = host.register_execution("turn-1").unwrap();
+
+    // Kept by the test because `TurnSlot` never exposes its driver; `finish`
+    // needs it at the end of the turn.
+    let driver = Arc::new(Mutex::new(ThreadDelegation::for_thread(
+        Arc::clone(&root),
+        &fixture.identities,
+    )));
+    let slot = Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+        Arc::clone(&driver),
+        "turn-1",
+    ));
+    slot.seed(PreparedTurn::Ready { turn, execution });
+
+    // A parent transcript, so `fork: true` has something to upload.
+    let caller = yi_agent_subagent::CallerContext::new(Arc::new(Mutex::new(
+        yi_agent_core::Session::from_messages(vec![yi_agent_core::Message::user(
+            "parent history a forked child must inherit",
+        )]),
+    )));
+    let tools = turn_tools(Arc::clone(&slot), caller);
+
+    let working = spawn_queued(&tools, "first child", false);
+    assert_eq!(working["forked"], false, "a plain spawn carries no fork");
+
+    // Replace the daemon without touching the turn: the replacement mints its own
+    // generation, and this turn's fence names the old one.
+    fixture.replace();
+    let second = spawn_queued(&tools, "second child after restart", false);
+    assert_eq!(second["forked"], false);
+
+    // Replace again and fork. The upload token belonged to the replaced daemon, so
+    // the retry must re-upload; a silent drop would show up as `forked: false`.
+    fixture.replace();
+    let forked = spawn_queued(&tools, "third child after second restart", true);
+    assert_eq!(
+        forked["forked"], true,
+        "the retry must re-upload the parent context, not drop the fork: {forked}"
+    );
+
+    // The rest of the tools reuse the rebuilt turn instead of refreshing again.
+    // The order is part of the test: a mailbox write needs a live recipient, and
+    // cancelling makes the child terminal, so the message has to go first.
+    let child = forked["task_id"].as_str().expect("a task id").to_string();
+
+    let messaged = block_on(tools.get("send_message").unwrap().call(serde_json::json!({
+        "recipient": child,
+        "message": "keep going"
+    })));
+    assert!(
+        !messaged.is_error,
+        "send_message must reuse the rebuilt turn: {messaged:?}"
+    );
+
+    let inspected = block_on(tools.get("inspect_agent").unwrap().call(serde_json::json!({
+        "task_id": child,
+        "include_diff": false
+    })));
+    assert!(
+        !inspected.is_error,
+        "inspect_agent must reuse the rebuilt turn: {inspected:?}"
+    );
+
+    let cancelled = block_on(
+        tools
+            .get("cancel_agent")
+            .unwrap()
+            .call(serde_json::json!({ "task_id": child, "recursive": false })),
+    );
+    assert!(
+        !cancelled.is_error,
+        "cancel_agent must reuse the rebuilt turn: {cancelled:?}"
+    );
+
+    // Last, because the wait budget is 120s when the tool is not compiled with
+    // `cfg(test)`. A timeout is still a successful *send* (`status: "timeout"`),
+    // which is the property here: the request reached the rebuilt turn.
+    let waited = block_on(tools.get("wait_agent").unwrap().call(serde_json::json!({
+        "mode": "any"
+    })));
+    assert!(
+        !waited.is_error,
+        "wait_agent must reuse the rebuilt turn: {waited:?}"
+    );
+
+    let mut guard = driver.lock().unwrap();
+    assert!(
+        slot.finish(&mut guard),
+        "the slot must retire the turn it rebuilt"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The same recovery, pinned against a scripted daemon.
+//
+// The real-daemon test above proves the shape end to end, but it cannot pin two
+// things: how many times a refused request is resent, and that a refusal which is
+// *not* `StaleGeneration` is never resent at all. A scripted socket answers each
+// request exactly as the test says, so those two become countable facts.
+// ---------------------------------------------------------------------------
+
+/// What the scripted daemon answers for one `SpawnApplicationChild`.
+#[derive(Clone, Debug)]
+enum SpawnAnswer {
+    /// The exact refusal a replaced daemon gives at its entry point.
+    Stale,
+    /// A container that was closed: a policy answer, not a generation one.
+    Closed,
+    /// The turn names another container: a policy answer, not a generation one.
+    AuthorityDenied,
+    /// Accept the spawn and name this task.
+    Spawned(&'static str),
+    /// Read the request, then drop the connection without answering (EOF).
+    DropConnection,
+}
+
+/// A Unix-socket daemon whose answers a test scripts, with every frame recorded.
+///
+/// Thread-per-connection on purpose: `SessionHost` keeps a host-control stream open
+/// for `Register` while the same turn may still issue plain requests, and a
+/// single-threaded accept loop would deadlock behind the open control stream.
+struct ScriptedDaemon {
+    socket: PathBuf,
+    /// Every frame received, in order, as `command:<Type>` or `control:<Type>`.
+    frames: Arc<std::sync::Mutex<Vec<String>>>,
+    _dir: tempfile::TempDir,
+}
+
+impl ScriptedDaemon {
+    /// How many frames of one kind arrived. `what` is exactly `command:X`/`control:X`.
+    fn count(&self, what: &str) -> usize {
+        self.frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|frame| frame.as_str() == what)
+            .count()
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// The workspace a scripted attach answers with.
+fn scripted_workspace(path: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "lease_id": yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+        "repository_root": path,
+        "path": path,
+        "branch": "main",
+        "parent_branch": "main",
+        "base_commit": "0000000000000000000000000000000000000000",
+    })
+}
+
+/// Binds the scripted daemon. `spawn_answers` are handed out in order; once they run
+/// out every further spawn is refused as `Stale`, so a test that forgot an answer
+/// fails loudly instead of hanging on a silent socket.
+fn scripted_daemon(spawn_answers: Vec<SpawnAnswer>) -> ScriptedDaemon {
+    use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Mutex;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let socket = yi_agent_store::ipc::socket_path_for(dir.path()).expect("a socket path");
+    std::fs::create_dir_all(socket.parent().unwrap()).expect("the socket directory");
+    let listener =
+        std::os::unix::net::UnixListener::bind(&socket).expect("the scripted daemon binds");
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let answers = Arc::new(Mutex::new(VecDeque::from(spawn_answers)));
+    let workspace = dir.path().to_path_buf();
+
+    let recorded = Arc::clone(&frames);
+    let script = Arc::clone(&answers);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let Ok(cloned) = stream.try_clone() else {
+                return;
+            };
+            let recorded = Arc::clone(&recorded);
+            let script = Arc::clone(&script);
+            let workspace = workspace.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(cloned);
+                // The id `OpenSessionHostControl` was answered with; control replies
+                // must echo it, not the control frame's own id.
+                let mut control_request_id: Option<serde_json::Value> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    // A plain request and a control frame are told apart by which key
+                    // is present, never by shape guessing.
+                    let reply = if let Some(kind) = value["command"]["type"].as_str() {
+                        recorded
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(format!("command:{kind}"));
+                        match kind {
+                            "Status" => Some(serde_json::json!({
+                                "type": "Status", "high_water_event_id": 0
+                            })),
+                            "AttachApplicationRoot" => Some(serde_json::json!({
+                                "type": "ApplicationRootAttached",
+                                "session_id": "session-scripted",
+                                "root_task_id": "root-scripted",
+                                "message_capability": "root-secret",
+                                "workspace": scripted_workspace(&workspace),
+                            })),
+                            "AttachSessionContainer" => Some(serde_json::json!({
+                                "type": "SessionContainerAttached",
+                                "root": { "session_id": "session-scripted", "root_id": "root-scripted" },
+                                "workspace": scripted_workspace(&workspace),
+                            })),
+                            // Echo the request's own root: the client refuses a
+                            // binding whose fence names another container.
+                            "PrepareSessionDelegation" => Some(serde_json::json!({
+                                "type": "SessionPrepared",
+                                "binding": {
+                                    "fence": {
+                                        "root": value["command"]["request"]["root"],
+                                        "generation": "1",
+                                        "binding_epoch": 1,
+                                        "driver_epoch": 1,
+                                    },
+                                    "capability": "binding-secret",
+                                },
+                            })),
+                            // Echo the fence the binding was prepared with: the client
+                            // refuses a turn opened outside its prepared binding.
+                            "BeginSessionTurn" => Some(serde_json::json!({
+                                "type": "SessionTurnOpened",
+                                "turn": {
+                                    "fence": value["command"]["binding"]["fence"],
+                                    "turn_id": value["command"]["turn_id"],
+                                    "capability": "turn-secret",
+                                },
+                            })),
+                            "EndSessionTurn" => {
+                                Some(serde_json::json!({ "type": "SessionTurnClosed" }))
+                            }
+                            "OpenSessionHostControl" => {
+                                control_request_id = Some(value["request_id"].clone());
+                                Some(serde_json::json!({ "type": "SessionHostControlReady" }))
+                            }
+                            "SendApplicationMessage" => {
+                                let answer = script
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .pop_front()
+                                    .unwrap_or(SpawnAnswer::Stale);
+                                match answer {
+                                    SpawnAnswer::Stale => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "stale_generation",
+                                            "reason": "the turn belongs to an older daemon generation",
+                                        },
+                                    })),
+                                    SpawnAnswer::Spawned(_) => {
+                                        Some(serde_json::json!({ "type": "MessageQueued" }))
+                                    }
+                                    SpawnAnswer::DropConnection => None,
+                                    SpawnAnswer::Closed => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "session_closed",
+                                            "reason": "the container was closed",
+                                        },
+                                    })),
+                                    SpawnAnswer::AuthorityDenied => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "authority_denied",
+                                            "reason": "the turn belongs to another container",
+                                        },
+                                    })),
+                                }
+                            }
+                            "InspectChild" => {
+                                let answer = script
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .pop_front()
+                                    .unwrap_or(SpawnAnswer::Stale);
+                                match answer {
+                                    SpawnAnswer::Stale => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "stale_generation",
+                                            "reason": "the turn belongs to an older daemon generation",
+                                        },
+                                    })),
+                                    SpawnAnswer::Spawned(task) => Some(serde_json::json!({
+                                        "type": "TaskDetail",
+                                        "task_id": task,
+                                        "session_id": "session-scripted",
+                                        "parent_task_id": "root-scripted",
+                                        "depth": 1,
+                                        "state": "running",
+                                        "delivery_json": "null",
+                                        "terminal_json": null,
+                                    })),
+                                    SpawnAnswer::DropConnection => None,
+                                    SpawnAnswer::Closed => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "session_closed",
+                                            "reason": "the container was closed",
+                                        },
+                                    })),
+                                    SpawnAnswer::AuthorityDenied => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "authority_denied",
+                                            "reason": "the turn belongs to another container",
+                                        },
+                                    })),
+                                }
+                            }
+                            "SpawnApplicationChild" => {
+                                let answer = script
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .pop_front()
+                                    .unwrap_or(SpawnAnswer::Stale);
+                                match answer {
+                                    SpawnAnswer::Stale => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "stale_generation",
+                                            "reason": "the turn belongs to an older daemon generation",
+                                        },
+                                    })),
+                                    SpawnAnswer::Closed => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "session_closed",
+                                            "reason": "the container was closed",
+                                        },
+                                    })),
+                                    SpawnAnswer::AuthorityDenied => Some(serde_json::json!({
+                                        "type": "SessionDelegationRejected",
+                                        "failure": {
+                                            "code": "authority_denied",
+                                            "reason": "the turn belongs to another container",
+                                        },
+                                    })),
+                                    SpawnAnswer::Spawned(task) => Some(serde_json::json!({
+                                        "type": "TaskSpawned", "task_id": task
+                                    })),
+                                    SpawnAnswer::DropConnection => None,
+                                }
+                            }
+                            other => Some(serde_json::json!({
+                                "type": "Error",
+                                "code": "invalid_state",
+                                "message": format!("unexpected request {other}"),
+                            })),
+                        }
+                    } else if let Some(kind) = value["request"]["type"].as_str() {
+                        recorded
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(format!("control:{kind}"));
+                        match kind {
+                            "Register" => Some(serde_json::json!({
+                                "type": "SessionHostExecutionRegistered",
+                                "execution": {
+                                    "execution_id": "exec-scripted",
+                                    "task_id": "root-scripted",
+                                    "attempt_id": "attempt-scripted",
+                                    "kind": "driver",
+                                },
+                            })),
+                            other => Some(serde_json::json!({
+                                "type": "Error",
+                                "code": "invalid_state",
+                                "message": format!("unexpected control request {other}"),
+                            })),
+                        }
+                    } else {
+                        continue;
+                    };
+                    let Some(result) = reply else {
+                        // The script asked for a transport failure: answer nothing and
+                        // drop the stream, which the client sees as EOF.
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        break;
+                    };
+                    let envelope = if value["command"]["type"].is_string() {
+                        serde_json::json!({
+                            "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                            "request_id": value["request_id"],
+                            "result": result,
+                        })
+                    } else {
+                        let id = control_request_id
+                            .clone()
+                            .expect("a control frame must follow OpenSessionHostControl");
+                        serde_json::json!({
+                            "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                            "request_id": id,
+                            "result": result,
+                        })
+                    };
+                    let _ = stream.write_all(envelope.to_string().as_bytes());
+                    let _ = stream.write_all(b"\n");
+                    let _ = stream.flush();
+                }
+            });
+        }
+    });
+    ScriptedDaemon {
+        socket,
+        frames,
+        _dir: dir,
+    }
+}
+
+/// A fixed runtime handle pointed at the scripted daemon.
+fn scripted_binding(daemon: &ScriptedDaemon, workspace: &Path) -> Arc<RuntimeBinding> {
+    RuntimeBinding::fixed(RuntimeHandle {
+        socket_path: daemon.socket.clone(),
+        workspace_root: workspace.to_path_buf(),
+        session_id: String::new(),
+        task_id: String::new(),
+        capability: String::new(),
+    })
+}
+
+/// Records how many times the managed broker was asked.
+struct ScriptedAuthorityBroker {
+    answers: std::sync::Mutex<
+        std::collections::VecDeque<
+            Result<yi_agent_lifecycle::production::RootAuthorityEntry, String>,
+        >,
+    >,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedAuthorityBroker {
+    fn new(
+        answers: Vec<Result<yi_agent_lifecycle::production::RootAuthorityEntry, String>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            answers: std::sync::Mutex::new(answers.into()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl yi_agent_subagent::managed_binding::ManagedRootAuthority for ScriptedAuthorityBroker {
+    fn authorize(
+        &self,
+        _intent: &yi_agent_lifecycle::production::RootIntentRequest,
+        _deadline: yi_agent_lifecycle::deadline::Deadline,
+    ) -> Result<yi_agent_lifecycle::production::RootAuthorityEntry, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.answers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+            .unwrap_or_else(|| Err("the scripted broker has no more answers".to_string()))
+    }
+}
+
+/// The tool result of one `spawn_agent` call.
+fn spawn_result(tools: &yi_agent_core::ToolRegistry, task: &str) -> yi_agent_core::ToolResult {
+    block_on(
+        tools
+            .get("spawn_agent")
+            .expect("spawn_agent is registered")
+            .call(serde_json::json!({ "task": task, "fork": false })),
+    )
+}
+
+/// Builds an embedded driver + slot + tools over the scripted daemon.
+///
+/// Nothing is seeded: the slot establishes on the first `acquire`, so the frame
+/// counts this test asserts on are exactly the ones the recovery path produced.
+fn scripted_turn_tools(
+    daemon: &ScriptedDaemon,
+    directory: &Path,
+    thread_id: &str,
+) -> (
+    yi_agent_core::ToolRegistry,
+    Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
+) {
+    let workspace = directory.join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let root = ThreadRoot::new(
+        scripted_binding(daemon, &workspace),
+        thread_id,
+        workspace,
+        Vec::new(),
+    );
+    let driver = Arc::new(std::sync::Mutex::new(
+        yi_agent_subagent::delegation::ThreadDelegation::for_thread(
+            root,
+            &directory.join("identities"),
+        ),
+    ));
+    let slot = Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+        Arc::clone(&driver),
+        "turn-1",
+    ));
+    (
+        turn_tools(slot, yi_agent_subagent::CallerContext::unbound()),
+        driver,
+    )
+}
+
+/// Spec §5.2.2: a managed conversation re-brokers its authority, or fails closed.
+///
+/// The turn is refused as stale, and the cached brokered capability names the
+/// daemon generation that just went away. Rebuilding the turn therefore has to
+/// revoke that entry and ask the shell for authority under the live generation --
+/// once. And when the shell refuses, the turn must fail with `authority_denied`,
+/// never quietly fall back to the conversation's own resume secret: that would turn
+/// a policy refusal into permission.
+#[test]
+fn mid_turn_managed_stale_generation_rebrokers_authority_or_fails_closed() {
+    use std::sync::Mutex;
+    use yi_agent_lifecycle::foreground::SecretCapability as LifecycleSecret;
+    use yi_agent_lifecycle::production::{RootAuthorityEntry, RootAuthorityKey};
+    use yi_agent_lifecycle::types::RootAuthorization;
+    use yi_agent_subagent::delegation::ThreadDelegation;
+    use yi_agent_subagent::managed_binding::{ManagedContext, RootAuthorityStore};
+    use yi_agent_subagent::thread_root::{ForegroundAuthority, application_root_key};
+
+    const SCOPE: &str = "scripted-scope";
+    const CLIENT: &str = "app-run-1";
+    const THREAD: &str = "thread-managed-mid-turn";
+    const ROOT: &str = "root-scripted";
+
+    // ---------------------------------------------------------------------
+    // A: the shell answers under the live generation -> the spawn succeeds.
+    // ---------------------------------------------------------------------
+    let daemon = scripted_daemon(vec![
+        SpawnAnswer::Stale,
+        SpawnAnswer::Spawned("managed-child"),
+    ]);
+    let directory = tempfile::TempDir::new().unwrap();
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let entry = |generation: &str, capability: &str| RootAuthorityEntry {
+        key: RootAuthorityKey {
+            scope_key: SCOPE.into(),
+            generation: generation.into(),
+            client_run_id: CLIENT.into(),
+            thread_key: application_root_key(THREAD),
+            root_id: ROOT.into(),
+        },
+        capability: LifecycleSecret::new(capability),
+    };
+    let mut store = RootAuthorityStore::new();
+    store
+        .bind_epoch("epoch-1")
+        .expect("the handshake fixed an epoch");
+    store
+        .install_entry(entry("gen-1", "brokered-root-cap-1"))
+        .expect("the entry belongs to this session");
+    let broker = ScriptedAuthorityBroker::new(vec![Ok(entry("gen-2", "brokered-root-cap-2"))]);
+    let context = Arc::new(
+        ManagedContext::new(Arc::new(Mutex::new(store)), SCOPE, CLIENT).with_broker(broker.clone()),
+    );
+    let root = ThreadRoot::managed(
+        scripted_binding(&daemon, &workspace),
+        THREAD,
+        workspace,
+        Vec::new(),
+        context,
+    );
+    let mut driver = ThreadDelegation::for_thread(Arc::clone(&root), &directory.path().join("ids"));
+    driver.set_authority(ForegroundAuthority::Managed(RootAuthorization {
+        scope_key: SCOPE.into(),
+        daemon_instance_id: "gen-1".into(),
+        client_run_id: CLIENT.into(),
+        root_id: ROOT.into(),
+        capability: "brokered-root-cap-1".into(),
+    }));
+    let driver = Arc::new(Mutex::new(driver));
+    let slot = Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+        Arc::clone(&driver),
+        "turn-1",
+    ));
+    let tools = turn_tools(slot, yi_agent_subagent::CallerContext::unbound());
+
+    let spawned = spawn_result(&tools, "managed child");
+    assert!(
+        !spawned.is_error,
+        "a re-brokered turn must spawn, got {spawned:?}"
+    );
+    let payload: serde_json::Value = serde_json::from_str(&text_of(&spawned)).unwrap();
+    assert_eq!(
+        payload["status"], "queued",
+        "a spawn reports queued: {payload}"
+    );
+    assert_eq!(
+        broker.calls(),
+        1,
+        "the refresh must ask the shell for authority exactly once: {:?}",
+        daemon.seen()
+    );
+    assert_eq!(
+        daemon.count("command:BeginSessionTurn"),
+        2,
+        "one turn established before the refusal, one after the re-broker: {:?}",
+        daemon.seen()
+    );
+
+    // ---------------------------------------------------------------------
+    // B: the shell refuses -> fail closed, never degrade to the resume secret.
+    // ---------------------------------------------------------------------
+    let refusing = scripted_daemon(vec![SpawnAnswer::Stale]);
+    let directory = tempfile::TempDir::new().unwrap();
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut store = RootAuthorityStore::new();
+    store
+        .bind_epoch("epoch-1")
+        .expect("the handshake fixed an epoch");
+    store
+        .install_entry(entry("gen-1", "brokered-root-cap-1"))
+        .expect("the entry belongs to this session");
+    let broker = ScriptedAuthorityBroker::new(vec![Err("the guardian refused".into())]);
+    let context = Arc::new(
+        ManagedContext::new(Arc::new(Mutex::new(store)), SCOPE, CLIENT).with_broker(broker.clone()),
+    );
+    let root = ThreadRoot::managed(
+        scripted_binding(&refusing, &workspace),
+        THREAD,
+        workspace,
+        Vec::new(),
+        context,
+    );
+    let mut driver = ThreadDelegation::for_thread(Arc::clone(&root), &directory.path().join("ids"));
+    driver.set_authority(ForegroundAuthority::Managed(RootAuthorization {
+        scope_key: SCOPE.into(),
+        daemon_instance_id: "gen-1".into(),
+        client_run_id: CLIENT.into(),
+        root_id: ROOT.into(),
+        capability: "brokered-root-cap-1".into(),
+    }));
+    let driver = Arc::new(Mutex::new(driver));
+    let slot = Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
+        Arc::clone(&driver),
+        "turn-1",
+    ));
+    let tools = turn_tools(slot, yi_agent_subagent::CallerContext::unbound());
+
+    let refused = spawn_result(&tools, "managed child");
+    assert!(
+        refused.is_error,
+        "a refused re-broker must fail the spawn, got {refused:?}"
+    );
+    let text = format!("{:?}", refused.content);
+    assert!(
+        text.contains("authority_denied"),
+        "a refused re-broker must surface `authority_denied`, got {text}"
+    );
+    assert_eq!(broker.calls(), 1, "the refusal is one broker round trip");
+    // The decisive half: a fallback to the embedded resume secret would have had to
+    // establish a whole new turn, so a single `BeginSessionTurn` proves it did not
+    // happen. Asserting on the turn the daemon saw is stronger than reading the
+    // driver's cached authority, which a later turn may legitimately replace.
+    assert_eq!(
+        refusing.count("command:BeginSessionTurn"),
+        1,
+        "a refused re-broker must not re-establish the turn as embedded: {:?}",
+        refusing.seen()
+    );
+    assert!(
+        matches!(
+            driver
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .authority(),
+            Some(ForegroundAuthority::Managed(_))
+        ),
+        "the refused refresh must leave the managed authority in place, never degrade to Embedded"
+    );
+}
+
+/// Spec §5.3: `StaleGeneration` is retried exactly once, never a third time.
+///
+/// A daemon that keeps refusing is not a daemon a loop can fix: the second refusal
+/// is the answer, and it has to reach the model as an error rather than as an
+/// unbounded stream of `BeginSessionTurn` frames.
+#[test]
+fn mid_turn_stale_generation_retries_at_most_once() {
+    let daemon = scripted_daemon(vec![SpawnAnswer::Stale, SpawnAnswer::Stale]);
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tools, _driver) = scripted_turn_tools(&daemon, directory.path(), "thread-retry-once");
+
+    let refused = spawn_result(&tools, "a child that will never start");
+    assert!(
+        refused.is_error,
+        "two stale refusals must end in an error, got {refused:?}"
+    );
+    let text = format!("{:?}", refused.content);
+    assert!(
+        text.contains("StaleGeneration") || text.contains("stale_generation"),
+        "the error must name the stale generation, got {text}"
+    );
+    assert_eq!(
+        daemon.count("command:BeginSessionTurn"),
+        2,
+        "one initial turn plus exactly one refresh, never a third: {:?}",
+        daemon.seen()
+    );
+}
+
+/// Spec §5.3: everything else is a veto, and a veto is not retried.
+///
+/// Two shapes reach the spawn: a structured refusal that is not about generations
+/// (`SessionClosed`, `AuthorityDenied`) and a transport failure (the connection
+/// dropped after the request was written). Neither proves nothing happened, and
+/// neither says the turn is stale, so neither may refresh or resend.
+#[test]
+fn mid_turn_transport_and_other_rejections_do_not_retry() {
+    // The failure code reaches the tool result through `Debug`, which is why the
+    // expectation is the enum spelling and not the wire's `snake_case`.
+    let cases = [
+        ("SessionClosed", SpawnAnswer::Closed),
+        ("AuthorityDenied", SpawnAnswer::AuthorityDenied),
+    ];
+    for (expected, answer) in cases {
+        let daemon = scripted_daemon(vec![answer]);
+        let directory = tempfile::TempDir::new().unwrap();
+        let (tools, _driver) = scripted_turn_tools(&daemon, directory.path(), "thread-no-retry");
+
+        let refused = spawn_result(&tools, "a child a policy refused");
+        assert!(
+            refused.is_error,
+            "a `{expected}` refusal must fail the spawn, got {refused:?}"
+        );
+        let text = format!("{:?}", refused.content);
+        assert!(
+            text.contains(expected),
+            "the error must carry `{expected}`, got {text}"
+        );
+        assert!(
+            !text.contains("StaleGeneration") && !text.contains("stale_generation"),
+            "a `{expected}` refusal must not be reported as a stale generation: {text}"
+        );
+        assert_eq!(
+            daemon.count("command:BeginSessionTurn"),
+            1,
+            "a `{expected}` refusal must not refresh the turn: {:?}",
+            daemon.seen()
+        );
+    }
+
+    // The transport half: the daemon reads the spawn and then drops the connection.
+    let daemon = scripted_daemon(vec![SpawnAnswer::DropConnection]);
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tools, _driver) = scripted_turn_tools(&daemon, directory.path(), "thread-no-retry-eof");
+    let refused = spawn_result(&tools, "a child whose reply was lost");
+    assert!(
+        refused.is_error,
+        "a dropped connection must fail the spawn, got {refused:?}"
+    );
+    assert_eq!(
+        daemon.count("command:BeginSessionTurn"),
+        1,
+        "a transport failure may already have started the child, so it must not be resent: {:?}",
+        daemon.seen()
+    );
+}
+
+/// Directly exercises `send_write_with_stale_refresh` (`send_message`) and
+/// `send_read_with_stale_refresh` (`inspect_agent`) on `StaleGeneration`:
+/// each refreshes the turn once and retries once.
+#[test]
+fn mid_turn_write_and_read_helpers_refresh_and_retry_once_on_stale_generation() {
+    // 1. Write helper: `send_message` hits StaleGeneration -> refreshes once -> succeeds.
+    let daemon = scripted_daemon(vec![SpawnAnswer::Stale, SpawnAnswer::Spawned("ignored")]);
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tools, _driver) = scripted_turn_tools(&daemon, directory.path(), "thread-write-helper");
+    let sent = block_on(tools.get("send_message").unwrap().call(serde_json::json!({
+        "recipient": "11111111-1111-1111-1111-111111111111",
+        "message": "ping across restart",
+    })));
+    assert!(
+        !sent.is_error,
+        "send_message must succeed after one stale refresh: {sent:?}"
+    );
+    assert_eq!(
+        daemon.count("command:BeginSessionTurn"),
+        2,
+        "send_message must refresh the turn once: {:?}",
+        daemon.seen()
+    );
+    assert_eq!(
+        daemon.count("command:SendApplicationMessage"),
+        2,
+        "send_message must replay the write once: {:?}",
+        daemon.seen()
+    );
+
+    // 2. Read helper: `inspect_agent` hits StaleGeneration -> refreshes once -> succeeds.
+    let daemon = scripted_daemon(vec![
+        SpawnAnswer::Stale,
+        SpawnAnswer::Spawned("11111111-1111-1111-1111-111111111111"),
+    ]);
+    let directory = tempfile::TempDir::new().unwrap();
+    let (tools, _driver) = scripted_turn_tools(&daemon, directory.path(), "thread-read-helper");
+    let inspected = block_on(tools.get("inspect_agent").unwrap().call(serde_json::json!({
+        "task_id": "11111111-1111-1111-1111-111111111111",
+        "include_diff": false,
+    })));
+    assert!(
+        !inspected.is_error,
+        "inspect_agent must succeed after one stale refresh: {inspected:?}"
+    );
+    assert_eq!(
+        daemon.count("command:BeginSessionTurn"),
+        2,
+        "inspect_agent must refresh the turn once: {:?}",
+        daemon.seen()
+    );
+    assert_eq!(
+        daemon.count("command:InspectChild"),
+        2,
+        "inspect_agent must replay the read once: {:?}",
+        daemon.seen()
+    );
+}

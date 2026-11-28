@@ -1864,6 +1864,110 @@ fn session_tool_error(
     ToolResult::error(format!("daemon rejected {action}: {error}"))
 }
 
+/// Whether the daemon refused this request *because the turn belongs to an older
+/// daemon generation*.
+///
+/// This is the only rejection the delegation tools retry. It is safe because the
+/// check that produces it runs at the daemon's entry point, before the request
+/// does anything: a `StaleGeneration` answer proves the request had no effect, so
+/// replaying it cannot create a second child or a second message. Every other
+/// refusal (`StaleTurn`, `SessionClosed`, `AuthorityDenied`, ...) is a decision
+/// about this conversation and must reach the model unchanged, and a transport
+/// error may already have landed.
+fn is_stale_generation_response(response: &yi_agent_store::ipc::IpcResponse) -> bool {
+    matches!(
+        response,
+        yi_agent_store::ipc::IpcResponse::SessionDelegationRejected { failure }
+            if failure.code
+                == yi_agent_lifecycle::session_delegation::SessionFailureCode::StaleGeneration
+    )
+}
+
+fn delegation_acquire_error(
+    action: &str,
+    failure: crate::delegation::DelegationFailure,
+) -> ToolResult {
+    ToolResult::error(format!(
+        "delegation rejected {action}: {} ({})",
+        failure.reason(),
+        failure.code()
+    ))
+}
+
+/// Sends a write IPC request on the turn slot and, if the daemon explicitly
+/// rejects it with `StaleGeneration`, refreshes the slot once and resends.
+///
+/// Transport/timeout errors and all other rejection codes are returned verbatim
+/// without retrying.
+fn send_write_with_stale_refresh(
+    slot: &crate::turn_slot::TurnSlot,
+    action: &str,
+    build: impl Fn(
+        &crate::binding::RuntimeHandle,
+        &yi_agent_lifecycle::session_delegation::SessionTurn,
+    ) -> yi_agent_store::ipc::IpcRequest,
+) -> Result<yi_agent_store::ipc::IpcResponse, ToolResult> {
+    let turn = slot
+        .acquire()
+        .map_err(|failure| delegation_acquire_error(action, failure))?;
+    let response = turn
+        .send(&build)
+        .map_err(|error| session_tool_error(action, error))?;
+    if !is_stale_generation_response(&response) {
+        return Ok(response);
+    }
+    tracing::info!(
+        action,
+        "daemon rejected request with StaleGeneration; refreshing turn and retrying once"
+    );
+    let fresh_turn = slot
+        .refresh_if_stale(&turn)
+        .map_err(|failure| delegation_acquire_error(action, failure))?;
+    fresh_turn
+        .send(&build)
+        .map_err(|error| session_tool_error(action, error))
+}
+
+/// Same single-retry policy for read-only IPC requests (`wait_agent`,
+/// `inspect_agent`). Returns both the response and the turn that succeeded so
+/// callers with follow-up reads (such as `inspect_agent` with `include_diff`)
+/// stay on the refreshed turn.
+fn send_read_with_stale_refresh(
+    slot: &crate::turn_slot::TurnSlot,
+    action: &str,
+    build: impl Fn(
+        &crate::binding::RuntimeHandle,
+        &yi_agent_lifecycle::session_delegation::SessionTurn,
+    ) -> yi_agent_store::ipc::IpcRequest,
+) -> Result<
+    (
+        std::sync::Arc<crate::session_delegation::SessionTurnClient>,
+        yi_agent_store::ipc::IpcResponse,
+    ),
+    ToolResult,
+> {
+    let turn = slot
+        .acquire()
+        .map_err(|failure| delegation_acquire_error(action, failure))?;
+    let response = turn
+        .send_read(&build)
+        .map_err(|error| session_tool_error(action, error))?;
+    if !is_stale_generation_response(&response) {
+        return Ok((turn, response));
+    }
+    tracing::info!(
+        action,
+        "daemon rejected read request with StaleGeneration; refreshing turn and retrying once"
+    );
+    let fresh_turn = slot
+        .refresh_if_stale(&turn)
+        .map_err(|failure| delegation_acquire_error(action, failure))?;
+    let response = fresh_turn
+        .send_read(&build)
+        .map_err(|error| session_tool_error(action, error))?;
+    Ok((fresh_turn, response))
+}
+
 struct SessionTurnSpawnAgentTool {
     slot: Arc<crate::turn_slot::TurnSlot>,
     controller: yi_agent_tools::SandboxController,
@@ -1896,14 +2000,17 @@ struct SessionTurnCancelAgentTool {
 fn upload_forked_context_via_turn(
     turn: &crate::session_delegation::SessionTurnClient,
     caller: &CallerContext,
-) -> Result<String, ToolResult> {
+) -> Result<String, ForkUploadFailure> {
     let Some(messages) = caller.snapshot() else {
-        return Err(ToolResult::error(
+        return Err(ForkUploadFailure::Error(ToolResult::error(
             "fork requested but no caller context available",
-        ));
+        )));
     };
-    let payload = serde_json::to_vec(&messages)
-        .map_err(|error| ToolResult::error(format!("could not encode forked context: {error}")))?;
+    let payload = serde_json::to_vec(&messages).map_err(|error| {
+        ForkUploadFailure::Error(ToolResult::error(format!(
+            "could not encode forked context: {error}"
+        )))
+    })?;
     let response = turn
         .send(
             |handle, session_turn| yi_agent_store::ipc::IpcRequest::BeginForkUpload {
@@ -1914,13 +2021,16 @@ fn upload_forked_context_via_turn(
                 session_turn: Some(session_turn.clone()),
             },
         )
-        .map_err(|error| session_tool_error("fork upload", error))?;
+        .map_err(|error| ForkUploadFailure::Error(session_tool_error("fork upload", error)))?;
+    if is_stale_generation_response(&response) {
+        // Refused at the entry point: no token exists and nothing was written.
+        return Err(ForkUploadFailure::StaleGeneration(Box::new(response)));
+    }
     let token = match response {
         yi_agent_store::ipc::IpcResponse::ForkUploadStarted { fork_token } => fork_token,
         other => {
-            return Err(ToolResult::error(format_ipc_rejection(
-                "fork upload",
-                &other,
+            return Err(ForkUploadFailure::Error(ToolResult::error(
+                format_ipc_rejection("fork upload", &other),
             )));
         }
     };
@@ -1939,33 +2049,57 @@ fn upload_forked_context_via_turn(
                 let _ = turn.send(|_, _| yi_agent_store::ipc::IpcRequest::AbortForkUpload {
                     fork_token: token.clone(),
                 });
-                return Err(ToolResult::error(format_ipc_rejection(
-                    "fork chunk",
-                    &other,
+                return Err(ForkUploadFailure::Error(ToolResult::error(
+                    format_ipc_rejection("fork chunk", &other),
                 )));
             }
             Err(error) => {
                 let _ = turn.send(|_, _| yi_agent_store::ipc::IpcRequest::AbortForkUpload {
                     fork_token: token.clone(),
                 });
-                return Err(session_tool_error("fork chunk", error));
+                return Err(ForkUploadFailure::Error(session_tool_error(
+                    "fork chunk",
+                    error,
+                )));
             }
         }
     }
     Ok(token)
 }
 
+/// Why a fork upload did not produce a token.
+///
+/// `StaleGeneration` has to be told apart from every other failure: the upload was
+/// refused at the daemon's entry point, so nothing was written and the whole spawn
+/// can be retried on a fresh turn. Every other failure is a veto.
+enum ForkUploadFailure {
+    StaleGeneration(Box<yi_agent_store::ipc::IpcResponse>),
+    Error(ToolResult),
+}
+
+impl From<ToolResult> for ForkUploadFailure {
+    fn from(error: ToolResult) -> Self {
+        Self::Error(error)
+    }
+}
+
 fn session_fork_token(
     args: &Value,
     turn: &crate::session_delegation::SessionTurnClient,
     caller: &CallerContext,
-) -> Result<Option<String>, ToolResult> {
+) -> Result<Option<String>, ForkUploadFailure> {
     match spawn_fork(args)? {
         ForkChoice::No => Ok(None),
         ForkChoice::Yes => upload_forked_context_via_turn(turn, caller).map(Some),
         ForkChoice::Default => match upload_forked_context_via_turn(turn, caller) {
             Ok(token) => Ok(Some(token)),
-            Err(error) => {
+            // A daemon restart is not "forking is unavailable": the caller refreshes
+            // the turn and uploads again, so a default fork keeps inheriting context
+            // across a restart instead of silently degrading to an unforked spawn.
+            Err(ForkUploadFailure::StaleGeneration(response)) => {
+                Err(ForkUploadFailure::StaleGeneration(response))
+            }
+            Err(ForkUploadFailure::Error(error)) => {
                 tracing::warn!(
                     ?error,
                     "default fork is unavailable; spawning without inherited context"
@@ -1991,16 +2125,6 @@ impl Tool for SessionTurnSpawnAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
-        let turn = match self.slot.acquire() {
-            Ok(turn) => turn,
-            Err(failure) => {
-                return ToolResult::error(format!(
-                    "delegation rejected spawn request: {} ({})",
-                    failure.reason(),
-                    failure.code()
-                ));
-            }
-        };
         let Some(task) = args.get("task").and_then(Value::as_str) else {
             return ToolResult::error("task is required");
         };
@@ -2023,56 +2147,118 @@ impl Tool for SessionTurnSpawnAgentTool {
             Ok(sandbox) => sandbox,
             Err(error) => return error,
         };
-        // The local gate first, so a tool from a finished turn says so without a
-        // round trip; the daemon re-checks the same turn regardless.
-        if let Err(error) = turn.ensure_open() {
-            return session_tool_error("spawn request", error);
-        }
-        let objective = task.to_string();
-        let fork_token = match session_fork_token(&args, &turn, &self.caller) {
-            Ok(token) => token,
-            Err(error) => return error,
+        let mut turn = match self.slot.acquire() {
+            Ok(turn) => turn,
+            Err(failure) => return delegation_acquire_error("spawn request", failure),
         };
+        let objective = task.to_string();
         let thread_id = self.thread_id.clone();
         let mode = mode.as_str().to_string();
-        let response = turn.send(|handle, session_turn| {
-            yi_agent_store::ipc::IpcRequest::SpawnApplicationChild {
-                session_id: handle.session_id.clone(),
-                parent_task_id: handle.task_id.clone(),
-                capability: handle.capability.clone(),
-                objective: objective.clone(),
-                mode: Some(mode.clone()),
-                model: model.clone(),
-                workdir: workdir.clone(),
-                sandbox: sandbox.clone(),
-                fork_token: fork_token.clone(),
-                thread_id: thread_id.clone(),
-                session_turn: Some(session_turn.clone()),
+        // One flag for the whole call, not one per request: this spawn may issue
+        // two IPCs (`BeginForkUpload` and `SpawnApplicationChild`), and a daemon
+        // that restarts between them must still cost only a single rebuild.
+        let mut retried = false;
+        loop {
+            // The local gate first, so a tool from a finished turn says so without a
+            // round trip; the daemon re-checks the same turn regardless.
+            if let Err(error) = turn.ensure_open() {
+                return session_tool_error("spawn request", error);
             }
-        });
-        match response {
-            Ok(yi_agent_store::ipc::IpcResponse::TaskSpawned { task_id }) => ToolResult::text(
-                json!({
-                    "task_id": task_id,
-                    "objective": objective,
-                    "status": "queued",
-                    "forked": fork_token.is_some(),
-                })
-                .to_string(),
-            ),
-            Ok(other) => {
-                // The spawn did not create a child, so nothing will ever take the
-                // token; drop the upload rather than leave its payload in the
-                // daemon for the rest of the generation.
-                if let Some(token) = fork_token.as_ref() {
-                    let _ = turn.send(|_, _| yi_agent_store::ipc::IpcRequest::AbortForkUpload {
-                        fork_token: token.clone(),
-                    });
+            let fork_token = match session_fork_token(&args, &turn, &self.caller) {
+                Ok(token) => token,
+                // The upload itself was refused as stale: rebuild the turn and run
+                // the upload again against the new daemon. Nothing was written.
+                Err(ForkUploadFailure::StaleGeneration(response)) => {
+                    if retried {
+                        return ToolResult::error(format_ipc_rejection("fork upload", &response));
+                    }
+                    tracing::info!(
+                        "daemon rejected fork upload with StaleGeneration; refreshing turn and retrying once"
+                    );
+                    match self.slot.refresh_if_stale(&turn) {
+                        Ok(fresh) => {
+                            retried = true;
+                            turn = fresh;
+                            continue;
+                        }
+                        Err(failure) => {
+                            return delegation_acquire_error("spawn request", failure);
+                        }
+                    }
                 }
-                let message = format_ipc_rejection("spawn request", &other);
-                ToolResult::error(coding_requires_git_payload(&message).unwrap_or(message))
+                Err(ForkUploadFailure::Error(error)) => return error,
+            };
+            let response = turn.send(|handle, session_turn| {
+                yi_agent_store::ipc::IpcRequest::SpawnApplicationChild {
+                    session_id: handle.session_id.clone(),
+                    parent_task_id: handle.task_id.clone(),
+                    capability: handle.capability.clone(),
+                    objective: objective.clone(),
+                    mode: Some(mode.clone()),
+                    model: model.clone(),
+                    workdir: workdir.clone(),
+                    sandbox: sandbox.clone(),
+                    fork_token: fork_token.clone(),
+                    thread_id: thread_id.clone(),
+                    session_turn: Some(session_turn.clone()),
+                }
+            });
+            match response {
+                Ok(yi_agent_store::ipc::IpcResponse::TaskSpawned { task_id }) => {
+                    return ToolResult::text(
+                        json!({
+                            "task_id": task_id,
+                            "objective": objective,
+                            "status": "queued",
+                            "forked": fork_token.is_some(),
+                        })
+                        .to_string(),
+                    );
+                }
+                Ok(other) if is_stale_generation_response(&other) && !retried => {
+                    // The new daemon has no record of this fork token, so the upload
+                    // has to be dropped here and re-run on the rebuilt turn below --
+                    // the `continue` goes back to `session_fork_token`, not straight
+                    // to the spawn.
+                    if let Some(token) = fork_token.as_ref() {
+                        let _ =
+                            turn.send(|_, _| yi_agent_store::ipc::IpcRequest::AbortForkUpload {
+                                fork_token: token.clone(),
+                            });
+                    }
+                    tracing::info!(
+                        "daemon rejected spawn with StaleGeneration; refreshing turn and retrying once"
+                    );
+                    match self.slot.refresh_if_stale(&turn) {
+                        Ok(fresh) => {
+                            retried = true;
+                            turn = fresh;
+                            continue;
+                        }
+                        Err(failure) => {
+                            return delegation_acquire_error("spawn request", failure);
+                        }
+                    }
+                }
+                Ok(other) => {
+                    // The spawn did not create a child, so nothing will ever take the
+                    // token; drop the upload rather than leave its payload in the
+                    // daemon for the rest of the generation.
+                    if let Some(token) = fork_token.as_ref() {
+                        let _ =
+                            turn.send(|_, _| yi_agent_store::ipc::IpcRequest::AbortForkUpload {
+                                fork_token: token.clone(),
+                            });
+                    }
+                    let message = format_ipc_rejection("spawn request", &other);
+                    return ToolResult::error(
+                        coding_requires_git_payload(&message).unwrap_or(message),
+                    );
+                }
+                // A transport error may already have created the child, so it is
+                // never retried -- that is the whole reason this path exists.
+                Err(error) => return session_tool_error("spawn request", error),
             }
-            Err(error) => session_tool_error("spawn request", error),
         }
     }
 }
@@ -2100,16 +2286,6 @@ impl Tool for SessionTurnSendMessageTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
-        let turn = match self.slot.acquire() {
-            Ok(turn) => turn,
-            Err(failure) => {
-                return ToolResult::error(format!(
-                    "delegation rejected message: {} ({})",
-                    failure.reason(),
-                    failure.code()
-                ));
-            }
-        };
         let Some(recipient) = args.get("recipient").and_then(Value::as_str) else {
             return ToolResult::error("recipient is required");
         };
@@ -2121,7 +2297,7 @@ impl Tool for SessionTurnSendMessageTool {
         }
         let recipient = recipient.to_owned();
         let message = message.to_owned();
-        match turn.send(|handle, session_turn| {
+        match send_write_with_stale_refresh(&self.slot, "message", |handle, session_turn| {
             yi_agent_store::ipc::IpcRequest::SendApplicationMessage {
                 session_id: handle.session_id.clone(),
                 sender_task_id: handle.task_id.clone(),
@@ -2135,7 +2311,7 @@ impl Tool for SessionTurnSendMessageTool {
                 ToolResult::text("message queued")
             }
             Ok(other) => ToolResult::error(format_ipc_rejection("message", &other)),
-            Err(error) => session_tool_error("message", error),
+            Err(error) => error,
         }
     }
 }
@@ -2160,16 +2336,6 @@ impl Tool for SessionTurnWaitAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
-        let turn = match self.slot.acquire() {
-            Ok(turn) => turn,
-            Err(failure) => {
-                return ToolResult::error(format!(
-                    "delegation rejected wait request: {} ({})",
-                    failure.reason(),
-                    failure.code()
-                ));
-            }
-        };
         let Some(mode) = args.get("mode").and_then(Value::as_str) else {
             return ToolResult::error("mode is required");
         };
@@ -2181,23 +2347,28 @@ impl Tool for SessionTurnWaitAgentTool {
         // 门，daemon 按秘密判定，所以这一层读路径能跨过回合结束。
         // 但工具层在这层之前就有 `acquire()` 门：回合结束（slot 关闭）后调用只会
         // 得到 `StaleTurn`，走不到 `send_read`（spec §3.2）。
-        let response = turn.send_read(|handle, _| yi_agent_store::ipc::IpcRequest::WaitAgent {
-            session_id: handle.session_id.clone(),
-            caller_task_id: handle.task_id.clone(),
-            capability: handle.capability.clone(),
-            mode: mode.clone(),
-            timeout_ms: Some(TUI_WAIT_AGENT_TIMEOUT_MS),
+        let response = send_read_with_stale_refresh(&self.slot, "wait request", |handle, _| {
+            yi_agent_store::ipc::IpcRequest::WaitAgent {
+                session_id: handle.session_id.clone(),
+                caller_task_id: handle.task_id.clone(),
+                capability: handle.capability.clone(),
+                mode: mode.clone(),
+                timeout_ms: Some(TUI_WAIT_AGENT_TIMEOUT_MS),
+            }
         });
         match response {
-            Ok(yi_agent_store::ipc::IpcResponse::WaitCompleted {
-                status,
-                children,
-                reports,
-            }) => ToolResult::text(
+            Ok((
+                _,
+                yi_agent_store::ipc::IpcResponse::WaitCompleted {
+                    status,
+                    children,
+                    reports,
+                },
+            )) => ToolResult::text(
                 json!({ "status": status, "children": children, "reports": reports }).to_string(),
             ),
-            Ok(other) => ToolResult::error(format_ipc_rejection("wait request", &other)),
-            Err(error) => session_tool_error("wait request", error),
+            Ok((_, other)) => ToolResult::error(format_ipc_rejection("wait request", &other)),
+            Err(error) => error,
         }
     }
 }
@@ -2229,16 +2400,6 @@ impl Tool for SessionTurnInspectAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
-        let turn = match self.slot.acquire() {
-            Ok(turn) => turn,
-            Err(failure) => {
-                return ToolResult::error(format!(
-                    "delegation rejected inspect request: {} ({})",
-                    failure.reason(),
-                    failure.code()
-                ));
-            }
-        };
         let Some(task_id) = args.get("task_id").and_then(Value::as_str) else {
             return ToolResult::error("task_id is required");
         };
@@ -2250,16 +2411,21 @@ impl Tool for SessionTurnInspectAgentTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let task_id = task_id.to_owned();
-        let response = turn.send_read(|handle, _| yi_agent_store::ipc::IpcRequest::InspectChild {
-            session_id: handle.session_id.clone(),
-            caller_task_id: handle.task_id.clone(),
-            capability: handle.capability.clone(),
-            task_id: task_id.clone(),
-        });
+        let (turn, response) =
+            match send_read_with_stale_refresh(&self.slot, "inspect request", |handle, _| {
+                yi_agent_store::ipc::IpcRequest::InspectChild {
+                    session_id: handle.session_id.clone(),
+                    caller_task_id: handle.task_id.clone(),
+                    capability: handle.capability.clone(),
+                    task_id: task_id.clone(),
+                }
+            }) {
+                Ok(pair) => pair,
+                Err(error) => return error,
+            };
         let detail = match response {
-            Ok(yi_agent_store::ipc::IpcResponse::TaskDetail(detail)) => detail,
-            Ok(other) => return ToolResult::error(format_ipc_rejection("inspect request", &other)),
-            Err(error) => return session_tool_error("inspect request", error),
+            yi_agent_store::ipc::IpcResponse::TaskDetail(detail) => detail,
+            other => return ToolResult::error(format_ipc_rejection("inspect request", &other)),
         };
         let delivery: Value = serde_json::from_str(&detail.delivery_json).unwrap_or(Value::Null);
         let report = text_completion_report(detail.terminal_json.as_deref());
@@ -2313,16 +2479,6 @@ impl Tool for SessionTurnCancelAgentTool {
     }
 
     async fn call(&self, args: Value) -> ToolResult {
-        let turn = match self.slot.acquire() {
-            Ok(turn) => turn,
-            Err(failure) => {
-                return ToolResult::error(format!(
-                    "delegation rejected cancel request: {} ({})",
-                    failure.reason(),
-                    failure.code()
-                ));
-            }
-        };
         let Some(task_id) = args.get("task_id").and_then(Value::as_str) else {
             return ToolResult::error("task_id is required");
         };
@@ -2334,21 +2490,21 @@ impl Tool for SessionTurnCancelAgentTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let task_id = task_id.to_owned();
-        match turn.send(
-            |handle, session_turn| yi_agent_store::ipc::IpcRequest::CancelChild {
+        match send_write_with_stale_refresh(&self.slot, "cancel request", |handle, session_turn| {
+            yi_agent_store::ipc::IpcRequest::CancelChild {
                 session_id: handle.session_id.clone(),
                 caller_task_id: handle.task_id.clone(),
                 capability: handle.capability.clone(),
                 task_id: task_id.clone(),
                 recursive,
                 session_turn: Some(session_turn.clone()),
-            },
-        ) {
+            }
+        }) {
             Ok(yi_agent_store::ipc::IpcResponse::TaskCancelled) => {
                 ToolResult::text(json!({ "task_id": task_id, "status": "cancelled" }).to_string())
             }
             Ok(other) => ToolResult::error(format_ipc_rejection("cancel request", &other)),
-            Err(error) => session_tool_error("cancel request", error),
+            Err(error) => error,
         }
     }
 }

@@ -422,6 +422,63 @@ impl ThreadDelegation {
         }
     }
 
+    /// Re-establishes this conversation's binding and opens a fresh turn after
+    /// the daemon rejected a request with `StaleGeneration`.
+    ///
+    /// Drops cached container address, old host binding, and any unconfirmed
+    /// close/stop from the defunct daemon generation. For managed sessions,
+    /// revokes the stale cached authorization and re-brokers against the live
+    /// daemon generation without ever degrading to an embedded resume secret.
+    ///
+    /// Why each field is dropped rather than reused:
+    /// * the container address names the generation that just went away;
+    /// * the cached `SessionHost` holds a binding that daemon no longer knows, and
+    ///   re-sending it would be refused forever;
+    /// * `unconfirmed_turn` / `unrecorded_stop` are debts to a process that no
+    ///   longer exists -- its replacement clears unsettled rows on takeover, so
+    ///   keeping them here would only block this rebuild.
+    pub fn refresh_turn_for_stale_generation(&mut self, turn_id: &str) -> PreparedTurn {
+        self.root.forget_session_container();
+        self.host = None;
+        self.unconfirmed_turn = None;
+        self.unrecorded_stop = None;
+
+        if matches!(self.authority, Some(ForegroundAuthority::Managed(_))) {
+            match self.root.refresh_managed_root_authorization() {
+                Ok(Some(authorization)) => {
+                    self.managed_run_id = Some(authorization.client_run_id.clone());
+                    self.refused = None;
+                    self.authority = Some(ForegroundAuthority::Managed(authorization));
+                }
+                Ok(None) => {
+                    // A managed driver with no managed context cannot be
+                    // re-authorized. Falling through to `prepare_turn` would use
+                    // `SessionIdentity::Embedded` and hand a managed conversation
+                    // the resume secret instead of a brokered capability.
+                    return PreparedTurn::NotReady(DelegationFailure::Refused(
+                        SessionFailure::new(
+                            yi_agent_lifecycle::session_delegation::SessionFailureCode::AuthorityDenied,
+                            "managed session root has no managed context to refresh authority"
+                                .to_string(),
+                        ),
+                    ));
+                }
+                Err(reason) => {
+                    return PreparedTurn::NotReady(DelegationFailure::Refused(
+                        SessionFailure::new(
+                            yi_agent_lifecycle::session_delegation::SessionFailureCode::AuthorityDenied,
+                            format!(
+                                "failed to refresh managed delegation authority after daemon restart: {reason}"
+                            ),
+                        ),
+                    ));
+                }
+            }
+        }
+
+        self.prepare_turn(turn_id)
+    }
+
     /// Attaches, prepares, opens and registers one turn; no retrying here.
     fn establish(
         &mut self,
@@ -430,9 +487,20 @@ impl ThreadDelegation {
         creation_digest: Option<String>,
         turn_id: &str,
     ) -> Result<PreparedTurn, SessionClientError> {
-        let attached = self
-            .root
-            .attach_session_container(identity, turn_id, creation_digest)?;
+        // Every establish is one binding-commit *attempt*, and the daemon keys
+        // committed attempts on this id: reusing one id for a different commit is
+        // refused as `OwnerConflict` ("already committed with a different request").
+        // The turn id cannot serve as that id, because a turn may now establish more
+        // than once -- a mid-turn daemon replacement rebuilds the same turn -- and
+        // the second attempt would collide with the first. A fresh id per attempt is
+        // what keeps the id honouring its one real job, de-duplicating *retries of
+        // the same* commit after a lost reply; concurrency safety does not depend on
+        // it, because the daemon decides a takeover race on the binding epoch inside
+        // its own CAS transaction.
+        let operation_id = format!("{turn_id}:{}", uuid::Uuid::new_v4());
+        let attached =
+            self.root
+                .attach_session_container(identity, &operation_id, creation_digest)?;
         // A host is reused across turns: a new `SessionHost` per turn would look like
         // a driver replacement every time and demand a stop proof that has nothing to
         // prove. It is rebuilt when the daemon generation moved -- a restarted daemon
@@ -467,7 +535,11 @@ impl ThreadDelegation {
         // A stale binding after a restart is exactly what `prepare` fixes, so a
         // failure here is reported but the host is kept: the next turn retries
         // against the same root rather than rebuilding from scratch.
-        host.prepare(turn_id)?;
+        // The prepare's own operation id is per-attempt for the same reason as the
+        // attach above: the daemon de-duplicates a replayed commit by
+        // `(root, operation_id)`, so a turn that legitimately establishes twice must
+        // not present the same id twice.
+        host.prepare(&format!("{turn_id}:{}", uuid::Uuid::new_v4()))?;
         let turn = host.begin_turn(turn_id)?;
         // Register *before* the tools exist. The durable `starting` row is what
         // keeps the next driver honest if this process dies mid-turn: without it a
@@ -941,7 +1013,26 @@ mod tests {
         slot.close_local();
         for name in DELEGATION_TOOL_NAMES {
             let tool = registry.get(name).expect("asserted just above");
-            let result = tool.call(serde_json::json!({})).await;
+            // 合法参数：工具现在先校验参数再碰 slot（`session_spawn_always_available`
+            // 计划要求如此），用空对象会被参数校验先拦住，就测不到“打到哪个 slot”。
+            let args = match name {
+                "spawn_agent" => serde_json::json!({ "task": "late", "fork": false }),
+                "send_message" => serde_json::json!({
+                    "recipient": "11111111-1111-1111-1111-111111111111",
+                    "message": "late",
+                }),
+                "wait_agent" => serde_json::json!({ "mode": "any" }),
+                "inspect_agent" => serde_json::json!({
+                    "task_id": "11111111-1111-1111-1111-111111111111",
+                    "include_diff": false,
+                }),
+                "cancel_agent" => serde_json::json!({
+                    "task_id": "11111111-1111-1111-1111-111111111111",
+                    "recursive": false,
+                }),
+                other => panic!("unexpected delegation tool {other}"),
+            };
+            let result = tool.call(args).await;
             assert!(result.is_error, "{name} on a closed slot must be an error");
             let text = format!("{:?}", result.content);
             assert!(
@@ -1023,5 +1114,58 @@ mod tests {
         async fn call(&self, _args: serde_json::Value) -> yi_agent_core::ToolResult {
             yi_agent_core::ToolResult::error(format!("{} {}", Self::MARKER, self.name))
         }
+    }
+
+    /// A managed driver whose broker can no longer answer must fail closed.
+    ///
+    /// The failure mode this pins is the dangerous one: `prepare_turn` treats "no
+    /// authority recorded" as an embedded deployment and binds with the resume
+    /// secret. A managed conversation that silently took that branch would be
+    /// delegating with the wrong identity entirely -- the daemon's ledger would
+    /// refuse it, and worse, a host that is *supposed* to be guardian-controlled
+    /// would be running on a locally-minted secret.
+    #[test]
+    fn refresh_turn_for_stale_generation_does_not_degrade_managed_authority_when_rebroker_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = crate::managed_binding::RootAuthorityStore::new();
+        store.bind_epoch("epoch-1").expect("bind epoch");
+        // No broker installed: re-brokering cannot succeed.
+        let context = Arc::new(crate::managed_binding::ManagedContext::new(
+            Arc::new(std::sync::Mutex::new(store)),
+            "/tmp/scope",
+            "client-run-1",
+        ));
+        let binding = crate::binding::RuntimeBinding::fixed(crate::binding::RuntimeHandle {
+            socket_path: dir.path().join("missing.sock"),
+            workspace_root: dir.path().to_path_buf(),
+            session_id: "session-1".into(),
+            task_id: "root-1".into(),
+            capability: "cap".into(),
+        });
+        let root = ThreadRoot::managed(
+            binding,
+            "thread-managed-fail-closed",
+            dir.path().to_path_buf(),
+            Vec::new(),
+            context,
+        );
+        let mut driver = ThreadDelegation::for_thread(root, dir.path());
+        driver.set_authority(ForegroundAuthority::Managed(
+            yi_agent_lifecycle::types::RootAuthorization {
+                scope_key: "/tmp/scope".into(),
+                daemon_instance_id: "gen-old".into(),
+                client_run_id: "client-run-1".into(),
+                root_id: "root-1".into(),
+                capability: "rootcap1:old".into(),
+            },
+        ));
+
+        let prepared = driver.refresh_turn_for_stale_generation("turn-1");
+        let failure = prepared.failure().expect("must fail when broker is absent");
+        assert_eq!(failure.code(), "authority_denied");
+        assert!(
+            matches!(driver.authority(), Some(ForegroundAuthority::Managed(_))),
+            "a failed re-broker must not replace the managed authority with Embedded"
+        );
     }
 }

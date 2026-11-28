@@ -886,6 +886,41 @@ impl ThreadRoot {
         })
     }
 
+    /// Revokes any cached managed authorization for this conversation and asks
+    /// the managed context (broker) for a fresh one targeting the live daemon
+    /// generation.
+    ///
+    /// Returns `Ok(None)` when this root is not managed (embedded/TUI mode).
+    /// Returns `Err` when this root *is* managed and re-brokering fails -- a
+    /// managed host must never silently degrade to an embedded resume secret.
+    ///
+    /// Unlike [`Self::managed_root_authorization`] this is a *change*: the cached
+    /// entry is revoked first, because the whole point is that the daemon refused
+    /// it. Revoking before asking also keeps a failed re-broker from leaving the
+    /// stale entry in place for the next caller to present again.
+    pub fn refresh_managed_root_authorization(&self) -> Result<Option<RootAuthorization>, String> {
+        let Some(context) = self.managed.as_ref() else {
+            return Ok(None);
+        };
+        let thread_key = application_root_key(&self.thread_id);
+        context.revoke_thread(&thread_key);
+        let entry = context
+            .resolve(&thread_key, &self.bind_intent())
+            .map_err(|error| {
+                format!(
+                    "failed to refresh brokered authority for {}: {error}",
+                    self.thread_id
+                )
+            })?;
+        Ok(Some(RootAuthorization {
+            scope_key: entry.key.scope_key,
+            daemon_instance_id: entry.key.generation,
+            client_run_id: entry.key.client_run_id,
+            root_id: entry.key.root_id,
+            capability: entry.capability.expose().to_string(),
+        }))
+    }
+
     /// Asks the guardian for authority over this conversation's root.
     ///
     /// A separate step from [`Self::bind_foreground_driver`] on purpose: the
@@ -1394,6 +1429,107 @@ mod tests {
         );
     }
 
+    /// A daemon that restarted invalidated the cached authority along with the
+    /// generation it named, so the refresh path must revoke it before asking.
+    ///
+    /// Revoking first is not bookkeeping: `resolve` short-circuits on a cached
+    /// entry, so a refresh that asked first would hand back the very capability
+    /// the daemon just refused and the retry would fail identically.
+    #[test]
+    fn refresh_managed_root_authorization_revokes_stale_entry_and_rebrokers() {
+        let mut store = crate::managed_binding::RootAuthorityStore::new();
+        store.bind_epoch("epoch-1").expect("bind epoch");
+        let thread_id = "thread-refresh-1";
+        store
+            .install_entry(yi_agent_lifecycle::production::RootAuthorityEntry {
+                key: yi_agent_lifecycle::production::RootAuthorityKey {
+                    scope_key: "/tmp/project/.yi-agent/runtime".into(),
+                    generation: "gen-old".into(),
+                    client_run_id: "app-run-1".into(),
+                    thread_key: application_root_key(thread_id),
+                    root_id: "0f2b6f2e-0000-4000-8000-00000000000c".into(),
+                },
+                capability: yi_agent_lifecycle::foreground::SecretCapability::new("rootcap1:old"),
+            })
+            .expect("install old entry");
+        let broker = Arc::new(ScriptedBroker::new(vec![
+            yi_agent_lifecycle::production::RootAuthorityEntry {
+                key: yi_agent_lifecycle::production::RootAuthorityKey {
+                    scope_key: "/tmp/project/.yi-agent/runtime".into(),
+                    generation: "gen-new".into(),
+                    client_run_id: "app-run-1".into(),
+                    thread_key: application_root_key(thread_id),
+                    root_id: "0f2b6f2e-0000-4000-8000-00000000000c".into(),
+                },
+                capability: yi_agent_lifecycle::foreground::SecretCapability::new("rootcap1:new"),
+            },
+        ]));
+        let context = Arc::new(
+            crate::managed_binding::ManagedContext::new(
+                Arc::new(Mutex::new(store)),
+                "/tmp/project/.yi-agent/runtime",
+                "app-run-1",
+            )
+            .with_broker(broker.clone()),
+        );
+        let root = ThreadRoot::managed(
+            fixed_binding(),
+            thread_id,
+            PathBuf::from("/tmp/project"),
+            Vec::new(),
+            context,
+        );
+
+        let refreshed = root
+            .refresh_managed_root_authorization()
+            .expect("re-broker must succeed")
+            .expect("managed root must return an authorization");
+        assert_eq!(refreshed.daemon_instance_id, "gen-new");
+        assert_eq!(refreshed.capability, "rootcap1:new");
+        assert_eq!(broker.calls(), 1, "broker must be called once");
+    }
+
+    /// A managed host that cannot re-broker must report the failure, never
+    /// answer `Ok(None)` -- which the caller would read as "embedded, use the
+    /// resume secret".
+    #[test]
+    fn refresh_managed_root_authorization_returns_err_when_broker_refuses() {
+        let mut store = crate::managed_binding::RootAuthorityStore::new();
+        store.bind_epoch("epoch-1").expect("bind epoch");
+        let thread_id = "thread-refresh-refused";
+        store
+            .install_entry(yi_agent_lifecycle::production::RootAuthorityEntry {
+                key: yi_agent_lifecycle::production::RootAuthorityKey {
+                    scope_key: "/tmp/project/.yi-agent/runtime".into(),
+                    generation: "gen-old".into(),
+                    client_run_id: "app-run-1".into(),
+                    thread_key: application_root_key(thread_id),
+                    root_id: "0f2b6f2e-0000-4000-8000-00000000000d".into(),
+                },
+                capability: yi_agent_lifecycle::foreground::SecretCapability::new("rootcap1:old"),
+            })
+            .expect("install old entry");
+        let context = Arc::new(crate::managed_binding::ManagedContext::new(
+            Arc::new(Mutex::new(store)),
+            "/tmp/project/.yi-agent/runtime",
+            "app-run-1",
+        ));
+        let root = ThreadRoot::managed(
+            fixed_binding(),
+            thread_id,
+            PathBuf::from("/tmp/project"),
+            Vec::new(),
+            context,
+        );
+
+        let err = root
+            .refresh_managed_root_authorization()
+            .expect_err("missing broker must return Err, never Ok(None)");
+        assert!(
+            err.contains("broker") || err.contains("authority"),
+            "error should explain why managed re-broker failed: {err}"
+        );
+    }
     /// Each conversation asks under its own operation id. A shared process-wide id
     /// would make the guardian treat the second conversation as a retry of the first.
     #[test]
