@@ -51,10 +51,23 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 | `YI_AGENT_PLUGIN_INSTANCE` | 宿主实例 id | 只读。多实例机器上靠它区分 |
 | `YI_AGENT_PLUGIN_BINDING` | `项目:grant:activation:effect` | **项目归属的唯一来源** |
 
+**此外，卡片会话的 shell 还会被插件注入两个自有变量**，专门解决"worktree 里找不到
+主仓库看板"的问题（它们不是宿主保留键，宿主只透传）：
+
+| 变量 | 含义 |
+|---|---|
+| `SUPERPOWERS_KANBAN_CARD` | 当前卡片 id，`state --self` 用它 |
+| `SUPERPOWERS_KANBAN_STATE_DIR` | 本卡所属**主仓库**看板的绝对状态目录 |
+
+于是你在 `.worktrees/kanban/<卡号>` 里直接跑 `superpowers-kanban state --self <state>`、
+`list`、`merge-request` 等命令，会自动命中主仓库看板，**不会**落到一块不存在的空看板。
+插件平台下线后宿主不再注入 `YI_AGENT_PLUGIN_BINDING`，`SUPERPOWERS_KANBAN_STATE_DIR`
+就是补位的那一层；绑定仍然存在时它照样生效（受管绑定优先于该变量，见 §0）。
+
 **项目归属取绑定，不取 cwd。** 卡片会话的 cwd 是实现用的 `.worktrees/<卡号>`，它
 不是项目——拿它当项目会在一个不存在的看板上工作，而且不会有任何报错。这就是
-§0 里"最容易错的一步"的根因：以前靠 `cd` 和 `--state-dir` 手工绕，现在有绑定时
-插件自己就落对了。
+§0 里"最容易错的一步"的根因：以前靠 `cd` 和 `--state-dir` 手工绕，现在有绑定或
+`SUPERPOWERS_KANBAN_STATE_DIR` 时插件自己就落对了。
 
 三种情况要分清：
 
@@ -117,12 +130,22 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 
 状态目录是 `<项目根>/.yi-agent/superpowers-kanban`。**项目根从哪来，看模式**：
 
-- **有绑定**（受管入口注入的 `YI_AGENT_PLUGIN_BINDING`）：项目 = 绑定里的项目，不用
-  给 `--state-dir`。卡片会话的 cwd 是 worktree，**不是**项目根，这正是这一节过去
-  最容易错的地方；有绑定时插件自己就落对了。
-- **无绑定**（standalone）：项目 = 当前工作目录，所以在项目根执行就落在
-  `<项目根>/.yi-agent/superpowers-kanban`。
-- 两者都可以用 `--state-dir` 显式覆盖（跨项目、或用户给了别处）。
+解析顺序从高到低是固定的：
+
+1. `--state-dir <dir>`：显式覆盖，最高优先（跨项目、或用户给了别处）。
+2. **受管绑定**（如果有）：受管入口注入的 `YI_AGENT_PLUGIN_BINDING` 完整时，项目 =
+   绑定里的项目，不用给 `--state-dir`。
+3. `SUPERPOWERS_KANBAN_STATE_DIR`：卡片会话里插件注入的权威落点，即使没绑定也在
+   worktree 里命中主仓库看板。（空值当作没设。）
+4. **回退当前工作目录**（standalone）：项目 = 当前工作目录，所以在项目根执行就落在
+   `<项目根>/.yi-agent/superpowers-kanban`。
+
+- **卡片会话**：cwd 是 worktree，**不是**项目根，这正是这一节过去最容易错的地方；
+  有了绑定或 `SUPERPOWERS_KANBAN_STATE_DIR`，插件自己就落对了，不用 `cd`。
+- **受管但绑定残缺**（宿主启动脚本改了、插件没跟上）：插件**拒绝启动**并指出缺哪
+  一项。这是故意的——猜一个项目会让写入落到错的地方，不要自己补环境变量猜项目。
+- 以上都不能靠 cwd 在 worktree 里"猜"到主仓库——靠的是绑定或
+  `SUPERPOWERS_KANBAN_STATE_DIR`，不是 cd。
 
 判断自己属于哪种：`superpowers-kanban workdir` 会打印当前状态目录对应的项目根。
 若它打出的路径长在 `.worktrees/` 下，说明你在没有绑定的 shell 里裸跑了命令——
@@ -270,9 +293,14 @@ superpowers-kanban add-merge <source> [--base <ref>] [--state-dir <dir>]
 superpowers-kanban state --self <state> [--detail "<原因>"]
 ```
 
+**特别强调 `awaiting_merge`：看板无法自动检测"计划已经实现完、验证完、可以验收了"。
+这只能由你判断并主动写。** 计划跑完并验证通过后、结束回合回复用户之前，**必须**执行
+`superpowers-kanban state --self awaiting_merge`——否则卡片会一直停在 `running`，
+用户看不到"可以验收"的提示，这张卡就卡死了。
+
 | 情境 | `<state>` |
 |---|---|
-| 计划跑完、有产出等验收 | `awaiting_merge` |
+| 计划跑完、有产出等验收 | `awaiting_merge`（结束回合前必须主动写） |
 | 用户已确认合并、正在排队等名额 | `merge_queued`（只由 `merge-request` 写入） |
 | 需要用户决策才能继续 | `needs_you` |
 | 已合并、用户确认完成 | `done` |
@@ -290,8 +318,17 @@ superpowers-kanban state --self <state> [--detail "<原因>"]
   不说明会话的历史已经没了——历史可能仍在磁盘上，只是当前进程没加载。
   这不是插件的错，是这里没写。
 - 终态（`done` / `failed` / `cancelled`）不可复活。要重做，让用户新建一张卡。
-- `--self` 依赖 `SUPERPOWERS_KANBAN_CARD`：插件给卡片会话的 shell 注入。缺失就说明
-  当前不在卡片会话里，别硬猜 id。
+- `--self` 依赖 `SUPERPOWERS_KANBAN_CARD`（卡号）与 `SUPERPOWERS_KANBAN_STATE_DIR`
+  （主仓库看板落点）：插件给卡片会话的 shell 注入。两者缺失就说明当前不在正常的卡片
+  会话环境里（例如冷恢复后 shell 环境丢了）——此时用**显式兜底命令**，带卡号和状态
+  目录，不依赖 `--self`：
+
+  ```bash
+  superpowers-kanban state <card-id> <state> --state-dir <主仓库>/.yi-agent/superpowers-kanban
+  ```
+
+  卡号与主仓库看板目录通常也能从环境变量读到（`$SUPERPOWERS_KANBAN_CARD`、
+  `$SUPERPOWERS_KANBAN_STATE_DIR`）；冷恢复里连它们都没有时，向用户确认卡号后手写。
 - **写操作自带幂等键。** 受管入口转发的写请求带一个 `request_id`；同一次业务调用
   重复投递只落一次账。报"结果未知"（超时、连接中断）时**不要盲目重发**：先用同样的
   `request_id` 查一次结果（`board/operation`），拿到 `committed` 就是已经落盘了。
