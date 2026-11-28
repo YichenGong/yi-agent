@@ -2926,26 +2926,17 @@ fn serve_authorize_root(
     use yi_agent_lifecycle::types::{ControlErrorCode, ControlResponse};
 
     let now = lease_now();
-    // A root id is derived from the operation so a retried prepare resolves to the
-    // same root instead of creating a second one.
-    let root_id = match guardian
-        .roots()
-        .reservation(&intent.operation_id)
-        .map(Ok)
-        .unwrap_or_else(|| Ok(derive_root_id(&guardian.scope.key, &intent.thread_key)))
-    {
-        Ok(root_id) => root_id,
-        Err(error) => {
-            return ControlResponse::Rejected {
-                code: ControlErrorCode::InvalidRequest,
-                reason: error,
-            };
-        }
-    };
+    // The root id is a pure function of the scope and the thread key, so a retry
+    // resolves to the same root without any reservation to look up.
+    let root_id = derive_root_id(&guardian.scope.key, &intent.thread_key);
     let existing_owner = guardian
         .roots()
         .grant(&root_id)
         .map(|granted| granted.client_run_id.clone());
+    // Whether this call is what introduced the grant. A failed install rolls back a
+    // grant it created, but never one that was already speaking for a live root: a
+    // single timeout must not silently withdraw authority the daemon still holds.
+    let introduced_grant = existing_owner.is_none();
     let scope_key = guardian.scope.key.clone();
     // The daemon's generation, not this guardian's: the daemon keys its authority
     // table by the instance id it announced, and an install stamped with anything
@@ -2959,7 +2950,6 @@ fn serve_authorize_root(
         };
     };
     let request = super::root_authority::AuthorizeRequest {
-        intent,
         root_id: &root_id,
         client_run_id: &grant.client_run_id,
         scope_key: &scope_key,
@@ -2976,12 +2966,16 @@ fn serve_authorize_root(
             &authorization,
             intent,
             yi_agent_lifecycle::foreground::RootAuthorityScope::Business,
-            &intent.operation_id,
         ) {
             Ok(super::root_authority::BridgeOutcome::Committed { .. }) => {
                 ControlResponse::RootAuthorized(authorization)
             }
             Ok(super::root_authority::BridgeOutcome::NoBridge) => {
+                // Roll back a newly-introduced grant when there is no bridge to install
+                // it on, matching every other non-committed outcome below.
+                if introduced_grant {
+                    guardian.roots_mut().forget(&root_id);
+                }
                 // Embedded or guardian-less runtimes keep the pre-existing behaviour
                 // and say so: the spec's promise is limited to supported managed
                 // entries, and pretending otherwise would make an unsupported runtime
@@ -2994,16 +2988,27 @@ fn serve_authorize_root(
                 }
             }
             Ok(outcome) => {
+                // A grant this call introduced must not survive an install the daemon
+                // never accepted: the table would vouch for a root nobody admitted, and
+                // the next attempt would read its own leftover grant as an owner.
+                if introduced_grant {
+                    guardian.roots_mut().forget(&root_id);
+                }
                 let error = outcome.into_error();
                 ControlResponse::Rejected {
                     code: ControlErrorCode::InvalidRequest,
                     reason: error.to_string(),
                 }
             }
-            Err(error) => ControlResponse::Rejected {
-                code: ControlErrorCode::InvalidRequest,
-                reason: error.to_string(),
-            },
+            Err(error) => {
+                if introduced_grant {
+                    guardian.roots_mut().forget(&root_id);
+                }
+                ControlResponse::Rejected {
+                    code: ControlErrorCode::InvalidRequest,
+                    reason: error.to_string(),
+                }
+            }
         },
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             ControlResponse::Rejected {

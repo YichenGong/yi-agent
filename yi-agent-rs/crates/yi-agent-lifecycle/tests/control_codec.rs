@@ -232,11 +232,12 @@ fn foreground_root_lifecycle_authorize_root_round_trips() {
 
 #[test]
 fn foreground_root_lifecycle_authority_messages_round_trip() {
-    // The guardian->daemon bridge carries the challenge nonce and the lease window, so
+    // The guardian->daemon bridge carries the correlation nonce and the lease window, so
     // a dropped field would silently turn the deadline bound into "whatever the
-    // receiver's clock says".
+    // receiver's clock says" or make a reply unable to be matched to its request.
     use yi_agent_lifecycle::foreground::{
-        AuthorityMessage, AuthorityStamp, RootAuthorityScope, RootRef,
+        AuthorityMessage, AuthorityStamp, BridgeFrame, ForegroundErrorCode, RootAuthorityScope,
+        RootRef,
     };
     let stamp = AuthorityStamp {
         scope_key: "scope".into(),
@@ -244,18 +245,11 @@ fn foreground_root_lifecycle_authority_messages_round_trip() {
         owner: "run-1".into(),
         root_id: "root-1".into(),
         binding_epoch: 4,
-        authority_seq: 9,
-        challenge_nonce: "nonce-1".into(),
+        nonce: "nonce-1".into(),
         remaining_lease_ms: 12_345,
         authority_scope: RootAuthorityScope::Business,
+        workspace: std::path::PathBuf::from("/tmp/project"),
     };
-    let message = AuthorityMessage::Renew {
-        stamp: stamp.clone(),
-    };
-    let frame = encode(&message).unwrap();
-    let decoded: AuthorityMessage = decode(&frame).unwrap();
-    assert_eq!(decoded, message);
-
     let authorization = yi_agent_lifecycle::types::RootAuthorization {
         scope_key: "scope".into(),
         daemon_instance_id: "daemon".into(),
@@ -264,13 +258,46 @@ fn foreground_root_lifecycle_authority_messages_round_trip() {
         capability: "secret".into(),
     };
     let message = AuthorityMessage::Install {
-        stamp,
-        authorization,
+        stamp: stamp.clone(),
+        authorization: Box::new(authorization),
     };
     let frame = encode(&message).unwrap();
     let decoded: AuthorityMessage = decode(&frame).unwrap();
     assert_eq!(decoded, message);
     assert!(!format!("{decoded:?}").contains("secret"));
+
+    // The one-way notifications carry no sequence and are never answered.
+    for message in [
+        AuthorityMessage::RevokeOwner {
+            owner: "run-1".into(),
+            generation: "gen-1".into(),
+        },
+        AuthorityMessage::Drain {
+            generation: "gen-1".into(),
+        },
+    ] {
+        let frame = encode(&message).unwrap();
+        let decoded: AuthorityMessage = decode(&frame).unwrap();
+        assert_eq!(decoded, message);
+    }
+
+    // The single reply frame the install is matched against.
+    for message in [
+        BridgeFrame::Committed {
+            nonce: "nonce-1".into(),
+            root_id: "root-1".into(),
+            binding_epoch: 4,
+        },
+        BridgeFrame::Denied {
+            nonce: "nonce-1".into(),
+            root_id: "root-1".into(),
+            code: ForegroundErrorCode::AuthorityDenied,
+        },
+    ] {
+        let frame = encode(&message).unwrap();
+        let decoded: BridgeFrame = decode(&frame).unwrap();
+        assert_eq!(decoded, message);
+    }
 
     let root = RootRef {
         session_id: "session".into(),

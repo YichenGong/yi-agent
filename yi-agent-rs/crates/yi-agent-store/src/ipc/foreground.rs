@@ -3,27 +3,25 @@
 //! The wire is a pair of [`BridgeFrame`]s over a descriptor the guardian handed to the
 //! daemon at bring-up. Everything here is deliberately daemon-side policy:
 //!
-//! * the daemon **issues the challenge**, so the deadline clock starts on the clock
-//!   that will later judge it (`AuthorityTable::issue_challenge`);
 //! * the daemon **commits the binding itself**, in the same step that validates the
 //!   install, so "authorized" and "managed on disk" cannot disagree;
-//! * a refusal is a frame, not an error, because the guardian's wait has to end
-//!   without a timeout — a wedged guardian and a refusing guardian must be
-//!   distinguishable.
+//! * installs are **idempotent per owner**, so a frontend that asks twice gets a
+//!   refreshed lease instead of a refusal;
+//! * one-way notifications are never answered, so they cannot leave an unread frame on
+//!   the stream and desynchronize the next exchange.
 //!
 //! What this module deliberately does *not* do: accept a "verified" flag from any
 //! public request. [`super::authority::AuthorityTable`] can only be driven by a frame
 //! that arrived on the private descriptor, and that is enforced by the type
 //! ([`BridgeFrame`] is never reachable from `IpcRequest`).
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use yi_agent_core::subagent::task::TaskId;
 
 use yi_agent_lifecycle::foreground::{
     AuthorityMessage, BridgeFrame, BridgeRecoveryAnswer, BridgeRecoveryOutcome,
-    ForegroundErrorCode, RootAuthorityScope, RootBindIntent,
+    ForegroundErrorCode, RootAuthorityScope,
 };
 
 use crate::foreground::ForegroundError;
@@ -32,21 +30,10 @@ use crate::repository::foreground::{ForegroundClassification, PersistedForegroun
 
 use super::authority::AuthorityTable;
 
-/// A prepare that has been reserved but whose install has not been committed.
-#[derive(Clone, Debug)]
-struct PendingPrepare {
-    root_id: String,
-    client_run_id: String,
-    scope_key: String,
-    intent: RootBindIntent,
-    scope: RootAuthorityScope,
-}
-
-/// The daemon's bridge state: the authority table plus the prepares it owes answers to.
+/// The daemon's bridge state: the authority table plus whether admission is open.
 #[derive(Debug)]
 pub struct ForegroundBridge {
     authority: AuthorityTable,
-    pending: HashMap<String, PendingPrepare>,
     /// Set once the bridge descriptor reaches EOF.
     ///
     /// Admission closes on EOF and stays closed: the guardian is the only thing that
@@ -59,7 +46,6 @@ impl ForegroundBridge {
     pub fn new(generation: impl Into<String>) -> Self {
         Self {
             authority: AuthorityTable::new(generation),
-            pending: HashMap::new(),
             closed: false,
         }
     }
@@ -154,8 +140,7 @@ impl ForegroundBridge {
         // Answering here rather than refusing keeps the ledger-only path (an attach
         // authenticated by the guardian's authorization but with no foreground exchange)
         // working instead of turning an absent feature into an error.
-        let Some((owner, _scope_key, binding_epoch, _seq)) =
-            self.authority.installed_identity(root)
+        let Some((owner, _scope_key, binding_epoch)) = self.authority.installed_identity(root)
         else {
             return Ok(());
         };
@@ -188,13 +173,13 @@ impl ForegroundBridge {
 
     /// Handles one frame from the guardian.
     ///
-    /// Returns the frame to send back, if any. A frame this side does not answer
-    /// (a `Challenge`, which only the daemon sends) yields `None` rather than a guess.
+    /// Returns the frame to send back, if any. Only an `Authority(Install)` frame is
+    /// answered; the one-way notifications yield `None` rather than a guessed reply.
     ///
-    /// `repository` is written here rather than by the caller because the commit must
-    /// happen between "the install validated" and "the guardian is told it committed".
-    /// Splitting those across two calls would create exactly the window where the
-    /// guardian believes a root is managed and the daemon's rows disagree.
+    /// `repository` is written here rather than by the caller because the classification
+    /// must happen between "the install validated" and "the guardian is told it
+    /// committed". Splitting those across two calls would create exactly the window
+    /// where the guardian believes a root is managed and the daemon's rows disagree.
     pub fn handle(
         &mut self,
         frame: BridgeFrame,
@@ -207,78 +192,42 @@ impl ForegroundBridge {
             return deny(frame, ForegroundErrorCode::AuthorityDenied);
         }
         match frame {
-            BridgeFrame::Prepare {
-                nonce,
-                root_id,
-                client_run_id,
-                scope_key,
-                generation,
-                requested_seq,
-                intent,
-                scope,
-            } => Some(self.prepare(
-                nonce,
-                root_id,
-                client_run_id,
-                scope_key,
-                generation,
-                requested_seq,
-                intent,
-                scope,
-                now,
-            )),
             BridgeFrame::Authority(AuthorityMessage::Install {
                 stamp,
                 authorization,
-            }) => Some(
-                match self.authority.apply(
-                    &AuthorityMessage::Install {
-                        stamp: stamp.clone(),
-                        authorization: authorization.clone(),
-                    },
-                    now,
-                ) {
-                    Ok(()) => match self.commit(repository, &stamp.root_id, stamp.binding_epoch) {
-                        Ok(()) => {
-                            self.pending.remove(&stamp.challenge_nonce);
-                            BridgeFrame::Committed {
-                                nonce: stamp.challenge_nonce.clone(),
-                                root_id: stamp.root_id.clone(),
-                                binding_epoch: stamp.binding_epoch,
-                            }
-                        }
-                        Err(error) => BridgeFrame::Denied {
-                            nonce: stamp.challenge_nonce.clone(),
-                            root_id: stamp.root_id.clone(),
-                            code: code_of(&error),
+            }) => {
+                // Capture the previous in-memory entry before mutating the table so a
+                // denied classification step (for example `RecoveryOnly` on an unknown
+                // root) cannot leave a phantom or overwritten authority behind.
+                let previous = self.authority.snapshot_entry(&stamp.root_id);
+                let result = self
+                    .authority
+                    .apply(
+                        &AuthorityMessage::Install {
+                            stamp: stamp.clone(),
+                            authorization: authorization.clone(),
                         },
-                    },
-                    Err(error) => BridgeFrame::Denied {
-                        nonce: stamp.challenge_nonce.clone(),
-                        root_id: stamp.root_id.clone(),
-                        code: code_of(&error),
-                    },
-                },
-            ),
-            // A renewal changes admission, not the persisted identity, so the daemon
-            // answers it with a frame rather than a write: the guardian waits on one,
-            // and both halves of the answer carry the challenge nonce so a reply can be
-            // matched to the round trip that asked for it.
-            BridgeFrame::Authority(message @ AuthorityMessage::Renew { .. }) => {
-                let AuthorityMessage::Renew { stamp } = &message else {
-                    unreachable!("matched a Renew above")
-                };
-                Some(match self.authority.apply(&message, now) {
-                    Ok(()) => {
-                        self.pending.remove(&stamp.challenge_nonce);
-                        BridgeFrame::Committed {
-                            nonce: stamp.challenge_nonce.clone(),
-                            root_id: stamp.root_id.clone(),
-                            binding_epoch: stamp.binding_epoch,
+                        now,
+                    )
+                    .and_then(|()| {
+                        let classified = self.record_classification(
+                            repository,
+                            &stamp.root_id,
+                            stamp.authority_scope,
+                        );
+                        if classified.is_err() {
+                            self.authority.restore_entry(&stamp.root_id, previous);
                         }
-                    }
+                        classified
+                    });
+                Some(match result {
+                    Ok(()) => BridgeFrame::Committed {
+                        nonce: stamp.nonce.clone(),
+                        root_id: stamp.root_id.clone(),
+                        binding_epoch: stamp.binding_epoch,
+                    },
                     Err(error) => BridgeFrame::Denied {
-                        nonce: stamp.challenge_nonce.clone(),
+                        nonce: stamp.nonce.clone(),
                         root_id: stamp.root_id.clone(),
                         code: code_of(&error),
                     },
@@ -286,14 +235,14 @@ impl ForegroundBridge {
             }
             // One-way notifications: the guardian does not read a reply for these
             // frames. Answering a rejection would leave an unread frame on the stream
-            // and desynchronize the next Prepare/Install round trip, so the refusal is
-            // logged instead. A revoked root also keeps its persisted classification so
-            // the next start can still explain it.
+            // and desynchronize the next install round trip, so the refusal is logged
+            // instead. A revoked root also keeps its persisted classification so the
+            // next start can still explain it.
             BridgeFrame::Authority(message @ AuthorityMessage::RevokeOwner { .. })
             | BridgeFrame::Authority(message @ AuthorityMessage::Drain { .. }) => {
                 if let Err(error) = self.authority.apply(&message, now) {
                     tracing::warn!(
-                        root_id = root_of(&message).unwrap_or(""),
+                        owner = owner_of(&message).unwrap_or(""),
                         ?error,
                         "daemon rejected a one-way authority notification; suppressing reply frame"
                     );
@@ -302,10 +251,7 @@ impl ForegroundBridge {
             }
             // The daemon sends these; a guardian echoing one is confused, and silence
             // is the honest reply.
-            BridgeFrame::Challenge { .. }
-            | BridgeFrame::Committed { .. }
-            | BridgeFrame::Denied { .. }
-            | BridgeFrame::Refused { .. } => None,
+            BridgeFrame::Committed { .. } | BridgeFrame::Denied { .. } => None,
             // A recovery is answered by the coordinator, not here: the prepare half
             // needs the in-memory confirmation table, which only the coordinator owns,
             // and reaching it from inside this lock would re-enter the repository.
@@ -322,126 +268,30 @@ impl ForegroundBridge {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare(
-        &mut self,
-        nonce: String,
-        root_id: String,
-        client_run_id: String,
-        scope_key: String,
-        generation: String,
-        requested_seq: u64,
-        intent: RootBindIntent,
-        scope: RootAuthorityScope,
-        now: Instant,
-    ) -> BridgeFrame {
-        if generation != self.authority.generation() {
-            return BridgeFrame::Denied {
-                nonce,
-                root_id,
-                code: ForegroundErrorCode::StaleAttempt,
-            };
-        }
-        if let Err(error) = self.authority.reserve(&intent, &root_id, &client_run_id) {
-            return BridgeFrame::Denied {
-                nonce,
-                root_id,
-                code: code_of(&error),
-            };
-        }
-        // The sequence is the higher of what the guardian believes it has issued and
-        // what this daemon's tombstones allow. Taking the max is what makes a
-        // revocation that happened while the prepare was in flight stick.
-        let seq = requested_seq.max(self.authority.next_authority_seq(&root_id));
-        if self
-            .authority
-            .issue_challenge(nonce.clone(), &root_id, seq, now)
-            .is_none()
-        {
-            // A tombstone at or above `seq` means this root was revoked and the
-            // guardian has not noticed. Asking it to validate is pointless.
-            self.authority
-                .abandon_reservation(&root_id, &intent.operation_id);
-            return BridgeFrame::Denied {
-                nonce,
-                root_id,
-                code: ForegroundErrorCode::AuthorityDenied,
-            };
-        }
-        self.pending.insert(
-            nonce.clone(),
-            PendingPrepare {
-                root_id: root_id.clone(),
-                client_run_id,
-                scope_key,
-                intent,
-                scope,
-            },
-        );
-        BridgeFrame::Challenge {
-            nonce,
-            root_id,
-            authority_seq: seq,
-        }
-    }
-
     /// Writes the managed classification for a root whose authority just installed.
     ///
     /// The row is what makes the exemption outlive the process: the next daemon starts
     /// from "this root is a managed container", not from a request it cannot verify.
-    fn commit(
-        &mut self,
+    ///
+    /// A ledger-only install (no task row yet) is not an error: the guardian authorizes
+    /// a root *before* the host attaches and the daemon creates the task, and the attach
+    /// that creates exactly that root writes the row through
+    /// [`Self::classify_installed_root`]. A recovery-scope install classifies nothing:
+    /// it is issued for a root that already has a row, and rewriting it would be the
+    /// ownership it is defined not to have.
+    fn record_classification(
+        &self,
         repository: &mut RuntimeRepository,
         root_id: &str,
-        binding_epoch: u64,
+        scope: RootAuthorityScope,
     ) -> Result<(), ForegroundError> {
-        let Some(pending) = self
-            .pending
-            .values()
-            .find(|pending| pending.root_id == root_id)
-            .cloned()
-        else {
-            // An install with no prepare behind it: the challenge covered a root this
-            // side never reserved, so there is nothing to classify.
-            return Err(ForegroundError::RecoveryAuthorityMissing);
-        };
-        let root = root_id
-            .parse()
-            .map_err(|_| ForegroundError::CorruptBinding)?;
-        // The install must complete the reservation that asked for it, and the check has
-        // to happen *before* the row is written: classifying first would leave a managed
-        // container persisted under authority that was never issued for it.
-        //
-        // Both sides were validated separately (the guardian checked the intent's scope,
-        // the daemon checked the stamp's), so the join is where a disagreement surfaces.
-        let matches_prepare = self.authority.installed_identity(root_id).is_some_and(
-            |(owner, scope_key, epoch, _)| {
-                owner == pending.client_run_id
-                    && scope_key == pending.scope_key
-                    && epoch == binding_epoch
-            },
-        );
-        if !matches_prepare {
-            return Err(ForegroundError::AuthorityDenied);
-        }
-        // The reservation must still be about the same conversation. The install frame
-        // carries no workspace or thread key, so this is the only place the pair can be
-        // joined: a commit for a re-pointed operation would classify one conversation's
-        // root using another's intent.
-        if !self.authority.reservation_matches(root_id, &pending.intent) {
-            return Err(ForegroundError::OperationConflict);
-        }
-        // `Business` is the only scope that may create a managed container: a
-        // `RecoveryOnly` authorization can inspect and stop, never own.
-        //
-        // A recovery install therefore classifies nothing. It is issued for a root
-        // that already has a row (the conversation being repaired), and letting it
-        // rewrite the classification would be the ownership it is defined not to have.
-        // The row is checked, not written, so a recovery scope for an unknown root is
-        // refused rather than silently creating state.
-        if pending.scope != RootAuthorityScope::Business {
+        if scope != RootAuthorityScope::Business {
             if repository
-                .persisted_foreground_root(&root)
+                .persisted_foreground_root(
+                    &root_id
+                        .parse()
+                        .map_err(|_| ForegroundError::CorruptBinding)?,
+                )
                 .map_err(|_| ForegroundError::CorruptBinding)?
                 .is_none()
             {
@@ -449,16 +299,28 @@ impl ForegroundBridge {
             }
             return Ok(());
         }
-        // A managed root is authorized during the guardian's prepare/commit exchange,
-        // which runs *before* the host attaches and the daemon creates the task. The
-        // row references `tasks(id)`, so writing it now would fail the foreign key on
-        // a root that is merely early rather than wrong. The classification is not
-        // lost: the installed authority (owner, scope, binding epoch) stays in memory,
-        // and the attach that creates this exact root writes the row from it.
+        let Some((owner, _scope_key, binding_epoch)) = self.authority.installed_identity(root_id)
+        else {
+            return Ok(());
+        };
+        let root: TaskId = root_id
+            .parse()
+            .map_err(|_| ForegroundError::CorruptBinding)?;
         if !repository
             .task_exists(&root)
             .map_err(|_| ForegroundError::CorruptBinding)?
         {
+            // The root is merely early, not wrong: the attach will create the task and
+            // call `classify_installed_root`, which reads the same in-memory identity.
+            return Ok(());
+        }
+        if repository
+            .persisted_foreground_root(&root)
+            .map_err(|_| ForegroundError::CorruptBinding)?
+            .is_some()
+        {
+            // A re-install by the same owner must not reset a live conversation's driver
+            // epoch or admission: those describe a running driver, not the authority.
             return Ok(());
         }
         repository
@@ -471,43 +333,39 @@ impl ForegroundBridge {
                 // present it. Recording 1 here would make the first real bind look
                 // like an unproven takeover of a driver that never existed.
                 driver_epoch: 0,
-                owner_client_id: Some(pending.client_run_id.clone()),
+                owner_client_id: Some(owner),
                 // The install authorizes the owner but admits no work yet: the driver
-                // bind (Task 6) is what opens admission for an attempt.
+                // bind is what opens admission for an attempt.
                 admission: crate::repository::foreground::AdmissionState::Closed,
                 driver_bind_operation_id: None,
             })
-            .map_err(|_| ForegroundError::CorruptBinding)?;
-        Ok(())
+            .map_err(|_| ForegroundError::CorruptBinding)
     }
 
     /// The bridge descriptor reached EOF: close admission for every root.
     ///
-    /// Returns the roots whose admission closed so the caller can report them. The
-    /// tombstones are *not* written: a crashed guardian is not a decision to revoke,
-    /// and inventing one would permanently bar the user's conversation.
+    /// Returns the roots whose admission closed so the caller can report them. Nothing
+    /// is revoked: a crashed guardian is not a decision to revoke, and inventing one
+    /// would permanently bar the user's conversation. A reconnect re-installs whatever
+    /// the guardian still vouches for, which the install is idempotent about.
     pub fn bridge_eof(&mut self) -> Vec<String> {
+        let closed = self.authority.authorized_roots();
         self.closed = true;
-        let reserved = self.authority.abandon_dead_bridge_reservations();
-        let _ = reserved;
-        self.pending.clear();
         self.authority.close_all_admission();
-        Vec::new()
+        closed
     }
 
-    /// A newly accepted bridge invalidates every challenge from the previous one.
+    /// A newly accepted bridge reopens admission; authorities are re-installed by the
+    /// guardian rather than inherited, so nothing else changes here.
     pub fn bridge_reconnected(&mut self) {
         self.closed = false;
-        self.authority.bridge_connected();
     }
 }
 
-fn root_of(message: &AuthorityMessage) -> Option<&str> {
+fn owner_of(message: &AuthorityMessage) -> Option<&str> {
     match message {
-        AuthorityMessage::Install { stamp, .. } | AuthorityMessage::Renew { stamp } => {
-            Some(stamp.root_id.as_str())
-        }
-        AuthorityMessage::RevokeOwner { .. } | AuthorityMessage::Drain { .. } => None,
+        AuthorityMessage::RevokeOwner { owner, .. } => Some(owner.as_str()),
+        AuthorityMessage::Install { .. } | AuthorityMessage::Drain { .. } => None,
     }
 }
 
@@ -569,17 +427,13 @@ pub fn code_of(error: &ForegroundError) -> ForegroundErrorCode {
 /// Denies a frame that cannot be answered, preserving its nonce when it has one.
 fn deny(frame: BridgeFrame, code: ForegroundErrorCode) -> Option<BridgeFrame> {
     match frame {
-        BridgeFrame::Prepare { nonce, root_id, .. } => Some(BridgeFrame::Denied {
-            nonce,
-            root_id,
-            code,
-        }),
-        BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. })
-        | BridgeFrame::Authority(AuthorityMessage::Renew { stamp }) => Some(BridgeFrame::Denied {
-            nonce: stamp.challenge_nonce.clone(),
-            root_id: stamp.root_id.clone(),
-            code,
-        }),
+        BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. }) => {
+            Some(BridgeFrame::Denied {
+                nonce: stamp.nonce.clone(),
+                root_id: stamp.root_id.clone(),
+                code,
+            })
+        }
         _ => None,
     }
 }
@@ -589,47 +443,43 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use yi_agent_lifecycle::foreground::{AuthorityStamp, SecretCapability};
+    use yi_agent_lifecycle::types::RootAuthorization;
 
     /// Fixed UUIDs: ids cross the bridge as strings but they are task ids, so a test
     /// that invented a readable name would not exercise the same parsing path.
     const ROOT: &str = "3f1d9c2e-5b7a-4c81-9d6e-2a4f7c0b8e11";
     const SESSION: &str = "8c2b6d1f-4a3e-4f57-8b90-6d2e1c5a7f33";
 
-    fn intent(operation: &str, workspace: &str) -> RootBindIntent {
-        RootBindIntent {
-            operation_id: operation.into(),
-            thread_key: "thread:a".into(),
-            workspace: workspace.into(),
-            extra_roots: vec![],
-            previous_root_capability: None,
-        }
-    }
-
-    fn stamp(nonce: &str, root: &str, seq: u64, epoch: u64) -> AuthorityStamp {
+    fn stamp(nonce: &str, root: &str, owner: &str, epoch: u64) -> AuthorityStamp {
         AuthorityStamp {
             scope_key: "scope".into(),
             generation: "gen-1".into(),
-            owner: "run-1".into(),
+            owner: owner.into(),
             root_id: root.into(),
             binding_epoch: epoch,
-            authority_seq: seq,
-            challenge_nonce: nonce.into(),
+            nonce: nonce.into(),
             remaining_lease_ms: 30_000,
             authority_scope: RootAuthorityScope::Business,
+            workspace: std::path::PathBuf::from("/tmp/ws"),
         }
     }
 
-    fn prepare_frame(nonce: &str, root: &str, operation: &str) -> BridgeFrame {
-        BridgeFrame::Prepare {
-            nonce: nonce.into(),
-            root_id: root.into(),
-            client_run_id: "run-1".into(),
+    fn authorization(root: &str, owner: &str, capability: &str) -> RootAuthorization {
+        RootAuthorization {
             scope_key: "scope".into(),
-            generation: "gen-1".into(),
-            requested_seq: 1,
-            intent: intent(operation, "/tmp/ws"),
-            scope: RootAuthorityScope::Business,
+            daemon_instance_id: "gen-1".into(),
+            client_run_id: owner.into(),
+            root_id: root.into(),
+            capability: capability.into(),
         }
+    }
+
+    /// The one frame the guardian now sends to authorize a root.
+    fn install_frame(nonce: &str, root: &str, owner: &str) -> BridgeFrame {
+        BridgeFrame::Authority(AuthorityMessage::Install {
+            stamp: stamp(nonce, root, owner, 1),
+            authorization: Box::new(authorization(root, owner, "cap-1")),
+        })
     }
 
     fn repository() -> (tempfile::TempDir, RuntimeRepository) {
@@ -638,54 +488,11 @@ mod tests {
         // `foreground_root_state` references `tasks`, so a root the bridge classifies
         // has to be a root the daemon actually created. Seeding one here keeps the
         // test honest about that foreign key instead of disabling it.
-        let task = seed_root(&mut repository);
-        assert_eq!(task.to_string(), ROOT);
-        (dir, repository)
-    }
-
-    fn seed_root(repository: &mut RuntimeRepository) -> yi_agent_core::subagent::task::TaskId {
-        let task: yi_agent_core::subagent::task::TaskId = ROOT.parse().unwrap();
+        let task: TaskId = ROOT.parse().unwrap();
         repository
             .create_task(&task, &SESSION.parse().unwrap(), r#"{"state":"running"}"#)
             .unwrap();
-        task
-    }
-
-    fn install_frame(nonce: &str, root: &str, seq: u64) -> BridgeFrame {
-        BridgeFrame::Authority(AuthorityMessage::Install {
-            stamp: stamp(nonce, root, seq, 1),
-            authorization: yi_agent_lifecycle::types::RootAuthorization {
-                scope_key: "scope".into(),
-                daemon_instance_id: "gen-1".into(),
-                client_run_id: "run-1".into(),
-                root_id: root.into(),
-                capability: SecretCapability::new("cap-1").expose().to_string(),
-            },
-        })
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_a_prepare_is_answered_with_a_challenge_not_an_install() {
-        let (_dir, mut repo) = repository();
-        let mut bridge = ForegroundBridge::new("gen-1");
-        let answer = bridge
-            .handle(prepare_frame("n1", ROOT, "op-1"), &mut repo, Instant::now())
-            .unwrap();
-        // Nothing is authorized by a prepare: the daemon must be the one to start the
-        // clock, so its answer is a question.
-        match answer {
-            BridgeFrame::Challenge {
-                nonce,
-                root_id,
-                authority_seq,
-            } => {
-                assert_eq!(nonce, "n1");
-                assert_eq!(root_id, ROOT);
-                assert_eq!(authority_seq, 1);
-            }
-            other => panic!("unexpected answer: {other:?}"),
-        }
-        assert!(!bridge.admits(ROOT, "run-1", Instant::now()));
+        (dir, repository)
     }
 
     #[test]
@@ -693,9 +500,8 @@ mod tests {
         let (_dir, mut repo) = repository();
         let mut bridge = ForegroundBridge::new("gen-1");
         let now = Instant::now();
-        bridge.handle(prepare_frame("n1", ROOT, "op-1"), &mut repo, now);
         let answer = bridge
-            .handle(install_frame("n1", ROOT, 1), &mut repo, now)
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
             .unwrap();
         match answer {
             BridgeFrame::Committed {
@@ -712,35 +518,88 @@ mod tests {
         // The commit is what a restart reads back, not a request.
         let row = repo
             .persisted_foreground_root(&ROOT.parse().unwrap())
-            .unwrap();
-        let row = row.expect("the install must persist the root");
+            .unwrap()
+            .expect("the install must persist the root");
         assert_eq!(row.classification, ForegroundClassification::Managed);
         assert_eq!(row.owner_client_id.as_deref(), Some("run-1"));
+        // The install authorizes the owner but admits no work: the driver bind does.
+        assert_eq!(row.driver_epoch, 0);
     }
 
+    /// The defect this refactor exists for: the same client authorizing twice must be
+    /// answered `Committed`, not `StaleAttempt`.
     #[test]
-    fn foreground_root_lifecycle_an_install_without_a_prepare_is_denied() {
+    fn foreground_root_lifecycle_the_same_owner_reinstalls_without_a_refusal() {
         let (_dir, mut repo) = repository();
         let mut bridge = ForegroundBridge::new("gen-1");
-        let answer = bridge
-            .handle(install_frame("n1", ROOT, 1), &mut repo, Instant::now())
-            .unwrap();
-        // No challenge exists, so the stamp cannot name one that covers it.
-        match answer {
-            BridgeFrame::Denied { code, .. } => {
-                assert_eq!(code, ForegroundErrorCode::AuthorityDenied)
+        let now = Instant::now();
+        for _ in 0..2 {
+            match bridge
+                .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+                .unwrap()
+            {
+                BridgeFrame::Committed { binding_epoch, .. } => assert_eq!(binding_epoch, 1),
+                other => panic!("a retry by the same owner must commit, got {other:?}"),
             }
-            other => panic!("unexpected answer: {other:?}"),
         }
     }
 
+    /// A re-install must not reset a live driver's epoch or admission: those describe a
+    /// running driver, not the authority that admitted it.
     #[test]
-    fn foreground_root_lifecycle_a_prepare_from_another_generation_is_denied() {
+    fn foreground_root_lifecycle_a_reinstall_preserves_the_persisted_binding() {
         let (_dir, mut repo) = repository();
         let mut bridge = ForegroundBridge::new("gen-1");
-        let mut frame = prepare_frame("n1", ROOT, "op-1");
-        if let BridgeFrame::Prepare { generation, .. } = &mut frame {
-            *generation = "gen-2".into();
+        let now = Instant::now();
+        bridge
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        let root: TaskId = ROOT.parse().unwrap();
+        let bound = repo
+            .bind_foreground_driver(&root, "run-1", 1, "bind-1")
+            .unwrap();
+        assert_eq!(bound.driver_epoch, 1);
+        bridge
+            .handle(install_frame("n2", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        let row = repo.persisted_foreground_root(&root).unwrap().unwrap();
+        assert_eq!(row.driver_epoch, 1, "the live driver keeps its epoch");
+        assert_eq!(row.driver_bind_operation_id.as_deref(), Some("bind-1"));
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_a_second_owner_is_denied_while_the_first_is_live() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        bridge
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        match bridge
+            .handle(install_frame("n2", ROOT, "run-2"), &mut repo, now)
+            .unwrap()
+        {
+            BridgeFrame::Denied {
+                nonce,
+                root_id,
+                code,
+            } => {
+                assert_eq!((nonce.as_str(), root_id.as_str()), ("n2", ROOT));
+                assert_eq!(code, ForegroundErrorCode::AuthorityDenied);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+        assert!(bridge.admits(ROOT, "run-1", now));
+        assert!(!bridge.admits(ROOT, "run-2", now));
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_an_install_from_another_generation_is_stale() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let mut frame = install_frame("n1", ROOT, "run-1");
+        if let BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. }) = &mut frame {
+            stamp.generation = "gen-2".into();
         }
         match bridge.handle(frame, &mut repo, Instant::now()).unwrap() {
             BridgeFrame::Denied { code, .. } => {
@@ -751,178 +610,302 @@ mod tests {
     }
 
     #[test]
-    fn foreground_root_lifecycle_a_revocation_refuses_a_later_install_at_the_same_sequence() {
+    fn foreground_root_lifecycle_an_install_past_its_lease_is_refused() {
         let (_dir, mut repo) = repository();
         let mut bridge = ForegroundBridge::new("gen-1");
-        let now = Instant::now();
-        bridge.handle(prepare_frame("n1", ROOT, "op-1"), &mut repo, now);
-        bridge.handle(install_frame("n1", ROOT, 1), &mut repo, now);
-        // The owner leaves; the guardian withdraws at sequence 2.
-        bridge.handle(
-            BridgeFrame::Authority(AuthorityMessage::RevokeOwner {
-                owner: "run-1".into(),
-                generation: "gen-1".into(),
-                authority_seq: 2,
-            }),
-            &mut repo,
-            now,
-        );
-        assert!(!bridge.admits(ROOT, "run-1", now));
-        // A renewal that was already queued at the old sequence must not resurrect it.
-        bridge.handle(
-            BridgeFrame::Authority(AuthorityMessage::Renew {
-                stamp: stamp("n1", ROOT, 1, 1),
-            }),
-            &mut repo,
-            now,
-        );
-        assert!(!bridge.admits(ROOT, "run-1", now));
-        // And a fresh prepare starts above the tombstone rather than reusing it.
-        match bridge
-            .handle(prepare_frame("n2", ROOT, "op-2"), &mut repo, now)
-            .unwrap()
-        {
-            BridgeFrame::Challenge { authority_seq, .. } => assert_eq!(authority_seq, 3),
-            other => panic!("unexpected answer: {other:?}"),
+        let mut frame = install_frame("n1", ROOT, "run-1");
+        if let BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. }) = &mut frame {
+            stamp.remaining_lease_ms = 0;
         }
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_bridge_eof_closes_admission_without_tombstoning() {
-        let (_dir, mut repo) = repository();
-        let mut bridge = ForegroundBridge::new("gen-1");
-        let now = Instant::now();
-        bridge.handle(prepare_frame("n1", ROOT, "op-1"), &mut repo, now);
-        bridge.handle(install_frame("n1", ROOT, 1), &mut repo, now);
-        assert!(bridge.admits(ROOT, "run-1", now));
-        bridge.bridge_eof();
-        assert!(bridge.is_closed());
-        assert!(!bridge.admits(ROOT, "run-1", now));
-        // No tombstone: a crashed guardian must not permanently bar the root, so a
-        // reconnected bridge can authorize it again at the same sequence.
-        bridge.bridge_reconnected();
-        match bridge
-            .handle(prepare_frame("n2", ROOT, "op-2"), &mut repo, now)
-            .unwrap()
-        {
-            BridgeFrame::Challenge { authority_seq, .. } => assert_eq!(authority_seq, 1),
-            other => panic!("unexpected answer: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn renew_replies_with_committed_on_success_and_denied_with_nonce_on_failure() {
-        let (_dir, mut repo) = repository();
-        let mut bridge = ForegroundBridge::new("gen-1");
-        let now = Instant::now();
-
-        // Renewing an uninstalled root must return Denied carrying the stamp's
-        // challenge_nonce: the guardian correlates the reply by that nonce, so an
-        // empty one is indistinguishable from "no reply at all".
-        let answer = bridge.handle(
-            BridgeFrame::Authority(AuthorityMessage::Renew {
-                stamp: stamp("nonce-renew-fail", ROOT, 1, 1),
-            }),
-            &mut repo,
-            now,
-        );
-        assert!(matches!(
-            answer,
-            Some(BridgeFrame::Denied { ref nonce, ref root_id, .. })
-                if nonce == "nonce-renew-fail" && root_id == ROOT
-        ));
-
-        // Install first, then renew after a second prepare: Renew must return
-        // Committed with the matching nonce.
-        let seq1 = match bridge
-            .handle(prepare_frame("nonce-install", ROOT, "op-1"), &mut repo, now)
-            .unwrap()
-        {
-            BridgeFrame::Challenge { authority_seq, .. } => authority_seq,
-            other => panic!("expected Challenge, got {other:?}"),
-        };
-        assert!(matches!(
-            bridge.handle(install_frame("nonce-install", ROOT, seq1), &mut repo, now),
-            Some(BridgeFrame::Committed { ref nonce, binding_epoch: 1, .. })
-                if nonce == "nonce-install"
-        ));
-        let seq2 = match bridge
-            .handle(
-                prepare_frame("nonce-renew-ok", ROOT, "op-2"),
-                &mut repo,
-                now,
-            )
-            .unwrap()
-        {
-            BridgeFrame::Challenge { authority_seq, .. } => authority_seq,
-            other => panic!("expected Challenge, got {other:?}"),
-        };
-        let renew_answer = bridge.handle(
-            BridgeFrame::Authority(AuthorityMessage::Renew {
-                stamp: stamp("nonce-renew-ok", ROOT, seq2, 1),
-            }),
-            &mut repo,
-            now,
-        );
-        assert!(matches!(
-            renew_answer,
-            Some(BridgeFrame::Committed { ref nonce, binding_epoch: 1, .. })
-                if nonce == "nonce-renew-ok"
-        ));
-    }
-
-    #[test]
-    fn fire_and_forget_revoke_owner_and_drain_never_emit_reply_frames() {
-        let (_dir, mut repo) = repository();
-        let mut bridge = ForegroundBridge::new("gen-1");
-        let now = Instant::now();
-
-        // Even with a wrong generation (so `authority.apply` returns Err), no reply
-        // frame is emitted: the guardian does not read one for these frames, so a
-        // reply here would sit on the stream and desynchronize the next exchange.
-        let revoke_reply = bridge.handle(
-            BridgeFrame::Authority(AuthorityMessage::RevokeOwner {
-                owner: "run-1".into(),
-                generation: "wrong-gen".into(),
-                authority_seq: 1,
-            }),
-            &mut repo,
-            now,
-        );
-        assert!(revoke_reply.is_none());
-
-        let drain_reply = bridge.handle(
-            BridgeFrame::Authority(AuthorityMessage::Drain {
-                generation: "wrong-gen".into(),
-                authority_seq: 1,
-            }),
-            &mut repo,
-            now,
-        );
-        assert!(drain_reply.is_none());
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_a_late_install_past_the_lease_window_is_denied() {
-        let (_dir, mut repo) = repository();
-        let mut bridge = ForegroundBridge::new("gen-1");
-        let now = Instant::now();
-        bridge.handle(prepare_frame("n1", ROOT, "op-1"), &mut repo, now);
-        // Arriving after the lease the guardian reported would have expired: the
-        // deadline is the challenge's issue instant, not the receipt time.
-        let answer = bridge
-            .handle(
-                install_frame("n1", ROOT, 1),
-                &mut repo,
-                now + Duration::from_millis(30_001),
-            )
-            .unwrap();
-        match answer {
+        match bridge.handle(frame, &mut repo, Instant::now()).unwrap() {
             BridgeFrame::Denied { code, .. } => {
                 assert_eq!(code, ForegroundErrorCode::ConfirmationExpired)
             }
             other => panic!("unexpected answer: {other:?}"),
         }
+        assert!(bridge.authority().installed_identity(ROOT).is_none());
+    }
+
+    /// A recovery-scope install may only touch a root that already has a row: it is
+    /// issued for a conversation being repaired, and inventing one would be ownership.
+    #[test]
+    fn foreground_root_lifecycle_a_recovery_install_for_an_unknown_root_is_refused() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let mut frame = install_frame("n1", ROOT, "run-1");
+        if let BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. }) = &mut frame {
+            stamp.authority_scope = RootAuthorityScope::RecoveryOnly;
+        }
+        match bridge.handle(frame, &mut repo, Instant::now()).unwrap() {
+            BridgeFrame::Denied { code, .. } => {
+                assert_eq!(code, ForegroundErrorCode::RecoveryAuthorityMissing)
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+        // A denied install must roll back its in-memory entry rather than leaving a
+        // phantom authority behind for a root the daemon refused to admit.
+        assert!(
+            bridge.authority().installed_identity(ROOT).is_none(),
+            "refused recovery install must not leave an authority entry in memory"
+        );
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_a_recovery_install_leaves_the_row_alone() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        bridge
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        let root: TaskId = ROOT.parse().unwrap();
+        let before = repo.persisted_foreground_root(&root).unwrap().unwrap();
+
+        let mut frame = install_frame("n2", ROOT, "run-1");
+        if let BridgeFrame::Authority(AuthorityMessage::Install { stamp, .. }) = &mut frame {
+            stamp.authority_scope = RootAuthorityScope::RecoveryOnly;
+        }
+        assert!(matches!(
+            bridge.handle(frame, &mut repo, now),
+            Some(BridgeFrame::Committed { .. })
+        ));
+        let after = repo.persisted_foreground_root(&root).unwrap().unwrap();
+        assert_eq!(
+            before, after,
+            "a recovery install rewrites no classification"
+        );
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_an_install_for_a_root_without_a_task_defers_classification() {
+        // The guardian authorizes a root *before* the attach creates the task, so the
+        // install must commit without a row rather than failing the foreign key.
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = RuntimeRepository::open(dir.path().join("runtime.sqlite")).unwrap();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        assert!(matches!(
+            bridge.handle(
+                install_frame("n1", ROOT, "run-1"),
+                &mut repo,
+                Instant::now()
+            ),
+            Some(BridgeFrame::Committed { .. })
+        ));
+        assert!(
+            repo.persisted_foreground_root(&ROOT.parse().unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// `classify_installed_root` is the other half: the attach that creates exactly the
+    /// authorized root writes the row the install deferred.
+    #[test]
+    fn foreground_root_lifecycle_the_attach_classifies_a_deferred_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = RuntimeRepository::open(dir.path().join("runtime.sqlite")).unwrap();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        assert!(matches!(
+            bridge.handle(
+                install_frame("n1", ROOT, "run-1"),
+                &mut repo,
+                Instant::now()
+            ),
+            Some(BridgeFrame::Committed { .. })
+        ));
+        let root: TaskId = ROOT.parse().unwrap();
+        repo.create_task(&root, &SESSION.parse().unwrap(), r#"{"state":"running"}"#)
+            .unwrap();
+        bridge.classify_installed_root(&mut repo, ROOT).unwrap();
+        let row = repo.persisted_foreground_root(&root).unwrap().unwrap();
+        assert_eq!(row.classification, ForegroundClassification::Managed);
+        assert_eq!(row.owner_client_id.as_deref(), Some("run-1"));
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_an_install_carries_the_workspace_for_the_attach_gate() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        bridge
+            .handle(
+                install_frame("n1", ROOT, "run-1"),
+                &mut repo,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.reservation_workspace_for(ROOT),
+            Some(std::path::Path::new("/tmp/ws"))
+        );
+        assert_eq!(bridge.reservation_workspace_for("unknown"), None);
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_revoke_owner_drops_the_authority_silently() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        bridge
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        assert!(bridge.admits(ROOT, "run-1", now));
+        // One-way: the guardian reads no reply, so a reply here would sit on the stream
+        // and desynchronize the next exchange.
+        let reply = bridge.handle(
+            BridgeFrame::Authority(AuthorityMessage::RevokeOwner {
+                owner: "run-1".into(),
+                generation: "gen-1".into(),
+            }),
+            &mut repo,
+            now,
+        );
+        assert!(reply.is_none());
         assert!(!bridge.admits(ROOT, "run-1", now));
+        // The durable classification survives: a revocation is not a reason to stop
+        // explaining the root on the next start.
+        assert!(
+            repo.persisted_foreground_root(&ROOT.parse().unwrap())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_an_unknown_owner_revoke_changes_nothing() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        bridge
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        assert!(
+            bridge
+                .handle(
+                    BridgeFrame::Authority(AuthorityMessage::RevokeOwner {
+                        owner: "someone-else".into(),
+                        generation: "gen-1".into(),
+                    }),
+                    &mut repo,
+                    now,
+                )
+                .is_none()
+        );
+        assert!(bridge.admits(ROOT, "run-1", now));
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_drain_drops_every_authority_silently() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        bridge
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        let reply = bridge.handle(
+            BridgeFrame::Authority(AuthorityMessage::Drain {
+                generation: "gen-1".into(),
+            }),
+            &mut repo,
+            now,
+        );
+        assert!(reply.is_none());
+        assert!(bridge.authority().authorized_roots().is_empty());
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_bridge_eof_closes_admission_and_a_reinstall_reopens_it() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        bridge
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        assert!(bridge.admits(ROOT, "run-1", now));
+        let closed = bridge.bridge_eof();
+        assert_eq!(closed, vec![ROOT.to_string()]);
+        assert!(bridge.is_closed());
+        assert!(!bridge.admits(ROOT, "run-1", now));
+        // A frame from a guardian that is gone is refused, not applied.
+        assert!(matches!(
+            bridge.handle(install_frame("n2", ROOT, "run-1"), &mut repo, now),
+            Some(BridgeFrame::Denied {
+                code: ForegroundErrorCode::AuthorityDenied,
+                ..
+            })
+        ));
+        // Closing admission did not revoke the root: reconnecting re-installs at the same epoch.
+        bridge.bridge_reconnected();
+        assert!(matches!(
+            bridge.handle(install_frame("n3", ROOT, "run-1"), &mut repo, now),
+            Some(BridgeFrame::Committed {
+                binding_epoch: 1,
+                ..
+            })
+        ));
+        assert!(bridge.admits(ROOT, "run-1", now));
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_a_capability_must_match_the_installed_digest() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        bridge
+            .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
+            .unwrap();
+        assert!(bridge.presents_capability(ROOT, "run-1", "cap-1", now));
+        assert!(!bridge.presents_capability(ROOT, "run-1", "cap-2", now));
+        assert!(!bridge.presents_capability(ROOT, "run-2", "cap-1", now));
+        // A recovery-scope read must not be satisfied by a business capability.
+        assert!(!bridge.presents_recovery_capability(ROOT, "run-1", "cap-1", now));
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_the_daemon_sent_frames_are_never_answered() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        for frame in [
+            BridgeFrame::Committed {
+                nonce: "n1".into(),
+                root_id: ROOT.into(),
+                binding_epoch: 1,
+            },
+            BridgeFrame::Denied {
+                nonce: "n2".into(),
+                root_id: ROOT.into(),
+                code: ForegroundErrorCode::AuthorityDenied,
+            },
+        ] {
+            assert!(bridge.handle(frame, &mut repo, now).is_none());
+        }
+    }
+
+    /// The secret is only ever a digest here: the table must recognise a capability,
+    /// never be able to reproduce one.
+    #[test]
+    fn foreground_root_lifecycle_the_table_keeps_no_capability_it_could_replay() {
+        let (_dir, mut repo) = repository();
+        let mut bridge = ForegroundBridge::new("gen-1");
+        let now = Instant::now();
+        bridge
+            .handle(
+                BridgeFrame::Authority(AuthorityMessage::Install {
+                    stamp: stamp("n1", ROOT, "run-1", 1),
+                    authorization: Box::new(authorization(
+                        ROOT,
+                        "run-1",
+                        SecretCapability::new("cap-1").expose(),
+                    )),
+                }),
+                &mut repo,
+                now,
+            )
+            .unwrap();
+        let debug = format!("{:?}", bridge.authority());
+        assert!(
+            !debug.contains("cap-1"),
+            "debug output leaked the capability"
+        );
     }
 }

@@ -1652,30 +1652,17 @@ mod tests {
                 return;
             };
             let answer = match frame {
-                BridgeFrame::Prepare {
-                    nonce,
-                    root_id,
-                    requested_seq,
-                    ..
-                } => BridgeFrame::Challenge {
-                    nonce,
-                    root_id,
-                    authority_seq: requested_seq,
-                },
                 BridgeFrame::Authority(message) => {
                     let stamp = match &message {
                         yi_agent_lifecycle::foreground::AuthorityMessage::Install {
                             stamp, ..
-                        }
-                        | yi_agent_lifecycle::foreground::AuthorityMessage::Renew { stamp } => {
-                            stamp
-                        }
+                        } => stamp,
                         _ => return,
                     };
                     BridgeFrame::Committed {
-                        nonce: stamp.challenge_nonce.clone(),
+                        nonce: stamp.nonce.clone(),
                         root_id: stamp.root_id.clone(),
-                        binding_epoch: 1,
+                        binding_epoch: stamp.binding_epoch,
                     }
                 }
                 _ => return,
