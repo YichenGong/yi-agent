@@ -68,11 +68,19 @@ path = "junit.xml"
 #
 # 用 runner 的 test-group 把这几个二进制的测试串行，正是原注释期待的解法：
 # 一次只 fork 一个子进程，延迟回到几百毫秒，远低于预算。这不放宽任何断言。
+#
+# `yi-agent::managed_production_integration` 上同一症状复现（2026-11-28，
+# Mac mini / 14 核 / 64G，全量 `just ci`）：32 条里只有
+# `two_concurrent_prepares_yield_one_runtime` 红，报「the child produced no
+# frame within 89.999999875s」——START_BUDGET 是 90s，也就是子进程整整 90 秒
+# 没冒出一个帧。同一条测试单跑 3/3 通过（约 2.5s），整个二进制在本机与 mini
+# 上并跑都是 32/32 绿（15s）。所以红的是调度延迟，不是被测逻辑，与本组上面
+# 那段注释记录的成因完全一致。代价实测：该二进制串行 36s，比并跑多 21s。
 [test-groups.spawn-heavy]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = 'binary_id(yi-agent-supervisors::supervisor)'
+filter = 'binary_id(yi-agent-supervisors::supervisor) + binary_id(yi-agent::managed_production_integration)'
 test-group = 'spawn-heavy'
 
 # ---------------------------------------------------------------------------
