@@ -58,17 +58,17 @@ ci-push:
       LOGC="$HOME/ci-log/$CI_JOB_ID"
       echo "--- diag: nextest list 直跑 ---" | tee -a "$LOGC/diag.log"
       mkdir -p "$LOGC"
-      cd yi-agent-rs
       {
         echo "pwd=$(pwd)"
         echo "cargo=$(command -v cargo)"
         echo "nextest=$(command -v cargo-nextest)"
         echo "target_dir=${CARGO_TARGET_DIR:-unset}"
         echo "--- nextest list ---"
-        cargo nextest list -p yi-agent-app-server --all-features --profile ci
-        echo "--- list rc=$? ---"
-      } > "$LOGC/list.log" 2>&1
-      cd ..
+        cargo nextest list -p yi-agent-app-server --all-features --profile ci 2>&1 | head -5
+        echo "--- pipeline done ---"
+        cargo nextest list -p yi-agent-app-server --all-features --profile ci 2>/dev/null \
+          | awk -v c=yi-agent-app-server '$1 == c { print $2 }' | sort -u | wc -l
+      } > "$LOGC/list.log" 2>&1 || echo "diag block exited nonzero" >> "$LOGC/diag.log"
       head -20 "$LOGC/list.log" >> "$LOGC/diag.log" 2>&1
       run 1-ci just ci
       run 2-rel just release-targets-check
