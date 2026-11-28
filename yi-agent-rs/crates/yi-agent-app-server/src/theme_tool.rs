@@ -84,7 +84,7 @@ impl Tool for SetThemeTool {
     }
 
     fn description(&self) -> &str {
-        "Switch the desktop app's color theme. Use when the user asks to change between dark and light mode (e.g. \"switch to light mode\"). This changes only the app's appearance, not any project files."
+        "Switch the desktop app's color theme. Use when the user asks to change between auto (follow system), dark, and light mode (e.g. \"switch to light mode\" or \"follow system theme\"). This changes only the app's appearance, not any project files."
     }
 
     fn schema(&self) -> Value {
@@ -93,7 +93,7 @@ impl Tool for SetThemeTool {
             "properties": {
                 "theme": {
                     "type": "string",
-                    "enum": ["dark", "light"],
+                    "enum": ["auto", "dark", "light"],
                     "description": "The theme to apply."
                 }
             },
@@ -108,11 +108,12 @@ impl Tool for SetThemeTool {
         };
         let normalized = parsed.theme.trim().to_ascii_lowercase();
         let theme = match normalized.as_str() {
+            "auto" => Theme::Auto,
             "dark" => Theme::Dark,
             "light" => Theme::Light,
             other => {
                 return ToolResult::error(format!(
-                    "unsupported theme '{other}': expected 'dark' or 'light'"
+                    "unsupported theme '{other}': expected 'auto', 'dark' or 'light'"
                 ));
             }
         };
@@ -141,7 +142,8 @@ mod tests {
     async fn set_theme_writes_preferences_and_broadcasts() {
         let dir = tempfile::TempDir::new().unwrap();
         let handle = ThemeHandle::new(dir.path().to_path_buf());
-        assert_eq!(handle.current(), Theme::Dark);
+        // 没有 preferences.json 的新用户默认跟随系统。
+        assert_eq!(handle.current(), Theme::Auto);
         let mut rx = handle.subscribe();
 
         let tool = SetThemeTool::new(handle.clone());
@@ -154,6 +156,13 @@ mod tests {
         assert_eq!(handle.current(), Theme::Light);
         // 广播
         assert_eq!(rx.recv().await.unwrap(), Theme::Light);
+
+        // 显式切回「跟随系统」同样要落盘并广播。
+        let result = tool.call(serde_json::json!({"theme": "auto"})).await;
+        assert!(!result.is_error, "auto must be accepted");
+        assert_eq!(crate::settings_store::load(dir.path()), Theme::Auto);
+        assert_eq!(handle.current(), Theme::Auto);
+        assert_eq!(rx.recv().await.unwrap(), Theme::Auto);
     }
 
     #[tokio::test]
@@ -163,7 +172,7 @@ mod tests {
         let tool = SetThemeTool::new(handle.clone());
         let result = tool.call(serde_json::json!({"theme": "sepia"})).await;
         assert!(result.is_error, "unsupported theme must fail loudly");
-        assert_eq!(handle.current(), Theme::Dark);
+        assert_eq!(handle.current(), Theme::Auto);
         assert!(!crate::settings_store::preferences_path(dir.path()).exists());
     }
 
@@ -174,7 +183,9 @@ mod tests {
         assert_eq!(tool.name(), "set_theme");
         let schema = tool.schema();
         assert_eq!(schema["required"][0], "theme");
-        assert_eq!(schema["properties"]["theme"]["enum"][0], "dark");
-        assert_eq!(schema["properties"]["theme"]["enum"][1], "light");
+        assert_eq!(
+            schema["properties"]["theme"]["enum"],
+            serde_json::json!(["auto", "dark", "light"])
+        );
     }
 }

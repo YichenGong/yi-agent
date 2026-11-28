@@ -1529,7 +1529,7 @@ async fn ui_settings_read_and_write_round_trip() {
     h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
         .await;
     let v = read_response(&mut h, 2).await;
-    assert_eq!(v["result"]["theme"], "dark", "default before any write");
+    assert_eq!(v["result"]["theme"], "auto", "default before any write");
     assert_eq!(
         v["result"][crate::settings_store::WATCHMAN_KEY],
         true,
@@ -1546,10 +1546,21 @@ async fn ui_settings_read_and_write_round_trip() {
     let v = read_response(&mut h, 4).await;
     assert_eq!(v["result"]["theme"], "light");
 
-    // 落盘可被另一个进程读回
+    // 「跟随系统」也是可写入的合法值：显式选它必须与深浅色同样走通。
+    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/write","params":{"theme":"auto"}}"#)
+        .await;
+    let v = read_response(&mut h, 5).await;
+    assert_eq!(v["result"]["ok"], true);
+
+    h.send(r#"{"jsonrpc":"2.0","id":6,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 6).await;
+    assert_eq!(v["result"]["theme"], "auto", "auto must round-trip: {v}");
+
+    // 落盘可被另一个进程读回；最后一次写的是 auto，磁盘就该是 auto。
     assert_eq!(
         crate::settings_store::load(dir.path()),
-        crate::settings_store::Theme::Light
+        crate::settings_store::Theme::Auto
     );
     h.shutdown().await;
 }
@@ -1883,6 +1894,12 @@ async fn ui_settings_write_rejects_an_unknown_theme() {
     assert!(
         v.get("error").is_some(),
         "unsupported theme must be rejected"
+    );
+    // 报错要指名合法取值（含新增的 auto），否则客户端只能猜。
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("'auto', 'dark' or 'light'"),
+        "rejection must name every accepted value: {message}"
     );
     h.shutdown().await;
 }
