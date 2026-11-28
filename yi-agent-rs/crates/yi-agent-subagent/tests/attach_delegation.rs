@@ -2059,11 +2059,15 @@ fn session_spawn_always_available_unregistered_turn_close_failure_does_not_lock_
     let unanswered = Arc::new(AtomicUsize::new(0));
     // 被正常作答的登记帧数：证明 turn-2 真的走了登记这条路，而不是绕过了它。
     let answered = Arc::new(AtomicUsize::new(0));
+    // 第一回合登记失败后的补偿 `EndSessionTurn` 次数：证明客户端确实尝试了关闭，
+    // 而不是跳过发送只做本地关闭。
+    let compensating_closes = Arc::new(AtomicUsize::new(0));
 
     // 这条线程随测试结束自然收摊：临时目录删掉后，`accept` 报错即返回。
     let _server = {
         let unanswered = Arc::clone(&unanswered);
         let answered = Arc::clone(&answered);
+        let compensating_closes = Arc::clone(&compensating_closes);
         let workspace = dir.path().to_path_buf();
         let session_id = session_id.clone();
         let root_id = root_id.clone();
@@ -2123,6 +2127,7 @@ fn session_spawn_always_available_unregistered_turn_close_failure_does_not_lock_
                             // 拿到传输失败。比起“读到一半让客户端等满 30s 超时”，
                             // 这一样是 transport 失败，却不让整个测试套等半分钟。
                             "EndSessionTurn" if value["command"]["turn"]["turn_id"] == "turn-1" => {
+                                compensating_closes.fetch_add(1, Ordering::SeqCst);
                                 break;
                             }
                             "EndSessionTurn" => {
@@ -2238,6 +2243,10 @@ fn session_spawn_always_available_unregistered_turn_close_failure_does_not_lock_
         unanswered.load(Ordering::SeqCst) >= 1,
         "the registration frame must actually have reached the fake daemon"
     );
+    assert!(
+        compensating_closes.load(Ordering::SeqCst) >= 1,
+        "a failed registration must still attempt the compensating EndSessionTurn"
+    );
 
     // 第二回合：登记的失败并没有留下任何阻断状态，所以这次直接建立成功。
     match driver.prepare_turn("turn-2") {
@@ -2259,6 +2268,228 @@ fn session_spawn_always_available_unregistered_turn_close_failure_does_not_lock_
         answered.load(Ordering::SeqCst) >= 1,
         "the second turn must have gone through registration, not skipped it"
     );
+}
+
+/// `SessionHost::finish_turn` 的 `Ok(response)` 拒绝臂也不得阻断下一回合。
+///
+/// 旧实现里 `finish_turn` 有两条错误臂都会 latch `unclosed`：传输失败（上面几条
+/// 已测）与 daemon 活着但返回非 `SessionTurnClosed`（例如 `SessionDelegationRejected`）。
+/// 后者以前会永久毒化一个活着的 daemon 连接。本测试让假 daemon 对 `turn-1` 的
+/// `EndSessionTurn` 显式回复 `SessionDelegationRejected`，并验证：
+/// 1. `turn-1` 仍已本地关闭，不能再发写入；
+/// 2. 随后 `prepare_turn("turn-2")` 直接 `Ready`，不因上一回合被拒绝关闭而卡死。
+#[test]
+fn session_spawn_always_available_rejected_close_does_not_block_next_prepare() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let socket = yi_agent_store::ipc::socket_path_for(dir.path()).expect("a socket path");
+    std::fs::create_dir_all(socket.parent().unwrap()).expect("the socket directory");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the fake daemon binds");
+
+    let session_id = "session-rejected-close".to_string();
+    let root_id = "root-rejected-close".to_string();
+    let rejected_closes = Arc::new(AtomicUsize::new(0));
+
+    let _server = {
+        let rejected_closes = Arc::clone(&rejected_closes);
+        let workspace = dir.path().to_path_buf();
+        let session_id = session_id.clone();
+        let root_id = root_id.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let Ok(cloned) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut control_request_id: Option<serde_json::Value> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    let fence = serde_json::json!({
+                        "root": { "session_id": session_id, "root_id": root_id },
+                        "generation": "1", "binding_epoch": 1, "driver_epoch": 1,
+                    });
+                    let reply = if let Some(kind) = value["command"]["type"].as_str() {
+                        let result = match kind {
+                            "Status" => serde_json::json!({
+                                "type": "Status", "high_water_event_id": 0
+                            }),
+                            "AttachSessionContainer" => serde_json::json!({
+                                "type": "SessionContainerAttached",
+                                "root": { "session_id": session_id, "root_id": root_id },
+                                "workspace": {
+                                    "lease_id": yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+                                    "repository_root": workspace,
+                                    "path": workspace,
+                                    "branch": "main",
+                                    "parent_branch": "main",
+                                    "base_commit": "0000000000000000000000000000000000000000",
+                                },
+                            }),
+                            "PrepareSessionDelegation" => serde_json::json!({
+                                "type": "SessionPrepared",
+                                "binding": { "fence": fence, "capability": "binding-secret" },
+                            }),
+                            "BeginSessionTurn" => serde_json::json!({
+                                "type": "SessionTurnOpened",
+                                "turn": {
+                                    "fence": fence,
+                                    "turn_id": value["command"]["turn_id"],
+                                    "capability": "turn-secret",
+                                },
+                            }),
+                            "EndSessionTurn" if value["command"]["turn"]["turn_id"] == "turn-1" => {
+                                rejected_closes.fetch_add(1, Ordering::SeqCst);
+                                serde_json::to_value(
+                                    yi_agent_store::ipc::IpcResponse::SessionDelegationRejected {
+                                        failure:
+                                            yi_agent_lifecycle::session_delegation::SessionFailure::new(
+                                                yi_agent_lifecycle::session_delegation::SessionFailureCode::AdmissionClosed,
+                                                "simulated close refusal",
+                                            ),
+                                    },
+                                )
+                                .expect("SessionDelegationRejected serializes")
+                            }
+                            "EndSessionTurn" => {
+                                serde_json::json!({ "type": "SessionTurnClosed" })
+                            }
+                            "OpenSessionHostControl" => {
+                                control_request_id = Some(value["request_id"].clone());
+                                serde_json::json!({ "type": "SessionHostControlReady" })
+                            }
+                            other => serde_json::json!({
+                                "type": "Error",
+                                "code": "invalid_state",
+                                "message": format!("unexpected request {other}"),
+                            }),
+                        };
+                        serde_json::json!({
+                            "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                            "request_id": value["request_id"],
+                            "result": result,
+                        })
+                    } else if let Some(kind) = value["request"]["type"].as_str() {
+                        match kind {
+                            "Register" => serde_json::json!({
+                                "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                                "request_id": control_request_id
+                                    .clone()
+                                    .expect("a control frame must follow OpenSessionHostControl"),
+                                "result": {
+                                    "type": "SessionHostExecutionRegistered",
+                                    "execution": {
+                                        "execution_id": "exec-rejected-close",
+                                        "task_id": root_id,
+                                        "attempt_id": "attempt-rejected-close",
+                                        "kind": "driver",
+                                    },
+                                },
+                            }),
+                            "Stopped" => serde_json::json!({
+                                "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                                "request_id": control_request_id
+                                    .clone()
+                                    .expect("a control frame must follow OpenSessionHostControl"),
+                                "result": { "type": "SessionHostStopRecorded" },
+                            }),
+                            other => serde_json::json!({
+                                "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                                "request_id": control_request_id
+                                    .clone()
+                                    .expect("a control frame must follow OpenSessionHostControl"),
+                                "result": {
+                                    "type": "Error",
+                                    "code": "invalid_state",
+                                    "message": format!("unexpected control request {other}"),
+                                },
+                            }),
+                        }
+                    } else {
+                        continue;
+                    };
+                    let _ = stream.write_all(reply.to_string().as_bytes());
+                    let _ = stream.write_all(b"\n");
+                    let _ = stream.flush();
+                }
+            }
+        })
+    };
+
+    let binding = yi_agent_subagent::binding::RuntimeBinding::fixed(
+        yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: socket.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            session_id: session_id.clone(),
+            task_id: root_id.clone(),
+            capability: "root-secret".to_string(),
+        },
+    );
+    let root = ThreadRoot::from_handle(
+        binding,
+        yi_agent_subagent::AttachedRoot {
+            session_id: session_id.clone(),
+            task_id: root_id.clone(),
+            capability: "root-secret".to_string(),
+            workspace: yi_agent_core::subagent::worker::WorkerWorkspace {
+                lease_id: yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+                repository_root: dir.path().to_path_buf(),
+                path: dir.path().to_path_buf(),
+                branch: "main".to_string(),
+                parent_branch: "main".to_string(),
+                base_commit: "0000000000000000000000000000000000000000".to_string(),
+            },
+        },
+    );
+    let mut driver = yi_agent_subagent::delegation::ThreadDelegation::for_thread(
+        Arc::clone(&root),
+        &dir.path().join(".session-identities"),
+    );
+
+    let (turn1, execution1) = match driver.prepare_turn("turn-1") {
+        yi_agent_subagent::delegation::PreparedTurn::Ready { turn, execution } => (turn, execution),
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => {
+            panic!("the first turn must prepare: {failure:?}")
+        }
+    };
+    driver
+        .record_stopped(&execution1, true, true)
+        .expect("stop proof must record cleanly");
+
+    // 假 daemon 拒绝关闭 turn-1：本地必须已经封死，且不能在客户端锁存阻断状态。
+    driver.finish_turn(&turn1);
+    assert!(
+        turn1.is_closed(),
+        "the turn must be closed locally even when the daemon rejects EndSessionTurn"
+    );
+    assert_eq!(
+        rejected_closes.load(Ordering::SeqCst),
+        1,
+        "the fake daemon must have received and rejected turn-1's EndSessionTurn"
+    );
+
+    match driver.prepare_turn("turn-2") {
+        yi_agent_subagent::delegation::PreparedTurn::Ready { turn, .. } => {
+            assert_eq!(
+                turn.context().turn_id,
+                "turn-2",
+                "a rejected close must not block opening the next turn"
+            );
+        }
+        yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => panic!(
+            "a rejected EndSessionTurn must not lock out the next turn, got {}: {}",
+            failure.code(),
+            failure.reason()
+        ),
+    }
 }
 
 /// S11a: the strip list is exactly the five conversation tools, and the slot does

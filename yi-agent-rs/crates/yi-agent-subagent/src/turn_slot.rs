@@ -60,6 +60,8 @@ impl TurnSlot {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 // 尽力补报上一回合未上报成功的停止证据（幂等、非阻塞）。
+                // 契约：此处的每回合前置步骤绝不得阻断本回合建立（不能在这里引入 `?`
+                // 把历史回合的遗留错误提前返回），否则一次丢回执会卡死后续所有回合。
                 guard.flush_unrecorded_stop();
                 match guard.prepare_turn(&owned) {
                     PreparedTurn::Ready { turn, execution } => Ok((turn, execution)),
