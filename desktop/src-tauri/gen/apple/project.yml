@@ -54,8 +54,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 0.1.16
-        CFBundleVersion: "0.1.16"
+        CFBundleShortVersionString: 0.1.17
+        CFBundleVersion: "0.1.17"
         CFBundleDisplayName: Yi-Agent
     entitlements:
       path: desktop_iOS/desktop_iOS.entitlements
