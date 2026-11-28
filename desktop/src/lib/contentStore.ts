@@ -246,6 +246,19 @@ export interface PersistOptions {
    * 也只跳过、不删除——「服务端确认无内容」在有在途回显时不成立。
    */
   authoritative?: boolean;
+  /**
+   * 内存里是否只持有历史尾部（`ThreadView.hasOlder === true`）。
+   *
+   * 写盘时并进条目自己的 `trimmed` 标记：`applyTrim` 只在**超出字节预算**时裁头，
+   * 而当会话是「只拉了尾部 60 条」「命中一条已裁剪的缓存」时，条目本来就缺头部，
+   * 字节上却完全放得下。不把这条信息写下去，下次冷启就会误以为头部齐全，永远
+   * 不会去翻页补头部——用户会静默看到一个从中间开始的会话。
+   *
+   * 之所以复用 `trimmed` 而不是新加一个字段：第一阶段已经把 `trimmed` 投影进
+   * `ContentMetaItem` 并经 `syncMetaIndex()` 写回 `localStorage`，复用即可让冷启
+   * 时的同步索引天然知道「该恢复 `hasOlder = true`」（spec §3.2 第 3 点）。
+   */
+  hasOlder?: boolean;
 }
 
 /**
@@ -325,7 +338,10 @@ export async function persistContent(
     return { action: "deleted" };
   }
 
-  const { items, trimmed } = applyTrim(serverItems, MAX_ENTRY_BYTES);
+  const { items, trimmed: rawTrimmed } = applyTrim(serverItems, MAX_ENTRY_BYTES);
+  // 内存里只有尾部时也要标记 trimmed（见 `PersistOptions.hasOlder`）：字节裁剪
+  // 与「头部本来就没加载」是两种不同的缺口，条目只有这一个标记来承载两者。
+  const trimmed = rawTrimmed || options.hasOlder === true;
   const entry: ContentEntry = {
     threadId,
     savedAt: Date.now(),
