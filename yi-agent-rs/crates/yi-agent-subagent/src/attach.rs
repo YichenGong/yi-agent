@@ -935,14 +935,19 @@ mod tests {
 
     /// The precedence table must not depend on a process-global env var or the
     /// `OnceLock`: the pure half takes both inputs, so each case is independent.
+    ///
+    /// Phase 1 cut the declaration out of the decision: a declared frontend no
+    /// longer selects anything of its own, so both the declared and undeclared rows
+    /// land on `Embedded`. Only an explicit `YI_AGENT_BRINGUP=managed` still asks
+    /// for the managed path, which the `(false, Some("managed"), ..)` row pins.
     #[test]
     fn effective_bringup_choice_preserves_context_and_overrides() {
         let cases = [
-            (true, None, BringUpPolicy::Managed),
+            (true, None, BringUpPolicy::Embedded),
             (false, None, BringUpPolicy::Embedded),
             (true, Some("embedded"), BringUpPolicy::Embedded),
             (false, Some("managed"), BringUpPolicy::Managed),
-            (true, Some("invalid"), BringUpPolicy::Managed),
+            (true, Some("invalid"), BringUpPolicy::Embedded),
             (false, Some("invalid"), BringUpPolicy::Embedded),
         ];
         for (declared, value, expected_policy) in cases {
@@ -1602,21 +1607,18 @@ impl BringUpPolicy {
         Self::Embedded
     }
 
-    /// The policy a frontend that holds a lease must use.
+    /// The policy a frontend that would have declared itself managed uses.
     ///
-    /// Distinct from [`Self::default_for_build`] on purpose. The build default stays
-    /// embedded so a manual `yi-agent daemon` and any caller that never opted in keep
-    /// owning their own runtime. But a frontend that registers a lease -- the desktop
-    /// sidecar, the TUI, a headless run -- is asking the *guardian* to own the daemon,
-    /// and a runtime it started itself would have no guardian to authorize it. Such a
-    /// caller therefore never wants the build default; it wants this.
+    /// Phase 1 is embedded-only: no entry point -- the desktop sidecar, the TUI, a
+    /// headless `run` -- asks the guardian to own its runtime any more, so this
+    /// answers `Embedded` and agrees with [`Self::default_for_build`].
     ///
-    /// Naming it separately keeps the two decisions from being one: "what does an
-    /// unconfigured build do" and "what does a lease-holding frontend do" can change
-    /// independently, and collapsing them is how a manual daemon would start being
-    /// guardian-owned by accident.
+    /// Kept as a separate name rather than folded into the default so the caller
+    /// that once selected the managed path stays explicit and reviewable. The managed
+    /// path itself is not gone: `YI_AGENT_BRINGUP=managed` still selects it through
+    /// [`Self::from_value`], which is what the managed integration suites use.
     pub fn for_managed_frontend() -> Self {
-        Self::Managed
+        Self::Embedded
     }
 
     /// Explicit selection, e.g. from an internal mode a test drives.
@@ -1658,12 +1660,12 @@ pub struct ManagedContext {
     /// This is not "a context exists": the binary installs a context for every
     /// command so the artifact identity is available everywhere, and `daemon`
     /// installs it too while deliberately owning its own runtime. The declaration
-    /// is the entry point's own statement -- the TUI, a headless `run`, and a
-    /// shell-launched sidecar say yes; a manual daemon and the one-shot helpers say
-    /// no. The design requires exactly this: supported frontends select
-    /// [`BringUpPolicy::for_managed_frontend`] explicitly, while
-    /// [`BringUpPolicy::default_for_build`] stays embedded so an unconfigured
-    /// caller cannot be swept into a guardian-owned runtime by accident.
+    /// is the entry point's own statement, and during the Phase 1 cutover it is
+    /// `false` everywhere -- the TUI, a headless `run`, a shell-launched sidecar and
+    /// a manual daemon all own an embedded runtime, so
+    /// [`BringUpPolicy::for_managed_frontend`] no longer selects the managed path.
+    /// The managed path stays reachable only through an explicit
+    /// `YI_AGENT_BRINGUP=managed`.
     pub managed_frontend: bool,
 }
 
@@ -1710,15 +1712,15 @@ pub fn is_managed_frontend() -> bool {
 /// Precedence, in order:
 ///
 /// 1. `YI_AGENT_BRINGUP` when set, in both directions: an operator can pin either
-///    behaviour, which is what makes the other two rules debuggable.
-/// 2. The entry point's own declaration. A shipped frontend (the TUI, a headless
-///    `run`, a shell-launched sidecar) installs its context with
-///    `managed_frontend: true` and so gets [`BringUpPolicy::for_managed_frontend`].
-/// 3. [`BringUpPolicy::default_for_build`], which stays `Embedded`.
+///    behaviour, and `managed` remains the only way to reach the managed path.
+/// 2. The entry point's own declaration. During the Phase 1 cutover no entry point
+///    declares itself managed, so [`BringUpPolicy::for_managed_frontend`] answers
+///    `Embedded` and this rule no longer selects the managed path.
+/// 3. [`BringUpPolicy::default_for_build`], which is also `Embedded`.
 ///
-/// The order matters: a default that came first would make rule 2 unreachable, and a
-/// context-presence rule (rather than an explicit declaration) would sweep a manual
-/// `daemon` into a guardian-owned runtime it never asked for.
+/// The order still matters for rule 1: an explicit selector must win in both
+/// directions, and a context-presence rule (rather than an explicit declaration)
+/// would sweep a manual `daemon` into a guardian-owned runtime it never asked for.
 pub fn process_bringup_choice() -> crate::binding::BringUpChoice {
     bringup_choice_from(
         std::env::var("YI_AGENT_BRINGUP").ok().as_deref(),
@@ -1734,7 +1736,8 @@ pub fn process_bringup_choice() -> crate::binding::BringUpChoice {
 /// reads either.
 ///
 /// The mapping is the documented one: an explicit `YI_AGENT_BRINGUP` wins in both
-/// directions, then the entry point's own declaration, then the build default.
+/// directions; otherwise the entry point's declaration is consulted, which during
+/// the Phase 1 cutover always resolves to embedded; then the build default.
 pub fn bringup_choice_from(
     value: Option<&str>,
     context: Option<&ManagedContext>,

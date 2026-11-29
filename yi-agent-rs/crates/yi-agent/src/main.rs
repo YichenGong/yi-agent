@@ -76,51 +76,18 @@ fn install_managed_context(managed_frontend: bool) {
 
 /// Whether the command the user invoked is a *supported managed frontend*.
 ///
-/// The design's rule is explicit: the desktop sidecar, the TUI and a headless `run`
-/// select the managed policy; a manual `daemon`, the one-shot helpers and the
-/// internal runtime subcommands keep owning (or joining) their runtime the way they
-/// always did. That list lives here, in the binary, because it is a statement about
-/// which entry points ship as managed -- not about what any process holding a lease
-/// must do, which is the inference that was reverted for good reason.
+/// Phase 1 is embedded-only: no entry point declares itself managed, so this
+/// answers `false` for every command. The TUI, a headless `run` and the shell's
+/// stdio sidecar all bring up their own embedded runtime, exactly like a manual
+/// `daemon` -- there is no "frontend half" of the bring-up left to distinguish.
 ///
-/// `app-server` is included deliberately: the shell starts it with
-/// `--listen stdio://` and speaks the private channel, and that channel *is* the
-/// managed preparation path. A manually started `app-server --listen ws://` also
-/// lands here, and that is correct: it still refuses to start anything until a
-/// bootstrap-authenticated `_shell/prepare` asks it to, which is stricter than the
-/// embedded path, not looser.
-fn is_managed_frontend_entry(command: Option<&Command>) -> bool {
-    match command {
-        // The TUI: no subcommand at all.
-        None => true,
-        Some(Command::Run { .. }) => true,
-        Some(Command::AppServer { listen, .. }) => {
-            // Only the local stdio transport is a frontend of a local runtime. A
-            // relay-only server forwards to a phone and owns no runtime of its own,
-            // and a ws server is reached from the network -- neither should acquire
-            // guardian-owned local work on the strength of a command name.
-            parse_listen(listen)
-                .map(|listen| matches!(listen, Listen::Stdio))
-                .unwrap_or(false)
-        }
-        Some(
-            Command::Daemon { .. }
-            | Command::Web { .. }
-            | Command::Resume { .. }
-            | Command::Agents { .. }
-            | Command::Agent { .. }
-            | Command::Schedule { .. }
-            | Command::Resident { .. }
-            | Command::Pair { .. }
-            | Command::Completions { .. }
-            | Command::Flags { .. }
-            | Command::InternalRuntime { .. },
-        ) => false,
-        // Any subcommand added later is not a managed frontend until somebody says
-        // it is. Over-including is the failure that hands a manual command a
-        // guardian-owned runtime.
-        Some(_) => false,
-    }
+/// Kept as a function with the command parameter rather than deleted so the call
+/// site in `main` and the pinned entry-point table stay explicit. The managed path
+/// is not gone: an operator or an integration test can still reach it with an
+/// explicit `YI_AGENT_BRINGUP=managed`, which is resolved from the environment and
+/// is not what this function decides.
+fn is_managed_frontend_entry(_command: Option<&Command>) -> bool {
+    false
 }
 
 fn main() -> Result<()> {
@@ -5209,23 +5176,28 @@ fn manual_compaction_outcome_event(
 mod tests {
     use super::*;
 
-    /// The managed-frontend list is a product decision, so it is pinned here.
+    /// No entry point declares itself managed during the Phase 1 cutover.
     ///
-    /// Two failures are worth preventing, and they are opposite:
+    /// The previous contract split entry points into "shipped frontends" (TUI,
+    /// headless `run`, the stdio sidecar) and everything else. Phase 1 removes that
+    /// split: every entry point brings up its own embedded runtime, so the
+    /// declaration must answer `false` for all of them, and a later regression that
+    /// quietly re-introduces a `true` arm shows up here.
     ///
-    /// * a shipped frontend (TUI, headless `run`, the shell's stdio sidecar) that
-    ///   forgot to declare itself would fall back to an embedded runtime, which has
-    ///   no guardian to authorize a root -- the original bug this contract fixes;
-    /// * a manual command (`daemon`, the helpers, a relay-only server) that acquired
-    ///   the managed policy would be handed a guardian-owned runtime it never asked
-    ///   for, and `yi-agent daemon status` would stop describing what it started.
+    /// The exhaustive argument list is kept as a table so the pinned set of entry
+    /// points stays visible even while every row expects the same answer. An
+    /// explicit `YI_AGENT_BRINGUP=managed` remains the only way to reach the
+    /// managed path; it is resolved elsewhere and is not what this function decides.
     #[test]
-    fn only_the_supported_frontends_declare_managed() {
+    fn is_managed_frontend_declares_nothing_during_the_phase_one_cutover() {
         for (arguments, expected) in [
             // The TUI: no subcommand.
-            (vec!["yi-agent"], true),
-            (vec!["yi-agent", "run", "hi"], true),
-            (vec!["yi-agent", "app-server", "--listen", "stdio://"], true),
+            (vec!["yi-agent"], false),
+            (vec!["yi-agent", "run", "hi"], false),
+            (
+                vec!["yi-agent", "app-server", "--listen", "stdio://"],
+                false,
+            ),
             // Manual and internal entry points keep their own semantics.
             (vec!["yi-agent", "daemon", "status"], false),
             (vec!["yi-agent", "resident", "watch"], false),
