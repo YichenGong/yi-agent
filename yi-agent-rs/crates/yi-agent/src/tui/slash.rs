@@ -107,7 +107,7 @@ impl SlashCommand {
         match self {
             SlashCommand::Quit => "退出程序",
             SlashCommand::Clear => "清空对话上下文",
-            SlashCommand::Model => "查看模型清单 / 切换模型",
+            SlashCommand::Model => "选择或管理模型",
             SlashCommand::Effort => "查看或设置本会话的推理档（reasoning effort）",
             SlashCommand::Cost => "显示 token 使用量",
             SlashCommand::Compact => "压缩对话历史",

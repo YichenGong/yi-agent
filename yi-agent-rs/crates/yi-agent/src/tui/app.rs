@@ -1065,46 +1065,194 @@ impl ModelState {
     }
 }
 
-/// `/model set-default` / `set-subagent` 的目标。
+/// `/model` 选择器的模式。
 ///
-/// 两者的差别不只是写哪个字段：subagent 可以「跟随全局默认」（写 `None`），
-/// 而默认模型没有「不设」这个状态——清掉它等于让机器退回未配置。
+/// - `Session`：裸 `/model` 打开的统一入口面板（切换本会话模型 + 管理动作）。
+/// - `Default` / `Subagent`：修改全局默认 / 子 agent 指针的子选择器。
+///   subagent 可以「跟随全局默认」（写 `None`），默认模型没有「不设」这个状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelPickerKind {
+    Session,
     Default,
     Subagent,
 }
 
-/// subagent 选择器首行的哨兵文本。
+/// `Session` 面板末尾的管理动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelPickerAction {
+    AddModel,
+    OpenSetDefault,
+    OpenSetSubagent,
+}
+
+/// 选择器中的可选项。强类型替代哨兵字符串，避免与真实模型名冲突。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickerItem {
+    Model {
+        name: String,
+        provider: String,
+        model: String,
+        is_default: bool,
+        is_subagent: bool,
+        is_current: bool,
+    },
+    FollowGlobal,
+    Action(ModelPickerAction),
+}
+
+/// subagent / session 选择器中「跟随全局默认」项的展示文案。
 const FOLLOW_GLOBAL_LABEL: &str = "（跟随全局默认）";
 
-/// `/model set-default|set-subagent` 的选择器：上下选、Enter 写、Esc 取消。
+/// 一条模型条目相对当前清单的三个**正交**状态。
+///
+/// 默认与子 agent 是持久配置，`is_current` 是本会话选择——三者可以落在三条
+/// 不同条目上，所以是三个独立布尔而不是一个枚举。`is_current` 在会话没有覆盖
+/// （`current_ref == None`，启动时或刚 `/model default`）时回落到清单默认，
+/// 因为此时生效的就是默认条目。
+fn model_marks(
+    entry: &yi_agent_runtime::models::ModelEntry,
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+    current_ref: Option<&str>,
+) -> (bool, bool, bool) {
+    let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
+    let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
+    let is_current = match current_ref {
+        Some(name) => entry.name == name,
+        None => is_default,
+    };
+    (is_default, is_subagent, is_current)
+}
+
+/// 判断本次主视图按键是否将触发 `/model` 命令，需要预先从磁盘刷新模型清单。
+///
+/// 覆盖两种入口：直接敲 `/model ...` 回车，或在命令补全弹窗选中 `model`
+/// （例如只敲了 `/mod`）直接回车。
+fn should_reload_models_for_enter(
+    in_side: bool,
+    key: KeyEvent,
+    buffer: &str,
+    popup: Option<&CommandPopup>,
+) -> bool {
+    !in_side
+        && key.code == KeyCode::Enter
+        && (buffer.split_whitespace().next() == Some("/model")
+            || popup
+                .and_then(|p| p.selected())
+                .is_some_and(|c| c.name() == "model"))
+}
+
+/// `/model` 选择器：上下选、Enter 确认、Esc 取消。
 struct ModelPicker {
     kind: ModelPickerKind,
-    /// 第一项对 `Subagent` 是「（跟随全局默认）」哨兵；其余是清单显示名。
-    entries: Vec<String>,
+    items: Vec<PickerItem>,
     selected: usize,
+    /// 子选择器（`Default`/`Subagent`）由 `Session` 面板进入时为 `true`，
+    /// 按 `Esc` 返回 `Session` 面板而非直接关闭。
+    return_to_session: bool,
 }
 
 impl ModelPicker {
     fn new(kind: ModelPickerKind, catalog: &yi_agent_runtime::models::ModelCatalog) -> Self {
-        let mut entries: Vec<String> = Vec::new();
+        Self::new_subpicker(kind, catalog, false)
+    }
+
+    fn new_subpicker(
+        kind: ModelPickerKind,
+        catalog: &yi_agent_runtime::models::ModelCatalog,
+        return_to_session: bool,
+    ) -> Self {
+        debug_assert!(kind != ModelPickerKind::Session);
+        let mut items: Vec<PickerItem> = Vec::new();
         if kind == ModelPickerKind::Subagent {
-            entries.push(FOLLOW_GLOBAL_LABEL.to_string());
+            items.push(PickerItem::FollowGlobal);
         }
-        entries.extend(catalog.models.iter().map(|m| m.name.clone()));
+        for entry in &catalog.models {
+            let (is_default, is_subagent, _) = model_marks(entry, catalog, None);
+            items.push(PickerItem::Model {
+                name: entry.name.clone(),
+                provider: entry.provider.as_str().to_string(),
+                model: entry.model.clone(),
+                is_default,
+                is_subagent,
+                is_current: false,
+            });
+        }
         // 预选当前值：打开就落在第一项会让「按一下 Enter」变成一次误改。
         let current = match kind {
             ModelPickerKind::Default => catalog.default_model.clone(),
             ModelPickerKind::Subagent => catalog.subagent_model.clone(),
+            // `debug_assert!` 已在入口拦下这条路径；release 构建里若真走到这里，
+            // 静默选第 0 项会变成一次误改，故宁可响亮地失败。
+            ModelPickerKind::Session => {
+                unreachable!("new_subpicker is not used for the Session picker")
+            }
         };
         let selected = current
-            .and_then(|name| entries.iter().position(|entry| entry == &name))
+            .and_then(|name| {
+                items.iter().position(
+                    |item| matches!(item, PickerItem::Model { name: n, .. } if n == &name),
+                )
+            })
             .unwrap_or(0);
         Self {
             kind,
-            entries,
+            items,
             selected,
+            return_to_session,
+        }
+    }
+
+    /// 裸 `/model` 的统一入口面板。
+    ///
+    /// 与 `new_subpicker` 分开而不是加个分支：条目的组成规则完全不同——这里
+    /// 除了模型还要「跟随全局默认」和三个管理动作，且要按会话覆盖预选。
+    fn new_session(
+        catalog: &yi_agent_runtime::models::ModelCatalog,
+        current_model_ref: Option<&str>,
+    ) -> Self {
+        if catalog.models.is_empty() {
+            return Self {
+                kind: ModelPickerKind::Session,
+                items: vec![PickerItem::Action(ModelPickerAction::AddModel)],
+                selected: 0,
+                return_to_session: false,
+            };
+        }
+        let mut items: Vec<PickerItem> = Vec::with_capacity(catalog.models.len() + 4);
+        for entry in &catalog.models {
+            let (is_default, is_subagent, is_current) =
+                model_marks(entry, catalog, current_model_ref);
+            items.push(PickerItem::Model {
+                name: entry.name.clone(),
+                provider: entry.provider.as_str().to_string(),
+                model: entry.model.clone(),
+                is_default,
+                is_subagent,
+                is_current,
+            });
+        }
+        items.push(PickerItem::FollowGlobal);
+        items.push(PickerItem::Action(ModelPickerAction::AddModel));
+        items.push(PickerItem::Action(ModelPickerAction::OpenSetDefault));
+        items.push(PickerItem::Action(ModelPickerAction::OpenSetSubagent));
+
+        let selected = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    PickerItem::Model {
+                        is_current: true,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(0);
+        Self {
+            kind: ModelPickerKind::Session,
+            items,
+            selected,
+            return_to_session: false,
         }
     }
 
@@ -1113,18 +1261,22 @@ impl ModelPicker {
     }
 
     fn move_down(&mut self) {
-        if self.selected + 1 < self.entries.len() {
+        if self.selected + 1 < self.items.len() {
             self.selected += 1;
         }
     }
 
-    /// 外层 `None` = 清单为空（无可选）；内层 `None` = 清除指针。
+    fn selected_item(&self) -> Option<&PickerItem> {
+        self.items.get(self.selected)
+    }
+
+    /// 外层 `None` = 无可选模型（清单为空或选中了动作项）；内层 `None` = 清除指针（跟随全局默认）。
     fn selected_name(&self) -> Option<Option<String>> {
-        let entry = self.entries.get(self.selected)?;
-        if self.kind == ModelPickerKind::Subagent && entry == FOLLOW_GLOBAL_LABEL {
-            return Some(None);
+        match self.selected_item()? {
+            PickerItem::FollowGlobal => Some(None),
+            PickerItem::Model { name, .. } => Some(Some(name.clone())),
+            PickerItem::Action(_) => None,
         }
-        Some(Some(entry.clone()))
     }
 }
 
@@ -1894,6 +2046,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         channels: &channels,
                         layout: &layout,
                         model_state: &mut model_state,
+                        session_ui: &mut session_ui,
                     },
                 ) {
                     continue;
@@ -1971,12 +2124,15 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                     loop_bk.saved_approval_draft = None;
                 }
                 // `/model` 的列表要反映盘上现状：桌面端或另一个 shell 可能
-                // 刚加了一条。只在真的敲了 `/model` 时重读，别的按键不付这个
-                // 代价（重读要 stat + parse 一个文件）。
-                if !side_session.in_side()
-                    && key.code == KeyCode::Enter
-                    && input.buffer.split_whitespace().next() == Some("/model")
-                {
+                // 刚加了一条。只在真的触发 `/model`（直接敲 `/model` 或在命令补全
+                // 弹窗里选中了 `model` 并按 Enter）时重读，别的按键不付这个代价
+                // （重读要 stat + parse 一个文件）。
+                if should_reload_models_for_enter(
+                    side_session.in_side(),
+                    key,
+                    &input.buffer,
+                    popup_stack.popup.as_ref(),
+                ) {
                     model_state.reload_for_session(
                         &mut session_ui.current_model_ref,
                         config.model_injected,
@@ -2040,12 +2196,20 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         session_ui.effort_override = effort;
                     }
                     KeyOutcome::OpenModelPicker(kind) => {
-                        popup_stack.model_picker =
-                            Some(ModelPicker::new(kind, model_state.catalog()));
+                        popup_stack.model_picker = Some(match kind {
+                            ModelPickerKind::Session => ModelPicker::new_session(
+                                model_state.catalog(),
+                                session_ui.current_model_ref.as_deref(),
+                            ),
+                            ModelPickerKind::Default | ModelPickerKind::Subagent => {
+                                ModelPicker::new(kind, model_state.catalog())
+                            }
+                        });
                     }
                     KeyOutcome::OpenModelWizard => {
-                        popup_stack.model_wizard =
-                            Some(crate::tui::model_wizard::ModelWizard::new(catalog));
+                        popup_stack.model_wizard = Some(
+                            crate::tui::model_wizard::ModelWizard::new(model_state.catalog()),
+                        );
                         popup_stack.model_probe = None;
                     }
                     KeyOutcome::OpenAgentDetail(task_id) => {
@@ -3161,7 +3325,7 @@ enum KeyOutcome {
     OpenAgentDetail(String),
     /// `/model add` 已打开向导（本地操作：不发消息，也不产生 driver 命令）。
     OpenModelWizard,
-    /// `/model set-default` / `set-subagent` 已请求打开选择器。
+    /// `/model`（`Session`）或 `/model set-default` / `set-subagent` 已请求打开选择器。
     OpenModelPicker(ModelPickerKind),
 }
 
@@ -3185,6 +3349,9 @@ struct InterceptContext<'a> {
     layout: &'a LayoutInfo,
     /// 模型清单状态。向导与选择器都要读它判断撞车/预选，写入后还要重读。
     model_state: &'a mut ModelState,
+    /// 会话内的模型选择。`Session` 面板切模型时要同步这里：它是下一次打开
+    /// 面板时的「当前」标记来源。
+    session_ui: &'a mut SessionUi,
 }
 
 /// 按键的前置拦截：Ctrl+P、运行时弹窗路由、启动提示。
@@ -3288,6 +3455,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
         channels,
         layout,
         model_state,
+        session_ui,
     } = ctx;
     // 向导是**最高**优先级的模态：它开着的时候任何键都不许漏到输入行，
     // 否则敲 "api" 会让 "api" 出现在提示符后面。放在 Ctrl+P 之前，是为了
@@ -3328,9 +3496,20 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
     }
     // 选择器同样是完整模态：它开着时按键只归它。
     if popup_stack.model_picker.is_some() {
-        let mut close = false;
+        // 状态转移用枚举而不是几个布尔：一帧只能发生一件事，几个 `close`/`wrote`
+        // 标志迟早会出现「既关了又开了」这种自相矛盾的组合。
+        enum PickerTransition {
+            Keep,
+            Close,
+            ReturnToSession,
+            OpenWizard,
+            OpenSubpicker(ModelPickerKind),
+        }
+
+        let mut transition = PickerTransition::Keep;
         let mut wrote = false;
         {
+            let width = layout.chunks[0].width;
             let picker = popup_stack
                 .model_picker
                 .as_mut()
@@ -3338,62 +3517,120 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => picker.move_up(),
                 KeyCode::Down | KeyCode::Char('j') => picker.move_down(),
-                KeyCode::Esc => close = true,
-                KeyCode::Enter => {
-                    let Some(selected) = picker.selected_name() else {
-                        history.push(
-                            HistoryCell::Separator {
-                                label: Some("没有可选模型，请先用 /model add 新增模型".into()),
-                            },
-                            layout.chunks[0].width,
-                        );
-                        popup_stack.model_picker = None;
-                        return true;
+                KeyCode::Esc => {
+                    // 从 `Session` 面板钻进子选择器时，Esc 是「退一层」而不是
+                    // 「全关」——误点了「设置默认模型」不该顺手丢掉整个面板。
+                    transition = if picker.return_to_session {
+                        PickerTransition::ReturnToSession
+                    } else {
+                        PickerTransition::Close
                     };
-                    let kind = picker.kind;
-                    let result = match kind {
-                        ModelPickerKind::Default => yi_agent_runtime::models::set_default_model(
-                            model_state.path(),
-                            selected.as_deref(),
-                        ),
-                        ModelPickerKind::Subagent => yi_agent_runtime::models::set_subagent_model(
-                            model_state.path(),
-                            selected.as_deref(),
-                        ),
-                    };
-                    match result {
-                        Ok(()) => {
-                            wrote = true;
-                            let what = match kind {
-                                ModelPickerKind::Default => "默认模型",
-                                ModelPickerKind::Subagent => "子 agent 模型",
-                            };
-                            let value = selected
-                                .clone()
-                                .unwrap_or_else(|| "跟随全局默认".to_string());
-                            history.push(
-                                HistoryCell::Separator {
-                                    label: Some(format!(
-                                        "{what}: {value}。本会话不受影响；要切过去用 /model <name>"
-                                    )),
-                                },
-                                layout.chunks[0].width,
-                            );
-                        }
-                        Err(error) => {
-                            // 写入失败也要关掉选择器：留着一个「确认了没反应」
-                            // 的模态比让用户重来更糟。
-                            wrote = false;
-                            history.push(
-                                HistoryCell::Separator {
-                                    label: Some(format!("设置失败: {error}")),
-                                },
-                                layout.chunks[0].width,
-                            );
+                }
+                KeyCode::Enter => match picker.kind {
+                    ModelPickerKind::Session => {
+                        // 按 `selected_item` 分派，不用 `selected_name`：后者把
+                        // 「清单为空」和「选中动作行」都压成 `None`，会让选
+                        // `+ 新增模型` 的人收到「没有可选模型」的错提示。
+                        match picker.selected_item().cloned() {
+                            Some(PickerItem::Model { name, .. }) => {
+                                dispatch_session_model_switch(
+                                    Some(name),
+                                    &channels.control,
+                                    session_ui,
+                                    history,
+                                    width,
+                                );
+                                transition = PickerTransition::Close;
+                            }
+                            Some(PickerItem::FollowGlobal) => {
+                                dispatch_session_model_switch(
+                                    None,
+                                    &channels.control,
+                                    session_ui,
+                                    history,
+                                    width,
+                                );
+                                transition = PickerTransition::Close;
+                            }
+                            Some(PickerItem::Action(ModelPickerAction::AddModel)) => {
+                                transition = PickerTransition::OpenWizard;
+                            }
+                            Some(PickerItem::Action(ModelPickerAction::OpenSetDefault)) => {
+                                transition =
+                                    PickerTransition::OpenSubpicker(ModelPickerKind::Default);
+                            }
+                            Some(PickerItem::Action(ModelPickerAction::OpenSetSubagent)) => {
+                                transition =
+                                    PickerTransition::OpenSubpicker(ModelPickerKind::Subagent);
+                            }
+                            // 手指落在空列表外（理论上不可能，但别让它变成 panic）。
+                            None => transition = PickerTransition::Close,
                         }
                     }
-                    close = true;
-                }
+                    kind @ (ModelPickerKind::Default | ModelPickerKind::Subagent) => {
+                        // 无论有没有可选项，这一键结束都关掉选择器：留着一个
+                        // 「确认了没反应」的模态比让用户重来更糟。
+                        transition = PickerTransition::Close;
+                        match picker.selected_name() {
+                            None => {
+                                history.push(
+                                    HistoryCell::Separator {
+                                        label: Some(
+                                            "没有可选模型，请先用 /model add 新增模型".into(),
+                                        ),
+                                    },
+                                    width,
+                                );
+                            }
+                            Some(selected) => {
+                                let result = match kind {
+                                    ModelPickerKind::Default => {
+                                        yi_agent_runtime::models::set_default_model(
+                                            model_state.path(),
+                                            selected.as_deref(),
+                                        )
+                                    }
+                                    ModelPickerKind::Subagent => {
+                                        yi_agent_runtime::models::set_subagent_model(
+                                            model_state.path(),
+                                            selected.as_deref(),
+                                        )
+                                    }
+                                    ModelPickerKind::Session => unreachable!(),
+                                };
+                                match result {
+                                    Ok(()) => {
+                                        wrote = true;
+                                        let what = match kind {
+                                            ModelPickerKind::Default => "默认模型",
+                                            ModelPickerKind::Subagent => "子 agent 模型",
+                                            ModelPickerKind::Session => unreachable!(),
+                                        };
+                                        let value = selected
+                                            .clone()
+                                            .unwrap_or_else(|| "跟随全局默认".to_string());
+                                        history.push(
+                                            HistoryCell::Separator {
+                                                label: Some(format!(
+                                                    "{what}: {value}。本会话不受影响；要切过去用 /model <name>"
+                                                )),
+                                            },
+                                            width,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        history.push(
+                                            HistoryCell::Separator {
+                                                label: Some(format!("设置失败: {error}")),
+                                            },
+                                            width,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
                 _ => {}
             }
         }
@@ -3401,8 +3638,32 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             // 写盘后重读：下一次 `/model` 列表必须反映新指针。
             model_state.reload();
         }
-        if close {
-            popup_stack.model_picker = None;
+        match transition {
+            PickerTransition::Keep => {}
+            PickerTransition::Close => {
+                popup_stack.model_picker = None;
+            }
+            PickerTransition::ReturnToSession => {
+                // 从子选择器按 Esc 退回：用当前清单与会话选择重建 `Session` 面板。
+                popup_stack.model_picker = Some(ModelPicker::new_session(
+                    model_state.catalog(),
+                    session_ui.current_model_ref.as_deref(),
+                ));
+            }
+            PickerTransition::OpenWizard => {
+                popup_stack.model_picker = None;
+                popup_stack.model_wizard = Some(crate::tui::model_wizard::ModelWizard::new(
+                    model_state.catalog(),
+                ));
+                popup_stack.model_probe = None;
+            }
+            PickerTransition::OpenSubpicker(kind) => {
+                popup_stack.model_picker = Some(ModelPicker::new_subpicker(
+                    kind,
+                    model_state.catalog(),
+                    true,
+                ));
+            }
         }
         return true;
     }
@@ -4818,16 +5079,79 @@ fn sync_popup(popup: &mut Option<CommandPopup>, buffer: &str, scope: PopupScope)
     }
 }
 
-/// Render the `/model` catalog listing, marking the currently-selected model.
+/// 把 `Session` 面板里选中的模型下发给 driver，并同步本会话的选中项。
 ///
-/// `current_ref` is the user-selected catalog **display name** (`None` = no
-/// session override, the TUI follows the catalog's `default_model`). Matching by
-/// name — not by the driver's model string — is required: two entries may share
-/// a model string, and the entry name need not equal the model string.
+/// 只有命令真的进了 channel 才改 `session_ui.current_model_ref`：反过来会让
+/// 面板的「当前」标记谎报一个 driver 从未收到的切换。
 ///
-/// Pure: takes the catalog by reference so tests can pass an in-memory one
-/// instead of mutating process-level `HOME`.
-/// `set-default` / `set-subagent` 的选择器浮层。
+/// 用 `try_send` 而不是 `blocking_send`：这个函数跑在按键路径上，driver 卡住
+/// 时宁可丢掉这一条让用户重试，也不能冻结界面。
+fn dispatch_session_model_switch(
+    selection: Option<String>,
+    channel: &tokio::sync::mpsc::Sender<crate::DriverControl>,
+    session_ui: &mut SessionUi,
+    history: &mut HistoryState,
+    width: u16,
+) {
+    match channel.try_send(crate::DriverControl::SetModel(selection.clone())) {
+        Ok(()) => session_ui.current_model_ref = selection,
+        Err(_) => history.push(
+            HistoryCell::Separator {
+                label: Some("模型切换未下发（driver 未就绪），请重试".to_string()),
+            },
+            width,
+        ),
+    }
+}
+
+/// 把一条选择器条目渲染成一行显示文本。
+///
+/// 纯函数：`render_model_picker` 用它，测试也直接用它，避免「测试断言的字面量」
+/// 与「渲染真正输出的字面量」两处各写一遍而悄悄漂移。
+///
+/// 标记用方括号 `[当前]`/`[默认]`/`[子 agent]`——这是选择器唯一的模型清单画法，
+/// 不要再引入第二套词汇。
+fn format_picker_item(kind: ModelPickerKind, item: &PickerItem) -> String {
+    match item {
+        PickerItem::FollowGlobal => format!("  {FOLLOW_GLOBAL_LABEL}"),
+        PickerItem::Action(ModelPickerAction::AddModel) => "  + 新增模型".to_string(),
+        PickerItem::Action(ModelPickerAction::OpenSetDefault) => "  设置默认模型...".to_string(),
+        PickerItem::Action(ModelPickerAction::OpenSetSubagent) => {
+            "  设置子 agent 模型...".to_string()
+        }
+        PickerItem::Model {
+            name,
+            provider,
+            model,
+            is_default,
+            is_subagent,
+            is_current,
+        } => {
+            // 子选择器（`Default`/`Subagent`）里没有「当前」这些概念，只列名字。
+            if kind != ModelPickerKind::Session {
+                return format!("  {name}");
+            }
+            let mut marks = Vec::new();
+            if *is_current {
+                marks.push("[当前]");
+            }
+            if *is_default {
+                marks.push("[默认]");
+            }
+            if *is_subagent {
+                marks.push("[子 agent]");
+            }
+            let suffix = if marks.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", marks.join(" "))
+            };
+            format!("  {name}  ({provider} · {model}){suffix}")
+        }
+    }
+}
+
+/// `/model`（`Session`）及 `set-default` / `set-subagent` 的选择器浮层。
 ///
 /// 与向导同一套视觉语法（`Clear` + 带边框 `Block`），选中行用
 /// `sel_fg`/`sel_bg` 反色——和既有列表弹窗一致，用户不必学第三种「选中」画法。
@@ -4842,13 +5166,48 @@ fn render_model_picker(
     use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
     let title = match picker.kind {
+        ModelPickerKind::Session => "选择模型",
         ModelPickerKind::Default => "选择默认模型",
         ModelPickerKind::Subagent => "选择子 agent 模型",
     };
-    // 行数 + 边框 + 提示行。上限与向导一致，避免在超大终端里占满一屏。
-    let wanted = picker.entries.len() as u16 + 3;
+
+    let dim = Style::new().fg(theme.fg_faint).add_modifier(Modifier::DIM);
+    let selected_style = Style::new().fg(theme.sel_fg).bg(theme.sel_bg);
+
+    // 先把条目展开成显示行：在模型/跟随项与动作项之间插入一条**不可选**的分隔行。
+    // 滚动必须按显示行下标算（含这条分隔行），否则一旦插入分隔行，`selected`
+    // 与屏幕上第几行的对应关系就错位，末尾动作项会滚出可视区。
+    enum DisplayRow {
+        Item { text: String, selected: bool },
+        Separator,
+    }
+    let mut rows: Vec<DisplayRow> = Vec::with_capacity(picker.items.len() + 1);
+    let mut selected_row_idx: usize = 0;
+    let mut seen_non_action = false;
+    let mut inserted_sep = false;
+    for (index, item) in picker.items.iter().enumerate() {
+        let is_action = matches!(item, PickerItem::Action(_));
+        if is_action && seen_non_action && !inserted_sep {
+            rows.push(DisplayRow::Separator);
+            inserted_sep = true;
+        }
+        if !is_action {
+            seen_non_action = true;
+        }
+        let is_selected = index == picker.selected;
+        if is_selected {
+            selected_row_idx = rows.len();
+        }
+        rows.push(DisplayRow::Item {
+            text: format_picker_item(picker.kind, item),
+            selected: is_selected,
+        });
+    }
+
+    // 行数 + 边框 2 行 + 提示 1 行。上限 20，避免在超大终端占满一屏。
+    let wanted = rows.len() as u16 + 3;
     let height = wanted.clamp(6, 20).min(area.height);
-    let width = area.width.saturating_sub(4).clamp(32, 60).min(area.width);
+    let width = area.width.saturating_sub(4).clamp(44, 76).min(area.width);
     let box_area = ratatui::layout::Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 3,
@@ -4857,27 +5216,29 @@ fn render_model_picker(
     };
     frame.render_widget(Clear, box_area);
 
-    let dim = Style::new().fg(theme.fg_faint).add_modifier(Modifier::DIM);
-    let selected_style = Style::new().fg(theme.sel_fg).bg(theme.sel_bg);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(picker.entries.len() + 1);
-    // 可显示行数扣掉边框 2 行与提示 1 行；条目多于可视区时以选中项为中心
-    // 滚动，否则选中项跑到框外，用户看不到自己选了什么。
     let visible = usize::from(box_area.height.saturating_sub(3));
-    let start = if picker.selected >= visible && visible > 0 {
-        picker.selected + 1 - visible
+    let start = if selected_row_idx >= visible && visible > 0 {
+        selected_row_idx + 1 - visible
     } else {
         0
     };
-    for (index, entry) in picker.entries.iter().enumerate().skip(start).take(visible) {
-        let text = format!("  {entry}");
-        if index == picker.selected {
-            lines.push(Line::from(Span::styled(text, selected_style)));
-        } else {
-            lines.push(Line::from(text));
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible + 1);
+    for row in rows.into_iter().skip(start).take(visible) {
+        match row {
+            DisplayRow::Separator => {
+                lines.push(Line::from(Span::styled("  ── 操作 ──".to_string(), dim)));
+            }
+            DisplayRow::Item { text, selected } => {
+                if selected {
+                    lines.push(Line::from(Span::styled(text, selected_style)));
+                } else {
+                    lines.push(Line::from(text));
+                }
+            }
         }
     }
     lines.push(Line::from(Span::styled(
-        "Enter 确认 · Esc 取消".to_string(),
+        "↑↓ 选择 · Enter 确认 · Esc 取消".to_string(),
         dim,
     )));
     frame.render_widget(
@@ -4885,58 +5246,6 @@ fn render_model_picker(
             .block(Block::default().borders(Borders::ALL).title(title)),
         box_area,
     );
-}
-
-fn render_model_list(
-    catalog: &yi_agent_runtime::models::ModelCatalog,
-    current_ref: Option<&str>,
-) -> String {
-    if catalog.models.is_empty() {
-        return "未配置模型清单（~/.yi-agent/models.json）。\n用 /model add 新增第一个模型。"
-            .to_string();
-    }
-    let mut text = String::from("模型清单:\n");
-    for entry in &catalog.models {
-        // 三个标记是**正交**维度：默认与子 agent 是持久配置，`← 当前` 是本会话
-        // 选择。三者可以落在三条不同条目上，所以不能用 if/else 串成一条链。
-        let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
-        let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
-        // 无会话覆盖（启动、或刚 `/model default`）时回落到清单默认。
-        let is_current = match current_ref {
-            Some(name) => entry.name == name,
-            None => is_default,
-        };
-        let mut marks = Vec::new();
-        if is_default {
-            marks.push("默认");
-        }
-        if is_subagent {
-            marks.push("子 agent");
-        }
-        if is_current {
-            marks.push("← 当前");
-        }
-        let suffix = if marks.is_empty() {
-            String::new()
-        } else {
-            format!("  {}", marks.join("  "))
-        };
-        text.push_str(&format!(
-            "  {}  provider={}  model={}{}\n",
-            entry.name,
-            entry.provider.as_str(),
-            entry.model,
-            suffix
-        ));
-    }
-    match catalog.subagent_model.as_deref() {
-        Some(name) => text.push_str(&format!("子 agent: {name}\n")),
-        None => text.push_str("子 agent: 跟随全局默认\n"),
-    }
-    text.push_str(
-        "提示: /model add 新增 · /model set-default · /model set-subagent · /model <name> 切换本会话",
-    );
-    text
 }
 
 /// Where the current effective reasoning effort comes from.
@@ -5072,51 +5381,30 @@ fn handle_effort_command(
     }
 }
 
-/// Handle `/model`: list the catalog, switch to a named entry, or clear the
-/// session override.
+/// Handle `/model <arg>`: switch to a named entry, or clear the session
+/// override.
+///
+/// Only argument forms reach here. The bare `/model` (opens the interactive
+/// picker) and the `add` / `set-default` / `set-subagent` subcommands are all
+/// intercepted earlier in `execute_slash_command`, so `arg` is always a
+/// non-empty string that is not one of those reserved words.
 ///
 /// Pushes transcript output into `history` and returns the control command to
-/// send (`None` means the argument was handled locally: listing or an unknown
-/// name). All catalog access goes through the injected reference so no test
-/// needs to set `HOME`.
+/// send (`None` means an unknown name was reported locally). All catalog access
+/// goes through the injected reference so no test needs to set `HOME`.
 ///
 /// Reserved keyword: `default` always means "clear the override", so a catalog
 /// entry literally named `default` can never be selected (surfaced in the usage
 /// and unknown-name text; see `SlashCommand::Model`).
 fn handle_model_command(
-    arg: Option<&str>,
+    arg: &str,
     catalog: &yi_agent_runtime::models::ModelCatalog,
-    current_ref: Option<&str>,
     history: &mut HistoryState,
     width: u16,
 ) -> Option<crate::DriverControl> {
-    match arg.map(str::trim).filter(|a| !a.is_empty()) {
-        None => {
-            history.push(
-                HistoryCell::Markdown {
-                    text: render_model_list(catalog, current_ref),
-                },
-                width,
-            );
-            None
-        }
-        Some("default") => Some(crate::DriverControl::SetModel(None)),
-        // `add` 由 `execute_slash_command` 拦下（要开向导）；`set-default` /
-        // `set-subagent` 由各自的选择器处理。走到这里说明调用方没拦，报用法
-        // 比把它当成模型名去查更能说明问题。
-        Some(name @ ("add" | "set-default" | "set-subagent")) => {
-            history.push(
-                HistoryCell::Separator {
-                    label: Some(format!(
-                        "`/model {name}` 是子命令，不是模型名。用法: {}",
-                        SlashCommand::Model.argument_usage().unwrap_or("")
-                    )),
-                },
-                width,
-            );
-            None
-        }
-        Some(name) => {
+    match arg {
+        "default" => Some(crate::DriverControl::SetModel(None)),
+        name => {
             if catalog.models.iter().any(|entry| entry.name == name) {
                 // 只下发显示名:driver 用自己的清单解析 provider/url/key,
                 // 避免用旧配置的 key 去打新 url。
@@ -5274,11 +5562,17 @@ fn execute_slash_command(
         }
         SlashCommand::Model => {
             // 清单是机器级全局文件（`~/.yi-agent/models.json`）；与 app-server 同口径，
-            // 只在命令这一刻读。渲染与切换逻辑收在 `handle_model_command`/`render_model_list`，
-            // 清单经参数注入，测试不碰进程级 HOME。
-            // 三个子命令都要开模态，而模态活在 `PopupStack` 里（本函数看不
+            // 只在命令这一刻读。带参切换收在 `handle_model_command`，清单经参数注入，
+            // 测试不碰进程级 HOME。
+            // 子命令与裸命令都要开模态，而模态活在 `PopupStack` 里（本函数看不
             // 到），所以只回意图信号，由 run_loop 打开。
-            match args.as_deref().map(str::trim) {
+            //
+            // 裸 `/model`（无参数或全空白）打开 `Session` 统一面板：手输模型名在
+            // 名字较长时既难写又易错，方向键选择才是主入口。`filter(|a| !a.is_empty())`
+            // 让 `/model ` 与 `/model   ` 落到同一个 `None` 分支，否则它们会被当成
+            // 一个空模型名去查清单、报「未知模型名」。
+            let name = match args.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+                None => return KeyOutcome::OpenModelPicker(ModelPickerKind::Session),
                 Some("add") => return KeyOutcome::OpenModelWizard,
                 Some("set-default") => {
                     return KeyOutcome::OpenModelPicker(ModelPickerKind::Default);
@@ -5286,11 +5580,11 @@ fn execute_slash_command(
                 Some("set-subagent") => {
                     return KeyOutcome::OpenModelPicker(ModelPickerKind::Subagent);
                 }
-                _ => {}
-            }
-            if let Some(command) =
-                handle_model_command(args.as_deref(), catalog, current_model_ref, history, width)
-            {
+                // 走到这里名字一定非空且不是保留子命令：只有 `<name>` / `default`
+                // / 未知名字三种可能，全部交给 `handle_model_command`。
+                Some(name) => name,
+            };
+            if let Some(command) = handle_model_command(name, catalog, history, width) {
                 let selection = match &command {
                     crate::DriverControl::SetModel(selection) => selection.clone(),
                     _ => None,
@@ -13867,27 +14161,6 @@ mod tests {
         }
     }
 
-    /// The display name on the single line marked `← 当前`. Panics unless
-    /// exactly one line is marked, so a duplicate/wrong mark fails the test.
-    fn marked_entry_name(text: &str) -> String {
-        let marked: Vec<&str> = text
-            .lines()
-            .filter(|line| line.contains("← 当前"))
-            .collect();
-        assert_eq!(
-            marked.len(),
-            1,
-            "恰好一条被标记为当前,实际 {} 条: {marked:?}\n{text}",
-            marked.len()
-        );
-        // 行形如 `  A  provider=…  model=…  ← 当前`：取第一个空白分隔的字段。
-        marked[0]
-            .split_whitespace()
-            .next()
-            .expect("被标记行应含显示名")
-            .to_string()
-    }
-
     /// Collects every `Markdown` cell body pushed into history.
     fn markdown_bodies(history: &HistoryState) -> String {
         history
@@ -14161,58 +14434,11 @@ mod tests {
     }
 
     #[test]
-    fn model_command_lists_the_catalog_when_given_no_args() {
-        let catalog = model_catalog_for_tests();
-        let mut history = HistoryState::new();
-
-        // 启动(无会话覆盖):标记应落在清单 default_model 上。
-        let command = handle_model_command(None, &catalog, None, &mut history, 80);
-
-        assert!(command.is_none(), "listing must not send a control command");
-        let text = markdown_bodies(&history);
-        assert!(
-            text.contains("A") && text.contains("B") && text.contains("C"),
-            "显示名清单: {text}"
-        );
-        assert!(text.contains("当前"), "当前选中标记: {text}");
-        // 恰好一行被标记,且是 default_model 条目 A。
-        assert_eq!(
-            marked_entry_name(&text),
-            "A",
-            "启动时应标记默认条目: {text}"
-        );
-    }
-
-    #[test]
-    fn model_command_marks_only_the_selected_display_name() {
-        let catalog = model_catalog_for_tests();
-        let mut history = HistoryState::new();
-
-        // 会话覆盖为 B:即便 A/C 共用 model-a,也只标记 B 一行。
-        let command = handle_model_command(None, &catalog, Some("B"), &mut history, 80);
-
-        assert!(command.is_none());
-        let text = markdown_bodies(&history);
-        assert_eq!(
-            marked_entry_name(&text),
-            "B",
-            "只标记用户选中的显示名: {text}"
-        );
-        // A、C 与选中项 B 的 model 串不同也无妨;旧实现按 model 串匹配,
-        // 会漏标 B —— 这里显式钉死没有别的行被标记。
-        assert_eq!(
-            text.lines().filter(|line| line.contains("当前")).count(),
-            1,
-            "只能有一条当前标记: {text}"
-        );
-    }
-
-    #[test]
     fn model_command_switches_to_a_named_entry() {
         let catalog = model_catalog_for_tests();
         let mut history = HistoryState::new();
 
-        let command = handle_model_command(Some("B"), &catalog, None, &mut history, 80);
+        let command = handle_model_command("B", &catalog, &mut history, 80);
 
         // 显示名随命令下发;driver 用自己的清单解析 provider/url/key,避免用旧
         // 配置的 key 去打新 url。
@@ -14227,7 +14453,7 @@ mod tests {
         let catalog = model_catalog_for_tests();
         let mut history = HistoryState::new();
 
-        let command = handle_model_command(Some("nope"), &catalog, None, &mut history, 80);
+        let command = handle_model_command("nope", &catalog, &mut history, 80);
 
         assert!(command.is_none(), "未知名字不得发出切换命令");
         let labels = separator_labels(&history);
@@ -14246,7 +14472,7 @@ mod tests {
         let catalog = model_catalog_for_tests();
         let mut history = HistoryState::new();
 
-        let command = handle_model_command(Some("default"), &catalog, Some("B"), &mut history, 80);
+        let command = handle_model_command("default", &catalog, &mut history, 80);
 
         // `None` = 清覆盖,driver 回落到清单 default_model。
         // 注:`default` 是保留字,清单里同名的条目永远选不中(见
@@ -15569,17 +15795,34 @@ mod tests {
         next.default_model = Some("B".into());
         yi_agent_runtime::models::save_catalog_to(&path, &next).unwrap();
         state.reload_for_session(&mut current_ref, false);
-        let text = render_model_list(state.catalog(), current_ref.as_deref());
-        let a = text
-            .lines()
-            .find(|line| line.trim_start().starts_with("A "))
-            .unwrap();
-        let b = text
-            .lines()
-            .find(|line| line.trim_start().starts_with("B "))
-            .unwrap();
-        assert!(a.contains("← 当前"), "{text}");
-        assert!(b.contains("默认") && !b.contains("← 当前"), "{text}");
+
+        // 重读把会话选择钉在旧默认 A 上：运行中的 agent 不因新默认而切走。
+        assert_eq!(
+            current_ref.as_deref(),
+            Some("A"),
+            "会话选择应固定为旧默认 A"
+        );
+        // 清单本身要看到盘上的新默认 B。
+        assert_eq!(
+            state.catalog().default_model.as_deref(),
+            Some("B"),
+            "reload 之后清单默认应变成 B"
+        );
+        // 「当前」与「默认」是正交维度，此刻分别落在 A 与 B 上：
+        // A 是会话当前（不是默认），B 是默认（不是当前）。
+        let marks_of = |name: &str| {
+            let entry = state
+                .catalog()
+                .models
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("entry {name} missing"));
+            model_marks(entry, state.catalog(), current_ref.as_deref())
+        };
+        let (a_default, _, a_current) = marks_of("A");
+        let (b_default, _, b_current) = marks_of("B");
+        assert!(!a_default && a_current, "A 应是当前、不是默认");
+        assert!(b_default && !b_current, "B 应是默认、不是当前");
     }
 
     #[test]
@@ -15606,6 +15849,7 @@ mod tests {
         );
         let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
         let mut history = HistoryState::new();
+        let mut session_ui = SessionUi::new("model-a");
         let (input, _input_rx) = tokio::sync::mpsc::channel(1);
         let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
         let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
@@ -15626,6 +15870,7 @@ mod tests {
                 channels: &channels,
                 layout: &layout,
                 model_state: &mut state,
+                session_ui: &mut session_ui,
             },
         ));
         assert!(!path.exists(), "无可选项不应创建或清空配置文件");
@@ -15633,6 +15878,12 @@ mod tests {
             separator_labels(&history)
                 .iter()
                 .any(|s| s.contains("/model add"))
+        );
+        // 这个模态此刻什么也做不了，必须关掉：留着它会让用户反复按 Enter，
+        // 每次再追加一句同样的提示。
+        assert!(
+            stack.model_picker.is_none(),
+            "无可选项按下 Enter 后选择器必须关闭"
         );
     }
 
@@ -16095,11 +16346,14 @@ mod tests {
         );
     }
 
-    // ---- Task 6: 清单可变状态与列表标记 ----
+    // ---- Task 6: 清单可变状态与重读 ----
 
-    /// 写完盘后列表必须能看到新条目（启动快照会漏掉它）。
+    /// 写完盘后 `reload()` 必须能看到新条目（启动快照会漏掉它）。
+    ///
+    /// 这条是选择器标记能刷新的前提：向导 `append_model` 之后、以及
+    /// Default/Subagent 写盘之后都走 `reload()`，清单不重读就永远是旧快照。
     #[test]
-    fn model_list_shows_a_new_entry_after_a_write() {
+    fn reload_picks_up_a_new_entry_after_a_write() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("models.json");
         // 以空清单播种，路径指向临时文件：`reload()` 之后才应该看到新条目。
@@ -16134,47 +16388,7 @@ mod tests {
         );
         state.reload();
         assert_eq!(state.catalog().models.len(), 1);
-
-        let text = render_model_list(state.catalog(), None);
-        assert!(text.contains("Fresh"), "{text}");
-    }
-
-    /// 三个标记是正交的：默认、子 agent、本会话选择可以落在三条不同条目上。
-    #[test]
-    fn model_list_marks_default_and_subagent_separately_from_the_session_selection() {
-        let mut catalog = model_catalog_for_tests();
-        catalog.subagent_model = Some("C".into());
-        let text = render_model_list(&catalog, Some("B"));
-
-        let line_of = |name: &str| {
-            text.lines()
-                .find(|line| line.trim_start().starts_with(name))
-                .unwrap_or_else(|| panic!("entry {name} missing:\n{text}"))
-                .to_string()
-        };
-        assert!(line_of("A").contains("默认"), "{text}");
-        assert!(!line_of("A").contains("← 当前"), "{text}");
-        assert!(line_of("B").contains("← 当前"), "{text}");
-        assert!(!line_of("B").contains("默认"), "{text}");
-        assert!(line_of("C").contains("子 agent"), "{text}");
-        // C 是子 agent，但本会话选的是 B：两者不能互相顶替。
-        assert!(!line_of("C").contains("← 当前"), "{text}");
-    }
-
-    /// 没有 subagent 覆盖时明确说「跟随全局默认」，而不是留空让人猜。
-    #[test]
-    fn model_list_states_that_subagents_follow_the_global_default() {
-        let catalog = model_catalog_for_tests();
-        let text = render_model_list(&catalog, None);
-        assert!(text.contains("子 agent: 跟随全局默认"), "{text}");
-        assert!(text.contains("/model add"), "{text}");
-    }
-
-    /// 空清单要给出下一步该做什么，而不是只说「没有」。
-    #[test]
-    fn an_empty_catalog_points_at_model_add() {
-        let text = render_model_list(&yi_agent_runtime::models::ModelCatalog::default(), None);
-        assert!(text.contains("/model add"), "{text}");
+        assert_eq!(state.catalog().models[0].name, "Fresh");
     }
 
     // ---- Task 7: set-default / set-subagent 选择器 ----
@@ -16186,10 +16400,10 @@ mod tests {
         let picker = ModelPicker::new(ModelPickerKind::Subagent, &catalog);
         assert_eq!(picker.selected, 0);
         assert_eq!(picker.selected_name(), Some(None));
-        assert_eq!(
-            picker.entries.first().map(String::as_str),
-            Some(FOLLOW_GLOBAL_LABEL)
-        );
+        assert!(matches!(
+            picker.items.first(),
+            Some(PickerItem::FollowGlobal)
+        ));
     }
 
     /// 默认模型选择器没有「清除」行：清空 `default_model` 等于让机器退回未配置。
@@ -16197,7 +16411,7 @@ mod tests {
     fn set_default_picker_has_no_clear_row() {
         let catalog = model_catalog_for_tests();
         let picker = ModelPicker::new(ModelPickerKind::Default, &catalog);
-        assert_eq!(picker.entries.len(), catalog.models.len());
+        assert_eq!(picker.items.len(), catalog.models.len());
         // 预选当前默认（`A`），而不是第一项之外的东西。
         assert_eq!(picker.selected_name(), Some(Some("A".to_string())));
     }
@@ -16212,7 +16426,469 @@ mod tests {
         for _ in 0..10 {
             picker.move_down();
         }
-        assert_eq!(picker.selected, picker.entries.len() - 1);
+        assert_eq!(picker.selected, picker.items.len() - 1);
+    }
+
+    // ---- 裸 `/model` 打开的 `Session` 统一面板 ----
+
+    /// 把一次按键喂给拦截链。
+    ///
+    /// `InterceptContext` 的十个字段在每个断言前后都要重新借一遍；收在这里
+    /// 才能让测试读起来是一串「按键 → 断言」，而不是一堵构造样板。
+    #[allow(clippy::too_many_arguments)]
+    fn press_key(
+        code: KeyCode,
+        stack: &mut PopupStack,
+        bookkeeping: &mut LoopBookkeeping,
+        history: &mut HistoryState,
+        dir: &std::path::Path,
+        manager: &yi_agent_tools::ProcessManager,
+        channels: &TuiChannels,
+        layout: &LayoutInfo,
+        state: &mut ModelState,
+        session_ui: &mut SessionUi,
+    ) -> bool {
+        handle_key_intercepts(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &mut InterceptContext {
+                popup_stack: stack,
+                loop_bk: bookkeeping,
+                history,
+                workdir: dir,
+                process_manager: manager,
+                channels,
+                layout,
+                model_state: state,
+                session_ui,
+            },
+        )
+    }
+
+    /// 裸敲 `/model` 打开 `Session` 统一选择器，不再向历史区倾倒纯文本清单。
+    #[test]
+    fn bare_model_command_opens_session_picker() {
+        let catalog = model_catalog_for_tests();
+        let mut history = HistoryState::new();
+        let cost = CostTracker::default();
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel(4);
+        let mut queued = crate::tui::queued::DeliveredInterjections::default();
+        let mcp = yi_agent_mcp::McpManager::empty();
+        let config = snapshot_for_tests();
+
+        let outcome = execute_slash_command(
+            SlashCommand::Model,
+            None,
+            &mut history,
+            80,
+            &cost,
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            std::path::Path::new("."),
+            &mut queued,
+            &mcp,
+            &config,
+            "model-a",
+            None,
+            &catalog,
+            None,
+            EffortSource::Unset,
+            None,
+        );
+        assert!(matches!(
+            outcome,
+            KeyOutcome::OpenModelPicker(ModelPickerKind::Session)
+        ));
+        assert!(
+            history.cells.is_empty(),
+            "裸 /model 不再往历史区写纯文本清单"
+        );
+
+        // 纯空白参数与无参数同义：都该打开面板而不是当作模型名。
+        let outcome_blank = execute_slash_command(
+            SlashCommand::Model,
+            Some("   ".to_string()),
+            &mut history,
+            80,
+            &cost,
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            std::path::Path::new("."),
+            &mut queued,
+            &mcp,
+            &config,
+            "model-a",
+            None,
+            &catalog,
+            None,
+            EffortSource::Unset,
+            None,
+        );
+        assert!(matches!(
+            outcome_blank,
+            KeyOutcome::OpenModelPicker(ModelPickerKind::Session)
+        ));
+    }
+
+    /// 在 `Session` 面板选模型或「跟随全局默认」按 Enter：下发 SetModel、
+    /// 更新 `current_model_ref` 并关闭弹窗。
+    #[test]
+    fn session_picker_enter_dispatches_model_switch_and_follow_global() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut state = ModelState::new(model_catalog_for_tests(), path);
+        let mut stack = PopupStack::new();
+        let mut session_ui = SessionUi::new("model-a");
+        let manager = yi_agent_tools::ProcessManager::new(dir.path().to_path_buf());
+        let notifier = crate::tui::notify::Notifier::new(
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Unfocused,
+            &crate::tui::notify::TerminalEnv::from_process(),
+        );
+        let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
+        let mut history = HistoryState::new();
+        let (input, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control, mut control_rx) = tokio::sync::mpsc::channel(4);
+        let (decision, _decision_rx) = tokio::sync::mpsc::channel(1);
+        let channels = TuiChannels::from_senders(&input, &interrupt, &kill, &control, &decision);
+        let layout = LayoutInfo {
+            chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
+        };
+
+        // 打开面板（预选 A），下移一次选 B，按 Enter。
+        stack.model_picker = Some(ModelPicker::new_session(state.catalog(), None));
+        assert!(press_key(
+            KeyCode::Down,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+        assert_eq!(
+            control_rx.try_recv().ok(),
+            Some(crate::DriverControl::SetModel(Some("B".into())))
+        );
+        assert_eq!(session_ui.current_model_ref.as_deref(), Some("B"));
+
+        // 再次打开（预选 B，索引 1），下移两次到 FollowGlobal（索引 3），按 Enter。
+        stack.model_picker = Some(ModelPicker::new_session(
+            state.catalog(),
+            session_ui.current_model_ref.as_deref(),
+        ));
+        assert!(press_key(
+            KeyCode::Down,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(press_key(
+            KeyCode::Down,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+        assert_eq!(
+            control_rx.try_recv().ok(),
+            Some(crate::DriverControl::SetModel(None))
+        );
+        assert_eq!(session_ui.current_model_ref, None);
+    }
+
+    /// control 通道已关闭时，选择模型失败不应更新 `current_model_ref`，
+    /// 并在历史区写提示。
+    #[test]
+    fn session_picker_switch_failure_preserves_ref_and_reports_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut state = ModelState::new(model_catalog_for_tests(), path);
+        let mut stack = PopupStack::new();
+        let mut session_ui = SessionUi::new("model-a");
+        session_ui.current_model_ref = Some("A".into());
+        let manager = yi_agent_tools::ProcessManager::new(dir.path().to_path_buf());
+        let notifier = crate::tui::notify::Notifier::new(
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Unfocused,
+            &crate::tui::notify::TerminalEnv::from_process(),
+        );
+        let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
+        let mut history = HistoryState::new();
+        let (input, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control, control_rx) = tokio::sync::mpsc::channel(1);
+        drop(control_rx); // 通道已关闭：`try_send` 立即失败。
+        let (decision, _decision_rx) = tokio::sync::mpsc::channel(1);
+        let channels = TuiChannels::from_senders(&input, &interrupt, &kill, &control, &decision);
+        let layout = LayoutInfo {
+            chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
+        };
+
+        stack.model_picker = Some(ModelPicker::new_session(state.catalog(), Some("A")));
+        assert!(press_key(
+            KeyCode::Down,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+        assert_eq!(
+            session_ui.current_model_ref.as_deref(),
+            Some("A"),
+            "下发失败时不得谎报已切换"
+        );
+        assert!(
+            separator_labels(&history)
+                .iter()
+                .any(|s| s.contains("模型切换未下发")),
+            "失败必须在历史区留下提示"
+        );
+    }
+
+    /// 动作流转：`+ 新增模型` 打开向导；`设置默认模型...` 进入子选择器，
+    /// 按 Esc 返回 Session 面板；直接 `/model set-default` 打开的子选择器
+    /// 按 Esc 直接关闭。
+    #[test]
+    fn session_picker_actions_and_subpicker_esc_navigation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut state = ModelState::new(model_catalog_for_tests(), path);
+        let mut stack = PopupStack::new();
+        let mut session_ui = SessionUi::new("model-a");
+        let manager = yi_agent_tools::ProcessManager::new(dir.path().to_path_buf());
+        let notifier = crate::tui::notify::Notifier::new(
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Unfocused,
+            &crate::tui::notify::TerminalEnv::from_process(),
+        );
+        let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
+        let mut history = HistoryState::new();
+        let (input, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control, _control_rx) = tokio::sync::mpsc::channel(4);
+        let (decision, _decision_rx) = tokio::sync::mpsc::channel(1);
+        let channels = TuiChannels::from_senders(&input, &interrupt, &kill, &control, &decision);
+        let layout = LayoutInfo {
+            chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
+        };
+
+        // 1) 从 Session 选 OpenSetDefault（索引 5）→ 进入 Default 子选择器，
+        //    Esc 返回 Session。
+        let mut picker = ModelPicker::new_session(state.catalog(), None);
+        picker.selected = 5;
+        stack.model_picker = Some(picker);
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert_eq!(
+            stack
+                .model_picker
+                .as_ref()
+                .map(|p| (p.kind, p.return_to_session)),
+            Some((ModelPickerKind::Default, true))
+        );
+        assert!(press_key(
+            KeyCode::Esc,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert_eq!(
+            stack.model_picker.as_ref().map(|p| p.kind),
+            Some(ModelPickerKind::Session)
+        );
+
+        // 2) 从 Session 选 AddModel（索引 4）→ 关闭 picker，打开 model_wizard。
+        stack.model_picker.as_mut().unwrap().selected = 4;
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+        assert!(stack.model_wizard.is_some());
+        // 「+ 新增模型」必须按 `selected_item()` 分派：`selected_name()` 会把
+        // 「选中动作行」与「清单为空」都压成 `None`，会顺手报一句「没有可选模型」，
+        // 把用户指去他自己正要做的动作。
+        assert!(
+            !separator_labels(&history)
+                .iter()
+                .any(|label| label.contains("没有可选模型")),
+            "选「+ 新增模型」不得报「没有可选模型」: {:?}",
+            separator_labels(&history)
+        );
+        stack.model_wizard = None;
+
+        // 3) 直接打开 Default 子选择器（return_to_session = false），Esc 直接关闭。
+        stack.model_picker = Some(ModelPicker::new(ModelPickerKind::Default, state.catalog()));
+        assert!(press_key(
+            KeyCode::Esc,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+    }
+
+    /// `Session` 面板列出所有模型 + 跟随全局默认 + 三个动作项，
+    /// 并预选当前生效模型（覆盖优先于全局默认）。
+    #[test]
+    fn session_picker_preselects_current_override_or_default() {
+        let mut catalog = model_catalog_for_tests();
+        catalog.subagent_model = Some("C".into());
+
+        // 有会话覆盖 B：预选 B，且 B 标 is_current，A 标 is_default，C 标 is_subagent。
+        let picker = ModelPicker::new_session(&catalog, Some("B"));
+        assert_eq!(picker.kind, ModelPickerKind::Session);
+        assert_eq!(picker.selected, 1);
+        assert!(matches!(
+            picker.selected_item(),
+            Some(PickerItem::Model {
+                name,
+                is_current: true,
+                is_default: false,
+                is_subagent: false,
+                ..
+            }) if name == "B"
+        ));
+        // 条目顺序：A, B, C, FollowGlobal, AddModel, OpenSetDefault, OpenSetSubagent
+        assert_eq!(picker.items.len(), 7);
+        assert!(matches!(picker.items[3], PickerItem::FollowGlobal));
+        assert!(matches!(
+            picker.items[4],
+            PickerItem::Action(ModelPickerAction::AddModel)
+        ));
+        assert!(matches!(
+            picker.items[5],
+            PickerItem::Action(ModelPickerAction::OpenSetDefault)
+        ));
+        assert!(matches!(
+            picker.items[6],
+            PickerItem::Action(ModelPickerAction::OpenSetSubagent)
+        ));
+
+        // 无会话覆盖：回落预选 default_model（A）。
+        let picker_default = ModelPicker::new_session(&catalog, None);
+        assert_eq!(picker_default.selected, 0);
+        assert!(matches!(
+            picker_default.selected_item(),
+            Some(PickerItem::Model {
+                name,
+                is_current: true,
+                is_default: true,
+                ..
+            }) if name == "A"
+        ));
+    }
+
+    /// 清单为空时，`Session` 面板仅提供「+ 新增模型」，避免无意义的空操作项。
+    #[test]
+    fn session_picker_with_empty_catalog_only_offers_add_model() {
+        let empty = yi_agent_runtime::models::ModelCatalog::default();
+        let picker = ModelPicker::new_session(&empty, None);
+        assert_eq!(picker.items.len(), 1);
+        assert_eq!(picker.selected, 0);
+        assert!(matches!(
+            picker.selected_item(),
+            Some(PickerItem::Action(ModelPickerAction::AddModel))
+        ));
     }
 
     /// 选中项写到盘上，且只改指针不动条目。
@@ -16252,9 +16928,9 @@ mod tests {
         );
     }
 
-    /// 选择器写入后列表要立刻反映新指针，不需要重启。
+    /// 选择器写入后清单要立刻反映新指针，不需要重启。
     #[test]
-    fn the_listing_reflects_a_pointer_write_after_reload() {
+    fn reload_picks_up_a_new_default_pointer() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("models.json");
         yi_agent_runtime::models::save_catalog_to(&path, &model_catalog_for_tests()).unwrap();
@@ -16262,24 +16938,17 @@ mod tests {
             yi_agent_runtime::models::load_catalog_from(&path),
             path.clone(),
         );
-        assert!(
-            render_model_list(state.catalog(), None)
-                .lines()
-                .any(|l| l.trim_start().starts_with('A') && l.contains("默认"))
-        );
+        // 「之前」断言：写指针前默认仍是 A —— 这正是证明 reload 起作用的对照。
+        assert_eq!(state.catalog().default_model.as_deref(), Some("A"));
 
         yi_agent_runtime::models::set_default_model(&path, Some("B")).unwrap();
         state.reload();
 
-        let text = render_model_list(state.catalog(), None);
-        let line_of = |name: &str| {
-            text.lines()
-                .find(|line| line.trim_start().starts_with(name))
-                .unwrap_or_else(|| panic!("entry {name} missing:\n{text}"))
-                .to_string()
-        };
-        assert!(line_of("B").contains("默认"), "{text}");
-        assert!(!line_of("A").contains("默认"), "{text}");
+        assert_eq!(
+            state.catalog().default_model.as_deref(),
+            Some("B"),
+            "reload 之后默认指针应变成 B"
+        );
     }
 
     #[test]
@@ -16505,6 +17174,248 @@ mod tests {
         // Down: back to the last row, end of buffer.
         assert_eq!(press(&mut side, KeyCode::Down), KeyOutcome::None);
         assert_eq!(side.input.cursor, side.input.buffer.len());
+    }
+
+    /// 把一行 buffer 读成字符串，跳过宽字符的续接单元格。
+    ///
+    /// 直接 `(0..width).map(|x| buf[(x, y)].symbol())` 拼串对 CJK 不成立：宽字符
+    /// 的第二格是 ratatui 写入的空白填充格，拼出来是「选 择 模 型」，永远匹配不到
+    /// 「选择模型」。这里按每格的显示宽度前进，跳过填充格，同时保留真正的空格
+    /// （`[子 agent]`、提示栏里的 ` · `）。
+    fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {
+        let mut out = String::new();
+        let mut x = 0;
+        while x < width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            x += UnicodeWidthStr::width(sym).max(1) as u16;
+        }
+        out
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer, width: u16, height: u16) -> String {
+        let mut rendered = String::new();
+        for y in 0..height {
+            rendered.push_str(&buffer_row_text(buf, y, width));
+            rendered.push('\n');
+        }
+        rendered
+    }
+
+    /// `Session` 面板渲染：详情、三个正交标记、动作区分隔行、提示栏都必须出现。
+    ///
+    /// 断言的是**不同条目**上的标记：默认落 A、当前落 B、子 agent 落 C。若渲染器
+    /// 把三个维度串成一条 if/else 链，就只可能同时出现在同一行，这条会挂。
+    #[test]
+    fn session_picker_renders_marks_separator_and_hint() {
+        use ratatui::backend::TestBackend;
+
+        let mut catalog = model_catalog_for_tests();
+        catalog.subagent_model = Some("C".into());
+        let picker = ModelPicker::new_session(&catalog, Some("B"));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_model_picker(f, &picker, area, TuiTheme::DARK);
+            })
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 80, 24);
+        assert!(rendered.contains("选择模型"), "{rendered}");
+        assert!(rendered.contains("[默认]"), "{rendered}");
+        assert!(rendered.contains("[当前]"), "{rendered}");
+        assert!(rendered.contains("[子 agent]"), "{rendered}");
+        assert!(rendered.contains("── 操作 ──"), "{rendered}");
+        assert!(rendered.contains("+ 新增模型"), "{rendered}");
+        assert!(
+            rendered.contains("↑↓ 选择 · Enter 确认 · Esc 取消"),
+            "{rendered}"
+        );
+        // 详情：provider 与 model 必须在同一行出现，否则「选哪个」没法判断。
+        assert!(rendered.contains("anthropic · model-a"), "{rendered}");
+        // 标记必须落在正确的条目上，而不是随便某行。
+        let row_a = rendered
+            .lines()
+            .find(|l| l.contains("  A  (anthropic · model-a)"))
+            .expect("A 行");
+        assert!(row_a.contains("[默认]"), "A 应是默认: {row_a}");
+        assert!(!row_a.contains("[当前]"), "A 不是当前: {row_a}");
+        let row_b = rendered
+            .lines()
+            .find(|l| l.contains("  B  (openai · model-b)"))
+            .expect("B 行");
+        assert!(row_b.contains("[当前]"), "B 应是当前: {row_b}");
+        assert!(!row_b.contains("[默认]"), "B 不是默认: {row_b}");
+        let row_c = rendered
+            .lines()
+            .find(|l| l.contains("  C  (anthropic · model-a)"))
+            .expect("C 行");
+        assert!(row_c.contains("[子 agent]"), "C 应是子 agent: {row_c}");
+        assert!(!row_c.contains("[当前]"), "C 不是当前: {row_c}");
+        // 跟随项必须可见：它是「清掉会话覆盖、回到全局默认」的唯一入口，
+        // 少了这一行用户就没有回退路径（删掉 new_session 里的 push 也不会挂别的测试）。
+        assert!(
+            rendered.contains(FOLLOW_GLOBAL_LABEL),
+            "缺少跟随全局默认项: {rendered}"
+        );
+        let follow_row = rendered
+            .lines()
+            .find(|l| l.contains(FOLLOW_GLOBAL_LABEL))
+            .expect("跟随行");
+        assert!(
+            !follow_row.contains("[当前]") && !follow_row.contains("[默认]"),
+            "跟随项不应带任何标记: {follow_row}"
+        );
+    }
+
+    /// 子选择器（`Default`/`Subagent`）不渲染「跟随全局默认」行之外的会话标记，
+    /// 且默认选择器整体不得出现跟随项（默认模型没有「不设」状态）。
+    #[test]
+    fn child_pickers_omit_session_marks_and_default_has_no_follow_row() {
+        use ratatui::backend::TestBackend;
+
+        let mut catalog = model_catalog_for_tests();
+        catalog.subagent_model = Some("C".into());
+
+        let default_picker = ModelPicker::new(ModelPickerKind::Default, &catalog);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_model_picker(f, &default_picker, area, TuiTheme::DARK);
+            })
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 80, 24);
+        assert!(rendered.contains("选择默认模型"), "{rendered}");
+        assert!(
+            !rendered.contains("[默认]"),
+            "默认选择器不该标记默认: {rendered}"
+        );
+        assert!(
+            !rendered.contains("[当前]"),
+            "默认选择器不该标记当前: {rendered}"
+        );
+        assert!(
+            !rendered.contains(FOLLOW_GLOBAL_LABEL),
+            "默认模型没有「不设」状态: {rendered}"
+        );
+    }
+
+    /// 超长模型列表移到末尾动作项时，选中行（含分隔行偏移）必须滚进可视区。
+    ///
+    /// 25 个模型 + 跟随项 + 3 个动作 = 29 个可选项，加 1 个分隔行共 30 个显示行；
+    /// 80x20 时框高 20、可视 17 行。末项在第 29 行，不滚动就必然在框外——所以这条
+    /// 只有在滚动数学真的按显示行（含分隔行）算时才可能通过。
+    #[test]
+    fn session_picker_scrolls_to_keep_bottom_action_visible() {
+        use ratatui::backend::TestBackend;
+        use yi_agent_runtime::models::{ModelCatalog, ModelEntry, ModelProvider};
+
+        let models = (0..25)
+            .map(|i| ModelEntry {
+                name: format!("model-{i:02}"),
+                provider: ModelProvider::Openai,
+                api_url: "https://example.com".into(),
+                model: format!("gpt-{i:02}"),
+                api_key: "sk-test".into(),
+                api_style: None,
+                reasoning_effort: None,
+                reasoning_capabilities: None,
+                context_length: None,
+                limits: None,
+            })
+            .collect();
+        let catalog = ModelCatalog {
+            models,
+            default_model: Some("model-00".into()),
+            subagent_model: None,
+        };
+        let mut picker = ModelPicker::new_session(&catalog, None);
+        for _ in 0..40 {
+            picker.move_down();
+        }
+        assert!(matches!(
+            picker.selected_item(),
+            Some(PickerItem::Action(ModelPickerAction::OpenSetSubagent))
+        ));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_model_picker(f, &picker, area, TuiTheme::DARK);
+            })
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 80, 20);
+        assert!(
+            rendered.contains("设置子 agent 模型..."),
+            "末项应滚动进可视区:\n{rendered}"
+        );
+        // 选中行必须真的落在可视区内，而不是仅仅因为名字碰巧出现。
+        let selected_row = rendered
+            .lines()
+            .find(|l| l.contains("设置子 agent 模型..."))
+            .expect("末项行");
+        assert!(selected_row.trim_start().starts_with('│'), "{rendered}");
+        // 顶部不能还是第 0 个模型：滚动应真的发生。
+        assert!(
+            !rendered.contains("model-00") || !rendered.contains("model-01"),
+            "滚动没有生效，列表仍停在顶部:\n{rendered}"
+        );
+    }
+
+    /// 通过命令补全弹窗（如输入 `/mod` 直接按 Enter）触发 `/model` 时，
+    /// 同样必须触发磁盘清单刷新，否则打开选择器会看到过期的模型列表。
+    #[test]
+    fn model_completion_popup_enter_triggers_catalog_reload() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+
+        // 1) 直接输入 `/model` + Enter：应刷新。
+        assert!(should_reload_models_for_enter(false, enter, "/model", None));
+        assert!(should_reload_models_for_enter(
+            false,
+            enter,
+            "/model add",
+            None
+        ));
+
+        // 2) 只输入 `/mod`，命令补全弹窗选中 `model`，直接 Enter：必须刷新。
+        let mut popup: Option<CommandPopup> = None;
+        sync_popup(&mut popup, "/mod", PopupScope::Main);
+        assert_eq!(
+            popup.as_ref().and_then(|p| p.selected()).map(|c| c.name()),
+            Some("model")
+        );
+        assert!(should_reload_models_for_enter(
+            false,
+            enter,
+            "/mod",
+            popup.as_ref()
+        ));
+
+        // 3) 非 Enter、旁支视图、或补全选中其它命令时不得刷新。
+        assert!(!should_reload_models_for_enter(
+            false,
+            tab,
+            "/mod",
+            popup.as_ref()
+        ));
+        assert!(!should_reload_models_for_enter(
+            true,
+            enter,
+            "/mod",
+            popup.as_ref()
+        ));
+        let mut other_popup: Option<CommandPopup> = None;
+        sync_popup(&mut other_popup, "/hel", PopupScope::Main);
+        assert!(!should_reload_models_for_enter(
+            false,
+            enter,
+            "/hel",
+            other_popup.as_ref()
+        ));
     }
 }
 
