@@ -231,15 +231,17 @@ if [ ! -d "$APP_SRC" ]; then
   exit 1
 fi
 
-# --- 4. 签名与运行时清单 -------------------------------------------------
-# 顺序固定，由 finalize-runtime-bundle.sh 保证：先签 sidecar（字节定稿）→
-# 写 runtime-sidecar.json（含最终 digest）→ 签外层 app → verify 并复核
-# digest。**不能再 --deep**：它会把已签的 sidecar 重签一遍，使刚写下的
-# digest 与实际文件不符，而清单正是桌面壳用来证明「要跑的 daemon 就是
-# 我发的那个」的依据。
-gh_note "stage: finalize bundle"
-log "finalize 运行时清单并重签"
-bash "$HERE/scripts/finalize-runtime-bundle.sh" "$APP_SRC" || { gh_err "finalize-runtime-bundle failed"; exit 1; }
+# --- 4. 签名 -------------------------------------------------------------
+# 顺序固定（与 CLAUDE.md「换二进制后三层重签」一致）：先签 sidecar（字节
+# 定稿）→ 若存在再签桌面壳 → 签外层 app → verify。**不能用 --deep**：它会
+# 把已签的 sidecar 重签一遍，语义与发布时的实际签名顺序不一致。
+gh_note "stage: sign bundle"
+log "重签 bundle"
+codesign --force --sign - "$APP_SRC/Contents/MacOS/yi-agent"
+if [ -f "$APP_SRC/Contents/MacOS/desktop" ]; then
+  codesign --force --sign - "$APP_SRC/Contents/MacOS/desktop"
+fi
+codesign --force --sign - "$APP_SRC"
 
 gh_note "stage: verify signature"
 log "校验签名"
