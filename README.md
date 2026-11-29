@@ -91,6 +91,8 @@ cp -r /tmp/superpowers/skills/* ~/.yi-agent/skills/
 
 想只在某个项目里用，把 skill 放进 `<项目>/.yi-agent/skills/`。
 
+装好 superpowers 后，可以配合项目看板把 spec + plan 交给后台自动开发与串行合入，详见 [看板使用指南](docs/kanban-guide.md)。
+
 ## 更多
 
 细节都收在 [使用指南](docs/guide.md)：非交互模式、远程连接、配置项与路径、
