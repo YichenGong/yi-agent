@@ -152,6 +152,10 @@ impl Sidecar {
     ///
     /// 替换前必须关闭旧的：它的 pending 表属于上一代 sidecar，留着会让下一次
     /// 请求复用一条已经不存在的 id。
+    ///
+    /// `spawn_local_once` 改为纯嵌入式模式后本方法暂时没有调用方；管理面相关
+    /// 代码整体留到后续阶段删除，故此处显式允许 dead_code 而不掩盖其它警告。
+    #[allow(dead_code)]
     fn set_management_session(
         &self,
         session: std::sync::Arc<crate::runtime_management::ManagementSession>,
@@ -1254,13 +1258,6 @@ fn spawn_local_once(
         .map_err(|e| format!("sidecar not found: {e}"))?
         .args(sidecar_args(configured_relay().as_deref()));
 
-    // 让 sidecar 打开本地管理面。
-    //
-    // 这个变量**不是**鉴权：任何人设一个环境变量都能设它。它只决定"是否尝试
-    // 私有握手"，真正的边界是第一帧的秘密。远端槽位不设它——壳不向远端发送
-    // 本地授权，也不该让远端进程出现一个永远等不到凭据的管理会话。
-    cmd = cmd.env(crate::runtime_management::MANAGEMENT_ENV, "1");
-
     // 从 Finder 启动时 `PATH` 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，代理跑
     // `npm` / `node` / `brew` 会 `command not found`。登录 shell 才知道用户
     // 真正的那份 `PATH`，所以启动时问它一次。失败就不注入，继承原值。
@@ -1283,25 +1280,8 @@ fn spawn_local_once(
         .spawn()
         .map_err(|e| format!("sidecar spawn failed: {e}"))?;
 
-    // 管理会话的第一帧必须在**任何业务写入之前**送到 sidecar 的 stdin。
-    //
-    // 先建会话、再写第一帧、最后登记槽位：登记槽位会让前端拿到"可以发 rpc"的
-    // 信号，而服务端在 bootstrap 完成前会拒绝业务帧。顺序反了会表现为"刚启动
-    // 就报 unauthorized"，看起来像权限 bug 而不是时序 bug。
-    let session = Arc::new(crate::runtime_management::ManagementSession::new(
-        crate::runtime_management::ManagementSession::mint_secret(),
-        uuid::Uuid::new_v4().simple().to_string(),
-    ));
-    let mut child = child;
-    let bootstrap = serde_json::to_vec(&session.bootstrap_frame())
-        .map_err(|error| format!("bootstrap frame: {error}"))?;
-    child
-        .write(&bootstrap)
-        .and_then(|()| child.write(b"\n"))
-        .map_err(|error| format!("bootstrap write failed: {error}"))?;
-    app.state::<Sidecar>()
-        .set_management_session(Arc::clone(&session));
-
+    // Sidecar 以纯嵌入式 stdio 模式启动：没有管理环境变量，也没有 bootstrap
+    // 首帧。壳不注册任何管理会话，管理面相关代码留待后续阶段删除。
     app.state::<Sidecar>()
         .set_slot(key.clone(), Arc::new(Mutex::new(Some(child))));
 
@@ -1602,6 +1582,35 @@ mod tests {
         for method in ["thread/resume", "turn/start", "runtime/status"] {
             assert!(reject_reserved_method(method).is_ok(), "{method}");
         }
+    }
+
+    /// 本地 sidecar 以纯嵌入式 stdio 模式启动：壳不给它设管理面环境变量，
+    /// 也不向它写 bootstrap 首帧。
+    ///
+    /// 与 `every_remote_command_is_gated_or_is_cleanup` 一样的静态审计：这两件
+    /// 事都是 `spawn_local_once` 里的过程动作，跑不到运行时可观测的接缝，但
+    /// 「有没有做过」是结构事实，`include_str!` 读源码可判。
+    #[test]
+    fn spawn_local_once_does_not_enable_the_managed_channel() {
+        let source = include_str!("bridge.rs");
+        let start = source.find("fn spawn_local_once").expect("spawn_local_once");
+        let body = &source[start..];
+        let end = body.find("\n}\n").map(|offset| offset + 3).unwrap_or(body.len());
+        let body = &body[..end];
+
+        assert!(
+            !body.contains("MANAGEMENT_ENV"),
+            "spawn_local_once must not set the management env; the sidecar starts \
+             in plain embedded stdio mode"
+        );
+        assert!(
+            !body.contains("bootstrap_frame"),
+            "spawn_local_once must not write a bootstrap frame"
+        );
+        assert!(
+            !body.contains("set_management_session"),
+            "spawn_local_once must not register a management session"
+        );
     }
 
     #[test]
