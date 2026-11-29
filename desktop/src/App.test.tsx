@@ -9103,9 +9103,15 @@ describe("App local runtime wiring", () => {
       return resumeOk(p.threadId);
     };
     render(<App />);
+    // 整句钉死：失败原因只描述事实，动作提示由包装处统一追加，且只出现一次。
+    // 历史删除 `RuntimeActivationNotice` 后没有就地重试的控件，句子不能再让用户
+    // 「重试准备」一个不存在的东西。
     await waitFor(() =>
-      expect(document.body.textContent).toContain("运行环境未就绪"),
+      expect(document.body.textContent).toContain(
+        "运行环境未就绪：激活失败；请重新选择此会话以重试",
+      ),
     );
+    expect(document.body.textContent).not.toContain("请重试准备");
     expect(document.body.textContent).not.toContain("rootcap1:private-failure");
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "keep this recovery draft" } });

@@ -2142,6 +2142,10 @@ export default function App() {
     const currentAttempt = () => clientRef.current === c &&
       store.peek(id)?.session === replaySession &&
       pendingResumes.current.get(id)?.token === token;
+    // 失败句子的**动作提示只在这里写一次**：运行环境激活失败后没有就地重试的
+    // 控件（通知条与 `retryCurrentActivation` 已随托管控制面删除），用户能做的
+    // 只有重新选一次会话。`reason` 因此只描述事实，不再自带「请重试准备」这类
+    // 指向已删除操作的措辞。
     const activationFailed = (reason: string) => {
       if (!currentAttempt()) return;
       coldView.activationError = reason;
@@ -2243,14 +2247,14 @@ export default function App() {
         const view = store.peek(id);
         if (view?.session === replaySession) {
           if (reconciled || !replayStarted) {
-            activationFailed(localPreparation ? "运行环境激活失败，请重试准备" : formatError(e));
+            activationFailed(localPreparation ? "激活失败" : formatError(e));
           } else {
             failSync(id, formatError(e));
             // Disposal may reject replay before the replacement client is
             // created. Preserve the same local recovery gate even after this
             // attempt's finally removes its pending entry.
             if (localPreparation && e instanceof ConnectionError) {
-              activationFailed("运行环境激活失败，请重试准备");
+              activationFailed("激活失败");
             }
           }
         }
@@ -2465,7 +2469,7 @@ export default function App() {
         // 等待期间会话开跑了（别的端启动）：服务端已持有它，不当作失败。
         if (now === view && !(now.status === "running" || now.status === "awaiting_approval")) {
           now.runtimeState = "cold";
-          now.activationError = timedOut ? "运行环境激活超时，请重试" : formatError(e);
+          now.activationError = timedOut ? "激活超时" : formatError(e);
           force((n) => n + 1);
         } else if (now === view) {
           now.runtimeState = "active";
@@ -3117,8 +3121,8 @@ export default function App() {
               failSync(id, "连接已重建，内容尚未加载完成，请重试恢复会话");
             }
             if (view && connection.slot === LOCAL_SLOT && !isRemoteClient()) {
-              view.activationError = "连接已重建，请重新选择此会话以重试";
-              view.session.lastError = view.activationError;
+              view.activationError = "连接已重建";
+              view.session.lastError = "连接已重建，请重新选择此会话以重试";
               warm.current.delete(id);
               force((v) => v + 1);
             }
