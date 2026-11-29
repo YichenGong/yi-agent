@@ -14,6 +14,7 @@
 //! here any more. Nothing depends on `yi-agent-app-server`: both hosts consume
 //! these primitives directly, so the dependency never has to be inverted later.
 
+pub mod manager;
 pub mod resources;
 pub mod runner;
 pub mod source;
@@ -24,6 +25,10 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub use manager::{
+    CloseOutcome, OpenSideSummary, ParentChangeGuard, SIDE_CLOSE_WAIT, SIDE_IDLE_TIMEOUT,
+    SIDE_OPEN_TIMEOUT, SIDE_SWEEP_INTERVAL, SideEventSink, SideManager, SideManagerEvent,
+};
 pub use resources::{SIDE_MAX_ACTIVE, SideQuota};
 pub use runner::{
     SIDE_STOP_GRACE, SIDE_TURN_TIMEOUT, SideConversationRunner, SideRunnerEvent, SideStatus,
