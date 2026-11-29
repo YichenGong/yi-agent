@@ -273,8 +273,9 @@ desktop-check:
 # 独立于 `yi-agent-rs` workspace，依赖 macOS AppKit / Tauri 编译条件，故不进 `ci`。
 # 干净 checkout 缺失 dist/ 与 externalBin 时由脚本自动补最小占位并在退出后清理，
 # 不覆盖本地已有的真实构建产物。
+[positional-arguments]
 desktop-rust-check *ARGS:
-    bash ../desktop/scripts/test-tauri-rust.sh {{ARGS}}
+    bash ../desktop/scripts/test-tauri-rust.sh "$@"
 
 # 看板 Rust 门禁。看板已是主 workspace 的三个成员 crate
 # （yi-agent-kanban-core / -ipc / -runner），故这里直接按 `-p` 跑，不再需要

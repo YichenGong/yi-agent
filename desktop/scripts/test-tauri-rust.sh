@@ -58,6 +58,10 @@ if [ ! -d "$BIN_DIR" ]; then
     mkdir -p "$BIN_DIR"
     CREATED_BIN_DIR=1
 fi
+if [ -L "$BIN_FILE" ] && [ ! -e "$BIN_FILE" ]; then
+    echo "error: $BIN_FILE is a broken symlink; fix or remove it before running desktop-rust-check" >&2
+    exit 1
+fi
 if [ ! -e "$BIN_FILE" ]; then
     printf '#!/bin/sh\nexit 0\n' > "$BIN_FILE"
     chmod +x "$BIN_FILE"
