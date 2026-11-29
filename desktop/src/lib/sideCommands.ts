@@ -111,7 +111,7 @@ export function parseSideCommand(input: string): SideCommand | null {
 }
 
 /** 旁支里允许执行的非旁支命令（其余一律保留输入并拒绝）。 */
-const SIDE_SAFE_COMMANDS = new Set(["help", "config", "usage"]);
+const SIDE_SAFE_COMMANDS = new Set(["help", "config", "usage", "context"]);
 
 /**
  * 判定这条输入该做什么。**所有入口都必须走这里**。

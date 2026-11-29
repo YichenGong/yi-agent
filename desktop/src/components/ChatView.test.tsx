@@ -281,6 +281,64 @@ describe("ChatView notices", () => {
     expect(screen.queryByTestId("notice")).toBeNull();
   });
 
+  it("renders a context notice as the context card", () => {
+    const list = [
+      {
+        type: "notice",
+        id: "n6",
+        text: "",
+        body: {
+          kind: "context",
+          error: null,
+          data: {
+            model: "claude-sonnet-4",
+            used_tokens: 1_000,
+            used_source: "measured",
+            estimated_total_tokens: 1_000,
+            context_window: 160_000,
+            context_window_is_default: false,
+            compact_threshold: 128_000,
+            compact_ratio: 80,
+            remaining_to_window: 159_000,
+            remaining_to_compact: 127_000,
+            request_max_images: 5,
+            preserve_thinking: false,
+            message_count: 2,
+            breakdown: {
+              system_prompt_tokens: 1_000,
+              builtin_tools: { tokens: 0, count: 0 },
+              mcp_tools: { tokens: 0, count: 0 },
+              user_messages: { tokens: 0, count: 0 },
+              assistant_messages: { tokens: 0, thinking_tokens: 0, count: 0 },
+              tool_activity: { tokens: 0, count: 0 },
+              images: { tokens: 0, count: 0 },
+            },
+            is_cold: false,
+          },
+        },
+      },
+    ] as unknown as (Item | NoticeItem)[];
+    render(<ChatView items={list} />);
+    // 结构化载荷才是 /context 的呈现；落到普通胶囊会把卡片压成一行灰字。
+    expect(screen.getByTestId("context-card")).toBeTruthy();
+    expect(screen.queryByTestId("notice")).toBeNull();
+    expect(screen.getByText("上下文状态")).toBeTruthy();
+  });
+
+  it("renders the context card when the read failed and data is null", () => {
+    const list = [
+      {
+        type: "notice",
+        id: "n7",
+        text: "",
+        body: { kind: "context", data: null, error: "boom" },
+      },
+    ] as unknown as (Item | NoticeItem)[];
+    render(<ChatView items={list} />);
+    expect(screen.getByTestId("context-card")).toBeTruthy();
+    expect(screen.getByText("读取上下文状态失败: boom")).toBeTruthy();
+  });
+
   it("renders a plain notice as the compact capsule", () => {
     const list = [{ type: "notice", id: "n2", text: "对话已清空" }] as unknown as (
       | Item
