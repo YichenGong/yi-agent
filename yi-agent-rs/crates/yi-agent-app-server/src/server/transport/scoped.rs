@@ -13,12 +13,11 @@ use yi_agent_runtime::config::RuntimeConfig;
 
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::server::{
-    BuiltAgent, ClientInitialized, ClientScopes, ClientShellAuthorizations, PERMISSION_TIMEOUT,
-    ProjectRuntimes, RuntimeAttachments, ThreadRoots, home_dir, install_device_registry,
-    instance_home_dir, migrate_legacy_model_keys_on_startup,
-    migrate_legacy_resident_requests_on_startup, production_factory_with_binding,
-    production_watchman_install, production_watchman_uninstall, pump_stdout, read_lines, serve,
-    skills_home_dir, spawn_resident_watch_loop,
+    BuiltAgent, ClientInitialized, ClientScopes, PERMISSION_TIMEOUT, ProjectRuntimes,
+    RuntimeAttachments, ThreadRoots, home_dir, install_device_registry, instance_home_dir,
+    migrate_legacy_model_keys_on_startup, migrate_legacy_resident_requests_on_startup,
+    production_factory_with_binding, production_watchman_install, production_watchman_uninstall,
+    pump_stdout, read_lines, serve, skills_home_dir, spawn_resident_watch_loop,
 };
 
 /// app-server 入口:在 stdio(或任意读写流)上跑 JSON-RPC 主循环。
@@ -63,10 +62,7 @@ where
     // 会话期自愈:app 打开期间后台每 ~30s 重新确保每个登记项目都有活着的 daemon,
     // 与 launchd watchman 互补。只在生产入口启动;`serve_stdio`/`serve_scoped` 不装,
     // 故单元测试永远不会拉起真实进程。传入已算好的 `resident_dir`,循环内不重读 HOME。
-    // Resolved once at this entry point and handed to every consumer that has to
-    // agree with it (watch loop, launcher, driver tick).
-    let bringup = std::sync::Arc::new(yi_agent_subagent::attach::process_bringup_choice());
-    spawn_resident_watch_loop(resident_dir.clone(), std::sync::Arc::clone(&bringup));
+    spawn_resident_watch_loop(resident_dir.clone());
     // 主题句柄:`ui/settings/read|write` 与每个 thread 的 `set_theme` 工具共用。
     // 工厂闭包 `'static`,拿不到主循环里的 `theme`;先克隆一份专供工厂。
     let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
@@ -89,10 +85,6 @@ where
         RuntimeAttachments {
             runtimes,
             thread_roots,
-            managed: Arc::new(StdMutex::new(None)),
-            // The same snapshot the watch loop above was started with: one
-            // resolution per entry point, shared with every attach/install.
-            bringup: std::sync::Arc::clone(&bringup),
             models_path: yi_agent_runtime::models::models_path(),
             websearch_path: yi_agent_tools::websearch_path(),
             settings_path: yi_agent_runtime::settings::settings_path(),
@@ -107,8 +99,6 @@ where
             onboarding_preferences_path: instance_home_dir().join("preferences.json"),
             resident_dir,
             skills_home: skills_home_dir(),
-            // 实例状态根：插件生命周期/授权表/安装登记都在它下面。
-            instance_home: instance_home_dir(),
             remote_dir: instance_home_dir(),
             live_side_parents: None,
             side_registry: None,
@@ -184,10 +174,7 @@ where
     let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
     // 与 `run` 一致:本函数是合一模式的生产入口,故同样在会话期自愈地确保
     // 各登记项目有一枚活着的 daemon(桌面经 `--relay` 启动时不应丢掉该保障)。
-    // Resolved once at this entry point and handed to every consumer that has to
-    // agree with it (watch loop, launcher, driver tick).
-    let bringup = std::sync::Arc::new(yi_agent_subagent::attach::process_bringup_choice());
-    spawn_resident_watch_loop(resident_dir.clone(), std::sync::Arc::clone(&bringup));
+    spawn_resident_watch_loop(resident_dir.clone());
     let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
     let theme_for_factory = theme.clone();
     // 与 `run` 一致:清单按指纹跟随 `models.json`,工厂逐会话取当前值。
@@ -209,10 +196,6 @@ where
         RuntimeAttachments {
             runtimes,
             thread_roots,
-            managed: Arc::new(StdMutex::new(None)),
-            // The same snapshot the watch loop above was started with: one
-            // resolution per entry point, shared with every attach/install.
-            bringup: std::sync::Arc::clone(&bringup),
             models_path: yi_agent_runtime::models::models_path(),
             websearch_path: yi_agent_tools::websearch_path(),
             settings_path: yi_agent_runtime::settings::settings_path(),
@@ -227,8 +210,6 @@ where
             onboarding_preferences_path: instance_home_dir().join("preferences.json"),
             resident_dir,
             skills_home: skills_home_dir(),
-            // 实例状态根：插件生命周期/授权表/安装登记都在它下面。
-            instance_home: instance_home_dir(),
             remote_dir: instance_home_dir(),
             live_side_parents: None,
             side_registry: None,
@@ -251,7 +232,6 @@ where
         Scope::Admin,
         Some(listener),
         Some(relay_url),
-        managed_prepare_handle(),
     )
     .await
 }
@@ -298,44 +278,10 @@ where
         build_agent,
         // 桌面 stdio 是 Admin:所有既有 RPC 行为不变。
         Scope::Admin,
-        // 手工 `app-server` 与测试都没有壳标记,于是拿到 `None`,语义不变。
-        managed_prepare_handle(),
     )
     .await
 }
 
-/// 本地 stdio 的管理面:只有壳启动的 sidecar 才有。
-///
-/// 判断依据是壳在 spawn 前写进环境的标记。手工 `yi-agent app-server`、
-/// `--listen`、relay 桥与全部测试都拿不到它,因此**不会**凭空多出一个
-/// 「永远等在未认证状态」的会话——那种会话会把所有业务帧静默挡掉。
-fn managed_prepare_handle() -> Option<Arc<crate::server::local_management::ManagementHandle>> {
-    management_surface(crate::server::local_management::requested_by_launcher())
-}
-
-/// `requested` 为真时才给管理面,且**测试构建恒不给**。
-///
-/// 上一版直接信任 `requested_by_launcher()`,而它读的是**进程环境**:在
-/// yi-agent 自己的会话里跑 `cargo test`,测试进程会继承壳写进去的
-/// `YI_AGENT_LOCAL_MANAGEMENT=1`,于是 `serve_stdio` 凭空多出一个未认证的
-/// 管理面,所有业务帧被 bootstrap 闸挡成
-/// `the local session has not completed its bootstrap`
-/// (`agent_factory_failure_returns_internal_error` 实测因此恒失败)。这条
-/// 路径的承诺本就是「全部测试都拿不到它」,所以测试构建里短路掉,而不是让
-/// 每个用例去清环境。管理面自己的用例一律经 `Harness::with_management`
-/// 显式注入,不经过这里。
-fn management_surface(
-    requested: bool,
-) -> Option<Arc<crate::server::local_management::ManagementHandle>> {
-    if cfg!(test) || !requested {
-        return None;
-    }
-    Some(Arc::new(
-        crate::server::local_management::ManagementHandle::new(Arc::new(
-            crate::server::local_management::ManagedPrepareBackend,
-        )),
-    ))
-}
 pub(crate) fn parse_relay_url(relay_url: &str) -> anyhow::Result<(String, String)> {
     yi_agent_relay::parse_relay_parts(relay_url)
 }
@@ -356,7 +302,6 @@ pub(crate) async fn serve_scoped<R, W, F>(
     attachments: RuntimeAttachments,
     build_agent: F,
     client_scope: Scope,
-    management: Option<Arc<crate::server::local_management::ManagementHandle>>,
 ) -> anyhow::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -384,7 +329,6 @@ where
         client_scope,
         None,
         None,
-        management,
     )
     .await
 }
@@ -410,7 +354,6 @@ pub(crate) async fn serve_scoped_core<R, W, F>(
     client_scope: Scope,
     listener: Option<tokio::net::TcpListener>,
     relay_url: Option<String>,
-    management: Option<std::sync::Arc<crate::server::local_management::ManagementHandle>>,
 ) -> anyhow::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -450,7 +393,6 @@ where
         local.clone(),
         inbound_tx.clone(),
         if merged { Some(stdio_eof_tx) } else { None },
-        management.clone(),
         Arc::clone(&hub),
     ));
     // scope 随连接登记一次;主循环按 `client` id 查它。stdio 会话只此一条,故
@@ -458,8 +400,6 @@ where
     let client_scopes: ClientScopes =
         Arc::new(Mutex::new(HashMap::from([(local.clone(), client_scope)])));
     let client_initialized: ClientInitialized = Arc::new(Mutex::new(HashMap::new()));
-    let client_shell_authorizations: ClientShellAuthorizations =
-        Arc::new(Mutex::new(HashMap::new()));
 
     // ---------- 合并模式:把一条环回 ws 前端(与可选的中继客户端)接到同一个
     // `serve()` 上。`listener` 为 `None` 时以下整块都跳过,纯 stdio 因此与改造前
@@ -537,10 +477,8 @@ where
         build_agent,
         client_scopes,
         client_initialized,
-        client_shell_authorizations,
         stdio_eof_rx.take(),
         relay_url_for_targets,
-        management,
     )
     .await;
     // `serve` 返回(EOF 或传输错误)后主循环不再产出帧。摘除 `local` 客户端会
@@ -559,34 +497,4 @@ where
         relay_task.abort();
     }
     result
-}
-
-#[cfg(test)]
-mod managed_surface_tests {
-    use super::*;
-
-    /// 测试构建**恒不**从环境派生管理面。
-    ///
-    /// 回归：一次真实的 `just ci` 失败——在 yi-agent 自己的会话里跑测试,进程
-    /// 继承了壳的 `YI_AGENT_LOCAL_MANAGEMENT=1`,`serve_stdio` 于是多出一个
-    /// 未认证的管理面,`thread/start` 被 bootstrap 闸挡掉,
-    /// `agent_factory_failure_returns_internal_error` 拿到的拒绝体只有字符串
-    /// `error`、没有数字 `code`(实测 `left: Null, right: -32603`)。
-    #[test]
-    fn a_test_build_never_invents_a_management_surface() {
-        assert!(
-            management_surface(true).is_none(),
-            "a test build must not derive a management surface from the \
-             inherited environment; management tests inject one explicitly"
-        );
-    }
-
-    /// 没有壳标记时不给管理面——这条在两种构建里都成立。
-    ///
-    /// 它校验的是入参这一侧；测试构建里 `cfg!(test)` 恒真，release 侧
-    /// 「标记为真就给」的分支只能靠上面的用例间接保证，故不在此重复断言。
-    #[test]
-    fn no_marker_means_no_management_surface() {
-        assert!(management_surface(false).is_none());
-    }
 }

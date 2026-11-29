@@ -16,10 +16,6 @@ pub(crate) async fn read_lines<R>(
     // `None`:此时 EOF 直接体现为入站 channel 关闭(`tx` 随本任务结束而 drop),
     // 与改造前一致。
     eof_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    // 本会话的出站管理通道(若有)。授权应答在**这里**截获,不在主循环:
-    // 发起授权的会话正是在主循环任务上阻塞等待,由主循环去读自己的应答必然
-    // 自己等自己。本任务独占 reader,是唯一能同时看到应答的地方。
-    management: Option<std::sync::Arc<super::super::local_management::ManagementHandle>>,
     hub: Arc<crate::broadcast::Broadcaster>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
@@ -39,100 +35,23 @@ pub(crate) async fn read_lines<R>(
         };
         match next {
             Ok(Some(line)) => {
-                if let Some(handle) = management.as_ref()
-                    && let Some(outbound) = handle.outbound()
-                    && deliver_management_response(&outbound, &line)
-                {
-                    continue;
-                }
-                // A resume can wait for ClientLeased. The shell cannot register
-                // that lease until prepare replies, so management REQUESTS must
-                // bypass the business loop just like authorization responses do.
-                if client == crate::broadcast::ClientId::local()
-                    && let Some(handle) = management.as_ref()
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
-                {
-                    match super::handle_local_management(&value, handle, &hub, &client).await {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::error!(%error, "local management frame failed");
-                            break;
-                        }
-                    }
-                    // Check at ingress too: a later bootstrap must not admit a
-                    // business frame that arrived before authentication.
-                    if handle.session().lock().await.admit_business()
-                        != super::super::local_management::Admission::Accepted
-                    {
-                        let refused = super::super::local_management::refusal_for(
-                            value.get("id"),
-                            "the local session has not completed its bootstrap",
-                        );
-                        if let Ok(frame) = serde_json::to_value(refused)
-                            && hub.try_reply(&client, frame).is_err()
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                if management.is_some() {
-                    match tx.try_send((client.clone(), Ok(line))) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        Err(mpsc::error::TrySendError::Full((_, Ok(line)))) => {
-                            let id = serde_json::from_str::<serde_json::Value>(&line)
-                                .ok()
-                                .and_then(|v| v.get("id").cloned())
-                                .unwrap_or(serde_json::Value::Null);
-                            let frame = serde_json::json!({"jsonrpc":"2.0", "id":id,
-                                "error":{"code":-32000,"message":"business ingress overloaded; retry later"}});
-                            if hub.try_reply(&client, frame).is_err() {
-                                break;
-                            }
-                        }
-                        Err(mpsc::error::TrySendError::Full(_)) => unreachable!(),
-                    }
-                } else if tx.send((client.clone(), Ok(line))).await.is_err() {
+                if tx.send((client.clone(), Ok(line))).await.is_err() {
                     break;
                 }
             }
             Ok(None) => break, // EOF → 丢弃 tx → 主循环优雅退出
             Err(e) => {
                 tracing::error!("app-server read error: {e}");
-                if management.is_some() {
-                    let _ = tx.try_send((client.clone(), Err(e)));
-                } else {
-                    let _ = tx.send((client.clone(), Err(e))).await;
-                }
+                let _ = tx.send((client.clone(), Err(e))).await;
                 break;
             }
         }
-    }
-    if let Some(handle) = management.as_ref() {
-        handle.close_now();
     }
     // 通知主循环「stdio 读端结束了」。纯 stdio 下 `eof_tx` 为 `None`,no-op。
     if let Some(eof_tx) = eof_tx {
         let _ = eof_tx.send(());
     }
 }
-/// Consumes one line if it is a management response. Returns whether it was.
-///
-/// A frame that parses but is not a management response is left for the business loop.
-/// A frame that *is* one is never forwarded, even when nobody is waiting for it: it
-/// carries a capability, and the business path would hand it to the WebView.
-fn deliver_management_response(
-    management: &super::super::management_client::ManagementClient,
-    line: &str,
-) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return false;
-    };
-    management.accept_response(&value)
-}
-
 /// 把该客户端的出站帧写到一条 `AsyncWrite`(stdio 场景即 stdout)。
 ///
 /// 写失败(对端已消失)时把该客户端从 hub 摘除:主循环之后经 `hub.reply` 定向写

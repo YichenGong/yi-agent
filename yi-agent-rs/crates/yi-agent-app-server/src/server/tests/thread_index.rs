@@ -428,8 +428,6 @@ async fn unknown_method_returns_method_not_found() {
         ("agent/trace/read", Domain::Agent),
         ("agent/trace/unwatch", Domain::Agent),
         ("agent/trace/watch", Domain::Agent),
-        // ---- Runtime（只读运行时状态） ----
-        ("runtime/status", Domain::Runtime),
     ] {
         assert_eq!(
             domain_for(method),
@@ -585,8 +583,6 @@ async fn eof_exits_gracefully() {
             kanban_gate: Arc::new(|| false),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
-            managed: Arc::new(StdMutex::new(None)),
-            bringup: Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
             models_path: PathBuf::new(),
             websearch_path: PathBuf::new(),
             settings_path: PathBuf::new(),
@@ -597,7 +593,6 @@ async fn eof_exits_gracefully() {
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
             skills_home: PathBuf::new(),
-            instance_home: PathBuf::new(),
             remote_dir: PathBuf::new(),
             // 旁支宿主资源必须落在隔离目录:空 remote_dir + None 会让 serve()
             // 把 side-conversations/ 建到当前工作目录(源码树)。
@@ -683,8 +678,6 @@ async fn oversized_frame_returns_err() {
             kanban_gate: Arc::new(|| false),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
-            managed: Arc::new(StdMutex::new(None)),
-            bringup: Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
             models_path: PathBuf::new(),
             websearch_path: PathBuf::new(),
             settings_path: PathBuf::new(),
@@ -695,7 +688,6 @@ async fn oversized_frame_returns_err() {
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
             skills_home: PathBuf::new(),
-            instance_home: PathBuf::new(),
             remote_dir: PathBuf::new(),
             // 旁支宿主资源必须落在隔离目录:空 remote_dir + None 会让 serve()
             // 把 side-conversations/ 建到当前工作目录(源码树)。

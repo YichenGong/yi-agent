@@ -30,126 +30,41 @@ pub(crate) struct RuntimeTooling {
     /// MCP 管理器;与 `registry` 里的 `mcp_reload` 是同一份。
     pub(crate) mcp: Option<Arc<yi_agent_mcp::McpManager>>,
 }
-/// Turn one bring-up choice into a binding, or the failure that explains why not.
+/// Own a usable runtime for `runtime_dir`: adopt a healthy daemon or start one.
 ///
-/// Split out of [`attach_cwd_runtime`] so the dispatch itself is testable. The
-/// alternative -- asserting through the real attach -- would need a live daemon and
-/// a process-wide `OnceLock` for every case, and the interesting property here is
-/// only which branch runs.
+/// Split out of [`attach_cwd_runtime_with`] so the conversion is testable in one
+/// place. There is exactly one bring-up now -- a daemon this process starts and
+/// owns -- so the four-argument `ensure_owned_runtime_with_binding` plus
+/// [`RuntimeBinding::managed_with_live_settings`] is the whole of it. The
+/// binding's self-healing repair uses the same constructor, so a replacement
+/// daemon keeps the live-settings source the first bring-up used.
 fn bring_up_with(
-    bringup: &yi_agent_subagent::binding::BringUpChoice,
     cfg: &RuntimeConfig,
     runtime_dir: &Path,
     models_path: &Path,
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    // The App run this bring-up speaks for, when this session has one. Only the
-    // managed branch reads it: the daemon needs an owner for a project attach.
-    client_run_id: Option<&str>,
 ) -> Result<Arc<RuntimeBinding>, yi_agent_subagent::attach::AttachFailure> {
-    use yi_agent_subagent::attach::{
-        AttachFailure, BringUpPolicy, ensure_owned_runtime_with_binding,
-        ensure_owned_runtime_with_policy_and_binding,
-    };
-
-    match bringup.policy {
-        // Embedded needs no scope; the four-argument form keeps its exact
-        // historical behaviour, including which policy a later repair uses.
-        // The binding only reaches a daemon this process starts itself; a
-        // managed (separate-process) daemon resolves the same file on its own.
-        // Passing it in the embedded branch is therefore the embedded half of
-        // the live-settings contract, and the managed branch stays unaffected.
-        BringUpPolicy::Embedded => ensure_owned_runtime_with_binding(
+    yi_agent_subagent::attach::ensure_owned_runtime_with_binding(
+        cfg,
+        runtime_dir.to_path_buf(),
+        models_path,
+        live_settings.cloned(),
+    )
+    .map(|attached| {
+        RuntimeBinding::managed_with_live_settings(
             cfg,
             runtime_dir.to_path_buf(),
-            models_path,
+            models_path.to_path_buf(),
+            Arc::new(attached),
             live_settings.cloned(),
         )
-        .map(|attached| {
-            RuntimeBinding::managed_with_live_settings(
-                cfg,
-                runtime_dir.to_path_buf(),
-                models_path.to_path_buf(),
-                Arc::new(attached),
-                bringup.clone(),
-                live_settings.cloned(),
-            )
-        }),
-        BringUpPolicy::Managed => {
-            let Some(instance_home) = bringup.instance_home.as_deref() else {
-                // A managed start with no scope to resolve has nothing to join and
-                // must not silently degrade to an embedded one: that would leave a
-                // client-owned daemon behind a policy that promises it is shared.
-                return Err(AttachFailure::new(
-                    "runtime bring-up",
-                    "the managed policy needs the instance home this process never installed",
-                ));
-            };
-            ensure_owned_runtime_with_policy_and_binding(
-                cfg,
-                runtime_dir.to_path_buf(),
-                models_path,
-                instance_home,
-                bringup.policy,
-                bringup.expected.as_ref(),
-                live_settings.cloned(),
-                client_run_id,
-            )
-            .map(|attached| {
-                RuntimeBinding::managed_with_live_settings_and_client(
-                    cfg,
-                    runtime_dir.to_path_buf(),
-                    models_path.to_path_buf(),
-                    Arc::new(attached),
-                    bringup.clone(),
-                    live_settings.cloned(),
-                    client_run_id.map(str::to_string),
-                )
-            })
-        }
-    }
-}
-
-/// Test seam: the same dispatch, exposed to the server's own tests.
-#[cfg(test)]
-pub(crate) fn bring_up_with_for_test(
-    bringup: &yi_agent_subagent::binding::BringUpChoice,
-    cfg: &RuntimeConfig,
-    runtime_dir: &Path,
-    models_path: &Path,
-) -> Result<Arc<RuntimeBinding>, yi_agent_subagent::attach::AttachFailure> {
-    bring_up_with(bringup, cfg, runtime_dir, models_path, None, None)
-}
-
-/// Test seam: an identity that is *not* the running build.
-///
-/// The real id comes from `yi-agent`'s build script, which this library cannot
-/// read. A synthesized one is enough here because the tests only assert which
-/// branch runs, never that a daemon accepted the identity.
-#[cfg(test)]
-pub(crate) fn test_identity(dir: &Path) -> yi_agent_lifecycle::types::ArtifactIdentity {
-    yi_agent_lifecycle::types::ArtifactIdentity {
-        build_id: "0".repeat(32),
-        display_version: "test".to_string(),
-        executable: dir.join("yi-agent"),
-        sha256: String::new(),
-        schema_min: yi_agent_store::schema_compat::SUPPORTED_SCHEMA_MIN,
-        schema_max: yi_agent_store::schema_compat::SUPPORTED_SCHEMA_MAX,
-        handover_version: 1,
-        business_protocol_min: yi_agent_store::ipc::PROTOCOL_VERSION,
-        business_protocol_max: yi_agent_store::ipc::PROTOCOL_VERSION,
-        capabilities: Vec::new(),
-    }
+    })
 }
 
 /// 取出(或建立)该 cwd 的项目 runtime。
 ///
-/// Test seam: resolves the process-wide bring-up choice for callers that have no
-/// snapshot of their own.
-///
-/// Production callers must use [`attach_cwd_runtime_with`] with the choice taken
-/// once at the entry point, so attach cannot disagree with watch/install about the
-/// policy. Gated to tests on purpose: leaving it callable in production is exactly
-/// how a second, disagreeing resolution creeps back in.
+/// Test seam with no live-settings binding: the majority of the server's own
+/// tests attach a runtime and never touch settings.
 #[cfg(test)]
 pub(crate) fn attach_cwd_runtime(
     runtimes: &ProjectRuntimes,
@@ -158,33 +73,16 @@ pub(crate) fn attach_cwd_runtime(
     models_path: &Path,
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 ) -> Result<Arc<RuntimeBinding>, String> {
-    let bringup = yi_agent_subagent::attach::process_bringup_choice();
-    // The default entry point has no client identity of its own: a caller that
-    // has one (the thread index, from the shell-brokered authority) uses the
-    // explicit form below.
-    attach_cwd_runtime_with(
-        runtimes,
-        runtime_dir,
-        cfg,
-        models_path,
-        &bringup,
-        live_settings,
-        None,
-    )
+    attach_cwd_runtime_with(runtimes, runtime_dir, cfg, models_path, live_settings)
 }
 
-/// The explicit form: the caller supplies the bring-up choice it resolved.
+/// 取出(或建立)该 cwd 的项目 runtime。
 pub(crate) fn attach_cwd_runtime_with(
     runtimes: &ProjectRuntimes,
     runtime_dir: &Path,
     cfg: &RuntimeConfig,
     models_path: &Path,
-    bringup: &yi_agent_subagent::binding::BringUpChoice,
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    // The App run this conversation belongs to, when the shell authorized one. A
-    // managed bring-up passes it to the daemon so a *project* attach can be
-    // attributed; an embedded one ignores it.
-    client_run_id: Option<&str>,
 ) -> Result<Arc<RuntimeBinding>, String> {
     let key = project_key(&cfg.workdir);
     // A project directory that no longer exists has nothing to bring up, and the
@@ -211,9 +109,7 @@ pub(crate) fn attach_cwd_runtime_with(
             // is only in the cache because the bring-up happened to run during
             // the daemon's startup window. Re-run it and let the outcome replace
             // this entry.
-            Err(failure)
-                if failure.retryable
-                    || bringup.policy == yi_agent_subagent::attach::BringUpPolicy::Managed => {}
+            Err(failure) if failure.retryable => {}
             Err(failure) => return Err(failure.to_string()),
         }
     }
@@ -222,21 +118,10 @@ pub(crate) fn attach_cwd_runtime_with(
     // dies after this point (e.g. its terminal closes) no longer strands the
     // thread's delegation tools.
     //
-    // This is the seam: the bring-up choice decides whether we own an embedded
-    // daemon or join a shared guardian-managed one. Production callers pass the
-    // snapshot they resolved once; this explicit form is what makes the attach
-    // unable to disagree with watch/install about the policy. The live-settings
-    // binding travels with it, because the choice and the settings are decided at
-    // the same entry point and a bring-up that saw only one of them could serve a
-    // daemon with the other's configuration.
-    let outcome = bring_up_with(
-        bringup,
-        cfg,
-        runtime_dir,
-        models_path,
-        live_settings,
-        client_run_id,
-    );
+    // There is exactly one bring-up now: this process owns its embedded daemon.
+    // The live-settings binding travels with the attach so the daemon this
+    // process starts follows settings saves the same way the thread does.
+    let outcome = bring_up_with(cfg, runtime_dir, models_path, live_settings);
     let mut cache = runtimes.lock().unwrap_or_else(|p| p.into_inner());
     match &outcome {
         // Only durable conclusions are worth remembering. A transient failure is

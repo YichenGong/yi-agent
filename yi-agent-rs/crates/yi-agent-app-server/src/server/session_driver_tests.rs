@@ -17,11 +17,6 @@ struct Host {
     uploads: crate::image_upload::UploadRegistry,
     runtimes: ProjectRuntimes,
     thread_roots: ThreadRoots,
-    /// No shell in these tests, so the conversation attaches with its own key.
-    managed: crate::server::ManagedSlot,
-    /// Isolated bring-up choice: tests must not inherit whatever this test binary
-    /// happens to have installed process-wide.
-    bringup: Arc<yi_agent_subagent::binding::BringUpChoice>,
     cfg: RuntimeConfig,
     hub: Arc<crate::broadcast::Broadcaster>,
     turn_tx: mpsc::Sender<TurnEvent>,
@@ -67,8 +62,6 @@ impl Host {
             uploads: crate::image_upload::UploadRegistry::new(),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
-            managed: Arc::new(StdMutex::new(None)),
-            bringup: Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
             cfg: test_config(),
             hub: Arc::new(crate::broadcast::Broadcaster::new()),
             turn_tx,
@@ -115,9 +108,7 @@ impl Host {
             uploads: &mut self.uploads,
             runtimes: &self.runtimes,
             thread_roots: &self.thread_roots,
-            managed: &self.managed,
             models_path: &self.models_path,
-            bringup: &self.bringup,
             // 本测试宿主不涉运行期设置：静态装配。
             live_settings: None,
             cfg: &self.cfg,
@@ -1677,82 +1668,6 @@ fn build_usage_agent_for_resume() -> impl Fn(
     crate::thread_store::ThreadMode,
 ) -> anyhow::Result<BuiltAgent> {
     |session, cwd, mode| crate::server::tests::build_usage_agent_for_tests(session, cwd, mode)
-}
-
-/// A managed cold restore with **no** injected env has nothing it can lose.
-///
-/// It used to be refused outright, because "managed" was read as "an attach failure
-/// is never acceptable". That turned a slow or draining daemon into a conversation
-/// the user could not open at all. The rule now lives where the damage would
-/// actually happen -- an injected env (see the test below) -- so a restore with no
-/// env degrades: the objective still runs, and the missing capability is announced
-/// on this host's hub instead of being inferred by the caller.
-#[tokio::test(flavor = "multi_thread")]
-async fn managed_resume_append_without_env_restores_without_delegation() {
-    struct RefusedRoot;
-    impl yi_agent_subagent::managed_binding::ManagedRootAuthority for RefusedRoot {
-        fn authorize(
-            &self,
-            _: &yi_agent_lifecycle::production::RootIntentRequest,
-            _: yi_agent_lifecycle::deadline::Deadline,
-        ) -> Result<yi_agent_lifecycle::production::RootAuthorityEntry, String> {
-            Err("fixture root preparation refused".into())
-        }
-    }
-    let mut host = Host::new();
-    let workdir = host.workdir.clone();
-    let tid = "thread-cold-managed";
-    persist_turn(
-        &workdir,
-        tid,
-        &resume_meta(&workdir, tid, None),
-        vec![],
-        vec![yi_agent_core::Message::user("hi")],
-        crate::thread_store::TurnUsage {
-            model: crate::test_support::TEST_MODEL.to_string(),
-            input_tokens: 1,
-            output_tokens: 1,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            prompt_total_tokens: None,
-        },
-    );
-    let mut store = yi_agent_subagent::managed_binding::RootAuthorityStore::new();
-    store.bind_epoch("fixture-epoch").unwrap();
-    *host.managed.lock().unwrap() = Some(Arc::new(crate::server::ManagedAuthority {
-        store: Arc::new(StdMutex::new(store)),
-        broker: Arc::new(RefusedRoot),
-        client_run_id: "fixture-managed-client".into(),
-    }));
-    host.runtimes.lock().unwrap().insert(
-        super::project_key(&workdir),
-        Err(yi_agent_subagent::attach::AttachFailure::new(
-            "test",
-            "fixture refused",
-        )),
-    );
-    let action = DriverAction {
-        action_id: "act-managed".into(),
-        kind: DriverActionKind::ResumeAppend {
-            thread_id: tid.into(),
-            workdir: workdir.to_string_lossy().into(),
-            objective: "explicit resume".into(),
-            env: vec![],
-        },
-    };
-    SessionLauncher::launch(
-        &mut host.launcher(&build_test_agent),
-        "test-plugin",
-        &action,
-    )
-    .await
-    .expect("no env means nothing to lose: the restore must not be refused");
-    assert!(
-        host.threads.contains_key(tid),
-        "a degraded restore is still a usable conversation"
-    );
-    // No root was published (the attach failed), so nothing may claim delegation.
-    assert!(!host.thread_roots.lock().unwrap().contains_key(tid));
 }
 
 /// spec §5.1:冷装配**必须**在实际构造 bash 工具时应用 env;装配失败不得降级成

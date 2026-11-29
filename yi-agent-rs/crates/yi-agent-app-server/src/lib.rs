@@ -39,14 +39,12 @@ pub mod protocol;
 pub mod remote_session;
 pub(crate) mod rpc;
 /// 桌面壳经本地 stdio `initialize` 传入的窄授权。
-pub mod runtime_status;
 pub mod server;
 pub mod session;
 pub(crate) mod session_driver;
 pub mod session_sandbox;
 pub mod settings_rpc;
 pub mod settings_store;
-pub mod shell_authorization;
 pub mod side_cold;
 pub mod side_conversation;
 pub mod side_gate;
