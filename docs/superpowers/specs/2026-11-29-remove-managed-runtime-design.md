@@ -1,7 +1,7 @@
 # Consolidate Subagent Runtime to Embedded-Only Architecture
 
 Date: 2026-11-29
-Status: Draft (awaiting user review)
+Status: Implemented (2026-11-29, Phase 3 & 4) — plan: docs/superpowers/plans/2026-11-29-remove-managed-runtime-phase3-4.md
 
 ## 1. Problem & Goal
 

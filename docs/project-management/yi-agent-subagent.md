@@ -51,7 +51,7 @@ worker 工厂、daemon 客户端（attach / activate / detach）与六个委派�
   `AttachFailure` 的 `stage`（`runtime directory` / `worker factory` / `daemon start`
   / `attach`）让降级路径能说清是哪一步断了；`project_runtime_directory` 的默认位置由本
   crate 的单测钉住（daemon、TUI、app-server 必须落在同一处）；验证：
-  `cargo test -p yi-agent-subagent --test attach_delegation`
+  `cargo test -p yi-agent-subagent --test attach_lifecycle`
 - [x] 运行时归属与自愈原语 — `src/attach.rs` 的 `probe_runtime` / `ensure_owned_runtime` /
   `retire_if_wedged`，与 `src/binding.rs` 的 `RuntimeBinding`（`managed` / `fixed`）：
   委派工具持 `Arc<ThreadRoot>`，每次调用经 `ThreadRoot::send_as_root` 解析当届 socket
@@ -142,7 +142,7 @@ non_git_read_only_child` / `non_git_coding_child_is_refused_without_a_queued_row
   `a_non_idempotent_call_reports_the_stale_root_instead_of_replaying`）—
   [设计](../superpowers/specs/2026-10-29-delegation-stale-root-self-heal-design.md)
 
-- [x] `BringUpPolicy` 与受管 attach 分支（Task 11） — `src/attach.rs::attach_managed_project_runtime`：与 embedded 路径共用同一个 `AttachApplicationRoot` 请求（`attach_to_answer`），差别只在**谁也不拥有 daemon**——`embedded_daemon: None`、`for_daemon_ownership(..., false)`，所以客户端退出带不走 runtime；这正是受管模式存在的理由。`VersionChoiceRequired` 与 `ManualActionRequired` 都转成带说明的 `AttachFailure`（「必须显式切换或暂用」），不当成可重试的偶发错误。`BringUpPolicy::default_for_build()` 刻意仍为 `Embedded`：受管路径端到端验证（Task 18）之前切默认，等于让每个用户当测试。判据：`cargo test -p yi-agent-subagent --test bringup_policy`（3 passed，含 `the_default_path_is_still_the_embedded_one`）；`cargo test -p yi-agent-subagent`（100 lib + 集成全绿）
+- [-] `BringUpPolicy` 与受管 attach 分支（Task 11）— **已放弃（2026-11-29，remove-managed-runtime Phase 3/4）**：该能力随托管运行时整体删除。`src/attach.rs::attach_managed_project_runtime`、`BringUpPolicy`、`tests/bringup_policy.rs` 均已不存在；委派只剩 embedded 的 `RuntimeBinding::managed` 自愈路径（`crates/yi-agent-subagent/src/binding.rs:88`），判据：`cargo test --all-features -p yi-agent-subagent`。
 - [-] 外部 executor 代理层（原 Task 7）— **已移除（2026-11-29，Task 6）**：`src/executor/`（`factory`/`gate`/`protocol`/`proxy`/`serve`，共 2289 行）连同 `tests/executor_{bridge,gate,isolation}.rs`（9+5+6 条）一并删除；`InternalRuntimeAction::Executor`、`run_internal_executor`、`managed_runtime::{take_executor_control,run_executor_with_control,inherited_descriptor}` 同时删除。Phase 1 之后三端只走 embedded，worker 由 `DaemonAgentWorkerFactory` 在进程内执行，经继承 FD 跨进程跑 executor 的那条路径不再有生产调用点。判据：`test ! -e crates/yi-agent-subagent/src/executor`、`grep -rn "internal-runtime executor" yi-agent-rs/crates --include=*.rs` 零命中、`cargo test -p yi-agent-subagent`（150 lib + 18 + 10 全绿）— 设计 [简化 subagent 协议 spec](../superpowers/specs/2026-11-29-simplify-subagent-protocol-design.md)、[计划](../superpowers/plans/2026-11-29-simplify-subagent-protocol.md)
 
 - [-] 委派工具常驻：会话内工具不再因准备失败消失 — **已移除（2026-11-29，Task 3）**：在按回合签发的 `SessionTurn*Tool` 与 `TurnSlot`/`ThreadDelegation` 删除后，会话内的委派工具只剩 `register_attached_root_tools` 一次注册（`attach` 成功即注册，失败则 `Notification::DelegationStatusUpdated { ready: false }` 报因），不再有 per-turn 的 token 准备/退役机制。判据：`grep -rn "register_session_turn_tools\|TurnSlot" yi-agent-rs/crates --include=*.rs` 只命中那条「这些符号必须不存在」的 guard 测试 — 设计 [简化 subagent 协议 spec](../superpowers/specs/2026-11-29-simplify-subagent-protocol-design.md)、[计划](../superpowers/plans/2026-11-29-simplify-subagent-protocol.md)
