@@ -2,24 +2,26 @@
 #
 # 本机开发重编 —— 把改完的代码编成能直接用的东西。
 #
-# 覆盖三个构建单元（都不走 CI 的发布流程）：
-#   A. yi-agent-rs/                 Rust workspace → yi-agent CLI
+# 覆盖两个构建单元（都不走 CI 的发布流程）：
+#   A. yi-agent-rs/                 Rust workspace → yi-agent CLI（含 `yi-agent kanban`）
 #   B. desktop/                     Tauri 桌面 App（sidecar 拷 A 的产物）
-#   C. yi-agent-rs/  看板三个成员 crate → 看板二进制（superpowers-kanban）
+#
+# 看板不再是独立构建单元：`yi-agent-kanban-runner` 已转为库，CLI 入口是主二进制的
+# 子命令 `yi-agent kanban <verb>`，skill 也随 `yi-agent-skills` 自动释放到系统层。
+# A 编好就等于看板可用。
 #
 # 不含：dmg/npm 发布、三平台交叉编译、中继 VPS、iOS 构建。iOS 需要 Xcode +
 # 真机/模拟器组件与 Apple 签名，与本机 dev 迭代不同路；构建方式见
 # docs/relay-deploy.md §4.2（`cd desktop && npm run ios:build`）。
 #
 # 用法：
-#   ./scripts/rebuild.sh             # A → B → C 全编（A 先于 B），默认装开发版
+#   ./scripts/rebuild.sh             # A → B 全编（A 先于 B），默认装开发版
 #   ./scripts/rebuild.sh cli         # 只编 A，装到 ~/.local/bin/yi-agent-dev
 #   ./scripts/rebuild.sh desktop     # 只编 B（需 A 的产物已存在）
-#   ./scripts/rebuild.sh plugin      # 只编 C（看板，走 -p yi-agent-kanban-runner）
 #   ./scripts/rebuild.sh cli --profile stable
 #                                    # 编稳定版，覆盖 ~/.cargo/bin/yi-agent
 #   ./scripts/rebuild.sh cli --force # 跳过"无并发 cargo"检查（自担风险）
-#   ./scripts/rebuild.sh stop        # 只停进程不编译（App / daemon / 值守 / 看板）
+#   ./scripts/rebuild.sh stop        # 只停进程不编译（App / daemon / 值守 / 旧看板）
 #   ./scripts/rebuild.sh --help
 #
 # A 编完会把 /opt/homebrew/bin/yi-agent 这个软链指到本次装好的二进制，因为
@@ -30,10 +32,14 @@
 # 则拒绝覆盖（见 docs/superpowers/specs/2026-11-01-rebuild-install-global-design.md）。
 #
 # 任何构建子命令都会**先停掉所有依附进程**再动手：App、app-server、
-# daemon serve、launchd 值守、被托管的 superpowers-kanban，外加终端里的
-# yi-agent。重建会结束当前正在进行的会话——这是刻意的，否则旧 bundle 里的
-# 二进制会一直服务下去，重建等于没做（见 docs/superpowers/specs/
+# daemon serve、launchd 值守、被托管的看板，外加终端里的 yi-agent。重建会结束
+# 当前正在进行的会话——这是刻意的，否则旧 bundle 里的二进制会一直服务下去，
+# 重建等于没做（见 docs/superpowers/specs/
 # 2026-11-01-rebuild-stop-dependents-design.md）。
+#
+# 「被托管的看板」在旧布局里是独立的 `superpowers-kanban` 进程，新布局里是
+# `yi-agent kanban run`。两种都要停得掉：升级前机器上可能还在跑旧的独立二进制，
+# 停在旧 daemon 名下（见 is_target_command）。
 #
 set -euo pipefail
 
@@ -49,11 +55,12 @@ export PATH="/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/us
 # --- 常量 ----------------------------------------------------------------
 RS_DIR="$ROOT/yi-agent-rs"
 DESKTOP_DIR="$ROOT/desktop"
-# 看板已是 `yi-agent-rs` 的成员 crate，不再有独立 workspace/target。
-KANBAN_DIR="$ROOT/yi-agent-rs"
 APP_DEST="/Applications/yi-agent.app"
-KANBAN_BIN_DEST="/opt/homebrew/bin/superpowers-kanban"
-SKILL_DEST="$HOME/.yi-agent/skills/superpowers-kanban/SKILL.md"
+
+# 改造前的两处遗留（看板曾是独立二进制 + 手工拷贝的 skill）。新布局只剩单二进制
+# 与内置 skill，这两个路径用于一次性清理；除它们之外不碰任何路径。
+LEGACY_KANBAN_BIN="/opt/homebrew/bin/superpowers-kanban"
+LEGACY_KANBAN_SKILL="$HOME/.yi-agent/skills/superpowers-kanban/SKILL.md"
 
 # 三个安装落点。默认值就是生产位置；测试用环境变量把它们指到临时目录，
 # 免得为了验安装逻辑真编一次 Rust，也免得测试碰到 /opt/homebrew/bin。
@@ -114,7 +121,7 @@ preflight() {
 # --- 停掉所有依附进程 ---------------------------------------------------
 # 重建必须先把旧二进制从进程里赶走，否则 /Applications 里的 bundle 就算换成
 # 新的也没人用：daemon serve 已 setsid 脱离、resident watch 由 launchd
-# KeepAlive 托管、superpowers-kanban 又挂在 daemon 名下。顺序与理由见
+# KeepAlive 托管、看板又挂在 daemon 名下。顺序与理由见
 # docs/superpowers/specs/2026-11-01-rebuild-stop-dependents-design.md §2.1。
 
 WATCHMAN_LABEL="ai.yi-agent.resident-daemon-watchman"
@@ -137,6 +144,11 @@ is_target_command() {
   exe="${command%% *}"
   base="${exe##*/}"
   case "$base" in
+    # `superpowers-kanban` 是改造前的独立看板二进制（现为 `yi-agent kanban`）。
+    # 升级机器上可能仍在跑：旧 daemon 还托管着它，或它作为子进程还在记账。重建
+    # 必须能停掉它，否则「换了二进制但旧进程还在服务」看起来就像重建没生效
+    # （实测本机就有 /opt/homebrew/bin/superpowers-kanban run 常驻）。看板并入主
+    # 二进制是 Task 5 的收口，这条匹配刻意保留，而不是随构建单元一起删。
     yi-agent|yi-agent-dev|superpowers-kanban) return 0 ;;
   esac
   return 1
@@ -529,7 +541,7 @@ link_global() {
 
   # 父目录不存在：不造也不拦。该目录归 Homebrew 管，在没有 brew 的机器上
   # 凭空建 /opt/homebrew/bin 只会让人误以为 brew 装好了；而这里也没有本该
-  # 被接管的对象，谈不上分叉。warn 后继续，让 CLI / App / 插件照常编完。
+  # 被接管的对象，谈不上分叉。warn 后继续，让 CLI / App 照常编完。
   if [ ! -d "$dir" ]; then
     warn "全局路径的父目录不存在：${dir}（不代为创建），跳过全局软链。
      没有 Homebrew 时请设 REBUILD_GLOBAL_BIN 指到 PATH 上的别处。"
@@ -629,24 +641,36 @@ build_desktop() {
   echo "已安装 -> $APP_DEST"
 }
 
-# --- C. 看板 ------------------------------------------------------------
-build_kanban() {
-  log "C. 编译看板 (release)"
-  # 看板是主 workspace 的成员 crate，二进制名仍是 `superpowers-kanban`，
-  # 但产物落在 `yi-agent-rs/target/release/` 而不是插件目录下的独立 target。
-  ( cd "$KANBAN_DIR" && cargo build --release -p yi-agent-kanban-runner )
+# --- 遗留清理：改造前的独立看板二进制与用户层 skill 副本 -----------------
+#
+# 看板曾经是独立二进制 `superpowers-kanban` 加一份手工拷贝的
+# `~/.yi-agent/skills/superpowers-kanban/SKILL.md`，都由旧的 rebuild.sh 产出。
+# 现在看板是 `yi-agent kanban` 子命令，skill 由 `yi-agent-skills` 释放进系统层
+# （`~/.yi-agent/skills/.system/`）。两处旧产物必须清掉：
+#   - 旧二进制留在 PATH 上，`supervisor` 或用户手敲都可能继续用到它；
+#   - 用户层 skill 优先级高于系统层，不清就会「遮蔽」内置的新 skill，且内容已
+#     过时（命令行面还是 `superpowers-kanban <verb>`）。
+#
+# 纪律：只看两个精确路径，绝不 glob、绝不 `rm -rf` 任何目录；文件不在是常态
+# （新机器、或已经清过一次），此时静默通过，不能让构建失败。
+cleanup_legacy_kanban() {
+  if [ -e "$LEGACY_KANBAN_BIN" ] || [ -L "$LEGACY_KANBAN_BIN" ]; then
+    if rm -f "$LEGACY_KANBAN_BIN" 2>/dev/null; then
+      echo "遗留清理 -> $LEGACY_KANBAN_BIN（看板已并入 yi-agent kanban）"
+    else
+      warn "遗留清理失败：$LEGACY_KANBAN_BIN（权限不足？不影响本次构建）"
+    fi
+  fi
 
-  local bin="$KANBAN_DIR/target/release/superpowers-kanban"
-  [ -x "$bin" ] || die "未产出 $bin"
-
-  # supervisor 清单里 command 硬编码了 /opt/homebrew/bin/superpowers-kanban。
-  install -m 0755 "$bin" "$KANBAN_BIN_DEST"
-  echo "看板 -> $KANBAN_BIN_DEST"
-
-  # SKILL.md 随 crate 资产放在 `yi-agent-rs/kanban/skills/`。
-  mkdir -p "$(dirname "$SKILL_DEST")"
-  cp "$KANBAN_DIR/kanban/skills/superpowers-kanban/SKILL.md" "$SKILL_DEST"
-  echo "skill -> ${SKILL_DEST}（下一个会话生效）"
+  if [ -f "$LEGACY_KANBAN_SKILL" ]; then
+    if rm -f "$LEGACY_KANBAN_SKILL" 2>/dev/null; then
+      # 只在目录空了才删；目录里还有用户自己的东西（备份、草稿）就留着。
+      rmdir "$(dirname "$LEGACY_KANBAN_SKILL")" 2>/dev/null || true
+      echo "遗留清理 -> $LEGACY_KANBAN_SKILL（已由 yi-agent 内置释放到系统层）"
+    else
+      warn "遗留清理失败：$LEGACY_KANBAN_SKILL（权限不足？不影响本次构建）"
+    fi
+  fi
 }
 
 # --- 汇总 ---------------------------------------------------------------
@@ -655,19 +679,39 @@ summary() {
   for f in \
     "$RS_DIR/target/release/yi-agent" \
     "$DESKTOP_DIR/src-tauri/target/release/bundle/macos/yi-agent.app" \
-    "$KANBAN_DIR/target/release/superpowers-kanban" \
-    "$APP_DEST" \
-    "$KANBAN_BIN_DEST"
+    "$APP_DEST"
   do
     [ -e "$f" ] && printf '  %s  %s\n' "$(stat -f '%Sm' -t '%m-%d %H:%M' "$f")" "$f"
   done
   cat <<'EOF'
 
+看板不是独立产物：`yi-agent kanban <verb>` 是上面这个 yi-agent 的子命令，
+skill 由该二进制在启动时释放到 ~/.yi-agent/skills/.system/superpowers-kanban/。
+
 注意：已运行的进程不会自动换用新二进制，需重启才生效：
   - 桌面 App（app-server / daemon serve / boards watch 都由 App bundle 拉起）
   - 终端里的 yi-agent / TUI
-  - superpowers-kanban（daemon 按 supervisor 清单重新拉起）
+  - 看板（daemon 按 supervisor 清单重新拉起 `yi-agent kanban run`）
 EOF
+  # 清理只在真正删了东西时出声；这里补一句「已收敛」，免得人以为漏跑了什么。
+  # 注意全部用 if 语句而非 `test && cmd`：脚本是 `set -e`，表达式为假会让
+  # summary 在最后一步以 1 退出，把一次成功的构建报成失败。
+  local remaining=0
+  if [ -e "$LEGACY_KANBAN_BIN" ] || [ -L "$LEGACY_KANBAN_BIN" ]; then
+    remaining=1
+    echo "遗留状态: 仍有改造前残留，必要时手动检查："
+    echo "  $LEGACY_KANBAN_BIN"
+  fi
+  if [ -f "$LEGACY_KANBAN_SKILL" ]; then
+    if [ "$remaining" = 0 ]; then
+      echo "遗留状态: 仍有改造前残留，必要时手动检查："
+    fi
+    echo "  $LEGACY_KANBAN_SKILL"
+    remaining=1
+  fi
+  if [ "$remaining" = 0 ]; then
+    echo "遗留状态: 旧独立看板二进制与用户层旧 skill 均已不存在（单二进制布局）"
+  fi
 }
 
 # --- 入口：解析子命令与开关 -----------------------------------------------
@@ -687,20 +731,29 @@ main() {
           *) die "--profile 只接受 stable 或 dev，收到 '$1'" ;;
         esac
         shift ;;
-      all|cli|desktop|plugin|stop) CMD="$arg" ;;
-      *) die "未知参数 '$arg'（可用: all|cli|desktop|plugin|stop|dev|--profile stable|dev|--force|--help）" ;;
+      all|cli|desktop|stop) CMD="$arg" ;;
+      plugin) die "构建单元 'plugin' 已移除：看板已并入 yi-agent（'yi-agent kanban <verb>'），skill 也内置释放。
+     'cli' 编出的 yi-agent 已自带看板，请改用：
+       ./scripts/rebuild.sh cli      # 只编 CLI（含看板）
+       ./scripts/rebuild.sh all      # CLI + 桌面 App" ;;
+      *) die "未知参数 '$arg'（可用: all|cli|desktop|stop|--profile stable|dev|--force|--help）" ;;
     esac
   done
 
-  # 四个构建子命令都先停依附进程：plugin 单独重建也要让新二进制真正生效，
-  # 而旧的 superpowers-kanban 正被旧 daemon 托管着（spec §2.5）。
-  # `stop` 只停不编：用于随时手动清理，也是本改动最省时的验收入口。
+  # 两个构建子命令都先停依附进程：旧的独立 superpowers-kanban 可能还被旧 daemon
+  # 托管着，不停它就会出现「编译成功但跑的还是旧进程」（spec §2.5）。
+  # `stop` 只停不编：用于随时手动清理，也是本改动最省时的验收入口。它刻意**不**
+  # 做遗留删除——`stop` 不产出任何新二进制，若此时机器上的 yi-agent 还没有
+  # `kanban` 子命令，删掉旧独立二进制就等于把看板整个弄没。
+  #
+  # 编完 A 后统一跑 cleanup_legacy_kanban：`cli` 与 `all` 都会产出新的单二进制，
+  # 此时旧独立二进制与用户层旧 skill 已无存在理由，顺手收敛掉。`desktop` 不含 A，
+  # 不在这里清（它可能只是同一台机器上重打 App）。
   case "$CMD" in
     stop)      preflight; stop_dependents stop; summary ;;
-    cli)       preflight; stop_dependents cli; build_cli; summary ;;
+    cli)       preflight; stop_dependents cli; build_cli; cleanup_legacy_kanban; summary ;;
     desktop)   preflight; stop_dependents desktop; build_desktop; summary ;;
-    plugin)    preflight; stop_dependents plugin; build_kanban; summary ;;
-    all)       preflight; stop_dependents all; build_cli; build_desktop; build_kanban; summary ;;
+    all)       preflight; stop_dependents all; build_cli; build_desktop; cleanup_legacy_kanban; summary ;;
   esac
 }
 
