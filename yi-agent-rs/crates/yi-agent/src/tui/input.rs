@@ -1,4 +1,74 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// One visual (wrapped) row of an input buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualRow {
+    /// Start byte offset in `buffer`.
+    pub start: usize,
+    /// End byte offset in `buffer` (exclusive; excludes trailing `'\n'`).
+    pub end: usize,
+    /// Display columns occupied before this row's text (prefix width on row 0, 0 on continuation rows).
+    pub leading_col: usize,
+    /// True if this row ends at `'\n'` or end-of-buffer; false if it ended via soft-wrap.
+    pub is_segment_end: bool,
+}
+
+/// Split `buffer` into visual rows using the exact same newline and display-width
+/// wrapping rules as the input renderer.
+pub fn layout_input_rows(buffer: &str, area_width: u16, prefix_width: usize) -> Vec<VisualRow> {
+    if buffer.is_empty() {
+        return vec![VisualRow {
+            start: 0,
+            end: 0,
+            leading_col: prefix_width,
+            is_segment_end: true,
+        }];
+    }
+
+    let first_avail = (area_width as usize).saturating_sub(prefix_width).max(1);
+    let cont_avail = (area_width as usize).max(1);
+    let mut rows = Vec::new();
+    let mut segment_start = 0usize;
+
+    for segment in buffer.split('\n') {
+        let mut chunk_start = segment_start;
+        let mut current_width = 0usize;
+
+        for (rel_idx, ch) in segment.char_indices() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let avail = if rows.is_empty() {
+                first_avail
+            } else {
+                cont_avail
+            };
+            let abs_idx = segment_start + rel_idx;
+            if current_width + ch_width > avail && abs_idx > chunk_start {
+                let leading_col = if rows.is_empty() { prefix_width } else { 0 };
+                rows.push(VisualRow {
+                    start: chunk_start,
+                    end: abs_idx,
+                    leading_col,
+                    is_segment_end: false,
+                });
+                chunk_start = abs_idx;
+                current_width = 0;
+            }
+            current_width += ch_width;
+        }
+
+        let leading_col = if rows.is_empty() { prefix_width } else { 0 };
+        rows.push(VisualRow {
+            start: chunk_start,
+            end: segment_start + segment.len(),
+            leading_col,
+            is_segment_end: true,
+        });
+        segment_start += segment.len() + 1;
+    }
+
+    rows
+}
 
 /// Self-implemented single-line input editor (no reedline).
 #[derive(Debug, Clone)]
@@ -11,6 +81,9 @@ pub struct InputLine {
     pub history_idx: Option<usize>,
     /// Saved current line when browsing history.
     saved_current: String,
+    /// Preferred display column for repeated visual Up/Down; cleared by any
+    /// non-vertical cursor movement or edit.
+    preferred_col: Option<usize>,
 }
 
 impl Default for InputLine {
@@ -27,6 +100,7 @@ impl InputLine {
             history: Vec::new(),
             history_idx: None,
             saved_current: String::new(),
+            preferred_col: None,
         }
     }
 
@@ -57,10 +131,12 @@ impl InputLine {
             }
             KeyCode::Home | KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
                 self.cursor = 0;
+                self.preferred_col = None;
                 InputAction::Consumed
             }
             KeyCode::End | KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
                 self.cursor = self.buffer.len();
+                self.preferred_col = None;
                 InputAction::Consumed
             }
             KeyCode::Up => {
@@ -83,17 +159,20 @@ impl InputLine {
     }
 
     pub fn insert_char(&mut self, c: char) {
+        self.preferred_col = None;
         let byte_idx = self.cursor;
         self.buffer.insert(byte_idx, c);
         self.cursor += c.len_utf8();
     }
 
     pub fn insert_str(&mut self, text: &str) {
+        self.preferred_col = None;
         self.buffer.insert_str(self.cursor, text);
         self.cursor += text.len();
     }
 
     pub fn backspace(&mut self) {
+        self.preferred_col = None;
         if self.cursor == 0 {
             return;
         }
@@ -107,6 +186,7 @@ impl InputLine {
     }
 
     pub fn delete(&mut self) {
+        self.preferred_col = None;
         if self.cursor >= self.buffer.len() {
             return;
         }
@@ -119,6 +199,7 @@ impl InputLine {
     }
 
     pub fn move_left(&mut self) {
+        self.preferred_col = None;
         if self.cursor == 0 {
             return;
         }
@@ -131,6 +212,7 @@ impl InputLine {
     }
 
     pub fn move_right(&mut self) {
+        self.preferred_col = None;
         if self.cursor >= self.buffer.len() {
             return;
         }
@@ -142,7 +224,82 @@ impl InputLine {
         self.cursor = next;
     }
 
+    fn locate_cursor_row(rows: &[VisualRow], cursor: usize) -> usize {
+        for (idx, row) in rows.iter().enumerate() {
+            if cursor >= row.start
+                && (cursor < row.end || (row.is_segment_end && cursor == row.end))
+            {
+                return idx;
+            }
+        }
+        rows.len().saturating_sub(1)
+    }
+
+    fn cursor_byte_for_col(buffer: &str, row: VisualRow, target_col: usize) -> usize {
+        if target_col <= row.leading_col || row.start == row.end {
+            return row.start;
+        }
+        let rel_target = target_col - row.leading_col;
+        let slice = &buffer[row.start..row.end];
+        let mut acc_width = 0usize;
+        let mut best_byte = row.start;
+        let mut best_dist = rel_target;
+
+        for (rel_idx, ch) in slice.char_indices() {
+            let abs_idx = row.start + rel_idx;
+            let dist = acc_width.abs_diff(rel_target);
+            if dist < best_dist || (dist == best_dist && acc_width <= rel_target) {
+                best_dist = dist;
+                best_byte = abs_idx;
+            }
+            acc_width += UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+
+        if row.is_segment_end {
+            let dist = acc_width.abs_diff(rel_target);
+            if dist < best_dist || (dist == best_dist && acc_width <= rel_target) {
+                best_byte = row.end;
+            }
+        }
+        best_byte
+    }
+
+    /// Move cursor up by one visual row. Returns `false` if already on row 0.
+    pub fn move_up_visual(&mut self, area_width: u16, prefix_width: usize) -> bool {
+        let rows = layout_input_rows(&self.buffer, area_width, prefix_width);
+        let row_idx = Self::locate_cursor_row(&rows, self.cursor);
+        if row_idx == 0 {
+            return false;
+        }
+        let cur_row = rows[row_idx];
+        let clamped_cursor = self.cursor.clamp(cur_row.start, cur_row.end);
+        let cur_col = cur_row.leading_col
+            + UnicodeWidthStr::width(&self.buffer[cur_row.start..clamped_cursor]);
+        let target_col = self.preferred_col.unwrap_or(cur_col);
+        self.preferred_col = Some(target_col);
+        self.cursor = Self::cursor_byte_for_col(&self.buffer, rows[row_idx - 1], target_col);
+        true
+    }
+
+    /// Move cursor down by one visual row. Returns `false` if already on the last row.
+    pub fn move_down_visual(&mut self, area_width: u16, prefix_width: usize) -> bool {
+        let rows = layout_input_rows(&self.buffer, area_width, prefix_width);
+        let row_idx = Self::locate_cursor_row(&rows, self.cursor);
+        if row_idx + 1 >= rows.len() {
+            return false;
+        }
+        let cur_row = rows[row_idx];
+        let clamped_cursor = self.cursor.clamp(cur_row.start, cur_row.end);
+        let cur_col = cur_row.leading_col
+            + UnicodeWidthStr::width(&self.buffer[cur_row.start..clamped_cursor]);
+        let target_col = self.preferred_col.unwrap_or(cur_col);
+        self.preferred_col = Some(target_col);
+        self.cursor = Self::cursor_byte_for_col(&self.buffer, rows[row_idx + 1], target_col);
+        true
+    }
+
     pub fn history_prev(&mut self) {
+        self.preferred_col = None;
         if self.history.is_empty() {
             return;
         }
@@ -163,6 +320,7 @@ impl InputLine {
     }
 
     pub fn history_next(&mut self) {
+        self.preferred_col = None;
         match self.history_idx {
             None => {}
             Some(i) => {
@@ -180,6 +338,7 @@ impl InputLine {
 
     /// Consume the current buffer as submitted text, push to history.
     pub fn take_submitted(&mut self) -> String {
+        self.preferred_col = None;
         let text = std::mem::take(&mut self.buffer);
         self.cursor = 0;
         self.history_idx = None;
@@ -191,6 +350,7 @@ impl InputLine {
     }
 
     pub fn clear(&mut self) {
+        self.preferred_col = None;
         self.buffer.clear();
         self.cursor = 0;
         self.history_idx = None;
@@ -398,5 +558,119 @@ mod tests {
         inp.cursor = 0;
         inp.handle_key(key_ctrl('e'));
         assert_eq!(inp.cursor, 3);
+    }
+
+    #[test]
+    fn layout_input_rows_handles_empty_newlines_ascii_and_cjk() {
+        let empty = layout_input_rows("", 20, 2);
+        assert_eq!(
+            empty,
+            vec![VisualRow {
+                start: 0,
+                end: 0,
+                leading_col: 2,
+                is_segment_end: true,
+            }]
+        );
+
+        // Width 6, prefix 2 => first_avail = 4, cont_avail = 6
+        let wrapped = layout_input_rows("abcdefghij", 6, 2);
+        assert_eq!(
+            wrapped,
+            vec![
+                VisualRow {
+                    start: 0,
+                    end: 4,
+                    leading_col: 2,
+                    is_segment_end: false,
+                },
+                VisualRow {
+                    start: 4,
+                    end: 10,
+                    leading_col: 0,
+                    is_segment_end: true,
+                },
+            ]
+        );
+
+        // Explicit newlines preserve empty middle line
+        let nl = layout_input_rows("ab\n\ncd", 20, 2);
+        assert_eq!(nl.len(), 3);
+        assert_eq!((nl[0].start, nl[0].end, nl[0].is_segment_end), (0, 2, true));
+        assert_eq!((nl[1].start, nl[1].end, nl[1].is_segment_end), (3, 3, true));
+        assert_eq!((nl[2].start, nl[2].end, nl[2].is_segment_end), (4, 6, true));
+
+        // CJK double-width: width 7, prefix 2 => first_avail = 5 (fits 2 CJK = 4 cols)
+        let cjk = layout_input_rows("你好世界", 7, 2);
+        assert_eq!(cjk.len(), 2);
+        assert_eq!(&"你好世界"[cjk[0].start..cjk[0].end], "你好");
+        assert!(!cjk[0].is_segment_end);
+        assert_eq!(&"你好世界"[cjk[1].start..cjk[1].end], "世界");
+        assert!(cjk[1].is_segment_end);
+    }
+
+    #[test]
+    fn move_up_and_down_visual_returns_false_at_edges() {
+        let mut inp = InputLine::new();
+        assert!(!inp.move_up_visual(20, 2));
+        assert!(!inp.move_down_visual(20, 2));
+
+        inp.buffer = "single line".into();
+        inp.cursor = 3;
+        assert!(!inp.move_up_visual(20, 2));
+        assert!(!inp.move_down_visual(20, 2));
+        assert_eq!(inp.cursor, 3);
+    }
+
+    #[test]
+    fn move_up_and_down_visual_across_wrapped_rows_and_preserves_preferred_col() {
+        // Width 10, prefix 2 => row 0: "12345678" (cols 2..10), row 1: "abcdefghij" (cols 0..10), row 2: "xy"
+        let mut inp = InputLine::new();
+        inp.buffer = "12345678\n\nabcdefghij".into();
+        // Put cursor at 'f' (index 5 in row 2 => visual_col 5)
+        inp.cursor = inp.buffer.find('f').unwrap();
+
+        // Move up to empty row 1
+        assert!(inp.move_up_visual(20, 2));
+        assert_eq!(inp.cursor, 9, "lands on empty middle line");
+
+        // Move up to row 0: target_col = 5, leading_col = 2 => rel_target = 3 => '4' (byte 3)
+        assert!(inp.move_up_visual(20, 2));
+        assert_eq!(inp.cursor, 3, "preserves preferred_col across empty row");
+
+        // Already at top row => returns false
+        assert!(!inp.move_up_visual(20, 2));
+        assert_eq!(inp.cursor, 3);
+
+        // Move down twice returns to 'f'
+        assert!(inp.move_down_visual(20, 2));
+        assert_eq!(inp.cursor, 9);
+        assert!(inp.move_down_visual(20, 2));
+        assert_eq!(inp.cursor, inp.buffer.find('f').unwrap());
+
+        // Already at bottom row => returns false
+        assert!(!inp.move_down_visual(20, 2));
+
+        // Horizontal movement clears preferred_col
+        inp.move_left(); // now on 'e' (col 4)
+        assert!(inp.move_up_visual(20, 2));
+        assert!(inp.move_up_visual(20, 2));
+        assert_eq!(inp.cursor, 2, "new preferred_col 4 -> rel_target 2 -> '3'");
+    }
+
+    #[test]
+    fn move_up_onto_soft_wrapped_row_does_not_snap_back_to_next_row() {
+        // Width 6, prefix 2 => row 0: "abcd" (soft-wrap, cols 2..6), row 1: "efghij" (cols 0..6)
+        let mut inp = InputLine::new();
+        inp.buffer = "abcdefghij".into();
+        // Put cursor at end of row 1 (col 6)
+        inp.cursor = inp.buffer.len();
+        assert!(inp.move_up_visual(6, 2));
+        // Must land inside row 0 (< 4), not at byte 4 (which belongs to row 1)
+        assert_eq!(
+            inp.cursor, 3,
+            "lands on last char 'd' of soft-wrapped row 0"
+        );
+        assert!(!inp.move_up_visual(6, 2), "now on row 0");
     }
 }
