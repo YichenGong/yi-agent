@@ -159,8 +159,10 @@ impl Supervisor {
 
     /// Whether this manifest should run right now.
     ///
-    /// The switch is the user's permission and the only input: a manifest whose
-    /// switch is off never runs.
+    /// The switch is the user's permission and normally the only input: a
+    /// manifest whose switch is off never runs. The one exception is a manifest
+    /// that explicitly opts in with `always_on: true`, which stays on regardless
+    /// of `flags.json` and `build_kind`.
     pub fn should_run(&self, manifest: &SupervisorManifest) -> bool {
         self.desired_on(manifest)
     }
@@ -181,7 +183,7 @@ impl Supervisor {
     /// （`switch.write`），停掉 daemon 就没人能把它打开，"关"会变成单向门。
     /// 项目级的"这个项目干不干活"由插件自己解析。
     pub fn desired_on(&self, manifest: &SupervisorManifest) -> bool {
-        self.flag_on(&manifest.switch_key)
+        manifest.always_on || self.flag_on(&manifest.switch_key)
     }
 
     fn flag_on(&self, name: &str) -> bool {

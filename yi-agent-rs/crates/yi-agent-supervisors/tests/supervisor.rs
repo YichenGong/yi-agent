@@ -1119,6 +1119,31 @@ fn a_release_build_never_starts_a_flagged_manifest() {
     supervisor.stop_all();
 }
 
+/// 显式声明 `always_on: true` 的清单即使在 release 构建且无 flags.json 时也会启动。
+#[test]
+fn a_release_build_starts_an_always_on_manifest() {
+    let _guard = spawn_serial_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path();
+    let marker = workdir.join("child.pid");
+    let child = write_fake_child(workdir, &marker);
+    write_manifest_json(
+        &layout_for(workdir).manifests_dir(),
+        "demo",
+        &child,
+        "example_plugin_switch",
+        r#","always_on":true"#,
+    );
+
+    let mut supervisor = supervisor_for(workdir, "release");
+    supervisor.reconcile();
+    assert!(
+        wait_for_pid_marker(&marker),
+        "an always_on manifest must start in release builds without flags.json"
+    );
+    supervisor.stop_all();
+}
+
 /// 只有注册表里的名字才能开：`read_at` 对未注册的键一律返回 `None`。
 /// supervisor 的测试因此不能自造 `demo_on`，只能用注册过的名字。
 #[test]

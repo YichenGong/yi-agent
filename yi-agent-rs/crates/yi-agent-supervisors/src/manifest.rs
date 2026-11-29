@@ -62,6 +62,9 @@ pub struct SupervisorManifest {
     /// The default is enforced where the JSON is actually read, on
     /// [`RawManifest::session_driver`]; this struct is not itself a serde type.
     pub session_driver: bool,
+    /// 是否无条件启用，不依赖 `flags.json` 与 `build_kind == "dev"`。
+    /// 默认 `false`，只有已转正为默认功能的内建组件才设为 `true`。
+    pub always_on: bool,
 }
 
 const DEFAULT_BACKOFF_MS: u64 = 1000;
@@ -87,6 +90,8 @@ struct RawManifest {
     query_socket: Option<String>,
     #[serde(default)]
     session_driver: bool,
+    #[serde(default)]
+    always_on: bool,
 }
 
 impl SupervisorManifest {
@@ -111,6 +116,7 @@ impl SupervisorManifest {
             stop_when_disabled: raw.stop_when_disabled,
             query_socket: raw.query_socket,
             session_driver: raw.session_driver,
+            always_on: raw.always_on,
         })
     }
 
@@ -254,6 +260,18 @@ mod tests {
             manifest.stop_when_disabled,
             "没有该字段的旧清单必须仍按「关即停」处理"
         );
+    }
+
+    #[test]
+    fn always_on_defaults_to_false_and_can_be_opted_in() {
+        let default_json = r#"{"name":"m","command":"c","args":[],"switch_key":"k"}"#;
+        let parsed = SupervisorManifest::parse(default_json).unwrap();
+        assert!(!parsed.always_on, "always_on must default to false");
+
+        let opt_in_json =
+            r#"{"name":"m","command":"c","args":[],"switch_key":"k","always_on":true}"#;
+        let parsed = SupervisorManifest::parse(opt_in_json).unwrap();
+        assert!(parsed.always_on);
     }
 
     #[test]
