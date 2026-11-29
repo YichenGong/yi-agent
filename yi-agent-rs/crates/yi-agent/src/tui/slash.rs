@@ -24,6 +24,7 @@ pub enum SlashCommand {
     Cost,
     Compact,
     Config,
+    Context,
     Help,
     Agents,
     Agent,
@@ -73,6 +74,7 @@ impl SlashCommand {
             | Self::Cost
             | Self::Compact
             | Self::Config
+            | Self::Context
             | Self::RecoverRoot => {
                 return None;
             }
@@ -93,6 +95,7 @@ impl SlashCommand {
             SlashCommand::Cost => "cost",
             SlashCommand::Compact => "compact",
             SlashCommand::Config => "config",
+            SlashCommand::Context => "context",
             SlashCommand::RecoverRoot => "recover-root",
             // 其余变体都由上面的 `control_spec()` 提前返回。
             _ => unreachable!("control commands return their name from the catalog"),
@@ -112,6 +115,7 @@ impl SlashCommand {
             SlashCommand::Cost => "显示 token 使用量",
             SlashCommand::Compact => "压缩对话历史",
             SlashCommand::Config => "显示当前配置",
+            SlashCommand::Context => "查看当前上下文占用与组成",
             SlashCommand::RecoverRoot => {
                 "恢复卡死的前台会话根（先预览影响，再确认；不可用时可查看状态）"
             }
@@ -160,6 +164,7 @@ impl SlashCommand {
             SlashCommand::Cost,
             SlashCommand::Compact,
             SlashCommand::Config,
+            SlashCommand::Context,
             SlashCommand::Help,
             SlashCommand::Agents,
             SlashCommand::Agent,
@@ -426,6 +431,18 @@ impl TuiLiveSettings {
                 .map(|(key, source)| (key.clone(), source_name(*source)))
                 .collect(),
         }
+    }
+
+    /// `/context` 用：当前生效的自动压缩比例（`None` = 取不到）。
+    ///
+    /// `view()` 产出的是「给 `/config` 展示」的视图，比例在那里是原始 JSON 值；
+    /// 这里只做窄化，不重复读盘，也不把 `view()` 的可见性放宽。
+    pub(crate) fn compact_ratio(&self) -> Option<u32> {
+        self.view()
+            .compact_ratio
+            .as_ref()
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| value.min(u64::from(u32::MAX)) as u32)
     }
 }
 
@@ -981,6 +998,26 @@ mod tests {
     fn filter_empty_shows_all() {
         let popup = CommandPopup::new();
         assert_eq!(popup.filtered().len(), SlashCommand::completable().len());
+    }
+
+    #[test]
+    fn context_command_parses_completes_and_appears_in_help() {
+        // 解析：名字与 `all()` 目录都对得上，且不是需要子命令的控制型命令。
+        assert_eq!(
+            SlashCommand::from_name("context"),
+            Some(SlashCommand::Context)
+        );
+        assert_eq!(SlashCommand::Context.name(), "context");
+        assert!(SlashCommand::all().contains(&SlashCommand::Context));
+        assert_eq!(SlashCommand::Context.control_spec(), None);
+        // 补全：输入 `/cont` 能筛出它。
+        let mut popup = CommandPopup::new();
+        popup.filter("cont");
+        let names: Vec<&str> = popup.filtered().iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["context"]);
+        // 帮助：`/help context` 与全量 `/help` 都列它。
+        assert!(help_text(Some("context")).contains("/context"));
+        assert!(help_text(None).contains("/context"));
     }
 
     #[test]
