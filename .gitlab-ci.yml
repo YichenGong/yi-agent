@@ -77,46 +77,70 @@ ci-mr:
   script:
     - just ci
 
-# 桌面端类型检查 + 单元测试。独立 job + node 镜像：MR 路径的 ci-mr 用的是
-# rust:latest，没有 Node。与 ci-mr 一样跑在云端 runner（不加 tags，不进
-# Mac mini），MR 与 push 两条路径统一走这里，不依赖 runner 上预装 node。
+# 桌面端类型检查 + 单元测试。
 #
-# 用 node:22：vite 8 允许 `^20.19.0 || >=22.12.0`，Node 20 也可行，
-# 取 22 是因为 v20 已停止发版（最后 v20.20.2 / 2026-03-24），v22 仍是活跃 LTS。
+# 为什么跑在 Mac mini 而不是云端 Docker runner：本项目**没有可用的云端 Docker
+# runner**。这两个 job 曾用 `image: node:22` / `rust:latest`（不加 tags）声明，
+# 结果自诞生起 31 + 28 次运行**全部** `stuck_or_timeout_failure`，runner 字段
+# 恒为 null——从未有任何 runner 领取过它们。它们卡在 `check` stage，连带让
+# `release:macos-dmg` 永远是 `created`：v0.1.10 到 v0.1.17 的 GitLab 侧因此都
+# 没产出过 dmg（最后一个成功 Release 停在 v0.1.9）。
+#
+# 改用 Mac mini（shell executor，`concurrent = 1`）后这些门禁才真正执行；
+# 代价是它们与 ci-push 串行排队，tag pipeline 会多花几分钟。
+#
+# **必须锁 Node 22，不能用 mini 自带的 Node 26**（实测证据）：
+#   - Node 26 起 `globalThis.localStorage` 是内置实验特性，未给 `--localstorage-file`
+#     时为 undefined，而测试用的是裸 `localStorage`（jsdom 的 window 注入被全局遮蔽）
+#     → desktop-check 678 个测试红；
+#   - Node 20 太老：没有 `globalThis.navigator` → qrScanner/App 2 个测试红；
+#   - Node 22（与 GitHub 侧 ci.yml 的 `node-version: "22"` 一致）→ 3460/3460 全绿。
+# Homebrew 归 landry 所有、agenticlabs 无写权限，故不改 brew，改为自举下载到
+# `~/ci-tools/node22`（存在即跳过），nodejs.org 可达已实测。
+#
+# 仍然**不进 Mac mini 的只有 MR 路径**：`ci-mr` 用云端 `rust:latest`，服务不可信
+# MR 的通用 Rust 门禁；本 job 的规则只匹配 push（含 tag pipeline，其 source 也是
+# push），签名私钥只在受保护环境的 release job 里，这里碰不到。
+.node22:
+  before_script:
+    - export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+    - source "$HOME/.cargo/env" 2>/dev/null || true
+    - |
+      NODE22="$HOME/ci-tools/node22"
+      if [ ! -x "$NODE22/bin/node" ]; then
+        V=22.23.1
+        mkdir -p "$HOME/ci-tools"
+        curl -sSL "https://nodejs.org/dist/v$V/node-v$V-darwin-arm64.tar.gz" -o /tmp/node22.tgz
+        tar xzf /tmp/node22.tgz -C /tmp
+        mv "/tmp/node-v$V-darwin-arm64" "$NODE22"
+        rm -f /tmp/node22.tgz
+      fi
+      export PATH="$NODE22/bin:$PATH"
+      node -v
+
 ci-desktop:
   stage: check
-  image: node:22
+  tags:
+    - mac-mini
   rules:
     - if: $CI_PIPELINE_SOURCE == "push"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  before_script:
-    - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates >/dev/null
-    - curl -sSf https://just.systems/install.sh | sh -s -- --to /usr/local/bin
+  extends: .node22
   script:
     - cd yi-agent-rs
     - just desktop-check
 
 # 看板 Rust crate 已并入主 workspace，但 UI 前端仍是独立 Node 工程，门禁单独
-# 一个 job，且**只跑云端 runner**（不加 tags，因此不进 Mac mini）。签名私钥只在
-# 受保护环境的 release workflow 里，这个 job 碰不到；不可信 MR 因此无法借它
-# 读取密钥。
+# 一个 job。与 ci-desktop 同因：没有云端 Docker runner，故跑在 Mac mini 上。
 #
-# 用 rust:latest 而不是 node: 镜像：要在同一个 job 里跑 Rust 与 Node 两套，
-# 装 Node 比装整套 Rust 便宜。
+# 用同一个 runner 而非 node 镜像：要在同一个 job 里跑 Rust 与 Node 两套，mini
+# 上两者都已装好（cargo / rustfmt / just），Node 走上面的 `.node22` 自举。
 ci-kanban:
   stage: check
-  image: rust:latest
+  tags:
+    - mac-mini
   rules:
     - if: $CI_PIPELINE_SOURCE == "push"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  before_script:
-    - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg git python3 >/dev/null
-    - curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/nodesource.sh
-    - bash /tmp/nodesource.sh >/dev/null
-    - apt-get install -y --no-install-recommends nodejs >/dev/null
-    - curl -sSf https://just.systems/install.sh -o /tmp/install-just.sh
-    - sh /tmp/install-just.sh --to /usr/local/bin
-    - rustup component add rustfmt
+  extends: .node22
   script:
     - cd yi-agent-rs
     - just kanban-workspace-check
