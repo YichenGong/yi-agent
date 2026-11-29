@@ -5521,14 +5521,14 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-flags"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "yi-agent-lifecycle"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
