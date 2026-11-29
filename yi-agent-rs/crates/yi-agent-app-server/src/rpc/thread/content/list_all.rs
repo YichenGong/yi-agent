@@ -151,6 +151,24 @@ fn build_list_all_response(
     let mut plain: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     let mut cards: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     let mut stale_driver_worktrees: Vec<String> = Vec::new();
+    let mut fold_driver_cards =
+        |metas: &[crate::thread_store::ThreadMeta],
+         seen: &mut HashSet<String>,
+         order: &mut Vec<String>,
+         exists_of: &mut HashMap<String, bool>| {
+            // 驱动会话:归入 driver_project 指定的组(可为索引外的项目)。
+            for m in metas.iter().filter(|m| m.driver_project.is_some()) {
+                let target = m.driver_project.clone().unwrap();
+                if seen.insert(target.clone()) {
+                    order.push(target.clone());
+                    exists_of.insert(target.clone(), Path::new(&target).is_dir());
+                }
+                exists_of
+                    .entry(target.clone())
+                    .or_insert_with(|| Path::new(&target).is_dir());
+                cards.entry(target).or_default().push(summary(m));
+            }
+        };
 
     for (dir, metas) in scan_workspace_metas(dirs, seed_lead) {
         // 驱动 worktree(`.worktrees/kanban*`)不是项目：无论目录是否存在、读取是否
@@ -167,18 +185,7 @@ fn build_list_all_response(
                 }
                 continue;
             };
-            // 驱动会话:归入 driver_project 指定的组(可为索引外的项目)。
-            for m in metas.iter().filter(|m| m.driver_project.is_some()) {
-                let target = m.driver_project.clone().unwrap();
-                if seen.insert(target.clone()) {
-                    order.push(target.clone());
-                    exists_of.insert(target.clone(), Path::new(&target).is_dir());
-                }
-                exists_of
-                    .entry(target.clone())
-                    .or_insert_with(|| Path::new(&target).is_dir());
-                cards.entry(target).or_default().push(summary(m));
-            }
+            fold_driver_cards(&metas, &mut seen, &mut order, &mut exists_of);
             continue;
         }
 
@@ -204,18 +211,7 @@ fn build_list_all_response(
             seen.remove(&dir);
             order.retain(|d| d != &dir);
         }
-        // 驱动会话:归入 driver_project 指定的组(可为索引外的项目)。
-        for m in metas.iter().filter(|m| m.driver_project.is_some()) {
-            let target = m.driver_project.clone().unwrap();
-            if seen.insert(target.clone()) {
-                order.push(target.clone());
-                exists_of.insert(target.clone(), Path::new(&target).is_dir());
-            }
-            exists_of
-                .entry(target.clone())
-                .or_insert_with(|| Path::new(&target).is_dir());
-            cards.entry(target).or_default().push(summary(m));
-        }
+        fold_driver_cards(&metas, &mut seen, &mut order, &mut exists_of);
     }
 
     // 惰性自愈：把本次扫到的已消失驱动 worktree 一次性从 `workspaces.json` 摘除，

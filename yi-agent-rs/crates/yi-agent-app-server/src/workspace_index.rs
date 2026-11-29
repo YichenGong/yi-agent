@@ -101,8 +101,8 @@ impl WorkspaceIndex {
 
     /// 批量从索引移除已规范化的路径字符串；仅当确有条目被移除时才写盘。
     ///
-    /// 返回本次实际移除的条目数。入参为空或无命中时不触碰磁盘，避免在
-    /// `thread/listAll` 这类高频读路径上制造无意义的写盘。
+    /// 返回本次实际移除的条目数。入参为空时不读不写，无命中时不写回
+    /// `workspaces.json`，避免在 `thread/listAll` 这类高频读路径上制造无意义的写盘。
     pub fn remove_many(&self, paths: &[String]) -> std::io::Result<usize> {
         if paths.is_empty() {
             return Ok(0);
@@ -346,7 +346,7 @@ mod tests {
         let path = dir.path().join("workspaces.json");
         let idx = WorkspaceIndex::new(path.clone());
 
-        // 空切片与无匹配时均不写盘。
+        // 文件不存在时：空切片与无匹配均不建文件。
         assert_eq!(idx.remove_many(&[]).unwrap(), 0);
         assert!(!path.exists(), "empty remove_many must not create the file");
 
@@ -355,6 +355,28 @@ mod tests {
             !path.exists(),
             "unmatched remove_many must not write the file"
         );
+
+        // 文件已存在且无匹配时：不重写磁盘文件，内容与原条目保持不变。
+        idx.add(Path::new("/tmp/keep")).unwrap();
+        let before_bytes = std::fs::read(&path).unwrap();
+        #[cfg(unix)]
+        let before_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).unwrap().ino()
+        };
+
+        assert_eq!(idx.remove_many(&["/tmp/nope".to_string()]).unwrap(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().ino(),
+                before_ino,
+                "unmatched remove_many must not atomically rewrite workspaces.json"
+            );
+        }
+        assert_eq!(idx.list(), vec!["/tmp/keep".to_string()]);
     }
 
     #[test]

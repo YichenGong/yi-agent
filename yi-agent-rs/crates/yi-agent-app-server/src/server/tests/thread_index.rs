@@ -1159,6 +1159,20 @@ async fn deleting_a_card_session_reports_a_failed_worktree_removal() {
         !wt.join(".yi-agent/threads/t-card.meta.json").exists(),
         "session deletion must complete despite the worktree failure"
     );
+    // worktree 没删成时绝不能从 workspaces.json 摘除，保持与磁盘一致。
+    let raw = std::fs::read_to_string(h.workspaces_path()).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let wt_str = wt.to_string_lossy();
+    let dirs: Vec<&str> = file["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        dirs.contains(&wt_str.as_ref()),
+        "failed worktree removal must keep path in workspaces.json: {file}"
+    );
     h.shutdown().await;
 }
 
