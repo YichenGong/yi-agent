@@ -51,10 +51,10 @@ pub(crate) fn discover_lan_ws_urls(port: u16) -> Vec<String> {
 pub(crate) async fn bind_lan_ws_listener(
     preferred_port: u16,
 ) -> std::io::Result<tokio::net::TcpListener> {
-    if preferred_port != 0 {
-        if let Ok(listener) = tokio::net::TcpListener::bind(("0.0.0.0", preferred_port)).await {
-            return Ok(listener);
-        }
+    if preferred_port != 0
+        && let Ok(listener) = tokio::net::TcpListener::bind(("0.0.0.0", preferred_port)).await
+    {
+        return Ok(listener);
     }
     tokio::net::TcpListener::bind("0.0.0.0:0").await
 }

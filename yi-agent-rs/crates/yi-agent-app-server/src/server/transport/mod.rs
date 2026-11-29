@@ -70,6 +70,32 @@ pub(crate) use stdio::{pump_stdout, read_lines};
 /// `pairing` 与 `workspaces` 一样由调用方注入,因为 `pair/create` 的兑现必须
 /// 落在**同一个**设备表上:注入使 `run`(生产)与测试 `Harness` 各自决定表在
 /// 哪里,同时 `pair/create`、`device/list`、`device/revoke` 共享同一个 `Arc`。
+/// 往 `initialize` 响应里补一条 `lanUrls`（同局域网直连地址）。
+///
+/// 只有**非本机**客户端才可能拿到：本机 stdio 走的是同一进程，多一份
+/// `ws://<lan-ip>` 只会让桌面去绕一圈回环。`lan_ws_port` 为 `None`（监听在回环上
+/// 或不起前端）或当前探测不到私网地址时同样不写——老客户端看不到这个键，行为
+/// 与改造前逐字节一致。
+///
+/// `discover` 是入参而非直接调用，使「何时写、写什么」可被单测钉死，而不依赖
+/// 跑测试那台机器此刻的网卡状态。
+pub(crate) fn attach_lan_urls(
+    response: &mut serde_json::Value,
+    is_local: bool,
+    lan_ws_port: Option<u16>,
+    discover: impl FnOnce(u16) -> Vec<String>,
+) {
+    if is_local {
+        return;
+    }
+    if let Some(port) = lan_ws_port {
+        let urls = discover(port);
+        if !urls.is_empty() {
+            response["lanUrls"] = json!(urls);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve<F>(
     mut inbound: mpsc::Receiver<(crate::broadcast::ClientId, anyhow::Result<String>)>,
@@ -92,6 +118,10 @@ pub(crate) async fn serve<F>(
     // 传**原始串**而不是剥掉 session 的 base：桌面侧 `derive_relay` 的种子是
     // 「原有 session」，两边输入必须同形才能派生出同一个 session。
     relay_url: Option<String>,
+    // 本进程 WS 前端当前通告的局域网端口。`Some(port)` = 监听在非环回地址上，
+    // 同局域网的手机可以直连 `ws://<lan-ip>:<port>/ws`；`None` = 监听在环回上
+    //（纯 stdio / 测试）或根本不起前端，故不下发 `lanUrls`。
+    lan_ws_port: Option<u16>,
 ) -> anyhow::Result<()>
 where
     F: Fn(
@@ -853,6 +883,16 @@ where
                         if wants_gzip {
                             response["capabilities"]["frame_compression_gzip"] = json!(true);
                         }
+                        // 同局域网直连地址只在**这次**握手时实时算：电脑换 Wi-Fi /
+                        // DHCP 换 IP 后，手机下一次经中继握手即可拿到新地址，无需
+                        // 任何额外的刷新通道。本机 stdio 永不下发（桌面直连本进程，
+                        // 绕回环没有收益）。
+                        attach_lan_urls(
+                            &mut response,
+                            client == crate::broadcast::ClientId::local(),
+                            lan_ws_port,
+                            crate::lan_direct::discover_lan_ws_urls,
+                        );
                         // **先发响应、后改压缩状态**。`write_response` 只是把 `Value`
                         // 入队，出口泵此刻查到的仍是 `None`；即便顺序颠倒也不会压坏
                         // 这一帧（响应约 300 B < `GZIP_MIN_BYTES`），但显式保持

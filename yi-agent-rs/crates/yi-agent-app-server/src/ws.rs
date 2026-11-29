@@ -223,6 +223,10 @@ where
             // 纯 ws 入口没有 `--relay`:它是「别人连进来」的入口,不是中继客户
             // 端。手机端清单里的 session 一律为 null,与事实相符。
             None,
+            // 局域网直连地址。`serve_ws_inner` 是测试接缝:它的 listener 由调用
+            // 方给,生产入口 (`serve_stdio_with_relay_and_binding`) 自行决定是否
+            // 通告,故此处恒为 `None`。
+            None,
         )
         .await
     });
