@@ -242,22 +242,6 @@ pub trait ControlBackend: Send + Sync + 'static {
         ))
     }
 
-    /// The live lease this backend holds for `scope`.
-    ///
-    /// Defaulted to `NotFound` so a fake that only models quitting does not have to
-    /// invent a lease. The real backend returns the one it registered, because
-    /// recovery is owner-bound and the App must present its own grant.
-    fn lease_for_scope(
-        &self,
-        scope: &RuntimeScope,
-    ) -> io::Result<Arc<Mutex<yi_agent_lifecycle::client::FrontendLease>>> {
-        let _ = scope;
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "this control backend holds no lease",
-        ))
-    }
-
     /// One read of an operation's progress. `Ok(None)` = this runtime never ran it.
     fn operation(
         &self,
@@ -389,12 +373,6 @@ impl ControlBackend for SocketBackend {
         let lease = self.lease_for(scope)?;
         let lease = lock_lease(&lease)?;
         lease.authorize_root(intent, &Deadline::after(budget))
-    }
-    fn lease_for_scope(
-        &self,
-        scope: &RuntimeScope,
-    ) -> io::Result<Arc<Mutex<yi_agent_lifecycle::client::FrontendLease>>> {
-        self.lease_for(scope)
     }
 
     fn release(
@@ -1044,20 +1022,6 @@ impl DesktopRuntimeManager {
     /// The target is always `self.artifact`: a WebView must not be able to name an
     /// executable, because "restart into this binary you chose" is code execution
     /// with extra steps. An unverified shell has no target, and says so.
-    /// The live lease this App holds for one project, for a surface that must speak
-    /// to the runtime as itself.
-    ///
-    /// Deliberately not a general accessor: recovery is owner-bound at the runtime,
-    /// so the caller presents the App's own grant rather than asking the sidecar to
-    /// obtain one. A project with no live lease gets "open the project first", which
-    /// is the only fix the caller can apply.
-    pub fn lease_for_recovery(
-        &self,
-        scope: &RuntimeScope,
-    ) -> io::Result<Arc<Mutex<yi_agent_lifecycle::client::FrontendLease>>> {
-        self.backend.lease_for_scope(scope)
-    }
-
     pub async fn preview(
         &self,
         scope: &RuntimeScope,
@@ -5237,8 +5201,6 @@ mod tests {
             vec!["app-run".to_string()],
             "the mismatch may use its own lease to switch"
         );
-        // The lease is real, so a preview could be requested with it.
-        assert!(manager.lease_for_recovery(&project).is_ok());
         // But nothing that runs work may pass.
         assert!(!manager.is_lifecycle_ready(&project));
         manager.note_open(&project);

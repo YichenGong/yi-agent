@@ -32,11 +32,10 @@ use std::process::Command;
 /// manifest makes every custom command denied by default, so a missing entry is not
 /// a cosmetic omission -- the window gets `not allowed by ACL` at the first call.
 ///
-/// Two groups arrived later than the rest and were missing until now: the runtime
-/// lifecycle surface (the shell owns the lease) and confirmed foreground-root
-/// recovery (destructive by design, so a local window action only). Keep this list
-/// a flat array of string literals: the capability test parses it naively and a
-/// comment between entries would silently drop the entry that follows.
+/// One group arrived later than the rest and was missing until now: the runtime
+/// lifecycle surface (the shell owns the lease). Keep this list a flat array of
+/// string literals: the capability test parses it naively and a comment between
+/// entries would silently drop the entry that follows.
 const APP_COMMANDS: &[&str] = &[
     "rpc",
     "rpc_respond",
@@ -65,10 +64,6 @@ const APP_COMMANDS: &[&str] = &[
     "runtime_migration_confirm",
     "runtime_migration_operation",
     "runtime_active_migration",
-    "foreground_root_recovery_inspect",
-    "foreground_root_recovery_prepare",
-    "foreground_root_recovery_confirm",
-    "foreground_root_recovery_operation",
     "island_report",
     "island_open_thread",
     "island_resize",

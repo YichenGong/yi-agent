@@ -4,13 +4,12 @@
 
 `Cargo.toml` 与 supervisors 测试依赖同步升级至 `rusqlite 0.41.1` / `libsqlite3-sys 0.39.1`，修复 RUSTSEC-2026-0459。保留 bundled SQLite；显式启用 `fallible_uint`，保持原 `u64/usize` 的受检 SQL 转换，超范围仍报错而非截断。完成判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-store -p yi-agent-supervisors --profile ci`、`cargo audit`、`just msrv-check`。本次与 MCP/管理通道联合运行 1285 项通过，完整 `just ci` exit 0，MSRV 仍为经实际编译验证的 1.89；未新增审计豁免。
 
-## 协议简化后的移除记录（2026-11-29，简化 subagent 协议 Task 3–6）
+## 协议简化后的移除记录（2026-11-29，简化 subagent 协议 Task 3–5）
 
-三层跨进程不信任机制已从本 crate 删除，不再有生产调用点或写入路径：
+两层跨进程不信任机制已从本 crate 删除，不再有生产调用点或写入路径：
 
 - **会话回合栅栏（turn fencing）** — 按回合签发的 secret 相关 wire 请求/响应（`AttachSessionContainer`/`PrepareSessionDelegation`/`BeginSessionTurn`/`EndSessionTurn`/`OpenSessionHostControl` 及其回执）、`runtime/session_delegation.rs`、`repository/session_container.rs` 与 `tests/session_delegation_lifecycle.rs` 已删除；`session_host_executions` 表现在只由 v19 迁移创建、由测试回滚时删除，无生产写路径。判据：`grep -rn "DELETE FROM session_host_executions" yi-agent-rs/crates/yi-agent-store/src --include=*.rs` 零命中。
 - **前台驱动与接管仲裁** — `runtime.rs` 的 `bind_foreground_driver`/`set_foreground_activity`/`get_foreground_activity`/`inspect_foreground_recovery`/`freeze_foreground_root`/`verify_foreground_quiescence`/`prepare_foreground_recovery`/`recover_foreground_root`/`foreground_recovery_status`/`ensure_foreground_authority`，以及 6 个 IPC 请求/5 个响应及其 daemon handler 已删除；活动归约（`reduce_activity`/`apply_foreground_activity`）、恢复操作（`expire_uncommitted_recovery_operations`）、`tests/foreground_support/` 一并移除。`foreground_*` 三表保留以兼容存量库（schema 单调，spec §4）。
-- **外部 executor 代理层** — `InternalRuntimeAction::Executor` 与其 `managed_runtime` 入口（`take_executor_control`/`run_executor_with_control`/`inherited_descriptor`）已删除；worker 只在进程内的 embedded `Daemon` 中执行。
 - **仍然存活**：root 归属/准入状态机（`RuntimeClients`、`bind_root`、`session_containers` 的 role 分流）、`foreground_class`/`RootExecutionClass`/`worker_watchdog_applies`（watchdog 的「主对话不吃预算」判据）、`ForegroundBridge`+`AuthorityTable`（managed attach 的 capability ledger）、release 时的 `StopUnproven` 停止证明（`runtime.rs:4383`/`:4955`）。`foreground-test-support` feature 保留（仍被 49 处 `cfg` 与 `yi-agent-subagent` dev-dependency 使用）。判据：`cargo test -p yi-agent-store` 全绿；`grep -rn "bind_foreground_driver\|recover_foreground_root" yi-agent-rs/crates --include=*.rs` 零命中。
 
 ## 模块说明
