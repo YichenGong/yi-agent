@@ -15,6 +15,8 @@ pub(crate) mod kanban_rpc;
 pub mod kanban_gate;
 // 项目看板按需自愈的去重与指数退避登记表。
 pub(crate) mod kanban_wake;
+/// 同局域网直连：局域网监听端口绑定 + 本机私网 IPv4 发现。
+pub(crate) mod lan_direct;
 pub mod lead;
 // 组长的写通道（lead→thread 的「取消 / 打回」），完全由 `build_runtime_tooling`
 // 注册的两个组长工具与主循环的 `select!` 消费分支接线。
