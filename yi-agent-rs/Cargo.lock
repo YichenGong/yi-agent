@@ -5556,16 +5556,11 @@ dependencies = [
 name = "yi-agent-supervisors"
 version = "0.1.18"
 dependencies = [
- "base64 0.22.1",
  "chrono",
- "ed25519-dalek",
- "flate2",
  "libc",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tar",
  "tempfile",
  "tracing",
  "yi-agent-flags",
