@@ -9,6 +9,70 @@ use crate::protocol::{Notification, ThreadStatus};
 use crate::server::{TurnEvent, persist_and_finish_turn, write_notification};
 use crate::session::{CompactOutcome, SessionCommand};
 use tokio::sync::mpsc;
+use yi_agent_core::context_status::{ContextInspector, ContextMetadata, summarize_tools};
+use yi_agent_core::token_estimate::estimate_text_tokens;
+
+/// 从生效 `RuntimeConfig` 与一个已装配的 `Agent` 构造会话的上下文元数据快照。
+///
+/// 与 `/context` 的「装配即算一次」对齐：切模型 / 重载 MCP / 改策略之后由
+/// `apply_session_command` 就地把变更写回 `ContextInspector`，无需重新装配。
+///
+/// 口径：
+/// - `context_window` 取 `cfg.model_context_length`（`> 0` 才认），未声明时用兜底
+///   常量，并把 `context_window_is_default` 置真。
+/// - `compact_threshold` 归一化 `Some(0)` → `None`（自动压缩关闭）。
+/// - `system_prompt_tokens` 用当前 `AgentConfig.system_prompt` 估算；真正的 system
+///   prompt 由 runtime 在发请求时组装，这里取的是装配时写进 config 的那一份。
+pub(crate) fn build_context_metadata(
+    cfg: &yi_agent_runtime::config::RuntimeConfig,
+    agent: &yi_agent_core::Agent,
+) -> ContextMetadata {
+    let window = cfg
+        .model_context_length
+        .filter(|&v| v > 0)
+        .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+    let (builtin_tools, mcp_tools) = summarize_tools(&agent.tools().schemas());
+    let agent_cfg = agent.config();
+    ContextMetadata {
+        model: agent_cfg.model.clone(),
+        context_window: window,
+        context_window_is_default: cfg.model_context_length.filter(|&v| v > 0).is_none(),
+        compact_threshold: agent_cfg.compact_threshold.filter(|&v| v > 0),
+        compact_ratio: Some(cfg.compact_ratio),
+        request_max_images: agent_cfg.request_max_images.map(|v| v as u32),
+        preserve_thinking: agent_cfg.preserve_thinking,
+        system_prompt_tokens: agent_cfg
+            .system_prompt
+            .as_deref()
+            .map(estimate_text_tokens)
+            .unwrap_or(0) as u32,
+        builtin_tools,
+        mcp_tools,
+    }
+}
+
+/// 切模型后重算「窗口 / 阈值 / 比例 / 图片上限」这组跟随模型的元数据。
+fn sync_model_metadata(
+    inspector: &ContextInspector,
+    cfg: &yi_agent_runtime::config::RuntimeConfig,
+) {
+    let window = cfg
+        .model_context_length
+        .filter(|&v| v > 0)
+        .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+    inspector.update_metadata(|m| {
+        m.model = cfg.model.clone();
+        m.context_window = window;
+        m.context_window_is_default = cfg.model_context_length.filter(|&v| v > 0).is_none();
+        m.compact_threshold = {
+            let threshold = (u64::from(window) * u64::from(cfg.compact_ratio) / 100)
+                .min(u64::from(u32::MAX)) as u32;
+            (cfg.compact_ratio > 0 && threshold > 0).then_some(threshold)
+        };
+        m.compact_ratio = Some(cfg.compact_ratio);
+        m.request_max_images = cfg.model_max_images;
+    });
+}
 
 /// 恢复会话:`Some` 时用载入的历史覆盖 agent 的 session,`None` 时保持新建的空 session。
 ///
@@ -68,6 +132,9 @@ pub(crate) async fn apply_session_command(
     mcp: Option<&Arc<yi_agent_mcp::McpManager>>,
     mcp_workdir: &std::path::Path,
     pending: &mut super::persist::PendingPersistence,
+    // `/context` 的共享快照句柄。`None` 只出现在不关心上下文状态的单测调用点；
+    // driver 恒传 `Some`，命令成功后同步元数据。
+    inspector: Option<&Arc<ContextInspector>>,
 ) -> (yi_agent_core::Agent, Result<(), String>) {
     let mut persisted = Ok(());
     match command {
@@ -235,6 +302,12 @@ pub(crate) async fn apply_session_command(
             }
             rebuilt = carry_live_bindings(rebuilt, &agent);
             tracing::info!(model = %effective.model, ?model_ref, "session model switched");
+            // `/context`：切模型后窗口 / 阈值 / 比例 / 图片上限这组跟随模型的元数据
+            // 必须同步，否则 `/context` 仍按旧模型的分母报余量。`effective` 是本次
+            // 切到的条目，与 `next_config`/`rebuilt` 一致。
+            if let Some(inspector) = inspector {
+                sync_model_metadata(inspector, &effective);
+            }
             // Design §5.3 step 4:重建成功后广播本会话的生效模型,让所有订阅该
             // thread 的客户端(桌面 + 手机)立刻刷新,无需轮询。
             //
@@ -312,6 +385,15 @@ pub(crate) async fn apply_session_command(
                     failed = failures.len(),
                     "session MCP config reloaded"
                 );
+                // `/context`：工具集换了，内置 / MCP 工具桶必须按新 registry 重算，
+                // 否则 /context 仍按旧工具定义报工具占用。
+                if let Some(inspector) = inspector {
+                    let (builtin_tools, mcp_tools) = summarize_tools(&rebuilt.tools().schemas());
+                    inspector.update_metadata(|m| {
+                        m.builtin_tools = builtin_tools;
+                        m.mcp_tools = mcp_tools;
+                    });
+                }
                 agent = rebuilt;
                 let _ = reply.send(if failures.is_empty() {
                     Ok(())
@@ -350,6 +432,10 @@ pub(crate) async fn apply_session_command(
             rebuilt = carry_live_bindings(rebuilt, &agent);
             tracing::info!(preserve, "session preserve-thinking switched");
             agent = rebuilt;
+            // `/context`：保留思考开关是策略摘要的一项，立即同步。
+            if let Some(inspector) = inspector {
+                inspector.update_metadata(|m| m.preserve_thinking = preserve);
+            }
             // 立即把（可能已剥离的）会话状态落盘：否则「关闭后、下一轮开始前」
             // 重开会话，日志最后一行仍是切换前那条带凭证的记录，凭证就此「复活」
             // ——与「关闭保留」的语义矛盾（spec §7.4：关闭时落盘结果同样被剥离）。
@@ -403,6 +489,10 @@ pub(crate) async fn apply_session_command(
             }
             rebuilt = carry_live_bindings(rebuilt, &agent);
             tracing::info!(max_images, "session image limit applied from probe");
+            // `/context`：图片上限是策略摘要的一项，热生效后立即同步。
+            if let Some(inspector) = inspector {
+                inspector.update_metadata(|m| m.request_max_images = Some(max_images));
+            }
             agent = rebuilt;
         }
     }

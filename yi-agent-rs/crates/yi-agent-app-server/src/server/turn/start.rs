@@ -286,6 +286,14 @@ pub(crate) async fn start_thread_core(
         )
     });
 
+    // `/context` 的共享快照：必须在 `agent` 被移交给 driver 之前建好（要读
+    // `session_handle` / `config` / `tools`）。同一份 `Arc` 既存进 `ThreadSession`
+    // 供 RPC 读，又交给 driver 在命令成功后同步元数据。
+    let context_inspector = Arc::new(yi_agent_core::ContextInspector::new(
+        agent.session_handle(),
+        super::command::build_context_metadata(cfg, &agent),
+    ));
+
     threads.insert(
         thread_id.clone(),
         ThreadSession {
@@ -305,6 +313,7 @@ pub(crate) async fn start_thread_core(
             writer_lock,
             side_source: side_source.clone(),
             live_session,
+            context_inspector: Arc::clone(&context_inspector),
         },
     );
 
@@ -388,6 +397,7 @@ pub(crate) async fn start_thread_core(
             live_settings,
             Some(sandbox_baseline),
         )),
+        context_inspector,
     ));
 
     Ok(delegation_error)

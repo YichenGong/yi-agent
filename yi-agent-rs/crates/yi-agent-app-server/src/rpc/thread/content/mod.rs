@@ -14,6 +14,7 @@ use crate::server::{
 use serde_json::json;
 use std::sync::Arc;
 
+pub(crate) mod context_read;
 pub(crate) mod diff_read;
 pub(crate) mod list_all;
 pub(crate) mod meta_cache;
@@ -154,7 +155,8 @@ fn read_items_result(page: crate::thread_store::ReadItemsPage) -> serde_json::Va
 pub(crate) fn owns(method: &str) -> bool {
     matches!(
         method,
-        "thread/list"
+        "thread/context/read"
+            | "thread/list"
             | "threads"
             | "thread/listAll"
             | "thread/diff/read"
@@ -174,6 +176,7 @@ pub(crate) async fn handle(
     match req.method.as_str() {
         "thread/listAll" => return list_all::handle(state, req, id).await,
         "thread/diff/read" => return diff_read::handle(state, req, id).await,
+        "thread/context/read" => return context_read::handle(state, req, id).await,
         _ => {}
     }
     match req.method.as_str() {

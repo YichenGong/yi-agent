@@ -2371,6 +2371,7 @@ fn tick_test_session(project: &Path, thread_id: &str, status: ThreadStatus) -> T
         subagent_tx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0,
         writer_lock: None,
         live_session: None,
+        context_inspector: crate::session::empty_context_inspector(),
     }
 }
 
@@ -3461,6 +3462,8 @@ pub(crate) fn test_side_registry(
 #[cfg(test)]
 mod assembly;
 mod compact_blocking;
+#[cfg(test)]
+mod context_read;
 #[cfg(test)]
 mod image;
 mod kanban;

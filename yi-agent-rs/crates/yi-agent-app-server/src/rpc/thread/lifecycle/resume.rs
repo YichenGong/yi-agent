@@ -429,6 +429,14 @@ pub(crate) async fn handle(
                 )
             });
 
+            // `/context` 共享快照：在 `agent` 移交给 driver 前建好（要读
+            // `session_handle`/`config`/`tools`）；同一份 `Arc` 存进 `ThreadSession`
+            // 供 RPC 读，也交给 driver 在命令成功后同步元数据。
+            let context_inspector = Arc::new(yi_agent_core::ContextInspector::new(
+                agent.session_handle(),
+                crate::server::turn::command::build_context_metadata(state.cfg, &agent),
+            ));
+
             state.threads.insert(
                 thread_id.clone(),
                 ThreadSession {
@@ -449,6 +457,7 @@ pub(crate) async fn handle(
                     // 准入许可随 turn 生命周期管理；新建/恢复会话时尚未申请。
                     side_source: side_source.clone(),
                     live_session,
+                    context_inspector: Arc::clone(&context_inspector),
                 },
             );
 
@@ -540,6 +549,7 @@ pub(crate) async fn handle(
                     state.live_settings,
                     Some(resolved_baseline.baseline),
                 )),
+                context_inspector,
             ));
 
             // 回放:thread/started → 若干批量 items/completed → 最近用量 → 响应。

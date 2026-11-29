@@ -221,6 +221,13 @@ pub struct ThreadSession {
     /// 的是 `LiveSessions`。宿主不支持热生效时恒 `None`。
     #[allow(dead_code)]
     pub(crate) live_session: Option<Arc<crate::live_sessions::LiveSessionRegistration>>,
+    /// 本会话的上下文快照只读句柄（`/context`）。
+    ///
+    /// 与 driver 共享同一份 `Arc`：`thread/context/read` 读它（短持锁，不排队），
+    /// driver 在 `SetModel` / `ReloadMcp` / `SetPreserveThinking` /
+    /// `HotApplyImageLimit` 成功后同步它的元数据。持有的是 `Arc<Mutex<Session>>`，
+    /// 因此与 agent 的活会话句柄同源，turn 运行中也能零阻塞读取。
+    pub context_inspector: Arc<yi_agent_core::ContextInspector>,
 }
 
 impl ThreadSession {
@@ -237,6 +244,20 @@ impl ThreadSession {
     pub fn new_status() -> Arc<Mutex<ThreadStatus>> {
         Arc::new(Mutex::new(ThreadStatus::Idle))
     }
+}
+
+/// 测试专用：一个「什么都没有」的 `ContextInspector`。
+///
+/// 绝大多数构造 `ThreadSession` 的测试从不读上下文快照，只需要这个字段存在。
+/// 用一个空 `Session` + 默认元数据即可——`snapshot()` 在这种配置下给出 0 token 的
+/// 合法结果，不会 panic。生产路径（`thread/start`、`resume`、冷恢复）各自用真实
+/// agent 的 `session_handle()` 与 `build_context_metadata` 构造，不用这个。
+#[cfg(test)]
+pub(crate) fn empty_context_inspector() -> Arc<yi_agent_core::ContextInspector> {
+    Arc::new(yi_agent_core::ContextInspector::new(
+        Arc::new(Mutex::new(yi_agent_core::Session::new())),
+        yi_agent_core::context_status::ContextMetadata::default(),
+    ))
 }
 
 #[cfg(test)]

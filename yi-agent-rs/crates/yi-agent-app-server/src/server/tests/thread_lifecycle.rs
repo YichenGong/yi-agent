@@ -726,6 +726,7 @@ async fn thread_cwd_prefers_memory_then_the_index() {
             subagent_tx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0,
             writer_lock: None,
             live_session: None,
+            context_inspector: crate::session::empty_context_inspector(),
         },
     );
 
@@ -2346,6 +2347,7 @@ async fn session_commands_clear_the_stale_input_tokens_without_changing_the_hand
                 None,
                 &std::env::temp_dir(),
                 &mut Default::default(),
+                None,
             )
             .await
             .0;
@@ -2368,6 +2370,7 @@ async fn session_commands_clear_the_stale_input_tokens_without_changing_the_hand
                 None,
                 &std::env::temp_dir(),
                 &mut Default::default(),
+                None,
             )
             .await
             .0;

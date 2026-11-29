@@ -52,6 +52,7 @@ fn test_session(dir: &Path, thread_id: &str) -> (ThreadSession, mpsc::Receiver<T
             writer_lock: None,
             side_source: None,
             live_session: None,
+            context_inspector: crate::session::empty_context_inspector(),
         },
         receiver,
     )

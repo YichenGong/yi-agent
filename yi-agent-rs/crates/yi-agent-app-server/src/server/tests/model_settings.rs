@@ -246,6 +246,7 @@ async fn set_model_command_rebuilds_with_the_new_model() {
         None,
         &std::env::temp_dir(),
         &mut Default::default(),
+        None,
     )
     .await
     .0;
@@ -361,6 +362,7 @@ async fn set_reasoning_effort_command_rebuilds_without_a_new_provider() {
         None,
         &std::env::temp_dir(),
         &mut Default::default(),
+        None,
     )
     .await
     .0;
@@ -462,6 +464,7 @@ async fn a_hot_image_limit_command_rebuilds_with_only_the_cap_changed() {
         None,
         &std::env::temp_dir(),
         &mut Default::default(),
+        None,
     )
     .await;
 
@@ -565,6 +568,7 @@ async fn set_model_command_keeps_the_agent_when_the_provider_fails() {
         None,
         &std::env::temp_dir(),
         &mut Default::default(),
+        None,
     )
     .await
     .0;
@@ -645,6 +649,7 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
         Arc::clone(&built.process_manager),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     let mut effective = crate::test_support::test_config();
@@ -2485,6 +2490,7 @@ pub(crate) fn spawn_driver_with_images(
         yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     (handle, session_tx, prompt_tx, turn_rx, counts)
@@ -2712,6 +2718,7 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
         yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     // 第一轮起来并卡在 provider 里。
@@ -2781,4 +2788,248 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
     );
 
     handle.abort();
+}
+
+// ---- `/context` 元数据同步：四个命令各写一次 inspector -------------------
+
+/// 造一个带审批路径与工具注册表的 agent + 一个空的 `ContextInspector`。
+///
+/// inspector 初值故意与「切模型后应有的值」不同（窗口 / 阈值 / 比例都是占位），
+/// 这样同步漏写就会在断言处暴露，而不是恰好等于默认值蒙混过关。
+fn inspector_fixture(
+    provider: &Arc<dyn yi_agent_core::Provider>,
+    tools: Arc<yi_agent_core::ToolRegistry>,
+    config: yi_agent_core::AgentConfig,
+) -> (
+    yi_agent_core::Agent,
+    Arc<yi_agent_core::ContextInspector>,
+    Arc<yi_agent_core::permission::PermissionChecker>,
+) {
+    let checker = Arc::new(yi_agent_core::permission::PermissionChecker::new(
+        yi_agent_core::permission::PermissionsConfig::default(),
+        yi_agent_core::autonomy::YoloSwitch::new(false),
+        std::path::PathBuf::from("/tmp/yi-agent-app-server-test"),
+        Arc::new(|_cmd: &str| None),
+    ));
+    let (_decision_tx, decision_rx) = mpsc::channel::<(u64, Decision)>(16);
+    let rx_arc = Arc::new(Mutex::new(decision_rx));
+    let agent = yi_agent_core::Agent::new(provider.clone(), tools.clone(), config)
+        .with_permission(checker.clone(), rx_arc);
+    // 占位初值：模型名与窗口都与「切过去之后」不同。
+    let placeholder = yi_agent_core::context_status::ContextMetadata {
+        model: "placeholder".into(),
+        context_window: 1,
+        context_window_is_default: true,
+        compact_threshold: None,
+        compact_ratio: None,
+        request_max_images: None,
+        preserve_thinking: true,
+        ..yi_agent_core::context_status::ContextMetadata::default()
+    };
+    let inspector = Arc::new(yi_agent_core::ContextInspector::new(
+        agent.session_handle(),
+        placeholder,
+    ));
+    (agent, inspector, checker)
+}
+
+/// `SetModel` 成功后，`model` / `context_window` / `context_window_is_default` /
+/// `compact_threshold` / `compact_ratio` / `request_max_images` 六个跟随模型的字段
+/// 必须一起刷新。
+#[tokio::test]
+async fn set_model_syncs_context_inspector_metadata() {
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
+
+    let (agent, inspector, _checker) =
+        inspector_fixture(&provider, tools, yi_agent_core::AgentConfig::default());
+
+    // 切到的条目：显式窗口 + 图片上限，compact_ratio 取 cfg 值。
+    let mut effective = crate::test_support::test_config();
+    effective.model = "switched-model".into();
+    effective.model_context_length = Some(100_000);
+    effective.compact_ratio = 80;
+    effective.model_max_images = Some(7);
+
+    let (reply, answer) = oneshot::channel();
+    let (_agent, _result) = apply_session_command(
+        agent,
+        SessionCommand::SetModel {
+            effective: Box::new(effective),
+            model_ref: Some("B".into()),
+            reply,
+        },
+        &provider,
+        &yi_agent_core::AgentConfig::default(),
+        &store,
+        "thread-ctx-set-model",
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        None,
+        &std::env::temp_dir(),
+        &mut Default::default(),
+        Some(&inspector),
+    )
+    .await;
+    answer.await.unwrap().unwrap();
+
+    let snapshot = inspector.snapshot();
+    assert_eq!(
+        snapshot.model, "switched-model",
+        "model must follow the switch"
+    );
+    assert_eq!(snapshot.context_window, 100_000);
+    assert!(!snapshot.context_window_is_default);
+    assert_eq!(snapshot.compact_ratio, Some(80));
+    assert_eq!(
+        snapshot.compact_threshold,
+        Some(80_000),
+        "threshold must be window * ratio / 100"
+    );
+    assert_eq!(snapshot.request_max_images, Some(7));
+}
+
+/// `HotApplyImageLimit` 成功后只改 `request_max_images`，其余字段原样。
+#[tokio::test]
+async fn hot_apply_image_limit_syncs_context_inspector() {
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
+    let (agent, inspector, _checker) =
+        inspector_fixture(&provider, tools, yi_agent_core::AgentConfig::default());
+
+    let (_agent, result) = apply_session_command(
+        agent,
+        SessionCommand::HotApplyImageLimit { max_images: 9 },
+        &provider,
+        &yi_agent_core::AgentConfig::default(),
+        &store,
+        "thread-ctx-hot-image",
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        None,
+        &std::env::temp_dir(),
+        &mut Default::default(),
+        Some(&inspector),
+    )
+    .await;
+    assert!(result.is_ok(), "the hot apply must succeed: {result:?}");
+
+    let snapshot = inspector.snapshot();
+    assert_eq!(snapshot.request_max_images, Some(9));
+    // 占位值原样：同步不该顺手改别的字段。
+    assert_eq!(snapshot.model, "placeholder");
+    assert_eq!(snapshot.context_window, 1);
+}
+
+/// `SetPreserveThinking` 成功后同步 `preserve_thinking`。
+#[tokio::test]
+async fn set_preserve_thinking_syncs_context_inspector() {
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+    let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(yi_agent_core::ToolRegistry::new());
+    let config = yi_agent_core::AgentConfig {
+        preserve_thinking: true,
+        ..yi_agent_core::AgentConfig::default()
+    };
+    let (agent, inspector, _checker) = inspector_fixture(&provider, tools, config.clone());
+    assert!(inspector.snapshot().preserve_thinking, "starts on");
+
+    let (reply, answer) = oneshot::channel();
+    let (_agent, _result) = apply_session_command(
+        agent,
+        SessionCommand::SetPreserveThinking {
+            preserve: false,
+            reply,
+        },
+        &provider,
+        &config,
+        &store,
+        "thread-ctx-preserve",
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        None,
+        &std::env::temp_dir(),
+        &mut Default::default(),
+        Some(&inspector),
+    )
+    .await;
+    answer.await.unwrap().unwrap();
+
+    assert!(
+        !inspector.snapshot().preserve_thinking,
+        "the inspector must observe the switch"
+    );
+}
+
+/// `ReloadMcp` 成功后按重建后的工具集重算内置 / MCP 工具桶。
+///
+/// 起点 registry 有一个内置工具、inspector 工具桶为 0；一个空 MCP manager 的
+/// reload 不新增工具，但同步逻辑仍应把内置工具的占用写进元数据（0 -> 非 0）。
+#[tokio::test]
+async fn reload_mcp_syncs_tool_buckets() {
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(MockProvider);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    drop(client_r);
+    let (hub, _client) = test_hub(server_w);
+    let (turn_tx, _turn_rx) = mpsc::channel::<TurnEvent>(8);
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+
+    let mut registry = yi_agent_core::ToolRegistry::new();
+    registry.register(Arc::new(FakeBash));
+    let tools: Arc<yi_agent_core::ToolRegistry> = Arc::new(registry);
+    let (agent, inspector, _checker) =
+        inspector_fixture(&provider, tools, yi_agent_core::AgentConfig::default());
+    assert_eq!(inspector.snapshot().breakdown.builtin_tools.count, 0);
+
+    let mcp = yi_agent_mcp::McpManager::empty();
+    let (reply, answer) = oneshot::channel();
+    let (_agent, _result) = apply_session_command(
+        agent,
+        SessionCommand::ReloadMcp { reply },
+        &provider,
+        &yi_agent_core::AgentConfig::default(),
+        &store,
+        "thread-ctx-reload-mcp",
+        &hub,
+        &turn_tx,
+        &ThreadSession::new_status(),
+        Some(&mcp),
+        &std::env::temp_dir(),
+        &mut Default::default(),
+        Some(&inspector),
+    )
+    .await;
+    // 空 manager reload 不应报错；回执成功即可。
+    let _ = answer.await;
+
+    let breakdown = inspector.snapshot().breakdown;
+    assert!(
+        breakdown.builtin_tools.count >= 1,
+        "the builtin bash tool must be counted after reload: {breakdown:?}"
+    );
+    assert!(
+        breakdown.builtin_tools.tokens > 0,
+        "the builtin tool's schema must contribute tokens: {breakdown:?}"
+    );
 }
