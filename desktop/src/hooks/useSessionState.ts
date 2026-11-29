@@ -4,6 +4,7 @@ import { DESKTOP_THREAD_LIST_CACHE_KEY, writeListCache, type ThreadListCache } f
 import { formatError } from "../lib/errorMessage";
 import type {
   AgentChildrenListResult,
+  ListAllResponse,
   ThreadSummary,
   Workspace,
   WorkspaceGroup,
@@ -12,6 +13,21 @@ import type { RpcClient } from "../lib/rpc";
 import type { SubagentRailStore } from "../lib/subagents";
 import type { ThreadStore } from "../lib/threadStore";
 import type { ViewAnchor } from "../lib/viewAnchor";
+
+/**
+ * 构造 `thread/listAll` 请求参数：仅远端客户端在内存已有非空列表且持有有效
+ * ETag 时才附带 `ifNoneMatch`，避免空列表命中 304 或影响桌面端本地路径。
+ */
+export function buildListAllParams(
+  remote: boolean,
+  groups: WorkspaceGroup[],
+  pinned: ThreadSummary[],
+  etag: string | null,
+): Record<string, unknown> {
+  if (!remote || !etag) return {};
+  if (groups.length === 0 && pinned.length === 0) return {};
+  return { ifNoneMatch: etag };
+}
 
 /**
  * 会话关注点：会话列表（分组 + 置顶）、最近目录、侧栏抽屉、右侧详情栏的开合，
@@ -78,6 +94,10 @@ export function useSessionState({
   const [pinned, setPinned] = useState<ThreadSummary[]>(initialListCache?.pinned ?? []);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // 服务端上一次全量 `listAll` 返回的 ETag。远端客户端在内存已有非空列表时可
+  // 带上它做条件请求（命中 304 就跳过重播种）。首屏来自 `initialListCache` 的
+  // ETag，冷启第一次刷新即可命中；重配后必须清空（见下方 pairingVersion effect）。
+  const listEtagRef = useRef<string | null>(initialListCache?.etag ?? null);
   // 通知回调在 `wireClient` 的闭包里只注册一次，读不到渲染期最新的 currentId；
   // `ui/gitDiff/focus` 允许 threadId 为 null（"聚焦当前会话"），此时必须知道此刻
   // 选中的是谁，故与 `groupsRef` 一样放进 ref。
@@ -137,6 +157,8 @@ export function useSessionState({
     setPanelOpen(false);
     // 阅读位置按 thread_id 记，A 的 id 在 B 上没有意义，留着只是占内存。
     viewAnchors.current.clear();
+    // ETag 属于上一台服务端，带到新连接上只会误命中或误用。
+    listEtagRef.current = null;
   }, [pairingVersion]);
 
   // Keep the last actual selection, not just the selection at list refresh time.
@@ -163,19 +185,32 @@ export function useSessionState({
     }
     const promise = (async (): Promise<WorkspaceGroup[] | null> => {
       try {
-        const r = await c.request<{ groups: WorkspaceGroup[]; pinned?: ThreadSummary[] }>(
-          "thread/listAll",
-          {},
+        const params = buildListAllParams(
+          isRemoteClient(),
+          groupsRef.current,
+          pinnedRef.current,
+          listEtagRef.current,
         );
+        const r = await c.request<ListAllResponse>("thread/listAll", params);
         // A late list belongs to the connection that requested it, not whichever
         // host is active now. Never render or persist another host's response.
         if (rpc() !== c) return null;
+        if (r.unchanged === true) {
+          if (typeof r.etag === "string" && r.etag.length > 0) {
+            listEtagRef.current = r.etag;
+          }
+          // 列表未变：内存里的 groups/pinned 已是权威值，跳过重播种与重写缓存，
+          // 避免无意义的重渲染。返回值与全量响应一致，调用方无感。
+          return groupsRef.current;
+        }
+        const nextEtag = typeof r.etag === "string" && r.etag.length > 0 ? r.etag : null;
+        listEtagRef.current = nextEtag;
         setGroups(r.groups);
         setPinned(r.pinned ?? []);
         // seed 喂全集：置顶项仍在分组里，所以不会漏；store 的视图与侧栏的分区
         // 划分无关（状态徽章、未读点都按 thread_id 查 store）。
         store.seed(r.groups.flatMap((g) => g.threads));
-        if (isRemoteClient()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId);
+        if (isRemoteClient()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId, undefined, nextEtag);
         else if (cacheLocal?.()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId, DESKTOP_THREAD_LIST_CACHE_KEY);
         return r.groups;
       } catch {
@@ -330,6 +365,9 @@ export function useSessionState({
     currentIdRef,
     groupsRef,
     pinnedRef,
+    // 最近一次全量 listAll 的 ETag。App 的握手恢复（`useHandshakeRecovery`）要读
+    // 它做条件请求，故随 hook 一并返回。
+    listEtagRef,
     // readers：App 的动作与生命周期 effect 都要调（切会话刷新、进详情、拉目录）。
     refreshThreads,
     refreshWorkspaces,

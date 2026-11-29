@@ -1,9 +1,11 @@
 /** @vitest-environment jsdom */
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { useSessionState } from "./useSessionState";
 import { ThreadStore } from "../lib/threadStore";
 import { SubagentRailStore } from "../lib/subagents";
+import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
+import { THREAD_LIST_CACHE_KEY, readListCache } from "../lib/sessionCache";
 import type { RpcClient } from "../lib/rpc";
 
 // 宿主层的像素断言依赖真实布局，jsdom 下不可靠；位置的**真实**行为已由
@@ -120,5 +122,135 @@ describe("useSessionState view anchors", () => {
       await p3;
     });
     expect(result.current.groups).toEqual([{ workspace: "/b", exists: true, threads: [] }]);
+  });
+});
+
+describe("useSessionState listAll ETag", () => {
+  afterEach(() => {
+    localStorage.removeItem(REMOTE_STORAGE_KEY);
+    localStorage.removeItem(THREAD_LIST_CACHE_KEY);
+  });
+
+  const enableRemote = () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+  };
+
+  it("sends ifNoneMatch on remote after receiving etag and skips re-seed on unchanged", async () => {
+    enableRemote();
+    const g1 = [{ workspace: "/a", exists: true, threads: [{ thread_id: "t1", cwd: "/a", model: "m", created_at: 1, updated_at: 1 }] }];
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ groups: g1, pinned: [], etag: "v1:aaaaaaaaaaaaaaaa" })
+      .mockResolvedValueOnce({ unchanged: true, etag: "v1:aaaaaaaaaaaaaaaa" });
+    const client = { request } as unknown as RpcClient;
+    const store = new ThreadStore();
+    const seedSpy = vi.spyOn(store, "seed");
+
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => client,
+        store,
+        force: vi.fn(),
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: null,
+        pairingVersion: 0,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.refreshThreads();
+    });
+    expect(request).toHaveBeenNthCalledWith(1, "thread/listAll", {});
+    expect(result.current.listEtagRef.current).toBe("v1:aaaaaaaaaaaaaaaa");
+    expect(readListCache()?.etag).toBe("v1:aaaaaaaaaaaaaaaa");
+    expect(seedSpy).toHaveBeenCalledTimes(1);
+
+    let second: unknown;
+    await act(async () => {
+      second = await result.current.refreshThreads();
+    });
+    expect(request).toHaveBeenNthCalledWith(2, "thread/listAll", {
+      ifNoneMatch: "v1:aaaaaaaaaaaaaaaa",
+    });
+    expect(second).toEqual(g1);
+    // 命中 304 时跳过重复 seed。
+    expect(seedSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears listEtagRef when pairingVersion increments", async () => {
+    enableRemote();
+    const request = vi.fn().mockResolvedValue({
+      groups: [{ workspace: "/b", exists: true, threads: [] }],
+      pinned: [],
+      etag: "v1:bbbbbbbbbbbbbbbb",
+    });
+    const client = { request } as unknown as RpcClient;
+
+    const { result, rerender } = renderHook(
+      ({ pairingVersion }) =>
+        useSessionState({
+          rpc: () => client,
+          store: new ThreadStore(),
+          force: vi.fn(),
+          setCurrentError: vi.fn(),
+          railStore: new SubagentRailStore(),
+          initialListCache: {
+            version: 1,
+            savedAt: 1,
+            selectedId: null,
+            groups: [{ workspace: "/a", exists: true, threads: [] }],
+            pinned: [],
+            etag: "v1:aaaaaaaaaaaaaaaa",
+          },
+          pairingVersion,
+        }),
+      { initialProps: { pairingVersion: 0 } },
+    );
+
+    expect(result.current.listEtagRef.current).toBe("v1:aaaaaaaaaaaaaaaa");
+    rerender({ pairingVersion: 1 });
+    expect(result.current.listEtagRef.current).toBeNull();
+
+    await act(async () => {
+      await result.current.refreshThreads();
+    });
+    expect(request).toHaveBeenCalledWith("thread/listAll", {});
+  });
+
+  it("never sends ifNoneMatch on non-remote desktop client", async () => {
+    const request = vi.fn().mockResolvedValue({
+      groups: [{ workspace: "/a", exists: true, threads: [] }],
+      pinned: [],
+      etag: "v1:aaaaaaaaaaaaaaaa",
+    });
+    const client = { request } as unknown as RpcClient;
+
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => client,
+        store: new ThreadStore(),
+        force: vi.fn(),
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: {
+          version: 1,
+          savedAt: 1,
+          selectedId: null,
+          groups: [{ workspace: "/a", exists: true, threads: [] }],
+          pinned: [],
+          etag: "v1:aaaaaaaaaaaaaaaa",
+        },
+        pairingVersion: 0,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.refreshThreads();
+    });
+    expect(request).toHaveBeenCalledWith("thread/listAll", {});
   });
 });
