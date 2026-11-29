@@ -190,4 +190,17 @@ describe("ContextCard", () => {
     expect(container.textContent).not.toMatch(/NaN/);
     expect(screen.getByText("5,000 / 160,000 (3.1%)")).toBeTruthy();
   });
+
+  it("handles wire null values on optional fields without rendering 'null'", () => {
+    // 兼容旧服务端把 Option::None 序列化成 JSON null 的情况。
+    const wireWithNulls = {
+      ...status(),
+      compact_ratio: null,
+      request_max_images: null,
+    } as unknown as ThreadContextStatus;
+    const { container } = render(<ContextCard data={wireWithNulls} />);
+    expect(container.textContent).not.toMatch(/null/);
+    expect(screen.getByText("128,000")).toBeTruthy();
+    expect(screen.getByText("当前 0 张")).toBeTruthy();
+  });
 });

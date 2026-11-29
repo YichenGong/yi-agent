@@ -1348,13 +1348,17 @@ pub struct ThreadContextStatus {
     pub estimated_total_tokens: u32,
     pub context_window: u32,
     pub context_window_is_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub compact_threshold: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub compact_ratio: Option<u32>,
     pub remaining_to_window: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub remaining_to_compact: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub request_max_images: Option<u32>,
     pub preserve_thinking: bool,

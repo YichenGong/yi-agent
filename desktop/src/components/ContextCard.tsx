@@ -111,7 +111,7 @@ function Badge({ children, tone = "muted" }: { children: string; tone?: "muted" 
     <span
       className={
         tone === "cold"
-          ? "rounded bg-sky-500/15 px-1.5 py-0.5 text-xs text-sky-300"
+          ? "rounded bg-sky-500/15 px-1.5 py-0.5 text-xs text-trace-info"
           : "rounded bg-raised px-1.5 py-0.5 text-xs text-fg-subtle"
       }
     >
@@ -190,7 +190,7 @@ export function ContextCard({
         )}
       </div>
       {error != null ? (
-        <div className="text-red-300">{`读取上下文状态失败: ${error}`}</div>
+        <div className="text-trace-danger">{`读取上下文状态失败: ${error}`}</div>
       ) : data != null ? (
         <ContextBody data={data} />
       ) : null}
@@ -209,9 +209,9 @@ function ContextBody({ data }: { data: ThreadContextStatus }) {
   const fillPct = Math.min(percentOf(data.used_tokens, data.context_window), 100);
 
   // 自动压缩阈值：`None` 或 `0` 视为关闭（spec §3.2 已归一到 `undefined`，这里再挡
-  // 一次脏值）。刻度只在 `0 < threshold < context_window` 时画。
+  // 一次脏值与旧服务端可能发出的 `null`）。刻度只在 `0 < threshold < context_window` 时画。
   const threshold =
-    data.compact_threshold !== undefined && data.compact_threshold > 0
+    data.compact_threshold != null && data.compact_threshold > 0
       ? data.compact_threshold
       : null;
   const showTick =
@@ -236,12 +236,12 @@ function ContextBody({ data }: { data: ThreadContextStatus }) {
   const thresholdText =
     threshold === null
       ? "已关闭"
-      : data.compact_ratio !== undefined
+      : data.compact_ratio != null
         ? `${thousands(threshold)} (${data.compact_ratio}%)`
         : thousands(threshold);
   const imageCount = data.breakdown.images.count;
   const imageText =
-    data.request_max_images !== undefined
+    data.request_max_images != null
       ? `当前 ${imageCount} / 上限 ${data.request_max_images} 张`
       : `当前 ${imageCount} 张`;
 

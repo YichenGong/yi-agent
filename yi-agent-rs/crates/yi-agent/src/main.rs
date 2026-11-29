@@ -3318,6 +3318,16 @@ impl LiveRebuild {
         session: Arc<std::sync::Mutex<yi_agent_core::Session>>,
     ) -> yi_agent_core::Agent {
         self.config.model = effective.model.clone();
+        self.config.compact_threshold = {
+            let window = effective
+                .model_context_length
+                .filter(|&v| v > 0)
+                .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+            let threshold = (u64::from(window) * u64::from(effective.compact_ratio) / 100)
+                .min(u64::from(u32::MAX)) as u32;
+            (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
+        };
+        self.config.request_max_images = effective.model_max_images.map(|n| n as usize);
         self.entry_effort = effective.reasoning_effort.clone();
         self.config.gen_params.reasoning_effort = self
             .session_effort_override

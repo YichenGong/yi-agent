@@ -279,10 +279,21 @@ pub(crate) async fn apply_session_command(
                     return (agent, persisted);
                 }
             };
-            // 新 cfg 只覆盖 model（provider/api_url/api_key 已烤进新 provider；其余
-            // budget/system_prompt 等沿用原 config，避免切模型顺带重置别的设置）。
+            // 新 cfg 覆盖跟随模型的字段（model / compact_threshold / request_max_images；
+            // provider/api_url/api_key 已烤进新 provider；其余 budget/system_prompt 等沿用
+            // 原 config，避免切模型顺带重置别的设置）。
             let mut next_config = agent.config().clone();
             next_config.model = effective.model.clone();
+            // 自动压缩阈值跟模型窗口走：切模型后必须同步到 `AgentConfig`，否则 `/context`
+            // 报新阈值、实际压缩却仍按旧模型阈值触发。
+            next_config.compact_threshold = {
+                let window = effective.model_context_length.filter(|&v| v > 0).unwrap_or(
+                    yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH,
+                );
+                let threshold = (u64::from(window) * u64::from(effective.compact_ratio) / 100)
+                    .min(u64::from(u32::MAX)) as u32;
+                (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
+            };
             // 图片张数上限是**模型属性**，必须跟着换：不同条目的上限可以不同，
             // 沿用旧值会让新模型按旧模型的额度裁图（切到更宽松的条目后仍在丢图，
             // 切到更严的条目则被上游 400 拒）。探测写回的热生效改的也是同一个

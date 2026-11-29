@@ -5323,11 +5323,11 @@ fn execute_slash_command(
                     && let Some(ratio) = live.compact_ratio()
                 {
                     inspector.update_metadata(|m| {
+                        let threshold = (u64::from(m.context_window) * u64::from(ratio) / 100)
+                            .min(u64::from(u32::MAX))
+                            as u32;
                         m.compact_ratio = Some(ratio);
-                        m.compact_threshold = (ratio > 0).then(|| {
-                            (u64::from(m.context_window) * u64::from(ratio) / 100)
-                                .min(u64::from(u32::MAX)) as u32
-                        });
+                        m.compact_threshold = (ratio > 0 && threshold > 0).then_some(threshold);
                     });
                 }
                 // 已知偏差（spec §4.2）：这里不刷新 `system_prompt_tokens`。

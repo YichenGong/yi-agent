@@ -277,3 +277,39 @@ async fn unknown_thread_is_rejected() {
     );
     h.shutdown().await;
 }
+
+/// 序列化契约：`Option::None` 的可选字段必须省略（不发 `null`），与 `#[ts(optional)]`
+/// 生成的 TS 可选属性一致。
+#[test]
+fn thread_context_status_omits_none_optional_fields() {
+    let status = yi_agent_core::ContextStatus {
+        model: "m".into(),
+        used_tokens: 100,
+        used_source: yi_agent_core::ContextUsageSource::Estimated,
+        estimated_total_tokens: 100,
+        context_window: 200_000,
+        context_window_is_default: true,
+        compact_threshold: None,
+        compact_ratio: None,
+        remaining_to_window: 199_900,
+        remaining_to_compact: None,
+        request_max_images: None,
+        preserve_thinking: false,
+        message_count: 0,
+        breakdown: Default::default(),
+    };
+    let wire = crate::protocol::ThreadContextStatus::from_core(status, false);
+    let value = serde_json::to_value(&wire).unwrap();
+    let obj = value.as_object().unwrap();
+    for key in [
+        "compact_threshold",
+        "compact_ratio",
+        "remaining_to_compact",
+        "request_max_images",
+    ] {
+        assert!(
+            !obj.contains_key(key),
+            "None field `{key}` must be omitted, got: {value}"
+        );
+    }
+}

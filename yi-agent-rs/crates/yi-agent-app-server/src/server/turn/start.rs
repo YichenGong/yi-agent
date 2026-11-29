@@ -289,9 +289,14 @@ pub(crate) async fn start_thread_core(
     // `/context` 的共享快照：必须在 `agent` 被移交给 driver 之前建好（要读
     // `session_handle` / `config` / `tools`）。同一份 `Arc` 既存进 `ThreadSession`
     // 供 RPC 读，又交给 driver 在命令成功后同步元数据。
+    // 按本会话的 `model_ref` 解析生效配置，避免非默认模型会话首帧错用默认窗口。
+    let effective_for_context = {
+        let catalog = yi_agent_runtime::models::load_catalog_from(models_path);
+        yi_agent_runtime::models::resolve_effective(cfg, &catalog, model_ref.as_deref())
+    };
     let context_inspector = Arc::new(yi_agent_core::ContextInspector::new(
         agent.session_handle(),
-        super::command::build_context_metadata(cfg, &agent),
+        super::command::build_context_metadata(&effective_for_context, &agent),
     ));
 
     threads.insert(

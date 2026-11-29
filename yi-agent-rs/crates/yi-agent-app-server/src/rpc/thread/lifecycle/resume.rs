@@ -432,9 +432,21 @@ pub(crate) async fn handle(
             // `/context` 共享快照：在 `agent` 移交给 driver 前建好（要读
             // `session_handle`/`config`/`tools`）；同一份 `Arc` 存进 `ThreadSession`
             // 供 RPC 读，也交给 driver 在命令成功后同步元数据。
+            // 按本会话持久化的 `model_ref` 解析生效配置，与冷态路径同一窗口口径。
+            let effective_for_context = {
+                let catalog = yi_agent_runtime::models::load_catalog_from(state.models_path);
+                yi_agent_runtime::models::resolve_effective(
+                    state.cfg,
+                    &catalog,
+                    loaded.meta.model_ref.as_deref(),
+                )
+            };
             let context_inspector = Arc::new(yi_agent_core::ContextInspector::new(
                 agent.session_handle(),
-                crate::server::turn::command::build_context_metadata(state.cfg, &agent),
+                crate::server::turn::command::build_context_metadata(
+                    &effective_for_context,
+                    &agent,
+                ),
             ));
 
             state.threads.insert(
