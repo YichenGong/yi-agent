@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { isIos, isRemoteClient } from "./lib/platform";
 import { type StorageLike, storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
@@ -152,16 +151,13 @@ import {
 import type { SelectPath } from "./lib/handshakePerf";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
 import { useRuntimeLease } from "./hooks/useRuntimeLease";
-import { localRuntimeControl } from "./lib/runtimeLifecycle";
-import { useRuntimeScopeKey } from "./hooks/useRuntimeLifecycle";
-import { RuntimeVersionBanner } from "./components/RuntimeVersionBanner";
 import { RuntimeStartupNotice } from "./components/RuntimeStartupNotice";
 import { RuntimeActivationNotice } from "./components/RuntimeActivationNotice";
 import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
 import { SubagentStatusIcon } from "./components/SubagentStatusIcon";
 import { ProcessStatusIcon } from "./components/ProcessStatusIcon";
-import { ACQUIRE_FAILED_REASON, startupIssueReason } from "./lib/runtimeStartupIssue";
 import { wantedProjects } from "./lib/runtimeLease";
+import { ACQUIRE_FAILED_REASON, startupIssueReason } from "./lib/runtimeStartupIssue";
 import { subscribeDragDrop } from "./lib/dragDropSubscribe";
 import { insertDroppedPaths } from "./lib/droppedPaths";
 
@@ -993,6 +989,9 @@ export default function App() {
   const runtimeLease = useRuntimeLease({
     activeProject: leaseActiveProject,
     threads: leaseThreads,
+    // Embedded runtime: `useRuntimeLease` ignores every argument. The revision is
+    // still a cheap, honest description of the wanted set for as long as callers
+    // pass it.
     revision: wantedProjects({
       activeProject: leaseActiveProject,
       threads: leaseThreads,
@@ -1003,12 +1002,6 @@ export default function App() {
   const runtimeLeaseIssues = runtimeLease.issues;
   const retryRuntimeProject = runtimeLease.retryProject;
   const prepareRuntimeProject = runtimeLease.prepareProject;
-  // 壳解析出的 scope 可能晚于第一次询问（准备完成前它还是 null）。准备或重试
-  // 之后重问一次，版本横幅才能在项目真正就绪时出现。
-  const [runtimeScopeRevision, setRuntimeScopeRevision] = useState(0);
-  const bumpRuntimeScopeRevision = useCallback(() => {
-    setRuntimeScopeRevision((value) => value + 1);
-  }, []);
   // 从侧栏在**别的**目录新建、却被准备闸门拦下时，那个项目并不是屏上的项目。
   // 只按当前会话的项目渲染提示，用户会看到"点了没反应"，所以闸门记住它拦的是谁。
   const [blockedStartupProject, setBlockedStartupProject] = useState<string | null>(null);
@@ -1019,31 +1012,6 @@ export default function App() {
   useEffect(() => {
     setBlockedStartupProject(null);
   }, [sess.currentId]);
-
-  // 运行时版本生命周期（状态横幅 / 预览 / 确认 / 轮询）整体在 hook 与
-  // `lib/runtimeLifecycle.ts` 里，见那两处注释：控制面刻意不走 `RpcClient`，
-  // 免得确认请求被重连重放成第二次重启。
-  //
-  // 远端客户端没有本机控制通道，故不给 control。
-  const runtimeControl = useMemo(
-    () => (isRemoteClient() ? null : localRuntimeControl()),
-    [],
-  );
-  // scope key 只由壳解析（见 `useRuntimeScopeKey`）：WebView 自己拼 canonical
-  // 路径可能与壳不一致，从而指向一个壳从未打开过的 scope。
-  const runtimeScopeKey = useRuntimeScopeKey(
-    leaseActiveProject,
-    runtimeControl !== null,
-    runtimeScopeRevision,
-  );
-
-  // 操作 id 记在壳里（确认请求的发起方），所以重载页面恢复的是同一次操作，
-  // 也不会把上一次运行留下的 id 误当成本次的。
-  const readRuntimeOperationId = useCallback(
-    async (key: string) =>
-      (await invoke<string | null>("runtime_active_operation", { scopeKey: key })) ?? null,
-    [],
-  );
 
   // 会话级后台进程关注点（列表/详情 id/增量输出 + 详情轮询与列表重拉）整体搬进
   // hook，见 `hooks/useProcessState.ts`。详情 Tab 的开合不在这里：它属会话关注点，
@@ -2137,9 +2105,13 @@ export default function App() {
             await selectThread(id);
             return false;
           }
-          bumpRuntimeScopeRevision();
-          if (prepared?.state !== "managedReady") {
-            activationFailed(startupIssueReason(prepared?.state) ?? ACQUIRE_FAILED_REASON);
+          // `null` is the embedded contract: nothing to prepare, so proceed. A
+          // non-null answer still has to be `managedReady`: a project that was
+          // not prepared produces a conversation that can never run a tool.
+          if (prepared !== null && prepared.state !== "managedReady") {
+            // Fixed wording only: the native reason can carry paths or error
+            // text, so the sentence comes from the state table.
+            activationFailed(startupIssueReason(prepared.state) ?? ACQUIRE_FAILED_REASON);
             return false;
           }
         }
@@ -2485,23 +2457,20 @@ export default function App() {
   const newThread = async (cwd?: string) => {
     const c = clientRef.current;
     if (!c) return;
-    // 首次新建前先显式准备项目：managed runtime 没就绪时建出的会话永远拿不到
-    // 工具，而用户只会看到"子代理用不了"。远端没有本机壳，故不在这条路上。
-    //
-    // 本地准备答不出来也必须阻塞；远端没有本机壳，不走此闸门。
+    // 首次新建前问一次本机准备。嵌入式运行环境下这一步恒答 `null`（无事可做，
+    // 直接继续）；保留闸门是为了非嵌入式壳的答案仍能拦住一个未就绪的项目，
+    // 因为那样的会话永远拿不到工具。远端没有本机壳，不走此闸门。
     if (cwd && !isRemoteClient() && usesLocalPaths(activeSlotRef.current)) {
       const revision = selectionRevision.current;
       const slot = activeSlotRef.current;
       const prepared = await prepareRuntimeProject(cwd);
       if (clientRef.current !== c || selectionRevision.current !== revision || activeSlotRef.current !== slot) return;
-      if (!prepared || prepared.state !== "managedReady") {
+      // `null` is the embedded contract: nothing to prepare, proceed.
+      if (prepared !== null && prepared.state !== "managedReady") {
         setBlockedStartupProject(cwd);
-        bumpRuntimeScopeRevision();
         force((v) => v + 1);
         return;
       }
-      // 准备期间停留在别的项目上时，让壳重新解析当前 scope。
-      if (prepared) bumpRuntimeScopeRevision();
     }
     try {
       const t = await c.request<{
@@ -5046,29 +5015,20 @@ export default function App() {
                   ? blockedStartupProject
                   : (blockedStartupProject ?? leaseActiveProject)
               }
-              local={runtimeControl !== null}
+              local={!isRemoteClient()}
               onRetry={(project) => {
                 if (project === blockedStartupProject) {
                   // This first-create target may not be in the active/busy set.
                   // Prepare it explicitly, but never replay thread/start or a turn.
-                  void prepareRuntimeProject(project).finally(bumpRuntimeScopeRevision);
+                  void prepareRuntimeProject(project);
                 } else if (project === leaseActiveProject && store.current()?.activationError) {
                   void retryCurrentActivation();
                 } else {
                   retryRuntimeProject(project);
-                  bumpRuntimeScopeRevision();
                 }
                 // 没有 scope 的失败在重试后仍要能说明原因，故不清掉兜底项目。
               }}
             />
-            {/* 运行时版本横幅：与本功能无关，来自 main 的 daemon 生命周期计划。 */}
-            {runtimeScopeKey !== null && runtimeControl !== null && (
-              <RuntimeVersionBanner
-                scopeKey={runtimeScopeKey}
-                control={runtimeControl}
-                readOperationId={readRuntimeOperationId}
-              />
-            )}
             <ApprovalBanner
               items={bannerItems}
               onJump={(id) => void selectThread(id, { reveal: true })}

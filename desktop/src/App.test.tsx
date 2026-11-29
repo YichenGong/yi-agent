@@ -8797,19 +8797,22 @@ describe("App desktop history snapshot", () => {
     });
   };
 
-  it("keeps cached history and draft visible while local preparation is pending", async () => {
+  it("keeps cached history and the draft while the resume is still in flight", async () => {
+    // 嵌入式运行环境没有「准备阶段」可等；这条用例现在钉的是同一件事的另一半：
+    // 续跑请求在途时，缓存历史与用户草稿都必须还在，且发送不会抢在同步之前。
     await seed();
-    runtimeNative.acquire = () => new Promise(() => {});
+    state.dataSources["thread/resume"] = () => new Promise(() => {});
     render(<App />);
     await screen.findByText("desktop cached text");
-    await waitFor(() => expect(runtimeNative.calls.some((c) => c.cmd === "runtime_acquire_project")).toBe(true));
+    await waitFor(() => expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true));
+    expect(runtimeNative.calls.some((c) => c.cmd.startsWith("runtime_"))).toBe(false);
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "draft during preparation" } });
+    fireEvent.change(box, { target: { value: "draft during resume" } });
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await act(async () => { await Promise.resolve(); });
     expect(screen.getByText("desktop stale tail")).toBeTruthy();
-    expect(box.value).toBe("draft during preparation");
-    expect(clients[0].requests.some((r) => r.method === "thread/resume" || r.method === "turn/start")).toBe(false);
+    expect(box.value).toBe("draft during resume");
+    expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false);
   });
 
   it("shows cached content even before initialize and listAll resolve", async () => {
@@ -8995,15 +8998,22 @@ describe("App desktop history snapshot", () => {
   });
 });
 
+/**
+ * The desktop runtime is embedded (Phase 1 of the embedded-only cutover):
+ * `useRuntimeLease` is a permanent no-op, so `App` asks the Tauri shell for no
+ * guardian lease at all and every local path -- cold resume, create thread, the
+ * recovery notice -- proceeds straight to the RPC.
+ *
+ * What survives here is everything the preparation gate used to *wrap*: the
+ * per-attempt navigation guards (a stale answer must not resume the wrong
+ * thread, an exited client must not resume the old conversation, a deleted
+ * thread must stay deleted) and the fact that RPC failures still render a
+ * retry. Those are now tested without a lease in the way.
+ */
 describe("App runtime preparation wiring", () => {
-  const blockedAnswer = (project: string) => ({
-    scopeKey: `${project}/.yi-agent/runtime`,
-    attemptId: `attempt-${project}`,
-    state: "blocked",
-    retry: "backoff",
-    reason: "/Users/secret/project/.yi-agent/runtime refused",
-    held: true,
-  });
+  /** The question this whole file now asks of every flow: did the shell get asked? */
+  const shellLeaseCalls = () =>
+    runtimeNative.calls.filter((c) => c.cmd.startsWith("runtime_"));
 
   const clickNewThreadHere = async (workspace = "w") => {
     // 有最近目录时「新建」先开菜单，菜单条目的文案就是目录名（basename）。
@@ -9013,348 +9023,96 @@ describe("App runtime preparation wiring", () => {
     fireEvent.click(item);
   };
 
-  it("activation recovery prepares and resumes once without sending the draft", async () => {
-    let resumes = 0;
+  it("resumes a cold local thread without asking the shell to prepare it", async () => {
+    // 嵌入式运行环境：冷开直接 `thread/resume`，既不 acquire 也不等一个
+    // `managedReady`——那条许可已经不存在了。
+    render(<App />);
+    await waitFor(() => expect(clients[0].requests.filter(
+      (r) => r.method === "thread/resume",
+    )).toHaveLength(1));
+    expect(shellLeaseCalls()).toEqual([]);
+  });
+
+  /** 服务端的 resume 回包形状（`session.refreshThreads` 的兜底读会用到）。 */
+  const resumeOk = (threadId: string) => ({
+    thread_id: threadId,
+    cwd: "/w",
+    model: "m",
+    permission_mode: "normal",
+  });
+
+  it("does not resume the old selection after the user moves on", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    // t1 的握手挂起：它是「上一次选择」，切走之后再落定也不得被续上。
     state.dataSources["thread/resume"] = (params) => {
-      const p = params as { threadId: string; historyToken: string };
-      resumes += 1;
-      state.notifHandlers[0]({ method: "thread/historyReady", params: {
-        thread_id: p.threadId, request_token: p.historyToken,
-      } });
-      if (resumes === 1) throw { code: -1, message: "rootcap1:private-failure" };
-      return { thread_id: p.threadId, permission_mode: "normal" };
+      const p = params as { threadId: string };
+      if (p.threadId === "t1") return new Promise(() => {});
+      return resumeOk("t2");
     };
     render(<App />);
-    const retry = await screen.findByRole("button", { name: "准备运行环境并重试" });
-    const box = document.querySelector("textarea") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "keep this recovery draft" } });
-    state.picks = [["/tmp/recovery.pdf"]];
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "附加文件" })); });
-    expect(screen.getByText("recovery.pdf")).toBeTruthy();
-    expect(document.body.textContent).not.toContain("rootcap1:private-failure");
-    let release!: () => void;
-    let prepares = 0;
-    runtimeNative.acquire = (project) => {
-      prepares += 1;
-      return new Promise((resolve) => { release = () => resolve({
-        scopeKey: `${project}/.yi-agent/runtime`, attemptId: "recovery",
-        state: "managedReady", retry: "doNotRetry", held: true,
-      }); });
-    };
-    fireEvent.click(retry);
-    fireEvent.click(retry);
-    await waitFor(() => expect(prepares).toBe(1));
-    expect(resumes).toBe(1);
-    fireEvent.keyDown(box, { key: "Enter" });
-    await act(async () => { release(); });
-    await waitFor(() => expect(resumes).toBe(2));
-    await waitFor(() => expect(screen.queryByRole("button", {
-      name: "准备运行环境并重试",
-    })).toBeNull());
-    expect(box.value).toBe("keep this recovery draft");
-    expect(screen.getByText("recovery.pdf")).toBeTruthy();
-    expect(clients[0].requests.some((r) => r.method === "turn/start" || r.method === "thread/start")).toBe(false);
-  });
-
-  it("activation recovery stays blocked when the new preparation fails", async () => {
-    runtimeNative.acquire = async (project) => blockedAnswer(project);
-    render(<App />);
-    const retry = await screen.findByRole("button", { name: "准备运行环境并重试" });
-    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "keep failed recovery" } });
-    state.picks = [["/tmp/keep.pdf"]];
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "附加文件" })); });
-    fireEvent.click(retry);
-    await waitFor(() => expect((retry as HTMLButtonElement).disabled).toBe(false));
-    expect(box.value).toBe("keep failed recovery");
-    expect(screen.getByText("keep.pdf")).toBeTruthy();
-    expect(clients[0].requests.some((r) => r.method === "thread/resume" || r.method === "turn/start")).toBe(false);
-    expect((await screen.findByRole("button", { name: "准备运行环境并重试" }))).toBeTruthy();
-  });
-
-  it("waits for managed readiness before resuming a cold local thread", async () => {
-    let release!: () => void;
-    let first = true;
-    runtimeNative.acquire = (project) => {
-      const ready = {
-        scopeKey: `${project}/.yi-agent/runtime`, attemptId: "attempt-cold",
-        state: "managedReady", retry: "doNotRetry", held: true,
-      };
-      if (!first) return Promise.resolve(ready);
-      first = false;
-      return new Promise((resolve) => { release = () => resolve(ready); });
-    };
-    render(<App />);
-    await waitFor(() => expect(runtimeNative.calls.some(
-      (call) => call.cmd === "runtime_acquire_project",
+    await waitFor(() => expect(clients[0].requests.some(
+      (r) => r.method === "thread/resume" && (r.params as { threadId: string }).threadId === "t1",
     )).toBe(true));
-    expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(0);
-    await act(async () => { release(); });
-    await waitFor(() => expect(clients[0].requests.filter(
-      (r) => r.method === "thread/resume",
-    )).toHaveLength(1));
-  });
-
-  it("does not charge preparation time to the history idle budget", async () => {
-    vi.useFakeTimers();
-    try {
-      let release!: () => void;
-      let first = true;
-      runtimeNative.acquire = (project) => {
-        const ready = { scopeKey: `${project}/.yi-agent/runtime`, attemptId: "slow",
-          state: "managedReady", retry: "doNotRetry", held: true };
-        if (!first) return Promise.resolve(ready);
-        first = false;
-        return new Promise((resolve) => { release = () => resolve(ready); });
-      };
-      state.dataSources["thread/resume"] = () => new Promise(() => {});
-      render(<App />);
-      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-      expect(document.body.textContent).not.toContain("内容加载超时");
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
-      await act(async () => { release(); await vi.advanceTimersByTimeAsync(0); });
-      expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(1);
-      await act(async () => { await vi.advanceTimersByTimeAsync(16_000); });
-      expect(document.body.textContent).toContain("内容加载超时");
-    } finally { vi.useRealTimers(); }
-  });
-
-  it("retires an old preparation when navigating away and back", async () => {
-    state.threads = [
-      { thread_id: "t1", title: "one", permission_mode: "normal" },
-      { thread_id: "t2", title: "two", permission_mode: "normal" },
-    ];
-    let release!: () => void;
-    let first = true;
-    runtimeNative.acquire = (project) => {
-      const ready = { scopeKey: `${project}/.yi-agent/runtime`, attemptId: "navigation",
-        state: "managedReady", retry: "doNotRetry", held: true };
-      if (!first) return Promise.resolve(ready);
-      first = false;
-      return new Promise((resolve) => { release = () => resolve(ready); });
-    };
-    render(<App />);
-    await waitFor(() => expect(release).toBeTypeOf("function"));
     fireEvent.click(screen.getByText("two"));
-    fireEvent.click(screen.getByText("one"));
-    fireEvent.click(screen.getByText("one"));
-    await act(async () => { release(); });
-    await waitFor(() => expect(clients[0].requests.filter(
-      (r) => r.method === "thread/resume",
-    )).toHaveLength(1));
-    expect(clients[0].requests.find((r) => r.method === "thread/resume")?.params)
-      .toMatchObject({ threadId: "t1" });
+    await waitFor(() => expect(clients[0].requests.some(
+      (r) => r.method === "thread/resume" && (r.params as { threadId: string }).threadId === "t2",
+    )).toBe(true));
+    // t1 仍在途，但没有任何一趟把旧选择续成第二个 t1 请求。
+    expect(clients[0].requests.filter(
+      (r) => r.method === "thread/resume" && (r.params as { threadId: string }).threadId === "t1",
+    )).toHaveLength(1);
+    expect(shellLeaseCalls()).toEqual([]);
   });
-
-  it("does not resume the old selection after preparation completes", async () => {
-    state.threads = [
-      { thread_id: "t1", title: "one", permission_mode: "normal" },
-      { thread_id: "t2", title: "two", permission_mode: "normal" },
-    ];
-    let release!: () => void;
-    let first = true;
-    runtimeNative.acquire = (project) => {
-      const ready = { scopeKey: `${project}/.yi-agent/runtime`, attemptId: "switch",
-        state: "managedReady", retry: "doNotRetry", held: true };
-      if (!first) return Promise.resolve(ready);
-      first = false;
-      return new Promise((resolve) => { release = () => resolve(ready); });
-    };
-    render(<App />);
-    await waitFor(() => expect(release).toBeTypeOf("function"));
-    fireEvent.click(screen.getByText("two"));
-    await act(async () => { release(); });
-    await waitFor(() => expect(clients[0].requests.filter(
-      (r) => r.method === "thread/resume",
-    )).toHaveLength(1));
-    expect(clients[0].requests.find((r) => r.method === "thread/resume")?.params)
-      .toMatchObject({ threadId: "t2" });
-  });
-
-  it.each(["running", "awaiting_approval"])(
-    "does not interrupt a thread that becomes %s during preparation", async (status) => {
-      let release!: () => void;
-      let first = true;
-      runtimeNative.acquire = (project) => {
-        const answer = { scopeKey: `${project}/.yi-agent/runtime`, attemptId: "busy",
-          state: "managedReady", retry: "doNotRetry", held: true };
-        if (!first) return Promise.resolve(answer);
-        first = false;
-        return new Promise((resolve) => { release = () => resolve(answer); });
-      };
-      render(<App />);
-      await waitFor(() => expect(release).toBeTypeOf("function"));
-      act(() => { state.notifHandlers[0]({ method: "thread/status/updated",
-        params: { thread_id: "t1", status } }); });
-      await act(async () => { release(); });
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
-      expect(screen.queryByRole("button", { name: "准备运行环境并重试" })).toBeNull();
-    },
-  );
 
   it("refuses local activation without guessing a missing project directory", async () => {
+    // 与运行环境无关：这是「连项目目录都不知道，就别猜」，当代仍然成立。
     state.dataSources["thread/listAll"] = () => ({ groups: [{ workspace: "/w", exists: true,
       threads: [{ thread_id: "t1", title: "no directory", model: "m", status: "idle",
         created_at: 0, updated_at: 0, permission_mode: "normal" }] }], pinned: [] });
     render(<App />);
     await screen.findByText(/无法确定此会话的项目目录/);
     expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
-    expect(runtimeNative.calls.some((c) => c.cmd === "runtime_acquire_project")).toBe(false);
+    expect(shellLeaseCalls()).toEqual([]);
   });
 
-  it.each(["preparing", "replaying"])(
-    "keeps an explicit retry when replacing a %s client and the next handshake fails", async (phase) => {
-      let release!: () => void;
-      if (phase === "preparing") {
-        runtimeNative.acquire = (project) => new Promise((resolve) => {
-          release = () => resolve({ scopeKey: `${project}/.yi-agent/runtime`,
-            attemptId: "retired", state: "managedReady", retry: "doNotRetry", held: true });
-        });
-      } else {
-        state.dataSources["thread/resume"] = () => new Promise(() => {});
-      }
-      render(<App />);
-      await waitFor(() => {
-        if (phase === "preparing") expect(release).toBeTypeOf("function");
-        else expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true);
-      });
-      state.failList = true;
-      act(() => { for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 }); });
-      await waitFor(() => expect(clients.length).toBeGreaterThan(1));
-      expect(await screen.findByRole("button", { name: "准备运行环境并重试" })).toBeTruthy();
-      if (phase === "preparing") await act(async () => { release(); });
-      const box = screen.getByRole("textbox") as HTMLTextAreaElement;
-      fireEvent.change(box, { target: { value: "keep after disconnect" } });
-      fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
-      expect(box.value).toBe("keep after disconnect");
-      expect(clients.some((c) => c.requests.some((r) => r.method === "turn/start"))).toBe(false);
-    },
-  );
-
   it("ignores preparation from an exited client after reconnect", async () => {
-    let release!: () => void;
-    let first = true;
-    runtimeNative.acquire = (project) => {
-      const answer = { scopeKey: `${project}/.yi-agent/runtime`, attemptId: "reconnect",
-        state: "managedReady", retry: "doNotRetry", held: true };
-      if (!first) return Promise.resolve(answer);
-      first = false;
-      return new Promise((resolve) => { release = () => resolve(answer); });
-    };
+    // 旧连接的续跑请求迟到了：新连接才是权威，旧连接一次 resume 都不该发。
+    state.dataSources["thread/resume"] = () => new Promise(() => {});
     render(<App />);
-    await waitFor(() => expect(release).toBeTypeOf("function"));
+    await waitFor(() => expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true));
     const old = clients[0];
     act(() => { for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 }); });
     await waitFor(() => expect(clients).toHaveLength(2));
-    await act(async () => { release(); });
-    await waitFor(() => expect(clients[1].requests.some((r) => r.method === "thread/resume")).toBe(true));
-    expect(old.requests.some((r) => r.method === "thread/resume")).toBe(false);
+    const oldResumes = old.requests.filter((r) => r.method === "thread/resume").length;
+    await act(async () => { await Promise.resolve(); });
+    expect(old.requests.filter((r) => r.method === "thread/resume")).toHaveLength(oldResumes);
   });
 
-  it("does not resume a thread deleted during local preparation", async () => {
-    let release!: () => void;
-    runtimeNative.acquire = (project) => new Promise((resolve) => {
-      release = () => resolve({ scopeKey: `${project}/.yi-agent/runtime`,
-        attemptId: "deleted", state: "managedReady", retry: "doNotRetry", held: true });
-    });
+  it("does not resume a thread deleted while its resume was in flight", async () => {
+    state.dataSources["thread/resume"] = () => new Promise(() => {});
     render(<App />);
-    await waitFor(() => expect(release).toBeTypeOf("function"));
+    await waitFor(() => expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true));
+    const before = clients[0].requests.filter((r) => r.method === "thread/resume").length;
     state.dataSources["thread/delete"] = () => { state.threads = []; return {}; };
     const row = screen.getByText("one");
     fireEvent.mouseEnter(row.closest("[data-thread-row]") ?? row);
     fireEvent.click(screen.getByRole("button", { name: "Delete thread" }));
     await waitFor(() => expect(screen.queryByText("one")).toBeNull());
-    await act(async () => { release(); });
-    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
+    await act(async () => { await Promise.resolve(); });
+    // 被删的会话不再被续上：没有任何第二趟 resume，也没有复活它。
+    expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(before);
+    expect(screen.queryByText("one")).toBeNull();
   });
 
-  it("does not resume the old recovery selection after preparation completes", async () => {
-    state.threads = [
-      { thread_id: "t1", title: "one", permission_mode: "normal" },
-      { thread_id: "t2", title: "two", permission_mode: "normal" },
-    ];
-    runtimeNative.acquire = async (project) => blockedAnswer(project);
-    render(<App />);
-    const retry = await screen.findByRole("button", { name: "准备运行环境并重试" });
-    let release!: () => void;
-    let first = true;
-    runtimeNative.acquire = (project) => {
-      const answer = { scopeKey: `${project}/.yi-agent/runtime`, attemptId: "recovery-nav",
-        state: "managedReady", retry: "doNotRetry", held: true };
-      if (!first) return Promise.resolve(answer);
-      first = false;
-      return new Promise((resolve) => { release = () => resolve(answer); });
-    };
-    fireEvent.click(retry);
-    await waitFor(() => expect(release).toBeTypeOf("function"));
-    fireEvent.click(screen.getByText("two"));
-    await act(async () => { release(); });
-    await waitFor(() => expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(1));
-    expect(clients[0].requests.find((r) => r.method === "thread/resume")?.params).toMatchObject({ threadId: "t2" });
-  });
-
-  it.each(["starting", "blocked", "unknown", "legacyChoiceRequired", "throw", "null"])(
-    "does not resume a non-ready cold local thread (%s)", async (result) => {
-      runtimeNative.acquire = async (project) => {
-        if (result === "throw") throw new Error("secret-rootcap1:private");
-        if (result === "null") return null;
-        return { ...blockedAnswer(project), state: result };
-      };
-      render(<App />);
-      await screen.findByRole("alert");
-      await act(async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); });
-      expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(0);
-      expect(document.body.textContent).not.toContain("secret-rootcap1:private");
-      expect(document.body.textContent).not.toContain("/Users/secret");
-    },
-  );
-
-  it("blocks thread/start when the shell says the project is not ready", async () => {
+  it("creates a thread on a local project without asking the shell to prepare it", async () => {
     state.groupWorkspaces = ["/w"];
     state.workspaceGroups = [];
     state.dataSources["workspace/list"] = () => ({
       workspaces: [{ path: "/w", exists: true }],
     });
-    runtimeNative.acquire = async (project) => blockedAnswer(project);
-    runtimeNative.scope = async (project) => `${project}/.yi-agent/runtime`;
-    render(<App />);
-    await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
-
-    await clickNewThreadHere();
-    await waitFor(() =>
-      expect(runtimeNative.calls.some((c) => c.cmd === "runtime_acquire_project")).toBe(true),
-    );
-    // 准备没就绪就不建会话：建出来的会话永远拿不到工具。
-    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
-  });
-
-  it("blocks thread/start when local preparation throws", async () => {
-    state.groupWorkspaces = ["/w"];
-    state.workspaceGroups = [];
-    state.dataSources["workspace/list"] = () => ({ workspaces: [{ path: "/w", exists: true }] });
-    runtimeNative.acquire = async () => { throw new Error("fixture IPC failure"); };
-    render(<App />);
-    await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
-    await clickNewThreadHere();
-    await waitFor(() => expect(runtimeNative.calls.some((c) => c.cmd === "runtime_acquire_project")).toBe(true));
-    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
-    expect(await screen.findByRole("alert")).toBeTruthy();
-  });
-
-  it("creates the thread once the project is managed-ready", async () => {
-    state.groupWorkspaces = ["/w"];
-    state.workspaceGroups = [];
-    state.dataSources["workspace/list"] = () => ({
-      workspaces: [{ path: "/w", exists: true }],
-    });
-    runtimeNative.acquire = async (project) => ({
-      scopeKey: `${project}/.yi-agent/runtime`,
-      attemptId: `attempt-${project}`,
-      state: "managedReady",
-      retry: "doNotRetry",
-      held: true,
-    });
-    runtimeNative.scope = async (project) => `${project}/.yi-agent/runtime`;
     render(<App />);
     await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
 
@@ -9362,105 +9120,16 @@ describe("App runtime preparation wiring", () => {
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
     );
+    expect(shellLeaseCalls()).toEqual([]);
   });
 
-  it("shows the fixed preparation reason without a resolved scope", async () => {
-    // 没有 scope（壳还没解析出来）时也必须能说明原因；原生文案带路径，不得透传。
-    state.groupWorkspaces = ["/w"];
-    state.workspaceGroups = [];
-    runtimeNative.acquire = async () => ({
-      scopeKey: "/w/.yi-agent/runtime",
-      attemptId: "attempt-w",
-      state: "blocked",
-      retry: "backoff",
-      reason: "/Users/secret/project/.yi-agent/runtime refused",
-      held: true,
-    });
-    runtimeNative.scope = async () => null;
-    render(<App />);
-    await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
-
-    const notice = await screen.findByRole("alert");
-    expect(notice.textContent).not.toContain("/Users/secret");
-    expect(notice.textContent).toContain("未能就绪");
-    // 桌面本机才有的重试入口。
-    expect(within(notice).getByRole("button", { name: "重试" })).toBeTruthy();
-    expect(runtimeNative.calls.some((c) => c.cmd === "runtime_scope_for_project")).toBe(true);
-  });
-
-  it("retries through the shell without sending a turn or replaying the draft", async () => {
-    state.groupWorkspaces = ["/w"];
-    state.workspaceGroups = [];
-    let attempts = 0;
-    runtimeNative.acquire = async (project) => {
-      attempts += 1;
-      return blockedAnswer(project);
-    };
-    runtimeNative.scope = async (project) => `${project}/.yi-agent/runtime`;
-    render(<App />);
-    await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
-    const notice = await screen.findByRole("alert");
-    const before = attempts;
-
-    fireEvent.click(within(notice).getByRole("button", { name: "重试" }));
-    await waitFor(() => expect(attempts).toBe(before + 1));
-    // 重试只再准备一次，不发 turn、不重放。
-    expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false);
-  });
-
-  it("shows the reason for the directory whose first thread was refused", async () => {
-    // 屏上的会话属于 /w，用户从侧栏在 /w2 新建却被拦：只按当前会话项目渲染，
-    // 用户只会看到"点了没反应"。
-    state.groupWorkspaces = ["/w", "/w2"];
-    state.workspaceGroups = [];
-    state.dataSources["workspace/list"] = () => ({
-      workspaces: [
-        { path: "/w", exists: true },
-        { path: "/w2", exists: true },
-      ],
-    });
-    runtimeNative.acquire = async (project) =>
-      project === "/w"
-        ? {
-            scopeKey: "/w/.yi-agent/runtime",
-            attemptId: "attempt-w",
-            state: "managedReady",
-            retry: "doNotRetry",
-            held: true,
-          }
-        : { ...blockedAnswer(project), scopeKey: `${project}/.yi-agent/runtime` };
-    runtimeNative.scope = async (project) => `${project}/.yi-agent/runtime`;
-    render(<App />);
-    await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
-
-    await clickNewThreadHere("w2");
-    await waitFor(() =>
-      expect(runtimeNative.calls.filter((c) => c.cmd === "runtime_acquire_project")).toEqual(
-        expect.arrayContaining([{ cmd: "runtime_acquire_project", args: { project: "/w2" } }]),
-      ),
-    );
-    const notice = await screen.findByRole("alert");
-    expect(notice.textContent).toContain("未能就绪");
-    expect(notice.textContent).not.toContain("/Users/secret");
-    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
-    const before = runtimeNative.calls.filter(
-      (c) => c.cmd === "runtime_acquire_project" && (c.args as { project?: string }).project === "/w2",
-    ).length;
-    fireEvent.click(within(notice).getByRole("button", { name: "重试" }));
-    await waitFor(() => expect(runtimeNative.calls.filter(
-      (c) => c.cmd === "runtime_acquire_project" && (c.args as { project?: string }).project === "/w2",
-    ).length).toBe(before + 1));
-    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
-  });
-
-  it("never offers the local retry on a paired remote client", async () => {
+  it("never asks the shell for a lease on a paired remote client", async () => {
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
     );
     render(<App />);
     await waitFor(() => expect(clients.length).toBeGreaterThan(0));
-    // 远端没有本机壳：本地命令一次都不该发。
     expect(runtimeNative.calls.filter((c) => c.cmd === "runtime_acquire_project")).toEqual([]);
   });
 });
@@ -9685,14 +9354,6 @@ describe("App 灵动岛与手机端", () => {
 describe("App 项目看板入口", () => {
   // 与 `App runtime preparation wiring` 里同名 helper 同形：本 describe 不共享
   // 那个作用域，故单独留一份最小版本。
-  const blockedAcquire = (project: string) => ({
-    scopeKey: `${project}/.yi-agent/runtime`,
-    attemptId: `attempt-${project}`,
-    state: "blocked",
-    retry: "backoff",
-    reason: "/Users/secret/project/.yi-agent/runtime refused",
-    held: true,
-  });
   /** 打开某个目录分组的右键菜单。 */
   const openGroupMenu = (ws: string) => {
     fireEvent.contextMenu(
@@ -10068,17 +9729,19 @@ describe("App 项目看板入口", () => {
   });
 
   it("打开项目看板时隐藏后台会话的激活失败提示，切回会话后恢复", async () => {
-    // 与上一条同源：`RuntimeActivationNotice` 也属于「这条会话」，不是看板的
-    // 状态。它曾和三元的会话分支一起被放在三元之外，于是运行环境激活失败时
-    // 看板页底部会凭空出现一个「准备运行环境并重试」——点了只会去重试另一个
-    // 页面上看不见的会话。
+    // `RuntimeActivationNotice` 属于「这条会话」，不是看板的状态。它曾和三元的
+    // 会话分支一起被放在三元之外，于是运行环境激活失败时看板页底部会凭空出现
+    // 一个「准备运行环境并重试」——点了只会去重试另一个页面上看不见的会话。
+    //
+    // 失败来源是这条会话自己：冷开时 resume 直接被拒，激活随之失败。这条路径
+    // 不经任何准备/租借调用，所以它在嵌入式默认下依然可达，也正是本用例要护住
+    // 的行为。
     state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.threads = [{ thread_id: "t-blocked", title: "受阻会话", permission_mode: "normal" }];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
-    // 激活失败的唯一来源：本机准备这个项目时壳回了 `blocked`。
-    runtimeNative.acquire = async (project) => blockedAcquire(project);
+    state.dataSources["thread/resume"] = () => Promise.reject(new ConnectionError("disconnected"));
 
     render(<App />);
     await waitFor(() =>
@@ -10087,6 +9750,9 @@ describe("App 项目看板入口", () => {
 
     // 会话页上先证明 fixture 是活的：重试按钮真的出现了。
     fireEvent.click(screen.getByText("受阻会话"));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "准备运行环境并重试" }),
@@ -10110,37 +9776,6 @@ describe("App 项目看板入口", () => {
     );
   });
 
-  it("看板的启动提示只认显式阻塞的项目，不继承后台会话的租约项目", async () => {
-    // spec §5 第 4 条第二点：看板是项目级视图，`RuntimeStartupNotice` 在它上面
-    // 只该认 `blockedStartupProject`（用户此刻新建时被闸门拦下的项目）。若回落到
-    // `leaseActiveProject`，一个后台会话的启动失败就会在完全无关的看板页上报错。
-    state.kanbanFlagEnabled = true;
-    state.groupWorkspaces = ["/proj"];
-    state.threads = [{ thread_id: "t-blocked", title: "受阻会话", permission_mode: "normal" }];
-    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
-    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
-    runtimeNative.acquire = async (project) => blockedAcquire(project);
-    const startupSentence = "本机运行环境未能就绪，项目暂时无法运行工具";
-
-    render(<App />);
-    await waitFor(() =>
-      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
-    );
-
-    // 会话页上先证明 fixture 是活的：租约项目 `/proj` 确实带着这条启动失败。
-    fireEvent.click(screen.getByText("受阻会话"));
-    await waitFor(() => expect(screen.getByText(startupSentence)).toBeTruthy());
-
-    // 切到同一项目的看板：那句启动失败不该跟着 `leaseActiveProject` 飘过来。
-    fireEvent.click(document.querySelector<HTMLElement>('[data-kanban-row="/proj"]')!);
-    await waitFor(() =>
-      expect(screen.queryByText(startupSentence)).toBeNull(),
-    );
-
-    // 切回该会话：启动失败仍属于它，恢复可见。
-    fireEvent.click(screen.getByText("受阻会话"));
-    await waitFor(() => expect(screen.getByText(startupSentence)).toBeTruthy());
-  });
 });
 
 describe("App 模块收集", () => {
