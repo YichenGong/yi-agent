@@ -124,8 +124,14 @@ export interface ConnectionLifecycle {
   onForegroundWake: () => void;
 }
 
-/** 前台探活的超时（毫秒）：超过它没有回包就判半开连接（stage 3 spec §3.1）。 */
-export const FOREGROUND_PROBE_TIMEOUT_MS = 1500;
+/**
+ * 前台探活的超时（毫秒）：超过它没有回包就判半开连接（stage 3 spec §3.1）。
+ *
+ * 实测经公网中继单次 `initialize` 往返约 600ms，叠加网络抖动或单次 TCP 重传常达
+ * 1.5–2.5s；原先 1500ms 容易误判健康连接为假死并触发全量重连，3500ms 可覆盖正常
+ * 抖动同时仍能对真实半开连接快速收敛。
+ */
+export const FOREGROUND_PROBE_TIMEOUT_MS = 3500;
 
 /**
  * 老版电脑端不认识 `"ping"`，会回 `-32601 method not found`。

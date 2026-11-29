@@ -79,7 +79,9 @@ vi.mock("../lib/rpc", () => ({
   },
 }));
 
-const { createConnectionLifecycle } = await import("./connectionLifecycle");
+const { createConnectionLifecycle, FOREGROUND_PROBE_TIMEOUT_MS } = await import(
+  "./connectionLifecycle"
+);
 
 function harness(overrides: { transportThrows?: boolean } = {}) {
   const order: string[] = [];
@@ -278,6 +280,12 @@ function probeHarness(opts: { aliveSlots?: Slot[]; disposed?: boolean } = {}) {
         .flatMap((r) => r.requests.filter((q) => q.method === "ping")),
   };
 }
+
+describe("connectionLifecycle 的探活超时", () => {
+  it("uses a 3500ms foreground probe timeout to tolerate high-RTT relay jitter", () => {
+    expect(FOREGROUND_PROBE_TIMEOUT_MS).toBe(3500);
+  });
+});
 
 const settleIo = async () => {
   // 让 `Promise.race` 的落定分支跑完（真实 rpc mock 的 request 是 async）。
