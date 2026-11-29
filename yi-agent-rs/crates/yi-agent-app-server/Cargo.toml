@@ -69,6 +69,11 @@ uuid.workspace = true
 tempfile = "3"
 # IM 式会话消息存储（threads.db），与 `yi-agent-store` 复用同一版本与特性集。
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
+# WS 出站大帧的 gzip 压缩（`ws::encode_ws_frame`）。手机端经跨境中继首屏的
+# `listAll`/`readItems` 实测压缩比 4.26x，而中继已透明转发 `Message::Binary`。
+# 原为 dev-dependency（`plugin_manager` 测试打签名包用），提升为正式依赖；
+# 版本已在 `Cargo.lock`（1.1.9），不引入新 crate，不影响 MSRV。
+flate2 = "1"
 
 [dev-dependencies]
 # Endpoint stubbing for the `onboarding/*` connection probe tests.
@@ -83,7 +88,8 @@ tracing-subscriber = { workspace = true }
 # 同一套做法）：tar 归档、gzip 压缩、Ed25519 测试种子签名。
 # 测试种子只出现在 `plugin_manager/tests.rs`，正式库不嵌入任何密钥。
 tar = "0.4"
-flate2 = "1"
+# `flate2` 已提升为正式依赖（见 `[dependencies]`）：WS 大帧 gzip 压缩与测试现场
+# 打签名包共用同一份，此处不再重复声明。
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 sha2 = "0.10"
 base64 = "0.22"
