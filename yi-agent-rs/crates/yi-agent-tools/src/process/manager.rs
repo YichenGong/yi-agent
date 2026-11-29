@@ -283,38 +283,22 @@ pub enum ProcessEvent {
     },
 }
 
-/// Either a child this process owns, or one the guardian owns on its behalf.
-///
-/// The waiter and the kill path need one shape for both, because a managed runtime
-/// must not quietly change how a process is reported or stopped -- it only changes
-/// *who* can stop it.
-enum SpawnedChild {
-    Local(tokio::process::Child),
-    Managed(crate::managed_process::ManagedChild),
+/// A child this process owns, plus the kill path that reaps its whole group.
+struct SpawnedChild {
+    child: tokio::process::Child,
 }
 
 impl SpawnedChild {
     fn local_pid(&self) -> Option<u32> {
-        match self {
-            Self::Local(child) => child.id(),
-            // The guardian owns the group; this process must not signal it.
-            Self::Managed(_) => None,
-        }
+        self.child.id()
     }
 
-    async fn try_exit(&mut self) -> Option<Option<i32>> {
-        match self {
-            Self::Local(child) => match child.try_wait() {
-                Ok(Some(status)) => Some(status.code()),
-                Ok(None) => None,
-                // An error is terminal: the handle cannot produce an exit later.
-                Err(_) => Some(None),
-            },
-            Self::Managed(child) => match child.try_wait().await {
-                Ok(Some(exit)) => Some(exit.code),
-                Ok(None) => None,
-                Err(_) => Some(None),
-            },
+    fn try_exit(&mut self) -> Option<Option<i32>> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(status.code()),
+            Ok(None) => None,
+            // An error is terminal: the handle cannot produce an exit later.
+            Err(_) => Some(None),
         }
     }
 
@@ -325,33 +309,23 @@ impl SpawnedChild {
     /// `start_kill()` alone would `SIGKILL` the leader before its own handler
     /// ran -- exactly what the graceful-stop test pins down.
     async fn terminate(mut self, pid: Option<u32>) {
-        match &mut self {
-            Self::Local(child) => {
-                let Some(pid) = pid else {
-                    // No pid means the spawn never completed; the handle is all
-                    // there is to kill.
-                    let _ = child.start_kill();
-                    return;
-                };
-                signal_process_group(pid, libc::SIGTERM);
-                if local_group_drained(child, pid, KILL_GRACE).await {
-                    return;
-                }
-                // Grace expired: take the whole group, including grandchildren
-                // that ignore SIGTERM. The extra `start_kill()` covers a leader
-                // whose group signal landed nowhere (already gone, pid reused).
-                signal_process_group(pid, libc::SIGKILL);
-                let _ = child.start_kill();
-                local_group_drained(child, pid, KILL_REAP_WAIT).await;
-            }
-            Self::Managed(child) => {
-                // Group kill plus the proof it drained: the guardian's answer is
-                // the only authority on whether this group stopped.
-                let _ = child
-                    .terminate_group(std::time::Duration::from_secs(10))
-                    .await;
-            }
+        let child = &mut self.child;
+        let Some(pid) = pid else {
+            // No pid means the spawn never completed; the handle is all there is
+            // to kill.
+            let _ = child.start_kill();
+            return;
+        };
+        signal_process_group(pid, libc::SIGTERM);
+        if local_group_drained(child, pid, KILL_GRACE).await {
+            return;
         }
+        // Grace expired: take the whole group, including grandchildren that ignore
+        // SIGTERM. The extra `start_kill()` covers a leader whose group signal
+        // landed nowhere (already gone, pid reused).
+        signal_process_group(pid, libc::SIGKILL);
+        let _ = child.start_kill();
+        local_group_drained(child, pid, KILL_REAP_WAIT).await;
     }
 }
 
@@ -375,6 +349,16 @@ async fn local_group_drained(
         }
         time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// What one exit-waiter iteration concluded.
+///
+/// `Done` covers both "the exit was observed and reported" and "there is no child
+/// left to wait for"; `Running` is the only state that justifies another tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaiterTick {
+    Done,
+    Running,
 }
 
 struct ManagedProcess {
@@ -404,22 +388,6 @@ pub struct ProcessManager {
     shutting_down: AtomicBool,
     processes: Arc<Mutex<HashMap<String, ManagedProcess>>>,
     events: broadcast::Sender<ProcessEvent>,
-    /// Who owns processes this manager starts.
-    ///
-    /// `Unmanaged` keeps the original behaviour: a manual daemon or a test has no
-    /// guardian to register with and makes no promise that quitting stops
-    /// anything.
-    ///
-    /// Both halves sit behind one mutex so a manager cannot be observed with a
-    /// policy and a spawner that disagree -- exactly the state that would let a
-    /// process be labelled owned while spawning directly.
-    ownership: Mutex<Ownership>,
-}
-
-/// The owner this manager's processes belong to, once it has one.
-struct Ownership {
-    policy: crate::managed_process::ManagedProcessPolicy,
-    spawner: Option<crate::managed_process::ManagedSpawner>,
 }
 
 impl ProcessManager {
@@ -437,31 +405,7 @@ impl ProcessManager {
             shutting_down: AtomicBool::new(false),
             processes: Arc::new(Mutex::new(HashMap::new())),
             events,
-            ownership: Mutex::new(Ownership {
-                policy: crate::managed_process::ManagedProcessPolicy::Unmanaged,
-                spawner: None,
-            }),
         })
-    }
-
-    /// Binds this manager to an owner, keeping the processes it already runs.
-    ///
-    /// Distinct from [`Self::into_managed`], which rebuilds: a session can learn its
-    /// owner *after* it has started processes (a TUI attaches its runtime mid-session),
-    /// and rebuilding would drop the handles to what is already running. Upgrading in
-    /// place keeps one `ProcessManager` for the session while making every *later*
-    /// spawn belong to the frontend.
-    pub fn adopt_managed(
-        &self,
-        policy: crate::managed_process::ManagedProcessPolicy,
-        spawner: crate::managed_process::ManagedSpawner,
-    ) {
-        let mut ownership = self
-            .ownership
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        ownership.policy = policy;
-        ownership.spawner = Some(spawner);
     }
 
     /// Build a process manager backed by an externally-owned sandbox controller.
@@ -475,48 +419,6 @@ impl ProcessManager {
     ) -> Arc<Self> {
         let sandbox = SandboxPolicy::with_controller(&root, extra_writable_roots, controller);
         Self::with_sandbox(root, sandbox)
-    }
-
-    /// The same manager, with every process it starts owned by one frontend.
-    ///
-    /// Consumption is deliberate: switching owners mid-session would leave earlier
-    /// processes under the old owner, and "which client owns this?" would stop
-    /// having an answer.
-    pub fn into_managed(
-        self: Arc<Self>,
-        policy: crate::managed_process::ManagedProcessPolicy,
-        spawner: crate::managed_process::ManagedSpawner,
-    ) -> Arc<Self> {
-        // The fields are immutable after construction, so a managed manager is a
-        // rebuilt one; there is no window where it is half-managed.
-        Arc::new(Self {
-            root: self.root.clone(),
-            sandbox: self.sandbox.clone(),
-            next_id: AtomicU64::new(self.next_id.load(Ordering::SeqCst)),
-            shutting_down: AtomicBool::new(self.shutting_down.load(Ordering::SeqCst)),
-            processes: Arc::new(Mutex::new(HashMap::new())),
-            events: self.events.clone(),
-            ownership: Mutex::new(Ownership {
-                policy,
-                spawner: Some(spawner),
-            }),
-        })
-    }
-
-    fn managed_policy(&self) -> crate::managed_process::ManagedProcessPolicy {
-        self.ownership
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .policy
-            .clone()
-    }
-
-    fn managed_spawner(&self) -> Option<crate::managed_process::ManagedSpawner> {
-        self.ownership
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .spawner
-            .clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ProcessEvent> {
@@ -556,15 +458,6 @@ impl ProcessManager {
             .command(command, &cwd)
             .map_err(|err| err.to_string())?;
 
-        // `keep` asks for a process that outlives the work that started it. In a
-        // managed runtime that is precisely the promise the product makes and then
-        // must not break, so it is refused here rather than silently turned into
-        // `kill`.
-        let on_exit_value = match opts.on_exit {
-            OnExitPolicy::Kill => "kill",
-            OnExitPolicy::Keep => "keep",
-        };
-        crate::managed_process::validate_on_exit(&self.managed_policy(), on_exit_value)?;
         let process_id = self.next_process_id();
         let name = opts.name.clone();
         let on_exit = opts.on_exit;
@@ -611,9 +504,6 @@ impl ProcessManager {
             );
         }
 
-        // The unmanaged command is still built: when the runtime is managed it is
-        // simply not spawned, and building it keeps one code path for the sandbox
-        // wrapper's arguments.
         let mut cmd = Command::new(&program);
         cmd.args(&args)
             .current_dir(&cwd)
@@ -625,48 +515,16 @@ impl ProcessManager {
         cmd.envs(opts.env.iter());
         configure_process_group(&mut cmd);
 
-        let (child, pid, stdout, stderr) = match self.managed_spawner() {
-            Some(spawner) => {
-                // The guardian execs exactly the sandbox wrapper the unmanaged path
-                // would have run, so file permissions are unchanged; only
-                // ownership moves.
-                let executable = crate::managed_process::resolve_program(&program)
-                    .map_err(|error| error.to_string())?;
-                let env: Vec<(String, String)> = opts
-                    .env
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                let mut managed = spawner
-                    .spawn(&executable, &args, &env, &cwd)
-                    .await
-                    .inspect_err(|_| {
-                        self.lock_processes().remove(&process_id);
-                    })
-                    .map_err(|err| format!("failed to start process: {err}"))?;
-                let stdout = managed
-                    .stdout
-                    .take()
-                    .map(crate::managed_process::into_reader);
-                let stderr = managed
-                    .stderr
-                    .take()
-                    .map(crate::managed_process::into_reader);
-                (SpawnedChild::Managed(managed), None, stdout, stderr)
-            }
-            None => {
-                let mut child = cmd
-                    .spawn()
-                    .inspect_err(|_| {
-                        self.lock_processes().remove(&process_id);
-                    })
-                    .map_err(|err| format!("failed to start process: {err}"))?;
-                let pid = child.id();
-                let stdout = child.stdout.take().map(crate::managed_process::into_reader);
-                let stderr = child.stderr.take().map(crate::managed_process::into_reader);
-                (SpawnedChild::Local(child), pid, stdout, stderr)
-            }
-        };
+        let mut child = cmd
+            .spawn()
+            .inspect_err(|_| {
+                self.lock_processes().remove(&process_id);
+            })
+            .map_err(|err| format!("failed to start process: {err}"))?;
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let child = SpawnedChild { child };
 
         // The child is moved out so both branches can own it: the rejection path
         // has to terminate it, and the accepted path hands it to the record.
@@ -1018,107 +876,67 @@ impl ProcessManager {
         let manager = self.clone();
         tokio::spawn(async move {
             loop {
-                // The probe happens outside the lock. A managed `try_exit` sends a
-                // request to the guardian, and holding the process mutex across
-                // that await would both block every other tool and make this task
-                // non-`Send`.
-                let outcome = {
-                    // A local child is polled under the lock (a `try_wait` does not
-                    // yield); a managed one has to await the guardian, so its
-                    // request runs outside the lock and the result is written back
-                    // afterwards.
-                    enum Step {
-                        Local(Option<Option<i32>>),
-                        Remote,
-                        Gone,
-                    }
-                    let step = {
-                        let mut processes = manager.lock_processes();
-                        match processes.get_mut(&process_id) {
-                            Some(process) => match process.child.as_mut() {
-                                Some(SpawnedChild::Local(child)) => {
-                                    Step::Local(match child.try_wait() {
-                                        Ok(Some(status)) => Some(status.code()),
-                                        Ok(None) => None,
-                                        Err(_) => Some(None),
-                                    })
-                                }
-                                Some(SpawnedChild::Managed(_)) => Step::Remote,
-                                None => Step::Gone,
-                            },
-                            None => Step::Gone,
-                        }
-                    };
-                    match step {
-                        Step::Local(value) => value,
-                        Step::Gone => return,
-                        Step::Remote => {
-                            // Poll the guardian without the lock. The managed child
-                            // is taken out, asked, and put back, so no other path
-                            // can observe a half-updated handle.
-                            let taken = {
-                                let mut processes = manager.lock_processes();
-                                processes
-                                    .get_mut(&process_id)
-                                    .and_then(|process| process.child.take())
-                            };
-                            let Some(mut child) = taken else {
-                                return;
-                            };
-                            let outcome = child.try_exit().await;
-                            let mut processes = manager.lock_processes();
-                            match processes.get_mut(&process_id) {
-                                Some(process) => {
-                                    if outcome.is_none() {
-                                        process.child = Some(child);
-                                    }
-                                    outcome
-                                }
-                                None => outcome,
-                            }
-                        }
-                    }
-                };
-
-                let event = {
-                    let mut processes = manager.lock_processes();
-                    let Some(process) = processes.get_mut(&process_id) else {
-                        return;
-                    };
-                    match outcome {
-                        Some(code) => {
-                            process.child = None;
-                            process.ready = false;
-                            process.end_time.get_or_insert_with(Instant::now);
-                            // `Killed` was recorded by `kill`, so the exit must be
-                            // reported as a kill rather than a normal exit with the
-                            // signal-derived code.
-                            if matches!(process.status, ProcessStatus::Killed) {
-                                Some(ProcessEvent::Killed {
-                                    process_id: process_id.clone(),
-                                })
-                            } else {
-                                process.status = ProcessStatus::Exited { code };
-                                process.exit_code = code;
-                                Some(ProcessEvent::Exited {
-                                    process_id: process_id.clone(),
-                                    code,
-                                })
-                            }
-                        }
-                        // Still running: keep polling. Returning here would stop
-                        // the waiter on the first tick and leave the process
-                        // reported as running forever.
-                        None => None,
-                    }
-                };
-                if let Some(event) = event {
-                    manager.emit(event);
-                    return;
+                match manager.poll_waiter(&process_id) {
+                    WaiterTick::Done => return,
+                    WaiterTick::Running => time::sleep(Duration::from_millis(50)).await,
                 }
-                time::sleep(Duration::from_millis(50)).await;
             }
         });
+    }
+
+    /// One iteration of the exit waiter.
+    ///
+    /// Split out of the spawned task so the "no child left to wait for" case is
+    /// testable: it is the difference between a waiter that stops and one that
+    /// polls forever, and neither produces an event or an error to observe.
+    fn poll_waiter(&self, process_id: &str) -> WaiterTick {
+        // A `try_wait` does not yield, so it is safe to hold the process
+        // mutex across it.
+        let outcome = {
+            let mut processes = self.lock_processes();
+            match processes.get_mut(process_id) {
+                Some(process) => match process.child.as_mut() {
+                    Some(child) => child.try_exit(),
+                    // `kill` took the child, or a previous tick already reported
+                    // the exit. No child will ever exit now, so polling again can
+                    // only repeat this same observation forever.
+                    None => return WaiterTick::Done,
+                },
+                // The record is gone (pruned by a later `start`): nothing to watch.
+                None => return WaiterTick::Done,
+            }
+        };
+        let event = {
+            let mut processes = self.lock_processes();
+            let Some(process) = processes.get_mut(process_id) else {
+                return WaiterTick::Done;
+            };
+            let Some(code) = outcome else {
+                // Still running: keep polling. Returning here would stop the
+                // waiter on the first tick and leave the process reported as
+                // running forever.
+                return WaiterTick::Running;
+            };
+            process.child = None;
+            process.ready = false;
+            process.end_time.get_or_insert_with(Instant::now);
+            // `Killed` was recorded by `kill`, so the exit must be reported as a
+            // kill rather than a normal exit with the signal-derived code.
+            if matches!(process.status, ProcessStatus::Killed) {
+                ProcessEvent::Killed {
+                    process_id: process_id.to_owned(),
+                }
+            } else {
+                process.status = ProcessStatus::Exited { code };
+                process.exit_code = code;
+                ProcessEvent::Exited {
+                    process_id: process_id.to_owned(),
+                    code,
+                }
+            }
+        };
+        self.emit(event);
+        WaiterTick::Done
     }
 
     async fn wait_for_ready(&self, process_id: &str, pattern: &str, timeout: Duration) -> bool {
@@ -1513,6 +1331,117 @@ mod tests {
             );
             sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A killed process must stop being polled.
+    ///
+    /// `kill` takes the child out of the record, so no child will ever exit. Before
+    /// the fix the waiter treated "no child" as "still running" and spun at 20Hz for
+    /// the rest of the session, silently: no event, no error. This test pins the
+    /// conclusion, which is the only observable difference between the two shapes.
+    #[tokio::test]
+    async fn a_killed_process_stops_being_polled() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let mut events = manager.subscribe();
+
+        let started = manager
+            .start(start_options("sleep 30", "victim"))
+            .await
+            .unwrap();
+        let process_id = started.process_id.clone();
+
+        // A live child is the one case that must keep polling.
+        assert_eq!(manager.poll_waiter(&process_id), WaiterTick::Running);
+
+        manager
+            .kill(ProcessSelector::Id(process_id.clone()))
+            .await
+            .unwrap();
+
+        // After `kill` the record has no child: there is nothing left to wait for.
+        assert!(
+            manager
+                .lock_processes()
+                .get(&process_id)
+                .expect("record survives the kill until the next start")
+                .child
+                .is_none(),
+            "kill takes the child out of the record"
+        );
+        assert_eq!(
+            manager.poll_waiter(&process_id),
+            WaiterTick::Done,
+            "a process with no child must not be polled again"
+        );
+
+        // `kill` already reported the kill; the waiter must not add a second event.
+        let mut killed_events = 0;
+        while let Ok(event) = time::timeout(Duration::from_millis(200), events.recv()).await {
+            match event.expect("event channel stays open") {
+                ProcessEvent::Killed { process_id: id } if id == process_id => {
+                    killed_events += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            killed_events, 1,
+            "the kill is reported exactly once, by `kill` itself"
+        );
+    }
+
+    /// A naturally exited process is reported once and then stops polling.
+    ///
+    /// Guards the other half of the same branch: the tick that observes the exit
+    /// must report it and finish, not report and keep going.
+    #[tokio::test]
+    async fn an_exited_process_is_reported_once_and_then_stops_polling() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let mut events = manager.subscribe();
+
+        let started = manager
+            .start(start_options("exit 7", "short"))
+            .await
+            .unwrap();
+        let process_id = started.process_id.clone();
+
+        let mut exits = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match time::timeout(Duration::from_millis(200), events.recv()).await {
+                Ok(Ok(ProcessEvent::Exited {
+                    process_id: id,
+                    code,
+                })) if id == process_id => {
+                    assert_eq!(code, Some(7));
+                    exits += 1;
+                    // Keep draining briefly: a buggy tick could report twice.
+                    while let Ok(Ok(event)) =
+                        time::timeout(Duration::from_millis(300), events.recv()).await
+                    {
+                        match event {
+                            ProcessEvent::Exited {
+                                process_id: ref id, ..
+                            } if *id == process_id => exits += 1,
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) | Err(_) => continue,
+            }
+        }
+        assert_eq!(exits, 1, "the exit is reported exactly once");
+
+        // The exit was already observed, so the child is gone and the tick is done.
+        assert_eq!(manager.poll_waiter(&process_id), WaiterTick::Done);
+        assert!(matches!(
+            manager.snapshot(&process_id).unwrap().status,
+            ProcessStatus::Exited { code: Some(7) }
+        ));
     }
 
     #[cfg(unix)]

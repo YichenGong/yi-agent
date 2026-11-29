@@ -33,57 +33,20 @@ struct RepairPlan {
     /// here so a repaired daemon keeps reading the same catalog the original
     /// bring-up used instead of re-deriving it from `$HOME`.
     models_path: PathBuf,
-    /// Which bring-up a repair is allowed to use, and what artifact it expects.
-    ///
-    /// Carried on the plan rather than read from the environment at repair time:
-    /// the first bring-up already decided the mode, and a repair that silently
-    /// switched from embedded to managed would change *who owns the daemon* in the
-    /// middle of a session.
-    bringup: BringUpChoice,
     /// The live-settings binding the first bring-up used.
     ///
-    /// A repaired *embedded* daemon builds its own worker factory, so without
-    /// this the replacement would silently fall back to static assembly: every
-    /// session would keep its old parameters after any daemon death, even though
-    /// the settings UI still says the new values. The managed path resolves
-    /// `settings.json` in its own process and ignores this.
+    /// A repaired daemon builds its own worker factory, so without this the
+    /// replacement would silently fall back to static assembly: every session
+    /// would keep its old parameters after any daemon death, even though the
+    /// settings UI still says the new values.
     live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    /// The App run this project's runtime is attached for, when there is one.
-    ///
-    /// Carried on the plan for the same reason as `bringup`: a repaired runtime is
-    /// the *same* runtime from the daemon's point of view, and a project attach
-    /// that could not name its client would be refused after a crash even though
-    /// the first attach succeeded.
-    client_run_id: Option<String>,
 }
 
-/// The bring-up a binding uses, together with the artifact a managed one expects.
-#[derive(Clone, Debug)]
-pub struct BringUpChoice {
-    pub policy: crate::attach::BringUpPolicy,
-    pub expected: Option<yi_agent_lifecycle::types::ArtifactIdentity>,
-    /// The instance home the scope is resolved against. Only the managed path
-    /// reads it; the embedded path has no scope to resolve.
-    pub instance_home: Option<PathBuf>,
-}
-
-// Written out rather than derived: `Default` must agree with the build default,
-// and a derive would quietly give `Embedded` even if that ever changes.
-impl Default for BringUpChoice {
-    fn default() -> Self {
-        Self {
-            policy: crate::attach::BringUpPolicy::default_for_build(),
-            expected: None,
-            instance_home: None,
-        }
-    }
-}
-
-/// The mutable half: which handle is current, and -- for a managed binding -- the
-/// attached runtime that keeps the embedded daemon alive.
+/// The mutable half: which handle is current, and -- for a self-healing binding --
+/// the attached runtime that keeps the embedded daemon alive.
 struct BindingState {
     handle: RuntimeHandle,
-    /// `None` for fixed bindings; `Some` for managed ones.
+    /// `None` for fixed bindings; `Some` for self-healing ones.
     runtime: Option<Arc<AttachedProjectRuntime>>,
     /// How many times a replacement runtime has been installed.
     ///
@@ -96,9 +59,10 @@ struct BindingState {
 
 /// A shared, self-healing reference to a project runtime.
 ///
-/// `managed` bindings repair themselves; `fixed` bindings (the TUI, which owns
-/// its daemon for the whole session) only ever hand out the handle they were
-/// built with, preserving today's behaviour exactly.
+/// A binding built by [`Self::managed`] repairs itself through the embedded
+/// bring-up; `fixed` bindings (the TUI, which owns its daemon for the whole
+/// session) only ever hand out the handle they were built with, preserving
+/// today's behaviour exactly.
 pub struct RuntimeBinding {
     state: Mutex<BindingState>,
     repair: Option<RepairPlan>,
@@ -120,37 +84,20 @@ pub struct RuntimeBinding {
 }
 
 impl RuntimeBinding {
+    /// A self-healing binding over a project's embedded runtime.
+    ///
+    /// A repair brings the daemon back up through the embedded path, which is the
+    /// only bring-up there is: this process may start a daemon inside itself.
     pub fn managed(
         cfg: &RuntimeConfig,
         runtime_dir: PathBuf,
         models_path: PathBuf,
         initial: Arc<AttachedProjectRuntime>,
     ) -> Arc<Self> {
-        // The four-argument form is what tests and the historical embedded path
-        // use. It keeps the embedded policy, so a caller that never opted in cannot
-        // silently start reasoning about guardians.
-        Self::managed_with(
-            cfg,
-            runtime_dir,
-            models_path,
-            initial,
-            BringUpChoice::default(),
-        )
+        Self::managed_with_live_settings(cfg, runtime_dir, models_path, initial, None)
     }
 
-    /// [`Self::managed`] with an explicit bring-up choice, so a repair is bound to
-    /// the same policy the first bring-up used.
-    pub fn managed_with(
-        cfg: &RuntimeConfig,
-        runtime_dir: PathBuf,
-        models_path: PathBuf,
-        initial: Arc<AttachedProjectRuntime>,
-        bringup: BringUpChoice,
-    ) -> Arc<Self> {
-        Self::managed_with_live_settings(cfg, runtime_dir, models_path, initial, bringup, None)
-    }
-
-    /// [`Self::managed_with`], plus the live-settings binding a repair must reuse.
+    /// [`Self::managed`], plus the live-settings binding a repair must reuse.
     ///
     /// The binding is what makes "settings apply to every session" survive a
     /// daemon replacement. Passing it here is the only way a repaired embedded
@@ -160,33 +107,7 @@ impl RuntimeBinding {
         runtime_dir: PathBuf,
         models_path: PathBuf,
         initial: Arc<AttachedProjectRuntime>,
-        bringup: BringUpChoice,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    ) -> Arc<Self> {
-        Self::managed_with_live_settings_and_client(
-            cfg,
-            runtime_dir,
-            models_path,
-            initial,
-            bringup,
-            live_settings,
-            None,
-        )
-    }
-
-    /// [`Self::managed_with_live_settings`], plus the App run a repair speaks for.
-    ///
-    /// The client id has to survive a repair for the same reason `bringup` does: a
-    /// managed project attach is attributed to the client it names, so a binding
-    /// that forgot the client could not re-attach after the daemon died.
-    pub fn managed_with_live_settings_and_client(
-        cfg: &RuntimeConfig,
-        runtime_dir: PathBuf,
-        models_path: PathBuf,
-        initial: Arc<AttachedProjectRuntime>,
-        bringup: BringUpChoice,
-        live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-        client_run_id: Option<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(BindingState {
@@ -199,9 +120,7 @@ impl RuntimeBinding {
                 cfg: cfg.clone(),
                 runtime_dir,
                 models_path,
-                bringup,
                 live_settings,
-                client_run_id,
             }),
             flight: Mutex::new(()),
             last_active: Mutex::new(Instant::now()),
@@ -311,14 +230,13 @@ impl RuntimeBinding {
         self.lock_state().generation
     }
 
-    /// The runtime directory whose guardian this binding's daemon belongs to.
+    /// The runtime directory this binding's daemon lives in.
     ///
     /// `None` for a fixed binding: the TUI and the daemon's own workers were handed
     /// an already-attached root and never learned where its runtime lives. A caller
-    /// that needs to reach the guardian (to authorize a foreground root, say) must
-    /// treat `None` as "this runtime has no guardian of ours to ask" rather than
-    /// guessing a path from the socket name -- the socket can live in TMPDIR when
-    /// the runtime path is too long for `sun_path`.
+    /// that needs the directory must treat `None` as "unknown" rather than guessing
+    /// a path from the socket name -- the socket can live in TMPDIR when the
+    /// runtime path is too long for `sun_path`.
     pub fn runtime_dir(&self) -> Option<PathBuf> {
         self.runtime_dir.clone()
     }
@@ -326,10 +244,9 @@ impl RuntimeBinding {
     /// A fixed binding that also knows where its runtime lives.
     ///
     /// The TUI owns its daemon for the whole session, so it must never repair -- but
-    /// its daemon can still have been started by a guardian, and its conversation then
-    /// has a foreground root to drive. Without the runtime directory the guardian is
-    /// unreachable and a managed deployment would silently fall back to legacy
-    /// semantics.
+    /// a caller may still need to know where the runtime lives (to key per-project
+    /// bookkeeping, say). Without the runtime directory that caller would have to
+    /// guess it from the socket name.
     pub fn fixed_in(runtime_dir: PathBuf, handle: RuntimeHandle) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(BindingState {
@@ -342,72 +259,6 @@ impl RuntimeBinding {
             flight: Mutex::new(()),
             last_active: Mutex::new(Instant::now()),
         })
-    }
-
-    /// A binding that only knows where its runtime lives.
-    ///
-    /// Test support. The production constructors all need a live attached runtime, and
-    /// an integration test cannot build one (its fields are crate-private), so a test
-    /// that only cares about the guardian path would otherwise have to start a real
-    /// daemon and attach to it -- for a test whose subject is a path lookup.
-    #[cfg(test)]
-    pub fn for_runtime_dir(
-        cfg: yi_agent_runtime::config::RuntimeConfig,
-        runtime_dir: PathBuf,
-        handle: RuntimeHandle,
-    ) -> Arc<Self> {
-        Self::for_runtime_dir_in(cfg, runtime_dir, handle, None)
-    }
-
-    /// [`Self::for_runtime_dir`], with the instance home the guardian was given.
-    ///
-    /// Without it the guardian-socket lookup inside `authority_decision` would read
-    /// `YI_AGENT_HOME` from the environment while the fixture's guardian bound under
-    /// a chosen directory, and the test would silently see "no guardian here".
-    #[cfg(test)]
-    pub fn for_runtime_dir_in(
-        cfg: yi_agent_runtime::config::RuntimeConfig,
-        runtime_dir: PathBuf,
-        handle: RuntimeHandle,
-        instance_home: Option<PathBuf>,
-    ) -> Arc<Self> {
-        let plan = RepairPlan {
-            cfg,
-            runtime_dir,
-            models_path: PathBuf::new(),
-            bringup: BringUpChoice {
-                instance_home,
-                ..BringUpChoice::default()
-            },
-            // The test fixture has no shared source, so a repair keeps the
-            // static factory -- the same choice `managed_with` makes. It also
-            // names no client: these fixtures never run a managed attach.
-            live_settings: None,
-            client_run_id: None,
-        };
-        Arc::new(Self {
-            state: Mutex::new(BindingState {
-                handle,
-                runtime: None,
-                generation: 0,
-            }),
-            runtime_dir: Some(plan.runtime_dir.clone()),
-            repair: Some(plan),
-            flight: Mutex::new(()),
-            last_active: Mutex::new(Instant::now()),
-        })
-    }
-
-    /// The instance home this binding was built with, when the caller knew it.
-    ///
-    /// `None` means "resolve it from the environment": every production constructor
-    /// leaves it unset because the guardian that serves the runtime was itself
-    /// started from the same environment. A fixture that chooses its own home must
-    /// set it, or the two sides would look in different places.
-    pub fn known_instance_home(&self) -> Option<PathBuf> {
-        self.repair
-            .as_ref()
-            .and_then(|plan| plan.bringup.instance_home.clone())
     }
 
     /// The project directory this binding was created for. Used to decide
@@ -473,18 +324,11 @@ impl RuntimeBinding {
                 return Ok((state.handle.clone(), state.generation));
             }
         }
-        let fresh = attach::ensure_owned_runtime_with_policy_and_binding(
+        let fresh = attach::ensure_owned_runtime_with_binding(
             &plan.cfg,
             plan.runtime_dir.clone(),
             &plan.models_path,
-            plan.bringup
-                .instance_home
-                .as_deref()
-                .unwrap_or_else(|| std::path::Path::new("")),
-            plan.bringup.policy,
-            plan.bringup.expected.as_ref(),
             plan.live_settings.clone(),
-            plan.client_run_id.as_deref(),
         )
         .map_err(|failure| format!("{}: {}", failure.stage, failure.cause))?;
         let handle = Self::handle_of(&fresh);
@@ -696,7 +540,7 @@ mod tests {
 
     /// A repair must reuse the *same* shared source, not a snapshot of it.
     ///
-    /// The failure this pins is silent: a repaired embedded daemon builds a new
+    /// The failure this pins is silent: a repaired daemon builds a new
     /// worker factory, so if the plan drops the binding every later subagent goes
     /// back to static assembly and keeps running pre-save parameters while the
     /// settings UI shows the new ones. Pointer equality is the strongest thing
@@ -725,14 +569,13 @@ mod tests {
             directory.path().join("runtime"),
             directory.path().join("models.json"),
             std::sync::Arc::new(attached(directory.path())),
-            BringUpChoice::default(),
             Some(settings.clone()),
         );
 
         let carried = binding
             .repair
             .as_ref()
-            .expect("a managed binding always has a repair plan")
+            .expect("a self-healing binding always has a repair plan")
             .live_settings
             .as_ref()
             .expect("the plan must carry the binding");
@@ -760,7 +603,7 @@ mod tests {
             binding
                 .repair
                 .as_ref()
-                .expect("a managed binding always has a repair plan")
+                .expect("a self-healing binding always has a repair plan")
                 .live_settings
                 .is_none(),
             "without an explicit binding the repair plan must stay static"

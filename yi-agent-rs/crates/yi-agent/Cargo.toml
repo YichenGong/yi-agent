@@ -17,7 +17,6 @@ yi-agent-core = { workspace = true }
 yi-agent-tools = { workspace = true }
 yi-agent-mcp = { workspace = true }
 yi-agent-store = { workspace = true }
-yi-agent-lifecycle = { workspace = true }
 yi-agent-flags = { workspace = true }
 yi-agent-web = { workspace = true }
 yi-agent-runtime = { workspace = true }
@@ -63,12 +62,11 @@ async-trait = "0.1"
 # would consume the reply byte before a plain `Read` could see it.
 libc = "0.2"
 
-# The build script hashes build inputs into the artifact id, so it needs the same
-# digest crate the test uses.
-[build-dependencies]
-sha2 = "0.10"
-
 [dev-dependencies]
+# `yi-agent-lifecycle` survives as the cross-crate socket contract (`scope` +
+# `deadline`). Only the integration tests that derive a daemon socket path from
+# an explicit instance home still use it; the binary itself no longer does.
+yi-agent-lifecycle = { workspace = true }
 # `test-support` 暴露 `ThreadStore` 的只读观察钩子：迁移后 `.jsonl` 不再被写，
 # 集成测试（`e2e_resume`）不能再靠读文件判断「是否落盘」。放在 dev-dependencies
 # 以保证生产 release 二进制不带入测试钩子（与 `yi-agent-subagent` 的
@@ -80,7 +78,6 @@ tempfile = "3"
 tar = "0.4"
 flate2 = "1"
 sha2 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
 base64 = "0.22"
 serde_json = { workspace = true }
 libc = "0.2"

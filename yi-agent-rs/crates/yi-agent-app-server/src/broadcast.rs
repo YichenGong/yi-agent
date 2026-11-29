@@ -310,16 +310,6 @@ impl Broadcaster {
         if closed { Err(Closed) } else { Ok(()) }
     }
 
-    /// Bounded ingress-control response: never stall the reader behind output.
-    pub(crate) fn try_reply(&self, id: &ClientId, frame: Value) -> Result<(), Closed> {
-        let mut guard = self.clients.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.get(id).is_some_and(|c| c.tx.try_send(frame).is_ok()) {
-            return Ok(());
-        }
-        guard.remove(id);
-        Err(Closed)
-    }
-
     /// 只发给指定客户端。
     ///
     /// 与 `broadcast` 不同,这里 `await` 到**入队**成功为止——即等到帧进入该
@@ -792,7 +782,7 @@ mod tests {
         hub.subscribe(&wanted, vec!["t1".into()]);
         hub.subscribe(&other, vec!["t2".into()]);
         for n in 0..CLIENT_QUEUE {
-            hub.try_reply(&other, serde_json::json!({"n":n})).unwrap();
+            hub.broadcast_for(Some("t2"), serde_json::json!({"n":n}));
         }
         hub.broadcast_required(Some("t1"), serde_json::json!({"final":"answer"}));
         assert_eq!(wanted_rx.recv().await.unwrap()["final"], "answer");

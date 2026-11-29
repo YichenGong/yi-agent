@@ -13,11 +13,12 @@
 
 ## 本地历史回放与激活解耦
 
-- [x] 本地 `thread/resume` opt-in `historyFirst` + `historyToken` 在建 agent / 等 managed runtime 前可靠定向回放正文、usage、崩溃 partial 并发送对应 `thread/historyReady` — `src/rpc/thread/lifecycle/resume.rs`、`src/protocol.rs`。仅 stdio local 生效；远端保持旧时序，订阅过滤不会吞正文却留下 ready；严格载入 / 模型检查仍前置，partial 只在激活成功及 writer lock 后 promote，`ThreadStarted` 与最终回包仍代表真实激活成功。判据：`cd yi-agent-rs && just ci`（6415 测试 + 50 绑定通过），`server/tests/thread_lifecycle.rs` 包含工厂阻塞前可读、legacy / remote 时序、订阅隔离、usage / partial 单次回放和激活失败保留 partial 回归。原生长历史 3251 项 / 142 批先于激活可读，当前隔离候选双启动缓存验收通过；[回归记录](../testing/desktop-history-first-regression.md)。
+- [x] 本地 `thread/resume` opt-in `historyFirst` + `historyToken` 在建 agent / 等 daemon 就绪前可靠定向回放正文（`managed runtime` 一词已随托管运行时删除，2026-11-29，remove-managed-runtime Phase 3/4；行为现在是等待内嵌 daemon）、usage、崩溃 partial 并发送对应 `thread/historyReady` — `src/rpc/thread/lifecycle/resume.rs`、`src/protocol.rs`。仅 stdio local 生效；远端保持旧时序，订阅过滤不会吞正文却留下 ready；严格载入 / 模型检查仍前置，partial 只在激活成功及 writer lock 后 promote，`ThreadStarted` 与最终回包仍代表真实激活成功。判据：`cd yi-agent-rs && just ci`（6415 测试 + 50 绑定通过），`server/tests/thread_lifecycle.rs` 包含工厂阻塞前可读、legacy / remote 时序、订阅隔离、usage / partial 单次回放和激活失败保留 partial 回归。原生长历史 3251 项 / 142 批先于激活可读，当前隔离候选双启动缓存验收通过；[回归记录](../testing/desktop-history-first-regression.md)。
 
 ## Desktop 冷恢复管理通道饥饿修复
 
-- [x] 私有管理帧不再等待业务会话恢复 — `src/server/transport/stdio.rs::read_lines` 在独立读取任务中处理本地 bootstrap/管理请求，复用 `transport::handle_local_management` 的认证、epoch、帧上限与定向回包规则；业务准入在入站时检查，避免后到 bootstrap 放行先到业务帧；业务接收端关闭即终止读取任务，禁止关闭后再启动 runtime。根因：`thread/resume` 等待 `ClientLeased`，壳却必须先收到同一业务循环排队的 `_shell/prepare` 响应才能登记租约，30 秒等待超过前端 15 秒同步看门狗。完成判据：`cd yi-agent-rs && cargo test -p yi-agent-app-server --lib server::tests::management::`，其中 `prepare_completes_while_the_business_loop_is_blocked` 与 `closing_business_dispatch_stops_the_management_reader` 均已先在旧实现失败，再由修复通过。同步将 `delegation.rs` 测试模块移至文件末尾，恢复既有 Clippy 门禁，不改生产逻辑。验证：管理通道 17 项、后端全量 6408 项及附加门禁 50 项通过；前端 App/lease/watchdog 313 项通过。完整 `just ci` exit 0，Rust 1.89 MSRV 真编译通过。为解除原审计阻塞，将 `rmcp` 升至 3.9、`rusqlite` 升至 0.41.1（`libsqlite3-sys 0.39.1`，保留 bundled 并启用 `fallible_uint` 保持既有无符号整数范围检查）；相关 MCP/store/supervisors/管理通道 1285 项通过。经 7897 代理更新 RustSec 后在线 `cargo audit` 无漏洞，未新增豁免，仅有既有 chacha20 yanked warning。实际隔离原生 App 已通过 WKWebView/React/Tauri/sidecar/guardian 全链路验收：真实 `thread/resume` 345ms 成功，同版本 business lease 已建立，状态栏稳定后正文完整可见、无加载超时，App 正常退出；详见 [回归记录](../testing/desktop-content-timeout-regression.md)。正式旧 runtime 仍托管当前工具执行，未盲目杀进程或覆盖其 bundle；正式换代待受控退出后部署。
+- [-] 私有管理帧不再等待业务会话恢复 — **已放弃（2026-11-29，remove-managed-runtime Phase 3/4）**：该能力随托管运行时整体删除。`transport::handle_local_management` 与本地 bootstrap/管理请求的独立读取任务已随托管运行时删除；内嵌模式没有需要「等待业务会话恢复」的私有管理帧。
+- [x] 出站帧 gzip 压缩 + `thread/readItem` 单条取回 — **帧压缩**：`broadcast.rs` 给每个客户端存一个 `OutboundCompression`（`set_compression`/`compression_for`），`ws.rs::encode_ws_frame` 只在 `Gzip && payload >= GZIP_MIN_BYTES(1024)` 时压、压完不更小则仍发文本帧；`server/transport/mod.rs` 的 `initialize` 只对**非本地**客户端接受 `params.compression = ["gzip"]`，回包带 `capabilities.frame_compression_gzip`，且**先写回包再置压缩态**——反过来的话客户端第一帧就是二进制，而它还没来得及知道该解压。**文本帧逐字节不变**：未协商的连接走 `OutboundCompression::None`，桌面端行为零变化。**单条取回**：`thread_store.rs::read_item`（先查未提交 `.partial.json`，再查 SQLite 的 `SELECT item_json ... WHERE thread_id=?1 AND item_id=?2 ORDER BY seq ASC LIMIT 1`）返回 `ReadItemLookup::{UnknownThread,NotFound,Found}`，`rpc/thread/content/mod.rs` 的 `thread/readItem` 在 `spawn_blocking` 里调它——正在跑的回合里条目还没落库，反过来的顺序会把可展开的 toolCall 误判成不存在。`thread/readItems` 新增 `compactToolCalls`：`input`/`result` 各截到 2 KiB（`truncate_utf8` 按 `is_char_boundary` 切，不会切出半个汉字），summary 值再收到 256 B，命中贪心键 `command`/`path`/`pattern`/`url`/`query` 时保留该字段的可读前缀。`thread_methods_baseline.txt` 加 `thread/readItem`（26 → 27）。判据：`cargo test -p yi-agent-app-server --lib`（1742 passed / 3 skipped）、`cargo clippy -p yi-agent-app-server --all-targets --all-features -- -D warnings`；回退 `compactToolCalls` 门控时 20k 字符用例按预期失败。详见 [设计](../superpowers/specs/2026-11-29-mobile-sync-fast-path-design.md)。
 
 ## WS 帧压缩与工具卡按需取全文
 
@@ -249,7 +250,7 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
 - [x] ~~会话分组的开关闸门（`session_groups`）~~ **已于 2026-10-29 删除**（分组功能转正，开关连同闸门一起拆掉） — 曾与 `lead_gate` / `plugin_gate` 同一手法：`src/groups_gate.rs` 解析生效值、装配时算一次随实例下传、`thread/listAll` 关着时下发空 `groups`、`thread/group/*` 关着时返回 `-32602`。删除后 `src/groups_gate.rs` 整个文件不存在，`RuntimeAttachments` / `AppState` 不再有 `session_groups_enabled` 字段，`build_list_all_response` 回到 4 个形参并恒下发组表。**保留的行为**：`thread/listAll` 照常只下发「成员仍存在」的组（`groups_json` 的 `live_ids` 过滤），这与开关无关，别一起删掉。**判据**：`cd yi-agent-rs && cargo test -p yi-agent-app-server --lib`（1054 全绿，其中 `groups_are_listed_and_writable` 由原 `groups_flag_on_exposes_groups` 改写而来；原 `groups_flag_off_hides_groups_and_refuses_writes` 随闸门删除）；`grep -rn "groups_gate\|session_groups_enabled" yi-agent-rs/` 应无命中
 - [x] 会话标题在**用户首次输入落地时**即生成（不再等该轮结束）——`run_thread_driver` 收到 `TurnPrompt` 后立即 `ThreadStore::touch`（仍兼任「是否首轮」判据），仅当 `touch` 返回 `true` 时 `tokio::spawn` 一次标题生成，不阻塞 turn；材料只取用户输入（`build_title_material(prompt, None)`），沿用会话模型 / `TITLE_INSTRUCTIONS` / `max_tokens=64` / 5s 超时 / `sanitize_title`，成功则 CAS（`expected = title_from(prompt)`）覆盖并广播 `thread/titleChanged`。`persist_and_finish_turn` 的旧「首轮结束生成标题」分支已删除，其 `provider` 参数随之移除。组长会话与插件驱动会话因创建时标题非空而不触发。代码：`src/server.rs`（`generate_title_for_first_input` / `run_thread_driver` 触发点）；验证：`cargo test -p yi-agent-app-server --lib title`、`cargo test -p yi-agent-app-server --lib second_turn_does_not_regenerate`。
 - [x] 空闲项目 runtime 回收（监督线程只增不减的修复）— 每个被委派过的项目此前都会永久留下一份项目级 runtime：内嵌 daemon、每 500ms 一轮的插件监督线程、路由分区；进程里同一个项目堆出多个监督线程就是这么来的。现在主循环每个 driver tick 判定一次（`src/server.rs` 的 `evict_idle_runtimes`，紧跟 `driver_tick` 调用）：项目的 binding 空闲满 `EVICT_IDLE_AFTER`（600s）、没有回合在跑、项目里没有插件清单、也不在 `resident-daemons.json` 里，就整体丢弃，下次用到时由 `attach_cwd_runtime` 懒重建（接受冷启动延迟）。**判据与决策分离**：`should_evict(&IdleFacts, now, ttl)` 是纯函数，事实由调用方采集；持锁期间只做快照，磁盘 IO（`project_has_plugin_manifest`）与 `project_key` 的 canonicalize 都在锁外。**两条豁免都指向「回收会打断别人」**：有插件清单意味着 daemon 正给插件供 socket（`.yi-agent/supervisors/*.json`，损坏清单同样豁免）；登记为常驻则是插件明确要求它一直活着。**回收必须连 `thread_roots` 一起摘**：`ThreadRoot` 各持一份 `Arc<RuntimeBinding>`，只删 `runtimes` 条目的话 daemon 与监督线程根本不停，回收就成了只骗过表的假象——`eviction_also_drops_the_thread_roots_holding_the_binding` 专门钉这个失效模式。空闲时钟记在 `RuntimeBinding.last_active`（`yi-agent-subagent/src/binding.rs`），在 `current()` 与 `current_with_generation()` 两处刷新：后者是 `send` 走的路径，漏了会让一直在接活的项目被判成空闲。代码：`yi-agent-rs/crates/yi-agent-app-server/src/server.rs`（`EVICT_IDLE_AFTER` / `IdleFacts` / `should_evict` / `project_has_plugin_manifest` / `evict_idle_runtimes` / 主循环 tick 接线）、`yi-agent-rs/crates/yi-agent-subagent/src/binding.rs`（`last_active` / `touch` / `idle_for`）、`yi-agent-rs/crates/yi-agent-subagent/src/thread_root.rs`（`project_dir`）；验证：`cargo test -p yi-agent-app-server --lib evict_idle_tests`（8 例，含 `a_project_idle_past_the_ttl_with_nothing_running_is_evicted`、`an_idle_entry_is_removed_from_the_table_and_an_exempt_one_is_not`、`eviction_also_drops_the_thread_roots_holding_the_binding`；已逐条验证"去掉判据即失败"）、`cargo test -p yi-agent-subagent --lib idle_clock_tests`（2 例），回归 `cargo test -p yi-agent-app-server --lib`（1024）、`cargo test -p yi-agent-subagent`（77 + 7）。
-- [x] 回收**真正停掉** daemon 与监督线程（上一版只清表）— 上一版回收从 `runtimes` / `thread_roots` 摘条目后就指望 `Arc` 归零触发 `Drop`，实测不成立：kimi-code 空闲 17 分钟（阈值 10 分钟）、无插件清单、非常驻，sidecar 仍持有它 8 个 runtime 句柄，`supervise::serve` 线程数不降。根因是引用链没断——会话的 driver 里委派工具各持一份 `Arc<ThreadRoot>`，root 又持着 `Arc<RuntimeBinding>`，摘表只是少了几份引用，binding 的 `Drop` 永不触发，回收只骗过了表。修复：新增 `RuntimeBinding::retire()`（`yi-agent-subagent/src/binding.rs`），原地取走并释放 binding 里的 `AttachedProjectRuntime`——`embedded_daemon` 的 `Drop` 停 daemon、`supervisor` 的 `Drop` 停监督线程——并推进 `generation`，让挂在旧 runtime 上的 root 自己判定失效、下次 `attach` 重挂；`evict_idle_runtimes` 改为「先 retire 再摘表」。**会话绝不删**（用户明确要求优先功能可用）：`retire` 不动 `thread_roots` 里的 root，也不动 `threads` 里的会话，代价只是下次委派冷启动重建，`send` 对死 runtime 走既有 repair 路径自愈。代码：`yi-agent-rs/crates/yi-agent-subagent/src/binding.rs`、`yi-agent-rs/crates/yi-agent-app-server/src/server.rs`；验证：`cargo test -p yi-agent-subagent --test attach_delegation retiring`（`retiring_a_binding_stops_the_daemon_even_while_a_session_still_holds_its_root`：会话仍持有 root 时断言 probe 不再 `Healthy`；`a_retired_runtime_heals_itself_on_the_next_delegation`：下一次调用成功且 generation 推进）、`cargo test -p yi-agent-app-server --lib evict_idle_tests`（9，含 `eviction_retires_the_runtime_but_keeps_the_sessions`）；**变异验证**：把 retire 改成「只推进 generation、不停进程」→ 第一条立刻变红；回归 `cargo test -p yi-agent-subagent`（93）、`cargo test -p yi-agent-app-server --lib`（1059）。
+- [x] 回收**真正停掉** daemon 与监督线程（上一版只清表）— 上一版回收从 `runtimes` / `thread_roots` 摘条目后就指望 `Arc` 归零触发 `Drop`，实测不成立：kimi-code 空闲 17 分钟（阈值 10 分钟）、无插件清单、非常驻，sidecar 仍持有它 8 个 runtime 句柄，`supervise::serve` 线程数不降。根因是引用链没断——会话的 driver 里委派工具各持一份 `Arc<ThreadRoot>`，root 又持着 `Arc<RuntimeBinding>`，摘表只是少了几份引用，binding 的 `Drop` 永不触发，回收只骗过了表。修复：新增 `RuntimeBinding::retire()`（`yi-agent-subagent/src/binding.rs`），原地取走并释放 binding 里的 `AttachedProjectRuntime`——`embedded_daemon` 的 `Drop` 停 daemon、`supervisor` 的 `Drop` 停监督线程——并推进 `generation`，让挂在旧 runtime 上的 root 自己判定失效、下次 `attach` 重挂；`evict_idle_runtimes` 改为「先 retire 再摘表」。**会话绝不删**（用户明确要求优先功能可用）：`retire` 不动 `thread_roots` 里的 root，也不动 `threads` 里的会话，代价只是下次委派冷启动重建，`send` 对死 runtime 走既有 repair 路径自愈。代码：`yi-agent-rs/crates/yi-agent-subagent/src/binding.rs`、`yi-agent-rs/crates/yi-agent-app-server/src/server.rs`；验证：`cargo test -p yi-agent-subagent --test attach_lifecycle retiring`（`retiring_a_binding_stops_the_daemon_even_while_a_session_still_holds_its_root`：会话仍持有 root 时断言 probe 不再 `Healthy`；`a_retired_runtime_heals_itself_on_the_next_delegation`：下一次调用成功且 generation 推进）、`cargo test -p yi-agent-app-server --lib evict_idle_tests`（9，含 `eviction_retires_the_runtime_but_keeps_the_sessions`）；**变异验证**：把 retire 改成「只推进 generation、不停进程」→ 第一条立刻变红；回归 `cargo test -p yi-agent-subagent`（93）、`cargo test -p yi-agent-app-server --lib`（1059）。
   - 回归覆盖（`rpc_tests.rs`，均做过变异验证：去掉对应 guard 后测试必红）：
     `first_turn_broadcasts_llm_title_change`（信号量握手，不再用 sleep 赌时序）、
     `a_thread_that_already_has_a_title_never_calls_the_title_model`（钉 `title.is_none()`）、
@@ -318,44 +319,8 @@ app-server 架构。本 crate 依赖 `yi-agent-core` / `yi-agent-runtime`，把 
   `watchman_install_tests::a_retired_instance_never_reinstalls_the_watchman`、
   `plugin_theme::re_enabling_the_watchman_on_a_retired_instance_installs_nothing`）；**变异验证**：
   去掉任一处的退休判断 → 对应用例红（均实测 RED 后恢复）
-- [x] 本地 stdio 握手携带桌面壳的窄授权（Task 13） — 侧车不再自己猜「谁在替 App 干活」，
-  而是从**本地 stdio 的 `initialize`** 收一次壳的声明：`ShellAuthorization{client_run_id,
-  scope_key(可选), daemon_instance_id(可选), issued_by_shell}`。三条性质都是硬约束：
-  ① 只认 stdio —— `client == ClientId::local()` 才算，ws／relay 客户端发同一段 JSON
-  一律忽略（否则一台手机就能自称 App 的 owner）；② 不携带凭据 —— 过管道只有身份
-  与代际，没有 credential，所以继承进程环境的工具拿不到任何可续租的东西（单测断言
-  序列化结果不含 `credential`／`secret`／`token`）；③ `scope_key` 可选 —— 侧车启动
-  时用户还没打开任何项目，此时「没有 scope」是事实而不是无权限。畸形字段**不是**
-  握手失败（CLI 的常态就是没有这个字段），只当「没有壳」。被接受的声明以
-  `result.shell.{clientRunId,scopeKey}` 回显，让「壳被认出来」成为可观测事实而不是
-  内部写盘。代码：`src/shell_authorization.rs`、`src/server.rs` 的 `initialize` 分支
-  与 `ClientShellAuthorizations` 表、`src/ws.rs`（纯 ws 给空表）。判据：
-  `cargo test -p yi-agent-app-server --lib shell_authorization`（9 例：本地可带、
-  ws 伪造被拒、非 bridge 签发被拒、空 client/scope 被拒、无 scope 仍可识别、
-  缺字段视为无壳、畸形不破坏握手、roundtrip、不含密钥）+
-  `cargo test -p yi-agent-app-server --lib handshake`（含三条端到端：stdio 握手回显
-  壳身份、纯 CLI 握手无 `shell` 键、伪造 `issued_by_shell:false` 被忽略）+
-  `a_websocket_handshake_cannot_claim_the_desktop_shell`（真实 ws 连接上不被认作壳）
-- [x] 只读运行时状态 `runtime/status` 与兼容矩阵（Task 16） — 新增 `Domain::Runtime`
-  与 `src/rpc/runtime.rs`，本域**只有** `runtime/status` 一个方法。刻意没有
-  `runtime/confirmRestart`／`runtime/stop`：业务 RPC 能经 websocket／relay 抵达，
-  而控制通道是本机 unix socket，把它放进 dispatcher 就等于给远端一个本机才有的权力；
-  桌面壳自己持有租约与身份，preview／confirm 由它经控制通道发起，多一条业务 RPC 就是
-  第二处能消费一次性 token 的地方。兼容答案是**分类**而非布尔：`same_build`／
-  `compatible_mismatch`／`control_only`／`legacy_temporary_choice_required`／
-  `unknown` 各对应不同的 UI 决定；业务不兼容但带 `control.v1` 是 `control_only`
-  （可被切换、不能跑任务），没有该能力则是 `unknown`（绝不假装控制通道存在）。无应答
-  也是答案：`unknown` + 一句解释，而不是错误或一串零。`counts.complete` 在 guardian
-  侧恒为 false —— 它看不到 daemon 的 executor／plugin 队列。scope 由会话自己的 workdir
-  推导，**不接受请求参数**：能指定 scope 就能打听别人项目的运行时。远端
-  `localRestartAvailable` 恒假。代码：`src/runtime_status.rs`（DTO + `view` + `classify`
-  + `read_status`）、`src/rpc/runtime.rs`、`src/rpc/mod.rs`（`Domain::Runtime`）、
-  `src/server.rs`（dispatch 臂与 `is_remote`）。判据：
-  `cargo test -p yi-agent-app-server --lib runtime_status`（28 passed：兼容矩阵、
-  control-only 需要能力、无应答、远程无本地重启、字段不丢、JSON roundtrip、preview
-  逐字段、真实 dispatcher 四条 —— 破坏性方法确实 `-32601`、谓词与 dispatcher 一致、
-  状态帧不含凭据）
-
+- [-] 本地 stdio 握手携带桌面壳的窄授权（Task 13） — **已放弃（2026-11-29，remove-managed-runtime Phase 3/4）**：该能力随托管运行时整体删除。`shell_authorization` / `shellAuthorization` 这条窄授权握手随托管运行时整体删除；内嵌 daemon 由本进程直接拥有，无需向壳申请授权。
+- [-] 只读运行时状态 `runtime/status` 与兼容矩阵（Task 16） — **已放弃（2026-11-29，remove-managed-runtime Phase 3/4）**：该能力随托管运行时整体删除。`Domain::Runtime`、`src/rpc/runtime.rs` 与 `src/runtime_status.rs` 均已删除；这个状态查询只服务于受管运行时的版本协商。
 - [x] 会话开启与委派装配解耦（2026-11-27，`Activation::require_managed` 已删除）— 旧门禁把
   「托管装配失败」直接变成 RPC 拒绝，用户既打不开会话、也拿不到真因，重试只会撞上同一个
   drain 中的 daemon。现在 `thread/start`、`thread/resume`、`driver_resume` 都不再依

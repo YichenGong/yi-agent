@@ -248,14 +248,11 @@ where
             tracing::warn!(thread_id, %error, "could not persist the resolved sandbox baseline");
         }
         let sandbox_baseline = Some(resolved_baseline.baseline);
-        let managed_authority = crate::server::managed_snapshot(self.managed);
         let activation = attach_delegation(
             self.runtimes,
             self.thread_roots,
             &runtime_dir,
-            managed_authority,
             self.models_path,
-            self.bringup,
             self.cfg,
             &cwd,
             thread_id,
@@ -440,9 +437,7 @@ where
             Some(crate::server::thread_index::DelegationReattacher::new(
                 self.runtimes,
                 self.thread_roots,
-                self.managed,
                 self.models_path,
-                self.bringup,
                 self.cfg,
                 &cwd,
                 thread_id,

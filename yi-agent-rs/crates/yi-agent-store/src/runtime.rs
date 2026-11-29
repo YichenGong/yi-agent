@@ -78,47 +78,6 @@ pub struct AutonomousSession {
     pub root_task_id: TaskId,
 }
 
-/// Who an application-root attach is owned by, as the guardian's authority allows.
-///
-/// The three cases are kept distinct rather than collapsed into
-/// `Option<RootAuthorization>`, because they differ in more than "did a capability
-/// resolve": an unmanaged daemon must keep attributing the root to the request's
-/// own key, a conversation root takes its owner *from* the verified binding, and a
-/// project attach takes its owner from the client it named. Folding the last two
-/// together would let a project attach mint an `authorized_root` it never received,
-/// which is the "name the root you were not granted" confusion this gate refuses.
-#[derive(Debug, Clone)]
-pub(crate) enum AttachOwner {
-    /// No guardian: the key is the owner, unchanged from the embedded path.
-    Unmanaged,
-    /// The key was a capability this daemon's guardian minted for one conversation.
-    Authorized(Box<yi_agent_lifecycle::types::RootAuthorization>),
-    /// A project attach by a client the guardian authorized, carrying no capability.
-    Project(String),
-}
-
-impl AttachOwner {
-    /// The client this root is owned by.
-    fn client(&self, idempotency_key: &str) -> String {
-        match self {
-            Self::Unmanaged => idempotency_key.to_string(),
-            Self::Authorized(authorization) => authorization.client_run_id.clone(),
-            Self::Project(client) => client.clone(),
-        }
-    }
-
-    /// The root this attach was authorized for, when the guardian named one.
-    ///
-    /// `None` for a project attach: it was authorized as a *connection*, not for a
-    /// particular root, so the daemon still chooses the root id.
-    fn authorized_root(&self) -> Option<&yi_agent_lifecycle::types::RootAuthorization> {
-        match self {
-            Self::Authorized(authorization) => Some(authorization.as_ref()),
-            Self::Unmanaged | Self::Project(_) => None,
-        }
-    }
-}
-
 #[derive(Debug, Error)]
 pub enum RuntimeCoordinatorError {
     #[error(transparent)]
@@ -391,25 +350,6 @@ pub struct RuntimeCoordinator {
     /// Monotonic ordinal for pending-stop entries, so old confirmed records can
     /// be pruned instead of accumulating for the daemon's whole life.
     stop_sequence: AtomicU64,
-    /// The daemon's end of the guardian's private authority bridge.
-    ///
-    /// Owned here rather than by the socket loop because a bind has to validate against
-    /// the same table the install wrote: two copies would let "authorized" and
-    /// "bindable" disagree. Lock order is bridge -> repository, never the reverse.
-    foreground_bridge: Mutex<crate::ipc::ForegroundBridge>,
-    /// Who may attach a root, when a guardian is watching.
-    ///
-    /// `Unmanaged` by default, and that default is the compatibility contract: a
-    /// daemon started by `daemon serve` or embedded in the CLI has no guardian to
-    /// vouch for anyone, and its attach behaviour must not change. A managed
-    /// daemon swaps in the verifier its launcher filled.
-    attach_authority: Mutex<yi_agent_lifecycle::authorization::AttachAuthority>,
-    /// The guardian's authorization ledger, when this daemon is managed.
-    ///
-    /// `None` is the unmanaged daemon: no guardian, so nobody can be resolved and
-    /// nothing is gated. `Some` holds a *verifier*, not a signer -- it can only
-    /// accept capabilities the guardian actually minted.
-    managed_authorizations: Mutex<Option<yi_agent_lifecycle::authorization::AuthorizationLedger>>,
 }
 
 /// A task whose terminal state is durable but whose execution is not yet proven
@@ -622,22 +562,6 @@ impl RuntimeCoordinator {
         factory: Arc<dyn AgentWorkerFactory>,
         activation: crate::foreground::ForegroundActivation,
     ) -> Result<Self, RuntimeCoordinatorError> {
-        Self::open_with_activation_and_generation(database_path, factory, activation, None)
-    }
-
-    /// [`Self::open_with_activation`] with the generation decided by the caller.
-    ///
-    /// A managed daemon must use the generation its guardian named, because every
-    /// authority frame the guardian sends carries that name: a daemon that invented
-    /// its own would refuse the first `Install` as a stale attempt, and the whole
-    /// managed foreground contract would be unreachable while looking merely "not
-    /// supported". Embedded daemons pass `None` and keep the per-process UUID.
-    pub fn open_with_activation_and_generation(
-        database_path: impl AsRef<Path>,
-        factory: Arc<dyn AgentWorkerFactory>,
-        activation: crate::foreground::ForegroundActivation,
-        generation: Option<String>,
-    ) -> Result<Self, RuntimeCoordinatorError> {
         let mut repository = RuntimeRepository::open(database_path)?;
         // Provider-turn leases are process-local. A restarted daemon must not
         // count an abandoned request against the new process's capacity.
@@ -646,11 +570,10 @@ impl RuntimeCoordinator {
         // generation are recorded in `root_owners` for explanation, but never
         // authorize work here: a restart must not resurrect an identity whose
         // lease was already gone.
-        let generation = generation.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let generation = Uuid::new_v4().to_string();
         let resident_cursor = repository.admission_cursor("resident:global")?;
         let mut resource_coordinator =
             ResourceCoordinator::with_resident_capacity(factory.max_resident_subagents());
-        let foreground_bridge = Mutex::new(crate::ipc::ForegroundBridge::new(generation.clone()));
         if let Some(cursor) = resident_cursor {
             resource_coordinator.restore_admission_cursor(
                 "resident:global",
@@ -857,11 +780,6 @@ impl RuntimeCoordinator {
             ),
             generation,
             stop_sequence: AtomicU64::new(0),
-            foreground_bridge,
-            attach_authority: Mutex::new(
-                yi_agent_lifecycle::authorization::AttachAuthority::Unmanaged,
-            ),
-            managed_authorizations: Mutex::new(None),
         })
     }
 
@@ -924,11 +842,8 @@ impl RuntimeCoordinator {
     /// NULL`, a cwd or a managed classification is exactly what this feature
     /// removes.
     ///
-    /// `root_id` is the managed-attach case: the guardian authorized one specific
-    /// root, the bridge installed authority for it, and the driver bind later
-    /// compares the attached root against that authorization. The identity has to be
-    /// the same one, so the daemon may not mint its own here. `None` is the ordinary
-    /// unmanaged path.
+    /// `root_id` lets a caller pin the identity; every embedded path passes `None`
+    /// and lets the daemon mint its own.
     fn create_session_root(
         &self,
         objective: String,
@@ -1034,46 +949,16 @@ impl RuntimeCoordinator {
         idempotency_key: &str,
         requested_workspace: &Path,
         extra_roots: &[String],
-        client_run_id: Option<&str>,
+        // Kept in the signature so the IPC request shape and every caller stay
+        // unchanged; nothing in the store attributes an attach by a client run id
+        // any more, because there is no guardian to vouch for one.
+        _client_run_id: Option<&str>,
     ) -> Result<AttachedApplicationRoot, RuntimeCoordinatorError> {
         let _attach_guard = lock_unpoisoned(&self.application_root_attach_lock);
         self.ensure_admitting()?;
-        // On a managed daemon the presented key *is* the guardian's capability for a
-        // conversation root, so this both authenticates the attach and names its
-        // owner. The client id is then read from the verified binding, never from the
-        // request: a caller that could fill in "who I am" would be naming an owner it
-        // does not speak for, which is the exact confusion this gate exists to
-        // prevent. A project attach carries no such capability and is attributed from
-        // the client it names instead -- see `authorize_attach_key`.
-        //
-        // On an unmanaged daemon (CLI, tests, `daemon serve`) nothing changes: the
-        // key is the app-server's own idempotency key and the owner is that key.
-        let owner_kind = self.authorize_attach_key(idempotency_key, client_run_id)?;
-        let owner = owner_kind.client(idempotency_key);
-        // Which project a capability belongs to is a question about the *intent* the
-        // guardian reserved, not about the root id. A root id is a daemon identity
-        // (the guardian derives it as a digest of scope and thread key), so treating
-        // it as a path would refuse every managed attach whose id does not happen to
-        // spell the directory -- and would accept one whose id happens to spell a
-        // different directory that shares the string.
-        if let Some(authorization) = owner_kind.authorized_root() {
-            let reserved = self.with_foreground_bridge(|bridge| {
-                bridge
-                    .reservation_workspace_for(&authorization.root_id)
-                    .map(std::path::Path::to_path_buf)
-            });
-            if let Some(reserved) = reserved
-                && !same_path(&reserved, requested_workspace)
-            {
-                // The capability was issued for another project: attaching it would be
-                // work in the wrong runtime, under an owner that never asked for it.
-                return Err(RuntimeCoordinatorError::AdmissionClosed(format!(
-                    "root authorization is for {} but this attach requested {}",
-                    reserved.display(),
-                    requested_workspace.display()
-                )));
-            }
-        }
+        // The key is the app-server's own idempotency key and the owner is that key:
+        // there is no guardian to authenticate a capability against.
+        let owner = idempotency_key.to_string();
         self.ensure_owner_open(&owner)?;
         if idempotency_key.trim().is_empty() {
             return Err(RuntimeCoordinatorError::Supervisor(
@@ -1090,38 +975,12 @@ impl RuntimeCoordinator {
             })?;
         // A root never provisions a worktree: it runs in the project directory.
         let root_mode = ChildWriteMode::ReadOnly;
-        let existing = {
-            let repository = lock_unpoisoned(&self.repository);
-            match repository.application_root_attachment(idempotency_key)? {
-                Some(attachment) => Some(attachment),
-                // A managed capability is per (generation, client, root) and changes
-                // whenever the App or the daemon restarts, while the root id is
-                // derived from the scope and thread key and deliberately does not.
-                // The presented key has already been authorized for that exact root
-                // above, so this looks up the *row* the authorized root already owns
-                // rather than trusting any caller-chosen identity.
-                None => match owner_kind.authorized_root() {
-                    Some(authorization) => repository.application_root_attachment_for_root(
-                        &authorization
-                            .root_id
-                            .parse::<yi_agent_core::TaskId>()
-                            .map_err(|_| {
-                                RuntimeCoordinatorError::AdmissionClosed(
-                                    "root authorization names a root id the daemon cannot parse"
-                                        .into(),
-                                )
-                            })?,
-                    )?,
-                    None => None,
-                },
-            }
-        };
+        let existing =
+            lock_unpoisoned(&self.repository).application_root_attachment(idempotency_key)?;
         if let Some(existing) = existing {
-            // Every durable write below belongs to the row that *created* the root.
-            // Its key is not necessarily the key this attach presented: a reconnect
-            // names the same root through a new capability, and using that one for a
-            // detach or for a legacy fallback capability would address a row that
-            // does not exist.
+            // Every durable write below belongs to the row that *created* the root,
+            // so the key is read back from the row rather than assumed to be the one
+            // this attach presented.
             let attachment_key = existing.idempotency_key.clone();
             // A root runs in place, so it keeps no workspace row: its project is
             // validated against the durable attachment record, and the in-place
@@ -1134,10 +993,6 @@ impl RuntimeCoordinator {
                 return Err(RuntimeCoordinatorError::Supervisor(
                     "application root workspace does not match its recorded repository".into(),
                 ));
-            }
-            if owner_kind.authorized_root().is_some() {
-                self.ensure_verified_root_can_rebind(&owner, &existing)
-                    .await?;
             }
             let workspace = service
                 .read_only_workspace(None, &existing.root_task_id)
@@ -1171,18 +1026,9 @@ impl RuntimeCoordinator {
                 .clone()
                 .unwrap_or_else(|| legacy_application_root_capability(&attachment_key));
             // Re-attaching in this generation re-establishes ownership: the root
-            // is that app's again, and a closed owner was refused above.
-            //
-            // A managed reconnect presents a capability the ledger verified for this
-            // same root, which is the one thing that may move ownership between
-            // clients. An unmanaged or project attach has no such proof and keeps
-            // the strict binding, so a guessed root id still cannot take a live
-            // session over.
-            if owner_kind.authorized_root().is_some() {
-                self.bind_verified_root(&owner, &existing.root_task_id.to_string())?;
-            } else {
-                self.bind_root(&owner, &existing.root_task_id.to_string())?;
-            }
+            // is that app's again, and a closed owner was refused above. The binding
+            // stays strict, so a guessed root id cannot take a live session over.
+            self.bind_root(&owner, &existing.root_task_id.to_string())?;
             return Ok(AttachedApplicationRoot {
                 session_id: existing.root_session_id,
                 root_task_id: existing.root_task_id,
@@ -1191,35 +1037,18 @@ impl RuntimeCoordinator {
             });
         }
 
-        // A conversation attach creates the root the guardian already authorized, not
-        // a fresh one: the install wrote authority for that id and the bridge's foreign
-        // key wants the task row to carry it. An unmanaged attach and a project attach
-        // both keep minting their own -- the latter was authorized as a connection, not
-        // for a particular root.
-        let authorized_root = owner_kind
-            .authorized_root()
-            .map(|authorization| authorization.root_id.parse::<yi_agent_core::TaskId>())
-            .transpose()
-            .map_err(|_| {
-                RuntimeCoordinatorError::AdmissionClosed(
-                    "root authorization names a root id the daemon cannot parse".into(),
-                )
-            })?;
         let capability = new_application_root_capability();
         let capability_digest = digest_hex(&capability);
         // An application root IS the session container: it owns delegation and
         // never runs a daemon worker (design §4.1). Chosen at creation so the
         // supervisor and the row agree from the first instant; the pending
         // activation objective is only a placeholder for the first turn.
-        //
-        // `authorized_root` is the managed case: when the guardian authorized a
-        // root, the container has to be created under exactly that id.
         let session_id = self.create_session_root(
             "TUI application root pending activation.".into(),
             root_mode,
             None,
             TaskRole::SessionContainer,
-            authorized_root,
+            None,
         )?;
         lock_unpoisoned(&self.application_root_workspace_services)
             .insert(session_id.clone(), service);
@@ -1276,22 +1105,6 @@ impl RuntimeCoordinator {
             &root_task_id,
             extra_roots.iter().map(PathBuf::from).collect(),
         );
-        // The root row exists now, so an install that had to defer its classification
-        // (the guardian authorizes before the attach creates the task) can be written.
-        // Only for a conversation attach: neither an unmanaged attach nor a project
-        // attach installed an authority for this root, and asking the bridge to
-        // classify one would be refused -- correctly so.
-        if owner_kind.authorized_root().is_some() {
-            self.with_foreground_bridge(|bridge| {
-                let mut repository = lock_unpoisoned(&self.repository);
-                bridge.classify_installed_root(&mut repository, &root_task_id.to_string())
-            })
-            .map_err(|error| {
-                RuntimeCoordinatorError::AdmissionClosed(format!(
-                    "the attached root could not be classified: {error:?}"
-                ))
-            })?;
-        }
         self.bind_root(&owner, &root_task_id.to_string())?;
         Ok(AttachedApplicationRoot {
             session_id,
@@ -2147,7 +1960,6 @@ impl RuntimeCoordinator {
                     // durable facts the settlement path reads.
                     self.ensure_root_dispatchable(&session_root)?;
                     Ok(crate::runtime::foreground::AdmissionStamp {
-                        root: session_root_key.clone(),
                         owner: admission_owner.clone(),
                         task: child.clone(),
                         attempt: attempt.id.clone(),
@@ -2583,7 +2395,7 @@ impl RuntimeCoordinator {
                 let root = supervisor.root_task_id().to_string();
                 let owner = lock_unpoisoned(&self.clients).owner_of(&root);
                 self.foreground_commit_gate
-                    .begin_root_start(task.clone(), root, owner)
+                    .begin_root_start(task.clone(), owner)
             }
         };
         let admitted_factory = crate::runtime::foreground::AdmittedWorkerFactory {
@@ -2788,10 +2600,9 @@ impl RuntimeCoordinator {
     /// boot has no supervisors yet (they are hydrated lazily when a host
     /// re-attaches), so the interrupted set has to come from the store.
     ///
-    /// Managed roots are skipped. Their admission is closed at boot and only a
-    /// fresh authorization reopens it, so a project connection that comes back
-    /// will re-attach; treating every heartbeat as "interrupted" would churn
-    /// conversations that are merely idle.
+    /// Only parked execution descendants are touched: the query selects
+    /// `recovery_required` tasks below a root, so a conversation container that is
+    /// merely idle is never mistaken for an interrupted child and churned.
     ///
     /// Never fails: this runs during startup, and refusing to boot because one
     /// child could not be tidied would be a worse outcome than a daemon that
@@ -4161,255 +3972,10 @@ impl RuntimeCoordinator {
         &self.generation
     }
 
-    /// Binds a root (session) to the client that attached it.
-    ///
-    /// The client id must come from the guardian's authenticated connection, not
-    /// from a field on the business RPC; that private channel is wired in a later
-    /// task, so this method only takes the already-verified id.
-    /// Installs the guardian's verifier, making this a managed daemon.
-    ///
-    /// Called once, before the business socket binds: an attach that raced the
-    /// handshake would otherwise be judged by the unmanaged default and admitted
-    /// with no authorization at all.
-    pub fn adopt_managed_authority(
-        &self,
-        ledger: yi_agent_lifecycle::authorization::AuthorizationLedger,
-    ) -> Result<(), String> {
-        // The ledger names the generation its capabilities are bound to. A daemon
-        // whose own generation differed would verify those capabilities and then
-        // refuse them at the first bind, so the mismatch is refused here -- at the one
-        // moment both values exist -- rather than surfacing as an unexplained
-        // `StaleAttempt` per request.
-        if ledger.daemon_instance_id() != self.generation {
-            return Err(format!(
-                "the guardian authorized generation {}, but this daemon is {}",
-                ledger.daemon_instance_id(),
-                self.generation
-            ));
-        }
-        *lock_unpoisoned(&self.managed_authorizations) = Some(ledger);
-        self.refresh_attach_authority();
-        Ok(())
-    }
-
-    /// Applies one authority update from the guardian.
-    pub fn apply_authority_update(
-        &self,
-        update: yi_agent_lifecycle::authorization::AuthorizationUpdate,
-    ) -> Result<(), String> {
-        let mut guard = lock_unpoisoned(&self.managed_authorizations);
-        let Some(ledger) = guard.as_mut() else {
-            return Err("this daemon has no guardian authority to update".to_string());
-        };
-        let revoked_client = match &update {
-            yi_agent_lifecycle::authorization::AuthorizationUpdate::RevokeClient {
-                client_run_id,
-            } => Some(client_run_id.clone()),
-            _ => None,
-        };
-        let result = ledger.apply(update);
-        drop(guard);
-        if result.is_ok()
-            && let Some(client) = revoked_client
-        {
-            self.close_client_admission(&client);
-        }
-        self.refresh_attach_authority();
-        result
-    }
-
-    /// Whether this daemon is supervised by a guardian.
-    pub fn is_managed(&self) -> bool {
-        lock_unpoisoned(&self.managed_authorizations).is_some()
-    }
-
-    /// Recomputes the client set the attach gate consults.
-    ///
-    /// Derived from the ledger rather than tracked separately: two views of "who is
-    /// authorized" would eventually disagree, and the disagreement would be an
-    /// attach admitted for a client whose authority was withdrawn.
-    ///
-    /// "Authorized" here means both things the guardian can vouch for: a client that
-    /// holds a root binding, and a client it registered a business lease for. The
-    /// second is what makes a *project* attach reachable at all -- the lease exists
-    /// before any conversation does, while a binding only appears once a conversation
-    /// asks for its root, so a gate reading bindings alone refuses every first attach.
-    fn refresh_attach_authority(&self) {
-        let managed = lock_unpoisoned(&self.managed_authorizations);
-        let authority = match managed.as_ref() {
-            None => yi_agent_lifecycle::authorization::AttachAuthority::Unmanaged,
-            Some(ledger) => yi_agent_lifecycle::authorization::AttachAuthority::Managed(
-                ledger.authorized_clients(),
-            ),
-        };
-        *lock_unpoisoned(&self.attach_authority) = authority;
-    }
-
-    /// Checks the presented key against the guardian's authority, when managed.
-    ///
-    /// An unmanaged daemon returns `Unmanaged` and the caller keeps its old
-    /// behaviour byte for byte. A managed one must resolve the key to a binding the
-    /// guardian minted: for a *conversation* root the key *is* the capability, so
-    /// resolving it and verifying it is the same act.
-    ///
-    /// A *project* attach is the exception, and it is why `client_run_id` is a
-    /// parameter rather than inferred. Its key is its own idempotency string
-    /// (`project:<pid>:<path>:<uuid>`) and resolves to nothing, by design: the
-    /// project attach only opens the connection a conversation will later attach
-    /// its own root over, so there is no per-conversation capability to present
-    /// yet. What it can name is the App run it speaks for, and the guardian does
-    /// vouch for App runs independently of any root -- it registers their business
-    /// lease and announces it on the lifeline (`ClientLeased`). So a key that
-    /// resolves to nothing is admitted only if the caller names such a client, and
-    /// the attach is then owned by that client rather than by an invented key.
-    ///
-    /// The client id arriving on the request is acceptable *here* and nowhere else:
-    /// this attach creates no authority of its own (`authorized_root()` stays
-    /// `None`), so the worst a caller gains by naming a client is a connection the
-    /// guardian already vouched for that client to open. Every operation that would
-    /// actually do work still demands a root authorization minted by the guardian
-    /// and delivered as a capability.
-    ///
-    /// Refusing instead (the previous behaviour) is what broke the desktop: the
-    /// first thing delegation setup does is the project attach, so failing it
-    /// meant no conversation ever got far enough to attach its own root.
-    fn authorize_attach_key(
-        &self,
-        idempotency_key: &str,
-        client_run_id: Option<&str>,
-    ) -> Result<AttachOwner, RuntimeCoordinatorError> {
-        let managed = lock_unpoisoned(&self.managed_authorizations);
-        let Some(ledger) = managed.as_ref() else {
-            return Ok(AttachOwner::Unmanaged);
-        };
-        // The capability path first: a key that names a binding is a conversation
-        // root and keeps the exact semantics it had. Only a key the ledger does not
-        // know can be the project attach.
-        match ledger.resolve(idempotency_key) {
-            Ok(authorization) => {
-                let authorization = authorization.clone();
-                ledger
-                    .verify(&authorization)
-                    .map_err(RuntimeCoordinatorError::AdmissionClosed)?;
-                Ok(AttachOwner::Authorized(Box::new(authorization)))
-            }
-            Err(reason) => {
-                // Keep the capability refusal for a caller that named no client:
-                // nothing identifies it, so it is exactly the unattributed attach
-                // this gate exists to refuse -- and with the message that says so.
-                let Some(client) = client_run_id else {
-                    return Err(RuntimeCoordinatorError::AdmissionClosed(reason));
-                };
-                // A managed daemon with no authorized client is not "open": the
-                // guardian exists and vouched for nobody, so there is no owner to
-                // attribute this attach to.
-                //
-                // The refusal is `AuthorityDenied`, not `AdmissionClosed`, because
-                // the two say different things to the caller. Admission is closed
-                // for a *root* that exists; this one is about whether the guardian
-                // has vouched for the caller *yet*. That distinction is load-bearing
-                // at startup: the shell registers a lease and pushes `ClientLeased`
-                // on the guardian's lifeline, while the sidecar attaches in parallel.
-                // A `ClientLeased` still in flight looks exactly like a client that
-                // was never authorized, and only the code can tell the client which
-                // one it is -- the daemon strips the message before the wire.
-                let authority = lock_unpoisoned(&self.attach_authority);
-                authority.admits(client).map_err(|reason| {
-                    RuntimeCoordinatorError::AuthorityDenied(format!(
-                        "{reason} (project attach for {client})"
-                    ))
-                })?;
-                Ok(AttachOwner::Project(client.to_string()))
-            }
-        }
-    }
-
     pub fn bind_root(&self, client: &str, root: &str) -> Result<(), RuntimeCoordinatorError> {
-        self.bind_root_with_authority(client, root, false)
-    }
-
-    /// A valid guardian capability authenticates the new client; it is not proof
-    /// that another client's execution has stopped. Admission of the old owner
-    /// must already be closed, and its registered executions must be settled.
-    /// The attach lock serializes reconnects; the closed old owner cannot race a
-    /// new spawn into the interval between this check and the binding write.
-    async fn ensure_verified_root_can_rebind(
-        &self,
-        client: &str,
-        attachment: &crate::repository::ApplicationRootAttachment,
-    ) -> Result<(), RuntimeCoordinatorError> {
-        let root = attachment.root_task_id.to_string();
-        {
-            let clients = lock_unpoisoned(&self.clients);
-            match clients.owner_of(&root) {
-                None => return Ok(()), // A new daemon generation hydrates below.
-                Some(owner) if owner == client => return Ok(()),
-                Some(owner) if !clients.is_closed(&owner) => {
-                    return Err(RuntimeCoordinatorError::AdmissionClosed(format!(
-                        "root {root} is still owned by an active client"
-                    )));
-                }
-                Some(_) => {}
-            }
-        }
-        let pending = self.foreground_commit_gate.snapshot_root(&root);
-        let mut outstanding = pending.starting.len() + pending.running.len();
-        let handle = self.supervisor(&attachment.root_session_id)?;
-        let supervisor = handle.lock().await;
-        outstanding += supervisor.worker_task_ids().count();
-        let tasks = supervisor.task_ids();
-        outstanding += tasks
-            .iter()
-            .filter(|task| {
-                **task != attachment.root_task_id
-                    && supervisor
-                        .task(task)
-                        .is_some_and(|task| !task.state().is_terminal())
-            })
-            .count();
-        // A terminal row is not a join certificate. Keep the old owner's
-        // unconfirmed executions in the stop set even after worker reconciliation.
-        outstanding += self
-            .unconfirmed_stops()
-            .iter()
-            .filter(|(task, _)| tasks.contains(task))
-            .count();
-        outstanding += self
-            .unproven_lease_tasks()
-            .iter()
-            .filter(|task| tasks.contains(task))
-            .count();
-        if outstanding != 0 {
-            return Err(RuntimeCoordinatorError::StopUnproven {
-                outstanding,
-                roots: vec![root],
-            });
-        }
-        Ok(())
-    }
-
-    /// Binds an authenticated, quiescent historical root to its new client.
-    /// Only managed attach calls this after its authorization and idle checks.
-    fn bind_verified_root(&self, client: &str, root: &str) -> Result<(), RuntimeCoordinatorError> {
-        self.bind_root_with_authority(client, root, true)
-    }
-
-    fn bind_root_with_authority(
-        &self,
-        client: &str,
-        root: &str,
-        takeover_authorized: bool,
-    ) -> Result<(), RuntimeCoordinatorError> {
-        let mut clients = lock_unpoisoned(&self.clients);
-        if takeover_authorized {
-            clients
-                .bind_verified_root(client, root, &self.generation)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
-        } else {
-            clients
-                .bind_root(client, root, &self.generation)
-                .map_err(RuntimeCoordinatorError::Supervisor)?;
-        }
+        lock_unpoisoned(&self.clients)
+            .bind_root(client, root, &self.generation)
+            .map_err(RuntimeCoordinatorError::Supervisor)?;
         let repository = lock_unpoisoned(&self.repository);
         crate::lifecycle::store::record_binding(
             &repository,
@@ -4522,350 +4088,6 @@ impl RuntimeCoordinator {
         clients
             .authorize(client, root, &self.generation)
             .map_err(RuntimeCoordinatorError::Supervisor)
-    }
-
-    /// Installs authority for one root through the private bridge's own frames.
-    ///
-    /// Test support only, and deliberately shaped like the real two-phase install: a
-    /// `Prepare` is answered by a `Challenge`, and only the `Authority(Install)` frame
-    /// commits the managed row. A fixture that wrote the authority table directly would
-    /// let the bridge's validation rot while its tests kept passing.
-    ///
-    /// The returned authorization is what the *guardian* would hand the host, capability
-    /// included, so a test presents exactly what a real caller presents.
-    /// Installs one root's authority through the bridge, as a guardian does.
-    ///
-    /// Test support only. The install is the only step that records the pair "this
-    /// root, this project", so a fixture that wants to prove the attach gate reads it
-    /// has to perform a real install.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn reserve_foreground_root_for_test(
-        &self,
-        root_id: &str,
-        client_run_id: &str,
-        scope_key: &str,
-        intent: yi_agent_lifecycle::foreground::RootBindIntent,
-        scope: yi_agent_lifecycle::foreground::RootAuthorityScope,
-    ) -> Result<(), RuntimeCoordinatorError> {
-        use yi_agent_lifecycle::foreground::{AuthorityMessage, AuthorityStamp, BridgeFrame};
-
-        let now = Instant::now();
-        let capability = format!("reserve-only-{}", Uuid::new_v4());
-        let authorization = yi_agent_lifecycle::types::RootAuthorization {
-            scope_key: scope_key.to_string(),
-            daemon_instance_id: self.generation.clone(),
-            client_run_id: client_run_id.to_string(),
-            root_id: root_id.to_string(),
-            capability: capability.clone(),
-        };
-        let stamp = AuthorityStamp {
-            scope_key: scope_key.to_string(),
-            generation: self.generation.clone(),
-            owner: client_run_id.to_string(),
-            root_id: root_id.to_string(),
-            binding_epoch: 1,
-            nonce: Uuid::new_v4().to_string(),
-            remaining_lease_ms: 30_000,
-            authority_scope: scope,
-            workspace: intent.workspace.clone(),
-        };
-        let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = lock_unpoisoned(&self.repository);
-            bridge.handle(
-                BridgeFrame::Authority(AuthorityMessage::Install {
-                    stamp,
-                    authorization: Box::new(authorization),
-                }),
-                &mut repository,
-                now,
-            )
-        });
-        match answer {
-            Some(BridgeFrame::Committed { .. }) => Ok(()),
-            other => Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                "the bridge refused the install: {other:?}"
-            ))),
-        }
-    }
-
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn install_foreground_authority_for_test(
-        &self,
-        root_id: &str,
-        client_run_id: &str,
-        intent: yi_agent_lifecycle::foreground::RootBindIntent,
-    ) -> Result<yi_agent_lifecycle::types::RootAuthorization, RuntimeCoordinatorError> {
-        use yi_agent_lifecycle::foreground::{
-            AuthorityMessage, AuthorityStamp, BridgeFrame, RootAuthorityScope,
-        };
-
-        let authorization = yi_agent_lifecycle::types::RootAuthorization {
-            scope_key: "test-scope".into(),
-            daemon_instance_id: self.generation.clone(),
-            client_run_id: client_run_id.to_string(),
-            root_id: root_id.to_string(),
-            capability: format!("cap-{}-{root_id}", Uuid::new_v4()),
-        };
-        let stamp = AuthorityStamp {
-            scope_key: "test-scope".into(),
-            generation: self.generation.clone(),
-            owner: client_run_id.to_string(),
-            root_id: root_id.to_string(),
-            binding_epoch: 1,
-            nonce: Uuid::new_v4().to_string(),
-            remaining_lease_ms: 30_000,
-            authority_scope: RootAuthorityScope::Business,
-            workspace: intent.workspace.clone(),
-        };
-        let now = Instant::now();
-        let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = lock_unpoisoned(&self.repository);
-            bridge.handle(
-                BridgeFrame::Authority(AuthorityMessage::Install {
-                    stamp,
-                    authorization: Box::new(authorization.clone()),
-                }),
-                &mut repository,
-                now,
-            )
-        });
-        if let Some(BridgeFrame::Denied { code, .. }) = answer {
-            return Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                "the install was refused: {code:?}"
-            )));
-        }
-        Ok(authorization)
-    }
-
-    /// Installs one already-minted authorization through the bridge, as the guardian
-    /// does before the host's attach.
-    ///
-    /// Test support only. The difference from
-    /// [`Self::install_foreground_authority_for_test`] is the capability: this one
-    /// installs the secret the caller will present, so a fixture can follow the real
-    /// order -- mint, install, attach -- without inventing a second secret.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn install_given_authorization_for_test(
-        &self,
-        authorization: &yi_agent_lifecycle::types::RootAuthorization,
-        intent: yi_agent_lifecycle::foreground::RootBindIntent,
-    ) -> Result<(), RuntimeCoordinatorError> {
-        use yi_agent_lifecycle::foreground::{
-            AuthorityMessage, AuthorityStamp, BridgeFrame, RootAuthorityScope,
-        };
-
-        let now = Instant::now();
-        let stamp = AuthorityStamp {
-            scope_key: authorization.scope_key.clone(),
-            generation: self.generation.clone(),
-            owner: authorization.client_run_id.clone(),
-            root_id: authorization.root_id.clone(),
-            binding_epoch: 1,
-            nonce: Uuid::new_v4().to_string(),
-            remaining_lease_ms: 30_000,
-            authority_scope: RootAuthorityScope::Business,
-            workspace: intent.workspace.clone(),
-        };
-        let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = lock_unpoisoned(&self.repository);
-            bridge.handle(
-                BridgeFrame::Authority(AuthorityMessage::Install {
-                    stamp,
-                    authorization: Box::new(authorization.clone()),
-                }),
-                &mut repository,
-                now,
-            )
-        });
-        match answer {
-            Some(BridgeFrame::Committed { .. }) => Ok(()),
-            Some(BridgeFrame::Denied { code, .. }) => {
-                Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                    "the install was refused: {code:?}"
-                )))
-            }
-            other => Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                "the bridge gave an unexpected answer to an install: {other:?}"
-            ))),
-        }
-    }
-
-    /// Authorizes, installs and attaches one managed conversation root.
-    ///
-    /// The steps are the production ones and in the production order -- prepare,
-    /// challenge, install, then attach -- so the fixture exercises the reservation,
-    /// the install commit and the attach gate together. The root id is a digest of
-    /// scope and thread key, exactly as the guardian derives it, which is what makes
-    /// the fixture able to catch a gate that mistakes the id for a directory.
-    ///
-    /// Test hook only: a production entry point that minted authority from a thread
-    /// key would be the "guess the thread key" bypass the spec forbids.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    /// Authorizes, installs and attaches one managed conversation root.
-    ///
-    /// The steps are the production ones and in the production order -- authorize,
-    /// install, then attach -- so the fixture exercises the install commit and the
-    /// attach gate together. The root id is a digest of scope and thread key, exactly
-    /// as the guardian derives it, which is what makes the fixture able to catch a
-    /// gate that mistakes the id for a directory.
-    ///
-    /// Test hook only: a production entry point that minted authority from a thread
-    /// key would be the "guess the thread key" bypass the spec forbids.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn admit_managed_root_for_test(
-        &self,
-        thread_key: &str,
-        workspace: &std::path::Path,
-        client_run_id: &str,
-    ) -> Result<yi_agent_lifecycle::types::RootAuthorization, RuntimeCoordinatorError> {
-        use sha2::{Digest as _, Sha256};
-        use yi_agent_lifecycle::foreground::{
-            AuthorityMessage, AuthorityStamp, BridgeFrame, RootAuthorityScope, RootBindIntent,
-        };
-
-        // The same derivation the guardian uses, down to the rendering: 16 digest bytes
-        // as a canonical UUID. The rendering is not cosmetic -- the daemon parses a root
-        // id as a task id, so a bare-hex digest would be refused as a corrupt binding
-        // and this fixture would be testing a shape no deployment produces.
-        let mut hasher = Sha256::new();
-        hasher.update(b"test-scope");
-        hasher.update([0u8]);
-        hasher.update(thread_key.as_bytes());
-        let digest = hasher.finalize();
-        let mut bytes = [0u8; 16];
-        bytes.copy_from_slice(&digest[..16]);
-        let root_id = Uuid::from_bytes(bytes).to_string();
-
-        let intent = RootBindIntent {
-            operation_id: format!("managed-root:{thread_key}"),
-            thread_key: thread_key.to_string(),
-            workspace: workspace.to_path_buf(),
-            extra_roots: Vec::new(),
-            previous_root_capability: None,
-        };
-        let authorization = yi_agent_lifecycle::types::RootAuthorization {
-            scope_key: "test-scope".into(),
-            daemon_instance_id: self.generation.clone(),
-            client_run_id: client_run_id.to_string(),
-            root_id: root_id.clone(),
-            capability: format!("cap-{}-{}", Uuid::new_v4(), root_id),
-        };
-        let stamp = AuthorityStamp {
-            scope_key: "test-scope".into(),
-            generation: self.generation.clone(),
-            owner: client_run_id.to_string(),
-            root_id,
-            binding_epoch: 1,
-            nonce: Uuid::new_v4().to_string(),
-            remaining_lease_ms: 30_000,
-            authority_scope: RootAuthorityScope::Business,
-            workspace: intent.workspace.clone(),
-        };
-        let now = Instant::now();
-        let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = lock_unpoisoned(&self.repository);
-            bridge.handle(
-                BridgeFrame::Authority(AuthorityMessage::Install {
-                    stamp,
-                    authorization: Box::new(authorization.clone()),
-                }),
-                &mut repository,
-                now,
-            )
-        });
-        if let Some(BridgeFrame::Denied { code, .. }) = answer {
-            return Err(RuntimeCoordinatorError::AuthorityDenied(format!(
-                "the install was refused: {code:?}"
-            )));
-        }
-        Ok(authorization)
-    }
-
-    /// Serves one frame from the guardian's private authority bridge.
-    ///
-    /// This is the production half that was missing: `ForegroundBridge::handle` existed
-    /// and was only ever called from test hooks, so a real daemon never installed any
-    /// authority and every managed root would have been refused at its first bind.
-    ///
-    /// Holds the bridge lock and then the repository lock, in that order, for the whole
-    /// frame. That order is the daemon's single rule for these two; the reverse order
-    /// somewhere else would be a deadlock that only a concurrent install plus attach
-    /// would ever surface.
-    pub fn serve_bridge_frame(
-        &self,
-        frame: yi_agent_lifecycle::foreground::BridgeFrame,
-    ) -> Option<yi_agent_lifecycle::foreground::BridgeFrame> {
-        use yi_agent_lifecycle::foreground::BridgeFrame;
-        let now = Instant::now();
-        // Kept so a committed install can also teach the *attach* gate. The
-        // daemon has two views of authority and only one of them was being
-        // written here: the bridge table learns from the private exchange, the
-        // attach ledger learns from the lifeline. Those arrive over different
-        // sockets, so relying on the lifeline alone would let a client attach
-        // in the window after the guardian answered and before the frame was
-        // consumed -- and the guardian answers only after this call returns.
-        let install = match &frame {
-            BridgeFrame::Authority(yi_agent_lifecycle::foreground::AuthorityMessage::Install {
-                authorization,
-                stamp,
-            }) => Some((authorization.clone(), stamp.root_id.clone())),
-            _ => None,
-        };
-        let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = lock_unpoisoned(&self.repository);
-            bridge.handle(frame, &mut repository, now)
-        });
-        // The bridge's `Install` is the authority the daemon commits; the attach
-        // gate reads a different table fed by the lifeline. Those two sockets
-        // are independent, so a client could attach in the window between the
-        // committed answer and the lifeline frame being consumed. Recording the
-        // binding here closes that window: the guardian only answers after this
-        // call returns.
-        let installed = match (&answer, install) {
-            (Some(BridgeFrame::Committed { root_id, .. }), Some((authorization, installed)))
-                if root_id == &installed =>
-            {
-                Some((authorization, root_id.clone()))
-            }
-            _ => None,
-        };
-        if let Some((authorization, _)) = installed {
-            // Best effort on purpose: an unmanaged daemon has no ledger, and a
-            // refused update is already a refusal the guardian will see. Making
-            // this fatal would turn a bookkeeping failure into a lost install.
-            let _ = self.apply_authority_update(
-                yi_agent_lifecycle::authorization::AuthorizationUpdate::Bind(authorization),
-            );
-        }
-        answer
-    }
-
-    /// Notes that a new bridge connection was accepted.
-    ///
-    /// Notes that a new guardian bridge was accepted, reopening admission so the
-    /// guardian can re-install whatever roots it still vouches for.
-    pub fn bridge_reconnected(&self) {
-        self.with_foreground_bridge(|bridge| bridge.bridge_reconnected());
-    }
-
-    /// Notes that the bridge reached EOF, closing admission for managed roots.
-    ///
-    /// Closing is one-way on purpose: a crashed guardian is not a decision to revoke,
-    /// so persisted classifications stay intact, but nothing new is admitted either.
-    pub fn bridge_closed(&self) {
-        self.with_foreground_bridge(|bridge| bridge.bridge_eof());
-    }
-
-    /// Runs `f` against the private authority bridge.
-    ///
-    /// One accessor so the socket loop and the business handlers share the table: a
-    /// second copy would let an install and a bind disagree about who owns a root.
-    pub(crate) fn with_foreground_bridge<R>(
-        &self,
-        f: impl FnOnce(&mut crate::ipc::ForegroundBridge) -> R,
-    ) -> R {
-        let mut bridge = lock_unpoisoned(&self.foreground_bridge);
-        f(&mut bridge)
     }
 
     /// Closes one client's admission and returns the roots it owned.
@@ -6683,27 +5905,4 @@ fn truncate_diff(diff: String) -> String {
     let mut truncated = diff[..boundary].to_owned();
     truncated.push_str("\n... diff truncated\n");
     truncated
-}
-
-/// Whether a root authorization names this workspace.
-///
-/// Whether two spellings name one project directory.
-///
-/// Canonicalised when both paths resolve, because the shell records the project as
-/// it sees it while the sidecar derives the same directory from its own invocation:
-/// `/p`, `/p/` and a symlinked alias are one root. Falls back to a textual
-/// comparison when a path does not resolve, rather than claiming a mismatch it
-/// cannot prove.
-///
-/// This compares *directories*, never root ids. `same_root` used to be called with a
-/// root id as its first argument, which silently made the check's answer depend on
-/// whether the id happened to look like a path.
-fn same_path(reserved: &std::path::Path, requested: &std::path::Path) -> bool {
-    match (
-        std::fs::canonicalize(reserved),
-        std::fs::canonicalize(requested),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => reserved == requested,
-    }
 }

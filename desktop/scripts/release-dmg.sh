@@ -96,21 +96,25 @@ DMG_TARGET_DIR="$(cargo metadata --manifest-path "$HERE/src-tauri/Cargo.toml" \
   | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 [ -n "$DMG_TARGET_DIR" ] || DMG_TARGET_DIR="$HERE/src-tauri/target"
 
-# 4a-0. finalize：**必须在生成 dmg 之前**。清单记录 sidecar 签名后的 digest，
-#       而打包器会把 .app 快照进 dmg；先打 dmg 再 finalize 等于发布一个
-#       清单缺失或 digest 对不上的产物。finalize 内部按 sidecar → 写清单 →
-#       外层 app → verify 的顺序签，且禁止 --deep（它会重签 sidecar，把刚
-#       写下的 digest 作废）。
+# 4a-0. 签名：**必须在生成 dmg 之前**。打包器会把 .app 快照进 dmg，先打 dmg
+#       再签等于发布一个签名被后续改动破坏的产物。顺序与 CLAUDE.md 一致：
+#       先签 sidecar（字节定稿）→ 若存在再签桌面壳 → 签外层 app → verify，
+#       全程不用 --deep（它会重签嵌套二进制，与实际签名顺序语义不一致）。
 APP_BUNDLE="$DMG_TARGET_DIR/release/bundle/macos/yi-agent.app"
 if [ ! -d "$APP_BUNDLE" ]; then
   echo "ERROR: 未找到 tauri 产出的 .app（${APP_BUNDLE}）" >&2
   ls -l "$DMG_TARGET_DIR/release/bundle/macos/" >&2 || true
   exit 1
 fi
-log "finalize 运行时清单并重签"
-bash "$HERE/scripts/finalize-runtime-bundle.sh" "$APP_BUNDLE"
+log "重签 bundle"
+codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/yi-agent"
+if [ -f "$APP_BUNDLE/Contents/MacOS/desktop" ]; then
+  codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/desktop"
+fi
+codesign --force --sign - "$APP_BUNDLE"
+codesign --verify --strict "$APP_BUNDLE"
 
-log "从 finalize 后的 .app 生成 dmg"
+log "从签名后的 .app 生成 dmg"
 rm -f "$DMG_TARGET_DIR/release/bundle/dmg/$ART"
 mkdir -p "$DMG_TARGET_DIR/release/bundle/dmg"
 hdiutil create -volname "yi-agent" -srcfolder "$APP_BUNDLE" \

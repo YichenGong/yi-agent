@@ -428,8 +428,6 @@ async fn unknown_method_returns_method_not_found() {
         ("agent/trace/read", Domain::Agent),
         ("agent/trace/unwatch", Domain::Agent),
         ("agent/trace/watch", Domain::Agent),
-        // ---- Runtime（只读运行时状态） ----
-        ("runtime/status", Domain::Runtime),
     ] {
         assert_eq!(
             domain_for(method),
@@ -585,8 +583,6 @@ async fn eof_exits_gracefully() {
             kanban_gate: Arc::new(|| false),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
-            managed: Arc::new(StdMutex::new(None)),
-            bringup: Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
             models_path: PathBuf::new(),
             websearch_path: PathBuf::new(),
             settings_path: PathBuf::new(),
@@ -597,7 +593,6 @@ async fn eof_exits_gracefully() {
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
             skills_home: PathBuf::new(),
-            instance_home: PathBuf::new(),
             remote_dir: PathBuf::new(),
             // 旁支宿主资源必须落在隔离目录:空 remote_dir + None 会让 serve()
             // 把 side-conversations/ 建到当前工作目录(源码树)。
@@ -683,8 +678,6 @@ async fn oversized_frame_returns_err() {
             kanban_gate: Arc::new(|| false),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
-            managed: Arc::new(StdMutex::new(None)),
-            bringup: Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
             models_path: PathBuf::new(),
             websearch_path: PathBuf::new(),
             settings_path: PathBuf::new(),
@@ -695,7 +688,6 @@ async fn oversized_frame_returns_err() {
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
             skills_home: PathBuf::new(),
-            instance_home: PathBuf::new(),
             remote_dir: PathBuf::new(),
             // 旁支宿主资源必须落在隔离目录:空 remote_dir + None 会让 serve()
             // 把 side-conversations/ 建到当前工作目录(源码树)。
@@ -3340,34 +3332,6 @@ async fn a_degraded_conversation_announces_the_attach_cause() {
         "the caller has to be able to tell a draining generation from a broken \
          project, or the only advice anyone can give is 'retry', which cannot work: \
          {reason}"
-    );
-}
-
-/// Forwarding the cause must not forward a credential.
-///
-/// The delegation warning forwards `tooling_error` verbatim, and its `Daemon` arm
-/// can contain the daemon's own rendering of a refusal. `RootAuthorization` is the
-/// one value on this path that carries a live capability, and its `Debug` is
-/// hand-written to print `<redacted>`. This test pins that the hand-written `Debug`
-/// is what an operator (and therefore that notification) actually sees -- if it
-/// were ever replaced by a derive, the capability would start travelling to the UI.
-#[test]
-fn a_forwarded_cause_never_carries_the_capability() {
-    let authorization = yi_agent_lifecycle::types::RootAuthorization {
-        scope_key: "scope-1".into(),
-        daemon_instance_id: "daemon-1".into(),
-        client_run_id: "client-1".into(),
-        root_id: "root-1".into(),
-        capability: "rootcap1:super-secret-material".into(),
-    };
-    let rendered = format!("{authorization:?}");
-    assert!(
-        !rendered.contains("super-secret-material"),
-        "the capability must stay redacted in any diagnostic that can reach the UI: {rendered}"
-    );
-    assert!(
-        rendered.contains("root-1"),
-        "redaction must not cost the fields that make the message useful: {rendered}"
     );
 }
 

@@ -2,6 +2,9 @@
 //!
 //! 一份逻辑、两个宿主：常驻 watchman（launchd 托管）与 app-server 内循环都调它。
 //! 幂等——daemon 已应答就什么都不做；daemon 自身有独占锁，重复探测/拉起不会双起。
+//!
+//! 这里没有「托管 / 内嵌」之分：运行时只剩内嵌这一条路，本进程自己拥有 daemon，
+//! 不会有人替它起一个与它抢同一个 socket 的第二个。
 
 use std::path::{Path, PathBuf};
 
@@ -46,161 +49,38 @@ pub fn ensure_daemons_with(
     started
 }
 
-/// Whether a *managed* instance may still start daemons nobody asked for.
-///
-/// The resident registration is *configuration*: it records that a project wants a
-/// daemon when a frontend is around. It is not an instruction to keep one alive
-/// with no frontend at all. Once an instance has migrated to the managed runtime,
-/// "no client" must mean "no daemon", so the managed unattended starters consult
-/// this.
-///
-/// Two markers mean two different things and both stop the managed loop. Retired is
-/// the finished migration; frozen is a migration that is running now, or one that
-/// failed and is waiting for the user. A failed migration must not quietly reopen
-/// the unattended path while an operator still has to look at the machine.
-///
-/// This is a *managed-mode* answer. An embedded caller owns its own daemon and never
-/// migrated anywhere, so it does not consult this: a used-to-be-managed machine still
-/// carries `~/.yi-agent/` with the marker in it, and honouring the marker there would
-/// permanently disable embedded supervision on the very machines being downgraded.
-pub fn may_start_unattended(instance_home: &Path) -> bool {
-    !crate::lifecycle::retirement::is_retired(instance_home)
-        && !crate::lifecycle::retirement::is_frozen(instance_home)
-}
+/// How long one unattended tick may run before giving up.
+const DEFAULT_TICK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long this tick will wait for a migration before standing down.
+/// The unattended loop for the process that owns its daemon.
 ///
-/// Short on purpose: a migration is about to stop the very daemons this loop would
-/// start, so waiting is pointless once it is already running. What the wait buys is
-/// the *drain* -- a tick that got the gate first finishes its `ensure` before the
-/// migration stops anything, instead of a daemon appearing in the middle of a stop.
-const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// The unattended loop for a caller that keeps owning its daemon (embedded).
+/// Reads the registration and ensures each project has a daemon within
+/// [`DEFAULT_TICK_BUDGET`].
 ///
-/// Reads the registration and ensures each project has a daemon. Returns `None` when
-/// the loop must stand down, which is deliberately distinct from `Some(0)` (nothing
-/// registered): the first means "this is not my job any more", the second means "my
-/// job found no work". Collapsing them would make a stopped loop look like an idle one
-/// and keep sleeping forever.
-///
-/// An embedded caller ignores any leftover managed `retirement` / `freeze` marker by
-/// design in Phase 1: those markers describe the managed runtime, and an embedded
-/// frontend never moved to it. A machine upgraded (or downgraded) from Managed mode
-/// keeps `~/.yi-agent/` with the marker on disk; honouring it here would stop embedded
-/// kanban/resident supervision forever. The `ensure` still happens under the instance
-/// migration gate -- that is a concurrency guard, not a marker -- so a migration that
-/// is actively stopping daemons still drains against this tick.
-pub fn once_unattended(
-    instance_home: &Path,
-    resident_dir: &Path,
-    ensure: &mut dyn FnMut(&[PathBuf]),
-) -> Option<usize> {
-    once_unattended_as(instance_home, resident_dir, true, ensure)
-}
-
-/// [`once_unattended`] with the caller's own declaration of whether it is a
-/// *managed* frontend.
-///
-/// A managed frontend must not start daemons here at all, and the retirement
-/// marker cannot express that: the marker means "this instance finished moving to
-/// the managed runtime", while a *fresh* instance has no marker and is already
-/// managed by declaration. Conflating the two is what let a managed App start an
-/// embedded `daemon serve` beside the guardian's daemon. Both bind the same
-/// socket, so the guardian's daemon loses the race and dies -- and a dead managed
-/// daemon means the project never becomes `managedReady`, so every conversation
-/// runs without delegation.
-///
-/// `embedded` is passed in rather than read from a process global so the two
-/// branches stay testable in one test binary; the process owner (the app-server)
-/// already knows the answer from its own bring-up policy.
-///
-/// The two branches do not consult the legacy markers at all: `embedded = false`
-/// stands down unconditionally (a managed frontend never starts daemons here, fresh
-/// or retired alike), and `embedded = true` never asks whether it is allowed, so a
-/// machine that used to run Managed mode keeps its embedded supervision. The markers
-/// remain a managed-mode concept, read by [`may_start_unattended`]; this loop does
-/// not consult them on either arm. See [`once_unattended_within`] for the reasoning.
-pub fn once_unattended_as(
-    instance_home: &Path,
-    resident_dir: &Path,
-    embedded: bool,
-    ensure: &mut dyn FnMut(&[PathBuf]),
-) -> Option<usize> {
+/// Only the embedded track remains: the registration is *configuration* ("this
+/// project wants a daemon when a frontend is around"), and this process is that
+/// frontend.
+pub fn once_unattended(resident_dir: &Path, ensure: &mut dyn FnMut(&[PathBuf])) -> usize {
     once_unattended_within(
-        instance_home,
         resident_dir,
-        embedded,
-        &yi_agent_lifecycle::deadline::Deadline::after(GATE_WAIT),
+        &yi_agent_lifecycle::deadline::Deadline::after(DEFAULT_TICK_BUDGET),
         ensure,
     )
 }
 
-/// [`once_unattended_as`] against a caller-supplied budget.
+/// [`once_unattended`] against a caller-supplied budget.
 ///
-/// `embedded == false` (a managed frontend) stands down unconditionally before doing
-/// anything -- before reading any marker: it must not start a second daemon beside
-/// the guardian's. A *fresh* managed instance carries no marker at all, so the
-/// markers could never be the reason this arm stands down.
-///
-/// `embedded == true` never consults the markers either: they are a managed-mode
-/// concept, and an embedded loop that never migrated must keep supervising its hosts
-/// even after a Managed-mode retirement left a marker behind. Neither arm reads them,
-/// so this loop has no marker check to skip -- it simply has none. It still acquires
-/// the migration gate (a concurrency guard, not a marker) and still honours the
-/// budget.
-///
-/// The budget matters because this whole tick runs *under* the instance gate: a
-/// tick whose budget is spent before it acquires the gate must not go on to start
-/// daemons, or the gate is held for work the caller already gave up on. The check
-/// is inside the gate so the answer cannot change between check and use.
+/// A tick whose budget is already spent must not start daemons: starting work
+/// after the caller gave up would spend time nobody is waiting for.
 pub fn once_unattended_within(
-    instance_home: &Path,
     resident_dir: &Path,
-    embedded: bool,
     budget: &yi_agent_lifecycle::deadline::Deadline,
     ensure: &mut dyn FnMut(&[PathBuf]),
-) -> Option<usize> {
-    if !embedded {
-        // A managed frontend never starts daemons here -- fresh or retired alike:
-        // the guardian owns the daemon, and a second one would race it for the same
-        // socket. The legacy retirement/freeze markers are a managed-mode concept and
-        // are consulted by `may_start_unattended`, whose remaining caller is the
-        // app-server driver tick; this loop does not need them.
-        return None;
+) -> usize {
+    if budget.is_expired() {
+        return 0;
     }
-    // Deliberately *no* marker check for an embedded caller. The retirement marker
-    // is a managed-mode statement -- "this instance finished moving to the guardian"
-    // -- and an embedded frontend never moved anywhere; it owns its daemon. A machine
-    // upgraded from Managed mode still carries `~/.yi-agent/` with that marker on
-    // disk, so consulting it here would permanently disable embedded kanban/resident
-    // supervision on exactly those machines. The gate below is still acquired: it is
-    // a concurrency guard against a migration stopping daemons right now, not a
-    // marker, and that race remains real in Phase 1.
-    let deadline = budget.clone();
-    let gate = match crate::lifecycle::migration_operation::RetirementGate::acquire(
-        instance_home,
-        deadline.clone(),
-    ) {
-        Ok(gate) => gate,
-        // A migration holds the gate: it is either stopping daemons right now or
-        // about to. Starting one here would be the resurrection this is meant to
-        // prevent, so this tick does nothing. The next tick retries the gate.
-        Err(_) => return None,
-    };
-    // The budget is re-read under the gate. Waiting for a migration may have spent
-    // all of it, and starting daemons now would be work nobody is waiting for --
-    // while still holding the gate.
-    //
-    // Only a *count* of registrations is reported in that case: nothing was
-    // ensured, and `None` would wrongly tell the caller to stand down for good.
-    let count = if deadline.is_expired() {
-        0
-    } else {
-        once(resident_dir, ensure)
-    };
-    drop(gate);
-    Some(count)
+    once(resident_dir, ensure)
 }
 
 /// 读通用登记并交给 `ensure`；返回登记项目数。CLI 与 app-server 共用这一份，
@@ -216,49 +96,12 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// 迁移后的实例不得再被「登记表里还有项目」驱动起 daemon。
-    ///
-    /// 登记是配置，不是无人值守的授权；把两者等同起来就是 spec 反对的
-    /// 「旧自愈源继续复活 daemon」。
-    ///
-    /// What this pins is the *managed* branch (`embedded = false`) standing down on a
-    /// retired instance, plus the fact that the retirement marker still answers "no"
-    /// for `may_start_unattended` (whose remaining caller is the app-server driver
-    /// tick, not this loop). Note the managed branch stands down unconditionally: it
-    /// would return `None` on this retired instance with or without a marker, and
-    /// `a_managed_frontend_starts_nothing_unattended` proves the fresh half.
-    #[test]
-    fn a_retired_instance_starts_nothing_unattended() {
-        let instance = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            yi_agent_store::resident::registry_path(dir.path()),
-            "{\"projects\":[]}",
-        )
-        .unwrap();
-        crate::lifecycle::retirement::retire(instance.path(), "managed runtime took over").unwrap();
-        // The marker still answers "no" for `may_start_unattended`; this loop no
-        // longer consults it on either arm.
-        assert!(!may_start_unattended(instance.path()));
-        let seen = RefCell::new(Vec::new());
-
-        let outcome = once_unattended_as(instance.path(), dir.path(), false, &mut |projects| {
-            seen.borrow_mut().push(projects.len());
-        });
-
-        assert_eq!(outcome, None);
-        assert!(seen.borrow().is_empty(), "no ensure call may happen");
-    }
-
     /// A tick must not start daemons on a budget somebody else already spent.
     ///
-    /// The gate is held for the whole tick, so starting work after the caller gave
-    /// up would keep *every* cooperating start blocked behind a tick that is not
-    /// serving anyone. `Some(0)` rather than `None`: the instance is still this
-    /// loop's job, it just had no time this round.
+    /// Starting work after the caller gave up would spend time nobody is waiting
+    /// for.
     #[test]
     fn an_expired_budget_starts_nothing_unattended() {
-        let instance = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             yi_agent_store::resident::registry_path(dir.path()),
@@ -268,21 +111,11 @@ mod tests {
         let seen = RefCell::new(Vec::new());
         let budget = yi_agent_lifecycle::deadline::Deadline::after(std::time::Duration::ZERO);
 
-        let outcome = once_unattended_within(
-            instance.path(),
-            dir.path(),
-            true,
-            &budget,
-            &mut |projects| {
-                seen.borrow_mut().push(projects.len());
-            },
-        );
+        let outcome = once_unattended_within(dir.path(), &budget, &mut |projects| {
+            seen.borrow_mut().push(projects.len());
+        });
 
-        assert_eq!(
-            outcome,
-            Some(0),
-            "an expired tick did no work, but still ran"
-        );
+        assert_eq!(outcome, 0, "an expired tick did no work");
         assert!(
             seen.borrow().is_empty(),
             "an expired tick must not ensure any daemon"
@@ -293,7 +126,6 @@ mod tests {
     /// assertion above is about the budget and not about a tick that never works.
     #[test]
     fn a_live_budget_still_ensures() {
-        let instance = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             yi_agent_store::resident::registry_path(dir.path()),
@@ -304,193 +136,22 @@ mod tests {
         let budget =
             yi_agent_lifecycle::deadline::Deadline::after(std::time::Duration::from_secs(5));
 
-        let outcome = once_unattended_within(
-            instance.path(),
-            dir.path(),
-            true,
-            &budget,
-            &mut |projects| {
-                seen.borrow_mut().push(projects.len());
-            },
-        );
+        let outcome = once_unattended_within(dir.path(), &budget, &mut |projects| {
+            seen.borrow_mut().push(projects.len());
+        });
 
-        assert_eq!(outcome, Some(1));
+        assert_eq!(outcome, 1);
         assert_eq!(seen.borrow().as_slice(), &[1], "the tick must ensure once");
-    }
-
-    /// 「没有登记」与「不再是我负责」必须是两个不同答案。
-    /// A running (or failed) migration freezes unattended starting without claiming
-    /// the migration finished.
-    ///
-    /// Like its retired sibling this pins the *managed* branch standing down on a
-    /// frozen instance; the freeze marker itself is the reason
-    /// `may_start_unattended` answers "no" here, not the reason this loop stops.
-    #[test]
-    fn a_frozen_instance_starts_nothing_unattended_either() {
-        let instance = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        crate::lifecycle::retirement::freeze(instance.path(), "a migration is running").unwrap();
-        assert!(!crate::lifecycle::retirement::is_retired(instance.path()));
-        assert!(!may_start_unattended(instance.path()));
-        let seen = RefCell::new(Vec::new());
-
-        let outcome = once_unattended_as(instance.path(), dir.path(), false, &mut |projects| {
-            seen.borrow_mut().push(projects.len());
-        });
-
-        assert_eq!(outcome, None);
-        assert!(
-            seen.borrow().is_empty(),
-            "a frozen instance does not ensure"
-        );
-    }
-
-    /// A managed frontend must never start a daemon nobody supervises.
-    ///
-    /// The registration says a project *wants* a daemon when a frontend is around.
-    /// A managed frontend already has one -- the guardian's -- and starting a
-    /// second, embedded one here is not merely redundant: both bind the same
-    /// socket, so the guardian's daemon loses the race, dies, and the project can
-    /// never reach `managedReady`. The App then runs every conversation without
-    /// delegation, which is what "the subagent tool is missing" looked like.
-    ///
-    /// Distinguishing this from the retirement marker matters: a *fresh* instance
-    /// has no marker at all (nothing was migrated yet), so the marker cannot be
-    /// what protects the managed path.
-    #[test]
-    fn a_managed_frontend_starts_nothing_unattended() {
-        let instance = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        yi_agent_store::resident::require(dir.path(), Path::new("/a"), "example-plugin").unwrap();
-        // No retirement or freeze marker: this is a fresh instance, exactly the
-        // shape the old marker-based check let through.
-        assert!(may_start_unattended(instance.path()));
-        let seen = RefCell::new(Vec::new());
-
-        let outcome = once_unattended_as(instance.path(), dir.path(), false, &mut |projects| {
-            seen.borrow_mut().push(projects.len());
-        });
-
-        assert_eq!(outcome, None);
-        assert!(
-            seen.borrow().is_empty(),
-            "a managed frontend must not ensure any daemon behind the guardian's back"
-        );
-    }
-
-    /// An embedded frontend keeps the old behaviour, so the fix cannot silently
-    /// disable self-healing for the callers that really do own their daemon.
-    #[test]
-    fn an_embedded_frontend_still_ensures_registered_projects() {
-        let instance = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        yi_agent_store::resident::require(dir.path(), Path::new("/a"), "example-plugin").unwrap();
-        let seen = RefCell::new(Vec::new());
-
-        let outcome = once_unattended_as(instance.path(), dir.path(), true, &mut |projects| {
-            seen.borrow_mut().push(projects.len());
-        });
-
-        assert_eq!(outcome, Some(1));
-        assert_eq!(*seen.borrow(), vec![1]);
-    }
-
-    /// An embedded loop must not be stopped by a marker left behind by Managed mode.
-    ///
-    /// The retirement marker is a *managed-mode* statement: "this instance finished
-    /// moving to the guardian, so nobody else may start daemons here". An embedded
-    /// frontend is the one that owns its daemon, and it never moved anywhere -- a
-    /// machine upgrading from Managed mode still has `~/.yi-agent/` on disk with the
-    /// marker in it. Honouring the marker here would permanently disable embedded
-    /// kanban/resident supervision on exactly those machines, with no way to recover
-    /// except deleting the instance directory. So the marker never governs this
-    /// loop; neither arm of `once_unattended_within` reads it.
-    #[test]
-    fn an_embedded_loop_ignores_a_legacy_retirement_marker() {
-        let instance = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            yi_agent_store::resident::registry_path(dir.path()),
-            "{\"projects\":[{\"project\":\"/tmp/a\"},{\"project\":\"/tmp/b\"}]}",
-        )
-        .unwrap();
-        crate::lifecycle::retirement::retire(instance.path(), "managed runtime took over").unwrap();
-        assert!(crate::lifecycle::retirement::is_retired(instance.path()));
-        // The marker still describes the instance; it just does not govern the
-        // embedded loop. This is the assertion that keeps `may_start_unattended`
-        // untouched while `once_unattended_within` stops consulting it here.
-        assert!(!may_start_unattended(instance.path()));
-        let seen = RefCell::new(Vec::new());
-        let budget =
-            yi_agent_lifecycle::deadline::Deadline::after(std::time::Duration::from_secs(5));
-
-        let outcome = once_unattended_within(
-            instance.path(),
-            dir.path(),
-            true,
-            &budget,
-            &mut |projects| {
-                seen.borrow_mut().push(projects.len());
-            },
-        );
-
-        assert_eq!(outcome, Some(2), "an embedded loop still runs");
-        assert_eq!(
-            seen.borrow().as_slice(),
-            &[2],
-            "an embedded loop must ensure every registered project despite the marker"
-        );
-    }
-
-    /// The same upgrade path, with a *frozen* marker instead of a retired one.
-    ///
-    /// Freeze means "a migration is running now, or one failed and waits for the
-    /// user". The embedded loop has no migration of its own to wait for, and a
-    /// failed migration on a machine that no longer runs Managed mode must not
-    /// silently turn embedded supervision off forever.
-    #[test]
-    fn an_embedded_loop_ignores_a_legacy_freeze_marker() {
-        let instance = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            yi_agent_store::resident::registry_path(dir.path()),
-            "{\"projects\":[{\"project\":\"/tmp/a\"}]}",
-        )
-        .unwrap();
-        crate::lifecycle::retirement::freeze(instance.path(), "a migration is running").unwrap();
-        assert!(!crate::lifecycle::retirement::is_retired(instance.path()));
-        assert!(!may_start_unattended(instance.path()));
-        let seen = RefCell::new(Vec::new());
-        let budget =
-            yi_agent_lifecycle::deadline::Deadline::after(std::time::Duration::from_secs(5));
-
-        let outcome = once_unattended_within(
-            instance.path(),
-            dir.path(),
-            true,
-            &budget,
-            &mut |projects| {
-                seen.borrow_mut().push(projects.len());
-            },
-        );
-
-        assert_eq!(outcome, Some(1), "an embedded loop still runs");
-        assert_eq!(
-            seen.borrow().as_slice(),
-            &[1],
-            "an embedded loop must ensure registered projects despite the freeze marker"
-        );
     }
 
     #[test]
     fn an_empty_registry_still_reports_that_it_ran() {
-        let instance = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let seen = RefCell::new(Vec::new());
-        let outcome = once_unattended(instance.path(), dir.path(), &mut |projects| {
+        let outcome = once_unattended(dir.path(), &mut |projects| {
             seen.borrow_mut().push(projects.len());
         });
-        assert_eq!(outcome, Some(0));
+        assert_eq!(outcome, 0);
         assert_eq!(*seen.borrow(), vec![0]);
     }
 

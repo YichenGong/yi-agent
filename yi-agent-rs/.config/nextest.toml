@@ -4,31 +4,23 @@
 # 表示第 3 个 60s 周期结束（累计 180s）才终止；第 1、2 个周期只标 SLOW。
 # 写成 terminate-after = "180s" 是不行的——它只接受整数。
 
-# 固定 `#[ignore]` 的 OS fixture，只能由 harness 用 `--exact --ignored` 拉起。
+# 默认运行排除真实 LLM 测试。
 #
-# 它依据环境里的 nonce 决定是否动作，所以即使被误跑也只是立刻返回；但这个
-# filter 是**第二道**保险：`--run-ignored all` 会执行所有 ignored 测试，而这条
-# 用例的本意是「永远不作为一个普通用例被调度」。写成 filter 而不是靠约定，是
-# 因为 `--run-ignored all` 恰好是排查「为什么有个测试从没跑过」时最容易输入的。
-# 排除项同时做两件事：
-#   1. `runtime_process_helper` —— 固定 `#[ignore]` 的 OS fixture，只由 harness
-#      用 `--exact --ignored` 拉起（见下方历史注释）。
-#   2. 真实 LLM 测试 —— 它们全部 `#[ignore]`，默认运行本来就不跑，但如果有人输入
-#      `--run-ignored all`（排查「某个测试从没跑过」时最容易输入的命令）就会真的
-#      调用外部 API 并产生费用。用 filter 挡住，不靠约定。
+# 它们全部 `#[ignore]`，默认运行本来就不跑，但如果有人输入 `--run-ignored all`
+# （排查「某个测试从没跑过」时最容易输入的命令）就会真的调用外部 API 并产生
+# 费用。用 filter 挡住，不靠约定。
 #
 # 每条排除都必须同时满足两个条件，缺一个就会错：
 #
 #   a. 用 `binary_id(...)` 限定作用域。裸写 `not test(/^real_/)` 会连带排除
-#      `yi-agent-runtime`、`yi-agent::eval_baseline`、`frontend_runtime_lease`、
-#      `managed_production_integration` 里名称以 real_ 开头的**正常**测试。
+#      `yi-agent-runtime`、`yi-agent::eval_baseline` 里名称以 real_ 开头的**正常**
+#      测试。
 #   b. 前缀要按各二进制自己的命名写。五个二进制的 live 测试前缀互不相同，统一
 #      用 `^real_` 只挡得住第一个（实测：--run-ignored all 会从 33 只降到 25，
 #      而不是期望的 15）。
 [profile.default]
 default-filter = """
-not test(runtime_process_helper)
-and not (binary_id(yi-agent-llm::real_integration) and test(/^real_(anthropic|openai)_/))
+not (binary_id(yi-agent-llm::real_integration) and test(/^real_(anthropic|openai)_/))
 and not (binary_id(yi-agent::e2e_real) and test(/^e2e_/))
 and not (binary_id(yi-agent::e2e_complex) and test(/^complex_/))
 and not (binary_id(yi-agent::subagent_real_e2e) and test(/^real_subagent_/))
@@ -68,32 +60,16 @@ path = "junit.xml"
 #
 # 用 runner 的 test-group 把这几个二进制的测试串行，正是原注释期待的解法：
 # 一次只 fork 一个子进程，延迟回到几百毫秒，远低于预算。这不放宽任何断言。
-#
-# `yi-agent::managed_production_integration` 上同一症状复现（2026-11-28，
-# Mac mini / 14 核 / 64G，全量 `just ci`）：32 条里只有
-# `two_concurrent_prepares_yield_one_runtime` 红，报「the child produced no
-# frame within 89.999999875s」——START_BUDGET 是 90s，也就是子进程整整 90 秒
-# 没冒出一个帧。同一条测试单跑 3/3 通过（约 2.5s），整个二进制在本机与 mini
-# 上并跑都是 32/32 绿（15s）。所以红的是调度延迟，不是被测逻辑，与本组上面
-# 那段注释记录的成因完全一致。代价实测：该二进制串行 36s，比并跑多 21s。
 [test-groups.spawn-heavy]
 max-threads = 1
 
-# `yi-agent::frontend_runtime_lease`：起一个进程内 guardian 线程并 fork 真
-# `yi-agent` 子进程去注册/释放 lease。它的 6 条「guardian 起得来」的用例在整包
-# 并跑时全红（2026-11-29 全量 `just ci`，7102 条并跑、负载 15~25），报
-# 「the guardian never bound its control socket」——等待窗口是 10s，`serve`
-# 里的 guardian 线程在 `ControlClient::connect` 探测残留 socket 时被几千个子
-# 进程抢占 CPU，10s 内没跑完就超时。串行整包 10/10 绿（12.8s），单跑任一用例
-# 4.3s 绿。红的是调度延迟，不是被测逻辑（临时把 `serve` 的错误打出来，线程根本
-# 没返回错误，是「还没跑到 bind」）。加进 spawn-heavy 后一次只 fork 一个子进程。
 [[profile.default.overrides]]
-filter = 'binary_id(yi-agent-supervisors::supervisor) + binary_id(yi-agent::managed_production_integration) + binary_id(yi-agent::frontend_runtime_lease)'
+filter = 'binary_id(yi-agent-supervisors::supervisor)'
 test-group = 'spawn-heavy'
 
-# 另有两条「依赖真实 OS 调度、写成固定超时轮询」的测试，在全量并跑时也会红。
-# 它们不在上面两个二进制里，所以按 `test()` 精确点名，不整包串行（两个二进制
-# 加起来近 1800 条，整包串行的代价无法接受）。
+# 另有一条「依赖真实 OS 调度、写成固定超时轮询」的测试，在全量并跑时也会红。
+# 它不在上面那个二进制里，所以按 `test()` 精确点名，不整包串行（那个二进制
+# 有近 1800 条，整包串行的代价无法接受）。
 #
 # `yi-agent-app-server::side_conversation::registry::tests::
 #  side_second_turn_is_accepted_after_the_first_completes`
@@ -104,29 +80,11 @@ test-group = 'spawn-heavy'
 #   仍未 idle，报「the first turn must finish before the side is reusable」。
 #   单跑 0.868s。
 #
-# `yi-agent-lifecycle::client::tests::
-#  a_refused_heartbeat_marks_the_lease_lost_without_retrying`
-#   起真实 Unix socket + 后台线程，等 `HEARTBEAT_INTERVAL + 3s` 内 `is_lost()`
-#   翻转。同一台机器全量并跑时 8.11s 到期仍未翻转。
-#
-# 两者红的方式都是「到期时状态还没到」，不是断言本身被推翻，与本组上一段记录的
+# 它红的方式是「到期时状态还没到」，不是断言本身被推翻，与本组上一段记录的
 # 调度延迟同一成因。串行后一次只有一个这样的测试在跑，真实定时器不再和几千个
 # 进程抢 CPU。
 [[profile.default.overrides]]
 filter = 'binary_id(yi-agent-app-server) and test(side_conversation::registry::tests::side_second_turn_is_accepted_after_the_first_completes)'
-test-group = 'spawn-heavy'
-
-# `two_concurrent_prepares_yield_one_runtime` 的等待预算是 240s（见测试里的
-# RACE_BUDGET 注释：它 fork 两个 sidecar，全量并跑时曾 90s 一帧未出）。default
-# 的 slow-timeout 是 60s x 3 = 180s，会在测试自己放弃之前把它杀掉，那样失败信息
-# 会变成「nextest terminated it」而不是测试断言，反而看不清原因。这里把该用例
-# 的终止阈值抬到 6 个周期（360s），仍在 RACE_BUDGET 之后，不掩盖真正的挂死。
-[[profile.default.overrides]]
-filter = 'test(two_concurrent_prepares_yield_one_runtime)'
-slow-timeout = { period = "60s", terminate-after = 6 }
-
-[[profile.default.overrides]]
-filter = 'binary_id(yi-agent-lifecycle) and test(client::tests::a_refused_heartbeat_marks_the_lease_lost_without_retrying)'
 test-group = 'spawn-heavy'
 
 # ---------------------------------------------------------------------------
@@ -151,7 +109,7 @@ test-group = 'spawn-heavy'
 
 [profile.live]
 inherits = "default"
-default-filter = "not test(runtime_process_helper)"
+default-filter = "all()"
 
 [test-groups.live-api]
 # 并发 3：实测 e2e_real 串行 90.01s -> 并发 3 为 38.17s，且通过/失败集合与串行

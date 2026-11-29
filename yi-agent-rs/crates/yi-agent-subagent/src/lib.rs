@@ -12,8 +12,6 @@
 
 pub mod attach;
 pub mod binding;
-pub mod managed_binding;
-pub mod managed_startup;
 pub mod thread_root;
 
 use std::collections::HashMap;
@@ -1780,12 +1778,30 @@ impl CallerContext {
 ///
 /// A root is per project: it names the session, the task the daemon schedules
 /// children under, and the capability that proves this client owns the root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is hand-written rather than derived: `capability` is a live
+/// credential, and this type ends up inside values whose rendering reaches the
+/// UI (the degraded-delegation warning forwards a cause verbatim). The fields
+/// that make a diagnostic useful stay; the capability is printed as a fixed
+/// placeholder so no `{:?}` on this type can leak it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AttachedRoot {
     pub session_id: String,
     pub task_id: String,
     pub capability: String,
     pub workspace: WorkerWorkspace,
+}
+
+impl std::fmt::Debug for AttachedRoot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AttachedRoot")
+            .field("session_id", &self.session_id)
+            .field("task_id", &self.task_id)
+            .field("capability", &"<redacted>")
+            .field("workspace", &self.workspace)
+            .finish()
+    }
 }
 
 /// Adds the five delegation tools to a root agent's registry.
@@ -5845,6 +5861,46 @@ mod sandbox_inheritance_tests {
         assert_eq!(
             sandbox_mode_str(SandboxMode::WorkspaceWrite),
             "workspace-write"
+        );
+    }
+}
+
+#[cfg(test)]
+mod attached_root_debug_tests {
+    use super::{AttachedRoot, WorkerWorkspace};
+
+    fn a_root() -> AttachedRoot {
+        AttachedRoot {
+            session_id: "session-1".into(),
+            task_id: "task-1".into(),
+            capability: "rootcap1:super-secret-material".into(),
+            workspace: WorkerWorkspace {
+                lease_id: yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
+                repository_root: "/tmp/repo".into(),
+                path: "/tmp/repo/.worktrees/root".into(),
+                branch: "feat/root".into(),
+                parent_branch: "main".into(),
+                base_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            },
+        }
+    }
+
+    /// The capability must never reach a diagnostic that can be shown to a user.
+    ///
+    /// The degraded-delegation warning forwards an attach cause verbatim, and a
+    /// root value can end up inside one. Deriving `Debug` here would start
+    /// printing the live credential the moment anyone formats it; the fields
+    /// that make the message useful must survive the redaction.
+    #[test]
+    fn a_rendered_root_never_carries_the_capability() {
+        let rendered = format!("{:?}", a_root());
+        assert!(
+            !rendered.contains("super-secret-material"),
+            "the capability must be redacted in any rendering that can reach the UI: {rendered}"
+        );
+        assert!(
+            rendered.contains("task-1"),
+            "redaction must not cost the fields that make the message useful: {rendered}"
         );
     }
 }

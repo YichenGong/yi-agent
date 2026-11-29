@@ -109,11 +109,9 @@ pub(crate) async fn handle(
                     // 装配成功后再拉 daemon：只有清单真的落地了，才值得为它起进程。
                     // 放 `spawn_blocking`：同步等待 daemon 就绪，不能阻塞主 RPC 循环。
                     let project_owned = PathBuf::from(project);
-                    let bringup = std::sync::Arc::clone(state.bringup);
                     let wakes = state.kanban_wakes.clone();
                     tokio::task::spawn_blocking(move || {
-                        let budget = wake_budget_for(&bringup);
-                        match wake_project_daemon_with_policy(&bringup, &project_owned, budget) {
+                        match wake_project_daemon(&project_owned) {
                             Ok(started) => {
                                 wakes.finish_ok(&project_owned);
                                 tracing::info!(
@@ -436,7 +434,7 @@ pub(crate) async fn handle(
                 crate::kanban_rpc::BoardOutcome::Unavailable { reason, detail } => {
                     if let Some(proj) = project.as_deref()
                         && should_auto_wake(
-                            state.is_remote,
+                            *state.client == crate::broadcast::ClientId::local(),
                             state.client_scope,
                             state
                                 .workspaces
@@ -452,15 +450,9 @@ pub(crate) async fn handle(
                         match state.kanban_wakes.try_claim(proj, retry) {
                             crate::kanban_wake::ClaimOutcome::Claimed => {
                                 let project_owned = proj.to_path_buf();
-                                let bringup = std::sync::Arc::clone(state.bringup);
                                 let wakes = state.kanban_wakes.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    let budget = wake_budget_for(&bringup);
-                                    match wake_project_daemon_with_policy(
-                                        &bringup,
-                                        &project_owned,
-                                        budget,
-                                    ) {
+                                    match wake_project_daemon(&project_owned) {
                                         Ok(started) => {
                                             wakes.finish_ok(&project_owned);
                                             tracing::info!(
@@ -534,77 +526,22 @@ pub(crate) fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), S
     crate::kanban_install::mark_added(project, kanban_switch_on())
 }
 
-/// 受管模式拉起 guardian + managed daemon 的等待预算。
-const MANAGED_START_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// 按当前 bring-up 策略选择拉起预算。
-fn wake_budget_for(bringup: &yi_agent_subagent::binding::BringUpChoice) -> std::time::Duration {
-    match bringup.policy {
-        yi_agent_subagent::attach::BringUpPolicy::Embedded => DAEMON_WAKE_BUDGET,
-        yi_agent_subagent::attach::BringUpPolicy::Managed => MANAGED_START_BUDGET,
-    }
-}
-
-/// 策略感知的项目 daemon 拉起入口：同时服务 `kanban/add` 与 `kanban/board` 按需自愈。
+/// 项目 daemon 拉起入口：同时服务 `kanban/add` 与 `kanban/board` 按需自愈。
 ///
-/// - `Embedded`：沿用 `yi_agent_supervisors::daemon::ensure_running_until`。
-/// - `Managed`：严禁静默降级为 embedded；必须具备 `instance_home` 与 `expected`，
-///   经 `ensure_managed`（`BringUpIntent::Business`）拉起受管 guardian + daemon。
-pub(crate) fn wake_project_daemon_with_policy(
-    bringup: &yi_agent_subagent::binding::BringUpChoice,
-    project: &Path,
-    budget: std::time::Duration,
-) -> Result<bool, String> {
-    use yi_agent_lifecycle::deadline::Deadline;
-    use yi_agent_subagent::attach::BringUpPolicy;
-    use yi_agent_supervisors::lifecycle::bringup::{
-        BringUpIntent, BringUpResult, ensure_managed, scope_for_existing,
-    };
-
-    match bringup.policy {
-        BringUpPolicy::Embedded => wake_project_daemon_within(project, budget),
-        BringUpPolicy::Managed => {
-            let instance_home = bringup.instance_home.as_deref().ok_or_else(|| {
-                "managed bring-up requires instance_home; refusing to fall back to embedded"
-                    .to_string()
-            })?;
-            let expected = bringup.expected.as_ref().ok_or_else(|| {
-                "managed bring-up requires expected artifact identity; refusing to fall back to embedded"
-                    .to_string()
-            })?;
-            let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(project);
-            std::fs::create_dir_all(&runtime_dir).map_err(|error| {
-                format!(
-                    "cannot create project runtime dir {}: {error}",
-                    runtime_dir.display()
-                )
-            })?;
-            let scope = scope_for_existing(&runtime_dir, project, instance_home)
-                .map_err(|error| format!("cannot resolve managed runtime scope: {error}"))?;
-            match ensure_managed(
-                &scope,
-                expected,
-                BringUpIntent::Business,
-                Deadline::after(budget),
-            ) {
-                Ok(BringUpResult::Connected { .. }) => Ok(true),
-                Ok(BringUpResult::VersionChoiceRequired { identity }) => Err(format!(
-                    "managed runtime version mismatch (running daemon build {})",
-                    identity.daemon_build_id.as_deref().unwrap_or("unknown")
-                )),
-                Ok(BringUpResult::ManualActionRequired { reason }) => {
-                    Err(format!("managed runtime requires manual action: {reason}"))
-                }
-                Err(error) => Err(format!("managed bring-up failed: {error}")),
-            }
-        }
-    }
+/// 只有嵌入模式：本进程自己拥有 daemon，按 `DAEMON_WAKE_BUDGET` 等它就绪。
+pub(crate) fn wake_project_daemon(project: &Path) -> Result<bool, String> {
+    wake_project_daemon_within(project, DAEMON_WAKE_BUDGET)
 }
 
-/// `kanban/board` 按需自愈的 5 项门禁纯函数，便于单测逐条钉死。
+/// `kanban/board` 按需自愈的门禁纯函数，便于单测逐条钉死。
+///
+/// `local_client` 挡的是**远端**设备：pairing 出来的手机默认拿到 `Control`
+/// 级，单靠 `client_scope` 拦不住它，于是「手机上刷一眼看板」就能在用户
+/// 的机器上拉起一个 daemon。只有本机客户端（stdio / 本机窗口）才允许
+/// 按需自愈。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_auto_wake(
-    is_remote: bool,
+    local_client: bool,
     client_scope: crate::protocol::Scope,
     workspace_known: bool,
     project_exists: bool,
@@ -612,7 +549,7 @@ pub(crate) fn should_auto_wake(
     switch_on: bool,
     reason: crate::kanban_rpc::UnavailableReason,
 ) -> bool {
-    !is_remote
+    local_client
         && client_scope >= crate::protocol::Scope::Control
         && workspace_known
         && project_exists
@@ -1297,47 +1234,15 @@ mod tests {
         assert!(!crate::kanban_install::is_added(dir.path()));
     }
 
-    /// 受管模式缺失 `instance_home` 或 `expected` 时必须明确报错，严禁静默降级为 embedded。
+    /// 按需自愈的门禁：任一条件不满足都返回 false，全部满足才返回 true。
     #[test]
-    fn managed_wake_refuses_when_prerequisites_missing() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let missing_home = yi_agent_subagent::binding::BringUpChoice {
-            policy: yi_agent_subagent::attach::BringUpPolicy::Managed,
-            expected: None,
-            instance_home: None,
-        };
-        let err = wake_project_daemon_with_policy(
-            &missing_home,
-            dir.path(),
-            std::time::Duration::from_millis(50),
-        )
-        .expect_err("managed policy without instance_home must error");
-        assert!(err.contains("instance_home"), "err: {err}");
-
-        let missing_expected = yi_agent_subagent::binding::BringUpChoice {
-            policy: yi_agent_subagent::attach::BringUpPolicy::Managed,
-            expected: None,
-            instance_home: Some(dir.path().to_path_buf()),
-        };
-        let err = wake_project_daemon_with_policy(
-            &missing_expected,
-            dir.path(),
-            std::time::Duration::from_millis(50),
-        )
-        .expect_err("managed policy without expected identity must error");
-        assert!(err.contains("expected"), "err: {err}");
-    }
-
-    /// 按需自愈的 5 项门禁：任一条件不满足都返回 false，全部满足才返回 true。
-    #[test]
-    fn auto_wake_gate_checks_all_five_conditions() {
+    fn auto_wake_gate_checks_all_six_conditions() {
         use crate::kanban_rpc::UnavailableReason;
         use crate::protocol::Scope;
 
         // 全部满足 -> true
         assert!(should_auto_wake(
-            false,
+            true,
             Scope::Control,
             true,
             true,
@@ -1346,6 +1251,27 @@ mod tests {
             UnavailableReason::NotRunning
         ));
         assert!(should_auto_wake(
+            true,
+            Scope::Admin,
+            true,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+
+        // 远端客户端 -> false：pairing 出来的设备默认就是 Control 级，
+        // 所以单靠下面的 scope 判定挡不住它，必须显式拒绝。
+        assert!(!should_auto_wake(
+            false,
+            Scope::Control,
+            true,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+        assert!(!should_auto_wake(
             false,
             Scope::Admin,
             true,
@@ -1355,19 +1281,9 @@ mod tests {
             UnavailableReason::NotRunning
         ));
 
-        // 远端客户端 -> false
-        assert!(!should_auto_wake(
-            true,
-            Scope::Control,
-            true,
-            true,
-            true,
-            true,
-            UnavailableReason::NotRunning
-        ));
         // 低权限 Observe -> false
         assert!(!should_auto_wake(
-            false,
+            true,
             Scope::Observe,
             true,
             true,
@@ -1377,7 +1293,7 @@ mod tests {
         ));
         // 未登记项目 -> false
         assert!(!should_auto_wake(
-            false,
+            true,
             Scope::Control,
             false,
             true,
@@ -1387,7 +1303,7 @@ mod tests {
         ));
         // 项目目录不存在 -> false
         assert!(!should_auto_wake(
-            false,
+            true,
             Scope::Control,
             true,
             false,
@@ -1397,7 +1313,7 @@ mod tests {
         ));
         // 未添加看板 -> false
         assert!(!should_auto_wake(
-            false,
+            true,
             Scope::Control,
             true,
             true,
@@ -1407,7 +1323,7 @@ mod tests {
         ));
         // 开关关闭 -> false
         assert!(!should_auto_wake(
-            false,
+            true,
             Scope::Control,
             true,
             true,
@@ -1424,7 +1340,7 @@ mod tests {
             UnavailableReason::Starting,
         ] {
             assert!(
-                !should_auto_wake(false, Scope::Control, true, true, true, true, reason),
+                !should_auto_wake(true, Scope::Control, true, true, true, true, reason),
                 "reason {reason:?} must not trigger auto-wake"
             );
         }

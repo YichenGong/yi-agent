@@ -1,25 +1,33 @@
 use super::*;
 
-struct RefusedDesktopRoot;
-
-impl yi_agent_subagent::managed_binding::ManagedRootAuthority for RefusedDesktopRoot {
-    fn authorize(
-        &self,
-        _intent: &yi_agent_lifecycle::production::RootIntentRequest,
-        _deadline: yi_agent_lifecycle::deadline::Deadline,
-    ) -> Result<yi_agent_lifecycle::production::RootAuthorityEntry, String> {
-        Err("fixture root preparation refused".into())
-    }
+/// Mark this conversation's project as having no usable runtime.
+///
+/// The bring-up is embedded-only now, so a degraded attach is induced exactly the
+/// way a real one degrades: the project runtime cannot be brought up and the
+/// attempt is cached as a non-retryable failure for this cwd. The error shows up
+/// in the conversation's delegation status, which is what these tests assert on.
+fn install_refused_desktop_authority(h: &Harness) {
+    install_refused_project_runtime(h, &h.workdir);
 }
 
-fn install_refused_desktop_authority(h: &Harness) {
-    let mut store = yi_agent_subagent::managed_binding::RootAuthorityStore::new();
-    store.bind_epoch("fixture-epoch").unwrap();
-    *h.managed.lock().unwrap() = Some(Arc::new(crate::server::ManagedAuthority {
-        store: Arc::new(StdMutex::new(store)),
-        broker: Arc::new(RefusedDesktopRoot),
-        client_run_id: "fixture-app-run".into(),
-    }));
+/// Same, for an explicit project directory (used before any thread exists).
+fn install_refused_project_runtime(h: &Harness, workdir: &std::path::Path) {
+    h.runtimes.lock().unwrap().insert(
+        crate::server::project_key(workdir),
+        Err(yi_agent_subagent::attach::AttachFailure::new(
+            "fixture",
+            "fixture root preparation refused",
+        )),
+    );
+}
+
+/// Clear the induced failure so the next attach can succeed against the fixture
+/// daemon that is really there.
+fn clear_refused_project_runtime(h: &Harness, workdir: &std::path::Path) {
+    h.runtimes
+        .lock()
+        .unwrap()
+        .remove(&crate::server::project_key(workdir));
 }
 
 /// Collect frames until the response with `id` arrives.
@@ -60,7 +68,7 @@ fn index_of(frames: &[serde_json::Value], want: &str) -> Option<usize> {
     frames.iter().position(|f| method_of(f) == Some(want))
 }
 
-/// A managed conversation whose attach failed still opens, and says why.
+/// A conversation whose attach failed still opens, and says why.
 ///
 /// This is the whole contract of the decoupling: a desktop that promised managed
 /// delegation no longer gets a refused request it can only retry into the same
@@ -476,7 +484,7 @@ async fn degraded_thread_reattaches_delegation_root_on_next_turn_when_runtime_re
     // slot *now* rather than a snapshot taken when the driver was spawned -- that
     // is the whole reason the snapshot is not captured up front -- so the next
     // attach runs unmanaged, against the fixture daemon that is really there.
-    *h.managed.lock().unwrap() = None;
+    clear_refused_project_runtime(&h, dir.path());
 
     let (announced, _) = run_turn_collecting_delegation(&mut h, &tid, 3).await;
     assert_eq!(

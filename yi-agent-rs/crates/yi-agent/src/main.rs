@@ -4,10 +4,7 @@ mod build_info;
 mod config;
 mod control_commands;
 mod flags_cmd;
-mod frontend_lease;
 mod llm_prefix;
-mod managed_runtime;
-mod managed_startup;
 mod onboarding_prompt;
 mod resume;
 mod schedule_intent;
@@ -32,8 +29,8 @@ use yi_agent_core::Provider;
 use yi_agent_runtime::bootstrap::ToolSetup as HeadlessSetup;
 
 use crate::config::{
-    AgentAction, Cli, Command, DaemonAction, FlagsAction, InternalRuntimeAction, PairAction,
-    ResidentAction, ScheduleAction,
+    AgentAction, Cli, Command, DaemonAction, FlagsAction, PairAction, ResidentAction,
+    ScheduleAction,
 };
 
 fn format_ipc_error(code: yi_agent_store::ipc::IpcErrorCode, message: Option<String>) -> String {
@@ -43,58 +40,11 @@ fn format_ipc_error(code: yi_agent_store::ipc::IpcErrorCode, message: Option<Str
     }
 }
 
-/// Tell the subagent layer what artifact this process is and where its instance
-/// state lives.
-///
-/// The expected identity names *this* executable: for the TUI the daemon it owns
-/// is itself, and for the desktop the sidecar is a copied build of the same crate,
-/// so the same id describes both. The path is resolved at runtime because the
-/// artifact may sit in an app bundle, a cached copy, or `target/debug`.
-///
-/// Best effort, like everything else about *optional* delegation: without a home
-/// directory there is no instance to scope to, and refusing to start the CLI over
-/// that would be worse than an embedded runtime.
-fn install_managed_context(managed_frontend: bool) {
-    let Some(instance_home) = yi_agent_store::paths::instance_home() else {
-        return;
-    };
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            tracing::debug!(%error, "cannot resolve the executable path for managed bring-up");
-            return;
-        }
-    };
-    yi_agent_subagent::attach::install_managed_context(yi_agent_subagent::attach::ManagedContext {
-        expected: build_info::artifact_identity(executable),
-        instance_home,
-        // The declaration is the entry point's own: `main` derives it from the
-        // command it is about to run, before anything can consult the policy.
-        managed_frontend,
-    });
-}
-
-/// Whether the command the user invoked is a *supported managed frontend*.
-///
-/// Phase 1 is embedded-only: no entry point declares itself managed, so this
-/// answers `false` for every command. The TUI, a headless `run` and the shell's
-/// stdio sidecar all bring up their own embedded runtime, exactly like a manual
-/// `daemon` -- there is no "frontend half" of the bring-up left to distinguish.
-///
-/// Kept as a function with the command parameter rather than deleted so the call
-/// site in `main` and the pinned entry-point table stay explicit. The managed path
-/// is not gone: an operator or an integration test can still reach it with an
-/// explicit `YI_AGENT_BRINGUP=managed`, which is resolved from the environment and
-/// is not what this function decides.
-fn is_managed_frontend_entry(_command: Option<&Command>) -> bool {
-    false
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // The kanban board CLI is dispatched *here*, before anything else touches the
-    // process: no flag build-info, no managed context, no tracing.
+    // process: no flag build-info, no tracing.
     //
     // Why this early: its stdout is a machine contract. `yi-agent kanban manifest`
     // must emit one parseable JSON object, and `workdir` one path — a single
@@ -120,16 +70,6 @@ fn main() -> Result<()> {
     // 开关的构建类型硬闸读的是本 crate `build.rs` 注入的值；别的 crate 读不到
     // `rustc-env`，所以必须在这里显式注入一次。
     yi_agent_flags::set_build_info(build_info::BUILD_KIND, build_info::VERSION);
-
-    // Only the binary knows its own artifact identity (`YI_AGENT_DAEMON_BUILD_ID`)
-    // and where this instance keeps its state. Install both once, before any
-    // command runs, so the app-server's project attach can consult the bring-up
-    // policy without every transport signature growing two parameters.
-    //
-    // Whether this command is a *supported managed frontend* is a property of the
-    // entry point, so it is decided here from the parsed command rather than inferred
-    // from a process global later.
-    install_managed_context(is_managed_frontend_entry(cli.command.as_ref()));
 
     // Completion scripts are pure stdout. Skip tracing for them so no log or
     // warning line can ever pollute the script a user redirects into their
@@ -184,11 +124,6 @@ fn main() -> Result<()> {
         Some(Command::Kanban { .. }) => unreachable!("handled before tracing init"),
         Some(Command::Pair { ref action }) => run_pair(action),
         Some(Command::Flags { ref action }) => run_flags(action),
-        Some(Command::InternalRuntime { ref action }) => match action {
-            InternalRuntimeAction::Identity { json } => run_internal_identity(*json),
-            InternalRuntimeAction::Guardian => run_internal_guardian(),
-            InternalRuntimeAction::Daemon => run_internal_daemon(),
-        },
         Some(Command::Resident { ref action }) => match action {
             // 死循环（或 HOME 缺失时 exit），正常控制流不会回到这里。
             ResidentAction::Watch { interval_secs } => {
@@ -393,94 +328,6 @@ fn run_flags(action: &FlagsAction) -> Result<()> {
     Ok(())
 }
 
-/// Serves one runtime as its guardian, resolving the scope from the environment.
-///
-/// The canonicalisation runs here rather than in the launcher so both sides agree
-/// on the scope key even when the caller passed a symlinked path: a guardian and a
-/// client that disagree about the key would watch different directories.
-fn run_internal_guardian() -> Result<()> {
-    // Authorization first: the descriptor is what proves this role was assigned by
-    // a launcher, so its absence must be the reported reason.
-    // Watched, not merely held. Holding the descriptor only proves the launcher was
-    // alive at `exec`; reading it is what makes "the launcher is gone" observable,
-    // and a guardian that never reads it serves forever after its launcher exits.
-    let bootstrap = managed_runtime::take_guardian_bootstrap()?;
-    let launcher = yi_agent_supervisors::lifecycle::guardian::LauncherLifeline::watch(bootstrap);
-    let key = yi_agent_supervisors::lifecycle::roles::scope_key()?;
-    let runtime_dir = std::path::PathBuf::from(&key);
-    let instance_home = std::env::var_os("YI_AGENT_INSTANCE_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            yi_agent_store::paths::instance_home().unwrap_or_else(|| runtime_dir.clone())
-        });
-    // The project is taken from the launcher's explicit declaration, never from
-    // this process's working directory: the launcher starts the guardian inside the
-    // runtime directory, so `current_dir()` describes the runtime and only
-    // coincidentally describes the project.
-    let project = std::path::PathBuf::from(yi_agent_supervisors::lifecycle::roles::project_key()?);
-    let scope = yi_agent_supervisors::lifecycle::bringup::scope_for_existing(
-        &runtime_dir,
-        &project,
-        &instance_home,
-    )?;
-    // The resolved scope must agree with the key the launcher named. A disagreement
-    // means the two sides canonicalised different paths, and serving would attach
-    // this guardian's control socket to a scope nobody is looking for.
-    if !yi_agent_supervisors::lifecycle::bringup::scope_keys_agree(&key, &scope.key) {
-        anyhow::bail!(
-            "the launcher named scope {key}, but {} resolves to {}",
-            project.display(),
-            scope.key
-        );
-    }
-    managed_runtime::run_guardian(scope, launcher)
-}
-
-/// Serves one runtime's business daemon as the managed role.
-///
-/// The daemon is its own process, so it cannot inherit the launcher's live
-/// settings binding through memory: it resolves the same `settings.json` itself
-/// and hands that one source to every worker factory it builds. A worker the
-/// daemon starts therefore follows a save exactly like a session in the
-/// launcher does, without either process having to know the other's state.
-fn run_internal_daemon() -> Result<()> {
-    let overrides = yi_agent_runtime::config::ConfigOverrides::default();
-    let (config, binding) = yi_agent_runtime::config::RuntimeConfig::load_lenient_with_binding(
-        &overrides,
-        &yi_agent_runtime::settings::settings_path(),
-    )?;
-    managed_runtime::run_managed_daemon(config, Some(binding))
-}
-
-/// Report this executable's static artifact identity.
-///
-/// Reads no configuration, opens no database, and starts nothing: it is what the
-/// packaging pipeline and the bundle-manifest generator ask on a machine where no
-/// runtime exists. `--json` is the machine form; the human form is for debugging
-/// a version mismatch by hand.
-fn run_internal_identity(json: bool) -> Result<()> {
-    let executable = std::env::current_exe()?;
-    let identity = build_info::artifact_identity(&executable);
-    if json {
-        println!("{}", serde_json::to_string_pretty(&identity)?);
-    } else {
-        println!("build id          {}", identity.build_id);
-        println!("display version   {}", identity.display_version);
-        println!("executable        {}", identity.executable.display());
-        println!(
-            "schema range      {}..{}",
-            identity.schema_min, identity.schema_max
-        );
-        println!(
-            "business protocol {}..{}",
-            identity.business_protocol_min, identity.business_protocol_max
-        );
-        println!("handover version  {}", identity.handover_version);
-        println!("capabilities      {}", identity.capabilities.join(", "));
-    }
-    Ok(())
-}
-
 /// 常驻值守循环。由 launchd 托管，KeepAlive 负责它自己的存活。
 ///
 /// 通用：读通用常驻登记，保证登记在册的项目各有一个活着的 daemon。见
@@ -490,20 +337,11 @@ fn run_resident_watch(interval_secs: u64) {
         eprintln!("yi-agent: cannot run the resident watch: HOME is not set");
         std::process::exit(1);
     };
-    let instance_home = resident_dir.clone();
     let interval = std::time::Duration::from_secs(interval_secs);
     loop {
-        // A retired instance must stop being the thing that keeps daemons alive when
-        // no frontend is around. The loop keeps running rather than exiting so a
-        // migration confirmed while it is alive takes effect immediately; the marker
-        // is re-read every tick for exactly that reason.
-        yi_agent_supervisors::watch::once_unattended(
-            &instance_home,
-            &resident_dir,
-            &mut |projects| {
-                yi_agent_supervisors::watch::ensure_daemons(projects);
-            },
-        );
+        yi_agent_supervisors::watch::once_unattended(&resident_dir, &mut |projects| {
+            yi_agent_supervisors::watch::ensure_daemons(projects);
+        });
         std::thread::sleep(interval);
     }
 }
@@ -1226,13 +1064,7 @@ fn build_headless_root_tools(
     runtime_socket: std::path::PathBuf,
     attached_root: &crate::tui::subagents::AttachedRoot,
     caller: crate::tui::subagents::CallerContext,
-    managed: Option<&ManagedRunOwnership>,
 ) -> Result<HeadlessSetup> {
-    // Both the builtin tools and the process manager are built from the same owner:
-    // `build_tool_setup_owned` wires the managed spawner into `bash`, the process
-    // tools *and* the MCP launcher. Building the builtins separately and patching
-    // them afterwards would leave the process tools spawning directly, which is the
-    // inconsistency this path exists to avoid.
     let mut setup = yi_agent_runtime::bootstrap::build_tool_setup_owned(
         config,
         false,
@@ -1243,15 +1075,11 @@ fn build_headless_root_tools(
             config.sandbox_promotable,
         ),
         Vec::new(),
-        managed.map(|ownership| ownership.owner.clone()),
     )?;
     let mut registry = (*setup.tools).clone();
-    // A managed session brings the root the guardian authorized; building a second
-    // one here would mean the tools act on a root nobody vouched for. Embedded
-    // sessions have nothing to reuse and keep building one from the attach handle.
-    let binding = managed
-        .and_then(|ownership| ownership.root.as_ref().map(Arc::clone))
-        .unwrap_or_else(|| crate::tui::subagents::root_binding(runtime_socket, attached_root));
+    // Embedded sessions build the delegation binding from the attach handle: the
+    // runtime their daemon just attached is the one root the tools act on.
+    let binding = crate::tui::subagents::root_binding(runtime_socket, attached_root);
     let delegation_controller = yi_agent_tools::SandboxController::new(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
@@ -1271,57 +1099,6 @@ struct HeadlessRuntimeSession {
     socket_path: std::path::PathBuf,
     attached_root: crate::tui::subagents::AttachedRoot,
     embedded_daemon: Option<yi_agent_store::ipc::Daemon>,
-    /// The lease for this whole `run` invocation, or `None` under embedded mode.
-    ///
-    /// One per invocation, not one per task: `run` is a single frontend of the
-    /// shared runtime even when it fans out to many subagents, and its exit is what
-    /// says "stop reclaiming on my behalf".
-    frontend_lease: Option<crate::frontend_lease::FrontendLeaseHandle>,
-    /// What the managed start granted, or `None` under embedded mode.
-    ///
-    /// One field for the whole grant: the spawn owner and the authorized root come
-    /// from the same start, and a session that carried only one of them would hand
-    /// its tools a spawner with no authority behind it.
-    managed: Option<ManagedRunOwnership>,
-}
-
-/// The runtime-owned half of a managed start: who may spawn, and under which root.
-///
-/// Cloned per tool rebuild rather than moved, because the `run` path rebuilds its
-/// registry for every conversation root while the start itself happens once.
-#[derive(Clone)]
-struct ManagedRunOwnership {
-    owner: (
-        yi_agent_tools::ManagedProcessPolicy,
-        yi_agent_tools::ManagedSpawner,
-    ),
-    /// The root the guardian authorized, when this run walked the managed start.
-    ///
-    /// `None` for an embedded run whose lease found a serving guardian: the spawn
-    /// owner is real, but no authority was obtained for a root, so the delegation
-    /// binding still comes from the attach handle.
-    root: Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
-}
-
-impl HeadlessRuntimeSession {
-    /// Who owns this run's tool processes, and which root they must act on.
-    ///
-    /// The managed start is authoritative when there is one: it already opened the
-    /// channel its admission gated on, and asking the lease again would open a
-    /// second one no stage gated. An embedded run has no start, but it still
-    /// registers as a frontend when a guardian happens to serve this scope -- its
-    /// children must then belong to this run rather than to nobody, which is the
-    /// behaviour the embedded path has always had.
-    fn ownership(&self) -> Option<ManagedRunOwnership> {
-        if let Some(start) = &self.managed {
-            return Some(start.clone());
-        }
-        let owner = self
-            .frontend_lease
-            .as_ref()
-            .and_then(|lease| lease.managed_owner())?;
-        Some(ManagedRunOwnership { owner, root: None })
-    }
 }
 
 /// The attach request for an application root.
@@ -1351,9 +1128,6 @@ fn attach_headless_runtime(
     config: &config::Config,
     conversation: Option<&str>,
 ) -> Result<HeadlessRuntimeSession> {
-    if let Some(session) = attach_managed_headless_runtime(config, conversation) {
-        return session;
-    }
     let runtime_dir = runtime_directory_for(&config.workdir);
     let database = runtime_database_path(&runtime_dir);
     let socket_path = yi_agent_store::ipc::socket_path_for(&runtime_dir)?;
@@ -1400,17 +1174,6 @@ fn attach_headless_runtime(
     else {
         anyhow::bail!("{}", runtime_attached_root_rejection(&response));
     };
-    // A shared runtime with a guardian needs to know this process is alive while it
-    // works; without the lease a long first turn looks like an abandoned client and
-    // its work gets reclaimed. Embedded mode has no guardian to tell, and
-    // `register` reports that as `None` rather than inventing a lease.
-    let frontend_lease = crate::frontend_lease::FrontendLeaseHandle::register(
-        &runtime_dir,
-        yi_agent_lifecycle::types::ClientKind::Headless,
-        crate::frontend_lease::new_client_run_id("run"),
-    )
-    .ok()
-    .flatten();
     Ok(HeadlessRuntimeSession {
         socket_path,
         attached_root: crate::tui::subagents::AttachedRoot {
@@ -1420,8 +1183,6 @@ fn attach_headless_runtime(
             workspace,
         },
         embedded_daemon,
-        frontend_lease,
-        managed: None,
     })
 }
 
@@ -1441,10 +1202,6 @@ fn build_tui_root_tools(
     attached_root: &crate::tui::subagents::AttachedRoot,
     caller: crate::tui::subagents::CallerContext,
     mcp: &std::sync::Arc<yi_agent_mcp::McpManager>,
-    // One value, not two `Option`s: the spawn owner and the authorized root always
-    // come from the same start, and passing them separately let a caller supply
-    // one without the other -- a managed spawner over an unauthorized root.
-    managed: Option<&ManagedTuiStart>,
 ) -> yi_agent_core::ToolRegistry {
     let mut registry = base_registry.clone();
     // `base_registry` 只有 skills,`mcp_reload` 是在主注册表上登记的;切根目录
@@ -1459,30 +1216,19 @@ fn build_tui_root_tools(
         Some(blocklist_fn),
     );
     // 单根会话：FS 根集与 shell 沙箱可写根分别照原值传入。
-    //
-    // A managed frontend spawns through the guardian so a tool process outlives no
-    // client silently: `managed` carries the owner this TUI registered as plus the
-    // factory that opens a private channel per child. `None` (embedded mode) keeps
-    // the direct spawn, because there is no guardian to reclaim for.
     let controller = yi_agent_tools::SandboxController::new(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
         config.sandbox_promotable,
     );
-    yi_agent_tools::register_builtin_tools_managed(
+    yi_agent_tools::register_builtin_tools_with_controller_and_env(
         &mut registry,
         vec![attached_root.workspace.path.clone()],
         controller,
         config.sandbox_writable_roots.clone(),
         Vec::new(),
-        managed.map(|start| start.owner.clone()),
     );
-    // Same rule as the headless builder: a managed start already holds an authorized
-    // root, and the delegation tools must act on that one.
-    let binding = match managed {
-        Some(start) => Arc::clone(&start.root),
-        None => crate::tui::subagents::root_binding(runtime_socket, attached_root),
-    };
+    let binding = crate::tui::subagents::root_binding(runtime_socket, attached_root);
     let delegation_controller = yi_agent_tools::SandboxController::new(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
@@ -1514,32 +1260,6 @@ struct AttachedTuiRuntime {
     /// 插件监督句柄。本 TUI 起了 daemon 才真的监督；借用别人的 daemon 时是空转。
     /// 生命周期交给 Drop：会话结束即停止监督，不必依赖调用点的纪律。
     supervisor: yi_agent_runtime::supervise::SuperviseHandle,
-    /// The ordered managed start this session came from, when the policy was managed.
-    ///
-    /// Present means the lease, the root authorization and the spawn channel were all
-    /// taken *before* the attach, in that order, and the session keeps using that same
-    /// lease. `None` is the embedded path, which keeps its historical shape: no guardian,
-    /// so no lease and no authorization to reuse.
-    managed: Option<Box<ManagedTuiStart>>,
-}
-
-/// A managed TUI start that ran every startup stage, including admission.
-struct ManagedTuiStart {
-    /// The admitted session: the lease, the root authority and the scope that were
-    /// granted in that order. Held for the process lifetime.
-    admitted: crate::managed_startup::AdmittedManagedStart,
-    /// Opened during the start so a refused channel stops the session before the first
-    /// turn rather than at the first tool call.
-    owner: (
-        yi_agent_tools::ManagedProcessPolicy,
-        yi_agent_tools::ManagedSpawner,
-    ),
-    /// The conversation root this start attached.
-    ///
-    /// Built here, not per turn: the authority store, the scope key and the client run
-    /// must be the ones the authorization was obtained with, and three call sites
-    /// assembling them would eventually disagree.
-    root: Arc<yi_agent_subagent::thread_root::ThreadRoot>,
 }
 
 impl TuiRuntimeSession {
@@ -1655,212 +1375,11 @@ fn runtime_unavailable_event(stage: &str, cause: impl Into<String>) -> yi_agent_
 ///
 /// `cli` is kept because the daemon worker factory resolves the user's model
 /// configuration from the same overrides the TUI itself uses.
-/// The headless half of the managed dispatch.
-///
-/// Unlike the TUI this returns `Result`: `run` is a one-shot command whose exit
-/// status is its contract, so a runtime the user explicitly asked for by policy
-/// must not be silently swapped for an embedded one either.
-fn attach_managed_headless_runtime(
-    config: &config::Config,
-    _conversation: Option<&str>,
-) -> Option<Result<HeadlessRuntimeSession>> {
-    use yi_agent_subagent::attach::{BringUpPolicy, process_bringup_choice};
-
-    let choice = process_bringup_choice();
-    if choice.policy != BringUpPolicy::Managed {
-        return None;
-    }
-    let (Some(expected), Some(instance_home)) = (choice.expected, choice.instance_home) else {
-        return Some(Err(anyhow::anyhow!(
-            "managed runtime: this process never installed its artifact identity or instance home"
-        )));
-    };
-    Some((|| {
-        let runtime_dir = runtime_directory_for(&config.workdir);
-        ignore_project_local_runtime_state(&config.workdir);
-        let deadline = yi_agent_lifecycle::deadline::Deadline::after(
-            yi_agent_subagent::attach::MANAGED_START_BUDGET,
-        );
-        // One conversation per `run` invocation. The key is stable for its lifetime,
-        // which is what makes a retried authorization resolve to the same root.
-        let thread_key = format!("run:{}:{}", std::process::id(), uuid::Uuid::new_v4());
-        let observer = std::sync::Arc::new(crate::managed_startup::FileTraceObserver::from_env());
-        // The whole start, in order, before any tool or turn exists: a refusal at any
-        // stage must end the command instead of degrading it to a direct spawn.
-        let started = crate::managed_startup::start_managed_run(
-            crate::managed_startup::ManagedStartRequest {
-                cfg: config,
-                runtime_dir: runtime_dir.clone(),
-                instance_home,
-                expected,
-                client_kind: yi_agent_lifecycle::types::ClientKind::Headless,
-                client_run_id: crate::frontend_lease::new_client_run_id("run"),
-                thread_key: thread_key.clone(),
-                workspace: config.workdir.clone(),
-                extra_roots: Vec::new(),
-                deadline,
-            },
-            observer,
-            // The conversation key doubles as the root's thread id: `run` has one
-            // conversation per invocation, and delegation tagging must name the same
-            // one the authority was obtained for.
-            &thread_key,
-        )
-        .map_err(|refusal| anyhow::anyhow!("managed runtime: {refusal}"))?;
-        Ok(HeadlessRuntimeSession {
-            socket_path: started.admitted.attached.socket_path.clone(),
-            attached_root: crate::tui::subagents::AttachedRoot {
-                session_id: started.admitted.attached.attached_root.session_id.clone(),
-                task_id: started.admitted.attached.attached_root.task_id.clone(),
-                capability: started.admitted.attached.attached_root.capability.clone(),
-                workspace: started.admitted.attached.attached_root.workspace.clone(),
-            },
-            embedded_daemon: None,
-            frontend_lease: Some(started.admitted.lease.clone()),
-            managed: Some(ManagedRunOwnership {
-                owner: started.owner,
-                root: Some(started.root),
-            }),
-        })
-    })())
-}
-
-/// Attach through the managed policy, or report `None` when the policy is embedded.
-///
-/// `None` and `Unavailable` mean different things and must not be conflated: the
-/// caller falls through to the embedded path on `None`, while `Unavailable` is the
-/// managed path's own verdict and has to reach the user. Folding them together
-/// would silently start an embedded daemon under a policy that forbids one.
-fn attach_managed_tui_runtime(
-    config: &config::Config,
-    thread_key: &str,
-) -> Option<TuiRuntimeSession> {
-    use yi_agent_subagent::attach::{BringUpPolicy, process_bringup_choice};
-
-    let choice = process_bringup_choice();
-    if choice.policy != BringUpPolicy::Managed {
-        return None;
-    }
-    let Some(expected) = choice.expected else {
-        let reason = "managed runtime: this build did not identify its artifact".to_string();
-        tracing::warn!("{reason}");
-        return Some(TuiRuntimeSession::unavailable(reason));
-    };
-    let Some(instance_home) = choice.instance_home else {
-        let reason = "managed runtime: no instance home to scope the daemon to".to_string();
-        tracing::warn!("{reason}");
-        return Some(TuiRuntimeSession::unavailable(reason));
-    };
-    let runtime_dir = runtime_directory_for(&config.workdir);
-    ignore_project_local_runtime_state(&config.workdir);
-    let deadline = yi_agent_lifecycle::deadline::Deadline::after(
-        yi_agent_subagent::attach::MANAGED_START_BUDGET,
-    );
-    // Ordered start: bring-up, then *this process's* lease and heartbeat, then the
-    // conversation's root authority, then the attach. Attaching first -- what this path
-    // used to do -- asks a managed daemon for a root the guardian never authorized.
-    let observer = std::sync::Arc::new(crate::managed_startup::FileTraceObserver::from_env());
-    let mut pending = match crate::managed_startup::begin_managed_frontend(
-        crate::managed_startup::ManagedStartRequest {
-            cfg: config,
-            runtime_dir: runtime_dir.clone(),
-            instance_home,
-            expected,
-            client_kind: yi_agent_lifecycle::types::ClientKind::Tui,
-            client_run_id: crate::frontend_lease::new_client_run_id("tui"),
-            thread_key: thread_key.to_string(),
-            workspace: config.workdir.clone(),
-            extra_roots: Vec::new(),
-            deadline,
-        },
-        observer,
-    ) {
-        Ok(pending) => pending,
-        Err(refusal) => {
-            let reason = format!("managed runtime: {refusal}");
-            tracing::warn!(stage = ?refusal.stage, cause = %refusal.cause, "{reason}");
-            return Some(TuiRuntimeSession::unavailable(reason));
-        }
-    };
-    // The conversation root is built from the authorization the start just obtained, so
-    // the attach uses that authority instead of asking the guardian for a second one
-    // (and a second client) later.
-    let root = match pending.managed_root(config, thread_key) {
-        Ok(root) => root,
-        Err(cause) => {
-            let reason = format!("managed runtime: {cause}");
-            tracing::warn!(%cause, "{reason}");
-            return Some(TuiRuntimeSession::unavailable(reason));
-        }
-    };
-    // The order is the contract: a root may only be given a channel after it is
-    // attached, so the attach above is what the channel is opened against.
-    let owner = match pending.open_managed_channel() {
-        Ok(owner) => owner,
-        Err(refusal) => {
-            let reason = format!("managed runtime: {refusal}");
-            tracing::warn!(stage = ?refusal.stage, cause = %refusal.cause, "{reason}");
-            return Some(TuiRuntimeSession::unavailable(reason));
-        }
-    };
-    let admitted = match pending.admit() {
-        Ok(admitted) => admitted,
-        Err(refusal) => {
-            let reason = format!("managed runtime: {refusal}");
-            tracing::warn!(stage = ?refusal.stage, cause = %refusal.cause, "{reason}");
-            return Some(TuiRuntimeSession::unavailable(reason));
-        }
-    };
-    // `AttachedProjectRuntime` owns a daemon handle and a supervision handle, so it is
-    // moved into the session rather than cloned: the handles must be dropped by whoever
-    // ends the session.
-    let socket_path = admitted.attached.socket_path.clone();
-    let project_root = admitted.attached.project_root.clone();
-    let attached_root = crate::tui::subagents::AttachedRoot {
-        session_id: admitted.attached.attached_root.session_id.clone(),
-        task_id: admitted.attached.attached_root.task_id.clone(),
-        capability: admitted.attached.attached_root.capability.clone(),
-        workspace: admitted.attached.attached_root.workspace.clone(),
-    };
-    Some(TuiRuntimeSession::Attached(Box::new(AttachedTuiRuntime {
-        socket_path,
-        attached_root,
-        // Managed mode never owns the daemon; the guardian does.
-        embedded_daemon: None,
-        supervisor: yi_agent_runtime::supervise::for_daemon_ownership(
-            &project_root,
-            // The directory, not the socket: supervision reads the flags file
-            // beside it. `owns_daemon` is false here, so this only decides what
-            // an idle handle would have looked like.
-            &runtime_directory_for(&project_root),
-            false,
-        ),
-        managed: Some(Box::new(ManagedTuiStart {
-            admitted,
-            owner,
-            root,
-        })),
-    })))
-}
-
 fn attach_tui_runtime(
     cli: &Cli,
     config: &config::Config,
     conversation: Option<&str>,
 ) -> TuiRuntimeSession {
-    // The per-conversation key a managed start authorizes a root under. It has to be
-    // stable for the whole conversation, so it comes from the store that outlives
-    // individual turns. A conversation with no store (persistence failed) still gets
-    // one key; `attach_managed_tui_runtime` mints it once rather than per attach.
-    let thread_key = conversation
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("tui:{}", uuid::Uuid::new_v4()));
-
-    // The policy decides *who owns the daemon*; everything below this branch is
-    // the embedded path, which stays byte-for-byte as it was.
-    if let Some(session) = attach_managed_tui_runtime(config, &thread_key) {
-        return session;
-    }
     let runtime_dir = runtime_directory_for(&config.workdir);
     let database = runtime_database_path(&runtime_dir);
     // A socket path that cannot be derived is a configuration problem, not a
@@ -1953,7 +1472,6 @@ fn attach_tui_runtime(
             &runtime_dir,
             owns_daemon,
         ),
-        managed: None,
     }))
 }
 
@@ -2681,13 +2199,11 @@ fn run_headless(
             // after the agent is built below. A `fork:true` spawn in `run` mode
             // reads this handle at call time.
             let caller = crate::tui::subagents::CallerContext::unbound();
-            let ownership = runtime.ownership();
             let setup = build_headless_root_tools(
                 &config,
                 runtime.socket_path.clone(),
                 &runtime.attached_root,
                 caller.clone(),
-                ownership.as_ref(),
             )?;
             runtime_caller = Some(caller);
             setup
@@ -2817,25 +2333,11 @@ fn run_headless(
         rt.block_on(manager.shutdown());
     }
 
-    if let Some(mut runtime) = headless_runtime {
-        detach_headless_runtime_root(&runtime);
+    if let Some(runtime) = headless_runtime {
         // The detach comes first: the root is closed while this process is still a
-        // live client, so the reclaim that follows cannot race an attach. Both the
-        // success and the failure path land here -- a run that errored still owns
-        // whatever work it started.
-        if let Some(lease) = runtime.frontend_lease.take() {
-            match lease.release() {
-                Some(result) if !result.stopped => {
-                    // Say it out loud: `run` exits with the turn's code, and a
-                    // silent failed teardown would look like a clean exit.
-                    eprintln!(
-                        "[yi-agent] 退出时仍有工作未停止: {}",
-                        result.failures.join("; ")
-                    );
-                }
-                _ => {}
-            }
-        }
+        // live client. Both the success and the failure path land here -- a run that
+        // errored still owns whatever work it started.
+        detach_headless_runtime_root(&runtime);
         let _embedded_daemon = runtime.embedded_daemon.as_ref();
         drop(runtime);
     }
@@ -3292,11 +2794,6 @@ fn run_tui_agent(
             std::path::PathBuf,
             crate::tui::subagents::AttachedRoot,
         )>));
-        // The TUI is one frontend for the whole session: every thread it opens
-        // shares this lease, and the lease is released once, on exit.
-        let frontend_lease = Arc::new(std::sync::Mutex::new(
-            None::<crate::frontend_lease::FrontendLeaseHandle>,
-        ));
         let is_running = Arc::new(AtomicBool::new(false));
 
         enum DriverInput {
@@ -3324,7 +2821,6 @@ fn run_tui_agent(
         );
         let rebuild_decision_rx = Arc::clone(&decision_rx);
         let runtime_detach_for_driver = Arc::clone(&runtime_detach);
-        let frontend_lease_for_driver = Arc::clone(&frontend_lease);
         let mcp_for_driver = Arc::clone(&mcp);
         let mcp_for_teardown = Arc::clone(&mcp);
 
@@ -3522,11 +3018,6 @@ fn run_tui_agent(
         }
 
         let driver_workdir = snapshot_workdir.clone();
-        // The driver learns this session's owner mid-flight (on runtime attach) and
-        // must be able to upgrade the shared process manager from inside the spawned
-        // task. A clone of the same `Arc` is what makes that upgrade visible to the
-        // TUI's process tools, which hold their own clone.
-        let process_manager_for_driver = Arc::clone(&process_manager);
         let side_publisher_for_driver = side_publisher.as_ref().cloned();
         // 主 driver 也需要一个命令端:clear 前要建立父变更屏障。
         let side_commands_for_driver = side_publisher.as_ref().and(side_commands_tx_for_driver);
@@ -3549,7 +3040,6 @@ fn run_tui_agent(
 
         let driver = tokio::spawn(async move {
             let mut root_activated = false;
-            let mut lease_lost_reported = false;
             let mut current_runtime: Option<TuiRuntimeSession> = None;
             // 跨轮存活：committed 累计要连续，重建会把用量断在每轮边界上。
             // 跨轮存活：committed 累计要连续，重建会把用量断在每轮边界上。
@@ -3623,7 +3113,6 @@ fn run_tui_agent(
                         attached_root,
                         embedded_daemon,
                         supervisor,
-                        managed,
                     } = *attached;
                     if let Some(daemon) = &embedded_daemon {
                         tracing::info!("embedded subagent runtime started for TUI");
@@ -3657,44 +3146,6 @@ fn run_tui_agent(
                         attached_root.clone(),
                     );
                     let runtime_workdir = attached_root.workspace.path.clone();
-                    // A managed session already holds its lease, its root
-                    // authority and its spawn channel: they were taken in
-                    // order by `attach_managed_tui_runtime`, *before* any
-                    // root was attached. Registering here would be a second
-                    // frontend for one process, and asking for a channel
-                    // again would open one the start did not gate on -- so
-                    // the managed arm reuses what the start proved.
-                    //
-                    // The embedded arm keeps its historical shape: no
-                    // guardian answers, so `register` reports `None` and the
-                    // tools spawn directly, which is correct when this
-                    // process owns the daemon.
-                    let (lease_handle, managed_owner) = match &managed {
-                        Some(start) => (
-                            Some(start.admitted.lease.clone()),
-                            Some(start.owner.clone()),
-                        ),
-                        None => {
-                            let lease = crate::frontend_lease::FrontendLeaseHandle::register(
-                                &runtime_directory_for(&runtime_workdir),
-                                yi_agent_lifecycle::types::ClientKind::Tui,
-                                crate::frontend_lease::new_client_run_id("tui"),
-                            )
-                            .ok()
-                            .flatten();
-                            let owner = lease
-                                .as_ref()
-                                .and_then(|lease| lease.managed_owner());
-                            (lease, owner)
-                        }
-                    };
-                    // The process manager is upgraded only after the
-                    // rebuild succeeds (see below). Upgrading it here
-                    // would leave it owned by a lease this arm may
-                    // still have to release, and a released lease
-                    // refuses every later channel -- so the tools
-                    // would fail one by one, minutes later.
-                    let managed_for_process = managed_owner.clone();
                     let mut next_registry = build_tui_root_tools(
                         &base_registry,
                         &config,
@@ -3702,7 +3153,6 @@ fn run_tui_agent(
                         &attached_root,
                         caller_for_attach.clone(),
                         &mcp_for_driver,
-                        managed.as_deref(),
                     );
                     mcp_for_driver.refresh_registry(&mut next_registry);
                     let next_tools = Arc::new(next_registry);
@@ -3722,31 +3172,6 @@ fn run_tui_agent(
                                 Arc::clone(&handle),
                             );
                             caller_for_attach.bind(handle);
-                            // The process tools were registered at
-                            // startup, before this session had an
-                            // owner. Upgrade the *same* manager so
-                            // later `process_start` calls belong to
-                            // this frontend too; rebuilding it would
-                            // drop the handles to anything already
-                            // running.
-                            if let Some((policy, spawner)) = managed_for_process
-                            {
-                                process_manager_for_driver
-                                    .adopt_managed(policy, spawner);
-                            }
-                            // The lease was taken above, before the
-                            // tools were built; hand it to the driver
-                            // now that the rebuild succeeded. A
-                            // runtime with a guardian counts this
-                            // process as a frontend, and without the
-                            // lease its work would be reclaimed as
-                            // abandoned after 30 s of tool calls.
-                            if let Some(lease) = lease_handle {
-                                *frontend_lease_for_driver
-                                    .lock()
-                                    .expect("frontend lease mutex poisoned") =
-                                    Some(lease);
-                            }
                             current_runtime =
                                 Some(TuiRuntimeSession::Attached(Box::new(
                                     AttachedTuiRuntime {
@@ -3754,25 +3179,11 @@ fn run_tui_agent(
                                         attached_root,
                                         embedded_daemon,
                                         supervisor,
-                                        managed,
                                     },
                                 )));
                             root_activated = false;
                         }
                         Err(error) => {
-                            // The rebuild failed, so nothing here
-                            // holds a managed owner. Give the lease
-                            // back rather than dropping it: a
-                            // dropped lease stops renewing, and the
-                            // guardian would then reclaim work for a
-                            // frontend that is still running. Off the
-                            // driver task so a slow guardian cannot
-                            // stall the UI.
-                            if let Some(lease) = lease_handle {
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = lease.release();
-                                });
-                            }
                             if let Some((socket, root)) = runtime_detach_for_driver
                                 .lock()
                                 .expect("runtime detach mutex poisoned")
@@ -4335,28 +3746,6 @@ fn run_tui_agent(
                 // the turn ended when its stream did.
                 drop(run_control.take());
                 is_running_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-
-                // If the runtime stopped counting this session as present, say so
-                // once. The user is otherwise staring at a working UI while the
-                // guardian is on its way to reclaiming this client's work, and the
-                // first symptom would be a task that quietly vanished.
-                let lost_client = frontend_lease_for_driver
-                    .lock()
-                    .expect("frontend lease mutex poisoned")
-                    .as_ref()
-                    .filter(|lease| lease.is_lost())
-                    .map(|lease| lease.client_run_id().to_string());
-                if let Some(client_run_id) = lost_client.filter(|_| !lease_lost_reported) {
-                    lease_lost_reported = true;
-                    tracing::warn!(%client_run_id, "frontend lease lost");
-                    let _ = agent_tx
-                        .send(yi_agent_core::AgentEvent::Notice {
-                            level: yi_agent_core::NoticeLevel::Warn,
-                            text: "运行时不再把本会话视为在线，其工作可能已被回收"
-                                .to_string(),
-                        })
-                        .await;
-                }
             }
             if current_runtime.is_some()
                 && let Some((socket, root)) = runtime_detach_for_driver
@@ -4441,26 +3830,6 @@ fn run_tui_agent(
             detach_tui_runtime_root(&socket, &root);
         }
 
-        // Leaving is explicit, and it happens after the detach: the root is closed
-        // first so the reclaim that follows has nothing of ours left to interrupt.
-        // A `None` result means the answer did not arrive -- the work may still be
-        // stopping, and saying otherwise would be a claim nobody verified.
-        if let Some(lease) = frontend_lease
-            .lock()
-            .expect("frontend lease mutex poisoned")
-            .take()
-        {
-            match lease.release() {
-                Some(result) if !result.stopped => {
-                    tracing::warn!(
-                        failures = ?result.failures,
-                        "some work had not stopped when this session left"
-                    );
-                }
-                _ => {}
-            }
-        }
-
         // TUI exited; abort the driver task to clean up
         // (driver may still be blocked on input_rx.recv() if agent was idle)
         driver.abort();
@@ -4538,48 +3907,34 @@ fn manual_compaction_outcome_event(
 mod tests {
     use super::*;
 
-    /// No entry point declares itself managed during the Phase 1 cutover.
+    /// The managed runtime surface is gone from the CLI.
     ///
-    /// The previous contract split entry points into "shipped frontends" (TUI,
-    /// headless `run`, the stdio sidecar) and everything else. Phase 1 removes that
-    /// split: every entry point brings up its own embedded runtime, so the
-    /// declaration must answer `false` for all of them, and a later regression that
-    /// quietly re-introduces a `true` arm shows up here.
-    ///
-    /// The exhaustive argument list is kept as a table so the pinned set of entry
-    /// points stays visible even while every row expects the same answer. An
-    /// explicit `YI_AGENT_BRINGUP=managed` remains the only way to reach the
-    /// managed path; it is resolved elsewhere and is not what this function decides.
+    /// `internal-runtime` (identity / guardian / daemon) was the only way a
+    /// caller could reach the managed bring-up roles. The embedded runtime needs
+    /// no such entry point, so the subcommand must not parse, and the embedded
+    /// entry points must keep parsing exactly as before. This is the regression
+    /// guard: a later change that reintroduces a managed role trips here.
     #[test]
-    fn is_managed_frontend_declares_nothing_during_the_phase_one_cutover() {
-        for (arguments, expected) in [
+    fn the_managed_runtime_subcommand_is_gone_but_embedded_entries_parse() {
+        assert!(
+            Cli::try_parse_from(["yi-agent", "internal-runtime", "identity"]).is_err(),
+            "the internal-runtime subcommand must no longer exist"
+        );
+
+        for arguments in [
             // The TUI: no subcommand.
-            (vec!["yi-agent"], false),
-            (vec!["yi-agent", "run", "hi"], false),
-            (
-                vec!["yi-agent", "app-server", "--listen", "stdio://"],
-                false,
-            ),
-            // Manual and internal entry points keep their own semantics.
-            (vec!["yi-agent", "daemon", "status"], false),
-            (vec!["yi-agent", "resident", "watch"], false),
-            (vec!["yi-agent", "web"], false),
-            (vec!["yi-agent", "agents"], false),
-            (vec!["yi-agent", "completions", "zsh"], false),
-            (vec!["yi-agent", "internal-runtime", "identity"], false),
-            // A relay-only or ws server owns no local runtime: it forwards.
-            (
-                vec!["yi-agent", "app-server", "--listen", "ws://127.0.0.1:1"],
-                false,
-            ),
+            vec!["yi-agent"],
+            vec!["yi-agent", "run", "hi"],
+            vec!["yi-agent", "app-server", "--listen", "stdio://"],
+            vec!["yi-agent", "daemon", "status"],
+            vec!["yi-agent", "resident", "watch"],
+            vec!["yi-agent", "web"],
+            vec!["yi-agent", "agents"],
+            vec!["yi-agent", "completions", "zsh"],
+            vec!["yi-agent", "app-server", "--listen", "ws://127.0.0.1:1"],
         ] {
-            let cli = Cli::try_parse_from(&arguments)
+            Cli::try_parse_from(&arguments)
                 .unwrap_or_else(|error| panic!("{arguments:?} must parse: {error}"));
-            assert_eq!(
-                is_managed_frontend_entry(cli.command.as_ref()),
-                expected,
-                "{arguments:?} took the wrong side of the managed-frontend line"
-            );
         }
     }
 
@@ -6222,7 +5577,6 @@ mod tests {
             "/tmp/runtime.sock".into(),
             &root,
             crate::tui::subagents::CallerContext::unbound(),
-            None,
         )
         .expect("attached headless setup");
         let names = registry
@@ -6325,7 +5679,6 @@ mod tests {
             &root,
             crate::tui::subagents::CallerContext::unbound(),
             &mcp,
-            None,
         );
         let names = registry
             .schemas()
@@ -7455,83 +6808,6 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(seen, vec![a, b]);
     }
-    /// Both frontends must consult the bring-up policy before starting a daemon.
-    ///
-    /// A source assertion is the honest tool here: the property is "this exact
-    /// call site branches on the policy", and a behavioural test would need a real
-    /// guardian plus a process-wide `OnceLock` for every case. Needles are built
-    /// from fragments so the test's own source cannot satisfy them.
-    #[test]
-    fn both_frontends_dispatch_on_the_bring_up_policy() {
-        let source = include_str!("main.rs");
-        let caller = ["process_bringup", "_choice()"].concat();
-        let managed = ["BringUpPolicy", "::Managed"].concat();
-
-        for (name, anchor) in [
-            ("tui", ["fn attach_managed_tui", "_runtime("].concat()),
-            (
-                "headless",
-                ["fn attach_managed_headless", "_runtime("].concat(),
-            ),
-        ] {
-            let body = source
-                .split(&anchor)
-                .nth(1)
-                .and_then(|rest| rest.split("\nfn ").next())
-                .unwrap_or_else(|| panic!("{name} managed dispatch must exist"));
-            assert!(
-                body.contains(&caller),
-                "{name} must read the process bring-up choice"
-            );
-            assert!(
-                body.contains(&managed),
-                "{name} must branch on the managed policy"
-            );
-        }
-
-        // And the embedded path must stay reachable: a policy that is not managed
-        // returns early, which is what keeps today's behaviour byte-for-byte.
-        let tui = source
-            .split(&["fn attach_managed_tui", "_runtime("].concat())
-            .nth(1)
-            .and_then(|rest| rest.split("\nfn ").next())
-            .expect("tui dispatch");
-        assert!(
-            tui.contains("!= BringUpPolicy::Managed") && tui.contains("return None"),
-            "a non-managed policy must fall through to the embedded path"
-        );
-
-        // The dispatch has to be *called*. Defining it and forgetting to invoke it
-        // is the exact failure this whole change exists to fix, so assert the call
-        // site in each entry point rather than only the helper's body.
-        // Anchored on the `fn` name only: the parameter list is allowed to grow
-        // (it carries the conversation now), and a needle that pins the old
-        // one-line signature would fail for that reason rather than for a missing
-        // dispatch.
-        for (name, anchor, call) in [
-            (
-                "attach_tui_runtime",
-                ["fn attach_tui", "_runtime("].concat(),
-                ["attach_managed_tui", "_runtime(config"].concat(),
-            ),
-            (
-                "attach_headless_runtime",
-                ["fn attach_headless", "_runtime("].concat(),
-                ["attach_managed_headless", "_runtime(config"].concat(),
-            ),
-        ] {
-            let body = source
-                .split(&anchor)
-                .nth(1)
-                .and_then(|rest| rest.split("\nfn ").next())
-                .unwrap_or_else(|| panic!("{name} must exist"));
-            assert!(
-                body.contains(&call),
-                "{name} must call its managed dispatch before starting a daemon"
-            );
-        }
-    }
-
     /// S8: a failed session activation is a diagnostic, never a reason to drop the
     /// user's prompt or abort a one-shot run.
     #[test]

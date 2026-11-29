@@ -17,8 +17,10 @@
 - [x] Process 空选择器占位误报冲突与相邻参数/读取缺陷（2026-11-16）— read/kill 在 exactly-one 前忽略空/纯空白；start 的空名称/空 readiness 按未指定；零读取预算拒绝、陈旧游标正确报 truncated、RPC 非法分页参数不静默回退、超大 readiness deadline 不 panic。实现：`yi-agent-tools/src/process/{tools,manager}.rs`、`yi-agent-app-server/src/rpc/process.rs`；判据：Process 43 项、provider schema 1 项、Process RPC 6 项回归通过。逐项先红后绿证据见 [审查记录](testing/process-tools-audit-2026-11-16.md)。未替换正在运行的 app。
 
 - [ ] Process 受管 waiter/kill 句柄竞争（源码审查，2026-11-16；尚未做 guardian barrier 实测）— `process/manager.rs::spawn_waiter` 在 managed `try_exit().await` 期间 take 掉唯一 child，kill 可能看到空句柄并先报 Killed；改为 clone watcher 的方向需用阻塞 TryWait 响应的真 guardian 回归证明 kill 返回时已完成整组终止。不得靠伪造本地 child 状态宣称复现。[证据](testing/process-tools-audit-2026-11-16.md#additional-audit-findings-not-fixed-in-this-patch)。
+  **注（2026-11-29，remove-managed-runtime Phase 3/4）**：本条描述的受管运行时（guardian / managed channel / `managed_production_integration` / `managed_attach_authority`）已整体删除，所述代码不再存在；保留原条目作为历史记录，未标记为已修复。
 
 - [ ] Process 受管 IPC 错误被当作退出、终止错误未回报（源码审查，2026-11-16）— `process/manager.rs::SpawnedChild::try_exit` 把 managed `Err(_)` 映射为 `Some(None)`；`terminate` 忽略 guardian 终止错误。IPC 失败不等于进程退出，需明确状态/错误传播政策并通过失效 guardian channel 回归验证，不在本轮参数兼容 patch 内推断修复。[证据](testing/process-tools-audit-2026-11-16.md#additional-audit-findings-not-fixed-in-this-patch)。
+  **注（2026-11-29，remove-managed-runtime Phase 3/4）**：本条描述的受管运行时（guardian / managed channel / `managed_production_integration` / `managed_attach_authority`）已整体删除，所述代码不再存在；保留原条目作为历史记录，未标记为已修复。
 
 - [ ] 桌面 ProcessDetail 终止失败无 catch、确认按钮不能重试（源码审查，2026-11-16）— `desktop/src/components/ProcessDetail.tsx` 的确认回调在设 submitted 后 await `onKill`，失败跳过关闭且无 rejection 处理；App callback 只有 try/finally。完成判据：加入失败后显示错误且可重试的真实组件测试，消除未处理 promise rejection；尚未实现。[证据](testing/process-tools-audit-2026-11-16.md#additional-audit-findings-not-fixed-in-this-patch)。
 
@@ -387,6 +389,7 @@
   **定性：并发 flake，非逻辑错误。** 单独跑 **3/3 通过**（14.68s / 14.35s / 14.65s，`cargo test -p yi-agent --test managed_production_integration quitting_one_frontend_leaves_the_others_work_running`），每次远低于用例自己的 60s 预算；只在 `--workspace` 全量并发时命中，属既有 flake 而非本轮改动引入（本轮图片修复未触及 lifecycle/lease/reclaim 任何代码）。
   **触发形状：** 该用例是重型集成测试——会真的拉起 TUI（pty）与 headless 两个前端、两个 mock tool-calling 网关，并按**事实**等待 `await_two_owners_in_journal`（60s 预算）与 `wait_for_reclaim(..., RELEASE_BUDGET)`。全量并发时 guardian 记账与进程回收被其它 5000+ 用例挤占 CPU，等待预算用尽即断言失败。它的失败信息本身已经区分了「TUI 偷了 run 的工作」与「run 自己停了」，所以红的时候看 `failures`/`run_alive` 字段即可判定是不是预算耗尽。
   **未做：** 未改等待预算、未加串行标记。把预算调大只会掩盖问题并拖慢全部 CI；真要收敛应把它挪到独立的串行 profile（`just ci` 之外的重集成入口），那是独立决策，不在本次范围。复现只需全量并发跑几次；定性只需上面那条单跑命令 3/3 通过。
+  **注（2026-11-29，remove-managed-runtime Phase 3/4）**：本条描述的受管运行时（guardian / managed channel / `managed_production_integration` / `managed_attach_authority`）已整体删除，所述代码不再存在；保留原条目作为历史记录，未标记为已修复。
 
 - [ ] P3 `yi-agent-store::runtime_ipc a_wait_longer_than_the_client_deadline_still_completes` 在高负载全量的 `just ci` 里偶发失败（2026-11-27 发现）。
   **定性：时序余量不足，不是等待逻辑回归。** 失败断言是 `this test only proves anything if the wait crossed the old bound: 26.759109292s`——它要求实测等待**超过 30s**，而这次只等到 26.76s。同一环境下单独跑该用例 `PASS [31.293s]`，说明等待本身能跨过旧上限；差值来自负载抖动。
@@ -440,6 +443,7 @@
   **审查后明确的剩余工作**：`plugin/install` 的 `managed_session || retired` 只保护带 shell 授权的连接和已退休实例，不能保护 managed 宿主内无 shell 授权的远程连接；原文“不受本 bug 影响”的结论范围过大。新增 watch 判据只读入口声明，与 `process_bringup_choice` 的环境覆盖规则也不一致。Tauri 壳 `useRuntimeLease` 静默吞错未修；旧 embedded daemon 可在 App 退出后继续占用 runtime，禁止新启动不等于存量恢复。新增隔离侧车负测试不证明真实 App 能委派，daemon journal 不覆盖 detached 进程。已装正式 app 不含本修复，不能宣称已部署生效。
 
 - [ ] P1 App subagent 启动与端到端恢复尚未闭环 — [2026-11-09 修复 spec](superpowers/specs/2026-11-09-app-subagent-startup-repair-design.md)、[实施 plan](superpowers/plans/2026-11-09-app-subagent-startup-repair-impl.md)、[多轮自审记录](superpowers/reviews/2026-11-09-app-subagent-startup-spec-review.md)、[plan 源码复审](superpowers/reviews/2026-11-09-app-subagent-startup-plan-review.md)（2026-11-11 已在隔离分支补充稳定 root 重连、客户端撤销准入、owner 隔离、managed 装配失败显式报错与桌面准备/重试提示；见[本轮计划](superpowers/plans/2026-11-11-desktop-subagent-reconnect-repair.md)。桌面 2919、native 292、store 598、lifecycle 149、app-server 1637 条测试通过；最终完整 CI 6442 passed / 41 skipped，真实 managed sidecar 首次及历史重开后的 child shell/wait 均通过。隔离 App 窗口验收仍需辅助功能授权，正式 App 未替换）。范围：统一有效 bring-up policy 与所有 embedded 自动启动入口；阻止 managed 宿主中的远程 plugin/install 恢复旧自愈；存量 daemon 选择与当前 daemon 认证就绪；让准备失败可见。完成判据：spec A1–A11 有适用验证证据，真实 App 完成 `spawn_agent → 子代理 echo hello → wait_agent`，不得用 CLI 或 `_shell/prepare` 成功替代。用户要求不得自行合并。
+  **注（2026-11-29，remove-managed-runtime Phase 3/4）**：本条描述的受管运行时（guardian / managed channel / `managed_production_integration` / `managed_attach_authority`）已整体删除，所述代码不再存在；保留原条目作为历史记录，未标记为已修复。
 
 - [x] 装 MCP 时点了同意，会话侧栏一直挂着黄点（`awaiting_approval`），流程卡住不动（用户报告：「明明我点了同意，但这个会话上面有一个黄点，然后一直没有成功执行下去」）。**两条独立缺陷，都能让「同意」看起来没生效。**
 
