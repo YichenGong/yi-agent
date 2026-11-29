@@ -9977,6 +9977,35 @@ describe("App 项目看板入口", () => {
     });
   });
 
+  it("手机端打开项目看板时渲染移动端单列看板视图", async () => {
+    // 手机端判定走 isIos() / 已持久化的 relay 绑定，与 matchMedia 无关，
+    // 所以这里用与其它 iOS 用例相同的方式摆出「已配对的手机」现场。
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({
+        url: "wss://relay.test/ws",
+        token: "yia_tok",
+        projects: [{ profileId: "local", session: "s1" }],
+      }),
+    );
+    state.platformUa =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "手机端项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
+    expect(await screen.findByText("手机端项目卡")).toBeTruthy();
+    expect(document.querySelector("[data-mobile-kanban]")).not.toBeNull();
+  });
+
   it("看板打开时对应侧栏行标 aria-current，关闭后取消", async () => {
     state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];

@@ -4944,6 +4944,7 @@ export default function App() {
                 </div>
                 <ProjectKanban
                   enabled
+                  isMobile={isMobile}
                   paused={kanbanEnabled !== true}
                   project={kanbanProject}
                   call={kanbanCall}
