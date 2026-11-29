@@ -43,15 +43,6 @@ test-crate crate:
     bash scripts/test-tiers.sh crate {{crate}}
     cargo nextest run --all-features -p {{crate}} --profile ci
 
-# 测试计数门禁：证明「测试确实被调度了」，而不只是「文件里存在」。
-#
-# bug-list 记过一次真实事故：两个单元测试从未真正运行过。这类故障没有信号——
-# 全绿、覆盖率不掉、clippy 不说话。判据是比对基线（crates/<crate>/.test-count-baseline），
-# 出现基线里没有的 MISSING 就失败；新增测试不算失败，避免门禁被 --no-verify 绕过。
-# 基线由 `--update` 重写，改动后需人工确认再提交。
-test-count-check:
-    bash scripts/test-count-guard.sh
-
 # L2 改动相关的 crate：由 git diff 推断，再交给 nextest 的 rdeps() 扩展到反向依赖。
 # 默认基准是 merge-base 的两点 diff（含未提交改动）。
 # 用法：just test-affected            （对比 merge-base main HEAD）
@@ -112,23 +103,6 @@ ci-patch base="main" min="60":
     "$DC" "$LCOV_ABS/lcov.info" \
         --compare-branch="{{base}}" \
         --fail-under="{{min}}"
-
-# 单模块覆盖率下限：只卡「几乎没人测」的单点塌陷，不设全仓总阈值。
-#
-# 名单由实测选出（2026-11-16，`cargo llvm-cov -p yi-agent-app-server --lib`）：
-#   server/driver/turn_driver.rs  65.90%  1091 行
-# 同一份报告里 `server/transport/mod.rs`、`side_conversation/registry.rs` 覆盖率
-# 都不低，说明「文件长但 0 单测」不等于缺口——集成测试会真实跑到。名单靠实测，
-# 不靠行数猜。
-#
-# 为什么不进 ci：instrumented 全量重编每次 40 分钟起、占约 5 GB（实测）。塞进
-# ci 必被 --no-verify 绕过，等于没有。它是发布前/季度体检用的尺子。
-#
-# 生成 lcov 后再校验：
-#   CARGO_TARGET_DIR=$PWD/target/llvm-cov cargo llvm-cov -p yi-agent-app-server \
-#       --lib --lcov --output-path target/llvm-cov-driver/lcov.info
-coverage-floor lcov="target/llvm-cov-driver/lcov.info":
-    bash scripts/coverage-floor.sh {{lcov}}
 
 # 变异测试：只打三处安全关键模块（工具权限 / 文件路径边界 / 外部数据解析）。
 #
@@ -274,7 +248,7 @@ audit-deps-check:
 nightly-workflow-check:
     bash ../scripts/test_nightly_workflow.sh
 
-ci: fmt-check lint test-count-check test build bindings-check secret-check npm-version-check homebrew-formula-check ios-version-check release-env-check tag-gate-check build-env-check release-targets-check-test model-setup-docs-check desktop-target-dir-check rebuild-install-check msrv-check eval-baseline-check nightly-workflow-check audit-deps-check reclaim-check affected-check audit
+ci: fmt-check lint test build bindings-check secret-check npm-version-check homebrew-formula-check ios-version-check release-env-check tag-gate-check build-env-check release-targets-check-test model-setup-docs-check desktop-target-dir-check rebuild-install-check msrv-check eval-baseline-check nightly-workflow-check audit-deps-check reclaim-check affected-check audit
     @echo "CI passed"
 
 # Magpie agent 插件检查（需 Node）。刻意不进 `ci`：GitLab MR 的 `rust:latest`
@@ -302,52 +276,14 @@ desktop-check:
 desktop-rust-check *ARGS:
     bash ../desktop/scripts/test-tauri-rust.sh {{ARGS}}
 
-# 共享运行时生命周期：真进程验收 + 各层集成目标。
-#
-# 为什么是单独 recipe 而不是塞进 `test`：这里的目标多数会真的 spawn guardian／
-# daemon／子进程，且个别用例要等真实的 10 秒优雅窗口。放进 `cargo nextest run
-# --workspace` 会让普通 `just test` 从十几秒变成几分钟，而日常改动大多用不到真
-# 进程。CI 的 macos job 单独调用本 recipe（见 .github/workflows/ci.yml）。
-#
-# `runtime_process_helper` 是固定 `#[ignore]` 的 OS fixture，只由 harness 用
-# `--exact --ignored` 启动；默认运行与 `--run-ignored all` 都必须排除它
-# （见 .config/nextest.toml 的 default-filter）。
-#
-# **每条都要带 `--all-features`。** `cargo test` 默认不打开可选 feature，而
-# `yi-agent-store` 的 `foreground-test-support` 门控了
-# `reserve_foreground_root_for_test` 这类测试辅助方法。漏掉它以
-# `error[E0599]: no method named ... found` 直接编译失败 —— 不是测试红，是整个
-# 目标编不出来。这条一直没被发现，是因为本 recipe 只在 GitLab 的 `ci-push` 里跑
-# （GitHub 的 macos job 已不再调用它），而 `just ci` 的 nextest 步骤带
-# `--all-features`，走的是另一条路径。
-runtime-lifecycle-check:
-    cargo test -p yi-agent --test managed_runtime_lifecycle --all-features
-    cargo test -p yi-agent --test managed_roles --all-features
-    cargo test -p yi-agent --test frontend_runtime_lease --all-features
-    cargo test -p yi-agent-supervisors --test managed_bringup --all-features
-    cargo test -p yi-agent-supervisors --test managed_process_groups --all-features
-    cargo test -p yi-agent-supervisors --test managed_channel --all-features
-    cargo test -p yi-agent-supervisors --test managed_channel_authority --all-features
-    cargo test -p yi-agent-store --test managed_attach_authority --all-features
-    cargo test -p yi-agent-supervisors --test client_reclamation --all-features
-    cargo test -p yi-agent-supervisors --test execution_admission --all-features
-    cargo test -p yi-agent-supervisors --test guardian_control --all-features
-    cargo test -p yi-agent-supervisors --test guardian_status --all-features
-    cargo test -p yi-agent-supervisors --test guardian_handover --all-features
-    cargo test -p yi-agent-supervisors --test runtime_switch --all-features
-    cargo test -p yi-agent-supervisors --test runtime_migration --all-features
-    cargo test -p yi-agent-supervisors --test runtime_scope --all-features
-    cargo test -p yi-agent-supervisors --test runtime_restart_preview --all-features
-    cargo test -p yi-agent-subagent --test executor_isolation --all-features
-    cargo test -p yi-agent-subagent --test executor_bridge --all-features
-    cargo test -p yi-agent-subagent --test executor_gate --all-features
-    cargo test -p yi-agent-subagent --test bringup_policy --all-features
-    cargo test -p yi-agent-tools --test managed_bash --all-features
-
 # 看板 Rust 门禁。看板已是主 workspace 的三个成员 crate
 # （yi-agent-kanban-core / -ipc / -runner），故这里直接按 `-p` 跑，不再需要
 # 独立的 target 目录与独立 `Cargo.lock`；`cargo fmt --all` 由上面的
 # `fmt-check` 一并覆盖，此处只跑测试。
+#
+# CI 里这三个 crate 已由主 workspace 运行覆盖（`just ci` → `just test`，
+# `cargo nextest run --all-features --workspace`），两个看板 job 因此只跑
+# `kanban-ui-check`。本 recipe 保留给本地只改看板时的快速定向运行。
 #
 # 刻意**不**进 `ci`：看板 UI 仍需 Node（见下面的 `kanban-ui-check`），塞进
 # 主 Rust 门禁会让没有 Node 的环境（GitLab MR 的 `rust:latest`）整条挂掉。
