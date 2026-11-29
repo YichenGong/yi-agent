@@ -148,13 +148,43 @@ fn build_list_all_response(
     let mut exists_of: HashMap<String, bool> = HashMap::new();
     let mut plain: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     let mut cards: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    let mut stale_driver_worktrees: Vec<String> = Vec::new();
 
     for (dir, metas) in scan_workspace_metas(dirs, seed_lead) {
+        // 驱动 worktree(`.worktrees/kanban*`)不是项目：无论目录是否存在、读取是否
+        // 失败、里面是否躺着误落盘的幽灵组长，都**永不**顶层成组，也不贡献「自己的
+        // 会话」。此前判定写在 `let Some(metas) = metas else { continue; }` 之后，
+        // 导致 worktree 被删后早退跳过抑制，反而以 `exists: false` 顶层目录冒出来。
+        let driver_worktree = crate::driver_worktree::is_driver_worktree(Path::new(&dir));
+        if driver_worktree {
+            let Some(metas) = metas else {
+                // 仅当确认目录已从磁盘消失才回收索引；目录还在只是临时 IO/权限错误时
+                // 不动索引，避免误删活跃卡片会话的发现入口。
+                if !Path::new(&dir).is_dir() {
+                    stale_driver_worktrees.push(dir);
+                }
+                continue;
+            };
+            // 驱动会话:归入 driver_project 指定的组(可为索引外的项目)。
+            for m in metas.iter().filter(|m| m.driver_project.is_some()) {
+                let target = m.driver_project.clone().unwrap();
+                if seen.insert(target.clone()) {
+                    order.push(target.clone());
+                    exists_of.insert(target.clone(), Path::new(&target).is_dir());
+                }
+                exists_of
+                    .entry(target.clone())
+                    .or_insert_with(|| Path::new(&target).is_dir());
+                cards.entry(target).or_default().push(summary(m));
+            }
+            continue;
+        }
+
         if seen.insert(dir.clone()) {
             order.push(dir.clone());
             exists_of.insert(dir.clone(), Path::new(&dir).is_dir());
         }
-        // `None` = 失效目录或读失败：组照留（threads 空），与抽取前一致。
+        // `None` = 失效目录或读失败：普通用户目录照留（threads 空），与抽取前一致。
         let Some(metas) = metas else {
             continue;
         };
@@ -162,19 +192,13 @@ fn build_list_all_response(
             .iter()
             .filter(|m| m.driver_project.is_none())
             .collect();
-        // 看板 worktree(`.worktrees/kanban*`)不是项目:它永不顶层成组,也不贡献
-        // 「自己的会话」。真机上这类目录里还躺着一个误落盘的幽灵组长
-        // (`role:"lead"`,`driver_project: None`)——若照旧把它算进 `own`,该
-        // worktree 就会在侧栏里变成一个带「组长」行的顶层项目组(用户报的现象)。
-        let driver_worktree = crate::driver_worktree::is_driver_worktree(Path::new(&dir));
         // 该目录有「自己的」普通会话(或本就为空)才作为顶层组保留;
-        // 否则它只是个看板 worktree,归拢后被抑制。
-        if !driver_worktree && (!own.is_empty() || metas.is_empty()) {
+        // 否则只含驱动会话，归拢后被抑制。
+        if !own.is_empty() || metas.is_empty() {
             for m in own {
                 plain.entry(dir.clone()).or_default().push(summary(m));
             }
         } else {
-            // 只含看板会话(或误落盘的幽灵组长):抑制顶层空组(稍后不产出)。
             seen.remove(&dir);
             order.retain(|d| d != &dir);
         }
@@ -190,6 +214,15 @@ fn build_list_all_response(
                 .or_insert_with(|| Path::new(&target).is_dir());
             cards.entry(target).or_default().push(summary(m));
         }
+    }
+
+    // 惰性自愈：把本次扫到的已消失驱动 worktree 一次性从 `workspaces.json` 摘除，
+    // 放在 `collect_pinned` 之前让后续置顶收集立刻少扫这批死路径。失败只记日志，
+    // 不阻断 `thread/listAll` 正常返回。
+    if !stale_driver_worktrees.is_empty()
+        && let Err(e) = workspaces.remove_many(&stale_driver_worktrees)
+    {
+        eprintln!("[app-server] failed to prune stale driver worktrees: {e}");
     }
 
     let groups: Vec<serde_json::Value> = order
