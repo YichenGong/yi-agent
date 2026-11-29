@@ -3695,7 +3695,8 @@ export default function App() {
     // 切了会话的话 `store.currentId` 已经不是这一条了。
     const sent = await send(SUPERPOWERS_INSTALL_PROMPT, threadId);
     if (!sent) {
-      setCurrentError("已创建安装会话，但发送安装指令失败，请稍后重试");
+      store.view(threadId).session.lastError =
+        "已创建安装会话，但发送安装指令失败，请稍后重试";
       force((v) => v + 1);
     }
   };

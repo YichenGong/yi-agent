@@ -64,6 +64,8 @@ export function KanbanGuideModal({
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  // 每次打开弹窗递增世代：防止上次未收尾的异步安装/复制回调在重新打开后写回脏状态。
+  const openGenRef = useRef(0);
   const idPrefix = useId();
   const titleId = `${idPrefix}-title`;
   const panelId = `${idPrefix}-panel`;
@@ -71,7 +73,12 @@ export function KanbanGuideModal({
   // 每次打开都从第 1 步、无错误、未提交的干净状态开始：上次留下的「已复制」
   // 或安装失败原因，放在新一轮引导里只会误导人。
   useEffect(() => {
+    openGenRef.current += 1;
     if (!open) return;
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setStep(0);
     setProbe({ kind: "checking" });
     setInstalling(false);
@@ -122,33 +129,39 @@ export function KanbanGuideModal({
 
   const runInstall = async () => {
     if (installing) return;
+    const gen = openGenRef.current;
     setInstallError(null);
     setInstalling(true);
     try {
       await onInstallSuperpowers();
       // 成功时宿主会关闭弹窗并记已读；这里不抢着 setState，避免与关闭竞态。
     } catch (e) {
+      if (openGenRef.current !== gen) return;
       setInstallError(
         e instanceof Error && e.message !== "" ? e.message : "安装会话启动失败，请稍后重试",
       );
     } finally {
-      setInstalling(false);
+      if (openGenRef.current === gen) setInstalling(false);
     }
   };
 
-  const onCopy = () => {
+  const onCopy = async () => {
+    const gen = openGenRef.current;
     try {
-      const written = navigator.clipboard?.writeText(SUPERPOWERS_MANUAL_INSTALL_CMD);
-      // 没有剪贴板权限时安静失败：命令仍可手动选中复制，不值得弹错误。
-      if (written !== undefined) void written.catch(() => {});
+      const write = navigator.clipboard?.writeText;
+      if (!write) return;
+      await write.call(navigator.clipboard, SUPERPOWERS_MANUAL_INSTALL_CMD);
     } catch {
-      // 某些 webview 里 `clipboard` 的 getter 会直接抛（与 ProcessDetail 同处理）。
+      // 没有剪贴板权限或 webview 的 `clipboard` getter 抛错时安静降级：
+      // 命令仍可手动选中复制，且绝不误报「已复制」。
+      return;
     }
+    if (openGenRef.current !== gen) return;
     setCopied(true);
     if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => {
       copyTimerRef.current = null;
-      setCopied(false);
+      if (openGenRef.current === gen) setCopied(false);
     }, COPIED_RESET_MS);
   };
 

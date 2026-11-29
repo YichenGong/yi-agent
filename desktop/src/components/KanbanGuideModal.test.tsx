@@ -144,4 +144,33 @@ describe("KanbanGuideModal", () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     expect(await screen.findByText("已复制")).toBeTruthy();
   });
+
+  it("剪贴板写入失败时不误报「已复制」", async () => {
+    const call = vi.fn().mockResolvedValue(emptySkills);
+    const writeText = vi.fn().mockRejectedValue(new Error("permission denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(
+      <KanbanGuideModal
+        open
+        project="/proj"
+        skillsCall={call}
+        onClose={() => {}}
+        onInstallSuperpowers={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: /准备与上手/ }));
+    expect(await screen.findByText(/尚未安装 Superpowers/)).toBeTruthy();
+
+    fireEvent.click(screen.getByText("手动安装命令"));
+    fireEvent.click(screen.getByRole("button", { name: "复制命令" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    // 等一个微任务确认 rejected 分支跑完，界面绝不能亮起「已复制」。
+    await Promise.resolve();
+    expect(screen.queryByText("已复制")).toBeNull();
+  });
 });
