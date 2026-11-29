@@ -95,3 +95,298 @@ impl RuntimeRepository {
         Ok(())
     }
 }
+
+/// Coverage for the container role/tombstone code that survived the fencing
+/// deletion.
+///
+/// These four tests mirror the ones removed with the fenced
+/// `session_container_tests.rs`, but only drive production paths that are still
+/// reachable: the v18->v19 backfill (which runs on every open of an existing
+/// database) and the `active_only` / `container_activity` split that decides
+/// whether a conversation is listed as active. The assertions on the deleted
+/// fencing fields (`binding_epoch`, `driver_epoch`) are dropped; everything else
+/// is kept.
+#[cfg(test)]
+mod container_role_tests {
+    use super::*;
+
+    const LEGACY_KEY: &str = "thread:old";
+    const GOOD_KEY: &str = "thread:good";
+    const SHARED_KEY: &str = "thread:shared";
+    const SECOND_KEY: &str = "thread:second";
+    const MISMATCH_KEY: &str = "thread:mismatch";
+    const CHILD_KEY: &str = "thread:child";
+
+    fn seed_legacy_v18(
+        repository: &mut RuntimeRepository,
+        key: &str,
+    ) -> (RootSessionId, TaskId, AttemptId) {
+        let session = RootSessionId::new();
+        let root = TaskId::new();
+        let attempt = AttemptId::new();
+        repository
+            .create_task_with_attempt(&root, &session, &attempt, 1, "stalled")
+            .unwrap();
+        repository
+            .record_application_root_attachment(
+                key,
+                &session,
+                &root,
+                "old-digest",
+                "old-secret",
+                "/tmp/workspace",
+            )
+            .unwrap();
+        (session, root, attempt)
+    }
+
+    /// Rebuilds the exact pre-v19 shape: no role column, no container tables.
+    fn downgrade_to_v18(repository: &mut RuntimeRepository) {
+        repository
+            .connection_for_test()
+            .execute_batch(
+                "DROP TABLE session_host_executions;
+                 DROP TABLE session_migration_errors;
+                 DROP TABLE session_binding_operations;
+                 DROP TABLE session_containers;
+                 ALTER TABLE tasks DROP COLUMN role;
+                 ALTER TABLE tasks DROP COLUMN objective;
+                 DELETE FROM schema_migrations WHERE version >= 19;",
+            )
+            .unwrap();
+    }
+
+    fn migration_error_exists(repository: &RuntimeRepository, key: &str) -> bool {
+        repository
+            .execute_test_scalar(
+                "SELECT COUNT(*) FROM session_migration_errors WHERE attachment_key = ?1",
+                key,
+            )
+            .unwrap()
+            > 0
+    }
+
+    #[test]
+    fn session_delegation_lifecycle_migration_preserves_terminal_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.sqlite");
+        let (session, root, attempt) = {
+            let mut repository = RuntimeRepository::open(&path).unwrap();
+            let ids = seed_legacy_v18(&mut repository, LEGACY_KEY);
+            downgrade_to_v18(&mut repository);
+            ids
+        };
+        // 两次重开：第一次真实回填，第二次确认回填不会被重放清掉。
+        for _ in 0..2 {
+            let repository = RuntimeRepository::open(&path).unwrap();
+            assert_eq!(
+                repository.task_role(&root).unwrap(),
+                TaskRole::SessionContainer
+            );
+            assert_eq!(
+                repository
+                    .execute_test_scalar_text(
+                        "SELECT state_json FROM tasks WHERE id = ?1",
+                        &root.to_string()
+                    )
+                    .unwrap()
+                    .as_deref(),
+                Some("stalled")
+            );
+            assert_eq!(
+                repository
+                    .execute_test_scalar(
+                        "SELECT COUNT(*) FROM attempts WHERE task_id = ?1",
+                        &root.to_string()
+                    )
+                    .unwrap(),
+                1
+            );
+            let container = repository.session_container(&root).unwrap().unwrap();
+            assert!(!container.closed);
+            assert_eq!(container.session_id, session.to_string());
+            assert_eq!(
+                repository
+                    .execute_test_scalar_text(
+                        "SELECT active_attempt_id FROM tasks WHERE id = ?1",
+                        &root.to_string()
+                    )
+                    .unwrap()
+                    .as_deref(),
+                Some(attempt.to_string().as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn session_delegation_lifecycle_migration_rejects_corrupt_attachment() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+
+        // A coherent root, so the test proves valid rows still promote.
+        let (_good_session, good_root, _) = seed_legacy_v18(&mut repository, GOOD_KEY);
+
+        // Two thread keys claiming one root.
+        let (shared_session, shared_root, _) = seed_legacy_v18(&mut repository, SHARED_KEY);
+        repository
+            .record_application_root_attachment(
+                SECOND_KEY,
+                &shared_session,
+                &shared_root,
+                "d",
+                "s",
+                "/tmp/workspace",
+            )
+            .unwrap();
+
+        // Attachment whose session does not match the task's session.
+        let (_, mismatched_root, _) = seed_legacy_v18(&mut repository, "thread:base-mismatch");
+        let other_session = RootSessionId::new();
+        repository
+            .record_application_root_attachment(
+                MISMATCH_KEY,
+                &other_session,
+                &mismatched_root,
+                "d",
+                "s",
+                "/tmp/workspace",
+            )
+            .unwrap();
+
+        // Attachment pointing at a child task.
+        let (child_session, _, _) = seed_legacy_v18(&mut repository, "thread:child-base");
+        let child = TaskId::new();
+        let child_attempt = AttemptId::new();
+        repository
+            .create_child_task_with_attempt(
+                &child,
+                &child_session,
+                &good_root,
+                1,
+                &child_attempt,
+                1,
+                "running",
+            )
+            .unwrap();
+        repository
+            .record_application_root_attachment(
+                CHILD_KEY,
+                &child_session,
+                &child,
+                "d",
+                "s",
+                "/tmp/workspace",
+            )
+            .unwrap();
+
+        downgrade_to_v18(&mut repository);
+        drop(repository);
+
+        let repository = RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        assert_eq!(
+            repository.task_role(&good_root).unwrap(),
+            TaskRole::SessionContainer
+        );
+        for (key, root) in [
+            (SECOND_KEY, &shared_root),
+            (MISMATCH_KEY, &mismatched_root),
+            (CHILD_KEY, &child),
+        ] {
+            assert!(
+                migration_error_exists(&repository, key),
+                "{key} must be diagnosed, not silently promoted"
+            );
+            assert_eq!(
+                repository.task_role(root).unwrap(),
+                TaskRole::Execution,
+                "{key} must not be promoted"
+            );
+            assert!(
+                repository.session_container(root).unwrap().is_none(),
+                "{key} must not gain a container record"
+            );
+        }
+        // The valid attachment is untouched by its corrupt neighbours.
+        assert!(!migration_error_exists(&repository, GOOD_KEY));
+    }
+
+    /// A stalled container is still an open conversation.
+    ///
+    /// `active_only` must filter a container on its `closed` tombstone, not on
+    /// its historical `state_json`: a conversation whose last attempt ended
+    /// `stalled` is still usable, and hiding it made a restarted app decide the
+    /// session could no longer work.
+    #[test]
+    fn session_delegation_lifecycle_a_stalled_container_is_still_active() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        let (session, root, _attempt) = seed_legacy_v18(&mut repository, "thread:stalled");
+        // The seeded row is already `stalled`; the attachment made it a
+        // container, so `active_only` has to surface it anyway.
+        assert_eq!(
+            repository.task_role(&root).unwrap(),
+            TaskRole::SessionContainer
+        );
+        assert!(repository.session_container(&root).unwrap().is_some());
+        let _ = session;
+
+        let active = repository.task_summaries(None, true).unwrap();
+        let row = active
+            .iter()
+            .find(|summary| summary.task_id == root.to_string())
+            .expect("an open container must not be hidden by its historical state");
+        assert_eq!(row.role, "session_container");
+        assert_eq!(row.container_activity, "open");
+        assert_eq!(row.historical_execution_state.as_deref(), Some("stalled"));
+
+        // Closing the container is what removes it — and only that.
+        repository.close_session_container(&root).unwrap();
+        let active = repository.task_summaries(None, true).unwrap();
+        assert!(
+            active
+                .iter()
+                .all(|summary| summary.task_id != root.to_string()),
+            "a closed container is no longer active"
+        );
+        let all = repository.task_summaries(None, false).unwrap();
+        let row = all
+            .iter()
+            .find(|summary| summary.task_id == root.to_string())
+            .expect("a closed container is still listed without the filter");
+        assert_eq!(row.container_activity, "closed");
+    }
+
+    /// An execution's state still decides whether it is active: it has no
+    /// container row, so its own terminal state is all there is.
+    #[test]
+    fn session_delegation_lifecycle_a_finished_execution_is_not_active() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        let session = RootSessionId::new();
+        let task = TaskId::new();
+        let attempt = AttemptId::new();
+        repository
+            .create_task_with_attempt(&task, &session, &attempt, 1, "completed")
+            .unwrap();
+
+        let active = repository.task_summaries(None, true).unwrap();
+        assert!(
+            active
+                .iter()
+                .all(|summary| summary.task_id != task.to_string()),
+            "a completed execution is not active"
+        );
+        let all = repository
+            .task_summaries(None, false)
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.task_id == task.to_string())
+            .expect("it is still listed without the filter");
+        assert_eq!(all.role, "execution");
+        assert_eq!(all.container_activity, "unknown");
+        assert_eq!(all.historical_execution_state, None);
+    }
+}

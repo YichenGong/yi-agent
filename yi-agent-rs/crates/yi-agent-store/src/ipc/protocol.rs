@@ -5,9 +5,9 @@ use super::*;
 /// daemon would reject a newer request outright. Bumping makes the mismatch
 /// explicit rather than a bare parse failure.
 ///
-/// v4 removes the session-turn fencing contract. The fencing requests and
-/// responses are gone, so a v3 client that still sends `BeginSessionTurn` (or
-/// names a `session_turn`) would be rejected as an unknown command/field
+/// v4 removes the session-turn fencing contract: the fencing requests and
+/// responses are gone. A v3 client that still sends one of them, or names a
+/// field this version no longer has, is rejected as an unknown command/field
 /// anyway; the explicit bump makes that refusal a stated version mismatch
 /// rather than a bare parse failure.
 pub const PROTOCOL_VERSION: u32 = 4;

@@ -49,11 +49,7 @@ const DELEGATION_TOOLS: [&str; 5] = [
 /// This is the desktop half of the TUI's
 /// `build_tui_root_tools_registers_subagent_tools_for_attached_runtime`: the
 /// app-server never had the wiring, so the model had no `spawn_agent`.
-// Task 2 removed the per-turn session turn, but `yi-agent-store` still
-// enforces it (`admit_session_write`): a container write must name the open
-// turn. Until Task 3 removes that gate, a real spawn over the socket is
-// refused with `SessionIdentityRequired`. This asserts the end-to-end path
-// that Task 3 re-enables, so it is parked rather than weakened.
+// No per-turn gate exists: this drives a real `spawn_agent` over the socket.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_git_project_gets_the_delegation_tools() {
     let repo = tempfile::TempDir::new().unwrap();
@@ -453,11 +449,7 @@ fn the_assembly_hands_the_reply_registry_to_ask_lead() {
 /// place. That is the shared bring-up's decision (the TUI attaches a plain
 /// directory the same way), not an app-server rule, and the tools it
 /// registers are exactly as usable as the project is.
-// Task 2 removed the per-turn session turn, but `yi-agent-store` still
-// enforces it (`admit_session_write`): a container write must name the open
-// turn. Until Task 3 removes that gate, a real spawn over the socket is
-// refused with `SessionIdentityRequired`. This asserts the end-to-end path
-// that Task 3 re-enables, so it is parked rather than weakened.
+// No per-turn gate exists: this drives a real `spawn_agent` over the socket.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
     let plain = tempfile::TempDir::new().unwrap();

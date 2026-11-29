@@ -4227,11 +4227,7 @@ async fn run_delegation_turn(
 /// This is the acceptance test for the reported bug: a conversation that spawned
 /// under turn 1 must be able to spawn and inspect again under turn 2, and the
 /// normal end of turn 1 must not cancel the child it created.
-// Task 2 removed the per-turn session turn, but `yi-agent-store` still
-// enforces it (`admit_session_write`): a container write must name the open
-// turn. Until Task 3 removes that gate, a real spawn over the socket is
-// refused with `SessionIdentityRequired`. This asserts the end-to-end path
-// that Task 3 re-enables, so it is parked rather than weakened.
+// No per-turn gate exists: this drives a real `spawn_agent` over the socket.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_delegation_lifecycle_app_server_two_turns_keep_background_child() {
     let dir = tempfile::TempDir::new().unwrap();

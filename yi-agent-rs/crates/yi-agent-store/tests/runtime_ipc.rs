@@ -7606,3 +7606,91 @@ fn session_spawn_always_available_paused_container_activates_without_rewriting_h
         "activation must not rewrite a paused container's state_json, delivery_json, or attempt"
     );
 }
+
+/// The tombstone is rebuilt from the row on restart, and the restart does not
+/// clear it.
+///
+/// `hydrate_session_container_closed` only runs when a daemon restarts and a
+/// root is re-attached: it reads `closed` from `session_containers` and repopulates
+/// the supervisor's in-memory `closed_containers` set. The durable `closed = 1`
+/// row surviving a restart is only half the story -- the mailbox refusal reads the
+/// memory-only set, so a supervisor that forgot the close would accept a message
+/// into a conversation that no longer exists. This asserts both halves across a
+/// real socket restart.
+#[test]
+fn a_closed_container_tombstone_survives_a_restart_and_still_refuses_the_mailbox() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let workspace = std::path::PathBuf::from("/tmp/yi-agent-test-project");
+
+    // First daemon: attach the root, then close its container row with raw SQL.
+    let root_task_id = {
+        let (daemon, _starts) = application_root_daemon(&directory, &database);
+        let IpcResponse::ApplicationRootAttached { root_task_id, .. } = send_request(
+            daemon.socket_path(),
+            IpcRequest::AttachApplicationRoot {
+                idempotency_key: "closed-restart".into(),
+                workspace: workspace.clone(),
+                extra_roots: Vec::new(),
+                client_run_id: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected application root attachment");
+        };
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute(
+                "UPDATE session_containers SET closed = 1 WHERE root_task_id = ?1",
+                rusqlite::params![root_task_id],
+            )
+            .unwrap();
+        root_task_id
+    };
+
+    // Restart on the same database and re-attach the same root through a new socket.
+    let (daemon, _starts) = application_root_daemon(&directory, &database);
+    let IpcResponse::ApplicationRootAttached {
+        root_task_id: again,
+        ..
+    } = send_request(
+        daemon.socket_path(),
+        IpcRequest::AttachApplicationRoot {
+            idempotency_key: "closed-restart".into(),
+            workspace,
+            extra_roots: Vec::new(),
+            client_run_id: None,
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected the restarted attachment");
+    };
+    assert_eq!(again, root_task_id, "the same root must be re-attached");
+
+    // Durably: the restart did not clear the tombstone.
+    let closed: i64 = rusqlite::Connection::open(&database)
+        .unwrap()
+        .query_row(
+            "SELECT closed FROM session_containers WHERE root_task_id = ?1",
+            rusqlite::params![root_task_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(closed, 1, "the restart must not clear the tombstone row");
+
+    // In memory: the mailbox set was rebuilt from the row, so a user message is
+    // refused. This half fails if hydration forgot the close.
+    let response = send_request(
+        daemon.socket_path(),
+        IpcRequest::SendUserMessage {
+            task_id: root_task_id.clone(),
+            message: "are you still there?".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(response, IpcResponse::Error { .. }),
+        "a restarted daemon must not deliver into a closed mailbox, got {response:?}"
+    );
+}
