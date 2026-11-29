@@ -5,13 +5,14 @@
 看板把 spec+plan 排成队列，在限流窗口内按顺序起会话开发，跑完在原会话里申请合并名额。
 宿主（daemon / app-server / 桌面）**不认识看板的名字**：它只按清单守护进程、按
 `session_driver` 每 3s 拉一拍 `driver/next`、执行看板给的通用动作（`launch` /
-`resume_append`）。看板通过 `superpowers-kanban manifest` 自述受管启动清单。
+`resume_append`）。看板通过 `yi-agent kanban manifest` 自述受管启动清单。
 
 > **2026-11-26：内建为主 workspace 的 crate。** 看板不再是 `plugins/superpowers-kanban/`
 > 下的独立 workspace，而是 `yi-agent-rs/crates/` 里的三个 crate：
-> `yi-agent-kanban-core` / `-ipc` / `-runner`（二进制名仍是 `superpowers-kanban`，
+> `yi-agent-kanban-core` / `-ipc` / `-runner`（**没有独立二进制**：Task 2 起 runner 只是库，
+> 命令行面是主二进制 `yi-agent` 的 `kanban` 子命令，`superpowers-kanban <verb>` 已不存在），
 > 状态目录、socket 名、worktree 命名空间、switch key 全部保持原样，用户无感知）。
-> 看板自有资产（`plugin.json` / `contract/` / `skills/` / `supervisors/` / `README` /
+> 看板自有资产（`plugin.json` / `contract/` / `supervisors/` / `README` /
 > `INSTALL` / `superpowers-kanban.toml` / `ui/` / `sdk/`）在 `yi-agent-rs/kanban/`；
 > 宿主与看板共读的通用夹具在 `yi-agent-rs/contracts/fixtures/`。
 > `plugins/` 目录已整个删除。
@@ -40,7 +41,7 @@
 - 卡片状态机与排队/并发窗口（`yi-agent-kanban-core`）
 - 看板与宿主的 socket 契约（`yi-agent-kanban-ipc`）
 - `run` 推进循环、一次性 CLI 动词、`driver/next` 决策（`yi-agent-kanban-runner`）
-- 面向模型的 `superpowers-kanban` skill（`kanban/skills/superpowers-kanban/SKILL.md`）
+- 面向模型的 `superpowers-kanban` skill（内置资产 `crates/yi-agent-skills/src/assets/superpowers-kanban/SKILL.md`，随二进制释放到 `~/.yi-agent/skills/.system/`）
 - 前端 SDK 与面板源码（`kanban/sdk/`、`kanban/ui/`，产物不入库）
 - 与宿主共读的地址/协议契约（`kanban/contract/`、`contracts/fixtures/`）
 
@@ -50,8 +51,8 @@
 |---|---|---|
 | `yi-agent-kanban-core` | 卡片状态机、`board.json`、inbox、租约、日历与开关解析（`switch.rs` / `layout.rs`） | `cargo test -p yi-agent-kanban-core`（120） |
 | `yi-agent-kanban-ipc` | 看板↔宿主 socket 契约与线协议；`PROTOCOL_VERSION` 与宿主 `yi-agent-store::ipc` 同步 | `cargo test -p yi-agent-kanban-ipc`（65 passed + 1 ignored 跨进程） |
-| `yi-agent-kanban-runner` | `run` 推进循环、一次性 CLI 动词、`driver/next` 决策；二进制名 `superpowers-kanban` | `cargo test -p yi-agent-kanban-runner`（429） |
-| `kanban/`（非 crate） | 看板自有资产：`plugin.json`、`contract/`、`skills/`、`supervisors/`、`README`、`INSTALL`、示例日历 | 随 crate 用 `include_str!` 编入，漂移即测试失败 |
+| `yi-agent-kanban-runner` | `run` 推进循环、一次性 CLI 动词、`driver/next` 决策；库入口 `cli::run_from_args(Vec<String>) -> i32`，命令行面为 `yi-agent kanban <verb>`（无独立二进制） | `cargo test -p yi-agent-kanban-runner`（450） |
+| `kanban/`（非 crate） | 看板自有资产：`plugin.json`、`contract/`、`supervisors/`、`README`、`INSTALL`、示例日历 | 随 crate 用 `include_str!` 编入，漂移即测试失败 |
 | `kanban/ui`、`kanban/sdk` | 看板面板源码与前端 SDK（构建产物不入库） | `just kanban-ui-check`（tsc + 167 vitest） |
 
 `just kanban-workspace-check` 一次跑三个 crate；`just kanban-check` 再加 UI。
@@ -169,8 +170,8 @@ T27 已落地的部分：
 - [x] **过期清单在启动时自校准** — 清单是安装那一刻的快照，插件升级后没人刷新它，于是新逻辑读旧结论：`stop_when_disabled` 从 `false` 改成 `true` 后，用户关掉开关、进程仍在跑，且界面无任何线索。现在监督线程进入循环前跑一次 `<command> manifest`，用插件自述覆盖过期清单（同目录 temp + rename，截断的清单会被静默跳过，等于插件消失）。只认清单里的 `command`、不认插件名；跑不起来 / 输出不是清单 / 名字对不上都只 warn 并**保留原文件**。判据：`cargo test -p yi-agent-supervisors --lib refresh::`（6 passed）；`cargo test -p yi-agent-supervisors --test supervisor refreshing_a_stale`（变异验证：把刷新替换为空结果后报 "the stale manifest must be replaced by the plugin's own description"）
 - [x] 预排队列（`PRE-QUEUED`）与提升 — `add-prequeued` 记一张不占槽的卡，`promote` 补齐 spec/plan 并重排到队尾，id 全程不变。判据：`cargo test -p yi-agent-kanban-core` 的 `promote`/`pre_queued` 用例
 - [x] 会话内合并名额 — `merge-request` 只取名额（每项目一把 `merge.lock`，`merge.lock.holder` 记 card/pid/since，残留 pid 自动回收）；`merge-finish` **只放锁**，不碰 git、不改状态；准入只挡排队中的实现卡，其余由模型自己负责。判据：`cargo test -p yi-agent-kanban-runner --lib merge_request_` 与 `merge_finish_`（`merge_finish_only_releases_the_gate_and_never_touches_git_or_state` 钉住「不放行 git 复核」）
-- [x] **skill 与 CLI 不再各自漂移** — `SKILL.md` 随插件发布，模型靠它决定怎么调 CLI。新增三条回归锁（`crates/yi-agent-kanban-runner/src/main.rs` 的 `the_skill_*`）：① 动词表**从 `USAGE` 解析**，技能必须给出每个动词的完整命令；② 状态名**从 `CardState` 枚举定义解析**，`list` 会打印的每个状态名技能都必须解释；③ frontmatter `description` 必须覆盖 enqueue / promote / merge / status 四类意图（否则那类说法根本不会加载技能）。判据：`cd yi-agent-rs && cargo test -p yi-agent-kanban-runner the_skill`（3 passed）；变异验证：删掉技能里的 `purge` 或 `Paused` 后对应测试分别失败
-- [x] skill 覆盖**触发面之外的正文** — 补 `superpowers-kanban archive|purge|list --all|manifest|state`、全部 8 个 `CardState` 词表、默认 `--state-dir` 取 **cwd** 的陷阱（卡片会话 cwd 是实现 worktree，裸跑 `add`/`list` 会指向空目录）、`done` 的兼容语义。判据：同上的 `the_skill_*` 三条
+- [x] **skill 与 CLI 不再各自漂移** — `SKILL.md` 随插件发布，模型靠它决定怎么调 CLI。新增三条回归锁（`crates/yi-agent-kanban-runner/src/cli.rs` 的 `the_skill_*`）：① 动词表**从 `USAGE` 解析**，技能必须给出每个动词的完整命令；② 状态名**从 `CardState` 枚举定义解析**，`list` 会打印的每个状态名技能都必须解释；③ frontmatter `description` 必须覆盖 enqueue / promote / merge / status 四类意图（否则那类说法根本不会加载技能）。判据：`cd yi-agent-rs && cargo test -p yi-agent-kanban-runner the_skill`（3 passed）；变异验证：删掉技能里的 `purge` 或 `Paused` 后对应测试分别失败
+- [x] skill 覆盖**触发面之外的正文** — 补 `archive|purge|list --all|manifest|state`、全部 9 个 `CardState` 词表、默认 `--state-dir` 取 **cwd** 的陷阱（卡片会话 cwd 是实现 worktree，裸跑 `add`/`list` 会指向空目录）、`done` 的兼容语义。判据：同上的 `the_skill_*` 三条
 - [x] skill 与 `finishing-a-development-branch` 的冲突裁决 — 对方 skill 的 "Option 1: Merge locally" 会直接 `git checkout base && git merge`，绕过多项目唯一的 `merge.lock`。`SKILL.md` §6 显式裁决：卡片 worktree 内一律走 `merge-request` → `merge-finish`；用户要在看板外手工合并则让其自己执行、再走 `done` 登记；普通分支不插手。判据：`SKILL.md` 的 §6 + `the_skill_documents_every_cli_verb`
 - [x] **并发配额按「全机运行会话数」判定** — 限流限的是总流量，配额判定从「只看板内 `Running` 卡数」改为「整机峰值 − 宿主上报的全机运行会话数」：宿主每拍在 `driver/next` 里下发 `sessions.running`（口径：`active_turn_id` 有值或状态 `Running`；`AwaitingApproval` 与人闲不计），插件算 `budget = limit − running` 后只判 `budget > 0`，启动侧**不再二次减**本看板 `Running` 卡数（否则同一批会话被扣两遍），并发判定也不再看「卡片是否绑在某个状态槽」——只看会话是否在跑。峰值配置的唯一来源是整机 `~/.yi-agent/yi-agent-rs/kanban/superpowers-kanban.toml`，项目层即便还写 `default_max_tasks` / `window` 也忽略；`settings.read` 返回合并视图，`settings.write` 校验通过后按字段拆两半落盘。旧宿主不带 `sessions` 时退回**全机租约**口径（`budget = 峰值`，租约本就按活会话记、跨项目共享），绝不整拍报错。判据：`cd yi-agent-rs && cargo test -p yi-agent-kanban-runner`（164 passed，含 `outside_sessions_consume_the_same_budget`、`a_launch_is_allowed_when_the_whole_machine_has_room`、`a_running_card_is_not_subtracted_twice`、`a_running_count_above_the_peak_yields_zero_budget`、`a_host_that_does_not_report_sessions_falls_back_to_the_lease_pool`）；`cargo test -p yi-agent-kanban-core`（116 passed）；宿主侧 `cargo test -p yi-agent-app-server --lib session_driver::tests`。变异验证：让 `launch_budget` 忽略宿主上报后，上述整机口径测试立即失败
 - [x] **合并队列也吃全机并发额度** — 合并是一次真实的模型回合（在会话里调模型、跑 `git merge`），与实现会话抢同一份额度。`driver_step` 把余量 `budget = 峰值 − 宿主上报的全机运行会话数` 算在合并队列之前，`budget > 0` 才调 `promote_merge_queue`；余量为 0 时队首**留在 `merge_queued`**，不拿 `merge.lock`，下一拍余量回来再开——不设这道闸，峰值 4 的机器会出现「4 个实现会话 + 1 个合并」。次序仍是合并优先于启动，且合并开局即 `return`，同一拍不再起新会话。租约池大小仍按**峰值**开（`acquire_in` 按 `0..limit` 编号复用槽位，拿会变小的 `budget` 开池会让两批会话撞同一个槽）。判据：`cd yi-agent-rs && cargo test -p yi-agent-kanban-runner --lib the_merge_queue_waits_when_the_whole_machine_has_no_room`；变异验证：去掉 `if budget > 0` 后该测试立即红（队首会抢走 `merge.lock` 却跑不起来）
@@ -198,3 +199,5 @@ T27 已落地的部分：
 
 
 - [x] **看板 list 契约透出时间戳（供桌面「已完成」列排序）** — `BoardService::list()` 的 `cards[]` 每张卡新增两个只读 RFC3339 字段，与既有 `merge_queued_at` 同一序列化口径：`enqueued_at`（`card.enqueued_at.to_rfc3339()`，始终非空）与 `terminal_at`（`card.terminal_at.map(|at| at.to_rfc3339())`，非终态/旧盘面缺字段时为 `null`）。纯增量，不改任何既有字段、不动存储格式与 `yi-agent-kanban-core`。判据：`cd yi-agent-rs && cargo test -p yi-agent-kanban-runner list_exposes_enqueued_at_and_terminal_at_as_rfc3339`（终态卡 `terminal_at` 可被 `chrono::DateTime::parse_from_rfc3339` 解析、非终态为 `null`）· [设计](../superpowers/specs/2026-11-29-kanban-done-collapse-design.md)、[计划](../superpowers/plans/2026-11-29-kanban-done-collapse.md)
+
+- [x] **看板 CLI 并入主二进制 + skill 内置化** — 设计见 [2026-11-29-kanban-cli-merge-design.md](../superpowers/specs/2026-11-29-kanban-cli-merge-design.md)，[实施计划](../superpowers/plans/2026-11-29-kanban-cli-merge.md)。此前看板是独立二进制 `superpowers-kanban`（`target/release/superpowers-kanban`）外加一份手工拷贝到 `~/.yi-agent/skills/superpowers-kanban/SKILL.md` 的 skill，两处都会和仓库里的代码/skill 漂移：升级后跑的还是旧二进制、skill 的命令行面还停在 `superpowers-kanban <verb>`。现在（1）`yi-agent-kanban-runner` 去掉 `[[bin]]`，`src/main.rs` 改名 `cli.rs` 并导出 `pub fn run_from_args(Vec<String>) -> i32`（`crates/yi-agent-kanban-runner/src/cli.rs:1361`），`run_daemon(Args) -> i32` 在原先四处 `process::exit` 处以同一退出码返回（1/1/0/0）；命令行面改由主二进制 `yi-agent` 的 `kanban` 子命令透传（`crates/yi-agent/src/main.rs` 的 `Command::Kanban`，`Cli::parse()` 之后、`tracing_init` 之前早派发，`manifest`/`workdir` 只写 stdout 一个 JSON）；(2) `SKILL.md` 迁为系统内置资产 `crates/yi-agent-skills/src/assets/superpowers-kanban/SKILL.md`，随 `yi-agent` 启动无条件释放到 `~/.yi-agent/skills/.system/superpowers-kanban/`，dev 与 release 不区分构建类型，全部 17 个动词写成 `yi-agent kanban <verb>`；(3) app-server 的监督清单改由 `resolve_kanban_binary() -> current_exe()`（`crates/yi-agent-app-server/src/kanban_rpc.rs:317`）生成，`manifest_json` 的 args 前置 `"kanban"`，并在启动时对已添加项目自动升级旧清单（`upgrade_added_manifests`，`kanban_rpc.rs:395`）；(4) `scripts/rebuild.sh` 删掉 `plugin` 构建单元与 `build_kanban`，`cli`/`all` 编完顺手清掉遗留的独立二进制与用户层旧 skill。判据：`cd yi-agent-rs && cargo nextest run --all-features --profile ci -p yi-agent --test kanban_cli -p yi-agent --test kanban_daemon_liveness`（12 passed）；`cargo test -p yi-agent-kanban-runner --lib`（450 passed，含 `the_skill_documents_every_cli_verb`、`the_skill_names_every_card_state_that_list_can_print` 两条回归锁）；`./scripts/rebuild.sh --help` 仍只列两个构建单元、`./scripts/rebuild.sh plugin` 以 1 退出并提示改用 `cli`/`all`

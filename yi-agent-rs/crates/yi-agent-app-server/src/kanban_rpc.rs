@@ -691,6 +691,40 @@ mod tests {
         assert_eq!(resolved, current);
     }
 
+    /// 真正要钉的不是「这个函数等于 `current_exe()`」（那是同义反复），而是
+    /// **清单里写出去的那条命令确实是当前可执行文件 + `kanban run`**。
+    ///
+    /// 只看 `resolve_kanban_binary` 无法发现**无条件**的回归：把它改回
+    /// 「总是返回同目录的 `superpowers-kanban`」时，上面那条测试也会失败，
+    /// 但改动一旦是条件式的（兄弟文件存在才用），进程内就没有可观察差异——
+    /// 测试环境里那个兄弟文件不存在，两条测试都会通过。那种情况只能由
+    /// 真起进程的集成测试发现，这里不假装能覆盖。
+    /// 本条的价值在另一头：它走 `manifest_json` 这个**真实消费者**，钉住
+    /// 「写进清单的 command 是当前二进制的绝对路径，且 args 以 kanban 开头」，
+    /// 而不是钉一个恒等于自身的纯函数。
+    #[test]
+    fn the_manifest_command_is_the_running_binary_invoked_through_kanban() {
+        let bin = resolve_kanban_binary().expect("current_exe must resolve");
+        let manifest = manifest_json(&bin);
+        let command = manifest["command"]
+            .as_str()
+            .expect("manifest command must be a string");
+        assert_eq!(
+            Path::new(command),
+            std::env::current_exe().expect("current_exe").as_path(),
+            "manifest command must be the running binary, not a PATH lookup"
+        );
+        assert!(
+            Path::new(command).is_absolute(),
+            "supervisor spawns from the daemon PATH; command must be absolute, got {command}"
+        );
+        assert_eq!(
+            manifest["args"][0].as_str(),
+            Some("kanban"),
+            "the args must start with `kanban`, else the supervisor runs the agent"
+        );
+    }
+
     /// 清单的 `args` 必须从 `kanban` 开始。
     ///
     /// **这是本任务最关键的回归锁。** 少了前缀，清单就是 `command: yi-agent,

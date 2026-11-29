@@ -105,6 +105,12 @@ fn main() -> Result<()> {
     // by value here would move `cli.command` and the later `cli.command` uses
     // below would not compile. One clone at process start is cheap and obvious.
     if let Some(Command::Kanban { args }) = cli.command.as_ref() {
+        // Global flags that appear *before* the subcommand (`yi-agent --debug kanban
+        // list`) are parsed into `Cli` and then deliberately NOT forwarded: the board
+        // owns its own verbosity and has no use for `--provider`/`--yolo`/`--debug`.
+        // They are silently ignored rather than rejected — erroring would break the
+        // natural `alias yk='yi-agent --debug kanban'` case for no benefit.
+        //
         // `main` returns `Result<()>`; the board's contract is an exit *code*
         // (0 / 1 / 2), so this is the one place the process exits by code.
         let code = yi_agent_kanban_runner::cli::run_from_args(args.clone());

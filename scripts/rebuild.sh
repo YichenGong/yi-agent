@@ -653,9 +653,39 @@ build_desktop() {
 #
 # 纪律：只看两个精确路径，绝不 glob、绝不 `rm -rf` 任何目录；文件不在是常态
 # （新机器、或已经清过一次），此时静默通过，不能让构建失败。
+# 删旧二进制前必须确认没有监督清单还指着它：监督清单里的 `command` 是**绝对
+# 字面路径**，App 的 daemon 只会照单 exec。删了而清单没被改写，看板就再也起不来，
+# 且要等到 App 自身升级（`upgrade_added_manifests`）才会自愈。宁可留一个旧二进制，
+# 也不能让用户正在用的看板静默消失。
+stale_manifests_referencing_legacy_bin() {
+  local ws="$HOME/.yi-agent/workspaces.json" dir
+  [ -f "$ws" ] || return 0
+  # 提取 workspaces.json 里的目录列表（每行一个绝对路径），逐个看它的监督清单。
+  # 用 python3 而不是 jq：本机不保证装了 jq，python3 是 rebuild.sh 既有依赖。
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    local m="$dir/.yi-agent/supervisors/superpowers-kanban.json"
+    [ -f "$m" ] || continue
+    if grep -q "$LEGACY_KANBAN_BIN" "$m" 2>/dev/null; then
+      printf '%s\n' "$m"
+    fi
+  done < <(python3 -c 'import json,sys
+try:
+    print(*json.load(open(sys.argv[1])).get("dirs", []), sep="\n")
+except Exception:
+    pass' "$ws" 2>/dev/null)
+  return 0
+}
+
 cleanup_legacy_kanban() {
   if [ -e "$LEGACY_KANBAN_BIN" ] || [ -L "$LEGACY_KANBAN_BIN" ]; then
-    if rm -f "$LEGACY_KANBAN_BIN" 2>/dev/null; then
+    local stale
+    stale="$(stale_manifests_referencing_legacy_bin)"
+    if [ -n "$stale" ]; then
+      # 清单还指着它 -> 不删。告诉用户要么重启 App（新版会自动改写），要么重装 App。
+      warn "保留 $LEGACY_KANBAN_BIN：以下监督清单仍指向它，删了看板就起不来（重装/升级 App 后由 harness 自动改写清单）："
+      printf '  %s\n' "$stale"
+    elif rm -f "$LEGACY_KANBAN_BIN" 2>/dev/null; then
       echo "遗留清理 -> $LEGACY_KANBAN_BIN（看板已并入 yi-agent kanban）"
     else
       warn "遗留清理失败：$LEGACY_KANBAN_BIN（权限不足？不影响本次构建）"
@@ -666,7 +696,7 @@ cleanup_legacy_kanban() {
     if rm -f "$LEGACY_KANBAN_SKILL" 2>/dev/null; then
       # 只在目录空了才删；目录里还有用户自己的东西（备份、草稿）就留着。
       rmdir "$(dirname "$LEGACY_KANBAN_SKILL")" 2>/dev/null || true
-      echo "遗留清理 -> $LEGACY_KANBAN_SKILL（已由 yi-agent 内置释放到系统层）"
+      echo "遗留清理 -> $LEGACY_KANBAN_SKILL（下次启动 yi-agent 时释放内置版到系统层）"
     else
       warn "遗留清理失败：$LEGACY_KANBAN_SKILL（权限不足？不影响本次构建）"
     fi
@@ -691,7 +721,8 @@ skill 由该二进制在启动时释放到 ~/.yi-agent/skills/.system/superpower
 注意：已运行的进程不会自动换用新二进制，需重启才生效：
   - 桌面 App（app-server / daemon serve / boards watch 都由 App bundle 拉起）
   - 终端里的 yi-agent / TUI
-  - 看板（daemon 按 supervisor 清单重新拉起 `yi-agent kanban run`）
+  - 看板（daemon 按 supervisor 清单重新拉起 `yi-agent kanban run`；
+    清单 command 仍指向旧独立二进制的项目，需重装/升级 App 让清单自动改写）
 EOF
   # 清理只在真正删了东西时出声；这里补一句「已收敛」，免得人以为漏跑了什么。
   # 注意全部用 if 语句而非 `test && cmd`：脚本是 `set -e`，表达式为假会让
@@ -736,7 +767,7 @@ main() {
      'cli' 编出的 yi-agent 已自带看板，请改用：
        ./scripts/rebuild.sh cli      # 只编 CLI（含看板）
        ./scripts/rebuild.sh all      # CLI + 桌面 App" ;;
-      *) die "未知参数 '$arg'（可用: all|cli|desktop|stop|--profile stable|dev|--force|--help）" ;;
+      *) die "未知参数 '$arg'（可用: all|cli|desktop|stop|dev|--profile stable|dev|--force|--help）" ;;
     esac
   done
 

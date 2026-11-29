@@ -293,6 +293,62 @@ if command -v ps >/dev/null 2>&1; then
   wait "$fake_guardian" 2>/dev/null || true
 fi
 
+# --- cleanup_legacy_kanban: the one destructive function ------------------
+#
+# 它 `rm -f` 两个固定路径（/opt/homebrew/bin 与 $HOME 下）。这里把它重指到
+# fixture 目录，验三件事：清单还指向旧二进制时必须保留、清单改写后才删、
+# 以及旧 skill 总会被删（内置版由系统层提供）。
+#
+# `HOME` 必须一起换：LEGACY_KANBAN_SKILL 是从 $HOME 算出来的，source 时已经定值。
+saved_home="$HOME"
+LEGACY_KANBAN_BIN="$root/legacy/bin/superpowers-kanban"
+LEGACY_KANBAN_SKILL="$root/legacy/home/skills/superpowers-kanban/SKILL.md"
+export HOME="$root/legacy/home"
+mkdir -p "$(dirname "$LEGACY_KANBAN_BIN")" "$(dirname "$LEGACY_KANBAN_SKILL")" \
+         "$root/legacy/proj/.yi-agent/supervisors" "$HOME/.yi-agent"
+legacy_setup() {
+  # 每个用例都重建目录：上一个用例的 cleanup 会 rmdir 掉空的 skill 目录。
+  mkdir -p "$(dirname "$LEGACY_KANBAN_BIN")" "$(dirname "$LEGACY_KANBAN_SKILL")" \
+           "$root/legacy/proj/.yi-agent/supervisors" "$HOME/.yi-agent"
+  printf '#!/bin/sh\necho legacy\n' > "$LEGACY_KANBAN_BIN"; chmod 0755 "$LEGACY_KANBAN_BIN"
+  printf 'old skill\n' > "$LEGACY_KANBAN_SKILL"
+  printf '{"dirs":["%s/legacy/proj"]}\n' "$root" > "$HOME/.yi-agent/workspaces.json"
+}
+
+# A) 清单仍指向旧二进制 -> 绝不删，也必须告警。
+legacy_setup
+printf '{"command":"%s","args":["run"]}\n' "$LEGACY_KANBAN_BIN" \
+  > "$root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json"
+out="$( ( cleanup_legacy_kanban ) 2>&1 )"
+if [ -f "$LEGACY_KANBAN_BIN" ]; then ok "cleanup: legacy binary is kept while a manifest still names it"
+else bad "cleanup: deleted the legacy binary a live manifest still points at"; fi
+case "$out" in *"保留"*) ok "cleanup: warns when a manifest still names the legacy binary" ;;
+  *) bad "cleanup: kept the binary but said nothing about why"; esac
+if [ -f "$LEGACY_KANBAN_SKILL" ]; then bad "cleanup: legacy user-layer skill survived (would shadow the built-in one)"
+else ok "cleanup: legacy user-layer skill is removed"; fi
+
+# B) 清单已改写 -> 旧二进制可以删。
+legacy_setup
+printf '{"command":"yi-agent","args":["kanban","run"]}\n' \
+  > "$root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json"
+( cleanup_legacy_kanban ) >/dev/null 2>&1
+if [ -e "$LEGACY_KANBAN_BIN" ]; then bad "cleanup: kept the legacy binary after every manifest was rewritten"
+else ok "cleanup: legacy binary is removed once no manifest names it"; fi
+
+# C) 没有 workspaces.json（新机器）-> 视作无清单，照删，不报错。
+legacy_setup
+rm -f "$HOME/.yi-agent/workspaces.json"
+if ( cleanup_legacy_kanban ) >/dev/null 2>&1 && [ ! -e "$LEGACY_KANBAN_BIN" ]; then
+  ok "cleanup: a missing workspaces.json does not block the cleanup"
+else bad "cleanup: a missing workspaces.json broke the cleanup"; fi
+
+# D) 坏 JSON 不能让脚本失败（监督清单扫描必须只读、可失败即跳过）。
+legacy_setup
+printf 'not json\n' > "$HOME/.yi-agent/workspaces.json"
+if ( cleanup_legacy_kanban ) >/dev/null 2>&1; then ok "cleanup: a malformed workspaces.json does not fail the build"
+else bad "cleanup: a malformed workspaces.json made the cleanup exit nonzero"; fi
+export HOME="$saved_home"
+
 echo
 if [ "$failn" -ne 0 ]; then echo "$failn failed, $pass passed"; exit 1; fi
 echo "$pass passed"
