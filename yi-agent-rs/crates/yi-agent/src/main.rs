@@ -160,9 +160,6 @@ fn main() -> Result<()> {
         Some(Command::Flags { ref action }) => run_flags(action),
         Some(Command::InternalRuntime { ref action }) => match action {
             InternalRuntimeAction::Identity { json } => run_internal_identity(*json),
-            InternalRuntimeAction::Executor { owner, models } => {
-                run_internal_executor(owner.clone(), models.clone())
-            }
             InternalRuntimeAction::Guardian => run_internal_guardian(),
             InternalRuntimeAction::Daemon => run_internal_daemon(),
         },
@@ -370,34 +367,6 @@ fn run_flags(action: &FlagsAction) -> Result<()> {
     Ok(())
 }
 
-/// Report this executable's static artifact identity.
-///
-/// Reads no configuration, opens no database, and starts nothing: it is what the
-/// packaging pipeline and the bundle-manifest generator ask on a machine where no
-/// runtime exists. `--json` is the machine form; the human form is for debugging
-/// a version mismatch by hand.
-/// Runs one client's worker executor.
-///
-/// Resolves the local runtime configuration the same way every other entry point
-/// does, then hands the inherited descriptor to the executor. No public RPC is
-/// involved, so a local process cannot ask this binary to execute anything.
-fn run_internal_executor(owner: String, models: Option<std::path::PathBuf>) -> Result<()> {
-    // Authorization first, and *before* any configuration read. Taking the
-    // descriptor later would mean a hand-started process had already resolved
-    // this machine's provider and credentials before being refused -- and the
-    // refusal is the actual security boundary, not a courtesy check.
-    let control = managed_runtime::take_executor_control()?;
-    let overrides = yi_agent_runtime::config::ConfigOverrides::default();
-    // This process resolves its own settings source: the daemon that spawned us
-    // may have different overrides or environment, and a shared file path does
-    // not make those shared. Only this process's fixed sources apply here.
-    let (config, binding) = yi_agent_runtime::config::RuntimeConfig::load_lenient_with_binding(
-        &overrides,
-        &yi_agent_runtime::settings::settings_path(),
-    )?;
-    managed_runtime::run_executor_with_control(control, owner, models, config, Some(binding))
-}
-
 /// Serves one runtime as its guardian, resolving the scope from the environment.
 ///
 /// The canonicalisation runs here rather than in the launcher so both sides agree
@@ -457,6 +426,12 @@ fn run_internal_daemon() -> Result<()> {
     managed_runtime::run_managed_daemon(config, Some(binding))
 }
 
+/// Report this executable's static artifact identity.
+///
+/// Reads no configuration, opens no database, and starts nothing: it is what the
+/// packaging pipeline and the bundle-manifest generator ask on a machine where no
+/// runtime exists. `--json` is the machine form; the human form is for debugging
+/// a version mismatch by hand.
 fn run_internal_identity(json: bool) -> Result<()> {
     let executable = std::env::current_exe()?;
     let identity = build_info::artifact_identity(&executable);

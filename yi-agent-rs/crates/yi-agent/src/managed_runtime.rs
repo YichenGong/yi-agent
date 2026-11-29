@@ -1,110 +1,16 @@
 //! The managed runtime's private entry points.
 //!
-//! Everything here is reached through an *inherited descriptor*, never through a
-//! public socket, and every role refuses to run without one. That refusal is the
-//! security boundary: an executor that accepted "run this task" from any local
-//! process would be a remote code execution hole, and a daemon that accepted its
-//! configuration from a public socket could be pointed at different credentials.
+//! Every role here is reached through an *inherited descriptor*, never through a
+//! public socket, and each refuses to run without one. That refusal is the
+//! security boundary: a daemon that accepted its configuration from a public
+//! socket could be pointed at different credentials, and a process that adopted a
+//! scope from a command line could be given another project's runtime.
 //!
 //! This module deliberately does no discovery: no scanning for a runtime
 //! directory, no reading another project's state, no PATH lookup. The descriptor
 //! and the local configuration are the whole input.
 
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::path::PathBuf;
-
-use yi_agent_subagent::executor::serve::{EXECUTOR_FD_ENV, serve_executor};
-
-/// Takes the inherited control descriptor, closing it on any later error.
-///
-/// Separate from [`run_executor_with_control`] so the production path can prove
-/// it refused an unauthorised start *before* reading configuration, creating a
-/// runtime socket directory, or building tools.
-pub fn take_executor_control() -> anyhow::Result<OwnedFd> {
-    Ok(inherited_descriptor()?)
-}
-
-/// Runs one executor on an already-taken control descriptor.
-///
-/// Taking an `OwnedFd` by value is the ordering guarantee, not a style choice:
-/// there is no way to reach this function without having authorised first, so a
-/// later refactor cannot accidentally load configuration (and thus this
-/// machine's credentials) before the refusal. The descriptor also closes on any
-/// error path below, which an `i32` would not.
-///
-/// The control channel carries work, never authority: the provider, the model
-/// and the credentials are decided here, from this machine's files. `binding`
-/// is this process's own settings source -- whatever the daemon that spawned us
-/// resolved is *not* inherited, because a shared settings path does not imply
-/// shared overrides or environment.
-pub fn run_executor_with_control(
-    control: OwnedFd,
-    owner: String,
-    config_path: Option<PathBuf>,
-    invocation: yi_agent_runtime::config::RuntimeConfig,
-    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-) -> anyhow::Result<()> {
-    let models_path = config_path.unwrap_or_else(yi_agent_runtime::models::models_path);
-    // A worker's tools dial the daemon's socket. The runtime *directory* is where the
-    // database and the lock live; connecting to it is refused by the OS with
-    // `Socket operation on non-socket`, which a child then reports as
-    // "daemon is unavailable" from inside its own `spawn_agent`.
-    let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(&invocation.workdir);
-    let socket_path = yi_agent_store::ipc::socket_path_for(&runtime_dir)
-        .map_err(|error| anyhow::anyhow!("the runtime socket is unresolvable: {error}"))?;
-    // Hold the observation lease for as long as this executor runs: without it a
-    // settings save would only be seen when a worker happens to read on demand.
-    let _settings_lease = binding
-        .as_ref()
-        .map(|binding| binding.live.start_observing());
-    // `worker_factory_with_binding` consumes its argument, so hand it a clone and
-    // keep ours alive for the lease above.
-    let factory = yi_agent_subagent::attach::worker_factory_with_binding(
-        &invocation,
-        socket_path,
-        &models_path,
-        binding,
-    )?;
-    // A managed executor always offers the gate: the daemon above it is the only
-    // place a machine-wide limit can be enforced.
-    serve_executor(control, owner, factory, true)?;
-    Ok(())
-}
-
-/// Takes the inherited control descriptor from the environment.
-///
-/// The descriptor number is passed explicitly so the launcher does not have to
-/// assume one, and it is removed from the environment immediately: a child this
-/// process starts must not inherit a way to talk to the daemon.
-fn inherited_descriptor() -> io::Result<OwnedFd> {
-    let raw = std::env::var(EXECUTOR_FD_ENV).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{EXECUTOR_FD_ENV} is not set; an executor must be started by the runtime, \
-                 never by hand"
-            ),
-        )
-    })?;
-    // SAFETY: no other thread has been started yet -- this runs at the top of a
-    // fresh process -- so mutating the environment here cannot race a reader.
-    unsafe { std::env::remove_var(EXECUTOR_FD_ENV) };
-    let raw: i32 = raw
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad executor descriptor"))?;
-    if raw <= 2 {
-        // Refusing 0/1/2 is not ceremony: an executor whose control channel is a
-        // terminal would read keystrokes as protocol frames.
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the executor descriptor must not be a standard stream",
-        ));
-    }
-    // Safety: the launcher dup'd this descriptor into the child and declared it in
-    // the environment; taking ownership here is what closes it on exit.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-}
 
 /// Takes the guardian's bootstrap descriptor, refusing before any side effect.
 ///
@@ -522,30 +428,27 @@ mod tests {
     #[test]
     fn the_worker_factory_is_given_the_daemon_socket_not_its_directory() {
         let source = include_str!("managed_runtime.rs");
-        for (entry, marker) in [
-            ("run_executor", "pub fn run_executor"),
-            ("run_managed_daemon", "pub fn run_managed_daemon"),
-        ] {
-            let body = source
-                .split(marker)
-                .nth(1)
-                .unwrap_or_else(|| panic!("{entry} must exist"));
-            // Either construction is acceptable: what matters is the address
-            // handed to it, and both forms take it as the same argument. Naming
-            // only the older one would fail on the live-settings variant while
-            // the guarantee it pins still held.
-            let factory = balanced_call(body, "attach::worker_factory(")
-                .or_else(|| balanced_call(body, "attach::worker_factory_with_binding("))
-                .unwrap_or_else(|| panic!("{entry} must build a worker factory"));
-            assert!(
-                factory.contains("socket_path"),
-                "{entry} must pass the daemon's socket to its workers: {factory}"
-            );
-            assert!(
-                !factory.contains("runtime_dir"),
-                "{entry} passes the runtime directory, which is not a socket: {factory}"
-            );
-        }
+        // `run_managed_daemon` is the only surviving call site that builds a worker
+        // factory; the executor proxy layer that used to be the second one is gone.
+        let body = source
+            .split("pub fn run_managed_daemon")
+            .nth(1)
+            .expect("run_managed_daemon must exist");
+        // Either construction is acceptable: what matters is the address
+        // handed to it, and both forms take it as the same argument. Naming
+        // only the older one would fail on the live-settings variant while
+        // the guarantee it pins still held.
+        let factory = balanced_call(body, "attach::worker_factory(")
+            .or_else(|| balanced_call(body, "attach::worker_factory_with_binding("))
+            .expect("run_managed_daemon must build a worker factory");
+        assert!(
+            factory.contains("socket_path"),
+            "the daemon must pass its socket to its workers: {factory}"
+        );
+        assert!(
+            !factory.contains("runtime_dir"),
+            "the daemon passes the runtime directory, which is not a socket: {factory}"
+        );
     }
 
     /// The text of one call, from `needle` to its matching close paren.
@@ -585,7 +488,7 @@ mod tests {
     #[test]
     fn the_greeting_leaves_no_read_deadline_on_the_lifeline() {
         use std::io::Write;
-        use std::os::fd::IntoRawFd;
+        use std::os::fd::{FromRawFd, IntoRawFd};
         let (daemon_end, mut guardian_end) = std::os::unix::net::UnixStream::pair().unwrap();
         let hello =
             yi_agent_lifecycle::authorization::LifelineHello::new("scope", "daemon-1", [7u8; 32]);
@@ -622,90 +525,6 @@ mod tests {
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ),
             "the test's own deadline must be the one that fires: {outcome:?}"
-        );
-    }
-
-    /// Runs this test binary again in a child, invoking `probe` as the only test.
-    ///
-    /// Environment variables are process-global, so a test that sets one cannot
-    /// avoid racing every other test in the binary -- a mutex only serialises the
-    /// mutators, not the readers. A child process gets its own environment, which
-    /// is the only honest way to test "this variable is absent".
-    fn in_child(test: &str, env: &[(&str, &str)]) -> std::process::Output {
-        let executable = std::env::current_exe().unwrap();
-        let mut command = std::process::Command::new(executable);
-        command
-            .arg("--exact")
-            .arg(test)
-            .arg("--nocapture")
-            .arg("--test-threads=1")
-            .env_remove(EXECUTOR_FD_ENV);
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        command.output().unwrap()
-    }
-
-    /// The probe the child runs: prints the refusal kind.
-    #[test]
-    fn descriptor_probe() {
-        if std::env::var_os("YI_AGENT_DESCRIPTOR_PROBE").is_none() {
-            return;
-        }
-        match inherited_descriptor() {
-            Ok(_) => println!("PROBE ok"),
-            Err(error) => println!("PROBE kind={:?} message={error}", error.kind()),
-        }
-    }
-
-    fn probe(env: &[(&str, &str)]) -> String {
-        let output = in_child(
-            "managed_runtime::tests::descriptor_probe",
-            &[("YI_AGENT_DESCRIPTOR_PROBE", "1")]
-                .into_iter()
-                .chain(env.iter().copied())
-                .collect::<Vec<_>>(),
-        );
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(
-            text.contains("PROBE"),
-            "the child never reported: stdout={text} stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        text
-    }
-
-    /// Without the inherited descriptor the role refuses, and says why.
-    ///
-    /// This is the only thing standing between "a private spawn" and "any local
-    /// process can ask this binary to execute an agent": the descriptor is what
-    /// proves the daemon started us.
-    #[test]
-    fn an_executor_without_an_inherited_descriptor_refuses_to_run() {
-        let reported = probe(&[]);
-        assert!(
-            reported.contains("NotFound") && reported.contains("must be started by the runtime"),
-            "expected a self-explaining refusal, got {reported}"
-        );
-    }
-
-    /// A standard stream is refused: a terminal would be read as protocol frames.
-    #[test]
-    fn a_standard_stream_is_not_accepted_as_the_control_channel() {
-        let reported = probe(&[(EXECUTOR_FD_ENV, "1")]);
-        assert!(
-            reported.contains("InvalidInput") && reported.contains("standard stream"),
-            "expected a standard-stream refusal, got {reported}"
-        );
-    }
-
-    /// A non-numeric descriptor is refused rather than guessed.
-    #[test]
-    fn a_non_numeric_descriptor_is_refused() {
-        let reported = probe(&[(EXECUTOR_FD_ENV, "not-a-number")]);
-        assert!(
-            reported.contains("InvalidInput"),
-            "expected a bad-descriptor refusal, got {reported}"
         );
     }
 
