@@ -44,5 +44,12 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描桌面端显示的配对二维码</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于在同一局域网下直连电脑以加速同步</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>
