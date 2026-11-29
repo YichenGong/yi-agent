@@ -13,9 +13,6 @@ yi-agent-core = { workspace = true }
 yi-agent-store = { workspace = true }
 yi-agent-tools = { workspace = true }
 yi-agent-runtime = { workspace = true }
-# The one bring-up path. `subagent -> supervisors` is a downward edge (see the
-# spec's dependency direction); the reverse would be a cycle.
-yi-agent-supervisors = { workspace = true }
 # Bring-up results, scopes, and deadlines are lifecycle wire types.
 yi-agent-lifecycle = { workspace = true }
 

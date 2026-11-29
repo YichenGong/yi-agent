@@ -12,8 +12,6 @@
 
 pub mod attach;
 pub mod binding;
-pub mod managed_binding;
-pub mod managed_startup;
 pub mod thread_root;
 
 use std::collections::HashMap;

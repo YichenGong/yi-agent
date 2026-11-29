@@ -76,83 +76,6 @@ pub fn application_root_key(thread_id: &str) -> String {
     format!("thread:{thread_id}")
 }
 
-/// 一次 root 授权操作的稳定 id。
-///
-/// 由会话自己派生，而不是进程级的 `app-server:{pid}`：同一个 id 落到两个会话上，
-/// guardian 会把第二次请求当成第一次的重试，两个会话于是争用同一个 root。会话 id
-/// 在重试与重连之间不变，所以一次授权丢了再问一次仍解析到同一个 root。
-pub fn managed_bind_operation_id(thread_id: &str) -> String {
-    format!("managed-root:{thread_id}")
-}
-
-/// What a conversation asks the guardian to authorize.
-///
-/// One constructor, because the two halves of a managed start must agree on it *exactly*:
-/// the frontend authorizes before it builds its root, and the root later resolves that
-/// same authority. The daemon keys a reservation by root id and refuses a second intent
-/// under the same `operation_id` that differs in any field. An authorization that named
-/// the bare thread key while the root named `thread:<id>` therefore reserved one operation
-/// twice with two different intents, and every managed `run` died with
-/// `the daemon refused the install: OperationConflict` -- then reported it as
-/// *this session has no brokered authority*.
-pub fn root_bind_intent(
-    thread_id: &str,
-    workspace: PathBuf,
-    extra_roots: Vec<PathBuf>,
-) -> yi_agent_lifecycle::foreground::RootBindIntent {
-    yi_agent_lifecycle::foreground::RootBindIntent {
-        // Stable per conversation: a retried authorization resolves to the same
-        // root instead of minting a second one.
-        operation_id: managed_bind_operation_id(thread_id),
-        thread_key: application_root_key(thread_id),
-        workspace,
-        extra_roots,
-        previous_root_capability: None,
-    }
-}
-
-/// Why a conversation's root could not be attached.
-///
-/// The two arms exist because they demand different responses: a managed admission
-/// failure means the *deployment* did not authorize this conversation, and retrying it
-/// unchanged cannot help; a daemon failure is the ordinary "the runtime said no" that
-/// the caller already knows how to report.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RootAttachError {
-    /// Managed admission failed before any attach was attempted.
-    Managed(crate::managed_binding::ManagedAdmissionError),
-    /// The daemon (or the transport to it) refused or could not answer.
-    Daemon(String),
-}
-
-impl std::fmt::Display for RootAttachError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Managed(error) => write!(f, "{error}"),
-            Self::Daemon(reason) => write!(f, "{reason}"),
-        }
-    }
-}
-
-impl std::error::Error for RootAttachError {}
-
-/// Whether an `AttachApplicationRoot` reply is the daemon's "this capability is
-/// unknown to the current authorization ledger" refusal.
-///
-/// Matches both the current `Internal` wire code and `AuthorityDenied` (in case a
-/// future daemon tightens the code) so a stale cached capability is revoked and
-/// re-brokered cleanly.
-fn is_unrecognized_root_capability_response(response: &IpcResponse) -> bool {
-    matches!(
-        response,
-        IpcResponse::Error {
-            code: yi_agent_store::ipc::IpcErrorCode::Internal
-                | yi_agent_store::ipc::IpcErrorCode::AuthorityDenied,
-            message: Some(msg),
-        } if msg.contains("no root authorization matches this capability")
-    )
-}
-
 /// One conversation's own root on a shared project runtime.
 ///
 /// The `RuntimeBinding` is shared (one daemon per project, self-healing); this
@@ -162,14 +85,6 @@ pub struct ThreadRoot {
     binding: Arc<RuntimeBinding>,
     thread_id: String,
     project_dir: PathBuf,
-    /// The shell-granted authority for this conversation, on a managed runtime.
-    ///
-    /// `None` is the embedded/TUI shape: there is no shell and no guardian broker, so
-    /// the attach presents its own stable key and the daemon treats it as unmanaged.
-    /// On a managed runtime the key it presents *is* a capability, so this must be the
-    /// only source of it -- a path lookup here is what used to hand one project's
-    /// capability to every conversation in it.
-    managed: Option<Arc<crate::managed_binding::ManagedContext>>,
     /// This conversation's linked roots (the primary root excluded). Fixed when
     /// the root is created and re-sent verbatim on every re-attach.
     extra_roots: Vec<PathBuf>,
@@ -209,68 +124,8 @@ impl ThreadRoot {
             thread_id: thread_id.into(),
             project_dir,
             extra_roots,
-            managed: None,
             cached: Mutex::new(None),
         })
-    }
-
-    /// The same conversation root, on a managed runtime that brokers authority.
-    ///
-    /// Separate constructor rather than an optional argument on [`Self::new`]: an
-    /// embedded caller must not be able to half-configure a managed root, and a
-    /// managed caller must not forget to. The two deployments fail differently and the
-    /// type says which one is in play.
-    pub fn managed(
-        binding: Arc<RuntimeBinding>,
-        thread_id: impl Into<String>,
-        project_dir: PathBuf,
-        extra_roots: Vec<PathBuf>,
-        context: Arc<crate::managed_binding::ManagedContext>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            binding,
-            thread_id: thread_id.into(),
-            project_dir,
-            extra_roots,
-            managed: Some(context),
-            cached: Mutex::new(None),
-        })
-    }
-
-    /// The same conversation root, already attached under brokered authority.
-    ///
-    /// A managed frontend authorizes and attaches *before* it builds its tools, so the
-    /// root it hands them already exists. Going through [`Self::attach_typed`] again
-    /// would be a second attach for one conversation; filling the cache is what makes
-    /// the tools adopt what the start already proved.
-    ///
-    /// `generation` comes from the binding the caller attached through, so the cached
-    /// root is paired with the runtime that minted it. A later repair moves the
-    /// generation on and the cache expires exactly like any other.
-    pub fn managed_attached(
-        binding: Arc<RuntimeBinding>,
-        thread_id: impl Into<String>,
-        project_dir: PathBuf,
-        extra_roots: Vec<PathBuf>,
-        context: Arc<crate::managed_binding::ManagedContext>,
-        root: AttachedRoot,
-        generation: u64,
-    ) -> Arc<Self> {
-        let thread_root = Arc::new(Self {
-            binding,
-            thread_id: thread_id.into(),
-            project_dir,
-            extra_roots,
-            managed: Some(context),
-            cached: Mutex::new(None),
-        });
-        *thread_root.lock_cached() = Some(CachedRoot { generation, root });
-        thread_root
-    }
-
-    /// Whether this conversation attaches through shell-granted authority.
-    pub fn is_managed(&self) -> bool {
-        self.managed.is_some()
     }
 
     /// Wraps a root that already exists on a fixed runtime, without attaching.
@@ -349,15 +204,6 @@ impl ThreadRoot {
     /// Idempotent: the stable key means a second call adopts the root the first
     /// one created, including after a daemon restart.
     pub fn attach(&self) -> Result<(), String> {
-        self.attach_typed().map_err(|error| error.to_string())
-    }
-
-    /// [`Self::attach`] without flattening the two kinds of failure.
-    ///
-    /// Managed callers use this so "the shell never authorized this conversation"
-    /// stays distinguishable from "the daemon refused the attach": only the first
-    /// means the managed path itself is unusable.
-    pub fn attach_typed(&self) -> Result<(), RootAttachError> {
         // Resolve the runtime first, then check the cache against exactly that
         // runtime: the check and the mint must agree on which daemon mints the
         // root, or a repair between the two would leave a root pointed at a
@@ -371,34 +217,12 @@ impl ThreadRoot {
         // raw transport error. The generation comes back together with the answer,
         // naming the runtime that actually served this mint -- never a later one a
         // concurrent repair may have installed in the meantime.
-        // On a managed runtime, a cached root capability can go stale when the
-        // daemon is replaced/restarted (or its authorization ledger resets) while
-        // `RootAuthorityStore` still holds the previous generation's entry. The
-        // daemon answers `IpcResponse::Error { code: Internal, message: Some("no root authorization matches this capability") }`.
-        // When that happens on a managed root, revoke the stale cached entry for
-        // this thread and re-broker *once* so the conversation recovers transparently
-        // instead of failing the turn with a raw daemon error.
-        let mut rebrokered = false;
-        let (response, generation, authorized_root) = loop {
-            let (attach_key, authorized_root) = match self.managed.as_ref() {
-                None => (application_root_key(&self.thread_id), None),
-                Some(context) => {
-                    let intent = self.bind_intent();
-                    // A failure here is terminal for this attach. Returning a legacy key
-                    // instead would be an unattributed attach on a managed daemon, which
-                    // the daemon refuses anyway -- and it would refuse it later, with a
-                    // message that does not name the real cause.
-                    let entry = context
-                        .resolve(&application_root_key(&self.thread_id), &intent)
-                        .map_err(RootAttachError::Managed)?;
-                    let authorized = entry.key.root_id.clone();
-                    (entry.capability.expose().to_string(), Some(authorized))
-                }
-            };
-            let (response, generation) = self
-                .binding
+        let (response, generation) =
+            self.binding
                 .send_with_generation(|_handle| IpcRequest::AttachApplicationRoot {
-                    idempotency_key: attach_key.clone(),
+                    // An embedded daemon attributes the root by this stable key alone:
+                    // there is no guardian and no brokered capability to present.
+                    idempotency_key: application_root_key(&self.thread_id),
                     workspace: self.project_dir.clone(),
                     // Re-sent on every attach, including a reconnect after a
                     // daemon replacement: the daemon records them on creation
@@ -409,29 +233,8 @@ impl ThreadRoot {
                         .iter()
                         .map(|path| path.to_string_lossy().to_string())
                         .collect(),
-                    // A conversation root authenticates by its key -- the brokered
-                    // capability -- so it names no client: the binding the daemon
-                    // resolves already says whose root this is.
                     client_run_id: None,
-                })
-                .map_err(RootAttachError::Daemon)?;
-            if let Some(context) = self.managed.as_ref()
-                && is_unrecognized_root_capability_response(&response)
-            {
-                // Drop the stale/rejected entry either way so a later turn never
-                // keeps presenting a capability the daemon already refused.
-                context.revoke_thread(&application_root_key(&self.thread_id));
-                if !rebrokered {
-                    tracing::info!(
-                        thread_id = %self.thread_id,
-                        "daemon rejected cached root capability; revoking and re-brokering once"
-                    );
-                    rebrokered = true;
-                    continue;
-                }
-            }
-            break (response, generation, authorized_root);
-        };
+                })?;
         let IpcResponse::ApplicationRootAttached {
             session_id,
             root_task_id,
@@ -439,32 +242,10 @@ impl ThreadRoot {
             workspace,
         } = response
         else {
-            return Err(RootAttachError::Daemon(format!(
+            return Err(format!(
                 "daemon rejected the conversation root: {response:?}"
-            )));
-        };
-        // The daemon names the root it actually attached. On a managed runtime that
-        // must be the root the shell authorized: a different id would mean the
-        // capability resolved to a binding issued for something else, and caching it
-        // would let this conversation act under an authority nobody granted it.
-        if let Some(authorized) = authorized_root
-            && root_task_id != authorized
-        {
-            // Forget the entry rather than keep it: it names a root the daemon will
-            // never report, so every later attempt would fail the same way.
-            if let Some(context) = self.managed.as_ref() {
-                // By conversation, not by a hand-built key: the key has five fields and
-                // a partial one matches nothing, which would leave the stale entry in
-                // place and make every retry fail identically.
-                context.revoke_thread(&application_root_key(&self.thread_id));
-            }
-            return Err(RootAttachError::Managed(
-                crate::managed_binding::ManagedAdmissionError::ActualRootMismatch {
-                    authorized,
-                    actual: root_task_id,
-                },
             ));
-        }
+        };
         *self.lock_cached() = Some(CachedRoot {
             generation,
             root: AttachedRoot {
@@ -508,27 +289,11 @@ impl ThreadRoot {
         &self.project_dir
     }
 
-    /// What this conversation asks the guardian to authorize.
-    ///
-    /// The stable thread key is what the daemon reserves the root id against, and the
-    /// workspace/extra_roots are the exact set this conversation will attach with. The
-    /// guardian compares them with the attach, so a disagreement here would be caught
-    /// at the daemon rather than silently binding one conversation's intent to
-    /// another's root.
-    fn bind_intent(&self) -> yi_agent_lifecycle::foreground::RootBindIntent {
-        root_bind_intent(
-            &self.thread_id,
-            self.project_dir.clone(),
-            self.extra_roots.clone(),
-        )
-    }
-
-    /// This conversation's root task id, once attached.
     /// Where this conversation's runtime lives, when the binding knows.
     ///
-    /// A host resolves the guardian through this. `None` is the honest answer for a
-    /// binding that never learned a directory -- the TUI used to be that, which is why
-    /// `RuntimeBinding::fixed_in` exists.
+    /// A host may need this to key per-project bookkeeping. `None` is the honest
+    /// answer for a binding that never learned a directory -- the TUI used to be
+    /// that, which is why `RuntimeBinding::fixed_in` exists.
     pub fn runtime_directory(&self) -> Option<PathBuf> {
         self.binding.runtime_dir()
     }
@@ -542,6 +307,7 @@ impl ThreadRoot {
         &self.thread_id
     }
 
+    /// This conversation's root task id, once attached.
     pub fn root_task_id(&self) -> Option<String> {
         let generation = self.binding.generation();
         self.live_cached_root(generation).map(|root| root.task_id)
@@ -784,84 +550,6 @@ mod tests {
         assert_eq!(thread_root.root_task_id().as_deref(), Some("adopted-root"));
     }
 
-    /// A managed conversation with no authority installed and no broker fails as a
-    /// *managed admission* error. It must not fall back to the legacy stable key:
-    /// that would be an unattributed attach on a daemon that refuses them, and the
-    /// caller would see a daemon rejection instead of the real cause.
-    #[test]
-    fn a_managed_root_without_authority_fails_as_managed_admission() {
-        let mut store = crate::managed_binding::RootAuthorityStore::new();
-        store
-            .bind_epoch("epoch-1")
-            .expect("the handshake fixed an epoch");
-        let context = Arc::new(crate::managed_binding::ManagedContext::new(
-            Arc::new(Mutex::new(store)),
-            "/tmp/project/.yi-agent/runtime",
-            "app-run-1",
-        ));
-        let thread_root = ThreadRoot::managed(
-            fixed_binding(),
-            "thread-a",
-            PathBuf::from("/tmp/project"),
-            Vec::new(),
-            context,
-        );
-        assert!(thread_root.is_managed());
-        match thread_root.attach_typed() {
-            Err(RootAttachError::Managed(
-                crate::managed_binding::ManagedAdmissionError::NoBroker,
-            )) => {}
-            other => panic!("expected a typed managed admission failure, got {other:?}"),
-        }
-        assert!(
-            thread_root.lock_cached().is_none(),
-            "a refused attach must not cache a root"
-        );
-    }
-
-    /// Before the bootstrap fixed an epoch, nothing the shell sent can be trusted, so
-    /// a managed attach refuses even when a broker is attached.
-    #[test]
-    fn a_managed_root_before_the_epoch_fails_closed() {
-        let context = Arc::new(crate::managed_binding::ManagedContext::new(
-            Arc::new(Mutex::new(crate::managed_binding::RootAuthorityStore::new())),
-            "/tmp/project/.yi-agent/runtime",
-            "app-run-1",
-        ));
-        let thread_root = ThreadRoot::managed(
-            fixed_binding(),
-            "thread-a",
-            PathBuf::from("/tmp/project"),
-            Vec::new(),
-            context,
-        );
-        match thread_root.attach_typed() {
-            Err(RootAttachError::Managed(
-                crate::managed_binding::ManagedAdmissionError::NoBootstrapEpoch,
-            )) => {}
-            other => panic!("expected NoBootstrapEpoch, got {other:?}"),
-        }
-    }
-
-    /// Each conversation asks under its own operation id. A shared process-wide id
-    /// would make the guardian treat the second conversation as a retry of the first.
-    #[test]
-    fn managed_operation_ids_are_per_conversation() {
-        assert_eq!(
-            managed_bind_operation_id("thread-a"),
-            "managed-root:thread-a"
-        );
-        assert_ne!(
-            managed_bind_operation_id("thread-a"),
-            managed_bind_operation_id("thread-b")
-        );
-        assert_ne!(
-            managed_bind_operation_id("thread-a"),
-            application_root_key("thread-a"),
-            "the reservation key and the attach key answer different questions"
-        );
-    }
-
     #[test]
     fn a_conversation_key_is_stable_and_distinct_per_thread() {
         assert_eq!(application_root_key("thread-a"), "thread:thread-a");
@@ -875,312 +563,6 @@ mod tests {
             application_root_key("thread-a"),
             application_root_key("thread-b"),
             "two conversations must not share one root"
-        );
-    }
-
-    /// The authorization and the attach must describe the *same* intent.
-    ///
-    /// The daemon reserves per root id and refuses a second intent under one
-    /// `operation_id` that differs in any field (`OperationConflict`). A managed start
-    /// that authorized the bare thread key while the root later resolved `thread:<id>`
-    /// therefore reserved one operation twice with two intents, and the turn died as
-    /// *this session has no brokered authority*. The two sides now share one
-    /// constructor, so the agreement is a property of the code rather than of two
-    /// call sites staying in step.
-    #[test]
-    fn the_authorized_intent_is_the_one_the_root_attaches_with() {
-        let workspace = PathBuf::from("/tmp/project");
-        let extras = vec![PathBuf::from("/tmp/extra")];
-        let intent = root_bind_intent("run:1:abc", workspace.clone(), extras.clone());
-        assert_eq!(intent.operation_id, managed_bind_operation_id("run:1:abc"));
-        assert_eq!(
-            intent.thread_key,
-            application_root_key("run:1:abc"),
-            "the reservation is keyed by the conversation key, not the bare thread id"
-        );
-        assert_eq!(intent.workspace, workspace);
-        assert_eq!(intent.extra_roots, extras);
-        assert_eq!(intent.previous_root_capability, None);
-    }
-    /// Minimal fake daemon over a Unix socket that answers `AttachApplicationRoot`
-    /// requests with a scripted sequence of responses, recording every
-    /// `idempotency_key` presented.
-    fn spawn_scripted_attach_daemon(
-        socket_path: &std::path::Path,
-        responses: Vec<IpcResponse>,
-    ) -> (
-        std::thread::JoinHandle<Vec<String>>,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let listener = UnixListener::bind(socket_path).expect("bind fake daemon socket");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_for_thread = Arc::clone(&calls);
-        let handle = std::thread::spawn(move || {
-            let mut seen_keys = Vec::new();
-            for response in responses {
-                let (mut stream, _) = listener.accept().expect("accept attach connection");
-                let mut line = String::new();
-                BufReader::new(&stream)
-                    .read_line(&mut line)
-                    .expect("read IPC request");
-                let envelope: serde_json::Value =
-                    serde_json::from_str(line.trim()).expect("parse IPC request envelope");
-                let request_id = envelope["request_id"]
-                    .as_str()
-                    .expect("request_id in envelope")
-                    .to_string();
-                let protocol_version = envelope["protocol_version"]
-                    .as_u64()
-                    .expect("protocol_version in envelope");
-                let request: IpcRequest =
-                    serde_json::from_value(envelope["command"].clone()).expect("parse IPC request");
-                if let IpcRequest::AttachApplicationRoot {
-                    idempotency_key, ..
-                } = request
-                {
-                    seen_keys.push(idempotency_key);
-                }
-                calls_for_thread.fetch_add(1, Ordering::SeqCst);
-                let reply = serde_json::json!({
-                    "protocol_version": protocol_version,
-                    "request_id": request_id,
-                    "result": response,
-                });
-                writeln!(stream, "{reply}").expect("write IPC response");
-                stream.flush().expect("flush IPC response");
-            }
-            seen_keys
-        });
-        (handle, calls)
-    }
-
-    struct ScriptedBroker {
-        entries:
-            Mutex<std::collections::VecDeque<yi_agent_lifecycle::production::RootAuthorityEntry>>,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl ScriptedBroker {
-        fn new(entries: Vec<yi_agent_lifecycle::production::RootAuthorityEntry>) -> Self {
-            Self {
-                entries: Mutex::new(entries.into()),
-                calls: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-
-        fn calls(&self) -> usize {
-            self.calls.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    impl crate::managed_binding::ManagedRootAuthority for ScriptedBroker {
-        fn authorize(
-            &self,
-            _intent: &yi_agent_lifecycle::production::RootIntentRequest,
-            _deadline: yi_agent_lifecycle::deadline::Deadline,
-        ) -> Result<yi_agent_lifecycle::production::RootAuthorityEntry, String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.entries
-                .lock()
-                .expect("broker lock")
-                .pop_front()
-                .ok_or_else(|| "no more scripted authorizations".to_string())
-        }
-    }
-
-    fn attached_response(root_id: &str) -> IpcResponse {
-        IpcResponse::ApplicationRootAttached {
-            session_id: "session-new".into(),
-            root_task_id: root_id.into(),
-            message_capability: "msg-cap-new".into(),
-            workspace: WorkerWorkspace {
-                lease_id: WorkspaceLeaseId::new(),
-                repository_root: PathBuf::from("/tmp/project"),
-                path: PathBuf::from("/tmp/project"),
-                branch: String::new(),
-                parent_branch: String::new(),
-                base_commit: String::new(),
-            },
-        }
-    }
-
-    fn authority_entry(
-        generation: &str,
-        thread_id: &str,
-        root_id: &str,
-        cap: &str,
-    ) -> yi_agent_lifecycle::production::RootAuthorityEntry {
-        yi_agent_lifecycle::production::RootAuthorityEntry {
-            key: yi_agent_lifecycle::production::RootAuthorityKey {
-                scope_key: "/tmp/project/.yi-agent/runtime".into(),
-                generation: generation.into(),
-                client_run_id: "app-run-1".into(),
-                thread_key: application_root_key(thread_id),
-                root_id: root_id.into(),
-            },
-            capability: yi_agent_lifecycle::foreground::SecretCapability::new(cap),
-        }
-    }
-
-    /// Regression test: when the daemon restarts/replaces and rejects a cached
-    /// capability with `no root authorization matches this capability`, `attach_typed`
-    /// must revoke the stale cached entry, broker a fresh capability once, and
-    /// succeed against the new daemon.
-    #[test]
-    fn managed_attach_rebrokers_once_when_daemon_rejects_stale_capability() {
-        let dir = tempfile::Builder::new()
-            .prefix("stale-cap")
-            .tempdir_in("/tmp")
-            .expect("temp dir");
-        let socket_path = dir.path().join("daemon.sock");
-        let (daemon_handle, _calls) = spawn_scripted_attach_daemon(
-            &socket_path,
-            vec![
-                IpcResponse::Error {
-                    code: yi_agent_store::ipc::IpcErrorCode::Internal,
-                    message: Some("no root authorization matches this capability".into()),
-                },
-                attached_response("root-gen-2"),
-            ],
-        );
-
-        let mut store = crate::managed_binding::RootAuthorityStore::new();
-        store.bind_epoch("epoch-1").expect("bind epoch");
-        store
-            .install_entry(authority_entry(
-                "gen-1",
-                "thread-a",
-                "root-gen-1",
-                "cap-stale",
-            ))
-            .expect("seed stale entry");
-
-        let broker = Arc::new(ScriptedBroker::new(vec![authority_entry(
-            "gen-2",
-            "thread-a",
-            "root-gen-2",
-            "cap-fresh",
-        )]));
-        let context = Arc::new(
-            crate::managed_binding::ManagedContext::new(
-                Arc::new(Mutex::new(store)),
-                "/tmp/project/.yi-agent/runtime",
-                "app-run-1",
-            )
-            .with_broker(broker.clone()),
-        );
-        let binding = RuntimeBinding::fixed(RuntimeHandle {
-            socket_path,
-            workspace_root: PathBuf::from("/tmp/project"),
-            session_id: "shared-session".into(),
-            task_id: "shared-root".into(),
-            capability: "shared-cap".into(),
-        });
-        let thread_root = ThreadRoot::managed(
-            binding,
-            "thread-a",
-            PathBuf::from("/tmp/project"),
-            Vec::new(),
-            context,
-        );
-
-        thread_root
-            .attach_typed()
-            .expect("stale capability must be revoked and re-brokered once");
-        assert_eq!(thread_root.root_task_id().as_deref(), Some("root-gen-2"));
-        assert_eq!(broker.calls(), 1, "broker must be invoked exactly once");
-        let seen_keys = daemon_handle.join().expect("daemon thread joined");
-        assert_eq!(
-            seen_keys,
-            vec!["cap-stale".to_string(), "cap-fresh".to_string()]
-        );
-    }
-
-    /// Safety bound: if the daemon also rejects the freshly brokered capability,
-    /// `attach_typed` must stop after a single retry (no infinite retry loop) and
-    /// drop the rejected entry so a future explicit retry starts clean.
-    #[test]
-    fn managed_attach_stops_after_one_rebroker_when_rejection_persists() {
-        let dir = tempfile::Builder::new()
-            .prefix("stale-cap-stop")
-            .tempdir_in("/tmp")
-            .expect("temp dir");
-        let socket_path = dir.path().join("daemon.sock");
-        let (daemon_handle, _calls) = spawn_scripted_attach_daemon(
-            &socket_path,
-            vec![
-                IpcResponse::Error {
-                    code: yi_agent_store::ipc::IpcErrorCode::Internal,
-                    message: Some("no root authorization matches this capability".into()),
-                },
-                IpcResponse::Error {
-                    code: yi_agent_store::ipc::IpcErrorCode::Internal,
-                    message: Some("no root authorization matches this capability".into()),
-                },
-            ],
-        );
-
-        let mut store = crate::managed_binding::RootAuthorityStore::new();
-        store.bind_epoch("epoch-1").expect("bind epoch");
-        store
-            .install_entry(authority_entry(
-                "gen-1",
-                "thread-a",
-                "root-gen-1",
-                "cap-stale",
-            ))
-            .expect("seed stale entry");
-
-        let broker = Arc::new(ScriptedBroker::new(vec![
-            authority_entry("gen-2", "thread-a", "root-gen-2", "cap-second"),
-            authority_entry("gen-3", "thread-a", "root-gen-3", "cap-never-used"),
-        ]));
-        let context = Arc::new(
-            crate::managed_binding::ManagedContext::new(
-                Arc::new(Mutex::new(store)),
-                "/tmp/project/.yi-agent/runtime",
-                "app-run-1",
-            )
-            .with_broker(broker.clone()),
-        );
-        let binding = RuntimeBinding::fixed(RuntimeHandle {
-            socket_path,
-            workspace_root: PathBuf::from("/tmp/project"),
-            session_id: "shared-session".into(),
-            task_id: "shared-root".into(),
-            capability: "shared-cap".into(),
-        });
-        let thread_root = ThreadRoot::managed(
-            binding,
-            "thread-a",
-            PathBuf::from("/tmp/project"),
-            Vec::new(),
-            Arc::clone(&context),
-        );
-
-        let err = thread_root
-            .attach_typed()
-            .expect_err("persistent rejection must fail after one retry");
-        assert!(
-            err.to_string()
-                .contains("no root authorization matches this capability"),
-            "unexpected error: {err}"
-        );
-        assert_eq!(broker.calls(), 1, "must retry at most once");
-        assert!(
-            context
-                .resolve_existing(&application_root_key("thread-a"))
-                .is_none(),
-            "rejected capability must not remain cached"
-        );
-        let seen_keys = daemon_handle.join().expect("daemon thread joined");
-        assert_eq!(
-            seen_keys,
-            vec!["cap-stale".to_string(), "cap-second".to_string()]
         );
     }
 }
