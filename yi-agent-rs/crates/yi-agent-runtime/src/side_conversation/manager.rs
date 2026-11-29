@@ -672,8 +672,15 @@ impl SideManager {
                 .last_activity
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+            // Account the finished turn before reporting it: `usage()`/`status()`
+            // only advance once the runner takes the turn's completion, and this
+            // pump is what observes the stream end. `wait_quiescent` is a no-op if
+            // the completion was already taken (e.g. by a concurrent `close`), so
+            // usage is counted exactly once. A join it cannot confirm leaves the
+            // turn `Closing` (the honest status); a later `close` retries the join.
             let (status, usage, error) = {
-                let runner = open.runner.lock().await;
+                let mut runner = open.runner.lock().await;
+                let _ = runner.wait_quiescent().await;
                 (
                     runner.status(),
                     runner.usage(),
