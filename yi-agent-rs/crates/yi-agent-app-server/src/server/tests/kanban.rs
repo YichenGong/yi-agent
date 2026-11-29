@@ -623,9 +623,11 @@ async fn the_switch_is_read_per_request() {
 /// 在参数校验**之前**）。lib 测试从不注入 build info，`build_kind()` 恒为
 /// `"release"`——门控若被误加回来，任何走生产判定的 RPC 用例都会看见 -32601。
 ///
-/// 判别式刻意选「缺 `project` 就回 -32602」：两臂的参数校验都排在门控之后、
-/// 副作用之前。于是它同时证明了三件事——方法存在、越过了构建闸门、且**没有**
-/// 真的去装看板（否则会拉起一个 detached daemon）。零副作用，可以放心并跑。
+/// 判别式刻意选「缺 `project` 就回 -32602」而不是真的装一个项目：两臂的
+/// `project` 校验排在旧门控的位置之后，而它会回答 -32602 这一点正是「越过了
+/// 构建闸门」的证据；再往下一句就是 `workspaces.list()` 与
+/// `resolve_kanban_binary()`，走到那里会真的去装配/起 daemon（实测 `setsid`
+/// 留下游离进程）。所以本用例到 -32602 为止：证明方法存在、越过了闸门，零副作用。
 #[tokio::test(flavor = "multi_thread")]
 async fn kanban_add_and_remove_dispatch_past_the_build_gate_in_a_release_build() {
     // 不注入 `kanban_gate`：走生产判定。也不注入 build info：`build_kind()`

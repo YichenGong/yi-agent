@@ -43,11 +43,18 @@ pub struct SupervisorManifest {
     /// only channel able to turn the switch back on ("a one-way door"). That
     /// assumed the host only ever flipped switches **through the plugin**.
     ///
-    /// It no longer holds. The switch now lives in `~/.yi-agent/flags.json`
-    /// and is written by the host itself (`flags/set`), which needs no running
-    /// plugin. So a plugin may -- and, when its whole point is to stop, should
-    /// -- set `true`. Set `false` only when the process genuinely must outlive
-    /// its own switch, and say why in a comment.
+    /// It no longer holds, for either kind of switch. A `flags.json` switch is
+    /// written by the host itself (`flags/set`), which needs no running plugin.
+    /// A project-level `preferences.json` switch is written by
+    /// `yi-agent kanban on|off` (or by the plugin) and is likewise readable
+    /// without the process being up. So a plugin may -- and, when its whole
+    /// point is to stop, should -- set `true`. Set `false` only when the
+    /// process genuinely must outlive its own switch, and say why in a comment.
+    ///
+    /// Note the ordering with [`Self::always_on`]: `always_on` decides whether
+    /// the supervisor *starts* this process at all, and an `always_on` manifest
+    /// never reaches the `stop_when_disabled` branch. Keeping the process alive
+    /// across a pause is then the job of the process itself, not of this flag.
     pub stop_when_disabled: bool,
     /// Socket this process can be queried on, if it serves one. Generic: the
     /// field names no plugin and the daemon attaches no meaning to the answers.

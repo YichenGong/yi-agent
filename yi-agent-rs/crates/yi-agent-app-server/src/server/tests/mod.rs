@@ -1213,8 +1213,11 @@ impl Harness {
         // 才用；默认开是有意的，别把它当成可随手改回的偶然值。
         let kanban_gate =
             kanban_gate.unwrap_or_else(|| Arc::new(crate::kanban_gate::from_process_environment));
-        // 可翻转句柄。默认关：既有用例不看板写操作。`with_scope_and_kanban`
-        // 会把注入的那个开关的 `Arc` 换进来，让用例能中途拨它。
+        // 可翻转句柄，**与上面那个 `kanban_gate` 是两回事**，别把两者的默认值
+        // 混为一谈：`kanban_gate` 是判定函数（默认生产判定，看板转正后恒为开），
+        // 这个 `AtomicBool` 只是「测试想中途拨动」时用的可写载体。它默认 `false`
+        // 且**只**在 `with_scope_and_kanban` 里被注入的闸门读到——不注入闸门时
+        // 没人读它，所以这个 `false` 不代表「既有用例默认不看板」。
         let kanban_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (client_w, server_r) = tokio::io::duplex(64 * 1024);
         let (server_w, client_r) = tokio::io::duplex(64 * 1024);

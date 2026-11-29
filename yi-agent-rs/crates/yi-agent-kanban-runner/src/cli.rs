@@ -712,11 +712,17 @@ fn manifest_json(command: &std::path::Path) -> serde_json::Value {
         // 这条与 `switch_key` 并存：`always_on` 决定进程起不起，`switch_key`
         // 对应的偏好仍决定派不派活（用户可以 `yi-agent kanban off` 只暂停推进）。
         "always_on": true,
-        // 关掉 = 完全停掉，包括调度：留着进程只会让它空转轮询，而"关掉"
-        // 在用户眼里就不该还有东西在跑。
+        // 关掉 = 派活停下，不是进程停止。
         //
-        // 这不是单向门：偏好在 `preferences.json` 里，插件与 `yi-agent kanban
-        // on|off` 都能改；`always_on` 只影响监督器该不该起进程，不受用户偏好影响。
+        // `always_on: true` 让监督器不管构建类型与 `flags.json` 都把这个 daemon
+        // 拉起来；用户暂停走项目层 `preferences.json`（`yi-agent kanban off`），
+        // 进程自己读它、sleep 后 continue，观测与 tick 照常，已在跑的会话不被
+        // 取消。因此这里的 `stop_when_disabled` 对看板实际不可达（`always_on`
+        // 的清单压根不走那一支），留 `true` 只是让字段对未来的非 `always_on`
+        // 清单保持默认语义。
+        //
+        // 这不是单向门：偏好写在 `preferences.json`，`yi-agent kanban on|off` 与
+        // 插件都能改，不需要 daemon 在场。
         "stop_when_disabled": true,
         // 宿主只通过这个通用字段发现「该问哪个插件下一步动作」。
         "session_driver": true,
@@ -3168,12 +3174,17 @@ mod tests {
             Some(true),
             "the manifest must drive sessions, or cards silently stop being dispatched"
         );
+        // 注意这条**不是**「关掉就杀进程」：看板带 `always_on: true`，监督器压根
+        // 不会走 `stop_when_disabled` 那一支；暂停由 daemon 自己读项目层
+        // `preferences.json` 后 sleep-continue 实现（观测与 tick 照常）。字段留
+        // `true` 只是把默认语义写清楚，给未来的非 `always_on` 清单看。
         assert_eq!(
             described
                 .get("stop_when_disabled")
                 .and_then(|v| v.as_bool()),
             Some(true),
-            "switching off must actually stop the daemon, not leave it spinning"
+            "keep the field's default semantics explicit; it is unreachable for this \
+             always_on manifest, whose pause is handled inside the daemon"
         );
         assert_eq!(
             described.get("always_on").and_then(|v| v.as_bool()),
