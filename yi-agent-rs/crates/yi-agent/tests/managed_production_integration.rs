@@ -105,12 +105,14 @@ struct OwnedProcess {
 }
 
 impl IsolatedRuntimeFixture {
-    /// A fixture with *no* bring-up environment variable set.
+    /// One isolated instance, with no bring-up policy of its own.
     ///
-    /// That is deliberate for the acceptance question: a user does not set one, so
-    /// a lifecycle that only appears when `YI_AGENT_BRINGUP=managed` is present is
-    /// not the lifecycle that ships.
-    fn start_without_bringup_env() -> anyhow::Result<Self> {
+    /// Every child still has to *name* its policy: Phase 1 made embedded the default
+    /// for every entry point, so a test that exercises the guardian asks for
+    /// `managed` through [`Self::apply_env`], and the one test that pins the new
+    /// default asks for `embedded` explicitly. Nothing here depends on a variable
+    /// the user happens to have exported.
+    fn start_isolated() -> anyhow::Result<Self> {
         // `/private/tmp` rather than the default temp dir: the guardian control socket
         // and the business socket both live under `<instance_home>/sockets/<hash>/`,
         // and macOS's default temp dir (68 bytes) plus that tail overflows `sun_path`.
@@ -203,19 +205,40 @@ impl IsolatedRuntimeFixture {
         }
     }
 
-    /// The environment every child gets.
+    /// The environment every child gets: the fixture's own scope and nothing else.
     ///
-    /// `YI_AGENT_BRINGUP` is absent on purpose; a test that needs the managed policy
-    /// makes the entry point select it, which is the property under test.
+    /// The two variables a developer's shell may already carry are removed rather
+    /// than shadowed. `YI_AGENT_INSTANCE_HOME` wins over `YI_AGENT_HOME` when a child
+    /// resolves its sockets, so inheriting it would point the child at the
+    /// developer's real instance while the test polls a socket under the fixture --
+    /// every wait would then time out for a reason that has nothing to do with the
+    /// code. `YI_AGENT_LOCAL_MANAGEMENT` is what a shell exports to its sidecar, and
+    /// a test that did not ask for the management channel must not silently get one.
     fn apply_env(&self, command: &mut Command) {
         command
             .env("YI_AGENT_RUNTIME_DIR", &self.runtime_dir)
             .env("YI_AGENT_HOME", &self.instance_home)
-            .env("HOME", &self.home);
+            .env("HOME", &self.home)
+            .env_remove("YI_AGENT_INSTANCE_HOME")
+            .env_remove("YI_AGENT_LOCAL_MANAGEMENT")
+            .env_remove("YI_AGENT_MANAGED_READY_FD");
         // Deliberately *not* `YI_AGENT_MODEL`: a bare model override is rejected as
         // incomplete (it needs provider and key too), so setting it would end the
         // process before it reached the runtime and the failure would look like a
         // wiring bug. The catalog above is what selects the model.
+    }
+
+    /// The same environment, with the managed bring-up policy pinned on.
+    ///
+    /// Used by every case whose subject *is* the guardian-owned runtime: the control
+    /// channel, `_shell/prepare`, the guardian's leases and journal, reclaim on exit,
+    /// sidecar handover. No shipped entry point selects that policy any more -- Phase
+    /// 1 is embedded-only -- so the request has to be explicit, exactly as an operator
+    /// would make it. These tests were written about managed mode, not about the
+    /// default, which is why they state it rather than assert it.
+    fn apply_managed_env(&self, command: &mut Command) {
+        self.apply_env(command);
+        command.env("YI_AGENT_BRINGUP", "managed");
     }
 
     /// Records a child by start identity before returning it.
@@ -584,11 +607,19 @@ struct Sidecar {
 }
 
 impl Sidecar {
+    /// The desktop's sidecar, brought up the way the desktop asks for a runtime.
+    ///
+    /// `YI_AGENT_BRINGUP=managed` is stated rather than inferred. Phase 1 removed the
+    /// entry point's managed declaration: `app-server --listen stdio://` is embedded
+    /// by default now, and its embedded bring-up deliberately refuses to run the
+    /// `_shell/prepare` path this harness speaks. The subject here is the management
+    /// channel and the guardian behind it, so the test makes the same explicit request
+    /// the design leaves open to an operator, and nothing about the assertions changes.
     fn spawn(fixture: &mut IsolatedRuntimeFixture) -> anyhow::Result<Self> {
         let secret = format!("secret-{}", uuid_like());
         let epoch = format!("epoch-{}", uuid_like());
         let mut command = Command::new(common::yi_agent_bin());
-        fixture.apply_env(&mut command);
+        fixture.apply_managed_env(&mut command);
         command
             .args(["app-server", "--listen", "stdio://"])
             .env("YI_AGENT_LOCAL_MANAGEMENT", "1")
@@ -804,7 +835,7 @@ fn uuid_like() -> String {
 /// itself is the explicit selection, which is what the design asks for.
 #[test]
 fn a_prepare_over_the_private_channel_brings_up_one_managed_runtime() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let mut sidecar = Sidecar::spawn(&mut fixture)?;
 
     let params = serde_json::to_value(yi_agent_lifecycle::production::PrepareRequest {
@@ -863,7 +894,7 @@ fn a_prepare_over_the_private_channel_brings_up_one_managed_runtime() -> anyhow:
 /// one and then does nothing else: whatever daemon appears came from that path.
 #[test]
 fn a_managed_sidecar_starts_no_daemon_alongside_the_guardian() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     // Ask for a daemon the way a plugin would. Nothing else in this test starts
     // one -- only the self-healing loop reads this file.
     yi_agent_store::resident::require(
@@ -914,9 +945,9 @@ fn a_managed_sidecar_starts_no_daemon_alongside_the_guardian() -> anyhow::Result
 /// start work under the user's instance.
 #[test]
 fn an_unbootstrapped_management_call_starts_nothing() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let mut command = Command::new(common::yi_agent_bin());
-    fixture.apply_env(&mut command);
+    fixture.apply_managed_env(&mut command);
     command
         .args(["app-server", "--listen", "stdio://"])
         .env("YI_AGENT_LOCAL_MANAGEMENT", "1")
@@ -1009,7 +1040,7 @@ fn wait_for_exit(child: &mut Child, budget: Duration) -> anyhow::Result<ExitStat
 /// answered `Connected` unconditionally would pass the test above and fail this one.
 #[test]
 fn a_prepare_for_another_build_is_a_choice_not_a_silent_adoption() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let mut sidecar = Sidecar::spawn(&mut fixture)?;
 
     let mut other = fixture.artifact().clone();
@@ -1037,6 +1068,33 @@ fn a_prepare_for_another_build_is_a_choice_not_a_silent_adoption() -> anyhow::Re
 // Real TUI and headless entry points.
 // ---------------------------------------------------------------------------
 
+/// Which bring-up policy a real entry point is launched with.
+///
+/// Two facts have to stay separable now that Phase 1 makes embedded the default for
+/// every entry point: what the *default* does, and what the *managed* path does when
+/// it is chosen. A harness that silently picked one would make a test's claim
+/// depend on the builder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryPolicy {
+    /// No selector: the policy a user who sets nothing gets.
+    Default,
+    /// `YI_AGENT_BRINGUP=managed`, the operator override that still reaches the
+    /// guardian-owned runtime.
+    Managed,
+}
+
+/// Applies the entry point's policy to a child command.
+fn apply_entry_policy(policy: EntryPolicy, command: &mut Command) {
+    match policy {
+        EntryPolicy::Default => {
+            command.env_remove("YI_AGENT_BRINGUP");
+        }
+        EntryPolicy::Managed => {
+            command.env("YI_AGENT_BRINGUP", "managed");
+        }
+    }
+}
+
 /// The default TUI entry, on a real pty.
 ///
 /// A pty is not optional: crossterm refuses to enter raw mode without a controlling
@@ -1048,7 +1106,12 @@ struct TuiTerminal {
 }
 
 impl TuiTerminal {
-    fn spawn(fixture: &mut IsolatedRuntimeFixture, port: u16) -> anyhow::Result<Self> {
+    fn spawn(
+        fixture: &mut IsolatedRuntimeFixture,
+        port: u16,
+        policy: EntryPolicy,
+        trace: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         let mut master = 0i32;
         let mut slave = 0i32;
         let mut size = libc::winsize {
@@ -1080,6 +1143,10 @@ impl TuiTerminal {
 
         let mut command = Command::new(common::yi_agent_bin());
         fixture.apply_env(&mut command);
+        apply_entry_policy(policy, &mut command);
+        if let Some(trace) = trace {
+            command.env("YI_AGENT_STARTUP_TRACE", trace);
+        }
         command
             .arg("--workdir")
             .arg(&fixture.workdir)
@@ -1186,9 +1253,15 @@ impl HeadlessRun {
         fixture: &mut IsolatedRuntimeFixture,
         port: u16,
         prompt: &str,
+        policy: EntryPolicy,
+        trace: Option<&Path>,
     ) -> anyhow::Result<Self> {
         let mut command = Command::new(common::yi_agent_bin());
         fixture.apply_env(&mut command);
+        apply_entry_policy(policy, &mut command);
+        if let Some(trace) = trace {
+            command.env("YI_AGENT_STARTUP_TRACE", trace);
+        }
         command
             .arg("--workdir")
             .arg(&fixture.workdir)
@@ -1253,51 +1326,85 @@ impl Drop for HeadlessRun {
 }
 
 // ---------------------------------------------------------------------------
-// A16: the headless entry point is an explicit managed frontend, not a fallback.
+// Phase 1: every shipped entry point brings up its own embedded runtime by default.
 // ---------------------------------------------------------------------------
 
-/// The shipped `run` entry walks the whole managed start and then releases.
+/// The shipped `run` entry is an *embedded* frontend by default, and it says so.
 ///
-/// This is the A16 half that is about *the entry point*: the design says the
-/// supported frontends select `for_managed_frontend` explicitly, and keeps
-/// `default_for_build` embedded so a manual `daemon` keeps owning its runtime. The
-/// trace is the observable difference -- a run that fell back to an embedded daemon
-/// would produce no stage at all, and its work would be unreclaimable.
+/// Phase 1 removed the entry point's managed declaration: a headless `run` now owns
+/// its daemon exactly like a manual `daemon` does, and reaches the guardian-owned
+/// runtime only when an operator pins `YI_AGENT_BRINGUP=managed` (the next test).
+///
+/// The trace is the observable proof. A stage label can only come from the managed
+/// gate, so a default run that emitted even one would have entered a start it was
+/// never asked for -- and would then be holding a lease and a root under a policy
+/// nobody selected. The second observation is the one that matters to a user: the
+/// work is still *reclaimable*, because the run registered as a frontend of the
+/// daemon it owns, so its exit releases and the guardian proves its process stopped.
 #[test]
-fn the_headless_entry_point_is_a_managed_frontend() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+fn the_headless_entry_point_is_an_embedded_frontend() -> anyhow::Result<()> {
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let _gateway = spawn_mock_gateway(listener);
     let trace_path = fixture.root.path().join("startup-trace.log");
 
-    let mut run = {
-        let mut command = Command::new(common::yi_agent_bin());
-        fixture.apply_env(&mut command);
-        command
-            .arg("--workdir")
-            .arg(&fixture.workdir)
-            .args(["--provider", "openai"])
-            .arg("--api-url")
-            .arg(format!("http://127.0.0.1:{port}"))
-            .args(["--api-key", "test-key", "--model", "gpt-4o", "--yolo"])
-            .args(["run", "--subagents", "say done"])
-            .env("YI_AGENT_STARTUP_TRACE", &trace_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        fixture.own(&child, "headless-explicit")?;
-        let stderr = child.stderr.take();
-        let identity = start_identity(child.id() as i32)
-            .ok_or_else(|| anyhow::anyhow!("the headless run exited before it was identified"))?;
-        HeadlessRun {
-            child,
-            stderr,
-            identity,
-        }
-    };
+    // No policy selector at all: this is what a user who sets nothing gets.
+    let mut run = HeadlessRun::spawn(
+        &mut fixture,
+        port,
+        "say done",
+        EntryPolicy::Default,
+        Some(&trace_path),
+    )?;
+    let status = run.wait_exit(START_BUDGET)?;
+    let trace = startup_trace(&fixture);
+    assert!(
+        status.success(),
+        "the default run must finish cleanly; trace: {trace}; stderr: {}",
+        run.take_stderr()
+    );
+    let reported = trace
+        .lines()
+        .map(str::trim)
+        .filter(|line| MANAGED_STAGES.contains(line))
+        .collect::<Vec<_>>();
+    assert!(
+        reported.is_empty(),
+        "the default run must not enter the managed gate, but it reported {reported:?}; \
+         trace: {trace}"
+    );
 
+    // Deliberately *not* the reclaim record the managed run leaves: this run never
+    // met the guardian, so no record exists and demanding one would re-impose the
+    // managed default this test exists to disprove. That teardown is still pinned
+    // against a bare guardian in `frontend_runtime_lease.rs`
+    // (`a_headless_run_registers_and_releases_its_lease`), which is the fixture that
+    // can observe it.
+    Ok(())
+}
+
+/// The managed path a default run no longer takes is still reachable, and still strict.
+///
+/// This is the other half of the cutover, kept explicit so the change above cannot
+/// quietly remove the guardian-owned runtime instead of merely de-defaulting it.
+/// `YI_AGENT_BRINGUP=managed` is the documented override, and with it the same `run`
+/// walks all eight stages in order -- which only the managed gate writes.
+#[test]
+fn an_explicitly_managed_headless_run_still_walks_the_managed_stages() -> anyhow::Result<()> {
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let _gateway = spawn_mock_gateway(listener);
+
+    let trace_path = fixture.root.path().join("startup-trace.log");
+    let mut run = HeadlessRun::spawn(
+        &mut fixture,
+        port,
+        "say done",
+        EntryPolicy::Managed,
+        Some(&trace_path),
+    )?;
     let status = run.wait_exit(START_BUDGET)?;
     let trace = startup_trace(&fixture);
     let stages = trace
@@ -1307,112 +1414,101 @@ fn the_headless_entry_point_is_a_managed_frontend() -> anyhow::Result<()> {
         .collect::<Vec<_>>();
     assert!(
         status.success(),
-        "the managed run must finish cleanly; trace: {trace}"
+        "the explicitly managed run must finish cleanly; trace: {trace}; stderr: {}",
+        run.take_stderr()
     );
     assert_eq!(
         stages,
         MANAGED_STAGES.to_vec(),
-        "the shipped run entry must walk every managed stage in order; trace: {trace}"
-    );
-
-    // A run that finished cleanly released its lease; a reclaim that only appears
-    // after 30 s would be expiry, not release.
-    let record =
-        wait_for_reclaim(&fixture.runtime_dir, "run:", RELEASE_BUDGET).ok_or_else(|| {
-            anyhow::anyhow!(
-                "the run never became a client of the runtime, or never released: {:?}",
-                reclaim_records(&fixture.runtime_dir)
-                    .into_iter()
-                    .map(|record| record.result.client_run_id)
-                    .collect::<Vec<_>>()
-            )
-        })?;
-    assert!(
-        record.result.stopped,
-        "a released lease must prove its work stopped: {:?}",
-        record.result.failures
+        "an explicitly managed run must walk every managed stage in order; trace: {trace}"
     );
     Ok(())
 }
 
-/// The shipped TUI entry is a managed frontend too, and quitting releases its lease.
+/// The shipped TUI is an *embedded* frontend by default, and still owns its runtime.
 ///
-/// Same claim as the headless test, on the entry point a user actually opens. The pty
-/// is load-bearing: without a controlling terminal the TUI never reaches the lease,
-/// and "it quit" would be the only thing proven.
+/// The pty is load-bearing: without a controlling terminal the TUI never reaches
+/// `run_tui`, and "it quit" would be the only thing proven.
+///
+/// Three facts together, and none is implied by another:
+///
+/// * no managed stage appears in the trace -- the default is embedded;
+/// * the daemon it owns answers the business socket while it is up, and no guardian
+///   control socket exists, so it is that daemon and not a guardian's;
+/// * a real turn runs, and quitting ends the window. The TUI and the daemon are one
+///   unit here, so "it quit" is not evidence that a reclaim ran -- that evidence needs
+///   a guardian observing a frontend, and lives in `frontend_runtime_lease.rs`
+///   (`a_tui_exit_releases_its_lease`), whose fixture is this same arrangement plus a
+///   bare guardian. Asserting it here would re-impose the managed default.
 #[test]
-fn the_tui_entry_point_is_a_managed_frontend() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+fn the_tui_entry_point_is_an_embedded_frontend() -> anyhow::Result<()> {
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let marker = fixture.root.path().join("tui-work.pid");
+    let trace_path = fixture.root.path().join("startup-trace.log");
+    let _gateway = spawn_tool_calling_gateway(listener, marker_work_command(&marker));
+
+    let mut terminal =
+        TuiTerminal::spawn(&mut fixture, port, EntryPolicy::Default, Some(&trace_path))?;
+    terminal.await_runtime_attached(&fixture)?;
+
+    // `service_answers` already proved the socket; this proves it is the daemon this
+    // TUI owns rather than a guardian's, by the absence of a guardian control socket.
+    let control = yi_agent_lifecycle::scope::guardian_socket(
+        &fixture.runtime_dir,
+        &fixture.instance_home.join(".yi-agent"),
+    );
+    assert!(
+        !control.exists(),
+        "a default TUI must not bring up a guardian, but one bound {}",
+        control.display()
+    );
+
+    // A real turn, so "the embedded default works" is a claim about running work and
+    // not about a window that merely opened. `await_marker_pid` succeeding is the
+    // proof: the tool process exists and is recorded by pid.
+    type_prompt(&mut terminal, "run the command")?;
+    let _work = await_marker_pid(&marker, Duration::from_secs(60))?;
+
+    terminal.quit()?;
+    terminal.wait_exit(RELEASE_BUDGET)?;
+
+    let trace = startup_trace(&fixture);
+    let reported = trace
+        .lines()
+        .map(str::trim)
+        .filter(|line| MANAGED_STAGES.contains(line))
+        .collect::<Vec<_>>();
+    assert!(
+        reported.is_empty(),
+        "the default TUI must not enter the managed gate, but it reported {reported:?}; \
+         trace: {trace}"
+    );
+    Ok(())
+}
+
+/// The shipped TUI can still be pinned to the guardian-owned runtime, and then quits cleanly.
+///
+/// Kept next to the default test so the pair documents the whole policy table: default
+/// is embedded, `YI_AGENT_BRINGUP=managed` is the operator override. With the override
+/// the TUI must walk all eight managed stages -- the gate only the guardian path writes
+/// -- and release its lease when it quits, so de-defaulting did not leave the managed
+/// TUI holding a lease that outlives it.
+#[test]
+fn an_explicitly_managed_tui_still_walks_the_managed_stages() -> anyhow::Result<()> {
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let _gateway = spawn_mock_gateway(listener);
+
     let trace_path = fixture.root.path().join("startup-trace.log");
-
-    let mut terminal = {
-        // The TUI reads the trace path from its own environment, so it has to be set
-        // on the child rather than in this process.
-        let mut master = 0i32;
-        let mut slave = 0i32;
-        let mut size = libc::winsize {
-            ws_row: 40,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: as in `TuiTerminal::spawn`.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut size,
-            )
-        };
-        anyhow::ensure!(
-            rc == 0,
-            "openpty failed: {}",
-            std::io::Error::last_os_error()
-        );
-        use std::os::fd::FromRawFd;
-        let slave_for_child = unsafe { std::os::fd::OwnedFd::from_raw_fd(slave) };
-        let master_for_parent = unsafe { std::os::fd::OwnedFd::from_raw_fd(master) };
-        let mut command = Command::new(common::yi_agent_bin());
-        fixture.apply_env(&mut command);
-        command
-            .arg("--workdir")
-            .arg(&fixture.workdir)
-            .args(["--provider", "openai"])
-            .arg("--api-url")
-            .arg(format!("http://127.0.0.1:{port}"))
-            .args(["--api-key", "test-key", "--model", "gpt-4o", "--yolo"])
-            .env("TERM", "xterm-256color")
-            .env("YI_AGENT_STARTUP_TRACE", &trace_path)
-            .stdin(Stdio::from(slave_for_child))
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(std::fs::File::create(
-                fixture.root.path().join("tui-stderr.log"),
-            )?));
-        let child = command.spawn()?;
-        fixture.own(&child, "tui-managed")?;
-        use std::os::fd::IntoRawFd;
-        TuiTerminal {
-            child,
-            master: master_for_parent.into_raw_fd(),
-        }
-    };
-
+    let mut terminal =
+        TuiTerminal::spawn(&mut fixture, port, EntryPolicy::Managed, Some(&trace_path))?;
     terminal.await_runtime_attached(&fixture)?;
 
-    // `await_runtime_attached` returns when the *runtime* answers the client, which is
-    // an earlier event than this entry's last stage being written. A fixed sleep after
-    // it is a guess: on a loaded machine `admit_turn` lands later than any constant
-    // short enough to keep the suite fast, and the earlier version of this test failed
-    // exactly that way while the trace, read a moment later, had all eight stages.
-    //
-    // So wait for the fact. A start that genuinely refused a stage is not waited out
-    // either: the observer records `refused:<stage>`, and that must fail at once with
-    // the refusal in hand rather than after a 90 s budget.
+    // The runtime answering is earlier than the last stage being written, so wait for
+    // the fact -- and fail at once, with the refusal in hand, when a stage was refused.
     let deadline = Instant::now() + START_BUDGET;
     loop {
         let trace = startup_trace(&fixture);
@@ -1426,13 +1522,13 @@ fn the_tui_entry_point_is_a_managed_frontend() -> anyhow::Result<()> {
         }
         if let Some(refusal) = stages.iter().find(|line| line.starts_with("refused:")) {
             anyhow::bail!(
-                "the shipped TUI entry refused a managed stage: {refusal}; trace: {trace}"
+                "the explicitly managed TUI refused a managed stage: {refusal}; trace: {trace}"
             );
         }
         anyhow::ensure!(
             Instant::now() < deadline,
-            "the shipped TUI entry stopped before walking every managed stage; trace: {trace}; \
-             screen: {:?}",
+            "the explicitly managed TUI stopped before walking every managed stage; \
+             trace: {trace}; screen: {:?}",
             screen_text(&terminal)
         );
         std::thread::sleep(Duration::from_millis(25));
@@ -1442,7 +1538,9 @@ fn the_tui_entry_point_is_a_managed_frontend() -> anyhow::Result<()> {
     terminal.wait_exit(RELEASE_BUDGET)?;
     let record =
         wait_for_reclaim(&fixture.runtime_dir, "tui:", RELEASE_BUDGET).ok_or_else(|| {
-            anyhow::anyhow!("the TUI never became a client of the runtime, or never released")
+            anyhow::anyhow!(
+                "the managed TUI never became a client of the runtime, or never released"
+            )
         })?;
     assert!(
         record.result.stopped,
@@ -1546,13 +1644,13 @@ fn spawn_tool_calling_gateway(
 /// must still be the same process.
 #[test]
 fn quitting_one_frontend_leaves_the_others_work_running() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let tui_marker = fixture.root.path().join("tui-work.pid");
     let _gateway = spawn_tool_calling_gateway(listener, marker_work_command(&tui_marker));
 
-    let mut terminal = TuiTerminal::spawn(&mut fixture, port)?;
+    let mut terminal = TuiTerminal::spawn(&mut fixture, port, EntryPolicy::Managed, None)?;
     terminal.await_runtime_attached(&fixture)?;
 
     // The TUI must actually own a process before "its work survived/stopped" means
@@ -1567,7 +1665,13 @@ fn quitting_one_frontend_leaves_the_others_work_running() -> anyhow::Result<()> 
     let run_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let run_port = run_listener.local_addr()?.port();
     let _run_gateway = spawn_tool_calling_gateway(run_listener, marker_work_command(&run_marker));
-    let mut run = HeadlessRun::spawn(&mut fixture, run_port, "run the command")?;
+    let mut run = HeadlessRun::spawn(
+        &mut fixture,
+        run_port,
+        "run the command",
+        EntryPolicy::Managed,
+        None,
+    )?;
     let run_work = await_marker_pid(&run_marker, Duration::from_secs(60))
         .map_err(|error| anyhow::anyhow!("{error}; run stderr: {}", run.take_stderr()))?;
 
@@ -1699,12 +1803,12 @@ fn screen_text(terminal: &TuiTerminal) -> String {
 /// * the service does not answer -- a socket *file* can outlive the listener.
 #[test]
 fn the_last_frontend_leaving_stops_the_runtime_for_real() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let _gateway = spawn_mock_gateway(listener);
 
-    let mut run = HeadlessRun::spawn(&mut fixture, port, "say done")?;
+    let mut run = HeadlessRun::spawn(&mut fixture, port, "say done", EntryPolicy::Managed, None)?;
     let status = run.wait_exit(START_BUDGET)?;
     assert!(status.success(), "the managed run must finish cleanly");
 
@@ -1750,9 +1854,17 @@ fn the_last_frontend_leaving_stops_the_runtime_for_real() -> anyhow::Result<()> 
 /// with no frontend. Once the instance is retired the unattended loop must stand
 /// down, and "no daemon" has to survive more than one tick -- a loop that restarted
 /// one would be indistinguishable from a single tick that happened to miss.
+///
+/// This pins the **managed** branch (`embedded = false`), which is the one the
+/// retirement marker was written for. Phase 1's embedded branch deliberately ignores
+/// a legacy marker, because an embedded loop never migrated to the guardian and a
+/// machine that used to run Managed mode must keep its embedded supervision; the
+/// split is pinned in `watch`'s own tests
+/// (`an_embedded_loop_ignores_a_legacy_retirement_marker`). Checking the marker
+/// still answers "no" keeps both halves honest in one place.
 #[test]
 fn a_retired_instance_does_not_resurrect_a_daemon_across_watch_ticks() -> anyhow::Result<()> {
-    let fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let fixture = IsolatedRuntimeFixture::start_isolated()?;
     let instance_home = fixture.instance_home.clone();
     let resident_dir = instance_home.clone();
 
@@ -1763,12 +1875,17 @@ fn a_retired_instance_does_not_resurrect_a_daemon_across_watch_ticks() -> anyhow
         &instance_home,
         "migrated to the managed runtime",
     )?;
+    assert!(
+        !yi_agent_supervisors::watch::may_start_unattended(&instance_home),
+        "the premise is that retirement is what stops the managed loop"
+    );
 
     let mut starts = 0usize;
     for _ in 0..3 {
-        let outcome = yi_agent_supervisors::watch::once_unattended(
+        let outcome = yi_agent_supervisors::watch::once_unattended_as(
             &instance_home,
             &resident_dir,
+            false,
             &mut |projects| starts += projects.len(),
         );
         assert_eq!(
@@ -1803,7 +1920,7 @@ fn a_retired_instance_does_not_resurrect_a_daemon_across_watch_ticks() -> anyhow
 /// `managedReady`.
 #[test]
 fn a_managed_frontend_starts_no_daemon_even_without_a_retirement_marker() -> anyhow::Result<()> {
-    let fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let fixture = IsolatedRuntimeFixture::start_isolated()?;
     let instance_home = fixture.instance_home.clone();
     let resident_dir = instance_home.clone();
     yi_agent_store::resident::require(&resident_dir, &fixture.workdir, "fixture-plugin")?;
@@ -1850,7 +1967,7 @@ fn a_managed_frontend_starts_no_daemon_even_without_a_retirement_marker() -> any
 /// second one would pass the weaker check.
 #[test]
 fn two_concurrent_prepares_yield_one_runtime() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let mut first = Sidecar::spawn(&mut fixture)?;
     let mut second = Sidecar::spawn(&mut fixture)?;
 
@@ -1919,7 +2036,7 @@ fn two_concurrent_prepares_yield_one_runtime() -> anyhow::Result<()> {
 /// only show up later, as a locked or corrupted store.
 #[test]
 fn a_symlinked_project_path_resolves_to_the_same_scope() -> anyhow::Result<()> {
-    let fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let fixture = IsolatedRuntimeFixture::start_isolated()?;
     let link = fixture.root.path().join("repository-link");
     std::os::unix::fs::symlink(&fixture.workdir, &link)?;
 
@@ -2037,7 +2154,7 @@ fn a_git_linked_worktree_resolves_to_the_same_scope_as_the_main_checkout() -> an
 ///   process, so this rejection is load-bearing rather than cosmetic.
 #[test]
 fn a_stale_epoch_or_foreign_secret_is_refused_after_bootstrap() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let mut sidecar = Sidecar::spawn(&mut fixture)?;
 
     let prepare_params = || -> anyhow::Result<serde_json::Value> {
@@ -2105,7 +2222,7 @@ fn a_stale_epoch_or_foreign_secret_is_refused_after_bootstrap() -> anyhow::Resul
 /// channel still answers, and the guardian is the same process it was.
 #[test]
 fn a_dead_launcher_sidecar_does_not_stop_a_working_runtime() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
 
     // The sidecar brings the runtime up, exactly as the desktop's first prepare does.
     let mut sidecar = Sidecar::spawn(&mut fixture)?;
@@ -2130,7 +2247,7 @@ fn a_dead_launcher_sidecar_does_not_stop_a_working_runtime() -> anyhow::Result<(
     let port = listener.local_addr()?.port();
     let marker = fixture.root.path().join("survivor-work.pid");
     let _gateway = spawn_tool_calling_gateway(listener, marker_work_command(&marker));
-    let mut terminal = TuiTerminal::spawn(&mut fixture, port)?;
+    let mut terminal = TuiTerminal::spawn(&mut fixture, port, EntryPolicy::Managed, None)?;
     terminal.await_runtime_attached(&fixture)?;
     type_prompt(&mut terminal, "run the command")?;
     let work = await_marker_pid(&marker, Duration::from_secs(60))?;
@@ -2189,7 +2306,7 @@ fn a_dead_launcher_sidecar_does_not_stop_a_working_runtime() -> anyhow::Result<(
 /// test does not restate that logic; it proves the process-level handover that feeds it.
 #[test]
 fn a_replacement_sidecar_adopts_the_runtime_without_a_second_bringup() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
 
     // Built up-front rather than in a closure: the two sidecars borrow the fixture
     // mutably, so a closure capturing it would keep the immutable borrow alive.
@@ -2280,10 +2397,12 @@ fn a_replacement_sidecar_adopts_the_runtime_without_a_second_bringup() -> anyhow
 /// refusal, because the refusal is caused by an answer.
 #[test]
 fn existing_embedded_daemon_blocks_managed_start_without_being_stopped() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
 
     // The daemon a user gets from `yi-agent daemon serve`: no guardian, no
-    // supervision, one process owning the business socket and the database.
+    // supervision, one process owning the business socket and the database. It is
+    // started in embedded mode -- the `daemon` entry point never had another one --
+    // and the *sidecar* below is the managed half of the premise.
     let mut command = Command::new(common::yi_agent_bin());
     fixture.apply_env(&mut command);
     let daemon = command
@@ -2918,7 +3037,7 @@ fn open_shell_session(
 ///   `subagent_model` pointer, asserted through the models the gateway actually saw.
 #[test]
 fn managed_sidecar_model_spawns_child_echo_hello_and_waits() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
 
     // The gateway has to exist before the catalog names its port.
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -3134,7 +3253,7 @@ fn managed_sidecar_model_spawns_child_echo_hello_and_waits() -> anyhow::Result<(
 /// did not happen.
 #[test]
 fn the_apps_first_conversation_attaches_its_delegation_runtime() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
     let mut sidecar = Sidecar::spawn(&mut fixture)?;
 
     // 1. Prepare: starts the guardian, which starts the one business daemon.
@@ -3278,7 +3397,7 @@ fn the_apps_first_conversation_attaches_its_delegation_runtime() -> anyhow::Resu
 /// delegates again.
 #[test]
 fn managed_sidecar_resumes_a_delegated_conversation_and_delegates_again() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -3505,7 +3624,7 @@ fn managed_sidecar_resumes_a_delegated_conversation_and_delegates_again() -> any
 /// lives in the client, so only a real sidecar can show it fires.
 #[test]
 fn a_root_authorization_carrying_a_foreign_epoch_is_refused() -> anyhow::Result<()> {
-    let mut fixture = IsolatedRuntimeFixture::start_without_bringup_env()?;
+    let mut fixture = IsolatedRuntimeFixture::start_isolated()?;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();

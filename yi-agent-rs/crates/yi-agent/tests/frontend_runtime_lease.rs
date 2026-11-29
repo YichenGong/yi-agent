@@ -297,6 +297,14 @@ fn headless_command(fixture: &Fixture, port: u16, prompt: &str) -> Command {
         .env("YI_AGENT_RUNTIME_DIR", &fixture.runtime_dir)
         .env("YI_AGENT_HOME", fixture.root.path().join("instance"))
         .env("HOME", &fixture.home)
+        // Scrub what a developer's shell (or the desktop that launched this test)
+        // may export: `YI_AGENT_INSTANCE_HOME` wins over `YI_AGENT_HOME` when a child
+        // resolves its sockets, so inheriting it would point the child at the real
+        // instance while this test polls the fixture's -- every wait would time out
+        // for a reason unrelated to the lease.
+        .env_remove("YI_AGENT_INSTANCE_HOME")
+        .env_remove("YI_AGENT_LOCAL_MANAGEMENT")
+        .env_remove("YI_AGENT_MANAGED_READY_FD")
         // This file is about the *lease table*, and its guardian is a bare control
         // server with no business daemon -- so it is not a managed runtime, and a
         // shipped frontend is right to refuse it with "build unknown". Pinning the
@@ -437,6 +445,10 @@ fn a_read_only_command_never_registers_a_frontend() {
         .env("YI_AGENT_RUNTIME_DIR", &fixture.runtime_dir)
         .env("YI_AGENT_HOME", fixture.root.path().join("instance"))
         .env("HOME", &fixture.home)
+        // Same scrubbing as `headless_command`: the socket must be the fixture's.
+        .env_remove("YI_AGENT_INSTANCE_HOME")
+        .env_remove("YI_AGENT_LOCAL_MANAGEMENT")
+        .env_remove("YI_AGENT_MANAGED_READY_FD")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -679,6 +691,9 @@ impl PtyTerminal {
             .env("YI_AGENT_RUNTIME_DIR", &fixture.runtime_dir)
             .env("YI_AGENT_HOME", fixture.root.path().join("instance"))
             .env("HOME", &fixture.home)
+            .env_remove("YI_AGENT_INSTANCE_HOME")
+            .env_remove("YI_AGENT_LOCAL_MANAGEMENT")
+            .env_remove("YI_AGENT_MANAGED_READY_FD")
             // Same reason as `headless_command`: this fixture's guardian has no
             // daemon, so it is a legacy runtime by construction.
             .env("YI_AGENT_BRINGUP", "embedded")
