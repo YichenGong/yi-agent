@@ -3763,3 +3763,156 @@ async fn skip_history_resume_does_not_interrupt_a_running_turn() {
     );
     h.shutdown().await;
 }
+
+/// `thread/readItems({ compactToolCalls })` 与 `thread/readItem` 必须构成一对
+/// 可用的「先看摘要、展开再取全文」的接口。
+///
+/// 这条用例走真实 RPC 而不是只测纯函数，因为要钉住三件只有端到端才暴露的事：
+///   1. 不加 `compactToolCalls` 时响应里**没有** `truncated` 键（桌面端兼容）；
+///   2. 加了之后正文真的消失、`truncated` 真的出现；
+///   3. `thread/readItem` 能把 2 丢掉的那段原样取回。
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_tool_calls_can_be_rehydrated_with_thread_read_item() {
+    let workdir = tempfile::TempDir::new().unwrap();
+    let mut cfg = default_config();
+    cfg.workdir = workdir.path().to_path_buf();
+    let mut h = Harness::with_cfg(cfg).await;
+    let tid = start_thread(&mut h).await;
+
+    // 直接经存储层种一条大 toolCall：让 mock provider 产出一条 50 KB 的工具
+    // 调用需要一整套 provider 脚本，而这里要验的是**读取侧**的行为。
+    let body = "内".repeat(20_000); // 60 KB，远超 2 KiB 阈值
+    let store = crate::thread_store::ThreadStore::new(workdir.path());
+    use crate::protocol::{Item, ToolStatus};
+    store
+        .append_turn(
+            &tid,
+            &crate::thread_store::TurnLine::Turn {
+                items: vec![
+                    Item::ToolCall {
+                        id: "tool-1".into(),
+                        call_id: "c1".into(),
+                        name: "write".into(),
+                        input: serde_json::json!({
+                            "path": "notes/报告.md",
+                            "content": body,
+                        }),
+                        status: ToolStatus::Completed,
+                        result: Some("ok".into()),
+                        images: Vec::new(),
+                        truncated: false,
+                    },
+                    Item::AgentMessage {
+                        id: "note-1".into(),
+                        text: "写完了".into(),
+                    },
+                ],
+                usage: None,
+                usage_total: None,
+                messages: vec![],
+            },
+        )
+        .unwrap();
+
+    // ---- 1. 不加参数：老客户端/桌面端看到的必须与以前完全一致 -----------
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":20,"method":"thread/readItems","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+    let v = read_response(&mut h, 20).await;
+    let items = v["result"]["items"].as_array().expect("items array");
+    let full = items
+        .iter()
+        .find(|i| i["id"] == "tool-1")
+        .unwrap_or_else(|| panic!("tool-1 must be in the page: {v}"));
+    assert_eq!(
+        full["input"]["content"].as_str().map(str::len),
+        Some(body.len()),
+        "不传 compactToolCalls 时正文必须原样返回: {v}"
+    );
+    assert!(
+        full.get("truncated").is_none(),
+        "未截断的条目绝不能出现 truncated 键: {v}"
+    );
+
+    // ---- 2. 手机端参数：正文消失、摘要键保留、标记出现 -------------------
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":21,"method":"thread/readItems","params":{{"threadId":"{tid}","compactToolCalls":true}}}}"#
+    ))
+    .await;
+    let v = read_response(&mut h, 21).await;
+    let items = v["result"]["items"].as_array().expect("items array");
+    let slim = items
+        .iter()
+        .find(|i| i["id"] == "tool-1")
+        .unwrap_or_else(|| panic!("tool-1 must still be in the page: {v}"));
+    assert!(
+        slim["input"].get("content").is_none(),
+        "压缩后正文必须消失（失败时不要整条打印：正文有 60 KB）: {}",
+        &slim["input"].to_string()[..120.min(slim["input"].to_string().len())]
+    );
+    assert_eq!(slim["input"]["path"], "notes/报告.md", "摘要键必须保留");
+    assert_eq!(slim["truncated"], true, "必须标记为截断: {slim}");
+    // 非 toolCall 条目不受影响。
+    assert!(
+        items
+            .iter()
+            .any(|i| i["id"] == "note-1" && i["text"] == "写完了"),
+        "其他 item 必须原样返回: {v}"
+    );
+
+    // ---- 3. readItem 取回全文 -------------------------------------------
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":22,"method":"thread/readItem","params":{{"threadId":"{tid}","itemId":"tool-1"}}}}"#
+    ))
+    .await;
+    let v = read_response(&mut h, 22).await;
+    let item = &v["result"]["item"];
+    assert_eq!(
+        item["input"]["content"].as_str().map(str::len),
+        Some(body.len()),
+        "readItem 必须返回未截断的正文: {v}"
+    );
+    assert!(
+        item.get("truncated").is_none(),
+        "全文条目的 truncated 键必须省略: {v}"
+    );
+
+    // ---- 4. 错误码三分：缺参 / 未知会话 / 会话在但 item 不在 -------------
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":23,"method":"thread/readItem","params":{{"threadId":"{tid}","itemId":"nope"}}}}"#
+    ))
+    .await;
+    let v = read_response(&mut h, 23).await;
+    assert_eq!(
+        v["error"]["code"], -32602,
+        "已知会话里查不到的 item 必须是参数错误而不是 unknown_thread: {v}"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":24,"method":"thread/readItem","params":{"threadId":"never-created","itemId":"x"}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 24).await;
+    assert_eq!(
+        v["error"]["code"], -32011,
+        "未知会话必须报 unknown_thread: {v}"
+    );
+
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":25,"method":"thread/readItem","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+    let v = read_response(&mut h, 25).await;
+    assert_eq!(v["error"]["code"], -32602, "缺 itemId 必须是参数错误: {v}");
+
+    h.send(r#"{"jsonrpc":"2.0","id":26,"method":"thread/readItem","params":{"itemId":"x"}}"#)
+        .await;
+    let v = read_response(&mut h, 26).await;
+    assert_eq!(
+        v["error"]["code"], -32602,
+        "缺 threadId 必须是参数错误: {v}"
+    );
+
+    h.shutdown().await;
+}

@@ -1169,7 +1169,35 @@ where
                                 "scopeKey": shell.scope_key,
                             });
                         }
+                        // 出站帧压缩协商（spec §3.1.2）：只认 WS 客户端显式声明的
+                        // `compression: ["gzip"]`。桌面 stdio 与老客户端不带该字段，
+                        // 下面 `wants_gzip` 随之恒为 false，线上帧形状逐字节不变。
+                        //
+                        // 为什么是 `initialize` 参数而不是 URL query：中继把「手机 ↔
+                        // 中继」和「电脑 ↔ 中继」桥接成一条本地回环 WS，电脑端根本
+                        // 看不到手机那侧的 URL，只有 JSON-RPC 载荷能穿过中继。
+                        let wants_gzip = client != crate::broadcast::ClientId::local()
+                            && req
+                                .params
+                                .get("compression")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|list| {
+                                    list.iter().any(|v| v.as_str() == Some("gzip"))
+                                });
+                        if wants_gzip {
+                            response["capabilities"]["frame_compression_gzip"] = json!(true);
+                        }
+                        // **先发响应、后改压缩状态**。`write_response` 只是把 `Value`
+                        // 入队，出口泵此刻查到的仍是 `None`；即便顺序颠倒也不会压坏
+                        // 这一帧（响应约 300 B < `GZIP_MIN_BYTES`），但显式保持
+                        // 「initialize 的应答永远是纯文本」这条不变量更清楚。
                         write_response(&hub, &client, ok_response(id, response)).await?;
+                        if wants_gzip {
+                            hub.set_compression(
+                                &client,
+                                crate::broadcast::OutboundCompression::Gzip,
+                            );
+                        }
                     }
                     // 前台切回的**轻量探活**：零磁盘 IO、零锁竞争、不碰
                     // `threads` / `workspaces`。手机端每次从后台切回都先发它，

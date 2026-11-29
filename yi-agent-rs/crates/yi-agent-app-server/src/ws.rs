@@ -14,7 +14,7 @@ use axum::routing::get;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::broadcast::{Broadcaster, ClientId};
+use crate::broadcast::{Broadcaster, ClientId, OutboundCompression};
 use crate::pairing::PairingState;
 use crate::protocol::MAX_FRAME_BYTES;
 use crate::server::{
@@ -518,6 +518,36 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 出站帧启用 gzip 压缩的最小 UTF-8 字节数。
+///
+/// 小于它的小帧（通知、响应、`history/complete` 之类）压缩后头部开销可能大于
+/// 收益，仍走 `Message::Text`。实测手机首屏的大包（`listAll` ~59 KB、
+/// `readItems` ~51–67 KB）远超阈值，而压缩比 4.26x。
+pub(crate) const GZIP_MIN_BYTES: usize = 1024;
+
+/// 把一个出站 JSON 帧编码成 WS 消息：够大且协商了 gzip 就压成 `Binary`。
+///
+/// 中继（`yi-agent-relay`）原样转发 `Message::Binary`，所以端到端生效不需要改
+/// 中继。压缩用 `Compression::fast()`：压缩率与 default 差 < 3%，速度约快 3 倍，
+/// 弱网链路上一帧多花几毫秒 CPU 换几十 KB 传输。
+///
+/// 三个回落：未协商、未达 [`GZIP_MIN_BYTES`]、或压缩后反而更大，都发纯文本——
+/// 老客户端、桌面 stdio 与「压缩不划算」的帧因此行为完全不变。
+fn encode_ws_frame(json_text: String, compression: OutboundCompression) -> Message {
+    use std::io::Write as _;
+    if compression == OutboundCompression::Gzip && json_text.len() >= GZIP_MIN_BYTES {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        // 压缩失败或没有变小都回落纯文本：宁可多传几 KB，也绝不发一个坏帧。
+        if encoder.write_all(json_text.as_bytes()).is_ok()
+            && let Ok(compressed) = encoder.finish()
+            && compressed.len() < json_text.len()
+        {
+            return Message::Binary(compressed.into());
+        }
+    }
+    Message::Text(json_text.into())
+}
+
 /// 一个 WS 连接的生命周期:登记客户端与 scope → 出口泵转发帧 → 入站帧喂主循环。
 ///
 /// 另起一个低频 `interval` tick 与入站流 `select!`:被 `device/revoke` 踢掉、或
@@ -558,15 +588,15 @@ async fn handle_ws(
     let pump_hub = Arc::clone(&hub);
     let pump_id = id.clone();
     let pump = tokio::spawn(async move {
+        // 压缩方式在 `initialize` 协商**之后**才可能变成 `Gzip`，且只有这一个出口
+        // 写 socket；每帧现查一次（一次短锁）即可，不必在协商时通知泵。
         let mut outbound = outbound;
         while let Some(frame) = outbound.recv().await {
             let text = frame.to_string();
+            let mode = pump_hub.compression_for(&pump_id);
+            let message = encode_ws_frame(text, mode);
             if !matches!(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    sink.send(Message::Text(text.into()))
-                )
-                .await,
+                tokio::time::timeout(std::time::Duration::from_secs(10), sink.send(message)).await,
                 Ok(Ok(()))
             ) {
                 break;
@@ -656,6 +686,7 @@ mod tests {
     // 客户端侧用的是 tungstenite 自己的 `Message`;`super::*` 带进来的 `Message`
     // 是 axum 的(服务端侧),二者是不同的类型,故此处按客户端角色改名。
     use serde_json::Value;
+    use std::io::Read as _;
     use tokio_tungstenite::tungstenite::ClientRequestBuilder;
     use tokio_tungstenite::tungstenite::Message as ClientMessage;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -747,6 +778,19 @@ mod tests {
         ws
     }
 
+    /// 读到**指定请求 id** 的响应为止，途中的通知帧一律跳过。
+    async fn recv_response<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>, id: u64) -> Value
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        loop {
+            let v = recv_json(ws).await;
+            if v.get("id") == Some(&serde_json::json!(id)) {
+                return v;
+            }
+        }
+    }
+
     /// 读一帧并解析为 JSON;超时即视为失败。
     async fn recv_json<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>) -> Value
     where
@@ -773,6 +817,198 @@ mod tests {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         crate::test_support::initialize(ws).await;
+    }
+
+    /// 小帧即使协商了 gzip 也保持 `Text`：压缩头部开销大于收益。
+    #[test]
+    fn encode_ws_frame_keeps_small_frames_as_text() {
+        let small = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.to_string();
+        assert!(small.len() < GZIP_MIN_BYTES);
+        assert!(matches!(
+            encode_ws_frame(small, OutboundCompression::Gzip),
+            Message::Text(_)
+        ));
+    }
+
+    /// 大帧协商 gzip 后压成 `Binary`，标准 gzip 头，解压后逐字节等于原文。
+    #[test]
+    fn encode_ws_frame_gzips_large_frames_round_trip() {
+        // 重复 JSON 有高压缩比，长度确定超过阈值。
+        let big = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "thread/listAll",
+            "params": { "groups": vec!["会话"; 512] },
+        })
+        .to_string();
+        assert!(big.len() >= GZIP_MIN_BYTES);
+        let Message::Binary(bytes) = encode_ws_frame(big.clone(), OutboundCompression::Gzip) else {
+            panic!("a large frame must be sent as Binary");
+        };
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "must carry the gzip magic");
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, big, "decompressed bytes must equal the original");
+    }
+
+    /// 未协商压缩的大帧仍走 `Text`——老客户端与桌面 stdio 行为不变。
+    #[test]
+    fn encode_ws_frame_without_negotiation_stays_text() {
+        let big = "x".repeat(GZIP_MIN_BYTES * 2);
+        assert!(matches!(
+            encode_ws_frame(big, OutboundCompression::None),
+            Message::Text(_)
+        ));
+    }
+
+    /// 端到端：`initialize` 声明 gzip 后收到能力位回显；随后的**大**帧以
+    /// `Binary` gzip 到达且解压后是合法 JSON；同一连接上的小帧仍是 `Text`。
+    ///
+    /// 大帧来自 `thread/rename` 改成一个很长的标题后广播出去的
+    /// `thread/titleChanged`——这正是线上「内容帧」的形状（会话名、消息文本、
+    /// `listAll` 分组都可能这么大），且长度由测试完全决定，不依赖磁盘内容。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ws_client_negotiating_gzip_receives_compressed_frames() {
+        let WsFixture {
+            addr,
+            token,
+            handle,
+            ..
+        } = spawn_ws_with_token(crate::test_support::test_config()).await;
+        let mut ws = connect_authed(addr, &token).await;
+        send_json(
+            &mut ws,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"compression":["gzip"]}}"#,
+        )
+        .await;
+        // `initialize` 的应答本身永远是纯文本小帧。
+        let init = recv_json(&mut ws).await;
+        assert_eq!(init["id"], 1);
+        assert_eq!(
+            init["result"]["capabilities"]["frame_compression_gzip"],
+            serde_json::json!(true),
+            "the server must echo the negotiated capability"
+        );
+
+        // 建一个会话：它的应答与小通知都必须仍然是 Text（协商不等于全量压缩）。
+        send_json(
+            &mut ws,
+            r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#,
+        )
+        .await;
+        let started = recv_response(&mut ws, 2).await;
+        let thread_id = started["result"]["thread_id"]
+            .as_str()
+            .expect("thread/start must report a thread id")
+            .to_string();
+
+        // 长标题 ⇒ `thread/titleChanged` 广播帧确定超过 GZIP_MIN_BYTES。
+        let long_title = "会话标题".repeat(400);
+        assert!(long_title.len() >= GZIP_MIN_BYTES);
+        send_json(
+            &mut ws,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "thread/rename",
+                "params": { "threadId": thread_id, "title": long_title },
+            })
+            .to_string(),
+        )
+        .await;
+        let renamed = recv_response(&mut ws, 3).await;
+        assert_eq!(renamed["result"], serde_json::json!({}));
+
+        let frame = tokio::time::timeout(crate::test_support::EVENT_WAIT, ws.next())
+            .await
+            .expect("timed out waiting for the titleChanged broadcast")
+            .expect("stream ended before the broadcast arrived")
+            .expect("ws transport error");
+        let ClientMessage::Binary(bytes) = frame else {
+            panic!("a large frame on a gzip connection must arrive as Binary, got {frame:?}");
+        };
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "must carry the gzip magic");
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        let v: Value = serde_json::from_str(&decoded).expect("decompressed frame must be JSON");
+        assert_eq!(v["method"], "thread/titleChanged");
+        assert_eq!(
+            v["params"]["title"].as_str(),
+            Some(long_title.as_str()),
+            "the payload must survive the round trip"
+        );
+        handle.abort();
+    }
+
+    /// 未声明压缩的连接即使收到大帧也是 `Text`，且不回显能力位——这是桌面
+    /// stdio 与老客户端的兼容契约。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ws_client_without_negotiation_gets_text_frames() {
+        let WsFixture {
+            addr,
+            token,
+            handle,
+            ..
+        } = spawn_ws_with_token(crate::test_support::test_config()).await;
+        let mut ws = connect_authed(addr, &token).await;
+        send_json(
+            &mut ws,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        )
+        .await;
+        let init = recv_json(&mut ws).await;
+        assert_eq!(init["id"], 1);
+        assert!(
+            init["result"]["capabilities"]
+                .get("frame_compression_gzip")
+                .is_none(),
+            "unnegotiated client must not receive frame_compression_gzip capability"
+        );
+
+        // 建会话并用超长标题触发 > GZIP_MIN_BYTES 的广播大帧：未协商连接必须
+        // 仍然收到 `Message::Text`，不能误压成 `Binary`。
+        send_json(
+            &mut ws,
+            r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#,
+        )
+        .await;
+        let started = recv_response(&mut ws, 2).await;
+        let thread_id = started["result"]["thread_id"]
+            .as_str()
+            .expect("thread/start must report a thread id")
+            .to_string();
+
+        let long_title = "会话标题".repeat(400);
+        assert!(long_title.len() >= GZIP_MIN_BYTES);
+        send_json(
+            &mut ws,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "thread/rename",
+                "params": { "threadId": thread_id, "title": long_title },
+            })
+            .to_string(),
+        )
+        .await;
+        let renamed = recv_response(&mut ws, 3).await;
+        assert_eq!(renamed["result"], serde_json::json!({}));
+
+        let frame = tokio::time::timeout(crate::test_support::EVENT_WAIT, ws.next())
+            .await
+            .expect("timed out waiting for the titleChanged broadcast")
+            .expect("stream ended before the broadcast arrived")
+            .expect("ws transport error");
+        let ClientMessage::Text(text) = frame else {
+            panic!("a large frame on an unnegotiated connection must stay Text, got {frame:?}");
+        };
+        let v: Value = serde_json::from_str(text.as_str()).expect("text frame must be JSON");
+        assert_eq!(v["method"], "thread/titleChanged");
+        assert_eq!(v["params"]["title"].as_str(), Some(long_title.as_str()));
+        handle.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]

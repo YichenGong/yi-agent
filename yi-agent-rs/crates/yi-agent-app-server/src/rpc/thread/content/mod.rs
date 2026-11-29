@@ -5,7 +5,7 @@
 //! 三处改写：`continue` → `return Ok(Flow::Continue)`、`method.as_str()` →
 //! `req.method.as_str()`、裸局部量 → `state.<字段>`。
 
-use crate::protocol::{RequestEnvelope, RequestId, RpcError};
+use crate::protocol::{Item, RequestEnvelope, RequestId, RpcError};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
     err_response, ok_response, require_known_thread, require_thread_id, store_lookup,
@@ -17,6 +17,117 @@ use std::sync::Arc;
 pub(crate) mod diff_read;
 pub(crate) mod list_all;
 pub(crate) mod meta_cache;
+
+/// `compactToolCalls` 的阈值：单条 toolCall 的 `result`/`input` 超过这个字节数
+/// 就会被截断。2 KiB 足够让手机端渲染摘要（命令首行、路径）而不必滚动，同时把
+/// 典型的 `write` 50 KB 正文、`bash` 长输出从首屏 payload 里剔掉。
+const COMPACT_TOOL_RESULT_MAX_BYTES: usize = 2048;
+const COMPACT_TOOL_INPUT_MAX_BYTES: usize = 2048;
+
+/// 摘要里单个字符串值（路径、命令、正则）的上限。比整体阈值小得多：它要留在
+/// 一行卡片标题里，再长也只会被 CSS 省略号截掉。
+const COMPACT_SUMMARY_VALUE_MAX_BYTES: usize = 256;
+
+/// 大 `input` 里值得保留的键——它们构成「这是什么操作」的一句话摘要。
+/// 顺序无关，只用于过滤；未列出的键（`content`、`old_string` 等正文）全部丢弃。
+const COMPACT_INPUT_SUMMARY_KEYS: [&str; 5] = ["command", "path", "pattern", "url", "query"];
+
+/// 按 UTF-8 字符边界向下截断到不超过 `max_bytes`。
+///
+/// 必须走 `is_char_boundary` 而不是 `&s[..max_bytes]`：后者切在多字节字符中间
+/// 会 panic。中文/emoji 在 tool 输出里很常见，这不是理论边界。
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// 把一个 toolCall 压成首屏够用的摘要版本。
+///
+/// 只有 `Item::ToolCall` 会被改动；其他 item 原样返回。**小 toolCall 也原样
+/// 返回**——这一点很关键：`truncated` 的 `skip_serializing_if` 让未截断的条目
+/// 连键都不出现，所以桌面端/老客户端看到的 JSON 与不加此参数时逐字节相同。
+fn compact_tool_call_item(item: Item) -> Item {
+    let Item::ToolCall {
+        id,
+        call_id,
+        name,
+        input,
+        status,
+        result,
+        images,
+        truncated,
+    } = item
+    else {
+        return item;
+    };
+
+    let mut changed = truncated;
+
+    // result：整体截断，保留开头（错误信息、输出首段通常在那里）。
+    let result = match result {
+        Some(text) if text.len() > COMPACT_TOOL_RESULT_MAX_BYTES => {
+            changed = true;
+            Some(truncate_utf8(&text, COMPACT_TOOL_RESULT_MAX_BYTES).to_string())
+        }
+        other => other,
+    };
+
+    // input：序列化后按字节数判断。序列化失败时保守地当作「不大」——反正
+    // 后面也没有可压缩的结构。
+    let serialized = serde_json::to_string(&input).unwrap_or_default();
+    let input = if serialized.len() > COMPACT_TOOL_INPUT_MAX_BYTES {
+        changed = true;
+        match &input {
+            serde_json::Value::Object(map) => {
+                let mut kept = serde_json::Map::new();
+                for key in COMPACT_INPUT_SUMMARY_KEYS {
+                    if let Some(value) = map.get(key) {
+                        kept.insert(key.to_string(), compact_summary_value(value));
+                    }
+                }
+                serde_json::Value::Object(kept)
+            }
+            // 非对象（字符串/数组/数字）：没有可保留的键，整体换成截断后的
+            // 序列化文本，至少让客户端显示「这里曾经有一大坨东西」。
+            other => serde_json::Value::String(
+                truncate_utf8(
+                    &serde_json::to_string(other).unwrap_or(serialized),
+                    COMPACT_SUMMARY_VALUE_MAX_BYTES,
+                )
+                .to_string(),
+            ),
+        }
+    } else {
+        input
+    };
+
+    Item::ToolCall {
+        id,
+        call_id,
+        name,
+        input,
+        status,
+        result,
+        images,
+        truncated: changed,
+    }
+}
+
+/// 白名单键的取值：字符串按摘要上限截断，其他类型原样（它们本来就小）。
+fn compact_summary_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) if s.len() > COMPACT_SUMMARY_VALUE_MAX_BYTES => {
+            serde_json::Value::String(truncate_utf8(s, COMPACT_SUMMARY_VALUE_MAX_BYTES).to_string())
+        }
+        other => other.clone(),
+    }
+}
 
 /// 把一页结果映射成 `thread/readItems` 的响应体。
 ///
@@ -50,6 +161,7 @@ pub(crate) fn owns(method: &str) -> bool {
             | "thread/view/read"
             | "thread/subscribe"
             | "thread/readItems"
+            | "thread/readItem"
     )
 }
 
@@ -310,6 +422,13 @@ pub(crate) async fn handle(
                 .get("limit")
                 .and_then(serde_json::Value::as_u64)
                 .map(|n| n as usize);
+            // 手机端首屏省流量的开关。缺省 false ⇒ 桌面端与老客户端的响应
+            // **逐字节不变**（连 `truncated` 键都不会出现）。
+            let compact_tool_calls = req
+                .params
+                .get("compactToolCalls")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
             // 分页查询移出事件主循环：SQLite 查询虽快，仍不该在推送线程上做同步 IO。
             // `ThreadStore` 是 `Arc`，clone 一份句柄进阻塞线程即可。
@@ -320,7 +439,7 @@ pub(crate) async fn handle(
             };
             let load_store = Arc::clone(&store);
             let load_tid = thread_id.clone();
-            let page = match tokio::task::spawn_blocking(move || {
+            let mut page = match tokio::task::spawn_blocking(move || {
                 load_store.read_items_page(&load_tid, &query)
             })
             .await
@@ -354,12 +473,87 @@ pub(crate) async fn handle(
                     return Ok(Flow::Continue);
                 }
             };
+            if compact_tool_calls {
+                // 先截断再组装响应：`read_items_result` 只需要 `Vec<Item>`，
+                // 保持这条流水线单向（存储 → 截断 → 线上契约），避免两处都在
+                // 关心截断标记。
+                page.items = page.items.into_iter().map(compact_tool_call_item).collect();
+            }
             // 该 thread **最后一轮**的用量快照与累计量，与 `thread/resume` 回放的
             // 是同一份（`read_items_page` 与 `load` 共用折叠规则）。回传它的理由：
             // 运行中的会话按既有约束**绝不 resume**、只走这里，不回传就等于让客户端
             // 在那条路径上永远拿不到这份已经读出来的数据。
             let result = read_items_result(page);
             write_response(state.hub, state.client, ok_response(id, result)).await?;
+        }
+        "thread/readItem" => {
+            // `thread/readItems({ compactToolCalls })` 的配对接口：列表里被截断的
+            // 那条，展开时按 id 取回未截断全文。
+            //
+            // 用 `require_thread_id` 而**不**先查 `thread_known`：未知会话的判定
+            // 与错误码留在存储层（`ReadItemLookup::UnknownThread`），这样
+            // 「会话没了」和「item 没了」不会被两处不同实现判岔。
+            let Some(thread_id) =
+                require_thread_id(state.hub, state.client, &req.params, id.clone()).await?
+            else {
+                return Ok(Flow::Continue);
+            };
+            let Some(item_id) = req
+                .params
+                .get("itemId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(id, RpcError::invalid_params("missing itemId")),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            };
+            let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
+            let load_store = Arc::clone(&store);
+            let load_tid = thread_id.clone();
+            let load_item = item_id.clone();
+            let lookup = match tokio::task::spawn_blocking(move || {
+                load_store.read_item(&load_tid, &load_item)
+            })
+            .await
+            {
+                Ok(Ok(found)) => found,
+                Ok(Err(e)) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(e.to_string())),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+                Err(join_err) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(join_err.to_string())),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            let reply = match lookup {
+                crate::thread_store::ReadItemLookup::Found(item) => {
+                    ok_response(id, json!({ "item": item }))
+                }
+                crate::thread_store::ReadItemLookup::UnknownThread => {
+                    err_response(id, RpcError::unknown_thread(&thread_id))
+                }
+                crate::thread_store::ReadItemLookup::NotFound => err_response(
+                    id,
+                    RpcError::invalid_params(format!("unknown item: {item_id}")),
+                ),
+            };
+            write_response(state.hub, state.client, reply).await?;
         }
         _ => return Ok(Flow::Unknown),
     }
@@ -627,5 +821,179 @@ mod read_items_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod compact_tool_calls_tests {
+    use super::*;
+    use crate::protocol::{Item, ToolStatus};
+    use serde_json::json;
+
+    fn tool_call(input: serde_json::Value, result: Option<String>) -> Item {
+        Item::ToolCall {
+            id: "t-1".into(),
+            call_id: "c-1".into(),
+            name: "write".into(),
+            input,
+            status: ToolStatus::Completed,
+            result,
+            images: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    // ---- `truncate_utf8`：绝不在多字节字符中间切 ------------------------
+
+    #[test]
+    fn truncate_utf8_never_splits_a_multibyte_char() {
+        // 「内」是 3 字节。上限 4 若直接 `&s[..4]` 会 panic，必须退到边界 3。
+        let s = "内内内内";
+        let cut = truncate_utf8(s, 4);
+        assert_eq!(cut, "内");
+        assert!(s.is_char_boundary(cut.len()));
+        assert!(cut.len() <= 4);
+    }
+
+    #[test]
+    fn truncate_utf8_returns_the_input_when_it_already_fits() {
+        assert_eq!(truncate_utf8("abc", 3), "abc");
+        assert_eq!(truncate_utf8("abc", 99), "abc");
+        // 边界正好落在字符尾：不必退。
+        assert_eq!(truncate_utf8("内", 3), "内");
+    }
+
+    // ---- `compact_tool_call_item`：四条判据 -----------------------------
+
+    #[test]
+    fn a_large_result_is_truncated_at_a_char_boundary_and_flagged() {
+        // 「内」3 字节：阈值 2048 不是 3 的倍数，所以这里必然触发「退到字符边界」
+        // 那条路径——正是中文 tool 输出会走的路。
+        let big = "内".repeat(1000); // 3000 bytes
+        let out = compact_tool_call_item(tool_call(json!({}), Some(big.clone())));
+        let Item::ToolCall {
+            result, truncated, ..
+        } = out
+        else {
+            panic!("expected a toolCall");
+        };
+        let result = result.expect("result must stay Some when it was Some");
+        assert!(result.len() <= COMPACT_TOOL_RESULT_MAX_BYTES, "{result:?}");
+        assert!(
+            result.len() > COMPACT_TOOL_RESULT_MAX_BYTES - 4,
+            "只该丢零头"
+        );
+        assert!(big.starts_with(&result), "必须保留开头而不是中间一段");
+        assert!(result.chars().all(|c| c == '内'), "不得切出半个字符");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn a_large_input_object_keeps_only_the_summary_keys() {
+        // `write` 的典型形状：`path` 是摘要，`content` 才是洪水。
+        let out = compact_tool_call_item(tool_call(
+            json!({
+                "path": "notes/报告.md",
+                "content": "内".repeat(20_000),
+                "unrelated": [1, 2, 3],
+            }),
+            None,
+        ));
+        let Item::ToolCall {
+            input, truncated, ..
+        } = out
+        else {
+            panic!("expected a toolCall");
+        };
+        assert_eq!(input["path"], json!("notes/报告.md"), "摘要键必须原样保留");
+        assert!(input.get("content").is_none(), "正文键必须被剔除: {input}");
+        assert!(
+            input.get("unrelated").is_none(),
+            "不在白名单里的键一律剔除: {input}"
+        );
+        assert!(truncated);
+        assert!(
+            serde_json::to_string(&input).unwrap().len() < COMPACT_TOOL_INPUT_MAX_BYTES,
+            "压缩后必须真的变小"
+        );
+    }
+
+    #[test]
+    fn a_long_summary_value_is_itself_truncated() {
+        // 白名单键也可能很长（一条超长命令、一个长正则）。它们只留在卡片标题
+        // 一行里，所以按更小的摘要上限截断。
+        let long_cmd = "x".repeat(4000);
+        let out = compact_tool_call_item(tool_call(
+            json!({ "command": long_cmd, "content": "y".repeat(4000) }),
+            None,
+        ));
+        let Item::ToolCall { input, .. } = out else {
+            panic!("expected a toolCall");
+        };
+        let cmd = input["command"].as_str().unwrap();
+        assert_eq!(cmd.len(), COMPACT_SUMMARY_VALUE_MAX_BYTES);
+    }
+
+    #[test]
+    fn a_large_non_object_input_becomes_a_truncated_string() {
+        let out = compact_tool_call_item(tool_call(json!("z".repeat(5000)), None));
+        let Item::ToolCall {
+            input, truncated, ..
+        } = out
+        else {
+            panic!("expected a toolCall");
+        };
+        let text = input
+            .as_str()
+            .expect("non-object input collapses to a string");
+        assert!(
+            text.len() <= COMPACT_SUMMARY_VALUE_MAX_BYTES + 2,
+            "含引号: {text}"
+        );
+        assert!(truncated);
+    }
+
+    #[test]
+    fn a_small_tool_call_is_returned_byte_for_byte() {
+        // 这条是向后兼容的核心：小 toolCall 连 `truncated` 键都不许出现。
+        let out = compact_tool_call_item(tool_call(
+            json!({ "command": "ls -la" }),
+            Some("total 0".into()),
+        ));
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(
+            !json.contains("truncated"),
+            "未截断的条目绝不能序列化出 truncated 键: {json}"
+        );
+        assert!(json.contains("ls -la"));
+        assert!(json.contains("total 0"));
+    }
+
+    #[test]
+    fn non_tool_items_pass_through_untouched() {
+        let item = Item::AgentMessage {
+            id: "a-1".into(),
+            text: "内".repeat(5000),
+        };
+        let json = serde_json::to_string(&compact_tool_call_item(item.clone())).unwrap();
+        assert_eq!(json, serde_json::to_string(&item).unwrap());
+    }
+
+    #[test]
+    fn an_already_truncated_item_keeps_its_flag() {
+        // 幂等性：压缩一个 `truncated: true` 的小条目不能把标记抹掉，否则客户端
+        // 会以为手里的仍是全文、不再去 `thread/readItem` 取。
+        let mut item = tool_call(json!({ "path": "a" }), None);
+        if let Item::ToolCall { truncated, .. } = &mut item {
+            *truncated = true;
+        }
+        let out = compact_tool_call_item(item);
+        assert!(matches!(
+            out,
+            Item::ToolCall {
+                truncated: true,
+                ..
+            }
+        ));
     }
 }

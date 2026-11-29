@@ -11,6 +11,7 @@ thread/lead
 thread/list
 thread/listAll
 thread/markRead
+thread/readItem
 thread/readItems
 thread/rename
 thread/reorderPinned

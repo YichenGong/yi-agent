@@ -3,7 +3,19 @@ import type { Attachment } from "./Attachment";
 import type { ImageRef } from "./ImageRef";
 import type { ToolStatus } from "./ToolStatus";
 
-export type Item = { "type": "userMessage", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, } | { "type": "agentMessage", id: string, text: string, } | { "type": "toolCall", id: string, call_id: string, name: string, input: unknown, status: ToolStatus, result?: string, images?: Array<ImageRef>, } | { "type": "userInterjection", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, } | { "type": "thinking", id: string, 
+export type Item = { "type": "userMessage", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, } | { "type": "agentMessage", id: string, text: string, } | { "type": "toolCall", id: string, call_id: string, name: string, input: unknown, status: ToolStatus, result?: string, images?: Array<ImageRef>, 
+/**
+ * 该条的 `input`/`result` 被 `thread/readItems({ compactToolCalls })` 截断过。
+ *
+ * 只为手机端首屏省流量而存在：`false` 时**整个键都不出现**
+ * （`skip_serializing_if = Not::not`），所以持久化、桌面端与老客户端看到的
+ * JSON 逐字节不变。客户端据此在展开时按需向 `thread/readItem` 取全文。
+ *
+ * TS 侧不需要 `#[ts(optional)]`：ts-rs 11 见到 `skip_serializing_if` +
+ * `serde(default)` 就自动生成 `truncated?: boolean`，而该属性只接受
+ * `Option<T>` 字段（用在 `bool` 上是编译错误）。
+ */
+truncated?: boolean, } | { "type": "userInterjection", id: string, text: string, attachments?: Array<Attachment>, images?: Array<ImageRef>, } | { "type": "thinking", id: string, 
 /**
  * 展示用明文（`display:"omitted"` 时为空串）。
  */

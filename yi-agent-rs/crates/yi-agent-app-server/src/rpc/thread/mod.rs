@@ -1,11 +1,12 @@
 //! `thread/*` 域的 RPC 入口。
 //!
-//! 本文件只做**分组分派**：26 个 method 按语义分给四个子模块，各自的 `owns()`
+//! 本文件只做**分组分派**：27 个 method 按语义分给四个子模块，各自的 `owns()`
 //! 保证穷尽且互斥（见下方 `owns_coverage` 测试）。臂体本身都在子模块里。
 //!
 //! - [`lifecycle`]：新建 / 恢复 / 分叉 / 删除 / 清空
 //! - [`settings`]：改名 / 模型档位 / 置顶 / 标签 / 已读 / 排序 / 压缩
 //! - [`content`]：列表（单目录与跨目录）/ diff 读取 / 视图 / 订阅 / items 补齐
+//!   （含单条全文 `thread/readItem`）
 //! - [`groups`]：组长会话与四个分组写操作
 //!
 //! 臂体从 `server.rs` 的 `serve()` dispatch 逐字搬出后未改逻辑，只做了拆分。
@@ -70,7 +71,7 @@ mod owns_coverage {
             .lines()
             .filter(|l| !l.trim().is_empty())
             .collect();
-        assert_eq!(all.len(), 26, "基线文件必须恰好 26 行");
+        assert_eq!(all.len(), 27, "基线文件必须恰好 27 行");
         let mut bad = vec![];
         for m in &all {
             let n = [

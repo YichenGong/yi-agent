@@ -331,6 +331,7 @@ impl Translator {
                 status,
                 result,
                 images,
+                truncated: false,
             },
         });
     }
@@ -406,6 +407,7 @@ impl Translator {
                         status: ToolStatus::Running,
                         result: None,
                         images: Vec::new(),
+                        truncated: false,
                     },
                 });
             }

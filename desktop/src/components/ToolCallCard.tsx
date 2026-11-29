@@ -52,20 +52,61 @@ export function ToolCallCard({
   item,
   threadId = null,
   call,
+  onLoadFullItem,
 }: {
   item: ToolCallItem;
   threadId?: string | null;
   call?: ImageReadCall;
+  /**
+   * 按需取回这一条的**完整**内容（`thread/readItem`）。
+   *
+   * 手机端首屏的 `thread/readItems` 带 `compactToolCalls`，大 `input`/`result`
+   * 只回来一段摘要并标记 `truncated`。展开时才用这个回调把全文换进来——否则
+   * 每条 50 KB 的 `write` 都要跟着首屏过一遍跨境中继。
+   *
+   * **必须是稳定引用**：它会被透传到 memo 化的 `ToolCallRow`，内联箭头会让
+   * 每张卡片在每次流式 delta 时重渲染。
+   */
+  onLoadFullItem?: (itemId: string) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
+  const [loadingFull, setLoadingFull] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const regionId = useId();
   const summary = toolCallSummary(item.name, item.input);
+  const truncated = item.truncated === true;
+
+  /**
+   * 取全文。成功后父组件会用完整条目替换 `item`（`truncated` 变 false），
+   * 本组件随之退回到普通渲染。
+   *
+   * `loadingFull` 兼作重入闸门：快速连点展开/收起不会并发打出多条 `readItem`。
+   */
+  const triggerLoadFull = async () => {
+    if (!truncated || !onLoadFullItem || loadingFull) return;
+    setLoadingFull(true);
+    setLoadError(null);
+    try {
+      await onLoadFullItem(item.id);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingFull(false);
+    }
+  };
+
+  const toggle = () => {
+    const next = !open;
+    setOpen(next);
+    // 只在**展开**时取：收起的摘要视图本来就不需要全文。
+    if (next) void triggerLoadFull();
+  };
 
   return (
     <div className="my-2 rounded-md border border-line bg-panel/60">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
         aria-expanded={open}
         aria-controls={regionId}
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-raised/50"
@@ -86,6 +127,35 @@ export function ToolCallCard({
         </span>
       </button>
       <div id={regionId} hidden={!open} className="space-y-2 border-t border-line px-3 py-2">
+        {truncated && (
+          <div className="text-xs text-fg-subtle">
+            {loadingFull && <span>正在加载完整内容…</span>}
+            {!loadingFull && loadError !== null && (
+              <span className="text-red-300">
+                完整内容加载失败：{loadError}{" "}
+                <button
+                  type="button"
+                  onClick={() => void triggerLoadFull()}
+                  className="underline hover:text-fg"
+                >
+                  重试
+                </button>
+              </span>
+            )}
+            {!loadingFull && loadError === null && (
+              <span>
+                内容已截断{" "}
+                <button
+                  type="button"
+                  onClick={() => void triggerLoadFull()}
+                  className="underline hover:text-fg"
+                >
+                  加载完整内容
+                </button>
+              </span>
+            )}
+          </div>
+        )}
         <div>
           <div className="mb-1 text-xs uppercase tracking-wide text-fg-subtle">Input</div>
           <pre className="overflow-x-auto rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">

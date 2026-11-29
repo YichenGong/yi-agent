@@ -4,6 +4,12 @@ import type { ThreadStore } from "../lib/threadStore";
 import type { ClientRegistry } from "../lib/clientRegistry";
 import { isRemoteClient } from "../lib/platform";
 import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
+import {
+  REMOTE_HISTORY_LIMITS,
+  type ReadItemsResponse,
+} from "../lib/remoteHistory";
+import type { SyncAction } from "../lib/syncPlan";
+import { supportsGzipDecompression } from "../wsTransport";
 import { formatError } from "../lib/errorMessage";
 import { parseSyncPlan } from "../lib/syncPlan";
 import { parseTheme } from "../lib/theme";
@@ -31,6 +37,64 @@ import { storedRemoteConfig } from "../lib/remoteConfig";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
+
+/**
+ * 首屏预取到的那次 `thread/readItems`。
+ *
+ * `promise` 是**已经发出去**的那个请求：`selectThread` 拿到它就只等结果，不再
+ * 重发一遍。`mode` 记录这次读是尾部窗口还是差量，因为两者的分页语义不同
+ * （差量不该重建 `hasOlder`）。
+ */
+export interface PrefetchedTail {
+  threadId: string;
+  mode: "tail" | "after";
+  promise: Promise<ReadItemsResponse>;
+}
+
+/**
+ * 决定首屏要不要提前发一次 `thread/readItems`，以及发哪一条。
+ *
+ * 抽成纯函数是因为这里是**唯一**能省掉一个完整中继 RTT 的地方，规则错一条的
+ * 代价要么是白花流量（本该差量却拉尾部）、要么是画错内容（`drop` 的会话还在
+ * 读）。返回 `null` 一律表示「不预取，按老路走」，失败方向永远是保守的。
+ *
+ * 三条排除：
+ * 1. 桌面端（`!remote`）：stdio 本地连接没有 RTT 可省，且它的首屏语义是
+ *    `historyFirst` + `thread/resume`，多一条读只会打乱既有路径。
+ * 2. 没有目标会话：不知道读谁。
+ * 3. 服务端判 `drop`：这条会话已被删，读它必然 `unknown_thread`，白丢一次错误。
+ */
+export function planTailPrefetch(args: {
+  remote: boolean;
+  targetId: string | null;
+  syncAction: SyncAction | undefined;
+  hasCachedItems: boolean;
+  lastServerItemId: string | null;
+  limit: number;
+}): { threadId: string; mode: "tail" | "after"; params: Record<string, unknown> } | null {
+  const { remote, targetId, syncAction, hasCachedItems, lastServerItemId, limit } = args;
+  if (!remote || !targetId) return null;
+  if (syncAction === "drop") return null;
+  // 判 none 且缓存确实有内容：只补尾部差量（与 selectThread 里那条静默补齐
+  // 同一个 `afterItemId`），不必重拉整个尾部窗口。
+  if (syncAction === "none" && hasCachedItems && lastServerItemId) {
+    return {
+      threadId: targetId,
+      mode: "after",
+      params: {
+        threadId: targetId,
+        afterItemId: lastServerItemId,
+        limit,
+        compactToolCalls: true,
+      },
+    };
+  }
+  return {
+    threadId: targetId,
+    mode: "tail",
+    params: { threadId: targetId, limit, compactToolCalls: true },
+  };
+}
 
 /** `performance.now()`（缺失时回落 `Date.now()`）：第二阶段的分段计时。 */
 const timeNow = (): number =>
@@ -96,8 +160,30 @@ export interface HandshakeRecoveryDeps {
    */
   selectThread: (
     id: string,
-    opts?: { forceResume?: boolean },
+    opts?: { forceResume?: boolean; prefetched?: PrefetchedTail },
   ) => Promise<SelectPath | void>;
+  /**
+   * 首屏预取的输入：这条会话的裁决、缓存里有没有内容、缓存尾部锚点。
+   *
+   * 与 `applyPrefetchedTail` 成对：两个都不给 = 完全不预取（未改造的调用方与
+   * 单元测试的夹具行为不变）。
+   */
+  prefetchInputs?: (threadId: string) => {
+    syncAction: SyncAction | undefined;
+    hasCachedItems: boolean;
+    lastServerItemId: string | null;
+  } | null;
+  /**
+   * 预取回包的应用口（在 `thread/listAll` 还扣着时提前把内容画上去）。
+   *
+   * 只做「装进视图」这一件事：分页/用量/总量的落地口径由 App 侧维护，
+   * `selectThread` 稍后拿到同一个 promise 会再走一遍完整路径（upsert 幂等）。
+   */
+  applyPrefetchedTail?: (
+    threadId: string,
+    mode: "tail" | "after",
+    res: ReadItemsResponse,
+  ) => void;
   connectRemoteTargets: (client: RpcClient) => Promise<void>;
   scheduleReconnect: () => void;
   /** 退避计数清零（握手成功即复位）。 */
@@ -161,6 +247,8 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setWatchmanEnabled,
     force,
     selectThread,
+    prefetchInputs,
+    applyPrefetchedTail,
     connectRemoteTargets,
     scheduleReconnect,
     resetAttempt,
@@ -220,9 +308,14 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
 
     try {
       // ── 阶段 1：串行门槛（仅 initialize） ────────────────────────────────
+      // 压缩只在手机端协商：桌面端走 stdio，没有中继带宽这回事，而让老服务端
+      // 看到未知参数是没有必要的风险。`supportsGzipDecompression()` 判的是本
+      // webview 有没有 `DecompressionStream`——没有就不能收，更不能要。
+      const wantedCompression =
+        remote && supportsGzipDecompression() ? { compression: ["gzip"] } : {};
       const initialized = await client.request<Record<string, unknown>>(
         "initialize",
-        remote ? { resumeHints: hints } : {},
+        remote ? { resumeHints: hints, ...wantedCompression } : {},
       );
       // 旧连接的迟到回包：一个字段都不写，也不输耗时。
       if (isStale()) return;
@@ -437,6 +530,64 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         }
       });
 
+      // 首屏尾部预取（spec §3.1 阶段 3）。
+      //
+      // `thread/readItems` 与 `thread/listAll` 互不依赖：列表回答「有哪些会话」，
+      // 读回答「选中的那条长什么样」。过去是串行——列表回来才知道选哪条、才去
+      // 读——于是冷开要多付一整个中继 RTT。这里把读**提前到同一拍**发出。
+      //
+      // 目标会话用「当前会话 → 上次选中」推断，与 listAll 回包里的回落顺序
+      // 一致。猜错（会话已被删）的代价只是那一次读白花：回 `unknown_thread`
+      // 被吞掉，随后 listAll 选出的 `pickId` 与预取目标不等，走常规路径。
+      const prefetchTargetId = sess.currentIdRef.current ?? readSelectedThread();
+      // `prefetchInputs` 返回 `null` = 这条会话这一步根本不需要补读（例如本来就
+      // 在订阅窗口里的 warm 会话）。强行预取只会多一条请求，故一并跳过。
+      const prefetchVerdict =
+        prefetchInputs && prefetchTargetId
+          ? prefetchInputs(prefetchTargetId)
+          : null;
+      const prefetchPlan =
+        prefetchVerdict && prefetchTargetId
+          ? planTailPrefetch({
+              remote,
+              targetId: prefetchTargetId,
+              limit: REMOTE_HISTORY_LIMITS.initialSize,
+              ...prefetchVerdict,
+            })
+          : null;
+      let prefetchedTail: PrefetchedTail | null = null;
+      if (prefetchPlan) {
+        // 实时流提前就位：订阅与读互不依赖，早订阅可以在读回包之后立刻续上
+        // 线上增量，而不必等 listAll → selectThread 之后才补订阅。
+        void client
+          .request("thread/subscribe", { threadIds: [prefetchPlan.threadId] })
+          .catch(() => {});
+        const prefetchP = client.request<ReadItemsResponse>(
+          "thread/readItems",
+          prefetchPlan.params,
+        );
+        prefetchedTail = {
+          threadId: prefetchPlan.threadId,
+          mode: prefetchPlan.mode,
+          promise: prefetchP,
+        };
+        // 早落地：`listAll` 还没回来时就把内容画上去，用户看到的首屏不再等到
+        // 列表结算。**必须**挂 catch：这条 promise 稍后还会被 `selectThread`
+        // await 一次，而这里的早落地分支绝不能把它变成未处理的拒绝。
+        prefetchP.then(
+          (res) => {
+            if (isStale()) return;
+            // 用户已经换到别的会话：这条内容不再是首屏，交给稍后的常规路径。
+            const viewing = sess.currentIdRef.current;
+            if (viewing !== null && viewing !== prefetchPlan.threadId) return;
+            applyPrefetchedTail?.(prefetchPlan.threadId, prefetchPlan.mode, res);
+          },
+          // 预取失败一律吞掉：它是加速手段，不是握手的前置条件。最坏情况是退回
+          // selectThread 的常规读（那里有自己的失败态）。
+          () => {},
+        );
+      }
+
       // `thread/listAll` 是这段里**唯一的关键依赖**：会话列表与首屏会话都靠它。
       // 它在成功后就地做全部落地并把 `selectThread` 起起来（不 await 在别的
       // 请求后面），失败则抛给外层 catch 统一上报并排队重连。
@@ -501,14 +652,31 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
             list.groups.some((g) =>
               g.threads.some((t) => t.thread_id === keptId),
             );
+          // 预取的那次读交给 `selectThread` 复用——但**只**在目标就是这次要选的
+          // 会话时。目标已被删/换了会话时两者不等，传下去只会让 `selectThread`
+          // 去等一条不相干的读，故一律丢弃（它自己会发常规读）。
+          //
+          // 早落地是否已经装过内容不影响这里：早落地只负责「列表回来之前先画」，
+          // 而 `warm`/`confirmedHistory`/落盘这些对账后的记账由 `selectThread`
+          // 统一完成。它也**不会**因为已装过就重发读——复用的是同一个在途
+          // promise，一条请求只走一趟线。
+          const prefetchFor = (pickId: string): PrefetchedTail | undefined =>
+            prefetchedTail && prefetchedTail.threadId === pickId
+              ? prefetchedTail
+              : undefined;
           let path: SelectPath;
           if (kept) {
-            path = (await selectThread(keptId!)) ?? "unknown";
+            path =
+              (await selectThread(keptId!, { prefetched: prefetchFor(keptId!) })) ??
+              "unknown";
           } else {
             const first =
               (list.pinned ?? [])[0] ?? list.groups.flatMap((g) => g.threads)[0];
             if (first) {
-              path = (await selectThread(first.thread_id)) ?? "unknown";
+              path =
+                (await selectThread(first.thread_id, {
+                  prefetched: prefetchFor(first.thread_id),
+                })) ?? "unknown";
             } else {
               // 否则保持空态,等用户选目录新建(设计 §7.2:不再自动在 $HOME 建对话)。
               path = "empty";

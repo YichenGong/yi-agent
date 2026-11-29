@@ -146,6 +146,7 @@ const ChatItem = memo(
     text,
     threadId,
     call,
+    onLoadFullItem,
     query,
     index = -1,
     region = "history",
@@ -154,6 +155,8 @@ const ChatItem = memo(
     text: string;
     threadId: string | null;
     call: ImageReadCall;
+    /** 展开被截断的 toolCall 时取全文；无会话/桌面端为 `undefined`。 */
+    onLoadFullItem?: (itemId: string) => Promise<void>;
     /** 搜索关键词。空串表示未在搜索，不产生任何 mark。 */
     query: string;
     /**
@@ -238,7 +241,14 @@ const ChatItem = memo(
       case "agentMessage":
         return <AgentMessage text={text} query={query} />;
       case "toolCall":
-        return <ToolCallRow item={item} threadId={threadId} call={call} />;
+        return (
+          <ToolCallRow
+            item={item}
+            threadId={threadId}
+            call={call}
+            onLoadFullItem={onLoadFullItem}
+          />
+        );
         default: {
           // Defensive: the server sent an item type this build does not know
           // about. Surface it rather than silently dropping the item.
@@ -273,7 +283,10 @@ const ChatItem = memo(
     prev.text === next.text &&
     prev.query === next.query &&
     prev.index === next.index &&
-    prev.region === next.region,
+    prev.region === next.region &&
+    // 稳定引用（`App` 的 `useCallback`），比较它不会削弱 memo，却能保证
+    // 换绑定时旧卡片拿不到新回调。
+    prev.onLoadFullItem === next.onLoadFullItem,
 );
 
 /**
@@ -306,6 +319,7 @@ function LiveTail({
   index,
   threadId,
   call,
+  onLoadFullItem,
   query,
 }: {
   item: Item | NoticeItem | ReasoningItem;
@@ -313,6 +327,7 @@ function LiveTail({
   index: number;
   threadId: string | null;
   call: ImageReadCall;
+  onLoadFullItem?: (itemId: string) => Promise<void>;
   query: string;
 }) {
   const streamingAgent = item.type === "agentMessage";
@@ -323,6 +338,7 @@ function LiveTail({
       text={streamingAgent ? throttled : itemText(item)}
       threadId={threadId}
       call={call}
+      onLoadFullItem={onLoadFullItem}
       query={query}
       index={index}
       region="tail"
@@ -362,6 +378,7 @@ const HistoryWindow = memo(
     end,
     threadId,
     call,
+    onLoadFullItem,
     query,
   }: {
     items: (Item | NoticeItem | ReasoningItem)[];
@@ -373,6 +390,7 @@ const HistoryWindow = memo(
     end: number;
     threadId: string | null;
     call: ImageReadCall;
+    onLoadFullItem?: (itemId: string) => Promise<void>;
     /**
      * Not read by the component body — it exists so the memo comparator below
      * can see the bump and re-render this subtree in place. It is a prop rather
@@ -400,6 +418,7 @@ const HistoryWindow = memo(
           text={itemText(it)}
           threadId={threadId}
           call={call}
+          onLoadFullItem={onLoadFullItem}
           query={query}
           index={i}
           region="history"
@@ -417,6 +436,7 @@ const HistoryWindow = memo(
     prev.structuralVersion === next.structuralVersion &&
     prev.threadId === next.threadId &&
     prev.call === next.call &&
+    prev.onLoadFullItem === next.onLoadFullItem &&
     prev.query === next.query,
 );
 
@@ -436,6 +456,7 @@ export function ChatView({
   retrying,
   threadId = null,
   call,
+  onLoadFullItem,
   structuralVersion = 0,
   textVersion = 0,
   query = "",
@@ -464,6 +485,13 @@ export function ChatView({
    * `useImageData` 的依赖数组，每次渲染换新身份会让每张图重新分片拉取。
    */
   call?: ImageReadCall;
+  /**
+   * 展开被截断的 `toolCall` 时按需取全文（`App` 的 `loadFullToolItem`）。
+   *
+   * 同样**必须稳定引用**：它透传到 memo 化的 `ToolCallRow`。手机端传，桌面端/旁支
+   * 不传——桌面端从不发 `compactToolCalls`，条目不会带 `truncated`。
+   */
+  onLoadFullItem?: (itemId: string) => Promise<void>;
   /**
    * Bumped by `Session` when the transcript's *structure* changes (a slot is
    * replaced, an item inserted or removed). Passed into the frozen prefix as a
@@ -1177,6 +1205,7 @@ export function ChatView({
         structuralVersion={structuralVersion}
         threadId={threadId}
         call={effectiveCall}
+        onLoadFullItem={onLoadFullItem}
         query={query}
       />
       {tail && (
@@ -1186,6 +1215,7 @@ export function ChatView({
           index={items.length - 1}
           threadId={threadId}
           call={effectiveCall}
+          onLoadFullItem={onLoadFullItem}
           query={query}
         />
       )}

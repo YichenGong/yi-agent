@@ -1,7 +1,10 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createHandshakeRecovery } from "./useHandshakeRecovery";
+import { createHandshakeRecovery, planTailPrefetch } from "./useHandshakeRecovery";
+import type { PrefetchedTail } from "./useHandshakeRecovery";
+import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
+import { SELECTED_THREAD_KEY } from "../lib/selectedThread";
 import { SideExitCoordinator } from "../lib/sideExit";
 import { ClientRegistry } from "../lib/clientRegistry";
 import { LOCAL_SLOT } from "../lib/slots";
@@ -56,8 +59,24 @@ function harness(
     refreshWorkspaces?: () => Promise<void>;
     selectThread?: (
       id: string,
-      opts?: { forceResume?: boolean },
+      opts?: { forceResume?: boolean; prefetched?: PrefetchedTail },
     ) => Promise<SelectPath | void>;
+    /** 模拟手机端（持久化了远端配对）。默认桌面。 */
+    remote?: boolean;
+    /** 逐线程的预取裁决输入；返回 `null` = 这条不预取。 */
+    prefetchInputs?: (threadId: string) => {
+      syncAction: "full" | "none" | "drop" | undefined;
+      hasCachedItems: boolean;
+      lastServerItemId: string | null;
+    } | null;
+    /** `applyPrefetchedTail` 的替身；默认记一条事件。 */
+    applyPrefetchedTail?: (
+      threadId: string,
+      mode: "tail" | "after",
+      res: unknown,
+    ) => void;
+    /** `thread/readItems` 的替身。 */
+    readItems?: (params: unknown) => Promise<unknown>;
   } = {},
 ) {
   const events: string[] = [];
@@ -91,6 +110,12 @@ function harness(
         return Promise.resolve({ flags: options.flags });
       }
       if (method === "thread/listAll") return Promise.resolve({ groups: [] });
+      if (method === "thread/readItems") {
+        return options.readItems
+          ? options.readItems(params)
+          : Promise.resolve({ items: [] });
+      }
+      if (method === "thread/subscribe") return Promise.resolve({});
       return Promise.reject(new Error("unexpected RPC: " + method));
     },
   } as unknown as RpcClient;
@@ -140,6 +165,26 @@ function harness(
         events.push("selectThread");
         return "cache_none" as const;
       }),
+    ...(options.prefetchInputs
+      ? {
+          prefetchInputs: (threadId: string) => {
+            const answer = options.prefetchInputs!(threadId);
+            if (answer === null) return { syncAction: undefined, hasCachedItems: false, lastServerItemId: null };
+            return answer;
+          },
+          applyPrefetchedTail: (
+            threadId: string,
+            mode: "tail" | "after",
+            res: unknown,
+          ) => {
+            if (options.applyPrefetchedTail) {
+              options.applyPrefetchedTail(threadId, mode, res);
+              return;
+            }
+            events.push(`prefetchApplied:${threadId}:${mode}`);
+          },
+        }
+      : {}),
     connectRemoteTargets: async () => {},
     scheduleReconnect: () => events.push("reconnect"),
     resetAttempt: () => events.push("resetAttempt"),
@@ -466,5 +511,236 @@ describe("握手耗时埋点的准确性", () => {
     await h.handshake();
     expect(h.perfSummaries).toHaveLength(1);
     expect(h.perfSummaries[0].selectPath).toBe("empty");
+  });
+});
+
+describe("首屏尾部预取", () => {
+  const asRemote = () =>
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+
+  afterEach(() => {
+    localStorage.removeItem(REMOTE_STORAGE_KEY);
+    localStorage.removeItem(SELECTED_THREAD_KEY);
+  });
+
+  it("planTailPrefetch：桌面端与无目标一律不预取", () => {
+    const base = {
+      remote: true,
+      targetId: "t1",
+      syncAction: undefined,
+      hasCachedItems: false,
+      lastServerItemId: null,
+      limit: 10,
+    };
+    // 桌面端：stdio 没有可省的中继 RTT，且首屏语义不同。
+    expect(planTailPrefetch({ ...base, remote: false })).toBeNull();
+    // 不知道读谁。
+    expect(planTailPrefetch({ ...base, targetId: null })).toBeNull();
+    // 服务端已判删除：读它必然是 unknown_thread，白丢一次错误。
+    expect(planTailPrefetch({ ...base, syncAction: "drop" })).toBeNull();
+  });
+
+  it("planTailPrefetch：cold 读尾部，none+缓存 读差量，两者都带 compactToolCalls", () => {
+    const base = {
+      remote: true,
+      targetId: "t1",
+      hasCachedItems: false,
+      lastServerItemId: null as string | null,
+      limit: 10,
+    };
+    expect(planTailPrefetch({ ...base, syncAction: "full" })).toEqual({
+      threadId: "t1",
+      mode: "tail",
+      params: { threadId: "t1", limit: 10, compactToolCalls: true },
+    });
+    // 判 none 但没有缓存内容：尾部窗口即可（没有锚点可续）。
+    expect(planTailPrefetch({ ...base, syncAction: "none" })).toEqual({
+      threadId: "t1",
+      mode: "tail",
+      params: { threadId: "t1", limit: 10, compactToolCalls: true },
+    });
+    expect(
+      planTailPrefetch({
+        ...base,
+        syncAction: "none",
+        hasCachedItems: true,
+        lastServerItemId: "i-old",
+      }),
+    ).toEqual({
+      threadId: "t1",
+      mode: "after",
+      params: {
+        threadId: "t1",
+        afterItemId: "i-old",
+        limit: 10,
+        compactToolCalls: true,
+      },
+    });
+  });
+
+  it("手机端 initialize 协商 gzip，桌面端不协商", async () => {
+    const seen: unknown[] = [];
+    const h = harness({
+      remote: true,
+      methods: {
+        initialize: (params) => {
+          seen.push(params);
+          return Promise.resolve({});
+        },
+      },
+    });
+    asRemote();
+    // 夹具里的 `isRemoteClient()` 读的是 localStorage；平台判定由它决定。
+    await h.handshake();
+    expect(seen[0]).toMatchObject({ compression: ["gzip"] });
+
+    const desktop = harness({
+      methods: {
+        initialize: (params) => {
+          seen.push(params);
+          return Promise.resolve({});
+        },
+      },
+    });
+    localStorage.removeItem(REMOTE_STORAGE_KEY);
+    await desktop.handshake();
+    expect(seen[1]).not.toHaveProperty("compression");
+  });
+
+  it("listAll 还扣着时 readItems 已经并发发出，且先返回就提前落地", async () => {
+    asRemote();
+    const listAll = deferred();
+    const reads: string[] = [];
+    const h = harness({
+      remote: true,
+      prefetchInputs: () => ({
+        syncAction: "full",
+        hasCachedItems: false,
+        lastServerItemId: null,
+      }),
+      readItems: (params) => {
+        reads.push((params as { threadId: string }).threadId);
+        return Promise.resolve({
+          items: [{ type: "agentMessage", id: "i-1", text: "hello" }],
+          hasOlder: false,
+        });
+      },
+      methods: { "thread/listAll": () => listAll.promise },
+      selectThread: async (id, opts) => {
+        h_selected.push({ id, prefetched: opts?.prefetched?.threadId });
+        return "readonly_tail";
+      },
+    });
+    const h_selected: Array<{ id: string; prefetched?: string }> = [];
+    localStorage.setItem(SELECTED_THREAD_KEY, "t1");
+
+    const run = h.handshake();
+    await flush();
+
+    // 列表还没回来，读已经发出并落地——这正是省掉的那个 RTT。
+    expect(reads).toEqual(["t1"]);
+    expect(h.events).toContain("prefetchApplied:t1:tail");
+
+    listAll.resolve({
+      groups: [{ workspace: "/w", exists: true, threads: [{ thread_id: "t1" }] }],
+    });
+    await run;
+
+    // 只会有一条读：selectThread 复用同一个在途 promise，不重发。
+    expect(reads).toEqual(["t1"]);
+    // 且预取确实被交接过去（同一条会话才交）。
+    expect(h_selected).toEqual([{ id: "t1", prefetched: "t1" }]);
+  });
+
+  it("预取目标不在列表里时，握手不报错并回落到首条会话", async () => {
+    asRemote();
+    const reads: string[] = [];
+    const h = harness({
+      remote: true,
+      prefetchInputs: () => ({
+        syncAction: "full",
+        hasCachedItems: false,
+        lastServerItemId: null,
+      }),
+      readItems: (params) => {
+        reads.push((params as { threadId: string }).threadId);
+        // 会话已被别的端删掉：服务端回 unknown_thread。
+        return Promise.reject(new Error("unknown_thread"));
+      },
+      methods: {
+        "thread/listAll": () =>
+          Promise.resolve({
+            groups: [
+              { workspace: "/w", exists: true, threads: [{ thread_id: "t2" }] },
+            ],
+          }),
+      },
+      selectThread: async (id, opts) => {
+        selected.push({ id, prefetched: opts?.prefetched?.threadId });
+        return "readonly_tail";
+      },
+    });
+    const selected: Array<{ id: string; prefetched?: string }> = [];
+    localStorage.setItem(SELECTED_THREAD_KEY, "gone");
+
+    await h.handshake();
+
+    // 预取的是那条已不存在的会话，随后按列表回落到 t2。
+    expect(reads).toEqual(["gone"]);
+    expect(selected).toEqual([{ id: "t2", prefetched: undefined }]);
+    // 预取失败绝不能被当成握手失败。
+    expect(h.events).not.toContain("reconnect");
+    expect(h.events.some((e) => e.startsWith("currentError:"))).toBe(false);
+    expect(h.perfSummaries).toHaveLength(1);
+    expect(h.perfSummaries[0].ok).toBe(true);
+  });
+
+  it("判 drop 的会话不发预取读", async () => {
+    asRemote();
+    const reads: string[] = [];
+    const h = harness({
+      remote: true,
+      prefetchInputs: () => ({
+        syncAction: "drop",
+        hasCachedItems: true,
+        lastServerItemId: "i-1",
+      }),
+      readItems: (params) => {
+        reads.push((params as { threadId: string }).threadId);
+        return Promise.resolve({ items: [] });
+      },
+    });
+    localStorage.setItem(SELECTED_THREAD_KEY, "t1");
+
+    await h.handshake();
+
+    expect(reads).toEqual([]);
+  });
+
+  it("桌面端不预取、也不发 thread/subscribe", async () => {
+    const methods: string[] = [];
+    const h = harness({
+      // `remote` 缺省为假；夹具的 initialize 替身把每个方法名都记下来。
+      methods: {
+        "thread/subscribe": () => {
+          methods.push("thread/subscribe");
+          return Promise.resolve({});
+        },
+      },
+      prefetchInputs: () => ({
+        syncAction: "full",
+        hasCachedItems: false,
+        lastServerItemId: null,
+      }),
+    });
+    localStorage.setItem(SELECTED_THREAD_KEY, "t1");
+
+    await h.handshake();
+
+    expect(methods).toEqual([]);
+    expect(h.requests).not.toContain("thread/readItems");
   });
 });

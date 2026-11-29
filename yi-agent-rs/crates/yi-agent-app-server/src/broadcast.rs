@@ -66,6 +66,20 @@ impl ClientId {
     }
 }
 
+/// 一个客户端的出站帧是否压缩。
+///
+/// 由客户端在 `initialize` 里显式协商（`params.compression` 含 `"gzip"`）；未协商
+/// 的老客户端与桌面 stdio 恒为 [`OutboundCompression::None`]，因此线上帧逐字节
+/// 不变。压缩只发生在 WS 出口泵（`ws::encode_ws_frame`），stdio 侧不使用该字段。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OutboundCompression {
+    /// 纯文本 JSON 帧（`Message::Text`）。
+    #[default]
+    None,
+    /// `>= ws::GZIP_MIN_BYTES` 的帧 gzip 后以 `Message::Binary` 发送。
+    Gzip,
+}
+
 /// 一个客户端在 hub 里的登记项。
 struct Client {
     tx: mpsc::Sender<Value>,
@@ -73,6 +87,8 @@ struct Client {
     /// 见 [`Broadcaster::broadcast`]。
     reliable: bool,
     feed: Feed,
+    /// 该客户端的出站压缩方式。默认不压缩。
+    compression: OutboundCompression,
 }
 
 /// 服务端 → 客户端的扇出中心。
@@ -124,6 +140,7 @@ impl Broadcaster {
                     tx,
                     reliable,
                     feed: Feed::default(),
+                    compression: OutboundCompression::default(),
                 },
             );
         rx
@@ -166,6 +183,30 @@ impl Broadcaster {
         if let Some(client) = guard.get_mut(id) {
             client.feed = Feed::Only(thread_ids.into_iter().collect());
         }
+    }
+
+    /// 设置该客户端的出站压缩方式。未注册则无操作。
+    ///
+    /// 只在 `initialize` 的压缩协商落定后调用（见 `server/transport`）：协商之外
+    /// 的路径不碰它，未声明的客户端因此恒为 [`OutboundCompression::None`]。
+    pub fn set_compression(&self, id: &ClientId, mode: OutboundCompression) {
+        let mut guard = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(client) = guard.get_mut(id) {
+            client.compression = mode;
+        }
+    }
+
+    /// 该客户端的出站压缩方式；未注册（已被摘除）按不压缩处理。
+    ///
+    /// WS 出口泵每帧查一次：连接被摘除后仍可能排空已在队列里的帧，此时按
+    /// `None` 发纯文本，与断连前的旧客户端行为一致。
+    pub fn compression_for(&self, id: &ClientId) -> OutboundCompression {
+        self.clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .map(|c| c.compression)
+            .unwrap_or_default()
     }
 
     /// 是否存在已订阅的客户端（决定逐字流是否合并）。
@@ -758,6 +799,38 @@ mod tests {
         assert!(
             hub.is_connected(&other),
             "a full non-subscriber must not be evicted"
+        );
+    }
+
+    /// 压缩方式默认关闭：未协商的连接（桌面 stdio、老客户端）一个字节都不变。
+    #[tokio::test]
+    async fn compression_defaults_to_none() {
+        let hub = Broadcaster::new();
+        let id = ClientId::ws(uuid::Uuid::nil());
+        let _rx = hub.register(id.clone());
+        assert_eq!(hub.compression_for(&id), OutboundCompression::None);
+    }
+
+    /// 协商后该连接转为 gzip，且不影响同一 hub 上的其它连接。
+    #[tokio::test]
+    async fn set_compression_applies_to_one_client_only() {
+        let hub = Broadcaster::new();
+        let phone = ClientId::ws(uuid::Uuid::nil());
+        let desktop = ClientId::local();
+        let _phone_rx = hub.register(phone.clone());
+        let _desktop_rx = hub.register(desktop.clone());
+        hub.set_compression(&phone, OutboundCompression::Gzip);
+        assert_eq!(hub.compression_for(&phone), OutboundCompression::Gzip);
+        assert_eq!(hub.compression_for(&desktop), OutboundCompression::None);
+    }
+
+    /// 未注册的 id 读压缩方式不 panic，按不压缩处理。
+    #[test]
+    fn compression_for_an_unknown_client_is_none() {
+        let hub = Broadcaster::new();
+        assert_eq!(
+            hub.compression_for(&ClientId::ws(uuid::Uuid::nil())),
+            OutboundCompression::None
         );
     }
 }

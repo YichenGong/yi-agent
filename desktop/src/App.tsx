@@ -16,7 +16,10 @@ import type { TranscriptWindowApi } from "./hooks/useTranscriptWindow";
 import type { RpcCall } from "./lib/rpcCall";
 import { useDiffState } from "./hooks/useDiffState";
 import { createNotificationRouter } from "./hooks/useNotificationRouter";
-import { createHandshakeRecovery } from "./hooks/useHandshakeRecovery";
+import {
+  createHandshakeRecovery,
+  type PrefetchedTail,
+} from "./hooks/useHandshakeRecovery";
 import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
 import { useProcessState } from "./hooks/useProcessState";
 import { useSessionState } from "./hooks/useSessionState";
@@ -24,7 +27,7 @@ import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useSettingsState } from "./hooks/useSettingsState";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { defaultRedeem } from "./pairing";
-import { ThreadStore } from "./lib/threadStore";
+import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import { canRunSlashDuringTurn, SLASH_COMMANDS } from "./lib/slash";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { SideConversationStore, type SideView } from "./lib/sideConversation";
@@ -1368,6 +1371,41 @@ export default function App() {
     [],
   );
 
+  /**
+   * 取回一条被 `compactToolCalls` 截断的 toolCall 的**全文**。
+   *
+   * 手机端首屏只要摘要（大 `write` 的 50 KB 正文不该跟着首屏过一遍跨境中继），
+   * 用户展开卡片时再按 id 补全文。这里用 `replaceItemInPlace` 原地替换该条目：
+   * `truncated` 变假、卡片切回完整 `Input`/`Result`，同时**不倒退
+   * `lastServerItemId`、不打断正在流式的推理块**。
+   *
+   * **依赖只闭合稳定的 ref 与 `store`**：`sess` 是 `useSessionState` 每次渲染
+   * 返回的新对象，放进依赖数组会让回调每次渲染都换身份，击穿 `ChatItem` 与
+   * `HistoryWindow` 的 `memo`。
+   */
+  const currentIdRef = sess.currentIdRef;
+  const loadFullToolItem = useCallback(
+    async (itemId: string): Promise<void> => {
+      const c = clientRef.current;
+      const id = currentIdRef.current;
+      if (!c || !id) {
+        throw new ConnectionError("disconnected", "not connected");
+      }
+      const res = await c.request<{ item: Item }>("thread/readItem", {
+        threadId: id,
+        itemId,
+      });
+      // 会话已被删时丢弃；期间切到别的会话时仍允许把全文写回旧会话（切回来
+      // 不必再拉一次），但只在仍是当前会话时触发重渲染。
+      const v = store.peek(id);
+      if (!v) return;
+      if (v.session.replaceItemInPlace(res.item) && currentIdRef.current === id) {
+        force((n) => n + 1);
+      }
+    },
+    [currentIdRef, store],
+  );
+
   const current = sess.currentId ? store.view(sess.currentId) : null;
 
   /**
@@ -1641,6 +1679,39 @@ export default function App() {
   const revealNonce = useRef(0);
 
   /**
+   * 把一次尾部/差量读的结果装进视图的分页、用量与总量槽位。
+   *
+   * 两条路径共用它：握手的**首屏预取**（`applyPrefetchedTail`，`listAll` 还扣着
+   * 时就要把内容画上去）与 `selectThread` 的冷开 `readonly_tail`。抄两份注释和
+   * 判据迟早会漂，而这里每一条都是踩过的坑（差量不该重建分页、总量只从服务端
+   * 来、`hasOlder` 缺省要降级）。
+   */
+  const adoptReadItems = (
+    v: ThreadView_,
+    mode: "tail" | "after",
+    r: ReadItemsResponse,
+  ): void => {
+    v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
+    // 冷开不会有 live 用量通知（不 resume）：不垫上服务端回传的上一轮快照，
+    // `/usage` 就永远显示「没有用量」。
+    v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
+    v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
+    if (mode === "after") {
+      // 差量补齐命中时服务端只回增量，分页状态不动（与 `silentTopUp` 同口径）；
+      // 只有它明确退化成了尾部窗口才重建。
+      if (r.hasOlder === true) {
+        const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
+        v.hasOlder = pg.hasOlder;
+        v.oldestItemId = pg.oldestItemId;
+      }
+      return;
+    }
+    const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
+    v.hasOlder = pg.hasOlder;
+    v.oldestItemId = pg.oldestItemId;
+  };
+
+  /**
    * 切（并加载）一个会话。
    *
    * 返回值是**走了哪条路径**（`SelectPath`），只用于握手耗时日志：服务端快路径
@@ -1648,7 +1719,18 @@ export default function App() {
    */
   const selectThread = async (
     id: string,
-    opts?: { forceResume?: boolean; recovery?: boolean; reveal?: boolean },
+    opts?: {
+      forceResume?: boolean;
+      recovery?: boolean;
+      reveal?: boolean;
+      /**
+       * 握手阶段提前发出的那次 `thread/readItems`（spec §3.1 阶段 3）。
+       *
+       * 只在这一条会话上生效：`threadId` 不符时一律忽略，按常规路径重读，免得
+       * 等一条不相干的读、把本该显示的会话拖成空白。
+       */
+      prefetched?: PrefetchedTail;
+    },
   ): Promise<SelectPath> => {
     // 切会话 = 离开看板。看板是项目级视图、不持有任何会话状态，关掉它不丢数据；
     // 而"点了会话却停在看板上"会让用户以为点击没生效。
@@ -1739,7 +1821,7 @@ export default function App() {
         const resolved =
           planEntry?.action ??
           resolveSyncPlan({ plan: syncPlanRef.current, summary, cached });
-        // 第二阶段（spec §3.2）删掉了这里唯一的客户端例外：过去「缓存被裁过 ⇒ 即使
+      // 第二阶段（spec §3.2）删掉了这里唯一的客户端例外：过去「缓存被裁过 ⇒ 即使
         // 服务端正确判 none 也强升 full」。那条规则让每个长会话的冷开都要整段重放，
         // 正是本阶段要消除的最大开销。头部的缺口改由分页承载——缓存尾部直接渲染，
         // 缺的头在下方按 `hasOlder` + `beforeItemId` 按需补（见 `loadOlderItems`）。
@@ -1823,6 +1905,17 @@ export default function App() {
       const inWindow = subWindow.current.has(id);
       const win = subWindow.current.touch(id);
       const c0 = clientRef.current;
+      // 握手的首屏预取已经为这条会话发过一次读（`mode: "tail" | "after"`）。下面
+      // 几条补齐分支若各自再发一遍，重连就会把「每连接一次」变成两三次，故先
+      // 记下来供各分支复用。只认同一条会话：换了目标就是在补另一条。
+      const prefetchedHere: PrefetchedTail | undefined =
+        opts?.prefetched && opts.prefetched.threadId === id
+          ? opts.prefetched
+          : undefined;
+      // 预取已经被上面的补齐分支收下（`catchingUp` / `silentTopUp`）：下面的
+      // warm 早退别再收第二遍——同一条回包落地两次虽然幂等，但会让「谁负责这条
+      // 读」变成两处，日后改一处必然漏另一处。
+      let prefetchConsumed = false;
       if (c0) {
         void c0.request("thread/subscribe", { threadIds: win }).catch(() => {});
         // 冷+在跑（原逻辑）：内容确定要被替换，收紧门槛。
@@ -1843,19 +1936,37 @@ export default function App() {
           const after = store.peek(id)?.session.lastServerItemId ?? null;
           // 对账开始：内容随时可能是旧的，UI 与发送门槛据此收紧（spec §5.1）。
           if (curView && !silentTopUp) curView.syncState = "syncing";
+          // 握手已经为**这条会话**发过一次读（首屏预取）：静默补齐是对同一件事
+          // 的第二遍，复用它即可。重复一遍不会错（`upsertItems` 幂等），但重连
+          // 路径会把每连接的补齐读从一条变成两条——`toppedUp` 的「每连接一次」
+          // 契约就名存实亡了。只认同一条会话：换了目标就是在补另一条。
+          const reusedTopUp = prefetchedHere;
+          // 复用预取的**尾部**读时，分页必须按它重建（尾部窗口给的是权威边界）；
+          // 差量读则与下面的 `after` 判定同口径。
+          const reuseMode = reusedTopUp?.mode;
+          if (reusedTopUp) prefetchConsumed = true;
           void (async () => {
             let failed: unknown = null;
             try {
-              const r = await c0.request<ReadItemsResponse>(
-                "thread/readItems",
-                after
-                  ? {
-                      threadId: id,
-                      afterItemId: after,
-                      limit: REMOTE_HISTORY_LIMITS.initialSize,
-                    }
-                  : { threadId: id, limit: REMOTE_HISTORY_LIMITS.initialSize },
-              );
+              const r = await (reusedTopUp
+                ? reusedTopUp.promise
+                : c0.request<ReadItemsResponse>(
+                    "thread/readItems",
+                    // 这个分支只在 `isRemoteClient()` 内（见上方 `if`），故一律带
+                    // `compactToolCalls`：首屏补差量时大 toolCall 只回摘要。
+                    after
+                      ? {
+                          threadId: id,
+                          afterItemId: after,
+                          limit: REMOTE_HISTORY_LIMITS.initialSize,
+                          compactToolCalls: true,
+                        }
+                      : {
+                          threadId: id,
+                          limit: REMOTE_HISTORY_LIMITS.initialSize,
+                          compactToolCalls: true,
+                        },
+                  ));
               const v = store.peek(id);
               if (v) {
                 v.session.upsertItems(r.items);
@@ -1863,7 +1974,7 @@ export default function App() {
                 // 回增量，分页状态不动；否则 `after` 缺失或锚点失效退化成了尾部
                 // 窗口，`v.hasOlder`/`v.oldestItemId` 必须按这次回包重建，否则用户
                 // 拿到一段被截断的尾部却翻不到更早的历史。
-                if (!after || r.hasOlder === true) {
+                if (reuseMode === "tail" || !after || r.hasOlder === true) {
                   const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
                   v.hasOlder = pg.hasOlder;
                   v.oldestItemId = pg.oldestItemId;
@@ -1909,8 +2020,27 @@ export default function App() {
       }
       // Already warm, or caught up via readItems above → view-only swap.
       // `forceResume` 例外：全量重同步必须落到下面的 resume 分支（spec §7.3）。
-      if ((inWindow || running) && !opts?.forceResume)
+      if ((inWindow || running) && !opts?.forceResume) {
+        // 预取的是这条会话、而它已经在订阅窗口里：这条读就是它「落后于服务端
+        // 尾部」的那一截（`noneNeedsCatchUp` 的缓存会话，或一条差量）。过去这里
+        // 直接早退、由上面的静默补齐另发一条，等于同一次补齐打两遍线。现在把
+        // 预取的结果收下，不再等第二条。
+        if (prefetchedHere && curView && !prefetchConsumed) {
+          void prefetchedHere.promise
+            .then((r) => {
+              // 期间切了会话/换了连接：这条结果不再属于当前视图。
+              if (store.peek(id) !== curView || clientRef.current !== c0) return;
+              adoptReadItems(curView, prefetchedHere.mode, r);
+              curView.syncState = "synced";
+              cachedAt.current.delete(id);
+              force((n) => n + 1);
+            })
+            // 预取失败：保留缓存内容，交给下一次重连或用户手动重试。不在这里
+            // 翻成失败态——有内容时不该打扰（与所有补齐分支同口径）。
+            .catch(() => {});
+        }
         return running ? "running_read" : noneNeedsCatchUp ? "cache_none" : "warm";
+      }
 
       // 第二阶段（spec §3.3）：冷开一个远端会话**不再 resume**。resume 会在服务端
       // 建出完整 agent 运行环境（系统提示词、工具、MCP、工作区）并把整条长历史切片
@@ -1929,6 +2059,7 @@ export default function App() {
         const v = store.view(id);
         const slot = activeSlotRef.current;
         v.syncState = "syncing";
+
         // 停掉该会话可能残留的旧看门狗，避免旧计时器误伤本次冷开。
         syncWatchdogs.current.get(id)?.stop();
         let settled = false;
@@ -1956,24 +2087,32 @@ export default function App() {
         });
         syncWatchdogs.current.set(id, watchdog);
         force((n) => n + 1);
+        // 握手时已经提前发出过一次读（spec §3.1 阶段 3）：复用那个**在途**
+        // promise，不顺着 `listAll` 重发一遍。这是首屏省掉一个中继 RTT 的全部
+        // 意义所在——**无论**它是否已在早落地分支里装过内容都要复用：早落地只
+        // 负责「列表还没回来就先画出来」，`warm`/`confirmedHistory`/落盘这些
+        // 对账后的记账仍由这里统一完成，重发则是纯浪费。
+        //
+        // 只认 `threadId` 相符的那条：目标被删/用户换了会话时，等一条不相干的
+        // 读会把本该显示的会话拖成空白。
+        const reused = prefetchedHere;
+        // 预取读的形态决定分页口径（差量不该重建分页）；这里现发的读恒为尾部。
+        const readMode: "tail" | "after" = reused ? reused.mode : "tail";
         void (async () => {
           try {
-            const r = await tailClient.request<ReadItemsResponse>("thread/readItems", {
-              threadId: id,
-              limit: REMOTE_HISTORY_LIMITS.initialSize,
-            });
+            const r = await (reused
+              ? reused.promise
+              : tailClient.request<ReadItemsResponse>("thread/readItems", {
+                  threadId: id,
+                  limit: REMOTE_HISTORY_LIMITS.initialSize,
+                  // 手机端冷开首屏：这一条是省流量的主战场。
+                  compactToolCalls: true,
+                }));
             // 快照校验：切了客户端、会话被换掉或删掉、已换到别的槽位、或已超时 ⇒ 丢弃。
             if (!currentAttempt()) return;
             settled = true;
             clearWatchdog(watchdog);
-            v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
-            // 这条路径上不会有 live 用量通知（冷开、不 resume）：不垫上服务端回传的
-            // 上一轮快照，`/usage` 就永远显示「没有用量」。
-            v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-            v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-            const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-            v.hasOlder = pg.hasOlder;
-            v.oldestItemId = pg.oldestItemId;
+            adoptReadItems(v, readMode, r);
             v.syncState = "synced";
             cachedAt.current.delete(id);
             confirmedHistory.current.add(v.session);
@@ -1984,7 +2123,7 @@ export default function App() {
             v.runtimeState = running ? "active" : "cold";
             // 当服务端明确告知没有更早历史时，本次尾部读就是权威快照：若会话已在
             // 服务端被清空（items 为空），`authoritative: true` 会清掉本地残留缓存。
-            void flushContent(id, { authoritative: !pg.hasOlder });
+            void flushContent(id, { authoritative: !(v.hasOlder === true) });
             force((n) => n + 1);
           } catch (e) {
             if (!currentAttempt()) return;
@@ -2317,6 +2456,8 @@ export default function App() {
         threadId: id,
         beforeItemId: cursor,
         limit: pageLimit,
+        // 走到这里必然 `remote`（上方早退），故一律压缩。
+        compactToolCalls: true,
       });
       if (!stillCurrent()) return;
       if (r.anchorMissing) {
@@ -2362,6 +2503,9 @@ export default function App() {
     const r = await client.request<ReadItemsResponse>("thread/readItems", {
       threadId: id,
       limit,
+      // 桌面端与手机端共用这条函数：只有手机端经中继，才值得压缩。桌面的
+      // 响应必须与加参数前逐字节一致（spec §3 非目标）。
+      ...(isRemoteClient() ? { compactToolCalls: true } : {}),
     });
     if (clientRef.current !== client || store.peek(id) !== v || v.session !== target) return;
     v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
@@ -3020,6 +3164,53 @@ export default function App() {
       setWatchmanEnabled,
       force,
       selectThread,
+      /**
+       * 首屏预取的裁决输入；返回 `null` = 这条会话这一步不需要补读。
+       *
+       * 必须与 `selectThread` 将要走的路一致，否则预取要么白花流量、要么被丢掉：
+       *
+       * - 仍在订阅窗口里、且没被要求全量重同步 → `selectThread` 会直接早退成
+       *   `warm`，不发任何读。预取一条只会多打一次中继。
+       * - 正在跑且不在窗口里 → 走远端补齐分支，它按 `after` 补差量；缓存里确实
+       *   有内容与锚点时才值得提前发。
+       * - 其余（冷开 / 缓存被作废）→ 尾部窗口，直接预取。
+       */
+      prefetchInputs: (threadId) => {
+        const action = syncPlanRef.current.get(threadId)?.action;
+        if (action === "drop") {
+          return { syncAction: action, hasCachedItems: false, lastServerItemId: null };
+        }
+        const view = store.peek(threadId);
+        const status = view?.status;
+        const running = status === "running" || status === "awaiting_approval";
+        // 与 `selectThread` 的 `warm` 早退同一判据：窗口内且不强制重同步 = 什么都不做。
+        if (subWindow.current.has(threadId) && !running) return null;
+        const lastServerItemId = view?.session.lastServerItemId ?? null;
+        const hasCachedItems = (view?.session.items.length ?? 0) > 0;
+        // 正在跑的会话：补齐读是差量形态，没有锚点就等于全量尾部——仍可预取。
+        return {
+          syncAction: action,
+          hasCachedItems,
+          lastServerItemId,
+        };
+      },
+      /**
+       * 预取早落地（`listAll` 还扣着时）：把内容直接装进视图并宣布已对账。
+       *
+       * **不**在这里 `warm.current.add`：那条 flag 的语义是「本轮连接已完成
+       * 对账」，由随后 `selectThread` 复用同一个 promise 时统一置位，两处都置
+       * 会让「谁在哪一步把它标热」变得不可追。
+       */
+      applyPrefetchedTail: (threadId, mode, res) => {
+        // `view()` 而不是 `peek()`：冷启首屏这一刻 store 里可能还没有这条会话
+        // （列表缓存为空、或那条缓存里没有它），而预取的内容正是要画出来的东西。
+        // 与 `selectThread` 冷开分支同一做法，随后 `store.seed` 只补元信息。
+        const v = store.view(threadId);
+        adoptReadItems(v, mode, res);
+        v.syncState = "synced";
+        cachedAt.current.delete(threadId);
+        force((n) => n + 1);
+      },
       connectRemoteTargets: (c) => connectRemoteTargetsRef!(c),
       scheduleReconnect: () => scheduleReconnectRef(),
       resetAttempt: () => {
@@ -3125,8 +3316,13 @@ export default function App() {
                       threadId: id,
                       afterItemId: after,
                       limit: REMOTE_HISTORY_LIMITS.initialSize,
+                      compactToolCalls: true,
                     }
-                  : { threadId: id, limit: REMOTE_HISTORY_LIMITS.initialSize }
+                  : {
+                      threadId: id,
+                      limit: REMOTE_HISTORY_LIMITS.initialSize,
+                      compactToolCalls: true,
+                    }
                 : after
                   ? { threadId: id, afterItemId: after }
                   : { threadId: id },
@@ -4760,6 +4956,9 @@ export default function App() {
                         // 稳定的 `imageCall`（见上），别在这里内联箭头：它会进
                         // `useImageData` 的依赖数组，换身份即等于每次渲染重拉图片。
                         call={imageCall}
+                        // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
+                        // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
+                        onLoadFullItem={loadFullToolItem}
                         structuralVersion={current?.session.structuralVersion ?? 0}
                         // 纯文本增长（流式 delta / CoT 摘要）不会动结构版本，但
                         // 跟随贴底必须知道它：回答被 CoT 块或工具卡顶到非尾部时，

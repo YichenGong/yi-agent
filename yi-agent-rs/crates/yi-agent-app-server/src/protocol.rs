@@ -1352,6 +1352,17 @@ pub enum Item {
         result: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageRef>,
+        /// 该条的 `input`/`result` 被 `thread/readItems({ compactToolCalls })` 截断过。
+        ///
+        /// 只为手机端首屏省流量而存在：`false` 时**整个键都不出现**
+        /// （`skip_serializing_if = Not::not`），所以持久化、桌面端与老客户端看到的
+        /// JSON 逐字节不变。客户端据此在展开时按需向 `thread/readItem` 取全文。
+        ///
+        /// TS 侧不需要 `#[ts(optional)]`：ts-rs 11 见到 `skip_serializing_if` +
+        /// `serde(default)` 就自动生成 `truncated?: boolean`，而该属性只接受
+        /// `Option<T>` 字段（用在 `bool` 上是编译错误）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
     },
     /// A user message that arrived mid-turn, rendered as its own bubble so it is
     /// not confused with the message that opened the turn.
@@ -1588,6 +1599,7 @@ mod tests {
             status: ToolStatus::Running,
             result: None,
             images: Vec::new(),
+            truncated: false,
         };
         let v: Value = serde_json::to_value(&item).unwrap();
         assert_eq!(v["type"], "toolCall");

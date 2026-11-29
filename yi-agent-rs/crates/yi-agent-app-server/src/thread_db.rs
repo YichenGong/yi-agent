@@ -815,6 +815,41 @@ impl ThreadDb {
         Ok(Self::find_anchor_seq(&conn, thread_id, target_id)?.is_some())
     }
 
+    /// Read one item by `(thread_id, item_id)`, for `thread/readItem`.
+    ///
+    /// Served off `idx_thread_items_item_id`, so it stays O(log N) instead of
+    /// deserialising the whole history the way [`ThreadDb::load_full`] does.
+    /// A corrupt row surfaces as `InvalidData` rather than `Ok(None)`: the
+    /// caller asked for *that* item specifically, so "unreadable" must not be
+    /// silently reported as "absent".
+    pub(crate) fn read_item_by_id(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> io::Result<Option<Item>> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        let conn = self.open_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT item_json FROM thread_items
+                 WHERE thread_id = ?1 AND item_id = ?2
+                 ORDER BY seq ASC LIMIT 1",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt
+            .query_map(params![thread_id, item_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
+        let Some(raw) = rows.next() else {
+            return Ok(None);
+        };
+        let raw = raw.map_err(db_err)?;
+        serde_json::from_str::<Item>(&raw)
+            .map(Some)
+            .map_err(json_err)
+    }
+
     pub(crate) fn has_thread_data(&self, thread_id: &str) -> io::Result<bool> {
         if !self.exists() {
             return Ok(false);
