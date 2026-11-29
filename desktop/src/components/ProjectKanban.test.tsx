@@ -745,4 +745,39 @@ describe("ProjectKanban", () => {
     expect(screen.queryByText("已完成卡 #1")).toBeNull();
     expect(screen.getByRole("button", { name: "展开其余 1 张" })).toBeTruthy();
   });
+  it("传入 onOpenGuide 时在顶栏显示「使用说明」按钮并触发回调", async () => {
+    const call = callWith({ state: "ok", board: { cards: [] } });
+    const onOpenGuide = vi.fn();
+    render(
+      <ProjectKanban
+        enabled
+        project="/proj/a"
+        call={call}
+        onOpenGuide={onOpenGuide}
+      />,
+    );
+    await waitFor(() => expect(call).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "使用说明" }));
+    expect(onOpenGuide).toHaveBeenCalledTimes(1);
+  });
+
+  it("not_added 空态且传入 onOpenGuide 时提供「查看看板使用说明」按钮", async () => {
+    const call = callWith({
+      state: "unavailable",
+      reason: "not_added",
+      detail: "not registered",
+    });
+    const onOpenGuide = vi.fn();
+    render(
+      <ProjectKanban
+        enabled
+        project="/proj/a"
+        call={call}
+        onOpenGuide={onOpenGuide}
+      />,
+    );
+    const btn = await screen.findByRole("button", { name: "查看看板使用说明" });
+    fireEvent.click(btn);
+    expect(onOpenGuide).toHaveBeenCalledTimes(1);
+  });
 });
