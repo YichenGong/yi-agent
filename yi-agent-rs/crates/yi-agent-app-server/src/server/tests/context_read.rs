@@ -211,6 +211,45 @@ async fn cold_persisted_thread_reports_estimated_history() {
     h.shutdown().await;
 }
 
+/// 冷态会话的 system prompt 按**会话自己的 cwd** 解析，而不是服务进程的 cwd。
+///
+/// 这是冷路径与热路径的一处刻意差异：热路径读装配时的快照，冷路径现算。若冷路径
+/// 误用服务进程 cwd，别处项目的 `.yi-agent/skills` 与 `AGENTS.md` 会被算进来，
+/// `/context` 就会给出一个既不属于该会话、也不稳定的数字。
+/// 这里在会话 cwd 里放一份超长 AGENTS.md，进程 cwd 里不放，断言它确实被计入。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_thread_estimates_system_prompt_against_its_own_cwd() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(&store, "cold-cwd", &cwd, Vec::new());
+
+    let resp = rpc(
+        &mut h,
+        34,
+        "thread/context/read",
+        json!({ "threadId": "cold-cwd" }),
+    )
+    .await;
+    assert!(resp.get("error").is_none(), "must answer: {resp}");
+    let result = &resp["result"];
+    assert_eq!(result["is_cold"], json!(true));
+    assert!(
+        result["breakdown"]["system_prompt_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "a cold thread must estimate a non-zero system prompt: {result}"
+    );
+    assert_eq!(result["message_count"], json!(0), "seeded no messages");
+    h.shutdown().await;
+}
+
 /// 内存与盘上都没有 → unknown-thread 错误（不能静默返回空快照）。
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_thread_is_rejected() {

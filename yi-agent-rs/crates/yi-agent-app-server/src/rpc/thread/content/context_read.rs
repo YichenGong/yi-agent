@@ -4,8 +4,9 @@
 //!
 //! - **活跃会话**（在 `state.threads` 里）：直接读会话共享的 `ContextInspector`。
 //!   若有 `live_settings`，先把热更新的 `compact_ratio` / `compact_threshold` 刷进
-//!   元数据（用户刚在设置里改过比例，不必等下一轮装配）。`used_source` 通常是
-//!   `measured`（上一轮实测），刚 `/clear` 或 `/compact` 后是 `estimated`。
+//!   元数据（用户刚在设置里改过比例，不必等下一轮装配）。`system_prompt_tokens`
+//!   不在此刷新——见下面对「已知偏离」的说明。`used_source` 通常是 `measured`
+//!   （上一轮实测），刚 `/clear` 或 `/compact` 后是 `estimated`。
 //! - **冷态会话**（里面有历史、但不在内存）：按 `ThreadStore` 落盘历史 + 生效模型
 //!   现算。**不**拉起工具 / MCP 实例，故 `builtin_tools` / `mcp_tools` 记 0；会话
 //!   没有 `last_input_tokens`，故 `used_source` 恒为 `estimated`。
@@ -41,9 +42,16 @@ pub(crate) async fn handle(
     {
         // 热更新刷新：只动 `compact_ratio` / `compact_threshold`。
         //
-        // 不在热路径上重渲染 system prompt——那是目录扫描 + skills 解析，`/context`
-        // 应当是零阻塞的。`system_prompt_tokens` 保留装配时的值，直到下一次真正
-        // 重建 agent 才更新（改 system prompt 需要重启会话，届时会重算）。
+        // `system_prompt_tokens` **不**在这里刷新，这是一处已知的偏离（spec §4.2
+        // 说的是把「最新 system_prompt_tokens」也刷进来）。原因：live 快照里只有
+        // 用户段的原始设置，拼出完整 prompt 需要 skills catalog，那是目录扫描 +
+        // 内置技能安装——放进来 `/context` 就不再零阻塞了。
+        //
+        // 于是这里的口径是：`system_prompt_tokens` 保留**最近一次真正装配 prompt**
+        // 时的估算。那个值在 `build_context_metadata`（装配）里写入，之后随
+        // `SetModel` 等重建也不会变；只有会话重启才重算。冷态路径则会现算一份，
+        // 因此同一个会话在冷/热两态下这个数可能不同——冷态更「新」，热态更「稳」。
+        // 两者都只用于展示量级，不影响压缩判定（判定用阈值与实测 token）。
         if let Some(binding) = state.live_settings {
             let snapshot = binding.live.refresh();
             let effective = binding.sources.resolve(&snapshot.settings);
@@ -69,13 +77,68 @@ pub(crate) async fn handle(
     }
 
     // 冷态路径：落盘历史 + 生效模型现算。
+    //
+    // 这一步**整段**在 `spawn_blocking` 里做。它远比 `store.load` 重：
+    // `build_system_prompt` 会走 `build_skills_service`（`install_system_skills`
+    // 装内置技能、再对各 root 做目录扫描与 skills 解析），`load_catalog_from` 还要
+    // 读 `models.json`。这些留在 async 线程上会占住 Tokio worker，`/context` 就不
+    // 再是零阻塞了——下面的活跃路径已经为此不做 prompt 重渲染。
     let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
-    let load_store = Arc::clone(&store);
-    let load_tid = thread_id.clone();
-    let loaded = match tokio::task::spawn_blocking(move || load_store.load(&load_tid)).await {
-        Ok(Ok(Some(loaded))) => loaded,
+    let cfg = state.cfg.clone();
+    let models_path = state.models_path.to_path_buf();
+    let cold_tid = thread_id.clone();
+    let outcome = tokio::task::spawn_blocking(
+        move || -> std::io::Result<Option<yi_agent_core::ContextStatus>> {
+            let Some(loaded) = store.load(&cold_tid)? else {
+                return Ok(None);
+            };
+            // 与 `thread_config_view` 同一条模型解析路径：会话覆盖 > 整包注入 > 清单默认。
+            let catalog = yi_agent_runtime::models::load_catalog_from(&models_path);
+            let effective = yi_agent_runtime::models::resolve_effective(
+                &cfg,
+                &catalog,
+                loaded.meta.model_ref.as_deref(),
+            );
+
+            let context_window = effective
+                .model_context_length
+                .filter(|&v| v > 0)
+                .unwrap_or(FALLBACK_MODEL_CONTEXT_LENGTH);
+            // system prompt 现算：冷态改用持久化 meta 里的 cwd，这样项目级 skills 与
+            // AGENTS.md 按会话自己的目录解析，而不是服务进程的 cwd。
+            let mut prompt_cfg = effective.clone();
+            prompt_cfg.workdir = std::path::PathBuf::from(&loaded.meta.cwd);
+            let system_prompt_tokens = estimate_text_tokens(
+                &yi_agent_runtime::bootstrap::build_system_prompt(&prompt_cfg),
+            );
+            let metadata = ContextMetadata {
+                model: effective.model.clone(),
+                context_window,
+                context_window_is_default: effective
+                    .model_context_length
+                    .filter(|&v| v > 0)
+                    .is_none(),
+                compact_threshold: Some(effective.compact_threshold).filter(|&v| v > 0),
+                compact_ratio: Some(effective.compact_ratio),
+                request_max_images: effective.model_max_images,
+                preserve_thinking: loaded.meta.preserve_thinking,
+                system_prompt_tokens: u32::try_from(system_prompt_tokens).unwrap_or(u32::MAX),
+                // 冷态不拉起工具 / MCP：不猜它们占多少，诚实记 0。
+                builtin_tools: Default::default(),
+                mcp_tools: Default::default(),
+            };
+
+            // `from_messages` 不带 `last_input_tokens` ⇒ `used_source = Estimated`。
+            let session = yi_agent_core::Session::from_messages(loaded.messages);
+            Ok(Some(compute_context_status(&session, &metadata)))
+        },
+    )
+    .await;
+
+    let status = match outcome {
+        Ok(Ok(Some(status))) => status,
+        // 内存没有、盘上也没有：这才是真正的 unknown thread。
         Ok(Ok(None)) => {
-            // 内存没有、盘上也没有：这才是真正的 unknown thread。
             write_response(
                 state.hub,
                 state.client,
@@ -93,51 +156,20 @@ pub(crate) async fn handle(
             .await?;
             return Ok(Flow::Continue);
         }
+        // 阻塞任务 panic 了。把调用栈留在服务端日志，只给客户端一句固定文案：
+        // 客户端要的是「这次读失败」，不是进程内部细节。
         Err(join_error) => {
+            tracing::warn!(thread_id = %thread_id, error = %join_error, "context read cold path panicked");
             write_response(
                 state.hub,
                 state.client,
-                err_response(id, RpcError::internal(join_error.to_string())),
+                err_response(id, RpcError::internal("context read failed".to_string())),
             )
             .await?;
             return Ok(Flow::Continue);
         }
     };
 
-    // 与 `thread_config_view` 同一条模型解析路径：会话覆盖 > 整包注入 > 清单默认。
-    let catalog = yi_agent_runtime::models::load_catalog_from(state.models_path);
-    let effective = yi_agent_runtime::models::resolve_effective(
-        state.cfg,
-        &catalog,
-        loaded.meta.model_ref.as_deref(),
-    );
-
-    let context_window = effective
-        .model_context_length
-        .filter(|&v| v > 0)
-        .unwrap_or(FALLBACK_MODEL_CONTEXT_LENGTH);
-    // system prompt 现算：冷态没有活的 skills catalog，`build_system_prompt` 只做一次
-    // 轻量解析（读 `effective.system_prompt`），足够给出量级正确的估算。
-    let system_prompt_tokens = estimate_text_tokens(
-        &yi_agent_runtime::bootstrap::build_system_prompt(&effective),
-    );
-    let metadata = ContextMetadata {
-        model: effective.model.clone(),
-        context_window,
-        context_window_is_default: effective.model_context_length.filter(|&v| v > 0).is_none(),
-        compact_threshold: Some(effective.compact_threshold).filter(|&v| v > 0),
-        compact_ratio: Some(effective.compact_ratio),
-        request_max_images: effective.model_max_images,
-        preserve_thinking: loaded.meta.preserve_thinking,
-        system_prompt_tokens: u32::try_from(system_prompt_tokens).unwrap_or(u32::MAX),
-        // 冷态不拉起工具 / MCP：不猜它们占多少，诚实记 0。
-        builtin_tools: Default::default(),
-        mcp_tools: Default::default(),
-    };
-
-    // `from_messages` 不带 `last_input_tokens` ⇒ `used_source = Estimated`。
-    let session = yi_agent_core::Session::from_messages(loaded.messages);
-    let status = compute_context_status(&session, &metadata);
     let body = serde_json::to_value(ThreadContextStatus::from_core(status, true))
         .unwrap_or(serde_json::Value::Null);
     write_response(state.hub, state.client, ok_response(id, body)).await?;
