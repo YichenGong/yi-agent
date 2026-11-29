@@ -266,3 +266,35 @@ export function visibleDoneCards(
 ): KanbanCard[] {
   return expanded ? done : done.slice(0, DONE_COLLAPSED_LIMIT);
 }
+
+/**
+ * 手机端单列卡片的状态副标签：区分同列内的不同子状态。
+ */
+export function cardStatusLabel(card: KanbanCard): string {
+  if (card.merging) return "合并中";
+  if (card.state === "merge_queued") {
+    return card.mergeQueuePosition != null
+      ? `合并队列 #${card.mergeQueuePosition}`
+      : "合并排队中";
+  }
+  switch (card.state) {
+    case "pre_queued":
+      return "待入队";
+    case "queued":
+      return "排队中";
+    case "running":
+      return card.stale ? "执行中 · 已失联" : "执行中";
+    case "needs_you":
+      return "需要处理";
+    case "awaiting_merge":
+      return "待合并";
+    case "done":
+      return "已完成";
+    case "failed":
+      return "失败";
+    case "cancelled":
+      return "已取消";
+    default:
+      return card.stale ? "进行中 · 已失联" : "进行中";
+  }
+}
