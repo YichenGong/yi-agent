@@ -3,7 +3,11 @@ import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
 import type { ClientRegistry } from "../lib/clientRegistry";
 import { isRemoteClient } from "../lib/platform";
-import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
+import type {
+  ListAllResponse,
+  ThreadSummary,
+  WorkspaceGroup,
+} from "../lib/protocol";
 import {
   REMOTE_HISTORY_LIMITS,
   type ReadItemsResponse,
@@ -27,7 +31,7 @@ import {
   type SelectPath,
 } from "../lib/handshakePerf";
 import type { useSettingsState } from "./useSettingsState";
-import type { useSessionState } from "./useSessionState";
+import { buildListAllParams, type useSessionState } from "./useSessionState";
 import {
   parseSideHandshake,
   type SideConversationStore,
@@ -595,31 +599,98 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         null;
       let selectPromise: Promise<SelectPath | void> = Promise.resolve(undefined);
       const listP = (async () => {
-        let list: { groups: WorkspaceGroup[]; pinned?: ThreadSummary[] };
-        try {
-          list = await timed("thread/listAll", () =>
-            client.request<{ groups: WorkspaceGroup[]; pinned?: ThreadSummary[] }>(
-              "thread/listAll",
-              {},
-            ),
-          );
-        } catch (e) {
-          // 列表没对账上：首屏仍是缓存，必须显式告诉界面「还没同步」。
-          if (!isStale()) setListSynced(false);
-          throw e;
-        }
+        const fetchList = async (params: Record<string, unknown>): Promise<ListAllResponse> => {
+          try {
+            return await timed("thread/listAll", () =>
+              client.request<ListAllResponse>("thread/listAll", params),
+            );
+          } catch (e) {
+            // 列表没对账上：首屏仍是缓存，必须显式告诉界面「还没同步」。
+            if (!isStale()) setListSynced(false);
+            throw e;
+          }
+        };
+        const applyFull = (
+          full: Extract<ListAllResponse, { unchanged?: false }>,
+        ): { groups: WorkspaceGroup[]; pinned: ThreadSummary[] } => {
+          const nextEtag =
+            typeof full.etag === "string" && full.etag.length > 0 ? full.etag : null;
+          sess.listEtagRef.current = nextEtag;
+          const groups = full.groups;
+          const pinned = full.pinned ?? [];
+          sess.setGroups(groups);
+          sess.setPinned(pinned);
+          if (isRemoteClient()) {
+            writeListCache(localStorage, groups, pinned, store.currentId, undefined, nextEtag);
+          }
+          return { groups, pinned };
+        };
+
+        const reqParams = buildListAllParams(
+          isRemoteClient(),
+          sess.groupsRef.current,
+          sess.pinnedRef.current,
+          sess.listEtagRef.current,
+        );
+        const rawList = await fetchList(reqParams);
         if (isStale()) return;
+
+        // 兜底：`unchanged: true` 回来了，但此刻本地内存列表是空的。
+        //
+        // 前提（能走到这里，恰恰说明这条回包不可能是「拿一份陈旧全量列表的 etag
+        // 换来的 304」）：
+        // 1. 请求参数是在本段开头用 `buildListAllParams(..., groups, pinned, etag)`
+        //    现算的——`groups` 与 `pinned` 只要有一个非空就必然带上 `ifNoneMatch`。
+        //    因此这里 `groups`/`pinned` 双空 ⇒ 发出时它们也是双空 ⇒ 请求里**没有**
+        //    `ifNoneMatch`，服务端的 304 不是由我们的 etag 触发的（老客户端、或
+        //    服务端缓存条目等），不构成「旧列表被钉住」。
+        // 2. 反向的通道是「请求发出后才被清空」：唯一的清空点是
+        //    `useSessionState` 的 `pairingVersion` effect，它会**同时**把
+        //    `listEtagRef` 置 null 并换客户端实例 → 本轮的 `isStale()`（clientRef
+        //    失配）在上一行就返回，走不到这里。重连（`reconnectNow` /
+        //    `reconnectSlot`）根本不碰 `groups`/`pinned`，故「同客户端重连清空列表
+        //    却保留 etag」这条通道在代码里不存在——本分支纯粹是防御性的。
+        //
+        // 故安全性依赖：「空列表 ⇒ 不带 ifNoneMatch」这条请求规则 + 「换服务端 ⇒
+        // 换 client 且清 etag」。任何一条被破坏（例如给空列表也带 etag），这里就会
+        // 变成拿 A 服务端的 etag 在 B 上换回 304 并接受一个空列表。
+        //
+        // 因此不信任 `unchanged`：先丢弃 etag，再补一次**无条件**全量请求。第二次若
+        // 仍是 `unchanged`（服务端没有可回的全量）就按空列表收尾；否则采纳全量。
+        // 注意第二次请求刻意不带 `ifNoneMatch`——正是要绕过服务端的「未变」判定。
+        let resolvedGroups: WorkspaceGroup[];
+        let resolvedPinned: ThreadSummary[];
+        if (rawList.unchanged === true) {
+          const memGroups = sess.groupsRef.current;
+          const memPinned = sess.pinnedRef.current;
+          if (memGroups.length === 0 && memPinned.length === 0) {
+            sess.listEtagRef.current = null;
+            const full = await fetchList({});
+            if (isStale()) return;
+            if (full.unchanged === true) {
+              resolvedGroups = [];
+              resolvedPinned = [];
+            } else {
+              const applied = applyFull(full);
+              resolvedGroups = applied.groups;
+              resolvedPinned = applied.pinned;
+            }
+          } else {
+            if (typeof rawList.etag === "string" && rawList.etag.length > 0) {
+              sess.listEtagRef.current = rawList.etag;
+            }
+            resolvedGroups = memGroups;
+            resolvedPinned = memPinned;
+          }
+        } else {
+          const applied = applyFull(rawList);
+          resolvedGroups = applied.groups;
+          resolvedPinned = applied.pinned;
+        }
+
         perf.markList();
-        sess.setGroups(list.groups);
-        sess.setPinned(list.pinned ?? []);
-        store.seed(list.groups.flatMap((g) => g.threads));
-        if (isRemoteClient())
-          writeListCache(
-            localStorage,
-            list.groups,
-            list.pinned ?? [],
-            store.currentId,
-          );
+        // 冷启 304 路径也做一次轻量纯内存 seed，确保 ThreadStore 元信息与全量路径等价。
+        store.seed(resolvedGroups.flatMap((g) => g.threads));
         // 列表已经是服务端的权威快照：缓存徽标可以撤掉，发送也不再需要拦。
         setListSynced(true);
         // 退避计数到此才算清零：`initialize` 能通、只有 `thread/listAll` 一直
@@ -634,7 +705,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         if (isRemoteClient()) {
           void connectRemoteTargets(client);
         }
-        listSnapshot = list;
+        listSnapshot = { groups: resolvedGroups, pinned: resolvedPinned };
         // 置顶分区在最上方，服务端给的顺序就是首屏该选中的第一个。
         // 握手（含重连/切回前台）**不是**「用户换了页面」：当前会话——冷启从缓存
         // 恢复的、或用户正看着的——必须保持，把它踢回第一条会让人丢掉正在看的
@@ -649,7 +720,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           const keptId = sess.currentIdRef.current ?? readSelectedThread();
           const kept =
             keptId !== null &&
-            list.groups.some((g) =>
+            resolvedGroups.some((g) =>
               g.threads.some((t) => t.thread_id === keptId),
             );
           // 预取的那次读交给 `selectThread` 复用——但**只**在目标就是这次要选的
@@ -671,7 +742,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
               "unknown";
           } else {
             const first =
-              (list.pinned ?? [])[0] ?? list.groups.flatMap((g) => g.threads)[0];
+              resolvedPinned[0] ?? resolvedGroups.flatMap((g) => g.threads)[0];
             if (first) {
               path =
                 (await selectThread(first.thread_id, {

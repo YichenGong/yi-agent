@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { StorageLike } from "./remoteConfig";
 import type { ThreadSummary, WorkspaceGroup } from "./protocol";
 import {
+  LIST_CACHE_MAX_THREADS,
   readListCache,
   THREAD_LIST_CACHE_KEY,
   THREAD_LIST_CACHE_VERSION,
@@ -216,5 +217,128 @@ describe("sessionCache", () => {
     expect(ids).toContain("legacy-zero");
     expect(ids).not.toContain("old-0");
     expect(ids).not.toContain("old-1");
+  });
+
+  it("persists and restores etag when the list is not truncated", () => {
+    const s = memStorage();
+    writeListCache(
+      s,
+      [{ workspace: "/w", exists: true, threads: [thread("t1")] }],
+      [],
+      "t1",
+      THREAD_LIST_CACHE_KEY,
+      "v1:0123456789abcdef",
+    );
+    const loaded = readListCache(s);
+    expect(loaded?.etag).toBe("v1:0123456789abcdef");
+  });
+
+  it("omits etag when capListCache truncates the list", () => {
+    const s = memStorage();
+    const threads = Array.from({ length: LIST_CACHE_MAX_THREADS + 5 }, (_, i) => ({
+      ...thread(`t${i}`),
+      updated_at: i,
+    }));
+    writeListCache(
+      s,
+      [{ workspace: "/w", exists: true, threads }],
+      [],
+      null,
+      THREAD_LIST_CACHE_KEY,
+      "v1:0123456789abcdef",
+    );
+    const raw = JSON.parse(s.map.get(THREAD_LIST_CACHE_KEY)!);
+    expect(raw.truncated).toBe(true);
+    expect(raw.etag).toBeUndefined();
+    const loaded = readListCache(s);
+    expect(loaded?.etag).toBeUndefined();
+  });
+
+  it("keeps server-empty groups as sidebar headers and still persists the etag", () => {
+    const s = memStorage();
+    // 服务端**合法产出**零会话分组：已索引但还没有会话（`exists: true`）、
+    // 已索引但目录已不在（`exists: false`）。它们本身就是服务端快照的一部分，
+    // 侧栏会为它们渲染项目表头。只要保留它们，落盘列表就与服务端全量一一对应，
+    // 全量 etag 可以安全落盘——不可能因为这一条 304 而丢掉表头。
+    writeListCache(
+      s,
+      [
+        { workspace: "/a", exists: true, threads: [thread("t1")] },
+        { workspace: "/b", exists: true, threads: [] },
+        { workspace: "/c", exists: false, threads: [] },
+      ],
+      [],
+      null,
+      THREAD_LIST_CACHE_KEY,
+      "v1:0123456789abcdef",
+    );
+    const raw = JSON.parse(s.map.get(THREAD_LIST_CACHE_KEY)!);
+    // (a) 三个分组全在：两个空组作为表头原样保留。
+    expect(raw.groups.map((g: WorkspaceGroup) => g.workspace)).toEqual(["/a", "/b", "/c"]);
+    expect(raw.groups[1].threads).toEqual([]);
+    expect(raw.groups[2].threads).toEqual([]);
+    // 保留服务端空组不算截断。
+    expect(raw.truncated).toBeUndefined();
+    // (b) etag 照常落盘并可读回。
+    expect(raw.etag).toBe("v1:0123456789abcdef");
+    expect(readListCache(s)?.etag).toBe("v1:0123456789abcdef");
+  });
+
+  it("drops cap-emptied groups and withholds the etag", () => {
+    const s = memStorage();
+    // 与 `drops groups whose members were all truncated away` 同一夹具：A 组的
+    // 1000 条更新占满限额，B 组唯一一条被挤出窗口。B 是**本来有会话、被限额
+    // 清空**，属于真正的会话丢失——落盘列表不再完整，全量 etag 绝不能落盘，
+    // 否则冷启命中 304 后 B 组整个项目永远回不来。
+    const A = Array.from({ length: LIST_CACHE_MAX_THREADS }, (_, i) => ({
+      ...thread(`a${i}`),
+      updated_at: 10000 + i,
+    }));
+    const B = [{ ...thread("b0"), updated_at: 1 }];
+    writeListCache(
+      s,
+      [
+        { workspace: "/a", exists: true, threads: A },
+        { workspace: "/b", exists: true, threads: B },
+      ],
+      [],
+      null,
+      THREAD_LIST_CACHE_KEY,
+      "v1:0123456789abcdef",
+    );
+    const raw = JSON.parse(s.map.get(THREAD_LIST_CACHE_KEY)!);
+    expect(raw.groups.map((g: WorkspaceGroup) => g.workspace)).toEqual(["/a"]);
+    expect(raw.truncated).toBe(true);
+    expect("etag" in raw).toBe(false);
+    expect(readListCache(s)?.etag).toBeUndefined();
+  });
+
+  it("still persists the etag when no group is dropped or shrunk", () => {
+    const s = memStorage();
+    const groups: WorkspaceGroup[] = [
+      { workspace: "/a", exists: true, threads: [thread("t1"), thread("t2")] },
+      { workspace: "/b", exists: true, threads: [thread("t3")] },
+    ];
+    writeListCache(s, groups, [], null, THREAD_LIST_CACHE_KEY, "v1:0123456789abcdef");
+    const raw = JSON.parse(s.map.get(THREAD_LIST_CACHE_KEY)!);
+    expect(raw.truncated).toBeUndefined();
+    expect(raw.etag).toBe("v1:0123456789abcdef");
+    expect(readListCache(s)?.etag).toBe("v1:0123456789abcdef");
+  });
+
+  it("ignores non-string or empty etag in legacy/corrupt v1 snapshots", () => {
+    const s = memStorage();
+    s.setItem(
+      THREAD_LIST_CACHE_KEY,
+      JSON.stringify({
+        version: THREAD_LIST_CACHE_VERSION,
+        savedAt: 1,
+        selectedId: null,
+        pinned: [],
+        groups: [],
+        etag: "",
+      }),
+    );
+    expect(readListCache(s)?.etag).toBeUndefined();
   });
 });

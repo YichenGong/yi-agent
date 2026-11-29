@@ -7,6 +7,7 @@ use crate::rpc::{AppState, Flow};
 use crate::server::{collect_pinned, ok_response, thread_summary_json_with_status, write_response};
 use crate::workspace_index::WorkspaceIndex;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -53,9 +54,16 @@ pub(crate) async fn handle(
             // 关掉组长时**连懒惰种组长都不该发生**：那是磁盘副作用，不是显示
             // 问题。开关是纯值，必须在搬进 `spawn_blocking` 之前拷好。
             let seed_lead = state.lead_agent_enabled;
+            let if_none_match = req
+                .params
+                .get("ifNoneMatch")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             tokio::spawn(async move {
                 let reply = tokio::task::spawn_blocking(move || {
-                    build_list_all_response(&dirs, &workspaces, &statuses, seed_lead)
+                    let payload = build_list_all_response(&dirs, &workspaces, &statuses, seed_lead);
+                    apply_list_etag(payload, if_none_match.as_deref())
                 })
                 .await;
                 let body = match reply {
@@ -270,4 +278,127 @@ fn groups_json(workspace: &str, live_ids: &[String]) -> serde_json::Value {
             })
             .collect(),
     )
+}
+
+/// 对 `build_list_all_response` 产出的 `{ groups, pinned }` 序列化 JSON 计算
+/// 确定性 ETag（`v1:<16-lowercase-hex>`）。
+///
+/// `serde_json::Value::Object` 底层为 `BTreeMap`，字段顺序稳定；任意对外字段
+/// 变动（标题、标签、运行态、分组、置顶顺序等）都会改变摘要。
+fn compute_list_etag(payload: &serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(payload).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(3 + 16);
+    hex.push_str("v1:");
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// 按条件请求语义包装 `thread/listAll` 响应：
+/// - 命中 `if_none_match` → `{ "unchanged": true, "etag": ... }`
+/// - 未命中或未传 → 在原 `{ groups, pinned }` 顶层附加 `"etag"`。
+fn apply_list_etag(
+    mut payload: serde_json::Value,
+    if_none_match: Option<&str>,
+) -> serde_json::Value {
+    let etag = compute_list_etag(&payload);
+    if let Some(expected) = if_none_match.filter(|s| !s.is_empty())
+        && expected == etag
+    {
+        return json!({ "unchanged": true, "etag": etag });
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("etag".to_string(), json!(etag));
+    }
+    payload
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_payload(title: &str, status: &str) -> serde_json::Value {
+        json!({
+            "groups": [{
+                "workspace": "/tmp/ws-a",
+                "exists": true,
+                "threads": [{
+                    "thread_id": "t1",
+                    "title": title,
+                    "status": status,
+                }],
+                "groups": [],
+            }],
+            "pinned": [],
+        })
+    }
+
+    #[test]
+    fn etag_format_is_v1_plus_16_lowercase_hex_and_deterministic() {
+        let p1 = sample_payload("hello", "idle");
+        let p2 = sample_payload("hello", "idle");
+        let e1 = compute_list_etag(&p1);
+        let e2 = compute_list_etag(&p2);
+        assert_eq!(e1, e2);
+        let hex = e1.strip_prefix("v1:").expect("etag must start with v1:");
+        assert_eq!(hex.len(), 16);
+        assert!(
+            hex.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn apply_list_etag_without_if_none_match_returns_full_payload_with_etag() {
+        let payload = sample_payload("hello", "idle");
+        let expected_etag = compute_list_etag(&payload);
+        let res = apply_list_etag(payload, None);
+        assert!(res.get("unchanged").is_none());
+        assert_eq!(res["etag"].as_str(), Some(expected_etag.as_str()));
+        assert!(res["groups"].is_array());
+        assert!(res["pinned"].is_array());
+    }
+
+    #[test]
+    fn apply_list_etag_matching_if_none_match_returns_unchanged_without_lists() {
+        let payload = sample_payload("hello", "idle");
+        let etag = compute_list_etag(&payload);
+        let res = apply_list_etag(payload, Some(&etag));
+        assert_eq!(res["unchanged"], json!(true));
+        assert_eq!(res["etag"].as_str(), Some(etag.as_str()));
+        assert!(res.get("groups").is_none());
+        assert!(res.get("pinned").is_none());
+    }
+
+    #[test]
+    fn apply_list_etag_changes_on_any_field_mutation_and_misses_old_etag() {
+        let before = sample_payload("hello", "idle");
+        let old_etag = compute_list_etag(&before);
+
+        let after_title = sample_payload("renamed", "idle");
+        let res_title = apply_list_etag(after_title, Some(&old_etag));
+        assert!(res_title.get("unchanged").is_none());
+        assert_ne!(res_title["etag"].as_str(), Some(old_etag.as_str()));
+        assert!(res_title["groups"].is_array());
+
+        let after_status = sample_payload("hello", "running");
+        let res_status = apply_list_etag(after_status, Some(&old_etag));
+        assert!(res_status.get("unchanged").is_none());
+        assert_ne!(res_status["etag"].as_str(), Some(old_etag.as_str()));
+    }
+
+    #[test]
+    fn apply_list_etag_treats_empty_or_malformed_if_none_match_as_miss() {
+        let payload = sample_payload("hello", "idle");
+        let res_empty = apply_list_etag(payload.clone(), Some(""));
+        assert!(res_empty.get("unchanged").is_none());
+        assert!(res_empty["groups"].is_array());
+
+        let res_bad = apply_list_etag(payload, Some("not-an-etag"));
+        assert!(res_bad.get("unchanged").is_none());
+        assert!(res_bad["groups"].is_array());
+    }
 }

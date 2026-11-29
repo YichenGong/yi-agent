@@ -306,6 +306,16 @@ export interface WorkspaceGroup {
   groups?: SessionGroup[];
 }
 
+/** `thread/listAll` 的应答体：命中 `ifNoneMatch` 时只回 `unchanged: true`。 */
+export type ListAllResponse =
+  | { unchanged: true; etag?: string }
+  | {
+      unchanged?: false;
+      groups: WorkspaceGroup[];
+      pinned?: ThreadSummary[];
+      etag?: string;
+    };
+
 /**
  * `thread/clear` 的参数与结果。清空该 thread 的 agent 上下文并截断持久化日志，
  * 保留 thread 身份（标题 / cwd / 模型）。

@@ -31,6 +31,12 @@ export interface ThreadListCache {
   selectedId: string | null;
   pinned: ThreadSummary[];
   groups: WorkspaceGroup[];
+  /**
+   * 服务端 `listAll` 返回的全量 ETag；仅当快照与服务端全量**一一对应**时才携带。
+   * 任何真实的会话丢失（超上限裁剪、整组被限额清空）都算不对应，一律不落盘
+   * （见 `capListCache`）；服务端本就为空的零会话分组会原样保留，不破坏对应关系。
+   */
+  etag?: string;
 }
 
 function defaultStorage(): StorageLike | undefined {
@@ -77,6 +83,7 @@ export function parseListCache(raw: string | null): ThreadListCache | null {
     selectedId: typeof c.selectedId === "string" ? c.selectedId : null,
     pinned: c.pinned,
     groups: c.groups,
+    ...(typeof c.etag === "string" && c.etag.length > 0 ? { etag: c.etag } : {}),
   };
 }
 
@@ -100,17 +107,25 @@ export function writeListCache(
   pinned: ThreadSummary[],
   selectedId: string | null,
   key: string = THREAD_LIST_CACHE_KEY,
+  etag?: string | null,
 ): void {
   if (!storage) return;
   const { groups: cappedGroups, truncated } = capListCache(groups, pinned);
-  // `truncated` 只在真截断时出现：它会让既有的 v1 载荷多一个键，
-  // `parseListCache` 显式重建返回对象，所以读取侧看不到它（诊断标记）。
+  // 不完整的快照只是服务端全量的真子集，绝不能附带全量 etag 落盘——否则冷启
+  // 拿着该 etag 命中 304 后，缺失的那部分列表将一直无法恢复。
+  const cleanEtag =
+    !truncated && typeof etag === "string" && etag.length > 0 ? etag : undefined;
+  // `truncated` 表示「落盘快照 ≠ 服务端全量」：只由真截断置位——会话数超上限被
+  // 裁掉，或整组被限额清空。服务端本就为空的零会话分组会被保留，不算截断。
+  // 它会让既有的 v1 载荷多一个键，`parseListCache` 显式重建返回对象，所以读取侧
+  // 看不到它（诊断标记）。
   const payload: ThreadListCache & { truncated?: boolean } = {
     version: THREAD_LIST_CACHE_VERSION,
     savedAt: Date.now(),
     selectedId,
     pinned,
     groups: cappedGroups,
+    ...(cleanEtag ? { etag: cleanEtag } : {}),
     ...(truncated ? { truncated: true } : {}),
   };
   try {
@@ -148,10 +163,30 @@ function capListCache(
   for (const t of candidates.slice(0, LIST_CACHE_MAX_THREADS)) keep.add(t.thread_id);
   if (candidates.length > LIST_CACHE_MAX_THREADS) truncated = true;
 
-  // 装回原骨架：只决定保留谁，不改动渲染顺序。
-  const capped = groups
-    .map((g) => ({ ...g, threads: g.threads.filter((t) => keep.has(t.thread_id)) }))
-    .filter((g) => g.threads.length > 0);
+  // 装回原骨架：只决定保留谁，不改动渲染顺序。`cappedAll` 与 `groups` 同下标，
+  // 下面靠这个对应关系区分「空」的两种来源。
+  const cappedAll = groups.map((g) => ({
+    ...g,
+    threads: g.threads.filter((t) => keep.has(t.thread_id)),
+  }));
 
-  return { groups: capped, truncated };
+  // 两种「空」必须分开处理：
+  // 1. 服务端**本就为空**的分组（已索引未建会话 / 目录已不在 / 只剩看板会话），
+  //    `list_all.rs` 照常回 `threads: []`，侧栏有意为它渲染项目表头。原样保留：
+  //    保留后快照仍与服务端一一对应，etag 就能正常落盘；丢掉它反倒少一整块项目。
+  // 2. **本来有会话、被 `LIST_CACHE_MAX_THREADS` 清空**的分组：那是真正的会话
+  //    丢失，必须丢弃（不能留个空表头冒充「这个项目没有会话」）。
+  const capped = cappedAll.filter(
+    (g, i) => g.threads.length > 0 || groups[i].threads.length === 0,
+  );
+
+  // `truncated` 的语义是「落盘快照不是服务端快照」，而不是「会话数超上限」。
+  // 经过上面的投影，唯一剩下的形状漂移就是真截断：超额会话被裁掉，或整组被
+  // 限额清空。此时若仍附带全量 etag，冷启命中 304 会把这个不完整列表钉死，
+  // 被砍掉的会话在整个缓存生命周期里都回不来。故：只要有形状漂移就置位。
+  const shapePreserved =
+    capped.length === groups.length &&
+    capped.every((g, i) => g.threads.length === groups[i].threads.length);
+
+  return { groups: capped, truncated: truncated || !shapePreserved };
 }

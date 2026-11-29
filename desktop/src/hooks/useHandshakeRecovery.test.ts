@@ -5,6 +5,7 @@ import { createHandshakeRecovery, planTailPrefetch } from "./useHandshakeRecover
 import type { PrefetchedTail } from "./useHandshakeRecovery";
 import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import { SELECTED_THREAD_KEY } from "../lib/selectedThread";
+import { THREAD_LIST_CACHE_KEY } from "../lib/sessionCache";
 import { SideExitCoordinator } from "../lib/sideExit";
 import { ClientRegistry } from "../lib/clientRegistry";
 import { LOCAL_SLOT } from "../lib/slots";
@@ -77,12 +78,24 @@ function harness(
     ) => void;
     /** `thread/readItems` 的替身。 */
     readItems?: (params: unknown) => Promise<unknown>;
+    /** 握手开始时内存里的分组列表（ETag 命中 304 时这就是最终列表）。 */
+    initialGroups?: unknown[];
+    /** 握手开始时内存里的置顶列表。 */
+    initialPinned?: unknown[];
+    /** 握手开始时内存里持有的列表 ETag。 */
+    initialEtag?: string | null;
   } = {},
 ) {
   const events: string[] = [];
   const requests: string[] = [];
   const perfSummaries: HandshakePerfSummary[] = [];
   const groupSets: unknown[] = [];
+  const pinnedSets: unknown[] = [];
+  /** 握手期间的 `store.seed` 次数（304 路径仍必须 seed 一次）。 */
+  let seedCalls = 0;
+  const listEtagRef: { current: string | null } = {
+    current: options.initialEtag ?? null,
+  };
   let finishInitialize: (() => void) | null = null;
   /** 可被用例改写的「当前客户端」：过期回包守卫靠它判定。 */
   const clientRef: { current: RpcClient | null } = { current: null };
@@ -134,8 +147,11 @@ function harness(
         if (options.refreshWorkspaces) await options.refreshWorkspaces();
       },
       setGroups: (groups: unknown) => void groupSets.push(groups),
-      setPinned: () => {},
+      setPinned: (pinned: unknown) => void pinnedSets.push(pinned),
       currentIdRef: { current: null },
+      groupsRef: { current: options.initialGroups ?? [] },
+      pinnedRef: { current: options.initialPinned ?? [] },
+      listEtagRef,
     } as never,
     prefs: {
       setRelayUrl: () => {},
@@ -146,7 +162,13 @@ function harness(
       setOnboarding: () => {},
       repairDismissedRef: { current: true },
     } as never,
-    store: { seed: () => {}, ids: () => [], view: () => ({ session: {} }) } as never,
+    store: {
+      seed: () => {
+        seedCalls += 1;
+      },
+      ids: () => [],
+      view: () => ({ session: {} }),
+    } as never,
     isMobile: false,
     setStatus: (status: string) => events.push(`status:${status}`),
     setTagNames: () => {},
@@ -207,6 +229,11 @@ function harness(
     requests,
     perfSummaries,
     groupSets,
+    pinnedSets,
+    listEtagRef,
+    get seedCalls() {
+      return seedCalls;
+    },
     clientRef,
     finish: () => finishInitialize?.(),
   };
@@ -742,5 +769,204 @@ describe("首屏尾部预取", () => {
 
     expect(methods).toEqual([]);
     expect(h.requests).not.toContain("thread/readItems");
+  });
+});
+
+describe("handshake thread/listAll ETag 304", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.removeItem(REMOTE_STORAGE_KEY);
+    localStorage.removeItem(SELECTED_THREAD_KEY);
+    localStorage.removeItem(THREAD_LIST_CACHE_KEY);
+  });
+
+  it("sends ifNoneMatch on remote handshake and completes recovery on unchanged: true", async () => {
+    // 304 路径一个字都不该落盘：把 localStorage 的写入记下来，只看列表缓存那个键。
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    setItem.mockClear();
+    const cachedGroups = [
+      {
+        workspace: "/w",
+        exists: true,
+        threads: [
+          {
+            thread_id: "t1",
+            cwd: "/w",
+            model: "m",
+            created_at: 1,
+            updated_at: 1,
+            title: null,
+          },
+        ],
+      },
+    ];
+    let seenParams: unknown;
+    const selected: string[] = [];
+    const h = harness({
+      remote: true,
+      initialGroups: cachedGroups,
+      initialPinned: [],
+      initialEtag: "v1:1111222233334444",
+      methods: {
+        "thread/listAll": async (params) => {
+          seenParams = params;
+          return { unchanged: true, etag: "v1:1111222233334444" };
+        },
+      },
+      selectThread: async (id) => {
+        selected.push(id);
+        return "cache_none";
+      },
+    });
+
+    await h.handshake();
+
+    expect(seenParams).toEqual({ ifNoneMatch: "v1:1111222233334444" });
+    expect(h.groupSets).toEqual([]);
+    // 304 之后整段跳过：内存里的列表本就是权威值，重设只会白渲染；
+    // 落盘缓存同样一个字都不该写（写下去等于把 etag 再写一遍）。
+    expect(h.pinnedSets).toEqual([]);
+    const cacheWrites = setItem.mock.calls.filter(([k]) => k === THREAD_LIST_CACHE_KEY);
+    expect(cacheWrites).toEqual([]);
+    expect(h.seedCalls).toBe(1);
+    expect(h.events).toContain("listSynced:true");
+    expect(h.events).toContain("resetAttempt");
+    expect(selected).toEqual(["t1"]);
+  });
+
+  it("clears the etag and refetches when unchanged: true lands on an emptied memory list", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    const serverGroups = [
+      {
+        workspace: "/w",
+        exists: true,
+        threads: [
+          {
+            thread_id: "t9",
+            cwd: "/w",
+            model: "m",
+            created_at: 1,
+            updated_at: 3,
+            title: null,
+          },
+        ],
+      },
+    ];
+    // 内存列表为空（组与置顶都是），但缓存里还躺着一个 etag：模拟「列表在握手
+    // 期间被清空」这种状态。`buildListAllParams` 对空列表一律不带 `ifNoneMatch`，
+    // 所以第一问只能是 `{}`，而真实服务端对不带 `ifNoneMatch` 的请求**永远**回
+    // 全量（`apply_list_etag` 只在 ifNoneMatch 命中时才回 unchanged）——因此这是
+    // 一条**纯防御性**分支：真实服务端产不出这个响应，这里只验证「万一收到
+    // unchanged，必须清 etag 并再问一次全量，绝不能就地当空列表收尾」。
+    const seenParams: unknown[] = [];
+    let answeredUnchanged = false;
+    const h = harness({
+      remote: true,
+      initialGroups: [],
+      initialPinned: [],
+      initialEtag: "v1:1111222233334444",
+      methods: {
+        "thread/listAll": async (params) => {
+          seenParams.push(params);
+          if (!answeredUnchanged) {
+            answeredUnchanged = true;
+            return { unchanged: true, etag: "v1:1111222233334444" };
+          }
+          return { groups: serverGroups, pinned: [], etag: "v1:aaaabbbbccccdddd" };
+        },
+      },
+    });
+
+    await h.handshake();
+
+    // 恰好两次请求，参数分别是 `{}` 与 `{}`（空列表永远不带 ifNoneMatch；
+    // 第二次是清掉 etag 后的补全量请求）。
+    expect(seenParams).toEqual([{}, {}]);
+    expect(h.requests.filter((m) => m === "thread/listAll")).toHaveLength(2);
+    // 第二次全量被采纳：setGroups 一次、setPinned 一次、seed 一次。
+    expect(h.groupSets).toEqual([serverGroups]);
+    expect(h.pinnedSets).toEqual([[]]);
+    expect(h.seedCalls).toBe(1);
+    expect(h.events).toContain("listSynced:true");
+    expect(h.listEtagRef.current).toBe("v1:aaaabbbbccccdddd");
+  });
+
+  it("falls back cleanly when an old server returns groups without etag", async () => {
+    // 正向对照：全量路径**会**写列表缓存。若没有这条，上面 304 用例里
+    // 「一次都没写」就可能只是探针失灵而不是真的跳过。
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    const serverGroups = [
+      {
+        workspace: "/w",
+        exists: true,
+        threads: [
+          {
+            thread_id: "t2",
+            cwd: "/w",
+            model: "m",
+            created_at: 1,
+            updated_at: 2,
+            title: null,
+          },
+        ],
+      },
+    ];
+    const h = harness({
+      remote: true,
+      initialGroups: serverGroups,
+      initialPinned: [],
+      initialEtag: "v1:1111222233334444",
+      methods: {
+        "thread/listAll": async () => ({ groups: serverGroups, pinned: [] }),
+      },
+    });
+
+    await h.handshake();
+
+    expect(h.groupSets).toHaveLength(1);
+    expect(setItem.mock.calls.filter(([k]) => k === THREAD_LIST_CACHE_KEY)).toHaveLength(1);
+    expect(h.listEtagRef.current).toBeNull();
+    expect(h.events).toContain("listSynced:true");
+  });
+
+  it("marks listSynced false when the empty-list fallback refetch throws", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    let calls = 0;
+    const h = harness({
+      remote: true,
+      initialGroups: [],
+      initialPinned: [],
+      initialEtag: "v1:1111222233334444",
+      methods: {
+        "thread/listAll": async () => {
+          calls += 1;
+          if (calls === 1) {
+            return { unchanged: true, etag: "v1:1111222233334444" };
+          }
+          throw new Error("refetch boom");
+        },
+      },
+    });
+
+    await h.handshake();
+
+    expect(calls).toBe(2);
+    expect(h.listEtagRef.current).toBeNull();
+    expect(h.events).toContain("listSynced:false");
+    expect(h.events).not.toContain("listSynced:true");
   });
 });
