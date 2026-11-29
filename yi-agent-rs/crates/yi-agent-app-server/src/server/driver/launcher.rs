@@ -101,11 +101,6 @@ pub(crate) struct ServeLauncher<'a, F> {
     pub(crate) uploads: &'a mut crate::image_upload::UploadRegistry,
     pub(crate) runtimes: &'a ProjectRuntimes,
     pub(crate) thread_roots: &'a ThreadRoots,
-    /// The shell-brokered authority for this session, once the bootstrap installed it.
-    /// The bring-up choice resolved once by the entry point.
-    ///
-    /// The driven session must attach with the same policy as a hand-started one;
-    /// re-reading the process policy here would let the two disagree.
     /// 机器级模型清单路径:被驱动的会话的委派链路与手工会话读同一份,而非各自
     /// 重读 `$HOME`。
     pub(crate) models_path: &'a Path,

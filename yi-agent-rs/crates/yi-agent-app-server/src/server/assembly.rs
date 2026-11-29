@@ -118,13 +118,9 @@ pub(crate) fn attach_cwd_runtime_with(
     // dies after this point (e.g. its terminal closes) no longer strands the
     // thread's delegation tools.
     //
-    // This is the seam: the bring-up choice decides whether we own an embedded
-    // daemon or join a shared guardian-managed one. Production callers pass the
-    // snapshot they resolved once; this explicit form is what makes the attach
-    // unable to disagree with watch/install about the policy. The live-settings
-    // binding travels with it, because the choice and the settings are decided at
-    // the same entry point and a bring-up that saw only one of them could serve a
-    // daemon with the other's configuration.
+    // There is exactly one bring-up now: this process owns its embedded daemon.
+    // The live-settings binding travels with the attach so the daemon this
+    // process starts follows settings saves the same way the thread does.
     let outcome = bring_up_with(cfg, runtime_dir, models_path, live_settings);
     let mut cache = runtimes.lock().unwrap_or_else(|p| p.into_inner());
     match &outcome {

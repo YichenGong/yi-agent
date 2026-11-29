@@ -434,6 +434,7 @@ pub(crate) async fn handle(
                 crate::kanban_rpc::BoardOutcome::Unavailable { reason, detail } => {
                     if let Some(proj) = project.as_deref()
                         && should_auto_wake(
+                            *state.client == crate::broadcast::ClientId::local(),
                             state.client_scope,
                             state
                                 .workspaces
@@ -533,8 +534,14 @@ pub(crate) fn wake_project_daemon(project: &Path) -> Result<bool, String> {
 }
 
 /// `kanban/board` 按需自愈的门禁纯函数，便于单测逐条钉死。
+///
+/// `local_client` 挡的是**远端**设备：pairing 出来的手机默认拿到 `Control`
+/// 级，单靠 `client_scope` 拦不住它，于是「手机上刷一眼看板」就能在用户
+/// 的机器上拉起一个 daemon。只有本机客户端（stdio / 本机窗口）才允许
+/// 按需自愈。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_auto_wake(
+    local_client: bool,
     client_scope: crate::protocol::Scope,
     workspace_known: bool,
     project_exists: bool,
@@ -542,7 +549,8 @@ pub(crate) fn should_auto_wake(
     switch_on: bool,
     reason: crate::kanban_rpc::UnavailableReason,
 ) -> bool {
-    client_scope >= crate::protocol::Scope::Control
+    local_client
+        && client_scope >= crate::protocol::Scope::Control
         && workspace_known
         && project_exists
         && kanban_added
@@ -1228,12 +1236,13 @@ mod tests {
 
     /// 按需自愈的门禁：任一条件不满足都返回 false，全部满足才返回 true。
     #[test]
-    fn auto_wake_gate_checks_all_five_conditions() {
+    fn auto_wake_gate_checks_all_six_conditions() {
         use crate::kanban_rpc::UnavailableReason;
         use crate::protocol::Scope;
 
         // 全部满足 -> true
         assert!(should_auto_wake(
+            true,
             Scope::Control,
             true,
             true,
@@ -1242,6 +1251,28 @@ mod tests {
             UnavailableReason::NotRunning
         ));
         assert!(should_auto_wake(
+            true,
+            Scope::Admin,
+            true,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+
+        // 远端客户端 -> false：pairing 出来的设备默认就是 Control 级，
+        // 所以单靠下面的 scope 判定挡不住它，必须显式拒绝。
+        assert!(!should_auto_wake(
+            false,
+            Scope::Control,
+            true,
+            true,
+            true,
+            true,
+            UnavailableReason::NotRunning
+        ));
+        assert!(!should_auto_wake(
+            false,
             Scope::Admin,
             true,
             true,
@@ -1252,6 +1283,7 @@ mod tests {
 
         // 低权限 Observe -> false
         assert!(!should_auto_wake(
+            true,
             Scope::Observe,
             true,
             true,
@@ -1261,6 +1293,7 @@ mod tests {
         ));
         // 未登记项目 -> false
         assert!(!should_auto_wake(
+            true,
             Scope::Control,
             false,
             true,
@@ -1270,6 +1303,7 @@ mod tests {
         ));
         // 项目目录不存在 -> false
         assert!(!should_auto_wake(
+            true,
             Scope::Control,
             true,
             false,
@@ -1279,6 +1313,7 @@ mod tests {
         ));
         // 未添加看板 -> false
         assert!(!should_auto_wake(
+            true,
             Scope::Control,
             true,
             true,
@@ -1288,6 +1323,7 @@ mod tests {
         ));
         // 开关关闭 -> false
         assert!(!should_auto_wake(
+            true,
             Scope::Control,
             true,
             true,
@@ -1304,7 +1340,7 @@ mod tests {
             UnavailableReason::Starting,
         ] {
             assert!(
-                !should_auto_wake(Scope::Control, true, true, true, true, reason),
+                !should_auto_wake(true, Scope::Control, true, true, true, true, reason),
                 "reason {reason:?} must not trigger auto-wake"
             );
         }
