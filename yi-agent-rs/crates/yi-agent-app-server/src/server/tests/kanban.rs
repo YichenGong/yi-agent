@@ -57,6 +57,10 @@ impl FakeBoard {
 /// socket 路径必须经清单解析：`{state_dir}` 展开后可能超过 `sun_path` 的 103
 /// 字节上限，此时两侧都会改写成 `$TMPDIR/plugin-<sha256[..16]>.sock`。自己拼
 /// `<state_dir>/*.sock` 在 macOS 上必然谈崩。
+///
+/// `command`/`args` 沿用**改造前**的形状（独立二进制 + `["run"]`）：这里的
+/// 测试只为假看板绑一个 socket、验 RPC 转发，从不拉起进程，`command` 指哪
+/// 无所谓；保留旧形状即等于一份真实 legacy 夹具。
 fn write_manifest_with_socket(project: &Path) -> PathBuf {
     let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(project);
     let manifests = layout.manifests_dir();

@@ -19,9 +19,6 @@ use serde_json::{Value, json};
 /// 清单名。与看板二进制的 `MANIFEST_NAME`、`switch_key` 是同一套约定。
 const MANIFEST_NAME: &str = "superpowers-kanban";
 /// 开关名。只在开发版可能为真，闸门在 `yi-agent-flags::store`。
-// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
-// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
-// 接线完成后这些 `allow` 应当删除。
 const SWITCH_KEY: &str = "superpowers_kanban";
 
 /// 开关名。与 [`crate::kanban_gate::KANBAN_FLAG`] 同源，供 gate 的对照测试引用。
@@ -32,9 +29,6 @@ pub(crate) fn switch_key() -> &'static str {
 
 /// 部署结果。`AlreadyCurrent` 让调用方不必关心「写没写」，只需知道可用了。
 #[derive(Debug, PartialEq, Eq)]
-// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
-// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
-// 接线完成后这些 `allow` 应当删除。
 pub(crate) enum ManifestOutcome {
     Deployed { path: PathBuf },
     AlreadyCurrent { path: PathBuf },
@@ -313,49 +307,29 @@ pub(crate) fn query_project_command(
     })
 }
 
-/// 在 `PATH` 上找一个可执行文件，返回绝对路径。
+/// 看板 CLI 的二进制 = **当前进程**。
 ///
-/// 抽出来是为了测试能用一个必然不存在的名字验证「找不到就是找不到」，
-/// 而不必去伪造整个 `PATH`。
-fn resolve_named_binary(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
-/// 解析当前构建的看板二进制。
-///
-/// 优先用与本进程**同目录**的那份：`cargo build` 把 workspace 所有 bin 放在
-/// 同一个 `target/<profile>/` 里，所以 app-server 旁边就是 `superpowers-kanban`。
-/// 这条优先于 `PATH`，因为用户机器上的 `PATH` 可能指向一个旧版本（插件平台
-/// 时代装到 `~/.cargo/bin` 的那种），那会让「改了代码却没生效」变成常态。
-// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
-// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
-// 接线完成后这些 `allow` 应当删除。
+/// `yi-agent kanban run` 是主二进制 `yi-agent` 的子命令（`crates/yi-agent`），
+/// 而 app-server 是链接进同一个二进制的库，所以「看板二进制」就是
+/// `current_exe()`。这里不再搜索同目录或 `PATH`：那两条都会命中用户机器上
+/// 残留的旧 `superpowers-kanban`（插件平台时代装到 `/opt/homebrew/bin` 的那种），
+/// 让「改了代码却没生效」变成常态——本项目实测就踩到过 `PATH` 上的旧副本。
 pub(crate) fn resolve_kanban_binary() -> Option<PathBuf> {
-    const NAME: &str = "superpowers-kanban";
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(NAME);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    resolve_named_binary(NAME)
+    std::env::current_exe().ok()
 }
 
 /// 构造清单。抽成纯函数，测试能直接比对字段而不写盘。
-// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
-// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
-// 接线完成后这些 `allow` 应当删除。
+///
+/// `command` 是 `yi-agent` 的绝对路径，`args` 必须从 `kanban run` 开始：
+/// 少了 `kanban`，supervisor 拉起的就是 `yi-agent run ...`——**代理运行命令**，
+/// 会用一次 LLM 会话顶替看板。这条前缀由 `manifest_args_invoke_yi_agent_kanban_run`
+/// 钉住，与 `resolve_kanban_binary` 的改动必须在同一个提交里落地。
 fn manifest_json(kanban_bin: &Path) -> Value {
     json!({
         "name": MANIFEST_NAME,
         "command": kanban_bin.to_string_lossy(),
         "args": [
+            "kanban",
             "run",
             "--runtime-dir", "{runtime_dir}",
             "--state-dir", "{state_dir}",
@@ -375,9 +349,10 @@ fn manifest_json(kanban_bin: &Path) -> Value {
 ///
 /// `command` 必须是绝对路径：supervisor 用 daemon 的 `PATH` 拉子进程，
 /// 而构建产物在哪个 `target/` 下与那个 `PATH` 不保证一致。
-// 本分支暂时没有生产调用者：`flags/set` 不再给所有项目部署清单（见
-// `rpc/flags.rs`），接上这条链的 `kanban/add` 属于同一计划的 Task 5。
-// 接线完成后这些 `allow` 应当删除。
+///
+/// **按内容而非存在性判断**：只要写出的 JSON 与盘上那份不是逐字一致就重写。
+/// 这正是 [`upgrade_added_manifests`] 能修好旧清单的前提——旧清单明明「存在」，
+/// 但 `command`/`args` 是旧格式，必须被覆盖。
 pub(crate) fn ensure_supervisor_manifest(
     workdir: &Path,
     kanban_bin: &Path,
@@ -400,6 +375,47 @@ pub(crate) fn ensure_supervisor_manifest(
     std::fs::write(&path, format!("{wanted}\n"))
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(ManifestOutcome::Deployed { path })
+}
+
+/// 启动升级：把所有「已添加看板」项目的 supervisor 清单原地更新为指向当前
+/// `yi-agent` 二进制与 `["kanban", "run", ...]` 参数。
+///
+/// 为什么需要它：改造前清单由独立二进制 `superpowers-kanban` 装配，`args` 从
+/// `run` 开始。把二进制收口进 `yi-agent` 之后，那些旧清单要么指向已删除的文件，
+/// 要么（更糟）指向 `yi-agent` 但仍是 `args: ["run"]`，拉起的就是代理运行命令。
+/// 已添加的项目不重新 `kanban/add` 一次就永远好不了，所以启动时统一修。
+///
+/// 三条纪律：
+/// - **只碰已添加的项目**（`kanban_install::is_added`）。没有 `added.json` 的项目
+///   由 `sweep_orphan_manifests` 负责清理，绝不能在这里替它新建清单。
+/// - **幂等**：`ensure_supervisor_manifest` 按内容比对，写出的已是新格式就跳过。
+/// - **尽力而为**：单个项目写失败只记 warn，不阻断 app-server 启动。
+///
+/// 返回本次真正被重写的项目路径列表（供调用方打一条 info 日志）。
+pub(crate) fn upgrade_added_manifests(
+    projects: &[std::path::PathBuf],
+    kanban_bin: &Path,
+) -> Vec<String> {
+    let mut upgraded = Vec::new();
+    for project in projects {
+        if !crate::kanban_install::is_added(project) {
+            continue;
+        }
+        match ensure_supervisor_manifest(project, kanban_bin) {
+            Ok(ManifestOutcome::Deployed { .. }) => {
+                upgraded.push(project.display().to_string());
+            }
+            Ok(ManifestOutcome::AlreadyCurrent { .. }) => {}
+            Err(error) => {
+                tracing::warn!(
+                    project = %project.display(),
+                    %error,
+                    "failed to upgrade kanban supervisor manifest"
+                );
+            }
+        }
+    }
+    upgraded
 }
 
 /// 删掉一个项目的看板监督清单。进程由监督器的对账循环在下一次 tick 停掉
@@ -662,24 +678,36 @@ mod tests {
         assert_eq!(payload["board"]["cards"][0]["id"], "c1");
     }
 
-    /// 二进制找不到时必须返回 None，而不是编一个路径让 supervisor 反复重启失败。
+    /// 看板 CLI 已并入主二进制，所以「看板二进制」就是当前进程本身。
+    ///
+    /// 这条替代了原先的两条 `PATH` 查找测试（`a_missing_binary_resolves_to_none`
+    /// / `an_existing_binary_resolves_to_an_absolute_path`）：搜索同目录与
+    /// `PATH` 的逻辑被本次改造整体删除（spec §3.4），不是被弱化。剩下的唯一
+    /// 契约是「返回 `current_exe()`」，否则清单会把 `yi-agent run ...` 写出去。
     #[test]
-    fn a_missing_binary_resolves_to_none() {
-        assert!(
-            resolve_named_binary("yi-agent-kanban-must-not-exist-9f3a").is_none(),
-            "an absent binary must resolve to None"
-        );
+    fn resolve_kanban_binary_returns_current_executable() {
+        let resolved = resolve_kanban_binary().expect("current_exe must resolve");
+        let current = std::env::current_exe().expect("current_exe");
+        assert_eq!(resolved, current);
     }
 
-    /// 找得到就返回绝对路径。
+    /// 清单的 `args` 必须从 `kanban` 开始。
+    ///
+    /// **这是本任务最关键的回归锁。** 少了前缀，清单就是 `command: yi-agent,
+    /// args: ["run", ...]`——那是**代理运行命令**，一旦被拉起，会用一次 LLM
+    /// 会话顶替看板。旧版之所以没炸，只是因为那时还有一个独立的
+    /// `superpowers-kanban` 二进制挡在前面；本次把那个守卫删掉了，所以
+    /// `args` 与 `resolve_kanban_binary` 必须在同一个提交里落地，并由这条测试钉住。
     #[test]
-    fn an_existing_binary_resolves_to_an_absolute_path() {
-        let found = resolve_named_binary("sh").expect("`sh` is on PATH in any test env");
-        assert!(
-            found.is_absolute(),
-            "got a relative path: {}",
-            found.display()
+    fn manifest_args_invoke_yi_agent_kanban_run() {
+        let manifest = manifest_json(Path::new("/usr/local/bin/yi-agent"));
+        assert_eq!(manifest["command"], "/usr/local/bin/yi-agent");
+        let args = manifest["args"].as_array().expect("args array");
+        assert_eq!(
+            args[0], "kanban",
+            "args must start with the `kanban` verb: {args:?}"
         );
+        assert_eq!(args[1], "run", "the kanban verb must be `run`: {args:?}");
     }
 
     /// 二进制换路径（重建后 target 变了）必须重写清单，否则会一直跑旧产物。
@@ -800,6 +828,11 @@ mod tests {
     ///
     /// 返回**解析后**的 socket 路径：路径过长时会回退到 `$TMPDIR/plugin-<hash>.sock`，
     /// 测试必须按同一套规则拿到真实位置，不能自己拼。
+    ///
+    /// 这里刻意保留**改造前**的 `args: ["run"]` + 指向独立二进制的 `command`：
+    /// 这些测试只关心 socket 解析与探测/分类行为，跟 `command`/`args` 无关；而
+    /// 保留旧形状反而是一份真实的 legacy 夹具，顺带覆盖「旧清单仍能被解析并
+    /// 用来连 socket」——正是升级要面对的那批磁盘状态。
     fn write_manifest_with_socket(workdir: &Path) -> PathBuf {
         let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(workdir);
         let dir = layout.manifests_dir();
@@ -1325,6 +1358,114 @@ mod tests {
         assert!(
             error.contains("看板服务未运行"),
             "the error must explain that the service is not running: {error}"
+        );
+    }
+
+    // ---- 启动自动升级：把旧清单原地改写到 `yi-agent kanban run` ----
+
+    /// 一份**改造前**的清单：独立的 `superpowers-kanban` 二进制 + `["run", ...]`。
+    ///
+    /// 这是真实的历史磁盘形状（`args` 从 `run` 开始、`command` 指向单独的
+    /// 可执行文件），所以它是**真实的 legacy 夹具**，不是随手写的假数据。
+    fn write_legacy_manifest(project: &Path) -> PathBuf {
+        let dir = yi_agent_supervisors::supervisor::Layout::for_workdir(project).manifests_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = json!({
+            "name": MANIFEST_NAME,
+            "command": "/opt/homebrew/bin/superpowers-kanban",
+            "args": [
+                "run",
+                "--runtime-dir", "{runtime_dir}",
+                "--state-dir", "{state_dir}",
+                "--project-root", "{workdir}",
+            ],
+            "switch_key": SWITCH_KEY,
+            "stop_when_disabled": true,
+            "session_driver": true,
+            "restart_backoff_ms": 1000,
+            "restart_backoff_max_ms": 30000,
+            "query_socket": "{state_dir}/superpowers-kanban.sock",
+        });
+        let path = dir.join(format!("{MANIFEST_NAME}.json"));
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        path
+    }
+
+    /// 已添加的旧项目被原地升级；未添加的项目一根手指都不碰；二次运行幂等。
+    #[test]
+    fn upgrade_added_manifests_rewrites_legacy_binary_and_skips_unadded_projects() {
+        let added = tempfile::tempdir().unwrap();
+        let unadded = tempfile::tempdir().unwrap();
+        let current_bin = Path::new("/Applications/yi-agent.app/Contents/MacOS/yi-agent");
+
+        let manifest_path = write_legacy_manifest(added.path());
+        crate::kanban_install::mark_added(added.path(), true).unwrap();
+
+        let projects = [added.path().to_path_buf(), unadded.path().to_path_buf()];
+        let upgraded = upgrade_added_manifests(&projects, current_bin);
+        assert_eq!(
+            upgraded,
+            vec![added.path().display().to_string()],
+            "only the added project may be upgraded"
+        );
+
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(updated["command"], current_bin.to_string_lossy().as_ref());
+        assert_eq!(updated["args"][0], "kanban");
+        assert_eq!(updated["args"][1], "run");
+
+        // 未添加的项目：升级绝不替它新建清单（否则看板会凭空冒出来）。
+        let unadded_manifest =
+            yi_agent_supervisors::supervisor::Layout::for_workdir(unadded.path())
+                .manifests_dir()
+                .join(format!("{MANIFEST_NAME}.json"));
+        assert!(
+            !unadded_manifest.exists(),
+            "upgrading must never create a manifest for a project that was not added"
+        );
+
+        // 幂等：内容已一致，第二次什么都不写。
+        let second = upgrade_added_manifests(&projects, current_bin);
+        assert!(
+            second.is_empty(),
+            "a second pass must be a no-op: {second:?}"
+        );
+    }
+
+    /// 一个项目写失败不能拖垮其它项目——启动升级是尽力而为，不是全有全无。
+    ///
+    /// 让「坏项目」的清单路径落在一个同名**目录**上，`std::fs::write` 必然失败。
+    #[test]
+    fn a_failing_project_does_not_stop_the_upgrade_of_others() {
+        let broken = tempfile::tempdir().unwrap();
+        let healthy = tempfile::tempdir().unwrap();
+        let current_bin = Path::new("/usr/local/bin/yi-agent");
+
+        for project in [broken.path(), healthy.path()] {
+            crate::kanban_install::mark_added(project, true).unwrap();
+        }
+        // 坏项目：在清单该在的位置放一个目录，写入必然报错。
+        let broken_manifest = yi_agent_supervisors::supervisor::Layout::for_workdir(broken.path())
+            .manifests_dir()
+            .join(format!("{MANIFEST_NAME}.json"));
+        std::fs::create_dir_all(&broken_manifest).unwrap();
+        let healthy_manifest = write_legacy_manifest(healthy.path());
+
+        let upgraded = upgrade_added_manifests(
+            &[broken.path().to_path_buf(), healthy.path().to_path_buf()],
+            current_bin,
+        );
+
+        assert_eq!(
+            upgraded,
+            vec![healthy.path().display().to_string()],
+            "the healthy project must still be upgraded after the broken one fails"
+        );
+        let text = std::fs::read_to_string(&healthy_manifest).unwrap();
+        assert!(
+            text.contains("\"kanban\""),
+            "the healthy manifest must be rewritten: {text}"
         );
     }
 }

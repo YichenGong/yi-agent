@@ -1051,12 +1051,21 @@ mod tests {
         assert!(outcome.is_ok(), "{outcome:?}");
 
         assert!(crate::kanban_install::is_added(&a));
-        assert!(
-            yi_agent_supervisors::supervisor::Layout::for_workdir(&a)
-                .manifests_dir()
-                .join("superpowers-kanban.json")
-                .exists()
+        let manifest_path = yi_agent_supervisors::supervisor::Layout::for_workdir(&a)
+            .manifests_dir()
+            .join("superpowers-kanban.json");
+        assert!(manifest_path.exists());
+        // 生产 `kanban/add` 路径写出的清单必须是 `yi-agent ... kanban run`。
+        // 只钉 `manifest_json` 不够：这条覆盖 `install_project` → `ensure_supervisor_manifest`
+        // → `manifest_json` 的整条链，正是 Task 2 复核时发现会漂移的那一段。
+        let deployed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            deployed["args"][0], "kanban",
+            "kanban/add must deploy `yi-agent kanban run ...`, got {}",
+            deployed["args"]
         );
+        assert_eq!(deployed["args"][1], "run");
         // 核心不变量。
         assert!(!crate::kanban_install::is_added(&b));
         assert!(!b.join(".yi-agent").exists());
@@ -1211,6 +1220,8 @@ mod tests {
         install_project(project, &bin).unwrap();
 
         // 把清单里的 socket 指到一个「只 accept、不应答」的真实 socket 上。
+        // 这份清单是**手动重写**的（不是 `install_project` 的产物），但它描述的
+        // 是当前格式，所以 `args` 从 `kanban run` 开始，与生产写出的形状一致。
         let layout = yi_agent_supervisors::supervisor::Layout::for_workdir(project);
         let socket = layout.state_dir("superpowers-kanban").join("q.sock");
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
@@ -1219,7 +1230,7 @@ mod tests {
         let manifest = serde_json::json!({
             "name": "superpowers-kanban",
             "command": bin.to_string_lossy(),
-            "args": ["run"],
+            "args": ["kanban", "run"],
             "switch_key": "superpowers_kanban",
             "stop_when_disabled": true,
             "query_socket": socket.to_string_lossy(),

@@ -625,6 +625,24 @@ where
         );
     }
 
+    // 接着把**已添加**项目的旧清单原地升级到 `yi-agent kanban run`。顺序有讲究：
+    // 先 sweep 再 upgrade。sweep 删掉的是「清单在、`added.json` 不在」的批量残留；
+    // 若反过来，upgrade 会先把那些残留改写成一份合法的新清单，sweep 再删——多一次
+    // 无谓写盘之外，两段逻辑对「谁拥有这个项目」的判断就重叠了。先 sweep 保证
+    // 到 upgrade 这一步时，`added.json` 在的项目才是用户真的添加过看板的项目。
+    //
+    // 升级失败不致命：清单会停在旧格式，下次启动再试；它不影响启动本身。
+    if let Some(kanban_bin) = crate::kanban_rpc::resolve_kanban_binary() {
+        let upgraded = crate::kanban_rpc::upgrade_added_manifests(&orphan_projects, &kanban_bin);
+        if !upgraded.is_empty() {
+            tracing::info!(
+                count = upgraded.len(),
+                projects = ?upgraded,
+                "upgraded kanban supervisor manifests to the built-in cli"
+            );
+        }
+    }
+
     let local_required = hub.is_connected(&crate::broadcast::ClientId::local());
     let mut local_health = tokio::time::interval(Duration::from_millis(200));
     loop {
