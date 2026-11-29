@@ -13,7 +13,7 @@
 | yi-agent-llm | 19 / 22 | [详情](./yi-agent-llm.md) · [流内重试 spec](../superpowers/specs/2026-11-19-provider-response-retry-design.md) · [plan](../superpowers/plans/2026-11-19-provider-response-retry-impl.md) |
 | yi-agent-tools | 29 / 29 | [详情](./yi-agent-tools.md) |
 | yi-agent-skills | 10 / 10 | [详情](./yi-agent-skills.md) |
-| yi-agent-tui | 52 / 55 | [详情](./yi-agent-tui.md) · [旁问修复 spec](../superpowers/specs/2026-11-05-side-conversation-repair-design.md) |
+| yi-agent-tui | 53 / 56 | [详情](./yi-agent-tui.md) · [旁问修复 spec](../superpowers/specs/2026-11-05-side-conversation-repair-design.md) |
 | yi-agent-run | 11 / 11 | [详情](./yi-agent-run.md) |
 | yi-agent-cli | 9 / 9 | [详情](./yi-agent-cli.md) |
 | yi-agent-web | 12 / 12 | [详情](./yi-agent-web.md) |
