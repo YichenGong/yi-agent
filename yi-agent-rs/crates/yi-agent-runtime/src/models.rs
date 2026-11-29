@@ -964,6 +964,7 @@ pub fn resolve_effective(
             if let Some(length) = entry.context_length
                 && length > 0
             {
+                out.model_context_length = Some(length);
                 out.compact_threshold = length.saturating_mul(out.compact_ratio) / 100;
             }
             // 图片张数上限来自探测，是**外部事实**而非用户偏好：探测到就照着裁，
@@ -2331,6 +2332,7 @@ mod resolve_tests {
         cat.models[1].context_length = Some(100_000);
         // cfg() defaults to compact_ratio 80.
         let out = resolve_effective(&cfg(), &cat, Some("B"));
+        assert_eq!(out.model_context_length, Some(100_000));
         assert_eq!(out.compact_threshold, 80_000);
     }
 

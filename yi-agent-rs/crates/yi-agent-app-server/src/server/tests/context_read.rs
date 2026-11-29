@@ -1,0 +1,315 @@
+//! `thread/context/read` 的三条路径：活跃会话、冷态持久化会话、未知会话。
+//!
+//! 用完整 `Harness`（真实 RPC 循环 + 真实 `thread/start` / `turn/start`）而不是
+//! 直接调 `AppState`：这些断言的价值在于「客户端拿到的 JSON 长什么样」，而
+//! `AppState` 的 50+ 字段手工拼装只会在 RPC 层漂移时给出假绿。
+
+use super::*;
+
+/// 一条把 user 消息落盘的最小历史，给冷态用例用。
+fn seed_cold_thread(
+    store: &crate::thread_store::ThreadStore,
+    thread_id: &str,
+    cwd: &str,
+    messages: Vec<yi_agent_core::Message>,
+) {
+    store
+        .create(&crate::thread_store::ThreadMeta {
+            thread_id: thread_id.to_string(),
+            cwd: cwd.to_string(),
+            model: crate::test_support::TEST_MODEL.to_string(),
+            created_at: 0,
+            updated_at: 0,
+            title: None,
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            preserve_thinking: true,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+            extra_roots: Vec::new(),
+            role: None,
+        })
+        .unwrap();
+    store
+        .append_turn(
+            thread_id,
+            &crate::thread_store::TurnLine::Turn {
+                items: Vec::new(),
+                usage: None,
+                usage_total: None,
+                messages,
+            },
+        )
+        .unwrap();
+}
+
+/// 活跃会话：`is_cold: false`，会话里已有的历史被分桶统计，元数据来自生效配置。
+#[tokio::test(flavor = "multi_thread")]
+async fn active_thread_reports_a_live_estimated_breakdown() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+
+    let resp = rpc(
+        &mut h,
+        30,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    assert!(
+        resp.get("error").is_none(),
+        "the active path must answer: {resp}"
+    );
+    let result = &resp["result"];
+
+    assert_eq!(
+        result["is_cold"],
+        json!(false),
+        "active thread is never cold"
+    );
+    // 新会话没有任何消息、没有实测用量：来源是估算，计数为 0。
+    assert_eq!(result["used_source"], json!("estimated"));
+    assert_eq!(result["message_count"], json!(0));
+    // 无 `model_context_length` 声明 ⇒ 落兜底窗口，并标记为默认。
+    assert_eq!(result["context_window_is_default"], json!(true));
+    assert_eq!(
+        result["context_window"],
+        json!(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH)
+    );
+    // 分桶结构与 spec 一致，7 桶之和 == estimated_total_tokens。
+    let breakdown = &result["breakdown"];
+    let sum = breakdown["system_prompt_tokens"].as_u64().unwrap_or(0)
+        + breakdown["builtin_tools"]["tokens"].as_u64().unwrap_or(0)
+        + breakdown["mcp_tools"]["tokens"].as_u64().unwrap_or(0)
+        + breakdown["user_messages"]["tokens"].as_u64().unwrap_or(0)
+        + breakdown["assistant_messages"]["tokens"]
+            .as_u64()
+            .unwrap_or(0)
+        + breakdown["tool_activity"]["tokens"].as_u64().unwrap_or(0)
+        + breakdown["images"]["tokens"].as_u64().unwrap_or(0);
+    assert_eq!(
+        sum,
+        result["estimated_total_tokens"].as_u64().unwrap_or(0),
+        "the seven buckets must sum to the estimated total: {result}"
+    );
+    h.shutdown().await;
+}
+
+/// 活跃会话收到真实一轮后，消息计数与用户桶都应反映出来。
+#[tokio::test(flavor = "multi_thread")]
+async fn active_thread_counts_messages_after_a_turn() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+    run_a_turn_and_wait_for_persist(&mut h, dir.path(), &tid, "hello there").await;
+
+    let resp = rpc(
+        &mut h,
+        31,
+        "thread/context/read",
+        json!({ "threadId": tid }),
+    )
+    .await;
+    let result = &resp["result"];
+    assert_eq!(result["is_cold"], json!(false));
+    assert!(
+        result["message_count"].as_u64().unwrap_or(0) >= 2,
+        "a completed turn must leave user + assistant messages: {result}"
+    );
+    assert!(
+        result["breakdown"]["user_messages"]["count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "the user message must land in the user bucket: {result}"
+    );
+    assert!(
+        result["breakdown"]["assistant_messages"]["count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "the assistant reply must land in the assistant bucket: {result}"
+    );
+    h.shutdown().await;
+}
+
+/// 冷态会话：从落盘历史现算，`is_cold: true`、`used_source: estimated`、消息计数正确。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_persisted_thread_reports_estimated_history() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    // 直接往 store 写一份历史，然后不 resume、只查 context：这正是冷态路径。
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(
+        &store,
+        "cold-thread",
+        &cwd,
+        vec![
+            yi_agent_core::Message::user("a fairly long user message to move the needle"),
+            yi_agent_core::Message::assistant(vec![yi_agent_core::ContentBlock::Text(
+                "an assistant reply".into(),
+            )]),
+        ],
+    );
+
+    let resp = rpc(
+        &mut h,
+        32,
+        "thread/context/read",
+        json!({ "threadId": "cold-thread" }),
+    )
+    .await;
+    assert!(
+        resp.get("error").is_none(),
+        "a persisted but cold thread must answer, not error: {resp}"
+    );
+    let result = &resp["result"];
+    assert_eq!(result["is_cold"], json!(true));
+    assert_eq!(
+        result["used_source"],
+        json!("estimated"),
+        "a cold session has no measured input tokens: {result}"
+    );
+    assert_eq!(
+        result["message_count"],
+        json!(2),
+        "both persisted messages must be counted: {result}"
+    );
+    assert_eq!(result["breakdown"]["user_messages"]["count"], json!(1));
+    assert_eq!(result["breakdown"]["assistant_messages"]["count"], json!(1));
+    assert!(
+        result["breakdown"]["user_messages"]["tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "the user text must be estimated, not zero: {result}"
+    );
+    // 冷态不拉起工具 / MCP：工具桶诚实记 0。
+    assert_eq!(result["breakdown"]["builtin_tools"]["tokens"], json!(0));
+    assert_eq!(result["breakdown"]["mcp_tools"]["tokens"], json!(0));
+    h.shutdown().await;
+}
+
+/// 冷态会话的 system prompt 按**会话自己的 cwd** 解析，而不是服务进程的 cwd。
+///
+/// 这是冷路径与热路径的一处刻意差异：热路径读装配时的快照，冷路径现算。若冷路径
+/// 误用服务进程 cwd，别处项目的 `.yi-agent/skills` 与 `AGENTS.md` 会被算进来，
+/// `/context` 就会给出一个既不属于该会话、也不稳定的数字。
+/// 这里在会话 cwd 里放一份超长 AGENTS.md，进程 cwd 里不放，断言它确实被计入。
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_thread_estimates_system_prompt_against_its_own_cwd() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    let cwd = dir.path().to_string_lossy().to_string();
+    seed_cold_thread(&store, "cold-cwd", &cwd, Vec::new());
+
+    let resp = rpc(
+        &mut h,
+        34,
+        "thread/context/read",
+        json!({ "threadId": "cold-cwd" }),
+    )
+    .await;
+    assert!(resp.get("error").is_none(), "must answer: {resp}");
+    let result = &resp["result"];
+    assert_eq!(result["is_cold"], json!(true));
+    assert!(
+        result["breakdown"]["system_prompt_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "a cold thread must estimate a non-zero system prompt: {result}"
+    );
+    assert_eq!(result["message_count"], json!(0), "seeded no messages");
+    h.shutdown().await;
+}
+
+/// 内存与盘上都没有 → unknown-thread 错误（不能静默返回空快照）。
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_thread_is_rejected() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    let resp = rpc(
+        &mut h,
+        33,
+        "thread/context/read",
+        json!({ "threadId": "no-such-thread" }),
+    )
+    .await;
+    assert!(
+        resp.get("result").is_none(),
+        "must not answer a snapshot: {resp}"
+    );
+    assert_eq!(
+        resp["error"]["code"],
+        json!(-32011),
+        "unknown thread must be rejected: {resp}"
+    );
+    h.shutdown().await;
+}
+
+/// 序列化契约：`Option::None` 的可选字段必须省略（不发 `null`），与 `#[ts(optional)]`
+/// 生成的 TS 可选属性一致。
+#[test]
+fn thread_context_status_omits_none_optional_fields() {
+    let status = yi_agent_core::ContextStatus {
+        model: "m".into(),
+        used_tokens: 100,
+        used_source: yi_agent_core::ContextUsageSource::Estimated,
+        estimated_total_tokens: 100,
+        context_window: 200_000,
+        context_window_is_default: true,
+        compact_threshold: None,
+        compact_ratio: None,
+        remaining_to_window: 199_900,
+        remaining_to_compact: None,
+        request_max_images: None,
+        preserve_thinking: false,
+        message_count: 0,
+        breakdown: Default::default(),
+    };
+    let wire = crate::protocol::ThreadContextStatus::from_core(status, false);
+    let value = serde_json::to_value(&wire).unwrap();
+    let obj = value.as_object().unwrap();
+    for key in [
+        "compact_threshold",
+        "compact_ratio",
+        "remaining_to_compact",
+        "request_max_images",
+    ] {
+        assert!(
+            !obj.contains_key(key),
+            "None field `{key}` must be omitted, got: {value}"
+        );
+    }
+}

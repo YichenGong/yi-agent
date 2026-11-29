@@ -349,6 +349,22 @@ where
             )
         });
 
+        // `/context` 共享快照：在 `agent` 移交给 driver 前建好，同一份 `Arc`
+        // 既存进 `ThreadSession` 供 RPC 读，又交给 driver 同步元数据。
+        // 按本会话持久化的 `model_ref` 解析生效配置，与冷态路径同一窗口口径。
+        let effective_for_context = {
+            let catalog = yi_agent_runtime::models::load_catalog_from(self.models_path);
+            yi_agent_runtime::models::resolve_effective(
+                self.cfg,
+                &catalog,
+                loaded.meta.model_ref.as_deref(),
+            )
+        };
+        let context_inspector = Arc::new(yi_agent_core::ContextInspector::new(
+            agent.session_handle(),
+            crate::server::turn::command::build_context_metadata(&effective_for_context, &agent),
+        ));
+
         self.threads.insert(
             thread_id.to_string(),
             ThreadSession {
@@ -370,6 +386,7 @@ where
                 // 准入许可随 turn 生命周期管理；驱动会话起会话时尚未申请。
                 side_source: side_source.clone(),
                 live_session,
+                context_inspector: Arc::clone(&context_inspector),
             },
         );
 
@@ -433,6 +450,7 @@ where
                 self.live_settings,
                 sandbox_baseline,
             )),
+            context_inspector,
         ));
 
         // Best-effort: the session is already registered and the driver is

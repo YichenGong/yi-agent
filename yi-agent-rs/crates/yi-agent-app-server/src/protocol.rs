@@ -1289,6 +1289,138 @@ pub enum ThreadStatus {
     AwaitingApproval,
 }
 
+// ---- `/context` 的线上类型（`thread/context/read` 响应） --------------------
+//
+// 与 `yi_agent_core::context_status` 平行的一份 wire 结构：`yi-agent-core` 不引
+// `ts-rs`，故 `TS` derive 只能留在这层。字段与 core 同名同值，缺省 snake_case
+// （响应风格；camelCase 只用于请求参数）。`ThreadContextStatus::from_core` 逐字段
+// 搬运，任何一侧加字段都会在这里显式体现，不会静默漏字段。
+
+/// 总占用来源（`Measured` = 上一轮实测；`Estimated` = 本地分段估算）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "snake_case")]
+pub enum ContextUsageSourceWire {
+    Measured,
+    Estimated,
+}
+
+/// 一个「数量 + token」的组成桶。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ContextBucketWire {
+    pub tokens: u32,
+    pub count: u32,
+}
+
+/// 助手消息桶：额外记录 thinking 部分的 token（它是 `tokens` 的子集）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct AssistantContextBucketWire {
+    pub tokens: u32,
+    pub thinking_tokens: u32,
+    pub count: u32,
+}
+
+/// 七个互不重叠的组成桶。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ContextBreakdownWire {
+    pub system_prompt_tokens: u32,
+    pub builtin_tools: ContextBucketWire,
+    pub mcp_tools: ContextBucketWire,
+    pub user_messages: ContextBucketWire,
+    pub assistant_messages: AssistantContextBucketWire,
+    pub tool_activity: ContextBucketWire,
+    pub images: ContextBucketWire,
+}
+
+/// `thread/context/read` 的响应：`ContextStatus` 全部字段 + `is_cold`。
+///
+/// `is_cold = true` 表示该会话不在内存（冷态持久化会话），快照由落盘历史 +
+/// 生效模型配置现算，`used_source` 必然为 `estimated`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadContextStatus {
+    pub model: String,
+    pub used_tokens: u32,
+    pub used_source: ContextUsageSourceWire,
+    pub estimated_total_tokens: u32,
+    pub context_window: u32,
+    pub context_window_is_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub compact_threshold: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub compact_ratio: Option<u32>,
+    pub remaining_to_window: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remaining_to_compact: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub request_max_images: Option<u32>,
+    pub preserve_thinking: bool,
+    pub message_count: u32,
+    pub breakdown: ContextBreakdownWire,
+    pub is_cold: bool,
+}
+
+impl ThreadContextStatus {
+    /// 把 core 的快照搬成 wire 形状。`is_cold` 由调用方按「是否活跃会话」决定。
+    pub(crate) fn from_core(status: yi_agent_core::ContextStatus, is_cold: bool) -> Self {
+        let b = status.breakdown;
+        Self {
+            model: status.model,
+            used_tokens: status.used_tokens,
+            used_source: match status.used_source {
+                yi_agent_core::ContextUsageSource::Measured => ContextUsageSourceWire::Measured,
+                yi_agent_core::ContextUsageSource::Estimated => ContextUsageSourceWire::Estimated,
+            },
+            estimated_total_tokens: status.estimated_total_tokens,
+            context_window: status.context_window,
+            context_window_is_default: status.context_window_is_default,
+            compact_threshold: status.compact_threshold,
+            compact_ratio: status.compact_ratio,
+            remaining_to_window: status.remaining_to_window,
+            remaining_to_compact: status.remaining_to_compact,
+            request_max_images: status.request_max_images,
+            preserve_thinking: status.preserve_thinking,
+            message_count: status.message_count,
+            breakdown: ContextBreakdownWire {
+                system_prompt_tokens: b.system_prompt_tokens,
+                builtin_tools: ContextBucketWire {
+                    tokens: b.builtin_tools.tokens,
+                    count: b.builtin_tools.count,
+                },
+                mcp_tools: ContextBucketWire {
+                    tokens: b.mcp_tools.tokens,
+                    count: b.mcp_tools.count,
+                },
+                user_messages: ContextBucketWire {
+                    tokens: b.user_messages.tokens,
+                    count: b.user_messages.count,
+                },
+                assistant_messages: AssistantContextBucketWire {
+                    tokens: b.assistant_messages.tokens,
+                    thinking_tokens: b.assistant_messages.thinking_tokens,
+                    count: b.assistant_messages.count,
+                },
+                tool_activity: ContextBucketWire {
+                    tokens: b.tool_activity.tokens,
+                    count: b.tool_activity.count,
+                },
+                images: ContextBucketWire {
+                    tokens: b.images.tokens,
+                    count: b.images.count,
+                },
+            },
+            is_cold,
+        }
+    }
+}
+
 /// 一条消息附带的文档（只带元数据与 in-root 路径，**不带内容**）。
 ///
 /// `path` 相对工作区根，形如 `.yi-agent/attachments/<thread_id>/<hash>-<name>`；

@@ -90,6 +90,9 @@ pub(crate) async fn run_thread_driver(
     // under the identity it would have had, instead of staying rootless until the
     // process restarts.
     reattacher: Option<crate::server::thread_index::DelegationReattacher>,
+    // 本会话的 `/context` 共享快照句柄。与 `ThreadSession` 上那份是同一个 `Arc`：
+    // driver 在切模型 / 重载 MCP / 改策略后同步元数据，RPC 读它出快照。
+    context_inspector: Arc<yi_agent_core::ContextInspector>,
 ) {
     // The root this thread drives its activity through, captured on the turn that
     // activated it. Later turns carry `activate: None` (activation is once per thread),
@@ -160,6 +163,7 @@ pub(crate) async fn run_thread_driver(
                     agent, command, &provider, &config, &store, &thread_id, &hub, &turn_tx,
                     &status, mcp.as_ref(), &mcp_workdir,
                     &mut pending_persistence,
+                    Some(&context_inspector),
                 )
                 .await;
                 agent = outcome.0;
@@ -1011,6 +1015,7 @@ pub(crate) async fn run_thread_driver(
                 mcp.as_ref(),
                 &mcp_workdir,
                 &mut pending_persistence,
+                Some(&context_inspector),
             )
             .await;
             agent = next_agent;
@@ -1035,6 +1040,7 @@ pub(crate) async fn run_thread_driver(
                 mcp.as_ref(),
                 &mcp_workdir,
                 &mut pending_persistence,
+                Some(&context_inspector),
             )
             .await;
             agent = outcome.0;

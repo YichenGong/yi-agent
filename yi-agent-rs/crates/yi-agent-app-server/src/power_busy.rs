@@ -509,6 +509,7 @@ mod tests {
             // busy 判定不碰会话写锁；这里只是补字段。
             writer_lock: None,
             live_session: None,
+            context_inspector: crate::session::empty_context_inspector(),
         }
     }
 

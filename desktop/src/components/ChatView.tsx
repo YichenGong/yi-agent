@@ -15,6 +15,7 @@ import { DEFAULT_LIMITS } from "../lib/transcriptWindow";
 import type { TranscriptWindowApi } from "../hooks/useTranscriptWindow";
 import { AgentMessage } from "./MarkdownText";
 import { ConfigCard } from "./ConfigCard";
+import { ContextCard } from "./ContextCard";
 import { HelpCard } from "./HelpCard";
 import { UsageCard } from "./UsageCard";
 import { ToolCallCard } from "./ToolCallCard";
@@ -185,6 +186,8 @@ const ChatItem = memo(
               return <HelpCard target={body.target} error={body.error} />;
             case "usage":
               return <UsageCard report={body.report} />;
+            case "context":
+              return <ContextCard data={body.data} error={body.error} />;
             default:
               if (body !== undefined) {
                 const unhandled: never = body;

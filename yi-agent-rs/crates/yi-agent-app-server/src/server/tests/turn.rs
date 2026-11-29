@@ -609,6 +609,7 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
         std::env::temp_dir(),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     // 上一轮残留的中断(属于 turn-0)必须被忽略。
@@ -737,6 +738,7 @@ async fn set_preserve_thinking_false_strips_the_shared_session() {
         None,
         &std::env::temp_dir(),
         &mut Default::default(),
+        None,
     )
     .await
     .0;
@@ -848,6 +850,7 @@ async fn set_preserve_thinking_true_leaves_the_shared_session_untouched() {
         None,
         &std::env::temp_dir(),
         &mut Default::default(),
+        None,
     )
     .await
     .0;
@@ -997,6 +1000,7 @@ async fn toggling_preserve_off_persists_a_stripped_transcript() {
         None,
         &std::env::temp_dir(),
         &mut Default::default(),
+        None,
     )
     .await
     .0;
@@ -1281,6 +1285,7 @@ async fn driver_uses_unique_item_ids_across_turns() {
         std::env::temp_dir(),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     let mut client_r = BufReader::new(client_r);
@@ -1557,6 +1562,7 @@ async fn approval_request_survives_a_full_outbound_queue() {
         std::env::temp_dir(),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     // 灌满队列:模拟逐字流把 256 格填满。此刻**故意不读**。
@@ -1664,6 +1670,7 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
         std::env::temp_dir(),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     prompt_tx
@@ -2420,6 +2427,7 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
         std::env::temp_dir(),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     prompt_tx
@@ -4402,6 +4410,7 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
         mcp_workdir.clone(),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     // ---- 本轮:模型调用 mcp_reload → 写盘 + 探测(这里直接做等价动作) ----

@@ -17,6 +17,7 @@ describe("slash command catalog", () => {
       "fork",
       "config",
       "usage",
+      "context",
       "help",
       "side",
       "back",
@@ -68,7 +69,7 @@ describe("slash command catalog", () => {
   });
 
   it("filters by prefix, not fuzzy match", () => {
-    expect(filterCommands("co").map((c) => c.name)).toEqual(["compact", "config"]);
+    expect(filterCommands("co").map((c) => c.name)).toEqual(["compact", "config", "context"]);
     expect(filterCommands("us").map((c) => c.name)).toEqual(["usage"]);
     expect(filterCommands("xyz")).toEqual([]);
   });
@@ -128,7 +129,7 @@ describe("help groups", () => {
 // 去掉安全白名单或把未知命令默认放行时，这组测试必须失败。
 describe("mid-turn slash policy", () => {
   it.each([
-    ["help", true], ["usage", true], ["config", true],
+    ["help", true], ["usage", true], ["config", true], ["context", true],
     ["clear", false], ["compact", false], ["fork", false], ["nope", false],
   ])("classifies %s as available=%s", (name, available) => {
     expect(canRunSlashDuringTurn(name)).toBe(available);

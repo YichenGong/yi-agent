@@ -67,6 +67,13 @@ export type { SideEffectiveConfigWire } from "./generated/SideEffectiveConfigWir
 export type { AgentChild } from "./generated/AgentChild";
 export type { AgentChildUsage } from "./generated/AgentChildUsage";
 export type { AgentTraceRow } from "./generated/AgentTraceRow";
+// `/context`（spec §4.1、§5.1）。`ThreadContextStatus` 是 `thread/context/read`
+// 的响应，其余四个是它嵌套的列组成桶；都由 ts-rs 从 `protocol.rs` 生成。
+export type { ThreadContextStatus } from "./generated/ThreadContextStatus";
+export type { ContextUsageSourceWire } from "./generated/ContextUsageSourceWire";
+export type { ContextBucketWire } from "./generated/ContextBucketWire";
+export type { AssistantContextBucketWire } from "./generated/AssistantContextBucketWire";
+export type { ContextBreakdownWire } from "./generated/ContextBreakdownWire";
 
 /** `agent/children/list` 的响应。 */
 export interface AgentChildrenListResult {

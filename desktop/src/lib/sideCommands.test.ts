@@ -226,7 +226,7 @@ describe("sideInputPolicy: side view", () => {
   });
 
   it("allows the status commands inside a side", () => {
-    for (const name of ["help", "config", "usage"]) {
+    for (const name of ["help", "config", "usage", "context"]) {
       const decision = sideInputPolicy(base({ view: "side", text: `/${name}` }));
       expect(decision.action).toBe("executeSideCommand");
       expect(decision.command).toMatchObject({ kind: "command", name });

@@ -212,6 +212,8 @@ pub fn run_tui(
     // resume 时的历史回放。空 vec 等价于全新会话。
     replay_cells: Vec<crate::tui::cell::HistoryCell>,
     side_runtime: SideRuntime,
+    // `/context` 的只读快照句柄，由 `main.rs` 与 driver 共享同一实例。
+    context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
 ) -> std::io::Result<()> {
     enable_raw_mode()?;
     // Detect the terminal background BEFORE the alternate screen takes over:
@@ -282,6 +284,7 @@ pub fn run_tui(
         theme,
         &mut title,
         side_runtime,
+        context_inspector.as_ref(),
     );
 
     // Try every cleanup step so a failed write cannot leave the terminal in another mode.
@@ -1373,6 +1376,7 @@ fn run_loop<B: Backend, E: EventSource>(
         theme,
         title,
         SideRuntime::disabled(),
+        None,
     )
 }
 
@@ -1394,6 +1398,8 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     theme: TuiTheme,
     title: &mut crate::tui::title::TitleHandle,
     side_runtime: SideRuntime,
+    // `/context` 的只读快照句柄。`None` 表示宿主没装配（测试、或没有会话）。
+    context_inspector: Option<&std::sync::Arc<yi_agent_core::ContextInspector>>,
 ) -> std::io::Result<usize> {
     // 能力判定必须在拆通道**之前**:`SideRuntime::is_enabled` 是唯一判据,
     // 拆开之后只剩 `Option`,各处很容易把「通道还在」当成「能力还在」。
@@ -2006,6 +2012,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                             workdir: &workdir,
                             mcp: &mcp,
                             config,
+                            context_inspector,
                         },
                         model: ModelContext {
                             model: &session_ui.current_model,
@@ -4350,6 +4357,8 @@ struct RuntimeContext<'a> {
     workdir: &'a std::path::Path,
     mcp: &'a std::sync::Arc<yi_agent_mcp::McpManager>,
     config: &'a TuiConfigSnapshot,
+    /// `/context` 的只读快照句柄；`None` 表示宿主未装配。
+    context_inspector: Option<&'a std::sync::Arc<yi_agent_core::ContextInspector>>,
 }
 
 struct ModelContext<'a> {
@@ -4549,6 +4558,7 @@ fn handle_key(key: KeyEvent, ctx: &mut KeyContext<'_>) -> KeyOutcome {
                             ctx.model.catalog,
                             ctx.model.current_effort,
                             ctx.model.effort_source,
+                            ctx.runtime.context_inspector,
                         );
                     } else {
                         // No command selected (empty filter) — show error
@@ -4652,6 +4662,7 @@ fn handle_key(key: KeyEvent, ctx: &mut KeyContext<'_>) -> KeyOutcome {
                         ctx.model.catalog,
                         ctx.model.current_effort,
                         ctx.model.effort_source,
+                        ctx.runtime.context_inspector,
                     );
                 } else {
                     // Unknown slash command
@@ -5149,6 +5160,8 @@ fn execute_slash_command(
     // `Notice`/`SetReasoningEffort` 后更新（driver 是权威，TUI 只回显）。
     current_effort: Option<&str>,
     effort_source: EffortSource,
+    // `/context` 的只读快照句柄；`None` 时命令只提示「暂无法读取」。
+    context_inspector: Option<&std::sync::Arc<yi_agent_core::ContextInspector>>,
 ) -> KeyOutcome {
     match cmd {
         SlashCommand::Quit => KeyOutcome::Quit,
@@ -5205,6 +5218,45 @@ fn execute_slash_command(
                     );
                 }
                 history.push(HistoryCell::Markdown { text }, width);
+            }
+            KeyOutcome::None
+        }
+        SlashCommand::Context => {
+            // 纯只读：不经过 `SessionCommand`/控制队列，所以 turn 运行中也立即出结果。
+            if args.is_some() {
+                history.push(
+                    HistoryCell::Separator {
+                        label: Some("用法: /context".to_string()),
+                    },
+                    width,
+                );
+            } else if let Some(inspector) = context_inspector {
+                // 只有热更新比例可用时才刷新阈值；比例取不到就保持装配时的值，
+                // 绝不把 `None` 当成「已关闭」写回去。
+                if let Some(live) = &config.live
+                    && let Some(ratio) = live.compact_ratio()
+                {
+                    inspector.update_metadata(|m| {
+                        let threshold = (u64::from(m.context_window) * u64::from(ratio) / 100)
+                            .min(u64::from(u32::MAX))
+                            as u32;
+                        m.compact_ratio = Some(ratio);
+                        m.compact_threshold = (ratio > 0 && threshold > 0).then_some(threshold);
+                    });
+                }
+                // 已知偏差（spec §4.2）：这里不刷新 `system_prompt_tokens`。
+                // 取最新 prompt 要重建 skills catalog，会阻塞 TUI 线程；与本仓
+                // app-server 的决定一致，装配时的估算值保持不变。
+                let status = inspector.snapshot();
+                let text = crate::tui::context::render_context_status(&status);
+                history.push(HistoryCell::Markdown { text }, width);
+            } else {
+                history.push(
+                    HistoryCell::Separator {
+                        label: Some("当前会话暂无法读取上下文状态".to_string()),
+                    },
+                    width,
+                );
             }
             KeyOutcome::None
         }
@@ -8299,6 +8351,7 @@ mod tests {
             TuiTheme::DARK,
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
+            None,
         )
         .unwrap();
 
@@ -8395,6 +8448,7 @@ mod tests {
             TuiTheme::DARK,
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
+            None,
         )
         .unwrap();
 
@@ -8516,6 +8570,7 @@ mod tests {
             TuiTheme::DARK,
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
+            None,
         )
         .unwrap();
 
@@ -8620,6 +8675,7 @@ mod tests {
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx)
                 .with_entry_seed("entry-approval"),
+            None,
         )
         .unwrap();
 
@@ -9094,6 +9150,7 @@ mod tests {
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_events)
                 .with_entry_seed(SIDE_REPAIR_ENTRY),
+            None,
         )
         .unwrap();
 
@@ -9406,6 +9463,7 @@ mod tests {
             TuiTheme::DARK,
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx).with_entry_seed(seeded_entry),
+            None,
         )
         .unwrap();
 
@@ -9750,6 +9808,7 @@ mod tests {
             TuiTheme::DARK,
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
+            None,
         )
         .unwrap();
 
@@ -9880,6 +9939,7 @@ mod tests {
                 &catalog_for_tests(),
                 None,
                 EffortSource::Unset,
+                None,
             );
             let labels = separator_labels(&history);
             assert!(
@@ -11296,8 +11356,11 @@ mod tests {
             "expected 'clear' in popup, got: {text:?}"
         );
         assert!(
-            text.contains("help"),
-            "expected 'help' in popup, got: {text:?}"
+            // 弹窗可见窗口是 8 行（`POPUP_MAX_ROWS - 2`），`/context` 插在
+            // `/config` 之后、`/help` 之前，把 `/help` 挤到折线以下。断言换成
+            // 新命令本身：它同样证明弹窗列出了命令目录。
+            text.contains("context"),
+            "expected 'context' in popup, got: {text:?}"
         );
     }
 
@@ -12610,6 +12673,7 @@ mod tests {
                         workdir: &std::env::temp_dir(),
                         mcp: &yi_agent_mcp::McpManager::empty(),
                         config: &snapshot_for_tests(),
+                        context_inspector: None,
                     },
                     model: ModelContext {
                         model: "test-model",
@@ -12652,6 +12716,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -12711,6 +12776,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -12771,6 +12837,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -12831,6 +12898,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -12888,6 +12956,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -12925,6 +12994,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -12986,6 +13056,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -13050,6 +13121,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -13117,6 +13189,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -13160,6 +13233,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -13246,6 +13320,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -13430,6 +13505,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -13499,6 +13575,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -13542,6 +13619,7 @@ mod tests {
                         workdir: &std::env::temp_dir(),
                         mcp: &yi_agent_mcp::McpManager::empty(),
                         config: &snapshot_for_tests(),
+                        context_inspector: None,
                     },
                     model: ModelContext {
                         model: "test-model",
@@ -13599,6 +13677,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -13676,6 +13755,7 @@ mod tests {
                         workdir: &std::env::temp_dir(),
                         mcp: &yi_agent_mcp::McpManager::empty(),
                         config: &snapshot_for_tests(),
+                        context_inspector: None,
                     },
                     model: ModelContext {
                         model: "test-model",
@@ -13741,6 +13821,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
 
         assert_eq!(outcome, KeyOutcome::None);
@@ -14043,6 +14124,7 @@ mod tests {
             &catalog,
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::EffortChanged(Some("high".into())));
         assert_eq!(
@@ -14072,6 +14154,7 @@ mod tests {
             &catalog,
             Some("high"),
             EffortSource::Session,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::None);
         assert!(control_rx.try_recv().is_err(), "status must send nothing");
@@ -14202,6 +14285,7 @@ mod tests {
             &catalog,
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(
             outcome,
@@ -14233,6 +14317,7 @@ mod tests {
             &catalog,
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::ModelSelected(None));
         assert_eq!(
@@ -14269,6 +14354,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::None);
         let labels = separator_labels(&history);
@@ -14307,6 +14393,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
         let labels = separator_labels(&history);
         assert!(
@@ -14353,6 +14440,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::None);
         let cell = history.cells.last().unwrap();
@@ -14399,6 +14487,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::None);
         let rendered: String = history
@@ -14442,6 +14531,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::None);
         let cell = history.cells.last().unwrap();
@@ -14453,6 +14543,112 @@ mod tests {
                 );
             }
             other => panic!("expected Markdown, got {other:?}"),
+        }
+    }
+
+    // ----- /context slash command tests -----
+
+    fn context_inspector_for_tests() -> std::sync::Arc<yi_agent_core::ContextInspector> {
+        use std::sync::{Arc, Mutex};
+        let session = yi_agent_core::Session::from_messages(vec![]);
+        let metadata = yi_agent_core::ContextMetadata {
+            model: "test-model".into(),
+            context_window: 200_000,
+            context_window_is_default: false,
+            compact_threshold: Some(160_000),
+            compact_ratio: Some(80),
+            request_max_images: None,
+            preserve_thinking: false,
+            system_prompt_tokens: 1_000,
+            ..Default::default()
+        };
+        Arc::new(yi_agent_core::ContextInspector::new(
+            Arc::new(Mutex::new(session)),
+            metadata,
+        ))
+    }
+
+    #[test]
+    fn context_command_renders_markdown_while_running() {
+        let mut history = HistoryState::new();
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+        let mut queued = crate::tui::queued::DeliveredInterjections::new();
+        let inspector = context_inspector_for_tests();
+
+        // 只读命令：turn 运行中也必须立即出结果。
+        let outcome = execute_slash_command(
+            SlashCommand::Context,
+            None,
+            &mut history,
+            80,
+            &CostTracker::default(),
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &std::env::temp_dir(),
+            &mut queued,
+            &yi_agent_mcp::McpManager::empty(),
+            &snapshot_for_tests(),
+            "test-model",
+            None,
+            &catalog_for_tests(),
+            None,
+            EffortSource::Unset,
+            Some(&inspector),
+        );
+
+        assert_eq!(outcome, KeyOutcome::None);
+        match history.cells.last().unwrap() {
+            crate::tui::cell::HistoryCell::Markdown { text } => {
+                assert!(text.contains("上下文状态"), "missing title: {text}");
+                assert!(text.contains("test-model"), "missing model policy: {text}");
+            }
+            other => panic!("expected Markdown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_command_with_args_prints_usage() {
+        let mut history = HistoryState::new();
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+        let mut queued = crate::tui::queued::DeliveredInterjections::new();
+        let inspector = context_inspector_for_tests();
+
+        let outcome = execute_slash_command(
+            SlashCommand::Context,
+            Some("extra".into()),
+            &mut history,
+            80,
+            &CostTracker::default(),
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &std::env::temp_dir(),
+            &mut queued,
+            &yi_agent_mcp::McpManager::empty(),
+            &snapshot_for_tests(),
+            "test-model",
+            None,
+            &catalog_for_tests(),
+            None,
+            EffortSource::Unset,
+            Some(&inspector),
+        );
+
+        assert_eq!(outcome, KeyOutcome::None);
+        match history.cells.last().unwrap() {
+            crate::tui::cell::HistoryCell::Separator { label } => {
+                assert_eq!(label.as_deref(), Some("用法: /context"));
+            }
+            other => panic!("expected Separator, got {other:?}"),
         }
     }
 
@@ -14488,6 +14684,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::None);
         assert!(mcp.master(), "/mcp on must set the master switch");
@@ -14527,6 +14724,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::None);
         // The unknown server must be reported, not silently ignored...
@@ -14575,6 +14773,7 @@ mod tests {
             &catalog_for_tests(),
             None,
             EffortSource::Unset,
+            None,
         );
         assert_eq!(outcome, KeyOutcome::None);
         match history.cells.last().unwrap() {
@@ -14993,6 +15192,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -15064,6 +15264,7 @@ mod tests {
                     workdir: &std::env::temp_dir(),
                     mcp: &yi_agent_mcp::McpManager::empty(),
                     config: &snapshot_for_tests(),
+                    context_inspector: None,
                 },
                 model: ModelContext {
                     model: "test-model",
@@ -15542,6 +15743,7 @@ mod tests {
             &catalog,
             None,
             EffortSource::Unset,
+            None,
         );
 
         assert_eq!(outcome, KeyOutcome::OpenModelWizard);
@@ -15586,6 +15788,7 @@ mod tests {
                 &catalog,
                 None,
                 EffortSource::Unset,
+                None,
             );
             // 三个子命令都不是清单里的名字：既不该被当成 SetModel(None)
             // （那是 `default` 的语义），也不该当成模型名去查。
@@ -16145,6 +16348,7 @@ mod tests {
                         workdir: &workdir,
                         mcp: &mcp,
                         config: &config,
+                        context_inspector: None,
                     },
                     model: ModelContext {
                         model: "test-model",

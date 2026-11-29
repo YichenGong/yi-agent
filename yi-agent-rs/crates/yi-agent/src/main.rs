@@ -2978,6 +2978,16 @@ impl LiveRebuild {
         session: Arc<std::sync::Mutex<yi_agent_core::Session>>,
     ) -> yi_agent_core::Agent {
         self.config.model = effective.model.clone();
+        self.config.compact_threshold = {
+            let window = effective
+                .model_context_length
+                .filter(|&v| v > 0)
+                .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+            let threshold = (u64::from(window) * u64::from(effective.compact_ratio) / 100)
+                .min(u64::from(u32::MAX)) as u32;
+            (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
+        };
+        self.config.request_max_images = effective.model_max_images.map(|n| n as usize);
         self.entry_effort = effective.reasoning_effort.clone();
         self.config.gen_params.reasoning_effort = self
             .session_effort_override
@@ -3099,6 +3109,78 @@ fn publish_side_source(
         effective_config: Some(bindings.effective_config),
     };
     update.commit(source);
+}
+
+/// 从启动时的生效配置与已装配的 `Agent` 构造 `/context` 的元数据快照。
+///
+/// 与 app-server 的 `build_context_metadata` 同一口径：
+/// - `context_window` 取 `cfg.model_context_length`（`> 0` 才认），未声明时用兜底
+///   常量并把 `context_window_is_default` 置真。
+/// - `compact_threshold` 归一化 `Some(0)` → `None`（自动压缩关闭）。
+/// - `system_prompt_tokens` 取装配时写进 `AgentConfig` 的那一份估算。
+fn build_context_metadata(
+    cfg: &yi_agent_runtime::config::RuntimeConfig,
+    agent: &yi_agent_core::Agent,
+) -> yi_agent_core::ContextMetadata {
+    let window = cfg
+        .model_context_length
+        .filter(|&v| v > 0)
+        .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+    let (builtin_tools, mcp_tools) =
+        yi_agent_core::context_status::summarize_tools(&agent.tools().schemas());
+    let agent_cfg = agent.config();
+    yi_agent_core::ContextMetadata {
+        model: agent_cfg.model.clone(),
+        context_window: window,
+        context_window_is_default: cfg.model_context_length.filter(|&v| v > 0).is_none(),
+        compact_threshold: agent_cfg.compact_threshold.filter(|&v| v > 0),
+        compact_ratio: Some(cfg.compact_ratio),
+        request_max_images: agent_cfg.request_max_images.map(|v| v as u32),
+        preserve_thinking: agent_cfg.preserve_thinking,
+        system_prompt_tokens: agent_cfg
+            .system_prompt
+            .as_deref()
+            .map(yi_agent_core::token_estimate::estimate_text_tokens)
+            .unwrap_or(0) as u32,
+        builtin_tools,
+        mcp_tools,
+    }
+}
+
+/// `/model` 成功后刷新「跟随模型」的元数据（窗口 / 阈值 / 比例 / 图片上限）。
+///
+/// `apply_selection` 只改 `AgentConfig.model` 与 effort，不动阈值；那份阈值仍
+/// 是启动时按旧模型算出的，不同步就会让 `/context` 按旧分母报余量。
+fn sync_model_metadata(
+    inspector: &yi_agent_core::ContextInspector,
+    effective: &yi_agent_runtime::config::RuntimeConfig,
+) {
+    let window = effective
+        .model_context_length
+        .filter(|&v| v > 0)
+        .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+    inspector.update_metadata(|m| {
+        m.model = effective.model.clone();
+        m.context_window = window;
+        m.context_window_is_default = effective.model_context_length.filter(|&v| v > 0).is_none();
+        m.compact_threshold = {
+            let threshold = (u64::from(window) * u64::from(effective.compact_ratio) / 100)
+                .min(u64::from(u32::MAX)) as u32;
+            (effective.compact_ratio > 0 && threshold > 0).then_some(threshold)
+        };
+        m.compact_ratio = Some(effective.compact_ratio);
+        m.request_max_images = effective.model_max_images;
+    });
+}
+
+/// MCP 重载 / 刷新成功后，从重建的 agent 重算内置 / MCP 两个工具桶。
+fn sync_tool_buckets(inspector: &yi_agent_core::ContextInspector, agent: &yi_agent_core::Agent) {
+    let (builtin_tools, mcp_tools) =
+        yi_agent_core::context_status::summarize_tools(&agent.tools().schemas());
+    inspector.update_metadata(|m| {
+        m.builtin_tools = builtin_tools;
+        m.mcp_tools = mcp_tools;
+    });
 }
 
 /// 启动时发布的旁支来源。
@@ -3448,6 +3530,23 @@ fn run_tui_agent(
         let side_publisher_for_driver = side_publisher.as_ref().cloned();
         // 主 driver 也需要一个命令端:clear 前要建立父变更屏障。
         let side_commands_for_driver = side_publisher.as_ref().and(side_commands_tx_for_driver);
+
+        // `/context`：会话句柄与只读快照句柄必须在 spawn **之前**建好——driver 在
+        // 任务内填充元数据（它才拿得到装配好的 agent），TUI 在任务外读同一份 `Arc`。
+        // 初始元数据留空，任务内首帧装配后立刻用真实值覆盖。
+        let context_session = {
+            let mut seeded = yi_agent_core::Session::from_messages(initial_messages.clone());
+            seed_session_usage(&mut seeded, initial_usage);
+            Arc::new(std::sync::Mutex::new(seeded))
+        };
+        let context_inspector = Arc::new(yi_agent_core::ContextInspector::new(
+            Arc::clone(&context_session),
+            yi_agent_core::ContextMetadata::default(),
+        ));
+        let context_inspector_for_driver = Arc::clone(&context_inspector);
+        // `config` 之后会被移进别处；元数据只读它的两个静态字段，先克隆一份。
+        let context_cfg = config.clone();
+
         let driver = tokio::spawn(async move {
             let mut root_activated = false;
             let mut lease_lost_reported = false;
@@ -3466,9 +3565,9 @@ fn run_tui_agent(
             // session 必须在首次构造时就存在，且要跨 rebuild 存活——子 agent
             // 的 CallerContext 绑在它上面。resume 时用种子填进去；新会话等价于
             // 原来的空 session，行为零变化。
-            let mut initial = yi_agent_core::Session::from_messages(initial_messages.clone());
-            seed_session_usage(&mut initial, initial_usage);
-            let session_handle = Arc::new(std::sync::Mutex::new(initial));
+            // 会话句柄在 spawn 之前已建好并种入历史（见上面的 `context_session`），
+            // 这里只取同一个 `Arc`：driver 的重建与 TUI 的 `/context` 读同一份。
+            let session_handle = Arc::clone(&context_session);
             let mut agent = yi_agent_runtime::bootstrap::attach_live_source(
                 yi_agent_core::Agent::new(
                     Arc::clone(&provider_clone),
@@ -3487,6 +3586,11 @@ fn run_tui_agent(
                 &agent,
                 &driver_workdir,
             );
+
+            // `/context`：把首帧装配出的元数据写进 spawn 之前建好的共享快照句柄。
+            // 后续 `SetModel` / MCP 重载在各自成功分支里就地更新同一份 `Arc`。
+            let real_metadata = build_context_metadata(&context_cfg, &agent);
+            context_inspector_for_driver.update_metadata(|m| *m = real_metadata);
 
             // The TUI has no runtime preference: the local subagent runtime is
             // attached unconditionally, exactly once, before the driver starts
@@ -3890,6 +3994,7 @@ fn run_tui_agent(
                                 &agent,
                                 &driver_workdir,
                             );
+                            sync_tool_buckets(&context_inspector_for_driver, &agent);
                             tracing::info!("MCP config reloaded from disk");
                         }
                         DriverControl::McpRefresh => {
@@ -3910,6 +4015,7 @@ fn run_tui_agent(
                                 &agent,
                                 &driver_workdir,
                             );
+                            sync_tool_buckets(&context_inspector_for_driver, &agent);
                             tracing::info!("MCP tool registry refreshed");
                         }
                         DriverControl::SetModel(display_name) => {
@@ -3944,6 +4050,7 @@ fn run_tui_agent(
                                         &agent,
                                         &driver_workdir,
                                     );
+                                    sync_model_metadata(&context_inspector_for_driver, &effective);
                                     tracing::info!(
                                         model = %effective.model,
                                         ?display_name,
@@ -4281,6 +4388,7 @@ fn run_tui_agent(
                 yi_agent_runtime::models::load_catalog(),
                 replay_cells,
                 side_runtime,
+                Some(Arc::clone(&context_inspector)),
             )
         });
 

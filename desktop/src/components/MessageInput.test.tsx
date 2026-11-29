@@ -532,6 +532,7 @@ describe("MessageInput", () => {
       expect(options.map((o) => o.textContent)).toEqual([
         expect.stringContaining("/compact"),
         expect.stringContaining("/config"),
+        expect.stringContaining("/context"),
       ]);
     });
 

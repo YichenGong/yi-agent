@@ -5,6 +5,7 @@ import {
   type Notification,
   type RetryCause,
   type SubagentTotals,
+  type ThreadContextStatus,
   type TurnStatus,
   type Usage,
   type UsageTotals,
@@ -70,7 +71,8 @@ export interface NoticeItem {
 export type NoticeBody =
   | { kind: "config"; data: Record<string, unknown> | null; error: string | null }
   | { kind: "help"; target: string | null; error: string | null }
-  | { kind: "usage"; report: UsageReport };
+  | { kind: "usage"; report: UsageReport }
+  | { kind: "context"; data: ThreadContextStatus | null; error: string | null };
 
 /**
  * notice 里哪些 kind 渲染成**卡片**（正文不是 `text`）。
@@ -85,6 +87,7 @@ const CARD_KINDS: Record<NoticeBody["kind"], true> = {
   config: true,
   help: true,
   usage: true,
+  context: true,
 };
 
 /** 该 notice 是否渲染成卡片（正文不是 `text`，因此不可搜索）。 */

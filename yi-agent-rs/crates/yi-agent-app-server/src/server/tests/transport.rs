@@ -249,6 +249,7 @@ async fn driver_reports_finished_when_writer_fails() {
         std::env::temp_dir(),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     prompt_tx
@@ -329,6 +330,7 @@ async fn idle_driver_serves_a_session_command_without_a_new_turn() {
         std::env::temp_dir(),
         None,
         None,
+        crate::session::empty_context_inspector(),
     ));
 
     // 没有任何 turn/start:直接投一条 compact,必须在有限时间内拿到回复。
