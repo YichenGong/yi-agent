@@ -55,7 +55,7 @@
 - Create: `desktop/src/lib/kanbanGuide.ts`
 - Create: `desktop/src/lib/kanbanGuide.test.ts`
 
-- [ ] **Step 1: 编写失败的单元测试 `desktop/src/lib/kanbanGuide.test.ts`**
+- [x] **Step 1: 编写失败的单元测试 `desktop/src/lib/kanbanGuide.test.ts`**
 
 ```ts
 import { describe, expect, it } from "vitest";
@@ -195,12 +195,12 @@ describe("kanbanGuide constants", () => {
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd desktop && npx vitest run src/lib/kanbanGuide.test.ts`
 Expected: FAIL，报错找不到 `./kanbanGuide`。
 
-- [ ] **Step 3: 实现 `desktop/src/lib/kanbanGuide.ts`**
+- [x] **Step 3: 实现 `desktop/src/lib/kanbanGuide.ts`**
 
 ```ts
 import type { SkillList } from "./skills";
@@ -294,12 +294,12 @@ export const SUPERPOWERS_INSTALL_PROMPT = [
 ].join("\n");
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd desktop && npx vitest run src/lib/kanbanGuide.test.ts`
 Expected: PASS（全部用例通过）。
 
-- [ ] **Step 5: 提交 Task 1**
+- [x] **Step 5: 提交 Task 1**
 
 ```bash
 git add desktop/src/lib/kanbanGuide.ts desktop/src/lib/kanbanGuide.test.ts
@@ -314,7 +314,7 @@ git commit -m "feat(desktop): add kanban guide storage and superpowers detection
 - Create: `desktop/src/components/KanbanGuideModal.tsx`
 - Create: `desktop/src/components/KanbanGuideModal.test.tsx`
 
-- [ ] **Step 1: 编写失败的组件测试 `desktop/src/components/KanbanGuideModal.test.tsx`**
+- [x] **Step 1: 编写失败的组件测试 `desktop/src/components/KanbanGuideModal.test.tsx`**
 
 ```tsx
 /** @vitest-environment jsdom */
@@ -466,12 +466,12 @@ describe("KanbanGuideModal", () => {
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd desktop && npx vitest run src/components/KanbanGuideModal.test.tsx`
 Expected: FAIL，报错找不到 `./KanbanGuideModal`。
 
-- [ ] **Step 3: 实现 `desktop/src/components/KanbanGuideModal.tsx`**
+- [x] **Step 3: 实现 `desktop/src/components/KanbanGuideModal.tsx`**
 
 实现要点（严格遵循 spec §3.3）：
 - Props:
@@ -496,12 +496,12 @@ Expected: FAIL，报错找不到 `./KanbanGuideModal`。
 - 第 3 步：Superpowers 检测卡片（`checking` / `installed` / `missing` / `error` 四态、主按钮「一键安装 Superpowers」/ 次要按钮「重新安装 / 更新」、提交中禁用「正在启动安装会话…」、失败内联 `role="alert"` 报错）+ `<details>` 手动安装命令与复制按钮 + 三步快速上手清单。
 - 底部操作栏：左侧 `${step + 1} / 3`，右侧「上一步」（`step > 0`）+「下一步」（`step < 2`）或「开始使用」（`step === 2`，触发 `onClose`）。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd desktop && npx vitest run src/components/KanbanGuideModal.test.tsx`
 Expected: PASS。
 
-- [ ] **Step 5: 提交 Task 2**
+- [x] **Step 5: 提交 Task 2**
 
 ```bash
 git add desktop/src/components/KanbanGuideModal.tsx desktop/src/components/KanbanGuideModal.test.tsx
@@ -516,7 +516,7 @@ git commit -m "feat(desktop): add 3-step visual KanbanGuideModal component"
 - Modify: `desktop/src/components/ProjectKanban.tsx`
 - Modify: `desktop/src/components/ProjectKanban.test.tsx`
 
-- [ ] **Step 1: 在 `desktop/src/components/ProjectKanban.test.tsx` 追加失败测试**
+- [x] **Step 1: 在 `desktop/src/components/ProjectKanban.test.tsx` 追加失败测试**
 
 在 `describe("ProjectKanban", ...)` 末尾追加：
 ```tsx
@@ -557,12 +557,12 @@ git commit -m "feat(desktop): add 3-step visual KanbanGuideModal component"
   });
 ```
 
-- [ ] **Step 2: 运行测试确认新用例失败**
+- [x] **Step 2: 运行测试确认新用例失败**
 
 Run: `cd desktop && npx vitest run src/components/ProjectKanban.test.tsx`
 Expected: 新加 2 个用例 FAIL，旧用例 PASS。
 
-- [ ] **Step 3: 修改 `desktop/src/components/ProjectKanban.tsx`**
+- [x] **Step 3: 修改 `desktop/src/components/ProjectKanban.tsx`**
 
 1. 在 `ProjectKanban` props 中新增可选 `onOpenGuide?: () => void;`。
 2. 在顶栏右侧（`<span>{cards.length} 张卡</span>` 旁），当 `onOpenGuide` 存在时渲染：
@@ -590,12 +590,12 @@ Expected: 新加 2 个用例 FAIL，旧用例 PASS。
    )}
    ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `cd desktop && npx vitest run src/components/ProjectKanban.test.tsx`
 Expected: PASS。
 
-- [ ] **Step 5: 提交 Task 3**
+- [x] **Step 5: 提交 Task 3**
 
 ```bash
 git add desktop/src/components/ProjectKanban.tsx desktop/src/components/ProjectKanban.test.tsx
@@ -613,12 +613,12 @@ git commit -m "feat(desktop): add guide entry buttons to ProjectKanban header an
 **Files:**
 - Modify: `desktop/src/App.tsx`
 
-- [ ] **Step 1: 落接线实现**
+- [x] **Step 1: 落接线实现**
 
 按下面 Step 4 的 9 条改动实现。实现完只需确认 `cd desktop && npx tsc --noEmit`
 （或 `npm run build` 前的 `tsc`）通过；集成测试由 Task 5 编写。
 
-- [ ] **Step 2: 提交 Task 4**
+- [x] **Step 2: 提交 Task 4**
 
 ```bash
 git add desktop/src/App.tsx
@@ -723,7 +723,7 @@ git commit -m "feat(desktop): wire KanbanGuideModal first-run triggers and one-c
 - 「添加看板」入口是右键分组头菜单：`openGroupMenu("/proj")` + `screen.getByText("添加看板")`（参考同 `describe` 里既有用例）。
 - 发送断言看 `clients[0].requests`：`{ method: "thread/start", params }` 与 `{ method: "turn/start", params }`。`turn/start` 的 `params` 结构请按 `send` 实际构造方式断言 `thread_id` 与消息正文（正文在 `send` 里拼进 `turn/start` 的入参，请读一遍 `send` 确认字段名，例如 `input` / `text`）。
 
-- [ ] **Step 1: 追加 4 个集成测试**
+- [x] **Step 1: 追加 4 个集成测试**
 
 1. `首次点「添加看板」成功后自动打开项目看板并弹出新手引导`：
    - 清理 `KANBAN_GUIDE_STORAGE_KEY`；
@@ -742,17 +742,17 @@ git commit -m "feat(desktop): wire KanbanGuideModal first-run triggers and one-c
    - 打开引导 → 切到「准备与上手」→ 点击「一键安装 Superpowers」；
    - 断言弹窗关闭、看板退出（`关闭看板` 按钮消失 / `项目卡` 消失）、发出了 `thread/start`（`params.cwd === "/proj"`）与 `turn/start`（`params.thread_id` 等于新会话 ID，正文包含 `SUPERPOWERS_INSTALL_PROMPT` 的关键片段如 `https://github.com/obra/superpowers.git`）。
 
-- [ ] **Step 2: 运行新增集成测试确认通过**
+- [x] **Step 2: 运行新增集成测试确认通过**
 
 Run: `cd desktop && npx vitest run src/App.test.tsx -t "新手引导|一键安装 Superpowers"`
 Expected: PASS。
 
-- [ ] **Step 3: 运行整个 `App.test.tsx` 确认无回归**
+- [x] **Step 3: 运行整个 `App.test.tsx` 确认无回归**
 
 Run: `cd desktop && npx vitest run src/App.test.tsx`
 Expected: PASS（新增 4 条与全部既有用例均通过）。
 
-- [ ] **Step 4: 提交 Task 5**
+- [x] **Step 4: 提交 Task 5**
 
 ```bash
 git add desktop/src/App.test.tsx
@@ -768,7 +768,7 @@ git commit -m "test(desktop): cover kanban guide first-run, replay entry and one
 - Modify: `README.md`
 - Modify: `docs/guide.md`
 
-- [ ] **Step 1: 编写 `docs/kanban-guide.md`**
+- [x] **Step 1: 编写 `docs/kanban-guide.md`**
 
 按 spec §3.4.1 编写完整面向用户的中文文档，包含：
 1. 什么是项目看板 & 设计理念（含 Mermaid 双轨流程图：`graph LR` 展示前台对话对齐 spec/plan → 入队交接 → 后台独立 worktree 编码/验证 → 串行合并队列 → `main`）。
@@ -785,13 +785,13 @@ git commit -m "test(desktop): cover kanban guide first-run, replay entry and one
 - CLI 速查表的子命令名必须是 `superpowers-kanban` 真实存在的：`add` / `add-prequeued` / `promote` / `merge-request` / `merge-finish` / `merge-cancel` / `done` / `list` / `on` / `off` / `archive`。计划里旧写法 `pre-queue` / `merge` / `settle` 是口语别名，**表格里要写真实命令名**，口语别名可放在「你可以直接对 AI 说」一栏。
 - 面向终端用户，不写内部实现细节（RPC 名、文件函数名）；章节结构与 spec §3.4.1 一致。
 
-- [ ] **Step 2: 更新 `README.md` 与 `docs/guide.md`**
+- [x] **Step 2: 更新 `README.md` 与 `docs/guide.md`**
 
 - `README.md`：在「配合 superpowers 使用」小节末尾增加一行：
   `装好 superpowers 后，可以配合项目看板把 spec + plan 交给后台自动开发与串行合入，详见 [看板使用指南](docs/kanban-guide.md)。`
 - `docs/guide.md`：新增「## 项目看板（Superpowers Kanban）」小节，简述核心工作流、Superpowers 前置依赖与桌面端引导入口，链接到 `[看板使用指南](kanban-guide.md)`。放在「远程连接（实验性）」之前或之后均可，保持与相邻小节同级（`##`）。
 
-- [ ] **Step 3: 提交 Task 6**
+- [x] **Step 3: 提交 Task 6**
 
 ```bash
 git add docs/kanban-guide.md README.md docs/guide.md
@@ -805,26 +805,26 @@ git commit -m "docs: add kanban user guide and link from README and guide"
 **Files:**
 - No code changes unless verification reveals an issue.
 
-- [ ] **Step 1: 运行桌面端全量单元测试**
+- [x] **Step 1: 运行桌面端全量单元测试**
 
 Run: `cd desktop && npm test`
 Expected: 全部测试文件 PASS。
 
-- [ ] **Step 2: 运行桌面端 TypeScript 检查与生产构建**
+- [x] **Step 2: 运行桌面端 TypeScript 检查与生产构建**
 
 Run: `cd desktop && npm run build`
 Expected: `tsc && vite build` 退出码 0，无类型或打包错误。
 
-- [ ] **Step 3: 视觉自检（`ui-screenshot`）**
+- [x] **Step 3: 视觉自检（`ui-screenshot`）**
 
 弹窗是固定宽度组件（`max-w-[40rem]`），fixture 见 `.yi-agent/skills/ui-screenshot/SKILL.md`。
 若该 skill 没有现成 fixture 覆盖 `KanbanGuideModal`，**不要**临时造页面，改为在报告中说明「无 fixture，视觉自检由人工在桌面端验收」，并在实现里核对所有颜色只用语义 token（`grep -n "bg-\[#\|text-\[#\|border-\[#\|#[0-9a-f]\{6\}" desktop/src/components/KanbanGuideModal.tsx` 应为空）。
 
-- [ ] **Step 4: 检查 git 状态与变更范围**
+- [x] **Step 4: 检查 git 状态与变更范围**
 
 Run: `git status -sb && git diff --stat main...HEAD`
 Expected: 仅包含本计划列出的前端与文档文件，无多余调试产物，无任何 Rust / 协议文件改动。
 
-- [ ] **Step 5: 同步项目进度记录（如适用）**
+- [x] **Step 5: 同步项目进度记录（如适用）**
 
 `docs/project-management/desktop.md` 若有看板引导相关条目，按完成情况打 `[x]`；无对应条目则不改（不要凭空新增）。此步不单独提交，随 Task 7 的验证结论一起提交或直接并入上一次 commit。
