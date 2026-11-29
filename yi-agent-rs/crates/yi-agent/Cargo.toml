@@ -25,6 +25,10 @@ yi-agent-app-server = { workspace = true }
 yi-agent-relay = { workspace = true }
 yi-agent-subagent = { workspace = true }
 yi-agent-supervisors = { path = "../yi-agent-supervisors" }
+# `yi-agent kanban <verb>` is dispatched straight to this crate's library entry
+# point (`cli::run_from_args`) before tracing and managed-context install, so the
+# board CLI shares the single shipped binary instead of a second one.
+yi-agent-kanban-runner = { path = "../yi-agent-kanban-runner" }
 
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -83,6 +87,12 @@ libc = "0.2"
 proptest = { workspace = true }
 toml = "0.8"
 regex = "1"
+# Migrated from `yi-agent-kanban-runner/tests/`: the daemon liveness suite drives
+# the real `yi-agent kanban run` process, so it needs the board crates' state,
+# socket and status-stub helpers.
+yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
+yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
+chrono = { workspace = true }
 
 [features]
 default = []
