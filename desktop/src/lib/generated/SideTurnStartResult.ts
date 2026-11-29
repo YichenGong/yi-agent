@@ -3,4 +3,4 @@
 /**
  * `side/turnStart` 的响应。
  */
-export type SideTurnStartResult = { turn_id: string, };
+export type SideTurnStartResult = { side_id: string, turn_id: string, };

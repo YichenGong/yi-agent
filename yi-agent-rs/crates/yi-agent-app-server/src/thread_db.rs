@@ -37,38 +37,9 @@ pub(crate) struct TranscriptScan {
     pub tail_items: Vec<Item>,
 }
 
-/// Cheap SQLite-side identity, used by `side_cold` to detect a parent that
-/// changed while its snapshot was being assembled.
-///
-/// After lazy migration `<id>.jsonl` no longer exists, so a purely file-based
-/// stamp would report "unchanged" on every retry for exactly the threads this
-/// design is about. `(COUNT(*), MAX(seq), length(messages_json))` moves on any
-/// item append, truncate, clear, or context rewrite — all without reading or
-/// decoding a single payload. `length()` is a scalar over the stored blob, so
-/// this stays cheap; it deliberately does **not** hash and re-serialize it.
-pub(crate) fn db_fingerprint(conn: &Connection, thread_id: &str) -> io::Result<(u64, i64, i64)> {
-    let (count, max_seq): (i64, Option<i64>) = conn
-        .query_row(
-            "SELECT COUNT(*), MAX(seq) FROM thread_items WHERE thread_id = ?1",
-            params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(db_err)?;
-    let ctx_len: i64 = conn
-        .query_row(
-            "SELECT COALESCE(length(messages_json), -1) FROM thread_context WHERE thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err)?
-        .unwrap_or(-1);
-    Ok((count.max(0) as u64, max_seq.unwrap_or(0), ctx_len))
-}
-
 /// Open an existing database strictly read-only.
 ///
-/// `Ok(None)` when the file does not exist: `side_cold` and `lead_index` are
+/// `Ok(None)` when the file does not exist: the side parent resolver and `lead_index` are
 /// read-only observers, and a cold read of an untouched workspace must not
 /// create `threads.db`. Never runs the `CREATE TABLE` batch — a schema that
 /// predates a column has to surface as an error, not be silently "repaired".

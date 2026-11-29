@@ -105,10 +105,9 @@ async fn agent_factory_failure_returns_internal_error() {
             // 旁支宿主资源必须落在隔离目录:空 remote_dir + None 会让 serve()
             // 把 side-conversations/ 建到当前工作目录(源码树)。
             live_side_parents: None,
-            side_registry: Some(crate::server::tests::test_side_registry(
-                index_dir.path(),
-                None,
-            )),
+            // 这些用例不碰旁支:桥接由 `serve()` 按生产路径自建。但活父表必须
+            // 注入,否则解析器看到的不是本进程发布的那一张。
+            side_bridge: None,
             theme: test_theme(),
             git_diff: crate::git_diff_tool::GitDiffHandle::new(),
             view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),

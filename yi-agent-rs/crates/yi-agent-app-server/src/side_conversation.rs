@@ -1,37 +1,105 @@
-//! Host-side assembly of side-conversation sources.
+//! Host-side assembly of side-conversation sources and the RPC bridge.
 //!
 //! The runtime crate owns the *rules* (what a side may inherit, what it may
-//! read). This module owns the host's half: where a parent's state actually
-//! lives in this process (a live driver, or a strict cold read of its files) and
-//! how to turn either into an [`EffectiveSideSource`].
+//! read, one side per parent, the memory quota, the honest close) and the single
+//! lifecycle state machine ([`yi_agent_runtime::side_conversation::SideManager`]).
+//! This module owns the host's half:
+//!
+//! - [`live_parents`] — the parents this process is actively driving, so a side
+//!   inherits the **running** history and provider rather than the last flush;
+//! - [`source`] — turning a parent thread id into an `EffectiveSideSource`,
+//!   preferring the live publisher and falling back to a strict read-only load of
+//!   the persisted thread (inside `spawn_blocking`, never on a Tokio worker);
+//! - [`bridge`] — the thin adapter that exposes the four RPCs and maps the
+//!   manager's events to three **directed** notifications on the owner connection.
 //!
 //! Kept separate from the runtime so the shared crate never has to know about
 //! `ThreadStore`, `Item`, or the app-server's persisted wire types.
 
-pub mod lifecycle;
+pub mod bridge;
 pub mod live_parents;
-pub mod registry;
-pub mod replay;
 pub mod source;
-pub mod tickets;
 
-pub use live_parents::{LiveParentSource, LiveSideParents, live_roots};
-pub use registry::{
-    ClosedSide, ParentChangeGuard, SIDE_TOMBSTONE_TTL, SIDE_TOMBSTONES, SideEffectiveConfig,
-    SideRegistry, SideSnapshot, SideSummary,
-};
-pub use replay::{
-    Page, ReplayBaseline, ReplayStore, SIDE_ENVELOPE_BUDGET_BYTES, SIDE_ITEM_FLUSH_INTERVAL,
-    SIDE_PAGE_BUDGET_BYTES, SIDE_PAGE_CONTROL_RESERVE, SIDE_SNAPSHOT_BYTES,
-    SIDE_TOKEN_ABSOLUTE_TTL, SIDE_TOKEN_IDLE_TTL, SIDE_TOKENS_PER_CONNECTION, SIDE_TOKENS_PER_HOST,
-    SharedReplayStore, SidePublishedUpdate, encode_side_envelope, log_page, next_seq,
-    shared_replay_store, wire_item,
-};
+pub use bridge::{SIDE_CLOSED_NOTIFY_BUDGET, SideAppBridge};
+pub use live_parents::{LiveParentSource, LiveSideParents};
 pub use source::{
-    ColdParent, SIDE_COLD_ATTEMPTS, SideParentResolver, SideResolverFactory, ThreadStoreResolver,
-    WorkspaceResolver, assemble_cold_source, read_cold_parent, source_from_live_agent,
+    ParentResolver, SideParentResolver, SideResolverFactory, ThreadStoreResolver,
+    WorkspaceResolver, assemble_cold_source, cold_source_from_loaded, source_from_live_agent,
 };
-pub use tickets::{
-    CLOSED_TICKET_TTL, ENTRY_TICKET_TTL, ENTRY_TICKETS_PER_HOST, ENTRY_TICKETS_PER_PARENT,
-    EntryTarget, EntryTickets, ExitReceipt, ExitState, SideGeneration,
+
+use yi_agent_runtime::side_conversation::{
+    SideError, SideErrorReason, SideItem, SideItemContent, SideResult, SideToolStatus,
 };
+
+/// A runtime transcript item rendered as the persisted wire [`Item`].
+///
+/// This is the only translation between the runtime's `SideItem` and the
+/// protocol's `Item`; both `side/itemUpdated` and the open result go through it so
+/// a client cannot observe two different shapes for the same item.
+///
+/// An oversized item is a real error: silently dropping it would leave the client
+/// with a hole it cannot distinguish from a frame it missed, and the runtime
+/// already caps single items near this size so this only fires on a genuine
+/// contract violation.
+pub fn wire_item(item: &SideItem) -> SideResult<crate::protocol::Item> {
+    use crate::protocol::Item;
+    let wire = match &item.content {
+        SideItemContent::UserMessage { text } => Item::UserMessage {
+            id: item.id.clone(),
+            text: text.clone(),
+            attachments: Vec::new(),
+            images: Vec::new(),
+        },
+        SideItemContent::AgentMessage { text } => Item::AgentMessage {
+            id: item.id.clone(),
+            text: text.clone(),
+        },
+        SideItemContent::Thinking { text, redacted } => Item::Thinking {
+            id: item.id.clone(),
+            text: text.clone(),
+            redacted: *redacted,
+        },
+        SideItemContent::ToolCall {
+            call_id,
+            name,
+            input,
+            result,
+            status,
+            ..
+        } => Item::ToolCall {
+            id: item.id.clone(),
+            call_id: call_id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+            status: match status {
+                SideToolStatus::Running => crate::protocol::ToolStatus::Running,
+                SideToolStatus::Completed => crate::protocol::ToolStatus::Completed,
+                SideToolStatus::Failed => crate::protocol::ToolStatus::Failed,
+            },
+            result: result.clone(),
+            images: Vec::new(),
+            truncated: false,
+        },
+        // The truncation note was already charged to the budget when the item was
+        // built; only a fixed prefix is added here.
+        SideItemContent::Notice { text } => Item::AgentMessage {
+            id: item.id.clone(),
+            text: format!("提示：{text}"),
+        },
+    };
+    let size = serde_json::to_vec(&wire)
+        .map_err(|error| {
+            SideError::new(
+                SideErrorReason::SnapshotTooLarge,
+                format!("旁支条目无法序列化：{error}"),
+            )
+        })?
+        .len();
+    if size > yi_agent_runtime::side_conversation::SIDE_TRANSCRIPT_MAX_ITEM_BYTES {
+        return Err(SideError::new(
+            SideErrorReason::SnapshotTooLarge,
+            format!("旁支条目超过单条上限：{size} 字节"),
+        ));
+    }
+    Ok(wire)
+}

@@ -352,13 +352,16 @@ pub(crate) struct RuntimeAttachments {
     /// 实例状态根（`remote.json` / `remote-status.json` 所在目录）。可注入的
     /// 理由同 `resident_dir`：手机端项目清单必须能在测试里读隔离 tempdir。
     pub(crate) remote_dir: PathBuf,
-    /// 旁支注册表。`None` = 生产路径,由 `serve()` 按本进程的实例家目录自建;
-    /// 测试注入一份带替身 resolver 的实例,于是旁支 RPC 不必依赖真实项目目录。
+    /// 旁支桥接。`None` = 生产路径,由 `serve()` 自建(用本进程的活父表 +
+    /// 工作区索引拼出 resolver);测试注入一份带替身 resolver 的实例,于是旁支
+    /// RPC 不必依赖真实项目目录,且测试能直接读 `manager().available_sides()`
+    /// 断言配额归还。
     ///
-    /// 为什么是 Option 而不是必填:`SideRegistry::new` 要 `SideHostResources`
-    /// (会真的在 `side-conversations/` 下建目录并取 flock),让每个装配点自己
-    /// 构造就等于每个测试都在真实实例根里留垃圾。生产只有一个构造点。
-    pub(crate) side_registry: Option<Arc<crate::side_conversation::SideRegistry>>,
+    /// **注入者必须用主循环同一个 `hub` 构建它**:定向通知是 `hub.reply` 到具体
+    /// 连接,自造一个 hub 的通知谁都收不到。同一条约束也适用于
+    /// `live_side_parents`——桥接内 resolver 读的表必须与 `LiveParentSource`
+    /// 写入的是同一张。
+    pub(crate) side_bridge: Option<Arc<crate::side_conversation::SideAppBridge>>,
     /// 本进程正在驱动的父会话表（旁问来源）。`None` = 生产路径，由 `serve()`
     /// 自建一份；测试注入时能直接观察「发布 / 刷新 / 退出摘除」的可见效果，
     /// 而不是靠间接推断。

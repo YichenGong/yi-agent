@@ -115,6 +115,20 @@ pub(crate) async fn handle(
                 write_response(state.hub, state.client, ok_response(id, payload)).await?;
                 return Ok(Flow::Continue);
             }
+            // 旁支父屏障:在真正拆除父会话之前先拿到它。它会先把该父下的活旁支
+            // 排空销毁、把父槽位置为 `ParentChanging`(阻断并发的 `side/open`),
+            // 并且只有删除成功后 `commit()` 才解除。删除失败(任一早返回)时
+            // guard 随作用域 Drop,自动回滚——父会话仍可再开旁支。
+            let side_guard = state
+                .side_bridge
+                .begin_parent_change(
+                    &thread_id,
+                    yi_agent_runtime::side_conversation::CloseReason::ParentDeleted,
+                )
+                .await;
+            // 活跃父句柄也必须摘掉:否则父删除后,后续旁支解析仍会命中那张
+            // 内存表,读到一个已经不存在的会话。
+            state.live_side_parents.map(|live| live.remove(&thread_id));
             if force {
                 // force 下真的回收子代理（既有语义）。
                 match cancel_thread_children(state.runtimes, state.threads, &thread_id, true) {
@@ -268,6 +282,8 @@ pub(crate) async fn handle(
                 Some(worktree) => json!({ "worktree": worktree }),
                 None => json!({}),
             };
+            // 拆除已成功:解除父屏障,允许该父(同样是这个 id,若重新创建)再开旁支。
+            side_guard.commit();
             write_response(state.hub, state.client, ok_response(id, body)).await?;
             // 真正删掉了才广播。本臂此前有五类早返回（scope / 缺 threadId /
             // 未知会话 / `needs_confirmation` / 中断或删盘失败），它们都走不到这里
@@ -409,6 +425,17 @@ pub(crate) async fn handle(
                 .await?;
                 return Ok(Flow::Continue);
             }
+            // 旁支父屏障:清空会抹掉父历史,正在跑的旁支必须随之销毁,且清空期间
+            // 不得有新的 `side/open` 读到半清空的历史。拒绝路径(未知会话 /
+            // 运行中)在 guard 之前,故 guard 只保护真正的清空动作。
+            let side_guard = state
+                .side_bridge
+                .begin_parent_change(
+                    &thread_id,
+                    yi_agent_runtime::side_conversation::CloseReason::ParentCleared,
+                )
+                .await;
+            state.live_side_parents.map(|live| live.remove(&thread_id));
             let (reply_tx, reply_rx) = oneshot::channel();
             if session
                 .session_tx
@@ -426,6 +453,7 @@ pub(crate) async fn handle(
             }
             match reply_rx.await {
                 Ok(Ok(())) => {
+                    side_guard.commit();
                     write_response(state.hub, state.client, ok_response(id, json!({}))).await?
                 }
                 Ok(Err(message)) => {

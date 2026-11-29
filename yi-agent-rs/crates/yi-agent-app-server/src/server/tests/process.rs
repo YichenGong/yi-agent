@@ -1239,8 +1239,13 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let (turn_tx, mut turn_rx) = mpsc::channel(1);
         let mut pending_lead_replies = HashMap::new();
         let mut side_tasks = tokio::task::JoinSet::new();
-        let side_replay = crate::side_conversation::shared_replay_store();
-        let side_registry = test_side_registry(dir.path(), None);
+        let side_live = Arc::new(crate::side_conversation::LiveSideParents::new());
+        let side_bridge = crate::server::tests::test_side_bridge(
+            &hub,
+            &side_live,
+            Arc::new(crate::server::tests::StubSideResolver { gate: None }),
+            dir.path(),
+        );
         let probes = crate::model_rpc::ProbeRegistry::default();
         let workspaces = Arc::new(WorkspaceIndex::new(dir.path().join("workspaces.json")));
         let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
@@ -1329,9 +1334,8 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 lead_agent_enabled: false,
                 side_gate: &side_gate,
                 kanban_gate: &kanban_gate,
-                side_registry: &side_registry,
+                side_bridge: &side_bridge,
                 side_tasks: &mut side_tasks,
-                side_replay: &side_replay,
                 remote_dir: &projects,
                 relay_url: None,
                 // 静态装配：这些用例不观察热更新。

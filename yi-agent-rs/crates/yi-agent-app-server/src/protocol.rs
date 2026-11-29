@@ -236,16 +236,14 @@ impl RpcError {
             R::SnapshotTooLarge => -32034,
             R::SourceChanged => -32035,
             R::SideClosing => -32036,
-            R::CloseConflict => -32037,
-            R::SnapshotExpired => -32038,
-            R::SideCreating => -32039,
-            R::EntryExpired => -32044,
-            R::EntryLimit => -32045,
-            R::EntryMismatch => -32046,
-            R::RequestLimit => -32040,
-            R::ResourceLimit => -32041,
-            R::Cancelled => -32042,
+            R::SideCreating => -32037,
+            R::NotOwner => -32038,
+            R::SideBusy => -32039,
+            R::ParentChanging => -32040,
+            R::RequestLimit => -32041,
+            R::ResourceLimit => -32042,
             R::TurnFailed => -32043,
+            R::Cancelled => -32044,
             R::InvalidParams => -32602,
             R::TurnInProgress => -32012,
             R::InsufficientScope => -32014,
@@ -371,73 +369,33 @@ pub enum Notification {
         #[ts(type = "number")]
         last_completed_at: i64,
     },
-    /// 旁支的状态修订已发布(spec §8.2)。
-    ///
-    /// `seq` 是**这一条 side generation 内**的单调修订号,每个已发布修订恰好
-    /// 一帧。客户端据此排序与去重,不拿 token 数或 item 序号代替。
-    ///
-    /// 订阅过滤键是**父** threadId(负载里另有 sideId):桌面 Feed::All 直接收到,
-    /// 手机把当前父 pin 在既有订阅窗口里,不额外占名额。
-    #[serde(rename = "side/changed")]
-    SideChanged {
-        parent_thread_id: String,
-        side_id: String,
-        #[ts(type = "number")]
-        generation: u64,
-        #[ts(type = "number")]
-        seq: u64,
-        summary: SideSummaryWire,
-    },
     /// 某个旁支 item 的当前完整版本(幂等 upsert,不是文本增量)。
     ///
-    /// 客户端按 `item.id` 整体替换;重复收到同一版本是 no-op,不会追加重复文本。
-    /// 丢帧**不能**被当成增量成功——缺号要全量对账。
+    /// **只定向发给打开它的那条连接**(`BroadcastHub::reply`),不经过
+    /// `broadcast_for` / `thread/subscribe`:旁支是单端私有会话,另一条连接
+    /// 看不到它、也不该被它的帧污染订阅窗口。
     #[serde(rename = "side/itemUpdated")]
     SideItemUpdated {
-        parent_thread_id: String,
-        side_id: String,
-        #[ts(type = "number")]
-        generation: u64,
-        #[ts(type = "number")]
-        seq: u64,
-        turn_id: String,
-        item: Item,
+        #[serde(flatten)]
+        payload: SideItemUpdatedNotification,
     },
     /// 一轮旁支对话真正结束,带最终状态、错误与累计用量。
     ///
-    /// 发布顺序是契约:先 flush 该轮所有 item 更新,再发本帧,最后才允许下一轮
-    /// 受理。客户端据此把 `running` 复位并开放下一次发送。
+    /// 与 `side/itemUpdated` 同路定向投递。它**不**在关闭后补发:排空的回合
+    /// 不会产生本帧。
     #[serde(rename = "side/turnCompleted")]
     SideTurnCompleted {
-        parent_thread_id: String,
-        side_id: String,
-        #[ts(type = "number")]
-        generation: u64,
-        #[ts(type = "number")]
-        seq: u64,
-        turn_id: String,
-        status: SideStatusWire,
-        /// 该轮的失败原因(稳定 reason 串),成功时为 `None`。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-        usage: SideUsageWire,
+        #[serde(flatten)]
+        payload: SideTurnCompletedNotification,
     },
     /// 旁支已关闭,**终态**。
     ///
-    /// 收到它就丢弃该 generation 的本地内容与在途分页,即使前序有缺号也不等待
-    /// 已经不存在的快照。普通更新不得复活已关闭的 generation。
+    /// 定向投递,且投递本身套 `SIDE_CLOSED_NOTIFY_BUDGET` 超时:连接已死时
+    /// 不能因为这一帧把资源释放拖住。收到它就丢弃该 side 的本地内容。
     #[serde(rename = "side/closed")]
     SideClosed {
-        parent_thread_id: String,
-        side_id: String,
-        #[ts(type = "number")]
-        generation: u64,
-        #[ts(type = "number")]
-        seq: u64,
-        /// `CloseReason::as_str()` 的稳定串。
-        reason: String,
+        #[serde(flatten)]
+        payload: SideClosedNotification,
     },
     /// 该会话的 reasoning effort 覆盖已切换（或清除）。
     ///
@@ -768,18 +726,13 @@ impl Notification {
             | Notification::AgentTraceEvent { thread_id, .. }
             | Notification::AgentChildrenUpdated { thread_id, .. }
             | Notification::ProcessUpdated { thread_id, .. } => Some(thread_id),
-            Notification::SideChanged {
-                parent_thread_id, ..
-            }
-            | Notification::SideItemUpdated {
-                parent_thread_id, ..
-            }
-            | Notification::SideTurnCompleted {
-                parent_thread_id, ..
-            }
-            | Notification::SideClosed {
-                parent_thread_id, ..
-            } => Some(parent_thread_id),
+            // Side notifications are **directed** (`hub.reply` to the owner), so
+            // their thread key is never consulted by a broadcast filter. Reporting
+            // the parent here keeps the frame categorised as content if it ever
+            // reaches a key-based path, without making it depend on one.
+            Notification::SideItemUpdated { payload } => Some(&payload.side_id),
+            Notification::SideTurnCompleted { payload } => Some(&payload.side_id),
+            Notification::SideClosed { payload } => Some(&payload.side_id),
             Notification::UiGitDiffFocus { thread_id, .. } => thread_id.as_deref(),
             Notification::ToolCallApprovalResolved { .. }
             | Notification::UiSettingsUpdated { .. }
@@ -934,158 +887,119 @@ impl<'a> NotificationEnvelope<'a> {
     }
 }
 
-/// `side/prepare` 的参数。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SidePrepareParams {
-    pub parent_thread_id: String,
-}
+// ---------------------------------------------------------------------------
+// 旁支会话的线上类型（spec §5.2）。
+//
+// 只有 4 个方法 + 3 个定向通知。请求参数 camelCase + `deny_unknown_fields`，
+// 响应字段 snake_case。数值一律 `#[ts(type = "number")]`：ts-rs 见到 `u64` 会
+// 生成 `bigint`，而线上是普通 JSON number。
+// ---------------------------------------------------------------------------
 
-/// `side/prepare` 的响应:一张票据的三个身份。
+/// 本协议版本**支持**旁支协议（不是「当前启用」）。
 ///
-/// 客户端必须先核对这三个值与它当前相信的宿主/父一致,再去 `side/open`。少了
-/// 这一步,一个迟到的 prepare 回包会把「我要进 A」变成「我进了 B」。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase")]
-pub struct SidePrepareResult {
-    pub host_instance_id: String,
-    pub parent_thread_id: String,
-    pub entry_id: String,
-}
+/// 实际下发值由 `side_gate` 决定：能力位是逐宿主、逐时刻的判定，常量只声明
+/// 协议存在。客户端只看 `capabilities.side_conversation_v2`。
+pub const SIDE_CONVERSATION_V2: bool = true;
 
 /// `side/open` 的参数。
 ///
-/// `entry_id` 是**必填**的:没有票据不能创建环境,所以旧客户端那个只有
-/// `parentThreadId` 的形状在新宿主上直接是 `invalid_params`,而不是一条绕过
-/// 准入的旁路。
+/// `requestId` 是幂等键：同一 (owner, requestId) 重复 open 返回同一个 side，
+/// 换一个 requestId 而该父已有旁支则是 `side_busy`。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SideOpenParams {
     pub parent_thread_id: String,
-    pub entry_id: String,
+    pub request_id: String,
 }
 
-/// `side/exit` 的参数。
-///
-/// 三个身份一起定位一张票据:宿主靠它查出**精确代次**,客户端不需要知道
-/// `sideId`。这既是权限边界(每次 exit 都要 Control 认证),也是幂等键。
+/// `side/open` 的响应。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SideExitParams {
-    pub host_instance_id: String,
-    pub parent_thread_id: String,
-    pub entry_id: String,
-}
-
-/// 一次退出请求的结论。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "snake_case")]
-pub enum SideExitStateWire {
-    /// 意图已记录:本代正在销毁,还没证明资源释放。
-    Closing,
-    /// 本代已确认销毁。客户端只有收到这个才解除重入屏障。
-    Closed,
-    /// 清理未能证明释放。保留最小账目,重试排空**同一代**。
-    Failed,
-}
-
-/// `side/exit` 的响应。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase")]
-pub struct SideExitResult {
-    pub host_instance_id: String,
-    pub parent_thread_id: String,
-    pub entry_id: String,
-    pub state: SideExitStateWire,
-}
-
-/// `side/list` 的参数。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SideListParams {
-    pub parent_thread_id: String,
-}
-
-/// `side/readItems` 的参数。
-///
-/// `cursor` 必须绑定 `snapshotToken`:没有 token 的 cursor 无法判断它属于哪个
-/// 快照,拼页就会拼出两个时刻的内容。校验在 `rpc/side.rs`(参数形状合法不代表
-/// 组合合法)。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SideReadItemsParams {
+pub struct SideOpenResult {
     pub side_id: String,
-    /// 首读不传;续页时与 `cursor` 一起传。`#[ts(optional)]` 让 TS 侧真的是
-    /// 可选字段(而不是「必填但可 null」),否则客户端每次首读都得显式写 null。
-    #[serde(default)]
-    #[ts(optional)]
-    pub snapshot_token: Option<String>,
-    #[serde(default)]
-    #[ts(optional)]
-    pub cursor: Option<String>,
+    pub parent_thread_id: String,
+    pub status: SideStatusWire,
+    pub model: String,
+    pub usage: SideUsageWire,
 }
 
 /// `side/turnStart` 的参数。
+///
+/// 没有 `attachments`：旁支不接受任何文件，多塞字段会被 `deny_unknown_fields`
+/// 拒掉，而不是被静默忽略。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SideTurnStartParams {
     pub side_id: String,
+    pub request_id: String,
     pub text: String,
-    /// 规范 UUID(36 ASCII 字符)。去重表用它做键,故大小写与连字符都必须规范。
-    pub client_request_id: String,
-}
-
-/// `side/turnInterrupt` 的参数。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SideTurnInterruptParams {
-    pub side_id: String,
-    pub turn_id: String,
-}
-
-/// `side/close` 的参数。
-///
-/// `expected_active_turn_id` 是**必填、可为 null** 的确认字段:Idle 时传 null,
-/// Running 时传客户端确认过的 turnId。服务端据此做条件校验,状态已变则回
-/// `close_conflict`,由客户端重新读取再确认——不能自动 force 重试。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SideCloseParams {
-    pub side_id: String,
-    #[serde(deserialize_with = "required_nullable")]
-    pub expected_active_turn_id: Option<String>,
 }
 
 /// `side/turnStart` 的响应。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 pub struct SideTurnStartResult {
+    pub side_id: String,
     pub turn_id: String,
 }
 
-/// `side/list` 的响应。
+/// `side/turnInterrupt` 的参数。
+///
+/// `turnId` 可选：省略即中断当前轮（若没有当前轮则是无害的幂等操作）。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-pub struct SideListResult {
-    pub sides: Vec<SideSummaryWire>,
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SideTurnInterruptParams {
+    pub side_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub turn_id: Option<String>,
+}
+
+/// `side/close` 的参数：`sideId` 与 `parentThreadId` 至少给一个。
+///
+/// 组合校验在 `rpc/side.rs`：形状合法不代表组合合法。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SideCloseParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub side_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub parent_thread_id: Option<String>,
+}
+
+/// 一次关闭的结论。
+///
+/// `failed` 不是「没关」：它表示 runner 没能证明排空（资源仍被隔离占位），
+/// 客户端可以重试；`closed` 才是终态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "snake_case")]
+pub enum SideCloseStateWire {
+    Closed,
+    Failed,
+}
+
+/// `side/close` 的响应。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct SideCloseResult {
+    pub state: SideCloseStateWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message: Option<String>,
 }
 
 /// 旁支生命周期的线上镜像。
 ///
-/// runtime 的 `SideStatus` 刻意不依赖 ts-rs(桌面绑定生成器属于宿主层)。这里
-/// 镜像一份,并由 [`SideStatusWire::from_runtime`] 的**穷尽 match** 保证同步:
-/// runtime 新增一个变体,那个 match 就不再编译,不会被静默落下。
+/// runtime 的 `SideStatus` 刻意不依赖 ts-rs（桌面绑定生成器属于宿主层）。这里
+/// 镜像一份，并由 [`SideStatusWire::from_runtime`] 的**穷尽 match** 保证同步：
+/// runtime 新增一个变体，那个 match 就不再编译，不会被静默落下。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[serde(rename_all = "snake_case")]
@@ -1099,7 +1013,7 @@ pub enum SideStatusWire {
 }
 
 impl SideStatusWire {
-    /// 见类型文档:这个 match 是镜像与 runtime 同步的**唯一**保证。
+    /// 见类型文档：这个 match 是镜像与 runtime 同步的**唯一**保证。
     pub fn from_runtime(status: yi_agent_runtime::side_conversation::SideStatus) -> Self {
         use yi_agent_runtime::side_conversation::SideStatus as S;
         match status {
@@ -1113,52 +1027,10 @@ impl SideStatusWire {
     }
 }
 
-/// `SideSummary` 的线上镜像(spec §8.1)。
+/// 旁支累计用量（线上形状）。
 ///
-/// 与 [`SideStatusWire`] 同一理由:summary 是 registry 的内部结构,不该为了导出
-/// 绑定而把 ts-rs 拖进 registry。字段逐项对应,`#[ts(type = "number")]` 让
-/// `u64`/`i64` 在 TS 里是 `number` 而不是 `bigint`。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-pub struct SideSummaryWire {
-    pub side_id: String,
-    pub parent_thread_id: String,
-    pub status: SideStatusWire,
-    #[ts(type = "number")]
-    pub snapshot_revision: u64,
-    #[ts(type = "number")]
-    pub last_seq: u64,
-    #[serde(default)]
-    pub active_turn_id: Option<String>,
-    /// Epoch 毫秒;`Creating`/`Running` 时为 `None`。
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub expires_at: Option<i64>,
-    #[ts(type = "number")]
-    pub generation: u64,
-    pub stopping: bool,
-}
-
-impl SideSummaryWire {
-    pub fn from_registry(summary: &crate::side_conversation::SideSummary) -> Self {
-        Self {
-            side_id: summary.side_id.clone(),
-            parent_thread_id: summary.parent_thread_id.clone(),
-            status: SideStatusWire::from_runtime(summary.status),
-            snapshot_revision: summary.snapshot_revision,
-            last_seq: summary.last_seq,
-            active_turn_id: summary.active_turn_id.clone(),
-            expires_at: summary.expires_at,
-            generation: summary.generation,
-            stopping: summary.stopping,
-        }
-    }
-}
-
-/// 旁支累计用量(线上形状)。
-///
-/// 逐项抄 runtime 的 `SideTokenTotals`,不借 `TokenUsage`:后者是**单次回复**的
-/// `u32` 计数,拿它装旁支终身的累计量既会丢精度、也会把「这一轮」和「这一生」
+/// 逐项抄 runtime 的 `SideTokenTotals`，不借 `TokenUsage`：后者是**单次回复**的
+/// `u32` 计数，拿它装旁支终身的累计量既会丢精度、也会把「这一轮」和「这一生」
 /// 混成一个数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
@@ -1175,10 +1047,22 @@ pub struct SideTokenTotalsWire {
     pub reasoning: u64,
 }
 
-/// 旁支用量:数字 + 「这些数字可不可信」。
+impl SideTokenTotalsWire {
+    pub fn from_runtime(t: &yi_agent_runtime::side_conversation::SideTokenTotals) -> Self {
+        Self {
+            input: t.input,
+            output: t.output,
+            cache_creation: t.cache_creation,
+            cache_read: t.cache_read,
+            reasoning: t.reasoning,
+        }
+    }
+}
+
+/// 旁支用量：数字 + 「这些数字可不可信」。
 ///
-/// `complete == false` 表示至少有一轮没有拿到供应商的最终用量(被取消或被中止)。
-/// 把缺数报成 0 是撒谎,所以标志位跟数字一起走。
+/// `complete == false` 表示至少有一轮没有拿到供应商的最终用量（被取消或被中止）。
+/// 把缺数报成 0 是撒谎，所以标志位跟数字一起走。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 pub struct SideUsageWire {
@@ -1186,79 +1070,56 @@ pub struct SideUsageWire {
     pub complete: bool,
 }
 
-/// 旁支创建时固定的生效配置(脱敏)。
-///
-/// 只含能给人看、且**创建那一刻**就定下来的值:没有密钥、没有 API headers、
-/// 没有完整 system prompt。客户端据此画 `/config`,而不是去读父会话的
-/// `config/read`——父的配置此后可能已经变了,旁支不会跟着变。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-pub struct SideEffectiveConfigWire {
-    pub model: String,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    pub preserve_thinking: bool,
-    /// 旁支恒为只读装配;这个字段随配置走是为了让前端能直说,而不是靠约定。
-    pub read_only: bool,
-    pub tool_names: Vec<String>,
+impl SideUsageWire {
+    pub fn from_runtime(u: &yi_agent_runtime::side_conversation::SideUsage) -> Self {
+        Self {
+            total: SideTokenTotalsWire::from_runtime(&u.total),
+            complete: u.complete,
+        }
+    }
 }
 
-/// `side/readItems` 的响应(一致分页快照的一页,spec §8.2)。
+/// `side/itemUpdated` 的载荷：某个旁支 item 的当前完整版本（幂等 upsert）。
 ///
-/// 每一页都携同一份不可变 metadata:后续页重复它不改变快照,却让「客户端只拿到
-/// 第二页」这种情形仍然有状态可画。空 `items` 的单页同样带 metadata。
+/// 客户端按 `item.id` 整体替换；重复收到同一版本是 no-op，不会追加重复文本。
+/// 丢帧**不能**被当成增量成功——缺号要全量对账。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
-pub struct SideReadItemsResult {
-    pub items: Vec<Item>,
+pub struct SideItemUpdatedNotification {
+    pub side_id: String,
     #[ts(type = "number")]
-    pub snapshot_seq: u64,
-    pub status: SideStatusWire,
-    pub usage: SideUsageWire,
-    #[serde(default)]
-    pub active_turn_id: Option<String>,
-    /// `requestId -> turnId`。客户端重连后据此确认「那条消息到底受理了没有」,
-    /// 不重发、也不新生成 id。
-    pub accepted_requests: std::collections::BTreeMap<String, String>,
-    pub effective_config: SideEffectiveConfigWire,
-    pub snapshot_token: String,
-    #[serde(default)]
-    pub next_cursor: Option<String>,
+    pub seq: u64,
+    pub item: Item,
 }
 
-// ---------------------------------------------------------------------------
-// 旁支会话的线上类型(spec §8.1 / §8.2)。
-//
-// 命名约定与全仓一致:**请求**参数 camelCase(`#[serde(rename_all = "camelCase")]`
-// 且 `deny_unknown_fields`),**响应**字段 snake_case(serde 默认)。
-//
-// 数值一律 `#[ts(type = "number")]`:ts-rs 见到 `u64`/`i64` 会生成 `bigint`,
-// 而线上是普通 JSON number,前端也按 number 比较(同 `RequestId::Num` 与
-// `RpcError::code` 的口径)。
-// ---------------------------------------------------------------------------
+/// `side/turnCompleted` 的载荷：一轮旁支对话真正结束。
+///
+/// 发布顺序是契约：先 flush 该轮所有 item 更新，再发本帧，最后才允许下一轮
+/// 受理。客户端据此把 `running` 复位并开放下一次发送。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct SideTurnCompletedNotification {
+    pub side_id: String,
+    #[ts(type = "number")]
+    pub seq: u64,
+    pub turn_id: String,
+    pub status: SideStatusWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    pub usage: SideUsageWire,
+}
 
-/// 本协议版本**支持**旁支协议（不是「当前启用」）。
+/// `side/closed` 的载荷：旁支已关闭，**终态**。
 ///
-/// 实际下发值由 `side_gate` 决定：能力位是逐宿主、逐时刻的判定，常量只声明
-/// 协议存在。`assert!(SIDE_CONVERSATION_V1)` 保留在测试里钉住协议未被移除。
-///
-/// 打开它的前提是**回放与广播都通了**(Task 13):客户端拿到 `true` 就会把
-/// `side/*` 当成可用能力,后续所有视图都建立在「能分页读正文、能收到逐条修订」
-/// 之上。半通的宿主谎报 `true`,前端会停在一条永远收不到更新的路径上。
-pub const SIDE_CONVERSATION_V1: bool = true;
-
-/// 缺省即错的「必填可空」字段。
-///
-/// `Option<T>` 加 serde 默认无法区分「键缺失」与「显式 null」:两者都解成
-/// `None`。而 `side/close` 的 `expectedActiveTurnId` 必须**显式给值**(Idle 传
-/// null、Running 传所确认的 turnId),否则客户端就无法表达「我确认过当前状态」。
-/// 所以这里要求键存在,再把 `null` 解成 `None`。
-pub fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
+/// 收到它就丢弃该 side 的本地内容。普通更新不得复活已关闭的 side。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct SideClosedNotification {
+    pub side_id: String,
+    pub parent_thread_id: String,
+    /// `CloseReason::as_str()` 的稳定串。
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -2147,163 +2008,121 @@ mod tests {
         );
     }
 
-    /// The close confirmation is *required and nullable*: a missing key means the
-    /// client never confirmed the current state, an explicit null means it confirmed
-    /// "idle". `Option` alone cannot tell those apart, hence the helper.
+    /// 请求参数 camelCase，响应字段 snake_case。写反会让客户端静默读到 null。
     #[test]
-    fn side_close_requires_explicit_nullable_confirmation() {
-        let missing = serde_json::json!({"sideId":"00000000-0000-4000-8000-000000000001"});
-        assert!(decode_side_close(missing).is_err());
-        let idle = serde_json::json!({"sideId":"00000000-0000-4000-8000-000000000001",
-            "expectedActiveTurnId":null});
-        assert!(decode_side_close(idle).is_ok());
-        let running = serde_json::json!({"sideId":"00000000-0000-4000-8000-000000000001",
-            "expectedActiveTurnId":"00000000-0000-4000-8000-000000000002"});
-        let parsed = decode_side_close(running).unwrap();
-        assert_eq!(
-            parsed.expected_active_turn_id.as_deref(),
-            Some("00000000-0000-4000-8000-000000000002")
+    fn side_request_and_response_field_casing() {
+        let params: SideTurnStartParams = serde_json::from_value(serde_json::json!({
+            "sideId": "s", "requestId": "r", "text": "问题"
+        }))
+        .unwrap();
+        assert_eq!(params.side_id, "s");
+        assert_eq!(params.request_id, "r");
+
+        let result = SideOpenResult {
+            side_id: "s".into(),
+            parent_thread_id: "p".into(),
+            status: SideStatusWire::Idle,
+            model: "m".into(),
+            usage: SideUsageWire::default(),
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["parent_thread_id"], serde_json::json!("p"));
+        assert_eq!(value["side_id"], serde_json::json!("s"));
+        assert!(
+            value.get("parentThreadId").is_none(),
+            "responses are snake_case"
         );
     }
 
-    fn decode_side_close(value: serde_json::Value) -> Result<SideCloseParams, serde_json::Error> {
-        serde_json::from_value(value)
-    }
-
-    /// A turn must not carry attachments: a side answer never accepts files, and
-    /// silently ignoring the field would let a client believe it did.
+    /// 旁支问题不接受附件：多塞字段必须被拒，而不是被静默忽略。
     #[test]
     fn side_turn_start_rejects_unknown_fields() {
         let with_attachments = serde_json::json!({
-            "sideId": "00000000-0000-4000-8000-000000000001",
+            "sideId": "s",
+            "requestId": "r",
             "text": "问题",
-            "clientRequestId": "00000000-0000-4000-8000-000000000002",
             "attachments": [],
         });
         assert!(serde_json::from_value::<SideTurnStartParams>(with_attachments).is_err());
     }
 
-    /// Requests are camelCase on the wire, responses snake_case. Getting this
-    /// backwards would make every client silently read nulls.
+    /// `side/close` 的两个定位字段都可选，但都缺省时由 RPC 层拒绝（组合校验不在
+    /// serde 里）；`turnId` 可选且缺省即「中断当前轮」。
     #[test]
-    fn side_request_and_response_field_casing() {
-        let params: SideReadItemsParams = serde_json::from_value(serde_json::json!({
-            "sideId": "s", "snapshotToken": "t", "cursor": "c"
+    fn side_close_and_interrupt_optional_fields() {
+        let close: SideCloseParams = serde_json::from_value(serde_json::json!({
+            "sideId": "s"
         }))
         .unwrap();
-        assert_eq!(params.side_id, "s");
-        assert_eq!(params.snapshot_token.as_deref(), Some("t"));
+        assert_eq!(close.side_id.as_deref(), Some("s"));
+        assert!(close.parent_thread_id.is_none());
 
-        let result = SideReadItemsResult {
-            items: Vec::new(),
-            snapshot_seq: 7,
+        let interrupt: SideTurnInterruptParams = serde_json::from_value(serde_json::json!({
+            "sideId": "s"
+        }))
+        .unwrap();
+        assert!(interrupt.turn_id.is_none());
+    }
+
+    /// 数值字段必须是普通 JSON number：`u64` 若不标注会变成 `bigint`，而 wire 上
+    /// 来的是普通 number。
+    #[test]
+    fn side_turn_completed_notification_serde_shape() {
+        let n = SideTurnCompletedNotification {
+            side_id: "s".into(),
+            seq: 9,
+            turn_id: "t".into(),
             status: SideStatusWire::Idle,
+            error: None,
             usage: SideUsageWire::default(),
-            active_turn_id: None,
-            accepted_requests: Default::default(),
-            effective_config: SideEffectiveConfigWire {
-                model: "m".into(),
-                reasoning_effort: None,
-                preserve_thinking: true,
-                read_only: true,
-                tool_names: vec!["read".into()],
-            },
-            snapshot_token: "tok".into(),
-            next_cursor: None,
         };
-        let value = serde_json::to_value(&result).unwrap();
-        assert_eq!(value["snapshot_seq"], serde_json::json!(7));
-        assert_eq!(value["snapshot_token"], serde_json::json!("tok"));
+        let value = serde_json::to_value(&n).unwrap();
+        assert_eq!(value["seq"], serde_json::json!(9));
+        assert_eq!(value["status"], serde_json::json!("idle"));
         assert!(
-            value.get("snapshotSeq").is_none(),
-            "responses are snake_case"
+            value.get("error").is_none(),
+            "a successful turn omits `error`"
         );
     }
 
-    /// The numeric fields must survive as plain JSON numbers (not strings) and the
-    /// TS side must see `number`, so the annotations are load-bearing.
+    /// 三条旁支通知必须带 `method` 与扁平化后的载荷字段（`#[serde(flatten)]`），
+    /// 否则客户端读不到 `side_id` / `seq`。
     #[test]
-    fn side_summary_serde_shape() {
-        let summary = crate::side_conversation::SideSummary {
-            side_id: "s".into(),
-            parent_thread_id: "p".into(),
-            status: yi_agent_runtime::side_conversation::SideStatus::Idle,
-            snapshot_revision: 3,
-            last_seq: 9,
-            active_turn_id: None,
-            expires_at: Some(1_700_000_000_000),
-            generation: 2,
-            stopping: false,
-        };
-        let wire = SideSummaryWire::from_registry(&summary);
-        let value = serde_json::to_value(&wire).unwrap();
-        assert_eq!(value["last_seq"], serde_json::json!(9));
-        assert_eq!(value["expires_at"], serde_json::json!(1_700_000_000_000i64));
-        assert_eq!(value["status"], serde_json::json!("idle"));
-        assert_eq!(value["parent_thread_id"], serde_json::json!("p"));
-    }
-
-    /// Every side notification must be filterable by its **parent** thread id, or it
-    /// would either be dropped for the parent's subscribers or broadcast globally.
-    #[test]
-    fn side_notifications_key_on_the_parent_thread() {
-        let summary = SideSummaryWire::from_registry(&crate::side_conversation::SideSummary {
-            side_id: "s".into(),
-            parent_thread_id: "p".into(),
-            status: yi_agent_runtime::side_conversation::SideStatus::Running,
-            snapshot_revision: 1,
-            last_seq: 1,
-            active_turn_id: Some("t".into()),
-            expires_at: None,
-            generation: 1,
-            stopping: false,
-        });
+    fn side_notifications_serialize_with_flat_payloads() {
         let cases: Vec<(Notification, &str)> = vec![
             (
-                Notification::SideChanged {
-                    parent_thread_id: "p".into(),
-                    side_id: "s".into(),
-                    generation: 1,
-                    seq: 1,
-                    summary,
-                },
-                "side/changed",
-            ),
-            (
                 Notification::SideItemUpdated {
-                    parent_thread_id: "p".into(),
-                    side_id: "s".into(),
-                    generation: 1,
-                    seq: 2,
-                    turn_id: "t".into(),
-                    item: Item::AgentMessage {
-                        id: "i".into(),
-                        text: "x".into(),
+                    payload: SideItemUpdatedNotification {
+                        side_id: "s".into(),
+                        seq: 2,
+                        item: Item::AgentMessage {
+                            id: "i".into(),
+                            text: "x".into(),
+                        },
                     },
                 },
                 "side/itemUpdated",
             ),
             (
                 Notification::SideTurnCompleted {
-                    parent_thread_id: "p".into(),
-                    side_id: "s".into(),
-                    generation: 1,
-                    seq: 3,
-                    turn_id: "t".into(),
-                    status: SideStatusWire::Idle,
-                    reason: None,
-                    error: None,
-                    usage: SideUsageWire::default(),
+                    payload: SideTurnCompletedNotification {
+                        side_id: "s".into(),
+                        seq: 3,
+                        turn_id: "t".into(),
+                        status: SideStatusWire::Idle,
+                        error: None,
+                        usage: SideUsageWire::default(),
+                    },
                 },
                 "side/turnCompleted",
             ),
             (
                 Notification::SideClosed {
-                    parent_thread_id: "p".into(),
-                    side_id: "s".into(),
-                    generation: 1,
-                    seq: 4,
-                    reason: "user_closed".into(),
+                    payload: SideClosedNotification {
+                        side_id: "s".into(),
+                        parent_thread_id: "p".into(),
+                        reason: "user_closed".into(),
+                    },
                 },
                 "side/closed",
             ),
@@ -2311,93 +2130,22 @@ mod tests {
         for (notification, method) in cases {
             let envelope = serde_json::to_value(NotificationEnvelope::new(&notification)).unwrap();
             assert_eq!(envelope["method"], serde_json::json!(method));
-            assert_eq!(
-                envelope["params"]["parent_thread_id"],
-                serde_json::json!("p")
-            );
             assert_eq!(envelope["params"]["side_id"], serde_json::json!("s"));
-            assert_eq!(
-                envelope["params"]["seq"],
-                serde_json::json!(notification_seq(&notification))
-            );
-            assert_eq!(notification.thread_key(), Some("p"));
         }
-    }
-
-    fn notification_seq(notification: &Notification) -> u64 {
-        match notification {
-            Notification::SideChanged { seq, .. }
-            | Notification::SideItemUpdated { seq, .. }
-            | Notification::SideTurnCompleted { seq, .. }
-            | Notification::SideClosed { seq, .. } => *seq,
-            _ => panic!("not a side notification"),
-        }
-    }
-
-    /// The error table must be *allocated*, not guessed: every side reason gets a
-    /// code, no two reasons share one unless they deliberately reuse the existing
-    /// generic code, and none of the new codes collides with a pre-existing one.
-    #[test]
-    fn side_error_codes_are_unique_and_stable() {
-        use yi_agent_runtime::side_conversation::{SideError, SideErrorReason as R};
-        let reasons = [
-            (R::SideNotFound, -32031),
-            (R::ParentNotStarted, -32032),
-            (R::SideLimit, -32033),
-            (R::SnapshotTooLarge, -32034),
-            (R::SourceChanged, -32035),
-            (R::SideClosing, -32036),
-            (R::CloseConflict, -32037),
-            (R::SnapshotExpired, -32038),
-            (R::SideCreating, -32039),
-            (R::RequestLimit, -32040),
-            (R::ResourceLimit, -32041),
-            (R::Cancelled, -32042),
-            (R::TurnFailed, -32043),
-            (R::InvalidParams, -32602),
-            (R::TurnInProgress, -32012),
-            (R::InsufficientScope, -32014),
-            (R::UnknownThread, -32011),
-        ];
-        let existing = [
-            -32700, -32600, -32601, -32602, -32603, -32001, -32010, -32011, -32012, -32013, -32014,
-            -32020, -32021, -32022, -32023, -32024, -32025, -32026, -32027,
-        ];
-        let mut seen = std::collections::BTreeMap::new();
-        for (reason, expected) in reasons {
-            let error = RpcError::side(&SideError::new(reason, "x"));
-            assert_eq!(error.code, expected, "{reason:?} must map to {expected}");
-            assert_eq!(
-                error.data.as_ref().unwrap()["reason"],
-                serde_json::json!(reason.as_str()),
-                "data.reason must be the stable string"
-            );
-            // Reuse is allowed only where the reason *is* the existing failure.
-            let reuse = matches!(
-                reason,
-                R::InvalidParams | R::TurnInProgress | R::InsufficientScope | R::UnknownThread
-            );
-            if !reuse {
-                assert!(
-                    !existing.contains(&expected),
-                    "{reason:?} reuses the pre-existing code {expected}"
-                );
-            }
-            assert!(
-                seen.insert(expected, reason).is_none(),
-                "{reason:?} duplicates a code another reason already owns"
-            );
-        }
-    }
-
-    /// 能力位现在必须是开着的:回放与广播已经落地,客户端要据此启用旁支视图。
-    ///
-    /// 常量断言正是本测试的全部意图:它钉住「没有回放就别打开」这条前置条件在
-    /// 代码里的落点。`assertions_on_constants` 在这里是误报。
-    #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn side_capability_is_on_once_replay_lands() {
-        assert!(SIDE_CONVERSATION_V1);
+        // `side/closed` 是唯一携带父 id 的帧(客户端据此收起该父下的旁支面板)。
+        let closed = serde_json::to_value(NotificationEnvelope::new(&Notification::SideClosed {
+            payload: SideClosedNotification {
+                side_id: "s".into(),
+                parent_thread_id: "p".into(),
+                reason: "parent_deleted".into(),
+            },
+        }))
+        .unwrap();
+        assert_eq!(closed["params"]["parent_thread_id"], serde_json::json!("p"));
+        assert_eq!(
+            closed["params"]["reason"],
+            serde_json::json!("parent_deleted")
+        );
     }
 
     #[test]

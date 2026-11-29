@@ -4,6 +4,7 @@
 //! `local` 客户端，语义与改造前的单流写一致；WS 传输注册多个客户端并扇出。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
 use serde_json::Value;
@@ -64,6 +65,16 @@ impl ClientId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Rebuild an id from the string the side manager recorded as an owner.
+    ///
+    /// The manager only ever sees a `&str` (it is transport-agnostic), so the host
+    /// hands back the exact string it passed to `open`. This is an identity
+    /// constructor on purpose: parsing would be a second, divergent notion of what
+    /// a client id is.
+    pub fn from_wire(wire: &str) -> Self {
+        Self(wire.to_string())
+    }
 }
 
 /// 一个客户端的出站帧是否压缩。
@@ -95,8 +106,21 @@ struct Client {
 ///
 /// 锁只在插入/摘除/取 sender 时短暂持有,绝不跨 `.await`,因此 `broadcast`
 /// 与 `reply` 可以并发调用。
+/// 注销钩子:某个 `ClientId` 从扇出中心被摘除时同步调用一次。
+pub type DisconnectHook = Arc<dyn Fn(ClientId) + Send + Sync>;
+
 pub struct Broadcaster {
     clients: StdMutex<HashMap<ClientId, Client>>,
+    /// 注销钩子:某个 `ClientId` 真的从表里被摘除时同步调用一次。
+    ///
+    /// 存在的理由是「旁支归 owner 所有」这条规则要在**每一条**拆连路径上成立:
+    /// ws 连接收尾发生在 `ws.rs` 自己的 task 里(`teardown_ws_client`),拿不到
+    /// 主循环持有的旁支桥接。把钩子挂在扇出中心上,拆连方只需调 `unregister`,
+    /// 钩子自己去 `close_for_owner`。
+    ///
+    /// 钩子由 [`Broadcaster::on_unregister`] 装入,必须以 `Weak` 持有桥接:
+    /// 强引用会让「hub → 钩子 → 桥接 → hub」成环,进程退出也释放不掉旁支。
+    disconnect: StdMutex<Option<DisconnectHook>>,
 }
 
 impl Default for Broadcaster {
@@ -109,7 +133,16 @@ impl Broadcaster {
     pub fn new() -> Self {
         Self {
             clients: StdMutex::new(HashMap::new()),
+            disconnect: StdMutex::new(None),
         }
+    }
+
+    /// 装入「客户端被摘除」钩子。重复调用是替换,不是叠加。
+    ///
+    /// 钩子必须轻、必须不阻塞:它在 `unregister` 的调用者线程上同步执行
+    /// (那可能是 ws 收尾 task 或主循环),真正的收尾要自己 `spawn` 出去。
+    pub fn on_unregister(&self, hook: DisconnectHook) {
+        *self.disconnect.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
     }
 
     /// 注册一个客户端,返回它专属的出站接收端。
@@ -147,11 +180,28 @@ impl Broadcaster {
     }
 
     /// 摘除一个客户端(断连时)。
+    ///
+    /// 幂等:只有真的从表里移除了才触发注销钩子,重复摘除不会重复关闭它开过的
+    /// 旁支(那本身也是幂等的,但少一次调度更好)。
     pub fn unregister(&self, id: &ClientId) {
-        self.clients
+        let removed = self
+            .clients
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
+            .remove(id)
+            .is_some();
+        if !removed {
+            return;
+        }
+        // 先取钩子再调用:钩子自己可能碰 hub,不能让它在本函数的锁里跑。
+        let hook = self
+            .disconnect
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(id.clone());
+        }
     }
 
     /// 当前已注册客户端数(测试与单连接准入用)。

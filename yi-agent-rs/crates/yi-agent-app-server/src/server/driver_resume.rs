@@ -330,8 +330,6 @@ where
                 thread_id.to_string(),
                 &agent,
                 cwd.clone(),
-                crate::side_conversation::live_roots(&cwd, &extra_roots),
-                Default::default(),
             )
         });
 
