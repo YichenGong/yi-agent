@@ -970,3 +970,54 @@ describe("handshake thread/listAll ETag 304", () => {
     expect(h.events).not.toContain("listSynced:true");
   });
 });
+
+describe("handshake lanUrls persistence", () => {
+  afterEach(() => {
+    localStorage.removeItem(REMOTE_STORAGE_KEY);
+    localStorage.removeItem(SELECTED_THREAD_KEY);
+  });
+
+  it("persists lanUrls returned by initialize on remote clients", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "yia_tok" }),
+    );
+    const h = harness({
+      remote: true,
+      methods: {
+        initialize: async () => ({
+          lanUrls: ["ws://192.168.1.5:19735/ws"],
+        }),
+      },
+    });
+
+    await h.handshake();
+
+    const stored = JSON.parse(localStorage.getItem(REMOTE_STORAGE_KEY)!);
+    expect(stored.lanUrls).toEqual(["ws://192.168.1.5:19735/ws"]);
+    expect(stored.url).toBe("wss://relay.example.com/ws");
+    expect(stored.token).toBe("yia_tok");
+  });
+
+  it("leaves existing config intact when an old server omits lanUrls", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({
+        url: "wss://relay.example.com/ws",
+        token: "yia_tok",
+        lanUrls: ["ws://192.168.1.5:19735/ws"],
+      }),
+    );
+    const h = harness({
+      remote: true,
+      methods: {
+        initialize: async () => ({}),
+      },
+    });
+
+    await h.handshake();
+
+    const stored = JSON.parse(localStorage.getItem(REMOTE_STORAGE_KEY)!);
+    expect(stored.lanUrls).toEqual(["ws://192.168.1.5:19735/ws"]);
+  });
+});

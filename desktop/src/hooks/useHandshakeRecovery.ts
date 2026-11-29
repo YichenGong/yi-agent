@@ -37,7 +37,7 @@ import {
   type SideConversationStore,
 } from "../lib/sideConversation";
 import type { SideExitCoordinator } from "../lib/sideExit";
-import { storedRemoteConfig } from "../lib/remoteConfig";
+import { storedRemoteConfig, updateRemoteLanUrls } from "../lib/remoteConfig";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
 type SessionState = ReturnType<typeof useSessionState>;
@@ -325,6 +325,11 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       if (isStale()) return;
       perf.markInit();
       syncPlanRef.current = parseSyncPlan(initialized);
+      // 电脑可能刚换 Wi-Fi / 换 IP：每次远端握手都拿最新的局域网地址覆盖缓存，
+      // 下一次重连或切回前台就能直接走新地址。老服务端不带该字段 ⇒ 原样保留。
+      if (remote && Array.isArray(initialized.lanUrls)) {
+        updateRemoteLanUrls(localStorage, initialized.lanUrls as string[]);
+      }
       // 旁支能力与宿主身份必须按**这条连接**解析（spec §8.1）：本地和每个远端
       // 项目各跑一个 app-server，它们各自的能力位与随机宿主 id 互不相干。借
       // `globalReader`（永远本地）的答案，会让一台还没升级的远端项目看起来
