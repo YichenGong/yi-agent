@@ -1,13 +1,13 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Deserialize;
 
 /// 开关的唯一键名。
 ///
 /// 三处必须**同名**，这是设计意图而不是巧合：
-/// - 宿主 `yi-agent-flags` 的注册项（设置页那一行实验开关）；
-/// - 监督器读的清单 `switch_key`（决定起不起进程）；
-/// - 看板自己读 `preferences.json` / `flags.json` 时用的键（决定派不派活）。
+/// - 监督器读的清单 `switch_key`（与 `always_on` 一起决定起不起进程）；
+/// - 看板自己读 `preferences.json` 时用的键（决定派不派活）；
+/// - 旧版设置页实验开关的键（已从 `yi-agent-flags` 毕业，仅作历史键名保留）。
 pub const SWITCH_KEY: &str = "superpowers_kanban";
 
 /// 迁移期旧键：只读，不写。
@@ -33,20 +33,14 @@ impl BoardSwitch {
     }
 }
 
-/// 宿主 `flags.json` 的路径：`<实例根>/flags.json`。
+/// 两层解析：项目层覆盖全局层；两层都缺失 → 默认开启。
 ///
-/// 与 `yi_agent_flags::store::flags_path` 逐字一致（含 `YI_AGENT_HOME` 的归一化）。
-/// 看板刻意不依赖那个 crate，所以规则在 `layout::instance_home` 里手写一份，
-/// 这里只负责拼文件名——两处各写一遍路径规则正是漂移的来源。
-pub fn host_flags_path() -> Option<PathBuf> {
-    crate::layout::instance_home().map(|root| root.join("flags.json"))
-}
-
-/// 两层解析：项目层覆盖全局层；两层都缺失 → 默认关闭。
+/// 看板已转正为默认功能，不再依赖宿主 `flags.json`；项目层或全局层
+/// `preferences.json` 显式写 `false`（如 `yi-agent kanban off`）仍可暂停推进。
 pub fn resolve(global: Option<SwitchValue>, project: Option<SwitchValue>) -> BoardSwitch {
     match project.or(global) {
-        Some(SwitchValue::Enabled) => BoardSwitch::Enabled,
-        Some(SwitchValue::Disabled) | None => BoardSwitch::Disabled,
+        Some(SwitchValue::Disabled) => BoardSwitch::Disabled,
+        Some(SwitchValue::Enabled) | None => BoardSwitch::Enabled,
     }
 }
 
@@ -103,30 +97,6 @@ pub fn read_bool(path: &Path, key: &str) -> Option<bool> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value.get(key)?.as_bool()
-}
-
-/// 读宿主 `flags.json` 里同一开关的生效值。
-///
-/// **为什么看板要读它**：用户唯一的开关是宿主的「实验功能」页，它写进
-/// `flags.json`。看板自己的两层偏好（项目层 + 全局层）是给"这个项目干不干活"
-/// 用的**更细**的闸门，默认关闭。若两者互不相干，用户拨开宿主开关只会拉起
-/// 进程，看板却因为自己的偏好为空而继续空转——「开了但不动」是最难解释的一种
-/// 状态。
-///
-/// 所以解析顺序是：项目层 → 全局偏好层 → **宿主 flags**。前两层显式写了就以
-/// 它为准（用户可以在某个项目里单独关掉），都没写才继承宿主开关。
-///
-/// 只认 `true`：读不到文件、键缺失、构建类型闸把开关关掉（正式版）都返回
-/// `None`，于是回落到"两层偏好都没写 → 关闭"。这正是「正式版恒关」的落点，
-/// 看板自己不需要再判一次构建类型。
-pub fn read_host_flag(path: &Path, key: &str) -> Option<SwitchValue> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let flags = value.get("flags")?.as_object()?;
-    match flags.get(key)?.as_bool()? {
-        true => Some(SwitchValue::Enabled),
-        false => Some(SwitchValue::Disabled),
-    }
 }
 
 /// 写任意布尔偏好键（读-改-写，保留其他键；temp + rename 原子替换）。
@@ -192,8 +162,8 @@ mod tests {
     }
 
     #[test]
-    fn both_layers_missing_defaults_to_disabled() {
-        assert_eq!(resolve(None, None), BoardSwitch::Disabled);
+    fn both_layers_missing_defaults_to_enabled() {
+        assert_eq!(resolve(None, None), BoardSwitch::Enabled);
     }
 
     #[test]
@@ -231,61 +201,6 @@ mod tests {
             resolve(Some(SwitchValue::Enabled), None),
             BoardSwitch::Enabled
         );
-    }
-
-    #[test]
-    fn the_host_flag_is_read_from_its_flags_envelope() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flags.json");
-        std::fs::write(
-            &path,
-            r#"{"version":1,"flags":{"superpowers_kanban":true,"other":false}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            read_host_flag(&path, "superpowers_kanban"),
-            Some(SwitchValue::Enabled)
-        );
-        assert_eq!(read_host_flag(&path, "other"), Some(SwitchValue::Disabled));
-        assert_eq!(read_host_flag(&path, "missing"), None);
-    }
-
-    #[test]
-    fn a_missing_or_malformed_host_flags_file_reads_as_unset() {
-        // 正式版里宿主闸门会让开关恒为关；文件缺失/损坏同样必须"未设置"，
-        // 绝不能把读不到当成"开着"。
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            read_host_flag(&dir.path().join("absent.json"), "superpowers_kanban"),
-            None
-        );
-        let broken = dir.path().join("flags.json");
-        std::fs::write(&broken, "{ not json").unwrap();
-        assert_eq!(read_host_flag(&broken, "superpowers_kanban"), None);
-        let no_flags = dir.path().join("flat.json");
-        std::fs::write(&no_flags, r#"{"superpowers_kanban":true}"#).unwrap();
-        assert_eq!(
-            read_host_flag(&no_flags, "superpowers_kanban"),
-            None,
-            "must look under the `flags` envelope, not the top level"
-        );
-    }
-
-    #[test]
-    fn the_host_flag_enters_the_chain_below_the_preference_layers() {
-        // 这是「拨开宿主开关就可用」的核心断言：偏好两层都没写时继承宿主开关；
-        // 项目层显式写 false 时仍能单独关掉本项目。
-        let host = Some(SwitchValue::Enabled);
-        assert_eq!(resolve(host, None), BoardSwitch::Enabled);
-        assert_eq!(
-            resolve(host, Some(SwitchValue::Disabled)),
-            BoardSwitch::Disabled
-        );
-        assert_eq!(
-            resolve(host, Some(SwitchValue::Enabled)),
-            BoardSwitch::Enabled
-        );
-        assert_eq!(resolve(None, None), BoardSwitch::Disabled);
     }
 
     #[test]

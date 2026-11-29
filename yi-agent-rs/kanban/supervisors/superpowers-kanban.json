@@ -12,6 +12,7 @@
     "{workdir}"
   ],
   "switch_key": "superpowers_kanban",
+  "always_on": true,
   "stop_when_disabled": true,
   "session_driver": true,
   "restart_backoff_ms": 1000,
