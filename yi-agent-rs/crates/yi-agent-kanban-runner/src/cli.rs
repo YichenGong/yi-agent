@@ -1679,11 +1679,12 @@ fn run_daemon(args: Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, RecoverArgs, Subcommand, command_add, command_add_merge, command_archive,
-        command_done, command_list, command_manifest, command_merge_recover, command_merge_request,
-        command_prequeued, command_promote, command_purge, command_set_switch, command_state,
-        decode_query_reply, default_state_dir, effective_interval, manifest_json, parse_subcommand,
-        resolve_default_state_dir, sweep_one_socket, sweep_stale_sockets,
+        Duration, RecoverArgs, STATE_DIR_ENV, Subcommand, command_add, command_add_merge,
+        command_archive, command_done, command_list, command_manifest, command_merge_recover,
+        command_merge_request, command_prequeued, command_promote, command_purge,
+        command_set_switch, command_state, decode_query_reply, default_state_dir,
+        effective_interval, manifest_json, parse_subcommand, resolve_default_state_dir,
+        sweep_one_socket, sweep_stale_sockets,
     };
     use std::path::PathBuf;
 
@@ -3037,6 +3038,11 @@ mod tests {
         let _home = EnvVarGuard::unset("YI_AGENT_HOME");
         let _host = EnvVarGuard::unset("YI_AGENT_PLUGIN_INSTANCE");
         let _binding = EnvVarGuard::unset("YI_AGENT_PLUGIN_BINDING");
+        // 本用例要证明的是「什么都没设时按 cwd 走」。`SUPERPOWERS_KANBAN_STATE_DIR`
+        // 在 cwd 之前生效（见 `resolve_default_state_dir`），而看板 worker 拉起的
+        // 测试进程本身就带着它——不清掉的话，「按 cwd 定位」这个结论永远测不到，
+        // 换了宿主注入就会失败。
+        let _state_dir = EnvVarGuard::unset(STATE_DIR_ENV);
         let _cwd = SetCurrentDir::new(dir.path());
 
         // macOS 的 `/var` 是指向 `/private/var` 的软链：`current_dir` 返回规范化
