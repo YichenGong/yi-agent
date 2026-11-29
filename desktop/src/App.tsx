@@ -418,7 +418,6 @@ export default function App() {
   const pendingResumes = useRef(new Map<string, {
     token: string;
     client: RpcClient;
-    phase: "preparing" | "replaying";
     historyReady: () => void;
     activation: Promise<boolean>;
   }>());
@@ -1658,13 +1657,6 @@ export default function App() {
     const prevId = store.currentId;
     if (prevId !== id) {
       selectionRevision.current += 1;
-      // A preparation is a navigation-bound intent, not an already-sent replay.
-      // Retire it synchronously so navigating away and back can start a fresh
-      // attempt without waiting for the old shell answer.
-      if (prevId && pendingResumes.current.get(prevId)?.phase === "preparing") {
-        pendingResumes.current.delete(prevId);
-        inFlightResume.current.delete(prevId);
-      }
     }
     if (prevId !== id) captureTranscriptRef.current?.();
     // 只有**换了会话**才清附属视图：清空是为了「别把 A 的数据画在 B 上」，
@@ -2175,7 +2167,6 @@ export default function App() {
     const activation = Promise.resolve().then(async (): Promise<boolean> => {
       try {
         if (!currentAttempt()) return false;
-        pendingResumes.current.get(id)!.phase = "replaying";
         coldView.syncState = "syncing";
         replayStarted = true;
         replaySession.beginReplay();
@@ -2276,7 +2267,7 @@ export default function App() {
       }
     });
     pendingResumes.current.set(id, {
-      token, client: c, phase: localPreparation ? "preparing" : "replaying",
+      token, client: c,
       historyReady: () => finishHistory(true), activation,
     });
     force((v) => v + 1);
@@ -2423,7 +2414,7 @@ export default function App() {
     // `historyReady` 是空实现——轻量激活不回放任何历史，没有「历史就绪」这回事；
     // `send()` 只用 `activation`，不碰 `historyReady`（见其等待块）。
     pendingResumes.current.set(id, {
-      token, client: c, phase: "replaying",
+      token, client: c,
       historyReady: () => {}, activation,
     });
     view.runtimeState = "activating";

@@ -32,9 +32,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 # The sidecar supervisor sleeps between respawn attempts; `tauri::async_runtime`
 # has no timer, so depend on tokio's time driver directly (`tokio::time::sleep`).
-# `rt` is what lets the bridge hand blocking work (`remote_connect`) to the
-# runtime without the async executor thread doing it inline.
-tokio = { version = "1", features = ["time", "rt"] }
+tokio = { version = "1", features = ["time"] }
 # `bridge::home_dir` must resolve the same directory as the app (whose
 # `app.path().home_dir()` drives the sidecar's cwd) without an `AppHandle`:
 # `set_relay_url` has the handle, but the pure `configured_relay_in` used by
