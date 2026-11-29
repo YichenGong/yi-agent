@@ -460,16 +460,18 @@ yi-agent kanban off     # 停止推进（已在跑的会话不会被取消）
 skill 要手工复制**。所谓"安装"只剩每个项目添加一次（写 supervisor 清单），完整步骤
 与每步的预期输出见 `INSTALL.md`。三条容易踩的线：
 
-- **新装**：宿主通用 `plugin/install` 会让看板自己报清单
-  （`yi-agent kanban manifest`），落盘并打开开关；daemon 每 500ms 对账，
-  新装无需重启。
+- **新装**：宿主对该项目执行添加（`kanban/add`）时，app-server 在进程内
+  生成并落盘监督清单（`ensure_supervisor_manifest`，不再 shell 调
+  `yi-agent kanban manifest`），同时打开开关；daemon 按日历 `interval_secs`
+  对账（默认 10s），新装无需重启。
 - **升级**：换掉 `yi-agent` 之后，已经在跑的 `yi-agent kanban run` 进程仍持有
   **旧 inode**，会继续用旧代码——表现为投递被静默拒绝、卡片不出现。必须让 `run`
   退出一次（`pkill -f "yi-agent kanban run"`，监督器会拉起新进程），再核对 inode 一致。
 - **skill 无需手工同步**：每次启动都会把内置的 `superpowers-kanban/SKILL.md`
-  按内容哈希释放到系统 skill 目录。**用户层旧副本会遮蔽内置版**——若
-  `~/.yi-agent/skills/superpowers-kanban/SKILL.md` 还在（历史手工复制的那个），
-  删掉它，让内置版生效。skill 只对**新开会话**生效，已开的旧会话不会重新扫描。
+  按内容哈希释放到系统 skill 目录。**同名两条都会被列出，用户层那条排在
+  前面**——若 `~/.yi-agent/skills/superpowers-kanban/SKILL.md` 还在（历史手工
+  复制的那个，命令行面还停在 `superpowers-kanban <verb>`），模型容易选到旧的，
+  删掉它让内置版生效。skill 只对**新开会话**生效，已开的旧会话不会重新扫描。
 
 ## 卸载
 
