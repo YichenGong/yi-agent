@@ -39,6 +39,12 @@ pub struct ColdFileStamp {
     pub meta: Option<FileIdentity>,
     pub log: Option<FileIdentity>,
     pub partial: Option<FileIdentity>,
+    /// SQLite 侧的粗略指纹：`(COUNT(*), MAX(seq), ctx 存在)`。
+    ///
+    /// 迁移后 `.jsonl` 不存在，只靠文件指纹会把「父又写了一轮」当成没变，
+    /// 让调用方的重试循环对着已迁移的父变成空转。没有 DB 文件时为 `None`，
+    /// 于是未迁移路径上这个字段是 no-op。
+    pub db: Option<(u64, i64, i64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +91,11 @@ impl ThreadStore {
         // 先取指纹再读内容：读完再取一次（由调用方做）才能证明「读到的就是
         // 判定时的那个文件」。顺序反过来会在读与取指纹之间留下盲区。
         let stamp = self.side_cold_stamp(id)?;
+
+        // 迁移过的会话已经没有 `.jsonl`：历史在 SQLite 里。走只读分支。
+        if !log_path.exists() {
+            return self.read_side_snapshot_from_db(id, stamp, &partial_path);
+        }
 
         let meta_text = read_bounded(&meta_path, SIDE_META_MAX_BYTES)?;
         let log_text = read_bounded(&log_path, SIDE_LOG_MAX_BYTES)?;
@@ -160,6 +171,103 @@ impl ThreadStore {
         }))
     }
 
+    /// 迁移后的严格冷读：历史在 SQLite 里，`.jsonl` 已不存在。
+    ///
+    /// 三条硬约束，与文本分支完全一致：
+    /// - **只读**：`open_read_only` 绝不创建 `threads.db`、绝不写盘、绝不取 writer
+    ///   lock。打开旁支不能改变父会话的磁盘状态。
+    /// - **严格**：`load_full(strict = true)` 让坏 `item_json` / `messages_json` /
+    ///   `totals_json` 变成错误，而不是「跳过这一行」。
+    /// - **错误文案不变**：空历史仍是 `"thread {id} has no restorable messages"`，
+    ///   有历史无 meta 仍是 `"thread {id} has history but no meta file"` —— 调用方与
+    ///   测试逐字匹配这些字符串。
+    ///
+    /// 一处必须写明的语义损失：`thread_context` 只保留**最新**一份 `messages`
+    /// 快照，旧版逐行能校验到的「每一轮历史 messages」在迁移后已不存在。严格性
+    /// 因此只作用于尚存的数据，而不是被悄悄放宽了。
+    fn read_side_snapshot_from_db(
+        &self,
+        id: &str,
+        stamp: ColdFileStamp,
+        partial_path: &std::path::Path,
+    ) -> io::Result<Option<StrictThreadSnapshot>> {
+        let db_path = self.root().join("threads.db");
+        let conn = crate::thread_db::open_read_only(&db_path)?;
+
+        // 与文本分支「三个文件都不存在 ⇒ Ok(None)」对齐：meta、历史（这里在 SQLite
+        // 里）、partial 三者都缺席才是「没有可继承的东西」。任一存在就继续往下走，
+        // 于是「只有 meta、没有历史」仍然报 `has no restorable messages` 而不是
+        // 悄悄返回 None —— 这正是 `thread/clear` 之后的形状。
+        let has_rows = match &conn {
+            Some(conn) => crate::thread_db::has_thread_data_on(conn, id)?,
+            None => false,
+        };
+        let partial_text = read_bounded(partial_path, SIDE_PARTIAL_MAX_BYTES)?;
+        let meta_text = read_bounded(&self.meta_path(id), SIDE_META_MAX_BYTES)?;
+        if meta_text.is_none() && !has_rows && partial_text.is_none() {
+            return Ok(None);
+        }
+
+        // meta 仍从 `.meta.json` 读，策略与文本分支一致（有历史必须有 meta）。
+        let meta_text = meta_text.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("thread {id} has history but no meta file"),
+            )
+        })?;
+        let meta: ThreadMeta = serde_json::from_str(&meta_text).map_err(io_err)?;
+        if meta.thread_id != id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "thread {id} meta names a different thread: {:?}",
+                    meta.thread_id
+                ),
+            ));
+        }
+
+        let full = match &conn {
+            Some(conn) => crate::thread_db::ThreadDb::load_full_from(conn, id, true)?,
+            None => crate::thread_db::DbFullThread {
+                items: Vec::new(),
+                messages: Vec::new(),
+                usage: None,
+                totals: crate::thread_store::UsageTotals::default(),
+                has_rows: false,
+            },
+        };
+
+        let mut attachments: Vec<crate::protocol::Attachment> = Vec::new();
+        collect_attachments(&full.items, &mut attachments);
+        let mut messages = full.messages;
+
+        // partial：尚未收尾的那一轮是真实内容，必须纳入；规则与文本分支一致——
+        // 它的 messages 更新，且**不**升格、不清空。
+        if let Some(text) = &partial_text {
+            let partial: PartialTurn = serde_json::from_str(text).map_err(io_err)?;
+            collect_attachments(&partial.items, &mut attachments);
+            if !partial.messages.is_empty() {
+                messages = partial.messages;
+            }
+        }
+
+        if messages.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("thread {id} has no restorable messages"),
+            ));
+        }
+
+        let safe = forkable_messages(&yi_agent_core::Session::from_messages(messages));
+
+        Ok(Some(StrictThreadSnapshot {
+            meta,
+            messages: safe,
+            attachments,
+            stamp,
+        }))
+    }
+
     /// 三个文件的当前身份。路径不存在记为 `None`，其它错误原样返回。
     pub fn side_cold_stamp(&self, id: &str) -> io::Result<ColdFileStamp> {
         if !valid_id(id) {
@@ -168,10 +276,15 @@ impl ThreadStore {
                 format!("not a valid thread id: {id:?}"),
             ));
         }
+        let db = match crate::thread_db::open_read_only(&self.root().join("threads.db"))? {
+            Some(conn) => Some(crate::thread_db::db_fingerprint(&conn, id)?),
+            None => None,
+        };
         Ok(ColdFileStamp {
             meta: file_identity(&self.meta_path(id))?,
             log: file_identity(&self.log_path(id))?,
             partial: file_identity(&self.partial_path(id))?,
+            db,
         })
     }
 }

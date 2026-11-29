@@ -1149,15 +1149,14 @@ async fn thread_clear_empties_the_context_and_resume_does_not_revive_it() {
         r#"{{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"hello"}}]}}}}"#
     ))
     .await;
-    let log = dir
-        .path()
-        .join(".yi-agent/threads")
-        .join(format!("{tid}.jsonl"));
+    // 迁移后落盘在 SQLite 里：等库中出现 item，而不是等 `.jsonl` 非空。
+    let observing_store = crate::thread_store::ThreadStore::new(dir.path());
     let mut persisted = false;
     let deadline = tokio::time::Instant::now() + EVENT_WAIT;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(t) = std::fs::read_to_string(&log)
-            && !t.trim().is_empty()
+        if observing_store
+            .persisted_item_count_for_test(&tid)
+            .is_ok_and(|n| n > 0)
         {
             persisted = true;
             break;

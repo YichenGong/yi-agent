@@ -15,6 +15,18 @@
  */
 import type { Item, WireTotals, WireUsage } from "./protocol";
 
+/**
+ * Mobile/remote client paging bounds.
+ *
+ * Kept separate from `DEFAULT_LIMITS` (60/200) which governs desktop's local
+ * virtualized transcript window. Remote clients pull a small tail first so
+ * opening a thread over the relay completes in milliseconds.
+ */
+export const REMOTE_HISTORY_LIMITS = {
+  initialSize: 10,
+  pageSize: 20,
+} as const;
+
 /** `thread/readItems` result, as far as the remote history path reads it. */
 export interface ReadItemsResponse {
   items: Item[];

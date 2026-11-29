@@ -667,18 +667,21 @@ async fn a_delivered_message_reaches_the_lead_thread() {
     // 测试专用入口直接投递,避免依赖真实模型。
     Harness::deliver_lead_message_for_test(&h, _dir.path(), "thread-sender-1", "需要你裁决 X");
 
-    // 组长 thread 的 `.jsonl` 必须出现那条消息(以用户消息形式注入)。
-    // 断言直接钉在**主日志**上:`ThreadStore::load` 在崩溃残留时也会采纳
+    // 组长 thread 的**已落盘 item**里必须出现那条消息(以用户消息形式注入)。
+    // 断言直接钉在**主存储**上:`ThreadStore::load` 在崩溃残留时也会采纳
     // checkpoint,只看 `load` 的结果无法区分「已 append」与「只写了
-    // partial」,而本任务要求的正是那条 append。
-    let log = _dir
-        .path()
-        .join(".yi-agent/threads")
-        .join(format!("{lead_id}.jsonl"));
+    // partial」,而本任务要求的正是那条 append。迁移后主存储是 SQLite,
+    // 所以判据改成读库里的 items。
+    let appending_store = crate::thread_store::ThreadStore::new(_dir.path());
     let deadline = std::time::Instant::now() + EVENT_WAIT;
     loop {
-        let appended = std::fs::read_to_string(&log)
-            .map(|text| text.contains("需要你裁决 X"))
+        let appended = appending_store
+            .persisted_item_jsons_for_test(&lead_id)
+            .map(|items| {
+                items
+                    .iter()
+                    .any(|it| it.to_string().contains("需要你裁决 X"))
+            })
             .unwrap_or(false);
         // `_dir` 持有隔离 workdir;它就在本测试的栈上,直接复用它。
         let store = crate::thread_store::ThreadStore::new(_dir.path());

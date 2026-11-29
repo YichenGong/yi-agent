@@ -3958,7 +3958,16 @@ describe("App remote subscription wiring (S2)", () => {
     ];
     // Every seeded thread reports running: a passive look must not interrupt it.
     state.listStatus = "running";
-    state.dataSources["thread/readItems"] = () => ({ items: [] });
+    // 补齐读能带 `afterItemId` 时才有差量可拉；这里模拟「没有可用游标」（服务端
+    // 退化成有界尾部窗口）并回 `hasOlder: true`。
+    state.dataSources["thread/readItems"] = (params) =>
+      (params as { afterItemId?: string }).afterItemId
+        ? { items: [] }
+        : {
+            items: [{ type: "agentMessage" as const, id: "i-tail", text: "tail window" }],
+            hasOlder: true,
+            oldestItemId: "i-tail",
+          };
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/subscribe")).toBe(true),
@@ -3977,6 +3986,18 @@ describe("App remote subscription wiring (S2)", () => {
     );
     // The defining property: looking at a running thread never resumes it.
     expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(0);
+    // 运行态补齐同样有界：没有可用游标时必须退化成有界尾部窗口（limit 10），
+    // 而不是让服务端把整段历史经 relay 重发。
+    const viewed = clients[0].requests.filter(
+      (r) =>
+        r.method === "thread/readItems" &&
+        (r.params as { threadId: string }).threadId === "t2",
+    );
+    expect(viewed[0]!.params).toEqual({ threadId: "t2", limit: 10 });
+    // 尾部窗口回了 hasOlder：分页状态必须跟着这次回包重建，上翻入口才出得来。
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "加载更早消息" })).toBeTruthy(),
+    );
   });
 });
 
@@ -5951,6 +5972,13 @@ describe("App mobile local cache", () => {
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
+    // 带游标的补齐同样有界：走 `afterItemId` 的差量读也必须带
+    // `REMOTE_HISTORY_LIMITS.initialSize`（10），否则服务端可以回无边界的增量
+    // （brief Step 3.2 要求 with / without `afterItemId` 两种形态都被钉住；
+    // 无游标的形态见 "catches a cold running thread up ..."）。
+    expect(
+      clients[0].requests.find((r) => r.method === "thread/readItems")?.params,
+    ).toEqual({ threadId: "t1", afterItemId: "i-old", limit: 10 });
     await waitFor(() => expect(screen.getByText("fresh tail")).toBeTruthy());
   });
 
@@ -5996,7 +6024,12 @@ describe("App mobile local cache", () => {
     expect(clients.length).toBe(1);
     // 且补的是**差量**：带上原连接的尾部游标。
     const reads = clients[0].requests.filter((r) => r.method === "thread/readItems");
-    expect(reads[reads.length - 1]!.params).toEqual({ threadId: "t1", afterItemId: "i-old" });
+    // 差量补齐同样有界：`limit` 恒为 REMOTE_HISTORY_LIMITS.initialSize（10）。
+    expect(reads[reads.length - 1]!.params).toEqual({
+      threadId: "t1",
+      afterItemId: "i-old",
+      limit: 10,
+    });
 
     // 再切回一次：连接依旧存活，故**仍然**不重建，并再补一次差量。
     //
@@ -6013,7 +6046,11 @@ describe("App mobile local cache", () => {
     );
     expect(clients.length).toBe(1);
     const reads2 = clients[0].requests.filter((r) => r.method === "thread/readItems");
-    expect(reads2[reads2.length - 1]!.params).toEqual({ threadId: "t1", afterItemId: "i-old" });
+    expect(reads2[reads2.length - 1]!.params).toEqual({
+      threadId: "t1",
+      afterItemId: "i-old",
+      limit: 10,
+    });
   });
 
   it("re-tops-up a none thread on a new connection after a foreground reconnect", async () => {
@@ -8853,6 +8890,42 @@ describe("App desktop history snapshot", () => {
     expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
   });
 
+  it("never pages a desktop trimmed cache with the remote page size", async () => {
+    // 回归（fix round 1）：`loadOlderItems` 的两个 limit 改成"按客户端分支"后，桌面端
+    // 必须仍然落在 `DEFAULT_LIMITS`（200/60），绝不落到远端的 20/10。
+    //
+    // 桌面端的裁剪缓存也会置 `hasOlder`，于是「加载更早消息」入口在桌面端同样出现
+    // （与远端同一套 UI）。这里端到端钉住它的代价：点击后**不发任何**
+    // `thread/readItems`——`loadOlderItems` 开头的 `isRemoteClient()` 门把桌面挡在
+    // 翻页之外。若有人删掉那道门（让桌面也走分页），本用例立刻会看到一条带 limit 的
+    // 读，从而迫使改动者显式决定桌面端该用哪个页长（200，不是 20）。
+    await seed();
+    const entry = (await contentStore.desktop!.read("t1"))!;
+    await contentStore.desktop!.write({ ...entry, trimmed: true });
+    // resume 挂起：本次只关心分页入口，不掺入回放对内容的改写。
+    state.dataSources["thread/resume"] = () => new Promise(() => {});
+    state.dataSources["thread/readItems"] = () => ({ items: [], hasOlder: false });
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("desktop cached text")).toBeTruthy());
+    const button = await screen.findByRole("button", { name: "加载更早消息" });
+    const before = clients[0].requests.length;
+    fireEvent.click(button);
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const reads = clients[0].requests
+      .slice(before)
+      .filter((r) => r.method === "thread/readItems");
+    // 桌面端不翻页：既没有远端页长（20）、也没有桌面页长（200）的读发出。
+    expect(reads).toEqual([]);
+    // 明确把「远端页长泄漏到桌面」这一具体失败形态也钉住。
+    expect(
+      clients[0].requests.some(
+        (r) =>
+          r.method === "thread/readItems" &&
+          (r.params as { limit?: number }).limit === 20,
+      ),
+    ).toBe(false);
+  });
+
   it("fetches the full running history even when cache metadata arrives late", async () => {
     await seed();
     const real = contentStore.desktop!;
@@ -10190,8 +10263,9 @@ describe("App remote stage2 paged history + lazy activation", () => {
     render(<App />);
 
     await waitFor(() => expect(reads().length).toBeGreaterThan(0));
-    // 只发一条有界尾部读：limit 就是 DEFAULT_LIMITS.initialSize（60）。
-    expect(reads()).toEqual([{ threadId: "t1", limit: 60 }]);
+    // 只发一条有界尾部读：limit 就是 REMOTE_HISTORY_LIMITS.initialSize（10）。
+    // 远端不复用桌面端的 DEFAULT_LIMITS（60）——手机端只要最新一屏。
+    expect(reads()).toEqual([{ threadId: "t1", limit: 10 }]);
     // 冷开**绝不**建运行环境。
     expect(resumes()).toHaveLength(0);
     // 服务端说还有更早的 → 顶部入口出现。
@@ -10270,7 +10344,8 @@ describe("App remote stage2 paged history + lazy activation", () => {
     );
     const page = reads().find((r) => r.beforeItemId === "i-41")!;
     expect(page.threadId).toBe("t1");
-    expect(page.limit).toBe(200);
+    // 远端向上翻页是 REMOTE_HISTORY_LIMITS.pageSize（20），不是桌面的 200。
+    expect(page.limit).toBe(20);
     // 旧条目拼在头部、新条目仍在。
     await waitFor(() => expect(screen.getByText("older message")).toBeTruthy());
     expect(screen.getByText("tail message")).toBeTruthy();
@@ -10289,7 +10364,7 @@ describe("App remote stage2 paged history + lazy activation", () => {
       const p = params as { beforeItemId?: string; afterItemId?: string; limit?: number };
       if (p.beforeItemId === "i-41") return { items: [], hasOlder: false, anchorMissing: true };
       if (p.afterItemId) return { items: [], hasOlder: false };
-      if (p.limit === 60) {
+      if (p.limit === 10) {
         tailReads += 1;
         // 首次冷开给出分页元数据；anchorMissing 之后的那次重拉给新的尾部。
         return tailReads === 1
@@ -10571,7 +10646,12 @@ describe("App foreground wake probe", () => {
     expect(count(clients[0], "thread/listAll")).toBe(listBefore + 1);
     expect(count(clients[0], "thread/readItems")).toBe(readsBefore + 1);
     const tailReads = clients[0].requests.filter((r) => r.method === "thread/readItems");
-    expect(tailReads[tailReads.length - 1]!.params).toEqual({ threadId: "t1", afterItemId: "i-1" });
+    // 有 afterItemId 时仍带 limit：远端任何补齐都不得无界。
+    expect(tailReads[tailReads.length - 1]!.params).toEqual({
+      threadId: "t1",
+      afterItemId: "i-1",
+      limit: 10,
+    });
 
     // 全程没有新建客户端、没有再握手。
     expect(clients.length).toBe(1);
@@ -10638,7 +10718,8 @@ describe("App foreground wake probe", () => {
     expect(count(clients[0], "ping")).toBe(1);
     expect(count(clients[0], "thread/readItems")).toBe(readsBefore + 1);
     const tailReads = clients[0].requests.filter((r) => r.method === "thread/readItems");
-    expect(tailReads[tailReads.length - 1]!.params).toEqual({ threadId: "t-empty" });
+    // 无 afterItemId（空会话/游标丢失）时必须退化成有界尾部窗口，而不是全量。
+    expect(tailReads[tailReads.length - 1]!.params).toEqual({ threadId: "t-empty", limit: 10 });
     expect(clients.length).toBe(1);
   });
 });

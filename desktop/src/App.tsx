@@ -144,7 +144,11 @@ import {
   type ContentMetaItem,
 } from "./lib/contentMetaIndex";
 import { resolveSyncPlan, type SyncAction } from "./lib/syncPlan";
-import { derivePaginationFromRead, type ReadItemsResponse } from "./lib/remoteHistory";
+import {
+  derivePaginationFromRead,
+  REMOTE_HISTORY_LIMITS,
+  type ReadItemsResponse,
+} from "./lib/remoteHistory";
 import type { SelectPath } from "./lib/handshakePerf";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
 import { useRuntimeLease } from "./hooks/useRuntimeLease";
@@ -1842,17 +1846,28 @@ export default function App() {
           void (async () => {
             let failed: unknown = null;
             try {
-              const r = await c0.request<{
-                items: Item[];
-                usage?: WireUsage | null;
-                totals?: WireTotals | null;
-              }>(
+              const r = await c0.request<ReadItemsResponse>(
                 "thread/readItems",
-                after ? { threadId: id, afterItemId: after } : { threadId: id },
+                after
+                  ? {
+                      threadId: id,
+                      afterItemId: after,
+                      limit: REMOTE_HISTORY_LIMITS.initialSize,
+                    }
+                  : { threadId: id, limit: REMOTE_HISTORY_LIMITS.initialSize },
               );
               const v = store.peek(id);
               if (v) {
                 v.session.upsertItems(r.items);
+                // 远端的补齐读一律有界（`initialSize`）。`after` 正常命中时服务端只
+                // 回增量，分页状态不动；否则 `after` 缺失或锚点失效退化成了尾部
+                // 窗口，`v.hasOlder`/`v.oldestItemId` 必须按这次回包重建，否则用户
+                // 拿到一段被截断的尾部却翻不到更早的历史。
+                if (!after || r.hasOlder === true) {
+                  const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
+                  v.hasOlder = pg.hasOlder;
+                  v.oldestItemId = pg.oldestItemId;
+                }
                 // 这条路径上不会有 live 用量通知（会话在跑、只读补齐、不 resume）：
                 // 不垫上服务端回传的上一轮快照，`/usage` 就永远显示「没有用量」。
                 v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
@@ -1945,7 +1960,7 @@ export default function App() {
           try {
             const r = await tailClient.request<ReadItemsResponse>("thread/readItems", {
               threadId: id,
-              limit: DEFAULT_LIMITS.initialSize,
+              limit: REMOTE_HISTORY_LIMITS.initialSize,
             });
             // 快照校验：切了客户端、会话被换掉或删掉、已换到别的槽位、或已超时 ⇒ 丢弃。
             if (!currentAttempt()) return;
@@ -2275,7 +2290,18 @@ export default function App() {
   const loadOlderItems = async (id: string): Promise<void> => {
     const v = store.peek(id);
     const client = clientRef.current;
-    if (!isRemoteClient() || !v || !client) return;
+    const remote = isRemoteClient();
+    // 页长按客户端取值：远端经 relay 走 `REMOTE_HISTORY_LIMITS`（20/10），桌面本地
+    // 仍用 `DEFAULT_LIMITS`（200/60）。桌面目前被下面的 `!remote` 早退挡在分页之外，
+    // 但 `else` 分支必须留成桌面口径——否则一旦那道门被放松，桌面会静默拿到远端的
+    // 小页长，正是 spec §3 非目标（"桌面行为必须不变"）要防的。
+    const pageLimit = remote
+      ? REMOTE_HISTORY_LIMITS.pageSize
+      : DEFAULT_LIMITS.pageSize;
+    const tailLimit = remote
+      ? REMOTE_HISTORY_LIMITS.initialSize
+      : DEFAULT_LIMITS.initialSize;
+    if (!remote || !v || !client) return;
     if (!v.hasOlder || v.loadingOlder || !v.oldestItemId) return;
     const epoch = v.session.contentEpoch;
     const cursor = v.oldestItemId;
@@ -2290,14 +2316,14 @@ export default function App() {
       const r = await client.request<ReadItemsResponse>("thread/readItems", {
         threadId: id,
         beforeItemId: cursor,
-        limit: DEFAULT_LIMITS.pageSize,
+        limit: pageLimit,
       });
       if (!stillCurrent()) return;
       if (r.anchorMissing) {
         // 锚点已不在服务端日志里（期间被压缩/重写）：游标作废，重置分页并按尾部
         // 重新拉一次，用户仍能继续往前翻（spec §3.4）。
         store.resetPagination(id);
-        await readTailIntoView(id, v.session, DEFAULT_LIMITS.initialSize);
+        await readTailIntoView(id, v.session, tailLimit);
         return;
       }
       const added = v.session.prependItems(Array.isArray(r.items) ? r.items : []);
@@ -3085,20 +3111,37 @@ export default function App() {
         const view = store.peek(id);
         if (!view || view.syncState === "syncing" || inFlightResume.current.has(id)) return;
         const after = view.session.lastServerItemId;
+        // 远端连接一律有界：`limit: initialSize` 保证切回前台时的静默补齐不会把
+        // 整段历史经中继重发。桌面端（stdio 本地模式）保持原样——它是本机读盘，
+        // 没有 relay 成本，改它会让桌面端分页窗口变小（spec §3 非目标）。
+        const remote = isRemoteClient();
         void (async () => {
           try {
-            const r = await client.request<{
-              items: Item[];
-              usage?: WireUsage | null;
-              totals?: WireTotals | null;
-            }>(
+            const r = await client.request<ReadItemsResponse>(
               "thread/readItems",
-              after ? { threadId: id, afterItemId: after } : { threadId: id },
+              remote
+                ? after
+                  ? {
+                      threadId: id,
+                      afterItemId: after,
+                      limit: REMOTE_HISTORY_LIMITS.initialSize,
+                    }
+                  : { threadId: id, limit: REMOTE_HISTORY_LIMITS.initialSize }
+                : after
+                  ? { threadId: id, afterItemId: after }
+                  : { threadId: id },
             );
             const v = store.peek(id);
             // 期间换了会话/连接：这批条目属于旧视图，丢弃。
             if (!v || v !== view || clientRef.current !== client) return;
             v.session.upsertItems(r.items);
+            // 同 selectThread 的补齐分支：`after` 缺失或服务端退化成尾部窗口时，
+            // 分页状态必须跟着这次回包走，否则上翻入口与实际内容脱节。
+            if (remote && (!after || r.hasOlder === true)) {
+              const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
+              v.hasOlder = pg.hasOlder;
+              v.oldestItemId = pg.oldestItemId;
+            }
             v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
             v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
             force((n) => n + 1);

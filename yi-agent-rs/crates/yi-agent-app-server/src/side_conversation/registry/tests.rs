@@ -456,10 +456,13 @@ async fn side_open_during_a_parent_turn_does_not_touch_parent_files() {
     let log_path = store.log_path("p1");
     let meta_path = store.meta_path("p1");
     let partial_path = store.partial_path("p1");
+    // 迁移后历史在 SQLite 里，`p1.jsonl` 已被改名走：字节比对要包含库文件。
+    let db_path = store.root().join("threads.db");
     let before = (
-        std::fs::read(&log_path).unwrap(),
+        std::fs::read(&log_path).ok(),
         std::fs::read(&meta_path).unwrap(),
         std::fs::read(&partial_path).unwrap(),
+        std::fs::read(&db_path).unwrap(),
     );
 
     let mut cfg = crate::test_support::test_config();
@@ -485,13 +488,15 @@ async fn side_open_during_a_parent_turn_does_not_touch_parent_files() {
     assert_eq!(registry.list("p1").await.len(), 1, "只该有一个旁支");
 
     let after = (
-        std::fs::read(&log_path).unwrap(),
+        std::fs::read(&log_path).ok(),
         std::fs::read(&meta_path).unwrap(),
         std::fs::read(&partial_path).unwrap(),
+        std::fs::read(&db_path).unwrap(),
     );
-    assert_eq!(before.0, after.0, "父 jsonl 不得被改写");
+    assert_eq!(before.0, after.0, "父 jsonl 不得被改写（迁移后应仍不存在）");
     assert_eq!(before.1, after.1, "父 meta 不得被改写");
     assert_eq!(before.2, after.2, "父 partial 不得被改写");
+    assert_eq!(before.3, after.3, "父 SQLite 不得被改写");
 
     registry.shutdown().await;
 }

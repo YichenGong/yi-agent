@@ -1,11 +1,16 @@
-//! thread 会话持久化:每 thread 一个只追加 `.jsonl` 日志 + 一个可变 `.meta.json`。
+//! thread 会话持久化:SQLite(`threads.db`)承载 items 与 LLM 上下文,`.meta.json`
+//! 承载会话身份,`.partial.json` 承载崩溃残留的进行中 turn。
 //!
 //! 目录布局 `<workdir>/.yi-agent/threads/`:
-//! - `<thread_id>.jsonl`     只追加,每 turn 一行 `TurnLine::Turn`
+//! - `threads.db`            WAL 模式 SQLite:`thread_items`(可分页的展示行)+
+//!   `thread_context`(最新一份 `messages` / `usage` / 累计 `totals`)
+//! - `<thread_id>.jsonl`     旧版只追加日志;首次访问时懒迁移进 `threads.db` 并改名为
+//!   `<thread_id>.jsonl.migrated`(保留原文件便于排查,不再读写)
 //! - `<thread_id>.meta.json` 可变,整体原子重写
+//! - `<thread_id>.partial.json` 进行中 turn 的 checkpoint
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +35,11 @@ pub enum ThreadMode {
 /// 合法的颜色标签 id。顺序即 UI 菜单顺序，**不含灰色**（深色主题下与「无标签」
 /// 难以区分）。
 pub const TAG_IDS: [&str; 6] = ["red", "orange", "yellow", "green", "blue", "purple"];
+
+/// `thread/readItems` 向上翻页(`beforeItemId`)在未显式给 `limit` 时的默认页大小。
+pub(crate) const DEFAULT_BEFORE_PAGE_LIMIT: usize = 200;
+/// 任何模式下 `limit` 的硬上限:防止一次请求把整段历史经中继重发。
+pub(crate) const MAX_READ_ITEMS_LIMIT: usize = 500;
 
 /// 该字符串是否是合法的颜色标签 id。
 pub fn is_valid_tag(id: &str) -> bool {
@@ -293,26 +303,6 @@ pub enum TurnLine {
     },
 }
 
-/// `.jsonl` 一行的**极轻量投影**：只解析出 item 的 `id`。
-///
-/// `contains_item_id` 只需要判断某个 id 在不在，不需要 message 正文、usage 或
-/// 工具调用参数。走完整的 `TurnLine` 会把整份历史反序列化进内存——20 条 hint
-/// 的握手对账上就是几十次全量解析，而这里每个 item 只留一个字符串。
-#[derive(serde::Deserialize)]
-struct IdOnlyItem {
-    id: Option<String>,
-}
-
-/// `TurnLine` 的 id-only 投影。tag 必须与落盘格式一致（`snake_case` 的 `turn`）。
-#[derive(serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum IdOnlyTurnLine {
-    Turn {
-        #[serde(default)]
-        items: Vec<IdOnlyItem>,
-    },
-}
-
 /// 进行中 turn 的 checkpoint：崩溃后据此恢复"已完成的部分"。
 ///
 /// 写时机见 `server.rs` 的 driver：turn 开始写一次，之后每次 item finalize
@@ -353,11 +343,51 @@ pub struct LoadedThread {
     pub pending_turn: bool,
 }
 
+/// `thread/readItems` 的入参:四种分页模式互斥,优先级 `after` > `before` > `limit` > 全量。
+#[derive(Debug, Clone, Default)]
+pub struct ReadItemsQuery {
+    pub after: Option<String>,
+    pub before: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// `thread/readItems` 的一页结果。
+///
+/// 与 `rpc/thread/content` 既有的 `ReadItemsSlice` 字段一一对应,外加 `usage` /
+/// `totals`,好让 `/usage` 从 `read_items_page` 与 `load` 拿到一致的数。
+#[derive(Debug)]
+pub struct ReadItemsPage {
+    pub items: Vec<Item>,
+    pub has_older: bool,
+    pub oldest_item_id: Option<String>,
+    pub total_count: usize,
+    pub anchor_missing: bool,
+    pub usage: Option<TurnUsage>,
+    pub totals: UsageTotals,
+}
+
 /// 纯存储层:不依赖协议/agent 之外的状态。
 pub struct ThreadStore {
     root: PathBuf,
     /// 串行化 meta 的读-改-写:driver 的 `touch` 与主循环的 `rename` 会并发写同一文件。
     meta_lock: std::sync::Mutex<()>,
+    /// 串行化懒迁移的冷路径。`ThreadStore` 经 `Arc` 跨 `spawn_blocking` 共享,
+    /// 同一时刻只允许一个线程把某个 `<id>.jsonl` 搬进 SQLite。
+    migrate_lock: std::sync::Mutex<()>,
+    /// 已经检查/完成过迁移的 thread id。热路径只锁它 + `contains`,**不**做任何
+    /// 文件 stat 或 SQL——这是 `ensure_migrated` 的开销上限。
+    migrated_checked: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// 取 `items` 的**最后** `n` 条(按显示顺序保留尾部)。
+///
+/// `read_items_page` 在「窗口完全落在未提交 partial 里」时用它截尾部;写成
+/// 独立小函数是为了让那几处 `saturating_sub` 的边界一眼可见。
+fn trim_tail(mut items: Vec<Item>, n: usize) -> Vec<Item> {
+    if items.len() > n {
+        items.drain(..items.len() - n);
+    }
+    items
 }
 
 /// 把 `src` 下的普通文件复制到 `dst`，跳过分片上传的 `.tmp` 暂存区。
@@ -446,6 +476,8 @@ impl ThreadStore {
         Self {
             root: workdir.join(".yi-agent").join("threads"),
             meta_lock: std::sync::Mutex::new(()),
+            migrate_lock: std::sync::Mutex::new(()),
+            migrated_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -485,6 +517,106 @@ impl ThreadStore {
 
     pub(crate) fn log_path(&self, id: &str) -> PathBuf {
         self.root.join(format!("{id}.jsonl"))
+    }
+
+    /// 已懒迁移过的旧日志。迁移成功后 `<id>.jsonl` 原子改名到这里,不再读写。
+    fn migrated_log_path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.jsonl.migrated"))
+    }
+
+    /// 本 store 的 SQLite 句柄。每次调用都很轻(只存一个 `PathBuf`,连接按需打开)。
+    fn db(&self) -> crate::thread_db::ThreadDb {
+        crate::thread_db::ThreadDb::new(self.root.join("threads.db"))
+    }
+
+    /// 确保 `<id>.jsonl`(若存在)已经搬进 SQLite。
+    ///
+    /// 热路径只锁 `migrated_checked` 并 `contains`:零 stat、零 SQL。冷路径持
+    /// `migrate_lock` 后**再查一次**,避免两个线程同时为同一 id 白跑迁移。
+    ///
+    /// 事务先提交、再改名为 `.migrated`:
+    /// - 提交前崩溃 ⇒ SQLite 自动回滚,`.jsonl` 原样保留,下次重新迁移;
+    /// - 提交后、改名(删旧文件)前崩溃 ⇒ `migrate_if_empty` 见到已有行返回
+    ///   `false`(幂等),仍会走到改名,不会重复插入。
+    fn ensure_migrated(&self, id: &str) -> io::Result<()> {
+        {
+            let checked = self
+                .migrated_checked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if checked.contains(id) {
+                return Ok(());
+            }
+        }
+
+        let _guard = self
+            .migrate_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let checked = self
+                .migrated_checked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if checked.contains(id) {
+                return Ok(());
+            }
+        }
+
+        let log = self.log_path(id);
+        if log.exists() {
+            // 宽松读(损坏行跳过并记 stderr),与旧 `load` 的容错一致。
+            let (items, messages, usage, totals) = self.read_log(id);
+            self.db()
+                .migrate_if_empty(id, &items, &messages, usage.as_ref(), &totals)?;
+            match std::fs::rename(&log, self.migrated_log_path(id)) {
+                Ok(()) => {}
+                // 并发进程/线程已先迁移并改名:不是错误。
+                Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        self.migrated_checked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string());
+        Ok(())
+    }
+
+    /// thread 是否已知:meta、未迁移的旧日志、或 SQLite 里已有它的行,任一成立即算。
+    ///
+    /// 这是 `load` / `read_items_page` 判定「unknown thread」的唯一入口,`None`
+    /// 由调用方映射成 `unknown_thread`。
+    fn thread_known(&self, id: &str) -> io::Result<bool> {
+        if self.meta_path(id).exists() || self.log_path(id).exists() {
+            return Ok(true);
+        }
+        self.db().has_thread_data(id)
+    }
+
+    /// 读 checkpoint,并判定它是否为**未提交**的一轮。
+    ///
+    /// 未提交 = 有 items 且首个 item id 不在 SQLite 里——与旧
+    /// [`Self::partial_is_committed`] 同一判据,只是把「主日志 items」换成
+    /// `thread_items` 的存在性查询(O(log N),不再全量扫日志)。已提交却残留的
+    /// partial 一律忽略(不合并、不计数)。
+    ///
+    /// 返回 `(partial, uncommitted)`。`partial` 为 `None` 表示没有可读的
+    /// checkpoint(缺失或损坏)。
+    fn uncommitted_partial(&self, id: &str) -> io::Result<Option<(PartialTurn, bool)>> {
+        let Some(partial) = self.read_partial(id) else {
+            return Ok(None);
+        };
+        if partial.items.is_empty() {
+            return Ok(Some((partial, false)));
+        }
+        let first = partial.items.first().and_then(crate::server::item_id);
+        let committed = match first {
+            Some(first) => self.db().contains_item_id(id, first)?,
+            None => false,
+        };
+        Ok(Some((partial, !committed)))
     }
 
     pub fn create(&self, meta: &ThreadMeta) -> io::Result<()> {
@@ -653,18 +785,18 @@ impl ThreadStore {
         Ok(new_id.to_string())
     }
 
+    /// 追加一轮。写 SQLite 单事务:items 以 `(thread_id, seq)` 逐行插入,
+    /// `thread_context` 更新为最新一份 `messages` / `usage` 并累加 `totals`。
+    ///
+    /// 先把可能存在的旧 `.jsonl` 懒迁移进库,避免同一 thread 一半在库、一半在
+    /// 旧日志里。
     pub fn append_turn(&self, id: &str, turn: &TurnLine) -> io::Result<()> {
         if !valid_id(id) {
             return Err(invalid_id(id));
         }
         std::fs::create_dir_all(&self.root)?;
-        let mut line = serde_json::to_string(turn).map_err(io_err)?;
-        line.push('\n');
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.log_path(id))?;
-        f.write_all(line.as_bytes())
+        self.ensure_migrated(id)?;
+        self.db().append_turn(id, turn)
     }
 
     /// 读并拼接主 jsonl：返回 `(items, 最近一条 messages, 最近一条 usage, 累计用量)`。
@@ -770,8 +902,16 @@ impl ThreadStore {
         let log_text = read_optional_text(&log_path)?;
         let partial_text = read_optional_text(&partial_path)?;
 
-        // 三个文件都没有：这个会话从未落过盘。
-        if meta_text.is_none() && log_text.is_none() && partial_text.is_none() {
+        // 三个文件都没有，且 SQLite 里也没有它的行：这个会话从未落过盘。
+        //
+        // 注意这里只做「无任何痕迹」判定,不调用 `ensure_migrated`:后者会在
+        // `.jsonl` 存在时把它改名成 `.migrated`,而本函数的严格路径要求继续逐行
+        // 严格解析那个文件(失败时还断言文件字节未变)。迁移留给宽松入口。
+        if meta_text.is_none()
+            && log_text.is_none()
+            && partial_text.is_none()
+            && !self.db().has_thread_data(id)?
+        {
             return Ok(None);
         }
 
@@ -809,11 +949,26 @@ impl ThreadStore {
             ));
         }
 
-        // 日志：坏行不跳过（宽松入口才跳），逐行严格解析。
+        // 日志(历史 items / 上下文)：坏行不跳过(宽松入口才跳),逐行严格解析。
+        //
+        // 两条来源互斥:
+        // - `<id>.jsonl` 仍在 ⇒ 未迁移,沿用旧的严格文本解析(一字不改);
+        // - `.jsonl` 不存在 ⇒ 已迁移(或本来就是新会话),从 SQLite 严格读取
+        //   (`strict = true`:损坏的 item_json / messages_json 一律报错,不吞)。
         let mut items: Vec<Item> = Vec::new();
         let mut messages: Vec<Message> = Vec::new();
         let mut usage: Option<TurnUsage> = None;
         let mut totals = UsageTotals::default();
+        let mut has_log = log_text.is_some();
+        if log_text.is_none() {
+            let full = self.db().load_full(id, true)?;
+            // `has_rows` 含 `thread_context` 单行(空会话只写了上下文、没有 item)。
+            has_log = full.has_rows;
+            items = full.items;
+            messages = full.messages;
+            usage = full.usage;
+            totals = full.totals;
+        }
         if let Some(text) = &log_text {
             for line in text.lines() {
                 if line.trim().is_empty() {
@@ -881,7 +1036,7 @@ impl ThreadStore {
 
         // meta-only（没有 log、没有可采纳的 partial）拒绝：`/clear` 后的冷会话
         // 正属此列，失忆续跑比让用户人工处理更危险。
-        if log_text.is_none() && items.is_empty() {
+        if !has_log && items.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("thread {id} has only meta and no restorable history"),
@@ -1003,13 +1158,18 @@ impl ThreadStore {
         if !valid_id(id) {
             return Err(invalid_id(id));
         }
-        let log = self.log_path(id);
         let meta_path = self.meta_path(id);
-        if !log.exists() && !meta_path.exists() {
+        if !self.thread_known(id)? {
             return Ok(None);
         }
+        self.ensure_migrated(id)?;
 
-        let (mut items, mut messages, mut usage, mut totals) = self.read_log(id);
+        let full = self.db().load_full(id, false)?;
+        let (mut items, mut messages, mut usage, mut totals) =
+            (full.items, full.messages, full.usage, full.totals);
+        // `rebuild_meta` 只在 meta 缺失/损坏时用到 log 的 mtime 兜底;迁移后该
+        // 文件已不存在,此时退回 `now_millis`,与旧实现的兜底同属尽力而为。
+        let log = self.log_path(id);
 
         // One read, one decision: the policy below applies to this very meta
         // value, not to a pre-flight probe that a later read could contradict.
@@ -1323,70 +1483,28 @@ impl ThreadStore {
         Ok(())
     }
 
-    /// 该 thread 的日志里是否含某 item id（用于校验客户端上报的上下文锚点）。
+    /// 该 thread 是否含某 item id(用于校验客户端上报的上下文锚点)。
     ///
-    /// 读真实 `.jsonl` 而非信任 meta 的 `last_item_id` 冗余：冗余由
-    /// `persist_and_finish_turn` 维护，`promote_partial` 不维护它，故它可能偏旧；
-    /// 而「锚点是否仍在」是正确性判据，必须读权威来源。
+    /// 先查 SQLite 的 `idx_thread_items_item_id` 索引(`(thread_id, item_id)`),
+    /// 命中即早退;未命中再看未提交的 `.partial.json`。
     ///
-    /// 但「读权威来源」不等于「整份反序列化」。这里逐行流式扫描、只投影出 item
-    /// 的 id，并先做**子串预筛**：不含目标串的行连 JSON 都不解析。命中即早退，
-    /// 内存只保留一行，不再是整份历史。
-    ///
-    /// 与旧的 `read_log` 版本有一处**刻意的语义放宽**，不是等价重构：旧实现
-    /// 只扫主 `.jsonl`，未提交的 `.partial.json` 一律不算「在」；本实现扫完主
-    /// 日志未命中后会再查 partial，命中即判存在（spec §2.2.1：崩溃恢复后的锚点
-    /// 不该被误判缺失）。后果是调用方的语义也一起放宽——尤其是 `turn/start` 的
-    /// `contextAnchor` 校验：锚点只存在于未提交 partial 时，以前报
-    /// `stale_context`，现在放行。这是有意为之（更宽容的一侧），`thread_store`
+    /// 与更早的实现相比有一处**刻意的语义放宽**,不是等价重构:旧实现只扫主
+    /// `.jsonl`,未提交的 `.partial.json` 一律不算「在」;本实现查完库未命中后
+    /// 会再查 partial,命中即判存在(spec §2.2.1:崩溃恢复后的锚点不该被误判
+    /// 缺失)。后果是调用方的语义也一起放宽——尤其是 `turn/start` 的
+    /// `contextAnchor` 校验:锚点只存在于未提交 partial 时,以前报
+    /// `stale_context`,现在放行。这是有意为之(更宽容的一侧),`thread_store`
     /// 里有测试钉住。
     pub fn contains_item_id(&self, id: &str, item_id: &str) -> io::Result<bool> {
         if !valid_id(id) {
             return Err(invalid_id(id));
         }
-        match std::fs::File::open(self.log_path(id)) {
-            Ok(file) => {
-                for line in io::BufReader::new(file).lines() {
-                    let line = match line {
-                        Ok(line) => line,
-                        // 读错误与旧实现在**这一分支**上等价：旧版把整个文件读成
-                        // 字符串，出错只是记 stderr 并当成空日志（`read_log` 的
-                        // 行为），故这里也停下扫描、走后面的 partial 兜底 +
-                        // `false`。（整个函数并不与旧实现等价——见上面的 partial
-                        // 放宽说明。）
-                        Err(e) => {
-                            eprintln!("[app-server] failed to read thread log ({id}): {e}");
-                            break;
-                        }
-                    };
-                    // 子串预筛：绝大多数行不含目标 id，省掉 JSON 解析。
-                    if !line.contains(item_id) {
-                        continue;
-                    }
-                    match serde_json::from_str::<IdOnlyTurnLine>(&line) {
-                        Ok(IdOnlyTurnLine::Turn { items }) => {
-                            if items.iter().any(|it| it.id.as_deref() == Some(item_id)) {
-                                return Ok(true);
-                            }
-                        }
-                        // 损坏行跳过（与 `read_log` 一致），绝不让一行坏数据
-                        // 把整次锚点判定带崩。
-                        Err(e) => {
-                            eprintln!("[app-server] skipping corrupt thread log line ({id}): {e}")
-                        }
-                    }
-                }
-            }
-            Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("[app-server] failed to read thread log ({id}): {e}"),
+        self.ensure_migrated(id)?;
+        if self.db().contains_item_id(id, item_id)? {
+            return Ok(true);
         }
-        // 主日志未命中：未提交的 checkpoint 里的 item 仍算「在」，否则崩溃恢复
+        // 主库未命中:未提交的 checkpoint 里的 item 仍算「在」,否则崩溃恢复
         // 后客户端会被误判成锚点缺失而做一次没必要的全量。
-        //
-        // 这是相对旧实现的**刻意放宽**（旧实现只扫主日志，partial 里的 item 一律
-        // 不算「在」）。它同时放宽了 `turn/start` 的 `contextAnchor` 校验：锚点只在
-        // 未提交 partial 里时由「拒绝」变为「放行」。spec §2.2.1 明确要求这样，
-        // 且有测试钉住这条后果。
         Ok(self.read_partial(id).is_some_and(|partial| {
             partial
                 .items
@@ -1397,7 +1515,8 @@ impl ThreadStore {
 
     /// 该 thread 的主日志文件是否存在（用于无 meta 的极老会话兜底判定「还在」）。
     pub fn log_exists(&self, id: &str) -> bool {
-        valid_id(id) && self.log_path(id).exists()
+        valid_id(id)
+            && (self.log_path(id).exists() || self.db().has_thread_data(id).unwrap_or(false))
     }
 
     /// 写入会话的颜色标签（`None` = 清除）。
@@ -1487,6 +1606,71 @@ impl ThreadStore {
     #[cfg(test)]
     pub fn set_last_read_at_for_test(&self, id: &str, at: i64) -> io::Result<()> {
         self.update_meta(id, |meta| meta.last_read_at = at)?;
+        Ok(())
+    }
+
+    /// 该 thread 在 SQLite 里已落盘多少条 item。**仅供测试**：集成测试用它观察
+    /// 「turn 是否真的落盘了」——迁移后 `.jsonl` 不再被写，不能再靠读文件判断。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn persisted_item_count_for_test(&self, id: &str) -> io::Result<usize> {
+        self.db().observe_item_count(id)
+    }
+
+    /// 该 thread 已落盘的 item，按 `seq` 升序、原始 JSON 形态。**仅供测试**：
+    /// 取代过去「读 `<id>.jsonl` 第一行再取 `items`」的观察方式。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn persisted_item_jsons_for_test(&self, id: &str) -> io::Result<Vec<serde_json::Value>> {
+        let full = self.db().observe_full(id)?;
+        full.unwrap_or_else(crate::thread_db::DbFullThread::empty)
+            .items
+            .iter()
+            .map(|it| serde_json::to_value(it).map_err(io_err))
+            .collect()
+    }
+
+    /// 该 thread 已落盘的 item 与最新 `messages` 快照。**仅供测试**：需要同时
+    /// 断言 items 与 messages 的用例（如 `turn/completed` 的落盘形状）用它。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn persisted_full_for_test(
+        &self,
+        id: &str,
+    ) -> io::Result<(Vec<serde_json::Value>, Vec<yi_agent_core::Message>)> {
+        let full = self
+            .db()
+            .observe_full(id)?
+            .unwrap_or_else(crate::thread_db::DbFullThread::empty);
+        let items = full
+            .items
+            .iter()
+            .map(|it| serde_json::to_value(it).map_err(io_err))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((items, full.messages))
+    }
+
+    /// 把 SQLite 里某 thread 的全部行改挂到另一个 id 下。**仅供测试**：迁移后
+    /// 「把一份已落盘的历史挪到另一个 thread 名」不能再靠改名 `.jsonl`，需要一个
+    /// 与 `append_turn` 同构、但不经过 `ensure_migrated` 的搬移手段（播种用例要
+    /// 造出「原 id 下已无任何痕迹」的冷启动形态）。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rename_thread_rows_for_test(&self, from: &str, to: &str) -> io::Result<()> {
+        let db_path = self.root.join("threads.db");
+        if !db_path.exists() {
+            return Ok(());
+        }
+        let db_err = |e: rusqlite::Error| io::Error::other(format!("thread db error: {e}"));
+        let mut conn = rusqlite::Connection::open(&db_path).map_err(db_err)?;
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "UPDATE thread_items SET thread_id = ?2 WHERE thread_id = ?1",
+            rusqlite::params![from, to],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "UPDATE thread_context SET thread_id = ?2 WHERE thread_id = ?1",
+            rusqlite::params![from, to],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -1582,18 +1766,22 @@ impl ThreadStore {
         Ok(wrote)
     }
 
-    /// thread 是否已知(meta 或 log 任一存在)。
+    /// thread 是否已知(meta、未迁移的旧日志、或 SQLite 里的行任一存在)。
     pub fn exists(&self, id: &str) -> bool {
         if !valid_id(id) {
             return false;
         }
-        self.meta_path(id).exists() || self.log_path(id).exists()
+        self.meta_path(id).exists() || self.log_exists(id)
     }
 
-    /// 删除两个文件;文件缺失不算错误。返回删除前是否存在。
+    /// 删除该 thread 的全部痕迹;缺失不算错误。返回删除前是否存在。
     ///
-    /// 持 `meta_lock`,与 `update_meta` 串行:否则并发的 `touch` 可能在删除后
-    /// 把已读到的 meta 重新写回,留下一个无日志的幽灵 thread。
+    /// 删 `.meta.json` / `.jsonl` / `.jsonl.migrated` / `.partial.json` 四个文件
+    /// 加 SQLite 里的行。持 `meta_lock`,与 `update_meta` 串行:否则并发的 `touch`
+    /// 可能在删除后把已读到的 meta 重新写回,留下一个无日志的幽灵 thread。
+    ///
+    /// 必须从 `migrated_checked` 移除 id:否则同 id 重建的 thread 会因「已检查过
+    /// 迁移」而永远跳过迁移(它的新 `.jsonl` 不会被搬进库)。
     pub fn delete(&self, id: &str) -> io::Result<bool> {
         if !valid_id(id) {
             return Err(invalid_id(id));
@@ -1604,15 +1792,25 @@ impl ThreadStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let meta = self.meta_path(id);
         let log = self.log_path(id);
+        let migrated = self.migrated_log_path(id);
         let partial = self.partial_path(id);
-        let existed = meta.exists() || log.exists() || partial.exists();
-        for p in [meta, log, partial] {
+        let existed = meta.exists()
+            || log.exists()
+            || migrated.exists()
+            || partial.exists()
+            || self.db().has_thread_data(id).unwrap_or(false);
+        self.db().delete_thread(id)?;
+        for p in [meta, log, migrated, partial] {
             match std::fs::remove_file(&p) {
                 Ok(()) => {}
                 Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
+        self.migrated_checked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
         Ok(existed)
     }
 
@@ -1657,6 +1855,7 @@ impl ThreadStore {
         if !valid_id(id) {
             return Err(invalid_id(id));
         }
+        self.ensure_migrated(id)?;
         let Some(partial) = self.read_partial(id) else {
             return Ok(false);
         };
@@ -1665,8 +1864,12 @@ impl ThreadStore {
             self.clear_partial(id)?;
             return Ok(false);
         }
-        let (log_items, _, _, _) = self.read_log(id);
-        if Self::partial_is_committed(&partial, &log_items) {
+        let first = partial.items.first().and_then(crate::server::item_id);
+        let committed = match first {
+            Some(first) => self.db().contains_item_id(id, first)?,
+            None => false,
+        };
+        if committed {
             self.clear_partial(id)?;
             return Ok(false);
         }
@@ -1695,6 +1898,162 @@ impl ThreadStore {
         }
     }
 
+    /// 读取「DB + 尾部未提交 partial」的最后 `limit` 条，用于纯 `limit` 与
+    /// `after` 锚点缺失退化两条路径。
+    ///
+    /// 返回 `(items, has_older, db_page)`。当 `p_items` 本身就够 `limit` 条时，
+    /// 不碰 `thread_items` 的行，只经 `read_page_meta` 取标量 usage/totals 与总行数。
+    fn read_tail_with_partial(
+        &self,
+        id: &str,
+        p_items: Vec<Item>,
+        limit: usize,
+    ) -> io::Result<(Vec<Item>, bool, crate::thread_db::DbPageResult)> {
+        let p_len = p_items.len();
+        if p_len >= limit {
+            let page = self.db().read_page_meta(id)?;
+            let has_older = p_len > limit || page.total_count > 0;
+            Ok((trim_tail(p_items, limit), has_older, page))
+        } else {
+            let mut page = self.db().read_tail(id, limit - p_len)?;
+            page.items.extend(p_items);
+            let has_older = page.has_older;
+            Ok((std::mem::take(&mut page.items), has_older, page))
+        }
+    }
+
+    /// 读一页展示用 items,供 `thread/readItems` 使用。
+    ///
+    /// **绝不读 `messages_json`**:整条路径只碰 `thread_items` 与
+    /// `thread_context` 的两个小标量列(`usage_json` / `totals_json`)。这正是
+    /// 本改造的目的——旧路径为了返回尾部 10 条而把整份(可能 36 MB)上下文快照
+    /// 反序列化了一遍。
+    ///
+    /// 语义与旧的 `slice_read_items` 逐分支等价(四种模式互斥:`after` >
+    /// `before` > `limit` > 全量),额外把**未提交的** `.partial.json` 合进来,
+    /// 让崩溃残留的进行中 turn 在 UI 里立即可见。
+    ///
+    /// 返回 `None` = 没有这个 thread(调用方映射成 `unknown_thread`);存在但
+    /// 零 items 的会话返回 `Some` 空页。
+    pub fn read_items_page(
+        &self,
+        id: &str,
+        query: &ReadItemsQuery,
+    ) -> io::Result<Option<ReadItemsPage>> {
+        if !valid_id(id) {
+            return Err(invalid_id(id));
+        }
+        if !self.thread_known(id)? {
+            return Ok(None);
+        }
+        self.ensure_migrated(id)?;
+
+        // 未提交的 partial(有 items 且首个 id 尚未进库)。已提交却残留的忽略。
+        let (p_items, p_usage, p_usage_total) = match self.uncommitted_partial(id)? {
+            Some((partial, true)) => (partial.items, partial.usage, partial.usage_total),
+            _ => (Vec::new(), None, None),
+        };
+        let p_len = p_items.len();
+
+        let clamped_limit = query.limit.map(|n| n.clamp(1, MAX_READ_ITEMS_LIMIT));
+
+        // (items, has_older, anchor_missing, db_page) —— db_page 提供 usage /
+        // totals 与库内总行数。
+        let (items, has_older, anchor_missing, db_page) = if let Some(aid) = &query.after {
+            if self.db().contains_item_id(id, aid)? {
+                // 锚点在库里:返回它之后的一切(旧语义忽略 limit)。partial 严格
+                // 更新,直接接在尾部。
+                let mut page = self.db().read_after(id, aid, clamped_limit)?;
+                page.items.extend(p_items);
+                let has_older = page.has_older;
+                (std::mem::take(&mut page.items), has_older, false, page)
+            } else if let Some(idx) = p_items
+                .iter()
+                .position(|it| crate::server::item_id(it) == Some(aid.as_str()))
+            {
+                // 锚点在未提交的 partial 里:返回其后的一切。
+                let items = p_items[idx + 1..].to_vec();
+                (items, false, false, self.db().read_page_meta(id)?)
+            } else {
+                // 锚点哪都不在:退化为尾部窗口。有 limit 只取尾部并如实报告
+                // has_older;没有 limit 返回全量。
+                match clamped_limit {
+                    Some(limit) => {
+                        let (items, has_older, page) =
+                            self.read_tail_with_partial(id, p_items, limit)?;
+                        (items, has_older, false, page)
+                    }
+                    None => {
+                        let mut page = self.db().read_all_items(id)?;
+                        page.items.extend(p_items);
+                        let has_older = false;
+                        (std::mem::take(&mut page.items), has_older, false, page)
+                    }
+                }
+            }
+        } else if let Some(bid) = &query.before {
+            let page_limit = clamped_limit.unwrap_or(DEFAULT_BEFORE_PAGE_LIMIT);
+            // 一次查询同时回答「锚点在不在库里」(`anchor_missing` 就是它的否定)
+            // 与「这一页是什么」,避免先 `contains_item_id` 再 `read_before` 的
+            // 重复查找。
+            let mut db_page = self.db().read_before(id, bid, page_limit)?;
+            if !db_page.anchor_missing {
+                // 锚点在库里:向上取一页。partial 严格更新(在锚点之后),绝不
+                // 混进 before 页。
+                let has_older = db_page.has_older;
+                let items = std::mem::take(&mut db_page.items);
+                (items, has_older, false, db_page)
+            } else if let Some(idx) = p_items
+                .iter()
+                .position(|it| crate::server::item_id(it) == Some(bid.as_str()))
+            {
+                // 锚点在 partial 里:`p_items[..idx]` 即它的上文;若本身已够一页
+                // 就直接裁尾部,否则向库里补更旧的行(库里的行整体更旧)。
+                let prefix = p_items[..idx].to_vec();
+                let (items, has_older, page) =
+                    self.read_tail_with_partial(id, prefix, page_limit)?;
+                (items, has_older, false, page)
+            } else {
+                // 锚点哪都不在:让前端重置分页并按尾部重拉。
+                (Vec::new(), false, true, self.db().read_page_meta(id)?)
+            }
+        } else if let Some(page_limit) = clamped_limit {
+            // 仅 limit:尾部窗口。
+            let (items, has_older, page) = self.read_tail_with_partial(id, p_items, page_limit)?;
+            (items, has_older, false, page)
+        } else {
+            // 全量兼容(老客户端)。
+            let mut page = self.db().read_all_items(id)?;
+            page.items.extend(p_items);
+            let has_older = false;
+            (std::mem::take(&mut page.items), has_older, false, page)
+        };
+
+        // 折叠未提交 partial 的 usage:与 `load_with_meta_policy` 同一规则,
+        // 保证 `/usage` 从 `load` 与 `read_items_page` 拿到一致的数。
+        let mut totals = db_page.totals;
+        if let Some(total) = &p_usage_total {
+            totals.add_turn_usage(total);
+        } else if let Some(last) = &p_usage {
+            totals.add_turn_usage(last);
+        }
+        let usage = p_usage.or(db_page.usage);
+
+        let oldest_item_id = items
+            .first()
+            .and_then(crate::server::item_id)
+            .map(str::to_string);
+        Ok(Some(ReadItemsPage {
+            items,
+            has_older,
+            oldest_item_id,
+            total_count: db_page.total_count + p_len,
+            anchor_missing,
+            usage,
+            totals,
+        }))
+    }
+
     /// 清空一个 thread 的**对话记录**，保留它的身份。
     ///
     /// 只删 `.jsonl`，保留 `.meta.json`：thread 仍在 `list()` 里、仍能 `resume`
@@ -1710,11 +2069,17 @@ impl ThreadStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let log = self.log_path(id);
-        let existed = log.exists();
-        match std::fs::remove_file(&log) {
-            Ok(()) => {}
-            Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        let migrated = self.migrated_log_path(id);
+        let existed =
+            log.exists() || migrated.exists() || self.db().has_thread_data(id).unwrap_or(false);
+        // 迁移后的内容躺在 SQLite 里,不清库就只是清了几张已经空了的旧文件。
+        self.db().delete_thread(id)?;
+        for p in [&log, &migrated] {
+            match std::fs::remove_file(p) {
+                Ok(()) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         // `/clear` 语义：连进行中的 checkpoint 一起丢弃，否则重启后它会
         // 把已清空的上下文又拼回来。
@@ -2157,6 +2522,29 @@ mod tests {
         );
     }
 
+    /// 该 thread 在 SQLite 里的原始内容快照(`item_json` 行 + `thread_context`
+    /// 四列),供「某操作不得改动历史」这类断言逐字比较。
+    fn db_snapshot(s: &ThreadStore, id: &str) -> (Vec<String>, Option<String>) {
+        let conn = rusqlite::Connection::open(s.root.join("threads.db")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT item_json FROM thread_items WHERE thread_id = ?1 ORDER BY seq ASC")
+            .unwrap();
+        let items: Vec<String> = stmt
+            .query_map(rusqlite::params![id], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let ctx: Option<String> = conn
+            .query_row(
+                "SELECT messages_json || '|' || COALESCE(usage_json, '') || '|' || totals_json
+                 FROM thread_context WHERE thread_id = ?1",
+                rusqlite::params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+        (items, ctx)
+    }
+
     #[test]
     fn driver_restore_rejects_a_corrupt_log_without_rewriting_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -2333,15 +2721,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!reloaded.pending_turn, "second read must not re-append");
-        assert_eq!(
-            std::fs::read_to_string(store.log_path("thread-1"))
-                .unwrap()
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count(),
-            1,
-            "promotion must be idempotent"
-        );
+        // 升格把这一轮写进 SQLite(不再是 `.jsonl`);两次严格读看到的 items 数一致。
+        let count = store
+            .restore_for_driver("thread-1", dir.path())
+            .unwrap()
+            .unwrap()
+            .items
+            .len();
+        assert_eq!(count, 1, "promotion must be idempotent");
     }
 
     #[test]
@@ -2414,13 +2801,9 @@ mod tests {
             partial.exists(),
             "the checkpoint must survive a failed clear: {error}"
         );
-        // append 确实发生了：主日志现在有整整一轮。
+        // append 确实发生了：库里现在有整整一轮(partial 卡住的是投递,不是落盘)。
         assert_eq!(
-            std::fs::read_to_string(store.log_path("thread-1"))
-                .unwrap()
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count(),
+            store.db().read_all_items("thread-1").unwrap().items.len(),
             1,
             "the turn must have been promoted before the clear failed"
         );
@@ -2440,11 +2823,7 @@ mod tests {
             "the retry must finally clear the checkpoint"
         );
         assert_eq!(
-            std::fs::read_to_string(store.log_path("thread-1"))
-                .unwrap()
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count(),
+            store.db().read_all_items("thread-1").unwrap().items.len(),
             1,
             "a retry must never append the same turn twice"
         );
@@ -2839,7 +3218,7 @@ mod tests {
         s.create(&meta("thread-a")).unwrap();
         s.append_turn("thread-a", &turn(vec![], vec![Message::user("hi")]))
             .unwrap();
-        let log_before = std::fs::read_to_string(s.log_path("thread-a")).unwrap();
+        let before = db_snapshot(&s, "thread-a");
 
         assert!(s.rename("thread-a", "new title").unwrap());
         assert_eq!(
@@ -2847,9 +3226,9 @@ mod tests {
             Some("new title")
         );
         assert_eq!(
-            std::fs::read_to_string(s.log_path("thread-a")).unwrap(),
-            log_before,
-            "rename must not touch the log"
+            db_snapshot(&s, "thread-a"),
+            before,
+            "rename must not touch the transcript"
         );
     }
 
@@ -2997,45 +3376,40 @@ mod tests {
         assert!(!s.exists("thread-a"));
     }
 
+    /// 旧 `.jsonl` 里的坏行在**迁移**时被跳过(记 stderr),不是致命错误。
+    ///
+    /// 写盘已改为 SQLite,`load` 不再逐行读 `.jsonl`;容错点只剩懒迁移里的
+    /// [`ThreadStore::read_log`]。这里构造一份「好行 + 坏行 + 好行」的旧日志,
+    /// 让首次 `load` 触发迁移,钉住坏行既不中断迁移、也不丢后续好行。
     #[test]
     fn load_skips_corrupt_log_lines() {
         let (_d, s) = store();
         s.create(&meta("thread-a")).unwrap();
-        s.append_turn(
-            "thread-a",
-            &turn(
-                vec![Item::UserMessage {
-                    id: "u1".into(),
-                    text: "ok".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                }],
-                vec![Message::user("ok")],
-            ),
-        )
+        let good1 = serde_json::to_string(&turn(
+            vec![Item::UserMessage {
+                id: "u1".into(),
+                text: "ok".into(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+            }],
+            vec![Message::user("ok")],
+        ))
         .unwrap();
-        // 模拟崩溃截断:追加一行非法 JSON。
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(s.log_path("thread-a"))
-                .unwrap();
-            writeln!(f, "{{ not json").unwrap();
-        }
-        s.append_turn(
-            "thread-a",
-            &turn(
-                vec![Item::UserMessage {
-                    id: "u2".into(),
-                    text: "still here".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                }],
-                vec![Message::user("still here")],
-            ),
-        )
+        let good2 = serde_json::to_string(&turn(
+            vec![Item::UserMessage {
+                id: "u2".into(),
+                text: "still here".into(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+            }],
+            vec![Message::user("still here")],
+        ))
         .unwrap();
+        // 模拟崩溃截断:中间夹一行非法 JSON。
+        write_file(
+            &s.log_path("thread-a"),
+            format!("{good1}\n{{ not json\n{good2}\n").as_bytes(),
+        );
 
         let loaded = s.load("thread-a").unwrap().unwrap();
         assert_eq!(
@@ -3075,32 +3449,26 @@ mod tests {
         assert_eq!(loaded.meta.thread_id, "thread-a");
     }
 
+    /// 旧 `.jsonl` 的最后一行只写了一半(崩溃截断)时,迁移照样完成好行。
     #[test]
     fn load_tolerates_truncated_final_line() {
         let (_d, s) = store();
         s.create(&meta("thread-a")).unwrap();
-        s.append_turn(
-            "thread-a",
-            &turn(
-                vec![Item::UserMessage {
-                    id: "u1".into(),
-                    text: "ok".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                }],
-                vec![Message::user("ok")],
-            ),
-        )
+        let good = serde_json::to_string(&turn(
+            vec![Item::UserMessage {
+                id: "u1".into(),
+                text: "ok".into(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+            }],
+            vec![Message::user("ok")],
+        ))
         .unwrap();
         // 模拟崩溃:最后一行只写了一半,没有换行。
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(s.log_path("thread-a"))
-                .unwrap();
-            f.write_all(b"{\"type\":\"turn\",\"items\":[").unwrap();
-        }
+        let mut text = good;
+        text.push('\n');
+        text.push_str("{\"type\":\"turn\",\"items\":[");
+        write_file(&s.log_path("thread-a"), text.as_bytes());
 
         let loaded = s.load("thread-a").unwrap().unwrap();
         assert_eq!(
@@ -3667,19 +4035,20 @@ mod tests {
             )
             .unwrap();
 
-        let log = dir
-            .path()
-            .join(".yi-agent")
-            .join("threads")
-            .join("thread-src3.jsonl");
-        let before = std::fs::metadata(&log).unwrap().modified().unwrap();
-        let before_len = std::fs::metadata(&log).unwrap().len();
+        let before = db_snapshot(&store, "thread-src3");
 
         store.fork_thread("thread-src3", "thread-forked3").unwrap();
 
-        let after = std::fs::metadata(&log).unwrap();
-        assert_eq!(after.len(), before_len, "fork 是只读操作，不能改源日志");
-        assert_eq!(after.modified().unwrap(), before, "源日志 mtime 不能变");
+        // `fork_thread` 只读源会话:源行一字不动,fork 的写入只落在副本上。
+        assert_eq!(
+            db_snapshot(&store, "thread-src3"),
+            before,
+            "fork 是只读操作，不能改源会话的历史"
+        );
+        assert!(
+            store.exists("thread-forked3"),
+            "the copy must have been created"
+        );
     }
 
     #[test]
@@ -4095,13 +4464,14 @@ mod tests {
             "thinking item must replay verbatim after append + load"
         );
 
-        // 磁盘上不得出现凭证字段：展示条目只带明文与 redacted 位。
-        let log =
-            std::fs::read_to_string(dir.path().join(".yi-agent/threads/thread-a.jsonl")).unwrap();
-        assert!(log.contains("\"type\":\"thinking\""), "got: {log}");
+        // 落盘不得出现凭证字段：展示条目只带明文与 redacted 位。
+        // 读回 SQLite 里那一行 `item_json`(迁后只剩 `threads.db` 一处权威副本)。
+        let (rows, _) = db_snapshot(&store, "thread-a");
+        let stored = rows.join("\n");
+        assert!(stored.contains("\"type\":\"thinking\""), "got: {stored}");
         assert!(
-            !log.contains("signature") && !log.contains("encrypted_content"),
-            "persisted thinking item must never carry a credential: {log}"
+            !stored.contains("signature") && !stored.contains("encrypted_content"),
+            "persisted thinking item must never carry a credential: {stored}"
         );
     }
 
@@ -5129,38 +5499,30 @@ mod tests {
 
     #[test]
     fn contains_item_id_skips_corrupt_lines_and_finds_partial() {
-        // 两条等价性判据：损坏行只是被跳过（不许中断扫描），未提交的
+        // 两条判据：坏行(旧 `.jsonl`)在迁移时只是被跳过、不中断扫描；未提交的
         // `.partial.json` 里的 item 仍算「在」（崩溃恢复后锚点不该被判缺失）。
         let (_d, s) = store();
         s.create(&meta("thread-a")).unwrap();
-        s.append_turn(
-            "thread-a",
-            &turn(
-                vec![Item::AgentMessage {
-                    id: "a-1".into(),
-                    text: "hi".into(),
-                }],
-                vec![],
-            ),
-        )
+        let good1 = serde_json::to_string(&turn(
+            vec![Item::AgentMessage {
+                id: "a-1".into(),
+                text: "hi".into(),
+            }],
+            vec![],
+        ))
         .unwrap();
-        let mut log = std::fs::OpenOptions::new()
-            .append(true)
-            .open(s.log_path("thread-a"))
-            .unwrap();
-        log.write_all(b"{ not json\n").unwrap();
-        drop(log);
-        s.append_turn(
-            "thread-a",
-            &turn(
-                vec![Item::AgentMessage {
-                    id: "a-2".into(),
-                    text: "after the corrupt line".into(),
-                }],
-                vec![],
-            ),
-        )
+        let good2 = serde_json::to_string(&turn(
+            vec![Item::AgentMessage {
+                id: "a-2".into(),
+                text: "after the corrupt line".into(),
+            }],
+            vec![],
+        ))
         .unwrap();
+        write_file(
+            &s.log_path("thread-a"),
+            format!("{good1}\n{{ not json\n{good2}\n").as_bytes(),
+        );
         s.write_partial(
             "thread-a",
             &PartialTurn {
@@ -5630,6 +5992,429 @@ mod tests {
             stderr.contains("LOCK_BUSY"),
             "子进程应报告 LOCK_BUSY，实际: {stderr}"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // SQLite 后端：懒迁移 + `read_items_page`
+    // -----------------------------------------------------------------
+
+    /// 造一行旧版 `.jsonl`（2 个 turn + 1 条损坏行），模拟存量会话。
+    fn write_legacy_log(s: &ThreadStore, id: &str) -> String {
+        let turn1 = serde_json::json!({
+            "type": "turn",
+            "items": [{"type": "agentMessage", "id": "legacy-1", "text": "one"}],
+            "messages": [{"role": "User", "content": [{"Text": "ctx-one"}]}],
+        });
+        let turn2 = serde_json::json!({
+            "type": "turn",
+            "items": [
+                {"type": "agentMessage", "id": "legacy-2", "text": "two"},
+                {"type": "agentMessage", "id": "legacy-3", "text": "three"},
+            ],
+            "messages": [{"role": "User", "content": [{"Text": "ctx-two"}]}],
+        });
+        let text = format!("{turn1}\n{{ not json\n{turn2}\n");
+        // Sanity: the fixture must actually parse as two turns, else the test
+        // would "pass" on an empty migration.
+        for line in text.lines().filter(|l| l.contains("\"type\":\"turn\"")) {
+            serde_json::from_str::<TurnLine>(line).expect("fixture turn lines must parse");
+        }
+        write_file(&s.log_path(id), text.as_bytes());
+        text
+    }
+
+    #[test]
+    fn lazy_migration_moves_legacy_jsonl_to_sqlite_and_renames() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = ThreadStore::new(dir.path());
+        s.create(&sample_meta("legacy")).unwrap();
+        let original = write_legacy_log(&s, "legacy");
+        assert!(s.log_path("legacy").exists());
+
+        // 第一次读取触发迁移。
+        let page = s
+            .read_items_page(
+                "legacy",
+                &ReadItemsQuery {
+                    after: None,
+                    before: None,
+                    limit: Some(2),
+                },
+            )
+            .unwrap()
+            .expect("legacy thread must be found (migration is not a delete)");
+
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(ids, vec!["legacy-2", "legacy-3"], "latest 2 items");
+        assert!(page.has_older, "one item is older than the window");
+        assert_eq!(page.oldest_item_id.as_deref(), Some("legacy-2"));
+        assert_eq!(page.total_count, 3, "the corrupt line contributes nothing");
+
+        // 旧日志已改名成 `.migrated`，且内容逐字节不变（可事后排查）。
+        assert!(!s.log_path("legacy").exists(), "legacy log must be renamed");
+        let migrated = s.migrated_log_path("legacy");
+        assert!(migrated.exists());
+        assert_eq!(
+            std::fs::read_to_string(&migrated).unwrap(),
+            original,
+            "the migrated file must be byte-identical to the original"
+        );
+
+        // `load` 看到全部 items，但上下文只留最新一份 turn 的 messages。
+        let loaded = s.load("legacy").unwrap().unwrap();
+        assert_eq!(loaded.items.len(), 3);
+        assert_eq!(
+            crate::server::item_id(&loaded.items[0]),
+            Some("legacy-1"),
+            "load returns full history in display order"
+        );
+        assert_eq!(loaded.messages, vec![Message::user("ctx-two")]);
+
+        assert!(s.contains_item_id("legacy", "legacy-1").unwrap());
+        assert!(!s.contains_item_id("legacy", "not-a-real-item").unwrap());
+    }
+
+    #[test]
+    fn read_items_page_merges_uncommitted_partial_and_respects_limit() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        for i in 0..5 {
+            s.append_turn(
+                "thread-a",
+                &turn(vec![user_item(&format!("item-{i}"), "x")], vec![]),
+            )
+            .unwrap();
+        }
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-p".into(),
+                items: vec![user_item("partial-0", "p0"), user_item("partial-1", "p1")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let page = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: None,
+                    before: None,
+                    limit: Some(3),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(ids, vec!["item-4", "partial-0", "partial-1"]);
+        assert!(page.has_older);
+        assert_eq!(page.total_count, 7, "5 committed + 2 uncommitted");
+        assert_eq!(page.oldest_item_id.as_deref(), Some("item-4"));
+    }
+
+    #[test]
+    fn read_items_page_before_partial_anchor_bridges_into_sqlite() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        for i in 0..5 {
+            s.append_turn(
+                "thread-a",
+                &turn(vec![user_item(&format!("item-{i}"), "x")], vec![]),
+            )
+            .unwrap();
+        }
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-p".into(),
+                items: vec![user_item("partial-0", "p0"), user_item("partial-1", "p1")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 锚点在 partial 里：`partial[..1]` 只有 1 条，不足 3 条，向库里补 2 条更旧的。
+        let page = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: None,
+                    before: Some("partial-1".into()),
+                    limit: Some(3),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(ids, vec!["item-3", "item-4", "partial-0"]);
+        assert!(page.has_older, "item-0..2 are still older than this page");
+
+        // 边界 1：把库里全部 5 条与 partial-0 一次性取完（limit = 6）时，
+        // 不能再报 has_older = true（旧实现写成 `prepended > 0 || ...` 会误报）。
+        let all_before = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: None,
+                    before: Some("partial-1".into()),
+                    limit: Some(6),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let all_ids: Vec<&str> = all_before
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                "item-0",
+                "item-1",
+                "item-2",
+                "item-3",
+                "item-4",
+                "partial-0"
+            ]
+        );
+        assert!(
+            !all_before.has_older,
+            "every older item was returned; has_older must be false"
+        );
+    }
+
+    #[test]
+    fn read_items_page_before_partial_anchor_truncates_when_partial_prefix_exceeds_limit() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-p".into(),
+                items: vec![
+                    user_item("p0", "0"),
+                    user_item("p1", "1"),
+                    user_item("p2", "2"),
+                    user_item("p3", "3"),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // partial[..3] 有 3 条，limit = 2：只返回最接近锚点的 2 条，并如实报告 has_older = true。
+        let page = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: None,
+                    before: Some("p3".into()),
+                    limit: Some(2),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(ids, vec!["p1", "p2"]);
+        assert!(page.has_older, "p0 is older than this page");
+
+        // limit = 3 且 DB 为空：刚好取完 partial[..3]，has_older 必须为 false。
+        let exact = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: None,
+                    before: Some("p3".into()),
+                    limit: Some(3),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let exact_ids: Vec<&str> = exact
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(exact_ids, vec!["p0", "p1", "p2"]);
+        assert!(!exact.has_older);
+    }
+
+    #[test]
+    fn read_items_page_missing_after_anchor_with_limit_matches_tail_semantics() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn("thread-a", &turn(vec![user_item("db-0", "0")], vec![]))
+            .unwrap();
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-p".into(),
+                items: vec![user_item("p0", "0"), user_item("p1", "1")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // after 锚点缺失，且 limit <= partial.len()：窗口全落在 partial 里，db-0 使 has_older = true。
+        let page = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: Some("missing".into()),
+                    before: None,
+                    limit: Some(2),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(ids, vec!["p0", "p1"]);
+        assert!(page.has_older, "db-0 is older than the 2-item tail");
+        assert_eq!(page.total_count, 3);
+    }
+
+    #[test]
+    fn restore_for_driver_works_after_sqlite_migration() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = ThreadStore::new(dir.path());
+        s.create(&dir_meta("thread-a", dir.path())).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![restore_user_item("u1", "hi")],
+                vec![Message::user("hi")],
+            ),
+        )
+        .unwrap();
+
+        let loaded = s
+            .restore_for_driver("thread-a", dir.path())
+            .unwrap()
+            .expect("a migrated thread must still be restorable");
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.messages, vec![Message::user("hi")]);
+        assert!(!loaded.pending_turn);
+
+        // `/clear` 之后只剩 meta：严格恢复必须拒绝（失忆续跑更危险）。
+        assert!(s.truncate("thread-a").unwrap());
+        let error = s.restore_for_driver("thread-a", dir.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// `read_items_page` 的整条路径**绝不**触碰 `messages_json`。
+    ///
+    /// 直接写一行非法的 `messages_json`（不是合法的 `Vec<Message>`）：若读取
+    /// 路径反序列化了它，就会报错或返回空；能正常返回 items 就证明没读。
+    #[test]
+    fn read_items_page_never_deserializes_messages_json() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(vec![user_item("item-0", "hi")], vec![Message::user("hi")]),
+        )
+        .unwrap();
+        // 破坏上下文列，但保留 items。
+        {
+            let conn = rusqlite::Connection::open(s.root.join("threads.db")).unwrap();
+            conn.execute(
+                "UPDATE thread_context SET messages_json = 'this is not json' WHERE thread_id = ?1",
+                rusqlite::params!["thread-a"],
+            )
+            .unwrap();
+        }
+
+        let page = s
+            .read_items_page("thread-a", &ReadItemsQuery::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            page.items.len(),
+            1,
+            "items must be served without parsing messages_json"
+        );
+    }
+
+    #[test]
+    fn truncate_on_a_migrated_thread_leaves_an_empty_page() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = ThreadStore::new(dir.path());
+        s.create(&dir_meta("thread-a", dir.path())).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(vec![user_item("item-0", "hi")], vec![Message::user("hi")]),
+        )
+        .unwrap();
+        // 先读一次，确保已迁移进 SQLite。
+        assert_eq!(
+            s.read_items_page("thread-a", &ReadItemsQuery::default())
+                .unwrap()
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+
+        assert!(s.truncate("thread-a").unwrap());
+        let page = s
+            .read_items_page("thread-a", &ReadItemsQuery::default())
+            .unwrap()
+            .expect("the thread identity (meta) survives truncate");
+        assert!(page.items.is_empty(), "a cleared thread has no items");
+        assert_eq!(page.total_count, 0);
+        assert!(!page.has_older);
+        // 严格恢复同样拒绝这份 meta-only 残留。
+        assert!(s.restore_for_driver("thread-a", dir.path()).is_err());
+    }
+
+    #[test]
+    fn delete_then_recreate_migrates_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = ThreadStore::new(dir.path());
+        s.create(&dir_meta("thread-a", dir.path())).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(vec![user_item("old-1", "hi")], vec![Message::user("hi")]),
+        )
+        .unwrap();
+        // 触发迁移并记入 `migrated_checked`。
+        assert!(s.contains_item_id("thread-a", "old-1").unwrap());
+        assert!(s.delete("thread-a").unwrap());
+
+        // 同 id 重建：必须重新迁移新的 `.jsonl`（`migrated_checked` 已驱逐）。
+        s.create(&dir_meta("thread-a", dir.path())).unwrap();
+        write_file(
+            &s.log_path("thread-a"),
+            b"{\"type\":\"turn\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"fresh-1\",\"text\":\"new\"}],\"messages\":[{\"role\":\"User\",\"content\":[{\"Text\":\"ctx\"}]}]}\n",
+        );
+        assert!(
+            s.contains_item_id("thread-a", "fresh-1").unwrap(),
+            "a re-created thread must be migrated again, not skipped forever"
+        );
+        assert!(!s.log_path("thread-a").exists(), "the new log was migrated");
+        assert!(s.migrated_log_path("thread-a").exists());
     }
 
     /// 由 `thread_lock_rejects_a_second_process` 以子进程方式调用。
