@@ -210,8 +210,24 @@ export function useSessionState({
         // seed 喂全集：置顶项仍在分组里，所以不会漏；store 的视图与侧栏的分区
         // 划分无关（状态徽章、未读点都按 thread_id 查 store）。
         store.seed(r.groups.flatMap((g) => g.threads));
-        if (isRemoteClient()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId, undefined, nextEtag);
-        else if (cacheLocal?.()) writeListCache(localStorage, r.groups, r.pinned ?? [], store.currentId, DESKTOP_THREAD_LIST_CACHE_KEY);
+        if (isRemoteClient()) {
+          writeListCache(
+            localStorage,
+            r.groups,
+            r.pinned ?? [],
+            store.currentId,
+            undefined,
+            nextEtag,
+          );
+        } else if (cacheLocal?.()) {
+          writeListCache(
+            localStorage,
+            r.groups,
+            r.pinned ?? [],
+            store.currentId,
+            DESKTOP_THREAD_LIST_CACHE_KEY,
+          );
+        }
         return r.groups;
       } catch {
         // 列表刷新失败不打断对话。返回 null 表示"未知":调用方必须把 null

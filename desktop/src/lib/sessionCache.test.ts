@@ -254,6 +254,43 @@ describe("sessionCache", () => {
     expect(loaded?.etag).toBeUndefined();
   });
 
+  it("omits etag when dropped zero-thread groups make the snapshot incomplete", () => {
+    const s = memStorage();
+    // 服务端合法产出零会话分组（已索引但还没有会话、已索引但目录不在），侧栏
+    // 会为它渲染一个项目表头。`capListCache` 把空组丢掉 → 落盘列表就不再是
+    // 服务端全量。此时若仍带全量 etag，冷启命中 304 后这些表头永远回不来。
+    writeListCache(
+      s,
+      [
+        { workspace: "/a", exists: true, threads: [thread("t1")] },
+        { workspace: "/b", exists: true, threads: [] },
+        { workspace: "/c", exists: false, threads: [] },
+      ],
+      [],
+      null,
+      THREAD_LIST_CACHE_KEY,
+      "v1:0123456789abcdef",
+    );
+    const raw = JSON.parse(s.map.get(THREAD_LIST_CACHE_KEY)!);
+    // 载荷形状不变：空组照旧丢弃；变的只是「不完整 ⇒ 不得带全量 etag」。
+    expect(raw.groups.map((g: WorkspaceGroup) => g.workspace)).toEqual(["/a"]);
+    expect("etag" in raw).toBe(false);
+    expect(readListCache(s)?.etag).toBeUndefined();
+  });
+
+  it("still persists the etag when no group is dropped or shrunk", () => {
+    const s = memStorage();
+    const groups: WorkspaceGroup[] = [
+      { workspace: "/a", exists: true, threads: [thread("t1"), thread("t2")] },
+      { workspace: "/b", exists: true, threads: [thread("t3")] },
+    ];
+    writeListCache(s, groups, [], null, THREAD_LIST_CACHE_KEY, "v1:0123456789abcdef");
+    const raw = JSON.parse(s.map.get(THREAD_LIST_CACHE_KEY)!);
+    expect(raw.truncated).toBeUndefined();
+    expect(raw.etag).toBe("v1:0123456789abcdef");
+    expect(readListCache(s)?.etag).toBe("v1:0123456789abcdef");
+  });
+
   it("ignores non-string or empty etag in legacy/corrupt v1 snapshots", () => {
     const s = memStorage();
     s.setItem(

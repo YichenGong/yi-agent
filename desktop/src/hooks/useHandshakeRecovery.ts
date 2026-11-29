@@ -617,7 +617,28 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         }
         if (isStale()) return;
 
-        // 极端竞态兜底：命中 unchanged 但本地内存列表恰好已空，清 etag 并补一次全量请求。
+        // 兜底：`unchanged: true` 回来了，但此刻本地内存列表是空的。
+        //
+        // 前提（能走到这里，恰恰说明这条回包不可能是「拿一份陈旧全量列表的 etag
+        // 换来的 304」）：
+        // 1. 请求参数是在本段开头用 `buildListAllParams(..., groups, pinned, etag)`
+        //    现算的——`groups` 与 `pinned` 只要有一个非空就必然带上 `ifNoneMatch`。
+        //    因此这里 `groups`/`pinned` 双空 ⇒ 发出时它们也是双空 ⇒ 请求里**没有**
+        //    `ifNoneMatch`，服务端的 304 不是由我们的 etag 触发的（老客户端、或
+        //    服务端缓存条目等），不构成「旧列表被钉住」。
+        // 2. 反向的唯一通道是「请求发出后才被清空」：切换配对/槽位会清空列表并把
+        //    `listEtagRef` 置 null（`useSessionState` 的 `pairingVersion` effect），
+        //    而换槽位必然换客户端实例 → 本轮的 `isStale()`（clientRef 失配）在
+        //    上一行就返回，走不到这里；同一个客户端的重连则会清空内存列表但**不**
+        //    清 etag，于是带着 `ifNoneMatch` 发出去、回来后双空 —— 这正是本分支。
+        //
+        // 故安全性依赖：「空列表 ⇒ 不带 ifNoneMatch」这条请求规则 + 「换服务端 ⇒
+        // 换 client 且清 etag」。任何一条被破坏（例如给空列表也带 etag），这里就会
+        // 变成拿 A 服务端的 etag 在 B 上换回 304 并接受一个空列表。
+        //
+        // 因此不信任 `unchanged`：先丢弃 etag，再补一次**无条件**全量请求。第二次若
+        // 仍是 `unchanged`（服务端没有可回的全量）就按空列表收尾；否则采纳全量。
+        // 注意第二次请求刻意不带 `ifNoneMatch`——正是要绕过服务端的「未变」判定。
         let resolvedGroups: WorkspaceGroup[];
         let resolvedPinned: ThreadSummary[];
         if (rawList.unchanged === true) {

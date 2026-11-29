@@ -90,6 +90,7 @@ function harness(
   const requests: string[] = [];
   const perfSummaries: HandshakePerfSummary[] = [];
   const groupSets: unknown[] = [];
+  const pinnedSets: unknown[] = [];
   /** 握手期间的 `store.seed` 次数（304 路径仍必须 seed 一次）。 */
   let seedCalls = 0;
   const listEtagRef: { current: string | null } = {
@@ -146,7 +147,7 @@ function harness(
         if (options.refreshWorkspaces) await options.refreshWorkspaces();
       },
       setGroups: (groups: unknown) => void groupSets.push(groups),
-      setPinned: () => {},
+      setPinned: (pinned: unknown) => void pinnedSets.push(pinned),
       currentIdRef: { current: null },
       groupsRef: { current: options.initialGroups ?? [] },
       pinnedRef: { current: options.initialPinned ?? [] },
@@ -228,6 +229,7 @@ function harness(
     requests,
     perfSummaries,
     groupSets,
+    pinnedSets,
     listEtagRef,
     get seedCalls() {
       return seedCalls;
@@ -778,10 +780,13 @@ describe("handshake thread/listAll ETag 304", () => {
   });
 
   it("sends ifNoneMatch on remote handshake and completes recovery on unchanged: true", async () => {
+    // 304 路径一个字都不该落盘：把 localStorage 的写入记下来，只看列表缓存那个键。
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
     localStorage.setItem(
       REMOTE_STORAGE_KEY,
       JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
     );
+    setItem.mockClear();
     const cachedGroups = [
       {
         workspace: "/w",
@@ -821,13 +826,79 @@ describe("handshake thread/listAll ETag 304", () => {
 
     expect(seenParams).toEqual({ ifNoneMatch: "v1:1111222233334444" });
     expect(h.groupSets).toEqual([]);
+    // 304 之后整段跳过：内存里的列表本就是权威值，重设只会白渲染；
+    // 落盘缓存同样一个字都不该写（写下去等于把 etag 再写一遍）。
+    expect(h.pinnedSets).toEqual([]);
+    const cacheWrites = setItem.mock.calls.filter(([k]) => k === THREAD_LIST_CACHE_KEY);
+    expect(cacheWrites).toEqual([]);
     expect(h.seedCalls).toBe(1);
     expect(h.events).toContain("listSynced:true");
     expect(h.events).toContain("resetAttempt");
     expect(selected).toEqual(["t1"]);
   });
 
+  it("clears the etag and refetches when unchanged: true lands on an emptied memory list", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    const serverGroups = [
+      {
+        workspace: "/w",
+        exists: true,
+        threads: [
+          {
+            thread_id: "t9",
+            cwd: "/w",
+            model: "m",
+            created_at: 1,
+            updated_at: 3,
+            title: null,
+          },
+        ],
+      },
+    ];
+    // 内存列表为空（组与置顶都是），但缓存里还躺着一个 etag：这正是「列表在握手
+    // 期间被清空」的竞态。`buildListAllParams` 对空列表一律不带 `ifNoneMatch`，
+    // 所以第一问只能是 `{}`；服务端却仍可能把 304 送回来（例如对端尚未见到新
+    // 快照、或在途请求与清空交错）。此时必须清 etag 并再问一次全量。
+    const seenParams: unknown[] = [];
+    let answeredUnchanged = false;
+    const h = harness({
+      remote: true,
+      initialGroups: [],
+      initialPinned: [],
+      initialEtag: "v1:1111222233334444",
+      methods: {
+        "thread/listAll": async (params) => {
+          seenParams.push(params);
+          if (!answeredUnchanged) {
+            answeredUnchanged = true;
+            return { unchanged: true, etag: "v1:1111222233334444" };
+          }
+          return { groups: serverGroups, pinned: [], etag: "v1:aaaabbbbccccdddd" };
+        },
+      },
+    });
+
+    await h.handshake();
+
+    // 恰好两次请求，参数分别是 `{}` 与 `{}`（空列表永远不带 ifNoneMatch；
+    // 第二次是清掉 etag 后的补全量请求）。
+    expect(seenParams).toEqual([{}, {}]);
+    expect(h.requests.filter((m) => m === "thread/listAll")).toHaveLength(2);
+    // 第二次全量被采纳：setGroups 一次、setPinned 一次、seed 一次。
+    expect(h.groupSets).toEqual([serverGroups]);
+    expect(h.pinnedSets).toEqual([[]]);
+    expect(h.seedCalls).toBe(1);
+    expect(h.events).toContain("listSynced:true");
+    expect(h.listEtagRef.current).toBe("v1:aaaabbbbccccdddd");
+  });
+
   it("falls back cleanly when an old server returns groups without etag", async () => {
+    // 正向对照：全量路径**会**写列表缓存。若没有这条，上面 304 用例里
+    // 「一次都没写」就可能只是探针失灵而不是真的跳过。
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
     localStorage.setItem(
       REMOTE_STORAGE_KEY,
       JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
@@ -861,6 +932,7 @@ describe("handshake thread/listAll ETag 304", () => {
     await h.handshake();
 
     expect(h.groupSets).toHaveLength(1);
+    expect(setItem.mock.calls.filter(([k]) => k === THREAD_LIST_CACHE_KEY)).toHaveLength(1);
     expect(h.listEtagRef.current).toBeNull();
     expect(h.events).toContain("listSynced:true");
   });

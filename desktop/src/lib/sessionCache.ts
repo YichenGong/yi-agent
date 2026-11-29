@@ -31,7 +31,10 @@ export interface ThreadListCache {
   selectedId: string | null;
   pinned: ThreadSummary[];
   groups: WorkspaceGroup[];
-  /** 服务端 `listAll` 返回的全量 ETag；仅未截断的快照才携带。 */
+  /**
+   * 服务端 `listAll` 返回的全量 ETag；仅当快照与服务端全量**一一对应**时才携带。
+   * 截断、丢组等任何形状变化都算不对应，一律不落盘（见 `capListCache`）。
+   */
   etag?: string;
 }
 
@@ -107,11 +110,12 @@ export function writeListCache(
 ): void {
   if (!storage) return;
   const { groups: cappedGroups, truncated } = capListCache(groups, pinned);
-  // 截断后的缓存只是服务端全量的真子集，绝不能附带全量 etag 落盘——否则冷启
-  // 拿着该 etag 命中 304 后，被截断的会话将一直无法恢复。
+  // 不完整的快照只是服务端全量的真子集，绝不能附带全量 etag 落盘——否则冷启
+  // 拿着该 etag 命中 304 后，缺失的那部分列表将一直无法恢复。
   const cleanEtag =
     !truncated && typeof etag === "string" && etag.length > 0 ? etag : undefined;
-  // `truncated` 只在真截断时出现：它会让既有的 v1 载荷多一个键，
+  // `truncated` 表示「落盘快照 ≠ 服务端全量」：会话数超上限被截断，或丢了服务端
+  // 合法产出的零会话分组，都会置位。它会让既有的 v1 载荷多一个键，
   // `parseListCache` 显式重建返回对象，所以读取侧看不到它（诊断标记）。
   const payload: ThreadListCache & { truncated?: boolean } = {
     version: THREAD_LIST_CACHE_VERSION,
@@ -162,5 +166,18 @@ function capListCache(
     .map((g) => ({ ...g, threads: g.threads.filter((t) => keep.has(t.thread_id)) }))
     .filter((g) => g.threads.length > 0);
 
-  return { groups: capped, truncated };
+  // `truncated` 的语义是「落盘快照不是服务端快照」，而不是「会话数超上限」。
+  // 除超限截断外，上面这条 `.filter` 还有第二个副作用：服务端**合法产出**零会话
+  // 分组（已索引但还没有会话、已索引但目录不在，`list_all.rs` 照常回 `threads: []`），
+  // 而侧栏会为它渲染一个项目表头——丢掉它，落盘列表就缺了一整块项目，属于用户
+  // 可见的状态缺失。此时若仍附带全量 etag，冷启带着它命中 304，缺的那些项目表头
+  // 在整个缓存生命周期里都回不来。故：任何形状变化（少组、组内少条）都算不完整。
+  //
+  // 取舍：载荷含零会话分组的客户端从此不缓存 etag，下次冷启退回全量请求——
+  // 那正是本分支改造前的行为，比钉住一个陈旧 304 严格更安全。
+  const shapePreserved =
+    capped.length === groups.length &&
+    capped.every((g, i) => g.threads.length === groups[i].threads.length);
+
+  return { groups: capped, truncated: truncated || !shapePreserved };
 }

@@ -3130,7 +3130,7 @@ describe("App reconnect resilience", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await flush();
-    // 探活 1500ms 之后才判超时并重建客户端。
+    // 探活超时（FOREGROUND_PROBE_TIMEOUT_MS）之后才判超时并重建客户端。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(FOREGROUND_PROBE_TIMEOUT_MS);
     });
@@ -3369,7 +3369,7 @@ describe("App reconnect resilience", () => {
     act(() => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    // 探活以 1500ms 为上限：到点前一个客户端都不新建。
+    // 探活以 FOREGROUND_PROBE_TIMEOUT_MS 为上限：到点前一个客户端都不新建。
     await flush();
     expect(clients.length).toBe(1);
     await act(async () => {
