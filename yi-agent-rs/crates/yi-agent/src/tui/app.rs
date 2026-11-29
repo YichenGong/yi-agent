@@ -1905,7 +1905,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         &mut side_session,
                         &channels,
                         &mut popup_stack.popup,
-                        layout.chunks[0].width,
+                        layout.chunks[INPUT_CHUNK].width,
                     ) {
                         KeyOutcome::Quit => break,
                         _ => {
@@ -1995,7 +1995,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                             max_scroll_offset: max_offset,
                             history_width: history_text_width,
                             history_height: history_area.height,
-                            input_width: layout.chunks[0].width,
+                            input_width: layout.chunks[INPUT_CHUNK].width,
                             cost_tracker: &session_ui.cost_tracker,
                         },
                         runtime: RuntimeContext {
@@ -4019,8 +4019,7 @@ fn handle_side_key(
                 if let Some(p) = popup.as_ref()
                     && let Some(completion) = p.selected()
                 {
-                    side.input.buffer = completion.insertion();
-                    side.input.cursor = side.input.buffer.len();
+                    side.input.set_text(completion.insertion());
                 }
                 *popup = None;
                 return KeyOutcome::None;
@@ -4036,8 +4035,7 @@ fn handle_side_key(
                 if let Some(p) = popup.as_ref()
                     && let Some(completion) = p.selected()
                 {
-                    side.input.buffer = completion.insertion();
-                    side.input.cursor = side.input.buffer.len();
+                    side.input.set_text(completion.insertion());
                 }
                 *popup = None;
                 return submit_side_draft(side, channels);
@@ -4389,9 +4387,9 @@ struct ViewContext<'a> {
     max_scroll_offset: usize,
     history_width: u16,
     history_height: u16,
-    /// Width the input card reserves (`layout.chunks[0].width` in production).
-    /// Used for visual Up/Down movement so the cursor's wrapped row matches the
-    /// one the renderer draws.
+    /// Width the input card reserves (`layout.chunks[INPUT_CHUNK].width` in
+    /// production). Used for visual Up/Down movement so the cursor's wrapped
+    /// row matches the one the renderer draws.
     input_width: u16,
     cost_tracker: &'a CostTracker,
 }
@@ -4559,8 +4557,7 @@ fn handle_key(key: KeyEvent, ctx: &mut KeyContext<'_>) -> KeyOutcome {
                 if let Some(p) = ctx.view.popup.as_ref()
                     && let Some(cmd) = p.selected()
                 {
-                    ctx.view.input.buffer = format!("/{}", cmd.name());
-                    ctx.view.input.cursor = ctx.view.input.buffer.len();
+                    ctx.view.input.set_text(format!("/{}", cmd.name()));
                 }
                 *ctx.view.popup = None;
                 return KeyOutcome::None;
@@ -16302,6 +16299,42 @@ mod tests {
             &mut pending_quit,
         );
         assert_eq!(history.scroll_offset, 0, "history scrolled down to 0");
+
+        // Soft-wrapped multi-row input (no '\n'): width 40, prefix 2 => row 0
+        // holds 38 chars, so 50 chars wrap into 2 visual rows.
+        input.set_text("a".repeat(50));
+        dispatch(
+            make_key(KeyCode::Up, KeyModifiers::NONE),
+            &mut input,
+            &mut history,
+            &mut popup,
+            &mut queued,
+            &mut pending_quit,
+        );
+        assert!(
+            input.cursor < 38,
+            "soft-wrapped Up moves cursor onto row 0, got {}",
+            input.cursor
+        );
+        assert_eq!(
+            history.scroll_offset, 0,
+            "soft-wrapped Up does not scroll history"
+        );
+
+        // Empty input: Up scrolls history immediately.
+        input.clear();
+        dispatch(
+            make_key(KeyCode::Up, KeyModifiers::NONE),
+            &mut input,
+            &mut history,
+            &mut popup,
+            &mut queued,
+            &mut pending_quit,
+        );
+        assert_eq!(
+            history.scroll_offset, 1,
+            "empty input scrolls history on Up"
+        );
     }
 
     #[test]

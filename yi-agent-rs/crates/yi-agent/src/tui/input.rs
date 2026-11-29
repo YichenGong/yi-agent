@@ -472,6 +472,14 @@ impl InputLine {
         self.saved_current.clear();
     }
 
+    /// Replace the buffer with `text`, placing the cursor at the end and
+    /// clearing any remembered vertical column.
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.preferred_col = None;
+        self.buffer = text.into();
+        self.cursor = self.buffer.len();
+    }
+
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
@@ -911,6 +919,77 @@ mod tests {
             6,
             "col 4 is the start of the 3rd char"
         );
+        // Odd columns fall strictly inside a double-width char (distance 1 from
+        // both edges); ties break toward the char's leading edge (<= target).
+        assert_eq!(
+            InputLine::cursor_byte_for_col(&inp.buffer, row, 1),
+            0,
+            "col 1 inside 1st char breaks tie to leading edge"
+        );
+        assert_eq!(
+            InputLine::cursor_byte_for_col(&inp.buffer, row, 3),
+            3,
+            "col 3 inside 2nd char breaks tie to leading edge"
+        );
+        // Past the row's display width: segment-end clamps to `row.end`, while
+        // a soft-wrapped row clamps to the last char's start byte.
+        assert_eq!(
+            InputLine::cursor_byte_for_col(&inp.buffer, row, 20),
+            row.end,
+            "segment-end row clamps past-end column to row.end"
+        );
+        let wrapped = layout_input_rows("中中中中", 4, 0);
+        assert!(!wrapped[0].is_segment_end);
+        assert_eq!(
+            InputLine::cursor_byte_for_col("中中中中", wrapped[0], 20),
+            3,
+            "soft-wrapped row clamps past-end column to last char start, not row.end"
+        );
+    }
+
+    #[test]
+    fn move_word_on_whitespace_only_reaches_buffer_edges() {
+        let mut inp = InputLine::new();
+        inp.buffer = "    \t  ".into();
+        inp.cursor = 3;
+        inp.move_word_left();
+        assert_eq!(inp.cursor, 0);
+
+        inp.cursor = 2;
+        inp.move_word_right();
+        assert_eq!(inp.cursor, inp.buffer.len());
+    }
+
+    #[test]
+    fn alt_b_f_ignore_extra_modifiers_and_set_text_clears_preferred_col() {
+        let mut inp = InputLine::new();
+        inp.buffer = "alpha beta".into();
+        inp.cursor = inp.buffer.len();
+
+        // Ctrl+Alt+b / Shift+Alt+f must not trigger Alt+b / Alt+f word jump.
+        let ctrl_alt_b = KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::ALT | KeyModifiers::CONTROL,
+        );
+        assert_eq!(inp.handle_key(ctrl_alt_b), InputAction::NotHandled);
+        assert_eq!(inp.cursor, inp.buffer.len());
+
+        let shift_alt_f =
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        inp.cursor = 0;
+        assert_eq!(inp.handle_key(shift_alt_f), InputAction::NotHandled);
+        assert_eq!(inp.cursor, 0);
+
+        // Remember a large preferred_col via vertical move, then replace via set_text.
+        inp.buffer = "1234567890\nabcdefghij".into();
+        inp.cursor = inp.buffer.len(); // col 10 on row 1
+        assert!(inp.move_up_visual(40, 2));
+        assert!(inp.preferred_col.is_some());
+
+        inp.set_text("a\nb");
+        assert_eq!(inp.buffer, "a\nb");
+        assert_eq!(inp.cursor, 3);
+        assert!(inp.preferred_col.is_none());
     }
 
     #[test]
