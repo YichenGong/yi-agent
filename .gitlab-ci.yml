@@ -53,15 +53,11 @@ ci-push:
     # mac-mini 已装 zig（release 需要），所以这里可以直接跑完整门禁。
     - source scripts/setup-build-env.sh
     - just release-targets-check
-    # 共享运行时生命周期的真进程验收。放在 `just ci` 之后单独跑，理由同
-    # GitHub 侧：这些目标会真的 fork guardian／daemon／子进程，混进 `just ci`
-    # 的 nextest 批量运行后，失败定位与超时预算都会变得难以解释。
-    #
-    # 只放在 Mac mini 这条 push 路径上，云端 `ci-mr` 不跑：它用的是 Linux
-    # `rust:latest`，而进程组语义（以及 `kill(-pgid, 0)` 对只剩 zombie 的自有组
-    # 返回 EPERM 这类事实）在 Linux 与 macOS 上不等价 —— 在云端跑通不代表 macOS
-    # 上成立，那正是本期要验证的部分。
-    - just runtime-lifecycle-check
+    # 桌面端原生壳层（Tauri Rust）测试：独立于 yi-agent-rs workspace，
+    # 依赖 macOS AppKit / Tauri 编译条件，故由 Mac mini 的 push 路径覆盖。
+    # 真进程生命周期测试不带 #[ignore]，已由上面的 `just ci`（nextest
+    # `--workspace`）跑过一遍，不再单独重复执行。
+    - just desktop-rust-check
 
 # MR(Merge Request)走云端 runner
 ci-mr:
@@ -129,11 +125,12 @@ ci-desktop:
     - cd yi-agent-rs
     - just desktop-check
 
-# 看板 Rust crate 已并入主 workspace，但 UI 前端仍是独立 Node 工程，门禁单独
-# 一个 job。与 ci-desktop 同因：没有云端 Docker runner，故跑在 Mac mini 上。
+# 看板 UI 前端是独立 Node 工程，门禁单独一个 job。与 ci-desktop 同因：没有
+# 云端 Docker runner，故跑在 Mac mini 上。
 #
-# 用同一个 runner 而非 node 镜像：要在同一个 job 里跑 Rust 与 Node 两套，mini
-# 上两者都已装好（cargo / rustfmt / just），Node 走上面的 `.node22` 自举。
+# 三个看板 Rust crate 已在主 workspace 中由 `ci-push` 的 `just ci` 覆盖
+# （`--workspace`），所以本 job 只跑需要 Node 的 UI 门禁（Node 22，见上面的
+# `.node22` 自举），不再重复编译测试那三个 crate。
 ci-kanban:
   stage: check
   tags:
@@ -143,7 +140,6 @@ ci-kanban:
   extends: .node22
   script:
     - cd yi-agent-rs
-    - just kanban-workspace-check
     - just kanban-ui-check
 
 # tag 推送时在 Mac mini 上构建并发布 macOS(arm64) 桌面 App 的 dmg。

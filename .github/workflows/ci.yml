@@ -64,10 +64,13 @@ jobs:
         run: just npm-link-bin-check
 
   kanban:
-    # 看板已并入主 workspace（三个成员 crate），但仍需单独一个 job：
+    # 看板 UI 前端是独立 Node 工程，门禁单独一个 job：
     #
     #   1. 它的门禁要 Node（UI 前端），不能塞进无 Node 的 Rust 镜像；
-    #   2. Rust 与 Node 两套工具链都要装（UI 工程在 `yi-agent-rs/kanban/ui`）；
+    #   2. 三个看板 Rust crate 已在主 workspace 中由 `ci` job 的 `just test`
+    #      （`cargo nextest run --all-features --workspace`）完整覆盖，所以本
+    #      job 只跑需要 Node 的 SDK/UI 门禁（`just kanban-ui-check`），不再重复
+    #      编译测试那三个 crate；
     #   3. **权限隔离**——这个 job 只跑在云端 ubuntu runner，不碰 self-hosted
     #      runner，也不接触任何签名密钥。云端不可信的 PR 代码因此拿不到发布
     #      私钥，即使它改了本文件也一样（密钥只在受保护环境的 release
@@ -76,14 +79,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: yi-agent-rs
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -91,11 +86,6 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@v2
-
-      # 看板 Rust 门禁已并入主 workspace，直接从主 workspace 目录跑。
-      - name: Kanban Rust workspace
-        working-directory: yi-agent-rs
-        run: just kanban-workspace-check
 
       - name: Kanban UI
         working-directory: yi-agent-rs
@@ -126,7 +116,9 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: yi-agent-rs
+          workspaces: |
+            yi-agent-rs
+            desktop/src-tauri
 
       - name: Install nextest
         uses: taiki-e/install-action@v2
@@ -153,17 +145,26 @@ jobs:
             -p yi-agent-lifecycle -p yi-agent \
             --profile ci
 
+      # 桌面端原生壳层（Tauri Rust）测试：独立于 `yi-agent-rs` workspace，
+      # 依赖 macOS AppKit / Tauri 编译条件。干净 checkout 上 `desktop/dist` 与
+      # `desktop/src-tauri/binaries/yi-agent-<triple>` 不存在，由脚本自动补最小
+      # 占位并在退出后清理；本地已有真实产物时完全不碰（见
+      # `desktop/scripts/test-tauri-rust.sh`）。
+      - name: Run desktop Rust (Tauri) tests
+        working-directory: yi-agent-rs
+        run: just desktop-rust-check
+
       # 真进程生命周期测试已包含在上面的 nextest 步骤里（它们不带 #[ignore]，
       # 所以 `cargo nextest run` 本来就会执行）。2026-11-08 实测：23 个 target
       # 共 263 个测试在 nextest 下 263 passed / 4 skipped，36s。
       #
-      # 这里先前有第二步用 `just runtime-lifecycle-check`（cargo test）把它们
-      # 又跑一遍，理由写的是「managed_runtime_lifecycle 用 current_exe() +
-      # --exact 拉 fixture，nextest 的 --exact 语义不同」。该理由不成立：那个
-      # 文件里根本没有 current_exe（只有环境变量门控的 helper），而真正用
+      # 这里先前有第二步用 `cargo test` 把它们又跑一遍（那个单独 recipe 已删除），
+      # 理由写的是「managed_runtime_lifecycle 用 current_exe() + --exact 拉
+      # fixture，nextest 的 --exact 语义不同」。该理由不成立：那个文件里根本
+      # 没有 current_exe（只有环境变量门控的 helper），而真正用
       # current_exe() + --exact --ignored 的 managed_channel 在 nextest 下
       # 7/7 通过。删除重复步骤，同一批测试一次运行只跑一遍。
       #
-      # 缺 Node／缺 GUI：本 job 不跑桌面 Rust 生命周期测试与 vitest，那两处分别在
-      # `desktop-rust` 与 `desktop` job。真实 Cmd+Q 的冒烟是**本机隔离 App 手动
-      # 门禁**，无头环境不声称覆盖。
+      # 覆盖面分工：桌面 Tauri Rust 壳层测试由本 job 的 `just desktop-rust-check`
+      # 跑；前端 vitest 在 `desktop` job 跑。真实 Cmd+Q 的冒烟是**本机隔离 App
+      # 手动门禁**，无头环境不声称覆盖。
