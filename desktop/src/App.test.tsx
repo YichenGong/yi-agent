@@ -2057,6 +2057,46 @@ describe("App slash commands", () => {
     expect(screen.queryByText(/NaN/)).toBeNull();
   });
 
+  it("releases the compact lock and shows the error when thread/compact rejects", async () => {
+    // spec §8「压缩请求网络中断 / RPC 报错」：请求被拒时不是静默挂死，而是卡片就地
+    // 切为 failed、显示 `formatError` 的文案，并在 finally 里释放 `compacting`。
+    // 若 catch/finally 任一环断掉，Send 会永久停在「压缩中…」置灰态——spec 明令
+    // 禁止的「卡死」，也是最难从成功的降级路径（回 `{}`）里看出来的回归。
+    state.dataSources["thread/compact"] = () => {
+      throw new Error("compact rpc failed");
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/compact")).toBe(true),
+    );
+
+    // 1. 卡片就地切到失败态
+    await screen.findByText("压缩失败");
+    // 2. formatError 把注入的 Error.message 原样透出
+    expect(screen.getByText("compact rpc failed")).toBeTruthy();
+    // 3. 锁已释放：「压缩中…」已不存在
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "压缩中…" })).toBeNull(),
+    );
+    // 空草稿时 Send 因「无内容」而置灰，与锁无关；必须输入内容才能证明锁真的放了。
+    // 若 `compacting` 没复位，即便有内容 Send 也会一直置灰。
+    fireEvent.change(textarea, { target: { value: "下一个问题" } });
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    // 4. 失败卡不泄漏数字
+    expect(screen.queryByText(/NaN/)).toBeNull();
+  });
+
   it("keeps Send enabled in another thread while /compact is in flight", async () => {
     // `/compact` 是一次长请求（要调 provider 生成摘要）。它挂起期间，输入框的
     // 「提交未回包」状态必须是**按会话**的：用户切到 B 之后，B 的 Send 不能因为
