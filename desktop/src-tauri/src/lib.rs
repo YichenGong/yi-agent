@@ -1,12 +1,6 @@
 #[cfg(desktop)]
 mod bridge;
 #[cfg(desktop)]
-mod foreground_root;
-/// 桌面壳持有的 runtime 租约、退出屏障。
-///
-/// 必须由壳持有而不是 sidecar：App 的身份不能随 app-server 重启改变，残留的
-/// sidecar 也不能替一个已经退出的 App 续租。
-#[cfg(desktop)]
 pub mod island;
 #[cfg(desktop)]
 pub mod island_macos;
@@ -14,10 +8,6 @@ pub mod island_macos;
 mod login_shell_path;
 #[cfg(desktop)]
 mod remote;
-#[cfg(desktop)]
-pub mod runtime_lifecycle;
-pub mod runtime_management;
-mod runtime_manifest;
 #[cfg(desktop)]
 pub mod window;
 
@@ -76,25 +66,6 @@ pub fn run() {
             bridge::remote_list,
             bridge::remote_upsert,
             bridge::remote_remove,
-            runtime_lifecycle::runtime_acquire_project,
-            runtime_lifecycle::runtime_release_project,
-            runtime_lifecycle::runtime_registered_projects,
-            runtime_lifecycle::runtime_quit_outcome,
-            runtime_lifecycle::runtime_status,
-            runtime_lifecycle::runtime_preview,
-            runtime_lifecycle::runtime_confirm,
-            runtime_lifecycle::runtime_operation,
-            runtime_lifecycle::runtime_active_operation,
-            runtime_lifecycle::runtime_known_scopes,
-            runtime_lifecycle::runtime_scope_for_project,
-            runtime_lifecycle::runtime_migration_preview,
-            runtime_lifecycle::runtime_migration_confirm,
-            runtime_lifecycle::runtime_migration_operation,
-            runtime_lifecycle::runtime_active_migration,
-            foreground_root::foreground_root_recovery_inspect,
-            foreground_root::foreground_root_recovery_prepare,
-            foreground_root::foreground_root_recovery_confirm,
-            foreground_root::foreground_root_recovery_operation,
             island::island_report,
             island::island_open_thread,
             island::island_resize,
@@ -103,8 +74,6 @@ pub fn run() {
             island::island_set_enabled
         ])
         .setup(|app| {
-            // 先装生命周期状态：`spawn` 起的监督循环与窗口事件都可能立刻用到它。
-            runtime_lifecycle::install(app.handle());
             bridge::spawn(app.handle(), crate::remote::profile::ProfileKey::Local)?;
             // Sizing is cosmetic: log and continue rather than fail launch.
             if let Err(err) = window::fit_main_window(app.handle()) {
@@ -134,15 +103,21 @@ pub fn run() {
     // * Closing the main window hides it instead of quitting, so the app keeps
     //   running in the Dock like every other Mac app. `Reopen` (the Dock click)
     //   only exists on macOS.
-    // * A real quit (`Cmd+Q`, Dock → Quit, or the framework's own exit) first
-    //   releases every project's runtime lease, in parallel, under one budget.
+    // * A real quit (`Cmd+Q`, Dock → Quit, or the framework's own exit) stops the
+    //   supervisors before they can respawn a sidecar, then terminates the
+    //   sidecars. There is no drain to wait for: the runtime is no longer leased,
+    //   so the quit path never blocks on a reclaim budget and defaults to exit.
     //
-    // Both belong to the desktop shell: iOS has no sidecar, no runtime leases
-    // (`runtime_lifecycle` is `cfg(desktop)`) and no window to hide, so the
-    // callback stays empty there and the framework handles the event alone.
+    // Both belong to the desktop shell: iOS has no sidecar and no window to hide,
+    // so the callback stays empty there and the framework handles the event alone.
     app.run(|app, event| {
         #[cfg(desktop)]
-        runtime_lifecycle::handle_run_event(app, &event);
+        {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                bridge::begin_shutdown(app);
+                bridge::kill_all_slots(app);
+            }
+        }
         #[cfg(target_os = "macos")]
         window::handle_run_event(app, &event);
         #[cfg(not(desktop))]

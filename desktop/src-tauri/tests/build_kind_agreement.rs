@@ -1,7 +1,8 @@
-//! 壳与 sidecar 的构建类型必须一致，这个判据是打包期的门禁。
+//! 壳与 sidecar 的构建类型必须一致——这张判据表目前只由本测试消费。
 //!
-//! 复用 `build.rs` 的**同一份**代码（`#[path]` 包含，不复制），否则判据一改
-//! 两边就会漂移——这正是 `yi-agent` 的 `build_identity.rs` 已经确立的做法。
+//! 复用 `build_kind_agreement.rs` 的**同一份**代码（`#[path]` 包含，不复制），
+//! 否则判据一改两边就会漂移。该模块目前没有生产调用方（打包期探针随托管
+//! 运行时控制面移除而删除），这里就是它唯一的消费者，见模块头注释。
 //!
 //! 背景：这两个二进制是独立构建的，而**功能开关由各自进程独立判定**。桌面壳
 //! 是 release 时 `yi_agent_flags` 把所有开关钉成关（`setup` 因此不建灵动岛
@@ -12,7 +13,7 @@
 #[path = "../build_kind_agreement.rs"]
 mod build_kind_agreement;
 
-use build_kind_agreement::{BuildKind, mismatched_gates};
+use build_kind_agreement::{mismatched_gates, BuildKind};
 
 #[test]
 fn a_release_shell_shipping_a_dev_sidecar_is_flagged() {

@@ -67,61 +67,10 @@ pub struct Sidecar {
     /// 正在退出。
     ///
     /// 与 `desired` 不同：`desired` 是「用户希望连着」，用户随时可以重新打开；
-    /// 这里一旦置位就不可撤销，因为退出流程已经在向各 runtime 请求释放租约，
-    /// 此时把 sidecar 拉起来等于让一个正在被回收的客户端重新出现。
+    /// 这里一旦置位就不可撤销。App 退出时 `kill_all_slots` 会终止 sidecar，而
+    /// 监督循环每次重试前都会先看这一位，所以一个正在被杀掉的进程不会在退出
+    /// 途中被重新拉起。
     shutting_down: std::sync::atomic::AtomicBool,
-    /// 本地槽位的管理会话。
-    ///
-    /// 一次 sidecar 启动一个会话：epoch 随重启变化，旧 epoch 的迟到响应因此
-    /// 无法完成新请求。远端槽位永远没有会话——壳不向远端发送本地授权。
-    management:
-        Mutex<HashMap<ProfileKey, std::sync::Arc<crate::runtime_management::ManagementSession>>>,
-}
-
-/// 允许壳从**管理面**往本地 sidecar 的 stdin 写一帧。
-///
-/// 与页面的 `rpc` 共用同一条写入路径（同一把槽位锁、同一份"槽位必须有活进程"
-/// 判定），但走的不是同一个入口：页面写不进来，因为 `_shell/` 在 `rpc` 里就被
-/// 拒了；这里绕开的是命令层，不是那条守卫。
-pub struct LocalTransport {
-    app: AppHandle,
-}
-
-impl LocalTransport {
-    pub fn new(app: AppHandle) -> Self {
-        Self { app }
-    }
-}
-
-/// 壳对「当前本地管理会话」的查询入口。
-///
-/// 每次准备都重新问一次，而不是在启动时把会话存进通道：session 随每次 sidecar
-/// 启动重建，存下来的那个一定会在第一次重启之后过期。
-pub struct LocalSessions {
-    app: AppHandle,
-}
-
-impl LocalSessions {
-    pub fn new(app: AppHandle) -> Self {
-        Self { app }
-    }
-}
-
-impl crate::runtime_lifecycle::ManagementSessions for LocalSessions {
-    fn current(&self) -> Option<std::sync::Arc<crate::runtime_management::ManagementSession>> {
-        self.app.state::<Sidecar>().management_session()
-    }
-
-    fn transport(&self) -> std::sync::Arc<dyn crate::runtime_management::PrepareTransport> {
-        std::sync::Arc::new(LocalTransport::new(self.app.clone()))
-    }
-}
-
-impl crate::runtime_management::PrepareTransport for LocalTransport {
-    fn write_frame(&self, frame: &serde_json::Value) -> Result<(), String> {
-        let state = self.app.state::<Sidecar>();
-        write_line(&state, &ProfileKey::Local, frame)
-    }
 }
 
 impl Sidecar {
@@ -134,45 +83,6 @@ impl Sidecar {
             desired: Mutex::new(std::collections::HashSet::from([ProfileKey::Local])),
             last_errors: Mutex::new(HashMap::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
-            management: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// 本地槽位的管理会话（若已建立）。
-    fn management_session(
-        &self,
-    ) -> Option<std::sync::Arc<crate::runtime_management::ManagementSession>> {
-        self.management
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&ProfileKey::Local).cloned())
-    }
-
-    /// 登记本地槽位的新会话，替换上一个（若有）。
-    ///
-    /// 替换前必须关闭旧的：它的 pending 表属于上一代 sidecar，留着会让下一次
-    /// 请求复用一条已经不存在的 id。
-    ///
-    /// `spawn_local_once` 改为纯嵌入式模式后本方法暂时没有调用方；管理面相关
-    /// 代码整体留到后续阶段删除，故此处显式允许 dead_code 而不掩盖其它警告。
-    #[allow(dead_code)]
-    fn set_management_session(
-        &self,
-        session: std::sync::Arc<crate::runtime_management::ManagementSession>,
-    ) {
-        if let Ok(mut guard) = self.management.lock() {
-            if let Some(previous) = guard.insert(ProfileKey::Local, session) {
-                previous.close();
-            }
-        }
-    }
-
-    /// 清掉本地会话（sidecar 退出时）。
-    fn clear_management_session(&self) {
-        if let Ok(mut guard) = self.management.lock() {
-            if let Some(previous) = guard.remove(&ProfileKey::Local) {
-                previous.close();
-            }
         }
     }
 
@@ -292,9 +202,9 @@ fn write_line(state: &Sidecar, slot: &ProfileKey, value: &serde_json::Value) -> 
 
 /// 把一段已编码的字节写进槽位的 stdin。
 ///
-/// 与 [`write_line`] 共用同一把槽位锁与同一条"槽位必须有活进程"的判定：bootstrap
-/// 第一帧是**唯一**一条不是 JSON-RPC 请求的写入，它必须和业务写入走同一条路径，
-/// 否则"进程还在不在"会被判两次、也可能判得不一样。
+/// 与 [`write_line`] 共用同一把槽位锁与同一条"槽位必须有活进程"的判定：一条
+/// 已编码的帧必须和业务写入走同一条路径，否则"进程还在不在"会被判两次、也可能
+/// 判得不一样。
 fn write_bytes(state: &Sidecar, slot: &ProfileKey, buf: &[u8]) -> Result<(), String> {
     // 外层锁已在这一行内释放；下面只持本槽位的锁。
     let cell = state
@@ -310,143 +220,18 @@ fn write_bytes(state: &Sidecar, slot: &ProfileKey, buf: &[u8]) -> Result<(), Str
 /// Frontend → sidecar: write one JSON-RPC request line.
 #[tauri::command]
 pub fn rpc(
-    app: AppHandle,
     state: State<'_, Sidecar>,
     slot: String,
     id: u64,
     method: String,
     params: serde_json::Value,
 ) -> Result<(), String> {
-    // 业务面写入口守卫：`_shell/` 是保留命名空间，WebView 既不能伪造私有帧，
-    // 也不能把私有响应当成业务结果消费。这一条必须在 `write_line` 之前，否则
-    // 拒绝就只是文案而不是边界。
-    crate::runtime_management::reject_reserved_method(&method)?;
     let key = slot_key(&slot);
-    let params = match shell_identity_for(&app) {
-        Some(identity) => stamp_shell_identity(&key, &method, params, &identity),
-        None => params,
-    };
     write_line(
         &state,
         &key,
         &serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
     )
-}
-
-/// Who the local stdio session speaks for, as the shell can prove it.
-///
-/// The `client_run_id` is minted once per App launch, so it survives an
-/// `app-server` restart — that is exactly the identity the runtime's lease is
-/// keyed on. `daemon_instance_id` is the generation the shell is attached to,
-/// when it knows one; a missing value means "no generation observed yet", and
-/// the guardian re-checks the live lease regardless.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShellIdentity {
-    pub client_run_id: String,
-    pub daemon_instance_id: Option<String>,
-    /// The runtime artifact this shell shipped with, when it verified one.
-    ///
-    /// Sent so the sidecar can answer `runtime/status` with "same build" instead of
-    /// `Unknown`. It names bytes and grants nothing: no lease can be renewed with it,
-    /// and a session that lies about it only gets a wrong banner about its own
-    /// project.
-    pub expected_runtime: Option<ExpectedRuntime>,
-}
-
-/// The artifact expectation, in the sidecar's handshake shape.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExpectedRuntime {
-    pub build_id: String,
-    pub display_version: String,
-    pub schema_min: u32,
-    pub schema_max: u32,
-    pub business_protocol_min: u32,
-    pub business_protocol_max: u32,
-    pub capabilities: Vec<String>,
-}
-
-/// Reads the shell's identity out of the App's lifecycle state.
-///
-/// `None` in a window-only test or before `runtime_lifecycle::install` ran:
-/// then the frame is written exactly as before, which is also the CLI's shape.
-fn shell_identity_for<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<ShellIdentity> {
-    let state = app.try_state::<crate::runtime_lifecycle::QuitState>()?;
-    Some(ShellIdentity {
-        client_run_id: state.manager.client_run_id().to_string(),
-        daemon_instance_id: None,
-        expected_runtime: state.manager.artifact().map(|artifact| ExpectedRuntime {
-            build_id: artifact.build_id.clone(),
-            display_version: artifact.display_version.clone(),
-            schema_min: artifact.schema_min,
-            schema_max: artifact.schema_max,
-            business_protocol_min: artifact.business_protocol_min,
-            business_protocol_max: artifact.business_protocol_max,
-            capabilities: artifact.capabilities.clone(),
-        }),
-    })
-}
-
-/// Adds the shell identity to a local `initialize` frame, and to nothing else.
-///
-/// Three narrowings, each closing a way the authority could leak:
-///
-/// * **Local stdio only.** A remote slot is `ssh`/relay; a phone must never be
-///   able to present itself as the App, so its frame is forwarded untouched (the
-///   server would reject the field anyway — this stops it even being sent).
-/// * **`initialize` only.** The value is a statement of ownership made once per
-///   session; repeating it on every request would make it look like a credential
-///   that could be refreshed.
-/// * **No credential.** Only run id and generation cross the pipe. Nothing here
-///   can be replayed to renew a lease, so a tool that inherits the process
-///   environment inherits nothing.
-pub fn stamp_shell_identity(
-    slot: &ProfileKey,
-    method: &str,
-    mut params: serde_json::Value,
-    identity: &ShellIdentity,
-) -> serde_json::Value {
-    if !matches!(slot, ProfileKey::Local) || method != "initialize" {
-        return params;
-    }
-    let Some(object) = params.as_object_mut() else {
-        return params;
-    };
-    let mut authorization = serde_json::Map::new();
-    authorization.insert(
-        "client_run_id".to_string(),
-        Value::String(identity.client_run_id.clone()),
-    );
-    authorization.insert("issued_by_shell".to_string(), Value::Bool(true));
-    if let Some(generation) = &identity.daemon_instance_id {
-        authorization.insert(
-            "daemon_instance_id".to_string(),
-            Value::String(generation.clone()),
-        );
-    }
-    // Identity of the sidecar we shipped with, not of the wrapper. An unverified
-    // build sends nothing here, and the sidecar then answers `unknown` -- which is
-    // the honest answer for a `tauri dev` session.
-    if let Some(expected) = &identity.expected_runtime {
-        authorization.insert(
-            "expected_runtime".to_string(),
-            serde_json::json!({
-                "build_id": expected.build_id,
-                "display_version": expected.display_version,
-                "schema_min": expected.schema_min,
-                "schema_max": expected.schema_max,
-                "business_protocol_min": expected.business_protocol_min,
-                "business_protocol_max": expected.business_protocol_max,
-                "capabilities": expected.capabilities,
-            }),
-        );
-    }
-    // Overwrite rather than merge: a webview that supplied its own value would be
-    // claiming an identity, and the shell's is the only one that is true.
-    object.insert(
-        "shellAuthorization".to_string(),
-        Value::Object(authorization),
-    );
-    params
 }
 
 /// Frontend → sidecar: reply to a reverse request (permission approval).
@@ -457,13 +242,6 @@ pub fn rpc_respond(
     id: String,
     result: serde_json::Value,
 ) -> Result<(), String> {
-    // 一个字符串 id 若命中管理面，说明这是页面在替管理请求作答。管理请求的
-    // 结论只来自 sidecar 的私有响应，不能由页面代答。
-    if let Some(session) = state.management_session() {
-        if session.owns(&id) {
-            return Err("reserved native management request".into());
-        }
-    }
     write_line(
         &state,
         &slot_key(&slot),
@@ -506,8 +284,8 @@ fn next_restart_delay_for(slot: &ProfileKey, consecutive_restarts: u32) -> Durat
 /// Extracted from the loop so the two stop conditions are testable without a
 /// real `AppHandle`: a sidecar crash is only allowed to become a respawn while
 /// the slot is still wanted *and* the App is not quitting. Checking quitting
-/// first is what stops a crash during the quit drain from resurrecting a client
-/// whose leases are being released.
+/// first is what stops a crash during quit from resurrecting a sidecar that the
+/// quit path is in the middle of terminating.
 fn should_respawn(state: &Sidecar, key: &ProfileKey) -> bool {
     !state.is_shutting_down() && state.is_desired(key)
 }
@@ -864,11 +642,10 @@ fn kill_sidecar(app: &AppHandle, slot: &ProfileKey) {
 
 /// 退出流程的第一步：禁止所有槽位重生。
 ///
-/// 必须在向 runtime 请求释放租约**之前**调用。晚一步的话，正在退出的 daemon
-/// 把 sidecar 的 stdio 关掉，监督循环看见「进程没了」就立刻拉起一个新的——
-/// 那个新进程还带着本 App 的业务连接，于是已经释放掉的项目又被重新登记。
+/// 必须在 `kill_all_slots` **之前**调用。晚一步的话，被杀的 sidecar 一退出，
+/// 监督循环看见「进程没了」就立刻拉起一个新的——退出因此永远收不干净。
 ///
-/// 只改状态、不动进程：真正的终止由退出收尾按需完成，且和租约释放并行。
+/// 只改状态、不动进程：真正的终止由 [`kill_all_slots`] 紧接着完成。
 pub fn begin_shutdown<R: tauri::Runtime>(app: &AppHandle<R>) {
     // A window-only test app never manages `Sidecar`. Quitting still has to work
     // there, and there is no supervisor to freeze in that case.
@@ -887,7 +664,8 @@ pub fn begin_shutdown<R: tauri::Runtime>(app: &AppHandle<R>) {
 
 /// 杀全部槽位。**只给 App 退出用**，不要变成默认可调用的
 /// （spec §4.6 障碍一：改个中继配置就把所有远端项目一起断开是用户可见事故）。
-#[allow(dead_code)]
+///
+/// 退出路径上紧跟 [`begin_shutdown`]：先禁止重生，再把进程真正杀掉。
 pub fn kill_all_slots(app: &AppHandle) {
     for key in app.state::<Sidecar>().keys() {
         kill_sidecar(app, &key);
@@ -1280,8 +1058,8 @@ fn spawn_local_once(
         .spawn()
         .map_err(|e| format!("sidecar spawn failed: {e}"))?;
 
-    // Sidecar 以纯嵌入式 stdio 模式启动：没有管理环境变量，也没有 bootstrap
-    // 首帧。壳不注册任何管理会话，管理面相关代码留待后续阶段删除。
+    // Sidecar 以纯嵌入式 stdio 模式启动：壳既不给它设管理面环境变量，也不写
+    // bootstrap 首帧——管理面已整体删除，这里只剩一条普通的业务 stdio 连接。
     app.state::<Sidecar>()
         .set_slot(key.clone(), Arc::new(Mutex::new(Some(child))));
 
@@ -1303,12 +1081,6 @@ fn clear_child(app: &AppHandle, key: &ProfileKey) {
         }
         publish_status(key, crate::remote::status::SlotStatus::Disconnected);
     }
-    if *key == ProfileKey::Local {
-        // 会话随进程消失：清掉 pending 并关闭，下一次启动会拿到新 epoch。
-        // 保留它会让下一次请求复用一个已经不存在的 id，而那条请求永远不会
-        // 有人应答——表现为"点了准备，界面一直转圈"。
-        app.state::<Sidecar>().clear_management_session();
-    }
     if let Some(cell) = app.state::<Sidecar>().slot(key) {
         if let Ok(mut guard) = cell.lock() {
             *guard = None;
@@ -1321,72 +1093,6 @@ fn clear_child(app: &AppHandle, key: &ProfileKey) {
 static REPORTED_CONNECTED: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
     std::sync::Mutex::new(None);
 
-/// Answers one `_shell/authorizeRoot` from the sidecar.
-///
-/// Runs on its own task so the stdout reader keeps draining: the reply is written to
-/// this same stdin/stdout pair, and a reader that waited for it would be waiting on
-/// itself. A request that cannot be answered is answered with an error frame rather
-/// than dropped -- the sidecar's own wait would otherwise run to its deadline and look
-/// like a wedged shell.
-fn handle_authorize_request(app: &AppHandle, value: &serde_json::Value) {
-    let id = value
-        .get("id")
-        .and_then(|id| id.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let epoch = value
-        .get("sidecar_epoch")
-        .and_then(|epoch| epoch.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let params = value.get("params").cloned().unwrap_or_default();
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let reply = match serde_json::from_value::<yi_agent_lifecycle::production::RootIntentRequest>(
-            params,
-        ) {
-            Ok(request) => {
-                let manager = app
-                    .state::<crate::runtime_lifecycle::QuitState>()
-                    .manager
-                    .clone();
-                match manager
-                    .authorize_intent(
-                        request,
-                        yi_agent_lifecycle::deadline::Deadline::after(
-                            crate::runtime_management::MANAGEMENT_BUDGET,
-                        ),
-                    )
-                    .await
-                {
-                    Ok(entry) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "sidecar_epoch": epoch,
-                        "result": entry,
-                    }),
-                    Err(error) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "sidecar_epoch": epoch,
-                        "error": error,
-                    }),
-                }
-            }
-            Err(error) => serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "sidecar_epoch": epoch,
-                "error": format!("malformed authorize request: {error}"),
-            }),
-        };
-        let state = app.state::<Sidecar>();
-        if let Err(error) = write_line(&state, &ProfileKey::Local, &reply) {
-            eprintln!("[sidecar] could not answer an authorize request: {error}");
-        }
-    });
-}
-
 fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
     let line = text.trim();
@@ -1398,36 +1104,6 @@ fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) {
         return;
     };
 
-    // A management *request* from the sidecar, before the response interception
-    // below: this direction never existed until conversations could ask for their own
-    // root. It must be answered asynchronously -- the answer needs the runtime
-    // manager, which is async -- and never broadcast, because the params name a root
-    // and the reply carries its capability.
-    if *slot == ProfileKey::Local
-        && value.get("method").and_then(|method| method.as_str())
-            == Some(crate::runtime_management::AUTHORIZE_ROOT_METHOD)
-    {
-        handle_authorize_request(app, &value);
-        return;
-    }
-    // 管理响应在**广播之前**截获。放在 `classify` 之前而不是之后，是因为一条
-    // 管理响应完全可能看起来像一个普通响应；一旦它先被 emit 出去，页面就能
-    // 读到 epoch 与授权结论，甚至能替它作答。
-    if *slot == ProfileKey::Local {
-        let session = app.state::<Sidecar>().management_session();
-        if let Some(session) = session {
-            // `intercept` 为真 = 命中并接受；为假但状态被消费（旧 epoch）时
-            // 也不能广播。两种"已消费"都必须吞掉，所以先看是否还是 pending。
-            let was_pending = value
-                .get("id")
-                .and_then(|id| id.as_str())
-                .is_some_and(|id| session.owns(id));
-            let accepted = session.intercept(&value);
-            if accepted || was_pending {
-                return;
-            }
-        }
-    }
     // 第一帧能解析 = 远端 app-server 真的在说话（ssh 已连上且进程已 exec）。
     // 真正的 `initialize` 由前端发，桥接层只凭「有合法协议帧」判定可用。
     if let ProfileKey::Remote(id) = slot {
@@ -1448,14 +1124,12 @@ fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) {
             let _ = app.emit(&event_name("message", slot), &value);
         }
         Frame::Garbage => {
-            // 整帧打印是有代价的：bootstrap 帧的形状恰好就是「没有 method、没有
-            // id」（`{"secret":…,"sidecar_epoch":…}`），于是它一旦从 sidecar 回流
-            // 就会被归到这一类，凭据也会随之进入 stderr。秘密在别处都刻意脱敏
-            // （`ManagementSession` 的 `Debug`），这条日志不能成为唯一的例外。
+            // 只报"有一帧非协议帧"，不打内容：静默丢弃会让排查变难，而整帧
+            // 打印曾把凭据写进 stderr。
             eprintln!(
-                "[{}] dropping non-protocol frame: {}",
+                "[{}] dropping a non-protocol frame ({} bytes)",
                 slot.as_str(),
-                crate::runtime_management::redact_frame(&value)
+                line.len()
             );
         }
     }
@@ -1552,65 +1226,6 @@ mod tests {
     #[test]
     fn garbage_is_dropped() {
         assert_eq!(classify(&json!({"hello":"world"})), Frame::Garbage);
-    }
-
-    /// 保留命名空间不得从页面的 `rpc` 进入 sidecar。
-    ///
-    /// 这条断言测的是**结构**：`_shell/` 的拒绝必须发生在 `write_line` 之前。
-    /// 只测错误文案是不够的——真正要防的是"先写了、再报错"，那已经是一条
-    /// 伪造成功的私有帧。
-    #[test]
-    fn the_frontend_cannot_write_into_the_reserved_namespace() {
-        use crate::runtime_management::reject_reserved_method;
-
-        for method in [
-            "_shell/prepare",
-            "_shell/bootstrap",
-            "_shell/rootIntent",
-            "_shell/replaceRoots",
-            "_shell/migrationPreview",
-            "_shell/migrationConfirm",
-            "_shell/migrationOperation",
-            "_shell/anythingAddedLater",
-        ] {
-            assert!(
-                reject_reserved_method(method).is_err(),
-                "{method} must be refused before it reaches the sidecar"
-            );
-        }
-        // Business methods keep working: an over-eager guard would break the app.
-        for method in ["thread/resume", "turn/start", "runtime/status"] {
-            assert!(reject_reserved_method(method).is_ok(), "{method}");
-        }
-    }
-
-    /// 本地 sidecar 以纯嵌入式 stdio 模式启动：壳不给它设管理面环境变量，
-    /// 也不向它写 bootstrap 首帧。
-    ///
-    /// 与 `every_remote_command_is_gated_or_is_cleanup` 一样的静态审计：这两件
-    /// 事都是 `spawn_local_once` 里的过程动作，跑不到运行时可观测的接缝，但
-    /// 「有没有做过」是结构事实，`include_str!` 读源码可判。
-    #[test]
-    fn spawn_local_once_does_not_enable_the_managed_channel() {
-        let source = include_str!("bridge.rs");
-        let start = source.find("fn spawn_local_once").expect("spawn_local_once");
-        let body = &source[start..];
-        let end = body.find("\n}\n").map(|offset| offset + 3).unwrap_or(body.len());
-        let body = &body[..end];
-
-        assert!(
-            !body.contains("MANAGEMENT_ENV"),
-            "spawn_local_once must not set the management env; the sidecar starts \
-             in plain embedded stdio mode"
-        );
-        assert!(
-            !body.contains("bootstrap_frame"),
-            "spawn_local_once must not write a bootstrap frame"
-        );
-        assert!(
-            !body.contains("set_management_session"),
-            "spawn_local_once must not register a management session"
-        );
     }
 
     #[test]
@@ -1762,121 +1377,6 @@ mod tests {
 
     // ---- 多槽位事件名与路由（计划 01 · Task 5）----
 
-    /// 不同槽位的事件名必须互相隔离：远端的一条 message 绝不能落到本地槽位
-    /// 的监听器上，否则本地 UI 会显示另一个项目的对话（spec §4.6 障碍四）。
-    fn identity() -> ShellIdentity {
-        ShellIdentity {
-            client_run_id: "app-run-1".to_string(),
-            daemon_instance_id: Some("daemon-7".to_string()),
-            expected_runtime: Some(ExpectedRuntime {
-                build_id: "0123456789abcdef".to_string(),
-                display_version: "0.2.0".to_string(),
-                schema_min: 1,
-                schema_max: 16,
-                business_protocol_min: 1,
-                business_protocol_max: 1,
-                capabilities: vec!["lease.v1".to_string(), "control.v1".to_string()],
-            }),
-        }
-    }
-
-    /// The App's authority is stated once, on the local handshake, and nowhere
-    /// else: repeating it on each request would read as a refreshable credential.
-    #[test]
-    fn a_local_initialize_carries_the_shell_identity() {
-        let params = stamp_shell_identity(
-            &ProfileKey::Local,
-            "initialize",
-            json!({ "clientInfo": { "name": "desktop" } }),
-            &identity(),
-        );
-        let stamped = &params["shellAuthorization"];
-        assert_eq!(stamped["client_run_id"], "app-run-1");
-        assert_eq!(stamped["daemon_instance_id"], "daemon-7");
-        assert_eq!(stamped["issued_by_shell"], true);
-        // The artifact identity is what makes the sidecar able to answer "same
-        // build" instead of `unknown`; it is the daemon's build id, not the
-        // wrapper's version.
-        assert_eq!(stamped["expected_runtime"]["build_id"], "0123456789abcdef");
-        assert_eq!(stamped["expected_runtime"]["display_version"], "0.2.0");
-        assert_eq!(stamped["expected_runtime"]["schema_max"], 16);
-        // The rest of the frame survives: this is an addition, not a rewrite.
-        assert_eq!(params["clientInfo"]["name"], "desktop");
-    }
-
-    /// An unverified build states no expectation at all.
-    ///
-    /// `tauri dev` has no manifest, and inventing an expectation from a version
-    /// number would label every runtime a mismatch. Absent is the honest answer.
-    #[test]
-    fn an_unverified_shell_sends_no_artifact_expectation() {
-        let mut unverified = identity();
-        unverified.expected_runtime = None;
-        let params = stamp_shell_identity(&ProfileKey::Local, "initialize", json!({}), &unverified);
-        assert!(params["shellAuthorization"]
-            .get("expected_runtime")
-            .is_none());
-        // The rest of the identity is still there: "I do not know my artifact" is
-        // not "I am not the shell".
-        assert_eq!(params["shellAuthorization"]["client_run_id"], "app-run-1");
-    }
-
-    /// The expectation must never be the only thing a non-desktop frame grows.
-    #[test]
-    fn a_non_initialize_frame_carries_no_expectation_either() {
-        let params =
-            stamp_shell_identity(&ProfileKey::Local, "runtime/status", json!({}), &identity());
-        assert!(params.get("shellAuthorization").is_none());
-    }
-
-    /// A phone (or any remote slot) must not be able to present itself as the
-    /// App. The field is not merely rejected downstream — it is never sent.
-    #[test]
-    fn a_remote_initialize_is_forwarded_without_any_identity() {
-        let params = stamp_shell_identity(
-            &ProfileKey::Remote("phone".to_string()),
-            "initialize",
-            json!({}),
-            &identity(),
-        );
-        assert!(params.get("shellAuthorization").is_none());
-    }
-
-    /// Only the handshake: a business request must not carry ownership with it.
-    #[test]
-    fn other_methods_never_carry_the_shell_identity() {
-        for method in ["thread/start", "session/attach", "release"] {
-            let params = stamp_shell_identity(&ProfileKey::Local, method, json!({}), &identity());
-            assert!(
-                params.get("shellAuthorization").is_none(),
-                "{method} must not carry an identity"
-            );
-        }
-    }
-
-    /// A webview offering its own identity must not have it merged in: the
-    /// shell's value replaces it, so "who owns this work" is never self-declared.
-    #[test]
-    fn a_supplied_identity_is_replaced_not_merged() {
-        let params = stamp_shell_identity(
-            &ProfileKey::Local,
-            "initialize",
-            json!({ "shellAuthorization": { "client_run_id": "forged" } }),
-            &identity(),
-        );
-        assert_eq!(params["shellAuthorization"]["client_run_id"], "app-run-1");
-    }
-
-    /// Nothing that could renew a lease may cross the pipe.
-    #[test]
-    fn the_stamped_frame_carries_no_credential() {
-        let params = stamp_shell_identity(&ProfileKey::Local, "initialize", json!({}), &identity());
-        let text = serde_json::to_string(&params).unwrap();
-        assert!(!text.contains("credential"));
-        assert!(!text.contains("secret"));
-        assert!(!text.contains("token"));
-    }
-
     #[test]
     fn event_names_are_per_slot() {
         let local = event_name("message", &ProfileKey::Local);
@@ -2006,8 +1506,7 @@ mod tests {
     ///
     /// 与 `desired` 的区别是这里不可撤销：`desired` 回答「用户还想连着吗」，
     /// 用户随时能再打开；`shutting_down` 回答「App 是不是已经在退出」。退出
-    /// 流程正在请求各 runtime 释放租约，此时重生 sidecar 等于让一个正在被
-    /// 回收的客户端重新出现。
+    /// 流程正在杀 sidecar，此时重生等于让退出永远收不干净。
     #[test]
     fn shutting_down_stops_every_slot_from_being_desired() {
         let state = Sidecar::new();
@@ -2030,8 +1529,8 @@ mod tests {
     /// 崩溃后是否重生，只看两件事：还想不想要、是不是在退出。
     ///
     /// `sidecar crash/respawn` 的真实进程路径需要 AppHandle，这里锁定它的判定
-    /// 依据：正常崩溃必须重生，退出流程中的崩溃必须被拦下——否则正在被回收
-    /// 的客户端会在释放途中重新出现。
+    /// 依据：正常崩溃必须重生，退出流程中的崩溃必须被拦下——否则正在被杀的
+    /// 进程会在退出途中被重新拉起。
     #[test]
     fn a_crash_respawns_only_while_the_app_is_not_quitting() {
         let state = Sidecar::new();

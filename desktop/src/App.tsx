@@ -153,14 +153,9 @@ import {
 } from "./lib/remoteHistory";
 import type { SelectPath } from "./lib/handshakePerf";
 import { useDragDropPaths } from "./hooks/useDragDropPaths";
-import { useRuntimeLease } from "./hooks/useRuntimeLease";
-import { RuntimeStartupNotice } from "./components/RuntimeStartupNotice";
-import { RuntimeActivationNotice } from "./components/RuntimeActivationNotice";
 import { DelegationWarningNotice } from "./components/DelegationWarningNotice";
 import { SubagentStatusIcon } from "./components/SubagentStatusIcon";
 import { ProcessStatusIcon } from "./components/ProcessStatusIcon";
-import { wantedProjects } from "./lib/runtimeLease";
-import { ACQUIRE_FAILED_REASON, startupIssueReason } from "./lib/runtimeStartupIssue";
 import { subscribeDragDrop } from "./lib/dragDropSubscribe";
 import { insertDroppedPaths } from "./lib/droppedPaths";
 
@@ -423,12 +418,9 @@ export default function App() {
   const pendingResumes = useRef(new Map<string, {
     token: string;
     client: RpcClient;
-    phase: "preparing" | "replaying";
-    allowWaitingSend: boolean;
     historyReady: () => void;
     activation: Promise<boolean>;
   }>());
-  const activationRecoveries = useRef(new Map<string, symbol>());
   const notifyHistoryReady = useRef<(client: RpcClient, id: string, token: string) => void>(() => {});
   // Remote-only (S2): the LRU of threads we keep warm via `thread/subscribe`.
   // Content notifications are only delivered for subscribed threads, so the
@@ -973,57 +965,6 @@ export default function App() {
     },
     [trace.controller],
   );
-
-  /**
-   * 本机项目租约跟随「用户真的在用哪个项目」，而不是侧栏里出现过什么。
-   *
-   * 判据在 `lib/runtimeLease.ts`（纯函数、有测试）：当前打开的会话所在项目，
-   * 加上任何仍在跑（或等审批）的会话所在项目。历史上出现过但没工作的项目会
-   * 在离开时释放，不让一个没人用的运行时被永远保活。
-   *
-   * 远端网页客户端没有本机壳、也没有自己的侧车，故整块在 hook 内部短路。
-   */
-  const leaseThreads = store.ids().flatMap((id) => {
-    const view = store.peek(id);
-    const cwd = view?.info?.cwd;
-    return cwd ? [{ cwd, status: view?.status }] : [];
-  });
-  const leaseActiveProject = store.current()?.info?.cwd ?? null;
-  const runtimeLease = useRuntimeLease({
-    activeProject: leaseActiveProject,
-    threads: leaseThreads,
-    // Embedded runtime: `useRuntimeLease` ignores every argument. The revision is
-    // still a cheap, honest description of the wanted set for as long as callers
-    // pass it.
-    revision: wantedProjects({
-      activeProject: leaseActiveProject,
-      threads: leaseThreads,
-    }).join("\n"),
-  });
-  // 准备反馈是"按项目"的：没有 scope（壳还没解析出来）时也要能显示原因与重试，
-  // 否则最需要解释的那一步恰好是最安静的一步。
-  //
-  // Phase 1 注意：嵌入式运行环境下 `useRuntimeLease` 恒返回空的问题表，故
-  // `runtimeLeaseIssues` 永远是空 map、`retryRuntimeProject` 是空实现。这两个
-  // 名字保留下来是为了让 `RuntimeStartupNotice` 的接线在 Phase 2 删除前不用改动。
-  const runtimeLeaseIssues = runtimeLease.issues;
-  const retryRuntimeProject = runtimeLease.retryProject;
-  const prepareRuntimeProject = runtimeLease.prepareProject;
-  // 从侧栏在**别的**目录新建、却被准备闸门拦下时，那个项目并不是屏上的项目。
-  // 只按当前会话的项目渲染提示，用户会看到"点了没反应"，所以闸门记住它拦的是谁。
-  //
-  // Phase 1 里 `prepareProject` 恒 resolve `null`，两个准备闸门都因此直接放行，
-  // 所以本状态**没有任何路径能把它置成非 null**（唯一写入点在
-  // `selectThread` 的 `prepared !== null && state !== "managedReady"` 分支里）。
-  // 保留它是 Phase 1 的暂存，不是遗漏。
-  const [blockedStartupProject, setBlockedStartupProject] = useState<string | null>(null);
-  // 用户已经切到那个项目上（或打开线程）时，这层兜底就多余了。
-  useEffect(() => {
-    setBlockedStartupProject((prev) => (prev !== null && prev === leaseActiveProject ? null : prev));
-  }, [leaseActiveProject]);
-  useEffect(() => {
-    setBlockedStartupProject(null);
-  }, [sess.currentId]);
 
   // 会话级后台进程关注点（列表/详情 id/增量输出 + 详情轮询与列表重拉）整体搬进
   // hook，见 `hooks/useProcessState.ts`。详情 Tab 的开合不在这里：它属会话关注点，
@@ -1698,7 +1639,6 @@ export default function App() {
     id: string,
     opts?: {
       forceResume?: boolean;
-      recovery?: boolean;
       reveal?: boolean;
       /**
        * 握手阶段提前发出的那次 `thread/readItems`（spec §3.1 阶段 3）。
@@ -1717,13 +1657,6 @@ export default function App() {
     const prevId = store.currentId;
     if (prevId !== id) {
       selectionRevision.current += 1;
-      // A preparation is a navigation-bound intent, not an already-sent replay.
-      // Retire it synchronously so navigating away and back can start a fresh
-      // attempt without waiting for the old shell answer.
-      if (prevId && pendingResumes.current.get(prevId)?.phase === "preparing") {
-        pendingResumes.current.delete(prevId);
-        inFlightResume.current.delete(prevId);
-      }
     }
     if (prevId !== id) captureTranscriptRef.current?.();
     // 只有**换了会话**才清附属视图：清空是为了「别把 A 的数据画在 B 上」，
@@ -2180,7 +2113,6 @@ export default function App() {
     const c = clientRef.current;
     if (!c) return "unknown";
     const slot = activeSlotRef.current;
-    const revision = selectionRevision.current;
     const localPreparation = !isRemoteClient() && usesLocalPaths(slot);
     const coldView = store.view(id);
     if (coldView.activationError) coldView.session.lastError = null;
@@ -2202,13 +2134,14 @@ export default function App() {
     const currentAttempt = () => clientRef.current === c &&
       store.peek(id)?.session === replaySession &&
       pendingResumes.current.get(id)?.token === token;
-    const currentPreparation = () => currentAttempt() &&
-      activeSlotRef.current === slot && selectionRevision.current === revision &&
-      store.currentId === id;
+    // 失败句子的**动作提示只在这里写一次**：运行环境激活失败后没有就地重试的
+    // 控件（通知条与 `retryCurrentActivation` 已随托管控制面删除），用户能做的
+    // 只有重新选一次会话。`reason` 因此只描述事实，不再自带「请重试准备」这类
+    // 指向已删除操作的措辞。
     const activationFailed = (reason: string) => {
       if (!currentAttempt()) return;
       coldView.activationError = reason;
-      coldView.session.lastError = `运行环境未就绪：${reason}；请重试准备运行环境`;
+      coldView.session.lastError = `运行环境未就绪：${reason}；请重新选择此会话以重试`;
       warm.current.delete(id);
       force((v) => v + 1);
     };
@@ -2233,38 +2166,7 @@ export default function App() {
     // are rendered below, never left as unhandled rejections.
     const activation = Promise.resolve().then(async (): Promise<boolean> => {
       try {
-        if (localPreparation) {
-          if (!currentPreparation()) return false;
-          const summary = sess.pinned.find((t) => t.thread_id === id) ??
-            sess.groups.flatMap((group) => group.threads).find((t) => t.thread_id === id);
-          const project = coldView.info?.cwd || summary?.cwd;
-          if (!project) {
-            activationFailed("无法确定此会话的项目目录，请刷新会话列表后重试");
-            return false;
-          }
-          const prepared = await prepareRuntimeProject(project);
-          if (!currentPreparation()) return false;
-          // Another frontend may have started work while preparation waited.
-          // Resume interrupts turns, so re-enter the existing read-only branch
-          // instead of using the idle status captured before the await.
-          if (coldView.status === "running" || coldView.status === "awaiting_approval") {
-            pendingResumes.current.delete(id);
-            inFlightResume.current.delete(id);
-            await selectThread(id);
-            return false;
-          }
-          // `null` is the embedded contract: nothing to prepare, so proceed. A
-          // non-null answer still has to be `managedReady`: a project that was
-          // not prepared produces a conversation that can never run a tool.
-          if (prepared !== null && prepared.state !== "managedReady") {
-            // Fixed wording only: the native reason can carry paths or error
-            // text, so the sentence comes from the state table.
-            activationFailed(startupIssueReason(prepared.state) ?? ACQUIRE_FAILED_REASON);
-            return false;
-          }
-        }
         if (!currentAttempt()) return false;
-        pendingResumes.current.get(id)!.phase = "replaying";
         coldView.syncState = "syncing";
         replayStarted = true;
         replaySession.beginReplay();
@@ -2336,14 +2238,14 @@ export default function App() {
         const view = store.peek(id);
         if (view?.session === replaySession) {
           if (reconciled || !replayStarted) {
-            activationFailed(localPreparation ? "运行环境激活失败，请重试准备" : formatError(e));
+            activationFailed(localPreparation ? "激活失败" : formatError(e));
           } else {
             failSync(id, formatError(e));
             // Disposal may reject replay before the replacement client is
             // created. Preserve the same local recovery gate even after this
             // attempt's finally removes its pending entry.
             if (localPreparation && e instanceof ConnectionError) {
-              activationFailed("运行环境激活失败，请重试准备");
+              activationFailed("激活失败");
             }
           }
         }
@@ -2365,35 +2267,13 @@ export default function App() {
       }
     });
     pendingResumes.current.set(id, {
-      token, client: c, phase: localPreparation ? "preparing" : "replaying",
-      allowWaitingSend: !opts?.recovery,
+      token, client: c,
       historyReady: () => finishHistory(true), activation,
     });
     force((v) => v + 1);
-    await (opts?.recovery ? activation : Promise.race([activation, historyReady]));
+    await Promise.race([activation, historyReady]);
     // 走到这里说明这是一次全量 resume（缓存快路径的早退都在上面）。
     return "full_resume";
-  };
-
-  // Explicit failed-activation recovery never replays a failed send intent.
-  // Hold a synchronous per-thread lock through activation (not only historyReady).
-  const retryCurrentActivation = async () => {
-    const id = store.currentId;
-    const view = id ? store.peek(id) : undefined;
-    if (!id || !view?.activationError || isRemoteClient() ||
-        !usesLocalPaths(activeSlotRef.current) || activationRecoveries.current.has(id) ||
-        view.status === "running" || view.status === "awaiting_approval") return;
-    const marker = Symbol(id);
-    activationRecoveries.current.set(id, marker);
-    force((v) => v + 1);
-    try {
-      await selectThread(id, { recovery: true });
-    } finally {
-      if (activationRecoveries.current.get(id) === marker) {
-        activationRecoveries.current.delete(id);
-        force((v) => v + 1);
-      }
-    }
   };
 
   /**
@@ -2534,7 +2414,7 @@ export default function App() {
     // `historyReady` 是空实现——轻量激活不回放任何历史，没有「历史就绪」这回事；
     // `send()` 只用 `activation`，不碰 `historyReady`（见其等待块）。
     pendingResumes.current.set(id, {
-      token, client: c, phase: "replaying", allowWaitingSend: true,
+      token, client: c,
       historyReady: () => {}, activation,
     });
     view.runtimeState = "activating";
@@ -2580,7 +2460,7 @@ export default function App() {
         // 等待期间会话开跑了（别的端启动）：服务端已持有它，不当作失败。
         if (now === view && !(now.status === "running" || now.status === "awaiting_approval")) {
           now.runtimeState = "cold";
-          now.activationError = timedOut ? "运行环境激活超时，请重试" : formatError(e);
+          now.activationError = timedOut ? "激活超时" : formatError(e);
           force((n) => n + 1);
         } else if (now === view) {
           now.runtimeState = "active";
@@ -2610,21 +2490,6 @@ export default function App() {
   const newThread = async (cwd?: string) => {
     const c = clientRef.current;
     if (!c) return;
-    // 首次新建前问一次本机准备。嵌入式运行环境下这一步恒答 `null`（无事可做，
-    // 直接继续）；保留闸门是为了非嵌入式壳的答案仍能拦住一个未就绪的项目，
-    // 因为那样的会话永远拿不到工具。远端没有本机壳，不走此闸门。
-    if (cwd && !isRemoteClient() && usesLocalPaths(activeSlotRef.current)) {
-      const revision = selectionRevision.current;
-      const slot = activeSlotRef.current;
-      const prepared = await prepareRuntimeProject(cwd);
-      if (clientRef.current !== c || selectionRevision.current !== revision || activeSlotRef.current !== slot) return;
-      // `null` is the embedded contract: nothing to prepare, proceed.
-      if (prepared !== null && prepared.state !== "managedReady") {
-        setBlockedStartupProject(cwd);
-        force((v) => v + 1);
-        return;
-      }
-    }
     try {
       const t = await c.request<{
         thread_id: string;
@@ -3239,7 +3104,6 @@ export default function App() {
             syncWatchdogs.current.delete(id);
             pendingResumes.current.delete(id);
             inFlightResume.current.delete(id);
-            activationRecoveries.current.delete(id);
             // A replacement handshake can fail before it reselects this
             // thread. Retiring the watchdog must not leave an invisible cold
             // activation or a permanently syncing transcript with no retry.
@@ -3248,8 +3112,8 @@ export default function App() {
               failSync(id, "连接已重建，内容尚未加载完成，请重试恢复会话");
             }
             if (view && connection.slot === LOCAL_SLOT && !isRemoteClient()) {
-              view.activationError = "连接已重建，请重试准备运行环境";
-              view.session.lastError = view.activationError;
+              view.activationError = "连接已重建";
+              view.session.lastError = "连接已重建，请重新选择此会话以重试";
               warm.current.delete(id);
               force((v) => v + 1);
             }
@@ -3571,27 +3435,22 @@ export default function App() {
     }
     // 冷态首次发送：先轻量激活运行环境（不重放历史）。**先清掉**上次失败留下的
     // `activationError`，这样紧随其后的早退不会挡住重试（spec §3.5：再次点击发送
-    // 会自动重试激活）。`ensureRuntimeActive` 同步登记 `pendingResumes`，
-    // `allowWaitingSend: true`，下面的等待块因此能原样接管「等待提示 + 保留草稿 +
-    // 切会话/改草稿取消 + 就绪自动续发」。running 的会话 `runtimeState` 已是
-    // active（冷开分支与快速路径都保证），不会走到这里。
+    // 会自动重试激活）。`ensureRuntimeActive` 同步登记 `pendingResumes`，下面的等待
+    // 块因此能原样接管「等待提示 + 保留草稿 + 切会话/改草稿取消 + 就绪自动续发」。
+    // running 的会话 `runtimeState` 已是 active（冷开分支与快速路径都保证），
+    // 不会走到这里。
     if (isRemoteClient() && store.peek(id)?.runtimeState === "cold") {
       store.view(id).activationError = null;
       void ensureRuntimeActive(id);
     }
     const activationError = store.peek(id)?.activationError;
     if (activationError) {
-      store.view(id).session.lastError = `运行环境未就绪：${activationError}；请重试准备运行环境`;
+      store.view(id).session.lastError = `运行环境未就绪：${activationError}；请重新选择此会话以重试`;
       force((v) => v + 1);
       return false;
     }
     const activating = pendingResumes.current.get(id);
     if (activating) {
-      if (!activating.allowWaitingSend) {
-        store.view(id).session.lastError = "正在恢复运行环境，草稿已保留；恢复后请重新发送";
-        force((v) => v + 1);
-        return false;
-      }
       const target = store.peek(id);
       const revision = selectionRevision.current;
       const submittedDraft = target?.draft;
@@ -4237,7 +4096,6 @@ export default function App() {
           warm.current.clear();
           inFlightResume.current.clear();
           pendingResumes.current.clear();
-          activationRecoveries.current.clear();
           selectionRevision.current += 1;
           cacheMetaRef.current.clear();
           cachedAt.current.clear();
@@ -5199,50 +5057,12 @@ export default function App() {
                 />
                 {/*
                   会话级提示：只说「这条会话」的事，因此随会话分支一起卸载。
-                  它们曾经跟在三元之外，于是一个后台会话的委派降级横幅会悬在
+                  它曾经跟在三元之外，于是一个后台会话的委派降级横幅会悬在
                   项目看板页底部，让用户以为是看板在报错。
                 */}
-                <RuntimeActivationNotice
-                  local={!isRemoteClient() && usesLocalPaths(activeSlotRef.current)}
-                  failed={Boolean((current?.activationError ||
-                    (sess.currentId && activationRecoveries.current.has(sess.currentId))) &&
-                    current?.status !== "running" && current?.status !== "awaiting_approval")}
-                  busy={Boolean(sess.currentId && activationRecoveries.current.has(sess.currentId))}
-                  onRetry={() => { void retryCurrentActivation(); }}
-                />
                 <DelegationWarningNotice warning={current?.delegationWarning ?? null} />
             </>
             )}
-            {/*
-              Phase 1 keeps this mounted so Phase 2 can delete it in one move, but
-              it is inert today: `useRuntimeLease` returns the empty `issues` map
-              as a constant, so `issues.get(project)` is always `undefined` and
-              the component renders `null`. The `onRetry` branches below are
-              therefore unreachable until a future runtime can fail preparation.
-            */}
-            <RuntimeStartupNotice
-              issues={runtimeLeaseIssues}
-              // 看板页只认显式阻塞的项目：后台会话的 cwd 不是看板的项目，
-              // 回退到它会把无关会话的启动失败带到看板上。
-              project={
-                kanbanProject !== null
-                  ? blockedStartupProject
-                  : (blockedStartupProject ?? leaseActiveProject)
-              }
-              local={!isRemoteClient()}
-              onRetry={(project) => {
-                if (project === blockedStartupProject) {
-                  // This first-create target may not be in the active/busy set.
-                  // Prepare it explicitly, but never replay thread/start or a turn.
-                  void prepareRuntimeProject(project);
-                } else if (project === leaseActiveProject && store.current()?.activationError) {
-                  void retryCurrentActivation();
-                } else {
-                  retryRuntimeProject(project);
-                }
-                // 没有 scope 的失败在重试后仍要能说明原因，故不清掉兜底项目。
-              }}
-            />
             <ApprovalBanner
               items={bannerItems}
               onJump={(id) => void selectThread(id, { reveal: true })}
