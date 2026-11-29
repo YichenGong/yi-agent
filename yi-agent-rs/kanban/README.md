@@ -14,8 +14,10 @@
    （或在 TUI/桌面里打开开关）。
 
 本目录的 `supervisors/superpowers-kanban.json` 降级为**参考文档**：它与
-`yi-agent kanban manifest` 的输出逐字一致（`command` 例外）。两者由测试钉住，
-保证除了 `command` 之外不会各自漂移。
+`yi-agent kanban manifest` 的输出逐字一致（`command` 例外），这一对由
+`yi-agent-kanban-runner` 里的回归锁钉住。宿主进程内组装的那份（app-server 的
+`kanban_rpc::manifest_json`）由它自己的测试钉住 `args` 以 `["kanban", "run", …]`
+开头；三份之间**没有**交叉比对，改动字段时要同时改这三处。
 
 ## 运行前提
 daemon 常驻（`yi-agent daemon start`）。daemon 会按清单与开关拉起 `yi-agent kanban run`
@@ -82,7 +84,8 @@ yi-agent kanban add-merge kanban/2026-10-03-a-feature --base develop
 ## 命令行
 `yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest>`——`run` 是 daemon 守护的推进循环，
 其余是一次性查询/写入。`workdir` 报告状态目录对应的项目根；`manifest` 把监督清单打到
-stdout（宿主 `plugin/install` 读它，不写盘）。
+stdout（供人工核对与手工安装，不写盘——宿主 `plugin/install` **不**读它，
+而是按同一份定义在进程内组装，见上面「安装」）。
 
 `run` 每 tick 除消费看板投递外，还会推进一张待合并卡（本项目同一时刻只有一张）。
 **合并不是新开一个会话去做**：daemon 排到那张卡后，会把合并这一轮送回**这张卡自己的

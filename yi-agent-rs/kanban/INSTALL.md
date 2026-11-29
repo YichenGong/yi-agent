@@ -123,8 +123,10 @@ yi-agent kanban manifest >/dev/null && echo kanban-cli-ok
 **让宿主装**（推荐）：桌面 app / app-server 的通用 `plugin/install` 会在进程内按
 插件定义组装清单，写进 `<项目>/.yi-agent/supervisors/superpowers-kanban.json` 并打开
 开关——校验失败则**什么都不写**，不会留下半个安装。它**不**去 shell 调
-`yi-agent kanban manifest`；那份自述输出是给人核对用的，与本步骤产物除 `command`
-外应当逐字相同（有测试钉住）。
+`yi-agent kanban manifest`；那份自述输出是给人核对和手工安装用的，与本步骤产物除
+`command` 外**应当**逐字相同。注意这条约定目前**没有**测试守在三方之间：
+`manifest` 的输出与随包发布的参考清单由 runner 的回归锁比对，宿主那份只由自己的
+测试钉住 `args` 前缀，改字段时要三处一起改。
 
 手工装（无宿主时）等价于：
 

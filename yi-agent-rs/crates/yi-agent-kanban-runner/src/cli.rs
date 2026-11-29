@@ -2730,10 +2730,32 @@ mod tests {
     /// 库入口的退出码契约：主程序把 `run_from_args` 的返回值原样交给
     /// `std::process::exit`，所以「无参 / `--help` / `-h` 打印 USAGE 并返回 2」
     /// 必须在这里就成立——它没有自己的 `main` 可以兜底了。
+    ///
+    /// 返回值由 `run_from_args` 断言；「打印什么」断言在 `parse_args_from` 的
+    /// `Err` 载荷上——`run_from_args` 正是把这段文本 `eprintln!` 出去再返回 2，
+    /// 只断言退出码会漏掉「不再打印用法」的回归。
     #[test]
     fn the_library_entry_point_prints_usage_and_returns_two() {
         // `default_state_dir()` 会读进程环境，与其它改环境的用例串行。
         let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 无参：载荷就是 USAGE 本身。
+        assert_eq!(
+            super::parse_args_from(Vec::<String>::new()).unwrap_err(),
+            super::USAGE,
+            "no args must print exactly the usage banner"
+        );
+
+        // `--help` / `-h` 不是 help arm，走的是 unknown-subcommand，载荷里带 USAGE。
+        for token in ["--help", "-h"] {
+            let message = super::parse_args_from(vec![token.to_string()]).unwrap_err();
+            assert!(
+                message.contains(super::USAGE),
+                "{token} must still print the usage banner, got: {message}"
+            );
+        }
+
+        // 三条路径的退出码都必须是 2（用法错误）。
         for tokens in [vec![], vec!["--help".to_string()], vec!["-h".to_string()]] {
             assert_eq!(super::run_from_args(tokens), 2, "usage must exit 2");
         }
