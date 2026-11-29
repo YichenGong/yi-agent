@@ -1271,25 +1271,26 @@ struct HeadlessRuntimeSession {
     /// shared runtime even when it fans out to many subagents, and its exit is what
     /// says "stop reclaiming on my behalf".
     frontend_lease: Option<crate::frontend_lease::FrontendLeaseHandle>,
-    /// What the managed start granted, or `None` under embedded mode.
+    /// The root this run's delegation tools act on, or `None` when no root was
+    /// authorized.
     ///
-    /// One field for the whole grant: the spawn owner and the authorized root come
-    /// from the same start, and a session that carried only one of them would hand
-    /// its tools a spawner with no authority behind it.
+    /// One field, one thing: the embedded start attaches a root and this carries it;
+    /// nothing here hands tools a spawner any more, and there is no separate
+    /// "may spawn" grant to keep in agreement with the root.
     managed: Option<ManagedRunOwnership>,
 }
 
-/// The runtime-owned half of a managed start: who may spawn, and under which root.
+/// The runtime-owned half of a start: the root the guardian authorized.
 ///
 /// Cloned per tool rebuild rather than moved, because the `run` path rebuilds its
 /// registry for every conversation root while the start itself happens once.
 #[derive(Clone)]
 struct ManagedRunOwnership {
-    /// The root the guardian authorized, when this run walked the managed start.
+    /// The root the guardian authorized for this run.
     ///
-    /// `None` for an embedded run whose lease found a serving guardian: the spawn
-    /// owner is real, but no authority was obtained for a root, so the delegation
-    /// binding still comes from the attach handle.
+    /// `None` when the start obtained no authority for a root, in which case the
+    /// delegation binding comes from the attach handle instead. There is no spawn
+    /// owner: tool processes spawn locally.
     root: Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
 }
 
@@ -1421,9 +1422,9 @@ fn build_tui_root_tools(
     attached_root: &crate::tui::subagents::AttachedRoot,
     caller: crate::tui::subagents::CallerContext,
     mcp: &std::sync::Arc<yi_agent_mcp::McpManager>,
-    // One value, not two `Option`s: the spawn owner and the authorized root always
-    // come from the same start, and passing them separately let a caller supply
-    // one without the other -- a managed spawner over an unauthorized root.
+    // One value, not a bare root: the start and the root it authorized are
+    // produced together, and passing the root alone would lose the record that
+    // this session walked a start at all.
     managed: Option<&ManagedTuiStart>,
 ) -> yi_agent_core::ToolRegistry {
     let mut registry = base_registry.clone();
