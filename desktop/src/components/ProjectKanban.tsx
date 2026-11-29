@@ -183,6 +183,7 @@ export function ProjectKanban({
   project,
   call,
   onOpenThread,
+  onOpenGuide,
 }: {
   enabled: boolean;
   /**
@@ -197,6 +198,14 @@ export function ProjectKanban({
   project: string;
   call: RpcCall;
   onOpenThread?: (threadId: string) => void;
+  /**
+   * 重看新手引导。
+   *
+   * 可选：引导只在首次自动弹出一次，之后用户想再看只能靠这个入口。做成可选
+   * 是因为本组件的绝大多数使用场景（以及既有测试）并不关心引导，传了才渲染
+   * 按钮——不传就一个按钮都不多出来，免得平白占掉顶栏空间。
+   */
+  onOpenGuide?: () => void;
 }) {
   // 暂停时不轮询：进程已被停掉，每秒去问只会白刷连接失败。
   const { payload, displayBoard, syncNotice, retrying, retryNow, refresh } =
@@ -465,6 +474,15 @@ export function ProjectKanban({
             <span className="text-fg-muted">{SYNC_NOTICE_TEXT[syncNotice]}</span>
           )}
           <span>{cards.length} 张卡</span>
+          {onOpenGuide && (
+            <button
+              type="button"
+              onClick={onOpenGuide}
+              className="rounded px-1.5 py-0.5 text-xs text-fg-muted hover:bg-raised hover:text-fg"
+            >
+              使用说明
+            </button>
+          )}
         </span>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -502,6 +520,19 @@ export function ProjectKanban({
             <p className="text-xs text-fg-muted">
               在项目上右键选择「添加看板」即可开始。
             </p>
+            {/*
+              空态是最需要解释「看板到底怎么用」的时刻：板子是空的，用户手里
+              没有任何卡可以点。入口放在这里，正好接住「我加了但不知道下一步」。
+            */}
+            {onOpenGuide && (
+              <button
+                type="button"
+                onClick={onOpenGuide}
+                className="mt-2 rounded border border-line px-2 py-1 text-xs text-fg hover:bg-raised"
+              >
+                查看看板使用说明
+              </button>
+            )}
           </div>
         ) : displayBoard === null && payload.state === "unavailable" ? (
           // 真故障（或旧后端没有 reason）：给原因、给动作、给诊断。
