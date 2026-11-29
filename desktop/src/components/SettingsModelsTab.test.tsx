@@ -486,6 +486,13 @@ describe("SettingsModelsTab phone layout", () => {
     expect(row.textContent).not.toContain("https://hidden.example/v1");
     expect(row.textContent).not.toContain("••••1234");
 
+    // 名称与模型标识沿用旧的截断防护：省略号收口，全文留在 title 里。
+    const nameSpan = row.querySelector('[title="A"]') as HTMLElement;
+    expect(nameSpan.className).toContain("truncate");
+    expect(nameSpan.textContent).toBe("A");
+    const modelSpan = row.querySelector('[title="m"]') as HTMLElement;
+    expect(modelSpan.className).toContain("truncate");
+
     // 三颗操作按钮并排一行：`whitespace-nowrap` 阻止竖排。
     const edit = within(row).getByRole("button", { name: "编辑" });
     const reprobe = within(row).getByRole("button", { name: "重新探测 A" });

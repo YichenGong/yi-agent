@@ -89,7 +89,9 @@ export function SettingsModelList({
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span
-                  className="max-w-full truncate text-sm font-medium text-fg"
+                  className={`max-w-full text-sm font-medium text-fg ${
+                    isMobile ? "break-all" : "truncate"
+                  }`}
                   title={entry.name}
                 >
                   {entry.name}
@@ -121,7 +123,9 @@ export function SettingsModelList({
 
               <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-subtle">
                 <span
-                  className="max-w-[16rem] truncate font-mono text-fg-muted"
+                  className={`font-mono text-fg-muted ${
+                    isMobile ? "break-all" : "max-w-[16rem] truncate"
+                  }`}
                   title={entry.model}
                 >
                   {entry.model}

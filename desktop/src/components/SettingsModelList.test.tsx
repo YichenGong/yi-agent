@@ -73,6 +73,13 @@ describe("SettingsModelList", () => {
     // URL and masked key are intentionally hidden from the main list
     expect(screen.queryByText(/secret-gateway\.example/)).toBeNull();
     expect(screen.queryByText("••••9876")).toBeNull();
+
+    // 桌面端溢出防护：名称与模型标识必须截断，且全文留在 title 里。
+    const nameSpan = container.querySelector('[title="Primary"]') as HTMLElement;
+    expect(nameSpan.className).toContain("truncate");
+    expect(nameSpan.className).not.toContain("break-all");
+    const modelSpan = container.querySelector('[title="claude-sonnet-4-5"]') as HTMLElement;
+    expect(modelSpan.className).toContain("truncate");
   });
 
   it("wires edit, reprobe, delete callbacks and disables reprobe while probing", () => {
@@ -139,5 +146,13 @@ describe("SettingsModelList", () => {
     const probeBtn = screen.getByRole("button", { name: "重新探测 A" });
     expect(probeBtn.textContent).toBe("重新探测");
     expect(probeBtn.className).toContain("py-2");
+
+    // 手机端不能靠省略号藏名称：名称与模型标识都完整换行。
+    const nameSpan = container.querySelector('[title="A"]') as HTMLElement;
+    expect(nameSpan.className).toContain("break-all");
+    expect(nameSpan.className).not.toContain("truncate");
+    const modelSpan = container.querySelector('[title="claude-sonnet-4-5"]') as HTMLElement;
+    expect(modelSpan.className).toContain("break-all");
+    expect(modelSpan.className).not.toContain("truncate");
   });
 });
