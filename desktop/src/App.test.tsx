@@ -6424,7 +6424,8 @@ describe("App mobile local cache", () => {
 
     Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
     act(() => document.dispatchEvent(new Event("visibilitychange")));
-    // 本套用真实定时器：探活要真的走满 1.5s 才判半开（超时预算宽于它）。
+    // 本套用真实定时器：探活要真的走满 `FOREGROUND_PROBE_TIMEOUT_MS` 才判半开
+    //（超时预算宽于它）。
     await waitFor(() => expect(clients.length).toBeGreaterThan(1), { timeout: 4000 });
     const last = clients[clients.length - 1];
     await waitFor(() =>
@@ -10881,7 +10882,8 @@ describe("App remote stage2 paged history + lazy activation", () => {
  * 前台切回探活（stage 3 spec §3.1）：连上后用户切去别的 App 几秒再回来。
  *
  * 旧行为是一律销毁重连——白等一轮建连与握手、界面闪一下。新语义先发一次
- * 1.5s 超时的 `"ping"`：通了就什么都不重建，只静默刷新列表与当前会话尾部。
+ * `FOREGROUND_PROBE_TIMEOUT_MS` 超时的 `"ping"`：通了就什么都不重建，只静默
+ * 刷新列表与当前会话尾部。
  */
 describe("App foreground wake probe", () => {
   const asRemote = () =>
@@ -10976,7 +10978,7 @@ describe("App foreground wake probe", () => {
 
   it("reconnects when the probe times out on a half-open socket", async () => {
     asRemote();
-    // 半开连接：不回包。探活 1.5s 后判失效。
+    // 半开连接：不回包。探活超时（`FOREGROUND_PROBE_TIMEOUT_MS`）后判失效。
     state.pingAnswers = ["hang"];
     render(<App />);
     await settle();

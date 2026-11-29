@@ -858,10 +858,12 @@ describe("handshake thread/listAll ETag 304", () => {
         ],
       },
     ];
-    // 内存列表为空（组与置顶都是），但缓存里还躺着一个 etag：这正是「列表在握手
-    // 期间被清空」的竞态。`buildListAllParams` 对空列表一律不带 `ifNoneMatch`，
-    // 所以第一问只能是 `{}`；服务端却仍可能把 304 送回来（例如对端尚未见到新
-    // 快照、或在途请求与清空交错）。此时必须清 etag 并再问一次全量。
+    // 内存列表为空（组与置顶都是），但缓存里还躺着一个 etag：模拟「列表在握手
+    // 期间被清空」这种状态。`buildListAllParams` 对空列表一律不带 `ifNoneMatch`，
+    // 所以第一问只能是 `{}`，而真实服务端对不带 `ifNoneMatch` 的请求**永远**回
+    // 全量（`apply_list_etag` 只在 ifNoneMatch 命中时才回 unchanged）——因此这是
+    // 一条**纯防御性**分支：真实服务端产不出这个响应，这里只验证「万一收到
+    // unchanged，必须清 etag 并再问一次全量，绝不能就地当空列表收尾」。
     const seenParams: unknown[] = [];
     let answeredUnchanged = false;
     const h = harness({

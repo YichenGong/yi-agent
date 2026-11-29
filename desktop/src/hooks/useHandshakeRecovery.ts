@@ -626,11 +626,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         //    因此这里 `groups`/`pinned` 双空 ⇒ 发出时它们也是双空 ⇒ 请求里**没有**
         //    `ifNoneMatch`，服务端的 304 不是由我们的 etag 触发的（老客户端、或
         //    服务端缓存条目等），不构成「旧列表被钉住」。
-        // 2. 反向的唯一通道是「请求发出后才被清空」：切换配对/槽位会清空列表并把
-        //    `listEtagRef` 置 null（`useSessionState` 的 `pairingVersion` effect），
-        //    而换槽位必然换客户端实例 → 本轮的 `isStale()`（clientRef 失配）在
-        //    上一行就返回，走不到这里；同一个客户端的重连则会清空内存列表但**不**
-        //    清 etag，于是带着 `ifNoneMatch` 发出去、回来后双空 —— 这正是本分支。
+        // 2. 反向的通道是「请求发出后才被清空」：唯一的清空点是
+        //    `useSessionState` 的 `pairingVersion` effect，它会**同时**把
+        //    `listEtagRef` 置 null 并换客户端实例 → 本轮的 `isStale()`（clientRef
+        //    失配）在上一行就返回，走不到这里。重连（`reconnectNow` /
+        //    `reconnectSlot`）根本不碰 `groups`/`pinned`，故「同客户端重连清空列表
+        //    却保留 etag」这条通道在代码里不存在——本分支纯粹是防御性的。
         //
         // 故安全性依赖：「空列表 ⇒ 不带 ifNoneMatch」这条请求规则 + 「换服务端 ⇒
         // 换 client 且清 etag」。任何一条被破坏（例如给空列表也带 etag），这里就会
