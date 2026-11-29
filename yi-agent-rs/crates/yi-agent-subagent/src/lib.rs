@@ -1675,7 +1675,6 @@ impl Tool for DaemonApplicationSendMessageTool {
                     capability: handle.capability.clone(),
                     recipient_task_id: recipient.clone(),
                     message: message.clone(),
-                    session_turn: None,
                 }
             }) {
             Ok(yi_agent_store::ipc::IpcResponse::MessageQueued) => {
@@ -1997,7 +1996,6 @@ fn drive_fork_upload(
         caller_task_id,
         capability,
         total_bytes: payload.len() as u64,
-        session_turn: None,
     }) {
         Ok(yi_agent_store::ipc::IpcResponse::ForkUploadStarted { fork_token }) => fork_token,
         Ok(other) => {
@@ -2351,7 +2349,6 @@ impl Tool for DaemonApplicationSpawnAgentTool {
                         sandbox: sandbox.clone(),
                         fork_token: fork_token.clone(),
                         thread_id: thread_id.clone(),
-                        session_turn: None,
                     }
                 });
         spawn_outcome(response, &handle.socket_path, &fork_token, &objective)
@@ -2490,7 +2487,6 @@ impl Tool for DaemonCancelAgentTool {
                         capability: handle.capability.clone(),
                         task_id: task_id.clone(),
                         recursive,
-                        session_turn: None,
                     }
                 });
         match response {
@@ -2618,7 +2614,6 @@ impl Tool for DaemonSpawnAgentTool {
                         workdir: workdir.clone(),
                         sandbox: sandbox.clone(),
                         fork_token: fork_token.clone(),
-                        session_turn: None,
                     }
                 });
         spawn_outcome(response, &handle.socket_path, &fork_token, &objective)
@@ -5451,7 +5446,6 @@ mod tests {
 
                 sandbox: None,
                 fork_token: None,
-                session_turn: None,
             },
         )
         .unwrap()
@@ -5506,7 +5500,6 @@ mod tests {
 
                 sandbox: None,
                 fork_token: None,
-                session_turn: None,
             },
         )
         .unwrap()

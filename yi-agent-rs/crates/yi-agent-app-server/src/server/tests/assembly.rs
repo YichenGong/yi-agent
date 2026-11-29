@@ -54,7 +54,6 @@ const DELEGATION_TOOLS: [&str; 5] = [
 // turn. Until Task 3 removes that gate, a real spawn over the socket is
 // refused with `SessionIdentityRequired`. This asserts the end-to-end path
 // that Task 3 re-enables, so it is parked rather than weakened.
-#[ignore = "needs Task 3: store still requires the open session turn"]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_git_project_gets_the_delegation_tools() {
     let repo = tempfile::TempDir::new().unwrap();
@@ -459,7 +458,6 @@ fn the_assembly_hands_the_reply_registry_to_ask_lead() {
 // turn. Until Task 3 removes that gate, a real spawn over the socket is
 // refused with `SessionIdentityRequired`. This asserts the end-to-end path
 // that Task 3 re-enables, so it is parked rather than weakened.
-#[ignore = "needs Task 3: store still requires the open session turn"]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
     let plain = tempfile::TempDir::new().unwrap();

@@ -465,6 +465,98 @@ fn a_conversation_root_sends_its_linked_roots_to_the_daemon() {
     yi_agent_subagent::attach::detach_root(&attached.socket_path, &attached.attached_root);
 }
 
+/// A conversation root carrying linked roots, once it spawns a delegated child,
+/// must pass those roots down so the *child's* task row carries the same root
+/// set -- not merely the root row (end-to-end across the application entry
+/// point, no LLM involved).
+///
+/// Restored in task 3 of the subagent protocol simplification. It was dropped in
+/// task 1 only because the fencing contract refused a turn-less
+/// `SpawnApplicationChild`; with the fence gone the survivor path is the plain
+/// request, and the spawn is still a real daemon round-trip.
+#[test]
+fn a_spawned_child_inherits_the_conversations_linked_roots() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let linked = tempfile::TempDir::new().unwrap();
+    let runtime_dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+
+    let attached = yi_agent_subagent::attach::attach_project_runtime(
+        &cfg,
+        runtime_dir.path().to_path_buf(),
+        &isolated_models_path(repo.path()),
+    )
+    .expect("a clean git project must attach");
+
+    let binding = yi_agent_subagent::binding::RuntimeBinding::fixed(
+        yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: attached.socket_path.clone(),
+            workspace_root: attached.workspace_root.clone(),
+            session_id: attached.attached_root.session_id.clone(),
+            task_id: attached.attached_root.task_id.clone(),
+            capability: attached.attached_root.capability.clone(),
+        },
+    );
+    let thread = ThreadRoot::new(
+        Arc::clone(&binding),
+        "thread-linked-spawn",
+        repo.path().to_path_buf(),
+        vec![linked.path().to_path_buf()],
+    );
+    thread.attach().expect("the conversation root attaches");
+    let root_task_id = thread.root_task_id().expect("the root is attached");
+
+    // 父任务必须先激活，子任务才被接纳（与文件内既有 e2e 同序）。
+    thread
+        .activate("investigate the linked roots")
+        .expect("activation must succeed");
+
+    // 用本会话自己的 root 句柄，与 app-server 的 driver 同序：承载关联根的是每个
+    // 会话自己的 `ThreadRoot`，拿项目级 root 去 spawn 会被 capability 检查拒掉。
+    let handle = thread.handle().expect("the conversation root has a handle");
+    let spawned = yi_agent_store::ipc::send_request(
+        &handle.socket_path,
+        yi_agent_store::ipc::IpcRequest::SpawnApplicationChild {
+            session_id: handle.session_id.clone(),
+            parent_task_id: handle.task_id.clone(),
+            capability: handle.capability.clone(),
+            objective: "a delegated read-only investigation".into(),
+            mode: Some("read_only".into()),
+            model: None,
+            workdir: None,
+            thread_id: None,
+            sandbox: None,
+            fork_token: None,
+        },
+    )
+    .expect("a delegated child must be admitted");
+    let yi_agent_store::ipc::IpcResponse::TaskSpawned { task_id: child_id } = spawned else {
+        panic!("a delegated child must be admitted, got {spawned:?}");
+    };
+
+    let database = runtime_dir.path().join("runtime.sqlite");
+    let repository = yi_agent_store::repository::RuntimeRepository::open(&database)
+        .expect("the daemon's database opens for reading");
+    let expected = vec![linked.path().to_string_lossy().to_string()];
+    assert_eq!(
+        repository
+            .task_extra_roots(&root_task_id.parse().expect("the root id is a uuid"))
+            .expect("the root row is readable"),
+        expected,
+        "the root row carries the conversation's linked roots"
+    );
+    assert_eq!(
+        repository
+            .task_extra_roots(&child_id.parse().expect("the child id is a uuid"))
+            .expect("the child row is readable"),
+        expected,
+        "a spawned child must inherit the conversation's linked roots"
+    );
+
+    yi_agent_subagent::attach::detach_root(&attached.socket_path, &attached.attached_root);
+}
+
 /// A clean git project attaches, its root activates from the first real prompt,
 /// activating again is a no-op rather than an error, and detaching always
 /// succeeds.

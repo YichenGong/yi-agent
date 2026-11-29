@@ -395,6 +395,14 @@ pub(crate) async fn run_thread_driver(
         // 只有**没有 root**时才真的摘工具：那是“显式禁用委派”的形状，留着就等于
         // 给模型一个永远应答不了的 `spawn_agent`。有 root 而激活失败不摘——daemon
         // 下一轮可能就好了，工具自己会把失败原因交给模型。
+        // `foreground_root` 只在上面那个激活分支里被赋值（:330），所以一个有 root
+        // 的 driver 必然要么激活成功过、要么在本轮记下了激活失败——三者之外的组合
+        // 是状态机的 bug，不是运行时的可选路径。debug_assert 让它在测试里立刻暴露，
+        // release 构建不受影响。
+        debug_assert!(
+            foreground_root.is_none() || activation_attempted || activation_failure.is_some(),
+            "a foreground root implies a successful or a recorded-failed activation"
+        );
         let delegation_failure = delegation_failure(
             activation_attempted,
             activation_failure,

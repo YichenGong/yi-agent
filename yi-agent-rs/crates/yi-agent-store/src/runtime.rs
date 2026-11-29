@@ -1,7 +1,6 @@
 //! Process-local ownership of subagent supervisors and application workers.
 
 pub(crate) mod foreground;
-pub mod session_delegation;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -143,11 +142,6 @@ pub enum RuntimeCoordinatorError {
     Supervisor(String),
     #[error("authority denied: {0}")]
     AuthorityDenied(String),
-    #[error("session delegation refused ({code:?}): {reason}")]
-    SessionDelegation {
-        code: yi_agent_lifecycle::session_delegation::SessionFailureCode,
-        reason: String,
-    },
     #[error(transparent)]
     Spawn(#[from] SpawnError),
     #[error("a settled parent task (state: {state}) cannot spawn descendants")]
@@ -440,14 +434,6 @@ pub struct RuntimeCoordinator {
     /// nothing is gated. `Some` holds a *verifier*, not a signer -- it can only
     /// accept capabilities the guardian actually minted.
     managed_authorizations: Mutex<Option<yi_agent_lifecycle::authorization::AuthorizationLedger>>,
-    /// Live session-container bindings and open turns, in memory only.
-    session_delegation: crate::runtime::session_delegation::State,
-    /// Whether a container write must name an open turn.
-    ///
-    /// Off until the hosts that mint turns are shipped (plan Task 11). While it is
-    /// off, every new route is additive and an old host keeps working; turning it
-    /// on without a host that prepares would refuse its own first write.
-    session_delegation_enforced: AtomicBool,
 }
 
 /// A driver capability the daemon issued and has not revoked.
@@ -963,8 +949,6 @@ impl RuntimeCoordinator {
                 yi_agent_lifecycle::authorization::AttachAuthority::Unmanaged,
             ),
             managed_authorizations: Mutex::new(None),
-            session_delegation: Mutex::new(Default::default()),
-            session_delegation_enforced: AtomicBool::new(activation.is_enabled()),
         })
     }
 
@@ -1544,55 +1528,6 @@ impl RuntimeCoordinator {
         Ok(())
     }
 
-    /// Whether a container write is authorised by its turn instead of a capability.
-    ///
-    /// A tool holds the turn secret, never the host's binding or the legacy
-    /// application capability: those two are the host's identity, and handing one
-    /// to a model would let it act after the turn it belonged to ended. So when the
-    /// presented `capability` *is* the open turn's secret, the turn is the whole
-    /// authority.
-    ///
-    /// Every other shape returns `Ok(false)` and keeps the legacy capability check
-    /// exactly as it was -- including for a container whose host has not migrated
-    /// yet and still presents the application capability alongside its turn. That
-    /// is not a bypass: the daemon entry points already require the open turn for a
-    /// container, so the legacy capability only ever adds a check, never removes
-    /// one.
-    fn authorize_container_write(
-        &self,
-        parent: &TaskId,
-        capability: &str,
-        turn: Option<&yi_agent_lifecycle::session_delegation::SessionTurn>,
-    ) -> Result<bool, RuntimeCoordinatorError> {
-        let Some(turn) = turn else {
-            return Ok(false);
-        };
-        let role = lock_unpoisoned(&self.repository)
-            .task_role(parent)
-            .or_else(|error| match error {
-                crate::repository::RepositoryError::TaskNotFound { .. } => Ok(TaskRole::Execution),
-                other => Err(other),
-            })?;
-        if role != TaskRole::SessionContainer {
-            // An execution may not borrow the container admission; the legacy
-            // capability check below gives it its own verdict.
-            return Ok(false);
-        }
-        if turn.fence.root.root_id != parent.to_string() {
-            return Err(RuntimeCoordinatorError::AuthorityDenied(
-                "the turn belongs to another container".into(),
-            ));
-        }
-        if turn.capability.expose() != capability {
-            // Not the turn secret: let the caller fall back to the application
-            // capability path, which the daemon entry point already fenced with
-            // this same turn.
-            return Ok(false);
-        }
-        self.authorize_session_write(turn)?;
-        Ok(true)
-    }
-
     fn authorize_application_root(
         &self,
         session: &RootSessionId,
@@ -1756,12 +1691,11 @@ impl RuntimeCoordinator {
         // 子 agent（Execution）不查容器记录，保持原有行为。
         let (role, closed) = {
             let repository = lock_unpoisoned(&self.repository);
-            // A missing row defaults to `Execution`, mirroring the two sibling
-            // role lookups below (`authorize_container_write` and
-            // `authorize_issued_session_turn`). `authorize_application_root`
-            // already required the row, so this default is unreachable in
-            // practice; it is here so this site cannot silently disagree with
-            // the rest of the file about what a missing row means.
+            // A missing row defaults to `Execution`, mirroring
+            // `authorize_application_root`'s role lookup. That call already
+            // required the row, so this default is unreachable in practice; it is
+            // here so this site cannot silently disagree with the rest of the
+            // file about what a missing row means.
             let role = repository
                 .task_role(root_task)
                 .or_else(|error| match error {
@@ -1778,10 +1712,9 @@ impl RuntimeCoordinator {
             (role, closed)
         };
         if role == TaskRole::SessionContainer && closed {
-            return Err(RuntimeCoordinatorError::SessionDelegation {
-                code: yi_agent_lifecycle::session_delegation::SessionFailureCode::SessionClosed,
-                reason: format!("session {} is closed", root_task),
-            });
+            return Err(RuntimeCoordinatorError::Supervisor(format!(
+                "session {root_task} is closed"
+            )));
         }
         let attempt = {
             let supervisor = self.supervisor(session)?;
@@ -1895,11 +1828,8 @@ impl RuntimeCoordinator {
         thread_id: Option<String>,
         inherited_sandbox: Option<yi_agent_core::InheritedSandbox>,
         fork_token: Option<String>,
-        session_turn: Option<&yi_agent_lifecycle::session_delegation::SessionTurn>,
     ) -> Result<TaskId, RuntimeCoordinatorError> {
-        if !self.authorize_container_write(parent, capability, session_turn)? {
-            self.authorize_application_root(session, parent, capability)?;
-        }
+        self.authorize_application_root(session, parent, capability)?;
         self.spawn_child_and_admit(
             session,
             parent,
@@ -3635,16 +3565,13 @@ impl RuntimeCoordinator {
         capability: &str,
         recipient: TaskId,
         message: String,
-        session_turn: Option<&yi_agent_lifecycle::session_delegation::SessionTurn>,
     ) -> Result<(), RuntimeCoordinatorError> {
         if message.trim().is_empty() {
             return Err(RuntimeCoordinatorError::Supervisor(
                 "message must be non-empty".into(),
             ));
         }
-        if !self.authorize_container_write(sender, capability, session_turn)? {
-            self.authorize_application_root(session, sender, capability)?;
-        }
+        self.authorize_application_root(session, sender, capability)?;
         let supervisor = self.supervisor(session)?;
         let mut supervisor = supervisor.lock().await;
         // Reuse supervisor adjacency and terminal-state checks without requiring
@@ -3746,9 +3673,6 @@ impl RuntimeCoordinator {
         caller: &TaskId,
         capability: &str,
     ) -> Result<(), RuntimeCoordinatorError> {
-        if self.authorize_issued_session_turn(session, caller, capability)? {
-            return Ok(());
-        }
         if self
             .authorize_application_root(session, caller, capability)
             .is_err()
@@ -3765,35 +3689,6 @@ impl RuntimeCoordinator {
                 })?;
         }
         Ok(())
-    }
-
-    /// Whether a read may proceed because the caller holds a turn secret this
-    /// daemon minted for the container it is acting as.
-    ///
-    /// Only the container itself, never an execution: an execution has its own
-    /// worker capability and must keep using it. Returns `false` rather than an
-    /// error for "not this kind of caller", so the caller falls through to the
-    /// legacy capability check and its own, more specific refusal.
-    fn authorize_issued_session_turn(
-        &self,
-        session: &RootSessionId,
-        caller: &TaskId,
-        capability: &str,
-    ) -> Result<bool, RuntimeCoordinatorError> {
-        let role = lock_unpoisoned(&self.repository)
-            .task_role(caller)
-            .or_else(|error| match error {
-                crate::repository::RepositoryError::TaskNotFound { .. } => Ok(TaskRole::Execution),
-                other => Err(other),
-            })?;
-        let _ = session;
-        if role != TaskRole::SessionContainer {
-            return Ok(false);
-        }
-        // A binding only ever exists for a container root, so a task that has one
-        // is the root of its session by construction; no extra lookup can make
-        // this stricter, it can only disagree with the binding table.
-        self.is_issued_session_turn(caller, capability)
     }
 
     /// Reads one task's detail, but only when it lies in the caller's own
@@ -3855,10 +3750,9 @@ impl RuntimeCoordinator {
         capability: &str,
         mode: WaitMode,
     ) -> Result<WaitOutcome, RuntimeCoordinatorError> {
-        if !self.authorize_issued_session_turn(session, caller, capability)?
-            && self
-                .authorize_application_root(session, caller, capability)
-                .is_err()
+        if self
+            .authorize_application_root(session, caller, capability)
+            .is_err()
         {
             let supervisor = self.supervisor(session)?;
             supervisor

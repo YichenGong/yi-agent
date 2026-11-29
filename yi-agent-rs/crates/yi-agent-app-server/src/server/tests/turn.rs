@@ -4232,7 +4232,6 @@ async fn run_delegation_turn(
 // turn. Until Task 3 removes that gate, a real spawn over the socket is
 // refused with `SessionIdentityRequired`. This asserts the end-to-end path
 // that Task 3 re-enables, so it is parked rather than weakened.
-#[ignore = "needs Task 3: store still requires the open session turn"]
 #[tokio::test(flavor = "multi_thread")]
 async fn session_delegation_lifecycle_app_server_two_turns_keep_background_child() {
     let dir = tempfile::TempDir::new().unwrap();

@@ -1065,9 +1065,7 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
             // settings page, another sidecar) would not reach the queued
             // residents until a restart.
             let mut settings_lease = observe_live_settings_for_daemon(cli);
-            // Shipping host, so container writes must name an open turn: this is
-            // the enforcing constructor, not the bare `start_with_factory`.
-            let daemon = yi_agent_store::ipc::Daemon::start_with_factory_enforcing_session_turns(
+            let daemon = yi_agent_store::ipc::Daemon::start_with_factory(
                 &runtime_dir,
                 &database,
                 build_daemon_worker_factory(
@@ -1365,16 +1363,15 @@ fn attach_headless_runtime(
     // in the project directory, so it would outlive any restart. Retire it so
     // the `start_with_factory` below replaces it with a working one.
     replace_wedged_daemon(&socket_path);
-    let embedded_daemon =
-        match yi_agent_store::ipc::Daemon::start_with_factory_enforcing_session_turns(
-            &runtime_dir,
-            &database,
-            build_daemon_worker_factory(cli, socket_path.clone())?,
-        ) {
-            Ok(daemon) => Some(daemon),
-            Err(yi_agent_store::ipc::IpcError::AlreadyRunning { .. }) => None,
-            Err(error) => anyhow::bail!("could not start subagent runtime: {error}"),
-        };
+    let embedded_daemon = match yi_agent_store::ipc::Daemon::start_with_factory(
+        &runtime_dir,
+        &database,
+        build_daemon_worker_factory(cli, socket_path.clone())?,
+    ) {
+        Ok(daemon) => Some(daemon),
+        Err(yi_agent_store::ipc::IpcError::AlreadyRunning { .. }) => None,
+        Err(error) => anyhow::bail!("could not start subagent runtime: {error}"),
+    };
     let response = yi_agent_store::ipc::send_request(
         &socket_path,
         attach_application_root_request(
@@ -1906,11 +1903,7 @@ fn attach_tui_runtime(
         }
     };
     let embedded_daemon =
-        match yi_agent_store::ipc::Daemon::start_with_factory_enforcing_session_turns(
-            &runtime_dir,
-            &database,
-            factory,
-        ) {
+        match yi_agent_store::ipc::Daemon::start_with_factory(&runtime_dir, &database, factory) {
             Ok(daemon) => Some(daemon),
             Err(yi_agent_store::ipc::IpcError::AlreadyRunning { .. }) => None,
             Err(error) => {

@@ -164,15 +164,15 @@ fn malformed_and_oversized_clients_do_not_stop_healthy_requests() {
     assert_healthy(daemon.socket_path());
 }
 
-/// An old envelope must not reach a write handler at all.
+/// An old envelope must not reach any handler at all.
 ///
-/// `session_turn` is additive and optional so an older client still *decodes*,
-/// which is exactly the danger: a v2 client that omits the fence would otherwise
-/// look like a legitimate unfenced write. The version is therefore decided
-/// before the command is parsed, and a fencing write from an older envelope is
-/// refused with the same structured code a bound host would see.
+/// The fencing requests are gone in v4, so "an old client cannot issue an
+/// unfenced write" is no longer a distinct code: every mismatched version, for
+/// every command, is refused uniformly with `UnsupportedProtocol` *before* the
+/// command is parsed. That is a stronger guarantee than the old per-command
+/// branch -- there is no command a stale envelope can reach.
 #[test]
-fn session_delegation_lifecycle_v2_envelope_cannot_issue_unfenced_write() {
+fn an_old_envelope_is_refused_before_any_handler_runs() {
     let directory = TempDir::new().unwrap();
     let daemon = Daemon::start(
         directory.path().join("runtime"),
@@ -194,18 +194,21 @@ fn session_delegation_lifecycle_v2_envelope_cannot_issue_unfenced_write() {
     let response = send_in_chunks(daemon.socket_path(), &frame, frame.len());
 
     assert_eq!(response["request_id"], "old");
-    assert_eq!(response["result"]["type"], "SessionDelegationRejected");
-    assert_eq!(response["result"]["failure"]["code"], "protocol_mismatch");
+    assert_eq!(response["result"]["type"], "UnsupportedProtocol");
+    assert_eq!(response["result"]["supported_min"], PROTOCOL_VERSION);
+    assert_eq!(response["result"]["supported_max"], PROTOCOL_VERSION);
     assert_healthy(daemon.socket_path());
 }
 
-/// A v3 envelope with an unknown field in the command is a validation error.
+/// A current-version envelope with an unknown field in the command is a
+/// validation error.
 ///
 /// The point is that the two failures stay distinguishable: a version mismatch is
-/// "upgrade the client", a bad field is "fix the request". Collapsing both into a
-/// bare parse error is what forces callers to match English text.
+/// "upgrade the client" (asserted above), a bad field is "fix the request".
+/// Collapsing both into a bare parse error is what forces callers to match
+/// English text.
 #[test]
-fn session_delegation_lifecycle_v3_unknown_command_field_is_validation() {
+fn an_unknown_command_field_is_validation() {
     let directory = TempDir::new().unwrap();
     let daemon = Daemon::start(
         directory.path().join("runtime"),

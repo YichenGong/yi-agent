@@ -470,7 +470,6 @@ mod frame_limit_tests {
             session_id: "session-1".into(),
             parent_task_id: "task-1".into(),
             objective,
-            session_turn: None,
             mode: None,
             model: None,
             workdir: None,

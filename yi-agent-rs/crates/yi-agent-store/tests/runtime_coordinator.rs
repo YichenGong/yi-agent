@@ -5958,19 +5958,14 @@ async fn session_delegation_lifecycle_managed_and_embedded_survive_worker_deadli
             workspace_registry: None,
         });
         let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+        // A plain application-root attach is what promotes the root to a session
+        // container now that the container-specific attach request is gone.
         let attached = coordinator
-            .attach_session_container(
-                &format!("project:{label}:1"),
-                &workspace,
-                &[],
-                "op-attach",
-                None,
-                None,
-            )
+            .attach_application_root(&format!("project:{label}:1"), &workspace, &[], None)
             .await
             .unwrap();
-        let root: yi_agent_core::TaskId = attached.root.root_id.parse().unwrap();
-        let session: RootSessionId = attached.root.session_id.parse().unwrap();
+        let root: yi_agent_core::TaskId = attached.root_task_id;
+        let session: RootSessionId = attached.session_id;
         coordinator
             .record_foreground_class_for_test(&root, classification)
             .unwrap();
