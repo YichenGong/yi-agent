@@ -222,35 +222,12 @@ pub struct ThreadRoot {
     /// can never be read apart: a root is only ever paired with the runtime that
     /// created it.
     cached: Mutex<Option<CachedRoot>>,
-    /// The container address minted for this conversation, per generation.
-    ///
-    /// Kept apart from `cached` because a container root is *not* an
-    /// `AttachedRoot`: it carries no capability, and mixing the two would make it
-    /// far too easy to hand a container's address to a legacy path that expects one.
-    container: Mutex<Option<SessionContainerAttachment>>,
 }
 
 /// A conversation root plus the runtime generation that minted it.
 struct CachedRoot {
     generation: u64,
     root: AttachedRoot,
-}
-
-/// One attached container's address, and nothing else.
-///
-/// Deliberately not an [`AttachedRoot`]: a container attach never returns a
-/// capability, so there is no field here a caller could mistake for one. The
-/// binding that authorises writes is issued separately by `prepare`, and only to
-/// a host that proved an identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionContainerAttachment {
-    pub session_id: String,
-    pub root_id: String,
-    /// Where the container's root runs. Cached so a re-attach can be skipped
-    /// without re-deriving it from the request.
-    pub workspace_root: PathBuf,
-    /// The daemon generation this address was resolved against.
-    pub generation: u64,
 }
 
 /// Whether a cached root still belongs to the runtime the binding is currently
@@ -278,7 +255,6 @@ impl ThreadRoot {
             extra_roots,
             managed: None,
             cached: Mutex::new(None),
-            container: Mutex::new(None),
         })
     }
 
@@ -302,7 +278,6 @@ impl ThreadRoot {
             extra_roots,
             managed: Some(context),
             cached: Mutex::new(None),
-            container: Mutex::new(None),
         })
     }
 
@@ -332,7 +307,6 @@ impl ThreadRoot {
             extra_roots,
             managed: Some(context),
             cached: Mutex::new(None),
-            container: Mutex::new(None),
         });
         *thread_root.lock_cached() = Some(CachedRoot { generation, root });
         thread_root
@@ -544,156 +518,6 @@ impl ThreadRoot {
             },
         });
         Ok(())
-    }
-
-    /// Attaches (or adopts) this conversation's *container* on the shared daemon.
-    ///
-    /// Separate from [`Self::attach`] on purpose. The legacy attach hands back a
-    /// capability, which is exactly what a restarted host must not be able to lift
-    /// by naming a thread key; this one answers with an address only, and the
-    /// authority comes later from [`Self::prepare_session`] against an identity.
-    ///
-    /// `creation_resume_digest` is sent only for the call that *creates* the
-    /// container. Sending it on an adopt would propose a new digest to an existing
-    /// container, which is how one host would take over another's session.
-    pub fn attach_session_container(
-        &self,
-        identity: &yi_agent_lifecycle::session_delegation::SessionIdentity,
-        operation_id: &str,
-        creation_resume_digest: Option<String>,
-    ) -> Result<SessionContainerAttachment, crate::session_delegation::SessionClientError> {
-        use crate::session_delegation::SessionClientError;
-
-        let generation = self.binding.generation();
-        if let Some(cached) = self.live_session_container(generation) {
-            return Ok(cached);
-        }
-        // A managed daemon resolves the attach key through the guardian's ledger,
-        // where the key *is* the `rootcap1:` capability the shell brokered for this
-        // conversation. Presenting the conversation's stable `thread:<id>` key is
-        // therefore an unattributed attach that the daemon refuses -- and because
-        // `AdmissionClosed` reaches the client as a stripped `Internal`/`None`, that
-        // refusal used to surface as the opaque
-        // *the daemon did not attach a session container* on every delegated turn.
-        //
-        // Resolving goes through the same call the legacy attach makes, so a store
-        // that has not been filled yet asks the shell's broker instead of giving up.
-        // A refusal is terminal here: falling back to the legacy key would be exactly
-        // the unattributed attach that fails, only later and without naming the cause.
-        let attach_key = match self.managed.as_ref() {
-            None => application_root_key(&self.thread_id),
-            Some(context) => context
-                .resolve(&application_root_key(&self.thread_id), &self.bind_intent())
-                .map_err(|error| {
-                    SessionClientError::Protocol(format!(
-                        "this session has no brokered authority for {}: {error}",
-                        self.thread_id
-                    ))
-                })?
-                .capability
-                .expose()
-                .to_string(),
-        };
-        // A revive is tried here rather than inside the binding so the failure stays
-        // classifiable: only a request that provably never left this process may be
-        // sent again, and a repair+retry has to know that. Repair first when the
-        // answered cleanup left no live runtime behind.
-        let (shared, generation) = self.binding.current_with_generation();
-        let response = match crate::attach::probe_runtime(&shared.socket_path) {
-            crate::attach::RuntimeProbe::Healthy => send_request(
-                &shared.socket_path,
-                IpcRequest::AttachSessionContainer {
-                    idempotency_key: attach_key,
-                    workspace: self.project_dir.clone(),
-                    extra_roots: self
-                        .extra_roots
-                        .iter()
-                        .map(|path| path.to_string_lossy().to_string())
-                        .collect(),
-                    operation_id: operation_id.to_string(),
-                    creation_resume_digest: creation_resume_digest.clone(),
-                    identity: Some(identity.clone()),
-                },
-            )
-            .map_err(|error| match error {
-                yi_agent_store::ipc::IpcError::Io(io)
-                    if matches!(
-                        io.kind(),
-                        std::io::ErrorKind::NotFound
-                            | std::io::ErrorKind::ConnectionRefused
-                            | std::io::ErrorKind::NotConnected
-                    ) =>
-                {
-                    SessionClientError::Connect(io.to_string())
-                }
-                other => SessionClientError::Transport(other.to_string()),
-            }),
-            probe => Err(SessionClientError::Connect(format!(
-                "the runtime at {} is {probe:?}",
-                shared.socket_path.display()
-            ))),
-        }?;
-        let generation = self.binding.generation().max(generation);
-        let IpcResponse::SessionContainerAttached { root, workspace } = response else {
-            return Err(match response {
-                IpcResponse::SessionDelegationRejected { failure } => {
-                    SessionClientError::Rejected(failure)
-                }
-                other => SessionClientError::Protocol(format!(
-                    "the daemon did not attach a session container: {other:?}"
-                )),
-            });
-        };
-        let attachment = SessionContainerAttachment {
-            session_id: root.session_id,
-            root_id: root.root_id,
-            workspace_root: workspace.path,
-            generation,
-        };
-        *self
-            .container
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(attachment.clone());
-        Ok(attachment)
-    }
-
-    /// Drops the cached container address.
-    ///
-    /// A container attach is cached per generation so a turn does not re-attach
-    /// every time. When the daemon this address belongs to turns out to be gone,
-    /// the cache is exactly what would keep the host from ever recovering: the
-    /// next attach would find a "live" generation and short-circuit onto a socket
-    /// nobody serves. Dropping it is what lets the repair+mint happen once.
-    pub fn forget_session_container(&self) {
-        *self
-            .container
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-
-    /// The runtime binding this conversation resolves through.
-    ///
-    /// Exposed so a host that must recover from a dead daemon can repair the one
-    /// binding the cache, the attach and the tools all read -- repairing a copy
-    /// would advance a generation nobody else observes.
-    pub fn binding(&self) -> &Arc<RuntimeBinding> {
-        &self.binding
-    }
-
-    /// The cached container address for the live generation, if any.
-    fn live_session_container(&self, generation: u64) -> Option<SessionContainerAttachment> {
-        let mut cached = self
-            .container
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match cached.as_ref() {
-            Some(entry) if entry.generation == generation => Some(entry.clone()),
-            Some(_) => {
-                *cached = None;
-                None
-            }
-            None => None,
-        }
     }
 
     /// The handle a delegation call should act as: the shared socket plus this
