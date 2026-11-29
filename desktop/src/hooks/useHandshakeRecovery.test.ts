@@ -774,6 +774,7 @@ describe("首屏尾部预取", () => {
 
 describe("handshake thread/listAll ETag 304", () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     localStorage.removeItem(REMOTE_STORAGE_KEY);
     localStorage.removeItem(SELECTED_THREAD_KEY);
     localStorage.removeItem(THREAD_LIST_CACHE_KEY);
@@ -937,5 +938,35 @@ describe("handshake thread/listAll ETag 304", () => {
     expect(setItem.mock.calls.filter(([k]) => k === THREAD_LIST_CACHE_KEY)).toHaveLength(1);
     expect(h.listEtagRef.current).toBeNull();
     expect(h.events).toContain("listSynced:true");
+  });
+
+  it("marks listSynced false when the empty-list fallback refetch throws", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    let calls = 0;
+    const h = harness({
+      remote: true,
+      initialGroups: [],
+      initialPinned: [],
+      initialEtag: "v1:1111222233334444",
+      methods: {
+        "thread/listAll": async () => {
+          calls += 1;
+          if (calls === 1) {
+            return { unchanged: true, etag: "v1:1111222233334444" };
+          }
+          throw new Error("refetch boom");
+        },
+      },
+    });
+
+    await h.handshake();
+
+    expect(calls).toBe(2);
+    expect(h.listEtagRef.current).toBeNull();
+    expect(h.events).toContain("listSynced:false");
+    expect(h.events).not.toContain("listSynced:true");
   });
 });

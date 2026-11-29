@@ -3532,3 +3532,121 @@ async fn list_all_orders_by_last_input_at() {
     );
     h.shutdown().await;
 }
+
+/// `thread/listAll` 的 `ifNoneMatch` JSON-RPC 端到端契约：
+/// 首次无条件请求带回 `v1:` `etag` 与全量；携带该 `etag` 再请求命中 304（只回
+/// `unchanged: true` + 同 `etag`，不含 `groups`/`pinned`）；列表变化后再带旧
+/// `etag` 必须回退全量并给出新 `etag`。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_list_all_if_none_match_returns_unchanged_until_list_changes() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cwd = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let mut h = Harness::new();
+    initialize(&mut h).await;
+
+    let start1 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "thread/start",
+        "params": { "cwd": cwd }
+    });
+    h.send(&start1.to_string()).await;
+    let _tid1 = read_thread_start_response(&mut h, 2).await;
+
+    // 1. 无条件请求：返回全量 + v1: etag，不带 unchanged。
+    let send_list_all = |id: u64, params: serde_json::Value| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "thread/listAll",
+            "params": params
+        })
+        .to_string()
+    };
+    let read_resp = async |h: &mut Harness, target_id: u64| -> serde_json::Value {
+        for _ in 0..8 {
+            let v = h.read_value().await;
+            if v.get("id") == Some(&serde_json::json!(target_id)) {
+                return v;
+            }
+        }
+        panic!("missing response for id={target_id}");
+    };
+
+    h.send(&send_list_all(10, serde_json::json!({}))).await;
+    let first = read_resp(&mut h, 10).await;
+    assert!(
+        first["result"].get("unchanged").is_none(),
+        "unconditional listAll must not set unchanged: {first}"
+    );
+    assert!(
+        first["result"]["groups"].is_array(),
+        "unconditional listAll must include groups: {first}"
+    );
+    let etag1 = first["result"]["etag"]
+        .as_str()
+        .expect("listAll must return etag")
+        .to_string();
+    assert!(
+        etag1.starts_with("v1:"),
+        "etag must carry v1: prefix: {etag1}"
+    );
+
+    // 2. 带相同 ifNoneMatch：返回 304 语义（unchanged: true + 同 etag，无 groups/pinned）。
+    h.send(&send_list_all(
+        11,
+        serde_json::json!({ "ifNoneMatch": etag1 }),
+    ))
+    .await;
+    let cached = read_resp(&mut h, 11).await;
+    assert_eq!(cached["result"]["unchanged"], serde_json::json!(true));
+    assert_eq!(cached["result"]["etag"], serde_json::json!(etag1));
+    assert!(
+        cached["result"].get("groups").is_none(),
+        "304 response must omit groups: {cached}"
+    );
+    assert!(
+        cached["result"].get("pinned").is_none(),
+        "304 response must omit pinned: {cached}"
+    );
+
+    // 3. 变更列表（再建一条会话）后携带旧 ifNoneMatch：必须返回新全量与新 etag。
+    let start2 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "thread/start",
+        "params": { "cwd": cwd }
+    });
+    h.send(&start2.to_string()).await;
+    let _tid2 = read_thread_start_response(&mut h, 12).await;
+
+    h.send(&send_list_all(
+        13,
+        serde_json::json!({ "ifNoneMatch": etag1 }),
+    ))
+    .await;
+    let updated = read_resp(&mut h, 13).await;
+    assert!(
+        updated["result"].get("unchanged").is_none(),
+        "mutated list must miss 304: {updated}"
+    );
+    assert!(
+        updated["result"]["groups"].is_array(),
+        "mutated list must include groups: {updated}"
+    );
+    let etag2 = updated["result"]["etag"]
+        .as_str()
+        .expect("updated listAll must return etag");
+    assert_ne!(
+        etag2, etag1,
+        "etag must change after starting a second thread"
+    );
+
+    h.shutdown().await;
+}

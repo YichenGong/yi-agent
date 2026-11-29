@@ -599,22 +599,40 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         null;
       let selectPromise: Promise<SelectPath | void> = Promise.resolve(undefined);
       const listP = (async () => {
+        const fetchList = async (params: Record<string, unknown>): Promise<ListAllResponse> => {
+          try {
+            return await timed("thread/listAll", () =>
+              client.request<ListAllResponse>("thread/listAll", params),
+            );
+          } catch (e) {
+            // 列表没对账上：首屏仍是缓存，必须显式告诉界面「还没同步」。
+            if (!isStale()) setListSynced(false);
+            throw e;
+          }
+        };
+        const applyFull = (
+          full: Extract<ListAllResponse, { unchanged?: false }>,
+        ): { groups: WorkspaceGroup[]; pinned: ThreadSummary[] } => {
+          const nextEtag =
+            typeof full.etag === "string" && full.etag.length > 0 ? full.etag : null;
+          sess.listEtagRef.current = nextEtag;
+          const groups = full.groups;
+          const pinned = full.pinned ?? [];
+          sess.setGroups(groups);
+          sess.setPinned(pinned);
+          if (isRemoteClient()) {
+            writeListCache(localStorage, groups, pinned, store.currentId, undefined, nextEtag);
+          }
+          return { groups, pinned };
+        };
+
         const reqParams = buildListAllParams(
           isRemoteClient(),
           sess.groupsRef.current,
           sess.pinnedRef.current,
           sess.listEtagRef.current,
         );
-        let rawList: ListAllResponse;
-        try {
-          rawList = await timed("thread/listAll", () =>
-            client.request<ListAllResponse>("thread/listAll", reqParams),
-          );
-        } catch (e) {
-          // 列表没对账上：首屏仍是缓存，必须显式告诉界面「还没同步」。
-          if (!isStale()) setListSynced(false);
-          throw e;
-        }
+        const rawList = await fetchList(reqParams);
         if (isStale()) return;
 
         // 兜底：`unchanged: true` 回来了，但此刻本地内存列表是空的。
@@ -647,31 +665,15 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           const memPinned = sess.pinnedRef.current;
           if (memGroups.length === 0 && memPinned.length === 0) {
             sess.listEtagRef.current = null;
-            const full = await timed("thread/listAll", () =>
-              client.request<ListAllResponse>("thread/listAll", {}),
-            );
+            const full = await fetchList({});
             if (isStale()) return;
             if (full.unchanged === true) {
               resolvedGroups = [];
               resolvedPinned = [];
             } else {
-              const nextEtag =
-                typeof full.etag === "string" && full.etag.length > 0 ? full.etag : null;
-              sess.listEtagRef.current = nextEtag;
-              resolvedGroups = full.groups;
-              resolvedPinned = full.pinned ?? [];
-              sess.setGroups(resolvedGroups);
-              sess.setPinned(resolvedPinned);
-              if (isRemoteClient()) {
-                writeListCache(
-                  localStorage,
-                  resolvedGroups,
-                  resolvedPinned,
-                  store.currentId,
-                  undefined,
-                  nextEtag,
-                );
-              }
+              const applied = applyFull(full);
+              resolvedGroups = applied.groups;
+              resolvedPinned = applied.pinned;
             }
           } else {
             if (typeof rawList.etag === "string" && rawList.etag.length > 0) {
@@ -681,23 +683,9 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
             resolvedPinned = memPinned;
           }
         } else {
-          const nextEtag =
-            typeof rawList.etag === "string" && rawList.etag.length > 0 ? rawList.etag : null;
-          sess.listEtagRef.current = nextEtag;
-          resolvedGroups = rawList.groups;
-          resolvedPinned = rawList.pinned ?? [];
-          sess.setGroups(resolvedGroups);
-          sess.setPinned(resolvedPinned);
-          if (isRemoteClient()) {
-            writeListCache(
-              localStorage,
-              resolvedGroups,
-              resolvedPinned,
-              store.currentId,
-              undefined,
-              nextEtag,
-            );
-          }
+          const applied = applyFull(rawList);
+          resolvedGroups = applied.groups;
+          resolvedPinned = applied.pinned;
         }
 
         perf.markList();
