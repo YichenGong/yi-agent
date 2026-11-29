@@ -51,7 +51,10 @@ describe("leaseDecision", () => {
     expect(decision).toEqual({ acquire: [], release: [] });
   });
 
-  it("releases a project the user left with no work left", () => {
+  it("keeps a project leased after the user leaves even when threads are idle", () => {
+    // An opened project's daemon stays resident until the desktop exits: the
+    // switch is not a reason to stop it. Relying on thread status alone killed
+    // daemons whose parent turn had gone idle while its subagents still ran.
     const decision = leaseDecision({
       activeProject: "/p/b",
       threads: [
@@ -60,7 +63,7 @@ describe("leaseDecision", () => {
       ],
       owned: ["/p/a", "/p/b"],
     });
-    expect(decision).toEqual({ acquire: [], release: ["/p/a"] });
+    expect(decision).toEqual({ acquire: [], release: [] });
   });
 
   it("treats awaiting approval as work that must keep its lease", () => {
@@ -92,13 +95,15 @@ describe("leaseDecision", () => {
     expect(decision).toEqual({ acquire: [], release: [] });
   });
 
-  it("releases everything once the user leaves and nothing is working", () => {
+  it("keeps owned projects leased when activeProject becomes null", () => {
+    // Nothing is open and nothing is working, yet the daemons stay: the quit
+    // path releases them all in parallel when the desktop app exits.
     const decision = leaseDecision({
       activeProject: null,
       threads: [{ cwd: "/p/a" }],
       owned: ["/p/a", "/p/b"],
     });
-    expect(decision).toEqual({ acquire: [], release: ["/p/a", "/p/b"] });
+    expect(decision).toEqual({ acquire: [], release: [] });
   });
 
   it("ignores a thread with no status instead of guessing it is busy", () => {

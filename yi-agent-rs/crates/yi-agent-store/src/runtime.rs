@@ -233,6 +233,55 @@ fn trace_fact_kind(fact: &TraceFact) -> &'static str {
     }
 }
 
+/// Takes a lock even if the mutex is poisoned.
+///
+/// Poisoning means "a thread panicked while holding this guard", not "the data
+/// is corrupt". Every critical section here is a short read-or-mutate on a plain
+/// map or table that the panic had not finished changing, so a poisoned guard is
+/// recoverable: refusing to continue turns one panicking worker into a daemon
+/// where every later call panics on the same lock.
+///
+/// `unwrap_or_else` rather than `unwrap_or_default`: the latter would silently
+/// return a fresh guard if `lock()` ever grew a second failure mode.
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("recovering a poisoned runtime coordinator mutex");
+        poisoned.into_inner()
+    })
+}
+
+#[cfg(test)]
+mod lock_unpoisoned_tests {
+    use super::*;
+
+    /// A panic elsewhere must not turn every later coordinator call into a panic.
+    ///
+    /// Mutex poisoning is the only way a single failed thread can keep failing
+    /// work it never touched: the guard is "poisoned" because a panic unwound
+    /// while it was held, and every subsequent `lock()` returns `Err` for a
+    /// critical section whose data is still intact.
+    #[test]
+    fn a_poisoned_mutex_is_recoverable() {
+        let mutex = std::sync::Arc::new(Mutex::new(7u32));
+        let poisoner = std::sync::Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("a worker panicked while holding the guard");
+        })
+        .join();
+        assert!(mutex.lock().is_err(), "precondition: the mutex is poisoned");
+
+        assert_eq!(
+            *lock_unpoisoned(&mutex),
+            7,
+            "the data written before the panic must still be reachable"
+        );
+        // And it keeps working: the guard must not leave it poisoned forever.
+        *lock_unpoisoned(&mutex) = 8;
+        assert_eq!(*lock_unpoisoned(&mutex), 8);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeStopOptions {
     pub grace: Duration,
@@ -565,52 +614,31 @@ impl RuntimeCoordinator {
     pub const DEFAULT_GLOBAL_QUEUED_SUBAGENTS: usize = 64;
 
     fn persist_resident_cursor(&self) -> Result<(), RuntimeCoordinatorError> {
-        let cursor = self
-            .resource_coordinator
-            .lock()
-            .expect("resource coordinator mutex poisoned")
-            .admission_cursor("resident:global");
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .save_admission_cursor(
-                "resident:global",
-                cursor.root_id.as_ref(),
-                cursor.parent_id.as_ref(),
-                cursor.sequence,
-            )?;
+        let cursor =
+            lock_unpoisoned(&self.resource_coordinator).admission_cursor("resident:global");
+        lock_unpoisoned(&self.repository).save_admission_cursor(
+            "resident:global",
+            cursor.root_id.as_ref(),
+            cursor.parent_id.as_ref(),
+            cursor.sequence,
+        )?;
         Ok(())
     }
 
     fn release_resident_lease(&self, task: &TaskId) {
-        self.resource_coordinator
-            .lock()
-            .expect("resource coordinator mutex poisoned")
-            .cancel_task_requests(task);
-        self.resident_waiting
-            .lock()
-            .expect("runtime resident wait mutex poisoned")
-            .remove(task);
+        lock_unpoisoned(&self.resource_coordinator).cancel_task_requests(task);
+        lock_unpoisoned(&self.resident_waiting).remove(task);
         // Take the lease id out under `resident_leases` alone, then release it
         // under `resource_coordinator` alone. Holding both at once here would
         // invert the `resource_coordinator -> resident_*` order used by
         // `start_worker` and deadlock the reconcile loop.
-        let lease_id = self
-            .resident_leases
-            .lock()
-            .expect("runtime resident lease mutex poisoned")
-            .remove(task);
+        let lease_id = lock_unpoisoned(&self.resident_leases).remove(task);
         if let Some(lease_id) = lease_id {
-            self.resource_coordinator
-                .lock()
-                .expect("resource coordinator mutex poisoned")
+            lock_unpoisoned(&self.resource_coordinator)
                 .release(lease_id)
                 .expect("resident lease release is idempotent");
         }
-        self.resident_tasks
-            .lock()
-            .expect("runtime resident task mutex poisoned")
-            .remove(task);
+        lock_unpoisoned(&self.resident_tasks).remove(task);
     }
 
     /// Persists every parent-terminal cascade victim in one repository
@@ -629,10 +657,7 @@ impl RuntimeCoordinator {
         if victims.is_empty() {
             return Ok(());
         }
-        let mut repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let mut repository = lock_unpoisoned(&self.repository);
         let mut releases = Vec::with_capacity(victims.len());
         for victim in victims {
             let attempt = match repository.active_attempt_id(&victim) {
@@ -664,10 +689,7 @@ impl RuntimeCoordinator {
     }
 
     pub fn resident_admission_cursor(&self) -> AdmissionCursor {
-        self.resource_coordinator
-            .lock()
-            .expect("resource coordinator mutex poisoned")
-            .admission_cursor("resident:global")
+        lock_unpoisoned(&self.resource_coordinator).admission_cursor("resident:global")
     }
 
     pub fn open(
@@ -1045,24 +1067,19 @@ impl RuntimeCoordinator {
             .expect("new root task exists")
             .active_attempt()
             .clone();
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .create_task_with_attempt_and_objective_and_role(
-                &root_id,
-                &session_id,
-                &root_attempt.id,
-                root_attempt.number,
-                "queued",
-                &objective,
-                workspace_mode,
-                None,
-                inherited_sandbox,
-                role,
-            )?;
-        self.supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        lock_unpoisoned(&self.repository).create_task_with_attempt_and_objective_and_role(
+            &root_id,
+            &session_id,
+            &root_attempt.id,
+            root_attempt.number,
+            "queued",
+            &objective,
+            workspace_mode,
+            None,
+            inherited_sandbox,
+            role,
+        )?;
+        lock_unpoisoned(&self.supervisors)
             .insert(session_id.clone(), Arc::new(AsyncMutex::new(supervisor)));
         Ok(session_id)
     }
@@ -1122,10 +1139,7 @@ impl RuntimeCoordinator {
         extra_roots: &[String],
         client_run_id: Option<&str>,
     ) -> Result<AttachedApplicationRoot, RuntimeCoordinatorError> {
-        let _attach_guard = self
-            .application_root_attach_lock
-            .lock()
-            .expect("runtime application root attach mutex poisoned");
+        let _attach_guard = lock_unpoisoned(&self.application_root_attach_lock);
         self.ensure_admitting()?;
         // On a managed daemon the presented key *is* the guardian's capability for a
         // conversation root, so this both authenticates the attach and names its
@@ -1180,10 +1194,7 @@ impl RuntimeCoordinator {
         // A root never provisions a worktree: it runs in the project directory.
         let root_mode = ChildWriteMode::ReadOnly;
         let existing = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             match repository.application_root_attachment(idempotency_key)? {
                 Some(attachment) => Some(attachment),
                 // A managed capability is per (generation, client, root) and changes
@@ -1236,14 +1247,9 @@ impl RuntimeCoordinator {
                 .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
             self.remember_task_position(&existing.root_task_id, &workspace);
             if existing.state == "detached" {
-                self.repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned")
-                    .reattach_application_root(&attachment_key)?;
+                lock_unpoisoned(&self.repository).reattach_application_root(&attachment_key)?;
             }
-            self.application_root_workspace_services
-                .lock()
-                .expect("runtime application root workspace service mutex poisoned")
+            lock_unpoisoned(&self.application_root_workspace_services)
                 .insert(existing.root_session_id.clone(), service);
             self.ensure_application_root_supervisor(&existing)?;
             // The roots are a session property recorded at creation; a
@@ -1252,11 +1258,8 @@ impl RuntimeCoordinator {
             // a replacement daemon would start its worker single-rooted. The
             // create branch below keeps the write: an attach never rewrites a
             // root set, it only restores what is already recorded.
-            let recorded_roots = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
-                .task_extra_roots(&existing.root_task_id)?;
+            let recorded_roots =
+                lock_unpoisoned(&self.repository).task_extra_roots(&existing.root_task_id)?;
             if !recorded_roots.is_empty() {
                 self.supervisor(&existing.root_session_id)?
                     .lock()
@@ -1321,9 +1324,7 @@ impl RuntimeCoordinator {
             TaskRole::SessionContainer,
             authorized_root,
         )?;
-        self.application_root_workspace_services
-            .lock()
-            .expect("runtime application root workspace service mutex poisoned")
+        lock_unpoisoned(&self.application_root_workspace_services)
             .insert(session_id.clone(), service);
         let supervisor_handle = self.supervisor(&session_id)?;
         let mut supervisor = supervisor_handle.lock().await;
@@ -1346,17 +1347,14 @@ impl RuntimeCoordinator {
                     "application root workspace service is unavailable".into(),
                 )
             })?;
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .record_application_root_attachment(
-                idempotency_key,
-                &session_id,
-                &root_task_id,
-                &capability_digest,
-                &capability,
-                &workspace.repository_root.to_string_lossy(),
-            )?;
+        lock_unpoisoned(&self.repository).record_application_root_attachment(
+            idempotency_key,
+            &session_id,
+            &root_task_id,
+            &capability_digest,
+            &capability,
+            &workspace.repository_root.to_string_lossy(),
+        )?;
         // The linked roots are a property of the session, snapshotted here at
         // creation. The existing/reattach branch above returns before this
         // point precisely so a later attach cannot rewrite them. Guarded on an
@@ -1366,10 +1364,7 @@ impl RuntimeCoordinator {
         // `spawn_child_with_objective` follows (see
         // `a_no_roots_spawn_issues_no_extra_roots_update`).
         if !extra_roots.is_empty() {
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
-                .set_task_extra_roots(&root_task_id, extra_roots)?;
+            lock_unpoisoned(&self.repository).set_task_extra_roots(&root_task_id, extra_roots)?;
         }
         // Left unguarded on purpose, unlike the SQL write above: `set_extra_roots`
         // with an empty set is exactly the "this root has no linked roots"
@@ -1391,10 +1386,7 @@ impl RuntimeCoordinator {
         // classify one would be refused -- correctly so.
         if owner_kind.authorized_root().is_some() {
             self.with_foreground_bridge(|bridge| {
-                let mut repository = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned");
+                let mut repository = lock_unpoisoned(&self.repository);
                 bridge.classify_installed_root(&mut repository, &root_task_id.to_string())
             })
             .map_err(|error| {
@@ -1416,18 +1408,10 @@ impl RuntimeCoordinator {
         &self,
         attachment: &crate::repository::ApplicationRootAttachment,
     ) -> Result<(), RuntimeCoordinatorError> {
-        if self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
-            .contains_key(&attachment.root_session_id)
-        {
+        if lock_unpoisoned(&self.supervisors).contains_key(&attachment.root_session_id) {
             return Ok(());
         }
-        let tasks = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let tasks = lock_unpoisoned(&self.repository)
             .application_root_hydration_tasks(&attachment.root_session_id)?;
         if tasks.is_empty() {
             return Err(RuntimeCoordinatorError::SessionNotFound(
@@ -1499,16 +1483,8 @@ impl RuntimeCoordinator {
                 hydrate_completion_report(&mut supervisor, task_id.clone(), completion_report)?;
                 hydrated_supervisor = Some(supervisor);
             } else {
-                let mode = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned")
-                    .task_workspace_mode(&task_id)?;
-                let model = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned")
-                    .task_model(&task_id)?;
+                let mode = lock_unpoisoned(&self.repository).task_workspace_mode(&task_id)?;
+                let model = lock_unpoisoned(&self.repository).task_model(&task_id)?;
                 let supervisor = hydrated_supervisor.as_mut().ok_or_else(|| {
                     RuntimeCoordinatorError::Supervisor(
                         "application root child has no hydrated root".into(),
@@ -1527,19 +1503,12 @@ impl RuntimeCoordinator {
                 // (see the note in the root arm above): a child that kept its
                 // inherited sandbox but lost its roots would be exactly the silent
                 // capability narrowing this feature exists to prevent.
-                let roots = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned")
-                    .task_extra_roots(&task_id)?;
+                let roots = lock_unpoisoned(&self.repository).task_extra_roots(&task_id)?;
                 if !roots.is_empty() {
                     supervisor.set_extra_roots(&task_id, roots.iter().map(PathBuf::from).collect());
                 }
-                let inherited_sandbox = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned")
-                    .task_inherited_sandbox(&task_id)?;
+                let inherited_sandbox =
+                    lock_unpoisoned(&self.repository).task_inherited_sandbox(&task_id)?;
                 if let Some(inherited_sandbox) = inherited_sandbox {
                     supervisor.set_inherited_sandbox(&task_id, inherited_sandbox);
                 }
@@ -1562,22 +1531,16 @@ impl RuntimeCoordinator {
         // `closed` flag would still be 1, but the supervisor would hold no memory of
         // it, and every `spawn`/delivery check that reads the in-memory set would
         // answer "open".
-        let closed = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let closed = lock_unpoisoned(&self.repository)
             .session_container(&supervisor.root_task_id().clone())?
             .is_some_and(|record| record.closed);
         if closed {
             supervisor.hydrate_session_container_closed();
         }
-        self.supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
-            .insert(
-                attachment.root_session_id.clone(),
-                Arc::new(AsyncMutex::new(supervisor)),
-            );
+        lock_unpoisoned(&self.supervisors).insert(
+            attachment.root_session_id.clone(),
+            Arc::new(AsyncMutex::new(supervisor)),
+        );
         Ok(())
     }
 
@@ -1604,10 +1567,7 @@ impl RuntimeCoordinator {
         let Some(turn) = turn else {
             return Ok(false);
         };
-        let role = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let role = lock_unpoisoned(&self.repository)
             .task_role(parent)
             .or_else(|error| match error {
                 crate::repository::RepositoryError::TaskNotFound { .. } => Ok(TaskRole::Execution),
@@ -1640,11 +1600,11 @@ impl RuntimeCoordinator {
         capability: &str,
     ) -> Result<(), RuntimeCoordinatorError> {
         let capability_digest = digest_hex(capability);
-        let authorized = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .application_root_capability_matches(session, root_task, &capability_digest)?;
+        let authorized = lock_unpoisoned(&self.repository).application_root_capability_matches(
+            session,
+            root_task,
+            &capability_digest,
+        )?;
         if !authorized {
             return Err(RuntimeCoordinatorError::AuthorityDenied(
                 "application root capability is invalid".into(),
@@ -1684,20 +1644,17 @@ impl RuntimeCoordinator {
             });
         }
         let token = Uuid::new_v4().to_string();
-        self.fork_uploads
-            .lock()
-            .expect("runtime fork upload mutex poisoned")
-            .insert(
-                token.clone(),
-                ForkUpload {
-                    session_id: session.clone(),
-                    caller_task_id: caller.clone(),
-                    expected_bytes: total_bytes,
-                    next_seq: 0,
-                    received: Vec::new(),
-                    deadline: Instant::now() + FORK_UPLOAD_TTL,
-                },
-            );
+        lock_unpoisoned(&self.fork_uploads).insert(
+            token.clone(),
+            ForkUpload {
+                session_id: session.clone(),
+                caller_task_id: caller.clone(),
+                expected_bytes: total_bytes,
+                next_seq: 0,
+                received: Vec::new(),
+                deadline: Instant::now() + FORK_UPLOAD_TTL,
+            },
+        );
         Ok(token)
     }
 
@@ -1714,10 +1671,7 @@ impl RuntimeCoordinator {
         let chunk = STANDARD.decode(data).map_err(|error| {
             RuntimeCoordinatorError::ForkUpload(format!("chunk is not valid base64: {error}"))
         })?;
-        let mut uploads = self
-            .fork_uploads
-            .lock()
-            .expect("runtime fork upload mutex poisoned");
+        let mut uploads = lock_unpoisoned(&self.fork_uploads);
         let upload = uploads.get_mut(token).ok_or_else(|| {
             RuntimeCoordinatorError::ForkUpload("fork upload token is unknown".into())
         })?;
@@ -1741,9 +1695,7 @@ impl RuntimeCoordinator {
     /// Drops an upload. The token is invalid afterwards, and aborting an unknown
     /// token is an explicit error rather than a silent no-op.
     pub fn abort_fork_upload(&self, token: &str) -> Result<(), RuntimeCoordinatorError> {
-        self.fork_uploads
-            .lock()
-            .expect("runtime fork upload mutex poisoned")
+        lock_unpoisoned(&self.fork_uploads)
             .remove(token)
             .map(|_| ())
             .ok_or_else(|| {
@@ -1764,10 +1716,7 @@ impl RuntimeCoordinator {
         session: &RootSessionId,
         caller: &TaskId,
     ) -> Result<Vec<Message>, RuntimeCoordinatorError> {
-        let mut uploads = self
-            .fork_uploads
-            .lock()
-            .expect("runtime fork upload mutex poisoned");
+        let mut uploads = lock_unpoisoned(&self.fork_uploads);
         {
             let upload = uploads.get(token).ok_or_else(|| {
                 RuntimeCoordinatorError::ForkUpload("fork upload token is unknown".into())
@@ -1806,10 +1755,7 @@ impl RuntimeCoordinator {
         // 会话容器的墓碑与历史状态是两件事：关闭是永久拒绝，历史只是证据。
         // 子 agent（Execution）不查容器记录，保持原有行为。
         let (role, closed) = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             // A missing row defaults to `Execution`, mirroring the two sibling
             // role lookups below (`authorize_container_write` and
             // `authorize_issued_session_turn`). `authorize_application_root`
@@ -1846,10 +1792,7 @@ impl RuntimeCoordinator {
                 .active_attempt_id()
                 .clone()
         };
-        let activated = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let activated = lock_unpoisoned(&self.repository)
             .activate_application_root_once(root_task, &attempt, &objective)?;
         let supervisor = self.supervisor(session)?;
         let mut supervisor = supervisor.lock().await;
@@ -1861,11 +1804,7 @@ impl RuntimeCoordinator {
             return Ok(());
         }
 
-        let current_state = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .task_state(root_task)?;
+        let current_state = lock_unpoisoned(&self.repository).task_state(root_task)?;
         match current_state.as_str() {
             // 容器：历史状态只意味着「上一回合是怎么结束的」，不是「这个容器还在
             // 跑 worker」。它必须在 `"running"` / `"paused"` 之前匹配，否则
@@ -1889,15 +1828,12 @@ impl RuntimeCoordinator {
                 Ok(())
             }
             "paused" => {
-                self.repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned")
-                    .transition_task_and_attempt(
-                        root_task,
-                        &attempt,
-                        "running",
-                        RuntimeEvent::TaskStarted,
-                    )?;
+                lock_unpoisoned(&self.repository).transition_task_and_attempt(
+                    root_task,
+                    &attempt,
+                    "running",
+                    RuntimeEvent::TaskStarted,
+                )?;
                 sync_foreground_root_running(&mut supervisor, root_task)?;
                 Ok(())
             }
@@ -1928,10 +1864,7 @@ impl RuntimeCoordinator {
             attempt
         };
         {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             repository.transition_task_and_attempt(
                 root_task,
                 &attempt,
@@ -1995,10 +1928,7 @@ impl RuntimeCoordinator {
     /// The live resident subagent capacity. Exists so tests assert the value
     /// actually reached the coordinator instead of re-asserting the constant.
     pub fn resident_capacity(&self) -> Option<u16> {
-        self.resource_coordinator
-            .lock()
-            .expect("resource coordinator mutex poisoned")
-            .capacity("resident:global")
+        lock_unpoisoned(&self.resource_coordinator).capacity("resident:global")
     }
 
     pub fn root_task_id(&self, session: &RootSessionId) -> Result<TaskId, RuntimeCoordinatorError> {
@@ -2021,11 +1951,7 @@ impl RuntimeCoordinator {
         &self,
         now: DateTime<Utc>,
     ) -> Result<usize, RuntimeCoordinatorError> {
-        Ok(self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .prune_terminal_traces(now)?)
+        Ok(lock_unpoisoned(&self.repository).prune_terminal_traces(now)?)
     }
 
     /// Drops every fork upload whose deadline has passed and returns how many
@@ -2038,10 +1964,7 @@ impl RuntimeCoordinator {
     /// upload token is unknown" error. That is the intended treatment: an
     /// expired token is unknown, never a resurrected upload.
     pub fn prune_expired_fork_uploads(&self, now: Instant) -> usize {
-        let mut uploads = self
-            .fork_uploads
-            .lock()
-            .expect("runtime fork upload mutex poisoned");
+        let mut uploads = lock_unpoisoned(&self.fork_uploads);
         let before = uploads.len();
         uploads.retain(|_, upload| upload.deadline > now);
         before - uploads.len()
@@ -2055,10 +1978,7 @@ impl RuntimeCoordinator {
         now: chrono::DateTime<chrono::Local>,
     ) -> Result<Vec<RootSessionId>, RuntimeCoordinatorError> {
         self.ensure_admitting()?;
-        let due = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let due = lock_unpoisoned(&self.repository)
             .schedules()?
             .into_iter()
             .filter(|schedule| schedule.state == "active" && schedule.next_run_at <= now)
@@ -2082,18 +2002,22 @@ impl RuntimeCoordinator {
             if !missed.is_empty() {
                 if schedule.definition.policy.missed_run_policy == MissedRunPolicy::Skip {
                     for (missed_at, next) in missed {
-                        self.repository
-                            .lock()
-                            .expect("runtime repository mutex poisoned")
-                            .skip_schedule_occurrence(&schedule.id, missed_at, next, "missed")?;
+                        lock_unpoisoned(&self.repository).skip_schedule_occurrence(
+                            &schedule.id,
+                            missed_at,
+                            next,
+                            "missed",
+                        )?;
                     }
                     continue;
                 }
                 for (missed_at, next) in missed.iter().take(missed.len().saturating_sub(1)) {
-                    self.repository
-                        .lock()
-                        .expect("runtime repository mutex poisoned")
-                        .skip_schedule_occurrence(&schedule.id, *missed_at, *next, "missed")?;
+                    lock_unpoisoned(&self.repository).skip_schedule_occurrence(
+                        &schedule.id,
+                        *missed_at,
+                        *next,
+                        "missed",
+                    )?;
                 }
                 if let Some((latest, _)) = missed.last() {
                     due_at = *latest;
@@ -2115,23 +2039,17 @@ impl RuntimeCoordinator {
                 .expect("new root task exists")
                 .active_attempt()
                 .clone();
-            let result = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
-                .evaluate_schedule_occurrence(
-                    &schedule.id,
-                    due_at,
-                    next_run_at,
-                    &session,
-                    &root_id,
-                    &root_attempt.id,
-                    &schedule.definition,
-                )?;
+            let result = lock_unpoisoned(&self.repository).evaluate_schedule_occurrence(
+                &schedule.id,
+                due_at,
+                next_run_at,
+                &session,
+                &root_id,
+                &root_attempt.id,
+                &schedule.definition,
+            )?;
             if result == ScheduleOccurrenceResult::Fired {
-                self.supervisors
-                    .lock()
-                    .expect("runtime supervisor mutex poisoned")
+                lock_unpoisoned(&self.supervisors)
                     .insert(session.clone(), Arc::new(AsyncMutex::new(supervisor)));
                 sessions.push(session);
             }
@@ -2191,17 +2109,13 @@ impl RuntimeCoordinator {
         // a tree nobody can reclaim.
         let session_root = self.session_root(session).await?;
         let admission_owner = {
-            let clients = self.clients.lock().expect("runtime clients mutex poisoned");
+            let clients = lock_unpoisoned(&self.clients);
             clients
                 .root_is_open(&session_root.to_string(), &self.generation)
                 .map_err(RuntimeCoordinatorError::AdmissionClosed)?;
             clients.owner_of(&session_root.to_string())
         };
-        if self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .queued_task_count()?
+        if lock_unpoisoned(&self.repository).queued_task_count()?
             >= Self::DEFAULT_GLOBAL_QUEUED_SUBAGENTS
         {
             return Err(RuntimeCoordinatorError::QueueCapacityExceeded);
@@ -2218,21 +2132,13 @@ impl RuntimeCoordinator {
         // An unknown parent must keep reporting `ParentNotFound` (not a bare SQL
         // "no rows" surfacing as `internal`), so a missing row simply falls
         // through to the supervisor, which owns that verdict.
-        let parent_state = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .task_state(parent);
+        let parent_state = lock_unpoisoned(&self.repository).task_state(parent);
         // The role decides whether the historical state is an admission verdict:
         // for a `SessionContainer` it is history, for an `Execution` it is final.
         // The lookup is read inside the same pre-check so a container that is
         // merely stale is not refused, while an unknown/missing role falls
         // through to the supervisor's authoritative check.
-        let parent_role = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .task_role(parent);
+        let parent_role = lock_unpoisoned(&self.repository).task_role(parent);
         if let Ok(parent_state) = parent_state
             && let Some(state) = TaskState::from_state_label(&parent_state)
             && !matches!(parent_role, Ok(TaskRole::SessionContainer))
@@ -2247,10 +2153,7 @@ impl RuntimeCoordinator {
         // so the pre-check reads it beside the role rather than trusting the
         // supervisor's in-memory copy, which a restart rebuilds from this row.
         if matches!(parent_role, Ok(TaskRole::SessionContainer))
-            && self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
+            && lock_unpoisoned(&self.repository)
                 .session_container(parent)
                 .ok()
                 .flatten()
@@ -2303,9 +2206,7 @@ impl RuntimeCoordinator {
         // value lands in the same INSERT as the row: there is no intermediate
         // state in which the task exists but its marker does not.
         let thread_id = thread_id.or_else(|| {
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
+            lock_unpoisoned(&self.repository)
                 .task_thread_id(parent)
                 .ok()
                 .flatten()
@@ -2330,10 +2231,7 @@ impl RuntimeCoordinator {
         // rides in the same INSERT) is deliberate here: threading the column
         // through the INSERT would touch every call site for a window that needs a
         // crash between two adjacent statements.
-        let parent_extra = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let parent_extra = lock_unpoisoned(&self.repository)
             .task_extra_roots(parent)
             .unwrap_or_default();
         let child_extra = resolve_extra_roots(None, Some(&parent_extra));
@@ -2415,9 +2313,7 @@ impl RuntimeCoordinator {
                     })
                 },
                 |stamp| -> Result<(), crate::repository::RepositoryError> {
-                    self.repository
-                        .lock()
-                        .expect("runtime repository mutex poisoned")
+                    lock_unpoisoned(&self.repository)
                         .create_child_task_with_attempt_and_objective(
                             &stamp.task,
                             session,
@@ -2483,20 +2379,14 @@ impl RuntimeCoordinator {
         // Parked until `start_worker` hands it to the factory wrapper. A child that
         // is never started keeps the permit, which keeps the slot visible as
         // starting -- and therefore cancellable by a release.
-        self.foreground_starting
-            .lock()
-            .expect("foreground starting permit mutex poisoned")
-            .insert(child.clone(), starting);
+        lock_unpoisoned(&self.foreground_starting).insert(child.clone(), starting);
         // Persisted beside the row above: an inherited set that lived only in
         // memory would be lost on restart while the row survived, and the two
         // would silently disagree. Skipped when empty so a no-roots spawn
         // issues no statement beyond the pre-change ones (the row's column is
         // already NULL by default) — the baseline stays literally untouched.
         if !child_extra.is_empty() {
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
-                .set_task_extra_roots(&child, &child_extra)?;
+            lock_unpoisoned(&self.repository).set_task_extra_roots(&child, &child_extra)?;
         }
         // Auto-registration: the parent prepares the directory (`git worktree
         // add`) and hands over its path; the daemon only records that position.
@@ -2592,12 +2482,7 @@ impl RuntimeCoordinator {
         self.ensure_admitting()?;
         let supervisor_handle = self.supervisor(session)?;
         let mut supervisor = supervisor_handle.lock().await;
-        let recovery_boundary = self
-            .recovery_contexts
-            .lock()
-            .expect("runtime recovery context mutex poisoned")
-            .get(task)
-            .cloned();
+        let recovery_boundary = lock_unpoisoned(&self.recovery_contexts).get(task).cloned();
         if recovery_boundary
             .as_ref()
             .is_some_and(|context| !context.recovery_gated && !context.recovery_attested)
@@ -2639,16 +2524,13 @@ impl RuntimeCoordinator {
                     "error": error.to_string(),
                 }))
                 .expect("workspace failure evidence is serializable");
-                self.repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned")
-                    .transition_task_and_attempt_with_terminal(
-                        task,
-                        &attempt,
-                        "failed",
-                        RuntimeEvent::TaskFailed,
-                        &evidence,
-                    )?;
+                lock_unpoisoned(&self.repository).transition_task_and_attempt_with_terminal(
+                    task,
+                    &attempt,
+                    "failed",
+                    RuntimeEvent::TaskFailed,
+                    &evidence,
+                )?;
                 // The failed row was written above, but the in-memory task is
                 // still non-terminal: this reduce is what fails it, and it is
                 // exactly that transition which can fire the parent-terminal
@@ -2674,21 +2556,10 @@ impl RuntimeCoordinator {
                 .parent_id
                 .clone()
                 .unwrap_or_else(|| task.clone());
-            let already_admitted = self
-                .resident_leases
-                .lock()
-                .expect("runtime resident lease mutex poisoned")
-                .contains_key(task);
+            let already_admitted = lock_unpoisoned(&self.resident_leases).contains_key(task);
             if !already_admitted {
-                let already_waiting = self
-                    .resident_waiting
-                    .lock()
-                    .expect("runtime resident wait mutex poisoned")
-                    .contains(task);
-                let mut coordinator = self
-                    .resource_coordinator
-                    .lock()
-                    .expect("resource coordinator mutex poisoned");
+                let already_waiting = lock_unpoisoned(&self.resident_waiting).contains(task);
+                let mut coordinator = lock_unpoisoned(&self.resource_coordinator);
                 if !already_waiting {
                     coordinator.enqueue_with_priority_for_parent_at(
                         session.clone(),
@@ -2704,10 +2575,7 @@ impl RuntimeCoordinator {
                         AdmissionPriority::Normal,
                         Utc::now(),
                     );
-                    self.resident_waiting
-                        .lock()
-                        .expect("runtime resident wait mutex poisoned")
-                        .insert(task.clone());
+                    lock_unpoisoned(&self.resident_waiting).insert(task.clone());
                 }
                 // Safe point: a save that landed while this task waited is
                 // visible here, and one that lands after this grant must not
@@ -2720,18 +2588,10 @@ impl RuntimeCoordinator {
                     return Err(RuntimeCoordinatorError::ResidentCapacityExhausted);
                 };
                 let admitted_task = lease.task_id.clone();
-                self.resident_waiting
-                    .lock()
-                    .expect("runtime resident wait mutex poisoned")
-                    .remove(&admitted_task);
-                self.resident_leases
-                    .lock()
-                    .expect("runtime resident lease mutex poisoned")
+                lock_unpoisoned(&self.resident_waiting).remove(&admitted_task);
+                lock_unpoisoned(&self.resident_leases)
                     .insert(admitted_task.clone(), lease.lease_id);
-                self.resident_tasks
-                    .lock()
-                    .expect("runtime resident task mutex poisoned")
-                    .insert(admitted_task.clone());
+                lock_unpoisoned(&self.resident_tasks).insert(admitted_task.clone());
                 drop(coordinator);
                 if let Err(error) = self.persist_resident_cursor() {
                     self.release_resident_lease(&admitted_task);
@@ -2753,14 +2613,12 @@ impl RuntimeCoordinator {
                 context: gate.worker_context(),
             }) {
                 WorkerRecoveryPreflightResult::Attested(attestation) => {
-                    self.repository
-                        .lock()
-                        .expect("runtime repository mutex poisoned")
-                        .attest_recovery_gate(task, &attempt, &attestation)?;
-                    self.recovery_contexts
-                        .lock()
-                        .expect("runtime recovery context mutex poisoned")
-                        .remove(task);
+                    lock_unpoisoned(&self.repository).attest_recovery_gate(
+                        task,
+                        &attempt,
+                        &attestation,
+                    )?;
+                    lock_unpoisoned(&self.recovery_contexts).remove(task);
                 }
                 WorkerRecoveryPreflightResult::Conflict(reason) => {
                     let affected = supervisor
@@ -2771,16 +2629,13 @@ impl RuntimeCoordinator {
                         "evidence": reason,
                     }))
                     .expect("recovery conflict payload is serializable");
-                    self.repository
-                        .lock()
-                        .expect("runtime repository mutex poisoned")
-                        .transition_task_and_attempt_with_terminal(
-                            task,
-                            &attempt,
-                            "blocked",
-                            RuntimeEvent::TaskBlocked,
-                            &evidence,
-                        )?;
+                    lock_unpoisoned(&self.repository).transition_task_and_attempt_with_terminal(
+                        task,
+                        &attempt,
+                        "blocked",
+                        RuntimeEvent::TaskBlocked,
+                        &evidence,
+                    )?;
                     // The durable row above covers `task` itself. Reducing the
                     // conflict also settled the task in memory (`Blocked` is a
                     // settled terminal), which cascaded its live descendants.
@@ -2792,10 +2647,7 @@ impl RuntimeCoordinator {
                     // attempt and defeat the guarded write.
                     let victims = affected.into_iter().filter(|id| id != task).collect();
                     self.persist_cascaded_tasks(victims)?;
-                    self.recovery_contexts
-                        .lock()
-                        .expect("runtime recovery context mutex poisoned")
-                        .remove(task);
+                    lock_unpoisoned(&self.recovery_contexts).remove(task);
                     if is_subagent {
                         self.release_resident_lease(task);
                     }
@@ -2826,9 +2678,7 @@ impl RuntimeCoordinator {
             recovery_context.workspace_lease_id = Some(format!("workspace:{workspace}"));
         }
         let admission = {
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
+            lock_unpoisoned(&self.repository)
                 .transition_task_and_attempt_with_recovery_context_and_resident_lease(
                     task,
                     &attempt,
@@ -2844,10 +2694,7 @@ impl RuntimeCoordinator {
             }
             return Err(RuntimeCoordinatorError::Repository(error));
         }
-        self.recovery_contexts
-            .lock()
-            .expect("runtime recovery context mutex poisoned")
-            .remove(task);
+        lock_unpoisoned(&self.recovery_contexts).remove(task);
         let provider_turn_gate = self
             .provider_turn_admissions
             .as_ref()
@@ -2884,23 +2731,14 @@ impl RuntimeCoordinator {
         // slot's cancellation token on the worker it starts, and settles the slot on
         // failure or cancellation. Without the wrapper a release could cancel a slot
         // whose `Start` frame had already been sent.
-        let permit = match self
-            .foreground_starting
-            .lock()
-            .expect("foreground starting permit mutex poisoned")
-            .remove(task)
-        {
+        let permit = match lock_unpoisoned(&self.foreground_starting).remove(task) {
             Some(permit) => permit,
             // A root task is created by its supervisor rather than by a spawn, so it
             // has no commit to ride on. It still gets a slot: otherwise the first
             // execution of a session would be the one a release cannot see.
             None => {
                 let root = supervisor.root_task_id().to_string();
-                let owner = self
-                    .clients
-                    .lock()
-                    .expect("runtime clients mutex poisoned")
-                    .owner_of(&root);
+                let owner = lock_unpoisoned(&self.clients).owner_of(&root);
                 self.foreground_commit_gate
                     .begin_root_start(task.clone(), root, owner)
             }
@@ -2922,16 +2760,13 @@ impl RuntimeCoordinator {
                 "error": message,
             }))
             .expect("worker start failure payload is serializable");
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
-                .transition_task_and_attempt_with_terminal(
-                    task,
-                    &attempt,
-                    "failed",
-                    RuntimeEvent::TaskFailed,
-                    &terminal,
-                )?;
+            lock_unpoisoned(&self.repository).transition_task_and_attempt_with_terminal(
+                task,
+                &attempt,
+                "failed",
+                RuntimeEvent::TaskFailed,
+                &terminal,
+            )?;
             // The factory failure cascaded every live descendant of `task` in
             // memory. `reconcile` skips tasks already terminal, so no event will
             // ever report them again: persist each victim from the id list the
@@ -2950,9 +2785,7 @@ impl RuntimeCoordinator {
         &self,
         session: &RootSessionId,
     ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
-        self.application_root_workspace_services
-            .lock()
-            .expect("runtime application root workspace service mutex poisoned")
+        lock_unpoisoned(&self.application_root_workspace_services)
             .get(session)
             .cloned()
             .or_else(|| self.workspace_service.clone())
@@ -2970,10 +2803,7 @@ impl RuntimeCoordinator {
         task: &TaskId,
     ) -> Result<Option<std::path::PathBuf>, RuntimeCoordinatorError> {
         let session = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             repository
                 .task_detail(task)?
                 .session_id
@@ -2982,12 +2812,7 @@ impl RuntimeCoordinator {
         let Ok(session) = session else {
             return Ok(None);
         };
-        let supervisor = self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
-            .get(&session)
-            .cloned();
+        let supervisor = lock_unpoisoned(&self.supervisors).get(&session).cloned();
         let Some(supervisor) = supervisor else {
             return Ok(None);
         };
@@ -3066,19 +2891,12 @@ impl RuntimeCoordinator {
 
     /// Remembers where a task runs for this process's lifetime.
     fn remember_task_position(&self, task: &TaskId, workspace: &WorkerWorkspace) {
-        self.task_positions
-            .lock()
-            .expect("runtime task positions mutex poisoned")
-            .insert(task.clone(), workspace.clone());
+        lock_unpoisoned(&self.task_positions).insert(task.clone(), workspace.clone());
     }
 
     /// The position a task was last given in this process, if any.
     fn remembered_task_position(&self, task: &TaskId) -> Option<WorkerWorkspace> {
-        self.task_positions
-            .lock()
-            .expect("runtime task positions mutex poisoned")
-            .get(task)
-            .cloned()
+        lock_unpoisoned(&self.task_positions).get(task).cloned()
     }
 
     pub async fn retry_task(
@@ -3094,10 +2912,7 @@ impl RuntimeCoordinator {
             .retry_task(task)
             .map_err(RuntimeCoordinatorError::Supervisor)?;
         {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             repository.activate_successor_attempt(
                 task,
                 &attempt.id,
@@ -3110,6 +2925,261 @@ impl RuntimeCoordinator {
             self.start_worker(session, task).await?;
         }
         Ok(())
+    }
+
+    /// Resumes the children a daemon restart interrupted, once, at boot.
+    ///
+    /// The startup sweep parks every interrupted execution in
+    /// `recovery_required`, which is terminal: nothing schedules it again, so
+    /// without this it sits there forever and its parent waits on a child that
+    /// can never answer. There are two honest outcomes and this applies whichever
+    /// one is true:
+    ///
+    /// * the factory can run work, so the child is resumed and gets a fresh
+    ///   attempt -- the delegation the user asked for continues by itself;
+    /// * it cannot (or resuming fails), so the child is failed with a reason that
+    ///   says *why*, which is the only form `wait_agent` / `inspect_agent` can
+    ///   act on. A parked task that never reports is a hang, not a status.
+    ///
+    /// Supervisor state, not supervisor objects, is the source of truth here:
+    /// boot has no supervisors yet (they are hydrated lazily when a host
+    /// re-attaches), so the interrupted set has to come from the store.
+    ///
+    /// Managed roots are skipped. Their admission is closed at boot and only a
+    /// fresh authorization reopens it, so a project connection that comes back
+    /// will re-attach; treating every heartbeat as "interrupted" would churn
+    /// conversations that are merely idle.
+    ///
+    /// Never fails: this runs during startup, and refusing to boot because one
+    /// child could not be tidied would be a worse outcome than a daemon that
+    /// starts and reports what it could not recover.
+    pub async fn auto_recover_interrupted_children(&self) {
+        let interrupted = match lock_unpoisoned(&self.repository).interrupted_children() {
+            Ok(interrupted) => interrupted,
+            Err(error) => {
+                tracing::warn!(%error, "could not list interrupted subagents at startup");
+                return;
+            }
+        };
+        if interrupted.is_empty() {
+            return;
+        }
+        let resumable = self.factory.is_available();
+        let mut resumed = 0usize;
+        let mut failed = 0usize;
+        for (session, task) in interrupted {
+            // A resumed child is only worth starting under a supervisor that
+            // exists; boot has none, so one is hydrated on demand. A factory that
+            // cannot run work fails instead of instantiating a supervisor no
+            // worker will ever be attached to.
+            if resumable && self.ensure_attached_supervisor(&session).await {
+                match self.resume_task(&session, &task).await {
+                    Ok(()) => {
+                        resumed += 1;
+                        tracing::info!(%task, %session, "resumed an interrupted subagent after restart");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %task,
+                            %session,
+                            %error,
+                            "an interrupted subagent could not be resumed; failing it instead"
+                        );
+                    }
+                }
+            }
+            if self.fail_interrupted_child(&session, &task).await {
+                failed += 1;
+            }
+        }
+        if resumed > 0 || failed > 0 {
+            tracing::info!(
+                resumed,
+                failed,
+                "startup recovery settled interrupted subagents"
+            );
+        }
+    }
+
+    /// Hydrates the supervisor for `session` from the store, if it is not there yet.
+    ///
+    /// Returns whether the session now has one. The supervisor a boot-time resume
+    /// needs is the same one a host re-attach builds, so this deliberately routes
+    /// through the one hydration path rather than constructing a second, subtly
+    /// different supervisor for recovery, and restores the project workspace
+    /// service and extra roots recorded on the attachment.
+    async fn ensure_attached_supervisor(&self, session: &RootSessionId) -> bool {
+        if lock_unpoisoned(&self.supervisors).contains_key(session) {
+            return true;
+        }
+        let attachment =
+            lock_unpoisoned(&self.repository).application_root_attachment_for_session(session);
+        let Ok(Some(attachment)) = attachment else {
+            return false;
+        };
+        if let Some(workspace_root) = attachment.workspace_root.as_deref()
+            && let Some(service) = self
+                .factory
+                .workspace_service_for_project(Path::new(workspace_root))
+        {
+            if let Ok(workspace) = service.read_only_workspace(None, &attachment.root_task_id) {
+                self.remember_task_position(&attachment.root_task_id, &workspace);
+            }
+            lock_unpoisoned(&self.application_root_workspace_services)
+                .insert(attachment.root_session_id.clone(), service);
+        }
+        if self
+            .ensure_application_root_supervisor(&attachment)
+            .is_err()
+        {
+            return false;
+        }
+        let recorded_roots =
+            lock_unpoisoned(&self.repository).task_extra_roots(&attachment.root_task_id);
+        if let Ok(recorded_roots) = recorded_roots
+            && !recorded_roots.is_empty()
+            && let Ok(supervisor) = self.supervisor(&attachment.root_session_id)
+        {
+            supervisor.lock().await.set_extra_roots(
+                &attachment.root_task_id,
+                recorded_roots.iter().map(PathBuf::from).collect(),
+            );
+        }
+        true
+    }
+
+    /// Fails one interrupted child with a reason that names the restart, and
+    /// persists both the task and its active attempt.
+    ///
+    /// `RecoveryRequired` has no outgoing edge in the state machine -- it is a
+    /// parked, resumable state, and parking is the whole contract. So there is no
+    /// "fail it in place" shortcut: the only legal route back to a settled state is
+    /// `RecoveryRequired -> Queued -> Running -> Failed`, i.e. a successor attempt
+    /// that is admitted and then dies at once. When a preceding `resume_task`
+    /// already created that successor attempt and moved the task to `Queued` before
+    /// failing to start a worker (for instance, resident capacity exhaustion), this
+    /// finishes failing that successor attempt directly instead of calling
+    /// `retry_task` a second time.
+    ///
+    /// Every step is mirrored in memory and in the repository, in the same order
+    /// `resume_task` uses, so a reduce error can never leave the daemon holding a
+    /// state the row disagrees with.
+    async fn fail_interrupted_child(&self, session: &RootSessionId, task: &TaskId) -> bool {
+        if !self.ensure_attached_supervisor(session).await {
+            // Nothing can be said about a task whose session no longer hydrates;
+            // the orphan sweep is the path that owns those rows.
+            tracing::warn!(
+                %task,
+                %session,
+                "an interrupted subagent belongs to a session that no longer hydrates; leaving it to the orphan sweep"
+            );
+            return false;
+        }
+        let Ok(supervisor) = self.supervisor(session) else {
+            return false;
+        };
+        let mut supervisor = supervisor.lock().await;
+        let Some(existing) = supervisor.task(task) else {
+            return false;
+        };
+        let (attempt_id, needs_start) = match existing.state() {
+            TaskState::RecoveryRequired(_) => {
+                // Step 1: park -> queued, with a fresh attempt. This is the reducer's
+                // own retry path, so the in-memory task and the successor id stay in
+                // step.
+                let Ok(successor) = supervisor.retry_task(task) else {
+                    return false;
+                };
+                if lock_unpoisoned(&self.repository)
+                    .activate_successor_attempt(
+                        task,
+                        &successor.id,
+                        successor.number,
+                        "queued",
+                        RuntimeEvent::TaskQueued,
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+                (successor.id, true)
+            }
+            TaskState::Queued => {
+                // `resume_task` already activated a successor attempt and parked the
+                // row in `recovery_gated`/`queued` before `start_worker` failed
+                // without settling the task (e.g. resident capacity exhausted). Fail
+                // that active attempt directly instead of trying to retry a non-terminal
+                // task.
+                (existing.active_attempt_id().clone(), true)
+            }
+            TaskState::Running => (existing.active_attempt_id().clone(), false),
+            _ => {
+                // Already settled into another terminal state (e.g. `start_worker`
+                // failed the task itself when the factory returned a startup error).
+                return false;
+            }
+        };
+        // Step 2: queued -> running. `start_task` is the same admission a scheduled
+        // worker gets; nothing starts a real worker here, the attempt is only being
+        // advanced far enough to carry a terminal failure.
+        if needs_start && supervisor.start_task(task).is_err() {
+            return false;
+        }
+        let evidence = match serde_json::to_string(&serde_json::json!({
+            "reason": "interrupted_by_restart",
+            "error": INTERRUPTED_CHILD_MESSAGE,
+        })) {
+            Ok(evidence) => evidence,
+            Err(_) => return false,
+        };
+        // Step 3: commit the failure on the active attempt. Leases the
+        // interrupted attempt still held are released by this same transaction,
+        // which is what stops a dead child from pinning a workspace.
+        let committed = lock_unpoisoned(&self.repository)
+            .transition_task_and_attempt_with_terminal(
+                task,
+                &attempt_id,
+                "failed",
+                RuntimeEvent::TaskFailed,
+                &evidence,
+            );
+        // In memory the task is still `Running`, so the reducer will accept the
+        // failure. Doing this even when the commit above reported an error keeps
+        // the daemon's view terminal: a child reported as failed in memory while
+        // its row still says queued is recoverable on the next open, whereas a
+        // child left `Running` in memory with no worker is a hang.
+        let cascaded = supervisor
+            .fail_task(task, INTERRUPTED_CHILD_MESSAGE)
+            .unwrap_or_default();
+        let victims: Vec<TaskId> = cascaded.into_iter().filter(|id| id != task).collect();
+        drop(supervisor);
+        lock_unpoisoned(&self.recovery_contexts).remove(task);
+        if committed.is_err() {
+            // The successor guard could not match (a concurrent writer moved the
+            // row), so force the label without the attempt guard. Losing the exact
+            // attempt row is acceptable; leaving the task non-terminal is not.
+            let forced = lock_unpoisoned(&self.repository).transition_task(
+                task,
+                "failed",
+                RuntimeEvent::TaskFailed,
+            );
+            if forced.is_err() {
+                tracing::warn!(
+                    %task,
+                    %session,
+                    "could not persist the failure of an interrupted subagent"
+                );
+                return false;
+            }
+        }
+        let _ = self.persist_cascaded_tasks(victims);
+        tracing::info!(
+            %task,
+            %session,
+            "failed an interrupted subagent that could not be resumed after restart"
+        );
+        true
     }
 
     /// Applies a durable watchdog terminal decision and stops the corresponding
@@ -3128,11 +3198,12 @@ impl RuntimeCoordinator {
             .ok_or_else(|| RuntimeCoordinatorError::Supervisor("task does not exist".into()))?
             .active_attempt_id()
             .clone();
-        let outcome = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .record_watchdog_terminal_with_policy(task, &attempt, terminal.clone(), &evidence)?;
+        let outcome = lock_unpoisoned(&self.repository).record_watchdog_terminal_with_policy(
+            task,
+            &attempt,
+            terminal.clone(),
+            &evidence,
+        )?;
         match outcome {
             crate::repository::WatchdogTerminalOutcome::Committed { .. } => {}
             crate::repository::WatchdogTerminalOutcome::StaleSnapshot => return Ok(false),
@@ -3202,11 +3273,7 @@ impl RuntimeCoordinator {
     ) -> Result<usize, RuntimeCoordinatorError> {
         // 只有「取快照列表」失败才算整轮失败；单条快照处理失败必须隔离，
         // 否则一个未 hydrate 的会话会让它后面所有 attempt 都逃过判定。
-        let watchdogs = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .active_attempt_watchdogs()?;
+        let watchdogs = lock_unpoisoned(&self.repository).active_attempt_watchdogs()?;
         let mut terminal_count = 0;
 
         for watchdog in watchdogs {
@@ -3283,10 +3350,7 @@ impl RuntimeCoordinator {
             // Scoped so the repository guard is provably gone before the wait
             // below: the wait yields, and holding a blocking mutex across it
             // would stall every other session's reconcile.
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             let mut awaiting_stop = Vec::new();
             for (task, attempt) in cancelled_attempts {
                 repository.transition_task_and_attempt_with_terminal(
@@ -3333,11 +3397,7 @@ impl RuntimeCoordinator {
         &self,
         thread_id: &str,
     ) -> Result<Vec<TaskId>, RuntimeCoordinatorError> {
-        Ok(self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .active_children_for_thread(thread_id)?)
+        Ok(lock_unpoisoned(&self.repository).active_children_for_thread(thread_id)?)
     }
 
     /// Cancels every live child a conversation owns, leaving its directory
@@ -3352,11 +3412,7 @@ impl RuntimeCoordinator {
         session: &RootSessionId,
         thread_id: &str,
     ) -> Result<Vec<TaskId>, RuntimeCoordinatorError> {
-        let targets = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .active_children_for_thread(thread_id)?;
+        let targets = lock_unpoisoned(&self.repository).active_children_for_thread(thread_id)?;
         for task in &targets {
             self.cancel_task(session, task, true).await?;
         }
@@ -3374,10 +3430,7 @@ impl RuntimeCoordinator {
             .await
             .pause_task(task, PauseReason("paused by user".into()))
             .map_err(RuntimeCoordinatorError::Supervisor)?;
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .append_event(task, RuntimeEvent::TaskPauseRequested)?;
+        lock_unpoisoned(&self.repository).append_event(task, RuntimeEvent::TaskPauseRequested)?;
         Ok(())
     }
 
@@ -3388,10 +3441,7 @@ impl RuntimeCoordinator {
     ) -> Result<(), RuntimeCoordinatorError> {
         self.ensure_admitting()?;
         let supervisor = self.supervisor(session)?;
-        let already_prepared = self
-            .recovery_contexts
-            .lock()
-            .expect("runtime recovery context mutex poisoned")
+        let already_prepared = lock_unpoisoned(&self.recovery_contexts)
             .get(task)
             .is_some_and(|context| context.recovery_gated || context.recovery_attested);
         let recovery_attempt = {
@@ -3415,10 +3465,7 @@ impl RuntimeCoordinator {
             }
         };
         {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             if let Some(attempt) = recovery_attempt {
                 repository.activate_successor_attempt(
                     task,
@@ -3427,9 +3474,7 @@ impl RuntimeCoordinator {
                     "recovery_gated",
                     RuntimeEvent::TaskQueued,
                 )?;
-                self.recovery_contexts
-                    .lock()
-                    .expect("runtime recovery context mutex poisoned")
+                lock_unpoisoned(&self.recovery_contexts)
                     .entry(task.clone())
                     .or_default()
                     .recovery_gated = true;
@@ -3467,10 +3512,12 @@ impl RuntimeCoordinator {
                 "permission requests require a running task".into(),
             ));
         }
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .request_permission(task, &attempt, &request, payload_json)?;
+        lock_unpoisoned(&self.repository).request_permission(
+            task,
+            &attempt,
+            &request,
+            payload_json,
+        )?;
         supervisor
             .request_permission(task, request)
             .map_err(RuntimeCoordinatorError::Supervisor)?;
@@ -3485,10 +3532,7 @@ impl RuntimeCoordinator {
         decision: PermissionDecision,
     ) -> Result<(), RuntimeCoordinatorError> {
         let (task, session) = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             let task = repository.pending_permission_task(request)?;
             let session = repository
                 .task_detail(&task)?
@@ -3513,14 +3557,11 @@ impl RuntimeCoordinator {
         }
         // Unix-domain IPC peer authentication establishes this local principal;
         // control clients never get to choose an arbitrary task identity.
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .resolve_permission(
-                request,
-                decision.clone(),
-                r#"{"kind":"local_user","source":"daemon"}"#,
-            )?;
+        lock_unpoisoned(&self.repository).resolve_permission(
+            request,
+            decision.clone(),
+            r#"{"kind":"local_user","source":"daemon"}"#,
+        )?;
         supervisor
             .resolve_permission(&task, request.clone(), decision.clone())
             .map_err(RuntimeCoordinatorError::Supervisor)?;
@@ -3546,10 +3587,7 @@ impl RuntimeCoordinator {
             let Some(workdir) = self.supervisor_workdir_for(task)? else {
                 return Ok(None);
             };
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             let detail = repository.task_detail(task)?;
             let Ok(delivery) = serde_json::from_str::<DeliveryReport>(&detail.delivery_json) else {
                 return Ok(None);
@@ -3607,10 +3645,7 @@ impl RuntimeCoordinator {
         supervisor
             .send_user_message(sender, recipient.clone(), message.clone())
             .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .record_user_message(sender, &recipient, &message)?;
+        lock_unpoisoned(&self.repository).record_user_message(sender, &recipient, &message)?;
         Ok(())
     }
 
@@ -3634,10 +3669,7 @@ impl RuntimeCoordinator {
         supervisor
             .can_send_worker_message(sender, worker_capability, &recipient)
             .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .record_user_message(sender, &recipient, &message)?;
+        lock_unpoisoned(&self.repository).record_user_message(sender, &recipient, &message)?;
         supervisor
             .send_worker_message(sender, worker_capability, recipient, message)
             .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
@@ -3656,10 +3688,7 @@ impl RuntimeCoordinator {
                 "message must be non-empty".into(),
             ));
         }
-        let session_id = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let session_id = lock_unpoisoned(&self.repository)
             .task_detail(recipient)?
             .session_id;
         let session = session_id.parse().map_err(|_| {
@@ -3671,10 +3700,11 @@ impl RuntimeCoordinator {
             .can_accept_user_override(recipient)
             .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         let message_id = MessageId::new();
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .record_user_override_message_with_id(&message_id, recipient, &message)?;
+        lock_unpoisoned(&self.repository).record_user_override_message_with_id(
+            &message_id,
+            recipient,
+            &message,
+        )?;
         supervisor
             .send_user_override_with_id(message_id, recipient.clone(), message)
             .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
@@ -3743,10 +3773,7 @@ impl RuntimeCoordinator {
         caller: &TaskId,
         capability: &str,
     ) -> Result<bool, RuntimeCoordinatorError> {
-        let role = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let role = lock_unpoisoned(&self.repository)
             .task_role(caller)
             .or_else(|error| match error {
                 crate::repository::RepositoryError::TaskNotFound { .. } => Ok(TaskRole::Execution),
@@ -3784,9 +3811,7 @@ impl RuntimeCoordinator {
                 "task is not a descendant of the caller".into(),
             ));
         }
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        lock_unpoisoned(&self.repository)
             .task_detail(target)
             .map_err(RuntimeCoordinatorError::from)
     }
@@ -3876,10 +3901,7 @@ impl RuntimeCoordinator {
         // wait would hold its lease until some unrelated event triggered another
         // pass.
         self.release_confirmed_stops();
-        let supervisors = self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        let supervisors = lock_unpoisoned(&self.supervisors)
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -3983,10 +4005,7 @@ impl RuntimeCoordinator {
             consumed_overrides.extend(supervisor.pending_user_override_acks().iter().cloned());
         }
         for (task_id, update) in watchdog_updates {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             let attempt = repository.active_attempt_id(&task_id)?;
             let (
                 turn_delta,
@@ -4038,10 +4057,7 @@ impl RuntimeCoordinator {
             )?;
         }
         for (task_id, message_id) in &consumed_overrides {
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
-                .mark_user_override_consumed(task_id, message_id)?;
+            lock_unpoisoned(&self.repository).mark_user_override_consumed(task_id, message_id)?;
             for supervisor in &supervisors {
                 supervisor
                     .lock()
@@ -4059,10 +4075,7 @@ impl RuntimeCoordinator {
         // running.
         let mut awaiting_stop: Vec<TaskId> = Vec::new();
         for (task_id, attempt, delivery) in deliveries {
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
-                .record_delivery(&task_id, &attempt, &delivery)?;
+            lock_unpoisoned(&self.repository).record_delivery(&task_id, &attempt, &delivery)?;
             let confirmed = confirmations
                 .get(&task_id)
                 .is_some_and(StopConfirmation::is_stopped);
@@ -4079,10 +4092,7 @@ impl RuntimeCoordinator {
             }
         }
         for (task_id, attempt, state, event, terminal_json) in updates {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             if let Some(terminal_json) = terminal_json {
                 repository.transition_task_and_attempt_with_terminal(
                     &task_id,
@@ -4143,10 +4153,7 @@ impl RuntimeCoordinator {
         if facts.is_empty() {
             return Ok(());
         }
-        let mut repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let mut repository = lock_unpoisoned(&self.repository);
         for (task_id, fact) in facts {
             let payload = serde_json::to_string(&fact).map_err(RepositoryError::from)?;
             repository.append_trace(&task_id, trace_fact_kind(&fact), &payload)?;
@@ -4168,11 +4175,7 @@ impl RuntimeCoordinator {
     }
 
     pub fn task_state(&self, task: &TaskId) -> Result<String, RuntimeCoordinatorError> {
-        Ok(self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .task_state(task)?)
+        Ok(lock_unpoisoned(&self.repository).task_state(task)?)
     }
 
     pub async fn mailbox_snapshot(
@@ -4196,14 +4199,8 @@ impl RuntimeCoordinator {
         // The ownership table has to agree with the coordinator's own flag. A
         // project-level drain that left `authorize` answering "yes" would admit new
         // roots into a runtime that is already going away.
-        self.clients
-            .lock()
-            .expect("runtime clients mutex poisoned")
-            .begin_global_drain();
-        let supervisors = self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        lock_unpoisoned(&self.clients).begin_global_drain();
+        let supervisors = lock_unpoisoned(&self.supervisors)
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -4212,10 +4209,7 @@ impl RuntimeCoordinator {
             let supervisor = supervisor.lock().await;
             worker_tasks.extend(supervisor.worker_task_ids().cloned());
         }
-        let mut repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let mut repository = lock_unpoisoned(&self.repository);
         for task in worker_tasks {
             repository.append_event(&task, RuntimeEvent::RuntimeDraining)?;
         }
@@ -4226,10 +4220,7 @@ impl RuntimeCoordinator {
     /// durably announced the transition. Paused snapshots are persisted by
     /// normal worker reconciliation after each worker acknowledges.
     pub async fn request_safe_checkpoints(&self) -> Result<(), RuntimeCoordinatorError> {
-        let supervisors = self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        let supervisors = lock_unpoisoned(&self.supervisors)
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -4243,10 +4234,7 @@ impl RuntimeCoordinator {
                     .map_err(RuntimeCoordinatorError::Supervisor)?,
             );
         }
-        let mut repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let mut repository = lock_unpoisoned(&self.repository);
         for task in requested {
             repository.append_event(&task, RuntimeEvent::TaskPauseRequested)?;
         }
@@ -4257,10 +4245,7 @@ impl RuntimeCoordinator {
     /// workers still held by supervisors are included: acknowledged pauses
     /// have already relinquished their handles and resident permits.
     pub async fn interrupt_unacknowledged_workers(&self) -> Result<(), RuntimeCoordinatorError> {
-        let supervisors = self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        let supervisors = lock_unpoisoned(&self.supervisors)
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -4279,10 +4264,7 @@ impl RuntimeCoordinator {
                 interrupted.push((task, attempt));
             }
         }
-        let mut repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let mut repository = lock_unpoisoned(&self.repository);
         for (task, attempt) in interrupted {
             // The core reducer retains the same active attempt while marking
             // an interruption, so the durable attempt closes with the task.
@@ -4321,10 +4303,7 @@ impl RuntimeCoordinator {
             self.interrupt_unacknowledged_workers().await?;
         }
 
-        let repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let repository = lock_unpoisoned(&self.repository);
         let mut summary = RuntimeStopSummary {
             paused: 0,
             recovery_required: 0,
@@ -4340,10 +4319,7 @@ impl RuntimeCoordinator {
     }
 
     async fn active_worker_task_ids(&self) -> Vec<TaskId> {
-        let supervisors = self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        let supervisors = lock_unpoisoned(&self.supervisors)
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -4385,10 +4361,7 @@ impl RuntimeCoordinator {
                 self.generation
             ));
         }
-        *self
-            .managed_authorizations
-            .lock()
-            .expect("managed authorizations mutex poisoned") = Some(ledger);
+        *lock_unpoisoned(&self.managed_authorizations) = Some(ledger);
         self.refresh_attach_authority();
         Ok(())
     }
@@ -4398,10 +4371,7 @@ impl RuntimeCoordinator {
         &self,
         update: yi_agent_lifecycle::authorization::AuthorizationUpdate,
     ) -> Result<(), String> {
-        let mut guard = self
-            .managed_authorizations
-            .lock()
-            .expect("managed authorizations mutex poisoned");
+        let mut guard = lock_unpoisoned(&self.managed_authorizations);
         let Some(ledger) = guard.as_mut() else {
             return Err("this daemon has no guardian authority to update".to_string());
         };
@@ -4424,10 +4394,7 @@ impl RuntimeCoordinator {
 
     /// Whether this daemon is supervised by a guardian.
     pub fn is_managed(&self) -> bool {
-        self.managed_authorizations
-            .lock()
-            .expect("managed authorizations mutex poisoned")
-            .is_some()
+        lock_unpoisoned(&self.managed_authorizations).is_some()
     }
 
     /// Recomputes the client set the attach gate consults.
@@ -4442,20 +4409,14 @@ impl RuntimeCoordinator {
     /// before any conversation does, while a binding only appears once a conversation
     /// asks for its root, so a gate reading bindings alone refuses every first attach.
     fn refresh_attach_authority(&self) {
-        let managed = self
-            .managed_authorizations
-            .lock()
-            .expect("managed authorizations mutex poisoned");
+        let managed = lock_unpoisoned(&self.managed_authorizations);
         let authority = match managed.as_ref() {
             None => yi_agent_lifecycle::authorization::AttachAuthority::Unmanaged,
             Some(ledger) => yi_agent_lifecycle::authorization::AttachAuthority::Managed(
                 ledger.authorized_clients(),
             ),
         };
-        *self
-            .attach_authority
-            .lock()
-            .expect("attach authority mutex poisoned") = authority;
+        *lock_unpoisoned(&self.attach_authority) = authority;
     }
 
     /// Checks the presented key against the guardian's authority, when managed.
@@ -4491,10 +4452,7 @@ impl RuntimeCoordinator {
         idempotency_key: &str,
         client_run_id: Option<&str>,
     ) -> Result<AttachOwner, RuntimeCoordinatorError> {
-        let managed = self
-            .managed_authorizations
-            .lock()
-            .expect("managed authorizations mutex poisoned");
+        let managed = lock_unpoisoned(&self.managed_authorizations);
         let Some(ledger) = managed.as_ref() else {
             return Ok(AttachOwner::Unmanaged);
         };
@@ -4529,10 +4487,7 @@ impl RuntimeCoordinator {
                 // A `ClientLeased` still in flight looks exactly like a client that
                 // was never authorized, and only the code can tell the client which
                 // one it is -- the daemon strips the message before the wire.
-                let authority = self
-                    .attach_authority
-                    .lock()
-                    .expect("attach authority mutex poisoned");
+                let authority = lock_unpoisoned(&self.attach_authority);
                 authority.admits(client).map_err(|reason| {
                     RuntimeCoordinatorError::AuthorityDenied(format!(
                         "{reason} (project attach for {client})"
@@ -4559,7 +4514,7 @@ impl RuntimeCoordinator {
     ) -> Result<(), RuntimeCoordinatorError> {
         let root = attachment.root_task_id.to_string();
         {
-            let clients = self.clients.lock().expect("runtime clients mutex poisoned");
+            let clients = lock_unpoisoned(&self.clients);
             match clients.owner_of(&root) {
                 None => return Ok(()), // A new daemon generation hydrates below.
                 Some(owner) if owner == client => return Ok(()),
@@ -4619,7 +4574,7 @@ impl RuntimeCoordinator {
         root: &str,
         takeover_authorized: bool,
     ) -> Result<(), RuntimeCoordinatorError> {
-        let mut clients = self.clients.lock().expect("runtime clients mutex poisoned");
+        let mut clients = lock_unpoisoned(&self.clients);
         if takeover_authorized {
             clients
                 .bind_verified_root(client, root, &self.generation)
@@ -4629,10 +4584,7 @@ impl RuntimeCoordinator {
                 .bind_root(client, root, &self.generation)
                 .map_err(RuntimeCoordinatorError::Supervisor)?;
         }
-        let repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let repository = lock_unpoisoned(&self.repository);
         crate::lifecycle::store::record_binding(
             &repository,
             &root.to_string(),
@@ -4648,17 +4600,14 @@ impl RuntimeCoordinator {
         parent_root: &str,
         root: &str,
     ) -> Result<(), RuntimeCoordinatorError> {
-        let mut clients = self.clients.lock().expect("runtime clients mutex poisoned");
+        let mut clients = lock_unpoisoned(&self.clients);
         clients
             .adopt_descendant(parent_root, root, &self.generation)
             .map_err(RuntimeCoordinatorError::Supervisor)?;
         let owner = clients
             .owner_of(root)
             .expect("just-bound root has an owner");
-        let repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let repository = lock_unpoisoned(&self.repository);
         crate::lifecycle::store::record_binding(
             &repository,
             &root.to_string(),
@@ -4688,11 +4637,7 @@ impl RuntimeCoordinator {
         // The root is passed in rather than re-derived: this runs inside the commit
         // gate, and re-deriving it would take the supervisor map lock in the opposite
         // order (gate -> supervisor) from the documented one.
-        let class = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .foreground_class(root)?;
+        let class = lock_unpoisoned(&self.repository).foreground_class(root)?;
         match class {
             crate::foreground::RootExecutionClass::Execution
             | crate::foreground::RootExecutionClass::ForegroundManaged => Ok(()),
@@ -4710,9 +4655,7 @@ impl RuntimeCoordinator {
     }
 
     fn ensure_root_open(&self, root: &str) -> Result<(), RuntimeCoordinatorError> {
-        self.clients
-            .lock()
-            .expect("runtime clients mutex poisoned")
+        lock_unpoisoned(&self.clients)
             .root_is_open(root, &self.generation)
             .map_err(RuntimeCoordinatorError::AdmissionClosed)
     }
@@ -4720,7 +4663,7 @@ impl RuntimeCoordinator {
     /// Refuses a fresh attach (and with it any work) for an owner whose
     /// admission was closed.
     fn ensure_owner_open(&self, owner: &str) -> Result<(), RuntimeCoordinatorError> {
-        let clients = self.clients.lock().expect("runtime clients mutex poisoned");
+        let clients = lock_unpoisoned(&self.clients);
         if clients.is_closed(owner) {
             return Err(RuntimeCoordinatorError::AdmissionClosed(format!(
                 "client {owner} has closed admission"
@@ -4749,7 +4692,7 @@ impl RuntimeCoordinator {
     /// Refuses work under a root whose client has left or whose generation is
     /// stale. Every path that can create work consults this before acting.
     pub fn authorize_work(&self, client: &str, root: &str) -> Result<(), RuntimeCoordinatorError> {
-        let clients = self.clients.lock().expect("runtime clients mutex poisoned");
+        let clients = lock_unpoisoned(&self.clients);
         clients
             .authorize(client, root, &self.generation)
             .map_err(RuntimeCoordinatorError::Supervisor)
@@ -4811,10 +4754,7 @@ impl RuntimeCoordinator {
             workspace: intent.workspace.clone(),
         };
         let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
@@ -4863,10 +4803,7 @@ impl RuntimeCoordinator {
         };
         let now = Instant::now();
         let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
@@ -4914,10 +4851,7 @@ impl RuntimeCoordinator {
             workspace: intent.workspace.clone(),
         };
         let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
@@ -5013,10 +4947,7 @@ impl RuntimeCoordinator {
         };
         let now = Instant::now();
         let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
@@ -5079,10 +5010,7 @@ impl RuntimeCoordinator {
                     _ => None,
                 };
                 let answer = self.with_foreground_bridge(|bridge| {
-                    let mut repository = self
-                        .repository
-                        .lock()
-                        .expect("runtime repository mutex poisoned");
+                    let mut repository = lock_unpoisoned(&self.repository);
                     bridge.handle(frame, &mut repository, now)
                 });
                 // The bridge's `Install` is the authority the daemon commits; the attach
@@ -5195,10 +5123,7 @@ impl RuntimeCoordinator {
         &self,
         f: impl FnOnce(&mut crate::ipc::ForegroundBridge) -> R,
     ) -> R {
-        let mut bridge = self
-            .foreground_bridge
-            .lock()
-            .expect("foreground bridge mutex poisoned");
+        let mut bridge = lock_unpoisoned(&self.foreground_bridge);
         f(&mut bridge)
     }
 
@@ -5286,10 +5211,7 @@ impl RuntimeCoordinator {
                 })
         })?;
         let record = {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             repository.bind_foreground_driver(
                 &root,
                 &authorization.client_run_id,
@@ -5300,10 +5222,7 @@ impl RuntimeCoordinator {
         // The capability is minted here and kept only in this process. A row that could
         // be read back would hand a future process the rights of a dead driver.
         let capability = {
-            let mut drivers = self
-                .foreground_drivers
-                .lock()
-                .expect("foreground driver mutex poisoned");
+            let mut drivers = lock_unpoisoned(&self.foreground_drivers);
             match drivers.get(&authorization.root_id) {
                 // Same operation, same driver epoch: this is the caller's retry of a bind
                 // whose answer it lost. Hand back the secret it was already given.
@@ -5368,10 +5287,7 @@ impl RuntimeCoordinator {
             ));
         }
         {
-            let drivers = self
-                .foreground_drivers
-                .lock()
-                .expect("foreground driver mutex poisoned");
+            let drivers = lock_unpoisoned(&self.foreground_drivers);
             let live = drivers.get(&update.fence.root.root_id).ok_or_else(|| {
                 // No driver was ever issued, or the daemon restarted. Either way this
                 // capability cannot be the current one.
@@ -5398,10 +5314,7 @@ impl RuntimeCoordinator {
                 RepositoryError::Foreground(crate::foreground::ForegroundError::StaleAttempt),
             ));
         }
-        let mut repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let mut repository = lock_unpoisoned(&self.repository);
         repository
             .apply_foreground_activity(update)
             .map_err(RuntimeCoordinatorError::Repository)
@@ -5438,10 +5351,7 @@ impl RuntimeCoordinator {
         // attempt that has moved on would show an impact about a different
         // conversation, which is worse than refusing.
         {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             let Some(persisted) = repository.persisted_foreground_root(&task)? else {
                 return Err(RuntimeCoordinatorError::Repository(
                     RepositoryError::Foreground(
@@ -5497,10 +5407,7 @@ impl RuntimeCoordinator {
         // snapshot is the best available estimate -- and it is only an estimate, so it
         // is written nowhere.
         let stored = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             repository.frozen_execution_set(&task)?
         };
         let (version, blocked) = match stored {
@@ -5591,10 +5498,7 @@ impl RuntimeCoordinator {
             .root_id
             .parse()
             .map_err(|_| RuntimeCoordinatorError::Supervisor("root id is not a task id".into()))?;
-        let repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let repository = lock_unpoisoned(&self.repository);
         repository
             .foreground_activity(&task)
             .map_err(RuntimeCoordinatorError::Repository)
@@ -5644,10 +5548,7 @@ impl RuntimeCoordinator {
         // The persisted row is the fence: an attempt that has already moved on must not
         // be frozen as if it were still current.
         let persisted = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             repository.persisted_foreground_root(&task)?
         };
         let Some(persisted) = persisted else {
@@ -5714,10 +5615,7 @@ impl RuntimeCoordinator {
         }
         child_ids.sort();
         let (version, frozen) = {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             repository.freeze_foreground_root(&fence, &executions, "foreground recovery")?
         };
         Ok(RecoveryImpact {
@@ -5753,10 +5651,7 @@ impl RuntimeCoordinator {
             fence.root.root_id.parse().map_err(|_| {
                 RuntimeCoordinatorError::Supervisor("root id is not a task id".into())
             })?;
-        let repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let repository = lock_unpoisoned(&self.repository);
         let Some((version, frozen)) = repository.frozen_execution_set(&task)? else {
             // No freeze at all: nothing was ever closed, so nothing can be verified.
             // Reporting success here is what would let a rebind skip the stop proof.
@@ -5816,10 +5711,7 @@ impl RuntimeCoordinator {
                 RuntimeCoordinatorError::Supervisor("root id is not a task id".into())
             })?;
         let persisted = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             repository.persisted_foreground_root(&root_task)?
         };
         let Some(persisted) = persisted else {
@@ -5841,10 +5733,7 @@ impl RuntimeCoordinator {
             // Refuse before freezing: a freeze is not reversible, so a caller must not
             // be able to close a conversation's admission by asking to "recover" a root
             // that is done.
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             if !repository.foreground_attempt_is_stalled(&root_task)? {
                 return Err(RuntimeCoordinatorError::Repository(
                     RepositoryError::Foreground(
@@ -5868,10 +5757,7 @@ impl RuntimeCoordinator {
         let request_json = serde_json::to_string(&request.expected)
             .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
         {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             repository.record_foreground_recovery_prepare(
                 &root_task,
                 &request.operation_id,
@@ -5896,19 +5782,16 @@ impl RuntimeCoordinator {
                     confirmation_token: Some(SecretCapability::new(token.expose().to_string())),
                     expires_at: Some(chrono::Utc::now().to_rfc3339()),
                 };
-                self.foreground_confirmations
-                    .lock()
-                    .expect("foreground confirmation mutex poisoned")
-                    .insert(
-                        key_of(&request.expected.root.root_id, &request.operation_id),
-                        PreparedRecovery {
-                            fence: request.expected.clone(),
-                            fingerprint,
-                            impact_version: impact.version,
-                            token: token.expose().to_string(),
-                            expires_at,
-                        },
-                    );
+                lock_unpoisoned(&self.foreground_confirmations).insert(
+                    key_of(&request.expected.root.root_id, &request.operation_id),
+                    PreparedRecovery {
+                        fence: request.expected.clone(),
+                        fingerprint,
+                        impact_version: impact.version,
+                        token: token.expose().to_string(),
+                        expires_at,
+                    },
+                );
                 Ok(RecoveryOperationStatus::Ready(preview))
             }
             Err(RuntimeCoordinatorError::Repository(RepositoryError::Foreground(
@@ -5945,19 +5828,13 @@ impl RuntimeCoordinator {
                 RuntimeCoordinatorError::Supervisor("root id is not a task id".into())
             })?;
         let key = key_of(&request.expected.root.root_id, &request.operation_id);
-        let prepared = self
-            .foreground_confirmations
-            .lock()
-            .expect("foreground confirmation mutex poisoned")
+        let prepared = lock_unpoisoned(&self.foreground_confirmations)
             .get(&key)
             .cloned();
         // A replay of an already committed operation must work without a token: the
         // token was consumed by the first call and the receipt is the answer.
         let already = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             repository.foreground_recovery_result(&root_task, &request.operation_id)?
         };
         if let Some(result) = already {
@@ -5988,10 +5865,7 @@ impl RuntimeCoordinator {
             ));
         }
         if Instant::now() >= prepared.expires_at {
-            self.foreground_confirmations
-                .lock()
-                .expect("foreground confirmation mutex poisoned")
-                .remove(&key);
+            lock_unpoisoned(&self.foreground_confirmations).remove(&key);
             return Err(RuntimeCoordinatorError::Repository(
                 RepositoryError::Foreground(ForegroundError::ConfirmationExpired),
             ));
@@ -6001,10 +5875,7 @@ impl RuntimeCoordinator {
         self.verify_foreground_quiescence(&request.expected)?;
         let successor = Uuid::new_v4().to_string();
         let result = {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             repository.commit_foreground_recovery(
                 &root_task,
                 &request.operation_id,
@@ -6015,14 +5886,8 @@ impl RuntimeCoordinator {
         };
         // Committed: the token has served its purpose. Dropping the driver entry makes
         // the old driver's capability stop working even before a new bind.
-        self.foreground_confirmations
-            .lock()
-            .expect("foreground confirmation mutex poisoned")
-            .remove(&key);
-        self.foreground_drivers
-            .lock()
-            .expect("foreground driver mutex poisoned")
-            .remove(&request.expected.root.root_id);
+        lock_unpoisoned(&self.foreground_confirmations).remove(&key);
+        lock_unpoisoned(&self.foreground_drivers).remove(&request.expected.root.root_id);
         // The in-memory gate still holds the old root frozen. That is deliberate: the
         // successor has no executions, and a later bind is what reopens admission.
         Ok(result)
@@ -6055,10 +5920,7 @@ impl RuntimeCoordinator {
             .root_id
             .parse()
             .map_err(|_| RuntimeCoordinatorError::Supervisor("root id is not a task id".into()))?;
-        let repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let repository = lock_unpoisoned(&self.repository);
         if let Some(result) = repository.foreground_recovery_result(&root_task, operation)? {
             return Ok(Some(RecoveryOperationStatus::Committed(result)));
         }
@@ -6072,10 +5934,7 @@ impl RuntimeCoordinator {
             "blocked" | "ready" => {
                 // The preview itself lived in memory; after a restart only the phase
                 // survives, and the honest answer is "prepare again".
-                let prepared = self
-                    .foreground_confirmations
-                    .lock()
-                    .expect("foreground confirmation mutex poisoned")
+                let prepared = lock_unpoisoned(&self.foreground_confirmations)
                     .get(&key_of(&root.root_id, operation))
                     .cloned();
                 match prepared {
@@ -6170,10 +6029,7 @@ impl RuntimeCoordinator {
                 "foreground root lifecycle is not enabled in this build".into(),
             ));
         }
-        let mut repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let mut repository = lock_unpoisoned(&self.repository);
         repository
             .record_stop_evidence(evidence)
             .map_err(RuntimeCoordinatorError::Repository)
@@ -6190,10 +6046,7 @@ impl RuntimeCoordinator {
         session: &RootSessionId,
     ) -> Result<Vec<TaskId>, RuntimeCoordinatorError> {
         let mut tasks = {
-            let supervisors = self
-                .supervisors
-                .lock()
-                .expect("runtime supervisor mutex poisoned");
+            let supervisors = lock_unpoisoned(&self.supervisors);
             let Some(supervisor) = supervisors.get(session) else {
                 return Ok(Vec::new());
             };
@@ -6228,25 +6081,15 @@ impl RuntimeCoordinator {
         // before the client ledger is updated. Never hold clients while taking
         // the gate (commit takes them in the opposite order).
         self.foreground_commit_gate.release_owner(client);
-        let roots = self
-            .clients
-            .lock()
-            .expect("runtime clients mutex poisoned")
-            .close_client_admission(client);
+        let roots = lock_unpoisoned(&self.clients).close_client_admission(client);
         {
             // A released owner's driver capability must stop working with its
             // admission: leaving it in the map would let a driver that outlived the
             // release keep writing activity for a root nobody owns.
-            let mut drivers = self
-                .foreground_drivers
-                .lock()
-                .expect("foreground driver mutex poisoned");
+            let mut drivers = lock_unpoisoned(&self.foreground_drivers);
             drivers.retain(|_, driver| driver.owner != client);
         }
-        let repository = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned");
+        let repository = lock_unpoisoned(&self.repository);
         for root in &roots {
             // Best effort: a failure to *record* the exit must not reopen
             // admission that the in-memory table already closed.
@@ -6264,7 +6107,7 @@ impl RuntimeCoordinator {
     /// TUI must never be told the project is draining.
     pub fn release_client(&self, client: &str) -> bool {
         let _ = self.close_client_admission(client);
-        let mut clients = self.clients.lock().expect("runtime clients mutex poisoned");
+        let mut clients = lock_unpoisoned(&self.clients);
         if clients.open_clients() == 0 {
             clients.begin_global_drain();
             self.draining.store(true, Ordering::Release);
@@ -6329,9 +6172,7 @@ impl RuntimeCoordinator {
     /// the live supervisor rather than a projection of it.
     #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn children_of_root(&self, session: &RootSessionId) -> Vec<TaskId> {
-        self.supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        lock_unpoisoned(&self.supervisors)
             .get(session)
             .map(|supervisor| {
                 supervisor
@@ -6354,11 +6195,7 @@ impl RuntimeCoordinator {
         now: DateTime<Utc>,
         on_listed: impl FnOnce(),
     ) -> Result<usize, RuntimeCoordinatorError> {
-        let watchdogs = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .active_attempt_watchdogs()?;
+        let watchdogs = lock_unpoisoned(&self.repository).active_attempt_watchdogs()?;
         // The world changes after the scan read it.
         on_listed();
         let mut terminal_count = 0;
@@ -6416,9 +6253,7 @@ impl RuntimeCoordinator {
         task: &TaskId,
         evidence: crate::repository::WatchdogEvidence,
     ) -> Result<(), RuntimeCoordinatorError> {
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        lock_unpoisoned(&self.repository)
             .import_stalled_snapshot(task, &evidence)
             .map_err(RuntimeCoordinatorError::Repository)
     }
@@ -6449,10 +6284,7 @@ impl RuntimeCoordinator {
             workspace: std::path::PathBuf::from("/tmp"),
         };
         let answer = self.with_foreground_bridge(|bridge| {
-            let mut repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let mut repository = lock_unpoisoned(&self.repository);
             bridge.handle(
                 BridgeFrame::Authority(AuthorityMessage::Install {
                     stamp,
@@ -6476,9 +6308,7 @@ impl RuntimeCoordinator {
     /// which is exactly the value a stale snapshot would disagree with.
     #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn active_attempt_for_test(&self, task: &TaskId) -> Option<AttemptId> {
-        self.supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        lock_unpoisoned(&self.supervisors)
             .values()
             .find_map(|supervisor| {
                 supervisor.try_lock().ok().and_then(|supervisor| {
@@ -6542,10 +6372,8 @@ impl RuntimeCoordinator {
         root: &TaskId,
         classification: crate::repository::foreground::ForegroundClassification,
     ) -> Result<(), RuntimeCoordinatorError> {
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .record_foreground_root(&crate::repository::foreground::PersistedForegroundRoot {
+        lock_unpoisoned(&self.repository).record_foreground_root(
+            &crate::repository::foreground::PersistedForegroundRoot {
                 root: root.clone(),
                 classification,
                 binding_epoch: 0,
@@ -6553,7 +6381,8 @@ impl RuntimeCoordinator {
                 owner_client_id: None,
                 admission: crate::repository::foreground::AdmissionState::Closed,
                 driver_bind_operation_id: None,
-            })?;
+            },
+        )?;
         Ok(())
     }
 
@@ -6598,19 +6427,13 @@ impl RuntimeCoordinator {
     /// permit is dropped here too: a parked permit is a second claim on a slot that
     /// has none.
     fn abandon_foreground_start(&self, task: &TaskId) {
-        self.foreground_starting
-            .lock()
-            .expect("foreground starting permit mutex poisoned")
-            .remove(task);
+        lock_unpoisoned(&self.foreground_starting).remove(task);
         self.foreground_commit_gate.stopped(task);
     }
 
     /// Every root a client owns, for reclamation and diagnostics.
     pub fn owned_roots_of(&self, client: &str) -> Vec<RootId> {
-        self.clients
-            .lock()
-            .expect("runtime clients mutex poisoned")
-            .roots_of(client)
+        lock_unpoisoned(&self.clients).roots_of(client)
     }
 
     /// Whether a task's execution is proven to have stopped.
@@ -6619,18 +6442,14 @@ impl RuntimeCoordinator {
     /// still sees the proof rather than "no record". `false` means "no evidence
     /// yet", never "assume stopped".
     pub fn execution_stopped(&self, task: &TaskId) -> bool {
-        self.pending_stops
-            .lock()
-            .expect("pending stops mutex poisoned")
+        lock_unpoisoned(&self.pending_stops)
             .get(task)
             .is_some_and(|pending| pending.confirmation.is_stopped())
     }
 
     /// Tasks whose terminal state is durable but whose execution is unproven.
     pub fn unconfirmed_stops(&self) -> Vec<(TaskId, String)> {
-        self.pending_stops
-            .lock()
-            .expect("pending stops mutex poisoned")
+        lock_unpoisoned(&self.pending_stops)
             .iter()
             .filter(|(_, pending)| !pending.confirmation.is_stopped())
             .map(|(task, pending)| (task.clone(), pending.attempt.clone()))
@@ -6639,9 +6458,7 @@ impl RuntimeCoordinator {
 
     /// Tasks whose lease is still held while their stop is unproven.
     pub fn unproven_lease_tasks(&self) -> Vec<TaskId> {
-        self.pending_stops
-            .lock()
-            .expect("pending stops mutex poisoned")
+        lock_unpoisoned(&self.pending_stops)
             .iter()
             .filter(|(_, pending)| !pending.released)
             .map(|(task, _)| task.clone())
@@ -6678,10 +6495,7 @@ impl RuntimeCoordinator {
         confirmation: Option<&StopConfirmation>,
         abnormal: bool,
     ) {
-        let mut pending = self
-            .pending_stops
-            .lock()
-            .expect("pending stops mutex poisoned");
+        let mut pending = lock_unpoisoned(&self.pending_stops);
         // Keep the first record: a later pass observes the same unconfirmed
         // execution, and overwriting the attempt would lose which attempt the
         // proof belongs to.
@@ -6714,10 +6528,7 @@ impl RuntimeCoordinator {
     /// after a restart without changing the delivery or workspace retention rules.
     fn release_confirmed_stops(&self) -> Vec<TaskId> {
         let confirmed: Vec<(TaskId, String, bool, u64)> = {
-            let pending = self
-                .pending_stops
-                .lock()
-                .expect("pending stops mutex poisoned");
+            let pending = lock_unpoisoned(&self.pending_stops);
             pending
                 .iter()
                 .filter(|(_, entry)| !entry.released && entry.confirmation.is_stopped())
@@ -6733,10 +6544,7 @@ impl RuntimeCoordinator {
         };
         for (task, _attempt, abnormal, sequence) in &confirmed {
             {
-                let mut pending = self
-                    .pending_stops
-                    .lock()
-                    .expect("pending stops mutex poisoned");
+                let mut pending = lock_unpoisoned(&self.pending_stops);
                 if let Some(entry) = pending.get_mut(task) {
                     entry.released = true;
                 }
@@ -6758,10 +6566,7 @@ impl RuntimeCoordinator {
                 }
             }
             if *abnormal {
-                let repository = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned");
+                let repository = lock_unpoisoned(&self.repository);
                 let _ = crate::lifecycle::store::record_exit(
                     &repository,
                     &task.to_string(),
@@ -6805,17 +6610,12 @@ impl RuntimeCoordinator {
     /// already hold a supervisor lock must not call this (it locks them all).
     pub async fn refresh_live_admission(&self) -> Result<(), RuntimeCoordinatorError> {
         let limits = self.current_admission_limits()?;
-        self.resource_coordinator
-            .lock()
-            .expect("resource coordinator mutex poisoned")
+        lock_unpoisoned(&self.resource_coordinator)
             .set_capacity("resident:global", limits.resident_subagents);
         // Clone the handles and release the map before awaiting, so a session
         // attaching concurrently is not blocked for the whole refresh and no
         // std mutex guard is held across an await.
-        let supervisors: Vec<Arc<AsyncMutex<AgentSupervisor>>> = self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        let supervisors: Vec<Arc<AsyncMutex<AgentSupervisor>>> = lock_unpoisoned(&self.supervisors)
             .values()
             .cloned()
             .collect();
@@ -6842,10 +6642,7 @@ impl RuntimeCoordinator {
         if self.live_admission.is_none() {
             return 0;
         }
-        let waiting: std::collections::HashSet<TaskId> = self
-            .resident_waiting
-            .lock()
-            .expect("runtime resident wait mutex poisoned")
+        let waiting: std::collections::HashSet<TaskId> = lock_unpoisoned(&self.resident_waiting)
             .iter()
             .cloned()
             .collect();
@@ -6855,13 +6652,11 @@ impl RuntimeCoordinator {
         // Clone the handles and drop the map guard before awaiting, for the same
         // reason `refresh_live_admission` does: a session attaching concurrently
         // must not wait for this whole pass.
-        let supervisors: Vec<(RootSessionId, Arc<AsyncMutex<AgentSupervisor>>)> = self
-            .supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
-            .iter()
-            .map(|(session, handle)| (session.clone(), Arc::clone(handle)))
-            .collect();
+        let supervisors: Vec<(RootSessionId, Arc<AsyncMutex<AgentSupervisor>>)> =
+            lock_unpoisoned(&self.supervisors)
+                .iter()
+                .map(|(session, handle)| (session.clone(), Arc::clone(handle)))
+                .collect();
 
         let mut admitted = 0;
         for (session, handle) in supervisors {
@@ -6880,11 +6675,7 @@ impl RuntimeCoordinator {
                 // Skip tasks another pass already admitted while we walked the
                 // map; `start_worker` would otherwise report "already owns a
                 // worker" and be counted as a failure.
-                let still_waiting = self
-                    .resident_waiting
-                    .lock()
-                    .expect("runtime resident wait mutex poisoned")
-                    .contains(&task);
+                let still_waiting = lock_unpoisoned(&self.resident_waiting).contains(&task);
                 if !still_waiting {
                     continue;
                 }
@@ -6918,9 +6709,7 @@ impl RuntimeCoordinator {
         &self,
         session: &RootSessionId,
     ) -> Result<Arc<AsyncMutex<AgentSupervisor>>, RuntimeCoordinatorError> {
-        self.supervisors
-            .lock()
-            .expect("runtime supervisor mutex poisoned")
+        lock_unpoisoned(&self.supervisors)
             .get(session)
             .cloned()
             .ok_or_else(|| RuntimeCoordinatorError::SessionNotFound(session.clone()))
@@ -6945,6 +6734,13 @@ fn resolve_extra_roots(explicit: Option<&[String]>, parent: Option<&[String]>) -
         None => parent.map(<[String]>::to_vec).unwrap_or_default(),
     }
 }
+
+/// What an interrupted child is told when a restart stopped it and nothing could
+/// bring it back. It names the reason rather than saying "failed": the parent is
+/// the reader, and "interrupted by a daemon restart" is a different decision
+/// (retry the work) from "the worker crashed" (investigate).
+const INTERRUPTED_CHILD_MESSAGE: &str =
+    "interrupted by daemon restart and could not be automatically resumed";
 
 fn worker_failure_terminal_json(message: &str) -> Result<String, RuntimeCoordinatorError> {
     const MAX_ERROR_BYTES: usize = 4 * 1024;
@@ -7140,12 +6936,7 @@ impl ProviderTurnAdmissions {
         resource_key: &str,
         priority: AdmissionPriority,
     ) -> Result<Option<ProviderTurnLeaseHandle>, RepositoryError> {
-        if let Some(lease_id) = self
-            .assigned
-            .lock()
-            .expect("provider turn assignment mutex poisoned")
-            .remove(&task_id)
-        {
+        if let Some(lease_id) = lock_unpoisoned(&self.assigned).remove(&task_id) {
             if priority == AdmissionPriority::Normal {
                 return Ok(Some(ProviderTurnLeaseHandle {
                     resources: Arc::clone(&self.resources),
@@ -7157,26 +6948,15 @@ impl ProviderTurnAdmissions {
             // Mailbox work became coordination-eligible after fair selection
             // but before the worker consumed its assigned normal turn. Yield
             // that assignment and re-enter through the coordination pool.
-            self.resources
-                .lock()
-                .expect("resource coordinator mutex poisoned")
+            lock_unpoisoned(&self.resources)
                 .release(lease_id.clone())
                 .expect("assigned provider turn lease release is idempotent");
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
-                .release_provider_turn_lease(&lease_id.to_string())?;
+            lock_unpoisoned(&self.repository).release_provider_turn_lease(&lease_id.to_string())?;
             self.notify.notify_waiters();
         }
 
-        let mut resources = self
-            .resources
-            .lock()
-            .expect("resource coordinator mutex poisoned");
-        let mut queued = self
-            .queued
-            .lock()
-            .expect("provider turn queue mutex poisoned");
+        let mut resources = lock_unpoisoned(&self.resources);
+        let mut queued = lock_unpoisoned(&self.queued);
         let queued_request = QueuedProviderTurn {
             resource_key: resource_key.into(),
             priority,
@@ -7212,22 +6992,17 @@ impl ProviderTurnAdmissions {
             return Ok(None);
         };
         let cursor = resources.admission_cursor(resource_key);
-        if let Err(error) = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .save_provider_turn_grant(
-                &grant.lease_id.to_string(),
-                &grant.task_id,
-                resource_key,
-                &grant.root_id,
-                cursor
-                    .parent_id
-                    .as_ref()
-                    .expect("granted lease has parent cursor"),
-                cursor.sequence,
-            )
-        {
+        if let Err(error) = lock_unpoisoned(&self.repository).save_provider_turn_grant(
+            &grant.lease_id.to_string(),
+            &grant.task_id,
+            resource_key,
+            &grant.root_id,
+            cursor
+                .parent_id
+                .as_ref()
+                .expect("granted lease has parent cursor"),
+            cursor.sequence,
+        ) {
             // A selected request cannot run until its durable grant and
             // cursor commit. Undo the in-memory selection on write failure so
             // it never leaks capacity until the daemon restarts.
@@ -7248,37 +7023,18 @@ impl ProviderTurnAdmissions {
                 notify: Arc::clone(&self.notify),
             }));
         }
-        self.assigned
-            .lock()
-            .expect("provider turn assignment mutex poisoned")
-            .insert(granted_task, lease_id);
+        lock_unpoisoned(&self.assigned).insert(granted_task, lease_id);
         Ok(None)
     }
 
     fn cancel_task(&self, task_id: &TaskId) {
-        self.resources
-            .lock()
-            .expect("resource coordinator mutex poisoned")
-            .cancel_task_requests(task_id);
-        self.queued
-            .lock()
-            .expect("provider turn queue mutex poisoned")
-            .remove(task_id);
-        if let Some(lease_id) = self
-            .assigned
-            .lock()
-            .expect("provider turn assignment mutex poisoned")
-            .remove(task_id)
-        {
-            self.resources
-                .lock()
-                .expect("resource coordinator mutex poisoned")
+        lock_unpoisoned(&self.resources).cancel_task_requests(task_id);
+        lock_unpoisoned(&self.queued).remove(task_id);
+        if let Some(lease_id) = lock_unpoisoned(&self.assigned).remove(task_id) {
+            lock_unpoisoned(&self.resources)
                 .release(lease_id.clone())
                 .expect("provider turn lease release is idempotent");
-            let _ = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
+            let _ = lock_unpoisoned(&self.repository)
                 .release_provider_turn_lease(&lease_id.to_string());
         }
         self.notify.notify_waiters();
@@ -7294,15 +7050,10 @@ struct ProviderTurnLeaseHandle {
 
 impl Drop for ProviderTurnLeaseHandle {
     fn drop(&mut self) {
-        self.resources
-            .lock()
-            .expect("resource coordinator mutex poisoned")
+        lock_unpoisoned(&self.resources)
             .release(self.lease_id.clone())
             .expect("provider turn lease release is idempotent");
-        let _ = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let _ = lock_unpoisoned(&self.repository)
             .release_provider_turn_lease(&self.lease_id.to_string());
         self.notify.notify_waiters();
     }

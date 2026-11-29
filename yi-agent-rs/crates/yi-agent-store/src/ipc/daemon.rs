@@ -438,6 +438,8 @@ impl Daemon {
                 .build()
                 .expect("daemon reconciliation runtime must initialize");
             let mut last_schedule_minute = None;
+            // Startup recovery runs exactly once, on the first loop pass.
+            let mut recovered = false;
             let mut last_runtime_dir_check: Option<Instant> = None;
             // Live admission wake-up. This daemon is a std thread driving a
             // current-thread runtime in short bursts, not an async service, so
@@ -499,6 +501,18 @@ impl Daemon {
                         thread_stop.store(true, Ordering::Release);
                         break;
                     }
+                }
+                // Once, before the first tick: a child a previous generation
+                // interrupted is parked in the terminal `recovery_required`
+                // state, which nothing schedules again. Settle it now -- either
+                // resume the work the delegation asked for, or fail it with a
+                // reason its parent can read -- rather than leaving a parent
+                // waiting on a child that can never answer. Recovery is placed
+                // after the listener bound and after authority adoption so it
+                // runs under the same admission the serving loop will.
+                if !recovered {
+                    recovered = true;
+                    runtime.block_on(coordinator.auto_recover_interrupted_children());
                 }
                 // Worker facts arrive independently of client traffic. A failure
                 // here used to vanish, so a wedged repository looked like a

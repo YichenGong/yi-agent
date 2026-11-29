@@ -1684,6 +1684,158 @@ fn a_single_shot_request_is_not_replayed_after_an_ambiguous_failure() {
     );
 }
 
+/// A peer that answers `Status` (so `repair()` takes its "already healthy" short
+/// path) but rejects every other request as a stale root, recording which
+/// requests it saw. Returns the recorded request kinds.
+fn serve_stale_root_for_real_requests(socket: &Path) -> std::sync::mpsc::Receiver<String> {
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent).expect("the socket directory");
+    }
+    let _ = std::fs::remove_file(socket);
+    let listener = std::os::unix::net::UnixListener::bind(socket).expect("the fake peer binds");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let Ok(cloned) = stream.try_clone() else {
+                break;
+            };
+            let mut line = String::new();
+            if BufReader::new(cloned).read_line(&mut line).is_err() || line.is_empty() {
+                continue;
+            }
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let kind = request
+                .get("command")
+                .and_then(|value| value.get("type"))
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let result = if kind == "Status" {
+                // Healthy, so a repair takes its "runtime is already up" short path
+                // instead of trying to bring up a real daemon.
+                serde_json::json!({ "type": "Status", "high_water_event_id": 0 })
+            } else if kind == "AttachApplicationRoot" {
+                // The repaired runtime mints a *new* root; the resend must carry it.
+                serde_json::json!({
+                    "type": "ApplicationRootAttached",
+                    "session_id": "session-after-repair",
+                    "root_task_id": "root-after-repair",
+                    "message_capability": "capability-after-repair",
+                    "workspace": {
+                        "lease_id": "00000000-0000-0000-0000-000000000001",
+                        "repository_root": "/tmp/stale-root-fixture",
+                        "path": "/tmp/stale-root-fixture",
+                        "branch": "main",
+                        "parent_branch": "main",
+                        "base_commit": "0000000000000000000000000000000000000000",
+                    },
+                })
+            } else {
+                // The daemon restarted with a new generation: this root is stale and
+                // the request provably did not run.
+                serde_json::json!({
+                    "type": "Error",
+                    "code": "authority_denied",
+                    "message": "the root belongs to an older daemon generation",
+                })
+            };
+            let envelope = serde_json::json!({
+                "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+                "request_id": request.get("request_id").cloned().unwrap_or_default(),
+                "result": result,
+            });
+            let _ = sender.send(kind);
+            let _ = writer(&mut stream, &envelope);
+        }
+    });
+    receiver
+}
+
+fn writer(
+    stream: &mut std::os::unix::net::UnixStream,
+    envelope: &serde_json::Value,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    stream.write_all(envelope.to_string().as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()
+}
+
+/// The counterpart of the ambiguous-failure test: a `SingleShot` request that the
+/// daemon *rejected* as stale was never executed, so it must be re-sent after the
+/// repair rather than returned as an error.
+///
+/// This is the `spawn_agent` path that made a restarted conversation unable to
+/// spawn again. A rejection is a response, not a lost answer, so replaying it
+/// cannot duplicate a side effect. The binding is repairable (`managed`) because
+/// the stale branch repairs the runtime before re-attaching; a `fixed` binding has
+/// no repair plan and therefore no resend.
+#[test]
+fn a_single_shot_request_is_resent_after_a_stale_root_rejection() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+    let models = isolated_models_path(repo.path());
+
+    let attached = Arc::new(
+        yi_agent_subagent::attach::attach_project_runtime(
+            &cfg,
+            runtime.path().to_path_buf(),
+            &models,
+        )
+        .expect("a clean git repo must attach"),
+    );
+    let socket = attached.socket_path.clone();
+    // Repairable, so the stale branch can repair and re-attach. `managed` keeps the
+    // embedded policy, so no guardian is involved.
+    let binding = yi_agent_subagent::binding::RuntimeBinding::managed(
+        &cfg,
+        runtime.path().to_path_buf(),
+        models,
+        Arc::clone(&attached),
+    );
+    let root = ThreadRoot::from_handle(Arc::clone(&binding), attached.attached_root.clone());
+
+    // Stand in a peer that answers `Status` (so `repair()` takes its "already
+    // healthy" short path) and rejects every real request as a stale root.
+    let _ = yi_agent_store::ipc::send_request(&socket, yi_agent_store::ipc::IpcRequest::Stop);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while matches!(
+        yi_agent_subagent::attach::probe_runtime(&socket),
+        yi_agent_subagent::attach::RuntimeProbe::Healthy
+    ) {
+        assert!(std::time::Instant::now() < deadline, "the daemon must stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let observed = serve_stale_root_for_real_requests(&socket);
+
+    let _ = root.send_as_root_for_test(
+        yi_agent_subagent::thread_root::RetryPolicy::SingleShot,
+        |handle| yi_agent_store::ipc::IpcRequest::ListTaskSummaries {
+            session_id: Some(handle.session_id.clone()),
+            active_only: false,
+            thread_id: None,
+        },
+    );
+    let mut requests = Vec::new();
+    while let Ok(kind) = observed.recv_timeout(Duration::from_millis(300)) {
+        requests.push(kind);
+    }
+    let sends = requests
+        .iter()
+        .filter(|kind| kind.as_str() == "ListTaskSummaries")
+        .count();
+    assert_eq!(
+        sends, 2,
+        "a stale-root rejection must be retried once for SingleShot; saw {requests:?}"
+    );
+}
+
 /// A daemon that predates live apply must still be usable, but must not be
 /// mistaken for one that hot-reloads: the difference is what a save promises.
 ///

@@ -116,13 +116,14 @@ impl<T: ForegroundTransport> DriverState<T> {
             ));
         }
         if self.committed.phase != ActivityPhase::Idle || self.committed.turn_id.is_some() {
-            // One turn at a time: opening a second while one is live would make
-            // "which turn did this finish?" ambiguous at the daemon, and the daemon
-            // would have to reject it anyway.
-            return Err(ForegroundClientError::Protocol(format!(
-                "turn {} is still open; a driver opens one turn at a time",
-                self.committed.turn_id.as_deref().unwrap_or("<unnamed>")
-            )));
+            // A restart, a lost answer, or an interrupted turn can leave this local
+            // state believing a turn is still open after the daemon has moved on.
+            // Self-heal instead of refusing: deadlocking the conversation on stale
+            // local bookkeeping is worse than telling the daemon about the new turn,
+            // and the daemon's own fence still decides what it accepts.
+            self.committed.phase = ActivityPhase::Idle;
+            self.committed.turn_id = None;
+            self.pending = None;
         }
         self.report(Some(turn_id), ActivityPhase::Running)
     }
@@ -222,17 +223,12 @@ impl<T: ForegroundTransport> DriverState<T> {
     }
 
     fn finish(&mut self, turn_id: &str) -> Result<(), ForegroundClientError> {
-        let Some(current) = self.committed.turn_id.as_deref() else {
-            return Err(ForegroundClientError::Protocol(
-                "no turn is open, so none can be finished".into(),
-            ));
-        };
-        if current != turn_id {
-            // Refused locally: the daemon's fence would reject it, and sending it anyway
-            // would spend a sequence number on a statement known to be wrong.
-            return Err(ForegroundClientError::Protocol(format!(
-                "turn {turn_id} is not the open turn ({current})"
-            )));
+        // Idempotent: a restart may have already finished this turn, and a late
+        // finish for a turn the daemon has since replaced must not close the newer
+        // one. Either way there is nothing to send, so this is a no-op rather than a
+        // protocol error for the caller to handle.
+        if self.committed.turn_id.as_deref() != Some(turn_id) {
+            return Ok(());
         }
         // Named, not anonymous: the daemon only accepts a finish that identifies the
         // turn being closed, so `None` would be rejected as an illegal transition.
@@ -1288,8 +1284,12 @@ mod tests {
 
         assert_eq!(driver.last_snapshot().turn_id.as_deref(), Some("turn-2"));
         assert!(driver.last_snapshot().seq > first.seq);
-        assert!(
-            driver.finish("turn-1").is_err(),
+        driver
+            .finish("turn-1")
+            .expect("a late finish of a closed turn is an idempotent no-op");
+        assert_eq!(
+            driver.last_snapshot().turn_id.as_deref(),
+            Some("turn-2"),
             "a late finish of the closed turn must not close turn-2"
         );
     }
@@ -1305,12 +1305,50 @@ mod tests {
     }
 
     #[test]
-    fn foreground_root_lifecycle_a_second_turn_cannot_open_while_one_is_live() {
+    fn foreground_root_lifecycle_a_second_turn_replaces_a_stale_open_turn() {
+        // A restart or a lost answer can leave the driver's local state believing a
+        // turn is still open when the daemon has moved on. Opening the next turn must
+        // self-heal instead of deadlocking the conversation on `turn ... is still open`.
         let mut driver = driver(FakeTransport::default(), 0);
         driver.open_turn("turn-1").unwrap();
-        let error = driver.open_turn("turn-2").unwrap_err();
-        assert!(matches!(error, ForegroundClientError::Protocol(_)));
-        assert_eq!(driver.last_snapshot().turn_id.as_deref(), Some("turn-1"));
+        driver
+            .open_turn("turn-2")
+            .expect("a stale open turn must be replaced, not rejected");
+        assert_eq!(driver.last_snapshot().turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(driver.last_snapshot().phase, ActivityPhase::Running);
+        assert!(
+            driver.pending.is_none(),
+            "the stale pending report must be dropped"
+        );
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_finish_is_idempotent_when_no_turn_is_open() {
+        // The daemon may have already finished (and the driver restarted), so a
+        // finish with nothing open is a no-op, not a protocol error.
+        let mut driver = driver(FakeTransport::default(), 0);
+        driver
+            .finish("turn-1")
+            .expect("finishing a closed turn is a no-op");
+        assert!(driver.transport.sent().is_empty(), "no report may be sent");
+        assert!(driver.pending.is_none());
+    }
+
+    #[test]
+    fn foreground_root_lifecycle_finish_ignores_a_different_open_turn() {
+        let mut driver = driver(FakeTransport::default(), 0);
+        driver.open_turn("turn-2").unwrap();
+        let sent_before = driver.transport.sent().len();
+        driver
+            .finish("turn-1")
+            .expect("a finish for a turn that is not the open one is a no-op");
+        assert_eq!(
+            driver.transport.sent().len(),
+            sent_before,
+            "the open turn must stay open"
+        );
+        assert_eq!(driver.last_snapshot().turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(driver.last_snapshot().phase, ActivityPhase::Running);
     }
 
     #[test]

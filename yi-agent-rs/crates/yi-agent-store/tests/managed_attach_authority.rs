@@ -231,22 +231,33 @@ async fn a_managed_daemon_admits_a_project_attach_that_names_an_authorized_clien
     );
 }
 
-/// Naming a client is not a bypass: the name still has to be one the guardian
-/// authorized. Otherwise "send my own id" would be an attach for a stranger.
+/// Naming a client is not how authority is obtained -- the ledger is.
+///
+/// This used to assert a whitelist: a managed daemon refused a project attach
+/// naming a client the guardian had not announced. That gate is gone. The Unix
+/// socket is the boundary (a `0o700` directory with a `0o600` node, so a peer that
+/// can connect is already the local user), and the whitelist only turned startup
+/// races and post-restart reconnects into `AuthorityDenied` loops without adding
+/// any security.
+///
+/// What must still hold is the part the whitelist was standing in for: the
+/// connection a project attach opens carries **no** root authority. Naming any id
+/// gets you a connection, not a capability, and the guardian's ledger still refuses
+/// every invented capability.
 #[tokio::test]
-async fn a_managed_daemon_refuses_a_project_attach_naming_an_unknown_client() {
+async fn a_project_attach_opens_a_connection_but_confers_no_root_authority() {
     let directory = TempDir::new().unwrap();
     let coordinator = coordinator(&directory);
     let workspace = workspace(&directory);
 
-    // A managed daemon that has authorized nobody yet: an empty set is a refusal,
-    // not a pass.
+    // A managed daemon that has announced nobody: the connection is still opened,
+    // because local trust does not depend on the guardian having spoken yet.
     let ledger = verifier_for(&directory, &coordinator, [3u8; 32]);
     coordinator
         .adopt_managed_authority(ledger)
-        .expect("the ledger names this coordinator\'s generation");
+        .expect("the ledger names this coordinator's generation");
 
-    let error = coordinator
+    let attached = coordinator
         .attach_application_root(
             "project:1234:/p:uuid",
             &workspace,
@@ -254,34 +265,43 @@ async fn a_managed_daemon_refuses_a_project_attach_naming_an_unknown_client() {
             Some("app-run-impostor"),
         )
         .await
-        .expect_err("a client the guardian never authorized must not attach");
-    let rendered = format!("{error}");
-    assert!(rendered.contains("app-run-impostor"), "{rendered}");
-    // The refusal must be `AuthorityDenied` rather than an admission closure: the
-    // client has to be able to tell "no one vouchsafed you" from "your root stopped
-    // admitting", because the first is retried while a lease is in flight and the
-    // second is not. Only the code survives the trip to the client; the daemon
-    // strips the message.
+        .expect("a local client must be able to open its project connection");
+
+    // The connection is owned by the name it gave, and that name still holds no
+    // root: the attach created no authority of its own.
     assert!(
-        matches!(error, RuntimeCoordinatorError::AuthorityDenied(_)),
-        "an unpublished client is an authority denial, not a closed admission, got {error:?}"
+        coordinator
+            .authorize_work("app-run-impostor", &attached.root_task_id.to_string())
+            .is_ok(),
+        "the connection is attributed to the client that named itself"
+    );
+
+    // Presenting the client's own name as a *capability* is still refused: a
+    // connection is not a root authorization, and only the ledger can mint one.
+    let error = coordinator
+        .attach_application_root("app-run-impostor", &workspace, &[], None)
+        .await
+        .expect_err("a client name must not double as a root capability");
+    let rendered = format!("{error}");
+    assert!(
+        rendered.contains("no root authorization"),
+        "the refusal must say the capability resolved to nothing: {rendered}"
     );
 }
 
-/// A lease that arrives *after* the first attach must make the retry succeed.
+/// A project attach no longer waits for the guardian's lease.
 ///
-/// This is the startup race the desktop hit: the shell registers its business lease
-/// and pushes `ClientLeased` down the guardian's lifeline while the sidecar attaches
-/// in parallel, so the first attach can beat the lease. The daemon cannot make that
-/// ordering impossible, so the contract is narrower and stronger: a refusal while the
-/// lease is missing must be *identifiable* as an authority denial, so the caller knows
-/// to retry instead of caching a permanent failure for the whole process.
+/// This used to pin a retry contract: the first attach was refused as
+/// `AuthorityDenied` while the lease was still in flight, and the caller had to
+/// recognise that and retry. The refusal is gone, so the race it described no
+/// longer exists -- the sidecar can attach before the shell's `ClientLeased`
+/// lands, which is exactly the ordering the desktop actually produces.
 ///
-/// Both halves are asserted here, because either alone would leave the defect open: a
-/// retryable caller that cannot recognise the refusal still gives up, and a
-/// recognisable refusal that the caller caches still strands every later conversation.
+/// The half that still matters is asserted here: a later attach from the same
+/// client is idempotent, so the late lease does not open a second connection or a
+/// second root.
 #[tokio::test]
-async fn a_lease_arriving_after_the_first_attach_makes_the_retry_succeed() {
+async fn a_project_attach_does_not_wait_for_a_late_lease() {
     let directory = TempDir::new().unwrap();
     let coordinator = coordinator(&directory);
     let workspace = workspace(&directory);
@@ -292,8 +312,9 @@ async fn a_lease_arriving_after_the_first_attach_makes_the_retry_succeed() {
         .adopt_managed_authority(verifier_for(&directory, &coordinator, secret))
         .expect("the ledger names this coordinator's generation");
 
-    // The lease has not been announced yet: the first attach is refused.
-    let refused = coordinator
+    // The lease has not been announced yet -- the ordering the desktop produces --
+    // and the attach succeeds anyway.
+    let first = coordinator
         .attach_application_root(
             "project:1234:/p:uuid",
             &workspace,
@@ -301,11 +322,7 @@ async fn a_lease_arriving_after_the_first_attach_makes_the_retry_succeed() {
             Some("app-run-late-lease"),
         )
         .await
-        .expect_err("a client with no announced lease must not attach yet");
-    assert!(
-        matches!(refused, RuntimeCoordinatorError::AuthorityDenied(_)),
-        "the pre-lease refusal must be an authority denial so the caller retries, got {refused:?}"
-    );
+        .expect("a local client must not have to wait for the guardian's lease");
 
     // The lease lands, exactly as `announce_client_lease` pushes it.
     coordinator
@@ -314,8 +331,9 @@ async fn a_lease_arriving_after_the_first_attach_makes_the_retry_succeed() {
         })
         .expect("the serving daemon must accept the lease its guardian announced");
 
-    // The retry — the same request, a moment later — is admitted.
-    coordinator
+    // The retry -- the same request, a moment later -- adopts the same root rather
+    // than opening a second one.
+    let retried = coordinator
         .attach_application_root(
             "project:1234:/p:uuid",
             &workspace,
@@ -323,7 +341,11 @@ async fn a_lease_arriving_after_the_first_attach_makes_the_retry_succeed() {
             Some("app-run-late-lease"),
         )
         .await
-        .expect("the retry must be admitted once the guardian's lease arrives");
+        .expect("the repeated attach must be admitted");
+    assert_eq!(
+        retried.root_task_id, first.root_task_id,
+        "the stable project key must adopt the existing connection, not open a second"
+    );
 }
 
 /// The authorized case, end to end: a capability the guardian minted *is* the

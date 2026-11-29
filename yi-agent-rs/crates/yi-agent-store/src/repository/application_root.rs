@@ -51,6 +51,60 @@ impl RuntimeRepository {
     /// Callers must only use this after the presented capability has been authorized
     /// for this very root: a root id is public enough to be worth guessing, and this
     /// query says nothing about who may attach it.
+    /// The attachment that owns `root_session_id`.
+    ///
+    /// A root session can have several attachment keys over its life (a host
+    /// reconnecting mints a new one), so the attached row wins and the most recent
+    /// breaks the tie: that is the one hydration and recovery should rebuild from.
+    pub fn application_root_attachment_for_session(
+        &self,
+        root_session_id: &RootSessionId,
+    ) -> Result<Option<ApplicationRootAttachment>, RepositoryError> {
+        let row = self.connection.query_row(
+            "SELECT idempotency_key, root_session_id, root_task_id, capability_digest,
+                    capability_secret, workspace_root, state
+             FROM application_root_attachments WHERE root_session_id = ?1
+             ORDER BY CASE state WHEN 'attached' THEN 0 ELSE 1 END,
+                      created_at DESC, idempotency_key
+             LIMIT 1",
+            params![root_session_id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        );
+        match row {
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok((key, session, task, digest, secret, workspace, state)) => {
+                Ok(Some(ApplicationRootAttachment {
+                    idempotency_key: key,
+                    root_session_id: session.parse().map_err(|_| {
+                        RepositoryError::UnknownEventKind {
+                            kind: format!("invalid session ID in store: {session}"),
+                        }
+                    })?,
+                    root_task_id: task
+                        .parse()
+                        .map_err(|_| RepositoryError::UnknownEventKind {
+                            kind: format!("invalid task ID in store: {task}"),
+                        })?,
+                    capability_digest: digest,
+                    capability_secret: secret,
+                    workspace_root: workspace,
+                    state,
+                }))
+            }
+        }
+    }
+
     pub fn application_root_attachment_for_root(
         &self,
         root_task_id: &TaskId,
@@ -260,6 +314,44 @@ impl RuntimeRepository {
             .into_iter()
             .filter_map(|value| value.parse().ok())
             .collect())
+    }
+
+    /// Children a restart interrupted, grouped by the session that owns them.
+    ///
+    /// Boot has no supervisors yet -- they are hydrated lazily when a host
+    /// re-attaches -- so "which children are parked in `recovery_required`" can
+    /// only be answered from the store. Only execution children are returned:
+    /// a session container is the conversation itself, and a root is resumed by
+    /// hydration rather than by the recovery sweep.
+    pub fn interrupted_children(&self) -> Result<Vec<(RootSessionId, TaskId)>, RepositoryError> {
+        let mut statement = self.connection.prepare(
+            "SELECT tasks.root_session_id, tasks.id
+             FROM tasks
+             WHERE tasks.state_json = 'recovery_required'
+               AND tasks.role = 'execution'
+               AND tasks.depth > 0
+             ORDER BY tasks.root_session_id, tasks.created_at, tasks.id",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(session, task)| {
+                let session = session
+                    .parse()
+                    .map_err(|_| RepositoryError::UnknownEventKind {
+                        kind: format!("invalid session ID in store: {session}"),
+                    })?;
+                let task = task
+                    .parse()
+                    .map_err(|_| RepositoryError::UnknownEventKind {
+                        kind: format!("invalid task ID in store: {task}"),
+                    })?;
+                Ok((session, task))
+            })
+            .collect()
     }
 
     pub fn application_root_hydration_tasks(

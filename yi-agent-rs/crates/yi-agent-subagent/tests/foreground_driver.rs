@@ -200,11 +200,19 @@ fn foreground_root_lifecycle_a_driver_binds_reports_and_reads_back_through_the_d
         yi_agent_lifecycle::foreground::ActivityPhase::Idle
     );
 
-    // A finish for the turn that just closed is refused, and it does not open a turn.
-    assert!(matches!(
-        driver.finish_turn("turn-1"),
-        Err(ForegroundClientError::Protocol(_))
-    ));
+    // A finish for the turn that just closed is accepted and does nothing. It used
+    // to be a protocol error, but a restart can finish a turn the host still holds
+    // open locally, and the host's retry of that same finish is not a bug to report:
+    // the turn is closed either way. It must not reopen a turn or drag the phase off
+    // the idle baseline the daemon already confirmed.
+    driver
+        .finish_turn("turn-1")
+        .expect("a finish for an already closed turn is a no-op");
+    assert_eq!(
+        driver.last_snapshot().phase,
+        yi_agent_lifecycle::foreground::ActivityPhase::Idle,
+        "a repeated finish leaves the committed phase alone"
+    );
 
     driver
         .begin_turn("turn-2")

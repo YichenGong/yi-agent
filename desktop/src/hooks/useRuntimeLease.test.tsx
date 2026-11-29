@@ -75,7 +75,9 @@ describe("useRuntimeLease", () => {
     ]);
   });
 
-  it("releases a project once the user leaves and nothing is busy", async () => {
+  it("keeps the project leased once the user leaves and nothing is busy", async () => {
+    // The opened daemon stays resident until the desktop exits: the quit path
+    // releases it, not a project switch.
     const { rerender } = renderHook((props: LeaseDeps) => useRuntimeLease(props), {
       initialProps: deps(),
     });
@@ -85,9 +87,7 @@ describe("useRuntimeLease", () => {
     rerender(deps({ activeProject: null, revision: "none" }));
     await flush();
 
-    expect(calls).toEqual([
-      { cmd: "runtime_release_project", args: { scopeKey: "/p/a/.yi-agent/runtime" } },
-    ]);
+    expect(calls).toEqual([]);
   });
 
   it("keeps a lease while background work continues", async () => {
@@ -187,17 +187,23 @@ describe("useRuntimeLease: only real leases count", () => {
     await flush();
     calls.length = 0;
 
+    // The recorded lease is not thrown away when the user leaves: the next
+    // decision sees the project as already acquired and stays silent.
     rerender(deps({ activeProject: null, revision: "none" }));
     await flush();
-    expect(calls).toEqual([
-      { cmd: "runtime_release_project", args: { scopeKey: "/p/a/.yi-agent/runtime" } },
-    ]);
+    expect(calls).toEqual([]);
+    calls.length = 0;
+
+    rerender(deps({ activeProject: "/p/a", revision: "back" }));
+    await flush();
+    expect(calls).toEqual([]);
   });
 
-  it("discards a late result for a project the user already left", async () => {
-    // Switching A -> B while A's preparation is in flight must not resurrect A:
-    // applying the late answer would record a lease the decision has since
-    // released, and it would never be released again.
+  it("retains a late result for a project the user already left", async () => {
+    // Switching A -> B while A's preparation is in flight must keep A's lease, not
+    // throw it away: A's daemon is already running, and releasing it here would
+    // make the next visit start a second one, and the late answer's scope is the
+    // only thing that could ever have named it.
     let answerA: (view: unknown) => void = () => {};
     const acquireA = new Promise((resolve) => {
       answerA = resolve;
@@ -228,22 +234,20 @@ describe("useRuntimeLease: only real leases count", () => {
     answerA({ scopeKey: "/p/a/.yi-agent/runtime", attemptId: "1", state: "managedReady", retry: "backoff" });
     await flush();
 
-    const releasedAfterLateAnswer = calls
-      .filter((call) => call.cmd === "runtime_release_project")
-      .map((call) => (call.args as { scopeKey: string }).scopeKey);
-    // A late lease must not be left behind, and must not be released twice: the
-    // decision made while its acquire was in flight cannot release a lease that
-    // did not exist yet, so the late answer is the one that lets it go.
-    expect(releasedAfterLateAnswer).toEqual(["/p/a/.yi-agent/runtime"]);
+    // A late answer records A as held without a release, and B is already held:
+    // neither project is ever released by a switch.
+    expect(calls.filter((call) => call.cmd === "runtime_release_project")).toEqual([]);
 
     calls.length = 0;
     rerender(deps({ activeProject: null, revision: "none" }));
     await flush();
-    const released = calls
-      .filter((call) => call.cmd === "runtime_release_project")
-      .map((call) => (call.args as { scopeKey: string }).scopeKey);
-    // And the discarded project is not resurrected by the later decision.
-    expect(released).toEqual(["/p/b/.yi-agent/runtime"]);
+    expect(calls).toEqual([]);
+
+    // Coming back to A does not acquire it again: its late answer was retained.
+    calls.length = 0;
+    rerender(deps({ activeProject: "/p/a", revision: "back" }));
+    await flush();
+    expect(calls.filter((call) => call.cmd === "runtime_acquire_project")).toEqual([]);
   });
 });
 
@@ -354,7 +358,7 @@ describe("useRuntimeLease: preparation failures are reported, not swallowed", ()
     expect(result.current.issues.get("/p/a")?.reason).toContain("准备失败");
   });
 
-  it("still releases a held lease after an explicit retry throws", async () => {
+  it("keeps a held lease after an explicit retry throws", async () => {
     let attempts = 0;
     invokeImpl = async (cmd) => {
       if (cmd === "runtime_acquire_project") {
@@ -370,7 +374,13 @@ describe("useRuntimeLease: preparation failures are reported, not swallowed", ()
     await flush();
     rerender(deps({ activeProject: null, revision: "left" }));
     await flush();
-    expect(calls.some((call) => call.cmd === "runtime_release_project")).toBe(true);
+    expect(calls.some((call) => call.cmd === "runtime_release_project")).toBe(false);
+    // And the retained lease is not acquired a second time when the user
+    // returns: the daemon never stopped.
+    calls.length = 0;
+    rerender(deps({ activeProject: "/p/a", revision: "back" }));
+    await flush();
+    expect(calls.filter((call) => call.cmd === "runtime_acquire_project")).toEqual([]);
   });
 
   it("does not spin: a blocked answer is not retried until the user asks", async () => {
@@ -461,7 +471,7 @@ describe("useRuntimeLease: preparation failures are reported, not swallowed", ()
     expect(result.current.issues.get("/p/b")).toBeUndefined();
   });
 
-  it("releases a blocked project the shell still holds when the user leaves", async () => {
+  it("keeps a blocked project the shell still holds when the user leaves", async () => {
     invokeImpl = async (cmd, args) => {
       if (cmd === "runtime_acquire_project") {
         const project = (args as { project: string }).project;
@@ -486,12 +496,10 @@ describe("useRuntimeLease: preparation failures are reported, not swallowed", ()
     rerender(deps({ activeProject: null, revision: "none" }));
     await flush();
 
-    expect(calls).toEqual([
-      { cmd: "runtime_release_project", args: { scopeKey: "/p/a/.yi-agent/runtime" } },
-    ]);
+    expect(calls).toEqual([]);
   });
 
-  it("keeps a blocked project's failure visible after the lease is released", async () => {
+  it("keeps a blocked project's failure visible after the lease is retained", async () => {
     invokeImpl = async (cmd) => {
       if (cmd === "runtime_acquire_project") {
         return {
@@ -518,7 +526,7 @@ describe("useRuntimeLease: preparation failures are reported, not swallowed", ()
     expect(result.current.issues.get("/p/a")?.state).toBe("blocked");
   });
 
-  it("keeps working after the scope lookup fails, and can still release", async () => {
+  it("keeps working after the scope lookup fails, and does not release", async () => {
     // A rejected `runtime_scope_for_project` used to reject the serialised chain
     // itself, so every later acquire and release silently stopped running. The
     // lease was then held by a shell that would never let it go.
@@ -548,20 +556,22 @@ describe("useRuntimeLease: preparation failures are reported, not swallowed", ()
       calls.filter((call) => call.cmd === "runtime_acquire_project").length,
     ).toBeGreaterThanOrEqual(2);
 
-    // Leaving must still release: a failed lookup earlier cannot poison the chain.
+    // A failed lookup earlier must not poison the chain: leaving still runs a
+    // decision, and that decision acquires rather than releases.
     calls.length = 0;
-    rerender(deps({ activeProject: null, revision: "none" }));
+    rerender(deps({ activeProject: "/p/b", revision: "none" }));
     await flush();
     expect(calls).toContainEqual({
-      cmd: "runtime_release_project",
-      args: { scopeKey: "/p/a/.yi-agent/runtime" },
+      cmd: "runtime_acquire_project",
+      args: { project: "/p/b" },
     });
+    expect(calls.some((call) => call.cmd === "runtime_release_project")).toBe(false);
   });
 
-  it("releases a held project when the scope lookup keeps failing and the user leaves", async () => {
+  it("keeps a held project when the scope lookup keeps failing and the user leaves", async () => {
     // The acquire did happen, so a lease exists even though its key could not be
-    // resolved. The shell's own canonical key is asked for once more at release
-    // time rather than being remembered from a failed lookup.
+    // resolved. Leaving must not release it, and a missing key must not make the
+    // hook invent one or act on the project behind the shell's back.
     let scopeCalls = 0;
     invokeImpl = async (cmd, args) => {
       if (cmd === "runtime_acquire_project") {
@@ -585,10 +595,7 @@ describe("useRuntimeLease: preparation failures are reported, not swallowed", ()
     rerender(deps({ activeProject: null, revision: "none" }));
     await flush();
 
-    expect(calls).toContainEqual({
-      cmd: "runtime_release_project",
-      args: { scopeKey: "/p/a/.yi-agent/runtime" },
-    });
+    expect(calls).toEqual([]);
   });
 
   it("never renders the native reason verbatim", async () => {

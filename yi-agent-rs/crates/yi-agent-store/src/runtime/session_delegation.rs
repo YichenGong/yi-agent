@@ -26,7 +26,7 @@ use yi_agent_lifecycle::session_delegation::{
 };
 
 use crate::repository::SessionBindingCommit;
-use crate::runtime::{RuntimeCoordinator, RuntimeCoordinatorError};
+use crate::runtime::{RuntimeCoordinator, RuntimeCoordinatorError, lock_unpoisoned};
 
 /// Whether a presented turn is the open turn.
 ///
@@ -165,10 +165,7 @@ impl RuntimeCoordinator {
             )
         })?;
         let (role, record) = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             repository
                 .session_prepare_facts(&request)
                 .map_err(lift_session_failure)?
@@ -199,9 +196,7 @@ impl RuntimeCoordinator {
             // Still the same live owner in the same generation: reuse, do not bump.
             // A new epoch per turn would make every turn look like a driver
             // replacement and force a stop proof that has nothing to prove.
-            self.session_delegation_state()
-                .lock()
-                .expect("session delegation mutex poisoned")
+            lock_unpoisoned(self.session_delegation_state())
                 .bindings
                 .insert(request.root.root_id.clone(), current.clone());
             return Ok(current.clone());
@@ -230,10 +225,7 @@ impl RuntimeCoordinator {
         // opaque repository failure. Without this lift the loser of a concurrent
         // prepare saw only `InvalidState`, i.e. "the daemon is broken", and had no
         // way to know it should re-read the binding instead of restarting.
-        let committed = self
-            .repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        let committed = lock_unpoisoned(&self.repository)
             .commit_session_binding(&commit)
             .map_err(lift_session_failure)?;
         let binding = SessionBinding {
@@ -245,9 +237,7 @@ impl RuntimeCoordinator {
             },
             capability: SecretCapability::new(self.new_session_secret()),
         };
-        self.session_delegation_state()
-            .lock()
-            .expect("session delegation mutex poisoned")
+        lock_unpoisoned(self.session_delegation_state())
             .bindings
             .insert(request.root.root_id.clone(), binding.clone());
         Ok(binding)
@@ -287,9 +277,7 @@ impl RuntimeCoordinator {
                     "a resume digest may not be empty",
                 ));
             }
-            self.repository
-                .lock()
-                .expect("runtime repository mutex poisoned")
+            lock_unpoisoned(&self.repository)
                 .set_session_resume_digest(&attached.root_task_id, &digest)?;
         }
         Ok(AttachedSessionContainer {
@@ -344,10 +332,7 @@ impl RuntimeCoordinator {
             evidence_json: None,
             execution_set_version: 0,
         };
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
-            .register_session_host_execution(&row)?;
+        lock_unpoisoned(&self.repository).register_session_host_execution(&row)?;
         Ok(execution)
     }
 
@@ -382,9 +367,7 @@ impl RuntimeCoordinator {
                 reason: format!("a stop proof is unserialisable: {error}"),
             }
         })?;
-        self.repository
-            .lock()
-            .expect("runtime repository mutex poisoned")
+        lock_unpoisoned(&self.repository)
             .record_session_host_stop(&crate::repository::SessionHostStop {
                 execution_id: evidence.execution.execution_id.clone(),
                 root: fence.root.root_id.clone(),
@@ -418,10 +401,7 @@ impl RuntimeCoordinator {
                 ),
             });
         }
-        let mut state = self
-            .session_delegation_state()
-            .lock()
-            .expect("session delegation mutex poisoned");
+        let mut state = lock_unpoisoned(self.session_delegation_state());
         let Some(live) = state.bindings.get(&binding.fence.root.root_id) else {
             return Err(RuntimeCoordinatorError::SessionDelegation {
                 code: SessionFailureCode::StaleBinding,
@@ -452,10 +432,7 @@ impl RuntimeCoordinator {
     /// Closes one turn. Idempotent for the matching turn; an old turn may not close
     /// a newer one.
     pub fn end_session_turn(&self, turn: &SessionTurn) -> Result<(), RuntimeCoordinatorError> {
-        let mut state = self
-            .session_delegation_state()
-            .lock()
-            .expect("session delegation mutex poisoned");
+        let mut state = lock_unpoisoned(self.session_delegation_state());
         let Some(open) = state.turns.get_mut(&turn.fence.root.root_id) else {
             return Ok(());
         };
@@ -483,10 +460,7 @@ impl RuntimeCoordinator {
                 reason: "the control stream belongs to an older daemon generation".to_string(),
             });
         }
-        let state = self
-            .session_delegation_state()
-            .lock()
-            .expect("session delegation mutex poisoned");
+        let state = lock_unpoisoned(self.session_delegation_state());
         let Some(live) = state.bindings.get(&binding.fence.root.root_id) else {
             return Err(RuntimeCoordinatorError::SessionDelegation {
                 code: SessionFailureCode::StaleBinding,
@@ -530,10 +504,7 @@ impl RuntimeCoordinator {
     ) -> Result<yi_agent_lifecycle::foreground::ExecutionIdentity, RuntimeCoordinatorError> {
         self.open_host_control(binding)?;
         {
-            let state = self
-                .session_delegation_state()
-                .lock()
-                .expect("session delegation mutex poisoned");
+            let state = lock_unpoisoned(self.session_delegation_state());
             let Some(open) = state.turns.get(&binding.fence.root.root_id) else {
                 return Err(RuntimeCoordinatorError::SessionDelegation {
                     code: SessionFailureCode::AdmissionClosed,
@@ -588,10 +559,7 @@ impl RuntimeCoordinator {
                 reason: "the turn belongs to an older daemon generation".to_string(),
             });
         }
-        let state = self
-            .session_delegation_state()
-            .lock()
-            .expect("session delegation mutex poisoned");
+        let state = lock_unpoisoned(self.session_delegation_state());
         let Some(open) = state.turns.get(&turn.fence.root.root_id) else {
             return Err(RuntimeCoordinatorError::SessionDelegation {
                 code: SessionFailureCode::AdmissionClosed,
@@ -628,10 +596,7 @@ impl RuntimeCoordinator {
         root_task_id: &TaskId,
         capability: &str,
     ) -> Result<bool, RuntimeCoordinatorError> {
-        let state = self
-            .session_delegation_state()
-            .lock()
-            .expect("session delegation mutex poisoned");
+        let state = lock_unpoisoned(self.session_delegation_state());
         let Some(live) = state.bindings.get(&root_task_id.to_string()) else {
             return Ok(false);
         };
@@ -675,9 +640,7 @@ impl RuntimeCoordinator {
     /// this process hands out but no transaction ever recorded.
     #[cfg(any(test, feature = "foreground-test-support"))]
     pub fn has_live_binding_for_test(&self, root: &str) -> bool {
-        self.session_delegation_state()
-            .lock()
-            .expect("session delegation mutex poisoned")
+        lock_unpoisoned(self.session_delegation_state())
             .bindings
             .contains_key(root)
     }
@@ -704,10 +667,7 @@ impl RuntimeCoordinator {
             return Ok(());
         }
         let (role, closed) = {
-            let repository = self
-                .repository
-                .lock()
-                .expect("runtime repository mutex poisoned");
+            let repository = lock_unpoisoned(&self.repository);
             let role = repository
                 .task_role(root_task_id)
                 .or_else(|error| match error {
@@ -760,10 +720,7 @@ impl RuntimeCoordinator {
                 // Managed identity is authenticated by the guardian ledger, which
                 // the attach path already resolved. Nothing here may invent it, and
                 // an unmanaged daemon must not accept a managed claim it cannot check.
-                let managed = self
-                    .managed_authorizations
-                    .lock()
-                    .expect("managed authorizations mutex poisoned");
+                let managed = lock_unpoisoned(&self.managed_authorizations);
                 let Some(ledger) = managed.as_ref() else {
                     return Err(RuntimeCoordinatorError::session_delegation(
                         SessionFailureCode::AuthorityDenied,
@@ -818,10 +775,7 @@ impl RuntimeCoordinator {
             }
             SessionIdentity::LegacyUpgrade(secret) => {
                 let digest = super::digest_hex(secret.expose());
-                let attached = self
-                    .repository
-                    .lock()
-                    .expect("runtime repository mutex poisoned")
+                let attached = lock_unpoisoned(&self.repository)
                     .application_root_capability_matches(
                         &root_session_id(&request.root.session_id)?,
                         root,

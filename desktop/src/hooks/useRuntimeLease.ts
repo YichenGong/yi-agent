@@ -24,11 +24,18 @@ import {
  *
  * * it runs the decision whenever the open thread or a busy thread changes,
  * * it serialises the resulting calls (two rapid switches must not interleave an
- *   acquire and a release of the same project),
+ *   acquire and an acquire of the same project),
  * * it reports a preparation failure against its project, so the user can see it
  *   and retry deliberately, and
  * * it can prepare one project on demand, which is what keeps a first
  *   `thread/start` from creating a conversation with no tools.
+ *
+ * Demand only ever acquires. A project whose daemon has been opened stays leased
+ * for the rest of the desktop session; the native quit path
+ * (`runtime_lifecycle.rs::shutdown`) releases every held lease in parallel on app
+ * exit. Nothing here calls `runtime_release_project` -- releasing on a project
+ * switch used to drain and kill daemons whose parent turn had gone idle while its
+ * subagents still ran.
  *
  * It is a no-op for the remote web client, which has no Tauri shell and no
  * sidecar of its own.
@@ -73,22 +80,22 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
   // rendered, and making it state would re-render the whole app on every switch.
   //
   // The single source of truth is still the native side (`runtime_registered_projects`);
-  // this set only decides *when to ask*, so a stale entry costs one refused
-  // release, never a wrong "this project is ready".
+  // this set only decides *when to ask*, so a stale entry costs one skipped
+  // acquire, never a wrong "this project is ready".
   const owned = useRef<Set<string>>(new Set());
   // Projects whose acquire actually reported a held lease. A project whose
-  // acquire is still in flight is in `owned` as a reservation only: releasing it
-  // now would act on a lease that does not exist yet, and the late answer is what
-  // releases it if the user has since left.
+  // acquire is still in flight is in `owned` as a reservation only: recording it
+  // as held before its answer arrives would claim a lease that does not exist yet.
   const held = useRef<Set<string>>(new Set());
   // The wanted set as of the latest decision. A preparation that finishes later
-  // compares against this: a project the user has since left must not be recorded
-  // as held, or it would never be released.
+  // compares against this, so it can tell "the user is still here" from "the user
+  // has moved on"; a project the user left still keeps its lease (see
+  // `lib/runtimeLease.ts`), it just stops being reported as a wanted one.
   const wanted = useRef<Set<string>>(new Set());
-  // The scope key the shell resolved for each project. Release needs the key, not
-  // the path: the key is the canonical runtime directory, and the shell refuses to
-  // act on a key it never resolved. Asking the shell keeps one canonicalisation
-  // instead of two that could disagree about which directory a scope names.
+  // The scope key the shell resolved for each project. The key is the canonical
+  // runtime directory, and the shell refuses to act on a key it never resolved;
+  // asking the shell keeps one canonicalisation instead of two that could
+  // disagree about which directory a scope names.
   const scopes = useRef<Map<string, string>>(new Map());
   // Serialise the calls: each run waits for the previous one.
   const chain = useRef<Promise<void>>(Promise.resolve());
@@ -164,18 +171,11 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
       }
 
       // A late answer for a project the decision has since dropped must not
-      // resurrect it: release a lease it did bring, and keep no failure for a
-      // project nobody is looking at.
+      // resurrect it as *wanted*: no failure is kept for a project nobody is
+      // looking at. The lease itself is kept, though -- an opened daemon stays
+      // resident until the desktop exits, and dropping it here would make the
+      // next visit start a second one while the first is still running.
       if (!wanted.current.has(project)) {
-        owned.current.delete(project);
-        held.current.delete(project);
-        const lateScope = scopes.current.get(project) ?? view.scopeKey ?? null;
-        if (leasesHeld && lateScope) {
-          await invoke("runtime_release_project", { scopeKey: lateScope }).catch(
-            () => {},
-          );
-          scopes.current.delete(project);
-        }
         return;
       }
 
@@ -201,25 +201,17 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
       // runtime that refused a lease (embedded or legacy) as well.
       //
       // Always ask the shell: it owns the one canonicalisation of a project path,
-      // and a release must speak the key it resolved, not one echoed in an
-      // acquire reply. A failed lookup is *not* fatal: the chain is shared by
-      // every later acquire and release, so letting the rejection through would
-      // stop them all and strand the lease. The key is asked for again when a
-      // release is actually needed.
+      // and a native question about this project must speak the key it resolved,
+      // not one echoed in an acquire reply. A failed lookup is *not* fatal: the
+      // chain is shared by every later acquire, so letting the rejection through
+      // would stop them all.
       const scopeKey = await invoke<string | null>("runtime_scope_for_project", {
         project,
       }).catch((): string | null => null);
       if (scopeKey) scopes.current.set(project, scopeKey);
-      // A late answer for a project the decision has since dropped must not
-      // resurrect it: release it now instead of leaving a lease with no owner.
-      if (!wanted.current.has(project)) {
-        owned.current.delete(project);
-        held.current.delete(project);
-        if (scopeKey) {
-          await invoke("runtime_release_project", { scopeKey }).catch(() => {});
-          scopes.current.delete(project);
-        }
-      }
+      // A late answer for a project the decision has since dropped keeps its
+      // lease for the same reason as above: the daemon is resident, and only the
+      // quit drain is allowed to release it. Nothing is resurrected as wanted.
     },
     [clearIssue, noteIssue],
   );
@@ -243,7 +235,7 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
         // A thrown command is a refusal too, but the exception text can carry
         // paths or credential-shaped values, so the page gets a fixed sentence.
         // A failed command gives no evidence that a previous lease disappeared.
-        // Preserve its release obligation; only discard a never-held reservation.
+        // Preserve the lease; only discard a never-held reservation.
         if (!held.current.has(project)) owned.current.delete(project);
         if (wanted.current.has(project)) {
           noteIssue(project, {
@@ -303,7 +295,8 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
     );
     // A held-but-blocked project must be acquirable again when the user asks,
     // even though it is still in `owned`. Every other owned project stays in the
-    // decision so leaving it still releases its lease.
+    // decision as already-acquired: ownership is only ever added to during a
+    // session, never released here.
     const ownedForDecision = [...owned.current].filter(
       (project) => !(forced.current.has(project) && wantedNow.has(project)),
     );
@@ -316,7 +309,7 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
     const retried = new Set(forced.current);
     forced.current.clear();
 
-    if (decision.acquire.length === 0 && decision.release.length === 0) return;
+    if (decision.acquire.length === 0) return;
 
     // Supersede before queueing, not when the chain reaches this decision: a
     // retry must invalidate the answer already on the wire, or a late reply from
@@ -330,10 +323,9 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
     }
 
     // Reserve the *intent*, not a lease: a second run before the first finishes
-    // must not decide to release a project whose acquire is still in flight. The
+    // must not decide to acquire a project whose acquire is still in flight. The
     // reservation is released again if the answer is not a held lease.
     for (const project of decision.acquire) owned.current.add(project);
-    for (const project of decision.release) owned.current.delete(project);
 
     void enqueue(async () => {
       for (const project of decision.acquire) {
@@ -348,30 +340,6 @@ export function useRuntimeLease(deps: LeaseDeps): RuntimeLeaseFeedback {
             stage: "acquire",
             reason: `${ACQUIRE_FAILED_REASON}（已重试仍失败）`,
           });
-        }
-      }
-      for (const project of decision.release) {
-        // Only a project whose acquire reported a lease can be released. One whose
-        // acquire is still in flight is handled when its answer arrives: releasing
-        // now would either fail or race a lease that is about to be granted.
-        if (!held.current.has(project) && !scopes.current.has(project)) continue;
-        // A key may be missing because the acquire's lookup failed. Ask the shell
-        // now rather than leaving a real lease unreleased; inventing one from the
-        // path would ask it to act on a scope it never resolved.
-        let scopeKey = scopes.current.get(project) ?? null;
-        if (!scopeKey) {
-          scopeKey = await invoke<string | null>("runtime_scope_for_project", {
-            project,
-          }).catch((): string | null => null);
-        }
-        if (!scopeKey) continue;
-        try {
-          await invoke("runtime_release_project", { scopeKey });
-          scopes.current.delete(project);
-          held.current.delete(project);
-        } catch {
-          // Releasing is best-effort here; the quit drain is the authoritative
-          // path and reports its own failures.
         }
       }
     });
