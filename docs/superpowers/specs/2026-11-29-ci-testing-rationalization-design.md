@@ -7,7 +7,7 @@
 当前测试体系存在明显的不对称：后端主工作区与构建脚本侧有**重复执行**和**半建成门禁**，而桌面原生壳层（Tauri Rust）处于**CI 零覆盖**状态。
 
 1. **桌面原生壳层 CI 零覆盖（Underdesign）**
-   - `desktop/src-tauri/` 有 227 条测试（涵盖 `close_hides_window`、`main_window_csp`、`app_command_capability`、`build_kind_agreement`、`bridge`、`window`、`island`、`island_macos`、`login_shell_path`、`remote/*`）。
+   - `desktop/src-tauri/` 有 235 条测试（初版估算 227 条；实测 `just desktop-rust-check` 报告 235 条，以 235 为准。涵盖 `close_hides_window`、`main_window_csp`、`app_command_capability`、`build_kind_agreement`、`bridge`、`window`、`island`、`island_macos`、`login_shell_path`、`remote/*`）。
    - GitHub Actions（`.github/workflows/ci.yml`）和 GitLab CI（`.gitlab-ci.yml`）中均没有任何 job 执行这些测试；`.github/workflows/ci.yml:168` 的注释甚至引用了并不存在的 `desktop-rust` job。
    - 桌面壳层的编译需要 `desktop/dist/`（`tauri.conf.json` 的 `frontendDist`）与 `desktop/src-tauri/binaries/yi-agent-<host-triple>`（`externalBin`），两者均在 `.gitignore` 中、干净 checkout 上不存在。
 
@@ -22,7 +22,7 @@
 ## 目标与非目标
 
 ### 目标
-1. 接通 `desktop/src-tauri/` 全部 227 条 Rust 测试到 GitHub PR（`macos` job）与 GitLab push（`ci-push` job），提供统一的本地/CI 入口 `just desktop-rust-check`。
+1. 接通 `desktop/src-tauri/` 全部 235 条 Rust 测试到 GitHub PR（`macos` job）与 GitLab push（`ci-push` job），提供统一的本地/CI 入口 `just desktop-rust-check`。
 2. 消除 GitLab `ci-push` 对 `runtime-lifecycle-check` 的重复执行，并移除已无调用方的 `runtime-lifecycle-check` recipe。
 3. 消除 GitHub `kanban` 与 GitLab `ci-kanban` 对看板 Rust crate 的重复测试，让两个 job 聚焦于看板前端 UI 检查（`just kanban-ui-check`），同时保留 `just kanban-workspace-check` 与 `just kanban-check` 供本地定向运行。
 4. 撤除 `test-count-check`（含脚本与基线）和 `coverage-floor`（含脚本），将 `just ci` 依赖数从 24 精简为 23。
@@ -42,7 +42,7 @@
 - `desktop/src-tauri/build.rs` 调用 `tauri_build::try_build(...)`，在编译期校验：
   1. `tauri.conf.json` 中 `build.frontendDist`（即 `desktop/dist`）存在；
   2. `bundle.externalBin`（即 `desktop/src-tauri/binaries/yi-agent-<host-triple>`）存在。
-- `desktop/src-tauri` 的 227 条测试（含 `lib.rs` 单元测试、`close_hides_window`、`main_window_csp`、`app_command_capability`、`build_kind_agreement`）全部只依赖编译期存在性，**不**在测试运行期执行 sidecar 二进制或加载真实前端静态资源。
+- `desktop/src-tauri` 的 235 条测试（含 `lib.rs` 单元测试、`close_hides_window`、`main_window_csp`、`app_command_capability`、`build_kind_agreement`）全部只依赖编译期存在性，**不**在测试运行期执行 sidecar 二进制或加载真实前端静态资源。
 - 本地开发机上 `desktop/dist/` 和 `desktop/src-tauri/binaries/yi-agent-<triple>` 可能已经包含真实构建产物，脚本**绝不能覆盖或删除已有真实文件**。
 
 #### 脚本行为规范（`desktop/scripts/test-tauri-rust.sh`）
@@ -128,17 +128,17 @@ desktop-rust-check *ARGS:
 - `docs/project-management/tooling.md`：
   - 将“测试计数门禁”和“单模块覆盖率下限”两条状态从 `[x]` 改为 `[-]`（已放弃），说明撤除理由（各仅覆盖 1/19 crate 或 1 个文件，维护成本高于信号价值）；同步更新 `docs/project-management/README.md` 的 `tooling` 计数。
 - `docs/project-management/ci-cd.md`：
-  - 新增一条 `[x]` 条目记录本次治理（接入 `desktop-rust-check` 覆盖 227 条测试、移除 GitLab 重复的 `runtime-lifecycle-check` 与两端重复的 `kanban-workspace-check`、撤除 `test-count-check` / `coverage-floor`），并同步更新 `docs/project-management/README.md` 的 `ci-cd` 计数。
+  - 新增一条 `[x]` 条目记录本次治理（接入 `desktop-rust-check` 覆盖 235 条测试、移除 GitLab 重复的 `runtime-lifecycle-check` 与两端重复的 `kanban-workspace-check`、撤除 `test-count-check` / `coverage-floor`），并同步更新 `docs/project-management/README.md` 的 `ci-cd` 计数。
 
 ## 风险与回滚
 
-- **风险 1**：GitHub `macos-15` runner 上 `desktop/src-tauri` 首次编译拉取 crate 与构建耗时增加（估计 2–4 分钟，命中 `Swatinem/rust-cache@v2` 后降到约 30–60 秒）。可接受，因为换回的是 227 条核心桌面测试从 0 覆盖到全覆盖。
+- **风险 1**：GitHub `macos-15` runner 上 `desktop/src-tauri` 首次编译拉取 crate 与构建耗时增加（估计 2–4 分钟，命中 `Swatinem/rust-cache@v2` 后降到约 30–60 秒）。可接受，因为换回的是 235 条核心桌面测试从 0 覆盖到全覆盖。
 - **风险 2**：`desktop/scripts/test-tauri-rust.sh` 在异常中断时可能残留占位文件。由于 `desktop/dist` 和 `desktop/src-tauri/binaries` 均在 `desktop/.gitignore` 中，且 `trap cleanup EXIT` 覆盖正常/失败退出，风险极低；本地若有真实文件则完全不触碰。
 - **回滚**：全部改动集中在脚本、justfile、两个 CI 配置和文档，不涉及任何产品运行时逻辑，单个 revert commit 即可完整回滚。
 
 ## 验收标准
 
-1. `cd yi-agent-rs && just desktop-rust-check` 通过（227 条测试全绿）。
+1. `cd yi-agent-rs && just desktop-rust-check` 通过（235 条测试全绿）。
 2. 在不包含 `desktop/dist` 和 `desktop/src-tauri/binaries` 的干净 worktree 中执行 `cd yi-agent-rs && just desktop-rust-check` 全绿，且退出后 `desktop/dist` 与 `desktop/src-tauri/binaries` 不残留。
 3. 在已有 `desktop/dist/index.html` 与 `desktop/src-tauri/binaries/yi-agent-<triple>` 的目录中执行 `cd yi-agent-rs && just desktop-rust-check`，结束后原有文件内容保持原样。
 4. `cd yi-agent-rs && just ci` 全绿（23 项依赖，含 `desktop-target-dir-check`、`nightly-workflow-check`、`affected-check` 等）。

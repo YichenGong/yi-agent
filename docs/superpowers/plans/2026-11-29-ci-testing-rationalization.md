@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Wire the 227 Tauri Rust tests (`desktop/src-tauri`) into GitHub Actions and GitLab CI via `just desktop-rust-check`, remove duplicated CI execution (`runtime-lifecycle-check` on GitLab and `kanban-workspace-check` on both CIs), and retire the two single-point half-built gates (`test-count-check` and `coverage-floor`).
+**Goal:** Wire the 235 Tauri Rust tests (`desktop/src-tauri`) into GitHub Actions and GitLab CI via `just desktop-rust-check`, remove duplicated CI execution (`runtime-lifecycle-check` on GitLab and `kanban-workspace-check` on both CIs), and retire the two single-point half-built gates (`test-count-check` and `coverage-floor`).
 
 **Architecture:** Add a self-contained runner script `desktop/scripts/test-tauri-rust.sh` that supplies minimal placeholder `desktop/dist/` and `desktop/src-tauri/binaries/yi-agent-<host-triple>` only when missing, cleans up only what it created on `EXIT`, and runs `cargo test --manifest-path desktop/src-tauri/Cargo.toml "$@"`. Expose it as `just desktop-rust-check` and wire it into GitHub `macos` and GitLab `ci-push`. Remove redundant CI steps and half-built gate scripts/recipes, then update `CLAUDE.md` and `docs/project-management/`.
 
@@ -127,7 +127,7 @@ desktop-rust-check *ARGS:
 
 2. In this clean worktree (where `desktop/dist` and `desktop/src-tauri/binaries` do not exist), run the full Tauri Rust test suite and confirm cleanup:
    Run: `cd yi-agent-rs && just desktop-rust-check && test ! -e ../desktop/dist && test ! -e ../desktop/src-tauri/binaries`
-   Expected: All 227 tests pass (exit 0), and neither `desktop/dist` nor `desktop/src-tauri/binaries` remains afterwards.
+   Expected: All 235 tests pass (exit 0), and neither `desktop/dist` nor `desktop/src-tauri/binaries` remains afterwards.
 
 3. Verify pre-existing files are never overwritten or deleted (using `DESKTOP_TAURI_CARGO_BIN=true` for fast check, then remove the temp fixtures):
    Run:
@@ -302,7 +302,7 @@ In `CLAUDE.md` under `Commit 规范`:
    - Change the two `[x]` entries for `测试计数门禁（证明测试真的被调度）` and `单模块覆盖率下限（scripts/coverage-floor.sh）` to `[-]` and append a concise note explaining why they were retired (single-crate / single-file coverage with high maintenance or 40-min rebuild cost; see `docs/superpowers/specs/2026-11-29-ci-testing-rationalization-design.md`).
 2. In `docs/project-management/ci-cd.md`:
    - Append one `[x]` entry documenting:
-     - `just desktop-rust-check` (`desktop/scripts/test-tauri-rust.sh`) wired into GitHub `macos` and GitLab `ci-push` (227 Tauri Rust tests, safe placeholder creation/cleanup on clean checkout)
+     - `just desktop-rust-check` (`desktop/scripts/test-tauri-rust.sh`) wired into GitHub `macos` and GitLab `ci-push` (235 Tauri Rust tests, safe placeholder creation/cleanup on clean checkout)
      - Removed duplicate `just runtime-lifecycle-check` from GitLab `ci-push` and `justfile`
      - Removed duplicate `just kanban-workspace-check` from GitHub `kanban` and GitLab `ci-kanban` (UI-only jobs; recipe retained for local use)
      - Retired `test-count-check` and `coverage-floor` (`just ci` 24 → 23)
@@ -318,7 +318,7 @@ just desktop-rust-check
 just ci
 ```
 Expected:
-- `just desktop-rust-check`: 227 passed, 0 failed; `desktop/dist` and `desktop/src-tauri/binaries` do not remain in clean worktree.
+- `just desktop-rust-check`: 235 passed, 0 failed; `desktop/dist` and `desktop/src-tauri/binaries` do not remain in clean worktree.
 - `just ci`: `CI passed` (all 23 gates green).
 
 - [ ] **Step 4: Commit Task 4**
