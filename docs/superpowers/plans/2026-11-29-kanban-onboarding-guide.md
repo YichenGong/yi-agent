@@ -32,6 +32,21 @@
 - Modify: `README.md` — 在 superpowers 小节末尾补充看板使用指南链接。
 - Modify: `docs/guide.md` — 新增「项目看板（Superpowers Kanban）」小节并链接到 `docs/kanban-guide.md`。
 
+## 执行编排（并行安全）
+
+文件互不重叠的任务并行；`App.tsx` 与 `App.test.tsx` 串行（同一文件、且 `App.tsx`
+的类型检查依赖前序任务的产物）。
+
+| 波次 | 任务 | 触及文件（互不重叠才可并行） |
+|---|---|---|
+| 1（并行） | Task 1 | `lib/kanbanGuide.ts` + test |
+| 1（并行） | Task 2 | `components/KanbanGuideModal.tsx` + test |
+| 1（并行） | Task 3 | `components/ProjectKanban.tsx` + test |
+| 1（并行） | Task 6 | `docs/kanban-guide.md`、`README.md`、`docs/guide.md` |
+| 2 | Task 4 | `App.tsx`（依赖 Task 1/2/3 的导出与 prop） |
+| 3 | Task 5 | `App.test.tsx`（依赖 Task 4 的接线） |
+| 4 | Task 7 | 无代码改动（全量验证） |
+
 ---
 
 ### Task 1: 纯逻辑模块 `desktop/src/lib/kanbanGuide.ts` + 单元测试
@@ -589,43 +604,32 @@ git commit -m "feat(desktop): add guide entry buttons to ProjectKanban header an
 
 ---
 
-### Task 4: `App.tsx` 宿主接线（首次自动弹出 + 重看 + 一键安装）+ 集成测试
+### Task 4: `App.tsx` 宿主接线（首次自动弹出 + 重看 + 一键安装，仅代码）
+
+> **执行顺序约束（并行安全）：** 本任务只改 `desktop/src/App.tsx`，**不要**改
+> `desktop/src/App.test.tsx`。集成测试在 Task 5 单独进行，两任务串行，避免同一
+> 文件在并行 worktree 里各改一半。
 
 **Files:**
 - Modify: `desktop/src/App.tsx`
-- Modify: `desktop/src/App.test.tsx`
 
-- [ ] **Step 1: 检查 `desktop/src/App.test.tsx` 中 `localStorage` 清理与 `skill/list` mock**
+- [ ] **Step 1: 落接线实现**
 
-先用 `grep` 确认 `App.test.tsx` 的 `beforeEach` / `afterEach` 是否清理 `localStorage`，以及 `skill/list` 和 `thread/start` / `turn/start` 在 mock 中的默认应答。
-注意：因为我们新增「首次打开看板自动弹出引导」，**现有 `App.test.tsx` 中测试看板的旧用例不受阻塞，但若在 `beforeEach` 未清理 `localStorage` 可能会导致用例间状态泄漏**；确认每个新用例显式 `localStorage.removeItem(KANBAN_GUIDE_STORAGE_KEY)` 或在 `beforeEach` 清理。
+按下面 Step 4 的 9 条改动实现。实现完只需确认 `cd desktop && npx tsc --noEmit`
+（或 `npm run build` 前的 `tsc`）通过；集成测试由 Task 5 编写。
 
-- [ ] **Step 2: 在 `desktop/src/App.test.tsx` 看板测试套件中新增集成测试**
+- [ ] **Step 2: 提交 Task 4**
 
-追加 4 个测试：
-1. `首次点「添加看板」成功后自动打开项目看板并弹出新手引导`：
-   - 清理 `KANBAN_GUIDE_STORAGE_KEY`；
-   - 点「添加看板」→ `kanban/add` 成功 → 出现 `role="dialog"` 且含「认识项目看板」；
-   - 关闭引导后再次点击项目看板行，不再自动弹出 `role="dialog"`。
-2. `首次打开已添加项目的看板时自动弹出新手引导，关闭后可从顶栏「使用说明」重看`：
-   - 清理 `KANBAN_GUIDE_STORAGE_KEY`；
-   - 点击 `[data-kanban-row="/proj"]` → 自动出现「认识项目看板」弹窗；
-   - 点「关闭」按钮（或按 Esc）→ 弹窗消失；
-   - 点「使用说明」按钮 → 弹窗重新出现。
-3. `添加看板失败时不弹出新手引导`：
-   - 令 `kanban/add` reject；
-   - 点「添加看板」→ 弹窗不出现。
-4. `在引导第 3 步点「一键安装 Superpowers」会新建会话并发送安装指令`：
-   - mock `skill/list` 返回空列表；
-   - 打开引导 → 切到「准备与上手」→ 点击「一键安装 Superpowers」；
-   - 断言弹窗关闭、`kanbanProject` 退出、发出了 `thread/start`（带 `cwd: "/proj"`）与 `turn/start`（参数包含 `SUPERPOWERS_INSTALL_PROMPT` 且 `thread_id` 为新创建的会话 ID）。
+```bash
+git add desktop/src/App.tsx
+git commit -m "feat(desktop): wire KanbanGuideModal first-run triggers and one-click superpowers install"
+```
 
-- [ ] **Step 3: 运行新增集成测试确认失败**
+---
 
-Run: `cd desktop && npx vitest run src/App.test.tsx -t "新手引导|一键安装 Superpowers"`
-Expected: FAIL。
+## Task 4 实现细节（9 条改动）
 
-- [ ] **Step 4: 修改 `desktop/src/App.tsx`**
+**改动清单：**
 
 1. 导入 `KanbanGuideModal` 与 `hasSeenKanbanGuide`、`markKanbanGuideSeen`、`SUPERPOWERS_INSTALL_PROMPT`。
 2. 在看板状态区新增：
@@ -690,21 +694,74 @@ Expected: FAIL。
    />
    ```
 
-- [ ] **Step 5: 运行 `App.test.tsx` 确认新旧用例全部通过**
+
+补充说明（实现时必须对齐的既有事实）：
+- `skillsCall` 已存在于 `App.tsx`（`useCallback`，空依赖，签名 `SkillsCall`），直接复用，不要新建。
+- `kanbanProject` 与 `current` 都在作用域内；`current` 是当前会话视图对象（取 `current?.info?.cwd`）。
+- `send` 现在签名为 `const send = async (text: string): Promise<boolean>`，第二参数 `threadIdOverride` 为纯增量。
+- `newThread` 的五处既有调用点（`onBrowse` / `onNew` / 其它 `void newThread(...)`）忽略返回值即可，不要改它们的语义。
+- `<ProjectKanban />` 在 `kanbanProject !== null` 分支内渲染；`onOpenGuide` 传 `() => setKanbanGuideOpen(true)`。
+- 顶层 Modal 会与 `SettingsDialog` 等并列放在 `App` 返回 JSX 的末尾，`KanbanGuideModal` 同样放那里。
+- 注释风格：本仓中文注释解释「为什么」，新增代码要带同样的注释密度，尤其两处首次触发与 `threadIdOverride` 的竞态理由。
+
+---
+
+### Task 5: `App.test.tsx` 集成测试（首次自动弹出 + 重看 + 一键安装）
+
+> **前置：** Task 4 已完成并合入当前分支（`App.tsx` 已有 `kanbanGuideOpen` /
+> `onOpenGuide` / `installSuperpowers`）。本任务**只改** `desktop/src/App.test.tsx`。
+
+**Files:**
+- Modify: `desktop/src/App.test.tsx`
+
+既有事实（实现前请自行 `grep` 复核）：
+- 全局 `beforeEach` 已 `localStorage.clear()`（`App.test.tsx` 约 729 行），因此不必在每个用例里手清 `KANBAN_GUIDE_STORAGE_KEY`；但**同一用例内**要「模拟未读 → 已读」的状态变化时，仍需显式 `localStorage.removeItem(KANBAN_GUIDE_STORAGE_KEY)`。
+- `kanban/add` 默认在 `state.dataSources` 里没有应答即为成功（返回 `undefined` 也可）；失败用 `state.dataSources["kanban/add"] = () => { throw new Error("boom"); }`。
+- `thread/start` 默认应答是 `{ thread_id: \`new-${this.requests.length}\`, cwd: "/w", model: "m", permission_mode: "normal" }`。**一键安装断言 `cwd: "/proj"` 时，必须用 `state.dataSources["thread/start"]` 覆盖成回 `cwd: "/proj"` 的应答**，否则默认 `"/w"` 会与断言语义不符（断言应校验请求参数 `params.cwd === "/proj"`，而不是只校验回包）。
+- `skill/list` 默认没有应答（返回 `undefined`），`listSkills` 会退化成空列表 ⇒ `KanbanGuideModal` 走 `missing` 分支。写「一键安装」用例时显式 `state.dataSources["skill/list"] = () => ({ groups: [], roots: { project: "/p", user: "/u", system: "/s" } })` 更稳。
+- 打开看板的入口是侧栏常驻行 `document.querySelector('[data-kanban-row="/proj"]')`；需要 `state.kanbanFlagEnabled = true` 与 `state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] })` 与 `state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } })`。
+- 「添加看板」入口是右键分组头菜单：`openGroupMenu("/proj")` + `screen.getByText("添加看板")`（参考同 `describe` 里既有用例）。
+- 发送断言看 `clients[0].requests`：`{ method: "thread/start", params }` 与 `{ method: "turn/start", params }`。`turn/start` 的 `params` 结构请按 `send` 实际构造方式断言 `thread_id` 与消息正文（正文在 `send` 里拼进 `turn/start` 的入参，请读一遍 `send` 确认字段名，例如 `input` / `text`）。
+
+- [ ] **Step 1: 追加 4 个集成测试**
+
+1. `首次点「添加看板」成功后自动打开项目看板并弹出新手引导`：
+   - 清理 `KANBAN_GUIDE_STORAGE_KEY`；
+   - 点「添加看板」→ `kanban/add` 成功 → 出现 `role="dialog"` 且含「认识项目看板」；
+   - 关闭引导（点「关闭」或「开始使用」）后再次点击项目看板行 `[data-kanban-row="/proj"]`，不再自动弹出 `role="dialog"`。
+2. `首次打开已添加项目的看板时自动弹出新手引导，关闭后可从顶栏「使用说明」重看`：
+   - 清理 `KANBAN_GUIDE_STORAGE_KEY`；
+   - 点击 `[data-kanban-row="/proj"]` → 自动出现「认识项目看板」弹窗；
+   - 点「关闭」按钮 → 弹窗消失；
+   - 点「使用说明」按钮 → 弹窗重新出现，且 `localStorage` 里的 key 已是 `v1`。
+3. `添加看板失败时不弹出新手引导`：
+   - `state.dataSources["kanban/add"]` 抛错；
+   - 点「添加看板」→ 不出现 `role="dialog"`。
+4. `在引导第 3 步点「一键安装 Superpowers」会新建会话并发送安装指令`：
+   - mock `skill/list` 返回空列表；
+   - 打开引导 → 切到「准备与上手」→ 点击「一键安装 Superpowers」；
+   - 断言弹窗关闭、看板退出（`关闭看板` 按钮消失 / `项目卡` 消失）、发出了 `thread/start`（`params.cwd === "/proj"`）与 `turn/start`（`params.thread_id` 等于新会话 ID，正文包含 `SUPERPOWERS_INSTALL_PROMPT` 的关键片段如 `https://github.com/obra/superpowers.git`）。
+
+- [ ] **Step 2: 运行新增集成测试确认通过**
+
+Run: `cd desktop && npx vitest run src/App.test.tsx -t "新手引导|一键安装 Superpowers"`
+Expected: PASS。
+
+- [ ] **Step 3: 运行整个 `App.test.tsx` 确认无回归**
 
 Run: `cd desktop && npx vitest run src/App.test.tsx`
-Expected: PASS（新增 4 条与全部既有看板用例均通过）。
+Expected: PASS（新增 4 条与全部既有用例均通过）。
 
-- [ ] **Step 6: 提交 Task 4**
+- [ ] **Step 4: 提交 Task 5**
 
 ```bash
-git add desktop/src/App.tsx desktop/src/App.test.tsx
-git commit -m "feat(desktop): wire KanbanGuideModal first-run triggers and one-click superpowers install"
+git add desktop/src/App.test.tsx
+git commit -m "test(desktop): cover kanban guide first-run, replay entry and one-click install"
 ```
 
 ---
 
-### Task 5: 新增用户文档 `docs/kanban-guide.md` 并联动 `README.md` 与 `docs/guide.md`
+### Task 6: 新增用户文档 `docs/kanban-guide.md` 并联动 `README.md` 与 `docs/guide.md`
 
 **Files:**
 - Create: `docs/kanban-guide.md`
@@ -723,13 +780,18 @@ git commit -m "feat(desktop): wire KanbanGuideModal first-run triggers and one-c
    - 「移除看板」与「全局开关暂停」的区别（数据均保留在 `<项目>/.yi-agent/superpowers-kanban/`）。
 5. 常用对话口令与 CLI 速查表（`superpowers-kanban add` / `list` / `pre-queue` / `promote` / `merge` / `settle` 等）。
 
+写作要求：
+- 先用 `sed -n '1,60p' desktop/src/lib/kanbanColumns.ts` 读四列与状态映射的真实定义，9 种状态的名称必须与代码一致（不要凭印象写）。
+- CLI 速查表的子命令名必须是 `superpowers-kanban` 真实存在的：`add` / `add-prequeued` / `promote` / `merge-request` / `merge-finish` / `merge-cancel` / `done` / `list` / `on` / `off` / `archive`。计划里旧写法 `pre-queue` / `merge` / `settle` 是口语别名，**表格里要写真实命令名**，口语别名可放在「你可以直接对 AI 说」一栏。
+- 面向终端用户，不写内部实现细节（RPC 名、文件函数名）；章节结构与 spec §3.4.1 一致。
+
 - [ ] **Step 2: 更新 `README.md` 与 `docs/guide.md`**
 
-- `README.md`：在「配合 superpowers 使用」小节末尾（第 92 行后）增加一行：
+- `README.md`：在「配合 superpowers 使用」小节末尾增加一行：
   `装好 superpowers 后，可以配合项目看板把 spec + plan 交给后台自动开发与串行合入，详见 [看板使用指南](docs/kanban-guide.md)。`
-- `docs/guide.md`：新增「## 项目看板（Superpowers Kanban）」小节，简述核心工作流、Superpowers 前置依赖与桌面端引导入口，链接到 `[看板使用指南](kanban-guide.md)`。
+- `docs/guide.md`：新增「## 项目看板（Superpowers Kanban）」小节，简述核心工作流、Superpowers 前置依赖与桌面端引导入口，链接到 `[看板使用指南](kanban-guide.md)`。放在「远程连接（实验性）」之前或之后均可，保持与相邻小节同级（`##`）。
 
-- [ ] **Step 3: 提交 Task 5**
+- [ ] **Step 3: 提交 Task 6**
 
 ```bash
 git add docs/kanban-guide.md README.md docs/guide.md
@@ -738,7 +800,7 @@ git commit -m "docs: add kanban user guide and link from README and guide"
 
 ---
 
-### Task 6: 全量前端验证与视觉自检
+### Task 7: 全量前端验证与视觉自检
 
 **Files:**
 - No code changes unless verification reveals an issue.
@@ -753,7 +815,16 @@ Expected: 全部测试文件 PASS。
 Run: `cd desktop && npm run build`
 Expected: `tsc && vite build` 退出码 0，无类型或打包错误。
 
-- [ ] **Step 3: 检查 git 状态与变更范围**
+- [ ] **Step 3: 视觉自检（`ui-screenshot`）**
+
+弹窗是固定宽度组件（`max-w-[40rem]`），fixture 见 `.yi-agent/skills/ui-screenshot/SKILL.md`。
+若该 skill 没有现成 fixture 覆盖 `KanbanGuideModal`，**不要**临时造页面，改为在报告中说明「无 fixture，视觉自检由人工在桌面端验收」，并在实现里核对所有颜色只用语义 token（`grep -n "bg-\[#\|text-\[#\|border-\[#\|#[0-9a-f]\{6\}" desktop/src/components/KanbanGuideModal.tsx` 应为空）。
+
+- [ ] **Step 4: 检查 git 状态与变更范围**
 
 Run: `git status -sb && git diff --stat main...HEAD`
 Expected: 仅包含本计划列出的前端与文档文件，无多余调试产物，无任何 Rust / 协议文件改动。
+
+- [ ] **Step 5: 同步项目进度记录（如适用）**
+
+`docs/project-management/desktop.md` 若有看板引导相关条目，按完成情况打 `[x]`；无对应条目则不改（不要凭空新增）。此步不单独提交，随 Task 7 的验证结论一起提交或直接并入上一次 commit。
