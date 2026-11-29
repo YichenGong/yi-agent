@@ -4,8 +4,8 @@
 //! 看看板」这个问题——与 `mcp/list`、`skill/list` 同档。与它们同构：臂体在域内
 //! 应答后回主循环下一轮，`_` 交回 `serve()`。
 //!
-//! 例外是 `kanban/add`：它写监督清单与「已添加」记录，与 `model/upsert` 同档
-//! 要求 `Control`，且只在 dev 构建开放。
+//! 例外是 `kanban/add` 与 `kanban/remove`：它们写/删监督清单与「已添加」记录，
+//! 与 `model/upsert` 同档要求 `Control`。看板是默认功能，两种构建下都开放。
 
 use std::path::{Path, PathBuf};
 
@@ -36,8 +36,8 @@ pub(crate) async fn handle(
         }
         // 给单个项目装配看板。写操作，需要 Control。
         //
-        // 只在 dev 构建开放：看板的二进制随 dev 构建分发，release 包里没有它，
-        // 让用户点到一个必然失败的按钮不如直接不存在这个方法。
+        // 看板是默认功能：dev 与 release 构建都开放。看板二进制就是当前
+        // `yi-agent`（`resolve_kanban_binary`），不存在「release 包里没有它」。
         "kanban/add" => {
             if state.client_scope < crate::protocol::Scope::Control {
                 write_response(
@@ -48,18 +48,6 @@ pub(crate) async fn handle(
                         crate::protocol::RpcError::insufficient_scope(
                             crate::protocol::Scope::Control,
                         ),
-                    ),
-                )
-                .await?;
-                return Ok(Flow::Continue);
-            }
-            if yi_agent_flags::build_kind() != "dev" {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::method_not_found("kanban/add"),
                     ),
                 )
                 .await?;
@@ -148,7 +136,8 @@ pub(crate) async fn handle(
                 }
             }
         }
-        // 移除单个项目的看板。写操作，需要 Control；与 add 同样只在 dev 开放。
+        // 移除单个项目的看板。写操作，需要 Control；与 add 一样在 dev 与 release
+        // 构建下都开放。
         //
         // 有卡在跑就拒绝：中断正在干活的会话是用户不想要的结果，宁可让他先处理完。
         // 卡片数据、`board.json`、`inbox/` 一律不动，只删记录与清单。
@@ -162,18 +151,6 @@ pub(crate) async fn handle(
                         crate::protocol::RpcError::insufficient_scope(
                             crate::protocol::Scope::Control,
                         ),
-                    ),
-                )
-                .await?;
-                return Ok(Flow::Continue);
-            }
-            if yi_agent_flags::build_kind() != "dev" {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        crate::protocol::RpcError::method_not_found("kanban/remove"),
                     ),
                 )
                 .await?;
@@ -518,7 +495,7 @@ pub(crate) async fn handle(
 pub(crate) fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), String> {
     if !kanban_bin.is_file() {
         return Err(format!(
-            "看板二进制不存在：{}。请确认这是 dev 构建，或重新安装。",
+            "看板二进制不存在：{}。请重新安装 yi-agent。",
             kanban_bin.display()
         ));
     }
@@ -579,10 +556,10 @@ const DAEMON_WAKE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1
 
 /// 全局开关当前是否打开。只写进 `added.json` 供排查，不参与决策。
 ///
-/// 判定本身搬到了 [`crate::kanban_gate`]：那里是可注入的闭包，RPC 臂与
-/// `kanban/board` 的按需自愈都调注入的那一份，测试才走得进「开关为开」的路径。
-/// 这里保留一个进程级读取，只是因为 `install_project` 是在 RPC 臂之外被直接
-/// 调用的纯函数，没有 `AppState` 可借。
+/// 判定本身在 [`crate::kanban_gate`]：看板已是默认功能，生产入口恒为开；
+/// RPC 臂与 `kanban/board` 调注入的那一份闭包，测试可注入 `false` 验证显式
+/// 关闭的防御分支。这里保留一个进程级读取，只是因为 `install_project` 是在
+/// RPC 臂之外被直接调用的纯函数，没有 `AppState` 可借。
 fn kanban_switch_on() -> bool {
     crate::kanban_gate::from_process_environment()
 }
