@@ -9137,12 +9137,13 @@ describe("App local runtime wiring", () => {
     state.failList = true;
     act(() => { for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 }); });
     await waitFor(() => expect(clients.length).toBeGreaterThan(1));
-    // 这条路径上会连着落下两句不同的提示：先 `连接已重建，请重试准备运行环境`
-    // （换连接时写下），随后新连接的握手失败又把它换成 `list failed`。前者是瞬
-    // 时文本，钉它等于钉一个实现细节；真正要保证的是**失败面始终在**——会话
-    // 自己带着错误，而不是静默停在一个像是正常的空转录上。
+    // 这条路径上会连着落下两句不同的提示：先 `连接已重建，请重新选择此会话以重试`
+    // （换连接时写下），随后新连接的握手失败又调用 `failSync`，把可见失败面换成
+    // 转录同步失败（`list failed`）。前一句是瞬时文本，钉它等于钉实现细节；要保证
+    // 的是**失败面最终落在转录同步失败上**，且用户能看到它——而不是静默停在一个
+    // 看起来正常的空转录上。
     await waitFor(() =>
-      expect(document.body.textContent).toMatch(/运行环境未就绪|list failed/),
+      expect(screen.getByTestId("session-error-banner").textContent).toContain("list failed"),
     );
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "keep after disconnect" } });
@@ -9424,7 +9425,7 @@ describe("App 灵动岛与手机端", () => {
 });
 
 describe("App 项目看板入口", () => {
-  // 与 `App runtime preparation wiring` 里同名 helper 同形：本 describe 不共享
+  // 与 `App local runtime wiring` 里同名 helper 同形：本 describe 不共享
   // 那个作用域，故单独留一份最小版本。
   /** 打开某个目录分组的右键菜单。 */
   const openGroupMenu = (ws: string) => {

@@ -1641,7 +1641,6 @@ export default function App() {
     id: string,
     opts?: {
       forceResume?: boolean;
-      recovery?: boolean;
       reveal?: boolean;
       /**
        * 握手阶段提前发出的那次 `thread/readItems`（spec §3.1 阶段 3）。
@@ -2147,7 +2146,7 @@ export default function App() {
     const activationFailed = (reason: string) => {
       if (!currentAttempt()) return;
       coldView.activationError = reason;
-      coldView.session.lastError = `运行环境未就绪：${reason}；请重试准备运行环境`;
+      coldView.session.lastError = `运行环境未就绪：${reason}；请重新选择此会话以重试`;
       warm.current.delete(id);
       force((v) => v + 1);
     };
@@ -2275,11 +2274,11 @@ export default function App() {
     });
     pendingResumes.current.set(id, {
       token, client: c, phase: localPreparation ? "preparing" : "replaying",
-      allowWaitingSend: !opts?.recovery,
+      allowWaitingSend: true,
       historyReady: () => finishHistory(true), activation,
     });
     force((v) => v + 1);
-    await (opts?.recovery ? activation : Promise.race([activation, historyReady]));
+    await Promise.race([activation, historyReady]);
     // 走到这里说明这是一次全量 resume（缓存快路径的早退都在上面）。
     return "full_resume";
   };
@@ -3120,7 +3119,7 @@ export default function App() {
               failSync(id, "连接已重建，内容尚未加载完成，请重试恢复会话");
             }
             if (view && connection.slot === LOCAL_SLOT && !isRemoteClient()) {
-              view.activationError = "连接已重建，请重试准备运行环境";
+              view.activationError = "连接已重建，请重新选择此会话以重试";
               view.session.lastError = view.activationError;
               warm.current.delete(id);
               force((v) => v + 1);
@@ -3453,7 +3452,7 @@ export default function App() {
     }
     const activationError = store.peek(id)?.activationError;
     if (activationError) {
-      store.view(id).session.lastError = `运行环境未就绪：${activationError}；请重试准备运行环境`;
+      store.view(id).session.lastError = `运行环境未就绪：${activationError}；请重新选择此会话以重试`;
       force((v) => v + 1);
       return false;
     }
