@@ -23,6 +23,8 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
   { name: "fork", description: "从当前会话分叉出一个新副本（需会话空闲）", usage: "[message]", needsArg: false, availableDuringTurn: false },
   { name: "config", description: "显示当前配置", usage: null, needsArg: false, availableDuringTurn: true },
   { name: "usage", description: "查看 token 用量与上下文占用", usage: null, needsArg: false, availableDuringTurn: true },
+  // `/context` 是纯只读快照：turn 运行中也能立刻查看（spec §5.1 / §7）。
+  { name: "context", description: "查看当前上下文占用与组成", usage: null, needsArg: false, availableDuringTurn: true },
   { name: "help", description: "显示帮助信息", usage: "[command]", needsArg: false, availableDuringTurn: true },
   // 旁支命令。`side` 是规范名，`btw` 是别名（见 `SLASH_ALIASES`）：两者语义完全
   // 相同，但**只有规范名进目录**——别名也进目录的话，帮助与补全里会出现两条
@@ -56,7 +58,7 @@ export function canonicalCommandName(name: string): string {
 export const HELP_GROUPS: { title: string; commands: string[] }[] = [
   { title: "会话", commands: ["clear", "compact", "fork"] },
   { title: "旁问", commands: ["side", "back", "side-close"] },
-  { title: "状态", commands: ["config", "usage"] },
+  { title: "状态", commands: ["config", "usage", "context"] },
   { title: "帮助", commands: ["help"] },
 ];
 

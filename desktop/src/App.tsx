@@ -68,6 +68,7 @@ import { ThreadDetailPanel } from "./components/ThreadDetailPanel";
 import { TitleBar } from "./components/TitleBar";
 import type {
   Item,
+  ThreadContextStatus,
   ThreadStatus,
   ThreadSummary,
   TurnStatus,
@@ -3342,6 +3343,23 @@ export default function App() {
           accepted = false;
           session.noticeBody({
             kind: "config",
+            data: null,
+            error: formatError(e),
+          });
+        }
+        break;
+      case "context":
+        // 纯只读快照：turn 运行中也能查（`availableDuringTurn: true`）。与 `/config`
+        // 同一套错误语义：读失败把 `formatError` 塞进卡片，不算命令被拒。
+        try {
+          const data = await c.request<ThreadContextStatus>("thread/context/read", {
+            threadId: id,
+          });
+          session.noticeBody({ kind: "context", data, error: null });
+        } catch (e) {
+          accepted = false;
+          session.noticeBody({
+            kind: "context",
             data: null,
             error: formatError(e),
           });

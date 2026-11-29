@@ -1884,6 +1884,114 @@ describe("App slash commands", () => {
     expect(screen.getByText(/读取配置失败/)).toBeTruthy();
   });
 
+  it("renders /context as a card read from thread/context/read", async () => {
+    state.dataSources["thread/context/read"] = () => ({
+      model: "claude-sonnet-4",
+      used_tokens: 12_345,
+      used_source: "measured",
+      estimated_total_tokens: 12_345,
+      context_window: 160_000,
+      context_window_is_default: false,
+      compact_threshold: 128_000,
+      compact_ratio: 80,
+      remaining_to_window: 147_655,
+      remaining_to_compact: 115_655,
+      request_max_images: 5,
+      preserve_thinking: false,
+      message_count: 4,
+      breakdown: {
+        system_prompt_tokens: 12_345,
+        builtin_tools: { tokens: 0, count: 0 },
+        mcp_tools: { tokens: 0, count: 0 },
+        user_messages: { tokens: 0, count: 0 },
+        assistant_messages: { tokens: 0, thinking_tokens: 0, count: 0 },
+        tool_activity: { tokens: 0, count: 0 },
+        images: { tokens: 0, count: 0 },
+      },
+      is_cold: false,
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "/context" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    await screen.findByTestId("context-card");
+    expect(screen.getByText("上下文状态")).toBeTruthy();
+    // 读的是当前会话的上下文快照。
+    expect(
+      clients[0].requests.find((r) => r.method === "thread/context/read")?.params,
+    ).toEqual({ threadId: "t1" });
+    expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false);
+  });
+
+  it("runs /context during an active turn without waiting for it to end", async () => {
+    state.dataSources["thread/context/read"] = () => ({
+      model: "claude-sonnet-4",
+      used_tokens: 1_000,
+      used_source: "estimated",
+      estimated_total_tokens: 1_000,
+      context_window: 160_000,
+      context_window_is_default: false,
+      compact_threshold: 128_000,
+      compact_ratio: 80,
+      remaining_to_window: 159_000,
+      remaining_to_compact: 127_000,
+      request_max_images: 5,
+      preserve_thinking: false,
+      message_count: 2,
+      breakdown: {
+        system_prompt_tokens: 1_000,
+        builtin_tools: { tokens: 0, count: 0 },
+        mcp_tools: { tokens: 0, count: 0 },
+        user_messages: { tokens: 0, count: 0 },
+        assistant_messages: { tokens: 0, thinking_tokens: 0, count: 0 },
+        tool_activity: { tokens: 0, count: 0 },
+        images: { tokens: 0, count: 0 },
+      },
+      is_cold: false,
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 服务端权威地告诉前端「有轮次在跑」。
+    state.notifHandlers[0]({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "running" },
+    });
+
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "/context" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    // `availableDuringTurn: true`：必须真的发请求、画卡片，而不是回「需等待当前任务结束」。
+    await screen.findByTestId("context-card");
+    expect(
+      clients[0].requests.some((r) => r.method === "thread/context/read"),
+    ).toBe(true);
+    expect(screen.queryByText(/需等待当前任务结束/)).toBeNull();
+  });
+
+  it("shows a failed /context read inside the card", async () => {
+    state.rejectCode["thread/context/read"] = -1;
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "/context" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    await screen.findByTestId("context-card");
+    expect(screen.getByText(/读取上下文状态失败/)).toBeTruthy();
+  });
+
   it("sends thread/clear and empties the transcript on /clear", async () => {
     render(<App />);
     await waitFor(() =>
