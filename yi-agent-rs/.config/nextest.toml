@@ -79,8 +79,16 @@ path = "junit.xml"
 [test-groups.spawn-heavy]
 max-threads = 1
 
+# `yi-agent::frontend_runtime_lease`：起一个进程内 guardian 线程并 fork 真
+# `yi-agent` 子进程去注册/释放 lease。它的 6 条「guardian 起得来」的用例在整包
+# 并跑时全红（2026-11-29 全量 `just ci`，7102 条并跑、负载 15~25），报
+# 「the guardian never bound its control socket」——等待窗口是 10s，`serve`
+# 里的 guardian 线程在 `ControlClient::connect` 探测残留 socket 时被几千个子
+# 进程抢占 CPU，10s 内没跑完就超时。串行整包 10/10 绿（12.8s），单跑任一用例
+# 4.3s 绿。红的是调度延迟，不是被测逻辑（临时把 `serve` 的错误打出来，线程根本
+# 没返回错误，是「还没跑到 bind」）。加进 spawn-heavy 后一次只 fork 一个子进程。
 [[profile.default.overrides]]
-filter = 'binary_id(yi-agent-supervisors::supervisor) + binary_id(yi-agent::managed_production_integration)'
+filter = 'binary_id(yi-agent-supervisors::supervisor) + binary_id(yi-agent::managed_production_integration) + binary_id(yi-agent::frontend_runtime_lease)'
 test-group = 'spawn-heavy'
 
 # 另有两条「依赖真实 OS 调度、写成固定超时轮询」的测试，在全量并跑时也会红。
