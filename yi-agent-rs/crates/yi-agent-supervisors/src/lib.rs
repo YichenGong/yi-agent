@@ -4,7 +4,6 @@
 //! state-dir 占位）并负责拉起/守护/停止。任何自主场景都可复用它。
 
 pub mod daemon;
-pub mod lifecycle;
 pub mod manifest;
 pub mod query_client;
 pub mod refresh;
