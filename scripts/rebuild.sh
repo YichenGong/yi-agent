@@ -190,7 +190,7 @@ ancestor_pids() {
 # 进程是否「真的还在跑」——僵尸不算。
 #
 # `kill -0` 对僵尸（`Z`）返回成功，因为 pid 还没被回收。守护进程的子进程由
-# app-server 起、app-server 活着却不 `wait()` 时，被杀掉的 guardian 会一直停在
+# app-server 起、app-server 活着却不 `wait()` 时，被杀掉的子进程会一直停在
 # `<defunct>`：`kill -0` 永远成功，于是 `wait_gone` 永远等不到「消失」，`stop`
 # 报「仍有进程停不下来」并中止——而进程其实早就死了。实测 2026-11-09：
 # `ps -o stat=` 是 `Z`，`kill -0` 仍成功，`./scripts/rebuild.sh stop` 直接 die。
@@ -244,9 +244,9 @@ test_helper_pids() {
       # 测试二进制的 `--exact <helper> --ignored` 子进程
       # （`crates/yi-agent-supervisors/tests/support/process_fixture.rs`）。
       #
-      # 只认 deps/ 下的这一形态。`internal-runtime guardian` 不在此列：它的
-      # basename 就是 `yi-agent`，主流程的 `is_target_command` 已经按 basename
-      # 全量覆盖，在这里重复一遍只会让两处规则各自漂移。
+      # 只认 deps/ 下的这一形态：正式二进制的 basename 就是 `yi-agent`，主流程
+      # 的 `is_target_command` 已经按 basename 全量覆盖，在这里重复一遍只会让
+      # 两处规则各自漂移。
       */target/debug/deps/*|*/target/release/deps/*) ;;
       *) continue ;;
     esac
@@ -345,67 +345,6 @@ stop_test_helpers() {
   fi
 }
 
-# 各 runtime 目录里记录的 guardian pid。
-#
-# `guardian.pid` 存在的唯一目的就是这个：想停 guardian 的调用方不能只读
-# `processes.json`（那里第一个条目是 daemon），否则会「杀了 daemon、guardian
-# 还在，guardian 立刻把 daemon 拉回来」，看起来像 stop 什么都没做
-# （见 `lifecycle/guardian.rs` 的 `GUARDIAN_PID_FILE` 注释）。
-#
-# 文件带 `start_micros`，用来识破 pid 复用：pid 号被系统重新分配后，记录里的
-# 出生时间与新进程对不上，此时不能杀。
-guardian_pid_records() {
-  local file pid birth
-  for file in "$ROOT/.yi-agent/runtime/guardian.pid" \
-              "$HOME"/.yi-agent/supervisors/*/guardian.pid; do
-    [ -f "$file" ] || continue
-    pid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$file" 2>/dev/null)"
-    [ -n "$pid" ] || continue
-    printf '%s\n' "$pid"
-  done
-}
-
-# 停掉记录在案的 guardian。必须排在停 daemon 之前。
-#
-# 顺序理由同上：guardian 活着就会重启它托管的 daemon，先杀 daemon 等于白杀。
-# 记录在案的 pid 是不是真的 guardian。
-#
-# 两道判据缺一不可：进程还得活着（`is_alive`），且命令行确实是
-# `internal-runtime guardian`。pid 会被系统复用，只凭记录就发信号会杀掉别人的
-# 进程——而 guardian.pid 里那个 pid 字段恰恰是最不可靠的部分。
-is_recorded_guardian() {
-  is_alive "$1" || return 1
-  case "$(ps -o command= -p "$1" 2>/dev/null)" in
-    *"internal-runtime guardian"*) return 0 ;;
-  esac
-  return 1
-}
-
-stop_recorded_guardians() {
-  local pids count=0 pid
-  pids="$(guardian_pid_records | tr '\n' ' ')"
-  [ -n "${pids// /}" ] || return 0
-  for pid in $pids; do
-    is_recorded_guardian "$pid" || continue
-    kill -CONT "$pid" 2>/dev/null || true
-    if kill -TERM "$pid" 2>/dev/null; then
-      echo "  停止 -> ${pid}（guardian.pid 记录）"
-      count=$((count + 1))
-    fi
-  done
-  # 给 guardian 一点时间自己退出并收拾它托管的 daemon。
-  # shellcheck disable=SC2086
-  [ "$count" -gt 0 ] && wait_gone 3 $pids || true
-  for pid in $pids; do
-    # 兜底同样要过判据：pid 可能在这几秒里退出并被别人复用。
-    is_recorded_guardian "$pid" || continue
-    kill -KILL "$pid" 2>/dev/null || true
-  done
-  if [ "$count" -gt 0 ]; then
-    echo "guardian -> 已停止 $count 个（按 guardian.pid 记录）"
-  fi
-}
-
 # stop_dependents <子命令名>：把依附旧二进制的进程停干净。
 #
 # <子命令名> 用于事件日志与汇总文案；`stop` 只停不编。
@@ -415,10 +354,6 @@ stop_dependents() {
 
   stop_test_helpers
   stop_orphaned_test_binaries
-
-  # ⓪ 先按 guardian.pid 停 guardian，再停 daemon。
-  #    guardian 活着就会把它托管的 daemon 重新拉起来，反过来的顺序等于白杀。
-  stop_recorded_guardians
 
   # ① 先 bootout 值守。KeepAlive=true：先 kill 会在 10s 内复活一个新的
   #    resident watch，而它的第一个动作就是把刚杀掉的 daemon 拉回来。
@@ -604,18 +539,26 @@ build_desktop() {
   # （tauri.conf.json 里版本写死 0.1.0，targets 默认 "all" 会多产 updater 物）。
   # beforeBuildCommand = "npm run build"，前端构建由 tauri 自动触发。
   #
-  # 只出 app：dmg 必须在 finalize 之后从成品 .app 生成，否则打进去的是
-  # 清单缺失或 digest 对不上的旧快照。
+  # 只出 app：dmg 必须在签名之后从成品 .app 生成，否则打进去的是待签名的
+  # 旧快照（打包器会快照 .app 目录，签名在其后做就变成了发出去的东西）。
   ( cd "$DESKTOP_DIR" && npm run tauri -- build \
       --config "{\"version\":\"$VERSION\",\"bundle\":{\"targets\":[\"app\"]}}" )
 
   local app_src="$DESKTOP_DIR/src-tauri/target/release/bundle/macos/yi-agent.app"
   [ -d "$app_src" ] || die "未产出 $app_src"
 
-  # finalize：先签 sidecar → 写 runtime-sidecar.json（含最终 digest）→ 签外层
-  # app → verify 并复核 digest。桌面壳靠这份清单证明「要跑的 daemon 就是我
-  # 发的那个」，顺序错了清单就是废纸。
-  bash "$DESKTOP_DIR/scripts/finalize-runtime-bundle.sh" "$app_src"
+  # 签名：顺序见 CLAUDE.md「换二进制后三层重签」——先签 sidecar（字节定稿）
+  # → 若存在再签桌面壳 → 签外层 app → verify。**不用 --deep**：它会重签已签
+  # 的嵌套二进制，语义与发布时的实际签名顺序不一致。这里以前委托
+  # finalize-runtime-bundle.sh，该脚本随运行时清单一起删除，故直接内联。
+  codesign --force --sign - "$app_src/Contents/MacOS/yi-agent"
+  if [ -f "$app_src/Contents/MacOS/desktop" ]; then
+    codesign --force --sign - "$app_src/Contents/MacOS/desktop"
+  fi
+  codesign --force --sign - "$app_src"
+  if ! codesign --verify --strict "$app_src"; then
+    die "重签后签名仍无效：$app_src"
+  fi
 
   local dmg_src="$DESKTOP_DIR/src-tauri/target/release/bundle/dmg"
   mkdir -p "$dmg_src"
