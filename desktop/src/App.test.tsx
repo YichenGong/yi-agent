@@ -9898,6 +9898,46 @@ describe("App 项目看板入口", () => {
     expect(localStorage.getItem("yi-agent.kanban.guide.seen")).toBeNull();
   });
 
+  it("一键安装时建会话失败不记已读，引导仍可重试", async () => {
+    // 与上一条同一取向：只有**真的建出会话**才算「用户走过这条路」。否则会话建
+    // 失败、引导又被标记已读，用户既没装成，下次也不会再被提示——入口只剩顶栏
+    // 那个「使用说明」，等于把一次网络抖动变成永久静默。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    state.dataSources["skill/list"] = () => ({
+      groups: [],
+      roots: { project: "", user: "", system: "" },
+    });
+    state.dataSources["thread/start"] = () => {
+      throw new Error("连接已断开");
+    };
+    render(<App />);
+    const row = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.click(row);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: /准备与上手/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "一键安装 Superpowers" }),
+    );
+
+    // 弹窗内联报错、保持打开，且**不**写已读。
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(localStorage.getItem("yi-agent.kanban.guide.seen")).toBeNull();
+    // 按钮恢复可点，用户能重试或改用手动命令。
+    expect(
+      screen.getByRole("button", { name: "一键安装 Superpowers" }),
+    ).toHaveProperty("disabled", false);
+  });
+
+
   it("在引导第 3 步点「一键安装 Superpowers」会新建会话并发送安装指令", async () => {
     // 安装走正常会话而不是后台 shell（spec 非目标第二条），所以这里断言的正是
     // 「先 thread/start、再往那条新会话里 turn/start」这条链路。

@@ -263,8 +263,9 @@ rm -rf /tmp/superpowers
 
 几条使用注意：
 
-- 卡片进入 `done`／`failed`／`cancelled` 后，超过宽限期（默认 24 小时）会自动归档，
-  不再显示在默认列表里。`awaiting_merge` 和 `needs_you` 永不自动归档——它们还在等你。
+- 卡片进入 `done`／`failed`／`cancelled` 后，超过宽限期会自动归档，不再显示在默认
+  列表里。宽限期默认 24 小时，可在项目看板设置里用 `archive_grace_hours` 调整。
+  `awaiting_merge` 和 `needs_you` 永不自动归档——它们还在等你。
 - 终态不可复活。一旦卡片结束，它不会被改回进行中；要重做，就新开一张卡。
 
 ---
