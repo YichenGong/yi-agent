@@ -5092,9 +5092,8 @@ fn dispatch_session_model_switch(
 /// 纯函数：`render_model_picker` 用它，测试也直接用它，避免「测试断言的字面量」
 /// 与「渲染真正输出的字面量」两处各写一遍而悄悄漂移。
 ///
-/// 注意与 `render_model_list` 的标记词汇**故意不同**：选择器用方括号
-/// `[当前]`/`[默认]`/`[子 agent]`，纯文本清单仍是 `← 当前`/`默认`/`子 agent`。
-/// 两者是两条独立的数据路径（清单那条给 `/model` 的文本回显），不要统一。
+/// 标记用方括号 `[当前]`/`[默认]`/`[子 agent]`——这是选择器唯一的模型清单画法，
+/// 不要再引入第二套词汇。
 fn format_picker_item(kind: ModelPickerKind, item: &PickerItem) -> String {
     match item {
         PickerItem::FollowGlobal => format!("  {FOLLOW_GLOBAL_LABEL}"),
@@ -5232,62 +5231,6 @@ fn render_model_picker(
     );
 }
 
-/// Render the `/model` catalog listing, marking the currently-selected model.
-///
-/// `current_ref` is the user-selected catalog **display name** (`None` = no
-/// session override, the TUI follows the catalog's `default_model`). Matching by
-/// name — not by the driver's model string — is required: two entries may share
-/// a model string, and the entry name need not equal the model string.
-///
-/// Pure: takes the catalog by reference so tests can pass an in-memory one
-/// instead of mutating process-level `HOME`.
-fn render_model_list(
-    catalog: &yi_agent_runtime::models::ModelCatalog,
-    current_ref: Option<&str>,
-) -> String {
-    if catalog.models.is_empty() {
-        return "未配置模型清单（~/.yi-agent/models.json）。\n用 /model add 新增第一个模型。"
-            .to_string();
-    }
-    let mut text = String::from("模型清单:\n");
-    for entry in &catalog.models {
-        // 三个标记是**正交**维度：默认与子 agent 是持久配置，`← 当前` 是本会话
-        // 选择。三者可以落在三条不同条目上，所以不能用 if/else 串成一条链。
-        // 判定本身与 `ModelPicker` 共用 `model_marks`，避免两处规则漂移。
-        let (is_default, is_subagent, is_current) = model_marks(entry, catalog, current_ref);
-        let mut marks = Vec::new();
-        if is_default {
-            marks.push("默认");
-        }
-        if is_subagent {
-            marks.push("子 agent");
-        }
-        if is_current {
-            marks.push("← 当前");
-        }
-        let suffix = if marks.is_empty() {
-            String::new()
-        } else {
-            format!("  {}", marks.join("  "))
-        };
-        text.push_str(&format!(
-            "  {}  provider={}  model={}{}\n",
-            entry.name,
-            entry.provider.as_str(),
-            entry.model,
-            suffix
-        ));
-    }
-    match catalog.subagent_model.as_deref() {
-        Some(name) => text.push_str(&format!("子 agent: {name}\n")),
-        None => text.push_str("子 agent: 跟随全局默认\n"),
-    }
-    text.push_str(
-        "提示: /model add 新增 · /model set-default · /model set-subagent · /model <name> 切换本会话",
-    );
-    text
-}
-
 /// Where the current effective reasoning effort comes from.
 ///
 /// `/effort` must name the source, because "已设置 high" is useless when the
@@ -5421,51 +5364,30 @@ fn handle_effort_command(
     }
 }
 
-/// Handle `/model`: list the catalog, switch to a named entry, or clear the
-/// session override.
+/// Handle `/model <arg>`: switch to a named entry, or clear the session
+/// override.
+///
+/// Only argument forms reach here. The bare `/model` (opens the interactive
+/// picker) and the `add` / `set-default` / `set-subagent` subcommands are all
+/// intercepted earlier in `execute_slash_command`, so `arg` is always a
+/// non-empty string that is not one of those reserved words.
 ///
 /// Pushes transcript output into `history` and returns the control command to
-/// send (`None` means the argument was handled locally: listing or an unknown
-/// name). All catalog access goes through the injected reference so no test
-/// needs to set `HOME`.
+/// send (`None` means an unknown name was reported locally). All catalog access
+/// goes through the injected reference so no test needs to set `HOME`.
 ///
 /// Reserved keyword: `default` always means "clear the override", so a catalog
 /// entry literally named `default` can never be selected (surfaced in the usage
 /// and unknown-name text; see `SlashCommand::Model`).
 fn handle_model_command(
-    arg: Option<&str>,
+    arg: &str,
     catalog: &yi_agent_runtime::models::ModelCatalog,
-    current_ref: Option<&str>,
     history: &mut HistoryState,
     width: u16,
 ) -> Option<crate::DriverControl> {
-    match arg.map(str::trim).filter(|a| !a.is_empty()) {
-        None => {
-            history.push(
-                HistoryCell::Markdown {
-                    text: render_model_list(catalog, current_ref),
-                },
-                width,
-            );
-            None
-        }
-        Some("default") => Some(crate::DriverControl::SetModel(None)),
-        // `add` 由 `execute_slash_command` 拦下（要开向导）；`set-default` /
-        // `set-subagent` 由各自的选择器处理。走到这里说明调用方没拦，报用法
-        // 比把它当成模型名去查更能说明问题。
-        Some(name @ ("add" | "set-default" | "set-subagent")) => {
-            history.push(
-                HistoryCell::Separator {
-                    label: Some(format!(
-                        "`/model {name}` 是子命令，不是模型名。用法: {}",
-                        SlashCommand::Model.argument_usage().unwrap_or("")
-                    )),
-                },
-                width,
-            );
-            None
-        }
-        Some(name) => {
+    match arg {
+        "default" => Some(crate::DriverControl::SetModel(None)),
+        name => {
             if catalog.models.iter().any(|entry| entry.name == name) {
                 // 只下发显示名:driver 用自己的清单解析 provider/url/key,
                 // 避免用旧配置的 key 去打新 url。
@@ -5623,8 +5545,8 @@ fn execute_slash_command(
         }
         SlashCommand::Model => {
             // 清单是机器级全局文件（`~/.yi-agent/models.json`）；与 app-server 同口径，
-            // 只在命令这一刻读。渲染与切换逻辑收在 `handle_model_command`/`render_model_list`，
-            // 清单经参数注入，测试不碰进程级 HOME。
+            // 只在命令这一刻读。带参切换收在 `handle_model_command`，清单经参数注入，
+            // 测试不碰进程级 HOME。
             // 子命令与裸命令都要开模态，而模态活在 `PopupStack` 里（本函数看不
             // 到），所以只回意图信号，由 run_loop 打开。
             //
@@ -5632,7 +5554,7 @@ fn execute_slash_command(
             // 名字较长时既难写又易错，方向键选择才是主入口。`filter(|a| !a.is_empty())`
             // 让 `/model ` 与 `/model   ` 落到同一个 `None` 分支，否则它们会被当成
             // 一个空模型名去查清单、报「未知模型名」。
-            match args.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            let name = match args.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
                 None => return KeyOutcome::OpenModelPicker(ModelPickerKind::Session),
                 Some("add") => return KeyOutcome::OpenModelWizard,
                 Some("set-default") => {
@@ -5641,11 +5563,11 @@ fn execute_slash_command(
                 Some("set-subagent") => {
                     return KeyOutcome::OpenModelPicker(ModelPickerKind::Subagent);
                 }
-                _ => {}
-            }
-            if let Some(command) =
-                handle_model_command(args.as_deref(), catalog, current_model_ref, history, width)
-            {
+                // 走到这里名字一定非空且不是保留子命令：只有 `<name>` / `default`
+                // / 未知名字三种可能，全部交给 `handle_model_command`。
+                Some(name) => name,
+            };
+            if let Some(command) = handle_model_command(name, catalog, history, width) {
                 let selection = match &command {
                     crate::DriverControl::SetModel(selection) => selection.clone(),
                     _ => None,
@@ -14222,27 +14144,6 @@ mod tests {
         }
     }
 
-    /// The display name on the single line marked `← 当前`. Panics unless
-    /// exactly one line is marked, so a duplicate/wrong mark fails the test.
-    fn marked_entry_name(text: &str) -> String {
-        let marked: Vec<&str> = text
-            .lines()
-            .filter(|line| line.contains("← 当前"))
-            .collect();
-        assert_eq!(
-            marked.len(),
-            1,
-            "恰好一条被标记为当前,实际 {} 条: {marked:?}\n{text}",
-            marked.len()
-        );
-        // 行形如 `  A  provider=…  model=…  ← 当前`：取第一个空白分隔的字段。
-        marked[0]
-            .split_whitespace()
-            .next()
-            .expect("被标记行应含显示名")
-            .to_string()
-    }
-
     /// Collects every `Markdown` cell body pushed into history.
     fn markdown_bodies(history: &HistoryState) -> String {
         history
@@ -14516,58 +14417,11 @@ mod tests {
     }
 
     #[test]
-    fn model_command_lists_the_catalog_when_given_no_args() {
-        let catalog = model_catalog_for_tests();
-        let mut history = HistoryState::new();
-
-        // 启动(无会话覆盖):标记应落在清单 default_model 上。
-        let command = handle_model_command(None, &catalog, None, &mut history, 80);
-
-        assert!(command.is_none(), "listing must not send a control command");
-        let text = markdown_bodies(&history);
-        assert!(
-            text.contains("A") && text.contains("B") && text.contains("C"),
-            "显示名清单: {text}"
-        );
-        assert!(text.contains("当前"), "当前选中标记: {text}");
-        // 恰好一行被标记,且是 default_model 条目 A。
-        assert_eq!(
-            marked_entry_name(&text),
-            "A",
-            "启动时应标记默认条目: {text}"
-        );
-    }
-
-    #[test]
-    fn model_command_marks_only_the_selected_display_name() {
-        let catalog = model_catalog_for_tests();
-        let mut history = HistoryState::new();
-
-        // 会话覆盖为 B:即便 A/C 共用 model-a,也只标记 B 一行。
-        let command = handle_model_command(None, &catalog, Some("B"), &mut history, 80);
-
-        assert!(command.is_none());
-        let text = markdown_bodies(&history);
-        assert_eq!(
-            marked_entry_name(&text),
-            "B",
-            "只标记用户选中的显示名: {text}"
-        );
-        // A、C 与选中项 B 的 model 串不同也无妨;旧实现按 model 串匹配,
-        // 会漏标 B —— 这里显式钉死没有别的行被标记。
-        assert_eq!(
-            text.lines().filter(|line| line.contains("当前")).count(),
-            1,
-            "只能有一条当前标记: {text}"
-        );
-    }
-
-    #[test]
     fn model_command_switches_to_a_named_entry() {
         let catalog = model_catalog_for_tests();
         let mut history = HistoryState::new();
 
-        let command = handle_model_command(Some("B"), &catalog, None, &mut history, 80);
+        let command = handle_model_command("B", &catalog, &mut history, 80);
 
         // 显示名随命令下发;driver 用自己的清单解析 provider/url/key,避免用旧
         // 配置的 key 去打新 url。
@@ -14582,7 +14436,7 @@ mod tests {
         let catalog = model_catalog_for_tests();
         let mut history = HistoryState::new();
 
-        let command = handle_model_command(Some("nope"), &catalog, None, &mut history, 80);
+        let command = handle_model_command("nope", &catalog, &mut history, 80);
 
         assert!(command.is_none(), "未知名字不得发出切换命令");
         let labels = separator_labels(&history);
@@ -14601,7 +14455,7 @@ mod tests {
         let catalog = model_catalog_for_tests();
         let mut history = HistoryState::new();
 
-        let command = handle_model_command(Some("default"), &catalog, Some("B"), &mut history, 80);
+        let command = handle_model_command("default", &catalog, &mut history, 80);
 
         // `None` = 清覆盖,driver 回落到清单 default_model。
         // 注:`default` 是保留字,清单里同名的条目永远选不中(见
@@ -15924,17 +15778,34 @@ mod tests {
         next.default_model = Some("B".into());
         yi_agent_runtime::models::save_catalog_to(&path, &next).unwrap();
         state.reload_for_session(&mut current_ref, false);
-        let text = render_model_list(state.catalog(), current_ref.as_deref());
-        let a = text
-            .lines()
-            .find(|line| line.trim_start().starts_with("A "))
-            .unwrap();
-        let b = text
-            .lines()
-            .find(|line| line.trim_start().starts_with("B "))
-            .unwrap();
-        assert!(a.contains("← 当前"), "{text}");
-        assert!(b.contains("默认") && !b.contains("← 当前"), "{text}");
+
+        // 重读把会话选择钉在旧默认 A 上：运行中的 agent 不因新默认而切走。
+        assert_eq!(
+            current_ref.as_deref(),
+            Some("A"),
+            "会话选择应固定为旧默认 A"
+        );
+        // 清单本身要看到盘上的新默认 B。
+        assert_eq!(
+            state.catalog().default_model.as_deref(),
+            Some("B"),
+            "reload 之后清单默认应变成 B"
+        );
+        // 「当前」与「默认」是正交维度，此刻分别落在 A 与 B 上：
+        // A 是会话当前（不是默认），B 是默认（不是当前）。
+        let marks_of = |name: &str| {
+            let entry = state
+                .catalog()
+                .models
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("entry {name} missing"));
+            model_marks(entry, state.catalog(), current_ref.as_deref())
+        };
+        let (a_default, _, a_current) = marks_of("A");
+        let (b_default, _, b_current) = marks_of("B");
+        assert!(!a_default && a_current, "A 应是当前、不是默认");
+        assert!(b_default && !b_current, "B 应是默认、不是当前");
     }
 
     #[test]
@@ -16458,11 +16329,14 @@ mod tests {
         );
     }
 
-    // ---- Task 6: 清单可变状态与列表标记 ----
+    // ---- Task 6: 清单可变状态与重读 ----
 
-    /// 写完盘后列表必须能看到新条目（启动快照会漏掉它）。
+    /// 写完盘后 `reload()` 必须能看到新条目（启动快照会漏掉它）。
+    ///
+    /// 这条是选择器标记能刷新的前提：向导 `append_model` 之后、以及
+    /// Default/Subagent 写盘之后都走 `reload()`，清单不重读就永远是旧快照。
     #[test]
-    fn model_list_shows_a_new_entry_after_a_write() {
+    fn reload_picks_up_a_new_entry_after_a_write() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("models.json");
         // 以空清单播种，路径指向临时文件：`reload()` 之后才应该看到新条目。
@@ -16497,47 +16371,7 @@ mod tests {
         );
         state.reload();
         assert_eq!(state.catalog().models.len(), 1);
-
-        let text = render_model_list(state.catalog(), None);
-        assert!(text.contains("Fresh"), "{text}");
-    }
-
-    /// 三个标记是正交的：默认、子 agent、本会话选择可以落在三条不同条目上。
-    #[test]
-    fn model_list_marks_default_and_subagent_separately_from_the_session_selection() {
-        let mut catalog = model_catalog_for_tests();
-        catalog.subagent_model = Some("C".into());
-        let text = render_model_list(&catalog, Some("B"));
-
-        let line_of = |name: &str| {
-            text.lines()
-                .find(|line| line.trim_start().starts_with(name))
-                .unwrap_or_else(|| panic!("entry {name} missing:\n{text}"))
-                .to_string()
-        };
-        assert!(line_of("A").contains("默认"), "{text}");
-        assert!(!line_of("A").contains("← 当前"), "{text}");
-        assert!(line_of("B").contains("← 当前"), "{text}");
-        assert!(!line_of("B").contains("默认"), "{text}");
-        assert!(line_of("C").contains("子 agent"), "{text}");
-        // C 是子 agent，但本会话选的是 B：两者不能互相顶替。
-        assert!(!line_of("C").contains("← 当前"), "{text}");
-    }
-
-    /// 没有 subagent 覆盖时明确说「跟随全局默认」，而不是留空让人猜。
-    #[test]
-    fn model_list_states_that_subagents_follow_the_global_default() {
-        let catalog = model_catalog_for_tests();
-        let text = render_model_list(&catalog, None);
-        assert!(text.contains("子 agent: 跟随全局默认"), "{text}");
-        assert!(text.contains("/model add"), "{text}");
-    }
-
-    /// 空清单要给出下一步该做什么，而不是只说「没有」。
-    #[test]
-    fn an_empty_catalog_points_at_model_add() {
-        let text = render_model_list(&yi_agent_runtime::models::ModelCatalog::default(), None);
-        assert!(text.contains("/model add"), "{text}");
+        assert_eq!(state.catalog().models[0].name, "Fresh");
     }
 
     // ---- Task 7: set-default / set-subagent 选择器 ----
@@ -17077,9 +16911,9 @@ mod tests {
         );
     }
 
-    /// 选择器写入后列表要立刻反映新指针，不需要重启。
+    /// 选择器写入后清单要立刻反映新指针，不需要重启。
     #[test]
-    fn the_listing_reflects_a_pointer_write_after_reload() {
+    fn reload_picks_up_a_new_default_pointer() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("models.json");
         yi_agent_runtime::models::save_catalog_to(&path, &model_catalog_for_tests()).unwrap();
@@ -17087,24 +16921,17 @@ mod tests {
             yi_agent_runtime::models::load_catalog_from(&path),
             path.clone(),
         );
-        assert!(
-            render_model_list(state.catalog(), None)
-                .lines()
-                .any(|l| l.trim_start().starts_with('A') && l.contains("默认"))
-        );
+        // 「之前」断言：写指针前默认仍是 A —— 这正是证明 reload 起作用的对照。
+        assert_eq!(state.catalog().default_model.as_deref(), Some("A"));
 
         yi_agent_runtime::models::set_default_model(&path, Some("B")).unwrap();
         state.reload();
 
-        let text = render_model_list(state.catalog(), None);
-        let line_of = |name: &str| {
-            text.lines()
-                .find(|line| line.trim_start().starts_with(name))
-                .unwrap_or_else(|| panic!("entry {name} missing:\n{text}"))
-                .to_string()
-        };
-        assert!(line_of("B").contains("默认"), "{text}");
-        assert!(!line_of("A").contains("默认"), "{text}");
+        assert_eq!(
+            state.catalog().default_model.as_deref(),
+            Some("B"),
+            "reload 之后默认指针应变成 B"
+        );
     }
 
     #[test]
