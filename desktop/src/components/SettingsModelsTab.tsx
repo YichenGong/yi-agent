@@ -18,7 +18,12 @@ import {
 import { REASONING_EFFORTS, supportedEffortsOf } from "../lib/modelPicker";
 import { onModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { SettingsModelList } from "./SettingsModelList";
-import { SettingsModelForm, UNSET, type ModelDraft } from "./SettingsModelForm";
+import {
+  ALERT_ERROR_CLASS,
+  SettingsModelForm,
+  UNSET,
+  type ModelDraft,
+} from "./SettingsModelForm";
 
 /**
  * 宿主注入的模型 RPC 接缝。
@@ -376,10 +381,7 @@ export function SettingsModelsTab({
 
       {/* 全局提示区 */}
       {actionError !== null && (
-        <p
-          role="alert"
-          className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-400"
-        >
+        <p role="alert" className={ALERT_ERROR_CLASS}>
           {actionError}
         </p>
       )}
@@ -389,10 +391,7 @@ export function SettingsModelsTab({
       ) : loading ? (
         <p className="text-xs text-fg-subtle">正在读取模型…</p>
       ) : loadError !== null ? (
-        <p
-          role="alert"
-          className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-400"
-        >
+        <p role="alert" className={ALERT_ERROR_CLASS}>
           {loadError}
         </p>
       ) : (
@@ -458,7 +457,7 @@ export function SettingsModelsTab({
                     id="models-default-select"
                     value={catalog.default_model ?? FOLLOW_GLOBAL}
                     onChange={(e) => void changeDefault(e.target.value)}
-                    disabled={!rpc}
+                    disabled={!rpc || busy}
                     className={SELECT_CLASS}
                   >
                     <option value={FOLLOW_GLOBAL}>跟随全局默认</option>
@@ -485,7 +484,7 @@ export function SettingsModelsTab({
                     id="models-subagent-select"
                     value={catalog.subagent_model ?? FOLLOW_GLOBAL}
                     onChange={(e) => void changeSubagent(e.target.value)}
-                    disabled={!rpc}
+                    disabled={!rpc || busy}
                     className={SELECT_CLASS}
                   >
                     <option value={FOLLOW_GLOBAL}>跟随全局默认</option>

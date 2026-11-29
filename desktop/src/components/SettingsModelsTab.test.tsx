@@ -206,6 +206,35 @@ describe("SettingsModelsTab", () => {
     await waitFor(() => expect(call).toHaveBeenCalledWith("model/setSubagent", { name: null }));
   });
 
+  it("disables default-assignment selects while a write is in flight", async () => {
+    let resolveSetDefault!: () => void;
+    const call = vi.fn(async (method: string, _params: unknown) => {
+      if (method === "model/list") return payload();
+      if (method === "model/setDefault") {
+        await new Promise<void>((resolve) => {
+          resolveSetDefault = resolve;
+        });
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+    render(<SettingsModelsTab call={call} />);
+    const defaultSelect = (await screen.findByLabelText("全局默认模型")) as HTMLSelectElement;
+    const subagentSelect = screen.getByLabelText("子 agent 模型") as HTMLSelectElement;
+
+    fireEvent.change(defaultSelect, { target: { value: "" } });
+    await waitFor(() => {
+      expect(defaultSelect.disabled).toBe(true);
+      expect(subagentSelect.disabled).toBe(true);
+    });
+
+    resolveSetDefault();
+    await waitFor(() => {
+      expect(defaultSelect.disabled).toBe(false);
+      expect(subagentSelect.disabled).toBe(false);
+    });
+  });
+
   it("says so and offers an import when the model comes from .env", async () => {
     const call = vi.fn(async (method: string, _params: unknown) =>
       method === "model/list"

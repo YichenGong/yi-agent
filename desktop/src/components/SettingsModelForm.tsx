@@ -40,6 +40,9 @@ export type SettingsModelFormProps = {
 const CONTROL_CLASS =
   "w-full rounded border border-line-strong bg-raised px-2.5 py-1.5 text-sm text-fg outline-none focus:border-fg-subtle disabled:opacity-50";
 
+export const ALERT_ERROR_CLASS =
+  "rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-400";
+
 /**
  * 新增 / 编辑模型子视图。
  *
@@ -82,10 +85,7 @@ export function SettingsModelForm({
       </div>
 
       {actionError !== null && (
-        <p
-          role="alert"
-          className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-400"
-        >
+        <p role="alert" className={ALERT_ERROR_CLASS}>
           {actionError}
         </p>
       )}
@@ -99,6 +99,7 @@ export function SettingsModelForm({
             <input
               value={draft.name}
               onChange={(e) => onPatch({ name: e.target.value })}
+              disabled={disabled}
               className={CONTROL_CLASS}
             />
           </label>
@@ -107,6 +108,7 @@ export function SettingsModelForm({
             <input
               value={draft.model}
               onChange={(e) => onPatch({ model: e.target.value })}
+              disabled={disabled}
               className={`${CONTROL_CLASS} font-mono`}
             />
           </label>
@@ -122,6 +124,7 @@ export function SettingsModelForm({
             <select
               value={draft.provider}
               onChange={(e) => onPatch({ provider: e.target.value as ModelDraft["provider"] })}
+              disabled={disabled}
               className={`${CONTROL_CLASS} ${isMobile ? "" : "max-w-[14rem]"}`}
             >
               <option value="anthropic">anthropic</option>
@@ -135,6 +138,7 @@ export function SettingsModelForm({
               <input
                 value={draft.api_url}
                 onChange={(e) => onPatch({ api_url: e.target.value })}
+                disabled={disabled}
                 className={`${CONTROL_CLASS} font-mono`}
               />
             </label>
@@ -164,6 +168,7 @@ export function SettingsModelForm({
               value={draft.api_key}
               placeholder={draft.original === null ? "请输入 API 密钥" : "留空则保留原密钥"}
               onChange={(e) => onPatch({ api_key: e.target.value, keyEdited: true })}
+              disabled={disabled}
               className={CONTROL_CLASS}
             />
           </div>
@@ -178,6 +183,7 @@ export function SettingsModelForm({
           <select
             value={draft.reasoning_effort}
             onChange={(e) => onPatch({ reasoning_effort: e.target.value })}
+            disabled={disabled}
             className={`${CONTROL_CLASS} ${isMobile ? "" : "max-w-[14rem]"}`}
           >
             <option value={UNSET}>未设置</option>
@@ -210,6 +216,7 @@ export function SettingsModelForm({
               <select
                 value={draft.api_style}
                 onChange={(e) => onPatch({ api_style: e.target.value })}
+                disabled={disabled}
                 className={`${CONTROL_CLASS} ${isMobile ? "" : "max-w-[14rem]"}`}
               >
                 <option value={UNSET}>自动</option>
@@ -224,11 +231,11 @@ export function SettingsModelForm({
       {testResult !== null && (
         <p
           role="status"
-          className={`rounded-md border px-3 py-2 text-xs ${
+          className={
             testResult.ok
-              ? "border-emerald-500/40 bg-emerald-500/10 text-green-400"
-              : "border-red-500/40 bg-red-500/10 text-red-400"
-          }`}
+              ? "rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-green-400"
+              : ALERT_ERROR_CLASS
+          }
         >
           {testResult.ok ? "连接成功" : (testResult.reason ?? "连接失败")}
         </p>

@@ -133,4 +133,36 @@ describe("SettingsModelForm", () => {
     fireEvent.click(screen.getByRole("button", { name: /返回/ }));
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
+
+  it("disables all form inputs and selects when disabled is true", () => {
+    render(
+      <SettingsModelForm
+        draft={makeDraft()}
+        existingEntry={EXISTING}
+        effortTiers={["low", "high"]}
+        advancedOpen
+        busy={false}
+        testing={false}
+        disabled
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    expect((screen.getByLabelText("名称") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("模型标识") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("API 格式") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText("API 地址") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("API 密钥") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("推理档位") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText("API 通道") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "测试" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(true);
+  });
 });
