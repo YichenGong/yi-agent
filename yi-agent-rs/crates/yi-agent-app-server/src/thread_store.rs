@@ -366,6 +366,20 @@ pub struct ReadItemsPage {
     pub totals: UsageTotals,
 }
 
+/// [`ThreadStore::read_item`] 的结果。
+///
+/// 三态而不是 `Option`:调用方要把「没有这个会话」映射成 `unknown_thread`、
+/// 把「有这个会话但没有这条 item」映射成参数错误,两者在线上是不同错误码。
+#[derive(Debug)]
+pub enum ReadItemLookup {
+    /// 这个 thread id 没有任何痕迹(meta / 旧日志 / SQLite 行都没有)。
+    UnknownThread,
+    /// 会话存在,但没有这条 item。
+    NotFound,
+    /// 命中完整(未截断)的一条。
+    Found(Item),
+}
+
 /// 纯存储层:不依赖协议/agent 之外的状态。
 pub struct ThreadStore {
     root: PathBuf,
@@ -1511,6 +1525,36 @@ impl ThreadStore {
                 .iter()
                 .any(|it| crate::server::item_id(it) == Some(item_id))
         }))
+    }
+
+    /// 读**单条**完整 item,供 `thread/readItem` 在用 `compactToolCalls` 截断过的
+    /// 列表里按需取回全文。
+    ///
+    /// 顺序与 [`Self::read_items_page`] 一致:先看未提交的 `.partial.json`(那一轮
+    /// 还没落库,库里必然查不到),再查 SQLite。反过来的话,正在跑的回合里的
+    /// toolCall 展开会被判成 NotFound。
+    pub fn read_item(&self, thread_id: &str, item_id: &str) -> io::Result<ReadItemLookup> {
+        if !valid_id(thread_id) {
+            return Err(invalid_id(thread_id));
+        }
+        if !self.thread_known(thread_id)? {
+            return Ok(ReadItemLookup::UnknownThread);
+        }
+        // 未提交的 partial 不算「已提交」,但仍属于这个会话,必须先查。
+        if let Some((partial, _uncommitted)) = self.uncommitted_partial(thread_id)? {
+            if let Some(found) = partial
+                .items
+                .into_iter()
+                .find(|it| crate::server::item_id(it) == Some(item_id))
+            {
+                return Ok(ReadItemLookup::Found(found));
+            }
+        }
+        self.ensure_migrated(thread_id)?;
+        Ok(match self.db().read_item_by_id(thread_id, item_id)? {
+            Some(item) => ReadItemLookup::Found(item),
+            None => ReadItemLookup::NotFound,
+        })
     }
 
     /// 该 thread 的主日志文件是否存在（用于无 meta 的极老会话兜底判定「还在」）。
@@ -4266,6 +4310,7 @@ mod tests {
                             status: crate::protocol::ToolStatus::Completed,
                             result: None,
                             images: vec![img()],
+                            truncated: false,
                         },
                         crate::protocol::Item::UserInterjection {
                             id: "u2".into(),
@@ -5595,6 +5640,161 @@ mod tests {
         );
         // 两边都没有的仍然是「缺失」，别把放宽误扩成「什么都算在」。
         assert!(!s.contains_item_id("thread-a", "nowhere").unwrap());
+    }
+
+    // ---- `read_item`：`thread/readItem` 的存储入口 ---------------------
+    // 四条路径都要钉住，因为它们映射成**三个不同的线上错误码**：
+    // 命中 ⇒ Ok(Found)、会话不存在 ⇒ unknown_thread、会话在但 item 不在 ⇒
+    // 参数错误。任何一个走岔都会让手机端在「展开被截断的 toolCall」时看到
+    // 误导性的提示。
+
+    #[test]
+    fn read_item_finds_a_committed_item_in_sqlite() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![Item::AgentMessage {
+                    id: "a-1".into(),
+                    text: "hello".into(),
+                }],
+                vec![],
+            ),
+        )
+        .unwrap();
+
+        match s.read_item("thread-a", "a-1").unwrap() {
+            ReadItemLookup::Found(Item::AgentMessage { id, text, .. }) => {
+                assert_eq!(id, "a-1");
+                assert_eq!(text, "hello");
+            }
+            other => panic!("expected Found(agentMessage), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_item_finds_an_item_that_only_lives_in_the_uncommitted_partial() {
+        // 正在跑的回合里 toolCall 还没落库。若 `read_item` 只查 SQLite，手机端
+        // 展开这条被截断的卡片就会拿到 NotFound——而它明明就在屏幕上。
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![Item::AgentMessage {
+                    id: "committed-1".into(),
+                    text: "already on disk".into(),
+                }],
+                vec![],
+            ),
+        )
+        .unwrap();
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-pending".into(),
+                items: vec![Item::ToolCall {
+                    id: "p-tool".into(),
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({ "command": "ls" }),
+                    status: crate::protocol::ToolStatus::Running,
+                    result: None,
+                    images: Vec::new(),
+                    truncated: false,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        match s.read_item("thread-a", "p-tool").unwrap() {
+            ReadItemLookup::Found(Item::ToolCall { id, name, .. }) => {
+                assert_eq!(id, "p-tool");
+                assert_eq!(name, "bash");
+            }
+            other => panic!("expected Found(toolCall) from the partial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_item_reports_a_known_thread_with_a_missing_item_as_not_found() {
+        // 「会话在、item 不在」必须与「会话不在」区分开：前者是参数错误，
+        // 后者是 unknown_thread。合并成一种会让删掉的 item 看起来像整个会话没了。
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![Item::AgentMessage {
+                    id: "a-1".into(),
+                    text: "hi".into(),
+                }],
+                vec![],
+            ),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            s.read_item("thread-a", "nope").unwrap(),
+            ReadItemLookup::NotFound
+        ));
+    }
+
+    #[test]
+    fn read_item_reports_an_unknown_thread_as_unknown_thread() {
+        let (_d, s) = store();
+        assert!(matches!(
+            s.read_item("never-created", "a-1").unwrap(),
+            ReadItemLookup::UnknownThread
+        ));
+    }
+
+    #[test]
+    fn read_item_rejects_a_malformed_thread_id() {
+        let (_d, s) = store();
+        assert!(s.read_item("bad/id", "a-1").is_err());
+    }
+
+    #[test]
+    fn read_item_returns_the_untruncated_payload() {
+        // 这条是整条链路的**目的**所在：列表里被截断的 50 KB `content` 必须
+        // 能从 `read_item` 原样取回，否则「按需拉全文」等于没实现。
+        let big = "内".repeat(20_000);
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn(
+            "thread-a",
+            &turn(
+                vec![Item::ToolCall {
+                    id: "t-1".into(),
+                    call_id: "c1".into(),
+                    name: "write".into(),
+                    input: serde_json::json!({ "path": "a.txt", "content": big }),
+                    status: crate::protocol::ToolStatus::Completed,
+                    result: None,
+                    images: Vec::new(),
+                    truncated: false,
+                }],
+                vec![],
+            ),
+        )
+        .unwrap();
+
+        match s.read_item("thread-a", "t-1").unwrap() {
+            ReadItemLookup::Found(Item::ToolCall {
+                input, truncated, ..
+            }) => {
+                assert_eq!(
+                    input["content"].as_str().unwrap().chars().count(),
+                    20_000,
+                    "the full payload must come back byte-for-byte"
+                );
+                assert!(!truncated);
+            }
+            other => panic!("expected Found(toolCall), got {other:?}"),
+        }
     }
 
     #[test]

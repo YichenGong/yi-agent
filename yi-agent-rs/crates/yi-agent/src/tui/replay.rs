@@ -100,6 +100,7 @@ mod tests {
             status,
             result: result.map(str::to_string),
             images: Vec::new(),
+            truncated: false,
         }
     }
 

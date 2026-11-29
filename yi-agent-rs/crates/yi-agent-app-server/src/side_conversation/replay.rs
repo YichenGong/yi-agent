@@ -448,6 +448,7 @@ pub fn wire_item(item: &SideItem) -> SideResult<Item> {
             },
             result: result.clone(),
             images: Vec::new(),
+            truncated: false,
         },
         // 提示在切 item 时已计入预算,这里只加一次固定前缀。
         SideItemContent::Notice { text } => Item::AgentMessage {
