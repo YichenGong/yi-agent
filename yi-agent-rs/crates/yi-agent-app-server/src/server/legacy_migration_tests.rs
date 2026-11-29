@@ -208,26 +208,24 @@ fn every_production_entry_runs_the_migration_at_startup() {
     );
 }
 
-/// 常驻自愈循环必须走「取实例闸门 + 自带预算」的那条变体。
+/// 常驻自愈循环必须走自带显式预算的那条变体。
 ///
-/// 循环跑在实例闸门里,所以 tick 的预算同时是「一次已开始的 tick 最多能
-/// 让迁移等多久」。换成 `once_unattended`(它硬编码内置 GATE_WAIT 预算)
-/// 或去掉 `Deadline::after(WATCH_TICK_BUDGET)`,卡死的 daemon 就能无限期
-/// 占着闸门——这正是 `resident_watch.rs` 顶部注释写明的危险。这条守卫与
-/// 托管模式无关,故删除托管前端后仍必须留着。
+/// 换成 `once_unattended`（它硬编码内置 2s 默认预算）或去掉
+/// `Deadline::after(WATCH_TICK_BUDGET)`，会失去本循环对每轮自愈总耗时的控制
+/// （卡死的 daemon 会拖垮整轮调度，或 2s 默认预算不足以拉起冷启动 daemon）。
 #[test]
-fn the_resident_watch_loop_stays_budgeted_behind_the_gate() {
+fn the_resident_watch_loop_stays_budgeted() {
     let production = include_str!("../server/resident_watch.rs");
 
     assert!(
         production.contains("once_unattended_within("),
-        "the loop must call the gate-taking, budget-aware variant"
+        "the loop must call the budget-aware variant"
     );
     assert!(
         production.contains("Deadline::after(WATCH_TICK_BUDGET)"),
-        "the loop must bound its own tick, or a wedged daemon holds the gate forever"
+        "the loop must bound its own tick with WATCH_TICK_BUDGET"
     );
-    // `once_unattended` 仍存在(其它调用方还在用),但它自带固定预算;
+    // `once_unattended` 仍存在（其它调用方还在用），但它自带固定预算；
     // 本文件必须走显式传预算的变体。
     assert!(
         !production.contains("watch::once_unattended(\n"),
