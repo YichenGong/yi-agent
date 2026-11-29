@@ -83,7 +83,6 @@ tempfile = "3"
 tar = "0.4"
 flate2 = "1"
 sha2 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
 base64 = "0.22"
 serde_json = { workspace = true }
 libc = "0.2"
