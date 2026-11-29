@@ -25,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 use yi_agent_core::subagent::task::{AttemptId, TaskId};
 use yi_agent_core::subagent::worker::{StopWitness, WorkerHandle};
 
-use crate::lifecycle::RootId;
 use crate::runtime::RuntimeCoordinatorError;
 
 /// What authorises one admission.
@@ -37,7 +36,6 @@ use crate::runtime::RuntimeCoordinatorError;
 /// travels over the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionStamp {
-    pub(crate) root: RootId,
     pub(crate) owner: Option<String>,
     pub(crate) task: TaskId,
     pub(crate) attempt: AttemptId,
@@ -62,12 +60,6 @@ pub(crate) enum StartPhase {
 
 /// One execution the coordinator knows about, whether or not it has a handle yet.
 struct ExecutionSlot {
-    /// The root this execution belongs to.
-    ///
-    /// Kept per slot so a freeze can be scoped: freezing root A must not refuse
-    /// root B's spawns in the same session tree, and a rebind of one conversation
-    /// must not stop another's work.
-    root: RootId,
     owner: Option<String>,
     phase: StartPhase,
     cancellation: CancellationToken,
@@ -153,16 +145,6 @@ pub(crate) struct ReleasedOwner {
     pub(crate) running: Vec<TaskId>,
 }
 
-/// The whole live set at a freeze, for a rebind.
-///
-/// Consumed by the rebind path in the stop-proof task; defined here so freezing and
-/// releasing enumerate the same slots rather than growing a second, divergent view.
-#[derive(Debug, Default)]
-pub(crate) struct FrozenSet {
-    pub(crate) starting: Vec<TaskId>,
-    pub(crate) running: Vec<TaskId>,
-}
-
 /// The coordinator's admission gate.
 ///
 /// Shared through an `Arc` because [`StartingPermit`] has to outlive the call that
@@ -228,7 +210,6 @@ impl ForegroundCommitGate {
         state.slots.insert(
             stamp.task.clone(),
             ExecutionSlot {
-                root: stamp.root.clone(),
                 owner: stamp.owner.clone(),
                 phase: StartPhase::Starting,
                 cancellation: CancellationToken::new(),
@@ -336,28 +317,6 @@ impl ForegroundCommitGate {
         released
     }
 
-    /// Enumerates one root's live slots without freezing or cancelling anything.
-    ///
-    /// Used by `RuntimeCoordinator::ensure_verified_root_can_rebind`: it reports the
-    /// executions that must be settled before a verified root may move to a new owner.
-    pub(crate) fn snapshot_root(&self, root: &RootId) -> FrozenSet {
-        let state = self.state.lock().expect("foreground gate mutex poisoned");
-        let mut snapshot = FrozenSet::default();
-        for (task, slot) in state.slots.iter() {
-            if &slot.root != root {
-                continue;
-            }
-            match slot.phase {
-                StartPhase::Starting => snapshot.starting.push(task.clone()),
-                StartPhase::Running => snapshot.running.push(task.clone()),
-                StartPhase::Stopped => {}
-            }
-        }
-        snapshot.starting.sort_by_key(|task| task.to_string());
-        snapshot.running.sort_by_key(|task| task.to_string());
-        snapshot
-    }
-
     /// Records that a slot's execution is over.
     ///
     /// A slot stopped while starting has its witness finished here, so a release
@@ -424,7 +383,6 @@ impl ForegroundCommitGate {
     pub(crate) fn begin_root_start(
         self: &Arc<Self>,
         task: TaskId,
-        root: RootId,
         owner: Option<String>,
     ) -> StartingPermit {
         let mut state = self.state.lock().expect("foreground gate mutex poisoned");
@@ -446,7 +404,6 @@ impl ForegroundCommitGate {
             state.slots.insert(
                 task.clone(),
                 ExecutionSlot {
-                    root: root.clone(),
                     owner,
                     phase: StartPhase::Starting,
                     cancellation,
@@ -455,8 +412,6 @@ impl ForegroundCommitGate {
                 },
             );
         }
-        // The slot is keyed by task, which is unique across roots; the root is
-        // recorded so a freeze can scope itself to one conversation.
         drop(state);
         StartingPermit {
             gate: Arc::clone(self),
@@ -661,9 +616,8 @@ mod tests {
         Arc::new(ForegroundCommitGate::new())
     }
 
-    fn stamp(root: &str) -> AdmissionStamp {
+    fn stamp() -> AdmissionStamp {
         AdmissionStamp {
-            root: root.to_string(),
             owner: Some("app".into()),
             task: TaskId::new(),
             attempt: AttemptId::new(),
@@ -680,7 +634,7 @@ mod tests {
     fn foreground_root_lifecycle_commit_registers_a_starting_slot() {
         let gate = gate();
         let (admitted, permit, ()) = gate
-            .commit(|| Ok(stamp("thread:a")), |_| Ok::<_, ()>(()))
+            .commit(|| Ok(stamp()), |_| Ok::<_, ()>(()))
             .expect("an open gate admits");
         assert!(gate.is_starting(&admitted.task));
         assert!(permit.is_live());
@@ -715,12 +669,10 @@ mod tests {
     #[test]
     fn releasing_one_owner_keeps_other_owners_slots_live() {
         let gate = gate();
-        let mut other = stamp("thread:b");
+        let mut other = stamp();
         other.owner = Some("other-app".into());
         let (_, other_permit, ()) = gate.commit(|| Ok(other), |_| Ok::<_, ()>(())).unwrap();
-        let (mine, mine_permit, ()) = gate
-            .commit(|| Ok(stamp("thread:a")), |_| Ok::<_, ()>(()))
-            .unwrap();
+        let (mine, mine_permit, ()) = gate.commit(|| Ok(stamp()), |_| Ok::<_, ()>(())).unwrap();
         let released = gate.release_owner("app");
         assert_eq!(released.starting, vec![mine.task]);
         assert!(!mine_permit.is_live());
@@ -728,17 +680,13 @@ mod tests {
             other_permit.is_live(),
             "another client's slot must not be cancelled"
         );
-        assert!(refused(
-            gate.commit(|| Ok(stamp("thread:new")), |_| Ok::<_, ()>(()))
-        ));
+        assert!(refused(gate.commit(|| Ok(stamp()), |_| Ok::<_, ()>(()))));
     }
 
     #[test]
     fn foreground_root_lifecycle_release_cancels_starting_slots() {
         let gate = gate();
-        let (admitted, permit, ()) = gate
-            .commit(|| Ok(stamp("thread:a")), |_| Ok::<_, ()>(()))
-            .unwrap();
+        let (admitted, permit, ()) = gate.commit(|| Ok(stamp()), |_| Ok::<_, ()>(())).unwrap();
         let token = permit.cancellation();
         let released = gate.release_owner("app");
         assert_eq!(released.starting, vec![admitted.task.clone()]);
@@ -754,9 +702,7 @@ mod tests {
     #[test]
     fn foreground_root_lifecycle_a_handle_arriving_after_release_is_not_published() {
         let gate = gate();
-        let (admitted, permit, ()) = gate
-            .commit(|| Ok(stamp("thread:a")), |_| Ok::<_, ()>(()))
-            .unwrap();
+        let (admitted, permit, ()) = gate.commit(|| Ok(stamp()), |_| Ok::<_, ()>(())).unwrap();
         let task = admitted.task.clone();
         gate.release_owner("app");
         gate.stopped(&task);

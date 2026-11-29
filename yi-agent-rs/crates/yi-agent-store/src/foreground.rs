@@ -5,7 +5,28 @@
 //! *same* answer: which roots the worker watchdog governs
 //! ([`worker_watchdog_applies`]).
 
-use yi_agent_lifecycle::foreground::ForegroundErrorCode;
+/// The wire discriminant for a foreground rejection.
+///
+/// Defined locally rather than imported from the lifecycle crate: the store is the
+/// only remaining consumer, and keeping the mapping here means the crate no longer
+/// depends on the guardian's foreground DTOs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundErrorCode {
+    Unsupported,
+    AuthorityDenied,
+    AdmissionClosed,
+    StaleAttempt,
+    StaleDriver,
+    InvalidActivity,
+    SequenceConflict,
+    RecoveryRequired,
+    RecoveryAuthorityMissing,
+    StopUnproven,
+    ConfirmationRequired,
+    ConfirmationExpired,
+    OperationConflict,
+    CorruptBinding,
+}
 
 /// Which watchdog policy a root obeys.
 ///
