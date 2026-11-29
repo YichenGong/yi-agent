@@ -3347,36 +3347,43 @@ impl RuntimeCoordinator {
         // handle (and its proof) as it records the terminal state.
         let confirmations = supervisor.worker_stop_confirmations();
         let awaiting_stop = {
-            // Scoped so the repository guard is provably gone before the wait
-            // below: the wait yields, and holding a blocking mutex across it
-            // would stall every other session's reconcile.
-            let mut repository = lock_unpoisoned(&self.repository);
+            // Scoped so the repository guard is provably gone before both
+            // `release_resident_lease` (which locks `resource_coordinator`,
+            // avoiding lock-order inversion with `ProviderTurnAdmissions`) and
+            // the async wait below.
+            let mut confirmed_releases = Vec::new();
             let mut awaiting_stop = Vec::new();
-            for (task, attempt) in cancelled_attempts {
-                repository.transition_task_and_attempt_with_terminal(
-                    &task,
-                    &attempt,
-                    "cancelled",
-                    RuntimeEvent::TaskCancelled,
-                    r#"{"reason":"cancelled"}"#,
-                )?;
-                // Cancellation is the *request*. The lease may go only once the
-                // execution is proven gone; otherwise a replacement task can start
-                // writing the worktree while the cancelled thread still runs.
-                let confirmed = confirmations
-                    .get(&task)
-                    .is_some_and(StopConfirmation::is_stopped);
-                if confirmed {
-                    self.release_resident_lease(&task);
-                } else {
-                    self.remember_pending_stop(
+            {
+                let mut repository = lock_unpoisoned(&self.repository);
+                for (task, attempt) in cancelled_attempts {
+                    repository.transition_task_and_attempt_with_terminal(
                         &task,
-                        &attempt.to_string(),
-                        confirmations.get(&task),
-                        false,
-                    );
-                    awaiting_stop.push(task);
+                        &attempt,
+                        "cancelled",
+                        RuntimeEvent::TaskCancelled,
+                        r#"{"reason":"cancelled"}"#,
+                    )?;
+                    // Cancellation is the *request*. The lease may go only once the
+                    // execution is proven gone; otherwise a replacement task can start
+                    // writing the worktree while the cancelled thread still runs.
+                    let confirmed = confirmations
+                        .get(&task)
+                        .is_some_and(StopConfirmation::is_stopped);
+                    if confirmed {
+                        confirmed_releases.push(task);
+                    } else {
+                        self.remember_pending_stop(
+                            &task,
+                            &attempt.to_string(),
+                            confirmations.get(&task),
+                            false,
+                        );
+                        awaiting_stop.push(task);
+                    }
                 }
+            }
+            for task in confirmed_releases {
+                self.release_resident_lease(&task);
             }
             awaiting_stop
         };
@@ -4092,18 +4099,24 @@ impl RuntimeCoordinator {
             }
         }
         for (task_id, attempt, state, event, terminal_json) in updates {
-            let mut repository = lock_unpoisoned(&self.repository);
-            if let Some(terminal_json) = terminal_json {
-                repository.transition_task_and_attempt_with_terminal(
-                    &task_id,
-                    &attempt,
-                    state,
-                    event,
-                    &terminal_json,
-                )?;
-            } else {
-                repository.transition_task_and_attempt(&task_id, &attempt, state, event)?;
+            {
+                let mut repository = lock_unpoisoned(&self.repository);
+                if let Some(terminal_json) = terminal_json {
+                    repository.transition_task_and_attempt_with_terminal(
+                        &task_id,
+                        &attempt,
+                        state,
+                        event,
+                        &terminal_json,
+                    )?;
+                } else {
+                    repository.transition_task_and_attempt(&task_id, &attempt, state, event)?;
+                }
             }
+            // Drop `self.repository` before `release_resident_lease` (which locks
+            // `self.resource_coordinator`). Holding `repository` while acquiring
+            // `resource_coordinator` inverts `ProviderTurnAdmissions::acquire_now`'s
+            // lock order and deadlocks the daemon reconcile loop.
             let confirmed = confirmations
                 .get(&task_id)
                 .is_some_and(StopConfirmation::is_stopped);
@@ -4264,16 +4277,22 @@ impl RuntimeCoordinator {
                 interrupted.push((task, attempt));
             }
         }
-        let mut repository = lock_unpoisoned(&self.repository);
-        for (task, attempt) in interrupted {
-            // The core reducer retains the same active attempt while marking
-            // an interruption, so the durable attempt closes with the task.
-            repository.transition_task_and_attempt(
-                &task,
-                &attempt,
-                "recovery_required",
-                RuntimeEvent::TaskRecoveryRequired,
-            )?;
+        {
+            let mut repository = lock_unpoisoned(&self.repository);
+            for (task, attempt) in &interrupted {
+                // The core reducer retains the same active attempt while marking
+                // an interruption, so the durable attempt closes with the task.
+                repository.transition_task_and_attempt(
+                    task,
+                    attempt,
+                    "recovery_required",
+                    RuntimeEvent::TaskRecoveryRequired,
+                )?;
+            }
+        }
+        // Release resident leases after dropping `self.repository` to avoid
+        // lock-order inversion with `ProviderTurnAdmissions`.
+        for (task, _) in interrupted {
             self.release_resident_lease(&task);
         }
         Ok(())
@@ -6955,43 +6974,50 @@ impl ProviderTurnAdmissions {
             self.notify.notify_waiters();
         }
 
-        let mut resources = lock_unpoisoned(&self.resources);
-        let mut queued = lock_unpoisoned(&self.queued);
-        let queued_request = QueuedProviderTurn {
-            resource_key: resource_key.into(),
-            priority,
-        };
-        if queued
-            .get(&task_id)
-            .is_some_and(|existing| *existing != queued_request)
-        {
-            // A turn can become coordination-eligible while it waits. Remove
-            // its former request before queueing the replacement so one task
-            // cannot receive grants from both provider pools.
-            resources.cancel_task_requests(&task_id);
-            queued.remove(&task_id);
-        }
-        if !queued.contains_key(&task_id) {
-            resources.enqueue_with_priority_for_parent_at(
-                root_id,
-                parent_id,
-                task_id.clone(),
-                ResourceRequest {
-                    scope: ResourceScope::ProviderKey,
-                    key: resource_key.into(),
-                    mode: LeaseMode::Shared,
-                    units: 1,
-                    deadline: None,
-                },
+        let (grant, cursor) = {
+            let mut resources = lock_unpoisoned(&self.resources);
+            let mut queued = lock_unpoisoned(&self.queued);
+            let queued_request = QueuedProviderTurn {
+                resource_key: resource_key.into(),
                 priority,
-                Utc::now(),
-            );
-            queued.insert(task_id.clone(), queued_request);
-        }
-        let Some(grant) = resources.grant_next(resource_key) else {
-            return Ok(None);
+            };
+            if queued
+                .get(&task_id)
+                .is_some_and(|existing| *existing != queued_request)
+            {
+                // A turn can become coordination-eligible while it waits. Remove
+                // its former request before queueing the replacement so one task
+                // cannot receive grants from both provider pools.
+                resources.cancel_task_requests(&task_id);
+                queued.remove(&task_id);
+            }
+            if !queued.contains_key(&task_id) {
+                resources.enqueue_with_priority_for_parent_at(
+                    root_id,
+                    parent_id,
+                    task_id.clone(),
+                    ResourceRequest {
+                        scope: ResourceScope::ProviderKey,
+                        key: resource_key.into(),
+                        mode: LeaseMode::Shared,
+                        units: 1,
+                        deadline: None,
+                    },
+                    priority,
+                    Utc::now(),
+                );
+                queued.insert(task_id.clone(), queued_request);
+            }
+            let Some(grant) = resources.grant_next(resource_key) else {
+                return Ok(None);
+            };
+            let cursor = resources.admission_cursor(resource_key);
+            queued.remove(&grant.task_id);
+            (grant, cursor)
         };
-        let cursor = resources.admission_cursor(resource_key);
+        // Persist after dropping `self.resources` and `self.queued` so this
+        // never nests `resources -> repository` (which deadlocks against any
+        // path that holds `repository` while touching `resource_coordinator`).
         if let Err(error) = lock_unpoisoned(&self.repository).save_provider_turn_grant(
             &grant.lease_id.to_string(),
             &grant.task_id,
@@ -7006,13 +7032,12 @@ impl ProviderTurnAdmissions {
             // A selected request cannot run until its durable grant and
             // cursor commit. Undo the in-memory selection on write failure so
             // it never leaks capacity until the daemon restarts.
-            resources
+            lock_unpoisoned(&self.resources)
                 .release(grant.lease_id.clone())
                 .expect("provider turn grant can be rolled back");
             self.notify.notify_waiters();
             return Err(error);
         }
-        queued.remove(&grant.task_id);
         let granted_task = grant.task_id.clone();
         let lease_id = grant.lease_id;
         if granted_task == task_id {
@@ -7698,6 +7723,157 @@ mod child_snapshot_contention_tests {
             .expect("the reader task must not panic")
             .expect("a held guard must not surface as an error");
         assert!(snapshot.0.is_empty(), "the root has no children yet");
+    }
+
+    /// Regression test for the ABBA deadlock between `RuntimeCoordinator`
+    /// (`repository` -> `resource_coordinator` via `release_resident_lease`)
+    /// and `ProviderTurnAdmissions::acquire_now` (`resources` -> `repository`).
+    ///
+    /// When `reconcile_worker_events` holds `self.repository` across
+    /// `self.release_resident_lease`, a worker concurrently calling
+    /// `ProviderTurnAdmissions::acquire_now` holds `resource_coordinator` and
+    /// waits for `repository`, permanently wedging the daemon.
+    #[tokio::test]
+    async fn reconcile_worker_events_does_not_deadlock_with_provider_turn_admissions() {
+        struct ImmediateFailFactory;
+
+        impl AgentWorkerFactory for ImmediateFailFactory {
+            fn provider_profile_id(&self) -> Option<String> {
+                Some("test-profile".into())
+            }
+
+            fn recovery_context(&self) -> yi_agent_core::subagent::worker::WorkerRecoveryContext {
+                yi_agent_core::subagent::worker::WorkerRecoveryContext {
+                    worktree_lease: Some("worktree:test-lease".into()),
+                    checkpoint_json: "{}".into(),
+                    ..Default::default()
+                }
+            }
+
+            fn start(
+                &self,
+                request: yi_agent_core::subagent::worker::WorkerStart,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<WorkerHandle, yi_agent_core::subagent::worker::WorkerError>,
+            > {
+                Box::pin(async move {
+                    let (witness, confirmation) =
+                        yi_agent_core::subagent::worker::StopWitness::pair();
+                    witness.mark_joined();
+                    let handle =
+                        WorkerHandle::new(request.cancellation).with_confirmation(confirmation);
+                    handle.report_failure("boom");
+                    Ok(handle)
+                })
+            }
+        }
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator =
+            Arc::new(RuntimeCoordinator::open(&database, Arc::new(ImmediateFailFactory)).unwrap());
+
+        let session = coordinator
+            .create_session_with_objective_and_mode(
+                "deadlock regression".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+            )
+            .unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+        let worker_task = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "failing worker".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let provider_task = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "provider worker".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        coordinator
+            .start_worker(&session, &worker_task)
+            .await
+            .unwrap();
+
+        // Hold `resource_coordinator` in a background thread that then requests
+        // `repository`, replicating the old `ProviderTurnAdmissions::acquire_now`
+        // lock order. On the unpatched `reconcile_worker_events`, `reconcile`
+        // holds `repository` and blocks on `resource_coordinator`, causing an
+        // ABBA deadlock. With the fix, `reconcile` drops `repository` before
+        // locking `resource_coordinator`, so the background thread acquires
+        // `repository`, releases both locks, and `reconcile` completes cleanly.
+        let resources = Arc::clone(&coordinator.resource_coordinator);
+        let repository = Arc::clone(&coordinator.repository);
+        let entered_resources = Arc::new(std::sync::Barrier::new(2));
+        let proceed_to_repo = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&entered_resources);
+        let b2 = Arc::clone(&proceed_to_repo);
+        let provider_thread = std::thread::spawn(move || {
+            let _res_guard = lock_unpoisoned(&resources);
+            b1.wait();
+            b2.wait();
+            let _repo_guard = lock_unpoisoned(&repository);
+        });
+
+        // Wait until the provider thread holds `resource_coordinator`.
+        entered_resources.wait();
+        let reconcile_coord = Arc::clone(&coordinator);
+        let reconcile_handle = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(reconcile_coord.reconcile_worker_events())
+        });
+        // Give reconcile a moment to reach the repository / resource lock, then
+        // release the provider thread to attempt locking repository.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        proceed_to_repo.wait();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !reconcile_handle.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reconcile_worker_events deadlocked against ProviderTurnAdmissions lock order"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        reconcile_handle.join().unwrap().unwrap();
+        provider_thread.join().unwrap();
+
+        // Also verify ProviderTurnAdmissions::acquire_now still works.
+        let admissions = coordinator.provider_turn_admissions.as_ref().unwrap();
+        let lease = admissions
+            .acquire_now(
+                session.clone(),
+                root.clone(),
+                provider_task.clone(),
+                "llm:test-profile",
+                AdmissionPriority::Normal,
+            )
+            .unwrap();
+        assert!(lease.is_some());
     }
 }
 
