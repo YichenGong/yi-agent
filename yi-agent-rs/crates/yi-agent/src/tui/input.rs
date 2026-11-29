@@ -376,6 +376,21 @@ impl InputLine {
         best_byte
     }
 
+    /// Land the cursor on `target_row`, preserving the desired visual column.
+    ///
+    /// `preferred_col` is captured from the current row on the first hop of a
+    /// vertical run and reused on later hops; otherwise the column is read from
+    /// the live cursor so an intervening horizontal move resets it. Shared by
+    /// `move_up_visual` / `move_down_visual` so the two cannot drift apart.
+    fn land_on_row(&mut self, cur_row: VisualRow, target_row: VisualRow) {
+        let clamped_cursor = self.cursor.clamp(cur_row.start, cur_row.end);
+        let cur_col = cur_row.leading_col
+            + UnicodeWidthStr::width(&self.buffer[cur_row.start..clamped_cursor]);
+        let target_col = self.preferred_col.unwrap_or(cur_col);
+        self.preferred_col = Some(target_col);
+        self.cursor = Self::cursor_byte_for_col(&self.buffer, target_row, target_col);
+    }
+
     /// Move cursor up by one visual row. Returns `false` if already on row 0.
     pub fn move_up_visual(&mut self, area_width: u16, prefix_width: usize) -> bool {
         let rows = layout_input_rows(&self.buffer, area_width, prefix_width);
@@ -383,13 +398,7 @@ impl InputLine {
         if row_idx == 0 {
             return false;
         }
-        let cur_row = rows[row_idx];
-        let clamped_cursor = self.cursor.clamp(cur_row.start, cur_row.end);
-        let cur_col = cur_row.leading_col
-            + UnicodeWidthStr::width(&self.buffer[cur_row.start..clamped_cursor]);
-        let target_col = self.preferred_col.unwrap_or(cur_col);
-        self.preferred_col = Some(target_col);
-        self.cursor = Self::cursor_byte_for_col(&self.buffer, rows[row_idx - 1], target_col);
+        self.land_on_row(rows[row_idx], rows[row_idx - 1]);
         true
     }
 
@@ -400,13 +409,7 @@ impl InputLine {
         if row_idx + 1 >= rows.len() {
             return false;
         }
-        let cur_row = rows[row_idx];
-        let clamped_cursor = self.cursor.clamp(cur_row.start, cur_row.end);
-        let cur_col = cur_row.leading_col
-            + UnicodeWidthStr::width(&self.buffer[cur_row.start..clamped_cursor]);
-        let target_col = self.preferred_col.unwrap_or(cur_col);
-        self.preferred_col = Some(target_col);
-        self.cursor = Self::cursor_byte_for_col(&self.buffer, rows[row_idx + 1], target_col);
+        self.land_on_row(rows[row_idx], rows[row_idx + 1]);
         true
     }
 
@@ -837,7 +840,10 @@ mod tests {
 
     #[test]
     fn move_up_and_down_visual_across_wrapped_rows_and_preserves_preferred_col() {
-        // Width 10, prefix 2 => row 0: "12345678" (cols 2..10), row 1: "abcdefghij" (cols 0..10), row 2: "xy"
+        // Width 20, prefix 2, short segments => 3 rows, no soft wrap:
+        //   row 0: "12345678"  leading_col 2 (has the `"> "` prefix)
+        //   row 1: ""          leading_col 0 (empty middle line)
+        //   row 2: "abcdefghij" leading_col 0
         let mut inp = InputLine::new();
         inp.buffer = "12345678\n\nabcdefghij".into();
         // Put cursor at 'f' (index 5 in row 2 => visual_col 5)
@@ -869,6 +875,42 @@ mod tests {
         assert!(inp.move_up_visual(20, 2));
         assert!(inp.move_up_visual(20, 2));
         assert_eq!(inp.cursor, 2, "new preferred_col 4 -> rel_target 2 -> '3'");
+    }
+
+    #[test]
+    fn cursor_byte_for_col_always_lands_on_a_char_boundary() {
+        // A single double-width row `中中中` (chars at bytes 0/3/6, widths 2/2/2).
+        // The visual move must never split a multibyte char: every returned byte
+        // is a valid `str` boundary, so slicing on the cursor cannot panic. We
+        // sweep every target column across the row width (6) to lock that in.
+        let mut inp = InputLine::new();
+        inp.buffer = "中中中".into();
+        let row = layout_input_rows(&inp.buffer, 40, 0)[0];
+
+        for target_col in 0..=6usize {
+            let byte = InputLine::cursor_byte_for_col(&inp.buffer, row, target_col);
+            assert!(
+                inp.buffer.is_char_boundary(byte),
+                "target_col {target_col} -> byte {byte} split a char"
+            );
+            assert!(
+                (row.start..=row.end).contains(&byte),
+                "target_col {target_col} -> byte {byte} escaped the row"
+            );
+        }
+
+        // Concretely: an even boundary lands on the char that *starts* there,
+        // which is what keeps a vertical run from jittering between neighbours.
+        assert_eq!(
+            InputLine::cursor_byte_for_col(&inp.buffer, row, 2),
+            3,
+            "col 2 is the start of the 2nd char"
+        );
+        assert_eq!(
+            InputLine::cursor_byte_for_col(&inp.buffer, row, 4),
+            6,
+            "col 4 is the start of the 3rd char"
+        );
     }
 
     #[test]
