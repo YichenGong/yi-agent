@@ -1650,6 +1650,85 @@ fn application_root_rejects_more_than_the_direct_child_limit() {
 }
 
 #[test]
+fn a_leaf_subagent_asking_for_a_child_is_told_why_it_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let daemon = Daemon::start(directory.path().join("runtime"), &database).unwrap();
+
+    let IpcResponse::SessionCreated {
+        session_id,
+        root_task_id,
+    } = send_request(daemon.socket_path(), IpcRequest::CreateSession).unwrap()
+    else {
+        panic!("expected a created session");
+    };
+    // root -> child -> leaf is the full legal tree; the leaf is depth 2.
+    let IpcResponse::TaskSpawned { task_id: child } = send_request(
+        daemon.socket_path(),
+        IpcRequest::SpawnChild {
+            workdir: None,
+            session_id: session_id.clone(),
+            parent_task_id: root_task_id,
+            objective: "child work".into(),
+            mode: None,
+            model: None,
+            sandbox: None,
+            fork_token: None,
+            session_turn: None,
+        },
+    )
+    .unwrap() else {
+        panic!("a root may spawn a direct child");
+    };
+    let IpcResponse::TaskSpawned { task_id: leaf } = send_request(
+        daemon.socket_path(),
+        IpcRequest::SpawnChild {
+            workdir: None,
+            session_id: session_id.clone(),
+            parent_task_id: child,
+            objective: "leaf work".into(),
+            mode: None,
+            model: None,
+            sandbox: None,
+            fork_token: None,
+            session_turn: None,
+        },
+    )
+    .unwrap() else {
+        panic!("a direct child may spawn the leaf that ends the tree");
+    };
+
+    let response = send_request(
+        daemon.socket_path(),
+        IpcRequest::SpawnChild {
+            workdir: None,
+            session_id,
+            parent_task_id: leaf,
+            objective: "beyond the leaf".into(),
+            mode: None,
+            model: None,
+            sandbox: None,
+            fork_token: None,
+            session_turn: None,
+        },
+    )
+    .unwrap();
+
+    let IpcResponse::Error { code, message } = response else {
+        panic!("a leaf must not spawn a grandchild, got {response:?}");
+    };
+    assert_eq!(code, IpcErrorCode::InvalidState);
+    let message = message.expect(
+        "a depth refusal must carry a reason; a bare invalid_state leaves the model \
+         retrying a spawn that can never succeed",
+    );
+    assert!(
+        message.contains("leaf") && message.contains("descendant"),
+        "the refusal must name the depth limit, got {message:?}"
+    );
+}
+
+#[test]
 fn application_root_reuses_direct_child_slots_after_terminal_reports() {
     let directory = TempDir::new().unwrap();
     let database = directory.path().join("runtime.sqlite");
