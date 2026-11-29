@@ -1109,10 +1109,6 @@ const FOLLOW_GLOBAL_LABEL: &str = "（跟随全局默认）";
 /// 不同条目上，所以是三个独立布尔而不是一个枚举。`is_current` 在会话没有覆盖
 /// （`current_ref == None`，启动时或刚 `/model default`）时回落到清单默认，
 /// 因为此时生效的就是默认条目。
-///
-/// 这条回落规则只有此处一处：`ModelPicker` 条目的标记与 `/model` 纯文本清单
-/// 共用它，否则两处会各自漂移（改一处忘了另一处，面板与清单的「当前」标记
-/// 就会互相矛盾）。
 fn model_marks(
     entry: &yi_agent_runtime::models::ModelEntry,
     catalog: &yi_agent_runtime::models::ModelCatalog,
@@ -1125,6 +1121,24 @@ fn model_marks(
         None => is_default,
     };
     (is_default, is_subagent, is_current)
+}
+
+/// 判断本次主视图按键是否将触发 `/model` 命令，需要预先从磁盘刷新模型清单。
+///
+/// 覆盖两种入口：直接敲 `/model ...` 回车，或在命令补全弹窗选中 `model`
+/// （例如只敲了 `/mod`）直接回车。
+fn should_reload_models_for_enter(
+    in_side: bool,
+    key: KeyEvent,
+    buffer: &str,
+    popup: Option<&CommandPopup>,
+) -> bool {
+    !in_side
+        && key.code == KeyCode::Enter
+        && (buffer.split_whitespace().next() == Some("/model")
+            || popup
+                .and_then(|p| p.selected())
+                .is_some_and(|c| c.name() == "model"))
 }
 
 /// `/model` 选择器：上下选、Enter 确认、Esc 取消。
@@ -2110,12 +2124,15 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                     loop_bk.saved_approval_draft = None;
                 }
                 // `/model` 的列表要反映盘上现状：桌面端或另一个 shell 可能
-                // 刚加了一条。只在真的敲了 `/model` 时重读，别的按键不付这个
-                // 代价（重读要 stat + parse 一个文件）。
-                if !side_session.in_side()
-                    && key.code == KeyCode::Enter
-                    && input.buffer.split_whitespace().next() == Some("/model")
-                {
+                // 刚加了一条。只在真的触发 `/model`（直接敲 `/model` 或在命令补全
+                // 弹窗里选中了 `model` 并按 Enter）时重读，别的按键不付这个代价
+                // （重读要 stat + parse 一个文件）。
+                if should_reload_models_for_enter(
+                    side_session.in_side(),
+                    key,
+                    &input.buffer,
+                    popup_stack.popup.as_ref(),
+                ) {
                     model_state.reload_for_session(
                         &mut session_ui.current_model_ref,
                         config.model_injected,
@@ -2190,8 +2207,9 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         });
                     }
                     KeyOutcome::OpenModelWizard => {
-                        popup_stack.model_wizard =
-                            Some(crate::tui::model_wizard::ModelWizard::new(catalog));
+                        popup_stack.model_wizard = Some(
+                            crate::tui::model_wizard::ModelWizard::new(model_state.catalog()),
+                        );
                         popup_stack.model_probe = None;
                     }
                     KeyOutcome::OpenAgentDetail(task_id) => {
@@ -3307,7 +3325,7 @@ enum KeyOutcome {
     OpenAgentDetail(String),
     /// `/model add` 已打开向导（本地操作：不发消息，也不产生 driver 命令）。
     OpenModelWizard,
-    /// `/model set-default` / `set-subagent` 已请求打开选择器。
+    /// `/model`（`Session`）或 `/model set-default` / `set-subagent` 已请求打开选择器。
     OpenModelPicker(ModelPickerKind),
 }
 
@@ -3332,7 +3350,7 @@ struct InterceptContext<'a> {
     /// 模型清单状态。向导与选择器都要读它判断撞车/预选，写入后还要重读。
     model_state: &'a mut ModelState,
     /// 会话内的模型选择。`Session` 面板切模型时要同步这里：它是下一次打开
-    /// 面板时的「当前」标记来源，也是 `/model` 纯文本清单的选中项来源。
+    /// 面板时的「当前」标记来源。
     session_ui: &'a mut SessionUi,
 }
 
@@ -3626,8 +3644,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                 popup_stack.model_picker = None;
             }
             PickerTransition::ReturnToSession => {
-                // 重读清单再重建面板：在子选择器里刚写过的指针必须立刻反映成
-                // 「默认」/「子 agent」标记，否则退回来看到的是旧状态。
+                // 从子选择器按 Esc 退回：用当前清单与会话选择重建 `Session` 面板。
                 popup_stack.model_picker = Some(ModelPicker::new_session(
                     model_state.catalog(),
                     session_ui.current_model_ref.as_deref(),
@@ -5134,7 +5151,7 @@ fn format_picker_item(kind: ModelPickerKind, item: &PickerItem) -> String {
     }
 }
 
-/// `set-default` / `set-subagent` 的选择器浮层。
+/// `/model`（`Session`）及 `set-default` / `set-subagent` 的选择器浮层。
 ///
 /// 与向导同一套视觉语法（`Clear` + 带边框 `Block`），选中行用
 /// `sel_fg`/`sel_bg` 反色——和既有列表弹窗一致，用户不必学第三种「选中」画法。
@@ -17346,6 +17363,59 @@ mod tests {
             !rendered.contains("model-00") || !rendered.contains("model-01"),
             "滚动没有生效，列表仍停在顶部:\n{rendered}"
         );
+    }
+
+    /// 通过命令补全弹窗（如输入 `/mod` 直接按 Enter）触发 `/model` 时，
+    /// 同样必须触发磁盘清单刷新，否则打开选择器会看到过期的模型列表。
+    #[test]
+    fn model_completion_popup_enter_triggers_catalog_reload() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+
+        // 1) 直接输入 `/model` + Enter：应刷新。
+        assert!(should_reload_models_for_enter(false, enter, "/model", None));
+        assert!(should_reload_models_for_enter(
+            false,
+            enter,
+            "/model add",
+            None
+        ));
+
+        // 2) 只输入 `/mod`，命令补全弹窗选中 `model`，直接 Enter：必须刷新。
+        let mut popup: Option<CommandPopup> = None;
+        sync_popup(&mut popup, "/mod", PopupScope::Main);
+        assert_eq!(
+            popup.as_ref().and_then(|p| p.selected()).map(|c| c.name()),
+            Some("model")
+        );
+        assert!(should_reload_models_for_enter(
+            false,
+            enter,
+            "/mod",
+            popup.as_ref()
+        ));
+
+        // 3) 非 Enter、旁支视图、或补全选中其它命令时不得刷新。
+        assert!(!should_reload_models_for_enter(
+            false,
+            tab,
+            "/mod",
+            popup.as_ref()
+        ));
+        assert!(!should_reload_models_for_enter(
+            true,
+            enter,
+            "/mod",
+            popup.as_ref()
+        ));
+        let mut other_popup: Option<CommandPopup> = None;
+        sync_popup(&mut other_popup, "/hel", PopupScope::Main);
+        assert!(!should_reload_models_for_enter(
+            false,
+            enter,
+            "/hel",
+            other_popup.as_ref()
+        ));
     }
 }
 
