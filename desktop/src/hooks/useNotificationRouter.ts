@@ -9,12 +9,8 @@ import type { useProcessState } from "./useProcessState";
 import type { SubagentRailStore } from "../lib/subagents";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { ownsThreadView } from "../lib/slotRouting";
-import {
-  SideConversationRouter,
-  isSideNotification,
-  type SideConversationStore,
-} from "../lib/sideConversation";
-import type { SideNotification } from "../lib/sideConversation";
+import type { Notification } from "../lib/generated/Notification";
+import { isSideNotification } from "../lib/sideNotification";
 import { parseTheme } from "../lib/theme";
 import { notifyModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { notifyRuntimeSettingsInvalidated } from "../lib/runtimeSettingsBus";
@@ -88,20 +84,13 @@ export interface NotificationRouterDeps {
   disposed: boolean;
   scheduleReconnect: () => void;
   /**
-   * 旁支的视图 store 与路由。
+   * 把一帧旁支通知交给单活旁问 hook（`useSideSession`）。
    *
-   * 传进来的必须是**这一个 effect** 建的那一份：绑定按连接身份记，换了 effect
-   * 就意味着换了一轮连接。缺省不给会让旁支帧被静默丢弃，所以它是必填的。
+   * 服务端把 `side/itemUpdated` / `side/turnCompleted` / `side/closed` **定向**
+   * 发给 owner 连接，所以这里不需要按连接身份筛选归属：能收到就说明是给我们的。
+   * hook 内部再按 `sideId` + `seq` 应用。
    */
-  sideStore: SideConversationStore;
-  /**
-   * 把一帧旁支通知交给对账控制器。
-   *
-   * 为什么不直接 `sideStore.apply`：帧必须与**分页快照**对齐（连续 seq、
-   * 缺号重对账、缓存上限）。直接写 store 会得到一份「看起来合理、实际缺了
-   * 一段」的正文，而这正是旁支最难被用户描述的那类故障。
-   */
-  acceptSideNotification: (client: RpcClient, slot: Slot, n: SideNotification) => void;
+  acceptSideNotification: (n: Notification) => void;
   /**
    * 子 agent 轨迹的唯一入口。
    *
@@ -140,14 +129,11 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     schedulePersist,
     disposed,
     scheduleReconnect,
-    sideStore,
     acceptSideNotification,
     trace,
     changeDetailTab,
     setListSynced,
   } = deps;
-
-  const sideRouter = new SideConversationRouter(sideStore);
 
   return (client: RpcClient, slot: Slot = LOCAL_SLOT) => {
       client.onNotification((n) => {
@@ -162,9 +148,11 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // 的是后续的 `schedulePersist` / `markThreadRead` 会把旁支活动记账到
         // 父会话上（父的未读点、内容落盘都被旁支污染）。
         if (isSideNotification(n)) {
-          const binding = sideRouter.bindingFor(client, slot);
-          // 未握手时没有任何绑定：帧无处可归，丢弃而不是猜一条「当前连接」。
-          if (binding) acceptSideNotification(client, slot, n);
+          // 定向通知：交给单活 hook 应用。必须**立即 return**，绝不喂给
+          // `ThreadStore.applyNotification`——否则后续的 `schedulePersist` /
+          // `markThreadRead` 会把旁支活动记账到父会话上（父的未读点、内容
+          // 落盘都被旁支污染）。
+          acceptSideNotification(n);
           return;
         }
         if (n.method === "settings/changed") {
@@ -435,7 +423,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           // `app-server://message` 是全局事件名，宿主拉起新侧车后，陈旧监听照样
           // 会收到新进程的帧——不摘掉就会与重连后的新客户端各应用一遍（逐字流
           // 重复，直到 item/completed 按 id 整条替换才"收敛"）。
-          sideRouter.disconnected(sideRouter.bindingFor(client, slot));
           client.dispose();
           // 这次握手已经废了:重新从 base 起算退避(handshake 成功时本就会归零,
           // 这里针对的是"连上后立刻断"——attempt 不能被永久抬到高位)。

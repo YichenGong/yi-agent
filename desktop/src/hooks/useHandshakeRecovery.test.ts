@@ -6,7 +6,6 @@ import type { PrefetchedTail } from "./useHandshakeRecovery";
 import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import { SELECTED_THREAD_KEY } from "../lib/selectedThread";
 import { THREAD_LIST_CACHE_KEY } from "../lib/sessionCache";
-import { SideExitCoordinator } from "../lib/sideExit";
 import { ClientRegistry } from "../lib/clientRegistry";
 import { LOCAL_SLOT } from "../lib/slots";
 import type { RpcClient } from "../lib/rpc";
@@ -135,7 +134,6 @@ function harness(
   clientRef.current = client;
 
   const handshake = createHandshakeRecovery({
-    sideExits: new SideExitCoordinator(() => {}),
     activeSlotRef: { current: LOCAL_SLOT },
     clientRef,
     registryRef: { current: new ClientRegistry<RpcClient>() },
@@ -211,7 +209,7 @@ function harness(
     scheduleReconnect: () => events.push("reconnect"),
     resetAttempt: () => events.push("resetAttempt"),
     buildResumeHints: () => ({}),
-    sideStore: { bind: () => {} } as never,
+    sideCapability: { set: () => {}, get: () => undefined } as never,
     onTraceHandshakeStart: () => {
       events.push("traceStart");
       return 1;

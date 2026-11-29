@@ -29,15 +29,9 @@ import { defaultRedeem } from "./pairing";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import { canRunSlashDuringTurn, SLASH_COMMANDS } from "./lib/slash";
 import { ClientRegistry } from "./lib/clientRegistry";
-import { SideConversationStore, type SideView } from "./lib/sideConversation";
-import { SideExitCoordinator } from "./lib/sideExit";
-import type { SideExitParams } from "./lib/protocol";
-import { useSideConversation } from "./hooks/useSideConversation";
-import {
-  canControlSide,
-  useSideConversationController,
-} from "./hooks/useSideConversationController";
-import type { SideCommand } from "./lib/sideCommands";
+import { useSideSession } from "./hooks/useSideSession";
+import { SideCapabilityRegistry } from "./lib/sideCapability";
+import { describeCloseReason, type SideCommand } from "./lib/sideCommands";
 import { LOCAL_SLOT, type Slot } from "./lib/slots";
 import {
   remoteProfileIdForPath,
@@ -287,38 +281,21 @@ export default function App() {
    */
   const registryRef = useRef(new ClientRegistry<RpcClient>());
   /**
-   * 旁支的视图与连接绑定。
+   * 每条连接的旁支能力（`capabilities.side_conversation_v2` + scope）。
    *
-   * 放在 ref 里而不是 state：它的更新走 `force()` 触发重渲染，和 `store`
-   * （ThreadStore）同一套机制。用意与 `ThreadStore` 相同——旁支视图的写入频率
-   * 跟着逐字流走，每次进 state 都会重建整棵树。
+   * 按 **client 身份**登记：手机为主项目与每个远端项目各建一条连接，各条的能力
+   * 位互不相干；同槽位重连后是一个新 client，旧答案随之失效。
    */
-  const sideStoreRef = useRef(new SideConversationStore());
-
+  const sideCapabilityRef = useRef(new SideCapabilityRegistry());
   /**
-   * 旁支视图变化后的重渲染计数。
+   * 导航代数：切会话 / 切项目 / 切宿主时递增。
    *
-   * 与 `store`（ThreadStore）同一套机制：旁支的写入频率跟着逐字流走，写进
-   * state 每次都会重建整棵树；用一个 tick 触发一次重渲染最省。
+   * `useSideSession.open()` 在途时若它变了，迟到的 `side/open` 回包必须补发
+   * `side/close({ sideId })` 并丢弃，绝不能把用户拽回一条已经离开的旁问。
    */
-  const [, bumpSide] = useState(0);
-  const forceSide = useCallback(() => {
-    bumpSide((v) => v + 1);
-  }, []);
-
-  /**
-   * 退出意图账本。**应用级单例**：它必须在控制器与连接的整个生命周期内保留，
-   * 因为「用户已明确退出、但网络不可用」这条意图要跨越多轮重连（spec §6.4）。
-   * 放进控制器会让它在一次渲染里重建，退出意图随之丢失。
-   *
-   * 回调必须触发重渲染：`pending`/`failed` 与提示都要能被用户看见（spec §8
-   * 「退出失败：主视图显示旁问退出尚未确认，允许重试」）。
-   */
-  const sideExitsRef = useRef<SideExitCoordinator | null>(null);
-  if (sideExitsRef.current === null) {
-    sideExitsRef.current = new SideExitCoordinator(() => forceSide());
-  }
-  const sideExits = sideExitsRef.current;
+  const [navRev, setNavRev] = useState(0);
+  /** 递增导航代数并触发重渲染（`useSideSession` 以它为依赖比对迟到回包）。 */
+  const bumpNavRev = useCallback(() => setNavRev((n) => n + 1), []);
 
   /**
    * 卸载终结检查排下的定时器（spec §6.4）。
@@ -327,6 +304,16 @@ export default function App() {
    * 不同的 effect 调用，只有共享的 ref 才能让后一次撤销前一次。
    */
   const pendingSideTermination = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /**
+   * 刚刚被**服务端**关闭的旁问原因（`side/closed`）。
+   *
+   * 它必须活过紧跟着的那次「切会话/离开旁问就清提示」的 effect：`side/closed`
+   * 会让 `active` 立刻变 `null`，清理 effect 随之把 `sideNotice` 抹掉，用户就
+   * 永远看不到「为什么旁问突然没了」。所以记一个 ref，清理 effect 见到它时
+   * 保留这条提示（只豁免一次）。
+   */
+  const closedReason = useRef<string | null>(null);
 
 
   /**
@@ -339,29 +326,7 @@ export default function App() {
    * `return` 里，把 hook 放到后面会让「配对界面 ↔ 主界面」切换时 hook 数量变化，
    * React 直接抛「Rendered fewer hooks than expected」。
    */
-  // scoped slash 的落地出口。它属于「那一次操作」，渲染在输入区上方唯一的一条
-  // 反馈行里（spec §4.1：不另造横幅，按需显示、无事件时不占位）。
   const [sideNotice, setSideNotice] = useState<string | null>(null);
-
-  /**
-   * 旁支的 RPC 动作（open/submit/stop/close/back）。
-   *
-   * 依赖 `sideApi.controllerFor`，所以必须排在 `sideApi` 之后。
-   */
-  const sideConversation = useSideConversationController({
-    store: sideStoreRef.current,
-    controllerFor: (binding, parentId) => sideApiRef.current!.controllerFor(binding, parentId),
-    onChange: forceSide,
-    exits: sideExits,
-  });
-  const sideConversationRef = useRef(sideConversation);
-  sideConversationRef.current = sideConversation;
-
-  /*
-   * 旁支的展示状态。**必须声明在配对/修复那两个早退之前**：hook 放在 `return`
-   * 后面会让「配对界面 ↔ 主界面」切换时 hook 数量变化，React 直接抛
-   * 「Rendered more hooks than during the previous render」。
-   */
 
   /**
    * 旁支的滚动锚：**只存内存、不进父的持久化位置表**（spec §5.1）。
@@ -384,43 +349,6 @@ export default function App() {
     [],
   );
 
-  /**
-   * 切会话（含切到/离开旁支）就清掉上一条 scoped 提示。
-   *
-   * 提示属于**那一次操作**，跟着走到另一条会话上会把「刚才那条旁支的配置」
-   * 说成这一条的（与 `session.notice` 同一条理由）。
-   *
-   * 依赖用的是**指针自身**而不是后面由 `sess.currentId` 参与的完整会话键：这里
-   * 必须声明在配对/修复的早退之前（hook 顺序不能变），而那时 `sess` 还不能用。
-   * 旁支的身份变化全部体现在 `sideConversation.active` 里，主会话之间的切换则由
-   * 主会话自己的 `session.notice` 处理，这里不需要覆盖。
-   */
-  const sideNoticeScope = JSON.stringify(sideConversation.active);
-  useEffect(() => {
-    setSideNotice(null);
-  }, [sideNoticeScope]);
-
-  /**
-   * effect 里的通知路由需要一个稳定的旁支 API 引用，而 hook 只能在组件体调用。
-   * 与 `notifySyncActivity` 同一模式：ref 桥接，effect 运行时读到最新实现。
-   */
-  const sideApiRef = useRef<ReturnType<typeof useSideConversation> | null>(null);
-  const sideApi = useSideConversation({
-    store: sideStoreRef.current,
-    onChange: forceSide,
-    subscribeParent: (client, parentId) =>
-      client.request("thread/subscribe", { threadIds: [parentId] }).then(() => {}),
-    // 完整身份，不是裸 parentId：两个宿主可以各有 `t1`，只按 id 同步会把两边
-    // 的尾帧探测同时打开（见 `useSideConversation` 的 `visible` 说明）。
-    visible:
-      sideConversation.active !== null && sideConversation.active.kind === "side"
-        ? {
-            hostKey: sideConversation.active.hostKey,
-            parentId: sideConversation.active.parentId,
-          }
-        : null,
-  });
-  sideApiRef.current = sideApi;
   const clientRef = useRef<RpcClient | null>(null);
   /** 当前活动槽位：本地项目是 `local`，选中远端项目时换成它的 profile id。 */
   const activeSlotRef = useRef<Slot>(LOCAL_SLOT);
@@ -906,6 +834,59 @@ export default function App() {
     cacheLocal,
     pairingVersion: prefs.pairingVersion,
   });
+  /** 草稿编辑写回父会话（`useSideSession` 首问失败时要把原问题还回输入框）。 */
+  const changeDraftRef = useRef<(text: string, id?: string | null) => void>(() => {});
+  /**
+   * 单活旁问（spec §6.1）。整个 `desktop` 只维护当前这一条旁问：
+   * 4 个 RPC + 3 条定向通知，绝不 `thread/subscribe`、绝不定时轮询。
+   *
+   * 依赖通过 `resolveTarget` 现解析：它必须看到**此刻**的活动连接与能力位，
+   * 而能力位在握手回调里按 client 登记，早于本 hook 的任何一次渲染。
+   */
+  const sideSession = useSideSession({
+    resolveTarget: () => {
+      const client = clientRef.current;
+      if (client === null) return null;
+      const cap = sideCapabilityRef.current.get(client);
+      return {
+        client,
+        hostKey: activeSlotRef.current,
+        supported: cap?.supported ?? false,
+        canControl: cap?.canControl ?? false,
+      };
+    },
+    parentId: sess.currentId,
+    navRev,
+    onRestoreDraft: (question) => changeDraftRef.current(question, sess.currentIdRef.current),
+    onClosed: (reason) => {
+      // 服务端主动关闭（父被 clear/delete、开关关闭、owner 断连……）：立刻回到
+      // 主视图由 hook 完成，这里只把**原因**说出来。不能说成父会话的错误——
+      // 那会把「你问的那条旁问没了」读成「父会话出问题了」。
+      closedReason.current = reason;
+      setSideNotice(describeCloseReason(reason));
+      force((v) => v + 1);
+    },
+  });
+  const sideSessionRef = useRef(sideSession);
+  sideSessionRef.current = sideSession;
+
+  /**
+   * 切会话（含切到/离开旁问）就清掉上一条 scoped 提示。
+   *
+   * 提示属于**那一次操作**，跟着走到另一条会话上会把「刚才那条旁问的配置」
+   * 说成这一条的（与 `session.notice` 同一条理由）。
+   */
+  const sideNoticeScope = sideSession.active === null ? null : sideSession.active.sideId;
+  useEffect(() => {
+    if (closedReason.current !== null) {
+      // 刚因 `side/closed` 回到主视图：这条提示就是「为什么」。保留它，并
+      // 清掉 ref——下一次真正的切换仍按原规则清场。
+      closedReason.current = null;
+      return;
+    }
+    setSideNotice(null);
+  }, [sideNoticeScope]);
+
   /**
    * 子 agent 轨迹的唯一状态机（订阅 + 动作 + 归属门禁）。
    *
@@ -1300,28 +1281,14 @@ export default function App() {
         // 仍需在右键菜单里显示「看板已暂停」并允许移除（设计 §5.2），所以这份
         // 列表不能由开关门控。
         void refreshKanbanAdded();
-        // 关掉旁问开关时立刻清掉**本地**槽位的旁支视图。宿主那边的 `close_all`
-        // 已经把它们都关了，界面上再挂着就是点不动的空壳（点进去只会得到
-        // `side_not_found`）。
-        //
-        // 只处理本地：远端项目跑的是另一台机器的二进制，它们的开关由那台机器的
-        // `initialize` 决定，本机拨开关不该替它清视图。
-        if (written.name === "side_conversation" && written.enabled === false) {
-          const store = sideStoreRef.current;
-          // 本机开关只作用于**本机**槽位（spec §7「本机拨关不替远端清视图」）。
-          // 当前显示的若是远端旁问，这里既不清它、也不把用户从它上面导航走。
-          const shown = sideConversationRef.current.active;
-          if (shown !== null && shown.kind === "side") {
-            const binding = store.binding(shown.hostKey);
-            if (binding !== undefined && binding.slot === LOCAL_SLOT) {
-              // 先返回主会话再销毁：顺序反了会让用户盯着一个已消失的视图。
-              // `leaveSide` 能撤销一个尚未完成的入场，正是这里要的语义。
-              sideConversationRef.current.leaveSide("flag");
-            }
-          }
-          for (const binding of store.bindingsForSlot(LOCAL_SLOT)) {
-            store.dropHost(binding.key);
-          }
+        // 关掉旁问开关时立刻退出并销毁当前旁问。宿主那边的 `close_all` 已经
+        // 把它关了，界面上再挂着就是一个点不动的空壳。只作用于本地槽位。
+        if (
+          written.name === "side_conversation" &&
+          written.enabled === false &&
+          activeSlotRef.current === LOCAL_SLOT
+        ) {
+          sideSessionRef.current.closeSide("flag");
         }
         // 关掉远端开关时立刻清掉所有远端连接与进程（spec §5.4）。只改
         // `flags.json` 的话，已经连上的 ssh 会一直跑，用户看到的是「开关关了，
@@ -1581,7 +1548,7 @@ export default function App() {
    */
   useEffect(() => {
     const onLeave = () => {
-      sideConversationRef.current.leaveSide("unmount");
+      sideSessionRef.current.closeSide("pagehide");
     };
     window.addEventListener("pagehide", onLeave);
     return () => {
@@ -1609,7 +1576,7 @@ export default function App() {
     return () => {
       pendingSideTermination.current = setTimeout(() => {
         pendingSideTermination.current = null;
-        sideConversationRef.current.leaveSide("unmount");
+        sideSessionRef.current.closeSide("unmount");
       }, 0);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1755,12 +1722,10 @@ export default function App() {
       prefillFromCache(id);
     // 切走即把上一条会话的在途内容落盘（切回时预填的就是它）。
     if (prevId && prevId !== id) void flushContent(prevId);
-    // 用户在主视图里显式换会话 = 一次真实导航：旁支的入场意图随之作废，迟到的
-    // `side/open` 回包不得再把用户拽走（spec §5.2）。
-    const navBinding = sideStoreRef.current.bindingsForSlot(activeSlotRef.current)[0];
-    if (navBinding !== undefined) {
-      sideConversationRef.current.selectMain(navBinding, id);
-    }
+    // 用户显式换会话 = 一次真实导航：退出并销毁当前旁问，递增导航代数，迟到的
+    // `side/open` 回包不得再把用户拽回已离开的旁问（spec §6.1）。
+    sideSessionRef.current.closeSide("session-switch");
+    bumpNavRev();
     // 手机端选中会话即收起抽屉，把宽度让回聊天区。
     if (isMobile) sess.setSidebarOpen(false);
     if (changed) {
@@ -3028,9 +2993,6 @@ export default function App() {
     // 函数声明、调用发生在之后」等价。
     let scheduleReconnectRef: () => void = () => {};
 
-    // 旁支的帧走对账控制器（Task 15），不直接写 store：帧必须与分页快照
-    // 按连续 seq 对齐，缺号要触发全量重读。
-    const sideApi = sideApiRef.current!;
     // 通知/审批/状态回调与整段握手逻辑见
     // `hooks/useNotificationRouter.ts` / `hooks/useHandshakeRecovery.ts`。
     // 依赖由参数显式传入：这与原来「闭包直接抓 effect 局部量」等价，但把
@@ -3056,8 +3018,7 @@ export default function App() {
       selectThread,
       disposed,
       scheduleReconnect: () => scheduleReconnectRef(),
-      sideStore: sideStoreRef.current,
-      acceptSideNotification: sideApi.accept,
+      acceptSideNotification: (n) => sideSessionRef.current.handleNotification(n),
       trace: trace.controller,
       changeDetailTab,
       setListSynced: updateListSynced,
@@ -3138,8 +3099,7 @@ export default function App() {
       },
       setListSynced: updateListSynced,
       buildResumeHints,
-      sideStore: sideStoreRef.current,
-      sideExits,
+      sideCapability: sideCapabilityRef.current,
       // 按 client 的握手 epoch：同一条连接上后一轮握手会让前一轮的「就绪」失效。
       onTraceHandshakeStart: (client) => handshakeEpochFor(client),
       onTraceHandshakeReady: (client, epoch) => {
@@ -3163,7 +3123,7 @@ export default function App() {
       recoveryRef,
       handshake,
       wireClient,
-      sideStore: sideStoreRef.current,
+      sideCapability: sideCapabilityRef.current,
       onTraceConnection: (connection) => {
         // Preparation is a native promise, so disposing an RPC client cannot
         // reject it. Retire that client's barriers before its replacement
@@ -3704,7 +3664,7 @@ export default function App() {
       }
       if (!activated || clientRef.current !== c || selectionRevision.current !== revision ||
           store.currentId !== id || store.peek(id) !== target || target?.draft !== submittedDraft ||
-          sideConversationRef.current.active?.kind === "side" || pendingResumes.current.has(id)) return false;
+          sideSessionRef.current.active !== null || pendingResumes.current.has(id)) return false;
     }
     const syncState = store.peek(id)?.syncState;
     if (syncState === "syncing" || syncState === "failed") {
@@ -4065,6 +4025,8 @@ export default function App() {
     store.setDraft(id, text);
     force((v) => v + 1);
   };
+  // `useSideSession` 首问失败时把原问题还回输入框（避免吞掉用户输入）。
+  changeDraftRef.current = (text, id) => changeDraft(text, id ?? store.currentId);
 
   /**
    * 拖入的路径落点：光标位置（不驱动渲染，故用 ref）与最近一次定位请求。
@@ -4376,34 +4338,19 @@ export default function App() {
     );
   }
 
-  /** 正在显示的旁支所在宿主的绑定（能力/权限/连接态都从它读）。 */
-  const activeSideBinding = (() => {
-    const a = sideConversation.active;
-    if (a === null) return undefined;
-    return sideStoreRef.current.binding(a.hostKey);
-  })();
+  /** 当前活旁问；`null` 表示主视图。 */
+  const activeSide = sideSession.active;
 
   /**
    * 当前会话的完整身份，只用于隔离输入框的本地提交锁。
    *
-   * 必须带 generation：同一 sideId 换代之后是另一条会话，上一代的在途回包不能
-   * 解开新一代的锁（spec §5.2「双击或重复 Enter 不重复发送」）。
+   * 旁支以 `sideId` 区分：同一父下重开旁问会得到新的 `sideId`，上一代的在途
+   * 回包不能解开新一代的锁（spec §5.2「双击或重复 Enter 不重复发送」）。
    */
-  const composerConversationKey = (() => {
-    const a = sideConversation.active;
-    if (a !== null && a.kind === "side") {
-      return JSON.stringify([
-        "side",
-        a.hostKey,
-        a.parentId,
-        a.sideId,
-        a.generation,
-      ]);
-    }
-    if (a !== null) return JSON.stringify(["main", a.hostKey, a.parentId]);
-    return JSON.stringify(["main", activeSlotRef.current, sess.currentId]);
-  })();
-
+  const composerConversationKey =
+    activeSide !== null
+      ? JSON.stringify(["side", activeSide.sideId])
+      : JSON.stringify(["main", activeSlotRef.current, sess.currentId]);
 
   /**
    * 当前会话的**单一判别投影**（spec §5.1）。
@@ -4411,36 +4358,15 @@ export default function App() {
    * 正文、输入、动作三者的身份必须来自这同一份值：它们曾经是三处各自 `if
    * (side)` 拼出来的，于是「界面显示旁支、发出去却进了父」这种错配只需要一处
    * 漏判就能发生。这里只做一次判别，下面所有分支都从它读。
-   *
-   * `side` 分支已经过校验：必须是 store 里**精确** `(hostKey, sideId)` 的那条
-   * 视图，且 `parentId`/`generation` 与指针一致。任何一项不匹配都当作「目标已
-   * 失效」（`lost`）——绝不回落到父 send，那会把旁支的问题发进父会话。
    */
-  const conversation: CurrentConversation = (() => {
-    const a = sideConversation.active;
-    if (a !== null && a.kind === "side") {
-      const view = sideStoreRef.current.read(a.hostKey, a.sideId);
-      if (view === undefined || view.closed) {
-        return { kind: "lost", reason: "这条旁问已经关闭，用 /side 可以重新打开" };
-      }
-      if (view.parentId !== a.parentId || view.generation !== a.generation) {
-        return {
-          kind: "lost",
-          reason: "这条旁问已被新的会话取代，用 /side 重新进入",
+  const conversation: CurrentConversation =
+    activeSide !== null
+      ? { kind: "side", view: activeSide }
+      : {
+          kind: "main",
+          hostKey: activeSlotRef.current,
+          parentId: sess.currentId,
         };
-      }
-      return { kind: "side", identity: a, view };
-    }
-    return {
-      kind: "main",
-      hostKey: a?.hostKey ?? null,
-      parentId: a?.parentId ?? sess.currentId,
-    };
-  })();
-
-  /** 当前正在显示的旁支视图；主会话与失效目标都是 `null`。 */
-  const activeSide: SideView | null =
-    conversation.kind === "side" ? conversation.view : null;
 
   /**
    * 旁支所属父会话的标题，只用于返回条的副标题。
@@ -4472,22 +4398,19 @@ export default function App() {
   }
 
   /**
-   * 当前槽位的旁支绑定。主视图用它判断「本设备能不能发起旁支操作」——只看
-   **当前显示**的那条会话的绑定是不够的：主视图里没有 active 旁支，但命令
-   仍在主视图发起（spec §4.3 只读设备必须当场拒绝，而不是发出去再失败）。
+   * 当前活动连接上的旁支能力。主视图与旁支视图都按**当前槽位**判定：单活
+   * 模型下旁问就挂在当前连接上，没有「停在另一台设备的旁支上」这种情况了。
    */
-  const slotSideBinding = sideStoreRef.current.bindingsForSlot(
-    activeSlotRef.current,
-  )[0];
-  /**
-   * 能不能下发 Control 类旁支操作：Observe 只读，缺能力更是什么都不能做。
-   *
-   * 旁支视图里按**那条旁支所在宿主**判定（用户可能停在另一台设备的旁支上），
-   * 主视图里按当前槽位判定。
-   */
-  const sideCanControl = canControlSide(
-    activeSide !== null ? activeSideBinding : slotSideBinding,
-  );
+  const currentSideCap = (() => {
+    const client = clientRef.current;
+    if (client === null) return undefined;
+    return sideCapabilityRef.current.get(client);
+  })();
+  /** 缺能力或还没握手都按「支持」渲染，避免首帧闪一句「不支持」。 */
+  const sideSupported = currentSideCap?.supported ?? true;
+  /** 能不能下发 Control：Observe 只读，缺能力更是什么都不能做。 */
+  const sideCanControl =
+    currentSideCap !== undefined && currentSideCap.supported && currentSideCap.canControl;
 
   /**
    * 旁支自己的用量，映射成状态栏的客户端形状。
@@ -4507,10 +4430,10 @@ export default function App() {
         };
 
   /**
-   * 输入区上方那**唯一**一条反馈（错误 / 待确认 / 提示）。
+   * 输入区上方那**唯一**一条反馈（错误 / 提示）。
    *
    * 一条而不是三条：同一时刻用户只关心「我这次操作怎么了」。优先级是
-   * 失败 > 待确认 > 提示——把「没关成」压在「没有可关闭的旁问」下面会误导。
+   * 失败 > 提示。
    *
    * 来源边界：旁支的内容只在旁支视图里出现。父视图只显示**属于父**的错误
    * （`currentError` 已由 `setCurrentError` 按来源写），不把旁支的失败说成父的。
@@ -4518,101 +4441,33 @@ export default function App() {
   const composerFeedback: {
     tone: "error" | "warn" | "info";
     text: string;
-    /** 为真时这一条旁边给一个「重试」：只对可重试的退出失败。 */
-    retryExit?: SideExitParams;
   } | null = (() => {
-      /**
-       * 退出尚未被宿主确认（spec §8「退出失败：主视图显示旁问退出尚未确认/
-       * 清理失败，允许重试精确旧退出；不恢复正文，不静默重新 open」）。
-       *
-       * 优先级最高：它是**已经发生**的破坏性操作没收尾，比「这次发送失败了」
-       * 更需要用户看到——否则用户会以为已经走干净，而宿主上还占着槽位。
-       */
-      const exits = sideExits
-        .pending()
-        .filter((r) => r.target.parentThreadId === sess.currentId);
-      if (exits.length > 0) {
-        const failed = exits.find((r) => r.phase === "failed") ?? null;
-        if (failed !== null) {
-          return {
-            tone: "warn",
-            text: `旁问退出尚未确认：${failed.message ?? "清理未完成"}`,
-            retryExit: failed.target,
-          };
-        }
-        return { tone: "warn", text: "旁问正在退出，宿主确认前不能重新进入" };
+    if (activeSide !== null) {
+      if (activeSide.notice !== null) return { tone: "info", text: activeSide.notice };
+      if (!sideCanControl) {
+        // 只读设备：说明**为什么**发不出去，而不是让用户对着灰按钮猜。
+        return {
+          tone: "info",
+          text: "只读设备：可以查看旁问与 /back 返回，不能提问或关闭",
+        };
       }
-      if (activeSide !== null) {
-        if (sideConversation.visibleError !== null) {
-          return { tone: "error", text: sideConversation.visibleError };
-        }
-        if (activeSide.pending?.state === "uncertain") {
-          return {
-            tone: "warn",
-            text: "发送结果待确认，对账前不会重发",
-          };
-        }
-        if (activeSide.rejectedSubmission !== null) {
-          return {
-            tone: "error",
-            text:
-              activeSide.rejectedSubmission.message ||
-              "上一条没有发出去，正文已留在输入框",
-          };
-        }
-        // 两条提示来源合并：controller 的 `notice` 是「没有可关闭的旁问」这类
-        // 幂等提示，App 的 `sideNotice` 是 `/config`、`/usage` 的输出。
-        const notice = sideConversation.notice ?? sideNotice;
-        if (notice !== null) return { tone: "info", text: notice };
-        if (!sideCanControl) {
-          // 只读设备：说明**为什么**发不出去，而不是让用户对着灰按钮猜。
-          return {
-            tone: "info",
-            text: "只读设备：可以查看旁问与 /back 返回，不能提问或关闭",
-          };
-        }
-        return null;
-      }
-      if (conversation.kind === "lost") {
-        // 原因已经由正文区的 `TranscriptPlaceholder` 连同「返回主会话」的出口一起
-        // 显示。这里再说一遍等于同一句话出现两次，反而让人以为有两件事。
-        return null;
-      }
-      // 主视图里发起的旁支操作（`/side-close`、只读设备的 `/btw`）失败时，
-      // 原因必须**当场可见**：只写进 controller 的话，用户看到的是「什么都没
-      // 发生」。按 parentId 过滤，A 宿主的失败不会显示成 B 会话的横幅。
-      if (
-        sideConversation.error !== null &&
-        sideConversation.errorTarget !== null &&
-        sideConversation.errorTarget.parentId === sess.currentId
-      ) {
-        return { tone: "error", text: sideConversation.error };
-      }
-      const notice = sideConversation.notice ?? sideNotice;
-      return notice !== null ? { tone: "info", text: notice } : null;
-    })();
+      return sideNotice !== null ? { tone: "info", text: sideNotice } : null;
+    }
+    // 主视图里发起的旁支操作（`/side-close`、只读设备的 `/btw`）失败时，
+    // 原因必须**当场可见**：只写进 hook 的话，用户看到的是「什么都没发生」。
+    if (sideSession.error !== null) {
+      return { tone: "error", text: sideSession.error };
+    }
+    return sideNotice !== null ? { tone: "info", text: sideNotice } : null;
+  })();
 
   /**
-   * 右侧详情栏（「子 agent」Tab 栏）与状态栏入口共用的同一份行与活跃计数。
+   * 右侧详情栏与状态栏入口共用的行与活跃计数（子 agent / 后台进程各一对）。
    *
-   * 栏收起时那颗入口图标是用户唯一能感知「后台还在跑」的地方，所以两处的数字
-   * **必须**出自同一个判据。这里算一次，`ThreadDetailPanel` 只按 props 渲染，
-   * 不再自己过滤一遍——否则任一处的分支（例如早先入口在旁支视图硬置 0）都会让
-   * 同一批子 agent 在入口显示「N」、在 Tab 栏显示「active/N」。
-   *
-   * 旁支视图下也**不**特殊处理：面板显示的本来就是父会话的行（旁支里
-   * `sess.currentId` 仍是父），入口若单独回退到总数或 0，同样会与栏内打架。
+   * 入口与 Tab 栏必须读同一份判据，否则「入口显示 N、栏内 active/N」会打架。
    */
   const panelRailRows = sess.railRows;
   const panelActiveChildren = activeSubagentCount(panelRailRows);
-
-  /**
-   * 后台进程的同一对数字：活跃条数与汇总状态。
-   *
-   * 与子 agent 同理，入口与 Tab 栏必须读同一份判据（`activeProcessCount` /
-   * `aggregateProcessStatus`）。入口此前只反映子 agent，于是「没有子 agent、只有
-   * 后台进程在跑」时它一片安静——用户以为没东西在动，spec §4.2 要求它也说这句话。
-   */
   const panelActiveProcesses = activeProcessCount(proc.processes);
   const panelProcessStatus = aggregateProcessStatus(proc.processes);
 
@@ -4624,7 +4479,7 @@ export default function App() {
    */
   const statusConversationLabel: string | null = (() => {
     if (activeSide === null) return null;
-    const parts = ["/side", sideCanControl ? "只读" : "只读设备", "/back 返回"];
+    const parts = ["/side", "只读", "/back 返回"];
     const parent = store.currentId !== null ? store.peek(store.currentId) : undefined;
     if (parent?.approval !== null && parent?.approval !== undefined) {
       parts.push("父会话等待审批，回主会话处理");
@@ -4635,127 +4490,75 @@ export default function App() {
   /** 输入框的会话上下文：视图、能力、可控制性三者一起传。 */
   const composerConversation = {
     view: (activeSide !== null ? "side" : "main") as "main" | "side",
-    // 「这个宿主是否声明了旁支」也按同一份绑定读：缺能力的宿主上，命令候选
-    // 不该出现，显式键入也要当场说明（spec §4.3）。
-    supported:
-      (activeSide !== null ? activeSideBinding : slotSideBinding)?.supported ??
-      // 还没握手：保持「支持」以免在首帧闪一句「不支持」，真正的答案一到
-      // 就会重渲染。
-      true,
+    supported: sideSupported,
     canControl: sideCanControl,
   };
 
   /**
-   * 打开（或续用）当前项目上的旁支。
+   * 打开当前连接上的旁问（可带首问）。
    *
-   * `parentId` 在这里捕获：`side/open` 是异步的，回包时用户可能已经切到别的
-   * 会话。把它抓成局部量，旁支就永远挂在「用户按下按钮时正在看的那条」上。
+   * `parentId` 由 hook 自己按「发起那一刻」捕获，迟到回包由 `navRev` 比对丢弃，
+   * 所以这里不需要再定格一次。
    */
   const openSide = async (question: string): Promise<boolean> => {
-    const binding =
-      sideStoreRef.current.bindingsForSlot(activeSlotRef.current)[0];
-    if (binding === undefined) {
-      setCurrentError("还没有连上，无法发起旁问");
-      return false;
+    const ok = await sideSessionRef.current.open(question);
+    if (!ok) {
+      // open 阶段失败：hook 记在 `error` 上，这里同步一条给父视图的错误位，
+      // 让主视图的反馈行当场显示（Rendered 后由 composerFeedback 读 sideSession.error）。
+      force((v) => v + 1);
     }
-    const parentId = store.currentId;
-    if (parentId === null) {
-      setCurrentError("先打开一条会话，再发起旁问");
-      return false;
-    }
-    if (!binding.supported) {
-      setCurrentError("当前宿主不支持旁问");
-      return false;
-    }
-    const ok = await sideConversationRef.current.open(binding, parentId, question);
-    forceSide();
     return ok;
   };
 
   /**
    * 旁支作用域内的状态命令。
    *
-   * 三条都不读父会话：`/config` 读旁支创建时固定的脱敏配置，`/usage` 只算旁支
-   * 自己那一份。读父的实现会让用户以为父的模型/费用就是旁支的。
+   * 两条都不读父会话：`/usage` 只算旁支自己那一份；`/config` 在新契约里没有
+   * 独立读取入口（旁问固定用创建时的配置），只给一句说明。读父的实现会让用户
+   * 以为父的模型/费用就是旁支的。
    */
   const runSideScopedSlash = (name: string, args: string | null): void => {
-    const a = sideConversationRef.current.active;
-    if (a === null || a.kind !== "side") return;
-    const view = sideStoreRef.current.read(a.hostKey, a.sideId);
-    if (!view) return;
+    const a = sideSessionRef.current.active;
+    if (a === null) return;
     if (name === "help") {
       // 文案必须把**后果**写在前面：`/back` 与 `/side-close` 都会停止回答并
-      // 丢弃本次旁问（spec §4.3），没有「返回但保留」这条路。
+      // 丢弃本次旁问（spec §6.1），没有「返回但保留」这条路。
       setSideNotice(
         `旁问基于创建时的上下文，只读。可连续提问；/back 或 /side-close ` +
           `都会退出并丢弃本次旁问（回答随之停止），再次进入是全新环境。` +
-          `/config 查看固定配置，/usage 查看本旁问用量。` +
+          `/usage 查看本旁问用量。` +
           (args ? `${args} 的帮助请在主会话查看。` : ""),
       );
       return;
     }
     if (name === "config") {
-      const cfg = view.effectiveConfig;
       setSideNotice(
-        cfg === null
-          ? "这条旁问还没有生效配置。"
-          : `模型 ${cfg.model}，effort ${cfg.reasoning_effort ?? "默认"}，` +
-              `保留思考 ${cfg.preserve_thinking ? "开" : "关"}，` +
-              `只读 ${cfg.read_only ? "是" : "否"}，可用工具 ${cfg.tool_names.length} 个。`,
+        "这条旁问沿用创建时的模型与配置；新的模型/权限改动请回主会话调整后重开旁问。",
       );
       return;
     }
     if (name === "usage") {
-      const t = view.usage.total;
+      const t = a.usage.total;
       setSideNotice(
         `输入 ${t.input}，输出 ${t.output}，缓存写 ${t.cache_creation}，` +
           `缓存读 ${t.cache_read}，推理 ${t.reasoning}` +
-          (view.usage.complete ? "。" : "（进行中）。"),
+          (a.usage.complete ? "。" : "（进行中）。"),
       );
     }
   };
 
   /**
-   * 关闭旁支的第一步：问服务端当前状态，把确认所需信息交给弹窗。
+   * 关闭旁问（`/side-close` 与返回按钮共用）。
    *
-   * 父身份与宿主**在这里定格**：确认弹窗开着的时候用户可能切走，而关闭请求仍
-   * 应打给他当时要关的那条。主视图也能关后台旁问——旁支只在视图里显示，不该
-   * 成为「必须先进入才能关」的东西。
+   * 单活模型里关闭就是退出即销毁：`closeSide()` 立刻退回主视图并异步发
+   * `side/close`，不设重入屏障。主视图也能关后台旁问。
    */
-  /**
-   * 重试一条**精确**的旧退出（spec §8）。
-   *
-   * 不重新 open、不恢复正文：只是把那张旧票再送给宿主一次。票据带着
-   * `(hostInstanceId, parentThreadId, entryId)` 三元组，所以重试永远不会误关
-   * 之后新建的环境。
-   */
-  const retrySideExit = (target: SideExitParams): void => {
-    const binding = sideStoreRef.current
-      .bindingsForSlot(activeSlotRef.current)
-      .find((b) => b.instanceId === target.hostInstanceId);
-    if (binding === undefined) {
-      // 这个宿主已经不在了（换项目/断开）。`hostReplaced` 会在重连时清掉它。
-      forceSide();
-      return;
-    }
-    sideExits.retry(target);
-    void sideExits.flush(binding);
-    forceSide();
-  };
-
-  const beginSideClose = async (): Promise<void> => {
-    const binding =
-      sideStoreRef.current.bindingsForSlot(activeSlotRef.current)[0];
-    const parentId = store.currentId;
-    if (binding === undefined || parentId === null) {
+  const beginSideClose = (): void => {
+    if (sideSessionRef.current.active === null) {
       setSideNotice("当前没有打开的旁问");
       return;
     }
-    // 关闭就是退出（spec §4.3）：不再有「返回但保留」这条路，也就不再需要
-    // 二次确认（确认弹窗原本只是在问「要不要停止正在跑的那一轮」，而退出本来
-    // 就会停止它）。帮助与按钮文案已经把这一后果写在前面。
-    await sideConversationRef.current.closeBackground(binding, parentId);
-    forceSide();
+    sideSessionRef.current.closeSide("command");
   };
 
   /**
@@ -4769,22 +4572,26 @@ export default function App() {
     switch (command.kind) {
       case "invalid":
         setCurrentError(command.message);
+        force((v) => v + 1);
         return false;
       case "command":
         // help/config/usage：走旁支作用域的实现，绝不溜回父会话的
         // `onSlashCommand`（那会读到父的配置与父的用量）。
         runSideScopedSlash(command.name, command.args);
+        force((v) => v + 1);
         return true;
       case "back":
         // 主视图里 `/back` 是空操作，但**必须说一句**：否则用户敲了之后既没
-        // 换视图也没有反馈，会以为没生效（spec §4.2）。
-        if (sideConversationRef.current.active?.kind !== "side") {
+        // 换视图也没有反馈，会以为没生效。
+        if (sideSessionRef.current.active === null) {
           setSideNotice("已经在主会话了");
+          force((v) => v + 1);
+        } else {
+          sideSessionRef.current.closeSide("back");
         }
-        sideConversationRef.current.back();
         return true;
       case "close":
-        await beginSideClose();
+        beginSideClose();
         return true;
       case "open":
         return await openSide(command.question);
@@ -4990,7 +4797,7 @@ export default function App() {
                   {conversation.kind === "side" && (
                     <SideBackBar
                       parentTitle={sideParentTitle}
-                      onBack={() => sideConversationRef.current.back()}
+                      onBack={() => sideSessionRef.current.closeSide("back")}
                     />
                   )}
                   <ErrorBoundary
@@ -5023,7 +4830,7 @@ export default function App() {
                         // 合成一个稳定 id：`ChatView` 用它做滚动采集的归属判定，
                         // 而旁支根本不是一条 thread。旁支的媒体已被剥离，所以
                         // 这个 id 不会被当成宿主去读图。
-                        threadId={`side:${conversation.identity.sideId}:${conversation.identity.generation}`}
+                        threadId={`side:${conversation.view.sideId}`}
                         // 稳定的**拒绝**函数：绝不传父 `imageCall`。
                         call={rejectImageRead}
                         structuralVersion={
@@ -5037,18 +4844,11 @@ export default function App() {
                           if (next === null) sideAnchors.current.delete(composerConversationKey);
                           else sideAnchors.current.set(composerConversationKey, next);
                         }}
-                        syncing={conversation.view.sync === "syncing"}
+                        syncing={false}
                         syncError={null}
                         isRemote={isRemoteClient()}
                         scrollerRef={transcriptRef}
                         captureViewRef={captureTranscriptRef}
-                      />
-                    ) : conversation.kind === "lost" ? (
-                      // 目标已失效：显示原因，**不**渲染任何可发送的正文。
-                      <TranscriptPlaceholder
-                        kind="failed"
-                        reason={conversation.reason}
-                        onRetry={() => sideConversationRef.current.back()}
                       />
                     ) : (
                       <ChatView
@@ -5185,19 +4985,6 @@ export default function App() {
                     }`}
                   >
                     <span>{composerFeedback.text}</span>
-                    {composerFeedback.retryExit !== undefined && (
-                      <button
-                        type="button"
-                        className="underline decoration-dotted"
-                        onClick={() =>
-                          retrySideExit(
-                            composerFeedback.retryExit as SideExitParams,
-                          )
-                        }
-                      >
-                        重试
-                      </button>
-                    )}
                   </p>
                 )}
                 {/*
@@ -5212,32 +4999,32 @@ export default function App() {
                           conversation.view.error.reason ||
                           "旁问这一轮失败了"
                         : null
-                      : conversation.kind === "main"
-                        ? (current?.session.lastError ?? null)
-                        : null
+                      : (current?.session.lastError ?? null)
                   }
                   onDismiss={
-                    conversation.kind === "main" && current?.session.lastError
-                      ? () => {
-                          if (current) {
-                            current.session.lastError = null;
-                            force((v) => v + 1);
+                    conversation.kind === "side" && conversation.view.error !== null
+                      ? () => sideSessionRef.current.dismissError()
+                      : conversation.kind === "main" && current?.session.lastError
+                        ? () => {
+                            if (current) {
+                              current.session.lastError = null;
+                              force((v) => v + 1);
+                            }
                           }
-                        }
-                      : undefined
+                        : undefined
                   }
                 />
                 <MessageInput
                   // 侧栏里「这一轮在跑」指**当前显示的那条**会话在跑。
                   turnActive={
                     conversation.kind === "side"
-                      ? conversation.view.summary.status === "running"
+                      ? conversation.view.running
                       : (current?.session.turnActive ?? false)
                   }
                   onSend={send}
                   onInterrupt={
                     conversation.kind === "side"
-                      ? () => void sideConversationRef.current.stop()
+                      ? () => void sideSessionRef.current.stop()
                       : interrupt
                   }
                   // 模式属于父会话的权限设置。旁支只读、没有自己的权限模式，
@@ -5249,12 +5036,11 @@ export default function App() {
                   // `/side-close` 必须能与 Enter/Send/按钮走同一条策略。
                   // 不接的话它们会被当成普通文本发给模型（"模型收到 /btw"）。
                   onSideCommand={runSideCommand}
-                  // 旁支正文走三态收据：清稿由 store 按身份 + 草稿修订裁决，
-                  // 不经父 `send` 的「true 就清稿」分支（那会清掉 await 期间的
-                  // 新编辑，也无法区分「不确定」与「明确失败」）。
+                  // 旁支正文由单活 hook 受理：受理成功才清稿，运行中提交保留
+                  // 草稿并提示，不经父 `send` 的「true 就清稿」分支。
                   onSubmitSide={
                     conversation.kind === "side"
-                      ? (text) => sideConversationRef.current.submit(text)
+                      ? (text) => sideSessionRef.current.submit(text)
                       : null
                   }
                   conversationKey={composerConversationKey}
@@ -5268,16 +5054,7 @@ export default function App() {
                   }
                   onDraftChange={
                     conversation.kind === "side"
-                      ? (text) => {
-                          const c = conversation;
-                          if (c.kind !== "side") return;
-                          sideStoreRef.current.setDraft(
-                            c.identity.hostKey,
-                            c.identity.sideId,
-                            text,
-                          );
-                          forceSide();
-                        }
+                      ? (text) => sideSessionRef.current.setDraft(text)
                       : changeDraft
                   }
                   cardRef={composerCardRef}
@@ -5303,10 +5080,7 @@ export default function App() {
                   // 稳定的 `imageCall`（见上）：待发图片 chip 的缩略图也经它读取，
                   // 内联箭头会让每张缩略图每次渲染都重拉。
                   call={imageCall}
-                  disabled={
-                    conversation.kind === "lost" ||
-                    (conversation.kind === "main" && current === null)
-                  }
+                  disabled={conversation.kind === "main" && current === null}
                   isMobile={isMobile}
                   // 本会话压缩中时把 Send 切成「压缩中…」并拦提交；旁支没有压缩，
                   // 恒为 false（否则旁支里会借父会话的锁把自己锁住）。

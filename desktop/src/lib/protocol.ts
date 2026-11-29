@@ -43,27 +43,22 @@ export type { Item } from "./generated/Item";
 export type { TurnStatus } from "./generated/TurnStatus";
 export type { ThreadStatus } from "./generated/ThreadStatus";
 export type { Notification } from "./generated/Notification";
-// 旁支会话(spec §8.1–8.3)。请求是 camelCase + `deny_unknown_fields`,响应是
-// snake_case——这是本协议既有的两套约定,照旧各走各的。
-export type { SidePrepareParams } from "./generated/SidePrepareParams";
-export type { SidePrepareResult } from "./generated/SidePrepareResult";
+// 旁支会话（4 RPC + 3 定向通知，spec §5.2）。请求是 camelCase +
+// `deny_unknown_fields`，响应是 snake_case——本协议既有的两套约定，照旧各走各的。
 export type { SideOpenParams } from "./generated/SideOpenParams";
-export type { SideExitParams } from "./generated/SideExitParams";
-export type { SideExitResult } from "./generated/SideExitResult";
-export type { SideExitStateWire } from "./generated/SideExitStateWire";
-export type { SideListParams } from "./generated/SideListParams";
-export type { SideListResult } from "./generated/SideListResult";
-export type { SideReadItemsParams } from "./generated/SideReadItemsParams";
-export type { SideReadItemsResult } from "./generated/SideReadItemsResult";
+export type { SideOpenResult } from "./generated/SideOpenResult";
 export type { SideTurnStartParams } from "./generated/SideTurnStartParams";
 export type { SideTurnStartResult } from "./generated/SideTurnStartResult";
 export type { SideTurnInterruptParams } from "./generated/SideTurnInterruptParams";
 export type { SideCloseParams } from "./generated/SideCloseParams";
+export type { SideCloseResult } from "./generated/SideCloseResult";
+export type { SideCloseStateWire } from "./generated/SideCloseStateWire";
 export type { SideStatusWire } from "./generated/SideStatusWire";
-export type { SideSummaryWire } from "./generated/SideSummaryWire";
 export type { SideUsageWire } from "./generated/SideUsageWire";
 export type { SideTokenTotalsWire } from "./generated/SideTokenTotalsWire";
-export type { SideEffectiveConfigWire } from "./generated/SideEffectiveConfigWire";
+export type { SideItemUpdatedNotification } from "./generated/SideItemUpdatedNotification";
+export type { SideTurnCompletedNotification } from "./generated/SideTurnCompletedNotification";
+export type { SideClosedNotification } from "./generated/SideClosedNotification";
 export type { AgentChild } from "./generated/AgentChild";
 export type { AgentChildUsage } from "./generated/AgentChildUsage";
 export type { AgentTraceRow } from "./generated/AgentTraceRow";

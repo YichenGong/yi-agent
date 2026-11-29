@@ -107,7 +107,7 @@ function harness(overrides: { transportThrows?: boolean } = {}) {
       order.push("wire");
       wiring.push({ client, slot });
     },
-    sideStore: {} as never,
+    sideCapability: { set: () => {}, get: () => undefined } as never,
     onTraceConnection: (connection) => {
       order.push("register");
       registered.push(connection);
@@ -157,7 +157,7 @@ describe("connectionLifecycle 的轨迹来源登记", () => {
       recoveryRef: { current: null },
       handshake: async () => {},
       wireClient: () => {},
-      sideStore: {} as never,
+      sideCapability: { set: () => {}, get: () => undefined } as never,
       onTraceConnection: () => {},
       serverBindingGeneration: () => 0,
       nextTraceConnectionGeneration: () => 1,
@@ -190,7 +190,7 @@ describe("connectionLifecycle 的轨迹来源登记", () => {
       recoveryRef: { current: recovery as never },
       handshake: async () => {},
       wireClient: () => {},
-      sideStore: {} as never,
+      sideCapability: { set: () => {}, get: () => undefined } as never,
       onTraceConnection: () => {
         order.push("register");
       },
@@ -247,7 +247,7 @@ function probeHarness(opts: { aliveSlots?: Slot[]; disposed?: boolean } = {}) {
       handshakes.push(client);
     },
     wireClient: () => {},
-    sideStore: {} as never,
+    sideCapability: { set: () => {}, get: () => undefined } as never,
     onTraceConnection: () => {},
     serverBindingGeneration: () => 0,
     nextTraceConnectionGeneration: () => 1,

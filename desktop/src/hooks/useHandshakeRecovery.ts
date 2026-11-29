@@ -32,11 +32,7 @@ import {
 } from "../lib/handshakePerf";
 import type { useSettingsState } from "./useSettingsState";
 import { buildListAllParams, type useSessionState } from "./useSessionState";
-import {
-  parseSideHandshake,
-  type SideConversationStore,
-} from "../lib/sideConversation";
-import type { SideExitCoordinator } from "../lib/sideExit";
+import { parseSideCapability, type SideCapabilityRegistry } from "../lib/sideCapability";
 import { storedRemoteConfig } from "../lib/remoteConfig";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
@@ -193,16 +189,14 @@ export interface HandshakeRecoveryDeps {
   /** 退避计数清零（握手成功即复位）。 */
   resetAttempt: () => void;
   buildResumeHints: () => unknown;
-  /** 旁支绑定登记处。每条连接各自解析能力与宿主 id，不借 globalReader。 */
-  sideStore: SideConversationStore;
   /**
-   * 退出意图账本。
+   * 旁支能力登记处（按 client 身份）。每条连接各自解析能力位，不借 globalReader。
    *
-   * 握手成功是**唯一**的补发时机：一条连接刚刚重新就绪，此时把上一轮没发出去
-   * 的退出补上（spec §6.4「重连先补退出，不能恢复旧旁问」）。放在别处（例如
-   * 定时器）会变成一条无上限的重试队列。
+   * 单活模型下不再有「退出补发」这一层：`side/close` 在断线时由服务端
+   * `close_for_owner` 兜底，客户端本地状态退出即清空，所以没有跨重连的意图
+   * 账本需要补发。
    */
-  sideExits: SideExitCoordinator;
+  sideCapability: SideCapabilityRegistry;
   /**
    * 一次握手的开始：返回这一轮的 epoch。
    *
@@ -229,7 +223,6 @@ export interface HandshakeRecoveryDeps {
 
 export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
   const {
-    sideExits,
     activeSlotRef,
     clientRef,
     registryRef,
@@ -257,7 +250,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     scheduleReconnect,
     resetAttempt,
     buildResumeHints,
-    sideStore,
+    sideCapability,
     onTraceHandshakeStart,
     onTraceHandshakeReady,
     setListSynced: setListSyncedDep,
@@ -325,25 +318,17 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       if (isStale()) return;
       perf.markInit();
       syncPlanRef.current = parseSyncPlan(initialized);
-      // 旁支能力与宿主身份必须按**这条连接**解析（spec §8.1）：本地和每个远端
-      // 项目各跑一个 app-server，它们各自的能力位与随机宿主 id 互不相干。借
-      // `globalReader`（永远本地）的答案，会让一台还没升级的远端项目看起来
-      // 「支持旁支」，点下去每一条请求都是 method not found。
+      // 旁支能力必须按**这条连接**解析（spec §7）：本地和每个远端项目各跑一个
+      // app-server，它们各自的能力位互不相干。借 `globalReader`（永远本地）的
+      // 答案，会让一台还没升级的远端项目看起来「支持旁支」，点下去每一条请求
+      // 都是 method not found。
       //
       // scope 取持久化的配对结果：远端设备的能力由 token 决定，本地 stdio
       // 连接始终是 Admin。缺省按 control（与配对协议一致）。
-      const slot = activeSlotRef.current;
       const scope = isRemoteClient()
         ? (storedRemoteConfig(localStorage)?.scope ?? "control")
         : "admin";
-      const sideBinding = parseSideHandshake(slot, client, initialized, scope);
-      if (sideBinding) {
-        sideStore.bind(sideBinding);
-        // 先补退出，再让界面用这条连接做任何对账：反过来的话，一次「已退出但
-        // 没发出去」的意图会先被 `side/list` 看到那条还没销毁的旁支，用户于是
-        // 又看到它「回来了」。
-        void sideExits.flush(sideBinding);
-      }
+      sideCapability.set(client, parseSideCapability(initialized, scope));
 
       // **立即宣告连接就绪**：登记、transport 连上、`initialize` 回来，这三件
       // 事都已完成——此后任何 watch 都不会再撞 `-32010`。列表与设置属于「内容

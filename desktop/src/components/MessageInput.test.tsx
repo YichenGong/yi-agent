@@ -1093,20 +1093,17 @@ describe("MessageInput mobile side commands", () => {
   });
 });
 
-describe("MessageInput side submission receipts", () => {
+describe("MessageInput side submission", () => {
   const side = { view: "side" as const, supported: true, canControl: true };
 
-  it("sends side text through the receipt API instead of the parent send", async () => {
+  it("sends side text through onSubmitSide instead of the parent send", async () => {
     const onSend = vi.fn(async () => true);
-    const onSubmitSide = vi.fn(async () => ({
-      kind: "accepted" as const,
-      requestId: "r1",
-    }));
+    const onSubmitSide = vi.fn(async () => {});
     renderInput({
       conversation: side,
       onSend,
       onSubmitSide,
-      conversationKey: '["side","local","p1","s1",1]',
+      conversationKey: '["side","s1"]',
       value: "追问一句",
     });
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
@@ -1115,13 +1112,10 @@ describe("MessageInput side submission receipts", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("keeps the text after a rejection and does not clear it itself", async () => {
+  it("does not clear the draft itself after a side submission", async () => {
+    // 清稿由 `useSideSession` 受理成功后自己完成（它持有草稿），组件层不得清。
     const onDraftChange = vi.fn();
-    const onSubmitSide = vi.fn(async () => ({
-      kind: "rejected" as const,
-      requestId: "r1",
-      message: "旁问还没同步完成，暂时不能发送",
-    }));
+    const onSubmitSide = vi.fn(async () => {});
     renderInput({
       conversation: side,
       onSubmitSide,
@@ -1130,34 +1124,16 @@ describe("MessageInput side submission receipts", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await waitFor(() => expect(onSubmitSide).toHaveBeenCalled());
-    // 清稿只能由 store 按「身份 + 草稿修订」决定；组件层不得自己清。
     expect(onDraftChange).not.toHaveBeenCalledWith("", expect.anything());
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("keep me");
   });
 
-  it("never clears the draft on an uncertain receipt either", async () => {
-    const onDraftChange = vi.fn();
-    const onSubmitSide = vi.fn(async () => ({
-      kind: "uncertain" as const,
-      requestId: "r1",
-    }));
-    renderInput({
-      conversation: side,
-      onSubmitSide,
-      onDraftChange,
-      value: "maybe sent",
-    });
-    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
-    await waitFor(() => expect(onSubmitSide).toHaveBeenCalled());
-    expect(onDraftChange).not.toHaveBeenCalledWith("", expect.anything());
-  });
-
-  it("does not submit twice while a side receipt is still pending", async () => {
+  it("does not submit twice while a side submission is still pending", async () => {
     let release: (() => void) | null = null;
     const onSubmitSide = vi.fn(
       () =>
-        new Promise<{ kind: "accepted"; requestId: string }>((resolve) => {
-          release = () => resolve({ kind: "accepted", requestId: "r1" });
+        new Promise<void>((resolve) => {
+          release = () => resolve();
         }),
     );
     renderInput({ conversation: side, onSubmitSide, value: "one" });
@@ -1203,24 +1179,24 @@ describe("MessageInput side submission receipts", () => {
     expect(onSubmitSide).toHaveBeenCalledTimes(1);
   });
 
-  it("does not let a stale receipt release another conversation's latch", async () => {
+  it("does not let a stale submission release another conversation's latch", async () => {
     let release: (() => void) | null = null;
     const onSubmitSide = vi.fn(
       () =>
-        new Promise<{ kind: "accepted"; requestId: string }>((resolve) => {
-          release = () => resolve({ kind: "accepted", requestId: "r1" });
+        new Promise<void>((resolve) => {
+          release = () => resolve();
         }),
     );
     const { rerender } = renderInput({
       conversation: side,
       onSubmitSide,
-      conversationKey: '["side","local","p1","s1",1]',
+      conversationKey: '["side","s1"]',
       value: "第一句",
     });
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await act(async () => {});
     // 切到另一条会话（另一代），提交它。
-    const second = vi.fn(async () => ({ kind: "accepted" as const, requestId: "r2" }));
+    const second = vi.fn(async () => {});
     rerender(
       <MessageInput
         turnActive={false}
@@ -1237,7 +1213,7 @@ describe("MessageInput side submission receipts", () => {
         call={vi.fn(async () => ({}))}
         conversation={side}
         onSubmitSide={second}
-        conversationKey='["side","local","p1","s1",2]'
+        conversationKey='["side","s2"]'
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));

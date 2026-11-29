@@ -101,26 +101,17 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 首屏渲染组长条目）测的都是"开关打开时的行为"，缺省成关会让它们全部
     // 变成在测另一条分支。
     leadFlagEnabled: true,
-    // 该宿主是否声明两版旁支契约（`side_conversation_v1` +
-    // `side_snapshot_lifecycle_v1`）。默认**关**：旁支是新增能力，既有用例
-    // （都是老宿主）不该因为多了一条通知命名空间而改变行为。
+    // 该宿主是否声明旁支契约（`capabilities.side_conversation_v2`）。默认**关**：
+    // 旁支是新增能力，既有用例（都是老宿主）不该因为多了一条通知命名空间而改变行为。
     sideSupported: false,
-    // 旁支宿主实例 id（`sideHostInstanceId`）。能力打开时必须有值，缺了会被
-    // 前端判成「不支持」。
-    sideInstanceId: "host-test",
-    // 旁支 `side/list` 报告的内容。用例直接改它来模拟"另一端已有一条旁支"。
-    sideSummaries: [] as Array<Record<string, unknown>>,
-    // `side/open` 返回的摘要；`null` → 按默认造一条。
-    sideOpenSummary: null as Record<string, unknown> | null,
-    // `side/readItems` 的应答（每个 sideId 一份）。缺省是空快照。
-    sideSnapshots: {} as Record<string, Record<string, unknown>>,
-    // `side/close` 是否回 `close_conflict`（模拟状态在确认与执行之间变了）。
-    sideCloseConflict: false,
-    // 已签发但未消费的票据：`side/exit` 用它判断这张票还在不在。
-    sideOpenTickets: new Set<string>(),
-    // `side/exit` 回的终态。默认 `closed`；`closing`/`failed` 用来测「没确认
-    // 销毁时不得放行重入，也不得装作已经退出」。
-    sideExitState: "closed" as "closed" | "closing" | "failed",
+    // 当前开的旁问（`side/open` 后存在，`side/close` 后消失）。
+    sideOpen: null as { sideId: string; parentThreadId: string } | null,
+    // 让 `side/open` 抛错（测失败分支）。
+    sideOpenError: null as { code: number; message: string } | null,
+    // 让 `side/turnStart` 抛错（测首问失败回填草稿）。
+    sideTurnStartError: null as { code: number; message: string } | null,
+    // `side/turnStart` 返回的 turn id。
+    sideTurnId: "side-turn-1",
     // `flags/list` 里 `side_conversation` 的值。默认**开**：既有的旁支用例
     // 假定能力可用；「关掉开关」的用例显式把它设成 false。
     sideConversationFlagEnabled: true,
@@ -375,122 +366,36 @@ vi.mock("./lib/rpc", () => ({
       }
       if (method === "workspace/list") return { workspaces: [] };
       if (method === "initialize") {
-        // 与真宿主同形：能力位在 `capabilities` 里，宿主实例 id 是握手的一部分。
-        // 默认都不给——老宿主的握手本来就没有这两个字段。
+        // 与真宿主同形：单一能力位在 `capabilities` 里。默认都不给——老宿主的
+        // 握手本来就没有这个字段。
         if (!state.sideSupported) return {};
-        return {
-          capabilities: {
-            side_conversation_v1: true,
-            side_snapshot_lifecycle_v1: true,
-          },
-          sideHostInstanceId: state.sideInstanceId,
-        };
-      }
-      if (method === "side/prepare") {
-        const p = params as { parentThreadId: string };
-        const entryId = `entry-${state.sideOpenTickets.size + 1}`;
-        state.sideOpenTickets.add(entryId);
-        return {
-          hostInstanceId: state.sideInstanceId,
-          parentThreadId: p.parentThreadId,
-          entryId,
-        };
-      }
-      if (method === "side/exit") {
-        const p = params as {
-          hostInstanceId: string;
-          parentThreadId: string;
-          entryId: string;
-        };
-        state.sideOpenTickets.delete(p.entryId);
-        if (state.sideExitState === "closed") {
-          // 退出即销毁：这个父上的旁支随之从 list 里消失。
-          state.sideSummaries = state.sideSummaries.filter(
-            (x) => x.parent_thread_id !== p.parentThreadId,
-          );
-        }
-        return { ...p, state: state.sideExitState };
+        return { capabilities: { side_conversation_v2: true } };
       }
       if (method === "side/open") {
-        const p = params as { parentThreadId: string; entryId: string };
-        const ticket = state.sideOpenTickets.has(p.entryId);
-        // 与真宿主同形：票只在签票表里才有效（无票 open 一律拒绝），且已存在
-        // 的那一代原样返回——`open` 是「进入」，不是「重置成 idle」。
-        if (!ticket) throw { code: -32602, message: "unknown entry ticket" };
-        const existing = state.sideSummaries.find(
-          (x) => x.parent_thread_id === p.parentThreadId,
-        );
-        const summary =
-          state.sideOpenSummary ??
-          existing ??
-          {
-            side_id: "side-1",
-            parent_thread_id: p.parentThreadId,
-            status: "idle",
-            snapshot_revision: 1,
-            last_seq: 0,
-            active_turn_id: null,
-            expires_at: null,
-            generation: 0,
-            stopping: false,
-          };
-        if (state.sideSummaries.length === 0) state.sideSummaries.push(summary);
-        return summary;
-      }
-      if (method === "side/list") {
+        if (state.sideOpenError !== null) throw state.sideOpenError;
         const p = params as { parentThreadId: string };
+        const sideId = state.sideOpen?.sideId ?? "side-1";
+        state.sideOpen = { sideId, parentThreadId: p.parentThreadId };
         return {
-          sides: state.sideSummaries.filter(
-            (x) => x.parent_thread_id === p.parentThreadId,
-          ),
-        };
-      }
-      if (method === "side/readItems") {
-        const p = params as { sideId: string };
-        const snapshot = state.sideSnapshots[p.sideId];
-        if (snapshot !== undefined) return snapshot;
-        const summary = state.sideSummaries.find((x) => x.side_id === p.sideId);
-        return {
-          side_id: p.sideId,
-          // 快照里的状态必须与摘要一致：`installBaseline` 用这一份覆盖
-          // `summary.status`，两者不一致会让界面显示"空闲"却拒绝发送。
-          snapshot_seq: 0,
-          snapshot_token: "tok",
-          next_cursor: null,
-          items: [],
-          accepted_requests: {},
-          status: summary?.status ?? "idle",
-          active_turn_id: summary?.active_turn_id ?? null,
+          side_id: sideId,
+          parent_thread_id: p.parentThreadId,
+          status: "idle",
+          model: "m",
           usage: {
-            total: {
-              input: 0,
-              output: 0,
-              cache_creation: 0,
-              cache_read: 0,
-              reasoning: 0,
-            },
+            total: { input: 0, output: 0, cache_creation: 0, cache_read: 0, reasoning: 0 },
             complete: true,
-          },
-          effective_config: {
-            model: "m",
-            reasoning_effort: null,
-            preserve_thinking: false,
-            read_only: true,
-            tool_names: [],
           },
         };
       }
       if (method === "side/close") {
-        if (state.sideCloseConflict) {
-          throw { code: -32032, message: "side state changed" };
-        }
-        const p = params as { sideId: string };
-        state.sideSummaries = state.sideSummaries.filter(
-          (x) => x.side_id !== p.sideId,
-        );
-        return {};
+        state.sideOpen = null;
+        return { state: "closed" };
       }
-      if (method === "side/turnStart") return { turn_id: "side-turn-1" };
+      if (method === "side/turnStart") {
+        if (state.sideTurnStartError !== null) throw state.sideTurnStartError;
+        const p = params as { sideId: string };
+        return { side_id: p.sideId, turn_id: state.sideTurnId };
+      }
       if (method === "side/turnInterrupt") return {};
       // 缺省 dev：既有用例里「实验功能」Tab 与组长补建都依赖它。不 mock 会让
       // 请求落空、前端回落到 release，于是 `flags/*` 根本不存在。
@@ -705,13 +610,10 @@ beforeEach(() => {
   // 留着上一条用例的 side-1 会让下一条用例莫名其妙看到一个已存在、状态却过期的
   // 旁支（表现为「Stop 按钮不出现」这类看似 UI bug 的失败）。
   state.sideSupported = false;
-  state.sideInstanceId = "host-test";
-  state.sideSummaries = [];
-  state.sideOpenSummary = null;
-  state.sideSnapshots = {};
-  state.sideCloseConflict = false;
-  state.sideOpenTickets.clear();
-  state.sideExitState = "closed";
+  state.sideOpen = null;
+  state.sideOpenError = null;
+  state.sideTurnStartError = null;
+  state.sideTurnId = "side-turn-1";
   // 实验开关也是逐用例的：有两条用例会把它拨关（本机/远端各一条），不复位
   // 会让后面的用例根本没进旁支——表现为「Send 按钮还在」这种看似 UI 的失败。
   state.sideConversationFlagEnabled = true;
@@ -4663,7 +4565,6 @@ describe("App 会话详情栏的开合", () => {
    */
   it("旁支视图下入口与 Tab 栏给出同一个活跃数", async () => {
     state.sideSupported = true;
-    state.sideInstanceId = "host-test";
     state.dataSources["agent/children/list"] = () => ({
       children: [
         { taskId: "task-1", objective: "整理日志", state: "running", lastStep: null },
@@ -8278,12 +8179,15 @@ describe("App desktop mid-turn submissions", () => {
 });
 
 /**
- * 旁支帧的路由（spec §8.2、§9.1）。
+ * 旁支帧的路由（spec §5.2、§6.1）。
  *
  * 这一层的失败模式都很安静：把 `side/*` 当普通会话帧处理，不会报错，只会让
- * 父会话多亮一个未读点、多落一次盘、多发一次已读水位。用一个「父会话正在看」
- * 的基本场景把它们钉住即可——数值上的差别（哪个计数多了 1）比任何断言文案都
- * 更容易判断。
+ * 父会话多亮一个未读点、多落一次盘、多发一次已读水位。新契约下还有一条更强
+ * 的约束：旁支的帧由服务端**定向**发给 owner 连接，客户端既不该订阅父会话
+ * （`thread/subscribe` 会覆写全局实时流），也不该对旁支正文轮询。
+ *
+ * 断言全部读真实的 `clients[0].requests` 与 `state.notifHandlers`，不 mock 掉
+ * 路由本身——否则「帧被吞了」与「帧没来」两种错都测不出来。
  */
 describe("App 旁支通知路由", () => {
   /** 一个父会话、已 resume 完成、输入框可用的基线。 */
@@ -8294,30 +8198,35 @@ describe("App 旁支通知路由", () => {
     );
   }
 
-  function sideChanged(seq: number) {
+  /** 服务端定向发来的 item 更新（新契约没有 generation / turn_id）。 */
+  function itemUpdated(seq: number, text: string) {
     return {
-      method: "side/changed",
+      method: "side/itemUpdated",
       params: {
-        parent_thread_id: "t1",
-        side_id: "6f1c0e2a-0000-4000-8000-000000000001",
-        generation: 1,
+        side_id: "side-1",
         seq,
-        summary: {
-          side_id: "6f1c0e2a-0000-4000-8000-000000000001",
-          parent_thread_id: "t1",
-          status: "running",
-          snapshot_revision: 1,
-          last_seq: seq,
-          active_turn_id: "u-side",
-          expires_at: null,
-          generation: 1,
-          stopping: false,
+        item: { type: "agentMessage", id: "a1", text },
+      },
+    };
+  }
+
+  function turnCompleted(seq: number) {
+    return {
+      method: "side/turnCompleted",
+      params: {
+        side_id: "side-1",
+        seq,
+        turn_id: "side-turn-1",
+        status: "idle",
+        usage: {
+          total: { input: 1, output: 1, cache_creation: 0, cache_read: 0, reasoning: 0 },
+          complete: true,
         },
       },
     };
   }
 
-  it("does not mark the parent read when only the side finishes", async () => {
+  it("does not mark the parent read or relist when only the side finishes", async () => {
     await ready();
     const before = clients[0].requests.filter((r) => r.method === "thread/markRead").length;
     const listsBefore = clients[0].requests.filter(
@@ -8325,30 +8234,8 @@ describe("App 旁支通知路由", () => {
     ).length;
     act(() => {
       for (const cb of state.notifHandlers) {
-        cb(sideChanged(1));
-        cb({
-          method: "side/turnCompleted",
-          params: {
-            parent_thread_id: "t1",
-            side_id: "6f1c0e2a-0000-4000-8000-000000000001",
-            generation: 1,
-            seq: 2,
-            turn_id: "u-side",
-            status: "idle",
-            reason: null,
-            error: null,
-            usage: {
-              total: {
-                input: 1,
-                output: 1,
-                cache_creation: 0,
-                cache_read: 0,
-                reasoning: 0,
-              },
-              complete: true,
-            },
-          },
-        });
+        cb(itemUpdated(1, "side only"));
+        cb(turnCompleted(2));
       }
     });
     // 父会话一轮都没跑：旁支跑完不该替父推进已读水位，也不该让侧栏重拉。
@@ -8363,37 +8250,33 @@ describe("App 旁支通知路由", () => {
   it("does not stop or interrupt the parent when a side frame arrives", async () => {
     await ready();
     act(() => {
-      for (const cb of state.notifHandlers) cb(sideChanged(1));
+      for (const cb of state.notifHandlers) cb(itemUpdated(1, "side only"));
     });
     const methods = clients[0].requests.map((r) => r.method);
     expect(methods).not.toContain("turn/interrupt");
     expect(methods).not.toContain("side/turnInterrupt");
   });
 
-  it("subscribes the parent before letting a side frame be applied", async () => {
+  it("never subscribes the parent for a side frame", async () => {
     await ready();
     const before = clients[0].requests.filter(
       (r) => r.method === "thread/subscribe",
     ).length;
     act(() => {
-      for (const cb of state.notifHandlers) cb(sideChanged(1));
+      for (const cb of state.notifHandlers) cb(itemUpdated(1, "side only"));
     });
-    // 帧的落地必须先有一个父订阅：不订父就装视图，之后发布的帧根本到不了这里。
-    await waitFor(() =>
-      expect(
-        clients[0].requests.filter((r) => r.method === "thread/subscribe").length,
-      ).toBeGreaterThan(before),
-    );
+    // D-P0-1：服务端已改为定向投递，客户端**不再**用父订阅来收旁支帧。
+    // 多订一次父会话就会覆写全局实时流，把别的线程的流挤掉。
     expect(
-      clients[0].requests.filter((r) => r.method === "thread/subscribe")[0].params,
-    ).toMatchObject({ threadIds: expect.arrayContaining(["t1"]) });
+      clients[0].requests.filter((r) => r.method === "thread/subscribe").length,
+    ).toBe(before);
   });
 
   it("keeps applying ordinary parent frames after a side frame", async () => {
     await ready();
     act(() => {
       for (const cb of state.notifHandlers) {
-        cb(sideChanged(1));
+        cb(itemUpdated(1, "side only"));
         cb({
           method: "item/started",
           params: {
@@ -8408,29 +8291,25 @@ describe("App 旁支通知路由", () => {
   });
 });
 
+
 /**
- * 旁支视图的端到端接线（Task 17）。
+ * 旁支视图的端到端接线（Task 6，单活 `useSideSession`）。
  *
  * 与上面「通知路由」一节的分工：那一节钉住**帧不进父管线**；这一节钉住
  * **入口可用、视图隔离、操作打对目标**。所有断言都读真实的 `clients[].requests`，
  * 不把操作藏成永远成功的 mock——否则「点了按钮但 RPC 打给了父会话」这类错误
  * 一条都测不出来。
+ *
+ * 新契约只有 4 个 RPC（`side/open`、`side/turnStart`、`side/turnInterrupt`、
+ * `side/close`）与 3 条定向通知；`side/exit`、`side/list`、`side/prepare`、
+ * `side/changed` 已全部删除，故这里**不得**再断言它们存在。
  */
 describe("App 旁支视图", () => {
-  /**
-   * 打开旁支能力并等父会话就绪。
-   *
-   * 注意 `Object.assign` 必须在 `render` **之前**：这些值在 App 首次握手时就被
-   * 读走（能力位来自 `initialize`，摘要来自 `side/list`/`side/open`），渲染之后
-   * 再改只会影响后续请求，不会改变这次的首帧。
-   */
+  /** 打开旁支能力并等父会话就绪。`Object.assign` 必须在 `render` 之前。 */
   async function readyWithSide(over: Record<string, unknown> = {}) {
     Object.assign(state, over);
     state.sideSupported = true;
-    state.sideInstanceId = "host-test";
     render(<App />);
-    // 父会话的「打开」按客户端分流：桌面端 resume（`historyFirst` + 回放），
-    // 手机端冷开读尾部（`thread/readItems`）。旁支用例两种都可能跑，故等其一。
     await waitFor(() =>
       expect(
         clients[0].requests.some(
@@ -8470,9 +8349,7 @@ describe("App 旁支视图", () => {
    * 有人想「给旁支加个头」时，这几条会立刻红。
    *
    * 例外是旁支视图里的**返回条**（`SideBackBar`）：它是用户在 GUI 上离开旁支
-   * 的唯一出口，用户明确要求保留（2026-11-05 规格 §4.1 的「不另造标题栏」在此
-   * 被覆盖，只覆盖返回这一个动作）。所以这里**不**断言它不存在，只断言那些
-   * 已经被删掉的入口不要回来。
+   * 的唯一出口。所以这里**不**断言它不存在，只断言那些已经被删掉的入口不要回来。
    */
   function expectNoSideChrome() {
     expect(screen.queryByTestId("side-header")).toBeNull();
@@ -8482,34 +8359,6 @@ describe("App 旁支视图", () => {
     expect(screen.queryByRole("button", { name: "查看旁问" })).toBeNull();
     expect(screen.queryByRole("button", { name: "停止旁问" })).toBeNull();
     expect(screen.queryByRole("button", { name: "关闭旁问" })).toBeNull();
-  }
-
-  function runningSummary(turnId: string) {
-    return {
-      side_id: "side-1",
-      parent_thread_id: "t1",
-      status: "running",
-      snapshot_revision: 1,
-      last_seq: 0,
-      active_turn_id: turnId,
-      expires_at: null,
-      generation: 0,
-      stopping: false,
-    };
-  }
-
-  function idleSummary() {
-    return {
-      side_id: "side-1",
-      parent_thread_id: "t1",
-      status: "idle",
-      snapshot_revision: 1,
-      last_seq: 0,
-      active_turn_id: null,
-      expires_at: null,
-      generation: 0,
-      stopping: false,
-    };
   }
 
   function usage(input: number, output: number) {
@@ -8522,6 +8371,21 @@ describe("App 旁支视图", () => {
         reasoning: 0,
       },
       complete: true,
+    };
+  }
+
+  /** 让下一次 `side/open` 带回指定用量（默认 0/0）。 */
+  function openWithUsage(input: number, output: number) {
+    state.dataSources["side/open"] = (params: unknown) => {
+      const p = params as { parentThreadId: string };
+      state.sideOpen = { sideId: "side-1", parentThreadId: p.parentThreadId };
+      return {
+        side_id: "side-1",
+        parent_thread_id: p.parentThreadId,
+        status: "idle",
+        model: "m",
+        usage: usage(input, output),
+      };
     };
   }
 
@@ -8554,6 +8418,8 @@ describe("App 旁支视图", () => {
     const start = clients[0].requests.filter((r) => r.method === "side/turnStart");
     expect(start).toHaveLength(1);
     expect((start[0].params as { text: string }).text).toBe("why is it slow");
+    // `requestId` 是幂等键，必须带上。
+    expect((start[0].params as { requestId: string }).requestId).toBeTruthy();
     // 桌面端父会话空闲：绝不能被"顺手"打断或让父收到这段文字。
     expect(methods()).not.toContain("turn/interrupt");
     expect(methods()).not.toContain("turn/start");
@@ -8571,14 +8437,7 @@ describe("App 旁支视图", () => {
     expect(box().value).toBe("side draft");
 
     // 用**侧栏**切回父会话（而不是再敲一次 `/back`——那会把命令文本打进同一个
-    // 输入框、覆盖掉正在测的那份草稿）。
-    //
-    // 切回父会话就是**退出**旁支（spec §4.3）：那份草稿随之丢弃，不再「回来
-    // 还在」。这正是本次改动的产品语义，所以下面断言的是「重进拿到新的空草稿」。
-    //
-    // 限定在侧栏内：旁支的返回条也会显示父会话标题，全局 `getByText` 会同时
-    // 命中"侧栏里的会话行"和"返回条上的副标题"两处，那是同一件事的两个控件，
-    // 不是重复渲染。
+    // 输入框、覆盖掉正在测的那份草稿）。切回父会话就是**退出**旁支（spec §6.1）。
     const sidebar = document.querySelector("aside") as HTMLElement;
     fireEvent.click(within(sidebar).getByText("one"));
     await waitFor(() => expect(box().value).toBe(""));
@@ -8588,13 +8447,10 @@ describe("App 旁支视图", () => {
     // 再进旁支：旧草稿已随退出丢弃，父的也没被带进来。
     await command("/side");
     await waitFor(() => expect(box().value).toBe(""));
-    // 退出已销毁上一代，重进是**新的一代**：重新签票、重新 open。
+    // 退出已销毁上一代，重进是**新的一代**：重新 open。
     await waitFor(() =>
       expect(methods().filter((m) => m === "side/open")).toHaveLength(2),
     );
-    // 退出自带取消语义：不需要 interrupt，也不再走旧的 close。
-    expect(methods()).not.toContain("side/turnInterrupt");
-    expect(methods()).not.toContain("side/close");
   });
 
   it("keeps the parent's pending attachments out of the side", async () => {
@@ -8602,8 +8458,6 @@ describe("App 旁支视图", () => {
     // （spec §4.2「父的已有附件保持原位，返回后恢复」）。
     await readyWithSide();
     fireEvent.change(box(), { target: { value: "parent text" } });
-    // 走真实的上传入口太重：直接断言「旁支里看不到附件的入口」这一结构性质，
-    // 以及父的附件状态在切换后仍由父的会话保管。
     reset();
     await command("/side");
     await waitFor(() => expect(methods()).toContain("side/open"));
@@ -8625,89 +8479,82 @@ describe("App 旁支视图", () => {
   });
 
   it("renders the side transcript without reading parent images", async () => {
-    await readyWithSide({
-      sideSummaries: [idleSummary()],
-      sideSnapshots: {
-        "side-1": {
-          side_id: "side-1",
-          snapshot_seq: 3,
-          snapshot_token: "tok",
-          next_cursor: null,
-          accepted_requests: {},
-          status: "idle",
-          active_turn_id: null,
-          usage: usage(1, 2),
-          effective_config: {
-            model: "m",
-            reasoning_effort: null,
-            preserve_thinking: false,
-            read_only: true,
-            tool_names: [],
-          },
-          items: [
-            // 父会话的图片引用：旁支**不得**拿它去 `image/read`。
-            {
+    await readyWithSide();
+    reset();
+    await command("/side");
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    reset();
+
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({
+          method: "side/itemUpdated",
+          params: {
+            side_id: "side-1",
+            seq: 1,
+            item: {
+              // 父会话的图片引用：旁支**不得**拿它去 `image/read`。
               type: "userMessage",
               id: "u1",
               text: "side question",
               images: [{ path: "/tmp/parent.png", media_type: "image/png" }],
             },
-            { type: "agentMessage", id: "a1", text: "SIDE_ANSWER_CHUNK" },
-          ],
-        },
-      },
+          },
+        });
+        cb({
+          method: "side/itemUpdated",
+          params: {
+            side_id: "side-1",
+            seq: 2,
+            item: { type: "agentMessage", id: "a1", text: "SIDE_ANSWER_CHUNK" },
+          },
+        });
+      }
     });
-    reset();
-    await command("/side");
 
     expect(await screen.findByText("SIDE_ANSWER_CHUNK")).toBeTruthy();
     // 旁支正文不走父的图片读取：`image/read` 一次都不该发。
     expect(methods()).not.toContain("image/read");
+    // 整个周期也不订阅父会话、不轮询。
+    expect(methods()).not.toContain("thread/subscribe");
     expectNoSideChrome();
   });
 
-  it("returns to the parent without stopping or closing the running side", async () => {
-    await readyWithSide({ sideSummaries: [runningSummary("side-turn-1")] });
+  it("returns to the parent and destroys the side on /back", async () => {
+    await readyWithSide();
     await command("/side");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
     reset();
 
     await command("/back");
     await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
-    // 返回只是换视图：不停旁支、不关旁支、不动父会话。
-    expect(methods()).not.toContain("side/turnInterrupt");
-    expect(methods()).not.toContain("side/close");
+    // 新契约里返回 == 退出并销毁（spec §6.1）：发 `side/close`，不打断父会话。
+    await waitFor(() => expect(methods()).toContain("side/close"));
     expect(methods()).not.toContain("turn/interrupt");
+    // 也没有已删除的 `side/exit`。
+    expect(methods()).not.toContain("side/exit");
   });
 
   /**
    * 用户报的「旁支里没有返回按钮」：`/back` 之外必须有可点的出口。
-   *
-   * 这条读的是真实按钮而不是命令文本，所以它同时证明三件事：按钮存在、
-   * 点它回到主会话、以及**没**顺手停掉仍在回答的旁支（返回 ≠ 关闭）。
+   * 返回是退出并销毁，所以按钮点击同样要发 `side/close`。
    */
   it("gets back to the parent from the visible back button", async () => {
-    await readyWithSide({ sideSummaries: [runningSummary("side-turn-1")] });
+    await readyWithSide();
     await command("/side");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
     reset();
 
-    // 按钮在旁支视图里可见；主视图不应该有它（它不是常驻入口）。
     const back = screen.getByRole("button", { name: "返回主会话" });
     fireEvent.click(back);
 
     await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
     expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
-    // 纯本地动作：不打断正在回答的那一轮，也不关闭旁支。
-    expect(methods()).not.toContain("side/turnInterrupt");
-    expect(methods()).not.toContain("side/close");
+    await waitFor(() => expect(methods()).toContain("side/close"));
     expect(methods()).not.toContain("turn/interrupt");
   });
 
-  /**
-   * 主视图里没有这条返回条：它只表达"从旁支回来"，在主会话里出现会暗示
-   * 「上面还有一层」，而实际上没有。
-   */
+  /** 主视图里没有这条返回条：它只表达"从旁支回来"。 */
   it("shows no back bar in the main view", async () => {
     await readyWithSide();
     await command("/side");
@@ -8719,19 +8566,16 @@ describe("App 旁支视图", () => {
   });
 
   /**
-   * 关掉实验开关时，本地槽位的旁支视图必须一起消失。
-   *
-   * 宿主会 `close_all`，界面上再挂着就是点不动的空壳——用户点进去只会得到
-   * `side_not_found`。这条钉住「拨完开关界面跟着变」的那一半，宿主那一半由
-   * app-server 的 `close_all` 测试覆盖。
+   * 关掉实验开关时，本地旁支必须一起消失，并发出 `side/close`（spec §6.1）。
+   * 宿主那边的 `close_all` 由 app-server 测试覆盖；这条钉住「拨完开关界面跟着变」。
    */
-  it("drops the local side binding when the flag is turned off", async () => {
+  it("closes the local side when the flag is turned off", async () => {
     await readyWithSide();
     await command("/btw why is it slow");
     await waitFor(() => expect(methods()).toContain("side/open"));
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    reset();
 
-    // 用户在设置页把开关关掉。
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
     const checkbox = (await screen.findByRole("checkbox", {
@@ -8744,39 +8588,15 @@ describe("App 旁支视图", () => {
     // 视图回到主会话，返回条与旁支标识一起消失。
     await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
     expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
+    // 本地槽位：退出即销毁，发一条 `side/close`。
+    await waitFor(() => expect(methods()).toContain("side/close"));
   });
 
   /**
-   * 远端项目跑的是另一台机器的二进制，本机拨开关不该影响它（spec §3.6）。
-   *
-   * 这里只断言「本机拨关不会给它发关闭帧」：flags 是机器级的，远端宿主的
-   * `initialize` 才决定它自己有没有能力，前端没有依据去替它清视图。
-   */
-  it("does not close remote sides when the local flag turns off", async () => {
-    await readyWithSide();
-    await command("/btw why is it slow");
-    await waitFor(() => expect(methods()).toContain("side/open"));
-    reset();
-
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    fireEvent.click(
-      await screen.findByRole("checkbox", { name: "side_conversation 开关" }),
-    );
-    await waitFor(() => expect(methods()).toContain("flags/set"));
-
-    // 收尾只落在本地状态上：绝不为「本机关的」去关闭或打断别处的旁支。
-    expect(methods()).not.toContain("side/close");
-    expect(methods()).not.toContain("side/turnInterrupt");
-    // 也不再发 side/exit：那会真的销毁本机打开的这条旁问，而开关只该清本地视图。
-    expect(methods()).not.toContain("side/exit");
-  });
-
-  /**
-   * `pagehide` 是「尽力通知」：真的离开页面时补一次退出（spec §6.4）。
+   * `pagehide` 是「尽力通知」：真的离开页面时补一次关闭（spec §6.1）。
    * `visibilitychange` 不在此列——切后台不等于用户退出，另有断言守着。
    */
-  it("makes a best-effort exit when the page is actually left", async () => {
+  it("makes a best-effort close when the page is actually left", async () => {
     await readyWithSide();
     await command("/side");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
@@ -8785,16 +8605,15 @@ describe("App 旁支视图", () => {
     act(() => {
       window.dispatchEvent(new Event("pagehide"));
     });
-    await waitFor(() => expect(methods()).toContain("side/exit"));
+    await waitFor(() => expect(methods()).toContain("side/close"));
   });
 
   /**
-   * 应用 owner 真正卸载时才终结（spec §6.4）。React StrictMode 的
-   * 「清理 → 立即重新挂载」只是订阅生命周期，不该发出一张销毁票。
+   * 应用 owner 真正卸载时才关闭。React StrictMode 的「清理 → 立即重新挂载」
+   * 只是订阅生命周期，不该发出一次关闭（spec §6.1 保留延迟终结判断）。
    */
-  it("exits on real unmount but not on a StrictMode remount", async () => {
+  it("closes on real unmount but not on a StrictMode remount", async () => {
     state.sideSupported = true;
-    state.sideInstanceId = "host-test";
     const { unmount } = render(
       <StrictMode>
         <App />
@@ -8805,8 +8624,8 @@ describe("App 旁支视图", () => {
     );
     await command("/side");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
-    // StrictMode 挂载期（含双调用）已经过去：到现在为止没有退出。
-    expect(methods()).not.toContain("side/exit");
+    // StrictMode 挂载期（含双调用）已经过去：到现在为止没有关闭。
+    expect(methods()).not.toContain("side/close");
 
     reset();
     unmount();
@@ -8814,13 +8633,11 @@ describe("App 旁支视图", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
     });
-    expect(methods()).toContain("side/exit");
+    expect(methods()).toContain("side/close");
   });
 
-  /**
-   * 临时隐藏/切后台**不是**退出：不破坏环境，回来后还能接着问（spec §6.4）。
-   */
-  it("does not exit when the document is merely hidden", async () => {
+  /** 临时隐藏/切后台**不是**退出：回来后还能接着问。 */
+  it("does not close when the document is merely hidden", async () => {
     await readyWithSide();
     await command("/side");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
@@ -8833,7 +8650,7 @@ describe("App 旁支视图", () => {
       });
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    expect(methods()).not.toContain("side/exit");
+    expect(methods()).not.toContain("side/close");
     expect(screen.getByText(/^\/side · /)).toBeTruthy();
     // 复位，别污染后面的用例。
     Object.defineProperty(document, "visibilityState", {
@@ -8843,8 +8660,8 @@ describe("App 旁支视图", () => {
   });
 
   it("stops only the side's own turn", async () => {
-    await readyWithSide({ sideSummaries: [runningSummary("side-turn-7")] });
-    await command("/side");
+    await readyWithSide();
+    await command("/btw first question");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
     reset();
 
@@ -8854,91 +8671,32 @@ describe("App 旁支视图", () => {
     await waitFor(() => expect(methods()).toContain("side/turnInterrupt"));
     expect(clients[0].requests).toContainEqual({
       method: "side/turnInterrupt",
-      params: { sideId: "side-1", turnId: "side-turn-7" },
+      params: { sideId: "side-1", turnId: "side-turn-1" },
     });
     // 父会话的 Stop 一次都不能被触发。
     expect(methods()).not.toContain("turn/interrupt");
   });
 
   /**
-   * `/side-close` 就是退出（spec §4.3）：没有二次确认，也没有「返回但保留」。
-   *
-   * 旧实现在这里会先 `side/list` 问当前轮次、再弹一个「要不要打断」的确认框。
-   * 新契约里退出**本来就会**停止那一轮，再问一次等于把同一个问题问两遍。
-   */
-  /**
-   * `/side-close` 就是退出（spec §4.3）：没有二次确认，也没有「返回但保留」。
-   *
-   * 旧实现在这里会先 `side/list` 问当前轮次、再弹一个「要不要打断」的确认框。
-   * 新契约里退出**本来就会**停止那一轮，再问一次等于把同一个问题问两遍。
+   * `/side-close` 就是退出（spec §6.1）：没有二次确认，也没有「返回但保留」。
+   * 新契约里退出**本来就会**停止那一轮并销毁本地状态。
    */
   it("exits on /side-close without a second confirmation", async () => {
-    await readyWithSide({ sideSummaries: [runningSummary("side-turn-9")] });
-    await command("/side");
+    await readyWithSide();
+    await command("/btw running question");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
     reset();
 
     await command("/side-close");
     // 不再有确认弹窗。
     expect(screen.queryByRole("dialog", { name: "关闭旁问" })).toBeNull();
-    // 本机在入场时拿到过票，所以这次退出是**精确**的：带三元组，不猜 turnId。
-    await waitFor(() => expect(methods()).toContain("side/exit"));
-    const exit = clients[0].requests.find((r) => r.method === "side/exit");
-    expect(exit?.params).toMatchObject({
-      hostInstanceId: "host-test",
-      parentThreadId: "t1",
-    });
-    expect((exit?.params as { entryId: string }).entryId).toMatch(/^entry-\d+$/);
+    await waitFor(() => expect(methods()).toContain("side/close"));
+    const close = clients[0].requests.find((r) => r.method === "side/close");
+    expect(close?.params).toMatchObject({ sideId: "side-1" });
     // 退出后回主会话，父会话没被顺带停掉。
     await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
     expect(methods()).not.toContain("turn/interrupt");
-    expect(methods()).not.toContain("side/close");
-  });
-
-  it("does not fake an exit for a background side this device cannot address", async () => {
-    await readyWithSide({ sideSummaries: [idleSummary()] });
-    reset();
-    await command("/side-close");
-    // 没有本机的入场票据 → 定位不到那一代 → 如实说明。
-    await waitFor(() =>
-      expect(screen.getByText(/无法从本机退出/)).toBeTruthy(),
-    );
-    // 旧路径会先 `side/list` 再 `side/close`；两者都不该出现。
     expect(methods()).not.toContain("side/exit");
-    expect(methods()).not.toContain("side/close");
-  });
-
-  /**
-   * 退出失败（宿主没确认 `closed`）时不能在 UI 上装作已经退出：屏障仍然挡着
-   * 重入，用户可以重试，旁支视图也还在。
-   *
-   * 旧实现这条路是 `side/close` 回 `close_conflict`；退出屏障统一之后，冲突
-   * 归到 `side/exit` 的状态里，但「失败必须可见、不得自动重试」这条不变。
-   */
-  /**
-   * 宿主没确认销毁（`failed`）时不能在 UI 上装作已经退出：屏障仍然挡着重入，
-   * 用户可以看到原因并重试**同一张**票（spec §8）。
-   */
-  it("says when the exit is not confirmed and offers a retry", async () => {
-    await readyWithSide({ sideSummaries: [idleSummary()] });
-    await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
-    state.sideExitState = "failed";
-    reset();
-
-    await command("/side-close");
-    expect(await screen.findByText(/旁问退出尚未确认/)).toBeTruthy();
-
-    // 重试只补发**原来那张票**，不重新 open、不建新环境。
-    state.sideExitState = "closed";
-    fireEvent.click(screen.getByRole("button", { name: "重试" }));
-    await waitFor(() =>
-      expect(methods().filter((m) => m === "side/exit")).toHaveLength(2),
-    );
-    const exits = clients[0].requests.filter((r) => r.method === "side/exit");
-    expect(new Set(exits.map((r) => (r.params as { entryId: string }).entryId)).size).toBe(1);
-    expect(methods()).not.toContain("side/open");
-    expect(methods()).not.toContain("turn/interrupt");
   });
 
   it("keeps the typed question when the side's first turn is refused", async () => {
@@ -8957,14 +8715,25 @@ describe("App 旁支视图", () => {
     expect(screen.getByText(/^\/side · /)).toBeTruthy();
   });
 
+  it("dismisses the failed-turn error banner", async () => {
+    // 旁支视图的 `SessionErrorBanner` 必须接通 `onDismiss`：用户要能清掉红条。
+    state.rejectCode["side/turnStart"] = -32603;
+    await readyWithSide();
+    await command("/btw why is it slow");
+    expect(await screen.findByText(/forced -32603/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    await waitFor(() => expect(screen.queryByText(/forced -32603/)).toBeNull());
+  });
+
   it("says so instead of pretending when there is nothing to close", async () => {
     await readyWithSide();
     reset();
     await command("/side-close");
     // 幂等提示：不虚构一次退出，但用户必须看到「为什么什么都没发生」。
     expect(await screen.findByText(/没有打开的旁问/)).toBeTruthy();
-    expect(methods()).not.toContain("side/exit");
     expect(methods()).not.toContain("side/close");
+    expect(methods()).not.toContain("side/exit");
   });
 
   it("hides every side entry point when the host lacks the capability", async () => {
@@ -8983,12 +8752,9 @@ describe("App 旁支视图", () => {
     expect(methods()).not.toContain("turn/start");
   });
 
-  it("lets a read-only device view an existing side, and refuses to ask", async () => {
-    // Observe：无参 `/side` 是查看例外，只 list/readItems；带问题必须拒绝。
-    //
-    // scope 来自**配对时落盘**的那份配置：它决定这台设备能不能下发 Control 类
-    // RPC。而且一旦有远端配置，前端就是手机布局——Enter 是换行，命令走那颗
-    // 主动作按钮（spec §4.2 平台差异）。
+  it("lets a read-only device open nothing and refuses a question", async () => {
+    // Observe：单活模型已删除旁观入口。只读设备连 `/side` 都不能开，
+    // 带问题更必须当场拒绝并保留原文（spec §7「去掉 Observe 旁观入口」）。
     localStorage.setItem(
       "yi-agent.remote",
       JSON.stringify({
@@ -8997,14 +8763,13 @@ describe("App 旁支视图", () => {
         scope: "observe",
       }),
     );
-    await readyWithSide({ sideSummaries: [idleSummary()] });
+    await readyWithSide();
+    // 一旦有远端配置，前端就是手机布局——Enter 是换行，命令走主动作按钮。
     expect(document.documentElement.dataset.mobile).toBe("true");
 
-    // 带问题：**当场**拒绝并保留原文。发问是 Control，装成「打开了」会让用户
-    // 以为问题发出去了。
     reset();
     fireEvent.change(box(), { target: { value: "/btw why" } });
-    expect(await screen.findByText("只读设备只能查看旁问，不能发起提问")).toBeTruthy();
+    expect(await screen.findByText("只读设备不能发起旁问")).toBeTruthy();
     expect(box().value).toBe("/btw why");
     // 点主动作也不发：被拦的命令不进任何 RPC。
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
@@ -9012,14 +8777,16 @@ describe("App 旁支视图", () => {
     expect(methods()).not.toContain("side/open");
     expect(methods()).not.toContain("side/turnStart");
 
-    // 无参：只查看已有的那条。零 `side/open`、零 `side/turnStart`。
+    // 无参 `/side` 同样拒绝：不再有「只查看已有的那条」这条路。策略把整条
+    // 命令判成 `blocked`，所以连「执行命令」按钮都不会出现——原因直接显示
+    // 在输入框上方。
     fireEvent.change(box(), { target: { value: "/side" } });
-    fireEvent.click(screen.getByRole("button", { name: "执行命令" }));
-    await waitFor(() => expect(methods()).toContain("side/list"));
+    await waitFor(() =>
+      expect(screen.getAllByText("只读设备不能发起旁问").length).toBeGreaterThan(0),
+    );
+    expect(screen.queryByRole("button", { name: "执行命令" })).toBeNull();
     expect(methods()).not.toContain("side/open");
-    expect(methods()).not.toContain("side/turnStart");
-    // 进入视图后仍是只读：说明白为什么发不出去，而不是让用户对着灰按钮猜。
-    expect(await screen.findByText(/只读设备：/)).toBeTruthy();
+    expect(methods()).not.toContain("side/list");
   });
 
   it("never routes side notifications into the parent's mark-read or resume", async () => {
@@ -9032,11 +8799,8 @@ describe("App 旁支视图", () => {
         cb({
           method: "side/itemUpdated",
           params: {
-            parent_thread_id: "t1",
             side_id: "side-1",
-            generation: 0,
             seq: 1,
-            turn_id: "side-turn-1",
             item: { type: "agentMessage", id: "a1", text: "side only text" },
           },
         });
@@ -9045,12 +8809,13 @@ describe("App 旁支视图", () => {
     expect(await screen.findByText("side only text")).toBeTruthy();
     expect(methods()).not.toContain("thread/markRead");
     expect(methods()).not.toContain("thread/resume");
+    expect(methods()).not.toContain("thread/subscribe");
   });
 
-  it("marks a vanished side as lost instead of falling back to the parent", async () => {
-    // 另一端关掉了这条旁支：界面不能悄悄变成「父会话」，那会让用户以为自己在
-    // 旁支里继续问，实际每条消息都进了父线程（spec §5.1 禁止 fallback 父 send）。
-    await readyWithSide({ sideSummaries: [idleSummary()] });
+  it("returns to the main view with a reason when the side is closed remotely", async () => {
+    // 另一端关掉了这条旁支：界面必须回到主视图并说明原因，绝不能让用户以为
+    // 自己还在旁支里继续问，而每条消息实际都进了父线程（spec §6.1 禁止 fallback）。
+    await readyWithSide();
     await command("/side");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
     reset();
@@ -9060,45 +8825,55 @@ describe("App 旁支视图", () => {
         cb({
           method: "side/closed",
           params: {
-            parent_thread_id: "t1",
             side_id: "side-1",
-            generation: 0,
-            seq: 1,
+            parent_thread_id: "t1",
             reason: "expired",
           },
         });
       }
     });
 
-    // 给出原因与一条回主会话的明确出口，而不是把父的正文当成旁支继续。
-    // 原因与出口只出现**一次**（正文占位符里），不要在输入区再叠一遍。
-    expect(await screen.findByText(/这条旁问已经关闭/)).toBeTruthy();
-    expect(screen.getAllByText(/这条旁问已经关闭/)).toHaveLength(1);
-    // 任何输入都不许落到父会话上：`lost` 时输入区是关的。
-    expect(box().disabled).toBe(true);
-    expect(methods()).not.toContain("turn/start");
-    expect(methods()).not.toContain("turn/interject");
+    // 回到主视图，并说明为什么。
+    await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
+    expect(await screen.findByText(/长时间空闲已关闭/)).toBeTruthy();
+    // 任何输入都不会被当作旁支消息再发出去。
     expect(methods()).not.toContain("side/turnStart");
   });
 
-  it("shows the side's own usage rather than the parent's", async () => {
-    await readyWithSide({
-      sideSummaries: [idleSummary()],
-      sideSnapshots: {
-        "side-1": {
-          side_id: "side-1",
-          snapshot_seq: 1,
-          snapshot_token: "tok",
-          next_cursor: null,
-          accepted_requests: {},
-          status: "idle",
-          active_turn_id: null,
-          usage: usage(7, 11),
-          effective_config: null,
-          items: [],
-        },
-      },
+  it("keeps only the highest-seq item version", async () => {
+    await readyWithSide();
+    await command("/side");
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    reset();
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        // 同一 id 的更高版本：整体替换而非追加。
+        cb({
+          method: "side/itemUpdated",
+          params: {
+            side_id: "side-1",
+            seq: 2,
+            item: { type: "agentMessage", id: "a1", text: "second version" },
+          },
+        });
+        // 迟到的低 seq：必须被丢弃，不能把正文覆盖回旧版本。
+        cb({
+          method: "side/itemUpdated",
+          params: {
+            side_id: "side-1",
+            seq: 1,
+            item: { type: "agentMessage", id: "a1", text: "first version" },
+          },
+        });
+      }
     });
+    expect(await screen.findByText("second version")).toBeTruthy();
+    expect(screen.queryByText("first version")).toBeNull();
+  });
+
+  it("shows the side's own usage rather than the parent's", async () => {
+    openWithUsage(7, 11);
+    await readyWithSide();
     await command("/side");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
     // 用量折叠态显示的是**旁支自己**的数字（7 in / 11 out），不是父的。
@@ -9142,6 +8917,7 @@ describe("App 旁支视图", () => {
     expect(methods()).not.toContain("turn/start");
   });
 });
+
 
 describe("App desktop history snapshot", () => {
   const seed = async () => {

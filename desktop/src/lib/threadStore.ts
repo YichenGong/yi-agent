@@ -386,13 +386,12 @@ export class ThreadStore {
       return this.current()?.session.apply(n) ?? false;
     }
     if (
-      n.method === "side/changed" ||
       n.method === "side/itemUpdated" ||
       n.method === "side/turnCompleted" ||
       n.method === "side/closed"
     ) {
-      // 旁支通知按**父**会话路由(`parent_thread_id`),没有 `thread_id`。
-      // 旁支的侧栏与会话正文视图是后续任务的事,这里必须显式吞掉:掉进下面的
+      // 旁支通知**定向**发给 owner 连接，没有 `thread_id`。路由层已经把它们
+      // 交给 `useSideSession` 并提前 return，这里再显式吞掉一次：掉进下面的
       // 兜底分支会去读一个不存在的字段,把正文写进 `undefined` 这个假会话。
       return false;
     }
