@@ -131,88 +131,26 @@ impl FrontendLeaseHandle {
         self.lease.client_run_id()
     }
 
-    /// Builds the owner a managed tool spawn needs, opening one channel per spawn.
+    /// The client run id of the guardian serving this frontend, probing the
+    /// control channel once.
     ///
-    /// The factory opens a *new* channel each time it is called, and that is not an
-    /// optimisation to revisit: a channel's owner is fixed when the guardian creates
-    /// it, so reusing one would let a second owner's processes answer on the first
-    /// owner's connection. Opening one per child is also what keeps a tool from
-    /// holding a channel across a guardian restart.
-    ///
-    /// `None` when the guardian will not issue a channel: a lease-only observer does
-    /// not authorize work, and a runtime that owns no registry cannot reclaim what it
-    /// starts. In both cases the tool layer must keep its direct spawn rather than
-    /// inventing an owner -- an unmanaged child is at least honestly unmanaged.
-    pub fn managed_owner(
-        &self,
-    ) -> Option<(
-        yi_agent_tools::ManagedProcessPolicy,
-        yi_agent_tools::ManagedSpawner,
-    )> {
-        self.managed_owner_result().ok()
-    }
-
-    /// [`Self::managed_owner`] without the "just keep spawning directly" fallback.
-    ///
-    /// A managed frontend has no direct spawn to fall back to: a child it started
-    /// itself belongs to no client, so the guardian can neither journal it nor reclaim
-    /// it, and the user's "stop that run" would stop nothing. Refusing here is what
-    /// turns a refused channel into a refused turn instead of an orphaned process.
-    pub fn managed_owner_required(
-        &self,
-    ) -> Result<
-        (
-            yi_agent_tools::ManagedProcessPolicy,
-            yi_agent_tools::ManagedSpawner,
-        ),
-        String,
-    > {
+    /// Tools no longer spawn over an owner-bound channel, so the probe is a pure
+    /// gate: it answers "will this guardian serve this frontend at all?". A refused
+    /// probe on the managed path means the session must not run rather than one that
+    /// degrades quietly.
+    pub fn managed_owner_required(&self) -> Result<String, String> {
         self.managed_owner_result().map_err(|error| {
             format!("the managed runtime did not open a private spawn channel: {error}")
         })
     }
 
-    fn managed_owner_result(
-        &self,
-    ) -> Result<
-        (
-            yi_agent_tools::ManagedProcessPolicy,
-            yi_agent_tools::ManagedSpawner,
-        ),
-        std::io::Error,
-    > {
-        use std::sync::Arc;
-        // Probe once, now: deciding per spawn would turn a refused channel into a
-        // per-tool failure long after the session already looked healthy.
+    fn managed_owner_result(&self) -> Result<String, std::io::Error> {
+        // Probe once, now: deciding later would surface a refused channel long
+        // after the session already looked healthy.
         let probe = self
             .lease
             .open_managed_channel(&Deadline::after(CHANNEL_BUDGET))?;
-        let owner = probe.owner().to_string();
-        // The probe's channel is spent on the first real spawn, so it is handed to
-        // the factory rather than closed and reopened.
-        let first = Arc::new(std::sync::Mutex::new(Some(probe)));
-        let control_path = self.lease.control_path().to_path_buf();
-        // The grant is this process's own credential. It is captured here so later
-        // channels are opened without re-registering: a second registration would
-        // mint a second lease for one process and make "the last frontend" wrong.
-        let grant = self.lease.grant().clone();
-        let factory: yi_agent_tools::ChannelFactory = Arc::new(move || {
-            if let Some(channel) = first.lock().ok().and_then(|mut slot| slot.take()) {
-                return Ok(channel.into_parts().0);
-            }
-            let channel = yi_agent_lifecycle::client::FrontendLease::open_channel_with(
-                &control_path,
-                &grant,
-                &Deadline::after(CHANNEL_BUDGET),
-            )?;
-            Ok(channel.into_parts().0)
-        });
-        Ok((
-            yi_agent_tools::ManagedProcessPolicy::Frontend {
-                client_run_id: owner,
-            },
-            yi_agent_tools::ManagedSpawner::new(factory),
-        ))
+        Ok(probe.owner().to_string())
     }
 
     /// Asks the guardian for one conversation's root authority.
