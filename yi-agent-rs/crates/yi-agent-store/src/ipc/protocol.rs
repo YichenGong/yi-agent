@@ -5,12 +5,12 @@ use super::*;
 /// daemon would reject a newer request outright. Bumping makes the mismatch
 /// explicit rather than a bare parse failure.
 ///
-/// v3 is the fenced-write contract: `session_turn` is additive and optional, so
-/// a v2 envelope still *decodes*, and that is precisely why the version has to
-/// be refused on its own. An unfenced write from an old envelope is
-/// indistinguishable from a legitimate one once it is parsed, so the daemon
-/// decides the version before it looks at the command.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// v4 removes the session-turn fencing contract: the fencing requests and
+/// responses are gone. A v3 client that still sends one of them, or names a
+/// field this version no longer has, is rejected as an unknown command/field
+/// anyway; the explicit bump makes that refusal a stated version mismatch
+/// rather than a bare parse failure.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The live-apply capability this daemon speaks, advertised on `Status`.
 ///
@@ -108,50 +108,6 @@ pub enum IpcRequest {
         root_task_id: String,
         capability: String,
     },
-    /// Binds the one driver allowed to report this root's activity.
-    ///
-    /// The authorization is the guardian-issued one, not a client-reported id: the
-    /// daemon validates it against its own authority table, so a tool process cannot
-    /// obtain a driver by naming an owner. `operation_id` is the identity of the bind:
-    /// a retried request replays the issued epoch instead of minting a second one.
-    BindApplicationRootDriver {
-        authorization: yi_agent_lifecycle::types::RootAuthorization,
-        operation_id: String,
-    },
-    /// Reports what the conversation is doing, under the driver's own fence.
-    ///
-    /// This is not a heartbeat: applying a report never extends the owner's lease and
-    /// never marks progress. A report that is stale, from another epoch, or about
-    /// another turn is refused with a stable code.
-    SetApplicationRootActivity {
-        driver_capability: yi_agent_lifecycle::foreground::SecretCapability,
-        update: yi_agent_lifecycle::foreground::ActivityUpdate,
-    },
-    /// Reads the committed activity of one root. Never writes, never extends.
-    GetApplicationRootActivity {
-        authorization: yi_agent_lifecycle::types::RootAuthorization,
-        root: yi_agent_lifecycle::foreground::RootRef,
-    },
-    /// Freezes and stops a root's executions, then offers a confirmation if proven.
-    ///
-    /// Separate from the commit so the host can show the impact first. Not a model
-    /// tool: the confirmation has to come from a party the user actually sees.
-    PrepareApplicationRootRecovery {
-        authorization: yi_agent_lifecycle::types::RootAuthorization,
-        request: yi_agent_lifecycle::foreground::RecoveryRequest,
-    },
-    /// Commits a prepared recovery against the confirmation the daemon issued.
-    RecoverApplicationRoot {
-        authorization: yi_agent_lifecycle::types::RootAuthorization,
-        request: yi_agent_lifecycle::foreground::RecoveryRequest,
-        confirmation_token: yi_agent_lifecycle::foreground::SecretCapability,
-    },
-    /// Reads one recovery operation's state, after re-authenticating the caller.
-    GetApplicationRootRecovery {
-        authorization: yi_agent_lifecycle::types::RootAuthorization,
-        root: yi_agent_lifecycle::foreground::RootRef,
-        operation_id: String,
-    },
     CreateSchedule {
         cron: String,
         objective: String,
@@ -164,10 +120,6 @@ pub enum IpcRequest {
         session_id: String,
         parent_task_id: String,
         objective: String,
-        /// The turn that authorizes this write. Optional only so an older client
-        /// still decodes; a container write without it is refused, never admitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_turn: Option<yi_agent_lifecycle::session_delegation::SessionTurn>,
         #[serde(default)]
         mode: Option<String>,
         #[serde(default)]
@@ -187,10 +139,6 @@ pub enum IpcRequest {
         parent_task_id: String,
         capability: String,
         objective: String,
-        /// The turn that authorizes this write. Optional only so an older client
-        /// still decodes; a container write without it is refused, never admitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_turn: Option<yi_agent_lifecycle::session_delegation::SessionTurn>,
         #[serde(default)]
         mode: Option<String>,
         #[serde(default)]
@@ -218,10 +166,6 @@ pub enum IpcRequest {
         caller_task_id: String,
         capability: String,
         total_bytes: u64,
-        /// The turn that authorizes this write. Optional only so an older client
-        /// still decodes; a container write without it is refused, never admitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_turn: Option<yi_agent_lifecycle::session_delegation::SessionTurn>,
     },
     /// Appends one base64 chunk to an open upload. `seq` is strict, so a gap,
     /// a replay, or a chunk past the declared length is rejected rather than
@@ -309,10 +253,6 @@ pub enum IpcRequest {
         capability: String,
         recipient_task_id: String,
         message: String,
-        /// The turn that authorizes this write. Optional only so an older client
-        /// still decodes; a container write without it is refused, never admitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_turn: Option<yi_agent_lifecycle::session_delegation::SessionTurn>,
     },
     SendUserMessage {
         task_id: String,
@@ -345,10 +285,6 @@ pub enum IpcRequest {
         task_id: String,
         #[serde(default)]
         recursive: bool,
-        /// The turn that authorizes this write. Optional only so an older client
-        /// still decodes; a container write without it is refused, never admitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_turn: Option<yi_agent_lifecycle::session_delegation::SessionTurn>,
     },
     ListTaskSummaries {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,68 +335,6 @@ pub enum IpcRequest {
         #[serde(default)]
         filters: SubscriptionFilters,
     },
-    /// Attaches a session *container*: a root that owns delegation instead of
-    /// running a worker. Separate from `AttachApplicationRoot` because the two
-    /// answer different questions, and because an old client must keep getting
-    /// the old answer.
-    AttachSessionContainer {
-        idempotency_key: String,
-        workspace: PathBuf,
-        #[serde(default)]
-        extra_roots: Vec<String>,
-        operation_id: String,
-        /// The resume digest this container should accept from now on, written
-        /// only when the container is created.
-        #[serde(default)]
-        creation_resume_digest: Option<String>,
-        #[serde(default)]
-        identity: Option<yi_agent_lifecycle::session_delegation::SessionIdentity>,
-    },
-    /// (Re)establishes the host binding and, only on success, returns the secret.
-    PrepareSessionDelegation {
-        request: yi_agent_lifecycle::session_delegation::PrepareSession,
-    },
-    BeginSessionTurn {
-        binding: yi_agent_lifecycle::session_delegation::SessionBinding,
-        turn_id: String,
-    },
-    EndSessionTurn {
-        turn: yi_agent_lifecycle::session_delegation::SessionTurn,
-    },
-    /// Opens the host-private control stream for one bound session.
-    ///
-    /// Not a model tool. It must be opened with the *binding* capability, which
-    /// never leaves the host; a turn secret is refused, so a tool process cannot
-    /// register an execution or claim one stopped.
-    OpenSessionHostControl {
-        binding: yi_agent_lifecycle::session_delegation::SessionBinding,
-    },
-}
-
-/// One frame on the host control stream, after `OpenSessionHostControl`.
-///
-/// The stream has its own request DTO on purpose: echoing it as an `IpcRequest`
-/// would make the control operations reachable on any ordinary connection, which
-/// is exactly the bypass the capability gate exists to prevent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionHostControlFrame {
-    pub request_id: String,
-    pub request: SessionHostControlRequest,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-#[serde(deny_unknown_fields)]
-pub enum SessionHostControlRequest {
-    /// Registers the current turn's execution before it can do any work.
-    Register { turn_id: String },
-    /// Reports a stop proof for an execution this stream registered.
-    ///
-    /// Boxed because a `StopEvidence` is far larger than the other variant and
-    /// every control frame would otherwise be sized for it.
-    Stopped {
-        evidence: Box<yi_agent_lifecycle::foreground::StopEvidence>,
-    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,57 +380,6 @@ pub enum IpcResponse {
     },
     ApplicationRootActivated,
     ApplicationRootDetached,
-    /// The driver binding the daemon issued. The capability is narrow: it authorises
-    /// activity writes for this epoch only, and is never shown to the UI.
-    ForegroundDriverBound {
-        binding: yi_agent_lifecycle::foreground::DriverBinding,
-    },
-    /// The activity snapshot after the report was applied (or the already-committed
-    /// one, when the report was a duplicate).
-    ForegroundActivity {
-        snapshot: yi_agent_lifecycle::foreground::ActivitySnapshot,
-    },
-    /// The activity snapshot of a root that has never reported one.
-    ForegroundActivityAbsent,
-    /// The state of one recovery operation: preparing, blocked, ready or committed.
-    ForegroundRecovery {
-        status: yi_agent_lifecycle::foreground::RecoveryOperationStatus,
-    },
-    /// No recovery operation exists under that id.
-    ForegroundRecoveryAbsent,
-    /// A container exists at the given address. Carries no secret: this response
-    /// only proves the attach succeeded, and a capability is issued later by
-    /// `PrepareSessionDelegation` for a bound host.
-    SessionContainerAttached {
-        root: yi_agent_lifecycle::session_delegation::SessionRef,
-        workspace: WorkerWorkspace,
-    },
-    SessionPrepared {
-        binding: yi_agent_lifecycle::session_delegation::SessionBinding,
-    },
-    SessionTurnOpened {
-        turn: yi_agent_lifecycle::session_delegation::SessionTurn,
-    },
-    SessionTurnClosed,
-    /// The control stream is open; only this connection may send
-    /// `SessionHostControlFrame`s after it.
-    SessionHostControlReady,
-    SessionHostExecutionRegistered {
-        execution: yi_agent_lifecycle::foreground::ExecutionIdentity,
-    },
-    SessionHostStopRecorded,
-    /// A structured delegation refusal, so the client branches on a code rather
-    /// than on English text.
-    SessionDelegationRejected {
-        failure: yi_agent_lifecycle::session_delegation::SessionFailure,
-    },
-    /// A structured foreground refusal.
-    ///
-    /// This is a response rather than an `Error` because the client has to dispatch on
-    /// `ForegroundErrorCode` and report exactly which executions blocked a stop. An
-    /// `invalid_state` with a message would force the caller to match English text,
-    /// which is the thing the design explicitly forbids.
-    ForegroundFailure(yi_agent_lifecycle::foreground::ForegroundFailure),
     ScheduleCreated {
         schedule_id: String,
     },

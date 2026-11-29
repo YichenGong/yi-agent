@@ -143,40 +143,12 @@ non_git_read_only_child` / `non_git_coding_child_is_refused_without_a_queued_row
   [设计](../superpowers/specs/2026-10-29-delegation-stale-root-self-heal-design.md)
 
 - [x] `BringUpPolicy` 与受管 attach 分支（Task 11） — `src/attach.rs::attach_managed_project_runtime`：与 embedded 路径共用同一个 `AttachApplicationRoot` 请求（`attach_to_answer`），差别只在**谁也不拥有 daemon**——`embedded_daemon: None`、`for_daemon_ownership(..., false)`，所以客户端退出带不走 runtime；这正是受管模式存在的理由。`VersionChoiceRequired` 与 `ManualActionRequired` 都转成带说明的 `AttachFailure`（「必须显式切换或暂用」），不当成可重试的偶发错误。`BringUpPolicy::default_for_build()` 刻意仍为 `Embedded`：受管路径端到端验证（Task 18）之前切默认，等于让每个用户当测试。判据：`cargo test -p yi-agent-subagent --test bringup_policy`（3 passed，含 `the_default_path_is_still_the_embedded_one`）；`cargo test -p yi-agent-subagent`（100 lib + 集成全绿）
-- [x] 按客户端隔离的 worker executor（Task 7）— `yi-agent-rs/crates/yi-agent-subagent/src/executor/`。四件事各自防一种具体的错：**① 进程边界**（`serve.rs`、`proxy.rs`）：worker 不再跑在 daemon 线程里。daemon 经继承的私有 FD 向 sibling executor 发 `Start`，事件回传，回收时杀整个进程组——线程忽略 cancel 令牌后无法强停，进程组可以。**② 一次只发一个 Start**（`ExecutorProxy::send_start`）：`(command_id, generation, owner, task)` 重复即 `AlreadyExists`；重连不得重放，否则同一 attempt 跑两遍、客户端付两份钱。**③ 事件如实回传**（`factory.rs::apply_event`）：`Worker`/`Watchdog`/`Trace` 逐 variant 映射后投进与本地事件**同一个**队列（`WorkerHandle::report_transported_event`），`Completed` 不等于 `Stopped`——停止证明仍只由 executor 自己的 observer 在 join 之后发出。**④ gate 不阻塞读循环**（`ClientExecutor::run`）：provider turn 的 acquire 可能排队到全局限额腾出，而读循环是 Cancel 与 `Stopped` 的唯一通路，因此 gate 应答在独立线程用 `answer_gate_for`；排队期间 attempt 已结束则当场丢弃 permit 并回 `Denied`（`a_late_grant_for_a_finished_attempt_is_released`），通道关闭时 `fail_all` 唤醒等待者而不是永久 park。**⑤ 准入先于进程**（`factory.rs` 的 `ExecutionAdmissionCheck`）：被 guardian 拒绝的 client 不会先起一个它永远用不上的 executor。关键判据：`cargo test -p yi-agent-subagent`（100 lib + 16 attach_delegation + 9 executor_bridge + 5 executor_gate + 6 executor_isolation），其中 `two_executors_share_one_global_limit` 用两个真实 executor 证明限额不被进程边界乘倍，`a_queued_turn_does_not_delay_a_cancel` 在**同一** executor 的两个 attempt 上钉住读循环不被 gate 阻塞，`a_worker_that_ignores_cancel_is_stopped_only_by_killing_its_executor` 用忽略了 `TERM` 的真实 shell 与后台子进程证明整组回收 — [设计](../superpowers/specs/2026-11-02-shared-daemon-lifecycle-and-upgrade-design.md)、[计划](../superpowers/plans/2026-11-02-shared-daemon-lifecycle-and-upgrade.md)
+- [-] 外部 executor 代理层（原 Task 7）— **已移除（2026-11-29，Task 6）**：`src/executor/`（`factory`/`gate`/`protocol`/`proxy`/`serve`，共 2289 行）连同 `tests/executor_{bridge,gate,isolation}.rs`（9+5+6 条）一并删除；`InternalRuntimeAction::Executor`、`run_internal_executor`、`managed_runtime::{take_executor_control,run_executor_with_control,inherited_descriptor}` 同时删除。Phase 1 之后三端只走 embedded，worker 由 `DaemonAgentWorkerFactory` 在进程内执行，经继承 FD 跨进程跑 executor 的那条路径不再有生产调用点。判据：`test ! -e crates/yi-agent-subagent/src/executor`、`grep -rn "internal-runtime executor" yi-agent-rs/crates --include=*.rs` 零命中、`cargo test -p yi-agent-subagent`（150 lib + 18 + 10 全绿）— 设计 [简化 subagent 协议 spec](../superpowers/specs/2026-11-29-simplify-subagent-protocol-design.md)、[计划](../superpowers/plans/2026-11-29-simplify-subagent-protocol.md)
 
-- [x] 委派工具常驻：会话内工具不再因准备失败消失 — `src/delegation.rs` 的
-  `install_turn_tools` 先 `remove(DELEGATION_TOOL_NAMES)` 再**无条件**注册五个
-  slot 绑定工具，返回 `Option<DelegationFailure>` 只用于 `DelegationStatusUpdated.ready`；
-  `src/turn_slot.rs` 的 `TurnSlot` 每回合新建、`OnceLock` 保证一回合只建立一次
-  （失败也缓存到回合末，避免重放 `begin_session_turn` 这类写）。准备失败后用调用
-  惰性建立的 turn 同样会在回合末退役：`session_spawn_always_available_lazily_established_turn_is_retired_on_a_failed_prepare_turn`
-  （`tests/attach_delegation.rs`，真实 daemon；实测跳过退役即变红）。验证
-  `cargo nextest run --all-features -p yi-agent-subagent -E 'test(session_spawn_always_available)'`
-
-- [x] 移除客户端 `unconfirmed_turn` / `unclosed` 阻断闸门（2026-11-28）— `SessionHost`
-  不再因 `EndSessionTurn` 丢回执而 latch `unclosed`（`src/session_delegation.rs`：字段、
-  `begin_turn` 开头的检查、`has_unconfirmed_turn`、`end_turn`、`close_turn` 全部删除，
-  `finish_turn` 只做「本地先关 + 尽力通知 + 返回错误供日志」）；`ThreadDelegation` 同样
-  删除 `unconfirmed_turn` 与 `confirm_previous_close`，改为非阻塞的
-  `flush_unrecorded_stop`（`src/delegation.rs`），`TurnSlot::new` 的准备闭包改调它
-  （`src/turn_slot.rs`）。**为什么不需要闸门**：`turn.close_locally()` 在发 IPC 之前就
-  同步封死旧回合的工具写权限，daemon 的 `begin_session_turn` 又会用新 capability 原子
-  覆盖旧回合（旧凭证的写入被 `StaleTurn` 拒），两重保护无条件成立，所以「上一回合关闭
-  未确认」不构成开新回合的理由。收益：`turn_driver` 直接调 `prepare_turn` 时不再因一条
-  丢掉的回执弹出虚假的 `delegationStatus { ready: false }`，daemon 重启后也不会被永久
-  卡死。`unrecorded_stop` 的补报语义完整保留。判据：
-  `session_spawn_always_available_unconfirmed_close_does_not_block_next_prepare`、
-  `session_spawn_always_available_slot_establishment_recovers_after_unconfirmed_close`、
-  `session_spawn_always_available_unregistered_turn_close_failure_does_not_lock_out_next_turn`、
-  `session_spawn_always_available_rejected_close_does_not_block_next_prepare`
-  （`tests/attach_delegation.rs`；第 1、3、4 条覆盖传输断连 / 登记失败补偿 / 拒绝回执三条路径且在把闸门加回去时变红，第 2 条覆盖 `TurnSlot` 端到端恢复）；验证
-  `cargo nextest run --all-features -p yi-agent-subagent`（298 passed）—
-  [spec](../superpowers/specs/2026-11-28-remove-unconfirmed-turn-gate-design.md) ·
-  [plan](../superpowers/plans/2026-11-28-remove-unconfirmed-turn-gate.md)
-
+- [-] 委派工具常驻：会话内工具不再因准备失败消失 — **已移除（2026-11-29，Task 3）**：在按回合签发的 `SessionTurn*Tool` 与 `TurnSlot`/`ThreadDelegation` 删除后，会话内的委派工具只剩 `register_attached_root_tools` 一次注册（`attach` 成功即注册，失败则 `Notification::DelegationStatusUpdated { ready: false }` 报因），不再有 per-turn 的 token 准备/退役机制。判据：`grep -rn "register_session_turn_tools\|TurnSlot" yi-agent-rs/crates --include=*.rs` 只命中那条「这些符号必须不存在」的 guard 测试 — 设计 [简化 subagent 协议 spec](../superpowers/specs/2026-11-29-simplify-subagent-protocol-design.md)、[计划](../superpowers/plans/2026-11-29-simplify-subagent-protocol.md)
+- [-] 移除客户端 `unconfirmed_turn` / `unclosed` 阻断闸门（2026-11-28）— **已随机制整体消失（2026-11-29，Task 3）**：该闸门本身删除正确，但它所在的 per-turn 会话委派层（`SessionHost` / `ThreadDelegation` / `TurnSlot` / `EndSessionTurn` 回执）已在协议简化中整层删除，故不再需要「关闭未确认不阻断开新回合」这一讨论。判据：`grep -rn "ThreadDelegation\|SessionHost" yi-agent-rs/crates --include=*.rs` 零命中 — 设计 [简化 subagent 协议 spec](../superpowers/specs/2026-11-29-simplify-subagent-protocol-design.md)、[计划](../superpowers/plans/2026-11-29-simplify-subagent-protocol.md)
 **验证命令：** `cargo test -p yi-agent-subagent`（含 `binding::` 单测与
 `application_tools_share_one_binding`；依赖真 socket 的 `probe_reports_healthy_on_status`
 需在可 bind Unix socket 的环境运行）
-- [x] 前台驱动被 `authority_denied` 拒绝时丢弃缓存授权，下一轮 attach 重新 broker（2026-11-27）— 判据 `refused_the_cached_authority`（`crates/yi-agent-subagent/src/thread_root.rs`）只把 `Rejected(AuthorityDenied)` 当作「凭据不再被接受」，命中即在 `bind_foreground_driver` 里 `revoke_thread`；`Transport`/`Protocol` 不丢。验证：`cargo test -p yi-agent-subagent --lib only_a_refusal_costs_the_conversation_its_cached_authority`（变异：放宽成 `Rejected(_)` 即红）。
+- [-] 前台驱动被 `authority_denied` 拒绝时丢弃缓存授权（2026-11-27）— **已随前台驱动层整体消失（2026-11-29，Task 4/5）**：`refused_the_cached_authority` 与 `bind_foreground_driver` 一起删除（`bind_foreground_driver` 是它唯一的调用点）。判据：`grep -rn "refused_the_cached_authority\|bind_foreground_driver" yi-agent-rs/crates --include=*.rs` 零命中
 

@@ -17,7 +17,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use yi_agent_lifecycle::deadline::Deadline;
 use yi_agent_lifecycle::foreground::{
     AuthorityMessage, AuthorityStamp, BridgeFrame, RootAuthorityScope, RootBindIntent,
 };
@@ -548,8 +547,7 @@ fn response_nonce(frame: &BridgeFrame) -> Option<&str> {
         BridgeFrame::Committed { nonce, .. } | BridgeFrame::Denied { nonce, .. } => {
             Some(nonce.as_str())
         }
-        BridgeFrame::RecoveryAnswer(answer) => Some(answer.nonce.as_str()),
-        BridgeFrame::Authority(_) | BridgeFrame::Recovery(_) => None,
+        BridgeFrame::Authority(_) => None,
     }
 }
 
@@ -602,13 +600,6 @@ impl BridgeOutcome {
     }
 }
 
-/// The deadline a bridge answer must arrive within.
-///
-/// The daemon expires an install's lease from its own receipt time; the guardian must
-/// therefore answer well inside the lease or the daemon will (correctly) refuse a late
-/// install as already expired.
-pub const BRIDGE_ANSWER_BUDGET: Duration = Duration::from_secs(2);
-
 /// Builds the revocation frame a release owes the daemon.
 ///
 /// One `RevokeOwner` per client rather than one frame per root: the daemon withdraws
@@ -629,11 +620,6 @@ pub fn revocation_frame(
         owner: client_run_id.to_string(),
         generation: generation.to_string(),
     }))
-}
-
-/// A deadline for reading one bridge answer, derived from the caller's budget.
-pub fn answer_deadline(budget: Duration) -> Deadline {
-    Deadline::after(budget.min(BRIDGE_ANSWER_BUDGET))
 }
 
 #[cfg(test)]

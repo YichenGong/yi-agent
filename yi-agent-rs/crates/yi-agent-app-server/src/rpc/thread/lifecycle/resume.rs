@@ -358,7 +358,6 @@ pub(crate) async fn handle(
                 yolo,
                 process_manager,
                 mcp,
-                sandbox,
                 ..
             } = activation.built;
             state
@@ -520,10 +519,6 @@ pub(crate) async fn handle(
                 subagent_rx,
                 mcp,
                 mcp_workdir,
-                // Resolved from the conversation's own root on the first turn.
-                None,
-                sandbox,
-                Arc::clone(&process_manager),
                 side_source,
                 // A degraded re-open is still a re-open; this is how a later turn
                 // retries the attach with this conversation's resolved baseline.

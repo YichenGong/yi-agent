@@ -29,9 +29,6 @@ pub(crate) struct RuntimeTooling {
     pub(crate) caller: yi_agent_subagent::CallerContext,
     /// MCP 管理器;与 `registry` 里的 `mcp_reload` 是同一份。
     pub(crate) mcp: Option<Arc<yi_agent_mcp::McpManager>>,
-    /// The controller this registry's builtin and delegation tools were given.
-    /// Handed on to `BuiltAgent` so a per-turn tool set uses the same policy.
-    pub(crate) sandbox: yi_agent_tools::SandboxController,
 }
 /// Turn one bring-up choice into a binding, or the failure that explains why not.
 ///
@@ -467,7 +464,6 @@ pub(crate) fn build_runtime_tooling(
         permission,
         process_manager,
         caller,
-        sandbox: controller,
         // `build_tool_setup_with_controller` 已经把 `mcp_reload` 注册进 registry，
         // 这里把同一份 manager 带出去，换根之后仍指向同一份状态。
         mcp: setup.mcp,
@@ -519,7 +515,6 @@ pub(crate) fn rebuild_thread_agent_with_theme(
         yolo,
         process_manager,
         mcp,
-        sandbox,
         ..
     } = built;
     let mut config = agent.config().clone();
@@ -563,10 +558,6 @@ pub(crate) fn rebuild_thread_agent_with_theme(
         yolo,
         process_manager,
         mcp,
-        // Carried from the bootstrap this rebuild started from: the rebuilt
-        // registry's tools were built with that controller, and a per-turn tool set
-        // built from a different one would read a different live YOLO switch.
-        sandbox,
     }
 }
 /// 把 thread 的工具集与权限根换成 attached runtime 的,其余部件沿用。
@@ -617,9 +608,6 @@ pub(crate) fn wrap_for_delegation(built: BuiltAgent, tooling: RuntimeTooling) ->
         // MCP 管理器跟着 registry 走:换根目录后 `mcp_reload` 要改的是**新根**
         // 下的 `.yi-agent/mcp.json`。
         mcp: tooling.mcp,
-        // The controller goes with the registry: the per-turn tool set must be
-        // built from the same policy as the tools already in this set.
-        sandbox: tooling.sandbox,
     }
 }
 thread_local! {
@@ -712,38 +700,4 @@ pub(crate) fn with_session_extra_roots<T>(roots: Vec<PathBuf>, f: impl FnOnce() 
 /// （断言槽位里真正可见的根集）。
 pub(crate) fn current_session_extra_roots() -> Vec<PathBuf> {
     SESSION_EXTRA_ROOTS.with(|slot| slot.borrow().clone())
-}
-
-#[cfg(test)]
-mod foreground_root_lifecycle_tests {
-    /// The bring-up plan a repair reuses must be internally consistent.
-    ///
-    /// `RuntimeBinding` records the choice it was built with so a later `repair()`
-    /// cannot switch owners mid-session: handing it `managed()`'s default would make
-    /// the first heal replace a guardian-owned daemon with an embedded one, taking
-    /// the authority channel with it while the conversation kept running.
-    ///
-    /// A half-filled managed plan is the failure worth pinning: it fails every
-    /// repair with "needs the artifact identity" long after the launch that looked
-    /// fine, so the assertion is on coherence, not on which policy is chosen.
-    #[test]
-    fn foreground_root_lifecycle_bring_up_choice_is_coherent() {
-        let choice = yi_agent_subagent::attach::process_bringup_choice();
-        match choice.policy {
-            yi_agent_subagent::attach::BringUpPolicy::Managed => {
-                assert!(
-                    choice.expected.is_some(),
-                    "a managed plan with no expected artifact would be refused at every repair"
-                );
-                assert!(
-                    choice.instance_home.is_some(),
-                    "a managed plan with no instance home cannot resolve its scope"
-                );
-            }
-            yi_agent_subagent::attach::BringUpPolicy::Embedded => {
-                // Embedded ignores both fields; carrying them would imply a managed
-                // intent the policy does not act on.
-            }
-        }
-    }
 }

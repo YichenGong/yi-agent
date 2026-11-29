@@ -31,19 +31,18 @@ use helpers::{
     migrate, trim_trace_rows, validate_recovery_context,
 };
 mod application_root;
+/// The durable session-container role and `closed` tombstone.
+///
+/// Not to be confused with the deleted turn-fencing module: only these two facts
+/// survive the protocol simplification.
+mod container;
 mod event;
 pub mod foreground;
 mod mailbox;
 mod permission;
 mod read;
 mod schedule;
-mod session_container;
-#[cfg(test)]
-mod session_container_tests;
-
-pub use session_container::{
-    SessionBindingCommit, SessionContainerRecord, SessionHostExecution, SessionHostStop,
-};
+pub use container::SessionContainerRecord;
 mod task;
 mod trace;
 mod watchdog;
@@ -192,12 +191,6 @@ pub enum RepositoryError {
     /// contract violation, not a client rejection.
     #[error("foreground state for {root} is invalid: {reason}")]
     InvalidForegroundFact { root: String, reason: String },
-    /// A structured session-delegation rejection. Typed for the same reason as
-    /// `Foreground`: every caller branches on [`SessionFailureCode`], and matching
-    /// on an English message would turn a stable contract into a parsing
-    /// exercise.
-    #[error("session delegation: {0:?}")]
-    SessionDelegation(yi_agent_lifecycle::session_delegation::SessionFailure),
 }
 
 #[derive(Debug, Error)]

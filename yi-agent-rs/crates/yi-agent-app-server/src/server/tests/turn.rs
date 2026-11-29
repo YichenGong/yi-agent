@@ -608,9 +608,6 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
         None,
         std::env::temp_dir(),
         None,
-        built.sandbox.clone(),
-        Arc::clone(&built.process_manager),
-        None,
         None,
     ));
 
@@ -1283,9 +1280,6 @@ async fn driver_uses_unique_item_ids_across_turns() {
         None,
         std::env::temp_dir(),
         None,
-        built.sandbox.clone(),
-        Arc::clone(&built.process_manager),
-        None,
         None,
     ));
 
@@ -1562,9 +1556,6 @@ async fn approval_request_survives_a_full_outbound_queue() {
         None,
         std::env::temp_dir(),
         None,
-        built.sandbox.clone(),
-        Arc::clone(&built.process_manager),
-        None,
         None,
     ));
 
@@ -1671,9 +1662,6 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
         tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
         None,
         std::env::temp_dir(),
-        None,
-        built.sandbox.clone(),
-        Arc::clone(&built.process_manager),
         None,
         None,
     ));
@@ -2430,9 +2418,6 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
         tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
         None,
         std::env::temp_dir(),
-        None,
-        built.sandbox.clone(),
-        Arc::clone(&built.process_manager),
         None,
         None,
     ));
@@ -4237,6 +4222,7 @@ async fn run_delegation_turn(
 /// This is the acceptance test for the reported bug: a conversation that spawned
 /// under turn 1 must be able to spawn and inspect again under turn 2, and the
 /// normal end of turn 1 must not cancel the child it created.
+// No per-turn gate exists: this drives a real `spawn_agent` over the socket.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_delegation_lifecycle_app_server_two_turns_keep_background_child() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -4414,13 +4400,6 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
         tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
         mcp.clone(),
         mcp_workdir.clone(),
-        None,
-        yi_agent_tools::SandboxController::new(
-            yi_agent_core::autonomy::YoloSwitch::new(false),
-            yi_agent_tools::SandboxMode::WorkspaceWrite,
-            true,
-        ),
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         None,
         None,
     ));

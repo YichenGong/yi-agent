@@ -16,7 +16,6 @@ use yi_agent_core::subagent::worker::{
     WorkerWorkspace, WorkerWorkspaceProvider,
 };
 use yi_agent_core::{AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, TaskId};
-use yi_agent_lifecycle::session_delegation::SessionFailureCode;
 use yi_agent_store::ipc::{
     Daemon, IpcErrorCode, IpcRequest, IpcResponse, PROTOCOL_VERSION, SubscriptionFilters,
     send_request, send_request_with_version, subscribe, subscribe_with_filters,
@@ -371,7 +370,6 @@ fn a_parent_inspects_a_delivered_child_merges_it_and_the_child_completes() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -449,7 +447,6 @@ fn authorized_child_inspection_is_confined_to_the_caller_subtree() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -551,7 +548,6 @@ fn a_child_model_is_persisted_and_survives_a_daemon_restart() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -817,7 +813,6 @@ fn application_roots_use_their_attaching_project_workspace() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -990,7 +985,6 @@ fn application_root_delegation_rejects_a_capability_from_another_attached_root()
                 thread_id: None,
                 sandbox: None,
                 fork_token: None,
-                session_turn: None,
             },
         )
         .unwrap(),
@@ -1393,7 +1387,6 @@ fn application_root_can_spawn_and_send_message_to_its_child() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -1409,7 +1402,6 @@ fn application_root_can_spawn_and_send_message_to_its_child() {
                 capability: message_capability,
                 recipient_task_id: child.clone(),
                 message: "please continue".into(),
-                session_turn: None,
             },
         )
         .unwrap(),
@@ -1465,7 +1457,6 @@ fn application_root_can_spawn_multiple_direct_children() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap();
@@ -1482,7 +1473,6 @@ fn application_root_can_spawn_multiple_direct_children() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap();
@@ -1530,7 +1520,6 @@ fn application_root_can_spawn_second_child_while_first_is_running() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -1552,7 +1541,6 @@ fn application_root_can_spawn_second_child_while_first_is_running() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap();
@@ -1612,7 +1600,6 @@ fn application_root_rejects_more_than_the_direct_child_limit() {
                     thread_id: None,
                     sandbox: None,
                     fork_token: None,
-                    session_turn: None,
                 },
             )
             .unwrap(),
@@ -1633,7 +1620,6 @@ fn application_root_rejects_more_than_the_direct_child_limit() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap();
@@ -1674,7 +1660,6 @@ fn a_leaf_subagent_asking_for_a_child_is_told_why_it_is_refused() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -1691,7 +1676,6 @@ fn a_leaf_subagent_asking_for_a_child_is_told_why_it_is_refused() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -1709,7 +1693,6 @@ fn a_leaf_subagent_asking_for_a_child_is_told_why_it_is_refused() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap();
@@ -1770,7 +1753,6 @@ fn application_root_reuses_direct_child_slots_after_terminal_reports() {
                     thread_id: None,
                     sandbox: None,
                     fork_token: None,
-                    session_turn: None,
                 },
             )
             .unwrap(),
@@ -1807,7 +1789,6 @@ fn application_root_reuses_direct_child_slots_after_terminal_reports() {
                 thread_id: None,
                 sandbox: None,
                 fork_token: None,
-                session_turn: None,
             },
         )
         .unwrap(),
@@ -1912,7 +1893,6 @@ fn detached_paused_application_root_can_reattach_activate_and_spawn() {
                 thread_id: None,
                 sandbox: None,
                 fork_token: None,
-                session_turn: None,
             },
         )
         .unwrap(),
@@ -2003,7 +1983,6 @@ fn detached_application_root_can_be_reattached_with_the_same_key() {
                 thread_id: None,
                 sandbox: None,
                 fork_token: None,
-                session_turn: None,
             },
         )
         .unwrap(),
@@ -2081,7 +2060,6 @@ fn attached_application_root_can_be_reused_after_daemon_restart() {
                 thread_id: None,
                 sandbox: None,
                 fork_token: None,
-                session_turn: None,
             },
         )
         .unwrap(),
@@ -3197,7 +3175,6 @@ fn daemon_routes_session_spawn_and_recursive_cancel_to_its_coordinator() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -3252,7 +3229,6 @@ fn daemon_rejects_unbound_agent_message_requests_without_persisting_them() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -3353,7 +3329,6 @@ fn daemon_waits_for_the_callers_direct_children_through_the_runtime() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -3438,7 +3413,6 @@ fn daemon_wait_agent_times_out_instead_of_waiting_forever() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -3515,7 +3489,6 @@ fn daemon_wait_agent_timeout_returns_partial_completed_reports() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -3537,7 +3510,6 @@ fn daemon_wait_agent_timeout_returns_partial_completed_reports() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -3621,7 +3593,6 @@ fn daemon_wait_any_returns_only_terminal_child_reports() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -3643,7 +3614,6 @@ fn daemon_wait_any_returns_only_terminal_child_reports() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -3719,7 +3689,6 @@ fn daemon_wait_completed_report_wakes_before_timeout() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -3801,7 +3770,6 @@ fn daemon_wait_timeout_does_not_bypass_application_capability() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -3867,7 +3835,6 @@ fn daemon_bounded_wait_keeps_other_ipc_clients_responsive() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -3949,7 +3916,6 @@ fn daemon_wait_agent_keeps_completed_child_reports_after_restart() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -4080,7 +4046,6 @@ fn a_wait_longer_than_the_client_deadline_still_completes() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -4163,7 +4128,6 @@ fn daemon_wait_agent_returns_completed_child_reports() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -4255,7 +4219,6 @@ fn worker_lifecycle_is_reconciled_without_another_client_request() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -4420,7 +4383,6 @@ fn daemon_admits_a_spawned_child_when_an_application_factory_is_available() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -4468,7 +4430,6 @@ fn daemon_returns_an_inspectable_task_detail_for_user_intervention() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -4519,7 +4480,6 @@ fn daemon_reads_ordered_events_for_only_the_requested_task_after_a_cursor() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -4682,7 +4642,6 @@ fn cancel_confirmation_is_single_use_and_bound_to_the_previewed_task_tree() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -5069,7 +5028,6 @@ fn daemon_spawn_agent_honors_the_coding_mode() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -5123,7 +5081,6 @@ fn daemon_spawn_agent_defaults_to_read_only() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap()
@@ -5287,7 +5244,6 @@ fn a_response_payload_larger_than_the_socket_send_buffer_arrives_intact() {
             model: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -5471,7 +5427,6 @@ fn daemon_keeps_a_budget_exhausted_child_report_after_restart() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -5791,7 +5746,6 @@ fn two_conversation_roots_do_not_share_children_or_reach_across() {
             thread_id: Some("thread-a".into()),
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap() else {
@@ -5831,7 +5785,6 @@ fn two_conversation_roots_do_not_share_children_or_reach_across() {
                         thread_id: Some("thread-b".into()),
                         sandbox: None,
                         fork_token: None,
-                        session_turn: None,
                     },
                 )
                 .unwrap(),
@@ -5901,7 +5854,6 @@ fn ending_one_conversation_reclaims_only_its_own_root() {
             thread_id: Some("thread-a".into()),
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap();
@@ -5936,7 +5888,6 @@ fn ending_one_conversation_reclaims_only_its_own_root() {
                     thread_id: Some("thread-b".into()),
                     sandbox: None,
                     fork_token: None,
-                    session_turn: None,
                 },
             )
             .unwrap(),
@@ -5984,7 +5935,6 @@ fn cancelling_a_thread_cancels_only_its_own_children() {
                 thread_id: Some(thread.into()),
                 sandbox: None,
                 fork_token: None,
-                session_turn: None,
             },
         )
         .unwrap();
@@ -6122,7 +6072,6 @@ fn foreground_root_lifecycle_a_refused_wire_spawn_leaves_no_child_and_no_owner()
             thread_id: None,
             sandbox: None,
             fork_token: None,
-            session_turn: None,
         },
     )
     .unwrap();
@@ -6138,73 +6087,6 @@ fn foreground_root_lifecycle_a_refused_wire_spawn_leaves_no_child_and_no_owner()
     );
 }
 
-/// A daemon whose coordinator serves the foreground lifecycle rules.
-///
-/// `start_with_factory` always passes `Disabled`, and that is the point: a production
-/// listener must not serve the new rules before Task 11 wires the rest of the loop. The
-/// foreground tests therefore have to ask for `Enabled` explicitly, and they are the only
-/// place that does.
-fn foreground_daemon(
-    directory: &TempDir,
-    database: &std::path::Path,
-) -> (Daemon, Arc<Mutex<Vec<WorkerStart>>>) {
-    let starts = Arc::new(Mutex::new(Vec::new()));
-    let daemon = Daemon::start_with_factory_and_activation(
-        directory.path().join("runtime"),
-        database,
-        Arc::new(ApplicationRootFactory {
-            workspace_service: Arc::new(StaticWorkspaceService),
-            starts: Arc::clone(&starts),
-        }),
-        yi_agent_store::foreground::ForegroundActivation::for_test(true),
-    )
-    .unwrap();
-    (daemon, starts)
-}
-
-/// An attached application root plus installed authority for it.
-///
-/// Returns `(session_id, root_task_id, authorization)`.
-fn foreground_root_with_authority(
-    daemon: &Daemon,
-    owner: &str,
-) -> (String, String, yi_agent_lifecycle::types::RootAuthorization) {
-    let IpcResponse::ApplicationRootAttached {
-        session_id,
-        root_task_id,
-        ..
-    } = send_request(
-        daemon.socket_path(),
-        IpcRequest::AttachApplicationRoot {
-            idempotency_key: format!("{owner}-attach"),
-            workspace: std::path::PathBuf::from("/tmp/yi-agent-test-project"),
-            extra_roots: Vec::new(),
-            client_run_id: None,
-        },
-    )
-    .unwrap()
-    else {
-        panic!("expected attachment");
-    };
-    let intent = yi_agent_lifecycle::foreground::RootBindIntent {
-        operation_id: format!("{owner}-prepare"),
-        thread_key: format!("{owner}-thread"),
-        workspace: std::path::PathBuf::from("/tmp/yi-agent-test-project"),
-        extra_roots: Vec::new(),
-        previous_root_capability: None,
-    };
-    let authorization = daemon
-        .coordinator_for_test()
-        .install_foreground_authority_for_test(&root_task_id, owner, intent)
-        .expect("the bridge installs authority for an attached root");
-    (session_id, root_task_id, authorization)
-}
-
-/// A managed daemon whose attach gate consults a guardian ledger the test drives.
-///
-/// Returns the coordinator and the *guardian's* ledger. Minting on the guardian side and
-/// pushing the binding into the verifier is the real two-party shape: a test that handed
-/// the daemon a capability it minted itself would prove nothing about the gate.
 fn managed_coordinator(
     directory: &TempDir,
 ) -> (
@@ -6372,928 +6254,8 @@ async fn foreground_root_lifecycle_a_capability_cannot_attach_another_project() 
     );
 }
 
-#[test]
-fn foreground_root_lifecycle_a_bind_retried_under_one_operation_keeps_its_epoch_and_secret() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-
-    let IpcResponse::ForegroundDriverBound { binding: first } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization: authorization.clone(),
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the first bind must be accepted");
-    };
-
-    // The caller lost the answer and retries the same operation. It must land on the same
-    // epoch *and* the same secret: minting a new one would revoke the copy it already has
-    // and give it no way to learn which of the two is live.
-    let IpcResponse::ForegroundDriverBound { binding: second } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("a replay of the same operation must be accepted");
-    };
-
-    assert_eq!(first.fence.driver_epoch, second.fence.driver_epoch);
-    assert_eq!(first.last_seq, second.last_seq);
-    assert_eq!(
-        first.driver_capability.expose(),
-        second.driver_capability.expose(),
-        "a replay hands back the capability it already issued"
-    );
-}
-
-#[test]
-fn foreground_root_lifecycle_a_second_bind_without_a_stop_proof_is_refused_on_the_wire() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization: authorization.clone(),
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the first bind must be accepted");
-    };
-
-    let response = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-2".into(),
-        },
-    )
-    .unwrap();
-    let IpcResponse::ForegroundFailure(failure) = response else {
-        panic!("a takeover without a stop proof must be refused, got {response:?}");
-    };
-    assert_eq!(
-        failure.code,
-        yi_agent_lifecycle::foreground::ForegroundErrorCode::StopUnproven
-    );
-    assert_eq!(
-        failure.blocked_execution_ids,
-        vec![binding.fence.driver_epoch.to_string()],
-        "the refusal names the driver that has not been proven stopped"
-    );
-}
-
-#[test]
-fn foreground_root_lifecycle_activity_within_the_fence_is_stored_and_read_back() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, starts) = foreground_daemon(&directory, &database);
-    let (session_id, root, authorization) = foreground_root_with_authority(&daemon, "app");
-
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization: authorization.clone(),
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the first bind must be accepted");
-    };
-
-    // The task row is the thing an activity report must never touch. Snapshot it first so
-    // the assertion below compares what the report did, not what the daemon happens to
-    // hold afterwards.
-    let before: (String, String, String) = Connection::open(&database)
-        .unwrap()
-        .query_row(
-            "SELECT delivery_json, state_json, active_attempt_id FROM tasks WHERE id = ?1",
-            params![root.clone()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-
-    let update = yi_agent_lifecycle::foreground::ActivityUpdate {
-        fence: binding.fence.clone(),
-        turn_id: Some("turn-1".into()),
-        seq: binding.last_seq + 1,
-        phase: yi_agent_lifecycle::foreground::ActivityPhase::Running,
-    };
-    let IpcResponse::ForegroundActivity { snapshot } = send_request(
-        daemon.socket_path(),
-        IpcRequest::SetApplicationRootActivity {
-            driver_capability: binding.driver_capability.clone(),
-            update,
-        },
-    )
-    .unwrap() else {
-        panic!("a report inside the fence is accepted");
-    };
-    assert_eq!(
-        snapshot.update.phase,
-        yi_agent_lifecycle::foreground::ActivityPhase::Running
-    );
-
-    let IpcResponse::ForegroundActivity { snapshot: read } = send_request(
-        daemon.socket_path(),
-        IpcRequest::GetApplicationRootActivity {
-            authorization,
-            root: yi_agent_lifecycle::foreground::RootRef {
-                session_id: session_id.clone(),
-                root_id: root.clone(),
-                attempt_id: binding.fence.root.attempt_id.clone(),
-            },
-        },
-    )
-    .unwrap() else {
-        panic!("the committed snapshot is readable");
-    };
-    // Reading is a *diagnostic* view: a persisted `running` cannot be trusted to mean a
-    // live turn (the driver may be gone), so it is projected to `Unknown` rather than
-    // reported as active. Everything else about the report is preserved.
-    assert_eq!(
-        read.update.phase,
-        yi_agent_lifecycle::foreground::ActivityPhase::Unknown,
-        "a reloaded running turn must not read back as live"
-    );
-    assert_eq!(read.update.seq, snapshot.update.seq);
-    assert_eq!(read.update.turn_id, snapshot.update.turn_id);
-    // The projection is a view, not a rewrite: the stored snapshot keeps `running` so it
-    // stays usable as evidence of what the driver actually reported.
-    let connection = Connection::open(&database).unwrap();
-    let stored: String = connection
-        .query_row(
-            "SELECT activity_json FROM foreground_root_state WHERE root_task_id = ?1",
-            params![root.clone()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        stored.contains("\"running\""),
-        "the stored evidence must still say what the driver reported, got {stored}"
-    );
-
-    // Reporting activity is not progress: the report must not start a worker, and it must
-    // not rewrite the objective the conversation was attached with.
-    assert!(
-        starts.lock().unwrap().is_empty(),
-        "an activity report must never start a worker"
-    );
-    let after: (String, String, String) = connection
-        .query_row(
-            "SELECT delivery_json, state_json, active_attempt_id FROM tasks WHERE id = ?1",
-            params![root],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        before, after,
-        "an activity report must not rewrite the conversation's contract or state"
-    );
-}
-
-#[test]
-fn foreground_root_lifecycle_a_superseded_driver_cannot_advance_activity() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the first bind must be accepted");
-    };
-
-    // A superseded driver epoch is the "reconnect and re-bind" answer, distinct from a
-    // stale attempt: a caller has to be able to tell them apart to know what to do next.
-    let mut stale = binding.fence.clone();
-    stale.driver_epoch += 1;
-    let response = send_request(
-        daemon.socket_path(),
-        IpcRequest::SetApplicationRootActivity {
-            driver_capability: binding.driver_capability.clone(),
-            update: yi_agent_lifecycle::foreground::ActivityUpdate {
-                fence: stale,
-                turn_id: None,
-                seq: binding.last_seq + 1,
-                phase: yi_agent_lifecycle::foreground::ActivityPhase::Idle,
-            },
-        },
-    )
-    .unwrap();
-    let IpcResponse::ForegroundFailure(failure) = response else {
-        panic!("a report from a superseded driver must be refused, got {response:?}");
-    };
-    assert_eq!(
-        failure.code,
-        yi_agent_lifecycle::foreground::ForegroundErrorCode::StaleDriver
-    );
-}
-
-#[test]
-fn foreground_root_lifecycle_ordering_keeps_a_late_finish_from_closing_a_newer_turn() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the first bind must be accepted");
-    };
-
-    let report = |seq: u64, turn: Option<&str>, phase| IpcRequest::SetApplicationRootActivity {
-        driver_capability: binding.driver_capability.clone(),
-        update: yi_agent_lifecycle::foreground::ActivityUpdate {
-            fence: binding.fence.clone(),
-            turn_id: turn.map(str::to_owned),
-            seq,
-            phase,
-        },
-    };
-
-    // turn-1 opens.
-    let IpcResponse::ForegroundActivity { .. } = send_request(
-        daemon.socket_path(),
-        report(
-            binding.last_seq + 1,
-            Some("turn-1"),
-            yi_agent_lifecycle::foreground::ActivityPhase::Running,
-        ),
-    )
-    .unwrap() else {
-        panic!("opening a turn is a legal report");
-    };
-
-    // A finish for some other turn, at a *larger* sequence, must not close turn-1. The
-    // sequence only orders reports; it does not let one name another turn.
-    let response = send_request(
-        daemon.socket_path(),
-        report(
-            binding.last_seq + 2,
-            Some("turn-0"),
-            yi_agent_lifecycle::foreground::ActivityPhase::Idle,
-        ),
-    )
-    .unwrap();
-    let IpcResponse::ForegroundFailure(failure) = response else {
-        panic!("a finish naming another turn must be refused, got {response:?}");
-    };
-    assert_eq!(
-        failure.code,
-        yi_agent_lifecycle::foreground::ForegroundErrorCode::InvalidActivity
-    );
-
-    // The matching finish is accepted.
-    let IpcResponse::ForegroundActivity { snapshot } = send_request(
-        daemon.socket_path(),
-        report(
-            binding.last_seq + 3,
-            Some("turn-1"),
-            yi_agent_lifecycle::foreground::ActivityPhase::Idle,
-        ),
-    )
-    .unwrap() else {
-        panic!("the matching finish closes the open turn");
-    };
-    assert_eq!(
-        snapshot.update.phase,
-        yi_agent_lifecycle::foreground::ActivityPhase::Idle
-    );
-
-    // And the conversation continues: a new turn opens after the finish.
-    let IpcResponse::ForegroundActivity { snapshot } = send_request(
-        daemon.socket_path(),
-        report(
-            binding.last_seq + 4,
-            Some("turn-2"),
-            yi_agent_lifecycle::foreground::ActivityPhase::Running,
-        ),
-    )
-    .unwrap() else {
-        panic!("a finished turn makes room for the next one");
-    };
-    assert_eq!(snapshot.update.turn_id.as_deref(), Some("turn-2"));
-}
-
-#[test]
-fn foreground_root_lifecycle_an_authorization_from_another_generation_or_scope_is_refused() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-
-    // A grant minted by a previous daemon generation names authority this process never
-    // installed. Accepting it would let one grant be spent once per generation.
-    let mut other_generation = authorization.clone();
-    other_generation.daemon_instance_id = "a-previous-daemon".into();
-    let response = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization: other_generation,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap();
-    assert!(
-        !matches!(
-            response,
-            IpcResponse::ForegroundDriverBound { .. } | IpcResponse::ForegroundActivity { .. }
-        ),
-        "a grant from another generation must not bind a driver, got {response:?}"
-    );
-
-    // The scope key is what ties an authority to one project. A different one was issued
-    // for a scope nobody decided anything about here.
-    let mut other_scope = authorization;
-    other_scope.scope_key = "another-project".into();
-    let response = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization: other_scope,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap();
-    assert!(
-        matches!(
-            response,
-            IpcResponse::Error { .. } | IpcResponse::ForegroundFailure(_)
-        ),
-        "a grant for another scope must not bind a driver, got {response:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Task 7: stop proofs, freeze and quiescence verification
-// ---------------------------------------------------------------------------
-
-/// One frozen execution, described the way the store names it.
-fn frozen_execution(attempt: &str, task: &str) -> serde_json::Value {
-    json!({
-        "execution_id": format!("Worker:{task}:{attempt}"),
-        "task_id": task,
-        "attempt_id": attempt,
-        "kind": "worker",
-    })
-}
-
-fn stop_evidence(
-    fence: &yi_agent_lifecycle::foreground::ForegroundFence,
-    execution: &serde_json::Value,
-    joined: bool,
-    tools_stopped: bool,
-) -> yi_agent_lifecycle::foreground::StopEvidence {
-    use yi_agent_lifecycle::foreground::{
-        EvidenceSource, ExecutionIdentity, ExecutionKind, StopEvidence,
-    };
-    assert_eq!(execution["kind"], "worker");
-    StopEvidence {
-        evidence_id: format!("evidence:{}", execution["execution_id"].as_str().unwrap()),
-        fence: fence.clone(),
-        execution: ExecutionIdentity {
-            execution_id: execution["execution_id"].as_str().unwrap().to_string(),
-            task_id: execution["task_id"].as_str().unwrap().to_string(),
-            attempt_id: execution["attempt_id"].as_str().unwrap().to_string(),
-            kind: ExecutionKind::Worker,
-        },
-        attempt_id: fence.root.attempt_id.clone(),
-        source: EvidenceSource::Guardian,
-        joined,
-        tools_stopped,
-        process_identity: None,
-    }
-}
-
-#[test]
-fn foreground_root_lifecycle_freeze_closes_the_set_and_refuses_new_admission() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the bind must be accepted");
-    };
-    let coordinator = daemon.coordinator_for_test();
-
-    let impact = coordinator
-        .freeze_foreground_root(&binding.fence.root)
-        .expect("the root can be frozen");
-    assert_eq!(impact.version, 1, "the first freeze mints version 1");
-    assert!(
-        impact.blocked_execution_ids.iter().all(|id| {
-            !binding.fence.root.root_id.is_empty() && id.contains(&binding.fence.root.attempt_id)
-        }),
-        "every blocked entity names the attempt it belongs to: {impact:?}",
-    );
-
-    // A second freeze would replace the set the first one is proving.
-    let error = coordinator
-        .freeze_foreground_root(&binding.fence.root)
-        .expect_err("a second freeze must be refused");
-    assert!(
-        format!("{error:?}").contains("OperationConflict"),
-        "expected an operation conflict, got {error:?}"
-    );
-}
-
-#[test]
-fn foreground_root_lifecycle_quiescence_is_unproven_without_evidence() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the bind must be accepted");
-    };
-    let coordinator = daemon.coordinator_for_test();
-    // Freeze through the repository with a *non-empty* set. The coordinator's own
-    // freeze enumerates live slots, and this fixture has none, so going through the
-    // durable layer is the only way to build the set an execution would produce.
-    let execution = {
-        use yi_agent_lifecycle::foreground::{ExecutionIdentity, ExecutionKind};
-        ExecutionIdentity {
-            execution_id: format!("Worker:task-1:{}", binding.fence.root.attempt_id),
-            task_id: "task-1".to_string(),
-            attempt_id: binding.fence.root.attempt_id.clone(),
-            kind: ExecutionKind::Worker,
-        }
-    };
-    let (_version, frozen) = {
-        let mut repository = coordinator.repository_for_test().unwrap();
-        repository
-            .freeze_foreground_root(
-                &binding.fence,
-                std::slice::from_ref(&execution),
-                "foreground recovery",
-            )
-            .expect("the set can be frozen")
-    };
-    assert_eq!(frozen, vec![execution]);
-
-    // No evidence at all: the frozen set cannot be reported stopped.
-    let error = coordinator
-        .verify_foreground_quiescence(&binding.fence)
-        .expect_err("a freeze without evidence is not quiescent");
-    let text = format!("{error:?}");
-    assert!(text.contains("StopUnproven"), "got {error:?}");
-}
-
-#[test]
-fn foreground_root_lifecycle_a_join_alone_does_not_verify_quiescence() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the bind must be accepted");
-    };
-    let coordinator = daemon.coordinator_for_test();
-    let impact = coordinator
-        .freeze_foreground_root(&binding.fence.root)
-        .expect("the root can be frozen");
-    // The set is whatever the freeze found. With no children registered it may be
-    // empty; in that case there is nothing to prove and the call must succeed, which
-    // is itself worth pinning.
-    if impact.blocked_execution_ids.is_empty() {
-        coordinator
-            .verify_foreground_quiescence(&binding.fence)
-            .expect("an empty frozen set needs no evidence");
-        return;
-    }
-    for id in &impact.blocked_execution_ids {
-        let execution = frozen_execution(&binding.fence.root.attempt_id, "task-1");
-        let evidence = stop_evidence(&binding.fence, &execution, true, false);
-        let stored = coordinator
-            .record_foreground_stop_evidence(&evidence)
-            .expect("the guardian may record what it observed");
-        assert!(stored.joined && !stored.tools_stopped);
-        let _ = id;
-    }
-    let error = coordinator
-        .verify_foreground_quiescence(&binding.fence)
-        .expect_err("a join without stopped tools is not quiescence");
-    assert!(
-        format!("{error:?}").contains("StopUnproven"),
-        "got {error:?}"
-    );
-}
-
-#[test]
-fn foreground_root_lifecycle_two_parties_complete_one_stop_proof() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the bind must be accepted");
-    };
-    let coordinator = daemon.coordinator_for_test();
-    let execution = {
-        use yi_agent_lifecycle::foreground::{ExecutionIdentity, ExecutionKind};
-        ExecutionIdentity {
-            execution_id: format!("Worker:task-1:{}", binding.fence.root.attempt_id),
-            task_id: "task-1".to_string(),
-            attempt_id: binding.fence.root.attempt_id.clone(),
-            kind: ExecutionKind::Worker,
-        }
-    };
-    {
-        let mut repository = coordinator.repository_for_test().unwrap();
-        repository
-            .freeze_foreground_root(
-                &binding.fence,
-                std::slice::from_ref(&execution),
-                "foreground recovery",
-            )
-            .expect("the set can be frozen");
-    }
-
-    // The daemon observed its worker join; the tool groups are the guardian's fact.
-    let mut daemon_side = stop_evidence(
-        &binding.fence,
-        &frozen_execution(&binding.fence.root.attempt_id, "task-1"),
-        true,
-        false,
-    );
-    daemon_side.source = yi_agent_lifecycle::foreground::EvidenceSource::Daemon;
-    let merged = coordinator
-        .record_foreground_stop_evidence(&daemon_side)
-        .expect("the daemon may record a join");
-    assert!(merged.joined && !merged.tools_stopped);
-    assert!(
-        coordinator
-            .verify_foreground_quiescence(&binding.fence)
-            .is_err(),
-        "a join alone must not verify"
-    );
-
-    let mut guardian_side = stop_evidence(
-        &binding.fence,
-        &frozen_execution(&binding.fence.root.attempt_id, "task-1"),
-        false,
-        true,
-    );
-    guardian_side.source = yi_agent_lifecycle::foreground::EvidenceSource::Guardian;
-    let merged = coordinator
-        .record_foreground_stop_evidence(&guardian_side)
-        .expect("the guardian may record stopped tools");
-    assert!(
-        merged.joined && merged.tools_stopped,
-        "the surviving record must carry both facts: {merged:?}"
-    );
-    coordinator
-        .verify_foreground_quiescence(&binding.fence)
-        .expect("both facts together are a stop proof");
-}
-
-#[test]
-fn foreground_root_lifecycle_evidence_for_an_unfrozen_execution_is_refused() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the bind must be accepted");
-    };
-    let coordinator = daemon.coordinator_for_test();
-    let execution = {
-        use yi_agent_lifecycle::foreground::{ExecutionIdentity, ExecutionKind};
-        ExecutionIdentity {
-            execution_id: format!("Worker:task-1:{}", binding.fence.root.attempt_id),
-            task_id: "task-1".to_string(),
-            attempt_id: binding.fence.root.attempt_id.clone(),
-            kind: ExecutionKind::Worker,
-        }
-    };
-    {
-        let mut repository = coordinator.repository_for_test().unwrap();
-        repository
-            .freeze_foreground_root(&binding.fence, &[execution], "foreground recovery")
-            .expect("the set can be frozen");
-    }
-
-    // Evidence naming an execution nobody froze describes something else, so
-    // accepting it would let a caller accumulate proofs for whatever it wants.
-    let stranger = stop_evidence(
-        &binding.fence,
-        &frozen_execution(&binding.fence.root.attempt_id, "task-unknown"),
-        true,
-        true,
-    );
-    let error = coordinator
-        .record_foreground_stop_evidence(&stranger)
-        .expect_err("evidence outside the frozen set must be refused");
-    assert!(
-        format!("{error:?}").contains("StopUnproven"),
-        "got {error:?}"
-    );
-}
-
-#[test]
-fn foreground_root_lifecycle_evidence_survives_a_restart() {
-    // The whole reason evidence is durable: a restart loses the in-memory pending
-    // stops, and "nothing pending" must not read as "everything stopped".
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let root_ref = {
-        let (daemon, _starts) = foreground_daemon(&directory, &database);
-        let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-        let IpcResponse::ForegroundDriverBound { binding } = send_request(
-            daemon.socket_path(),
-            IpcRequest::BindApplicationRootDriver {
-                authorization,
-                operation_id: "bind-1".into(),
-            },
-        )
-        .unwrap() else {
-            panic!("the bind must be accepted");
-        };
-        let coordinator = daemon.coordinator_for_test();
-        let execution = {
-            use yi_agent_lifecycle::foreground::{ExecutionIdentity, ExecutionKind};
-            ExecutionIdentity {
-                execution_id: format!("Worker:task-1:{}", binding.fence.root.attempt_id),
-                task_id: "task-1".to_string(),
-                attempt_id: binding.fence.root.attempt_id.clone(),
-                kind: ExecutionKind::Worker,
-            }
-        };
-        {
-            let mut repository = coordinator.repository_for_test().unwrap();
-            repository
-                .freeze_foreground_root(&binding.fence, &[execution], "foreground recovery")
-                .expect("the set can be frozen");
-        }
-        binding.fence.root.clone()
-    };
-
-    // A fresh daemon on the same database. Its in-memory pending stops are empty, and
-    // the frozen set plus its (absent) evidence must still say "unproven".
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let coordinator = daemon.coordinator_for_test();
-    let attempt: AttemptId = root_ref
-        .attempt_id
-        .parse()
-        .expect("the attempt id round-trips");
-    let root_task: TaskId = root_ref.root_id.parse().expect("the root id is a task");
-    let stored = {
-        let repository = coordinator.repository_for_test().unwrap();
-        repository.frozen_execution_set(&root_task).unwrap()
-    };
-    let (version, frozen) = stored.expect("the freeze survived the restart");
-    assert_eq!(version, 1);
-    assert_eq!(frozen.len(), 1);
-    assert_eq!(frozen[0].attempt_id, attempt.to_string());
-
-    let fence = {
-        let repository = coordinator.repository_for_test().unwrap();
-        let persisted = repository
-            .persisted_foreground_root(&root_task)
-            .unwrap()
-            .expect("the root row survived");
-        yi_agent_lifecycle::foreground::ForegroundFence {
-            root: root_ref.clone(),
-            generation: persisted.owner_client_id.clone().unwrap_or_default(),
-            binding_epoch: persisted.binding_epoch,
-            driver_epoch: persisted.driver_epoch,
-        }
-    };
-    // The generation is a fresh daemon's, so this fence names the wrong generation;
-    // the honest answer is "unproven", never "stopped".
-    assert!(
-        coordinator.verify_foreground_quiescence(&fence).is_err(),
-        "a restarted daemon must not report the old execution stopped"
-    );
-}
-
-#[test]
-fn foreground_root_lifecycle_a_record_that_disagrees_about_its_attempt_is_refused() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, _starts) = foreground_daemon(&directory, &database);
-    let (_session, _root, authorization) = foreground_root_with_authority(&daemon, "app");
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization,
-            operation_id: "bind-1".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the bind must be accepted");
-    };
-    let coordinator = daemon.coordinator_for_test();
-    let execution = {
-        use yi_agent_lifecycle::foreground::{ExecutionIdentity, ExecutionKind};
-        ExecutionIdentity {
-            execution_id: format!("Worker:task-1:{}", binding.fence.root.attempt_id),
-            task_id: "task-1".to_string(),
-            attempt_id: binding.fence.root.attempt_id.clone(),
-            kind: ExecutionKind::Worker,
-        }
-    };
-    {
-        let mut repository = coordinator.repository_for_test().unwrap();
-        repository
-            .freeze_foreground_root(&binding.fence, &[execution], "foreground recovery")
-            .expect("the set can be frozen");
-    }
-
-    // Same execution id, but the record claims another attempt in one of its fields.
-    // Merging that would let a proof for one run license another.
-    let mut confused = stop_evidence(
-        &binding.fence,
-        &frozen_execution(&binding.fence.root.attempt_id, "task-1"),
-        true,
-        true,
-    );
-    confused.attempt_id = "some-other-attempt".to_string();
-    let error = coordinator
-        .record_foreground_stop_evidence(&confused)
-        .expect_err("a self-inconsistent record must be refused");
-    assert!(
-        format!("{error:?}").contains("StaleAttempt"),
-        "got {error:?}"
-    );
-}
-
-/// A recovery over the real socket walks Preparing/Ready then Committed, and the
-/// receipt is readable afterwards.
-///
-/// The wire path is the point: the host talks to the daemon, not to the coordinator,
-/// so an API that only works in-process is not an API. The status read after commit is
-/// what proves the answer to a lost response survives.
-#[test]
-fn foreground_root_lifecycle_recovery_round_trip_on_the_wire() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let (daemon, starts) = foreground_daemon(&directory, &database);
-    let (_session, root_task_id, authorization) = foreground_root_with_authority(&daemon, "app");
-
-    let coordinator = daemon.coordinator_for_test();
-    // The original driver binds first, while business authority is still live: the
-    // fence recovery re-points is the one that driver held.
-    let IpcResponse::ForegroundDriverBound { binding } = send_request(
-        daemon.socket_path(),
-        IpcRequest::BindApplicationRootDriver {
-            authorization: authorization.clone(),
-            operation_id: "pre-recovery-bind".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the original driver binds under business authority");
-    };
-    // A stalled root, imported the way a pre-exemption build would have left it. The
-    // production writer refuses this now, which is exactly why the history needs an
-    // import hook.
-    coordinator
-        .import_stalled_snapshot_for_test(
-            &root_task_id.parse().unwrap(),
-            yi_agent_store::repository::WatchdogEvidence {
-                last_meaningful_event_id: Some(7),
-                last_meaningful_at: chrono::Utc::now(),
-                elapsed_secs: 301,
-                current_wait: None,
-            },
-        )
-        .unwrap();
-    // Recovery authority: the owner is gone, so only a RecoveryOnly install can act.
-    coordinator
-        .install_recovery_authority_for_test(&authorization)
-        .unwrap();
-    let request = yi_agent_lifecycle::foreground::RecoveryRequest {
-        expected: binding.fence.clone(),
-        operation_id: "wire-recovery".into(),
-    };
-
-    let IpcResponse::ForegroundRecovery { status } = send_request(
-        daemon.socket_path(),
-        IpcRequest::PrepareApplicationRootRecovery {
-            authorization: authorization.clone(),
-            request: request.clone(),
-        },
-    )
-    .unwrap() else {
-        panic!("prepare must answer on the wire");
-    };
-    let yi_agent_lifecycle::foreground::RecoveryOperationStatus::Ready(preview) = status else {
-        panic!("the fixture has nothing to stop, so prepare must be ready, got {status:?}");
-    };
-
-    let IpcResponse::ForegroundRecovery { status } = send_request(
-        daemon.socket_path(),
-        IpcRequest::RecoverApplicationRoot {
-            authorization: authorization.clone(),
-            request: request.clone(),
-            confirmation_token: preview
-                .confirmation_token
-                .clone()
-                .expect("a ready preview carries a token"),
-        },
-    )
-    .unwrap() else {
-        panic!("recover must answer on the wire");
-    };
-    let yi_agent_lifecycle::foreground::RecoveryOperationStatus::Committed(result) = status else {
-        panic!("recover must commit, got {status:?}");
-    };
-    assert_eq!(result.operation_id, "wire-recovery");
-
-    // The host lost that answer and asks again. Same receipt, no second attempt.
-    let IpcResponse::ForegroundRecovery { status } = send_request(
-        daemon.socket_path(),
-        IpcRequest::GetApplicationRootRecovery {
-            authorization,
-            root: result.successor.clone(),
-            operation_id: "wire-recovery".into(),
-        },
-    )
-    .unwrap() else {
-        panic!("the status query must answer on the wire");
-    };
-    let yi_agent_lifecycle::foreground::RecoveryOperationStatus::Committed(again) = status else {
-        panic!("a committed operation reads back committed, got {status:?}");
-    };
-    assert_eq!(again, result);
-    assert!(
-        starts.lock().unwrap().is_empty(),
-        "recovery must not start a worker"
-    );
-}
-
-/// A managed daemon on a real socket admits the desktop's *project* attach.
-///
-/// This is the wire-level shape of the desktop failure. Delegation setup begins
-/// with a project attach, whose key is its own idempotency string and therefore
-/// resolves to nothing in the guardian's ledger. Before the request could name
-/// the App run it speaks for, the daemon refused it with `no root authorization
-/// matches this capability` -- and because that is the *first* step, no
-/// conversation root was ever created and `spawn_agent` never reached the tool
-/// list.
-///
-/// Driving the real `Daemon` rather than the coordinator is what makes this an
-/// end-to-end check: the request has to survive the wire (serde), reach `respond`,
-/// and then be judged by the same ledger the guardian feeds.
-#[test]
-fn a_managed_daemon_admits_a_project_attach_over_the_wire_when_it_names_its_client() {
+#[tokio::test]
+async fn a_managed_daemon_admits_a_project_attach_over_the_wire_when_it_names_its_client() {
     let directory = TempDir::new().unwrap();
     let database = directory.path().join("runtime.sqlite");
     let scope = directory.path().to_string_lossy().into_owned();
@@ -7569,8 +6531,8 @@ fn session_spawn_always_available_closed_container_refuses_activation() {
         "a closed container must be refused on the wire, got {response:?}"
     );
 
-    // 拒绝的**种类**只能在协调器边界上看到，而 Task 1 的契约正是这条类型化错误：
-    // 关闭必须报 `SessionDelegation { code: SessionClosed }`，不是笼统的 Supervisor。
+    // 拒绝的**种类**只能在协调器边界上看到：没有 fencing 之后，关闭不再有自己的
+    // `SessionDelegation` 错误类型，而是一条指明会话已关闭的 `Supervisor` 拒绝。
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -7583,16 +6545,13 @@ fn session_spawn_always_available_closed_container_refuses_activation() {
             "must not activate".into(),
         ))
         .expect_err("a closed container must refuse activation");
-    match error {
-        RuntimeCoordinatorError::SessionDelegation { code, reason } => {
-            assert_eq!(
-                code,
-                SessionFailureCode::SessionClosed,
-                "a closed container must refuse with SessionClosed, got {code:?}: {reason}"
-            );
-        }
-        other => panic!("a closed container must be a typed SessionClosed refusal, got {other}"),
-    }
+    let RuntimeCoordinatorError::Supervisor(reason) = error else {
+        panic!("a closed container must be a Supervisor refusal, got {error}");
+    };
+    assert!(
+        reason.contains("is closed"),
+        "the refusal must name the closed session, got {reason}"
+    );
 }
 
 /// S3: an execution root keeps its old refusal. Only containers got the new
@@ -7734,5 +6693,93 @@ fn session_spawn_always_available_paused_container_activates_without_rewriting_h
         read_container_history(&database, &root_task_id),
         paused,
         "activation must not rewrite a paused container's state_json, delivery_json, or attempt"
+    );
+}
+
+/// The tombstone is rebuilt from the row on restart, and the restart does not
+/// clear it.
+///
+/// `hydrate_session_container_closed` only runs when a daemon restarts and a
+/// root is re-attached: it reads `closed` from `session_containers` and repopulates
+/// the supervisor's in-memory `closed_containers` set. The durable `closed = 1`
+/// row surviving a restart is only half the story -- the mailbox refusal reads the
+/// memory-only set, so a supervisor that forgot the close would accept a message
+/// into a conversation that no longer exists. This asserts both halves across a
+/// real socket restart.
+#[test]
+fn a_closed_container_tombstone_survives_a_restart_and_still_refuses_the_mailbox() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let workspace = std::path::PathBuf::from("/tmp/yi-agent-test-project");
+
+    // First daemon: attach the root, then close its container row with raw SQL.
+    let root_task_id = {
+        let (daemon, _starts) = application_root_daemon(&directory, &database);
+        let IpcResponse::ApplicationRootAttached { root_task_id, .. } = send_request(
+            daemon.socket_path(),
+            IpcRequest::AttachApplicationRoot {
+                idempotency_key: "closed-restart".into(),
+                workspace: workspace.clone(),
+                extra_roots: Vec::new(),
+                client_run_id: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected application root attachment");
+        };
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute(
+                "UPDATE session_containers SET closed = 1 WHERE root_task_id = ?1",
+                rusqlite::params![root_task_id],
+            )
+            .unwrap();
+        root_task_id
+    };
+
+    // Restart on the same database and re-attach the same root through a new socket.
+    let (daemon, _starts) = application_root_daemon(&directory, &database);
+    let IpcResponse::ApplicationRootAttached {
+        root_task_id: again,
+        ..
+    } = send_request(
+        daemon.socket_path(),
+        IpcRequest::AttachApplicationRoot {
+            idempotency_key: "closed-restart".into(),
+            workspace,
+            extra_roots: Vec::new(),
+            client_run_id: None,
+        },
+    )
+    .unwrap()
+    else {
+        panic!("expected the restarted attachment");
+    };
+    assert_eq!(again, root_task_id, "the same root must be re-attached");
+
+    // Durably: the restart did not clear the tombstone.
+    let closed: i64 = rusqlite::Connection::open(&database)
+        .unwrap()
+        .query_row(
+            "SELECT closed FROM session_containers WHERE root_task_id = ?1",
+            rusqlite::params![root_task_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(closed, 1, "the restart must not clear the tombstone row");
+
+    // In memory: the mailbox set was rebuilt from the row, so a user message is
+    // refused. This half fails if hydration forgot the close.
+    let response = send_request(
+        daemon.socket_path(),
+        IpcRequest::SendUserMessage {
+            task_id: root_task_id.clone(),
+            message: "are you still there?".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(response, IpcResponse::Error { .. }),
+        "a restarted daemon must not deliver into a closed mailbox, got {response:?}"
     );
 }

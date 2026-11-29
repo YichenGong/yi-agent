@@ -237,7 +237,6 @@ fn foreground_root_lifecycle_authority_messages_round_trip() {
     // receiver's clock says" or make a reply unable to be matched to its request.
     use yi_agent_lifecycle::foreground::{
         AuthorityMessage, AuthorityStamp, BridgeFrame, ForegroundErrorCode, RootAuthorityScope,
-        RootRef,
     };
     let stamp = AuthorityStamp {
         scope_key: "scope".into(),
@@ -298,11 +297,4 @@ fn foreground_root_lifecycle_authority_messages_round_trip() {
         let decoded: BridgeFrame = decode(&frame).unwrap();
         assert_eq!(decoded, message);
     }
-
-    let root = RootRef {
-        session_id: "session".into(),
-        root_id: "root-1".into(),
-        attempt_id: "attempt-1".into(),
-    };
-    assert!(!root.root_id.is_empty());
 }

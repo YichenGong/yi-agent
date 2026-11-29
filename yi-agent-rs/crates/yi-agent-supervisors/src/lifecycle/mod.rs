@@ -21,7 +21,6 @@ pub mod admission;
 pub mod bringup;
 pub mod claim;
 pub mod daemon_ready;
-pub mod foreground_executions;
 pub mod guardian;
 pub mod handover;
 pub mod legacy_evidence;

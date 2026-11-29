@@ -61,16 +61,13 @@ pub use client::{
 };
 pub use daemon::Daemon;
 pub use error::IpcError;
-pub use foreground::{
-    ForegroundBridge, code_of as foreground_failure_code, failure_of as foreground_failure,
-};
+pub use foreground::ForegroundBridge;
 pub use protocol::{
     IpcCancelDelivery, IpcCancelLease, IpcCompletedChildReport, IpcErrorCode, IpcEvent,
     IpcEventPayload, IpcMailboxMessage, IpcPermissionDecision, IpcRequest, IpcResponse,
     IpcSchedule, IpcTask, IpcTaskDetail, IpcTaskSummary, IpcTaskUsage, IpcTraceRow,
-    LIVE_APPLY_VERSION, PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope,
-    SessionHostControlFrame, SessionHostControlRequest, SubscriptionFilters, SubscriptionSnapshot,
-    TraceSnapshot,
+    LIVE_APPLY_VERSION, PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope, SubscriptionFilters,
+    SubscriptionSnapshot, TraceSnapshot,
 };
 pub use subscription::Subscription;
 pub use trace::{TraceSubscription, read_task_trace, subscribe_trace};

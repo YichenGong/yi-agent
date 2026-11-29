@@ -309,7 +309,6 @@ where
             yolo,
             process_manager,
             mcp,
-            sandbox,
             ..
         } = activation.built;
         self.pending_activation
@@ -417,10 +416,6 @@ where
             subagent_rx,
             mcp,
             mcp_workdir,
-            // Resolved from the conversation's own root on the first turn.
-            None,
-            sandbox,
-            Arc::clone(&process_manager),
             side_source,
             // The cold restore already tolerates a degraded attach; this lets a
             // later turn retry it under this conversation's own sandbox baseline

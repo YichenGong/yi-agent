@@ -186,9 +186,6 @@ fn main() -> Result<()> {
         Some(Command::Flags { ref action }) => run_flags(action),
         Some(Command::InternalRuntime { ref action }) => match action {
             InternalRuntimeAction::Identity { json } => run_internal_identity(*json),
-            InternalRuntimeAction::Executor { owner, models } => {
-                run_internal_executor(owner.clone(), models.clone())
-            }
             InternalRuntimeAction::Guardian => run_internal_guardian(),
             InternalRuntimeAction::Daemon => run_internal_daemon(),
         },
@@ -396,34 +393,6 @@ fn run_flags(action: &FlagsAction) -> Result<()> {
     Ok(())
 }
 
-/// Report this executable's static artifact identity.
-///
-/// Reads no configuration, opens no database, and starts nothing: it is what the
-/// packaging pipeline and the bundle-manifest generator ask on a machine where no
-/// runtime exists. `--json` is the machine form; the human form is for debugging
-/// a version mismatch by hand.
-/// Runs one client's worker executor.
-///
-/// Resolves the local runtime configuration the same way every other entry point
-/// does, then hands the inherited descriptor to the executor. No public RPC is
-/// involved, so a local process cannot ask this binary to execute anything.
-fn run_internal_executor(owner: String, models: Option<std::path::PathBuf>) -> Result<()> {
-    // Authorization first, and *before* any configuration read. Taking the
-    // descriptor later would mean a hand-started process had already resolved
-    // this machine's provider and credentials before being refused -- and the
-    // refusal is the actual security boundary, not a courtesy check.
-    let control = managed_runtime::take_executor_control()?;
-    let overrides = yi_agent_runtime::config::ConfigOverrides::default();
-    // This process resolves its own settings source: the daemon that spawned us
-    // may have different overrides or environment, and a shared file path does
-    // not make those shared. Only this process's fixed sources apply here.
-    let (config, binding) = yi_agent_runtime::config::RuntimeConfig::load_lenient_with_binding(
-        &overrides,
-        &yi_agent_runtime::settings::settings_path(),
-    )?;
-    managed_runtime::run_executor_with_control(control, owner, models, config, Some(binding))
-}
-
 /// Serves one runtime as its guardian, resolving the scope from the environment.
 ///
 /// The canonicalisation runs here rather than in the launcher so both sides agree
@@ -483,6 +452,12 @@ fn run_internal_daemon() -> Result<()> {
     managed_runtime::run_managed_daemon(config, Some(binding))
 }
 
+/// Report this executable's static artifact identity.
+///
+/// Reads no configuration, opens no database, and starts nothing: it is what the
+/// packaging pipeline and the bundle-manifest generator ask on a machine where no
+/// runtime exists. `--json` is the machine form; the human form is for debugging
+/// a version mismatch by hand.
 fn run_internal_identity(json: bool) -> Result<()> {
     let executable = std::env::current_exe()?;
     let identity = build_info::artifact_identity(&executable);
@@ -1091,9 +1066,7 @@ pub(crate) fn control_daemon(cli: &Cli, action: DaemonAction) -> Result<()> {
             // settings page, another sidecar) would not reach the queued
             // residents until a restart.
             let mut settings_lease = observe_live_settings_for_daemon(cli);
-            // Shipping host, so container writes must name an open turn: this is
-            // the enforcing constructor, not the bare `start_with_factory`.
-            let daemon = yi_agent_store::ipc::Daemon::start_with_factory_enforcing_session_turns(
+            let daemon = yi_agent_store::ipc::Daemon::start_with_factory(
                 &runtime_dir,
                 &database,
                 build_daemon_worker_factory(
@@ -1391,16 +1364,15 @@ fn attach_headless_runtime(
     // in the project directory, so it would outlive any restart. Retire it so
     // the `start_with_factory` below replaces it with a working one.
     replace_wedged_daemon(&socket_path);
-    let embedded_daemon =
-        match yi_agent_store::ipc::Daemon::start_with_factory_enforcing_session_turns(
-            &runtime_dir,
-            &database,
-            build_daemon_worker_factory(cli, socket_path.clone())?,
-        ) {
-            Ok(daemon) => Some(daemon),
-            Err(yi_agent_store::ipc::IpcError::AlreadyRunning { .. }) => None,
-            Err(error) => anyhow::bail!("could not start subagent runtime: {error}"),
-        };
+    let embedded_daemon = match yi_agent_store::ipc::Daemon::start_with_factory(
+        &runtime_dir,
+        &database,
+        build_daemon_worker_factory(cli, socket_path.clone())?,
+    ) {
+        Ok(daemon) => Some(daemon),
+        Err(yi_agent_store::ipc::IpcError::AlreadyRunning { .. }) => None,
+        Err(error) => anyhow::bail!("could not start subagent runtime: {error}"),
+    };
     let response = yi_agent_store::ipc::send_request(
         &socket_path,
         attach_application_root_request(
@@ -1545,9 +1517,9 @@ struct AttachedTuiRuntime {
     /// The ordered managed start this session came from, when the policy was managed.
     ///
     /// Present means the lease, the root authorization and the spawn channel were all
-    /// taken *before* the attach, in that order, and the session may bind its foreground
-    /// driver on the same lease. `None` is the embedded path, which keeps its historical
-    /// shape: no guardian, so no lease and no authorization to reuse.
+    /// taken *before* the attach, in that order, and the session keeps using that same
+    /// lease. `None` is the embedded path, which keeps its historical shape: no guardian,
+    /// so no lease and no authorization to reuse.
     managed: Option<Box<ManagedTuiStart>>,
 }
 
@@ -1788,7 +1760,7 @@ fn attach_managed_tui_runtime(
     // conversation's root authority, then the attach. Attaching first -- what this path
     // used to do -- asks a managed daemon for a root the guardian never authorized.
     let observer = std::sync::Arc::new(crate::managed_startup::FileTraceObserver::from_env());
-    let pending = match crate::managed_startup::begin_managed_frontend(
+    let mut pending = match crate::managed_startup::begin_managed_frontend(
         crate::managed_startup::ManagedStartRequest {
             cfg: config,
             runtime_dir: runtime_dir.clone(),
@@ -1811,8 +1783,8 @@ fn attach_managed_tui_runtime(
         }
     };
     // The conversation root is built from the authorization the start just obtained, so
-    // the foreground driver binds on that authority instead of asking the guardian for a
-    // second one (and a second client) later.
+    // the attach uses that authority instead of asking the guardian for a second one
+    // (and a second client) later.
     let root = match pending.managed_root(config, thread_key) {
         Ok(root) => root,
         Err(cause) => {
@@ -1821,17 +1793,8 @@ fn attach_managed_tui_runtime(
             return Some(TuiRuntimeSession::unavailable(reason));
         }
     };
-    let mut pending = pending;
-    // The order is the contract: a driver may only bind after a root is attached, and
-    // only a bound driver may be given a channel. Binding proves the driver contract
-    // before the session claims it has one; the returned handle is dropped deliberately
-    // because a driver with no open turn reports nothing, and each turn re-binds with the
-    // same stable operation id -- the pattern the app-server uses per turn.
-    if let Err(refusal) = pending.bind_driver(&root) {
-        let reason = format!("managed runtime: {refusal}");
-        tracing::warn!(stage = ?refusal.stage, cause = %refusal.cause, "{reason}");
-        return Some(TuiRuntimeSession::unavailable(reason));
-    }
+    // The order is the contract: a root may only be given a channel after it is
+    // attached, so the attach above is what the channel is opened against.
     let owner = match pending.open_managed_channel() {
         Ok(owner) => owner,
         Err(refusal) => {
@@ -1932,11 +1895,7 @@ fn attach_tui_runtime(
         }
     };
     let embedded_daemon =
-        match yi_agent_store::ipc::Daemon::start_with_factory_enforcing_session_turns(
-            &runtime_dir,
-            &database,
-            factory,
-        ) {
+        match yi_agent_store::ipc::Daemon::start_with_factory(&runtime_dir, &database, factory) {
             Ok(daemon) => Some(daemon),
             Err(yi_agent_store::ipc::IpcError::AlreadyRunning { .. }) => None,
             Err(error) => {
@@ -2005,119 +1964,6 @@ fn activate_tui_runtime_root(
 ) -> Result<()> {
     yi_agent_subagent::attach::activate_root(socket_path, root, objective)
         .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-/// The `ThreadRoot` a TUI conversation drives its foreground activity through.
-///
-/// A *fixed* binding, because the TUI owns its daemon for the whole session: a
-/// liveness failure must not be repaired behind the conversation's back. It still
-/// carries the runtime directory, which is what lets the guardian be found at all --
-/// without it a managed deployment would silently behave like an embedded one.
-fn build_tui_foreground_root(
-    workdir: &std::path::Path,
-    socket_path: std::path::PathBuf,
-    attached_root: crate::tui::subagents::AttachedRoot,
-    conversation: Option<&str>,
-) -> Arc<yi_agent_subagent::thread_root::ThreadRoot> {
-    let handle = yi_agent_subagent::binding::RuntimeHandle {
-        socket_path,
-        workspace_root: attached_root.workspace.path.clone(),
-        session_id: attached_root.session_id.clone(),
-        task_id: attached_root.task_id.clone(),
-        capability: attached_root.capability.clone(),
-    };
-    let binding = yi_agent_subagent::binding::RuntimeBinding::fixed_in(
-        runtime_directory_for(workdir),
-        handle,
-    );
-    // The root is already attached -- the TUI got it from `attach_tui_runtime` -- so
-    // this must adopt rather than re-attach: a second attach would be a new session
-    // for the same conversation.
-    //
-    // Adopted under the *conversation's* key when the host has one. The attached
-    // root's own session id is minted per attach, so adopting under it would
-    // describe a different container than the one this conversation's turns fence
-    // their writes with.
-    match conversation {
-        Some(thread_id) => {
-            yi_agent_subagent::thread_root::ThreadRoot::adopt(binding, attached_root, thread_id)
-        }
-        None => yi_agent_subagent::thread_root::ThreadRoot::from_handle(binding, attached_root),
-    }
-}
-
-/// The `ThreadRoot` one `run` invocation drives its delegation through.
-///
-/// A managed start already built this conversation's root from the authority the
-/// guardian granted, and that root is the *only* thing the daemon will accept a
-/// container attach for: on a managed runtime the attach key is the brokered
-/// `rootcap1:` capability, which lives in the managed context. Rebuilding a plain
-/// `ThreadRoot` from the attach handle therefore presenters the stable `thread:<id>`
-/// key instead, which the guardian's ledger cannot resolve -- so every delegated turn
-/// failed with the opaque *the daemon did not attach a session container*.
-///
-/// Embedded has no such authority, and the attach handle is all it needs.
-fn foreground_root_for_run(
-    managed_root: Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
-    embedded: impl FnOnce() -> Arc<yi_agent_subagent::thread_root::ThreadRoot>,
-) -> Arc<yi_agent_subagent::thread_root::ThreadRoot> {
-    match managed_root {
-        // Rebuilding a managed conversation's root would attach the same
-        // conversation twice, and under the wrong authority.
-        Some(root) => root,
-        None => embedded(),
-    }
-}
-
-/// Prepares one TUI turn's delegation: the only place a turn is opened for the
-/// interactive host.
-///
-/// A turn is a *turn* fact, not an attach fact, so this runs on every turn:
-/// the previous turn's capability is retired with it, and a new one is prepared
-/// against the same container. What is **not** refreshed per turn is the worker
-/// identity -- the delegation tools never act as a worker, and a second
-/// registration would make one conversation look like two.
-///
-/// Extracted rather than inlined so the per-turn rule is testable without
-/// standing up the whole event loop.
-///
-/// Authority follows the same per-turn rule, and a *refusal* is the interesting
-/// half: an accepted authority (`Managed` / `Embedded`) is kept, because asking
-/// again could only be answered by a different decision than the one this
-/// conversation already runs under. A **recorded refusal** is provisional -- the
-/// guardian may simply have been asked before the shell finished registering its
-/// lease -- so it is re-asked on the next turn. Gating on "no authority at all"
-/// instead would freeze the first answer for the life of the process and leave an
-/// interactive conversation unable to delegate until it restarts.
-fn prepare_tui_turn_delegation(
-    root: Arc<yi_agent_subagent::thread_root::ThreadRoot>,
-    delegation: &mut Option<
-        std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
-    >,
-    identity_directory: &std::path::Path,
-    turn_id: &str,
-    authority: impl FnOnce() -> Option<yi_agent_subagent::thread_root::ForegroundAuthority>,
-) -> yi_agent_subagent::delegation::PreparedTurn {
-    if delegation.is_none() {
-        *delegation = Some(std::sync::Arc::new(std::sync::Mutex::new(
-            yi_agent_subagent::delegation::ThreadDelegation::for_thread(
-                Arc::clone(&root),
-                identity_directory,
-            ),
-        )));
-    }
-    // 锁只包住同步的 prepare：本函数是同步的，guard 不会跨 await。
-    let mut driver = delegation
-        .as_ref()
-        .expect("just built")
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if driver.needs_authority_resolution()
-        && let Some(authority) = authority()
-    {
-        driver.set_authority(authority);
-    }
-    driver.prepare_turn(turn_id)
 }
 
 fn detach_tui_runtime_root(
@@ -2849,10 +2695,6 @@ fn run_headless(
         None => build_headless_setup(&config, naked)?,
     };
     let tools = setup.tools;
-    // The process manager this run's shell/process tools actually use. A turn's
-    // stop proof names whether the groups it started are gone, and this is the only
-    // place that knows -- so it is captured here, next to the tools it belongs to.
-    let process_manager = Arc::clone(&setup.process_manager);
 
     let agent_config =
         yi_agent_runtime::bootstrap::build_agent_config(&config, setup.system_prompt);
@@ -2880,7 +2722,6 @@ fn run_headless(
     }
 
     let rt = tokio::runtime::Runtime::new()?;
-    let headless_runtime_ref = headless_runtime.as_ref();
     let exit_code = rt.block_on(async move {
         let decision_rx = Arc::new(tokio::sync::Mutex::new(decision_rx));
 
@@ -2909,135 +2750,11 @@ fn run_headless(
             .unwrap_or(0);
         let prompt_for_log = prompt_text.clone();
 
-        // The same per-turn delegation the TUI and app-server prepare. `run` is a
-        // single turn, so this happens once -- but it is still a *turn* fact: the
-        // capability lives in this turn's tool set and is retired when the run ends,
-        // which is what stops a slow call from spawning after the process is done.
-        let turn_id_for_delegation = format!("run-turn-{}", uuid::Uuid::new_v4());
-        // 本回合的 slot 要活到收尾：`close_local` 之后，这一回合的工具不再借驱动
-        // 开新回合。它同时也是这回合唯一的能力凭证——宿主不再并行持有一份
-        // `(turn, execution)`，收尾与停止证明都从 slot 取。
-        let mut delegation_slot: Option<std::sync::Arc<yi_agent_subagent::turn_slot::TurnSlot>> =
-            None;
-        // 驱动是一次 `run` 的，但 slot 要把它包进 `Arc<Mutex<_>>` 共享给工具集。
-        let mut delegation: Option<
-            std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
-        > = None;
-        if let Some(runtime) = headless_runtime_ref {
-            // A managed run already holds the root its authority names; rebuilding one
-            // here would re-attach the conversation under the stable `thread:<id>` key,
-            // which a managed daemon's ledger cannot resolve.
-            let managed_root = runtime
-                .managed
-                .as_ref()
-                .and_then(|managed| managed.root.clone());
-            let root = foreground_root_for_run(managed_root, || {
-                build_tui_foreground_root(
-                    &runtime.attached_root.workspace.path,
-                    runtime.socket_path.clone(),
-                    runtime.attached_root.clone(),
-                    session_store.as_ref().map(|store| store.thread_id()),
-                )
-            });
-            let identity_directory = session_store
-                .as_ref()
-                .map(|store| store.session_identity_directory())
-                .unwrap_or_else(|| {
-                    runtime
-                        .attached_root
-                        .workspace
-                        .path
-                        .join(".session-identities")
-                });
-            let mut driver = yi_agent_subagent::delegation::ThreadDelegation::for_thread(
-                Arc::clone(&root),
-                &identity_directory,
-            );
-            // `run` is one invocation, so the guardian is asked here once rather
-            // than per turn. A refusal is recorded verbatim and never downgraded to
-            // the embedded resume secret.
-            //
-            // The host must act *as this frontend*, never register a second one.
-            // A `:Tui` lease named `run-foreground` was created here and released
-            // by nobody: it lives for a full expiry window after `run` exits, so
-            // the guardian still counted a business client and never drained -- the
-            // daemon outlived the last frontend by design violation. Reusing the
-            // invocation's lease keeps one process equal to one client, which is
-            // exactly what "the last frontend leaving stops the runtime" depends on.
-            let foreground_host = runtime
-                .frontend_lease
-                .as_ref()
-                .map(|lease| {
-                    yi_agent_subagent::foreground::ForegroundHost::from_lease(lease.shared())
-                })
-                .or_else(|| {
-                    // Embedded mode has no leased frontend to lend; the guardian
-                    // is not there, so `connect` answers `None` and nothing is
-                    // registered.
-                    let runtime_dir = runtime_directory_for(&runtime.attached_root.workspace.path);
-                    yi_agent_subagent::foreground::ForegroundHost::connect(
-                        &runtime_dir,
-                        yi_agent_lifecycle::types::ClientKind::Tui,
-                        crate::frontend_lease::new_client_run_id("run-foreground"),
-                    )
-                    .ok()
-                    .flatten()
-                });
-            if let Some(host) = foreground_host
-                && let Ok(authority) =
-                    host.authority(&root, &format!("run-delegation:{}", std::process::id()))
-            {
-                driver.set_authority(authority);
-            }
-            let prepared = driver.prepare_turn(&turn_id_for_delegation);
-            delegation = Some(std::sync::Arc::new(std::sync::Mutex::new(driver)));
-
-            let mut registry = (*agent.tools()).clone();
-            let caller = yi_agent_subagent::CallerContext::unbound();
-            caller.bind(agent.session_handle());
-            let controller = yi_agent_tools::SandboxController::new(
-                yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
-                config.sandbox,
-                config.sandbox_promotable,
-            );
-            // `run` 只有一轮，但工具照样持 slot：准备失败只是“这次没建起来”，
-            // 调用时由 slot 再建一次，失败原因随调用返回。
-            let slot = std::sync::Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
-                std::sync::Arc::clone(
-                    delegation
-                        .as_ref()
-                        .expect("the delegation driver was just stored"),
-                ),
-                turn_id_for_delegation.clone(),
-            ));
-            delegation_slot = Some(std::sync::Arc::clone(&slot));
-            // 不在这里额外留一份 `(turn, execution)`：turn 与执行身份都是 slot 的
-            // 私有状态，回合末统一经 `slot.finish` / `slot.execution()` 取，否则
-            // 两份状态一旦不一致，就会出现「关掉的不是记着的那一个」。
-            let failure = yi_agent_subagent::delegation::install_turn_tools(
-                &mut registry,
-                std::sync::Arc::clone(&slot),
-                prepared,
-                controller,
-                session_store
-                    .as_ref()
-                    .map(|store| store.thread_id().to_string()),
-                caller,
-            );
-            if let Some(failure) = failure {
-                eprintln!(
-                    "[yi-agent] 本轮无法委派子 agent ({}): {}",
-                    failure.code(),
-                    failure.reason()
-                );
-            }
-            agent.set_tools_for_next_run(std::sync::Arc::new(registry));
-        }
-        let processes_at_start: Vec<String> = process_manager
-            .list()
-            .into_iter()
-            .map(|process| process.process_id)
-            .collect();
+        // The delegation tools were registered while this agent's tool set was
+        // assembled (`build_headless_root_tools`). One registration, no per-turn
+        // secret: `run` is a single turn, and the tools resolve their root at call
+        // time. A conversation that never attached simply has no such tools, which
+        // is the `--naked` shape.
         // Tracked, not plain: "the execution stopped" must be an observation this
         // process can back up, not a claim made while dropping a stream.
         let tracked = match agent
@@ -3047,28 +2764,9 @@ fn run_headless(
             Ok(tracked) => tracked,
             Err(e) => {
                 eprintln!("error: {e}");
-                // The execution that could not start still has to be retired: it was
-                // registered before the run, so leaving it unsettled would refuse the
-                // next host for a turn that never ran. `joined: false` says exactly
-                // that, and the daemon keeps it as unproven rather than believing a
-                // stop nobody observed.
-                if let (Some(slot), Some(shared)) = (delegation_slot.take(), delegation.as_ref()) {
-                    slot.close_local();
-                    // 锁在下面那个 `.await`（没有）—— 这里全是同步调用，guard 只
-                    // 包住 finish 与 record_stopped，不跨 await。
-                    let mut guard = shared
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let execution = slot.execution();
-                    slot.finish(&mut guard);
-                    if let Some(execution) = execution {
-                        let _ = guard.record_stopped(&execution, false, false);
-                    }
-                }
                 return 1;
             }
         };
-        let mut run_control = Some(tracked.control);
         let stream = tracked.events;
 
         let mut turn_log = crate::turn_log::TurnLog::new(session_store.as_ref().map(|s| {
@@ -3086,48 +2784,10 @@ fn run_headless(
         let code =
             drain_with_signals(stream, &mut out, &mut err, json, &agent, &mut turn_log).await;
 
-        // Retire this run's execution on every path, in the order that matters: the
-        // turn closes locally first (so a tool that outlived the drain cannot
-        // write), then the stop is reported with what this process observed -- the
-        // run was joined, and the process groups it started are gone. Reporting a
-        // `false` is legitimate: the daemon then keeps the execution unproven rather
-        // than believing a stop nobody saw.
-        // 先本地封回合：从这里起，这一回合的工具不再发出任何写入。
-        if let Some(slot) = delegation_slot.take() {
-            slot.close_local();
-            if let Some(shared) = delegation.as_ref() {
-                let joined = match run_control.as_mut() {
-                    Some(control) => control
-                        .stop_and_join(std::time::Duration::from_secs(2))
-                        .await
-                        .is_ok(),
-                    None => false,
-                };
-                let tools_stopped = process_manager.list().iter().all(|process| {
-                    if processes_at_start.contains(&process.process_id) {
-                        return true;
-                    }
-                    matches!(
-                        process.status,
-                        yi_agent_tools::ProcessStatus::Exited { .. }
-                            | yi_agent_tools::ProcessStatus::Killed
-                            | yi_agent_tools::ProcessStatus::FailedToStart { .. }
-                    )
-                });
-                // 锁在 `.await` 之后才取：guard 不能跨 await。执行身份也从 slot 取，
-                // 与 `finish` 看的是同一个 turn。
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let execution = slot.execution();
-                slot.finish(&mut guard);
-                if let Some(execution) = execution
-                    && let Err(error) = guard.record_stopped(&execution, joined, tools_stopped)
-                {
-                    eprintln!("[yi-agent] 本轮已结束，但停止状态未能上报: {error}");
-                }
-            }
-        }
+        // The run's control owns its task tree, and dropping it cancels the run, so
+        // it has to outlive the drain. Nothing is retired afterwards: there is no
+        // turn record to close any more.
+        let _run_control = tracked.control;
 
         // 落盘。与 TUI 一样挂在 stream 结束上而不是 `Done`：取消路径不发 Done。
         if let Some(store) = session_store.as_ref() {
@@ -3791,35 +3451,7 @@ fn run_tui_agent(
         let driver = tokio::spawn(async move {
             let mut root_activated = false;
             let mut lease_lost_reported = false;
-            // The foreground driver for this conversation, once the runtime has
-            // authorized one. `None` is the honest state for an embedded runtime, a
-            // build without the contract, or a guardian that refused -- in all three
-            // the turn simply runs with legacy semantics.
-            let mut foreground: Option<yi_agent_subagent::foreground::ForegroundTurn> = None;
-            // Kept apart from `current_runtime` because the driver holds it across
-            // turns and must not be rebuilt when the agent is.
-            let mut foreground_root: Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>> = None;
-            // One lease for this process, not one per conversation: the control channel
-            // accounts for *clients*, and a lease per thread would look like several
-            // frontends and keep the runtime alive after the window closed.
-            let foreground_host = std::sync::Arc::new(std::sync::Mutex::new(
-                None::<yi_agent_subagent::foreground::ForegroundHost>,
-            ));
             let mut current_runtime: Option<TuiRuntimeSession> = None;
-            // Per-turn delegation for this conversation.
-            //
-            // Its root is the *conversation's* container (`thread:<id>`), not the
-            // project root the TUI attached for display: a turn's fence and the
-            // parent a spawn is written under have to be the same task, or the
-            // daemon refuses the write as `authority_denied`.
-            //
-            // Re-decided every turn on purpose: activation is a once-per-conversation
-            // fact about the runtime, while delegation is a fact about *this* turn.
-            // Nothing is inherited, so a turn that could not prepare cannot leave a
-            // hook for the next one.
-            let mut delegation: Option<
-                std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
-            > = None;
             // 跨轮存活：committed 累计要连续，重建会把用量断在每轮边界上。
             // 跨轮存活：committed 累计要连续，重建会把用量断在每轮边界上。
             let mut turn_log = crate::turn_log::TurnLog::new(session_store_for_driver.as_ref().map(
@@ -3889,14 +3521,6 @@ fn run_tui_agent(
                         supervisor,
                         managed,
                     } = *attached;
-                    // Captured before the fields are consumed by the
-                    // tooling rebuild below: the foreground root needs
-                    // the same socket and root triple the tools were
-                    // handed.
-                    let socket_path_for_foreground = socket_path.clone();
-                    let attached_root_for_foreground = attached_root.clone();
-                    let runtime_workdir_for_foreground =
-                        attached_root.workspace.path.clone();
                     if let Some(daemon) = &embedded_daemon {
                         tracing::info!("embedded subagent runtime started for TUI");
                         // A started daemon may have swept orphaned
@@ -4019,16 +3643,6 @@ fn run_tui_agent(
                                     .expect("frontend lease mutex poisoned") =
                                     Some(lease);
                             }
-                            // On the managed path the root was built from
-                            // the authorization the start already holds, so
-                            // the foreground driver binds on that authority
-                            // rather than asking for a second one. The
-                            // embedded path keeps building a root from the
-                            // attached handle, exactly as before.
-                            let managed_root =
-                                managed.as_ref().map(|start| {
-                                    Arc::clone(&start.root)
-                                });
                             current_runtime =
                                 Some(TuiRuntimeSession::Attached(Box::new(
                                     AttachedTuiRuntime {
@@ -4040,29 +3654,6 @@ fn run_tui_agent(
                                     },
                                 )));
                             root_activated = false;
-                            // A managed start already built this
-                            // conversation's root from the authority it
-                            // obtained, so use that one: rebuilding it here
-                            // would attach the same conversation twice.
-                            foreground_root = Some(match managed_root {
-                                Some(root) => root,
-                                // Embedded: the runtime is attached, so
-                                // this conversation now has a root a host
-                                // could drive. Whether it *may* is the
-                                // guardian's answer, asked on the first
-                                // turn (the authorization carries the
-                                // objective's operation, which does not
-                                // exist yet).
-                                None => build_tui_foreground_root(
-                                    &runtime_workdir_for_foreground,
-                                    socket_path_for_foreground.clone(),
-                                    attached_root_for_foreground.clone(),
-                                    session_store_for_driver
-                                        .as_ref()
-                                        .map(|store| store.thread_id()),
-                                ),
-                            });
-                            foreground = None;
                         }
                         Err(error) => {
                             // The rebuild failed, so nothing here
@@ -4382,41 +3973,6 @@ fn run_tui_agent(
                                 }
                             }
                         }
-                        DriverControl::RecoverRoot(action) => {
-                            // Recovery runs here, in the task that holds the lease and
-                            // the binding fence. The slash handler cannot: it is
-                            // synchronous and sees neither, so a recovery it attempted
-                            // would have to invent the fence -- which is exactly the
-                            // caller-supplied id this design refuses.
-                            let outcome = match (foreground_host.lock(), foreground.as_ref()) {
-                                (Ok(host), Some(turn)) => match host.as_ref() {
-                                    Some(host) => host
-                                        .recover(&turn.binding().fence, &action)
-                                        .map_err(|error| error.to_string()),
-                                    None => Err(
-                                        "this runtime serves no foreground contract for this conversation"
-                                            .to_string(),
-                                    ),
-                                },
-                                // No open turn means nothing is known to be current:
-                                // a fence built from a guess would describe an attempt
-                                // nobody verified, and the daemon would refuse it
-                                // anyway. Say so instead of asking.
-                                _ => Err(
-                                    "no foreground binding is open for this conversation; start a turn first"
-                                        .to_string(),
-                                ),
-                            };
-                            let text = describe_recovery(&action, outcome);
-                            if let Some(hint) = text {
-                                let _ = agent_tx
-                                    .send(yi_agent_core::AgentEvent::Notice {
-                                        level: yi_agent_core::NoticeLevel::Info,
-                                        text: hint,
-                                    })
-                                    .await;
-                            }
-                        }
                         DriverControl::SetReasoningEffort(effort) => {
                             // `effort` 已由 TUI 按七档白名单校验；`None` = 清
                             // 覆盖，回落当前条目默认（`apply_selection` 写回的
@@ -4500,177 +4056,11 @@ fn run_tui_agent(
                     }
                 }
 
-                // Foreground activity is opened for this turn before any work runs,
-                // and closed on every exit path below. A failure here is a diagnostic,
-                // never a reason to abort: activity describes the conversation, it does
-                // not control it.
-                if let Some(root) = foreground_root.as_ref() {
-                    let mut host_slot = foreground_host
-                        .lock()
-                        .expect("foreground host mutex poisoned");
-                    if host_slot.is_none() {
-                        // A managed start already holds the one lease this process may
-                        // have. Registering a second `tui-foreground` client here would
-                        // make the guardian count one terminal twice, and its reclaim
-                        // would then target work the other lease still owns; so the
-                        // managed arm drives the foreground on the startup lease.
-                        //
-                        // A missing lease is normal on the embedded path and means the
-                        // conversation keeps legacy semantics.
-                        let managed_lease = match current_runtime.as_ref() {
-                            Some(TuiRuntimeSession::Attached(attached)) => attached
-                                .managed
-                                .as_ref()
-                                .map(|start| start.admitted.lease.shared()),
-                            _ => None,
-                        };
-                        match managed_lease {
-                            Some(lease) => {
-                                *host_slot = Some(
-                                    yi_agent_subagent::foreground::ForegroundHost::from_lease(lease),
-                                );
-                            }
-                            None => {
-                                if let Ok(Some(host)) = yi_agent_subagent::foreground::ForegroundHost::connect(
-                                    &runtime_directory_for(&driver_workdir),
-                                    yi_agent_lifecycle::types::ClientKind::Tui,
-                                    crate::frontend_lease::new_client_run_id("tui-foreground"),
-                                ) {
-                                    *host_slot = Some(host);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(host) = host_slot.as_ref() {
-                        let turn_id = format!("tui-turn-{}", uuid::Uuid::new_v4());
-                        match host.begin(root, &format!("tui-bind-{}", std::process::id()), &turn_id)
-                        {
-                            Ok(Some(turn)) => foreground = Some(turn),
-                            Ok(None) => foreground = None,
-                            Err(cause) => {
-                                tracing::warn!(%cause, "foreground activity unavailable");
-                                foreground = None;
-                            }
-                        }
-                    }
-                }
-
-                // Delegation for this turn, decided here and only here.
-                //
-                // Order matters: prepare the container binding, open the turn, and
-                // only then hand the tools back a capability. A turn that could not
-                // prepare still runs (the conversation must stay usable) but ends up
-                // with *no* delegation tools -- the legacy instances installed at
-                // attach time are stripped either way, so nothing keeps answering
-                // `spawn_agent` after its own turn closed.
-                let turn_id_for_delegation = format!("tui-turn-{}", uuid::Uuid::new_v4());
-                // 本回合的 slot 也从这一块里带出来：它要活到收尾，`close_local`
-                // 之后这一回合的工具不再借共享驱动开新回合。
-                // 本回合的 slot 是唯一的能力凭证：turn 与执行身份都是它的私有状态，
-                // 收尾从它取，宿主不再并行维护一份。
-                let (tool_registry, delegation_failure, mut delegation_slot) = {
-                    let mut registry = (*current_tools).clone();
-                    let prepared = match foreground_root.as_ref() {
-                        Some(root) => {
-                            // The store owns where this credential lives: a fork
-                            // copies the transcripts root, so the secret must sit
-                            // outside it and only this one place may decide that.
-                            let identity_directory = session_store_for_driver
-                                .as_ref()
-                                .map(|store| store.session_identity_directory())
-                                .unwrap_or_else(|| driver_workdir.join(".session-identities"));
-                            prepare_tui_turn_delegation(
-                                Arc::clone(root),
-                                &mut delegation,
-                                &identity_directory,
-                                &turn_id_for_delegation,
-                                // Asked once: it is a property of the host's lease, not
-                                // of the turn. A refusal is recorded verbatim and later
-                                // turns report it instead of quietly falling back to the
-                                // secret.
-                                || {
-                                    let slot = foreground_host.lock().ok()?;
-                                    let host = slot.as_ref()?;
-                                    host.authority(
-                                        root,
-                                        &format!("tui-delegation:{}", std::process::id()),
-                                    )
-                                    .ok()
-                                },
-                            )
-                        }
-                        // No root or no store: this conversation cannot delegate. The
-                        // tools are still stripped below, so nothing keeps answering
-                        // `spawn_agent` from a stale assembly.
-                        _ => yi_agent_subagent::delegation::PreparedTurn::NotReady(
-                            yi_agent_subagent::delegation::DelegationFailure::Unavailable(
-                                "this conversation has no delegation root".to_string(),
-                            ),
-                        ),
-                    };
-                    let caller = caller_for_attach.clone();
-                    caller.bind(agent.session_handle());
-                    let delegation_controller = yi_agent_tools::SandboxController::new(
-                        yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
-                        config.sandbox,
-                        config.sandbox_promotable,
-                    );
-                    // 本回合的 slot：驱动跨回合，slot 不跨。准备失败只是把 slot
-                    // 留空，工具照样装——能不能派由 daemon 在每次写入时判定。
-                    let slot = delegation.as_ref().map(|shared| {
-                        std::sync::Arc::new(yi_agent_subagent::turn_slot::TurnSlot::new(
-                            std::sync::Arc::clone(shared),
-                            turn_id_for_delegation.clone(),
-                        ))
-                    });
-                    // 不额外留 `(turn, execution)`：turn 与执行身份都是 slot 的私有
-                    // 状态，收尾统一经 `slot.finish` / `slot.execution()` 取。
-                    let failure = match slot.as_ref() {
-                        Some(slot) => yi_agent_subagent::delegation::install_turn_tools(
-                            &mut registry,
-                            std::sync::Arc::clone(slot),
-                            prepared,
-                            delegation_controller,
-                            session_store_for_driver
-                                .as_ref()
-                                .map(|store| store.thread_id().to_string()),
-                            caller,
-                        ),
-                        None => {
-                            // 没有驱动就没有 slot，不能凭空造一个。但装配期注册的
-                            // 旧实例仍要摘掉：它们不带回合，只会在 daemon 那边被
-                            // 拒，留下它们就还是「工具在、但永远失败」的旧形状。
-                            yi_agent_subagent::delegation::strip_turn_tools(&mut registry, &prepared)
-                        }
-                    };
-                    (registry, failure, slot)
-                };
-                if let Some(failure) = &delegation_failure {
-                    // A visible fact, not a silent gap: the model may still try to
-                    // delegate, so the reason is what tells the user why it cannot.
-                    tracing::warn!(
-                        code = %failure.code(),
-                        reason = %failure.reason(),
-                        "delegation unavailable for this turn"
-                    );
-                    let _ = agent_tx
-                        .send(yi_agent_core::AgentEvent::Notice {
-                            level: yi_agent_core::NoticeLevel::Warn,
-                            text: format!("本轮无法委派子 agent: {}", failure.reason()),
-                        })
-                        .await;
-                }
-                agent.set_tools_for_next_run(std::sync::Arc::new(tool_registry));
-
-                // The process groups already alive when this turn starts. Anything
-                // this turn adds and still leaves running at exit is *not* proven
-                // stopped, and the daemon must be told so.
-                let processes_at_start: Vec<String> = process_manager_for_driver
-                    .list()
-                    .into_iter()
-                    .map(|process| process.process_id)
-                    .collect();
-
+                // Delegation is not decided here. Its tools were registered when
+                // this conversation's root was attached (`build_tui_root_tools`), and
+                // each call resolves the live root. A conversation with no root simply
+                // never got them -- the `--naked` shape -- so a turn has nothing to
+                // install or strip.
                 // 每轮开始前检查磁盘上的 MCP 配置是否被改过(用户手动编辑、
                 // 或上一个进程写盘)。只探变化的 server,缓存命中则秒过。
                 //
@@ -4833,88 +4223,10 @@ fn run_tui_agent(
                         }
                     }
                 }
-                // Close the turn on every path -- success, provider error and
-                // cancellation all reach here, which is why this is not inside any one
-                // of them. A turn left open would make the next one look like a second
-                // statement about a turn that never ended.
-                if let Some(mut turn) = foreground.take() {
-                    turn.finish();
-                }
-                // Retirement runs on every path, and the order inside it is the point:
-                //
-                // 1. the turn closes **locally first**, so a tool that outlived the run
-                //    cannot write even if the daemon never answers;
-                // 2. the execution is retired with evidence this driver actually
-                //    observed -- the run was joined, and the process groups it started
-                //    are gone.
-                //
-                // A `false` is not papered over: the daemon then keeps the execution
-                // unsettled and refuses the next driver, which is the correct answer
-                // for "a process may still be writing".
-                // 先本地封回合：从这里起，这一回合的工具不再发出任何写入。
-                if let Some(slot) = delegation_slot.take() {
-                    slot.close_local();
-                    if let Some(shared) = delegation.as_ref() {
-                        let joined = match run_control.as_mut() {
-                            Some(control) => control
-                                .stop_and_join(std::time::Duration::from_secs(2))
-                                .await
-                                .is_ok(),
-                            // The run never started, so no control exists and no join
-                            // can be claimed: `true` would describe a task that was
-                            // never made.
-                            None => false,
-                        };
-                        let tools_stopped = process_manager_for_driver
-                            .list()
-                            .iter()
-                            .all(|process| {
-                                if processes_at_start.contains(&process.process_id) {
-                                    return true;
-                                }
-                                matches!(
-                                    process.status,
-                                    yi_agent_tools::ProcessStatus::Exited { .. }
-                                        | yi_agent_tools::ProcessStatus::Killed
-                                        | yi_agent_tools::ProcessStatus::FailedToStart { .. }
-                                )
-                            });
-                        // 锁只包住这几步同步调用，`guard` 在下面那个 `.await` 之前
-                        // 就已经释放（块表达式只交出一个 `Result`）。执行身份从
-                        // slot 取，与 `finish` 看的是同一个 turn。
-                        let stopped = {
-                            let mut guard = shared
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let execution = slot.execution();
-                            slot.finish(&mut guard);
-                            match execution {
-                                Some(execution) => {
-                                    guard.record_stopped(&execution, joined, tools_stopped).err()
-                                }
-                                None => None,
-                            }
-                        };
-                        if let Some(error) = stopped {
-                            // Never silent: an unrecorded stop is the difference
-                            // between "the next turn works" and "the next turn is
-                            // refused as StopUnproven".
-                            tracing::warn!(
-                                turn_id = %slot.turn_id(),
-                                %error,
-                                "the turn closed but its execution stop was not recorded"
-                            );
-                            let _ = agent_tx
-                                .send(yi_agent_core::AgentEvent::Notice {
-                                    level: yi_agent_core::NoticeLevel::Warn,
-                                    text: format!(
-                                        "本轮已结束，但停止状态未能上报给 daemon: {error}"
-                                    ),
-                                })
-                                .await;
-                        }
-                    }
-                }
+                // The run's control owns its task tree and cancels the run when it is
+                // dropped, so it is held until here. Nothing retires a turn any more:
+                // the turn ended when its stream did.
+                drop(run_control.take());
                 is_running_clone.store(false, std::sync::atomic::Ordering::SeqCst);
 
                 // If the runtime stopped counting this session as present, say so
@@ -5094,90 +4406,6 @@ pub(crate) enum DriverControl {
     /// then rebuild the agent. Backs `/mcp reload`: the user may have edited the
     /// file themselves, so this cannot rely on `mcp/set` having been called.
     McpReload,
-    /// Run one foreground-root recovery action on this host's own lease.
-    ///
-    /// Carried over the control channel rather than executed by the dispatch itself
-    /// because the lease and the binding fence live inside this driver task: a
-    /// synchronous slash handler can reach neither, and a recovery it ran would have
-    /// to invent one. The token is not accepted from the slash command line for the
-    /// same reason it never enters argv -- shell history and transcripts keep it.
-    RecoverRoot(yi_agent_subagent::foreground::RecoveryAction),
-}
-
-/// Renders one recovery outcome for the transcript line.
-///
-/// Only `Committed` reads as success. `Preparing`, `Blocked` and `NeedsPreview` are
-/// explicitly *not* it: reporting "recovered" for a blocked preparation would tell the
-/// user work had been repaired while the daemon still refuses to confirm it.
-///
-/// The wording never carries a token or a capability. The preview's token is held in
-/// the confirming component's memory; a transcript line that echoed it would put a
-/// secret into the log the user later shares.
-fn describe_recovery(
-    action: &yi_agent_subagent::foreground::RecoveryAction,
-    outcome: Result<yi_agent_subagent::foreground::RecoveryOutcome, String>,
-) -> Option<String> {
-    use yi_agent_lifecycle::foreground::RecoveryOperationStatus;
-    use yi_agent_subagent::foreground::{RecoveryAction, RecoveryOutcome};
-
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(reason) => return Some(format!("恢复请求未完成：{reason}")),
-    };
-    Some(match (action, outcome) {
-        (RecoveryAction::Inspect, RecoveryOutcome::Impact(impact)) => {
-            let blocked = if impact.blocked_execution_ids.is_empty() {
-                "无".to_string()
-            } else {
-                impact.blocked_execution_ids.join("、")
-            };
-            format!(
-                "恢复影响（{root}/{attempt}）：原因 {reason}；将停止 {} 个执行；未能证明停止：{blocked}。确认前不会停止任何工作。",
-                impact.stopped_execution_ids.len(),
-                root = impact.root.root_id,
-                attempt = impact.root.attempt_id,
-                reason = impact.reason,
-            )
-        }
-        (RecoveryAction::Prepare { operation_id }, RecoveryOutcome::Status(status))
-        | (RecoveryAction::Confirm { operation_id }, RecoveryOutcome::Status(status)) => {
-            match status {
-                RecoveryOperationStatus::Preparing => {
-                    format!("恢复 {operation_id} 正在停止旧执行…")
-                }
-                RecoveryOperationStatus::NeedsPreview => {
-                    format!("恢复 {operation_id}：运行时已重启，需要重新准备（停止事实仍保留）")
-                }
-                RecoveryOperationStatus::Blocked(impact) => format!(
-                    "恢复 {operation_id} 无法确认：仍有执行未能证明停止（{}）",
-                    impact.blocked_execution_ids.join("、")
-                ),
-                RecoveryOperationStatus::Ready(preview) => format!(
-                    "恢复 {operation_id} 已准备就绪：旧执行已停止，可用 `/recover-root confirm {operation_id}` 确认；有效期至 {}",
-                    preview.expires_at.as_deref().unwrap_or("未给出")
-                ),
-                RecoveryOperationStatus::Committed(result) => format!(
-                    "已完成恢复：{operation_id}，新 attempt {}",
-                    result.successor.attempt_id
-                ),
-            }
-        }
-        (RecoveryAction::Operation { operation_id }, RecoveryOutcome::Operation(status)) => {
-            match status {
-                None => format!("运行时没有恢复操作 {operation_id} 的记录"),
-                Some(status) => describe_recovery(
-                    &RecoveryAction::Prepare {
-                        operation_id: operation_id.clone(),
-                    },
-                    Ok(RecoveryOutcome::Status(status)),
-                )
-                .unwrap_or_default(),
-            }
-        }
-        // The action and the answer are produced together by one call, so a mismatch
-        // is a programming error rather than something a user can reach.
-        _ => "恢复请求与结果类型不匹配".to_string(),
-    })
 }
 
 /// 把 `/compact` 的三种结果映射成 driver 回给 TUI 的事件。
@@ -5247,124 +4475,39 @@ mod tests {
         }
     }
 
-    /// TUI 每轮都换 turn，但不换 worker 身份。
+    /// Both CLI hosts register the delegation tools once, when the root is
+    /// attached, and never swap the tool set mid-session.
     ///
-    /// 两个层面必须分开：turn 是**回合**事实（这轮的写权限随本轮结束而失效），
-    /// worker 是**会话**事实（一个会话只有一个容器，不该因为换了轮次就多出一个）。
-    /// 把它们混在一起的旧写法只在 attach 时装一次工具，于是第二轮要么沿用上一轮
-    /// 已关闭的 turn（写不进去），要么把同一会话注册成第二个 worker。
-    ///
-    /// 这条用例跑真实 daemon：两轮都准备成功、拿到的是**不同**的 turn、且执行
-    /// 身份始终是本会话的容器任务、种类恒为 driver（不是 worker）。
+    /// There is no per-turn capability to install or strip any more, so the two
+    /// rules this replaces -- "every turn installs", "a failed prepare still
+    /// installs" -- have nothing left to assert. What must stay true is that each
+    /// host builds its tools through the attached-root registrar and that no host
+    /// reaches for a turn-scoped install.
     #[test]
-    fn session_delegation_lifecycle_tui_entry_refreshes_turn_not_worker_identity() {
-        let repo = tempfile::TempDir::new().unwrap();
-        let runtime = tempfile::TempDir::new().unwrap();
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(repo.path())
-            .status()
-            .expect("git init");
-        std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.email=t@example.com",
-                "-c",
-                "user.name=T",
-                "commit",
-                "--allow-empty",
-                "-q",
-                "-m",
-                "init",
-            ])
-            .current_dir(repo.path())
-            .status()
-            .expect("git commit");
-
-        let mut cfg = test_config();
-        cfg.workdir = repo.path().to_path_buf();
-        let models = repo.path().join("models.json");
-        let attached = yi_agent_subagent::attach::attach_project_runtime(
-            &cfg,
-            runtime.path().to_path_buf(),
-            &models,
-        )
-        .expect("a clean git repo attaches");
-        let root = build_tui_foreground_root(
-            repo.path(),
-            attached.socket_path.clone(),
-            attached.attached_root.clone(),
-            Some("thread-tui"),
+    fn both_cli_hosts_register_delegation_tools_at_assembly() {
+        let cli = include_str!("main.rs");
+        let registrations = cli
+            .matches("crate::tui::subagents::register_attached_root_tools(")
+            .count();
+        assert!(
+            registrations >= 2,
+            "both the TUI and `run` paths must register through the attached-root \
+             registrar, found {registrations}"
         );
-
-        let mut delegation: Option<
-            std::sync::Arc<std::sync::Mutex<yi_agent_subagent::delegation::ThreadDelegation>>,
-        > = None;
-        let identities = repo.path().join(".session-identities");
-
-        let first = prepare_tui_turn_delegation(
-            Arc::clone(&root),
-            &mut delegation,
-            &identities,
-            "tui-turn-1",
-            || None,
-        );
-        let yi_agent_subagent::delegation::PreparedTurn::Ready {
-            turn: first_turn,
-            execution: first_execution,
-        } = first
-        else {
-            panic!("the first TUI turn must prepare");
-        };
-        // 第二轮：同一个 driver、同一个容器，换的是 turn。
-        let second = prepare_tui_turn_delegation(
-            Arc::clone(&root),
-            &mut delegation,
-            &identities,
-            "tui-turn-2",
-            || None,
-        );
-        // A turn fences its writes against the **container** task, which is a
-        // different task from the application root the host attached through.
-        // Asserting they differ is what pins "acts as the container" rather than
-        // "acts as whatever the attach handed back".
-        let application_root = delegation
-            .as_ref()
-            .expect("the prepares built the driver")
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .root()
-            .root_task_id()
-            .expect("the application root is attached");
-        match second {
-            yi_agent_subagent::delegation::PreparedTurn::Ready { turn, execution } => {
-                assert_ne!(
-                    first_turn.context().turn_id,
-                    turn.context().turn_id,
-                    "each turn must carry its own turn id, not borrow the previous one"
-                );
-                assert_ne!(
-                    first_execution.execution_id, execution.execution_id,
-                    "each turn registers its own execution"
-                );
-                assert_eq!(
-                    first_execution.task_id, execution.task_id,
-                    "both turns belong to one container: the worker identity must not change"
-                );
-                assert_ne!(
-                    execution.task_id, application_root,
-                    "a turn must act as the conversation's container, not as the \
-                     application root the attach minted"
-                );
-                assert_eq!(
-                    execution.kind,
-                    yi_agent_lifecycle::foreground::ExecutionKind::Driver,
-                    "a foreground turn is a driver, never a worker"
-                );
-            }
-            yi_agent_subagent::delegation::PreparedTurn::NotReady(failure) => {
-                panic!("the second TUI turn must prepare: {failure:?}")
-            }
+        for needle in ["fn build_tui_root_tools(", "fn build_headless_root_tools("] {
+            assert!(cli.contains(needle), "entry point missing: {needle}");
+        }
+        for gone in [
+            concat!("yi_agent_subagent::delegation", "::install_turn_tools"),
+            concat!("yi_agent_subagent::delegation", "::strip_turn_tools"),
+            concat!("yi_agent_subagent::", "turn_slot::TurnSlot"),
+            concat!("fn prepare_tui_turn", "_delegation"),
+            concat!("agent.set_tools", "_for_next_run"),
+        ] {
+            assert!(
+                !cli.contains(gone),
+                "turn-scoped delegation must be gone from the CLI, still found: {gone}"
+            );
         }
     }
 
@@ -8204,145 +7347,6 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(seen, vec![a, b]);
     }
-    /// The TUI's foreground root must keep the two things the guardian path needs.
-    ///
-    /// A fixed binding deliberately has no repair plan, so the runtime directory is the
-    /// *only* thing that can tell a managed TUI where its guardian is. Dropping it
-    /// would make a managed deployment behave like an embedded one, silently, with no
-    /// error to notice -- which is exactly the kind of regression a test has to pin.
-    #[test]
-    fn tui_foreground_root_carries_its_runtime_directory_and_root_triple() {
-        let workdir = std::path::Path::new("/tmp/tui-foreground-project");
-        let socket = std::path::PathBuf::from("/tmp/tui-foreground-project/rt/runtime.sock");
-        let root = build_tui_foreground_root(
-            workdir,
-            socket.clone(),
-            crate::tui::subagents::AttachedRoot {
-                session_id: "session-1".into(),
-                task_id: "root-1".into(),
-                capability: "cap-1".into(),
-                workspace: yi_agent_core::subagent::worker::WorkerWorkspace {
-                    lease_id: yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
-                    repository_root: std::path::PathBuf::from("/tmp/tui-foreground-project"),
-                    path: std::path::PathBuf::from("/tmp/tui-foreground-project"),
-                    branch: String::new(),
-                    parent_branch: String::new(),
-                    base_commit: String::new(),
-                },
-            },
-            None,
-        );
-
-        assert_eq!(
-            root.thread_id(),
-            "session-1",
-            "the conversation, not the root task, is what keys a foreground root"
-        );
-        assert_eq!(
-            root.root_task_id().as_deref(),
-            Some("root-1"),
-            "the already-attached root must be adopted, not re-minted"
-        );
-    }
-
-    /// A conversation-keyed foreground root must key itself by the *conversation*.
-    ///
-    /// `AttachedRoot::session_id` is minted per attach, so adopting under it makes
-    /// the conversation's container a different task from the root the host
-    /// attached. The symptom is the reported bug: a turn fences its writes with one
-    /// task and `spawn_agent` names the other, and the daemon refuses the spawn as
-    /// `authority_denied` even though the conversation is open.
-    #[test]
-    fn tui_foreground_root_keys_itself_by_the_conversation() {
-        let workdir = std::path::Path::new("/tmp/tui-conversation-project");
-        let socket = std::path::PathBuf::from("/tmp/tui-conversation-project/rt/runtime.sock");
-        let attached = || crate::tui::subagents::AttachedRoot {
-            session_id: "session-minted-per-attach".into(),
-            task_id: "root-1".into(),
-            capability: "cap-1".into(),
-            workspace: yi_agent_core::subagent::worker::WorkerWorkspace {
-                lease_id: yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
-                repository_root: std::path::PathBuf::from("/tmp/tui-conversation-project"),
-                path: std::path::PathBuf::from("/tmp/tui-conversation-project"),
-                branch: String::new(),
-                parent_branch: String::new(),
-                base_commit: String::new(),
-            },
-        };
-
-        let keyed =
-            build_tui_foreground_root(workdir, socket.clone(), attached(), Some("thread-42"));
-        assert_eq!(
-            keyed.thread_id(),
-            "thread-42",
-            "a conversation-keyed root must not fall back to the per-attach session id"
-        );
-        assert_eq!(
-            keyed.root_task_id().as_deref(),
-            Some("root-1"),
-            "the attached root is still the task this conversation delegates from"
-        );
-
-        // Without a conversation there is nothing better to key by, so the old
-        // behaviour stands rather than inventing a key.
-        let unkeyed = build_tui_foreground_root(workdir, socket, attached(), None);
-        assert_eq!(unkeyed.thread_id(), "session-minted-per-attach");
-    }
-
-    /// A managed `run` must delegate through the root its start obtained.
-    ///
-    /// The managed start already attached this conversation's container under the
-    /// guardian's brokered capability. Rebuilding a plain root from the attach handle
-    /// presents the stable `thread:<id>` key instead, which a managed daemon's ledger
-    /// cannot resolve -- the reported symptom being every delegated turn failing with
-    /// *the daemon did not attach a session container*.
-    #[test]
-    fn a_managed_run_delegates_through_the_root_its_start_obtained() {
-        let workdir = std::path::Path::new("/tmp/managed-run-root");
-        let socket = std::path::PathBuf::from("/tmp/managed-run-root/rt/runtime.sock");
-        let attached = || crate::tui::subagents::AttachedRoot {
-            session_id: "session-minted-per-attach".into(),
-            task_id: "root-1".into(),
-            capability: "cap-1".into(),
-            workspace: yi_agent_core::subagent::worker::WorkerWorkspace {
-                lease_id: yi_agent_core::subagent::task::WorkspaceLeaseId::new(),
-                repository_root: std::path::PathBuf::from("/tmp/managed-run-root"),
-                path: std::path::PathBuf::from("/tmp/managed-run-root"),
-                branch: String::new(),
-                parent_branch: String::new(),
-                base_commit: String::new(),
-            },
-        };
-        // The root a managed start built: keyed by the conversation, adopted from the
-        // authorized attach.
-        let managed_root = build_tui_foreground_root(
-            workdir,
-            socket.clone(),
-            attached(),
-            Some("conversation-managed"),
-        );
-        let used = foreground_root_for_run(Some(Arc::clone(&managed_root)), || {
-            panic!("a managed run must not rebuild the root its start already built")
-        });
-        assert!(
-            Arc::ptr_eq(&used, &managed_root),
-            "the managed start's root is the only one its authority names"
-        );
-
-        // Embedded has no start to reuse, so the attach handle is what it builds from.
-        let rebuilt = build_tui_foreground_root(
-            workdir,
-            std::path::PathBuf::from("/tmp/managed-run-root/rt/runtime.sock"),
-            attached(),
-            Some("conversation-embedded"),
-        );
-        let used = foreground_root_for_run(None, || Arc::clone(&rebuilt));
-        assert!(
-            Arc::ptr_eq(&used, &rebuilt),
-            "an embedded run keeps the root it built from its attach handle"
-        );
-    }
-
     /// Both frontends must consult the bring-up policy before starting a daemon.
     ///
     /// A source assertion is the honest tool here: the property is "this exact
@@ -8482,29 +7486,25 @@ mod tests {
         );
     }
 
-    /// S10: the CLI's two hosts install through the one shared function, and neither
-    /// keeps a "failed prepare means no tools" branch.
+    /// S10: a turn has nothing to install or strip.
+    ///
+    /// The old rule was "both hosts install through one shared per-turn function".
+    /// With one registration at assembly there is no per-turn function at all, so
+    /// the assertion flips to the absence of that machinery -- the failure mode to
+    /// catch is a partial revert that re-adds it to only one host.
     #[test]
-    fn session_spawn_always_available_all_hosts_use_the_same_installer() {
+    fn session_spawn_no_host_swaps_the_tool_set_per_turn() {
         let cli = include_str!("main.rs");
-        let installs = cli
-            .matches("yi_agent_subagent::delegation::install_turn_tools")
-            .count();
-        assert!(
-            installs >= 2,
-            "both the TUI and `run` paths must install through the shared function, found {installs}"
-        );
-        for needle in [
-            "fn prepare_tui_turn_delegation",
-            "fn build_headless_root_tools",
+        for gone in [
+            concat!("yi_agent_subagent::delegation", "::install_turn_tools"),
+            concat!("yi_agent_subagent::delegation", "::strip_turn_tools"),
+            concat!("agent.set_tools", "_for_next_run"),
+            concat!("yi_agent_subagent::delegation", "::PreparedTurn"),
         ] {
-            assert!(cli.contains(needle), "entry point missing: {needle}");
+            assert!(
+                !cli.contains(gone),
+                "per-turn delegation machinery must be gone, still found: {gone}"
+            );
         }
-        // 片段拼接，避免这条断言匹配到它自己的源码。
-        let skipped = ["Err(failure) => delegation", "_turn = None"].concat();
-        assert!(
-            !cli.contains(&skipped),
-            "a failed prepare must never skip installing the tools"
-        );
     }
 }
