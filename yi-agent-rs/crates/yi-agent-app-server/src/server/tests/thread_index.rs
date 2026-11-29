@@ -2330,6 +2330,65 @@ async fn list_all_hides_and_prunes_missing_driver_worktrees_but_keeps_missing_us
     h.shutdown().await;
 }
 
+/// `thread/delete` 成功回收卡片 worktree 后，必须立即从 `workspaces.json` 移除该路径，
+/// 不必等到下一次 `thread/listAll` 惰性清理。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_delete_prunes_reclaimed_driver_worktree_from_workspace_index() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project = git_project(&dir.path().join("proj"));
+    let wt = git_kanban_worktree(&project, "card-reclaim");
+    let p = project.to_string_lossy().to_string();
+    let w = wt.to_string_lossy().to_string();
+
+    write_meta(
+        &wt,
+        "t-card-reclaim",
+        "看板 · card-reclaim",
+        Some(&p),
+        Some("card-reclaim"),
+    );
+
+    let mut h = Harness::new();
+    initialize(&mut h).await;
+    add_workspace(&mut h, 11, &p).await;
+    add_workspace(&mut h, 12, &w).await;
+
+    // 干净且已并入的卡片 worktree：无须确认，直接删除会话并回收 worktree。
+    let resp = rpc(
+        &mut h,
+        13,
+        "thread/delete",
+        serde_json::json!({ "threadId": "t-card-reclaim" }),
+    )
+    .await;
+    assert_eq!(
+        resp["result"],
+        serde_json::json!({}),
+        "unexpected delete resp: {resp}"
+    );
+    assert!(!wt.exists(), "worktree directory should have been removed");
+
+    // 无需调用 thread/listAll，`workspaces.json` 必须已经同步摘除该 worktree。
+    let raw = std::fs::read_to_string(h.workspaces_path()).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let dirs: Vec<&str> = file["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !dirs.contains(&w.as_str()),
+        "reclaimed driver worktree must be removed from workspaces.json immediately: {file}"
+    );
+    assert!(
+        dirs.contains(&p.as_str()),
+        "project root must stay in workspaces.json: {file}"
+    );
+
+    h.shutdown().await;
+}
+
 /// `thread/listAll` 的每个目录分组都带 `groups`：真实成员下发给客户端，
 /// 悬空 id（会话已删/不属于本目录）在读取路径上被剔除。
 #[tokio::test(flavor = "multi_thread")]
