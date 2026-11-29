@@ -70,6 +70,41 @@ pub fn layout_input_rows(buffer: &str, area_width: u16, prefix_width: usize) -> 
     rows
 }
 
+/// Number of CJK characters a single word-jump consumes.
+const CJK_WORD_STEP: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Whitespace,
+    Cjk,
+    Word,
+    Punct,
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+fn char_class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Whitespace
+    } else if is_cjk(c) {
+        CharClass::Cjk
+    } else if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
 /// Self-implemented single-line input editor (no reedline).
 #[derive(Debug, Clone)]
 pub struct InputLine {
@@ -119,6 +154,22 @@ impl InputLine {
             }
             KeyCode::Delete => {
                 self.delete();
+                InputAction::Consumed
+            }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.move_word_left();
+                InputAction::Consumed
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.move_word_right();
+                InputAction::Consumed
+            }
+            KeyCode::Char('b') if key.modifiers == KeyModifiers::ALT => {
+                self.move_word_left();
+                InputAction::Consumed
+            }
+            KeyCode::Char('f') if key.modifiers == KeyModifiers::ALT => {
+                self.move_word_right();
                 InputAction::Consumed
             }
             KeyCode::Left => {
@@ -222,6 +273,71 @@ impl InputLine {
             .map(|(i, _)| self.cursor + i)
             .unwrap_or(self.buffer.len());
         self.cursor = next;
+    }
+
+    pub fn move_word_left(&mut self) {
+        self.preferred_col = None;
+        if self.cursor == 0 {
+            return;
+        }
+        let mut iter = self.buffer[..self.cursor].char_indices().rev();
+        let mut first = None;
+        for (idx, ch) in iter.by_ref() {
+            let cls = char_class(ch);
+            if cls != CharClass::Whitespace {
+                first = Some((idx, cls));
+                break;
+            }
+        }
+        let Some((mut pos, cls)) = first else {
+            self.cursor = 0;
+            return;
+        };
+        let mut count = 1usize;
+        for (idx, ch) in iter {
+            if char_class(ch) != cls {
+                break;
+            }
+            if cls == CharClass::Cjk && count >= CJK_WORD_STEP {
+                break;
+            }
+            pos = idx;
+            count += 1;
+        }
+        self.cursor = pos;
+    }
+
+    pub fn move_word_right(&mut self) {
+        self.preferred_col = None;
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let start = self.cursor;
+        let mut iter = self.buffer[start..].char_indices();
+        let mut first = None;
+        for (rel_idx, ch) in iter.by_ref() {
+            let cls = char_class(ch);
+            if cls != CharClass::Whitespace {
+                first = Some((start + rel_idx + ch.len_utf8(), cls));
+                break;
+            }
+        }
+        let Some((mut pos, cls)) = first else {
+            self.cursor = self.buffer.len();
+            return;
+        };
+        let mut count = 1usize;
+        for (rel_idx, ch) in iter {
+            if char_class(ch) != cls {
+                break;
+            }
+            if cls == CharClass::Cjk && count >= CJK_WORD_STEP {
+                break;
+            }
+            pos = start + rel_idx + ch.len_utf8();
+            count += 1;
+        }
+        self.cursor = pos;
     }
 
     fn locate_cursor_row(rows: &[VisualRow], cursor: usize) -> usize {
@@ -380,6 +496,107 @@ mod tests {
 
     fn key_ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn key_alt(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
+    #[test]
+    fn move_word_left_and_right_ascii_identifiers_and_punct() {
+        let mut inp = InputLine::new();
+        inp.buffer = "hello   foo_bar, baz!".into();
+        inp.cursor = inp.buffer.len();
+
+        inp.move_word_left(); // before '!'
+        assert_eq!(&inp.buffer[inp.cursor..], "!");
+        inp.move_word_left(); // before "baz"
+        assert_eq!(&inp.buffer[inp.cursor..], "baz!");
+        inp.move_word_left(); // before ','
+        assert_eq!(&inp.buffer[inp.cursor..], ", baz!");
+        inp.move_word_left(); // before "foo_bar"
+        assert_eq!(&inp.buffer[inp.cursor..], "foo_bar, baz!");
+        inp.move_word_left(); // before "hello"
+        assert_eq!(inp.cursor, 0);
+        inp.move_word_left(); // clamp at 0
+        assert_eq!(inp.cursor, 0);
+
+        inp.move_word_right(); // after "hello"
+        assert_eq!(&inp.buffer[..inp.cursor], "hello");
+        inp.move_word_right(); // skip spaces, after "foo_bar"
+        assert_eq!(&inp.buffer[..inp.cursor], "hello   foo_bar");
+        inp.move_word_right(); // after ","
+        assert_eq!(&inp.buffer[..inp.cursor], "hello   foo_bar,");
+        inp.move_word_right(); // skip space, after "baz"
+        assert_eq!(&inp.buffer[..inp.cursor], "hello   foo_bar, baz");
+        inp.move_word_right(); // after "!"
+        assert_eq!(inp.cursor, inp.buffer.len());
+        inp.move_word_right(); // clamp at len
+        assert_eq!(inp.cursor, inp.buffer.len());
+    }
+
+    #[test]
+    fn move_word_left_and_right_cjk_uses_step_of_four_and_mixed_text() {
+        let mut inp = InputLine::new();
+        inp.buffer = "一二三四五六七八九十".into(); // 10 CJK chars
+        inp.cursor = 0;
+
+        inp.move_word_right();
+        assert_eq!(&inp.buffer[..inp.cursor], "一二三四");
+        inp.move_word_right();
+        assert_eq!(&inp.buffer[..inp.cursor], "一二三四五六七八");
+        inp.move_word_right();
+        assert_eq!(inp.cursor, inp.buffer.len(), "remaining 2 chars");
+
+        inp.move_word_left();
+        assert_eq!(&inp.buffer[inp.cursor..], "七八九十");
+        inp.move_word_left();
+        assert_eq!(&inp.buffer[inp.cursor..], "三四五六七八九十");
+        inp.move_word_left();
+        assert_eq!(inp.cursor, 0, "remaining 2 chars");
+
+        // Mixed Chinese + English identifier + Chinese
+        inp.buffer = "请帮我把 handle_key 函数优化一下".into();
+        inp.cursor = 0;
+        inp.move_word_right();
+        assert_eq!(&inp.buffer[..inp.cursor], "请帮我把");
+        inp.move_word_right();
+        assert_eq!(&inp.buffer[..inp.cursor], "请帮我把 handle_key");
+        inp.move_word_right();
+        assert_eq!(&inp.buffer[..inp.cursor], "请帮我把 handle_key 函数优化");
+        inp.move_word_right();
+        assert_eq!(inp.cursor, inp.buffer.len());
+    }
+
+    #[test]
+    fn handle_key_routes_alt_arrows_and_alt_b_f_to_word_jump() {
+        let mut inp = InputLine::new();
+        inp.buffer = "alpha beta gamma".into();
+        inp.cursor = inp.buffer.len();
+
+        assert_eq!(
+            inp.handle_key(key_alt(KeyCode::Left)),
+            InputAction::Consumed
+        );
+        assert_eq!(&inp.buffer[inp.cursor..], "gamma");
+
+        assert_eq!(
+            inp.handle_key(key_alt(KeyCode::Char('b'))),
+            InputAction::Consumed
+        );
+        assert_eq!(&inp.buffer[inp.cursor..], "beta gamma");
+
+        assert_eq!(
+            inp.handle_key(key_alt(KeyCode::Right)),
+            InputAction::Consumed
+        );
+        assert_eq!(&inp.buffer[..inp.cursor], "alpha beta");
+
+        assert_eq!(
+            inp.handle_key(key_alt(KeyCode::Char('f'))),
+            InputAction::Consumed
+        );
+        assert_eq!(inp.cursor, inp.buffer.len());
     }
 
     #[test]
