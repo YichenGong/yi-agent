@@ -1898,6 +1898,30 @@ impl ThreadStore {
         }
     }
 
+    /// 读取「DB + 尾部未提交 partial」的最后 `limit` 条，用于纯 `limit` 与
+    /// `after` 锚点缺失退化两条路径。
+    ///
+    /// 返回 `(items, has_older, db_page)`。当 `p_items` 本身就够 `limit` 条时，
+    /// 不碰 `thread_items` 的行，只经 `read_page_meta` 取标量 usage/totals 与总行数。
+    fn read_tail_with_partial(
+        &self,
+        id: &str,
+        p_items: Vec<Item>,
+        limit: usize,
+    ) -> io::Result<(Vec<Item>, bool, crate::thread_db::DbPageResult)> {
+        let p_len = p_items.len();
+        if p_len >= limit {
+            let page = self.db().read_page_meta(id)?;
+            let has_older = p_len > limit || page.total_count > 0;
+            Ok((trim_tail(p_items, limit), has_older, page))
+        } else {
+            let mut page = self.db().read_tail(id, limit - p_len)?;
+            page.items.extend(p_items);
+            let has_older = page.has_older;
+            Ok((std::mem::take(&mut page.items), has_older, page))
+        }
+    }
+
     /// 读一页展示用 items,供 `thread/readItems` 使用。
     ///
     /// **绝不读 `messages_json`**:整条路径只碰 `thread_items` 与
@@ -1955,12 +1979,8 @@ impl ThreadStore {
                 // has_older;没有 limit 返回全量。
                 match clamped_limit {
                     Some(limit) => {
-                        let take_db = limit.saturating_sub(p_len);
-                        let page = self.db().read_tail(id, take_db)?;
-                        let mut items = page.items.clone();
-                        let db_len = items.len();
-                        items.extend(trim_tail(p_items, limit.saturating_sub(db_len)));
-                        let has_older = page.has_older || db_len + p_len > limit;
+                        let (items, has_older, page) =
+                            self.read_tail_with_partial(id, p_items, limit)?;
                         (items, has_older, false, page)
                     }
                     None => {
@@ -1987,42 +2007,20 @@ impl ThreadStore {
                 .iter()
                 .position(|it| crate::server::item_id(it) == Some(bid.as_str()))
             {
-                // 锚点在 partial 里:`partial[..idx]` 即它的上文;不足一页时再往
-                // 库里补更旧的行(库里的行整体更旧)。
-                let mut items: Vec<Item> = p_items[..idx].to_vec();
-                let partial_part = items.len();
-                let mut page = if partial_part < page_limit {
-                    self.db().read_tail(id, page_limit - partial_part)?
-                } else {
-                    self.db().read_page_meta(id)?
-                };
-                let prepended = page.items.len();
-                if prepended > 0 {
-                    let mut combined = std::mem::take(&mut page.items);
-                    combined.extend(items);
-                    items = combined;
-                }
-                let db_total = page.total_count;
-                let has_older = prepended > 0 || db_total > prepended;
-                let anchor_missing = false;
-                (items, has_older, anchor_missing, page)
+                // 锚点在 partial 里:`p_items[..idx]` 即它的上文;若本身已够一页
+                // 就直接裁尾部,否则向库里补更旧的行(库里的行整体更旧)。
+                let prefix = p_items[..idx].to_vec();
+                let (items, has_older, page) =
+                    self.read_tail_with_partial(id, prefix, page_limit)?;
+                (items, has_older, false, page)
             } else {
                 // 锚点哪都不在:让前端重置分页并按尾部重拉。
                 (Vec::new(), false, true, self.db().read_page_meta(id)?)
             }
         } else if let Some(page_limit) = clamped_limit {
             // 仅 limit:尾部窗口。
-            if p_len >= page_limit {
-                // 窗口完全落在 partial 里。仍要库的 usage/totals 与总行数。
-                let page = self.db().read_page_meta(id)?;
-                let has_older = p_len > page_limit || page.total_count > 0;
-                (trim_tail(p_items, page_limit), has_older, false, page)
-            } else {
-                let mut page = self.db().read_tail(id, page_limit - p_len)?;
-                page.items.extend(p_items);
-                let has_older = page.has_older;
-                (std::mem::take(&mut page.items), has_older, false, page)
-            }
+            let (items, has_older, page) = self.read_tail_with_partial(id, p_items, page_limit)?;
+            (items, has_older, false, page)
         } else {
             // 全量兼容(老客户端)。
             let mut page = self.db().read_all_items(id)?;
@@ -6163,6 +6161,138 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["item-3", "item-4", "partial-0"]);
         assert!(page.has_older, "item-0..2 are still older than this page");
+
+        // 边界 1：把库里全部 5 条与 partial-0 一次性取完（limit = 6）时，
+        // 不能再报 has_older = true（旧实现写成 `prepended > 0 || ...` 会误报）。
+        let all_before = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: None,
+                    before: Some("partial-1".into()),
+                    limit: Some(6),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let all_ids: Vec<&str> = all_before
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                "item-0",
+                "item-1",
+                "item-2",
+                "item-3",
+                "item-4",
+                "partial-0"
+            ]
+        );
+        assert!(
+            !all_before.has_older,
+            "every older item was returned; has_older must be false"
+        );
+    }
+
+    #[test]
+    fn read_items_page_before_partial_anchor_truncates_when_partial_prefix_exceeds_limit() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-p".into(),
+                items: vec![
+                    user_item("p0", "0"),
+                    user_item("p1", "1"),
+                    user_item("p2", "2"),
+                    user_item("p3", "3"),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // partial[..3] 有 3 条，limit = 2：只返回最接近锚点的 2 条，并如实报告 has_older = true。
+        let page = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: None,
+                    before: Some("p3".into()),
+                    limit: Some(2),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(ids, vec!["p1", "p2"]);
+        assert!(page.has_older, "p0 is older than this page");
+
+        // limit = 3 且 DB 为空：刚好取完 partial[..3]，has_older 必须为 false。
+        let exact = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: None,
+                    before: Some("p3".into()),
+                    limit: Some(3),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let exact_ids: Vec<&str> = exact
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(exact_ids, vec!["p0", "p1", "p2"]);
+        assert!(!exact.has_older);
+    }
+
+    #[test]
+    fn read_items_page_missing_after_anchor_with_limit_matches_tail_semantics() {
+        let (_d, s) = store();
+        s.create(&meta("thread-a")).unwrap();
+        s.append_turn("thread-a", &turn(vec![user_item("db-0", "0")], vec![]))
+            .unwrap();
+        s.write_partial(
+            "thread-a",
+            &PartialTurn {
+                turn_id: "turn-p".into(),
+                items: vec![user_item("p0", "0"), user_item("p1", "1")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // after 锚点缺失，且 limit <= partial.len()：窗口全落在 partial 里，db-0 使 has_older = true。
+        let page = s
+            .read_items_page(
+                "thread-a",
+                &ReadItemsQuery {
+                    after: Some("missing".into()),
+                    before: None,
+                    limit: Some(2),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|it| crate::server::item_id(it).unwrap())
+            .collect();
+        assert_eq!(ids, vec!["p0", "p1"]);
+        assert!(page.has_older, "db-0 is older than the 2-item tail");
+        assert_eq!(page.total_count, 3);
     }
 
     #[test]
