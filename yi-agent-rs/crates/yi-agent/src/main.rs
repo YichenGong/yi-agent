@@ -2584,7 +2584,6 @@ fn publish_side_source(
     };
     let bindings = agent.snapshot_bindings();
     let revision = publisher.revision().unwrap_or(1).saturating_add(1);
-    let roots = vec![primary.to_path_buf()];
     let config = bindings
         .effective_config
         .lock()
@@ -2601,9 +2600,6 @@ fn publish_side_source(
         // 会重新扫描项目规则与 skills——那正是旁支不该做的外部读取。
         config: yi_agent_core::side_agent_config(&config),
         primary: primary.to_path_buf(),
-        roots: roots.clone(),
-        current_roots: Arc::new(yi_agent_tools::StaticSideRoots::new(roots)),
-        attachments: Default::default(),
         revision,
         generation: 1,
         provider_gate: bindings.provider_gate,
@@ -2730,7 +2726,6 @@ fn side_source_snapshot_with_session(
     primary: std::path::PathBuf,
     session: Arc<std::sync::Mutex<yi_agent_core::Session>>,
 ) -> yi_agent_runtime::side_conversation::EffectiveSideSource {
-    let roots = vec![primary.clone()];
     yi_agent_runtime::side_conversation::EffectiveSideSource {
         session,
         provider,
@@ -2739,9 +2734,6 @@ fn side_source_snapshot_with_session(
         // 只读策略,与 app-server 路径的 `resolve_side_prompt` 得到同一形状。
         config: yi_agent_core::side_agent_config(agent_config),
         primary: primary.clone(),
-        roots: roots.clone(),
-        current_roots: Arc::new(yi_agent_tools::StaticSideRoots::new(roots)),
-        attachments: Default::default(),
         revision: 1,
         // generation 与父会话一致:父 clear/delete 会推进它并作废旁支。
         generation: 1,
@@ -2751,6 +2743,15 @@ fn side_source_snapshot_with_session(
         // first `publish_side_source` replaces it, and that one carries the cache.
         effective_config: None,
     }
+}
+
+/// TUI 判读旁支是否启用的实时入口。
+///
+/// 不冻结启动值:用户在设置里打开/关闭开关后,再敲一次 `/side` 就应看到结果。
+/// 关掉开关时 TUI 只需提示「未启用」,不需要拆掉已经建好的发布器/调度任务——
+/// 它们零磁盘副作用,且便宜的常驻正让动态开关成为可能。
+fn side_enabled_check() -> bool {
+    yi_agent_flags::is_enabled(yi_agent_flags::registry::SIDE_CONVERSATION_FLAG)
 }
 
 /// Run the ratatui TUI. Sets up channels, spawns agent driver task, calls run_tui.
@@ -2954,61 +2955,27 @@ fn run_tui_agent(
         // 发布器在这里创建,由主 driver 的每个重建入口（model/effort/compact/
         // clear/MCP）提交新快照;调度任务在下面独立 spawn,不排在主
         // `DriverControl` 队列后面,所以主任务跑到一半也能开旁支。
-        let side_pool = Arc::new(yi_agent_tools::SideBlockingPool::new(8, 2, 8, 2));
-        let mut side_commands_tx_for_driver = None;
-        let mut side_commands_tx_for_tui_exit: Option<
-            tokio::sync::mpsc::Sender<crate::side_driver::SideDriverCommand>,
-        > = None;
-        let mut side_driver_join_for_exit: Option<tokio::task::JoinHandle<()>> = None;
-        // 旁问是实验功能：关掉时不建 resources、不 spawn driver，直接走既有的
-        // `disabled()` 降级路径。这条路径本来就在 resources 初始化失败时使用，
-        // 所以 TUI 各处（`side_capable` 的所有分支）都已按能力缺失处理过。
         //
-        // 判定必须在**构造 resources 之前**：`SideHostResources::new` 会建宿主
-        // 目录并取文件锁，关掉的构建不该留下这些副作用。
-        let side_enabled =
-            yi_agent_flags::is_enabled(yi_agent_flags::registry::SIDE_CONVERSATION_FLAG);
-        let side_resources = if side_enabled {
-            let side_instance_home = crate::side_driver::side_host_root(&snapshot_workdir);
-            yi_agent_runtime::side_conversation::SideHostResources::new(
-                side_instance_home,
-                Arc::clone(&side_pool),
-            )
-            .map(Some)
-        } else {
-            Ok(None)
-        };
-        let (side_publisher, side_runtime) = match side_resources {
-            Ok(Some(resources)) => {
-                let publisher = Arc::new(yi_agent_runtime::side_conversation::SideSourcePublisher::new(
-                    side_startup_source(
-                        &agent_config,
-                        Arc::clone(&provider),
-                        snapshot_workdir.clone(),
-                        &initial_messages,
-                        initial_usage,
-                    ),
-                ));
-                let handles = crate::side_driver::spawn_side_driver(
-                    Arc::clone(&publisher),
-                    resources,
-                );
-                side_commands_tx_for_driver = Some(handles.commands.clone());
-                side_commands_tx_for_tui_exit = Some(handles.commands.clone());
-                side_driver_join_for_exit = Some(handles.join);
-                (
-                    Some(publisher),
-                    crate::tui::app::SideRuntime::new(handles.commands, handles.events),
-                )
-            }
-            // 开关关掉（`Ok(None)`）：静默降级，这是正常路径而不是故障。
-            Ok(None) => (None, crate::tui::app::SideRuntime::disabled()),
-            Err(error) => {
-                // 旁支不可用不该阻止主 TUI 启动:能力缺失会由 `/side` 明确告知。
-                tracing::warn!(%error, "side conversations unavailable; continuing without them");
-                (None, crate::tui::app::SideRuntime::disabled())
-            }
-        };
+        // 旁问是实验功能,但它是**纯内存**的:没有宿主目录、没有文件锁、
+        // 没有资源池。所以这里**始终**构造,不再于启动时冻结实验开关——
+        // 是否可用由 TUI 在进入 `/side` 时通过 `side_enabled` 实时判读。这让
+        // 「测试里打开开关再敲 /side」与「生产里改了开关配置后重进 /side」都
+        // 走同一条路径,也不会给关掉功能的构建留下任何磁盘副作用。
+        let publisher = Arc::new(yi_agent_runtime::side_conversation::SideSourcePublisher::new(
+            side_startup_source(
+                &agent_config,
+                Arc::clone(&provider),
+                snapshot_workdir.clone(),
+                &initial_messages,
+                initial_usage,
+            ),
+        ));
+        let handles = crate::side_driver::spawn_side_driver(Arc::clone(&publisher));
+        let side_commands_tx_for_tui_exit = handles.commands.clone();
+        let side_driver_join_for_exit = handles.join;
+        let side_publisher = Some(publisher);
+        let side_runtime = crate::tui::app::SideRuntime::new(handles.commands, handles.events)
+            .with_live_enabled(side_enabled_check);
 
 
         // resume/fork 带进来的提示词：预置进输入队列，driver 一启动就会
@@ -3020,7 +2987,7 @@ fn run_tui_agent(
         let driver_workdir = snapshot_workdir.clone();
         let side_publisher_for_driver = side_publisher.as_ref().cloned();
         // 主 driver 也需要一个命令端:clear 前要建立父变更屏障。
-        let side_commands_for_driver = side_publisher.as_ref().and(side_commands_tx_for_driver);
+        let side_commands_for_driver = side_publisher.as_ref().map(|_| side_commands_tx_for_tui_exit.clone());
 
         // `/context`：会话句柄与只读快照句柄必须在 spawn **之前**建好——driver 在
         // 任务内填充元数据（它才拿得到装配好的 agent），TUI 在任务外读同一份 `Arc`。
@@ -3790,12 +3757,11 @@ fn run_tui_agent(
         // 退出顺序是硬约束:**先**让旁支调度停下并 join,再做 TUI/reactor 收尾。
         // 旁支持有真实 owner（资源槽、blocking 工作、provider 流）,如果让它
         // 比主循环活得更久,进程退出时那些资源会被直接丢弃,而不是被释放。
-        let mut exit_coordinator = match (side_commands_tx_for_tui_exit, side_driver_join_for_exit) {
-            (Some(commands), Some(join)) => {
-                crate::tui::side::TuiExitCoordinator::new(Some(commands), Some(join))
-            }
-            _ => crate::tui::side::TuiExitCoordinator::disabled(),
-        };
+        let mut exit_coordinator =
+            crate::tui::side::TuiExitCoordinator::new(
+                Some(side_commands_tx_for_tui_exit),
+                Some(side_driver_join_for_exit),
+            );
         match exit_coordinator.stop_all().await {
             Ok(true) => {}
             Ok(false) => {
@@ -4051,9 +4017,14 @@ mod tests {
             prompt.contains("用户刚改过的新提示"),
             "a republish must carry the parent's effective prompt: {prompt}"
         );
+        // 后缀是 policy + boundary 两段;prompt 以 boundary 收尾,policy 必须仍在。
         assert!(
-            prompt.ends_with(yi_agent_core::SIDE_SYSTEM_POLICY),
-            "the side policy still terminates the prompt: {prompt}"
+            prompt.contains(yi_agent_core::SIDE_SYSTEM_POLICY),
+            "the side policy is missing from the prompt: {prompt}"
+        );
+        assert!(
+            prompt.ends_with(yi_agent_core::SIDE_BOUNDARY),
+            "the side boundary must still terminate the prompt: {prompt}"
         );
     }
 

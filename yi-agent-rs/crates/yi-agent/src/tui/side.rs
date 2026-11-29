@@ -377,6 +377,8 @@ pub fn close_reason_text(reason: CloseReason) -> String {
         CloseReason::ParentCleared => "父会话已清空，旁支随之关闭".to_string(),
         CloseReason::ParentDeleted => "父会话已删除，旁支随之关闭".to_string(),
         CloseReason::HostShutdown => "宿主正在退出，旁支已关闭".to_string(),
+        CloseReason::ClientDisconnected => "连接已断开，旁支随之关闭".to_string(),
+        CloseReason::FeatureDisabled => "旁问功能已关闭，旁支随之关闭".to_string(),
         CloseReason::ResourceLost => "父会话的工作区已回收，旁支已关闭".to_string(),
     }
 }
@@ -488,7 +490,8 @@ impl TuiExitCoordinator {
         }
     }
 
-    /// 没有旁支能力的宿主。
+    /// 没有旁支能力的宿主。仅测试用。
+    #[cfg(test)]
     pub fn disabled() -> Self {
         Self {
             side_commands: None,
