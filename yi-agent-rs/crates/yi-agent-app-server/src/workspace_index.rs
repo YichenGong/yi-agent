@@ -97,6 +97,27 @@ impl WorkspaceIndex {
         self.write(&file)
     }
 
+    /// 批量从索引移除已规范化的路径字符串；仅当确有条目被移除时才写盘。
+    ///
+    /// 返回本次实际移除的条目数。入参为空或无命中时不触碰磁盘，避免在
+    /// `thread/listAll` 这类高频读路径上制造无意义的写盘。
+    pub fn remove_many(&self, paths: &[String]) -> std::io::Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let targets: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut file = self.read();
+        let before = file.dirs.len();
+        file.dirs.retain(|d| !targets.contains(d.as_str()));
+        let removed = before - file.dirs.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        self.write(&file)?;
+        Ok(removed)
+    }
+
     fn read(&self) -> WorkspacesFile {
         let raw = match std::fs::read_to_string(&self.path) {
             Ok(raw) => raw,
@@ -297,6 +318,41 @@ mod tests {
     fn remove_missing_is_ok() {
         let (_d, idx) = index();
         assert!(idx.remove(Path::new("/tmp/nope")).is_ok());
+    }
+
+    #[test]
+    fn remove_many_prunes_matching_entries_and_returns_count() {
+        let (_d, idx) = index();
+        idx.add(Path::new("/tmp/a")).unwrap();
+        idx.add(Path::new("/tmp/b")).unwrap();
+        idx.add(Path::new("/tmp/c")).unwrap();
+
+        let removed = idx
+            .remove_many(&[
+                "/tmp/a".to_string(),
+                "/tmp/c".to_string(),
+                "/tmp/nope".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(idx.list(), vec!["/tmp/b".to_string()]);
+    }
+
+    #[test]
+    fn remove_many_noop_when_nothing_matches() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let idx = WorkspaceIndex::new(path.clone());
+
+        // 空切片与无匹配时均不写盘。
+        assert_eq!(idx.remove_many(&[]).unwrap(), 0);
+        assert!(!path.exists(), "empty remove_many must not create the file");
+
+        assert_eq!(idx.remove_many(&["/tmp/nope".to_string()]).unwrap(), 0);
+        assert!(
+            !path.exists(),
+            "unmatched remove_many must not write the file"
+        );
     }
 
     #[test]
