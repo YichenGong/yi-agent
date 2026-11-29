@@ -699,6 +699,27 @@ describe("MessageInput", () => {
       expect(onSend).not.toHaveBeenCalled();
     });
 
+    it("closes the slash popup before awaiting onSlashCommand", async () => {
+      // `/compact` 要调一次 provider 生成摘要，可以挂十几秒。弹窗必须在这段
+      // 等待开始前就收掉，否则它会一直悬在输入框上方，看起来像命令还没发出去。
+      let accept!: (ok: boolean) => void;
+      const onSlashCommand = vi.fn(
+        () => new Promise<boolean>((resolve) => (accept = resolve)),
+      );
+      renderInput({ onSlashCommand });
+      const textarea = screen.getByRole("textbox");
+      fireEvent.change(textarea, { target: { value: "/compact" } });
+      expect(screen.getByTestId("slash-popup")).toBeTruthy();
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      // 命令已受理、promise 尚未落地：此刻弹窗就该消失。
+      expect(onSlashCommand).toHaveBeenCalled();
+      expect(screen.queryByTestId("slash-popup")).toBeNull();
+      // 兑现受理结果，收掉挂起的 promise 以免泄漏到后续用例。
+      await act(async () => {
+        accept(true);
+      });
+    });
+
     it("dismisses the popup on Escape while keeping the text", () => {
       renderInput();
       const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;

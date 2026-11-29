@@ -1079,6 +1079,23 @@ describe("ChatView auto-scroll", () => {
     expect(state.scrollTop).toBe(1040);
   });
 
+  it("scrolls to a new compact card even when the user scrolled up", () => {
+    // `/compact` 的结果卡是一次性回执：用户主动敲了命令，卡片必须当场可见。
+    // 它不是 `userMessage`（id 由服务端下发），只看 `local-*` 会把它漏掉，
+    // 压缩期间停在原位的用户就永远看不到这条回执。
+    const { list, rerender, state } = setup({ scrollTop: 100 });
+    const compact: NoticeItem = {
+      type: "notice",
+      id: "srv-c1",
+      text: "",
+      body: { kind: "compact", phase: "running", startedAt: 1000 },
+    };
+    (list as Array<Item | NoticeItem>).push(compact);
+    state.scrollHeight = 1040;
+    rerender(<ChatView items={list} threadId="t1" />);
+    expect(state.scrollTop).toBe(state.scrollHeight);
+  });
+
   it("opens a thread with history at the newest content", () => {
     // 首次挂载时元素还没有滚动位置（scrollTop 为 0），贴底意图会被读成 false；
     // 打开会话必须仍然落在最新内容上，而不是让用户自己滑到底。
