@@ -33,7 +33,8 @@ export interface ThreadListCache {
   groups: WorkspaceGroup[];
   /**
    * 服务端 `listAll` 返回的全量 ETag；仅当快照与服务端全量**一一对应**时才携带。
-   * 截断、丢组等任何形状变化都算不对应，一律不落盘（见 `capListCache`）。
+   * 任何真实的会话丢失（超上限裁剪、整组被限额清空）都算不对应，一律不落盘
+   * （见 `capListCache`）；服务端本就为空的零会话分组会原样保留，不破坏对应关系。
    */
   etag?: string;
 }
@@ -114,9 +115,10 @@ export function writeListCache(
   // 拿着该 etag 命中 304 后，缺失的那部分列表将一直无法恢复。
   const cleanEtag =
     !truncated && typeof etag === "string" && etag.length > 0 ? etag : undefined;
-  // `truncated` 表示「落盘快照 ≠ 服务端全量」：会话数超上限被截断，或丢了服务端
-  // 合法产出的零会话分组，都会置位。它会让既有的 v1 载荷多一个键，
-  // `parseListCache` 显式重建返回对象，所以读取侧看不到它（诊断标记）。
+  // `truncated` 表示「落盘快照 ≠ 服务端全量」：只由真截断置位——会话数超上限被
+  // 裁掉，或整组被限额清空。服务端本就为空的零会话分组会被保留，不算截断。
+  // 它会让既有的 v1 载荷多一个键，`parseListCache` 显式重建返回对象，所以读取侧
+  // 看不到它（诊断标记）。
   const payload: ThreadListCache & { truncated?: boolean } = {
     version: THREAD_LIST_CACHE_VERSION,
     savedAt: Date.now(),
@@ -161,20 +163,27 @@ function capListCache(
   for (const t of candidates.slice(0, LIST_CACHE_MAX_THREADS)) keep.add(t.thread_id);
   if (candidates.length > LIST_CACHE_MAX_THREADS) truncated = true;
 
-  // 装回原骨架：只决定保留谁，不改动渲染顺序。
-  const capped = groups
-    .map((g) => ({ ...g, threads: g.threads.filter((t) => keep.has(t.thread_id)) }))
-    .filter((g) => g.threads.length > 0);
+  // 装回原骨架：只决定保留谁，不改动渲染顺序。`cappedAll` 与 `groups` 同下标，
+  // 下面靠这个对应关系区分「空」的两种来源。
+  const cappedAll = groups.map((g) => ({
+    ...g,
+    threads: g.threads.filter((t) => keep.has(t.thread_id)),
+  }));
+
+  // 两种「空」必须分开处理：
+  // 1. 服务端**本就为空**的分组（已索引未建会话 / 目录已不在 / 只剩看板会话），
+  //    `list_all.rs` 照常回 `threads: []`，侧栏有意为它渲染项目表头。原样保留：
+  //    保留后快照仍与服务端一一对应，etag 就能正常落盘；丢掉它反倒少一整块项目。
+  // 2. **本来有会话、被 `LIST_CACHE_MAX_THREADS` 清空**的分组：那是真正的会话
+  //    丢失，必须丢弃（不能留个空表头冒充「这个项目没有会话」）。
+  const capped = cappedAll.filter(
+    (g, i) => g.threads.length > 0 || groups[i].threads.length === 0,
+  );
 
   // `truncated` 的语义是「落盘快照不是服务端快照」，而不是「会话数超上限」。
-  // 除超限截断外，上面这条 `.filter` 还有第二个副作用：服务端**合法产出**零会话
-  // 分组（已索引但还没有会话、已索引但目录不在，`list_all.rs` 照常回 `threads: []`），
-  // 而侧栏会为它渲染一个项目表头——丢掉它，落盘列表就缺了一整块项目，属于用户
-  // 可见的状态缺失。此时若仍附带全量 etag，冷启带着它命中 304，缺的那些项目表头
-  // 在整个缓存生命周期里都回不来。故：任何形状变化（少组、组内少条）都算不完整。
-  //
-  // 取舍：载荷含零会话分组的客户端从此不缓存 etag，下次冷启退回全量请求——
-  // 那正是本分支改造前的行为，比钉住一个陈旧 304 严格更安全。
+  // 经过上面的投影，唯一剩下的形状漂移就是真截断：超额会话被裁掉，或整组被
+  // 限额清空。此时若仍附带全量 etag，冷启命中 304 会把这个不完整列表钉死，
+  // 被砍掉的会话在整个缓存生命周期里都回不来。故：只要有形状漂移就置位。
   const shapePreserved =
     capped.length === groups.length &&
     capped.every((g, i) => g.threads.length === groups[i].threads.length);
