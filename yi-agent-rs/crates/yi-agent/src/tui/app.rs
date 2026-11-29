@@ -1900,8 +1900,13 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 // 旁支」后的第一个键落进父输入行。spec §6.1 要求按键与粘贴
                 // 统一选择当前可见的 InputLine。
                 if side_session.in_side() {
-                    match handle_side_key(key, &mut side_session, &channels, &mut popup_stack.popup)
-                    {
+                    match handle_side_key(
+                        key,
+                        &mut side_session,
+                        &channels,
+                        &mut popup_stack.popup,
+                        layout.chunks[0].width,
+                    ) {
                         KeyOutcome::Quit => break,
                         _ => {
                             sync_popup(
@@ -1990,6 +1995,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                             max_scroll_offset: max_offset,
                             history_width: history_text_width,
                             history_height: history_area.height,
+                            input_width: layout.chunks[0].width,
                             cost_tracker: &session_ui.cost_tracker,
                         },
                         runtime: RuntimeContext {
@@ -3989,6 +3995,7 @@ fn handle_side_key(
     side: &mut SideSession,
     channels: &TuiChannels,
     popup: &mut Option<CommandPopup>,
+    input_width: u16,
 ) -> KeyOutcome {
     // 补全弹窗只吃自己那几个键。它读写的是**可见的**旁支输入行：候选按这一行
     // 过滤，Tab 也写回这一行——显示的候选和真正会提交的正文因此不可能分叉
@@ -4112,6 +4119,23 @@ fn handle_side_key(
             return KeyOutcome::None;
         }
         _ => {}
+    }
+
+    // Unmodified Up/Down move the cursor across the side input's visual rows
+    // first; only when the cursor is already on the top/bottom row do they fall
+    // through to `side.input.handle_key` (which walks the side history). Keeping
+    // this as a small guarded match (not bare `if`s inside the arms above) is
+    // what `avoid clippy::collapsible_match` wants while preserving the
+    // fall-through.
+    if key.modifiers.is_empty() {
+        let moved = match key.code {
+            KeyCode::Up => side.input.move_up_visual(input_width, INPUT_PREFIX_WIDTH),
+            KeyCode::Down => side.input.move_down_visual(input_width, INPUT_PREFIX_WIDTH),
+            _ => false,
+        };
+        if moved {
+            return KeyOutcome::None;
+        }
     }
 
     match side.input.handle_key(key) {
@@ -4365,6 +4389,10 @@ struct ViewContext<'a> {
     max_scroll_offset: usize,
     history_width: u16,
     history_height: u16,
+    /// Width the input card reserves (`layout.chunks[0].width` in production).
+    /// Used for visual Up/Down movement so the cursor's wrapped row matches the
+    /// one the renderer draws.
+    input_width: u16,
     cost_tracker: &'a CostTracker,
 }
 
@@ -4600,11 +4628,23 @@ fn handle_key(key: KeyEvent, ctx: &mut KeyContext<'_>) -> KeyOutcome {
 
     match key.code {
         KeyCode::Up if key.modifiers.is_empty() => {
-            ctx.view.history.scroll_up(1, ctx.view.max_scroll_offset);
+            if !ctx
+                .view
+                .input
+                .move_up_visual(ctx.view.input_width, INPUT_PREFIX_WIDTH)
+            {
+                ctx.view.history.scroll_up(1, ctx.view.max_scroll_offset);
+            }
             return KeyOutcome::None;
         }
         KeyCode::Down if key.modifiers.is_empty() => {
-            ctx.view.history.scroll_down(1);
+            if !ctx
+                .view
+                .input
+                .move_down_visual(ctx.view.input_width, INPUT_PREFIX_WIDTH)
+            {
+                ctx.view.history.scroll_down(1);
+            }
             return KeyOutcome::None;
         }
         KeyCode::PageUp if key.modifiers.is_empty() => {
@@ -6294,10 +6334,6 @@ fn wrap_input_buffer_with_cursor(
     prefix: &Span<'static>,
     area_width: u16,
 ) -> (Vec<Line<'static>>, usize) {
-    let first_avail = (area_width as usize)
-        .saturating_sub(INPUT_PREFIX_WIDTH)
-        .max(1);
-    let cont_avail = (area_width as usize).max(1);
     // Reverse video instead of a hardcoded white block: REVERSED is resolved by
     // the terminal against its own background, so the cursor stays visible on
     // both light and dark themes. A fixed `bg(White)` is 1.00:1 on a white
@@ -6359,69 +6395,21 @@ fn wrap_input_buffer_with_cursor(
             }
         };
 
-    // Empty buffer: show the cursor at position 0 as a styled space.
-    if buffer.is_empty() {
-        return (
-            vec![Line::from(vec![
-                prefix.clone(),
-                Span::styled(" ", cursor_style),
-            ])],
-            0,
-        );
-    }
-    // Split by explicit newlines first: a pasted multi-line block used to be
-    // one span holding raw '\n's, which renders as a single over-wide (and
-    // mis-shaped) line whose tail ratatui drops. Byte offsets are tracked so
-    // the reverse-video cursor still lands on the right character.
-    let mut raw_lines: Vec<(usize, String)> = Vec::new();
-    let mut segment_start = 0usize;
-    for segment in buffer.split('\n') {
-        raw_lines.push((segment_start, segment.to_string()));
-        segment_start += segment.len() + 1; // +1 for the consumed '\n'
-    }
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    // Row breaks come from the same `layout_input_rows` the input editor uses
+    // for visual Up/Down movement, so what the renderer draws and where the
+    // cursor thinks a row is can never drift apart (CJK double-width, the
+    // two-column `"> "` prefix, explicit newlines, soft-wrap boundaries).
+    let rows = crate::tui::input::layout_input_rows(buffer, area_width, INPUT_PREFIX_WIDTH);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows.len());
     let mut cursor_row: Option<usize> = None;
-    for (seg_start, segment) in raw_lines {
-        let mut current = String::new();
-        let mut current_width = 0usize;
-        let mut chunk_start = seg_start;
 
-        for ch in segment.chars() {
-            let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            // The first row is narrower by the prefix; continuation rows use the
-            // full width because they carry no indent.
-            let avail = if lines.is_empty() {
-                first_avail
-            } else {
-                cont_avail
-            };
-            if current_width + ch_width > avail && !current.is_empty() {
-                let chunk = std::mem::take(&mut current);
-                let (spans, has_cursor) = build_spans(&chunk, chunk_start, false);
-                if has_cursor {
-                    cursor_row = Some(lines.len());
-                }
-                let mut all_spans = if lines.is_empty() {
-                    vec![prefix.clone()]
-                } else {
-                    Vec::new()
-                };
-                all_spans.extend(spans);
-                lines.push(Line::from(all_spans));
-                chunk_start += chunk.len();
-                current_width = 0;
-            }
-            current.push(ch);
-            current_width += ch_width;
-        }
-        // Push the segment's final chunk, even when empty, so blank lines and
-        // the trailing cursor position survive.
-        let (spans, has_cursor) = build_spans(&current, chunk_start, true);
+    for (idx, row) in rows.iter().enumerate() {
+        let text = &buffer[row.start..row.end];
+        let (spans, has_cursor) = build_spans(text, row.start, row.is_segment_end);
         if has_cursor {
-            cursor_row = Some(lines.len());
+            cursor_row = Some(idx);
         }
-        let mut all_spans = if lines.is_empty() {
+        let mut all_spans = if idx == 0 {
             vec![prefix.clone()]
         } else {
             Vec::new()
@@ -6430,10 +6418,9 @@ fn wrap_input_buffer_with_cursor(
         lines.push(Line::from(all_spans));
     }
 
-    if lines.is_empty() {
-        let all_spans = vec![prefix.clone(), Span::styled(" ", cursor_style)];
-        lines.push(Line::from(all_spans));
-    }
+    // An empty buffer yields one zero-width segment-end row, whose cursor render
+    // produces the styled space above, so `lines` is never empty here. Keep the
+    // fallback anyway so `cursor_row` is always a valid index.
     let resolved_cursor_row = cursor_row.unwrap_or_else(|| lines.len().saturating_sub(1));
     (lines, resolved_cursor_row)
 }
@@ -8858,6 +8845,7 @@ mod tests {
                 &mut side,
                 &channels,
                 &mut popup,
+                80,
             ),
             KeyOutcome::None
         ));
@@ -8868,6 +8856,7 @@ mod tests {
                 &mut side,
                 &channels,
                 &mut popup,
+                80,
             );
         }
         handle_side_key(
@@ -8875,6 +8864,7 @@ mod tests {
             &mut side,
             &channels,
             &mut popup,
+            80,
         );
 
         assert!(
@@ -12694,6 +12684,7 @@ mod tests {
                         history_width: 80,
                         history_height: 20,
                         cost_tracker: &CostTracker::default(),
+                        input_width: 80,
                     },
                     runtime: RuntimeContext {
                         channels: &TuiChannels::from_senders(
@@ -12735,6 +12726,7 @@ mod tests {
                     history_width: 80,
                     history_height: 20,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -12793,6 +12785,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -12852,6 +12845,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -12911,6 +12905,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -12967,6 +12962,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13003,6 +12999,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13063,6 +13060,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13126,6 +13124,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13192,6 +13191,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13234,6 +13234,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13319,6 +13320,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13502,6 +13504,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13570,6 +13573,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13612,6 +13616,7 @@ mod tests {
                         history_width: 80,
                         history_height: 24,
                         cost_tracker: &CostTracker::default(),
+                        input_width: 80,
                     },
                     runtime: RuntimeContext {
                         channels: &TuiChannels::from_senders(
@@ -13668,6 +13673,7 @@ mod tests {
                     history_width: 80,
                     history_height: 24,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -13742,6 +13748,7 @@ mod tests {
                         history_width: 80,
                         history_height: 24,
                         cost_tracker: &CostTracker::default(),
+                        input_width: 80,
                     },
                     runtime: RuntimeContext {
                         channels: &TuiChannels::from_senders(
@@ -15060,6 +15067,7 @@ mod tests {
                     history_width: 80,
                     history_height: 20,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -15130,6 +15138,7 @@ mod tests {
                     history_width: 80,
                     history_height: 20,
                     cost_tracker: &CostTracker::default(),
+                    input_width: 80,
                 },
                 runtime: RuntimeContext {
                     channels: &TuiChannels::from_senders(
@@ -16159,6 +16168,194 @@ mod tests {
         assert!(line_of("B").contains("默认"), "{text}");
         assert!(!line_of("A").contains("默认"), "{text}");
     }
+
+    #[test]
+    fn up_down_moves_multiline_input_cursor_before_scrolling_history() {
+        let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+        let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, _control_rx) = mpsc::channel::<crate::DriverControl>(8);
+        let (decision_tx, _decision_rx) =
+            mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+        let is_running = Arc::new(AtomicBool::new(false));
+        let mut history = HistoryState::new();
+        // Enough history to scroll: 30 one-line cells, viewport height 10.
+        for i in 0..30 {
+            history.push(
+                HistoryCell::UserMessage {
+                    text: format!("msg {i}"),
+                },
+                80,
+            );
+        }
+        let mut input = InputLine::new();
+        input.buffer = "first line\nsecond line".into();
+        input.cursor = input.buffer.len(); // row 1 (last row)
+        let mut queued = crate::tui::queued::DeliveredInterjections::new();
+        let mut pending_quit = false;
+        let mut popup = None;
+
+        let channels = TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        );
+        let config = snapshot_for_tests();
+        let catalog = catalog_for_tests();
+        let workdir = std::env::temp_dir();
+        let mcp = yi_agent_mcp::McpManager::empty();
+        let cost_tracker = CostTracker::default();
+
+        let dispatch = |key: KeyEvent,
+                        input: &mut InputLine,
+                        history: &mut HistoryState,
+                        popup: &mut Option<CommandPopup>,
+                        queued: &mut crate::tui::queued::DeliveredInterjections,
+                        pending_quit: &mut bool| {
+            handle_key(
+                key,
+                &mut KeyContext {
+                    view: ViewContext {
+                        input,
+                        history,
+                        popup,
+                        max_scroll_offset: 20,
+                        history_width: 80,
+                        history_height: 10,
+                        input_width: 40,
+                        cost_tracker: &cost_tracker,
+                    },
+                    runtime: RuntimeContext {
+                        channels: &channels,
+                        is_running: &is_running,
+                        queued,
+                        pending_quit,
+                        workdir: &workdir,
+                        mcp: &mcp,
+                        config: &config,
+                    },
+                    model: ModelContext {
+                        model: "test-model",
+                        current_model_ref: None,
+                        catalog: &catalog,
+                        current_effort: None,
+                        effort_source: EffortSource::Unset,
+                    },
+                },
+            );
+        };
+
+        // Press Up: moves cursor from row 1 to row 0, history does NOT scroll.
+        dispatch(
+            make_key(KeyCode::Up, KeyModifiers::NONE),
+            &mut input,
+            &mut history,
+            &mut popup,
+            &mut queued,
+            &mut pending_quit,
+        );
+        assert!(
+            input.cursor <= "first line".len(),
+            "cursor moved to row 0, got {}",
+            input.cursor
+        );
+        assert_eq!(history.scroll_offset, 0, "history did not scroll");
+
+        // Press Up again at row 0: falls back to scrolling history up.
+        let row0_cursor = input.cursor;
+        dispatch(
+            make_key(KeyCode::Up, KeyModifiers::NONE),
+            &mut input,
+            &mut history,
+            &mut popup,
+            &mut queued,
+            &mut pending_quit,
+        );
+        assert_eq!(input.cursor, row0_cursor, "cursor stays on row 0");
+        assert_eq!(history.scroll_offset, 1, "history scrolled up by 1");
+
+        // Press Down: moves cursor from row 0 to row 1, history stays at 1.
+        dispatch(
+            make_key(KeyCode::Down, KeyModifiers::NONE),
+            &mut input,
+            &mut history,
+            &mut popup,
+            &mut queued,
+            &mut pending_quit,
+        );
+        assert!(
+            input.cursor > "first line".len(),
+            "cursor moved back to row 1, got {}",
+            input.cursor
+        );
+        assert_eq!(history.scroll_offset, 1, "history did not scroll down yet");
+
+        // Press Down again at last row: falls back to scrolling history down.
+        dispatch(
+            make_key(KeyCode::Down, KeyModifiers::NONE),
+            &mut input,
+            &mut history,
+            &mut popup,
+            &mut queued,
+            &mut pending_quit,
+        );
+        assert_eq!(history.scroll_offset, 0, "history scrolled down to 0");
+    }
+
+    #[test]
+    fn side_up_down_moves_input_cursor_across_wrapped_rows() {
+        let (input_tx, _input_rx) = mpsc::channel::<String>(16);
+        let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+        let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, _control_rx) = mpsc::channel::<crate::DriverControl>(8);
+        let (decision_tx, _decision_rx) =
+            mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+        let channels = TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        );
+
+        let mut side = SideSession::new(TuiTheme::DARK);
+        // Three explicit-newline rows, each short enough that they map 1:1 to
+        // visual rows: "AAAAAAAAAA" (bytes 0..10), "BB" (11..13), "CC" (14..16).
+        side.input.buffer = "AAAAAAAAAA\nBB\nCC".into();
+        side.input.cursor = side.input.buffer.len(); // end of last row (col 2)
+
+        let press = |side: &mut SideSession, code: KeyCode| {
+            let mut popup = None;
+            handle_side_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                side,
+                &channels,
+                &mut popup,
+                12,
+            )
+        };
+
+        // Up: leaves the last row for the middle row. The visual column is
+        // preserved (col 2), so the cursor lands at the end of "BB" (byte 13),
+        // without dragging the side transcript.
+        assert_eq!(press(&mut side, KeyCode::Up), KeyOutcome::None);
+        assert_eq!(side.input.cursor, 13, "cursor landed on the middle row");
+
+        // Up again: onto the first row. First row carries the 2-col prefix, so
+        // col 2 is the row start (byte 0).
+        assert_eq!(press(&mut side, KeyCode::Up), KeyOutcome::None);
+        assert_eq!(side.input.cursor, 0, "cursor landed on the first row");
+
+        // Down: back to the middle row, column preserved again (byte 13).
+        assert_eq!(press(&mut side, KeyCode::Down), KeyOutcome::None);
+        assert_eq!(side.input.cursor, 13);
+
+        // Down: back to the last row, end of buffer.
+        assert_eq!(press(&mut side, KeyCode::Down), KeyOutcome::None);
+        assert_eq!(side.input.cursor, side.input.buffer.len());
+    }
 }
 
 #[cfg(test)]
@@ -16809,6 +17006,7 @@ mod notification_tests {
                 side,
                 channels,
                 &mut popup,
+                80,
             );
         }
     }
@@ -16820,6 +17018,7 @@ mod notification_tests {
             side,
             channels,
             &mut popup,
+            80,
         )
     }
 
@@ -16944,6 +17143,7 @@ mod notification_tests {
                 &mut side,
                 &h.channels,
                 &mut popup,
+                80,
             );
             sync_popup(&mut popup, &side.input.buffer, PopupScope::Side);
         }
@@ -16958,6 +17158,7 @@ mod notification_tests {
             &mut side,
             &h.channels,
             &mut popup,
+            80,
         );
         assert_eq!(side.input.buffer, "/side-close", "Tab 写入可见输入行");
         assert!(popup.is_none(), "补全之后弹窗关闭");
@@ -17006,6 +17207,7 @@ mod notification_tests {
                 &mut side,
                 &h.channels,
                 &mut popup,
+                80,
             );
             sync_popup(&mut popup, &side.input.buffer, PopupScope::Side);
         }
@@ -17016,6 +17218,7 @@ mod notification_tests {
             &mut side,
             &h.channels,
             &mut popup,
+            80,
         );
         assert!(popup.is_none(), "Esc 的第一职责是关掉补全");
         assert!(
