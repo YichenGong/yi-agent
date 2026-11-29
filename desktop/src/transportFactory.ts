@@ -6,7 +6,7 @@ import {
 } from "./lib/remoteConfig";
 import { LOCAL_SLOT, type Slot } from "./lib/slots";
 import { tauriTransport } from "./tauriTransport";
-import { wsTransport } from "./wsTransport";
+import { racedWsTransport, wsTransport } from "./wsTransport";
 
 /**
  * Pick the transport for this build.
@@ -67,6 +67,11 @@ export function transportFactory(
       relayUrlForSession(config.url, binding.session),
       config.token,
     );
+  }
+  // 持久化过局域网地址即说明「上次与电脑同网」：主槽位先竞速，LAN 快就绕过
+  // 中继。只限主槽位——副槽位是不同的项目/端口，用这份地址会拨到别人机器上。
+  if (config.lanUrls && config.lanUrls.length > 0) {
+    return racedWsTransport(config.lanUrls, config.url, config.token);
   }
   return wsTransport(config.url, config.token);
 }

@@ -1,7 +1,9 @@
 import { gzipSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  LAN_HEAD_START_MS,
   isGzipHeader,
+  racedWsTransport,
   supportsGzipDecompression,
   withToken,
   wsTransport,
@@ -283,5 +285,166 @@ describe("wsTransport gzip binary frames", () => {
     fake.receive(JSON.stringify({ jsonrpc: "2.0", method: "after" }));
     await vi_waitFor(() => order.length === 1);
     expect(order).toEqual(["after"]);
+  });
+});
+
+describe("racedWsTransport", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("picks LAN when it opens within headStartMs without dialing relay", async () => {
+    vi.useFakeTimers();
+    const opened: FakeWebSocket[] = [];
+    const t = racedWsTransport(
+      ["ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+      {
+        factory: (u) => {
+          const s = new FakeWebSocket(u);
+          opened.push(s);
+          return s as unknown as WebSocket;
+        },
+      },
+    );
+
+    expect(opened).toHaveLength(1);
+    expect(opened[0].url).toContain("ws://192.168.1.5:19735/ws");
+    const sendP = t.send({ id: 1, method: "initialize", params: {} });
+
+    vi.advanceTimersByTime(50);
+    opened[0].open();
+    await sendP;
+
+    vi.advanceTimersByTime(LAN_HEAD_START_MS + 100);
+    expect(opened).toHaveLength(1); // 从未拨中继
+    expect(opened[0].sent).toHaveLength(1);
+  });
+
+  it("dials relay immediately without waiting headStartMs when LAN fails early", async () => {
+    vi.useFakeTimers();
+    const opened: FakeWebSocket[] = [];
+    const statuses: Array<{ state: string; code?: number | null }> = [];
+    const t = racedWsTransport(
+      ["ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+      {
+        factory: (u) => {
+          const s = new FakeWebSocket(u);
+          opened.push(s);
+          return s as unknown as WebSocket;
+        },
+      },
+    );
+    t.onStatus((s) => statuses.push(s));
+
+    // LAN 立即失败关闭：不得触发 exited，且应立刻拨中继。
+    opened[0].close(1006);
+    expect(statuses).toEqual([]);
+    expect(opened).toHaveLength(2);
+    expect(opened[1].url).toContain("wss://relay.test/ws");
+
+    const sendP = t.send({ id: 1, method: "ping", params: {} });
+    opened[1].open();
+    await sendP;
+    expect(opened[1].sent).toHaveLength(1);
+  });
+
+  it("dials relay after headStartMs when LAN hangs, and closes losing LAN socket when relay wins", async () => {
+    vi.useFakeTimers();
+    const opened: FakeWebSocket[] = [];
+    const t = racedWsTransport(
+      ["ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+      {
+        factory: (u) => {
+          const s = new FakeWebSocket(u);
+          opened.push(s);
+          return s as unknown as WebSocket;
+        },
+      },
+    );
+
+    expect(opened).toHaveLength(1);
+    vi.advanceTimersByTime(LAN_HEAD_START_MS);
+    expect(opened).toHaveLength(2);
+    expect(opened[1].url).toContain("wss://relay.test/ws");
+
+    // 中继先 open：中继胜出，LAN socket 被关闭且不触发 exited。
+    const statuses: unknown[] = [];
+    t.onStatus((s) => statuses.push(s));
+    opened[1].open();
+    expect(opened[0].readyState).toBe(3);
+    expect(statuses).toEqual([]);
+  });
+
+  it("closes losing relay socket if LAN wins after headStartMs", () => {
+    vi.useFakeTimers();
+    const opened: FakeWebSocket[] = [];
+    racedWsTransport(
+      ["ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+      {
+        factory: (u) => {
+          const s = new FakeWebSocket(u);
+          opened.push(s);
+          return s as unknown as WebSocket;
+        },
+      },
+    );
+
+    vi.advanceTimersByTime(LAN_HEAD_START_MS);
+    expect(opened).toHaveLength(2);
+    opened[0].open();
+    expect(opened[1].readyState).toBe(3);
+  });
+
+  it("emits exited exactly once when both LAN and relay fail, and dispose silences all sockets", () => {
+    vi.useFakeTimers();
+    const opened: FakeWebSocket[] = [];
+    const statuses: Array<{ state: string; code?: number | null }> = [];
+    const t = racedWsTransport(
+      ["ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+      {
+        factory: (u) => {
+          const s = new FakeWebSocket(u);
+          opened.push(s);
+          return s as unknown as WebSocket;
+        },
+      },
+    );
+    t.onStatus((s) => statuses.push(s));
+
+    opened[0].close(1006);
+    opened[1].close(1006);
+    expect(statuses).toEqual([{ state: "exited", code: 1006 }]);
+
+    // dispose 场景：提前 dispose 后推进定时器不再拨中继、不触发 exited。
+    const opened2: FakeWebSocket[] = [];
+    const statuses2: unknown[] = [];
+    const t2 = racedWsTransport(
+      ["ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+      {
+        factory: (u) => {
+          const s = new FakeWebSocket(u);
+          opened2.push(s);
+          return s as unknown as WebSocket;
+        },
+      },
+    );
+    t2.onStatus((s) => statuses2.push(s));
+    t2.dispose();
+    vi.advanceTimersByTime(LAN_HEAD_START_MS + 100);
+    expect(opened2).toHaveLength(1);
+    expect(opened2[0].readyState).toBe(3);
+    expect(statuses2).toEqual([]);
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_STORAGE_KEY, type StorageLike } from "./lib/remoteConfig";
 
 /**
@@ -15,11 +15,17 @@ vi.mock("./wsTransport", () => ({
     url,
     token,
   })),
+  racedWsTransport: vi.fn((lanUrls: string[], relayUrl: string, token: string) => ({
+    kind: "raced",
+    lanUrls,
+    relayUrl,
+    token,
+  })),
 }));
 
 import { transportFactory } from "./transportFactory";
 import { tauriTransport } from "./tauriTransport";
-import { wsTransport } from "./wsTransport";
+import { racedWsTransport, wsTransport } from "./wsTransport";
 
 function storages(entries: Record<string, string> = {}): StorageLike {
   const map = new Map(Object.entries(entries));
@@ -124,5 +130,59 @@ describe("transportFactory", () => {
       removeItem: () => {},
     };
     expect(transportFactory({ storage: denied })).toEqual({ kind: "tauri" });
+  });
+});
+
+describe("transportFactory · lanUrls", () => {
+  // 每个用例都断言「调用/未调用」，上一条用例的调用不能漏进来。
+  beforeEach(() => {
+    vi.mocked(racedWsTransport).mockClear();
+    vi.mocked(wsTransport).mockClear();
+  });
+
+  it("races LAN against the relay on the primary slot when lanUrls are present", () => {
+    const config = {
+      url: "wss://relay.test/ws",
+      token: "yia_tok",
+      lanUrls: ["ws://192.168.1.5:19735/ws"],
+    };
+    expect(transportFactory({ storage: storages(), config })).toEqual({
+      kind: "raced",
+      lanUrls: ["ws://192.168.1.5:19735/ws"],
+      relayUrl: "wss://relay.test/ws",
+      token: "yia_tok",
+    });
+    expect(racedWsTransport).toHaveBeenCalledWith(
+      ["ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+    );
+  });
+
+  it("keeps wsTransport on the primary slot when no lanUrls are persisted", () => {
+    transportFactory({
+      storage: storages(remote("wss://relay.test/ws", "yia_tok")),
+    });
+    expect(racedWsTransport).not.toHaveBeenCalled();
+    expect(wsTransport).toHaveBeenCalledWith("wss://relay.test/ws", "yia_tok");
+  });
+
+  /**
+   * 副槽位连的是**另一个项目的** app-server，那里的局域网地址与这个项目的
+   * 监听端口未必相同；拿主槽位缓存的 lanUrls 去竞速会拨到别人的电脑上。
+   */
+  it("never races LAN on a remote project slot even when lanUrls are present", () => {
+    const config = {
+      url: "wss://relay.test/ws",
+      token: "t",
+      projects: [{ profileId: "proj-a", session: "base-proj-a" }],
+      lanUrls: ["ws://192.168.1.5:19735/ws"],
+    };
+    transportFactory({ config, slot: "proj-a" });
+    expect(racedWsTransport).not.toHaveBeenCalled();
+    expect(wsTransport).toHaveBeenLastCalledWith(
+      "wss://relay.test/ws?session=base-proj-a",
+      "t",
+    );
   });
 });
