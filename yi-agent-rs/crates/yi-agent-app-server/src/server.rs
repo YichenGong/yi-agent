@@ -329,13 +329,14 @@ pub(crate) struct RuntimeAttachments {
     /// 生产构造点统一调 [`crate::side_gate::from_process_environment`]；测试直接
     /// 给闭包，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
     pub(crate) side_gate: crate::side_gate::SideGate,
-    /// 看板开关。同样用**判定函数**：用户会在设置里拨它，装配时算一次的快照
-    /// 会让「关掉」在已运行的宿主上失效。
+    /// 看板开关。用**判定函数**而不是 `bool`，理由与 `side_gate` 相同：每请求
+    /// 现读，装配时的快照会让「关掉」在已运行的宿主上失效。
     ///
-    /// 之所以可注入：判定链要求 `build_kind == "dev"`，而 lib 测试从不注入
-    /// build info（恒为 `release`），在 RPC 臂里直接读会让「开关为开」那条主干
-    /// 永远走不到。生产构造点统一传
-    /// [`crate::kanban_gate::from_process_environment`]。
+    /// 生产构造点统一传 [`crate::kanban_gate::from_process_environment`]，它恒为
+    /// `true`——看板已是默认功能，不再有 `build_kind` 或 `flags.json` 门控。
+    /// 留成可注入的闭包只为测试：注入 `false` 走「用户显式关掉」那条防御分支
+    /// （[`crate::kanban_rpc::UnavailableReason::Disabled`]），以及验证判定是
+    /// 每请求现读而非装配快照。
     pub(crate) kanban_gate: crate::kanban_gate::KanbanGate,
     /// Where `preferences.json` lives, for the `onboarding_dismissed` marker.
     /// Injectable for the same reason `models_path` is: dismissing the first-run

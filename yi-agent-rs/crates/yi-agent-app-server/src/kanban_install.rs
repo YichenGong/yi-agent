@@ -34,7 +34,8 @@ pub(crate) fn is_added(project: &Path) -> bool {
 /// 记下「这个项目添加了看板」。
 ///
 /// `switch_at_add` 只写进文件供排查（用户报「我添加了却没生效」时能分清是全局
-/// 开关关着还是别的原因），**不参与任何自动决策**。
+/// 开关关着还是别的原因），**不参与任何自动决策**。看板转正后它恒为 `true`，
+/// 留着只为诊断——不要因为「值是常量」就删掉这个字段。
 pub(crate) fn mark_added(project: &Path, switch_at_add: bool) -> Result<(), String> {
     let path = added_path(project);
     let dir = path.parent().expect("added.json always has a parent");

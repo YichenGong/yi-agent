@@ -7,7 +7,11 @@ use serde::Deserialize;
 /// 三处必须**同名**，这是设计意图而不是巧合：
 /// - 监督器读的清单 `switch_key`（与 `always_on` 一起决定起不起进程）；
 /// - 看板自己读 `preferences.json` 时用的键（决定派不派活）；
-/// - 旧版设置页实验开关的键（已从 `yi-agent-flags` 毕业，仅作历史键名保留）。
+/// - `kanban/add` 写记录时引用的键（`added.json` 的 `switch_at_add`）。
+///
+/// 旧版设置页的实验开关键也用过它，但 `superpowers_kanban` 已从
+/// `yi-agent-flags` 毕业——保留同名只为让旧清单与旧偏好文件仍然可读，不再有
+/// 任何实验注册表条目靠它。
 pub const SWITCH_KEY: &str = "superpowers_kanban";
 
 /// 迁移期旧键：只读，不写。

@@ -48,6 +48,10 @@ pub(crate) enum UnavailableReason {
     /// socket 可连但读写超时（进程在忙或卡顿）。
     Busy,
     /// 全局开关 `superpowers_kanban` 为关。
+    ///
+    /// 生产不可达：看板已转正，生产判定恒为开。只有测试注入 `false` 的开关才
+    /// 会走到这里。**请勿「清理」**——它承载的是「用户显式关掉时绝不连 socket」
+    /// 那条防御分支（`board_outcome_for(..., switch_on: false, ...)`）。
     Disabled,
     /// 项目尚未添加看板（无清单且未记录 `added.json`）。
     NotAdded,
@@ -338,7 +342,8 @@ fn manifest_json(kanban_bin: &Path) -> Value {
         ],
         "switch_key": SWITCH_KEY,
         // 看板是默认功能：即便 release 构建且没有 `flags.json`，监督器也要启动。
-        // 与 `yi-agent-kanban-runner` 自述清单、随包参考文件逐字一致。
+        // 除 `command` 外，字段须与 `yi-agent-kanban-runner` 自述清单、随包参考
+        // 文件一致（有测试按 `serde_json::Value` 比对字段，不做逐字节比较）。
         "always_on": true,
         "stop_when_disabled": true,
         "session_driver": true,

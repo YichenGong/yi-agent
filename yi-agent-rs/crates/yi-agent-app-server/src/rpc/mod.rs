@@ -439,7 +439,8 @@ pub(crate) struct AppState<'a> {
     pub(crate) side_gate: &'a crate::side_gate::SideGate,
     /// 看板开关的判定函数。`kanban/board` 的读板臂、`kanban/add`、
     /// `kanban/mergeRequest` / `kanban/mergeCancel` 的转发臂共用这一个判定，
-    /// 免得几处各自读一次 `flags.json` 后给出互相矛盾的答案。
+    /// 免得几处各自展开后给出互相矛盾的答案（生产恒为开；测试注入 `false`
+    /// 走显式关闭的防御分支）。
     pub(crate) kanban_gate: &'a crate::kanban_gate::KanbanGate,
 
     // ---- 旁支会话(spec §8) ----

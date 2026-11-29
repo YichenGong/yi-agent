@@ -718,9 +718,9 @@ impl Harness {
 
     /// 看板写操作（`kanban/mergeRequest` / `kanban/mergeCancel`）的 RPC 级用例用。
     ///
-    /// 必须注入而不是拨 `flags.json`：生效判定要求 `build_kind == "dev"`，而本
-    /// crate 的 lib 测试从不注入 build info（恒为 `"release"`），写文件也只会
-    /// 得到「关」——那样「转发给看板」这条主干永远走不到。
+    /// 不注入时（`None`）harness 用的是生产判定，看板转正后它恒为**开**。需要
+    /// 注入的只有两类用例：验证「用户显式关掉」时绝不触碰 socket 的防御分支，
+    /// 以及验证判定是每请求现读的。
     ///
     /// 开关是**可翻转的**：用例可以在同一条连接上先关后开，验证判定是每请求
     /// 现读的，而不是装配时的快照。
@@ -1121,7 +1121,7 @@ impl Harness {
             // 默认静态装配；只有 `with_live_settings` 才注入共享实例。
             None,
             side_gate,
-            // 默认生产判定：既有用例不涉看板写操作。
+            // 默认生产判定：看板转正后恒为开，写操作臂开箱可达。
             None,
             // 默认自建活父表；只有垂直集成才注入宿主那一份。
             None,
@@ -1170,7 +1170,7 @@ impl Harness {
             side_registry,
             live_settings,
             side_gate,
-            // 默认生产判定：既有用例不涉看板写操作。
+            // 默认生产判定：看板转正后恒为开，写操作臂开箱可达。
             None,
             live_side_parents,
         )
@@ -1190,8 +1190,9 @@ impl Harness {
         side_registry: Option<Arc<crate::side_conversation::SideRegistry>>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
         side_gate: crate::side_gate::SideGate,
-        // 看板开关。`None` = 用生产判定（lib 测试里恒为关）。需要走「转发给
-        // 看板」那条主干的用例必须显式注入：那条判定链要求 dev 构建。
+        // 看板开关。`None` = 用生产判定（`from_process_environment`，恒为**开**）。
+        // 这不是巧合而是刻意的：看板是默认功能，写操作臂默认就该可达。只有需要
+        // 走「用户显式关掉」那条防御分支的用例才注入 `Arc::new(|| false)`。
         kanban_gate: Option<crate::kanban_gate::KanbanGate>,
         // 活跃父来源表:注入优先。垂直集成必须让 side 的 resolver 查**宿主自己**
         // 发布的那一份;自造第二份,测到的只是替身。
@@ -1207,6 +1208,9 @@ impl Harness {
             + Sync
             + 'static,
     {
+        // 不注入时用生产判定，也就是**开**：看板转正后写操作臂默认可达。
+        // `with_scope_and_kanban` 只在需要强制「关」或在同一条连接上中途翻转时
+        // 才用；默认开是有意的，别把它当成可随手改回的偶然值。
         let kanban_gate =
             kanban_gate.unwrap_or_else(|| Arc::new(crate::kanban_gate::from_process_environment));
         // 可翻转句柄。默认关：既有用例不看板写操作。`with_scope_and_kanban`

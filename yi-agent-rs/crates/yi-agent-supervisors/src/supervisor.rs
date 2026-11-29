@@ -177,11 +177,16 @@ impl Supervisor {
         self.running.len()
     }
 
-    /// 生效开关：**只看全局 flag**。
+    /// 生效开关：`always_on` 为真直接开，否则看全局 flag。
     ///
-    /// 项目层（`preferences.json`）故意不读：那个键由插件 daemon 自己写
-    /// （`switch.write`），停掉 daemon 就没人能把它打开，"关"会变成单向门。
-    /// 项目级的"这个项目干不干活"由插件自己解析。
+    /// `always_on` 清单（如今只有看板）不经任何开关判定就起——看板是默认功能，
+    /// 没有 `flags.json` 也要跑。其余清单仍由全局 flag 决定。
+    ///
+    /// 对**没有** `always_on` 的清单，项目层（`preferences.json`）故意不读：
+    /// 那个键由插件 daemon 自己写（`switch.write`），停掉 daemon 就没人能把它
+    /// 打开，"关"会变成单向门。项目级的"这个项目干不干活"由插件自己解析。
+    /// 这类清单的 `switch_key` 仍是必填非空（fail-closed：拼错的清单不会被当成
+    /// 默认开启）。
     pub fn desired_on(&self, manifest: &SupervisorManifest) -> bool {
         manifest.always_on || self.flag_on(&manifest.switch_key)
     }
