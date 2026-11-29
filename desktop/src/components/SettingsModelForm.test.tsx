@@ -1,0 +1,168 @@
+/** @vitest-environment jsdom */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { SettingsModelForm, type ModelDraft } from "./SettingsModelForm";
+import type { ModelEntryView } from "../lib/models";
+
+afterEach(cleanup);
+
+function makeDraft(overrides: Partial<ModelDraft> = {}): ModelDraft {
+  return {
+    original: "Claude",
+    name: "Claude",
+    provider: "anthropic",
+    api_url: "https://api.anthropic.com",
+    model: "claude-sonnet-4-5",
+    api_key: "",
+    keyEdited: false,
+    api_style: "",
+    reasoning_effort: "",
+    ...overrides,
+  };
+}
+
+const EXISTING: ModelEntryView = {
+  name: "Claude",
+  provider: "anthropic",
+  api_url: "https://api.anthropic.com",
+  model: "claude-sonnet-4-5",
+  has_key: true,
+  api_key_masked: "••••1234",
+};
+
+describe("SettingsModelForm", () => {
+  it("shows masked key status in edit mode without pre-filling the password input", () => {
+    render(
+      <SettingsModelForm
+        draft={makeDraft()}
+        existingEntry={EXISTING}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("编辑 Claude")).toBeTruthy();
+    expect(screen.getByText("已保存 ••••1234")).toBeTruthy();
+    const keyInput = screen.getByLabelText("API 密钥") as HTMLInputElement;
+    expect(keyInput.value).toBe("");
+    expect(keyInput.placeholder).toBe("留空则保留原密钥");
+  });
+
+  it("shows a /v1 hint when openai api_url looks like it is missing /v1", () => {
+    render(
+      <SettingsModelForm
+        draft={makeDraft({
+          original: null,
+          name: "GW",
+          provider: "openai",
+          api_url: "https://gateway.example",
+        })}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("新增模型")).toBeTruthy();
+    expect(screen.getByText(/以 \/v1 结尾/)).toBeTruthy();
+  });
+
+  it("wires back/cancel, test, save, advanced toggle, and keyEdited patch", () => {
+    const onPatch = vi.fn();
+    const onToggleAdvanced = vi.fn();
+    const onTest = vi.fn();
+    const onSave = vi.fn();
+    const onCancel = vi.fn();
+
+    render(
+      <SettingsModelForm
+        draft={makeDraft()}
+        existingEntry={EXISTING}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError="保存出错"
+        testResult={{ ok: true, reason: null }}
+        isMobile={false}
+        onPatch={onPatch}
+        onToggleAdvanced={onToggleAdvanced}
+        onTest={onTest}
+        onSave={onSave}
+        onCancel={onCancel}
+      />,
+    );
+
+    expect(screen.getByRole("alert").textContent).toBe("保存出错");
+    expect(screen.getByText("连接成功")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("API 密钥"), { target: { value: "sk-new" } });
+    expect(onPatch).toHaveBeenCalledWith({ api_key: "sk-new", keyEdited: true });
+
+    fireEvent.click(screen.getByRole("button", { name: /高级/ }));
+    expect(onToggleAdvanced).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "测试" }));
+    expect(onTest).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /返回/ }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables all form inputs and selects when disabled is true", () => {
+    render(
+      <SettingsModelForm
+        draft={makeDraft()}
+        existingEntry={EXISTING}
+        effortTiers={["low", "high"]}
+        advancedOpen
+        busy={false}
+        testing={false}
+        disabled
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    expect((screen.getByLabelText("名称") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("模型标识") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("API 格式") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText("API 地址") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("API 密钥") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("推理档位") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText("API 通道") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "测试" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
