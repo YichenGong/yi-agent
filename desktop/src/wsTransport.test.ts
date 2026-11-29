@@ -1,5 +1,11 @@
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { withToken, wsTransport } from "./wsTransport";
+import {
+  isGzipHeader,
+  supportsGzipDecompression,
+  withToken,
+  wsTransport,
+} from "./wsTransport";
 
 /**
  * Minimal stand-in for the browser `WebSocket` so the transport can be driven
@@ -12,6 +18,7 @@ import { withToken, wsTransport } from "./wsTransport";
  */
 class FakeWebSocket {
   readyState = 0; // CONNECTING
+  binaryType = "blob";
   sent: string[] = [];
   onopen: ((ev?: unknown) => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
@@ -34,7 +41,8 @@ class FakeWebSocket {
     this.onopen?.({});
   }
 
-  receive(data: string): void {
+  /** Push a frame as the server would deliver it (text or binary per binaryType). */
+  receive(data: string | ArrayBuffer): void {
     this.onmessage?.({ data });
   }
 }
@@ -182,5 +190,98 @@ describe("wsTransport", () => {
     transport.onMessage((m) => seen.push(m));
     expect(() => fake.receive("not json")).not.toThrow();
     expect(seen).toHaveLength(0);
+  });
+});
+
+/** Poll until `predicate` holds (keeps the async frame tests deterministic). */
+async function vi_waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error("timed out waiting for condition");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+/**
+ * End-to-end gzip frames. The server compresses frames `>= 1024 B` on a connection
+ * that negotiated `compression: ["gzip"]`; the transport must decompress them and,
+ * critically, keep delivery order when a decompression is still in flight and a
+ * small plain `Text` frame arrives right behind it.
+ */
+describe("wsTransport gzip binary frames", () => {
+  /** A real gzip-compressed JSON frame as an `ArrayBuffer`, like the server sends. */
+  function gzipFrame(frame: unknown): ArrayBuffer {
+    const gz = gzipSync(Buffer.from(JSON.stringify(frame), "utf8"));
+    // A fresh ArrayBuffer copy, exactly what `binaryType = "arraybuffer"` yields.
+    return gz.buffer.slice(gz.byteOffset, gz.byteOffset + gz.byteLength) as ArrayBuffer;
+  }
+
+  it("asks the socket for ArrayBuffer binary frames", () => {
+    const { fake } = make();
+    expect(fake.binaryType).toBe("arraybuffer");
+  });
+
+  it("detects the gzip magic and reports decompression support", () => {
+    expect(isGzipHeader(new Uint8Array([0x1f, 0x8b, 0x08]))).toBe(true);
+    expect(isGzipHeader(new Uint8Array([0x7b, 0x22]))).toBe(false);
+    expect(isGzipHeader(new Uint8Array([]))).toBe(false);
+    expect(supportsGzipDecompression()).toBe(true);
+  });
+
+  it("decompresses a gzip ArrayBuffer frame and hands it to onMessage", async () => {
+    const { fake, transport } = make();
+    const seen: unknown[] = [];
+    transport.onMessage((m) => seen.push(m));
+    fake.receive(gzipFrame({ jsonrpc: "2.0", id: 9, result: { ok: true } }));
+    // Decompression is asynchronous; flush the microtask/stream turns.
+    await vi_waitFor(() => seen.length === 1);
+    expect(seen[0]).toEqual({ jsonrpc: "2.0", id: 9, result: { ok: true } });
+  });
+
+  it("decodes a plain UTF-8 ArrayBuffer frame as a fallback", async () => {
+    const { fake, transport } = make();
+    const seen: unknown[] = [];
+    transport.onMessage((m) => seen.push(m));
+    const plain = new TextEncoder().encode(
+      JSON.stringify({ jsonrpc: "2.0", method: "item/delta", params: { delta: "x" } }),
+    );
+    fake.receive(plain.buffer as ArrayBuffer);
+    await vi_waitFor(() => seen.length === 1);
+    expect((seen[0] as { method: string }).method).toBe("item/delta");
+  });
+
+  it("delivers a large gzip frame before a small Text frame that arrives right behind it", async () => {
+    const { fake, transport } = make();
+    const order: string[] = [];
+    transport.onMessage((m) => order.push((m as { method: string }).method));
+    // Frame "a" is compressed (async to decode); "b" is a tiny plain Text frame
+    // that must NOT overtake it.
+    fake.receive(gzipFrame({ jsonrpc: "2.0", method: "a" }));
+    fake.receive(JSON.stringify({ jsonrpc: "2.0", method: "b" }));
+    await vi_waitFor(() => order.length === 2);
+    expect(order).toEqual(["a", "b"]);
+  });
+
+  it("keeps order across several compressed frames interleaved with text", async () => {
+    const { fake, transport } = make();
+    const order: string[] = [];
+    transport.onMessage((m) => order.push((m as { method: string }).method));
+    fake.receive(gzipFrame({ jsonrpc: "2.0", method: "a" }));
+    fake.receive(JSON.stringify({ jsonrpc: "2.0", method: "b" }));
+    fake.receive(gzipFrame({ jsonrpc: "2.0", method: "c" }));
+    fake.receive(JSON.stringify({ jsonrpc: "2.0", method: "d" }));
+    await vi_waitFor(() => order.length === 4);
+    expect(order).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("drops a corrupt gzip frame without stalling the frames after it", async () => {
+    const { fake, transport } = make();
+    const order: string[] = [];
+    transport.onMessage((m) => order.push((m as { method: string }).method));
+    // Valid gzip magic, garbage body: decoding rejects.
+    fake.receive(new Uint8Array([0x1f, 0x8b, 0x00, 0x01]).buffer as ArrayBuffer);
+    fake.receive(JSON.stringify({ jsonrpc: "2.0", method: "after" }));
+    await vi_waitFor(() => order.length === 1);
+    expect(order).toEqual(["after"]);
   });
 });

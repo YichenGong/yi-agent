@@ -26,6 +26,37 @@ export function withToken(url: string, token: string): string {
 }
 
 /**
+ * Whether this webview can decompress gzip frames (`DecompressionStream("gzip")`).
+ *
+ * iOS Safari 16.4+ / WKWebView and every current desktop Chromium have it. When
+ * it is absent we simply never negotiate compression — the server keeps sending
+ * plain `Text` frames, so an old webview behaves exactly as before.
+ */
+export function supportsGzipDecompression(): boolean {
+  return typeof DecompressionStream === "function";
+}
+
+/** gzip magic bytes (`1f 8b`): the only binary frame the server can send. */
+export function isGzipHeader(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/**
+ * Decode one inbound `binaryType = "arraybuffer"` frame to its JSON text.
+ *
+ * The server only compresses with gzip, but tolerates a plain UTF-8 payload so a
+ * frame from an older server (or a relay adding a frame of its own) still works.
+ * A `Blob` is accepted for webviews that ignore `binaryType`.
+ */
+async function decodeBinaryFrame(data: ArrayBuffer | Blob): Promise<string> {
+  const buf = data instanceof Blob ? await data.arrayBuffer() : data;
+  const bytes = new Uint8Array(buf);
+  if (!isGzipHeader(bytes)) return new TextDecoder().decode(bytes);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).text();
+}
+
+/**
  * `Transport` backed by a plain WebSocket — the remote client's half of the
  * app-server protocol.
  *
@@ -44,6 +75,9 @@ export function wsTransport(
   factory: WebSocketFactory = (u) => new WebSocket(u),
 ): Transport {
   const socket = factory(withToken(url, token));
+  // Ask for `ArrayBuffer` (not `Blob`) so a compressed frame needs no extra async
+  // conversion: the WebSocket API has no way to decode it itself.
+  socket.binaryType = "arraybuffer";
   const messageHandlers = new Set<(message: unknown) => void>();
   const requestHandlers = new Set<(request: ApprovalRequest) => void>();
   const statusHandlers = new Set<(status: { state: string; code?: number | null }) => void>();
@@ -81,10 +115,11 @@ export function wsTransport(
     opened = true;
     settle((w) => w.resolve());
   };
-  socket.onmessage = (e) => {
+  /** Classify one already-decoded JSON text frame and fan it out. */
+  const dispatchJsonText = (raw: string): void => {
     let v: unknown;
     try {
-      v = JSON.parse(typeof e.data === "string" ? e.data : String(e.data));
+      v = JSON.parse(raw);
     } catch {
       return; // A non-JSON frame is not part of the protocol; drop it.
     }
@@ -95,6 +130,44 @@ export function wsTransport(
     } else {
       for (const h of messageHandlers) h(v);
     }
+  };
+
+  // Strict inbound ordering across an *asynchronous* step. Decompressing a large
+  // `Binary` frame takes a few microtasks, so a small `Text` frame arriving right
+  // behind it would otherwise overtake it and hand `RpcClient` reordered frames.
+  // While anything is in flight every later frame queues behind `inboundChain`;
+  // when the chain is idle a `Text` frame is dispatched synchronously (zero
+  // latency, and the existing synchronous tests keep working).
+  let pendingInbound = 0;
+  let inboundChain: Promise<void> = Promise.resolve();
+  socket.onmessage = (e) => {
+    if (typeof e.data === "string") {
+      if (pendingInbound === 0) {
+        dispatchJsonText(e.data);
+        return;
+      }
+      pendingInbound += 1;
+      inboundChain = inboundChain
+        .then(() => dispatchJsonText(e.data))
+        .finally(() => {
+          pendingInbound -= 1;
+        });
+      return;
+    }
+    // A binary frame is always a compressed (or plain UTF-8) JSON payload.
+    const binary = e.data as ArrayBuffer | Blob;
+    pendingInbound += 1;
+    inboundChain = inboundChain
+      .then(async () => {
+        try {
+          dispatchJsonText(await decodeBinaryFrame(binary));
+        } catch {
+          // A corrupt frame is dropped; it must not poison the rest of the chain.
+        }
+      })
+      .finally(() => {
+        pendingInbound -= 1;
+      });
   };
   socket.onclose = (e) => {
     closed = true;
