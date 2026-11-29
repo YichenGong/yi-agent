@@ -90,6 +90,23 @@ describe("MessageInput", () => {
     expect(onSend).toHaveBeenCalledWith("hello");
   });
 
+  it("disables submit and shows 压缩中… while compacting, keeping textarea editable", () => {
+    const onSend = vi.fn(async () => true);
+    const onDraftChange = vi.fn();
+    renderInput({ compacting: true, value: "next message", onSend, onDraftChange });
+
+    const btn = screen.getByRole("button", { name: "压缩中…" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(textarea.disabled).toBe(false);
+    fireEvent.change(textarea, { target: { value: "still typing" } });
+    expect(onDraftChange).toHaveBeenCalledWith("still typing");
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("does not send when Enter confirms an IME candidate (keyCode 229)", () => {
     // macOS WKWebView (what Tauri uses) rebuilds the committing keydown after the
     // composition is torn down: isComposing is false, keyCode is forced to 229.

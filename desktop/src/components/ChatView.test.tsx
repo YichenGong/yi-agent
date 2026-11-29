@@ -339,6 +339,26 @@ describe("ChatView notices", () => {
     expect(screen.getByText("读取上下文状态失败: boom")).toBeTruthy();
   });
 
+  it("renders compact notice body as CompactCard and forwards retry callback", () => {
+    const onRetryCompact = vi.fn();
+    const item: NoticeItem = {
+      type: "notice",
+      id: "local-c1",
+      text: "",
+      body: {
+        kind: "compact",
+        phase: "failed",
+        startedAt: 1000,
+        finishedAt: 2000,
+        error: "upstream error",
+      },
+    };
+    render(<ChatView items={[item]} onRetryCompact={onRetryCompact} />);
+    expect(screen.getByText("压缩失败")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(onRetryCompact).toHaveBeenCalledWith("local-c1");
+  });
+
   it("renders a plain notice as the compact capsule", () => {
     const list = [{ type: "notice", id: "n2", text: "对话已清空" }] as unknown as (
       | Item
