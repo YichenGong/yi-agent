@@ -553,13 +553,6 @@ export default function App() {
    */
   const islandTouchedRef = useRef(false);
   /**
-   * 看板开关（`flags/list` 里的 `superpowers_kanban`）。`null` = 还不知道。
-   *
-   * 与 `leadAgentEnabled` 同一套语义：只有 `=== true` 才算开。开关只在开发版
-   * 可能为真（闸门在 `yi-agent-flags::store`），所以前端不必再判 `buildKind`。
-   */
-  const [kanbanEnabled, setKanbanEnabled] = useState<boolean | null>(null);
-  /**
    * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
    *
    * 由用户从侧栏右键（或项目下方那条常驻行）点名打开，占满主区域（会话页里
@@ -1174,10 +1167,10 @@ export default function App() {
    * 读失败就当没有：不显示一个未确认的入口，比显示一个点了会失败的入口好。
    *
    * 读的是 `sess.groupsRef` 而不是 `sess.groups`，因此本函数依赖数组为空、身份
-   * 稳定。这一点是必须的：`flagsCall` 的依赖数组也是空的，它在用户于设置里
-   * 拨开开关时会调用本函数。若这里闭包的是渲染期的 `sess.groups`，`flagsCall`
-   * 捕获的永远是首帧那一版（那时分组通常还是空数组），拨开开关后就会把
-   * 已添加项目全部判成未添加——右键菜单清一色「添加看板」。
+   * 稳定。这一点是必须的：它被 `addKanban` / `removeKanban` 以稳定身份引用，
+   * 也被下面那条「分组变化即重读」的 effect 依赖。若这里闭包的是渲染期的
+   * `sess.groups`，就会捕获首帧那一版（那时分组通常还是空数组），把已添加项目
+   * 全部判成未添加——右键菜单清一色「添加看板」。
    */
   const refreshKanbanAdded = useCallback(async () => {
     const projects = sess.groupsRef.current.map((group) => group.workspace);
@@ -1287,19 +1280,9 @@ export default function App() {
         setLeadAgentEnabled(read("lead_agent"));
         // 灵动岛**不再**在这里处理：它已经毕业成 preferences.json 里的普通偏好，
         // 由「特色功能」页走 `ui/settings/write` + `onToggleDynamicIsland`。
-        // 看板开关回灌。与上面两个开关同一理由：不回灌的话，用户在设置里拨开
-        // 「superpowers kanban」后界面上什么都不会发生——右键菜单不会长出
-        // 「打开看板」，面板也不会出现，只能重启。读的是刚回读的权威值。
-        //
-        // 关掉时**不**收起已打开的项目看板：设计 §7.2 要求点进去看到
-        // 「看板已暂停：全局开关已关闭」，自动收掉等于把这句话也一并藏了，
-        // 用户只会觉得「我刚开着它自己没了」。
-        const kanbanOn = read("superpowers_kanban");
-        setKanbanEnabled(kanbanOn);
-        // 无论拨开还是拨关都要重新读「哪些项目已添加」：开关关着时已添加的项目
-        // 仍需在右键菜单里显示「看板已暂停」并允许移除（设计 §5.2），所以这份
-        // 列表不能由开关门控。
-        void refreshKanbanAdded();
+        // 看板**也不在这里**处理：它已转正为默认功能，不由 `flags/list` 门控，
+        // 因而拨任何实验开关都不该再触发看板入口的重算。已添加项目列表由
+        // `sess.groups` 变化与添加/移除成功后的 `refreshKanbanAdded()` 维护。
         // 关掉旁问开关时立刻清掉**本地**槽位的旁支视图。宿主那边的 `close_all`
         // 已经把它们都关了，界面上再挂着就是点不动的空壳（点进去只会得到
         // `side_not_found`）。
@@ -1566,7 +1549,6 @@ export default function App() {
    * 这里必须显式依赖 `sess.groups`：`refreshKanbanAdded` 读的是 `groupsRef`、
    * 身份稳定（依赖数组为空），只依赖它是不会在分组变化时重跑的。`sess.workspaces`
    * （`workspace/list`）不参与：入口挂在组头上，而组头只来自 `thread/listAll`。
-   * 开关关着时也读：读取是只读的，且关掉开关后列表不参与渲染。
    */
   useEffect(() => {
     void refreshKanbanAdded();
@@ -3078,7 +3060,6 @@ export default function App() {
       setBuildKind,
       setLeadAgentEnabled,
       setIslandEnabled,
-      setKanbanEnabled,
       watchmanTouchedRef,
       islandTouchedRef,
       setWatchmanEnabled,
@@ -4857,9 +4838,6 @@ export default function App() {
               onBrowse={onBrowse}
               // 右键项目 →「打开看板」：看板是项目级特性，入口就该在项目上。
               //
-              // 不按开关门控：开关关着时已添加的项目也要能点开，进去看到
-              // 「看板已暂停」（设计 §5.2 / §7.2）。未添加的项目在开关关着时
-              // 仍然没有这个入口，因为 `onAddKanban` 才是被门控的那一个。
               // 首次打开看板也要弹一次：有用户是先「添加看板」但没当场看，
               // 也可能是从旧版本升上来、项目早已添加。两个入口各自判断一次
               // `hasSeenKanbanGuide()` 才是真正的「首次」——任一路径看过之后，
@@ -4870,14 +4848,12 @@ export default function App() {
               }}
               // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
               //
-              // 注意 `kanbanAdded` 与 `onRemoveKanban` **不按开关门控**：设计 §5.2
-              // 要求「开关关着、项目已添加」时仍能看到看板已暂停、并且能移除它。
-              // 若这里跟着开关传空数组，用户就没法在关闭状态下清理自己添加过的看板。
+              // 看板已转正为默认功能：入口对 release 与 dev 一律可见，不再由
+              // `superpowers_kanban` 开关门控。未添加的项目给「添加看板」，
+              // 已添加的给「打开看板」与「移除看板」。
               kanbanAdded={kanbanAdded}
-              onAddKanban={kanbanEnabled === true ? addKanban : undefined}
+              onAddKanban={addKanban}
               onRemoveKanban={removeKanban}
-              // 开关关着时右键显示「看板已暂停」，但常驻行仍在（设计 §7.2）。
-              kanbanPaused={kanbanEnabled !== true}
               // 侧栏那行要能标出「当前看的就是这个项目的板」。
               activeKanbanProject={kanbanProject}
               isMobile={isMobile}
@@ -4944,7 +4920,6 @@ export default function App() {
                 </div>
                 <ProjectKanban
                   enabled
-                  paused={kanbanEnabled !== true}
                   project={kanbanProject}
                   call={kanbanCall}
                   onOpenThread={(threadId) => {
