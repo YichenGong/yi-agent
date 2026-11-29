@@ -336,14 +336,15 @@ impl ThreadRoot {
     ///
     /// Separate from [`Self::from_handle`] because the two ids are not the same
     /// thing: `AttachedRoot::session_id` is the daemon's root session, which is
-    /// minted fresh on every attach, while a conversation's container key is
-    /// `thread:<thread_id>` -- stable across restarts and retries. Adopting with
-    /// the session id would make this conversation's container a *second* task:
+    /// minted fresh on every attach, while a conversation's application-root key
+    /// is `thread:<thread_id>` -- stable across restarts and retries. Adopting
+    /// with the session id would make this conversation's root a *second* task:
     /// the root the host attached (keyed by the thread) plus one derived from the
-    /// session, and a turn's fence would name whichever the write happened to use.
+    /// session, so which task a later write names would depend on the path it
+    /// took.
     ///
     /// A host that keys its application root by the conversation passes that key
-    /// here, which is what makes the attached root and the container one task.
+    /// here, which is what makes the attached root and the conversation one task.
     pub fn adopt(
         binding: Arc<RuntimeBinding>,
         root: AttachedRoot,

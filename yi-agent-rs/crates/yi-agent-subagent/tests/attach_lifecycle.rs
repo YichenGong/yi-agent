@@ -338,6 +338,73 @@ fn serve_stale_root_for_real_requests(socket: &Path) -> std::sync::mpsc::Receive
     receiver
 }
 
+/// A peer that has finished binding: it answers `Status` and admits the project
+/// attach, then parks. Used to model the moment a starting daemon's socket
+/// appears, without racing a second real daemon for the instance lock.
+///
+/// The thread never returns; drop the `JoinHandle` to leave it parked.
+fn serve_a_binding_peer(socket: &Path) -> ! {
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent).expect("the socket directory");
+    }
+    let _ = std::fs::remove_file(socket);
+    let listener = std::os::unix::net::UnixListener::bind(socket).expect("the fake peer binds");
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let Ok(cloned) = stream.try_clone() else {
+            continue;
+        };
+        let mut line = String::new();
+        {
+            use std::io::BufRead;
+            if std::io::BufReader::new(cloned)
+                .read_line(&mut line)
+                .is_err()
+                || line.is_empty()
+            {
+                continue;
+            }
+        }
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let kind = request
+            .get("command")
+            .and_then(|value| value.get("type"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        let result = match kind {
+            "AttachApplicationRoot" => serde_json::json!({
+                "type": "ApplicationRootAttached",
+                "session_id": "session-of-the-joined-peer",
+                "root_task_id": "root-of-the-joined-peer",
+                "message_capability": "capability-of-the-joined-peer",
+                "workspace": {
+                    "lease_id": "00000000-0000-0000-0000-0000000000aa",
+                    "repository_root": "/tmp/joined-peer-fixture",
+                    "path": "/tmp/joined-peer-fixture",
+                    "branch": "main",
+                    "parent_branch": "main",
+                    "base_commit": "0000000000000000000000000000000000000000",
+                },
+            }),
+            // `Status` is the liveness probe; anything else is not exercised here.
+            _ => serde_json::json!({ "type": "Status", "high_water_event_id": 0 }),
+        };
+        let envelope = serde_json::json!({
+            "protocol_version": yi_agent_store::ipc::PROTOCOL_VERSION,
+            "request_id": request.get("request_id").cloned().unwrap_or_default(),
+            "result": result,
+        });
+        let _ = writer(&mut stream, &envelope);
+    }
+    // `incoming()` only ends if the listener breaks; keep the peer "alive" rather
+    // than letting the thread return, so the socket never looks dead mid-test.
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
 fn writer(
     stream: &mut std::os::unix::net::UnixStream,
     envelope: &serde_json::Value,
@@ -396,6 +463,173 @@ fn a_conversation_root_sends_its_linked_roots_to_the_daemon() {
     );
 
     yi_agent_subagent::attach::detach_root(&attached.socket_path, &attached.attached_root);
+}
+
+/// A clean git project attaches, its root activates from the first real prompt,
+/// activating again is a no-op rather than an error, and detaching always
+/// succeeds.
+///
+/// Trimmed from the removed `a_clean_git_project_attaches_activates_delegates_and_detaches`:
+/// its delegated-spawn half needed the per-turn fence this task deletes, but its
+/// activation assertions never did. They are the only coverage of
+/// `attach::activate_root` idempotency and of `ThreadRoot::activate` in this
+/// crate, and `activate` is a surface the simplification must leave intact.
+#[test]
+fn a_clean_git_project_attaches_and_reactivates_its_root() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime_dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+
+    let attached = yi_agent_subagent::attach::attach_project_runtime(
+        &cfg,
+        runtime_dir.path().to_path_buf(),
+        &isolated_models_path(repo.path()),
+    )
+    .expect("a clean git project must attach");
+    assert!(
+        attached
+            .workspace_root
+            .starts_with(repo.path().canonicalize().unwrap()),
+        "the root runs inside the project checkout, got {}",
+        attached.workspace_root.display()
+    );
+
+    yi_agent_subagent::attach::activate_root(
+        &attached.socket_path,
+        &attached.attached_root,
+        "investigate the build",
+    )
+    .expect("activation must succeed");
+    // Activation is idempotent, so a second thread activating the same root is safe.
+    yi_agent_subagent::attach::activate_root(
+        &attached.socket_path,
+        &attached.attached_root,
+        "investigate the build",
+    )
+    .expect("a second activation must be a no-op, not an error");
+
+    // The same idempotency through the conversation handle the hosts actually
+    // drive: `ThreadRoot::activate` mints/refreshes this conversation's own root
+    // and must also tolerate being called twice for one turn.
+    let binding = yi_agent_subagent::binding::RuntimeBinding::fixed(
+        yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: attached.socket_path.clone(),
+            workspace_root: attached.workspace_root.clone(),
+            session_id: attached.attached_root.session_id.clone(),
+            task_id: attached.attached_root.task_id.clone(),
+            capability: attached.attached_root.capability.clone(),
+        },
+    );
+    let thread = ThreadRoot::new(
+        Arc::clone(&binding),
+        "thread-activate",
+        repo.path().to_path_buf(),
+        Vec::new(),
+    );
+    thread.attach().expect("the conversation root attaches");
+    thread
+        .activate("investigate the build")
+        .expect("the conversation root activates");
+    thread
+        .activate("investigate the build")
+        .expect("a second ThreadRoot::activate must be a no-op, not an error");
+
+    // Detaching a conversation whose root is live must not fail.
+    thread.detach();
+    yi_agent_subagent::attach::detach_root(&attached.socket_path, &attached.attached_root);
+}
+
+/// A daemon shared by several conversations, each with its own root: this is the
+/// desktop app's shape, and the reason the child budget must not be shared
+/// project-wide.
+///
+/// Trimmed from the removed `delegation_tools_act_as_the_conversations_own_root`:
+/// its cross-conversation isolation half spawned a child *under a turn* (a fenced
+/// step this task deletes), so that assertion moves with the fence. What is kept
+/// here is the identity half that never needed a turn -- two conversations in one
+/// directory own two distinct roots, and each one's delegation handle names its
+/// own root, which is what makes the tools act as their own conversation.
+#[test]
+fn two_conversations_in_one_directory_own_distinct_roots() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime_dir = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+    let attached = yi_agent_subagent::attach::attach_project_runtime(
+        &cfg,
+        runtime_dir.path().to_path_buf(),
+        &isolated_models_path(repo.path()),
+    )
+    .expect("a clean git project must attach");
+
+    // One shared binding (one daemon), two conversations: exactly the desktop
+    // app-server's arrangement.
+    let binding = yi_agent_subagent::binding::RuntimeBinding::fixed(
+        yi_agent_subagent::binding::RuntimeHandle {
+            socket_path: attached.socket_path.clone(),
+            workspace_root: attached.workspace_root.clone(),
+            session_id: attached.attached_root.session_id.clone(),
+            task_id: attached.attached_root.task_id.clone(),
+            capability: attached.attached_root.capability.clone(),
+        },
+    );
+    let thread_a = ThreadRoot::new(
+        Arc::clone(&binding),
+        "thread-a",
+        repo.path().to_path_buf(),
+        Vec::new(),
+    );
+    let thread_b = ThreadRoot::new(
+        Arc::clone(&binding),
+        "thread-b",
+        repo.path().to_path_buf(),
+        Vec::new(),
+    );
+    thread_a.attach().expect("conversation A attaches");
+    thread_b.attach().expect("conversation B attaches");
+
+    let id_a = thread_a.root_task_id().expect("A is attached");
+    let id_b = thread_b.root_task_id().expect("B is attached");
+    assert_ne!(
+        id_a, id_b,
+        "two conversations in one directory must own two distinct roots"
+    );
+    assert_eq!(
+        thread_a.handle().expect("A resolves a handle").task_id,
+        id_a,
+        "the delegation tools act as their own conversation's root"
+    );
+    assert_eq!(
+        thread_b.handle().expect("B resolves a handle").task_id,
+        id_b
+    );
+
+    yi_agent_subagent::attach::detach_root(&attached.socket_path, &attached.attached_root);
+}
+
+/// The counterpart to the old-daemon test: a real current daemon must report
+/// `Supported`. Without this pair, a probe that always answered `Unsupported`
+/// would pass the old-daemon test and the feature would silently be a no-op.
+#[test]
+fn a_current_daemon_reports_live_apply_support() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let cfg = config_for(repo.path());
+
+    let owned = yi_agent_subagent::attach::ensure_owned_runtime(
+        &cfg,
+        runtime.path().to_path_buf(),
+        &isolated_models_path(repo.path()),
+    )
+    .expect("a dead runtime must be replaced with a fresh one");
+
+    assert_eq!(
+        yi_agent_subagent::attach::probe_live_apply(&owned.socket_path),
+        yi_agent_subagent::attach::LiveApplyProbe::Supported,
+        "a daemon built from this tree applies settings live and must say so"
+    );
 }
 
 /// With nothing listening, the runtime must be created rather than reported as
@@ -947,19 +1181,21 @@ fn a_socket_that_appears_just_after_the_probe_is_waited_for() {
         "precondition: the peer has not bound its socket yet"
     );
 
+    // 这个用例要钉的是「启动窗口里出现的 socket 会被等到并加入」, 不是
+    // 「两个真 daemon 谁先抢到实例锁」。过去它让后台线程 drop 锁后再起一个真
+    // daemon, 于是调用方在同一瞬间也可能夺得锁、自己起 daemon, 后台线程拿到
+    // `AlreadyRunning` 并 panic —— 基线实测约 1/3 概率随机变红。
+    //
+    // 现在锁始终由本线程持有(对端一直处于"拿走锁、还没 bind"的状态), 后台只
+    // 负责在窗口内 bind 出 socket 并应答 `Status` 与 `AttachApplicationRoot`:
+    // 调用方必然先走 `AlreadyRunning` + ENOENT 的等待路径, 再加入这个对端,
+    // 永远不会反过来抢锁。这正是被测逻辑的语义, 且没有可抢的东西。
     let late = {
         let socket = socket.clone();
-        let database = runtime.path().join("runtime.sqlite");
-        let factory =
-            yi_agent_subagent::attach::worker_factory(&cfg, socket, &models).expect("factory");
-        let runtime_dir = runtime.path().to_path_buf();
         std::thread::spawn(move || {
             // 让调用方先进入 `AlreadyRunning` + ENOENT 的那条路径。
             std::thread::sleep(Duration::from_millis(200));
-            // 交棒: 释放锁后由真正的 daemon 重新持有并 bind。
-            drop(lock);
-            yi_agent_store::ipc::Daemon::start_with_factory(&runtime_dir, &database, factory)
-                .expect("the late daemon must start")
+            serve_a_binding_peer(&socket)
         })
     };
 
@@ -981,7 +1217,10 @@ fn a_socket_that_appears_just_after_the_probe_is_waited_for() {
     );
 
     drop(attached);
-    drop(late.join().expect("the late daemon thread must not panic"));
+    drop(late);
+    // The lock is released last, after the caller has already joined: the peer was
+    // "starting" for the whole attach window, exactly as a real `daemon serve` is.
+    drop(lock);
 }
 
 /// 重试必须有界: 对端拿了锁却永远不 bind 时, `ensure_owned_runtime` 必须

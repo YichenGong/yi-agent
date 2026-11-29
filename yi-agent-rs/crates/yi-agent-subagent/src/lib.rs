@@ -4,7 +4,8 @@
 //!
 //! There is one delegation tool set: [`register_attached_root_tools`], backed by
 //! the conversation's attached [`crate::thread_root::ThreadRoot`]. The per-turn
-//! `SessionTurn*Tool` pair was removed with the turn-fencing protocol.
+//! `SessionTurn*Tool` set (all five delegation tools) was removed with the
+//! turn-fencing protocol.
 //!
 //! The TUI and the desktop app-server both drive the same daemon contract, so
 //! both build their runtime wiring here rather than each keeping a copy.
