@@ -1,0 +1,143 @@
+/** @vitest-environment jsdom */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { SettingsModelList } from "./SettingsModelList";
+import type { ModelEntryView } from "../lib/models";
+
+afterEach(cleanup);
+
+function makeEntry(overrides: Partial<ModelEntryView> = {}): ModelEntryView {
+  return {
+    name: "Claude",
+    provider: "anthropic",
+    api_url: "https://api.anthropic.com",
+    model: "claude-sonnet-4-5",
+    has_key: true,
+    api_key_masked: "••••1234",
+    ...overrides,
+  };
+}
+
+describe("SettingsModelList", () => {
+  it("renders concise rows with badges and omits raw URL and key mask", () => {
+    const models = [
+      makeEntry({
+        name: "Primary",
+        model: "claude-sonnet-4-5",
+        provider: "anthropic",
+        api_url: "https://secret-gateway.example/anthropic",
+        api_key_masked: "••••9876",
+        reasoning_capabilities: {
+          anthropic: { supported: ["low", "medium", "high", "max"], probed_at: 1 },
+        },
+      }),
+      makeEntry({
+        name: "Worker",
+        model: "gpt-4.1-mini",
+        provider: "openai",
+        api_url: "https://gateway.example",
+        has_key: false,
+        api_key_masked: "",
+      }),
+    ];
+
+    const { container } = render(
+      <SettingsModelList
+        models={models}
+        defaultModel="Primary"
+        subagentModel="Worker"
+        probing={new Set()}
+        isMobile={false}
+        onEdit={vi.fn()}
+        onReprobe={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector("table")).toBeNull();
+    expect(container.querySelectorAll("[data-model-row]")).toHaveLength(2);
+
+    // Status badges
+    expect(screen.getByText("默认")).toBeTruthy();
+    expect(screen.getByText("子代理")).toBeTruthy();
+    expect(screen.getByText("缺 /v1?")).toBeTruthy();
+    expect(screen.getByText("未设密钥")).toBeTruthy();
+
+    // Effort summary capped at 3 chips + +1
+    expect(screen.getByText("low")).toBeTruthy();
+    expect(screen.getByText("medium")).toBeTruthy();
+    expect(screen.getByText("high")).toBeTruthy();
+    expect(screen.getByText("+1")).toBeTruthy();
+    expect(screen.getByText("未探测")).toBeTruthy();
+
+    // URL and masked key are intentionally hidden from the main list
+    expect(screen.queryByText(/secret-gateway\.example/)).toBeNull();
+    expect(screen.queryByText("••••9876")).toBeNull();
+  });
+
+  it("wires edit, reprobe, delete callbacks and disables reprobe while probing", () => {
+    const onEdit = vi.fn();
+    const onReprobe = vi.fn();
+    const onDelete = vi.fn();
+    const entry = makeEntry({ name: "A" });
+
+    const { rerender } = render(
+      <SettingsModelList
+        models={[entry]}
+        defaultModel={null}
+        subagentModel={null}
+        probing={new Set()}
+        isMobile={false}
+        onEdit={onEdit}
+        onReprobe={onReprobe}
+        onDelete={onDelete}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    expect(onEdit).toHaveBeenCalledWith(entry);
+
+    fireEvent.click(screen.getByRole("button", { name: "重新探测 A" }));
+    expect(onReprobe).toHaveBeenCalledWith("A");
+
+    fireEvent.click(screen.getByRole("button", { name: "删除 A" }));
+    expect(onDelete).toHaveBeenCalledWith("A");
+
+    rerender(
+      <SettingsModelList
+        models={[entry]}
+        defaultModel={null}
+        subagentModel={null}
+        probing={new Set(["A"])}
+        isMobile={false}
+        onEdit={onEdit}
+        onReprobe={onReprobe}
+        onDelete={onDelete}
+      />,
+    );
+
+    const probeBtn = screen.getByRole("button", { name: "重新探测 A" }) as HTMLButtonElement;
+    expect(probeBtn.disabled).toBe(true);
+    expect(probeBtn.textContent).toBe("探测中…");
+  });
+
+  it("uses mobile card markers and 44px-friendly buttons when isMobile is true", () => {
+    const { container } = render(
+      <SettingsModelList
+        models={[makeEntry({ name: "A" })]}
+        defaultModel={null}
+        subagentModel={null}
+        probing={new Set()}
+        isMobile
+        onEdit={vi.fn()}
+        onReprobe={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector("[data-model-card]")).toBeTruthy();
+    const probeBtn = screen.getByRole("button", { name: "重新探测 A" });
+    expect(probeBtn.textContent).toBe("重新探测");
+    expect(probeBtn.className).toContain("py-2");
+  });
+});
