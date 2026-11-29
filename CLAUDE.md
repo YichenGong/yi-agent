@@ -142,12 +142,12 @@ codesign -v "$APP"   # 应 exit 0
   执行或在 commit 前先 `cargo fmt --all && git add ...`。
 - **提交前必须自检 `just ci` 全绿**(在 `yi-agent-rs/` 下),合并到 `main` 后再
   在合并结果上跑一次。它是 CI 的唯一入口(GitHub PR / GitLab MR 都只跑它),
-  涵盖 24 道门禁:`fmt-check`、`lint`(`clippy --all-targets`,含测试代码)、
+  涵盖 23 道门禁:`fmt-check`、`lint`(`clippy --all-targets`,含测试代码)、
   `test`、`build`、`bindings-check`、`secret-check`、`msrv-check`(用
   `rust-version` 声明的工具链真编一遍,脚本 `yi-agent-rs/scripts/check-msrv.sh`)、
   `reclaim-check`、`affected-check`、`audit`(`cargo audit`,豁免清单在
   `yi-agent-rs/.cargo/audit.toml`)等。实际清单以 `yi-agent-rs/justfile` 的
-  `ci:` 行为准(共 24 项依赖,**改了 `ci:` 的依赖务必同步这一行**)。少跑
+  `ci:` 行为准(共 23 项依赖,**改了 `ci:` 的依赖务必同步这一行**)。少跑
   一次就可能让 `main` 直接变红;本地几分钟,比事后回滚便宜。
 
   **改依赖后必须同步 `rust-version`**:它只声明、不校验,写错了没有门禁会报
