@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 /// 清单名。与看板二进制的 `MANIFEST_NAME`、`switch_key` 是同一套约定。
 const MANIFEST_NAME: &str = "superpowers-kanban";
-/// 开关名。只在开发版可能为真，闸门在 `yi-agent-flags::store`。
+/// 开关名。看板已是默认功能，`always_on: true` 让监督器无条件启动；
+/// 这里的 `switch_key` 只为兼容旧清单与显式关闭态的查询路径。
 const SWITCH_KEY: &str = "superpowers_kanban";
 
 /// 开关名。与 [`crate::kanban_gate::KANBAN_FLAG`] 同源，供 gate 的对照测试引用。
@@ -336,6 +337,9 @@ fn manifest_json(kanban_bin: &Path) -> Value {
             "--project-root", "{workdir}"
         ],
         "switch_key": SWITCH_KEY,
+        // 看板是默认功能：即便 release 构建且没有 `flags.json`，监督器也要启动。
+        // 与 `yi-agent-kanban-runner` 自述清单、随包参考文件逐字一致。
+        "always_on": true,
         "stop_when_disabled": true,
         "session_driver": true,
         "restart_backoff_ms": 1000,
@@ -564,6 +568,10 @@ mod tests {
         assert_eq!(manifest.switch_key, "superpowers_kanban");
         assert!(manifest.stop_when_disabled);
         assert!(manifest.session_driver);
+        assert!(
+            manifest.always_on,
+            "the built-in kanban manifest must be always_on"
+        );
         assert_eq!(
             manifest.command, "/opt/kanban/superpowers-kanban",
             "the command must be the absolute path it was given, never a bare name"

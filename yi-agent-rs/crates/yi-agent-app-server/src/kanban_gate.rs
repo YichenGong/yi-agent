@@ -1,46 +1,38 @@
 //! 看板开关的判定。
 //!
-//! 形状与 [`crate::side_gate`] 一致：取值链复用 `yi-agent-flags`，但**不**在 RPC
-//! 臂里直接读进程级状态。这里提供的是每次调用都重读的闭包，因为用户会在设置里
-//! 拨开关——装配时算一次的快照会让「关掉」在已运行的宿主上无效。
+//! 关系链与 [`crate::side_gate`] 形状相似，但**已无实验开关**：看板从
+//! 2026-11-30 起转为默认功能，`superpowers_kanban` 已从 `yi-agent-flags` 的
+//! 实验注册表移除（见 `kanban_is_no_longer_an_experimental_flag`）。因此生产
+//! 入口 [`from_process_environment`] 恒返回 `true`，dev 与 release 构建一致。
 //!
-//! 为什么必须可注入：判定链（`yi_agent_flags::store`）要求 `build_kind == "dev"`。
-//! app-server 的 lib 测试从不注入 build info，`build_kind()` 恒为 `"release"`，
-//! 于是「开关为开」这条路径在测试里**永远走不到**——而它正是 `kanban/add`、
-//! `kanban/mergeRequest`、`kanban/mergeCancel` 与 `kanban/board` 的主干。
+//! 为什么仍保留可注入的 [`KanbanGate`] 闭包：`kanban/add`、`kanban/mergeRequest`、
+//! `kanban/mergeCancel` 与 `kanban/board` 里有一条**显式关闭**的防御分支
+//! （`board_outcome_for(..., switch_on: false, ...)` → `UnavailableReason::Disabled`）。
+//! 大量测试注入 `Arc::new(|| false)` 来走那条路，验证「用户明确关掉时绝不连
+//! socket」的契约。把闭包换成常量会删掉这条防线。
 //!
-//! 测试可用 `YI_AGENT_HOME` 指向 tempdir 后写 `flags.json`，但那条路要求
-//! `set_build_info("dev", ..)`，是**进程级**的，会让并行测试互相污染（同
-//! `lead_gate` / `side_gate` 的理由）。故与它们一样走注入。
+//! 注意与 [`crate::side_gate`] 的差异：side 的开关仍要求 `build_kind == "dev"`，
+//! 所以它必须保留注入来在 lib 测试里走「开」；看板不再有该要求，注入只服务于
+//! 显式关闭态。
 
 use std::sync::Arc;
 
 /// 看板开关的名字。与 `kanban_rpc::SWITCH_KEY`、看板清单的 `switch_key` 同源，
-/// 由 `the_flag_name_matches_kanban_manifest` 钉住。
+/// 由 `kanban_is_no_longer_an_experimental_flag` 钉住（用于兼容旧清单）。
 pub const KANBAN_FLAG: &str = "superpowers_kanban";
 
 /// 每请求判定看板写操作是否可用。
 ///
-/// 是闭包而不是 `bool`：用户拨开关后不该要求重启 sidecar。
+/// 是闭包而不是 `bool`：即便默认恒开，测试仍要注入 `false` 来验证显式关闭态。
 pub type KanbanGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// 生产入口：每次调用都从真实环境重读。
+/// 生产入口：恒为开。
 ///
-/// 与 `kanban_rpc` 里原本内联的那段逐字同义：`flags.json` 读不出来（没有 HOME、
-/// 实例根解析失败）时按**关**处理——看板的写操作会改卡的状态，拿不到开关值时
-/// 失败关闭。
+/// 看板已是默认功能，不再受 `build_kind` 或 `flags.json` 门控。返回 `bool`
+/// 而非常量值，是为了与 `KanbanGate` 的签名（`Arc<dyn Fn() -> bool>`）直接
+/// 对齐，装配处无需为常量另写包装。
 pub fn from_process_environment() -> bool {
-    yi_agent_flags::store::flags_path()
-        .map(|path| {
-            yi_agent_flags::store::status_for_switch_at(
-                &path,
-                KANBAN_FLAG,
-                yi_agent_flags::build_kind(),
-                None,
-            )
-            .0
-        })
-        .unwrap_or(false)
+    true
 }
 
 #[cfg(test)]
@@ -48,38 +40,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_flag_name_matches_kanban_manifest() {
+    fn kanban_is_no_longer_an_experimental_flag() {
         assert!(
-            yi_agent_flags::find(KANBAN_FLAG).is_some(),
-            "the gate and the registry must agree on the name"
+            yi_agent_flags::find(KANBAN_FLAG).is_none(),
+            "kanban graduated to a default feature and must not be in the experimental registry"
         );
         assert_eq!(
             KANBAN_FLAG,
             crate::kanban_rpc::switch_key(),
-            "the gate, the manifest and `kanban_rpc` must agree on the name"
+            "the gate and `kanban_rpc` keep the same key name for legacy manifests"
         );
     }
 
-    /// 没有 `flags.json` 时失败关闭。
-    ///
-    /// 不读真实 home：显式给一个不存在的路径，验证「读不出来 = 关」。
     #[test]
-    fn a_missing_flags_file_is_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("absent.json");
+    fn the_process_environment_entry_is_always_on() {
         assert!(
-            !yi_agent_flags::store::status_for_switch_at(&path, KANBAN_FLAG, "dev", None).0,
-            "a project without a flags file must be treated as off"
-        );
-    }
-
-    /// 生产入口在 lib 测试里恒为关：这是**有意的**，也正是注入通道存在的理由。
-    #[test]
-    fn the_process_environment_entry_is_off_in_a_lib_test() {
-        assert_ne!(yi_agent_flags::build_kind(), "dev");
-        assert!(
-            !from_process_environment(),
-            "the process-level entry cannot be on outside a dev build; the harness must inject instead"
+            from_process_environment(),
+            "kanban is a default feature in all build kinds"
         );
     }
 }
