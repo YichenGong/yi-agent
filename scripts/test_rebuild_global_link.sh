@@ -216,82 +216,14 @@ else
   kill -KILL "$zombie_parent" 2>/dev/null || true
 fi
 
-# --- 用例 9：guardian.pid 必须先于 daemon 被停 -------------------
+# --- 用例 9（已放弃，2026-11-29 remove-managed-runtime Phase 3/4）---
 #
-# guardian 活着就会重启它托管的 daemon，所以先杀 daemon 等于白杀
-# （`lifecycle/guardian.rs` 的 `GUARDIAN_PID_FILE` 注释记的就是这个坑）。
-# 这里只验解析与「只认 internal-runtime guardian」两道判据，不真杀进程。
-use_case "$root/guardian" dev
-ROOT="$root/guardian/repo"
-mkdir -p "$ROOT/.yi-agent/runtime"
-gp="$root/guardian/guardian-pid.json"
-printf '{"pid": 99999, "start_micros": 1794240682569446}\n' > "$ROOT/.yi-agent/runtime/guardian.pid"
-if [ "$(guardian_pid_records)" = "99999" ]; then ok "guardian.pid: pid is read back"
-else bad "guardian.pid: read '$(guardian_pid_records)'"; fi
-
-# 一个不存在的 pid 必须被 is_alive 判否，绝不能凭记录就发信号。
-if is_alive 99999; then bad "guardian.pid: a dead recorded pid was reported alive"
-else ok "guardian.pid: a dead recorded pid is not signalled"; fi
-
-# 缺文件时安静返回空，不报错（首次构建没有该文件）。
-rm -f "$ROOT/.yi-agent/runtime/guardian.pid"
-if [ -z "$(guardian_pid_records)" ]; then ok "guardian.pid: absent file yields nothing"
-else bad "guardian.pid: absent file yielded '$(guardian_pid_records)'"; fi
-
-# 坏 JSON 同样安静跳过。
-printf 'not json\n' > "$ROOT/.yi-agent/runtime/guardian.pid"
-if [ -z "$(guardian_pid_records)" ]; then ok "guardian.pid: malformed file is skipped"
-else bad "guardian.pid: malformed file yielded '$(guardian_pid_records)'"; fi
-
-# 只认 internal-runtime guardian：拿一个普通进程冒充记录里的 pid，必须不杀。
-sleep 30 &
-impostor=$!
-printf '{"pid": %s, "start_micros": 1}\n' "$impostor" > "$ROOT/.yi-agent/runtime/guardian.pid"
-( stop_recorded_guardians ) >/dev/null 2>&1
-if is_alive "$impostor"; then ok "guardian.pid: a pid reused by another program is not killed"
-else bad "guardian.pid: killed an unrelated process that reused the pid"; fi
-kill -KILL "$impostor" 2>/dev/null || true
-wait "$impostor" 2>/dev/null || true
-
-# 停止 guardian 的那行提示里，`$pid` 紧跟着全角括号。在 UTF-8 locale 下 bash 把
-# `（` 当成变量名的一部分，把 `$pid（` 读成一个不存在的变量；`set -u` 于是让脚本
-# 在**发出 SIGTERM 之后**中止。危害不是让脚本报错，而是让它看起来成功了：进程确实
-# 被 TERM 掉了，但 `count` 不再累加、`wait_gone` 与兜底 `kill -KILL` 全被跳过，
-# 重建于是停在「停了 guardian」这一步，daemon 与之后的构建都不再发生。
-# 2026-11-10 的实际故障就是它：`./scripts/rebuild.sh all` 退出码 1，App 里
-# `spawn_agent` 一直不出现。
-#
-# 必须在**新的 bash 进程**里用 UTF-8 locale 重跑整个脚本：变量名边界是在解析阶段
-# 根据 locale 决定的，`LANG=... some_function` 这种前缀只影响运行期，复现不出来。
-if command -v ps >/dev/null 2>&1; then
-  ( exec -a "yi-agent internal-runtime guardian" sleep 30 ) &
-  fake_guardian=$!
-  sleep 0.3
-  mkdir -p "$ROOT/.yi-agent/runtime"
-  printf '{"pid": %s, "start_micros": 1}\n' "$fake_guardian" > "$ROOT/.yi-agent/runtime/guardian.pid"
-  # `ROOT` 必须在这个子进程里 *source 之后* 再赋值：rebuild.sh 用
-  # `dirname "${BASH_SOURCE[0]}"/..` 重算它，从环境里传进去会被覆盖成真实仓库，
-  # 于是这条用例会去读真实的 guardian.pid —— 那既测不到 fixture，也可能误杀
-  # 真进程。
-  out="$(FIXTURE_ROOT="$ROOT" LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 bash -c '
-    set -uo pipefail
-    source "'"$SCRIPT"'"
-    ROOT="$FIXTURE_ROOT"
-    stop_recorded_guardians
-    echo COMPLETED
-  ' 2>&1)"
-  case "$out" in
-    *COMPLETED*) ok "guardian.pid: stopping a guardian runs to completion under zh_CN.UTF-8" ;;
-    *) bad "guardian.pid: stopping a guardian aborted under zh_CN.UTF-8 (unbraced \$pid before a multibyte char): $(printf '%s' "$out" | tail -1)" ;;
-  esac
-  if is_alive "$fake_guardian"; then
-    bad "guardian.pid: the guardian survived the stop under zh_CN.UTF-8"
-    kill -KILL "$fake_guardian" 2>/dev/null || true
-  else
-    ok "guardian.pid: the guardian is stopped under zh_CN.UTF-8"
-  fi
-  wait "$fake_guardian" 2>/dev/null || true
-fi
+# 原先这里验证 rebuild.sh 在停 daemon 之前先停掉记录里的 `internal-runtime
+# guardian`：覆盖 `guardian_pid_records` 的解析、只认 internal-runtime 身份，
+# 以及 zh_CN.UTF-8 下 `$pid` 紧邻全角括号不会让 `set -u` 中止。
+# `internal-runtime`、guardian 与这两个 helper 已随托管运行时整体删除
+# （`rebuild.sh` 里也不再定义 `guardian_pid_records` / `stop_recorded_guardians`），
+# 故整段用例删除。下面的 `is_alive` 用例不依赖受管代码，保留在用例 8 里。
 
 # --- cleanup_legacy_kanban: the one destructive function ------------------
 #

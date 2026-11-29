@@ -84,13 +84,10 @@ tokio-tungstenite = "0.29"
 # dev-dependency and pattern already used by `yi-agent-store`'s
 # `error_logging_tests`; the shared workspace dependency avoids a new version.
 tracing-subscriber = { workspace = true }
-# `plugin_manager` 的测试现场打签名包（与 `yi-agent-supervisors/tests/managed_launch.rs`
-# 同一套做法）：tar 归档、gzip 压缩、Ed25519 测试种子签名。
-# 测试种子只出现在 `plugin_manager/tests.rs`，正式库不嵌入任何密钥。
-tar = "0.4"
 # `flate2` 已提升为正式依赖（见 `[dependencies]`）：WS 大帧 gzip 压缩与测试现场
 # 打签名包共用同一份，此处不再重复声明。
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+# `tar` / `ed25519-dalek` 原先只服务于打签名插件包的测试现场，那套测试随托管
+# 运行时的插件通道一并删除，两个依赖已无任何引用。
 sha2 = "0.10"
 base64 = "0.22"
 tempfile = "3"

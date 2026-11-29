@@ -69,22 +69,7 @@ yi-agent 的会话持久化 crate。目标是保存和恢复 `yi-agent-core::Ses
   （`draining_names_its_cause_on_the_wire`、`admission_closed_keeps_the_reason_it_was_given`、
   `a_schema_refusal_still_does_not_leak_its_detail`——最后一条守住「其余变体仍然剥离细节」）
 
-- [x] managed daemon 接纳以租约为据的 project attach（`authorize_attach_key`）—
-  project attach 的 key 是 `project:<pid>:<path>:<uuid>`，按设计解析不到任何绑定；
-  managed daemon 因此只能靠请求携带的 `client_run_id`，并且只在该 client 有
-  guardian 担保（root 绑定或 business 租约）时接纳，归属记为
-  `AttachOwner::Project(client)`。这条路径**不产生**任何 root：`authorized_root()`
-  返回 `None`，daemon 自铸 root id，install/bind/spawn 仍各自要求真 capability——
-  所以「client id 出现在请求里」最坏只换来一个 guardian 已为该 client 担保的连接。
-  `refresh_attach_authority` 的注释同步说明「authorized」现在含两类来源。判据：
-  `cargo test -p yi-agent-store --test managed_attach_authority`（16 passed，含真实
-  时序的 `a_managed_daemon_admits_a_project_attach_that_names_an_authorized_client`、
-  以及三个反向边界 `a_lease_opens_a_connection_but_authorizes_no_root`、
-  `releasing_the_lease_stops_the_project_attach`、
-  `a_managed_daemon_refuses_a_project_attach_naming_an_unknown_client`）；
-  `cargo nextest run --all-features -p yi-agent-store --test runtime_ipc`（118 passed，
-  真实 socket 用例 `a_managed_daemon_admits_a_project_attach_over_the_wire_when_it_names_its_client`
-  改用 `ClientLeased` 复现真实帧序）
+- [-] managed daemon 接纳以租约为据的 project attach（`authorize_attach_key`）— **已放弃（2026-11-29，remove-managed-runtime Phase 3/4）**：该能力随托管运行时整体删除。`authorize_attach_key`、「managed daemon」的租约担保路径与 `tests/managed_attach_authority.rs` 均已不存在；内嵌 daemon 的客户端准入走 `RuntimeClients::authorize`（`crates/yi-agent-store/src/lifecycle.rs:204`），判据：`cargo test --all-features -p yi-agent-store`。
 - [x] `activate_application_root` 按角色分流终态 — `runtime.rs`
   `activate_application_root` / `sync_foreground_root_running`：`SessionContainer` 只拒
   `SessionClosed`，终态返回成功且只更新内存 objective（不写 `tasks.state_json`、
