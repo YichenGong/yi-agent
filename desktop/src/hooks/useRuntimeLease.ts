@@ -10,8 +10,10 @@ import type { RuntimeStartupIssue } from "../lib/runtimeStartupIssue";
  * This hook keeps the *shape* its callers already depend on -- preparation
  * feedback keyed by project -- as a permanent no-op, so the UI paths that consume
  * it (the startup notice, the create-conversation and cold-resume gates) need no
- * branching of their own and no dead panels. The Tauri commands and their libs
- * are still present for now; they are simply never invoked from here.
+ * branching of their own. One consequence is explicit rather than hidden: the
+ * startup notice stays mounted but renders nothing, because `issues` is always
+ * empty (Phase 1 stages it for deletion, it is not forgotten). The Tauri commands
+ * and their libs are still present for now; they are simply never invoked here.
  *
  * `prepareProject` resolves `null`, which those callers read as "there is
  * nothing to prepare, proceed". It never asks the shell anything.
@@ -34,17 +36,18 @@ export interface RuntimeLeaseFeedback {
    */
   issues: ReadonlyMap<string, RuntimeStartupIssue>;
   /**
-   * Asks the shell to prepare `project` again.
+   * Inert: nothing is prepared, so nothing is retried.
    *
-   * Kept as a no-op for its callers (the startup notice's retry). Nothing is
-   * retried because nothing was attempted, and it never sends a turn.
+   * Kept as a callable no-op for its caller (the startup notice's retry, which
+   * itself can never render in Phase 1). It sends no request and no turn.
    */
   retryProject(project: string): void;
   /**
-   * Prepares one project and answers what the shell said.
+   * Resolves `null` unconditionally -- "there is nothing to prepare, proceed".
    *
-   * Always resolves `null`: for an embedded runtime there is nothing to prepare,
-   * and callers treat `null` as "proceed straight to `thread/start`".
+   * An embedded runtime is ready with the process, so no preparation can be
+   * attempted and none can fail; callers treat `null` as permission to go
+   * straight to `thread/start` or `thread/resume`.
    */
   prepareProject(project: string): Promise<AcquireView | null>;
 }

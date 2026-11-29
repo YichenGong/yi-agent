@@ -7357,6 +7357,27 @@ describe("App 同步状态机（手机端黑屏）", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("desktop reports a hung resume as a content timeout", async () => {
+    // 上面那条只证明「准备期间不计时」。这一条补正半边：一旦 resume 真的发出去
+    // 又永远不回落定，看门狗必须自己把失败说出来——否则一个从不触发的看门狗
+    // 也能让上面那条通过，而用户看到的是永远停在「正在同步」且没有重试出口。
+    vi.useFakeTimers();
+    try {
+      // 故意不发 `thread/historyReady`：这次 resume 就是「发出去之后再无音信」。
+      state.dataSources["thread/resume"] = () => new Promise(() => {});
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true);
+      // 预算之内不出结论。
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(document.body.textContent).not.toContain("内容加载超时");
+      // 越过 15s 停滞窗口：看门狗必须点火。
+      await act(async () => { await vi.advanceTimersByTimeAsync(16_000); });
+      expect(document.body.textContent).toContain("内容加载超时");
+      expect(document.querySelector('[data-testid="session-error-banner"]')).toBeTruthy();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("desktop does not send a waiting draft after the user switches threads", async () => {
     state.threads = [
       { thread_id: "t1", title: "one", permission_mode: "normal" },
@@ -9007,8 +9028,9 @@ describe("App desktop history snapshot", () => {
  * What survives here is everything the preparation gate used to *wrap*: the
  * per-attempt navigation guards (a stale answer must not resume the wrong
  * thread, an exited client must not resume the old conversation, a deleted
- * thread must stay deleted) and the fact that RPC failures still render a
- * retry. Those are now tested without a lease in the way.
+ * thread must stay deleted), the fact that a failed resume still renders an
+ * explicit retry rather than an invisible cold activation, and the fact that no
+ * path asks the shell for a lease.
  */
 describe("App runtime preparation wiring", () => {
   /** The question this whole file now asks of every flow: did the shell get asked? */
@@ -9067,6 +9089,83 @@ describe("App runtime preparation wiring", () => {
     expect(shellLeaseCalls()).toEqual([]);
   });
 
+  it("retries a failed activation once, keeps the draft, and sends no turn", async () => {
+    // 嵌入式的失败面仍然存在：`thread/resume` 自己可以失败（服务端没起来、会话
+    // 已不在）。`RuntimeActivationNotice` 就是这条路径上唯一的用户出口，它的重试
+    // 按钮带一把同步的按会话锁——连点两下只能触发一次重试。
+    let resumes = 0;
+    state.dataSources["thread/resume"] = (params) => {
+      const p = params as { threadId: string; historyToken?: string };
+      resumes += 1;
+      state.notifHandlers[0]({
+        method: "thread/historyReady",
+        params: { thread_id: p.threadId, request_token: p.historyToken },
+      });
+      // 第一趟失败：历史已经就绪（`reconciled`），于是失败被归给运行环境，
+      // 而不是转录区——这正是固定文案而不是后端的诊断文本的原因。
+      if (resumes === 1) throw { code: -1, message: "rootcap1:private-failure" };
+      return resumeOk(p.threadId);
+    };
+    render(<App />);
+    const retry = await screen.findByRole("button", { name: "准备运行环境并重试" });
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "keep this recovery draft" } });
+    state.picks = [["/tmp/recovery.pdf"]];
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "附加文件" }));
+    });
+    expect(screen.getByText("recovery.pdf")).toBeTruthy();
+    // 后端的诊断文本绝不进界面。
+    expect(document.body.textContent).not.toContain("rootcap1:private-failure");
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    await waitFor(() => expect(resumes).toBe(2));
+    // 连点只产生一趟重试：失败的那一趟 + 重试的一趟，没有第三趟。
+    await act(async () => { await Promise.resolve(); });
+    expect(resumes).toBe(2);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "准备运行环境并重试" })).toBeNull(),
+    );
+    expect(box.value).toBe("keep this recovery draft");
+    expect(screen.getByText("recovery.pdf")).toBeTruthy();
+    expect(
+      clients[0].requests.some((r) => r.method === "turn/start" || r.method === "thread/start"),
+    ).toBe(false);
+    expect(shellLeaseCalls()).toEqual([]);
+  });
+
+  it("keeps an explicit retry when a client exits mid-handshake", async () => {
+    // 重连发生在握手途中：旧连接的在途 resume 被丢弃，新连接不会替它重发。
+    // 界面必须留下可见的重试出口，且草稿不能因此被发出去。
+    state.dataSources["thread/resume"] = () => new Promise(() => {});
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    // 新连接的握手必须失败：否则它会自己重选这条会话、把失败面覆盖掉。
+    // 这正是「换了一条连接、而下一轮握手又没成」的真实现场。
+    state.failList = true;
+    act(() => { for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 }); });
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    // 这条路径上会连着落下两句不同的提示：先 `连接已重建，请重试准备运行环境`
+    // （换连接时写下），随后新连接的握手失败又把它换成 `list failed`。前者是瞬
+    // 时文本，钉它等于钉一个实现细节；真正要保证的是**重试出口始终在**——固定
+    // 文案（来自组件，不含任何后端诊断）加一个可点的重试按钮。
+    expect(
+      await screen.findByText("此会话的运行环境未就绪，历史和草稿已保留"),
+    ).toBeTruthy();
+    expect(
+      await screen.findByRole("button", { name: "准备运行环境并重试" }),
+    ).toBeTruthy();
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "keep after disconnect" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await act(async () => { await Promise.resolve(); });
+    // 重试是一次准备，不是一次发送：草稿留着，一个 turn 都没发。
+    expect(box.value).toBe("keep after disconnect");
+    expect(clients.some((c) => c.requests.some((r) => r.method === "turn/start"))).toBe(false);
+  });
+
   it("refuses local activation without guessing a missing project directory", async () => {
     // 与运行环境无关：这是「连项目目录都不知道，就别猜」，当代仍然成立。
     state.dataSources["thread/listAll"] = () => ({ groups: [{ workspace: "/w", exists: true,
@@ -9078,17 +9177,24 @@ describe("App runtime preparation wiring", () => {
     expect(shellLeaseCalls()).toEqual([]);
   });
 
-  it("ignores preparation from an exited client after reconnect", async () => {
-    // 旧连接的续跑请求迟到了：新连接才是权威，旧连接一次 resume 都不该发。
+  it("resumes on the replacement client and never replays onto the disposed one", async () => {
+    // 旧连接中途被换掉：那次在途 resume 属于一条已经死掉的连接，既不能落到
+    // 新连接上被当成「已续」，也不能在旧连接上再发一次。断言两个方向：
+    // 旧连接**一次** resume（就是被换掉的那次），新连接恰好一次。
     state.dataSources["thread/resume"] = () => new Promise(() => {});
     render(<App />);
     await waitFor(() => expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true));
     const old = clients[0];
     act(() => { for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 }); });
-    await waitFor(() => expect(clients).toHaveLength(2));
-    const oldResumes = old.requests.filter((r) => r.method === "thread/resume").length;
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    // 旧连接的在途条目退役后，迟到的准备不得再落回旧连接。
     await act(async () => { await Promise.resolve(); });
-    expect(old.requests.filter((r) => r.method === "thread/resume")).toHaveLength(oldResumes);
+    expect(old.requests.filter((r) => r.method === "thread/resume")).toHaveLength(1);
+    // 权威的续跑只发生在新连接上——不是 0（那就等于没人接手），也不是 2。
+    const replacement = clients[clients.length - 1];
+    expect(
+      replacement.requests.filter((r) => r.method === "thread/resume"),
+    ).toHaveLength(1);
   });
 
   it("does not resume a thread deleted while its resume was in flight", async () => {

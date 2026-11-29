@@ -999,11 +999,20 @@ export default function App() {
   });
   // 准备反馈是"按项目"的：没有 scope（壳还没解析出来）时也要能显示原因与重试，
   // 否则最需要解释的那一步恰好是最安静的一步。
+  //
+  // Phase 1 注意：嵌入式运行环境下 `useRuntimeLease` 恒返回空的问题表，故
+  // `runtimeLeaseIssues` 永远是空 map、`retryRuntimeProject` 是空实现。这两个
+  // 名字保留下来是为了让 `RuntimeStartupNotice` 的接线在 Phase 2 删除前不用改动。
   const runtimeLeaseIssues = runtimeLease.issues;
   const retryRuntimeProject = runtimeLease.retryProject;
   const prepareRuntimeProject = runtimeLease.prepareProject;
   // 从侧栏在**别的**目录新建、却被准备闸门拦下时，那个项目并不是屏上的项目。
   // 只按当前会话的项目渲染提示，用户会看到"点了没反应"，所以闸门记住它拦的是谁。
+  //
+  // Phase 1 里 `prepareProject` 恒 resolve `null`，两个准备闸门都因此直接放行，
+  // 所以本状态**没有任何路径能把它置成非 null**（唯一写入点在
+  // `selectThread` 的 `prepared !== null && state !== "managedReady"` 分支里）。
+  // 保留它是 Phase 1 的暂存，不是遗漏。
   const [blockedStartupProject, setBlockedStartupProject] = useState<string | null>(null);
   // 用户已经切到那个项目上（或打开线程）时，这层兜底就多余了。
   useEffect(() => {
@@ -5005,7 +5014,13 @@ export default function App() {
                 <DelegationWarningNotice warning={current?.delegationWarning ?? null} />
             </>
             )}
-            {/* 准备失败/未就绪：只显示固定文案；重试按钮仅本机壳有。 */}
+            {/*
+              Phase 1 keeps this mounted so Phase 2 can delete it in one move, but
+              it is inert today: `useRuntimeLease` returns the empty `issues` map
+              as a constant, so `issues.get(project)` is always `undefined` and
+              the component renders `null`. The `onRetry` branches below are
+              therefore unreachable until a future runtime can fail preparation.
+            */}
             <RuntimeStartupNotice
               issues={runtimeLeaseIssues}
               // 看板页只认显式阻塞的项目：后台会话的 cwd 不是看板的项目，
