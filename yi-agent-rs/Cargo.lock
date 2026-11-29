@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5278,7 +5278,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-app-server"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5322,7 +5322,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-core"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5343,7 +5343,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-flags"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -5352,7 +5352,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-kanban-core"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "chrono",
  "serde",
@@ -5363,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-kanban-ipc"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "libc",
  "serde",
@@ -5374,7 +5374,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-kanban-runner"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "chrono",
  "libc",
@@ -5389,7 +5389,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-lifecycle"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -5401,7 +5401,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-llm"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5417,7 +5417,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-mcp"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-power"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "libc",
  "tempfile",
@@ -5443,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-relay"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -5460,7 +5460,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-runtime"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5491,7 +5491,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-skills"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "include_dir",
  "serde",
@@ -5505,7 +5505,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-store"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5529,7 +5529,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-subagent"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-supervisors"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5576,7 +5576,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-tools"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5612,7 +5612,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-web"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "axum",
