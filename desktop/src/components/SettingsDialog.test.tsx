@@ -375,7 +375,7 @@ describe("SettingsDialog wires phone layout down to the models tab", () => {
     fireEvent.click(
       document.querySelector('[data-settings-category="models"]') as HTMLElement,
     );
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
     expect(container.querySelector("[data-model-card]")).toBeTruthy();
     expect(container.querySelector("table")).toBeNull();
   });

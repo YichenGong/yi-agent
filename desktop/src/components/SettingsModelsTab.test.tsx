@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsModelsTab } from "./SettingsModelsTab";
 import type { ModelEntryView, ModelList } from "../lib/models";
 
@@ -45,27 +45,17 @@ describe("SettingsModelsTab", () => {
     );
     render(<SettingsModelsTab call={call} />);
 
-    // 只回掩码；原始 key 根本不在这条链路上。
-    expect(await screen.findByText("••••1234")).toBeTruthy();
+    // 精简列表里等的是模型标识；掩码只出现在编辑子视图。
+    expect(await screen.findByText("m")).toBeTruthy();
     expect(call).toHaveBeenCalledWith("model/list", {});
-  });
+    // 列表不铺密钥：掩码与原文都不该出现在清单里。
+    expect(screen.queryByText("••••1234")).toBeNull();
 
-  it('labels the provider field as "API 格式" in the form and shows the value in the row', async () => {
-    const call = vi.fn(async (method: string, _params: unknown) =>
-      method === "model/list" ? payload() : { ok: true },
-    );
-    render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
-
-    // 4 列版把 provider 并进「连接」格（值仍是 anthropic / openai），不再单列一栏；
-    // 旧措辞「提供方」一律不再出现。
-    expect(screen.getByRole("columnheader", { name: "连接" })).toBeTruthy();
-    expect(screen.queryByText("提供方")).toBeNull();
-    expect(screen.queryByText("API 格式")).toBeNull();
-
-    // 新增/编辑表单的字段标签仍是「API 格式」——那里是**填值**的地方，标签要明确。
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-    expect(screen.getByLabelText("API 格式")).toBeTruthy();
+    // 进编辑子视图后才以「已保存 + 掩码」告知已有密钥；原文从不经过桌面端。
+    expect(await screen.findByText("已保存 ••••1234")).toBeTruthy();
+    // 密钥框始终为空：不回填掩码、更不回填原文，留空即「不改」。
+    expect((screen.getByLabelText("API 密钥") as HTMLInputElement).value).toBe("");
   });
 
   it("does not send api_key when the user leaves it untouched", async () => {
@@ -73,7 +63,7 @@ describe("SettingsModelsTab", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     // 密钥框不回填掩码、更不回填原文：留空即「不改」。
@@ -95,7 +85,7 @@ describe("SettingsModelsTab", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("API 密钥"), { target: { value: "sk-new" } });
@@ -114,7 +104,7 @@ describe("SettingsModelsTab", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("API 地址"), { target: { value: "https://b" } });
@@ -130,7 +120,7 @@ describe("SettingsModelsTab", () => {
       throw new Error("boom");
     });
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("API 密钥"), { target: { value: "sk-typed" } });
@@ -171,7 +161,7 @@ describe("SettingsModelsTab", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "删除 A" }));
     await waitFor(() => expect(call).toHaveBeenCalledWith("model/delete", { name: "A" }));
@@ -327,7 +317,7 @@ describe("SettingsModelsTab", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
     expect(screen.queryByRole("button", { name: "导入当前配置" })).toBeNull();
   });
 
@@ -336,7 +326,7 @@ describe("SettingsModelsTab", () => {
       method === "model/list" ? payload() : { ok: true, reason: null },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.click(screen.getByRole("button", { name: "测试" }));
@@ -369,7 +359,7 @@ describe("SettingsModelsTab channel fields", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     // 「推理档位」是正常字段，直接可见。
@@ -385,7 +375,7 @@ describe("SettingsModelsTab channel fields", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("推理档位"), { target: { value: "high" } });
@@ -406,7 +396,7 @@ describe("SettingsModelsTab channel fields", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("API 地址"), { target: { value: "https://b" } });
@@ -433,16 +423,17 @@ describe("SettingsModelsTab channel fields", () => {
           }
         : {},
     );
-    render(<SettingsModelsTab call={call} />);
-    // 模型名在两处渲染（表格单元格 + 默认/子代理的下拉选项），故限定在单元格里等。
-    // 4 列版把名称包进 `<span>`（要 `truncate` 就必须有块级/行内块容器），
-    // 所以选择器落到 `td span`，仍然只命中表格、不命中下拉的 `<option>`。
-    await screen.findByText("suspect", { selector: "td span" });
+    const { container } = render(<SettingsModelsTab call={call} />);
+    // 模型名还会渲染成默认/子代理两个下拉的 <option>，按文本等会命中多个；
+    // 等精简列表的行出现即可（行内没有重复文本的问题）。
+    await waitFor(() =>
+      expect(container.querySelectorAll("[data-model-row]")).toHaveLength(3),
+    );
 
     // 只有 suspect 该被标出；ok（含 /v1）与 anth（anthropic）不提示。
     const badges = await screen.findAllByText("缺 /v1?");
     expect(badges).toHaveLength(1);
-    // 角标只是个短提示，完整句子放在 title 里（长句会把「连接」格撑成三行）。
+    // 角标只是个短提示，完整句子放在 title 里。
     expect(badges[0].getAttribute("title")).toContain("以 /v1 结尾");
   });
 });
@@ -453,52 +444,110 @@ describe("SettingsModelsTab phone layout", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     const { container } = render(<SettingsModelsTab call={call} isMobile />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
-    // 5 列表格固有 463px，390pt 的面板只有 ~390px，窄屏必须换成纵向卡片。
+    // 手机端用纵向卡片（`data-model-card`）而不是表格。
     expect(container.querySelector("table")).toBeNull();
     expect(container.querySelector("[data-model-card]")).toBeTruthy();
   });
 
-  it("keeps the desktop row compact — four columns, buttons on one line, no fixed content width", async () => {
-    // 真实 Chrome 实测过的回归形状：7 列时设置弹窗（内宽约 590px）「操作」列只剩
-    // 32px，三颗按钮折成三行、行高 153px；长模型名还会把 table-auto 撑到 822px，
-    // 横向溢出而面板不可横向滚动。这条用例钉住三件事：
-    //   ① 列数回到 4（合并同类字段）；
-    //   ② `table-fixed` + 百分比列宽（auto 布局下 max-content 会撑破容器）；
-    //   ③ 操作列的按钮容器 `whitespace-nowrap flex`（宁可别处换行也不竖排按钮）。
+  it("keeps the desktop list compact — badges on one scanline, credentials hidden", async () => {
     const call = vi.fn(async (method: string, _params: unknown) =>
-      method === "model/list" ? payload() : { ok: true },
+      method === "model/list"
+        ? payload({
+            models: [
+              {
+                ...ENTRY,
+                api_url: "https://hidden.example/v1",
+              },
+            ],
+            subagent_model: "A",
+          })
+        : { ok: true },
     );
     const { container } = render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
+    await waitFor(() => expect(container.querySelector("[data-model-row]")).toBeTruthy());
 
-    const table = container.querySelector("table")!;
-    expect(table.className).toContain("table-fixed");
-    const headers = Array.from(table.querySelectorAll("thead th")).map((th) => th.textContent);
-    expect(headers).toEqual(["模型", "连接", "推理档位", "操作"]);
+    const row = container.querySelector("[data-model-row]") as HTMLElement;
+    // 桌面是紧凑列表，不再有 4 列表格，也没有卡片标记。
+    expect(container.querySelector("table")).toBeNull();
+    expect(container.querySelector("[data-model-card]")).toBeNull();
 
-    const nameCell = table.querySelector("tbody td")!;
-    expect(nameCell.className).toContain("w-[30%]");
-    // 名称必须可截断：不可截断时一条长名会把该格拆成五行。
-    const nameText = nameCell.querySelector("span")!;
-    expect(nameText.className).toContain("truncate");
-    expect(nameText.getAttribute("title")).toBe("A");
+    // 默认 / 子代理 两个归属角标必须有。
+    expect(within(row).getByText("默认")).toBeTruthy();
+    expect(within(row).getByText("子代理")).toBeTruthy();
 
-    const opCell = table.querySelector("tbody tr td:last-child")!;
-    const ops = opCell.querySelector("div")!;
-    expect(ops.className).toContain("whitespace-nowrap");
-    expect(ops.className).toContain("flex");
+    // 第二行展示 provider 值本身，但没有字段标签（列表不留标签栏）。
+    expect(within(row).getByText("anthropic")).toBeTruthy();
+    expect(within(row).queryByText("提供方")).toBeNull();
+    expect(within(row).queryByText("API 格式")).toBeNull();
+
+    // 完整 URL 与密钥掩码收进编辑子视图，列表里一个字都不露。
+    expect(row.textContent).not.toContain("https://hidden.example/v1");
+    expect(row.textContent).not.toContain("••••1234");
+
+    // 三颗操作按钮并排一行：`whitespace-nowrap` 阻止竖排。
+    const edit = within(row).getByRole("button", { name: "编辑" });
+    const reprobe = within(row).getByRole("button", { name: "重新探测 A" });
+    const remove = within(row).getByRole("button", { name: "删除 A" });
+    const actionBar = edit.parentElement as HTMLElement;
+    expect(actionBar.className).toContain("whitespace-nowrap");
+    expect(reprobe.parentElement).toBe(actionBar);
+    expect(remove.parentElement).toBe(actionBar);
   });
 
-  it("keeps the table on the desktop", async () => {
+  it("switches to the form subview on edit and back to the list on return", async () => {
     const call = vi.fn(async (method: string, _params: unknown) =>
       method === "model/list" ? payload() : { ok: true },
     );
     const { container } = render(<SettingsModelsTab call={call} />);
-    await screen.findByText("••••1234");
-    expect(container.querySelector("table")).toBeTruthy();
-    expect(container.querySelector("[data-model-card]")).toBeNull();
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+
+    // 子视图与列表互斥：表单出现，清单与「添加模型」入口都消失。
+    expect(screen.getByRole("button", { name: "← 返回" })).toBeTruthy();
+    expect(screen.getByLabelText("API 格式")).toBeTruthy();
+    expect(container.querySelector("[data-model-row]")).toBeNull();
+    expect(screen.queryByRole("button", { name: "添加模型" })).toBeNull();
+
+    // 返回后回到列表视图。
+    fireEvent.click(screen.getByRole("button", { name: "← 返回" }));
+    expect(await screen.findByRole("button", { name: "添加模型" })).toBeTruthy();
+    expect(container.querySelector("[data-model-row]")).toBeTruthy();
+  });
+
+  it("drops the old 当前生效 footer but keeps the .env import card", async () => {
+    const catalogCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const first = render(<SettingsModelsTab call={catalogCall} />);
+    await screen.findByText("m");
+    // 派生信息（默认/子代理角标 + 两个下拉）已经把「生效」说清了，不再有冗余页脚。
+    expect(screen.queryByText(/当前生效/)).toBeNull();
+    first.unmount();
+
+    const envCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? payload({
+            models: [],
+            default_model: null,
+            effective: {
+              source: "env",
+              model_ref: null,
+              provider: "openai",
+              api_url: "https://env",
+              model: "env-model",
+              has_key: true,
+              api_key_masked: "••••9999",
+            },
+          })
+        : { ok: true },
+    );
+    render(<SettingsModelsTab call={envCall} />);
+    // .env 兜底仍需要那张「说明 + 导入」卡片。
+    expect(await screen.findByText(/来自 \.env/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "导入当前配置" })).toBeTruthy();
   });
 
   it("keeps the card actionable — same labels, same callback names", async () => {
@@ -506,19 +555,17 @@ describe("SettingsModelsTab phone layout", () => {
       method === "model/list" ? payload() : { ok: true },
     );
     const { container } = render(<SettingsModelsTab call={call} isMobile />);
-    await screen.findByText("••••1234");
+    await screen.findByText("m");
 
-    // 限定在卡片内查找：表格形态的 <th> 也有同样的文本，不限定就会误通过（从而
-    // 让这条用例失去「卡片必须自己渲染字段标签」的效力）。
-    const card = container.querySelector("[data-model-card]")!;
+    const card = container.querySelector("[data-model-card]") as HTMLElement;
     expect(card).toBeTruthy();
-    expect(card.textContent).toContain("连接");
-    expect(card.textContent).toContain("推理档位");
-    // 模型标识随标题呈现（「模型」字段在卡片里已作标题，不再重复标签）。
     expect(card.textContent).toContain("m");
+    expect(card.textContent).toContain("anthropic");
     // 操作按钮语义不变（可点、有可访问名）；44px 触控目标由 `py-2` 实现。
-    expect(screen.getByRole("button", { name: "编辑" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "删除 A" })).toBeTruthy();
+    // 「删除 A」是 aria-label，不是可见文本——必须按角色在卡片内查。
+    expect(within(card).getByRole("button", { name: "编辑" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "重新探测 A" })).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "删除 A" })).toBeTruthy();
   });
 
   it("still shows the /v1 hint on a phone card", async () => {
@@ -536,8 +583,7 @@ describe("SettingsModelsTab phone layout", () => {
     );
     const { container } = render(<SettingsModelsTab call={call} isMobile />);
     // 等卡片出现再断言。不用 `findByText("suspect")`——模型名还会渲染成下方两个
-    // 下拉的 <option>，按文本找会命中多个（表格形态的既有用例正是靠 `selector: "td"`
-    // 才避开这点；卡片形态没有 td）。
+    // 下拉的 <option>，按文本找会命中多个。
     await waitFor(() => expect(container.querySelector("[data-model-card]")).toBeTruthy());
     const badges = screen.getAllByText("缺 /v1?");
     expect(badges).toHaveLength(1);
