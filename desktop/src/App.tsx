@@ -48,6 +48,12 @@ import {
 import { transportFactory } from "./transportFactory";
 import { ChatView } from "./components/ChatView";
 import { ProjectKanban } from "./components/ProjectKanban";
+import { KanbanGuideModal } from "./components/KanbanGuideModal";
+import {
+  hasSeenKanbanGuide,
+  markKanbanGuideSeen,
+  SUPERPOWERS_INSTALL_PROMPT,
+} from "./lib/kanbanGuide";
 import { SideBackBar } from "./components/SideBackBar";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
@@ -529,6 +535,25 @@ export default function App() {
    * 从宿主读，不在前端自己推断——推断会与磁盘真相分叉。
    */
   const [kanbanAdded, setKanbanAdded] = useState<string[]>([]);
+  /**
+   * 新手引导弹窗是否打开。
+   *
+   * 它有自己的开关而不是挂在 `kanbanProject` 上：引导讲的是「看板怎么用」，
+   * 用户关掉引导时往往还想继续看着板；反过来，看板开着时用户也能随时从顶栏
+   * 「使用说明」把引导调回来。两者生命周期不同，合在一起就会互相牵连。
+   */
+  const [kanbanGuideOpen, setKanbanGuideOpen] = useState(false);
+  /**
+   * 关掉引导，并**顺手记为已读**。
+   *
+   * 所有关闭路径（「开始使用」/ 右上角 × / Esc / 点遮罩 / 一键安装）都走这里：
+   * 看过就是看过，用户不该因为「这次是从 Esc 关的」而在下次点开看板时再被
+   * 弹一次。标记已读写的是本机 localStorage，失败静默降级，不阻塞关闭。
+   */
+  const closeKanbanGuide = useCallback(() => {
+    markKanbanGuideSeen();
+    setKanbanGuideOpen(false);
+  }, []);
   // 子 agent 暂留区:按对话隔离的折叠状态 + 用户是否收起了它。收起是纯 UI 选择,
   // 不进 store;数据本身仍随通知累积,展开即是当前值。
   const railStore = useRef(new SubagentRailStore()).current;
@@ -1148,6 +1173,12 @@ export default function App() {
     try {
       await c.request("kanban/add", { project: cwd });
       await refreshKanbanAdded();
+      // 首次装配看板是最自然的上手时机：板子刚建好、下一眼就要看到四列。
+      // 只在**成功之后**弹，失败时用户该先看错误，不该再叠一层引导。
+      if (!hasSeenKanbanGuide()) {
+        setKanbanProject(cwd);
+        setKanbanGuideOpen(true);
+      }
     } catch (e) {
       setCurrentError(`添加看板失败：${formatError(e)}`);
       force((v) => v + 1);
@@ -2486,10 +2517,15 @@ export default function App() {
   /**
    * 新建会话。`cwd` 只在**本地**槽位下发送（见 `threadStartParams`）：远端
    * 模式下本机路径在远端机器上不存在，送过去只会让 `canonicalize` 失败。
+   *
+   * 返回新会话 id（失败或未连接为 `null`）。返回值是给「一键安装 Superpowers」
+   * 用的：那条路径必须拿到**这一条**新会话的 id 才能把安装指令发进去，光靠
+   * React state 追赶不上 `refreshThreads()` 的异步窗口。既有调用点全部忽略
+   * 返回值，所以这次改签名对它们零影响。
    */
-  const newThread = async (cwd?: string) => {
+  const newThread = async (cwd?: string): Promise<string | null> => {
     const c = clientRef.current;
-    if (!c) return;
+    if (!c) return null;
     try {
       const t = await c.request<{
         thread_id: string;
@@ -2547,9 +2583,11 @@ export default function App() {
         v.mode = modeForThread(gs, sess.pinned, t.thread_id) ?? v.mode;
         force((n) => n + 1);
       }
+      return t.thread_id;
     } catch (e) {
       setCurrentError(formatError(e));
       force((v) => v + 1);
+      return null;
     }
   };
 
@@ -3409,8 +3447,20 @@ export default function App() {
     return accepted;
   };
 
-  const send = async (text: string): Promise<boolean> => {
-    const id = store.currentId;
+  /**
+   * 发一条用户消息。`threadIdOverride` 只给「刚建好会话、马上要往里发」的
+   * 调用方用（一键安装 Superpowers）。
+   *
+   * 不加这个参数时行为与从前完全一致：读 `store.currentId`。之所以还要留这个
+   * 口子，是因为 `newThread` 末尾的 `await sess.refreshThreads()` 是一个真实的
+   * 异步窗口——用户在这期间切了会话，`store.currentId` 就不再是新建那一条，
+   * 安装指令会落进别人家。把 id 显式带进来，比事后比对 state 更可靠。
+   */
+  const send = async (
+    text: string,
+    threadIdOverride?: string,
+  ): Promise<boolean> => {
+    const id = threadIdOverride ?? store.currentId;
     const c = clientRef.current;
     if (!id || !c) return false;
     // 离线时不发：缓存内容可以看，但不能对着它发消息（服务端根本收不到）。
@@ -3618,6 +3668,36 @@ export default function App() {
     session.dropLocalUserMessage(text);
     force((v) => v + 1);
     return false;
+  };
+
+  /**
+   * 「一键安装 Superpowers」：起一个新会话，把安装指令发给 agent 去执行。
+   *
+   * 为什么不自己 `git clone`：安装要落到用户的磁盘上，必须走正常会话，让安装
+   * 过程可见、按当前权限模式照常审批（spec 非目标第二条）。界面只负责把「去哪
+   * 个目录、发什么指令」讲清楚。
+   *
+   * 顺序是有意的：先建会话、拿到 id，**然后**才记已读并关弹窗。反过来写的话，
+   * 会话建失败时引导已经关掉了，用户既没装成也没有入口再点一次。
+   */
+  const installSuperpowers = async () => {
+    // 优先用用户正在看的看板所属项目：安装是把 skill 放进 `~/.yi-agent/skills`
+    // （与项目无关），但会话要有 cwd，落在看板项目里最符合用户当下的心智。
+    const targetProject = kanbanProject ?? current?.info?.cwd ?? undefined;
+    const threadId = await newThread(targetProject);
+    if (!threadId) {
+      // 抛给弹窗内联展示：弹窗不关，用户还能重试或改用手动命令。
+      throw new Error("无法创建安装会话，请检查连接后重试");
+    }
+    markKanbanGuideSeen();
+    setKanbanGuideOpen(false);
+    // 显式带上 `threadId`：`newThread` 末尾还有一次 `refreshThreads()`，期间用户
+    // 切了会话的话 `store.currentId` 已经不是这一条了。
+    const sent = await send(SUPERPOWERS_INSTALL_PROMPT, threadId);
+    if (!sent) {
+      setCurrentError("已创建安装会话，但发送安装指令失败，请稍后重试");
+      force((v) => v + 1);
+    }
   };
 
   /**
@@ -4603,7 +4683,14 @@ export default function App() {
               // 不按开关门控：开关关着时已添加的项目也要能点开，进去看到
               // 「看板已暂停」（设计 §5.2 / §7.2）。未添加的项目在开关关着时
               // 仍然没有这个入口，因为 `onAddKanban` 才是被门控的那一个。
-              onOpenKanban={(cwd: string) => setKanbanProject(cwd)}
+              // 首次打开看板也要弹一次：有用户是先「添加看板」但没当场看，
+              // 也可能是从旧版本升上来、项目早已添加。两个入口各自判断一次
+              // `hasSeenKanbanGuide()` 才是真正的「首次」——任一路径看过之后，
+              // 另一条也就不再打扰。
+              onOpenKanban={(cwd: string) => {
+                setKanbanProject(cwd);
+                if (!hasSeenKanbanGuide()) setKanbanGuideOpen(true);
+              }}
               // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
               //
               // 注意 `kanbanAdded` 与 `onRemoveKanban` **不按开关门控**：设计 §5.2
@@ -4687,6 +4774,9 @@ export default function App() {
                     setKanbanProject(null);
                     void selectThread(threadId, { reveal: true });
                   }}
+                  // 「使用说明」是用户主动重看引导的入口，与「首次自动弹出」
+                  // 无关：看过一次之后，自动弹窗不会再出现，只能从这里回来。
+                  onOpenGuide={() => setKanbanGuideOpen(true)}
                 />
               </div>
             ) : (
@@ -5294,6 +5384,19 @@ export default function App() {
           )}
         </div>
       </div>
+      {/*
+        新手引导弹窗与设置页同级挂在顶层：它是全屏遮罩，必须盖住主区域的看板
+        与会话，挂在看板内部会被布局裁掉。`open` 控制显隐，关闭时组件不渲染。
+      */}
+      <KanbanGuideModal
+        open={kanbanGuideOpen}
+        // 检测 superpowers 时问的是「这个项目下装了哪些 skill」：项目级与用户级
+        // 根都要算，所以带上当前看板项目（没有看板时回落到当前会话的 cwd）。
+        project={kanbanProject ?? current?.info?.cwd ?? null}
+        skillsCall={skillsCall}
+        onClose={closeKanbanGuide}
+        onInstallSuperpowers={installSuperpowers}
+      />
       <SettingsDialog
         open={prefs.settingsOpen}
         // 手机端把设置改成全屏页（见 index.css 的 [data-mobile="true"] .settings-shell）。
