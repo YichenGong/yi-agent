@@ -35,11 +35,9 @@ pub(crate) use crate::repository::{DEFAULT_ORPHAN_GRACE_SECS, RuntimeRepository}
 pub(crate) use crate::runtime::{RuntimeCoordinator, RuntimeCoordinatorError, RuntimeStopOptions};
 pub(crate) use crate::schedule::ScheduleDefinition;
 
-pub mod authority;
 mod client;
 mod daemon;
 mod error;
-mod foreground;
 mod protocol;
 mod subscription;
 mod trace;
@@ -61,7 +59,6 @@ pub use client::{
 };
 pub use daemon::Daemon;
 pub use error::IpcError;
-pub use foreground::ForegroundBridge;
 pub use protocol::{
     IpcCancelDelivery, IpcCancelLease, IpcCompletedChildReport, IpcErrorCode, IpcEvent,
     IpcEventPayload, IpcMailboxMessage, IpcPermissionDecision, IpcRequest, IpcResponse,

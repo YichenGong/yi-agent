@@ -105,47 +105,6 @@ impl RuntimeRepository {
         }
     }
 
-    pub fn application_root_attachment_for_root(
-        &self,
-        root_task_id: &TaskId,
-    ) -> Result<Option<ApplicationRootAttachment>, RepositoryError> {
-        self.connection
-            .query_row(
-                "SELECT idempotency_key, root_session_id, root_task_id, capability_digest,
-                        capability_secret, workspace_root, state
-                 FROM application_root_attachments WHERE root_task_id = ?1
-                 ORDER BY CASE state WHEN 'attached' THEN 0 ELSE 1 END,
-                          created_at, idempotency_key
-                 LIMIT 1",
-                params![root_task_id.to_string()],
-                |row| {
-                    Ok(ApplicationRootAttachment {
-                        idempotency_key: row.get(0)?,
-                        root_session_id: row.get::<_, String>(1)?.parse().map_err(|_| {
-                            rusqlite::Error::InvalidColumnType(
-                                1,
-                                "root_session_id".into(),
-                                rusqlite::types::Type::Text,
-                            )
-                        })?,
-                        root_task_id: row.get::<_, String>(2)?.parse().map_err(|_| {
-                            rusqlite::Error::InvalidColumnType(
-                                2,
-                                "root_task_id".into(),
-                                rusqlite::types::Type::Text,
-                            )
-                        })?,
-                        capability_digest: row.get(3)?,
-                        capability_secret: row.get(4)?,
-                        workspace_root: row.get(5)?,
-                        state: row.get(6)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(RepositoryError::from)
-    }
-
     pub fn record_application_root_attachment(
         &mut self,
         idempotency_key: &str,
