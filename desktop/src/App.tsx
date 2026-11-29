@@ -5099,9 +5099,15 @@ export default function App() {
                         onRememberView={sess.rememberView}
                         // 失败卡上的「重试」：按当前会话原地重跑同一条 `runCompact`。
                         onRetryCompact={handleRetryCompact}
-                        // 本会话正在压缩或正跑一轮时禁用重试，避免与进行中的工作冲突。
+                        // 用与 `runCompact` 内部那道门**完全一致**的判据禁用重试：只要它会拒绝，
+                        // 按钮就必须变灰。少看 `status` 会让「服务端 says running、本地却没收到
+                        // `turn/started`」的会话留下一颗点了毫无反馈的死按钮（`runCompact` 对重试
+                        // 静默返回 false，连提示都没有）。
                         compactRetryDisabled={Boolean(
-                          current?.compacting || current?.session.turnActive,
+                          current?.compacting ||
+                            current?.session.turnActive ||
+                            current?.status === "running" ||
+                            current?.status === "awaiting_approval",
                         )}
                         scrollerRef={transcriptRef}
                         captureViewRef={captureTranscriptRef}

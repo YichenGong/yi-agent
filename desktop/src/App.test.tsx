@@ -2180,6 +2180,79 @@ describe("App slash commands", () => {
     expect(screen.getByText("5,000 → 1,000")).toBeTruthy();
   });
 
+  /**
+   * 把一条会话推进到「有一张 `failed` 压缩卡」的状态：`thread/compact` 第一次
+   * 回 `failed`，之后那条路径的「重试」就会渲染出来。返回重试按钮的查询函数，
+   * 调用方据此断言它在各种进行中状态下的 disabled。
+   */
+  async function failedCompactCard(): Promise<HTMLButtonElement> {
+    state.dataSources["thread/compact"] = () => ({
+      status: "failed",
+      error: "temporary outage",
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await screen.findByText("压缩失败");
+    return screen.getByRole("button", { name: "重试" }) as HTMLButtonElement;
+  }
+
+  function pushStatus(status: "idle" | "running" | "awaiting_approval") {
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({ method: "thread/status/updated", params: { thread_id: "t1", status } });
+      }
+    });
+  }
+
+  it("disables compact retry while a turn is active and re-enables it when idle", async () => {
+    // `runCompact` 在 `session.turnActive` 时会直接拒绝重试。若按钮仍可点，
+    // 用户会看到「点了没反应」——所以这颗按钮必须跟着那道门一起变灰。
+    const retry = await failedCompactCard();
+    // 空闲：可以重试。
+    expect(retry.disabled).toBe(false);
+
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({ method: "turn/started", params: { thread_id: "t1", turn_id: "u1" } });
+      }
+    });
+    await waitFor(() => expect(retry.disabled).toBe(true));
+
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({
+          method: "turn/completed",
+          params: { thread_id: "t1", turn_id: "u1", status: "completed" },
+        });
+      }
+    });
+    await waitFor(() => expect(retry.disabled).toBe(false));
+  });
+
+  it("disables compact retry when the thread is running without an active turn", async () => {
+    // 这正是修掉的洞：`view.status` 会被列表快照与 `thread/status/updated`
+    // 单独写成 `running`，而 `session.turnActive` 只认 `turn/started`。两者
+    // 一旦分叉，旧谓词只看 `turnActive` 就会把按钮留在可点状态，而 `runCompact`
+    // 内部的三条件门会静默拒绝——点下去毫无反馈。
+    const retry = await failedCompactCard();
+    expect(retry.disabled).toBe(false);
+
+    pushStatus("running");
+    await waitFor(() => expect(retry.disabled).toBe(true));
+
+    pushStatus("awaiting_approval");
+    await waitFor(() => expect(retry.disabled).toBe(true));
+
+    // 服务端说回到空闲：按钮恢复可点。
+    pushStatus("idle");
+    await waitFor(() => expect(retry.disabled).toBe(false));
+  });
+
   it("creates a copy from the sidebar without switching threads", async () => {
     // fork 之后 App 会 `refreshThreads()`：桩的 `thread/listAll` 只回 `state.threads`，
     // 新会话不在里面就会被当成「已不存在」。故 fork 时要把它推进 seed。
