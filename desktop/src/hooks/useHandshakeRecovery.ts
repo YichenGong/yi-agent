@@ -3,7 +3,11 @@ import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
 import type { ClientRegistry } from "../lib/clientRegistry";
 import { isRemoteClient } from "../lib/platform";
-import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
+import type {
+  ListAllResponse,
+  ThreadSummary,
+  WorkspaceGroup,
+} from "../lib/protocol";
 import {
   REMOTE_HISTORY_LIMITS,
   type ReadItemsResponse,
@@ -27,7 +31,7 @@ import {
   type SelectPath,
 } from "../lib/handshakePerf";
 import type { useSettingsState } from "./useSettingsState";
-import type { useSessionState } from "./useSessionState";
+import { buildListAllParams, type useSessionState } from "./useSessionState";
 import {
   parseSideHandshake,
   type SideConversationStore,
@@ -595,13 +599,16 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         null;
       let selectPromise: Promise<SelectPath | void> = Promise.resolve(undefined);
       const listP = (async () => {
-        let list: { groups: WorkspaceGroup[]; pinned?: ThreadSummary[] };
+        const reqParams = buildListAllParams(
+          isRemoteClient(),
+          sess.groupsRef.current,
+          sess.pinnedRef.current,
+          sess.listEtagRef.current,
+        );
+        let rawList: ListAllResponse;
         try {
-          list = await timed("thread/listAll", () =>
-            client.request<{ groups: WorkspaceGroup[]; pinned?: ThreadSummary[] }>(
-              "thread/listAll",
-              {},
-            ),
+          rawList = await timed("thread/listAll", () =>
+            client.request<ListAllResponse>("thread/listAll", reqParams),
           );
         } catch (e) {
           // 列表没对账上：首屏仍是缓存，必须显式告诉界面「还没同步」。
@@ -609,17 +616,71 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           throw e;
         }
         if (isStale()) return;
+
+        // 极端竞态兜底：命中 unchanged 但本地内存列表恰好已空，清 etag 并补一次全量请求。
+        let resolvedGroups: WorkspaceGroup[];
+        let resolvedPinned: ThreadSummary[];
+        if (rawList.unchanged === true) {
+          const memGroups = sess.groupsRef.current;
+          const memPinned = sess.pinnedRef.current;
+          if (memGroups.length === 0 && memPinned.length === 0) {
+            sess.listEtagRef.current = null;
+            const full = await timed("thread/listAll", () =>
+              client.request<ListAllResponse>("thread/listAll", {}),
+            );
+            if (isStale()) return;
+            if (full.unchanged === true) {
+              resolvedGroups = [];
+              resolvedPinned = [];
+            } else {
+              const nextEtag =
+                typeof full.etag === "string" && full.etag.length > 0 ? full.etag : null;
+              sess.listEtagRef.current = nextEtag;
+              resolvedGroups = full.groups;
+              resolvedPinned = full.pinned ?? [];
+              sess.setGroups(resolvedGroups);
+              sess.setPinned(resolvedPinned);
+              if (isRemoteClient()) {
+                writeListCache(
+                  localStorage,
+                  resolvedGroups,
+                  resolvedPinned,
+                  store.currentId,
+                  undefined,
+                  nextEtag,
+                );
+              }
+            }
+          } else {
+            if (typeof rawList.etag === "string" && rawList.etag.length > 0) {
+              sess.listEtagRef.current = rawList.etag;
+            }
+            resolvedGroups = memGroups;
+            resolvedPinned = memPinned;
+          }
+        } else {
+          const nextEtag =
+            typeof rawList.etag === "string" && rawList.etag.length > 0 ? rawList.etag : null;
+          sess.listEtagRef.current = nextEtag;
+          resolvedGroups = rawList.groups;
+          resolvedPinned = rawList.pinned ?? [];
+          sess.setGroups(resolvedGroups);
+          sess.setPinned(resolvedPinned);
+          if (isRemoteClient()) {
+            writeListCache(
+              localStorage,
+              resolvedGroups,
+              resolvedPinned,
+              store.currentId,
+              undefined,
+              nextEtag,
+            );
+          }
+        }
+
         perf.markList();
-        sess.setGroups(list.groups);
-        sess.setPinned(list.pinned ?? []);
-        store.seed(list.groups.flatMap((g) => g.threads));
-        if (isRemoteClient())
-          writeListCache(
-            localStorage,
-            list.groups,
-            list.pinned ?? [],
-            store.currentId,
-          );
+        // 冷启 304 路径也做一次轻量纯内存 seed，确保 ThreadStore 元信息与全量路径等价。
+        store.seed(resolvedGroups.flatMap((g) => g.threads));
         // 列表已经是服务端的权威快照：缓存徽标可以撤掉，发送也不再需要拦。
         setListSynced(true);
         // 退避计数到此才算清零：`initialize` 能通、只有 `thread/listAll` 一直
@@ -634,7 +695,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         if (isRemoteClient()) {
           void connectRemoteTargets(client);
         }
-        listSnapshot = list;
+        listSnapshot = { groups: resolvedGroups, pinned: resolvedPinned };
         // 置顶分区在最上方，服务端给的顺序就是首屏该选中的第一个。
         // 握手（含重连/切回前台）**不是**「用户换了页面」：当前会话——冷启从缓存
         // 恢复的、或用户正看着的——必须保持，把它踢回第一条会让人丢掉正在看的
@@ -649,7 +710,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           const keptId = sess.currentIdRef.current ?? readSelectedThread();
           const kept =
             keptId !== null &&
-            list.groups.some((g) =>
+            resolvedGroups.some((g) =>
               g.threads.some((t) => t.thread_id === keptId),
             );
           // 预取的那次读交给 `selectThread` 复用——但**只**在目标就是这次要选的
@@ -671,7 +732,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
               "unknown";
           } else {
             const first =
-              (list.pinned ?? [])[0] ?? list.groups.flatMap((g) => g.threads)[0];
+              resolvedPinned[0] ?? resolvedGroups.flatMap((g) => g.threads)[0];
             if (first) {
               path =
                 (await selectThread(first.thread_id, {

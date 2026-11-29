@@ -5,6 +5,7 @@ import { createHandshakeRecovery, planTailPrefetch } from "./useHandshakeRecover
 import type { PrefetchedTail } from "./useHandshakeRecovery";
 import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import { SELECTED_THREAD_KEY } from "../lib/selectedThread";
+import { THREAD_LIST_CACHE_KEY } from "../lib/sessionCache";
 import { SideExitCoordinator } from "../lib/sideExit";
 import { ClientRegistry } from "../lib/clientRegistry";
 import { LOCAL_SLOT } from "../lib/slots";
@@ -77,12 +78,23 @@ function harness(
     ) => void;
     /** `thread/readItems` 的替身。 */
     readItems?: (params: unknown) => Promise<unknown>;
+    /** 握手开始时内存里的分组列表（ETag 命中 304 时这就是最终列表）。 */
+    initialGroups?: unknown[];
+    /** 握手开始时内存里的置顶列表。 */
+    initialPinned?: unknown[];
+    /** 握手开始时内存里持有的列表 ETag。 */
+    initialEtag?: string | null;
   } = {},
 ) {
   const events: string[] = [];
   const requests: string[] = [];
   const perfSummaries: HandshakePerfSummary[] = [];
   const groupSets: unknown[] = [];
+  /** 握手期间的 `store.seed` 次数（304 路径仍必须 seed 一次）。 */
+  let seedCalls = 0;
+  const listEtagRef: { current: string | null } = {
+    current: options.initialEtag ?? null,
+  };
   let finishInitialize: (() => void) | null = null;
   /** 可被用例改写的「当前客户端」：过期回包守卫靠它判定。 */
   const clientRef: { current: RpcClient | null } = { current: null };
@@ -136,6 +148,9 @@ function harness(
       setGroups: (groups: unknown) => void groupSets.push(groups),
       setPinned: () => {},
       currentIdRef: { current: null },
+      groupsRef: { current: options.initialGroups ?? [] },
+      pinnedRef: { current: options.initialPinned ?? [] },
+      listEtagRef,
     } as never,
     prefs: {
       setRelayUrl: () => {},
@@ -146,7 +161,13 @@ function harness(
       setOnboarding: () => {},
       repairDismissedRef: { current: true },
     } as never,
-    store: { seed: () => {}, ids: () => [], view: () => ({ session: {} }) } as never,
+    store: {
+      seed: () => {
+        seedCalls += 1;
+      },
+      ids: () => [],
+      view: () => ({ session: {} }),
+    } as never,
     isMobile: false,
     setStatus: (status: string) => events.push(`status:${status}`),
     setTagNames: () => {},
@@ -207,6 +228,10 @@ function harness(
     requests,
     perfSummaries,
     groupSets,
+    listEtagRef,
+    get seedCalls() {
+      return seedCalls;
+    },
     clientRef,
     finish: () => finishInitialize?.(),
   };
@@ -742,5 +767,101 @@ describe("首屏尾部预取", () => {
 
     expect(methods).toEqual([]);
     expect(h.requests).not.toContain("thread/readItems");
+  });
+});
+
+describe("handshake thread/listAll ETag 304", () => {
+  afterEach(() => {
+    localStorage.removeItem(REMOTE_STORAGE_KEY);
+    localStorage.removeItem(SELECTED_THREAD_KEY);
+    localStorage.removeItem(THREAD_LIST_CACHE_KEY);
+  });
+
+  it("sends ifNoneMatch on remote handshake and completes recovery on unchanged: true", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    const cachedGroups = [
+      {
+        workspace: "/w",
+        exists: true,
+        threads: [
+          {
+            thread_id: "t1",
+            cwd: "/w",
+            model: "m",
+            created_at: 1,
+            updated_at: 1,
+            title: null,
+          },
+        ],
+      },
+    ];
+    let seenParams: unknown;
+    const selected: string[] = [];
+    const h = harness({
+      remote: true,
+      initialGroups: cachedGroups,
+      initialPinned: [],
+      initialEtag: "v1:1111222233334444",
+      methods: {
+        "thread/listAll": async (params) => {
+          seenParams = params;
+          return { unchanged: true, etag: "v1:1111222233334444" };
+        },
+      },
+      selectThread: async (id) => {
+        selected.push(id);
+        return "cache_none";
+      },
+    });
+
+    await h.handshake();
+
+    expect(seenParams).toEqual({ ifNoneMatch: "v1:1111222233334444" });
+    expect(h.groupSets).toEqual([]);
+    expect(h.seedCalls).toBe(1);
+    expect(h.events).toContain("listSynced:true");
+    expect(h.events).toContain("resetAttempt");
+    expect(selected).toEqual(["t1"]);
+  });
+
+  it("falls back cleanly when an old server returns groups without etag", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    const serverGroups = [
+      {
+        workspace: "/w",
+        exists: true,
+        threads: [
+          {
+            thread_id: "t2",
+            cwd: "/w",
+            model: "m",
+            created_at: 1,
+            updated_at: 2,
+            title: null,
+          },
+        ],
+      },
+    ];
+    const h = harness({
+      remote: true,
+      initialGroups: serverGroups,
+      initialPinned: [],
+      initialEtag: "v1:1111222233334444",
+      methods: {
+        "thread/listAll": async () => ({ groups: serverGroups, pinned: [] }),
+      },
+    });
+
+    await h.handshake();
+
+    expect(h.groupSets).toHaveLength(1);
+    expect(h.listEtagRef.current).toBeNull();
+    expect(h.events).toContain("listSynced:true");
   });
 });
