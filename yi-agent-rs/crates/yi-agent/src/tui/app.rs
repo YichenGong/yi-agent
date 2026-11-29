@@ -1079,8 +1079,8 @@ enum ModelPickerKind {
 
 /// `Session` 面板末尾的管理动作。
 ///
-/// 构造点在 `ModelPicker::new_session`（`Session` 面板），消费点（Enter 分派）
-/// 在裸 `/model` 的模态按键流转里；该流转尚未接线，故此处暂时允许未构造。
+/// 构造点是 `ModelPicker::new_session`；消费它们的是裸 `/model` 模态里的
+/// Enter 分派，那段接线在后续任务落地——在此之前这些变体只被构造、不被读取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelPickerAction {
     AddModel,
@@ -1090,7 +1090,8 @@ enum ModelPickerAction {
 
 /// 选择器中的可选项。强类型替代哨兵字符串，避免与真实模型名冲突。
 ///
-/// `Action` 的消费点（Enter 分派）在裸 `/model` 的模态按键流转里，尚未接线。
+/// `Action` 由 `ModelPicker::new_session` 构造；消费它（Enter 分派）的接线在
+/// 后续任务落地，此处先只保证表示层统一。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PickerItem {
     Model {
@@ -1107,6 +1108,30 @@ enum PickerItem {
 
 /// subagent / session 选择器中「跟随全局默认」项的展示文案。
 const FOLLOW_GLOBAL_LABEL: &str = "（跟随全局默认）";
+
+/// 一条模型条目相对当前清单的三个**正交**状态。
+///
+/// 默认与子 agent 是持久配置，`is_current` 是本会话选择——三者可以落在三条
+/// 不同条目上，所以是三个独立布尔而不是一个枚举。`is_current` 在会话没有覆盖
+/// （`current_ref == None`，启动时或刚 `/model default`）时回落到清单默认，
+/// 因为此时生效的就是默认条目。
+///
+/// 这条回落规则只有此处一处：`ModelPicker` 条目的标记与 `/model` 纯文本清单
+/// 共用它，否则两处会各自漂移（改一处忘了另一处，面板与清单的「当前」标记
+/// 就会互相矛盾）。
+fn model_marks(
+    entry: &yi_agent_runtime::models::ModelEntry,
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+    current_ref: Option<&str>,
+) -> (bool, bool, bool) {
+    let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
+    let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
+    let is_current = match current_ref {
+        Some(name) => entry.name == name,
+        None => is_default,
+    };
+    (is_default, is_subagent, is_current)
+}
 
 /// `/model` 选择器：上下选、Enter 确认、Esc 取消。
 struct ModelPicker {
@@ -1138,8 +1163,7 @@ impl ModelPicker {
             items.push(PickerItem::FollowGlobal);
         }
         for entry in &catalog.models {
-            let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
-            let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
+            let (is_default, is_subagent, _) = model_marks(entry, catalog, None);
             items.push(PickerItem::Model {
                 name: entry.name.clone(),
                 provider: entry.provider.as_str().to_string(),
@@ -1153,7 +1177,11 @@ impl ModelPicker {
         let current = match kind {
             ModelPickerKind::Default => catalog.default_model.clone(),
             ModelPickerKind::Subagent => catalog.subagent_model.clone(),
-            ModelPickerKind::Session => None,
+            // `debug_assert!` 已在入口拦下这条路径；release 构建里若真走到这里，
+            // 静默选第 0 项会变成一次误改，故宁可响亮地失败。
+            ModelPickerKind::Session => {
+                unreachable!("new_subpicker is not used for the Session picker")
+            }
         };
         let selected = current
             .and_then(|name| {
@@ -1187,12 +1215,8 @@ impl ModelPicker {
         }
         let mut items: Vec<PickerItem> = Vec::with_capacity(catalog.models.len() + 4);
         for entry in &catalog.models {
-            let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
-            let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
-            let is_current = match current_model_ref {
-                Some(name) => entry.name == name,
-                None => is_default,
-            };
+            let (is_default, is_subagent, is_current) =
+                model_marks(entry, catalog, current_model_ref);
             items.push(PickerItem::Model {
                 name: entry.name.clone(),
                 provider: entry.provider.as_str().to_string(),
@@ -5039,13 +5063,8 @@ fn render_model_list(
     for entry in &catalog.models {
         // 三个标记是**正交**维度：默认与子 agent 是持久配置，`← 当前` 是本会话
         // 选择。三者可以落在三条不同条目上，所以不能用 if/else 串成一条链。
-        let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
-        let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
-        // 无会话覆盖（启动、或刚 `/model default`）时回落到清单默认。
-        let is_current = match current_ref {
-            Some(name) => entry.name == name,
-            None => is_default,
-        };
+        // 判定本身与 `ModelPicker` 共用 `model_marks`，避免两处规则漂移。
+        let (is_default, is_subagent, is_current) = model_marks(entry, catalog, current_ref);
         let mut marks = Vec::new();
         if is_default {
             marks.push("默认");
