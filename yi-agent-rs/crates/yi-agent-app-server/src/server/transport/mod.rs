@@ -53,23 +53,6 @@ pub use scoped::{
 };
 #[allow(unused_imports)]
 pub(crate) use stdio::{pump_stdout, read_lines};
-/// 主循环的传输无关核心:agent 工厂由调用方注入(测试用 mock provider)。
-///
-/// **取消安全**:入站读取由传输层任务负责(`read_lines` / WS 读循环),主循环只在
-/// 一个 channel 上 `recv`。
-///
-/// `client_scopes` 是**每连接一次**的 scope 登记(传输层注册客户端时确定):
-/// stdio 的 `local` 是 `Admin`,WS 连接是它 token 的 scope。scope 不进 channel
-/// 载荷——它不随单条消息变化,而客户端 id 已经是载荷的一部分,用一张表按 id
-/// 查即可。
-///
-/// 这张表是**共享可增长**的注册表(`Arc<Mutex<..>>`)而非启动快照:ws 的
-/// `ClientId` 在 upgrade 闭包里才铸造、且随连接动态来去,启动时的一份 `HashMap`
-/// 根本无法按 id 命中它们。stdio 路径只装一个 `local` 条目,与快照等价。
-///
-/// `pairing` 与 `workspaces` 一样由调用方注入,因为 `pair/create` 的兑现必须
-/// 落在**同一个**设备表上:注入使 `run`(生产)与测试 `Harness` 各自决定表在
-/// 哪里,同时 `pair/create`、`device/list`、`device/revoke` 共享同一个 `Arc`。
 /// 往 `initialize` 响应里补一条 `lanUrls`（同局域网直连地址）。
 ///
 /// 只有**非本机**客户端才可能拿到：本机 stdio 走的是同一进程，多一份
@@ -96,6 +79,23 @@ pub(crate) fn attach_lan_urls(
     }
 }
 
+/// 主循环的传输无关核心:agent 工厂由调用方注入(测试用 mock provider)。
+///
+/// **取消安全**:入站读取由传输层任务负责(`read_lines` / WS 读循环),主循环只在
+/// 一个 channel 上 `recv`。
+///
+/// `client_scopes` 是**每连接一次**的 scope 登记(传输层注册客户端时确定):
+/// stdio 的 `local` 是 `Admin`,WS 连接是它 token 的 scope。scope 不进 channel
+/// 载荷——它不随单条消息变化,而客户端 id 已经是载荷的一部分,用一张表按 id
+/// 查即可。
+///
+/// 这张表是**共享可增长**的注册表(`Arc<Mutex<..>>`)而非启动快照:ws 的
+/// `ClientId` 在 upgrade 闭包里才铸造、且随连接动态来去,启动时的一份 `HashMap`
+/// 根本无法按 id 命中它们。stdio 路径只装一个 `local` 条目,与快照等价。
+///
+/// `pairing` 与 `workspaces` 一样由调用方注入,因为 `pair/create` 的兑现必须
+/// 落在**同一个**设备表上:注入使 `run`(生产)与测试 `Harness` 各自决定表在
+/// 哪里,同时 `pair/create`、`device/list`、`device/revoke` 共享同一个 `Arc`。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve<F>(
     mut inbound: mpsc::Receiver<(crate::broadcast::ClientId, anyhow::Result<String>)>,

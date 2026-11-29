@@ -93,6 +93,9 @@ mod tests {
                 "ws://10.0.0.5:19735/ws".to_string(),
             ]
         );
+
+        // 端口 0 代表「本机没有可通告的局域网端口」，此时不应产出任何 URL。
+        assert!(format_lan_ws_urls(&[Ipv4Addr::new(192, 168, 1, 10)], 0).is_empty());
     }
 
     #[tokio::test]
