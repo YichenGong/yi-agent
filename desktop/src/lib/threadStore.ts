@@ -61,6 +61,14 @@ export interface ThreadView {
    */
   draft: string;
   /**
+   * 本会话是否正在执行 `/compact`（按会话隔离，不阻塞其他会话）。
+   *
+   * 压缩是一次长 provider 调用（生成摘要），期间本会话的 `MessageInput` 把发送
+   * 按钮切成「压缩中…」并拦截重复提交，但**不冻结输入框**——用户可以先草拟下一条。
+   * 之所以按会话存而不是全局锁：一个会话压缩不该让另一个会话的 Send 变灰。
+   */
+  compacting: boolean;
+  /**
    * Whether this thread's transcript has been reconciled with the server on
    * this connection. `syncing` means the catch-up (resume / readItems) is in
    * flight: the content on screen may be the cached one, so the UI must say so
@@ -159,6 +167,7 @@ export class ThreadStore {
       mode: null,
       reasoningEffort: null,
       draft: "",
+      compacting: false,
       syncState: "synced",
       delegationWarning: null,
       // 桌面端默认 active（stdio 本地模式恒能 resume）；远端构造时传 "cold"，

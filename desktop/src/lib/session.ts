@@ -62,17 +62,56 @@ export interface NoticeItem {
 }
 
 /**
+ * 一次成功压缩前后的量化对比。四个字段都来自服务端 `thread/compact` 响应的
+ * 增量统计；服务端不返回时调用方传 `undefined`（见 `CompactNoticeBody`）。
+ */
+export interface CompactStats {
+  beforeMessages: number;
+  afterMessages: number;
+  beforeTokens: number;
+  afterTokens: number;
+}
+
+/**
+ * `/compact` 卡片的四态载荷。同一张卡从 `running` 就地演进到某个终态
+ * （`Session.updateNoticeBody`），所以四种形态共享 `kind: "compact"` 与
+ * `startedAt`，终态再补 `finishedAt`。
+ *
+ * `compacted` 的 `stats` 可选：老服务端不返回统计字段，卡片降级为不带量化数字的
+ * 完成态（设计 §5.2 的「已完成历史摘要整理」）。
+ */
+export type CompactNoticeBody =
+  | { kind: "compact"; phase: "running"; startedAt: number }
+  | {
+      kind: "compact";
+      phase: "compacted";
+      startedAt: number;
+      finishedAt: number;
+      stats?: CompactStats;
+    }
+  | { kind: "compact"; phase: "not_reduced"; startedAt: number; finishedAt: number }
+  | {
+      kind: "compact";
+      phase: "failed";
+      startedAt: number;
+      finishedAt: number;
+      error: string;
+    };
+
+/**
  * notice 携带的卡片载荷。
  *
  * - `config`：`/config` 的 `config/read` 原始结果（或读取错误）。
  * - `help`：`/help` 的目录/详情；`error` 非空时先显示错误行（未知目标、未知命令）。
  * - `usage`：`/usage` 的用量报告。数据由 `buildUsageReport` 算好，卡片只摆版。
+ * - `compact`：`/compact` 的四态进度卡（`CompactNoticeBody`）。
  */
 export type NoticeBody =
   | { kind: "config"; data: Record<string, unknown> | null; error: string | null }
   | { kind: "help"; target: string | null; error: string | null }
   | { kind: "usage"; report: UsageReport }
-  | { kind: "context"; data: ThreadContextStatus | null; error: string | null };
+  | { kind: "context"; data: ThreadContextStatus | null; error: string | null }
+  | CompactNoticeBody;
 
 /**
  * notice 里哪些 kind 渲染成**卡片**（正文不是 `text`）。
@@ -88,6 +127,7 @@ const CARD_KINDS: Record<NoticeBody["kind"], true> = {
   help: true,
   usage: true,
   context: true,
+  compact: true,
 };
 
 /** 该 notice 是否渲染成卡片（正文不是 `text`，因此不可搜索）。 */
@@ -578,10 +618,34 @@ export class Session {
    * Append a command-output notice that carries structured data for `ChatView`
    * to render as a card (`/config`, `/help`). `text` stays empty: the card is
    * the presentation, and no other consumer reads it.
+   *
+   * Returns the new notice's id so a caller that owns a **live lifecycle** card
+   * (`/compact`) can later evolve it in place via {@link updateNoticeBody}
+   * instead of appending a second card when the operation finishes.
    */
-  noticeBody(body: NoticeBody): void {
+  noticeBody(body: NoticeBody): string {
     this.breakReasoningRun();
-    this.items.push({ type: "notice", id: nextLocalId(), text: "", body });
+    const id = nextLocalId();
+    this.items.push({ type: "notice", id, text: "", body });
+    return id;
+  }
+
+  /**
+   * 就地替换指定 notice 的结构化载荷（例如 `/compact` 卡片从 `running` 演进到
+   * `compacted` / `not_reduced` / `failed`）。替换对象引用并推进
+   * `structuralVersion`，确保 `ChatView` 的 memo 项重绘；若期间被 `/clear` 清空，
+   * 静默返回 `false`。
+   *
+   * 换新对象而不是就地改 `body`：`ChatItem` 的 memo 比较的是条目引用，改字段
+   * 不换引用就不会重绘，卡片会永远停在「正在压缩上下文」。
+   */
+  updateNoticeBody(id: string, body: NoticeBody): boolean {
+    const index = this.items.findIndex((i) => i.type === "notice" && i.id === id);
+    if (index < 0) return false;
+    const prev = this.items[index] as NoticeItem;
+    this.items[index] = { ...prev, body };
+    this.structuralVersion += 1;
+    return true;
   }
 
   /**
