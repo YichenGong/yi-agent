@@ -154,4 +154,27 @@ mod tests {
             "skill must give a diff command example"
         );
     }
+
+    /// 看板 skill 必须随主程序内置释放，而不是靠用户手工复制到用户层。
+    ///
+    /// 这条断言钉住两件事：资产真的被打进包里；它教的是**并入主二进制之后**
+    /// 的命令面（`yi-agent kanban <verb>`），而不是已经砍掉的独立二进制。
+    /// 漏掉后者时 skill 本身语法完好、测试也不会红，模型却会去敲一个不存在的
+    /// 命令——这类漂移在运行期完全静默。
+    #[test]
+    fn installs_the_superpowers_kanban_skill() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_system_skills(tmp.path()).unwrap();
+        let path = tmp.path().join("superpowers-kanban/SKILL.md");
+        assert!(path.is_file(), "superpowers-kanban skill must be bundled");
+        let body = std::fs::read_to_string(path).unwrap();
+        assert!(
+            body.contains("yi-agent kanban add"),
+            "bundled skill must teach `yi-agent kanban` commands"
+        );
+        assert!(
+            !body.contains("superpowers-kanban add"),
+            "bundled skill must not reference the removed standalone binary"
+        );
+    }
 }
