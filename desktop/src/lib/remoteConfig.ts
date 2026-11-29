@@ -85,7 +85,7 @@ export function parseRemoteConfig(raw: string | null): RemoteConfig | null {
     return null;
   }
   if (typeof parsed !== "object" || parsed === null) return null;
-  const { url, token, projects, scope } = parsed as {
+  const { url, token, projects, scope, lanUrls } = parsed as {
     url?: unknown;
     token?: unknown;
     projects?: unknown;
@@ -95,7 +95,7 @@ export function parseRemoteConfig(raw: string | null): RemoteConfig | null {
   if (typeof url !== "string" || url.length === 0) return null;
   if (typeof token !== "string" || token.length === 0) return null;
   const parsedScope = parseScope(scope);
-  const parsedLanUrls = parseLanUrls((parsed as { lanUrls?: unknown }).lanUrls);
+  const parsedLanUrls = parseLanUrls(lanUrls);
   return {
     url,
     token,
