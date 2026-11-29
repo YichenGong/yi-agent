@@ -29,7 +29,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -222,7 +224,6 @@ pub struct SideManager {
     /// Held behind an `Arc` so a [`ParentChangeGuard`] can roll back after the
     /// method that created it returned.
     parents: Arc<Mutex<Parents>>,
-    closed: AtomicBool,
     shutdown: CancellationToken,
     /// Test-only: make the next close report `Failed` without touching the runner,
     /// so the "keep the slot, do not emit Closed, retry succeeds" path is reachable.
@@ -232,6 +233,11 @@ pub struct SideManager {
     /// "a failed start never poisons the retry" is reachable without a provider.
     #[cfg(test)]
     fail_next_start: AtomicBool,
+    /// Test-only: an optional gate the close path parks on *after* winning the
+    /// slot, so a test can force two closes to race past `locate` before either
+    /// drains.
+    #[cfg(test)]
+    close_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl SideManager {
@@ -244,12 +250,13 @@ impl SideManager {
             sink,
             quota: SideQuota::host_default(),
             parents: Arc::new(Mutex::new(Parents::new())),
-            closed: AtomicBool::new(false),
             shutdown: CancellationToken::new(),
             #[cfg(test)]
             fail_next_close: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_start: AtomicBool::new(false),
+            #[cfg(test)]
+            close_gate: Mutex::new(None),
         });
         let weak = Arc::downgrade(&this);
         let shutdown = this.shutdown.clone();
@@ -285,6 +292,12 @@ impl SideManager {
     where
         F: Future<Output = Result<EffectiveSideSource, SideError>>,
     {
+        // A shut-down host must never admit a new side: the sweep task is gone and
+        // every live side was already drained, so a late request has to be refused.
+        if self.shutdown.is_cancelled() {
+            return Err(SideError::new(SideErrorReason::Cancelled, "管理器已关闭"));
+        }
+
         // One cheap decision under the lock BEFORE acquiring quota: an idempotent
         // re-open of an existing side must succeed even when every permit is
         // already held, so it can never be masked by `side_limit`.
@@ -516,6 +529,9 @@ impl SideManager {
         request_id: String,
         text: String,
     ) -> SideResult<String> {
+        if self.shutdown.is_cancelled() {
+            return Err(SideError::new(SideErrorReason::Cancelled, "管理器已关闭"));
+        }
         if text.trim().is_empty() {
             return Err(SideError::new(
                 SideErrorReason::InvalidParams,
@@ -606,6 +622,7 @@ impl SideManager {
 
         self.spawn_pump(
             Arc::clone(&open),
+            Arc::clone(&self.parents),
             owner.to_string(),
             turn_id.clone(),
             stream,
@@ -615,9 +632,15 @@ impl SideManager {
 
     /// Forward a turn's stream into the transcript and event sink, then clear
     /// `active_turn` and announce completion.
+    ///
+    /// `TurnCompleted` is emitted only while the side is still `Open` and the same
+    /// side still owns this parent slot: once a close drained the runner, that
+    /// close owns the terminal `Closed` event and a late `TurnCompleted` must not
+    /// trail it.
     fn spawn_pump(
         &self,
         open: Arc<OpenSide>,
+        parents: Arc<Mutex<Parents>>,
         owner: String,
         turn_id: String,
         mut stream: futures::stream::BoxStream<'static, super::runner::SideRunnerEvent>,
@@ -657,6 +680,21 @@ impl SideManager {
                     runner.last_error().map(|e| e.message.clone()),
                 )
             };
+            // Only announce completion while this side is still the live `Open`
+            // slot for its parent; a concurrent close that already flipped it to
+            // `Closing`/removed it owns the terminal event.
+            let still_open = {
+                let parents = parents
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                matches!(
+                    parents.map.get(&open.parent_id),
+                    Some(ParentSlot::Open(current)) if Arc::ptr_eq(current, &open)
+                )
+            };
+            if !still_open {
+                return;
+            }
             let seq = open.seq.fetch_add(1, Ordering::SeqCst) + 1;
             sink.emit(
                 &owner,
@@ -735,8 +773,11 @@ impl SideManager {
         if let Some(id) = target {
             let mut runner = open.runner.lock().await;
             runner.interrupt(&id).await?;
+            // Only bump the idle clock when an interrupt was actually delivered;
+            // otherwise a client looping `interrupt` on an idle side could defeat
+            // the 30-minute sweep.
+            self.touch(&open);
         }
-        self.touch(&open);
         Ok(())
     }
 
@@ -819,13 +860,18 @@ impl SideManager {
     }
 
     /// Flip `key` to `Closing`, drain the runner, then finalize or restore.
+    ///
+    /// Only the call that actually wins the `Open -> Closing` transition drains
+    /// and emits; a concurrent close that loses that transition must not call
+    /// `runner.close()` a second time or emit a second `Closed` — it joins the
+    /// winner via [`Self::wait_closing`].
     async fn begin_close(
         &self,
         key: &str,
         open: &Arc<OpenSide>,
         reason: CloseReason,
     ) -> CloseOutcome {
-        {
+        let won = {
             let mut parents = self.lock();
             let is_this = matches!(
                 parents.map.get(key),
@@ -839,6 +885,24 @@ impl SideManager {
                         owner: open.owner.clone(),
                     }),
                 );
+            }
+            is_this
+        };
+        if !won {
+            return self.wait_closing(key).await;
+        }
+
+        // Test-only: park after winning the slot so a concurrent close can be
+        // observed actually racing past `locate` before either drains.
+        #[cfg(test)]
+        {
+            let gate = self
+                .close_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
             }
         }
 
@@ -868,8 +932,11 @@ impl SideManager {
 
     /// Remove a drained slot and announce `Closed`. Releasing the slot drops the
     /// permit, returning quota.
+    ///
+    /// The `Closed` emit is gated on the same `still_closing` check that guards the
+    /// removal, so a second closer that finds the slot already gone emits nothing.
     fn finalize_close(&self, key: &str, open: &Arc<OpenSide>, reason: CloseReason) {
-        {
+        let removed = {
             let mut parents = self.lock();
             let still_closing = matches!(
                 parents.map.get(key),
@@ -878,6 +945,10 @@ impl SideManager {
             if still_closing {
                 parents.map.remove(key);
             }
+            still_closing
+        };
+        if !removed {
+            return;
         }
         self.sink.emit(
             &open.owner,
@@ -914,7 +985,11 @@ impl SideManager {
     }
 
     /// Wait until a slot someone else is closing leaves the `Closing` state.
+    ///
+    /// Polls on a short sleep (not a bare `yield_now`, which would burn a core) and
+    /// gives up after [`SIDE_CLOSE_WAIT`], matching the winner's own bound.
     async fn wait_closing(&self, key: &str) -> CloseOutcome {
+        let deadline = tokio::time::Instant::now() + SIDE_CLOSE_WAIT;
         loop {
             let state = {
                 let parents = self.lock();
@@ -925,7 +1000,12 @@ impl SideManager {
                 }
             };
             match state {
-                ClosingState::StillClosing => tokio::task::yield_now().await,
+                ClosingState::StillClosing => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return CloseOutcome::Failed("close did not complete".to_string());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 ClosingState::Gone => return CloseOutcome::Closed,
                 ClosingState::LeftButOpen => {
                     return CloseOutcome::Failed("close did not complete".to_string());
@@ -951,16 +1031,18 @@ impl SideManager {
     }
 
     /// Close every side (the feature was disabled).
+    ///
+    /// Re-entrant: the feature can be toggled off then on, so each call drains
+    /// whatever is live *now* rather than latching after the first invocation.
     pub async fn close_all(&self, reason: CloseReason) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
         self.drain_all(reason).await;
     }
 
     /// Stop the sweep and close every side (host shutdown).
+    ///
+    /// Cancels the shutdown token, which both stops the sweep and fences further
+    /// `open`/`start_turn` (see [`Self::open`]).
     pub async fn shutdown(&self) {
-        self.closed.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
         self.drain_all(CloseReason::HostShutdown).await;
     }
@@ -1090,6 +1172,17 @@ impl SideManager {
     #[cfg(test)]
     fn fail_next_start(&self) {
         self.fail_next_start.store(true, Ordering::SeqCst);
+    }
+
+    /// Test-only: install a gate the close path parks on after winning the slot,
+    /// until the returned notifier is fired. Lets a test make two closes race past
+    /// `locate` before either drains.
+    #[cfg(test)]
+    fn install_close_gate(&self, gate: Arc<tokio::sync::Notify>) {
+        *self
+            .close_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
     }
 
     /// Test-only: move a live side straight into `Closing`, so an interrupt can be

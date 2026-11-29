@@ -11,6 +11,7 @@ use std::time::Duration;
 use super::*;
 use crate::side_conversation::resources::SIDE_MAX_ACTIVE;
 use crate::side_conversation::test_support::source_with_history;
+use crate::side_conversation::test_support::source_with_pending_provider;
 
 const OWNER: &str = "client-a";
 
@@ -531,4 +532,185 @@ async fn close_for_owner_destroys_that_clients_sides() {
     assert_eq!(sink.count_closed(&theirs.side_id), 0);
     // Only one slot was released.
     assert_eq!(manager.available_sides(), SIDE_MAX_ACTIVE - 1);
+}
+
+#[tokio::test]
+async fn concurrent_close_emits_closed_once() {
+    let (manager, sink) = manager();
+    let opened = manager
+        .open(
+            OWNER.to_string(),
+            "parent-1".to_string(),
+            "req-1".to_string(),
+            ready_source(),
+        )
+        .await
+        .expect("open");
+    let side_id = opened.side_id.clone();
+
+    // Gate the close path after it has won the slot, so both callers reach `locate`
+    // while the slot is still `Open` before either drains.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    manager.install_close_gate(Arc::clone(&gate));
+
+    // Driver 0 wins the Open->Closing CAS and parks. Driver 1 arrives second and
+    // must lose the CAS, then join via `wait_closing` instead of draining twice.
+    let driver0 = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let side_id = side_id.clone();
+        async move {
+            manager
+                .close(OWNER, Some(&side_id), None, CloseReason::UserClosed)
+                .await
+        }
+    });
+    let driver1 = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let side_id = side_id.clone();
+        async move {
+            manager
+                .close(OWNER, Some(&side_id), None, CloseReason::UserClosed)
+                .await
+        }
+    });
+
+    // Let both tasks run until one is parked at the gate in `Closing`.
+    for _ in 0..256 {
+        if manager.available_sides() == SIDE_MAX_ACTIVE - 1 {
+            let closing = {
+                let parents = manager.lock();
+                matches!(parents.map.get("parent-1"), Some(ParentSlot::Closing(_)))
+            };
+            if closing {
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    // Release the winner. `notify_one` stores a permit, so it wakes the winner
+    // even if it has not yet registered its waiter.
+    gate.notify_one();
+    // Ensure any later arrival also passes through immediately.
+    gate.notify_one();
+    let _ = driver0.await.expect("driver0 join");
+    let _ = driver1.await.expect("driver1 join");
+
+    // Wait for the single terminal state to settle.
+    for _ in 0..1000 {
+        if manager.available_sides() == SIDE_MAX_ACTIVE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    assert_eq!(
+        sink.count_closed(&side_id),
+        1,
+        "Closed must be emitted exactly once"
+    );
+    assert_eq!(
+        manager.available_sides(),
+        SIDE_MAX_ACTIVE,
+        "quota returned once"
+    );
+}
+
+#[tokio::test]
+async fn turn_completed_not_emitted_after_close() {
+    let (manager, sink) = manager();
+    let (source, pending) = source_with_pending_provider();
+    let opened = manager
+        .open(
+            OWNER.to_string(),
+            "parent-1".to_string(),
+            "req-1".to_string(),
+            std::future::ready(Ok(source)),
+        )
+        .await
+        .expect("open");
+    let side_id = opened.side_id.clone();
+
+    let turn_id = manager
+        .start_turn(OWNER, &side_id, "turn-req".to_string(), "问".to_string())
+        .await
+        .expect("start turn");
+    // The pending provider never completes on its own, so the turn stays live and
+    // blocked until the close cancels it. Give the pump a chance to poll (best
+    // effort; the notification can race the first poll, so it is bounded).
+    let _ = tokio::time::timeout(Duration::from_millis(200), pending.entered()).await;
+
+    // Close while the turn is draining.
+    let closed = manager
+        .close(OWNER, Some(&side_id), None, CloseReason::UserClosed)
+        .await
+        .expect("close");
+    assert_eq!(closed, CloseOutcome::Closed);
+
+    // Allow any pump completion to run.
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+
+    let completed_after_close = {
+        let events = sink.events.lock().unwrap();
+        events.iter().any(|(_, event)| {
+            matches!(event, SideManagerEvent::TurnCompleted { turn_id: id, .. } if id == &turn_id)
+        })
+    };
+    assert!(
+        !completed_after_close,
+        "a drained (closed) turn must not emit TurnCompleted"
+    );
+    assert_eq!(sink.count_closed(&side_id), 1);
+}
+
+#[tokio::test]
+async fn close_all_is_reentrant() {
+    let (manager, sink) = manager();
+    let first = manager
+        .open(
+            OWNER.to_string(),
+            "parent-1".to_string(),
+            "req-1".to_string(),
+            ready_source(),
+        )
+        .await
+        .expect("open first");
+    manager.close_all(CloseReason::FeatureDisabled).await;
+    assert_eq!(sink.count_closed(&first.side_id), 1);
+    assert_eq!(manager.available_sides(), SIDE_MAX_ACTIVE);
+
+    // Feature toggled back on: a new side opens on the now-empty manager.
+    let second = manager
+        .open(
+            OWNER.to_string(),
+            "parent-2".to_string(),
+            "req-2".to_string(),
+            ready_source(),
+        )
+        .await
+        .expect("open after re-enable");
+    assert_eq!(manager.available_sides(), SIDE_MAX_ACTIVE - 1);
+
+    // A second disable must NOT latch: it has to drain the side opened since.
+    manager.close_all(CloseReason::FeatureDisabled).await;
+    assert_eq!(sink.count_closed(&second.side_id), 1);
+    assert_eq!(manager.available_sides(), SIDE_MAX_ACTIVE);
+}
+
+#[tokio::test]
+async fn open_after_shutdown_is_cancelled() {
+    let (manager, _sink) = manager();
+    manager.shutdown().await;
+
+    let error = manager
+        .open(
+            OWNER.to_string(),
+            "parent-1".to_string(),
+            "req-1".to_string(),
+            ready_source(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason, SideErrorReason::Cancelled);
 }
