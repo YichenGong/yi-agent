@@ -526,12 +526,19 @@ mod tests {
         let policy_at = prompt
             .find(yi_agent_core::SIDE_SYSTEM_POLICY)
             .expect("the fixed side policy must be present");
+        let boundary_at = prompt
+            .find(yi_agent_core::SIDE_BOUNDARY)
+            .expect("the boundary declaration must be present");
         assert!(catalog_at < policy_at, "catalog before the fixed policy");
+        assert!(
+            policy_at < boundary_at,
+            "the policy must come before the boundary: {prompt}"
+        );
         assert!(
             prompt
                 .trim_end()
-                .ends_with(yi_agent_core::SIDE_SYSTEM_POLICY.trim_end()),
-            "the policy must be the tail: {prompt}"
+                .ends_with(yi_agent_core::SIDE_BOUNDARY.trim_end()),
+            "the boundary must be the tail: {prompt}"
         );
         assert!(
             prompt.contains("USER-A"),

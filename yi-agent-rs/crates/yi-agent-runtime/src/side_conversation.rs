@@ -4,20 +4,16 @@
 //! Three things live here rather than in a host:
 //!
 //! - the **effective source** a side is assembled from, published atomically so
-//!   a reader never mixes an old provider with a new config
-//!   ([`source`]),
-//! - the fixed capability boundary ([`policy`]), which is a whitelist of
-//!   non-confirming read-only builtin tools, and
-//! - the request ledger and idle deadline ([`ledger`]), which make a
-//!   retried request idempotent and expire an idle side consistently across
-//!   hosts.
+//!   a reader never mixes an old provider with a new config ([`source`]),
+//! - the in-memory **quota** that bounds how many sides may be active at once
+//!   ([`resources`]), and
+//! - the bounded, shared **transcript** both hosts render ([`transcript`]).
 //!
-//! Nothing here depends on `yi-agent-app-server`: both hosts consume these
-//! primitives directly, so the dependency never has to be inverted later.
+//! A side has zero tools by construction and answers from one frozen snapshot, so
+//! there is no disk directory, file lock, attachment catalog or request ledger
+//! here any more. Nothing depends on `yi-agent-app-server`: both hosts consume
+//! these primitives directly, so the dependency never has to be inverted later.
 
-pub mod cleanup;
-pub mod ledger;
-pub mod policy;
 pub mod resources;
 pub mod runner;
 pub mod source;
@@ -28,23 +24,16 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
-pub use cleanup::{SideCleanupReceipt, SideCleanupState};
-pub use ledger::{AcceptedRequest, SideIdleDeadline, SideRequestLedger};
-pub use policy::{SideToolPolicy, SideToolSetupFactory, build_side_tool_setup};
-pub use resources::{
-    PreparedSideResources, SIDE_BINARY_BUDGET_BYTES, SIDE_RESOURCE_SLOTS, SideHostResources,
-    SideResourceLease,
-};
+pub use resources::{SIDE_MAX_ACTIVE, SideQuota};
 pub use runner::{
     SIDE_STOP_GRACE, SIDE_TURN_TIMEOUT, SideConversationRunner, SideRunnerEvent, SideStatus,
     SideTokenTotals, SideUsage,
 };
-pub use source::{
-    EffectiveSideSource, SideAttachment, SideAttachmentCatalog, SideSourcePublisher, SourceUpdate,
-};
+pub use source::{EffectiveSideSource, SideSourcePublisher, SourceUpdate};
 pub use transcript::{
     SIDE_TOOL_DISPLAY_BYTES, SIDE_TRANSCRIPT_BYTES, SIDE_TRANSCRIPT_CONTROL_RESERVE,
     SIDE_TRANSCRIPT_MAX_ITEM_BYTES, SideItem, SideItemContent, SideToolStatus, SideTranscript,
+    TRUNCATION_MARKER,
 };
 
 use std::fmt;
@@ -61,7 +50,7 @@ use serde::{Deserialize, Serialize};
 pub enum CloseReason {
     /// The user explicitly closed it.
     UserClosed,
-    /// It was idle past its deadline.
+    /// It was idle past its deadline. This is the idle-timeout reason.
     Expired,
     /// The parent thread was cleared.
     ParentCleared,
@@ -69,6 +58,10 @@ pub enum CloseReason {
     ParentDeleted,
     /// The host is shutting down.
     HostShutdown,
+    /// The owning client disconnected; the side is destroyed with it.
+    ClientDisconnected,
+    /// The side-conversation feature was disabled while the side was open.
+    FeatureDisabled,
     /// The resources behind it disappeared (for example a reclaimed worktree).
     ResourceLost,
 }
@@ -82,6 +75,8 @@ impl CloseReason {
             Self::ParentCleared => "parent_cleared",
             Self::ParentDeleted => "parent_deleted",
             Self::HostShutdown => "host_shutdown",
+            Self::ClientDisconnected => "client_disconnected",
+            Self::FeatureDisabled => "feature_disabled",
             Self::ResourceLost => "resource_lost",
         }
     }
@@ -91,31 +86,25 @@ impl CloseReason {
 ///
 /// These strings are a protocol contract: `side_not_found`, `parent_not_started`,
 /// `side_limit`, `snapshot_too_large`, `source_changed`, `side_closing`,
-/// `close_conflict`, `snapshot_expired`, `side_creating`, `request_limit` and
-/// `resource_limit` come from the design; the remaining four reuse the existing
-/// generic reasons rather than inventing new ones.
+/// `side_creating`, `not_owner`, `side_busy`, `parent_changing`, `request_limit`
+/// and `resource_limit` come from the design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SideErrorReason {
-    // --- side-specific reasons (§8.3) ---
+    // --- side-specific reasons ---
     SideNotFound,
     ParentNotStarted,
     SideLimit,
     SnapshotTooLarge,
     SourceChanged,
     SideClosing,
-    CloseConflict,
-    SnapshotExpired,
     SideCreating,
-    /// A host entry ticket is unknown, expired, or already closed.
-    ///
-    /// Also the answer for a ticket issued by a *different* host instance: an
-    /// old ticket must never be mistaken for a usable one.
-    EntryExpired,
-    /// The host holds as many entry tickets as it will track.
-    EntryLimit,
-    /// The ticket exists but does not belong to this host or this parent.
-    EntryMismatch,
+    /// The caller is not the client that owns this side.
+    NotOwner,
+    /// The side is busy with another request.
+    SideBusy,
+    /// The parent thread is being replaced underneath the side.
+    ParentChanging,
     RequestLimit,
     ResourceLimit,
     TurnFailed,
@@ -137,12 +126,10 @@ impl SideErrorReason {
             Self::SnapshotTooLarge => "snapshot_too_large",
             Self::SourceChanged => "source_changed",
             Self::SideClosing => "side_closing",
-            Self::CloseConflict => "close_conflict",
-            Self::SnapshotExpired => "snapshot_expired",
             Self::SideCreating => "side_creating",
-            Self::EntryExpired => "entry_expired",
-            Self::EntryLimit => "entry_limit",
-            Self::EntryMismatch => "entry_mismatch",
+            Self::NotOwner => "not_owner",
+            Self::SideBusy => "side_busy",
+            Self::ParentChanging => "parent_changing",
             Self::RequestLimit => "request_limit",
             Self::ResourceLimit => "resource_limit",
             Self::TurnFailed => "turn_failed",

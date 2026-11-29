@@ -11,10 +11,12 @@
 //! 2. **Nothing unbounded or secret enters.** No thinking credentials, no binary
 //!    image data, no private paths: an image becomes a description, and the tool
 //!    card shows what was read, never where the copy lives.
-//! 3. **A growing message grows one part.** Streaming deltas extend the last part
-//!    only, a new part is started only when the budget is full, and parts that are
-//!    full never change again. Items are published as `Arc` versions, so a reader
-//!    holding a snapshot never sees text mutate underneath it.
+//! 3. **A growing message grows one part, and an oversized one degrades.** Streaming
+//!    deltas extend the one visible item of the message. A single item that would
+//!    exceed `SIDE_TRANSCRIPT_MAX_ITEM_BYTES` is truncated at a UTF-8 boundary and
+//!    marked, never returned as a fatal error: one over-large datum must not poison
+//!    the whole view. Items are published as `Arc` versions, so a reader holding a
+//!    snapshot never sees text mutate underneath it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,6 +32,15 @@ pub const SIDE_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Serialized bytes one visible item may occupy.
 pub const SIDE_TRANSCRIPT_MAX_ITEM_BYTES: usize = 128 * 1024;
+
+/// Appended to the single item's text when it exceeds the per-item cap.
+///
+/// A visible, honest marker: the transcript shows that it shortened the content
+/// rather than dropping it silently or failing the whole stream.
+pub const TRUNCATION_MARKER: &str = "\n…（内容过长已截断）";
+
+/// Marker used when a tool card's result alone would overflow its item.
+const TOOL_OVERSIZE_MARKER: &str = "…（内容过长已截断）";
 
 /// Reserve kept free so a terminal notice always fits.
 pub const SIDE_TRANSCRIPT_CONTROL_RESERVE: usize = 4 * 1024;
@@ -130,9 +141,9 @@ impl Kind {
 
 /// One entry in transcript order.
 ///
-/// A streaming message owns several parts (its split items); a tool call owns
-/// exactly one. Entries — not items — define order, so replacing a part never
-/// reorders anything.
+/// A streaming message owns one visible item (truncated in place if it grows past
+/// the per-item cap); a tool call owns exactly one. Entries — not items — define
+/// order, so replacing an item never reorders anything.
 #[derive(Clone)]
 struct Entry {
     ordinal: u64,
@@ -244,7 +255,12 @@ impl SideTranscript {
         self.streaming.remove(&(turn_id.to_string(), kind));
     }
 
-    /// Append a delta, extending the last part or starting a new one.
+    /// Append a delta, growing the message's single item.
+    ///
+    /// A message owns exactly one visible item. A delta that would push the item
+    /// past `max_item_bytes` is truncated at a UTF-8 boundary and marked instead
+    /// of being split into further parts or failing: an over-large single datum
+    /// must degrade the view, not poison it.
     fn append_text(
         &mut self,
         turn_id: &str,
@@ -273,55 +289,53 @@ impl SideTranscript {
             }
         };
         let logical = self.started.get(&key).copied().unwrap_or(1) - 1;
+        let ordinal = self.entries[index].ordinal;
 
-        let mut pending = text.to_string();
-        while !pending.is_empty() {
-            // Grow the last part when it still has room: a stream should be one item
-            // that grows, not one item per delta.
-            if let Some(last) = self.entries[index].parts.last().cloned() {
-                let existing = text_of(&last.content).unwrap_or("");
-                let candidate_text = format!("{existing}{pending}");
-                let part = self.entries[index].parts.len() - 1;
-                let id = item_id(turn_id, kind.slug(), logical, part as u64);
-                let candidate =
-                    item_with(&last.content, &id, turn_id, last.ordinal, &candidate_text);
-                let old = serialized_len(&last);
-                let new = serialized_len(&candidate);
-                if new <= self.max_item_bytes && self.fits_delta(new, old, control) {
-                    self.retained_bytes = self.retained_bytes.saturating_sub(old) + new;
-                    self.entries[index].parts[part] = Arc::new(candidate);
-                    return Ok(self.items());
-                }
-            }
+        // Reuse the current part, or start the message's first one.
+        let (id, template, existing) = match self.entries[index].parts.last() {
+            Some(last) => (
+                last.id.clone(),
+                last.content.clone(),
+                text_of(&last.content).unwrap_or("").to_string(),
+            ),
+            None => (
+                item_id(turn_id, kind.slug(), logical, 0),
+                kind.empty_content(),
+                String::new(),
+            ),
+        };
+        // Once an item is truncated it stays truncated: further deltas of the same
+        // message are dropped rather than re-growing the capped item.
+        if existing.ends_with(TRUNCATION_MARKER) {
+            return Ok(self.items());
+        }
 
-            // The part is full: commit what fits and continue with the rest.
-            let part = self.entries[index].parts.len() as u64;
-            let id = item_id(turn_id, kind.slug(), logical, part);
-            let template = kind.empty_content();
-            let Some((chunk, rest)) = split_for_budget(
-                &template,
-                &id,
-                turn_id,
-                self.entries[index].ordinal,
-                &pending,
-                self.max_item_bytes,
-            ) else {
-                return Err(SideError::new(
-                    SideErrorReason::SnapshotTooLarge,
-                    "旁支转录不足以放下一个字符",
-                ));
-            };
-            let candidate = item_with(&template, &id, turn_id, self.entries[index].ordinal, &chunk);
-            let size = serialized_len(&candidate);
-            if !self.fits_delta(size, 0, control) {
-                return Err(SideError::new(
-                    SideErrorReason::SnapshotTooLarge,
-                    "旁支转录已达到 16 MiB 上限，请让主会话压缩或减少附件",
-                ));
-            }
-            self.retained_bytes = self.retained_bytes.saturating_add(size);
-            self.entries[index].parts.push(Arc::new(candidate));
-            pending = rest;
+        let combined = format!("{existing}{text}");
+        let fitted = fit_text_within_item(
+            &template,
+            &id,
+            turn_id,
+            ordinal,
+            &combined,
+            self.max_item_bytes,
+        );
+        let candidate = item_with(&template, &id, turn_id, ordinal, &fitted);
+        let new = serialized_len(&candidate);
+        let old = self.entries[index]
+            .parts
+            .last()
+            .map(|part| serialized_len(part))
+            .unwrap_or(0);
+        if !self.fits_delta(new, old, control) {
+            return Err(SideError::new(
+                SideErrorReason::SnapshotTooLarge,
+                "旁支转录已达到 16 MiB 上限，请让主会话压缩或减少附件",
+            ));
+        }
+        self.retained_bytes = self.retained_bytes.saturating_sub(old) + new;
+        match self.entries[index].parts.last_mut() {
+            Some(last) => *last = Arc::new(candidate),
+            None => self.entries[index].parts.push(Arc::new(candidate)),
         }
         Ok(self.items())
     }
@@ -466,7 +480,20 @@ impl SideTranscript {
                 truncated: *was_truncated || truncated,
             },
         };
-        let new = serialized_len(&updated);
+        let mut updated = updated;
+        let mut new = serialized_len(&updated);
+        if new > self.max_item_bytes {
+            // A single card must never poison the view: shrink the result to a
+            // short marker instead of failing the whole transcript.
+            if let SideItemContent::ToolCall {
+                result, truncated, ..
+            } = &mut updated.content
+            {
+                *result = Some(TOOL_OVERSIZE_MARKER.to_string());
+                *truncated = true;
+            }
+            new = serialized_len(&updated);
+        }
         if new > self.max_item_bytes {
             return Err(SideError::new(
                 SideErrorReason::SnapshotTooLarge,
@@ -589,37 +616,43 @@ fn serialized_len(item: &SideItem) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// The longest prefix of `text` whose item fits `max_item_bytes`, and the rest.
+/// Fit `text` into one item of `max_item_bytes`.
 ///
-/// Binary-searched on *serialized* size: escaping makes encoded length grow
-/// non-monotonically with character count, so subtracting an overhead estimate is
-/// not safe. Every candidate boundary is a UTF-8 boundary.
-fn split_for_budget(
+/// Returns `text` unchanged when it already fits; otherwise the longest UTF-8
+/// char prefix that, followed by [`TRUNCATION_MARKER`], still serializes within
+/// the cap. Binary-searched on *serialized* size: escaping makes encoded length
+/// grow non-monotonically with char count, so subtracting an overhead estimate is
+/// not safe.
+fn fit_text_within_item(
     template: &SideItemContent,
     id: &str,
     turn_id: &str,
     ordinal: u64,
     text: &str,
     max_item_bytes: usize,
-) -> Option<(String, String)> {
+) -> String {
+    let size =
+        |candidate: &str| serialized_len(&item_with(template, id, turn_id, ordinal, candidate));
+    if size(text) <= max_item_bytes {
+        return text.to_string();
+    }
     let boundaries: Vec<usize> = (0..=text.len())
         .filter(|index| text.is_char_boundary(*index))
         .collect();
-    let chars = boundaries.len().saturating_sub(1);
     let size_at = |count: usize| {
-        serialized_len(&item_with(
-            template,
-            id,
-            turn_id,
-            ordinal,
+        size(&format!(
+            "{}{}",
             &text[..boundaries[count]],
+            TRUNCATION_MARKER
         ))
     };
-    if chars == 0 || size_at(1) > max_item_bytes {
-        return None;
+    // Even the marker alone does not fit: still return it, so the item stays as
+    // small as the cap allows rather than surfacing an oversized-error.
+    if size_at(0) > max_item_bytes {
+        return TRUNCATION_MARKER.to_string();
     }
-    let mut low = 1usize;
-    let mut high = chars;
+    let mut low = 0usize;
+    let mut high = boundaries.len() - 1;
     while low < high {
         let mid = (low + high).div_ceil(2);
         if size_at(mid) <= max_item_bytes {
@@ -628,8 +661,7 @@ fn split_for_budget(
             high = mid - 1;
         }
     }
-    let end = boundaries[low];
-    Some((text[..end].to_string(), text[end..].to_string()))
+    format!("{}{}", &text[..boundaries[low]], TRUNCATION_MARKER)
 }
 
 /// Shorten `text` for display, appending a marker *inside* the budget.

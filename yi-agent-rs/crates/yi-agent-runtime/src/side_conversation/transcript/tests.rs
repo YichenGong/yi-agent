@@ -17,24 +17,28 @@ fn joined_text(items: &[Arc<SideItem>]) -> String {
 }
 
 #[test]
-fn side_transcript_splits_by_serialized_utf8_budget() {
+fn side_transcript_truncates_by_serialized_utf8_budget() {
     // The task's own case: CJK plus escaped quotes, where byte length, char count
-    // and encoded length all disagree.
+    // and encoded length all disagree. An oversized single item is truncated and
+    // marked, never split into a second part.
     let mut transcript = SideTranscript::side_defaults();
     let text = "中\\\"".repeat(40_000);
     let updates = transcript.begin_turn("t", &text).unwrap();
-    assert!(updates.len() > 1, "the text must be split");
-    for item in &updates {
-        assert!(
-            item_bytes(item) <= SIDE_TRANSCRIPT_MAX_ITEM_BYTES,
-            "item {} is {} bytes",
-            item.id,
-            item_bytes(item)
-        );
-    }
-    // Reassembling every part must reproduce the original exactly: nothing is lost
-    // and no character is cut in half.
-    assert_eq!(joined_text(&updates), text);
+    assert_eq!(updates.len(), 1, "the text must stay one visible item");
+    let item = &updates[0];
+    assert!(
+        item_bytes(item) <= SIDE_TRANSCRIPT_MAX_ITEM_BYTES,
+        "item {} is {} bytes",
+        item.id,
+        item_bytes(item)
+    );
+    let shown = text_of(&item.content).expect("a text item");
+    assert!(
+        shown.ends_with(TRUNCATION_MARKER),
+        "an oversized item must carry the truncation marker"
+    );
+    // Every character kept is whole: truncation lands on a UTF-8 boundary.
+    assert!(text.starts_with(shown.trim_end_matches(TRUNCATION_MARKER)));
 }
 
 #[test]
@@ -42,22 +46,25 @@ fn side_transcript_ids_are_stable_and_ordinals_monotonic() {
     let mut transcript = SideTranscript::side_defaults();
     let text = "长文本".repeat(100_000);
     let updates = transcript.begin_turn("turn-a", &text).unwrap();
-    assert!(updates.len() > 1);
+    // An oversized message is one item, truncated in place.
+    assert_eq!(updates.len(), 1);
 
     let ids: Vec<&str> = updates.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(ids[0], "turn-a/user/0/0");
-    assert_eq!(ids[1], "turn-a/user/0/1");
     let ordinals: Vec<u64> = updates.iter().map(|item| item.ordinal).collect();
     assert!(
         ordinals.windows(2).all(|pair| pair[0] <= pair[1]),
         "ordinals must not go backwards: {ordinals:?}"
     );
 
-    // Re-applying the same delta must not add parts: the same id is updated.
+    // Re-applying a delta to a truncated item must not grow it further.
     let before = transcript.items().len();
-    let again = transcript.begin_turn("turn-a", &text).unwrap();
-    let _ = again;
-    assert!(transcript.items().len() >= before);
+    let _ = transcript.begin_turn("turn-a", &text).unwrap();
+    assert_eq!(transcript.items().len(), before);
+    assert!(
+        item_bytes(&transcript.items()[0]) <= SIDE_TRANSCRIPT_MAX_ITEM_BYTES,
+        "a truncated item must never be re-grown past the cap"
+    );
 }
 
 #[test]
@@ -380,6 +387,33 @@ fn side_transcript_every_item_stays_within_the_item_cap() {
 }
 
 #[test]
+fn side_transcript_oversized_item_is_truncated_instead_of_poisoning_the_view() {
+    let mut transcript = SideTranscript::side_defaults();
+    let big = "a".repeat(SIDE_TRANSCRIPT_MAX_ITEM_BYTES + 4096);
+    let updates = transcript
+        .apply("turn-a", &AgentEvent::AssistantText(big))
+        .unwrap();
+    let item = updates.last().expect("an item");
+    let encoded = serde_json::to_vec(item).expect("serialize");
+    assert!(
+        encoded.len() <= SIDE_TRANSCRIPT_MAX_ITEM_BYTES,
+        "serialized item is {} bytes",
+        encoded.len()
+    );
+    let shown = text_of(&item.content).expect("a text item");
+    assert!(
+        shown.ends_with(TRUNCATION_MARKER),
+        "the item must end with the truncation marker"
+    );
+    // A following delta is dropped rather than re-growing the capped item.
+    let again = transcript
+        .apply("turn-a", &AgentEvent::AssistantText("more".into()))
+        .unwrap();
+    assert_eq!(again.len(), updates.len());
+    assert_eq!(text_of(&again.last().unwrap().content), Some(shown));
+}
+
+#[test]
 fn side_transcript_items_serialise_with_the_documented_shape() {
     let mut transcript = SideTranscript::side_defaults();
     transcript.begin_turn("t", "问题").unwrap();
@@ -392,16 +426,18 @@ fn side_transcript_items_serialise_with_the_documented_shape() {
 }
 
 #[test]
-fn side_transcript_splits_escaped_backslashes_by_encoded_size() {
-    // Backslashes double when encoded, so a byte-count split would overflow the cap.
+fn side_transcript_truncates_escaped_backslashes_by_encoded_size() {
+    // Backslashes double when encoded, so a byte-count cut would overflow the cap.
     let mut transcript = SideTranscript::new(16 * 1024 * 1024, 4 * 1024);
     let text = "\\".repeat(10_000);
     let items = transcript.begin_turn("t", &text).unwrap();
-    assert!(items.len() > 1);
+    assert_eq!(items.len(), 1, "the text must stay one item");
     for item in &items {
         assert!(item_bytes(item) <= 4 * 1024, "{} bytes", item_bytes(item));
     }
-    assert_eq!(joined_text(&items), text);
+    let shown = text_of(&items[0].content).expect("a text item");
+    assert!(shown.ends_with(TRUNCATION_MARKER));
+    assert!(text.starts_with(shown.trim_end_matches(TRUNCATION_MARKER)));
 }
 
 #[test]

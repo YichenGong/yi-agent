@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use super::test_support::{CapturingProvider, mock_provider, source_with_history};
 use super::{
-    EffectiveSideSource, SideError, SideErrorReason, SideSourcePublisher, SideToolPolicy,
-    build_side_tool_setup, map_budget_error,
+    EffectiveSideSource, SideError, SideErrorReason, SideSourcePublisher, map_budget_error,
 };
 use crate::bootstrap::{resolve_side_config, resolve_side_prompt};
 use futures::StreamExt;
@@ -64,11 +63,11 @@ async fn side_turn_inherits_model_effort_and_prompt_boundary() {
     let provider = Arc::new(CapturingProvider::new("旁支回答"));
     let mut source = source_with_history("父问题", "父回答");
     source.provider = provider.clone();
-    // The fixed prompt the side will run with: inheritance plus the policy tail.
+    // The fixed prompt the side will run with: inheritance plus the policy +
+    // boundary tail.
     source.config.system_prompt = Some(yi_agent_core::side_system_prompt(Some("parent prompt")));
 
     let mut session = source.session.lock().unwrap().clone();
-    session.push(yi_agent_core::Message::user(yi_agent_core::SIDE_BOUNDARY));
     session.push(yi_agent_core::Message::user("旁支新问题"));
 
     let tools = Arc::new(ToolRegistry::new());
@@ -102,11 +101,11 @@ async fn side_turn_inherits_model_effort_and_prompt_boundary() {
     );
     assert!(
         system.contains(yi_agent_core::SIDE_SYSTEM_POLICY),
-        "the fixed side policy must be appended last: {system}"
+        "the fixed side policy must be present: {system}"
     );
     assert!(
-        system.ends_with(yi_agent_core::SIDE_SYSTEM_POLICY),
-        "the policy must be the tail, so a later refresh cannot displace it"
+        system.ends_with(yi_agent_core::SIDE_BOUNDARY),
+        "the boundary must be the tail of the prompt: {system}"
     );
     assert!(
         request.tools.is_empty(),
@@ -116,13 +115,6 @@ async fn side_turn_inherits_model_effort_and_prompt_boundary() {
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<Vec<_>>()
-    );
-    assert!(
-        request
-            .messages
-            .iter()
-            .any(|message| matches!(&message.content[0], ContentBlock::Text(text) if text == yi_agent_core::SIDE_BOUNDARY)),
-        "the hidden boundary must reach the model"
     );
 }
 
@@ -202,8 +194,12 @@ fn side_prompt_ends_with_the_fixed_policy_and_is_read_only() {
         "the date must be present, as in the parent's prompt"
     );
     assert!(
-        prompt.ends_with(yi_agent_core::SIDE_SYSTEM_POLICY),
-        "the policy must be appended at the very end"
+        prompt.contains(yi_agent_core::SIDE_SYSTEM_POLICY),
+        "the fixed policy must be present"
+    );
+    assert!(
+        prompt.ends_with(yi_agent_core::SIDE_BOUNDARY),
+        "the boundary declaration must be the tail"
     );
     // Read-only: the side path must not have created a skills installation.
     assert!(
@@ -254,25 +250,22 @@ fn side_prompt_truncates_an_oversized_catalog_without_prompting() {
         !prompts.contains("s19"),
         "an oversized catalog must be truncated, not included whole"
     );
-    assert!(prompts.ends_with(yi_agent_core::SIDE_SYSTEM_POLICY));
+    assert!(prompts.ends_with(yi_agent_core::SIDE_BOUNDARY));
 }
 
 // ---------------------------------------------------------------------------
-// the empty registry
+// policy text lives in the prompt
 // ---------------------------------------------------------------------------
 
-/// A side answers from the snapshot only. The registry must be empty — not a
-/// filtered copy of the ordinary one — so the model cannot read files, scan the
-/// workspace, search the web or reach any MCP/plugin tool.
+/// A side answers from the snapshot only. The policy is description, not
+/// enforcement; the enforcement (an empty registry) lives in the runner, which
+/// builds `ToolRegistry::default()` per turn. This asserts the prompt carries the
+/// fixed boundary so a model cannot mistake the side for the parent's task.
 #[test]
-fn side_registry_is_empty_and_not_a_filtered_ordinary_registry() {
-    let registry = build_side_tool_setup();
-    assert!(
-        registry.names().is_empty(),
-        "a side must expose no tools at all, got {:?}",
-        registry.names()
-    );
-    assert!(SideToolPolicy.allowed_names().is_empty());
+fn side_prompt_carries_the_fixed_policy_and_boundary() {
+    let prompt = yi_agent_core::side_system_prompt(Some("parent rules"));
+    assert!(prompt.contains(yi_agent_core::SIDE_SYSTEM_POLICY));
+    assert!(prompt.ends_with(yi_agent_core::SIDE_BOUNDARY));
 }
 
 /// Taking a snapshot must never rewrite the parent. The old implementation
@@ -392,8 +385,9 @@ async fn a_side_freezes_the_parents_effective_config_and_keeps_no_live_source() 
     // *parent's* config, whose prompt tells the model to drive the parent's task;
     // forwarding it verbatim would make the side resume that work.
     assert!(
-        prompt.ends_with(yi_agent_core::SIDE_SYSTEM_POLICY),
-        "a cached parent prompt must not drop the side policy: {prompt}"
+        prompt.contains(yi_agent_core::SIDE_SYSTEM_POLICY)
+            && prompt.ends_with(yi_agent_core::SIDE_BOUNDARY),
+        "a cached parent prompt must not drop the side policy or boundary: {prompt}"
     );
     assert!(
         captured.effective_config.is_none(),
@@ -492,6 +486,8 @@ fn side_close_reasons_are_stable_snake_case() {
         (CloseReason::ParentCleared, "parent_cleared"),
         (CloseReason::ParentDeleted, "parent_deleted"),
         (CloseReason::HostShutdown, "host_shutdown"),
+        (CloseReason::ClientDisconnected, "client_disconnected"),
+        (CloseReason::FeatureDisabled, "feature_disabled"),
         (CloseReason::ResourceLost, "resource_lost"),
     ];
     for (reason, expected) in cases {
@@ -512,9 +508,10 @@ fn side_error_reasons_match_the_design_wire_strings() {
         (SideErrorReason::SnapshotTooLarge, "snapshot_too_large"),
         (SideErrorReason::SourceChanged, "source_changed"),
         (SideErrorReason::SideClosing, "side_closing"),
-        (SideErrorReason::CloseConflict, "close_conflict"),
-        (SideErrorReason::SnapshotExpired, "snapshot_expired"),
         (SideErrorReason::SideCreating, "side_creating"),
+        (SideErrorReason::NotOwner, "not_owner"),
+        (SideErrorReason::SideBusy, "side_busy"),
+        (SideErrorReason::ParentChanging, "parent_changing"),
         (SideErrorReason::RequestLimit, "request_limit"),
         (SideErrorReason::ResourceLimit, "resource_limit"),
     ];
