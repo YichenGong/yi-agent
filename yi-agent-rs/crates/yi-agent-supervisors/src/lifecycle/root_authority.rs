@@ -17,7 +17,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use yi_agent_lifecycle::deadline::Deadline;
 use yi_agent_lifecycle::foreground::{
     AuthorityMessage, AuthorityStamp, BridgeFrame, RootAuthorityScope, RootBindIntent,
 };
@@ -548,8 +547,7 @@ fn response_nonce(frame: &BridgeFrame) -> Option<&str> {
         BridgeFrame::Committed { nonce, .. } | BridgeFrame::Denied { nonce, .. } => {
             Some(nonce.as_str())
         }
-        BridgeFrame::RecoveryAnswer(answer) => Some(answer.nonce.as_str()),
-        BridgeFrame::Authority(_) | BridgeFrame::Recovery(_) => None,
+        BridgeFrame::Authority(_) => None,
     }
 }
 
@@ -629,11 +627,6 @@ pub fn revocation_frame(
         owner: client_run_id.to_string(),
         generation: generation.to_string(),
     }))
-}
-
-/// A deadline for reading one bridge answer, derived from the caller's budget.
-pub fn answer_deadline(budget: Duration) -> Deadline {
-    Deadline::after(budget.min(BRIDGE_ANSWER_BUDGET))
 }
 
 #[cfg(test)]

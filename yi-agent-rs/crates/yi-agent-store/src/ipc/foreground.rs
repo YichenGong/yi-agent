@@ -20,8 +20,7 @@ use std::time::Instant;
 use yi_agent_core::subagent::task::TaskId;
 
 use yi_agent_lifecycle::foreground::{
-    AuthorityMessage, BridgeFrame, BridgeRecoveryAnswer, BridgeRecoveryOutcome,
-    ForegroundErrorCode, RootAuthorityScope,
+    AuthorityMessage, BridgeFrame, ForegroundErrorCode, RootAuthorityScope,
 };
 
 use crate::foreground::ForegroundError;
@@ -252,19 +251,6 @@ impl ForegroundBridge {
             // The daemon sends these; a guardian echoing one is confused, and silence
             // is the honest reply.
             BridgeFrame::Committed { .. } | BridgeFrame::Denied { .. } => None,
-            // A recovery is answered by the coordinator, not here: the prepare half
-            // needs the in-memory confirmation table, which only the coordinator owns,
-            // and reaching it from inside this lock would re-enter the repository.
-            // `RuntimeCoordinator::serve_bridge_frame` peels these frames off before
-            // calling this method, so a frame that arrives here is one the caller
-            // bypassed that seam with.
-            BridgeFrame::Recovery(recovery) => Some(BridgeFrame::RecoveryAnswer(Box::new(
-                BridgeRecoveryAnswer {
-                    nonce: recovery.nonce().to_string(),
-                    outcome: BridgeRecoveryOutcome::Failed(ForegroundErrorCode::Unsupported),
-                },
-            ))),
-            BridgeFrame::RecoveryAnswer(_) => None,
         }
     }
 
@@ -544,8 +530,8 @@ mod tests {
         }
     }
 
-    /// A re-install must not reset a live driver's epoch or admission: those describe a
-    /// running driver, not the authority that admitted it.
+    /// A re-install must not disturb the committed classification row: the authority
+    /// that admitted the root and the row that records it stay in step.
     #[test]
     fn foreground_root_lifecycle_a_reinstall_preserves_the_persisted_binding() {
         let (_dir, mut repo) = repository();
@@ -555,16 +541,16 @@ mod tests {
             .handle(install_frame("n1", ROOT, "run-1"), &mut repo, now)
             .unwrap();
         let root: TaskId = ROOT.parse().unwrap();
-        let bound = repo
-            .bind_foreground_driver(&root, "run-1", 1, "bind-1")
-            .unwrap();
-        assert_eq!(bound.driver_epoch, 1);
+        let before = repo.persisted_foreground_root(&root).unwrap().unwrap();
+        assert_eq!(before.classification, ForegroundClassification::Managed);
         bridge
             .handle(install_frame("n2", ROOT, "run-1"), &mut repo, now)
             .unwrap();
-        let row = repo.persisted_foreground_root(&root).unwrap().unwrap();
-        assert_eq!(row.driver_epoch, 1, "the live driver keeps its epoch");
-        assert_eq!(row.driver_bind_operation_id.as_deref(), Some("bind-1"));
+        let after = repo.persisted_foreground_root(&root).unwrap().unwrap();
+        assert_eq!(
+            after, before,
+            "a re-install writes no second classification for the same root"
+        );
     }
 
     #[test]

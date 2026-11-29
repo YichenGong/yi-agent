@@ -182,12 +182,6 @@ struct GateState {
     /// production.
     #[cfg(any(test, feature = "foreground-test-support"))]
     barriers: HashMap<&'static str, Arc<crate::foreground::TestBarrier>>,
-    /// Roots frozen by [`ForegroundCommitGate::freeze_root`]. Sticky within a
-    /// generation: a frozen root refuses every new admission under it, because the
-    /// point of freezing is that nothing new appears while the old set is being
-    /// stopped. Scoped to the root rather than the whole gate so one conversation's
-    /// recovery does not stall unrelated work.
-    frozen_roots: HashSet<RootId>,
     /// Owners whose admission was closed. A closed owner cannot commit again even
     /// if its root binding has not been removed yet.
     closed_owners: HashSet<String>,
@@ -226,16 +220,6 @@ impl ForegroundCommitGate {
             return Err(CommitRefusal::Refused(
                 RuntimeCoordinatorError::AdmissionClosed(
                     "the execution's original owner has closed admission".into(),
-                ),
-            ));
-        }
-        if state.frozen_roots.contains(&stamp.root) {
-            // Checked after the caller's own admission check so the refusal names the
-            // real reason when both apply, and inside the lock so a freeze that landed
-            // during `may_admit` is observed.
-            return Err(CommitRefusal::Refused(
-                RuntimeCoordinatorError::AdmissionClosed(
-                    "the foreground root is frozen for a rebind".into(),
                 ),
             ));
         }
@@ -350,48 +334,6 @@ impl ForegroundCommitGate {
         released.starting.sort_by_key(|task| task.to_string());
         released.running.sort_by_key(|task| task.to_string());
         released
-    }
-
-    /// Freezes one root and returns its whole live set for a rebind.
-    ///
-    /// Scoped to the root: slots under other roots keep admitting work, which is
-    /// what makes "stop this conversation" different from "stop the app". Kept
-    /// beside `release_owner` so the two enumerate slots the same way.
-    ///
-    /// Starting slots are cancelled here for the same reason a release cancels
-    /// them: their factory has not returned, so the token is the only signal they
-    /// can observe, and a freeze that only recorded them would let a late worker
-    /// start under a fresh attempt.
-    pub(crate) fn freeze_root(&self, root: &RootId) -> FrozenSet {
-        let mut state = self.state.lock().expect("foreground gate mutex poisoned");
-        state.frozen_roots.insert(root.clone());
-        let mut frozen = FrozenSet::default();
-        for (task, slot) in state.slots.iter_mut() {
-            if &slot.root != root {
-                continue;
-            }
-            match slot.phase {
-                StartPhase::Starting => {
-                    slot.cancellation.cancel();
-                    frozen.starting.push(task.clone());
-                }
-                StartPhase::Running => frozen.running.push(task.clone()),
-                StartPhase::Stopped => {}
-            }
-        }
-        frozen.starting.sort_by_key(|task| task.to_string());
-        frozen.running.sort_by_key(|task| task.to_string());
-        frozen
-    }
-
-    /// Whether one root is frozen, so a rebind can refuse a second freeze that would
-    /// silently replace the set the first one is proving.
-    pub(crate) fn is_frozen(&self, root: &RootId) -> bool {
-        self.state
-            .lock()
-            .expect("foreground gate mutex poisoned")
-            .frozen_roots
-            .contains(root)
     }
 
     /// Enumerates one root's live slots without freezing or cancelling anything.
@@ -757,23 +699,6 @@ mod tests {
     }
 
     #[test]
-    fn foreground_root_lifecycle_a_frozen_gate_refuses_before_writing() {
-        let gate = gate();
-        gate.freeze_root(&stamp("thread:a").root);
-        let wrote = std::cell::Cell::new(false);
-        let outcome = gate.commit(
-            || Ok(stamp("thread:a")),
-            |_| {
-                wrote.set(true);
-                Ok::<_, ()>(())
-            },
-        );
-        assert!(refused(outcome));
-        assert!(!wrote.get(), "a refusal must not write the child row");
-        assert_eq!(gate.live_count(), 0);
-    }
-
-    #[test]
     fn foreground_root_lifecycle_a_refusal_writes_nothing() {
         let gate = gate();
         let wrote = std::cell::Cell::new(false);
@@ -843,51 +768,5 @@ mod tests {
             gate.publish(&task, handle).is_none(),
             "a released slot's handle must be handed back to be stopped"
         );
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_freezing_one_root_keeps_another_root_running() {
-        // A rebind is one conversation's problem. Freezing must not stop, cancel or
-        // refuse another root's work -- that is the difference between recovering a
-        // session and draining the app.
-        let gate = gate();
-        let (a, permit_a, ()) = gate
-            .commit(|| Ok(stamp("thread:a")), |_| Ok::<_, ()>(()))
-            .unwrap();
-        let (b, permit_b, ()) = gate
-            .commit(|| Ok(stamp("thread:b")), |_| Ok::<_, ()>(()))
-            .unwrap();
-        let frozen = gate.freeze_root(&a.root);
-        assert!(
-            frozen.starting == vec![a.task.clone()],
-            "only the frozen root's slot is enumerated: {frozen:?}"
-        );
-        assert!(
-            gate.is_live(&b.task),
-            "the other root's starting slot must stay live"
-        );
-        assert!(
-            !gate.is_live(&a.task),
-            "the frozen root's slot is cancelled, not merely recorded"
-        );
-        assert!(
-            !refused(gate.commit(|| Ok(stamp("thread:c")), |_| Ok::<_, ()>(()))),
-            "a root unrelated to the freeze may still admit"
-        );
-        drop((permit_a, permit_b));
-    }
-
-    #[test]
-    fn foreground_root_lifecycle_freeze_is_sticky() {
-        let gate = gate();
-        let frozen = gate.freeze_root(&stamp("thread:a").root);
-        assert!(frozen.starting.is_empty());
-        assert!(
-            !refused(gate.commit(|| Ok(stamp("thread:b")), |_| Ok::<_, ()>(()))),
-            "freezing one root must not refuse an unrelated root's admission"
-        );
-        assert!(refused(
-            gate.commit(|| Ok(stamp("thread:a")), |_| Ok::<_, ()>(()))
-        ));
     }
 }

@@ -421,41 +421,6 @@ pub enum ControlRequest {
         grant: ClientGrant,
         intent: crate::foreground::RootBindIntent,
     },
-    /// Ask the daemon to prepare a recovery of a root whose attempt was settled.
-    ///
-    /// Same shape as [`Self::AuthorizeRoot`]: the guardian verifies the lease and its
-    /// own view of the root before the request reaches the daemon. The daemon then
-    /// does the authorize-and-freeze half, which is where the transaction boundary
-    /// lives.
-    PrepareRootRecovery {
-        grant: ClientGrant,
-        request: crate::foreground::RecoveryRequest,
-    },
-    /// Confirm a prepared recovery with the token the prepare returned.
-    ConfirmRootRecovery {
-        grant: ClientGrant,
-        request: crate::foreground::RecoveryRequest,
-        token: crate::foreground::SecretCapability,
-    },
-    /// Read the stored status of one recovery operation.
-    ///
-    /// Grant-bearing like the rest: a read that answered for any root would let a
-    /// client enumerate sessions it does not own.
-    RootRecoveryOperation {
-        grant: ClientGrant,
-        root: crate::foreground::RootRef,
-        operation_id: String,
-    },
-    /// Read what a recovery of this root would stop, without freezing anything.
-    ///
-    /// Split from [`Self::PrepareRootRecovery`] because looking must not stop work:
-    /// a user who opens the recovery panel and then walks away has not asked for
-    /// their conversation to be halted. `expected` is the fence the host believes is
-    /// current; the daemon refuses a stale one rather than describing another attempt.
-    InspectRootRecovery {
-        grant: ClientGrant,
-        expected: crate::foreground::ForegroundFence,
-    },
 }
 
 /// A narrow, owner-bound execution-admission question.
@@ -526,16 +491,6 @@ pub enum ControlResponse {
     /// The answer to [`ControlRequest::AuthorizeRoot`]: authority for this client to
     /// bind, and nothing else. It cannot register, renew, or act for another client.
     RootAuthorized(RootAuthorization),
-    /// The answer to the recovery requests. `None` means the daemon has no record of
-    /// that operation, which is *not* the same as "no recovery happened".
-    RootRecovery(Option<crate::foreground::RecoveryOperationStatus>),
-    /// The answer to [`ControlRequest::InspectRootRecovery`]: what a freeze would stop.
-    ///
-    /// Its own variant rather than a [`crate::foreground::RecoveryOperationStatus`]
-    /// because an impact is not a status: `Blocked` names a *reason a token is
-    /// withheld*, while an impact is what the user reads before deciding whether to
-    /// ask for one.
-    RootRecoveryImpact(crate::foreground::RecoveryImpact),
     /// The private channel was created; the descriptor travels beside this frame.
     ///
     /// Carrying the owner back is not a convenience: the client must build the

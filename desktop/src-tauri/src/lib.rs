@@ -1,7 +1,6 @@
 #[cfg(desktop)]
 mod bridge;
 #[cfg(desktop)]
-mod foreground_root;
 /// 桌面壳持有的 runtime 租约、退出屏障。
 ///
 /// 必须由壳持有而不是 sidecar：App 的身份不能随 app-server 重启改变，残留的
@@ -91,10 +90,6 @@ pub fn run() {
             runtime_lifecycle::runtime_migration_confirm,
             runtime_lifecycle::runtime_migration_operation,
             runtime_lifecycle::runtime_active_migration,
-            foreground_root::foreground_root_recovery_inspect,
-            foreground_root::foreground_root_recovery_prepare,
-            foreground_root::foreground_root_recovery_confirm,
-            foreground_root::foreground_root_recovery_operation,
             island::island_report,
             island::island_open_thread,
             island::island_resize,
