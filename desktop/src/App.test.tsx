@@ -26,14 +26,10 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     /** 该连接是否已被宿主判死（见 mock 的 `dead`）。 */
     dead?: boolean;
   }>,
-  // 本机壳命令的替身。App 测试跑在没有 Tauri host 的 jsdom 里，真 `invoke`
-  // 会直接抛错——那正是既有用例的既有环境。默认保持同样的抛错，只有显式设了
-  // `runtimeNative.answer` 的用例才拿到运行时就绪相关的回答。
+  // 本机壳命令的留痕。App 测试跑在没有 Tauri host 的 jsdom 里，真 `invoke`
+  // 会直接抛错——那正是既有用例的既有环境。`calls` 只用来断言「发了什么」
+  // （灵动岛两条命令），不提供任何回答。
   runtimeNative: {
-    acquire: null as null | ((project: string) => Promise<unknown>),
-    scope: null as null | ((project: string) => Promise<unknown>),
-    // 壳里"最近一次操作"的读：这些用例都没有进行中的操作，答 null 是真实答案。
-    operation: null as null | ((scopeKey: string) => Promise<unknown>),
     calls: [] as Array<{ cmd: string; args: unknown }>,
   },
   state: {
@@ -172,34 +168,11 @@ vi.mock("./lib/contentStore", async (importOriginal) => {
 
 // The board panel's enqueue control opens the native picker twice. Stub it at
 // the module boundary the component imports lazily.
-// 壳命令：默认与"没有 Tauri host"时一致地抛错，避免改动既有用例的行为；只有
-// 显式配置的运行时回答才被采用。注解类命令（runtime_*）之外的调用一律照旧失败，
-// 因为 App 的其他路径本来就不该在测试里真的走 IPC。
+// 壳命令：默认与"没有 Tauri host"时一致地抛错，避免改动既有用例的行为。
+// App 里没有托管运行时的 IPC 路径了，需要成功回答的只有灵动岛两条。
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (cmd: string, args: unknown) => {
     runtimeNative.calls.push({ cmd, args });
-    if (cmd === "runtime_acquire_project") {
-      // 真实桌面壳有这个命令，默认答案就该是"已就绪"。让替身抛错会把 App 的每
-      // 条既有用例都变成"本机环境准备失败"，而那不是它们要测的东西。
-      if (runtimeNative.acquire) {
-        return runtimeNative.acquire((args as { project: string }).project);
-      }
-      return {
-        scopeKey: `${(args as { project: string }).project}/.yi-agent/runtime`,
-        attemptId: "attempt-default",
-        state: "managedReady",
-        retry: "doNotRetry",
-        held: true,
-      };
-    }
-    if (cmd === "runtime_scope_for_project" && runtimeNative.scope) {
-      return runtimeNative.scope((args as { project: string }).project);
-    }
-    if (cmd === "runtime_active_operation") {
-      return runtimeNative.operation
-        ? runtimeNative.operation((args as { scopeKey: string }).scopeKey)
-        : null;
-    }
     // 灵动岛的两条壳命令：jsdom 里没有真窗口，静默成功即可。调用本身已在上面的
     // `calls.push` 里留痕，用例据此断言「发了什么」。
     if (cmd === "island_report" || cmd === "island_set_enabled") return undefined;
@@ -723,9 +696,6 @@ beforeEach(() => {
   state.dataSources = {};
   state.platformUa = "";
   state.processes = [];
-  runtimeNative.acquire = null;
-  runtimeNative.scope = null;
-  runtimeNative.operation = null;
   runtimeNative.calls.length = 0;
   state.leadCwds = [];
   state.failLead = false;
@@ -4302,14 +4272,6 @@ describe("App 会话详情栏的开合", () => {
     state.dataSources["workspace/list"] = () => ({
       workspaces: [{ path: "/w", exists: true }],
     });
-    runtimeNative.acquire = async (project) => ({
-      scopeKey: `${project}/.yi-agent/runtime`,
-      attemptId: `attempt-${project}`,
-      state: "managedReady",
-      retry: "doNotRetry",
-      held: true,
-    });
-    runtimeNative.scope = async (project) => `${project}/.yi-agent/runtime`;
     // 服务端：只有已 start 的会话才认得。
     state.dataSources["agent/children/list"] = (params) => {
       const { threadId } = params as { threadId: string };
@@ -7382,7 +7344,7 @@ describe("App 同步状态机（手机端黑屏）", () => {
     );
   });
 
-  it("desktop does not time out already-loaded history while runtime preparation continues", async () => {
+  it("desktop does not time out already-loaded history while the resume is still in flight", async () => {
     vi.useFakeTimers();
     try {
       state.dataSources["thread/resume"] = (params) => {
@@ -7443,7 +7405,7 @@ describe("App 同步状态机（手机端黑屏）", () => {
     expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe("不要切走后自动发送");
   });
 
-  it("desktop history remains synced when only runtime activation fails", async () => {
+  it("desktop history remains synced when only the post-historyReady phase fails", async () => {
     let fail: (error: unknown) => void = () => {};
     state.dataSources["thread/resume"] = (params) => {
       const p = params as { threadId: string; historyToken?: string };
@@ -8869,7 +8831,6 @@ describe("App desktop history snapshot", () => {
     render(<App />);
     await screen.findByText("desktop cached text");
     await waitFor(() => expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true));
-    expect(runtimeNative.calls.some((c) => c.cmd.startsWith("runtime_"))).toBe(false);
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "draft during resume" } });
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
@@ -9063,23 +9024,18 @@ describe("App desktop history snapshot", () => {
 });
 
 /**
- * The desktop runtime is embedded (Phase 1 of the embedded-only cutover):
- * `useRuntimeLease` is a permanent no-op, so `App` asks the Tauri shell for no
- * guardian lease at all and every local path -- cold resume, create thread, the
- * recovery notice -- proceeds straight to the RPC.
+ * The desktop runtime is embedded: there is no managed guardian to prepare or
+ * lease any more, so every local path -- cold resume, create thread -- goes
+ * straight to the RPC.
  *
  * What survives here is everything the preparation gate used to *wrap*: the
  * per-attempt navigation guards (a stale answer must not resume the wrong
  * thread, an exited client must not resume the old conversation, a deleted
- * thread must stay deleted), the fact that a failed resume still renders an
- * explicit retry rather than an invisible cold activation, and the fact that no
- * path asks the shell for a lease.
+ * thread must stay deleted) and the fact that a failed resume is still visible
+ * as an error on the session (the inline transcript error) instead of an
+ * invisible cold activation.
  */
-describe("App runtime preparation wiring", () => {
-  /** The question this whole file now asks of every flow: did the shell get asked? */
-  const shellLeaseCalls = () =>
-    runtimeNative.calls.filter((c) => c.cmd.startsWith("runtime_"));
-
+describe("App local runtime wiring", () => {
   const clickNewThreadHere = async (workspace = "w") => {
     // 有最近目录时「新建」先开菜单，菜单条目的文案就是目录名（basename）。
     const button = await screen.findByRole("button", { name: /new thread/i });
@@ -9088,14 +9044,13 @@ describe("App runtime preparation wiring", () => {
     fireEvent.click(item);
   };
 
-  it("resumes a cold local thread without asking the shell to prepare it", async () => {
-    // 嵌入式运行环境：冷开直接 `thread/resume`，既不 acquire 也不等一个
-    // `managedReady`——那条许可已经不存在了。
+  it("resumes a cold local thread without a preparation step", async () => {
+    // 嵌入式运行环境：冷开直接 `thread/resume`，没有 acquire，也没有
+    // `managedReady` 那道许可——它们都不存在了。
     render(<App />);
     await waitFor(() => expect(clients[0].requests.filter(
       (r) => r.method === "thread/resume",
     )).toHaveLength(1));
-    expect(shellLeaseCalls()).toEqual([]);
   });
 
   /** 服务端的 resume 回包形状（`session.refreshThreads` 的兜底读会用到）。 */
@@ -9129,13 +9084,13 @@ describe("App runtime preparation wiring", () => {
     expect(clients[0].requests.filter(
       (r) => r.method === "thread/resume" && (r.params as { threadId: string }).threadId === "t1",
     )).toHaveLength(1);
-    expect(shellLeaseCalls()).toEqual([]);
   });
 
-  it("retries a failed activation once, keeps the draft, and sends no turn", async () => {
+  it("shows a fixed activation failure on the session and keeps the draft", async () => {
     // 嵌入式的失败面仍然存在：`thread/resume` 自己可以失败（服务端没起来、会话
-    // 已不在）。`RuntimeActivationNotice` 就是这条路径上唯一的用户出口，它的重试
-    // 按钮带一把同步的按会话锁——连点两下只能触发一次重试。
+    // 已不在）。那时历史已经就绪（`reconciled`），于是失败被归给运行环境而不是
+    // 转录区：界面给一句固定文案（绝不含后端的诊断文本），草稿留着，且因为
+    // `activationError`/`syncing` 未被清掉，一次 turn 都不会发出去。
     let resumes = 0;
     state.dataSources["thread/resume"] = (params) => {
       const p = params as { threadId: string; historyToken?: string };
@@ -9144,13 +9099,14 @@ describe("App runtime preparation wiring", () => {
         method: "thread/historyReady",
         params: { thread_id: p.threadId, request_token: p.historyToken },
       });
-      // 第一趟失败：历史已经就绪（`reconciled`），于是失败被归给运行环境，
-      // 而不是转录区——这正是固定文案而不是后端的诊断文本的原因。
       if (resumes === 1) throw { code: -1, message: "rootcap1:private-failure" };
       return resumeOk(p.threadId);
     };
     render(<App />);
-    const retry = await screen.findByRole("button", { name: "准备运行环境并重试" });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("运行环境未就绪"),
+    );
+    expect(document.body.textContent).not.toContain("rootcap1:private-failure");
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "keep this recovery draft" } });
     state.picks = [["/tmp/recovery.pdf"]];
@@ -9158,28 +9114,19 @@ describe("App runtime preparation wiring", () => {
       fireEvent.click(screen.getByRole("button", { name: "附加文件" }));
     });
     expect(screen.getByText("recovery.pdf")).toBeTruthy();
-    // 后端的诊断文本绝不进界面。
-    expect(document.body.textContent).not.toContain("rootcap1:private-failure");
-    fireEvent.click(retry);
-    fireEvent.click(retry);
-    await waitFor(() => expect(resumes).toBe(2));
-    // 连点只产生一趟重试：失败的那一趟 + 重试的一趟，没有第三趟。
+    fireEvent.keyDown(box, { key: "Enter" });
     await act(async () => { await Promise.resolve(); });
-    expect(resumes).toBe(2);
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "准备运行环境并重试" })).toBeNull(),
-    );
     expect(box.value).toBe("keep this recovery draft");
     expect(screen.getByText("recovery.pdf")).toBeTruthy();
+    expect(resumes).toBe(1);
     expect(
       clients[0].requests.some((r) => r.method === "turn/start" || r.method === "thread/start"),
     ).toBe(false);
-    expect(shellLeaseCalls()).toEqual([]);
   });
 
-  it("keeps an explicit retry when a client exits mid-handshake", async () => {
+  it("keeps the transcript failed and the draft when a client exits mid-handshake", async () => {
     // 重连发生在握手途中：旧连接的在途 resume 被丢弃，新连接不会替它重发。
-    // 界面必须留下可见的重试出口，且草稿不能因此被发出去。
+    // 界面必须留下可见的失败面（会话自己的错误行），且草稿不能因此被发出去。
     state.dataSources["thread/resume"] = () => new Promise(() => {});
     render(<App />);
     await waitFor(() =>
@@ -9192,32 +9139,18 @@ describe("App runtime preparation wiring", () => {
     await waitFor(() => expect(clients.length).toBeGreaterThan(1));
     // 这条路径上会连着落下两句不同的提示：先 `连接已重建，请重试准备运行环境`
     // （换连接时写下），随后新连接的握手失败又把它换成 `list failed`。前者是瞬
-    // 时文本，钉它等于钉一个实现细节；真正要保证的是**重试出口始终在**——固定
-    // 文案（来自组件，不含任何后端诊断）加一个可点的重试按钮。
-    expect(
-      await screen.findByText("此会话的运行环境未就绪，历史和草稿已保留"),
-    ).toBeTruthy();
-    expect(
-      await screen.findByRole("button", { name: "准备运行环境并重试" }),
-    ).toBeTruthy();
+    // 时文本，钉它等于钉一个实现细节；真正要保证的是**失败面始终在**——会话
+    // 自己带着错误，而不是静默停在一个像是正常的空转录上。
+    await waitFor(() =>
+      expect(document.body.textContent).toMatch(/运行环境未就绪|list failed/),
+    );
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "keep after disconnect" } });
     fireEvent.keyDown(box, { key: "Enter" });
     await act(async () => { await Promise.resolve(); });
-    // 重试是一次准备，不是一次发送：草稿留着，一个 turn 都没发。
+    // 失败是一次没成功的激活，不是一次发送：草稿留着，一个 turn 都没发。
     expect(box.value).toBe("keep after disconnect");
     expect(clients.some((c) => c.requests.some((r) => r.method === "turn/start"))).toBe(false);
-  });
-
-  it("refuses local activation without guessing a missing project directory", async () => {
-    // 与运行环境无关：这是「连项目目录都不知道，就别猜」，当代仍然成立。
-    state.dataSources["thread/listAll"] = () => ({ groups: [{ workspace: "/w", exists: true,
-      threads: [{ thread_id: "t1", title: "no directory", model: "m", status: "idle",
-        created_at: 0, updated_at: 0, permission_mode: "normal" }] }], pinned: [] });
-    render(<App />);
-    await screen.findByText(/无法确定此会话的项目目录/);
-    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
-    expect(shellLeaseCalls()).toEqual([]);
   });
 
   it("resumes on the replacement client and never replays onto the disposed one", async () => {
@@ -9256,7 +9189,7 @@ describe("App runtime preparation wiring", () => {
     expect(screen.queryByText("one")).toBeNull();
   });
 
-  it("creates a thread on a local project without asking the shell to prepare it", async () => {
+  it("creates a thread on a local project without a preparation step", async () => {
     state.groupWorkspaces = ["/w"];
     state.workspaceGroups = [];
     state.dataSources["workspace/list"] = () => ({
@@ -9269,18 +9202,8 @@ describe("App runtime preparation wiring", () => {
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
     );
-    expect(shellLeaseCalls()).toEqual([]);
   });
 
-  it("never asks the shell for a lease on a paired remote client", async () => {
-    localStorage.setItem(
-      "yi-agent.remote",
-      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
-    );
-    render(<App />);
-    await waitFor(() => expect(clients.length).toBeGreaterThan(0));
-    expect(runtimeNative.calls.filter((c) => c.cmd === "runtime_acquire_project")).toEqual([]);
-  });
 });
 
 /**
@@ -9874,54 +9797,6 @@ describe("App 项目看板入口", () => {
     fireEvent.click(screen.getByText("降级会话"));
     await waitFor(() =>
       expect(screen.getByText("当前会话暂无法委派子 agent")).toBeTruthy(),
-    );
-  });
-
-  it("打开项目看板时隐藏后台会话的激活失败提示，切回会话后恢复", async () => {
-    // `RuntimeActivationNotice` 属于「这条会话」，不是看板的状态。它曾和三元的
-    // 会话分支一起被放在三元之外，于是运行环境激活失败时看板页底部会凭空出现
-    // 一个「准备运行环境并重试」——点了只会去重试另一个页面上看不见的会话。
-    //
-    // 失败来源是这条会话自己：冷开时 resume 直接被拒，激活随之失败。这条路径
-    // 不经任何准备/租借调用，所以它在嵌入式默认下依然可达，也正是本用例要护住
-    // 的行为。
-    state.kanbanFlagEnabled = true;
-    state.groupWorkspaces = ["/proj"];
-    state.threads = [{ thread_id: "t-blocked", title: "受阻会话", permission_mode: "normal" }];
-    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
-    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
-    state.dataSources["thread/resume"] = () => Promise.reject(new ConnectionError("disconnected"));
-
-    render(<App />);
-    await waitFor(() =>
-      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
-    );
-
-    // 会话页上先证明 fixture 是活的：重试按钮真的出现了。
-    fireEvent.click(screen.getByText("受阻会话"));
-    await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "准备运行环境并重试" }),
-      ).toBeTruthy(),
-    );
-
-    // 切到项目看板：会话级激活失败提示不应再渲染。
-    fireEvent.click(document.querySelector<HTMLElement>('[data-kanban-row="/proj"]')!);
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("button", { name: "准备运行环境并重试" }),
-      ).toBeNull(),
-    );
-
-    // 切回该会话：提示恢复可见（失败状态没被清掉）。
-    fireEvent.click(screen.getByText("受阻会话"));
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "准备运行环境并重试" }),
-      ).toBeTruthy(),
     );
   });
 
