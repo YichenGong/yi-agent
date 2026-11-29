@@ -2036,6 +2036,9 @@ describe("App slash commands", () => {
   });
 
   it("sends thread/compact and reports the server's verdict", async () => {
+    // 老服务端只回 `{}`：没有 `status`，也没有四个统计字段。前端必须降级成
+    // 一张 `failed` 卡并写明「未知结果」，而不是仍按普通文本提示。
+    state.dataSources["thread/compact"] = () => ({});
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
@@ -2047,8 +2050,11 @@ describe("App slash commands", () => {
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/compact")).toBe(true),
     );
-    // 默认 mock 返回 {},没有 status 字段 → 视为 unknown,提示"未知结果"。
-    await screen.findByText(/压缩/);
+    await screen.findByText("压缩失败");
+    expect(screen.getByText("未知结果")).toBeTruthy();
+    expect(screen.getByTestId("compact-card")).toBeTruthy();
+    // 没有任何数字行：缺统计时绝不渲染 NaN / undefined。
+    expect(screen.queryByText(/NaN/)).toBeNull();
   });
 
   it("keeps Send enabled in another thread while /compact is in flight", async () => {
@@ -2089,6 +2095,89 @@ describe("App slash commands", () => {
     await act(async () => {
       accept({ status: "compacted" });
     });
+  });
+
+  it("clears /compact immediately on submit, renders running card, protects new draft, and updates in place", async () => {
+    let resolveCompact!: (value: unknown) => void;
+    state.dataSources["thread/compact"] = () =>
+      new Promise<unknown>((resolve) => {
+        resolveCompact = resolve;
+      });
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    // 请求尚未返回时：输入框已立即清空、对话流已出现压缩中卡片、按钮变为「压缩中…」
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/compact")).toBe(true),
+    );
+    expect(textarea.value).toBe("");
+    expect(screen.getByText("正在压缩上下文")).toBeTruthy();
+    const compactBtn = screen.getByRole("button", { name: "压缩中…" }) as HTMLButtonElement;
+    expect(compactBtn.disabled).toBe(true);
+
+    // 压缩期间用户在输入框草拟下一条消息
+    fireEvent.change(textarea, { target: { value: "压缩后要问的问题" } });
+    expect(textarea.value).toBe("压缩后要问的问题");
+
+    // 服务端返回带量化统计的结果
+    await act(async () => {
+      resolveCompact({
+        status: "compacted",
+        beforeMessages: 24,
+        afterMessages: 4,
+        beforeTokens: 32000,
+        afterTokens: 8000,
+      });
+    });
+
+    await screen.findByText("上下文已压缩");
+    expect(screen.getByText("32,000 → 8,000")).toBeTruthy();
+    expect(screen.getByText("-75%")).toBeTruthy();
+    expect(screen.getByText("24 条 → 4 条")).toBeTruthy();
+    // 只有同一张卡片原地更新，不残留 running 态
+    expect(screen.queryByText("正在压缩上下文")).toBeNull();
+    // 压缩期间的新草稿完好保留
+    expect(textarea.value).toBe("压缩后要问的问题");
+    // 按钮恢复为 Send
+    expect((screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("retries compact in place from a failed CompactCard", async () => {
+    let callCount = 0;
+    state.dataSources["thread/compact"] = () => {
+      callCount += 1;
+      if (callCount === 1) return { status: "failed", error: "temporary outage" };
+      return {
+        status: "compacted",
+        beforeMessages: 10,
+        afterMessages: 2,
+        beforeTokens: 5000,
+        afterTokens: 1000,
+      };
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    await screen.findByText("压缩失败");
+    expect(screen.getByText("temporary outage")).toBeTruthy();
+    expect(textarea.value).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await screen.findByText("上下文已压缩");
+    expect(screen.getAllByTestId("compact-card")).toHaveLength(1);
+    expect(screen.getByText("5,000 → 1,000")).toBeTruthy();
   });
 
   it("creates a copy from the sidebar without switching threads", async () => {
