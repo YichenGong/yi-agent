@@ -61,9 +61,7 @@ pub use client::{
 };
 pub use daemon::Daemon;
 pub use error::IpcError;
-pub use foreground::{
-    ForegroundBridge, code_of as foreground_failure_code, failure_of as foreground_failure,
-};
+pub use foreground::ForegroundBridge;
 pub use protocol::{
     IpcCancelDelivery, IpcCancelLease, IpcCompletedChildReport, IpcErrorCode, IpcEvent,
     IpcEventPayload, IpcMailboxMessage, IpcPermissionDecision, IpcRequest, IpcResponse,

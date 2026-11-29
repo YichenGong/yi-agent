@@ -338,10 +338,8 @@ impl ForegroundCommitGate {
 
     /// Enumerates one root's live slots without freezing or cancelling anything.
     ///
-    /// The read-only twin of [`Self::freeze_root`], for the inspect step: it answers
-    /// "what would a freeze stop" so a user can see the impact before deciding. It
-    /// shares the enumeration order and the slot filter with `freeze_root` so the two
-    /// cannot describe different sets.
+    /// Used by `RuntimeCoordinator::ensure_verified_root_can_rebind`: it reports the
+    /// executions that must be settled before a verified root may move to a new owner.
     pub(crate) fn snapshot_root(&self, root: &RootId) -> FrozenSet {
         let state = self.state.lock().expect("foreground gate mutex poisoned");
         let mut snapshot = FrozenSet::default();

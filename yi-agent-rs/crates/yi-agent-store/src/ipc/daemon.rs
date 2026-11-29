@@ -264,14 +264,6 @@ impl Daemon {
             // A new generation holds no authorization, so every persisted root starts
             // closed. A `managed` root keeps its identity here and nothing more.
             repository.close_foreground_admission()?;
-            // A `ready` operation's confirmation token lived in the dead process; the
-            // freeze survives, the token does not, so the host must prepare again.
-            let expired = repository.expire_uncommitted_recovery_operations()?;
-            if expired > 0 {
-                eprintln!(
-                    "yi-agent: {expired} foreground recovery operation(s) need a fresh preview"
-                );
-            }
         }
         repository.recover_inflight_tasks_with_activation(activation)?;
         // The sweep above parks interrupted work in `recovery_required`, which

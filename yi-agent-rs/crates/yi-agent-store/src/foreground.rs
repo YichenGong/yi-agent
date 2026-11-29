@@ -54,8 +54,8 @@ pub enum ForegroundError {
 impl ForegroundError {
     /// The wire discriminant for this error.
     ///
-    /// One place maps internal errors to wire codes so the two cannot drift; the
-    /// blocking entities travel separately (see `ForegroundFailure`).
+    /// One place maps internal errors to wire codes so the two cannot drift. Only the
+    /// short code crosses the bridge; blocking entity ids stay on the Rust side.
     pub fn code(&self) -> ForegroundErrorCode {
         match self {
             Self::Unsupported => ForegroundErrorCode::Unsupported,

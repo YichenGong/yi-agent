@@ -84,28 +84,6 @@ impl ForegroundBridge {
                 .presents_capability(root, client_run_id, capability, now)
     }
 
-    /// The recovery-scoped variant: the same secret, a narrower scope.
-    ///
-    /// A closed bridge still refuses everything. Only the scope of the installed
-    /// authority differs, which is what lets a stopped conversation be repaired by a
-    /// party that may not own it.
-    pub fn presents_recovery_capability(
-        &self,
-        root: &str,
-        client_run_id: &str,
-        capability: &str,
-        now: Instant,
-    ) -> bool {
-        !self.closed
-            && self.authority.presents_capability_in(
-                root,
-                client_run_id,
-                capability,
-                now,
-                yi_agent_lifecycle::foreground::RootAuthorityScope::RecoveryOnly,
-            )
-    }
-
     /// The workspace the guardian reserved `root` for.
     ///
     /// Exposed so the attach gate can check "this capability was issued for the
@@ -314,14 +292,13 @@ impl ForegroundBridge {
                 root,
                 classification: ForegroundClassification::Managed,
                 binding_epoch,
-                // No driver exists yet: the install authorized the *owner*, and a
-                // driver epoch belongs to the `ForegroundDriver::bind` that will
-                // present it. Recording 1 here would make the first real bind look
-                // like an unproven takeover of a driver that never existed.
+                // No driver exists yet: the install authorized the *owner*. Recording 1
+                // here would make a later, unrelated epoch comparison look like an
+                // unproven takeover of a driver that never existed.
                 driver_epoch: 0,
                 owner_client_id: Some(owner),
-                // The install authorizes the owner but admits no work yet: the driver
-                // bind is what opens admission for an attempt.
+                // The install authorizes the owner but admits no work yet: admission
+                // opens only when a driver claims this root.
                 admission: crate::repository::foreground::AdmissionState::Closed,
                 driver_bind_operation_id: None,
             })
@@ -353,38 +330,6 @@ fn owner_of(message: &AuthorityMessage) -> Option<&str> {
         AuthorityMessage::RevokeOwner { owner, .. } => Some(owner.as_str()),
         AuthorityMessage::Install { .. } | AuthorityMessage::Drain { .. } => None,
     }
-}
-
-/// Turns an internal failure into the structured wire rejection.
-///
-/// The code comes from [`code_of`] so a new variant cannot be reported as a different
-/// code in one place than in another. `reason` is a fixed phrase: the wire contract is
-/// a code plus entities, not a message a client would have to parse.
-pub fn failure_of(error: &ForegroundError) -> yi_agent_lifecycle::foreground::ForegroundFailure {
-    use yi_agent_lifecycle::foreground::ForegroundFailure;
-    let reason = match error {
-        ForegroundError::Unsupported => "foreground roots are not supported by this daemon",
-        ForegroundError::AuthorityDenied => "the caller does not hold authority for this root",
-        ForegroundError::AdmissionClosed => "this root is not admitting work",
-        ForegroundError::StaleAttempt => "the root has moved on to a newer attempt",
-        ForegroundError::StaleDriver => "a newer driver holds this root",
-        ForegroundError::InvalidActivity => "the reported activity is not a legal transition",
-        ForegroundError::SequenceConflict => "another report already used this sequence",
-        ForegroundError::RecoveryRequired => "this root needs recovery before it can proceed",
-        ForegroundError::RecoveryAuthorityMissing => {
-            "no authenticated authority exists for this root"
-        }
-        ForegroundError::StopUnproven(_) => "an execution is not yet proven stopped",
-        ForegroundError::ConfirmationRequired => "the user must confirm this recovery",
-        ForegroundError::ConfirmationExpired => "the confirmation has expired",
-        ForegroundError::OperationConflict => "another operation is in flight for this root",
-        ForegroundError::CorruptBinding => "the persisted binding contradicts itself",
-    };
-    let mut failure = ForegroundFailure::new(code_of(error), reason);
-    if let ForegroundError::StopUnproven(blocked) = error {
-        failure.blocked_execution_ids = blocked.clone();
-    }
-    failure
 }
 
 /// Turns an internal failure into the wire discriminant.
@@ -842,8 +787,6 @@ mod tests {
         assert!(bridge.presents_capability(ROOT, "run-1", "cap-1", now));
         assert!(!bridge.presents_capability(ROOT, "run-1", "cap-2", now));
         assert!(!bridge.presents_capability(ROOT, "run-2", "cap-1", now));
-        // A recovery-scope read must not be satisfied by a business capability.
-        assert!(!bridge.presents_recovery_capability(ROOT, "run-1", "cap-1", now));
     }
 
     #[test]

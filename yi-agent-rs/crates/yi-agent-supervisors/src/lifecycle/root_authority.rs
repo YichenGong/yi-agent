@@ -600,13 +600,6 @@ impl BridgeOutcome {
     }
 }
 
-/// The deadline a bridge answer must arrive within.
-///
-/// The daemon expires an install's lease from its own receipt time; the guardian must
-/// therefore answer well inside the lease or the daemon will (correctly) refuse a late
-/// install as already expired.
-pub const BRIDGE_ANSWER_BUDGET: Duration = Duration::from_secs(2);
-
 /// Builds the revocation frame a release owes the daemon.
 ///
 /// One `RevokeOwner` per client rather than one frame per root: the daemon withdraws

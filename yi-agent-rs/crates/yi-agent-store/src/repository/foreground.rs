@@ -250,14 +250,6 @@ impl RuntimeRepository {
         )?)
     }
 
-    pub fn expire_uncommitted_recovery_operations(&mut self) -> Result<usize, RepositoryError> {
-        Ok(self.connection.execute(
-            "UPDATE foreground_recovery_operations SET phase = 'needs_preview'
-             WHERE phase IN ('preparing', 'blocked', 'ready')",
-            [],
-        )?)
-    }
-
     /// Cancels foreground roots that were still `pending` when the daemon died.
     ///
     /// A `pending` root is a reservation made by a prepare that never completed. It
