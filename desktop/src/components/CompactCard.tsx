@@ -88,7 +88,7 @@ export function CompactCard({
     // 比例条：满宽代表压缩前，填充宽度代表压缩后。压缩后反而更大时夹到 100%，
     // 否则条会溢出轨道（那属于服务端异常数据，也不该画出「负的占用」）。
     const ratioPct =
-      stats && stats.beforeTokens > 0
+      stats && stats.beforeTokens > 0 && Number.isFinite(stats.afterTokens)
         ? Math.min(100, Math.max(0, (stats.afterTokens / stats.beforeTokens) * 100))
         : null;
 
@@ -136,7 +136,7 @@ export function CompactCard({
             <div className="flex items-baseline justify-between gap-2">
               <span className="text-fg-muted">消息条数</span>
               <span className="tabular-nums text-fg">
-                {stats.beforeMessages} 条 → {stats.afterMessages} 条
+                {thousands(stats.beforeMessages)} 条 → {thousands(stats.afterMessages)} 条
               </span>
             </div>
           </div>

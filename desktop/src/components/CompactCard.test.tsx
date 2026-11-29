@@ -46,6 +46,27 @@ describe("CompactCard", () => {
     expect(screen.getByText("36 条 → 4 条")).toBeTruthy();
   });
 
+  it("coerces non-finite message counts instead of rendering NaN", () => {
+    render(
+      <CompactCard
+        body={{
+          kind: "compact",
+          phase: "compacted",
+          startedAt: 1_000,
+          finishedAt: 7_200,
+          stats: {
+            beforeMessages: Number.NaN,
+            afterMessages: 4,
+            beforeTokens: 12_000,
+            afterTokens: 3_000,
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("0 条 → 4 条")).toBeTruthy();
+    expect(screen.queryByText(/NaN/)).toBeNull();
+  });
+
   it("degrades gracefully when legacy server omits stats", () => {
     render(
       <CompactCard
