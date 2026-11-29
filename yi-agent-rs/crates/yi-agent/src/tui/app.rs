@@ -17236,6 +17236,53 @@ mod tests {
             .expect("C 行");
         assert!(row_c.contains("[子 agent]"), "C 应是子 agent: {row_c}");
         assert!(!row_c.contains("[当前]"), "C 不是当前: {row_c}");
+        // 跟随项必须可见：它是「清掉会话覆盖、回到全局默认」的唯一入口，
+        // 少了这一行用户就没有回退路径（删掉 new_session 里的 push 也不会挂别的测试）。
+        assert!(
+            rendered.contains(FOLLOW_GLOBAL_LABEL),
+            "缺少跟随全局默认项: {rendered}"
+        );
+        let follow_row = rendered
+            .lines()
+            .find(|l| l.contains(FOLLOW_GLOBAL_LABEL))
+            .expect("跟随行");
+        assert!(
+            !follow_row.contains("[当前]") && !follow_row.contains("[默认]"),
+            "跟随项不应带任何标记: {follow_row}"
+        );
+    }
+
+    /// 子选择器（`Default`/`Subagent`）不渲染「跟随全局默认」行之外的会话标记，
+    /// 且默认选择器整体不得出现跟随项（默认模型没有「不设」状态）。
+    #[test]
+    fn child_pickers_omit_session_marks_and_default_has_no_follow_row() {
+        use ratatui::backend::TestBackend;
+
+        let mut catalog = model_catalog_for_tests();
+        catalog.subagent_model = Some("C".into());
+
+        let default_picker = ModelPicker::new(ModelPickerKind::Default, &catalog);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_model_picker(f, &default_picker, area, TuiTheme::DARK);
+            })
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 80, 24);
+        assert!(rendered.contains("选择默认模型"), "{rendered}");
+        assert!(
+            !rendered.contains("[默认]"),
+            "默认选择器不该标记默认: {rendered}"
+        );
+        assert!(
+            !rendered.contains("[当前]"),
+            "默认选择器不该标记当前: {rendered}"
+        );
+        assert!(
+            !rendered.contains(FOLLOW_GLOBAL_LABEL),
+            "默认模型没有「不设」状态: {rendered}"
+        );
     }
 
     /// 超长模型列表移到末尾动作项时，选中行（含分隔行偏移）必须滚进可视区。
