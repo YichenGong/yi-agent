@@ -5087,6 +5087,54 @@ fn dispatch_session_model_switch(
     }
 }
 
+/// 把一条选择器条目渲染成一行显示文本。
+///
+/// 纯函数：`render_model_picker` 用它，测试也直接用它，避免「测试断言的字面量」
+/// 与「渲染真正输出的字面量」两处各写一遍而悄悄漂移。
+///
+/// 注意与 `render_model_list` 的标记词汇**故意不同**：选择器用方括号
+/// `[当前]`/`[默认]`/`[子 agent]`，纯文本清单仍是 `← 当前`/`默认`/`子 agent`。
+/// 两者是两条独立的数据路径（清单那条给 `/model` 的文本回显），不要统一。
+fn format_picker_item(kind: ModelPickerKind, item: &PickerItem) -> String {
+    match item {
+        PickerItem::FollowGlobal => format!("  {FOLLOW_GLOBAL_LABEL}"),
+        PickerItem::Action(ModelPickerAction::AddModel) => "  + 新增模型".to_string(),
+        PickerItem::Action(ModelPickerAction::OpenSetDefault) => "  设置默认模型...".to_string(),
+        PickerItem::Action(ModelPickerAction::OpenSetSubagent) => {
+            "  设置子 agent 模型...".to_string()
+        }
+        PickerItem::Model {
+            name,
+            provider,
+            model,
+            is_default,
+            is_subagent,
+            is_current,
+        } => {
+            // 子选择器（`Default`/`Subagent`）里没有「当前」这些概念，只列名字。
+            if kind != ModelPickerKind::Session {
+                return format!("  {name}");
+            }
+            let mut marks = Vec::new();
+            if *is_current {
+                marks.push("[当前]");
+            }
+            if *is_default {
+                marks.push("[默认]");
+            }
+            if *is_subagent {
+                marks.push("[子 agent]");
+            }
+            let suffix = if marks.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", marks.join(" "))
+            };
+            format!("  {name}  ({provider} · {model}){suffix}")
+        }
+    }
+}
+
 /// `set-default` / `set-subagent` 的选择器浮层。
 ///
 /// 与向导同一套视觉语法（`Clear` + 带边框 `Block`），选中行用
@@ -5102,15 +5150,48 @@ fn render_model_picker(
     use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
     let title = match picker.kind {
-        // `Session` 面板的完整渲染由后续任务接管；此处先用与 Default 同宽的浮层。
         ModelPickerKind::Session => "选择模型",
         ModelPickerKind::Default => "选择默认模型",
         ModelPickerKind::Subagent => "选择子 agent 模型",
     };
-    // 行数 + 边框 + 提示行。上限与向导一致，避免在超大终端里占满一屏。
-    let wanted = picker.items.len() as u16 + 3;
+
+    let dim = Style::new().fg(theme.fg_faint).add_modifier(Modifier::DIM);
+    let selected_style = Style::new().fg(theme.sel_fg).bg(theme.sel_bg);
+
+    // 先把条目展开成显示行：在模型/跟随项与动作项之间插入一条**不可选**的分隔行。
+    // 滚动必须按显示行下标算（含这条分隔行），否则一旦插入分隔行，`selected`
+    // 与屏幕上第几行的对应关系就错位，末尾动作项会滚出可视区。
+    enum DisplayRow {
+        Item { text: String, selected: bool },
+        Separator,
+    }
+    let mut rows: Vec<DisplayRow> = Vec::with_capacity(picker.items.len() + 1);
+    let mut selected_row_idx: usize = 0;
+    let mut seen_non_action = false;
+    let mut inserted_sep = false;
+    for (index, item) in picker.items.iter().enumerate() {
+        let is_action = matches!(item, PickerItem::Action(_));
+        if is_action && seen_non_action && !inserted_sep {
+            rows.push(DisplayRow::Separator);
+            inserted_sep = true;
+        }
+        if !is_action {
+            seen_non_action = true;
+        }
+        let is_selected = index == picker.selected;
+        if is_selected {
+            selected_row_idx = rows.len();
+        }
+        rows.push(DisplayRow::Item {
+            text: format_picker_item(picker.kind, item),
+            selected: is_selected,
+        });
+    }
+
+    // 行数 + 边框 2 行 + 提示 1 行。上限 20，避免在超大终端占满一屏。
+    let wanted = rows.len() as u16 + 3;
     let height = wanted.clamp(6, 20).min(area.height);
-    let width = area.width.saturating_sub(4).clamp(32, 60).min(area.width);
+    let width = area.width.saturating_sub(4).clamp(44, 76).min(area.width);
     let box_area = ratatui::layout::Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 3,
@@ -5119,33 +5200,29 @@ fn render_model_picker(
     };
     frame.render_widget(Clear, box_area);
 
-    let dim = Style::new().fg(theme.fg_faint).add_modifier(Modifier::DIM);
-    let selected_style = Style::new().fg(theme.sel_fg).bg(theme.sel_bg);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(picker.items.len() + 1);
-    // 可显示行数扣掉边框 2 行与提示 1 行；条目多于可视区时以选中项为中心
-    // 滚动，否则选中项跑到框外，用户看不到自己选了什么。
     let visible = usize::from(box_area.height.saturating_sub(3));
-    let start = if picker.selected >= visible && visible > 0 {
-        picker.selected + 1 - visible
+    let start = if selected_row_idx >= visible && visible > 0 {
+        selected_row_idx + 1 - visible
     } else {
         0
     };
-    for (index, item) in picker.items.iter().enumerate().skip(start).take(visible) {
-        // 临时占位标签：`Session` 的标记与详情排版由后续任务统一改造。
-        let label = match item {
-            PickerItem::Model { name, .. } => name.as_str(),
-            PickerItem::FollowGlobal => FOLLOW_GLOBAL_LABEL,
-            PickerItem::Action(_) => "",
-        };
-        let text = format!("  {label}");
-        if index == picker.selected {
-            lines.push(Line::from(Span::styled(text, selected_style)));
-        } else {
-            lines.push(Line::from(text));
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible + 1);
+    for row in rows.into_iter().skip(start).take(visible) {
+        match row {
+            DisplayRow::Separator => {
+                lines.push(Line::from(Span::styled("  ── 操作 ──".to_string(), dim)));
+            }
+            DisplayRow::Item { text, selected } => {
+                if selected {
+                    lines.push(Line::from(Span::styled(text, selected_style)));
+                } else {
+                    lines.push(Line::from(text));
+                }
+            }
         }
     }
     lines.push(Line::from(Span::styled(
-        "Enter 确认 · Esc 取消".to_string(),
+        "↑↓ 选择 · Enter 确认 · Esc 取消".to_string(),
         dim,
     )));
     frame.render_widget(
@@ -17253,6 +17330,148 @@ mod tests {
         // Down: back to the last row, end of buffer.
         assert_eq!(press(&mut side, KeyCode::Down), KeyOutcome::None);
         assert_eq!(side.input.cursor, side.input.buffer.len());
+    }
+
+    /// 把一行 buffer 读成字符串，跳过宽字符的续接单元格。
+    ///
+    /// 直接 `(0..width).map(|x| buf[(x, y)].symbol())` 拼串对 CJK 不成立：宽字符
+    /// 的第二格是 ratatui 写入的空白填充格，拼出来是「选 择 模 型」，永远匹配不到
+    /// 「选择模型」。这里按每格的显示宽度前进，跳过填充格，同时保留真正的空格
+    /// （`[子 agent]`、提示栏里的 ` · `）。
+    fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {
+        let mut out = String::new();
+        let mut x = 0;
+        while x < width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            x += UnicodeWidthStr::width(sym).max(1) as u16;
+        }
+        out
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer, width: u16, height: u16) -> String {
+        let mut rendered = String::new();
+        for y in 0..height {
+            rendered.push_str(&buffer_row_text(buf, y, width));
+            rendered.push('\n');
+        }
+        rendered
+    }
+
+    /// `Session` 面板渲染：详情、三个正交标记、动作区分隔行、提示栏都必须出现。
+    ///
+    /// 断言的是**不同条目**上的标记：默认落 A、当前落 B、子 agent 落 C。若渲染器
+    /// 把三个维度串成一条 if/else 链，就只可能同时出现在同一行，这条会挂。
+    #[test]
+    fn session_picker_renders_marks_separator_and_hint() {
+        use ratatui::backend::TestBackend;
+
+        let mut catalog = model_catalog_for_tests();
+        catalog.subagent_model = Some("C".into());
+        let picker = ModelPicker::new_session(&catalog, Some("B"));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_model_picker(f, &picker, area, TuiTheme::DARK);
+            })
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 80, 24);
+        assert!(rendered.contains("选择模型"), "{rendered}");
+        assert!(rendered.contains("[默认]"), "{rendered}");
+        assert!(rendered.contains("[当前]"), "{rendered}");
+        assert!(rendered.contains("[子 agent]"), "{rendered}");
+        assert!(rendered.contains("── 操作 ──"), "{rendered}");
+        assert!(rendered.contains("+ 新增模型"), "{rendered}");
+        assert!(
+            rendered.contains("↑↓ 选择 · Enter 确认 · Esc 取消"),
+            "{rendered}"
+        );
+        // 详情：provider 与 model 必须在同一行出现，否则「选哪个」没法判断。
+        assert!(rendered.contains("anthropic · model-a"), "{rendered}");
+        // 标记必须落在正确的条目上，而不是随便某行。
+        let row_a = rendered
+            .lines()
+            .find(|l| l.contains("  A  (anthropic · model-a)"))
+            .expect("A 行");
+        assert!(row_a.contains("[默认]"), "A 应是默认: {row_a}");
+        assert!(!row_a.contains("[当前]"), "A 不是当前: {row_a}");
+        let row_b = rendered
+            .lines()
+            .find(|l| l.contains("  B  (openai · model-b)"))
+            .expect("B 行");
+        assert!(row_b.contains("[当前]"), "B 应是当前: {row_b}");
+        assert!(!row_b.contains("[默认]"), "B 不是默认: {row_b}");
+        let row_c = rendered
+            .lines()
+            .find(|l| l.contains("  C  (anthropic · model-a)"))
+            .expect("C 行");
+        assert!(row_c.contains("[子 agent]"), "C 应是子 agent: {row_c}");
+        assert!(!row_c.contains("[当前]"), "C 不是当前: {row_c}");
+    }
+
+    /// 超长模型列表移到末尾动作项时，选中行（含分隔行偏移）必须滚进可视区。
+    ///
+    /// 25 个模型 + 跟随项 + 3 个动作 = 29 个可选项，加 1 个分隔行共 30 个显示行；
+    /// 80x20 时框高 20、可视 17 行。末项在第 29 行，不滚动就必然在框外——所以这条
+    /// 只有在滚动数学真的按显示行（含分隔行）算时才可能通过。
+    #[test]
+    fn session_picker_scrolls_to_keep_bottom_action_visible() {
+        use ratatui::backend::TestBackend;
+        use yi_agent_runtime::models::{ModelCatalog, ModelEntry, ModelProvider};
+
+        let models = (0..25)
+            .map(|i| ModelEntry {
+                name: format!("model-{i:02}"),
+                provider: ModelProvider::Openai,
+                api_url: "https://example.com".into(),
+                model: format!("gpt-{i:02}"),
+                api_key: "sk-test".into(),
+                api_style: None,
+                reasoning_effort: None,
+                reasoning_capabilities: None,
+                context_length: None,
+                limits: None,
+            })
+            .collect();
+        let catalog = ModelCatalog {
+            models,
+            default_model: Some("model-00".into()),
+            subagent_model: None,
+        };
+        let mut picker = ModelPicker::new_session(&catalog, None);
+        for _ in 0..40 {
+            picker.move_down();
+        }
+        assert!(matches!(
+            picker.selected_item(),
+            Some(PickerItem::Action(ModelPickerAction::OpenSetSubagent))
+        ));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_model_picker(f, &picker, area, TuiTheme::DARK);
+            })
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 80, 20);
+        assert!(
+            rendered.contains("设置子 agent 模型..."),
+            "末项应滚动进可视区:\n{rendered}"
+        );
+        // 选中行必须真的落在可视区内，而不是仅仅因为名字碰巧出现。
+        let selected_row = rendered
+            .lines()
+            .find(|l| l.contains("设置子 agent 模型..."))
+            .expect("末项行");
+        assert!(selected_row.trim_start().starts_with('│'), "{rendered}");
+        // 顶部不能还是第 0 个模型：滚动应真的发生。
+        assert!(
+            !rendered.contains("model-00") || !rendered.contains("model-01"),
+            "滚动没有生效，列表仍停在顶部:\n{rendered}"
+        );
     }
 }
 
