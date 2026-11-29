@@ -720,21 +720,24 @@ mod tests {
         cfg: RuntimeConfig,
         scope: crate::protocol::Scope,
     ) -> WsFixture {
-        // workdir 与 workspace 索引都落在同一个临时目录里,并刻意让它活到进程
-        // 结束(`mem::forget`):索引必须隔离,否则会读写用户真实的
-        // `~/.yi-agent/workspaces.json`。
+        // workdir、workspace 索引与设备表都落在同一个临时目录里,并刻意让它活到
+        // 进程结束(`mem::forget`):既隔离索引(否则会读写用户真实的
+        // `~/.yi-agent/workspaces.json`),也隔离配对状态。
+        //
+        // 设备表必须放在这个 per-fixture 目录里,而不是 `std::env::temp_dir()` 的
+        // 根目录:`PairingState::new` 把 `pairing.json` / `local-device.json` 派生到
+        // 设备表的**父目录**,放在根目录会让所有并发测试共用 `/tmp/pairing.json`
+        // ——一个夹具铸的码被另一个兑换,兑换还会把别人的码写没。
         let dir = tempfile::TempDir::new().unwrap();
         let workdir = dir.path().to_path_buf();
         let index_path = dir.path().join("workspaces.json");
+        let devices_path = dir.path().join("devices.json");
         std::mem::forget(dir);
         let mut cfg = cfg;
         cfg.workdir = workdir;
         let workspaces = Arc::new(WorkspaceIndex::new(index_path));
         let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
-            std::env::temp_dir().join(format!(
-                "yi-agent-test-devices-{}.json",
-                uuid::Uuid::new_v4()
-            )),
+            devices_path,
         )));
         let (_device, token) = pairing.seed_device("test-phone", scope);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1253,6 +1256,32 @@ mod tests {
         handle.abort();
     }
 
+    /// 回归:两个 ws 夹具的配对状态必须彼此隔离。
+    ///
+    /// `PairingState::new` 把 `pairing.json` / `local-device.json` 派生到设备表的
+    /// **父目录**。夹具过去把 `devices.json` 直接放在 `std::env::temp_dir()` 下
+    /// (只有文件名带 uuid),于是所有并发测试共用 `/tmp/pairing.json`:A 铸的码
+    /// 能被 B 兑换、B 的兑换会把 A 的码写没,表现为配对用例在高并发下偶发失败。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ws_test_fixtures_do_not_share_pairing_state() {
+        let a = spawn_ws_with_token(crate::test_support::test_config()).await;
+        let b = spawn_ws_with_token(crate::test_support::test_config()).await;
+
+        let code = a.pairing.create_code();
+
+        assert!(
+            b.pairing.redeem(&code.code, "other-fixture").is_err(),
+            "a code minted by one fixture must not be redeemable by another"
+        );
+        assert!(
+            a.pairing.redeem(&code.code, "own-fixture").is_ok(),
+            "the minting fixture must still redeem its own code"
+        );
+
+        a.handle.abort();
+        b.handle.abort();
+    }
+
     /// Tier 1.5 关键证明(跨进程拓扑):桌面 stdio 进程铸码,`--relay`/`ws://`
     /// 进程兑换——两个进程、两个 `PairingState` 实例,只共享 `devices.json` 与
     /// `pairing.json`。这里让 ws server 的 `PairingState` 与"桌面"的实例使用**同一
@@ -1606,18 +1635,18 @@ mod tests {
     /// 启动一个 ws server,其 agent 工厂会触发一次 bash 审批(与
     /// `server::tests::build_permission_agent` 同源),供多客户端 E2E 用。
     async fn spawn_ws_permission(cfg: RuntimeConfig) -> WsFixture {
+        // 同 `spawn_ws_with_token_for`:设备表放在 per-fixture 目录内,使
+        // `pairing.json` / `local-device.json` 也各自隔离。
         let dir = tempfile::TempDir::new().unwrap();
         let workdir = dir.path().to_path_buf();
         let index_path = dir.path().join("workspaces.json");
+        let devices_path = dir.path().join("devices.json");
         std::mem::forget(dir);
         let mut cfg = cfg;
         cfg.workdir = workdir;
         let workspaces = Arc::new(WorkspaceIndex::new(index_path));
         let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
-            std::env::temp_dir().join(format!(
-                "yi-agent-test-devices-{}.json",
-                uuid::Uuid::new_v4()
-            )),
+            devices_path,
         )));
         let (_device, token) = pairing.seed_device("test-phone", crate::protocol::Scope::Control);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
