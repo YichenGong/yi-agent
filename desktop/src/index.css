@@ -661,3 +661,20 @@ mark.search-hit[data-search-active="true"] {
   color: #1c1917;
   outline: 1px solid rgb(251 191 36);
 }
+
+/*
+ * `/compact` 进行中卡片底部的不确定进度条。压缩时长由 provider 决定、无法预估，
+ * 所以只有「还在动」这一个语义：一条窄条在轨道里循环扫过，不表示百分比。
+ */
+@keyframes compact-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.compact-progress-bar {
+  animation: compact-indeterminate 1.4s ease-in-out infinite;
+}
