@@ -234,15 +234,33 @@ pub(crate) async fn handle(
                 | crate::worktree_reclaim::WorktreeReclaim::DestructiveDelete { path, .. },
                 Some(project),
             ) = (&reclaim, driver_project.as_deref())
-                && let Err(error) = crate::worktree_reclaim::remove(path, Path::new(project), force)
             {
-                eprintln!("[app-server] could not remove the worktree for {thread_id}: {error}");
-                worktree_failure = Some(json!({
-                    "action": "remove",
-                    "removed": false,
-                    "path": path.to_string_lossy(),
-                    "reason": error,
-                }));
+                match crate::worktree_reclaim::remove(path, Path::new(project), force) {
+                    Ok(()) => {
+                        // worktree 已从磁盘删掉：同步把它从全局目录索引摘除，
+                        // 不再等下一次 `thread/listAll` 惰性清理。失败只记日志，
+                        // 不影响会话删除成功态。
+                        if crate::driver_worktree::is_driver_worktree(path)
+                            && let Err(e) = state.workspaces.remove(path)
+                        {
+                            eprintln!(
+                                "[app-server] failed to prune removed worktree {} from workspace index: {e}",
+                                path.display()
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[app-server] could not remove the worktree for {thread_id}: {error}"
+                        );
+                        worktree_failure = Some(json!({
+                            "action": "remove",
+                            "removed": false,
+                            "path": path.to_string_lossy(),
+                            "reason": error,
+                        }));
+                    }
+                }
             }
             // 只有"被承诺会删、且确实没删成"才带字段；普通会话（reclaim=None）、
             // Keep、以及删除成功一律仍是空成功体，既有形状零变化。

@@ -643,6 +643,14 @@ impl Harness {
         Self::with_factory(build_test_agent, PERMISSION_TIMEOUT)
     }
 
+    /// 本次 harness 的全局目录索引文件路径（`workspaces.json`）。
+    ///
+    /// 服务端把它建在测试隔离目录里（见构造函数），故测试可直接读盘断言索引内容，
+    /// 无须绕过 RPC 去窥探内存态。
+    pub(crate) fn workspaces_path(&self) -> PathBuf {
+        self._index_dir.path().join("workspaces.json")
+    }
+
     pub(crate) async fn with_cfg(cfg: RuntimeConfig) -> Self {
         Self::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT)
     }

@@ -54,6 +54,8 @@ impl WorkspaceIndex {
     /// **这是目录发现的权威全集**:`thread/listAll` 靠它找冷会话、`store_lookup`
     /// 靠它定位 thread、`collect_pinned` 靠它跨目录收置顶项。插件划出的 worktree
     /// 也必须在里面——卡片会话的 cwd 就是那儿,摘掉它会话会从侧栏消失。
+    /// 例外只有一种:驱动 worktree 已确认从磁盘消失时会被摘掉;还活着的驱动
+    /// worktree 一律保留。
     /// 只在展示层过滤的见 [`WorkspaceIndex::picker_list`]。
     pub fn list(&self) -> Vec<String> {
         self.read().dirs
@@ -95,6 +97,27 @@ impl WorkspaceIndex {
         let mut file = self.read();
         file.dirs.retain(|d| d != &entry);
         self.write(&file)
+    }
+
+    /// 批量从索引移除已规范化的路径字符串；仅当确有条目被移除时才写盘。
+    ///
+    /// 返回本次实际移除的条目数。入参为空时不读不写，无命中时不写回
+    /// `workspaces.json`，避免在 `thread/listAll` 这类高频读路径上制造无意义的写盘。
+    pub fn remove_many(&self, paths: &[String]) -> std::io::Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let targets: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut file = self.read();
+        let before = file.dirs.len();
+        file.dirs.retain(|d| !targets.contains(d.as_str()));
+        let removed = before - file.dirs.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        self.write(&file)?;
+        Ok(removed)
     }
 
     fn read(&self) -> WorkspacesFile {
@@ -297,6 +320,63 @@ mod tests {
     fn remove_missing_is_ok() {
         let (_d, idx) = index();
         assert!(idx.remove(Path::new("/tmp/nope")).is_ok());
+    }
+
+    #[test]
+    fn remove_many_prunes_matching_entries_and_returns_count() {
+        let (_d, idx) = index();
+        idx.add(Path::new("/tmp/a")).unwrap();
+        idx.add(Path::new("/tmp/b")).unwrap();
+        idx.add(Path::new("/tmp/c")).unwrap();
+
+        let removed = idx
+            .remove_many(&[
+                "/tmp/a".to_string(),
+                "/tmp/c".to_string(),
+                "/tmp/nope".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(idx.list(), vec!["/tmp/b".to_string()]);
+    }
+
+    #[test]
+    fn remove_many_noop_when_nothing_matches() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let idx = WorkspaceIndex::new(path.clone());
+
+        // 文件不存在时：空切片与无匹配均不建文件。
+        assert_eq!(idx.remove_many(&[]).unwrap(), 0);
+        assert!(!path.exists(), "empty remove_many must not create the file");
+
+        assert_eq!(idx.remove_many(&["/tmp/nope".to_string()]).unwrap(), 0);
+        assert!(
+            !path.exists(),
+            "unmatched remove_many must not write the file"
+        );
+
+        // 文件已存在且无匹配时：不重写磁盘文件，内容与原条目保持不变。
+        idx.add(Path::new("/tmp/keep")).unwrap();
+        let before_bytes = std::fs::read(&path).unwrap();
+        #[cfg(unix)]
+        let before_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).unwrap().ino()
+        };
+
+        assert_eq!(idx.remove_many(&["/tmp/nope".to_string()]).unwrap(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().ino(),
+                before_ino,
+                "unmatched remove_many must not atomically rewrite workspaces.json"
+            );
+        }
+        assert_eq!(idx.list(), vec!["/tmp/keep".to_string()]);
     }
 
     #[test]

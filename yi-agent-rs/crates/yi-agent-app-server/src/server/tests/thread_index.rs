@@ -1159,6 +1159,20 @@ async fn deleting_a_card_session_reports_a_failed_worktree_removal() {
         !wt.join(".yi-agent/threads/t-card.meta.json").exists(),
         "session deletion must complete despite the worktree failure"
     );
+    // worktree 没删成时绝不能从 workspaces.json 摘除，保持与磁盘一致。
+    let raw = std::fs::read_to_string(h.workspaces_path()).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let wt_str = wt.to_string_lossy();
+    let dirs: Vec<&str> = file["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        dirs.contains(&wt_str.as_ref()),
+        "failed worktree removal must keep path in workspaces.json: {file}"
+    );
     h.shutdown().await;
 }
 
@@ -2209,6 +2223,183 @@ async fn workspace_list_hides_card_worktrees() {
         card_listed,
         "hiding the worktree from the picker must not hide the card session: {all}"
     );
+    h.shutdown().await;
+}
+
+/// 已被删除的驱动 worktree（`.worktrees/kanban/*` 与 `.worktrees/kanban-merge/*`）
+/// 绝不能以 `exists: false` 顶层目录组出现在 `thread/listAll` 里，且会在扫描时自动从
+/// `workspaces.json` 清理；而普通用户目录即使已删除也必须照旧保留，活跃看板 worktree
+/// 必须留在索引里并继续把卡片会话折进主项目组。
+#[tokio::test(flavor = "multi_thread")]
+async fn list_all_hides_and_prunes_missing_driver_worktrees_but_keeps_missing_user_dirs() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project = git_project(&dir.path().join("proj"));
+    let live_wt = git_kanban_worktree(&project, "card-live");
+    let gone_wt = git_kanban_worktree(&project, "card-gone");
+    let gone_merge_wt = project.join(".worktrees/kanban-merge/card-merge-gone");
+    std::fs::create_dir_all(&gone_merge_wt).unwrap();
+    let gone_merge_wt = gone_merge_wt.canonicalize().unwrap();
+    let gone_user_dir = dir.path().join("user-deleted");
+    std::fs::create_dir_all(&gone_user_dir).unwrap();
+    let gone_user_dir = gone_user_dir.canonicalize().unwrap();
+
+    write_meta(
+        &live_wt,
+        "t-live-card",
+        "看板 · card-live",
+        Some(&project.to_string_lossy()),
+        Some("card-live"),
+    );
+
+    let mut h = Harness::new();
+    initialize(&mut h).await;
+    let p = project.to_string_lossy().to_string();
+    let live_w = live_wt.to_string_lossy().to_string();
+    let gone_w = gone_wt.to_string_lossy().to_string();
+    let gone_merge_w = gone_merge_wt.to_string_lossy().to_string();
+    let gone_user_s = gone_user_dir.to_string_lossy().to_string();
+
+    add_workspace(&mut h, 11, &p).await;
+    add_workspace(&mut h, 12, &live_w).await;
+    add_workspace(&mut h, 13, &gone_w).await;
+    add_workspace(&mut h, 14, &gone_merge_w).await;
+    add_workspace(&mut h, 15, &gone_user_s).await;
+
+    // 模拟外部删除（如看板合并或人工移除 worktree / 目录）。
+    crate::worktree_reclaim::remove(&gone_wt, &project, true).unwrap();
+    std::fs::remove_dir_all(&gone_merge_wt).unwrap();
+    std::fs::remove_dir_all(&gone_user_dir).unwrap();
+
+    let all = list_all(&mut h).await;
+    let groups = all["result"]["groups"].as_array().unwrap();
+
+    // 1. 已删除的看板与合并 worktree 均不得出现在顶层 groups 中。
+    assert!(
+        !groups.iter().any(|g| g["workspace"] == gone_w.as_str()),
+        "missing kanban worktree must not become a top-level group: {all}"
+    );
+    assert!(
+        !groups
+            .iter()
+            .any(|g| g["workspace"] == gone_merge_w.as_str()),
+        "missing kanban-merge worktree must not become a top-level group: {all}"
+    );
+    assert!(
+        !groups.iter().any(|g| g["workspace"] == live_w.as_str()),
+        "live kanban worktree must not become a top-level group: {all}"
+    );
+
+    // 2. 已删除的普通用户目录必须继续以 exists:false 呈现。
+    let user_group = groups
+        .iter()
+        .find(|g| g["workspace"] == gone_user_s.as_str())
+        .unwrap_or_else(|| panic!("missing user dir must stay visible in groups: {all}"));
+    assert_eq!(user_group["exists"], serde_json::json!(false));
+
+    // 3. 活跃卡片会话仍折进主项目组。
+    let project_group = groups
+        .iter()
+        .find(|g| g["workspace"] == p.as_str())
+        .unwrap_or_else(|| panic!("project group missing: {all}"));
+    assert!(
+        project_group["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["thread_id"] == serde_json::json!("t-live-card")),
+        "live card session must still fold into project group: {all}"
+    );
+
+    // 4. workspaces.json 已自动清掉两个死掉的驱动 worktree，同时保留主项目、
+    //    活跃驱动 worktree 与失效的普通用户目录。
+    let raw = std::fs::read_to_string(h.workspaces_path()).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let dirs: Vec<&str> = file["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !dirs.contains(&gone_w.as_str()),
+        "stale kanban wt should be pruned: {file}"
+    );
+    assert!(
+        !dirs.contains(&gone_merge_w.as_str()),
+        "stale kanban-merge wt should be pruned: {file}"
+    );
+    assert!(
+        dirs.contains(&p.as_str()),
+        "project must remain indexed: {file}"
+    );
+    assert!(
+        dirs.contains(&live_w.as_str()),
+        "live kanban wt must remain indexed: {file}"
+    );
+    assert!(
+        dirs.contains(&gone_user_s.as_str()),
+        "missing user dir must remain indexed: {file}"
+    );
+
+    h.shutdown().await;
+}
+
+/// `thread/delete` 成功回收卡片 worktree 后，必须立即从 `workspaces.json` 移除该路径，
+/// 不必等到下一次 `thread/listAll` 惰性清理。
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_delete_prunes_reclaimed_driver_worktree_from_workspace_index() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project = git_project(&dir.path().join("proj"));
+    let wt = git_kanban_worktree(&project, "card-reclaim");
+    let p = project.to_string_lossy().to_string();
+    let w = wt.to_string_lossy().to_string();
+
+    write_meta(
+        &wt,
+        "t-card-reclaim",
+        "看板 · card-reclaim",
+        Some(&p),
+        Some("card-reclaim"),
+    );
+
+    let mut h = Harness::new();
+    initialize(&mut h).await;
+    add_workspace(&mut h, 11, &p).await;
+    add_workspace(&mut h, 12, &w).await;
+
+    // 干净且已并入的卡片 worktree：无须确认，直接删除会话并回收 worktree。
+    let resp = rpc(
+        &mut h,
+        13,
+        "thread/delete",
+        serde_json::json!({ "threadId": "t-card-reclaim" }),
+    )
+    .await;
+    assert_eq!(
+        resp["result"],
+        serde_json::json!({}),
+        "unexpected delete resp: {resp}"
+    );
+    assert!(!wt.exists(), "worktree directory should have been removed");
+
+    // 无需调用 thread/listAll，`workspaces.json` 必须已经同步摘除该 worktree。
+    let raw = std::fs::read_to_string(h.workspaces_path()).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let dirs: Vec<&str> = file["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !dirs.contains(&w.as_str()),
+        "reclaimed driver worktree must be removed from workspaces.json immediately: {file}"
+    );
+    assert!(
+        dirs.contains(&p.as_str()),
+        "project root must stay in workspaces.json: {file}"
+    );
+
     h.shutdown().await;
 }
 
