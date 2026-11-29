@@ -149,15 +149,22 @@ impl SideBlockingPool {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let worker_cancel = cancel.clone();
         self.enqueue(Box::new(move || {
-            // The permits and the owner live until this closure returns, so a
+            // The permits and the owner live until the job is done, so a
             // cancelled waiter cannot free capacity that is still in use.
-            let _held = (side_lease, host_lease, owner);
-            if worker_cancel.is_cancelled() {
+            //
+            // They are released *before* the reply is sent: `run`'s caller
+            // resumes on that reply, and it must never observe the pool as still
+            // one admission short of what the finished job consumed. Holding
+            // them until the closure returns made that observable — the sender
+            // could wake the caller before the values were dropped.
+            let outcome = if worker_cancel.is_cancelled() {
                 // Never start work that was cancelled while queued.
-                let _ = reply_tx.send(Err(interrupted()));
-                return;
-            }
-            let _ = reply_tx.send(job());
+                Err(interrupted())
+            } else {
+                job()
+            };
+            drop((side_lease, host_lease, owner));
+            let _ = reply_tx.send(outcome);
         }))?;
 
         tokio::select! {

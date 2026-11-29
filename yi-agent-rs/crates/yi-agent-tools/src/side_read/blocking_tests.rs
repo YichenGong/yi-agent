@@ -318,3 +318,28 @@ async fn side_blocking_pool_waiting_is_cancellable() {
     open_gate(&held);
     let _ = blocker.await;
 }
+
+/// Regression: `run` must not report its result until the admissions the job
+/// held are back in the pool.
+///
+/// The worker used to send the reply first and only drop the permits when the
+/// closure returned, so a caller could resume while `host_admission` still
+/// looked one permit short. Under a loaded full-workspace run that surfaced as a
+/// spurious `free_host_admissions` mismatch. The loop is sized so the old race
+/// (roughly 1 in 3e3 single-threaded runs) is all but certain to reappear.
+#[tokio::test]
+async fn side_blocking_pool_releases_admissions_before_run_returns() {
+    for i in 0..20_000 {
+        let pool = SideBlockingPool::new(2, 1, 2, 1);
+        let result = pool
+            .run("s", CancellationToken::new(), Arc::new(()), || Ok(7u32))
+            .await
+            .unwrap();
+        assert_eq!(result, 7);
+        assert_eq!(
+            free_host_admissions(&pool),
+            4,
+            "iteration {i}: run returned before its host admission was released"
+        );
+    }
+}
