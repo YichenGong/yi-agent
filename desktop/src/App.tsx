@@ -200,6 +200,21 @@ function sendMethodMismatchCode(e: unknown): number | null {
 }
 
 /**
+ * 会话是否正忙、不能接受 `/compact`（无论首次还是重试）。
+ *
+ * `runCompact` 内部拦截门与 `<ChatView compactRetryDisabled>` 共用这一条判据，
+ * 保证「门会静默拒绝时，按钮必然同步置灰」——两份手写谓词一旦分叉就会留下
+ * 点下去毫无反馈的死按钮。
+ */
+function isCompactBlockedByTurn(view: ThreadView_): boolean {
+  return (
+    view.session.turnActive ||
+    view.status === "running" ||
+    view.status === "awaiting_approval"
+  );
+}
+
+/**
  * `thread/compact` 响应里的量化对比，**只在四个字段全都是非负有限数**时返回。
  *
  * 老服务端不返回这些字段（全部 `undefined`），或某个版本只回了一部分。此时返回
@@ -3323,13 +3338,10 @@ export default function App() {
       const isRetry = retryId !== undefined;
 
       // 压缩要动服务端正在跑的上下文：运行中/待审批时拒绝，提示与其它命令同款。
-      if (
-        session.turnActive ||
-        view.status === "running" ||
-        view.status === "awaiting_approval"
-      ) {
+      if (isCompactBlockedByTurn(view)) {
         if (!isRetry) {
           session.notice("/compact 需等待当前任务结束或先 Stop");
+          force((v) => v + 1);
         }
         return false;
       }
@@ -3347,10 +3359,10 @@ export default function App() {
             finishedAt: startedAt,
             error: "运行环境尚未就绪，压缩已取消",
           });
-          force((v) => v + 1);
         } else {
           session.notice("运行环境尚未就绪，压缩已取消");
         }
+        force((v) => v + 1);
         return false;
       }
 
@@ -5100,14 +5112,9 @@ export default function App() {
                         // 失败卡上的「重试」：按当前会话原地重跑同一条 `runCompact`。
                         onRetryCompact={handleRetryCompact}
                         // 用与 `runCompact` 内部那道门**完全一致**的判据禁用重试：只要它会拒绝，
-                        // 按钮就必须变灰。少看 `status` 会让「服务端 says running、本地却没收到
-                        // `turn/started`」的会话留下一颗点了毫无反馈的死按钮（`runCompact` 对重试
-                        // 静默返回 false，连提示都没有）。
+                        // 按钮就必须变灰，避免留下点了毫无反馈的死按钮。
                         compactRetryDisabled={Boolean(
-                          current?.compacting ||
-                            current?.session.turnActive ||
-                            current?.status === "running" ||
-                            current?.status === "awaiting_approval",
+                          current && (current.compacting || isCompactBlockedByTurn(current)),
                         )}
                         scrollerRef={transcriptRef}
                         captureViewRef={captureTranscriptRef}

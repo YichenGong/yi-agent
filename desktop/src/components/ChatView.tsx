@@ -1121,8 +1121,8 @@ export function ChatView({
     // 自己按了发送——这条新内容理应可见。
     //
     // `/compact` 的结果卡（`kind: "compact"`）同理：用户主动敲了命令，卡片就是
-    // 那条命令的回执。而它不是 `userMessage`、id 又是服务端下发的，只看 `local-*`
-    // 会在压缩期间停在原位，回执停在视口下方看不到。
+    // 那条命令的回执。但它的 `type` 是 `notice` 而非 `userMessage`，只看
+    // `userMessage` 会让压缩期间停在原位的用户看不到新插进来的卡片。
     const newest = items[items.length - 1];
     const sentByUser =
       !threadChanged && !firstRun &&

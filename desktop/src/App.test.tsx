@@ -2293,6 +2293,34 @@ describe("App slash commands", () => {
     await waitFor(() => expect(retry.disabled).toBe(false));
   });
 
+  it("renders the notice when remote cold activation fails before /compact", async () => {
+    // 远端冷会话先走 `ensureRuntimeActive`；激活失败时 `runCompact` 走早退分支写
+    // `session.notice("运行环境尚未就绪，压缩已取消")`。若该分支漏了 `force`，
+    // `case "compact"` 又直接 return 绕过 `onSlashCommand` 共享末尾的 `force`，
+    // 用户界面上就什么提示都看不到。
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+    state.dataSources["thread/readItems"] = () => ({
+      items: [{ type: "agentMessage", id: "h1", text: "历史消息" }],
+      hasOlder: false,
+    });
+    state.dataSources["thread/resume"] = () => {
+      throw new Error("activation boom");
+    };
+    render(<App />);
+    await screen.findByText("历史消息");
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    // 远端（手机端）回车是换行，要走 Send 按钮才会触发发送/斜杠命令。
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+
+    await screen.findByText("运行环境尚未就绪，压缩已取消");
+    expect(clients[0].requests.some((r) => r.method === "thread/compact")).toBe(false);
+  });
+
   it("creates a copy from the sidebar without switching threads", async () => {
     // fork 之后 App 会 `refreshThreads()`：桩的 `thread/listAll` 只回 `state.threads`，
     // 新会话不在里面就会被当成「已不存在」。故 fork 时要把它推进 seed。

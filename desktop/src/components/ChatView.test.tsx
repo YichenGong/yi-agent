@@ -1081,8 +1081,8 @@ describe("ChatView auto-scroll", () => {
 
   it("scrolls to a new compact card even when the user scrolled up", () => {
     // `/compact` 的结果卡是一次性回执：用户主动敲了命令，卡片必须当场可见。
-    // 它不是 `userMessage`（id 由服务端下发），只看 `local-*` 会把它漏掉，
-    // 压缩期间停在原位的用户就永远看不到这条回执。
+    // 它的 `type` 是 `notice` 而非 `userMessage`，只看 `userMessage` 会把它漏掉，
+    // 压缩期间停在原位的用户就看不到这条回执。
     const { list, rerender, state } = setup({ scrollTop: 100 });
     const compact: NoticeItem = {
       type: "notice",

@@ -1015,6 +1015,23 @@ describe("MessageInput mobile side commands", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("disables the mobile execute-command button while compacting", () => {
+    // 手机上输入 `/btw ...` 时主按钮切到「执行命令」，但 `handleSendClick` 在
+    // `compacting` 期间会早退拦截。按钮自身也必须跟着置灰，不能亮着却点了没反应。
+    const onSideCommand = vi.fn(() => true);
+    renderInput({
+      isMobile: true,
+      conversation: main,
+      compacting: true,
+      onSideCommand,
+      value: "/btw why is it slow",
+    });
+    const btn = screen.getByRole("button", { name: "执行命令" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    fireEvent.click(btn);
+    expect(onSideCommand).not.toHaveBeenCalled();
+  });
+
   it("keeps only Stop on a running mobile side", async () => {
     renderInput({
       isMobile: true,
@@ -1270,5 +1287,17 @@ describe("MessageInput blocked feedback", () => {
     // 失能设备也必须有返回的出路：没有它，用户会被困在一条读不了的旁支里。
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.getByRole("button", { name: /^send$/i })).toBeTruthy();
+  });
+});
+
+describe("MessageInput compacting state", () => {
+  it("disables the mobile side-command button while compacting", () => {
+    renderInput({
+      isMobile: true,
+      compacting: true,
+      value: "/btw 顺便问一句",
+    });
+    const btn = screen.getByRole("button", { name: "执行命令" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
   });
 });
