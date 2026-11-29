@@ -419,7 +419,6 @@ export default function App() {
     token: string;
     client: RpcClient;
     phase: "preparing" | "replaying";
-    allowWaitingSend: boolean;
     historyReady: () => void;
     activation: Promise<boolean>;
   }>());
@@ -2274,7 +2273,6 @@ export default function App() {
     });
     pendingResumes.current.set(id, {
       token, client: c, phase: localPreparation ? "preparing" : "replaying",
-      allowWaitingSend: true,
       historyReady: () => finishHistory(true), activation,
     });
     force((v) => v + 1);
@@ -2421,7 +2419,7 @@ export default function App() {
     // `historyReady` 是空实现——轻量激活不回放任何历史，没有「历史就绪」这回事；
     // `send()` 只用 `activation`，不碰 `historyReady`（见其等待块）。
     pendingResumes.current.set(id, {
-      token, client: c, phase: "replaying", allowWaitingSend: true,
+      token, client: c, phase: "replaying",
       historyReady: () => {}, activation,
     });
     view.runtimeState = "activating";
@@ -3442,10 +3440,10 @@ export default function App() {
     }
     // 冷态首次发送：先轻量激活运行环境（不重放历史）。**先清掉**上次失败留下的
     // `activationError`，这样紧随其后的早退不会挡住重试（spec §3.5：再次点击发送
-    // 会自动重试激活）。`ensureRuntimeActive` 同步登记 `pendingResumes`，
-    // `allowWaitingSend: true`，下面的等待块因此能原样接管「等待提示 + 保留草稿 +
-    // 切会话/改草稿取消 + 就绪自动续发」。running 的会话 `runtimeState` 已是
-    // active（冷开分支与快速路径都保证），不会走到这里。
+    // 会自动重试激活）。`ensureRuntimeActive` 同步登记 `pendingResumes`，下面的等待
+    // 块因此能原样接管「等待提示 + 保留草稿 + 切会话/改草稿取消 + 就绪自动续发」。
+    // running 的会话 `runtimeState` 已是 active（冷开分支与快速路径都保证），
+    // 不会走到这里。
     if (isRemoteClient() && store.peek(id)?.runtimeState === "cold") {
       store.view(id).activationError = null;
       void ensureRuntimeActive(id);
@@ -3458,11 +3456,6 @@ export default function App() {
     }
     const activating = pendingResumes.current.get(id);
     if (activating) {
-      if (!activating.allowWaitingSend) {
-        store.view(id).session.lastError = "正在恢复运行环境，草稿已保留；恢复后请重新发送";
-        force((v) => v + 1);
-        return false;
-      }
       const target = store.peek(id);
       const revision = selectionRevision.current;
       const submittedDraft = target?.draft;
