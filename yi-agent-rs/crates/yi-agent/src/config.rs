@@ -183,6 +183,19 @@ pub enum Command {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+    /// Superpowers 看板 CLI（队列管理与推进循环）。
+    ///
+    /// 所有参数原样转交给看板自己的解析器，包括 `--help` 与空参数：clap 的
+    /// help 标志在这里被关掉，否则 `yi-agent kanban --help` 会打印 `yi-agent`
+    /// 的帮助，而不是看板 `USAGE`，退出码也不再是看板契约的 2。
+    ///
+    /// 这一支在主程序里早退：不初始化 tracing、不装 managed context，保证
+    /// `manifest` 等子命令的 stdout 可以直接被 `serde_json` 解析。
+    #[command(disable_help_flag = true)]
+    Kanban {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Pairing helpers: mint a one-time code, list paired devices, or revoke one.
     ///
     /// Reads/writes the same `~/.yi-agent/pairing.json` + `devices.json` as the

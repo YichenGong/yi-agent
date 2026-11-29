@@ -11,7 +11,7 @@
 //!    开查询服务之前。
 //! 4. **探活改写了看板**。探测是只读的；已绑定的卡片状态、次序、thread 都不能动。
 
-#[path = "support/daemon.rs"]
+#[path = "support/kanban_daemon.rs"]
 mod support;
 
 use std::time::{Duration, Instant};

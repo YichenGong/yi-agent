@@ -3,7 +3,7 @@
   "_comment": "看板插件的受管命令契约（G3 冻结）。把现有 CLI 动词与 IPC 方法逐个映射到 G1 §5.1 的 effect。缺一条映射即视为未分类，checker 拒绝。`run` 与 `manifest` 只允许 Maintenance：它们是宿主拉起后端与安装插件用的，不是用户业务入口。",
   "plugin": "superpowers-kanban",
   "cli": {
-    "_comment": "来源：crates/yi-agent-kanban-runner/src/main.rs 的 USAGE 常量（第 144 行起）。17 个动词。",
+    "_comment": "来源：crates/yi-agent-kanban-runner/src/cli.rs 的 USAGE 常量（第 250 行起）。17 个动词。",
     "run": {
       "effect": "Maintenance",
       "why": "宿主 supervisor 用清单里的 args 拉起后端；不是用户业务入口",

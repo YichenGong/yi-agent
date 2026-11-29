@@ -1,7 +1,10 @@
 //! 进程级测试的共享脚手架：短根布局、子进程守卫、Status 桩。
 //!
-//! 用 `path` 模块引用（`#[path = "support/daemon.rs"] mod support;`），不把
+//! 用 `path` 模块引用（`#[path = "support/kanban_daemon.rs"] mod support;`），不把
 //! 这些辅助暴露成 crate 的公开 API——它们只是测试脚手架，不该进库。
+//!
+//! 每个引用它的测试二进制只用其中一部分，所以整模块允许 dead code。
+#![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -93,9 +96,10 @@ impl ChildGuard {
         let path = log.path().to_path_buf();
         let handle = log.reopen().expect("reopen log");
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_superpowers-kanban"));
+        // 看板 CLI 已并入主二进制：真实进程走 `yi-agent kanban run`。
+        let mut command = Command::new(env!("CARGO_BIN_EXE_yi-agent"));
         command
-            .args(["run", "--interval-secs", "1"])
+            .args(["kanban", "run", "--interval-secs", "1"])
             .arg("--runtime-dir")
             .arg(&layout.runtime)
             .arg("--state-dir")

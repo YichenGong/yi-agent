@@ -1,7 +1,8 @@
 {
   "name": "superpowers-kanban",
-  "command": "superpowers-kanban",
+  "command": "yi-agent",
   "args": [
+    "kanban",
     "run",
     "--runtime-dir",
     "{runtime_dir}",

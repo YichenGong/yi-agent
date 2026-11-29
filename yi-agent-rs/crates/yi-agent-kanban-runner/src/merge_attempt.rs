@@ -258,7 +258,7 @@ pub fn recover_offline(
         if current.action_id != action_id {
             return Err(format!(
                 "the merge attempt on record is {}, not {action_id}; pass the exact action id \
-                 (see `superpowers-kanban list`)",
+                 (see `yi-agent kanban list`)",
                 current.action_id
             ));
         }
@@ -269,7 +269,7 @@ pub fn recover_offline(
         {
             return Err(format!(
                 "{card_id} is still running; decide its outcome first (for example \
-                 `superpowers-kanban state {card_id} done` or `... needs_you`), then recover"
+                 `yi-agent kanban state {card_id} done` or `... needs_you`), then recover"
             ));
         }
         std::fs::remove_file(state_dir.join(ATTEMPT_FILE))

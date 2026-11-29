@@ -93,6 +93,30 @@ fn is_managed_frontend_entry(_command: Option<&Command>) -> bool {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // The kanban board CLI is dispatched *here*, before anything else touches the
+    // process: no flag build-info, no managed context, no tracing.
+    //
+    // Why this early: its stdout is a machine contract. `yi-agent kanban manifest`
+    // must emit one parseable JSON object, and `workdir` one path — a single
+    // tracing or warning line on stdout breaks the host that consumes it. Its
+    // stderr (usage text, diagnostics) is likewise the board's own.
+    //
+    // `as_ref` + `clone`: `args` is a `Vec<String>`, so destructuring the `Option`
+    // by value here would move `cli.command` and the later `cli.command` uses
+    // below would not compile. One clone at process start is cheap and obvious.
+    if let Some(Command::Kanban { args }) = cli.command.as_ref() {
+        // Global flags that appear *before* the subcommand (`yi-agent --debug kanban
+        // list`) are parsed into `Cli` and then deliberately NOT forwarded: the board
+        // owns its own verbosity and has no use for `--provider`/`--yolo`/`--debug`.
+        // They are silently ignored rather than rejected — erroring would break the
+        // natural `alias yk='yi-agent --debug kanban'` case for no benefit.
+        //
+        // `main` returns `Result<()>`; the board's contract is an exit *code*
+        // (0 / 1 / 2), so this is the one place the process exits by code.
+        let code = yi_agent_kanban_runner::cli::run_from_args(args.clone());
+        std::process::exit(code);
+    }
+
     // 开关的构建类型硬闸读的是本 crate `build.rs` 注入的值；别的 crate 读不到
     // `rustc-env`，所以必须在这里显式注入一次。
     yi_agent_flags::set_build_info(build_info::BUILD_KIND, build_info::VERSION);
@@ -156,6 +180,8 @@ fn main() -> Result<()> {
         Some(Command::Schedule { ref action }) => control_schedule(&cli, action),
         Some(Command::AppServer { .. }) => run_app_server(cli),
         Some(Command::Completions { shell }) => print_completion(shell),
+        // Dispatched before tracing init; the compiler cannot know that arm is dead.
+        Some(Command::Kanban { .. }) => unreachable!("handled before tracing init"),
         Some(Command::Pair { ref action }) => run_pair(action),
         Some(Command::Flags { ref action }) => run_flags(action),
         Some(Command::InternalRuntime { ref action }) => match action {

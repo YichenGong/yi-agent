@@ -1,21 +1,29 @@
-//! Superpowers 看板插件进程入口。
+//! Superpowers 看板 CLI 的库入口：`yi-agent kanban <verb> ...`。
+//!
+//! 看板不再是独立二进制——它由主程序 `yi-agent` 以子命令形式暴露，本模块是那条
+//! 子命令的唯一实现。`yi-agent` 把 `kanban` 之后的参数原样交给
+//! [`run_from_args`]，由它返回退出码（主程序据此 `exit`），因此本模块不碰
+//! `std::process::exit`，也不会初始化主程序的 tracing（`list`/`workdir`/
+//! `manifest` 的 stdout 必须绝对纯净）。
 //!
 //! 用法：
-//! - `superpowers-kanban run --runtime-dir <d> --state-dir <d> [--project-root <d>] [--interval-secs N]`
-//! - `superpowers-kanban add <spec> <plan> [--state-dir <d>]`——把一对 spec/plan 投进 `inbox`
-//! - `superpowers-kanban add-merge <source> [--base <ref>] [--state-dir <d>]`——投递一张合并卡
-//! - `superpowers-kanban list [--state-dir <d>]`——打印队列与待消费的投递
-//! - `superpowers-kanban on|off [--state-dir <d>]`——写项目层开关
-//! - `superpowers-kanban workdir [--state-dir <d>]`——打印该状态目录对应的项目根（skill 用）
-//! - `superpowers-kanban manifest`——打印本插件的 supervisor 清单（宿主 `plugin/install` 用）
+//! - `yi-agent kanban run --runtime-dir <d> --state-dir <d> [--project-root <d>] [--interval-secs N]`
+//! - `yi-agent kanban add <spec> <plan> [--state-dir <d>]`——把一对 spec/plan 投进 `inbox`
+//! - `yi-agent kanban add-merge <source> [--base <ref>] [--state-dir <d>]`——投递一张合并卡
+//! - `yi-agent kanban list [--state-dir <d>]`——打印队列与待消费的投递
+//! - `yi-agent kanban on|off [--state-dir <d>]`——写项目层开关
+//! - `yi-agent kanban workdir [--state-dir <d>]`——打印该状态目录对应的项目根（skill 用）
+//! - `yi-agent kanban manifest`——打印本插件的 supervisor 清单（宿主 `plugin/install` 用）
 //!
-//! `run` 只做一件事：周期性推进队列。安装 = 放这个二进制；卸载 = 删掉它。
+//! `run` 只做一件事：周期性推进队列；它由 supervisor 按清单拉起，直到进程被杀。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::client::BoardDaemon;
+use crate::service::BoardService;
 use yi_agent_kanban_core::calendar::ConcurrencyCalendar;
 use yi_agent_kanban_core::card_id::card_id_for;
 use yi_agent_kanban_core::layout::{
@@ -26,8 +34,6 @@ use yi_agent_kanban_core::switch::{
     BoardSwitch, SWITCH_KEY, SwitchValue, host_flags_path, read_host_flag, read_layer, resolve,
     write_layer,
 };
-use yi_agent_kanban_runner::client::BoardDaemon;
-use yi_agent_kanban_runner::service::BoardService;
 
 /// `merge-finish --recover` 的三个参数。
 ///
@@ -104,7 +110,7 @@ fn resolve_default_state_dir(
     lookup: impl Fn(&str) -> Option<String>,
     cwd: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<PathBuf, String> {
-    match yi_agent_kanban_runner::managed::context_from_env(&lookup) {
+    match crate::managed::context_from_env(&lookup) {
         Ok(Some(context)) => {
             return Ok(context
                 .binding
@@ -127,7 +133,7 @@ fn resolve_default_state_dir(
 /// 会拿 cwd 冒充项目，写进另一块看板且不报错。所以这里把 `Missing` 原样抛出，
 /// 由调用方决定是拒绝启动还是报错退出。
 fn managed_project() -> Result<Option<PathBuf>, String> {
-    match yi_agent_kanban_runner::managed::context_from_env(|name| std::env::var(name).ok()) {
+    match crate::managed::context_from_env(|name| std::env::var(name).ok()) {
         Ok(Some(context)) => Ok(Some(context.binding.project)),
         Ok(None) => Ok(None),
         Err(error) => Err(error.to_string()),
@@ -150,8 +156,12 @@ fn check_managed_context() -> Result<(), String> {
     Ok(())
 }
 
-fn parse_args() -> Result<Subcommand, String> {
-    parse_subcommand(std::env::args().skip(1))
+/// 解析 `kanban` 之后的参数。
+///
+/// 接受显式的 token 序列而不是自己读 `std::env::args()`：主程序已经解析过
+/// `yi-agent kanban <...>`，把尾巴交进来；单测也能不经过进程直接驱动解析器。
+fn parse_args_from(tokens: impl IntoIterator<Item = String>) -> Result<Subcommand, String> {
+    parse_subcommand(tokens)
 }
 
 #[derive(Debug)]
@@ -238,7 +248,7 @@ enum Subcommand {
 }
 
 const USAGE: &str =
-    "usage: superpowers-kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest> [...]
+    "usage: yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest> [...]
   run            --runtime-dir <d> --state-dir <d> [--project-root <d>] [--interval-secs N]
   add            <spec> <plan> [--state-dir <d>]
   add-prequeued  <title> [--state-dir <d>]
@@ -677,7 +687,7 @@ const MANIFEST_NAME: &str = "superpowers-kanban";
 /// 自述的 supervisor 清单（spec §4.4 方案 A 的插件侧）。
 ///
 /// 宿主不再知道「看板」是什么，也不该知道本插件的清单长什么样：它跑
-/// `superpowers-kanban manifest`，把 stdout 原样写进
+/// `yi-agent kanban manifest`，把 stdout 原样写进
 /// `<项目>/.yi-agent/supervisors/<name>.json`。因此**这份自述是清单的真相源**，
 /// 随包分发的 `supervisors/superpowers-kanban.json` 退化为参考文档
 /// （测试会比对两者，漂移即红）。
@@ -694,6 +704,7 @@ fn manifest_json(command: &std::path::Path) -> serde_json::Value {
         "name": MANIFEST_NAME,
         "command": command.to_string_lossy(),
         "args": [
+            "kanban",
             "run",
             "--runtime-dir",
             "{runtime_dir}",
@@ -756,7 +767,7 @@ fn command_prequeued(state_dir: &std::path::Path, title: &str) -> Result<String,
     let origin_thread_id = std::env::var("YI_AGENT_THREAD_ID")
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let board = yi_agent_kanban_runner::persist::load_board(&state_dir.join("board.json"));
+    let board = crate::persist::load_board(&state_dir.join("board.json"));
     let id = yi_agent_kanban_core::inbox::next_free_prequeued_id(
         &board,
         state_dir,
@@ -787,7 +798,7 @@ fn command_promote(
 ) -> Result<String, String> {
     validate_promotion(std::path::Path::new(spec), std::path::Path::new(plan))
         .map_err(|error| error.to_string())?;
-    let board = yi_agent_kanban_runner::persist::load_board(&state_dir.join("board.json"));
+    let board = crate::persist::load_board(&state_dir.join("board.json"));
     let id = yi_agent_kanban_core::card::CardId::new(card_id);
     match board.get(&id) {
         None => return Err(format!("unknown card: {card_id}")),
@@ -816,15 +827,15 @@ fn command_add_merge(
 ) -> Result<String, String> {
     let base = match base {
         Some(base) => base.to_string(),
-        None => yi_agent_kanban_runner::merge::default_branch(project_root),
+        None => crate::merge::default_branch(project_root),
     };
     yi_agent_kanban_core::promotion::validate_merge_refs(source, &base)
         .map_err(|error| error.to_string())?;
-    if !yi_agent_kanban_runner::merge::source_branch_exists(project_root, source) {
+    if !crate::merge::source_branch_exists(project_root, source) {
         return Err(format!("source branch does not exist: {source}"));
     }
     // 与已有卡撞名时用 next_free_merge_id 派生唯一 id。
-    let board = yi_agent_kanban_runner::persist::load_board(&state_dir.join("board.json"));
+    let board = crate::persist::load_board(&state_dir.join("board.json"));
     let id = board.next_free_merge_id(source, &base).0;
     yi_agent_kanban_core::inbox::deliver_merge_card(state_dir, &id, source, &base, None)
         .map_err(|error| format!("could not deliver the card: {error}"))?;
@@ -837,7 +848,7 @@ fn command_add_merge(
 /// `list`：先落盘的队列，再列出尚未被 runner 消费的投递。
 /// 刚 `add` 完立刻 `list` 必须能看见东西，否则调用方会以为入队失败。
 fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String> {
-    let board = yi_agent_kanban_runner::persist::load_board(&state_dir.join("board.json"));
+    let board = crate::persist::load_board(&state_dir.join("board.json"));
     let mut lines = Vec::new();
     // 默认只列未归档卡；`--all` 连归档卡一起列（行尾标 `[archived]`）。
     let visible: Vec<_> = if all {
@@ -865,10 +876,10 @@ fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String
     others.sort_by(|a, b| a.id.0.cmp(&b.id.0));
     // `stale` 只从观测旁路派生：卡写着 running 但会话已经没了。它是**展示**，
     // 不是状态——`state` 仍然是模型说了算（spec §3.3）。
-    let observations = yi_agent_kanban_runner::observation::load(state_dir);
+    let observations = crate::observation::load(state_dir);
     // 谁在合并也只从 holder 派生：合并是一次会话回合，卡在那期间仍是 running，
     // 光看状态分不出「在写代码」和「在合并」。
-    let holder = yi_agent_kanban_runner::merge_lock::read_holder(state_dir);
+    let holder = crate::merge_lock::read_holder(state_dir);
     for card in others {
         let where_ = card
             .workdir
@@ -883,13 +894,13 @@ fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String
         // 并带上观测时刻；`unknown` 是根本没有有效证据（旧格式、查询失败、这一拍
         // 没问）；`loaded` 不加角标。只有**明确**没加载才落回旧的 `[stale]` 角标，
         // 因为那是既有调用方（脚本、人眼）认得的那一个。
-        let observation = yi_agent_kanban_runner::observation::for_card(card, &observations);
+        let observation = crate::observation::for_card(card, &observations);
         let stale = match observation {
-            yi_agent_kanban_runner::observation::SessionObservation::NotLoaded => match card
+            crate::observation::SessionObservation::NotLoaded => match card
                 .thread_id
                 .as_deref()
                 .and_then(|thread| observations.threads.get(thread))
-                .and_then(yi_agent_kanban_runner::observation::Observation::presentation_at)
+                .and_then(crate::observation::Observation::presentation_at)
             {
                 Some(at) => format!(
                     " [stale] 当前宿主未加载（截至 {}；历史可能仍存在）",
@@ -899,9 +910,9 @@ fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String
             },
             // 只有 running 且带执行 ID 的卡才谈得上有「加载问题」；其余卡片
             // `for_card` 已经回 unknown，这里不给它们加噪音角标。
-            yi_agent_kanban_runner::observation::SessionObservation::Unknown
+            crate::observation::SessionObservation::Unknown
                 if card.state == yi_agent_kanban_core::card::CardState::Running
-                    && yi_agent_kanban_runner::observation::execution_thread_id(card).is_some() =>
+                    && crate::observation::execution_thread_id(card).is_some() =>
             {
                 " [observation unknown] 当前宿主未观测到（历史可能仍存在）".to_string()
             }
@@ -922,14 +933,14 @@ fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String
     }
     // 未结算的合并安全记录。它是**顶层**证据（卡归档/清掉也还在），而且离线恢复
     // 必须带精确的 action id——不在这里打出来，用户就只能去翻 JSON 文件。
-    match yi_agent_kanban_runner::merge_attempt::read(state_dir) {
+    match crate::merge_attempt::read(state_dir) {
         Ok(Some(record)) => lines.push(format!(
             "merge attempt {} phase {} for {} (thread {}){}",
             record.action_id,
             match record.phase {
-                yi_agent_kanban_runner::merge_attempt::MergePhase::Pending => "pending",
-                yi_agent_kanban_runner::merge_attempt::MergePhase::Accepted => "accepted",
-                yi_agent_kanban_runner::merge_attempt::MergePhase::Uncertain => "uncertain",
+                crate::merge_attempt::MergePhase::Pending => "pending",
+                crate::merge_attempt::MergePhase::Accepted => "accepted",
+                crate::merge_attempt::MergePhase::Uncertain => "uncertain",
             },
             record.card_id,
             record.thread_id.as_deref().unwrap_or("<none>"),
@@ -976,7 +987,7 @@ fn command_state(
                 .to_string()
         })?,
     };
-    yi_agent_kanban_runner::dispatch::dispatch(
+    crate::dispatch::dispatch(
         state_dir,
         "card.state",
         &serde_json::json!({ "card_id": card_id, "state": state, "detail": detail }),
@@ -990,7 +1001,7 @@ fn command_state(
 /// `granted` 打印执行合并的 base worktree 与 source→base；调用方（会话里的 agent）
 /// 据此前去执行 `git merge --no-ff`，完成后必须回 `merge-finish`。
 fn command_merge_request(state_dir: &std::path::Path, card_id: &str) -> Result<String, String> {
-    let value = yi_agent_kanban_runner::dispatch::dispatch(
+    let value = crate::dispatch::dispatch(
         state_dir,
         "merge_request",
         &serde_json::json!({ "card_id": card_id }),
@@ -1011,7 +1022,7 @@ fn command_merge_request(state_dir: &std::path::Path, card_id: &str) -> Result<S
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             Ok(format!(
-                "granted\nworkdir: {workdir}\nmerge {source} into {base} in that worktree, then run `superpowers-kanban merge-finish {card_id}`"
+                "granted\nworkdir: {workdir}\nmerge {source} into {base} in that worktree, then run `yi-agent kanban merge-finish {card_id}`"
             ))
         }
         Some("busy") => {
@@ -1057,7 +1068,7 @@ fn command_merge_request(state_dir: &std::path::Path, card_id: &str) -> Result<S
 ///
 /// 它**不**判断合并成没成——那要你自己看 git（例如
 /// `git merge-base --is-ancestor <source> <base>`），然后
-/// `superpowers-kanban state <card> done`。
+/// `yi-agent kanban state <card> done`。
 /// 向运行中的 daemon 发一条 `plugin.query`，读回一行应答。
 ///
 /// 回 `None` 表示**确定没有 daemon 在听**（socket 不存在或拒绝连接）；这正是
@@ -1159,10 +1170,10 @@ fn command_merge_recover(
                 return Err(format!(
                     "no running plugin answered; `--state {target}` needs the online recovery \
                      path. Start the plugin, or first decide the outcome with \
-                     `superpowers-kanban state {card_id} {target}` and then recover offline"
+                     `yi-agent kanban state {card_id} {target}` and then recover offline"
                 ));
             }
-            yi_agent_kanban_runner::merge_attempt::recover_offline(
+            crate::merge_attempt::recover_offline(
                 state_dir,
                 card_id,
                 &args.action_id,
@@ -1191,7 +1202,7 @@ fn format_recover_outcome(card_id: &str, value: &serde_json::Value) -> String {
 }
 
 fn command_merge_finish(state_dir: &std::path::Path, card_id: &str) -> Result<String, String> {
-    let value = yi_agent_kanban_runner::dispatch::dispatch(
+    let value = crate::dispatch::dispatch(
         state_dir,
         "merge_finish",
         &serde_json::json!({ "card_id": card_id }),
@@ -1200,14 +1211,14 @@ fn command_merge_finish(state_dir: &std::path::Path, card_id: &str) -> Result<St
     match value.get("status").and_then(serde_json::Value::as_str) {
         Some("released") => Ok(format!(
             "released\nmerge gate is free again. If the merge actually landed, run \
-             `superpowers-kanban state {card_id} done`"
+             `yi-agent kanban state {card_id} done`"
         )),
         Some("cleared") => Ok("cleared\nthe gate was not held by this process".to_string()),
         Some("waiting") => Ok(format!(
             "waiting\na merge attempt for {card_id} has not been settled yet; the daemon \
              releases the gate once the matching result has arrived and that session is next \
              observed idle. If it is stuck, confirm by hand that everything stopped and run: \
-             superpowers-kanban merge-finish {card_id} --recover --attempt <action-id> \
+             yi-agent kanban merge-finish {card_id} --recover --attempt <action-id> \
              --ack-stopped --state-dir <absolute state dir>"
         )),
         other => Err(format!("unexpected merge_finish result: {other:?}")),
@@ -1219,7 +1230,7 @@ fn command_merge_finish(state_dir: &std::path::Path, card_id: &str) -> Result<St
 /// 只对 `merge_queued` 成立。已经排到队、开跑的那张不退——它已经是一轮在跑的
 /// 会话，改回去会和那次合并打架。
 fn command_merge_cancel(state_dir: &std::path::Path, card_id: &str) -> Result<String, String> {
-    let value = yi_agent_kanban_runner::dispatch::dispatch(
+    let value = crate::dispatch::dispatch(
         state_dir,
         "merge_cancel",
         &serde_json::json!({ "card_id": card_id }),
@@ -1243,17 +1254,17 @@ fn command_done(
     use yi_agent_kanban_core::card::{CardId, CardState};
     let id = CardId::new(card_id);
     // 核对：推导分支并判是否已并入 base（分支可能已被删除——那时只能采信人工确认）。
-    let source = format!("kanban/{}", yi_agent_kanban_runner::worktree::slugify(&id));
-    let base = yi_agent_kanban_runner::merge::default_branch(project_root);
-    let verdict = if !yi_agent_kanban_runner::merge::source_branch_exists(project_root, &source) {
+    let source = format!("kanban/{}", crate::worktree::slugify(&id));
+    let base = crate::merge::default_branch(project_root);
+    let verdict = if !crate::merge::source_branch_exists(project_root, &source) {
         "branch-missing"
-    } else if yi_agent_kanban_runner::merge::branch_merged_into(project_root, &source, &base) {
+    } else if crate::merge::branch_merged_into(project_root, &source, &base) {
         "verified"
     } else {
         "not-merged"
     };
     // 状态变更在锁内落盘：daemon 在跑也不会覆盖（它下个 tick 读到的是新文件）。
-    yi_agent_kanban_runner::persist::with_board(state_dir, |board| {
+    crate::persist::with_board(state_dir, |board| {
         match board.get(&id) {
             None => return Err(format!("unknown card: {card_id}")),
             Some(card) if card.state != CardState::AwaitingMerge => {
@@ -1270,7 +1281,7 @@ fn command_done(
     })?;
     Ok(format!(
         "card {card_id} -> done ({verdict}); auto-archives in 24h — \
-         `superpowers-kanban archive {card_id}` to hide it now"
+         `yi-agent kanban archive {card_id}` to hide it now"
     ))
 }
 
@@ -1281,7 +1292,7 @@ fn command_archive(
     all_terminal: bool,
 ) -> Result<String, String> {
     use yi_agent_kanban_core::card::CardId;
-    let archived = yi_agent_kanban_runner::persist::with_board(state_dir, |board| {
+    let archived = crate::persist::with_board(state_dir, |board| {
         if all_terminal {
             let due: Vec<CardId> = board
                 .cards()
@@ -1310,7 +1321,7 @@ fn command_purge(
     all_archived: bool,
 ) -> Result<String, String> {
     use yi_agent_kanban_core::card::CardId;
-    let removed = yi_agent_kanban_runner::persist::with_board(state_dir, |board| {
+    let removed = crate::persist::with_board(state_dir, |board| {
         if all_archived {
             Ok(board.purge_archived())
         } else {
@@ -1340,20 +1351,23 @@ fn command_set_switch(state_dir: &std::path::Path, value: SwitchValue) -> Result
     ))
 }
 
-fn main() {
-    let subcommand = match parse_args() {
+/// 运行 `yi-agent kanban ...`（参数是 `kanban` 之后的那些），返回进程退出码。
+///
+/// `0` = 成功，`1` = 运行时错误，`2` = 用法错误——与原独立二进制完全一致，
+/// 只是改由主程序统一 `exit`，本模块不再自己退出进程。
+///
+/// `run` 是常驻推进循环，它的退出码来自 [`run_daemon`]；其余动词都是
+/// 「一次性查询/写入」，打印结果后用退出码表达成败。
+pub fn run_from_args(args: Vec<String>) -> i32 {
+    let subcommand = match parse_args_from(args) {
         Ok(subcommand) => subcommand,
         Err(message) => {
-            eprintln!("superpowers-kanban: {message}");
-            std::process::exit(2);
+            eprintln!("yi-agent kanban: {message}");
+            return 2;
         }
     };
-    // 除 run 外的子命令都是「一次性查询/写入」，打印结果后用退出码表达成败。
     let outcome = match subcommand {
-        Subcommand::Run(args) => {
-            run_daemon(args);
-            Ok(String::new())
-        }
+        Subcommand::Run(args) => return run_daemon(args),
         Subcommand::Add {
             state_dir,
             spec,
@@ -1419,10 +1433,11 @@ fn main() {
             if !message.is_empty() {
                 println!("{message}");
             }
+            0
         }
         Err(message) => {
-            eprintln!("superpowers-kanban: {message}");
-            std::process::exit(1);
+            eprintln!("yi-agent kanban: {message}");
+            1
         }
     }
 }
@@ -1444,7 +1459,7 @@ impl yi_agent_kanban_ipc::server::Dispatch for QueryDispatch {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let global = global_preferences_path().as_deref().and_then(read_layer);
-        yi_agent_kanban_runner::dispatch::dispatch_with_service(
+        crate::dispatch::dispatch_with_service(
             self.service.as_ref(),
             &self.state_dir,
             global,
@@ -1490,11 +1505,11 @@ fn start_query_server(service: Arc<BoardService>, state_dir: &std::path::Path) -
         Ok(socket) => socket,
         Err(error) => {
             // 深到回退也放不下：静默下去只会让看板 UI 显示「插件不存在」。
-            eprintln!("superpowers-kanban: query server disabled: {error}");
+            eprintln!("yi-agent kanban: query server disabled: {error}");
             return stop;
         }
     };
-    eprintln!("superpowers-kanban: query socket at {}", socket.display());
+    eprintln!("yi-agent kanban: query socket at {}", socket.display());
     let dispatch = Arc::new(QueryDispatch {
         service,
         state_dir: state_dir.to_path_buf(),
@@ -1504,9 +1519,7 @@ fn start_query_server(service: Arc<BoardService>, state_dir: &std::path::Path) -
         if let Err(error) = yi_agent_kanban_ipc::server::serve_with(&socket, dispatch, || {
             !keep_going.load(Ordering::SeqCst)
         }) {
-            eprintln!(
-                "superpowers-kanban: query server stopped: {error} (queries will be refused)"
-            );
+            eprintln!("yi-agent kanban: query server stopped: {error} (queries will be refused)");
         }
     });
     stop
@@ -1517,14 +1530,14 @@ fn start_query_server(service: Arc<BoardService>, state_dir: &std::path::Path) -
 /// 这里**不再创建会话**：宿主每 tick 问一次 `driver/next`，由插件在 `driver_step`
 /// 里认领队首卡并交出通用动作（起会话 / 追加一轮），宿主只负责执行。插件在这里
 /// 只消费 inbox 把卡排进队列、收敛已并入的分支、归档终点卡，并落盘。
-fn run_daemon(args: Args) {
+fn run_daemon(args: Args) -> i32 {
     // 受管启动的前置自检：半套上下文、空项目都拒绝，而不是拿 cwd 兜底。
     //
     // 只在 `run` 上做：一次性命令（add/list/state）缺 context 是合法的
     // standalone 用法，用户手敲命令时就该按 `--state-dir` 或 cwd 工作。
     if let Err(error) = check_managed_context() {
-        eprintln!("superpowers-kanban: {error}");
-        std::process::exit(1);
+        eprintln!("yi-agent kanban: {error}");
+        return 1;
     }
     // 先解析 daemon 地址，**再碰任何状态**。取不到地址就是配置错了，不是
     // "daemon 恰好不在"：此时建 state 目录、拿锁、开查询服务全都会留下副作用，
@@ -1534,15 +1547,15 @@ fn run_daemon(args: Args) {
     // "到底探的是哪条路径"，而不是把不可达、超时、协议不符压成一句 daemon is gone。
     let daemon = match yi_agent_kanban_ipc::client::socket_path(&args.runtime_dir) {
         Ok(socket) => {
-            eprintln!("superpowers-kanban: daemon socket at {}", socket.display());
+            eprintln!("yi-agent kanban: daemon socket at {}", socket.display());
             Arc::new(BoardDaemon::new(socket))
         }
         Err(error) => {
             eprintln!(
-                "superpowers-kanban: cannot resolve the daemon socket for runtime={}: {error}",
+                "yi-agent kanban: cannot resolve the daemon socket for runtime={}: {error}",
                 args.runtime_dir.display()
             );
-            std::process::exit(1);
+            return 1;
         }
     };
 
@@ -1551,16 +1564,15 @@ fn run_daemon(args: Args) {
     // 重试，超时即让位退出——旧的无限等待会留下永不推进也不退出的空转进程。
     // 锁必须在函数存活期间一直持有：`_lock` 绑在这里，函数结束才 drop。
     let wait = Duration::from_secs(calendar.instance_wait_secs as u64);
-    let _lock = match yi_agent_kanban_runner::single_instance::acquire_within(&args.state_dir, wait)
-    {
+    let _lock = match crate::single_instance::acquire_within(&args.state_dir, wait) {
         Some(lock) => lock,
         None => {
             eprintln!(
-                "superpowers-kanban: another instance holds the lock at {}; exiting after {}s",
+                "yi-agent kanban: another instance holds the lock at {}; exiting after {}s",
                 args.state_dir.join("plugin.lock").display(),
                 wait.as_secs()
             );
-            std::process::exit(0);
+            return 0;
         }
     };
 
@@ -1579,9 +1591,9 @@ fn run_daemon(args: Args) {
     // 合并安全检查必须在开始回答任何请求**之前**：此时还没有新合并可能被派出去。
     // 发现残留就标 uncertain 并阻塞本项目的合并，等人工确认（spec §8.3）。
     match service.recover_merge_attempt_on_startup() {
-        Ok(Some(reason)) => eprintln!("superpowers-kanban: {reason}"),
+        Ok(Some(reason)) => eprintln!("yi-agent kanban: {reason}"),
         Ok(None) => {}
-        Err(error) => eprintln!("superpowers-kanban: {error}"),
+        Err(error) => eprintln!("yi-agent kanban: {error}"),
     }
 
     // 启动迁移：只把「写着 running 但根本没有 thread id」的历史卡片收成
@@ -1597,14 +1609,17 @@ fn run_daemon(args: Args) {
     // 查询通道与推进循环互不阻塞：宿主问状态时队列照常在动。
     let _query_server = start_query_server(Arc::clone(&service), &args.state_dir);
 
-    let mut liveness = yi_agent_kanban_runner::single_instance::Liveness::default();
+    let mut liveness = crate::single_instance::Liveness::default();
     // 只打印一次的启动标记：进程测试从这里开始计失联窗口，因此它必须在
     // 迁移/查询启动之后、首次 probe 之前。初始化耗时不计入窗口。
     eprintln!(
-        "superpowers-kanban: daemon probe loop starting runtime={} socket={}",
+        "yi-agent kanban: daemon probe loop starting runtime={} socket={}",
         args.runtime_dir.display(),
         daemon.socket().display()
     );
+    // 循环体里每一条离开的路径都是 `return <code>`（受管上下文或地址解析失败
+    // 返回 1，让位与连续失联返回 0），所以它永不 `break`；`loop` 本身就是这个
+    // 函数的返回表达式，后面没有可达语句——那样写才不会有 unreachable 警告。
     loop {
         // 先探 daemon，且必须在开关判断之前：开关关闭的孤儿走 `continue` 分支，
         // 若把探测放在其后，它永远发现不了 daemon 已死，会一直占着单实例锁。
@@ -1616,7 +1631,7 @@ fn run_daemon(args: Args) {
         let should_exit = liveness.observe(result.is_ok(), 3);
         if let Err(error) = result {
             eprintln!(
-                "superpowers-kanban: daemon probe failed runtime={} socket={} misses={}/3: {}{}",
+                "yi-agent kanban: daemon probe failed runtime={} socket={} misses={}/3: {}{}",
                 args.runtime_dir.display(),
                 daemon.socket().display(),
                 liveness.misses(),
@@ -1629,7 +1644,7 @@ fn run_daemon(args: Args) {
             );
         }
         if should_exit {
-            std::process::exit(0);
+            return 0;
         }
         if !board_switch(&args.state_dir).is_enabled() {
             // 关掉开关只停止推进，绝不取消已在跑的会话。
@@ -1642,8 +1657,8 @@ fn run_daemon(args: Args) {
         // 里决定——宿主不认看板，也不调任何 `board.*` 方法。
         for outcome in service.consume_inbox(chrono::Local::now()) {
             match outcome.result {
-                Ok(()) => eprintln!("superpowers-kanban: enqueued {}", outcome.id),
-                Err(reason) => eprintln!("superpowers-kanban: rejected {} ({reason})", outcome.id),
+                Ok(()) => eprintln!("yi-agent kanban: enqueued {}", outcome.id),
+                Err(reason) => eprintln!("yi-agent kanban: rejected {} ({reason})", outcome.id),
             }
         }
 
@@ -1654,10 +1669,7 @@ fn run_daemon(args: Args) {
         // 归档：真终止态过宽限期自动隐藏；awaiting_merge/needs_you 永不自动。
         let swept = service.archive_due(chrono::Local::now());
         if !swept.is_empty() {
-            eprintln!(
-                "superpowers-kanban: archived {} finished card(s)",
-                swept.len()
-            );
+            eprintln!("yi-agent kanban: archived {} finished card(s)", swept.len());
         }
 
         std::thread::sleep(effective_interval(args.interval, &args.state_dir));
@@ -1667,11 +1679,12 @@ fn run_daemon(args: Args) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, RecoverArgs, Subcommand, command_add, command_add_merge, command_archive,
-        command_done, command_list, command_manifest, command_merge_recover, command_merge_request,
-        command_prequeued, command_promote, command_purge, command_set_switch, command_state,
-        decode_query_reply, default_state_dir, effective_interval, manifest_json, parse_subcommand,
-        resolve_default_state_dir, sweep_one_socket, sweep_stale_sockets,
+        Duration, RecoverArgs, STATE_DIR_ENV, Subcommand, command_add, command_add_merge,
+        command_archive, command_done, command_list, command_manifest, command_merge_recover,
+        command_merge_request, command_prequeued, command_promote, command_purge,
+        command_set_switch, command_state, decode_query_reply, default_state_dir,
+        effective_interval, manifest_json, parse_subcommand, resolve_default_state_dir,
+        sweep_one_socket, sweep_stale_sockets,
     };
     use std::path::PathBuf;
 
@@ -1883,12 +1896,12 @@ mod tests {
         );
         board.transition(&id, CardState::Running).unwrap();
         board.transition(&id, CardState::AwaitingMerge).unwrap();
-        yi_agent_kanban_runner::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
         (dir, project, state_dir)
     }
 
     fn card_state(state_dir: &std::path::Path, card_id: &str) -> String {
-        let board = yi_agent_kanban_runner::persist::load_board(&state_dir.join("board.json"));
+        let board = crate::persist::load_board(&state_dir.join("board.json"));
         let id = yi_agent_kanban_core::card::CardId::new(card_id);
         let card = board.get(&id).unwrap();
         format!("{:?}", card.state).to_lowercase()
@@ -1908,9 +1921,7 @@ mod tests {
     fn done_verifies_a_branch_that_is_already_merged() {
         let (dir, project, state_dir) = repo_with_awaiting_card("card-1");
         // 分支名按 slug 推导；把它建出来并合进 main → verified。
-        let slug = yi_agent_kanban_runner::worktree::slugify(
-            &yi_agent_kanban_core::card::CardId::new("card-1"),
-        );
+        let slug = crate::worktree::slugify(&yi_agent_kanban_core::card::CardId::new("card-1"));
         let branch = format!("kanban/{slug}");
         let run = |args: &[&str]| {
             assert!(
@@ -1932,9 +1943,7 @@ mod tests {
     #[test]
     fn done_flags_a_branch_that_exists_but_is_not_merged() {
         let (dir, project, state_dir) = repo_with_awaiting_card("card-1");
-        let slug = yi_agent_kanban_runner::worktree::slugify(
-            &yi_agent_kanban_core::card::CardId::new("card-1"),
-        );
+        let slug = crate::worktree::slugify(&yi_agent_kanban_core::card::CardId::new("card-1"));
         let branch = format!("kanban/{slug}");
         let run = |args: &[&str]| {
             assert!(
@@ -1996,12 +2005,10 @@ mod tests {
     /// 离线恢复必须带精确的 `action_id`，而文本 `list` 是用户唯一能看见它的地方。
     ///
     /// 回归锁：早期 `list` 只列卡片，`merge-finish` 的 waiting 文案却让用户
-    /// "see superpowers-kanban list"——照着做根本取不到这个 id。
+    /// "see yi-agent kanban list"——照着做根本取不到这个 id。
     #[test]
     fn list_prints_the_unsettled_merge_attempt_and_its_action_id() {
-        use yi_agent_kanban_runner::merge_attempt::{
-            MergeAttemptRecord, MergePhase, save as save_attempt,
-        };
+        use crate::merge_attempt::{MergeAttemptRecord, MergePhase, save as save_attempt};
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path();
 
@@ -2058,8 +2065,7 @@ mod tests {
         );
         board.transition(&id, CardState::Running).unwrap();
         board.set_thread_id(&id, "thread-1".into()).unwrap();
-        yi_agent_kanban_runner::persist::save_board(&dir.path().join("board.json"), &board)
-            .unwrap();
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
         // 旧格式文件：没有任何新字段。
         std::fs::write(
             dir.path().join("observations.json"),
@@ -2097,22 +2103,21 @@ mod tests {
         );
         board.transition(&id, CardState::Running).unwrap();
         board.set_thread_id(&id, "thread-1".into()).unwrap();
-        yi_agent_kanban_runner::persist::save_board(&dir.path().join("board.json"), &board)
-            .unwrap();
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
 
         let now = chrono::Local::now();
-        let mut observations = yi_agent_kanban_runner::observation::ObservationFile::default();
+        let mut observations = crate::observation::ObservationFile::default();
         // 完整快照里没有它 = 当前宿主明确没加载。
         observations.threads.insert(
             "thread-1".to_string(),
-            yi_agent_kanban_runner::observation::Observation {
+            crate::observation::Observation {
                 alive: false,
                 last_seen_alive_at: None,
                 session_observation: Some("not_loaded".to_string()),
                 observed_at: Some(now.to_rfc3339()),
             },
         );
-        yi_agent_kanban_runner::observation::save(dir.path(), &observations).unwrap();
+        crate::observation::save(dir.path(), &observations).unwrap();
 
         let text = command_list(dir.path(), false).unwrap();
         assert!(text.contains("[stale]"), "{text}");
@@ -2138,12 +2143,11 @@ mod tests {
         );
         board.transition(&id, CardState::Running).unwrap();
         board.set_thread_id(&id, "thread-1".into()).unwrap();
-        yi_agent_kanban_runner::persist::save_board(&dir.path().join("board.json"), &board)
-            .unwrap();
+        crate::persist::save_board(&dir.path().join("board.json"), &board).unwrap();
 
-        let mut observations = yi_agent_kanban_runner::observation::ObservationFile::default();
+        let mut observations = crate::observation::ObservationFile::default();
         observations.observe("thread-1", true, chrono::Local::now());
-        yi_agent_kanban_runner::observation::save(dir.path(), &observations).unwrap();
+        crate::observation::save(dir.path(), &observations).unwrap();
 
         let text = command_list(dir.path(), false).unwrap();
         assert!(!text.contains("[stale]"), "{text}");
@@ -2167,14 +2171,14 @@ mod tests {
         );
         board.transition(&id, CardState::Running).unwrap();
         board.set_thread_id(&id, "thread-1".into()).unwrap();
-        yi_agent_kanban_runner::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
 
         // 还没观测过 ≠ 已经死了：不报警。
         assert!(!command_list(state_dir, false).unwrap().contains("[stale]"));
 
-        let mut observations = yi_agent_kanban_runner::observation::ObservationFile::default();
+        let mut observations = crate::observation::ObservationFile::default();
         observations.observe("thread-1", false, chrono::Local::now());
-        yi_agent_kanban_runner::observation::save(state_dir, &observations).unwrap();
+        crate::observation::save(state_dir, &observations).unwrap();
         let listing = command_list(state_dir, false).unwrap();
         assert!(listing.contains("[stale]"), "{listing}");
         assert_eq!(card_state(state_dir, "card-1"), "running", "观测不是迁移");
@@ -2505,7 +2509,7 @@ mod tests {
         board
             .transition(&id, yi_agent_kanban_core::card::CardState::AwaitingMerge)
             .unwrap();
-        yi_agent_kanban_runner::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
 
         let out = command_merge_request(state_dir, "card-1").expect("enqueue succeeds");
         assert!(out.starts_with("queued"), "{out}");
@@ -2517,7 +2521,7 @@ mod tests {
         // 重复调用是幂等的：仍在队里，不打错误、不重复入队。
         let again = command_merge_request(state_dir, "card-1").expect("idempotent");
         assert!(again.starts_with("queued"), "{again}");
-        let saved = yi_agent_kanban_runner::persist::read_board(state_dir);
+        let saved = crate::persist::read_board(state_dir);
         let card = saved.get(&id).expect("card survives");
         assert_eq!(
             card.state,
@@ -2640,12 +2644,12 @@ mod tests {
                 chrono::Local::now(),
             );
         }
-        yi_agent_kanban_runner::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
 
         let a_dir = state_dir.clone();
         let b_dir = state_dir.clone();
         let a = std::thread::spawn(move || {
-            yi_agent_kanban_runner::persist::with_board(&a_dir, |board| {
+            crate::persist::with_board(&a_dir, |board| {
                 board
                     .transition(
                         &CardId::new("a"),
@@ -2655,7 +2659,7 @@ mod tests {
             })
         });
         let b = std::thread::spawn(move || {
-            yi_agent_kanban_runner::persist::with_board(&b_dir, |board| {
+            crate::persist::with_board(&b_dir, |board| {
                 board
                     .transition(
                         &CardId::new("b"),
@@ -2667,7 +2671,7 @@ mod tests {
         a.join().unwrap().unwrap();
         b.join().unwrap().unwrap();
 
-        let final_board = yi_agent_kanban_runner::persist::read_board(&state_dir);
+        let final_board = crate::persist::read_board(&state_dir);
         assert_eq!(
             final_board.get(&CardId::new("a")).unwrap().state,
             yi_agent_kanban_core::card::CardState::Running,
@@ -2722,6 +2726,40 @@ mod tests {
         // 直接对 live 路径调一次（绕过 state_dir 推导），确认活 socket 不被删。
         sweep_one_socket(&live);
         assert!(live.exists(), "有活实例应答的 socket 绝不删");
+    }
+
+    /// 库入口的退出码契约：主程序把 `run_from_args` 的返回值原样交给
+    /// `std::process::exit`，所以「无参 / `--help` / `-h` 打印 USAGE 并返回 2」
+    /// 必须在这里就成立——它没有自己的 `main` 可以兜底了。
+    ///
+    /// 返回值由 `run_from_args` 断言；「打印什么」断言在 `parse_args_from` 的
+    /// `Err` 载荷上——`run_from_args` 正是把这段文本 `eprintln!` 出去再返回 2，
+    /// 只断言退出码会漏掉「不再打印用法」的回归。
+    #[test]
+    fn the_library_entry_point_prints_usage_and_returns_two() {
+        // `default_state_dir()` 会读进程环境，与其它改环境的用例串行。
+        let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 无参：载荷就是 USAGE 本身。
+        assert_eq!(
+            super::parse_args_from(Vec::<String>::new()).unwrap_err(),
+            super::USAGE,
+            "no args must print exactly the usage banner"
+        );
+
+        // `--help` / `-h` 不是 help arm，走的是 unknown-subcommand，载荷里带 USAGE。
+        for token in ["--help", "-h"] {
+            let message = super::parse_args_from(vec![token.to_string()]).unwrap_err();
+            assert!(
+                message.contains(super::USAGE),
+                "{token} must still print the usage banner, got: {message}"
+            );
+        }
+
+        // 三条路径的退出码都必须是 2（用法错误）。
+        for tokens in [vec![], vec!["--help".to_string()], vec!["-h".to_string()]] {
+            assert_eq!(super::run_from_args(tokens), 2, "usage must exit 2");
+        }
     }
 
     #[test]
@@ -2822,7 +2860,7 @@ mod tests {
             None,
             chrono::Local::now(),
         );
-        yi_agent_kanban_runner::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
         let spec = dir.path().join("a.spec.md");
         let plan = dir.path().join("a.plan.md");
         std::fs::write(&spec, "# spec").unwrap();
@@ -2868,7 +2906,7 @@ mod tests {
         board
             .transition(&CardId::new("idea"), CardState::Running)
             .unwrap();
-        yi_agent_kanban_runner::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
         let spec = dir.path().join("a.spec.md");
         let plan = dir.path().join("a.plan.md");
         std::fs::write(&spec, "# spec").unwrap();
@@ -3000,6 +3038,11 @@ mod tests {
         let _home = EnvVarGuard::unset("YI_AGENT_HOME");
         let _host = EnvVarGuard::unset("YI_AGENT_PLUGIN_INSTANCE");
         let _binding = EnvVarGuard::unset("YI_AGENT_PLUGIN_BINDING");
+        // 本用例要证明的是「什么都没设时按 cwd 走」。`SUPERPOWERS_KANBAN_STATE_DIR`
+        // 在 cwd 之前生效（见 `resolve_default_state_dir`），而看板 worker 拉起的
+        // 测试进程本身就带着它——不清掉的话，「按 cwd 定位」这个结论永远测不到，
+        // 换了宿主注入就会失败。
+        let _state_dir = EnvVarGuard::unset(STATE_DIR_ENV);
         let _cwd = SetCurrentDir::new(dir.path());
 
         // macOS 的 `/var` 是指向 `/private/var` 的软链：`current_dir` 返回规范化
@@ -3095,6 +3138,15 @@ mod tests {
             std::path::Path::new(command).is_absolute(),
             "a bare name would be resolved against the daemon's PATH, not the user's: {command}"
         );
+
+        // 清单拉起的必须是 `yi-agent kanban run ...`：少了 `kanban` 那个词，
+        // supervisor 会把 `run` 交给主程序，而主程序没有这个子命令。
+        let args = value["args"].as_array().expect("args array");
+        assert_eq!(
+            args[0], "kanban",
+            "the manifest must invoke the kanban subcommand"
+        );
+        assert_eq!(args[1], "run", "and then the daemon verb");
     }
 
     /// 自述清单与随包分发的参考文件不得漂移。
@@ -3105,7 +3157,7 @@ mod tests {
     fn the_self_described_manifest_matches_the_shipped_reference() {
         let shipped = include_str!("../../../kanban/supervisors/superpowers-kanban.json");
         let shipped: serde_json::Value = serde_json::from_str(shipped).unwrap();
-        let described = manifest_json(std::path::Path::new("/abs/superpowers-kanban"));
+        let described = manifest_json(std::path::Path::new("/abs/yi-agent"));
 
         let mut shipped = shipped.as_object().unwrap().clone();
         let mut described = described.as_object().unwrap().clone();
@@ -3140,12 +3192,13 @@ mod tests {
     ///
     /// 这个测试是回归锁：新增/改名一个动词却忘了改 SKILL.md 时，模型会拿着
     /// 过时的命令面去调（或者干脆不知道新能力），而这在运行期完全静默。
-    const SKILL: &str = include_str!("../../../kanban/skills/superpowers-kanban/SKILL.md");
+    const SKILL: &str =
+        include_str!("../../yi-agent-skills/src/assets/superpowers-kanban/SKILL.md");
 
     /// CLI 的全部动词，**从 `USAGE` 里读**，不另维护一份清单——否则这张表本身
     /// 就会成为下一个漂移点。
     fn usage_verbs() -> Vec<String> {
-        let inside = crate::USAGE
+        let inside = crate::cli::USAGE
             .split_once('<')
             .and_then(|(_, rest)| rest.split_once('>'))
             .map(|(inside, _)| inside)
@@ -3158,7 +3211,7 @@ mod tests {
         let verbs = usage_verbs();
         assert!(verbs.len() > 10, "sanity: parsed verbs = {verbs:?}");
         for verb in verbs {
-            let call = format!("superpowers-kanban {verb}");
+            let call = format!("yi-agent kanban {verb}");
             assert!(
                 SKILL.contains(&call),
                 "SKILL.md never shows `{call}`: the model cannot use what it cannot read"
@@ -3175,15 +3228,15 @@ mod tests {
 
     #[test]
     fn the_release_docs_list_exactly_the_cli_verbs() {
-        let inside = crate::USAGE
+        let inside = crate::cli::USAGE
             .split_once('<')
             .and_then(|(_, rest)| rest.split_once('>'))
             .map(|(inside, _)| inside)
             .expect("USAGE must list the verbs between < and >");
         for (name, doc) in [("README.md", README), ("INSTALL.md", INSTALL)] {
             assert!(
-                doc.contains(&format!("superpowers-kanban <{inside}>")),
-                "{name} must show the full verb list `superpowers-kanban <{inside}>`"
+                doc.contains(&format!("yi-agent kanban <{inside}>")),
+                "{name} must show the full verb list `yi-agent kanban <{inside}>`"
             );
         }
     }
@@ -3351,7 +3404,7 @@ mod tests {
         let worktree = dir.path().join("repo/.worktrees/kanban/card-1");
         std::fs::create_dir_all(&worktree).unwrap();
 
-        yi_agent_kanban_runner::persist::with_board(&main_state_dir, |board| {
+        crate::persist::with_board(&main_state_dir, |board| {
             let id = yi_agent_kanban_core::card::CardId::new("card-1");
             board.enqueue(
                 id.clone(),
@@ -3396,7 +3449,7 @@ mod tests {
         .unwrap();
         assert_eq!(out, "card-1 -> awaiting_merge");
 
-        let board = yi_agent_kanban_runner::persist::load_board(&main_state_dir.join("board.json"));
+        let board = crate::persist::load_board(&main_state_dir.join("board.json"));
         assert_eq!(
             board
                 .get(&yi_agent_kanban_core::card::CardId::new("card-1"))

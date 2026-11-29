@@ -15,11 +15,12 @@ description: "Use when the user works with the Superpowers kanban board instead 
   这一轮送回这张卡的开发会话**（同一个会话、同一段上下文），不是另起一个会话；
 - **收尾**——合并已落地后 `done` 登记，`archive` / `purge` 隐藏或删除。
 
-看板是一个独立插件：装了就可用，卸了就消失。
+看板现在是 `yi-agent` 自带的能力：命令行是 `yi-agent kanban <verb>`，本 skill 也随
+`yi-agent` 自动释放，装好宿主就可用，没有单独要装的第二个二进制。
 
 ## 你的职责边界
 
-**只操作看板，不写上游产物。** 本 skill 的唯一动作是调用 `superpowers-kanban` 二进制。
+**只操作看板，不写上游产物。** 本 skill 的唯一动作是调用 `yi-agent kanban` 子命令。
 
 - **不要**生成、修改或"顺手补全" spec 或 plan。
 - **不要**替用户决定两条需求该不该合并成一张卡。合并与否由用户在界面上决定；
@@ -39,9 +40,9 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 
 ## 命令怎么被调起来：受管入口优先
 
-**卡片会话里不要自己拼 `superpowers-kanban` 的绝对路径。** 宿主会给会话注入一个
-受管入口：它按绑定的项目、版本代次和原样参数数组启动插件，不依赖用户 `PATH`，也不
-修改全机 `PATH`。你只管照本文件的动词调用；定位二进制是宿主的事。
+**卡片会话里不要自己拼 `yi-agent` 的绝对路径。** 宿主会给会话注入一个
+受管入口：它按绑定的项目、版本代次和原样参数数组启动看板子命令，不依赖用户 `PATH`，
+也不修改全机 `PATH`。你只管照本文件的动词调用；定位二进制是宿主的事。
 
 受管入口会同时注入三个环境变量，它们决定"我在哪个项目的看板上说话"：
 
@@ -59,7 +60,7 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 | `SUPERPOWERS_KANBAN_CARD` | 当前卡片 id，`state --self` 用它 |
 | `SUPERPOWERS_KANBAN_STATE_DIR` | 本卡所属**主仓库**看板的绝对状态目录 |
 
-于是你在 `.worktrees/kanban/<卡号>` 里直接跑 `superpowers-kanban state --self <state>`、
+于是你在 `.worktrees/kanban/<卡号>` 里直接跑 `yi-agent kanban state --self <state>`、
 `list`、`merge-request` 等命令，会自动命中主仓库看板，**不会**落到一块不存在的空看板。
 插件平台下线后宿主不再注入 `YI_AGENT_PLUGIN_BINDING`，`SUPERPOWERS_KANBAN_STATE_DIR`
 就是补位的那一层；绑定仍然存在时它照样生效（受管绑定优先于该变量，见 §0）。
@@ -91,27 +92,27 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 
 ## 命令全景（唯一动作面）
 
-`superpowers-kanban <verb>`；下表的动词就是全部能力，没有表外的隐藏命令。
+`yi-agent kanban <verb>`；下表的动词就是全部能力，没有表外的隐藏命令。
 
 | 动词 | 作用 | 何时用 |
 |---|---|---|
-| `superpowers-kanban add <spec> <plan>` | 投递一张正式排队卡 | 两份文件已存在 |
-| `superpowers-kanban add-prequeued <title>` | 投递一张预排队卡 | 需求定了、文件没写 |
-| `superpowers-kanban promote <id> <spec> <plan> [--title <t>]` | 预排队卡提升为正式排队 | 文件补齐后 |
-| `superpowers-kanban add-merge <source> [--base <ref>]` | 为**没有实现卡**的分支投一张合并卡 | 手工建的分支要合 |
-| `superpowers-kanban state <id> <state> [--detail <t>]` | **声明卡片状态**（见 §4） | 结束回合 / 等人决策 / 完成时 |
-| `superpowers-kanban state --self <state> [--detail <t>]` | 同上，卡号取环境变量 | 卡片会话里最常用 |
-| `superpowers-kanban merge-request <id>` | 把 `awaiting_merge` 的卡**排进**合并队列 | 用户确认要合并时 |
-| `superpowers-kanban merge-finish <id>` | 释放合并名额（不判成败） | 会话外手工合并收尾；队列推进的回合由 daemon 自己回收 |
-| `superpowers-kanban merge-cancel <id>` | 退出合并队列（仅在 `merge_queued`） | 用户反悔不想合了 |
-| `superpowers-kanban done <id>` | 把 `awaiting_merge` 的卡结算为 `done` | 等价于 `state <id> done`，保留兼容 |
-| `superpowers-kanban archive <id>｜--all-terminal` | 归档（隐藏，保留） | 想让卡从看板上消失 |
-| `superpowers-kanban purge <id>｜--all-archived` | 真删（**仅限已归档**） | 连记录也不要了 |
-| `superpowers-kanban list [--all]` | 查队列与状态 | 用户问"队列里有什么/跑到哪了" |
-| `superpowers-kanban on` / `superpowers-kanban off` | 写**项目层**推进开关 | 开始/停止推进队列 |
-| `superpowers-kanban workdir` | 报告状态目录对应的项目根 | 不确定 `--state-dir` 指向哪 |
-| `superpowers-kanban manifest` | 打印本插件的 supervisor 清单 | 宿主 `plugin/install` 用；**不要**手调 |
-| `superpowers-kanban run` | 推进循环 | 由监督器拉起；**不要**手调 |
+| `yi-agent kanban add <spec> <plan>` | 投递一张正式排队卡 | 两份文件已存在 |
+| `yi-agent kanban add-prequeued <title>` | 投递一张预排队卡 | 需求定了、文件没写 |
+| `yi-agent kanban promote <id> <spec> <plan> [--title <t>]` | 预排队卡提升为正式排队 | 文件补齐后 |
+| `yi-agent kanban add-merge <source> [--base <ref>]` | 为**没有实现卡**的分支投一张合并卡 | 手工建的分支要合 |
+| `yi-agent kanban state <id> <state> [--detail <t>]` | **声明卡片状态**（见 §4） | 结束回合 / 等人决策 / 完成时 |
+| `yi-agent kanban state --self <state> [--detail <t>]` | 同上，卡号取环境变量 | 卡片会话里最常用 |
+| `yi-agent kanban merge-request <id>` | 把 `awaiting_merge` 的卡**排进**合并队列 | 用户确认要合并时 |
+| `yi-agent kanban merge-finish <id>` | 释放合并名额（不判成败） | 会话外手工合并收尾；队列推进的回合由 daemon 自己回收 |
+| `yi-agent kanban merge-cancel <id>` | 退出合并队列（仅在 `merge_queued`） | 用户反悔不想合了 |
+| `yi-agent kanban done <id>` | 把 `awaiting_merge` 的卡结算为 `done` | 等价于 `state <id> done`，保留兼容 |
+| `yi-agent kanban archive <id>｜--all-terminal` | 归档（隐藏，保留） | 想让卡从看板上消失 |
+| `yi-agent kanban purge <id>｜--all-archived` | 真删（**仅限已归档**） | 连记录也不要了 |
+| `yi-agent kanban list [--all]` | 查队列与状态 | 用户问"队列里有什么/跑到哪了" |
+| `yi-agent kanban on` / `yi-agent kanban off` | 写**项目层**推进开关 | 开始/停止推进队列 |
+| `yi-agent kanban workdir` | 报告状态目录对应的项目根 | 不确定 `--state-dir` 指向哪 |
+| `yi-agent kanban manifest` | 打印本插件的 supervisor 清单 | 宿主 `plugin/install` 用；**不要**手调 |
+| `yi-agent kanban run` | 推进循环 | 由监督器拉起；**不要**手调 |
 
 ## 触发时机
 
@@ -145,14 +146,14 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 - **受管但绑定残缺**（宿主启动脚本改了、插件没跟上）：插件**拒绝启动**并指出缺哪
   一项。这是故意的——猜一个项目会让写入落到错的地方，不要自己补环境变量猜项目。
 
-判断自己属于哪种：`superpowers-kanban workdir` 会打印当前状态目录对应的项目根。
+判断自己属于哪种：`yi-agent kanban workdir` 会打印当前状态目录对应的项目根。
 若它打出的路径长在 `.worktrees/` 下，说明你在没有绑定的 shell 里裸跑了命令——
 先 `cd` 回项目根，别在那儿继续写。
 
 不确定某个状态目录对应哪个项目时：
 
 ```bash
-superpowers-kanban workdir --state-dir <dir>
+yi-agent kanban workdir --state-dir <dir>
 ```
 
 ### 1. 确认两份文件
@@ -171,7 +172,7 @@ test -f <spec> && test -f <plan> && echo ok
 在**项目根目录**下执行：
 
 ```bash
-superpowers-kanban add <spec> <plan>
+yi-agent kanban add <spec> <plan>
 ```
 
 成功时打印：
@@ -187,7 +188,7 @@ delivered <card-id> to <项目根>/.yi-agent/superpowers-kanban/inbox
 跨项目或状态目录不在默认位置时，显式指定：
 
 ```bash
-superpowers-kanban add <spec> <plan> --state-dir <dir>
+yi-agent kanban add <spec> <plan> --state-dir <dir>
 ```
 
 `add` **立刻**校验两份文件；校验失败会打印原因并以非零退出码结束。
@@ -198,7 +199,7 @@ superpowers-kanban add <spec> <plan> --state-dir <dir>
 需求已定、两份文件还没写时，先记一张预排队卡：
 
 ```bash
-superpowers-kanban add-prequeued "<需求标题>"
+yi-agent kanban add-prequeued "<需求标题>"
 ```
 
 成功时打印投递的 `<card-id>`（由标题派生，可在桌面最左 `PRE-QUEUED` 列 / `list` 里
@@ -210,7 +211,7 @@ superpowers-kanban add-prequeued "<需求标题>"
 之后设计写完、`<spec>` 与 `<plan>` 落盘，再提升为正式排队卡：
 
 ```bash
-superpowers-kanban promote <card-id> <spec> <plan> [--title "<新标题>"]
+yi-agent kanban promote <card-id> <spec> <plan> [--title "<新标题>"]
 ```
 
 - 提升**不重算 id**（从预排队到 done 始终是同一张卡），并把卡重排到队尾；给了
@@ -226,7 +227,7 @@ superpowers-kanban promote <card-id> <spec> <plan> [--title "<新标题>"]
 1. **用户确认要合并时，把卡排进队列**：
 
    ```bash
-   superpowers-kanban merge-request <card-id>
+   yi-agent kanban merge-request <card-id>
    ```
 
    只有卡处于 `awaiting_merge`（你上一轮跑完计划的产物）才排得进去。
@@ -246,7 +247,7 @@ superpowers-kanban promote <card-id> <spec> <plan> [--title "<新标题>"]
 2. **用户反悔时退队**：
 
    ```bash
-   superpowers-kanban merge-cancel <card-id>
+   yi-agent kanban merge-cancel <card-id>
    ```
 
    只在 `merge_queued` 上成立，退回 `awaiting_merge`。卡已经排到队、合并回合
@@ -272,7 +273,7 @@ superpowers-kanban promote <card-id> <spec> <plan> [--title "<新标题>"]
 需要为一个**没有实现卡**的分支（例如手工建的分支）单独立卡时：
 
 ```bash
-superpowers-kanban add-merge <source> [--base <ref>] [--state-dir <dir>]
+yi-agent kanban add-merge <source> [--base <ref>] [--state-dir <dir>]
 ```
 
 - `--base` 缺省取仓库默认分支（`origin/HEAD`，退化到 `main`）。命令**立刻**校验 refs 与
@@ -288,12 +289,12 @@ superpowers-kanban add-merge <source> [--base <ref>] [--state-dir <dir>]
 由你声明——结束回合前、需要用户决策时、完成时：
 
 ```bash
-superpowers-kanban state --self <state> [--detail "<原因>"]
+yi-agent kanban state --self <state> [--detail "<原因>"]
 ```
 
 **特别强调 `awaiting_merge`：看板无法自动检测"计划已经实现完、验证完、可以验收了"。
 这只能由你判断并主动写。** 计划跑完并验证通过后、结束回合回复用户之前，**必须**执行
-`superpowers-kanban state --self awaiting_merge`——否则卡片会一直停在 `running`，
+`yi-agent kanban state --self awaiting_merge`——否则卡片会一直停在 `running`，
 用户看不到"可以验收"的提示，这张卡就卡死了。
 
 | 情境 | `<state>` |
@@ -322,7 +323,7 @@ superpowers-kanban state --self <state> [--detail "<原因>"]
   目录，不依赖 `--self`：
 
   ```bash
-  superpowers-kanban state <card-id> <state> --state-dir <主仓库>/.yi-agent/superpowers-kanban
+  yi-agent kanban state <card-id> <state> --state-dir <主仓库>/.yi-agent/superpowers-kanban
   ```
 
   卡号与主仓库看板目录通常也能从环境变量读到（`$SUPERPOWERS_KANBAN_CARD`、
@@ -336,8 +337,8 @@ superpowers-kanban state --self <state> [--detail "<原因>"]
 ### 3. 确认状态
 
 ```bash
-superpowers-kanban list        # 默认不列归档卡
-superpowers-kanban list --all  # 连归档卡一起列（行尾标 [archived]）
+yi-agent kanban list        # 默认不列归档卡
+yi-agent kanban list --all  # 连归档卡一起列（行尾标 [archived]）
 ```
 
 `list` 的输出有三种行：
@@ -366,9 +367,9 @@ superpowers-kanban list --all  # 连归档卡一起列（行尾标 [archived]）
 
 | 用户说 | 命令 | 前提 |
 |---|---|---|
-| "我合并了 / 更新看板进度" | `superpowers-kanban done <id>` | 卡在 `awaiting_merge` |
-| "从看板上隐藏它" | `superpowers-kanban archive <id>`（或 `archive --all-terminal`） | 卡不是活跃态 |
-| "彻底删掉这条记录" | `superpowers-kanban purge <id>`（或 `purge --all-archived`） | 卡**已归档** |
+| "我合并了 / 更新看板进度" | `yi-agent kanban done <id>` | 卡在 `awaiting_merge` |
+| "从看板上隐藏它" | `yi-agent kanban archive <id>`（或 `archive --all-terminal`） | 卡不是活跃态 |
+| "彻底删掉这条记录" | `yi-agent kanban purge <id>`（或 `purge --all-archived`） | 卡**已归档** |
 
 - `done` 会核对推导出的 `kanban/<slug>` 分支是否已并入默认分支，打印
   `card <id> -> done (verified|branch-missing|not-merged); auto-archives in 24h`，
@@ -387,8 +388,8 @@ superpowers-kanban list --all  # 连归档卡一起列（行尾标 [archived]）
 看板的推进由开关控制（项目层覆盖全局层，默认关闭）：
 
 ```bash
-superpowers-kanban on      # 开始推进队列
-superpowers-kanban off     # 停止推进（已在跑的会话不会被取消）
+yi-agent kanban on      # 开始推进队列
+yi-agent kanban off     # 停止推进（已在跑的会话不会被取消）
 ```
 
 `on`/`off` 只写**项目层**（`<项目根>/.yi-agent/preferences.json`），打印
@@ -421,8 +422,8 @@ superpowers-kanban off     # 停止推进（已在跑的会话不会被取消）
 
 | 现象 | 含义 | 你怎么做 |
 |---|---|---|
-| `superpowers-kanban: command not found` | 插件没装 | 按插件的 `INSTALL.md` 装，或告诉用户未安装 |
-| `usage: superpowers-kanban …` 且退出码 2 | 子命令缺失或拼错 | 对照 §命令全景，不要猜 |
+| `yi-agent kanban: command not found` 或 `error: unrecognized subcommand 'kanban'` | `yi-agent` 太旧，还不含看板子命令 | 升级 `yi-agent` 到内置看板的版本；它不是单独的插件，无法单独安装 |
+| `usage: yi-agent kanban …` 且退出码 2 | 子命令缺失或拼错 | 对照 §命令全景，不要猜 |
 | `spec file does not exist: …` / `plan file does not exist: …` | 路径不对 | 把路径回给用户确认，不要猜 |
 | `spec and plan must be different files` | 传了同一份文件 | 让用户给出一对文件 |
 | `unknown card: <id>` | 卡还没被 tick 建出来，或 id 打错 | 先 `list` 确认；预排队卡需等下一次 tick |
@@ -455,19 +456,25 @@ superpowers-kanban off     # 停止推进（已在跑的会话不会被取消）
 
 ## 安装与升级
 
-安装由三块组成（二进制、本 skill、supervisor 清单），完整步骤与每步的预期输出见
-`INSTALL.md`。两条容易踩的线：
+看板 CLI 与本 skill 都随 `yi-agent` 一起发布：**没有第二个二进制要单独装，也没有
+skill 要手工复制**。所谓"安装"只剩每个项目添加一次（写 supervisor 清单），完整步骤
+与每步的预期输出见 `INSTALL.md`。三条容易踩的线：
 
-- **新装**：宿主通用 `plugin/install` 会让插件自己报清单
-  （`superpowers-kanban manifest`），落盘并打开开关；daemon 每 500ms 对账，
-  新装无需重启。全新目录也可以先用 TUI `/superpowers-kanban create` 建盘。
-- **升级**：`install` 覆盖二进制后，已经在跑的 `run` 进程仍持有**旧 inode**，
-  会继续用旧代码——表现为投递被静默拒绝、卡片不出现。必须让 `run` 退出一次
-  （`pkill -f "superpowers-kanban run"`，监督器会拉起新进程），再核对 inode 一致。
-  **skill 本体也要重新复制**到 `~/.yi-agent/skills/superpowers-kanban/SKILL.md`，
-  且新会话才生效；旧的已开会话不会重新扫描。
+- **新装**：宿主对该项目执行添加（`kanban/add`）时，app-server 在进程内
+  生成并落盘监督清单（`ensure_supervisor_manifest`，不再 shell 调
+  `yi-agent kanban manifest`），同时打开开关；daemon 按日历 `interval_secs`
+  对账（默认 10s），新装无需重启。
+- **升级**：换掉 `yi-agent` 之后，已经在跑的 `yi-agent kanban run` 进程仍持有
+  **旧 inode**，会继续用旧代码——表现为投递被静默拒绝、卡片不出现。必须让 `run`
+  退出一次（`pkill -f "yi-agent kanban run"`，监督器会拉起新进程），再核对 inode 一致。
+- **skill 无需手工同步**：每次启动都会把内置的 `superpowers-kanban/SKILL.md`
+  按内容哈希释放到系统 skill 目录。**同名两条都会被列出，用户层那条排在
+  前面**——若 `~/.yi-agent/skills/superpowers-kanban/SKILL.md` 还在（历史手工
+  复制的那个，命令行面还停在 `superpowers-kanban <verb>`），模型容易选到旧的，
+  删掉它让内置版生效。skill 只对**新开会话**生效，已开的旧会话不会重新扫描。
 
 ## 卸载
 
-看板是可卸载的。用户说"不要这个看板了"时，走 `INSTALL.md` 的卸载章节，
-**三块都删**（清单、skill、二进制），不要留下半装状态（二进制在、skill 没了，或反过来）。
+看板是可卸载的，但只剩**一个项目级动作**：删掉该项目的 supervisor 清单并关掉开关
+（`INSTALL.md` 的卸载章节）。CLI 与 skill 是 `yi-agent` 的一部分，随宿主存在，不单独
+卸载，也不该手工删系统 skill 目录里的副本——下次启动它会再被释放回来。

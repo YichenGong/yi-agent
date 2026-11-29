@@ -102,7 +102,7 @@ Kanban {
     - 调用 `ensure_supervisor_manifest(project, &current_exe)`：内容已一致则跳过，仍指向旧 `superpowers-kanban` 或旧 `yi-agent` 路径则原地写回新清单；
     - 写入失败只记 `tracing::warn!`，不阻断 `app-server` 启动。
   - **对运行中卡片的保护**：更新清单不会强杀正在运行的旧 `superpowers-kanban run` 进程（supervisor 的 `ensure_running` 检测到 `query_socket` 仍在应答时不会重复拉起）；待旧进程自然退出或重启后，supervisor 即按新清单拉起 `yi-agent kanban run`。
-- **关于 `yi-agent-supervisors::refresh`**：经核查，`refresh_from_plugins*` 在生产代码中已无调用方（仅保留在 `yi-agent-supervisors` 自身测试中），因此清单 `command` 变为 `yi-agent` 不会触发 `yi-agent manifest` 协议冲突。
+- **关于 `yi-agent-supervisors::refresh`**：`refresh_from_plugins*` 在生产代码中已无调用方（仅保留在 `yi-agent-supervisors` 自身测试中），**但 `refresh_and_log_with_budget` 仍由 `yi-agent-runtime/src/supervise.rs:221` 在每次 daemon `serve` 时调用**（`serve` 有生产调用方：`yi-agent/src/main.rs`、`managed_runtime.rs`）。它会对每个清单执行 `<command> manifest` 并把输出写回清单，因此必须确认它不会把新清单改回旧形态：清单 `command` 变成 `yi-agent` 后，`yi-agent manifest` 是未知子命令（clap 退出 2），`describe` 失败 → `RefreshOutcome::Skipped`，在 `write_atomic` 之前返回，清单不被覆盖。结论不变（不会触发协议冲突），但依据是「describe 失败即跳过」而非「无调用方」。⚠️ 残留风险：若某项目清单仍指向**仍安装着**的旧 `superpowers-kanban` 二进制，`refresh` 会成功 describe 并把它按旧形态重写，直到下次 App 启动由 `upgrade_added_manifests` 再改回来——这也是 `scripts/rebuild.sh` 删除旧二进制前必须检查监督清单的原因。
 
 ### 3.5 Prompt、错误提示与文档同步
 

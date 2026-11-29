@@ -62,7 +62,7 @@ impl CardState {
 
     /// 状态迁移合法性。
     ///
-    /// 写状态的是**模型**（`superpowers-kanban state`），它有上下文；整张迁移表
+    /// 写状态的是**模型**（`yi-agent kanban state`），它有上下文；整张迁移表
     /// 只会在正当场景上挡住它（历史上就有「卡还在 queued 但活儿已经做完」）。
     /// 唯一保留的规则是**终态不可复活**：那是一条承诺，复活它等于让看板撒谎。
     pub fn can_transition_to(self, next: CardState) -> bool {

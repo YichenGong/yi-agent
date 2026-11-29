@@ -860,7 +860,7 @@ impl BoardService {
                 // worktree 建不出来时 `next_launch` 已经把卡记为 `failed`，所以
                 // 这只是「本拍没有动作」，**不是**查询失败——回报的账已经记完，
                 // 返回 Err 会诱使宿主重发那批回报。
-                eprintln!("superpowers-kanban: launch failed: {error}");
+                eprintln!("yi-agent kanban: launch failed: {error}");
                 Ok(None)
             }
         }
@@ -892,7 +892,7 @@ impl BoardService {
             // 推进的卡，下一拍的对账会重新看到它。
             if let Err(error) = self.apply_result(&pending, result) {
                 eprintln!(
-                    "superpowers-kanban: could not apply result for {}: {error}",
+                    "yi-agent kanban: could not apply result for {}: {error}",
                     pending.card_id
                 );
             }
@@ -910,7 +910,7 @@ impl BoardService {
                 // 但它不在宿主的 `threads` 里，谁也对不上）。
                 None => {
                     eprintln!(
-                        "superpowers-kanban: launch of {} reported ok without a thread_id",
+                        "yi-agent kanban: launch of {} reported ok without a thread_id",
                         pending.card_id
                     );
                     Ok(())
@@ -971,7 +971,7 @@ impl BoardService {
                 // 会话确实起了，但它不在宿主的 `threads` 里，谁也对不上。留一条
                 // `Pending` 会让放门判据永远等不到，只能交人工。
                 eprintln!(
-                    "superpowers-kanban: merge launch of {} reported ok without a thread_id",
+                    "yi-agent kanban: merge launch of {} reported ok without a thread_id",
                     pending.card_id
                 );
                 if let Some(current) = matching {
@@ -1041,7 +1041,7 @@ impl BoardService {
             || current.thread_id.as_deref() != Some(ledger.thread_id.as_str())
         {
             eprintln!(
-                "superpowers-kanban: ignoring a result for {} that does not match the \
+                "yi-agent kanban: ignoring a result for {} that does not match the \
                  merge attempt on record",
                 ledger.action_id
             );
@@ -1180,7 +1180,7 @@ impl BoardService {
         };
         crate::merge_attempt::save(&self.state_dir, &uncertain)?;
         eprintln!(
-            "superpowers-kanban: merge attempt {} is uncertain: {reason}",
+            "yi-agent kanban: merge attempt {} is uncertain: {reason}",
             current.action_id
         );
         Ok(())
@@ -1194,7 +1194,7 @@ impl BoardService {
         let cleared = crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id);
         if let Err(error) = cleared {
             // 清不掉:安全门仍在,这是**正确**的保守结局,但必须让人看见。
-            eprintln!("superpowers-kanban: {error}");
+            eprintln!("yi-agent kanban: {error}");
         }
         let mut inner = self.lock();
         inner.merge_gate = None;
@@ -1231,7 +1231,7 @@ impl BoardService {
         let board = match persist::load_board_strict(&self.state_dir.join("board.json")) {
             Ok(board) => board,
             Err(error) => {
-                eprintln!("superpowers-kanban: {error}");
+                eprintln!("yi-agent kanban: {error}");
                 return None;
             }
         };
@@ -1242,7 +1242,7 @@ impl BoardService {
             Ok(None) => {}
             Err(error) => {
                 // 记录写坏了:门的归属不可知,不能当成"没人合并"。
-                eprintln!("superpowers-kanban: {error}");
+                eprintln!("yi-agent kanban: {error}");
                 return None;
             }
         }
@@ -1252,7 +1252,7 @@ impl BoardService {
             Ok(None) => {}
             Ok(Some(_)) => return None,
             Err(error) => {
-                eprintln!("superpowers-kanban: {error}");
+                eprintln!("yi-agent kanban: {error}");
                 return None;
             }
         }
@@ -1325,7 +1325,7 @@ impl BoardService {
                 Err(error) => {
                     // 记录读不懂 / 写不下:门的归属不可知,这一拍不能派合并。
                     // 只还本次名额,不动别人的记录。
-                    eprintln!("superpowers-kanban: {error}");
+                    eprintln!("yi-agent kanban: {error}");
                     drop(lease);
                     return None;
                 }
@@ -1432,7 +1432,7 @@ impl BoardService {
             Ok(tree) => tree.path,
             Err(error) => {
                 eprintln!(
-                    "superpowers-kanban: cannot prepare a tree for {}: {error}",
+                    "yi-agent kanban: cannot prepare a tree for {}: {error}",
                     card.id.0
                 );
                 let _ = crate::merge_lock::clear_holder_if_matches(
@@ -1496,7 +1496,7 @@ impl BoardService {
                 &ledger.action_id,
             );
             eprintln!(
-                "superpowers-kanban: could not start the merge for {}: {error}",
+                "yi-agent kanban: could not start the merge for {}: {error}",
                 card.id
             );
             let _ = crate::merge_lock::clear_holder_if_matches(
@@ -1516,7 +1516,7 @@ impl BoardService {
             Ok(())
         }) {
             eprintln!(
-                "superpowers-kanban: could not clear the queue mark for {}: {error}",
+                "yi-agent kanban: could not clear the queue mark for {}: {error}",
                 card.id
             );
         }
@@ -1571,7 +1571,7 @@ impl BoardService {
             Ok(tree) => tree.path,
             Err(error) => {
                 eprintln!(
-                    "superpowers-kanban: cannot prepare a tree for {}: {error}",
+                    "yi-agent kanban: cannot prepare a tree for {}: {error}",
                     card.id.0
                 );
                 let _ = crate::merge_lock::clear_holder_if_matches(
@@ -1613,7 +1613,7 @@ impl BoardService {
             // 同 `dispatch_resume`:动作没交出去,记录若已写就 CAS 清掉。
             let _ = crate::merge_attempt::clear_if_matches(&self.state_dir, &card.id.0, action_id);
             eprintln!(
-                "superpowers-kanban: could not start the merge for {}: {error}",
+                "yi-agent kanban: could not start the merge for {}: {error}",
                 card.id
             );
             let _ = crate::merge_lock::clear_holder_if_matches(
@@ -1775,7 +1775,7 @@ impl BoardService {
     fn publish_activity(&self, sessions: u32) {
         let Some(domain) = self.quota_domain() else {
             eprintln!(
-                "superpowers-kanban: no shared quota domain (HOME unset); \
+                "yi-agent kanban: no shared quota domain (HOME unset); \
                  cross-instance activity cannot be published"
             );
             return;
@@ -1786,7 +1786,7 @@ impl BoardService {
             .activity
             .get_or_insert_with(|| crate::quota::LocalActivity::new(domain, owner));
         if let Err(error) = activity.publish(sessions) {
-            eprintln!("superpowers-kanban: could not publish activity: {error}");
+            eprintln!("yi-agent kanban: could not publish activity: {error}");
         }
     }
 
@@ -1909,7 +1909,7 @@ impl BoardService {
         // 而排空期间那一拍正是屏障在等的。返回 `Ok(None)` 而不是 `Err`：
         // "本拍没有动作"是正常结论，报错会诱使宿主把已经消费的回报判成没送到。
         if let Some(reason) = self.launch_blocked_reason() {
-            eprintln!("superpowers-kanban: not launching: {reason}");
+            eprintln!("yi-agent kanban: not launching: {reason}");
             return Ok(None);
         }
         let mut inner = self.lock();
@@ -2038,7 +2038,7 @@ impl BoardService {
                 },
                 // 坏 journal：不新增动作（下面的 retain/acquire 全部跳过）。
                 Err(error) => {
-                    eprintln!("superpowers-kanban: {error}; leaving leases untouched");
+                    eprintln!("yi-agent kanban: {error}; leaving leases untouched");
                     return;
                 }
                 Ok(None) => std::collections::HashSet::new(),
@@ -2093,7 +2093,7 @@ impl BoardService {
                 }
                 None => {
                     eprintln!(
-                        "superpowers-kanban: {} has a live session but no slot could be re-adopted",
+                        "yi-agent kanban: {} has a live session but no slot could be re-adopted",
                         card.id.0
                     );
                 }
@@ -2469,7 +2469,7 @@ impl BoardService {
             if current.action_id != action_id {
                 return Err(format!(
                     "the merge attempt on record is {}, not {action_id}; pass the exact action \
-                     id (see `superpowers-kanban list`)",
+                     id (see `yi-agent kanban list`)",
                     current.action_id
                 ));
             }
@@ -2587,7 +2587,7 @@ impl BoardService {
                 return;
             }
             Err(error) => {
-                eprintln!("superpowers-kanban: {error}");
+                eprintln!("yi-agent kanban: {error}");
                 return;
             }
         };
@@ -2595,7 +2595,7 @@ impl BoardService {
         let board = match persist::load_board_strict(&self.state_dir.join("board.json")) {
             Ok(board) => board,
             Err(error) => {
-                eprintln!("superpowers-kanban: {error}");
+                eprintln!("yi-agent kanban: {error}");
                 return;
             }
         };
@@ -2704,11 +2704,11 @@ impl BoardService {
                         .set_detail(&CardId::new(record.card_id.clone()), None)
                         .map_err(|error| error.to_string())
                 }) {
-                    eprintln!("superpowers-kanban: {error}");
+                    eprintln!("yi-agent kanban: {error}");
                 }
             }
             Ok(false) => {}
-            Err(error) => eprintln!("superpowers-kanban: {error}"),
+            Err(error) => eprintln!("yi-agent kanban: {error}"),
         }
     }
 
@@ -2937,7 +2937,7 @@ impl BoardService {
                 )?;
                 crate::merge_lock::clear_holder(&self.state_dir);
                 eprintln!(
-                    "superpowers-kanban: settled a leftover pending merge attempt for {} \
+                    "yi-agent kanban: settled a leftover pending merge attempt for {} \
                      (action {}): the card is {:?} and the main repo is clean",
                     record.card_id, record.action_id, card.state
                 );
