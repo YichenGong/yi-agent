@@ -248,7 +248,8 @@ fn the_watch_loop_defers_to_the_managed_frontend_declaration() {
     );
     // The gate-taking variant is now the budget-aware one: the loop must still
     // route through a variant that takes the instance gate *and* enforces a budget.
-    // Calling the marker-only `once_unattended` is still the bypass this guards.
+    // `once_unattended` is still the bypass this guards: it hardcodes the built-in
+    // GATE_WAIT budget instead of the loop's own WATCH_TICK_BUDGET.
     assert!(
         production.contains("once_unattended_within("),
         "the loop must call the gate-taking, budget-aware variant"
@@ -257,11 +258,12 @@ fn the_watch_loop_defers_to_the_managed_frontend_declaration() {
         production.contains("Deadline::after(WATCH_TICK_BUDGET)"),
         "the loop must bound its own tick, or a wedged daemon holds the gate forever"
     );
-    // `once_unattended` 仍然存在(embedded 调用方还在用),所以这里要看的是
-    // 本文件里**没有**再调它——调了就说明闸门被绕过。
+    // `once_unattended` 仍然存在(embedded 调用方还在用),但它自带的是固定的
+    // GATE_WAIT 预算;本文件必须走显式传预算的变体,所以这里要看的是**没有**
+    // 再调它——调了就说明闸门/预算被绕过。
     assert!(
         !production.contains("watch::once_unattended(\n"),
-        "the loop must not call the marker-only variant"
+        "the loop must not call the fixed-budget convenience variant"
     );
 }
 

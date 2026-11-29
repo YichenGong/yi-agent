@@ -105,22 +105,21 @@ fn the_managed_budget_covers_a_cold_guardian_and_daemon_start() {
     let _ = Path::new("/");
 }
 
-/// The sidecar the desktop launches must be a *managed* frontend.
+/// The sidecar the desktop launches brings up its own embedded runtime.
 ///
-/// This is the whole reason the foreground contract exists, and it is worth
-/// stating as its own assertion: a direct `app-server` sidecar runs embedded, has
-/// no guardian, and therefore can never be authorized -- so every turn would fall
-/// back to the legacy watchdog and a long-lived conversation would still be
-/// settled as a stalled background attempt.
+/// This was the whole reason the foreground contract once existed: a direct
+/// `app-server` sidecar used to be declared managed so the guardian would own its
+/// runtime. Phase 1 removed that: every entry point, sidecar included, now starts
+/// and owns an embedded runtime, so `for_managed_frontend` answers `Embedded`.
 ///
-/// The value is read from the same place production reads it, so flipping the
-/// default without wiring the caller shows up here.
+/// The value is read from the same place production reads it, so re-introducing a
+/// declaration without wiring the caller shows up here.
 #[test]
-fn foreground_root_lifecycle_the_desktop_sidecar_is_a_managed_frontend() {
+fn foreground_root_lifecycle_the_desktop_sidecar_uses_the_embedded_policy() {
     assert_eq!(
         yi_agent_subagent::attach::BringUpPolicy::for_managed_frontend(),
-        BringUpPolicy::Managed,
-        "a frontend that holds a lease must ask the guardian, not start its own daemon"
+        BringUpPolicy::Embedded,
+        "Phase 1 is embedded-only: no entry point, sidecar included, asks the guardian"
     );
 }
 
@@ -173,24 +172,22 @@ fn foreground_root_lifecycle_an_impossible_managed_start_fails_fast() {
     );
 }
 
-/// The two policy decisions stay separable.
+/// Both policy decisions now answer the same thing, and both stay pinned.
 ///
-/// `default_for_build` answers "what does an unconfigured build do" and must keep
-/// answering `Embedded`, so a manually started `yi-agent daemon` owns its own
-/// runtime. `for_managed_frontend` answers a different question -- "what does a
-/// frontend that registered a lease do" -- and must answer `Managed`, because a
-/// runtime it started itself has no guardian to authorize a root against, so its
-/// foreground turns would fall back to the legacy watchdog and a long conversation
-/// would be reported as a stalled background attempt.
+/// `default_for_build` answers "what does an unconfigured build do". During Phase 1
+/// `for_managed_frontend` answers the same `Embedded`, because no entry point
+/// declares itself managed any more -- the two-decision split was part of the
+/// managed model this phase removes.
 ///
-/// Kept as two assertions rather than one collapsed constant: if these ever become
-/// the same value, a manual daemon silently becomes guardian-owned.
+/// Kept as two assertions rather than one collapsed constant: they are two separate
+/// entry points with independent call sites, and a future phase that changes one
+/// must still be told what the other answers.
 #[test]
-fn foreground_root_lifecycle_the_two_policy_decisions_stay_separable() {
+fn foreground_root_lifecycle_the_two_policy_decisions_agree_on_embedded() {
     assert_eq!(
         yi_agent_subagent::attach::BringUpPolicy::for_managed_frontend(),
-        yi_agent_subagent::attach::BringUpPolicy::Managed,
-        "a frontend holding a lease must ask the guardian to own its runtime"
+        yi_agent_subagent::attach::BringUpPolicy::Embedded,
+        "Phase 1 is embedded-only, so a declared frontend no longer asks the guardian"
     );
     assert_eq!(
         yi_agent_subagent::attach::BringUpPolicy::default_for_build(),
@@ -228,22 +225,21 @@ fn foreground_root_lifecycle_an_explicit_selector_wins_both_ways() {
     );
 }
 
-/// A frontend that declared itself gets the managed policy with **no** environment
-/// variable, and the build default stays embedded beside it.
+/// Every entry point resolves to embedded, and only the env override asks for more.
 ///
-/// These two facts are the change, and they must hold together: the earlier attempt
-/// applied the managed policy to anyone holding a context, which swept a manual
-/// `daemon` into a guardian-owned runtime and broke the refusal the managed path is
-/// supposed to make. An explicit declaration keeps them separable.
+/// Phase 1's change: a declared frontend no longer selects a policy of its own, so
+/// `for_managed_frontend` now agrees with `default_for_build`. The managed path is
+/// still reachable through an explicit `YI_AGENT_BRINGUP=managed`, which the
+/// managed integration suites keep using until it is removed in a later phase.
 ///
 /// Asserted as a pure mapping because `install_managed_context` is one-shot per
 /// process and the other tests in this binary must run without it.
 #[test]
-fn a_declared_frontend_selects_managed_while_the_build_default_stays_embedded() {
+fn a_declared_frontend_resolves_to_embedded_while_an_explicit_override_still_works() {
     assert_eq!(
         BringUpPolicy::for_managed_frontend(),
-        BringUpPolicy::Managed,
-        "a declared frontend must ask the guardian to own its runtime"
+        BringUpPolicy::Embedded,
+        "Phase 1 is embedded-only: a declared frontend no longer asks the guardian"
     );
     assert_eq!(
         BringUpPolicy::default_for_build(),
@@ -251,8 +247,7 @@ fn a_declared_frontend_selects_managed_while_the_build_default_stays_embedded() 
         "an unconfigured build must not be handed a guardian-owned runtime"
     );
     // The resolver's precedence, stated as the function that carries it: an explicit
-    // selector wins in both directions, and only the declaration is consulted
-    // otherwise.
+    // selector wins in both directions, and the policy it falls back to is embedded.
     assert_eq!(
         BringUpPolicy::from_value(Some("managed")),
         BringUpPolicy::Managed
