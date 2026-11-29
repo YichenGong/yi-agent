@@ -126,9 +126,6 @@ pub(crate) async fn handle(
                     yi_agent_runtime::side_conversation::CloseReason::ParentDeleted,
                 )
                 .await;
-            // 活跃父句柄也必须摘掉:否则父删除后,后续旁支解析仍会命中那张
-            // 内存表,读到一个已经不存在的会话。
-            state.live_side_parents.map(|live| live.remove(&thread_id));
             if force {
                 // force 下真的回收子代理（既有语义）。
                 match cancel_thread_children(state.runtimes, state.threads, &thread_id, true) {
@@ -282,7 +279,11 @@ pub(crate) async fn handle(
                 Some(worktree) => json!({ "worktree": worktree }),
                 None => json!({}),
             };
-            // 拆除已成功:解除父屏障,允许该父(同样是这个 id,若重新创建)再开旁支。
+            // 拆除已成功:先摘掉活跃父句柄,再解除父屏障。二者都放在成功路径上:
+            // 任何一个早返回(中断失败 / 删盘失败)都走不到这里,guard 随作用域
+            // Drop 回滚,而 `live_side_parents` 也保持未动——否则父会话还在,
+            // 后续 `side/open` 却会走冷路径读到过期的会话。
+            state.live_side_parents.map(|live| live.remove(&thread_id));
             side_guard.commit();
             write_response(state.hub, state.client, ok_response(id, body)).await?;
             // 真正删掉了才广播。本臂此前有五类早返回（scope / 缺 threadId /
@@ -435,7 +436,6 @@ pub(crate) async fn handle(
                     yi_agent_runtime::side_conversation::CloseReason::ParentCleared,
                 )
                 .await;
-            state.live_side_parents.map(|live| live.remove(&thread_id));
             let (reply_tx, reply_rx) = oneshot::channel();
             if session
                 .session_tx
@@ -453,6 +453,9 @@ pub(crate) async fn handle(
             }
             match reply_rx.await {
                 Ok(Ok(())) => {
+                    // 清空成功才摘活跃父句柄:失败路径(早返回 / 驱动报错)让 guard
+                    // Drop 回滚,活跃父表保持原样,父会话仍可开旁支。
+                    state.live_side_parents.map(|live| live.remove(&thread_id));
                     side_guard.commit();
                     write_response(state.hub, state.client, ok_response(id, json!({}))).await?
                 }

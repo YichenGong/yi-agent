@@ -14,8 +14,12 @@
 //! [`SIDE_CLOSED_NOTIFY_BUDGET`]: a dead connection must not keep the resource
 //! alive past its close.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
+
+use tokio::sync::mpsc;
 
 use yi_agent_runtime::side_conversation::{
     CloseOutcome, CloseReason, OpenSideSummary, ParentChangeGuard, SideEventSink, SideManager,
@@ -64,9 +68,7 @@ impl SideAppBridge {
         resolver: ParentResolver,
         store: Arc<crate::thread_store::ThreadStore>,
     ) -> Arc<Self> {
-        let sink = Arc::new(BridgeSink {
-            hub: Arc::clone(&hub),
-        });
+        let sink = Arc::new(BridgeSink::new(Arc::clone(&hub)));
         let manager = SideManager::new(sink);
         Arc::new(Self {
             manager,
@@ -206,41 +208,117 @@ impl SideAppBridge {
     }
 }
 
-/// The manager's event sink: serialises a directed frame and spawns its delivery.
+/// The manager's event sink: funnels each owner's frames through one ordered
+/// delivery task so a directed notification can never overtake an earlier one.
+///
+/// Ordering is load-bearing, not cosmetic: the client applies a side frame only
+/// when `seq > lastSeq` (spec D-P0-3). If `side/turnCompleted` (seq N+1) reaches
+/// the wire before an earlier `side/itemUpdated` (seq ≤ N), the client drops the
+/// item and silently loses the turn's final streamed text. A per-frame
+/// `tokio::spawn` has no happens-before between its tasks, so on the multi-thread
+/// runtime completions *can* overtake item frames. Instead every frame for an
+/// owner is pushed onto that owner's queue, and a single task drains it in FIFO
+/// order, so enqueue order is wire order.
 struct BridgeSink {
     hub: Arc<Broadcaster>,
+    /// One queue per owner `ClientId` wire string, created on first emit. A drain
+    /// task removes its own entry once the queue is closed (sender dropped). The
+    /// `Arc` is shared with each drain task so it can reap its own entry without a
+    /// cycle back to the whole sink.
+    senders: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<Frame>>>>,
+}
+
+/// One queued notification, with an optional delivery budget (`side/closed`).
+struct Frame {
+    notification: Notification,
+    budget: Option<Duration>,
 }
 
 impl BridgeSink {
+    fn new(hub: Arc<Broadcaster>) -> Self {
+        Self {
+            hub,
+            senders: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// The ordered queue for `owner`, starting its drain task the first time the
+    /// owner is seen.
+    fn sender_for(&self, owner: &str) -> mpsc::UnboundedSender<Frame> {
+        let mut senders = self
+            .senders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sender) = senders.get(owner) {
+            return sender.clone();
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<Frame>();
+        let hub = Arc::clone(&self.hub);
+        let client = ClientId::from_wire(owner);
+        let reaper = Arc::clone(&self.senders);
+        let key = owner.to_string();
+        tokio::spawn(async move {
+            drain_ordered(hub, client, rx).await;
+            // The owner's sender(s) are gone; drop the stale queue so a later
+            // reconnect with the same id starts fresh rather than reusing it.
+            reaper
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
+        });
+        senders.insert(owner.to_string(), tx.clone());
+        tx
+    }
+
     fn deliver(&self, owner: &str, notification: Notification, budget: Option<Duration>) {
-        let frame = match serde_json::to_value(NotificationEnvelope::new(&notification)) {
-            Ok(frame) => frame,
+        // Enqueue is synchronous and ordered; the drain task is the only sender to
+        // the connection, so FIFO order here is wire order there. A closed queue
+        // means the owner's connection is already gone: the manager's own events
+        // are the authority on closing, so dropping here is correct.
+        let _ = self.sender_for(owner).send(Frame {
+            notification,
+            budget,
+        });
+    }
+}
+
+/// Send one owner's queued frames to its connection in FIFO order, then return.
+///
+/// The map keeps every live queue's sender alive, so `recv()` never yields `None`
+/// while the owner is known. The loop therefore ends when `reply` reports the
+/// connection is gone (or a `side/closed` send is abandoned): at that point the
+/// owner is unreachable and the task reaps its queue so a later reuse of the id
+/// starts clean. Exit is the only way to reap, so it must cover every leave path.
+async fn drain_ordered(
+    hub: Arc<Broadcaster>,
+    client: ClientId,
+    mut rx: mpsc::UnboundedReceiver<Frame>,
+) {
+    let mut connected = true;
+    while connected {
+        let Some(frame) = rx.recv().await else {
+            // Unreachable while the map holds a sender, but if it ever happens the
+            // owner has no queue left to serve.
+            break;
+        };
+        let wire = match serde_json::to_value(NotificationEnvelope::new(&frame.notification)) {
+            Ok(wire) => wire,
             Err(error) => {
                 // Serialising our own protocol type failed: nothing a client can do,
-                // and the alternative (panicking on the runner's task) would kill the
-                // side. Log and drop.
+                // and panicking here would kill this owner's delivery task.
                 tracing::error!(%error, "side notification failed to serialize");
-                return;
+                continue;
             }
         };
-        // `owner` is a `ClientId` on the wire (`local` for stdio, `ws-<uuid>` for
-        // a WebSocket). Rebuild it for `reply`; it is the same string the manager
-        // was handed at `open`.
-        let client = ClientId::from_wire(owner);
-        let hub = Arc::clone(&self.hub);
-        // Directed: `reply` targets this one connection, never a broadcast.
-        let send = async move {
-            let _ = hub.reply(&client, frame).await;
+        let send = hub.reply(&client, wire);
+        let delivered = match frame.budget {
+            Some(budget) => matches!(tokio::time::timeout(budget, send).await, Ok(Ok(()))),
+            None => send.await.is_ok(),
         };
-        // `emit` runs on the manager's tasks; it must never block on delivery.
-        tokio::spawn(async move {
-            match budget {
-                Some(budget) => {
-                    let _ = tokio::time::timeout(budget, send).await;
-                }
-                None => send.await,
-            }
-        });
+        // A failed directed reply means the connection is closed. Stop draining so
+        // the task exits and reaps this owner's queue; otherwise it would live for
+        // the process lifetime holding a dead channel.
+        connected = delivered;
     }
 }
 
@@ -322,5 +400,97 @@ fn open_result(summary: &OpenSideSummary) -> SideOpenResult {
         status: SideStatusWire::from_runtime(summary.status),
         model: summary.model.clone(),
         usage: SideUsageWire::from_runtime(&summary.usage),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use yi_agent_runtime::side_conversation::{
+        SideItem, SideItemContent, SideManagerEvent, SideStatus, SideUsage,
+    };
+
+    fn item(seq: u64) -> SideItem {
+        SideItem {
+            id: format!("turn-1/agent/{seq}"),
+            turn_id: "turn-1".to_string(),
+            ordinal: seq,
+            content: SideItemContent::AgentMessage {
+                text: format!("chunk {seq}"),
+            },
+        }
+    }
+
+    /// The load-bearing ordering property (spec D-P0-3): every `side/itemUpdated`
+    /// for a turn must reach the wire BEFORE its `side/turnCompleted`. A client
+    /// that applies frames only when `seq > lastSeq` would otherwise drop the
+    /// turn's final item silently. With one `spawn` per frame this is racy on the
+    /// multi-thread runtime; the per-owner FIFO drain must make it deterministic.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn item_frames_precede_the_turn_completed_frame() {
+        let hub = Arc::new(Broadcaster::new());
+        let owner = ClientId::ws(uuid::Uuid::from_u128(7));
+        let mut rx = hub.register(owner.clone());
+        let sink = BridgeSink::new(Arc::clone(&hub));
+
+        // Emit a burst of item frames, then the completion, from one task — exactly
+        // the order the manager's pump produces them.
+        const ITEMS: u64 = 64;
+        let owner_wire = owner.as_str().to_string();
+        let sink2 = Arc::new(sink);
+        {
+            let sink = Arc::clone(&sink2);
+            tokio::spawn(async move {
+                for seq in 1..=ITEMS {
+                    sink.emit(
+                        &owner_wire,
+                        SideManagerEvent::ItemUpdated {
+                            side_id: "side-1".into(),
+                            seq,
+                            item: item(seq),
+                        },
+                    );
+                }
+                sink.emit(
+                    &owner_wire,
+                    SideManagerEvent::TurnCompleted {
+                        side_id: "side-1".into(),
+                        seq: ITEMS + 1,
+                        turn_id: "turn-1".into(),
+                        status: SideStatus::Idle,
+                        usage: SideUsage::default(),
+                        error: None,
+                    },
+                );
+            });
+        }
+
+        // Drain until the completion arrives; record the method of each frame.
+        let mut methods = Vec::new();
+        let mut completed_seen_at = None;
+        while completed_seen_at.is_none() {
+            let frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("notification did not arrive in time")
+                .expect("hub channel closed before completion");
+            let method = frame["method"].as_str().unwrap_or_default().to_string();
+            if method == "side/turnCompleted" {
+                completed_seen_at = Some(methods.len());
+            }
+            methods.push(method);
+        }
+
+        let completed_idx = completed_seen_at.unwrap();
+        assert_eq!(
+            completed_idx, ITEMS as usize,
+            "every item frame must precede the completion; got order {methods:?}"
+        );
+        assert!(
+            methods[..completed_idx]
+                .iter()
+                .all(|m| m == "side/itemUpdated"),
+            "no non-item frame may interleave before the completion: {methods:?}"
+        );
     }
 }
