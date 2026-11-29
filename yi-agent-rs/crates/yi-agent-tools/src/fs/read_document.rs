@@ -453,34 +453,6 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, ToolsError> {
     Ok(buffer)
 }
 
-/// Parse an already-read document buffer.
-///
-/// This is the single implementation behind both the path-based tool and the
-/// handle-based side tool: `pages` validation, CJK repair, the scanned-file
-/// notice and the bounded output all live here, so the two entry points cannot
-/// drift apart. `display_name` is what the caller called the file.
-pub fn read_document_bytes(
-    bytes: &[u8],
-    display_name: &str,
-    extension: &str,
-    pages: Option<&str>,
-    max_chars: usize,
-) -> Result<String, ToolsError> {
-    let pages = match pages {
-        Some(spec) => match parse_pages(spec) {
-            Some(range) => Some(range),
-            None => {
-                return Err(ToolsError::DocumentParse(format!(
-                    "invalid pages spec {spec:?}: use \"3\" or \"1-5\""
-                )));
-            }
-        },
-        None => None,
-    };
-    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
-    read_document_body(bytes, display_name, &ext, pages, max_chars)
-}
-
 /// Shared core: parse and format, with `pages` already validated.
 fn read_document_body(
     bytes: &[u8],
