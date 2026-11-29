@@ -115,10 +115,12 @@ pub fn once_unattended(
 /// branches stay testable in one test binary; the process owner (the app-server)
 /// already knows the answer from its own bring-up policy.
 ///
-/// In Phase 1 the two branches differ on legacy markers: `embedded = false` honours
-/// the managed `retirement` / `freeze` markers and stands down, while `embedded =
-/// true` ignores them by design so a machine that used to run Managed mode keeps its
-/// embedded supervision. See [`once_unattended_within`] for the reasoning.
+/// The two branches do not consult the legacy markers at all: `embedded = false`
+/// stands down unconditionally (a managed frontend never starts daemons here, fresh
+/// or retired alike), and `embedded = true` never asks whether it is allowed, so a
+/// machine that used to run Managed mode keeps its embedded supervision. The markers
+/// remain a managed-mode concept, read by [`may_start_unattended`]; this loop does
+/// not consult them on either arm. See [`once_unattended_within`] for the reasoning.
 pub fn once_unattended_as(
     instance_home: &Path,
     resident_dir: &Path,
@@ -136,15 +138,17 @@ pub fn once_unattended_as(
 
 /// [`once_unattended_as`] against a caller-supplied budget.
 ///
-/// `embedded == false` (a managed frontend) stands down before doing anything: it
-/// must not start a second daemon beside the guardian's, and it honours the legacy
-/// `retirement` / `freeze` markers.
+/// `embedded == false` (a managed frontend) stands down unconditionally before doing
+/// anything -- before reading any marker: it must not start a second daemon beside
+/// the guardian's. A *fresh* managed instance carries no marker at all, so the
+/// markers could never be the reason this arm stands down.
 ///
-/// `embedded == true` deliberately *skips* the marker check: the markers are a
-/// managed-mode concept, and an embedded loop that never migrated must keep
-/// supervising its hosts even after a Managed-mode retirement left a marker behind.
-/// It still acquires the migration gate (a concurrency guard, not a marker) and still
-/// honours the budget.
+/// `embedded == true` never consults the markers either: they are a managed-mode
+/// concept, and an embedded loop that never migrated must keep supervising its hosts
+/// even after a Managed-mode retirement left a marker behind. Neither arm reads them,
+/// so this loop has no marker check to skip -- it simply has none. It still acquires
+/// the migration gate (a concurrency guard, not a marker) and still honours the
+/// budget.
 ///
 /// The budget matters because this whole tick runs *under* the instance gate: a
 /// tick whose budget is spent before it acquires the gate must not go on to start
@@ -158,14 +162,11 @@ pub fn once_unattended_within(
     ensure: &mut dyn FnMut(&[PathBuf]),
 ) -> Option<usize> {
     if !embedded {
-        // A managed frontend never starts daemons here: retired and frozen both mean
-        // the managed path is finished, and a *fresh* instance already has the
-        // guardian's daemon (a second one would race it for the same socket). So this
-        // branch stands down either way, and the legacy markers are a *managed-mode*
-        // concept consulted here alone -- never for an embedded caller (see below).
-        if !may_start_unattended(instance_home) {
-            return None;
-        }
+        // A managed frontend never starts daemons here -- fresh or retired alike:
+        // the guardian owns the daemon, and a second one would race it for the same
+        // socket. The legacy retirement/freeze markers are a managed-mode concept and
+        // are consulted by `may_start_unattended`, whose remaining caller is the
+        // app-server driver tick; this loop does not need them.
         return None;
     }
     // Deliberately *no* marker check for an embedded caller. The retirement marker
@@ -220,11 +221,12 @@ mod tests {
     /// 登记是配置，不是无人值守的授权；把两者等同起来就是 spec 反对的
     /// 「旧自愈源继续复活 daemon」。
     ///
-    /// This pins the *managed* branch (`embedded = false`), which is the one the
-    /// marker was written for. The embedded branch ignores the marker on purpose --
-    /// see `an_embedded_loop_ignores_a_legacy_retirement_marker` -- because an
-    /// embedded loop never migrated to the managed runtime and must survive a
-    /// leftover marker from a machine that did.
+    /// What this pins is the *managed* branch (`embedded = false`) standing down on a
+    /// retired instance, plus the fact that the retirement marker still answers "no"
+    /// for `may_start_unattended` (whose remaining caller is the app-server driver
+    /// tick, not this loop). Note the managed branch stands down unconditionally: it
+    /// would return `None` on this retired instance with or without a marker, and
+    /// `a_managed_frontend_starts_nothing_unattended` proves the fresh half.
     #[test]
     fn a_retired_instance_starts_nothing_unattended() {
         let instance = tempfile::tempdir().unwrap();
@@ -235,8 +237,8 @@ mod tests {
         )
         .unwrap();
         crate::lifecycle::retirement::retire(instance.path(), "managed runtime took over").unwrap();
-        // The marker still answers "no" for the managed path; only the embedded
-        // branch is exempt.
+        // The marker still answers "no" for `may_start_unattended`; this loop no
+        // longer consults it on either arm.
         assert!(!may_start_unattended(instance.path()));
         let seen = RefCell::new(Vec::new());
 
@@ -320,9 +322,9 @@ mod tests {
     /// A running (or failed) migration freezes unattended starting without claiming
     /// the migration finished.
     ///
-    /// Like its retired sibling this pins the *managed* branch; the embedded branch
-    /// ignores the freeze marker by design (see
-    /// `an_embedded_loop_ignores_a_legacy_freeze_marker`).
+    /// Like its retired sibling this pins the *managed* branch standing down on a
+    /// frozen instance; the freeze marker itself is the reason
+    /// `may_start_unattended` answers "no" here, not the reason this loop stops.
     #[test]
     fn a_frozen_instance_starts_nothing_unattended_either() {
         let instance = tempfile::tempdir().unwrap();
@@ -361,7 +363,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         yi_agent_store::resident::require(dir.path(), Path::new("/a"), "example-plugin").unwrap();
         // No retirement or freeze marker: this is a fresh instance, exactly the
-        // shape the marker-only check let through.
+        // shape the old marker-based check let through.
         assert!(may_start_unattended(instance.path()));
         let seen = RefCell::new(Vec::new());
 
@@ -401,8 +403,8 @@ mod tests {
     /// machine upgrading from Managed mode still has `~/.yi-agent/` on disk with the
     /// marker in it. Honouring the marker here would permanently disable embedded
     /// kanban/resident supervision on exactly those machines, with no way to recover
-    /// except deleting the instance directory. So the marker is ignored when the
-    /// caller declares itself embedded; the managed branch below still honours it.
+    /// except deleting the instance directory. So the marker never governs this
+    /// loop; neither arm of `once_unattended_within` reads it.
     #[test]
     fn an_embedded_loop_ignores_a_legacy_retirement_marker() {
         let instance = tempfile::tempdir().unwrap();
@@ -477,39 +479,6 @@ mod tests {
             seen.borrow().as_slice(),
             &[1],
             "an embedded loop must ensure registered projects despite the freeze marker"
-        );
-    }
-
-    /// The counter-witness: the marker exemption is scoped to `embedded = true`.
-    ///
-    /// A managed frontend is the case the marker was written for, so it must keep
-    /// standing down even though the very same marker is now ignored by the embedded
-    /// branch. Without this pair, a future "just drop the marker check" change would
-    /// look green while reviving the daemon race the marker prevents.
-    #[test]
-    fn a_managed_loop_still_stands_down_on_a_legacy_retirement_marker() {
-        let instance = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        yi_agent_store::resident::require(dir.path(), Path::new("/a"), "example-plugin").unwrap();
-        crate::lifecycle::retirement::retire(instance.path(), "managed runtime took over").unwrap();
-        let seen = RefCell::new(Vec::new());
-        let budget =
-            yi_agent_lifecycle::deadline::Deadline::after(std::time::Duration::from_secs(5));
-
-        let outcome = once_unattended_within(
-            instance.path(),
-            dir.path(),
-            false,
-            &budget,
-            &mut |projects| {
-                seen.borrow_mut().push(projects.len());
-            },
-        );
-
-        assert_eq!(outcome, None, "a managed loop stands down for good");
-        assert!(
-            seen.borrow().is_empty(),
-            "a managed loop must not ensure any daemon on a retired instance"
         );
     }
 
