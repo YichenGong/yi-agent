@@ -5893,6 +5893,45 @@ describe("App mobile local cache", () => {
   });
 
 
+  it("reuses the handshake prefetch for a none-verdict thread instead of reading twice", async () => {
+    asRemote();
+    // 判 none + 缓存有效 = 只补一次差量。首屏预取已经发过一次（差量形态），
+    // 静默补齐分支必须复用它；再发一条就是同一次补齐打两遍线，「每连接一次」
+    // 的契约也会形同虚设。
+    state.dataSources["initialize"] = () =>
+      Promise.resolve({
+        serverInfo: {}, protocolVersion: 1, capabilities: {},
+        syncPlan: [{ threadId: "t1", action: "none", epoch: 3, reason: "match" }],
+      });
+    state.dataSources["thread/readItems"] = () => ({
+      items: [{ type: "agentMessage", id: "i-new", text: "fresh tail" }],
+      hasOlder: false,
+    });
+    contentStore.current = new MemoryContentStore();
+    await contentStore.current.write({
+      threadId: "t1", savedAt: Date.now(), lastServerItemId: "i-old", contentEpoch: 3,
+      items: [{ type: "agentMessage", id: "i-old", text: "cached head" }],
+      trimmed: false, bytes: 1,
+    });
+    localStorage.setItem("yi-agent.selectedThread", "t1");
+
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText("fresh tail")).toBeTruthy());
+    // 恰好一条：预取的那条读被静默补齐复用，没有第二条。
+    //
+    // 形态是**尾部窗口**而非差量：握手发出预取时索引库里的缓存还没读回来
+    // （`prefillFromCache` 是异步的），于是「有没有内容可续」无从判断，按保守
+    // 的尾部窗口读。这不影响正确性——尾部窗口照样把落后的那几条补上，缓存的
+    // 头部由 `upsertItems` 合并保留。
+    expect(
+      clients[0].requests
+        .filter((r) => r.method === "thread/readItems")
+        .map((r) => r.params),
+    ).toEqual([{ threadId: "t1", limit: 10, compactToolCalls: true }]);
+    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
+  });
+
   it("reuses a trimmed cache instead of forcing a full resume, and pages the head on demand", async () => {
     asRemote();
     // 服务端**正确地说 none**（同世代、锚点仍在）。第二阶段删掉了「裁剪 ⇒ 强升
@@ -10330,6 +10369,67 @@ describe("App remote stage2 paged history + lazy activation", () => {
     expect(screen.queryByText("内容已截断")).toBeNull();
     // 全程只发一次：展开/收起再展开不该重复打（父层已换掉 `truncated`）。
     expect(fullLoads).toHaveLength(1);
+  });
+
+  it("fires the cold-open readItems in parallel with listAll and reuses it", async () => {
+    asRemote();
+    // 扣住 `thread/listAll`：预取读必须**在它回来之前**就发出，否则这条用例
+    // 与「列表回来再读」的老实现分不出来。
+    let releaseList!: (v: unknown) => void;
+    const listGate = new Promise((resolve) => {
+      releaseList = resolve;
+    });
+    state.dataSources["thread/listAll"] = () => listGate;
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-1", "prefetched tail")],
+      hasOlder: false,
+    });
+    // 真机冷启一定带着上次的列表快照与选中项：预取目标就是它，`store.select`
+    // 也由预填 effect 完成（否则 `listAll` 扣着时界面上没有「当前会话」可画）。
+    localStorage.setItem("yi-agent.selectedThread", "t1");
+    localStorage.setItem(
+      "yi-agent.threadListCache",
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        selectedId: "t1",
+        pinned: [],
+        groups: [
+          {
+            workspace: "/w",
+            exists: true,
+            threads: [
+              {
+                thread_id: "t1", cwd: "/w", model: "m", created_at: 0, updated_at: 0,
+                title: "t1", permission_mode: "normal", status: "idle",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    render(<App />);
+
+    // 列表仍扣着，但尾部读已经发出并落地。
+    await waitFor(() => expect(reads().length).toBe(1));
+    expect(reads()).toEqual([{ threadId: "t1", limit: 10, compactToolCalls: true }]);
+    await waitFor(() => expect(screen.getByText("prefetched tail")).toBeTruthy());
+    // 提前订阅实时流：读回包之后能立刻续上线上的增量。
+    expect(
+      clients[0].requests.some((r) => r.method === "thread/subscribe"),
+    ).toBe(true);
+
+    // 放行列表：`selectThread` 必须复用那次读，不重发。
+    await act(async () => {
+      releaseList({
+        groups: [{ workspace: "/w", exists: true, threads: [{ thread_id: "t1" }] }],
+        pinned: [],
+      });
+    });
+    await waitFor(() => expect(screen.getByText("prefetched tail")).toBeTruthy());
+    expect(reads()).toEqual([{ threadId: "t1", limit: 10, compactToolCalls: true }]);
+    // 且全程没建运行环境。
+    expect(resumes()).toHaveLength(0);
   });
 
   it("reuses a trimmed cache without resuming and keeps hasOlder", async () => {

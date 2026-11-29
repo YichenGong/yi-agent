@@ -1541,14 +1541,13 @@ impl ThreadStore {
             return Ok(ReadItemLookup::UnknownThread);
         }
         // 未提交的 partial 不算「已提交」,但仍属于这个会话,必须先查。
-        if let Some((partial, _uncommitted)) = self.uncommitted_partial(thread_id)? {
-            if let Some(found) = partial
+        if let Some((partial, _uncommitted)) = self.uncommitted_partial(thread_id)?
+            && let Some(found) = partial
                 .items
                 .into_iter()
                 .find(|it| crate::server::item_id(it) == Some(item_id))
-            {
-                return Ok(ReadItemLookup::Found(found));
-            }
+        {
+            return Ok(ReadItemLookup::Found(found));
         }
         self.ensure_migrated(thread_id)?;
         Ok(match self.db().read_item_by_id(thread_id, item_id)? {
