@@ -3993,7 +3993,8 @@ describe("App remote subscription wiring (S2)", () => {
         r.method === "thread/readItems" &&
         (r.params as { threadId: string }).threadId === "t2",
     );
-    expect(viewed[0]!.params).toEqual({ threadId: "t2", limit: 10 });
+    // 手机端的有界尾部读一律要摘要（大 toolCall 不随首屏过中继）。
+    expect(viewed[0]!.params).toEqual({ threadId: "t2", limit: 10, compactToolCalls: true });
     // 尾部窗口回了 hasOlder：分页状态必须跟着这次回包重建，上翻入口才出得来。
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "加载更早消息" })).toBeTruthy(),
@@ -5978,7 +5979,7 @@ describe("App mobile local cache", () => {
     // 无游标的形态见 "catches a cold running thread up ..."）。
     expect(
       clients[0].requests.find((r) => r.method === "thread/readItems")?.params,
-    ).toEqual({ threadId: "t1", afterItemId: "i-old", limit: 10 });
+    ).toEqual({ threadId: "t1", afterItemId: "i-old", limit: 10, compactToolCalls: true });
     await waitFor(() => expect(screen.getByText("fresh tail")).toBeTruthy());
   });
 
@@ -6025,10 +6026,12 @@ describe("App mobile local cache", () => {
     // 且补的是**差量**：带上原连接的尾部游标。
     const reads = clients[0].requests.filter((r) => r.method === "thread/readItems");
     // 差量补齐同样有界：`limit` 恒为 REMOTE_HISTORY_LIMITS.initialSize（10）。
+    // 且手机端一律要摘要：大 toolCall 不随补齐过中继。
     expect(reads[reads.length - 1]!.params).toEqual({
       threadId: "t1",
       afterItemId: "i-old",
       limit: 10,
+      compactToolCalls: true,
     });
 
     // 再切回一次：连接依旧存活，故**仍然**不重建，并再补一次差量。
@@ -6050,6 +6053,7 @@ describe("App mobile local cache", () => {
       threadId: "t1",
       afterItemId: "i-old",
       limit: 10,
+      compactToolCalls: true,
     });
   });
 
@@ -10265,7 +10269,7 @@ describe("App remote stage2 paged history + lazy activation", () => {
     await waitFor(() => expect(reads().length).toBeGreaterThan(0));
     // 只发一条有界尾部读：limit 就是 REMOTE_HISTORY_LIMITS.initialSize（10）。
     // 远端不复用桌面端的 DEFAULT_LIMITS（60）——手机端只要最新一屏。
-    expect(reads()).toEqual([{ threadId: "t1", limit: 10 }]);
+    expect(reads()).toEqual([{ threadId: "t1", limit: 10, compactToolCalls: true }]);
     // 冷开**绝不**建运行环境。
     expect(resumes()).toHaveLength(0);
     // 服务端说还有更早的 → 顶部入口出现。
@@ -10273,6 +10277,59 @@ describe("App remote stage2 paged history + lazy activation", () => {
       expect(screen.getByRole("button", { name: "加载更早消息" })).toBeTruthy(),
     );
     expect(screen.getByText("tail message")).toBeTruthy();
+  });
+
+  it("lazy-loads a truncated toolCall's full body on expand, and only then", async () => {
+    asRemote();
+    // 首屏回的是**摘要版**：`truncated` 为真、`result` 只有一小段。
+    state.dataSources["thread/readItems"] = () => ({
+      items: [
+        {
+          type: "toolCall",
+          id: "i-tool",
+          call_id: "c-tool",
+          name: "Write",
+          input: { path: "a.txt" },
+          status: "completed",
+          result: "SUMMARY-RESULT",
+          truncated: true,
+        },
+      ],
+      hasOlder: false,
+    });
+    const fullLoads: unknown[] = [];
+    state.dataSources["thread/readItem"] = (params) => {
+      fullLoads.push(params);
+      return {
+        item: {
+          type: "toolCall",
+          id: "i-tool",
+          call_id: "c-tool",
+          name: "Write",
+          input: { path: "a.txt", content: "FULL-BODY" },
+          status: "completed",
+          result: "FULL-RESULT",
+        },
+      };
+    };
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText("Write")).toBeTruthy());
+    // 只读尾部读的是一条 requests，且带摘要开关（首屏省流量）。
+    expect(reads()).toEqual([{ threadId: "t1", limit: 10, compactToolCalls: true }]);
+    // 收起状态**不**取全文：摘要是首屏的既定形态，不是缺内容。
+    expect(fullLoads).toHaveLength(0);
+
+    // 展开 → 恰好一次按 id 取全文。
+    fireEvent.click(screen.getByRole("button", { name: /Write/ }));
+    await waitFor(() =>
+      expect(fullLoads).toEqual([{ threadId: "t1", itemId: "i-tool" }]),
+    );
+    // 全文回包经 `upsertItems` 换了条目，卡片退回到普通渲染。
+    await waitFor(() => expect(screen.getByText(/FULL-RESULT/)).toBeTruthy());
+    expect(screen.queryByText("内容已截断")).toBeNull();
+    // 全程只发一次：展开/收起再展开不该重复打（父层已换掉 `truncated`）。
+    expect(fullLoads).toHaveLength(1);
   });
 
   it("reuses a trimmed cache without resuming and keeps hasOlder", async () => {
@@ -10647,10 +10704,12 @@ describe("App foreground wake probe", () => {
     expect(count(clients[0], "thread/readItems")).toBe(readsBefore + 1);
     const tailReads = clients[0].requests.filter((r) => r.method === "thread/readItems");
     // 有 afterItemId 时仍带 limit：远端任何补齐都不得无界。
+    // 手机端同时要摘要（`compactToolCalls`），桌面端不发该字段。
     expect(tailReads[tailReads.length - 1]!.params).toEqual({
       threadId: "t1",
       afterItemId: "i-1",
       limit: 10,
+      compactToolCalls: true,
     });
 
     // 全程没有新建客户端、没有再握手。
@@ -10719,7 +10778,11 @@ describe("App foreground wake probe", () => {
     expect(count(clients[0], "thread/readItems")).toBe(readsBefore + 1);
     const tailReads = clients[0].requests.filter((r) => r.method === "thread/readItems");
     // 无 afterItemId（空会话/游标丢失）时必须退化成有界尾部窗口，而不是全量。
-    expect(tailReads[tailReads.length - 1]!.params).toEqual({ threadId: "t-empty", limit: 10 });
+    expect(tailReads[tailReads.length - 1]!.params).toEqual({
+      threadId: "t-empty",
+      limit: 10,
+      compactToolCalls: true,
+    });
     expect(clients.length).toBe(1);
   });
 });

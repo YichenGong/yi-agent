@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 import { ToolCallCard } from "./ToolCallCard";
 import type { Item } from "../lib/protocol";
 
@@ -85,5 +85,85 @@ describe("ToolCallCard", () => {
   it("renders no image when the tool result has no refs", () => {
     const { queryAllByTestId } = render(<ToolCallCard item={bash({ command: "ls" })} />);
     expect(queryAllByTestId("tool-image")).toHaveLength(0);
+  });
+});
+
+/**
+ * 手机端首屏只回摘要（`compactToolCalls`），大 toolCall 带 `truncated: true`。
+ * 展开时才去 `thread/readItem` 取全文。下面这组用例钉住「不展开不花钱」、
+ * 「展开取一次」、「失败可重试」、「换回全文后不再显示截断 UI」四件事。
+ */
+describe("ToolCallCard truncated payload", () => {
+  const truncatedItem = (over: Partial<ToolCallItem> = {}): ToolCallItem =>
+    bash({ path: "notes/a.md" }, { truncated: true, ...over });
+
+  it("does not load anything while collapsed", () => {
+    const load = vi.fn(async () => {});
+    render(<ToolCallCard item={truncatedItem()} onLoadFullItem={load} />);
+    expect(load).not.toHaveBeenCalled();
+    // 折叠态也不该出现截断提示：它属于展开区。
+    expect(screen.queryByText("正在加载完整内容…")).toBeNull();
+  });
+
+  it("loads the full item once on expand and shows a loading hint", async () => {
+    let release: () => void = () => {};
+    const load = vi.fn(
+      () => new Promise<void>((resolve) => { release = resolve; }),
+    );
+    render(<ToolCallCard item={truncatedItem()} onLoadFullItem={load} />);
+    fireEvent.click(screen.getByRole("button"));
+
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith("i1");
+    expect(screen.getByText("正在加载完整内容…")).toBeTruthy();
+
+    release();
+    await waitFor(() =>
+      expect(screen.queryByText("正在加载完整内容…")).toBeNull(),
+    );
+  });
+
+  it("surfaces a failure and retries on demand", async () => {
+    const load = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("relay dropped"))
+      .mockResolvedValueOnce(undefined);
+    render(<ToolCallCard item={truncatedItem()} onLoadFullItem={load} />);
+    fireEvent.click(screen.getByRole("button"));
+
+    await waitFor(() => expect(screen.getByText(/relay dropped/)).toBeTruthy());
+    expect(load).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText("重试"));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    // 成功后错误提示必须消失，否则用户会以为还在失败。
+    await waitFor(() => expect(screen.queryByText(/relay dropped/)).toBeNull());
+  });
+
+  it("renders the full payload once the parent swaps in the untruncated item", async () => {
+    const load = vi.fn(async () => {});
+    const { container, rerender } = render(
+      <ToolCallCard item={truncatedItem()} onLoadFullItem={load} />,
+    );
+    fireEvent.click(screen.getByRole("button"));
+    // 加载结束后条目仍是截断态（父组件还没换），退回到「可以再取一次」的提示。
+    await waitFor(() => expect(container.textContent).toContain("内容已截断"));
+
+    rerender(
+      <ToolCallCard
+        item={bash({ path: "notes/a.md", content: "full body" })}
+        onLoadFullItem={load}
+      />,
+    );
+    expect(container.textContent).not.toContain("内容已截断");
+    expect(screen.queryByText("正在加载完整内容…")).toBeNull();
+    expect(container.textContent).toContain("full body");
+  });
+
+  it("never calls the loader for an untruncated card", () => {
+    const load = vi.fn(async () => {});
+    render(<ToolCallCard item={bash({ command: "ls" })} onLoadFullItem={load} />);
+    fireEvent.click(screen.getByRole("button"));
+    expect(load).not.toHaveBeenCalled();
   });
 });

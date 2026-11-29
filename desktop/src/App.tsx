@@ -1368,6 +1368,37 @@ export default function App() {
     [],
   );
 
+  /**
+   * 取回一条被 `compactToolCalls` 截断的 toolCall 的**全文**。
+   *
+   * 手机端首屏只要摘要（大 `write` 的 50 KB 正文不该跟着首屏过一遍跨境中继），
+   * 用户展开卡片时再按 id 补全文。这里把服务端的完整条目 `upsertItems` 进会话，
+   * 该条目在 `Session.apply` 里是**替换语义**，于是卡片的 `truncated` 变假、
+   * 渲染切回完整 `Input`/`Result`。
+   *
+   * **为什么用 `imageCall` 那套空依赖**：它要作为稳定引用透传到 memo 化的
+   * `ToolCallRow`。只闭合 ref，读的永远是当前值，不会因为换会话而指向旧线程。
+   */
+  const loadFullToolItem = useCallback(
+    async (itemId: string): Promise<void> => {
+      const c = clientRef.current;
+      const id = sess.currentIdRef.current;
+      if (!c || !id) {
+        throw new ConnectionError("disconnected", "not connected");
+      }
+      const res = await c.request<{ item: Item }>("thread/readItem", {
+        threadId: id,
+        itemId,
+      });
+      // 期间切了会话/被删：这条属于旧视图，丢弃（与所有补齐分支同一口径）。
+      const v = store.peek(id);
+      if (!v) return;
+      v.session.upsertItems([res.item]);
+      force((n) => n + 1);
+    },
+    [sess, store],
+  );
+
   const current = sess.currentId ? store.view(sess.currentId) : null;
 
   /**
@@ -1848,13 +1879,20 @@ export default function App() {
             try {
               const r = await c0.request<ReadItemsResponse>(
                 "thread/readItems",
+                // 这个分支只在 `isRemoteClient()` 内（见上方 `if`），故一律带
+                // `compactToolCalls`：首屏补差量时大 toolCall 只回摘要。
                 after
                   ? {
                       threadId: id,
                       afterItemId: after,
                       limit: REMOTE_HISTORY_LIMITS.initialSize,
+                      compactToolCalls: true,
                     }
-                  : { threadId: id, limit: REMOTE_HISTORY_LIMITS.initialSize },
+                  : {
+                      threadId: id,
+                      limit: REMOTE_HISTORY_LIMITS.initialSize,
+                      compactToolCalls: true,
+                    },
               );
               const v = store.peek(id);
               if (v) {
@@ -1961,6 +1999,8 @@ export default function App() {
             const r = await tailClient.request<ReadItemsResponse>("thread/readItems", {
               threadId: id,
               limit: REMOTE_HISTORY_LIMITS.initialSize,
+              // 手机端冷开首屏：这一条是省流量的主战场。
+              compactToolCalls: true,
             });
             // 快照校验：切了客户端、会话被换掉或删掉、已换到别的槽位、或已超时 ⇒ 丢弃。
             if (!currentAttempt()) return;
@@ -2317,6 +2357,8 @@ export default function App() {
         threadId: id,
         beforeItemId: cursor,
         limit: pageLimit,
+        // 走到这里必然 `remote`（上方早退），故一律压缩。
+        compactToolCalls: true,
       });
       if (!stillCurrent()) return;
       if (r.anchorMissing) {
@@ -2362,6 +2404,9 @@ export default function App() {
     const r = await client.request<ReadItemsResponse>("thread/readItems", {
       threadId: id,
       limit,
+      // 桌面端与手机端共用这条函数：只有手机端经中继，才值得压缩。桌面的
+      // 响应必须与加参数前逐字节一致（spec §3 非目标）。
+      ...(isRemoteClient() ? { compactToolCalls: true } : {}),
     });
     if (clientRef.current !== client || store.peek(id) !== v || v.session !== target) return;
     v.session.upsertItems(Array.isArray(r.items) ? r.items : []);
@@ -3125,8 +3170,13 @@ export default function App() {
                       threadId: id,
                       afterItemId: after,
                       limit: REMOTE_HISTORY_LIMITS.initialSize,
+                      compactToolCalls: true,
                     }
-                  : { threadId: id, limit: REMOTE_HISTORY_LIMITS.initialSize }
+                  : {
+                      threadId: id,
+                      limit: REMOTE_HISTORY_LIMITS.initialSize,
+                      compactToolCalls: true,
+                    }
                 : after
                   ? { threadId: id, afterItemId: after }
                   : { threadId: id },
@@ -4760,6 +4810,9 @@ export default function App() {
                         // 稳定的 `imageCall`（见上），别在这里内联箭头：它会进
                         // `useImageData` 的依赖数组，换身份即等于每次渲染重拉图片。
                         call={imageCall}
+                        // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
+                        // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
+                        onLoadFullItem={loadFullToolItem}
                         structuralVersion={current?.session.structuralVersion ?? 0}
                         // 纯文本增长（流式 delta / CoT 摘要）不会动结构版本，但
                         // 跟随贴底必须知道它：回答被 CoT 块或工具卡顶到非尾部时，
