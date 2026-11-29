@@ -1908,6 +1908,10 @@ export default function App() {
         opts?.prefetched && opts.prefetched.threadId === id
           ? opts.prefetched
           : undefined;
+      // 预取已经被上面的补齐分支收下（`catchingUp` / `silentTopUp`）：下面的
+      // warm 早退别再收第二遍——同一条回包落地两次虽然幂等，但会让「谁负责这条
+      // 读」变成两处，日后改一处必然漏另一处。
+      let prefetchConsumed = false;
       if (c0) {
         void c0.request("thread/subscribe", { threadIds: win }).catch(() => {});
         // 冷+在跑（原逻辑）：内容确定要被替换，收紧门槛。
@@ -1939,6 +1943,7 @@ export default function App() {
           // 复用预取的**尾部**读时，分页必须按它重建（尾部窗口给的是权威边界）；
           // 差量读则与下面的 `after` 判定同口径。
           const reuseMode = reusedTopUp?.mode;
+          if (reusedTopUp) prefetchConsumed = true;
           void (async () => {
             let failed: unknown = null;
             try {
@@ -2019,7 +2024,7 @@ export default function App() {
         // 尾部」的那一截（`noneNeedsCatchUp` 的缓存会话，或一条差量）。过去这里
         // 直接早退、由上面的静默补齐另发一条，等于同一次补齐打两遍线。现在把
         // 预取的结果收下，不再等第二条。
-        if (prefetchedHere && curView) {
+        if (prefetchedHere && curView && !prefetchConsumed) {
           void prefetchedHere.promise
             .then((r) => {
               // 期间切了会话/换了连接：这条结果不再属于当前视图。
