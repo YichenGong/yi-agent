@@ -225,6 +225,24 @@ MCP（Model Context Protocol）让你把外部工具接进来：GitHub、数据�
 **开关**：TUI 里 `/mcp`（`on|off|reload|enable <server>|disable <server>|status`）；
 桌面端「设置 → MCP」有全局与逐 server 的开关。
 
+## 项目看板（Superpowers Kanban）
+
+桌面 App 里可以给项目挂一块**看板**：把已经写好的 spec + plan 交给它，它就在独立的
+git worktree 里自动写代码、跑测试、自我验证，最后按队列一张一张合入 `main`。你只
+需要在两个时刻出手——遇到需要拍板的歧义，或者点一下「合并」。
+
+一句话概括工作流：**前台对话对齐 spec/plan → 说一句「加到看板」→ 后台 worktree 并行
+实现 → 串行合并队列合入 `main`。** 写代码可以并行，合并严格串行，一次只合一张，冲突
+解不了会停下来问你。
+
+前置依赖是 [superpowers](https://github.com/obra/superpowers) 技能集：上游的
+`brainstorming` 与 `writing-plans` 负责产出 spec 和 plan。第一次打开看板时，新手引导
+会检测它是否已安装；没装可以直接点「一键安装 Superpowers」，也可以按
+[配合 superpowers 使用](../README.md) 里的命令在终端手动安装。
+
+完整的四列状态说明、合并队列规则、异常处理与命令速查，见
+[看板使用指南](kanban-guide.md)。
+
 ## 远程连接（实验性）
 
 `app-server` 支持通过 WebSocket 提供服务，供网络客户端连接。**每条连接都要用已配对

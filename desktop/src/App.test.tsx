@@ -9807,6 +9807,202 @@ describe("App 项目看板入口", () => {
     );
   });
 
+  it("首次点「添加看板」成功后自动打开项目看板并弹出新手引导", async () => {
+    // 首次装配看板是引导最自然的触发点：板子刚建好，用户下一步就要看四列。
+    // 全局 beforeEach 已经清过 localStorage，所以这里天然是「未看过」。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    // `kanban/installed` 必须是**有状态**的：添加前为空、添加后才有这一项。
+    // 写死空数组的话 `refreshKanbanAdded()` 读完仍是「未添加」，常驻行永远不会
+    // 出现——与真实宿主行为不符，也让「关掉引导后再点一次」无从断言。
+    const installed: string[] = [];
+    state.dataSources["kanban/installed"] = () => ({ installed: [...installed] });
+    state.dataSources["kanban/add"] = () => {
+      installed.push("/proj");
+    };
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    openGroupMenu("/proj");
+    fireEvent.click(screen.getByText("添加看板"));
+
+    // 成功之后：看板打开 + 引导弹出。
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(screen.getByText("认识项目看板")).toBeTruthy();
+
+    // 关掉引导即记已读；再点常驻行不再自动弹（否则每次进看板都被打断）。
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(localStorage.getItem("yi-agent.kanban.guide.seen")).toBe("v1");
+
+    const row = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    fireEvent.click(row);
+    await waitFor(() => expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("首次打开已添加项目的看板时自动弹出新手引导，关闭后可从顶栏「使用说明」重看", async () => {
+    // 第二条触发路径：项目早就是「已添加」状态（升级上来的用户，或添加后没当场看），
+    // 引导不能只挂在「添加」那一次点击上。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    render(<App />);
+    const row = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.click(row);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(screen.getByText("认识项目看板")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 已读之后自动弹窗不再出现，但顶栏入口必须还在：否则用户看漏了就没法再看。
+    const guide = screen.getByRole("button", { name: "使用说明" });
+    fireEvent.click(guide);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(localStorage.getItem("yi-agent.kanban.guide.seen")).toBe("v1");
+  });
+
+  it("添加看板失败时不弹出新手引导", async () => {
+    // 失败时用户该先看错误。引导叠在错误上会让人以为「添加成功了但界面坏了」。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: [] });
+    state.dataSources["kanban/add"] = () => {
+      throw new Error("落盘失败");
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+    );
+
+    openGroupMenu("/proj");
+    fireEvent.click(screen.getByText("添加看板"));
+
+    await waitFor(() => expect(screen.getByText(/添加看板失败/)).toBeTruthy());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // 失败不能记已读，否则用户修好之后再添加就再也看不到引导了。
+    expect(localStorage.getItem("yi-agent.kanban.guide.seen")).toBeNull();
+  });
+
+  it("一键安装时建会话失败不记已读，引导仍可重试", async () => {
+    // 与上一条同一取向：只有**真的建出会话**才算「用户走过这条路」。否则会话建
+    // 失败、引导又被标记已读，用户既没装成，下次也不会再被提示——入口只剩顶栏
+    // 那个「使用说明」，等于把一次网络抖动变成永久静默。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    state.dataSources["skill/list"] = () => ({
+      groups: [],
+      roots: { project: "", user: "", system: "" },
+    });
+    state.dataSources["thread/start"] = () => {
+      throw new Error("连接已断开");
+    };
+    render(<App />);
+    const row = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.click(row);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: /准备与上手/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "一键安装 Superpowers" }),
+    );
+
+    // 弹窗内联报错、保持打开，且**不**写已读。
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(localStorage.getItem("yi-agent.kanban.guide.seen")).toBeNull();
+    // 按钮恢复可点，用户能重试或改用手动命令。
+    expect(
+      screen.getByRole("button", { name: "一键安装 Superpowers" }),
+    ).toHaveProperty("disabled", false);
+  });
+
+
+  it("在引导第 3 步点「一键安装 Superpowers」会新建会话并发送安装指令", async () => {
+    // 安装走正常会话而不是后台 shell（spec 非目标第二条），所以这里断言的正是
+    // 「先 thread/start、再往那条新会话里 turn/start」这条链路。
+    state.kanbanFlagEnabled = true;
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    // 空列表 ⇒ 弹窗走「尚未安装」分支，才有一键安装按钮。
+    state.dataSources["skill/list"] = () => ({
+      groups: [],
+      roots: { project: "", user: "", system: "" },
+    });
+    // 固定 id，好断言安装指令落进的正是这一条新会话。
+    // `threadStartParams` 只在本地槽位下带 `cwd`，这里顺带把 cwd 回显出来。
+    state.dataSources["thread/start"] = (params: unknown) => ({
+      thread_id: "install-thread",
+      cwd: (params as { cwd?: string }).cwd ?? "/w",
+      model: "m",
+      permission_mode: "normal",
+    });
+    render(<App />);
+    const row = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.click(row);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: /准备与上手/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "一键安装 Superpowers" }),
+    );
+
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
+    );
+    const start = clients[0].requests.find((r) => r.method === "thread/start")!;
+    // 会话要落在看板所属项目里：安装本身与项目无关，但会话要有 cwd，落在用户
+    // 当下正在看的项目里最符合预期。
+    expect(start.params).toMatchObject({ cwd: "/proj" });
+
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(true),
+    );
+    const turn = clients[0].requests.find((r) => r.method === "turn/start")!;
+    const turnParams = turn.params as {
+      threadId?: string;
+      input?: { type: string; text?: string }[];
+    };
+    // 必须发进**新建的那一条**，不能落到发起安装前选中的旧会话。
+    expect(turnParams.threadId).toBe("install-thread");
+    const text = turnParams.input?.find((b) => b.type === "text")?.text ?? "";
+    expect(text).toContain("https://github.com/obra/superpowers.git");
+    expect(text).toContain("~/.yi-agent/skills");
+    expect(text).toContain("brainstorming");
+
+    // 安装已交出去：弹窗关闭、看板退出（`newThread` 会切到新会话视图）。
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("关闭看板")).toBeNull());
+    expect(localStorage.getItem("yi-agent.kanban.guide.seen")).toBe("v1");
+  });
+
+
 });
 
 describe("App 模块收集", () => {
