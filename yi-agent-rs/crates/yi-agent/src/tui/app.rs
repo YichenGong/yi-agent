@@ -1065,46 +1065,165 @@ impl ModelState {
     }
 }
 
-/// `/model set-default` / `set-subagent` 的目标。
+/// `/model` 选择器的模式。
 ///
-/// 两者的差别不只是写哪个字段：subagent 可以「跟随全局默认」（写 `None`），
-/// 而默认模型没有「不设」这个状态——清掉它等于让机器退回未配置。
+/// - `Session`：裸 `/model` 打开的统一入口面板（切换本会话模型 + 管理动作）。
+/// - `Default` / `Subagent`：修改全局默认 / 子 agent 指针的子选择器。
+///   subagent 可以「跟随全局默认」（写 `None`），默认模型没有「不设」这个状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelPickerKind {
+    Session,
     Default,
     Subagent,
 }
 
-/// subagent 选择器首行的哨兵文本。
+/// `Session` 面板末尾的管理动作。
+///
+/// 构造点在 `ModelPicker::new_session`（`Session` 面板），消费点（Enter 分派）
+/// 在裸 `/model` 的模态按键流转里；该流转尚未接线，故此处暂时允许未构造。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelPickerAction {
+    AddModel,
+    OpenSetDefault,
+    OpenSetSubagent,
+}
+
+/// 选择器中的可选项。强类型替代哨兵字符串，避免与真实模型名冲突。
+///
+/// `Action` 的消费点（Enter 分派）在裸 `/model` 的模态按键流转里，尚未接线。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickerItem {
+    Model {
+        name: String,
+        provider: String,
+        model: String,
+        is_default: bool,
+        is_subagent: bool,
+        is_current: bool,
+    },
+    FollowGlobal,
+    Action(ModelPickerAction),
+}
+
+/// subagent / session 选择器中「跟随全局默认」项的展示文案。
 const FOLLOW_GLOBAL_LABEL: &str = "（跟随全局默认）";
 
-/// `/model set-default|set-subagent` 的选择器：上下选、Enter 写、Esc 取消。
+/// `/model` 选择器：上下选、Enter 确认、Esc 取消。
 struct ModelPicker {
     kind: ModelPickerKind,
-    /// 第一项对 `Subagent` 是「（跟随全局默认）」哨兵；其余是清单显示名。
-    entries: Vec<String>,
+    items: Vec<PickerItem>,
     selected: usize,
+    /// 子选择器（`Default`/`Subagent`）由 `Session` 面板进入时为 `true`，
+    /// 按 `Esc` 返回 `Session` 面板而非直接关闭。
+    ///
+    /// 读取点在模态按键流转里（`Esc` 分支），该流转在后续任务接管本选择器
+    /// 时接线；这里先允许未读，避免为凑用途而写死代码。
+    #[allow(dead_code)]
+    return_to_session: bool,
 }
 
 impl ModelPicker {
     fn new(kind: ModelPickerKind, catalog: &yi_agent_runtime::models::ModelCatalog) -> Self {
-        let mut entries: Vec<String> = Vec::new();
+        Self::new_subpicker(kind, catalog, false)
+    }
+
+    fn new_subpicker(
+        kind: ModelPickerKind,
+        catalog: &yi_agent_runtime::models::ModelCatalog,
+        return_to_session: bool,
+    ) -> Self {
+        debug_assert!(kind != ModelPickerKind::Session);
+        let mut items: Vec<PickerItem> = Vec::new();
         if kind == ModelPickerKind::Subagent {
-            entries.push(FOLLOW_GLOBAL_LABEL.to_string());
+            items.push(PickerItem::FollowGlobal);
         }
-        entries.extend(catalog.models.iter().map(|m| m.name.clone()));
+        for entry in &catalog.models {
+            let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
+            let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
+            items.push(PickerItem::Model {
+                name: entry.name.clone(),
+                provider: entry.provider.as_str().to_string(),
+                model: entry.model.clone(),
+                is_default,
+                is_subagent,
+                is_current: false,
+            });
+        }
         // 预选当前值：打开就落在第一项会让「按一下 Enter」变成一次误改。
         let current = match kind {
             ModelPickerKind::Default => catalog.default_model.clone(),
             ModelPickerKind::Subagent => catalog.subagent_model.clone(),
+            ModelPickerKind::Session => None,
         };
         let selected = current
-            .and_then(|name| entries.iter().position(|entry| entry == &name))
+            .and_then(|name| {
+                items.iter().position(
+                    |item| matches!(item, PickerItem::Model { name: n, .. } if n == &name),
+                )
+            })
             .unwrap_or(0);
         Self {
             kind,
-            entries,
+            items,
             selected,
+            return_to_session,
+        }
+    }
+
+    /// 裸 `/model` 的统一入口面板：构造点在 `run_loop` 打开选择器时，
+    /// 该接线尚未落地，故此处暂时允许未调用。
+    #[allow(dead_code)]
+    fn new_session(
+        catalog: &yi_agent_runtime::models::ModelCatalog,
+        current_model_ref: Option<&str>,
+    ) -> Self {
+        if catalog.models.is_empty() {
+            return Self {
+                kind: ModelPickerKind::Session,
+                items: vec![PickerItem::Action(ModelPickerAction::AddModel)],
+                selected: 0,
+                return_to_session: false,
+            };
+        }
+        let mut items: Vec<PickerItem> = Vec::with_capacity(catalog.models.len() + 4);
+        for entry in &catalog.models {
+            let is_default = catalog.default_model.as_deref() == Some(entry.name.as_str());
+            let is_subagent = catalog.subagent_model.as_deref() == Some(entry.name.as_str());
+            let is_current = match current_model_ref {
+                Some(name) => entry.name == name,
+                None => is_default,
+            };
+            items.push(PickerItem::Model {
+                name: entry.name.clone(),
+                provider: entry.provider.as_str().to_string(),
+                model: entry.model.clone(),
+                is_default,
+                is_subagent,
+                is_current,
+            });
+        }
+        items.push(PickerItem::FollowGlobal);
+        items.push(PickerItem::Action(ModelPickerAction::AddModel));
+        items.push(PickerItem::Action(ModelPickerAction::OpenSetDefault));
+        items.push(PickerItem::Action(ModelPickerAction::OpenSetSubagent));
+
+        let selected = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    PickerItem::Model {
+                        is_current: true,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(0);
+        Self {
+            kind: ModelPickerKind::Session,
+            items,
+            selected,
+            return_to_session: false,
         }
     }
 
@@ -1113,18 +1232,22 @@ impl ModelPicker {
     }
 
     fn move_down(&mut self) {
-        if self.selected + 1 < self.entries.len() {
+        if self.selected + 1 < self.items.len() {
             self.selected += 1;
         }
     }
 
-    /// 外层 `None` = 清单为空（无可选）；内层 `None` = 清除指针。
+    fn selected_item(&self) -> Option<&PickerItem> {
+        self.items.get(self.selected)
+    }
+
+    /// 外层 `None` = 无可选模型（清单为空或选中了动作项）；内层 `None` = 清除指针（跟随全局默认）。
     fn selected_name(&self) -> Option<Option<String>> {
-        let entry = self.entries.get(self.selected)?;
-        if self.kind == ModelPickerKind::Subagent && entry == FOLLOW_GLOBAL_LABEL {
-            return Some(None);
+        match self.selected_item()? {
+            PickerItem::FollowGlobal => Some(None),
+            PickerItem::Model { name, .. } => Some(Some(name.clone())),
+            PickerItem::Action(_) => None,
         }
-        Some(Some(entry.clone()))
     }
 }
 
@@ -3351,7 +3474,15 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                         return true;
                     };
                     let kind = picker.kind;
+                    // `Session` 面板的完整按键流转由后续任务接管；此处先直接关闭，
+                    // 避免选择器停在一个无人处理的模态里（也不写盘）。
+                    if kind == ModelPickerKind::Session {
+                        popup_stack.model_picker = None;
+                        return true;
+                    }
                     let result = match kind {
+                        // 上面已提前返回。
+                        ModelPickerKind::Session => unreachable!(),
                         ModelPickerKind::Default => yi_agent_runtime::models::set_default_model(
                             model_state.path(),
                             selected.as_deref(),
@@ -3365,6 +3496,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                         Ok(()) => {
                             wrote = true;
                             let what = match kind {
+                                ModelPickerKind::Session => unreachable!(),
                                 ModelPickerKind::Default => "默认模型",
                                 ModelPickerKind::Subagent => "子 agent 模型",
                             };
@@ -4842,11 +4974,13 @@ fn render_model_picker(
     use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
     let title = match picker.kind {
+        // `Session` 面板的完整渲染由后续任务接管；此处先用与 Default 同宽的浮层。
+        ModelPickerKind::Session => "选择模型",
         ModelPickerKind::Default => "选择默认模型",
         ModelPickerKind::Subagent => "选择子 agent 模型",
     };
     // 行数 + 边框 + 提示行。上限与向导一致，避免在超大终端里占满一屏。
-    let wanted = picker.entries.len() as u16 + 3;
+    let wanted = picker.items.len() as u16 + 3;
     let height = wanted.clamp(6, 20).min(area.height);
     let width = area.width.saturating_sub(4).clamp(32, 60).min(area.width);
     let box_area = ratatui::layout::Rect {
@@ -4859,7 +4993,7 @@ fn render_model_picker(
 
     let dim = Style::new().fg(theme.fg_faint).add_modifier(Modifier::DIM);
     let selected_style = Style::new().fg(theme.sel_fg).bg(theme.sel_bg);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(picker.entries.len() + 1);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(picker.items.len() + 1);
     // 可显示行数扣掉边框 2 行与提示 1 行；条目多于可视区时以选中项为中心
     // 滚动，否则选中项跑到框外，用户看不到自己选了什么。
     let visible = usize::from(box_area.height.saturating_sub(3));
@@ -4868,8 +5002,14 @@ fn render_model_picker(
     } else {
         0
     };
-    for (index, entry) in picker.entries.iter().enumerate().skip(start).take(visible) {
-        let text = format!("  {entry}");
+    for (index, item) in picker.items.iter().enumerate().skip(start).take(visible) {
+        // 临时占位标签：`Session` 的标记与详情排版由后续任务统一改造。
+        let label = match item {
+            PickerItem::Model { name, .. } => name.as_str(),
+            PickerItem::FollowGlobal => FOLLOW_GLOBAL_LABEL,
+            PickerItem::Action(_) => "",
+        };
+        let text = format!("  {label}");
         if index == picker.selected {
             lines.push(Line::from(Span::styled(text, selected_style)));
         } else {
@@ -16186,10 +16326,10 @@ mod tests {
         let picker = ModelPicker::new(ModelPickerKind::Subagent, &catalog);
         assert_eq!(picker.selected, 0);
         assert_eq!(picker.selected_name(), Some(None));
-        assert_eq!(
-            picker.entries.first().map(String::as_str),
-            Some(FOLLOW_GLOBAL_LABEL)
-        );
+        assert!(matches!(
+            picker.items.first(),
+            Some(PickerItem::FollowGlobal)
+        ));
     }
 
     /// 默认模型选择器没有「清除」行：清空 `default_model` 等于让机器退回未配置。
@@ -16197,7 +16337,7 @@ mod tests {
     fn set_default_picker_has_no_clear_row() {
         let catalog = model_catalog_for_tests();
         let picker = ModelPicker::new(ModelPickerKind::Default, &catalog);
-        assert_eq!(picker.entries.len(), catalog.models.len());
+        assert_eq!(picker.items.len(), catalog.models.len());
         // 预选当前默认（`A`），而不是第一项之外的东西。
         assert_eq!(picker.selected_name(), Some(Some("A".to_string())));
     }
@@ -16212,7 +16352,71 @@ mod tests {
         for _ in 0..10 {
             picker.move_down();
         }
-        assert_eq!(picker.selected, picker.entries.len() - 1);
+        assert_eq!(picker.selected, picker.items.len() - 1);
+    }
+
+    /// `Session` 面板列出所有模型 + 跟随全局默认 + 三个动作项，
+    /// 并预选当前生效模型（覆盖优先于全局默认）。
+    #[test]
+    fn session_picker_preselects_current_override_or_default() {
+        let mut catalog = model_catalog_for_tests();
+        catalog.subagent_model = Some("C".into());
+
+        // 有会话覆盖 B：预选 B，且 B 标 is_current，A 标 is_default，C 标 is_subagent。
+        let picker = ModelPicker::new_session(&catalog, Some("B"));
+        assert_eq!(picker.kind, ModelPickerKind::Session);
+        assert_eq!(picker.selected, 1);
+        assert!(matches!(
+            picker.selected_item(),
+            Some(PickerItem::Model {
+                name,
+                is_current: true,
+                is_default: false,
+                is_subagent: false,
+                ..
+            }) if name == "B"
+        ));
+        // 条目顺序：A, B, C, FollowGlobal, AddModel, OpenSetDefault, OpenSetSubagent
+        assert_eq!(picker.items.len(), 7);
+        assert!(matches!(picker.items[3], PickerItem::FollowGlobal));
+        assert!(matches!(
+            picker.items[4],
+            PickerItem::Action(ModelPickerAction::AddModel)
+        ));
+        assert!(matches!(
+            picker.items[5],
+            PickerItem::Action(ModelPickerAction::OpenSetDefault)
+        ));
+        assert!(matches!(
+            picker.items[6],
+            PickerItem::Action(ModelPickerAction::OpenSetSubagent)
+        ));
+
+        // 无会话覆盖：回落预选 default_model（A）。
+        let picker_default = ModelPicker::new_session(&catalog, None);
+        assert_eq!(picker_default.selected, 0);
+        assert!(matches!(
+            picker_default.selected_item(),
+            Some(PickerItem::Model {
+                name,
+                is_current: true,
+                is_default: true,
+                ..
+            }) if name == "A"
+        ));
+    }
+
+    /// 清单为空时，`Session` 面板仅提供「+ 新增模型」，避免无意义的空操作项。
+    #[test]
+    fn session_picker_with_empty_catalog_only_offers_add_model() {
+        let empty = yi_agent_runtime::models::ModelCatalog::default();
+        let picker = ModelPicker::new_session(&empty, None);
+        assert_eq!(picker.items.len(), 1);
+        assert_eq!(picker.selected, 0);
+        assert!(matches!(
+            picker.selected_item(),
+            Some(PickerItem::Action(ModelPickerAction::AddModel))
+        ));
     }
 
     /// 选中项写到盘上，且只改指针不动条目。
