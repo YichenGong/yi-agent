@@ -295,6 +295,13 @@ desktop-check:
     cd ../desktop && npx tsc --noEmit
     cd ../desktop && npx vitest run
 
+# 桌面端原生壳层（Tauri Rust）测试。
+# 独立于 `yi-agent-rs` workspace，依赖 macOS AppKit / Tauri 编译条件，故不进 `ci`。
+# 干净 checkout 缺失 dist/ 与 externalBin 时由脚本自动补最小占位并在退出后清理，
+# 不覆盖本地已有的真实构建产物。
+desktop-rust-check *ARGS:
+    bash ../desktop/scripts/test-tauri-rust.sh {{ARGS}}
+
 # 共享运行时生命周期：真进程验收 + 各层集成目标。
 #
 # 为什么是单独 recipe 而不是塞进 `test`：这里的目标多数会真的 spawn guardian／
