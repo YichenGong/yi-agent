@@ -156,6 +156,19 @@ pub(crate) fn ipc_error_message(error: &IpcError) -> Option<String> {
         )) => Some(format!(
             "a settled parent task (state: {state}) cannot spawn descendants"
         )),
+        // A leaf is depth 2 by design: the tree is root -> child -> leaf, and a
+        // third level is refused. Without this arm the leaf's `spawn_agent` came
+        // back as a bare `invalid_state`, so the model could not tell a policy
+        // limit from a transient failure and retried a spawn that can never
+        // succeed. The reason states the limit *and* what is left to do, because
+        // the caller is a model that must decide its next step from this text.
+        IpcError::Runtime(RuntimeCoordinatorError::Spawn(
+            yi_agent_core::subagent::supervisor::SpawnError::MaximumDepthReached,
+        )) => Some(
+            "a leaf task cannot spawn descendants: the task tree is limited to two levels \
+             (root -> child -> leaf), so this task must do the work itself"
+                .into(),
+        ),
         // A fork rejection is the caller's mistake (unknown, incomplete, or
         // mismatched token), so the reason is safe to hand back verbatim rather
         // than leaving the client with only a bare code.
@@ -331,6 +344,44 @@ mod tests {
             Some("root t-1 is still owned by an active client"),
             "the daemon already phrased this for the caller; withholding it leaves \
              invalid_state with no owner, root or project named"
+        );
+    }
+
+    /// A leaf agent asking for a child is a policy answer, not a daemon fault:
+    /// the tree is only two levels deep on purpose. Without a message the model
+    /// sees a bare `invalid_state` and keeps retrying a spawn that can never
+    /// succeed, instead of telling the user what it is.
+    ///
+    /// The message must also say what is left to do. "Refused" alone still leaves
+    /// the model guessing, and the leaf has exactly one alternative: do the work
+    /// itself. That is the part a model acts on, so it is pinned here.
+    #[test]
+    fn a_leaf_spawn_names_the_depth_limit_on_the_wire() {
+        let error = IpcError::Runtime(RuntimeCoordinatorError::Spawn(
+            yi_agent_core::subagent::supervisor::SpawnError::MaximumDepthReached,
+        ));
+        let message = ipc_error_message(&error)
+            .expect("a depth refusal must not reach the model as a bare invalid_state");
+        assert!(
+            message.contains("leaf"),
+            "the message has to say the caller is a leaf, got {message:?}"
+        );
+        assert!(
+            message.contains("descendant"),
+            "the message has to say what was refused, got {message:?}"
+        );
+        assert!(
+            message.contains("two levels"),
+            "the message has to name the depth limit, not just the refusal, got {message:?}"
+        );
+        assert!(
+            message.contains("itself"),
+            "the message has to say what the leaf can do instead, got {message:?}"
+        );
+        assert_eq!(
+            ipc_error_code(&error),
+            IpcErrorCode::InvalidState,
+            "a depth refusal is an invalid-state answer, not internal: {message}"
         );
     }
 

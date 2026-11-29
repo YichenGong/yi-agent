@@ -2952,7 +2952,8 @@ pub(crate) fn spawn_agent_description() -> &'static str {
     "Create an asynchronously scheduled direct child agent. A 'coding' child needs a git \
      worktree with at least one commit; when the spawn is refused with 'coding_requires_git', \
      ask the user whether to create one there, and do not retry a coding spawn in this session \
-     once they decline."
+     once they decline. The task tree is only two levels deep (root -> child -> leaf): an agent \
+     that is already a leaf cannot spawn, so do that work yourself instead."
 }
 
 /// `spawn_agent` 的 JSON schema。
@@ -3599,6 +3600,13 @@ mod tests {
         assert!(
             description.contains("coding_requires_git"),
             "the model knows this code only if the tool description names it: {description}"
+        );
+        // A leaf that tries to spawn only learns the limit from a refusal. The
+        // description is the one place the model can learn it *before* wasting a
+        // call, so the two-level rule has to be stated here.
+        assert!(
+            description.contains("two levels"),
+            "the description must state the two-level limit so a leaf does not try: {description}"
         );
         let workdir = schema["properties"]["workdir"]["description"]
             .as_str()
