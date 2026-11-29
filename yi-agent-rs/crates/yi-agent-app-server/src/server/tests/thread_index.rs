@@ -3144,34 +3144,6 @@ async fn a_degraded_conversation_announces_the_attach_cause() {
     );
 }
 
-/// Forwarding the cause must not forward a credential.
-///
-/// The delegation warning forwards `tooling_error` verbatim, and its `Daemon` arm
-/// can contain the daemon's own rendering of a refusal. `RootAuthorization` is the
-/// one value on this path that carries a live capability, and its `Debug` is
-/// hand-written to print `<redacted>`. This test pins that the hand-written `Debug`
-/// is what an operator (and therefore that notification) actually sees -- if it
-/// were ever replaced by a derive, the capability would start travelling to the UI.
-#[test]
-fn a_forwarded_cause_never_carries_the_capability() {
-    let authorization = yi_agent_lifecycle::types::RootAuthorization {
-        scope_key: "scope-1".into(),
-        daemon_instance_id: "daemon-1".into(),
-        client_run_id: "client-1".into(),
-        root_id: "root-1".into(),
-        capability: "rootcap1:super-secret-material".into(),
-    };
-    let rendered = format!("{authorization:?}");
-    assert!(
-        !rendered.contains("super-secret-material"),
-        "the capability must stay redacted in any diagnostic that can reach the UI: {rendered}"
-    );
-    assert!(
-        rendered.contains("root-1"),
-        "redaction must not cost the fields that make the message useful: {rendered}"
-    );
-}
-
 /// 等待某条响应帧，把**中途读到的**通知原样收集并按需断言。
 ///
 /// `read_response` 只返回匹配 id 的那一帧，途中的通知被丢掉；这里需要「响应之后

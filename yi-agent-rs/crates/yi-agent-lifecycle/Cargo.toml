@@ -1,6 +1,6 @@
 [package]
 name = "yi-agent-lifecycle"
-description = "Shared, dependency-light lifecycle control protocol for the yi-agent runtime"
+description = "Shared, dependency-light socket scope and deadline accounting for the yi-agent runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,12 +11,15 @@ authors.workspace = true
 # Deliberately no tokio, no rusqlite, no yi-agent-core, no provider. The desktop
 # shell links this crate; anything heavier would pull SQLite and the model stack
 # into the Tauri binary. `cargo tree -p yi-agent-lifecycle` is the guard.
+#
+# `sha2` is the only runtime dependency: `scope::socket_directory` hashes the
+# canonical runtime directory into the socket path.
 [dependencies]
+sha2 = "0.10"
+
+# The daemon-socket contract test reads its fixture with serde/serde_json; the
+# probe example emits serde_json. Nothing in `src/` derives serde any more.
+[dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
-sha2 = "0.10"
-getrandom = "0.3"
-libc = "0.2"
-
-[dev-dependencies]
 tempfile = "3"
