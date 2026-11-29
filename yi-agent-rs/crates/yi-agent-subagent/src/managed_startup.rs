@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! prepare, register_business, heartbeat, authorize_root,
-//! attach_root, bind_driver, open_managed_channel, admit_turn
+//! attach_root, open_managed_channel, admit_turn
 //! ```
 //!
 //! Each step exists because skipping it produces a specific, quiet failure:
@@ -24,7 +24,6 @@
 //!   it attaches a root nobody authorized; a managed daemon refuses the attach, and
 //!   a client that retried with its own key would be asking for an unattributed root.
 //! * **attach_root** -- the root itself, whose id must be the one authorized.
-//! * **bind_driver** -- the foreground driver, which carries turn activity.
 //! * **open_managed_channel** -- the private spawn channel. Without it a tool
 //!   process belongs to no client, so nothing can reclaim it.
 //! * **admit_turn** -- only now may the conversation run.
@@ -52,7 +51,6 @@ pub enum ManagedStartStage {
     Heartbeat,
     AuthorizeRoot,
     AttachRoot,
-    BindDriver,
     OpenManagedChannel,
     AdmitTurn,
 }
@@ -66,21 +64,19 @@ impl ManagedStartStage {
             Self::Heartbeat => "heartbeat",
             Self::AuthorizeRoot => "authorize_root",
             Self::AttachRoot => "attach_root",
-            Self::BindDriver => "bind_driver",
             Self::OpenManagedChannel => "open_managed_channel",
             Self::AdmitTurn => "admit_turn",
         }
     }
 
     /// Every stage in order, for tests and diagnostics.
-    pub fn all() -> [Self; 8] {
+    pub fn all() -> [Self; 7] {
         [
             Self::Prepare,
             Self::RegisterBusiness,
             Self::Heartbeat,
             Self::AuthorizeRoot,
             Self::AttachRoot,
-            Self::BindDriver,
             Self::OpenManagedChannel,
             Self::AdmitTurn,
         ]
@@ -325,12 +321,11 @@ mod tests {
                 "heartbeat",
                 "authorize_root",
                 "attach_root",
-                "bind_driver",
                 "open_managed_channel",
                 "admit_turn",
             ]
         );
-        assert_eq!(start.completed().len(), 8);
+        assert_eq!(start.completed().len(), 7);
         assert!(start.stopped().is_none());
     }
 
@@ -466,7 +461,6 @@ mod tests {
                 "heartbeat",
                 "authorize_root",
                 "attach_root",
-                "bind_driver",
                 "open_managed_channel",
                 "admit_turn",
             ]

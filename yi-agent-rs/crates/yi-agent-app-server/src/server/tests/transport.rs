@@ -249,7 +249,6 @@ async fn driver_reports_finished_when_writer_fails() {
         std::env::temp_dir(),
         None,
         None,
-        None,
     ));
 
     prompt_tx
@@ -328,7 +327,6 @@ async fn idle_driver_serves_a_session_command_without_a_new_turn() {
         tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
         None,
         std::env::temp_dir(),
-        None,
         None,
         None,
     ));

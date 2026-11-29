@@ -693,7 +693,6 @@ fn a_managed_headless_run_walks_the_startup_stages_in_order() -> anyhow::Result<
             "heartbeat",
             "authorize_root",
             "attach_root",
-            "bind_driver",
             "open_managed_channel",
             "admit_turn",
         ],
@@ -741,7 +740,6 @@ fn a_refused_managed_start_never_falls_back_to_an_embedded_daemon() -> anyhow::R
         "heartbeat",
         "authorize_root",
         "attach_root",
-        "bind_driver",
         "open_managed_channel",
         "admit_turn",
     ] {
@@ -895,7 +893,6 @@ fn an_embedded_run_never_reports_a_managed_stage() -> anyhow::Result<()> {
         "heartbeat",
         "authorize_root",
         "attach_root",
-        "bind_driver",
         "open_managed_channel",
         "admit_turn",
     ] {

@@ -416,8 +416,6 @@ where
             subagent_rx,
             mcp,
             mcp_workdir,
-            // Resolved from the conversation's own root on the first turn.
-            None,
             side_source,
             // The cold restore already tolerates a degraded attach; this lets a
             // later turn retry it under this conversation's own sandbox baseline

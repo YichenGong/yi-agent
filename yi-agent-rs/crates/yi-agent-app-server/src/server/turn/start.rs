@@ -366,8 +366,6 @@ pub(crate) async fn start_thread_core(
         subagent_rx,
         mcp,
         mcp_workdir,
-        // Resolved from the conversation's own root on the first turn.
-        None,
         side_source,
         // A degraded attach opens the conversation anyway; this is how a later turn
         // retries it once the cause (a startup lease race, a daemon still coming up)

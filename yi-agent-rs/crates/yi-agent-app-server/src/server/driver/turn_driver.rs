@@ -69,14 +69,6 @@ pub(crate) async fn run_thread_driver(
     // 该 thread 的 cwd：`config.workdir` 在 driver 里被 clone 过多次，但
     // MCP 配置固定在 thread cwd 下的 `.yi-agent/mcp.json`，故显式传入更清楚。
     mcp_workdir: std::path::PathBuf,
-    // This process's authority to drive foreground roots, when it has one.
-    //
-    // `None` is the honest answer for an embedded runtime, a build without the
-    // contract and a runtime whose guardian refused; in every one of those the turn
-    // runs with legacy semantics, which is exactly the promise the contract makes.
-    // The host is shared by every thread because the control channel accounts for
-    // *clients*: one lease per thread would look like several frontends.
-    foreground_host: Option<Arc<crate::server::foreground::ForegroundDispatch>>,
     // This conversation as a *parent*: the source a `/side` inherits, when the
     // host has the side capability. `None` for a host without it, and for a
     // conversation that had nothing forkable when its driver started.
@@ -99,13 +91,6 @@ pub(crate) async fn run_thread_driver(
     // process restarts.
     reattacher: Option<crate::server::thread_index::DelegationReattacher>,
 ) {
-    // Foreground authority is per *process*, so it is resolved once -- lazily, from
-    // the first root this thread is handed -- and kept for the life of the driver. A
-    // lease registered per turn would look like a new client every time and keep the
-    // runtime alive after the window closed.
-    let mut foreground_host: Option<Arc<crate::server::foreground::ForegroundDispatch>> =
-        foreground_host;
-    let mut foreground_host_resolved = foreground_host.is_some();
     // The root this thread drives its activity through, captured on the turn that
     // activated it. Later turns carry `activate: None` (activation is once per thread),
     // so the driver has to remember instead of asking the prompt again.
@@ -351,34 +336,6 @@ pub(crate) async fn run_thread_driver(
                 }
             }
         }
-        // Foreground activity for this turn. Resolved on the first root the driver sees
-        // and reused afterwards; a failure here leaves the turn running with legacy
-        // semantics rather than aborting a working conversation.
-        let mut foreground_turn: Option<yi_agent_subagent::foreground::ForegroundTurn> = None;
-        if let Some(root) = foreground_root.as_ref() {
-            if root.is_managed() {
-                // A managed conversation has no lease of its own to register with: the
-                // App's lease belongs to the desktop shell. It binds with the authority
-                // the shell brokered for *this* root, and only if that authority exists.
-                foreground_turn =
-                    crate::server::foreground::ForegroundDispatch::begin_authorized(root, &turn_id);
-            } else {
-                if !foreground_host_resolved {
-                    foreground_host_resolved = true;
-                    match crate::server::foreground::ForegroundDispatch::connect_root(root) {
-                        Ok(Some(host)) => foreground_host = Some(Arc::new(host)),
-                        Ok(None) => {}
-                        Err(cause) => {
-                            tracing::warn!(%cause, "foreground authority unavailable for this thread")
-                        }
-                    }
-                }
-                if let Some(host) = foreground_host.as_ref() {
-                    foreground_turn = host.begin(root, &turn_id);
-                }
-            }
-        }
-
         // 本回合能否委派，只取决于这一轮是否**持有一个已 attach、已激活的 root**。
         //
         // 委派工具是装配期注册的（`register_attached_root_tools_in_thread`），它们
@@ -622,11 +579,6 @@ pub(crate) async fn run_thread_driver(
                     &mut pending_persistence,
                 )
                 .await;
-                // A failed run is still a finished turn: closing it here keeps the
-                // daemon's view from holding a turn that can never end.
-                if let Some(mut turn) = foreground_turn.take() {
-                    turn.finish();
-                }
                 // Same for delegation. `run_tracked_blocks` failed, so there is no
                 // control to join -- and that is exactly the honest evidence: the
                 // execution never started, so its tools cannot be running. Reporting
@@ -1067,9 +1019,6 @@ pub(crate) async fn run_thread_driver(
         if let Some(command) = pending_session_command.take() {
             if let Err(error) = &last_persist {
                 command.refuse(format!("turn could not be saved: {error}"));
-                if let Some(mut turn) = foreground_turn.take() {
-                    turn.finish();
-                }
                 continue;
             }
             let clearing = matches!(&command, SessionCommand::Clear { .. });
@@ -1100,9 +1049,6 @@ pub(crate) async fn run_thread_driver(
             if let Some(source) = &side_source {
                 source.refresh(&agent);
             }
-            if let Some(mut turn) = foreground_turn.take() {
-                turn.finish();
-            }
             continue;
         }
 
@@ -1111,12 +1057,6 @@ pub(crate) async fn run_thread_driver(
         // 早已按快照冻结，不会因为这次发布而变。
         if let Some(source) = &side_source {
             source.refresh(&agent);
-        }
-        // Closed on the normal path too, and after the turn is persisted: a close that
-        // ran first would tell the daemon the turn ended while it was still being
-        // written, which is the one ordering a reader can observe.
-        if let Some(mut turn) = foreground_turn.take() {
-            turn.finish();
         }
     }
 }

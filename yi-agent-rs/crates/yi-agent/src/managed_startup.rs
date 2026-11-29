@@ -12,16 +12,16 @@
 //!
 //! ```text
 //! prepare -> register_business -> heartbeat -> authorize_root ->
-//! attach_root -> bind_driver -> open_managed_channel -> admit_turn
+//! attach_root -> open_managed_channel -> admit_turn
 //! ```
 //!
 //! This module wires those stages to the real calls. It owns no policy of its own: a
 //! refusal anywhere ends the start, and the caller gets the stages that completed so
 //! the failure is explainable.
 //!
-//! The last three stages are separate methods rather than one function because they
-//! happen at different moments: a TUI binds its driver and opens its spawn channel
-//! while it is still starting, but admits its first turn only when the user types one.
+//! The last two stages are separate methods rather than one function because they
+//! happen at different moments: a TUI opens its spawn channel while it is still
+//! starting, but admits its first turn only when the user types one.
 //! Collapsing them would mean the TUI either admitted work it had not been asked for or
 //! re-did the earlier stages per turn.
 
@@ -57,15 +57,14 @@ pub struct ManagedStartRequest<'a> {
 /// root -- but has not yet been allowed to run a turn.
 ///
 /// The type is the point: a caller cannot reach the conversation with a root alone.
-/// Binding the driver and opening the spawn channel are explicit steps, and `admit`
-/// is the last gate, so "we attached but never opened a channel" cannot silently look
-/// like a working session.
+/// Opening the spawn channel is an explicit step and `admit` is the last gate, so
+/// "we attached but never opened a channel" cannot silently look like a working
+/// session.
 pub struct PendingManagedStart {
     start: ManagedStart,
     lease: FrontendLeaseHandle,
     attached: yi_agent_subagent::attach::AttachedProjectRuntime,
     authorization: RootAuthorization,
-    thread_key: String,
     scope_key: String,
     runtime_dir: PathBuf,
     workspace: PathBuf,
@@ -141,26 +140,6 @@ impl PendingManagedStart {
                 0,
             ),
         )
-    }
-
-    /// Binds the foreground driver for the conversation root.
-    ///
-    /// The turn itself is not opened here: which turn is running is the caller's
-    /// business, and opening one before a prompt exists would report activity for work
-    /// the user never asked for.
-    pub fn bind_driver(
-        &mut self,
-        root: &Arc<yi_agent_subagent::thread_root::ThreadRoot>,
-    ) -> Result<yi_agent_subagent::foreground::ForegroundTurn, ManagedStartRefusal> {
-        self.start.step(ManagedStartStage::BindDriver, || {
-            let turn = yi_agent_subagent::foreground::ForegroundTurn::bind(
-                Arc::clone(root),
-                self.authorization.clone(),
-                yi_agent_subagent::thread_root::managed_bind_operation_id(&self.thread_key),
-            )
-            .map_err(|error| format!("the foreground driver could not bind: {error}"))?;
-            Ok(turn)
-        })
     }
 
     /// Opens the private spawn channel every tool child runs over.
@@ -335,7 +314,6 @@ pub fn begin_managed_frontend(
         lease,
         attached,
         authorization,
-        thread_key: request.thread_key,
         scope_key: scope_key_for(&request.cfg.workdir, &request.runtime_dir),
         runtime_dir: request.runtime_dir,
         workspace: request.workspace,
@@ -411,10 +389,7 @@ pub struct StartedManagedRun {
 /// The `yi-agent run` path: every stage, in order, in one call.
 ///
 /// `run` has no gap between starting and working -- it exists to answer one prompt --
-/// so it walks the stages itself instead of handing back a pending value. That is also
-/// why the driver is bound here: a one-shot run that skipped the bind would reach its
-/// first turn with no driver, and the trace would show a start that never proved the
-/// contract it claims to follow.
+/// so it walks the stages itself instead of handing back a pending value.
 pub fn start_managed_run(
     request: ManagedStartRequest<'_>,
     observer: Arc<dyn ManagedStartObserver>,
@@ -428,7 +403,6 @@ pub fn start_managed_run(
         Ok(root) => root,
         Err(cause) => return Err(pending.refuse_at(ManagedStartStage::AttachRoot, cause)),
     };
-    pending.bind_driver(&root)?;
     let owner = pending.open_managed_channel()?;
     let admitted = pending.admit()?;
     Ok(StartedManagedRun {

@@ -642,7 +642,6 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
         std::env::temp_dir(),
         None,
         None,
-        None,
     ));
 
     let mut effective = crate::test_support::test_config();
@@ -2476,7 +2475,6 @@ pub(crate) fn spawn_driver_with_images(
         std::env::temp_dir(),
         None,
         None,
-        None,
     ));
 
     (handle, session_tx, prompt_tx, turn_rx, counts)
@@ -2695,7 +2693,6 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
         tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
         None,
         std::env::temp_dir(),
-        None,
         None,
         None,
     ));

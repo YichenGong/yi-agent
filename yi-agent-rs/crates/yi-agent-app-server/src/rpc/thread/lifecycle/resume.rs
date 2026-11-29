@@ -519,8 +519,6 @@ pub(crate) async fn handle(
                 subagent_rx,
                 mcp,
                 mcp_workdir,
-                // Resolved from the conversation's own root on the first turn.
-                None,
                 side_source,
                 // A degraded re-open is still a re-open; this is how a later turn
                 // retries the attach with this conversation's resolved baseline.

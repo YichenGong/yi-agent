@@ -439,13 +439,12 @@ fn startup_trace(fixture: &IsolatedRuntimeFixture) -> String {
 }
 
 /// The managed startup stages, in the order the plan fixes.
-const MANAGED_STAGES: [&str; 8] = [
+const MANAGED_STAGES: [&str; 7] = [
     "prepare",
     "register_business",
     "heartbeat",
     "authorize_root",
     "attach_root",
-    "bind_driver",
     "open_managed_channel",
     "admit_turn",
 ];
@@ -1177,8 +1176,8 @@ impl TuiTerminal {
         loop {
             if service_answers(&fixture.runtime_dir, &fixture.instance_home) {
                 // Answering the control channel means the runtime is up and *this*
-                // client finished attaching: `attach_root`, `bind_driver` and
-                // `open_managed_channel` all precede the socket being usable by it.
+                // client finished attaching: `attach_root` and `open_managed_channel`
+                // both precede the socket being usable by it.
                 //
                 // The short pause is not the assertion -- callers that care about a
                 // specific later stage wait for that stage themselves (see the TUI and
