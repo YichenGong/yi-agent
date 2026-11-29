@@ -320,6 +320,9 @@ export type ThreadClearResult = Record<string, never>;
  * - `compacted`   —— 已压缩
  * - `not_reduced` —— 历史太短，无需压缩（不是错误）
  * - `failed`      —— 压缩失败，`error` 带原因
+ *
+ * 四个统计字段是**增量**的：只有 `compacted` 且服务端较新时才有。老服务端不会
+ * 返回它们，所以全部可选——前端必须优雅降级，绝不把 `undefined` 当数字用。
  */
 export interface ThreadCompactParams {
   threadId: string;
@@ -327,6 +330,14 @@ export interface ThreadCompactParams {
 export interface ThreadCompactResult {
   status: "compacted" | "not_reduced" | "failed";
   error?: string;
+  /** 压缩前的消息条数（服务端新版本才有）。 */
+  beforeMessages?: number;
+  /** 压缩后的消息条数。 */
+  afterMessages?: number;
+  /** 压缩前的估算 token 数。 */
+  beforeTokens?: number;
+  /** 压缩后的估算 token 数。 */
+  afterTokens?: number;
 }
 
 export interface CommitInfo {

@@ -630,6 +630,55 @@ describe("Session", () => {
       const item = s.items[0] as { body?: { error?: unknown } };
       expect(item.body?.error).toBe("未知命令: /nope");
     });
+
+    it("updates a structured notice body in place and bumps structuralVersion", () => {
+      const s = new Session();
+      const id = s.noticeBody({
+        kind: "compact",
+        phase: "running",
+        startedAt: 1000,
+      });
+      const beforeRef = s.items[0];
+      const beforeVer = s.structuralVersion;
+
+      const updated = s.updateNoticeBody(id, {
+        kind: "compact",
+        phase: "compacted",
+        startedAt: 1000,
+        finishedAt: 4200,
+        stats: {
+          beforeMessages: 20,
+          afterMessages: 4,
+          beforeTokens: 12000,
+          afterTokens: 3000,
+        },
+      });
+
+      expect(updated).toBe(true);
+      expect(s.items).toHaveLength(1);
+      expect(s.items[0]).not.toBe(beforeRef);
+      expect(s.items[0].id).toBe(id);
+      expect(s.structuralVersion).toBe(beforeVer + 1);
+      expect(
+        s.items[0].type === "notice" &&
+          s.items[0].body?.kind === "compact" &&
+          s.items[0].body.phase,
+      ).toBe("compacted");
+    });
+
+    it("returns false when updateNoticeBody targets a missing notice id", () => {
+      const s = new Session();
+      const beforeVer = s.structuralVersion;
+      expect(
+        s.updateNoticeBody("local-missing", {
+          kind: "compact",
+          phase: "not_reduced",
+          startedAt: 1000,
+          finishedAt: 1200,
+        }),
+      ).toBe(false);
+      expect(s.structuralVersion).toBe(beforeVer);
+    });
   });
 
   describe("reasoning stream", () => {

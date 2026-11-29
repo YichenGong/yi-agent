@@ -7,7 +7,7 @@ use std::sync::Arc;
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::protocol::{Notification, ThreadStatus};
 use crate::server::{TurnEvent, persist_and_finish_turn, write_notification};
-use crate::session::{CompactOutcome, SessionCommand};
+use crate::session::{CompactOutcome, CompactStats, SessionCommand};
 use tokio::sync::mpsc;
 use yi_agent_core::context_status::{ContextInspector, ContextMetadata, summarize_tools};
 use yi_agent_core::token_estimate::estimate_text_tokens;
@@ -203,6 +203,10 @@ pub(crate) async fn apply_session_command(
         }
         SessionCommand::Compact { reply } => {
             let session = agent.session();
+            // 压缩前后的量化对比要在**压缩前**取样：`set_session_messages` 之后
+            // 旧历史就没了，晚一步取到的就是压缩后的数字。
+            let before_messages = session.messages().len();
+            let before_tokens = yi_agent_core::estimate_messages_tokens(session.messages());
             // A manual compaction is its own provider operation: it takes an
             // independent lease from the same gate the run uses and reads the
             // compaction fields of the latest settings (never the normal system
@@ -221,6 +225,9 @@ pub(crate) async fn apply_session_command(
             .await
             {
                 Ok(Some(compacted)) => {
+                    let after_messages = compacted.messages().len();
+                    let after_tokens =
+                        yi_agent_core::estimate_messages_tokens(compacted.messages());
                     // Replace the contents in place so the session `Arc` — and
                     // any `CallerContext` bound to it — stays valid.
                     agent.set_session_messages(compacted.messages().to_vec());
@@ -233,7 +240,12 @@ pub(crate) async fn apply_session_command(
                         .lock()
                         .unwrap()
                         .clear_token_tracking();
-                    CompactOutcome::Compacted
+                    CompactOutcome::Compacted(CompactStats {
+                        before_messages,
+                        after_messages,
+                        before_tokens,
+                        after_tokens,
+                    })
                 }
                 Ok(None) => CompactOutcome::NotReduced,
                 Err(e) => CompactOutcome::Failed(e.to_string()),

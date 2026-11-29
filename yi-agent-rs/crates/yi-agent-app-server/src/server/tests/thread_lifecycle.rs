@@ -1257,6 +1257,24 @@ async fn thread_compact_reports_compacted_when_history_shrinks() {
         v["result"]["status"], "compacted",
         "expected compaction: {v}"
     );
+    let before_messages = v["result"]["beforeMessages"]
+        .as_u64()
+        .expect("beforeMessages must be a u64");
+    let after_messages = v["result"]["afterMessages"]
+        .as_u64()
+        .expect("afterMessages must be a u64");
+    let before_tokens = v["result"]["beforeTokens"]
+        .as_u64()
+        .expect("beforeTokens must be a u64");
+    let after_tokens = v["result"]["afterTokens"]
+        .as_u64()
+        .expect("afterTokens must be a u64");
+    assert!(
+        after_messages < before_messages,
+        "compaction must shrink message count: {v}"
+    );
+    assert!(before_tokens > 0, "beforeTokens must be positive: {v}");
+    assert!(after_tokens > 0, "afterTokens must be positive: {v}");
     h.shutdown().await;
 }
 
@@ -2359,11 +2377,13 @@ async fn session_commands_clear_the_stale_input_tokens_without_changing_the_hand
             )
             .await
             .0;
-            assert_eq!(
-                answer
-                    .await
-                    .expect("the compact reply channel must be fulfilled"),
-                CompactOutcome::Compacted,
+            assert!(
+                matches!(
+                    answer
+                        .await
+                        .expect("the compact reply channel must be fulfilled"),
+                    CompactOutcome::Compacted(_)
+                ),
                 "{label} must compact the two-user-turn history"
             );
         }

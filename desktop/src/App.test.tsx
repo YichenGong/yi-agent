@@ -2036,6 +2036,9 @@ describe("App slash commands", () => {
   });
 
   it("sends thread/compact and reports the server's verdict", async () => {
+    // 老服务端只回 `{}`：没有 `status`，也没有四个统计字段。前端必须降级成
+    // 一张 `failed` 卡并写明「未知结果」，而不是仍按普通文本提示。
+    state.dataSources["thread/compact"] = () => ({});
     render(<App />);
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
@@ -2047,8 +2050,51 @@ describe("App slash commands", () => {
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/compact")).toBe(true),
     );
-    // 默认 mock 返回 {},没有 status 字段 → 视为 unknown,提示"未知结果"。
-    await screen.findByText(/压缩/);
+    await screen.findByText("压缩失败");
+    expect(screen.getByText("未知结果")).toBeTruthy();
+    expect(screen.getByTestId("compact-card")).toBeTruthy();
+    // 没有任何数字行：缺统计时绝不渲染 NaN / undefined。
+    expect(screen.queryByText(/NaN/)).toBeNull();
+  });
+
+  it("releases the compact lock and shows the error when thread/compact rejects", async () => {
+    // spec §8「压缩请求网络中断 / RPC 报错」：请求被拒时不是静默挂死，而是卡片就地
+    // 切为 failed、显示 `formatError` 的文案，并在 finally 里释放 `compacting`。
+    // 若 catch/finally 任一环断掉，Send 会永久停在「压缩中…」置灰态——spec 明令
+    // 禁止的「卡死」，也是最难从成功的降级路径（回 `{}`）里看出来的回归。
+    state.dataSources["thread/compact"] = () => {
+      throw new Error("compact rpc failed");
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/compact")).toBe(true),
+    );
+
+    // 1. 卡片就地切到失败态
+    await screen.findByText("压缩失败");
+    // 2. formatError 把注入的 Error.message 原样透出
+    expect(screen.getByText("compact rpc failed")).toBeTruthy();
+    // 3. 锁已释放：「压缩中…」已不存在
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "压缩中…" })).toBeNull(),
+    );
+    // 空草稿时 Send 因「无内容」而置灰，与锁无关；必须输入内容才能证明锁真的放了。
+    // 若 `compacting` 没复位，即便有内容 Send 也会一直置灰。
+    fireEvent.change(textarea, { target: { value: "下一个问题" } });
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    // 4. 失败卡不泄漏数字
+    expect(screen.queryByText(/NaN/)).toBeNull();
   });
 
   it("keeps Send enabled in another thread while /compact is in flight", async () => {
@@ -2089,6 +2135,190 @@ describe("App slash commands", () => {
     await act(async () => {
       accept({ status: "compacted" });
     });
+  });
+
+  it("clears /compact immediately on submit, renders running card, protects new draft, and updates in place", async () => {
+    let resolveCompact!: (value: unknown) => void;
+    state.dataSources["thread/compact"] = () =>
+      new Promise<unknown>((resolve) => {
+        resolveCompact = resolve;
+      });
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    // 请求尚未返回时：输入框已立即清空、对话流已出现压缩中卡片、按钮变为「压缩中…」
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/compact")).toBe(true),
+    );
+    expect(textarea.value).toBe("");
+    expect(screen.getByText("正在压缩上下文")).toBeTruthy();
+    const compactBtn = screen.getByRole("button", { name: "压缩中…" }) as HTMLButtonElement;
+    expect(compactBtn.disabled).toBe(true);
+
+    // 压缩期间用户在输入框草拟下一条消息
+    fireEvent.change(textarea, { target: { value: "压缩后要问的问题" } });
+    expect(textarea.value).toBe("压缩后要问的问题");
+
+    // 服务端返回带量化统计的结果
+    await act(async () => {
+      resolveCompact({
+        status: "compacted",
+        beforeMessages: 24,
+        afterMessages: 4,
+        beforeTokens: 32000,
+        afterTokens: 8000,
+      });
+    });
+
+    await screen.findByText("上下文已压缩");
+    expect(screen.getByText("32,000 → 8,000")).toBeTruthy();
+    expect(screen.getByText("-75%")).toBeTruthy();
+    expect(screen.getByText("24 条 → 4 条")).toBeTruthy();
+    // 只有同一张卡片原地更新，不残留 running 态
+    expect(screen.queryByText("正在压缩上下文")).toBeNull();
+    // 压缩期间的新草稿完好保留
+    expect(textarea.value).toBe("压缩后要问的问题");
+    // 按钮恢复为 Send
+    expect((screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("retries compact in place from a failed CompactCard", async () => {
+    let callCount = 0;
+    state.dataSources["thread/compact"] = () => {
+      callCount += 1;
+      if (callCount === 1) return { status: "failed", error: "temporary outage" };
+      return {
+        status: "compacted",
+        beforeMessages: 10,
+        afterMessages: 2,
+        beforeTokens: 5000,
+        afterTokens: 1000,
+      };
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    await screen.findByText("压缩失败");
+    expect(screen.getByText("temporary outage")).toBeTruthy();
+    expect(textarea.value).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await screen.findByText("上下文已压缩");
+    expect(screen.getAllByTestId("compact-card")).toHaveLength(1);
+    expect(screen.getByText("5,000 → 1,000")).toBeTruthy();
+  });
+
+  /**
+   * 把一条会话推进到「有一张 `failed` 压缩卡」的状态：`thread/compact` 第一次
+   * 回 `failed`，之后那条路径的「重试」就会渲染出来。返回重试按钮的查询函数，
+   * 调用方据此断言它在各种进行中状态下的 disabled。
+   */
+  async function failedCompactCard(): Promise<HTMLButtonElement> {
+    state.dataSources["thread/compact"] = () => ({
+      status: "failed",
+      error: "temporary outage",
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await screen.findByText("压缩失败");
+    return screen.getByRole("button", { name: "重试" }) as HTMLButtonElement;
+  }
+
+  function pushStatus(status: "idle" | "running" | "awaiting_approval") {
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({ method: "thread/status/updated", params: { thread_id: "t1", status } });
+      }
+    });
+  }
+
+  it("disables compact retry while a turn is active and re-enables it when idle", async () => {
+    // `runCompact` 在 `session.turnActive` 时会直接拒绝重试。若按钮仍可点，
+    // 用户会看到「点了没反应」——所以这颗按钮必须跟着那道门一起变灰。
+    const retry = await failedCompactCard();
+    // 空闲：可以重试。
+    expect(retry.disabled).toBe(false);
+
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({ method: "turn/started", params: { thread_id: "t1", turn_id: "u1" } });
+      }
+    });
+    await waitFor(() => expect(retry.disabled).toBe(true));
+
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({
+          method: "turn/completed",
+          params: { thread_id: "t1", turn_id: "u1", status: "completed" },
+        });
+      }
+    });
+    await waitFor(() => expect(retry.disabled).toBe(false));
+  });
+
+  it("disables compact retry when the thread is running without an active turn", async () => {
+    // 这正是修掉的洞：`view.status` 会被列表快照与 `thread/status/updated`
+    // 单独写成 `running`，而 `session.turnActive` 只认 `turn/started`。两者
+    // 一旦分叉，旧谓词只看 `turnActive` 就会把按钮留在可点状态，而 `runCompact`
+    // 内部的三条件门会静默拒绝——点下去毫无反馈。
+    const retry = await failedCompactCard();
+    expect(retry.disabled).toBe(false);
+
+    pushStatus("running");
+    await waitFor(() => expect(retry.disabled).toBe(true));
+
+    pushStatus("awaiting_approval");
+    await waitFor(() => expect(retry.disabled).toBe(true));
+
+    // 服务端说回到空闲：按钮恢复可点。
+    pushStatus("idle");
+    await waitFor(() => expect(retry.disabled).toBe(false));
+  });
+
+  it("renders the notice when remote cold activation fails before /compact", async () => {
+    // 远端冷会话先走 `ensureRuntimeActive`；激活失败时 `runCompact` 走早退分支写
+    // `session.notice("运行环境尚未就绪，压缩已取消")`。若该分支漏了 `force`，
+    // `case "compact"` 又直接 return 绕过 `onSlashCommand` 共享末尾的 `force`，
+    // 用户界面上就什么提示都看不到。
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+    state.dataSources["thread/readItems"] = () => ({
+      items: [{ type: "agentMessage", id: "h1", text: "历史消息" }],
+      hasOlder: false,
+    });
+    state.dataSources["thread/resume"] = () => {
+      throw new Error("activation boom");
+    };
+    render(<App />);
+    await screen.findByText("历史消息");
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "/compact" } });
+    // 远端（手机端）回车是换行，要走 Send 按钮才会触发发送/斜杠命令。
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+
+    await screen.findByText("运行环境尚未就绪，压缩已取消");
+    expect(clients[0].requests.some((r) => r.method === "thread/compact")).toBe(false);
   });
 
   it("creates a copy from the sidebar without switching threads", async () => {

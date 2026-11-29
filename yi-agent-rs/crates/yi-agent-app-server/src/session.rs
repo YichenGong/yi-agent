@@ -159,10 +159,19 @@ impl SessionCommand {
     }
 }
 
+/// 一次成功压缩前后的消息数与估算 token 数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactStats {
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+}
+
 /// `/compact` 的三种结果。`NotReduced` 是"历史太短、无需压缩"，**不是错误**。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactOutcome {
-    Compacted,
+    Compacted(CompactStats),
     NotReduced,
     Failed(String),
 }
@@ -304,6 +313,14 @@ mod tests {
         };
         reply.send(CompactOutcome::NotReduced).unwrap();
         assert_eq!(answer.await.unwrap(), CompactOutcome::NotReduced);
-        assert_ne!(CompactOutcome::Compacted, CompactOutcome::NotReduced);
+        assert_ne!(
+            CompactOutcome::Compacted(CompactStats {
+                before_messages: 6,
+                after_messages: 2,
+                before_tokens: 1200,
+                after_tokens: 300,
+            }),
+            CompactOutcome::NotReduced
+        );
     }
 }

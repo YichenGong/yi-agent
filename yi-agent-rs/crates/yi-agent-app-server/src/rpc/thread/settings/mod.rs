@@ -417,7 +417,13 @@ pub(crate) async fn handle(
             tokio::spawn(async move {
                 // compact 要调一次 provider 生成摘要,属于长请求;不设短超时。
                 let result = match reply_rx.await {
-                    Ok(CompactOutcome::Compacted) => json!({"status": "compacted"}),
+                    Ok(CompactOutcome::Compacted(stats)) => json!({
+                        "status": "compacted",
+                        "beforeMessages": stats.before_messages,
+                        "afterMessages": stats.after_messages,
+                        "beforeTokens": stats.before_tokens,
+                        "afterTokens": stats.after_tokens,
+                    }),
                     Ok(CompactOutcome::NotReduced) => json!({"status": "not_reduced"}),
                     Ok(CompactOutcome::Failed(message)) => {
                         json!({"status": "failed", "error": message})

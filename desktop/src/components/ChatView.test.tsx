@@ -339,6 +339,26 @@ describe("ChatView notices", () => {
     expect(screen.getByText("读取上下文状态失败: boom")).toBeTruthy();
   });
 
+  it("renders compact notice body as CompactCard and forwards retry callback", () => {
+    const onRetryCompact = vi.fn();
+    const item: NoticeItem = {
+      type: "notice",
+      id: "local-c1",
+      text: "",
+      body: {
+        kind: "compact",
+        phase: "failed",
+        startedAt: 1000,
+        finishedAt: 2000,
+        error: "upstream error",
+      },
+    };
+    render(<ChatView items={[item]} onRetryCompact={onRetryCompact} />);
+    expect(screen.getByText("压缩失败")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(onRetryCompact).toHaveBeenCalledWith("local-c1");
+  });
+
   it("renders a plain notice as the compact capsule", () => {
     const list = [{ type: "notice", id: "n2", text: "对话已清空" }] as unknown as (
       | Item
@@ -1057,6 +1077,23 @@ describe("ChatView auto-scroll", () => {
     state.scrollHeight = 1040;
     rerender(<ChatView items={list} threadId="t1" error="boom" />);
     expect(state.scrollTop).toBe(1040);
+  });
+
+  it("scrolls to a new compact card even when the user scrolled up", () => {
+    // `/compact` 的结果卡是一次性回执：用户主动敲了命令，卡片必须当场可见。
+    // 它的 `type` 是 `notice` 而非 `userMessage`，只看 `userMessage` 会把它漏掉，
+    // 压缩期间停在原位的用户就看不到这条回执。
+    const { list, rerender, state } = setup({ scrollTop: 100 });
+    const compact: NoticeItem = {
+      type: "notice",
+      id: "srv-c1",
+      text: "",
+      body: { kind: "compact", phase: "running", startedAt: 1000 },
+    };
+    (list as Array<Item | NoticeItem>).push(compact);
+    state.scrollHeight = 1040;
+    rerender(<ChatView items={list} threadId="t1" />);
+    expect(state.scrollTop).toBe(state.scrollHeight);
   });
 
   it("opens a thread with history at the newest content", () => {

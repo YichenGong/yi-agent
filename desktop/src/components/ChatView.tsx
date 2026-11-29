@@ -18,6 +18,7 @@ import { ConfigCard } from "./ConfigCard";
 import { ContextCard } from "./ContextCard";
 import { HelpCard } from "./HelpCard";
 import { UsageCard } from "./UsageCard";
+import { CompactCard } from "./CompactCard";
 import { ToolCallCard } from "./ToolCallCard";
 import { HighlightText } from "./HighlightText";
 import { SEARCH_HIT_SELECTOR } from "../hooks/useTranscriptSearch";
@@ -151,6 +152,8 @@ const ChatItem = memo(
     query,
     index = -1,
     region = "history",
+    onRetryCompact,
+    compactRetryDisabled = false,
   }: {
     item: Item | NoticeItem | ReasoningItem;
     text: string;
@@ -168,6 +171,13 @@ const ChatItem = memo(
     index?: number;
     /** 历史区还是恒挂的 live tail。历史 gap 只由 `history` 行计算。 */
     region?: "history" | "tail";
+    /**
+     * `/compact` 失败卡上的「重试」入口。参数是那张卡自己的 notice id，宿主据此
+     * 原地把同一张卡切回 `running`，而不是再插一张新卡。
+     */
+    onRetryCompact?: (noticeId: string) => void;
+    /** 本会话正在压缩或正跑一轮时禁用重试，避免与进行中的工作冲突。 */
+    compactRetryDisabled?: boolean;
   }) {
     // 阅读锚点必须挂在实际生成布局盒的节点上：`display: contents` 的矩形恒为
     // 零，采集会把所有消息视为同一位置并错误选中最后一条。用纵向 flex 容器
@@ -188,6 +198,14 @@ const ChatItem = memo(
               return <UsageCard report={body.report} />;
             case "context":
               return <ContextCard data={body.data} error={body.error} />;
+            case "compact":
+              return (
+                <CompactCard
+                  body={body}
+                  onRetry={onRetryCompact ? () => onRetryCompact(item.id) : undefined}
+                  retryDisabled={compactRetryDisabled}
+                />
+              );
             default:
               if (body !== undefined) {
                 const unhandled: never = body;
@@ -289,7 +307,11 @@ const ChatItem = memo(
     prev.region === next.region &&
     // 稳定引用（`App` 的 `useCallback`），比较它不会削弱 memo，却能保证
     // 换绑定时旧卡片拿不到新回调。
-    prev.onLoadFullItem === next.onLoadFullItem,
+    prev.onLoadFullItem === next.onLoadFullItem &&
+    // 重试回调与它的禁用位：禁用位会在压缩开始/结束、turn 起止时翻转，不比较就
+    // 会让失败卡上的「重试」按钮停在旧的可点/不可点状态。
+    prev.onRetryCompact === next.onRetryCompact &&
+    prev.compactRetryDisabled === next.compactRetryDisabled,
 );
 
 /**
@@ -324,6 +346,8 @@ function LiveTail({
   call,
   onLoadFullItem,
   query,
+  onRetryCompact,
+  compactRetryDisabled,
 }: {
   item: Item | NoticeItem | ReasoningItem;
   /** 该条在 `items` 里的绝对 index（tail 恒为 `items.length - 1`）。 */
@@ -332,6 +356,8 @@ function LiveTail({
   call: ImageReadCall;
   onLoadFullItem?: (itemId: string) => Promise<void>;
   query: string;
+  onRetryCompact?: (noticeId: string) => void;
+  compactRetryDisabled?: boolean;
 }) {
   const streamingAgent = item.type === "agentMessage";
   const throttled = useThrottledText(streamingAgent ? item.text : "");
@@ -345,6 +371,8 @@ function LiveTail({
       query={query}
       index={index}
       region="tail"
+      onRetryCompact={onRetryCompact}
+      compactRetryDisabled={compactRetryDisabled}
     />
   );
 }
@@ -383,6 +411,8 @@ const HistoryWindow = memo(
     call,
     onLoadFullItem,
     query,
+    onRetryCompact,
+    compactRetryDisabled,
   }: {
     items: (Item | NoticeItem | ReasoningItem)[];
     /** `items.length`。数组原地变更，长度变而身份不变，必须单独传。 */
@@ -402,6 +432,8 @@ const HistoryWindow = memo(
     structuralVersion: number;
     /** 搜索关键词，透传给每条消息。 */
     query: string;
+    onRetryCompact?: (noticeId: string) => void;
+    compactRetryDisabled?: boolean;
   }) {
     // `end` 是逻辑终点，**含**尾部那条；尾部恒由 `LiveTail` 单独渲染，
     // 所以这里要 `Math.min(end, total - 1)`。漏掉这个 clamp，`end === total` 时
@@ -425,6 +457,8 @@ const HistoryWindow = memo(
           query={query}
           index={i}
           region="history"
+          onRetryCompact={onRetryCompact}
+          compactRetryDisabled={compactRetryDisabled}
         />,
       );
     }
@@ -440,7 +474,9 @@ const HistoryWindow = memo(
     prev.threadId === next.threadId &&
     prev.call === next.call &&
     prev.onLoadFullItem === next.onLoadFullItem &&
-    prev.query === next.query,
+    prev.query === next.query &&
+    prev.onRetryCompact === next.onRetryCompact &&
+    prev.compactRetryDisabled === next.compactRetryDisabled,
 );
 
 /// How each retry cause is worded in the amber retry banner. Kept as a lookup so
@@ -470,6 +506,8 @@ export function ChatView({
   syncing = false,
   syncError = null,
   onRetrySync,
+  onRetryCompact,
+  compactRetryDisabled = false,
   isRemote = false,
   windowApiRef,
   activeHit,
@@ -562,6 +600,13 @@ export function ChatView({
    * `forceResume` 会跳过 `selectThread` 的全部早退，是唯一可靠的强制重同步路径。
    */
   onRetrySync?: () => void;
+  /**
+   * `/compact` 失败卡上的「重试」。参数是该卡自己的 notice id，宿主据此把同一张
+   * 卡原地切回 `running` 再重发 `thread/compact`。
+   */
+  onRetryCompact?: (noticeId: string) => void;
+  /** 本会话正在压缩或在跑一轮时，置灰失败卡上的「重试」。 */
+  compactRetryDisabled?: boolean;
   /**
    * 是否远端（手机）客户端。**只有远端才渲染骨架屏**——桌面端没有本地缓存、
    * 内容恒来自服务端，加骨架会改变既有观感（设计 §4.3 判定顺序第二条）。
@@ -1074,13 +1119,18 @@ export function ChatView({
 
     // 刚发出的用户消息是本地乐观回声（`local-*` id）。它出现在末尾说明是用户
     // 自己按了发送——这条新内容理应可见。
+    //
+    // `/compact` 的结果卡（`kind: "compact"`）同理：用户主动敲了命令，卡片就是
+    // 那条命令的回执。但它的 `type` 是 `notice` 而非 `userMessage`，只看
+    // `userMessage` 会让压缩期间停在原位的用户看不到新插进来的卡片。
     const newest = items[items.length - 1];
     const sentByUser =
       !threadChanged && !firstRun &&
       grew &&
-      newest?.type === "userMessage" &&
-      typeof newest.id === "string" &&
-      newest.id.startsWith("local-");
+      ((newest?.type === "userMessage" &&
+        typeof newest.id === "string" &&
+        newest.id.startsWith("local-")) ||
+        (newest?.type === "notice" && newest.body?.kind === "compact"));
 
     // 恢复锚点的会话不在这里动视口：`useLayoutEffect` 已经对好位，再调
     // `scrollToBottom` 会把它顶掉。
@@ -1210,6 +1260,8 @@ export function ChatView({
         call={effectiveCall}
         onLoadFullItem={onLoadFullItem}
         query={query}
+        onRetryCompact={onRetryCompact}
+        compactRetryDisabled={compactRetryDisabled}
       />
       {tail && (
         <LiveTail
@@ -1220,6 +1272,8 @@ export function ChatView({
           call={effectiveCall}
           onLoadFullItem={onLoadFullItem}
           query={query}
+          onRetryCompact={onRetryCompact}
+          compactRetryDisabled={compactRetryDisabled}
         />
       )}
       <div

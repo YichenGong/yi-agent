@@ -90,6 +90,23 @@ describe("MessageInput", () => {
     expect(onSend).toHaveBeenCalledWith("hello");
   });
 
+  it("disables submit and shows 压缩中… while compacting, keeping textarea editable", () => {
+    const onSend = vi.fn(async () => true);
+    const onDraftChange = vi.fn();
+    renderInput({ compacting: true, value: "next message", onSend, onDraftChange });
+
+    const btn = screen.getByRole("button", { name: "压缩中…" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(textarea.disabled).toBe(false);
+    fireEvent.change(textarea, { target: { value: "still typing" } });
+    expect(onDraftChange).toHaveBeenCalledWith("still typing");
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("does not send when Enter confirms an IME candidate (keyCode 229)", () => {
     // macOS WKWebView (what Tauri uses) rebuilds the committing keydown after the
     // composition is torn down: isComposing is false, keyCode is forced to 229.
@@ -682,6 +699,27 @@ describe("MessageInput", () => {
       expect(onSend).not.toHaveBeenCalled();
     });
 
+    it("closes the slash popup before awaiting onSlashCommand", async () => {
+      // `/compact` 要调一次 provider 生成摘要，可以挂十几秒。弹窗必须在这段
+      // 等待开始前就收掉，否则它会一直悬在输入框上方，看起来像命令还没发出去。
+      let accept!: (ok: boolean) => void;
+      const onSlashCommand = vi.fn(
+        () => new Promise<boolean>((resolve) => (accept = resolve)),
+      );
+      renderInput({ onSlashCommand });
+      const textarea = screen.getByRole("textbox");
+      fireEvent.change(textarea, { target: { value: "/compact" } });
+      expect(screen.getByTestId("slash-popup")).toBeTruthy();
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      // 命令已受理、promise 尚未落地：此刻弹窗就该消失。
+      expect(onSlashCommand).toHaveBeenCalled();
+      expect(screen.queryByTestId("slash-popup")).toBeNull();
+      // 兑现受理结果，收掉挂起的 promise 以免泄漏到后续用例。
+      await act(async () => {
+        accept(true);
+      });
+    });
+
     it("dismisses the popup on Escape while keeping the text", () => {
       renderInput();
       const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
@@ -977,6 +1015,23 @@ describe("MessageInput mobile side commands", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("disables the mobile execute-command button while compacting", () => {
+    // 手机上输入 `/btw ...` 时主按钮切到「执行命令」，但 `handleSendClick` 在
+    // `compacting` 期间会早退拦截。按钮自身也必须跟着置灰，不能亮着却点了没反应。
+    const onSideCommand = vi.fn(() => true);
+    renderInput({
+      isMobile: true,
+      conversation: main,
+      compacting: true,
+      onSideCommand,
+      value: "/btw why is it slow",
+    });
+    const btn = screen.getByRole("button", { name: "执行命令" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    fireEvent.click(btn);
+    expect(onSideCommand).not.toHaveBeenCalled();
+  });
+
   it("keeps only Stop on a running mobile side", async () => {
     renderInput({
       isMobile: true,
@@ -1232,5 +1287,17 @@ describe("MessageInput blocked feedback", () => {
     // 失能设备也必须有返回的出路：没有它，用户会被困在一条读不了的旁支里。
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.getByRole("button", { name: /^send$/i })).toBeTruthy();
+  });
+});
+
+describe("MessageInput compacting state", () => {
+  it("disables the mobile side-command button while compacting", () => {
+    renderInput({
+      isMobile: true,
+      compacting: true,
+      value: "/btw 顺便问一句",
+    });
+    const btn = screen.getByRole("button", { name: "执行命令" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
   });
 });

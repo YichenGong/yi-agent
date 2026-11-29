@@ -51,6 +51,7 @@ export function MessageInput({
   onSideCommand = null,
   onSubmitSide = null,
   conversationKey = "",
+  compacting = false,
 }: {
   turnActive: boolean;
   onSend: (text: string) => Promise<boolean>;
@@ -166,6 +167,14 @@ export function MessageInput({
    * 另一条会话之后新建的那次提交。
    */
   conversationKey?: string;
+  /**
+   * 本会话正在执行 `/compact`（按会话隔离，别的会话不受影响）。
+   *
+   * 只拦**提交**，不冻结编辑器：压缩期间用户仍要能把下一条消息先写好，压缩回包
+   * 后直接接着发。所以这里既不禁用 textarea，也不清掉已输入的内容，只把 Send
+   * 按钮文案换成「压缩中…」并挡掉点击与 Enter（Enter 也走 `handleSendClick`）。
+   */
+  compacting?: boolean;
 }) {
   const [inflightKeys, setInflightKeys] = useState<readonly string[]>([]);
   // Latch: whether the popup should currently be offered. Escape clears it to
@@ -309,10 +318,12 @@ export function MessageInput({
     if (disabled) return;
     const owner = takeLock();
     if (owner === null) return;
+    // 先关补全弹窗再等命令：`/compact` 要调一次 provider 生成摘要，可以挂十几秒，
+    // 期间让菜单一直悬在输入框上方既挡视线又像「命令还没发出去」。
+    setPopupOpen(false);
     try {
       if (await onSlashCommand(name, args)) {
         clearSubmittedDraft(text);
-        setPopupOpen(false);
       }
     } finally {
       releaseLock(owner);
@@ -364,6 +375,9 @@ export function MessageInput({
    * 『/clear』」的由来。
    */
   const handleSendClick = () => {
+    // 压缩期间只拦提交。Enter 与 Send 共用这一条分派，所以在这里早退才能同时
+    // 挡住两者（按钮的 `disabled` 只挡点击，挡不住键盘）。
+    if (compacting) return;
     if (policy.action === "stop" || policy.action === "blocked") return;
     if (policy.action === "executeSideCommand" && policy.command) {
       void runSideCommand(policy.command);
@@ -406,6 +420,7 @@ export function MessageInput({
   // 编辑器冻住（spec 全局约束「操作锁不禁用整个编辑器」）。
   const sendDisabled =
     disabled ||
+    compacting ||
     (sending && !isSideView) ||
     (!text.trim() && attachments.length === 0) ||
     policy.action === "stop" ||
@@ -618,7 +633,7 @@ export function MessageInput({
                 <button
                   type="button"
                   onClick={handleSendClick}
-                  disabled={disabled}
+                  disabled={disabled || compacting}
                   className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
                 >
                   执行命令
@@ -631,7 +646,7 @@ export function MessageInput({
                     disabled={sendDisabled}
                     className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
                   >
-                    Send
+                    {compacting ? "压缩中…" : "Send"}
                   </button>
                 )
               )}

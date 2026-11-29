@@ -70,6 +70,7 @@ import type {
   Item,
   ThreadContextStatus,
   ThreadStatus,
+  ThreadCompactResult,
   ThreadSummary,
   TurnStatus,
   WireTotals,
@@ -134,7 +135,7 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { PairingScreen, needsPairing } from "./components/PairingScreen";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { readListCache, DESKTOP_THREAD_LIST_CACHE_KEY } from "./lib/sessionCache";
-import type { Session } from "./lib/session";
+import type { Session, CompactStats } from "./lib/session";
 import { resetCacheScope } from "./lib/cacheScope";
 import {
   contentFingerprintOf,
@@ -196,6 +197,43 @@ function modeForThread(
 function sendMethodMismatchCode(e: unknown): number | null {
   const code = (e as { code?: unknown } | null)?.code;
   return code === -32013 || code === -32012 ? code : null;
+}
+
+/**
+ * 会话是否正忙、不能接受 `/compact`（无论首次还是重试）。
+ *
+ * `runCompact` 内部拦截门与 `<ChatView compactRetryDisabled>` 共用这一条判据，
+ * 保证「门会静默拒绝时，按钮必然同步置灰」——两份手写谓词一旦分叉就会留下
+ * 点下去毫无反馈的死按钮。
+ */
+function isCompactBlockedByTurn(view: ThreadView_): boolean {
+  return (
+    view.session.turnActive ||
+    view.status === "running" ||
+    view.status === "awaiting_approval"
+  );
+}
+
+/**
+ * `thread/compact` 响应里的量化对比，**只在四个字段全都是非负有限数**时返回。
+ *
+ * 老服务端不返回这些字段（全部 `undefined`），或某个版本只回了一部分。此时返回
+ * `undefined` 让卡片走「已完成历史摘要整理」的无数字降级形态——绝不把
+ * `undefined` / `NaN` 当数字用（那会渲染出 `NaN → NaN`、`NaN%`）。
+ */
+function extractCompactStats(r: ThreadCompactResult): CompactStats | undefined {
+  const { beforeMessages, afterMessages, beforeTokens, afterTokens } = r;
+  const ok = [beforeMessages, afterMessages, beforeTokens, afterTokens].every(
+    (v) => typeof v === "number" && Number.isFinite(v) && v >= 0,
+  );
+  return ok
+    ? {
+        beforeMessages: beforeMessages as number,
+        afterMessages: afterMessages as number,
+        beforeTokens: beforeTokens as number,
+        afterTokens: afterTokens as number,
+      }
+    : undefined;
 }
 
 /**
@@ -3273,6 +3311,150 @@ export default function App() {
   }, [prefs.pairingVersion]);
 
   /**
+   * 执行一次 `/compact`，并把**同一张卡片**从 `running` 就地演进到终态。
+   *
+   * `onSlashCommand` 的首次调用与失败卡上的「重试」共用这一条路径：
+   * - `submittedDraft` 只在首次调用给：受理即刻清稿（重试时输入框可能已有用户
+   *   正在草拟的新内容，绝不能清）。
+   * - `retryNoticeId` 只在重试时给：复用那张旧卡，而不是在下面再插一张。
+   *
+   * 返回 `true` 仅代表「压缩已被受理」。注意**受理与结果无关**：解构后无论
+   * `compacted` / `not_reduced` / `failed`，走的是卡片上的终态而不是返回值——
+   * `onSlashCommand` 早退即委托本函数，所以共享末尾的「accepted 就清稿」不会
+   * 二次执行（那会清掉用户在压缩期间新敲的草稿）。
+   */
+  const runCompact = useCallback(
+    async (
+      id: string,
+      opts?: { submittedDraft?: string; retryNoticeId?: string },
+    ): Promise<boolean> => {
+      const c = clientRef.current;
+      if (!c) return false;
+      const view = store.peek(id);
+      if (!view) return false;
+      if (view.compacting) return false;
+      const session = view.session;
+      const retryId = opts?.retryNoticeId;
+      const isRetry = retryId !== undefined;
+
+      // 压缩要动服务端正在跑的上下文：运行中/待审批时拒绝，提示与其它命令同款。
+      if (isCompactBlockedByTurn(view)) {
+        if (!isRetry) {
+          session.notice("/compact 需等待当前任务结束或先 Stop");
+          force((v) => v + 1);
+        }
+        return false;
+      }
+
+      // 远端冷会话先轻量激活：只读态直接发会被 -32011 拒。失败时的收尾与首次
+      // 调用不同——重试必须把旧卡切成 `failed`，否则那颗按钮会永远停在「重试」上，
+      // 看不出这一趟已经结束。
+      if (isRemoteClient() && !(await ensureRuntimeActiveRef.current(id))) {
+        if (retryId !== undefined) {
+          const startedAt = Date.now();
+          session.updateNoticeBody(retryId, {
+            kind: "compact",
+            phase: "failed",
+            startedAt,
+            finishedAt: startedAt,
+            error: "运行环境尚未就绪，压缩已取消",
+          });
+        } else {
+          session.notice("运行环境尚未就绪，压缩已取消");
+        }
+        force((v) => v + 1);
+        return false;
+      }
+
+      // 受理即刻清稿。放在请求**之前**：一次压缩可能挂十几秒，让 /compact 文本
+      // 一直躺在输入框里像还没发出去。仍按「正文与提交时一致」判定，期间用户
+      // 敲的新草稿（哪怕就是刚清空后重新输入）不会被这里误清。
+      if (
+        opts?.submittedDraft !== undefined &&
+        store.peek(id)?.draft === opts.submittedDraft
+      ) {
+        store.setDraft(id, "");
+      }
+
+      view.compacting = true;
+      const startedAt = Date.now();
+      const running = { kind: "compact", phase: "running", startedAt } as const;
+      // 重试优先复用旧卡：`updateNoticeBody` 返回 `false` 说明那张卡已不存在
+      // （压缩期间被 `/clear` 清掉了），此时退回新插一张，别让重试「点下去没反应」。
+      const reused =
+        retryId !== undefined ? session.updateNoticeBody(retryId, running) : false;
+      const cardId =
+        reused && retryId !== undefined ? retryId : session.noticeBody(running);
+      // 先渲染再等：running 卡与「压缩中…」按钮必须在请求回包前就上屏。
+      force((v) => v + 1);
+
+      try {
+        const r = await c.request<ThreadCompactResult>("thread/compact", {
+          threadId: id,
+        });
+        const finishedAt = Date.now();
+        if (r.status === "compacted") {
+          // 压缩会重写历史，旧的 `oldestItemId` 锚点已失效，必须重置分页状态。
+          store.resetPagination(id);
+          session.updateNoticeBody(cardId, {
+            kind: "compact",
+            phase: "compacted",
+            startedAt,
+            finishedAt,
+            stats: extractCompactStats(r),
+          });
+        } else if (r.status === "not_reduced") {
+          // 历史太短不是错误：中性完成态，不置红。
+          session.updateNoticeBody(cardId, {
+            kind: "compact",
+            phase: "not_reduced",
+            startedAt,
+            finishedAt,
+          });
+        } else {
+          session.updateNoticeBody(cardId, {
+            kind: "compact",
+            phase: "failed",
+            startedAt,
+            finishedAt,
+            error: r.error ?? "未知结果",
+          });
+        }
+      } catch (e) {
+        session.updateNoticeBody(cardId, {
+          kind: "compact",
+          phase: "failed",
+          startedAt,
+          finishedAt: Date.now(),
+          error: formatError(e),
+        });
+      } finally {
+        // 解锁放到最后，且**不**在这里清稿：草稿已在上面的受理点按提交时正文
+        // 精确清过一次，收尾再清会误伤压缩期间新敲的内容。
+        view.compacting = false;
+        force((v) => v + 1);
+      }
+      return true;
+    },
+    [store],
+  );
+
+  /**
+   * 失败卡上的「重试」：按**当前**会话解析 id 再走同一条 `runCompact`，并把那张
+   * 卡的 notice id 传进去，让它原地切回 `running`，而不是另起一张。
+   */
+  const handleRetryCompact = useCallback(
+    (noticeId: string) => {
+      const id = store.currentId;
+      if (!id) return;
+      void runCompact(id, { retryNoticeId: noticeId });
+    },
+    // `runCompact` 自身的依赖只剩稳定的 `store`，所以这里也能保持稳定：传进
+    // `ChatView` 的回调不能每次渲染换身份，否则会击穿 `ChatItem` 的 memo。
+    [store, runCompact],
+  );
+
+  /**
    * Run a slash command. Commands never reach the agent: their output is a
    * `notice` on the current session, mirroring the TUI's Separator cells.
    */
@@ -3419,35 +3601,11 @@ export default function App() {
         }
         break;
       case "compact":
-        // 压缩要在服务端跑 agent 上下文：只读态先轻量激活，失败就明确告知并放弃
-        // （不静默发一条必被 -32011 拒的请求）。
-        if (isRemoteClient() && !(await ensureRuntimeActive(id))) {
-          accepted = false;
-          session.notice("运行环境尚未就绪，压缩已取消");
-          break;
-        }
-        try {
-          const r = await c.request<{ status?: string; error?: string }>(
-            "thread/compact",
-            {
-              threadId: id,
-            },
-          );
-          if (r.status === "compacted") {
-            // 压缩会重写历史，旧的 `oldestItemId` 锚点已失效，必须重置分页状态。
-            store.resetPagination(id);
-            session.notice("对话已压缩");
-          } else if (r.status === "not_reduced")
-            session.notice("无需压缩：历史太短");
-          else {
-            accepted = false;
-            session.notice(`压缩失败: ${r.error ?? "未知结果"}`);
-          }
-        } catch (e) {
-          accepted = false;
-          session.notice(`压缩失败: ${formatError(e)}`);
-        }
-        break;
+        // 压缩是长请求：受理即刻清稿、先插 running 卡再等回包、同一张卡原地演进。
+        // 整条路径都在 `runCompact` 里（失败卡的重试也复用它）。这里**直接 return**，
+        // 不落到共享末尾——那句「accepted 就按 submittedDraft 清稿」会在压缩结束后
+        // 二次执行，把用户在压缩期间新敲的草稿一并清掉。
+        return await runCompact(id, { submittedDraft });
       default:
         accepted = false;
         // 与 `/help <unknown>` 同一张卡：错误行 + 完整目录。
@@ -4951,6 +5109,13 @@ export default function App() {
                         // 每次采集都按**当时屏幕上那条**会话归属（见 ChatView 的属性
                         // 注释），所以直接透传，不在闭包里另读 currentId。
                         onRememberView={sess.rememberView}
+                        // 失败卡上的「重试」：按当前会话原地重跑同一条 `runCompact`。
+                        onRetryCompact={handleRetryCompact}
+                        // 用与 `runCompact` 内部那道门**完全一致**的判据禁用重试：只要它会拒绝，
+                        // 按钮就必须变灰，避免留下点了毫无反馈的死按钮。
+                        compactRetryDisabled={Boolean(
+                          current && (current.compacting || isCompactBlockedByTurn(current)),
+                        )}
                         scrollerRef={transcriptRef}
                         captureViewRef={captureTranscriptRef}
                       />
@@ -5143,6 +5308,13 @@ export default function App() {
                     (conversation.kind === "main" && current === null)
                   }
                   isMobile={isMobile}
+                  // 本会话压缩中时把 Send 切成「压缩中…」并拦提交；旁支没有压缩，
+                  // 恒为 false（否则旁支里会借父会话的锁把自己锁住）。
+                  compacting={
+                    conversation.kind === "main"
+                      ? (current?.compacting ?? false)
+                      : false
+                  }
                   // 模型切换改的是父会话的落盘配置，旁支里不提供（spec §4.2）。
                   modelPicker={
                     conversation.kind === "main" &&
