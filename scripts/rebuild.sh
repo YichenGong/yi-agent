@@ -658,6 +658,7 @@ build_desktop() {
 # 且要等到 App 自身升级（`upgrade_added_manifests`）才会自愈。宁可留一个旧二进制，
 # 也不能让用户正在用的看板静默消失。
 stale_manifests_referencing_legacy_bin() {
+  # 仅扫描默认实例的 workspaces.json（与 rebuild.sh 本身面向默认实例的口径一致）。
   local ws="$HOME/.yi-agent/workspaces.json" dir
   [ -f "$ws" ] || return 0
   # 提取 workspaces.json 里的目录列表（每行一个绝对路径），逐个看它的监督清单。
@@ -666,7 +667,7 @@ stale_manifests_referencing_legacy_bin() {
     [ -n "$dir" ] || continue
     local m="$dir/.yi-agent/supervisors/superpowers-kanban.json"
     [ -f "$m" ] || continue
-    if grep -q "$LEGACY_KANBAN_BIN" "$m" 2>/dev/null; then
+    if grep -Fq -- "$LEGACY_KANBAN_BIN" "$m" 2>/dev/null; then
       printf '%s\n' "$m"
     fi
   done < <(python3 -c 'import json,sys
@@ -684,7 +685,10 @@ cleanup_legacy_kanban() {
     if [ -n "$stale" ]; then
       # 清单还指着它 -> 不删。告诉用户要么重启 App（新版会自动改写），要么重装 App。
       warn "保留 $LEGACY_KANBAN_BIN：以下监督清单仍指向它，删了看板就起不来（重装/升级 App 后由 harness 自动改写清单）："
-      printf '  %s\n' "$stale"
+      local m
+      while IFS= read -r m; do
+        printf '  %s\n' "$m"
+      done <<< "$stale"
     elif rm -f "$LEGACY_KANBAN_BIN" 2>/dev/null; then
       echo "遗留清理 -> $LEGACY_KANBAN_BIN（看板已并入 yi-agent kanban）"
     else

@@ -327,13 +327,48 @@ case "$out" in *"保留"*) ok "cleanup: warns when a manifest still names the le
 if [ -f "$LEGACY_KANBAN_SKILL" ]; then bad "cleanup: legacy user-layer skill survived (would shadow the built-in one)"
 else ok "cleanup: legacy user-layer skill is removed"; fi
 
-# B) 清单已改写 -> 旧二进制可以删。
+# B) 清单已改写 -> 旧二进制可以删；且空的用户层 skill 目录会被 rmdir 清掉。
 legacy_setup
 printf '{"command":"yi-agent","args":["kanban","run"]}\n' \
   > "$root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json"
 ( cleanup_legacy_kanban ) >/dev/null 2>&1
 if [ -e "$LEGACY_KANBAN_BIN" ]; then bad "cleanup: kept the legacy binary after every manifest was rewritten"
 else ok "cleanup: legacy binary is removed once no manifest names it"; fi
+if [ -d "$(dirname "$LEGACY_KANBAN_SKILL")" ]; then
+  bad "cleanup: left empty legacy skill directory behind"
+else
+  ok "cleanup: empty legacy skill directory is removed"
+fi
+
+# B2) skill 目录内有用户备份文件时只删 SKILL.md，不删目录也不碰备份。
+legacy_setup
+printf '{"command":"yi-agent","args":["kanban","run"]}\n' \
+  > "$root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json"
+printf 'backup\n' > "$(dirname "$LEGACY_KANBAN_SKILL")/SKILL.md.bak"
+( cleanup_legacy_kanban ) >/dev/null 2>&1
+if [ ! -e "$LEGACY_KANBAN_SKILL" ] && [ -f "$(dirname "$LEGACY_KANBAN_SKILL")/SKILL.md.bak" ]; then
+  ok "cleanup: non-empty legacy skill directory keeps user backups"
+else
+  bad "cleanup: damaged user backup inside legacy skill directory"
+fi
+rm -f "$(dirname "$LEGACY_KANBAN_SKILL")/SKILL.md.bak"
+
+# B3) 多个 stale manifest 时每一行都带前导两空格缩进。
+legacy_setup
+mkdir -p "$root/legacy/proj2/.yi-agent/supervisors"
+printf '{"dirs":["%s/legacy/proj","%s/legacy/proj2"]}\n' "$root" "$root" \
+  > "$HOME/.yi-agent/workspaces.json"
+printf '{"command":"%s","args":["run"]}\n' "$LEGACY_KANBAN_BIN" \
+  > "$root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json"
+printf '{"command":"%s","args":["run"]}\n' "$LEGACY_KANBAN_BIN" \
+  > "$root/legacy/proj2/.yi-agent/supervisors/superpowers-kanban.json"
+out_multi="$( ( cleanup_legacy_kanban ) 2>&1 )"
+if printf '%s\n' "$out_multi" | grep -Fqx "  $root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json" \
+  && printf '%s\n' "$out_multi" | grep -Fqx "  $root/legacy/proj2/.yi-agent/supervisors/superpowers-kanban.json"; then
+  ok "cleanup: every stale manifest line is indented"
+else
+  bad "cleanup: multi-line stale manifest output lost indentation"
+fi
 
 # C) 没有 workspaces.json（新机器）-> 视作无清单，照删，不报错。
 legacy_setup
