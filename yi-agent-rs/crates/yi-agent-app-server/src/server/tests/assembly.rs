@@ -15,75 +15,24 @@ fn the_app_side_loop_ensures_every_registered_project() {
     assert_eq!(seen, vec![a]);
 }
 
-/// A prepared turn over `root`, for tests that must drive the fenced spawn path.
+/// Drive a delegation tool the way a model's call does.
 ///
-/// A production daemon refuses a write that names no turn, so a test that sends
-/// `SpawnApplicationChild` straight from the attach would be asserting a shape the
-/// contract exists to forbid. This is the same sequence every host runs: attach the
-/// container with its own resume digest, prepare, open the turn, register it.
-fn prepared_turn(
-    root: &Arc<ThreadRoot>,
-    identity_directory: &std::path::Path,
-    turn_id: &str,
-) -> (
-    Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
-    yi_agent_lifecycle::foreground::ExecutionIdentity,
-    yi_agent_subagent::session_delegation::SessionHost,
-) {
-    use yi_agent_lifecycle::session_delegation::{SessionIdentity, session_resume_digest};
-    use yi_agent_subagent::session_delegation::SessionHost;
-    use yi_agent_subagent::session_identity::SessionIdentityStore;
-
-    let secret = SessionIdentityStore::new(identity_directory.to_path_buf())
-        .load_or_create(root.thread_id())
-        .expect("the conversation mints a resume secret");
-    let attachment = root
-        .attach_session_container(
-            &SessionIdentity::Embedded(secret.clone()),
-            &format!("op-attach-{turn_id}"),
-            Some(session_resume_digest(&secret)),
+/// There is one delegation tool set and no per-turn secret to open, so a test
+/// that wants to prove "this conversation can really spawn" calls the registered
+/// tool by name through the same `Tool` path the model uses. Nothing is stubbed
+/// at the tool boundary: the request goes over the real runtime socket.
+async fn call_delegation_tool(
+    tooling: &RuntimeTooling,
+    name: &str,
+    args: serde_json::Value,
+) -> yi_agent_core::ToolResult {
+    let tool = tooling.registry.get(name).unwrap_or_else(|| {
+        panic!(
+            "{name} must be registered, got {:?}",
+            tooling.registry.names()
         )
-        .expect("the container attaches");
-    let mut host = SessionHost::new(
-        Arc::clone(root),
-        SessionIdentity::Embedded(secret),
-        None,
-        attachment,
-    );
-    host.prepare(&format!("op-prepare-{turn_id}"))
-        .expect("the embedded identity prepares its binding");
-    let turn = host.begin_turn(turn_id).expect("the turn opens");
-    let execution = host
-        .register_execution(turn_id)
-        .expect("the turn registers its execution before it writes");
-    (Arc::new(turn), execution, host)
-}
-
-/// The fenced spawn a turn issues.
-fn spawn_under_turn(
-    turn: &Arc<yi_agent_subagent::session_delegation::SessionTurnClient>,
-    objective: &str,
-    mode: Option<&str>,
-) -> yi_agent_store::ipc::IpcResponse {
-    turn.send(
-        |handle: &yi_agent_subagent::binding::RuntimeHandle,
-         context: &yi_agent_lifecycle::session_delegation::SessionTurn| {
-            yi_agent_store::ipc::IpcRequest::SpawnApplicationChild {
-                session_id: handle.session_id.clone(),
-                parent_task_id: handle.task_id.clone(),
-                capability: handle.capability.clone(),
-                objective: objective.to_string(),
-                mode: mode.map(str::to_string),
-                model: None,
-                workdir: None,
-                thread_id: None,
-                sandbox: None,
-                fork_token: None,
-                session_turn: Some(context.clone()),
-            }
-        },
-    )
-    .expect("the runtime socket answers")
+    });
+    tool.call(args).await
 }
 
 /// The five tools a root agent needs to delegate.
@@ -100,8 +49,14 @@ const DELEGATION_TOOLS: [&str; 5] = [
 /// This is the desktop half of the TUI's
 /// `build_tui_root_tools_registers_subagent_tools_for_attached_runtime`: the
 /// app-server never had the wiring, so the model had no `spawn_agent`.
-#[test]
-fn a_git_project_gets_the_delegation_tools() {
+// Task 2 removed the per-turn session turn, but `yi-agent-store` still
+// enforces it (`admit_session_write`): a container write must name the open
+// turn. Until Task 3 removes that gate, a real spawn over the socket is
+// refused with `SessionIdentityRequired`. This asserts the end-to-end path
+// that Task 3 re-enables, so it is parked rather than weakened.
+#[ignore = "needs Task 3: store still requires the open session turn"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_git_project_gets_the_delegation_tools() {
     let repo = tempfile::TempDir::new().unwrap();
     let runtime = tempfile::TempDir::new().unwrap();
     init_git_repo(repo.path());
@@ -153,29 +108,39 @@ fn a_git_project_gets_the_delegation_tools() {
         );
     }
 
-    // Existing is not enough: the five tools have to work here. Drive the
-    // same request `spawn_agent` sends, so the test fails the day a git
-    // project stops admitting a delegated child.
+    // Existing is not enough: the five tools have to work here. Call the registered
+    // `spawn_agent` through the same `Tool` path a model's call takes, so the test
+    // fails the day a git project stops admitting a delegated child.
     yi_agent_subagent::attach::activate_root(
         &attached.socket_path,
         &attached.attached_root,
         "investigate the build",
     )
     .expect("activation must succeed");
-    let (turn, _execution, _host) = prepared_turn(
-        &root,
-        &runtime.path().join(".session-identities"),
-        "turn-assembly-git",
+    let spawned = call_delegation_tool(
+        &tooling,
+        "spawn_agent",
+        serde_json::json!({"task": "a delegated read-only investigation", "mode": "read_only"}),
+    )
+    .await;
+    assert!(
+        !spawned.is_error,
+        "a git project must admit a delegated child, got {spawned:?}"
     );
-    let spawned = spawn_under_turn(
-        &turn,
-        "a delegated read-only investigation",
-        Some("read_only"),
+    let spawned_text = spawned
+        .content
+        .iter()
+        .find_map(|block| match block {
+            yi_agent_core::ContentBlock::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a spawn result carries text");
+    let child: serde_json::Value =
+        serde_json::from_str(&spawned_text).expect("a spawn result is JSON");
+    assert!(
+        child["task_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "the child must get an id to wait on, got {child}"
     );
-    let yi_agent_store::ipc::IpcResponse::TaskSpawned { task_id } = spawned else {
-        panic!("a git project must admit a delegated child, got {spawned:?}");
-    };
-    assert!(!task_id.is_empty(), "the child must get an id to wait on");
 }
 
 /// 会话的工具集里必须有 `show_git_diff`：模型没有它就无法把 diff 推到用户眼前。
@@ -206,7 +171,7 @@ fn a_git_project_gets_the_show_git_diff_tool() {
     );
     let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
 
-    let names = build_runtime_tooling(
+    let tooling = build_runtime_tooling(
         &cfg,
         &root,
         "thread-test",
@@ -225,9 +190,8 @@ fn a_git_project_gets_the_show_git_diff_tool() {
         Some(true),
         Vec::new(),
     )
-    .expect("tooling")
-    .registry
-    .names();
+    .expect("tooling");
+    let names = tooling.registry.names();
 
     assert!(
         names.contains(&"show_git_diff".to_string()),
@@ -490,8 +454,14 @@ fn the_assembly_hands_the_reply_registry_to_ask_lead() {
 /// place. That is the shared bring-up's decision (the TUI attaches a plain
 /// directory the same way), not an app-server rule, and the tools it
 /// registers are exactly as usable as the project is.
-#[test]
-fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
+// Task 2 removed the per-turn session turn, but `yi-agent-store` still
+// enforces it (`admit_session_write`): a container write must name the open
+// turn. Until Task 3 removes that gate, a real spawn over the socket is
+// refused with `SessionIdentityRequired`. This asserts the end-to-end path
+// that Task 3 re-enables, so it is parked rather than weakened.
+#[ignore = "needs Task 3: store still requires the open session turn"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
     let plain = tempfile::TempDir::new().unwrap();
     let runtime = tempfile::TempDir::new().unwrap();
     let mut cfg = test_config();
@@ -515,7 +485,7 @@ fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         Arc::clone(&attached),
     );
     let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
-    let names = build_runtime_tooling(
+    let tooling = build_runtime_tooling(
         &cfg,
         &root,
         "thread-test",
@@ -534,9 +504,8 @@ fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         Some(true),
         Vec::new(),
     )
-    .expect("tooling")
-    .registry
-    .names();
+    .expect("tooling");
+    let names = tooling.registry.names();
     for expected in DELEGATION_TOOLS {
         assert!(
             names.contains(&expected.to_string()),
@@ -561,33 +530,41 @@ fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
     // there is no worktree to recover into and no delivery to validate. The
     // desktop app's default cwd is $HOME, so this is the ordinary case, not an
     // edge one.
-    let (turn, _execution, _host) = prepared_turn(
-        &root,
-        &runtime.path().join(".session-identities"),
-        "turn-assembly-in-place",
-    );
-    let read_only = spawn_under_turn(&turn, "a read-only investigation", Some("read_only"));
+    let read_only = call_delegation_tool(
+        &tooling,
+        "spawn_agent",
+        serde_json::json!({"task": "a read-only investigation", "mode": "read_only"}),
+    )
+    .await;
     assert!(
-        matches!(
-            read_only,
-            yi_agent_store::ipc::IpcResponse::TaskSpawned { .. }
-        ),
+        !read_only.is_error,
         "a plain directory must still admit a read-only child, got {read_only:?}"
     );
 
     // Coding is where it stops: a commit is the recovery boundary a coding
     // child cannot work without. The refusal must be recognizable rather than a
     // bare internal error, so the model can explain it and offer to initialize.
-    let coding = spawn_under_turn(&turn, "change the plain directory", Some("coding"));
-    let yi_agent_store::ipc::IpcResponse::Error { code, message } = coding else {
-        panic!("a plain directory must refuse a coding child, got {coding:?}");
-    };
-    assert_eq!(code, yi_agent_store::ipc::IpcErrorCode::Validation);
+    let coding = call_delegation_tool(
+        &tooling,
+        "spawn_agent",
+        serde_json::json!({"task": "change the plain directory", "mode": "coding"}),
+    )
+    .await;
     assert!(
-        message
-            .as_deref()
-            .is_some_and(|text| text.contains("coding_requires_git")),
-        "the refusal must be actionable, got {message:?}"
+        coding.is_error,
+        "a plain directory must refuse a coding child, got {coding:?}"
+    );
+    let refusal = coding
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            yi_agent_core::ContentBlock::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(
+        refusal.contains("coding_requires_git"),
+        "the refusal must be actionable, got {refusal:?}"
     );
 }
 

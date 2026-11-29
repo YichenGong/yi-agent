@@ -641,8 +641,6 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
         None,
         std::env::temp_dir(),
         None,
-        built.sandbox.clone(),
-        Arc::clone(&built.process_manager),
         None,
         None,
     ));
@@ -2477,12 +2475,6 @@ pub(crate) fn spawn_driver_with_images(
         None,
         std::env::temp_dir(),
         None,
-        yi_agent_tools::SandboxController::new(
-            yi_agent_core::autonomy::YoloSwitch::new(false),
-            yi_agent_tools::SandboxMode::WorkspaceWrite,
-            true,
-        ),
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         None,
         None,
     ));
@@ -2704,12 +2696,6 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
         None,
         std::env::temp_dir(),
         None,
-        yi_agent_tools::SandboxController::new(
-            yi_agent_core::autonomy::YoloSwitch::new(false),
-            yi_agent_tools::SandboxMode::WorkspaceWrite,
-            true,
-        ),
-        yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
         None,
         None,
     ));

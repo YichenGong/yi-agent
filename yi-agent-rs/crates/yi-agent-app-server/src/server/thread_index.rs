@@ -262,6 +262,34 @@ impl DelegationReattacher {
         }
     }
 
+    /// Install the delegation tools for a root this retry attached.
+    ///
+    /// A conversation that opened degraded has no root at assembly, so its agent
+    /// was built without the five tools. When a later turn heals the attach, the
+    /// tools have to be added exactly once -- from the policy this conversation was
+    /// opened with, never today's defaults. This is a heal-time install, not a
+    /// per-turn one: after it succeeds `foreground_root` is set, so the retry block
+    /// that calls it never runs again.
+    pub(crate) fn register_attached_root_tools(
+        &self,
+        registry: &mut yi_agent_core::ToolRegistry,
+        root: Arc<ThreadRoot>,
+        caller: yi_agent_subagent::CallerContext,
+    ) {
+        let controller = yi_agent_tools::SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(self.thread_cfg.yolo),
+            self.thread_cfg.sandbox,
+            self.thread_cfg.sandbox_promotable,
+        );
+        yi_agent_subagent::register_attached_root_tools_in_thread(
+            registry,
+            root,
+            controller,
+            Some(self.thread_id.clone()),
+            caller,
+        );
+    }
+
     /// Retry this conversation's attach and publish the root on success.
     ///
     /// The root is published only after it is attached: a root a later turn could

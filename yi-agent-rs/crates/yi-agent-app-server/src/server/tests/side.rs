@@ -709,11 +709,6 @@ fn build_recording_parent(
             yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
             process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
             mcp: None,
-            sandbox: yi_agent_tools::SandboxController::new(
-                yi_agent_core::autonomy::YoloSwitch::new(false),
-                yi_agent_tools::SandboxMode::WorkspaceWrite,
-                true,
-            ),
         })
     }
 }
