@@ -1078,9 +1078,6 @@ enum ModelPickerKind {
 }
 
 /// `Session` 面板末尾的管理动作。
-///
-/// 构造点是 `ModelPicker::new_session`；消费它们的是裸 `/model` 模态里的
-/// Enter 分派，那段接线在后续任务落地——在此之前这些变体只被构造、不被读取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelPickerAction {
     AddModel,
@@ -1089,9 +1086,6 @@ enum ModelPickerAction {
 }
 
 /// 选择器中的可选项。强类型替代哨兵字符串，避免与真实模型名冲突。
-///
-/// `Action` 由 `ModelPicker::new_session` 构造；消费它（Enter 分派）的接线在
-/// 后续任务落地，此处先只保证表示层统一。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PickerItem {
     Model {
@@ -1140,10 +1134,6 @@ struct ModelPicker {
     selected: usize,
     /// 子选择器（`Default`/`Subagent`）由 `Session` 面板进入时为 `true`，
     /// 按 `Esc` 返回 `Session` 面板而非直接关闭。
-    ///
-    /// 读取点在模态按键流转里（`Esc` 分支），该流转在后续任务接管本选择器
-    /// 时接线；这里先允许未读，避免为凑用途而写死代码。
-    #[allow(dead_code)]
     return_to_session: bool,
 }
 
@@ -1198,9 +1188,10 @@ impl ModelPicker {
         }
     }
 
-    /// 裸 `/model` 的统一入口面板：构造点在 `run_loop` 打开选择器时，
-    /// 该接线尚未落地，故此处暂时允许未调用。
-    #[allow(dead_code)]
+    /// 裸 `/model` 的统一入口面板。
+    ///
+    /// 与 `new_subpicker` 分开而不是加个分支：条目的组成规则完全不同——这里
+    /// 除了模型还要「跟随全局默认」和三个管理动作，且要按会话覆盖预选。
     fn new_session(
         catalog: &yi_agent_runtime::models::ModelCatalog,
         current_model_ref: Option<&str>,
@@ -2041,6 +2032,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         channels: &channels,
                         layout: &layout,
                         model_state: &mut model_state,
+                        session_ui: &mut session_ui,
                     },
                 ) {
                     continue;
@@ -2187,8 +2179,15 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         session_ui.effort_override = effort;
                     }
                     KeyOutcome::OpenModelPicker(kind) => {
-                        popup_stack.model_picker =
-                            Some(ModelPicker::new(kind, model_state.catalog()));
+                        popup_stack.model_picker = Some(match kind {
+                            ModelPickerKind::Session => ModelPicker::new_session(
+                                model_state.catalog(),
+                                session_ui.current_model_ref.as_deref(),
+                            ),
+                            ModelPickerKind::Default | ModelPickerKind::Subagent => {
+                                ModelPicker::new(kind, model_state.catalog())
+                            }
+                        });
                     }
                     KeyOutcome::OpenModelWizard => {
                         popup_stack.model_wizard =
@@ -3332,6 +3331,9 @@ struct InterceptContext<'a> {
     layout: &'a LayoutInfo,
     /// 模型清单状态。向导与选择器都要读它判断撞车/预选，写入后还要重读。
     model_state: &'a mut ModelState,
+    /// 会话内的模型选择。`Session` 面板切模型时要同步这里：它是下一次打开
+    /// 面板时的「当前」标记来源，也是 `/model` 纯文本清单的选中项来源。
+    session_ui: &'a mut SessionUi,
 }
 
 /// 按键的前置拦截：Ctrl+P、运行时弹窗路由、启动提示。
@@ -3435,6 +3437,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
         channels,
         layout,
         model_state,
+        session_ui,
     } = ctx;
     // 向导是**最高**优先级的模态：它开着的时候任何键都不许漏到输入行，
     // 否则敲 "api" 会让 "api" 出现在提示符后面。放在 Ctrl+P 之前，是为了
@@ -3475,9 +3478,20 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
     }
     // 选择器同样是完整模态：它开着时按键只归它。
     if popup_stack.model_picker.is_some() {
-        let mut close = false;
+        // 状态转移用枚举而不是几个布尔：一帧只能发生一件事，几个 `close`/`wrote`
+        // 标志迟早会出现「既关了又开了」这种自相矛盾的组合。
+        enum PickerTransition {
+            Keep,
+            Close,
+            ReturnToSession,
+            OpenWizard,
+            OpenSubpicker(ModelPickerKind),
+        }
+
+        let mut transition = PickerTransition::Keep;
         let mut wrote = false;
         {
+            let width = layout.chunks[0].width;
             let picker = popup_stack
                 .model_picker
                 .as_mut()
@@ -3485,71 +3499,116 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => picker.move_up(),
                 KeyCode::Down | KeyCode::Char('j') => picker.move_down(),
-                KeyCode::Esc => close = true,
-                KeyCode::Enter => {
-                    let Some(selected) = picker.selected_name() else {
-                        history.push(
-                            HistoryCell::Separator {
-                                label: Some("没有可选模型，请先用 /model add 新增模型".into()),
-                            },
-                            layout.chunks[0].width,
-                        );
-                        popup_stack.model_picker = None;
-                        return true;
+                KeyCode::Esc => {
+                    // 从 `Session` 面板钻进子选择器时，Esc 是「退一层」而不是
+                    // 「全关」——误点了「设置默认模型」不该顺手丢掉整个面板。
+                    transition = if picker.return_to_session {
+                        PickerTransition::ReturnToSession
+                    } else {
+                        PickerTransition::Close
                     };
-                    let kind = picker.kind;
-                    // `Session` 面板的完整按键流转由后续任务接管；此处先直接关闭，
-                    // 避免选择器停在一个无人处理的模态里（也不写盘）。
-                    if kind == ModelPickerKind::Session {
-                        popup_stack.model_picker = None;
-                        return true;
-                    }
-                    let result = match kind {
-                        // 上面已提前返回。
-                        ModelPickerKind::Session => unreachable!(),
-                        ModelPickerKind::Default => yi_agent_runtime::models::set_default_model(
-                            model_state.path(),
-                            selected.as_deref(),
-                        ),
-                        ModelPickerKind::Subagent => yi_agent_runtime::models::set_subagent_model(
-                            model_state.path(),
-                            selected.as_deref(),
-                        ),
-                    };
-                    match result {
-                        Ok(()) => {
-                            wrote = true;
-                            let what = match kind {
-                                ModelPickerKind::Session => unreachable!(),
-                                ModelPickerKind::Default => "默认模型",
-                                ModelPickerKind::Subagent => "子 agent 模型",
-                            };
-                            let value = selected
-                                .clone()
-                                .unwrap_or_else(|| "跟随全局默认".to_string());
-                            history.push(
-                                HistoryCell::Separator {
-                                    label: Some(format!(
-                                        "{what}: {value}。本会话不受影响；要切过去用 /model <name>"
-                                    )),
-                                },
-                                layout.chunks[0].width,
-                            );
-                        }
-                        Err(error) => {
-                            // 写入失败也要关掉选择器：留着一个「确认了没反应」
-                            // 的模态比让用户重来更糟。
-                            wrote = false;
-                            history.push(
-                                HistoryCell::Separator {
-                                    label: Some(format!("设置失败: {error}")),
-                                },
-                                layout.chunks[0].width,
-                            );
-                        }
-                    }
-                    close = true;
                 }
+                KeyCode::Enter => match picker.kind {
+                    ModelPickerKind::Session => {
+                        // 按 `selected_item` 分派，不用 `selected_name`：后者把
+                        // 「清单为空」和「选中动作行」都压成 `None`，会让选
+                        // `+ 新增模型` 的人收到「没有可选模型」的错提示。
+                        match picker.selected_item().cloned() {
+                            Some(PickerItem::Model { name, .. }) => {
+                                dispatch_session_model_switch(
+                                    Some(name),
+                                    &channels.control,
+                                    session_ui,
+                                    history,
+                                    width,
+                                );
+                                transition = PickerTransition::Close;
+                            }
+                            Some(PickerItem::FollowGlobal) => {
+                                dispatch_session_model_switch(
+                                    None,
+                                    &channels.control,
+                                    session_ui,
+                                    history,
+                                    width,
+                                );
+                                transition = PickerTransition::Close;
+                            }
+                            Some(PickerItem::Action(ModelPickerAction::AddModel)) => {
+                                transition = PickerTransition::OpenWizard;
+                            }
+                            Some(PickerItem::Action(ModelPickerAction::OpenSetDefault)) => {
+                                transition =
+                                    PickerTransition::OpenSubpicker(ModelPickerKind::Default);
+                            }
+                            Some(PickerItem::Action(ModelPickerAction::OpenSetSubagent)) => {
+                                transition =
+                                    PickerTransition::OpenSubpicker(ModelPickerKind::Subagent);
+                            }
+                            // 手指落在空列表外（理论上不可能，但别让它变成 panic）。
+                            None => transition = PickerTransition::Close,
+                        }
+                    }
+                    kind @ (ModelPickerKind::Default | ModelPickerKind::Subagent) => {
+                        let Some(selected) = picker.selected_name() else {
+                            history.push(
+                                HistoryCell::Separator {
+                                    label: Some("没有可选模型，请先用 /model add 新增模型".into()),
+                                },
+                                width,
+                            );
+                            return true;
+                        };
+                        let result = match kind {
+                            ModelPickerKind::Default => {
+                                yi_agent_runtime::models::set_default_model(
+                                    model_state.path(),
+                                    selected.as_deref(),
+                                )
+                            }
+                            ModelPickerKind::Subagent => {
+                                yi_agent_runtime::models::set_subagent_model(
+                                    model_state.path(),
+                                    selected.as_deref(),
+                                )
+                            }
+                            ModelPickerKind::Session => unreachable!(),
+                        };
+                        match result {
+                            Ok(()) => {
+                                wrote = true;
+                                let what = match kind {
+                                    ModelPickerKind::Default => "默认模型",
+                                    ModelPickerKind::Subagent => "子 agent 模型",
+                                    ModelPickerKind::Session => unreachable!(),
+                                };
+                                let value = selected
+                                    .clone()
+                                    .unwrap_or_else(|| "跟随全局默认".to_string());
+                                history.push(
+                                    HistoryCell::Separator {
+                                        label: Some(format!(
+                                            "{what}: {value}。本会话不受影响；要切过去用 /model <name>"
+                                        )),
+                                    },
+                                    width,
+                                );
+                            }
+                            Err(error) => {
+                                // 写入失败也要关掉选择器：留着一个「确认了没反应」
+                                // 的模态比让用户重来更糟。
+                                wrote = false;
+                                history.push(
+                                    HistoryCell::Separator {
+                                        label: Some(format!("设置失败: {error}")),
+                                    },
+                                    width,
+                                );
+                            }
+                        }
+                        transition = PickerTransition::Close;
+                    }
+                },
                 _ => {}
             }
         }
@@ -3557,8 +3616,33 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             // 写盘后重读：下一次 `/model` 列表必须反映新指针。
             model_state.reload();
         }
-        if close {
-            popup_stack.model_picker = None;
+        match transition {
+            PickerTransition::Keep => {}
+            PickerTransition::Close => {
+                popup_stack.model_picker = None;
+            }
+            PickerTransition::ReturnToSession => {
+                // 重读清单再重建面板：在子选择器里刚写过的指针必须立刻反映成
+                // 「默认」/「子 agent」标记，否则退回来看到的是旧状态。
+                popup_stack.model_picker = Some(ModelPicker::new_session(
+                    model_state.catalog(),
+                    session_ui.current_model_ref.as_deref(),
+                ));
+            }
+            PickerTransition::OpenWizard => {
+                popup_stack.model_picker = None;
+                popup_stack.model_wizard = Some(crate::tui::model_wizard::ModelWizard::new(
+                    model_state.catalog(),
+                ));
+                popup_stack.model_probe = None;
+            }
+            PickerTransition::OpenSubpicker(kind) => {
+                popup_stack.model_picker = Some(ModelPicker::new_subpicker(
+                    kind,
+                    model_state.catalog(),
+                    true,
+                ));
+            }
         }
         return true;
     }
@@ -4987,6 +5071,31 @@ fn sync_popup(popup: &mut Option<CommandPopup>, buffer: &str, scope: PopupScope)
 ///
 /// 与向导同一套视觉语法（`Clear` + 带边框 `Block`），选中行用
 /// `sel_fg`/`sel_bg` 反色——和既有列表弹窗一致，用户不必学第三种「选中」画法。
+/// 把 `Session` 面板里选中的模型下发给 driver，并同步本会话的选中项。
+///
+/// 只有命令真的进了 channel 才改 `session_ui.current_model_ref`：反过来会让
+/// 面板的「当前」标记谎报一个 driver 从未收到的切换。
+///
+/// 用 `try_send` 而不是 `blocking_send`：这个函数跑在按键路径上，driver 卡住
+/// 时宁可丢掉这一条让用户重试，也不能冻结界面。
+fn dispatch_session_model_switch(
+    selection: Option<String>,
+    channel: &tokio::sync::mpsc::Sender<crate::DriverControl>,
+    session_ui: &mut SessionUi,
+    history: &mut HistoryState,
+    width: u16,
+) {
+    match channel.try_send(crate::DriverControl::SetModel(selection.clone())) {
+        Ok(()) => session_ui.current_model_ref = selection,
+        Err(_) => history.push(
+            HistoryCell::Separator {
+                label: Some("模型切换未下发（driver 未就绪），请重试".to_string()),
+            },
+            width,
+        ),
+    }
+}
+
 fn render_model_picker(
     frame: &mut ratatui::Frame<'_>,
     picker: &ModelPicker,
@@ -5435,9 +5544,15 @@ fn execute_slash_command(
             // 清单是机器级全局文件（`~/.yi-agent/models.json`）；与 app-server 同口径，
             // 只在命令这一刻读。渲染与切换逻辑收在 `handle_model_command`/`render_model_list`，
             // 清单经参数注入，测试不碰进程级 HOME。
-            // 三个子命令都要开模态，而模态活在 `PopupStack` 里（本函数看不
+            // 子命令与裸命令都要开模态，而模态活在 `PopupStack` 里（本函数看不
             // 到），所以只回意图信号，由 run_loop 打开。
-            match args.as_deref().map(str::trim) {
+            //
+            // 裸 `/model`（无参数或全空白）打开 `Session` 统一面板：手输模型名在
+            // 名字较长时既难写又易错，方向键选择才是主入口。`filter(|a| !a.is_empty())`
+            // 让 `/model ` 与 `/model   ` 落到同一个 `None` 分支，否则它们会被当成
+            // 一个空模型名去查清单、报「未知模型名」。
+            match args.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+                None => return KeyOutcome::OpenModelPicker(ModelPickerKind::Session),
                 Some("add") => return KeyOutcome::OpenModelWizard,
                 Some("set-default") => {
                     return KeyOutcome::OpenModelPicker(ModelPickerKind::Default);
@@ -15765,6 +15880,7 @@ mod tests {
         );
         let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
         let mut history = HistoryState::new();
+        let mut session_ui = SessionUi::new("model-a");
         let (input, _input_rx) = tokio::sync::mpsc::channel(1);
         let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
         let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
@@ -15785,6 +15901,7 @@ mod tests {
                 channels: &channels,
                 layout: &layout,
                 model_state: &mut state,
+                session_ui: &mut session_ui,
             },
         ));
         assert!(!path.exists(), "无可选项不应创建或清空配置文件");
@@ -16372,6 +16489,394 @@ mod tests {
             picker.move_down();
         }
         assert_eq!(picker.selected, picker.items.len() - 1);
+    }
+
+    // ---- 裸 `/model` 打开的 `Session` 统一面板 ----
+
+    /// 把一次按键喂给拦截链。
+    ///
+    /// `InterceptContext` 的十个字段在每个断言前后都要重新借一遍；收在这里
+    /// 才能让测试读起来是一串「按键 → 断言」，而不是一堵构造样板。
+    #[allow(clippy::too_many_arguments)]
+    fn press_key(
+        code: KeyCode,
+        stack: &mut PopupStack,
+        bookkeeping: &mut LoopBookkeeping,
+        history: &mut HistoryState,
+        dir: &std::path::Path,
+        manager: &yi_agent_tools::ProcessManager,
+        channels: &TuiChannels,
+        layout: &LayoutInfo,
+        state: &mut ModelState,
+        session_ui: &mut SessionUi,
+    ) -> bool {
+        handle_key_intercepts(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &mut InterceptContext {
+                popup_stack: stack,
+                loop_bk: bookkeeping,
+                history,
+                workdir: dir,
+                process_manager: manager,
+                channels,
+                layout,
+                model_state: state,
+                session_ui,
+            },
+        )
+    }
+
+    /// 裸敲 `/model` 打开 `Session` 统一选择器，不再向历史区倾倒纯文本清单。
+    #[test]
+    fn bare_model_command_opens_session_picker() {
+        let catalog = model_catalog_for_tests();
+        let mut history = HistoryState::new();
+        let cost = CostTracker::default();
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel(4);
+        let mut queued = crate::tui::queued::DeliveredInterjections::default();
+        let mcp = yi_agent_mcp::McpManager::empty();
+        let config = snapshot_for_tests();
+
+        let outcome = execute_slash_command(
+            SlashCommand::Model,
+            None,
+            &mut history,
+            80,
+            &cost,
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            std::path::Path::new("."),
+            &mut queued,
+            &mcp,
+            &config,
+            "model-a",
+            None,
+            &catalog,
+            None,
+            EffortSource::Unset,
+            None,
+        );
+        assert!(matches!(
+            outcome,
+            KeyOutcome::OpenModelPicker(ModelPickerKind::Session)
+        ));
+        assert!(
+            history.cells.is_empty(),
+            "裸 /model 不再往历史区写纯文本清单"
+        );
+
+        // 纯空白参数与无参数同义：都该打开面板而不是当作模型名。
+        let outcome_blank = execute_slash_command(
+            SlashCommand::Model,
+            Some("   ".to_string()),
+            &mut history,
+            80,
+            &cost,
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            std::path::Path::new("."),
+            &mut queued,
+            &mcp,
+            &config,
+            "model-a",
+            None,
+            &catalog,
+            None,
+            EffortSource::Unset,
+            None,
+        );
+        assert!(matches!(
+            outcome_blank,
+            KeyOutcome::OpenModelPicker(ModelPickerKind::Session)
+        ));
+    }
+
+    /// 在 `Session` 面板选模型或「跟随全局默认」按 Enter：下发 SetModel、
+    /// 更新 `current_model_ref` 并关闭弹窗。
+    #[test]
+    fn session_picker_enter_dispatches_model_switch_and_follow_global() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut state = ModelState::new(model_catalog_for_tests(), path);
+        let mut stack = PopupStack::new();
+        let mut session_ui = SessionUi::new("model-a");
+        let manager = yi_agent_tools::ProcessManager::new(dir.path().to_path_buf());
+        let notifier = crate::tui::notify::Notifier::new(
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Unfocused,
+            &crate::tui::notify::TerminalEnv::from_process(),
+        );
+        let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
+        let mut history = HistoryState::new();
+        let (input, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control, mut control_rx) = tokio::sync::mpsc::channel(4);
+        let (decision, _decision_rx) = tokio::sync::mpsc::channel(1);
+        let channels = TuiChannels::from_senders(&input, &interrupt, &kill, &control, &decision);
+        let layout = LayoutInfo {
+            chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
+        };
+
+        // 打开面板（预选 A），下移一次选 B，按 Enter。
+        stack.model_picker = Some(ModelPicker::new_session(state.catalog(), None));
+        assert!(press_key(
+            KeyCode::Down,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+        assert_eq!(
+            control_rx.try_recv().ok(),
+            Some(crate::DriverControl::SetModel(Some("B".into())))
+        );
+        assert_eq!(session_ui.current_model_ref.as_deref(), Some("B"));
+
+        // 再次打开（预选 B，索引 1），下移两次到 FollowGlobal（索引 3），按 Enter。
+        stack.model_picker = Some(ModelPicker::new_session(
+            state.catalog(),
+            session_ui.current_model_ref.as_deref(),
+        ));
+        assert!(press_key(
+            KeyCode::Down,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(press_key(
+            KeyCode::Down,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+        assert_eq!(
+            control_rx.try_recv().ok(),
+            Some(crate::DriverControl::SetModel(None))
+        );
+        assert_eq!(session_ui.current_model_ref, None);
+    }
+
+    /// control 通道已关闭时，选择模型失败不应更新 `current_model_ref`，
+    /// 并在历史区写提示。
+    #[test]
+    fn session_picker_switch_failure_preserves_ref_and_reports_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut state = ModelState::new(model_catalog_for_tests(), path);
+        let mut stack = PopupStack::new();
+        let mut session_ui = SessionUi::new("model-a");
+        session_ui.current_model_ref = Some("A".into());
+        let manager = yi_agent_tools::ProcessManager::new(dir.path().to_path_buf());
+        let notifier = crate::tui::notify::Notifier::new(
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Unfocused,
+            &crate::tui::notify::TerminalEnv::from_process(),
+        );
+        let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
+        let mut history = HistoryState::new();
+        let (input, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control, control_rx) = tokio::sync::mpsc::channel(1);
+        drop(control_rx); // 通道已关闭：`try_send` 立即失败。
+        let (decision, _decision_rx) = tokio::sync::mpsc::channel(1);
+        let channels = TuiChannels::from_senders(&input, &interrupt, &kill, &control, &decision);
+        let layout = LayoutInfo {
+            chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
+        };
+
+        stack.model_picker = Some(ModelPicker::new_session(state.catalog(), Some("A")));
+        assert!(press_key(
+            KeyCode::Down,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+        assert_eq!(
+            session_ui.current_model_ref.as_deref(),
+            Some("A"),
+            "下发失败时不得谎报已切换"
+        );
+        assert!(
+            separator_labels(&history)
+                .iter()
+                .any(|s| s.contains("模型切换未下发")),
+            "失败必须在历史区留下提示"
+        );
+    }
+
+    /// 动作流转：`+ 新增模型` 打开向导；`设置默认模型...` 进入子选择器，
+    /// 按 Esc 返回 Session 面板；直接 `/model set-default` 打开的子选择器
+    /// 按 Esc 直接关闭。
+    #[test]
+    fn session_picker_actions_and_subpicker_esc_navigation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut state = ModelState::new(model_catalog_for_tests(), path);
+        let mut stack = PopupStack::new();
+        let mut session_ui = SessionUi::new("model-a");
+        let manager = yi_agent_tools::ProcessManager::new(dir.path().to_path_buf());
+        let notifier = crate::tui::notify::Notifier::new(
+            crate::tui::notify::Method::Bel,
+            crate::tui::notify::Condition::Unfocused,
+            &crate::tui::notify::TerminalEnv::from_process(),
+        );
+        let mut bookkeeping = LoopBookkeeping::new(&manager, notifier);
+        let mut history = HistoryState::new();
+        let (input, _input_rx) = tokio::sync::mpsc::channel(1);
+        let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+        let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
+        let (control, _control_rx) = tokio::sync::mpsc::channel(4);
+        let (decision, _decision_rx) = tokio::sync::mpsc::channel(1);
+        let channels = TuiChannels::from_senders(&input, &interrupt, &kill, &control, &decision);
+        let layout = LayoutInfo {
+            chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
+        };
+
+        // 1) 从 Session 选 OpenSetDefault（索引 5）→ 进入 Default 子选择器，
+        //    Esc 返回 Session。
+        let mut picker = ModelPicker::new_session(state.catalog(), None);
+        picker.selected = 5;
+        stack.model_picker = Some(picker);
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert_eq!(
+            stack
+                .model_picker
+                .as_ref()
+                .map(|p| (p.kind, p.return_to_session)),
+            Some((ModelPickerKind::Default, true))
+        );
+        assert!(press_key(
+            KeyCode::Esc,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert_eq!(
+            stack.model_picker.as_ref().map(|p| p.kind),
+            Some(ModelPickerKind::Session)
+        );
+
+        // 2) 从 Session 选 AddModel（索引 4）→ 关闭 picker，打开 model_wizard。
+        stack.model_picker.as_mut().unwrap().selected = 4;
+        assert!(press_key(
+            KeyCode::Enter,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
+        assert!(stack.model_wizard.is_some());
+        stack.model_wizard = None;
+
+        // 3) 直接打开 Default 子选择器（return_to_session = false），Esc 直接关闭。
+        stack.model_picker = Some(ModelPicker::new(ModelPickerKind::Default, state.catalog()));
+        assert!(press_key(
+            KeyCode::Esc,
+            &mut stack,
+            &mut bookkeeping,
+            &mut history,
+            dir.path(),
+            &manager,
+            &channels,
+            &layout,
+            &mut state,
+            &mut session_ui,
+        ));
+        assert!(stack.model_picker.is_none());
     }
 
     /// `Session` 面板列出所有模型 + 跟随全局默认 + 三个动作项，
