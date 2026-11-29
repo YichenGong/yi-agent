@@ -54,6 +54,8 @@ impl WorkspaceIndex {
     /// **这是目录发现的权威全集**:`thread/listAll` 靠它找冷会话、`store_lookup`
     /// 靠它定位 thread、`collect_pinned` 靠它跨目录收置顶项。插件划出的 worktree
     /// 也必须在里面——卡片会话的 cwd 就是那儿,摘掉它会话会从侧栏消失。
+    /// 例外只有一种:驱动 worktree 已确认从磁盘消失时会被摘掉;还活着的驱动
+    /// worktree 一律保留。
     /// 只在展示层过滤的见 [`WorkspaceIndex::picker_list`]。
     pub fn list(&self) -> Vec<String> {
         self.read().dirs

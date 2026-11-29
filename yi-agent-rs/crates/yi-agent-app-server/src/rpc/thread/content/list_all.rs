@@ -24,7 +24,8 @@ pub(crate) async fn handle(
             // ② 带 `driver_project` 的驱动会话折进它所属的项目组(项目可不在
             //   索引里,则合成一组);只含看板会话的目录(卡片/合并 worktree)
             //   第一段被抑制,不再顶层成组。
-            // **不动索引**:目录仍留在 workspaces 里,冷会话定位靠它。
+            // **索引只摘死目录**:活目录一律留在 workspaces 里,冷会话定位靠它;
+            // 唯一例外是已确认从磁盘消失的驱动 worktree,会被顺手摘掉。
             //
             // 整个应答搬到**独立 task** 里做,而不是在本臂内联等待。列表要扫
             // 每个索引目录(逐条读 meta 文件),目录多、盘慢时这段 IO 会把这
@@ -123,7 +124,8 @@ pub(crate) fn scan_workspace_metas(
     }
     out
 }
-/// 构造 `thread/listAll` 的应答体（纯函数，可离开主循环执行）。
+/// 构造 `thread/listAll` 的应答体（可离开主循环执行：不持主循环状态、不借
+/// `&mut threads`；但会顺带把已确认消失的驱动 worktree 从索引里摘掉）。
 ///
 /// 分组规则与臂内联版本逐字相同，唯一差别是状态来自 `statuses` 快照：
 /// 扫描在独立 task 里跑，拿不到 `&mut threads`。
