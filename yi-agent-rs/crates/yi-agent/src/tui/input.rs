@@ -293,8 +293,7 @@ impl InputLine {
             self.cursor = 0;
             return;
         };
-        let mut count = 1usize;
-        for (idx, ch) in iter {
+        for (count, (idx, ch)) in (1usize..).zip(iter) {
             if char_class(ch) != cls {
                 break;
             }
@@ -302,7 +301,6 @@ impl InputLine {
                 break;
             }
             pos = idx;
-            count += 1;
         }
         self.cursor = pos;
     }
@@ -326,8 +324,7 @@ impl InputLine {
             self.cursor = self.buffer.len();
             return;
         };
-        let mut count = 1usize;
-        for (rel_idx, ch) in iter {
+        for (count, (rel_idx, ch)) in (1usize..).zip(iter) {
             if char_class(ch) != cls {
                 break;
             }
@@ -335,7 +332,6 @@ impl InputLine {
                 break;
             }
             pos = start + rel_idx + ch.len_utf8();
-            count += 1;
         }
         self.cursor = pos;
     }
