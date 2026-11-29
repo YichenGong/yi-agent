@@ -1,0 +1,161 @@
+/** @vitest-environment jsdom */
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { boardColumns, toCards } from "../lib/kanbanColumns";
+import { MobileKanbanView } from "./MobileKanbanView";
+
+afterEach(() => {
+  cleanup();
+});
+
+function renderView(
+  rawCards: Array<Record<string, unknown>>,
+  overrides: Partial<ComponentProps<typeof MobileKanbanView>> = {},
+) {
+  const columns = boardColumns(toCards({ cards: rawCards }));
+  return render(
+    <MobileKanbanView
+      project="/proj/a"
+      columns={columns}
+      pendingCards={{}}
+      mergeBusy={false}
+      doneExpanded={false}
+      onToggleDoneExpanded={vi.fn()}
+      onMergeRequest={vi.fn()}
+      onMergeCancel={vi.fn()}
+      {...overrides}
+    />,
+  );
+}
+
+describe("MobileKanbanView", () => {
+  it("顶部状态概览条按 COLUMN_ORDER 展示四组计数，待处理非零时高亮", () => {
+    renderView([
+      { id: "c1", title: "排队卡", state: "queued" },
+      { id: "c2", title: "进行卡", state: "running" },
+      { id: "c3", title: "待合并卡", state: "awaiting_merge" },
+      { id: "c4", title: "完成卡", state: "done" },
+    ]);
+
+    const summary = screen.getByRole("navigation", { name: "看板状态概览" });
+    const buttons = summary.querySelectorAll("button");
+    expect(buttons).toHaveLength(4);
+    expect(buttons[0].textContent).toContain("排队中");
+    expect(buttons[0].textContent).toContain("1");
+    expect(buttons[1].textContent).toContain("进行中");
+    expect(buttons[2].textContent).toContain("待处理");
+    expect(buttons[2].getAttribute("data-highlight")).toBe("true");
+    expect(buttons[3].textContent).toContain("已完成");
+  });
+
+  it("空分组收成紧凑单行，已完成默认折叠，点击概览条可展开并滚动定位", () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+
+    renderView([
+      { id: "c1", title: "待合并卡", state: "awaiting_merge", thread_id: "t-1" },
+      { id: "c2", title: "历史完成卡", state: "done", thread_id: "t-2" },
+    ]);
+
+    // 排队中与进行中为空：单行空态，不渲染空的大块占位
+    expect(screen.getAllByText("暂无任务")).toHaveLength(2);
+    // 已完成默认折叠，卡片标题不可见
+    expect(screen.queryByText("历史完成卡")).toBeNull();
+
+    // 点击顶部「已完成」概览胶囊：自动展开并调用 scrollIntoView
+    const summary = screen.getByRole("navigation", { name: "看板状态概览" });
+    const doneJump = Array.from(summary.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("已完成"),
+    )!;
+    fireEvent.click(doneJump);
+
+    expect(screen.getByText("历史完成卡")).toBeTruthy();
+    expect(scrollIntoView).toHaveBeenCalledWith({
+      behavior: "smooth",
+      block: "start",
+    });
+  });
+
+  it("全宽卡片标题允许换行不截断，显示状态副标签与独立操作按钮", () => {
+    const onOpenThread = vi.fn();
+    const onMergeRequest = vi.fn();
+    const onMergeCancel = vi.fn();
+
+    renderView(
+      [
+        {
+          id: "c1",
+          title: "这是一个非常非常长的移动端看板卡片标题用于验证不会单行截断",
+          state: "awaiting_merge",
+          thread_id: "t-1",
+        },
+        {
+          id: "c2",
+          title: "排队合并中的卡",
+          state: "merge_queued",
+          merge_queue_position: 1,
+          thread_id: "t-2",
+        },
+      ],
+      { onOpenThread, onMergeRequest, onMergeCancel, mergeBusy: true },
+    );
+
+    const titleBtn = screen.getByRole("button", {
+      name: /这是一个非常非常长的移动端看板卡片标题/,
+    });
+    expect(titleBtn.className).not.toContain("truncate");
+    expect(titleBtn.className).toContain("break-words");
+    expect(screen.getByText("待合并")).toBeTruthy();
+    expect(screen.getByText("合并队列 #1")).toBeTruthy();
+
+    fireEvent.click(titleBtn);
+    expect(onOpenThread).toHaveBeenCalledWith("t-1");
+
+    fireEvent.click(screen.getByRole("button", { name: "加入合并队列" }));
+    expect(onMergeRequest).toHaveBeenCalledWith("c1");
+
+    fireEvent.click(screen.getByRole("button", { name: "取消排队" }));
+    expect(onMergeCancel).toHaveBeenCalledWith("c2");
+  });
+
+  it("切换 project 时重置分组折叠状态", () => {
+    const columnsA = boardColumns(
+      toCards({ cards: [{ id: "d1", title: "A 完成卡", state: "done" }] }),
+    );
+    const columnsB = boardColumns(
+      toCards({ cards: [{ id: "d2", title: "B 完成卡", state: "done" }] }),
+    );
+    const { rerender } = render(
+      <MobileKanbanView
+        project="/proj/a"
+        columns={columnsA}
+        pendingCards={{}}
+        mergeBusy={false}
+        doneExpanded={false}
+        onToggleDoneExpanded={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /已完成 \(1\)/ }));
+    expect(screen.getByText("A 完成卡")).toBeTruthy();
+
+    rerender(
+      <MobileKanbanView
+        project="/proj/b"
+        columns={columnsB}
+        pendingCards={{}}
+        mergeBusy={false}
+        doneExpanded={false}
+        onToggleDoneExpanded={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+      />,
+    );
+    // 切换项目后「已完成」应回到默认折叠态
+    expect(screen.queryByText("B 完成卡")).toBeNull();
+  });
+});
