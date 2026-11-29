@@ -646,6 +646,30 @@ export class Session {
   }
 
   /**
+   * 按 `id` 原地替换一条**已存在**的服务端条目（例如 `thread/readItem` 把被
+   * `compactToolCalls` 截断的 `toolCall` 换成全文）。
+   *
+   * 刻意不复用 {@link upsertItems}：
+   * 1. 不推进/倒退 {@link lastServerItemId}——用户展开的是历史中某条旧工具卡，
+   *    倒退锚点会让下次差量补齐多拉整段历史甚至触发 `anchorMissing`。
+   * 2. 不调用 `breakReasoningRun()`——正在流式输出推理块时展开历史卡片不该把
+   *    推理块拦腰截断。
+   *
+   * 未找到对应 `id` 时返回 `false`、不做任何改动。
+   */
+  replaceItemInPlace(item: Item): boolean {
+    const normalized: Item =
+      item.type === "userInterjection"
+        ? { type: "userMessage", id: item.id, text: item.text }
+        : item;
+    const index = this.items.findIndex((i) => i.id === normalized.id);
+    if (index < 0) return false;
+    this.items[index] = Session.mergeThinkingText(this.items[index], normalized);
+    this.structuralVersion += 1;
+    return true;
+  }
+
+  /**
    * The first item id that is genuinely the server's — the paging cursor for
    * `thread/readItems({ beforeItemId })` when the head of the transcript is
    * already loaded.

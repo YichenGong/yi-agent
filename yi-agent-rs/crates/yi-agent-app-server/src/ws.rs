@@ -954,15 +954,60 @@ mod tests {
             ..
         } = spawn_ws_with_token(crate::test_support::test_config()).await;
         let mut ws = connect_authed(addr, &token).await;
-        initialize(&mut ws).await;
-        // 普通的 JSON-RPC 响应（此处是 config/read 的较小应答）必须以 Text 到达。
         send_json(
             &mut ws,
-            r#"{"jsonrpc":"2.0","id":2,"method":"config/read","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
         )
         .await;
-        let v = recv_json(&mut ws).await;
-        assert_eq!(v["id"], 2);
+        let init = recv_json(&mut ws).await;
+        assert_eq!(init["id"], 1);
+        assert!(
+            init["result"]["capabilities"]
+                .get("frame_compression_gzip")
+                .is_none(),
+            "unnegotiated client must not receive frame_compression_gzip capability"
+        );
+
+        // 建会话并用超长标题触发 > GZIP_MIN_BYTES 的广播大帧：未协商连接必须
+        // 仍然收到 `Message::Text`，不能误压成 `Binary`。
+        send_json(
+            &mut ws,
+            r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#,
+        )
+        .await;
+        let started = recv_response(&mut ws, 2).await;
+        let thread_id = started["result"]["thread_id"]
+            .as_str()
+            .expect("thread/start must report a thread id")
+            .to_string();
+
+        let long_title = "会话标题".repeat(400);
+        assert!(long_title.len() >= GZIP_MIN_BYTES);
+        send_json(
+            &mut ws,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "thread/rename",
+                "params": { "threadId": thread_id, "title": long_title },
+            })
+            .to_string(),
+        )
+        .await;
+        let renamed = recv_response(&mut ws, 3).await;
+        assert_eq!(renamed["result"], serde_json::json!({}));
+
+        let frame = tokio::time::timeout(crate::test_support::EVENT_WAIT, ws.next())
+            .await
+            .expect("timed out waiting for the titleChanged broadcast")
+            .expect("stream ended before the broadcast arrived")
+            .expect("ws transport error");
+        let ClientMessage::Text(text) = frame else {
+            panic!("a large frame on an unnegotiated connection must stay Text, got {frame:?}");
+        };
+        let v: Value = serde_json::from_str(text.as_str()).expect("text frame must be JSON");
+        assert_eq!(v["method"], "thread/titleChanged");
+        assert_eq!(v["params"]["title"].as_str(), Some(long_title.as_str()));
         handle.abort();
     }
 

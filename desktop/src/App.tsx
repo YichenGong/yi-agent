@@ -1375,17 +1375,19 @@ export default function App() {
    * 取回一条被 `compactToolCalls` 截断的 toolCall 的**全文**。
    *
    * 手机端首屏只要摘要（大 `write` 的 50 KB 正文不该跟着首屏过一遍跨境中继），
-   * 用户展开卡片时再按 id 补全文。这里把服务端的完整条目 `upsertItems` 进会话，
-   * 该条目在 `Session.apply` 里是**替换语义**，于是卡片的 `truncated` 变假、
-   * 渲染切回完整 `Input`/`Result`。
+   * 用户展开卡片时再按 id 补全文。这里用 `replaceItemInPlace` 原地替换该条目：
+   * `truncated` 变假、卡片切回完整 `Input`/`Result`，同时**不倒退
+   * `lastServerItemId`、不打断正在流式的推理块**。
    *
-   * **为什么用 `imageCall` 那套空依赖**：它要作为稳定引用透传到 memo 化的
-   * `ToolCallRow`。只闭合 ref，读的永远是当前值，不会因为换会话而指向旧线程。
+   * **依赖只闭合稳定的 ref 与 `store`**：`sess` 是 `useSessionState` 每次渲染
+   * 返回的新对象，放进依赖数组会让回调每次渲染都换身份，击穿 `ChatItem` 与
+   * `HistoryWindow` 的 `memo`。
    */
+  const currentIdRef = sess.currentIdRef;
   const loadFullToolItem = useCallback(
     async (itemId: string): Promise<void> => {
       const c = clientRef.current;
-      const id = sess.currentIdRef.current;
+      const id = currentIdRef.current;
       if (!c || !id) {
         throw new ConnectionError("disconnected", "not connected");
       }
@@ -1393,13 +1395,15 @@ export default function App() {
         threadId: id,
         itemId,
       });
-      // 期间切了会话/被删：这条属于旧视图，丢弃（与所有补齐分支同一口径）。
+      // 会话已被删时丢弃；期间切到别的会话时仍允许把全文写回旧会话（切回来
+      // 不必再拉一次），但只在仍是当前会话时触发重渲染。
       const v = store.peek(id);
       if (!v) return;
-      v.session.upsertItems([res.item]);
-      force((n) => n + 1);
+      if (v.session.replaceItemInPlace(res.item) && currentIdRef.current === id) {
+        force((n) => n + 1);
+      }
     },
-    [sess, store],
+    [currentIdRef, store],
   );
 
   const current = sess.currentId ? store.view(sess.currentId) : null;
@@ -1936,10 +1940,7 @@ export default function App() {
           // 的第二遍，复用它即可。重复一遍不会错（`upsertItems` 幂等），但重连
           // 路径会把每连接的补齐读从一条变成两条——`toppedUp` 的「每连接一次」
           // 契约就名存实亡了。只认同一条会话：换了目标就是在补另一条。
-          const reusedTopUp =
-            opts?.prefetched && opts.prefetched.threadId === id
-              ? opts.prefetched
-              : undefined;
+          const reusedTopUp = prefetchedHere;
           // 复用预取的**尾部**读时，分页必须按它重建（尾部窗口给的是权威边界）；
           // 差量读则与下面的 `after` 判定同口径。
           const reuseMode = reusedTopUp?.mode;
@@ -2094,10 +2095,7 @@ export default function App() {
         //
         // 只认 `threadId` 相符的那条：目标被删/用户换了会话时，等一条不相干的
         // 读会把本该显示的会话拖成空白。
-        const reused =
-          opts?.prefetched && opts.prefetched.threadId === id
-            ? opts.prefetched
-            : undefined;
+        const reused = prefetchedHere;
         // 预取读的形态决定分页口径（差量不该重建分页）；这里现发的读恒为尾部。
         const readMode: "tail" | "after" = reused ? reused.mode : "tail";
         void (async () => {

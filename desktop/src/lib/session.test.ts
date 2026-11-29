@@ -1630,3 +1630,72 @@ describe("Session.firstServerItemId", () => {
     expect(s.firstServerItemId()).toBeNull();
   });
 });
+
+describe("Session.replaceItemInPlace", () => {
+  it("replaces an older item without rewinding lastServerItemId or breaking a live reasoning run", () => {
+    const s = new Session();
+    s.upsertItems([
+      {
+        type: "toolCall",
+        id: "t-old",
+        call_id: "c1",
+        name: "write",
+        input: { path: "a.md" },
+        status: "completed",
+        truncated: true,
+      },
+      { type: "agentMessage", id: "a-latest", text: "done" },
+    ]);
+    // 正在流式输出推理块：展开历史工具卡绝不能把它截成两段。
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t", text: "part-1 ", kind: "Content" },
+    });
+    const beforeVersion = s.structuralVersion;
+
+    const replaced = s.replaceItemInPlace({
+      type: "toolCall",
+      id: "t-old",
+      call_id: "c1",
+      name: "write",
+      input: { path: "a.md", content: "full body" },
+      status: "completed",
+    });
+
+    expect(replaced).toBe(true);
+    expect(s.structuralVersion).toBe(beforeVersion + 1);
+    expect(s.items[0]).toMatchObject({
+      id: "t-old",
+      input: { path: "a.md", content: "full body" },
+    });
+    expect((s.items[0] as { truncated?: boolean }).truncated).toBeUndefined();
+    // 关键：锚点仍停在最新的 a-latest，不能倒退回 t-old。
+    expect(s.lastServerItemId).toBe("a-latest");
+
+    // 后续推理 delta 仍续在同一块里。
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t", text: "part-2", kind: "Content" },
+    });
+    const reasoningBlocks = s.items.filter((i) => i.type === "reasoning");
+    expect(reasoningBlocks).toHaveLength(1);
+    expect((reasoningBlocks[0] as { text: string }).text).toBe("part-1 part-2");
+  });
+
+  it("returns false and leaves state untouched when the id is missing", () => {
+    const s = new Session();
+    s.upsertItems([{ type: "agentMessage", id: "a-1", text: "hi" }]);
+    const beforeVersion = s.structuralVersion;
+
+    const replaced = s.replaceItemInPlace({
+      type: "agentMessage",
+      id: "unknown",
+      text: "nope",
+    });
+
+    expect(replaced).toBe(false);
+    expect(s.items).toHaveLength(1);
+    expect(s.structuralVersion).toBe(beforeVersion);
+    expect(s.lastServerItemId).toBe("a-1");
+  });
+});
