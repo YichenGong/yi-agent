@@ -69,6 +69,10 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     picks: [] as (string | string[] | null)[],
     // Workspace groups `thread/listAll` reports. `null` → a single "/w".
     groupWorkspaces: null as string[] | null,
+    // `build/info` 回的构建类型。默认 dev（既有用例里「实验功能」Tab 与组长
+    // 补建都依赖它）。要看 release 路径（例如看板转正后的入口）时显式设成
+    // release，`flags/*` 也应随之不可用。
+    buildKind: "dev" as "dev" | "nogit" | "release",
     // 会话分组：`thread/listAll` 把它们挂到同 workspace 的分组上。
     workspaceGroups: [] as Array<{
       workspace: string;
@@ -128,9 +132,6 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 都不该因为多了一个浮窗上报而多出没预期的 invoke 调用。灵动岛已从实验开关
     // 毕业成 preferences 里的普通偏好，故不再由 `flags/list` 承载。
     islandEnabledPreference: false,
-    // `flags/list` 里 `superpowers_kanban` 的值。默认**关**：既有用例都假定
-    // 会话页里没有看板面板（那时它还不存在）。开面板的用例显式设成 true。
-    kanbanFlagEnabled: false,
     // 前台探活 `"ping"` 的答案，按客户端连接代际排队（第 n 个客户端取第 n 项，
     // 超出则用末项）。默认 `"hang"`：等价「半开连接 / 老 code 没有分支」——
     // 只关心别的东西、从不到前台的用例因此完全不受影响。
@@ -493,8 +494,10 @@ vi.mock("./lib/rpc", () => ({
       if (method === "side/turnStart") return { turn_id: "side-turn-1" };
       if (method === "side/turnInterrupt") return {};
       // 缺省 dev：既有用例里「实验功能」Tab 与组长补建都依赖它。不 mock 会让
-      // 请求落空、前端回落到 release，于是 `flags/*` 根本不存在。
-      if (method === "build/info") return { build_kind: "dev", version: "test" };
+      // 请求落空、前端回落到 release，于是 `flags/*` 根本不存在。要看 release
+      // 路径的用例把 `state.buildKind` 设成 release。
+      if (method === "build/info")
+        return { build_kind: state.buildKind, version: "test" };
       if (method === "flags/list") {
         return {
           flags: [
@@ -512,13 +515,6 @@ vi.mock("./lib/rpc", () => ({
               expires_on: "2027-06-30",
               source: state.sideConversationFlagEnabled ? "file" : "default",
             },
-            {
-              name: "superpowers_kanban",
-              summary: "看板",
-              enabled: state.kanbanFlagEnabled,
-              expires_on: "2027-06-30",
-              source: state.kanbanFlagEnabled ? "file" : "default",
-            },
           ],
         };
       }
@@ -528,7 +524,6 @@ vi.mock("./lib/rpc", () => ({
         const { name, enabled } = params as { name: string; enabled: boolean };
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
         if (name === "side_conversation") state.sideConversationFlagEnabled = enabled;
-        if (name === "superpowers_kanban") state.kanbanFlagEnabled = enabled;
         return { name, enabled };
       }
       if (method === "thread/lead") {
@@ -692,6 +687,7 @@ beforeEach(() => {
   state.pinnedIds = [];
   state.picks = [];
   state.groupWorkspaces = null;
+  state.buildKind = "dev";
   state.workspaceGroups = [];
   state.dataSources = {};
   state.platformUa = "";
@@ -716,7 +712,6 @@ beforeEach(() => {
   // 会让后面的用例根本没进旁支——表现为「Send 按钮还在」这种看似 UI 的失败。
   state.sideConversationFlagEnabled = true;
   state.islandEnabledPreference = false;
-  state.kanbanFlagEnabled = false;
   state.pingAnswers = ["hang"];
   state.connectionCount = 0;
   dragDrop.fn = null;
@@ -9780,7 +9775,6 @@ describe("App 项目看板入口", () => {
   };
 
   it("未添加的项目右键只有「添加看板」，且没有常驻行", async () => {
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: [] });
     render(<App />);
@@ -9795,7 +9789,6 @@ describe("App 项目看板入口", () => {
   });
 
   it("已添加的项目右键有「打开看板」与「移除看板」，并出现常驻行", async () => {
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     render(<App />);
@@ -9812,7 +9805,6 @@ describe("App 项目看板入口", () => {
   });
 
   it("点「添加看板」发 kanban/add 并点名项目", async () => {
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: [] });
     render(<App />);
@@ -9832,7 +9824,6 @@ describe("App 项目看板入口", () => {
   });
 
   it("移除被拒时把宿主的说明展示出来", async () => {
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/remove"] = () => {
@@ -9849,113 +9840,56 @@ describe("App 项目看板入口", () => {
     expect(await screen.findByText(/还有 1 张卡在运行/)).toBeTruthy();
   });
 
-  it("全局开关关着时，未添加的项目右键没有看板项", async () => {
-    state.kanbanFlagEnabled = false;
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/installed"] = () => ({ installed: [] });
+  it("release 构建（宿主没有 flags/list）下看板入口照常可用", async () => {
+    // 看板已从实验功能转正：入口不再由 `superpowers_kanban` 开关门控。release
+    // 构建里根本没有「实验功能」Tab，老宿主也可能完全不应答 `flags/list`——
+    // 这种宿主上若还按开关门控，看板入口就永远不出现。这一条把整条 release
+    // 路径钉住：未添加的项目右键有「添加看板」，已添加的项目右键有「打开看板」
+    // 与「移除看板」，且常驻行正常显示。用两个项目同屏覆盖「未添加/已添加」
+    // 两种菜单，避免靠先关后开两段渲染去拼。
+    state.buildKind = "release";
+    // 「没有 flags/list 支持」：老宿主不认识这个方法，直接报 -32601。
+    state.rejectCode["flags/list"] = -32601;
+    state.groupWorkspaces = ["/plain", "/boarded"];
+    state.dataSources["kanban/installed"] = () => ({
+      installed: ["/boarded"],
+    });
+
     render(<App />);
     await waitFor(() =>
-      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+      expect(document.querySelector('[data-ws-header="/plain"]')).not.toBeNull(),
     );
-
-    openGroupMenu("/proj");
-    expect(screen.queryByText("添加看板")).toBeNull();
-    expect(screen.queryByText("打开看板")).toBeNull();
-  });
-
-  it("开关关着但项目已添加时，右键显示已暂停并允许移除", async () => {
-    // 设计 §5.2 第三行：全局开关关掉只是让监督器停掉进程，用户添加过的项目
-    // 仍需可见、可移除。否则用户关一次开关就再也清理不掉自己添加的看板。
-    state.kanbanFlagEnabled = false;
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
-    state.dataSources["kanban/remove"] = () => ({ removed: true });
-    render(<App />);
     await waitFor(() =>
-      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
+      expect(document.querySelector('[data-ws-header="/boarded"]')).not.toBeNull(),
     );
 
-    openGroupMenu("/proj");
-    expect(screen.queryByText("添加看板")).toBeNull();
-    // 开关关着不能打开看板（那块区域只会读到 unavailable）。
-    expect(screen.queryByText("打开看板")).toBeNull();
-    // 但必须告诉用户「已添加、当前是暂停的」，并留出移除入口。
-    expect(screen.getByText("看板已暂停")).toBeTruthy();
-    fireEvent.click(screen.getByText("移除看板"));
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "kanban/remove",
-        params: { project: "/proj" },
-      }),
-    );
-  });
-
-  it("开关关着时常驻行仍在，点开显示看板已暂停", async () => {
-    // 设计 §7.2：「全局开关关着时该行仍显示（项目确实添加过），点击进入后显示
-    // 看板已暂停」。行消失的话，「我明明加过看板」这个事实对用户就不可见了。
-    state.kanbanFlagEnabled = false;
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
-    render(<App />);
-
-    const row = () =>
-      document.querySelector<HTMLElement>('[data-kanban-row="/proj"]');
-    await waitFor(() => expect(row()).not.toBeNull());
-
-    fireEvent.click(row()!);
-    expect(await screen.findByText(/看板已暂停/)).toBeTruthy();
-  });
-
-  it("在设置里拨开开关后，右键立刻长出「打开看板」，无需重启", async () => {
-    // 这条同时守着两个回归：
-    // 1. 拨完开关必须立刻重读「哪些项目装了看板」（不重启）。
-    // 2. 那次重读必须用**当前**的项目列表。`flagsCall` 的依赖数组是空的，
-    //    若 `refreshKanbanAdded` 闭包了渲染期的 `sess.groups`，它捕获的永远是
-    //    首帧那一版（那时分组还是空数组）——项目列表为空就不问宿主，
-    //    `kanbanAdded` 被清空，已添加的项目也会显示成「添加看板」。
-    state.kanbanFlagEnabled = false;
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
-    render(<App />);
-    await waitFor(() =>
-      expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull(),
-    );
-
-    // 拨之前：开关关着，没有看板项。
-    openGroupMenu("/proj");
-    expect(screen.queryByText("打开看板")).toBeNull();
+    // 确认真的处在 release：没有「实验功能」Tab，证明这不是靠 dev 夹具蒙对的。
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(screen.queryByRole("tab", { name: "实验功能" })).toBeNull();
     fireEvent.keyDown(document.body, { key: "Escape" });
 
-    // 在设置里拨开。
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    const checkbox = (await screen.findByRole("checkbox", {
-      name: "superpowers_kanban 开关",
-    })) as HTMLInputElement;
-    fireEvent.click(checkbox);
-    // mock 宿主把新值写回，下一次 `flags/list` 读到的就是开。
-    state.kanbanFlagEnabled = true;
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual(
-        expect.objectContaining({ method: "flags/set" }),
-      ),
-    );
-    // 关键断言：拨开后那次重读真的把项目列表问出去了。
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "kanban/installed",
-        params: { projects: ["/proj"] },
-      }),
-    );
+    // 未添加的项目：右键只有「添加看板」，没有常驻行。
+    openGroupMenu("/plain");
+    expect(screen.getByText("添加看板")).toBeTruthy();
+    expect(screen.queryByText("打开看板")).toBeNull();
+    expect(screen.queryByText("看板已暂停")).toBeNull();
+    expect(document.querySelector('[data-kanban-row="/plain"]')).toBeNull();
+    fireEvent.keyDown(document.body, { key: "Escape" });
 
-    // 拨之后：入口已经在，且是「打开看板」而不是「添加看板」。
-    openGroupMenu("/proj");
-    await waitFor(() => expect(screen.queryByText("打开看板")).not.toBeNull());
-    expect(screen.queryByText("添加看板")).toBeNull();
+    // 已添加的项目：右键有「打开看板」与「移除看板」，且常驻行显示。
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-kanban-row="/boarded"]'),
+      ).not.toBeNull(),
+    );
+    openGroupMenu("/boarded");
+    expect(screen.getByText("打开看板")).toBeTruthy();
+    expect(screen.getByText("移除看板")).toBeTruthy();
+    // 转正后不存在「全局开关关着」这一态了：不该再有暂停字样。
+    expect(screen.queryByText("看板已暂停")).toBeNull();
   });
 
   it("打开项目看板时 kanban/board 点名该项目", async () => {
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/board"] = () => ({
@@ -9978,7 +9912,6 @@ describe("App 项目看板入口", () => {
   });
 
   it("看板打开时对应侧栏行标 aria-current，关闭后取消", async () => {
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
@@ -10000,7 +9933,6 @@ describe("App 项目看板入口", () => {
   });
 
   it("打开项目看板后点另一条会话，直接看到会话内容", async () => {
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/board"] = () => ({
@@ -10027,7 +9959,6 @@ describe("App 项目看板入口", () => {
   it("打开项目看板后新建会话，也直接看到新会话", async () => {
     // `newThread` 不经过 `selectThread`，清看板必须在那条路径里也做一次；
     // 漏掉的话用户新建完还在看板上，会以为按钮没生效。
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["workspace/list"] = () => ({
       workspaces: [{ path: "/proj", exists: true }],
@@ -10059,7 +9990,6 @@ describe("App 项目看板入口", () => {
   it("删除当前会话后不留在看板上", async () => {
     // 与 `newThread` 同理：`deleteThread` 也不经过 `selectThread`。这里删的正是
     // 当前会话，主区域若不退出看板，用户会以为删除没生效。
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/board"] = () => ({
@@ -10095,7 +10025,6 @@ describe("App 项目看板入口", () => {
     // 用户报的现象：看板页底部出现 `this conversation has no delegation root`。
     // 那不是看板的错——它属于**当前选中**的后台会话，只是横幅渲染在了看板页上。
     // 会话级提示必须在切到看板时随会话分支整体卸载，切回时恢复（不清状态）。
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.threads = [{ thread_id: "t-degraded", title: "降级会话", permission_mode: "normal" }];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
@@ -10149,7 +10078,6 @@ describe("App 项目看板入口", () => {
   it("首次点「添加看板」成功后自动打开项目看板并弹出新手引导", async () => {
     // 首次装配看板是引导最自然的触发点：板子刚建好，用户下一步就要看四列。
     // 全局 beforeEach 已经清过 localStorage，所以这里天然是「未看过」。
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     // `kanban/installed` 必须是**有状态**的：添加前为空、添加后才有这一项。
     // 写死空数组的话 `refreshKanbanAdded()` 读完仍是「未添加」，常驻行永远不会
@@ -10190,7 +10118,6 @@ describe("App 项目看板入口", () => {
   it("首次打开已添加项目的看板时自动弹出新手引导，关闭后可从顶栏「使用说明」重看", async () => {
     // 第二条触发路径：项目早就是「已添加」状态（升级上来的用户，或添加后没当场看），
     // 引导不能只挂在「添加」那一次点击上。
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
@@ -10217,7 +10144,6 @@ describe("App 项目看板入口", () => {
 
   it("添加看板失败时不弹出新手引导", async () => {
     // 失败时用户该先看错误。引导叠在错误上会让人以为「添加成功了但界面坏了」。
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: [] });
     state.dataSources["kanban/add"] = () => {
@@ -10241,7 +10167,6 @@ describe("App 项目看板入口", () => {
     // 与上一条同一取向：只有**真的建出会话**才算「用户走过这条路」。否则会话建
     // 失败、引导又被标记已读，用户既没装成，下次也不会再被提示——入口只剩顶栏
     // 那个「使用说明」，等于把一次网络抖动变成永久静默。
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
@@ -10280,7 +10205,6 @@ describe("App 项目看板入口", () => {
   it("在引导第 3 步点「一键安装 Superpowers」会新建会话并发送安装指令", async () => {
     // 安装走正常会话而不是后台 shell（spec 非目标第二条），所以这里断言的正是
     // 「先 thread/start、再往那条新会话里 turn/start」这条链路。
-    state.kanbanFlagEnabled = true;
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
     state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
