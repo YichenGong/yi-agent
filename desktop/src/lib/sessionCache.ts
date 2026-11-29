@@ -31,6 +31,8 @@ export interface ThreadListCache {
   selectedId: string | null;
   pinned: ThreadSummary[];
   groups: WorkspaceGroup[];
+  /** 服务端 `listAll` 返回的全量 ETag；仅未截断的快照才携带。 */
+  etag?: string;
 }
 
 function defaultStorage(): StorageLike | undefined {
@@ -77,6 +79,7 @@ export function parseListCache(raw: string | null): ThreadListCache | null {
     selectedId: typeof c.selectedId === "string" ? c.selectedId : null,
     pinned: c.pinned,
     groups: c.groups,
+    ...(typeof c.etag === "string" && c.etag.length > 0 ? { etag: c.etag } : {}),
   };
 }
 
@@ -100,9 +103,14 @@ export function writeListCache(
   pinned: ThreadSummary[],
   selectedId: string | null,
   key: string = THREAD_LIST_CACHE_KEY,
+  etag?: string | null,
 ): void {
   if (!storage) return;
   const { groups: cappedGroups, truncated } = capListCache(groups, pinned);
+  // 截断后的缓存只是服务端全量的真子集，绝不能附带全量 etag 落盘——否则冷启
+  // 拿着该 etag 命中 304 后，被截断的会话将一直无法恢复。
+  const cleanEtag =
+    !truncated && typeof etag === "string" && etag.length > 0 ? etag : undefined;
   // `truncated` 只在真截断时出现：它会让既有的 v1 载荷多一个键，
   // `parseListCache` 显式重建返回对象，所以读取侧看不到它（诊断标记）。
   const payload: ThreadListCache & { truncated?: boolean } = {
@@ -111,6 +119,7 @@ export function writeListCache(
     selectedId,
     pinned,
     groups: cappedGroups,
+    ...(cleanEtag ? { etag: cleanEtag } : {}),
     ...(truncated ? { truncated: true } : {}),
   };
   try {

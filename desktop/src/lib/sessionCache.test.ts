@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { StorageLike } from "./remoteConfig";
 import type { ThreadSummary, WorkspaceGroup } from "./protocol";
 import {
+  LIST_CACHE_MAX_THREADS,
   readListCache,
   THREAD_LIST_CACHE_KEY,
   THREAD_LIST_CACHE_VERSION,
@@ -216,5 +217,56 @@ describe("sessionCache", () => {
     expect(ids).toContain("legacy-zero");
     expect(ids).not.toContain("old-0");
     expect(ids).not.toContain("old-1");
+  });
+
+  it("persists and restores etag when the list is not truncated", () => {
+    const s = memStorage();
+    writeListCache(
+      s,
+      [{ workspace: "/w", exists: true, threads: [thread("t1")] }],
+      [],
+      "t1",
+      THREAD_LIST_CACHE_KEY,
+      "v1:0123456789abcdef",
+    );
+    const loaded = readListCache(s);
+    expect(loaded?.etag).toBe("v1:0123456789abcdef");
+  });
+
+  it("omits etag when capListCache truncates the list", () => {
+    const s = memStorage();
+    const threads = Array.from({ length: LIST_CACHE_MAX_THREADS + 5 }, (_, i) => ({
+      ...thread(`t${i}`),
+      updated_at: i,
+    }));
+    writeListCache(
+      s,
+      [{ workspace: "/w", exists: true, threads }],
+      [],
+      null,
+      THREAD_LIST_CACHE_KEY,
+      "v1:0123456789abcdef",
+    );
+    const raw = JSON.parse(s.map.get(THREAD_LIST_CACHE_KEY)!);
+    expect(raw.truncated).toBe(true);
+    expect(raw.etag).toBeUndefined();
+    const loaded = readListCache(s);
+    expect(loaded?.etag).toBeUndefined();
+  });
+
+  it("ignores non-string or empty etag in legacy/corrupt v1 snapshots", () => {
+    const s = memStorage();
+    s.setItem(
+      THREAD_LIST_CACHE_KEY,
+      JSON.stringify({
+        version: THREAD_LIST_CACHE_VERSION,
+        savedAt: 1,
+        selectedId: null,
+        pinned: [],
+        groups: [],
+        etag: "",
+      }),
+    );
+    expect(readListCache(s)?.etag).toBeUndefined();
   });
 });
