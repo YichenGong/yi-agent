@@ -8,15 +8,17 @@
 //! work when the factory can run it, and otherwise fail it with a reason the parent
 //! can act on. Either way the child must leave `recovery_required`.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use tempfile::TempDir;
 use yi_agent_core::RootSessionId;
-use yi_agent_core::subagent::task::{AttemptId, TaskId};
+use yi_agent_core::subagent::task::{AttemptId, TaskId, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
     WorkerRecoveryContext, WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart,
+    WorkerWorkspace, WorkerWorkspaceProvider,
 };
 use yi_agent_store::foreground::ForegroundActivation;
 use yi_agent_store::repository::RuntimeRepository;
@@ -252,4 +254,190 @@ async fn a_settled_child_is_left_alone_by_the_sweep() {
 
     let repository = RuntimeRepository::open(&database).unwrap();
     assert_eq!(repository.task_state(&child).unwrap(), "completed");
+}
+
+struct ZeroCapacityFactory;
+
+impl AgentWorkerFactory for ZeroCapacityFactory {
+    fn max_resident_subagents(&self) -> u16 {
+        0
+    }
+
+    fn recovery_context(&self) -> WorkerRecoveryContext {
+        durable_context()
+    }
+
+    fn preflight_recovery(
+        &self,
+        _request: WorkerRecoveryPreflight,
+    ) -> WorkerRecoveryPreflightResult {
+        WorkerRecoveryPreflightResult::Attested(WorkerRecoveryAttestation {
+            checkpoint_json: r#"{"kind":"recovery_attestation","git_head":"test","git_status":""}"#
+                .into(),
+            tool_state_json: r#"{"state":"available","registered_tools":[]}"#.into(),
+            evidence_json: r#"{"kind":"deterministic_recovery_preflight","result":"attested"}"#
+                .into(),
+        })
+    }
+
+    fn start(
+        &self,
+        _request: WorkerStart,
+    ) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+        Box::pin(async move {
+            Err(WorkerError::Startup(
+                "should not start when resident capacity is zero".into(),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_child_whose_resume_hits_capacity_is_failed_instead_of_stranded_in_recovery_gated() {
+    // `resume_task` activates a successor attempt (`recovery_gated` in DB, `Queued`
+    // in memory) before `start_worker` checks resident capacity. When admission fails,
+    // the fallback must fail that active attempt rather than calling `retry_task` on
+    // a non-terminal task and silently leaving the child stuck.
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let (_session, _root, child) = seed_interrupted_session(&database, "running");
+    reopen_interrupted(&database);
+
+    let coordinator = RuntimeCoordinator::open(&database, Arc::new(ZeroCapacityFactory)).unwrap();
+    coordinator.auto_recover_interrupted_children().await;
+
+    let repository = RuntimeRepository::open(&database).unwrap();
+    assert_eq!(
+        repository.task_state(&child).unwrap(),
+        "failed",
+        "a child whose resume cannot be admitted must settle as failed, not stick in recovery_gated"
+    );
+    let terminal = repository
+        .attempt_terminal_json_for_task(&child)
+        .unwrap()
+        .expect("the failed attempt must carry restart evidence");
+    assert!(
+        terminal.contains("interrupted by daemon restart"),
+        "unexpected terminal evidence: {terminal}"
+    );
+}
+
+struct FixedWorkspaceProvider {
+    root: PathBuf,
+}
+
+impl WorkerWorkspaceProvider for FixedWorkspaceProvider {
+    fn in_place_workspace(
+        &self,
+        _root_session_id: &RootSessionId,
+        _task_id: &TaskId,
+        _attempt_id: &AttemptId,
+    ) -> Result<WorkerWorkspace, WorkerError> {
+        Ok(WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: self.root.clone(),
+            path: self.root.clone(),
+            branch: "main".into(),
+            parent_branch: "main".into(),
+            base_commit: "test".into(),
+        })
+    }
+
+    fn workspace_in(
+        &self,
+        _task_id: &TaskId,
+        workdir: &Path,
+    ) -> Result<WorkerWorkspace, WorkerError> {
+        Ok(WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: self.root.clone(),
+            path: workdir.to_path_buf(),
+            branch: "main".into(),
+            parent_branch: "main".into(),
+            base_commit: "test".into(),
+        })
+    }
+
+    fn read_only_workspace(
+        &self,
+        parent: Option<&WorkerWorkspace>,
+        _task_id: &TaskId,
+    ) -> Result<WorkerWorkspace, WorkerError> {
+        let path = parent
+            .map(|workspace| workspace.path.clone())
+            .unwrap_or_else(|| self.root.clone());
+        Ok(WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: self.root.clone(),
+            path,
+            branch: "main".into(),
+            parent_branch: "main".into(),
+            base_commit: "test".into(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct WorkspaceCapturingFactory {
+    captured: Arc<Mutex<Vec<Option<PathBuf>>>>,
+}
+
+impl AgentWorkerFactory for WorkspaceCapturingFactory {
+    fn workspace_service_for_project(
+        &self,
+        workspace: &Path,
+    ) -> Option<Arc<dyn WorkerWorkspaceProvider>> {
+        Some(Arc::new(FixedWorkspaceProvider {
+            root: workspace.to_path_buf(),
+        }))
+    }
+
+    fn recovery_context(&self) -> WorkerRecoveryContext {
+        durable_context()
+    }
+
+    fn preflight_recovery(
+        &self,
+        _request: WorkerRecoveryPreflight,
+    ) -> WorkerRecoveryPreflightResult {
+        WorkerRecoveryPreflightResult::Attested(WorkerRecoveryAttestation {
+            checkpoint_json: r#"{"kind":"recovery_attestation","git_head":"test","git_status":""}"#
+                .into(),
+            tool_state_json: r#"{"state":"available","registered_tools":[]}"#.into(),
+            evidence_json: r#"{"kind":"deterministic_recovery_preflight","result":"attested"}"#
+                .into(),
+        })
+    }
+
+    fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+        let captured = Arc::clone(&self.captured);
+        Box::pin(async move {
+            captured
+                .lock()
+                .unwrap()
+                .push(request.workspace.map(|workspace| workspace.path));
+            Ok(never_stops(request.cancellation))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_child_receives_its_project_workspace_from_the_attachment() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let (_session, _root, child) = seed_interrupted_session(&database, "running");
+    reopen_interrupted(&database);
+
+    let factory = Arc::new(WorkspaceCapturingFactory::default());
+    let captured = Arc::clone(&factory.captured);
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    coordinator.auto_recover_interrupted_children().await;
+
+    let repository = RuntimeRepository::open(&database).unwrap();
+    assert_eq!(repository.task_state(&child).unwrap(), "running");
+    assert_eq!(
+        *captured.lock().unwrap(),
+        vec![Some(PathBuf::from("/tmp/workspace"))],
+        "boot-time hydration must wire the attachment's project workspace service"
+    );
 }

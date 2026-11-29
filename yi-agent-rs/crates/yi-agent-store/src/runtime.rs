@@ -244,9 +244,10 @@ fn trace_fact_kind(fact: &TraceFact) -> &'static str {
 /// `unwrap_or_else` rather than `unwrap_or_default`: the latter would silently
 /// return a fresh guard if `lock()` ever grew a second failure mode.
 pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("recovering a poisoned runtime coordinator mutex");
+        poisoned.into_inner()
+    })
 }
 
 #[cfg(test)]
@@ -2971,7 +2972,7 @@ impl RuntimeCoordinator {
             // exists; boot has none, so one is hydrated on demand. A factory that
             // cannot run work fails instead of instantiating a supervisor no
             // worker will ever be attached to.
-            if resumable && self.ensure_attached_supervisor(&session) {
+            if resumable && self.ensure_attached_supervisor(&session).await {
                 match self.resume_task(&session, &task).await {
                     Ok(()) => {
                         resumed += 1;
@@ -3006,8 +3007,9 @@ impl RuntimeCoordinator {
     /// Returns whether the session now has one. The supervisor a boot-time resume
     /// needs is the same one a host re-attach builds, so this deliberately routes
     /// through the one hydration path rather than constructing a second, subtly
-    /// different supervisor for recovery.
-    fn ensure_attached_supervisor(&self, session: &RootSessionId) -> bool {
+    /// different supervisor for recovery, and restores the project workspace
+    /// service and extra roots recorded on the attachment.
+    async fn ensure_attached_supervisor(&self, session: &RootSessionId) -> bool {
         if lock_unpoisoned(&self.supervisors).contains_key(session) {
             return true;
         }
@@ -3016,7 +3018,35 @@ impl RuntimeCoordinator {
         let Ok(Some(attachment)) = attachment else {
             return false;
         };
-        self.ensure_application_root_supervisor(&attachment).is_ok()
+        if let Some(workspace_root) = attachment.workspace_root.as_deref()
+            && let Some(service) = self
+                .factory
+                .workspace_service_for_project(Path::new(workspace_root))
+        {
+            if let Ok(workspace) = service.read_only_workspace(None, &attachment.root_task_id) {
+                self.remember_task_position(&attachment.root_task_id, &workspace);
+            }
+            lock_unpoisoned(&self.application_root_workspace_services)
+                .insert(attachment.root_session_id.clone(), service);
+        }
+        if self
+            .ensure_application_root_supervisor(&attachment)
+            .is_err()
+        {
+            return false;
+        }
+        let recorded_roots =
+            lock_unpoisoned(&self.repository).task_extra_roots(&attachment.root_task_id);
+        if let Ok(recorded_roots) = recorded_roots
+            && !recorded_roots.is_empty()
+            && let Ok(supervisor) = self.supervisor(&attachment.root_session_id)
+        {
+            supervisor.lock().await.set_extra_roots(
+                &attachment.root_task_id,
+                recorded_roots.iter().map(PathBuf::from).collect(),
+            );
+        }
+        true
     }
 
     /// Fails one interrupted child with a reason that names the restart, and
@@ -3026,15 +3056,17 @@ impl RuntimeCoordinator {
     /// parked, resumable state, and parking is the whole contract. So there is no
     /// "fail it in place" shortcut: the only legal route back to a settled state is
     /// `RecoveryRequired -> Queued -> Running -> Failed`, i.e. a successor attempt
-    /// that is admitted and then dies at once. That is honest, too: the attempt row
-    /// then records a real retry that could not proceed, which is what an operator
-    /// reading the durable history should see.
+    /// that is admitted and then dies at once. When a preceding `resume_task`
+    /// already created that successor attempt and moved the task to `Queued` before
+    /// failing to start a worker (for instance, resident capacity exhaustion), this
+    /// finishes failing that successor attempt directly instead of calling
+    /// `retry_task` a second time.
     ///
     /// Every step is mirrored in memory and in the repository, in the same order
     /// `resume_task` uses, so a reduce error can never leave the daemon holding a
     /// state the row disagrees with.
     async fn fail_interrupted_child(&self, session: &RootSessionId, task: &TaskId) -> bool {
-        if !self.ensure_attached_supervisor(session) {
+        if !self.ensure_attached_supervisor(session).await {
             // Nothing can be said about a task whose session no longer hydrates;
             // the orphan sweep is the path that owns those rows.
             tracing::warn!(
@@ -3048,30 +3080,50 @@ impl RuntimeCoordinator {
             return false;
         };
         let mut supervisor = supervisor.lock().await;
-        if supervisor.task(task).is_none() {
-            return false;
-        }
-        // Step 1: park -> queued, with a fresh attempt. This is the reducer's own
-        // retry path, so the in-memory task and the successor id stay in step.
-        let Ok(successor) = supervisor.retry_task(task) else {
+        let Some(existing) = supervisor.task(task) else {
             return false;
         };
-        if lock_unpoisoned(&self.repository)
-            .activate_successor_attempt(
-                task,
-                &successor.id,
-                successor.number,
-                "queued",
-                RuntimeEvent::TaskQueued,
-            )
-            .is_err()
-        {
-            return false;
-        }
+        let (attempt_id, needs_start) = match existing.state() {
+            TaskState::RecoveryRequired(_) => {
+                // Step 1: park -> queued, with a fresh attempt. This is the reducer's
+                // own retry path, so the in-memory task and the successor id stay in
+                // step.
+                let Ok(successor) = supervisor.retry_task(task) else {
+                    return false;
+                };
+                if lock_unpoisoned(&self.repository)
+                    .activate_successor_attempt(
+                        task,
+                        &successor.id,
+                        successor.number,
+                        "queued",
+                        RuntimeEvent::TaskQueued,
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+                (successor.id, true)
+            }
+            TaskState::Queued => {
+                // `resume_task` already activated a successor attempt and parked the
+                // row in `recovery_gated`/`queued` before `start_worker` failed
+                // without settling the task (e.g. resident capacity exhausted). Fail
+                // that active attempt directly instead of trying to retry a non-terminal
+                // task.
+                (existing.active_attempt_id().clone(), true)
+            }
+            TaskState::Running => (existing.active_attempt_id().clone(), false),
+            _ => {
+                // Already settled into another terminal state (e.g. `start_worker`
+                // failed the task itself when the factory returned a startup error).
+                return false;
+            }
+        };
         // Step 2: queued -> running. `start_task` is the same admission a scheduled
         // worker gets; nothing starts a real worker here, the attempt is only being
         // advanced far enough to carry a terminal failure.
-        if supervisor.start_task(task).is_err() {
+        if needs_start && supervisor.start_task(task).is_err() {
             return false;
         }
         let evidence = match serde_json::to_string(&serde_json::json!({
@@ -3081,13 +3133,13 @@ impl RuntimeCoordinator {
             Ok(evidence) => evidence,
             Err(_) => return false,
         };
-        // Step 3: commit the failure on the successor attempt. Leases the
+        // Step 3: commit the failure on the active attempt. Leases the
         // interrupted attempt still held are released by this same transaction,
         // which is what stops a dead child from pinning a workspace.
         let committed = lock_unpoisoned(&self.repository)
             .transition_task_and_attempt_with_terminal(
                 task,
-                &successor.id,
+                &attempt_id,
                 "failed",
                 RuntimeEvent::TaskFailed,
                 &evidence,
@@ -3102,6 +3154,7 @@ impl RuntimeCoordinator {
             .unwrap_or_default();
         let victims: Vec<TaskId> = cascaded.into_iter().filter(|id| id != task).collect();
         drop(supervisor);
+        lock_unpoisoned(&self.recovery_contexts).remove(task);
         if committed.is_err() {
             // The successor guard could not match (a concurrent writer moved the
             // row), so force the label without the attempt guard. Losing the exact
