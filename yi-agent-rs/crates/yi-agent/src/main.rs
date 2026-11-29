@@ -1228,11 +1228,6 @@ fn build_headless_root_tools(
     caller: crate::tui::subagents::CallerContext,
     managed: Option<&ManagedRunOwnership>,
 ) -> Result<HeadlessSetup> {
-    // Both the builtin tools and the process manager are built from the same owner:
-    // `build_tool_setup_owned` wires the managed spawner into `bash`, the process
-    // tools *and* the MCP launcher. Building the builtins separately and patching
-    // them afterwards would leave the process tools spawning directly, which is the
-    // inconsistency this path exists to avoid.
     let mut setup = yi_agent_runtime::bootstrap::build_tool_setup_owned(
         config,
         false,
@@ -1243,7 +1238,6 @@ fn build_headless_root_tools(
             config.sandbox_promotable,
         ),
         Vec::new(),
-        managed.map(|ownership| ownership.owner.clone()),
     )?;
     let mut registry = (*setup.tools).clone();
     // A managed session brings the root the guardian authorized; building a second
@@ -1291,10 +1285,6 @@ struct HeadlessRuntimeSession {
 /// registry for every conversation root while the start itself happens once.
 #[derive(Clone)]
 struct ManagedRunOwnership {
-    owner: (
-        yi_agent_tools::ManagedProcessPolicy,
-        yi_agent_tools::ManagedSpawner,
-    ),
     /// The root the guardian authorized, when this run walked the managed start.
     ///
     /// `None` for an embedded run whose lease found a serving guardian: the spawn
@@ -1304,23 +1294,13 @@ struct ManagedRunOwnership {
 }
 
 impl HeadlessRuntimeSession {
-    /// Who owns this run's tool processes, and which root they must act on.
+    /// Which root this run's delegation tools must act on.
     ///
-    /// The managed start is authoritative when there is one: it already opened the
-    /// channel its admission gated on, and asking the lease again would open a
-    /// second one no stage gated. An embedded run has no start, but it still
-    /// registers as a frontend when a guardian happens to serve this scope -- its
-    /// children must then belong to this run rather than to nobody, which is the
-    /// behaviour the embedded path has always had.
+    /// The managed start is authoritative when there is one: it already authorized
+    /// a root. An embedded run has no such root and its delegation binding comes
+    /// from the attach handle instead.
     fn ownership(&self) -> Option<ManagedRunOwnership> {
-        if let Some(start) = &self.managed {
-            return Some(start.clone());
-        }
-        let owner = self
-            .frontend_lease
-            .as_ref()
-            .and_then(|lease| lease.managed_owner())?;
-        Some(ManagedRunOwnership { owner, root: None })
+        self.managed.clone()
     }
 }
 
@@ -1459,23 +1439,17 @@ fn build_tui_root_tools(
         Some(blocklist_fn),
     );
     // 单根会话：FS 根集与 shell 沙箱可写根分别照原值传入。
-    //
-    // A managed frontend spawns through the guardian so a tool process outlives no
-    // client silently: `managed` carries the owner this TUI registered as plus the
-    // factory that opens a private channel per child. `None` (embedded mode) keeps
-    // the direct spawn, because there is no guardian to reclaim for.
     let controller = yi_agent_tools::SandboxController::new(
         yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
         config.sandbox,
         config.sandbox_promotable,
     );
-    yi_agent_tools::register_builtin_tools_managed(
+    yi_agent_tools::register_builtin_tools_with_controller_and_env(
         &mut registry,
         vec![attached_root.workspace.path.clone()],
         controller,
         config.sandbox_writable_roots.clone(),
         Vec::new(),
-        managed.map(|start| start.owner.clone()),
     );
     // Same rule as the headless builder: a managed start already holds an authorized
     // root, and the delegation tools must act on that one.
@@ -1528,12 +1502,6 @@ struct ManagedTuiStart {
     /// The admitted session: the lease, the root authority and the scope that were
     /// granted in that order. Held for the process lifetime.
     admitted: crate::managed_startup::AdmittedManagedStart,
-    /// Opened during the start so a refused channel stops the session before the first
-    /// turn rather than at the first tool call.
-    owner: (
-        yi_agent_tools::ManagedProcessPolicy,
-        yi_agent_tools::ManagedSpawner,
-    ),
     /// The conversation root this start attached.
     ///
     /// Built here, not per turn: the authority store, the scope key and the client run
@@ -1718,7 +1686,6 @@ fn attach_managed_headless_runtime(
             embedded_daemon: None,
             frontend_lease: Some(started.admitted.lease.clone()),
             managed: Some(ManagedRunOwnership {
-                owner: started.owner,
                 root: Some(started.root),
             }),
         })
@@ -1793,16 +1760,14 @@ fn attach_managed_tui_runtime(
             return Some(TuiRuntimeSession::unavailable(reason));
         }
     };
-    // The order is the contract: a root may only be given a channel after it is
-    // attached, so the attach above is what the channel is opened against.
-    let owner = match pending.open_managed_channel() {
-        Ok(owner) => owner,
-        Err(refusal) => {
-            let reason = format!("managed runtime: {refusal}");
-            tracing::warn!(stage = ?refusal.stage, cause = %refusal.cause, "{reason}");
-            return Some(TuiRuntimeSession::unavailable(reason));
-        }
-    };
+    // The order is the contract: the channel probe is only meaningful once the root
+    // is attached. Tools spawn locally now, so the probe is a gate rather than a
+    // handle they consume.
+    if let Err(refusal) = pending.open_managed_channel() {
+        let reason = format!("managed runtime: {refusal}");
+        tracing::warn!(stage = ?refusal.stage, cause = %refusal.cause, "{reason}");
+        return Some(TuiRuntimeSession::unavailable(reason));
+    }
     let admitted = match pending.admit() {
         Ok(admitted) => admitted,
         Err(refusal) => {
@@ -1835,11 +1800,7 @@ fn attach_managed_tui_runtime(
             &runtime_directory_for(&project_root),
             false,
         ),
-        managed: Some(Box::new(ManagedTuiStart {
-            admitted,
-            owner,
-            root,
-        })),
+        managed: Some(Box::new(ManagedTuiStart { admitted, root })),
     })))
 }
 
@@ -3522,11 +3483,6 @@ fn run_tui_agent(
         }
 
         let driver_workdir = snapshot_workdir.clone();
-        // The driver learns this session's owner mid-flight (on runtime attach) and
-        // must be able to upgrade the shared process manager from inside the spawned
-        // task. A clone of the same `Arc` is what makes that upgrade visible to the
-        // TUI's process tools, which hold their own clone.
-        let process_manager_for_driver = Arc::clone(&process_manager);
         let side_publisher_for_driver = side_publisher.as_ref().cloned();
         // 主 driver 也需要一个命令端:clear 前要建立父变更屏障。
         let side_commands_for_driver = side_publisher.as_ref().and(side_commands_tx_for_driver);
@@ -3669,32 +3625,16 @@ fn run_tui_agent(
                     // guardian answers, so `register` reports `None` and the
                     // tools spawn directly, which is correct when this
                     // process owns the daemon.
-                    let (lease_handle, managed_owner) = match &managed {
-                        Some(start) => (
-                            Some(start.admitted.lease.clone()),
-                            Some(start.owner.clone()),
-                        ),
-                        None => {
-                            let lease = crate::frontend_lease::FrontendLeaseHandle::register(
-                                &runtime_directory_for(&runtime_workdir),
-                                yi_agent_lifecycle::types::ClientKind::Tui,
-                                crate::frontend_lease::new_client_run_id("tui"),
-                            )
-                            .ok()
-                            .flatten();
-                            let owner = lease
-                                .as_ref()
-                                .and_then(|lease| lease.managed_owner());
-                            (lease, owner)
-                        }
+                    let lease_handle = match &managed {
+                        Some(start) => Some(start.admitted.lease.clone()),
+                        None => crate::frontend_lease::FrontendLeaseHandle::register(
+                            &runtime_directory_for(&runtime_workdir),
+                            yi_agent_lifecycle::types::ClientKind::Tui,
+                            crate::frontend_lease::new_client_run_id("tui"),
+                        )
+                        .ok()
+                        .flatten(),
                     };
-                    // The process manager is upgraded only after the
-                    // rebuild succeeds (see below). Upgrading it here
-                    // would leave it owned by a lease this arm may
-                    // still have to release, and a released lease
-                    // refuses every later channel -- so the tools
-                    // would fail one by one, minutes later.
-                    let managed_for_process = managed_owner.clone();
                     let mut next_registry = build_tui_root_tools(
                         &base_registry,
                         &config,
@@ -3722,18 +3662,6 @@ fn run_tui_agent(
                                 Arc::clone(&handle),
                             );
                             caller_for_attach.bind(handle);
-                            // The process tools were registered at
-                            // startup, before this session had an
-                            // owner. Upgrade the *same* manager so
-                            // later `process_start` calls belong to
-                            // this frontend too; rebuilding it would
-                            // drop the handles to anything already
-                            // running.
-                            if let Some((policy, spawner)) = managed_for_process
-                            {
-                                process_manager_for_driver
-                                    .adopt_managed(policy, spawner);
-                            }
                             // The lease was taken above, before the
                             // tools were built; hand it to the driver
                             // now that the rebuild succeeded. A

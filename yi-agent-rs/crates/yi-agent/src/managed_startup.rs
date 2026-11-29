@@ -74,10 +74,8 @@ pub struct PendingManagedStart {
 
 /// What an admitted session carries into the conversation.
 ///
-/// Deliberately without the spawn channel: `ManagedSpawner` is a factory, not a value
-/// to copy, and one channel belongs to one owner for its lifetime. The call that
-/// admits hands the channel out beside this struct, so there is no state in which a
-/// session is admitted and has no channel -- or has two.
+/// Deliberately without a spawn channel: tools spawn locally, so a session carries
+/// only the attach it worked on and the lease that says this frontend is alive.
 pub struct AdmittedManagedStart {
     pub attached: yi_agent_subagent::attach::AttachedProjectRuntime,
     pub lease: FrontendLeaseHandle,
@@ -142,20 +140,15 @@ impl PendingManagedStart {
         )
     }
 
-    /// Opens the private spawn channel every tool child runs over.
+    /// Proves the guardian will serve this frontend, returning its client run id.
     ///
     /// Taken during the start, not at the first tool call: a frontend that discovered
-    /// only mid-turn that the guardian will not issue a channel would already have told
-    /// the user work had begun. Returning `Err` here means the session must not run.
-    pub fn open_managed_channel(
-        &mut self,
-    ) -> Result<
-        (
-            yi_agent_tools::ManagedProcessPolicy,
-            yi_agent_tools::ManagedSpawner,
-        ),
-        ManagedStartRefusal,
-    > {
+    /// only mid-turn that the guardian will not serve it would already have told the
+    /// user work had begun. Returning `Err` here means the session must not run.
+    ///
+    /// Tools no longer spawn over an owner-bound channel, so the id is the answer,
+    /// not a handle they consume.
+    pub fn open_managed_channel(&mut self) -> Result<String, ManagedStartRefusal> {
         self.start.step(ManagedStartStage::OpenManagedChannel, || {
             self.lease.managed_owner_required()
         })
@@ -378,10 +371,6 @@ impl ManagedStartObserver for FileTraceObserver {
 /// Everything an admitted one-shot run needs, produced in one ordered pass.
 pub struct StartedManagedRun {
     pub admitted: AdmittedManagedStart,
-    pub owner: (
-        yi_agent_tools::ManagedProcessPolicy,
-        yi_agent_tools::ManagedSpawner,
-    ),
     /// The conversation root, attached under the authority the start obtained.
     pub root: Arc<yi_agent_subagent::thread_root::ThreadRoot>,
 }
@@ -403,13 +392,11 @@ pub fn start_managed_run(
         Ok(root) => root,
         Err(cause) => return Err(pending.refuse_at(ManagedStartStage::AttachRoot, cause)),
     };
-    let owner = pending.open_managed_channel()?;
+    // The channel probe is the gate; its answer is not handed on, because no tool
+    // spawns through an owner-bound channel any more.
+    pending.open_managed_channel()?;
     let admitted = pending.admit()?;
-    Ok(StartedManagedRun {
-        admitted,
-        owner,
-        root,
-    })
+    Ok(StartedManagedRun { admitted, root })
 }
 
 #[cfg(test)]
