@@ -40,35 +40,6 @@ use crate::server::{
 /// 驱动插件(宿主这一拍**根本没问**),以及某个插件这一拍问不通(问了但没打通)。
 /// 二者必须分得开,否则「我没人可问」在日志里与「我问了、它失败了」一模一样。
 /// 与主循环其它失败点同款:一个插件不可用不得影响其它插件。
-/// Whether `driver_tick` may poll plugins and start sessions on this tick.
-///
-/// The legacy `retirement` / `freeze` markers are a managed-mode concept ("this
-/// instance finished moving to the guardian, so nobody else may start unattended
-/// work"). Under Phase 1's embedded-only cutover, an embedded process owns its
-/// own runtime and never migrated anywhere — a machine upgrading from Managed
-/// mode still has `~/.yi-agent/` on disk with that marker in it, and honouring
-/// it here would permanently disable kanban / `session_driver` supervision even
-/// after `once_unattended_within` resumed starting daemons.
-///
-/// * `Embedded`: ignores legacy retirement / freeze markers; still yields while
-///   an active migration holds [`RetirementGate`].
-/// * `Managed`: keeps checking [`yi_agent_supervisors::watch::may_start_unattended`]
-///   and [`RetirementGate::is_held`], matching the pre-cutover contract.
-pub(crate) fn may_run_driver_tick(
-    policy: yi_agent_subagent::attach::BringUpPolicy,
-    instance_home: &Path,
-) -> bool {
-    if policy != yi_agent_subagent::attach::BringUpPolicy::Embedded
-        && !yi_agent_supervisors::watch::may_start_unattended(instance_home)
-    {
-        return false;
-    }
-    // 迁移可能正要停掉这个实例的进程。此时再向插件要"下一步"并起会话，等于在
-    // 关机的机器上开新工地。`ensure` 那条路径用同一把闸排空在途 tick，这里保持
-    // 同一个答案：闸被持有就这一拍什么都不做，下一拍重新读标记。
-    !yi_agent_supervisors::lifecycle::migration_operation::RetirementGate::is_held(instance_home)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn driver_tick<F>(
     resident_dir: &Path,
@@ -80,11 +51,7 @@ pub(crate) async fn driver_tick<F>(
     uploads: &mut crate::image_upload::UploadRegistry,
     runtimes: &ProjectRuntimes,
     thread_roots: &ThreadRoots,
-    managed: &crate::server::ManagedSlot,
     models_path: &Path,
-    // The bring-up choice the entry point resolved once. Driven sessions must
-    // attach with the same policy as hand-started ones.
-    bringup: &Arc<yi_agent_subagent::binding::BringUpChoice>,
     cfg: &RuntimeConfig,
     hub: &Arc<crate::broadcast::Broadcaster>,
     turn_tx: &mpsc::Sender<TurnEvent>,
@@ -104,10 +71,6 @@ pub(crate) async fn driver_tick<F>(
     // 组长开关：被驱动的会话与手工会话必须是同一个判定，否则「关掉开关」
     // 只对用户手工开的会话生效，而看板/驱动会话仍会注册组长工具。
     lead_agent_enabled: bool,
-    // 实例根：驱动闸门要读它的授权表。**显式传入**而不是在函数里读环境变量：
-    // 读进程环境会让测试撞上开发者真实的 `~/.yi-agent`，而且同一个进程里
-    // 多实例（桌面壳 + sidecar）会读到同一个值。
-    instance_home: &Path,
     // 本进程正在驱动的父会话表（旁问来源）。驱动器起的会话同样是父会话，
     // 必须能被 `/side` 看到；`None` = 宿主无旁问能力。
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
@@ -119,9 +82,6 @@ pub(crate) async fn driver_tick<F>(
         crate::thread_store::ThreadMode,
     ) -> anyhow::Result<BuiltAgent>,
 {
-    if !may_run_driver_tick(bringup.policy, instance_home) {
-        return;
-    }
     for project in yi_agent_store::resident::list(resident_dir) {
         // 「没人可问」必须与「问了、失败了」在日志里分得开:项目已在常驻登记表里,
         // 却拿不出任何声明 `session_driver` 的插件(清单目录缺失,或里面每份清单都
@@ -175,9 +135,7 @@ pub(crate) async fn driver_tick<F>(
                 uploads,
                 runtimes,
                 thread_roots,
-                managed,
                 models_path,
-                bringup,
                 live_settings,
                 lead_agent_enabled,
                 cfg,
@@ -325,76 +283,5 @@ pub(crate) async fn driver_tick<F>(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::may_run_driver_tick;
-    use yi_agent_subagent::attach::BringUpPolicy;
-
-    /// An embedded app-server must keep running `driver_tick` (kanban / plugin
-    /// session drivers) even when `~/.yi-agent/` still carries a legacy
-    /// retirement marker left behind by Managed mode.
-    #[test]
-    fn embedded_driver_tick_ignores_a_legacy_retirement_marker() {
-        let instance = tempfile::tempdir().unwrap();
-        yi_agent_supervisors::lifecycle::retirement::retire(
-            instance.path(),
-            "managed runtime took over",
-        )
-        .unwrap();
-
-        assert!(
-            may_run_driver_tick(BringUpPolicy::Embedded, instance.path()),
-            "an embedded driver tick must not be permanently disabled by a legacy retirement marker"
-        );
-        assert!(
-            !may_run_driver_tick(BringUpPolicy::Managed, instance.path()),
-            "the managed policy still respects the retirement marker"
-        );
-    }
-
-    /// Same upgrade path with a legacy freeze marker instead of a retired one.
-    #[test]
-    fn embedded_driver_tick_ignores_a_legacy_freeze_marker() {
-        let instance = tempfile::tempdir().unwrap();
-        yi_agent_supervisors::lifecycle::retirement::freeze(
-            instance.path(),
-            "a migration is running",
-        )
-        .unwrap();
-
-        assert!(
-            may_run_driver_tick(BringUpPolicy::Embedded, instance.path()),
-            "an embedded driver tick must not be permanently disabled by a legacy freeze marker"
-        );
-        assert!(
-            !may_run_driver_tick(BringUpPolicy::Managed, instance.path()),
-            "the managed policy still respects the freeze marker"
-        );
-    }
-
-    /// An active `RetirementGate` is a live concurrency guard, not a leftover
-    /// marker: even embedded mode yields while a migration holds the gate.
-    #[test]
-    fn driver_tick_yields_while_the_retirement_gate_is_held() {
-        let instance = tempfile::tempdir().unwrap();
-        let budget =
-            yi_agent_lifecycle::deadline::Deadline::after(std::time::Duration::from_secs(5));
-        let _gate = yi_agent_supervisors::lifecycle::migration_operation::RetirementGate::acquire(
-            instance.path(),
-            budget,
-        )
-        .unwrap();
-
-        assert!(
-            !may_run_driver_tick(BringUpPolicy::Embedded, instance.path()),
-            "embedded driver tick must yield while an active migration holds the gate"
-        );
-        assert!(
-            !may_run_driver_tick(BringUpPolicy::Managed, instance.path()),
-            "managed driver tick must yield while an active migration holds the gate"
-        );
     }
 }

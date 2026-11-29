@@ -77,21 +77,12 @@ pub(crate) fn production_watchman_uninstall() -> WatchmanUninstall {
 /// 装上常驻值守（macOS LaunchAgent）：开关为开、且 plist 未指向**当前**可执行
 /// 文件时装一次。实例目录由调用方给定，测试不必读写真实 `YI_AGENT_HOME`。
 ///
-/// best-effort：装不上值守不该让调用方回滚，故只记 warn。已经迁移到 managed
-/// runtime 的实例**不再装**（判据是实例级退休标记，不是偏好键）。
+/// best-effort：装不上值守不该让调用方回滚，故只记 warn。
 ///
 /// 生产里唯一的调用点是插件启动单元（`plugin/install` 成功之后），已随插件平台
 /// 删除；`ui/settings/write` 走注入的安装句柄，不经过这里。留作测试夹具。
 #[cfg(test)]
-pub(crate) fn ensure_watchman_installed_in(
-    workdir: &Path,
-    home: &Path,
-    install: &WatchmanInstall,
-    instance_home: &Path,
-) {
-    if yi_agent_supervisors::lifecycle::retirement::is_retired(instance_home) {
-        return;
-    }
+pub(crate) fn ensure_watchman_installed_in(workdir: &Path, home: &Path, install: &WatchmanInstall) {
     if !crate::settings_store::load_watchman_enabled(workdir) {
         return;
     }

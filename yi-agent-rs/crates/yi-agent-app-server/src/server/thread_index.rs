@@ -72,23 +72,6 @@ pub(crate) async fn notify_delegation_unavailable(
     )
     .await
 }
-/// The scope key a conversation in `cwd` belongs to.
-///
-/// The same resolution the guardian, the shell and the runtime status all use: one
-/// rule, so a capability minted for this scope is matched here and nowhere else. It is
-/// a *scope* key, not a root id -- deriving a root id from a directory is the mistake
-/// this whole design removes.
-fn scope_key_for(cwd: &str) -> String {
-    let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(Path::new(cwd));
-    yi_agent_lifecycle::scope::resolve(
-        &runtime_dir,
-        Path::new(cwd),
-        &crate::server::instance_home_dir(),
-    )
-    .map(|scope| scope.key)
-    .unwrap_or_else(|_| runtime_dir.to_string_lossy().into_owned())
-}
-
 /// The runtime a conversation's root is built on, plus the root itself, attached.
 ///
 /// One implementation for both callers: the initial attach at `thread/start` /
@@ -105,32 +88,19 @@ fn scope_key_for(cwd: &str) -> String {
 fn attach_thread_root(
     runtimes: &ProjectRuntimes,
     runtime_dir: &Path,
-    // The shell-brokered authority, when this sidecar serves one. `None` is the
-    // embedded shape.
-    managed: Option<&Arc<crate::server::ManagedAuthority>>,
     models_path: &Path,
-    bringup: &yi_agent_subagent::binding::BringUpChoice,
     thread_cfg: &RuntimeConfig,
     cwd: &str,
     thread_id: &str,
     extra_roots: &[PathBuf],
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 ) -> Result<Arc<ThreadRoot>, String> {
-    // The choice was resolved once by the caller and the settings snapshot beside
-    // it: both describe the same entry point, so passing only one would attach
-    // with a policy the settings were not read under.
     let binding = attach_cwd_runtime_with(
         runtimes,
         runtime_dir,
         thread_cfg,
         models_path,
-        bringup,
         live_settings,
-        // The App run this session speaks for. Taken from the same shell-brokered
-        // authority the conversation root will use, so a managed project attach is
-        // attributed to the client the guardian authorized rather than refused for
-        // presenting a key the ledger has never seen.
-        managed.map(|authority| authority.client_run_id.as_str()),
     )
     .map_err(|cause| {
         tracing::warn!(
@@ -147,33 +117,12 @@ fn attach_thread_root(
     // The same captured set that goes into the thread meta: a conversation's
     // delegation root must carry the same linked roots the rest of the session
     // was built with, or the two disagree with no way to notice.
-    // Which kind of root this conversation gets is a property of the deployment, not a
-    // preference: a managed session must ask the shell for its own authority, and an
-    // embedded one has nobody to ask. Taking the managed branch whenever the shell
-    // authorized this session is what keeps a managed conversation from silently
-    // falling back to a self-declared attach.
-    let root = match managed {
-        Some(authority) => ThreadRoot::managed(
-            Arc::clone(&binding),
-            thread_id,
-            PathBuf::from(cwd),
-            extra_roots.to_vec(),
-            Arc::new(
-                yi_agent_subagent::managed_binding::ManagedContext::new(
-                    Arc::clone(&authority.store),
-                    scope_key_for(cwd),
-                    authority.client_run_id.clone(),
-                )
-                .with_broker(Arc::clone(&authority.broker)),
-            ),
-        ),
-        None => ThreadRoot::new(
-            Arc::clone(&binding),
-            thread_id,
-            PathBuf::from(cwd),
-            extra_roots.to_vec(),
-        ),
-    };
+    let root = ThreadRoot::new(
+        Arc::clone(&binding),
+        thread_id,
+        PathBuf::from(cwd),
+        extra_roots.to_vec(),
+    );
     if let Err(cause) = root.attach() {
         tracing::warn!(
             stage = "attach_root",
@@ -203,9 +152,7 @@ fn attach_thread_root(
 pub(crate) struct DelegationReattacher {
     pub(crate) runtimes: ProjectRuntimes,
     pub(crate) thread_roots: ThreadRoots,
-    pub(crate) managed: crate::server::ManagedSlot,
     pub(crate) models_path: PathBuf,
-    pub(crate) bringup: yi_agent_subagent::binding::BringUpChoice,
     /// This conversation's runtime config: `workdir` is its cwd and its sandbox
     /// baseline has already been applied, exactly as the initial attach did.
     pub(crate) thread_cfg: RuntimeConfig,
@@ -228,9 +175,7 @@ impl DelegationReattacher {
     pub(crate) fn new(
         runtimes: &ProjectRuntimes,
         thread_roots: &ThreadRoots,
-        managed: &crate::server::ManagedSlot,
         models_path: &Path,
-        bringup: &yi_agent_subagent::binding::BringUpChoice,
         cfg: &RuntimeConfig,
         cwd: &str,
         thread_id: &str,
@@ -250,9 +195,7 @@ impl DelegationReattacher {
         Self {
             runtimes: Arc::clone(runtimes),
             thread_roots: Arc::clone(thread_roots),
-            managed: Arc::clone(managed),
             models_path: models_path.to_path_buf(),
-            bringup: bringup.clone(),
             thread_cfg,
             runtime_dir: yi_agent_subagent::attach::project_runtime_directory(Path::new(cwd)),
             cwd: cwd.to_string(),
@@ -297,16 +240,10 @@ impl DelegationReattacher {
     /// `thread/delete`) consults. On failure nothing is published, so the
     /// conversation stays honestly degraded and the next turn can try again.
     pub(crate) fn try_attach_root(&self) -> Result<Arc<ThreadRoot>, String> {
-        // The authority is read *now*, not captured: the shell installs it after the
-        // server starts, so a snapshot taken at spawn time would pin the very state
-        // the retry exists to outlive.
-        let managed = crate::server::managed_snapshot(&self.managed);
         let root = attach_thread_root(
             &self.runtimes,
             &self.runtime_dir,
-            managed.as_ref(),
             &self.models_path,
-            &self.bringup,
             &self.thread_cfg,
             &self.cwd,
             &self.thread_id,
@@ -331,13 +268,7 @@ pub(crate) fn attach_delegation(
     runtimes: &ProjectRuntimes,
     thread_roots: &ThreadRoots,
     runtime_dir: &Path,
-    // The shell-brokered authority for this session, when this sidecar serves one.
-    // `None` is the embedded shape and keeps the old behaviour byte for byte.
-    managed: Option<Arc<crate::server::ManagedAuthority>>,
     models_path: &Path,
-    // The snapshot the entry point resolved once: attach must not re-read the
-    // process policy, or watch/install and attach can disagree.
-    bringup: &yi_agent_subagent::binding::BringUpChoice,
     cfg: &RuntimeConfig,
     cwd: &str,
     thread_id: &str,
@@ -395,9 +326,7 @@ pub(crate) fn attach_delegation(
     let root = match attach_thread_root(
         runtimes,
         runtime_dir,
-        managed.as_ref(),
         models_path,
-        bringup,
         &thread_cfg,
         cwd,
         thread_id,

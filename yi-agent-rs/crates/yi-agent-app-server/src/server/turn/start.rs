@@ -41,12 +41,7 @@ pub(crate) async fn start_thread_core(
     children_watches: &mut HashMap<String, crate::server::ChildrenWatch>,
     runtimes: &ProjectRuntimes,
     thread_roots: &ThreadRoots,
-    // The shell-brokered authority, when this sidecar serves a desktop shell.
-    managed: &crate::server::ManagedSlot,
     models_path: &Path,
-    // The bring-up choice resolved once by the entry point: attach must not
-    // re-read the process policy, or it can disagree with watch/install.
-    bringup: &yi_agent_subagent::binding::BringUpChoice,
     cfg: &RuntimeConfig,
     cwd: &str,
     mode: crate::thread_store::ThreadMode,
@@ -119,14 +114,11 @@ pub(crate) async fn start_thread_core(
     // 委派是可选能力:项目 runtime 起不来就保留原 agent,只记 trace。
     // 接线刻意放在这里(而非 `threads` 守卫之内),避免与其可变借用冲突。
     let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(Path::new(cwd));
-    let managed_authority = crate::server::managed_snapshot(managed);
     let activation = attach_delegation(
         runtimes,
         thread_roots,
         &runtime_dir,
-        managed_authority,
         models_path,
-        bringup,
         cfg,
         cwd,
         &thread_id,
@@ -387,9 +379,7 @@ pub(crate) async fn start_thread_core(
         Some(crate::server::thread_index::DelegationReattacher::new(
             runtimes,
             thread_roots,
-            managed,
             models_path,
-            bringup,
             cfg,
             cwd,
             &thread_id,

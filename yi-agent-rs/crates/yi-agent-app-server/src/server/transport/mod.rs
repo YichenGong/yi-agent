@@ -8,20 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
-/// 唯一一条会真的等外部进程的管理方法。
-///
-/// 单独判定而不是"所有管理方法都 spawn"：其余方法只读内存状态，内联处理让
-/// 拒绝顺序与读入顺序一致，便于排障；把顺序丢掉换来的只是一个更大的并发面。
-const SLOW_MANAGEMENT_METHOD: &str = "_shell/prepare";
-
-/// The other management method that leaves the read loop.
-///
-/// An authorization is a guardian round trip the shell performs on this sidecar's
-/// behalf. Awaiting it inline would stall the one loop that has to keep serving the
-/// response -- the answer arrives on this very stdio -- so it runs as its own task.
-const SLOW_AUTHORIZE_METHOD: &str = crate::server::local_management::AUTHORIZE_ROOT_METHOD;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
@@ -43,13 +30,12 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 
 // `serve()` 的签名与函数体用到的其余名字仍由 `server.rs` 提供。
 use crate::server::{
-    BuiltAgent, ChildrenWatch, ClientInitialized, ClientScopes, ClientShellAuthorizations,
-    DRIVER_TICK, EVICT_IDLE_AFTER, LEAD_LOOP_SENDER, LEAD_TICK, POWER_TICK, ProcessWatch,
-    RuntimeAttachments, ServeLauncher, SyncAction, TraceWatch, TurnEvent, attached_runtimes,
-    decision_label, driver_tick, err_response, evict_idle_runtimes, lead_tick_once, ok_response,
-    parse_resume_hints, plan_sync_lazy, resolve_lead_target, route_client_response,
-    settle_pending_lead_replies, store_lookup, take_changed_digests, write_notification,
-    write_response,
+    BuiltAgent, ChildrenWatch, ClientInitialized, ClientScopes, DRIVER_TICK, EVICT_IDLE_AFTER,
+    LEAD_LOOP_SENDER, LEAD_TICK, POWER_TICK, ProcessWatch, RuntimeAttachments, ServeLauncher,
+    SyncAction, TraceWatch, TurnEvent, attached_runtimes, decision_label, driver_tick,
+    err_response, evict_idle_runtimes, lead_tick_once, ok_response, parse_resume_hints,
+    plan_sync_lazy, resolve_lead_target, route_client_response, settle_pending_lead_replies,
+    store_lookup, take_changed_digests, write_notification, write_response,
 };
 use crate::thread_store::ThreadMeta;
 pub(crate) mod scoped;
@@ -67,208 +53,6 @@ pub use scoped::{
 };
 #[allow(unused_imports)]
 pub(crate) use stdio::{pump_stdout, read_lines};
-
-/// Processes only private local frames, independently of business dispatch.
-/// Both the stdio reader and the in-memory transport harness use this same gate.
-async fn handle_local_management(
-    value: &serde_json::Value,
-    handle: &Arc<crate::server::local_management::ManagementHandle>,
-    hub: &Arc<crate::broadcast::Broadcaster>,
-    client: &crate::broadcast::ClientId,
-) -> anyhow::Result<bool> {
-    // bootstrap 必须**先于**普通管理请求判定：它是唯一一条没有
-    // `id`、也不是请求的帧，而它的方法名同样落在 `_shell/` 前缀
-    // 里。反过来写就会让凭据帧被当成"未知管理方法"拒掉，然后
-    // 一个永远认证不上的会话把所有业务帧一起挡在门外。
-    //
-    // 判定条件刻意写成「没有 id + 带 secret」而不只看方法名：
-    // 凭据帧不该有机会冒充一条带 id 的请求。
-    let is_bootstrap = value.get("id").is_none()
-        && value.get("secret").is_some()
-        && value
-            .get("method")
-            .and_then(|m| m.as_str())
-            .is_none_or(|method| method == crate::server::local_management::BOOTSTRAP_METHOD);
-    if is_bootstrap {
-        match serde_json::from_value::<crate::server::local_management::BootstrapFrame>(
-            value.clone(),
-        ) {
-            Ok(frame) => {
-                // The session guard must not outlive this block. It is
-                // the same lock every `prepare`, every migration call
-                // and the per-frame business gate take (see below), and
-                // the reply write at the end of this arm is an `.await`
-                // on the outbound hub: a client that stops draining its
-                // fd would otherwise stall every authenticated request on
-                // this connection behind one unrelated bootstrap ack.
-                let session = handle.session();
-                let (admission, reply) = {
-                    let mut session = session.lock().await;
-                    let admission = session.bootstrap(&frame);
-                    let ack = match admission {
-                        crate::server::local_management::Admission::Accepted => "accepted",
-                        crate::server::local_management::Admission::AlreadyBootstrapped => {
-                            "already-bootstrapped"
-                        }
-                        crate::server::local_management::Admission::Unauthorized => "unauthorized",
-                    };
-                    let reply = crate::server::local_management::bootstrap_ack(
-                        ack,
-                        session.sidecar_epoch(),
-                    );
-                    (admission, reply)
-                };
-                // The outbound half of the channel exists only after the
-                // credential is fixed: before that there is no epoch to
-                // name in a request, and the shell would refuse it.
-                if admission == crate::server::local_management::Admission::Accepted {
-                    // The epoch is fixed here, once, by the frame that was
-                    // authenticated. Nothing later may move it: a snapshot
-                    // that could name its own epoch would be able to install
-                    // authority for a generation the shell never spoke for.
-                    handle.fix_epoch(&frame.sidecar_epoch);
-                    handle.install_outbound(Arc::new(
-                        crate::server::management_client::ManagementClient::new(
-                            frame.secret.clone(),
-                            frame.sidecar_epoch.clone(),
-                            Arc::new(crate::server::management_client::HubWrite::new(
-                                Arc::clone(hub),
-                                client.clone(),
-                            )),
-                        ),
-                    ));
-                }
-                hub.try_reply(client, serde_json::to_value(&reply)?).ok();
-            }
-            Err(error) => {
-                let refused = crate::server::local_management::refusal_for(
-                    value.get("id"),
-                    format!("malformed bootstrap frame: {error}"),
-                );
-                hub.try_reply(client, serde_json::to_value(&refused)?).ok();
-            }
-        }
-        return Ok(true);
-    }
-    if crate::server::local_management::is_reserved_method(value) {
-        let parsed: Option<crate::server::local_management::ManagementRequest> =
-            serde_json::from_value(value.clone()).ok();
-        let Some(request) = parsed else {
-            // 占用了保留前缀却没有合法形状：同样不回落，直接拒绝。
-            let refused = crate::server::local_management::refusal_for(
-                value.get("id"),
-                "malformed management frame",
-            );
-            hub.try_reply(client, serde_json::to_value(&refused)?).ok();
-            return Ok(true);
-        };
-        // prepare 走后台任务，**不**在读取循环里 await。
-        //
-        // 一次 bring-up 的预算是 30s。若在这里同步等，整条 stdio
-        // 会被占满：壳既发不出取消，也没法对第二个 scope 发起准备，
-        // 而"同 scope 并发只启动一次"这条去重根本不会发生——请求
-        // 被串行化之后永远不重叠。其余管理方法很快，保持内联即可。
-        let slow =
-            request.method == SLOW_MANAGEMENT_METHOD || request.method == SLOW_AUTHORIZE_METHOD;
-        let slot = if slow {
-            match Arc::clone(&handle.ingress_slots).try_acquire_owned() {
-                Ok(slot) => Some(slot),
-                Err(_) => {
-                    let refused = crate::server::local_management::refusal_for(
-                        value.get("id"),
-                        "management ingress overloaded; retry later",
-                    );
-                    hub.try_reply(client, serde_json::to_value(refused)?).ok();
-                    return Ok(true);
-                }
-            }
-        } else {
-            None
-        };
-        // 后台任务需要 `'static`：先克隆一份句柄，别借用外层绑定。
-        let owned_handle = Arc::clone(handle);
-        let deadline = yi_agent_lifecycle::deadline::Deadline::after(
-            yi_agent_lifecycle::CONTROL_REQUEST_TIMEOUT,
-        );
-        let reply_to = client.clone();
-        let reply_hub = Arc::clone(hub);
-        let work = async move {
-            let _slot = slot;
-            let response =
-                crate::server::local_management::dispatch(owned_handle.as_ref(), request, deadline)
-                    .await;
-            let Ok(frame) = serde_json::to_value(&response) else {
-                return;
-            };
-            // 私有响应同样受帧上限约束：不该比业务帧多出一条不受限
-            // 的通道。
-            if frame.to_string().len()
-                > crate::server::local_management::MAX_MANAGEMENT_RESPONSE_BYTES
-            {
-                let refused = crate::server::local_management::refusal(
-                    "management response exceeds the frame limit",
-                );
-                if let Ok(refused) = serde_json::to_value(&refused) {
-                    reply_hub.try_reply(&reply_to, refused).ok();
-                }
-                return;
-            }
-            // 私有响应直接定向回写，**不**经 hub 广播、也不进
-            // `app.emit`：它携带 epoch 与授权相关结果，前端页面
-            // 不该看见，更不该能代答。
-            reply_hub.try_reply(&reply_to, frame).ok();
-        };
-        if slow {
-            tokio::spawn(work);
-        } else {
-            work.await;
-        }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// Records the identity this session was authorized under, for the managed attach path.
-///
-/// Only the *identity* comes from the handshake: the epoch was fixed by the authenticated
-/// bootstrap, and the roots are asked for later, one conversation at a time. Installing an
-/// authority object here is what makes `attach_delegation` take the managed branch at all
-/// -- and it is why that branch cannot be taken on a session the shell never spoke to.
-///
-/// A missing management handle means this is not a shell-launched session, so there is no
-/// one to ask for a root: the slot stays empty and the conversation attaches with its own
-/// key, which is the embedded path.
-fn install_managed_identity(
-    slot: &crate::server::ManagedSlot,
-    authorization: &crate::shell_authorization::ShellAuthorization,
-    management: Option<&Arc<crate::server::local_management::ManagementHandle>>,
-) {
-    let Some(handle) = management else {
-        return;
-    };
-    let Some(outbound) = handle.outbound() else {
-        // Bootstrapped but no corridor: without it a root request could never be
-        // answered, and installing an authority that can only fail would turn every
-        // conversation in this session into a managed admission error.
-        return;
-    };
-    let Some(epoch) = handle.session_epoch() else {
-        return;
-    };
-    let mut store = yi_agent_subagent::managed_binding::RootAuthorityStore::new();
-    if store.bind_epoch(epoch).is_err() {
-        return;
-    }
-    let authority = Arc::new(crate::server::ManagedAuthority {
-        store: Arc::new(StdMutex::new(store)),
-        broker: Arc::new(crate::server::management_client::ShellRootAuthority::new(
-            outbound,
-        )),
-        client_run_id: authorization.client_run_id.clone(),
-    });
-    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(authority);
-}
-
 /// 主循环的传输无关核心:agent 工厂由调用方注入(测试用 mock provider)。
 ///
 /// **取消安全**:入站读取由传输层任务负责(`read_lines` / WS 读循环),主循环只在
@@ -300,9 +84,6 @@ pub(crate) async fn serve<F>(
     // 每客户端 `initialize` 状态的共享表(见 [`ClientInitialized`]):放在主循环
     // 之外,传输层断连时才摘得掉键。主循环在此处插入/读取,不自己拥有它。
     client_initialized: ClientInitialized,
-    // 每个客户端被告知的壳授权（见 [`ClientShellAuthorizations`]）。只有本地
-    // stdio 能写入；远端设备的自报在 `initialize` 里被拒。
-    client_shell_authorizations: ClientShellAuthorizations,
     // 合并模式下 stdio 读端关闭的信号(见 `serve_scoped_core` 里 `read_lines` 的
     // oneshot);纯 stdio / 纯 ws 传 `None`,该 `select!` 分支 `pending`。
     mut stdio_eof: Option<std::pin::Pin<Box<tokio::sync::oneshot::Receiver<()>>>>,
@@ -311,12 +92,6 @@ pub(crate) async fn serve<F>(
     // 传**原始串**而不是剥掉 session 的 base：桌面侧 `derive_relay` 的种子是
     // 「原有 session」，两边输入必须同形才能派生出同一个 session。
     relay_url: Option<String>,
-    // 本地 stdio 的管理面（`None` = 这个进程不是壳启动的）。
-    //
-    // 作为参数而不是进程级全局：一个进程里可能同时跑多个 `serve()`（测试与
-    // 合并模式），而管理会话本来就是**每连接一份**——第一帧凭据属于那条 stdio，
-    // 不属于这个进程。
-    management: Option<Arc<crate::server::local_management::ManagementHandle>>,
 ) -> anyhow::Result<()>
 where
     F: Fn(
@@ -331,15 +106,12 @@ where
     let RuntimeAttachments {
         runtimes,
         thread_roots,
-        managed,
-        bringup,
         models_path,
         websearch_path,
         settings_path,
         onboarding_preferences_path,
         resident_dir,
         skills_home,
-        instance_home,
         remote_dir,
         theme,
         git_diff,
@@ -436,7 +208,6 @@ where
     // `initialized` 由调用方传入(共享表),理由同 `client_scopes`:断连时传输层
     // 要能摘键,主循环持有私有 `HashMap` 就够不着它。
     let initialized = client_initialized;
-    let shell_authorizations = client_shell_authorizations;
     let mut threads: HashMap<String, ThreadSession> = HashMap::new();
 
     // 保活。**唯一持有断言的进程**就是这里（spec「为什么是单一持有者」）。
@@ -732,66 +503,6 @@ where
                         continue;
                     }
                 };
-                // ---- 保留命名空间：`_shell/*` ------------------------------------
-                //
-                // 必须在任何业务解析之前判定：`_shell/` 的影子请求不能以"解析
-                // 失败"的形式流进业务分支，否则一个保留前缀的方法名就能借畸形
-                // 帧路径绕开命名空间判定。
-                //
-                // 两种情况都不许落进业务路由：
-                // 1. 本地 stdio 且装了管理面 —— 交给管理面；
-                // 2. 其它一切（远端 ws/relay/ssh、unmanaged stdio、测试）——
-                //    显式拒绝。远端根本拿不到壳的第一帧凭据，按构造就不可能
-                //    认证成功；而"管理面缺失"绝不能悄悄退化成"前缀无人看管"。
-                let local_managed =
-                    client == crate::broadcast::ClientId::local() && management.is_some();
-                let reserved = value
-                    .get("method")
-                    .and_then(|m| m.as_str())
-                    .filter(|method| crate::server::local_management::is_reserved(method));
-                if let Some(method) = reserved
-                    && !local_managed
-                {
-                    let id = value
-                        .get("id")
-                        .and_then(|id| id.as_i64())
-                        .map(RequestId::Num)
-                        .unwrap_or(RequestId::Num(0));
-                    tracing::warn!(
-                        client = client.as_str(),
-                        method,
-                        "refused a reserved management method outside the local channel"
-                    );
-                    write_response(&hub, &client, err_response(id, RpcError::reserved_method()))
-                        .await?;
-                    continue;
-                }
-                if local_managed
-                    && let Some(handle) = management.as_ref()
-                    && handle_local_management(&value, handle, &hub, &client).await?
-                {
-                    continue;
-                }
-                if local_managed
-                    && let Some(handle) = management.as_ref()
-                {
-                    // 壳在 ACK 之前不发业务帧。服务端这一半把"壳忘了等 ACK"
-                    // 变成一个立刻可见的错误，而不是一段在未认证会话上跑起来
-                    // 的业务流量。
-                    if handle.session().lock().await.admit_business()
-                        != crate::server::local_management::Admission::Accepted
-                    {
-                        let refused = crate::server::local_management::refusal_for(
-                            value.get("id"),
-                            "the local session has not completed its bootstrap",
-                        );
-                        hub.reply(&client, serde_json::to_value(&refused)?)
-                            .await
-                            .ok();
-                        continue;
-                    }
-                }
-
                 let req: RequestEnvelope = match serde_json::from_value(value.clone()) {
                     Ok(r) => r,
                     Err(_) => {
@@ -888,15 +599,6 @@ where
                 // 域 handler 需要主循环的局部量;每个域臂按需构造一次
                 // [`crate::rpc::AppState`],借用到臂末(通常 `continue`)为止,故主循环
                 // 各局部量的所有权与借用关系与搬移前完全一致。
-                // 本次请求的壳授权（只有本地 stdio 的 `initialize` 写得进）。
-                // 每轮现取而不是缓存到循环外：同一连接上 `initialize` 与随后的
-                // `runtime/status` 到达顺序由客户端决定，缓存的副本可能是握手前的
-                // 空值，那样状态视图会无缘无故降级成 `Unknown`。
-                let request_shell_authorization = shell_authorizations
-                    .lock()
-                    .await
-                    .get(&client)
-                    .cloned();
                 macro_rules! app_state {
                     () => {
                         // 字段名逐项写出(而非位置参数):`models_path` /
@@ -906,13 +608,10 @@ where
                         crate::rpc::AppState {
                             hub: &hub,
                             client: &client,
-                            is_remote: client != crate::broadcast::ClientId::local(),
-                            shell_authorization: request_shell_authorization.as_ref(),
                             client_scope,
                             cfg: &cfg,
                             theme_handle: &theme_handle,
                             models_path: &models_path,
-                            bringup: &bringup,
                             websearch_path: &websearch_path,
                             settings_path: &settings_path,
                             live_settings: live_settings.as_ref(),
@@ -921,8 +620,6 @@ where
                             onboarding_preferences_path: &onboarding_preferences_path,
                             watchman_home: &watchman_home,
                             resident_dir: &resident_dir,
-                            // 常驻登记目录就是实例根：迁移标记与它同处一个目录。
-                            instance_home: &resident_dir,
                             watchman_install: &watchman_install,
                             watchman_uninstall: &watchman_uninstall,
                             uploads: &mut uploads,
@@ -932,7 +629,6 @@ where
                             pending_activation: &mut pending_activation,
                             runtimes: &runtimes,
                             thread_roots: &thread_roots,
-                            managed: &managed,
                             process_watches: &mut process_watches,
                             trace_watches: &mut trace_watches,
                             children_watches: &mut children_watches,
@@ -982,7 +678,6 @@ where
                     crate::rpc::Domain::Model => dispatch_domain!(crate::rpc::model::handle),
                     crate::rpc::Domain::Onboarding => dispatch_domain!(crate::rpc::onboarding::handle),
                     crate::rpc::Domain::Resident => dispatch_domain!(crate::rpc::resident::handle),
-                    crate::rpc::Domain::Runtime => dispatch_domain!(crate::rpc::runtime::handle),
                     crate::rpc::Domain::Image => dispatch_domain!(crate::rpc::image::handle),
                     crate::rpc::Domain::Workspace => dispatch_domain!(crate::rpc::workspace::handle),
                     crate::rpc::Domain::Process => dispatch_domain!(crate::rpc::process::handle),
@@ -1006,47 +701,6 @@ where
                 match method.as_str() {
                     "initialize" => {
                         initialized.lock().await.insert(client.clone(), true);
-                        // The desktop shell stamps the local stdio handshake with
-                        // who this session speaks for. Only stdio may do so: over a
-                        // websocket the same JSON is a claim by a remote device, and
-                        // believing it would let a phone declare itself the App's
-                        // owner. A malformed or absent field is simply "no shell",
-                        // never a failed handshake.
-                        let mut accepted_shell = None;
-                        if let Some(authorization) =
-                            crate::shell_authorization::from_initialize_params(&req.params)
-                        {
-                            let is_local = client == crate::broadcast::ClientId::local();
-                            match authorization.accept(is_local) {
-                                Ok(authorization) => {
-                                    // Identity only, and installed where the attach path
-                                    // reads it: scope and client come from this
-                                    // authenticated handshake, so a conversation cannot
-                                    // name a different project or App run to reach
-                                    // someone else's authority. The roots themselves are
-                                    // asked for one at a time -- there is no
-                                    // project-wide capability to inherit here.
-                                    install_managed_identity(
-                                        &managed,
-                                        authorization,
-                                        management.as_ref(),
-                                    );
-                                    shell_authorizations
-                                        .lock()
-                                        .await
-                                        .insert(client.clone(), authorization.clone());
-                                    accepted_shell = Some(authorization.clone());
-                                }
-                                Err(reason) => {
-                                    // Not fatal: the session just has no shell
-                                    // behind it, which is the CLI's normal state.
-                                    eprintln!(
-                                        "[app-server] ignoring shell authorization from {}: {reason}",
-                                        client.as_str()
-                                    );
-                                }
-                            }
-                        }
                         // 客户端在**第一帧**声明它手上有什么（spec §4.1）：这不需要
                         // 新增往返——initialize 是连上那一刻必发的帧。仅手机端会带
                         // `resumeHints`；桌面/老客户端不带 ⇒ 空 plan，零回归。
@@ -1181,12 +835,6 @@ where
                             "sideHostInstanceId": side_registry.host_instance_id(),
                             "syncPlan": sync_plan,
                         });
-                        if let Some(shell) = accepted_shell {
-                            response["shell"] = json!({
-                                "clientRunId": shell.client_run_id,
-                                "scopeKey": shell.scope_key,
-                            });
-                        }
                         // 出站帧压缩协商（spec §3.1.2）：只认 WS 客户端显式声明的
                         // `compression: ["gzip"]`。桌面 stdio 与老客户端不带该字段，
                         // 下面 `wants_gzip` 随之恒为 false，线上帧形状逐字节不变。
@@ -1294,9 +942,7 @@ where
                     &mut uploads,
                     &runtimes,
                     &thread_roots,
-                    &managed,
                     &models_path,
-                    &bringup,
                     &cfg,
                     &hub,
                     &turn_tx,
@@ -1313,7 +959,6 @@ where
                     &lead_control,
                     &lead_control_replies,
                     lead_agent_enabled,
-                    &instance_home,
                     Some(&live_parents),
                     Some(&live_sessions),
                 )
@@ -1376,9 +1021,7 @@ where
                         uploads: &mut uploads,
                         runtimes: &runtimes,
                         thread_roots: &thread_roots,
-                        managed: &managed,
                         models_path: &models_path,
-                        bringup: &bringup,
                         live_settings: live_settings.as_ref(),
                         lead_agent_enabled,
                         cfg: &cfg,
@@ -1441,9 +1084,7 @@ where
                     uploads: &mut uploads,
                     runtimes: &runtimes,
                     thread_roots: &thread_roots,
-                    managed: &managed,
                     models_path: &models_path,
-                    bringup: &bringup,
                     live_settings: live_settings.as_ref(),
                     lead_agent_enabled,
                     cfg: &cfg,
@@ -1496,9 +1137,7 @@ where
                     uploads: &mut uploads,
                     runtimes: &runtimes,
                     thread_roots: &thread_roots,
-                    managed: &managed,
                     models_path: &models_path,
-                    bringup: &bringup,
                     live_settings: live_settings.as_ref(),
                     lead_agent_enabled,
                     cfg: &cfg,
@@ -1561,13 +1200,6 @@ where
     // 进程退出前断开所有项目 root。同步调用:已经不在热路径上,而进程即将结束。
     for binding in attached_runtimes(&runtimes) {
         binding.detach();
-    }
-
-    // 管理面收尾：摘掉进行中的 prepare，让还在等结果的调用方立刻看到「被
-    // 放弃」，而不是等满自己的 deadline 之后再超时。会话本来就要随这条 stdio
-    // 结束，留着那些槽位只会让退出变慢。
-    if let Some(handle) = management.as_ref() {
-        handle.close_now();
     }
 
     Ok(())

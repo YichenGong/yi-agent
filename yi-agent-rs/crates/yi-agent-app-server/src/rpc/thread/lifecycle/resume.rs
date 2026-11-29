@@ -313,14 +313,11 @@ pub(crate) async fn handle(
             {
                 tracing::warn!(thread_id, %error, "could not persist the resolved sandbox baseline");
             }
-            let managed_authority = crate::server::managed_snapshot(state.managed);
             let activation = attach_delegation(
                 state.runtimes,
                 state.thread_roots,
                 &runtime_dir,
-                managed_authority,
                 state.models_path,
-                state.bringup,
                 state.cfg,
                 &cwd,
                 &thread_id,
@@ -546,9 +543,7 @@ pub(crate) async fn handle(
                 Some(crate::server::thread_index::DelegationReattacher::new(
                     state.runtimes,
                     state.thread_roots,
-                    state.managed,
                     state.models_path,
-                    state.bringup,
                     state.cfg,
                     &cwd,
                     &thread_id,

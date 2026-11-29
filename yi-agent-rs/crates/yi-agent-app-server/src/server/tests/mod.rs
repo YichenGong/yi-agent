@@ -610,21 +610,16 @@ pub(crate) struct Harness {
     pub(crate) lead_control: crate::lead_control::LeadControlInbox,
     pub(crate) lead_control_replies: crate::lead_control::LeadControlReplies,
     pub(crate) view_frames: crate::server::ViewFrames,
-    /// The shell-brokered authority slot, shared with the server.
-    ///
-    /// Same technique as `view_frames`: the server writes it, the test observes it. A
-    /// second `Arc` here would be a second slot, and every assertion about "the
-    /// handshake installed this session's identity" would pass against an empty one.
-    pub(crate) managed: crate::server::ManagedSlot,
     pub(crate) thread_roots: crate::server::ThreadRoots,
-    /// The host policy this harness installed. Kept (rather than dropped after
-    /// wiring) so a test can assert on the exact choice without rebuilding it;
-    /// no test reads it today, hence the allow.
-    #[allow(dead_code)]
-    pub(crate) bringup: Arc<yi_agent_subagent::binding::BringUpChoice>,
+    /// 项目运行时登记表，与宿主共享同一实例（同一手法：`view_frames`）。
+    ///
+    /// 降级用例靠它注入一条缓存的非重试失败，等价于真实的「该项目起不来」。
+    pub(crate) runtimes: ProjectRuntimes,
+    /// 装配时真正生效的 `cfg.workdir`（可能已被 fallback 目录替换）。
+    pub(crate) workdir: PathBuf,
     /// 本进程正在驱动的父会话表，与宿主共享同一实例。
     ///
-    /// 同一手法（`view_frames` / `managed`）：服务端发布，测试观察。自造一份
+    /// 同一手法（`view_frames`）：服务端发布，测试观察。自造一份
     /// 会让「`thread/start` 之后旁问能立刻读到活跃父」这条断言在空表上永远
     /// 失败得莫名其妙。
     pub(crate) live_side_parents: Arc<crate::side_conversation::LiveSideParents>,
@@ -731,7 +726,7 @@ impl Harness {
             let switch = Arc::clone(&switch);
             Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
         };
-        let mut harness = Self::with_bringup_in(
+        let mut harness = Self::with_config_and_scope_and_watchman_and_kanban_in(
             test_config(),
             build_test_agent,
             PERMISSION_TIMEOUT,
@@ -753,9 +748,7 @@ impl Harness {
             calls,
             false,
             None,
-            None,
-            None,
-            Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
+            // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
             // 旁问与看板是两件事：旁问沿用既有默认（开）。
             Arc::new(|| true),
@@ -764,90 +757,6 @@ impl Harness {
         );
         harness.kanban_switch = switch;
         harness
-    }
-
-    /// 与 [`Harness::with_scope`] 相同，但实例根由调用方钉死。
-    ///
-    /// 用来模拟"同一台宿主的第二次连接"：两条 stdio 管道、两个主循环，读写的
-    /// 却是同一份 `plugins/registry.json` 与授权表。默认构造每次都给一个新
-    /// tempdir，那只能证明"两个宿主互不可见"，证明不了重连后读到权威状态。
-    // 只被 `plugin_remote_tests` 的"两次连接"用例使用；同一理由见
-    // `plugin_catalog` 的 `allow`。
-    #[allow(dead_code)]
-    pub(crate) async fn with_scope_and_instance_home(scope: Scope, home: &Path) -> Self {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
-        Self::with_config_and_scope_and_watchman_in(
-            test_config(),
-            build_test_agent,
-            PERMISSION_TIMEOUT,
-            scope,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
-            false,
-            None,
-            Some(home.to_path_buf()),
-            None,
-            // 静态装配：只有 `with_live_settings` 注入共享实例。
-            None,
-            Arc::new(|| true),
-            None,
-        )
-    }
-
-    /// 带一个本地管理面的 harness。
-    ///
-    /// 管理面是**每连接一份**，所以它从这里进 `serve()`，而不是进程级全局：
-    /// 后者会让并行用例共用一条会话，bootstrap 只有第一个能成功。
-    pub(crate) async fn with_management(
-        handle: Arc<crate::server::local_management::ManagementHandle>,
-    ) -> Self {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
-        Self::with_config_and_scope_and_watchman_in(
-            test_config(),
-            build_test_agent,
-            PERMISSION_TIMEOUT,
-            Scope::Admin,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
-            false,
-            None,
-            None,
-            Some(handle),
-            // 静态装配：只有 `with_live_settings` 注入共享实例。
-            None,
-            Arc::new(|| true),
-            None,
-        )
     }
 
     pub(crate) async fn with_lead_flag(enabled: bool) -> Self {
@@ -894,8 +803,6 @@ impl Harness {
             calls,
             false,
             None,
-            None,
-            None,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
             Arc::new(move || enabled),
@@ -937,8 +844,6 @@ impl Harness {
             calls,
             false,
             Some(registry),
-            None,
-            None,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
             Arc::new(move || side_enabled),
@@ -997,8 +902,7 @@ impl Harness {
             calls,
             false,
             Some(registry),
-            None,
-            None,
+            // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
             Arc::new(|| true),
             Some(live_side_parents),
@@ -1114,8 +1018,6 @@ impl Harness {
             calls,
             false,
             None,
-            None,
-            None,
             Some(binding),
             // 旁支默认开：这条构造器只关心运行期设置，不该顺带改变旁支行为。
             Arc::new(|| true),
@@ -1198,7 +1100,7 @@ impl Harness {
             + Sync
             + 'static,
     {
-        Self::with_bringup_in(
+        Self::with_config_and_scope_and_watchman_and_kanban_in(
             cfg,
             build,
             permission_timeout,
@@ -1208,11 +1110,6 @@ impl Harness {
             calls,
             lead_agent_enabled,
             side_registry,
-            // instance_home_override: 本构造器让 harness 自造 tempdir。
-            None,
-            // management: 这些用例不承载本地管理句柄。
-            None,
-            Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
             // 默认静态装配；只有 `with_live_settings` 才注入共享实例。
             None,
             side_gate,
@@ -1222,12 +1119,10 @@ impl Harness {
             None,
         )
     }
-    /// 见 [`Harness::with_scope_and_instance_home`]。`instance_home_override`
-    /// 为 `Some` 时不再自造 tempdir，而是复用调用方给的根。
+    /// 指定注入句柄的构造器（scope / 值守句柄 / 开关 / 活跃父表）。
     ///
-    /// 12 个参数：在 main 的 11 参版上再叠一个 live-settings 注入。刻意不把
-    /// `live_settings` 单独拆成第二个构造函数——两个近乎相同的 11 参签名的维护
-    /// 成本高于一次多余的可选参数，而调用点全都显式写 `None`。
+    /// 刻意不拆成多个近乎相同的长参构造函数：可选参数全在调用点显式写 `None`，
+    /// 合并维护比拆开更便宜。
     #[allow(clippy::too_many_arguments)]
     fn with_config_and_scope_and_watchman_in<F>(
         cfg: RuntimeConfig,
@@ -1239,8 +1134,6 @@ impl Harness {
         calls: WatchmanCalls,
         lead_agent_enabled: bool,
         side_registry: Option<Arc<crate::side_conversation::SideRegistry>>,
-        instance_home_override: Option<PathBuf>,
-        management: Option<Arc<crate::server::local_management::ManagementHandle>>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
         side_gate: crate::side_gate::SideGate,
         // 活跃父来源表:注入优先。垂直集成必须让 side 的 resolver 查**宿主自己**
@@ -1257,7 +1150,7 @@ impl Harness {
             + Sync
             + 'static,
     {
-        Self::with_bringup_in(
+        Self::with_config_and_scope_and_watchman_and_kanban_in(
             cfg,
             build,
             permission_timeout,
@@ -1267,9 +1160,6 @@ impl Harness {
             calls,
             lead_agent_enabled,
             side_registry,
-            instance_home_override,
-            management,
-            Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
             live_settings,
             side_gate,
             // 默认生产判定：既有用例不涉看板写操作。
@@ -1278,9 +1168,9 @@ impl Harness {
         )
     }
 
-    /// 见 [`Harness::with_config_and_scope_and_watchman_in`],外加宿主策略。
+    /// 见 [`Harness::with_config_and_scope_and_watchman_in`]。
     #[allow(clippy::too_many_arguments)]
-    fn with_bringup_in<F>(
+    fn with_config_and_scope_and_watchman_and_kanban_in<F>(
         cfg: RuntimeConfig,
         build: F,
         permission_timeout: Duration,
@@ -1290,9 +1180,6 @@ impl Harness {
         _calls: WatchmanCalls,
         lead_agent_enabled: bool,
         side_registry: Option<Arc<crate::side_conversation::SideRegistry>>,
-        instance_home_override: Option<PathBuf>,
-        management: Option<Arc<crate::server::local_management::ManagementHandle>>,
-        bringup: Arc<yi_agent_subagent::binding::BringUpChoice>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
         side_gate: crate::side_gate::SideGate,
         // 看板开关。`None` = 用生产判定（lib 测试里恒为关）。需要走「转发给
@@ -1381,13 +1268,16 @@ impl Harness {
         // 直接注入帧,断言 `thread/view/read` 读的是同一张表。
         let view_frames: crate::server::ViewFrames =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        // 与 `view_frames` 同一手法:服务端写入、测试观察。自造一份会让
-        // 「握手装上了本会话的身份」这条断言在空槽位上永远成立。
-        let managed: crate::server::ManagedSlot = Arc::new(StdMutex::new(None));
-        // 与 `view_frames` / `managed` 同一手法：宿主写入、测试观察。
+        // 与 `view_frames` 同一手法：宿主写入、测试观察。
         let live_side_parents = live_side_parents
             .unwrap_or_else(|| Arc::new(crate::side_conversation::LiveSideParents::new()));
         let thread_roots: crate::server::ThreadRoots = Arc::new(StdMutex::new(HashMap::new()));
+        // 项目运行时登记表：与主循环共享同一实例，用例据此注入「该项目起不来」
+        // 的缓存失败，观察 attach 的降级与自愈。
+        let runtimes: ProjectRuntimes = Arc::new(StdMutex::new(HashMap::new()));
+        // 装配完成后 `cfg` 被移进 `serve`；用例要按**替换后**的 workdir 定位
+        // 项目键，故先留一份。
+        let harness_workdir = cfg.workdir.clone();
         let handle = tokio::spawn(serve_scoped(
             server_r,
             server_w,
@@ -1397,10 +1287,8 @@ impl Harness {
             Arc::clone(&pairing),
             Arc::clone(&hub),
             RuntimeAttachments {
-                runtimes: Arc::new(StdMutex::new(HashMap::new())),
+                runtimes: Arc::clone(&runtimes),
                 thread_roots: Arc::clone(&thread_roots),
-                managed: Arc::clone(&managed),
-                bringup: Arc::clone(&bringup),
                 models_path: models_dir.path().join("models.json"),
                 websearch_path: models_dir.path().join("websearch.json"),
                 settings_path: models_dir.path().join("settings.json"),
@@ -1418,9 +1306,6 @@ impl Harness {
                 onboarding_preferences_path: index_dir.path().join("preferences.json"),
                 resident_dir: resident_dir.path().to_path_buf(),
                 skills_home: skills_home.path().to_path_buf(),
-                instance_home: instance_home_override
-                    .clone()
-                    .unwrap_or_else(|| skills_home.path().to_path_buf()),
                 remote_dir: index_dir.path().to_path_buf(),
                 live_side_parents: Some(Arc::clone(&live_side_parents)),
                 side_registry,
@@ -1442,7 +1327,6 @@ impl Harness {
             },
             build,
             scope,
-            management,
         ));
         Self {
             client_w,
@@ -1460,9 +1344,9 @@ impl Harness {
             lead_control,
             lead_control_replies,
             view_frames,
-            managed,
             thread_roots,
-            bringup,
+            runtimes,
+            workdir: harness_workdir,
             live_side_parents,
             // 由 `with_scope_and_kanban` 覆写；其余构造器不看板。
             kanban_switch,
@@ -2036,7 +1920,6 @@ pub(crate) async fn serve_ws_with_permission_agent(
         // 这条测试接缝没有设置来源：静态装配，与历史行为一致。
         None,
         build_permission_agent,
-        Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
     )
     .await
 }
@@ -3084,8 +2967,6 @@ impl MergedHarness {
             RuntimeAttachments {
                 runtimes: Arc::new(StdMutex::new(HashMap::new())),
                 thread_roots: Arc::new(StdMutex::new(HashMap::new())),
-                managed: Arc::new(StdMutex::new(None)),
-                bringup: Arc::new(yi_agent_subagent::binding::BringUpChoice::default()),
                 models_path: PathBuf::new(),
                 websearch_path: PathBuf::new(),
                 settings_path: PathBuf::new(),
@@ -3096,7 +2977,6 @@ impl MergedHarness {
                 resident_dir: PathBuf::new(),
                 // 空路径 = 不读真实 home；这些用例不查 skill。
                 skills_home: PathBuf::new(),
-                instance_home: PathBuf::new(),
                 remote_dir: PathBuf::new(),
                 // 与手工装配的 serve_stdio 用例同一个约束:空 remote_dir +
                 // `None` 会让 serve() 把旁支宿主目录建到当前工作目录。
@@ -3425,7 +3305,6 @@ mod kanban;
 #[cfg(test)]
 mod lead;
 #[cfg(test)]
-mod management;
 #[cfg(test)]
 pub(crate) mod model_settings;
 #[cfg(test)]
@@ -3433,7 +3312,6 @@ mod process;
 #[cfg(test)]
 mod reliability;
 mod runtime_settings;
-mod runtime_status;
 #[cfg(test)]
 mod side;
 #[cfg(test)]
