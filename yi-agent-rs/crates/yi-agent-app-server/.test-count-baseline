@@ -474,7 +474,7 @@ rpc::kanban::tests::a_failed_install_leaves_no_record
 rpc::kanban::tests::adding_a_project_touches_only_that_project
 rpc::kanban::tests::an_empty_project_list_reports_nothing_installed
 rpc::kanban::tests::an_unregistered_board_answers_unavailable_not_an_error
-rpc::kanban::tests::auto_wake_gate_checks_all_five_conditions
+rpc::kanban::tests::auto_wake_gate_checks_all_six_conditions
 rpc::kanban::tests::installed_params_skip_non_strings_and_missing_lists
 rpc::kanban::tests::parse_card_command_params_requires_project_and_card_id
 rpc::kanban::tests::parse_merge_recover_params_requires_three_fields_and_a_known_target
@@ -857,7 +857,6 @@ server::tests::side::unknown_entry_ticket_is_entry_expired
 server::tests::thread_index::a_board_thread_folds_into_its_project_group
 server::tests::thread_index::a_control_client_may_delete_a_thread
 server::tests::thread_index::a_degraded_conversation_announces_the_attach_cause
-server::tests::thread_index::a_forwarded_cause_never_carries_the_capability
 server::tests::thread_index::a_later_frame_written_during_a_refresh_is_not_clobbered
 server::tests::thread_index::an_admin_client_may_delete_a_thread
 server::tests::thread_index::an_observe_client_cannot_delete_a_thread
