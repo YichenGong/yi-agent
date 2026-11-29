@@ -3550,63 +3550,67 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                         }
                     }
                     kind @ (ModelPickerKind::Default | ModelPickerKind::Subagent) => {
-                        let Some(selected) = picker.selected_name() else {
-                            history.push(
-                                HistoryCell::Separator {
-                                    label: Some("没有可选模型，请先用 /model add 新增模型".into()),
-                                },
-                                width,
-                            );
-                            return true;
-                        };
-                        let result = match kind {
-                            ModelPickerKind::Default => {
-                                yi_agent_runtime::models::set_default_model(
-                                    model_state.path(),
-                                    selected.as_deref(),
-                                )
+                        // 无论有没有可选项，这一键结束都关掉选择器：留着一个
+                        // 「确认了没反应」的模态比让用户重来更糟。
+                        transition = PickerTransition::Close;
+                        match picker.selected_name() {
+                            None => {
+                                history.push(
+                                    HistoryCell::Separator {
+                                        label: Some(
+                                            "没有可选模型，请先用 /model add 新增模型".into(),
+                                        ),
+                                    },
+                                    width,
+                                );
                             }
-                            ModelPickerKind::Subagent => {
-                                yi_agent_runtime::models::set_subagent_model(
-                                    model_state.path(),
-                                    selected.as_deref(),
-                                )
-                            }
-                            ModelPickerKind::Session => unreachable!(),
-                        };
-                        match result {
-                            Ok(()) => {
-                                wrote = true;
-                                let what = match kind {
-                                    ModelPickerKind::Default => "默认模型",
-                                    ModelPickerKind::Subagent => "子 agent 模型",
+                            Some(selected) => {
+                                let result = match kind {
+                                    ModelPickerKind::Default => {
+                                        yi_agent_runtime::models::set_default_model(
+                                            model_state.path(),
+                                            selected.as_deref(),
+                                        )
+                                    }
+                                    ModelPickerKind::Subagent => {
+                                        yi_agent_runtime::models::set_subagent_model(
+                                            model_state.path(),
+                                            selected.as_deref(),
+                                        )
+                                    }
                                     ModelPickerKind::Session => unreachable!(),
                                 };
-                                let value = selected
-                                    .clone()
-                                    .unwrap_or_else(|| "跟随全局默认".to_string());
-                                history.push(
-                                    HistoryCell::Separator {
-                                        label: Some(format!(
-                                            "{what}: {value}。本会话不受影响；要切过去用 /model <name>"
-                                        )),
-                                    },
-                                    width,
-                                );
-                            }
-                            Err(error) => {
-                                // 写入失败也要关掉选择器：留着一个「确认了没反应」
-                                // 的模态比让用户重来更糟。
-                                wrote = false;
-                                history.push(
-                                    HistoryCell::Separator {
-                                        label: Some(format!("设置失败: {error}")),
-                                    },
-                                    width,
-                                );
+                                match result {
+                                    Ok(()) => {
+                                        wrote = true;
+                                        let what = match kind {
+                                            ModelPickerKind::Default => "默认模型",
+                                            ModelPickerKind::Subagent => "子 agent 模型",
+                                            ModelPickerKind::Session => unreachable!(),
+                                        };
+                                        let value = selected
+                                            .clone()
+                                            .unwrap_or_else(|| "跟随全局默认".to_string());
+                                        history.push(
+                                            HistoryCell::Separator {
+                                                label: Some(format!(
+                                                    "{what}: {value}。本会话不受影响；要切过去用 /model <name>"
+                                                )),
+                                            },
+                                            width,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        history.push(
+                                            HistoryCell::Separator {
+                                                label: Some(format!("设置失败: {error}")),
+                                            },
+                                            width,
+                                        );
+                                    }
+                                }
                             }
                         }
-                        transition = PickerTransition::Close;
                     }
                 },
                 _ => {}
@@ -5058,19 +5062,6 @@ fn sync_popup(popup: &mut Option<CommandPopup>, buffer: &str, scope: PopupScope)
     }
 }
 
-/// Render the `/model` catalog listing, marking the currently-selected model.
-///
-/// `current_ref` is the user-selected catalog **display name** (`None` = no
-/// session override, the TUI follows the catalog's `default_model`). Matching by
-/// name — not by the driver's model string — is required: two entries may share
-/// a model string, and the entry name need not equal the model string.
-///
-/// Pure: takes the catalog by reference so tests can pass an in-memory one
-/// instead of mutating process-level `HOME`.
-/// `set-default` / `set-subagent` 的选择器浮层。
-///
-/// 与向导同一套视觉语法（`Clear` + 带边框 `Block`），选中行用
-/// `sel_fg`/`sel_bg` 反色——和既有列表弹窗一致，用户不必学第三种「选中」画法。
 /// 把 `Session` 面板里选中的模型下发给 driver，并同步本会话的选中项。
 ///
 /// 只有命令真的进了 channel 才改 `session_ui.current_model_ref`：反过来会让
@@ -5096,6 +5087,10 @@ fn dispatch_session_model_switch(
     }
 }
 
+/// `set-default` / `set-subagent` 的选择器浮层。
+///
+/// 与向导同一套视觉语法（`Clear` + 带边框 `Block`），选中行用
+/// `sel_fg`/`sel_bg` 反色——和既有列表弹窗一致，用户不必学第三种「选中」画法。
 fn render_model_picker(
     frame: &mut ratatui::Frame<'_>,
     picker: &ModelPicker,
@@ -5160,6 +5155,15 @@ fn render_model_picker(
     );
 }
 
+/// Render the `/model` catalog listing, marking the currently-selected model.
+///
+/// `current_ref` is the user-selected catalog **display name** (`None` = no
+/// session override, the TUI follows the catalog's `default_model`). Matching by
+/// name — not by the driver's model string — is required: two entries may share
+/// a model string, and the entry name need not equal the model string.
+///
+/// Pure: takes the catalog by reference so tests can pass an in-memory one
+/// instead of mutating process-level `HOME`.
 fn render_model_list(
     catalog: &yi_agent_runtime::models::ModelCatalog,
     current_ref: Option<&str>,
@@ -15910,6 +15914,12 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("/model add"))
         );
+        // 这个模态此刻什么也做不了，必须关掉：留着它会让用户反复按 Enter，
+        // 每次再追加一句同样的提示。
+        assert!(
+            stack.model_picker.is_none(),
+            "无可选项按下 Enter 后选择器必须关闭"
+        );
     }
 
     #[test]
@@ -16860,6 +16870,16 @@ mod tests {
         ));
         assert!(stack.model_picker.is_none());
         assert!(stack.model_wizard.is_some());
+        // 「+ 新增模型」必须按 `selected_item()` 分派：`selected_name()` 会把
+        // 「选中动作行」与「清单为空」都压成 `None`，会顺手报一句「没有可选模型」，
+        // 把用户指去他自己正要做的动作。
+        assert!(
+            !separator_labels(&history)
+                .iter()
+                .any(|label| label.contains("没有可选模型")),
+            "选「+ 新增模型」不得报「没有可选模型」: {:?}",
+            separator_labels(&history)
+        );
         stack.model_wizard = None;
 
         // 3) 直接打开 Default 子选择器（return_to_session = false），Esc 直接关闭。
