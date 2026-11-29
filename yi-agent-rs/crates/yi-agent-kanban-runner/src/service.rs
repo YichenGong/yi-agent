@@ -430,35 +430,27 @@ pub struct BoardService {
 impl BoardService {
     /// 看板此刻是否被允许派活。
     ///
-    /// 与 `main.rs` 循环里那个判断**同源**（项目层 → 全局偏好层 → 宿主 `flags.json`），
+    /// 与 `main.rs` 循环里那个判断**同源**（项目层 → 全局偏好层），
     /// 但这里能拿到注入过的 `home`，所以测试不必读开发机的真实 `$HOME`。
     ///
     /// **注入了 `home` 就只认 `home`，绝不回退到真实环境。** 这一条是硬要求：
-    /// 之前写成"home 下没有这个文件就回退真实 `host_flags_path()`"，结果整组测试
-    /// 的通过与否取决于开发机 `~/.yi-agent/flags.json` 里恰好开着开关——那种
-    /// 假通过比失败更危险，换台机器就红，或者更糟：开关恰好关着时永远测不到
-    /// 派发路径。
+    /// 曾经写成"home 下没有这个文件就回退真实路径"，结果整组测试的通过与否
+    /// 取决于开发机上恰好开着开关——那种假通过比失败更危险，换台机器就红，
+    /// 或者更糟：开关恰好关着时永远测不到派发路径。
     ///
-    /// 开关文件读不到 → 关闭。这条保守默认是刻意的：宁可这一拍不派活，
-    /// 也不要因为一个坏文件而开始消耗模型额度。
+    /// 看板已转正为默认功能：两层偏好都没写时**默认开启**，也不再读宿主
+    /// `flags.json`（它已不是实验开关）。项目层或全局层显式写 `false`
+    /// 仍然能暂停派发——这是用户用 `yi-agent kanban off` 得到的可见效果。
     fn switch_is_enabled(&self) -> bool {
         use yi_agent_kanban_core::layout::{global_preferences_path, project_preferences_path};
-        use yi_agent_kanban_core::switch::{
-            SWITCH_KEY, host_flags_path, read_host_flag, read_layer, resolve,
-        };
-        let (global_path, flags_path) = match self.home.as_ref() {
-            Some(home) => (
-                Some(home.join(".yi-agent").join("preferences.json")),
-                Some(home.join(".yi-agent").join("flags.json")),
-            ),
-            None => (global_preferences_path(), host_flags_path()),
+        use yi_agent_kanban_core::switch::{read_layer, resolve};
+        let global_path = match self.home.as_ref() {
+            Some(home) => Some(home.join(".yi-agent").join("preferences.json")),
+            None => global_preferences_path(),
         };
         let global = global_path.as_deref().and_then(read_layer);
         let project = read_layer(&project_preferences_path(&self.state_dir));
-        let host = flags_path
-            .as_deref()
-            .and_then(|path| read_host_flag(path, SWITCH_KEY));
-        resolve(global.or(host), project).is_enabled()
+        resolve(global, project).is_enabled()
     }
 
     pub fn new(state_dir: PathBuf, project_root: PathBuf, home: Option<PathBuf>) -> Self {
@@ -3193,21 +3185,10 @@ mod tests {
         // 技能装齐，免得每条测试都变成"依赖缺失"的重复验证；专门验证缺依赖的
         // 测试用 `service_with_missing_dependencies`。
         make_ready(&dir.join("home/.yi-agent"));
-        // 派发路径会先看开关。夹具必须**显式打开**它：注入 home 后不再回退真实
-        // 环境，不写文件就是"关闭"，那所有派发测试都会变成"什么都没发生"。
-        enable_switch(&dir.join("home"));
+        // 派发路径会先看开关。看板已转正，两层偏好都没写时默认开启，所以夹具
+        // 不再需要写任何开关文件；要关掉派发的用例自己往全局层或项目层写
+        // `{"superpowers_kanban":false}`。
         service
-    }
-
-    /// 在隔离的 home 里打开宿主开关（写 `flags.json`，与宿主同一个位置与形状）。
-    fn enable_switch(home: &std::path::Path) {
-        let dir = home.join(".yi-agent");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("flags.json"),
-            r#"{"version":1,"flags":{"superpowers_kanban":true}}"#,
-        )
-        .unwrap();
     }
 
     /// 与 [`service_with_card`] 相同，但实例根里一个上游技能都没有。
@@ -6638,20 +6619,23 @@ mod tests {
         assert_eq!(state_of(&service, "card-2"), "queued", "一拍只走一张");
     }
 
-    /// 宿主开关**关掉**时：一拍不派活，但仍然照常观测与落账。
+    /// 开关**关掉**时：一拍不派活，但仍然照常观测与落账。
     ///
     /// 这是用户要求的核心行为——「开关关闭只观察不派发」。两条都要钉住：
     /// ① 没有动作；② 回报不被丢弃（否则宿主会每拍重发同一批）。
+    ///
+    /// 关闭走全局偏好层（`<home>/.yi-agent/preferences.json`）：看板已转正，
+    /// 不再有宿主 `flags.json` 这一层。
     #[test]
     fn a_closed_switch_stops_dispatch_but_still_records_the_tick() {
         let dir = tempfile::tempdir().unwrap();
         let project = project_with_worktree(dir.path());
         let service = service_with_card(&project);
         service.enqueue_card_for_test("card-2");
-        // 关掉开关（覆盖夹具刚打开的设置）。
+        // 在隔离的全局层写 false，显式暂停推进。
         std::fs::write(
-            dir.path().join("home/.yi-agent/flags.json"),
-            r#"{"version":1,"flags":{"superpowers_kanban":false}}"#,
+            dir.path().join("home/.yi-agent/preferences.json"),
+            r#"{"superpowers_kanban":false}"#,
         )
         .unwrap();
 
@@ -6670,28 +6654,36 @@ mod tests {
         );
     }
 
-    /// 开关**打开**时同一张卡会被派出——与上一条构成对照，证明"关掉不派"不是
-    /// 因为别的什么原因（比如依赖缺失或名额不足）导致的假象。
+    /// 默认（两层偏好都没写）就必须派出同一张卡——与上一条构成对照，证明
+    /// "关掉不派"不是因为别的什么原因（比如依赖缺失或名额不足）导致的假象，
+    /// 同时钉住「默认开启」这条转正后的新契约。
     #[test]
-    fn an_open_switch_dispatches_the_same_card() {
+    fn the_default_switch_dispatches_the_same_card() {
         let dir = tempfile::tempdir().unwrap();
         let project = project_with_worktree(dir.path());
         let service = service_with_card(&project);
         service.enqueue_card_for_test("card-2");
 
         let action = service.driver_step(&[], &[], None, &no_caps()).unwrap();
-        assert!(action.is_some(), "夹具默认开开关，必须能派出");
+        assert!(action.is_some(), "两层都未设置时默认开启，必须能派出");
         assert_eq!(state_of(&service, "card-1"), "running");
     }
 
-    /// 项目层显式关掉时，即使宿主开关开着也不派——`preferences.json` 仍是
-    /// "这个项目干不干活"的更细闸门。
+    /// 项目层显式关掉时，即使全局层显式开着也不派——项目层仍是
+    /// "这个项目干不干活"的更细闸门，且优先于默认开启与全局层。
     #[test]
-    fn a_project_layer_off_wins_over_the_host_flag() {
+    fn a_project_layer_off_wins_over_the_default_and_global_layer() {
         let dir = tempfile::tempdir().unwrap();
         let project = project_with_worktree(dir.path());
         let service = service_with_card(&project);
         service.enqueue_card_for_test("card-2");
+        // 全局层显式开（证明结论不是"全局缺失 → 默认开"带来的）。
+        std::fs::write(
+            dir.path().join("home/.yi-agent/preferences.json"),
+            r#"{"superpowers_kanban":true}"#,
+        )
+        .unwrap();
+        // 项目层显式关，必须压过全局层。
         std::fs::write(
             dir.path().join(".yi-agent/preferences.json"),
             r#"{"superpowers_kanban":false}"#,
@@ -6703,7 +6695,7 @@ mod tests {
                 .driver_step(&[], &[], None, &no_caps())
                 .unwrap()
                 .is_none(),
-            "项目层关着就不该派，即使宿主开着"
+            "项目层关着就不该派，即使全局层开着"
         );
     }
 
