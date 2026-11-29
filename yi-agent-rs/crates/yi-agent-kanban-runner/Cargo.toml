@@ -15,9 +15,5 @@ toml = "0.8"
 libc = "0.2"
 sha2 = "0.10"
 
-[[bin]]
-name = "superpowers-kanban"
-path = "src/main.rs"
-
 [dev-dependencies]
 tempfile = "3"

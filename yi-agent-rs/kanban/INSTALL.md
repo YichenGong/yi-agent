@@ -1,12 +1,15 @@
 # 安装 Superpowers 看板
 
-这个插件由**三块**组成，缺任何一块都不算装好：
+这个插件**随 `yi-agent` 一起提供**，没有独立的二进制或 skill 文件要拷：
 
-| 组件 | 作用 | 装到哪 |
+| 组件 | 作用 | 从哪来 |
 |---|---|---|
-| `superpowers-kanban` 二进制 | 推进队列（`run`）+ 入队/查询/开关（`add` `list` `on` `off` `workdir`） | `PATH` 上任意位置 |
-| `superpowers-kanban` skill | 让模型知道"用户说加到看板"时该干什么 | `~/.yi-agent/skills/superpowers-kanban/` |
-| supervisor 清单 | 让 daemon 在开关打开时守护 `run` 进程 | `<项目>/.yi-agent/supervisors/`（每个项目一份） |
+| `yi-agent kanban` 子命令 | 推进队列（`run`）+ 入队/查询/开关（`add` `list` `on` `off` `workdir` `manifest`） | 主程序 `yi-agent` 自带 |
+| `superpowers-kanban` skill | 让模型知道"用户说加到看板"时该干什么 | `yi-agent-skills` 内置，宿主启动时释放 |
+| supervisor 清单 | 让 daemon 在开关打开时守护 `run` 进程 | `<项目>/.yi-agent/supervisors/`（每个项目一份，`plugin/install` 写） |
+
+所以安装只剩两件事：确认手上的 `yi-agent` 带 `kanban` 子命令，然后让宿主做一次
+`plugin/install`（它顺带放好清单；skill 是内置的，不需要单独装）。
 
 **这一步不需要写任何脚本。** 下面的命令照抄执行即可；每一步都给了可验证的预期输出，
 对不上就停在那一步排查。
@@ -23,64 +26,56 @@
 
 ---
 
-## 1. 构建二进制
+## 1. 确认 `yi-agent` 带 `kanban` 子命令
+
+看板 CLI 就是主程序的子命令，不再单独构建：
 
 ```bash
-cd <插件目录>            # 即本 INSTALL.md 所在的 plugins/superpowers-kanban/
+cd <仓库>/yi-agent-rs
 cargo build --release
 ```
 
-预期：编译成功，产物在 `target/release/superpowers-kanban`。
-
-```bash
-test -x target/release/superpowers-kanban && echo ok
-```
-
-预期：打印 `ok`。
+预期：编译成功，产物是 `target/release/yi-agent`。已经没有 `superpowers-kanban`
+这个二进制了——它被并进了主程序。
 
 ---
 
-## 2. 安装二进制到 PATH
+## 2. 确认 `PATH` 上的就是这个 `yi-agent`
 
 ```bash
-install -m 0755 target/release/superpowers-kanban ~/.cargo/bin/superpowers-kanban
+command -v yi-agent
+yi-agent kanban
 ```
 
-若 `~/.cargo/bin` 不在 `PATH` 上，换成你 PATH 里的任意目录。
-
-验证：
-
-```bash
-superpowers-kanban
-```
-
-预期：打印用法并以退出码 2 结束（没有子命令即用法错误，这是正常的）：
+第一条给出可执行文件路径。第二条预期：打印用法并以退出码 2 结束（没有子命令即用法
+错误，这是正常的）：
 
 ```
-superpowers-kanban: usage: superpowers-kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest> [...]
+yi-agent kanban: usage: yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest> [...]
 ```
 
-若报 `command not found`，说明没进 `PATH`，回到上一步。
+若报 `unrecognized subcommand 'kanban'`，说明 `PATH` 上的 `yi-agent` 是旧版本，
+把新版装到 `PATH` 上再来一次。
 
-### 2a. 升级：覆盖二进制后，让 `run` 进程重启
+### 2a. 升级：换了 `yi-agent` 后，让 `run` 进程重启
 
-`install` 覆盖二进制会写入**新的 inode**；而已经在跑的 `superpowers-kanban run`
-仍持有旧 inode，会继续用**旧代码**运行——监督器只检查「查询 socket 是否有人应答」，
-不会发现二进制换了（unix 语义下这也是合法的）。
+`yi-agent` 换文件会写入**新的 inode**；而已经在跑的 `yi-agent kanban run` 仍持有旧
+inode，会继续用**旧代码**运行——监督器只检查「查询 socket 是否有人应答」，不会发现
+可执行文件换了（unix 语义下这也是合法的）。
 
 症状：升级后投递被静默拒绝，卡片不出现。
 
 处理：让 `run` 进程退出一次，监督器会按清单的 `restart_backoff_ms` 拉起新的：
 
 ```bash
-pkill -f "superpowers-kanban run"   # 监督器 1s 内拉起新进程
+pkill -f "yi-agent kanban run"   # 监督器 1s 内拉起新进程
 ```
 
-确认新进程用的是磁盘上的二进制：
+确认新进程用的是磁盘上的那一个：
 
 ```bash
-lsof -p "$(pgrep -f 'superpowers-kanban run' | head -1)" | awk '$4=="txt" && /superpowers-kanban/ {print $7}'
-stat -f %i "$(command -v superpowers-kanban)"
+lsof -p "$(pgrep -f 'yi-agent kanban run' | head -1)" | awk '$4=="txt" && /yi-agent/ {print $7}'
+stat -f %i "$(command -v yi-agent)"
 ```
 
 两个 inode 一致即已同步。
@@ -90,70 +85,64 @@ stat -f %i "$(command -v superpowers-kanban)"
 
 ---
 
-## 3. 安装 skill
+## 3. skill：内置，不需要装
 
-skill 决定模型在"加到看板/排队/入队"这类说法下会做什么。**手工复制**：
+`superpowers-kanban` 这份 skill 现在随 `yi-agent-skills` 一起编译进程序，宿主启动时
+自动释放到系统层（`<实例家目录>/skills/` 之类，随版本更新）。**不要**再手工 `cp` 到
+`~/.yi-agent/skills/superpowers-kanban/`。
 
-```bash
-mkdir -p ~/.yi-agent/skills/superpowers-kanban
-cp <插件目录>/skills/superpowers-kanban/SKILL.md ~/.yi-agent/skills/superpowers-kanban/SKILL.md
-```
-
-验证：
+验证内置版本已就位：开一个**新**会话，让它回答"你怎么看待板"，或者直接查 CLI 面：
 
 ```bash
-head -3 ~/.yi-agent/skills/superpowers-kanban/SKILL.md
+yi-agent kanban manifest >/dev/null && echo kanban-cli-ok
 ```
 
-预期：第一行是 `---`，第三行是 `name: superpowers-kanban`。
+预期：打印 `kanban-cli-ok`。
+
+> **装过旧版的话**，用户层 `~/.yi-agent/skills/superpowers-kanban/SKILL.md` 会排在
+> 内置版前面展示，旧命令面（`yi-agent kanban add …`）会继续误导模型。升级时把
+> 这份旧副本删掉：
+>
+> ```bash
+> rm -rf "$HOME/.yi-agent/skills/superpowers-kanban"
+> ```
+>
+> 项目层 `<项目>/.yi-agent/skills/superpowers-kanban/` 同理。
 
 **skill 在下一个会话才生效**，当前已开的会话不会重新扫描。开一个新会话验证。
 
-> 也可以装到项目层 `<项目>/.yi-agent/skills/superpowers-kanban/`，
-> 只对该项目生效。三层优先级：项目 > 用户 > 系统。
-
-### 3a. 升级：skill 也要重新复制
-
-skill 是**独立的文件副本**，不会跟着二进制一起更新。升级插件后必须重跑一次第 3 步的
-`cp`，否则模型仍按旧命令面干活（例如不知道新增的 `promote` / `merge-request`），
-表现为"插件明明支持、模型却说不会"。
-
-复制后同样要**开新会话**才生效。核对两边是否一致：
-
-```bash
-diff <插件目录>/skills/superpowers-kanban/SKILL.md \
-     ~/.yi-agent/skills/superpowers-kanban/SKILL.md && echo in-sync
-```
-
-预期：无差异输出并打印 `in-sync`。
+> 三层优先级：项目 > 用户 > 系统。内置的那份在系统层，所以用户层/项目层若有旧副本，
+> 它会排在前面——这就是上面让你删旧副本的原因。
 
 ---
 
 ## 4. 安装 supervisor 清单（每个项目一次）
 
-清单告诉 daemon：开关打开时该拉起哪个进程。
+清单告诉 daemon：开关打开时该拉起哪个进程。现在它拉起的是 `yi-agent kanban run …`。
 
-首选**让宿主装**（推荐）：桌面 app / app-server 的通用 `plugin/install` 会先执行
-`superpowers-kanban manifest` 拿到本插件自述的清单，校验后写到
-`<项目>/.yi-agent/supervisors/superpowers-kanban.json` 并打开开关——校验失败则**什么都不写**，
-不会留下半个安装。宿主源码里不含任何插件专属名字，走的全是通用路径。
+**让宿主装**（推荐）：桌面 app / app-server 的通用 `plugin/install` 会在进程内按
+插件定义组装清单，写进 `<项目>/.yi-agent/supervisors/superpowers-kanban.json` 并打开
+开关——校验失败则**什么都不写**，不会留下半个安装。它**不**去 shell 调
+`yi-agent kanban manifest`；那份自述输出是给人核对用的，与本步骤产物除 `command`
+外应当逐字相同（有测试钉住）。
 
-手工装（无宿主时）等价于下面两步：
+手工装（无宿主时）等价于：
 
 ```bash
 mkdir -p <项目>/.yi-agent/supervisors
-cp <插件目录>/supervisors/superpowers-kanban.json <项目>/.yi-agent/supervisors/superpowers-kanban.json
+yi-agent kanban manifest > <项目>/.yi-agent/supervisors/superpowers-kanban.json
 ```
 
-清单里除 `command` 外的内容由插件自述保证与代码一致（有测试钉住
-`superpowers-kanban manifest` 的输出与随包发布的
-`supervisors/superpowers-kanban.json` 逐字段相等），所以**优先用 `manifest` 的输出**，
-不要在手工复制后手改其它字段。
+清单里除 `command` 外的内容由 `yi-agent kanban manifest` 自述保证与代码一致（有测试
+钉住它的输出与随包发布的 `supervisors/superpowers-kanban.json` 逐字段相等），所以
+手工装时**直接拿 `manifest` 的输出**，不要手抄后再手改其它字段。
 
-**若二进制不在 `PATH` 上**，把清单里的 `command` 改成绝对路径：
+自述清单的 `command` 是**当前正在运行的 `yi-agent` 绝对路径**，`args` 以
+`["kanban", "run", …]` 开头。若你想让清单指向另一个 `yi-agent`（例如 `PATH` 上那个），
+改 `command` 即可：
 
 ```json
-"command": "/absolute/path/to/superpowers-kanban"
+"command": "/absolute/path/to/yi-agent"
 ```
 
 验证：
@@ -192,7 +181,7 @@ launchctl print gui/$(id -u)/ai.yi-agent.resident-daemon-watchman >/dev/null && 
 
 ```bash
 cd <项目>
-superpowers-kanban on
+yi-agent kanban on
 ```
 
 预期：
@@ -223,10 +212,10 @@ cat <项目>/.yi-agent/preferences.json
 daemon 每 **500ms** 对账一次，所以清单放下后最多等半秒。
 
 ```bash
-pgrep -fl superpowers-kanban
+pgrep -fl "yi-agent kanban"
 ```
 
-预期：有一行是 `superpowers-kanban run --runtime-dir … --state-dir …`。
+预期：有一行是 `…/yi-agent kanban run --runtime-dir … --state-dir …`。
 
 **没有输出**说明进程没被拉起，依次检查：
 清单是否在 `<项目>/.yi-agent/supervisors/` 下、开关是否为 `true`（第 5 步）、
@@ -239,7 +228,7 @@ pgrep -fl superpowers-kanban
 
 ```bash
 cd <项目>
-superpowers-kanban add docs/<spec>.md docs/<plan>.md
+yi-agent kanban add docs/<spec>.md docs/<plan>.md
 ```
 
 预期：
@@ -253,7 +242,7 @@ delivered <card-id> to <项目>/.yi-agent/superpowers-kanban/inbox
 ### 6.3 看队列
 
 ```bash
-superpowers-kanban list
+yi-agent kanban list
 ```
 
 预期：刚投递的卡先显示 `pending (waiting for the next tick)`，
@@ -263,10 +252,10 @@ superpowers-kanban list
 ### 6.4 失败也要能被看见
 
 ```bash
-superpowers-kanban add docs/nope.md docs/<plan>.md
+yi-agent kanban add docs/nope.md docs/<plan>.md
 ```
 
-预期：非零退出码 + `superpowers-kanban: spec file does not exist: …`。
+预期：非零退出码 + `yi-agent kanban: spec file does not exist: …`。
 校验在 `add` 这一步就做，不会等到 tick 之后才悄悄进 `inbox/rejected/`。
 
 ---
@@ -319,17 +308,15 @@ max_tasks = 3
 
 ## 7. 卸载
 
-按相反顺序，**三块都删**，别留半装状态：
+卸载**只删项目那一份清单和一个开关**。CLI 与 skill 都是 `yi-agent` 自带的，
+没有单独的东西可删（也**不要**去删内置的 skill）：
 
 ```bash
-# 7.1 关开关并停掉进程：删清单，daemon 会在 500ms 内停掉该进程
+# 关开关并停掉进程：删清单，daemon 会在 500ms 内停掉该进程
 rm -f <项目>/.yi-agent/supervisors/superpowers-kanban.json
 
-# 7.2 删 skill（用户层）
-rm -rf ~/.yi-agent/skills/superpowers-kanban
-
-# 7.3 删二进制
-rm -f ~/.cargo/bin/superpowers-kanban
+# 老机器上如果还有旧版留下的用户层 skill 副本，一并删掉
+rm -rf "$HOME/.yi-agent/skills/superpowers-kanban"
 ```
 
 仍然保留的（**故意不删**，删了会丢数据）：
@@ -351,10 +338,11 @@ rm -f ~/Library/LaunchAgents/ai.yi-agent.resident-daemon-watchman.plist
 验证：
 
 ```bash
-superpowers-kanban list
+pgrep -fl "yi-agent kanban run"
 ```
 
-预期：`command not found`（二进制已删）。
+预期：没有输出（清单已删，daemon 停掉了该进程）。`yi-agent kanban` 本身仍在——
+它是主程序的一部分，不需要也不能通过卸载插件删掉。
 
 ---
 
@@ -435,7 +423,7 @@ superpowers-kanban list
 |---|---|---|
 | `command not found` | 二进制没进 PATH | 回到第 2 步 |
 | 进程没被拉起 | 清单没放对位置，或 `command` 路径不对 | 第 4 步；确认 daemon 在跑 |
-| `list` 长期只有 `pending` | 开关是关的，或 daemon 没跑 | `superpowers-kanban on`；`yi-agent daemon status` |
+| `list` 长期只有 `pending` | 开关是关的，或 daemon 没跑 | `yi-agent kanban on`；`yi-agent daemon status` |
 | 模型不知道"加到看板" | skill 没装，或会话是装之前开的 | 第 3 步；开新会话 |
 | `spec file does not exist` | 路径不对 | 相对路径是相对**当前目录**，不是项目根 |
 | 卡进 `inbox/rejected/` | 两份文件不成对或相同 | 看 `inbox/rejected/` 里的原因文件 |
@@ -454,8 +442,8 @@ superpowers-kanban list
 
 ```
 2026-10-18T21:03:09 started superpowers-kanban (pid 41207)
-superpowers-kanban: query socket at /var/folders/…/plugin-504fba94ad6c5e6b.sock
-superpowers-kanban: rejected my-card (spec file does not exist: )
+yi-agent kanban: query socket at /var/folders/…/plugin-504fba94ad6c5e6b.sock
+yi-agent kanban: rejected my-card (spec file does not exist: )
 2026-10-18T21:03:11 stopped superpowers-kanban (switch off)
 ```
 
@@ -504,10 +492,10 @@ superpowers-kanban: rejected my-card (spec file does not exist: )
 
 1. **停插件并排空**：让当前没有在飞的合并。
    ```bash
-   superpowers-kanban list
+   yi-agent kanban list
    ```
    预期：末尾**没有** `merge attempt …` 行。有的话先按 9.3 处理，再继续。
-2. **换插件二进制 + 重铺 skill**（第 2a、3a 节）。
+2. **换 `yi-agent`**（第 2a 节）。skill 是内置的，跟着主程序一起升级，不用重铺。
 3. **升级宿主 / app-server**，然后重启 daemon，让旧 daemon 进程退出
    （`yi-agent daemon` 只有 `start`/`status`/`stop`，**没有** `restart`）：
    ```bash
@@ -517,12 +505,12 @@ superpowers-kanban: rejected my-card (spec file does not exist: )
    旧 daemon 的内存里可能还留着旧插件契约，重启才算真的换掉。
 4. **重新拉起插件**并核对能力协商：
    ```bash
-   pkill -f "superpowers-kanban run"
-   pgrep -fl "superpowers-kanban run"    # daemon 1 秒内拉起新进程
+   pkill -f "yi-agent kanban run"
+   pgrep -fl "yi-agent kanban run"    # daemon 1 秒内拉起新进程
    ```
    再挑一张卡走一遍合并，确认它真的从 `merge_queued` 走进 `[merging]`：
    ```bash
-   superpowers-kanban list
+   yi-agent kanban list
    ```
    卡一直停在 `merge_queued`（没有 `⇄ [merging]`）说明第 3 步的 daemon 没重启干净，
    旧进程还在按旧契约干活，回去重做第 3 步。
@@ -549,8 +537,8 @@ superpowers-kanban: rejected my-card (spec file does not exist: )
 降级（装回旧版插件）前：
 
 ```bash
-superpowers-kanban list        # 末尾不应有 merge attempt 行
-superpowers-kanban list | grep '\[merging\]'   # 不应有输出
+yi-agent kanban list        # 末尾不应有 merge attempt 行
+yi-agent kanban list | grep '\[merging\]'   # 不应有输出
 ```
 
 有在飞的合并就等它跑完，或用 `merge-cancel` 把**还在队列里**的卡退出来
@@ -575,20 +563,20 @@ merge attempt act-9f3a-7 phase accepted for alpha-spec-alpha-plan (thread 6f2c�
    ```bash
    rm -f <项目根>/.yi-agent/supervisors/superpowers-kanban.json   # 监督器 500ms 内停掉它
    sleep 1
-   pgrep -fl "superpowers-kanban run"    # 必须没有输出
+   pgrep -fl "yi-agent kanban run"    # 必须没有输出
    ```
-   恢复完再按第 5 步把清单放回去（`superpowers-kanban manifest` 打出来的那份）。
+   恢复完再按第 4 步把清单放回去（`yi-agent kanban manifest` 打出来的那份）。
 2. 自己确认相关进程都停了（模型回合、工具子进程、`git`）、Git 状态符合你的判断
    （`git log` / `git status`）。这一步**只能由人做**，命令不会替你验证。
 3. 如果卡还写着 `running`，先替它判定结果——恢复命令会拒绝 `running` 的卡，
    它不替你决定合并成没成：
    ```bash
-   superpowers-kanban state <card-id> done        # 合并确实落了
-   superpowers-kanban state <card-id> needs_you   # 没落，留给人处理
+   yi-agent kanban state <card-id> done        # 合并确实落了
+   yi-agent kanban state <card-id> needs_you   # 没落，留给人处理
    ```
 4. 跑离线恢复，把上面那行的 `action_id` 原样填进去：
    ```bash
-   superpowers-kanban merge-finish <card-id> \
+   yi-agent kanban merge-finish <card-id> \
      --recover --attempt <action-id> --ack-stopped \
      --state-dir '<项目根>/.yi-agent/superpowers-kanban'
    ```
@@ -603,7 +591,7 @@ merge attempt act-9f3a-7 phase accepted for alpha-spec-alpha-plan (thread 6f2c�
      `there is no merge attempt record to recover`。
 5. 恢复插件：把第 1 步摘掉的清单放回去，daemon 会在 500ms 内拉起它。
    ```bash
-   pgrep -fl "superpowers-kanban run"
+   pgrep -fl "yi-agent kanban run"
    ```
    没有输出就检查清单路径与开关（第 4、5 节）。
 
@@ -642,9 +630,12 @@ merge attempt act-9f3a-7 phase accepted for alpha-spec-alpha-plan (thread 6f2c�
 
 ### 9.6 升级 skill 后，热会话仍可能记得旧做法
 
-skill 是文件副本，已开的会话不会重新读取。升级后**只对新会话生效**；一个正在
+skill 随主程序内置，但已开的会话不会重新读取。升级后**只对新会话生效**；一个正在
 合作的旧会话可能还按"新开合并会话"的旧说法回答。遇到这种情况先开新会话，
 不要顺着旧说法去做。
+
+若这台机器上还留着旧版手工拷的用户层副本（`~/.yi-agent/skills/superpowers-kanban/`），
+它会排在内置版前面——先按第 3 节删掉，再开新会话。
 
 ---
 

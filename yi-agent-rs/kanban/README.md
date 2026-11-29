@@ -3,16 +3,22 @@
 完整安装步骤（含每步的预期输出与卸载）见 [INSTALL.md](INSTALL.md)。
 
 ## 安装
-1. 放入 `superpowers-kanban` 可执行文件（`cargo build -p yi-agent-kanban-runner --release`，
-   产物名为 `superpowers-kanban`）。
-2. 放入 `superpowers-kanban` skill 目录（安装到 `~/.yi-agent/skills/superpowers-kanban/`）。
-3. 把 `supervisors/superpowers-kanban.json` 复制到
-   `<项目>/.yi-agent/supervisors/superpowers-kanban.json`，并按需改 `command` 为绝对路径。
-4. 在 `<项目>/.yi-agent/preferences.json` 写入 `{"superpowers_kanban": true}`
+插件随 `yi-agent` 一起提供：CLI 是主程序的子命令 `yi-agent kanban`，skill 由
+`yi-agent-skills` 内置并在启动时释放，没有单独的二进制要拷。首次启用只需一次
+`plugin/install`：
+1. 宿主（app-server）按同一份定义在进程内组装清单，写进
+   `<项目>/.yi-agent/supervisors/superpowers-kanban.json`（`command` 是 `yi-agent`
+   的绝对路径，`args` 以 `["kanban", "run", …]` 开头）。它**不**去 shell 调
+   `yi-agent kanban manifest`；`manifest` 是给人核对用的自述出口。
+2. 在 `<项目>/.yi-agent/preferences.json` 写入 `{"superpowers_kanban": true}`
    （或在 TUI/桌面里打开开关）。
 
+本目录的 `supervisors/superpowers-kanban.json` 降级为**参考文档**：它与
+`yi-agent kanban manifest` 的输出逐字一致（`command` 例外）。两者由测试钉住，
+保证除了 `command` 之外不会各自漂移。
+
 ## 运行前提
-daemon 常驻（`yi-agent daemon start`）。daemon 会按清单与开关拉起 `superpowers-kanban run`
+daemon 常驻（`yi-agent daemon start`）。daemon 会按清单与开关拉起 `yi-agent kanban run`
 并守护它。
 
 ## 卸载
@@ -30,10 +36,9 @@ daemon 常驻（`yi-agent daemon start`）。daemon 会按清单与开关拉起 
 ## 加入看板
 三种入口，写的是同一个投递目录：
 
-- 命令行：`superpowers-kanban add <spec> <plan>`（可选 `--state-dir <dir>`）
-- 命令行：`superpowers-kanban add-prequeued <title>`（需求已定、spec/plan 还没写时先记一张）
-- 命令行：`superpowers-kanban add-merge <source> [--base <ref>]`（可选 `--state-dir <dir>`）
-- TUI：`/superpowers-kanban add <spec> <plan>` / `/superpowers-kanban add-prequeued <title>`
+- 命令行：`yi-agent kanban add <spec> <plan>`（可选 `--state-dir <dir>`）
+- 命令行：`yi-agent kanban add-prequeued <title>`（需求已定、spec/plan 还没写时先记一张）
+- 命令行：`yi-agent kanban add-merge <source> [--base <ref>]`（可选 `--state-dir <dir>`）
 - 桌面端：看板面板的入队动作（含最左 `PRE-QUEUED` 列的标题输入）
 
 `add` 会先校验两份文件存在且互不相同，失败立刻以非零退出码报错。
@@ -48,14 +53,14 @@ daemon 常驻（`yi-agent daemon start`）。daemon 会按清单与开关拉起 
 需求已决定要做、但 spec/plan 还没写时，先记一张预排队卡持续追踪：
 
 ```
-superpowers-kanban add-prequeued "需求标题"
+yi-agent kanban add-prequeued "需求标题"
 ```
 
 它出现在看板最左的 `PRE-QUEUED` 列（桌面端侧栏摘要记为「N 预排队」），不占并发槽、
 不会被起会话。设计写完、两份文件落盘后提升为正式排队卡：
 
 ```
-superpowers-kanban promote <card-id> <spec> <plan> [--title <新标题>]
+yi-agent kanban promote <card-id> <spec> <plan> [--title <新标题>]
 ```
 
 卡片的 id 在创建时由标题派生并定死（非 ASCII 标题回退为 `prequeued-<时间戳>`），
@@ -63,21 +68,21 @@ superpowers-kanban promote <card-id> <spec> <plan> [--title <新标题>]
 插件下一次 tick 消费掉预排队卡之后再执行（此时卡已在 `board.json` 上）；同一 tick 内
 紧跟着提升会报 `unknown card`。
 
-预排队卡会记下**提出它的讨论会话**：在会话里经 bash 调 `superpowers-kanban
+预排队卡会记下**提出它的讨论会话**：在会话里经 bash 调 `yi-agent kanban
 add-prequeued "<标题>"` 时，宿主已把当前会话 id 注入环境变量 `YI_AGENT_THREAD_ID`，
 插件读它并随卡保存；桌面端看板面板则直接带上当前会话。桌面卡片上的会话链接在卡片
 被提升/开跑前指向那次讨论，跑起来后自动切到执行会话。拿不到会话（会话外手动调用、
 TUI 本地会话）时该字段为空，**不阻断**投递。
 
 ```
-superpowers-kanban add-merge kanban/2026-10-03-a-feature
-superpowers-kanban add-merge kanban/2026-10-03-a-feature --base develop
+yi-agent kanban add-merge kanban/2026-10-03-a-feature
+yi-agent kanban add-merge kanban/2026-10-03-a-feature --base develop
 ```
 
 ## 命令行
-`superpowers-kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest>`——`run` 是 daemon 守护的推进循环，
-其余是一次性查询/写入。`workdir` 报告状态目录对应的项目根；`manifest` 把本二进制的
-监督清单打到 stdout（宿主 `plugin/install` 读它，不写盘）。
+`yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|archive|purge|list|on|off|workdir|manifest>`——`run` 是 daemon 守护的推进循环，
+其余是一次性查询/写入。`workdir` 报告状态目录对应的项目根；`manifest` 把监督清单打到
+stdout（宿主 `plugin/install` 读它，不写盘）。
 
 `run` 每 tick 除消费看板投递外，还会推进一张待合并卡（本项目同一时刻只有一张）。
 **合并不是新开一个会话去做**：daemon 排到那张卡后，会把合并这一轮送回**这张卡自己的
@@ -117,7 +122,7 @@ superpowers-kanban add-merge kanban/2026-10-03-a-feature --base develop
 | 层 | 存哪 | 管什么 | 谁写 |
 |---|---|---|---|
 | **全局 flag** `superpowers_kanban` | `~/.yi-agent/flags.json` | daemon **进程起不起** | 设置页 → app-server（不经过本插件） |
-| **项目开关** `superpowers_kanban` | `<项目>/.yi-agent/preferences.json` | 这个项目**干不干活** | `superpowers-kanban on\|off`，或看板 UI |
+| **项目开关** `superpowers_kanban` | `<项目>/.yi-agent/preferences.json` | 这个项目**干不干活** | `yi-agent kanban on\|off`，或看板 UI |
 
 两层同名但**不是同一个东西**，读的是两个文件。
 
@@ -132,7 +137,7 @@ superpowers-kanban add-merge kanban/2026-10-03-a-feature --base develop
 
 ## 后台值守（开机自启，仅 macOS）
 
-插件进程（`superpowers-kanban run`）由项目 daemon 守护，但 **daemon 本身没人守护**：
+插件进程（`yi-agent kanban run`）由项目 daemon 守护，但 **daemon 本身没人守护**：
 桌面 app 关着时机器重启或 daemon 崩溃，看板就停了。为此**宿主**
 （桌面 app / app-server）会装一个 macOS LaunchAgent 兜底：
 
@@ -150,7 +155,7 @@ superpowers-kanban add-merge kanban/2026-10-03-a-feature --base develop
 - **不想让它碰 launchd**：以 `YI_AGENT_DISABLE_WATCHMAN=1` 启动宿主，装/卸一律退化成
   no-op。
 
-这是**宿主**能力，不是插件二进制的能力——`superpowers-kanban` 没有值守子命令，
+这是**宿主**能力，不是插件的能力——`yi-agent kanban` 没有值守子命令，
 删掉本插件也不会自动删这个 LaunchAgent。要删就关掉那个开关，或
 `launchctl bootout gui/$(id -u)/ai.yi-agent.resident-daemon-watchman` 后删 plist。
 

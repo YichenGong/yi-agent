@@ -61,7 +61,7 @@ pub fn engagement_objective_for_paths_in(
         let quoted_state = shell_quote(&state_dir.display().to_string());
         format!(
             " If those env vars are missing (for example after a session restore), run \
-             `superpowers-kanban state {quoted_card} <state> --state-dir {quoted_state}`."
+             `yi-agent kanban state {quoted_card} <state> --state-dir {quoted_state}`."
         )
     } else {
         String::new()
@@ -78,13 +78,13 @@ pub fn engagement_objective_for_paths_in(
          You own this card's kanban state. The board cannot detect `awaiting_merge` \
          or any other state on its own, and never guesses it. Before ending your \
          turn, you MUST update the card state via CLI: run \
-         `superpowers-kanban state --self <state>` (the plugin injects \
+         `yi-agent kanban state --self <state>` (the plugin injects \
          SUPERPOWERS_KANBAN_CARD and SUPERPOWERS_KANBAN_STATE_DIR into your shell).{fallback} \
-         Specifically: run `superpowers-kanban state --self awaiting_merge` as soon \
+         Specifically: run `yi-agent kanban state --self awaiting_merge` as soon \
          as the plan implementation and verification are complete and ready for \
-         review/merge; run `superpowers-kanban state --self needs_you --detail '<reason>'` \
+         review/merge; run `yi-agent kanban state --self needs_you --detail '<reason>'` \
          when you are waiting on a user decision or intervention; run \
-         `superpowers-kanban state --self failed --detail '<reason>'` when an \
+         `yi-agent kanban state --self failed --detail '<reason>'` when an \
          environment blocker prevents progress; and only use `done` once the branch \
          is actually merged (do not write `done` in this implementation turn)."
     )
@@ -133,7 +133,7 @@ pub fn queued_merge_objective(
          The merge: take {source} into {base} in the target worktree {target}. The development \
          worktree {development} is where this conversation started; it is only used to locate \
          this session. Do not merge there. The project merge slot is already held for you by \
-         the daemon, so do **not** call `superpowers-kanban merge-request`.\n\n\
+         the daemon, so do **not** call `yi-agent kanban merge-request`.\n\n\
          Run the merge and the project's verification **synchronously**: wait for every command \
          and every writer to finish before you declare the outcome. A background process that \
          can still write the target tree is not a finished merge, and \"the session looks idle\" \
@@ -143,9 +143,9 @@ pub fn queued_merge_objective(
          them.\n\n\
          When you are done, record the outcome with your own card id and state directory — do \
          not rely on `--self`, because a restored session may not have that environment:\n\
-         `superpowers-kanban state {card} done --state-dir {state}` when \
+         `yi-agent kanban state {card} done --state-dir {state}` when \
          `git merge-base --is-ancestor {source} {base}` succeeds, otherwise \
-         `superpowers-kanban state {card} needs_you --detail '<reason>' --state-dir {state}`.\n\
+         `yi-agent kanban state {card} needs_you --detail '<reason>' --state-dir {state}`.\n\
          Do not call `merge-finish`: the daemon releases the slot on its own once it sees your \
          result and observes this session idle."
     )
@@ -161,12 +161,12 @@ pub fn merge_objective(source: &str, base: &str, workdir: &Path) -> String {
     format!(
         "This card exists to merge the branch {source} into {base}. \
          Do not run git merge directly: first take the project merge slot with \
-         `superpowers-kanban merge-request <card-id>`, then merge in the worktree it \
+         `yi-agent kanban merge-request <card-id>`, then merge in the worktree it \
          returns ({workdir} is this session's tree, which may not be the right one). \
          Resolve any conflicts in place and commit the merge. \
          Do not push and do not delete the source branch. \
-         Then release the slot with `superpowers-kanban merge-finish <card-id>` and \
-         record the outcome with `superpowers-kanban state --self <state>`: `done` when \
+         Then release the slot with `yi-agent kanban merge-finish <card-id>` and \
+         record the outcome with `yi-agent kanban state --self <state>`: `done` when \
          `git merge-base --is-ancestor {source} {base}` succeeds, otherwise \
          `needs_you` with the reason.",
         workdir = workdir.display(),
@@ -237,12 +237,12 @@ mod tests {
             "{objective}"
         );
         assert!(
-            objective.contains("superpowers-kanban state --self awaiting_merge"),
+            objective.contains("yi-agent kanban state --self awaiting_merge"),
             "{objective}"
         );
         assert!(
             objective.contains(
-                "superpowers-kanban state 'card-1' <state> --state-dir \
+                "yi-agent kanban state 'card-1' <state> --state-dir \
                  '/repo with space/.yi-agent/superpowers-kanban'"
             ),
             "{objective}"
@@ -260,7 +260,7 @@ mod tests {
         let objective = engagement_objective_in(&card, Path::new("/p/a'b c/.yi-agent/kanban"));
         assert!(
             objective.contains(
-                "superpowers-kanban state 'card-1' <state> --state-dir \
+                "yi-agent kanban state 'card-1' <state> --state-dir \
                  '/p/a'\"'\"'b c/.yi-agent/kanban'"
             ),
             "{objective}"
@@ -288,13 +288,13 @@ mod tests {
              You own this card's kanban state. The board cannot detect `awaiting_merge` \
              or any other state on its own, and never guesses it. Before ending your \
              turn, you MUST update the card state via CLI: run \
-             `superpowers-kanban state --self <state>` (the plugin injects \
+             `yi-agent kanban state --self <state>` (the plugin injects \
              SUPERPOWERS_KANBAN_CARD and SUPERPOWERS_KANBAN_STATE_DIR into your shell). \
-             Specifically: run `superpowers-kanban state --self awaiting_merge` as soon \
+             Specifically: run `yi-agent kanban state --self awaiting_merge` as soon \
              as the plan implementation and verification are complete and ready for \
-             review/merge; run `superpowers-kanban state --self needs_you --detail '<reason>'` \
+             review/merge; run `yi-agent kanban state --self needs_you --detail '<reason>'` \
              when you are waiting on a user decision or intervention; run \
-             `superpowers-kanban state --self failed --detail '<reason>'` when an \
+             `yi-agent kanban state --self failed --detail '<reason>'` when an \
              environment blocker prevents progress; and only use `done` once the branch \
              is actually merged (do not write `done` in this implementation turn)."
         );
@@ -307,10 +307,7 @@ mod tests {
         let board = board_with(&["a"]);
         let card = board.get(&CardId::new("a")).unwrap().clone();
         let objective = engagement_objective(&card);
-        assert!(
-            objective.contains("superpowers-kanban state"),
-            "{objective}"
-        );
+        assert!(objective.contains("yi-agent kanban state"), "{objective}");
         assert!(objective.contains("--self"), "{objective}");
         assert!(objective.contains("SUPERPOWERS_KANBAN_CARD"), "{objective}");
         assert!(objective.contains("Never merge yourself"), "{objective}");
@@ -392,7 +389,7 @@ mod tests {
         let flat = flat(&text);
         assert!(flat.contains("merge slot is already held"), "{flat}");
         assert!(
-            flat.contains("do **not** call `superpowers-kanban merge-request`"),
+            flat.contains("do **not** call `yi-agent kanban merge-request`"),
             "{flat}"
         );
         // 同步等待是硬要求:后台进程能写目标树就等于没合完。

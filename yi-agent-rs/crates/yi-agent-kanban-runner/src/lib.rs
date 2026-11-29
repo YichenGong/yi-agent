@@ -1,5 +1,6 @@
 //! Superpowers 看板的推进循环。
 
+pub mod cli;
 pub mod client;
 pub mod drain;
 pub mod inbox;

@@ -164,7 +164,7 @@ where
             Ok((stream, _)) => {
                 // 单条连接的失败不得拖垮监听：记下就走，继续服务下一个。
                 if let Err(error) = serve_connection(dispatch.as_ref(), stream) {
-                    eprintln!("superpowers-kanban: query connection failed: {error}");
+                    eprintln!("yi-agent kanban: query connection failed: {error}");
                 }
             }
             // `poll` 与 `accept` 之间对端断开：等下一次事件即可。
