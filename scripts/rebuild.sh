@@ -606,18 +606,25 @@ stale_manifests_referencing_legacy_bin() {
   [ -f "$ws" ] || return 0
   # 提取 workspaces.json 里的目录列表（每行一个绝对路径），逐个看它的监督清单。
   # 用 python3 而不是 jq：本机不保证装了 jq，python3 是 rebuild.sh 既有依赖。
-  while IFS= read -r dir; do
+  #
+  # 这里**不能**用进程替换 `done < <(python3 ...)`。用户可能敲 `sh scripts/rebuild.sh`，
+  # 而 macOS 的 /bin/sh 是 bash 3.2 的 POSIX 模式：进程替换、`[[ ]]` 在该模式下是
+  # 语法错误，整份脚本连函数定义都加载不了（报 `syntax error near unexpected token '<'`）。
+  # 文件里其余 bash 专属写法（`local`、`<<<`、`set -o pipefail`）bash 3.2 都能容忍，
+  # 所以 `sh` 启动在本次改动前是可用的；这一处是全文件唯一的硬不兼容点。
+  # 改成普通管道：循环体跑在子 shell 里没关系——只 print、不改外层变量。
+  python3 -c 'import json,sys
+try:
+    print(*json.load(open(sys.argv[1])).get("dirs", []), sep="\n")
+except Exception:
+    pass' "$ws" 2>/dev/null | while IFS= read -r dir; do
     [ -n "$dir" ] || continue
     local m="$dir/.yi-agent/supervisors/superpowers-kanban.json"
     [ -f "$m" ] || continue
     if grep -Fq -- "$LEGACY_KANBAN_BIN" "$m" 2>/dev/null; then
       printf '%s\n' "$m"
     fi
-  done < <(python3 -c 'import json,sys
-try:
-    print(*json.load(open(sys.argv[1])).get("dirs", []), sep="\n")
-except Exception:
-    pass' "$ws" 2>/dev/null)
+  done
   return 0
 }
 
