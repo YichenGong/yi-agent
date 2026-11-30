@@ -34,10 +34,13 @@ jobs:
       # Broker 长轮询超时，job 卡在 queued 近一小时（重启 runner 才恢复）。
       # 这里在 job 级把代理置空：步骤环境变量优先于守护进程环境，因此上传
       # 直连；不影响 runner 自身与其它 workflow。
+      #
+      # 只写小写两把：曾同时写 http_proxy 与 HTTP_PROXY，GitHub 把该 workflow
+      # 判成无效（run 名退化成文件路径、job 数为 0），整条 release 连 runner
+      # 都没上去。macOS/Linux 上大小写是不同的变量，但 Node 的 undici 与 curl
+      # 都读小写形式，两把已足够。
       http_proxy: ""
       https_proxy: ""
-      HTTP_PROXY: ""
-      HTTPS_PROXY: ""
     steps:
       # fetch-depth: 0 是必须的：构建期版本标识靠 `git describe --tags`
       # 判定 release/dev，浅克隆里没有 tag，二进制会被标成 `+nogit`，
