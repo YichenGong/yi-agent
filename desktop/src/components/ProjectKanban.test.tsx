@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectKanban } from "./ProjectKanban";
@@ -853,9 +853,11 @@ describe("ProjectKanban (mobile)", () => {
 
     // 卡片列表与顶部提示条会同时显示这张卡的标题，所以先按 role 定位提示条本身。
     const banner = await screen.findByRole("status");
-    const bannerTitle = banner.querySelector("p > span") as HTMLElement;
-    expect(bannerTitle.textContent).toBe("一张需要解锁的长名称卡片");
-    expect(bannerTitle.closest("p")?.className).not.toContain("truncate");
+    const bannerTitle = within(banner).getByText("一张需要解锁的长名称卡片");
+    const bannerHeading = bannerTitle.closest("p")!;
+    expect(bannerHeading.className).not.toContain("truncate");
+    expect(bannerHeading.className).toContain("min-w-0");
+    expect(bannerHeading.className).toContain("break-words");
 
     fireEvent.click(screen.getByRole("button", { name: "标为已完成并解锁" }));
     await waitFor(() =>

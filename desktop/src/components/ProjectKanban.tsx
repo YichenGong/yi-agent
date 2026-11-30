@@ -137,7 +137,7 @@ function MergeBlockBanner({
         <p
           className={
             isMobile
-              ? "break-words text-xs font-medium text-fg"
+              ? "min-w-0 break-words text-xs font-medium text-fg"
               : "truncate text-xs font-medium text-fg"
           }
         >

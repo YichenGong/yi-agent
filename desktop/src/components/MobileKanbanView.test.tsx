@@ -1,13 +1,16 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { boardColumns, toCards } from "../lib/kanbanColumns";
 import { MobileKanbanView } from "./MobileKanbanView";
 
+const origScrollIntoView = Element.prototype.scrollIntoView;
+
 afterEach(() => {
   cleanup();
+  Element.prototype.scrollIntoView = origScrollIntoView;
 });
 
 function renderView(
@@ -44,14 +47,20 @@ describe("MobileKanbanView", () => {
     expect(buttons).toHaveLength(4);
     expect(buttons[0].textContent).toContain("排队中");
     expect(buttons[0].textContent).toContain("1");
+    expect(buttons[0].getAttribute("data-highlight")).toBeNull();
     expect(buttons[1].textContent).toContain("进行中");
+    expect(buttons[1].getAttribute("data-highlight")).toBeNull();
     expect(buttons[2].textContent).toContain("待处理");
     expect(buttons[2].getAttribute("data-highlight")).toBe("true");
     expect(buttons[3].textContent).toContain("已完成");
+    expect(buttons[3].getAttribute("data-highlight")).toBeNull();
   });
 
-  it("空分组收成紧凑单行，已完成默认折叠，点击概览条可展开并滚动定位", () => {
-    const scrollIntoView = vi.fn();
+  it("空分组收成紧凑单行，已完成默认折叠，点击概览条在展开提交后再滚动定位", () => {
+    let cardsVisibleWhenScrolled = false;
+    const scrollIntoView = vi.fn(() => {
+      cardsVisibleWhenScrolled = screen.queryByText("历史完成卡") !== null;
+    });
     Element.prototype.scrollIntoView = scrollIntoView;
 
     renderView([
@@ -64,7 +73,7 @@ describe("MobileKanbanView", () => {
     // 已完成默认折叠，卡片标题不可见
     expect(screen.queryByText("历史完成卡")).toBeNull();
 
-    // 点击顶部「已完成」概览胶囊：自动展开并调用 scrollIntoView
+    // 点击顶部「已完成」概览胶囊：先展开渲染内容，再调用 scrollIntoView
     const summary = screen.getByRole("navigation", { name: "看板状态概览" });
     const doneJump = Array.from(summary.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("已完成"),
@@ -76,6 +85,7 @@ describe("MobileKanbanView", () => {
       behavior: "smooth",
       block: "start",
     });
+    expect(cardsVisibleWhenScrolled).toBe(true);
   });
 
   it("全宽卡片标题允许换行不截断，显示状态副标签与独立操作按钮", () => {
@@ -157,5 +167,30 @@ describe("MobileKanbanView", () => {
     );
     // 切换项目后「已完成」应回到默认折叠态
     expect(screen.queryByText("B 完成卡")).toBeNull();
+  });
+
+  it("merging 卡片只展示状态副标签不渲染操作按钮，topNotices 渲染在滚动区内", () => {
+    const { container } = renderView(
+      [
+        {
+          id: "m1",
+          title: "正在合并的卡",
+          state: "running",
+          merging: true,
+          thread_id: "t-m1",
+        },
+      ],
+      { topNotices: <div role="alert">合并提示</div> },
+    );
+
+    const card = screen.getByRole("button", { name: /正在合并的卡/ }).closest("li")!;
+    expect(within(card).getByText("合并中")).toBeTruthy();
+    // 只有标题按钮，没有合并/取消操作按钮
+    expect(within(card).getAllByRole("button")).toHaveLength(1);
+
+    const scroller = container.querySelector("[data-mobile-kanban] > div")!;
+    expect(within(scroller as HTMLElement).getByRole("alert").textContent).toBe(
+      "合并提示",
+    );
   });
 });

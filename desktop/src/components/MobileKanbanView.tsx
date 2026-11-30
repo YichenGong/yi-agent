@@ -61,6 +61,10 @@ export function MobileKanbanView({
 }: MobileKanbanViewProps) {
   const [openSections, setOpenSections] =
     useState<Record<KanbanColumn, boolean>>(defaultOpenSections);
+  const [pendingScroll, setPendingScroll] = useState<{
+    column: KanbanColumn;
+    nonce: number;
+  } | null>(null);
   const sectionRefs = useRef<Partial<Record<KanbanColumn, HTMLElement | null>>>(
     {},
   );
@@ -68,16 +72,25 @@ export function MobileKanbanView({
   // 切换项目时重置分组折叠态，避免继承上一个项目的展开状态。
   useEffect(() => {
     setOpenSections(defaultOpenSections());
+    setPendingScroll(null);
   }, [project]);
+
+  // 在目标分组展开 commit 到 DOM 之后再滚动：否则折叠态下同步调用
+  // scrollIntoView 会按展开前的 scrollHeight 计算最大偏移，导致滚不到位。
+  useEffect(() => {
+    if (!pendingScroll) return;
+    const el = sectionRefs.current[pendingScroll.column];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    setPendingScroll(null);
+  }, [pendingScroll]);
 
   const jumpToColumn = (column: KanbanColumn) => {
     // 概览条点的是「我要看这一列」，所以目标列必须先展开再滚动，否则滚到
     // 一个收起的壳子上等于没跳。
     setOpenSections((prev) => (prev[column] ? prev : { ...prev, [column]: true }));
-    const el = sectionRefs.current[column];
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+    setPendingScroll((prev) => ({ column, nonce: (prev?.nonce ?? 0) + 1 }));
   };
 
   const toggleSection = (column: KanbanColumn) => {
