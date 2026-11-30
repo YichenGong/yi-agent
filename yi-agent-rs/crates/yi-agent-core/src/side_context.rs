@@ -147,7 +147,12 @@ pub const SIDE_SNAPSHOT_HANDOFF: &str = "已同步主对话截至此刻的上下
 /// a trailing `Role::User` or `Role::Tool` (see `yi_agent_llm`'s `role_label`:
 /// `Role::User | Role::Tool => "user"`) would otherwise collide with the first
 /// side question. Rather than deleting inherited history, append the minimal
-/// [`SIDE_SNAPSHOT_HANDOFF`] assistant bridge to the copy.
+/// [`SIDE_SNAPSHOT_HANDOFF`] assistant bridge to the copy. A trailing
+/// `Role::System` is bridged for the same wire reason: no host produces one
+/// today (`Role::System` never enters a `Session` on any production path), but
+/// `Message::system` + `Session::push` are public, so the guard must not leave a
+/// non-`assistant` tail behind. The guard is an exhaustive `match` over the tail
+/// role, so a future `Role` variant forces a decision here at compile time.
 ///
 /// Only an empty forkable prefix has no safe history to inherit.
 pub fn snapshot_for_side(session: &Session) -> Result<SideContextSnapshot, SideContextError> {
@@ -159,10 +164,23 @@ pub fn snapshot_for_side(session: &Session) -> Result<SideContextSnapshot, SideC
     for message in &mut messages {
         sanitize_side_blocks(&mut message.content);
     }
-    if matches!(
-        messages.last().map(|m| m.role),
-        Some(Role::User | Role::Tool)
-    ) {
+    // Exhaustive on purpose: a new `Role` variant has to decide here whether the
+    // snapshot tail is provider-valid as-is, instead of silently inheriting a
+    // tail that collides with the first side question.
+    let needs_bridge = match messages.last().map(|m| m.role) {
+        // A clean assistant tail is already what the first `Role::User` question
+        // needs to link onto; `forkable_messages` guarantees it has no `tool_use`.
+        Some(Role::Assistant) => false,
+        // `Role::User` and `Role::Tool` map to `"user"` on the Anthropic wire, so
+        // they collide. `Role::System` is bridged for the same wire reason: no
+        // host produces such a tail today, but `Message::system` + `Session::push`
+        // are public, and a `"system"` tail must not be left dangling either.
+        Some(Role::User | Role::Tool | Role::System) => true,
+        // The prefix was checked non-empty above, so `None` is unreachable; treat
+        // it as needing a bridge to keep the "ends on assistant" invariant total.
+        None => true,
+    };
+    if needs_bridge {
         messages.push(Message::assistant(vec![ContentBlock::Text(
             SIDE_SNAPSHOT_HANDOFF.to_owned(),
         )]));
@@ -360,8 +378,8 @@ mod tests {
     /// A URL is not conversation content: handing it to the provider lets it be
     /// fetched implicitly, which is exactly the external read a side must never
     /// perform. The parent's own copy must stay byte-identical. (The parent ends
-    /// on an assistant message so the user turn with the URL survives the
-    /// trailing-user trim.)
+    /// on an assistant message so the user turn with the URL survives verbatim;
+    /// the handoff bridge is appended after it.)
     #[test]
     fn side_snapshot_never_exports_url_media_or_mutates_parent() {
         let parent = Session::from_messages(vec![
@@ -445,7 +463,8 @@ mod tests {
             Err(SideContextError::EmptyHistory)
         );
 
-        // Trimming the only (unpaired) message leaves nothing to inherit.
+        // The orphan `tool_use` is dropped by `forkable_messages`, leaving an
+        // empty prefix.
         let session = Session::from_messages(vec![Message::assistant(vec![tool_use("t1")])]);
         assert_eq!(
             snapshot_for_side(&session),
@@ -643,6 +662,25 @@ mod tests {
             side.messages[3],
             Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
         );
+    }
+
+    /// `Role::System` is not reachable from any production host, but
+    /// `Message::system` + `Session::push` are public, so the "snapshot always
+    /// ends on an assistant message" invariant has to hold for this shape too:
+    /// the handoff bridge is appended after the system tail.
+    #[test]
+    fn snapshot_bridges_a_system_tail_so_the_invariant_holds() {
+        let parent = vec![Message::user("q1"), Message::system("late system note")];
+
+        let side = snapshot_for_side(&Session::from_messages(parent.clone())).unwrap();
+
+        assert_eq!(side.messages.len(), 3);
+        assert_eq!(&side.messages[..2], &parent[..2]);
+        assert_eq!(
+            side.messages.last().unwrap(),
+            &Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
+        );
+        assert_eq!(side.messages.last().unwrap().role, Role::Assistant);
     }
 
     /// Once the snapshot is followed by the first side question, the sequence of
