@@ -1,6 +1,6 @@
 ---
 name: releasing
-description: Use when bumping the version and publishing a release to GitLab and GitHub - covers the version-truth files to sync, what must be green before tagging, how to diagnose the two pipelines, and what is unrecoverable once a tag is published. Also use when a release pipeline is red, a tag pipeline has jobs stuck pending with no runner, a GitLab Release is missing artifacts (manual re-publish path), or you need to decide between rerunning, fixing forward, or re-tagging.
+description: Use when bumping the version and publishing a release to GitLab and GitHub - covers the version-truth files to sync, what must be green before tagging, how to diagnose the two pipelines, and what is unrecoverable once a tag is published. Also use when a release pipeline is red, a tag pipeline has jobs stuck pending with no runner, a GitLab Release is missing artifacts (manual re-publish path), a GitHub Actions release run shows zero jobs or its name degenerates to the workflow file path, a release step fails with a proxy 403, or you need to decide between rerunning, fixing forward, or re-tagging.
 ---
 
 # 发版
@@ -12,6 +12,29 @@ description: Use when bumping the version and publishing a release to GitLab and
 1. **tag 一旦让 npm / GitHub Release 发出产物，这个 tag 就不能移动、不能删除、不能重打。**
    `v0.1.17` 的教训是反例的反面：GitLab 侧红了，但 npm 四个包和 GitHub Release 六个资产都已成功，
    于是只能重跑那条 job，不能靠「删 tag 重推」修。判断依据永远是**产物是否已存在**，不是流水线颜色。
+
+   **反过来说：只要两端都还没有产物，移动 tag 就是允许的，而且常常是唯一正确解。**
+   `v0.1.19` 实测走通：GitHub 侧连续两次在 job 创建阶段就失败（零 job），npm 四包 latest 仍是
+   `0.1.18`、`releases/tags/vX.Y.Z` 返回 404、Homebrew formula 还是旧版本——三个条件同时成立才动 tag。
+   移动前必须逐条核对：
+
+   ```bash
+   # npm（必须 --registry 走官方源）
+   for p in yi-agent yi-agent-darwin-arm64 yi-agent-darwin-x64 yi-agent-linux-x64; do
+     curl -s "https://registry.npmjs.org/@yi-agent%2f$p" | python3 -c "
+   import json,sys; d=json.load(sys.stdin)
+   print('X.Y.Z' in d.get('versions',{}), d.get('dist-tags',{}).get('latest'))"; done
+   # GitHub Release 必须 404
+   curl -s -o /dev/null -w "%{http_code}\n" \
+     "https://api.github.com/repos/YichenGong/yi-agent/releases/tags/vX.Y.Z"
+   ```
+
+   移动 tag 用的是 `git tag -d` + 重打 + `git push --force` 两端，**每次移动后都要重跑**
+   `bash yi-agent-rs/scripts/check-tag-on-main.sh vX.Y.Z origin/main`（tag 必须在 main 的历史上）。
+
+   GitLab Release 不在三条边界内：`release-dmg.sh` 用 GET→PUT 更新、`510` 视为成功，天然幂等，
+   重跑只是覆盖同一个 Release。但**要在 commit message 或 `docs/project-management/ci-cd.md`
+   记下"这次为什么移了 tag"**，否则下次读历史的人只会看到两个同名的 tag 指向不同提交。
 2. **判定产物是否存在，查官方源，不查自己机器的 `~/.npmrc`。**
    开发机的 npm 常指向 npmmirror，镜像异步同步会把「已发布」误判成「缺失」。一律显式带
    `--registry=https://registry.npmjs.org`。
@@ -65,6 +88,32 @@ git push origin vX.Y.Z && git push github vX.Y.Z
 第 2 步不能省：**tag pipeline 和 main push pipeline 跑的是同一套 script，差别只在环境**
 （detached HEAD、`CI_COMMIT_TAG` 而非分支、`GIT_DEPTH`）。main push 绿了，tag 才有意义。
 
+### 修完一个「只在 tag 上暴露」的问题后：移 tag 的完整序列
+
+如果 tag 已经推过、两端都还没产物（判据见第一节），修复合进 main 之后要这样重打。
+**顺序不能变**，中间任何一步失败就停下：
+
+```bash
+# 1. 先确认三处都没产物（npm 四包 / GitHub Release 404 / Homebrew 旧版本）
+
+# 2. 把 tag 从旧提交移到新的合并提交
+git tag -d vX.Y.Z
+git tag -a vX.Y.Z -m "yi-agent X.Y.Z" <新的 merge commit>
+
+# 3. 移动后必须重新校验位置（这一步最容易忘，忘推错 tag 就是又一轮白跑）
+bash yi-agent-rs/scripts/check-tag-on-main.sh vX.Y.Z origin/main   # 必须 "release gate ok"
+
+# 4. force push 两端
+git push --force origin vX.Y.Z && git push --force github vX.Y.Z
+git ls-remote --tags origin vX.Y.Z && git ls-remote --tags github vX.Y.Z   # 两端 sha 必须一致
+
+# 5. 先把上一条还在排队/运行的旧 pipeline 取消，否则 runner concurrent=1 会堵住新 pipeline
+curl -s -X POST --header "PRIVATE-TOKEN: $TOKEN" "$API/projects/102/pipelines/<旧 pid>/cancel"
+```
+
+取消旧 pipeline 不是可选项：mini 上的 GitLab runner 是 `concurrent = 1`，一条挂着
+`ci-push` 的旧 pipeline 会把新 pipeline 全部排在后面，看起来像「新 pipeline 不启动」。
+
 ## 两端各自在做什么
 
 | | GitHub Actions `release.yml` | GitLab `release:macos-dmg` |
@@ -111,7 +160,68 @@ runner 日志只记任务级状态，不含 trace；它适合确认「有没有�
 用临时分支触发（不要用临时 tag，tag 会连带触发 dmg 发布；若必须用 tag，把 tag 名做成
 `diag-*` 并在 dmg 的 rules 里排除）。诊断完把这段改动 revert 掉，别留在 main。
 
-## 两类反复出现的失败
+## 反复出现的四类失败
+
+### 0. GitHub 侧 run 存在但零 job：workflow 被判无效
+
+**这是最容易误判的一类**，因为 GitHub 自己不报错，`workflows` API 还告诉你一切正常。
+
+症状（三条同时出现才算确诊）：
+
+```bash
+curl -s "https://api.github.com/repos/YichenGong/yi-agent/actions/runs?per_page=3" -o /tmp/a.json
+python3 -c "
+import json
+for r in json.load(open('/tmp/a.json'))['workflow_runs'][:3]:
+    print(r['id'],'|',r['head_sha'][:8],'|',r['event'],'|',r['name'],'|',r['conclusion'])"
+```
+
+1. **run 的 `name` 退化成文件路径** `.github/workflows/release.yml`，而不是 `Release`。
+   这是唯一可靠的肉眼判据——只要看到路径，就不要再往下看日志了。
+2. `GET /actions/runs/<id>/jobs` 返回 `total_count: 0`，`jobs: []`。
+3. check suite 里 `check_runs` 的 `total_count` 也是 0。
+
+**而 `GET /actions/workflows` 里该 workflow 仍是 `state: active`**——API 层面看不出任何异常。
+runner 侧同样干净：`Worker_*.log` 的最新一条还停在上一轮的 tag，说明 job 根本没被派发。
+
+**根因（实测确认）**：job 级 `env` 里写了大小写重复的键。
+
+```yaml
+    env:
+      http_proxy: ""
+      https_proxy: ""
+      HTTP_PROXY: ""     # ← 这四行并存，GitHub 直接判整个 workflow 无效
+      HTTPS_PROXY: ""
+```
+
+改成只留小写两把即可恢复。**macOS/Linux 上大小写确实不是同一个变量，但 Node 的 undici
+（`softprops/action-gh-release` 用的就是它）与 curl 都读小写形式**，两把足够。
+
+验证修复生效的唯一判据，还是那三条：
+
+```bash
+# ① workflow 的 name 必须恢复成人类可读的名字（修复前是文件路径）
+curl -s "https://api.github.com/repos/YichenGong/yi-agent/actions/workflows" -o /tmp/wf.json
+python3 -c "
+import json
+for w in json.load(open('/tmp/wf.json'))['workflows']:
+    if 'release' in w['path']: print(w['name'],'|',w['state'])"
+
+# ② 新 run 必须能派出 job（推 tag 后等 1 分钟再查）
+# ③ mini 上必须出现新的 Worker_*.log，且里面 ref 是 refs/tags/vX.Y.Z
+ssh agenticlabs@10.103.132.15 'ls -t ~/actions-runner/_diag/Worker_*.log | head -1'
+```
+
+**不要用「job 跑了几秒」判断它死了**。实测 `just package-all` 在 worker 日志里从
+「Processing step: Build & package all platforms」到下一个 step 之间**没有任何输出长达数分钟**，
+此时 `ps ax | grep "just package-all"` 能看到进程还活着。判断死活看进程，不看日志空档。
+
+这类问题的防复发放在门禁里，不靠人记：
+
+```bash
+bash yi-agent-rs/scripts/test_release_workflow_env.sh   # 必须 17 passed
+```
+其中一条专门禁止大写 `HTTP_PROXY`/`HTTPS_PROXY` 与 `http_proxy`/`https_proxy` 并存。
 
 ### 1. 负载敏感测试：全量并跑时超时
 
@@ -135,6 +245,43 @@ runner 日志只记任务级状态，不含 trace；它适合确认「有没有�
 - **长连接走 HTTP/1.1**：`exit 16` 是 curl 的 HTTP/2 framing error，不是 4xx/5xx，
   `--retry` 默认也不重试它。发布脚本里的 curl 统一用 `--http1.1 --retry 5 --retry-all-errors`。
   实锤：`Update Homebrew tap` 就是这样红的——npm 和 Release 资产全都发好了，只差这一步。
+
+### 3. runner 守护进程带着一把死代理
+
+症状有两种，同一个根因，很容易被当成两个问题：
+
+- **job 卡在 `queued` 近一小时**，runner 日志里 Broker 长轮询反复
+  `The HTTP request timed out after 00:01:40`；`kill -9` 重启 runner 后立刻领到 job。
+- **某个 step 报代理 403**：`The proxy tunnel request to proxy 'http://<ip>:<port>/' failed
+  with status code '403'`。实测 `v0.1.19` 卡在 `softprops/action-gh-release` 上，npm 与 Homebrew 全 skipped。
+
+**定位**：把代理地址单独测一遍，确认它对所有请求都失败，而不是只有 GitHub 的：
+
+```bash
+# 经代理访问正常站点也该 403，才说明代理本身死了
+curl -s -o /dev/null -w "%{http_code}\n" -x http://10.9.0.31:8838 https://example.com
+# 直连同一个目标应当通（302/200）
+curl -s -o /dev/null -w "%{http_code}\n" https://uploads.github.com
+```
+
+**根因几乎总在守护进程里，不在仓库里**：`/Library/LaunchDaemons/com.agenticlabs.actions-runner.plist`
+的 `EnvironmentVariables` 硬编码了 `http_proxy` / `HTTP_PROXY` / `https_proxy` / `HTTPS_PROXY`。
+改它需要 root。
+
+**两个看起来该生效、实际完全无效的位置**（别浪费时间）：
+
+| 位置 | 为什么无效 |
+|---|---|
+| `~/actions-runner/.env` | 没有任何组件读它。`runsvc.sh` 只 source `.path`，.NET 侧的 Runner 进程不加载 |
+| `~/Library/LaunchAgents/actions.runner.*.plist` | 不是生效的那份。真实父进程是 `RunnerService.js`，由 `/Library/LaunchDaemons` 那个拉起 |
+
+**唯一可在仓库内完成的修法**：在 workflow 的 job 级 `env` 把代理置空（步骤环境变量优先于守护进程环境）。
+但注意——**只写小写两把**，写成四把会让 GitHub 判 workflow 无效（见上一节 0）。这两条坑是连着的：
+先为了绕代理加了四把键，反过来把整条流水线搞成零 job，症状完全不同，极易误判成「还没修好」。
+
+重启 runner 只能 `kill -9`：SIGTERM 被忽略，`launchctl kickstart` 报
+`Domain does not support specified action`（125），`launchctl stop` 被安全过滤器拦截。
+`kill -9 <pid>` 后 launchd 的 KeepAlive 会在 20~30 秒内拉起新实例。
 
 ## GitLab 侧缺产物：手工补发的唯一可行路径
 
@@ -270,6 +417,42 @@ curl -s "https://raw.githubusercontent.com/YichenGong/homebrew-yi-agent/main/For
 
 **「GitHub workflow 成功」≠「Homebrew 已更新」**：两者是不同步骤，Homebrew 在最后，最容易半途失败。
 
+### 本机核对会遇到的三个坑
+
+1. **GitHub API 匿名限流**：一轮发版要查十几次 `actions/runs`，很快返回
+   `API rate limit exceeded for <ip>`。此时改用 mini 上的 runner 日志（`Worker_*.log` 的
+   `Job result ... Succeeded`）判断，或隔一段时间再查。**不要因为查询失败就认定流水线失败。**
+2. **`raw.githubusercontent.com` 可能 SSL 失败**（`curl: (35)`），本机代理环境下常见。
+   查 Homebrew 改用 clone 代替：
+
+   ```bash
+   cd /tmp && rm -rf tapchk && git clone -q --depth 1 git@github.com:YichenGong/homebrew-yi-agent.git tapchk
+   grep -nE 'version|sha256' /tmp/tapchk/Formula/yi-agent.rb
+   ```
+3. **tap 仓库名是 `homebrew-yi-agent`**（不是 `homebrew-tap`）。看
+   `.github/scripts/update-homebrew-tap.sh` 里的 `tap_repo=` 才是准的。
+
+### 最强的验收：拿 Homebrew 里记的 sha256 反查真实下载
+
+比看颜色、看资产数都硬，能同时证明「Release 资产存在」+「formula 记录的是这一版」：
+
+```bash
+cd /tmp && curl -sL --max-time 300 -o gh.tar.gz \
+  "https://github.com/YichenGong/yi-agent/releases/download/vX.Y.Z/yi-agent-aarch64-apple-darwin.tar.gz"
+shasum -a 256 gh.tar.gz   # 必须等于 formula 里 darwin-arm64 那段的 sha256
+```
+
+GitLab 侧同理，五条 link 全 HEAD 一遍，看状态码而不是大小：
+
+```bash
+for f in install.sh yi-agent-aarch64-apple-darwin.tar.gz yi-agent-aarch64-apple-darwin.tar.gz.sha256 \
+         yi-agent_X.Y.Z_aarch64.dmg yi-agent_X.Y.Z_aarch64.dmg.sha256; do
+  printf "%-46s " "$f"
+  curl -s -o /dev/null -w "HTTP %{http_code}\n" --header "PRIVATE-TOKEN: $TOKEN" \
+    "$API/projects/102/packages/generic/yi-agent-macos/X.Y.Z/$f"
+done
+```
+
 ## 诊断常见误判
 
 | 现象 | 真实原因 |
@@ -281,3 +464,12 @@ curl -s "https://raw.githubusercontent.com/YichenGong/homebrew-yi-agent/main/For
 | GitLab dmg 迟迟不跑 | 同 stage 里有 job 的 `runner` 字段为 null（没有 runner 认领，不是排队慢）；shell executor 的 mini 领不走 `image:` 的 job。**手工补发见上一节** |
 | `Job is not retryable` | job 是 `created` 状态（前置 stage 没完成），先解决前置，或手工补发 |
 | 手工跑完脚本报 unbound variable 但产物已发 | 缺 `CI_PROJECT_URL`；`set -u` 下末尾 log 才炸，不是发布失败 |
+| GitHub run 的 `name` 是 `.github/workflows/release.yml` | workflow 被判无效，**零 job**。查 job 级 env 有没有大小写重复键。见「反复出现的四类失败」第 0 条 |
+| GitHub run `failure` 但 jobs 端点 `total_count: 0` | 同上，job 从未创建，不是 job 内部失败 |
+| `workflows` API 显示 `state: active` 但流水线零 job | API 层面正常，唯一判据是 run 的 name 与 job 数 |
+| GitHub job 日志几分钟没有新行 | 多半是 `just package-all` 在编译，`ps ax \| grep "just package-all"` 看进程是否还活着。**日志空档不等于 job 死了** |
+| 发布 step 报 `proxy ... 403` | runner 守护进程 plist 里的死代理，只能在 workflow job 级 env 置空。见「反复出现的四类失败」第 3 条 |
+| 修完代理后反而变成零 job | 置空时写了四个大小写重复键，workflow 被判无效。改成只写小写两把 |
+| `api.github.com` 报 `rate limit exceeded` | 本机匿名调用次数用尽，改用 mini 的 `Worker_*.log` 判断结果，或等几分钟 |
+| `raw.githubusercontent.com` curl 报 `(35)` | 本机代理导致 SSL 失败，改 `git clone --depth 1` 查 Homebrew formula |
+| tag 移过之后历史里同名 tag 指向不同提交 | 允许（前提是两端都还没产物），但必须在 commit message 与 `ci-cd.md` 记下原因 |
