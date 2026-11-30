@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 
+import type { KanbanCard } from "./kanbanColumns";
 import {
   COLUMN_ORDER,
   COLUMN_TITLES,
   DONE_COLLAPSED_LIMIT,
   boardColumns,
+  cardStatusLabel,
   parseMergeBlock,
   toCards,
   visibleDoneCards,
@@ -356,5 +358,48 @@ describe("parseMergeBlock", () => {
         merge_blocked_reason: "an orphan holder is still on disk",
       })?.kind,
     ).toBe("uncertain");
+  });
+});
+
+describe("cardStatusLabel", () => {
+  const cardOf = (overrides: Partial<KanbanCard>): KanbanCard => ({
+    id: "c1",
+    title: "测试卡",
+    state: "running",
+    column: "doing",
+    stale: false,
+    merging: false,
+    ...overrides,
+  });
+
+  it("覆盖全部九种状态与 merging / stale / mergeQueuePosition 组合", () => {
+    expect(cardStatusLabel(cardOf({ state: "running", merging: true }))).toBe("合并中");
+    expect(
+      cardStatusLabel(cardOf({ state: "merge_queued", mergeQueuePosition: 2 })),
+    ).toBe("合并队列 #2");
+    expect(cardStatusLabel(cardOf({ state: "merge_queued" }))).toBe("合并排队中");
+    expect(cardStatusLabel(cardOf({ state: "pre_queued", column: "queued" }))).toBe(
+      "待入队",
+    );
+    expect(cardStatusLabel(cardOf({ state: "queued", column: "queued" }))).toBe("排队中");
+    expect(cardStatusLabel(cardOf({ state: "running" }))).toBe("执行中");
+    expect(cardStatusLabel(cardOf({ state: "running", stale: true }))).toBe(
+      "执行中 · 已失联",
+    );
+    expect(
+      cardStatusLabel(cardOf({ state: "needs_you", column: "needDecision" })),
+    ).toBe("需要处理");
+    expect(
+      cardStatusLabel(cardOf({ state: "awaiting_merge", column: "needDecision" })),
+    ).toBe("待合并");
+    expect(cardStatusLabel(cardOf({ state: "done", column: "done" }))).toBe("已完成");
+    expect(cardStatusLabel(cardOf({ state: "failed", column: "done" }))).toBe("失败");
+    expect(cardStatusLabel(cardOf({ state: "cancelled", column: "done" }))).toBe(
+      "已取消",
+    );
+    expect(cardStatusLabel(cardOf({ state: "unknown_future_state" }))).toBe("进行中");
+    expect(
+      cardStatusLabel(cardOf({ state: "unknown_future_state", stale: true })),
+    ).toBe("进行中 · 已失联");
   });
 });

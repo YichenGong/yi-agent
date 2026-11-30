@@ -42,6 +42,7 @@ import {
   visibleDoneCards,
 } from "../lib/kanbanColumns";
 import type { RpcCall } from "../lib/rpcCall";
+import { MobileKanbanView } from "./MobileKanbanView";
 
 /** 原始错误折叠在诊断里：平时不占版面，排障时一眼能看到。 */
 function Diagnostics({ detail }: { detail: string }) {
@@ -85,6 +86,7 @@ function MergeBlockBanner({
   recovering,
   onOpenThread,
   onRecover,
+  isMobile = false,
 }: {
   block: KanbanMergeBlock;
   /** 看板里能找得到的那张卡；找不到就是 `undefined`（已归档 / 已删）。 */
@@ -95,11 +97,20 @@ function MergeBlockBanner({
     block: Extract<KanbanMergeBlock, { kind: "uncertain" }>,
     targetState?: RecoverTarget,
   ) => void;
+  /**
+   * 窄屏：按钮放大到可点区域（`min-h-9`），标题允许换行而不是截断。
+   *
+   * 桌面端保持原来的紧凑尺寸与 `truncate`：那一版是既有 DOM，测试与视觉都
+   * 按字符对齐着，不做任何改动。
+   */
+  isMobile?: boolean;
 }) {
-  const buttonClass =
-    "shrink-0 rounded border border-line px-2 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60";
-  const secondaryClass =
-    "shrink-0 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-raised hover:text-fg";
+  const buttonClass = isMobile
+    ? "shrink-0 min-h-9 rounded border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
+    : "shrink-0 rounded border border-line px-2 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60";
+  const secondaryClass = isMobile
+    ? "shrink-0 min-h-9 rounded px-2.5 py-1.5 text-xs text-fg-muted hover:bg-raised hover:text-fg"
+    : "shrink-0 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-raised hover:text-fg";
 
   if (block.kind === "corrupt") {
     return (
@@ -123,7 +134,13 @@ function MergeBlockBanner({
       className="space-y-1 rounded border border-line bg-raised/60 px-2.5 py-2"
     >
       <div className="flex items-baseline justify-between gap-2">
-        <p className="truncate text-xs font-medium text-fg">
+        <p
+          className={
+            isMobile
+              ? "min-w-0 break-words text-xs font-medium text-fg"
+              : "truncate text-xs font-medium text-fg"
+          }
+        >
           合并待确认
           <span className="ml-1.5 font-normal text-fg-muted">
             {card?.title ?? block.cardId}
@@ -184,6 +201,7 @@ export function ProjectKanban({
   call,
   onOpenThread,
   onOpenGuide,
+  isMobile = false,
 }: {
   enabled: boolean;
   /**
@@ -206,6 +224,14 @@ export function ProjectKanban({
    * 按钮——不传就一个按钮都不多出来，免得平白占掉顶栏空间。
    */
   onOpenGuide?: () => void;
+  /**
+   * 窄屏（手机）布局。
+   *
+   * 为 `true` 且板面可用时，整块看板换成单列纵向视图（{@link MobileKanbanView}），
+   * 顶部概览条固定在滚动区之外。桌面端完全不经过这条分支：默认 `false` 时渲染
+   * 的 DOM 与引入本属性之前逐字节一致。
+   */
+  isMobile?: boolean;
 }) {
   // 暂停时不轮询：进程已被停掉，每秒去问只会白刷连接失败。
   const { payload, displayBoard, syncNotice, retrying, retryNow, refresh } =
@@ -403,6 +429,59 @@ export function ProjectKanban({
     mergeBlock !== null && mergeBlock.kind === "uncertain"
       ? cards.find((card) => card.id === mergeBlock.cardId)
       : undefined;
+  /**
+   * 板面可用（能画出来）——与下面那条 `if/else` 链的最后一个 `else` 分支是
+   * 同一个条件。手机端要判断「该不该换单列视图」只能问这一句，所以抽成布尔量，
+   * 而不是在别处再抄一遍分支条件：两处任何一处改了都应该同步，抄写迟早漂移。
+   */
+  const isReadyBoard =
+    !paused &&
+    reason !== "disabled" &&
+    payload !== null &&
+    !(
+      displayBoard === null &&
+      (reason === "starting" ||
+        reason === "busy" ||
+        reason === "not_added" ||
+        payload.state === "unavailable")
+    );
+
+  /**
+   * 板面上方的两条提示（局部错误条 + 合并异常条）。桌面端与手机端都要显示、
+   * 位置都在滚动内容最上面，所以只构造一次由两边共用——避免复制出两份会逐渐
+   * 不一致的 DOM。
+   */
+  const notices = (
+    <>
+      {actionError !== null && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-2 rounded border border-line bg-raised/60 px-2 py-1.5 text-xs text-fg"
+        >
+          <span className="break-all">{actionError}</span>
+          <button
+            type="button"
+            aria-label="关闭错误提示"
+            onClick={() => setActionError(null)}
+            className="shrink-0 rounded px-1 text-fg-muted hover:bg-raised hover:text-fg"
+          >
+            ×
+          </button>
+        </div>
+      )}
+      {mergeBlock !== null && (
+        <MergeBlockBanner
+          block={mergeBlock}
+          card={blockedCard}
+          recovering={recovering}
+          onOpenThread={onOpenThread}
+          onRecover={handleMergeRecover}
+          isMobile={isMobile}
+        />
+      )}
+    </>
+  );
+
   const renderCardActions = (card: KanbanCard) => {
     const pending = pendingCards[card.id];
 
@@ -485,173 +564,167 @@ export function ProjectKanban({
           )}
         </span>
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        {paused || reason === "disabled" ? (
-          // 暂停优先于一切：开关关着时读到的必然是「连不上」，那条底层错误
-          // 会掩盖真正的原因（开关关了），所以这里只讲开关。
-          <div className="max-w-prose space-y-1">
-            <p className="text-sm text-fg">看板已暂停</p>
-            <p className="text-xs text-fg-muted">
-              全局开关已关闭，该项目的看板进程已被停掉。卡片数据仍然保留，
-              在设置里重新打开开关即可恢复。
-            </p>
-          </div>
-        ) : payload === null ? (
-          // 还没读到第一份应答：说「正在读」，不要空白——用户刚点进来。
-          <p className="text-xs text-fg-muted">正在读看板…</p>
-        ) : displayBoard === null && reason === "starting" ? (
-          // 冷启动是正常等待，不是故障：别用「不可用」吓人。
-          <div className="max-w-prose space-y-1">
-            <p className="text-sm text-fg">正在启动看板服务…</p>
-            <p className="text-xs text-fg-muted">
-              服务就绪后会自动刷新，通常只需几秒。
-            </p>
-          </div>
-        ) : displayBoard === null && reason === "busy" ? (
-          <div className="max-w-prose space-y-1">
-            <p className="text-sm text-fg">看板响应较慢</p>
-            <p className="text-xs text-fg-muted">
-              服务正在处理任务，正在自动重试…
-            </p>
-          </div>
-        ) : displayBoard === null && reason === "not_added" ? (
-          <div className="max-w-prose space-y-1">
-            <p className="text-sm text-fg">该项目尚未启用看板</p>
-            <p className="text-xs text-fg-muted">
-              在项目上右键选择「添加看板」即可开始。
-            </p>
-            {/*
-              空态是最需要解释「看板到底怎么用」的时刻：板子是空的，用户手里
-              没有任何卡可以点。入口放在这里，正好接住「我加了但不知道下一步」。
-            */}
-            {onOpenGuide && (
-              <button
-                type="button"
-                onClick={onOpenGuide}
-                className="mt-2 rounded border border-line px-2 py-1 text-xs text-fg hover:bg-raised"
-              >
-                查看看板使用说明
-              </button>
-            )}
-          </div>
-        ) : displayBoard === null && payload.state === "unavailable" ? (
-          // 真故障（或旧后端没有 reason）：给原因、给动作、给诊断。
-          <div className="max-w-prose space-y-2">
-            <div className="space-y-1">
-              <p className="text-sm text-fg">看板暂时不可用</p>
+      {isMobile && isReadyBoard ? (
+        // 手机端：概览条必须固定在滚动区之上（spec §3.1），所以单列视图是
+        // `<section>` 的直接 flex 主体，不套外层 `overflow-y-auto p-4`——否则
+        // 顶部四格概览会跟着列表一起滚走。
+        <MobileKanbanView
+          project={project}
+          columns={columns}
+          pendingCards={pendingCards}
+          mergeBusy={mergeBusy}
+          doneExpanded={doneExpanded}
+          onToggleDoneExpanded={() => setDoneExpanded((prev) => !prev)}
+          onOpenThread={onOpenThread}
+          onMergeRequest={handleMergeRequest}
+          onMergeCancel={handleMergeCancel}
+          topNotices={notices}
+        />
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          {paused || reason === "disabled" ? (
+            // 暂停优先于一切：开关关着时读到的必然是「连不上」，那条底层错误
+            // 会掩盖真正的原因（开关关了），所以这里只讲开关。
+            <div className="max-w-prose space-y-1">
+              <p className="text-sm text-fg">看板已暂停</p>
               <p className="text-xs text-fg-muted">
-                看板进程可能已经退出。可以立即重试，服务就绪后会自动刷新。
+                全局开关已关闭，该项目的看板进程已被停掉。卡片数据仍然保留，
+                在设置里重新打开开关即可恢复。
               </p>
             </div>
-            <button
-              type="button"
-              onClick={retryNow}
-              disabled={retrying}
-              className="rounded border border-line px-2 py-1 text-xs text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
-            >
-              {retrying ? "重试中…" : "立即重试"}
-            </button>
-            <Diagnostics detail={payload.detail} />
-          </div>
-        ) : (
-          // 读到板面就画四列——空队列也画。四列是看板的固定形状，空态只把
-          // 列内换成占位，不让整块区域塌成一行字。
-          <div className="space-y-2">
-            {actionError !== null && (
-              <div
-                role="alert"
-                className="flex items-start justify-between gap-2 rounded border border-line bg-raised/60 px-2 py-1.5 text-xs text-fg"
-              >
-                <span className="break-all">{actionError}</span>
+          ) : payload === null ? (
+            // 还没读到第一份应答：说「正在读」，不要空白——用户刚点进来。
+            <p className="text-xs text-fg-muted">正在读看板…</p>
+          ) : displayBoard === null && reason === "starting" ? (
+            // 冷启动是正常等待，不是故障：别用「不可用」吓人。
+            <div className="max-w-prose space-y-1">
+              <p className="text-sm text-fg">正在启动看板服务…</p>
+              <p className="text-xs text-fg-muted">
+                服务就绪后会自动刷新，通常只需几秒。
+              </p>
+            </div>
+          ) : displayBoard === null && reason === "busy" ? (
+            <div className="max-w-prose space-y-1">
+              <p className="text-sm text-fg">看板响应较慢</p>
+              <p className="text-xs text-fg-muted">
+                服务正在处理任务，正在自动重试…
+              </p>
+            </div>
+          ) : displayBoard === null && reason === "not_added" ? (
+            <div className="max-w-prose space-y-1">
+              <p className="text-sm text-fg">该项目尚未启用看板</p>
+              <p className="text-xs text-fg-muted">
+                在项目上右键选择「添加看板」即可开始。
+              </p>
+              {/*
+                空态是最需要解释「看板到底怎么用」的时刻：板子是空的，用户手里
+                没有任何卡可以点。入口放在这里，正好接住「我加了但不知道下一步」。
+              */}
+              {onOpenGuide && (
                 <button
                   type="button"
-                  aria-label="关闭错误提示"
-                  onClick={() => setActionError(null)}
-                  className="shrink-0 rounded px-1 text-fg-muted hover:bg-raised hover:text-fg"
+                  onClick={onOpenGuide}
+                  className="mt-2 rounded border border-line px-2 py-1 text-xs text-fg hover:bg-raised"
                 >
-                  ×
+                  查看看板使用说明
                 </button>
-              </div>
-            )}
-            {mergeBlock !== null && (
-              <MergeBlockBanner
-                block={mergeBlock}
-                card={blockedCard}
-                recovering={recovering}
-                onOpenThread={onOpenThread}
-                onRecover={handleMergeRecover}
-              />
-            )}
-            <div className="grid grid-cols-4 gap-3">
-              {COLUMN_ORDER.map((column) => {
-                const allCards = columns[column];
-                // 只有「已完成」列折叠：其余三列是活的队列，越少越好，藏起来
-                // 反而误事。列头计数始终给总数，折叠只影响列表里画几张。
-                const isDone = column === "done";
-                const shownCards = isDone
-                  ? visibleDoneCards(allCards, doneExpanded)
-                  : allCards;
-                const hiddenCount = isDone
-                  ? Math.max(0, allCards.length - DONE_COLLAPSED_LIMIT)
-                  : 0;
-                return (
-                  <div
-                    key={column}
-                    className="flex min-h-36 min-w-0 flex-col rounded-md border border-line bg-raised/30 p-2.5"
-                  >
-                    <div className="mb-2 flex items-baseline justify-between text-xs font-medium text-fg-muted">
-                      <span>
-                        {COLUMN_TITLES[column]} ({allCards.length})
-                      </span>
-                    </div>
-                    {allCards.length === 0 ? (
-                      <p className="py-4 text-center text-xs text-fg-muted">暂无任务</p>
-                    ) : (
-                      <>
-                        <ul className="space-y-1.5">
-                          {shownCards.map((card) => (
-                            <li
-                              key={card.id}
-                              className="rounded border border-line bg-surface px-2 py-1.5 text-xs"
-                            >
-                              {/*
-                                标题单独一个按钮：整张卡外面不能是按钮，否则合并 /
-                                取消排队这些按钮会嵌在里面（非法的 <button> 嵌套）。
-                              */}
-                              <button
-                                type="button"
-                                disabled={!card.threadId || !onOpenThread}
-                                onClick={() =>
-                                  card.threadId && onOpenThread?.(card.threadId)
-                                }
-                                className="w-full truncate text-left text-xs hover:underline disabled:cursor-default disabled:no-underline"
-                                title={card.title}
-                              >
-                                {card.title}
-                                {card.stale ? " · 已失联" : ""}
-                              </button>
-                              {renderCardActions(card)}
-                            </li>
-                          ))}
-                        </ul>
-                        {hiddenCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setDoneExpanded((prev) => !prev)}
-                            className="mt-2 w-full rounded border border-line px-2 py-1 text-center text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
-                          >
-                            {doneExpanded ? "收起" : `展开其余 ${hiddenCount} 张`}
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                );
-              })}
+              )}
             </div>
-          </div>
-        )}
-      </div>
+          ) : displayBoard === null && payload.state === "unavailable" ? (
+            // 真故障（或旧后端没有 reason）：给原因、给动作、给诊断。
+            <div className="max-w-prose space-y-2">
+              <div className="space-y-1">
+                <p className="text-sm text-fg">看板暂时不可用</p>
+                <p className="text-xs text-fg-muted">
+                  看板进程可能已经退出。可以立即重试，服务就绪后会自动刷新。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={retryNow}
+                disabled={retrying}
+                className="rounded border border-line px-2 py-1 text-xs text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
+              >
+                {retrying ? "重试中…" : "立即重试"}
+              </button>
+              <Diagnostics detail={payload.detail} />
+            </div>
+          ) : (
+            // 读到板面就画四列——空队列也画。四列是看板的固定形状，空态只把
+            // 列内换成占位，不让整块区域塌成一行字。
+            <div className="space-y-2">
+              {notices}
+              <div className="grid grid-cols-4 gap-3">
+                {COLUMN_ORDER.map((column) => {
+                  const allCards = columns[column];
+                  // 只有「已完成」列折叠：其余三列是活的队列，越少越好，藏起来
+                  // 反而误事。列头计数始终给总数，折叠只影响列表里画几张。
+                  const isDone = column === "done";
+                  const shownCards = isDone
+                    ? visibleDoneCards(allCards, doneExpanded)
+                    : allCards;
+                  const hiddenCount = isDone
+                    ? Math.max(0, allCards.length - DONE_COLLAPSED_LIMIT)
+                    : 0;
+                  return (
+                    <div
+                      key={column}
+                      className="flex min-h-36 min-w-0 flex-col rounded-md border border-line bg-raised/30 p-2.5"
+                    >
+                      <div className="mb-2 flex items-baseline justify-between text-xs font-medium text-fg-muted">
+                        <span>
+                          {COLUMN_TITLES[column]} ({allCards.length})
+                        </span>
+                      </div>
+                      {allCards.length === 0 ? (
+                        <p className="py-4 text-center text-xs text-fg-muted">暂无任务</p>
+                      ) : (
+                        <>
+                          <ul className="space-y-1.5">
+                            {shownCards.map((card) => (
+                              <li
+                                key={card.id}
+                                className="rounded border border-line bg-surface px-2 py-1.5 text-xs"
+                              >
+                                {/*
+                                  标题单独一个按钮：整张卡外面不能是按钮，否则合并 /
+                                  取消排队这些按钮会嵌在里面（非法的 <button> 嵌套）。
+                                */}
+                                <button
+                                  type="button"
+                                  disabled={!card.threadId || !onOpenThread}
+                                  onClick={() =>
+                                    card.threadId && onOpenThread?.(card.threadId)
+                                  }
+                                  className="w-full truncate text-left text-xs hover:underline disabled:cursor-default disabled:no-underline"
+                                  title={card.title}
+                                >
+                                  {card.title}
+                                  {card.stale ? " · 已失联" : ""}
+                                </button>
+                                {renderCardActions(card)}
+                              </li>
+                            ))}
+                          </ul>
+                          {hiddenCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setDoneExpanded((prev) => !prev)}
+                              className="mt-2 w-full rounded border border-line px-2 py-1 text-center text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
+                            >
+                              {doneExpanded ? "收起" : `展开其余 ${hiddenCount} 张`}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

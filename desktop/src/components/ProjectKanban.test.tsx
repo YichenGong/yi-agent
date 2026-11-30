@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectKanban } from "./ProjectKanban";
@@ -779,5 +779,94 @@ describe("ProjectKanban", () => {
     const btn = await screen.findByRole("button", { name: "查看看板使用说明" });
     fireEvent.click(btn);
     expect(onOpenGuide).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ProjectKanban (mobile)", () => {
+  it("isMobile=true 时渲染手机单列视图而非四列网格，标题完整换行且状态可见", async () => {
+    const call = callWith({
+      state: "ok",
+      board: {
+        cards: [
+          {
+            id: "c1",
+            title: "手机端长标题卡片确认不会被截断成两三个字",
+            state: "awaiting_merge",
+            thread_id: "t-1",
+          },
+          { id: "c2", title: "已完成的历史卡", state: "done", thread_id: "t-2" },
+        ],
+      },
+    });
+    const onOpenThread = vi.fn();
+    const { container } = render(
+      <ProjectKanban
+        enabled
+        isMobile
+        project="/proj/a"
+        call={call}
+        onOpenThread={onOpenThread}
+      />,
+    );
+
+    const cardBtn = await screen.findByRole("button", {
+      name: /手机端长标题卡片确认不会被截断成两三个字/,
+    });
+    expect(container.querySelector("[data-mobile-kanban]")).not.toBeNull();
+    expect(cardBtn.className).not.toContain("truncate");
+    expect(screen.getByText("待合并")).toBeTruthy();
+    // 已完成默认折叠
+    expect(screen.queryByText("已完成的历史卡")).toBeNull();
+
+    fireEvent.click(cardBtn);
+    expect(onOpenThread).toHaveBeenCalledWith("t-1");
+  });
+
+  it("isMobile=true 时合并操作与 MergeBlockBanner 均正常工作且标题不截断", async () => {
+    const call = vi.fn().mockImplementation((method: string) => {
+      if (method === "kanban/board") {
+        return Promise.resolve({
+          state: "ok",
+          board: {
+            cards: [
+              {
+                id: "c1",
+                title: "一张需要解锁的长名称卡片",
+                state: "running",
+                thread_id: "t-1",
+              },
+            ],
+            merge_attempt: {
+              phase: "uncertain",
+              card_id: "c1",
+              action_id: "act-1",
+              thread_id: "t-1",
+              reason: "restart interrupted merge",
+            },
+          },
+        });
+      }
+      return Promise.resolve({ status: "ok" });
+    });
+
+    render(<ProjectKanban enabled isMobile project="/proj/a" call={call} />);
+
+    // 卡片列表与顶部提示条会同时显示这张卡的标题，所以先按 role 定位提示条本身。
+    const banner = await screen.findByRole("status");
+    const bannerTitle = within(banner).getByText("一张需要解锁的长名称卡片");
+    const bannerHeading = bannerTitle.closest("p")!;
+    expect(bannerHeading.className).not.toContain("truncate");
+    expect(bannerHeading.className).toContain("min-w-0");
+    expect(bannerHeading.className).toContain("break-words");
+
+    fireEvent.click(screen.getByRole("button", { name: "标为已完成并解锁" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/mergeRecover", {
+        project: "/proj/a",
+        cardId: "c1",
+        actionId: "act-1",
+        targetState: "done",
+      }),
+    );
   });
 });
