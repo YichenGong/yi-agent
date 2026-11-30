@@ -41,6 +41,16 @@ pub use transcript::{
     TRUNCATION_MARKER,
 };
 
+/// User-facing error message returned when a side conversation is requested on
+/// a parent thread that has no inheritable messages yet (brand-new or cleared).
+///
+/// Every empty-history `ParentNotStarted` entry point uses this one string so
+/// the wording cannot drift between the hot path (`SideSourcePublisher`), the
+/// runner and the cold app-server path. Real failures on the same reason — an
+/// unreadable thread file, a bad config, a provider that will not build — keep
+/// their own diagnostics instead of being masked as "the conversation is empty".
+pub const PARENT_NOT_STARTED_MESSAGE: &str = "当前对话还没有内容，请先发送一条消息后再使用旁支";
+
 use std::fmt;
 
 use serde::{Deserialize, Serialize};

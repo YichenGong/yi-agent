@@ -205,7 +205,7 @@ pub fn cold_source_from_loaded(
     if loaded.messages.is_empty() {
         return Err(SideError::new(
             SideErrorReason::ParentNotStarted,
-            "父会话还没有可继承的安全历史",
+            yi_agent_runtime::side_conversation::PARENT_NOT_STARTED_MESSAGE,
         ));
     }
 

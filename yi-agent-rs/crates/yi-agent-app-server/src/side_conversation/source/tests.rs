@@ -210,6 +210,10 @@ async fn side_open_cold_parent_fails_on_an_empty_history() {
         .await
         .expect_err("a side with nothing to inherit must fail");
     assert_eq!(error.reason, SideErrorReason::ParentNotStarted);
+    assert_eq!(
+        error.message,
+        yi_agent_runtime::side_conversation::PARENT_NOT_STARTED_MESSAGE
+    );
 }
 
 #[tokio::test]
