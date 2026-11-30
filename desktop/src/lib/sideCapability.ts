@@ -57,4 +57,17 @@ export class SideCapabilityRegistry {
   get(client: RpcClient): SideCapability | undefined {
     return this.caps.get(client);
   }
+
+  /**
+   * 仅更新已登记连接的 `supported` 位，保留原有的 `canControl`。
+   *
+   * 用于运行中切换 `side_conversation` 实验开关：未握手的 client 不凭空编造
+   * 权限，值未变化时返回 `false` 以便调用方跳过无意义的重渲染。
+   */
+  updateSupported(client: RpcClient, supported: boolean): boolean {
+    const prev = this.caps.get(client);
+    if (prev === undefined || prev.supported === supported) return false;
+    this.caps.set(client, { supported, canControl: prev.canControl });
+    return true;
+  }
 }

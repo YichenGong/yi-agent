@@ -30,7 +30,7 @@ import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import { canRunSlashDuringTurn, SLASH_COMMANDS } from "./lib/slash";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
-import { SideCapabilityRegistry } from "./lib/sideCapability";
+import { parseSideCapability, SideCapabilityRegistry } from "./lib/sideCapability";
 import { describeCloseReason, type SideCommand } from "./lib/sideCommands";
 import { LOCAL_SLOT, type Slot } from "./lib/slots";
 import {
@@ -1248,6 +1248,7 @@ export default function App() {
     (method: string, params?: unknown): Promise<unknown> => {
       const c = clientRef.current;
       if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
+      const isLocalRequest = activeSlotRef.current === LOCAL_SLOT;
       const pending = c.request(method, params ?? {});
       if (method !== "flags/set") return pending;
       const written = (params ?? {}) as { name?: unknown; enabled?: unknown };
@@ -1269,14 +1270,28 @@ export default function App() {
         // 把它关闭了，界面上再挂着就是一个点不动的空壳（点进去只会得到
         // `side_not_found`）。
         //
+        // 旁问开关切换时，用重读 `flags/list` 得到的权威值同步更新当前连接的能力位
+        // 并触发重渲染：开启后立刻能 `/side`（不再误报「当前宿主不支持旁问」），
+        // 关闭后在策略层就拦下 `/side`（不再发出注定 `-32601` 的 `side/open`）。
+        //
+        // 权威值来自 `read("side_conversation")` 而不是 `written.enabled`：宿主可能
+        // 因构建类型硬闸、过期或校验拒绝改写这个值，拿请求参数当结论会显示一个并
+        // 不存在的状态。`updateSupported` 对未登记的 client 返回 `false` 且不凭空
+        // 写入，因此这里不会给一条尚未握手的连接编造权限。
+        //
         // 只处理**本地**槽位：远端项目跑的是另一台机器的二进制，它们的开关由
-        // 那台机器的 `initialize` 决定，本机拨开关不该替它清视图。
-        if (
-          written.name === "side_conversation" &&
-          written.enabled === false &&
-          activeSlotRef.current === LOCAL_SLOT
-        ) {
-          sideSessionRef.current.closeSide("flag");
+        // 那台机器的 `initialize` 决定，本机拨开关不该替它改能力或清视图。
+        // 槽位判定按发起请求时的 `isLocalRequest` 绑定到 `c`，避免异步往返期间
+        // 切到远端槽位后漏掉本地 `c` 的能力位更新；关闭视图则额外确认当前仍在
+        // 本地槽位，避免误关远端旁问。
+        if (written.name === "side_conversation" && isLocalRequest) {
+          const sideEnabled = read("side_conversation");
+          if (sideCapabilityRef.current.updateSupported(c, sideEnabled)) {
+            force((v) => v + 1);
+          }
+          if (!sideEnabled && activeSlotRef.current === LOCAL_SLOT) {
+            sideSessionRef.current.closeSide("flag");
+          }
         }
         // 关掉远端开关时立刻清掉所有远端连接与进程（spec §5.4）。只改
         // `flags.json` 的话，已经连上的 ssh 会一直跑，用户看到的是「开关关了，
@@ -3232,8 +3247,9 @@ export default function App() {
       // raw recovery 是一条独立于常规握手的初始化路径：它同样要让「就绪」按
       // 该 client 的 epoch 走，否则恢复成功后子 agent 仍以为自己不可用。
       const epoch = handshakeEpochFor(client);
+      let initialized: unknown;
       try {
-        await raw("initialize", {});
+        initialized = await raw("initialize", {});
         const win = subWindow.current.current();
         if (win.length > 0) await raw("thread/subscribe", { threadIds: win });
       } catch (e) {
@@ -3242,6 +3258,14 @@ export default function App() {
       }
       // 只有本轮仍是最新时才宣布就绪（`handshakeEpochFor` 已保证是新一轮）。
       if (handshakeEpoch.current.get(client) === epoch) {
+        // 自愈重握手同样要刷新旁支能力位（与常规握手同口径）：app-server 换进程
+        // 后 `side_conversation` 可能已经变了，不刷新的话手机/桌面会拿着旧答案
+        // 继续误报「不支持」或把 `/side` 发给一个已经不认它的宿主。
+        const scope = isRemoteClient()
+          ? (storedRemoteConfig(localStorage)?.scope ?? "control")
+          : "admin";
+        sideCapabilityRef.current.set(client, parseSideCapability(initialized, scope));
+        force((v) => v + 1);
         const source = trace.controller.connectionFor(client, slot);
         if (source !== null) trace.controller.setConnectionReady(source, true);
       }
