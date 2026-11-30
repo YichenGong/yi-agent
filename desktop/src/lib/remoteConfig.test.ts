@@ -5,6 +5,7 @@ import {
   parseRemoteConfig,
   saveRemoteConfig,
   storedRemoteConfig,
+  updateRemoteLanUrls,
   type StorageLike,
 } from "./remoteConfig";
 
@@ -145,5 +146,80 @@ describe("saveRemoteConfig / clearRemoteConfig", () => {
     });
     clearRemoteConfig(s);
     expect(storedRemoteConfig(s)).toBeNull();
+  });
+});
+
+describe("remoteConfig lanUrls", () => {
+  it("parses valid ws/wss lanUrls, filters invalid entries, and deduplicates", () => {
+    const cfg = parseRemoteConfig(
+      JSON.stringify({
+        url: "wss://relay.example.com/ws?session=abc",
+        token: "yia_tok",
+        lanUrls: [
+          "ws://192.168.1.5:19735/ws",
+          "http://bad.example.com",
+          "",
+          42,
+          "ws://192.168.1.5:19735/ws",
+          "wss://10.0.0.2:19735/ws",
+        ],
+      }),
+    );
+    expect(cfg?.lanUrls).toEqual([
+      "ws://192.168.1.5:19735/ws",
+      "wss://10.0.0.2:19735/ws",
+    ]);
+  });
+
+  it("omits lanUrls key when absent or empty to preserve legacy shape", () => {
+    const cfg = parseRemoteConfig(
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "yia_tok" }),
+    );
+    expect(cfg).not.toBeNull();
+    expect("lanUrls" in cfg!).toBe(false);
+  });
+
+  it("updateRemoteLanUrls updates lanUrls while preserving url, token, projects, scope and skips no-op writes", () => {
+    let writes = 0;
+    const map = new Map<string, string>();
+    const storage: StorageLike = {
+      getItem: (k) => map.get(k) ?? null,
+      setItem: (k, v) => {
+        writes += 1;
+        map.set(k, v);
+      },
+      removeItem: (k) => void map.delete(k),
+    };
+    // 无远端配置时 no-op。
+    updateRemoteLanUrls(storage, ["ws://192.168.1.5:19735/ws"]);
+    expect(writes).toBe(0);
+
+    saveRemoteConfig(storage, {
+      url: "wss://relay.example.com/ws?session=abc",
+      token: "yia_tok",
+      projects: [{ profileId: "p1", session: "s1" }],
+      scope: "observe",
+    });
+    writes = 0;
+
+    updateRemoteLanUrls(storage, ["ws://192.168.1.5:19735/ws"]);
+    expect(writes).toBe(1);
+    const loaded = storedRemoteConfig(storage);
+    expect(loaded).toEqual({
+      url: "wss://relay.example.com/ws?session=abc",
+      token: "yia_tok",
+      projects: [{ profileId: "p1", session: "s1" }],
+      scope: "observe",
+      lanUrls: ["ws://192.168.1.5:19735/ws"],
+    });
+
+    // 相同内容不重复写盘。
+    updateRemoteLanUrls(storage, ["ws://192.168.1.5:19735/ws"]);
+    expect(writes).toBe(1);
+
+    // 清空时移除 lanUrls 键。
+    updateRemoteLanUrls(storage, []);
+    expect(writes).toBe(2);
+    expect(storedRemoteConfig(storage)?.lanUrls).toBeUndefined();
   });
 });

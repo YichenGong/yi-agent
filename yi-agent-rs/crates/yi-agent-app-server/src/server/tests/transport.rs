@@ -873,3 +873,33 @@ async fn ping_requires_initialize_and_returns_ok_after_handshake() {
     assert_eq!(after["result"], json!({ "ok": true }));
     h.shutdown().await;
 }
+
+/// 局域网直连通告：只有**非本机**客户端才可能拿到 `lanUrls`，且只在给了局域网
+/// 端口、且当前确实探测到私网地址时才写这一帧字段。本机 stdio 一律不下发——
+/// 桌面本来就直连同一个进程，多一个 `ws://<lan-ip>` 只会让前端去绕一圈回环。
+///
+/// 用闭包注入 discover，钉住「谁决定写、写什么」而不依赖这台机器此刻的真实网卡。
+#[test]
+fn attach_lan_urls_only_for_non_local_clients_with_non_empty_urls() {
+    let mut local_resp = json!({ "protocolVersion": 1 });
+    crate::server::transport::attach_lan_urls(&mut local_resp, true, Some(19735), |_| {
+        vec!["ws://192.168.1.5:19735/ws".to_string()]
+    });
+    assert!(local_resp.get("lanUrls").is_none());
+
+    let mut ws_resp = json!({ "protocolVersion": 1 });
+    crate::server::transport::attach_lan_urls(&mut ws_resp, false, Some(19735), |p| {
+        vec![format!("ws://192.168.1.5:{p}/ws")]
+    });
+    assert_eq!(ws_resp["lanUrls"], json!(["ws://192.168.1.5:19735/ws"]));
+
+    let mut empty_resp = json!({ "protocolVersion": 1 });
+    crate::server::transport::attach_lan_urls(&mut empty_resp, false, Some(19735), |_| vec![]);
+    assert!(empty_resp.get("lanUrls").is_none());
+
+    let mut none_port_resp = json!({ "protocolVersion": 1 });
+    crate::server::transport::attach_lan_urls(&mut none_port_resp, false, None, |_| {
+        vec!["ws://192.168.1.5:19735/ws".to_string()]
+    });
+    assert!(none_port_resp.get("lanUrls").is_none());
+}

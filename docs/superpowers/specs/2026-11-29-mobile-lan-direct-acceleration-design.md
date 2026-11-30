@@ -54,7 +54,7 @@
    - 仅当 `0.0.0.0:0` 也失败时才向上返回错误。
 3. 在 `serve_stdio_with_relay_and_binding` 中用 `bind_lan_ws_listener(DEFAULT_LAN_WS_PORT).await?` 替代原来的 `TcpListener::bind("127.0.0.1:0").await?`。
 4. **中继桥地址修正**：原来 `scoped.rs:446` 用 `format!("ws://{addr}/ws")` 拼本机地址。当 `listener` 绑定 `0.0.0.0:<port>` 时，`addr.ip()` 为 `0.0.0.0`，不能直接作为连接目标；必须显式构造 `format!("ws://127.0.0.1:{}/ws", addr.port())` 给 `yi_agent_relay::run_client` 使用。
-5. **安全边界**：`attach_ws_frontend` 已强制每个入站连接通过 `PairingState::authenticate`（`DeviceStore` SHA-256 哈希校验），无 token 或无效 token 一律 `4401` 拒绝；绑定 `0.0.0.0` 不开放任何未认证能力。
+5. **安全边界**：`attach_ws_frontend` 对每个入站连接强制认证——带 token 的走 `PairingState::authenticate`（`DeviceStore` SHA-256 哈希校验），无 token 或无效 token 一律 `4401` 拒绝。唯一例外是首次配对的带外兑换：`?pair=<code>` 分支在 token 校验**之前**执行（`ws.rs` `handle_ws`），即未持有 token 的局域网主机可尝试提交配对码。绑定 `0.0.0.0` 因此把该兑换端点从「仅回环可达」扩大到「整个局域网可达」。安全依据是码本身的强度而非网络位置：码为 8 位、32 符号字母表（约 `32^8 ≈ 1.1e12` 种）、`PAIR_CODE_TTL = 300s`（`pairing.rs`）、且兑换成功即从磁盘移除（单次有效），局域网速率下暴力枚举不可行；无效码一律按 `4401` 关闭、不泄露码是否存在。如需进一步收紧，可在 `redeem` 入口加每 IP 失败计数限流（本计划不实现，作为可选加固记于此）。
 
 ### 3.2 动态局域网地址发现（零新增依赖）
 

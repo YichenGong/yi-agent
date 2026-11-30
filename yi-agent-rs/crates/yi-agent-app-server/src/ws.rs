@@ -169,6 +169,16 @@ where
     // 仍在此解析,供主循环的常驻登记 RPC 使用。
     let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
 
+    // 局域网直连地址：监听在非环回地址上才通告 `lanUrls`（`app-server --listen
+    // ws://0.0.0.0:<port>` 是真实的纯 ws 生产入口）。取 `!is_loopback()` 也正好让
+    // 本函数作为测试接缝时恒为 `None`——所有测试调用方都绑 `127.0.0.1:0`。
+    // listener 随后被 move 进 `attach_ws_frontend`,故先取地址。
+    let lan_ws_port = listener
+        .local_addr()
+        .ok()
+        .filter(|addr| !addr.ip().is_loopback())
+        .map(|addr| addr.port());
+
     let serve_hub = Arc::clone(&hub);
     // 主循环用克隆出的 config(抽取后 router 不再需要 cfg)。
     let serve_cfg = cfg.clone();
@@ -223,6 +233,9 @@ where
             // 纯 ws 入口没有 `--relay`:它是「别人连进来」的入口,不是中继客户
             // 端。手机端清单里的 session 一律为 null,与事实相符。
             None,
+            // 局域网直连地址:监听在非环回地址上（`--listen ws://0.0.0.0:<port>`）
+            // 时通告,测试接缝的 `127.0.0.1:0` 恒为 `None`。
+            lan_ws_port,
         )
         .await
     });

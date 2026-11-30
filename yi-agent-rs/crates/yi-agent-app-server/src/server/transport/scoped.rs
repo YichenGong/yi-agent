@@ -184,7 +184,10 @@ where
     migrate_legacy_model_keys_on_startup();
     // 与 `run` 一致:启动期把旧登记表导入通用常驻登记(一次性、幂等)。
     migrate_legacy_resident_requests_on_startup(&resident_dir);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    // 监听 `0.0.0.0`：同一个前端既服务中继桥的环回连接，也服务同局域网手机的
+    // 直连。准入不变——每条入站连接照样过 `PairingState::authenticate`。
+    let listener =
+        crate::lan_direct::bind_lan_ws_listener(crate::lan_direct::DEFAULT_LAN_WS_PORT).await?;
     serve_scoped_core(
         reader,
         writer,
@@ -418,10 +421,16 @@ where
     };
     let mut frontend: Option<tokio::task::JoinHandle<anyhow::Result<()>>> = None;
     let mut relay_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>> = None;
+    // 只有监听在非环回地址上时才有「同局域网可直连」这回事；纯环回监听（测试、
+    // 旧的 stdio-only 路径）保持 `None`，`initialize` 因此不下发 `lanUrls`。
+    let mut lan_ws_port: Option<u16> = None;
     if let Some(listener) = listener {
-        // 环回监听地址:中继客户端要用它拼本地 ws URL。listener 随后被 move 进
-        // 前端,故先取地址。
+        // 监听地址:中继客户端要用它的**端口**拼本地 ws URL。listener 随后被 move
+        // 进前端,故先取地址。
         let addr = listener.local_addr()?;
+        if !addr.ip().is_loopback() {
+            lan_ws_port = Some(addr.port());
+        }
         // 每进程一张「设备 id → ws ClientId」表。本进程只会有一条 ws 前端(stdio
         // 或纯 ws 二选一),故与 `serve_ws_inner` 一样经进程级句柄安装即可。
         let device_clients = install_device_registry(Arc::new(StdMutex::new(HashMap::new())));
@@ -442,8 +451,10 @@ where
             let (relay_base, session) = parse_relay_url(relay_url)?;
             let relay = url::Url::parse(&relay_base)
                 .map_err(|e| anyhow::anyhow!("invalid relay url `{relay_base}`: {e}"))?;
-            let app_server_ws =
-                url::Url::parse(&format!("ws://{addr}/ws")).expect("loopback ws url");
+            // 监听在 `0.0.0.0:<port>` 时 `addr.ip()` 是未指定地址，不能作为连接
+            // 目标；本机中继桥一律拨 `127.0.0.1:<port>`。
+            let app_server_ws = url::Url::parse(&format!("ws://127.0.0.1:{}/ws", addr.port()))
+                .expect("loopback ws url");
             // 本机中继桥的凭据:与桌面共用同一个 `pairing`,取一枚 Control 设备
             // (等价于本机走一次正常配对),交中继客户端带进 `?token=`。**不**把环回
             // ws 改成免认证——那会削弱「准入即认证」。该取法按名字幂等:同名已铸过
@@ -479,6 +490,7 @@ where
         client_initialized,
         stdio_eof_rx.take(),
         relay_url_for_targets,
+        lan_ws_port,
     )
     .await;
     // `serve` 返回(EOF 或传输错误)后主循环不再产出帧。摘除 `local` 客户端会
