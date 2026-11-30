@@ -184,12 +184,27 @@ fi
 #     'http://10.9.0.31:8838/' failed with status code '403'"，npm 与
 #     Homebrew 随之 skipped。守护进程的 plist 在 /Library/LaunchDaemons 下、
 #     改它要 root，仓库只能在自己的 workflow 里覆盖，所以这条不变量必须钉死。
+#
+#     只允许小写两把，且**禁止**再出现大写 HTTP_PROXY/HTTPS_PROXY：
+#     大小写同名键共存会让 GitHub 把整个 workflow 判成无效，症状是 run 名
+#     退化成 `.github/workflows/release.yml`、jobs 列表 total_count=0，
+#     连 runner 都派不出去（v0.1.19 的 17a397e0 实测）。
 PROXY_CLEARED="$(printf '%s\n' "$config" \
-  | grep -cE '^[[:space:]]+(http_proxy|https_proxy|HTTP_PROXY|HTTPS_PROXY):[[:space:]]*(""|'"''"')' )"
-if [ "$PROXY_CLEARED" -ge 4 ]; then
-  ok "job env clears http(s) proxy so asset upload bypasses the dead corporate proxy"
+  | grep -cE '^[[:space:]]+(http_proxy|https_proxy):[[:space:]]*(""|'"''"')' )"
+if [ "$PROXY_CLEARED" -eq 2 ]; then
+  ok "job env clears http_proxy/https_proxy so asset upload bypasses the dead corporate proxy"
 else
-  bad "job env must clear http_proxy/https_proxy/HTTP_PROXY/HTTPS_PROXY (found $PROXY_CLEARED of 4)"
+  bad "job env must clear exactly http_proxy and https_proxy (found $PROXY_CLEARED of 2)"
+fi
+
+# 11a) 大写形式不得出现。大小写重复键会让 GitHub 判 workflow 无效（0 jobs）。
+PROXY_UPPER="$(printf '%s\n' "$config" \
+  | grep -cE '^[[:space:]]+(HTTP_PROXY|HTTPS_PROXY):' )"
+if [ "$PROXY_UPPER" -eq 0 ]; then
+  ok "job env has no uppercase HTTP_PROXY/HTTPS_PROXY (case-duplicate keys invalidate the workflow)"
+else
+  bad "job env must not define HTTP_PROXY/HTTPS_PROXY alongside http_proxy/https_proxy (GitHub rejects the workflow, 0 jobs)"
+  printf '%s\n' "$config" | grep -nE '^[[:space:]]+(HTTP_PROXY|HTTPS_PROXY):' | sed 's/^/       /'
 fi
 
 # 12) 重新引入任何指向该代理的 URL 都该被看见。
