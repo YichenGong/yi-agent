@@ -904,36 +904,36 @@ mod tests {
     fn switch_read_reports_the_value_and_which_layer_set_it() {
         let workdir = tempfile::tempdir().unwrap();
         let state = state_dir(workdir.path());
-        // 两层都没设 -> 默认关闭，来源是 default。
+        // 两层都没设 -> 默认开启（看板已转正），来源是 default。
         let result = dispatch_with_global(&state, None, "switch.read", &json!({})).unwrap();
-        assert_eq!(result["on"], false);
+        assert_eq!(result["on"], true);
         assert_eq!(result["source"], "default");
 
-        // 只有全局层 -> 来源是 global。
+        // 只有全局层、且显式关掉 -> 来源是 global，值以全局层为准。
         let result = dispatch_with_global(
             &state,
-            Some(SwitchValue::Enabled),
+            Some(SwitchValue::Disabled),
             "switch.read",
             &json!({}),
         )
         .unwrap();
-        assert_eq!(result["on"], true);
+        assert_eq!(result["on"], false);
         assert_eq!(result["source"], "global");
 
         // 项目层压过全局层 -> 来源是 project。
         write_layer(
             &yi_agent_kanban_core::layout::project_preferences_path(&state),
-            SwitchValue::Disabled,
+            SwitchValue::Enabled,
         )
         .unwrap();
         let result = dispatch_with_global(
             &state,
-            Some(SwitchValue::Enabled),
+            Some(SwitchValue::Disabled),
             "switch.read",
             &json!({}),
         )
         .unwrap();
-        assert_eq!(result["on"], false);
+        assert_eq!(result["on"], true);
         assert_eq!(result["source"], "project");
     }
 
@@ -1369,15 +1369,11 @@ mod tests {
             chrono::Local::now(),
         );
         crate::persist::save_board(&state.join("board.json"), &board).unwrap();
-        // 派发路径会先看开关；注入的 home 不回退真实环境，所以必须显式打开，
-        // 否则这条端到端契约测试只会拿到 `{"action": null}`。
+        // 派发路径会先看开关；看板已转正，两层偏好都没写时默认开启，所以这里
+        // 不必再写任何开关文件。隔离的 home 仍然必要：lease 与全局层都落在那里，
+        // 绝不读开发机的真实环境。
         let home = project.join("home");
         std::fs::create_dir_all(home.join(".yi-agent")).unwrap();
-        std::fs::write(
-            home.join(".yi-agent").join("flags.json"),
-            r#"{"version":1,"flags":{"superpowers_kanban":true}}"#,
-        )
-        .unwrap();
         crate::service::BoardService::new(state, project.to_path_buf(), Some(home))
     }
 

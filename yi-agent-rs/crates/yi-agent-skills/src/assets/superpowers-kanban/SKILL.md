@@ -109,9 +109,9 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 | `yi-agent kanban archive <id>｜--all-terminal` | 归档（隐藏，保留） | 想让卡从看板上消失 |
 | `yi-agent kanban purge <id>｜--all-archived` | 真删（**仅限已归档**） | 连记录也不要了 |
 | `yi-agent kanban list [--all]` | 查队列与状态 | 用户问"队列里有什么/跑到哪了" |
-| `yi-agent kanban on` / `yi-agent kanban off` | 写**项目层**推进开关 | 开始/停止推进队列 |
+| `yi-agent kanban on` / `yi-agent kanban off` | 写**项目层**推进开关（默认开启，只在需要时暂停/恢复） | 暂停或恢复本项目推进队列 |
 | `yi-agent kanban workdir` | 报告状态目录对应的项目根 | 不确定 `--state-dir` 指向哪 |
-| `yi-agent kanban manifest` | 打印本插件的 supervisor 清单 | 宿主 `plugin/install` 用；**不要**手调 |
+| `yi-agent kanban manifest` | 打印本插件的 supervisor 清单 | 监督器刷新过期清单时用；**不要**手调 |
 | `yi-agent kanban run` | 推进循环 | 由监督器拉起；**不要**手调 |
 
 ## 触发时机
@@ -383,18 +383,25 @@ yi-agent kanban list --all  # 连归档卡一起列（行尾标 [archived]）
 - 进入 `Done`/`Failed`/`Cancelled` 的卡超过宽限期（`archive_grace_hours`，默认 24h）
   会自动归档；`needs_you` / `awaiting_merge` 永不自动归档。
 
-### 5. 开关
+### 5. 开关：默认开启，`off` 只用于暂停
 
-看板的推进由开关控制（项目层覆盖全局层，默认关闭）：
+看板从 2026-11-30 起是**默认功能**，不再是实验开关：正式版与开发版一样可用，
+推进**默认开启**，不需要先"打开"。`on`/`off` 只用来在某一层显式暂停或恢复：
 
 ```bash
-yi-agent kanban on      # 开始推进队列
-yi-agent kanban off     # 停止推进（已在跑的会话不会被取消）
+yi-agent kanban off     # 暂停本项目的队列推进（已在跑的会话不会被取消）
+yi-agent kanban on      # 恢复推进（回到默认的开启态）
 ```
 
-`on`/`off` 只写**项目层**（`<项目根>/.yi-agent/preferences.json`），打印
-`superpowers_kanban = true`、写入路径与 `now enabled|disabled`。
-想改全局开关请让用户自己改 `~/.yi-agent/preferences.json`，不要代劳。
+- **两层解析，默认开启**：项目层 `<项目根>/.yi-agent/preferences.json` 覆盖全局层
+  `~/.yi-agent/preferences.json`；**两层都没有这个键时视为开启**。不再有宿主
+  `flags.json` 或 `build_kind == "dev"` 这一层门控。
+- `on`/`off` 只写**项目层**，打印 `superpowers_kanban = true|false`、写入路径与
+  `now enabled|disabled`。想改全局层请让用户自己改 `~/.yi-agent/preferences.json`，
+  不要代劳。
+- 暂停只停**派发**：观测与 tick 计数照常推进，卡片数据原样保留；恢复后队列接着跑。
+- 项目没被添加过（缺 `<项目根>/.yi-agent/superpowers-kanban/added.json`）时，
+  开关是开是关都没有看板可推进——装不装看板由每个项目自己决定（见下条）。
 
 ## 6. 与其他 skill 的冲突：谁执行 merge
 
@@ -433,7 +440,7 @@ yi-agent kanban off     # 停止推进（已在跑的会话不会被取消）
 | `等待恢复` / 卡转 `needs_you` 且 detail 提到 `could not be resumed` | 原开发会话无法冷恢复（开发树被删、日志损坏、锁被占） | 让用户按 INSTALL 的「人工恢复」处理；**不要**另开一张卡或新开会话重跑 |
 | `denied: …` | 名额准入拒绝 | 原样转述原因，不要绕过 |
 | `illegal transition: <A> -> <B>` | `archive`/`purge` 的前提不满足 | 按 §4 的顺序处理（先归档再 purge） |
-| `list` 长时间只有 `pending` | 插件进程没跑，或开关是关的 | 先用 `on` 打开开关；仍不动则查插件是否在运行 |
+| `list` 长时间只有 `pending` | 插件进程没跑，或本项目被暂停 | 先 `list` 确认项目已添加；是暂停就用 `on` 恢复；仍不动则查 daemon 是否在运行 |
 | `YI_AGENT_PLUGIN_BINDING is not set` / `malformed` | 受管上下文残缺 | 原样报给用户；不要自己补环境变量猜项目 |
 | `launch_blocked` 非空 / `dependencies` 里有缺项 | 上游 skill 缺失或同名冲突 | 报出缺什么、冲突路径；装齐后让用户确认再推进 |
 | `status: unknown` | 写入结果未知（进程中断等） | 用同一 `request_id` 查一次；不要直接重发 |
@@ -462,8 +469,9 @@ skill 要手工复制**。所谓"安装"只剩每个项目添加一次（写 sup
 
 - **新装**：宿主对该项目执行添加（`kanban/add`）时，app-server 在进程内
   生成并落盘监督清单（`ensure_supervisor_manifest`，不再 shell 调
-  `yi-agent kanban manifest`），同时打开开关；daemon 按日历 `interval_secs`
-  对账（默认 10s），新装无需重启。
+  `yi-agent kanban manifest`），并写下 `added.json`。清单带 `"always_on": true`，
+  监督器无条件拉起 daemon（不受 `flags.json` 与构建类型影响）；推进默认开启，
+  该项目从此按日历 `interval_secs` 对账（默认 10s），新装无需重启。
 - **升级**：换掉 `yi-agent` 之后，已经在跑的 `yi-agent kanban run` 进程仍持有
   **旧 inode**，会继续用旧代码——表现为投递被静默拒绝、卡片不出现。必须让 `run`
   退出一次（`pkill -f "yi-agent kanban run"`，监督器会拉起新进程），再核对 inode 一致。
@@ -475,6 +483,14 @@ skill 要手工复制**。所谓"安装"只剩每个项目添加一次（写 sup
 
 ## 卸载
 
-看板是可卸载的，但只剩**一个项目级动作**：删掉该项目的 supervisor 清单并关掉开关
-（`INSTALL.md` 的卸载章节）。CLI 与 skill 是 `yi-agent` 的一部分，随宿主存在，不单独
+看板是可卸载的，但只剩**一个项目级动作**，两条路后果不同，别混着说：
+
+- 界面「移除看板」/ `kanban/remove`：删清单，**同时**删掉 `added.json` 里的
+  「已添加」记录（侧栏那个项目从此算没装过），`board.json` 卡片数据保留。
+- 手工 `rm -f` 清单（`INSTALL.md` 的卸载章节）：daemon 随清单消失而停，
+  `added.json` 与看板数据都留着——下一个人看到的是「装了但没跑」。
+
+不想让项目继续推进、但又要保留卡片与「已添加」状态，在项目根里跑
+`yi-agent kanban off`（只写项目 `preferences.json`，停派活不停入口），那不是卸载。
+CLI 与 skill 是 `yi-agent` 的一部分，随宿主存在，不单独
 卸载，也不该手工删系统 skill 目录里的副本——下次启动它会再被释放回来。

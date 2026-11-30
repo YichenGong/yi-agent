@@ -30,10 +30,7 @@ use yi_agent_kanban_core::layout::{
     global_preferences_path, project_preferences_path, project_root,
 };
 use yi_agent_kanban_core::promotion::validate_promotion;
-use yi_agent_kanban_core::switch::{
-    BoardSwitch, SWITCH_KEY, SwitchValue, host_flags_path, read_host_flag, read_layer, resolve,
-    write_layer,
-};
+use yi_agent_kanban_core::switch::{BoardSwitch, SwitchValue, read_layer, resolve, write_layer};
 
 /// `merge-finish --recover` 的三个参数。
 ///
@@ -663,22 +660,19 @@ where
 
 /// Reads the preference layers and resolves the switch.
 ///
-/// 解析顺序：项目层 → 全局偏好层 → **宿主 `flags.json`**。前两层都没写时才落到
-/// 宿主开关，因此「用户在实验功能页拨开 `superpowers_kanban`」就足以让看板开始
-/// 干活，而某个项目仍可以用 `preferences.json` 单独关掉自己。
+/// 解析顺序：项目层 → 全局偏好层。看板已转正为默认功能，不再有宿主
+/// `flags.json` 这一层；两层都没写时**默认开启**，某个项目仍可以用
+/// `preferences.json` 单独关掉自己（`yi-agent kanban off`）。
 ///
-/// Missing or broken files fall back to the next layer; 全部缺失 → disabled
-/// （保守默认）。
+/// Missing or broken files fall back to the next layer; 全部缺失 → enabled
+/// （默认功能）。
 ///
 /// The project layer sits beside the state directory, not inside it:
 /// `<state_dir>/../preferences.json`, i.e. `<workdir>/.yi-agent/preferences.json`.
 fn board_switch(state_dir: &std::path::Path) -> BoardSwitch {
     let global = global_preferences_path().as_deref().and_then(read_layer);
     let project = read_layer(&project_preferences_path(state_dir));
-    let host = host_flags_path()
-        .as_deref()
-        .and_then(|path| read_host_flag(path, SWITCH_KEY));
-    resolve(global.or(host), project)
+    resolve(global, project)
 }
 
 /// 本插件在 supervisor 清单里的名字。也是 `plugin/query` 用它拨 socket 的名字。
@@ -714,13 +708,21 @@ fn manifest_json(command: &std::path::Path) -> serde_json::Value {
             "{workdir}"
         ],
         "switch_key": "superpowers_kanban",
-        // 关掉 = 完全停掉，包括调度：留着进程只会让它空转轮询，而"关掉"
-        // 在用户眼里就不该还有东西在跑。
+        // 看板已转正：无论构建类型与 `flags.json` 如何，监督器都该把它拉起来。
+        // 这条与 `switch_key` 并存：`always_on` 决定进程起不起，`switch_key`
+        // 对应的偏好仍决定派不派活（用户可以 `yi-agent kanban off` 只暂停推进）。
+        "always_on": true,
+        // 关掉 = 派活停下，不是进程停止。
         //
-        // 这不是单向门：重新打开走设置页的 `flags/set`，那条路是 app-server
-        // 直接写 `flags.json`，不经过本进程。旧注释担心"停掉就没人能拨回来"，
-        // 那时开关靠插件自己写 `preferences.json` 才成立；全局层换了来源之后
-        // 这个前提已经不存在。
+        // `always_on: true` 让监督器不管构建类型与 `flags.json` 都把这个 daemon
+        // 拉起来；用户暂停走项目层 `preferences.json`（`yi-agent kanban off`），
+        // 进程自己读它、sleep 后 continue，观测与 tick 照常，已在跑的会话不被
+        // 取消。因此这里的 `stop_when_disabled` 对看板实际不可达（`always_on`
+        // 的清单压根不走那一支），留 `true` 只是让字段对未来的非 `always_on`
+        // 清单保持默认语义。
+        //
+        // 这不是单向门：偏好写在 `preferences.json`，`yi-agent kanban on|off` 与
+        // 插件都能改，不需要 daemon 在场。
         "stop_when_disabled": true,
         // 宿主只通过这个通用字段发现「该问哪个插件下一步动作」。
         "session_driver": true,
@@ -3172,12 +3174,23 @@ mod tests {
             Some(true),
             "the manifest must drive sessions, or cards silently stop being dispatched"
         );
+        // 注意这条**不是**「关掉就杀进程」：看板带 `always_on: true`，监督器压根
+        // 不会走 `stop_when_disabled` 那一支；暂停由 daemon 自己读项目层
+        // `preferences.json` 后 sleep-continue 实现（观测与 tick 照常）。字段留
+        // `true` 只是把默认语义写清楚，给未来的非 `always_on` 清单看。
         assert_eq!(
             described
                 .get("stop_when_disabled")
                 .and_then(|v| v.as_bool()),
             Some(true),
-            "switching off must actually stop the daemon, not leave it spinning"
+            "keep the field's default semantics explicit; it is unreachable for this \
+             always_on manifest, whose pause is handled inside the daemon"
+        );
+        assert_eq!(
+            described.get("always_on").and_then(|v| v.as_bool()),
+            Some(true),
+            "the board is a default feature; the supervisor must start it regardless \
+             of build kind or flags.json"
         );
 
         assert_eq!(

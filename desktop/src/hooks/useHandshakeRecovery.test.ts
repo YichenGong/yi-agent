@@ -176,7 +176,6 @@ function harness(
     setBuildKind: () => {},
     setLeadAgentEnabled: () => {},
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
-    setKanbanEnabled: (v: boolean) => events.push(`kanban:${v}`),
     watchmanTouchedRef: { current: true },
     islandTouchedRef: { current: options.islandTouched ?? false },
     setWatchmanEnabled: () => {},
@@ -244,21 +243,28 @@ afterEach(() => {
 });
 
 describe("握手与轨迹就绪的顺序", () => {
-  it("开关在握手时读一次，看板开关按 fail-closed 回灌", async () => {
-    const { handshake, events } = harness({
+  it("看板已转正：握手照常读 flags/list，但不再消费 superpowers_kanban", async () => {
+    // 看板已毕业成默认功能：`flags/list` 仍为组长开关读一次（这条不能丢），
+    // 但其中残留的 `superpowers_kanban` 一律不看——夹具只回答握手真正读到的
+    // 数据，因此「多读一次看板状态」会以多余事件暴露，而不是静默通过。
+    const { handshake, events, requests } = harness({
       flags: [
         { name: "lead_agent", enabled: true },
         { name: "superpowers_kanban", enabled: true },
       ],
     });
     await handshake();
-    expect(events).toContain("kanban:true");
+    // 组长那条读取路径必须还在。
+    expect(requests.filter((m) => m === "flags/list")).toHaveLength(1);
+    // 看板派发已整条移除：即便 flags 里带着旧键，也一条看板事件都不该出现。
+    expect(events.filter((e) => e.startsWith("kanban:"))).toEqual([]);
   });
 
-  it("读不到 flags 时看板开关按关处理", async () => {
-    const { handshake, events } = harness();
+  it("读不到 flags 时也不派发看板开关状态", async () => {
+    const { handshake, events, requests } = harness();
     await handshake();
-    expect(events).toContain("kanban:false");
+    expect(requests.filter((m) => m === "flags/list")).toHaveLength(1);
+    expect(events.filter((e) => e.startsWith("kanban:"))).toEqual([]);
   });
 
   it("从 ui/settings/read 采纳灵动岛开关，缺省关", async () => {

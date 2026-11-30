@@ -43,11 +43,18 @@ pub struct SupervisorManifest {
     /// only channel able to turn the switch back on ("a one-way door"). That
     /// assumed the host only ever flipped switches **through the plugin**.
     ///
-    /// It no longer holds. The switch now lives in `~/.yi-agent/flags.json`
-    /// and is written by the host itself (`flags/set`), which needs no running
-    /// plugin. So a plugin may -- and, when its whole point is to stop, should
-    /// -- set `true`. Set `false` only when the process genuinely must outlive
-    /// its own switch, and say why in a comment.
+    /// It no longer holds, for either kind of switch. A `flags.json` switch is
+    /// written by the host itself (`flags/set`), which needs no running plugin.
+    /// A project-level `preferences.json` switch is written by
+    /// `yi-agent kanban on|off` (or by the plugin) and is likewise readable
+    /// without the process being up. So a plugin may -- and, when its whole
+    /// point is to stop, should -- set `true`. Set `false` only when the
+    /// process genuinely must outlive its own switch, and say why in a comment.
+    ///
+    /// Note the ordering with [`Self::always_on`]: `always_on` decides whether
+    /// the supervisor *starts* this process at all, and an `always_on` manifest
+    /// never reaches the `stop_when_disabled` branch. Keeping the process alive
+    /// across a pause is then the job of the process itself, not of this flag.
     pub stop_when_disabled: bool,
     /// Socket this process can be queried on, if it serves one. Generic: the
     /// field names no plugin and the daemon attaches no meaning to the answers.
@@ -62,6 +69,9 @@ pub struct SupervisorManifest {
     /// The default is enforced where the JSON is actually read, on
     /// [`RawManifest::session_driver`]; this struct is not itself a serde type.
     pub session_driver: bool,
+    /// 是否无条件启用，不依赖 `flags.json` 与 `build_kind == "dev"`。
+    /// 默认 `false`，只有已转正为默认功能的内建组件才设为 `true`。
+    pub always_on: bool,
 }
 
 const DEFAULT_BACKOFF_MS: u64 = 1000;
@@ -87,6 +97,8 @@ struct RawManifest {
     query_socket: Option<String>,
     #[serde(default)]
     session_driver: bool,
+    #[serde(default)]
+    always_on: bool,
 }
 
 impl SupervisorManifest {
@@ -111,6 +123,7 @@ impl SupervisorManifest {
             stop_when_disabled: raw.stop_when_disabled,
             query_socket: raw.query_socket,
             session_driver: raw.session_driver,
+            always_on: raw.always_on,
         })
     }
 
@@ -254,6 +267,18 @@ mod tests {
             manifest.stop_when_disabled,
             "没有该字段的旧清单必须仍按「关即停」处理"
         );
+    }
+
+    #[test]
+    fn always_on_defaults_to_false_and_can_be_opted_in() {
+        let default_json = r#"{"name":"m","command":"c","args":[],"switch_key":"k"}"#;
+        let parsed = SupervisorManifest::parse(default_json).unwrap();
+        assert!(!parsed.always_on, "always_on must default to false");
+
+        let opt_in_json =
+            r#"{"name":"m","command":"c","args":[],"switch_key":"k","always_on":true}"#;
+        let parsed = SupervisorManifest::parse(opt_in_json).unwrap();
+        assert!(parsed.always_on);
     }
 
     #[test]

@@ -141,8 +141,6 @@ export interface HandshakeRecoveryDeps {
    * 主题/值守同一趟 read 就能拿到，不再多发一次 `flags/list`。
    */
   setIslandEnabled: (v: boolean) => void;
-  /** 看板开关（`flags/list` 里的 `superpowers_kanban`）。同口径 fail-closed。 */
-  setKanbanEnabled: (v: boolean) => void;
   /** 用户是否已拨过后台值守开关；拨过就不再被迟到的 read 覆盖。 */
   watchmanTouchedRef: React.MutableRefObject<boolean>;
   /**
@@ -245,7 +243,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setBuildKind,
     setLeadAgentEnabled,
     setIslandEnabled,
-    setKanbanEnabled,
     watchmanTouchedRef,
     islandTouchedRef,
     setWatchmanEnabled,
@@ -393,13 +390,17 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         }
       });
 
-      // 组长开关与看板开关：与 `build/info` 同一时机读一次。失败按关处理
-      // （fail-closed），与 Rust 侧 `is_lead_agent_enabled(None)` 同一口径。
-      // 局部量而不是直接读 state：`setLeadAgentEnabled` 要下一次渲染才生效，
-      // 而本函数后面的补建循环就在**这一轮**里跑，读 state 拿到的还是 `null`。
+      // 组长开关：与 `build/info` 同一时机读一次。失败按关处理（fail-closed），
+      // 与 Rust 侧 `is_lead_agent_enabled(None)` 同一口径。局部量而不是直接读
+      // state：`setLeadAgentEnabled` 要下一次渲染才生效，而本函数后面的补建循环
+      // 就在**这一轮**里跑，读 state 拿到的还是 `null`。
       //
-      // 灵动岛**不在这里**读：它已经从实验开关毕业成 `preferences.json` 里的
-      // 普通偏好，随下面 `ui/settings/read` 一起回来。
+      // 灵动岛与看板**都不在这里**读：
+      // - 灵动岛已从实验开关毕业成 `preferences.json` 里的普通偏好，随下面
+      //   `ui/settings/read` 一起回来。
+      // - 看板已转正为默认功能，不再经 `flags/list` 门控：入口对 release 与 dev
+      //   一律可见，故握手不再消费 `superpowers_kanban`（老宿主磁盘上即便还留着
+      //   这个键也不看）。
       let leadOn = false;
       const flagsP = timed("flags/list", async () => {
         try {
@@ -409,16 +410,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           if (isStale()) return;
           const rows = flags.flags ?? [];
           leadOn = rows.find((f) => f.name === "lead_agent")?.enabled === true;
-          const kanbanOn =
-            rows.find((f) => f.name === "superpowers_kanban")?.enabled === true;
           setLeadAgentEnabled(leadOn);
-          setKanbanEnabled(kanbanOn);
         } catch {
           if (isStale()) return;
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
           setLeadAgentEnabled(false);
-          setKanbanEnabled(false);
         }
       });
 

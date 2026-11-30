@@ -177,7 +177,6 @@ export function ThreadSidebar({
   onAddKanban,
   onRemoveKanban,
   activeKanbanProject = null,
-  kanbanPaused = false,
   onOpenSettings,
   onLinkFolder,
   onUnlinkFolder,
@@ -249,15 +248,6 @@ export function ThreadSidebar({
    * 一眼可辨：主区域整页换成看板之后，侧栏是唯一的定位参照。
    */
   activeKanbanProject?: string | null;
-  /**
-   * 全局看板开关是否关着。
-   *
-   * 关着时看板进程被监督器停掉，点开只能看到「不可用」。此时右键菜单把
-   * 「打开看板」换成一条不可点的「看板已暂停」，常驻行点开则由 `ProjectKanban`
-   * 显示暂停说明。区分这一位和 `onOpenKanban` 是必要的：开关关着时**仍然允许**
-   * 点开（好让用户看到暂停原因），所以不能用「回调缺省」来表达暂停。
-   */
-  kanbanPaused?: boolean;
   onOpenSettings: () => void;
   /** 把某个主根与用户选中的目录关联（由 App 弹原生目录选择器）。 */
   onLinkFolder: (primary: string) => void;
@@ -1760,30 +1750,17 @@ export function ThreadSidebar({
               return (
                 <>
                   {added ? (
-                    kanbanPaused ? (
-                      // 已添加但开关关着：监督器已把进程停掉，打开只会看到
-                      // 「不可用」。用一条不可点的说明代替，让用户知道它还在、
-                      // 只是暂停了，也能据此决定要不要移除（设计 §5.2）。
-                      <div
-                        role="menuitem"
-                        aria-disabled="true"
-                        className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg-faint"
-                      >
-                        看板已暂停
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          closeMenus();
-                          onOpenKanban?.(g.workspace);
-                        }}
-                        className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-                      >
-                        打开看板
-                      </button>
-                    )
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeMenus();
+                        onOpenKanban?.(g.workspace);
+                      }}
+                      className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                    >
+                      打开看板
+                    </button>
                   ) : (
                     <button
                       type="button"
@@ -1860,9 +1837,7 @@ export function ThreadSidebar({
           「直接看得见」。看板属于项目，所以挂在组头之下、会话之上——它描述的是
           这个目录，而不是某个会话。只在主根渲染（附属根没有自己的板）。
 
-          这一行由 `kanbanAdded` 决定，**不按全局开关门控**：设计 §7.2 要求开关
-          关着时仍显示，点进去提示「看板已暂停」——"添加过"这个事实对用户可见，
-          否则关一次开关就再也看不出哪些项目有看板。
+          这一行由 `kanbanAdded` 决定：添加过看板的项目就要露出入口。
         */}
         {!isChild && kanbanAdded.includes(g.workspace) && !isCollapsed && (
           <button

@@ -159,8 +159,10 @@ impl Supervisor {
 
     /// Whether this manifest should run right now.
     ///
-    /// The switch is the user's permission and the only input: a manifest whose
-    /// switch is off never runs.
+    /// The switch is the user's permission and normally the only input: a
+    /// manifest whose switch is off never runs. The one exception is a manifest
+    /// that explicitly opts in with `always_on: true`, which stays on regardless
+    /// of `flags.json` and `build_kind`.
     pub fn should_run(&self, manifest: &SupervisorManifest) -> bool {
         self.desired_on(manifest)
     }
@@ -175,13 +177,18 @@ impl Supervisor {
         self.running.len()
     }
 
-    /// 生效开关：**只看全局 flag**。
+    /// 生效开关：`always_on` 为真直接开，否则看全局 flag。
     ///
-    /// 项目层（`preferences.json`）故意不读：那个键由插件 daemon 自己写
-    /// （`switch.write`），停掉 daemon 就没人能把它打开，"关"会变成单向门。
-    /// 项目级的"这个项目干不干活"由插件自己解析。
+    /// `always_on` 清单（如今只有看板）不经任何开关判定就起——看板是默认功能，
+    /// 没有 `flags.json` 也要跑。其余清单仍由全局 flag 决定。
+    ///
+    /// 对**没有** `always_on` 的清单，项目层（`preferences.json`）故意不读：
+    /// 那个键由插件 daemon 自己写（`switch.write`），停掉 daemon 就没人能把它
+    /// 打开，"关"会变成单向门。项目级的"这个项目干不干活"由插件自己解析。
+    /// 这类清单的 `switch_key` 仍是必填非空（fail-closed：拼错的清单不会被当成
+    /// 默认开启）。
     pub fn desired_on(&self, manifest: &SupervisorManifest) -> bool {
-        self.flag_on(&manifest.switch_key)
+        manifest.always_on || self.flag_on(&manifest.switch_key)
     }
 
     fn flag_on(&self, name: &str) -> bool {
@@ -216,15 +223,21 @@ impl Supervisor {
 
         for manifest in manifests {
             if !self.desired_on(&manifest) {
-                // 关着 = 停掉。声明了 query_socket 的进程在这里**本该**由
-                // `stop_when_disabled:false` 豁免，但看板场景下 daemon 必须退：
-                // 它在跑就会轮询看板，用户的"关掉"就不是真关掉。
+                // 关着 = 停掉。
                 //
-                // 恢复路径是安全的：重新打开走设置页的 `flags/set`，那条路是
-                // app-server 直接写 flags.json，不经过插件 daemon。原注释里
-                // "停掉就成了单向门"针对的是**项目层 preferences**——那时的
-                // 开关只能靠插件自己写。来源换了，单向门不成立了，注释必须
-                // 改掉，否则下一个人会照着旧结论把 daemon 又留下。
+                // 这一支如今只对**非** `always_on` 清单生效：`desired_on` 是
+                // `always_on || flag_on(..)`，`always_on` 为真时永远走不到这里。
+                // 所以看板（唯一带 `always_on` 的清单）暂停时**进程留着**，
+                // 由它自己读项目层 `preferences.json` 决定不派活（见
+                // `yi-agent-kanban-runner` 的主循环：暂停只 sleep 后 continue，
+                // 观测与 tick 照常，已在跑的会话不会被取消）。用户的"关掉"由
+                // 插件自己执行，不靠监督器杀掉进程。
+                //
+                // 下面这条豁免判断是为旧的单向门顾虑写的：那时开关只能靠插件
+                // 自己写，停掉进程就再没人能把它打开。现在的恢复路径是
+                // `yi-agent kanban on|off` 直接写 `preferences.json`，不需要
+                // 插件在场；而 `flags.json` 那一类清单由宿主 `flags/set` 写，
+                // 同样不需要插件在场。两条路都不经被停掉的进程。
                 if !manifest.stop_when_disabled {
                     self.ensure_running(&manifest);
                     continue;

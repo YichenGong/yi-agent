@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 /// 清单名。与看板二进制的 `MANIFEST_NAME`、`switch_key` 是同一套约定。
 const MANIFEST_NAME: &str = "superpowers-kanban";
-/// 开关名。只在开发版可能为真，闸门在 `yi-agent-flags::store`。
+/// 开关名。看板已是默认功能，`always_on: true` 让监督器无条件启动；
+/// 这里的 `switch_key` 只为兼容旧清单与显式关闭态的查询路径。
 const SWITCH_KEY: &str = "superpowers_kanban";
 
 /// 开关名。与 [`crate::kanban_gate::KANBAN_FLAG`] 同源，供 gate 的对照测试引用。
@@ -47,6 +48,10 @@ pub(crate) enum UnavailableReason {
     /// socket 可连但读写超时（进程在忙或卡顿）。
     Busy,
     /// 全局开关 `superpowers_kanban` 为关。
+    ///
+    /// 生产不可达：看板已转正，生产判定恒为开。只有测试注入 `false` 的开关才
+    /// 会走到这里。**请勿「清理」**——它承载的是「用户显式关掉时绝不连 socket」
+    /// 那条防御分支（`board_outcome_for(..., switch_on: false, ...)`）。
     Disabled,
     /// 项目尚未添加看板（无清单且未记录 `added.json`）。
     NotAdded,
@@ -336,6 +341,10 @@ fn manifest_json(kanban_bin: &Path) -> Value {
             "--project-root", "{workdir}"
         ],
         "switch_key": SWITCH_KEY,
+        // 看板是默认功能：即便 release 构建且没有 `flags.json`，监督器也要启动。
+        // 除 `command` 外，字段须与 `yi-agent-kanban-runner` 自述清单、随包参考
+        // 文件一致（有测试按 `serde_json::Value` 比对字段，不做逐字节比较）。
+        "always_on": true,
         "stop_when_disabled": true,
         "session_driver": true,
         "restart_backoff_ms": 1000,
@@ -564,6 +573,10 @@ mod tests {
         assert_eq!(manifest.switch_key, "superpowers_kanban");
         assert!(manifest.stop_when_disabled);
         assert!(manifest.session_driver);
+        assert!(
+            manifest.always_on,
+            "the built-in kanban manifest must be always_on"
+        );
         assert_eq!(
             manifest.command, "/opt/kanban/superpowers-kanban",
             "the command must be the absolute path it was given, never a bare name"

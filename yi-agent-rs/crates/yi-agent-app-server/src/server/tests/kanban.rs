@@ -566,7 +566,6 @@ async fn merge_is_refused_without_touching_the_socket_when_the_switch_is_off() {
 }
 
 /// 开关是**每请求现读**的，不是装配时的快照：同一条连接上先关后开即可证明。
-///
 /// 这条挡的是一类很容易犯的错——把开关在装配时算成一个 `bool` 传下来，于是用户
 /// 在设置里拨完之后必须重启 sidecar。用户看不到「为什么我开了还是不生效」。
 #[tokio::test(flavor = "multi_thread")]
@@ -613,5 +612,60 @@ async fn the_switch_is_read_per_request() {
         !message.contains("开关已关闭"),
         "the gate must be re-read per request, not snapshotted at assembly: {after}"
     );
+    h.shutdown().await;
+}
+
+/// 看板转正的核心交付：**release 构建、不注入开发闸门**时，`kanban/add` 与
+/// `kanban/remove` 必须真的被分派，而不是回 `method_not_found`。
+///
+/// 这条钉住 task 4 之前的门控：那两个臂当时都以
+/// `yi_agent_flags::build_kind() != "dev"` 拒绝并回 `method_not_found`（-32601，
+/// 在参数校验**之前**）。lib 测试从不注入 build info，`build_kind()` 恒为
+/// `"release"`——门控若被误加回来，任何走生产判定的 RPC 用例都会看见 -32601。
+///
+/// 判别式刻意选「缺 `project` 就回 -32602」而不是真的装一个项目：两臂的
+/// `project` 校验排在旧门控的位置之后，而它会回答 -32602 这一点正是「越过了
+/// 构建闸门」的证据；再往下一句就是 `workspaces.list()` 与
+/// `resolve_kanban_binary()`，走到那里会真的去装配/起 daemon（实测 `setsid`
+/// 留下游离进程）。所以本用例到 -32602 为止：证明方法存在、越过了闸门，零副作用。
+#[tokio::test(flavor = "multi_thread")]
+async fn kanban_add_and_remove_dispatch_past_the_build_gate_in_a_release_build() {
+    // 不注入 `kanban_gate`：走生产判定。也不注入 build info：`build_kind()`
+    // 仍是 `"release"`，正是这条用例要压的构建。
+    let mut h = Harness::with_scope(Scope::Control).await;
+    initialize(&mut h).await;
+
+    for (id, method) in [(2u64, "kanban/add"), (3, "kanban/remove")] {
+        h.send(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                // 空参数：门控之后的第一道校验就是缺 `project`，因此本用例
+                // 永远走不到「真的装配/移除看板」那一步。
+                "params": {},
+            })
+            .to_string(),
+        )
+        .await;
+        let v = read_response(&mut h, id).await;
+        let error = v
+            .get("error")
+            .unwrap_or_else(|| panic!("`{method}` must answer a params error, got {v}"));
+        assert_ne!(
+            error["code"], -32601,
+            "`{method}` must not be behind a dev-only build gate any more: {v}"
+        );
+        assert_eq!(
+            error["code"], -32602,
+            "`{method}` must reach its own parameter check (invalid_params) in a \
+             release build, not refuse on a gate: {v}"
+        );
+        let message = error["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("`project` is required"),
+            "`{method}` must reach the project-required check, got: {v}"
+        );
+    }
     h.shutdown().await;
 }
