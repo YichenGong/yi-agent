@@ -23,6 +23,18 @@ check() { # check <name> <expected_exit> <actual_exit>
   if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected exit $2, got $3)"; fi
 }
 
+# --- 用例 0：rebuild.sh 必须能被 POSIX 模式的 sh 解析 -----------------------
+# 用户习惯敲 `sh scripts/rebuild.sh`，而 macOS 的 /bin/sh 是 bash 3.2 的 POSIX
+# 模式。进程替换 `done < <(...)`、`[[ ]]` 这类 bash 专属语法在该模式下是**语法
+# 错误**，整份脚本连函数定义都加载不了（线上报过 `syntax error near unexpected
+# token '<'`）。`local`、`<<<`、`set -o pipefail` 则能被 bash 3.2 容忍，不要顺手
+# 一起改。这里只做纯语法门禁，不执行脚本。
+if sh -n "$SCRIPT" 2>/dev/null; then
+  ok "rebuild.sh parses under sh (POSIX mode)"
+else
+  bad "rebuild.sh has bash-only syntax; \`sh scripts/rebuild.sh\` fails with a syntax error"
+fi
+
 root="$(mktemp -d "${HERE}/.selftest.XXXXXX")" || { echo "FAIL: mktemp"; exit 1; }
 trap 'rm -rf "$root"' EXIT
 
