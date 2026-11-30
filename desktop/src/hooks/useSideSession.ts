@@ -115,10 +115,14 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
 
   /** 每次「离开或重新进入」都递增。在途回包要与它的快照比对。 */
   const rev = useRef(0);
+  /** 同步 phase 镜像：避免连续两次快速 open() 读到旧闭包里的 `"idle"`。 */
+  const phaseRef = useRef<"idle" | "opening" | "open">("idle");
   /** 已应用的最高 `seq`。 */
   const lastSeq = useRef(0);
   /** 当前轮的 turnId（`turnStart` 返回），供 stop 使用。 */
   const turnId = useRef<string | null>(null);
+  /** `side/turnStart` 在途标记：防止用户双击发送两次。 */
+  const submitting = useRef(false);
   /** 最新 navRev 的镜像：`open` 回包要与它比对。 */
   const navRevRef = useRef(navRev);
   navRevRef.current = navRev;
@@ -126,23 +130,35 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
   const activeRef = useRef(active);
   activeRef.current = active;
 
+  const setPhaseSync = useCallback((next: "idle" | "opening" | "open") => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
   const patch = useCallback((fn: (prev: SideSession) => SideSession) => {
-    setActive((prev) => (prev === null ? prev : fn(prev)));
+    setActive((prev) => {
+      if (prev === null) return prev;
+      const next = fn(prev);
+      activeRef.current = next;
+      return next;
+    });
   }, []);
 
   const reset = useCallback(() => {
     rev.current += 1;
     lastSeq.current = 0;
     turnId.current = null;
+    submitting.current = false;
+    activeRef.current = null;
     setActive(null);
-    setPhase("idle");
+    setPhaseSync("idle");
     setOpenError(null);
-  }, []);
+  }, [setPhaseSync]);
 
   const open = useCallback(
     async (question: string): Promise<boolean> => {
-      // 单活：已经在或正在开就不重复开。
-      if (activeRef.current !== null || phase !== "idle") return false;
+      // 单活：已经在或正在开就不重复开（读 ref 避免同帧并发两次 open）。
+      if (activeRef.current !== null || phaseRef.current !== "idle") return false;
 
       const target = resolveTarget();
       if (target === null) {
@@ -167,7 +183,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
       rev.current += 1;
       const myRev = rev.current;
       const myNav = navRevRef.current;
-      setPhase("opening");
+      setPhaseSync("opening");
       setOpenError(null);
 
       let opened: {
@@ -183,7 +199,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         });
       } catch (e) {
         if (rev.current === myRev) {
-          setPhase("idle");
+          setPhaseSync("idle");
           setOpenError(formatError(e));
         }
         return false;
@@ -192,13 +208,17 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
       // 迟到回包保护：期间用户切了会话（navRev 变）或主动 close（rev 变），
       // 这条旁问已不属于当前视图。补发 close 销毁，绝不打进新视图。
       if (rev.current !== myRev || navRevRef.current !== myNav) {
+        if (rev.current === myRev) {
+          setPhaseSync("idle");
+        }
         void target.client.request("side/close", { sideId: opened.side_id }).catch(() => {});
         return false;
       }
 
       lastSeq.current = 0;
       turnId.current = null;
-      setActive({
+      submitting.current = false;
+      const openedSession: SideSession = {
         sideId: opened.side_id,
         parentId: opened.parent_thread_id ?? parent,
         hostKey: target.hostKey,
@@ -210,11 +230,14 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         error: null,
         notice: null,
         closed: false,
-      });
-      setPhase("open");
+      };
+      activeRef.current = openedSession;
+      setActive(openedSession);
+      setPhaseSync("open");
 
       // 首问：open 成功后才发，失败把问题还回草稿，绝不吞。
       if (question.trim() !== "") {
+        submitting.current = true;
         try {
           const res = await target.client.request<{ turn_id: string }>("side/turnStart", {
             sideId: opened.side_id,
@@ -222,11 +245,13 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
             text: question,
           });
           if (rev.current === myRev) {
+            submitting.current = false;
             turnId.current = res.turn_id ?? null;
             patch((prev) => ({ ...prev, running: true, status: "running", draft: "" }));
           }
         } catch (e) {
           if (rev.current === myRev) {
+            submitting.current = false;
             const message = formatError(e);
             patch((prev) => ({
               ...prev,
@@ -240,15 +265,15 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
       }
       return true;
     },
-    [phase, resolveTarget, parentId, newRequestId, patch, onRestoreDraft],
+    [resolveTarget, parentId, newRequestId, patch, onRestoreDraft, setPhaseSync],
   );
 
   const submit = useCallback(
     async (text: string): Promise<void> => {
       const current = activeRef.current;
       if (current === null) return;
-      if (current.running) {
-        // 运行中提交：保留草稿，说明为什么没发出去（spec §6.2）。
+      if (current.running || submitting.current) {
+        // 运行中（或首包在途）提交：保留草稿，说明为什么没发出去（spec §6.2）。
         patch((prev) => ({
           ...prev,
           notice: "旁问正在回答，请等待本轮结束或按 Esc 停止",
@@ -264,6 +289,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         return;
       }
       const myRev = rev.current;
+      submitting.current = true;
       try {
         const res = await target.client.request<{ turn_id: string }>("side/turnStart", {
           sideId: current.sideId,
@@ -271,6 +297,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
           text,
         });
         if (rev.current !== myRev) return;
+        submitting.current = false;
         turnId.current = res.turn_id ?? null;
         patch((prev) => ({
           ...prev,
@@ -282,6 +309,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         }));
       } catch (e) {
         if (rev.current !== myRev) return;
+        submitting.current = false;
         // 失败保留草稿与正文，用户可以改一改再发。
         patch((prev) => ({
           ...prev,

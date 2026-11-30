@@ -271,4 +271,62 @@ describe("useSideSession", () => {
     expect(result.current.active?.notice).toContain("旁问正在回答");
     expect(result.current.active?.draft).toBe("");
   });
+
+  it("resets phase back to idle when open resolves after navRev changes", async () => {
+    let resolveOpen!: (v: unknown) => void;
+    const { client, calls } = fakeClient({
+      "side/open": () => new Promise((r) => (resolveOpen = r)),
+      "side/close": () => ({ closed: true }),
+    });
+    let rev = 0;
+    const { result, rerender } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: rev }),
+    );
+
+    let openPromise!: Promise<boolean>;
+    act(() => {
+      openPromise = result.current.open("q");
+    });
+    expect(result.current.phase).toBe("opening");
+
+    // 导航变化（不调用 closeSide），再让迟到的 open 回包落地。
+    rev = 1;
+    rerender();
+    await act(async () => {
+      resolveOpen({ side_id: "s-stale", parent_thread_id: "t1", status: "idle", usage });
+      expect(await openPromise).toBe(false);
+    });
+
+    expect(result.current.active).toBeNull();
+    // 关键：phase 必须回到 idle，不能卡死在 opening 导致再也无法开旁问。
+    expect(result.current.phase).toBe("idle");
+    expect(calls.some((c) => c.method === "side/close")).toBe(true);
+  });
+
+  it("ignores a second submit while turnStart is already in flight", async () => {
+    let resolveTurn!: (v: unknown) => void;
+    const { client, calls } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", usage }),
+      "side/turnStart": () => new Promise((r) => (resolveTurn = r)),
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+
+    let first!: Promise<void>;
+    act(() => {
+      first = result.current.submit("one");
+      void result.current.submit("two");
+    });
+    expect(calls.filter((c) => c.method === "side/turnStart")).toHaveLength(1);
+
+    await act(async () => {
+      resolveTurn({ side_id: "s1", turn_id: "turn-1" });
+      await first;
+    });
+    expect(result.current.active?.running).toBe(true);
+  });
 });

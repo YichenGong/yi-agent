@@ -714,3 +714,97 @@ async fn open_after_shutdown_is_cancelled() {
         .unwrap_err();
     assert_eq!(error.reason, SideErrorReason::Cancelled);
 }
+
+#[tokio::test]
+async fn dropping_open_future_releases_creating_slot_and_quota() {
+    let (manager, _sink) = manager();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_clone = Arc::clone(&entered);
+
+    let manager_for_task = Arc::clone(&manager);
+    let handle = tokio::spawn(async move {
+        manager_for_task
+            .open(
+                OWNER.to_string(),
+                "parent-drop".to_string(),
+                "req-drop".to_string(),
+                async move {
+                    entered_clone.notify_one();
+                    never_source().await
+                },
+            )
+            .await
+    });
+    entered.notified().await;
+    assert_eq!(manager.available_sides(), SIDE_MAX_ACTIVE - 1);
+
+    // Abort the in-flight `open()` while it is awaiting `resolve`.
+    handle.abort();
+    let _ = handle.await;
+
+    // The `CreatingGuard` must have cleaned up the slot and released quota.
+    assert_eq!(manager.available_sides(), SIDE_MAX_ACTIVE);
+    let reopened = manager
+        .open(
+            OWNER.to_string(),
+            "parent-drop".to_string(),
+            "req-after-drop".to_string(),
+            ready_source(),
+        )
+        .await
+        .expect("reopen after dropped open future");
+    assert_eq!(reopened.parent_id, "parent-drop");
+}
+
+#[tokio::test]
+async fn concurrent_turn_start_same_request_id_is_idempotent() {
+    let (manager, _sink) = manager();
+    let (source, _pending) = source_with_pending_provider();
+    let open = manager
+        .open(
+            OWNER.to_string(),
+            "parent-race".to_string(),
+            "req-open".to_string(),
+            std::future::ready(Ok(source)),
+        )
+        .await
+        .expect("open");
+
+    let (a, b) = tokio::join!(
+        manager.start_turn(
+            OWNER,
+            &open.side_id,
+            "same-req".to_string(),
+            "hello".to_string()
+        ),
+        manager.start_turn(
+            OWNER,
+            &open.side_id,
+            "same-req".to_string(),
+            "hello".to_string()
+        ),
+    );
+    let a = a.expect("first start_turn");
+    let b = b.expect("concurrent retry must reuse the same turn_id");
+    assert_eq!(a, b);
+    manager
+        .close(OWNER, Some(&open.side_id), None, CloseReason::UserClosed)
+        .await
+        .expect("close");
+}
+
+#[tokio::test]
+async fn close_all_does_not_hang_while_parent_change_guard_is_held() {
+    let (manager, _sink) = manager();
+    let guard = manager
+        .begin_parent_change("parent-fenced", CloseReason::ParentDeleted)
+        .await;
+
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        manager.close_all(CloseReason::FeatureDisabled),
+    )
+    .await
+    .expect("close_all must not wait on a ParentChanging fence");
+    drop(guard);
+}

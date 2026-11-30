@@ -317,6 +317,16 @@ impl SideManager {
             InsertCreating::Reuse(open) => return Ok(self.summary_of(&open).await),
             InsertCreating::Conflict(error) => return Err(error),
         }
+        // Cancellation-safety guard: if this `open()` future is dropped/aborted
+        // while awaiting `resolve` (for instance during host shutdown or a caller
+        // `select!`), `Drop` removes the `Creating` slot and returns its quota
+        // permit instead of leaking the parent slot forever.
+        let mut creating_guard = CreatingGuard {
+            parents: Arc::clone(&self.parents),
+            parent_id: parent_id.clone(),
+            side_id: side_id.clone(),
+            armed: true,
+        };
 
         // 3. Resolve the source, racing the cancel token and the open timeout.
         let source = {
@@ -335,10 +345,12 @@ impl SideManager {
             match joined {
                 Ok(Ok(source)) => source,
                 Ok(Err(error)) => {
+                    creating_guard.disarm();
                     self.remove_creating(&parent_id, &side_id);
                     return Err(error);
                 }
                 Err(_elapsed) => {
+                    creating_guard.disarm();
                     self.remove_creating(&parent_id, &side_id);
                     return Err(SideError::new(
                         SideErrorReason::SideCreating,
@@ -353,6 +365,7 @@ impl SideManager {
         let runner = match SideConversationRunner::new(side_id.clone(), source) {
             Ok(runner) => runner,
             Err(error) => {
+                creating_guard.disarm();
                 self.remove_creating(&parent_id, &side_id);
                 return Err(error);
             }
@@ -362,6 +375,7 @@ impl SideManager {
             request_id,
             model,
         };
+        creating_guard.disarm();
         match self.finish_creating(&parent_id, &side_id, meta, runner) {
             Some(open) => Ok(self.summary_of(&open).await),
             None => Err(SideError::new(
@@ -571,44 +585,48 @@ impl SideManager {
             ));
         }
 
-        {
-            let active = open
-                .active_turn
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(turn) = active.as_ref() {
-                if turn.request_id == request_id {
-                    return Ok(turn.turn_id.clone());
-                }
-                return Err(SideError::new(
-                    SideErrorReason::TurnInProgress,
-                    "旁支当前正在进行另一轮",
-                ));
-            }
-        }
-
         let turn_id = Uuid::new_v4().to_string();
-        #[cfg(test)]
-        if self.fail_next_start.swap(false, Ordering::SeqCst) {
-            return Err(SideError::new(
-                SideErrorReason::TurnFailed,
-                "injected start failure",
-            ));
-        }
+        // Serialize idempotency check + `runner.start_turn` + `active_turn` write
+        // under `open.runner`: two concurrent retries with the same `request_id`
+        // otherwise race past the pre-lock check and the second hits `runner`
+        // with `TurnInProgress` instead of getting back the winner's `turn_id`.
         let stream = {
             let mut runner = open.runner.lock().await;
-            runner.start_turn(turn_id.clone(), text.clone()).await?
+            {
+                let active = open
+                    .active_turn
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(turn) = active.as_ref() {
+                    if turn.request_id == request_id {
+                        return Ok(turn.turn_id.clone());
+                    }
+                    return Err(SideError::new(
+                        SideErrorReason::TurnInProgress,
+                        "旁支当前正在进行另一轮",
+                    ));
+                }
+            }
+            #[cfg(test)]
+            if self.fail_next_start.swap(false, Ordering::SeqCst) {
+                return Err(SideError::new(
+                    SideErrorReason::TurnFailed,
+                    "injected start failure",
+                ));
+            }
+            let stream = runner.start_turn(turn_id.clone(), text.clone()).await?;
+            {
+                let mut active = open
+                    .active_turn
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *active = Some(ActiveTurn {
+                    request_id,
+                    turn_id: turn_id.clone(),
+                });
+            }
+            stream
         };
-        {
-            let mut active = open
-                .active_turn
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *active = Some(ActiveTurn {
-                request_id,
-                turn_id: turn_id.clone(),
-            });
-        }
         self.touch(&open);
 
         let items = {
@@ -1061,14 +1079,16 @@ impl SideManager {
             parents
                 .map
                 .iter()
-                .map(|(key, slot)| {
+                .filter_map(|(key, slot)| {
                     let target = match slot {
                         ParentSlot::Open(open) => DrainTarget::Open(Arc::clone(open)),
                         ParentSlot::Creating(_) => DrainTarget::Creating,
                         ParentSlot::Closing(_) => DrainTarget::Closing,
-                        ParentSlot::ParentChanging { .. } => DrainTarget::Closing,
+                        // `ParentChanging` is a fence held by an active parent-change
+                        // guard, not a live side; nothing to drain here.
+                        ParentSlot::ParentChanging { .. } => return None,
                     };
-                    (key.clone(), target)
+                    Some((key.clone(), target))
                 })
                 .collect::<Vec<_>>()
         };
@@ -1249,6 +1269,45 @@ enum ClosingState {
     StillClosing,
     Gone,
     LeftButOpen,
+}
+
+/// Cancellation-safety guard for a `Creating` slot while `open()` awaits source
+/// resolution.
+///
+/// If the `open()` future is dropped before `finish_creating` (e.g. caller abort
+/// or `select!`), `Drop` removes the `Creating` entry and releases its quota
+/// permit synchronously.
+struct CreatingGuard {
+    parents: Arc<Mutex<Parents>>,
+    parent_id: String,
+    side_id: String,
+    armed: bool,
+}
+
+impl CreatingGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CreatingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut parents = self
+            .parents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mine = matches!(
+            parents.map.get(&self.parent_id),
+            Some(ParentSlot::Creating(c)) if c.side_id == self.side_id
+        );
+        if mine && let Some(ParentSlot::Creating(c)) = parents.map.remove(&self.parent_id) {
+            c.cancel.cancel();
+            drop(c);
+        }
+    }
 }
 
 /// The guard returned by [`SideManager::begin_parent_change`].

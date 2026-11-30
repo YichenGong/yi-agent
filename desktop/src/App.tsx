@@ -2860,6 +2860,8 @@ export default function App() {
     persistTimers.current.delete(id);
     cachedAt.current.delete(id);
     if (id === sess.currentId) {
+      bumpNavRev();
+      sideSession.closeSide();
       sess.setCurrentId(null);
       // 记住值也一并清掉：否则下次冷启动会去找一个已经不存在的会话。
       writeSelectedThread(localStorage, null);

@@ -341,6 +341,15 @@ impl Shared {
         state.entry_id = entry_id;
     }
 
+    /// 若当前仍是这次进入(且尚未落定 side_id),清掉 entry 授权(用于 open 失败)。
+    fn clear_entry_if_matches(&self, entry_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.entry_id.as_deref() == Some(entry_id) && state.side_id.is_none() {
+            state.entry_id = None;
+            state.dropped = false;
+        }
+    }
+
     /// 离开本次进入:**只**撤掉 entry 授权,保留 side_id。
     ///
     /// 保留 side_id 是为了让 `SideManager` 随后发出的 `Closed` 仍然通过 sink 的
@@ -594,10 +603,15 @@ impl SideDriver {
                 // 创建放到独立任务:命令循环立刻继续,退出不会被创建阻塞。
                 let shared = self.shared.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = shared.open(entry_id, request_id, question).await
-                        && error.reason != SideErrorReason::Cancelled
-                    {
-                        shared.report_error(ConversationTarget::Main, SideOperation::Open, error);
+                    if let Err(error) = shared.open(entry_id.clone(), request_id, question).await {
+                        shared.clear_entry_if_matches(&entry_id);
+                        if error.reason != SideErrorReason::Cancelled {
+                            shared.report_error(
+                                ConversationTarget::Main,
+                                SideOperation::Open,
+                                error,
+                            );
+                        }
                     }
                 });
             }
