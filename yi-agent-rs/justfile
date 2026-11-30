@@ -248,7 +248,7 @@ audit-deps-check:
 nightly-workflow-check:
     bash ../scripts/test_nightly_workflow.sh
 
-ci: fmt-check lint test build bindings-check secret-check npm-version-check homebrew-formula-check ios-version-check release-env-check tag-gate-check build-env-check release-targets-check-test model-setup-docs-check desktop-target-dir-check rebuild-install-check msrv-check eval-baseline-check nightly-workflow-check audit-deps-check reclaim-check affected-check audit
+ci: fmt-check lint test build bindings-check secret-check npm-version-check homebrew-formula-check ios-version-check release-env-check tag-gate-check build-env-check release-targets-check-test model-setup-docs-check desktop-target-dir-check tauri-sidecar-dest-check rebuild-install-check msrv-check eval-baseline-check nightly-workflow-check audit-deps-check reclaim-check affected-check audit
     @echo "CI passed"
 
 # Magpie agent 插件检查（需 Node）。刻意不进 `ci`：GitLab MR 的 `rust:latest`
@@ -345,6 +345,15 @@ release-env-check:
 # 写死的路径会变成「编译全绿、cp 找不到产物」这种最难查的失败。
 desktop-target-dir-check:
     bash ../desktop/scripts/test_scripts_target_dir.sh
+
+# 桌面测试脚本必须清掉 tauri-build 的 sidecar 落点。tauri-build 把 externalBin
+# 复制到 `<target>/<profile>/build/yi-agent`，与 workspace `yi-agent` crate 的
+# build-script 目录同名；目录已存在时它对目录调 `remove_file().unwrap()`，
+# macOS 返回 EPERM，build script 直接 panic。2026-11-30 `desktop-rust-check`
+# 首次进 CI 就因此在 GitLab 与 GitHub 两端同时失败。纯 bash，毫秒级，进 `ci`。
+tauri-sidecar-dest-check:
+    bash ../desktop/scripts/test_clear_stale_sidecar_dest.sh
+    bash ../desktop/scripts/test_tauri_rust_clears_sidecar_dest.sh
 
 # 面向用户的配置说明不得再教人往 `.env` 写模型 key，也不得声称 App 内没有设置入口。
 # 模型配置只认 `~/.yi-agent/models.json`；错误文案会把新用户挡在门外
