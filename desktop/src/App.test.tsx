@@ -8588,6 +8588,108 @@ describe("App 旁支视图", () => {
   });
 
   /**
+   * 初始关闭开关（握手拿到 `side_conversation_v2` 缺失/false），在设置页打开后
+   * 无需重启或重连，立刻可 `/side` 发起旁问。
+   */
+  it("enables /side immediately after turning side_conversation on in settings", async () => {
+    state.sideSupported = false;
+    state.sideConversationFlagEnabled = false;
+    render(<App />);
+    await waitFor(() =>
+      expect(
+        clients[0].requests.some(
+          (r) => r.method === "thread/resume" || r.method === "thread/readItems",
+        ),
+      ).toBe(true),
+    );
+    reset();
+
+    // 开启前被策略层拦截，且不发 `side/open`。
+    await command("/side");
+    expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
+    expect(methods()).not.toContain("side/open");
+
+    // 打开设置 → 实验功能 → 勾选 `side_conversation` 开关。
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: "side_conversation 开关",
+    })) as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(methods()).toContain("flags/set"));
+    await waitFor(() => expect(checkbox.checked).toBe(true));
+
+    // 关掉设置弹窗，不重连直接敲 `/side`，应立即发起 `side/open` 并进入旁问。
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    reset();
+    await command("/side");
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+  });
+
+  /**
+   * 关掉开关后，不仅当前旁问要退出，后续再次敲 `/side` 也必须在策略层被拦下
+   * 并提示「当前宿主不支持旁问」，而不是继续发出注定 `-32601` 的 `side/open`。
+   */
+  it("blocks subsequent /side at the policy layer after turning side_conversation off", async () => {
+    await readyWithSide();
+    reset();
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: "side_conversation 开关",
+    })) as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(methods()).toContain("flags/set"));
+    await waitFor(() => expect(checkbox.checked).toBe(false));
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    reset();
+    await command("/side");
+    expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
+    expect(methods()).not.toContain("side/open");
+  });
+
+  /**
+   * 能力位回灌必须以重读 `flags/list` 得到的权威值为准，而非 `flags/set` 入参。
+   * 即使 `flags/set` 传了 `enabled: true`，若宿主 `flags/list` 仍回 `enabled: false`，
+   * 前端必须维持不支持。
+   */
+  it("trusts authoritative flags/list over flags/set params when syncing side capability", async () => {
+    state.sideSupported = false;
+    state.sideConversationFlagEnabled = false;
+    // 桩掉 `flags/set` 使其不改 `state.sideConversationFlagEnabled`，模拟后端拒绝/硬闸。
+    state.dataSources["flags/set"] = (params: unknown) => params;
+    render(<App />);
+    await waitFor(() =>
+      expect(
+        clients[0].requests.some(
+          (r) => r.method === "thread/resume" || r.method === "thread/readItems",
+        ),
+      ).toBe(true),
+    );
+    reset();
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: "side_conversation 开关",
+    })) as HTMLInputElement;
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(methods()).toContain("flags/set"));
+    await waitFor(() => expect(methods()).toContain("flags/list"));
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    reset();
+    await command("/side");
+    expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
+    expect(methods()).not.toContain("side/open");
+  });
+
+  /**
    * `pagehide` 是「尽力通知」：真的离开页面时补一次关闭（spec §6.1）。
    * `visibilitychange` 不在此列——切后台不等于用户退出，另有断言守着。
    */
