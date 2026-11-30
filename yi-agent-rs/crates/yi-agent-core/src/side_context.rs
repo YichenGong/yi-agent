@@ -377,9 +377,9 @@ mod tests {
 
     /// A URL is not conversation content: handing it to the provider lets it be
     /// fetched implicitly, which is exactly the external read a side must never
-    /// perform. The parent's own copy must stay byte-identical. (The parent ends
-    /// on an assistant message so the user turn with the URL survives verbatim;
-    /// the handoff bridge is appended after it.)
+    /// perform. The parent's own copy must stay byte-identical. The parent here
+    /// ends on an assistant message, so the user turn with the URL survives
+    /// verbatim and no handoff bridge is appended.
     #[test]
     fn side_snapshot_never_exports_url_media_or_mutates_parent() {
         let parent = Session::from_messages(vec![
