@@ -447,4 +447,53 @@ describe("racedWsTransport", () => {
     expect(opened2[0].readyState).toBe(3);
     expect(statuses2).toEqual([]);
   });
+
+  it("rejects send/respond called after dispose instead of hanging forever", async () => {
+    vi.useFakeTimers();
+    const t = racedWsTransport(
+      ["ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+      {
+        factory: (u) => new FakeWebSocket(u) as unknown as WebSocket,
+      },
+    );
+    t.dispose();
+    await expect(t.send({ id: 1, method: "ping", params: {} })).rejects.toThrow("disposed");
+    await expect(t.respond("1", { decision: "allow_once" })).rejects.toThrow("disposed");
+  });
+
+  it("falls back immediately to relay when all LAN candidates throw synchronously in WebSocket constructor", async () => {
+    vi.useFakeTimers();
+    const dialed: string[] = [];
+    const opened: FakeWebSocket[] = [];
+    const t = racedWsTransport(
+      ["ws://[::1/ws", "ws://192.168.1.5:19735/ws"],
+      "wss://relay.test/ws",
+      "yia_tok",
+      {
+        factory: (u) => {
+          dialed.push(u);
+          if (u.startsWith("ws://")) {
+            throw new DOMException("invalid url", "SyntaxError");
+          }
+          const s = new FakeWebSocket(u);
+          opened.push(s);
+          return s as unknown as WebSocket;
+        },
+      },
+    );
+
+    // 第一条畸形 URL 在 withToken 解析阶段同步抛错，第二条在 WebSocket 构造阶段同步抛错；
+    // 全部 LAN 失败后无需等 250ms，立刻拨通中继。
+    expect(dialed).toEqual([
+      "ws://192.168.1.5:19735/ws?token=yia_tok",
+      "wss://relay.test/ws?token=yia_tok",
+    ]);
+    expect(opened).toHaveLength(1);
+    expect(opened[0].url).toBe("wss://relay.test/ws?token=yia_tok");
+    opened[0].open();
+    await t.send({ id: 1, method: "ping", params: {} });
+    expect(opened[0].sent).toHaveLength(1);
+  });
 });

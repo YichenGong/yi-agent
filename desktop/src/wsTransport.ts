@@ -57,19 +57,6 @@ async function decodeBinaryFrame(data: ArrayBuffer | Blob): Promise<string> {
 }
 
 /**
- * `Transport` backed by a plain WebSocket — the remote client's half of the
- * app-server protocol.
- *
- * It deliberately assumes nothing about Tauri: it is a browser `WebSocket` the
- * iOS webview can run. `factory` is the seam that keeps it unit-testable
- * without a live socket; it defaults to the global `WebSocket`.
- *
- * Frames are classified the way `RpcClient` expects:
- * - `{id, result|error}` (no `method`) → a response → `onMessage`;
- * - `{method, id}` → a reverse request (tool approval) → `onRequest`;
- * - `{method}` (no `id`) → a notification → `onMessage`.
- */
-/**
  * 帧分发与入站顺序链：`wsTransport` 与 `racedWsTransport` 共用同一份实现。
  *
  * 竞速传输会同时持有多条 socket，但同一时刻只有胜者一条在送帧；把「怎么分类
@@ -123,7 +110,10 @@ function createFrameRouter() {
         }
         pendingInbound += 1;
         inboundChain = inboundChain
-          .then(() => dispatchJsonText(e.data))
+          .then(() => {
+            if (!shouldDispatch()) return;
+            dispatchJsonText(e.data);
+          })
           .finally(() => {
             pendingInbound -= 1;
           });
@@ -135,7 +125,9 @@ function createFrameRouter() {
       inboundChain = inboundChain
         .then(async () => {
           try {
-            dispatchJsonText(await decodeBinaryFrame(binary));
+            const decoded = await decodeBinaryFrame(binary);
+            if (!shouldDispatch()) return;
+            dispatchJsonText(decoded);
           } catch {
             // A corrupt frame is dropped; it must not poison the rest of the chain.
           }
@@ -165,6 +157,19 @@ function createFrameRouter() {
   };
 }
 
+/**
+ * `Transport` backed by a plain WebSocket — the remote client's half of the
+ * app-server protocol.
+ *
+ * It deliberately assumes nothing about Tauri: it is a browser `WebSocket` the
+ * iOS webview can run. `factory` is the seam that keeps it unit-testable
+ * without a live socket; it defaults to the global `WebSocket`.
+ *
+ * Frames are classified the way `RpcClient` expects:
+ * - `{id, result|error}` (no `method`) → a response → `onMessage`;
+ * - `{method, id}` → a reverse request (tool approval) → `onRequest`;
+ * - `{method}` (no `id`) → a notification → `onMessage`.
+ */
 export function wsTransport(
   url: string,
   token: string,
@@ -308,9 +313,12 @@ export function racedWsTransport(
     for (const w of waiters.splice(0)) fn(w);
   };
   const ready = (): Promise<void> => {
-    if (closed) {
+    if (closed || disposed) {
       return Promise.reject(
-        new ConnectionError("disconnected", `websocket closed (${closeCode ?? "unknown"})`),
+        new ConnectionError(
+          "disconnected",
+          `websocket closed (${disposed ? "disposed" : (closeCode ?? "unknown")})`,
+        ),
       );
     }
     if (activeSocket) return Promise.resolve();
@@ -348,7 +356,14 @@ export function racedWsTransport(
   };
 
   const dialCandidate = (url: string): void => {
-    const socket = factory(withToken(url, token));
+    let socket: WebSocket;
+    try {
+      socket = factory(withToken(url, token));
+    } catch {
+      // 畸形 URL 或 WebView 安全策略导致 `new WebSocket(...)` 同步抛出：
+      // 视为该候选立即失败，不阻断其它候选和中继兜底。
+      return;
+    }
     // 与 `wsTransport` 同一理由：压缩帧要 ArrayBuffer，WebSocket 自己不解析。
     socket.binaryType = "arraybuffer";
     candidates.push(socket);
@@ -397,6 +412,10 @@ export function racedWsTransport(
     if (relayStarted || disposed) return;
     relayStarted = true;
     dialCandidate(relayUrl);
+    // 若中继自身构造也同步抛错，openCandidates 仍为 0，需要显式 failAll 避免挂死。
+    if (openCandidates === 0 && activeSocket === null) {
+      failAll(null);
+    }
   };
 
   const write = async (frame: unknown): Promise<void> => {
@@ -407,11 +426,16 @@ export function racedWsTransport(
   };
 
   for (const url of lanCandidates) dialCandidate(url);
-  headStartTimer = setTimeout(() => {
-    headStartTimer = null;
-    if (disposed || activeSocket !== null || relayStarted) return;
+  if (openCandidates === 0) {
+    // 全部 LAN 候选都在构造阶段同步抛错：直接切中继，不等 250ms。
     startRelay();
-  }, headStartMs);
+  } else {
+    headStartTimer = setTimeout(() => {
+      headStartTimer = null;
+      if (disposed || activeSocket !== null || relayStarted) return;
+      startRelay();
+    }, headStartMs);
+  }
 
   return {
     send: async (message) => write({ jsonrpc: "2.0", ...message }),
