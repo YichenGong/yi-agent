@@ -177,6 +177,28 @@ else
   bad "desktop verification must use ../../../Cargo.toml (../../ lands in yi-agent-cli/)"
 fi
 
+# 11) job 级 env 必须把代理置空。mini 的 runner 守护进程带着公司代理
+#     http://10.9.0.31:8838，它对所有请求返回 403（实测：经它访问
+#     uploads.github.com 得 000，直连得 302）。v0.1.19 因此在上传 Release
+#     资产那一步失败，报 "The proxy tunnel request to proxy
+#     'http://10.9.0.31:8838/' failed with status code '403'"，npm 与
+#     Homebrew 随之 skipped。守护进程的 plist 在 /Library/LaunchDaemons 下、
+#     改它要 root，仓库只能在自己的 workflow 里覆盖，所以这条不变量必须钉死。
+PROXY_CLEARED="$(printf '%s\n' "$config" \
+  | grep -cE '^[[:space:]]+(http_proxy|https_proxy|HTTP_PROXY|HTTPS_PROXY):[[:space:]]*(""|'"''"')' )"
+if [ "$PROXY_CLEARED" -ge 4 ]; then
+  ok "job env clears http(s) proxy so asset upload bypasses the dead corporate proxy"
+else
+  bad "job env must clear http_proxy/https_proxy/HTTP_PROXY/HTTPS_PROXY (found $PROXY_CLEARED of 4)"
+fi
+
+# 12) 重新引入任何指向该代理的 URL 都该被看见。
+if printf '%s\n' "$config" | grep -q '10\.9\.0\.31:8838'; then
+  bad "release.yml must not point at the dead corporate proxy 10.9.0.31:8838"
+else
+  ok "release.yml contains no reference to the dead corporate proxy"
+fi
+
 echo
 if [ "$failn" -eq 0 ]; then
   echo "$pass passed"

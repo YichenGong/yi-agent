@@ -23,6 +23,21 @@ jobs:
       # runner 用户一变（GitLab 侧就遇到过 agenticlabs 与 gongyichen 两种），
       # cargo 连 target 目录都建不出来，构建 1~3 秒即失败。
       CARGO_TERM_COLOR: always
+      # mini 的 runner 守护进程带着公司代理 http://10.9.0.31:8838（在
+      # /Library/LaunchDaemons/com.agenticlabs.actions-runner.plist 里，改它要
+      # root，本仓库管不到）。该代理对所有请求返回 403：实测经它访问
+      # uploads.github.com 得 000、直连得 302。后果是 v0.1.19 第 15 步
+      # `softprops/action-gh-release` 报
+      #   "The proxy tunnel request to proxy 'http://10.9.0.31:8838/' failed
+      #    with status code '403'"
+      # 整条 Release 红、npm 与 Homebrew 被跳过；同一代理还会让 runner 的
+      # Broker 长轮询超时，job 卡在 queued 近一小时（重启 runner 才恢复）。
+      # 这里在 job 级把代理置空：步骤环境变量优先于守护进程环境，因此上传
+      # 直连；不影响 runner 自身与其它 workflow。
+      http_proxy: ""
+      https_proxy: ""
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
     steps:
       # fetch-depth: 0 是必须的：构建期版本标识靠 `git describe --tags`
       # 判定 release/dev，浅克隆里没有 tag，二进制会被标成 `+nogit`，
