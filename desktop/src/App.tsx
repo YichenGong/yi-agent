@@ -1248,6 +1248,7 @@ export default function App() {
     (method: string, params?: unknown): Promise<unknown> => {
       const c = clientRef.current;
       if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
+      const isLocalRequest = activeSlotRef.current === LOCAL_SLOT;
       const pending = c.request(method, params ?? {});
       if (method !== "flags/set") return pending;
       const written = (params ?? {}) as { name?: unknown; enabled?: unknown };
@@ -1280,15 +1281,15 @@ export default function App() {
         //
         // 只处理**本地**槽位：远端项目跑的是另一台机器的二进制，它们的开关由
         // 那台机器的 `initialize` 决定，本机拨开关不该替它改能力或清视图。
-        if (
-          written.name === "side_conversation" &&
-          activeSlotRef.current === LOCAL_SLOT
-        ) {
+        // 槽位判定按发起请求时的 `isLocalRequest` 绑定到 `c`，避免异步往返期间
+        // 切到远端槽位后漏掉本地 `c` 的能力位更新；关闭视图则额外确认当前仍在
+        // 本地槽位，避免误关远端旁问。
+        if (written.name === "side_conversation" && isLocalRequest) {
           const sideEnabled = read("side_conversation");
           if (sideCapabilityRef.current.updateSupported(c, sideEnabled)) {
             force((v) => v + 1);
           }
-          if (!sideEnabled) {
+          if (!sideEnabled && activeSlotRef.current === LOCAL_SLOT) {
             sideSessionRef.current.closeSide("flag");
           }
         }

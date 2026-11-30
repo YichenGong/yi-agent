@@ -8690,6 +8690,74 @@ describe("App 旁支视图", () => {
   });
 
   /**
+   * 反向验证权威值优先：原本已开启时，即使 `flags/set` 传了 `enabled: false`，
+   * 若宿主 `flags/list` 仍回 `enabled: true`，前端必须保持支持且不关闭能力。
+   */
+  it("keeps /side enabled when flags/set(false) is rejected and flags/list stays true", async () => {
+    await readyWithSide();
+    // 桩掉 `flags/set` 使其不改 `state.sideConversationFlagEnabled`（维持 true）。
+    state.dataSources["flags/set"] = (params: unknown) => params;
+    reset();
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: "side_conversation 开关",
+    })) as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(methods()).toContain("flags/set"));
+    await waitFor(() => expect(methods()).toContain("flags/list"));
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    reset();
+    await command("/side");
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+  });
+
+  /**
+   * 经中继发生 `-32010` 自愈重握手时，服务端换进程后 `side_conversation_v2`
+   * 可能已经改变；自愈路径必须用新 `initialize` 回包刷新旁问能力位。
+   */
+  it("refreshes side capability from initialize during -32010 recovery", async () => {
+    state.sideSupported = false;
+    state.sideConversationFlagEnabled = false;
+    render(<App />);
+    await waitFor(() =>
+      expect(
+        clients[0].requests.some(
+          (r) => r.method === "thread/resume" || r.method === "thread/readItems",
+        ),
+      ).toBe(true),
+    );
+    reset();
+
+    await command("/side");
+    expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
+    expect(methods()).not.toContain("side/open");
+
+    // 模拟 app-server 重启且新进程开启了 `side_conversation_v2`，触发 `-32010` 自愈。
+    await act(async () => {
+      await clients[0].recover!(async (method) => {
+        if (method === "initialize") {
+          return {
+            server: "yi-agent-app-server",
+            version: "0.1.0",
+            capabilities: { side_conversation_v2: true },
+          };
+        }
+        return {};
+      });
+    });
+
+    reset();
+    await command("/side");
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+  });
+
+  /**
    * `pagehide` 是「尽力通知」：真的离开页面时补一次关闭（spec §6.1）。
    * `visibilitychange` 不在此列——切后台不等于用户退出，另有断言守着。
    */
