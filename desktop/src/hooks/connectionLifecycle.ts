@@ -10,10 +10,7 @@ import {
 import { storedRemoteConfig } from "../lib/remoteConfig";
 import { wsTransport } from "../wsTransport";
 import { formatError } from "../lib/errorMessage";
-import {
-  parseSideHandshake,
-  type SideConversationStore,
-} from "../lib/sideConversation";
+import { parseSideCapability, type SideCapabilityRegistry } from "../lib/sideCapability";
 import type { TraceConnection } from "../lib/subagentTraceSubscription";
 
 /**
@@ -87,12 +84,12 @@ export interface ConnectionLifecycleDeps {
    */
   probeTimeoutMs?: number;
   /**
-   * 旁支绑定登记处。
+   * 旁支能力登记处（按 client 身份）。
    *
-   * 手机为每个远端项目各建一条连接，每条都要**独立**解析自己的能力位与宿主
-   * id：不能拿本地那条答案去渲染远端项目，也不能因为本地支持就假定远端支持。
+   * 手机为每个远端项目各建一条连接，每条都要**独立**解析自己的能力位：不能拿
+   * 本地那条答案去渲染远端项目，也不能因为本地支持就假定远端支持。
    */
-  sideStore: SideConversationStore;
+  sideCapability: SideCapabilityRegistry;
 }
 
 export interface ConnectionLifecycle {
@@ -163,7 +160,7 @@ export function createConnectionLifecycle(
     recoveryRef,
     handshake,
     wireClient,
-    sideStore,
+    sideCapability,
     onTraceConnection,
     serverBindingGeneration,
     nextTraceConnectionGeneration,
@@ -264,17 +261,11 @@ export function createConnectionLifecycle(
           "initialize",
           {},
         );
-        // 旁路连接也要解析旁支能力与宿主 id（spec §8.1「包括旁路连接握手」）。
-        // 漏了这一条，手机上从「项目列表」切进某个远端项目时旁支入口永远不出现
-        // ——而那条连接其实完全支持。
+        // 旁路连接也要解析旁支能力（spec §7「包括旁路连接握手」）。漏了这一条，
+        // 手机上从「项目列表」切进某个远端项目时旁支入口永远不出现——而那条
+        // 连接其实完全支持。
         const scope = storedRemoteConfig(localStorage)?.scope ?? "control";
-        const binding = parseSideHandshake(
-          target.profileId,
-          next,
-          initialized,
-          scope,
-        );
-        if (binding) sideStore.bind(binding);
+        sideCapability.set(next, parseSideCapability(initialized, scope));
       } catch (e) {
         // 只记这个项目：把它从注册表摘掉，避免留一条半死连接反复报错。
         registryRef.current.remove(target.profileId);

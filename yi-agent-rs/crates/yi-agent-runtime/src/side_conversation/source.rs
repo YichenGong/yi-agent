@@ -2,8 +2,8 @@
 //! atomically.
 //!
 //! A side must inherit its parent's *effective* settings — the provider the
-//! parent actually runs on, its model, its effort, its prompt, its roots — and it
-//! must never observe a half-applied change. Two rules enforce that:
+//! parent actually runs on, its model, its effort, its prompt — and it must never
+//! observe a half-applied change. Two rules enforce that:
 //!
 //! 1. The published value is a single struct behind one lock, so a reader cannot
 //!    combine an old provider with a new config.
@@ -12,6 +12,10 @@
 //!    source does so through `begin_update` → [`SourceUpdate::commit`], and during
 //!    that window [`SideSourcePublisher::snapshot`] reports
 //!    [`SideErrorReason::SourceChanged`] instead of a half state.
+//!
+//! The source is pure in-memory state. A side has zero tools, so it needs no file
+//! roots, no attachment catalog and no live authorisation view: everything it can
+//! ever see is already inside the inherited session.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -21,62 +25,10 @@ use yi_agent_core::{AgentConfig, ManagedRunLimits, Provider, Session, forkable_m
 
 use super::{SideError, SideErrorReason, SideResult, map_budget_error};
 
-/// The generated attachment path prefix a manifest line carries.
-///
-/// A catalog entry is only honoured when its marker — this prefix plus the
-/// generated file name — still appears in the safe history. The model reads
-/// attachments through this path, so it is the one reliable, non-guessed anchor.
-pub const MANIFEST_PATH_PREFIX: &str = ".yi-agent/attachments/";
-
-/// One attachment the side may keep reading, with the manifest marker that
-/// identified it when the request was accepted.
-///
-/// `manifest_marker` comes from the generated attachment manifest, never from
-/// guessing a path out of natural language.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SideAttachment {
-    pub original: PathBuf,
-    pub manifest_marker: String,
-}
-
-/// The attachments a side inherited, in the order the parent listed them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SideAttachmentCatalog(pub Vec<SideAttachment>);
-
-impl SideAttachmentCatalog {
-    /// Resolve the catalog against a session's *safe* history.
-    ///
-    /// Only entries whose generated manifest marker is still present in the
-    /// forkable prefix are returned: if the parent's manifest line was trimmed
-    /// away, neither the model nor the side can refer to the file any more. The
-    /// session text is never scanned for arbitrary paths — only the host-supplied
-    /// markers are compared.
-    pub fn resolve(&self, session: &Arc<Mutex<Session>>) -> Result<Vec<PathBuf>, String> {
-        let guard = session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let retained: String = forkable_messages(&guard)
-            .iter()
-            .flat_map(|message| message.content.iter())
-            .filter_map(|block| match block {
-                yi_agent_core::ContentBlock::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(self
-            .0
-            .iter()
-            .filter(|attachment| retained.contains(&attachment.manifest_marker))
-            .map(|attachment| attachment.original.clone())
-            .collect())
-    }
-}
-
 /// Everything a side conversation runs on, captured from its parent.
 ///
-/// `Clone` shares the provider, the history handle and the authorisation source,
-/// and copies the config value: cloning never duplicates a provider or a session.
+/// `Clone` shares the provider and the history handle and copies the config value:
+/// cloning never duplicates a provider or a session.
 #[derive(Clone)]
 pub struct EffectiveSideSource {
     /// The side's own history. Never the parent's `Session`: a side writes to its
@@ -88,13 +40,10 @@ pub struct EffectiveSideSource {
     /// The parent's effective model/effort/prompt/compaction settings.
     pub config: AgentConfig,
     /// The parent's primary root: relative paths resolve against it.
+    ///
+    /// Kept for the side's cwd even though a side has no file tools, so a relative
+    /// path in an inherited message still reads coherently.
     pub primary: PathBuf,
-    /// Every root the parent was authorised for.
-    pub roots: Vec<PathBuf>,
-    /// Live view of the parent's *current* authorisation, so a revoked root stops
-    /// granting access to future reads.
-    pub current_roots: Arc<dyn yi_agent_tools::SideRoots>,
-    pub attachments: SideAttachmentCatalog,
     /// The parent's most recently rendered configuration (prompt included).
     ///
     /// `config` is the value assembled for the parent, but a live-settings save
@@ -118,8 +67,6 @@ impl std::fmt::Debug for EffectiveSideSource {
         f.debug_struct("EffectiveSideSource")
             .field("model", &self.config.model)
             .field("primary", &self.primary)
-            .field("roots", &self.roots)
-            .field("attachments", &self.attachments.0.len())
             .field("revision", &self.revision)
             .field("generation", &self.generation)
             .field("has_provider_gate", &self.provider_gate.is_some())
@@ -201,8 +148,9 @@ impl SideSourcePublisher {
     /// forkable prefix, so later writes by the side cannot touch the parent and
     /// the parent's later turns cannot appear inside the side.
     ///
-    /// The hidden boundary message is **not** added here: the runner adds it once
-    /// when it is created, so a retry cannot append it twice.
+    /// The boundary is **not** inserted here: it lives at the end of the side's
+    /// system prompt (see `yi_agent_core::SIDE_BOUNDARY`), so the snapshot only
+    /// carries the trimmed, sanitized history.
     pub async fn snapshot(&self) -> SideResult<EffectiveSideSource> {
         self.snapshot_with(SOURCE_SNAPSHOT_ATTEMPTS).await
     }
@@ -251,9 +199,10 @@ impl SideSourcePublisher {
             //
             // The cache holds the *parent's* config, whose prompt says "you are
             // driving this task". Handing that over verbatim would let the side
-            // resume the parent's work, so the fixed side policy is appended here
-            // — the one place every snapshot path goes through, so a stored cache
-            // can never smuggle in a prompt without it.
+            // resume the parent's work, so the fixed side policy (and the boundary
+            // declaration) is appended here — the one place every snapshot path
+            // goes through, so a stored cache can never smuggle in a prompt
+            // without it.
             if let Some(cache) = &captured.effective_config {
                 let effective = cache
                     .lock()
@@ -324,9 +273,9 @@ impl SideSourcePublisher {
 /// An in-flight source replacement.
 ///
 /// Committing publishes the new source atomically (config, revision and
-/// authorisation together). Dropping without committing clears the update mark
-/// and leaves the previous source in place, so a failed update never exposes a
-/// half state.
+/// provider together). Dropping without committing clears the update mark and
+/// leaves the previous source in place, so a failed update never exposes a half
+/// state.
 pub struct SourceUpdate<'a> {
     publisher: &'a SideSourcePublisher,
     committed: bool,

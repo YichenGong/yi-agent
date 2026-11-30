@@ -14,16 +14,6 @@ use yi_agent_core::{
 
 use super::source::EffectiveSideSource;
 
-/// Roots that never change, for tests that do not exercise revocation.
-#[derive(Debug)]
-pub struct StaticRoots(pub Vec<PathBuf>);
-
-impl yi_agent_tools::SideRoots for StaticRoots {
-    fn current_roots(&self) -> Vec<PathBuf> {
-        self.0.clone()
-    }
-}
-
 /// A provider that replies with `reply` and records every request it receives.
 pub struct CapturingProvider {
     reply: String,
@@ -101,10 +91,7 @@ fn source_from_session(session: Session) -> EffectiveSideSource {
         session: Arc::new(Mutex::new(session)),
         provider: mock_provider("旁支回答"),
         config,
-        primary: root.clone(),
-        roots: vec![root.clone()],
-        current_roots: Arc::new(StaticRoots(vec![root])),
-        attachments: Default::default(),
+        primary: root,
         revision: 1,
         generation: 1,
         provider_gate: None,

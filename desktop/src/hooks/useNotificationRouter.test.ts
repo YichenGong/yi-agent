@@ -82,7 +82,6 @@ function harness() {
     notifySyncActivity: () => {},
     disposed: false,
     scheduleReconnect: () => {},
-    sideStore: {} as never,
     acceptSideNotification: () => {},
     trace,
     changeDetailTab: () => {},

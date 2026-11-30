@@ -155,8 +155,8 @@ where
         lead_control_replies,
         // 活跃父来源表:注入优先(测试可观察),否则本函数自建。
         live_side_parents,
-        // 旁支注册表:注入优先(测试),否则本函数自建(生产)。
-        side_registry,
+        // 旁支桥接:注入优先(测试),否则本函数自建(生产)。
+        side_bridge,
         // 结论由装配方算好：生产走 `from_process_environment`，测试直接给值。
         // `serve()` 不再解析——它看得到的 `build_kind()` 是进程级的，测试里恒为
         // `release`，在那儿解析会让注入永远失效。
@@ -179,39 +179,56 @@ where
     // 往这里登记一个只读句柄。空表是正常状态(还没开会话),探测会因此找不到
     // 任何目标,不影响其它行为。
     let live_sessions = std::sync::Arc::new(crate::live_sessions::LiveSessions::new());
-    // 旁支注册表:一个进程一份。注入的那份(测试)已经带好替身 resolver;生产
-    // 在这里自建,resolver 用「按 threadId 定位 store 后严格冷读」那条路径。
-    let side_registry = match side_registry {
-        Some(registry) => registry,
-        None => {
-            let pool = std::sync::Arc::new(yi_agent_tools::SideBlockingPool::new(8, 2, 8, 2));
-            let resources =
-                // 实例状态根:与 `remote.json` 同一处,旁支目录落在它下面的
-                // `side-conversations/`。
-                yi_agent_runtime::side_conversation::SideHostResources::new(
-                    remote_dir.clone(),
-                    std::sync::Arc::clone(&pool),
-                )
-                .map_err(|error| anyhow::anyhow!("无法初始化旁支资源: {error}"))?;
-            let resolver = std::sync::Arc::new(crate::side_conversation::WorkspaceResolver::new(
+    // 旁支桥接:一个进程一份。注入的那份(测试)已经带好替身 resolver;生产在这里
+    // 自建,resolver 走「活父优先,否则按 threadId 定位 store 后严格冷读」。
+    let side_bridge = side_bridge.unwrap_or_else(|| {
+        let resolver = crate::side_conversation::ParentResolver::new(std::sync::Arc::new(
+            crate::side_conversation::WorkspaceResolver::new(
                 std::sync::Arc::clone(&workspaces),
                 cfg.clone(),
                 std::sync::Arc::clone(&live_parents),
-            ));
-            Arc::new(crate::side_conversation::SideRegistry::new(
-                resolver, resources,
-            ))
-        }
-    };
-    // 旁支后台任务的统一持有者:宿主退出时 `abort_all()`,不让创建/关闭任务
-    // 活过 server。
+            ),
+        ));
+        // 冷父的 `ThreadStore` 要按 thread 定位;`serve()` 手里没有主循环私有的
+        // `threads`,而索引定位已经包含在 `WorkspaceResolver` 里。桥接自己持有的
+        // store 只用于诊断/测试(见 `SideAppBridge::store`)。
+        let store = std::sync::Arc::new(crate::thread_store::ThreadStore::new(&cfg.workdir));
+        crate::side_conversation::SideAppBridge::new(
+            std::sync::Arc::clone(&hub),
+            std::sync::Arc::clone(&live_parents),
+            resolver,
+            store,
+        )
+    });
+
+    // 「连接没了 → 它开的旁支也销毁」必须在**每一条**拆连路径上成立,而 ws 的
+    // 收尾发生在 `ws.rs` 自己的 task 里,拿不到这里的桥接。故把钩子挂到扇出
+    // 中心上:任何 `hub.unregister(&client)` 都会走到它。用 `Weak` 持有桥接,
+    // 避免 `hub → 钩子 → 桥接 → hub` 成环。
+    {
+        let weak_bridge = std::sync::Arc::downgrade(&side_bridge);
+        hub.on_unregister(std::sync::Arc::new(
+            move |client: crate::broadcast::ClientId| {
+                let Some(bridge) = weak_bridge.upgrade() else {
+                    return;
+                };
+                let owner = client;
+                // 收尾要等 runner 收敛,不能占着拆连方的线程。
+                tokio::spawn(async move {
+                    bridge
+                        .close_for_owner(
+                            owner.as_str(),
+                            yi_agent_runtime::side_conversation::CloseReason::ClientDisconnected,
+                        )
+                        .await;
+                });
+            },
+        ));
+    }
+
+    // 在途旁支任务。见 `AppState::side_tasks`:任务自己把结果写回客户端,
+    // 主循环只负责在收尾时把它们取消掉。
     let mut side_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-    // 旁支分页快照:一个宿主一份。连接断开时摘掉它的 token(见读循环的错误臂),
-    // 关闭 side 时由注册表撤销(见 `close`)。两侧共用同一份,否则「关闭即失效」
-    // 只会作用于其中一边。
-    let side_replay = crate::side_conversation::shared_replay_store();
-    side_registry.attach_replay(side_replay.clone()).await;
-    side_registry.attach_hub(Arc::clone(&hub));
 
     // 进程级探测去重表：整个主循环共用一份，`model/probe` 与 `model/upsert`
     // 的后台探测都从这里 `try_begin`。只活在内存里，重启即清空。
@@ -508,10 +525,10 @@ where
                         if client == crate::broadcast::ClientId::local() {
                             return Err(e);
                         }
+                        // 旁支是单端私有的:连接没了,它开过的旁支随之销毁。
+                        // 这条由扇出中心的注销钩子统一处理(见上方
+                        // `hub.on_unregister`),此处无须再写一遍。
                         hub.unregister(&client);
-                        // 该连接的快照 token 随之作废:没人能再续页,继续钉住
-                        // item 只会白占宿主 128 MiB 额度。
-                        side_replay.lock().await.release_connection(client.as_str());
                         continue;
                     }
                 };
@@ -683,9 +700,8 @@ where
                             relay_url: relay_url.as_deref(),
                             live_side_parents: Some(&live_parents),
                             live_sessions: Some(&live_sessions),
-                            side_registry: &side_registry,
+                            side_bridge: &side_bridge,
                             side_tasks: &mut side_tasks,
-                            side_replay: &side_replay,
                         }
                     };
                 }
@@ -851,18 +867,11 @@ where
                             // 必须看到同一个 id,否则客户端会把「重连」当成
                             // 「宿主换代」而丢掉本地基线。
                             "capabilities": {
-                                // 两个能力位都跟随本机开关；宿主 id 与它们无关
-                                //（下一行），客户端靠 id 区分「重连」与「宿主换代」。
-                                //
-                                // `side_conversation_v1` 是旧的分页/通知契约，
-                                // `side_snapshot_lifecycle_v1` 是本次「退出即销毁 +
-                                // 票据准入」的契约。新前端必须两个都为 true 才开放
-                                // 入口：只认旧位会按「返回后仍可恢复」的旧语义使用一块
-                                // 已经不可恢复的界面。
-                                "side_conversation_v1": (side_gate)(),
-                                "side_snapshot_lifecycle_v1": (side_gate)(),
+                                // 单一能力位：4 个 RPC + 3 条定向通知。旧的两个
+                                // 能力位(分页契约、票据/退出契约)已随实现一并删除，
+                                // 前端只认这一个位。
+                                "side_conversation_v2": (side_gate)(),
                             },
-                            "sideHostInstanceId": side_registry.host_instance_id(),
                             "syncPlan": sync_plan,
                         });
                         // 出站帧压缩协商（spec §3.1.2）：只认 WS 客户端显式声明的
@@ -940,14 +949,10 @@ where
                     );
                 }
             }
-            // 旁支后台任务必须在这里被**轮询**才真的跑:`JoinSet` 的 task 只在
-            // 集合被 poll 时推进(它持有 spawn 出去的 future)。丢掉这一臂,所有
-            // `side/open` 都会永远挂着不回。`if !is_empty()` 让集合空时该 future
-            // 不参与竞争,省掉每轮一次的空转。
+            // 旁支任务只在该集合被 poll 时推进(它持有 spawn 出去的 future)。
+            // 这一臂不能省:少了它,所有 `side/open` 都会永远挂着不回。
             Some(joined) = side_tasks.join_next(), if !side_tasks.is_empty() => {
-                // 任务自己负责把结果/错误写回客户端(`SideResponseSender`),这里
-                // 只剩「panic 也要留个痕」——静默吞掉 join 错误会让一个每次都
-                // panic 的处理路径看起来只是「客户端没收到回复」。
+                // 任务自己负责把结果写回客户端;这里只剩「panic 也要留个痕」。
                 if let Err(error) = joined
                     && error.is_panic() {
                     eprintln!("[app-server] side task panicked: {error}");
@@ -1231,11 +1236,14 @@ where
         lease.shutdown().await;
     }
 
-    // 旁支收口:先掐掉还在跑的创建/关闭任务,再让注册表把各 runner 停干净
-    // (它要等核心任务真正 quiescent,所以必须 await)。放在 detached runtime
-    // 之前:runner 里的工具可能还握着项目 root 的资源。
+    // 旁支收口:先取消在途 RPC 任务,再让管理器把每个 runner 停干净(它要等
+    // 核心任务真正 quiescent,所以必须 await)。顺序不能反——一个卡在父来源
+    // 解析里的 `open` 若在收口之后才落地,会对着已经排空的管理器写一帧
+    // 「打开成功」。放在 detached runtime 之前:runner 里的工具可能还握着项目
+    // root 的资源。
     side_tasks.abort_all();
-    side_registry.shutdown().await;
+    while side_tasks.join_next().await.is_some() {}
+    side_bridge.shutdown().await;
 
     // 进程退出前断开所有项目 root。同步调用:已经不在热路径上,而进程即将结束。
     for binding in attached_runtimes(&runtimes) {

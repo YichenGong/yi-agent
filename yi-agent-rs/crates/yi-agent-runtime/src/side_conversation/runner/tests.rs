@@ -10,56 +10,32 @@ use std::time::Duration;
 use futures::StreamExt;
 
 use super::*;
-use crate::side_conversation::SideHostResources;
 use crate::side_conversation::test_support::{
-    CapturingProvider, PendingProvider, StaticRoots, source_with_pending_provider,
+    CapturingProvider, PendingProvider, source_with_pending_provider,
 };
 use yi_agent_core::{ContentBlock, Provider, ToolRegistry};
-use yi_agent_tools::SideBlockingPool;
 
 const TEST_SIDE_ID: &str = "11111111-1111-4111-8111-111111111111";
 
-/// A feasible runner plus the temp dirs that must outlive it.
+/// Builds runners backed by a temp workspace that must outlive them.
 struct Fixture {
-    _instance: tempfile::TempDir,
     _workspace: tempfile::TempDir,
-    host: Arc<SideHostResources>,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let instance = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let host = SideHostResources::new(
-            instance.path().to_path_buf(),
-            Arc::new(SideBlockingPool::new(8, 2, 8, 2)),
-        )
-        .unwrap();
         Self {
-            _instance: instance,
-            _workspace: workspace,
-            host,
+            _workspace: tempfile::tempdir().unwrap(),
         }
     }
 
-    /// Build a runner from `source`, preparing its resources for real.
+    /// Build a runner from `source`.
     ///
-    /// The source is repointed at the fixture's workspace: a real side always has
-    /// a live parent cwd, and `SideReadAccess` canonicalises it at construction.
+    /// The source is repointed at the fixture's workspace so a side's cwd is a
+    /// real, live directory (a real side always has one).
     async fn runner(&self, mut source: EffectiveSideSource) -> SideConversationRunner {
-        let workspace = self._workspace.path().to_path_buf();
-        source.primary = workspace.clone();
-        source.roots = vec![workspace.clone()];
-        source.current_roots = Arc::new(StaticRoots(vec![workspace]));
-        let lease = self.host.reserve_slot(TEST_SIDE_ID).unwrap();
-        let prepared = self
-            .host
-            .prepare(Arc::clone(&lease), &source, CancellationToken::new())
-            .await
-            .unwrap();
-        // A side has no tools; the factory only carries its identity.
-        let tools = SideToolSetupFactory::new(TEST_SIDE_ID.to_string());
-        SideConversationRunner::new(TEST_SIDE_ID.to_string(), source, prepared, tools).unwrap()
+        source.primary = self._workspace.path().to_path_buf();
+        SideConversationRunner::new(TEST_SIDE_ID.to_string(), source).unwrap()
     }
 }
 
@@ -529,21 +505,19 @@ impl yi_agent_core::Provider for UsageProvider {
     }
 }
 
-/// 旁支的模型必须**知道**自己在旁支里。
+/// 旁支的边界必须真的到达模型。
 ///
-/// 这条测的是真实装配出来的 Session，而不是 `side_context` 自己的单元测试：
-/// 那个模块的测试证明 `snapshot_for_side` 会追加边界，却证明不了 runner 真的
-/// 调用了它。此前 runner 只是把 `forkable_messages` 原样 push 进新 Session，
-/// 于是模型拿到父的完整历史 + 父的 system prompt、**没有任何一句话**说明这是
-/// 一条只读旁支——现象就是它接着干主会话的活。
+/// Task 1 把边界从「最后一条 User 消息」挪进了 system prompt。runner 必须让这条
+/// prompt 真的进入本会话：本测试断言 side 的会话**没有**边界消息（否则会和第一
+/// 个旁问形成连续 user），而 side 的 config 里带着边界声明。
 #[tokio::test]
-async fn side_runner_injects_the_hidden_boundary_once() {
+async fn side_runner_keeps_the_boundary_in_the_prompt_not_the_transcript() {
     let fixture = Fixture::new();
     let (source, _provider) = source_with_pending_provider();
     let runner = fixture.runner(source).await;
 
     let messages = runner.session_snapshot();
-    let boundary_count = messages
+    let boundary_messages = messages
         .iter()
         .flat_map(|m| &m.content)
         .filter(|block| {
@@ -552,20 +526,19 @@ async fn side_runner_injects_the_hidden_boundary_once() {
         })
         .count();
     assert_eq!(
-        boundary_count, 1,
-        "exactly one boundary: appending it per turn would stack, and skipping it \
-         leaves the model with no idea it is a side conversation"
+        boundary_messages, 0,
+        "the boundary must not be a transcript message any more: it would sit in \
+         front of the first side question as a second consecutive user turn"
     );
-    // 边界必须是**最后一条**：它之后的消息才是当前任务。
-    assert_eq!(
-        messages.last().unwrap().content,
-        vec![ContentBlock::Text(yi_agent_core::SIDE_BOUNDARY.to_string())],
-        "the inherited history must end on the boundary marker"
-    );
-    // 继承的父历史仍在边界之前，没有被裁剪掉。
+    // 继承的父历史仍在，没有被边界或裁剪吃掉。
     assert!(
-        messages.len() > 1,
-        "the parent's safe history must be inherited, not replaced by the marker"
+        messages.len() >= 2,
+        "the parent's safe history must be inherited"
+    );
+    let prompt = runner.config.system_prompt.clone().unwrap_or_default();
+    assert!(
+        prompt.ends_with(yi_agent_core::SIDE_BOUNDARY),
+        "the side's prompt must end on the boundary declaration: {prompt}"
     );
 }
 

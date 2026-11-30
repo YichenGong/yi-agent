@@ -50,9 +50,13 @@ pub(crate) async fn handle(
                         // 放在宿主而不是前端：开关也可能经 CLI 拨（那时前端根本
                         // 不存在）。CLI 拨完正在跑的 TUI 不会热重载，但**这个
                         // 进程里的旁支会立刻停下**——那是「立即关闭」的含义。
-                        let registry = Arc::clone(state.side_registry);
+                        let bridge = Arc::clone(state.side_bridge);
                         tokio::spawn(async move {
-                            registry.close_all().await;
+                            bridge
+                                .close_all(
+                                    yi_agent_runtime::side_conversation::CloseReason::FeatureDisabled,
+                                )
+                                .await;
                         });
                     }
                     // 开关只改配置。看板清单由用户显式添加某个项目时写入

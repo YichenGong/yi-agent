@@ -3,8 +3,7 @@
 /**
  * `side/open` 的参数。
  *
- * `entry_id` 是**必填**的:没有票据不能创建环境,所以旧客户端那个只有
- * `parentThreadId` 的形状在新宿主上直接是 `invalid_params`,而不是一条绕过
- * 准入的旁路。
+ * `requestId` 是幂等键：同一 (owner, requestId) 重复 open 返回同一个 side，
+ * 换一个 requestId 而该父已有旁支则是 `side_busy`。
  */
-export type SideOpenParams = { parentThreadId: string, entryId: string, };
+export type SideOpenParams = { parentThreadId: string, requestId: string, };

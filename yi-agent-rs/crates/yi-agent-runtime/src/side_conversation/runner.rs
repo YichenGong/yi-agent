@@ -2,8 +2,8 @@
 //!
 //! The runner owns everything a side turn needs: the side's **own** `Session`
 //! (forked once from a consistent parent snapshot), the managed core run, the
-//! provider stream, the bounded event pump and the resource lease. Four
-//! guarantees shape the design:
+//! provider stream and the bounded event pump. It holds no disk resources: a side
+//! is pure memory and an empty tool registry. Four guarantees shape the design:
 //!
 //! 1. **A stop really stops.** `interrupt` and the 10-minute cap cancel the turn's
 //!    IO token and the run's core control; the pump then joins the *actual* core
@@ -28,10 +28,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use yi_agent_core::managed_run::{BudgetedAgentEvent, ManagedRunControl, ManagedRunLimits};
-use yi_agent_core::{Agent, AgentConfig, AgentEvent, Session, TokenUsage, forkable_messages};
+use yi_agent_core::{
+    Agent, AgentConfig, AgentEvent, Session, TokenUsage, ToolRegistry, forkable_messages,
+};
 
-use super::policy::SideToolSetupFactory;
-use super::resources::PreparedSideResources;
 use super::source::EffectiveSideSource;
 use super::{SideError, SideErrorReason, SideResult};
 
@@ -232,8 +232,6 @@ pub struct SideConversationRunner {
     /// The side's own session; never the parent's handle.
     session: Arc<Mutex<Session>>,
     config: AgentConfig,
-    tools: SideToolSetupFactory,
-    resources: PreparedSideResources,
     status: SideStatus,
     active: Option<ActiveTurn>,
     usage: SideUsage,
@@ -256,12 +254,7 @@ impl SideConversationRunner {
     /// The session is forked **once**, here: from then on the side and the parent
     /// evolve independently, and a later parent compaction cannot reach into this
     /// conversation.
-    pub fn new(
-        side_id: String,
-        source: EffectiveSideSource,
-        resources: PreparedSideResources,
-        tools: SideToolSetupFactory,
-    ) -> SideResult<Self> {
+    pub fn new(side_id: String, source: EffectiveSideSource) -> SideResult<Self> {
         let (snapshot, config) = {
             let guard = source
                 .session
@@ -274,7 +267,12 @@ impl SideConversationRunner {
                     "父会话还没有可继承的历史",
                 ));
             }
-            (snapshot, source.config.clone())
+            // Guarantee the fixed policy + boundary suffix even when no cached
+            // effective config was frozen: `side_agent_config` is idempotent, so an
+            // already-prepared prompt is left untouched while a raw parent config
+            // gains the side boundary. Without it the model could read the
+            // inherited transcript as its own pending parent task.
+            (snapshot, yi_agent_core::side_agent_config(&source.config))
         };
         if config.model.trim().is_empty() {
             return Err(SideError::new(
@@ -282,13 +280,12 @@ impl SideConversationRunner {
                 "旁支没有可用的继承模型",
             ));
         }
-        // The hidden boundary is appended **here**, once, on the copy that only
-        // this side owns. Doing it on the parent's handle or again on every turn
-        // would either leak side-only text into the parent or stack the marker.
-        //
-        // Reusing `snapshot_for_side` keeps trimming and marker insertion in the
-        // one place core defines them, instead of open-coding the same rule in the
-        // runner and letting the two drift.
+        // The snapshot copy is trimmed here, once, on the history that only this
+        // side owns, so the parent's handle is never touched. `snapshot_for_side`
+        // drops a trailing unanswered user turn / tool round-trip and sanitizes
+        // media, which keeps strict role alternation for the first side question.
+        // The boundary itself is in the system prompt (added via the config above),
+        // not in this transcript.
         let side_snapshot = yi_agent_core::snapshot_for_side(&Session::from_messages(snapshot))
             .map_err(|_| {
                 SideError::new(
@@ -307,8 +304,6 @@ impl SideConversationRunner {
             source,
             session: Arc::new(Mutex::new(session)),
             config,
-            tools,
-            resources,
             status: SideStatus::Idle,
             active: None,
             usage: SideUsage::default(),
@@ -352,18 +347,11 @@ impl SideConversationRunner {
         self.last_error.as_ref()
     }
 
-    /// The side's private directory; its lease keeps it alive until the runner and
-    /// every work handle are gone.
-    pub fn resource_dir(&self) -> &std::path::Path {
-        self.resources.lease.dir()
-    }
-
-    /// A copy of the side's own history, marker included.
+    /// A copy of the side's own history.
     ///
     /// Exists so a test can assert on what the model actually receives (the
-    /// inherited prefix **and** the hidden boundary) instead of on the source it
-    /// was built from: the whole failure this guards against was a runner that
-    /// looked correct but never appended the marker.
+    /// inherited snapshot) instead of on the source it was built from. The
+    /// boundary itself lives in the system prompt, not here.
     pub fn session_snapshot(&self) -> Vec<yi_agent_core::Message> {
         self.session
             .lock()
@@ -411,10 +399,12 @@ impl SideConversationRunner {
         // A fresh IO token per turn: the previous turn's token must never cancel
         // this one, and this one must never cancel the side's lifetime.
         let io = CancellationToken::new();
-        let registry = self.tools.build_for_turn(io.clone())?;
+        // A side has zero tools, by construction: an empty registry, never a
+        // filtered copy of the parent's. This is what makes a hallucinated call
+        // fail in core as an unknown tool instead of reaching the workspace.
         let mut agent = Agent::new(
             Arc::clone(&self.source.provider),
-            Arc::new(registry),
+            Arc::new(ToolRegistry::default()),
             self.config.clone(),
         )
         .with_session_arc(Arc::clone(&self.session));
@@ -554,8 +544,7 @@ impl SideConversationRunner {
         Ok(())
     }
 
-    /// Close the conversation: refuse new turns, stop the active one, and keep the
-    /// resources until their last owner drops.
+    /// Close the conversation: refuse new turns and stop the active one.
     pub async fn close(&mut self) -> SideResult<()> {
         if matches!(self.status, SideStatus::Closed) {
             return Ok(());

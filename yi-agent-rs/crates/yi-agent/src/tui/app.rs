@@ -124,15 +124,24 @@ pub struct SideRuntime {
     /// 夹具直接注入脚本化帧，而帧必须带**同一个** entry 才被授权——没有种子
     /// 就只能让测试去猜一个随机 UUID。种子只影响初始值，不改授权判据。
     pub entry_seed: Option<String>,
+    /// 实时判读旁支是否启用。
+    ///
+    /// `None` 表示「通道在就等于启用」——这是测试与既有构造沿用至今的语义。
+    /// 生产传入读取实验开关的闭包,于是用户在设置里打开/关闭后,再敲一次
+    /// `/side` 就立即生效,而不必重启进程。开关只是**入口闸门**:关掉时提示
+    /// 未启用,不拆已建好的通道(它们零副作用,便宜的常驻正是动态开关的前提)。
+    pub live_enabled: Option<fn() -> bool>,
 }
 
 impl SideRuntime {
-    /// 无旁支能力。
+    /// 无旁支能力。仅测试用(生产一律 `run_loop_with_side`)。
+    #[cfg(test)]
     pub fn disabled() -> Self {
         Self {
             commands: None,
             events: None,
             entry_seed: None,
+            live_enabled: None,
         }
     }
 
@@ -144,7 +153,14 @@ impl SideRuntime {
             commands: Some(commands),
             events: Some(events),
             entry_seed: None,
+            live_enabled: None,
         }
+    }
+
+    /// 生产：把入口能力绑到实时开关。
+    pub fn with_live_enabled(mut self, check: fn() -> bool) -> Self {
+        self.live_enabled = Some(check);
+        self
     }
 
     /// 仅测试：预置入场标识，让脚本化帧能通过授权。
@@ -153,9 +169,19 @@ impl SideRuntime {
         self.entry_seed = Some(entry.into());
         self
     }
+}
 
-    pub fn is_enabled(&self) -> bool {
-        self.commands.is_some()
+/// 计算本帧旁支是否可用:通道必须在,且(若注入了实时开关)开关必须开着。
+fn live_side_capable(
+    commands: &Option<tokio::sync::mpsc::Sender<crate::side_driver::SideDriverCommand>>,
+    live_enabled: Option<fn() -> bool>,
+) -> bool {
+    if commands.is_none() {
+        return false;
+    }
+    match live_enabled {
+        Some(check) => check(),
+        None => true,
     }
 }
 
@@ -1555,11 +1581,11 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
 ) -> std::io::Result<usize> {
     // 能力判定必须在拆通道**之前**:`SideRuntime::is_enabled` 是唯一判据,
     // 拆开之后只剩 `Option`,各处很容易把「通道还在」当成「能力还在」。
-    let side_capable = side_runtime.is_enabled();
     let SideRuntime {
         commands: side_commands,
         events: mut side_events,
         entry_seed,
+        live_enabled,
     } = side_runtime;
     // 旁支命令通道挂在 `TuiChannels.side` 上,于是所有按键/斜杠入口都能从
     // 同一处取到它,不必再往下传一个参数。`None` 表示本会话没有旁支能力。
@@ -1623,6 +1649,9 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
 
         // 当前可见的是哪一份视图。每帧重算:back/打开旁支只改状态,不重启循环。
         let in_side = side_session.in_side();
+        // 实验开关也可能在本帧之前被改:每帧重算旁支能力,让 `/side` 立刻反映
+        // 新值,而不必重启进程。
+        let side_capable = live_side_capable(&channels.side, live_enabled);
 
         let size = terminal.size()?;
         let width = size.width;
@@ -4082,6 +4111,16 @@ fn send_side_command(
 /// `/side-close`, because the command has been consumed and re-entering a side
 /// must not leave a stale command sitting in the draft to be executed again.
 fn submit_side_draft(side: &mut SideSession, channels: &TuiChannels) -> KeyOutcome {
+    // 运行中回车:不取走草稿、不提交。`SideManager` 只允许一轮在跑,此时把问题
+    // 发出去只会收到 `turn_in_progress` 并被静默丢弃——用户看到的是「按了回车,
+    // 我打的字没了,也没有回答」。保留原稿并明确告诉他等这一轮结束(或按 Esc 停)。
+    //
+    // 这个判断必须在 `take_submitted()` **之前**:取走再放回是两条路径,而
+    // 「取走但没放回」的 bug 已经出现过——直接不取最稳。
+    if side.side_running() {
+        side.notice = Some("旁问正在回答，请等待本轮结束或按 Esc 停止".to_string());
+        return KeyOutcome::None;
+    }
     let text = side.input.take_submitted();
     if text.trim().is_empty() {
         return KeyOutcome::None;
@@ -18328,6 +18367,38 @@ mod notification_tests {
 
         assert_eq!(side.input.buffer, "/side 另一个问题");
         assert!(h.side_cmd_rx.try_recv().is_err());
+    }
+
+    /// 运行中回车：保留原草稿、不投递，并显示明确的等待提示。
+    ///
+    /// 这是这一轮要修的「按了回车，我打的字没了、也没有回答」：`SideManager`
+    /// 只允许一轮在跑，此时提交只会收到 `turn_in_progress` 被静默丢弃。正确
+    /// 行为是不取走草稿，并明确告诉用户等这一轮结束或按 Esc 停。
+    #[test]
+    fn side_repair_submit_while_running_keeps_the_draft() {
+        let mut h = side_repair_harness();
+        let mut side = SideSession::new(TuiTheme::DARK);
+        side.entry_id = Some("entry-1".into());
+        side.views.open("side-1".into(), 1);
+        side.active_turn_id = Some("turn-1".into());
+        side.views.side.as_mut().unwrap().running = true;
+
+        type_into_side(&mut side, &h.channels, "这个问题要等一轮");
+        press_side(&mut side, &h.channels, KeyCode::Enter);
+
+        assert_eq!(
+            side.input.buffer, "这个问题要等一轮",
+            "运行中回车必须保留原草稿，不能悄悄吃掉用户输入"
+        );
+        assert!(
+            h.side_cmd_rx.try_recv().is_err(),
+            "运行中不能再投递第二个问题（会被 manager 以 busy 拒掉）"
+        );
+        let notice = side.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("正在回答") && notice.contains("Esc"),
+            "必须提示等待或按 Esc 停止，实际: {notice}"
+        );
     }
 
     /// 旁支里的 `/q`、`/quit` 是应用退出，不能被当作问题发给模型。

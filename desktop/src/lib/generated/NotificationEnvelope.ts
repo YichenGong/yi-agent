@@ -4,7 +4,6 @@ import type { AgentTraceRow } from "./AgentTraceRow";
 import type { DelegationFailurePayload } from "./DelegationFailurePayload";
 import type { Item } from "./Item";
 import type { SideStatusWire } from "./SideStatusWire";
-import type { SideSummaryWire } from "./SideSummaryWire";
 import type { SideUsageWire } from "./SideUsageWire";
 import type { ThreadStatus } from "./ThreadStatus";
 import type { TurnStatus } from "./TurnStatus";
@@ -20,11 +19,7 @@ export type NotificationEnvelope = { jsonrpc: string, } & ({ "method": "thread/s
  * 该会话选中的清单条目显示名(`None`＝跟随全局默认)。`model` 是解析后的
  * 生效串,`model_ref` 是用户在清单里选中的那一条,客户端据此回显。
  */
-model_ref?: string | null, } } | { "method": "thread/historyReady", "params": { thread_id: string, request_token: string, } } | { "method": "turn/started", "params": { thread_id: string, turn_id: string, } } | { "method": "thread/status/updated", "params": { thread_id: string, status: ThreadStatus, } } | { "method": "thread/delegationStatus/updated", "params": { thread_id: string, turn_id: string, ready: boolean, failure?: DelegationFailurePayload | null, } } | { "method": "thread/modelChanged", "params": { thread_id: string, model: string, } } | { "method": "thread/permissionModeChanged", "params": { thread_id: string, mode: "normal" | "yolo", } } | { "method": "thread/readStateChanged", "params": { thread_id: string, last_read_at: number, last_completed_at: number, } } | { "method": "side/changed", "params": { parent_thread_id: string, side_id: string, generation: number, seq: number, summary: SideSummaryWire, } } | { "method": "side/itemUpdated", "params": { parent_thread_id: string, side_id: string, generation: number, seq: number, turn_id: string, item: Item, } } | { "method": "side/turnCompleted", "params": { parent_thread_id: string, side_id: string, generation: number, seq: number, turn_id: string, status: SideStatusWire, 
-/**
- * 该轮的失败原因(稳定 reason 串),成功时为 `None`。
- */
-reason?: string | null, error?: string | null, usage: SideUsageWire, } } | { "method": "side/closed", "params": { parent_thread_id: string, side_id: string, generation: number, seq: number, 
+model_ref?: string | null, } } | { "method": "thread/historyReady", "params": { thread_id: string, request_token: string, } } | { "method": "turn/started", "params": { thread_id: string, turn_id: string, } } | { "method": "thread/status/updated", "params": { thread_id: string, status: ThreadStatus, } } | { "method": "thread/delegationStatus/updated", "params": { thread_id: string, turn_id: string, ready: boolean, failure?: DelegationFailurePayload | null, } } | { "method": "thread/modelChanged", "params": { thread_id: string, model: string, } } | { "method": "thread/permissionModeChanged", "params": { thread_id: string, mode: "normal" | "yolo", } } | { "method": "thread/readStateChanged", "params": { thread_id: string, last_read_at: number, last_completed_at: number, } } | { "method": "side/itemUpdated", "params": { side_id: string, seq: number, item: Item, } } | { "method": "side/turnCompleted", "params": { side_id: string, seq: number, turn_id: string, status: SideStatusWire, error?: string, usage: SideUsageWire, } } | { "method": "side/closed", "params": { side_id: string, parent_thread_id: string, 
 /**
  * `CloseReason::as_str()` 的稳定串。
  */

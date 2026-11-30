@@ -259,8 +259,6 @@ pub(crate) async fn start_thread_core(
             thread_id.clone(),
             &agent,
             cwd,
-            crate::side_conversation::live_roots(cwd, &extra_roots),
-            Default::default(),
         )
     });
 

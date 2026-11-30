@@ -453,18 +453,16 @@ pub(crate) struct AppState<'a> {
     /// 这张表是它的影子：会话建立时登记、退出时按指针比较摘除。`None` = 该宿主
     /// 不支持热生效（裸装配的测试、嵌入运行时），探测只广播不投递。
     pub(crate) live_sessions: Option<&'a Arc<crate::live_sessions::LiveSessions>>,
-    /// 旁支注册表。`Arc` 是进程级唯一实例:`open` 必须让桌面与手机拿到**同一个**
+    /// 旁支桥接。`Arc` 是进程级唯一实例:`open` 必须让桌面与手机拿到**同一个**
     /// runner,按连接各建一份就会给同一个父开两条供应商流。
-    pub(crate) side_registry: &'a Arc<crate::side_conversation::SideRegistry>,
-    /// 宿主级的旁支后台任务集合。`serve()` 在返回前 `abort_all()`。
+    pub(crate) side_bridge: &'a Arc<crate::side_conversation::SideAppBridge>,
+    /// 在途的旁支任务(`open` / `turnStart` / `turnInterrupt` / `close`)。
     ///
-    /// 之所以是 `JoinSet` 而不是裸 `spawn`:旁支任务的寿命可以长于一个请求
-    /// (创建要读盘、关闭要等核心任务收敛),没有统一持有者就无法在宿主退出时
-    /// 收口,也无法在测试里确定地清空。
+    /// 四个方法都要等真活(解析父来源、等 runner 收敛),所以不能内联 `await`
+    /// 在请求路径上;但「移出请求路径」不等于「没人管」——transport 收尾时必须
+    /// 先取消它们,再去收口管理器,否则一个卡在解析里的 `open` 会在管理器已经
+    /// 拒绝新旁支之后才把结果写回来。
     pub(crate) side_tasks: &'a mut tokio::task::JoinSet<()>,
-    /// 旁支分页快照登记表。进程级共享:宿主级上限(8 份 / 128 MiB)是对**宿主**
-    /// 约束的资源,按连接各建一份就执行不了它。
-    pub(crate) side_replay: &'a crate::side_conversation::SharedReplayStore,
 
     // ---- 远端 SSH 执行(实验开关 `remote_ssh`) ----
     /// 实例状态根,`remote/relayTargets` 从它下面读 `remote.json` 与

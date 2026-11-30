@@ -4,6 +4,10 @@
 
 yi-agent 的核心库，定义消息模型、工具系统、Provider 抽象和 Agent 主循环，不包含任何具体 provider 实现、工具实现或持久化实现。
 
+## `/side` 上下文与 `side_read` 死代码清理
+
+- [x] 旁问快照不再追加 `Role::User` 边界、改裁到末尾 `Role::Assistant`；`SIDE_BOUNDARY` 并入 system prompt；删除 `yi-agent-tools/src/side_read/` — [spec](../superpowers/specs/2026-11-30-side-conversation-simplification-design.md) §3.2 · [plan](../superpowers/plans/2026-11-30-side-conversation-simplification.md) Task 1。`crates/yi-agent-core/src/side_context.rs`：`snapshot_for_side`（`:145`）在 `sanitize_side_blocks` 后裁掉尾部未回答的 `Role::User`，确保旁支首问入栈后严格角色交替（`snapshot_does_not_end_with_user_boundary_or_trailing_unanswered_user`）；`SIDE_BOUNDARY`（`:22`）合并进 `SIDE_SYSTEM_POLICY`，`side_agent_config`（`:76`）/`side_system_prompt`（`:199`）幂等追加（`side_agent_config_includes_boundary_and_policy_in_system_prompt`）。`crates/yi-agent-tools/src/side_read/` 整目录已删除（`ls crates/yi-agent-tools/src/ | grep side` 无输出）。判据：`cargo nextest run --all-features -p yi-agent-core -E 'test(side)'` → 49 passed。
+
 ## 范围边界
 
 **做什么：**

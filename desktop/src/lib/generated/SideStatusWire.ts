@@ -3,8 +3,8 @@
 /**
  * 旁支生命周期的线上镜像。
  *
- * runtime 的 `SideStatus` 刻意不依赖 ts-rs(桌面绑定生成器属于宿主层)。这里
- * 镜像一份,并由 [`SideStatusWire::from_runtime`] 的**穷尽 match** 保证同步:
- * runtime 新增一个变体,那个 match 就不再编译,不会被静默落下。
+ * runtime 的 `SideStatus` 刻意不依赖 ts-rs（桌面绑定生成器属于宿主层）。这里
+ * 镜像一份，并由 [`SideStatusWire::from_runtime`] 的**穷尽 match** 保证同步：
+ * runtime 新增一个变体，那个 match 就不再编译，不会被静默落下。
  */
 export type SideStatusWire = "creating" | "idle" | "running" | "failed" | "closing" | "closed";

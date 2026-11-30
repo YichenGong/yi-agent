@@ -54,7 +54,7 @@ export interface SideInputPolicyInput {
   running: boolean;
   attachmentCount: number;
   text: string;
-  /** 该宿主是否声明了 `side_conversation_v1`。 */
+  /** 该宿主是否声明了 `side_conversation_v2`（4 RPC + 3 定向通知）。 */
   supported: boolean;
   /** 本设备能不能下发 Control 类操作（Observe 不能）。 */
   canControl: boolean;
@@ -191,15 +191,42 @@ function validateSideCommand(
         return { action: "blocked", reason: "旁问里不能再次发起旁问" };
       }
       if (!input.canControl) {
-        // 只读设备**无参**的 open 是查看例外：它只 list/readItems 已有旁问，
-        // 不创建 runner、不提问（spec §4.3）。带问题就必须拒绝——发问是 Control。
-        if (command.question !== "") {
-          return { action: "blocked", reason: "只读设备只能查看旁问，不能发起提问" };
-        }
-        return { action: "executeSideCommand", command };
+        // 单活模型删掉了 Observe 旁观入口：只读设备不能发起旁问，连「查看已有」
+        // 也没有了（服务端定向通知只发给 owner 连接，旁支不再有多端旁观）。
+        return { action: "blocked", reason: "只读设备不能发起旁问" };
       }
       // 父会话跑着也能开旁支——这正是它存在的理由。手机上 Stop-only 的既有
       // 约束只管普通文字，不管这条显式命令（spec §9.3「精确例外」）。
       return { action: "executeSideCommand", command };
+  }
+}
+
+/**
+ * 把 `side/closed` 的稳定原因串翻成一句人能读的说明（spec §6.1）。
+ *
+ * 原因串由运行时 `CloseReason::as_str()` 产生，是契约的一部分；这里只做展示。
+ * 未知串按原文回显——比编一句「旁问已关闭」更接近事实，也让新增原因在升级
+ * 前端之前仍可读。
+ */
+export function describeCloseReason(reason: string): string {
+  switch (reason) {
+    case "user_closed":
+      return "这条旁问已关闭";
+    case "expired":
+      return "这条旁问因长时间空闲已关闭";
+    case "parent_cleared":
+      return "父会话被清空，这条旁问已关闭";
+    case "parent_deleted":
+      return "父会话被删除，这条旁问已关闭";
+    case "host_shutdown":
+      return "宿主已退出，这条旁问已关闭";
+    case "client_disconnected":
+      return "连接已断开，这条旁问已关闭";
+    case "feature_disabled":
+      return "旁问功能已关闭，这条旁问已关闭";
+    case "resource_lost":
+      return "旁问依赖的资源已失效，这条旁问已关闭";
+    default:
+      return `这条旁问已关闭（${reason}）`;
   }
 }

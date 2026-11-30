@@ -2,9 +2,8 @@
 
 /**
  * `side/turnStart` 的参数。
+ *
+ * 没有 `attachments`：旁支不接受任何文件，多塞字段会被 `deny_unknown_fields`
+ * 拒掉，而不是被静默忽略。
  */
-export type SideTurnStartParams = { sideId: string, text: string, 
-/**
- * 规范 UUID(36 ASCII 字符)。去重表用它做键,故大小写与连字符都必须规范。
- */
-clientRequestId: string, };
+export type SideTurnStartParams = { sideId: string, requestId: string, text: string, };

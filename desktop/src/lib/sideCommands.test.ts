@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  describeCloseReason,
   parseSideCommand,
   sideInputPolicy,
   type SideInputPolicyInput,
@@ -155,31 +156,13 @@ describe("sideInputPolicy: opening a side", () => {
     expect(decision.reason).toContain("不支持");
   });
 
-  it("lets a read-only device view an existing side with a bare /side", () => {
-    // 无参 `/side` 在 Observe 上是「查看已有旁问」：只 list + readItems，
-    // 不创建 runner、不提问，所以不该被权限挡住（spec §4.3）。
-    expect(
-      sideInputPolicy(base({ canControl: false, text: "/side" })),
-    ).toEqual({ action: "executeSideCommand", command: { kind: "open", question: "" } });
-    expect(
-      sideInputPolicy(base({ canControl: false, text: "/btw  " })).action,
-    ).toBe("executeSideCommand");
-  });
-
-  it("refuses to ask a question from a read-only device", () => {
-    const decision = sideInputPolicy(
-      base({ canControl: false, text: "/btw why is it slow?" }),
-    );
-    expect(decision.action).toBe("blocked");
-    expect(decision.reason).toContain("只能查看");
-  });
-
-  it("refuses a question from a read-only device even without extra words", () => {
-    const decision = sideInputPolicy(
-      base({ canControl: false, text: "/side ping" }),
-    );
-    expect(decision.action).toBe("blocked");
-    expect(decision.reason).toContain("只读");
+  it("refuses any side open from a read-only device (no Observe spectator entry)", () => {
+    // 单活模型删掉了 Observe 旁观入口：只读设备上连无参 `/side` 都被拒绝。
+    for (const text of ["/side", "/btw", "/btw  ", "/side ping", "/btw why?"]) {
+      const decision = sideInputPolicy(base({ canControl: false, text }));
+      expect(decision.action, text).toBe("blocked");
+      expect(decision.reason, text).toContain("只读");
+    }
   });
 
   it("refuses nested sides instead of re-routing to the parent input", () => {
@@ -288,5 +271,30 @@ describe("sideInputPolicy: aliases and lookalikes", () => {
     const filled = sideInputPolicy(base({ text: "/side " }));
     expect(filled.action).toBe("executeSideCommand");
     expect(filled.command).toEqual({ kind: "open", question: "" });
+  });
+});
+
+describe("describeCloseReason", () => {
+  it("maps every runtime CloseReason to a readable sentence", () => {
+    // 原因串来自 `CloseReason::as_str()`（契约的一部分）。
+    expect(describeCloseReason("user_closed")).toBe("这条旁问已关闭");
+    expect(describeCloseReason("expired")).toBe("这条旁问因长时间空闲已关闭");
+    expect(describeCloseReason("parent_cleared")).toBe("父会话被清空，这条旁问已关闭");
+    expect(describeCloseReason("parent_deleted")).toBe("父会话被删除，这条旁问已关闭");
+    expect(describeCloseReason("host_shutdown")).toBe("宿主已退出，这条旁问已关闭");
+    expect(describeCloseReason("client_disconnected")).toBe(
+      "连接已断开，这条旁问已关闭",
+    );
+    expect(describeCloseReason("feature_disabled")).toBe(
+      "旁问功能已关闭，这条旁问已关闭",
+    );
+    expect(describeCloseReason("resource_lost")).toBe(
+      "旁问依赖的资源已失效，这条旁问已关闭",
+    );
+  });
+
+  it("falls back to echoing an unknown reason rather than inventing one", () => {
+    // 升级前端之前遇到新原因：如实回显比编一句「已关闭」更接近事实。
+    expect(describeCloseReason("something_new")).toBe("这条旁问已关闭（something_new）");
   });
 });

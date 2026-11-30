@@ -2,5 +2,7 @@
 
 /**
  * `side/turnInterrupt` 的参数。
+ *
+ * `turnId` 可选：省略即中断当前轮（若没有当前轮则是无害的幂等操作）。
  */
-export type SideTurnInterruptParams = { sideId: string, turnId: string, };
+export type SideTurnInterruptParams = { sideId: string, turnId?: string, };

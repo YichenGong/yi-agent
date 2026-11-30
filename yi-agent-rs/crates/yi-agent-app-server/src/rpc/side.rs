@@ -1,60 +1,44 @@
-//! `side/*` 域:旁支会话的六个方法(spec §8.1)。
+//! `side/*` 域：旁支会话的四个方法（spec §5.2）。
 //!
-//! 分派的两条硬规则:
+//! 三条硬规则：
 //!
-//! 1. **慢活不在请求路径上。** `open` 要读父会话的持久状态、复制附件、装工具集,
-//!    `close` 要等核心任务真正收敛。这些都放 `side_tasks` 里跑,主循环只做参数
-//!    校验与派发。主循环是单 task,内联 `await` 会把所有连接(含桌面 GUI)一起
-//!    堵住——`side_creating_open_does_not_block_the_loop` 钉的就是这一点。
-//! 2. **不借 `AppState<'a>` 跨 spawn。** 那个结构按请求借用主循环的局部量,
-//!    move 进 task 就是悬空引用。派发前把它需要的东西克隆成 owned:
-//!    `Arc<SideRegistry>` + `SideResponseSender`。
+//! 1. **门禁顺序固定。** 先过实验开关（关掉时 `-32601 method_not_found`，客户端
+//!    据此区分「本版本没有旁支」与「你没有权限」），再查认证与 `Scope::Control`。
+//!    四个方法全部要求 `Control`：旁支会花真钱、读父会话内容，Observe 掩码级
+//!    只读视图不得触碰它。
+//! 2. **慢活不在请求路径上。** `open` 要解析父来源（冷父还要同步读盘）、
+//!    `close` 要等 runner 收敛。这些都 spawn 成独立 task，主循环只做参数校验与
+//!    派发。主循环是单 task，内联 `await` 会把所有连接一起堵住。
+//! 3. **不借 `AppState<'a>` 跨 spawn。** 那个结构按请求借用主循环的局部量，
+//!    move 进 task 就是悬空引用。派发前只把 `SideAppBridge` 与 `SideResponseSender`
+//!    克隆成 owned。
 //!
-//! 权限档:`list`/`readItems` 只读(`Observe`);`open`/`turnStart`/`turnInterrupt`/
-//! `close` 会花真钱或改状态(`Control`)。认证先于 scope——`serve()` 在 dispatch
-//! 之前就拒绝了未 `initialize` 的连接。
-//!
-//! 日志只记 method / request id / 稳定 reason。**不记**正文、item、配置凭据:
-//! 旁支的正文与父会话一样是用户内容。
+//! 日志只记 method / request id / 稳定 reason。**不记**正文与 item。
 
 use std::sync::Arc;
 
 use crate::protocol::{
-    RequestEnvelope, RequestId, RpcError, Scope, SideCloseParams, SideExitParams, SideExitResult,
-    SideExitStateWire, SideListParams, SideListResult, SideOpenParams, SidePrepareParams,
-    SidePrepareResult, SideReadItemsParams, SideReadItemsResult, SideSummaryWire,
-    SideTurnInterruptParams, SideTurnStartParams, SideTurnStartResult,
+    RequestEnvelope, RequestId, RpcError, Scope, SideCloseParams, SideCloseResult,
+    SideCloseStateWire, SideOpenParams, SideTurnInterruptParams, SideTurnStartParams,
 };
 use crate::rpc::{AppState, Flow};
-use crate::server::{SideResponseSender, err_response, ok_response, write_response};
-use crate::side_conversation::tickets::{EntryTarget, ExitState};
-use crate::side_conversation::{ReplayBaseline, SideRegistry};
-use yi_agent_runtime::side_conversation::{SideError, SideErrorReason};
+use crate::server::{SideResponseSender, err_response, write_response};
+use yi_agent_runtime::side_conversation::{CloseOutcome, CloseReason, SideError, SideErrorReason};
 
-/// 本域认领的方法(与 `side_methods_baseline.txt` 一一对应)。
+/// 本域认领的方法（与 `side_methods_baseline.txt` 一一对应）。
 pub(crate) fn owns(method: &str) -> bool {
     matches!(
         method,
-        "side/prepare"
-            | "side/open"
-            | "side/exit"
-            | "side/list"
-            | "side/readItems"
-            | "side/turnStart"
-            | "side/turnInterrupt"
-            | "side/close"
+        "side/open" | "side/turnStart" | "side/turnInterrupt" | "side/close"
     )
 }
 
 /// 该方法要求的最低权限档。
 ///
-/// `open` 会创建 runner 并**读父会话内容**,所以它不是 Observe 能做的事;只读
-/// 发现(`list`)与阅读(`readItems`)才是。
-fn required_scope(method: &str) -> Scope {
-    match method {
-        "side/list" | "side/readItems" => Scope::Observe,
-        _ => Scope::Control,
-    }
+/// 四个方法一律 `Control`：没有只读的旁支方法（旧的 `list` / `readItems` 已删），
+/// 旁支的通知也只定向发给打开它的那条连接。
+fn required_scope(_method: &str) -> Scope {
+    Scope::Control
 }
 
 pub(crate) async fn handle(
@@ -66,9 +50,8 @@ pub(crate) async fn handle(
     if !owns(method) {
         return Ok(Flow::Unknown);
     }
-    // 功能不存在时，权限档不构成回答：客户端要能区分「本版本没有旁问」与
-    // 「你没有权限」，否则会渲染一个必然失败的面板。与 `remote_ssh` 关掉时
-    // `remote/relayTargets` 的处理同构。
+    // 功能不存在时，权限档不构成回答：客户端要能区分「本版本没有旁支」与
+    // 「你没有权限」，否则会渲染一个必然失败的面板。
     if !(state.side_gate)() {
         write_response(
             state.hub,
@@ -88,41 +71,13 @@ pub(crate) async fn handle(
         return Ok(Flow::Continue);
     }
 
-    // 参数在请求路径上解,因为「形状不对」必须立刻回给调用方,且不能占一个任务
+    // 参数在请求路径上解：「形状不对」必须立刻回给调用方，且不能占一个 task
     // 名额。读盘、装 runner、等收敛都在后面 spawn 出去。
-    let registry = Arc::clone(state.side_registry);
+    let bridge = Arc::clone(state.side_bridge);
+    let owner = state.client.as_str().to_string();
     let responder = SideResponseSender::new(Arc::clone(state.hub), state.client.clone());
-    let tasks = &mut state.side_tasks;
 
     match method {
-        "side/prepare" => {
-            let params: SidePrepareParams = match parse(&req.params) {
-                Ok(params) => params,
-                Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
-                    return Ok(Flow::Continue);
-                }
-            };
-            // 签发票据是**纯内存**决定:不读父、不建目录、不启模型。放在请求路径
-            // 上是安全的,也让「我要进」与「我真的进」在时间上分开。
-            let result = registry
-                .prepare_entry(&params.parent_thread_id)
-                .await
-                .map(|target| SidePrepareResult {
-                    host_instance_id: registry.host_instance_id().to_string(),
-                    parent_thread_id: target.parent().to_string(),
-                    entry_id: target.entry_id().to_string(),
-                });
-            write_response(
-                state.hub,
-                state.client,
-                match result {
-                    Ok(result) => ok_response(id, serde_json::json!(result)),
-                    Err(error) => err_response(id, RpcError::side(&error)),
-                },
-            )
-            .await?;
-        }
         "side/open" => {
             let params: SideOpenParams = match parse(&req.params) {
                 Ok(params) => params,
@@ -132,105 +87,10 @@ pub(crate) async fn handle(
                 }
             };
             let id_for_task = id.clone();
-            let host = registry.host_instance_id().to_string();
-            tasks.spawn(async move {
-                // 宿主身份取自 registry 本身,不取自请求:客户端拼出来的宿主要么
-                // 就是这一台,要么票据校验会拒掉它。
-                let target =
-                    EntryTarget::from_identities(host, params.parent_thread_id, params.entry_id);
-                let result = registry
-                    .open_entry(&target)
-                    .await
-                    .map(|summary| SideSummaryWire::from_registry(&summary));
-                responder.send(id_for_task, result).await;
-            });
-        }
-        "side/exit" => {
-            let params: SideExitParams = match parse(&req.params) {
-                Ok(params) => params,
-                Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
-                    return Ok(Flow::Continue);
-                }
-            };
-            let id_for_task = id.clone();
-            let host = registry.host_instance_id().to_string();
-            tasks.spawn(async move {
-                let target =
-                    EntryTarget::from_identities(host, params.parent_thread_id, params.entry_id);
-                let result = registry
-                    .exit_entry(&target)
-                    .await
-                    .map(|receipt| SideExitResult {
-                        host_instance_id: registry.host_instance_id().to_string(),
-                        parent_thread_id: target.parent().to_string(),
-                        entry_id: target.entry_id().to_string(),
-                        state: match receipt.state {
-                            ExitState::Closing => SideExitStateWire::Closing,
-                            ExitState::Closed | ExitState::Unused => SideExitStateWire::Closed,
-                            ExitState::Failed => SideExitStateWire::Failed,
-                        },
-                    });
-                responder.send(id_for_task, result).await;
-            });
-        }
-        "side/list" => {
-            let params: SideListParams = match parse(&req.params) {
-                Ok(params) => params,
-                Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
-                    return Ok(Flow::Continue);
-                }
-            };
-            // 列表是纯内存读,且客户端每 5 秒会对账一次;为它排一个任务只会让
-            // 「旁支开了没有」这个判断多绕一次调度。
-            let sides = registry
-                .list(&params.parent_thread_id)
-                .await
-                .into_iter()
-                .map(|summary| SideSummaryWire::from_registry(&summary))
-                .collect();
-            write_response(
-                state.hub,
-                state.client,
-                ok_response(id, serde_json::json!(SideListResult { sides })),
-            )
-            .await?;
-        }
-        "side/readItems" => {
-            let params: SideReadItemsParams = match parse(&req.params) {
-                Ok(params) => params,
-                Err(error) => {
-                    write_response(state.hub, state.client, err_response(id, error)).await?;
-                    return Ok(Flow::Continue);
-                }
-            };
-            // cursor 必须绑定 token:没有 token 的 cursor 看不出属于哪个快照,
-            // 拼页就会把两个时刻的内容接在一起。
-            if params.cursor.is_some() && params.snapshot_token.is_none() {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        RpcError::side(&SideError::new(
-                            SideErrorReason::InvalidParams,
-                            "cursor 必须与 snapshotToken 一起使用",
-                        )),
-                    ),
-                )
-                .await?;
-                return Ok(Flow::Continue);
-            }
-            let id_for_task = id.clone();
-            let replay = Arc::clone(state.side_replay);
-            let connection = state.client.as_str().to_string();
-            tasks.spawn(async move {
-                // 分页表按连接记账,所以连接名必须在请求路径上取好再带走——
-                // spawn 出去之后拿不到 `AppState`。
-                let mut store = replay.lock().await;
-                let result = read_items(&registry, &mut store, &connection, &params).await;
-                drop(store);
+            state.side_tasks.spawn(async move {
+                let result = bridge
+                    .open(&owner, &params.parent_thread_id, params.request_id)
+                    .await;
                 responder.send(id_for_task, result).await;
             });
         }
@@ -243,11 +103,10 @@ pub(crate) async fn handle(
                 }
             };
             let id_for_task = id.clone();
-            tasks.spawn(async move {
-                let result = registry
-                    .turn_start(&params.side_id, params.text, params.client_request_id)
-                    .await
-                    .map(|turn_id| SideTurnStartResult { turn_id });
+            state.side_tasks.spawn(async move {
+                let result = bridge
+                    .turn_start(&owner, &params.side_id, params.request_id, params.text)
+                    .await;
                 responder.send(id_for_task, result).await;
             });
         }
@@ -260,11 +119,11 @@ pub(crate) async fn handle(
                 }
             };
             let id_for_task = id.clone();
-            tasks.spawn(async move {
-                let result = registry
-                    .interrupt(&params.side_id, &params.turn_id)
+            state.side_tasks.spawn(async move {
+                let result = bridge
+                    .interrupt(&owner, &params.side_id, params.turn_id.as_deref())
                     .await
-                    .map(|()| serde_json::json!({}));
+                    .map(|()| serde_json::json!({ "ok": true }));
                 responder.send(id_for_task, result).await;
             });
         }
@@ -276,18 +135,56 @@ pub(crate) async fn handle(
                     return Ok(Flow::Continue);
                 }
             };
+            // 组合校验：形状合法不代表组合合法。至少给一个定位字段。
+            if params.side_id.is_none() && params.parent_thread_id.is_none() {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        RpcError::side(&SideError::new(
+                            SideErrorReason::InvalidParams,
+                            "需要 sideId 或 parentThreadId",
+                        )),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
             let id_for_task = id.clone();
-            tasks.spawn(async move {
-                let result = registry
-                    .close(&params.side_id, params.expected_active_turn_id.as_deref())
+            state.side_tasks.spawn(async move {
+                let result = bridge
+                    .close(
+                        &owner,
+                        params.side_id.as_deref(),
+                        params.parent_thread_id.as_deref(),
+                        CloseReason::UserClosed,
+                    )
                     .await
-                    .map(|()| serde_json::json!({}));
+                    .map(close_result);
                 responder.send(id_for_task, result).await;
             });
         }
         _ => return Ok(Flow::Unknown),
     }
     Ok(Flow::Continue)
+}
+
+/// 把关闭结论映射成线上形状。
+///
+/// `failed` 不是「没关」：它表示 runner 没能证明排空（资源仍被隔离占位），
+/// 客户端可以重试；`closed` 才是终态。
+fn close_result(outcome: CloseOutcome) -> SideCloseResult {
+    match outcome {
+        CloseOutcome::Closed => SideCloseResult {
+            state: SideCloseStateWire::Closed,
+            message: None,
+        },
+        CloseOutcome::Failed(message) => SideCloseResult {
+            state: SideCloseStateWire::Failed,
+            message: Some(message),
+        },
+    }
 }
 
 /// 解请求参数,把 serde 的报错压成 `invalid_params`。
@@ -301,51 +198,6 @@ fn parse<T: serde::de::DeserializeOwned>(params: &serde_json::Value) -> Result<T
             format!("参数不合法：{error}"),
         ))
     })
-}
-
-/// 读一页旁支正文。
-///
-/// 一致性来自**一次**注册表快照:基线在锁内捕获,锁外按页序列化。`ReplayStore`
-/// 只做「同一快照的下一页」,所以拼页不可能跨时刻。
-async fn read_items(
-    registry: &SideRegistry,
-    replay: &mut crate::side_conversation::ReplayStore,
-    connection: &str,
-    params: &SideReadItemsParams,
-) -> Result<SideReadItemsResult, SideError> {
-    // 首读才捕获基线:续页必须复用已签发的快照,重读当前状态就等于拼页。
-    let baseline = if params.snapshot_token.is_none() {
-        let snapshot = registry.snapshot(&params.side_id).await?;
-        Some(ReplayBaseline::from_snapshot(&snapshot))
-    } else {
-        // 续页也必须过同一道关闭屏障:快照 token 里钉着正文,只因为「页码对得上」
-        // 就继续吐,等于让已退出的一代从 token 复活。
-        //
-        // 顺序:先认这条连接的 token(别的连接/别的 side 仍是 `snapshot_expired`,
-        // 不能因为对应 side 恰好关了就换一个错误原因),再验这一代是否还活着。
-        let token = params.snapshot_token.as_deref().unwrap_or_default();
-        if replay.owns_token(connection, &params.side_id, token)
-            && registry.snapshot(&params.side_id).await.is_err()
-        {
-            // 关掉这条连接的 token:留着它只是给下一次重试留一条通往旧代的路。
-            replay.release_connection(connection);
-            return Err(SideError::new(
-                SideErrorReason::SideClosing,
-                "旁支已退出，不能继续分页",
-            ));
-        }
-        None
-    };
-    let page = replay.read_page(
-        connection,
-        &params.side_id,
-        params.snapshot_token.as_deref(),
-        params.cursor.as_deref(),
-        baseline,
-    )?;
-    // 一页的形状可以进日志,正文不行。
-    crate::side_conversation::log_page(&params.side_id, page.page_len, page.finished);
-    Ok(page.result)
 }
 
 #[cfg(test)]

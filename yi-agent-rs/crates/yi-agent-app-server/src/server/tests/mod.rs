@@ -622,6 +622,7 @@ pub(crate) struct Harness {
     /// 同一手法（`view_frames`）：服务端发布，测试观察。自造一份
     /// 会让「`thread/start` 之后旁问能立刻读到活跃父」这条断言在空表上永远
     /// 失败得莫名其妙。
+    #[allow(dead_code)]
     pub(crate) live_side_parents: Arc<crate::side_conversation::LiveSideParents>,
     /// 看板开关的可翻转句柄。只有 [`Harness::with_scope_and_kanban`] 会填它；
     /// 其余构造器给一个恒 `false` 的初值（它们不看板）。
@@ -629,9 +630,56 @@ pub(crate) struct Harness {
     /// 留成字段而不是闭包里藏一个私有 `Arc`：用例要在**同一条连接**上先关后开，
     /// 验证「开关是每请求现读的」——那正是把它做成判定函数而不是快照的理由。
     pub(crate) kanban_switch: Arc<std::sync::atomic::AtomicBool>,
+    /// 宿主自己那份旁支桥接（工厂产物）。
+    ///
+    /// 与 `MergedHarness` 同一手法：工厂在 hub 就位后构造,产物记进这个槽,
+    /// 用例可直接拿它持父屏障(`begin_parent_change`)或读配额,而不必靠
+    /// 「另一条连接在 right 时刻插帧」——主循环是逐帧串行分发的,单连接内的
+    /// 两个请求永远不会交错。
+    pub(crate) side_bridge_slot:
+        Arc<StdMutex<Option<Arc<crate::side_conversation::SideAppBridge>>>>,
 }
 
 pub(crate) type WatchmanCalls = Arc<StdMutex<Vec<(bool, PathBuf)>>>;
+
+/// 在 hub 建好之后才构造旁支桥接的工厂。
+///
+/// 为什么是工厂而不是现成的 `SideAppBridge`:桥接必须持有**主循环自己那个**
+/// `Broadcaster`(定向通知靠 `hub.reply` 寻址),而 hub 在构造 harness 的过程中
+/// 才出现。把「怎么造 resolver」推迟到那一刻,既能注入替身,又不至于让测试
+/// 自造一个没人收得到的 hub。
+pub(crate) type SideBridgeFactory = Arc<
+    dyn Fn(
+            &Arc<crate::broadcast::Broadcaster>,
+            &Arc<crate::side_conversation::LiveSideParents>,
+            &Path,
+        ) -> Arc<crate::side_conversation::SideAppBridge>
+        + Send
+        + Sync,
+>;
+
+/// 替身桥接工厂:解析一律 `unknown_thread`。
+pub(crate) fn stub_bridge_factory(gate: Option<Arc<tokio::sync::Barrier>>) -> SideBridgeFactory {
+    Arc::new(move |hub, live, workdir| stub_side_bridge(hub, live, workdir, gate.clone()))
+}
+
+/// 活父桥接工厂:解析只认宿主自己发布的那份快照。
+pub(crate) fn live_bridge_factory() -> SideBridgeFactory {
+    Arc::new(live_parent_side_bridge)
+}
+
+/// 造桥接,同时把成品记进 `slot`(宿主与测试观察同一份)。
+fn build_recorded_bridge(
+    slot: &Arc<StdMutex<Option<Arc<crate::side_conversation::SideAppBridge>>>>,
+    factory: &SideBridgeFactory,
+    hub: &Arc<crate::broadcast::Broadcaster>,
+    live: &Arc<crate::side_conversation::LiveSideParents>,
+    workdir: &Path,
+) -> Arc<crate::side_conversation::SideAppBridge> {
+    let bridge = factory(hub, live, workdir);
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&bridge));
+    bridge
+}
 
 impl Harness {
     pub(crate) fn new() -> Self {
@@ -682,10 +730,10 @@ impl Harness {
         Self::with_config_and_scope(test_config(), build_test_agent, PERMISSION_TIMEOUT, scope)
     }
 
-    /// 带注入旁支注册表的 harness。scope 可指定,用来验证 `side/*` 的门禁。
-    pub(crate) async fn with_scope_and_side_registry(
+    /// 带注入旁支桥接工厂的 harness。scope 可指定,用来验证 `side/*` 的门禁。
+    pub(crate) async fn with_scope_and_side(
         scope: Scope,
-        registry: Arc<crate::side_conversation::SideRegistry>,
+        side_bridge: Option<SideBridgeFactory>,
     ) -> Self {
         let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
         let install_calls = Arc::clone(&calls);
@@ -711,7 +759,7 @@ impl Harness {
             }),
             calls,
             false,
-            Some(registry),
+            side_bridge,
             Arc::new(|| true),
         )
     }
@@ -822,9 +870,9 @@ impl Harness {
     ///
     /// `side/*` 的闸门测试要同时钉「权限档不构成回答」与「关掉时方法不存在」，
     /// 必须能同时控制前两者。
-    pub(crate) async fn with_scope_side_flag_and_registry(
+    pub(crate) async fn with_scope_side_flag(
         scope: Scope,
-        registry: Arc<crate::side_conversation::SideRegistry>,
+        side_bridge: Option<SideBridgeFactory>,
         side_enabled: bool,
     ) -> Self {
         let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
@@ -851,7 +899,7 @@ impl Harness {
             }),
             calls,
             false,
-            Some(registry),
+            side_bridge,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
             Arc::new(move || side_enabled),
@@ -869,9 +917,9 @@ impl Harness {
     ///    会返回答案,证明不了「父未落盘的进度能被旁支看到」。
     /// 2. `build` 可换成记录 provider 的工厂,用来断言父与旁支各自收到的
     ///    `ProviderRequest`(工具集为空、历史逐字节不变)。
-    pub(crate) async fn with_live_side_registry<F>(
+    #[allow(dead_code)]
+    pub(crate) async fn with_live_side<F>(
         scope: Scope,
-        registry: Arc<crate::side_conversation::SideRegistry>,
         live_side_parents: Arc<crate::side_conversation::LiveSideParents>,
         build: F,
     ) -> Self
@@ -909,7 +957,7 @@ impl Harness {
             }),
             calls,
             false,
-            Some(registry),
+            Some(live_bridge_factory()),
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
             Arc::new(|| true),
@@ -1093,9 +1141,9 @@ impl Harness {
         // 且共享进程级 `YI_AGENT_HOME`，并行测试必然互相污染；本 crate 的 lib
         // 测试从不注入 build info，`build_kind()` 恒为 "release"，写文件也无效。
         lead_agent_enabled: bool,
-        // 旁支注册表:注入后 `side/*` 走替身 resolver,不读真实项目目录。
-        // `None` 时 `serve()` 按本进程实例家目录自建(生产路径)。
-        side_registry: Option<Arc<crate::side_conversation::SideRegistry>>,
+        // 旁支桥接工厂:注入后 `side/*` 走替身 resolver,不读真实项目目录。
+        // `None` 时 `serve()` 自建(生产路径)。
+        side_bridge: Option<SideBridgeFactory>,
         side_gate: crate::side_gate::SideGate,
     ) -> Self
     where
@@ -1117,7 +1165,7 @@ impl Harness {
             uninstall,
             calls,
             lead_agent_enabled,
-            side_registry,
+            side_bridge,
             // 默认静态装配；只有 `with_live_settings` 才注入共享实例。
             None,
             side_gate,
@@ -1141,7 +1189,7 @@ impl Harness {
         uninstall: WatchmanUninstall,
         calls: WatchmanCalls,
         lead_agent_enabled: bool,
-        side_registry: Option<Arc<crate::side_conversation::SideRegistry>>,
+        side_bridge: Option<SideBridgeFactory>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
         side_gate: crate::side_gate::SideGate,
         // 活跃父来源表:注入优先。垂直集成必须让 side 的 resolver 查**宿主自己**
@@ -1167,7 +1215,7 @@ impl Harness {
             uninstall,
             calls,
             lead_agent_enabled,
-            side_registry,
+            side_bridge,
             live_settings,
             side_gate,
             // 默认生产判定：看板转正后恒为开，写操作臂开箱可达。
@@ -1187,7 +1235,7 @@ impl Harness {
         uninstall: WatchmanUninstall,
         _calls: WatchmanCalls,
         lead_agent_enabled: bool,
-        side_registry: Option<Arc<crate::side_conversation::SideRegistry>>,
+        side_bridge: Option<SideBridgeFactory>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
         side_gate: crate::side_gate::SideGate,
         // 看板开关。`None` = 用生产判定（`from_process_environment`，恒为**开**）。
@@ -1286,6 +1334,9 @@ impl Harness {
         // 与 `view_frames` 同一手法：宿主写入、测试观察。
         let live_side_parents = live_side_parents
             .unwrap_or_else(|| Arc::new(crate::side_conversation::LiveSideParents::new()));
+        // 桥接产物记进槽:用例要能直接持父屏障,见 `side_bridge_slot` 的注释。
+        let side_bridge_slot: Arc<StdMutex<Option<Arc<crate::side_conversation::SideAppBridge>>>> =
+            Arc::new(StdMutex::new(None));
         let thread_roots: crate::server::ThreadRoots = Arc::new(StdMutex::new(HashMap::new()));
         // 项目运行时登记表：与主循环共享同一实例，用例据此注入「该项目起不来」
         // 的缓存失败，观察 attach 的降级与自愈。
@@ -1323,7 +1374,17 @@ impl Harness {
                 skills_home: skills_home.path().to_path_buf(),
                 remote_dir: index_dir.path().to_path_buf(),
                 live_side_parents: Some(Arc::clone(&live_side_parents)),
-                side_registry,
+                // 工厂在 hub 与活父表都就位之后才被调用:桥接必须握住主循环那个
+                // `Broadcaster`,否则定向通知写进一个没人监听的通道。
+                side_bridge: side_bridge.as_ref().map(|make| {
+                    build_recorded_bridge(
+                        &side_bridge_slot,
+                        make,
+                        &hub,
+                        &live_side_parents,
+                        &harness_workdir,
+                    )
+                }),
                 theme,
                 git_diff: crate::git_diff_tool::GitDiffHandle::new(),
                 // 与 `Harness::view_frames` 是**同一个** `Arc`(见上方 `lead_inbox`
@@ -1365,7 +1426,17 @@ impl Harness {
             live_side_parents,
             // 由 `with_scope_and_kanban` 覆写；其余构造器不看板。
             kanban_switch,
+            side_bridge_slot,
         }
+    }
+
+    /// 宿主那份旁支桥接。构造器未注入工厂时（`side_bridge = None`）为 `None`。
+    #[allow(dead_code)]
+    pub(crate) fn side_bridge(&self) -> Option<Arc<crate::side_conversation::SideAppBridge>> {
+        self.side_bridge_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub(crate) fn hub(&self) -> Arc<crate::broadcast::Broadcaster> {
@@ -1413,6 +1484,31 @@ impl Harness {
             .expect("read_line failed");
         assert!(n > 0, "unexpected EOF while waiting for a message");
         serde_json::from_str(buf.trim()).expect("server wrote invalid JSON")
+    }
+
+    /// 与 [`Harness::read_matching`] 相同的寻找语义，但**保留**所有不匹配的帧。
+    ///
+    /// 旁支测试要「先拿响应、再等通知」：响应读到时穿插在中间的通知不能丢。
+    pub(crate) async fn read_matching_keep(
+        &mut self,
+        limit: usize,
+        mut want: impl FnMut(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        for _ in 0..self.pending.len() {
+            let v = self.pending.pop_front().expect("length checked");
+            if want(&v) {
+                return v;
+            }
+            self.pending.push_back(v);
+        }
+        for _ in 0..limit {
+            let v = self.read_value_from_wire().await;
+            if want(&v) {
+                return v;
+            }
+            self.pending.push_back(v);
+        }
+        panic!("no matching frame in {limit} frames");
     }
 
     pub(crate) async fn read_matching(
@@ -2931,6 +3027,9 @@ struct MergedHarness {
     token: String,
     #[allow(dead_code)]
     hub: Arc<crate::broadcast::Broadcaster>,
+    /// 宿主实际使用的旁支桥接。断连用例必须断言「配额真的归还了」,而配额
+    /// 只在管理器上可读,故这里留一个句柄。
+    side_bridge: Arc<StdMutex<Option<Arc<crate::side_conversation::SideAppBridge>>>>,
     handle: tokio::task::JoinHandle<anyhow::Result<()>>,
     _index_dir: tempfile::TempDir,
     /// 隔离的 workdir（理由同 `Harness::_fallback_workdir`）。
@@ -2945,6 +3044,18 @@ impl MergedHarness {
     }
 
     async fn new_with_relay(relay_url: Option<String>) -> Self {
+        Self::new_with_relay_and_side(relay_url, live_bridge_factory()).await
+    }
+
+    /// 带旁支桥接工厂的变体:测试据此拿到宿主那一份桥接(配额断言用)。
+    async fn new_with_side(side_factory: SideBridgeFactory) -> Self {
+        Self::new_with_relay_and_side(None, side_factory).await
+    }
+
+    async fn new_with_relay_and_side(
+        relay_url: Option<String>,
+        side_factory: SideBridgeFactory,
+    ) -> Self {
         let cfg = test_config();
         let (client_w, server_r) = tokio::io::duplex(64 * 1024);
         let (server_w, client_r) = tokio::io::duplex(64 * 1024);
@@ -2970,6 +3081,11 @@ impl MergedHarness {
         let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // 旁支:活父表与桥接都从这里注入,桥接同时留在 Harness 上供配额断言。
+        let harness_workdir = cfg.workdir.clone();
+        let side_live_parents = Arc::new(crate::side_conversation::LiveSideParents::new());
+        let side_slot: Arc<StdMutex<Option<Arc<crate::side_conversation::SideAppBridge>>>> =
+            Arc::new(StdMutex::new(None));
         // stdin 侧本地客户端仍是生产 stdio 的 Admin。
         let handle = tokio::spawn(serve_scoped_with_loopback(
             server_r,
@@ -2995,8 +3111,14 @@ impl MergedHarness {
                 remote_dir: PathBuf::new(),
                 // 与手工装配的 serve_stdio 用例同一个约束:空 remote_dir +
                 // `None` 会让 serve() 把旁支宿主目录建到当前工作目录。
-                live_side_parents: None,
-                side_registry: Some(test_side_registry(index_dir.path(), None)),
+                live_side_parents: Some(Arc::clone(&side_live_parents)),
+                side_bridge: Some(build_recorded_bridge(
+                    &side_slot,
+                    &side_factory,
+                    &hub,
+                    &side_live_parents,
+                    &harness_workdir,
+                )),
                 // 第二套 harness（`serve_scoped_with_loopback`）也要能跑 side
                 // 测试：默认开，关掉的用例自行构造。
                 side_gate: Arc::new(|| true),
@@ -3027,10 +3149,20 @@ impl MergedHarness {
             addr,
             token,
             hub,
+            side_bridge: side_slot,
             handle,
             _index_dir: index_dir,
             _fallback_workdir: fallback_workdir,
         }
+    }
+
+    /// 宿主那一份桥接。
+    fn side_bridge(&self) -> Arc<crate::side_conversation::SideAppBridge> {
+        self.side_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .expect("the harness always builds a side bridge")
     }
 
     async fn send(&mut self, line: &str) {
@@ -3201,7 +3333,7 @@ fn child_holds_thread_lock() {
 /// 只认 `p1` 的替身解析:测试用它把「打开旁支」从真实项目目录里摘出来。
 ///
 /// `gate` 不是装饰:它让 `resolve` 卡在屏障上,于是「主循环有没有被堵住」变成
-/// 可断言的事实,而不是靠计时猜测(见 `tests::side` 的不阻塞用例)。
+/// 可断言的事实,而不是靠计时猜测。
 pub(crate) struct StubSideResolver {
     pub(crate) gate: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -3232,8 +3364,7 @@ impl crate::side_conversation::SideParentResolver for StubSideResolver {
 ///
 /// 生产路径是 [`crate::side_conversation::WorkspaceResolver`]:先查活父表,查不到
 /// 再冷读磁盘。这里去掉冷读,理由是测试里那些父会话只存在于内存(host 的
-/// `thread/start` 建的是临时目录里的 thread,断言的是「未落盘的进度也能进快照」),
-/// 冷读会把用例变成「磁盘上恰好有什么」而不是「旁支拿到了什么」。
+/// `thread/start` 建的是临时目录里的 thread,断言的是「未落盘的进度也能进快照」)。
 ///
 /// 活父表**必须**是宿主注入的那一份:自造一份就只是又一个替身,
 /// 「父每轮收尾后重发布」这条链路根本没被覆盖。
@@ -3263,50 +3394,85 @@ impl crate::side_conversation::SideParentResolver for LiveParentResolver {
     }
 }
 
-/// 与 [`test_side_registry`] 相同,但解析走本进程的活父表。
+/// 用给定的 resolver 造一份桥接,并把它挂在**主循环那个** hub 上。
 ///
-/// 同时把 `SideHostResources` 交出去:验收要断言「退出之后资源槽归零」,
-/// 而槽表在 registry 里是私有字段,从别的模块看不到。测试自己持有同一个
-/// `Arc` 就能直接读 `slots_in_use()`,不必为断言在生产类型上加口子。
-pub(crate) fn live_parent_side_registry(
-    home: &Path,
-    live: Arc<crate::side_conversation::LiveSideParents>,
-) -> (
-    Arc<crate::side_conversation::SideRegistry>,
-    Arc<yi_agent_runtime::side_conversation::SideHostResources>,
-) {
-    let pool = Arc::new(yi_agent_tools::SideBlockingPool::new(2, 1, 8, 4));
-    let resources = yi_agent_runtime::side_conversation::SideHostResources::new(
-        home.to_path_buf(),
-        Arc::clone(&pool),
+/// 两次调用必须传同一个 `hub` 与同一个 `live`:定向通知靠 `hub.reply` 寻址,
+/// 自造 hub 的通知谁都收不到;活父表同理——resolver 读的表必须与
+/// `LiveParentSource` 写入的是同一张。
+pub(crate) fn test_side_bridge(
+    hub: &Arc<crate::broadcast::Broadcaster>,
+    live: &Arc<crate::side_conversation::LiveSideParents>,
+    resolver: Arc<dyn crate::side_conversation::SideParentResolver>,
+    workdir: &Path,
+) -> Arc<crate::side_conversation::SideAppBridge> {
+    crate::side_conversation::SideAppBridge::new(
+        Arc::clone(hub),
+        Arc::clone(live),
+        crate::side_conversation::ParentResolver::new(resolver),
+        Arc::new(crate::thread_store::ThreadStore::new(workdir)),
     )
-    .expect("test side host resources");
-    let registry = Arc::new(crate::side_conversation::SideRegistry::new(
-        Arc::new(LiveParentResolver { live }),
-        Arc::clone(&resources),
-    ));
-    (registry, resources)
 }
 
-/// 测试用旁支注册表:宿主资源落在 `home` 下,调用方负责保活那个临时目录。
-///
-/// 手工装配 `RuntimeAttachments` 的用例必须用它,而**不能**留
-/// `side_registry: None` + 空 `remote_dir`:那会让 `serve()` 把
-/// `side-conversations/` 建到当前工作目录(即源码树里),实测已经发生。
-pub(crate) fn test_side_registry(
-    home: &Path,
+/// 替身桥接:解析一律 `unknown_thread`,于是 `side/open` 不碰真实项目目录。
+pub(crate) fn stub_side_bridge(
+    hub: &Arc<crate::broadcast::Broadcaster>,
+    live: &Arc<crate::side_conversation::LiveSideParents>,
+    workdir: &Path,
     gate: Option<Arc<tokio::sync::Barrier>>,
-) -> Arc<crate::side_conversation::SideRegistry> {
-    let pool = Arc::new(yi_agent_tools::SideBlockingPool::new(2, 1, 8, 4));
-    let resources = yi_agent_runtime::side_conversation::SideHostResources::new(
-        home.to_path_buf(),
-        Arc::clone(&pool),
+) -> Arc<crate::side_conversation::SideAppBridge> {
+    test_side_bridge(hub, live, Arc::new(StubSideResolver { gate }), workdir)
+}
+
+/// 活父桥接:解析只认宿主自己发布的那份快照。
+pub(crate) fn live_parent_side_bridge(
+    hub: &Arc<crate::broadcast::Broadcaster>,
+    live: &Arc<crate::side_conversation::LiveSideParents>,
+    workdir: &Path,
+) -> Arc<crate::side_conversation::SideAppBridge> {
+    test_side_bridge(
+        hub,
+        live,
+        Arc::new(LiveParentResolver {
+            live: Arc::clone(live),
+        }),
+        workdir,
     )
-    .expect("test side host resources");
-    Arc::new(crate::side_conversation::SideRegistry::new(
-        Arc::new(StubSideResolver { gate }),
-        resources,
-    ))
+}
+
+/// 一个按父 id 固定返回来源的解析器:冷父用例用它证明「解析器被问了、来源被
+/// 用上了」,而不依赖真实 `ThreadStore` / provider 配置。
+///
+/// 真正的冷读路径(`spawn_blocking` + `load_for_activation`)由
+/// `side_conversation::source::tests` 直接钉住——那里能造出真实 meta 与历史。
+pub(crate) struct FixedSideResolver {
+    pub(crate) source: Arc<
+        dyn Fn() -> yi_agent_runtime::side_conversation::SideResult<
+                yi_agent_runtime::side_conversation::EffectiveSideSource,
+            > + Send
+            + Sync,
+    >,
+    /// 记录被问到的父 id。开旁支是一句模型调用,不能靠时序猜「到底问没问」。
+    pub(crate) asked: Arc<StdMutex<Vec<String>>>,
+}
+
+impl crate::side_conversation::SideParentResolver for FixedSideResolver {
+    fn resolve<'a>(
+        &'a self,
+        parent: &'a str,
+    ) -> futures::future::BoxFuture<
+        'a,
+        yi_agent_runtime::side_conversation::SideResult<
+            yi_agent_runtime::side_conversation::EffectiveSideSource,
+        >,
+    > {
+        Box::pin(async move {
+            self.asked
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(parent.to_string());
+            (self.source)()
+        })
+    }
 }
 
 #[cfg(test)]

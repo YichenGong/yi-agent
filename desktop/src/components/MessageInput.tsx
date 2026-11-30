@@ -4,7 +4,6 @@ import { ModeChip } from "./ModeChip";
 import { SlashPopup } from "./SlashPopup";
 import { filterCommands, parseSlashInput } from "../lib/slash";
 import { sideInputPolicy, type SideCommand } from "../lib/sideCommands";
-import type { SideSubmitReceipt } from "../lib/sideConversation";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import type { ThreadMode } from "../lib/threadPermissionMode";
 import type { PendingAttachment } from "../lib/attachmentLimits";
@@ -13,7 +12,7 @@ import type { ImageReadCall } from "../lib/useImageData";
 /** 输入框所属会话的形状。既有调用点不需要关心它（见 `DEFAULT_CONVERSATION`）。 */
 export interface ComposerConversation {
   view: "main" | "side";
-  /** 该宿主是否声明了 `side_conversation_v1`。 */
+  /** 该宿主是否声明了 `side_conversation_v2`。 */
   supported: boolean;
   /** 本设备能否下发 Control 类操作（Observe 不能）。 */
   canControl: boolean;
@@ -149,17 +148,13 @@ export function MessageInput({
    */
   onSideCommand?: ((command: SideCommand) => boolean | Promise<boolean>) | null;
   /**
-   * 旁支的普通文本提交。返回**三态收据**而不是 boolean。
+   * 旁支的普通文本提交。
    *
-   * 收据必须留在 controller/store 手里：`accepted` 可以清稿，`rejected` 要把
-   * 原文还回去并给原因，`uncertain` 既不能清稿也不能当失败重发（服务端可能已经
-   * 受理，重发会让同一个问题被回答两次）。这里压成一个 boolean 就必然会丢掉
-   * 其中一种语义——那正是「清掉用户正在写的字」的来源之一。
-   *
-   * 因此本组件对三种结果都**不**清稿：清稿条件（身份 + 草稿修订全匹配）只有
-   * store 知道。
+   * 单活 hook（`useSideSession.submit`）自己负责清稿与失败留稿：受理成功才清，
+   * 失败把原文留在草稿里并可被 dismiss。本组件只负责「别重复发」这一层
+   * （`takeLock` 按会话身份），不参与清稿判定。
    */
-  onSubmitSide?: ((text: string) => Promise<SideSubmitReceipt>) | null;
+  onSubmitSide?: ((text: string) => Promise<void>) | null;
   /**
    * 当前会话的完整身份（主会话是父身份，旁支是含 generation 的完整序列化）。
    *
@@ -231,15 +226,16 @@ export function MessageInput({
    * 散落成三处各自判断的话，旁支与手机 Stop-only 会各长出一个例外，而第四个
    * 入口（新加的按钮、补全确认）永远会漏掉其中一个。
    */
-  const policy = sideInputPolicy({
-    platform: isMobile ? "mobile" : "desktop",
+  /** 策略的会话侧输入（与文本无关的那一半），供弹窗补全确认时复用。 */
+  const policyContext = {
+    platform: (isMobile ? "mobile" : "desktop") as "mobile" | "desktop",
     view: conversation.view,
     running: turnActive,
     attachmentCount: attachments.length,
-    text,
     supported: conversation.supported,
     canControl: conversation.canControl,
-  });
+  };
+  const policy = sideInputPolicy({ ...policyContext, text });
   /**
    * 有没有一条**可执行**的命令（而不是普通文字）。
    *
@@ -368,12 +364,44 @@ export function MessageInput({
   const blockedReason = policy.action === "blocked" ? (policy.reason ?? null) : null;
 
   /**
+   * 弹窗补全确认时被策略拒绝的原因。
+   *
+   * 弹窗里选的命令在确认那一刻才「成为」一段完整文本，必须用**那段文本**再过
+   * 一次策略：旁支里选 `/compact`/`/clear`/`/fork` 必须当场拒绝，而不是先执行
+   * 再失败，也不是悄悄溜回父 slash。这条状态单独存，`policy` 只描述输入框当前
+   * 的真实文本。
+   */
+  const [commandBlocked, setCommandBlocked] = useState<string | null>(null);
+
+  /**
    * Enter, Send 与手机上的命令按钮**共用**这一条分派。
    *
    * 顺序是：先问策略，再决定是命令、旁支还是普通消息。命令永远不能因为用户
    * 点了按钮而不是按回车就漏给模型——那是「点了 /clear 结果模型收到一段
    * 『/clear』」的由来。
    */
+  /**
+   * 把「弹窗里选中/确认的一条命令」当成一段完整文本重新裁决。
+   *
+   * 补全确认与直接键入走**同一条** `sideInputPolicy`：否则旁支里通过弹窗选中的
+   * `/clear` 会绕过策略直奔父 slash，而键入同样的文本却会被拦——同一个命令两种
+   * 结果，正是 D-P1-1 要堵的洞。被拒时只把原因显示出来，不清稿、不发请求。
+   */
+  const dispatchCommandText = (commandText: string) => {
+    const decision = sideInputPolicy({ ...policyContext, text: commandText });
+    if (decision.action === "blocked") {
+      setCommandBlocked(decision.reason ?? "这条命令在当前会话不可用");
+      return;
+    }
+    setCommandBlocked(null);
+    if (decision.action === "executeSideCommand" && decision.command) {
+      void runSideCommand(decision.command);
+      return;
+    }
+    const cmd = parseSlashInput(commandText);
+    if (cmd.kind === "command") void runSlash(cmd.name, cmd.args);
+  };
+
   const handleSendClick = () => {
     // 压缩期间只拦提交。Enter 与 Send 共用这一条分派，所以在这里早退才能同时
     // 挡住两者（按钮的 `disabled` 只挡点击，挡不住键盘）。
@@ -388,7 +416,7 @@ export function MessageInput({
       // its existing exact-command semantics because it has no Enter-to-send.
       if (!isMobile && showPopup && options.length > 0) {
         const picked = options[Math.min(selected, options.length - 1)];
-        void runSlash(picked.name, null);
+        dispatchCommandText(`/${picked.name}`);
       } else {
         void runSlash(parsed.name, parsed.args);
       }
@@ -396,7 +424,9 @@ export function MessageInput({
     }
     if (text.trim() === "/") {
       if (!isMobile && showPopup && selected > 0 && options.length > 0) {
-        void runSlash(options[Math.min(selected, options.length - 1)].name, null);
+        dispatchCommandText(
+          `/${options[Math.min(selected, options.length - 1)].name}`,
+        );
       }
       return;
     }
@@ -434,12 +464,12 @@ export function MessageInput({
   return (
     <div className="relative border-t border-line bg-panel p-3">
       {showPopup && <SlashPopup commands={options} selected={selected} />}
-      {blockedReason !== null && (
+      {(blockedReason ?? commandBlocked) !== null && (
         // 明确拒绝必须可见：命令没执行、稿也没清，用户唯一能知道原因的途径
         // 就是这一行（spec §5.3「错误、未确定提交、关闭冲突和权限不足属于操作
         // 反馈，在现有消息/错误位置按需显示，无事件时不占位」）。
         <p role="status" className="mb-2 px-1 text-xs text-amber-600">
-          {blockedReason}
+          {blockedReason ?? commandBlocked}
         </p>
       )}
       {/*
@@ -477,6 +507,7 @@ export function MessageInput({
             value={text}
             onChange={(e) => {
               const next = e.target.value;
+              setCommandBlocked(null);
               onDraftChange(next);
               // Re-arm the popup whenever the text still looks like a command name.
               // Desktop commands remain available mid-turn; mobile keeps its
