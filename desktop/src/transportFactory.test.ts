@@ -82,42 +82,14 @@ describe("transportFactory", () => {
   });
 
   /**
-   * 远端 slot 必须拨**它自己**的 session。回落到 base URL 会开第二条连到默认
-   * session 的连接——两个槽位共用一个 app-server，正是多连接要防的那件事。
+   * 已配对的远端客户端（iOS）只有中继，没有 ssh 通道，也没有本机 app-server
+   * 可分叉。非 `local` 槽位在这里就是配置错误；绝不回落到 base URL——那会开
+   * 第二条连到默认 session 的连接，两个槽位静默共用一个 app-server。
    */
-  it("dials the project's own session for a remote slot", () => {
-    const config = {
-      url: "wss://relay.test/ws",
-      token: "t",
-      projects: [{ profileId: "proj-foo", session: "base-proj-foo" }],
-    };
-    transportFactory({ config, slot: "proj-foo" });
-    expect(wsTransport).toHaveBeenLastCalledWith(
-      "wss://relay.test/ws?session=base-proj-foo",
-      "t",
-    );
-  });
-
-  it("replaces rather than appends when the stored url already carries a session", () => {
-    const config = {
-      url: "wss://relay.test/ws?session=base",
-      token: "t",
-      projects: [{ profileId: "proj-foo", session: "base-proj-foo" }],
-    };
-    transportFactory({ config, slot: "proj-foo" });
-    const url = vi.mocked(wsTransport).mock.lastCall?.[0] as string;
-    expect(url.match(/session=/g)).toHaveLength(1);
-    expect(url).toContain("session=base-proj-foo");
-  });
-
-  /**
-   * 没有绑定就抛错，而不是悄悄连回默认 session：那会让用户在一个「看起来是
-   * 项目 B」的界面上操作项目 A 的对话。
-   */
-  it("refuses a remote slot with no binding instead of falling back", () => {
-    const config = { url: "wss://relay.test/ws", token: "t", projects: [] };
-    expect(() => transportFactory({ config, slot: "proj-foo" })).toThrow(
-      /no relay binding/,
+  it("refuses a remote slot on a relay (remote) client instead of falling back", () => {
+    const config = { url: "wss://relay.test/ws", token: "t" };
+    expect(() => transportFactory({ config, slot: "srv-1" })).toThrow(
+      /no transport on this client/,
     );
   });
 
@@ -168,21 +140,16 @@ describe("transportFactory · lanUrls", () => {
   });
 
   /**
-   * 副槽位连的是**另一个项目的** app-server，那里的局域网地址与这个项目的
-   * 监听端口未必相同；拿主槽位缓存的 lanUrls 去竞速会拨到别人的电脑上。
+   * 远端槽位在中继客户端上是配置错误：既不竞速 LAN，也不拨任何 ws。
    */
-  it("never races LAN on a remote project slot even when lanUrls are present", () => {
+  it("never races LAN on a remote slot and refuses it", () => {
     const config = {
       url: "wss://relay.test/ws",
       token: "t",
-      projects: [{ profileId: "proj-a", session: "base-proj-a" }],
       lanUrls: ["ws://192.168.1.5:19735/ws"],
     };
-    transportFactory({ config, slot: "proj-a" });
+    expect(() => transportFactory({ config, slot: "srv-1" })).toThrow();
     expect(racedWsTransport).not.toHaveBeenCalled();
-    expect(wsTransport).toHaveBeenLastCalledWith(
-      "wss://relay.test/ws?session=base-proj-a",
-      "t",
-    );
+    expect(wsTransport).not.toHaveBeenCalled();
   });
 });

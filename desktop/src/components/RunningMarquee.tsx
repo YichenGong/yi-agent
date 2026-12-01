@@ -26,7 +26,7 @@ export function RunningMarquee({
   intervalMs = DEFAULT_INTERVAL_MS,
 }: {
   items: IslandRunning[];
-  onOpen: (threadId: string) => void;
+  onOpen: (threadId: string, slot: string) => void;
   intervalMs?: number;
 }) {
   const [index, setIndex] = useState(0);
@@ -97,7 +97,7 @@ export function RunningMarquee({
       // 设计文档 §5：悬停暂停，否则想点时它正好换走。
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
-      onClick={() => onOpen(shown.threadId)}
+      onClick={() => onOpen(shown.threadId, shown.slot)}
       title={shown.title}
     >
       <span

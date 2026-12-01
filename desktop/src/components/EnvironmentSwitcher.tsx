@@ -21,6 +21,20 @@ export interface EnvironmentServer {
   host: string;
 }
 
+/**
+ * 宿主推送的槽位状态事件（`app-server://status/<slot>`）载荷。
+ *
+ * 字段名是 camelCase、可选字段缺失即省略（见 `desktop/src-tauri/src/bridge.rs`
+ * 的 `StatusEvent`）。`errorCode` 是「这次断开是因为某类可恢复错误」的标记：
+ * 主机指纹变更、认证失败都会带它，而 `state` 只会是 `disconnected`。
+ */
+export interface StatusEventPayload {
+  state?: string;
+  stage?: string;
+  reason?: string;
+  errorCode?: string;
+}
+
 export interface EnvironmentSwitcherProps {
   servers: EnvironmentServer[];
   /** 槽位 id → 状态串（`connected` / `installing` / `connecting` / `disconnected` / `error`）。 */

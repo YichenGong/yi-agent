@@ -26,7 +26,7 @@ export function FinishedList({
   items: IslandFinished[];
   overflow: number;
   now: number;
-  onOpen: (threadId: string) => void;
+  onOpen: (threadId: string, slot: string) => void;
 }) {
   // 空时既要有节点，又不能占位：`sr-only` 是绝对定位的视觉隐藏，不产生高度。
   const isEmpty = awaiting.length === 0 && items.length === 0;
@@ -39,10 +39,19 @@ export function FinishedList({
     <div className={containerClass} role="status" aria-live="polite">
       {/* 等审批先渲染：同一列表里，谁在阻塞用户谁就在最上面（spec §4.3）。 */}
       {awaiting.map((item) => (
-        <AwaitingRow key={item.threadId} item={item} onOpen={onOpen} />
+        <AwaitingRow
+          key={`${item.slot}:${item.threadId}`}
+          item={item}
+          onOpen={(threadId) => onOpen(threadId, item.slot)}
+        />
       ))}
       {items.map((item) => (
-        <FinishedRow key={item.threadId} item={item} now={now} onOpen={onOpen} />
+        <FinishedRow
+          key={`${item.slot}:${item.threadId}`}
+          item={item}
+          now={now}
+          onOpen={(threadId) => onOpen(threadId, item.slot)}
+        />
       ))}
       {overflow > 0 && (
         // 纯文本，不可点：展开更多不在本期范围（设计文档 §12）。

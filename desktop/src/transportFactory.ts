@@ -52,20 +52,15 @@ export function transportFactory(
     );
   if (!config) return tauriTransport(slot);
 
-  // A remote client asked for one project's slot: dial that project's own
-  // relay session. Falling back to the base URL here would open a second
-  // connection to the *default* session — two slots silently sharing one
-  // app-server, which is the exact failure multi-connection exists to prevent.
+  // 桌面端的远端槽位（SSH 服务器）走 Tauri 桥接，不经过中继：Rust 侧按
+  // `remote.json` 起 ssh 子进程，帧仍从 `app-server://message/<slot>` 回来。
+  // 走到这里说明这份进程是「已配对的远端客户端」（iOS），它没有 ssh 通道，
+  // 也没有本机的 app-server 可分叉——非 `local` 槽位在这里就是配置错误。
+  // 绝不回落到 base URL：那会开第二条连到默认 session 的连接，两个槽位静默
+  // 共用一个 app-server，正是多连接要防的那件事。
   if (slot !== LOCAL_SLOT) {
-    const binding = config.projects?.find((entry) => entry.profileId === slot);
-    if (!binding) {
-      throw new Error(
-        `no relay binding for remote project \`${slot}\` (re-pair to refresh the project list)`,
-      );
-    }
-    return wsTransport(
-      relayUrlForSession(config.url, binding.session),
-      config.token,
+    throw new Error(
+      `remote slot \`${slot}\` has no transport on this client (SSH slots are desktop-only)`,
     );
   }
   // 持久化过局域网地址即说明「上次与电脑同网」：主槽位先竞速，LAN 快就绕过

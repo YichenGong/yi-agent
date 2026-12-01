@@ -13,8 +13,8 @@ const empty: IslandModel = { awaiting: [], running: [], finished: [], finishedOv
 const runningOnly: IslandModel = {
   awaiting: [],
   running: [
-    { threadId: "r1", title: "重构登录模块" },
-    { threadId: "r2", title: "修复打包脚本" },
+    { slot: "local", threadId: "r1", title: "重构登录模块" },
+    { slot: "local", threadId: "r2", title: "修复打包脚本" },
   ],
   finished: [],
   finishedOverflow: 0,
@@ -24,22 +24,22 @@ const finishedOnly: IslandModel = {
   awaiting: [],
   running: [],
   finished: [
-    { threadId: "f1", title: "迁移数据库", outcome: "failed", completedAt: NOW - 60_000 },
-    { threadId: "f2", title: "补测试", outcome: "completed", completedAt: NOW - 120_000 },
+    { slot: "local", threadId: "f1", title: "迁移数据库", outcome: "failed", completedAt: NOW - 60_000 },
+    { slot: "local", threadId: "f2", title: "补测试", outcome: "completed", completedAt: NOW - 120_000 },
   ],
   finishedOverflow: 1,
 };
 
 const mixed: IslandModel = {
   awaiting: [],
-  running: [{ threadId: "r1", title: "重构登录模块" }],
-  finished: [{ threadId: "f1", title: "迁移数据库", outcome: "completed", completedAt: NOW - 60_000 }],
+  running: [{ slot: "local", threadId: "r1", title: "重构登录模块" }],
+  finished: [{ slot: "local", threadId: "f1", title: "迁移数据库", outcome: "completed", completedAt: NOW - 60_000 }],
   finishedOverflow: 0,
 };
 
 /** 只有一条等审批：岛必须显示，且是「待确认」类条目。 */
 const awaitingOnly: IslandModel = {
-  awaiting: [{ threadId: "p1", title: "重构登录模块", awaitingSince: NOW - 120_000 }],
+  awaiting: [{ slot: "local", threadId: "p1", title: "重构登录模块", awaitingSince: NOW - 120_000 }],
   running: [],
   finished: [],
   finishedOverflow: 0,
@@ -47,9 +47,9 @@ const awaitingOnly: IslandModel = {
 
 /** 等审批与已完成并存：用来钉顺序与共用播报区。 */
 const awaitingAndFinished: IslandModel = {
-  awaiting: [{ threadId: "p1", title: "重构登录模块", awaitingSince: NOW - 120_000 }],
+  awaiting: [{ slot: "local", threadId: "p1", title: "重构登录模块", awaitingSince: NOW - 120_000 }],
   running: [],
-  finished: [{ threadId: "f1", title: "迁移数据库", outcome: "completed", completedAt: NOW - 60_000 }],
+  finished: [{ slot: "local", threadId: "f1", title: "迁移数据库", outcome: "completed", completedAt: NOW - 60_000 }],
   finishedOverflow: 0,
 };
 
@@ -88,14 +88,15 @@ describe("DynamicIsland", () => {
     render(<DynamicIsland model={finishedOnly} now={NOW} onOpen={onOpen} />);
     // 项目统一用 `fireEvent` 而不是 `user-event`（后者没有安装）。
     fireEvent.click(screen.getByText("迁移数据库"));
-    expect(onOpen).toHaveBeenCalledWith("f1");
+    // 第二个参数是槽位：远端行必须带着它跳转，否则主窗口会按 local 去解析。
+    expect(onOpen).toHaveBeenCalledWith("f1", "local");
   });
 
   it("shows 刚才 for a just-finished item", () => {
     const justNow: IslandModel = {
       awaiting: [],
       running: [],
-      finished: [{ threadId: "f1", title: "刚跑完", outcome: "completed", completedAt: NOW - 1000 }],
+      finished: [{ slot: "local", threadId: "f1", title: "刚跑完", outcome: "completed", completedAt: NOW - 1000 }],
       finishedOverflow: 0,
     };
     render(<DynamicIsland model={justNow} now={NOW} onOpen={() => {}} />);
@@ -194,7 +195,7 @@ describe("DynamicIsland", () => {
     const onOpen = vi.fn();
     render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={onOpen} />);
     fireEvent.click(screen.getByText("重构登录模块"));
-    expect(onOpen).toHaveBeenCalledWith("p1");
+    expect(onOpen).toHaveBeenCalledWith("p1", "local");
   });
 
   // 形态由阶段决定（spec §3.1）：顶部永远平贴 y=0、无上圆角；区别只在底部
@@ -228,7 +229,7 @@ describe("DynamicIsland", () => {
           awaiting: [],
           running: [],
           finished: [
-            { threadId: "f1", title: "刚刚跑完", outcome: "completed", completedAt: NOW - 1000 },
+            { slot: "local", threadId: "f1", title: "刚刚跑完", outcome: "completed", completedAt: NOW - 1000 },
           ],
           finishedOverflow: 0,
         }}
@@ -306,8 +307,8 @@ function readClassNames(node: Element): string[] {
  */
 describe("RunningMarquee", () => {
   const two: IslandRunning[] = [
-    { threadId: "r1", title: "重构登录模块" },
-    { threadId: "r2", title: "修复打包脚本" },
+    { slot: "local", threadId: "r1", title: "重构登录模块" },
+    { slot: "local", threadId: "r2", title: "修复打包脚本" },
   ];
 
   afterEach(() => {
@@ -381,7 +382,7 @@ describe("RunningMarquee", () => {
     });
     expect(track().firstElementChild?.textContent).toBe("修复打包脚本");
     fireEvent.click(screen.getByText("修复打包脚本"));
-    expect(onOpen).toHaveBeenCalledWith("r2");
+    expect(onOpen).toHaveBeenCalledWith("r2", "local");
   });
 
   it("does not start a timer for a single running thread", () => {
@@ -406,9 +407,9 @@ describe("RunningMarquee", () => {
  */
 describe("RunningMarquee 翻页", () => {
   const three: IslandRunning[] = [
-    { threadId: "r1", title: "第一条" },
-    { threadId: "r2", title: "第二条" },
-    { threadId: "r3", title: "第三条" },
+    { slot: "local", threadId: "r1", title: "第一条" },
+    { slot: "local", threadId: "r2", title: "第二条" },
+    { slot: "local", threadId: "r3", title: "第三条" },
   ];
 
   it("advances upward and lands on the next title after each interval", () => {
@@ -524,7 +525,7 @@ describe("RunningMarquee 翻页", () => {
       });
       expect(track().style.transform).toContain("-1lh");
 
-      rerender(<RunningMarquee items={[{ threadId: "r9", title: "只剩一条" }]} onOpen={() => {}} />);
+      rerender(<RunningMarquee items={[{ slot: "local", threadId: "r9", title: "只剩一条" }]} onOpen={() => {}} />);
       // 列表换了必须立刻回到 idle，否则会滑到一个错位的目标。
       expect(track().style.transform).toBe("translateY(0px)");
       expect(track().textContent).toContain("只剩一条");
@@ -559,7 +560,7 @@ describe("RunningMarquee 翻页", () => {
     vi.useFakeTimers();
     try {
       const { container } = render(
-        <RunningMarquee items={[{ threadId: "r1", title: "唯一" }]} onOpen={() => {}} />,
+        <RunningMarquee items={[{ slot: "local", threadId: "r1", title: "唯一" }]} onOpen={() => {}} />,
       );
       act(() => {
         vi.advanceTimersByTime(20000);
@@ -575,8 +576,8 @@ describe("RunningMarquee 翻页", () => {
 
 describe("RunningMarquee 运行指示器", () => {
   const two: IslandRunning[] = [
-    { threadId: "r1", title: "重构登录模块" },
-    { threadId: "r2", title: "修复打包脚本" },
+    { slot: "local", threadId: "r1", title: "重构登录模块" },
+    { slot: "local", threadId: "r2", title: "修复打包脚本" },
   ];
 
   afterEach(() => {

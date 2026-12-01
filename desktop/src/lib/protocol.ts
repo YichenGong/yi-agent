@@ -100,6 +100,17 @@ export type PermissionKind = "Normal" | { Blacklisted: string };
 
 export interface ApprovalRequest {
   id: string;
+  /**
+   * 这条审批来自哪个槽位（本地 `local`，或某个 SSH 服务器 id）。
+   *
+   * 服务端不会发这个字段——它是前端在收到 `app-server://request/<slot>` 时
+   * 盖上的来源戳（见 `useNotificationRouter`）。审批响应必须回到**同一个**
+   * 槽位的客户端：审批 id 只在发出它的那个 app-server 里有意义。
+   *
+   * 可选是为了让不经过路由的合成请求（测试、回放）保持原样；读的时候一律按
+   * `sourceSlot ?? 当前活动槽位` 兜底。
+   */
+  sourceSlot?: string;
   params: {
     thread_id: string;
     turn_id: string;

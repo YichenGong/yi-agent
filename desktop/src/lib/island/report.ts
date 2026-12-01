@@ -27,6 +27,7 @@ export function islandModelsEqual(a: IslandModel | null, b: IslandModel): boolea
     const x = a.awaiting[i];
     const y = b.awaiting[i];
     if (
+      x.slot !== y.slot ||
       x.threadId !== y.threadId ||
       x.title !== y.title ||
       x.awaitingSince !== y.awaitingSince
@@ -37,12 +38,14 @@ export function islandModelsEqual(a: IslandModel | null, b: IslandModel): boolea
   for (let i = 0; i < a.running.length; i += 1) {
     const x = a.running[i];
     const y = b.running[i];
-    if (x.threadId !== y.threadId || x.title !== y.title) return false;
+    if (x.slot !== y.slot || x.threadId !== y.threadId || x.title !== y.title)
+      return false;
   }
   for (let i = 0; i < a.finished.length; i += 1) {
     const x = a.finished[i];
     const y = b.finished[i];
     if (
+      x.slot !== y.slot ||
       x.threadId !== y.threadId ||
       x.title !== y.title ||
       x.outcome !== y.outcome ||
