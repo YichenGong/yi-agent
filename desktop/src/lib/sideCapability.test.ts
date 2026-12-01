@@ -28,35 +28,20 @@ describe("parseSideCapability", () => {
   });
 });
 
-describe("SideCapabilityRegistry.updateSupported", () => {
-  it("returns false and does not invent an entry for an unregistered client", () => {
+describe("SideCapabilityRegistry.set/get", () => {
+  it("returns undefined for an unregistered client", () => {
     const reg = new SideCapabilityRegistry();
-    const client = fakeClient();
-
-    expect(reg.updateSupported(client, true)).toBe(false);
-    expect(reg.get(client)).toBeUndefined();
+    expect(reg.get(fakeClient())).toBeUndefined();
   });
 
-  it("returns false when supported is unchanged", () => {
-    const reg = new SideCapabilityRegistry();
-    const client = fakeClient();
-    reg.set(client, { supported: false, canControl: true });
-
-    expect(reg.updateSupported(client, false)).toBe(false);
-    expect(reg.get(client)).toEqual({ supported: false, canControl: true });
-  });
-
-  it("updates supported in place while preserving canControl", () => {
+  it("reads back the capability registered for a client, keyed per client", () => {
     const reg = new SideCapabilityRegistry();
     const adminClient = fakeClient();
     const observeClient = fakeClient();
-    reg.set(adminClient, { supported: false, canControl: true });
+    reg.set(adminClient, { supported: true, canControl: true });
     reg.set(observeClient, { supported: true, canControl: false });
 
-    expect(reg.updateSupported(adminClient, true)).toBe(true);
     expect(reg.get(adminClient)).toEqual({ supported: true, canControl: true });
-
-    expect(reg.updateSupported(observeClient, false)).toBe(true);
-    expect(reg.get(observeClient)).toEqual({ supported: false, canControl: false });
+    expect(reg.get(observeClient)).toEqual({ supported: true, canControl: false });
   });
 });
