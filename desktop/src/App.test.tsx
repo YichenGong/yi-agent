@@ -7264,42 +7264,33 @@ describe("App 后台进程接线", () => {
 });
 
 describe("App lead entry reachability", () => {
-  it("asks thread/lead for a project group that has no lead, and shows the lead", async () => {
+  /// 组长由服务端 `thread/listAll` 懒建（不做客户端补建）。这一组用例钉的是
+  /// 「侧栏直接展示服务端下发的组长」与「客户端一次 thread/lead 都不发」。
+  it("shows the lead delivered by the server list, with no client-side backfill", async () => {
+    // 服务端已经为 /w 种好了组长：listAll 直接把它下发。
+    state.leadCwds = ["/w"];
     render(<App />);
-    // 首屏 listAll 只有普通会话（mock 默认 /w 组含 t1，无 role:"lead"）。
-    await waitFor(() =>
-      expect(
-        clients[0].requests.some(
-          (r) => r.method === "thread/lead" && (r.params as { cwd?: string }).cwd === "/w",
-        ),
-      ).toBe(true),
-    );
-    // 服务端补建后重取 listAll，随之出现组长条目（mock 的 leadCwds 让它报出来）。
     await waitFor(() => expect(screen.getByText("组长")).toBeTruthy());
-    // 补建过就不再重复发起：thread/lead 对 /w 只应有一次。
-    expect(
-      clients[0].requests.filter(
-        (r) => r.method === "thread/lead" && (r.params as { cwd?: string }).cwd === "/w",
-      ),
-    ).toHaveLength(1);
+    // 客户端不再补建：thread/lead 一次都不该出现。
+    expect(clients[0].requests.map((r) => r.method)).not.toContain("thread/lead");
+    expect(state.leadAttempts).toEqual([]);
+    // 组长归位到本项目组的第一行。
+    const row = document.querySelector<HTMLElement>("[data-lead-row]");
+    expect(row).not.toBeNull();
+    expect(row!.getAttribute("data-thread-row")).toBe("lead-/w");
   });
 
-  it("still paints the first screen when thread/lead fails", async () => {
-    state.failLead = true;
+  it("does not invent a lead when the server sends none", async () => {
     render(<App />);
-    // 补建路径确实被走到了：对 /w 发过 thread/lead（且失败了）。
-    await waitFor(() => expect(state.leadAttempts).toContain("/w"));
-    // 失败不得挡住首屏：既有会话照旧渲染，且没有凭空冒出组长条目。
     await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
     expect(screen.queryByText("组长")).toBeNull();
+    expect(clients[0].requests.map((r) => r.method)).not.toContain("thread/lead");
   });
 
   it("never asks for a lead when the flag is off", async () => {
     state.leadFlagEnabled = false;
     render(<App />);
-    // 等首屏稳定：既有会话已渲染，说明握手（含 flags/list）已经跑完。
     await waitFor(() => expect(screen.getByText("one")).toBeTruthy());
-    // 关掉时对 /w 发 thread/lead 是纯浪费——服务端只会回 -32601。
     expect(state.leadAttempts).toEqual([]);
     expect(clients[0].requests.map((r) => r.method)).not.toContain("thread/lead");
   });

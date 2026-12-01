@@ -32,6 +32,14 @@ describe("toolCallSummary", () => {
     );
   });
 
+  it("summarizes ask_lead message", () => {
+    expect(toolCallSummary("ask_lead", { message: "已完成接口重构" })).toBe(
+      "向组长留言：已完成接口重构",
+    );
+    // 没有 message 就没有可读摘要，回落到裸工具名。
+    expect(toolCallSummary("ask_lead", {})).toBeNull();
+  });
+
   it("returns null when the field is absent", () => {
     expect(toolCallSummary("bash", {})).toBeNull();
     expect(toolCallSummary("read", { offset: 1 })).toBeNull();

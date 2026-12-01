@@ -1,5 +1,4 @@
 import type { RpcClient } from "../lib/rpc";
-import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
 import type { ClientRegistry } from "../lib/clientRegistry";
 import { isRemoteClient } from "../lib/platform";
@@ -116,11 +115,9 @@ const timeNow = (): number =>
  * 「连接慢、加载慢」。
  */
 export interface HandshakeRecoveryDeps {
-  activeSlotRef: React.MutableRefObject<Slot>;
   clientRef: React.MutableRefObject<RpcClient | null>;
   registryRef: React.MutableRefObject<ClientRegistry<RpcClient>>;
   syncPlanRef: React.MutableRefObject<unknown>;
-  leadEnsured: React.MutableRefObject<boolean>;
   sess: SessionState;
   prefs: SettingsState;
   store: ThreadStore;
@@ -221,11 +218,9 @@ export interface HandshakeRecoveryDeps {
 
 export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
   const {
-    activeSlotRef,
     clientRef,
     registryRef,
     syncPlanRef,
-    leadEnsured,
     sess,
     prefs,
     store,
@@ -376,9 +371,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       });
 
       // 组长开关：与 `build/info` 同一时机读一次。失败按关处理（fail-closed），
-      // 与 Rust 侧 `is_lead_agent_enabled(None)` 同一口径。局部量而不是直接读
-      // state：`setLeadAgentEnabled` 要下一次渲染才生效，而本函数后面的补建循环
-      // 就在**这一轮**里跑，读 state 拿到的还是 `null`。
+      // 与 Rust 侧 `is_lead_agent_enabled(None)` 同一口径。
+      //
+      // 与 `build/info` 不同,这里问的是**当前活动槽位**而不是 `globalReader`:
+      // 组长是"这个项目有没有"的属性,而项目属于用户眼下的连接。问本地槽位会让
+      // 连远端项目时按本机开关值渲染组长样式,而远端宿主的开关关着。`-32601`
+      // (老宿主没有这个方法)同样落到 fail-closed 分支。
       //
       // 灵动岛与看板**都不在这里**读：
       // - 灵动岛已从实验开关毕业成 `preferences.json` 里的普通偏好，随下面
@@ -389,7 +387,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       let leadOn = false;
       const flagsP = timed("flags/list", async () => {
         try {
-          const flags = await globalReader.request<{
+          const flags = await client.request<{
             flags?: Array<{ name?: unknown; enabled?: unknown }>;
           }>("flags/list", {});
           if (isStale()) return;
@@ -582,8 +580,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // `thread/listAll` 是这段里**唯一的关键依赖**：会话列表与首屏会话都靠它。
       // 它在成功后就地做全部落地并把 `selectThread` 起起来（不 await 在别的
       // 请求后面），失败则抛给外层 catch 统一上报并排队重连。
-      let listSnapshot: { groups: WorkspaceGroup[]; pinned?: ThreadSummary[] } | null =
-        null;
       let selectPromise: Promise<SelectPath | void> = Promise.resolve(undefined);
       const listP = (async () => {
         const fetchList = async (params: Record<string, unknown>): Promise<ListAllResponse> => {
@@ -692,7 +688,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         if (isRemoteClient()) {
           void connectRemoteTargets(client);
         }
-        listSnapshot = { groups: resolvedGroups, pinned: resolvedPinned };
         // 置顶分区在最上方，服务端给的顺序就是首屏该选中的第一个。
         // 握手（含重连/切回前台）**不是**「用户换了页面」：当前会话——冷启从缓存
         // 恢复的、或用户正看着的——必须保持，把它踢回第一条会让人丢掉正在看的
@@ -761,12 +756,8 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         listP,
       ]);
 
-      // 组长补建要同时具备 `leadOn`（来自 flags/list）与列表（来自 listAll），
-      // 所以放在两者都结算之后。**不 await**：补组长是锦上添花，绝不能推迟首屏
-      // 或扣住 selectThread；失败一律忽略。
-      if (!isStale() && listSnapshot !== null) {
-        ensureLeadBackfill(client, leadOn, listSnapshot, isStale);
-      }
+      // 组长由服务端 `thread/listAll` 懒建（Task 3）：客户端不再补建,故这里
+      // 只等首屏会话,没有额外的补建轮次。`leadOn` 仍用于上面 `setLeadAgentEnabled`。
 
       await selectPromise;
       // 被新一轮连接取代：静默丢弃这一轮（不输出耗时，免得日志混淆）。
@@ -784,52 +775,4 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       finish(false);
     }
   };
-
-  /**
-   * 后台补建组长（原串行实现里的同名步骤）。
-   *
-   * 已有会话的项目目录不会被服务端的 `listAll` 懒创建覆盖（那会改写它既有的
-   * 分组语义），故这类项目的组长入口要靠客户端补：对「一个组长都没有」且确实
-   * 存在的目录组逐个 `thread/lead`，再重取一次列表把新组长带出来。
-   *
-   * 只在整个进程里补一次（`leadEnsured`），服务端创建本身幂等。组长只在本地槽
-   * 位补：`thread/lead` 对远端项目**不做**（spec §7），且 `cwd` 是本机路径，
-   * 送到远端必然失败。
-   */
-  function ensureLeadBackfill(
-    client: RpcClient,
-    leadOn: boolean,
-    list: { groups: WorkspaceGroup[] },
-    isStale: () => boolean,
-  ): void {
-    if (leadEnsured.current || !leadOn) return;
-    if (activeSlotRef.current !== LOCAL_SLOT) return;
-    const needsLead = list.groups.filter(
-      (g) => g.exists && !g.threads.some((t) => t.role === "lead"),
-    );
-    if (needsLead.length === 0) return;
-    leadEnsured.current = true;
-    void (async () => {
-      for (const g of needsLead) {
-        if (isStale()) return;
-        try {
-          await client.request("thread/lead", { cwd: g.workspace });
-        } catch {
-          // 单个目录补建失败只影响它自己的组长条目，继续下一个。
-        }
-      }
-      if (isStale()) return;
-      try {
-        const patched = await client.request<{
-          groups: WorkspaceGroup[];
-          pinned?: ThreadSummary[];
-        }>("thread/listAll", {});
-        if (isStale()) return;
-        sess.setGroups(patched.groups);
-        store.seed(patched.groups.flatMap((g) => g.threads));
-      } catch {
-        // 重取失败就保留首屏那一份：至少侧栏照常可用。
-      }
-    })();
-  }
 }
