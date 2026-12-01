@@ -1551,8 +1551,7 @@ fn run_resume(cli: Cli, spec: Option<String>, last: bool, prompt: Option<String>
     }
 
     // OpenError 区分「被占用」与「不存在」：前者提示 fork，后者提示 threads。
-    let session = crate::session_store::TuiSessionStore::open(&workdir, &thread_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let session = open_resumed_session(&workdir, &thread_id)?;
     let (messages, usage) = session.load_seed()?;
 
     run_agent_with_seed(
@@ -1599,8 +1598,7 @@ fn run_fork(cli: Cli, spec: String, prompt: Option<String>) -> Result<()> {
     let new_id = format!("thread-{}", uuid::Uuid::new_v4());
     let created = store.fork_thread(&source, &new_id)?;
 
-    let session = crate::session_store::TuiSessionStore::open(&workdir, &created)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let session = open_resumed_session(&workdir, &created)?;
     let (messages, usage) = session.load_seed()?;
 
     run_agent_with_seed(
@@ -1612,6 +1610,28 @@ fn run_fork(cli: Cli, spec: String, prompt: Option<String>) -> Result<()> {
             store: session,
         }),
     )
+}
+
+/// 打开要恢复/分叉的会话并立即升格崩溃残留的 partial checkpoint。
+///
+/// 顺序固定（先 `promote_pending`，再由调用方 `load_seed`），与 `run_headless`
+/// 同口径：升格失败只记诊断不阻断，因为 `load()` 本身也会合流 partial。
+///
+/// 抽成一个函数、让 `run_resume` 与 `run_fork` 共用，是因为这两处曾各自
+/// 直接调 `TuiSessionStore::open`，于是双双漏掉了升格——partial 是那一轮
+/// 唯一的持久副本，不 append 就返回的话，用户下一条消息的 turn-start
+/// checkpoint 会原子覆盖同一文件，该轮 items 永久丢失（而 session 上下文
+/// 仍「记得」它们，造成 item 与上下文不一致）。
+fn open_resumed_session(
+    workdir: &std::path::Path,
+    thread_id: &str,
+) -> Result<crate::session_store::TuiSessionStore> {
+    let session = crate::session_store::TuiSessionStore::open(workdir, thread_id)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Err(e) = session.promote_pending() {
+        eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
+    }
+    Ok(session)
 }
 
 /// 退出 TUI 后该怎么接上这场对话。
@@ -4170,6 +4190,59 @@ mod tests {
         assert!(
             resume_hint(&store).is_none(),
             "空会话 resume 出来还是空的，不该提示"
+        );
+    }
+
+    /// 崩溃残留的 `.partial.json` 必须在打开会话时立刻升格。
+    ///
+    /// TUI 的 `run_resume` / `run_fork` 过去漏了 `run_headless` 已有的
+    /// `promote_pending()`：partial 是那一轮唯一的持久副本，不升格就会被用户
+    /// 下一条消息的 turn-start checkpoint 原子覆盖，该轮 items 永久丢失。
+    #[test]
+    fn open_resumed_session_promotes_pending_partial_before_loading_seed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::session_store::TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            yi_agent_app_server::thread_store::ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+        let id = store.thread_id().to_string();
+        drop(store);
+
+        // 模拟崩溃残留的 .partial.json：主库里还没有这一轮。
+        let raw_store = yi_agent_app_server::thread_store::ThreadStore::new(dir.path());
+        raw_store
+            .write_partial(
+                &id,
+                &yi_agent_app_server::thread_store::PartialTurn {
+                    turn_id: "turn-1".into(),
+                    items: vec![yi_agent_app_server::protocol::Item::UserMessage {
+                        id: "u-partial".into(),
+                        text: "crash prompt".into(),
+                        attachments: Vec::new(),
+                        images: Vec::new(),
+                    }],
+                    messages: vec![yi_agent_core::Message::user("crash prompt")],
+                    usage: None,
+                    usage_total: None,
+                },
+            )
+            .unwrap();
+
+        let reopened = open_resumed_session(dir.path(), &id).unwrap();
+        let loaded = reopened.load_for_replay().unwrap();
+        assert!(
+            !loaded.pending_turn,
+            "升格后不应再停留在 pending_turn，partial 已被采纳进主库"
+        );
+        assert_eq!(loaded.items.len(), 1, "崩溃那轮的 item 必须已进主库");
+        assert_eq!(loaded.messages.len(), 1, "崩溃那轮的 messages 也必须保留");
+        assert!(
+            !raw_store.root().join(format!("{id}.partial.json")).exists(),
+            "升格成功后 partial 应已清理"
         );
     }
 
