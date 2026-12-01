@@ -94,6 +94,52 @@ pub fn items_to_cells(items: &[Item]) -> Vec<HistoryCell> {
     out
 }
 
+/// 把「上一轮被中断时仍开着、因此被 `Translator` 收尾成 `Failed`」的工具卡
+/// 改回 `Running` + 「中断」，让回放与实时路径一致。
+///
+/// 取消轮里 `Translator::finish_turn` 会把仍打开的工具一律置 `ToolStatus::Failed`
+/// 且 `result: None`（`translate.rs` 的 `finalize_open_tools`）。若不修正，回放会把
+/// 它们渲染成红色的「失败 + (无输出)」卡——用户会以为工具真报错了。实时路径对
+/// 取消只追加一条 `Interrupted` 分隔线，工具卡停在 `Running`；回放必须同形。
+///
+/// 判据刻意收窄成 `Failed && result == None`：真正的工具失败也走 `Failed`，但
+/// 一定带 `Some(rendered)` 结果（`ToolResult` / `ToolExit`），只有「被中断收尾」
+/// 才是 `Failed` 且无结果。误判一个正在失败的工具比漏判更糟，故只在无结果时改写。
+pub fn mark_interrupted_tools(items: &mut [Item]) {
+    for item in items {
+        if let Item::ToolCall { status, result, .. } = item
+            && *status == ToolStatus::Failed
+            && result.is_none()
+        {
+            *status = ToolStatus::Running;
+        }
+    }
+}
+
+/// 组装 resume / fork 的回放 cell，并按「上一轮曾中断」修正条目。
+///
+/// 中断有两个来源，缺一不可：
+/// - `promoted_partial`：本次打开确实升格了一轮崩溃残留。升格会清掉
+///   `.partial.json`，回放的 `pending_turn` 因此恒为 false——只看它标记会消失。
+/// - `pending_turn`：升格失败时 `load` 仍会合流 partial，此时只能靠它。
+pub fn resume_cells(
+    items: &mut [Item],
+    promoted_partial: bool,
+    pending_turn: bool,
+) -> Vec<HistoryCell> {
+    let interrupted = promoted_partial || pending_turn;
+    if interrupted {
+        mark_interrupted_tools(items);
+    }
+    let mut cells = items_to_cells(items);
+    if interrupted {
+        cells.push(HistoryCell::Separator {
+            label: Some("上一轮已中断".into()),
+        });
+    }
+    cells
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +368,114 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// 取消轮里被 `Translator` 收尾成 `Failed` 且无结果的开放工具，回放必须
+    /// 改回「中断」，而不是渲染成红色的「失败 + (无输出)」——那是实时路径从没有
+    /// 过的形态，用户会误以为工具真报错了。
+    #[test]
+    fn interrupted_open_tool_reads_as_running_not_failed() {
+        let mut items = vec![tool(ToolStatus::Failed, None)];
+        mark_interrupted_tools(&mut items);
+        let cells = items_to_cells(&items);
+        assert!(
+            matches!(
+                &cells[0],
+                HistoryCell::ToolCall {
+                    state: CallState::Running,
+                    ..
+                }
+            ),
+            "取消收尾的开放工具必须回放成 Running"
+        );
+        match &cells[1] {
+            HistoryCell::ToolResult {
+                result_text,
+                is_error,
+                ..
+            } => {
+                assert_eq!(result_text, "中断");
+                assert!(!is_error, "中断不是错误");
+            }
+            other => panic!("期望 ToolResult，实际 {other:?}"),
+        }
+    }
+
+    /// 真正的工具失败（`Failed` 且带结果）不得被误改成「中断」——判据必须
+    /// 收窄在「无结果」上，否则会掩盖真实的失败。
+    #[test]
+    fn genuine_tool_failure_is_left_failed() {
+        let mut items = vec![tool(ToolStatus::Failed, Some("command failed"))];
+        mark_interrupted_tools(&mut items);
+        let cells = items_to_cells(&items);
+        assert!(
+            matches!(
+                &cells[0],
+                HistoryCell::ToolCall {
+                    state: CallState::Failed,
+                    ..
+                }
+            ),
+            "带结果的失败必须保持 Failed"
+        );
+        assert!(matches!(
+            &cells[1],
+            HistoryCell::ToolResult { is_error: true, .. }
+        ));
+    }
+
+    #[test]
+    fn promoted_partial_marks_interrupted_even_when_pending_turn_is_false() {
+        // 真实 resume 形态：升格成功清掉了 partial，`pending_turn` 是 false，
+        // 但那一轮确实是崩溃残留，必须留下「上一轮已中断」分隔线。
+        let mut items = vec![
+            user("hi"),
+            tool_with_ids("t1", "c1", ToolStatus::Failed, None),
+            tool_with_ids("t2", "c2", ToolStatus::Failed, Some("boom")),
+        ];
+        let cells = resume_cells(&mut items, true, false);
+
+        assert!(
+            matches!(
+                &cells[1],
+                HistoryCell::ToolCall {
+                    state: CallState::Running,
+                    ..
+                }
+            ),
+            "被中断收尾的开放工具必须回放成 Running，而不是红色失败卡"
+        );
+        assert!(
+            matches!(
+                &cells[3],
+                HistoryCell::ToolCall {
+                    state: CallState::Failed,
+                    ..
+                }
+            ),
+            "带结果的真失败必须保持 Failed"
+        );
+        assert!(
+            matches!(cells.last(), Some(HistoryCell::Separator { label: Some(l) }) if l == "上一轮已中断"),
+            "升格过崩溃残留就必须有中断分隔线"
+        );
+    }
+
+    #[test]
+    fn no_interruption_leaves_cells_untouched() {
+        let mut items = vec![user("hi")];
+        let cells = resume_cells(&mut items, false, false);
+        assert_eq!(cells.len(), 1);
+        assert!(matches!(&cells[0], HistoryCell::UserMessage { .. }));
+    }
+
+    #[test]
+    fn pending_turn_alone_still_marks_interrupted() {
+        // 升格失败但 `load` 合流了 partial 的兜底路径。
+        let mut items = vec![user("hi")];
+        let cells = resume_cells(&mut items, false, true);
+        assert!(
+            matches!(cells.last(), Some(HistoryCell::Separator { label: Some(l) }) if l == "上一轮已中断")
+        );
     }
 }
