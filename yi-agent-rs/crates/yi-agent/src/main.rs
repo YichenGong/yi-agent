@@ -1882,15 +1882,14 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
 
     let tools = Arc::new(registry);
 
-    let mut agent_config =
+    // 这里**只**构造条目默认配置:恢复的 effort 覆盖由 `run_tui_agent` 里的
+    // `LiveRebuild::start_for_session` 应用。若在这里先把它写进 `agent_config`，
+    // 那份配置就同时带着「条目默认」和「恢复覆盖」两个身份，`LiveRebuild` 会把
+    // 它当成 `entry_effort`，`/effort default` 将永远回落到旧覆盖。静态守卫
+    // `the_resumed_override_never_reaches_live_rebuild_as_the_entry_default`
+    // 钉住这一点。
+    let agent_config =
         yi_agent_runtime::bootstrap::build_agent_config(&config, prompt.system_prompt);
-    // 恢复的 effort 覆盖只写进 `gen_params`（首帧即按它发请求），绝不改
-    // `config.reasoning_effort`：后者是 `resolve_effective` 算出的条目默认，
-    // `LiveRebuild::with_live_settings_and_effort_override` 要靠它做 `entry_effort`，
-    // 这样 `/effort default` 才能回落到条目默认。
-    if let Some(tier) = &restored_effort {
-        agent_config.gen_params.reasoning_effort = Some(tier.clone());
-    }
 
     // Build the source once from the same composer the static prompt came from;
     // every driver rebuild carries this `Arc` forward.
@@ -2596,6 +2595,35 @@ impl LiveRebuild {
         }
     }
 
+    /// 会话启动/driver 重启时的唯一入口：同时给出**条目默认配置**与**恢复的
+    /// `/effort` 覆盖**，并返回驱动首帧该用的 agent 配置。
+    ///
+    /// 存在的唯一理由是让「先记条目默认、再应用覆盖」这个顺序**无法写错**。
+    /// 上一版把顺序留给调用方（先 cast `agent_config` 再原样传进来），结果生产
+    /// 路径传进来的正是已经写进覆盖的配置，`entry_effort` 被污染，`/effort
+    /// default` 永远回落到旧覆盖；而单测手工构造的是「条目默认配置」，恰好绕开
+    /// 了这条路径，于是测试全绿、缺陷仍在。
+    ///
+    /// 因此这里**只读条目默认**，覆盖只作为参数进入 `session_effort_override`；
+    /// 返回的配置已按 `override.or(entry)` 写好请求字段，故 resume 后首个请求
+    /// 就带恢复档位，而 `rebuild()` 一直沿用同一份 `self.config`，首帧与后续
+    /// 重建不会分叉。
+    fn start_for_session(
+        provider: Arc<dyn Provider>,
+        entry_config: yi_agent_core::AgentConfig,
+        live_settings: Option<yi_agent_core::live_settings::SharedSettingsSource>,
+        session_effort_override: Option<String>,
+    ) -> (Self, yi_agent_core::AgentConfig) {
+        let live = Self::with_live_settings_and_effort_override(
+            provider,
+            entry_config,
+            live_settings,
+            session_effort_override,
+        );
+        let first_request = live.config.clone();
+        (live, first_request)
+    }
+
     /// Apply a catalog selection produced by `resolve_effective`: adopt the
     /// provider built for `effective` and the model + entry-default effort it
     /// resolved. Returns the newly assembled agent.
@@ -2949,7 +2977,6 @@ fn run_tui_agent(
         let provider_clone = Arc::clone(&provider);
         let mut current_tools = Arc::clone(&tools);
         let mut current_checker = Arc::clone(&checker);
-        let config_clone = agent_config.clone();
         let is_running_clone = Arc::clone(&is_running);
         let decision_rx = Arc::new(tokio::sync::Mutex::new(decision_rx));
         // The live provider + the agent config every rebuild is built from,
@@ -2959,15 +2986,19 @@ fn run_tui_agent(
         // later `/model` cannot resurrect an earlier model's effort, nor clobber
         // a `/effort` switch (Task 8 review R1).
         //
-        // driver 与 TUI 都需要恢复的 effort 覆盖：driver 用它初始化
-        // `LiveRebuild::session_effort_override`，TUI 用它播种首帧显示。克隆一次，
-        // 不把 TUI 侧的副本 move 进闭包。
-        let restored_effort_for_driver = restored_effort.clone();
-        let mut live = LiveRebuild::with_live_settings_and_effort_override(
+        // 恢复的 effort 覆盖在这里经 `start_for_session` 应用：它先记下条目默认
+        // 作 `entry_effort`，再把覆盖写进 `session_effort_override`，并返回首帧
+        // agent 该用的配置。`config_clone` 与 `live` 同源，避免「首帧一套、重建
+        // 一套」。`restored_effort` 之后只给 TUI 播种显示，不再参与配置。
+        //
+        // TUI 窗口标题与状态栏显示的是**生效模型**；`start_for_session` 只动
+        // effort，模型不变，所以先取一份，别让后面的 move 挡住首帧。
+        let tui_model_name = agent_config.model.clone();
+        let (mut live, config_clone) = LiveRebuild::start_for_session(
             Arc::clone(&provider),
-            agent_config.clone(),
+            agent_config,
             live_settings.clone(),
-            restored_effort_for_driver.clone(),
+            restored_effort.clone(),
         );
         let rebuild_decision_rx = Arc::clone(&decision_rx);
         let runtime_detach_for_driver = Arc::clone(&runtime_detach);
@@ -3076,7 +3107,7 @@ fn run_tui_agent(
             match seeded_store {
                 Some(store) => Some(store),
                 None => {
-                    let model = agent_config.model.clone();
+                    let model = config_clone.model.clone();
                     let mode = if config.yolo {
                         yi_agent_app_server::thread_store::ThreadMode::Yolo
                     } else {
@@ -3112,7 +3143,7 @@ fn run_tui_agent(
         // 走同一条路径,也不会给关掉功能的构建留下任何磁盘副作用。
         let publisher = Arc::new(yi_agent_runtime::side_conversation::SideSourcePublisher::new(
             side_startup_source(
-                &agent_config,
+                &live.config,
                 Arc::clone(&provider),
                 snapshot_workdir.clone(),
                 &initial_messages,
@@ -3922,7 +3953,7 @@ fn run_tui_agent(
                 control_tx,
                 decision_tx,
                 is_running,
-                agent_config.model.clone(),
+                tui_model_name,
                 process_manager,
                 workdir.clone(),
                 mcp,
@@ -5233,6 +5264,116 @@ mod tests {
             live.config.gen_params.reasoning_effort.as_deref(),
             Some("low"),
             "/effort default 必须回落到条目默认，而不是 None 或旧覆盖"
+        );
+    }
+
+    /// 生产路径的顺序守卫：resume + 恢复 effort 后，`entry_effort` 必须是**条目
+    /// 默认**，首帧 agent 与后续 `rebuild()` 必须发**恢复的覆盖**。
+    ///
+    /// 上一个测试手工构造 `LiveRebuild`，恰好绕开了生产路径——真实路径曾先把
+    /// 覆盖写进 `agent_config`，再把它当条目默认传进来，于是 `entry_effort` 被
+    /// 污染、`/effort default` 永远回落到旧覆盖，而所有测试都是绿的。这里调用
+    /// 生产同款入口 `start_for_session`，因此能抓住那一版：
+    ///
+    /// 变异（把覆盖提前写进 `entry_config`，即回到旧写法）→
+    /// `entry_effort` 变成 `Some("high")`，第一条与最后一条断言同时失败。
+    #[test]
+    fn resumed_session_keeps_entry_effort_separate_from_the_restored_override() {
+        let provider: Arc<dyn Provider> = Arc::new(NeverCalledProvider);
+        // 条目默认 "low"，由 `resolve_effective` 写进 `config.gen_params`。
+        let mut entry_config = yi_agent_core::AgentConfig::default();
+        entry_config.gen_params.reasoning_effort = Some("low".into());
+
+        let (mut live, first_request) = LiveRebuild::start_for_session(
+            Arc::clone(&provider),
+            entry_config,
+            None,
+            Some("high".into()),
+        );
+        assert_eq!(
+            live.entry_effort.as_deref(),
+            Some("low"),
+            "entry_effort 必须保持条目默认：启动路径不得把恢复的覆盖当成条目默认"
+        );
+        assert_eq!(
+            live.session_effort_override.as_deref(),
+            Some("high"),
+            "恢复的档位只能进 session_effort_override"
+        );
+        // 首个请求 = driver 首帧 agent 用的配置 = 之后每次 rebuild 用的配置。
+        assert_eq!(
+            first_request.gen_params.reasoning_effort.as_deref(),
+            Some("high"),
+            "resume 后首个请求必须带上恢复的档位"
+        );
+        assert_eq!(
+            live.config.gen_params.reasoning_effort.as_deref(),
+            Some("high"),
+            "首帧配置与重建配置必须同源，不能一套带覆盖、一套不带"
+        );
+
+        // `/effort default` 必须回到条目默认，证明 `entry_effort` 没被污染。
+        live.set_effort(None);
+        assert_eq!(
+            live.config.gen_params.reasoning_effort.as_deref(),
+            Some("low"),
+            "/effort default 必须回落到条目默认，而不是恢复的旧覆盖"
+        );
+    }
+
+    /// 上面那个测试只能证明「给定条目默认配置时顺序是对的」；真正出过事的是
+    /// **调用方喂错了参数**——它先把恢复的覆盖写进 `agent_config`，再当作条目
+    /// 默认传给 `LiveRebuild`。参数本身就错的缺陷，行为断言抓不到（喂什么就
+    /// 断言什么），所以这里静态钉住生产的两端：
+    ///
+    /// 1. `run_agent_with_seed` 交给 `run_tui_agent` 的 `agent_config` 必须是
+    ///    `build_agent_config` 的直接产物，中间不得写入 `reasoning_effort`；
+    /// 2. `run_tui_agent` 必须经 `start_for_session` 构造 `live`，并且把恢复的
+    ///    覆盖作为**第四个参数**传入，而不是提前烘焙进配置。
+    ///
+    /// 变异：恢复 `if let Some(tier) = &restored_effort { agent_config.gen_params
+    /// .reasoning_effort = ... }`，或把 `start_for_session` 换回
+    /// `with_live_settings_and_effort_override(.., agent_config.clone(), ..)` → 本
+    /// 测试失败。
+    #[test]
+    fn the_resumed_override_never_reaches_live_rebuild_as_the_entry_default() {
+        let source = include_str!("main.rs");
+
+        // (1) `run_agent_with_seed` 交给 `run_tui_agent` 的配置必须是条目默认，
+        //     不得在函数内被写入恢复的覆盖。
+        let entry = source
+            .split("fn run_agent_with_seed(")
+            .nth(1)
+            .expect("run_agent_with_seed must exist");
+        let entry = &entry[..entry.find("\nfn ").expect("run_agent_with_seed must end")];
+        assert!(
+            !entry.contains("agent_config.gen_params.reasoning_effort"),
+            "run_agent_with_seed 不得把恢复的 effort 覆盖写进 agent_config：那份配置是\
+             entry_effort 的唯一来源，写进去会让 /effort default 永远回落到旧覆盖\
+             （这正是上一版的缺陷）"
+        );
+
+        // (2) driver 侧必须用会话启动入口，并把覆盖作为独立参数传入。
+        let driver = source
+            .split("fn run_tui_agent(")
+            .nth(1)
+            .expect("run_tui_agent must exist");
+        let driver = &driver[..driver.find("\nfn ").expect("run_tui_agent must end")];
+        let call = driver
+            .split("let (mut live, config_clone) = LiveRebuild::start_for_session(")
+            .nth(1)
+            .expect("run_tui_agent must build `live` via LiveRebuild::start_for_session")
+            .split(");")
+            .next()
+            .expect("start_for_session call must be terminated");
+        assert!(
+            call.contains("restored_effort"),
+            "恢复的覆盖必须作为 start_for_session 的参数传入，而不是烘焙进配置"
+        );
+        assert!(
+            !call.contains("agent_config.clone()"),
+            "start_for_session 的第二个参数是条目默认配置；传 agent_config 的克隆\
+             会诱导后人再把覆盖写回去。这里直接传 agent_config（所有权移交）"
         );
     }
 
