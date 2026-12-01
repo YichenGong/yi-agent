@@ -2258,12 +2258,6 @@ fn run_headless(
             caller.bind(agent.session_handle());
         }
 
-        // 必须在 `agent.run` 之前取：run 内部会 push 本轮 user message。
-        let base_len = agent
-            .session_handle()
-            .lock()
-            .map(|s| s.messages().len())
-            .unwrap_or(0);
         let prompt_for_log = prompt_text.clone();
 
         // The delegation tools were registered while this agent's tool set was
@@ -2312,9 +2306,7 @@ fn run_headless(
                 .lock()
                 .map(|s| s.messages().to_vec())
                 .unwrap_or_default();
-            if let Some((items, usage, usage_total)) =
-                turn_log.finish(&prompt_for_log, &messages, base_len, true)
-            {
+            if let Some((items, usage, usage_total)) = turn_log.finish(&prompt_for_log, true) {
                 if let Err(e) = store.append_turn(&items, &messages, usage, usage_total) {
                     eprintln!("[yi-agent] 落盘失败（对话继续）: {e}");
                 }
@@ -3587,13 +3579,6 @@ fn run_tui_agent(
                 // `on_event`：`alloc_item_id` 依赖 turn_id。
                 // **不要**在这里重建 TurnLog 里的 Translator：那会清掉 committed 累计。
                 turn_log.begin_turn();
-                // 必须在 `agent.run` 之前取：run 内部会 push 本轮 user message，
-                // 取晚了基线含它，net 恒少 1。
-                let base_len = agent
-                    .session_handle()
-                    .lock()
-                    .map(|s| s.messages().len())
-                    .unwrap_or(0);
                 // `agent.run(text)` 会 move 掉 text；落盘与 touch 都需要它。
                 let prompt_for_log = text.clone();
 
@@ -3642,8 +3627,9 @@ fn run_tui_agent(
                                     // User pressed Ctrl+C/Esc: cancel agent
                                     agent.cancel();
                                     // Drain remaining events until Cancelled/Done。
-                                    // **必须同样翻译**：取消轮也要落盘（只是会被下面的
-                                    // 裁剪截短），否则 Ctrl+C 那轮永久丢失。
+                                    // **必须同样翻译**：取消轮也要落盘，否则 Ctrl+C
+                                    // 那轮永久丢失；未配对的 tool_use 只从 messages
+                                    // 裁掉（保证下一次请求合法），items 完整保留。
                                     while let Some(ev) = stream.next().await {
                                         turn_log.feed(ev.clone());
                                         if agent_tx.send(ev).await.is_err() { break; }
@@ -3689,7 +3675,8 @@ fn run_tui_agent(
 
                 // 落盘。**不能只挂在 Done 上**：取消路径（agent.rs 里 truncate 之后
                 // 发 Cancelled 再 return）压根不发 Done，只挂 Done 会让每次 Ctrl+C
-                // 的那一轮静默丢失。stream 结束即落盘，是否截短由下面的 net 决定。
+                // 的那一轮静默丢失。stream 结束即落盘，items 全量保留；`messages`
+                // 的合法性裁剪由 agent.rs 的 `safe_cancel_truncate_len` 负责。
                 if let Some(store) = session_store_for_driver.as_ref() {
                     let messages = agent
                         .session_handle()
@@ -3698,7 +3685,7 @@ fn run_tui_agent(
                         .unwrap_or_default();
 
                     if let Some((items, usage, usage_total)) =
-                        turn_log.finish(&prompt_for_log, &messages, base_len, true)
+                        turn_log.finish(&prompt_for_log, true)
                     {
                         if let Err(e) = store.append_turn(&items, &messages, usage, usage_total) {
                             eprintln!("[yi-agent] 落盘失败（对话继续）: {e}");
