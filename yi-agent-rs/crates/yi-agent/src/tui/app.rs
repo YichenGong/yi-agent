@@ -124,13 +124,6 @@ pub struct SideRuntime {
     /// 夹具直接注入脚本化帧，而帧必须带**同一个** entry 才被授权——没有种子
     /// 就只能让测试去猜一个随机 UUID。种子只影响初始值，不改授权判据。
     pub entry_seed: Option<String>,
-    /// 实时判读旁支是否启用。
-    ///
-    /// `None` 表示「通道在就等于启用」——这是测试与既有构造沿用至今的语义。
-    /// 生产传入读取实验开关的闭包,于是用户在设置里打开/关闭后,再敲一次
-    /// `/side` 就立即生效,而不必重启进程。开关只是**入口闸门**:关掉时提示
-    /// 未启用,不拆已建好的通道(它们零副作用,便宜的常驻正是动态开关的前提)。
-    pub live_enabled: Option<fn() -> bool>,
 }
 
 impl SideRuntime {
@@ -141,7 +134,6 @@ impl SideRuntime {
             commands: None,
             events: None,
             entry_seed: None,
-            live_enabled: None,
         }
     }
 
@@ -153,14 +145,7 @@ impl SideRuntime {
             commands: Some(commands),
             events: Some(events),
             entry_seed: None,
-            live_enabled: None,
         }
-    }
-
-    /// 生产：把入口能力绑到实时开关。
-    pub fn with_live_enabled(mut self, check: fn() -> bool) -> Self {
-        self.live_enabled = Some(check);
-        self
     }
 
     /// 仅测试：预置入场标识，让脚本化帧能通过授权。
@@ -168,20 +153,6 @@ impl SideRuntime {
     pub fn with_entry_seed(mut self, entry: impl Into<String>) -> Self {
         self.entry_seed = Some(entry.into());
         self
-    }
-}
-
-/// 计算本帧旁支是否可用:通道必须在,且(若注入了实时开关)开关必须开着。
-fn live_side_capable(
-    commands: &Option<tokio::sync::mpsc::Sender<crate::side_driver::SideDriverCommand>>,
-    live_enabled: Option<fn() -> bool>,
-) -> bool {
-    if commands.is_none() {
-        return false;
-    }
-    match live_enabled {
-        Some(check) => check(),
-        None => true,
     }
 }
 
@@ -1623,13 +1594,12 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     // resume 带回来的会话初始状态。测试包装器与全新会话传 default。
     session_seed: TuiSessionSeed,
 ) -> std::io::Result<usize> {
-    // 能力判定必须在拆通道**之前**:`SideRuntime::is_enabled` 是唯一判据,
+    // 能力判定必须在拆通道**之前**:`channels.side.is_some()` 是唯一判据,
     // 拆开之后只剩 `Option`,各处很容易把「通道还在」当成「能力还在」。
     let SideRuntime {
         commands: side_commands,
         events: mut side_events,
         entry_seed,
-        live_enabled,
     } = side_runtime;
     // 旁支命令通道挂在 `TuiChannels.side` 上,于是所有按键/斜杠入口都能从
     // 同一处取到它,不必再往下传一个参数。`None` 表示本会话没有旁支能力。
@@ -1693,9 +1663,8 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
 
         // 当前可见的是哪一份视图。每帧重算:back/打开旁支只改状态,不重启循环。
         let in_side = side_session.in_side();
-        // 实验开关也可能在本帧之前被改:每帧重算旁支能力,让 `/side` 立刻反映
-        // 新值,而不必重启进程。
-        let side_capable = live_side_capable(&channels.side, live_enabled);
+        // 旁支能力只看通道是否在:旁问已是默认功能,不再有实验开关需要每帧判读。
+        let side_capable = channels.side.is_some();
 
         let size = terminal.size()?;
         let width = size.width;
