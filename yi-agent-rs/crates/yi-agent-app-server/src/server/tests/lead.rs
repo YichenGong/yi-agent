@@ -115,7 +115,7 @@ fn only_the_lead_sees_the_memory_tools() {
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-            Some(true),
+            Some(&crate::lead_gate::constant(true)),
             Vec::new(),
         )
         .expect("tooling")
@@ -244,7 +244,7 @@ fn only_the_lead_sees_the_view_tools() {
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-            Some(true),
+            Some(&crate::lead_gate::constant(true)),
             Vec::new(),
         )
         .expect("tooling")
@@ -322,7 +322,7 @@ fn only_the_lead_sees_the_control_tools() {
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-            Some(true),
+            Some(&crate::lead_gate::constant(true)),
             Vec::new(),
         )
         .expect("tooling")
@@ -451,7 +451,7 @@ fn a_lead_in_a_repo_subdirectory_sees_the_memory_tools() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling");
@@ -1481,7 +1481,7 @@ fn a_card_session_does_not_get_ask_lead() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling")
@@ -1509,7 +1509,7 @@ fn a_card_session_does_not_get_ask_lead() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling")
@@ -1575,7 +1575,7 @@ fn a_merge_round_session_does_not_get_ask_lead() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling")
@@ -1650,7 +1650,7 @@ fn the_lead_does_not_get_ask_lead() {
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-            Some(true),
+            Some(&crate::lead_gate::constant(true)),
             Vec::new(),
         )
         .expect("tooling")
@@ -1705,4 +1705,58 @@ fn the_lead_does_not_get_ask_lead() {
         plain_names.contains(&"ask_lead".to_string()),
         "a plain session keeps ask_lead, got {plain_names:?}"
     );
+}
+
+/// 组长开关是**每请求现读**的：同一条连接上拨动它，立即反映到 `thread/lead`。
+///
+/// 这条钉的是本次改造的全部意义（spec §4.5）。只断言「关掉时是 -32601、打开时
+/// 正常」是不够的——那种用例在装配快照 `bool` 的实现下同样会绿，因为测试恰好
+/// 在构造 harness 时就定了值。必须**同一台宿主、同一条连接**先关后开，才能把
+/// 「装配时算一次」和「每请求现读」区分开。
+#[tokio::test]
+async fn thread_lead_follows_a_live_flag_flip() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+
+    // 用例自己持有载体：flip 与闭包读的是同一个 `AtomicBool`。
+    let switch = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&switch);
+    let gate: crate::lead_gate::LeadGate = Arc::new(move || observed.load(Ordering::Relaxed));
+    let mut h = Harness::with_cfg_and_lead_gate(cfg, gate).await;
+    initialize(&mut h).await;
+
+    // 关：方法不存在，而不是「存在但拒绝」。
+    let off = rpc(&mut h, 2, "thread/lead", json!({})).await;
+    assert_eq!(
+        off["error"]["code"],
+        json!(-32601),
+        "an off gate must look non-existent: {off}"
+    );
+
+    // 开：同一台宿主、同一条连接，无需重连或重启。
+    switch.store(true, Ordering::Relaxed);
+    let on = rpc(
+        &mut h,
+        3,
+        "thread/lead",
+        json!({ "cwd": dir.path().display().to_string() }),
+    )
+    .await;
+    assert!(
+        on["result"]["thread_id"].is_string(),
+        "a flipped-on gate must take effect without a restart: {on}"
+    );
+
+    // 再关：能力必须再次消失，证明它是每请求现读而非「一旦打开就记住」。
+    switch.store(false, Ordering::Relaxed);
+    let off_again = rpc(&mut h, 4, "thread/lead", json!({})).await;
+    assert_eq!(
+        off_again["error"]["code"],
+        json!(-32601),
+        "turning the gate back off must be visible immediately: {off_again}"
+    );
+
+    h.shutdown().await;
 }

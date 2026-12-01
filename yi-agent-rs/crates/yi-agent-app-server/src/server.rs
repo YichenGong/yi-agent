@@ -316,13 +316,13 @@ pub(crate) struct RuntimeAttachments {
     /// `serve_scoped`/`serve_stdio` shims keep using.
     pub(crate) live_settings:
         Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    /// 组长开关的**生效值**，装配时算一次。
+    /// 组长开关。**判定函数**而不是 `bool`：用户会在运行中拨开关，装配时算
+    /// 一次的快照会让「关掉」在已运行的宿主上无效（spec §4.5）。
     ///
-    /// 只放结论、不放路径：若把 `flags.json` 路径传下来再让 `serve()` 解析，
-    /// 就会用到进程级 `build_kind()`（测试里恒为 `release`），注入永远失效。
-    /// 生产的构造点统一调 [`crate::lead_gate::from_process_environment`]，
-    /// 测试直接给 `true` / `false`。
-    pub(crate) lead_agent_enabled: bool,
+    /// 生产构造点统一调 [`crate::lead_gate::from_process_environment`]（每次调用
+    /// 重读 `flags.json` + 构建类型硬闸）；测试直接给 [`crate::lead_gate::constant`]
+    /// 或自己的闭包，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
+    pub(crate) lead_gate: crate::lead_gate::LeadGate,
     /// 旁问开关。**判定函数**而不是 `bool`：用户会在运行中拨开关，装配时算
     /// 一次的快照会让「关掉」在已运行的宿主上无效（spec §3.2）。
     ///

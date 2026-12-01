@@ -130,10 +130,13 @@ fn the_lead_tick_arm_is_gated_by_the_flag() {
         .next()
         .expect("the ticker arm must still exist");
     assert_ne!(arm.len(), source.len(), "the ticker arm must still exist");
+    // 取前 6 行而不是 3 行：臂的第一行现在是「现读一次开关」
+    // （`let lead_agent_enabled = (lead_gate)();`，spec §4.5），把钉住的
+    // 条件往后挤了三行。断言的内容没变——仍是「关掉时 `continue`」。
     let head: String = arm
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
-        .take(3)
+        .take(6)
         .collect::<Vec<_>>()
         .join("\n");
     assert!(

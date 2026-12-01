@@ -90,7 +90,7 @@ async fn a_git_project_gets_the_delegation_tools() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling");
@@ -182,7 +182,7 @@ fn a_git_project_gets_the_show_git_diff_tool() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling");
@@ -241,7 +241,7 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling");
@@ -309,7 +309,7 @@ async fn the_session_env_reaches_the_bash_child() {
         crate::lead_control::LeadControlInbox::new(),
         crate::lead_control::LeadControlReplies::new(),
         None,
-        Some(false),
+        Some(&crate::lead_gate::constant(false)),
         vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
     )
     .expect("tooling");
@@ -380,7 +380,7 @@ fn the_assembly_hands_the_reply_registry_to_ask_lead() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling");
@@ -491,7 +491,7 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling");
@@ -1205,7 +1205,7 @@ fn delegation_tooling_carries_the_theme_tool() {
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling");

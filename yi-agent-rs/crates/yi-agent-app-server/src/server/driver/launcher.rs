@@ -143,9 +143,9 @@ pub(crate) struct ServeLauncher<'a, F> {
     /// 写结果登记表：与 `lead_control` 成对转交（工具侧登记 `request_id`，主循环
     /// 执行完回填）。只传通道而不传登记表，组长那侧将永远等不到结果。
     pub(crate) lead_control_replies: &'a crate::lead_control::LeadControlReplies,
-    /// 组长开关的生效值。交给 `start_thread_core`，使被驱动的会话与手工会话
-    /// 用同一个判定。
-    pub(crate) lead_agent_enabled: bool,
+    /// 组长开关的判定函数。交给 `start_thread_core`，使被驱动的会话与手工会话
+    /// 用同一个判定；每请求现读（spec §4.5），不在装配时冻结。
+    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
     /// 驱动动作的准入闸门。`None` = 不设闸（RPC 路径用不着它：`turn/start` 的
     /// 权限由 RPC scope 管，与插件无关）。
     ///
@@ -342,7 +342,7 @@ where
             self.lead_replies,
             self.lead_control,
             self.lead_control_replies,
-            Some(self.lead_agent_enabled),
+            Some(self.lead_gate),
             env,
             // 进程级运行期设置绑定:被驱动会话所在项目的内嵌 daemon 也跟随保存。
             self.live_settings,
@@ -751,7 +751,7 @@ where
             self.lead_replies,
             self.lead_control,
             self.lead_control_replies,
-            Some(self.lead_agent_enabled),
+            Some(self.lead_gate),
             // 组长会话不是驱动会话，没有驱动方句柄可注入。
             Vec::new(),
             self.live_settings,

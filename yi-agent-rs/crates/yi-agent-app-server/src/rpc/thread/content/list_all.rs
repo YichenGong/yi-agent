@@ -52,8 +52,9 @@ pub(crate) async fn handle(
             let client = state.client.clone();
             let workspaces = Arc::clone(state.workspaces);
             // 关掉组长时**连懒惰种组长都不该发生**：那是磁盘副作用，不是显示
-            // 问题。开关是纯值，必须在搬进 `spawn_blocking` 之前拷好。
-            let seed_lead = state.lead_agent_enabled;
+            // 问题。判定函数是 `Arc`、可以搬进 `spawn_blocking`，但这里按请求
+            // 现调一次并拷成 `bool`：快照的单位是「这一次列举」，不是「装配」。
+            let seed_lead = (state.lead_gate)();
             let if_none_match = req
                 .params
                 .get("ifNoneMatch")

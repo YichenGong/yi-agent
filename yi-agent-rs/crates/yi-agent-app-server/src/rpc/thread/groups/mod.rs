@@ -34,7 +34,7 @@ pub(crate) async fn handle(
             //
             // 放在参数校验之前：否则关掉时传错参数会得到 `invalid_params`，
             // 让人以为是调用方的问题，而不是「这个能力没有」。
-            if !state.lead_agent_enabled {
+            if !(state.lead_gate)() {
                 write_response(
                     state.hub,
                     state.client,

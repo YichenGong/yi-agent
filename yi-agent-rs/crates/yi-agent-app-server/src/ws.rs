@@ -203,8 +203,8 @@ where
                 // 与 stdio 路径同一来源:内嵌项目 daemon 的 worker 工厂据此
                 // 跟随保存;`None` = 历史静态行为。
                 live_settings,
-                // 与 stdio 路径同一来源：装配时算一次，不在 `serve()` 里解析。
-                lead_agent_enabled: crate::lead_gate::from_process_environment(),
+                // 与 stdio 路径同一来源：每请求重读的闭包，不在 `serve()` 里解析。
+                lead_gate: crate::lead_gate::from_process_environment(),
                 side_gate: Arc::new(crate::side_gate::from_process_environment),
                 kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
                 onboarding_preferences_path: crate::server::instance_home_dir()

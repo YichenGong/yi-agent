@@ -266,7 +266,7 @@ where
             // resume 路径:meta 已在盘上,起点取已落盘的 `anchor_sha`。旧会话没有
             // 该字段时是 `None`——「无起点」,不回填(与 RPC resume 同一口径)。
             loaded.meta.anchor_sha.clone(),
-            Some(self.lead_agent_enabled),
+            Some(self.lead_gate),
             env.clone(),
             self.live_settings,
             sandbox_baseline,

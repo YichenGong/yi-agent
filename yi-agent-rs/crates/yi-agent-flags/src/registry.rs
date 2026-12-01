@@ -26,7 +26,7 @@ pub const SIDE_CONVERSATION_FLAG: &str = "side_conversation";
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
-        summary: "组长：项目级常驻会话，负责分派与回收子任务",
+        summary: "组长（lead agent）：项目级常驻协调会话，可只读查看本项目会话与看板卡片、接收留言并记录决策",
         owner: "yichen",
         expires_on: "2027-01-31",
         default: false,

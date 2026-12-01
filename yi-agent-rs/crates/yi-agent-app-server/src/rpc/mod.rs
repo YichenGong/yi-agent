@@ -431,10 +431,10 @@ pub(crate) struct AppState<'a> {
     /// [`AppState::lead_inbox`] 同一理由，按 `&` 借用。
     pub(crate) lead_control: &'a crate::lead_control::LeadControlInbox,
     pub(crate) lead_control_replies: &'a crate::lead_control::LeadControlReplies,
-    /// 组长开关的生效值。`thread/lead` 与 `thread/listAll` 用它决定「这个能力
-    /// 存在不存在」。按值拷贝（`bool`），与 `client_scope` 同类——都是每请求
-    /// 读一次的判定输入。
-    pub(crate) lead_agent_enabled: bool,
+    /// 组长开关的判定函数。`thread/lead` 与 `thread/listAll` 每次请求现调一次，
+    /// 决定「这个能力此刻存在不存在」。与 [`AppState::side_gate`] 同形状、同理由：
+    /// 用户会在运行中拨开关，装配快照会让「关掉」在已运行的宿主上失效。
+    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
     /// 旁问开关的判定函数。每请求调一次，见 `RuntimeAttachments::side_gate`。
     pub(crate) side_gate: &'a crate::side_gate::SideGate,
     /// 看板开关的判定函数。`kanban/board` 的读板臂、`kanban/add`、

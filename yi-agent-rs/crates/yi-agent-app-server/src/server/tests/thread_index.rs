@@ -588,7 +588,7 @@ async fn eof_exits_gracefully() {
             settings_path: PathBuf::new(),
             // 这些用例不涉运行期设置：静态装配。
             live_settings: None,
-            lead_agent_enabled: false,
+            lead_gate: crate::lead_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -682,7 +682,7 @@ async fn oversized_frame_returns_err() {
             settings_path: PathBuf::new(),
             // 这些用例不涉运行期设置：静态装配。
             live_settings: None,
-            lead_agent_enabled: false,
+            lead_gate: crate::lead_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。

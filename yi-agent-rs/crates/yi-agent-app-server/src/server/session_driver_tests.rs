@@ -38,8 +38,9 @@ struct Host {
     lead_control: crate::lead_control::LeadControlInbox,
     /// 该 launcher 的写结果登记表,同一理由:测试不投递,空表即可。
     lead_control_replies: crate::lead_control::LeadControlReplies,
-    /// 组长开关。默认关 = stable 行为；需要组长工具的用例显式置 true。
-    lead_agent_enabled: bool,
+    /// 组长开关的判定函数。默认关 = stable 行为；需要组长工具的用例换成开着的
+    /// 判定。给闭包而不是 `bool`：与生产同形状，`start_thread_core` 按它现读。
+    lead_gate: crate::lead_gate::LeadGate,
     _workdir_dir: tempfile::TempDir,
     _theme_dir: tempfile::TempDir,
     _workspace_dir: tempfile::TempDir,
@@ -77,7 +78,7 @@ impl Host {
             lead_replies: crate::lead::LeadReplies::new(),
             lead_control: crate::lead_control::LeadControlInbox::new(),
             lead_control_replies: crate::lead_control::LeadControlReplies::new(),
-            lead_agent_enabled: false,
+            lead_gate: crate::lead_gate::constant(false),
             _workdir_dir: workdir_dir,
             _theme_dir: theme_dir,
             _workspace_dir: workspace_dir,
@@ -98,7 +99,7 @@ impl Host {
             lead_replies: &self.lead_replies,
             lead_control: &self.lead_control,
             lead_control_replies: &self.lead_control_replies,
-            lead_agent_enabled: self.lead_agent_enabled,
+            lead_gate: &self.lead_gate,
             lead_target: None,
             driver_gate: None,
             threads: &mut self.threads,

@@ -196,9 +196,9 @@ pub(crate) fn build_runtime_tooling(
     // 本会话的起点 sha：`show_git_diff` 默认按它算 diff，并在回执里如实报出。
     // 与 project_key 同理——模型看不到会话元数据，装配期注入是唯一来源。
     anchor_sha: Option<String>,
-    // 组长开关。`None` = 装配方漏传，按关处理（fail closed）。这里不读
-    // `yi_agent_flags::is_enabled`：那是进程级量，见 `lead_gate` 的模块文档。
-    lead_agent_enabled: Option<bool>,
+    // 组长开关的判定函数。装配时现调一次，故新会话与 `thread/resume` 立即按
+    // 当前值生效（spec §4.5）；`None` = 装配方漏传，按关处理（fail closed）。
+    lead_gate: Option<&crate::lead_gate::LeadGate>,
     // 调用方额外注入给本会话 shell 的环境变量（目前只有被驱动的会话用：插件
     // 在 `launch` 动作里给它自己起的那张卡一个句柄）。宿主不认识其中任何一个
     // 键名——它只是把插件给的东西转交给 bash。
@@ -282,7 +282,7 @@ pub(crate) fn build_runtime_tooling(
     let is_lead = crate::lead_memory::is_lead_thread(&store, thread_id);
     // 组长开关只做「与」运算：它能让组长能力消失，**不能**把一个普通会话变成
     // 组长（那条链路的唯一权威仍是落盘 `ThreadMeta.role`）。
-    let lead_enabled = crate::lead_gate::is_lead_agent_enabled(lead_agent_enabled);
+    let lead_enabled = crate::lead_gate::is_lead_agent_enabled(lead_gate);
     let state_dir = Path::new(&project_key);
     let session_cwd = state_dir.parent().unwrap_or(state_dir);
     if lead_enabled && !is_lead && !crate::driver_worktree::is_driver_worktree(session_cwd) {

@@ -157,15 +157,12 @@ where
         live_side_parents,
         // 旁支桥接:注入优先(测试),否则本函数自建(生产)。
         side_bridge,
-        // 结论由装配方算好：生产走 `from_process_environment`，测试直接给值。
-        // `serve()` 不再解析——它看得到的 `build_kind()` 是进程级的，测试里恒为
-        // `release`，在那儿解析会让注入永远失效。
-        lead_agent_enabled,
         // 进程级运行期设置绑定:只给本项目自己起的 daemon 的 worker 工厂用
         // (见 `attach_cwd_runtime`)。`None` = 历史静态行为。
         live_settings,
-        // 旁问开关。与 `lead_agent_enabled` 的差别只在形状：这是每请求重读的
-        // 闭包，因为用户会在运行中拨它（spec §3.2）。
+        // 组长与旁问开关。两者都是每请求重读的闭包：用户会在运行中拨它们
+        // （spec §4.5 / §3.2），装配快照会让「关掉」在已运行的宿主上失效。
+        lead_gate,
         side_gate,
         // 看板开关。同形状、同理由：用户拨完之后不该要求重启 sidecar。
         kanban_gate,
@@ -692,7 +689,7 @@ where
                             lead_replies: &lead_replies,
                             lead_control: &lead_control,
                             lead_control_replies: &lead_control_replies,
-                            lead_agent_enabled,
+                            lead_gate: &lead_gate,
                             side_gate: &side_gate,
                             kanban_gate: &kanban_gate,
                             pending_lead_replies: &mut pending_lead_replies,
@@ -1003,7 +1000,7 @@ where
                     &lead_replies,
                     &lead_control,
                     &lead_control_replies,
-                    lead_agent_enabled,
+                    &lead_gate,
                     Some(&live_parents),
                     Some(&live_sessions),
                 )
@@ -1029,6 +1026,8 @@ where
                 }
             }
             _ = lead_ticker.tick() => {
+                // 现读一次开关：本拍要不要干活由**此刻**的值决定（spec §4.5）。
+                let lead_agent_enabled = (lead_gate)();
                 // 关掉组长时这一臂整体空转:底下要算 digest、要投递、要起 turn,
                 // 全是为组长存在的。**continue 而不是 return**——主循环还得
                 // 继续服务其它 RPC。
@@ -1068,7 +1067,7 @@ where
                         thread_roots: &thread_roots,
                         models_path: &models_path,
                         live_settings: live_settings.as_ref(),
-                        lead_agent_enabled,
+                        lead_gate: &lead_gate,
                         cfg: &cfg,
                         hub: &hub,
                         turn_tx: &turn_tx,
@@ -1131,7 +1130,7 @@ where
                     thread_roots: &thread_roots,
                     models_path: &models_path,
                     live_settings: live_settings.as_ref(),
-                    lead_agent_enabled,
+                    lead_gate: &lead_gate,
                     cfg: &cfg,
                     hub: &hub,
                     turn_tx: &turn_tx,
@@ -1184,7 +1183,7 @@ where
                     thread_roots: &thread_roots,
                     models_path: &models_path,
                     live_settings: live_settings.as_ref(),
-                    lead_agent_enabled,
+                    lead_gate: &lead_gate,
                     cfg: &cfg,
                     hub: &hub,
                     turn_tx: &turn_tx,

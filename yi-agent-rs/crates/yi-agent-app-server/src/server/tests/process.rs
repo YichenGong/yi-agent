@@ -1285,6 +1285,8 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         // 具名局部变量：`&Arc<closure>` 不会自动擦成 `&SideGate`，且在结构体
         // 字面量里取临时值引用要靠生命周期延长，显式绑定更清楚。
         let side_gate: crate::side_gate::SideGate = Arc::new(|| true);
+        // 本用例不触达组长工具：恒关。具名绑定同 `side_gate` 的理由。
+        let lead_gate: crate::lead_gate::LeadGate = crate::lead_gate::constant(false);
         // 本用例只走 `agent/trace/unwatch`：看板写操作不可达，恒关。
         let kanban_gate: crate::kanban_gate::KanbanGate = Arc::new(|| false);
         let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
@@ -1331,7 +1333,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 pending_lead_replies: &mut pending_lead_replies,
                 lead_control: &lead_control,
                 lead_control_replies: &lead_control_replies,
-                lead_agent_enabled: false,
+                lead_gate: &lead_gate,
                 side_gate: &side_gate,
                 kanban_gate: &kanban_gate,
                 side_bridge: &side_bridge,

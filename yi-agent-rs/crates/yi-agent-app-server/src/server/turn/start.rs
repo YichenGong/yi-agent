@@ -80,9 +80,10 @@ pub(crate) async fn start_thread_core(
     // 通道。
     lead_control: &crate::lead_control::LeadControlInbox,
     lead_control_replies: &crate::lead_control::LeadControlReplies,
-    // 组长开关。由调用方从实例状态取好后传入（见 `lead_gate` 的模块文档：
-    // 不在这里读全局量，那在并行测试里会互相污染）。
-    lead_agent_enabled: Option<bool>,
+    // 组长开关的判定函数。由调用方从实例状态取好后传入（见 `lead_gate` 的模块
+    // 文档：不在这里读全局量，那在并行测试里会互相污染）。装配这一刻现调一次，
+    // 于是新会话与 `thread/resume` 立即按当前值生效（spec §4.5）。
+    lead_gate: Option<&crate::lead_gate::LeadGate>,
     // 调用方额外注入给本会话 shell 的环境变量。被驱动的会话用它带插件给的卡片
     // 句柄；RPC 起的会话传空集（与改动前逐字一致）。
     extra_session_env: Vec<(String, String)>,
@@ -133,7 +134,7 @@ pub(crate) async fn start_thread_core(
         lead_control_replies,
         // 新建路径：起点就是刚刚取的 HEAD。
         anchor_sha.clone(),
-        lead_agent_enabled,
+        lead_gate,
         extra_session_env,
         live_settings,
         Some(sandbox_baseline),

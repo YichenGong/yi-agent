@@ -294,9 +294,10 @@ pub(crate) fn attach_delegation(
     // 才知道自己在哪个分支——新建取 `session_anchor(cwd)`,resume 取已落盘 meta
     // 的 `anchor_sha`(旧会话没有该字段时传 `None`,表示「无起点」,不回填)。
     anchor_sha: Option<String>,
-    // 组长开关。逐调用传入，理由同 `anchor_sha`：装配期定值，会话存续期间不再变
-    // （开关变更靠 resume 生效）。
-    lead_agent_enabled: Option<bool>,
+    // 组长开关的判定函数。逐调用传入；`build_runtime_tooling` 在**装配这一刻**
+    // 调一次，于是新会话与 `thread/resume` 立即按当前值生效（spec §4.5）。
+    // `None` = 装配方漏传，按关处理（fail closed）。
+    lead_gate: Option<&crate::lead_gate::LeadGate>,
     // 调用方额外注入给本会话 shell 的环境变量（见 `build_runtime_tooling`）。
     extra_session_env: Vec<(String, String)>,
     // 进程级运行期设置绑定。只有本进程自己起的 daemon 用得上（见
@@ -364,7 +365,7 @@ pub(crate) fn attach_delegation(
         lead_control.clone(),
         lead_control_replies.clone(),
         anchor_sha,
-        lead_agent_enabled,
+        lead_gate,
         extra_session_env,
     ) {
         Ok(tooling) => {

@@ -758,7 +758,7 @@ impl Harness {
                 Ok(())
             }),
             calls,
-            false,
+            crate::lead_gate::constant(false),
             side_bridge,
             Arc::new(|| true),
         )
@@ -802,7 +802,7 @@ impl Harness {
                 Ok(())
             }),
             calls,
-            false,
+            crate::lead_gate::constant(false),
             None,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
@@ -821,7 +821,7 @@ impl Harness {
             build_test_agent,
             PERMISSION_TIMEOUT,
             Scope::Admin,
-            enabled,
+            crate::lead_gate::constant(enabled),
         )
     }
 
@@ -857,7 +857,7 @@ impl Harness {
                 Ok(())
             }),
             calls,
-            false,
+            crate::lead_gate::constant(false),
             None,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
@@ -898,7 +898,7 @@ impl Harness {
                 Ok(())
             }),
             calls,
-            false,
+            crate::lead_gate::constant(false),
             side_bridge,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
@@ -956,7 +956,7 @@ impl Harness {
                 Ok(())
             }),
             calls,
-            false,
+            crate::lead_gate::constant(false),
             Some(live_bridge_factory()),
             // 静态装配：只有 `with_live_settings` 注入共享实例。
             None,
@@ -966,12 +966,21 @@ impl Harness {
     }
 
     pub(crate) async fn with_cfg_and_lead(cfg: RuntimeConfig, enabled: bool) -> Self {
+        Self::with_cfg_and_lead_gate(cfg, crate::lead_gate::constant(enabled)).await
+    }
+
+    /// 组长判定由调用方给一份**可翻转**的闭包，用来钉住「同一条连接上拨开关
+    /// 立即生效」。`with_cfg_and_lead` 是它 `constant(enabled)` 的特例。
+    pub(crate) async fn with_cfg_and_lead_gate(
+        cfg: RuntimeConfig,
+        lead_gate: crate::lead_gate::LeadGate,
+    ) -> Self {
         Self::with_config_lead_and_scope(
             cfg,
             build_test_agent,
             PERMISSION_TIMEOUT,
             Scope::Admin,
-            enabled,
+            lead_gate,
         )
     }
 
@@ -991,7 +1000,13 @@ impl Harness {
             + Sync
             + 'static,
     {
-        Self::with_config_lead_and_scope(cfg, build, permission_timeout, Scope::Admin, enabled)
+        Self::with_config_lead_and_scope(
+            cfg,
+            build,
+            permission_timeout,
+            Scope::Admin,
+            crate::lead_gate::constant(enabled),
+        )
     }
 
     fn with_config_lead_and_scope<F>(
@@ -999,7 +1014,9 @@ impl Harness {
         build: F,
         permission_timeout: Duration,
         scope: Scope,
-        lead_agent_enabled: bool,
+        // 组长判定函数而不是 `bool`：用例要证明「同一条连接上翻转立即可见」，
+        // 就必须能自己持有可写的载体（`Arc<AtomicBool>`）并注入同一份闭包。
+        lead_gate: crate::lead_gate::LeadGate,
     ) -> Self
     where
         F: Fn(
@@ -1034,7 +1051,7 @@ impl Harness {
                 Ok(())
             }),
             calls,
-            lead_agent_enabled,
+            lead_gate,
             None,
             Arc::new(|| true),
         )
@@ -1072,7 +1089,8 @@ impl Harness {
                 Ok(())
             }),
             calls,
-            false,
+            // 这条构造器只关心运行期设置：组长关（stable 行为）。
+            crate::lead_gate::constant(false),
             None,
             Some(binding),
             // 旁支默认开：这条构造器只关心运行期设置，不该顺带改变旁支行为。
@@ -1120,7 +1138,7 @@ impl Harness {
                 Ok(())
             }),
             calls,
-            false,
+            crate::lead_gate::constant(false),
             None,
             Arc::new(|| true),
         )
@@ -1137,10 +1155,11 @@ impl Harness {
         install: WatchmanInstall,
         uninstall: WatchmanUninstall,
         calls: WatchmanCalls,
-        // 组长开关。走这里注入而不是写 `flags.json`：后者要求 build_kind == "dev"
-        // 且共享进程级 `YI_AGENT_HOME`，并行测试必然互相污染；本 crate 的 lib
-        // 测试从不注入 build info，`build_kind()` 恒为 "release"，写文件也无效。
-        lead_agent_enabled: bool,
+        // 组长开关的判定函数。走这里注入而不是写 `flags.json`：后者要求
+        // build_kind == "dev" 且共享进程级 `YI_AGENT_HOME`，并行测试必然互相
+        // 污染；本 crate 的 lib 测试从不注入 build info，`build_kind()` 恒为
+        // "release"，写文件也无效。给闭包而不是 `bool`，用例才能中途翻转。
+        lead_gate: crate::lead_gate::LeadGate,
         // 旁支桥接工厂:注入后 `side/*` 走替身 resolver,不读真实项目目录。
         // `None` 时 `serve()` 自建(生产路径)。
         side_bridge: Option<SideBridgeFactory>,
@@ -1164,7 +1183,7 @@ impl Harness {
             install,
             uninstall,
             calls,
-            lead_agent_enabled,
+            lead_gate,
             side_bridge,
             // 默认静态装配；只有 `with_live_settings` 才注入共享实例。
             None,
@@ -1188,7 +1207,7 @@ impl Harness {
         install: WatchmanInstall,
         uninstall: WatchmanUninstall,
         calls: WatchmanCalls,
-        lead_agent_enabled: bool,
+        lead_gate: crate::lead_gate::LeadGate,
         side_bridge: Option<SideBridgeFactory>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
         side_gate: crate::side_gate::SideGate,
@@ -1214,7 +1233,7 @@ impl Harness {
             install,
             uninstall,
             calls,
-            lead_agent_enabled,
+            lead_gate,
             side_bridge,
             live_settings,
             side_gate,
@@ -1234,7 +1253,7 @@ impl Harness {
         install: WatchmanInstall,
         uninstall: WatchmanUninstall,
         _calls: WatchmanCalls,
-        lead_agent_enabled: bool,
+        lead_gate: crate::lead_gate::LeadGate,
         side_bridge: Option<SideBridgeFactory>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
         side_gate: crate::side_gate::SideGate,
@@ -1361,8 +1380,8 @@ impl Harness {
                 // 默认静态装配；`with_live_settings` 才注入共享实例。
                 live_settings: live_settings.clone(),
                 // harness 默认关（= stable 行为）；`with_lead_flag(true)` 打开的
-                // 那个构造器会把这个值换成 true。
-                lead_agent_enabled,
+                // 那个构造器会把这个值换成开着的判定。
+                lead_gate,
                 // 旁支默认**开**：既有 side 测试全部假定能力可用（spec §6）。
                 // 需要关的用例走 `with_scope_side_flag_and_registry`。
                 side_gate,
@@ -2263,6 +2282,7 @@ fn tooling_names_for(
         Arc::clone(&attached),
     );
     let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
+    let lead_gate = lead_agent_enabled.map(crate::lead_gate::constant);
     build_runtime_tooling(
         &cfg,
         &root,
@@ -2277,7 +2297,7 @@ fn tooling_names_for(
         crate::lead_control::LeadControlInbox::new(),
         crate::lead_control::LeadControlReplies::new(),
         None,
-        lead_agent_enabled,
+        lead_gate.as_ref(),
         Vec::new(),
     )
     .expect("tooling")
@@ -3103,7 +3123,7 @@ impl MergedHarness {
                 settings_path: PathBuf::new(),
                 // 这些用例不涉运行期设置：静态装配。
                 live_settings: None,
-                lead_agent_enabled: false,
+                lead_gate: crate::lead_gate::constant(false),
                 onboarding_preferences_path: PathBuf::new(),
                 resident_dir: PathBuf::new(),
                 // 空路径 = 不读真实 home；这些用例不查 skill。

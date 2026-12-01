@@ -90,8 +90,8 @@ where
             settings_path: yi_agent_runtime::settings::settings_path(),
             // 本进程的绑定:内嵌项目 daemon 的 worker 工厂据此跟随保存。
             live_settings: binding.clone(),
-            // 开关的结论。生产构造点共用同一个解析函数，避免各写一份「怎么算」。
-            lead_agent_enabled: crate::lead_gate::from_process_environment(),
+            // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
+            lead_gate: crate::lead_gate::from_process_environment(),
             side_gate: Arc::new(crate::side_gate::from_process_environment),
             kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
             // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
@@ -204,8 +204,8 @@ where
             settings_path: yi_agent_runtime::settings::settings_path(),
             // 本进程的绑定:内嵌项目 daemon 的 worker 工厂据此跟随保存。
             live_settings: binding.clone(),
-            // 开关的结论。生产构造点共用同一个解析函数，避免各写一份「怎么算」。
-            lead_agent_enabled: crate::lead_gate::from_process_environment(),
+            // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
+            lead_gate: crate::lead_gate::from_process_environment(),
             side_gate: Arc::new(crate::side_gate::from_process_environment),
             kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
             // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness

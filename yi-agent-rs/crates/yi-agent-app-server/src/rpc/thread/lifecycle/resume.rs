@@ -333,7 +333,7 @@ pub(crate) async fn handle(
                 // resume 路径：meta 已在盘上，起点取已落盘的 `anchor_sha`。
                 // 旧会话没有该字段时是 `None`——那表示「无起点」，按方案 1 不回填。
                 loaded.meta.anchor_sha.clone(),
-                Some(state.lead_agent_enabled),
+                Some(state.lead_gate),
                 // resume 不重注环境变量：`session_env` 在会话装配期定值，
                 // 重开时沿用同一口径（空集），与 `thread/start` 一致。
                 Vec::new(),

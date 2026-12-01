@@ -68,9 +68,9 @@ pub(crate) async fn driver_tick<F>(
     lead_replies: &crate::lead::LeadReplies,
     lead_control: &crate::lead_control::LeadControlInbox,
     lead_control_replies: &crate::lead_control::LeadControlReplies,
-    // 组长开关：被驱动的会话与手工会话必须是同一个判定，否则「关掉开关」
-    // 只对用户手工开的会话生效，而看板/驱动会话仍会注册组长工具。
-    lead_agent_enabled: bool,
+    // 组长开关的判定函数：被驱动的会话与手工会话必须是同一个判定，否则「关掉
+    // 开关」只对用户手工开的会话生效，而看板/驱动会话仍会注册组长工具。
+    lead_gate: &crate::lead_gate::LeadGate,
     // 本进程正在驱动的父会话表（旁问来源）。驱动器起的会话同样是父会话，
     // 必须能被 `/side` 看到；`None` = 宿主无旁问能力。
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
@@ -137,7 +137,7 @@ pub(crate) async fn driver_tick<F>(
                 thread_roots,
                 models_path,
                 live_settings,
-                lead_agent_enabled,
+                lead_gate,
                 cfg,
                 hub,
                 turn_tx,
