@@ -41,6 +41,10 @@ pub use transcript::{
     TRUNCATION_MARKER,
 };
 
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
 /// User-facing error message returned when a side conversation is requested on
 /// a parent thread that has no inheritable messages yet (brand-new or cleared).
 ///
@@ -50,10 +54,6 @@ pub use transcript::{
 /// unreadable thread file, a bad config, a provider that will not build — keep
 /// their own diagnostics instead of being masked as "the conversation is empty".
 pub const PARENT_NOT_STARTED_MESSAGE: &str = "当前对话还没有内容，请先发送一条消息后再使用旁支";
-
-use std::fmt;
-
-use serde::{Deserialize, Serialize};
 
 /// Why a side conversation stopped being usable.
 ///

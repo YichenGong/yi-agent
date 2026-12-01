@@ -110,9 +110,11 @@ pub(crate) fn sanitize_side_blocks(blocks: &mut [ContentBlock]) {
 
 /// Safe, provider-valid copy of the parent history for a side conversation.
 ///
-/// The UI never renders these inherited messages. `messages` ends on a
-/// `Role::Assistant` message so appending the first side question keeps strict
-/// user/assistant alternation.
+/// The UI never renders these inherited messages. `messages` always ends on a
+/// `Role::Assistant` message without `tool_use`, so the snapshot tail alternates
+/// cleanly with the first `Role::User` side question (any pre-existing interior
+/// adjacency in the parent session, such as a mid-turn interjection after a tool
+/// result, is inherited verbatim).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideContextSnapshot {
     pub messages: Vec<Message>,
@@ -126,13 +128,17 @@ pub enum SideContextError {
 }
 
 /// Minimal assistant bridge appended to the side snapshot copy whenever the
-/// forkable parent history ends on a `Role::User` or `Role::Tool` message.
+/// forkable parent history does not already end on a clean `Role::Assistant`
+/// message (i.e. `Role::User`, `Role::Tool`, `Role::System`, or defensively
+/// `None`).
 ///
-/// Both roles serialize as `"user"` on the Anthropic wire, so without an
-/// assistant bridge the first `Role::User` side question would create two
-/// consecutive `"user"` turns and be rejected. This message lives only inside
-/// the side's private `Session`: it never touches the parent session and never
-/// renders as a UI bubble.
+/// `Role::User` and `Role::Tool` both serialize as `"user"` on the Anthropic
+/// wire, so without an assistant bridge the first `Role::User` side question
+/// would create two consecutive `"user"` turns at the tail; `Role::System` is
+/// lifted out of the message list into the top-level `system` field by the
+/// Anthropic adapter, which would expose the preceding message as the wire tail.
+/// This message lives only inside the side's private `Session`: it never touches
+/// the parent session and never renders as a UI bubble.
 pub const SIDE_SNAPSHOT_HANDOFF: &str = "已同步主对话截至此刻的上下文，请提出你的旁问。";
 
 /// Copy the parent's safe history, sanitized, so it can be followed by a single
@@ -141,18 +147,27 @@ pub const SIDE_SNAPSHOT_HANDOFF: &str = "已同步主对话截至此刻的上下
 /// No boundary message is appended here: the boundary lives at the end of the
 /// system prompt (see [`SIDE_BOUNDARY`]). Everything `forkable_messages` returns
 /// is kept — completed tool round-trips and a trailing `Role::User` included —
-/// and only the in-flight unpaired `tool_use` is dropped by that prefix.
+/// and only the in-flight unpaired `tool_use` is dropped by that prefix
+/// (prefix validity assumes the parent agent writes each completed tool-result
+/// batch as a whole).
 ///
-/// The snapshot still has to end on a message that maps to an `assistant` turn:
-/// a trailing `Role::User` or `Role::Tool` (see `yi_agent_llm`'s `role_label`:
-/// `Role::User | Role::Tool => "user"`) would otherwise collide with the first
-/// side question. Rather than deleting inherited history, append the minimal
-/// [`SIDE_SNAPSHOT_HANDOFF`] assistant bridge to the copy. A trailing
-/// `Role::System` is bridged for the same wire reason: no host produces one
-/// today (`Role::System` never enters a `Session` on any production path), but
-/// `Message::system` + `Session::push` are public, so the guard must not leave a
-/// non-`assistant` tail behind. The guard is an exhaustive `match` over the tail
-/// role, so a future `Role` variant forces a decision here at compile time.
+/// The snapshot still has to end on a `Role::Assistant` turn so its tail
+/// alternates with the first side question (pre-existing interior adjacency in
+/// the parent, such as a mid-turn interjection `[Tool, User]`, is inherited
+/// verbatim rather than rewritten):
+///
+/// - A trailing `Role::User` or `Role::Tool` maps to `"user"` on the Anthropic
+///   wire (see `yi_agent_llm`'s `role_label`) and would collide with the first
+///   side question.
+/// - A trailing `Role::System` is lifted out of the message list by the
+///   Anthropic adapter into the top-level `system` field, exposing the preceding
+///   message as the last wire turn. No host produces a `Role::System` message in
+///   a `Session` today, but `Message::system` + `Session::push` are public, so
+///   the guard bridges it too.
+///
+/// Rather than deleting inherited history, append [`SIDE_SNAPSHOT_HANDOFF`] to
+/// the copy. The guard is an exhaustive `match` over the tail role so a future
+/// `Role` variant forces a decision here at compile time.
 ///
 /// Only an empty forkable prefix has no safe history to inherit.
 pub fn snapshot_for_side(session: &Session) -> Result<SideContextSnapshot, SideContextError> {
@@ -172,12 +187,15 @@ pub fn snapshot_for_side(session: &Session) -> Result<SideContextSnapshot, SideC
         // needs to link onto; `forkable_messages` guarantees it has no `tool_use`.
         Some(Role::Assistant) => false,
         // `Role::User` and `Role::Tool` map to `"user"` on the Anthropic wire, so
-        // they collide. `Role::System` is bridged for the same wire reason: no
-        // host produces such a tail today, but `Message::system` + `Session::push`
-        // are public, and a `"system"` tail must not be left dangling either.
+        // they collide with the first side question. `Role::System` is lifted out
+        // of the message list into the top-level `system` field by the Anthropic
+        // adapter, exposing the preceding turn as the wire tail (no host pushes
+        // `Role::System` into a `Session` today, but `Message::system` +
+        // `Session::push` are public).
         Some(Role::User | Role::Tool | Role::System) => true,
-        // The prefix was checked non-empty above, so `None` is unreachable; treat
-        // it as needing a bridge to keep the "ends on assistant" invariant total.
+        // Defensive fallback: the empty check above makes `None` unreachable,
+        // and returning `true` keeps the "ends on assistant" invariant total even
+        // if that early return is ever refactored.
         None => true,
     };
     if needs_bridge {
