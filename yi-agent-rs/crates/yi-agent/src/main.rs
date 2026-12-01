@@ -1510,14 +1510,90 @@ async fn load_permission_checker_for_workdir_async(
     .map_err(|e| anyhow::anyhow!("permission loader task failed: {e}"))?
 }
 
+/// 在 resume 时按优先级解析「生效配置 + UI 初始模型选择 + UI 初始 effort 覆盖」。
+///
+/// 优先级严格对齐 [`yi_agent_runtime::models::resolve_effective`] 的契约，并尊重
+/// 用户当次的显式选择（命令行 `--model`，或退出前的整包注入）：
+///
+/// - **模型**：`--model` 或 `model_injected` 存在时，历史 `model_ref` 被忽略，
+///   `resolve_effective` 走整包注入 / 清单默认；UI 的 `current_model_ref = None`。
+///   否则，若历史的 `model_ref` 仍在 `catalog.models` 中，把它当会话覆盖交给
+///   `resolve_effective`，并作为 UI 初始选中；条目已被删除则回落到默认并在
+///   stderr 提示一句——**绝不阻断** resume（磁盘上的会话比清单里的一条更旧，
+///   是常态，不是错误）。
+/// - **effort**：`resolve_effective` 算出的 `effective.reasoning_effort` 是**条目
+///   默认**（`entry_effort`）；这里原样保留它。历史覆盖只在属于七档白名单时
+///   作为 `restored_effort` 单独返回，由调用方写进 `LiveRebuild::session_effort_override`，
+///   从而让恢复后的 `/effort default` 回落到条目默认，而不是旧覆盖或 `None`。
+///
+/// 返回的配置**没有**把 `restored_effort` 写进 `reasoning_effort`——那一步是
+/// 调用方的责任（构造 `agent_config` 与 `LiveRebuild` 时显式应用），否则条目默认
+/// 会在第一步就被覆盖，`/effort default` 就无路可回。
+fn resolve_resumed_session_overrides(
+    config: &config::Config,
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+    cli_model_explicit: bool,
+    seed_model_ref: Option<&str>,
+    seed_reasoning_effort: Option<&str>,
+) -> (config::Config, Option<String>, Option<String>) {
+    let restored_effort = seed_reasoning_effort
+        .filter(|tier| crate::tui::slash::REASONING_EFFORT_TIERS.contains(tier))
+        .map(str::to_string);
+
+    // 显式 CLI 或整包注入压过历史选择：用户是**当次**做了决定，旧的落盘值不能
+    // 抢它。`model_injected` 为真时 `resolve_effective` 内部的 `effective_entry_for`
+    // 会忽略清单默认，所以这里连会话覆盖都不能传。
+    if cli_model_explicit || config.model_injected {
+        let effective = yi_agent_runtime::models::resolve_effective(config, catalog, None);
+        return (effective, None, restored_effort);
+    }
+
+    let known_model = seed_model_ref.and_then(|name| {
+        catalog
+            .models
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|_| name)
+    });
+    match (seed_model_ref, known_model) {
+        (Some(name), Some(known)) => {
+            let effective =
+                yi_agent_runtime::models::resolve_effective(config, catalog, Some(known));
+            (effective, Some(name.to_string()), restored_effort)
+        }
+        (Some(name), None) => {
+            // 条目被删：不阻断，回落默认并提示一句。这是宽容恢复，不是错误路径。
+            eprintln!("[yi-agent] 历史会话模型 `{name}` 已不在模型清单中，已回落默认模型");
+            let effective = yi_agent_runtime::models::resolve_effective(config, catalog, None);
+            (effective, None, restored_effort)
+        }
+        (None, _) => {
+            let effective = yi_agent_runtime::models::resolve_effective(config, catalog, None);
+            (effective, None, restored_effort)
+        }
+    }
+}
+
 /// resume 时带进 TUI 的既有会话。
 pub(crate) struct ResumeSeed {
     /// 已按 `forkable_messages` 截断、可直接种进 `Session` 的转录。
     pub messages: Vec<yi_agent_core::Message>,
     /// 上次的完整 prompt 总量与 output，让 auto-compact 在首轮即生效。
     pub usage: Option<crate::session_store::SeedUsage>,
+    /// 上次的用户模型选择（清单显示名）。`None` = 跟随清单 `default_model`。
+    pub model_ref: Option<String>,
+    /// 上次的 effort 会话覆盖（七档之一）。与条目默认分开保存：恢复后
+    /// `/effort default` 要回落到条目默认，而非把这个旧覆盖当成默认。
+    pub reasoning_effort: Option<String>,
     /// 启动后立即发送的提示词。
     pub prompt: Option<String>,
+    /// 打开会话时 `promote_pending()` 是否真的升格了一轮崩溃残留。
+    ///
+    /// 升格会把那一轮从 `.partial.json` 搬进主库并**清掉 partial**，于是随后
+    /// `load_for_replay()` 看到的 `pending_turn` 恒为 false。中断标记不能再只靠
+    /// `pending_turn`（否则升格成功反而把标记吞掉，逻辑是反的）；这个 bool 就是
+    /// 「上一轮曾中断」的单据。
+    pub promoted_partial: bool,
     /// 已打开的 store（持有跨进程锁）。
     pub store: crate::session_store::TuiSessionStore,
 }
@@ -1551,16 +1627,18 @@ fn run_resume(cli: Cli, spec: Option<String>, last: bool, prompt: Option<String>
     }
 
     // OpenError 区分「被占用」与「不存在」：前者提示 fork，后者提示 threads。
-    let session = crate::session_store::TuiSessionStore::open(&workdir, &thread_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (messages, usage) = session.load_seed()?;
+    let (session, promoted_partial) = open_resumed_session(&workdir, &thread_id)?;
+    let seed = session.load_seed_with_meta()?;
 
     run_agent_with_seed(
         cli,
         Some(ResumeSeed {
-            messages,
-            usage,
+            messages: seed.messages,
+            usage: seed.usage,
+            model_ref: seed.model_ref,
+            reasoning_effort: seed.reasoning_effort,
             prompt,
+            promoted_partial,
             store: session,
         }),
     )
@@ -1575,15 +1653,19 @@ fn run_threads(cli: &Cli) -> Result<()> {
         println!("当前目录没有会话");
         return Ok(());
     }
-    all.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
-    println!("{:<44}  {:<26}  更新时间", "ID", "标题");
+    // 与 `resume::pick_last` 同口径：排序与展示时间都用 `sort_key()`，否则列表首行
+    // 与 `--last` 选中的会话可能不是同一条，且时间列看起来与顺序相反。
+    all.sort_by_key(|m| std::cmp::Reverse(m.sort_key()));
+    println!("{:<44}  {:<26}  最近活动", "ID", "标题");
     for m in all {
+        // 先取排序键再移动 `title`：`sort_key()` 借用 `m`，之后部分移动会冲突。
+        let activity = m.sort_key();
         let title = m.title.unwrap_or_else(|| "(untitled)".to_string());
         println!(
             "{:<44}  {:<26}  {}",
             m.thread_id,
             title.chars().take(26).collect::<String>(),
-            crate::resume::format_millis_local(m.updated_at)
+            crate::resume::format_millis_local(activity)
         );
     }
     Ok(())
@@ -1599,19 +1681,51 @@ fn run_fork(cli: Cli, spec: String, prompt: Option<String>) -> Result<()> {
     let new_id = format!("thread-{}", uuid::Uuid::new_v4());
     let created = store.fork_thread(&source, &new_id)?;
 
-    let session = crate::session_store::TuiSessionStore::open(&workdir, &created)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (messages, usage) = session.load_seed()?;
+    let (session, promoted_partial) = open_resumed_session(&workdir, &created)?;
+    let seed = session.load_seed_with_meta()?;
 
     run_agent_with_seed(
         cli,
         Some(ResumeSeed {
-            messages,
-            usage,
+            messages: seed.messages,
+            usage: seed.usage,
+            model_ref: seed.model_ref,
+            reasoning_effort: seed.reasoning_effort,
             prompt,
+            promoted_partial,
             store: session,
         }),
     )
+}
+
+/// 打开要恢复/分叉的会话并立即升格崩溃残留的 partial checkpoint。
+///
+/// 顺序固定（先 `promote_pending`，再由调用方 `load_seed`），与 `run_headless`
+/// 同口径：升格失败只记诊断不阻断，因为 `load()` 本身也会合流 partial。
+///
+/// 抽成一个函数、让 `run_resume` 与 `run_fork` 共用，是因为这两处曾各自
+/// 直接调 `TuiSessionStore::open`，于是双双漏掉了升格——partial 是那一轮
+/// 唯一的持久副本，不 append 就返回的话，用户下一条消息的 turn-start
+/// checkpoint 会原子覆盖同一文件，该轮 items 永久丢失（而 session 上下文
+/// 仍「记得」它们，造成 item 与上下文不一致）。
+///
+/// 返回的 bool 是「确实升格了一轮」——调用方拿它当「上一轮已中断」的单据。
+/// 升格成功会清掉 partial，因此回放侧的 `pending_turn` 反而恒为 false；标记
+/// 只能靠这个返回值，不能靠 `pending_turn`。
+fn open_resumed_session(
+    workdir: &std::path::Path,
+    thread_id: &str,
+) -> Result<(crate::session_store::TuiSessionStore, bool)> {
+    let session = crate::session_store::TuiSessionStore::open(workdir, thread_id)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let promoted = match session.promote_pending() {
+        Ok(promoted) => promoted,
+        Err(e) => {
+            eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
+            false
+        }
+    };
+    Ok((session, promoted))
 }
 
 /// 退出 TUI 后该怎么接上这场对话。
@@ -1699,7 +1813,20 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
     // 于是清单里的 key 永远等不到 `resolve_effective` 去取，CLI 根本起不来（Task 8
     // 的引导也救不了：它写的正是清单）。缺 key 由下面的指引负责，不由加载器负责。
     let catalog = yi_agent_runtime::models::load_catalog();
-    let config = yi_agent_runtime::models::resolve_effective(&config, &catalog, None);
+    let cli_model_explicit = cli.model.is_some();
+    // resume 的种子决定是否还原上次的模型 / effort。`seed` 在这一步之前已从
+    // `run_resume` / `run_fork` 带进来（`None` = 全新会话）。
+    let (seed_model_ref, seed_reasoning_effort) = match seed.as_ref() {
+        Some(seed) => (seed.model_ref.as_deref(), seed.reasoning_effort.as_deref()),
+        None => (None, None),
+    };
+    let (config, restored_model_ref, restored_effort) = resolve_resumed_session_overrides(
+        &config,
+        &catalog,
+        cli_model_explicit,
+        seed_model_ref,
+        seed_reasoning_effort,
+    );
     // 一台既没有配置、也拿不到 key 的机器，给出与 `run_headless` 同一条指引，
     // 而不是加载器那句干巴巴的 "API key required"。
     if let Some(line) = unconfigured_guidance(yi_agent_runtime::models::is_usable(&config)) {
@@ -1772,6 +1899,12 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
 
     let tools = Arc::new(registry);
 
+    // 这里**只**构造条目默认配置:恢复的 effort 覆盖由 `run_tui_agent` 里的
+    // `LiveRebuild::start_for_session` 应用。若在这里先把它写进 `agent_config`，
+    // 那份配置就同时带着「条目默认」和「恢复覆盖」两个身份，`LiveRebuild` 会把
+    // 它当成 `entry_effort`，`/effort default` 将永远回落到旧覆盖。静态守卫
+    // `the_resumed_override_never_reaches_live_rebuild_as_the_entry_default`
+    // 钉住这一点。
     let agent_config =
         yi_agent_runtime::bootstrap::build_agent_config(&config, prompt.system_prompt);
 
@@ -1798,6 +1931,8 @@ fn run_agent_with_seed(cli: Cli, seed: Option<ResumeSeed>) -> Result<()> {
         prompt.catalog,
         mcp,
         seed,
+        restored_model_ref,
+        restored_effort,
         live_settings,
         Some(settings_binding),
     )
@@ -2091,16 +2226,14 @@ fn run_headless(
     let _ = prepare_environment();
     // Headless is a production host too: bind the live source so a settings save
     // that lands mid-run reaches the next safe point instead of the next process.
+    // 保留未解析的 `raw_config`：resume 若恢复出会话模型覆盖，必须从 `raw_config`
+    // 重新解析，而不是在已填入默认条目的 `config` 上二次解析——否则默认条目的
+    // `context_length` / `compact_threshold` / `model_max_images` 会泄漏给未声明
+    // 这些字段的会话模型。
     let (config, settings_binding) = config::load_lenient_with_binding(&cli)?;
-    // 与 TUI 同一条解析链：先让 `models.json` 的默认条目补上 provider/model/key，
-    // 再判断是否可发起对话。只拿裸配置判定会把「模型只在清单里」的机器误判成
-    // 未配置——那是设置页配好模型、却没设任何环境变量的常见状态。
+    let raw_config = config.clone();
     let catalog = yi_agent_runtime::models::load_catalog();
-    let config = yi_agent_runtime::models::resolve_effective(&config, &catalog, None);
-    if let Some(line) = unconfigured_guidance(yi_agent_runtime::models::is_usable(&config)) {
-        eprintln!("{line}");
-        std::process::exit(1);
-    }
+    let mut config = yi_agent_runtime::models::resolve_effective(&config, &catalog, None);
 
     // Resolve prompt: explicit stdin flag > no prompt arg > prompt arg
     let prompt_text = match (from_stdin, prompt) {
@@ -2127,15 +2260,22 @@ fn run_headless(
     // Built **before** the runtime attach, because the runtime root is this
     // conversation's container: attaching needs the conversation's stable key, and
     // a second, process-keyed root would be a parent no turn was ever opened for.
-    let session_store = match resume.as_deref() {
+    //
+    // resume 的会话 id 先解析出来：随后要读它的 meta 来恢复模型 / effort，
+    // 而 `build_provider` 与工具装配都在那之后。硬编码 `resolve_effective(None)`
+    // 会让 `run --resume` 静默回落到清单默认，与交互式 `resume` 分叉。
+    let resume_thread_id = match resume.as_deref() {
         Some(spec) => {
             let store = yi_agent_app_server::thread_store::ThreadStore::new(&config.workdir);
-            let id = resume::resolve_thread_id(&store, spec)?;
-            Some(
-                crate::session_store::TuiSessionStore::open(&config.workdir, &id)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            )
+            Some(resume::resolve_thread_id(&store, spec)?)
         }
+        None => None,
+    };
+    let session_store = match resume_thread_id.as_deref() {
+        Some(id) => Some(
+            crate::session_store::TuiSessionStore::open(&config.workdir, id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        ),
         None => {
             let model = config.model.clone();
             match crate::session_store::TuiSessionStore::create_new(
@@ -2158,6 +2298,46 @@ fn run_headless(
     let conversation_key = session_store
         .as_ref()
         .map(|store| store.thread_id().to_string());
+
+    // 恢复会话级模型 / effort：与 TUI 的 `run_resume` 走**同一套**解析优先级
+    // （显式 `--model` / 整包注入压过历史，历史条目已删则回落默认）。
+    // 先升格崩溃残留的 partial，再读种子——顺序与 TUI 的 `open_resumed_session`
+    // 一致，`load_seed_with_meta` 才能看到完整历史。
+    let mut seed_messages = Vec::new();
+    let mut seed_usage = None;
+    if let Some(store) = session_store.as_ref()
+        && resume.is_some()
+    {
+        if let Err(e) = store.promote_pending() {
+            eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
+        }
+        let seed = store.load_seed_with_meta()?;
+        seed_messages = seed.messages;
+        seed_usage = seed.usage;
+        // 只有恢复出真实的会话覆盖时才从 `raw_config` 重解析：避免把默认条目
+        // 的 `context_length` / `model_max_images` 泄漏给未声明这些字段的会话模型。
+        if seed.model_ref.is_some() || seed.reasoning_effort.is_some() {
+            let (resolved, _, restored_effort) = resolve_resumed_session_overrides(
+                &raw_config,
+                &catalog,
+                cli.model.is_some(),
+                seed.model_ref.as_deref(),
+                seed.reasoning_effort.as_deref(),
+            );
+            config = resolved;
+            // headless 没有 `LiveRebuild`，恢复的 effort 只能落进
+            // `config.reasoning_effort`（TUI 走 `session_effort_override`）。
+            // 它是**本进程一次性**的配置，没有后续读回，因此不会像 TUI 那样
+            // 把旧覆盖误当成条目默认；`/effort default` 在 headless 里也不存在。
+            if let Some(effort) = restored_effort {
+                config.reasoning_effort = Some(effort);
+            }
+        }
+    }
+    if let Some(line) = unconfigured_guidance(yi_agent_runtime::models::is_usable(&config)) {
+        eprintln!("{line}");
+        std::process::exit(1);
+    }
 
     let headless_runtime = if subagents {
         let runtime = attach_headless_runtime(&cli, &config, conversation_key.as_deref())?;
@@ -2221,21 +2401,8 @@ fn run_headless(
     );
     let mcp = setup.mcp;
 
-    // resume 的种子：先升格崩溃残留的轮次，再读转录。顺序固定——反过来会
-    // 读到未合流的旧状态。升格失败只记日志：`load` 自己也会合流 partial，
-    // 消息不会丢，升格的意义是让磁盘也收尾。
-    let mut seed_messages = Vec::new();
-    let mut seed_usage = None;
-    if let Some(store) = &session_store
-        && resume.is_some()
-    {
-        if let Err(e) = store.promote_pending() {
-            eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
-        }
-        let (messages, usage) = store.load_seed()?;
-        seed_messages = messages;
-        seed_usage = usage;
-    }
+    // resume 的种子已在解析模型 / effort 时提前读过（见上）：升格崩溃残留后
+    // `load_seed_with_meta` 一并带回 messages 与 usage。这里不再重复打开。
 
     let rt = tokio::runtime::Runtime::new()?;
     let exit_code = rt.block_on(async move {
@@ -2258,12 +2425,6 @@ fn run_headless(
             caller.bind(agent.session_handle());
         }
 
-        // 必须在 `agent.run` 之前取：run 内部会 push 本轮 user message。
-        let base_len = agent
-            .session_handle()
-            .lock()
-            .map(|s| s.messages().len())
-            .unwrap_or(0);
         let prompt_for_log = prompt_text.clone();
 
         // The delegation tools were registered while this agent's tool set was
@@ -2312,14 +2473,17 @@ fn run_headless(
                 .lock()
                 .map(|s| s.messages().to_vec())
                 .unwrap_or_default();
-            if let Some((items, usage, usage_total)) =
-                turn_log.finish(&prompt_for_log, &messages, base_len, true)
-            {
+            if let Some((items, usage, usage_total)) = turn_log.finish(&prompt_for_log, true) {
                 if let Err(e) = store.append_turn(&items, &messages, usage, usage_total) {
                     eprintln!("[yi-agent] 落盘失败（对话继续）: {e}");
                 }
                 if let Err(e) = store.touch(&prompt_for_log) {
                     eprintln!("[yi-agent] 更新 meta 失败: {e}");
+                }
+                // 与 `touch` 同级：`sort_key()` 优先 `last_input_at`，不写它
+                // `--last` / `threads` 就看不到这轮真实输入。
+                if let Err(e) = store.mark_input() {
+                    eprintln!("[yi-agent] 更新输入时间失败: {e}");
                 }
             }
         }
@@ -2447,14 +2611,66 @@ impl LiveRebuild {
     ) -> Self {
         // Startup carries no session override (the TUI starts with `/effort`
         // unset), and the config's effort is the resolved entry default.
+        Self::with_live_settings_and_effort_override(provider, config, live_settings, None)
+    }
+
+    /// [`Self::with_live_settings`] plus a **resumed** session effort override.
+    ///
+    /// `config.gen_params.reasoning_effort` is taken to be the catalog entry
+    /// default (level 2) — the caller passes the config straight out of
+    /// `resolve_effective`, never a value already overwritten with the override.
+    /// That is what keeps `entry_effort` correct: the historical `/effort`
+    /// override goes **only** into `session_effort_override`, so a later
+    /// `/effort default` falls back to the entry default instead of to `None` or
+    /// to the stale override. The request field still starts at
+    /// `override.or(entry)` so the first request after resume already sends the
+    /// restored tier.
+    fn with_live_settings_and_effort_override(
+        provider: Arc<dyn Provider>,
+        config: yi_agent_core::AgentConfig,
+        live_settings: Option<yi_agent_core::live_settings::SharedSettingsSource>,
+        session_effort_override: Option<String>,
+    ) -> Self {
         let entry_effort = config.gen_params.reasoning_effort.clone();
+        let mut config = config;
+        config.gen_params.reasoning_effort =
+            session_effort_override.clone().or(entry_effort.clone());
         Self {
             provider,
             config,
             live_settings,
-            session_effort_override: None,
+            session_effort_override,
             entry_effort,
         }
+    }
+
+    /// 会话启动/driver 重启时的唯一入口：同时给出**条目默认配置**与**恢复的
+    /// `/effort` 覆盖**，并返回驱动首帧该用的 agent 配置。
+    ///
+    /// 存在的唯一理由是让「先记条目默认、再应用覆盖」这个顺序**无法写错**。
+    /// 上一版把顺序留给调用方（先 cast `agent_config` 再原样传进来），结果生产
+    /// 路径传进来的正是已经写进覆盖的配置，`entry_effort` 被污染，`/effort
+    /// default` 永远回落到旧覆盖；而单测手工构造的是「条目默认配置」，恰好绕开
+    /// 了这条路径，于是测试全绿、缺陷仍在。
+    ///
+    /// 因此这里**只读条目默认**，覆盖只作为参数进入 `session_effort_override`；
+    /// 返回的配置已按 `override.or(entry)` 写好请求字段，故 resume 后首个请求
+    /// 就带恢复档位，而 `rebuild()` 一直沿用同一份 `self.config`，首帧与后续
+    /// 重建不会分叉。
+    fn start_for_session(
+        provider: Arc<dyn Provider>,
+        entry_config: yi_agent_core::AgentConfig,
+        live_settings: Option<yi_agent_core::live_settings::SharedSettingsSource>,
+        session_effort_override: Option<String>,
+    ) -> (Self, yi_agent_core::AgentConfig) {
+        let live = Self::with_live_settings_and_effort_override(
+            provider,
+            entry_config,
+            live_settings,
+            session_effort_override,
+        );
+        let first_request = live.config.clone();
+        (live, first_request)
     }
 
     /// Apply a catalog selection produced by `resolve_effective`: adopt the
@@ -2771,6 +2987,10 @@ fn run_tui_agent(
     catalog: Option<yi_agent_runtime::bootstrap::SkillsCatalogHandle>,
     mcp: std::sync::Arc<yi_agent_mcp::McpManager>,
     seed: Option<ResumeSeed>,
+    // resume 解析出的 UI 初始模型选择（清单显示名）与 effort 覆盖。全新会话都是
+    // `None`。模型选择若被显式 CLI / 注入压过，这里也是 `None`（解析函数已处理）。
+    restored_model_ref: Option<String>,
+    restored_effort: Option<String>,
     live_settings: Option<yi_agent_core::live_settings::SharedSettingsSource>,
     // `/config` 要展示**当前**有效值与来源，所以这里需要绑定本身，而不是
     // 只有 agent 用的窄 source。
@@ -2806,7 +3026,6 @@ fn run_tui_agent(
         let provider_clone = Arc::clone(&provider);
         let mut current_tools = Arc::clone(&tools);
         let mut current_checker = Arc::clone(&checker);
-        let config_clone = agent_config.clone();
         let is_running_clone = Arc::clone(&is_running);
         let decision_rx = Arc::new(tokio::sync::Mutex::new(decision_rx));
         // The live provider + the agent config every rebuild is built from,
@@ -2815,10 +3034,20 @@ fn run_tui_agent(
         // `SetReasoningEffort` only the override, so the two switches compose: a
         // later `/model` cannot resurrect an earlier model's effort, nor clobber
         // a `/effort` switch (Task 8 review R1).
-        let mut live = LiveRebuild::with_live_settings(
+        //
+        // 恢复的 effort 覆盖在这里经 `start_for_session` 应用：它先记下条目默认
+        // 作 `entry_effort`，再把覆盖写进 `session_effort_override`，并返回首帧
+        // agent 该用的配置。`config_clone` 与 `live` 同源，避免「首帧一套、重建
+        // 一套」。`restored_effort` 之后只给 TUI 播种显示，不再参与配置。
+        //
+        // TUI 窗口标题与状态栏显示的是**生效模型**；`start_for_session` 只动
+        // effort，模型不变，所以先取一份，别让后面的 move 挡住首帧。
+        let tui_model_name = agent_config.model.clone();
+        let (mut live, config_clone) = LiveRebuild::start_for_session(
             Arc::clone(&provider),
-            agent_config.clone(),
+            agent_config,
             live_settings.clone(),
+            restored_effort.clone(),
         );
         let rebuild_decision_rx = Arc::clone(&decision_rx);
         let runtime_detach_for_driver = Arc::clone(&runtime_detach);
@@ -2896,17 +3125,19 @@ fn run_tui_agent(
                 Some(seed) => {
                     // 回放要用落盘的 items，不是种进 session 的 messages：
                     // 前者是用户可见的条目，后者是发给 provider 的转录。
+                    //
+                    // 「上一轮曾中断」的判定与修正都收在 `resume_cells` 里：
+                    // 升格成功会清掉 partial，`pending_turn` 因此恒为 false，光靠
+                    // 它崩溃轮的标记反而会消失。
                     let cells = seed
                         .store
                         .load_for_replay()
                         .map(|loaded| {
-                            let mut cells = crate::tui::replay::items_to_cells(&loaded.items);
-                            if loaded.pending_turn {
-                                cells.push(crate::tui::cell::HistoryCell::Separator {
-                                    label: Some("上一轮已中断".into()),
-                                });
-                            }
-                            cells
+                            crate::tui::replay::resume_cells(
+                                &loaded.items,
+                                seed.promoted_partial,
+                                loaded.pending_turn,
+                            )
                         })
                         .unwrap_or_else(|e| {
                             // 回放失败不阻断：上下文仍是对的，只是屏幕空着。
@@ -2927,7 +3158,7 @@ fn run_tui_agent(
             match seeded_store {
                 Some(store) => Some(store),
                 None => {
-                    let model = agent_config.model.clone();
+                    let model = config_clone.model.clone();
                     let mode = if config.yolo {
                         yi_agent_app_server::thread_store::ThreadMode::Yolo
                     } else {
@@ -2963,7 +3194,7 @@ fn run_tui_agent(
         // 走同一条路径,也不会给关掉功能的构建留下任何磁盘副作用。
         let publisher = Arc::new(yi_agent_runtime::side_conversation::SideSourcePublisher::new(
             side_startup_source(
-                &agent_config,
+                &live.config,
                 Arc::clone(&provider),
                 snapshot_workdir.clone(),
                 &initial_messages,
@@ -3004,6 +3235,21 @@ fn run_tui_agent(
         let context_inspector_for_driver = Arc::clone(&context_inspector);
         // `config` 之后会被移进别处；元数据只读它的两个静态字段，先克隆一份。
         let context_cfg = config.clone();
+
+        // TUI 首帧的会话种子。构造在 driver spawn **之前**：`initial_usage` 与
+        // `restored_*` 随后会被 driver 闭包 move 走，TUI 侧需要独立一份。
+        // 状态栏只恢复上次**请求**的 prompt/output token——`UsageTotals` 不按模型
+        // 分桶，无法还原 per-model 美元成本，故 `cost_tracker` 仍从 0 开始。
+        let initial_seed = crate::tui::app::TuiSessionSeed {
+            model_ref: restored_model_ref,
+            effort_override: restored_effort,
+            input_tokens: initial_usage
+                .map(|usage| u64::from(usage.prompt_total_tokens))
+                .unwrap_or(0),
+            output_tokens: initial_usage
+                .map(|usage| u64::from(usage.output_tokens))
+                .unwrap_or(0),
+        };
 
         let driver = tokio::spawn(async move {
             let mut root_activated = false;
@@ -3429,6 +3675,20 @@ fn run_tui_agent(
                                         &driver_workdir,
                                     );
                                     sync_model_metadata(&context_inspector_for_driver, &effective);
+                                    // 切换成功才落盘：provider 构造失败时旧 agent 仍在用，
+                                    // 此时写 meta 会让下次 resume 还原到一个从未生效的模型。
+                                    // 只写 `model_ref` + 生效串，**不**调 `mark_input`——
+                                    // 切换模型不是用户输入。失败只记日志，不阻断对话。
+                                    if let Some(store) = session_store_for_driver.as_ref()
+                                        && let Err(error) =
+                                            store.set_model(display_name.as_deref(), &effective.model)
+                                    {
+                                        tracing::warn!(
+                                            %error,
+                                            ?display_name,
+                                            "failed to persist /model selection; the session keeps the switch"
+                                        );
+                                    }
                                     tracing::info!(
                                         model = %effective.model,
                                         ?display_name,
@@ -3483,6 +3743,17 @@ fn run_tui_agent(
                                 &agent,
                                 &driver_workdir,
                             );
+                            // 落盘本次 effort 覆盖（`None` = 清覆盖）。与 `/model` 同理：
+                            // 只写元信息，不伪造输入时间戳；失败只记日志、不阻断对话。
+                            if let Some(store) = session_store_for_driver.as_ref()
+                                && let Err(error) = store.set_reasoning_effort(effort.as_deref())
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    ?effort,
+                                    "failed to persist /effort selection; the session keeps the switch"
+                                );
+                            }
                             tracing::info!(
                                 ?effort,
                                 "agent reasoning effort switched via /effort"
@@ -3587,13 +3858,6 @@ fn run_tui_agent(
                 // `on_event`：`alloc_item_id` 依赖 turn_id。
                 // **不要**在这里重建 TurnLog 里的 Translator：那会清掉 committed 累计。
                 turn_log.begin_turn();
-                // 必须在 `agent.run` 之前取：run 内部会 push 本轮 user message，
-                // 取晚了基线含它，net 恒少 1。
-                let base_len = agent
-                    .session_handle()
-                    .lock()
-                    .map(|s| s.messages().len())
-                    .unwrap_or(0);
                 // `agent.run(text)` 会 move 掉 text；落盘与 touch 都需要它。
                 let prompt_for_log = text.clone();
 
@@ -3642,8 +3906,9 @@ fn run_tui_agent(
                                     // User pressed Ctrl+C/Esc: cancel agent
                                     agent.cancel();
                                     // Drain remaining events until Cancelled/Done。
-                                    // **必须同样翻译**：取消轮也要落盘（只是会被下面的
-                                    // 裁剪截短），否则 Ctrl+C 那轮永久丢失。
+                                    // **必须同样翻译**：取消轮也要落盘，否则 Ctrl+C
+                                    // 那轮永久丢失；未配对的 tool_use 只从 messages
+                                    // 裁掉（保证下一次请求合法），items 完整保留。
                                     while let Some(ev) = stream.next().await {
                                         turn_log.feed(ev.clone());
                                         if agent_tx.send(ev).await.is_err() { break; }
@@ -3689,7 +3954,8 @@ fn run_tui_agent(
 
                 // 落盘。**不能只挂在 Done 上**：取消路径（agent.rs 里 truncate 之后
                 // 发 Cancelled 再 return）压根不发 Done，只挂 Done 会让每次 Ctrl+C
-                // 的那一轮静默丢失。stream 结束即落盘，是否截短由下面的 net 决定。
+                // 的那一轮静默丢失。stream 结束即落盘，items 全量保留；`messages`
+                // 的合法性裁剪由 agent.rs 的 `safe_cancel_truncate_len` 负责。
                 if let Some(store) = session_store_for_driver.as_ref() {
                     let messages = agent
                         .session_handle()
@@ -3698,13 +3964,17 @@ fn run_tui_agent(
                         .unwrap_or_default();
 
                     if let Some((items, usage, usage_total)) =
-                        turn_log.finish(&prompt_for_log, &messages, base_len, true)
+                        turn_log.finish(&prompt_for_log, true)
                     {
                         if let Err(e) = store.append_turn(&items, &messages, usage, usage_total) {
                             eprintln!("[yi-agent] 落盘失败（对话继续）: {e}");
                         }
                         if let Err(e) = store.touch(&prompt_for_log) {
                             eprintln!("[yi-agent] 更新 meta 失败: {e}");
+                        }
+                        // 同 headless：`sort_key()` 优先 `last_input_at`。
+                        if let Err(e) = store.mark_input() {
+                            eprintln!("[yi-agent] 更新输入时间失败: {e}");
                         }
                     }
                 }
@@ -3734,7 +4004,7 @@ fn run_tui_agent(
                 control_tx,
                 decision_tx,
                 is_running,
-                agent_config.model.clone(),
+                tui_model_name,
                 process_manager,
                 workdir.clone(),
                 mcp,
@@ -3745,6 +4015,7 @@ fn run_tui_agent(
                 replay_cells,
                 side_runtime,
                 Some(Arc::clone(&context_inspector)),
+                initial_seed,
             )
         });
 
@@ -4186,6 +4457,64 @@ mod tests {
         );
     }
 
+    /// 崩溃残留的 `.partial.json` 必须在打开会话时立刻升格。
+    ///
+    /// TUI 的 `run_resume` / `run_fork` 过去漏了 `run_headless` 已有的
+    /// `promote_pending()`：partial 是那一轮唯一的持久副本，不升格就会被用户
+    /// 下一条消息的 turn-start checkpoint 原子覆盖，该轮 items 永久丢失。
+    #[test]
+    fn open_resumed_session_promotes_pending_partial_before_loading_seed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::session_store::TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            yi_agent_app_server::thread_store::ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+        let id = store.thread_id().to_string();
+        drop(store);
+
+        // 模拟崩溃残留的 .partial.json：主库里还没有这一轮。
+        let raw_store = yi_agent_app_server::thread_store::ThreadStore::new(dir.path());
+        raw_store
+            .write_partial(
+                &id,
+                &yi_agent_app_server::thread_store::PartialTurn {
+                    turn_id: "turn-1".into(),
+                    items: vec![yi_agent_app_server::protocol::Item::UserMessage {
+                        id: "u-partial".into(),
+                        text: "crash prompt".into(),
+                        attachments: Vec::new(),
+                        images: Vec::new(),
+                    }],
+                    messages: vec![yi_agent_core::Message::user("crash prompt")],
+                    usage: None,
+                    usage_total: None,
+                },
+            )
+            .unwrap();
+
+        let (reopened, promoted) = open_resumed_session(dir.path(), &id).unwrap();
+        assert!(
+            promoted,
+            "本次打开确实升格了一轮——回放的中断标记只能靠这个 bool，\
+             因为升格会清掉 partial 使 pending_turn 恒为 false"
+        );
+        let loaded = reopened.load_for_replay().unwrap();
+        assert!(
+            !loaded.pending_turn,
+            "升格后不应再停留在 pending_turn，partial 已被采纳进主库"
+        );
+        assert_eq!(loaded.items.len(), 1, "崩溃那轮的 item 必须已进主库");
+        assert_eq!(loaded.messages.len(), 1, "崩溃那轮的 messages 也必须保留");
+        assert!(
+            !raw_store.root().join(format!("{id}.partial.json")).exists(),
+            "升格成功后 partial 应已清理"
+        );
+    }
+
     #[test]
     fn parse_listen_accepts_stdio() {
         assert!(matches!(parse_listen("stdio://").unwrap(), Listen::Stdio));
@@ -4224,7 +4553,10 @@ mod tests {
         let load = ["config::load_lenient_with_binding", "(&cli)"].concat();
         let strict = ["config::load(", "&cli)"].concat();
         let catalog = ["models::load_catalog", "()"].concat();
-        let resolve = ["models::resolve_effective(&config, &catalog", ", None)"].concat();
+        // 解析收敛到 `resolve_resumed_session_overrides`：它内部按优先级调用
+        // `resolve_effective`（会话覆盖 > 整包注入 > 清单默认），并把「清单必须先于
+        // 解析加载」这条顺序关系一并带过去。这里断两者：目录加载点在前，解析入口在后。
+        let resolve = ["resolve_resumed_session_overrides", "("].concat();
         // 判定收敛到 `models::is_usable`:必须作用在 `resolve_effective` 之后，
         // 且传原值(不是取反)。少任何一项，CI 都会在这里失败。
         let guide_call = ["unconfigured_guidance", "("].concat();
@@ -4250,7 +4582,7 @@ mod tests {
         );
         assert!(
             catalog_at < resolve_at,
-            "the catalog must be loaded before resolve_effective consumes it"
+            "the catalog must be loaded before it is consumed by the resume resolver"
         );
         assert!(
             body.contains(&guide_call) && body.contains(guide_condition),
@@ -4853,6 +5185,251 @@ mod tests {
         assert_eq!(
             live.config.gen_params.reasoning_effort.as_deref(),
             Some("low")
+        );
+    }
+
+    /// 构造一个带指定默认条目的最小清单，供 resume 解析测试复用。
+    fn resume_catalog_with(
+        default: &str,
+        effort: Option<&str>,
+    ) -> yi_agent_runtime::models::ModelCatalog {
+        use yi_agent_runtime::models::{ModelCatalog, ModelEntry, ModelProvider};
+        ModelCatalog {
+            models: vec![ModelEntry {
+                name: default.into(),
+                provider: ModelProvider::Openai,
+                api_url: "https://x.example".into(),
+                model: default.into(),
+                api_key: "sk-secret".into(),
+                api_style: None,
+                reasoning_effort: effort.map(str::to_string),
+                reasoning_capabilities: None,
+                context_length: None,
+                limits: None,
+            }],
+            default_model: Some(default.into()),
+            subagent_model: None,
+        }
+    }
+
+    /// resume 还原历史模型与合法 effort：模型按会话覆盖选条目，effort 作为独立
+    /// 的 `restored_effort` 返回，而不是混进 `effective.reasoning_effort`。
+    #[test]
+    fn resolve_resumed_session_overrides_restores_saved_model_and_effort() {
+        let mut config = test_config();
+        config.model_injected = false;
+        let catalog = resume_catalog_with("Saved", Some("low"));
+
+        let (effective, model_ref, effort) = resolve_resumed_session_overrides(
+            &config,
+            &catalog,
+            false,
+            Some("Saved"),
+            Some("high"),
+        );
+        assert_eq!(model_ref.as_deref(), Some("Saved"), "UI 应还原选中项");
+        assert_eq!(effort.as_deref(), Some("high"), "合法覆盖应被还原");
+        assert_eq!(effective.model, "Saved");
+        // 关键：条目默认仍是条目自己的值，没有被恢复的覆盖覆盖掉。
+        assert_eq!(
+            effective.reasoning_effort.as_deref(),
+            Some("low"),
+            "effective.reasoning_effort 必须是条目默认，供 /effort default 回落"
+        );
+    }
+
+    /// 显式 `--model` 或整包注入压过历史 `model_ref`：UI 初始选中为 `None`，
+    /// 模型解析走注入/清单默认，而不是被历史值拽走。
+    #[test]
+    fn resolve_resumed_session_overrides_respects_explicit_cli_model_or_injection() {
+        let catalog = resume_catalog_with("Saved", Some("low"));
+
+        // `--model` 显式给出：历史 model_ref 被忽略。
+        let config = test_config();
+        let (_, model_ref, _) =
+            resolve_resumed_session_overrides(&config, &catalog, true, Some("Saved"), Some("high"));
+        assert_eq!(model_ref, None, "显式 CLI 模型必须压过历史选择");
+
+        // 整包注入存在：同样忽略历史 model_ref。
+        let mut injected = test_config();
+        injected.model_injected = true;
+        let (_, model_ref, _) = resolve_resumed_session_overrides(
+            &injected,
+            &catalog,
+            false,
+            Some("Saved"),
+            Some("high"),
+        );
+        assert_eq!(model_ref, None, "整包注入必须压过历史选择");
+    }
+
+    /// 历史 `model_ref` 已不在清单里：回落默认，UI 选中为 `None`，不阻断。
+    #[test]
+    fn resolve_resumed_session_overrides_falls_back_when_saved_model_missing_from_catalog() {
+        let config = test_config();
+        let catalog = resume_catalog_with("Current", Some("low"));
+
+        let (effective, model_ref, effort) =
+            resolve_resumed_session_overrides(&config, &catalog, false, Some("Gone"), Some("high"));
+        assert_eq!(model_ref, None, "缺失条目必须回落到默认，不得选中幽灵模型");
+        assert_eq!(effective.model, "Current", "必须回落到清单默认条目");
+        // effort 仍可独立还原：模型条目没了不代表 effort 覆盖失效（仍属七档）。
+        assert_eq!(effort.as_deref(), Some("high"));
+    }
+
+    /// 恢复的会话覆盖必须只写 `session_effort_override`，`entry_effort` 保持条目
+    /// 默认；这样 `/effort default` 回落到条目默认（`low`），而不是 `None` 或
+    /// 旧的 `high`。
+    ///
+    /// 这是本任务最易错的一处：若把恢复值写进 `entry_effort`，`/effort default`
+    /// 会回落到 `high`（旧覆盖）而不是 `low`（条目默认），用户以为清掉了却没变。
+    #[test]
+    fn live_rebuild_preserves_entry_effort_when_initialized_with_resumed_override() {
+        let provider: Arc<dyn Provider> = Arc::new(NeverCalledProvider);
+        // 条目默认 "low"——由 `resolve_effective` 写进 config.gen_params。
+        let mut config = yi_agent_core::AgentConfig::default();
+        config.gen_params.reasoning_effort = Some("low".into());
+
+        let live = LiveRebuild::with_live_settings_and_effort_override(
+            Arc::clone(&provider),
+            config,
+            None,
+            Some("high".into()),
+        );
+        assert_eq!(
+            live.entry_effort.as_deref(),
+            Some("low"),
+            "entry_effort 必须是条目默认，而不是恢复的覆盖"
+        );
+        assert_eq!(
+            live.session_effort_override.as_deref(),
+            Some("high"),
+            "恢复的覆盖只进 session_effort_override"
+        );
+        assert_eq!(
+            live.config.gen_params.reasoning_effort.as_deref(),
+            Some("high"),
+            "resume 后首个请求就必须发出恢复的档位"
+        );
+
+        // `/effort default`：清覆盖，回落到条目默认 "low"，而非 None 或 "high"。
+        let mut live = live;
+        live.set_effort(None);
+        assert!(live.session_effort_override.is_none());
+        assert_eq!(
+            live.config.gen_params.reasoning_effort.as_deref(),
+            Some("low"),
+            "/effort default 必须回落到条目默认，而不是 None 或旧覆盖"
+        );
+    }
+
+    /// 生产路径的顺序守卫：resume + 恢复 effort 后，`entry_effort` 必须是**条目
+    /// 默认**，首帧 agent 与后续 `rebuild()` 必须发**恢复的覆盖**。
+    ///
+    /// 上一个测试手工构造 `LiveRebuild`，恰好绕开了生产路径——真实路径曾先把
+    /// 覆盖写进 `agent_config`，再把它当条目默认传进来，于是 `entry_effort` 被
+    /// 污染、`/effort default` 永远回落到旧覆盖，而所有测试都是绿的。这里调用
+    /// 生产同款入口 `start_for_session`，因此能抓住那一版：
+    ///
+    /// 变异（把覆盖提前写进 `entry_config`，即回到旧写法）→
+    /// `entry_effort` 变成 `Some("high")`，第一条与最后一条断言同时失败。
+    #[test]
+    fn resumed_session_keeps_entry_effort_separate_from_the_restored_override() {
+        let provider: Arc<dyn Provider> = Arc::new(NeverCalledProvider);
+        // 条目默认 "low"，由 `resolve_effective` 写进 `config.gen_params`。
+        let mut entry_config = yi_agent_core::AgentConfig::default();
+        entry_config.gen_params.reasoning_effort = Some("low".into());
+
+        let (mut live, first_request) = LiveRebuild::start_for_session(
+            Arc::clone(&provider),
+            entry_config,
+            None,
+            Some("high".into()),
+        );
+        assert_eq!(
+            live.entry_effort.as_deref(),
+            Some("low"),
+            "entry_effort 必须保持条目默认：启动路径不得把恢复的覆盖当成条目默认"
+        );
+        assert_eq!(
+            live.session_effort_override.as_deref(),
+            Some("high"),
+            "恢复的档位只能进 session_effort_override"
+        );
+        // 首个请求 = driver 首帧 agent 用的配置 = 之后每次 rebuild 用的配置。
+        assert_eq!(
+            first_request.gen_params.reasoning_effort.as_deref(),
+            Some("high"),
+            "resume 后首个请求必须带上恢复的档位"
+        );
+        assert_eq!(
+            live.config.gen_params.reasoning_effort.as_deref(),
+            Some("high"),
+            "首帧配置与重建配置必须同源，不能一套带覆盖、一套不带"
+        );
+
+        // `/effort default` 必须回到条目默认，证明 `entry_effort` 没被污染。
+        live.set_effort(None);
+        assert_eq!(
+            live.config.gen_params.reasoning_effort.as_deref(),
+            Some("low"),
+            "/effort default 必须回落到条目默认，而不是恢复的旧覆盖"
+        );
+    }
+
+    /// 上面那个测试只能证明「给定条目默认配置时顺序是对的」；真正出过事的是
+    /// **调用方喂错了参数**——它先把恢复的覆盖写进 `agent_config`，再当作条目
+    /// 默认传给 `LiveRebuild`。参数本身就错的缺陷，行为断言抓不到（喂什么就
+    /// 断言什么），所以这里静态钉住生产的两端：
+    ///
+    /// 1. `run_agent_with_seed` 交给 `run_tui_agent` 的 `agent_config` 必须是
+    ///    `build_agent_config` 的直接产物，中间不得写入 `reasoning_effort`；
+    /// 2. `run_tui_agent` 必须经 `start_for_session` 构造 `live`，并且把恢复的
+    ///    覆盖作为**第四个参数**传入，而不是提前烘焙进配置。
+    ///
+    /// 变异：恢复 `if let Some(tier) = &restored_effort { agent_config.gen_params
+    /// .reasoning_effort = ... }`，或把 `start_for_session` 换回
+    /// `with_live_settings_and_effort_override(.., agent_config.clone(), ..)` → 本
+    /// 测试失败。
+    #[test]
+    fn the_resumed_override_never_reaches_live_rebuild_as_the_entry_default() {
+        let source = include_str!("main.rs");
+
+        // (1) `run_agent_with_seed` 交给 `run_tui_agent` 的配置必须是条目默认，
+        //     不得在函数内被写入恢复的覆盖。
+        let entry = source
+            .split("fn run_agent_with_seed(")
+            .nth(1)
+            .expect("run_agent_with_seed must exist");
+        let entry = &entry[..entry.find("\nfn ").expect("run_agent_with_seed must end")];
+        assert!(
+            !entry.contains("agent_config.gen_params.reasoning_effort"),
+            "run_agent_with_seed 不得把恢复的 effort 覆盖写进 agent_config：那份配置是\
+             entry_effort 的唯一来源，写进去会让 /effort default 永远回落到旧覆盖\
+             （这正是上一版的缺陷）"
+        );
+
+        // (2) driver 侧必须用会话启动入口，并把覆盖作为独立参数传入。
+        let driver = source
+            .split("fn run_tui_agent(")
+            .nth(1)
+            .expect("run_tui_agent must exist");
+        let driver = &driver[..driver.find("\nfn ").expect("run_tui_agent must end")];
+        let call = driver
+            .split("let (mut live, config_clone) = LiveRebuild::start_for_session(")
+            .nth(1)
+            .expect("run_tui_agent must build `live` via LiveRebuild::start_for_session")
+            .split(");")
+            .next()
+            .expect("start_for_session call must be terminated");
+        assert!(
+            call.contains("restored_effort"),
+            "恢复的覆盖必须作为 start_for_session 的参数传入，而不是烘焙进配置"
+        );
+        assert!(
+            !call.contains("agent_config.clone()"),
+            "start_for_session 的第二个参数是条目默认配置；传 agent_config 的克隆\
+             会诱导后人再把覆盖写回去。这里直接传 agent_config（所有权移交）"
         );
     }
 

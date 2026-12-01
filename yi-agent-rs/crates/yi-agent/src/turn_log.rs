@@ -8,14 +8,20 @@
 //!    漏了这一步，resume 出来的会话只有回答没有问题。
 //! 2. 取消路径不发 `Done`。`agent.rs` 里取消是 `truncate(keep)` → 发
 //!    `Cancelled` → `return`，所以落盘必须挂在 stream 结束上，不能挂在 `Done`。
-//! 3. 写多少条要按 session 实际长度裁剪。session 在取消时被回滚滚短了，
-//!    多写的条目在上下文里并不存在，resume 后会显示模型没说过的话。
+//! 3. `items` 全部落盘，不再按 `messages.len()` 裁剪。`messages`（发给 provider
+//!    的转录）与 `items`（用户可见条目）单位不同、绝非 1:1：带思考块的一轮是
+//!    2 条 message 对 3 条 item，触发 auto-compact 后净增甚至为 0。用净增裁剪
+//!    会静默吃掉最终回答、工具调用与思考块。落盘口径与 `app-server` 的
+//!    `persist_and_finish_turn` 一致：补一条 `UserMessage`，再原样追加本轮
+//!    `Translator` 产出的全部已完成条目。取消轮里未配对的 `tool_use` 由
+//!    `agent.rs` 的 `safe_cancel_truncate_len` 从 `messages` 裁掉，以保证下一次
+//!    请求对 provider 合法——那是**消息**的裁剪，与这里的 **items** 无关。
 
 use yi_agent_app_server::protocol::{Item, Notification};
 use yi_agent_app_server::thread_store::TurnUsage;
 use yi_agent_app_server::translate::Translator;
 
-/// 收集一轮的 items 与用量，结束时按 session 真实长度裁剪成可落盘的一轮。
+/// 收集一轮的 items 与用量，结束时拼成可落盘的一轮。
 pub struct TurnLog {
     translator: Option<Translator>,
     items: Vec<Item>,
@@ -63,9 +69,28 @@ impl TurnLog {
         let Some(t) = self.translator.as_mut() else {
             return;
         };
+        let is_cancelled = matches!(event, yi_agent_core::AgentEvent::Cancelled);
         for notification in t.on_event(event) {
             match notification {
-                Notification::ItemCompleted { item, .. } => self.items.push(item),
+                Notification::ItemCompleted { mut item, .. } => {
+                    // `Translator::finish_turn` 在 `Cancelled` 时会把仍打开的工具
+                    // 统一收尾成 `ToolStatus::Failed` 且 `result: None`（`finalize_open_tools`），
+                    // 让桌面端不留下永远转圈的卡片；但在 TUI 回放里，取消轮被直接
+                    // `append_turn` 进主库（不走 `.partial.json`），若原样落成 `Failed`，
+                    // resume 会把它渲染成红色失败卡 + `(无输出)`，与实时路径不符。
+                    //
+                    // 只在**这一条 `AgentEvent::Cancelled`** 触发的收尾通知里把它们
+                    // 改回 `ToolStatus::Running`：早先在本轮已经结束的 `ToolTimeout` /
+                    // `ToolExit` 早已在各自事件时推送过 `ItemCompleted`，绝不会被误伤。
+                    if is_cancelled
+                        && let Item::ToolCall { status, result, .. } = &mut item
+                        && *status == yi_agent_app_server::protocol::ToolStatus::Failed
+                        && result.is_none()
+                    {
+                        *status = yi_agent_app_server::protocol::ToolStatus::Running;
+                    }
+                    self.items.push(item);
+                }
                 Notification::TokenUsage {
                     model,
                     input_tokens,
@@ -107,24 +132,22 @@ impl TurnLog {
         }
     }
 
-    /// 把本轮裁剪成可落盘的一轮：`(items, usage, usage_total)`。
+    /// 把本轮拼成可落盘的一轮：`(items, usage, usage_total)`。
     ///
-    /// `base_len` 是**调用 `agent.run` 之前**的 session 长度；`messages` 是
-    /// 本轮结束后的整份转录。两者之差即本轮真实净增，取消时会被回滚抛小。
+    /// 与 `app-server` 的 `persist_and_finish_turn` 同口径：补一条 `UserMessage`，
+    /// 再原样追加本轮 `Translator` 产出的**全部**已完成条目。**不按
+    /// `messages.len()` 裁剪**——两者单位不同（思考块、多工具调用、auto-compact
+    /// 都会让条目数远多于消息净增），裁剪只会静默丢掉用户已经看到的内容。
     ///
     /// 返回 `None` 表示没有会话存储，调用方不必落盘。
     pub fn finish(
         &self,
         prompt: &str,
-        messages: &[yi_agent_core::Message],
-        base_len: usize,
         has_store: bool,
     ) -> Option<(Vec<Item>, Option<TurnUsage>, Option<TurnUsage>)> {
         if !has_store {
             return None;
         }
-
-        let net = messages.len().saturating_sub(base_len);
 
         // 用户消息自己补：translator 不产出它。
         let mut items: Vec<Item> = Vec::with_capacity(self.items.len() + 1);
@@ -134,12 +157,7 @@ impl TurnLog {
             attachments: Vec::new(),
             images: Vec::new(),
         });
-
-        // 按 session 实际长度裁剪：宁可少写不可多写。`net == 0` 表示连
-        // user prompt 都被回滚了，此时只留那 1 条 user item——它确实是
-        // 用户问过的，不算伪造。
-        let keep = net.max(1).min(self.items.len() + 1);
-        items.extend(self.items.iter().take(keep - 1).cloned());
+        items.extend(self.items.iter().cloned());
 
         Some((items, self.usage.clone(), self.usage_total.clone()))
     }
@@ -161,7 +179,7 @@ mod tests {
     fn finish_always_writes_the_user_message() {
         let mut log = log_with_translator();
         log.begin_turn();
-        let out = log.finish("你好", &[], 0, true).expect("有 store 就该落盘");
+        let out = log.finish("你好", true).expect("有 store 就该落盘");
         assert_eq!(out.0.len(), 1);
         assert!(matches!(
             &out.0[0],
@@ -170,57 +188,141 @@ mod tests {
     }
 
     #[test]
-    fn finish_trims_to_the_net_growth_when_a_turn_is_rolled_back() {
+    fn finish_keeps_thinking_and_final_answer_without_message_count_trimming() {
         let mut log = log_with_translator();
         log.begin_turn();
-        // 假装 translator 产出了 3 条 item。
-        log.items = vec![
-            Item::AgentMessage {
-                id: "a1".into(),
-                text: "一".into(),
+        // `Item::Thinking` 由块级 `ThinkingBlock` 产出（`ReasoningDelta` 只走
+        // 展示通道，不落 item）；这里喂真实事件链而不是手搓 `log.items`，
+        // 才能钉住「thinking + 回答恰好 2 条消息但 3 条 item」这个原缺陷。
+        log.feed(yi_agent_core::AgentEvent::ThinkingBlock {
+            text: "先想一步".into(),
+            token: yi_agent_core::ThinkingToken::None,
+        });
+        log.feed(yi_agent_core::AgentEvent::AssistantText("最终回答".into()));
+        log.feed(yi_agent_core::AgentEvent::Done {
+            reason: yi_agent_core::DoneReason::EndTurn,
+        });
+
+        let (items, _, _) = log.finish("问题", true).expect("有 store 必须落盘");
+        assert_eq!(
+            items.len(),
+            3,
+            "UserMessage + Thinking + AgentMessage 必须全部保留"
+        );
+        assert!(matches!(&items[0], Item::UserMessage { text, .. } if text == "问题"));
+        assert!(matches!(&items[1], Item::Thinking { text, .. } if text == "先想一步"));
+        assert!(matches!(&items[2], Item::AgentMessage { text, .. } if text == "最终回答"));
+    }
+
+    #[test]
+    fn finish_keeps_all_tool_calls_and_answer_in_multi_tool_turn() {
+        let mut log = log_with_translator();
+        log.begin_turn();
+        for idx in 1..=3 {
+            let call_id = format!("call-{idx}");
+            log.feed(yi_agent_core::AgentEvent::ToolCall {
+                id: call_id.clone(),
+                name: "read".into(),
+                input: serde_json::json!({"path": format!("f{idx}.rs")}),
+            });
+            log.feed(yi_agent_core::AgentEvent::ToolResult {
+                id: call_id,
+                result: yi_agent_core::ToolResult {
+                    content: vec![yi_agent_core::ContentBlock::Text(format!("ok-{idx}"))],
+                    is_error: false,
+                },
+            });
+        }
+        log.feed(yi_agent_core::AgentEvent::AssistantText("汇总完成".into()));
+        log.feed(yi_agent_core::AgentEvent::Done {
+            reason: yi_agent_core::DoneReason::EndTurn,
+        });
+
+        let (items, _, _) = log.finish("读三个文件", true).unwrap();
+        // 1 UserMessage + 3 ToolCall + 1 AgentMessage = 5
+        assert_eq!(items.len(), 5);
+        assert!(matches!(&items[4], Item::AgentMessage { text, .. } if text == "汇总完成"));
+    }
+
+    #[test]
+    fn finish_marks_cancelled_open_tool_as_running_without_touching_earlier_failures() {
+        let mut log = log_with_translator();
+        log.begin_turn();
+        // 先来一个在本轮中正常失败（无输出）的工具调用，之后再来一个被 Ctrl+C
+        // 中断的开放工具：只有被 `Cancelled` 收尾的后者应该落为 `Running`，
+        // 早已失败的前者必须保持 `Failed`。
+        log.feed(yi_agent_core::AgentEvent::ToolCall {
+            id: "call-0".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"command": "false"}),
+        });
+        log.feed(yi_agent_core::AgentEvent::ToolResult {
+            id: "call-0".into(),
+            result: yi_agent_core::ToolResult {
+                content: Vec::new(),
+                is_error: true,
             },
-            Item::AgentMessage {
-                id: "a2".into(),
-                text: "二".into(),
-            },
-            Item::AgentMessage {
-                id: "a3".into(),
-                text: "三".into(),
-            },
-        ];
-        // 取消回滚：session 相对 base 只净增 2 条。
-        let messages = vec![
-            yi_agent_core::Message {
-                role: yi_agent_core::Role::User,
-                content: vec![],
-            },
-            yi_agent_core::Message {
-                role: yi_agent_core::Role::Assistant,
-                content: vec![],
-            },
-        ];
-        let out = log.finish("问", &messages, 0, true).unwrap();
-        // 1 条 user + 只留前 1 条 item（keep=2）。
-        assert_eq!(out.0.len(), 2, "多写的条目在 session 里不存在，必须裁掉");
+        });
+        log.feed(yi_agent_core::AgentEvent::AssistantText(
+            "已输出一半".into(),
+        ));
+        log.feed(yi_agent_core::AgentEvent::ToolCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"command": "sleep 10"}),
+        });
+        log.feed(yi_agent_core::AgentEvent::Cancelled);
+
+        let (items, _, _) = log.finish("跑命令", true).unwrap();
+        assert_eq!(
+            items.len(),
+            4,
+            "UserMessage + 失败的 ToolCall + AgentMessage + 被取消的 ToolCall"
+        );
+        assert!(
+            matches!(
+                &items[1],
+                Item::ToolCall {
+                    call_id,
+                    status: yi_agent_app_server::protocol::ToolStatus::Failed,
+                    ..
+                } if call_id == "call-0"
+            ),
+            "本轮早先已经失败的工具调用不得被 Cancelled 误改成 Running"
+        );
+        assert!(matches!(&items[2], Item::AgentMessage { text, .. } if text == "已输出一半"));
+        assert!(
+            matches!(
+                &items[3],
+                Item::ToolCall {
+                    call_id,
+                    status: yi_agent_app_server::protocol::ToolStatus::Running,
+                    result: None,
+                    ..
+                } if call_id == "call-1"
+            ),
+            "被 Cancelled 收尾的开放工具必须落为 Running，回放时渲染成「中断」而非红色失败卡"
+        );
     }
 
     #[test]
     fn finish_without_a_store_returns_none() {
         let mut log = log_with_translator();
         log.begin_turn();
-        assert!(log.finish("x", &[], 0, false).is_none());
+        assert!(log.finish("x", false).is_none());
     }
 
+    /// auto-compact 塌缩了上下文（`messages` 净增为 0）时，本轮 items 仍必须
+    /// 完整落盘——这正是「按 `messages.len()` 裁剪」会整轮丢内容的场景。
     #[test]
-    fn finish_with_a_fully_rolled_back_turn_still_keeps_the_user_message() {
+    fn finish_keeps_items_when_messages_did_not_grow() {
         let mut log = log_with_translator();
         log.begin_turn();
         log.items = vec![Item::AgentMessage {
             id: "a1".into(),
-            text: "被回滚".into(),
+            text: "压缩后仍然说过的回答".into(),
         }];
-        // net == 0：连 user prompt 都被回滚。
-        let out = log.finish("问", &[], 5, true).unwrap();
-        assert_eq!(out.0.len(), 1, "只留用户真正问过的那条");
+        let out = log.finish("问", true).unwrap();
+        assert_eq!(out.0.len(), 2, "1 UserMessage + 1 AgentMessage 全部保留");
     }
 }

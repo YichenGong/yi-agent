@@ -58,6 +58,20 @@ impl SeedUsage {
     }
 }
 
+/// resume 时一次性取出的种子：转录 + 用量 + 会话元信息。
+///
+/// 收成结构而不是四元组：`load_seed_with_meta` 的四个返回值里两对都是
+/// `Option<String>`，裸元组调用点极易把 `model_ref` 与 `reasoning_effort` 写反，
+/// 且类型检查发现不了（同为 `Option<String>`）。命名字段让读侧自解释。
+pub(crate) struct SeedWithMeta {
+    pub messages: Vec<Message>,
+    pub usage: Option<SeedUsage>,
+    /// 用户上次选中的清单显示名。
+    pub model_ref: Option<String>,
+    /// 上次的 effort 会话覆盖（七档之一）。
+    pub reasoning_effort: Option<String>,
+}
+
 /// TUI 进程持有的会话句柄：store + 锁 + id。
 pub struct TuiSessionStore {
     store: ThreadStore,
@@ -191,6 +205,31 @@ impl TuiSessionStore {
         Ok(())
     }
 
+    /// 记录一次用户输入时间戳，使 `--last` / `threads` 与桌面端按 `sort_key()` 同口径排序。
+    ///
+    /// `touch` 只推进 `updated_at`，而改标题/改配置同样会刷新它；把「最近一次真实
+    /// 输入」单独记进 `last_input_at`，`ThreadMeta::sort_key()` 才会优先它，后台
+    /// 元信息刷新就抢不走「最近会话」。失败由调用方记日志，不阻断对话。
+    pub fn mark_input(&self) -> std::io::Result<()> {
+        let _ = self.store.mark_input(&self.thread_id)?;
+        Ok(())
+    }
+
+    /// 落盘一次 `/model` 切换：会话覆盖显示名与生效 model 串同一次原子写。
+    ///
+    /// 只写元信息，**不**调 `mark_input`：切换模型不是用户输入，伪造
+    /// `last_input_at` 会让 `--last` / `threads` 把一次配置变更误当成新对话。
+    pub fn set_model(&self, model_ref: Option<&str>, model: &str) -> std::io::Result<()> {
+        self.store.set_model(&self.thread_id, model_ref, model)
+    }
+
+    /// 落盘一次 `/effort` 切换（`None` = 清覆盖，回落条目默认）。
+    ///
+    /// 与 [`Self::set_model`] 同理：只动元信息，不伪造输入时间戳。
+    pub fn set_reasoning_effort(&self, effort: Option<&str>) -> std::io::Result<()> {
+        self.store.set_reasoning_effort(&self.thread_id, effort)
+    }
+
     /// `/clear`：删对话记录 + 清 partial + 递增 `content_epoch`。
     ///
     /// 复用既有 `truncate`——它同时做前两件事，注释里写明了这就是 `/clear`
@@ -217,7 +256,8 @@ impl TuiSessionStore {
         )
     }
 
-    /// 载入可种进新 `Session` 的转录。
+    /// 载入可种进新 `Session` 的转录，并带上恢复所需的会话元信息
+    /// （`model_ref` / `reasoning_effort`）。
     ///
     /// 用 `forkable_messages` 截断，而不是整份 messages：会话末尾若停在
     /// 「assistant 发了 tool_use 但 tool_result 还没回来」的半轮，整份种子
@@ -225,16 +265,24 @@ impl TuiSessionStore {
     /// 同一函数 fork 也在用，两处共享一条截断规则。
     ///
     /// 返回的 `SeedUsage` 让 auto-compact 在 resume 后的首轮即生效，
-    /// 不必等到第一次真实测量。
-    pub fn load_seed(&self) -> std::io::Result<(Vec<Message>, Option<SeedUsage>)> {
+    /// 不必等到第一次真实测量。转录、用量与元信息取自**同一次**
+    /// `ThreadStore::load`：分开读会多走一趟 SQLite，两次读之间会话还可能被
+    /// 另一进程改动。
+    ///
+    /// TUI 的 `run_resume` / `run_fork` 与 headless `run --resume` 共用这一个
+    /// 入口——任何一处绕过它去读裸转录，都会让该入口静默丢掉会话级模型 / effort。
+    pub fn load_seed_with_meta(&self) -> std::io::Result<SeedWithMeta> {
         let loaded = self
             .store
             .load(&self.thread_id)?
             .ok_or_else(|| std::io::Error::other("thread disappeared"))?;
         let session = yi_agent_core::Session::from_messages(loaded.messages);
-        let seed = yi_agent_core::forkable_messages(&session);
-        let usage = loaded.usage.as_ref().map(SeedUsage::from_turn_usage);
-        Ok((seed, usage))
+        Ok(SeedWithMeta {
+            messages: yi_agent_core::forkable_messages(&session),
+            usage: loaded.usage.as_ref().map(SeedUsage::from_turn_usage),
+            model_ref: loaded.meta.model_ref,
+            reasoning_effort: loaded.meta.reasoning_effort,
+        })
     }
 
     /// 回放用：返回落盘的 items 与是否有崩溃残留的轮次。
@@ -588,7 +636,7 @@ mod tests {
         ];
         store.append_turn(&[], &messages, None, None).unwrap();
 
-        let (seed, _) = store.load_seed().unwrap();
+        let seed = store.load_seed_with_meta().unwrap().messages;
         // 末尾那条孤立 tool_use 必须被丢掉：带着它发下一轮请求，API 会 400
         // （tool_use 没有配对的 tool_result）。
         assert_eq!(
@@ -627,8 +675,11 @@ mod tests {
             )
             .unwrap();
 
-        let (_messages, usage) = store.load_seed().unwrap();
-        let usage = usage.expect("seed must carry usage");
+        let usage = store
+            .load_seed_with_meta()
+            .unwrap()
+            .usage
+            .expect("seed must carry usage");
         assert_eq!(usage.prompt_total_tokens, 1000);
         assert_eq!(usage.output_tokens, 40);
     }
@@ -660,12 +711,46 @@ mod tests {
             )
             .unwrap();
 
-        let (_messages, usage) = store.load_seed().unwrap();
         assert_eq!(
-            usage.expect("seed must carry usage").prompt_total_tokens,
+            store
+                .load_seed_with_meta()
+                .unwrap()
+                .usage
+                .expect("seed must carry usage")
+                .prompt_total_tokens,
             100,
             "旧日志没有派生字段时必须回退 input_tokens"
         );
+    }
+
+    /// `/model` 与 `/effort` 落盘后，重开会话必须能读回同一对元信息。
+    ///
+    /// 同时钉住「不伪造输入时间戳」的反面——写入的是 `model_ref` / `reasoning_effort`，
+    /// 而不是 `last_input_at`。
+    #[test]
+    fn set_model_and_reasoning_effort_round_trip_through_load_seed_with_meta() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+        store.set_model(Some("MyModel"), "gpt-4o").unwrap();
+        store.set_reasoning_effort(Some("high")).unwrap();
+
+        let seed = store.load_seed_with_meta().unwrap();
+        assert_eq!(seed.model_ref.as_deref(), Some("MyModel"));
+        assert_eq!(seed.reasoning_effort.as_deref(), Some("high"));
+
+        // 清覆盖（`/model default` + `/effort default`）后同样要读回 `None`。
+        store.set_model(None, "gpt-4o").unwrap();
+        store.set_reasoning_effort(None).unwrap();
+        let seed = store.load_seed_with_meta().unwrap();
+        assert!(seed.model_ref.is_none());
+        assert!(seed.reasoning_effort.is_none());
     }
 
     #[test]
@@ -696,8 +781,8 @@ mod tests {
         let loaded = store.load_for_replay().unwrap();
         assert_eq!(loaded.items.len(), 1, "回放要的是 items，不是 messages");
         assert!(!loaded.pending_turn);
-        // 与 load_seed 互不干扰：种子侧照样能读到同一份 messages。
-        assert!(store.load_seed().is_ok());
+        // 与 load_seed_with_meta 互不干扰：种子侧照样能读到同一份 messages。
+        assert!(store.load_seed_with_meta().is_ok());
     }
 
     #[test]
@@ -802,6 +887,25 @@ mod tests {
         assert!(
             !store.has_resumable_content().unwrap(),
             "/clear 之后恢复出来是空的，不该提示 resume"
+        );
+    }
+
+    #[test]
+    fn mark_input_advances_last_input_at_in_meta() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+        assert_eq!(store.load_for_test().unwrap().meta.last_input_at, 0);
+        store.mark_input().unwrap();
+        assert!(
+            store.load_for_test().unwrap().meta.last_input_at > 0,
+            "写入输入时间后 --last / threads 才能按 sort_key() 选中这条会话"
         );
     }
 
