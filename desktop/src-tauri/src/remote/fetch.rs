@@ -23,7 +23,16 @@ pub struct HttpFetcher;
 
 impl Fetcher for HttpFetcher {
     fn get(&self, url: &str) -> Result<Vec<u8>, String> {
-        let response = reqwest::blocking::get(url).map_err(|e| format!("{url}: {e}"))?;
+        // 裸 `reqwest::blocking::get` 没有**任何**超时：DNS 黑洞或对端静默丢包
+        // 会让安装永远停在「下载中」，UI 也无法据此报错。两道超时缺一不可：
+        // connect 管建连，整体管慢速流（十几 MB 在坏网络下可以拖很久，但 120s
+        // 之后仍然该放弃）。
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(|e| format!("http client init failed: {e}"))?;
+        let response = client.get(url).send().map_err(|e| format!("{url}: {e}"))?;
         if !response.status().is_success() {
             return Err(format!("{url}: HTTP {}", response.status()));
         }

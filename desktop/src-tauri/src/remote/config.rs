@@ -1,12 +1,15 @@
 //! `remote.json` 的读写。
 //!
-//! spec §4.9 的两条硬要求：
+//! 两条硬要求：
 //! 1. **读坏文件一律当"没配置"** —— 坏配置绝不能让 desktop 起不来。
 //! 2. **写必须跨进程安全** —— 桥接层（Tauri）写、app-server 读；进程内 Mutex
-//!    保护不了后者，所以照 `device_store.rs:104-130` 用 flock + 唯一临时名。
+//!    保护不了后者，所以照 `device_store.rs` 用 flock + 唯一临时名。
 //!
 //! 只读路径刻意**不加 flock**：temp+rename 保证它读到的要么是旧版要么是新版，
 //! 加锁只会让 UI 查询被写操作阻塞。
+//!
+//! v2 是「按服务器」模型：没有 `local_path` / `remote_path` / `instance_root`。
+//! v1 文件因 `version != 2` 直接视为空配置，不做迁移（spec：不迁移）。
 
 use std::fs::File;
 use std::io;
@@ -14,21 +17,21 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::profile::RemoteProfile;
+use super::profile::RemoteServer;
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteConfig {
     pub version: u32,
-    pub profiles: Vec<RemoteProfile>,
+    pub servers: Vec<RemoteServer>,
 }
 
 impl Default for RemoteConfig {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
-            profiles: Vec::new(),
+            servers: Vec::new(),
         }
     }
 }
@@ -47,7 +50,7 @@ pub fn load(path: &Path) -> RemoteConfig {
     };
     let version = value.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     if version != CONFIG_VERSION {
-        // 更高版本不猜；更低/缺失视为损坏。
+        // 更高版本不猜；更低（含 v1）/缺失视为过期，一律当没配置。
         eprintln!(
             "[remote] {} has version {version}, expected {CONFIG_VERSION}; ignoring",
             path.display()
@@ -67,8 +70,7 @@ pub fn load(path: &Path) -> RemoteConfig {
 }
 
 /// 唯一临时名：并发写者不得共用同一个临时路径，否则一个 `rename` 会
-/// `ENOENT` 另一个的（`device_store.rs:120-128` 的同一考量）。
-#[allow(dead_code)]
+/// `ENOENT` 另一个的（`device_store.rs` 的同一考量）。
 fn temp_path(path: &Path) -> PathBuf {
     path.with_extension(format!(
         "json.{}.{}.tmp",
@@ -78,7 +80,6 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 /// 原子写。`flock` 覆盖整个读-改-写窗口。
-#[allow(dead_code)]
 pub fn save(path: &Path, config: &RemoteConfig) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -92,7 +93,6 @@ pub fn save(path: &Path, config: &RemoteConfig) -> io::Result<()> {
         .write(true)
         .truncate(false)
         .open(&lock_path)?;
-    // 与 `device_store.rs` 同款：阻塞式独占锁，写完随 `lock` 析构释放。
     lock_exclusive(&lock)?;
 
     let body = serde_json::to_string_pretty(config).map_err(io::Error::other)?;
@@ -102,7 +102,6 @@ pub fn save(path: &Path, config: &RemoteConfig) -> io::Result<()> {
 }
 
 /// `flock(LOCK_EX)`，被信号打断则重试。
-#[allow(dead_code)]
 fn lock_exclusive(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     loop {
@@ -122,18 +121,15 @@ fn lock_exclusive(file: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    fn profile(id: &str) -> RemoteProfile {
-        RemoteProfile {
+    fn server(id: &str) -> RemoteServer {
+        RemoteServer {
             id: id.into(),
             label: format!("{id} label"),
             host: "dev@host".into(),
-            local_path: PathBuf::from("/Users/y/proj"),
-            remote_path: "/home/dev/proj".into(),
-            instance_root: "/home/dev/.yi-agent-projects/x/.yi-agent".into(),
-            binary_version: "0.1.10".into(),
-            remote_arch: "x86_64-unknown-linux-gnu".into(),
+            port: Some(2222),
+            remote_arch: Some("x86_64-unknown-linux-gnu".into()),
+            binary_version: Some("0.1.19".into()),
         }
     }
 
@@ -142,7 +138,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let cfg = load(&dir.path().join("remote.json"));
         assert_eq!(cfg.version, CONFIG_VERSION);
-        assert!(cfg.profiles.is_empty());
+        assert!(cfg.servers.is_empty());
     }
 
     #[test]
@@ -152,7 +148,7 @@ mod tests {
         std::fs::write(&path, "{ not json").unwrap();
         let cfg = load(&path);
         assert!(
-            cfg.profiles.is_empty(),
+            cfg.servers.is_empty(),
             "a corrupt config must not brick the app"
         );
     }
@@ -161,21 +157,76 @@ mod tests {
     fn future_version_is_refused() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("remote.json");
-        std::fs::write(&path, r#"{"version":99,"profiles":[]}"#).unwrap();
+        std::fs::write(&path, r#"{"version":99,"servers":[]}"#).unwrap();
         let cfg = load(&path);
-        assert!(cfg.profiles.is_empty(), "must not guess a future schema");
+        assert!(cfg.servers.is_empty(), "must not guess a future schema");
+    }
+
+    /// v1 文件（`profiles` 而不是 `servers`）必须整体作废：没有迁移路径。
+    #[test]
+    fn a_v1_file_loads_as_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("remote.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"profiles":[{"id":"p","label":"p","host":"h"}]}"#,
+        )
+        .unwrap();
+        assert!(load(&path).servers.is_empty());
     }
 
     #[test]
-    fn round_trip_preserves_profiles() {
+    fn round_trip_preserves_servers() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("remote.json");
         let cfg = RemoteConfig {
             version: CONFIG_VERSION,
-            profiles: vec![profile("proj-foo")],
+            servers: vec![server("prod-gpu")],
         };
         save(&path, &cfg).unwrap();
         assert_eq!(load(&path), cfg);
+    }
+
+    /// 可选字段缺失时反序列化要成立（老文件、手写文件都可能省掉它们）。
+    #[test]
+    fn optional_fields_may_be_absent_on_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("remote.json");
+        std::fs::write(
+            &path,
+            r#"{"version":2,"servers":[{"id":"a","label":"A","host":"dev@h"}]}"#,
+        )
+        .unwrap();
+        let cfg = load(&path);
+        assert_eq!(cfg.servers.len(), 1);
+        assert_eq!(cfg.servers[0].port, None);
+        assert_eq!(cfg.servers[0].remote_arch, None);
+        assert_eq!(cfg.servers[0].binary_version, None);
+    }
+
+    /// `None` 不应被序列化成 `null`：文件要保持精简、且与手写格式一致。
+    #[test]
+    fn absent_optionals_are_skipped_when_serializing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("remote.json");
+        save(
+            &path,
+            &RemoteConfig {
+                version: CONFIG_VERSION,
+                servers: vec![RemoteServer {
+                    id: "a".into(),
+                    label: "A".into(),
+                    host: "dev@h".into(),
+                    port: None,
+                    remote_arch: None,
+                    binary_version: None,
+                }],
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("null"), "{text}");
+        assert!(!text.contains("port"), "{text}");
     }
 
     #[test]
@@ -186,7 +237,7 @@ mod tests {
             &path,
             &RemoteConfig {
                 version: CONFIG_VERSION,
-                profiles: vec![],
+                servers: vec![],
             },
         )
         .unwrap();
@@ -209,15 +260,15 @@ mod tests {
                 s.spawn(move || {
                     let cfg = RemoteConfig {
                         version: CONFIG_VERSION,
-                        profiles: vec![profile(&format!("p{i}"))],
+                        servers: vec![server(&format!("p{i}"))],
                     };
                     save(&path, &cfg).unwrap();
                 });
             }
         });
-        // 只要最终文件能解析出 `profiles` 数组就算没撕裂（最后写的那个赢）。
+        // 只要最终文件能解析出 `servers` 数组就算没撕裂（最后写的那个赢）。
         let cfg = load(&path);
         assert_eq!(cfg.version, CONFIG_VERSION);
-        assert!(cfg.profiles.len() == 1 || cfg.profiles.is_empty());
+        assert!(cfg.servers.len() == 1 || cfg.servers.is_empty());
     }
 }
