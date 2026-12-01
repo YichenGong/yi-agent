@@ -1587,6 +1587,13 @@ pub(crate) struct ResumeSeed {
     pub reasoning_effort: Option<String>,
     /// 启动后立即发送的提示词。
     pub prompt: Option<String>,
+    /// 打开会话时 `promote_pending()` 是否真的升格了一轮崩溃残留。
+    ///
+    /// 升格会把那一轮从 `.partial.json` 搬进主库并**清掉 partial**，于是随后
+    /// `load_for_replay()` 看到的 `pending_turn` 恒为 false。中断标记不能再只靠
+    /// `pending_turn`（否则升格成功反而把标记吞掉，逻辑是反的）；这个 bool 就是
+    /// 「上一轮曾中断」的单据。
+    pub promoted_partial: bool,
     /// 已打开的 store（持有跨进程锁）。
     pub store: crate::session_store::TuiSessionStore,
 }
@@ -1620,7 +1627,7 @@ fn run_resume(cli: Cli, spec: Option<String>, last: bool, prompt: Option<String>
     }
 
     // OpenError 区分「被占用」与「不存在」：前者提示 fork，后者提示 threads。
-    let session = open_resumed_session(&workdir, &thread_id)?;
+    let (session, promoted_partial) = open_resumed_session(&workdir, &thread_id)?;
     let seed = session.load_seed_with_meta()?;
 
     run_agent_with_seed(
@@ -1631,6 +1638,7 @@ fn run_resume(cli: Cli, spec: Option<String>, last: bool, prompt: Option<String>
             model_ref: seed.model_ref,
             reasoning_effort: seed.reasoning_effort,
             prompt,
+            promoted_partial,
             store: session,
         }),
     )
@@ -1673,7 +1681,7 @@ fn run_fork(cli: Cli, spec: String, prompt: Option<String>) -> Result<()> {
     let new_id = format!("thread-{}", uuid::Uuid::new_v4());
     let created = store.fork_thread(&source, &new_id)?;
 
-    let session = open_resumed_session(&workdir, &created)?;
+    let (session, promoted_partial) = open_resumed_session(&workdir, &created)?;
     let seed = session.load_seed_with_meta()?;
 
     run_agent_with_seed(
@@ -1684,6 +1692,7 @@ fn run_fork(cli: Cli, spec: String, prompt: Option<String>) -> Result<()> {
             model_ref: seed.model_ref,
             reasoning_effort: seed.reasoning_effort,
             prompt,
+            promoted_partial,
             store: session,
         }),
     )
@@ -1699,16 +1708,24 @@ fn run_fork(cli: Cli, spec: String, prompt: Option<String>) -> Result<()> {
 /// 唯一的持久副本，不 append 就返回的话，用户下一条消息的 turn-start
 /// checkpoint 会原子覆盖同一文件，该轮 items 永久丢失（而 session 上下文
 /// 仍「记得」它们，造成 item 与上下文不一致）。
+///
+/// 返回的 bool 是「确实升格了一轮」——调用方拿它当「上一轮已中断」的单据。
+/// 升格成功会清掉 partial，因此回放侧的 `pending_turn` 反而恒为 false；标记
+/// 只能靠这个返回值，不能靠 `pending_turn`。
 fn open_resumed_session(
     workdir: &std::path::Path,
     thread_id: &str,
-) -> Result<crate::session_store::TuiSessionStore> {
+) -> Result<(crate::session_store::TuiSessionStore, bool)> {
     let session = crate::session_store::TuiSessionStore::open(workdir, thread_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if let Err(e) = session.promote_pending() {
-        eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
-    }
-    Ok(session)
+    let promoted = match session.promote_pending() {
+        Ok(promoted) => promoted,
+        Err(e) => {
+            eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
+            false
+        }
+    };
+    Ok((session, promoted))
 }
 
 /// 退出 TUI 后该怎么接上这场对话。
@@ -2210,15 +2227,11 @@ fn run_headless(
     // Headless is a production host too: bind the live source so a settings save
     // that lands mid-run reaches the next safe point instead of the next process.
     let (config, settings_binding) = config::load_lenient_with_binding(&cli)?;
-    // 与 TUI 同一条解析链：先让 `models.json` 的默认条目补上 provider/model/key，
-    // 再判断是否可发起对话。只拿裸配置判定会把「模型只在清单里」的机器误判成
-    // 未配置——那是设置页配好模型、却没设任何环境变量的常见状态。
     let catalog = yi_agent_runtime::models::load_catalog();
-    let config = yi_agent_runtime::models::resolve_effective(&config, &catalog, None);
-    if let Some(line) = unconfigured_guidance(yi_agent_runtime::models::is_usable(&config)) {
-        eprintln!("{line}");
-        std::process::exit(1);
-    }
+    // 先按清单默认解析一次；若随后在 resume 中恢复出会话级模型 / effort，会再
+    // 解析一次（见下方 `resolve_resumed_session_overrides`）。「能不能发起对话」
+    // 的判定因此放到恢复之后，否则一台只有会话覆盖能用的机器会被误判。
+    let mut config = yi_agent_runtime::models::resolve_effective(&config, &catalog, None);
 
     // Resolve prompt: explicit stdin flag > no prompt arg > prompt arg
     let prompt_text = match (from_stdin, prompt) {
@@ -2245,15 +2258,22 @@ fn run_headless(
     // Built **before** the runtime attach, because the runtime root is this
     // conversation's container: attaching needs the conversation's stable key, and
     // a second, process-keyed root would be a parent no turn was ever opened for.
-    let session_store = match resume.as_deref() {
+    //
+    // resume 的会话 id 先解析出来：随后要读它的 meta 来恢复模型 / effort，
+    // 而 `build_provider` 与工具装配都在那之后。硬编码 `resolve_effective(None)`
+    // 会让 `run --resume` 静默回落到清单默认，与交互式 `resume` 分叉。
+    let resume_thread_id = match resume.as_deref() {
         Some(spec) => {
             let store = yi_agent_app_server::thread_store::ThreadStore::new(&config.workdir);
-            let id = resume::resolve_thread_id(&store, spec)?;
-            Some(
-                crate::session_store::TuiSessionStore::open(&config.workdir, &id)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            )
+            Some(resume::resolve_thread_id(&store, spec)?)
         }
+        None => None,
+    };
+    let session_store = match resume_thread_id.as_deref() {
+        Some(id) => Some(
+            crate::session_store::TuiSessionStore::open(&config.workdir, id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        ),
         None => {
             let model = config.model.clone();
             match crate::session_store::TuiSessionStore::create_new(
@@ -2276,6 +2296,46 @@ fn run_headless(
     let conversation_key = session_store
         .as_ref()
         .map(|store| store.thread_id().to_string());
+
+    // 恢复会话级模型 / effort：与 TUI 的 `run_resume` 走**同一套**解析优先级
+    // （显式 `--model` / 整包注入压过历史，历史条目已删则回落默认）。
+    // 先升格崩溃残留的 partial，再读种子——顺序与 TUI 的 `open_resumed_session`
+    // 一致，`load_seed_with_meta` 才能看到完整历史。
+    let mut seed_messages = Vec::new();
+    let mut seed_usage = None;
+    if let Some(store) = session_store.as_ref()
+        && resume.is_some()
+    {
+        if let Err(e) = store.promote_pending() {
+            eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
+        }
+        let seed = store.load_seed_with_meta()?;
+        seed_messages = seed.messages;
+        seed_usage = seed.usage;
+        // 只有恢复出真实的会话覆盖时才重解析一次：否则保留上面那次
+        // `resolve_effective(None)` 的结果，避免重复调用。
+        if seed.model_ref.is_some() || seed.reasoning_effort.is_some() {
+            let (resolved, _, restored_effort) = resolve_resumed_session_overrides(
+                &config,
+                &catalog,
+                cli.model.is_some(),
+                seed.model_ref.as_deref(),
+                seed.reasoning_effort.as_deref(),
+            );
+            config = resolved;
+            // headless 没有 `LiveRebuild`，恢复的 effort 只能落进
+            // `config.reasoning_effort`（TUI 走 `session_effort_override`）。
+            // 它是**本进程一次性**的配置，没有后续读回，因此不会像 TUI 那样
+            // 把旧覆盖误当成条目默认；`/effort default` 在 headless 里也不存在。
+            if let Some(effort) = restored_effort {
+                config.reasoning_effort = Some(effort);
+            }
+        }
+    }
+    if let Some(line) = unconfigured_guidance(yi_agent_runtime::models::is_usable(&config)) {
+        eprintln!("{line}");
+        std::process::exit(1);
+    }
 
     let headless_runtime = if subagents {
         let runtime = attach_headless_runtime(&cli, &config, conversation_key.as_deref())?;
@@ -2339,21 +2399,8 @@ fn run_headless(
     );
     let mcp = setup.mcp;
 
-    // resume 的种子：先升格崩溃残留的轮次，再读转录。顺序固定——反过来会
-    // 读到未合流的旧状态。升格失败只记日志：`load` 自己也会合流 partial，
-    // 消息不会丢，升格的意义是让磁盘也收尾。
-    let mut seed_messages = Vec::new();
-    let mut seed_usage = None;
-    if let Some(store) = &session_store
-        && resume.is_some()
-    {
-        if let Err(e) = store.promote_pending() {
-            eprintln!("[yi-agent] 未能升格未收尾的轮次: {e}");
-        }
-        let (messages, usage) = store.load_seed()?;
-        seed_messages = messages;
-        seed_usage = usage;
-    }
+    // resume 的种子已在解析模型 / effort 时提前读过（见上）：升格崩溃残留后
+    // `load_seed_with_meta` 一并带回 messages 与 usage。这里不再重复打开。
 
     let rt = tokio::runtime::Runtime::new()?;
     let exit_code = rt.block_on(async move {
@@ -3076,17 +3123,20 @@ fn run_tui_agent(
                 Some(seed) => {
                     // 回放要用落盘的 items，不是种进 session 的 messages：
                     // 前者是用户可见的条目，后者是发给 provider 的转录。
+                    //
+                    // 「上一轮曾中断」的判定与修正都收在 `resume_cells` 里：
+                    // 升格成功会清掉 partial，`pending_turn` 因此恒为 false，光靠
+                    // 它崩溃轮的标记反而会消失。
                     let cells = seed
                         .store
                         .load_for_replay()
                         .map(|loaded| {
-                            let mut cells = crate::tui::replay::items_to_cells(&loaded.items);
-                            if loaded.pending_turn {
-                                cells.push(crate::tui::cell::HistoryCell::Separator {
-                                    label: Some("上一轮已中断".into()),
-                                });
-                            }
-                            cells
+                            let mut items = loaded.items;
+                            crate::tui::replay::resume_cells(
+                                &mut items,
+                                seed.promoted_partial,
+                                loaded.pending_turn,
+                            )
                         })
                         .unwrap_or_else(|e| {
                             // 回放失败不阻断：上下文仍是对的，只是屏幕空着。
@@ -4445,7 +4495,12 @@ mod tests {
             )
             .unwrap();
 
-        let reopened = open_resumed_session(dir.path(), &id).unwrap();
+        let (reopened, promoted) = open_resumed_session(dir.path(), &id).unwrap();
+        assert!(
+            promoted,
+            "本次打开确实升格了一轮——回放的中断标记只能靠这个 bool，\
+             因为升格会清掉 partial 使 pending_turn 恒为 false"
+        );
         let loaded = reopened.load_for_replay().unwrap();
         assert!(
             !loaded.pending_turn,

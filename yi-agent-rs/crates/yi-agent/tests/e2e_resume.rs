@@ -11,21 +11,32 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// 起一个只会回固定 SSE 的服务器，返回它的 base URL。
 ///
 /// 用固定端口递增而不是让内核分配：`yi-agent` 是子进程，通过环境变量拿地址，
 /// 拿不到内核分配的端口号就得再做一次进程间通信。
 fn start_fake_anthropic() -> String {
+    start_fake_anthropic_with_bodies(Arc::new(Mutex::new(Vec::new())))
+}
+
+/// 同 [`start_fake_anthropic`]，但把每个请求的 body 记进共享槽位。
+///
+/// 请求体里的顶层 `model` 是唯一能证明「恢复的会话模型真的发出去了」的证据：
+/// meta 只记录过去，而 `resolve_effective` 的回落同样会改写 meta 之外的路径。
+fn start_fake_anthropic_with_bodies(bodies: Arc<Mutex<Vec<String>>>) -> String {
     static NEXT_PORT: AtomicU16 = AtomicU16::new(47_100);
     for _ in 0..50 {
         let port = NEXT_PORT.fetch_add(1, Ordering::SeqCst);
         let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
             continue;
         };
+        let bodies = Arc::clone(&bodies);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
+                let bodies = Arc::clone(&bodies);
                 std::thread::spawn(move || {
                     // 读完请求头与 body：不回完就读会让客户端看到 reset。
                     let mut reader = BufReader::new(stream.try_clone().expect("clone"));
@@ -42,6 +53,9 @@ fn start_fake_anthropic() -> String {
                     if content_length > 0 {
                         let mut body = vec![0u8; content_length];
                         let _ = reader.read_exact(&mut body);
+                        if let Ok(text) = std::str::from_utf8(&body) {
+                            bodies.lock().unwrap().push(text.to_string());
+                        }
                     }
 
                     let body = "event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
@@ -66,17 +80,48 @@ fn start_fake_anthropic() -> String {
 }
 
 fn run_in(dir: &Path, api_url: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_yi-agent"))
-        .args(args)
+    run_with_env(dir, api_url, args, &[])
+}
+
+/// 同 [`run_in`]，额外控制是否注入模型参数。
+///
+/// 注入了模型（`YI_AGENT_MODEL` 等）时 `model_injected` 为真，按契约它会压过
+/// 会话保存的 `model_ref`——那是**用户当次显式选择优先**，不是缺陷。要验证
+/// 「resume 恢复会话模型」，必须跑在没有注入、只靠 `models.json` 的真实形态下。
+fn run_with_env(
+    dir: &Path,
+    api_url: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yi-agent"));
+    cmd.args(args)
         .current_dir(dir)
         // 隔离实例根：否则会读到开发机 ~/.yi-agent 里的真实配置与 relay。
         .env("YI_AGENT_HOME", dir.join("home"))
         .env("YI_AGENT_PROVIDER", "anthropic")
         .env("YI_AGENT_MODEL", "claude-test")
         .env("MODEL_API_URL", api_url)
-        .env("MODEL_API_KEY", "sk-test")
-        .output()
-        .expect("run yi-agent")
+        .env("MODEL_API_KEY", "sk-test");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("run yi-agent")
+}
+
+/// 运行时不带任何模型注入的变体：模型的来源只可能是 `models.json`。
+fn run_catalog_only(dir: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yi-agent"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env("YI_AGENT_HOME", dir.join("home"))
+        // 显式清空：父进程可能带着这些变量，残留一个就会把测试变成「注入压过
+        // 会话覆盖」的分支，从而测不到恢复逻辑。
+        .env("YI_AGENT_PROVIDER", "")
+        .env("YI_AGENT_MODEL", "")
+        .env("MODEL_API_URL", "")
+        .env("MODEL_API_KEY", "");
+    cmd.output().expect("run yi-agent")
 }
 
 fn threads_dir(dir: &Path) -> PathBuf {
@@ -253,4 +298,90 @@ fn ambiguous_prefix_is_rejected() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("歧义"), "应提示前缀有歧义，实际: {stderr}");
     }
+}
+
+/// `run --resume` 必须恢复会话里保存的模型，而不是静默回落到清单默认。
+///
+/// 交互式 `resume` 早就恢复了 `meta.model_ref`；headless 入口原先只调
+/// `resolve_effective(None)` 并读裸 `load_seed`，于是同一会话在两个入口下换了
+/// 模型——自动化续跑会悄悄改变成本与回答风格，且没有任何提示。
+///
+/// 用「无注入、只有 `models.json`」的形态跑：注入会按契约压过会话覆盖，那是
+/// 用户当次显式选择优先，测不到恢复。判据看**真正发出的请求体**顶层 `model`，
+/// 因为 meta 是历史记录，回落同样能改写它。
+#[test]
+fn run_resume_restores_the_sessions_saved_model() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let api = start_fake_anthropic_with_bodies(Arc::clone(&bodies));
+
+    // 清单里放两个模型：默认 `DefaultModel`，另有一个 `SavedModel` 作会话覆盖。
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".yi-agent")).unwrap();
+    std::fs::write(
+        home.join(".yi-agent").join("models.json"),
+        serde_json::json!({
+            "default_model": "DefaultModel",
+            "models": [
+                {
+                    "name": "DefaultModel",
+                    "provider": "anthropic",
+                    "api_url": api,
+                    "model": "default-model",
+                    "api_key": "sk-test"
+                },
+                {
+                    "name": "SavedModel",
+                    "provider": "anthropic",
+                    "api_url": api,
+                    "model": "saved-model",
+                    "api_key": "sk-test"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert!(
+        run_catalog_only(dir.path(), &["run", "第一轮"])
+            .status
+            .success(),
+        "首轮必须成功"
+    );
+    let id = only_thread_id(dir.path());
+
+    // 模拟用户在 TUI 里 `/model SavedModel`：只写会话覆盖，不动消息。
+    let store = yi_agent_app_server::thread_store::ThreadStore::new(dir.path());
+    store
+        .set_model(&id, Some("SavedModel"), "saved-model")
+        .unwrap();
+
+    // 只看第二轮之后的请求：首轮当然用的是清单默认。
+    let before = bodies.lock().unwrap().len();
+    assert!(
+        run_catalog_only(dir.path(), &["run", "--resume", &id, "第二轮"])
+            .status
+            .success(),
+        "resume 必须成功"
+    );
+
+    let meta = store.load(&id).unwrap().expect("thread still exists").meta;
+    assert_eq!(
+        meta.model_ref.as_deref(),
+        Some("SavedModel"),
+        "恢复后仍应保留会话覆盖"
+    );
+
+    let resumed: Vec<String> = bodies.lock().unwrap()[before..].to_vec();
+    assert!(
+        resumed.iter().any(|body| body.contains("\"saved-model\"")),
+        "resume 必须把会话保存的模型 `saved-model` 发给 provider，实际请求体: {resumed:?}"
+    );
+    assert!(
+        !resumed
+            .iter()
+            .any(|body| body.contains("\"default-model\"")),
+        "resume 不得回落到清单默认 `default-model`，实际请求体: {resumed:?}"
+    );
 }

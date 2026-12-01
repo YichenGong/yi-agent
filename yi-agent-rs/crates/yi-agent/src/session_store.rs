@@ -256,7 +256,8 @@ impl TuiSessionStore {
         )
     }
 
-    /// 载入可种进新 `Session` 的转录。
+    /// 载入可种进新 `Session` 的转录，并带上恢复所需的会话元信息
+    /// （`model_ref` / `reasoning_effort`）。
     ///
     /// 用 `forkable_messages` 截断，而不是整份 messages：会话末尾若停在
     /// 「assistant 发了 tool_use 但 tool_result 还没回来」的半轮，整份种子
@@ -264,17 +265,12 @@ impl TuiSessionStore {
     /// 同一函数 fork 也在用，两处共享一条截断规则。
     ///
     /// 返回的 `SeedUsage` 让 auto-compact 在 resume 后的首轮即生效，
-    /// 不必等到第一次真实测量。
-    pub fn load_seed(&self) -> std::io::Result<(Vec<Message>, Option<SeedUsage>)> {
-        let seed = self.load_seed_with_meta()?;
-        Ok((seed.messages, seed.usage))
-    }
-
-    /// [`Self::load_seed`] 加上恢复所需的会话元信息（`model_ref` / `reasoning_effort`）。
+    /// 不必等到第一次真实测量。转录、用量与元信息取自**同一次**
+    /// `ThreadStore::load`：分开读会多走一趟 SQLite，两次读之间会话还可能被
+    /// 另一进程改动。
     ///
-    /// 与 `load_seed` 共用同一次 `ThreadStore::load`：分开读会多走一趟 SQLite，
-    /// 两次读之间会话还可能被另一进程改动。返回的转录与用量口径不变，只是把
-    /// 元信息一并带回，供 resume 侧按优先级还原。
+    /// TUI 的 `run_resume` / `run_fork` 与 headless `run --resume` 共用这一个
+    /// 入口——任何一处绕过它去读裸转录，都会让该入口静默丢掉会话级模型 / effort。
     pub fn load_seed_with_meta(&self) -> std::io::Result<SeedWithMeta> {
         let loaded = self
             .store
@@ -640,7 +636,7 @@ mod tests {
         ];
         store.append_turn(&[], &messages, None, None).unwrap();
 
-        let (seed, _) = store.load_seed().unwrap();
+        let seed = store.load_seed_with_meta().unwrap().messages;
         // 末尾那条孤立 tool_use 必须被丢掉：带着它发下一轮请求，API 会 400
         // （tool_use 没有配对的 tool_result）。
         assert_eq!(
@@ -679,8 +675,11 @@ mod tests {
             )
             .unwrap();
 
-        let (_messages, usage) = store.load_seed().unwrap();
-        let usage = usage.expect("seed must carry usage");
+        let usage = store
+            .load_seed_with_meta()
+            .unwrap()
+            .usage
+            .expect("seed must carry usage");
         assert_eq!(usage.prompt_total_tokens, 1000);
         assert_eq!(usage.output_tokens, 40);
     }
@@ -712,9 +711,13 @@ mod tests {
             )
             .unwrap();
 
-        let (_messages, usage) = store.load_seed().unwrap();
         assert_eq!(
-            usage.expect("seed must carry usage").prompt_total_tokens,
+            store
+                .load_seed_with_meta()
+                .unwrap()
+                .usage
+                .expect("seed must carry usage")
+                .prompt_total_tokens,
             100,
             "旧日志没有派生字段时必须回退 input_tokens"
         );
@@ -780,8 +783,8 @@ mod tests {
         let loaded = store.load_for_replay().unwrap();
         assert_eq!(loaded.items.len(), 1, "回放要的是 items，不是 messages");
         assert!(!loaded.pending_turn);
-        // 与 load_seed 互不干扰：种子侧照样能读到同一份 messages。
-        assert!(store.load_seed().is_ok());
+        // 与 load_seed_with_meta 互不干扰：种子侧照样能读到同一份 messages。
+        assert!(store.load_seed_with_meta().is_ok());
     }
 
     #[test]
