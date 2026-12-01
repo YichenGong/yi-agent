@@ -10,10 +10,6 @@
 //! （`board_outcome_for(..., switch_on: false, ...)` → `UnavailableReason::Disabled`）。
 //! 大量测试注入 `Arc::new(|| false)` 来走那条路，验证「用户明确关掉时绝不连
 //! socket」的契约。把闭包换成常量会删掉这条防线。
-//!
-//! 注意与 [`crate::side_gate`] 的差异：side 的开关仍要求 `build_kind == "dev"`，
-//! 所以它必须保留注入来在 lib 测试里走「开」；看板不再有该要求，注入只服务于
-//! 显式关闭态。
 
 use std::sync::Arc;
 
