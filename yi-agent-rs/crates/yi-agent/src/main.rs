@@ -2226,11 +2226,13 @@ fn run_headless(
     let _ = prepare_environment();
     // Headless is a production host too: bind the live source so a settings save
     // that lands mid-run reaches the next safe point instead of the next process.
+    // 保留未解析的 `raw_config`：resume 若恢复出会话模型覆盖，必须从 `raw_config`
+    // 重新解析，而不是在已填入默认条目的 `config` 上二次解析——否则默认条目的
+    // `context_length` / `compact_threshold` / `model_max_images` 会泄漏给未声明
+    // 这些字段的会话模型。
     let (config, settings_binding) = config::load_lenient_with_binding(&cli)?;
+    let raw_config = config.clone();
     let catalog = yi_agent_runtime::models::load_catalog();
-    // 先按清单默认解析一次；若随后在 resume 中恢复出会话级模型 / effort，会再
-    // 解析一次（见下方 `resolve_resumed_session_overrides`）。「能不能发起对话」
-    // 的判定因此放到恢复之后，否则一台只有会话覆盖能用的机器会被误判。
     let mut config = yi_agent_runtime::models::resolve_effective(&config, &catalog, None);
 
     // Resolve prompt: explicit stdin flag > no prompt arg > prompt arg
@@ -2312,11 +2314,11 @@ fn run_headless(
         let seed = store.load_seed_with_meta()?;
         seed_messages = seed.messages;
         seed_usage = seed.usage;
-        // 只有恢复出真实的会话覆盖时才重解析一次：否则保留上面那次
-        // `resolve_effective(None)` 的结果，避免重复调用。
+        // 只有恢复出真实的会话覆盖时才从 `raw_config` 重解析：避免把默认条目
+        // 的 `context_length` / `model_max_images` 泄漏给未声明这些字段的会话模型。
         if seed.model_ref.is_some() || seed.reasoning_effort.is_some() {
             let (resolved, _, restored_effort) = resolve_resumed_session_overrides(
-                &config,
+                &raw_config,
                 &catalog,
                 cli.model.is_some(),
                 seed.model_ref.as_deref(),
@@ -3131,9 +3133,8 @@ fn run_tui_agent(
                         .store
                         .load_for_replay()
                         .map(|loaded| {
-                            let mut items = loaded.items;
                             crate::tui::replay::resume_cells(
-                                &mut items,
+                                &loaded.items,
                                 seed.promoted_partial,
                                 loaded.pending_turn,
                             )

@@ -725,10 +725,8 @@ mod tests {
 
     /// `/model` 与 `/effort` 落盘后，重开会话必须能读回同一对元信息。
     ///
-    /// 用 `load_seed_with_meta`（而非 `load_seed`）取元信息：后者仍只回转录与
-    /// 用量，二者共享同一次 `ThreadStore::load`。这条测试同时钉住「不伪造输入
-    /// 时间戳」的反面——写入的是 `model_ref` / `reasoning_effort`，不是
-    /// `last_input_at`。
+    /// 同时钉住「不伪造输入时间戳」的反面——写入的是 `model_ref` / `reasoning_effort`，
+    /// 而不是 `last_input_at`。
     #[test]
     fn set_model_and_reasoning_effort_round_trip_through_load_seed_with_meta() {
         let dir = tempfile::TempDir::new().unwrap();

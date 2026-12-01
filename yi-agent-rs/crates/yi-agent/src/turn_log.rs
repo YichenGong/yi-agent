@@ -69,9 +69,28 @@ impl TurnLog {
         let Some(t) = self.translator.as_mut() else {
             return;
         };
+        let is_cancelled = matches!(event, yi_agent_core::AgentEvent::Cancelled);
         for notification in t.on_event(event) {
             match notification {
-                Notification::ItemCompleted { item, .. } => self.items.push(item),
+                Notification::ItemCompleted { mut item, .. } => {
+                    // `Translator::finish_turn` 在 `Cancelled` 时会把仍打开的工具
+                    // 统一收尾成 `ToolStatus::Failed` 且 `result: None`（`finalize_open_tools`），
+                    // 让桌面端不留下永远转圈的卡片；但在 TUI 回放里，取消轮被直接
+                    // `append_turn` 进主库（不走 `.partial.json`），若原样落成 `Failed`，
+                    // resume 会把它渲染成红色失败卡 + `(无输出)`，与实时路径不符。
+                    //
+                    // 只在**这一条 `AgentEvent::Cancelled`** 触发的收尾通知里把它们
+                    // 改回 `ToolStatus::Running`：早先在本轮已经结束的 `ToolTimeout` /
+                    // `ToolExit` 早已在各自事件时推送过 `ItemCompleted`，绝不会被误伤。
+                    if is_cancelled
+                        && let Item::ToolCall { status, result, .. } = &mut item
+                        && *status == yi_agent_app_server::protocol::ToolStatus::Failed
+                        && result.is_none()
+                    {
+                        *status = yi_agent_app_server::protocol::ToolStatus::Running;
+                    }
+                    self.items.push(item);
+                }
                 Notification::TokenUsage {
                     model,
                     input_tokens,
@@ -226,9 +245,24 @@ mod tests {
     }
 
     #[test]
-    fn finish_keeps_closed_items_on_cancelled_turn() {
+    fn finish_marks_cancelled_open_tool_as_running_without_touching_earlier_failures() {
         let mut log = log_with_translator();
         log.begin_turn();
+        // 先来一个在本轮中正常失败（无输出）的工具调用，之后再来一个被 Ctrl+C
+        // 中断的开放工具：只有被 `Cancelled` 收尾的后者应该落为 `Running`，
+        // 早已失败的前者必须保持 `Failed`。
+        log.feed(yi_agent_core::AgentEvent::ToolCall {
+            id: "call-0".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"command": "false"}),
+        });
+        log.feed(yi_agent_core::AgentEvent::ToolResult {
+            id: "call-0".into(),
+            result: yi_agent_core::ToolResult {
+                content: Vec::new(),
+                is_error: true,
+            },
+        });
         log.feed(yi_agent_core::AgentEvent::AssistantText(
             "已输出一半".into(),
         ));
@@ -242,17 +276,33 @@ mod tests {
         let (items, _, _) = log.finish("跑命令", true).unwrap();
         assert_eq!(
             items.len(),
-            3,
-            "UserMessage + AgentMessage + 已关闭的 ToolCall"
+            4,
+            "UserMessage + 失败的 ToolCall + AgentMessage + 被取消的 ToolCall"
         );
-        assert!(matches!(&items[1], Item::AgentMessage { text, .. } if text == "已输出一半"));
-        assert!(matches!(
-            &items[2],
-            Item::ToolCall {
-                status: yi_agent_app_server::protocol::ToolStatus::Failed,
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                &items[1],
+                Item::ToolCall {
+                    call_id,
+                    status: yi_agent_app_server::protocol::ToolStatus::Failed,
+                    ..
+                } if call_id == "call-0"
+            ),
+            "本轮早先已经失败的工具调用不得被 Cancelled 误改成 Running"
+        );
+        assert!(matches!(&items[2], Item::AgentMessage { text, .. } if text == "已输出一半"));
+        assert!(
+            matches!(
+                &items[3],
+                Item::ToolCall {
+                    call_id,
+                    status: yi_agent_app_server::protocol::ToolStatus::Running,
+                    result: None,
+                    ..
+                } if call_id == "call-1"
+            ),
+            "被 Cancelled 收尾的开放工具必须落为 Running，回放时渲染成「中断」而非红色失败卡"
+        );
     }
 
     #[test]
