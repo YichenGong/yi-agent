@@ -191,6 +191,16 @@ impl TuiSessionStore {
         Ok(())
     }
 
+    /// 记录一次用户输入时间戳，使 `--last` / `threads` 与桌面端按 `sort_key()` 同口径排序。
+    ///
+    /// `touch` 只推进 `updated_at`，而改标题/改配置同样会刷新它；把「最近一次真实
+    /// 输入」单独记进 `last_input_at`，`ThreadMeta::sort_key()` 才会优先它，后台
+    /// 元信息刷新就抢不走「最近会话」。失败由调用方记日志，不阻断对话。
+    pub fn mark_input(&self) -> std::io::Result<()> {
+        let _ = self.store.mark_input(&self.thread_id)?;
+        Ok(())
+    }
+
     /// `/clear`：删对话记录 + 清 partial + 递增 `content_epoch`。
     ///
     /// 复用既有 `truncate`——它同时做前两件事，注释里写明了这就是 `/clear`
@@ -802,6 +812,25 @@ mod tests {
         assert!(
             !store.has_resumable_content().unwrap(),
             "/clear 之后恢复出来是空的，不该提示 resume"
+        );
+    }
+
+    #[test]
+    fn mark_input_advances_last_input_at_in_meta() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TuiSessionStore::create_new(
+            dir.path(),
+            "m",
+            ThreadMode::Normal,
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            true,
+        )
+        .unwrap();
+        assert_eq!(store.load_for_test().unwrap().meta.last_input_at, 0);
+        store.mark_input().unwrap();
+        assert!(
+            store.load_for_test().unwrap().meta.last_input_at > 0,
+            "写入输入时间后 --last / threads 才能按 sort_key() 选中这条会话"
         );
     }
 

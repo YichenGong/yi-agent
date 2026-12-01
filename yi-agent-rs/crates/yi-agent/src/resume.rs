@@ -66,7 +66,9 @@ pub fn pick_last(store: &ThreadStore, workdir: &Path) -> Option<ThreadMeta> {
         .canonicalize()
         .unwrap_or_else(|_| workdir.to_path_buf());
     let mut all = store.list().ok()?;
-    all.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+    // 与桌面端同口径：`sort_key()` 优先「最近一次真实输入」，避免后台改标题/改配置
+    // 刷新 `updated_at` 的旧会话抢走 `--last`。
+    all.sort_by_key(|m| std::cmp::Reverse(m.sort_key()));
     all.into_iter().find(|m| {
         // 损坏重建出来的老会话 cwd 是空串，按「与当前目录相同」处理：
         // 它本来就只能属于当前工作区（meta 就在这里的 `.yi-agent/threads` 下）。
@@ -258,6 +260,54 @@ mod tests {
         assert!(
             pick_last(&store, &cwd).is_none(),
             "别的目录的会话不该被 --last 选中"
+        );
+    }
+
+    #[test]
+    fn pick_last_prefers_last_input_at_over_newer_metadata_updated_at() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let store = ThreadStore::new(&cwd);
+
+        let mut active = ThreadMeta {
+            thread_id: "thread-active".into(),
+            cwd: cwd_str.clone(),
+            model: "m".into(),
+            created_at: 10,
+            updated_at: 20,
+            title: None,
+            permission_mode: yi_agent_app_server::thread_store::ThreadMode::Normal,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: None,
+            reasoning_effort: None,
+            tag: None,
+            preserve_thinking: true,
+            extra_roots: Vec::new(),
+            role: None,
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 500,
+            forked_from: None,
+            sandbox_baseline: None,
+        };
+        store.create(&active).unwrap();
+
+        // 另一条旧会话后来改了配置/标题导致 updated_at 更大，但 last_input_at 更旧。
+        active.thread_id = "thread-renamed-old".into();
+        active.updated_at = 999;
+        active.last_input_at = 100;
+        store.create(&active).unwrap();
+
+        let picked = pick_last(&store, &cwd).expect("must pick one");
+        assert_eq!(
+            picked.thread_id, "thread-active",
+            "--last 必须按 sort_key() 选中最近真实输入的会话"
         );
     }
 }

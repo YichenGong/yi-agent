@@ -1574,15 +1574,19 @@ fn run_threads(cli: &Cli) -> Result<()> {
         println!("当前目录没有会话");
         return Ok(());
     }
-    all.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
-    println!("{:<44}  {:<26}  更新时间", "ID", "标题");
+    // 与 `resume::pick_last` 同口径：排序与展示时间都用 `sort_key()`，否则列表首行
+    // 与 `--last` 选中的会话可能不是同一条，且时间列看起来与顺序相反。
+    all.sort_by_key(|m| std::cmp::Reverse(m.sort_key()));
+    println!("{:<44}  {:<26}  最近活动", "ID", "标题");
     for m in all {
+        // 先取排序键再移动 `title`：`sort_key()` 借用 `m`，之后部分移动会冲突。
+        let activity = m.sort_key();
         let title = m.title.unwrap_or_else(|| "(untitled)".to_string());
         println!(
             "{:<44}  {:<26}  {}",
             m.thread_id,
             title.chars().take(26).collect::<String>(),
-            crate::resume::format_millis_local(m.updated_at)
+            crate::resume::format_millis_local(activity)
         );
     }
     Ok(())
@@ -2332,6 +2336,11 @@ fn run_headless(
                 }
                 if let Err(e) = store.touch(&prompt_for_log) {
                     eprintln!("[yi-agent] 更新 meta 失败: {e}");
+                }
+                // 与 `touch` 同级：`sort_key()` 优先 `last_input_at`，不写它
+                // `--last` / `threads` 就看不到这轮真实输入。
+                if let Err(e) = store.mark_input() {
+                    eprintln!("[yi-agent] 更新输入时间失败: {e}");
                 }
             }
         }
@@ -3712,6 +3721,10 @@ fn run_tui_agent(
                         }
                         if let Err(e) = store.touch(&prompt_for_log) {
                             eprintln!("[yi-agent] 更新 meta 失败: {e}");
+                        }
+                        // 同 headless：`sort_key()` 优先 `last_input_at`。
+                        if let Err(e) = store.mark_input() {
+                            eprintln!("[yi-agent] 更新输入时间失败: {e}");
                         }
                     }
                 }
