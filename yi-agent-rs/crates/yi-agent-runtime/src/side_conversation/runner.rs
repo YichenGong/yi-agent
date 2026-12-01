@@ -264,7 +264,7 @@ impl SideConversationRunner {
             if snapshot.is_empty() {
                 return Err(SideError::new(
                     SideErrorReason::ParentNotStarted,
-                    "父会话还没有可继承的历史",
+                    super::PARENT_NOT_STARTED_MESSAGE,
                 ));
             }
             // Guarantee the fixed policy + boundary suffix even when no cached
@@ -280,17 +280,18 @@ impl SideConversationRunner {
                 "旁支没有可用的继承模型",
             ));
         }
-        // The snapshot copy is trimmed here, once, on the history that only this
-        // side owns, so the parent's handle is never touched. `snapshot_for_side`
-        // drops a trailing unanswered user turn / tool round-trip and sanitizes
-        // media, which keeps strict role alternation for the first side question.
-        // The boundary itself is in the system prompt (added via the config above),
-        // not in this transcript.
+        // The snapshot is prepared here, once, on the history that only this side
+        // owns, so the parent's handle is never touched. `snapshot_for_side` keeps
+        // every completed tool round-trip and trailing parent turn, sanitizes
+        // media, and — when the tail is `Role::User` or `Role::Tool` — appends the
+        // `SIDE_SNAPSHOT_HANDOFF` assistant bridge so the first `Role::User` side
+        // question alternates roles on the wire. The boundary itself is in the
+        // system prompt (added via the config above), not in this transcript.
         let side_snapshot = yi_agent_core::snapshot_for_side(&Session::from_messages(snapshot))
             .map_err(|_| {
                 SideError::new(
                     SideErrorReason::ParentNotStarted,
-                    "父会话还没有可继承的历史",
+                    super::PARENT_NOT_STARTED_MESSAGE,
                 )
             })?;
         let mut session = Session::new();

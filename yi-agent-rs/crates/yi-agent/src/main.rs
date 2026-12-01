@@ -2718,7 +2718,7 @@ fn seed_session_usage(
 ///
 /// 发布器在 TUI 启动**之前**就发布一次来源,而这时的历史可能是 resume 带进来
 /// 的。如果只发布一个空 `Session`,用户一进 TUI 就敲 `/side`（driver 还没走到
-/// 首帧的 `publish_side_source`）会得到「父会话还没有可继承的历史」——明明刚
+/// 首帧的 `publish_side_source`）会得到「当前对话还没有内容，请先发送一条消息后再使用旁支」——明明刚
 /// resume 了一整个会话。传真实 `Arc` 让这条窗口消失,而不是靠「用户不会那么快」。
 fn side_source_snapshot_with_session(
     agent_config: &yi_agent_core::AgentConfig,
@@ -3943,7 +3943,7 @@ mod tests {
     /// 启动时发布的旁支来源必须携带 resume 进来的真实历史。
     ///
     /// 这里用空 `Session` 会打开一个竞态窗口:driver 走到首帧 `publish_side_source`
-    /// 之前，用户一进 TUI 敲 `/side` 就会收到「父会话还没有可继承的历史」，
+    /// 之前，用户一进 TUI 敲 `/side` 就会收到「当前对话还没有内容，请先发送一条消息后再使用旁支」，
     /// 而屏幕上明明有一整段 resume 的历史。测试直接读发布器抓到的快照。
     #[tokio::test]
     async fn startup_side_source_carries_the_resumed_history() {

@@ -180,7 +180,7 @@ impl SideSourcePublisher {
                 if messages.is_empty() {
                     return Err(SideError::new(
                         SideErrorReason::ParentNotStarted,
-                        "父会话还没有可继承的安全历史",
+                        super::PARENT_NOT_STARTED_MESSAGE,
                     ));
                 }
                 messages
@@ -375,6 +375,10 @@ mod tests {
             error.reason,
             SideErrorReason::ParentNotStarted,
             "an empty safe history must fail before a turn is accepted"
+        );
+        assert_eq!(
+            error.message,
+            crate::side_conversation::PARENT_NOT_STARTED_MESSAGE
         );
     }
 

@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use super::test_support::{CapturingProvider, mock_provider, source_with_history};
 use super::{
-    EffectiveSideSource, SideError, SideErrorReason, SideSourcePublisher, map_budget_error,
+    EffectiveSideSource, SideConversationRunner, SideError, SideErrorReason, SideSourcePublisher,
+    map_budget_error,
 };
 use crate::bootstrap::{resolve_side_config, resolve_side_prompt};
 use futures::StreamExt;
@@ -130,10 +131,59 @@ async fn side_with_empty_history_never_calls_the_provider() {
     // The snapshot itself refuses: an empty safe history is not a side.
     let error = publisher.snapshot().await.unwrap_err();
     assert_eq!(error.reason, SideErrorReason::ParentNotStarted);
+    assert_eq!(error.message, super::PARENT_NOT_STARTED_MESSAGE);
     assert_eq!(
         provider.call_count(),
         0,
         "an empty side must never reach the provider"
+    );
+}
+
+/// Mid-tool-call: the parent has already completed `t1` (paired result) and is
+/// running `t2` with no result yet. Opening a side must succeed, inherit the
+/// completed round-trip verbatim, and close the tail with the handoff bridge so
+/// the first side question alternates roles.
+#[tokio::test]
+async fn side_opens_mid_tool_call_and_inherits_completed_tool_result() {
+    let provider = Arc::new(CapturingProvider::new("旁支回答"));
+    let mut source = super::test_support::source_with_empty_history();
+    source.provider = provider;
+    source.session.lock().unwrap().replace_messages(vec![
+        yi_agent_core::Message::user("帮我查一下配置"),
+        yi_agent_core::Message::assistant(vec![yi_agent_core::ContentBlock::ToolUse {
+            id: "t1".into(),
+            name: "read".into(),
+            input: serde_json::json!({ "path": "Cargo.toml" }),
+        }]),
+        yi_agent_core::Message::tool_results(vec![yi_agent_core::ContentBlock::ToolResult {
+            tool_use_id: "t1".into(),
+            content: vec![yi_agent_core::ContentBlock::Text("version = 1".into())],
+            is_error: false,
+        }]),
+        // In-flight second tool call with no result yet.
+        yi_agent_core::Message::assistant(vec![yi_agent_core::ContentBlock::ToolUse {
+            id: "t2".into(),
+            name: "read".into(),
+            input: serde_json::json!({ "path": "README.md" }),
+        }]),
+    ]);
+
+    let publisher = SideSourcePublisher::new(source);
+    let captured = publisher
+        .snapshot()
+        .await
+        .expect("mid-tool snapshot must succeed");
+    let runner = SideConversationRunner::new("s-mid-tool".into(), captured)
+        .expect("runner must accept mid-tool snapshot");
+
+    let snap = runner.session_snapshot();
+    assert_eq!(snap.len(), 4);
+    assert_eq!(snap[2].role, yi_agent_core::Role::Tool);
+    assert_eq!(
+        snap[3],
+        yi_agent_core::Message::assistant(vec![yi_agent_core::ContentBlock::Text(
+            yi_agent_core::SIDE_SNAPSHOT_HANDOFF.into()
+        )])
     );
 }
 

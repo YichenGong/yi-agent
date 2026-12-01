@@ -110,9 +110,11 @@ pub(crate) fn sanitize_side_blocks(blocks: &mut [ContentBlock]) {
 
 /// Safe, provider-valid copy of the parent history for a side conversation.
 ///
-/// The UI never renders these inherited messages. `messages` ends on a
-/// `Role::Assistant` message so appending the first side question keeps strict
-/// user/assistant alternation.
+/// The UI never renders these inherited messages. `messages` always ends on a
+/// `Role::Assistant` message without `tool_use`, so the snapshot tail alternates
+/// cleanly with the first `Role::User` side question (any pre-existing interior
+/// adjacency in the parent session, such as a mid-turn interjection after a tool
+/// result, is inherited verbatim).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideContextSnapshot {
     pub messages: Vec<Message>,
@@ -125,23 +127,49 @@ pub enum SideContextError {
     EmptyHistory,
 }
 
-/// Copy the parent's safe history, sanitized and trimmed so it can be followed
-/// by a single `Role::User` side question.
+/// Minimal assistant bridge appended to the side snapshot copy whenever the
+/// forkable parent history does not already end on a clean `Role::Assistant`
+/// message (i.e. `Role::User`, `Role::Tool`, `Role::System`, or defensively
+/// `None`).
 ///
-/// No boundary message is appended here: the boundary now lives at the end of
-/// the system prompt (see [`SIDE_BOUNDARY`]). The snapshot must end on a message
-/// that maps to an Anthropic `assistant` turn so the first `Role::User` side
-/// question links on with strict role alternation. Two shapes have to go:
+/// `Role::User` and `Role::Tool` both serialize as `"user"` on the Anthropic
+/// wire, so without an assistant bridge the first `Role::User` side question
+/// would create two consecutive `"user"` turns at the tail; `Role::System` is
+/// lifted out of the message list into the top-level `system` field by the
+/// Anthropic adapter, which would expose the preceding message as the wire tail.
+/// This message lives only inside the side's private `Session`: it never touches
+/// the parent session and never renders as a UI bubble.
+pub const SIDE_SNAPSHOT_HANDOFF: &str = "已同步主对话截至此刻的上下文，请提出你的旁问。";
+
+/// Copy the parent's safe history, sanitized, so it can be followed by a single
+/// `Role::User` side question.
 ///
-/// - A trailing `Role::User` is an unanswered parent question — pushed after it,
-///   the first side question would make two consecutive user turns.
-/// - A trailing `Role::Tool` round-trip's result also maps to a `user` turn (see
-///   `yi_agent_llm`'s `role_label`: `Role::User | Role::Tool => "user"`), so it
-///   creates the same collision. Removing the result alone would leave an
-///   assistant `tool_use` with no result, which the provider rejects, so the
-///   whole round-trip (result plus its `tool_use`) is removed together.
+/// No boundary message is appended here: the boundary lives at the end of the
+/// system prompt (see [`SIDE_BOUNDARY`]). Everything `forkable_messages` returns
+/// is kept — completed tool round-trips and a trailing `Role::User` included —
+/// and only the in-flight unpaired `tool_use` is dropped by that prefix
+/// (prefix validity assumes the parent agent writes each completed tool-result
+/// batch as a whole).
 ///
-/// If nothing is left after trimming, there is no safe history to inherit.
+/// The snapshot still has to end on a `Role::Assistant` turn so its tail
+/// alternates with the first side question (pre-existing interior adjacency in
+/// the parent, such as a mid-turn interjection `[Tool, User]`, is inherited
+/// verbatim rather than rewritten):
+///
+/// - A trailing `Role::User` or `Role::Tool` maps to `"user"` on the Anthropic
+///   wire (see `yi_agent_llm`'s `role_label`) and would collide with the first
+///   side question.
+/// - A trailing `Role::System` is lifted out of the message list by the
+///   Anthropic adapter into the top-level `system` field, exposing the preceding
+///   message as the last wire turn. No host produces a `Role::System` message in
+///   a `Session` today, but `Message::system` + `Session::push` are public, so
+///   the guard bridges it too.
+///
+/// Rather than deleting inherited history, append [`SIDE_SNAPSHOT_HANDOFF`] to
+/// the copy. The guard is an exhaustive `match` over the tail role so a future
+/// `Role` variant forces a decision here at compile time.
+///
+/// Only an empty forkable prefix has no safe history to inherit.
 pub fn snapshot_for_side(session: &Session) -> Result<SideContextSnapshot, SideContextError> {
     let mut messages = forkable_messages(session);
     if messages.is_empty() {
@@ -151,48 +179,31 @@ pub fn snapshot_for_side(session: &Session) -> Result<SideContextSnapshot, SideC
     for message in &mut messages {
         sanitize_side_blocks(&mut message.content);
     }
-    trim_to_clean_assistant_tail(&mut messages);
-    if messages.is_empty() {
-        return Err(SideContextError::EmptyHistory);
+    // Exhaustive on purpose: a new `Role` variant has to decide here whether the
+    // snapshot tail is provider-valid as-is, instead of silently inheriting a
+    // tail that collides with the first side question.
+    let needs_bridge = match messages.last().map(|m| m.role) {
+        // A clean assistant tail is already what the first `Role::User` question
+        // needs to link onto; `forkable_messages` guarantees it has no `tool_use`.
+        Some(Role::Assistant) => false,
+        // `Role::User` and `Role::Tool` map to `"user"` on the Anthropic wire, so
+        // they collide with the first side question. `Role::System` is lifted out
+        // of the message list into the top-level `system` field by the Anthropic
+        // adapter, exposing the preceding turn as the wire tail (no host pushes
+        // `Role::System` into a `Session` today, but `Message::system` +
+        // `Session::push` are public).
+        Some(Role::User | Role::Tool | Role::System) => true,
+        // Defensive fallback: the empty check above makes `None` unreachable,
+        // and returning `true` keeps the "ends on assistant" invariant total even
+        // if that early return is ever refactored.
+        None => true,
+    };
+    if needs_bridge {
+        messages.push(Message::assistant(vec![ContentBlock::Text(
+            SIDE_SNAPSHOT_HANDOFF.to_owned(),
+        )]));
     }
     Ok(SideContextSnapshot { messages })
-}
-
-/// Remove trailing turns that would collide with the first side question.
-///
-/// Leaves the snapshot ending on a `Role::Assistant` message that carries no
-/// dangling `tool_use`. Each iteration removes one complete trailing round-trip:
-///
-/// 1. Pop a trailing `Role::User` (unanswered question) or `Role::Tool` (its
-///    result maps to a `user` turn) message.
-/// 2. If the message now on top is an `assistant` carrying `tool_use`, its
-///    paired result just went away, so pop it too — a result-less `tool_use` is
-///    rejected by the provider.
-///
-/// A snapshot whose only content is a tool round-trip collapses to nothing.
-fn trim_to_clean_assistant_tail(messages: &mut Vec<Message>) {
-    loop {
-        match messages.last() {
-            Some(last) if last.role == Role::User || last.role == Role::Tool => {
-                messages.pop();
-            }
-            Some(last) if last.role == Role::Assistant && has_tool_use(last) => {
-                // The result(s) for this assistant turn were just popped; drop the
-                // now-unpaired `tool_use` so the tail never carries an orphan.
-                messages.pop();
-            }
-            _ => break,
-        }
-    }
-}
-
-/// Whether a message carries any `tool_use` block (and so needs a following
-/// `tool_result` to stay provider-valid).
-fn has_tool_use(message: &Message) -> bool {
-    message
-        .content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
 }
 
 /// Parent system prompt with the read-only side policy appended.
@@ -262,11 +273,12 @@ mod tests {
         assert!(prompt.contains("回到主会话明确提交"), "got: {prompt}");
     }
 
-    /// A parent that CURRENTLY has an in-flight tool call (assistant tool_use
-    /// with no tool_result yet) is not valid history to inherit: the forkable
-    /// prefix drops the unpaired assistant, leaving nothing.
+    /// When the parent is running its very first tool call, `forkable_messages`
+    /// drops only that unpaired `tool_use`. The user prompt survives and a
+    /// handoff assistant message is appended so the first side question keeps
+    /// strict role alternation.
     #[test]
-    fn side_snapshot_rejects_in_flight_tool_call_only_history() {
+    fn side_snapshot_truncates_in_flight_tool_call_and_keeps_first_user() {
         let parent = vec![
             Message::user("检查文件"),
             Message::assistant(vec![tool_use("t1")]),
@@ -274,9 +286,13 @@ mod tests {
         let session = Session::from_messages(parent.clone());
         let before = serde_json::to_vec(&parent).unwrap();
 
+        let side = snapshot_for_side(&session).expect("first user prompt must survive");
+
+        assert_eq!(side.messages.len(), 2);
+        assert_eq!(side.messages[0], parent[0]);
         assert_eq!(
-            snapshot_for_side(&session),
-            Err(SideContextError::EmptyHistory)
+            side.messages[1],
+            Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
         );
         // The parent is untouched: same messages, same serialized bytes.
         assert_eq!(session.messages(), parent.as_slice());
@@ -284,10 +300,10 @@ mod tests {
     }
 
     /// A fully paired tool round-trip is safe history. With a trailing user turn
-    /// the snapshot keeps the paired prefix verbatim and drops only that last
-    /// unanswered `Role::User`.
+    /// the snapshot keeps every inherited message verbatim and appends the
+    /// handoff assistant bridge so the first side question alternates.
     #[test]
-    fn side_snapshot_keeps_paired_prefix_and_drops_trailing_user() {
+    fn side_snapshot_keeps_paired_prefix_and_trailing_user_with_handoff() {
         let parent = vec![
             Message::user("检查图片并读文件"),
             Message::assistant(vec![
@@ -310,9 +326,14 @@ mod tests {
 
         let side = snapshot_for_side(&session).unwrap();
 
-        // Everything but the trailing unanswered user turn survives byte-identical.
-        assert_eq!(side.messages.len(), parent.len() - 1);
-        assert_eq!(side.messages.as_slice(), &parent[..parent.len() - 1]);
+        // Every inherited message survives byte-identical; the handoff bridge
+        // closes the trailing unanswered user turn.
+        assert_eq!(side.messages.len(), parent.len() + 1);
+        assert_eq!(side.messages.as_slice()[..parent.len()], parent[..]);
+        assert_eq!(
+            side.messages.last().unwrap(),
+            &Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
+        );
         assert_eq!(side.messages.last().unwrap().role, Role::Assistant);
         assert_eq!(serde_json::to_vec(&parent).unwrap(), before);
     }
@@ -333,8 +354,8 @@ mod tests {
     }
 
     /// All three credential shapes must survive verbatim: a rewritten token
-    /// breaks provider replay. The trailing unanswered user turn is dropped, so
-    /// "继续" is not part of the snapshot.
+    /// breaks provider replay. The trailing user turn survives too, and a handoff
+    /// assistant bridge is appended so the first side question alternates.
     #[test]
     fn side_snapshot_preserves_thinking_credentials_verbatim() {
         let thinking = vec![
@@ -357,19 +378,26 @@ mod tests {
         let mut parent = thinking.clone();
         parent.push(Message::user("继续"));
 
-        let side = snapshot_for_side(&Session::from_messages(parent)).unwrap();
+        let side = snapshot_for_side(&Session::from_messages(parent.clone())).unwrap();
 
-        assert_eq!(side.messages.len(), thinking.len());
+        // The thinking credentials AND the trailing user turn survive verbatim.
+        assert_eq!(side.messages.len(), thinking.len() + 2);
         for (snapshot_message, parent_message) in side.messages.iter().zip(&thinking) {
             assert_eq!(snapshot_message, parent_message);
         }
+        assert_eq!(side.messages[thinking.len()], parent[thinking.len()]);
+        assert_eq!(side.messages.last().unwrap().role, Role::Assistant);
+        assert_eq!(
+            side.messages.last().unwrap(),
+            &Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
+        );
     }
 
     /// A URL is not conversation content: handing it to the provider lets it be
     /// fetched implicitly, which is exactly the external read a side must never
-    /// perform. The parent's own copy must stay byte-identical. (The parent ends
-    /// on an assistant message so the user turn with the URL survives the
-    /// trailing-user trim.)
+    /// perform. The parent's own copy must stay byte-identical. The parent here
+    /// ends on an assistant message, so the user turn with the URL survives
+    /// verbatim and no handoff bridge is appended.
     #[test]
     fn side_snapshot_never_exports_url_media_or_mutates_parent() {
         let parent = Session::from_messages(vec![
@@ -402,8 +430,8 @@ mod tests {
 
     /// The same rule applies inside a paired tool result, while bytes the parent
     /// already embedded stay usable for the model. The round-trip is followed by
-    /// an assistant answer so it stays internal (a *trailing* round-trip would be
-    /// trimmed, see `snapshot_drops_trailing_tool_round_trip`).
+    /// an assistant answer so it stays internal (a *trailing* round-trip is kept
+    /// and bridged, see `snapshot_keeps_trailing_completed_tool_round_trip_with_handoff`).
     #[test]
     fn side_snapshot_sanitizes_nested_media_and_keeps_embedded_bytes() {
         let parent = Session::from_messages(vec![
@@ -453,7 +481,8 @@ mod tests {
             Err(SideContextError::EmptyHistory)
         );
 
-        // Trimming the only (unpaired) message leaves nothing to inherit.
+        // The orphan `tool_use` is dropped by `forkable_messages`, leaving an
+        // empty prefix.
         let session = Session::from_messages(vec![Message::assistant(vec![tool_use("t1")])]);
         assert_eq!(
             snapshot_for_side(&session),
@@ -581,8 +610,14 @@ mod tests {
         session.push(Message::user("in-flight parent question"));
 
         let snap = snapshot_for_side(&session).expect("snapshot");
-        assert_eq!(snap.messages.len(), 2);
-        assert_eq!(snap.messages.last().unwrap().role, Role::Assistant);
+        // The unanswered parent question survives; only the handoff bridge is added.
+        assert_eq!(snap.messages.len(), 4);
+        assert_eq!(snap.messages[2], Message::user("in-flight parent question"));
+        assert_ne!(snap.messages.last().unwrap().role, Role::User);
+        assert_eq!(
+            snap.messages.last().unwrap(),
+            &Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
+        );
 
         // 模拟首问入栈：不应出现连续两条 Role::User
         let mut with_question = snap.messages.clone();
@@ -605,57 +640,71 @@ mod tests {
         assert_eq!(again.system_prompt, cfg.system_prompt);
     }
 
-    /// A trailing tool round-trip must be removed as a unit: its result maps to a
-    /// `user` turn (colliding with the first side question), and leaving the
-    /// `tool_use` without that result would be rejected by the provider. The
-    /// snapshot falls back to the clean assistant answer before the round-trip.
+    /// Mid-turn during a second tool call: the in-flight `t2` is dropped by
+    /// `forkable_messages`, the completed `t1` round-trip stays intact, and a
+    /// handoff assistant message closes the tail so the side question alternates.
     #[test]
-    fn snapshot_drops_trailing_tool_round_trip() {
+    fn snapshot_keeps_completed_tool_round_trips_before_in_flight_call() {
         let parent = vec![
             Message::user("read the file"),
-            Message::assistant(vec![ContentBlock::Text("sure".into())]),
+            Message::assistant(vec![tool_use("t1")]),
+            Message::tool_results(vec![tool_result("t1")]),
+            Message::assistant(vec![tool_use("t2")]),
+        ];
+
+        let side = snapshot_for_side(&Session::from_messages(parent.clone())).unwrap();
+
+        assert_eq!(side.messages.len(), 4);
+        assert_eq!(&side.messages[..3], &parent[..3]);
+        assert_eq!(
+            side.messages[3],
+            Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
+        );
+    }
+
+    /// A completed tool round-trip at the tail (model thinking on the tool
+    /// result) is kept verbatim and followed by the handoff assistant message.
+    #[test]
+    fn snapshot_keeps_trailing_completed_tool_round_trip_with_handoff() {
+        let parent = vec![
             Message::user("now check it"),
             Message::assistant(vec![tool_use("t1")]),
             Message::tool_results(vec![tool_result("t1")]),
         ];
 
-        let side = snapshot_for_side(&Session::from_messages(parent)).unwrap();
+        let side = snapshot_for_side(&Session::from_messages(parent.clone())).unwrap();
 
+        assert_eq!(side.messages.len(), 4);
+        assert_eq!(&side.messages[..3], &parent[..3]);
         assert_eq!(
-            side.messages.len(),
-            2,
-            "round-trip (and its prompt) trimmed"
+            side.messages[3],
+            Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
+        );
+    }
+
+    /// `Role::System` is not reachable from any production host, but
+    /// `Message::system` + `Session::push` are public, so the "snapshot always
+    /// ends on an assistant message" invariant has to hold for this shape too:
+    /// the handoff bridge is appended after the system tail.
+    #[test]
+    fn snapshot_bridges_a_system_tail_so_the_invariant_holds() {
+        let parent = vec![Message::user("q1"), Message::system("late system note")];
+
+        let side = snapshot_for_side(&Session::from_messages(parent.clone())).unwrap();
+
+        assert_eq!(side.messages.len(), 3);
+        assert_eq!(&side.messages[..2], &parent[..2]);
+        assert_eq!(
+            side.messages.last().unwrap(),
+            &Message::assistant(vec![ContentBlock::Text(SIDE_SNAPSHOT_HANDOFF.into())])
         );
         assert_eq!(side.messages.last().unwrap().role, Role::Assistant);
-        assert!(
-            !has_tool_use(side.messages.last().unwrap()),
-            "the tail must not carry an orphaned tool_use"
-        );
-        assert_eq!(
-            side.messages[1],
-            Message::assistant(vec![ContentBlock::Text("sure".into())])
-        );
     }
 
-    /// A snapshot made only of a tool round-trip has nothing safe to inherit once
-    /// the round-trip is trimmed: an orphaned `tool_use` is not valid history.
-    #[test]
-    fn snapshot_tool_only_history_is_empty() {
-        let session = Session::from_messages(vec![
-            Message::assistant(vec![tool_use("t1")]),
-            Message::tool_results(vec![tool_result("t1")]),
-        ]);
-
-        assert_eq!(
-            snapshot_for_side(&session),
-            Err(SideContextError::EmptyHistory)
-        );
-    }
-
-    /// The whole point of the trim: once the snapshot is followed by the first
-    /// side question, the sequence of roles the provider actually sees (via the
-    /// Anthropic mapping `User | Tool -> "user"`, `Assistant -> "assistant"`) must
-    /// never repeat a role back to back. Mirrors
+    /// Once the snapshot is followed by the first side question, the sequence of
+    /// roles the provider actually sees (via the Anthropic mapping
+    /// `User | Tool -> "user"`, `Assistant -> "assistant"`) must never repeat a
+    /// role back to back. Mirrors
     /// `crates/yi-agent-llm/src/anthropic/types.rs::role_label`.
     #[test]
     fn snapshot_alternation_survives_anthropic_mapping() {
@@ -686,6 +735,21 @@ mod tests {
                 Message::user("q2"),
                 Message::assistant(vec![tool_use("t1")]),
                 Message::tool_results(vec![tool_result("t1")]),
+            ],
+            // First turn only: a single user prompt.
+            vec![Message::user("q1")],
+            // First tool call still in flight.
+            vec![
+                Message::user("q1"),
+                Message::assistant(vec![tool_use("t1")]),
+            ],
+            // Mid-way through several tool rounds: an earlier completed round
+            // stays, the second call is still in flight.
+            vec![
+                Message::user("q1"),
+                Message::assistant(vec![tool_use("t1")]),
+                Message::tool_results(vec![tool_result("t1")]),
+                Message::assistant(vec![tool_use("t2")]),
             ],
         ];
 

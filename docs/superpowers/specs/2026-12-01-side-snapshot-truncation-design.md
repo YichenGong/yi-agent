@@ -48,7 +48,7 @@
      - 若已为 `Role::Assistant`（且因为经过 `forkable_messages`，末尾不可能携带未配对 `tool_use`），原样保留，不追加桥接消息。
 5. **不变量保证**：
    - `snapshot_for_side` 成功返回的 `messages` 必定非空，且最后一条必定是无 `tool_use` 的 `Role::Assistant`。
-   - 随后旁支第一问（`Role::User`）追加进来后，经 Anthropic `role_label`（`User | Tool => "user"`, `Assistant => "assistant"`）映射，相邻两条消息永远不会出现连续 `"user"`，也不会出现孤立 `tool_use`。
+   - 随后旁支第一问（`Role::User`）追加进来后，经 Anthropic `role_label`（`User | Tool => "user"`, `Assistant => "assistant"`）映射，相邻两条消息永远不会出现连续 `"user"`，也不会出现孤立 `tool_use`。（该保证只覆盖快照尾部与第一问之间：若主会话内部因中途插话已存在 `[Tool, User]` 相邻（wire 层 `[user, user]`），这一既有形态原样继承——主会话今天本身就是这么发给 provider 的，桥接不负责修复它，也不改变它。）
    - 经 OpenAI Chat Completions / Responses 转换同样合法：若快照原本停在 `Role::Tool`（已配对的 `tool_result`），追加纯文本 `Role::Assistant` 结束该工具回合，再接 `Role::User` 旁问完全符合协议要求。
    - 删除不再使用的 `trim_to_clean_assistant_tail` 与 `has_tool_use`（如无其他调用方）。
 
