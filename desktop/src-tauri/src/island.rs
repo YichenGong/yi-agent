@@ -17,10 +17,22 @@ pub const ISLAND_WINDOW: &str = "dynamic-island";
 const INITIAL_WIDTH: f64 = 220.0;
 const INITIAL_HEIGHT: f64 = 32.0;
 
+/// 槽位字段缺省值。老版本前端推来的模型没有 `slot`，那时还没引入远端环境，
+/// 一律按本机处理——与 `bridge.rs` 的 `ProfileKey::Local.as_str()` 同一口径。
+fn default_local_slot() -> String {
+    "local".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandFinished {
     #[serde(rename = "threadId")]
     pub thread_id: String,
+    /// 这条会话属于哪个环境（`local` 或远端服务器 id）。
+    ///
+    /// 同一个 `threadId` 可能在不同槽位上同时存在（两台机器各自的 `threads.db`
+    /// 互不知情），所以只凭 id 无法定位「该切到哪个环境再打开它」。
+    #[serde(default = "default_local_slot")]
+    pub slot: String,
     pub title: String,
     pub outcome: String,
     #[serde(rename = "completedAt")]
@@ -31,6 +43,9 @@ pub struct IslandFinished {
 pub struct IslandRunning {
     #[serde(rename = "threadId")]
     pub thread_id: String,
+    /// 见 [`IslandFinished::slot`]。
+    #[serde(default = "default_local_slot")]
+    pub slot: String,
     pub title: String,
 }
 
@@ -39,6 +54,9 @@ pub struct IslandRunning {
 pub struct IslandAwaiting {
     #[serde(rename = "threadId")]
     pub thread_id: String,
+    /// 见 [`IslandFinished::slot`]。
+    #[serde(default = "default_local_slot")]
+    pub slot: String,
     pub title: String,
     #[serde(rename = "awaitingSince")]
     pub awaiting_since: i64,
@@ -342,30 +360,37 @@ pub fn island_report<R: tauri::Runtime>(
 pub fn island_open_thread<R: tauri::Runtime>(
     webview: tauri::WebviewWindow<R>,
     thread_id: String,
+    // 缺省 `local`：老版本浮窗不带这个参数，行为保持不变。
+    slot: Option<String>,
 ) -> Result<(), String> {
     use tauri::{Emitter, EventTarget, Manager};
 
     require_caller(&webview, ISLAND_WINDOW)?;
     let app = webview.app_handle().clone();
+    let slot = slot.unwrap_or_else(default_local_slot);
 
     // 先确认这条会话真的在浮窗当前看到的模型里。不校验的话，浮窗可以请求
     // 打开任意 thread_id（设计文档 §7.1「权限收口点」）。
+    //
+    // 必须连 `slot` 一起校验：只比 id 的话，`local` 上存在 `t1` 就会让
+    // 「切到远端 gpu-1 再打开 t1」通过，而那里根本没有这条会话。
     let known = app
         .try_state::<IslandSnapshot>()
-        .map(|snapshot| snapshot.contains(&thread_id))
+        .map(|snapshot| snapshot.contains(&slot, &thread_id))
         .unwrap_or(false);
     if !known {
-        return Err(format!("unknown thread {thread_id}"));
+        return Err(format!("unknown thread {thread_id} in slot `{slot}`"));
     }
 
-    // 转发给主窗口执行。主窗口负责 selectThread、markRead、前置窗口 ——
-    // 这些副作用只有它知道该怎么做（设计文档 §3.2）。
+    // 转发给主窗口执行。主窗口负责（必要时先切槽位再）selectThread、markRead、
+    // 前置窗口 —— 这些副作用只有它知道该怎么做（设计文档 §3.2）。
+    // 载荷带 `slot`：主窗口据此决定开之前要不要先切环境。
     app.emit_to(
         EventTarget::AnyLabel {
             label: crate::window::MAIN_WINDOW.to_string(),
         },
         "island://open-thread",
-        thread_id,
+        serde_json::json!({ "slot": slot, "threadId": thread_id }),
     )
     .map_err(|e| e.to_string())?;
 
@@ -531,13 +556,27 @@ impl IslandSnapshot {
         }
     }
 
-    pub fn contains(&self, thread_id: &str) -> bool {
+    /// 这条 `(slot, thread_id)` 是否出现在浮窗当前看到的模型里。
+    ///
+    /// 两段必须同时匹配：`thread_id` 只在它所属的槽位里唯一，跨槽位同名是常态
+    /// （两台机器的 `threads.db` 互不知情）。只比 id 会让「切到别的环境再打开」
+    /// 通过校验，随后在那边开出一个不存在的会话。
+    pub fn contains(&self, slot: &str, thread_id: &str) -> bool {
         let Ok(guard) = self.0.lock() else {
             return false;
         };
-        guard.running.iter().any(|r| r.thread_id == thread_id)
-            || guard.awaiting.iter().any(|a| a.thread_id == thread_id)
-            || guard.finished.iter().any(|f| f.thread_id == thread_id)
+        guard
+            .running
+            .iter()
+            .any(|r| r.slot == slot && r.thread_id == thread_id)
+            || guard
+                .awaiting
+                .iter()
+                .any(|a| a.slot == slot && a.thread_id == thread_id)
+            || guard
+                .finished
+                .iter()
+                .any(|f| f.slot == slot && f.thread_id == thread_id)
     }
 }
 
@@ -560,6 +599,7 @@ mod tests {
         snapshot.record(&IslandModel {
             awaiting: vec![IslandAwaiting {
                 thread_id: "p1".into(),
+                slot: "local".into(),
                 title: "P".into(),
                 awaiting_since: 1000,
             }],
@@ -568,7 +608,7 @@ mod tests {
             finished_overflow: 0,
         });
         assert!(
-            snapshot.contains("p1"),
+            snapshot.contains("local", "p1"),
             "an awaiting thread is in the model the window shows, so it must pass the gate"
         );
     }
@@ -580,6 +620,7 @@ mod tests {
         snapshot.record(&IslandModel {
             awaiting: vec![IslandAwaiting {
                 thread_id: "p1".into(),
+                slot: "local".into(),
                 title: "P".into(),
                 awaiting_since: 1000,
             }],
@@ -587,7 +628,7 @@ mod tests {
             finished: vec![],
             finished_overflow: 0,
         });
-        assert!(!snapshot.contains("other"));
+        assert!(!snapshot.contains("local", "other"));
     }
 
     /// 浮窗加载后主动拉取：返回的必须是最新记录的那一版，而不是空模型。
@@ -598,6 +639,7 @@ mod tests {
             awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "a".into(),
+                slot: "local".into(),
                 title: "A".into(),
             }],
             finished: vec![],
@@ -663,6 +705,7 @@ mod tests {
                 awaiting: vec![],
                 running: vec![IslandRunning {
                     thread_id: "a".into(),
+                    slot: "local".into(),
                     title: "A".into(),
                 }],
                 finished: vec![],
@@ -707,6 +750,7 @@ mod tests {
         let model = IslandModel {
             awaiting: vec![IslandAwaiting {
                 thread_id: "a".into(),
+                slot: "local".into(),
                 title: "A".into(),
                 awaiting_since: 1000,
             }],
@@ -746,6 +790,7 @@ mod tests {
             awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "a".into(),
+                slot: "local".into(),
                 title: "A".into(),
             }],
             finished: vec![],
@@ -849,16 +894,18 @@ mod tests {
     #[test]
     fn the_snapshot_only_knows_threads_it_was_given() {
         let snapshot = IslandSnapshot::new();
-        assert!(!snapshot.contains("t1"));
+        assert!(!snapshot.contains("local", "t1"));
 
         snapshot.record(&IslandModel {
             awaiting: vec![],
             running: vec![IslandRunning {
                 thread_id: "t1".into(),
+                slot: "local".into(),
                 title: "A".into(),
             }],
             finished: vec![IslandFinished {
                 thread_id: "t2".into(),
+                slot: "local".into(),
                 title: "B".into(),
                 outcome: "done".into(),
                 completed_at: 0,
@@ -866,9 +913,15 @@ mod tests {
             finished_overflow: 0,
         });
 
-        assert!(snapshot.contains("t1"), "a running row must be openable");
-        assert!(snapshot.contains("t2"), "a finished row must be openable");
-        assert!(!snapshot.contains("t3"));
+        assert!(
+            snapshot.contains("local", "t1"),
+            "a running row must be openable"
+        );
+        assert!(
+            snapshot.contains("local", "t2"),
+            "a finished row must be openable"
+        );
+        assert!(!snapshot.contains("local", "t3"));
 
         // 模型换掉后旧 id 失效：点的应该是「现在看到的」那一条。
         snapshot.record(&IslandModel {
@@ -877,7 +930,68 @@ mod tests {
             finished: vec![],
             finished_overflow: 0,
         });
-        assert!(!snapshot.contains("t1"));
+        assert!(!snapshot.contains("local", "t1"));
+    }
+
+    /// 跨槽位：同一个 `threadId` 在两台机器上可能同时存在（各自的 `threads.db`
+    /// 互不知情），所以归属判定必须带上 `slot`。只比 id 的话，「浮窗看到的是
+    /// gpu-1 上的 t1」会让主窗口在 `local` 上打开一条根本不存在的会话。
+    #[test]
+    fn the_snapshot_distinguishes_same_thread_id_across_slots() {
+        let snapshot = IslandSnapshot::new();
+        snapshot.record(&IslandModel {
+            awaiting: vec![],
+            running: vec![IslandRunning {
+                thread_id: "t1".into(),
+                slot: "gpu-1".into(),
+                title: "A".into(),
+            }],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+
+        assert!(
+            snapshot.contains("gpu-1", "t1"),
+            "the exact (slot, thread) pair must pass"
+        );
+        assert!(
+            !snapshot.contains("local", "t1"),
+            "the same id under another slot is a different session and must not pass"
+        );
+    }
+
+    /// 老版本前端推来的模型没有 `slot` 字段；缺省必须读成 `local`，否则整个
+    /// `island_report` 会因缺字段反序列化失败，浮窗变成永远空白。
+    #[test]
+    fn missing_slot_deserializes_as_local() {
+        let json = r#"{
+            "awaiting":[{"threadId":"a","title":"A","awaitingSince":1000}],
+            "running":[{"threadId":"r","title":"R"}],
+            "finished":[{"threadId":"f","title":"F","outcome":"done","completedAt":1}],
+            "finishedOverflow":0
+        }"#;
+        let model: IslandModel = serde_json::from_str(json).expect("must parse");
+        assert_eq!(model.awaiting[0].slot, "local");
+        assert_eq!(model.running[0].slot, "local");
+        assert_eq!(model.finished[0].slot, "local");
+    }
+
+    /// `slot` 必须原样上线：主窗口靠它决定开会话前切到哪个环境。
+    #[test]
+    fn slot_round_trips_through_the_wire_shape() {
+        let model = IslandModel {
+            awaiting: vec![IslandAwaiting {
+                thread_id: "a".into(),
+                slot: "gpu-1".into(),
+                title: "A".into(),
+                awaiting_since: 1000,
+            }],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        };
+        let value = serde_json::to_value(&model).expect("must serialize");
+        assert_eq!(value["awaiting"][0]["slot"], "gpu-1");
     }
 
     #[test]
