@@ -15,6 +15,7 @@
 // 域子模块:每个模块承载一个域,臂体逐字搬移自 `serve()` 的 dispatch。
 pub(crate) mod agent;
 pub(crate) mod flags;
+pub(crate) mod fs;
 pub(crate) mod image;
 pub(crate) mod kanban;
 pub(crate) mod mcp;
@@ -22,7 +23,6 @@ pub(crate) mod model;
 pub(crate) mod onboarding;
 pub(crate) mod pair;
 pub(crate) mod process;
-pub(crate) mod remote;
 pub(crate) mod resident;
 pub(crate) mod side;
 pub(crate) mod skill;
@@ -226,8 +226,8 @@ pub(crate) enum Domain {
     Side,
     /// `agent/*`(子代理列表、轨迹读写、消息、两段式取消)。
     Agent,
-    /// `remote/*`(手机端「本项目清单 + 每项目的 relay session」)。
-    Remote,
+    /// `fs/*`(只读文件系统枚举:`fs/listDir`,供远端槽位浏览服务器目录)。
+    Fs,
     /// 未搬移者:只剩 `initialize` 与未识别前缀(全部域都已搬走)。
     Unknown,
 }
@@ -258,7 +258,7 @@ pub(crate) fn domain_for(method: &str) -> Domain {
         Some("thread") => Domain::Thread,
         Some("side") => Domain::Side,
         Some("agent") => Domain::Agent,
-        Some("remote") => Domain::Remote,
+        Some("fs") => Domain::Fs,
         _ => Domain::Unknown,
     }
 }
@@ -463,20 +463,4 @@ pub(crate) struct AppState<'a> {
     /// 先取消它们,再去收口管理器,否则一个卡在解析里的 `open` 会在管理器已经
     /// 拒绝新旁支之后才把结果写回来。
     pub(crate) side_tasks: &'a mut tokio::task::JoinSet<()>,
-
-    // ---- 远端 SSH 执行(实验开关 `remote_ssh`) ----
-    /// 实例状态根,`remote/relayTargets` 从它下面读 `remote.json` 与
-    /// `remote-status.json`。可注入的理由同 [`AppState::resident_dir`]:手机端
-    /// 清单必须能在测试里读隔离 tempdir,而不是开发者真实的 `~/.yi-agent`。
-    /// 与 `skills_home` 的区别:那个是「像 HOME 的目录」(skill 自己再拼
-    /// `.yi-agent`),这个**就是**实例状态根。
-    pub(crate) remote_dir: &'a Path,
-    /// 本进程自己收到的中继地址**原始串**(含本机的 `?session=`),原样来自启动
-    /// 参数 `--relay`。`remote/relayTargets` 用它为每个项目派生 session。
-    ///
-    /// 必须是原始串而非剥掉 `session` 的 base:桌面侧 `derive_relay` 以「原有
-    /// session」为种子,两边输入不同形就会派生出不同的 session,手机便连到一个
-    /// 没人监听的 channel——两个进程各自的日志都正常,只有手机连不上。
-    /// `None` = 本机没配中继,此时手机根本连不到本机,派生不出 session 是正解。
-    pub(crate) relay_url: Option<&'a str>,
 }

@@ -1372,7 +1372,6 @@ impl Harness {
                 onboarding_preferences_path: index_dir.path().join("preferences.json"),
                 resident_dir: resident_dir.path().to_path_buf(),
                 skills_home: skills_home.path().to_path_buf(),
-                remote_dir: index_dir.path().to_path_buf(),
                 live_side_parents: Some(Arc::clone(&live_side_parents)),
                 // 工厂在 hub 与活父表都就位之后才被调用:桥接必须握住主循环那个
                 // `Broadcaster`,否则定向通知写进一个没人监听的通道。
@@ -3108,9 +3107,6 @@ impl MergedHarness {
                 resident_dir: PathBuf::new(),
                 // 空路径 = 不读真实 home；这些用例不查 skill。
                 skills_home: PathBuf::new(),
-                remote_dir: PathBuf::new(),
-                // 与手工装配的 serve_stdio 用例同一个约束:空 remote_dir +
-                // `None` 会让 serve() 把旁支宿主目录建到当前工作目录。
                 live_side_parents: Some(Arc::clone(&side_live_parents)),
                 side_bridge: Some(build_recorded_bridge(
                     &side_slot,
@@ -3480,6 +3476,8 @@ mod assembly;
 mod compact_blocking;
 #[cfg(test)]
 mod context_read;
+#[cfg(test)]
+mod fs;
 #[cfg(test)]
 mod image;
 mod kanban;

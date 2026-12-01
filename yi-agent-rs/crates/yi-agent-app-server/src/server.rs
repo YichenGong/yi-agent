@@ -350,9 +350,6 @@ pub(crate) struct RuntimeAttachments {
     /// `resident_dir` is: `skill/list` / `skill/read` must be testable without
     /// reading the developer's real `~/.yi-agent/skills`.
     pub(crate) skills_home: PathBuf,
-    /// 实例状态根（`remote.json` / `remote-status.json` 所在目录）。可注入的
-    /// 理由同 `resident_dir`：手机端项目清单必须能在测试里读隔离 tempdir。
-    pub(crate) remote_dir: PathBuf,
     /// 旁支桥接。`None` = 生产路径,由 `serve()` 自建(用本进程的活父表 +
     /// 工作区索引拼出 resolver);测试注入一份带替身 resolver 的实例,于是旁支
     /// RPC 不必依赖真实项目目录,且测试能直接读 `manager().available_sides()`

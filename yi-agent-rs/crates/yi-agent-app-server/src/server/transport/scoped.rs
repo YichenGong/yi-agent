@@ -99,7 +99,6 @@ where
             onboarding_preferences_path: instance_home_dir().join("preferences.json"),
             resident_dir,
             skills_home: skills_home_dir(),
-            remote_dir: instance_home_dir(),
             live_side_parents: None,
             side_bridge: None,
             theme,
@@ -213,7 +212,6 @@ where
             onboarding_preferences_path: instance_home_dir().join("preferences.json"),
             resident_dir,
             skills_home: skills_home_dir(),
-            remote_dir: instance_home_dir(),
             live_side_parents: None,
             side_bridge: None,
             theme,
@@ -471,12 +469,6 @@ where
     // 后 channel 永不关闭,主循环的 `recv()` 拿不到 `None`,优雅退出被拖住。
     drop(inbound_tx);
 
-    // `remote/relayTargets` 需要**原始** relay 串（含本机的 `?session=`）：桌面侧
-    // `derive_relay` 的种子就是「原有 session」，两边输入不同形就派生出不同的
-    // session，手机便会连到一个没人监听的 channel。此处仍持有 `relay_url` 的所有权
-    // （上面只借用了 `as_deref`），故可直接搬过来。
-    let relay_url_for_targets = relay_url;
-
     let result = serve(
         inbound_rx,
         Arc::clone(&hub),
@@ -489,7 +481,6 @@ where
         client_scopes,
         client_initialized,
         stdio_eof_rx.take(),
-        relay_url_for_targets,
         lan_ws_port,
     )
     .await;

@@ -1336,8 +1336,6 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 kanban_gate: &kanban_gate,
                 side_bridge: &side_bridge,
                 side_tasks: &mut side_tasks,
-                remote_dir: &projects,
-                relay_url: None,
                 // 静态装配：这些用例不观察热更新。
                 live_settings: None,
             };
