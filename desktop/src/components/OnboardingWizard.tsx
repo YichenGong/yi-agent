@@ -31,14 +31,26 @@ const DEFAULT_URL = {
  */
 type TestState = "untested" | "testing" | "passed" | "failed";
 
+/**
+ * 「这次配置写给谁」。
+ *
+ * 非空 = 目标是远端服务器：文案必须说清「写的是那台机器的 `~/.yi-agent/models.json`、
+ * 本机密钥不会被复制过去」。否则用户在远端槽位上填一次 key，会以为本机也配好了
+ * （或反过来以为本机的 key 会自动生效），两种误解都以「莫名 401」收场。
+ */
+export type OnboardingTargetServer = { label: string; host: string };
+
 export function OnboardingWizard({
   call,
   reasons = [],
   onDone,
+  targetServer = null,
 }: {
   call?: OnboardingRpc;
   reasons?: string[];
   onDone: (result?: OnboardingOutcome) => void;
+  /** 非空时文案改为「为服务器 <label> (<host>) 配置」，并声明不复制本机密钥。 */
+  targetServer?: OnboardingTargetServer | null;
 }) {
   const [step, setStep] = useState<Step>("welcome");
   const [provider, setProvider] = useState<"anthropic" | "openai">("openai");
@@ -123,7 +135,9 @@ export function OnboardingWizard({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-panel">
       <div className="w-[32rem] rounded-lg border border-line bg-panel p-6 text-fg">
         <div className="flex items-center justify-between">
-          <h1 className="text-lg font-medium">欢迎使用 Yi-Agent</h1>
+          <h1 className="text-lg font-medium">
+            {targetServer ? `为服务器 ${targetServer.label} 配置模型` : "欢迎使用 Yi-Agent"}
+          </h1>
           <button
             type="button"
             onClick={() => void dismiss()}
@@ -135,9 +149,24 @@ export function OnboardingWizard({
 
         {step === "welcome" && (
           <div className="mt-4">
-            <p className="text-sm text-fg-muted">
-              配置一个模型就能开始对话。所有信息存在本机，写入 `~/.yi-agent/models.json`。
-            </p>
+            {targetServer ? (
+              <>
+                <p className="text-sm text-fg-muted">
+                  {`正在为服务器 ${targetServer.label} (${targetServer.host}) 配置 `}
+                  <code className="rounded bg-surface px-1 py-0.5 text-xs">
+                    ~/.yi-agent/models.json
+                  </code>
+                  {` —— 仅写入远端，不会复制本机密钥。`}
+                </p>
+                <p className="mt-2 text-xs text-fg-subtle">
+                  本机已有的模型配置与密钥不会同步到这台服务器，需要在这里单独填写一组。
+                </p>
+              </>
+            ) : (
+              <p className="text-sm text-fg-muted">
+                配置一个模型就能开始对话。所有信息存在本机，写入 `~/.yi-agent/models.json`。
+              </p>
+            )}
             {reasons.length > 0 && (
               <ul className="mt-2 list-disc pl-5 text-xs text-fg-subtle">
                 {reasons.map((code) => (

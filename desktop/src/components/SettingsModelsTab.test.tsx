@@ -625,4 +625,29 @@ describe("SettingsModelsTab phone layout", () => {
     expect(badges).toHaveLength(1);
     expect(badges[0].getAttribute("title")).toContain("以 /v1 结尾");
   });
+
+  it("shows a target-server banner and never claims to be the local catalog", async () => {
+    const call = vi.fn(async (method: string) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    render(
+      <SettingsModelsTab
+        call={call}
+        targetServer={{ label: "dev-box", host: "10.0.0.5" }}
+      />,
+    );
+    expect(await screen.findByText(/不会复制本机密钥/)).toBeTruthy();
+    expect(screen.getByText(/管理服务器 dev-box \(10\.0\.0\.5\) 上的模型清单/)).toBeTruthy();
+    // 本机口径的副标题不该同时出现：那等于自相矛盾。
+    expect(screen.queryByText("管理本机全局模型清单及默认分配。")).toBeNull();
+  });
+
+  it("keeps the local copy when targetServer is null", async () => {
+    const call = vi.fn(async (method: string) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    expect(await screen.findByText("管理本机全局模型清单及默认分配。")).toBeTruthy();
+    expect(screen.queryByText(/不会复制本机密钥/)).toBeNull();
+  });
 });
