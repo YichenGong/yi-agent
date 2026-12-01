@@ -6,7 +6,7 @@ const empty: IslandModel = { awaiting: [], running: [], finished: [], finishedOv
 
 const withOneRunning: IslandModel = {
   awaiting: [],
-  running: [{ threadId: "a", title: "A" }],
+  running: [{ slot: "local", threadId: "a", title: "A" }],
   finished: [],
   finishedOverflow: 0,
 };
@@ -14,7 +14,7 @@ const withOneRunning: IslandModel = {
 const withOneFinished: IslandModel = {
   awaiting: [],
   running: [],
-  finished: [{ threadId: "a", title: "A", outcome: "completed", completedAt: 100 }],
+  finished: [{ slot: "local", threadId: "a", title: "A", outcome: "completed", completedAt: 100 }],
   finishedOverflow: 0,
 };
 
@@ -31,7 +31,7 @@ describe("islandModelsEqual", () => {
   it("detects a changed running title", () => {
     const renamed: IslandModel = {
       ...withOneRunning,
-      running: [{ threadId: "a", title: "A renamed" }],
+      running: [{ slot: "local", threadId: "a", title: "A renamed" }],
     };
     expect(islandModelsEqual(withOneRunning, renamed)).toBe(false);
   });
@@ -39,7 +39,7 @@ describe("islandModelsEqual", () => {
   it("detects a changed running id", () => {
     const other: IslandModel = {
       ...withOneRunning,
-      running: [{ threadId: "b", title: "A" }],
+      running: [{ slot: "local", threadId: "b", title: "A" }],
     };
     expect(islandModelsEqual(withOneRunning, other)).toBe(false);
   });
@@ -97,7 +97,7 @@ describe("islandModelsEqual", () => {
   it("detects an awaiting item appearing", () => {
     const a: IslandModel = { awaiting: [], running: [], finished: [], finishedOverflow: 0 };
     const b: IslandModel = {
-      awaiting: [{ threadId: "p1", title: "重构登录", awaitingSince: 1000 }],
+      awaiting: [{ slot: "local", threadId: "p1", title: "重构登录", awaitingSince: 1000 }],
       running: [],
       finished: [],
       finishedOverflow: 0,
@@ -107,7 +107,7 @@ describe("islandModelsEqual", () => {
 
   it("detects a changed awaiting timestamp", () => {
     const mk = (since: number): IslandModel => ({
-      awaiting: [{ threadId: "p1", title: "重构登录", awaitingSince: since }],
+      awaiting: [{ slot: "local", threadId: "p1", title: "重构登录", awaitingSince: since }],
       running: [],
       finished: [],
       finishedOverflow: 0,
@@ -117,7 +117,7 @@ describe("islandModelsEqual", () => {
 
   it("detects a changed awaiting thread id", () => {
     const mk = (threadId: string): IslandModel => ({
-      awaiting: [{ threadId, title: "重构登录", awaitingSince: 1000 }],
+      awaiting: [{ slot: "local", threadId, title: "重构登录", awaitingSince: 1000 }],
       running: [],
       finished: [],
       finishedOverflow: 0,
@@ -127,7 +127,7 @@ describe("islandModelsEqual", () => {
 
   it("detects a changed awaiting title", () => {
     const mk = (title: string): IslandModel => ({
-      awaiting: [{ threadId: "p1", title, awaitingSince: 1000 }],
+      awaiting: [{ slot: "local", threadId: "p1", title, awaitingSince: 1000 }],
       running: [],
       finished: [],
       finishedOverflow: 0,
@@ -137,7 +137,7 @@ describe("islandModelsEqual", () => {
 
   it("does not report a change when awaiting is identical", () => {
     const mk = (): IslandModel => ({
-      awaiting: [{ threadId: "p1", title: "重构登录", awaitingSince: 1000 }],
+      awaiting: [{ slot: "local", threadId: "p1", title: "重构登录", awaitingSince: 1000 }],
       running: [],
       finished: [],
       finishedOverflow: 0,

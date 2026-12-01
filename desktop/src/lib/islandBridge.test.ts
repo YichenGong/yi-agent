@@ -46,6 +46,7 @@ describe("collectIslandInputs", () => {
     const inputs = collectIslandInputs([group([summary("a", "重构登录")])], [], store);
     expect(inputs).toHaveLength(1);
     expect(inputs[0]).toEqual({
+      slot: "local",
       threadId: "a",
       title: "重构登录",
       status: "running",

@@ -33,11 +33,7 @@ import { useSideSession } from "./hooks/useSideSession";
 import { parseSideCapability, SideCapabilityRegistry } from "./lib/sideCapability";
 import { describeCloseReason, type SideCommand } from "./lib/sideCommands";
 import { LOCAL_SLOT, type Slot } from "./lib/slots";
-import {
-  remoteProfileIdForPath,
-  sidebarMutation,
-  type RemoteProfileRow,
-} from "./lib/remoteProfiles";
+import type { ApprovalRequest as ApprovalRequest_ } from "./lib/protocol";
 
 import { transportFactory } from "./transportFactory";
 import { ChatView } from "./components/ChatView";
@@ -58,6 +54,12 @@ import { StatusBar } from "./components/StatusBar";
 import { ApprovalDialog } from "./components/ApprovalDialog";
 import { ApprovalBanner } from "./components/ApprovalBanner";
 import { ThreadSidebar } from "./components/ThreadSidebar";
+import {
+  EnvironmentSwitcher,
+  type EnvironmentServer,
+  type StatusEventPayload,
+} from "./components/EnvironmentSwitcher";
+import { RemoteDirPicker } from "./components/RemoteDirPicker";
 import { ThreadDetailPanel } from "./components/ThreadDetailPanel";
 import { TitleBar } from "./components/TitleBar";
 import type {
@@ -350,15 +352,62 @@ export default function App() {
   );
 
   const clientRef = useRef<RpcClient | null>(null);
-  /** 当前活动槽位：本地项目是 `local`，选中远端项目时换成它的 profile id。 */
+  /** 当前活动槽位：本地是 `local`，切到某台 SSH 服务器时换成它的 server id。 */
   const activeSlotRef = useRef<Slot>(LOCAL_SLOT);
   /**
-   * 已配置的远端项目（`remote_list` 的结果）。
+   * 活动槽位的 React 影子，**只**由 `switchSlot` 写。
    *
-   * 存在 ref 而非 state：它只在「远端槽位下把侧栏里的路径反查回 profile id」
-   * 这里被读一次，不驱动任何渲染，进 state 只会多一轮重渲染。
+   * 需要一个 state 而不是只读 ref：环境徽章、侧栏切换器、空态文案都要随它重绘。
+   * 但它**不是**判据——所有逻辑判定一律读 `activeSlotRef.current`，否则一个在途
+   * 的 `switchSlot` 会让两处看到不同的「当前槽位」。
    */
-  const remoteProfilesRef = useRef<RemoteProfileRow[]>([]);
+  const [activeSlot, setActiveSlot] = useState<Slot>(LOCAL_SLOT);
+  /**
+   * 每个槽位上次的会话 id。
+   *
+   * 切走再切回来要停在原来那条会话上：远端服务器上「本机的那条 t-1」根本不存在，
+   * 不按槽位记忆就会每次切回都退回该槽位列表的第一条，把用户从正在读的位置踢走。
+   * 记住的是**本会话内**的选择，不落盘——跨进程恢复由 `selectedThread` 负责。
+   */
+  const slotThreadMemory = useRef<Map<Slot, string | null>>(new Map());
+  /**
+   * 后台槽位（非活动）上到达的审批，按槽位排队。
+   *
+   * 不直接弹框：在「本机」界面上批准一台 SSH 服务器的命令，而对话框里没有任何
+   * 东西说明来源，是一次静默的错配。切换器据此亮红点，用户切过去时由
+   * `switchSlot` 把队首弹出来。
+   */
+  const [pendingApprovalsBySlot, setPendingApprovalsBySlot] = useState<
+    Record<Slot, ApprovalRequest_[]>
+  >({});
+  /**
+   * 环境切换器的数据源：`remote_list` 的服务器清单与 `remote_status` 的状态。
+   *
+   * 只在远端闸门开着时加载；闸门关着时两者都为空，切换器整块不渲染（本地会话的
+   * 侧栏逐像素不变）。
+   */
+  const [environmentServers, setEnvironmentServers] = useState<EnvironmentServer[]>(
+    [],
+  );
+  const [environmentStatuses, setEnvironmentStatuses] = useState<
+    Record<string, string>
+  >({});
+  /**
+   * 远端目录选择器的开合。远端槽位下「打开项目」不能弹本机对话框，改由服务端
+   * `fs/listDir` 浏览（那台机器上的路径本机根本不存在）。
+   */
+  const [remotePickerOpen, setRemotePickerOpen] = useState(false);
+  /**
+   * 远端闸门是否开着。闸门关着时整块环境 UI 不渲染，本地会话的界面逐像素不变。
+   */
+  const [remoteEnabled, setRemoteEnabled] = useState(false);
+  /**
+   * 远端槽位的连接状态（`remote_status` + `app-server://status/<slot>` 事件）。
+   *
+   * 键是**服务器 id**，与 `activeSlot` 同一命名空间。值只用 `connected` /
+   * `installing` / `connecting` / `disconnected` / `error` 这一小撮串，与
+   * `EnvironmentSwitcher` 的分档一一对应。
+   */
   // Set once the effect wires up; `RpcClient` calls it to re-handshake the current
   // client after the relay bridge restarts (see `RpcClient.request`). A ref, not
   // a closure over `clientRef`, so the client created inside the effect captures
@@ -1025,6 +1074,7 @@ export default function App() {
   const diff = useDiffState({
     rpc,
     currentIdRef: sess.currentIdRef,
+    activeSlotRef,
     // 手机端在只读态打开 Diff/视图帧时先轻量激活运行环境：那些 RPC 在服务端先过
     // `require_known_thread`，冷会话会被拒（spec §3.5 触发点清单）。桌面端不注入
     // ——stdio 本地模式没有冷开路径，行为逐字节不变。
@@ -1246,12 +1296,20 @@ export default function App() {
    */
   const flagsCall = useCallback(
     (method: string, params?: unknown): Promise<unknown> => {
-      const c = clientRef.current;
+      // `flags/list` 与 `flags/set` 一律问**本机**槽位（CONTRACTS「Frontend slot
+      // semantics」）：远端跑的是它自己的二进制，它的开关描述的是那台机器。
+      // 拿远端的答案渲染本机的「实验功能」面板，会显示一个来源完全错误的状态；
+      // 而写远端的 flags 等于替另一台机器改配置。
+      const c = registryRef.current.get(LOCAL_SLOT) ?? clientRef.current;
       if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
-      const isLocalRequest = activeSlotRef.current === LOCAL_SLOT;
+      // 到这里的请求必然是本地：`c` 已钉在本机槽位上。
+      const isLocalRequest = true;
       const pending = c.request(method, params ?? {});
       if (method !== "flags/set") return pending;
       const written = (params ?? {}) as { name?: unknown; enabled?: unknown };
+      // 关远端开关要在写后收拾本地资源：这里先拍下「此刻的活动槽位是不是远端」，
+      // 因为下面的清理会把活动槽位切回本机，切完再判就永远为假了。
+      const leavingRemoteSlot = activeSlotRef.current !== LOCAL_SLOT;
       return pending.then(async (result) => {
         const fresh = await c.request<{
           flags?: Array<{ name?: unknown; enabled?: unknown }>;
@@ -1298,8 +1356,6 @@ export default function App() {
         // 远端还在」。写后处理放在前端而不是 Rust 侧：`flags/set` 在宿主里是
         // 通用的，只有前端知道「哪个开关关掉意味着要收拾本地资源」。
         if (written.name === "remote_ssh" && written.enabled === false) {
-          registryRef.current.removeRemotes();
-          clientRef.current = registryRef.current.current() ?? null;
           void (async () => {
             try {
               const { invoke } = await import("@tauri-apps/api/core");
@@ -1308,6 +1364,19 @@ export default function App() {
               // 清理失败不该让开关操作整体报错：开关本身已经生效了。
             }
           })();
+          // 活动槽位若正停在某个远端，先切回本机**再**摘连接：顺序反了的话
+          // `clientRef` 会短暂指向一条已被 dispose 的连接，切槽位的收尾动作
+          // （刷新列表 / 恢复选中会话）就会打在一个死 client 上。
+          if (leavingRemoteSlot) {
+            await switchSlotRef.current(LOCAL_SLOT);
+          }
+          // 其余远端槽位（含刚被切走的那个）的连接与 transport 监听一并摘掉：
+          // 进程已经被杀，留着的监听只会把死帧应用一遍。
+          registryRef.current.removeRemotes();
+          // 清单/状态跟着开关走：关掉之后切换器要整块消失，而不是留一排灰点。
+          void refreshRemoteEnvironments();
+          syncActiveClientRef.current();
+          force((v) => v + 1);
         }
         return result;
       });
@@ -2539,7 +2608,7 @@ export default function App() {
         model: string;
         permission_mode?: ThreadMode;
         reasoning_effort?: string | null;
-      }>("thread/start", threadStartParams(cwd, activeSlotRef.current));
+      }>("thread/start", threadStartParams(cwd));
       warm.current.add(t.thread_id);
       // 新建即已建出运行环境 ⇒ 免激活（spec §3.5 触发点清单）。
       store.view(t.thread_id).runtimeState = "active";
@@ -2617,8 +2686,18 @@ export default function App() {
     }
   };
 
-  /** 打开原生选择器 → 加入最近目录 → 在该目录新建对话。 */
+  /**
+   * 打开目录选择器 → 加入最近目录 → 在该目录新建对话。
+   *
+   * 远端槽位**不能**弹本机对话框：它列的是这台机器的磁盘，选出的绝对路径在
+   * SSH 那台机器上并不存在，用户看到的是「新建会话失败」。所以远端改开
+   * `RemoteDirPicker`，由服务端 `fs/listDir` 浏览它自己的目录。
+   */
   const onBrowse = async () => {
+    if (!usesLocalPaths(activeSlotRef.current)) {
+      setRemotePickerOpen(true);
+      return;
+    }
     try {
       const dir = await pickDirectory();
       if (!dir) return;
@@ -2643,15 +2722,49 @@ export default function App() {
     }
   };
 
-  /** 重新拉一次远端项目清单。失败保留旧值：设置页短暂读不到不该清空列表。 */
-  const refreshRemoteProfiles = useCallback(async () => {
+  /**
+   * 重新拉一次环境清单与各槽位状态。
+   *
+   * 两个来源：`remote_list`（配置里的服务器）与 `remote_status`（内存里的真实
+   * 连接状态）。**失败一律保留旧值**：设置页短暂读不到不该把切换器清空，那会
+   * 让用户正在看的服务器凭空消失一次。闸门关着时两者都归零——切换器整块消失
+   * 才是「远端没开」的正确表达。
+   */
+  const refreshRemoteEnvironments = useCallback(async () => {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
+      const on = await invoke<boolean>("remote_enabled");
+      setRemoteEnabled(on);
+      if (!on) {
+        // 同样要保引用：`[]` / `{}` 每次都是新对象，而这个函数会被下面那个以
+        // `environmentServers` 为依赖的订阅 effect 调用——无条件换新引用就是
+        // 「刷新 → 依赖变 → 再刷新」的自激循环。
+        setEnvironmentServers((prev) => (prev.length === 0 ? prev : []));
+        setEnvironmentStatuses((prev) =>
+          Object.keys(prev).length === 0 ? prev : {},
+        );
+        return;
+      }
       const listed = await invoke<{
         enabled: boolean;
-        profiles: RemoteProfileRow[];
+        servers: EnvironmentServer[];
       }>("remote_list");
-      remoteProfilesRef.current = listed.profiles ?? [];
+      // **只在内容真的变了才换新数组**。这份清单是下面那个订阅 effect 的依赖：
+      // 每次刷新都 `set([...])` 一个新引用，effect 就会「重跑 → 再刷新 → 再换
+      // 引用」无限循环（表现为某个等 promise 的用例永不落定、整个文件超时）。
+      // 按 id+label+host 比较，语义上「服务器配置没变」就保持引用稳定。
+      const nextServers = listed.servers ?? [];
+      setEnvironmentServers((prev) =>
+        sameServers(prev, nextServers) ? prev : nextServers,
+      );
+      const state = await invoke<{
+        slots: Record<string, { status: string; errorCode?: string }>;
+      }>("remote_status");
+      const next: Record<string, string> = {};
+      for (const [id, row] of Object.entries(state.slots ?? {})) {
+        next[id] = toneOfStatusRow(row);
+      }
+      setEnvironmentStatuses((prev) => (sameStatuses(prev, next) ? prev : next));
     } catch {
       // `remote_list` 在闸门关时也返回 `{enabled:false}`，走到这里说明是宿主
       // 层面的失败（IPC 断了）。保留旧值。
@@ -2661,31 +2774,24 @@ export default function App() {
   /**
    * 侧栏「移除项目」。
    *
-   * 远端槽位下**不能**调 `workspace/remove`：那是本机 workdir 索引的操作，
-   * 而远端的路径是那台机器上的，本机索引里根本没有它——调用只会静默无效果，
-   * 用户点了几次都不消失。远端项目的「移除」是配置操作，走 `remote_remove`。
+   * 两个槽位都走 `workspace/remove`，但**发给不同的服务端**：本机槽位发给本机
+   * 侧车，远端槽位发给那台服务器上的侧车（`registry.get(activeSlot)` 即该槽位
+   * 的连接）。v2 里槽位就是服务器，一台服务器可以挂任意多个项目目录，所以
+   * 「移除这个分组」绝不能翻译成删掉服务器配置——那会把该机器的其它项目一起
+   * 带走，是不可撤销的数据丢失。
    */
   const removeWorkspace = async (path: string) => {
-    if (sidebarMutation(usesLocalPaths(activeSlotRef.current)) === "remote") {
-      // 远端侧栏里一个分组对应一个 profile：远端的 `thread/listAll` 报的就是
-      // 那台机器上的路径，故用 `remote_path` 反查 id。清单可能是旧的（用户刚
-      // 在别处改过配置），先刷一次。
-      await refreshRemoteProfiles();
-      const profileId = remoteProfileIdForPath(remoteProfilesRef.current, path);
-      if (profileId === null) {
-        setCurrentError(`not a remote project: ${path}`);
-        force((v) => v + 1);
-        return;
-      }
+    if (!usesLocalPaths(activeSlotRef.current)) {
       try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("remote_remove", { profileId });
+        await registryRef.current
+          .get(activeSlotRef.current)
+          ?.request("workspace/remove", { path });
       } catch (e) {
         setCurrentError(formatError(e));
       }
-      // 这个 profile 的连接与它名下的轨迹都随项目一起消失。
-      trace.controller.dropSlot(profileId);
-      await refreshRemoteProfiles();
+      // 远端侧栏的两个列表都在那台机器上，刷新也要经该槽位的连接。
+      await sess.refreshWorkspaces();
+      await sess.refreshThreads();
       force((v) => v + 1);
       return;
     }
@@ -2918,7 +3024,9 @@ export default function App() {
    * 本地映射——服务端是权威，本端不自行猜测合并结果。广播随后到达，两端一致。
    */
   const saveTagName = async (tagId: TagId, name: string) => {
-    const c = clientRef.current;
+    // 全局设置一律写**本机**槽位（CONTRACTS「Frontend slot semantics」）：
+    // 用户在这里改的是本机的标签显示名，不是某台服务器的。
+    const c = registryRef.current.get(LOCAL_SLOT) ?? clientRef.current;
     if (!c) return;
     try {
       await c.request("ui/settings/write", { tag_names: { [tagId]: name } });
@@ -2988,10 +3096,11 @@ export default function App() {
     const restartTimer: { current: number | null } = { current: null };
     const attempt = { current: 0 };
 
-    // `handshake` 里要用 `connectRemoteTargets`，而后者又要用 `wireClient`：
-    // 两者在同一个 effect 里互相引用。用一个转发 ref 破掉声明顺序，语义与
-    // 原来「函数声明在同一作用域、调用发生在之后」等价。
-    let connectRemoteTargetsRef: ((c: RpcClient) => Promise<void>) | null = null;
+    // `switchSlot`（组件体里的 `useCallback`）要调 effect 里现建的
+    // `connectSlot` / `handshake` / `syncActiveClient`，而它们每个 effect 运行
+    // 都是新的一批闭包。下面在 `lifecycle` / `handshake` 建好之后用 ref 转发，
+    // 让组件体那个稳定函数总是拿到最新实现（与原来 `connectRemoteTargetsRef`
+    // 的破循环手法同源）。
     // `wireClient` / `handshake` 需要 `scheduleReconnect`，而后者又属于下面才建
     // 好的 lifecycle：同样用一个转发 ref 破掉循环，语义与原来「同一作用域的
     // 函数声明、调用发生在之后」等价。
@@ -3023,6 +3132,17 @@ export default function App() {
       disposed,
       scheduleReconnect: () => scheduleReconnectRef(),
       acceptSideNotification: (n) => sideSessionRef.current.handleNotification(n),
+      onBackgroundApproval: (slot, request) => {
+        // 非活动槽位来的审批：进按槽位的队列，切换器亮红点。**不**弹框——那会
+        // 让用户在「本机」界面上批准另一台机器的命令。
+        setPendingApprovalsBySlot((prev) => {
+          const existing = prev[slot] ?? [];
+          // 同 id 重推不重复入队（服务端可能重发）。
+          if (existing.some((r) => r.id === request.id)) return prev;
+          return { ...prev, [slot]: [...existing, request] };
+        });
+        force((v) => v + 1);
+      },
       trace: trace.controller,
       changeDetailTab,
       setListSynced: updateListSynced,
@@ -3095,7 +3215,6 @@ export default function App() {
         cachedAt.current.delete(threadId);
         force((n) => n + 1);
       },
-      connectRemoteTargets: (c) => connectRemoteTargetsRef!(c),
       scheduleReconnect: () => scheduleReconnectRef(),
       resetAttempt: () => {
         attempt.current = 0;
@@ -3229,8 +3348,12 @@ export default function App() {
         })();
       },
     });
-    connectRemoteTargetsRef = lifecycle.connectRemoteTargets;
     scheduleReconnectRef = lifecycle.scheduleReconnect;
+    // 组件体的 `switchSlot` 通过这些 ref 调本次 effect 的闭包：建某槽位连接、
+    // 握手、把 `clientRef` 指到当前活动槽位。
+    connectSlotRef.current = (slot: Slot) => lifecycle.connectSlot(slot);
+    syncActiveClientRef.current = () => lifecycle.syncActiveClient();
+    handshakeRef.current = (client: RpcClient) => handshake(client);
 
     // 经中继时的自愈钩子：服务端把本连接判为「未初始化」时，`RpcClient` 会调用
     // 它重新建立会话，再自动重发那条被拒的请求。
@@ -4225,7 +4348,9 @@ export default function App() {
       return;
     }
     const next = buildIslandModel(
-      collectIslandInputs(sess.groups, sess.pinned, store),
+      // 侧栏列表描述的是**当前活动槽位**的会话（非活动槽位的帧不写视图，见
+      // `ownsThreadView`），故每一条都带当前槽位。浮窗跳转据此先切回来。
+      collectIslandInputs(sess.groups, sess.pinned, store, activeSlotRef.current),
       sess.currentId,
     );
     if (islandModelsEqual(islandModelRef.current, next)) return;
@@ -4256,8 +4381,31 @@ export default function App() {
     void (async () => {
       try {
         const { listen } = await import("@tauri-apps/api/event");
-        const stop = await listen<string>("island://open-thread", (event) => {
-          void selectThreadRef.current(event.payload, { reveal: true });
+        // payload 有两种形状：新的 `{ slot, threadId }`（远端行必须带槽位，
+        // 否则在那台机器上找不到这条会话），以及旧的裸字符串（兼容已发布的
+        // 浮窗）。字符串一律按「当前槽位」处理——旧浮窗只会报本机会话。
+        const stop = await listen<unknown>("island://open-thread", (event) => {
+          const raw = event.payload;
+          let slot: string | null = null;
+          let threadId: string | null = null;
+          if (typeof raw === "string") {
+            threadId = raw;
+          } else if (raw !== null && typeof raw === "object") {
+            const p = raw as { slot?: unknown; threadId?: unknown };
+            if (typeof p.slot === "string" && p.slot.length > 0) slot = p.slot;
+            if (typeof p.threadId === "string" && p.threadId.length > 0)
+              threadId = p.threadId;
+          }
+          if (threadId === null) return;
+          const id = threadId;
+          void (async () => {
+            // 跨槽位：先切过去再选会话。顺序反了 `selectThread` 会用当前槽位的
+            // 客户端去读一个属于另一台机器的 thread id。
+            if (slot !== null && slot !== activeSlotRef.current) {
+              await switchSlotRef.current(slot);
+            }
+            await selectThreadRef.current(id, { reveal: true });
+          })();
         });
         if (disposed) stop();
         else unlisten = stop;
@@ -4276,8 +4424,11 @@ export default function App() {
   // 首启的 iOS 没有远端配置时先配对：此时 transportFactory 会退回
   // tauriTransport()，而 iOS 上根本没有 Tauri IPC——继续往下渲染就是死路。
   // 桌面永远不会进这个分支（isIos 为 false）。
-  if (needsPairing(isIos())) {
-    return (
+  //
+  // **不用早退 `return`**：这个组件下方还有 hook（环境订阅、`switchSlot`），
+  // 早退会让两次渲染经历的 hook 数不同（React 报 "Rendered more hooks than
+  // during the previous render"）。改成先算出 `shell`，最后统一挑视图。
+  const shell = (needsPairing(isIos()) ? (
       <PairingScreen
         // PairingScreen 保证这个回调发生在 saveRemoteConfig 之后，所以此刻
         // 存储里已经有 {url, token}；版本号让上面的 effect 重跑，这一次
@@ -4291,13 +4442,7 @@ export default function App() {
         }}
         redeem={defaultRedeem}
       />
-    );
-  }
-
-  // 已配对的手机点「重新配对」：同一个界面，多一条返回。非破坏性——提交成功
-  // 才覆盖配置，返回即回原离线态继续退避重连。
-  if (prefs.repairing) {
-    return (
+    ) : prefs.repairing ? (
       <PairingScreen
         // 预填当前已存地址（用户可改可重扫）；读不到时留空，不影响提交。
         initialUrl={
@@ -4347,8 +4492,7 @@ export default function App() {
         }}
         redeem={defaultRedeem}
       />
-    );
-  }
+    ) : null);
 
   /** 当前活旁问；`null` 表示主视图。 */
   const activeSide = sideSession.active;
@@ -4610,8 +4754,267 @@ export default function App() {
     }
   };
 
-  return (
+  /**
+   * 切到另一个环境（本机 ↔ 某台 SSH 服务器）的**唯一**入口。
+   *
+   * 为什么必须收口成一个函数：槽位是「这一屏所有内容属于哪台机器」这个前提，
+   * 它牵动的不只是一个 ref——活动客户端、diff 归属、审批归属、记住的会话、
+   * 侧栏列表、模型清单，任何一处漏改，用户就会在一台机器上看到另一台的会话。
+   * 分散在几个点击处理里改，漏一处不会有编译错误，只会有「切过去看到别人的
+   * 对话」。所以这里按依赖顺序一次做完。
+   *
+   * 幂等：target 已经是活动槽位时直接返回（点一下自己不该清 diff、不该重拉）。
+   */
+  const switchSlot = useCallback(
+    async (target: Slot): Promise<void> => {
+      if (target === activeSlotRef.current) return;
+      const previous = activeSlotRef.current;
+
+      // 1) 先记下旧槽位正看着哪条会话，再把 ref/state/注册表一起改成新槽位。
+      //    顺序：先写 ref 再写 state——`state` 只是渲染影子，逻辑判据一律读 ref，
+      //    这样即使中间有 await，后面的判定也已经看到新槽位。
+      slotThreadMemory.current.set(previous, sess.currentIdRef.current);
+      activeSlotRef.current = target;
+      setActiveSlot(target);
+      registryRef.current.setActive(target);
+
+      // 2) 目标槽位还没有客户端就建一条并握手。远端要先让宿主把 ssh 通道拉起来
+      //    （`remote_connect` 负责安装/上传/监管），否则建出来的 client 发什么
+      //    都落空。连不上不该把用户卡在一条死连接上：错误进 banner，槽位切过去，
+      //    连接由既有退避（握手失败路径）继续重试。
+      if (registryRef.current.get(target) === undefined) {
+        try {
+          if (target !== LOCAL_SLOT) {
+            const { invoke } = await import("@tauri-apps/api/core");
+            await invoke("remote_connect", { serverId: target });
+          }
+          // 期间用户可能又切走了：那这次建连属于一个已经离开的槽位，仍要建
+          // （它自己的连接），但**不能**让它把 clientRef 抢回去。
+          const client = connectSlotRef.current(target);
+          await handshakeRef.current(client);
+        } catch (e) {
+          setCurrentError(formatError(e));
+        }
+      }
+
+      // 3) 活动客户端指向新槽位。必须在刷新列表**之前**：`refreshWorkspaces` /
+      //    `refreshThreads` / `model/list` 都经 `rpc()` 读 `clientRef`。
+      syncActiveClientRef.current();
+      // 4) diff 是有主的（槽位 + 会话）：切槽位即清空，否则新槽位会先闪一眼旧
+      //    槽位的 diff。
+      diff.resetThreadDiff();
+      // 5) 恢复目标槽位记住的会话。目标槽位没有记忆就置空——绝不保留旧槽位那条
+      //    会话：它的 id 在新机器上可能是**另一条**对话。
+      const remembered = slotThreadMemory.current.get(target) ?? null;
+      if (remembered !== null) {
+        store.select(remembered);
+        sess.setCurrentId(remembered);
+      } else {
+        // `ThreadStore` 没有「取消选中」的 API（`reset()` 会连内容一起清，太狠）。
+        // 新建一条空会话视图再 `select` 它，等价于「当前无会话」：视图为空、没有
+        // 任何 id 对应的真实 thread，界面走空态，也不会误把旧槽位的会话画出来。
+        const emptyId = `::empty-slot::${target}`;
+        store.select(emptyId);
+        sess.setCurrentId(null);
+      }
+      // 6) 刷新目标槽位的三份列表：最近目录、会话列表、模型清单。都吞错——
+      //    它们失败不该让切换本身失败（切换已经生效了）。
+      await Promise.all([
+        sess.refreshWorkspaces(),
+        sess.refreshThreads(),
+        (async () => {
+          const c = registryRef.current.get(target);
+          if (!c) return;
+          try {
+            const listed = await c.request<{ models?: unknown[] }>(
+              "model/list",
+              {},
+            );
+            // 空清单 = 那台机器还没配过模型：切过去后请一次引导（文案指向
+            // 服务器，不复制本机密钥）。本机槽位不走这条分支。
+            if (Array.isArray(listed?.models) && listed.models.length === 0) {
+              setRemoteNeedsModels(true);
+            }
+          } catch (e) {
+            // `-32027 model_not_configured` 也是「没配」：同样请出引导。
+            if (formatError(e).includes("-32027")) setRemoteNeedsModels(true);
+            // 其余失败不影响切换；输入区的下拉会按空清单降级。
+          }
+        })(),
+      ]);
+      // 7) 目标槽位若有后台审批，切过来后把队首弹出来。先移除再 `setApproval`：
+      //    留在队列里会让切换器一直亮红点。
+      const queued = pendingApprovalsBySlot[target];
+      if (queued && queued.length > 0) {
+        const [head, ...rest] = queued;
+        setPendingApprovalsBySlot((prev) => {
+          const next = { ...prev };
+          if (rest.length > 0) next[target] = rest;
+          else delete next[target];
+          return next;
+        });
+        store.setApproval(head);
+      }
+      force((v) => v + 1);
+    },
+    [diff, pendingApprovalsBySlot, sess, store],
+  );
+  /**
+   * 切换器红点要的是「条数」，而队列存的是「请求」。派生在这里，不在渲染处
+   * 每次 `.length`——那样切换器一重绘就得遍历整个队列。
+   */
+  const pendingApprovalCounts = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const [slot, queue] of Object.entries(pendingApprovalsBySlot)) {
+      if (queue.length > 0) out[slot] = queue.length;
+    }
+    return out;
+  }, [pendingApprovalsBySlot]);
+
+  /**
+   * 当前活动槽位对应的服务器（用于状态栏的 `SSH: label (host)` 徽章）。
+   *
+   * `activeSlot === "local"` 或清单里查不到该 id 时是 `null`：一个查不到的
+   * 槽位说明配置刚被删掉，此时显示空徽章比显示一个已不存在的名字更好。
+   */
+  const activeRemoteEnvironment = useMemo(() => {
+    if (activeSlot === LOCAL_SLOT) return null;
+    const server = environmentServers.find((row) => row.id === activeSlot);
+    return server ? { label: server.label, host: server.host } : null;
+  }, [activeSlot, environmentServers]);
+
+  /**
+   * 远端槽位缺模型配置时，主动请出引导（spec 验收 8）。
+   *
+   * 本机缺配置由 `prefs.onboarding` 在启动时判定；远端那台机器的 `models.json`
+   * 本机看不到，只能等 `model/list` 真的报 `-32027` 才知道。切过去时由
+   * `switchSlot` 探测一次，结果存这里。
+   */
+  const [remoteNeedsModels, setRemoteNeedsModels] = useState(false);
+
+  /**
+   * 状态点分档的唯一判据：宿主报告的 `errorCode` 存在时就按「连接失败」画。
+   *
+   * 为什么不能只看 `status`：主机指纹变更、ssh 认证失败这类错误，宿主会先发
+   * `disconnected` 再带一个 `errorCode`（见 `bridge.rs` 的 `status_payload`）。
+   * 只读 `status` 的话，一台**连不上**的服务器会被画成「已断开」的灰点，用户
+   * 看不出必须去点「信任主机」——这正是验收标准里「不谎报绿灯」的另一面：
+   * 也不能把失败画得像正常离线。
+   */
+  const toneOfStatusRow = (row: {
+    status: string;
+    errorCode?: string;
+  }): string => (row.errorCode ? "error" : row.status);
+
+  /**
+   * 清单/状态的「内容相同」判定：为的是**保住引用稳定**。
+   *
+   * 两者都是 `useEffect` 的依赖（订阅 effect 依赖 `environmentServers`），而且
+   * 刷新由挂载时触发。如果每次刷新都无条件换新对象，effect 会自己把自己重新
+   * 触发一遍，形成无限刷新——单看界面还正常，代价是测试里任何「等一个 promise
+   * 落定」的断言永远等不到。比较用业务字段而非 `===`：服务端返回的是新对象。
+   */
+  function sameServers(a: EnvironmentServer[], b: EnvironmentServer[]): boolean {
+    if (a.length !== b.length) return false;
+    return a.every((x, i) => x.id === b[i].id && x.label === b[i].label && x.host === b[i].host);
+  }
+
+  function sameStatuses(
+    a: Record<string, string>,
+    b: Record<string, string>,
+  ): boolean {
+    const keys = Object.keys(a);
+    if (keys.length !== Object.keys(b).length) return false;
+    return keys.every((k) => a[k] === b[k]);
+  }
+
+  /**
+   * 环境清单与连接状态的订阅。
+   *
+   * 三件事：
+   * 1. 挂载时拉一次 `remote_list` + `remote_status`（切换器要有初始数据）；
+   * 2. 订阅每台服务器的 `app-server://status/<id>`，把真实状态（含安装阶段、
+   *    SSH 报错）写进 `environmentStatuses`——不订阅就只能显示「上次拉取时」的
+   *    快照，用户点「连接」之后状态永远停在旧值；
+   * 3. `remote_ssh` 开关变化时重拉/清空。
+   *
+   * 监听器只为**当前已配置的服务器**注册：不按 id 建通配监听（Tauri 的事件名
+   * 必须逐条 listen），也不为不存在的服务器留监听。
+   */
+  useEffect(() => {
+    let disposed = false;
+    let stops: Array<() => void> = [];
+    void (async () => {
+      await refreshRemoteEnvironments();
+      if (disposed) return;
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        const registered: Array<() => void> = [];
+        for (const server of environmentServers) {
+          const stop = await listen<StatusEventPayload>(
+            `app-server://status/${server.id}`,
+            (event: { payload?: StatusEventPayload }) => {
+              const payload = event.payload;
+              const state = payload?.state;
+              if (typeof state !== "string") return;
+              setEnvironmentStatuses((prev) => ({
+                ...prev,
+                [server.id]: toneOfStatusRow({
+                  status: state,
+                  errorCode: payload?.errorCode,
+                }),
+              }));
+            },
+          );
+          if (disposed) {
+            stop();
+            return;
+          }
+          registered.push(stop);
+        }
+        stops = registered;
+      } catch {
+        // 纯 web / vitest 环境没有 Tauri 事件：状态保持上次拉取的快照即可。
+      }
+    })();
+    return () => {
+      disposed = true;
+      for (const stop of stops) stop();
+    };
+  }, [refreshRemoteEnvironments, environmentServers]);
+
+  // 生命周期闭包在 effect 里现建（见 `createConnectionLifecycle` 的说明），而
+  // `switchSlot` 要在任意时刻调用它们。用 ref 转发，避免 `useCallback` 依赖一个
+  // 每轮 effect 都换新身份的对象。
+  const switchSlotRef = useRef<(slot: Slot) => Promise<void>>(async () => {});
+  switchSlotRef.current = switchSlot;
+  // 生命周期闭包的转发 ref：见 effect 里 `scheduleReconnectRef` 的同一说明。
+  const connectSlotRef = useRef<(slot: Slot) => RpcClient>(() => {
+    throw new Error("connection lifecycle not ready");
+  });
+  const syncActiveClientRef = useRef<() => void>(() => {});
+  const handshakeRef = useRef<(client: RpcClient) => Promise<void>>(async () => {});
+
+  const body = (
     <>
+      {/*
+       * 远端目录选择器：只在远端槽位下由 `onBrowse` 打开。`client` 传活动槽位
+       * 的连接——`null`（刚断开）时组件自己内联提示，不崩。
+       */}
+      <RemoteDirPicker
+        open={remotePickerOpen}
+        serverLabel={activeRemoteEnvironment?.label ?? activeSlot}
+        client={registryRef.current.get(activeSlot) ?? null}
+        onSelect={async (path) => {
+          // 与本地 `onBrowse` 同一条路：先加进该机器的最近目录，再在那里新建。
+          // 两个动作都经该槽位的连接（`clientRef` 此刻已指向它）。
+          await clientRef.current?.request("workspace/add", { path });
+          await newThread(path);
+          await sess.refreshWorkspaces();
+          setRemotePickerOpen(false);
+        }}
+        onClose={() => setRemotePickerOpen(false)}
+      />
       {prefs.onboarding.needed && (
         <OnboardingWizard
           reasons={prefs.onboarding.reasons}
@@ -4621,6 +5024,23 @@ export default function App() {
             // 新配置要重启侧车才生效（cfg/清单在启动时读入）。宿主重启后会经
             // 既有 exited → 重新握手路径刷回来；顺带尽力刷一次模型清单。
             void restartSidecar();
+            void modelCall("model/list", {}).catch(() => {});
+          }}
+        />
+      )}
+      {/*
+       * 远端槽位缺模型配置：同一套引导，但 `targetServer` 让文案指向那台服务器
+       * 的 `~/.yi-agent/models.json`。**不能** `restartSidecar()`——那重启的是
+       * 本机侧车，远端那份清单根本不会重读，用户还会看到本机会话被踢下线。
+       */}
+      {remoteNeedsModels && activeRemoteEnvironment !== null && (
+        <OnboardingWizard
+          targetServer={activeRemoteEnvironment}
+          reasons={["model"]}
+          call={(m, p) => (clientRef.current as RpcClient).request(m, p)}
+          onDone={() => {
+            setRemoteNeedsModels(false);
+            // 远端侧车在每次新会话时读清单，无需重启；刷一次下拉即可。
             void modelCall("model/list", {}).catch(() => {});
           }}
         />
@@ -4700,6 +5120,19 @@ export default function App() {
               onLinkFolder={linkFolder}
               onUnlinkFolder={unlinkFolder}
               leadAgentEnabled={leadAgentEnabled === true}
+              // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
+              environmentSwitcher={
+                remoteEnabled ? (
+                  <EnvironmentSwitcher
+                    servers={environmentServers}
+                    statuses={environmentStatuses}
+                    activeSlot={activeSlot}
+                    pendingApprovalsBySlot={pendingApprovalCounts}
+                    onSelectSlot={(slot) => void switchSlot(slot)}
+                    onManageServers={() => prefs.setSettingsOpen(true)}
+                  />
+                ) : null
+              }
             />
           </div>
           <div className="app-main relative flex min-w-0 flex-1 flex-col">
@@ -4955,10 +5388,15 @@ export default function App() {
                       request={approval}
                       onDecide={async (decision) => {
                         try {
-                          await clientRef.current?.respond(
-                            approval.id,
-                            decision,
-                          );
+                          // 审批响应必须回到**发出它的那条连接**：审批 id 只在
+                          // 那个 app-server 里有意义。发到别的槽位是一个必然被拒
+                          // 的请求。`sourceSlot` 由路由在收到时盖上；老路径（没有
+                          // 来源戳）按当前活动槽位兜底。
+                          const target =
+                            registryRef.current.get(
+                              approval.sourceSlot ?? activeSlotRef.current,
+                            ) ?? clientRef.current;
+                          await target?.respond(approval.id, decision);
                         } catch (e) {
                           const s = store.peek(
                             approval.params.thread_id,
@@ -5138,6 +5576,9 @@ export default function App() {
             <StatusBar
               cwd={current?.info?.cwd ?? null}
               status={status}
+              // 远端槽位上常驻一句「你在哪台机器」：会话区与本地一模一样，
+              // 不标出来用户会把发往远端的指令当成在本机跑。
+              remoteEnvironment={activeRemoteEnvironment}
               // 手机端离线时给出重连的出路：状态栏此刻必然在屏上，与状态显示同源。
               onRepair={
                 offline
@@ -5371,6 +5812,13 @@ export default function App() {
       />
       <SettingsDialog
         open={prefs.settingsOpen}
+        // 「切换到此服务器」：面板自己切不了槽位（牵动活动客户端、diff、
+        // 审批归属与三份列表），交回唯一的 `switchSlot`，并顺手关掉对话框
+        // ——用户要的是去那台机器上工作，不是继续看设置。
+        onSwitchSlot={(slot) => {
+          prefs.setSettingsOpen(false);
+          void switchSlot(slot);
+        }}
         // 手机端把设置改成全屏页（见 index.css 的 [data-mobile="true"] .settings-shell）。
         // 复用上面已有的 `isMobile`，不在这里新探测。
         isMobile={isMobile}
@@ -5428,4 +5876,14 @@ export default function App() {
       />
     </>
   );
+
+  // 早退分支（配对/重配）必须在**所有** hook 之后才能返回。App 里最后一批
+  // hook（环境切换器的订阅、`switchSlot`）就写在这块之前，若让早退先返回，两次
+  // 渲染经历的 hook 数不同，React 会报 "Rendered more hooks than during the
+  // previous render"。所以早退改成在外层壳里挑视图：`shell`.
+  if (needsPairing(isIos()) || prefs.repairing) {
+    return shell;
+  }
+  return body;
 }
+

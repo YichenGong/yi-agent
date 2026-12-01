@@ -1,31 +1,54 @@
 import { useCallback, useEffect, useState } from "react";
 
 /**
- * 「远程项目」设置面板：增删 ssh 远端项目、看连接状态、手动重连。
+ * 「远程服务器」设置面板：增删 SSH 服务器、看连接/安装状态、手动连接与切换。
  *
  * 三条设计约束都来自 spec：
  * 1. **闸门关时整个面板不渲染**（§5.3.1）——`remote_enabled` 为 false 就
  *    `return null`，不是渲染一个灰掉的表单。dev-only 功能在 stable 上不该有
  *    任何痕迹。
- * 2. **断线要给出可读原因 + 手动重连**（§4.3 第 2 条）——远端 5 次连续失败后
+ * 2. **连接状态是服务器的一种属性，不是配置**（§6.2）——一台服务器可以被多台
+ *    项目共用，`remote.json` 里只存 `label`/`host`/`port`/`binary_version`。
+ *    v1 的 `local_path`/`remote_path`/`remote_arch` 已随「每项目一个 profile」的
+ *    模型一起消失，这里也不再让用户填。
+ * 3. **断线要给出可读原因 + 手动重连**（§4.3 第 2 条）——远端 5 次连续失败后
  *    停止自动重试，此时如果只说「已断开」，用户唯一的选项是无意义地等待。
- * 3. **`instance_root` 不由用户输入**（§4.9）——它按 profile id 派生，让用户
- *    填一个绝对路径只会产出「看起来对但互相覆盖」的目录。
+ *
+ * 状态一律以 `app-server://status/<id>` 事件为准：宿主才是连接的所有者，轮询
+ * `remote_status` 只能看到自己问的那一刻。两者都接（首屏问一次、之后靠事件）。
  */
 
-export interface RemoteProfileView {
+/** 一条服务器的稳定字段（`remote_list` 的 `servers[]`）。 */
+export interface RemoteServerView {
   id: string;
   label: string;
   host: string;
-  local_path: string;
-  remote_path: string;
-  remote_arch: string;
+  port?: number | null;
+  remote_arch?: string | null;
+  binary_version?: string | null;
+}
+
+/** 用户可编辑的字段。`id` 由宿主生成，`remote_arch` 由探测得出。 */
+export interface RemoteServerDraft {
+  label: string;
+  host: string;
+  port: string;
   binary_version: string;
 }
 
-interface SlotState {
-  status: "connected" | "connecting" | "disconnected";
-  lastError: string | null;
+/**
+ * 一台服务器的运行态。
+ *
+ * `state` 取自 status 事件的 `state`（小写：`disconnected`/`installing`/
+ * `connecting`/`connected`）；`stage` 只在安装过程中有意义；`reason` 是给用户
+ * 看的一句话（可能是 ssh 的 stderr 摘要）；`errorCode` 是**可判别**的机器码，
+ * 界面据此给出针对性的补救入口（目前只有 `host_key_untrusted`）。
+ */
+export interface RemoteSlotState {
+  status: string;
+  stage?: string | null;
+  reason?: string | null;
+  errorCode?: string | null;
 }
 
 /** 宿主 IPC 接缝。可注入是为了让组件在测试里不碰真实 Tauri。 */
@@ -33,6 +56,38 @@ export type RemoteInvoke = <T = unknown>(
   command: string,
   args?: Record<string, unknown>,
 ) => Promise<T>;
+
+/**
+ * 状态事件的订阅接缝。
+ *
+ * 单独抽出来而不是在组件里直接 `import("@tauri-apps/api/event")`：测试需要一条
+ * 「宿主推来一帧」的路径，而 vitest 里没有事件总线。缺省实现懒加载真实模块，
+ * 不可用（浏览器/测试）时返回一个空的退订函数——进度只是附加信息，不该让面板崩。
+ */
+export type RemoteStatusListener = (
+  event: string,
+  handler: (payload: {
+    state?: unknown;
+    stage?: unknown;
+    reason?: unknown;
+    errorCode?: unknown;
+  }) => void,
+) => Promise<() => void>;
+
+export const defaultStatusListener: RemoteStatusListener = async (event, handler) => {
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const off = await listen<{
+      state?: unknown;
+      stage?: unknown;
+      reason?: unknown;
+      errorCode?: unknown;
+    }>(event, (e) => handler(e.payload ?? {}));
+    return off;
+  } catch {
+    return () => {};
+  }
+};
 
 /**
  * 真实的 Tauri `invoke`，懒加载。
@@ -52,13 +107,13 @@ export const defaultHostInvoke: RemoteInvoke = async <T,>(
 /**
  * 选一个本地可执行文件交给后端上传（路径 3）。
  *
- * 用 Tauri 的对话框插件而不是让用户手打路径：远端项目多半在另一台机器上折腾，
+ * 用 Tauri 的对话框插件而不是让用户手打路径：远端环境多半在另一台机器上折腾，
  * 打错一个字符得到的是「scp 失败」而不是「路径不存在」。
  *
  * 返回 null 表示用户取消。插件不可用（浏览器里跑测试）时也返回 null——
  * 这个入口是兜底，不该因为它而让整个设置页崩掉。
  */
-async function pickLocalBinary(): Promise<string | null> {
+export async function pickLocalBinary(): Promise<string | null> {
   try {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const picked = await open({ multiple: false, directory: false });
@@ -68,53 +123,117 @@ async function pickLocalBinary(): Promise<string | null> {
   }
 }
 
-/** 三个受支持的 target（spec §2.4.5），顺序即下拉框顺序。 */
-const ARCHES = [
-  { value: "aarch64-apple-darwin", label: "macOS (Apple Silicon)" },
-  { value: "x86_64-apple-darwin", label: "macOS (Intel)" },
-  { value: "x86_64-unknown-linux-gnu", label: "Linux (x86_64)" },
-] as const;
-
-const emptyDraft = (): RemoteProfileDraft => ({
-  id: "",
+const emptyDraft = (): RemoteServerDraft => ({
   label: "",
   host: "",
-  local_path: "",
-  remote_path: "",
-  remote_arch: ARCHES[2].value,
+  port: "",
   binary_version: "",
 });
 
-export interface RemoteProfileDraft extends Omit<RemoteProfileView, never> {}
+/** 草稿 → `remote_upsert` 的 payload。空串一律省略：宿主按「未设置」处理。 */
+function draftPayload(draft: RemoteServerDraft): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    label: draft.label.trim(),
+    host: draft.host.trim(),
+  };
+  const port = Number.parseInt(draft.port.trim(), 10);
+  if (Number.isFinite(port) && port > 0) payload.port = port;
+  const version = draft.binary_version.trim();
+  if (version !== "") payload.binary_version = version;
+  return payload;
+}
 
-export function RemoteSettings({ invoke }: { invoke: RemoteInvoke }) {
+/** 状态 → 用户能读懂的一句话。未知状态回落到原文，便于排查新加的值。 */
+function statusLabel(status: string): string {
+  switch (status) {
+    case "connected":
+      return "已连接";
+    case "connecting":
+      return "连接中";
+    case "installing":
+      return "安装中";
+    case "disconnected":
+      return "已断开";
+    case "error":
+      // 宿主也可能把「连接彻底失败」直接报成 `error`（不只是靠 errorCode）。
+      return "连接失败";
+    default:
+      return status;
+  }
+}
+
+/**
+ * 安装阶段 → 用户能读懂的一句话。
+ *
+ * 首次连接要下载十几 MB（spec §8.2）：没有这句话，用户看到的是一个静止的
+ * 「连接中」，会以为卡死。
+ */
+function stageLabel(stage: string): string {
+  switch (stage) {
+    case "probing":
+      return "正在探测远端平台…";
+    case "downloading":
+      return "正在下载远端组件…";
+    case "uploading":
+      return "正在上传到远端…";
+    case "unpacking":
+      return "正在远端安装…";
+    default:
+      return stage;
+  }
+}
+
+export function RemoteSettings({
+  invoke,
+  listen = defaultStatusListener,
+  onSwitchSlot = () => {},
+  onClose = () => {},
+}: {
+  invoke: RemoteInvoke;
+  /** 状态事件订阅接缝（测试注入）。 */
+  listen?: RemoteStatusListener;
+  /** 切到这台服务器对应的槽位。宿主负责真正的切换动作。 */
+  onSwitchSlot?: (slot: string) => void;
+  /** 关闭承载本面板的对话框（「切换到此服务器」之后调用）。 */
+  onClose?: () => void;
+}) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
-  const [profiles, setProfiles] = useState<RemoteProfileView[]>([]);
-  const [slots, setSlots] = useState<Record<string, SlotState>>({});
-  const [draft, setDraft] = useState<RemoteProfileDraft | null>(null);
+  const [servers, setServers] = useState<RemoteServerView[]>([]);
+  const [slots, setSlots] = useState<Record<string, RemoteSlotState>>({});
+  const [draft, setDraft] = useState<RemoteServerDraft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // 路径 3 的本地文件：按 profile id 记。只在安装失败后由用户点选填进来，
+  // 路径 3 的本地文件：按服务器 id 记。只在安装失败后由用户点选填进来，
   // 所以正常情况下这个表是空的——它是兜底，不是配置项。
   const [fromPaths, setFromPaths] = useState<Record<string, string>>({});
-  // 安装阶段，按 profile id。装完（"done"）就清掉，避免长期显示"下载中"。
-  const [stages, setStages] = useState<Record<string, string>>({});
-  const fromPathFor = (id: string): string | null => fromPaths[id] ?? null;
 
   const refresh = useCallback(async () => {
     const on = await invoke<boolean>("remote_enabled");
     setEnabled(on);
     if (!on) return;
-    const listed = await invoke<{
-      enabled: boolean;
-      profiles: RemoteProfileView[];
-    }>("remote_list");
-    setProfiles(listed.profiles ?? []);
+    const listed = await invoke<{ enabled: boolean; servers: RemoteServerView[] }>(
+      "remote_list",
+    );
+    setServers(listed.servers ?? []);
     try {
-      const state = await invoke<{ slots: Record<string, SlotState> }>(
-        "remote_status",
-      );
-      setSlots(state.slots ?? {});
+      const state = await invoke<{
+        slots: Record<
+          string,
+          { status: string; stage?: string; lastError?: string; errorCode?: string }
+        >;
+      }>("remote_status");
+      const next: Record<string, RemoteSlotState> = {};
+      for (const [id, row] of Object.entries(state.slots ?? {})) {
+        next[id] = {
+          status: row.status,
+          stage: row.stage ?? null,
+          // `lastError` 是 v1 的字段名；宿主在 status 事件里叫 `reason`。
+          // 两条读法都认，界面只有一个说法。
+          reason: row.lastError ?? null,
+          errorCode: row.errorCode ?? null,
+        };
+      }
+      setSlots(next);
     } catch {
       // `remote_status` 只在闸门开时可用；取不到就当全部未知，不炸整个面板。
       setSlots({});
@@ -125,36 +244,42 @@ export function RemoteSettings({ invoke }: { invoke: RemoteInvoke }) {
     void refresh().catch((e) => setError(String(e)));
   }, [refresh]);
 
-  // 安装进度（spec §4.1 第 7 步）。事件名带 slot，且 Tauri 的 listen 不支持
-  // 通配符，所以按 profile 逐个注册——注册表随 profiles 变化重建。
+  /**
+   * 实时状态订阅（spec §6.2）。
+   *
+   * 事件名带槽位，而 Tauri 的 `listen` 不支持通配符，所以按服务器逐个注册——
+   * 注册表随服务器列表变化重建。`installing` 期间宿主会带 `stage` 推多帧，
+   * 全部合并进同一个槽位状态，界面据此显示下载/上传/解包。
+   */
+  const serversKey = servers.map((s) => s.id).join(",");
   useEffect(() => {
-    if (enabled !== true || profiles.length === 0) return;
+    if (enabled !== true || serversKey === "") return;
     let disposed = false;
     const offs: Array<() => void> = [];
     void (async () => {
-      try {
-        const { listen } = await import("@tauri-apps/api/event");
-        for (const profile of profiles) {
-          const off = await listen<{ stage: string }>(
-            `app-server://install/progress/${profile.id}`,
-            (event) => {
-              setStages((prev) => ({ ...prev, [profile.id]: event.payload.stage }));
+      for (const id of serversKey.split(",")) {
+        const off = await listen(`app-server://status/${id}`, (payload) => {
+          setSlots((prev) => ({
+            ...prev,
+            [id]: {
+              status: typeof payload.state === "string" ? payload.state : prev[id]?.status ?? "disconnected",
+              stage: typeof payload.stage === "string" ? payload.stage : null,
+              reason: typeof payload.reason === "string" ? payload.reason : null,
+              errorCode: typeof payload.errorCode === "string" ? payload.errorCode : null,
             },
-          );
-          // 卸载发生在 await 之间：此刻必须立刻退订，否则每轮 refresh 都会
-          // 多留一个监听器（spec §4.6 记录的泄漏形态）。
-          if (disposed) off();
-          else offs.push(off);
-        }
-      } catch {
-        // 非 Tauri 环境（测试）没有事件总线；进度只是附加信息。
+          }));
+        });
+        // 卸载发生在 await 之间：此刻必须立刻退订，否则每轮 refresh 都会
+        // 多留一个监听器。
+        if (disposed) off();
+        else offs.push(off);
       }
     })();
     return () => {
       disposed = true;
       for (const off of offs) off();
     };
-  }, [enabled, profiles]);
+  }, [enabled, serversKey, listen]);
 
   // 闸门未知（首帧）与关闭都返回 null：多渲染一帧表单再撤掉会造成闪烁。
   if (enabled !== true) return null;
@@ -175,17 +300,31 @@ export function RemoteSettings({ invoke }: { invoke: RemoteInvoke }) {
   const save = () =>
     act("保存", async () => {
       if (!draft) return;
-      await invoke("remote_upsert", { profile: draft });
+      await invoke("remote_upsert", { server: draftPayload(draft) });
       setDraft(null);
+    });
+
+  const switchTo = (id: string) => {
+    onSwitchSlot(id);
+    onClose();
+  };
+
+  const setFromPath = (id: string, path: string | null) =>
+    setFromPaths((prev) => {
+      // 取消 = 移除该键，而不是存一个 null：「有没有键」就是「是否走路径 3」。
+      const next = { ...prev };
+      if (path === null) delete next[id];
+      else next[id] = path;
+      return next;
     });
 
   return (
     <section className="flex flex-col gap-4">
       <header className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">远程项目</h3>
+        <h3 className="text-sm font-medium">远程服务器</h3>
         <button
           type="button"
-          className="rounded border border-border px-2 py-1 text-xs"
+          className="rounded border border-line px-2 py-1 text-xs"
           disabled={busy}
           onClick={() => setDraft(emptyDraft())}
         >
@@ -194,67 +333,74 @@ export function RemoteSettings({ invoke }: { invoke: RemoteInvoke }) {
       </header>
 
       {error !== null ? (
-        <p role="alert" className="text-xs text-danger">
+        <p role="alert" className="text-xs text-trace-danger">
           {error}
         </p>
       ) : null}
 
-      {profiles.length === 0 ? (
+      {servers.length === 0 ? (
         <p className="text-xs text-fg-subtle">
-          还没有远端项目。新增后会经 ssh 在那台机器上跑一个常驻 yi-agent。
+          还没有服务器。新增后会用 ssh 在那台机器上跑一个常驻 yi-agent。
         </p>
       ) : (
         <ul className="flex flex-col gap-3">
-          {profiles.map((profile) => (
-            <RemoteRow
-              key={profile.id}
-              profile={profile}
-              slot={slots[profile.id]}
+          {servers.map((server) => (
+            <ServerRow
+              key={server.id}
+              server={server}
+              slot={slots[server.id]}
               busy={busy}
-              stage={stages[profile.id] ?? null}
-              fromPath={fromPaths[profile.id] ?? null}
-              onPickFrom={(path) =>
-                setFromPaths((prev) => {
-                  // 取消 = 移除该键，而不是存一个 null：`fromPathFor` 用
-                  // 「有没有键」判断是否为路径 3，存 null 会让它误判为已选。
-                  const next = { ...prev };
-                  if (path === null) delete next[profile.id];
-                  else next[profile.id] = path;
-                  return next;
+              fromPath={fromPaths[server.id] ?? null}
+              onPickFrom={(path) => setFromPath(server.id, path)}
+              onEdit={() =>
+                setDraft({
+                  label: server.label,
+                  host: server.host,
+                  port: server.port == null ? "" : String(server.port),
+                  binary_version: server.binary_version ?? "",
                 })
               }
-              onEdit={() => setDraft({ ...profile })}
               onRemove={() =>
                 act("删除", async () => {
-                  await invoke("remote_remove", { profileId: profile.id });
+                  await invoke("remote_remove", { serverId: server.id });
                 })
               }
               onConnect={() =>
                 act("连接", async () => {
-                  // from 只在自动安装失败后才有值：路径 3 是兜底，
+                  // fromPath 只在自动安装失败后才有值：路径 3 是兜底，
                   // 不是常规路径（spec §2.4）。
                   await invoke("remote_connect", {
-                    profileId: profile.id,
-                    from: fromPathFor(profile.id),
+                    serverId: server.id,
+                    fromPath: fromPaths[server.id] ?? null,
                   });
                 })
               }
               onDisconnect={() =>
                 act("断开", async () => {
-                  await invoke("remote_disconnect", { profileId: profile.id });
+                  await invoke("remote_disconnect", { serverId: server.id });
                 })
               }
+              onTrustAndRetry={() =>
+                act("信任主机", async () => {
+                  await invoke("remote_trust_host", {
+                    host: server.host,
+                    port: server.port ?? null,
+                  });
+                  await invoke("remote_connect", { serverId: server.id });
+                })
+              }
+              onSwitch={() => switchTo(server.id)}
             />
           ))}
         </ul>
       )}
 
       {draft !== null ? (
-        <ProfileForm
+        <ServerForm
           draft={draft}
           onChange={setDraft}
           busy={busy}
-          onSave={save}
+          onSave={() => void save()}
           onCancel={() => setDraft(null)}
         />
       ) : null}
@@ -262,52 +408,44 @@ export function RemoteSettings({ invoke }: { invoke: RemoteInvoke }) {
   );
 }
 
-/** 安装阶段 → 用户能读懂的一句话。未知阶段回落到原文，便于排查新加的阶段。 */
-function stageLabel(stage: string): string {
-  switch (stage) {
-    case "downloading":
-      return "正在下载远端组件…";
-    case "uploading":
-      return "正在上传到远端…";
-    case "unpacking":
-      return "正在远端安装…";
-    default:
-      return stage;
-  }
-}
-
-function RemoteRow({
-  profile,
+function ServerRow({
+  server,
   slot,
   busy,
-  stage,
   fromPath,
   onPickFrom,
   onEdit,
   onRemove,
   onConnect,
   onDisconnect,
+  onTrustAndRetry,
+  onSwitch,
 }: {
-  profile: RemoteProfileView;
-  slot: SlotState | undefined;
+  server: RemoteServerView;
+  slot: RemoteSlotState | undefined;
   busy: boolean;
-  stage: string | null;
   fromPath: string | null;
   onPickFrom: (path: string | null) => void;
   onEdit: () => void;
   onRemove: () => void;
   onConnect: () => void;
   onDisconnect: () => void;
+  onTrustAndRetry: () => void;
+  onSwitch: () => void;
 }) {
   const status = slot?.status ?? "disconnected";
-  const reason = slot?.lastError ?? null;
+  const reason = slot?.reason ?? null;
+  const stage = slot?.stage ?? null;
+  const untrustedHostKey = slot?.errorCode === "host_key_untrusted";
+  const target = server.port == null ? server.host : `${server.host}:${server.port}`;
   return (
-    <li className="rounded border border-border p-3">
+    <li className="rounded border border-line p-3">
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <p className="truncate text-sm">{profile.label || profile.id}</p>
+          <p className="truncate text-sm">{server.label || server.id}</p>
           <p className="truncate text-xs text-fg-subtle">
-            {profile.host} · {profile.remote_path}
+            {target}
+            {server.binary_version ? ` · 版本 ${server.binary_version}` : ""}
           </p>
         </div>
         <StatusPill status={status} />
@@ -315,32 +453,53 @@ function RemoteRow({
 
       {/* 断线时必须给出原因：只说「已断开」用户唯一能做的只有等待。 */}
       {status !== "connected" && reason !== null ? (
-        <p className="mt-2 break-words text-xs text-danger">{reason}</p>
+        <p className="mt-2 break-words text-xs text-trace-danger">{reason}</p>
+      ) : null}
+
+      {/*
+       * 主机指纹第一次见到时 ssh 会直接失败（`StrictHostKeyChecking=yes`）。
+       * 这不是「连接坏了」，而是一次需要用户确认的信任决定：把指纹记进
+       * known_hosts 之后同一台机器不会再问。所以这里不让他手敲
+       * `ssh-keyscan`，而是给一个明确的「信任并重试」。
+       */}
+      {untrustedHostKey ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2 rounded border border-amber-400/40 bg-amber-500/10 p-2">
+          <p className="min-w-0 flex-1 text-xs text-fg-muted">
+            这台主机的主机密钥尚未被信任。信任后会把它的指纹写入 known_hosts，
+            之后的连接不再询问。
+          </p>
+          <button
+            type="button"
+            className="shrink-0 rounded border border-line-strong px-2 py-1 text-xs"
+            disabled={busy}
+            onClick={onTrustAndRetry}
+          >
+            信任主机并重试
+          </button>
+        </div>
       ) : null}
 
       {/* 路径 3（spec §2.4.2）的入口。只在已经失败过时出现：能自动装成的
           情况下给一个「手动选文件」按钮，只会让用户以为必须自己准备二进制。 */}
-      {status !== "connected" && reason !== null ? (
+      {status !== "connected" && reason !== null && !untrustedHostKey ? (
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <button
             type="button"
-            className="rounded border border-border px-2 py-1 text-xs"
+            className="rounded border border-line px-2 py-1 text-xs"
             disabled={busy}
             onClick={async () => {
               const picked = await pickLocalBinary();
               if (picked !== null) onPickFrom(picked);
             }}
           >
-            改用本地二进制
+            手动上传二进制
           </button>
           {fromPath !== null ? (
             <>
-              <span className="truncate text-xs text-fg-subtle">
-                将上传 {fromPath}
-              </span>
+              <span className="truncate text-xs text-fg-subtle">将上传 {fromPath}</span>
               <button
                 type="button"
-                className="rounded border border-border px-2 py-1 text-xs"
+                className="rounded border border-line px-2 py-1 text-xs"
                 disabled={busy}
                 onClick={() => onPickFrom(null)}
               >
@@ -351,8 +510,6 @@ function RemoteRow({
         </div>
       ) : null}
 
-      {/* 首次连接要下载十几 MB（spec §8.2）：没有这句话，用户看到的是一个
-          静止的「连接中」，会以为卡死。 */}
       {status !== "connected" && stage !== null && stage !== "done" ? (
         <p className="mt-2 text-xs text-fg-subtle">{stageLabel(stage)}</p>
       ) : null}
@@ -361,7 +518,7 @@ function RemoteRow({
         {status === "connected" ? (
           <button
             type="button"
-            className="rounded border border-border px-2 py-1 text-xs"
+            className="rounded border border-line px-2 py-1 text-xs"
             disabled={busy}
             onClick={onDisconnect}
           >
@@ -370,16 +527,24 @@ function RemoteRow({
         ) : (
           <button
             type="button"
-            className="rounded border border-border px-2 py-1 text-xs"
+            className="rounded border border-line px-2 py-1 text-xs"
             disabled={busy}
             onClick={onConnect}
           >
-            重连
+            连接
           </button>
         )}
         <button
           type="button"
-          className="rounded border border-border px-2 py-1 text-xs"
+          className="rounded border border-line px-2 py-1 text-xs"
+          disabled={busy}
+          onClick={onSwitch}
+        >
+          切换到此服务器
+        </button>
+        <button
+          type="button"
+          className="rounded border border-line px-2 py-1 text-xs"
           disabled={busy}
           onClick={onEdit}
         >
@@ -387,7 +552,7 @@ function RemoteRow({
         </button>
         <button
           type="button"
-          className="rounded border border-border px-2 py-1 text-xs"
+          className="rounded border border-line px-2 py-1 text-xs"
           disabled={busy}
           onClick={onRemove}
         >
@@ -398,34 +563,32 @@ function RemoteRow({
   );
 }
 
-function StatusPill({ status }: { status: SlotState["status"] }) {
-  const text =
-    status === "connected"
-      ? "已连接"
-      : status === "connecting"
-        ? "连接中"
-        : "已断开";
+function StatusPill({ status }: { status: string }) {
+  const tone = status === "connected" ? "emerald" : status === "error" ? "red" : "fg";
+  const dot =
+    tone === "emerald" ? "bg-emerald-500" : tone === "red" ? "bg-red-500" : "bg-fg-faint";
   return (
-    <span className="shrink-0 rounded bg-surface px-2 py-0.5 text-xs">
-      {text}
+    <span className="inline-flex shrink-0 items-center gap-1 rounded bg-surface px-2 py-0.5 text-xs">
+      <span aria-hidden="true" className={`inline-block size-2 rounded-full ${dot}`} />
+      {statusLabel(status)}
     </span>
   );
 }
 
-function ProfileForm({
+function ServerForm({
   draft,
   onChange,
   busy,
   onSave,
   onCancel,
 }: {
-  draft: RemoteProfileDraft;
-  onChange: (next: RemoteProfileDraft) => void;
+  draft: RemoteServerDraft;
+  onChange: (next: RemoteServerDraft) => void;
   busy: boolean;
   onSave: () => void;
   onCancel: () => void;
 }) {
-  const field = (key: keyof RemoteProfileDraft) => ({
+  const field = (key: keyof RemoteServerDraft) => ({
     value: draft[key],
     onChange: (event: { target: { value: string } }) =>
       onChange({ ...draft, [key]: event.target.value }),
@@ -433,81 +596,52 @@ function ProfileForm({
 
   return (
     <form
-      className="flex flex-col gap-2 rounded border border-border p-3"
+      className="flex flex-col gap-2 rounded border border-line p-3"
       onSubmit={(event) => {
         event.preventDefault();
         onSave();
       }}
     >
       <label className="text-xs">
-        标识（小写字母/数字/连字符，用作目录名）
-        <input
-          className="mt-1 w-full rounded border border-border bg-transparent px-2 py-1"
-          {...field("id")}
-        />
-      </label>
-      <label className="text-xs">
         显示名
         <input
-          className="mt-1 w-full rounded border border-border bg-transparent px-2 py-1"
+          className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
           {...field("label")}
         />
       </label>
       <label className="text-xs">
         ssh 目标（`user@host`，可用 ~/.ssh/config 里的别名）
         <input
-          className="mt-1 w-full rounded border border-border bg-transparent px-2 py-1"
+          className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
           {...field("host")}
         />
       </label>
       <label className="text-xs">
-        本机目录（这台机器上的项目路径）
+        端口（留空则用 ssh 默认的 22）
         <input
-          className="mt-1 w-full rounded border border-border bg-transparent px-2 py-1"
-          {...field("local_path")}
+          className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
+          inputMode="numeric"
+          {...field("port")}
         />
       </label>
       <label className="text-xs">
-        远端目录（那台机器上的项目路径）
+        远端二进制版本（留空则与本机对齐）
         <input
-          className="mt-1 w-full rounded border border-border bg-transparent px-2 py-1"
-          {...field("remote_path")}
-        />
-      </label>
-      <label className="text-xs">
-        远端平台
-        <select
-          className="mt-1 w-full rounded border border-border bg-transparent px-2 py-1"
-          value={draft.remote_arch}
-          onChange={(event) =>
-            onChange({ ...draft, remote_arch: event.target.value })
-          }
-        >
-          {ARCHES.map((arch) => (
-            <option key={arch.value} value={arch.value}>
-              {arch.label}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="text-xs">
-        远端二进制版本（留空则用本机版本）
-        <input
-          className="mt-1 w-full rounded border border-border bg-transparent px-2 py-1"
+          className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
           {...field("binary_version")}
         />
       </label>
       <div className="flex gap-2">
         <button
           type="submit"
-          className="rounded border border-border px-2 py-1 text-xs"
+          className="rounded border border-line px-2 py-1 text-xs"
           disabled={busy}
         >
           保存
         </button>
         <button
           type="button"
-          className="rounded border border-border px-2 py-1 text-xs"
+          className="rounded border border-line px-2 py-1 text-xs"
           onClick={onCancel}
         >
           取消

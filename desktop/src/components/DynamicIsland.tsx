@@ -51,7 +51,11 @@ export function DynamicIsland({
 }: {
   model: IslandModel;
   now: number;
-  onOpen: (threadId: string) => void;
+  /**
+   * 点开岛上的某一行。第二个参数是它所属的槽位（`local` 或服务器 id）：远端
+   * 会话的 thread id 在本机不存在，跳转前必须先按槽位切过去。
+   */
+  onOpen: (threadId: string, slot: string) => void;
   screen?: ScreenNotchInfo;
   phase?: IslandPhase;
   onMouseEnter?: () => void;

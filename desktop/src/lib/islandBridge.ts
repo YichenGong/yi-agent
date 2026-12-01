@@ -16,6 +16,15 @@ export function collectIslandInputs(
   groups: readonly WorkspaceGroup[],
   pinned: readonly ThreadSummary[],
   store: ThreadStore,
+  /**
+   * 这些会话属于哪个槽位。
+   *
+   * 侧栏的 `groups`/`pinned` 描述的是**当前活动槽位**的列表（非活动槽位的帧
+   * 不写视图，见 `ownsThreadView`），所以这里的每一条都属于活动槽位。浮窗
+   * 跳转要带着它回来：`island://open-thread` 的 payload 是 `{slot, threadId}`，
+   * 主窗口据此先切槽位再选会话。
+   */
+  slot: string = "local",
 ): IslandInput[] {
   const titles = new Map<string, string>();
   // 先写分组里的，再用置顶覆盖：置顶是更权威的那份。
@@ -38,6 +47,7 @@ export function collectIslandInputs(
     // failed），故这是一次同集合收窄，不是掩盖类型不匹配。
     const outcome = (view.session.lastStatus ?? null) as IslandOutcome | null;
     inputs.push({
+      slot,
       threadId,
       title,
       status: view.status,

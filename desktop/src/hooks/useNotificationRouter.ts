@@ -10,6 +10,7 @@ import type { SubagentRailStore } from "../lib/subagents";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { ownsThreadView } from "../lib/slotRouting";
 import type { Notification } from "../lib/generated/Notification";
+import type { ApprovalRequest } from "../lib/protocol";
 import { isSideNotification } from "../lib/sideNotification";
 import { parseTheme } from "../lib/theme";
 import { notifyModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
@@ -107,6 +108,14 @@ export interface NotificationRouterDeps {
    * 都走这里，Tab 的副作用只有一处。
    */
   changeDetailTab: (tab: "subagents" | "diff" | "processes") => void;
+  /**
+   * 后台槽位（非活动）到达的审批请求。
+   *
+   * 不弹当前对话框——那会让用户在本地界面上批准一台远端服务器的命令，而对话框
+   * 里没有任何地方说明这条请求来自哪台机器。改由这里登记到「按槽位的待审批
+   * 队列」，并让环境切换器亮红点；用户切过去时再把队首弹出来。
+   */
+  onBackgroundApproval?: (slot: Slot, request: ApprovalRequest) => void;
 }
 
 export function createNotificationRouter(deps: NotificationRouterDeps) {
@@ -133,6 +142,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     trace,
     changeDetailTab,
     setListSynced,
+    onBackgroundApproval,
   } = deps;
 
   return (client: RpcClient, slot: Slot = LOCAL_SLOT) => {
@@ -387,8 +397,18 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         if (n.method === "turn/completed") void sess.refreshThreads();
       });
       client.onApproval((r) => {
-        store.setApproval(r);
-        force((v) => v + 1);
+        // 审批绑定来源槽位：`respond` 必须回到**发出它的那条连接**。审批 id 只在
+        // 那条 app-server 里有意义，发到别的槽位是一个必然被拒的请求（甚至可能
+        // 撞上另一个槽位里同 id 的请求）。
+        const owned = { ...r, sourceSlot: slot };
+        // 只有活动槽位直接弹框。非活动槽位的请求若也弹，用户会在「本机」界面上
+        // 批准一台 SSH 服务器的命令，而对话框里没有任何东西说明来源。
+        if (ownsThreadView(slot, activeSlotRef.current, "thread/approval")) {
+          store.setApproval(owned);
+          force((v) => v + 1);
+          return;
+        }
+        onBackgroundApproval?.(slot, owned);
       });
       client.onStatus((s) => {
         setStatus(s.state);
