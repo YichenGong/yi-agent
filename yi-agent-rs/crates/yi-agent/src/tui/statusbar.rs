@@ -107,6 +107,20 @@ impl StatusBarState {
     pub fn display_output_tokens(&self) -> u64 {
         self.display_output
     }
+
+    /// 恢复历史会话时直接把展示值与目标值对齐到上次请求的用量。
+    ///
+    /// 不走插值：若只写 `target_*` 而不写 `display_*`，首帧会从 0 爬升，用户
+    /// resume 一个大会话却看到 token 数从 0 涨起——那不是「恢复」，是重放动画。
+    /// `last_usage_time` 清空，避免 `tick` 里的 1s 快照逻辑把刚设的值再改一次。
+    pub fn seed_tokens(&mut self, input: u64, output: u64) {
+        self.target_input = input;
+        self.display_input = input;
+        self.target_output = output;
+        self.display_output = output;
+        self.last_usage_time = None;
+    }
+
     #[cfg(test)]
     pub fn target_output_tokens(&self) -> u64 {
         self.target_output
@@ -975,5 +989,25 @@ mod tests {
             Some(Some(TuiTheme::LIGHT.fg_faint)),
             "the model name must be faint"
         );
+    }
+
+    /// Resume 播种必须一步到位：展示值与目标值同时对齐，且随后 `tick()` 不回弹。
+    ///
+    /// 若只写目标值、让 display 从 0 插值上来，resume 一个大会话会看到 token 数
+    /// 从 0 爬升——那不是恢复。`tick()` 之后的 `last_usage_time` 快照也不能把它
+    /// 改回去，故播种要把该字段清成 `None`。
+    #[test]
+    fn seed_tokens_sets_display_and_target_immediately_without_animation() {
+        let mut state = StatusBarState::default();
+        state.seed_tokens(1234, 56);
+        assert_eq!(state.display_input_tokens(), 1234);
+        assert_eq!(state.display_output_tokens(), 56);
+        // 目标是 display 追赶的基准，播种后两者必须相等，`tick()` 才不会把它们拉回 0。
+        assert_eq!(state.target_input, 1234);
+        assert_eq!(state.target_output, 56);
+
+        state.tick();
+        assert_eq!(state.display_input_tokens(), 1234, "tick 不得让播种值回弹");
+        assert_eq!(state.display_output_tokens(), 56, "tick 不得让播种值回弹");
     }
 }

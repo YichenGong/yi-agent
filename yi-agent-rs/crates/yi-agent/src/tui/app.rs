@@ -240,6 +240,9 @@ pub fn run_tui(
     side_runtime: SideRuntime,
     // `/context` 的只读快照句柄，由 `main.rs` 与 driver 共享同一实例。
     context_inspector: Option<std::sync::Arc<yi_agent_core::ContextInspector>>,
+    // resume 带回来的会话初始状态（模型选择 / effort 覆盖 / 状态栏 token）。
+    // 全新会话传 `TuiSessionSeed::default()`。
+    session_seed: TuiSessionSeed,
 ) -> std::io::Result<()> {
     enable_raw_mode()?;
     // Detect the terminal background BEFORE the alternate screen takes over:
@@ -311,6 +314,7 @@ pub fn run_tui(
         &mut title,
         side_runtime,
         context_inspector.as_ref(),
+        session_seed,
     );
 
     // Try every cleanup step so a failed write cannot leave the terminal in another mode.
@@ -662,6 +666,26 @@ pub fn run_tui_with_backend_and_events_themed<B: Backend, E: EventSource>(
     .map(|_dropped| ())
 }
 
+/// 会话级 UI 的初始种子：resume 时把上次的模型选择、effort 覆盖与状态栏
+/// token 带回首帧。
+///
+/// 收成一个结构而不是继续加函数参数：`run_tui` / `run_loop_with_side` 的参数
+/// 已经很长，再加三个 `Option`/整数会让调用点难以核对。全新会话用
+/// [`TuiSessionSeed::default`]，等价于今天「UI 从空开始」的行为。
+#[derive(Debug, Clone, Default)]
+pub struct TuiSessionSeed {
+    /// 用户上次选中的清单**显示名**（`/model <name>` 落盘的那个）。`None` = 跟随
+    /// 清单 `default_model`，或本次启动被 CLI/注入覆盖。
+    pub model_ref: Option<String>,
+    /// 上次的 effort 会话覆盖（`/effort <tier>`）。故意与条目默认分开：恢复后
+    /// `/effort default` 要回落到条目默认，而不是把这个旧覆盖当成默认。
+    pub effort_override: Option<String>,
+    /// 上次请求的 prompt 总 token（状态栏静态播种，不做爬升动画）。
+    pub input_tokens: u64,
+    /// 上次请求的 output token。
+    pub output_tokens: u64,
+}
+
 /// 会话级 UI 状态：用户选的模型与 effort、状态栏、成本累计。
 ///
 /// 这些值「活到下一帧」——任何时刻都可读可写，没有「必须在此之前释放」
@@ -683,12 +707,29 @@ struct SessionUi {
 }
 
 impl SessionUi {
+    /// 全新会话入口：等价于 `with_seed(model, &TuiSessionSeed::default())`。
+    /// 生产路径统一走 `with_seed`（resume 要带种子），本方法留给测试与「无种子」
+    /// 的显式调用点，故在非测试构建里标记为允许未使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(model: &str) -> Self {
+        Self::with_seed(model, &TuiSessionSeed::default())
+    }
+
+    /// [`Self::new`] 加上 resume 带回来的初始种子。
+    ///
+    /// 全新会话走 `TuiSessionSeed::default()`，与改动前逐字等价（空覆盖、空
+    /// token）。状态栏仅在确有历史用量时播种：0/0 直接留空，避免一次无意义的
+    /// `seed_tokens(0, 0)`（结果虽相同，但语义上是「没有历史」而非「历史为 0」）。
+    fn with_seed(model: &str, seed: &TuiSessionSeed) -> Self {
+        let mut statusbar_state = StatusBarState::default();
+        if seed.input_tokens > 0 || seed.output_tokens > 0 {
+            statusbar_state.seed_tokens(seed.input_tokens, seed.output_tokens);
+        }
         Self {
             current_model: model.to_string(),
-            current_model_ref: None,
-            effort_override: None,
-            statusbar_state: StatusBarState::default(),
+            current_model_ref: seed.model_ref.clone(),
+            effort_override: seed.effort_override.clone(),
+            statusbar_state,
             cost_tracker: CostTracker::default(),
         }
     }
@@ -1555,6 +1596,7 @@ fn run_loop<B: Backend, E: EventSource>(
         title,
         SideRuntime::disabled(),
         None,
+        TuiSessionSeed::default(),
     )
 }
 
@@ -1578,6 +1620,8 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     side_runtime: SideRuntime,
     // `/context` 的只读快照句柄。`None` 表示宿主没装配（测试、或没有会话）。
     context_inspector: Option<&std::sync::Arc<yi_agent_core::ContextInspector>>,
+    // resume 带回来的会话初始状态。测试包装器与全新会话传 default。
+    session_seed: TuiSessionSeed,
 ) -> std::io::Result<usize> {
     // 能力判定必须在拆通道**之前**:`SideRuntime::is_enabled` 是唯一判据,
     // 拆开之后只剩 `Option`,各处很容易把「通道还在」当成「能力还在」。
@@ -1594,7 +1638,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     // 三组状态各自打包：会话/模型选择、浮层、循环记账。它们的共同点是
     // 「活到下一帧、任何时刻可读可写」，没有 D1 那种「必须在此之前释放」
     // 的时序约束，散在那里只是让 538 行的循环更难读。
-    let mut session_ui = SessionUi::new(model);
+    let mut session_ui = SessionUi::with_seed(model, &session_seed);
     let mut side_session = SideSession::new(theme);
     side_session.entry_id = entry_seed;
     let mut popup_stack = PopupStack::new();
@@ -8685,6 +8729,7 @@ mod tests {
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
             None,
+            TuiSessionSeed::default(),
         )
         .unwrap();
 
@@ -8782,6 +8827,7 @@ mod tests {
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
             None,
+            TuiSessionSeed::default(),
         )
         .unwrap();
 
@@ -8904,6 +8950,7 @@ mod tests {
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
             None,
+            TuiSessionSeed::default(),
         )
         .unwrap();
 
@@ -9009,6 +9056,7 @@ mod tests {
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx)
                 .with_entry_seed("entry-approval"),
             None,
+            TuiSessionSeed::default(),
         )
         .unwrap();
 
@@ -9484,6 +9532,7 @@ mod tests {
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_events)
                 .with_entry_seed(SIDE_REPAIR_ENTRY),
             None,
+            TuiSessionSeed::default(),
         )
         .unwrap();
 
@@ -9797,6 +9846,7 @@ mod tests {
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx).with_entry_seed(seeded_entry),
             None,
+            TuiSessionSeed::default(),
         )
         .unwrap();
 
@@ -10142,6 +10192,7 @@ mod tests {
             &mut title,
             crate::tui::app::SideRuntime::new(side_cmd_tx, side_rx),
             None,
+            TuiSessionSeed::default(),
         )
         .unwrap();
 
@@ -15782,6 +15833,39 @@ mod tests {
         );
     }
     // ---- 审查回归：模态、并发与当前会话 ----
+
+    /// resume 的种子必须一次性写进 UI：显示名、effort 覆盖与状态栏 token 都在
+    /// 首帧可见，而不是等用户重新敲一遍 `/model` / `/effort`。
+    ///
+    /// 同时确认 `model_ref` 与 `effort_override` 各自独立：`/effort default`
+    /// 要清的是 `effort_override`，而不能顺手把 `model_ref` 也当成默认清掉。
+    #[test]
+    fn session_ui_with_seed_restores_model_ref_effort_and_statusbar_tokens() {
+        let seed = TuiSessionSeed {
+            model_ref: Some("Resumed".into()),
+            effort_override: Some("high".into()),
+            input_tokens: 4096,
+            output_tokens: 256,
+        };
+        let session = SessionUi::with_seed("actual-model", &seed);
+        assert_eq!(session.current_model, "actual-model");
+        assert_eq!(session.current_model_ref.as_deref(), Some("Resumed"));
+        assert_eq!(session.effort_override.as_deref(), Some("high"));
+        assert_eq!(session.statusbar_state.display_input_tokens(), 4096);
+        assert_eq!(session.statusbar_state.display_output_tokens(), 256);
+    }
+
+    /// 全新会话的 `SessionUi::new` 仍等于「默认种子」，行为零变化。
+    #[test]
+    fn session_ui_new_equals_default_seed() {
+        let fresh = SessionUi::new("m");
+        let seeded = SessionUi::with_seed("m", &TuiSessionSeed::default());
+        assert_eq!(fresh.current_model, seeded.current_model);
+        assert!(fresh.current_model_ref.is_none());
+        assert!(fresh.effort_override.is_none());
+        assert_eq!(fresh.statusbar_state.display_input_tokens(), 0);
+        assert_eq!(fresh.statusbar_state.display_output_tokens(), 0);
+    }
 
     #[test]
     fn review_saved_model_dispatch_records_the_session_selection() {
