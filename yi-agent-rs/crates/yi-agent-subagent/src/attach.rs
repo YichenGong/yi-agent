@@ -763,6 +763,7 @@ mod tests {
             notification_method: "auto".to_string(),
             notification_condition: "unfocused".to_string(),
             terminal_title: true,
+            role_prompt: None,
         }
     }
 
@@ -949,6 +950,7 @@ mod tests {
             notification_method: "auto".to_string(),
             notification_condition: "unfocused".to_string(),
             terminal_title: true,
+            role_prompt: None,
         };
         let socket = directory.path().join("runtime.sock");
 
@@ -1001,6 +1003,7 @@ mod tests {
             notification_method: "auto".to_string(),
             notification_condition: "unfocused".to_string(),
             terminal_title: true,
+            role_prompt: None,
         };
         let socket = directory.path().join("runtime.sock");
 

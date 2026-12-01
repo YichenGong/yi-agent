@@ -55,6 +55,14 @@ pub(crate) async fn handle(
             // 问题。判定函数是 `Arc`、可以搬进 `spawn_blocking`，但这里按请求
             // 现调一次并拷成 `bool`：快照的单位是「这一次列举」，不是「装配」。
             let seed_lead = (state.lead_gate)();
+            // 懒建组长时同时写下基线：组长会话随后照常跑工具，没有基线的 meta
+            // 会在下一次激活时被当成「历史无证据」而退回只读（见
+            // `session_sandbox::resolve_activation_baseline_for_role`）。
+            // 在这里算一次即快照，与 `seed_lead` 同一单位（这一次列举）。
+            let seed_baseline = crate::session_sandbox::SandboxBaseline::from_parts(
+                state.cfg.sandbox,
+                state.cfg.sandbox_promotable,
+            );
             let if_none_match = req
                 .params
                 .get("ifNoneMatch")
@@ -63,7 +71,13 @@ pub(crate) async fn handle(
                 .map(str::to_string);
             tokio::spawn(async move {
                 let reply = tokio::task::spawn_blocking(move || {
-                    let payload = build_list_all_response(&dirs, &workspaces, &statuses, seed_lead);
+                    let payload = build_list_all_response(
+                        &dirs,
+                        &workspaces,
+                        &statuses,
+                        seed_lead,
+                        seed_baseline,
+                    );
                     apply_list_etag(payload, if_none_match.as_deref())
                 })
                 .await;
@@ -99,6 +113,7 @@ pub(crate) async fn handle(
 pub(crate) fn scan_workspace_metas(
     dirs: &[String],
     seed_lead: bool,
+    seed_baseline: crate::session_sandbox::SandboxBaseline,
 ) -> Vec<(String, Option<Vec<crate::thread_store::ThreadMeta>>)> {
     let mut out = Vec::with_capacity(dirs.len());
     for dir in dirs {
@@ -117,8 +132,15 @@ pub(crate) fn scan_workspace_metas(
                 continue;
             }
         };
-        if seed_lead && metas.is_empty() && !crate::driver_worktree::is_driver_worktree(path) {
-            if let Err(e) = crate::lead::ensure_lead_meta(&store, path) {
+        // 条件从「本项目一个会话都没有」放宽为「本项目还没有组长」：有普通会话的
+        // 项目同样需要组长入口，而此前只有空项目才会被种。判据用 `is_lead_meta`
+        // （那个函数会一并排除卡片 worktree 里误落盘的假组长），与 `find_lead`
+        // 同一来源。
+        let has_lead = metas.iter().any(crate::thread_store::is_lead_meta);
+        if seed_lead && !has_lead && !crate::driver_worktree::is_driver_worktree(path) {
+            if let Err(e) =
+                crate::lead::ensure_lead_meta_with_baseline(&store, path, Some(seed_baseline))
+            {
                 eprintln!("[app-server] thread/listAll could not ensure a lead for {dir}: {e}");
             }
             // 新落的组长 meta 并入本轮列举结果，否则「本目录的会话」是懒创建
@@ -143,6 +165,7 @@ fn build_list_all_response(
     workspaces: &Arc<WorkspaceIndex>,
     statuses: &HashMap<String, ThreadStatus>,
     seed_lead: bool,
+    seed_baseline: crate::session_sandbox::SandboxBaseline,
 ) -> serde_json::Value {
     let summary = |m: &crate::thread_store::ThreadMeta| {
         thread_summary_json_with_status(
@@ -179,7 +202,7 @@ fn build_list_all_response(
             }
         };
 
-    for (dir, metas) in scan_workspace_metas(dirs, seed_lead) {
+    for (dir, metas) in scan_workspace_metas(dirs, seed_lead, seed_baseline) {
         // 驱动 worktree(`.worktrees/kanban*`)不是项目：无论目录是否存在、读取是否
         // 失败、里面是否躺着误落盘的幽灵组长，都**永不**顶层成组，也不贡献「自己的
         // 会话」。此前判定写在 `let Some(metas) = metas else { continue; }` 之后，

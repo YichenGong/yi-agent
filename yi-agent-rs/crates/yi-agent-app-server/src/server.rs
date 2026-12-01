@@ -68,9 +68,10 @@ pub(crate) mod runtime_binding;
 // 统一 `#[allow(unused_imports)]`：可达性是契约，不是死代码。
 #[allow(unused_imports)]
 pub(crate) use runtime_binding::{
-    SESSION_PRESERVE_THINKING, current_session_preserve_thinking, extract_prompt, home_dir,
-    instance_home_dir, production_factory, production_factory_with_binding, project_key,
-    skills_home_dir, with_session_preserve_thinking,
+    SESSION_IS_LEAD, SESSION_PRESERVE_THINKING, current_session_is_lead,
+    current_session_preserve_thinking, extract_prompt, home_dir, instance_home_dir,
+    production_factory, production_factory_with_binding, project_key, skills_home_dir,
+    with_session_is_lead, with_session_preserve_thinking,
 };
 
 pub(crate) mod rpc_io;

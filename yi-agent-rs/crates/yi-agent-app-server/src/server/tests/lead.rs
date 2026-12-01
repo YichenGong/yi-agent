@@ -1325,3 +1325,198 @@ async fn thread_lead_follows_a_live_flag_flip() {
 
     h.shutdown().await;
 }
+
+/// `thread/listAll` 必须为**任何**缺组长的项目懒建组长，而不只是空项目。
+///
+/// 收紧到「一个会话都没有」时，一个有普通会话的项目永远拿不到组长入口——用户
+/// 看不到它，也就永远不会打开它。这里用真实的 `thread/listAll`（而不是纯函数）
+/// 走完整条路径：索引 → 扫描 → 落盘 → 同一响应里可见。
+///
+/// 门控必须是**会翻转**的闭包：`constant(true)` 的实现即使把 `seed_lead` 读成
+/// 常量也照样绿，那正好掩盖「关掉开关仍写盘」的回归。
+#[tokio::test(flavor = "multi_thread")]
+async fn list_all_seeds_lead_for_non_empty_project_when_flag_on() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let project = git_project(&dir.path().join("proj"));
+    let project_str = project.to_string_lossy().to_string();
+    // 一个普通会话，没有组长。这正是旧条件下永远种不出组长的形状。
+    write_meta(&project, "t-plain", "普通会话", None, None);
+    assert!(!has_lead_meta(&project), "precondition: no lead yet");
+
+    let switch = Arc::new(AtomicBool::new(true));
+    let observed = Arc::clone(&switch);
+    let gate: crate::lead_gate::LeadGate = Arc::new(move || observed.load(Ordering::Relaxed));
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.sandbox = yi_agent_tools::SandboxMode::WorkspaceWrite;
+    cfg.sandbox_promotable = false;
+    let mut h = Harness::with_cfg_and_lead_gate(cfg, gate).await;
+    initialize(&mut h).await;
+    add_workspace(&mut h, 11, &project_str).await;
+
+    // 开关开着：懒建发生，且新组长就在**本次**响应里。
+    let all = list_all(&mut h).await;
+    let entries: Vec<serde_json::Value> = all["result"]["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .flat_map(|g| g["threads"].as_array().cloned().unwrap_or_default())
+        .collect();
+    let lead_entry = entries
+        .iter()
+        .find(|t| t["role"] == serde_json::json!("lead"))
+        .unwrap_or_else(|| panic!("a non-empty project must get its lead: {all}"));
+    let lead_id = lead_entry["thread_id"]
+        .as_str()
+        .expect("lead id")
+        .to_string();
+
+    // 落盘事实：基线非空，且正是本次配置的默认值。没有它，组长下次激活会被
+    // 当成「历史无证据」退回只读。
+    let stored = crate::thread_store::ThreadStore::new(&project)
+        .load(&lead_id)
+        .expect("load")
+        .expect("the lead meta must be on disk")
+        .meta;
+    let baseline = stored
+        .sandbox_baseline
+        .expect("a lazily seeded lead must carry a sandbox baseline");
+    assert_eq!(
+        baseline.mode,
+        yi_agent_tools::SandboxMode::WorkspaceWrite,
+        "the seeded baseline must be the host default, not read-only"
+    );
+
+    // 关掉开关：磁盘上不许多出第二个组长，也不许改写现有那个的来源路径。
+    switch.store(false, Ordering::Relaxed);
+    let before = crate::thread_store::ThreadStore::new(&project)
+        .list()
+        .expect("list")
+        .len();
+    let off = list_all(&mut h).await;
+    assert!(
+        off["result"]["groups"].is_array(),
+        "listAll must answer: {off}"
+    );
+    let after = crate::thread_store::ThreadStore::new(&project)
+        .list()
+        .expect("list")
+        .len();
+    assert_eq!(
+        before, after,
+        "a disabled gate must not write anything to disk"
+    );
+
+    h.shutdown().await;
+}
+
+/// 有历史但无基线的**存量组长**，激活时必须采纳当前默认基线，而不是只读。
+///
+/// 这是升级安装的真实形状：组长在基线机制之前就被懒建出来，`.jsonl` 里还有
+/// 之前的对话。若按普通会话的「有历史 + 无记录 ⇒ 只读」处理，组长每次重启都会
+/// 静默变得不能干活。
+#[test]
+fn lead_resume_without_saved_baseline_adopts_default_not_readonly() {
+    let configured = crate::session_sandbox::SandboxBaseline::from_parts(
+        yi_agent_tools::SandboxMode::WorkspaceWrite,
+        false,
+    );
+
+    // 普通会话：同样的输入（有历史、无记录）仍是保守的只读回退。这一臂是负向
+    // 对照——没有它，把 `is_lead` 写成恒真也能让上面的断言通过。
+    let plain = crate::session_sandbox::resolve_activation_baseline_for_role(
+        None, None, None, configured, true, false,
+    );
+    assert_eq!(
+        plain.baseline,
+        crate::session_sandbox::SandboxBaseline::from_parts(
+            yi_agent_tools::SandboxMode::ReadOnly,
+            false
+        ),
+        "a plain conversation with unrecorded history must stay read-only"
+    );
+
+    // 组长：采纳默认值，并被标记为需要落盘（此后不再反复询问）。
+    let lead = crate::session_sandbox::resolve_activation_baseline_for_role(
+        None, None, None, configured, true, true,
+    );
+    assert_eq!(
+        lead.baseline, configured,
+        "a lead without a saved baseline must adopt today's default"
+    );
+    assert!(
+        lead.should_persist(),
+        "the adopted baseline must be written back so it never re-resolves"
+    );
+
+    // 组长**有**记录时照常遵守记录：异常不得覆盖事实。
+    let saved = crate::session_sandbox::SandboxBaseline::from_parts(
+        yi_agent_tools::SandboxMode::ReadOnly,
+        false,
+    );
+    let recorded = crate::session_sandbox::resolve_activation_baseline_for_role(
+        Some(saved),
+        None,
+        None,
+        configured,
+        true,
+        true,
+    );
+    assert_eq!(
+        recorded.baseline, saved,
+        "a recorded lead baseline must never be widened by the role exception"
+    );
+}
+
+/// 组长角色提示词只在 `is_lead` 时进入 prompt，且落在**最后**。
+///
+/// 两段断言缺一不可：只断言「包含」会让一个坏实现（往用户段之前拼）通过；只断言
+/// 「位置」又会漏掉「普通会话也拿到了」。位置这条尤其重要——spec §4.3 要求它在
+/// 默认提示词、用户 prompt、项目指令之后。
+#[test]
+fn lead_session_receives_lead_system_prompt_only_when_enabled() {
+    let project = tempfile::TempDir::new().unwrap();
+    std::fs::write(project.path().join("AGENTS.md"), "PROJECT-RULES").expect("agents");
+
+    let mut cfg = crate::test_support::test_config();
+    cfg.workdir = project.path().to_path_buf();
+    cfg.system_prompt = Some("USER-SEGMENT".into());
+
+    // 普通会话：没有任何组长字样。
+    let plain = crate::server::with_session_is_lead(false, || {
+        yi_agent_runtime::bootstrap::build_system_prompt(&cfg)
+    });
+    assert!(
+        !plain.contains("常驻组长"),
+        "a normal session must not receive the lead charter"
+    );
+
+    // 组长：带角色段，且角色段在所有既有块之后。
+    let mut lead_cfg = cfg.clone();
+    lead_cfg.role_prompt = Some(crate::lead::LEAD_SYSTEM_PROMPT.to_string());
+    let lead = crate::server::with_session_is_lead(true, || {
+        yi_agent_runtime::bootstrap::build_system_prompt(&lead_cfg)
+    });
+    assert!(
+        lead.contains("常驻组长"),
+        "a lead session must receive the lead charter"
+    );
+    let user_at = lead.find("USER-SEGMENT").expect("user segment present");
+    let project_at = lead.find("PROJECT-RULES").expect("project rules present");
+    let role_at = lead
+        .find(crate::lead::LEAD_SYSTEM_PROMPT)
+        .expect("role segment present");
+    assert!(
+        user_at < project_at && project_at < role_at,
+        "order must be user -> project -> role, got user={user_at} project={project_at} role={role_at}"
+    );
+    // 角色段是**末尾**：它之后不应再有 AGENTS.md 或环境块。
+    assert_eq!(
+        lead.rfind("Project instructions (AGENTS.md):")
+            .map(|at| at < role_at),
+        Some(true),
+        "the role segment must come after the project instructions block"
+    );
+}

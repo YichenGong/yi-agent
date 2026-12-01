@@ -35,12 +35,19 @@ pub(crate) fn project_root_of(project_key: &str) -> Option<String> {
 /// 只经 `store` 落盘 meta,不触碰 agent / runtime / 任何 `cfg` 字段,故**不需要**
 /// `RuntimeConfig`:把它列在签名里只会是一个没人读的参数(brief 的签名多带了
 /// `cfg`,经核实无消费方,已去掉)。
-pub(crate) fn resolve_lead_target(project_key: &str) -> anyhow::Result<LeadTarget> {
+/// `sandbox_baseline` 是懒建时写下的基线。传 `Some` 让新组长从一开始就带着
+/// 可用的权限基线；传 `None` 只在调用方确实拿不到配置时（历史上没有这样的调用
+/// 点，保留参数是为了让「必须提供」显式化，而不是靠一个隐式的全局读）。
+pub(crate) fn resolve_lead_target(
+    project_key: &str,
+    sandbox_baseline: Option<crate::session_sandbox::SandboxBaseline>,
+) -> anyhow::Result<LeadTarget> {
     let root = project_root_of(project_key)
         .ok_or_else(|| anyhow::anyhow!("project key has no parent: {project_key}"))?;
     let cwd = Path::new(&root);
     let store = crate::thread_store::ThreadStore::new(cwd);
-    let (meta, _created) = crate::lead::ensure_lead_meta(&store, cwd)?;
+    let (meta, _created) =
+        crate::lead::ensure_lead_meta_with_baseline(&store, cwd, sandbox_baseline)?;
     Ok(LeadTarget {
         cwd: cwd.display().to_string(),
         thread_id: meta.thread_id,

@@ -58,7 +58,17 @@ pub(crate) async fn handle(
                 None => return Ok(Flow::Continue),
             };
             let store = crate::thread_store::ThreadStore::new(Path::new(&cwd));
-            match crate::lead::ensure_lead_meta(&store, Path::new(&cwd)) {
+            // 与 `thread/listAll` 同源：懒建组长时一并写下当前宿主默认基线，
+            // 否则该 meta 在下一次激活时会被当成「无证据」退回只读。
+            let baseline = crate::session_sandbox::SandboxBaseline::from_parts(
+                state.cfg.sandbox,
+                state.cfg.sandbox_promotable,
+            );
+            match crate::lead::ensure_lead_meta_with_baseline(
+                &store,
+                Path::new(&cwd),
+                Some(baseline),
+            ) {
                 Ok((meta, created)) => {
                     write_response(
                         state.hub,

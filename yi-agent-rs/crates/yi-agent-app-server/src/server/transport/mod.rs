@@ -988,7 +988,13 @@ where
                 let Ok(envelope) = envelope else { continue };
                 // 按 project_key 找到该项目的组长。找不到就跳过并记日志:
                 // 一条投递失效不该影响主循环处理其它请求。
-                let target = match resolve_lead_target(&envelope.project_key) {
+                // 懒建时写下这份配置的默认基线：不写的话，新组长在下一次激活
+                // 时会被当成「历史无证据」而退回只读。
+                let baseline = crate::session_sandbox::SandboxBaseline::from_parts(
+                    cfg.sandbox,
+                    cfg.sandbox_promotable,
+                );
+                let target = match resolve_lead_target(&envelope.project_key, Some(baseline)) {
                     Ok(target) => target,
                     Err(error) => {
                         eprintln!(

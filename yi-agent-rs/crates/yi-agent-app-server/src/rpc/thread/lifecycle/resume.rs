@@ -248,7 +248,13 @@ pub(crate) async fn handle(
                 with_session_extra_roots(extra_roots.clone(), || {
                     with_session_reasoning_effort(loaded.meta.reasoning_effort.clone(), || {
                         with_session_preserve_thinking(loaded.meta.preserve_thinking, || {
-                            (state.build_agent)(Some(session), Path::new(&cwd), mode)
+                            // 组长身份取自**落盘 meta**(唯一权威),不是标题或 cwd。
+                            // 与上面 `is_lead_thread` 同一判据,只是这里已经有
+                            // `loaded.meta`,不必再读一次盘。
+                            crate::server::with_session_is_lead(
+                                crate::thread_store::is_lead_meta(&loaded.meta),
+                                || (state.build_agent)(Some(session), Path::new(&cwd), mode),
+                            )
                         })
                     })
                 })
@@ -283,7 +289,9 @@ pub(crate) async fn handle(
             // today's defaults: `state.cfg.sandbox` is what *new* conversations
             // start with, and applying it here would silently widen a session
             // resumed after an unrelated settings change.
-            let resolved_baseline = crate::session_sandbox::resolve_activation_baseline(
+            // 组长是唯一「历史不等于未记录证据」的会话：它是懒建出来的，
+            // 建的时候可能还没有基线机制。见 `resolve_activation_baseline_for_role`。
+            let resolved_baseline = crate::session_sandbox::resolve_activation_baseline_for_role(
                 loaded.meta.sandbox_baseline,
                 None,
                 None,
@@ -292,6 +300,7 @@ pub(crate) async fn handle(
                     state.cfg.sandbox_promotable,
                 ),
                 has_history,
+                crate::thread_store::is_lead_meta(&loaded.meta),
             );
             if let Some(warning) = resolved_baseline.warning {
                 tracing::warn!(

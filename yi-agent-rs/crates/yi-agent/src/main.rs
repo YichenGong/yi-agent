@@ -6092,6 +6092,7 @@ mod tests {
             notification_method: "auto".into(),
             notification_condition: "unfocused".into(),
             terminal_title: true,
+            role_prompt: None,
         }
     }
 

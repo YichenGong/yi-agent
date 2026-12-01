@@ -136,7 +136,7 @@ pub fn build_prompt_setup(cfg: &RuntimeConfig) -> Result<PromptSetup> {
     let catalog = build_catalog_handle(cfg, &skills);
     let system_prompt = match &catalog {
         Some(handle) => handle.current_system_prompt(),
-        None => resolve_system_prompt(cfg.system_prompt.clone(), &cfg.workdir),
+        None => resolve_system_prompt_with_role(cfg),
     };
     Ok(PromptSetup {
         skills,
@@ -723,12 +723,28 @@ pub(crate) fn load_project_instructions(workdir: &Path) -> Option<String> {
 /// favour of a side that never carried it, so every later caller compiled
 /// without a `workdir` argument and the feature stayed gone. The tests below
 /// exist to make that loss impossible to repeat unnoticed.
+#[cfg(test)]
 fn resolve_system_prompt(user: Option<String>, workdir: &Path) -> Option<String> {
     // One implementation lives in the composer; this keeps the historical
-    // name for callers that assemble a prompt without a live source.
-    Some(crate::live_settings::prompt::base_prompt(
+    // name for the tests that pin the order without a live source.
+    Some(crate::live_settings::prompt::base_prompt_with_role(
         user.as_deref(),
         workdir,
+        None,
+    ))
+}
+
+/// [`resolve_system_prompt`] with the role-specific suffix appended last.
+///
+/// Used by the static assembly path when no composer exists; the composer path
+/// carries the same segment inside the prompt identity (see
+/// `LivePromptComposer::new`), so a live settings refresh re-renders it rather
+/// than dropping it.
+fn resolve_system_prompt_with_role(cfg: &RuntimeConfig) -> Option<String> {
+    Some(crate::live_settings::prompt::base_prompt_with_role(
+        cfg.system_prompt.as_deref(),
+        &cfg.workdir,
+        cfg.role_prompt.as_deref(),
     ))
 }
 

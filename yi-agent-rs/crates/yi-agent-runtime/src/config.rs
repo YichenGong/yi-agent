@@ -141,6 +141,18 @@ pub struct RuntimeConfig {
     /// 是否把项目名与运行状态写进终端标签页标题
     /// （`tui.terminal_title`，默认 true）。
     pub terminal_title: bool,
+    /// 角色专属提示词段（目前只有项目组长用）。
+    ///
+    /// 为什么必须在 `RuntimeConfig` 上、而不是事后往 `cfg.system_prompt` 追加：
+    /// 存在 live 设置源时，`merge_static_and_live` 会用 live 快照的
+    /// `system_prompt` **整体覆盖**静态值，任何只写静态 `system_prompt` 的追加
+    /// 都会在第一次刷新后消失。把它做成 prompt 身份的一部分（composer 在
+    /// catalog 之后追加），静态装配与 live 刷新两条渲染路径就都带上它。
+    ///
+    /// 顺序契约：默认提示词 → 用户段 → 项目指令(AGENTS.md) → 环境 → 日期 →
+    /// catalog → **本段**。角色段必须最后，refresh 追加的任何内容都不能把它挤到
+    /// 前面。
+    pub role_prompt: Option<String>,
 }
 
 /// 来自 CLI flag 或 GUI 请求的纯数据覆盖项。不依赖 clap。
@@ -495,6 +507,8 @@ impl RuntimeConfig {
                 notification_method,
                 notification_condition,
                 terminal_title,
+                // 角色段只由宿主按会话注入；加载器永远不填。
+                role_prompt: None,
             },
             sources,
             live,
@@ -585,6 +599,7 @@ pub(crate) fn sample_config() -> RuntimeConfig {
         notification_method: "auto".to_string(),
         notification_condition: "unfocused".to_string(),
         terminal_title: true,
+        role_prompt: None,
     }
 }
 

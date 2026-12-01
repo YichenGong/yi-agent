@@ -22,6 +22,21 @@ use yi_agent_core::{Tool, ToolMetadata, ToolResult, ToolSource};
 
 use crate::thread_store::{LEAD_ROLE, ThreadMeta, ThreadMode, ThreadStore};
 
+/// 组长会话的角色提示词。
+///
+/// 追加在**整个 prompt 的最后**（见 `RuntimeConfig::role_prompt` 的顺序契约）：
+/// 默认提示词 → 用户段 → 项目指令 → 环境 → 日期 → catalog → 本段。位置在最后是
+/// 有意的——组长身份与只读纪律不能被任何一次设置刷新挤到前面去。
+///
+/// 三条内容各自对应 spec §4.3 的一项要求：身份、工具边界、只读纪律。
+pub const LEAD_SYSTEM_PROMPT: &str = "\
+你是当前项目的常驻组长（Project Lead）。\n\
+职责：跨本项目的普通会话与看板卡片汇总进展、回答项目全局问题、沉淀长期决策与跨会话约定。\n\
+工具规范：\n\
+- 使用 lead_list_threads 与 lead_read_thread 按需只读查看本项目会话与看板卡片，不要臆测未读内容。\n\
+- 使用 lead_remember 记录不可再生的决策理由与长期约定，使用 lead_recall 按需检索；不要把可从会话现算的瞬时状态写入记忆。\n\
+- 你是只读观察者，不直接修改或打断其它会话；若需要用户介入某个会话，请在回复中明确指出会话标题与建议动作。";
+
 /// 一条投给组长的消息。
 ///
 /// `project_key` 在投递侧就算好并随消息携带:主循环收到后据此把消息路由给

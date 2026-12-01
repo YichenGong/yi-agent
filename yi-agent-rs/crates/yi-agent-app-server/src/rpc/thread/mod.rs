@@ -56,7 +56,15 @@ pub(crate) fn scan_workspace_metas_for_test(
     dirs: &[String],
     seed_lead: bool,
 ) -> Vec<(String, Option<Vec<crate::thread_store::ThreadMeta>>)> {
-    crate::rpc::thread::content::list_all::scan_workspace_metas(dirs, seed_lead)
+    crate::rpc::thread::content::list_all::scan_workspace_metas(
+        dirs,
+        seed_lead,
+        // 测试只关心「种不种」，基线取一个固定值即可。
+        crate::session_sandbox::SandboxBaseline::from_parts(
+            yi_agent_tools::SandboxMode::WorkspaceWrite,
+            false,
+        ),
+    )
 }
 
 #[cfg(test)]

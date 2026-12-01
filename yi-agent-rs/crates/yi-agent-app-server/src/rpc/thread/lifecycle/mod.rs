@@ -94,7 +94,11 @@ pub(crate) async fn handle(
                 with_session_extra_roots(extra_roots.clone(), || {
                     with_session_reasoning_effort(None, || {
                         with_session_preserve_thinking(true, || {
-                            (state.build_agent)(None, Path::new(&cwd), mode)
+                            // `thread/start` 永远建普通会话:组长只由
+                            // `ensure_lead_meta` + `thread/resume` 懒创建。
+                            crate::server::with_session_is_lead(false, || {
+                                (state.build_agent)(None, Path::new(&cwd), mode)
+                            })
                         })
                     })
                 })

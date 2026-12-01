@@ -69,6 +69,17 @@ pub(crate) fn project_key(path: &Path) -> PathBuf {
     }
 }
 thread_local! {
+    /// 本次 `build_agent` 调用是否在为一个**组长**会话装配 agent。
+    ///
+    /// 与 [`SESSION_PRESERVE_THINKING`] 同一理由与同一形状：工厂闭包签名带不进
+    /// 这个逐会话参数，而 `build_agent_config` 只认 `RuntimeConfig`。取值的权威
+    /// 来源是落盘的 `ThreadMeta.role`（`lead_memory::is_lead_thread`），调用方在
+    /// 建 agent 之前判定并包一层 [`with_session_is_lead`]。
+    ///
+    /// 工厂**只**用它决定是否注入角色提示词，不参与工具注册：工具集由
+    /// `build_runtime_tooling` 按同一份落盘事实决定，两条路径不能各有一份判定。
+    pub(crate) static SESSION_IS_LEAD: std::cell::RefCell<bool> =
+        const { std::cell::RefCell::new(false) };
     /// 本次 `build_agent` 调用所属会话的 `preserve_thinking`（跨轮 CoT 保留）。
     /// 与 [`SESSION_REASONING_EFFORT`] 同一理由：工厂闭包签名带不进这个逐会话
     /// 参数，而 `build_agent_config` 只认 `RuntimeConfig`（其中没有该字段）。
@@ -96,6 +107,22 @@ pub(crate) fn with_session_preserve_thinking<T>(preserve: bool, f: impl FnOnce()
 /// 工厂内部读取当前会话的 `preserve_thinking`；未设定时按默认 `true` 解释。
 pub(crate) fn current_session_preserve_thinking() -> bool {
     SESSION_PRESERVE_THINKING.with(|slot| slot.borrow().unwrap_or(true))
+}
+/// 在调用工厂(`build_agent`)前声明本次装配是否属于组长会话。
+///
+/// 调用返回后恢复调用前的值，故嵌套调用不会泄漏。默认 `false`：任何没有显式
+/// 声明的调用点（测试、驱动会话、旁支）都不会意外拿到组长角色提示词。
+pub(crate) fn with_session_is_lead<T>(is_lead: bool, f: impl FnOnce() -> T) -> T {
+    SESSION_IS_LEAD.with(|slot| {
+        let prev = slot.replace(is_lead);
+        let out = f();
+        slot.replace(prev);
+        out
+    })
+}
+/// 工厂内部读取本次装配是否在为一个组长会话建 agent。
+pub(crate) fn current_session_is_lead() -> bool {
+    SESSION_IS_LEAD.with(|slot| *slot.borrow())
 }
 /// 生产环境的 agent 工厂:按 thread 的 cwd 覆盖 workdir 与 yolo 后引导一个 agent。
 ///
@@ -145,6 +172,12 @@ pub(crate) fn production_factory_with_binding(
         // **不得**把根集留在共享 `cfg` 里：本工厂按项目目录构建、被同目录多个会话
         // 共享，那样会让 A 会话的关联根泄漏给同目录的其它会话。
         thread_cfg.sandbox_writable_roots = current_session_extra_roots();
+        // 组长会话带角色提示词。它必须落在 `RuntimeConfig` 上（而不是事后往
+        // `system_prompt` 追加）：live 设置源会用快照里的 `system_prompt` 整体
+        // 覆盖静态值，只有进 composer 的 prompt 身份才能挺过第一次刷新。
+        if current_session_is_lead() {
+            thread_cfg.role_prompt = Some(crate::lead::LEAD_SYSTEM_PROMPT.to_string());
+        }
         let model_ref = current_session_model_ref();
         // 取「当前」清单:运行期新增/修改的条目立刻可见(原先持启动快照)。
         let catalog = catalog.current();

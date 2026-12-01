@@ -281,11 +281,15 @@ where
         tracing::debug!(driver = %plugin, workdir, "launching a driven session");
         let thread_id = format!("thread-{}", uuid::Uuid::new_v4());
 
-        let built = (self.build_agent)(
-            None,
-            Path::new(workdir),
-            crate::thread_store::ThreadMode::Yolo,
-        )?;
+        // 被驱动的会话不是组长：组长只按项目懒创建，驱动会话永远带
+        // `driver_project`，两者互斥。
+        let built = crate::server::with_session_is_lead(false, || {
+            (self.build_agent)(
+                None,
+                Path::new(workdir),
+                crate::thread_store::ThreadMode::Yolo,
+            )
+        })?;
         // 生效串取自实际建出的 agent,与 `thread/start`/`thread/resume` 同口径,避免
         // 工厂快照与另读磁盘不一致而上报一个未真正采用的模型。
         let model = built.agent.config().model.clone();
@@ -529,11 +533,15 @@ where
             .ok_or_else(|| anyhow::anyhow!("this launcher has no lead target"))?;
         // `mut` 只为下方冷启动的历史恢复:「先建空会话、再就地填入历史」是
         // `apply_session` 的形式,它保住的正是 session 的 `Arc`(见那里的说明)。
-        let mut built = (self.build_agent)(
-            None,
-            Path::new(&target.cwd),
-            crate::thread_store::ThreadMode::Normal,
-        )?;
+        // 这里装配的正是组长会话：注入角色提示词。冷启动与热复用两条路都
+        // 从这一次 `build_agent` 起，所以包在这里就覆盖全了。
+        let mut built = crate::server::with_session_is_lead(true, || {
+            (self.build_agent)(
+                None,
+                Path::new(&target.cwd),
+                crate::thread_store::ThreadMode::Normal,
+            )
+        })?;
         let model = built.agent.config().model.clone();
 
         // 组长已在本进程内打开时,直接往它已有的 driver 投递,不必重建

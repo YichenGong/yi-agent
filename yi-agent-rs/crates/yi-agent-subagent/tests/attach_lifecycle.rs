@@ -96,6 +96,7 @@ fn config_for(repo: &Path) -> yi_agent_runtime::config::RuntimeConfig {
         notification_method: "auto".to_string(),
         notification_condition: "unfocused".to_string(),
         terminal_title: true,
+        role_prompt: None,
     }
 }
 

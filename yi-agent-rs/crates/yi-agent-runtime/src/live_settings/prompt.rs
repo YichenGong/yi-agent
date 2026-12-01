@@ -78,6 +78,9 @@ pub struct LivePromptComposer {
     head: String,
     /// Project instructions and the date, in the historical order.
     tail: String,
+    /// Role-specific suffix (the project lead's charter), appended after the
+    /// catalog so no refresh-added block can displace it.
+    role_prompt: Option<String>,
     skills: Option<Arc<SkillsService>>,
     include_all: Mutex<IncludeAll>,
     catalog_cache: Mutex<Option<(CatalogMode, u64, String)>>,
@@ -115,6 +118,12 @@ impl LivePromptComposer {
             role,
             head: yi_agent_core::AgentConfig::default_system_prompt(),
             tail: stable_tail(&cfg.workdir),
+            role_prompt: cfg
+                .role_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
             skills,
             include_all: Mutex::new(include_all),
             catalog_cache: Mutex::new(None),
@@ -175,6 +184,10 @@ impl LivePromptComposer {
         if !catalog.is_empty() {
             prompt.push_str("\n\n");
             prompt.push_str(&catalog);
+        }
+        if let Some(role) = &self.role_prompt {
+            prompt.push_str("\n\n");
+            prompt.push_str(role);
         }
 
         let rendered = match self.role {
@@ -244,17 +257,30 @@ impl LivePromptComposer {
     }
 }
 
-/// The historical prompt order, minus the user segment.
+/// The historical prompt order, minus the user segment, plus an optional
+/// role-specific suffix appended last.
 ///
-/// Byte-identical to the previous `resolve_system_prompt`, which now delegates
-/// here so there is only one implementation.
-pub(crate) fn base_prompt(user: Option<&str>, workdir: &Path) -> String {
+/// Byte-identical to the previous `resolve_system_prompt` when `role` is `None`,
+/// which now delegates here so there is only one implementation.
+///
+/// The static (no live source) assembly path has no composer, so it needs the
+/// same last-position rule spelled out here. Keeping one implementation of the
+/// order is why this takes the role segment instead of re-appending it.
+pub(crate) fn base_prompt_with_role(
+    user: Option<&str>,
+    workdir: &Path,
+    role: Option<&str>,
+) -> String {
     let mut prompt = yi_agent_core::AgentConfig::default_system_prompt();
     if let Some(user) = user.map(str::trim).filter(|value| !value.is_empty()) {
         prompt.push_str("\n\nUser-provided instructions:\n");
         prompt.push_str(user);
     }
     prompt.push_str(&stable_tail(workdir));
+    if let Some(role) = role.map(str::trim).filter(|value| !value.is_empty()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(role);
+    }
     prompt
 }
 
@@ -719,7 +745,7 @@ mod tests {
     fn base_prompt_matches_the_historical_order() {
         let project = tempfile::TempDir::new().unwrap();
         std::fs::write(project.path().join("AGENTS.md"), "PROJECT-INSTRUCTIONS").unwrap();
-        let prompt = base_prompt(Some("USER-A"), project.path());
+        let prompt = base_prompt_with_role(Some("USER-A"), project.path(), None);
         let default = yi_agent_core::AgentConfig::default_system_prompt();
         assert!(prompt.starts_with(&default));
         let user_at = prompt.find("USER-A").unwrap();
@@ -727,7 +753,7 @@ mod tests {
         let date_at = prompt.find("Current date:").unwrap();
         assert!(user_at < project_at && project_at < date_at);
 
-        let without = base_prompt(None, project.path());
+        let without = base_prompt_with_role(None, project.path(), None);
         assert!(!without.contains("User-provided instructions:"));
         assert!(without.starts_with(&default));
     }
