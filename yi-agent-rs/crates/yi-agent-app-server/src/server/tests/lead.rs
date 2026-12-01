@@ -109,6 +109,7 @@ fn only_the_lead_sees_the_memory_tools() {
             Vec::new(),
             "proj-test".to_string(),
             crate::lead::LeadInbox::new(),
+            &crate::test_support::empty_workspace_index(),
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -235,6 +236,7 @@ fn only_the_lead_sees_the_view_tools() {
             Vec::new(),
             "proj-test".to_string(),
             crate::lead::LeadInbox::new(),
+            &crate::test_support::empty_workspace_index(),
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -356,6 +358,7 @@ fn a_lead_in_a_repo_subdirectory_sees_the_memory_tools() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -1052,6 +1055,7 @@ fn a_card_session_does_not_get_ask_lead() {
         Vec::new(),
         card_key,
         crate::lead::LeadInbox::new(),
+        &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -1077,6 +1081,7 @@ fn a_card_session_does_not_get_ask_lead() {
         Vec::new(),
         repo.path().join(".yi-agent").display().to_string(),
         crate::lead::LeadInbox::new(),
+        &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -1140,6 +1145,7 @@ fn a_merge_round_session_does_not_get_ask_lead() {
         Vec::new(),
         merge_key,
         crate::lead::LeadInbox::new(),
+        &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -1212,6 +1218,7 @@ fn the_lead_does_not_get_ask_lead() {
             Vec::new(),
             project_root.join(".yi-agent").display().to_string(),
             crate::lead::LeadInbox::new(),
+            &crate::test_support::empty_workspace_index(),
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。

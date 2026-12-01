@@ -269,6 +269,7 @@ where
             loaded.meta.anchor_sha.clone(),
             Some(self.lead_gate),
             env.clone(),
+            self.workspaces,
             self.live_settings,
             sandbox_baseline,
             built,

@@ -291,6 +291,10 @@ pub(crate) fn attach_delegation(
     lead_gate: Option<&crate::lead_gate::LeadGate>,
     // 调用方额外注入给本会话 shell 的环境变量（见 `build_runtime_tooling`）。
     extra_session_env: Vec<(String, String)>,
+    // 全局工作区索引，只给组长的只读视野工具用（见 `build_runtime_tooling`）。
+    // 由调用方传入而不是在这里现造：装配期造一份空的索引，组长就永远看不到
+    // 本项目的看板卡片，而且这种缺失是完全静默的。
+    workspaces: &Arc<WorkspaceIndex>,
     // 进程级运行期设置绑定。只有本进程自己起的 daemon 用得上（见
     // `attach_cwd_runtime`）；`None` 与历史行为逐字一致。
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
@@ -352,6 +356,7 @@ pub(crate) fn attach_delegation(
         // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
         crate::thread_store::ThreadStore::new(Path::new(cwd)).project_key(),
         lead_inbox.clone(),
+        workspaces,
         anchor_sha,
         lead_gate,
         extra_session_env,

@@ -25,7 +25,7 @@ struct Host {
     perm_seq: Arc<AtomicU64>,
     theme: crate::theme_tool::ThemeHandle,
     git_diff: crate::git_diff_tool::GitDiffHandle,
-    workspaces: WorkspaceIndex,
+    workspaces: Arc<WorkspaceIndex>,
     workdir: PathBuf,
     /// 委派链路要读的机器清单路径。指向本测试的隔离目录,避免读到开发者
     /// 真实的 `~/.yi-agent/models.json` 而改变解析出的 provider。
@@ -65,7 +65,9 @@ impl Host {
             perm_seq: Arc::new(AtomicU64::new(1)),
             theme: crate::theme_tool::ThemeHandle::new(theme_dir.path().to_path_buf()),
             git_diff: crate::git_diff_tool::GitDiffHandle::new(),
-            workspaces: WorkspaceIndex::new(workspace_dir.path().join("workspaces.json")),
+            workspaces: Arc::new(WorkspaceIndex::new(
+                workspace_dir.path().join("workspaces.json"),
+            )),
             workdir,
             models_path: isolated_models_path(theme_dir.path()),
             lead_inbox: crate::lead::LeadInbox::new(),

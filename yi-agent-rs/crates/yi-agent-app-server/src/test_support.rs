@@ -19,6 +19,23 @@ pub(crate) fn isolated_models_path(dir: &std::path::Path) -> std::path::PathBuf 
     dir.join("models.json")
 }
 
+/// 一份空白的工作区索引,给不关心看板卡片的装配测试用。
+///
+/// 指向一个不存在的路径即可:`WorkspaceIndex` 读不到文件时按空索引处理(这是
+/// 它自己的 NotFound 分支)。这些用例钉的是「组长之外的判定」与工具注册表,
+/// 卡片发现由 `lead_index` 的专门用例覆盖。
+pub(crate) fn empty_workspace_index() -> std::sync::Arc<crate::workspace_index::WorkspaceIndex> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::sync::Arc::new(crate::workspace_index::WorkspaceIndex::new(
+        std::env::temp_dir().join(format!(
+            "yi-agent-test-empty-workspaces-{}-{n}.json",
+            std::process::id()
+        )),
+    ))
+}
+
 /// 等待一个**必然到来**的正面事件（一帧 JSONL、一条 turn 事件、server 任务结束）
 /// 时使用的上限。
 ///

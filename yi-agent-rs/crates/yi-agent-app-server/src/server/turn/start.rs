@@ -60,7 +60,7 @@ pub(crate) async fn start_thread_core(
     perm_seq: &Arc<AtomicU64>,
     theme: &crate::theme_tool::ThemeHandle,
     git_diff: &crate::git_diff_tool::GitDiffHandle,
-    workspaces: &WorkspaceIndex,
+    workspaces: &Arc<WorkspaceIndex>,
     // 该会话的生效模型串与覆盖名(由调用方按清单解析后传入),落进 ThreadMeta
     // 并写进 ThreadSession,与 `thread/start`/`thread/resume` 同一来源。
     model: String,
@@ -124,6 +124,7 @@ pub(crate) async fn start_thread_core(
         anchor_sha.clone(),
         lead_gate,
         extra_session_env,
+        workspaces,
         live_settings,
         Some(sandbox_baseline),
         built,

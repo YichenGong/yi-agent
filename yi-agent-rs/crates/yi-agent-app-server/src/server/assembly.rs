@@ -185,6 +185,10 @@ pub(crate) fn build_runtime_tooling(
     // thread id,也不知道自己在哪个项目,只能由装配期注入。
     project_key: String,
     lead_inbox: crate::lead::LeadInbox,
+    // 全局工作区索引。组长工具要用它发现本项目名下的看板卡片:卡片活在
+    // `.worktrees/<ns>/<slug>` 里,不在项目根的 store 下,没有索引就完全看不见
+    // (spec §5.1)。与 `thread/listAll` 用的是同一份实例。
+    workspaces: &Arc<crate::workspace_index::WorkspaceIndex>,
     // 本会话的起点 sha：`show_git_diff` 默认按它算 diff，并在回执里如实报出。
     // 与 project_key 同理——模型看不到会话元数据，装配期注入是唯一来源。
     anchor_sha: Option<String>,
@@ -306,9 +310,11 @@ pub(crate) fn build_runtime_tooling(
         // 工具同源。插在 `LeadRecallTool` 之前是因为后者 move 了 `project_root`。
         registry.register(Arc::new(crate::lead_index::LeadListThreadsTool::new(
             project_root.clone(),
+            Arc::clone(workspaces),
         )));
         registry.register(Arc::new(crate::lead_index::LeadReadThreadTool::new(
             project_root.clone(),
+            Arc::clone(workspaces),
         )));
         registry.register(Arc::new(crate::lead_memory::LeadRecallTool::new(
             project_root,

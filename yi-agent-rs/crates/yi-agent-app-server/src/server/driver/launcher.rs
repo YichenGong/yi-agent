@@ -116,7 +116,7 @@ pub(crate) struct ServeLauncher<'a, F> {
     pub(crate) perm_seq: &'a Arc<AtomicU64>,
     pub(crate) theme: &'a crate::theme_tool::ThemeHandle,
     pub(crate) git_diff: &'a crate::git_diff_tool::GitDiffHandle,
-    pub(crate) workspaces: &'a WorkspaceIndex,
+    pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
     /// 本进程正在驱动的父会话表（旁问来源）。`None` = 宿主无旁问能力。
     pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
     /// 本进程活会话表（只读视图），给后台探测投递图片上限。`None` = 宿主无此能力。

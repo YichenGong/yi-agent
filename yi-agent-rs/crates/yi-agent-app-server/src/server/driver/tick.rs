@@ -60,7 +60,7 @@ pub(crate) async fn driver_tick<F>(
     perm_seq: &Arc<AtomicU64>,
     theme: &crate::theme_tool::ThemeHandle,
     git_diff: &crate::git_diff_tool::GitDiffHandle,
-    workspaces: &WorkspaceIndex,
+    workspaces: &Arc<WorkspaceIndex>,
     build_agent: &F,
     // 进程级运行期设置绑定:被驱动会话所在项目的内嵌 daemon 也跟随保存。
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
