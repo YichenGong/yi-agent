@@ -497,9 +497,11 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
             let mut reached_connected = false;
             match spawn_once(&app, &key) {
                 Ok(mut rx) => {
-                    // A successful launch resets the backoff: the previous exit
-                    // was a one-off, not a start-up loop.
-                    consecutive_restarts = 0;
+                    // `Ok(rx)` only means `ssh` was spawned; it says nothing about
+                    // reaching the host. A dead host still spawns successfully and
+                    // then exits, so resetting here would make the 5-attempt cap
+                    // unreachable and retry forever. The counter is reset after the
+                    // loop, only when a frame actually arrived (`reached_connected`).
                     // 起来过就不再显示上一次的原因：设置页的红字要回答「现在
                     // 为什么没连上」，进程已经在跑时答案是「没有」。
                     app.state::<Sidecar>().clear_error(&key);
@@ -570,6 +572,11 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                             eprintln!("[{}] host key not trusted; stopping retries", key.as_str());
                             return;
                         }
+                    }
+                    // 真的连上过才算「上一轮不是启动失败」：这样死主机连撞 5 次
+                    // 就会按 spec §4.3 停手，而不是顶着「成功启动」的名义无限重试。
+                    if reached_connected {
+                        consecutive_restarts = 0;
                     }
                     eprintln!("[{}] exited; restarting", key.as_str());
                 }
@@ -1449,16 +1456,22 @@ fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) -> bool {
     // 第一帧能解析成 JSON-RPC = 远端 app-server 真的在说话（ssh 已连上且进程
     // 已 exec）。真正的 `initialize` 由前端发，桥接层只凭「有合法协议帧」判定
     // 可用——在那之前调用方看到的一直是 `Connecting`。
+    // 只有**真的**是 JSON-RPC 帧才算连上。任何能解析的 JSON（比如把 `{}` 当
+    // 答案）在 `classify` 里是 `Garbage`，而那说明对端根本没有在按协议说话——
+    // 此时报 `connected` 就是给用户点了一盏假绿灯，紧接着每个 RPC 都会超时。
+    let frame = classify(&value);
     let mut became_connected = false;
     if let ProfileKey::Remote(_) = slot {
-        let state = app.state::<Sidecar>();
-        if state.state_of(slot) != SlotState::Connected {
-            state.set_state(app, slot, SlotState::Connected, None, None);
-            became_connected = true;
+        if frame != Frame::Garbage {
+            let state = app.state::<Sidecar>();
+            if state.state_of(slot) != SlotState::Connected {
+                state.set_state(app, slot, SlotState::Connected, None, None);
+                became_connected = true;
+            }
         }
     }
 
-    match classify(&value) {
+    match frame {
         Frame::ReverseRequest => {
             let _ = app.emit(&event_name("request", slot), &value);
         }

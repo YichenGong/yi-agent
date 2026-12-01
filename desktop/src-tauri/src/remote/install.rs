@@ -313,8 +313,19 @@ pub fn is_host_key_error(message: &str) -> bool {
     message.contains("Host key verification failed")
 }
 
+/// `ssh-keyscan` 只认主机名，不认 `user@host`：把 `dev@10.0.0.5` 原样传进去会得到
+/// `getaddrinfo dev@10.0.0.5 ...` 解析失败。`ssh` 的 argv 里可以带用户，扫描时
+/// 必须剥掉。IPv6 字面量带冒号，按「最后一个 `@`」切是安全的。
+pub fn host_only(host: &str) -> &str {
+    match host.rsplit_once('@') {
+        Some((_, bare)) if !bare.is_empty() => bare,
+        _ => host,
+    }
+}
+
 /// 扫描主机公钥并追加到 `~/.ssh/known_hosts`。
 pub fn trust_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
+    let target = host_only(host);
     let mut args: Vec<String> = Vec::new();
     if let Some(port) = port {
         args.push("-p".to_string());
@@ -322,13 +333,14 @@ pub fn trust_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
     }
     args.push("-T".to_string());
     args.push(KEYSCAN_TIMEOUT_SECS.to_string());
-    args.push(host.to_string());
+    args.push(target.to_string());
 
     let output = Command::new("ssh-keyscan")
         .args(&args)
         .output()
         .map_err(|error| format!("failed to run ssh-keyscan: {error}"))?;
-    let scanned = String::from_utf8_lossy(&output.stdout).to_string();
+    let raw = String::from_utf8_lossy(&output.stdout).to_string();
+    let scanned = key_lines(&raw);
     if scanned.trim().is_empty() {
         return Err(format!(
             "ssh-keyscan returned no keys for `{host}`: {}",
@@ -344,6 +356,26 @@ pub fn trust_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
     } else {
         format!("{host} was already trusted")
     })
+}
+
+/// 从 `ssh-keyscan` 的输出里只留真正的公钥行。
+///
+/// 它会先往 **stdout** 打 `# host:port SSH-2.0-...` 形式的 banner（`-q` 才不打），
+/// 如果把整段输出原样当作「扫到了」的判据，一台**一个键都没给**的主机也会被
+/// 判成信任成功——用户点了「信任」，`known_hosts` 里却只有一行注释，下一次连接
+/// 依旧 `Host key verification failed`，而且再也不会有提示（错误码已被清掉）。
+/// 所以注释行必须在这里滤掉，并由调用方看过滤后的结果决定成败。
+fn key_lines(raw: &str) -> String {
+    let mut kept = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        kept.push_str(trimmed);
+        kept.push('\n');
+    }
+    kept
 }
 
 /// 把扫描结果追加进 `known_hosts`，已存在的行不重复写。
@@ -510,6 +542,46 @@ mod tests {
 
         let other_host = install_lock("dev@other", None, "0.1.19");
         assert!(!Arc::ptr_eq(&a, &other_host));
+    }
+
+    /// `ssh-keyscan` 只认主机名：`user@host` 必须剥成 `host`，否则解析必失败。
+    #[test]
+    fn host_only_strips_the_user() {
+        assert_eq!(host_only("dev@10.0.0.5"), "10.0.0.5");
+        assert_eq!(host_only("dev@host.local"), "host.local");
+        // 没有用户时原样返回；IPv6 字面量里的冒号不能被误当分隔。
+        assert_eq!(host_only("host"), "host");
+        assert_eq!(host_only("::1"), "::1");
+        // `@` 结尾是畸形输入，不当成「有用户」而丢掉整个主机名。
+        assert_eq!(host_only("host@"), "host@");
+    }
+
+    /// banner 注释行绝不能算「扫到了键」。`ssh-keyscan` 把
+    /// `# host:port SSH-2.0-...` 打在 **stdout** 上，一台拒绝给键的主机也会
+    /// 产出这些行；把它们当成成功，就等于告诉用户「已信任」而 known_hosts
+    /// 里只有注释。
+    #[test]
+    fn key_lines_drops_keyscan_banner_comments() {
+        let raw = "# 127.0.0.1:2222 SSH-2.0-FakeServer\n\
+                   # 127.0.0.1:2222 SSH-2.0-FakeServer\n";
+        assert_eq!(key_lines(raw), "", "comments are not keys");
+
+        let mixed = "# host:22 SSH-2.0-OpenSSH_9.0\n\
+                     host ssh-ed25519 AAAAkey\n\
+                     # trailer\n";
+        assert_eq!(key_lines(mixed), "host ssh-ed25519 AAAAkey\n");
+    }
+
+    /// 非默认端口要写 `[host]:port` 形式：`ssh -p 2222` 查的是带方括号的条目，
+    /// 写成裸 `host` 会让 `StrictHostKeyChecking=yes` 继续拒绝。
+    /// （`ssh-keyscan -p` 自己就输出这种形式，这里固定住这个假设。）
+    #[test]
+    fn append_known_hosts_keeps_the_port_qualified_form() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("known_hosts");
+        assert!(append_known_hosts(&path, "[host]:2222 ssh-ed25519 AAAA\n").unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("[host]:2222 "), "{text}");
     }
 
     /// 追加是幂等的：同一份扫描结果写两次只留一份。
