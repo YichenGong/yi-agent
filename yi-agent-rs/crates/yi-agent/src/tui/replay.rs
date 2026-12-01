@@ -10,13 +10,22 @@ use crate::tui::cell::{CallState, HistoryCell};
 ///
 /// 一个 `ToolCall` 会产出两个 cell（调用 + 结果），与实时渲染的形态一致。
 /// 不插 `Separator`：分隔线只在 turn 边界由实时路径插入，这里再插会让重开
-/// 一次会话就多出一堆横线。
+/// 一次会话就多出一堆横线。**例外**是中途追加：实时路径
+/// （`history.rs` 的 `InterjectionAccepted`）本来就把它渲染成
+/// `Separator { label: "追加: ..." }`，回放必须逐字一致，否则同一个会话
+/// 重开后换了个形态。
 pub fn items_to_cells(items: &[Item]) -> Vec<HistoryCell> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         match item {
-            Item::UserMessage { text, .. } | Item::UserInterjection { text, .. } => {
+            Item::UserMessage { text, .. } => {
                 out.push(HistoryCell::UserMessage { text: text.clone() });
+            }
+            Item::UserInterjection { text, .. } => {
+                // 与 `history.rs` 的 `InterjectionAccepted` 分支逐字一致。
+                out.push(HistoryCell::Separator {
+                    label: Some(format!("追加: {text}")),
+                });
             }
             Item::AgentMessage { text, .. } => {
                 out.push(HistoryCell::AssistantMessage {
@@ -25,6 +34,7 @@ pub fn items_to_cells(items: &[Item]) -> Vec<HistoryCell> {
             }
             Item::ToolCall {
                 id,
+                call_id,
                 name,
                 input,
                 status,
@@ -38,8 +48,16 @@ pub fn items_to_cells(items: &[Item]) -> Vec<HistoryCell> {
                     ToolStatus::Completed => CallState::Success,
                     ToolStatus::Failed => CallState::Failed,
                 };
+                // 实时路径按 provider 的 `call_id` 建卡片、按它匹配结果行
+                // （`history.rs` 的 `ToolCall` / `ToolResult`）。回放用 `id`
+                // 会得到一套对不上的 key；老日志没有 `call_id`（空串）时才回退。
+                let cell_id = if call_id.is_empty() {
+                    id.clone()
+                } else {
+                    call_id.clone()
+                };
                 out.push(HistoryCell::ToolCall {
-                    id: id.clone(),
+                    id: cell_id.clone(),
                     name: name.clone(),
                     input: input.clone(),
                     state,
@@ -55,7 +73,7 @@ pub fn items_to_cells(items: &[Item]) -> Vec<HistoryCell> {
                     ToolStatus::Running => ("中断".to_string(), false),
                 };
                 out.push(HistoryCell::ToolResult {
-                    id: id.clone(),
+                    id: cell_id,
                     result_text,
                     is_error,
                     expanded: false,
@@ -92,9 +110,13 @@ mod tests {
     }
 
     fn tool(status: ToolStatus, result: Option<&str>) -> Item {
+        tool_with_ids("t", "c", status, result)
+    }
+
+    fn tool_with_ids(id: &str, call_id: &str, status: ToolStatus, result: Option<&str>) -> Item {
         Item::ToolCall {
-            id: "t".into(),
-            call_id: "c".into(),
+            id: id.into(),
+            call_id: call_id.into(),
             name: "bash".into(),
             input: serde_json::json!({ "cmd": "ls" }),
             status,
@@ -212,8 +234,56 @@ mod tests {
         assert!(
             matches!(&cells[0], HistoryCell::AssistantMessage { markdown } if markdown == "answer")
         );
-        // 中途插话是用户说的，渲染成用户气泡；它不是助手回答。
-        assert!(matches!(&cells[1], HistoryCell::UserMessage { text } if text == "mid-turn"));
+        // 中途插话在实时路径里是 Separator("追加: ...")，回放必须逐字一致；
+        // 渲染成用户气泡会让重开一次会话就换了个形态。
+        match &cells[1] {
+            HistoryCell::Separator { label } => {
+                assert_eq!(
+                    label.as_deref(),
+                    Some("追加: mid-turn"),
+                    "回放必须与实时路径 `InterjectionAccepted` 的标签逐字一致"
+                );
+            }
+            other => panic!("中途追加必须回放成 Separator，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_call_replay_prefers_call_id_and_falls_back_to_item_id() {
+        // provider 的 call_id 非空：ToolCall / ToolResult 的 id 都必须用它，
+        // 否则回放出的卡片与实时路径按 call_id 匹配的结果行对不上。
+        let cells = items_to_cells(&[tool_with_ids(
+            "item-1",
+            "call-xyz",
+            ToolStatus::Completed,
+            Some("ok"),
+        )]);
+        assert_eq!(cells.len(), 2);
+        assert!(
+            matches!(&cells[0], HistoryCell::ToolCall { id, .. } if id == "call-xyz"),
+            "ToolCall.id 必须优先使用 call_id"
+        );
+        assert!(
+            matches!(&cells[1], HistoryCell::ToolResult { id, .. } if id == "call-xyz"),
+            "ToolResult.id 必须优先使用 call_id，且与 ToolCall.id 相同"
+        );
+
+        // 老日志没有 call_id（空串）：回退到 item id。
+        let cells = items_to_cells(&[tool_with_ids(
+            "item-2",
+            "",
+            ToolStatus::Completed,
+            Some("ok"),
+        )]);
+        assert_eq!(cells.len(), 2);
+        assert!(
+            matches!(&cells[0], HistoryCell::ToolCall { id, .. } if id == "item-2"),
+            "call_id 为空时必须回退到 item id"
+        );
+        assert!(
+            matches!(&cells[1], HistoryCell::ToolResult { id, .. } if id == "item-2"),
+            "ToolResult.id 的回退规则必须与 ToolCall.id 一致"
+        );
     }
 
     #[test]
