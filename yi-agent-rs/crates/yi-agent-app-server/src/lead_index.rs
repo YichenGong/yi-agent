@@ -286,7 +286,7 @@ pub fn list_summaries_with_workspaces(
     let mut seen = std::collections::HashSet::new();
     entries.retain(|(_, meta, _)| seen.insert(meta.thread_id.clone()));
 
-    entries.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.1.updated_at));
     let total = entries.len();
     let summaries = entries
         .into_iter()
