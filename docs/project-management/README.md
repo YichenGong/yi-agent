@@ -21,7 +21,7 @@
 | yi-agent-mcp | 6 / 6 | [详情](./yi-agent-mcp.md) |
 | yi-agent-store | 15 / 17 | [详情](./yi-agent-store.md) · [会话 spawn 常驻 spec](../superpowers/specs/2026-11-22-session-spawn-always-available-design.md) · [plan](../superpowers/plans/2026-11-22-session-spawn-always-available-impl.md) |
 | yi-agent-lifecycle | 5 / 26 | [详情](./yi-agent-lifecycle.md) |
-| yi-agent-flags | 12 / 12 | [详情](./yi-agent-flags.md) |
+| yi-agent-flags | 13 / 13 | [详情](./yi-agent-flags.md) |
 | yi-agent-runtime | 34 / 39 | [详情](./yi-agent-runtime.md) · [旁问瘦身 spec](../superpowers/specs/2026-11-30-side-conversation-simplification-design.md) · [plan](../superpowers/plans/2026-11-30-side-conversation-simplification.md) · [运行参数即时生效 spec](../superpowers/specs/2026-11-04-runtime-settings-live-apply-design.md) · [plan](../superpowers/plans/2026-11-04-runtime-settings-live-apply-impl.md) · [validation](../research/2026-11-04-runtime-settings-live-apply-validation.md) · [清单刷新 plan](../superpowers/plans/2026-11-03-supervisor-manifest-describe-bounds-impl.md) · [旁支快照 spec](../superpowers/specs/2026-12-01-side-snapshot-truncation-design.md) · [plan](../superpowers/plans/2026-12-01-side-snapshot-truncation.md) |
 | yi-agent-power | 12 / 12 | [详情](./yi-agent-power.md) |
 | yi-agent-subagent | 10 / 15 | [详情](./yi-agent-subagent.md) · [会话 spawn 常驻 spec](../superpowers/specs/2026-11-22-session-spawn-always-available-design.md) · [plan](../superpowers/plans/2026-11-22-session-spawn-always-available-impl.md) |
