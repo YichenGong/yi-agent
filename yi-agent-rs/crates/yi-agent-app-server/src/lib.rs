@@ -38,7 +38,6 @@ pub mod pairing;
 pub(crate) mod power_busy;
 pub(crate) mod power_guard;
 pub mod protocol;
-pub mod remote_session;
 pub(crate) mod rpc;
 /// 桌面壳经本地 stdio `initialize` 传入的窄授权。
 pub mod server;

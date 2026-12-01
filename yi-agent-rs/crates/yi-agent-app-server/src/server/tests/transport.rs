@@ -101,9 +101,6 @@ async fn agent_factory_failure_returns_internal_error() {
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
             skills_home: PathBuf::new(),
-            remote_dir: PathBuf::new(),
-            // 旁支宿主资源必须落在隔离目录:空 remote_dir + None 会让 serve()
-            // 把 side-conversations/ 建到当前工作目录(源码树)。
             live_side_parents: None,
             // 这些用例不碰旁支:桥接由 `serve()` 按生产路径自建。但活父表必须
             // 注入,否则解析器看到的不是本进程发布的那一张。
