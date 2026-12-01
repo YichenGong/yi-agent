@@ -43,6 +43,7 @@ const APP_COMMANDS: &[&str] = &[
     "remote_list",
     "remote_upsert",
     "remote_remove",
+    "remote_trust_host",
     "island_report",
     "island_open_thread",
     "island_resize",

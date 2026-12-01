@@ -1,241 +1,189 @@
-//! 把 profile 变成一条 ssh 命令行。
+//! 把 server 变成一条 ssh 命令行。
 //!
-//! **这是全项目唯一拼 shell 的地方**（spec §8.6）。因此本文件必须保持纯函数：
-//! 不读环境、不读文件、不起进程，输入的每个字段都已校验过，输出可以直接断言。
+//! **这是全项目唯一拼远端 shell 的地方**。因此本文件必须保持纯函数：不读环境、
+//! 不读文件、不起进程，输入的每个字段都已校验过，输出可以直接断言。
 //!
-//! 两件容易混淆的事，在下面的 `format!` 里是分开的两段：
-//! - `cd '<remote_path>'` 决定**远端 app-server 的 cwd**（项目目录）
-//! - `env YI_AGENT_HOME='<instance_root>'` 决定**状态目录**
-//!
-//! 二者不可互相替代：`instance_home()`（`store/src/paths.rs:20-23`）只看
-//! `YI_AGENT_HOME` 与 `$HOME`，**完全不看 cwd**。只 `cd` 不设 env 会让所有远端
-//! 项目共用一个状态目录，静默互相覆盖（spec §8.5）。
+//! v2 模型下远端没有「项目目录」概念：ssh 起来的只是 app-server，cwd 由远端
+//! 用户自己挑（`workspace/*` 走绝对路径）。因此这里既没有 `cd`，也没有
+//! `env YI_AGENT_HOME`，更没有 `--relay`。
 
-use super::profile::{ProfileError, RemoteProfile};
+use super::profile::{host_is_safe, version_is_safe, ProfileError, RemoteServer};
 
-/// shell 单引号转义：`it's` → `it'\''s`，再由调用方整体包一层单引号。
-fn sh_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', r"'\''"))
-}
-
-/// 远端路径的字符白名单。单引号已由 `sh_quote` 处理，这里拒绝的是
-/// "即便转义了也不该出现"的东西——分号、反引号、`$()`、管道、换行。
-fn path_is_safe(raw: &str) -> bool {
-    if !raw.starts_with('/') {
-        return false;
-    }
-    !raw.chars().any(|c| {
-        matches!(
-            c,
-            ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\n' | '\r' | '\\'
-        )
-    })
-}
-
-/// `user@host` 或 `host`，字符集与 spec §4.9 一致。
-fn host_is_safe(raw: &str) -> bool {
-    if raw.is_empty() || raw.starts_with('-') {
-        // 前导 `-` 会被 ssh 当成选项（`-oProxyCommand=...`）
-        return false;
-    }
-    raw.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+/// 远端二进制的 shell 表达式（未加引号，`$HOME` 需要由远端 shell 展开）。
+pub fn remote_binary_expr(version: &str) -> String {
+    format!("$HOME/.yi-agent/bin/{version}/yi-agent")
 }
 
 /// 拼出**传给 `ssh` 的参数**（不含 `ssh` 本身）。
 ///
 /// 最后一个是完整的远端命令串：ssh 会把 host 之后的所有 argv 用空格拼起来交给
 /// 远端 shell，所以这里刻意只放**一个**元素，避免参数被重复分词。
-pub fn remote_argv(
-    profile: &RemoteProfile,
-    binary: &str,
-    relay: Option<&str>,
-) -> Result<Vec<String>, ProfileError> {
-    if !host_is_safe(&profile.host) {
-        return Err(ProfileError::BadHost(profile.host.clone()));
+pub fn remote_argv(server: &RemoteServer, version: &str) -> Result<Vec<String>, ProfileError> {
+    if !host_is_safe(&server.host) {
+        return Err(ProfileError::Host(server.host.clone()));
     }
-    if !path_is_safe(&profile.remote_path) {
-        return Err(ProfileError::BadRemotePath(profile.remote_path.clone()));
-    }
-    if !path_is_safe(&profile.instance_root) {
-        return Err(ProfileError::BadRemotePath(profile.instance_root.clone()));
-    }
-    if !binary.starts_with('/') || !path_is_safe(binary) {
-        return Err(ProfileError::NotAbsolute(binary.to_string()));
+    if !version_is_safe(version) {
+        return Err(ProfileError::Version(version.to_string()));
     }
 
-    let mut command = format!(
-        "cd {} && exec env YI_AGENT_HOME={} {} app-server --listen stdio://",
-        sh_quote(&profile.remote_path),
-        sh_quote(&profile.instance_root),
-        sh_quote(binary),
-    );
-    if let Some(url) = relay {
-        command.push_str(&format!(" --relay {}", sh_quote(url)));
-    }
-
-    Ok(vec![
+    let mut args = vec![
         // 非交互：不要弹密码提示，失败就退出（否则 Tauri 侧会挂在一个永远等不到
-        // 输入的 ssh 上，表现为"连接中"永不结束）。
+        // 输入的 ssh 上，表现为「连接中」永不结束）。
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         // 连接超时，避免不可达主机把监督循环占住。
         "-o".to_string(),
         "ConnectTimeout=20".to_string(),
-        profile.host.clone(),
-        command,
-    ])
+        // 指纹未信任时必须**失败**，而不是静默接受（那等于关掉主机校验）。
+        // 失败后 stderr 里的 `Host key verification failed` 会被桥接层识别，
+        // 引导用户点「信任此主机」。
+        "-o".to_string(),
+        "StrictHostKeyChecking=yes".to_string(),
+    ];
+    if let Some(port) = server.port {
+        args.push("-p".to_string());
+        args.push(port.to_string());
+    }
+    args.push(server.host.clone());
+    args.push(format!(
+        "exec \"{}\" app-server --listen stdio://",
+        remote_binary_expr(version)
+    ));
+    Ok(args)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::profile::RemoteProfile;
-    use std::path::PathBuf;
 
-    fn sample() -> RemoteProfile {
-        RemoteProfile {
-            id: "proj-foo".into(),
-            label: "foo".into(),
+    fn server() -> RemoteServer {
+        RemoteServer {
+            id: "prod-gpu".into(),
+            label: "prod gpu".into(),
             host: "dev@10.0.0.5".into(),
-            local_path: PathBuf::from("/Users/y/proj/foo"),
-            remote_path: "/home/dev/proj/foo".into(),
-            instance_root: "/home/dev/.yi-agent-projects/proj-foo/.yi-agent".into(),
-            binary_version: "0.1.10".into(),
-            remote_arch: "x86_64-unknown-linux-gnu".into(),
+            port: None,
+            remote_arch: Some("x86_64-unknown-linux-gnu".into()),
+            binary_version: Some("0.1.19".into()),
         }
     }
 
     #[test]
-    fn argv_starts_with_host_then_one_remote_command() {
-        let argv = remote_argv(&sample(), "/home/dev/.yi-agent/bin/0.1.10/yi-agent", None).unwrap();
-        assert!(
-            argv.len() >= 3,
-            "ssh needs options, a host, and one remote command: {argv:?}"
+    fn argv_is_options_host_then_one_command() {
+        let argv = remote_argv(&server(), "0.1.19").unwrap();
+        assert_eq!(argv.last().unwrap(), &argv[argv.len() - 1]);
+        assert_eq!(argv[argv.len() - 2], "dev@10.0.0.5");
+        let command = argv.last().unwrap();
+        assert_eq!(
+            command,
+            "exec \"$HOME/.yi-agent/bin/0.1.19/yi-agent\" app-server --listen stdio://"
         );
-        let last = argv.last().unwrap();
-        assert!(last.contains("app-server"), "remote command: {last}");
     }
 
+    /// 三个 `-o` 一条不少：BatchMode 防挂起、ConnectTimeout 防死角、
+    /// StrictHostKeyChecking=yes 防静默接受陌生指纹。
     #[test]
-    fn argv_sets_home_env_and_cd_separately() {
-        let argv = remote_argv(&sample(), "/b/yi-agent", None).unwrap();
-        let cmd = argv.last().unwrap();
-        assert!(cmd.contains("cd '/home/dev/proj/foo'"), "cwd via cd: {cmd}");
+    fn argv_pins_the_three_ssh_options() {
+        let argv = remote_argv(&server(), "0.1.19").unwrap();
+        for expected in [
+            "BatchMode=yes",
+            "ConnectTimeout=20",
+            "StrictHostKeyChecking=yes",
+        ] {
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == expected),
+                "missing `-o {expected}`: {argv:?}"
+            );
+        }
         assert!(
-            cmd.contains("YI_AGENT_HOME='/home/dev/.yi-agent-projects/proj-foo/.yi-agent'"),
-            "state dir via env, NOT via cwd: {cmd}"
-        );
-        assert!(
-            cmd.contains("exec "),
-            "exec so signals reach app-server: {cmd}"
+            !argv.iter().any(|arg| arg == "StrictHostKeyChecking=no"),
+            "never accept an untrusted fingerprint: {argv:?}"
         );
     }
 
+    /// `-p` 只在配置了端口时出现，且用 ssh 的小写 `-p`。
     #[test]
-    fn argv_sets_batch_mode_to_fail_fast() {
-        let argv = remote_argv(&sample(), "/b/yi-agent", None).unwrap();
-        assert!(
-            argv.windows(2)
-                .any(|w| w[0] == "-o" && w[1] == "BatchMode=yes"),
-            "a non-interactive ssh must not hang waiting for a password prompt: {argv:?}"
+    fn argv_adds_dash_p_only_when_a_port_is_set() {
+        let argv = remote_argv(&server(), "0.1.19").unwrap();
+        assert!(!argv.iter().any(|arg| arg == "-p"), "{argv:?}");
+
+        let mut with_port = server();
+        with_port.port = Some(2222);
+        let argv = remote_argv(&with_port, "0.1.19").unwrap();
+        let index = argv.iter().position(|arg| arg == "-p").expect("-p present");
+        assert_eq!(argv[index + 1], "2222");
+        assert_eq!(
+            argv[index + 2],
+            "dev@10.0.0.5",
+            "the port must sit right before the host"
         );
     }
 
-    /// 判据 34：远端进程只能以 `stdio://` 监听。
-    ///
-    /// 一旦有人把这里改成 `ws://`/`tcp://`，远端就自己开了一个端口——它既绕过
-    /// 了 ssh 的传输加密，也没做任何鉴权。所以这里断言「只能是 stdio」，
-    /// 而不只是「有 --listen」。
+    /// 远端槽位**不带** `--relay`：那是本地 sidecar 为手机配对用的，
+    /// 远端的 stdio 已经由 ssh 承载。
+    #[test]
+    fn argv_carries_no_relay_cd_or_home_override() {
+        let mut with_port = server();
+        with_port.port = Some(2222);
+        for server in [server(), with_port] {
+            let argv = remote_argv(&server, "0.1.19").unwrap();
+            let command = argv.last().unwrap();
+            assert!(!command.contains("--relay"), "{command}");
+            assert!(!command.contains("cd "), "{command}");
+            assert!(!command.contains("YI_AGENT_HOME"), "{command}");
+        }
+    }
+
+    /// 远端只允许 stdio：一旦有人改成 ws/tcp，远端就自己开了个无鉴权端口。
     #[test]
     fn listen_is_always_stdio() {
-        for relay in [None, Some("wss://relay.example/ws?session=s1")] {
-            let argv = remote_argv(&sample(), "/b/yi-agent", relay).unwrap();
-            let command = argv.last().unwrap();
-            assert!(command.contains("--listen stdio://"), "{command}");
-            assert!(!command.contains("--listen ws://"), "{command}");
-            assert!(!command.contains("--listen tcp://"), "{command}");
-            assert!(!command.contains("--listen relay://"), "{command}");
-        }
+        let argv = remote_argv(&server(), "0.1.19").unwrap();
+        let command = argv.last().unwrap();
+        assert!(command.contains("--listen stdio://"), "{command}");
+        assert!(!command.contains("--listen ws://"), "{command}");
+        assert!(!command.contains("--listen tcp://"), "{command}");
     }
 
-    #[test]
-    fn argv_appends_relay_after_listen() {
-        let argv =
-            remote_argv(&sample(), "/b/yi-agent", Some("wss://r/connect?session=x")).unwrap();
-        let cmd = argv.last().unwrap();
-        let listen = cmd.find("--listen stdio://").expect("listen present");
-        let relay = cmd.find("--relay").expect("relay present");
-        assert!(relay > listen, "relay must come after listen: {cmd}");
-        assert!(
-            cmd.contains("'wss://r/connect?session=x'"),
-            "relay quoted: {cmd}"
-        );
-    }
-
-    #[test]
-    fn argv_omits_relay_when_none() {
-        let argv = remote_argv(&sample(), "/b/yi-agent", None).unwrap();
-        assert!(!argv.last().unwrap().contains("--relay"));
-    }
-
-    #[test]
-    fn single_quotes_in_paths_are_escaped() {
-        let mut p = sample();
-        p.remote_path = "/home/dev/it's here".into();
-        let argv = remote_argv(&p, "/b/yi-agent", None).unwrap();
-        let cmd = argv.last().unwrap();
-        assert!(cmd.contains(r"'/home/dev/it'\''s here'"), "escaped: {cmd}");
-        assert!(
-            !cmd.contains("it's here'"),
-            "must not leak a bare quote: {cmd}"
-        );
-    }
-
-    /// spec §9 判据 4 按这个名字找测试，别改名。
     #[test]
     fn a_host_with_a_semicolon_is_rejected() {
-        let mut p = sample();
-        p.host = "dev@10.0.0.5;id".into();
+        let mut bad = server();
+        bad.host = "dev@10.0.0.5;id".into();
         assert!(
-            remote_argv(&p, "/b/yi-agent", None).is_err(),
+            remote_argv(&bad, "0.1.19").is_err(),
             "a semicolon would break out of the ssh argument"
         );
     }
 
     #[test]
-    fn shell_metacharacters_in_remote_path_are_rejected() {
-        for bad in [
-            "/home/dev/a;id",
-            "/home/dev/$(id)",
-            "/home/dev/a`id`",
-            "/home/dev/a|b",
-        ] {
-            let mut p = sample();
-            p.remote_path = bad.into();
+    fn bad_hosts_are_rejected() {
+        for bad_host in ["dev@10.0.0.5;id", "dev host", "-oProxyCommand=evil", ""] {
+            let mut bad = server();
+            bad.host = bad_host.into();
             assert!(
-                remote_argv(&p, "/b/yi-agent", None).is_err(),
-                "`{bad}` must be rejected"
+                matches!(remote_argv(&bad, "0.1.19"), Err(ProfileError::Host(_))),
+                "`{bad_host}` must be rejected"
             );
         }
     }
 
     #[test]
-    fn relative_remote_path_is_rejected() {
-        let mut p = sample();
-        p.remote_path = "proj/foo".into();
-        assert!(remote_argv(&p, "/b/yi-agent", None).is_err());
+    fn an_unsafe_version_is_rejected() {
+        for bad_version in ["../../etc/passwd", "1;2", "1 2", ""] {
+            assert!(
+                matches!(
+                    remote_argv(&server(), bad_version),
+                    Err(ProfileError::Version(_))
+                ),
+                "`{bad_version}` must be rejected"
+            );
+        }
     }
 
     #[test]
-    fn bad_host_is_rejected() {
-        for bad in ["dev@10.0.0.5;id", "dev host", "-oProxyCommand=evil"] {
-            let mut p = sample();
-            p.host = bad.into();
-            assert!(
-                remote_argv(&p, "/b/yi-agent", None).is_err(),
-                "`{bad}` must be rejected"
-            );
-        }
+    fn binary_expr_is_versioned_under_home() {
+        assert_eq!(
+            remote_binary_expr("0.1.19"),
+            "$HOME/.yi-agent/bin/0.1.19/yi-agent"
+        );
     }
 }
