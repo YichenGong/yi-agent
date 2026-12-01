@@ -107,44 +107,6 @@ fn the_startup_migration_never_blocks_startup() {
 
 /// 组长 tick 臂必须受开关控制。
 ///
-/// 这一臂驱动的是"算 digest → 投递 → 起 turn"，全是组长的副作用；关掉开关
-/// 后它必须整体空转。它没有可注入的观测点（`lead_ticker` 在 `serve` 内部），
-/// 故只能按源码断言——与上面那条"生产入口有没有调迁移"同一手法。
-#[test]
-fn the_lead_tick_arm_is_gated_by_the_flag() {
-    // 不走 `production_source()`：它在**本测试模块之前**截断，而 tick 臂在
-    // `serve()` 里、位于本模块之后。改用完整源码，并取**最后一处**——本
-    // 测试自己的 `.split("...")` 字面量也是一次命中，只有生产代码那处才在
-    // 它后面还有 `if !lead_agent_enabled`。
-    //
-    // 搬移（wave2 C2 batch 8）后 `serve()` 在 `server/transport/mod.rs`，所以
-    // 两段都要看。`server.rs` 放前面：它的 `.split` 命中的是本测试自己的字面量，
-    // 排在后面才能让 `rsplit` 取到真正的那一处。
-    let source = concat!(
-        include_str!("../server.rs"),
-        "\n",
-        include_str!("../server/transport/mod.rs"),
-    );
-    let arm = source
-        .rsplit("_ = lead_ticker.tick() => {")
-        .next()
-        .expect("the ticker arm must still exist");
-    assert_ne!(arm.len(), source.len(), "the ticker arm must still exist");
-    // 取前 6 行而不是 3 行：臂的第一行现在是「现读一次开关」
-    // （`let lead_agent_enabled = (lead_gate)();`，spec §4.5），把钉住的
-    // 条件往后挤了三行。断言的内容没变——仍是「关掉时 `continue`」。
-    let head: String = arm
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .take(6)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        head.contains("if !lead_agent_enabled") && head.contains("continue"),
-        "the ticker arm must short-circuit when the flag is off, got:\n{head}"
-    );
-}
-
 /// 生产源码:截到本测试模块之前,并去掉注释行。
 ///
 /// 两个理由:① 这些断言问的是「生产入口有没有调」,测试模块里的调用不算数;

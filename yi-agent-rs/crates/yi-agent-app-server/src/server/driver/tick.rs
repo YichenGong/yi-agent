@@ -65,9 +65,6 @@ pub(crate) async fn driver_tick<F>(
     // 进程级运行期设置绑定:被驱动会话所在项目的内嵌 daemon 也跟随保存。
     live_settings: Option<&yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
     lead_inbox: &crate::lead::LeadInbox,
-    lead_replies: &crate::lead::LeadReplies,
-    lead_control: &crate::lead_control::LeadControlInbox,
-    lead_control_replies: &crate::lead_control::LeadControlReplies,
     // 组长开关的判定函数：被驱动的会话与手工会话必须是同一个判定，否则「关掉
     // 开关」只对用户手工开的会话生效，而看板/驱动会话仍会注册组长工具。
     lead_gate: &crate::lead_gate::LeadGate,
@@ -151,11 +148,6 @@ pub(crate) async fn driver_tick<F>(
                 live_sessions,
                 build_agent,
                 lead_inbox,
-                // 驱动器从不对组长投递,故回信登记表原样借入即可(签名要求)。
-                lead_replies,
-                // 写通道与结果登记表同理:驱动器不执行写指令,只为满足 launcher 签名。
-                lead_control,
-                lead_control_replies,
                 // 驱动器从不对组长投递:`LeadTarget` 的解析会**落盘**一个组长
                 // meta(见 `resolve_lead_target`),而驱动器每 3s 就要为每个
                 // (项目, 插件) 构造一次 launcher——在这里解析会让每次 tick 都

@@ -623,7 +623,6 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
-            lead_request_id: None,
         })
         .await
         .unwrap();
@@ -1108,7 +1107,6 @@ async fn a_turn_while_off_persists_without_credentials() {
         None,
         &[],
         &[],
-        None,
         &agent,
         Vec::new(),
         None,
@@ -1215,7 +1213,6 @@ async fn a_turn_with_default_retention_persists_the_session_verbatim() {
         None,
         &[],
         &[],
-        None,
         &agent,
         Vec::new(),
         None,
@@ -1301,7 +1298,6 @@ async fn driver_uses_unique_item_ids_across_turns() {
                 image_blocks: Vec::new(),
                 image_refs: Vec::new(),
                 display_text: "hi".into(),
-                lead_request_id: None,
             })
             .await
             .unwrap();
@@ -1579,7 +1575,6 @@ async fn approval_request_survives_a_full_outbound_queue() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
-            lead_request_id: None,
         })
         .await
         .unwrap();
@@ -1682,7 +1677,6 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
-            lead_request_id: None,
         })
         .await
         .unwrap();
@@ -2439,7 +2433,6 @@ async fn driver_clears_the_checkpoint_when_the_initiator_disconnects_during_appr
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
-            lead_request_id: None,
         })
         .await
         .unwrap();
@@ -3484,69 +3477,6 @@ async fn merged_loop_fans_out_permission_mode_change_to_ws_client() {
     h.shutdown().await;
 }
 
-/// 打回到 idle 目标：起一轮，目标转录里出现打回文本。
-///
-/// 扮演组长：直接往**与主循环共享**的写通道投递一条 `Reject`，绕过组长工具本身，
-/// 单测主循环的执行路径（工具侧已由 `lead_control` 的单测覆盖）。
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reject_to_an_idle_thread_starts_a_turn_that_carries_the_reason() {
-    let (mut h, dir) = isolated_harness().await;
-    h.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
-        .await;
-    let _ = read_response(&mut h, 1).await;
-    let target = start_thread(&mut h).await;
-
-    let project_key = crate::thread_store::ThreadStore::new(dir.path()).project_key();
-    let request_id = "ctl-1".to_string();
-    let rx = h.lead_control_replies.register(request_id.clone());
-    assert!(
-        h.lead_control.send(crate::lead_control::LeadControlCmd {
-            project_key,
-            kind: crate::lead_control::LeadControlKind::Reject,
-            thread_id: target.clone(),
-            reason: "redo with tests".to_string(),
-            request_id,
-        }),
-        "the main loop must be subscribed"
-    );
-
-    let outcome = tokio::time::timeout(EVENT_WAIT, rx)
-        .await
-        .expect("the main loop must answer")
-        .expect("the replies table hands back an outcome");
-    assert!(
-        outcome.is_ok(),
-        "a reject to a live thread must succeed: {outcome:?}"
-    );
-
-    // 目标转录里出现打回文本（经注入落盘为新轮的用户条目）。注入是**异步**的：
-    // `apply_lead_control` 只把 prompt 投给 driver 就返回了，用户条目落盘在目标那轮
-    // 真正开始时才发生。故这里按 `EVENT_WAIT` 有界轮询，而不是读一次就断言（读一次
-    // 会与落盘赛跑，稳定地读到空 items）。
-    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
-    let mut landed = false;
-    while tokio::time::Instant::now() < deadline {
-        let read = rpc(
-            &mut h,
-            2,
-            "thread/readItems",
-            serde_json::json!({ "threadId": target }),
-        )
-        .await;
-        if read.to_string().contains("redo with tests") {
-            landed = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(
-        landed,
-        "the rejection must land in the target transcript within {EVENT_WAIT:?}"
-    );
-
-    h.shutdown().await;
-}
-
 /// 回归（Stop 点不动）：对**没有活跃轮**的 thread 发 `turn/interrupt` 时，
 /// 响应必须如实告知「已经空闲」，而不是回一个空的 `ok {}`。
 ///
@@ -3580,35 +3510,6 @@ async fn interrupt_on_an_idle_thread_reports_that_it_was_already_idle() {
         resp["result"]["alreadyIdle"],
         serde_json::json!(true),
         "the client must learn that nothing was running, so it can drop a stale Stop: {resp}"
-    );
-    h.shutdown().await;
-}
-
-/// 打断无活跃轮的目标：回错（不静默 no-op）。
-#[tokio::test(flavor = "multi_thread")]
-async fn an_interrupt_without_an_active_turn_is_an_error() {
-    let (mut h, dir) = isolated_harness().await;
-    h.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
-        .await;
-    let _ = read_response(&mut h, 1).await;
-    let target = start_thread(&mut h).await;
-    let project_key = crate::thread_store::ThreadStore::new(dir.path()).project_key();
-    let request_id = "ctl-3".to_string();
-    let rx = h.lead_control_replies.register(request_id.clone());
-    assert!(h.lead_control.send(crate::lead_control::LeadControlCmd {
-        project_key,
-        kind: crate::lead_control::LeadControlKind::Interrupt,
-        thread_id: target,
-        reason: "stop".to_string(),
-        request_id,
-    }));
-    let outcome = tokio::time::timeout(EVENT_WAIT, rx)
-        .await
-        .expect("the main loop must answer")
-        .expect("an outcome");
-    assert!(
-        outcome.is_err(),
-        "no active turn must be an error, not a silent no-op"
     );
     h.shutdown().await;
 }
@@ -4457,7 +4358,6 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
                     image_blocks: Vec::new(),
                     image_refs: Vec::new(),
                     display_text: "hi".into(),
-                    lead_request_id: None,
                 })
                 .await
                 .unwrap();
@@ -4501,14 +4401,7 @@ async fn persistence_barrier_refuses_closed_completion_and_retains_session() {
     let mut threads = HashMap::from([("t".into(), session)]);
     let (tx, mut rx) = mpsc::channel(1);
     drop(tx);
-    let result = interrupt_and_wait_for_persist(
-        &mut threads,
-        &mut rx,
-        "t",
-        &mut HashMap::new(),
-        &crate::lead::LeadReplies::new(),
-    )
-    .await;
+    let result = interrupt_and_wait_for_persist(&mut threads, &mut rx, "t").await;
     assert!(result.is_err());
     assert_eq!(threads["t"].active_turn_id.as_deref(), Some("active"));
 }
@@ -4520,14 +4413,7 @@ async fn persistence_barrier_timeout_retains_active_session() {
     session.active_turn_id = Some("active".into());
     let mut threads = HashMap::from([("t".into(), session)]);
     let (_tx, mut rx) = mpsc::channel(1);
-    let result = interrupt_and_wait_for_persist(
-        &mut threads,
-        &mut rx,
-        "t",
-        &mut HashMap::new(),
-        &crate::lead::LeadReplies::new(),
-    )
-    .await;
+    let result = interrupt_and_wait_for_persist(&mut threads, &mut rx, "t").await;
     assert!(result.is_err());
     assert_eq!(threads["t"].active_turn_id.as_deref(), Some("active"));
 }
@@ -4549,15 +4435,9 @@ async fn dropping_a_writer_pause_resumes_the_original_session() {
     });
     let mut threads = HashMap::from([("t".into(), session)]);
     let (_tx, mut rx) = mpsc::channel(1);
-    let pause = interrupt_and_wait_for_persist(
-        &mut threads,
-        &mut rx,
-        "t",
-        &mut HashMap::new(),
-        &crate::lead::LeadReplies::new(),
-    )
-    .await
-    .unwrap();
+    let pause = interrupt_and_wait_for_persist(&mut threads, &mut rx, "t")
+        .await
+        .unwrap();
     drop(pause);
     assert!(
         !driver.await.unwrap(),

@@ -70,68 +70,10 @@ pub(crate) async fn route_client_response(
     Some((key, decision))
 }
 /// 构造一个 `TurnEvent::Finished`,避免在 driver 里重复拼字段。
-///
-/// `reply` 是本轮的助手回复文本(见 [`lead_reply_text`])。收尾路径传实际取出的
-/// 文本;**中途放弃**的路径(run 失败、写帧失败、客户端断连)传 `None`:那些轮
-/// 没有「组长说了什么」可言,伪造一条空回复会让等待方以为得到了答复。
-///
-/// `lead_request_id` 是本轮替哪条阻塞式 `ask_lead` 跑的。**只有**由阻塞投递产生的
-/// 那一轮带得出来(见 `deliver_to_lead`),其余构造点一律 `None`:它们产出的轮不能
-/// 回填任何等待方。
-pub(crate) fn finished_event(
-    thread_id: &str,
-    turn_id: &str,
-    reply: Option<String>,
-    lead_request_id: Option<String>,
-) -> TurnEvent {
+pub(crate) fn finished_event(thread_id: &str, turn_id: &str) -> TurnEvent {
     TurnEvent::Finished {
         thread_id: thread_id.to_string(),
         turn_id: turn_id.to_string(),
-        reply,
-        lead_request_id,
-    }
-}
-/// 把某个 thread 上**这一轮**负责的那个等待方收口。
-///
-/// 只回填事件自己携带的那一个 `request_id`,并从待回填队列里**只**摘掉它(队列空
-/// 了就把该 lead 的条目整个 drop)。
-///
-/// 为什么不能整条队列一次取走:`pending_lead_replies` 是一对多的(同一个组长可能
-/// 同时被多个会话阻塞等待),而组长**一轮只回答一个提问**。整条取走就意味着把那
-/// 一轮的文本同时回填给排队的每一个人——第二个提问人收到的是第一个的答案。用户
-/// 直接往组长会话里打字也会产生一轮(`lead_request_id == None`),那种轮若参与
-/// 回填,就是把用户的对话内容当成对某个等待方的答复。两种错配都在此排除:
-/// **只**认本轮携带的身份,`None` 则谁都不回填。
-///
-/// 不变量:因本轮而产生的那个 id 已在投递**之前**入账(见主循环的 `lead_rx` 分支),
-/// 故这里必然能摘到它;摘不到说明本轮没有任何等待方(或是用户轮),回填是 no-op。
-///
-/// `reply` 为 `None`(失败轮/纯工具轮/中途放弃)时只摘账、不回填:伪造一条空回复
-/// 会让等待方以为组长答复了「空话」。
-pub(crate) fn settle_pending_lead_replies(
-    thread_id: &str,
-    lead_request_id: Option<String>,
-    reply: Option<String>,
-    pending: &mut HashMap<String, Vec<String>>,
-    replies: &crate::lead::LeadReplies,
-) {
-    // 本轮不替任何等待方跑(用户 turn / 看板卡 / 单向投递):队列**保持原样**,
-    // 排队的人继续等它自己那一轮。
-    let Some(request_id) = lead_request_id else {
-        return;
-    };
-    if let Some(ids) = pending.get_mut(thread_id) {
-        // 只摘这一个。该 id 一定在队列里(投递前入账),`retain` 比按位找更抗
-        // 重复投递:即便同一 id 意外入账两次也一并摘干净。
-        ids.retain(|id| id != &request_id);
-        if ids.is_empty() {
-            // 队列空了就把条目整个 drop,免得这张表随会话数无限长胖。
-            pending.remove(thread_id);
-        }
-    }
-    if let Some(reply) = reply {
-        // `false` = 等待方已超时(drop 了接收端)或从未登记:不是错误,无需日志噪音。
-        let _ = replies.resolve(&request_id, reply);
     }
 }
 /// A held pause prevents any old-driver write while lifecycle code touches storage.
@@ -158,8 +100,6 @@ pub(crate) async fn interrupt_and_wait_for_persist(
     threads: &mut HashMap<String, ThreadSession>,
     turn_rx: &mut mpsc::Receiver<TurnEvent>,
     thread_id: &str,
-    pending_lead_replies: &mut HashMap<String, Vec<String>>,
-    lead_replies: &crate::lead::LeadReplies,
 ) -> Result<Option<PausedWriter>, String> {
     if !threads.contains_key(thread_id) {
         return Ok(None);
@@ -176,8 +116,6 @@ pub(crate) async fn interrupt_and_wait_for_persist(
                 let Some(TurnEvent::Finished {
                     thread_id: done_id,
                     turn_id: done_turn,
-                    reply,
-                    lead_request_id,
                 }) = turn_rx.recv().await
                 else {
                     return Err(
@@ -187,13 +125,6 @@ pub(crate) async fn interrupt_and_wait_for_persist(
                 if let Some(s) = threads.get_mut(&done_id) {
                     s.finish_turn(&done_turn);
                 }
-                settle_pending_lead_replies(
-                    &done_id,
-                    lead_request_id,
-                    reply,
-                    pending_lead_replies,
-                    lead_replies,
-                );
                 if done_id == thread_id && done_turn == tid {
                     break;
                 }
@@ -216,32 +147,6 @@ pub(crate) async fn interrupt_and_wait_for_persist(
         .map_err(|_| {
             "timed out waiting for safe persistence; session retained, retry later".to_string()
         })?
-}
-/// 从本轮 items 里取第一条助手文本：作为回填给组长等待方的回复。
-///
-/// 空文本的 `AgentMessage` 视为不存在，避免把一段空回复当成组长真的说了话。
-///
-/// 标题生成已不再使用它：标题在用户输入落地时就生成，此刻助手还没有输出
-/// （见 [`generate_title_for_first_input`]）。
-pub(crate) fn completed_items_agent_text(items: &[crate::protocol::Item]) -> Option<String> {
-    items.iter().find_map(|item| match item {
-        crate::protocol::Item::AgentMessage { text, .. } if !text.trim().is_empty() => {
-            Some(text.clone())
-        }
-        _ => None,
-    })
-}
-/// 组长那轮要回填给等待方 thread 的文本。
-///
-/// 与落盘/标题生成**同一条口径**:直接复用 [`completed_items_agent_text`],不另立
-/// 一套抽取逻辑。两处若各写一遍,「标题取的文本」与「回填给等待方的文本」会在
-/// 今后任何一次口径变更(例如改成取最后一条)里悄悄分叉,而后者分叉的表现是
-/// 等待方收到一段与组长实际回复无关的文字——比拿不到回复更难排查。
-///
-/// `None` = 本轮没有可回填的助手文本(失败轮、纯工具轮、写帧失败而中断的轮):
-/// 调用方**不得**把它当成一条空回复回填,那会让等待方以为组长回了话。
-pub(crate) fn lead_reply_text(items: &[crate::protocol::Item]) -> Option<String> {
-    completed_items_agent_text(items)
 }
 /// 解析某主根当前关联的附属根：取索引里的记录，丢掉已不存在的目录。
 ///

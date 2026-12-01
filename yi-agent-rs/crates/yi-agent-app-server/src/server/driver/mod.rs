@@ -1,4 +1,4 @@
-//! thread driver 的主循环、tick、组长 tick、空闲 runtime 回收与通用 action 发起器。
+//! thread driver 的主循环、tick、组长目标解析、空闲 runtime 回收与通用 action 发起器。
 //!
 //! 从 `server.rs` 逐字搬出（wave2 C2 batch 7）。本组 1,884 行，按职责分五片。
 
@@ -21,10 +21,7 @@ pub(crate) mod tick;
 pub(crate) mod turn_driver;
 
 pub(crate) use launcher::{DeltaCoalescer, PartialTurnInput, ServeLauncher};
-pub(crate) use lead::{
-    LeadGroup, LeadTarget, LeadTickDelivery, lead_tick_once, project_root_of, resolve_lead_target,
-    snapshot_of, take_changed_digests,
-};
+pub(crate) use lead::{LeadTarget, project_root_of, resolve_lead_target};
 pub(crate) use tick::driver_tick;
 pub(crate) use turn_driver::run_thread_driver;
 
@@ -147,21 +144,6 @@ pub(crate) fn evict_idle_runtimes(
     }
     doomed
 }
-/// 组长后台循环的低频兜底 tick。
-///
-/// 与看板调度器刻意分开:**唤醒组长要真的花一次 token**。看板的 3s 是「状态机
-/// 对齐」的节奏,而组长的后台循环主要是**兜底**——真正及时的唤醒来自事件路径
-/// (前台 `ask_lead` 实时投递、`lead_rx` 分支),tick 只负责捞那些事件没覆盖到的
-/// 变化(例如某个 thread 卡在审批上、没有任何新消息)。30s 既能让兜底在一个可
-/// 接受的时间内生效,又不会让它变成「每 3s 烧一次钱」。
-pub(crate) const LEAD_TICK: Duration = Duration::from_secs(30);
-/// 后台循环投递时在 `LeadEnvelope.from_thread_id` 里用的标识。
-///
-/// `deliver_to_lead` 会把它渲染成注入文本的前缀 `[来自会话 <id>] ...`。用一
-/// 个**显然不是 thread id** 的固定串(而不是某个真实 thread),是为了让组长一眼
-/// 看出这轮是后台兜底喂进来的、而不是某个具体会话在找它;也避免下游把某个普通
-/// 会话误认成「这条 digest 的来源会话」。
-pub(crate) const LEAD_LOOP_SENDER: &str = "lead-loop";
 /// 首轮 LLM 标题生成的后台任务超时:超时即回退兜底标题。
 ///
 /// 这个上限保护的是**后台标题任务**本身（不让它无限期挂着一个 task），与 turn

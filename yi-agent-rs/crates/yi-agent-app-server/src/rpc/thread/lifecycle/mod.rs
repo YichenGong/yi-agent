@@ -159,9 +159,6 @@ pub(crate) async fn handle(
                 None,
                 None,
                 state.lead_inbox,
-                state.lead_replies,
-                state.lead_control,
-                state.lead_control_replies,
                 Some(state.lead_gate),
                 // RPC 起的会话没有驱动方句柄，不额外注入环境变量。
                 Vec::new(),

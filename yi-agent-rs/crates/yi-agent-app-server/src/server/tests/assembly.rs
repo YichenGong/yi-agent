@@ -84,9 +84,6 @@ async fn a_git_project_gets_the_delegation_tools() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -176,9 +173,6 @@ fn a_git_project_gets_the_show_git_diff_tool() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -235,9 +229,6 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -305,9 +296,6 @@ async fn the_session_env_reaches_the_bash_child() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         Some(&crate::lead_gate::constant(false)),
         vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
@@ -330,119 +318,6 @@ async fn the_session_env_reaches_the_bash_child() {
         text.contains("[card-1]"),
         "the plugin's handle must reach the child: {text}"
     );
-}
-
-/// 生产装配必须把**同一个** `LeadReplies` 接进 `AskLeadTool`。
-///
-/// 这是本任务里唯一一处「漏了也没有编译错误」的接点:字段漏传、或忘了
-/// `.with_replies(..)`,`blocking: true` 只会静默退化成 P1 的显式拒绝
-/// (「not implemented」)。所以断言必须打在**装配出来的工具**上——它是
-/// 唯一能把「登记表真的接上了」与「登记表只是建出来放在别处」分开的观测点。
-#[test]
-fn the_assembly_hands_the_reply_registry_to_ask_lead() {
-    let repo = tempfile::TempDir::new().unwrap();
-    let runtime = tempfile::TempDir::new().unwrap();
-    init_git_repo(repo.path());
-    let mut cfg = test_config();
-    cfg.workdir = repo.path().to_path_buf();
-
-    let attached = Arc::new(
-        yi_agent_subagent::attach::attach_project_runtime(
-            &cfg,
-            runtime.path().to_path_buf(),
-            &isolated_models_path(runtime.path()),
-        )
-        .expect("a clean git repo must attach"),
-    );
-    let binding = RuntimeBinding::managed(
-        &cfg,
-        runtime.path().to_path_buf(),
-        isolated_models_path(runtime.path()),
-        Arc::clone(&attached),
-    );
-    let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
-    let inbox = crate::lead::LeadInbox::new();
-    let replies = crate::lead::LeadReplies::new();
-
-    let tooling = build_runtime_tooling(
-        &cfg,
-        &root,
-        "thread-test",
-        yi_agent_core::autonomy::YoloSwitch::new(false),
-        test_theme(),
-        crate::git_diff_tool::GitDiffHandle::new(),
-        Vec::new(),
-        "proj-test".to_string(),
-        inbox.clone(),
-        replies.clone(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
-        None,
-        // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
-        // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
-        Vec::new(),
-    )
-    .expect("tooling");
-
-    // 扮演主循环:订阅信箱、取出投递携带的 `request_id`、按它回填。
-    // 这条路径只用到公开 API,故它同时钉住「装配接上了」与「登记表是同一个」。
-    let mut lead_rx = inbox.subscribe();
-    let block_on = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let text = block_on.block_on(async move {
-        let ask_lead = tooling
-            .registry
-            .get("ask_lead")
-            .expect("ask_lead must be registered");
-        let call = ask_lead.call(serde_json::json!({
-            "message": "需要你裁决 X",
-            "blocking": true,
-        }));
-        tokio::pin!(call);
-        let result = tokio::select! {
-            // 装配漏接时 `call` 立刻返回(P1 的显式拒绝),这一分支先就绪,
-            // 下面的断言据此报出真相,而不是干等 2 分钟超时。
-            result = &mut call => result,
-            envelope = lead_rx.recv() => {
-                let envelope = envelope.expect("the tool must deliver to the lead inbox");
-                let request_id = envelope
-                    .request_id
-                    .clone()
-                    .expect("blocking delivery must carry a request_id");
-                assert!(envelope.request_id.is_some(), "blocking delivery keeps its id");
-                assert!(
-                    replies.resolve(&request_id, "先别动".to_string()),
-                    "the registry the tool registered into must be the injected one"
-                );
-                // 回填后在同一个运行时里等工具收口(有界:回信已投递)。
-                tokio::time::timeout(Duration::from_secs(5), call)
-                    .await
-                    .expect("the tool must return once its request_id is resolved")
-            }
-        };
-        result
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                yi_agent_core::ContentBlock::Text(t) => Some(t.clone()),
-                _ => None,
-            })
-            .collect::<String>()
-    });
-
-    assert!(
-        !text.contains("not implemented"),
-        "the assembly must wire the reply registry instead of falling back to \
-         the P1 refusal: {text}"
-    );
-    assert!(
-        text.contains("先别动"),
-        "the waiting thread must receive the reply resolved for its request_id: {text}"
-    );
-    let _ = attached;
 }
 
 /// A plain directory has no checkout to move into, so the root runs in
@@ -485,9 +360,6 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -634,9 +506,6 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
-        &crate::lead::LeadReplies::new(),
-        &crate::lead_control::LeadControlInbox::new(),
-        &crate::lead_control::LeadControlReplies::new(),
         // 这些测试直接调 attach_delegation，不起会话，故无起点。
         None,
         // 组长开关：这些用例断言的是 root 复用，不涉组长工具，关着即可
@@ -663,9 +532,6 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
-        &crate::lead::LeadReplies::new(),
-        &crate::lead_control::LeadControlInbox::new(),
-        &crate::lead_control::LeadControlReplies::new(),
         // 这些测试直接调 attach_delegation，不起会话，故无起点。
         None,
         // 组长开关：这些用例断言的是 root 复用，不涉组长工具，关着即可
@@ -734,9 +600,6 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
-        &crate::lead::LeadReplies::new(),
-        &crate::lead_control::LeadControlInbox::new(),
-        &crate::lead_control::LeadControlReplies::new(),
         None,
         None,
         Vec::new(),
@@ -1111,8 +974,6 @@ fn lead_tools_follow_the_flag() {
         "lead_recall",
         "lead_list_threads",
         "lead_read_thread",
-        "lead_interrupt_thread",
-        "lead_reject_thread",
     ] {
         assert!(
             lead.contains(&name.to_string()),
@@ -1199,9 +1060,6 @@ fn delegation_tooling_carries_the_theme_tool() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。

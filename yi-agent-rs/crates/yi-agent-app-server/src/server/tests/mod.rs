@@ -606,9 +606,6 @@ pub(crate) struct Harness {
     /// 被删除，后续 `thread/start` 就写不进去。`None` 表示调用方自带 workdir。
     pub(crate) _fallback_workdir: Option<tempfile::TempDir>,
     pub(crate) lead_inbox: crate::lead::LeadInbox,
-    pub(crate) lead_replies: crate::lead::LeadReplies,
-    pub(crate) lead_control: crate::lead_control::LeadControlInbox,
-    pub(crate) lead_control_replies: crate::lead_control::LeadControlReplies,
     pub(crate) view_frames: crate::server::ViewFrames,
     pub(crate) thread_roots: crate::server::ThreadRoots,
     /// 项目运行时登记表，与宿主共享同一实例（同一手法：`view_frames`）。
@@ -965,12 +962,8 @@ impl Harness {
         )
     }
 
-    pub(crate) async fn with_cfg_and_lead(cfg: RuntimeConfig, enabled: bool) -> Self {
-        Self::with_cfg_and_lead_gate(cfg, crate::lead_gate::constant(enabled)).await
-    }
-
     /// 组长判定由调用方给一份**可翻转**的闭包，用来钉住「同一条连接上拨开关
-    /// 立即生效」。`with_cfg_and_lead` 是它 `constant(enabled)` 的特例。
+    /// 立即生效」。
     pub(crate) async fn with_cfg_and_lead_gate(
         cfg: RuntimeConfig,
         lead_gate: crate::lead_gate::LeadGate,
@@ -1338,14 +1331,6 @@ impl Harness {
         let models_dir = tempfile::TempDir::new().unwrap();
         // 组长信箱:先造一份,clone 进 `serve`,原件留在 `Harness` 上。
         let lead_inbox = crate::lead::LeadInbox::new();
-        // 回信登记表:同一手法(与主循环共享同一实例)。测试据此断言
-        // 「等待方登记的名字被主循环真的回填了」——自造第二份会得到一个
-        // 永远等不到回信的登记表。
-        let lead_replies = crate::lead::LeadReplies::new();
-        // 组长写通道 + 结果登记表:同一手法(各 clone 进 `serve`,原件留在
-        // `Harness` 上),供 Task 5 的写指令集成测试直接投递并断言回填。
-        let lead_control = crate::lead_control::LeadControlInbox::new();
-        let lead_control_replies = crate::lead_control::LeadControlReplies::new();
         // 视图帧表:与主循环共享同一 `Arc`(注入进 `RuntimeAttachments`)。测试据此
         // 直接注入帧,断言 `thread/view/read` 读的是同一张表。
         let view_frames: crate::server::ViewFrames =
@@ -1416,9 +1401,6 @@ impl Harness {
                 // sender):测试经 `lead_inbox` 直接投递的消息必须被主循环
                 // 收到,自造第二份会投进没人听的通道。
                 lead_inbox: lead_inbox.clone(),
-                lead_replies: lead_replies.clone(),
-                lead_control: lead_control.clone(),
-                lead_control_replies: lead_control_replies.clone(),
             },
             build,
             scope,
@@ -1435,9 +1417,6 @@ impl Harness {
             pairing,
             hub,
             lead_inbox,
-            lead_replies,
-            lead_control,
-            lead_control_replies,
             view_frames,
             thread_roots,
             runtimes,
@@ -1482,8 +1461,7 @@ impl Harness {
             .deliver(crate::lead::LeadEnvelope {
                 project_key: crate::thread_store::ThreadStore::new(workdir).project_key(),
                 from_thread_id: from_thread_id.to_string(),
-                text: text.to_string(),
-                request_id: None,
+                message: text.to_string(),
             })
             .expect("deliver");
     }
@@ -2293,9 +2271,7 @@ fn tooling_names_for(
         Vec::new(),
         project_key,
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
+        // 这些用例钉的是工具注册表，不涉 git diff 起点。
         None,
         lead_gate.as_ref(),
         Vec::new(),
@@ -2309,7 +2285,10 @@ async fn isolated_lead_harness() -> (Harness, tempfile::TempDir) {
     let dir = tempfile::TempDir::new().unwrap();
     let mut cfg = crate::test_support::test_config();
     cfg.workdir = dir.path().to_path_buf();
-    (Harness::with_cfg_and_lead(cfg, true).await, dir)
+    (
+        Harness::with_cfg_and_lead_gate(cfg, crate::lead_gate::constant(true)).await,
+        dir,
+    )
 }
 
 fn has_lead_meta(project: &std::path::Path) -> bool {
@@ -2347,155 +2326,6 @@ fn tick_test_session(project: &Path, thread_id: &str, status: ThreadStatus) -> T
         live_session: None,
         context_inspector: crate::session::empty_context_inspector(),
     }
-}
-
-fn tool_text(result: &yi_agent_core::ToolResult) -> String {
-    result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            yi_agent_core::ContentBlock::Text(t) => Some(t.clone()),
-            _ => None,
-        })
-        .collect::<String>()
-}
-
-const LATE_ASK_WINDOW: Duration = Duration::from_millis(300);
-
-struct LeadEchoProvider {
-    conversation_calls: AtomicUsize,
-    late_asker: std::sync::Mutex<Option<Arc<crate::lead::AskLeadTool>>>,
-    late_reply: Arc<tokio::sync::Mutex<Option<String>>>,
-}
-
-impl LeadEchoProvider {
-    fn new(late_reply: Arc<tokio::sync::Mutex<Option<String>>>) -> Self {
-        Self {
-            conversation_calls: AtomicUsize::new(0),
-            late_asker: std::sync::Mutex::new(None),
-            late_reply,
-        }
-    }
-
-    fn set_late_asker(&self, tool: Arc<crate::lead::AskLeadTool>) {
-        *self.late_asker.lock().unwrap_or_else(|p| p.into_inner()) = Some(tool);
-    }
-}
-
-#[async_trait]
-impl yi_agent_core::Provider for LeadEchoProvider {
-    async fn call_stream(
-        &self,
-        req: yi_agent_core::provider::ProviderRequest,
-    ) -> Result<
-        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
-        yi_agent_core::provider::ProviderError,
-    > {
-        use yi_agent_core::message::{ContentBlock, Role};
-
-        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
-            return Ok(Box::pin(futures::stream::iter(vec![
-                yi_agent_core::provider::ProviderEvent::TextDelta("t".into()),
-                yi_agent_core::provider::ProviderEvent::Stop {
-                    reason: yi_agent_core::provider::StopReason::EndTurn,
-                },
-            ])));
-        }
-        if self.conversation_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            let late = self
-                .late_asker
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if let Some(tool) = late {
-                let slot = Arc::clone(&self.late_reply);
-                tokio::spawn(async move {
-                    use yi_agent_core::Tool as _;
-                    let result = tool
-                        .call(serde_json::json!({
-                            "message": "要你裁决 A",
-                            "blocking": true,
-                        }))
-                        .await;
-                    *slot.lock().await = Some(tool_text(&result));
-                });
-                // 等主循环把这条迟到投递叠进**本轮**组长的待回填队列。
-                tokio::time::sleep(LATE_ASK_WINDOW).await;
-            }
-        }
-        let text = req
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::User)
-            .and_then(|m| {
-                m.content.iter().find_map(|block| match block {
-                    ContentBlock::Text(t) => Some(t.clone()),
-                    _ => None,
-                })
-            })
-            .unwrap_or_default();
-        let events = vec![
-            yi_agent_core::provider::ProviderEvent::TextDelta(text),
-            yi_agent_core::provider::ProviderEvent::Stop {
-                reason: yi_agent_core::provider::StopReason::EndTurn,
-            },
-        ];
-        Ok(Box::pin(futures::stream::iter(events)))
-    }
-}
-
-async fn await_reply_slot(slot: &Arc<tokio::sync::Mutex<Option<String>>>, who: &str) -> String {
-    let deadline = std::time::Instant::now() + EVENT_WAIT;
-    loop {
-        if let Some(text) = slot.lock().await.clone() {
-            return text;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{who} never received a reply"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn echo_lead_harness() -> (
-    Harness,
-    tempfile::TempDir,
-    Arc<LeadEchoProvider>,
-    Arc<tokio::sync::Mutex<Option<String>>>,
-) {
-    let dir = tempfile::TempDir::new().unwrap();
-    let late_reply = Arc::new(tokio::sync::Mutex::new(None));
-    let provider = Arc::new(LeadEchoProvider::new(Arc::clone(&late_reply)));
-    let factory_provider: Arc<dyn yi_agent_core::Provider> = provider.clone();
-    let mut cfg = test_config();
-    cfg.workdir = dir.path().to_path_buf();
-    // 组长开关打开：这个 fixture 后面要 `thread/lead`，关着会拿到 -32601。
-    let mut h = Harness::with_config_and_lead(
-        cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(Arc::clone(&factory_provider), session, cwd, mode)
-        },
-        PERMISSION_TIMEOUT,
-        true,
-    )
-    .await;
-    h.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
-        .await;
-    let _ = read_response(&mut h, 1).await;
-    (h, dir, provider, late_reply)
-}
-
-fn ask_lead_tool(h: &Harness, workdir: &Path, from: &str) -> Arc<crate::lead::AskLeadTool> {
-    Arc::new(
-        crate::lead::AskLeadTool::new(
-            h.lead_inbox.clone(),
-            crate::thread_store::ThreadStore::new(workdir).project_key(),
-            from.to_string(),
-        )
-        .with_replies(h.lead_replies.clone(), crate::lead::ASK_LEAD_TIMEOUT),
-    )
 }
 
 struct GatedToolProvider {
@@ -3152,9 +2982,6 @@ impl MergedHarness {
                 watchman_home: PathBuf::new(),
                 // 测试注入:同上,不拉起真实 daemon。
                 lead_inbox: crate::lead::LeadInbox::new(),
-                lead_replies: crate::lead::LeadReplies::new(),
-                lead_control: crate::lead_control::LeadControlInbox::new(),
-                lead_control_replies: crate::lead_control::LeadControlReplies::new(),
             },
             build_test_agent,
             Scope::Admin,

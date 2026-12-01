@@ -149,8 +149,6 @@ pub(crate) async fn handle(
                 state.threads,
                 state.turn_rx,
                 &thread_id,
-                state.pending_lead_replies,
-                state.lead_replies,
             )
             .await
             {

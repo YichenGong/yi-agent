@@ -260,9 +260,6 @@ where
             self.git_diff,
             extra_roots.clone(),
             self.lead_inbox,
-            self.lead_replies,
-            self.lead_control,
-            self.lead_control_replies,
             // resume 路径:meta 已在盘上,起点取已落盘的 `anchor_sha`。旧会话没有
             // 该字段时是 `None`——「无起点」,不回填(与 RPC resume 同一口径)。
             loaded.meta.anchor_sha.clone(),

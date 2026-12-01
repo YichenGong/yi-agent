@@ -110,11 +110,6 @@ where
             watchman_home: home_dir(),
             // 进程一条组长信箱,由 `serve` 的主循环消费。
             lead_inbox: crate::lead::LeadInbox::new(),
-            // 回信登记表与信箱同一实例范围:`blocking: true` 的 await 侧登记
-            // 在这里,回填由同一个 `serve` 主循环做。
-            lead_replies: crate::lead::LeadReplies::new(),
-            lead_control: crate::lead_control::LeadControlInbox::new(),
-            lead_control_replies: crate::lead_control::LeadControlReplies::new(),
         },
         production_factory_with_binding(cfg, theme_for_factory, catalog, binding),
     )
@@ -224,11 +219,6 @@ where
             watchman_home: home_dir(),
             // 进程一条组长信箱,由 `serve` 的主循环消费。
             lead_inbox: crate::lead::LeadInbox::new(),
-            // 回信登记表与信箱同一实例范围:`blocking: true` 的 await 侧登记
-            // 在这里,回填由同一个 `serve` 主循环做。
-            lead_replies: crate::lead::LeadReplies::new(),
-            lead_control: crate::lead_control::LeadControlInbox::new(),
-            lead_control_replies: crate::lead_control::LeadControlReplies::new(),
         },
         production_factory_with_binding(cfg, theme_for_factory, catalog, binding),
         // 桌面 = Admin(与 `run`/`serve_stdio` 的 stdio 注册完全一致)。

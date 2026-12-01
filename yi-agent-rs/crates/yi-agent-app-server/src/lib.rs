@@ -14,18 +14,15 @@ pub(crate) mod kanban_rpc;
 // 看板功能开关门禁（生产读 flags.json，测试可注入闭合句柄）。
 pub mod kanban_gate;
 // 项目看板按需自愈的去重与指数退避登记表。
+/// 插件 worktree 的识别（`driver_worktree`）：看板卡片 worktree 不是项目。
+pub(crate) mod driver_worktree;
+pub mod flags_rpc;
 pub(crate) mod kanban_wake;
 /// 同局域网直连：局域网监听端口绑定 + 本机私网 IPv4 发现。
 pub(crate) mod lan_direct;
 pub mod lead;
-// 组长的写通道（lead→thread 的「取消 / 打回」），完全由 `build_runtime_tooling`
-// 注册的两个组长工具与主循环的 `select!` 消费分支接线。
-pub(crate) mod driver_worktree;
-pub mod flags_rpc;
-pub(crate) mod lead_control;
 pub mod lead_gate;
 pub(crate) mod lead_index;
-pub(crate) mod lead_loop;
 pub mod lead_memory;
 pub(crate) mod legacy_compat;
 pub mod live_sessions;

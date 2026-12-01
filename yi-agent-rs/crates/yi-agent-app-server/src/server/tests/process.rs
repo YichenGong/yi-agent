@@ -1237,7 +1237,6 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
             Arc::new(Mutex::new(HashMap::new()));
         let perm_seq = Arc::new(AtomicU64::new(0));
         let (turn_tx, mut turn_rx) = mpsc::channel(1);
-        let mut pending_lead_replies = HashMap::new();
         let mut side_tasks = tokio::task::JoinSet::new();
         let side_live = Arc::new(crate::side_conversation::LiveSideParents::new());
         let side_bridge = crate::server::tests::test_side_bridge(
@@ -1254,9 +1253,6 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let git_diff = crate::git_diff_tool::GitDiffHandle::new();
         let view_frames: crate::server::ViewFrames = Arc::new(Mutex::new(HashMap::new()));
         let lead_inbox = crate::lead::LeadInbox::new();
-        let lead_replies = crate::lead::LeadReplies::new();
-        let lead_control = crate::lead_control::LeadControlInbox::new();
-        let lead_control_replies = crate::lead_control::LeadControlReplies::new();
         let watchman: crate::server::WatchmanInstall = Arc::new(|_, _| Ok(()));
         let unwatchman: crate::server::WatchmanUninstall = Arc::new(|_| Ok(()));
         let build_agent = build_test_agent;
@@ -1329,10 +1325,6 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 view_frames: &view_frames,
                 skills_home: dir.path(),
                 lead_inbox: &lead_inbox,
-                lead_replies: &lead_replies,
-                pending_lead_replies: &mut pending_lead_replies,
-                lead_control: &lead_control,
-                lead_control_replies: &lead_control_replies,
                 lead_gate: &lead_gate,
                 side_gate: &side_gate,
                 kanban_gate: &kanban_gate,

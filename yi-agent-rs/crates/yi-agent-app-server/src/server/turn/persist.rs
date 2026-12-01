@@ -7,8 +7,8 @@ use std::sync::Arc;
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::protocol::ThreadStatus;
 use crate::server::{
-    PartialTurnInput, TurnEvent, finished_event, lead_reply_text, opening_user_item,
-    record_last_item_id, update_status,
+    PartialTurnInput, TurnEvent, finished_event, opening_user_item, record_last_item_id,
+    update_status,
 };
 use tokio::sync::mpsc;
 
@@ -94,9 +94,6 @@ pub(crate) async fn persist_and_finish_turn(
     user_prompt: Option<&str>,
     user_attachments: &[crate::protocol::Attachment],
     user_image_refs: &[crate::protocol::ImageRef],
-    // 本轮若替某条阻塞式 `ask_lead` 跑,这里是它的 request_id;随 Finished 上报,
-    // 主循环据此只回填那一个等待方(见 `settle_pending_lead_replies`)。
-    lead_request_id: Option<String>,
     agent: &yi_agent_core::Agent,
     completed_items: Vec<crate::protocol::Item>,
     last_usage: Option<crate::thread_store::TurnUsage>,
@@ -120,8 +117,6 @@ pub(crate) async fn persist_and_finish_turn(
     }
     items.extend(completed_items);
 
-    // 先取助手侧材料：`items` 接下来会 move 进 `record`，此后无法再借用。
-    let assistant_text = lead_reply_text(&items);
     // 落盘副本：关闭跨轮保留（`preserve_thinking == false`）时剥离思考块，使磁盘
     // 与「已放弃跨轮保留」的会话状态一致——否则每轮追加的日志行仍携带刚产出的
     // 凭证，重开会话即「复活」（spec §4.1/§7.4）。session 本体（展示与请求的权威）
@@ -217,17 +212,7 @@ pub(crate) async fn persist_and_finish_turn(
     // 标题生成已前移到 turn 开始处，收尾路径不再有任何可等待的模型调用。
     let _ = update_status(hub, status, thread_id, ThreadStatus::Idle).await;
     if let Some(turn_id) = turn_id {
-        // 回填给等待方的回复:与标题材料同一份文本,故这里复用它而不是再抽一次
-        // (extraction 只有一条口径,见 `lead_reply_text`)。身份与文本一起上报:
-        // 收口方只认这一个 request_id(见 `settle_pending_lead_replies`)。
-        let _ = turn_tx
-            .send(finished_event(
-                thread_id,
-                turn_id,
-                assistant_text.clone(),
-                lead_request_id,
-            ))
-            .await;
+        let _ = turn_tx.send(finished_event(thread_id, turn_id)).await;
     }
     persisted
 }

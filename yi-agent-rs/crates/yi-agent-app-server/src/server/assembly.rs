@@ -185,14 +185,6 @@ pub(crate) fn build_runtime_tooling(
     // thread id,也不知道自己在哪个项目,只能由装配期注入。
     project_key: String,
     lead_inbox: crate::lead::LeadInbox,
-    // 回信登记表与超时:两者一起决定 `blocking: true` 是否真的有界往返
-    // (只有登记表而没有超时来源,或反之,都会让契约半途而废)。
-    lead_replies: crate::lead::LeadReplies,
-    // 组长写通道与结果登记表:组长的两个写工具经它们把「取消 / 打回」送到主循环。
-    // 与 `lead_inbox`/`lead_replies` 同一注入理由(装配期绑,否则工具投进没人听的
-    // 通道),只是方向相反——那是 thread→lead,这是 lead→thread。
-    lead_control: crate::lead_control::LeadControlInbox,
-    lead_control_replies: crate::lead_control::LeadControlReplies,
     // 本会话的起点 sha：`show_git_diff` 默认按它算 diff，并在回执里如实报出。
     // 与 project_key 同理——模型看不到会话元数据，装配期注入是唯一来源。
     anchor_sha: Option<String>,
@@ -286,16 +278,11 @@ pub(crate) fn build_runtime_tooling(
     let state_dir = Path::new(&project_key);
     let session_cwd = state_dir.parent().unwrap_or(state_dir);
     if lead_enabled && !is_lead && !crate::driver_worktree::is_driver_worktree(session_cwd) {
-        registry.register(Arc::new(
-            // `project_key` 克隆而非 move:下面的 `if is_lead` 分支也要用它,而借用
-            // 检查器不做「两分支互斥」的路径分析,任何一侧 move 都会让另一侧报
-            // use-after-move。普通会话是常态,故把那次克隆放在这里(组长分支另算)。
-            crate::lead::AskLeadTool::new(lead_inbox, project_key.clone(), thread_id.to_string())
-                // 回信能力**必须**在这里接上:漏掉它没有编译错误,`blocking: true`
-                // 只会静默退化成 P1 的显式拒绝。超时用共享常量,不写裸字面量——
-                // 两个 2 分钟各自漂移时,「等待方超时」与「组长还有多久回来」会脱钩。
-                .with_replies(lead_replies, crate::lead::ASK_LEAD_TIMEOUT),
-        ));
+        registry.register(Arc::new(crate::lead::AskLeadTool::new(
+            lead_inbox,
+            project_key,
+            thread_id.to_string(),
+        )));
     }
     // lead_memory 只给组长:普通会话与子 worker 一律看不到(spec §7.5)。判定用
     // 落盘的 `ThreadMeta.role`(唯一权威),不靠标题/名字/cwd 猜——判定函数见
@@ -325,23 +312,6 @@ pub(crate) fn build_runtime_tooling(
         )));
         registry.register(Arc::new(crate::lead_memory::LeadRecallTool::new(
             project_root,
-        )));
-        // 两个写工具:组长对「项目里别的 thread」的写能力(spec §3)。
-        // 与账本工具同门控——`is_lead` 的唯一权威是落盘 `ThreadMeta.role`,普通会话
-        // 与子 worker 一律看不到。
-        //
-        // `project_key` 在**上面的** `if !is_lead` 分支里已被 `AskLeadTool::new`
-        // move 过一次(那条分支传的是克隆;见彼处注释),故这里拿到的是同一个
-        // owned 串:第一个工具克隆一份,第二个 move 出去。
-        registry.register(Arc::new(crate::lead_control::LeadInterruptTool::new(
-            lead_control.clone(),
-            lead_control_replies.clone(),
-            project_key.clone(),
-        )));
-        registry.register(Arc::new(crate::lead_control::LeadRejectTool::new(
-            lead_control,
-            lead_control_replies,
-            project_key,
         )));
     }
     Ok(RuntimeTooling {

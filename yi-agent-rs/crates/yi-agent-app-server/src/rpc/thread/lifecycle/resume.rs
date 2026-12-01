@@ -115,8 +115,6 @@ pub(crate) async fn handle(
                 state.threads,
                 state.turn_rx,
                 &thread_id,
-                state.pending_lead_replies,
-                state.lead_replies,
             )
             .await
             {
@@ -327,9 +325,6 @@ pub(crate) async fn handle(
                 // 重建 agent 时下发到工厂的根集一致。
                 extra_roots.clone(),
                 state.lead_inbox,
-                state.lead_replies,
-                state.lead_control,
-                state.lead_control_replies,
                 // resume 路径：meta 已在盘上，起点取已落盘的 `anchor_sha`。
                 // 旧会话没有该字段时是 `None`——那表示「无起点」，按方案 1 不回填。
                 loaded.meta.anchor_sha.clone(),

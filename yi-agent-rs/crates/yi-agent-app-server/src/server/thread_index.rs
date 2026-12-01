@@ -279,15 +279,6 @@ pub(crate) fn attach_delegation(
     // 空集（或残留值）。
     extra_roots: Vec<PathBuf>,
     lead_inbox: &crate::lead::LeadInbox,
-    // 阻塞式 `ask_lead` 的回信登记表。与 `lead_inbox` 必须成对传递:
-    // 只传信箱而不传登记表,`await` 侧登记的名字将永远无人回填。
-    lead_replies: &crate::lead::LeadReplies,
-    // 组长写通道与结果登记表:转交 `build_runtime_tooling`,使本会话若判定为组长
-    // 便能注册那两个写工具。与 `lead_inbox` 相对(那个是 thread→lead,这个是
-    // lead→thread)、同一注入理由:必须与主循环共享同一实例,自造一份就投进
-    // 没人听的通道。
-    lead_control: &crate::lead_control::LeadControlInbox,
-    lead_control_replies: &crate::lead_control::LeadControlReplies,
     // 本会话的起点 sha(默认 diff 基准)。**由调用方给出,不在本函数里读盘**:
     // `thread/start` 走到这里时 meta 尚未落盘(`start_thread_core` 先 attach 再
     // `create`),在这里读只会永远读到 `None`,工具就落不到会话起点上。调用方
@@ -361,9 +352,6 @@ pub(crate) fn attach_delegation(
         // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
         crate::thread_store::ThreadStore::new(Path::new(cwd)).project_key(),
         lead_inbox.clone(),
-        lead_replies.clone(),
-        lead_control.clone(),
-        lead_control_replies.clone(),
         anchor_sha,
         lead_gate,
         extra_session_env,

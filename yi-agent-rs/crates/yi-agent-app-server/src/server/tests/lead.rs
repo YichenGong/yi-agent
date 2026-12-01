@@ -109,9 +109,6 @@ fn only_the_lead_sees_the_memory_tools() {
             Vec::new(),
             "proj-test".to_string(),
             crate::lead::LeadInbox::new(),
-            crate::lead::LeadReplies::new(),
-            crate::lead_control::LeadControlInbox::new(),
-            crate::lead_control::LeadControlReplies::new(),
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -238,9 +235,6 @@ fn only_the_lead_sees_the_view_tools() {
             Vec::new(),
             "proj-test".to_string(),
             crate::lead::LeadInbox::new(),
-            crate::lead::LeadReplies::new(),
-            crate::lead_control::LeadControlInbox::new(),
-            crate::lead_control::LeadControlReplies::new(),
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -277,89 +271,6 @@ fn only_the_lead_sees_the_view_tools() {
             "{plain} still gets the shared tools, got {names:?}"
         );
     }
-}
-
-#[test]
-fn only_the_lead_sees_the_control_tools() {
-    let repo = tempfile::TempDir::new().unwrap();
-    let runtime = tempfile::TempDir::new().unwrap();
-    init_git_repo(repo.path());
-    let mut cfg = test_config();
-    cfg.workdir = repo.path().to_path_buf();
-
-    let attached = Arc::new(
-        yi_agent_subagent::attach::attach_project_runtime(
-            &cfg,
-            runtime.path().to_path_buf(),
-            &isolated_models_path(runtime.path()),
-        )
-        .expect("a clean git repo must attach"),
-    );
-    let binding = RuntimeBinding::managed(
-        &cfg,
-        runtime.path().to_path_buf(),
-        isolated_models_path(runtime.path()),
-        Arc::clone(&attached),
-    );
-    let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
-
-    // 两个写工具是组长写通道的消费侧:装配期注入一对独立实例即可(本测试只断言
-    // 「注册表里有没有」,不发指令;发指令的集成测试是 Task 5 的事)。
-    let build = |thread_id: &str| {
-        build_runtime_tooling(
-            &cfg,
-            &root,
-            thread_id,
-            yi_agent_core::autonomy::YoloSwitch::new(false),
-            test_theme(),
-            crate::git_diff_tool::GitDiffHandle::new(),
-            Vec::new(),
-            "proj-test".to_string(),
-            crate::lead::LeadInbox::new(),
-            crate::lead::LeadReplies::new(),
-            crate::lead_control::LeadControlInbox::new(),
-            crate::lead_control::LeadControlReplies::new(),
-            None,
-            // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
-            // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-            Some(&crate::lead_gate::constant(true)),
-            Vec::new(),
-        )
-        .expect("tooling")
-    };
-
-    // 负臂:从未落过盘的普通会话。
-    let plain_names = build("thread-never-persisted").registry.names();
-    assert!(
-        !plain_names.contains(&"lead_interrupt_thread".to_string())
-            && !plain_names.contains(&"lead_reject_thread".to_string()),
-        "a plain thread must not see the control tools, got {plain_names:?}"
-    );
-    // 非空 witness:缺席是真的缺席,而不是整个 registry 空掉。
-    assert!(
-        plain_names.contains(&"ask_lead".to_string()),
-        "a plain thread still gets the shared tools, got {plain_names:?}"
-    );
-
-    // 正臂走生产的组长落盘路径,而不是手搓一个 role 字段。`project_root` 取
-    // `canonicalize()` 形态(与 `only_the_lead_sees_the_memory_tools` 同一手法);
-    // store 仍用生产拼写(`cfg.workdir`,非 canonical),与装配里读 role 的那份同源。
-    let project_root = repo.path().canonicalize().expect("repo path canonicalizes");
-    let store = crate::thread_store::ThreadStore::new(&cfg.workdir);
-    let (lead_meta, _created) = crate::lead::ensure_lead_meta(&store, &project_root)
-        .expect("the production lead path must persist a lead meta");
-    assert_eq!(
-        lead_meta.role.as_deref(),
-        Some(crate::thread_store::LEAD_ROLE),
-        "the production lead path must persist the role"
-    );
-
-    let lead_names = build(&lead_meta.thread_id).registry.names();
-    assert!(
-        lead_names.contains(&"lead_interrupt_thread".to_string())
-            && lead_names.contains(&"lead_reject_thread".to_string()),
-        "the lead must see both control tools, got {lead_names:?}"
-    );
 }
 
 /// 组长的 cwd 落在 git 仓库的**子目录**时,两个记忆工具仍然必须可见。
@@ -445,9 +356,6 @@ fn a_lead_in_a_repo_subdirectory_sees_the_memory_tools() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -714,337 +622,6 @@ async fn a_delivered_message_reaches_the_lead_thread() {
         meta.role.as_deref(),
         Some(crate::thread_store::LEAD_ROLE),
         "the lead's role must survive being opened"
-    );
-
-    h.shutdown().await;
-}
-
-/// 后台循环:一个卡住(等待审批)的 thread 必须让组长被唤醒,而且唤醒时注入的
-/// 文本里**带着这个 thread_id**。
-///
-/// 直接驱动抽出来的 `lead_tick_once`,而不是等 30s 的真实 tick:那条 `select!`
-/// 分支唯一做的事就是「把 `lead_tick_once` 的结果逐条投递」,断言它的返回值
-/// 等于断言「组长会被唤醒、收到什么」,不必观测一次真实的 LLM 轮。投递那半
-/// 由既有用例覆盖(`a_delivered_message_reaches_the_lead_thread` 走的正是同一条
-/// `deliver_to_lead`)。
-///
-/// 「卡住」用测试后门直接摆出 `status`:状态只活在进程内(`ThreadMeta` 没有
-/// status 字段),走一次真实审批请求需要拉整条 driver + provider 链路,那是在
-/// 测 driver,不是测本轮。
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stuck_thread_wakes_the_lead_with_a_digest_naming_it() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let project = dir.path().to_path_buf();
-    // 组长必须**先**存在:后台 tick 只认已有组长,绝不懒创建(懒创建是
-    // `thread/lead` 与 `resolve_lead_target` 的职责)。
-    let store = crate::thread_store::ThreadStore::new(&project);
-    let (lead_meta, _) = crate::lead::ensure_lead_meta(&store, &project).expect("lead meta");
-
-    let mut threads: HashMap<String, ThreadSession> = HashMap::new();
-    // 被唤醒者:卡在等待审批上的会话。
-    threads.insert(
-        "thread-stuck".to_string(),
-        tick_test_session(&project, "thread-stuck", ThreadStatus::AwaitingApproval),
-    );
-    // 对照组:同一项目、同样有组长,但它没变化,不许被展开。
-    threads.insert(
-        "thread-idle".to_string(),
-        tick_test_session(&project, "thread-idle", ThreadStatus::Idle),
-    );
-
-    let deliveries = lead_tick_once(&mut threads);
-    assert_eq!(deliveries.len(), 1, "只有一个项目有变化");
-    let delivery = &deliveries[0];
-    assert_eq!(
-        delivery.lead.thread_id, lead_meta.thread_id,
-        "唤醒的必须是该项目的组长"
-    );
-    assert!(
-        delivery.text.contains("thread-stuck"),
-        "注入必须点名那个卡住的 thread:{}",
-        delivery.text
-    );
-    assert!(
-        !delivery.text.contains("thread-idle"),
-        "没变化的 thread 不该出现在注入里:{}",
-        delivery.text
-    );
-
-    // 反向:卡住解除后就不许再唤醒——低频兜底的意义是省钱,不是定时烧 token。
-    *threads
-        .get("thread-stuck")
-        .unwrap()
-        .status
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = ThreadStatus::Idle;
-    assert!(
-        lead_tick_once(&mut threads).is_empty(),
-        "全部 idle 时后台兜底不得唤醒任何人"
-    );
-}
-
-/// 后台 tick **绝不**替项目懒创建组长:没有组长就没有投递(落盘也不许冒出
-/// 一个被兜底顺手造出来的组长)。
-#[tokio::test(flavor = "multi_thread")]
-async fn the_background_tick_never_creates_a_lead() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let project = dir.path().to_path_buf();
-    let mut threads: HashMap<String, ThreadSession> = HashMap::new();
-    threads.insert(
-        "thread-stuck".to_string(),
-        tick_test_session(&project, "thread-stuck", ThreadStatus::AwaitingApproval),
-    );
-
-    assert!(
-        lead_tick_once(&mut threads).is_empty(),
-        "没有组长时该整组跳过,而不是被兜底顺手造一个"
-    );
-    assert!(
-        crate::thread_store::ThreadStore::new(&project)
-            .find_lead()
-            .unwrap()
-            .is_none(),
-        "落盘上不得出现任何由后台循环创建的组长"
-    );
-}
-
-/// 同一段 digest 文本不许被投递两次——审批期的重复 tick 必须被压掉。
-///
-/// 背景:`decide_wake` 对每个 `AwaitingApproval` **无条件**产出 `ThreadStuck`,而
-/// `LEAD_TICK = 30s`、`PERMISSION_TIMEOUT = 300s`——一次审批窗会让组长被同一条文本
-/// 唤醒最多 10 次,每次都是带全部上下文的完整 LLM turn(纯噪声 + 真金白银)。
-/// 去重键取**文本本身**:不用理解状态机就天然覆盖所有 wake reason;态势每轮照常现算
-/// (`lead_tick_once` 不动),只是不重复**投递**一模一样的文本。
-#[test]
-fn identical_digests_are_not_delivered_twice() {
-    let mut latch = HashMap::new();
-    let mk = |text: &str| LeadTickDelivery {
-        project_key: "/p".to_string(),
-        lead: LeadTarget {
-            cwd: "/p".to_string(),
-            thread_id: "lead-1".to_string(),
-        },
-        text: text.to_string(),
-    };
-    // 第一轮：投递。
-    let first = take_changed_digests(vec![mk("卡住:thread-a")], &mut latch);
-    assert_eq!(first.len(), 1);
-    // 第二轮：同样的文本 → 不再投递（审批期的 10 次重复从此消失）。
-    let second = take_changed_digests(vec![mk("卡住:thread-a")], &mut latch);
-    assert!(second.is_empty(), "同一文本不得二次投递");
-    // 第三轮：内容变了（新 thread 卡住）→ 恢复投递。
-    let third = take_changed_digests(vec![mk("卡住:thread-a, thread-b")], &mut latch);
-    assert_eq!(third.len(), 1);
-}
-
-/// 用 `RecordingProvider` 建 agent,并把每次对话调用看到的 message 数记进 `seen`。
-/// 与 `build_test_agent_with_provider` 同一夹具,只是把 provider 换成记账的那款。
-/// 组长那轮的回复文本必须是**本条纯函数**取出的那条助手消息。
-///
-/// 这是阻塞式 `ask_lead` 的最后一环:登记表(`LeadReplies`)按 `request_id`
-/// 收口,而收口时回填的正是这里的返回值。抽取逻辑本身复用
-/// `completed_items_agent_text`(与标题生成同口径),故本用例同时钉住
-/// 「抽出来的就是本轮助手文本」与「它能被回填到对应 request_id」。
-#[tokio::test]
-async fn a_registered_request_id_receives_the_leads_reply_text() {
-    let items = vec![
-        crate::protocol::Item::UserMessage {
-            id: "u1".to_string(),
-            text: "[来自会话 thread-sender-1] 需要你裁决 X".to_string(),
-            attachments: Vec::new(),
-            images: Vec::new(),
-        },
-        crate::protocol::Item::AgentMessage {
-            id: "a1".to_string(),
-            text: "先别动".to_string(),
-        },
-    ];
-
-    let replies = crate::lead::LeadReplies::new();
-    let rx = replies.register("lead-ask-x".to_string());
-    let reply = lead_reply_text(&items).expect("本轮有非空助手消息,必须取出它的文本作为组长的回复");
-    assert_eq!(reply, "先别动");
-
-    assert!(
-        replies.resolve("lead-ask-x", reply.clone()),
-        "登记过的 request_id 必须能被回填"
-    );
-    assert_eq!(
-        rx.await.expect("回填后回信通道不应关闭"),
-        reply,
-        "等待方收到的必须正是组长那轮的助手文本"
-    );
-}
-
-/// 没有助手消息的一轮(纯工具轮 / 失败轮)不得凭空造出一条回复。
-#[test]
-fn lead_reply_text_is_none_without_an_agent_message() {
-    let only_user = vec![crate::protocol::Item::UserMessage {
-        id: "u1".to_string(),
-        text: "需要你裁决 X".to_string(),
-        attachments: Vec::new(),
-        images: Vec::new(),
-    }];
-    assert!(
-        lead_reply_text(&only_user).is_none(),
-        "只有用户提问的一轮没有可回填的回复"
-    );
-
-    // 空白助手消息视同不存在:与 `completed_items_agent_text` 同口径,
-    // 否则等待方会收到一条空回复,比超时更难排查。
-    let blank = vec![crate::protocol::Item::AgentMessage {
-        id: "a1".to_string(),
-        text: "   ".to_string(),
-    }];
-    assert!(
-        lead_reply_text(&blank).is_none(),
-        "空文本的助手消息不算回复"
-    );
-}
-
-/// 阻塞式 `ask_lead` 的整条生产链路:工具投递 → 主循环转成组长的一轮 →
-/// 组长那轮收尾时把回复按 `request_id` 回填给等待中的 thread。
-///
-/// 刻意走**真的** `AskLeadTool` + `Harness::lead_repliers`(与主循环共享同一
-/// 实例):装配漏掉 `with_replies` 时,这里会退化成 P1 的显式拒绝而非静默
-/// 超时,故本用例同时钉住「装配接上了」与「主循环回填了」两件事。
-#[tokio::test(flavor = "multi_thread")]
-async fn a_blocking_ask_lead_receives_the_lead_reply() {
-    use yi_agent_core::Tool as _;
-
-    let (mut h, dir) = isolated_harness().await;
-    h.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
-        .await;
-    let _ = read_response(&mut h, 1).await;
-    // 先确保项目里有组长(与真实用户路径一致:侧栏点过组长会话)。
-    let _ = rpc(&mut h, 2, "thread/lead", serde_json::json!({})).await;
-
-    let tool = crate::lead::AskLeadTool::new(
-        h.lead_inbox.clone(),
-        crate::thread_store::ThreadStore::new(dir.path()).project_key(),
-        "thread-sender-1".to_string(),
-    )
-    .with_replies(h.lead_replies.clone(), crate::lead::ASK_LEAD_TIMEOUT);
-
-    // 等待方就是这条工具调用本身:它内部 `timeout(ASK_LEAD_TIMEOUT, rx)`
-    // 之外再套一层更短的看门狗,失败时给出「没收到回复」而非挂满 2 分钟。
-    let result = tokio::time::timeout(
-        EVENT_WAIT,
-        tool.call(serde_json::json!({
-            "message": "需要你裁决 X",
-            "blocking": true,
-        })),
-    )
-    .await
-    .expect("blocking ask_lead must be answered by the lead turn, not left hanging");
-
-    let text = result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            yi_agent_core::ContentBlock::Text(t) => Some(t.clone()),
-            _ => None,
-        })
-        .collect::<String>();
-    assert!(!result.is_error, "blocking ask_lead must not fail: {text}");
-    assert!(
-        text.contains("组长回复："),
-        "must be the reply path, not the one-way delivery: {text}"
-    );
-    // `MockProvider` 的助手文本恒为 "hi":断言回填的确实是**组长那轮**的文本。
-    assert!(
-        text.contains("hi"),
-        "the waiting thread must receive the lead turn's own reply: {text}"
-    );
-
-    h.shutdown().await;
-}
-
-/// **同一个组长被两个会话同时阻塞等待时,第二个提问人不得收到第一个的回复。**
-///
-/// 复刻:提问人 A 先阻塞,于是组长跑起第一轮;A 那一轮的 provider 在收尾**之前**
-/// 把提问人 B 也投了进来——组长的待回填队列此刻是 `[A, B]`。那一轮收尾时只该用
-/// **这一轮**的文本回填 A;B 必须等它自己那一轮,而不是拿到 A 的答案。
-///
-/// 修复前:`settle_pending_lead_replies` 把整条队列一次取走,两个 id 都用 A 那轮
-/// 的文本回填,B 于是收到 A 的答案(下面的 `assert_ne` / `!contains` 会失败)。
-#[tokio::test(flavor = "multi_thread")]
-async fn a_second_asker_on_the_same_lead_gets_its_own_reply() {
-    use yi_agent_core::Tool as _;
-
-    let (mut h, dir, provider, late_reply) = echo_lead_harness().await;
-    // 与真实路径一致:侧栏点过组长会话(否则投递时才懒建 meta,不影响本用例)。
-    let lead = rpc(&mut h, 2, "thread/lead", json!({})).await;
-    assert!(lead.get("error").is_none(), "{lead}");
-
-    provider.set_late_asker(ask_lead_tool(&h, dir.path(), "thread-asker-B"));
-
-    // 提问人 A 先阻塞:组长因此跑起第一轮;A 那一轮的 provider 会在收尾前把 B
-    // 也投进来,于是两个 request_id 挂在同一个组长的队列上。
-    let asker_a = ask_lead_tool(&h, dir.path(), "thread-asker-A");
-    let first = tokio::spawn({
-        let tool = Arc::clone(&asker_a);
-        async move {
-            tool.call(serde_json::json!({
-                "message": "要你裁决 A",
-                "blocking": true,
-            }))
-            .await
-        }
-    });
-    let a_text = tool_text(
-        &tokio::time::timeout(EVENT_WAIT, first)
-            .await
-            .expect("the first asker must be answered by the lead turn, not left hanging")
-            .expect("the first asker's task must not panic"),
-    );
-    let b_text = await_reply_slot(&late_reply, "the second asker").await;
-
-    assert!(
-        a_text.contains("thread-asker-A"),
-        "the first asker must receive the reply of its own turn: {a_text}"
-    );
-    assert!(
-        b_text.contains("thread-asker-B"),
-        "the second asker must receive the reply of its own turn: {b_text}"
-    );
-    assert_ne!(
-        a_text, b_text,
-        "two askers queued on one lead must receive distinct replies"
-    );
-    assert!(
-        !b_text.contains("thread-asker-A"),
-        "the second asker must NOT receive the first asker's reply: {b_text}"
-    );
-
-    h.shutdown().await;
-}
-
-/// **一轮不携带 `lead_request_id` 的组长 turn 不得回填任何等待方。**
-///
-/// 复刻:用户单向投递给组长(与 `ask_lead` 的 `blocking: false` 同款,没有
-/// `request_id`),这一轮的 provider 在收尾前把提问人 A 也投了进来。用户那一轮
-/// 收尾时不能把自己的文本塞给正在等回信的 A——A 只能等**它自己**那一轮。
-///
-/// 修复前:整条队列被那一轮取走,A 收到用户的话(下面的断言会失败)。
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lead_turn_without_a_request_id_answers_nobody() {
-    const USER_TEXT: &str = "用户直接问组长";
-
-    let (h, dir, provider, late_reply) = echo_lead_harness().await;
-    provider.set_late_asker(ask_lead_tool(&h, dir.path(), "thread-asker-A"));
-
-    // 用户单向说话:这一轮不含任何 `lead_request_id`。
-    Harness::deliver_lead_message_for_test(&h, dir.path(), "thread-sender-U", USER_TEXT);
-
-    let a_text = await_reply_slot(&late_reply, "the waiting asker").await;
-    assert!(
-        a_text.contains("thread-asker-A"),
-        "the waiting asker must be answered by its own turn: {a_text}"
-    );
-    assert!(
-        !a_text.contains(USER_TEXT),
-        "a lead turn carrying no request_id must not answer a waiting asker: {a_text}"
     );
 
     h.shutdown().await;
@@ -1475,9 +1052,6 @@ fn a_card_session_does_not_get_ask_lead() {
         Vec::new(),
         card_key,
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -1503,9 +1077,6 @@ fn a_card_session_does_not_get_ask_lead() {
         Vec::new(),
         repo.path().join(".yi-agent").display().to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -1569,9 +1140,6 @@ fn a_merge_round_session_does_not_get_ask_lead() {
         Vec::new(),
         merge_key,
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
@@ -1644,9 +1212,6 @@ fn the_lead_does_not_get_ask_lead() {
             Vec::new(),
             project_root.join(".yi-agent").display().to_string(),
             crate::lead::LeadInbox::new(),
-            crate::lead::LeadReplies::new(),
-            crate::lead_control::LeadControlInbox::new(),
-            crate::lead_control::LeadControlReplies::new(),
             None,
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。

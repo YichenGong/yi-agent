@@ -118,9 +118,6 @@ async fn agent_factory_failure_returns_internal_error() {
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
-            lead_replies: crate::lead::LeadReplies::new(),
-            lead_control: crate::lead_control::LeadControlInbox::new(),
-            lead_control_replies: crate::lead_control::LeadControlReplies::new(),
         },
         |_s: Option<yi_agent_core::Session>,
          _cwd: &std::path::Path,
@@ -257,7 +254,6 @@ async fn driver_reports_finished_when_writer_fails() {
             image_blocks: Vec::new(),
             image_refs: Vec::new(),
             display_text: "hi".into(),
-            lead_request_id: None,
         })
         .await
         .unwrap();
