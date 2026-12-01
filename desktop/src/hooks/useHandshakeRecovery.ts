@@ -348,9 +348,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       prefs.repairDismissedRef.current = false;
 
       // ── 阶段 2：6 个只读请求并发（同一拍发出，各自降级） ────────────────
-      // 全局只读一律问**本地**槽位（spec §5.2）：远端跑的是它自己的二进制，
-      // 它报的 build kind 与 flag 值描述的是那台机器。拿远端的答案渲染本机的
-      // 「实验功能」面板，会得到一个恰好看起来合理、来源却完全错误的值。
+      // `build/info` 问**本地**槽位（spec §5.2）：远端跑的是它自己的二进制，
+      // 它报的 build kind 描述的是那台机器。拿远端的答案渲染本机的「实验功能」
+      // 面板，会得到一个恰好看起来合理、来源却完全错误的值。
+      //
+      // `flags/list` 是例外，见下方：`lead_agent` 按**活动槽位**读（spec §6.3-1），
+      // 因为组长是「这个项目有没有」的属性，而项目属于用户眼下的那条连接。
       const globalReader = registryRef.current.forGlobalReads() ?? client;
 
       // 构建类型只在 dev 上开放「实验功能」；读失败按 release 处理（fail-closed，

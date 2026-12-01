@@ -69,9 +69,9 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     picks: [] as (string | string[] | null)[],
     // Workspace groups `thread/listAll` reports. `null` → a single "/w".
     groupWorkspaces: null as string[] | null,
-    // `build/info` 回的构建类型。默认 dev（既有用例里「实验功能」Tab 与组长
-    // 补建都依赖它）。要看 release 路径（例如看板转正后的入口）时显式设成
-    // release，`flags/*` 也应随之不可用。
+    // `build/info` 回的构建类型。默认 dev（既有用例里「实验功能」Tab 依赖它）。
+    // 要看 release 路径（例如看板转正后的入口）时显式设成 release，
+    // `flags/*` 也应随之不可用。
     buildKind: "dev" as "dev" | "nogit" | "release",
     // 会话分组：`thread/listAll` 把它们挂到同 workspace 的分组上。
     workspaceGroups: [] as Array<{
@@ -92,18 +92,16 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     platformUa: "",
     // `process/list` 返回的进程;默认空,需要时由用例填充。
     processes: [] as Array<Record<string, unknown>>,
-    // 已补建组长的目录（`thread/lead` 被调用过）。`thread/listAll` 据此在这些
-    // 分组里多报一条 `role: "lead"` 的会话——模拟服务端真的落盘了组长 meta。
-    // 默认空：既有用例的分组里没有组长，与改动前逐字节一致。
+    // 「服务端已种下组长」的目录：mock 的 `thread/listAll` 据此在这些分组里
+    // 多报一条 `role: "lead"` 的会话——模拟服务端懒建后真的落盘了组长 meta。
+    // 组长只由服务端建，客户端不补建。默认空：既有用例的分组里没有组长。
     leadCwds: [] as string[],
-    // 让 `thread/lead` 抛错，用于验证「单个目录补建失败不挡首屏」。
-    failLead: false,
-    // 每次 `thread/lead` 调用都记一笔它请求的 cwd——即便失败也记，这样「失败
-    // 路径确实被走到」可被断言，而不是靠「首屏照常」这种两边都成立的弱断言。
+    // 每次 `thread/lead` 调用都记一笔它请求的 cwd。客户端不该补建组长，
+    // 故断言它始终为空，比「首屏照常渲染」这种两边都成立的弱断言更有力。
     leadAttempts: [] as string[],
-    // `flags/list` 里 `lead_agent` 的值。默认**开**：既有用例（补建组长、
-    // 首屏渲染组长条目）测的都是"开关打开时的行为"，缺省成关会让它们全部
-    // 变成在测另一条分支。
+    // `flags/list` 里 `lead_agent` 的值。默认**开**：既有用例（首屏渲染组长
+    // 条目、组内第一行归位）测的都是"开关打开时的行为"，缺省成关会让它们
+    // 全部变成在测另一条分支。
     leadFlagEnabled: true,
     // 该宿主是否声明旁支契约（`capabilities.side_conversation_v2`）。默认**关**：
     // 旁支是新增能力，既有用例（都是老宿主）不该因为多了一条通知命名空间而改变行为。
@@ -398,9 +396,9 @@ vi.mock("./lib/rpc", () => ({
         return { side_id: p.sideId, turn_id: state.sideTurnId };
       }
       if (method === "side/turnInterrupt") return {};
-      // 缺省 dev：既有用例里「实验功能」Tab 与组长补建都依赖它。不 mock 会让
-      // 请求落空、前端回落到 release，于是 `flags/*` 根本不存在。要看 release
-      // 路径的用例把 `state.buildKind` 设成 release。
+      // 缺省 dev：既有用例里「实验功能」Tab 依赖它。不 mock 会让请求落空、
+      // 前端回落到 release，于是 `flags/*` 根本不存在。要看 release 路径的
+      // 用例把 `state.buildKind` 设成 release。
       if (method === "build/info")
         return { build_kind: state.buildKind, version: "test" };
       if (method === "flags/list") {
@@ -434,7 +432,6 @@ vi.mock("./lib/rpc", () => ({
       if (method === "thread/lead") {
         const cwd = (params as { cwd?: string } | undefined)?.cwd;
         if (typeof cwd === "string") state.leadAttempts.push(cwd);
-        if (state.failLead) throw { code: -1, message: "lead failed" };
         if (typeof cwd === "string" && !state.leadCwds.includes(cwd)) {
           state.leadCwds.push(cwd);
         }
@@ -599,7 +596,6 @@ beforeEach(() => {
   state.processes = [];
   runtimeNative.calls.length = 0;
   state.leadCwds = [];
-  state.failLead = false;
   state.leadAttempts = [];
   state.leadFlagEnabled = true;
   // 旁支的 fixture 同样要逐用例清：摘要/快照是「服务端此刻有什么」的替身，
