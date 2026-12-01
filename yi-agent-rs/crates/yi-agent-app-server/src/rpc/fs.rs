@@ -109,6 +109,24 @@ pub(crate) async fn handle(
 ) -> anyhow::Result<Flow> {
     match req.method.as_str() {
         "fs/listDir" => {
+            // 只读不等于无害：这能把整台机器的目录树枚举给调用方，比 `workspace/*`
+            // 这类「只看已登记项目」的只读方法暴露面大得多。桌面（stdio）永远是
+            // `Admin`，所以提到 `Admin` 不挡正常使用，却挡住配对设备（默认
+            // `Control`）在局域网/中继上按路径扫本机文件系统。
+            if state.client_scope < crate::protocol::Scope::Admin {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::insufficient_scope(
+                            crate::protocol::Scope::Admin,
+                        ),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
             let raw_path = req.params.get("path").and_then(Value::as_str);
             let include_hidden = req
                 .params

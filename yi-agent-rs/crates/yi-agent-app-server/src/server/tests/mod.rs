@@ -3477,6 +3477,8 @@ mod compact_blocking;
 #[cfg(test)]
 mod context_read;
 #[cfg(test)]
+mod fs;
+#[cfg(test)]
 mod image;
 mod kanban;
 #[cfg(test)]
