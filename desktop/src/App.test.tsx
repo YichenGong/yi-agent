@@ -137,6 +137,8 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
       servers: [] as Array<{ id: string; label: string; host: string }>,
       slots: {} as Record<string, { status: string; errorCode?: string }>,
       connectCalls: [] as string[],
+      /** `remote_connect` 的返回值；用例挂住它来制造切换竞态。 */
+      connectGate: undefined as Promise<void> | undefined,
     },
   },
   // 捕获 `@tauri-apps/api/webview` 注册的拖放 handler，供用例驱动事件。
@@ -189,7 +191,9 @@ vi.mock("@tauri-apps/api/core", () => ({
           state.remote.connectCalls.push(
             String((args as { serverId?: string })?.serverId ?? ""),
           );
-          return undefined;
+          // 用例可以把它挂住来模拟「远端还在建连时用户又切走了」。
+          return state.remote.connectGate;
+
         case "remote_disconnect":
         case "kill_remote_slots":
           return undefined;
@@ -650,6 +654,7 @@ beforeEach(() => {
   state.remote.servers = [];
   state.remote.slots = {};
   state.remote.connectCalls = [];
+  state.remote.connectGate = undefined;
   dragDrop.fn = null;
   tauriEvents.handlers.clear();
   contentStore.current = null;
@@ -11056,6 +11061,78 @@ describe("App 环境切换器接线", () => {
     await ready();
     await switchToGpu();
     expect(tone()).toBe("error");
+  });
+
+  it("ignores the view side of a switch the user already left", async () => {
+    // 建连/握手都要 await（远端可能要等安装上传），期间用户可能又切走。先发起
+    // 的那一次若在 await 之后照旧收尾，就会用**新**槽位的连接去恢复旧目标槽位
+    // 记住的会话——在一台机器上看到另一台机器的对话。
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    let release!: () => void;
+    state.remote.connectGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await ready();
+    fireEvent.click(await screen.findByRole("button", { name: "切换环境" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+
+    // 建连还没回来，用户已经切回本机。切回本机不需要重新握手（客户端还在），
+    // 所以判据是「切换器上又显示本机了」。
+    fireEvent.click(screen.getByRole("button", { name: "切换环境" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "切换环境" }).textContent,
+      ).toContain("本机"),
+    );
+
+    // 基线：切回本机之后，本机客户端已经收到多少次列表刷新。
+    const listCalls = () =>
+      clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+    const before = listCalls();
+
+    // 现在把那次迟到的建连放行，并把微任务队列跑空。只 `await Promise.resolve()`
+    // 一次的话，那条被挂住的路径还没走到收尾就断言了——测试会「通过」却什么
+    // 都没证明，所以这里让出一轮宏任务。
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    // 过时的那一次**只**完成它自己的连接，不碰视图：它不该再去刷新会话列表
+    // （收尾动作会 `syncActiveClient` + 恢复旧目标槽位的会话 + 重拉三份列表）。
+    // 判据取「列表刷新次数没变」：这是那条收尾路径必经、且本机路径可观测的副作用。
+    expect(listCalls()).toBe(before);
+    // 仍然停在本机：转录区还挂在 t1 上。
+    expect(
+      document.querySelector('[data-thread-id="t1"]'),
+    ).not.toBeNull();
+  });
+
+  it("writes a global preference to the local sidecar even on a remote slot", async () => {
+    // 主题/字号属于**这台电脑**。切到远端之后若用活动槽位的连接去写，写进去的
+    // 就是构建机的 preferences.json——用户在本机调主题，结果改的是别人机器。
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    await ready();
+    await switchToGpu();
+    // 远端槽位自己那条连接（`clients[0]` 是本机）。
+    expect(clients.length).toBeGreaterThan(1);
+    const remote = clients[clients.length - 1];
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("button", { name: "浅色" }));
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { theme: "light" },
+      }),
+    );
+    expect(
+      remote.requests.filter((r) => r.method === "ui/settings/write"),
+    ).toEqual([]);
   });
 
   it("paints a green dot once the host reports connected", async () => {

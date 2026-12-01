@@ -371,6 +371,14 @@ export default function App() {
    */
   const slotThreadMemory = useRef<Map<Slot, string | null>>(new Map());
   /**
+   * `switchSlot` 的调用序号，用来判定「这次切换是否已经过时」。
+   *
+   * 切换里要 `await` 建连与握手（远端可能要等安装上传），期间用户可能又切了
+   * 一次。每次进入都自增，`await` 之后核对；不是最后一次就只保留建连，丢掉
+   * 视图收尾动作（否则会用新槽位的连接去打开旧槽位记住的会话）。
+   */
+  const switchRunRef = useRef(0);
+  /**
    * 后台槽位（非活动）上到达的审批，按槽位排队。
    *
    * 不直接弹框：在「本机」界面上批准一台 SSH 服务器的命令，而对话框里没有任何
@@ -424,6 +432,18 @@ export default function App() {
    * 宿主接缝的 `Promise.reject`）。只闭合 ref，空依赖即稳定。
    */
   const rpc = useCallback(() => clientRef.current, []);
+  /**
+   * 「永远写本机」的接缝：界面上全局偏好（主题、字号）只属于这台电脑。
+   *
+   * 不能用 `rpc()`（= 活动槽位的连接）：切到远端之后它指向那台服务器，写进去
+   * 的就是**远端**的 `preferences.json`——用户在本机调主题，结果改的是构建机。
+   * 与 `forGlobalReads()` 同一个道理（CONTRACTS.md：`ui/settings/*` 恒定本地）。
+   * 本机槽位还没握手时返回 null，调用方按「未连接」静默跳过，行为不变。
+   */
+  const localRpc = useCallback(
+    () => registryRef.current.get(LOCAL_SLOT) ?? null,
+    [],
+  );
   // 首屏是否为「缺组长的项目目录」补建过组长。组长是项目级固定入口，一个进程
   // 只补一次即可：服务端创建幂等，且补过之后该目录的分组里就有组长条目了。
   // 用 ref 而非 state：它不参与渲染，且需要跨多次握手/重连保持「已补过」。
@@ -857,7 +877,13 @@ export default function App() {
   // `isMobile` 决定字号偏好的归属：两个平台各占 preferences.json 里的一个键，
   // 默认档也不同（手机 small、桌面 standard）。`isMobile` 在本函数开头就已求值
   // （`useIsMobile()`），故这里不踩 TDZ。
-  const prefs = useSettingsState({ rpc, force, setCurrentError, isMobile });
+  const prefs = useSettingsState({
+    // 全局偏好只写本机；见 `localRpc`。
+    rpc: localRpc,
+    force,
+    setCurrentError,
+    isMobile,
+  });
 
   // 会话关注点（当前会话 id/会话列表与置顶/最近目录/侧栏抽屉/详情栈与右侧
   // 详情栏开合，连同它们的 ref 影子与读取器）整体搬进 hook，见
@@ -4769,6 +4795,13 @@ export default function App() {
     async (target: Slot): Promise<void> => {
       if (target === activeSlotRef.current) return;
       const previous = activeSlotRef.current;
+      // 本次切换的序号。建连/握手都要 `await`（远端可能等安装），期间用户完全
+      // 可能又切到第三个槽位。没有这个序号的话，先发起的那一次会在 await 之后
+      // **照旧**执行第 3~7 步：`syncActiveClient` 读的是「现在的」ref，于是把
+      // clientRef 指向新槽位的连接，却又去恢复旧目标槽位记住的会话——结果是
+      // 拿 B 的连接去打开 A 的 thread id。这正是这个函数存在的意义（防止在
+      // 一台机器上看到另一台机器的会话）要挡的事，所以每一步之后都要核对。
+      const run = ++switchRunRef.current;
 
       // 1) 先记下旧槽位正看着哪条会话，再把 ref/state/注册表一起改成新槽位。
       //    顺序：先写 ref 再写 state——`state` 只是渲染影子，逻辑判据一律读 ref，
@@ -4796,6 +4829,10 @@ export default function App() {
           setCurrentError(formatError(e));
         }
       }
+
+      // 建连属于「用户点过的那一次」，即使他已经切走也照建（那是它自己的连接，
+      // 下次切回来直接可用）；但**视图相关**的收尾动作只归最后一次切换。
+      if (run !== switchRunRef.current) return;
 
       // 3) 活动客户端指向新槽位。必须在刷新列表**之前**：`refreshWorkspaces` /
       //    `refreshThreads` / `model/list` 都经 `rpc()` 读 `clientRef`。
@@ -4832,16 +4869,25 @@ export default function App() {
             );
             // 空清单 = 那台机器还没配过模型：切过去后请一次引导（文案指向
             // 服务器，不复制本机密钥）。本机槽位不走这条分支。
+            if (run !== switchRunRef.current) return;
             if (Array.isArray(listed?.models) && listed.models.length === 0) {
               setRemoteNeedsModels(true);
+            } else {
+              // 这台机器配好了模型：清掉上一次远端留下的「待引导」。不清的话，
+              // 换到另一台已配好的服务器时会平白弹出一次向导。
+              setRemoteNeedsModels(false);
             }
           } catch (e) {
+            if (run !== switchRunRef.current) return;
             // `-32027 model_not_configured` 也是「没配」：同样请出引导。
             if (formatError(e).includes("-32027")) setRemoteNeedsModels(true);
             // 其余失败不影响切换；输入区的下拉会按空清单降级。
           }
         })(),
       ]);
+      // 本机槽位没有「远端模型未配置」这回事：切回来时清掉，别让标记跨槽位残留。
+      if (target === LOCAL_SLOT) setRemoteNeedsModels(false);
+
       // 7) 目标槽位若有后台审批，切过来后把队首弹出来。先移除再 `setApproval`：
       //    留在队列里会让切换器一直亮红点。
       const queued = pendingApprovalsBySlot[target];
