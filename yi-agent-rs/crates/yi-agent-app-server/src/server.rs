@@ -167,11 +167,12 @@ pub(crate) use driver::{
 
 #[allow(unused_imports)]
 pub(crate) use turn::{
-    PreparedTurn, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_MAX_ITEMS, TurnPrepareError, apply_session,
-    apply_session_command, build_partial, checkpoint, chunk_items_for_replay, emit_item,
-    finished_event, generate_title_for_first_input, interrupt_and_wait_for_persist,
-    linked_extra_roots, opening_user_item, persist_and_finish_turn, prepare_turn_core,
-    route_client_response, start_thread_core, start_turn_core, turn_prepare_rpc_error,
+    PersistWait, PreparedTurn, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_MAX_ITEMS, TurnPrepareError,
+    apply_session, apply_session_command, build_partial, checkpoint, chunk_items_for_replay,
+    emit_item, finished_event, generate_title_for_first_input, interrupt_and_wait_for_persist,
+    interrupt_and_wait_for_persist_within, linked_extra_roots, opening_user_item,
+    persist_and_finish_turn, prepare_turn_core, route_client_response, start_thread_core,
+    start_turn_core, turn_prepare_rpc_error,
 };
 
 /// Test seam only: production callers must pass the entry point's snapshot to

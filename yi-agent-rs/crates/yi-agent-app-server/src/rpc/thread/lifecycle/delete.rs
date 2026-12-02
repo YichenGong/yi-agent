@@ -5,9 +5,10 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope, ThreadStatus};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    ThreadCancelOutcome, cancel_thread_children, detach_unused_runtimes, err_response,
-    interrupt_and_wait_for_persist, ok_response, require_thread_id, stop_thread_watches,
-    store_lookup, thread_cwd, worktree_json, write_notification, write_response,
+    PersistWait, ThreadCancelOutcome, cancel_thread_children, detach_unused_runtimes, err_response,
+    interrupt_and_wait_for_persist, interrupt_and_wait_for_persist_within, ok_response,
+    require_thread_id, stop_thread_watches, store_lookup, thread_cwd, worktree_json,
+    write_notification, write_response,
 };
 use crate::session::SessionCommand;
 use serde_json::json;
@@ -580,21 +581,34 @@ pub(crate) async fn close_thread_runtime(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         session.active_turn_id.is_some() || !matches!(status, ThreadStatus::Idle)
     });
-    let paused_writer = match tokio::time::timeout(
+    // 关闭前先立旁支父屏障:与删除路径同源,理由也相同——父会话的运行态马上要
+    // 消失,期间的 `side/open` 不得读到即将过期的 live 源。
+    let side_guard = ctx
+        .side_bridge
+        .begin_parent_change(
+            thread_id,
+            yi_agent_runtime::side_conversation::CloseReason::UserClosed,
+        )
+        .await;
+    // 超时不是失败:关闭只释放运行态、磁盘历史原样保留,拖住落盘不该让组长
+    // 关不掉一个会话。真正的失败(通道关闭 / 写入器无响应)仍然上报。
+    let paused_writer = match interrupt_and_wait_for_persist_within(
+        ctx.threads,
+        ctx.turn_rx,
+        thread_id,
         wait_timeout,
-        interrupt_and_wait_for_persist(ctx.threads, ctx.turn_rx, thread_id),
     )
     .await
     {
-        Ok(Ok(paused)) => paused,
-        Ok(Err(error)) => return Err(error),
-        Err(_) => {
+        PersistWait::Settled(paused) => paused,
+        PersistWait::TimedOut => {
             tracing::warn!(
                 thread_id,
                 "timed out waiting for the thread to persist before closing; releasing runtime anyway"
             );
             None
         }
+        PersistWait::Failed(error) => return Err(error),
     };
     if let Some(paused) = paused_writer {
         paused.stop();
@@ -623,5 +637,9 @@ pub(crate) async fn close_thread_runtime(
         .map(|session| session.cwd.clone())
         .collect::<Vec<_>>();
     detach_unused_runtimes(ctx.runtimes, &live_cwds);
+    // 与删除路径同款:摘掉活跃父句柄再解除父屏障。留着过期条目会让后续
+    // `side/open` 复用一个已经不再被驱动的父会话。
+    ctx.live_side_parents.map(|live| live.remove(thread_id));
+    side_guard.commit();
     Ok(was_busy)
 }

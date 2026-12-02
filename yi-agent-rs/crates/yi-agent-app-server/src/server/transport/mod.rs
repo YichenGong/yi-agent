@@ -353,7 +353,6 @@ where
     let mut lead_action_rx = lead_action_inbox.take_receiver();
     // 「连续自动双向交互」计数表:普通会话的 `ask_lead` 与组长的 `lead_send_message`
     // 共用同一张,主循环独占。
-    #[allow(unused_mut)]
     let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
 
     // 电源三参数的唯一来源。三个值必须来自**同一份**设置快照：拆成三次读取时，

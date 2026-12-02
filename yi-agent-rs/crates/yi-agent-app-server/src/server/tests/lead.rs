@@ -1989,19 +1989,37 @@ async fn lead_delete_thread_removes_meta_and_broadcasts_list_changed() {
     );
     read_notification(&mut h, "thread/listChanged").await;
 
-    // 计数已被清理：若未删，这里会再触顶。
-    let again = run_lead_action(
+    // 计数已被清理：重新种回**同一个 thread_id**，此时若计数还在（上限 1），
+    // 第一条就会立刻触顶。投递成功才证明 delete 真的重置了该线程的计数。
+    // （不能沿用上面的「删完再投递」——`validated_target` 在熔断检查之前，
+    // 已删会话会先以「不存在」失败，那样断言对是否重置毫无区分力。）
+    plant_plain_thread(dir.path(), &tid, "同名重建");
+    let after_replant = run_lead_action(
         &h,
         dir.path(),
         crate::lead::LeadActionKind::SendMessage {
             thread_id: tid.clone(),
-            message: "再开一条".into(),
+            message: "重置后的第一条".into(),
         },
     )
     .await;
     assert!(
-        again.is_err() && !again.as_ref().unwrap_err().contains("连续自动交互上限"),
-        "the breaker count must be reset by delete; got {again:?}"
+        after_replant.is_ok(),
+        "the breaker count must be reset by delete; got {after_replant:?}"
+    );
+    let tripped_again = run_lead_action(
+        &h,
+        dir.path(),
+        crate::lead::LeadActionKind::SendMessage {
+            thread_id: tid.clone(),
+            message: "重置后的第二条".into(),
+        },
+    )
+    .await
+    .expect_err("limit 1 still applies to the rebuilt thread");
+    assert!(
+        tripped_again.contains("连续自动交互上限"),
+        "got {tripped_again}"
     );
     h.shutdown().await;
 }
@@ -2334,8 +2352,10 @@ async fn user_turn_start_on_lead_resets_all_threads_in_project() {
             },
         )
         .await;
+        // 必须是真正的成功：`|| !err.contains(...)` 会把投递失败也算成「已重置」,
+        // 那样这条断言对重置钩子毫无区分力。
         assert!(
-            again.is_ok() || !again.as_ref().unwrap_err().contains("连续自动交互上限"),
+            again.is_ok(),
             "a user turn on the lead must reset the whole project; got {again:?}"
         );
     }
