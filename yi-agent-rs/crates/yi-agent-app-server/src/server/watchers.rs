@@ -290,6 +290,10 @@ pub(crate) fn children_for_thread(
                 output_tokens: task.usage.output_tokens,
                 cache_read_tokens: task.usage.cache_read_tokens,
             },
+            // 角色以 snake_case 上线，与 `models.json` 的键、TUI/前端的枚举同一套拼写。
+            subagent_role: task.subagent_role.map(|role| role.as_str().to_string()),
+            // 模型名规范化空白后再给前端：`Some("  ")` 会渲染成一个空标签。
+            model: non_blank(task.model.as_deref()),
         })
         .collect()
 }
@@ -504,6 +508,8 @@ mod tests {
                         container_activity: "unknown".to_string(),
                         historical_execution_state: None,
                         objective: Some("do the thing".to_string()),
+                        subagent_role: None,
+                        model: None,
                         last_step: Some("running tests".to_string()),
                     }]
                 };

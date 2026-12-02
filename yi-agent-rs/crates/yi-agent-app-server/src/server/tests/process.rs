@@ -93,6 +93,40 @@ fn children_for_thread_forwards_objective_and_last_step_and_drops_blank() {
     assert_eq!(children[2].last_step, None);
 }
 
+/// 角色与模型名必须透传到 `AgentChild`，好让子任务卡片显示「谁跑在哪个模型上」。
+///
+/// `subagent_role` 以 `as_str()`（snake_case）上线；`model` 与 objective 一样
+/// 先规范化空白——UI 拿 `Some("  ")` 会渲染出一个空标签。
+#[test]
+fn children_for_thread_forwards_role_and_model_and_drops_blank_model() {
+    let mut with_role = summary("roled", "running", Some("thread-a"));
+    with_role.subagent_role = Some(yi_agent_core::subagent::SubagentRole::Explore);
+    with_role.model = Some("gpt-4o-mini".into());
+
+    let mut blank_model = summary("blank-model", "running", Some("thread-a"));
+    blank_model.subagent_role = Some(yi_agent_core::subagent::SubagentRole::Review);
+    blank_model.model = Some("   ".into());
+
+    // 老 daemon 不回这两个字段：二者都是 `None`。
+    let generic = summary("generic", "running", Some("thread-a"));
+
+    let children = children_for_thread(&[with_role, blank_model, generic], "thread-a");
+    assert_eq!(children.len(), 3);
+
+    assert_eq!(
+        children[0].subagent_role.as_deref(),
+        Some("explore"),
+        "the role must reach the wire as its snake_case spelling"
+    );
+    assert_eq!(children[0].model.as_deref(), Some("gpt-4o-mini"));
+
+    assert_eq!(children[1].subagent_role.as_deref(), Some("review"));
+    assert_eq!(children[1].model, None, "a blank model is no model");
+
+    assert_eq!(children[2].subagent_role, None);
+    assert_eq!(children[2].model, None);
+}
+
 /// 汇总对整份列表求和：已完成的子任务烧掉的 token 同样是这个会话的开销。
 #[test]
 fn subagent_totals_sums_every_child() {
@@ -107,6 +141,8 @@ fn subagent_totals_sums_every_child() {
             output_tokens: output,
             cache_read_tokens: cache_read,
         },
+        subagent_role: None,
+        model: None,
     };
     let children = vec![child(10, 1, 100), child(20, 2, 200)];
     assert_eq!(
@@ -206,6 +242,8 @@ fn the_agent_notifications_use_their_documented_wire_shape() {
                 output_tokens: 34,
                 cache_read_tokens: 56_000,
             },
+            subagent_role: Some("explore".into()),
+            model: Some("model-a".into()),
         }],
     };
     let json = serde_json::to_value(&children).unwrap();
@@ -213,6 +251,9 @@ fn the_agent_notifications_use_their_documented_wire_shape() {
     assert_eq!(json["params"]["threadId"], "thread-1");
     assert_eq!(json["params"]["children"][0]["taskId"], "task-1");
     assert_eq!(json["params"]["children"][0]["lastStep"], "running tests");
+    // 角色与模型名同样走 camelCase：客户端按键名读，拼错就是静默不显示。
+    assert_eq!(json["params"]["children"][0]["subagentRole"], "explore");
+    assert_eq!(json["params"]["children"][0]["model"], "model-a");
     // 用量走 camelCase，与列表里其它字段一致。
     assert_eq!(json["params"]["children"][0]["usage"]["inputTokens"], 1_200);
     assert_eq!(json["params"]["children"][0]["usage"]["outputTokens"], 34);
@@ -1378,4 +1419,39 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
     })
     .await
     .expect("the RPC assertions must not hang");
+}
+
+/// 老 daemon 不回、或子任务根本没指定角色时，两个键都必须**缺席**，而不是
+/// `null`：老客户端因此完全看不到新字段，向后兼容不靠它做空值兜底。
+#[test]
+fn role_and_model_are_omitted_from_the_wire_when_absent() {
+    let child = crate::protocol::AgentChild {
+        task_id: "plain".into(),
+        objective: None,
+        state: "running".into(),
+        last_step: None,
+        parent_task_id: Some("root".into()),
+        usage: crate::protocol::AgentChildUsage::default(),
+        subagent_role: None,
+        model: None,
+    };
+    let json = serde_json::to_value(&child).unwrap();
+    assert!(
+        json.get("subagentRole").is_none(),
+        "an unset role must not be serialized: {json}"
+    );
+    assert!(
+        json.get("model").is_none(),
+        "an unknown model must not be serialized: {json}"
+    );
+
+    // 反向：给了值就要按 camelCase 出现。
+    let child = crate::protocol::AgentChild {
+        subagent_role: Some("review".into()),
+        model: Some("claude-opus".into()),
+        ..child
+    };
+    let json = serde_json::to_value(&child).unwrap();
+    assert_eq!(json["subagentRole"], "review");
+    assert_eq!(json["model"], "claude-opus");
 }

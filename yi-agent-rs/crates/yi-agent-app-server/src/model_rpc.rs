@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use yi_agent_core::subagent::SubagentRole;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_runtime::models::{
     ModelCatalog, ModelEntry, ModelProvider, effective_entry_for, load_catalog_from, mask_key,
@@ -45,6 +46,10 @@ pub fn handle_model_request_at(
                 "models": catalog.models.iter().map(entry_view).collect::<Vec<_>>(),
                 "default_model": catalog.default_model,
                 "subagent_model": catalog.subagent_model,
+                // 显式序列化成对象：清单字段带 `skip_serializing_if`，空 map 时
+                // `json!` 会把它整个省掉，而前端要的是 `{}`（键缺失与空对象的
+                // 区别在 JS 侧要额外兜底）。
+                "subagent_role_models": role_models_view(&catalog),
                 "effective": effective_view(&catalog, fallback),
             }))
         }
@@ -62,6 +67,7 @@ pub fn handle_model_request_at(
         "model/delete" => delete(path, params),
         "model/setDefault" => set_reference(path, params, Reference::Default),
         "model/setSubagent" => set_reference(path, params, Reference::Subagent),
+        "model/setSubagentRole" => set_subagent_role(path, params),
         "model/importEnv" => import_env(path, fallback),
         _ => Err(RpcError::method_not_found(method)),
     }
@@ -202,6 +208,16 @@ fn effective_view(catalog: &ModelCatalog, cfg: &RuntimeConfig) -> Value {
             "api_key_masked": mask_key(&cfg.api_key),
         }),
     }
+}
+
+/// 角色覆写表的线上形状：一个总是存在的对象，没有绑定就是 `{}`。
+///
+/// 直接序列化 `BTreeMap<SubagentRole, String>`：角色的 serde 是 `snake_case`，
+/// 键因此就是 `explore` / `plan` / `coding` / `review`，与 `models.json`、
+/// 前端枚举、TUI 共用同一套拼写。这里不用 `json!` 内联字段，是为了绕开
+/// 「空 map 被 `skip_serializing_if` 省掉」的问题（见 `model/list` 的调用点）。
+fn role_models_view(catalog: &ModelCatalog) -> Value {
+    serde_json::to_value(&catalog.subagent_role_models).unwrap_or_else(|_| json!({}))
 }
 
 /// One entry as the wire sees it: masked key + a `has_key` flag, **never** the
@@ -353,11 +369,68 @@ fn delete(path: &Path, params: &Value) -> Result<Value, RpcError> {
         if catalog.subagent_model.as_deref() == Some(name.as_str()) {
             catalog.subagent_model = None;
         }
+        // 角色覆写同样是指向条目名的引用：不清掉就留下悬空引用，解析时静默
+        // 回退到上一档，用户看不见自己设过什么。
+        catalog
+            .subagent_role_models
+            .retain(|_, model| model != &name);
         Some(())
     })
     .map_err(|error| RpcError::internal(error.to_string()))?
     .ok_or_else(|| RpcError::model_not_found(&name))?;
     Ok(json!({ "ok": true }))
+}
+
+/// `model/setSubagentRole`：给某个角色绑定一个清单条目，或清除绑定。
+///
+/// - `role` 必填且必须是四个角色之一，否则**参数错**（-32602）。这不是
+///   `invalid_model`：错的是调用的形状，不是模型的配置。
+/// - `name` 缺失 / `null` / 空串 / 纯空白都表示「清除该角色的覆写」，回到
+///   「跟随 subagent 默认」。
+/// - 非空 `name` 必须在清单里存在，否则 `model_not_found` 且零落盘。
+///
+/// 存在性校验放在 `update_catalog_if` 的闭包里：判完到落盘之间不许有别的写者
+/// 把它删掉（与 `set_reference` 同理）。
+fn set_subagent_role(path: &Path, params: &Value) -> Result<Value, RpcError> {
+    let role = match params.get("role").and_then(Value::as_str) {
+        Some(raw) => SubagentRole::parse(raw).ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "unknown subagent role: {raw} (expected one of explore, plan, coding, review)"
+            ))
+        })?,
+        None => {
+            return Err(RpcError::invalid_params(
+                "role is required and must be a string",
+            ));
+        }
+    };
+    // 参数形状错误在碰盘之前就判掉（零落盘）。
+    let requested = match params.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if name.trim().is_empty() => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(_) => return Err(RpcError::invalid_model("name must be a string or null")),
+    };
+
+    let outcome = update_catalog_if(path, |catalog| {
+        if let Some(name) = &requested {
+            if !catalog.models.iter().any(|m| &m.name == name) {
+                return None;
+            }
+            catalog.subagent_role_models.insert(role, name.clone());
+        } else {
+            catalog.subagent_role_models.remove(&role);
+        }
+        Some(())
+    })
+    .map_err(|error| RpcError::internal(error.to_string()))?;
+
+    match (outcome, requested) {
+        (Some(_), _) => Ok(json!({ "ok": true })),
+        (None, Some(name)) => Err(RpcError::model_not_found(&name)),
+        // 只有「清除」请求 + 外部改文件才会到这里：按成功处理。
+        (None, None) => Ok(json!({ "ok": true })),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1654,6 +1727,206 @@ mod tests {
         });
         let settings = resolve_test_settings(&path, &params).unwrap();
         assert_eq!(settings.api_key, "sk-stored");
+    }
+
+    // ---------- 按角色分配的模型覆写（`model/setSubagentRole`） ----------
+
+    /// 空清单也要有 `subagent_role_models` 这个键，值是 `{}`。
+    ///
+    /// 不能靠 `skip_serializing_if` 省掉：Task 7 的前端把它当对象读，键缺失
+    /// 与 `{}` 在对 JS 的可用性上不同（前者要 `?? {}` 兜底，后者不用）。
+    #[test]
+    fn list_reports_an_empty_role_map_as_an_object() {
+        let (_dir, path) = catalog_path();
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert_eq!(
+            list["subagent_role_models"],
+            json!({}),
+            "no role override must still be an empty object, not null/absent"
+        );
+        // 没有绑定任何角色时，其它既有字段的形状不许受影响。
+        assert!(list["subagent_model"].is_null());
+    }
+
+    /// 设值 → 读回 → 用 `null` 清除。三个角色同法，验证 `role` 是逐键独立的。
+    #[test]
+    fn set_subagent_role_binds_each_role_independently_and_null_clears() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call(&path, "model/upsert", entry_json("B")).unwrap();
+
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "explore", "name": "A" }),
+        )
+        .unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "review", "name": "B" }),
+        )
+        .unwrap();
+
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert_eq!(list["subagent_role_models"]["explore"], "A");
+        assert_eq!(list["subagent_role_models"]["review"], "B");
+        assert!(
+            list["subagent_role_models"].get("plan").is_none(),
+            "roles never bound must not appear: {}",
+            list["subagent_role_models"]
+        );
+
+        // `null` 清除单个角色，另一个不受影响。
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "explore", "name": null }),
+        )
+        .unwrap();
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert!(
+            list["subagent_role_models"].get("explore").is_none(),
+            "a cleared role must disappear, not read as null: {}",
+            list["subagent_role_models"]
+        );
+        assert_eq!(list["subagent_role_models"]["review"], "B");
+    }
+
+    /// 空串/纯空白与缺失等价：都表示「跟随 subagent 默认」。
+    #[test]
+    fn a_blank_name_clears_the_role_like_null() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "coding", "name": "A" }),
+        )
+        .unwrap();
+        for blank in [json!(""), json!("   "), json!({})] {
+            let params = if blank.is_object() {
+                json!({ "role": "coding" })
+            } else {
+                json!({ "role": "coding", "name": blank })
+            };
+            call(&path, "model/setSubagentRole", params).unwrap();
+            let list = call(&path, "model/list", json!({})).unwrap();
+            assert!(
+                list["subagent_role_models"].get("coding").is_none(),
+                "a blank name must clear the binding"
+            );
+            // 重新设回去，下一轮继续验证另一种空白。
+            call(
+                &path,
+                "model/setSubagentRole",
+                json!({ "role": "coding", "name": "A" }),
+            )
+            .unwrap();
+        }
+    }
+
+    /// 非法角色名是参数错（`invalid_params`，-32602），不是 `invalid_model`。
+    #[test]
+    fn an_unknown_role_is_invalid_params() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        let err = call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "architect", "name": "A" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32602, "an unknown role is a parameter error");
+        // 零落盘：清单里不该多出任何角色绑定。
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert_eq!(list["subagent_role_models"], json!({}));
+    }
+
+    /// 缺 `role` 同样是参数错。
+    #[test]
+    fn a_missing_role_is_invalid_params() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        let err = call(&path, "model/setSubagentRole", json!({ "name": "A" })).unwrap_err();
+        assert_eq!(err.code, -32602);
+        let err = call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": 7, "name": "A" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32602, "a non-string role must be refused too");
+    }
+
+    /// 指向不存在的条目必须 `model_not_found`，且零落盘。
+    #[test]
+    fn binding_a_role_to_an_unknown_model_is_model_not_found() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        let err = call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "explore", "name": "nope" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.data.unwrap()["code"], "model_not_found");
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert_eq!(list["subagent_role_models"], json!({}));
+    }
+
+    /// 删掉被角色引用的条目，角色绑定必须同步消失（否则是悬空引用，
+    /// 解析时会静默回退，用户看不见自己设过什么）。
+    #[test]
+    fn delete_clears_role_bindings_that_point_at_the_removed_entry() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call(&path, "model/upsert", entry_json("B")).unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "explore", "name": "A" }),
+        )
+        .unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "review", "name": "B" }),
+        )
+        .unwrap();
+
+        call(&path, "model/delete", json!({ "name": "A" })).unwrap();
+
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert!(
+            list["subagent_role_models"].get("explore").is_none(),
+            "the binding to the deleted entry must be cleaned up: {}",
+            list["subagent_role_models"]
+        );
+        assert_eq!(
+            list["subagent_role_models"]["review"], "B",
+            "unrelated bindings must survive the delete"
+        );
+    }
+
+    /// 角色绑定要真的落盘，并被下一次独立读取看到（否则只是进程内幻觉）。
+    #[test]
+    fn a_role_binding_survives_an_independent_read() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "plan", "name": "A" }),
+        )
+        .unwrap();
+        let reread = yi_agent_runtime::models::load_catalog_from(&path);
+        assert_eq!(
+            reread
+                .subagent_role_models
+                .get(&yi_agent_core::subagent::SubagentRole::Plan),
+            Some(&"A".to_string())
+        );
     }
 
     /// 既没 api_key 也没可命中的 name → 结构化拒绝，绝不用空 key 去探测。

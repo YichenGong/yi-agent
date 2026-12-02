@@ -851,6 +851,15 @@ pub struct AgentChild {
     /// 该子任务的累计用量。`serde(default)` 让老 daemon 不回该字段时读出全零。
     #[serde(default)]
     pub usage: AgentChildUsage,
+    /// 该子任务的角色（`explore` / `plan` / `coding` / `review`），用于模型路由。
+    ///
+    /// `serde(default)` + `skip_serializing_if`：老 daemon 不回时读成 `None`，
+    /// 没指定角色时不发这个键——老客户端因此看不到任何新字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_role: Option<String>,
+    /// worker 实际解析出的模型名（条目名），`start_worker` 回填后才会有值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// 一条轨迹行,原样透传 daemon 的 `IpcTraceRow`。
