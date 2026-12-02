@@ -520,6 +520,70 @@ impl Tool for LeadCreateThreadTool {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct DeleteThreadArgs {
+    thread_id: String,
+}
+
+/// `lead_delete_thread`:删除本项目的普通会话,连同它的磁盘历史。
+///
+/// 与 `lead_close_thread` 的边界:`lead_close_thread` 只释放运行态、保留历史;
+/// 本工具是**破坏性**的,仅用于会话已完成且不再需要的情况。看板卡片与组长自身
+/// 不是合法目标(校验在主循环侧,工具不自行判定)。
+pub struct LeadDeleteThreadTool {
+    inner: OrchestrationTool,
+}
+
+impl LeadDeleteThreadTool {
+    pub fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inner: OrchestrationTool::new(inbox, project_key, from_lead_thread_id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for LeadDeleteThreadTool {
+    fn name(&self) -> &str {
+        "lead_delete_thread"
+    }
+
+    fn description(&self) -> &str {
+        "删除本项目的一个普通会话及其历史。不可恢复；只用于已经收尾、确定不再需要的会话，不适用于看板卡片。"
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "The id of the same-project normal conversation to delete permanently."
+                }
+            },
+            "required": ["thread_id"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> ToolResult {
+        let parsed: DeleteThreadArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
+        };
+        let thread_id = parsed.thread_id.trim().to_string();
+        if thread_id.is_empty() {
+            return ToolResult::error("thread_id must not be empty");
+        }
+        self.inner
+            .run(LeadActionKind::DeleteThread { thread_id })
+            .await
+    }
+
+    fn metadata(&self) -> ToolMetadata {
+        OrchestrationTool::metadata()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

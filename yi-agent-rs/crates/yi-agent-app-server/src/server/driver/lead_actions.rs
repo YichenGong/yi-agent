@@ -24,7 +24,9 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 
 use crate::lead::{LeadActionKind, LeadInbox};
 use crate::protocol::Notification;
-use crate::rpc::thread::lifecycle::delete::{ThreadLifecycleCtx, close_thread_runtime};
+use crate::rpc::thread::lifecycle::delete::{
+    DeleteOutcome, ThreadLifecycleCtx, close_thread_runtime, delete_thread_core,
+};
 use crate::server::driver::lead::{
     LeadExchangeGuard, project_root_of, validate_lead_target_thread,
 };
@@ -305,8 +307,57 @@ impl LeadActionCtx<'_> {
         Ok(serde_json::json!({ "thread_id": thread_id, "closed": true }).to_string())
     }
 
-    async fn delete_thread(&mut self, _thread_id: String) -> Result<String, String> {
-        Err("lead action handler not yet wired".to_string())
+    /// `lead_delete_thread`:删除本项目的普通会话及其磁盘历史。
+    ///
+    /// 与 `lead_close_thread` 的差别在**磁盘**:close 只释放运行态,delete 连
+    /// meta 与历史一起摘除。四道校验与 close 同源(`validated_target`),故组长
+    /// 自身、看板卡片、跨项目会话都在这里被拒;校验在动手之前,被拒的目标分毫
+    /// 未动。
+    ///
+    /// `force = true`:组长动作没有「用户确认」这一步可走,子代理与破坏性 worktree
+    /// 都按用户已授权处理(组长本来就只能在本项目的普通会话上动手)。
+    ///
+    /// 删除成功后清理该会话的熔断计数——会话已不存在,残留的计数只会在 id 复用时
+    /// 变成幽灵配额。`thread/listChanged` 的广播在本函数完成:`delete_thread_core`
+    /// 只负责拆,不发帧(RPC 臂自己发的是响应后的通知)。
+    async fn delete_thread(&mut self, thread_id: String) -> Result<String, String> {
+        let store = crate::thread_store::ThreadStore::new(Path::new(&self.project_root()?));
+        validated_target(&store, &self.project_key, &thread_id)?;
+        let mut lifecycle = ThreadLifecycleCtx {
+            threads: self.threads,
+            pending_activation: self.pending_activation,
+            process_watches: self.process_watches,
+            children_watches: self.children_watches,
+            trace_watches: self.trace_watches,
+            view_frames: self.view_frames,
+            runtimes: self.runtimes,
+            thread_roots: self.thread_roots,
+            turn_rx: self.turn_rx,
+            uploads: self.uploads,
+            workspaces: self.workspaces,
+            live_side_parents: self.live_side_parents,
+            side_bridge: self.side_bridge,
+            cfg: self.cfg,
+        };
+        match delete_thread_core(&mut lifecycle, &thread_id, true).await {
+            // force=true 时不该出现「需确认」;真出现了说明调用侧与内核的假设分叉,
+            // 如实报错而不是假装删成功。
+            Ok(DeleteOutcome::NeedsConfirmation { .. }) => {
+                return Err(format!("删除会话 {thread_id} 需要确认，组长动作已拒绝。"));
+            }
+            Ok(DeleteOutcome::Deleted { worktree_failure }) => {
+                if let Some(failure) = worktree_failure {
+                    // 会话本身已删,worktree 处置失败只是附带回执:不改变成功语义,
+                    // 但必须说出来,否则用户以为 worktree 也没了。
+                    tracing::warn!(%thread_id, %failure, "lead delete could not reclaim the worktree");
+                }
+            }
+            Err(error) => return Err(format!("删除会话失败：{}", error.message)),
+        }
+        self.lead_exchange_guard
+            .reset_thread(&self.project_key, &thread_id);
+        let _ = write_notification(self.hub, &Notification::ListChanged {}).await;
+        Ok(serde_json::json!({ "thread_id": thread_id, "deleted": true }).to_string())
     }
 
     async fn send_message(
