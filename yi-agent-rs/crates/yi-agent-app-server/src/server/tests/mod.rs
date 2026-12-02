@@ -2261,13 +2261,15 @@ async fn isolated_harness() -> (Harness, tempfile::TempDir) {
     (Harness::with_cfg(cfg).await, dir)
 }
 
-fn tooling_names_for(
+/// 与 [`tooling_names_for`] 同一装配,但返回整张注册表——需要断元数据
+/// (`requires_confirmation` / `read_only` / `source`)的用例用这个。
+fn tooling_registry_for(
     repo: &std::path::Path,
     runtime: &std::path::Path,
     thread_id: &str,
     project_key: String,
     lead_agent_enabled: Option<bool>,
-) -> Vec<String> {
+) -> Arc<yi_agent_core::ToolRegistry> {
     let mut cfg = test_config();
     cfg.workdir = repo.to_path_buf();
     let attached = Arc::new(
@@ -2305,7 +2307,16 @@ fn tooling_names_for(
     )
     .expect("tooling")
     .registry
-    .names()
+}
+
+fn tooling_names_for(
+    repo: &std::path::Path,
+    runtime: &std::path::Path,
+    thread_id: &str,
+    project_key: String,
+    lead_agent_enabled: Option<bool>,
+) -> Vec<String> {
+    tooling_registry_for(repo, runtime, thread_id, project_key, lead_agent_enabled).names()
 }
 
 async fn isolated_lead_harness() -> (Harness, tempfile::TempDir) {
