@@ -91,6 +91,7 @@ import {
   type TagId,
 } from "./lib/threadTags";
 import { SubscriptionWindow } from "./lib/subscriptionWindow";
+import { TranscriptResidencyTracker } from "./lib/transcriptEviction";
 import type { UsageTotals } from "./lib/protocol";
 import type { CurrentConversation } from "./lib/currentConversation";
 import type { ImageReadCall } from "./lib/useImageData";
@@ -483,6 +484,9 @@ export default function App() {
   // 切回它们不再重复发请求。若改用 `subWindow`（订阅窗口）判定则漏掉后一种重连
   // （窗口只在 `exited` 时清），正是「warm idle 会话永远停在缓存尾部」的残留缺口。
   const toppedUp = useRef(new Set<string>());
+  // 非当前会话正文的 LRU 记账：超过 `MAX_RESIDENT_TRANSCRIPTS` 后，最旧的空闲
+  // 会话正文被脱水（正文可透明重拉，几十个会话的全文没必要一直占着 JS 堆）。
+  const residencyRef = useRef(new TranscriptResidencyTracker());
   // Approvals the user has dismissed from the banner; keyed by approval id.
   const dismissedApprovals = useRef(new Set<string>());
   // 每个会话待发送的附件。按会话隔离，与草稿同理：切走时留在原会话、切回时
@@ -654,6 +658,25 @@ export default function App() {
   };
   // Once authority has spoken, even an empty transcript beats a late disk read.
   const confirmedHistory = useRef(new WeakSet<Session>());
+  /**
+   * 正文被 LRU 回收过、还没重新加载的会话。
+   *
+   * `evictTranscript` 留下的是一条「空正文 + 盘上有缓存」的会话，光看内存分不清
+   * 它和「服务端真的没有内容」。远端 plan 判 `none` 时会把 `lastServerItemId`
+   * 当作续读起点发差量读，而锚点之前的历史已经不在内存里；这个集合让那次判读
+   * 降级成完整的尾部读。确认重新加载成功后即摘除。
+   */
+  const evictedTranscripts = useRef(new Set<string>());
+  /**
+   * 这条会话是否「正文因 LRU 被清空、且仍未重新加载」。
+   *
+   * 标记只是提示，内存为空才是事实：标记可能在磁盘预填把它填回来之后仍然留着，
+   * 那时它已经不成立。判据合并两者，标记就**自愈**——任何一次把正文补回来的读
+   * 都让它自动失效，不必依赖每条成功/失败路径各自记得摘除。
+   */
+  const isEvictedAndEmpty = (id: string): boolean =>
+    evictedTranscripts.current.has(id) &&
+    (store.peek(id)?.session.items.length ?? 0) === 0;
   /**
    * 「盘上是什么」的内存镜像：threadId → 内容指纹。
    *
@@ -1736,6 +1759,68 @@ export default function App() {
   };
 
   /**
+   * 把超出预算的空闲会话正文从内存里脱水。
+   *
+   * 只清正文与分页锚点，`ThreadView` 的元数据（草稿、未读、权限模式、用量、
+   * 状态……）与 `Session` 的会话级字段全部保留；下次切回按冷开路径从缓存预填、
+   * 再由 resume/readItems 补齐，与冷启动打开该会话完全一致。
+   *
+   * `keepIds` 是显式豁免：当前会话与**刚切走的**会话。后者必须豁免——它可能还有
+   * 在途的 `flushContent` 未落盘，早一步清掉会让下次切回少一份瞬显快照。
+   */
+  const evictIdleTranscripts = (keepIds: readonly string[]): void => {
+    const residentIds: string[] = [];
+    const protectedIds = new Set<string>(keepIds);
+    if (store.currentId !== null) protectedIds.add(store.currentId);
+    for (const id of store.ids()) {
+      const v = store.peek(id);
+      if (!v) continue;
+      if (v.session.items.length > 0) residentIds.push(id);
+      // 运行中 / 待审批 / 回合未收尾 / 正在压缩：正文此刻仍在被写入或读取。
+      if (
+        v.status === "running" ||
+        v.status === "awaiting_approval" ||
+        v.session.turnActive ||
+        v.compacting
+      ) {
+        protectedIds.add(id);
+      }
+    }
+    // 全量回放进行中的会话：清掉正文会让随后到达的回放帧拼出半截对话。
+    for (const id of inFlightResume.current) protectedIds.add(id);
+    // 远端：订阅窗口内的会话仍在接收内容帧，淘汰了会留下半截消息流。
+    if (isRemoteClient()) {
+      for (const id of subWindow.current.current()) protectedIds.add(id);
+    }
+
+    for (const victimId of residencyRef.current.selectEvictions({ residentIds, protectedIds })) {
+      const v = store.peek(victimId);
+      if (!v) {
+        residencyRef.current.forget(victimId);
+        continue;
+      }
+      // 返回 false 说明正文本来就是空的（只剩游标/回放位），没有「被清空」可言：
+      // 此时记标记会让它谎称有内容被回收，且只能靠后续一次读来消退。
+      if (!v.session.evictTranscript()) continue;
+      // `confirmedHistory` 的语义是「权威已对过账，迟到的磁盘读不该再注入」。
+      // 正文被清空后这个结论不再成立：内存里什么都没有，而盘上还有一份完整快照。
+      // 不摘掉它，`prefillFromCache` 会在下面的冷开判据处直接早退，「瞬显快照」
+      // 就永远回不来——用户切回被回收的会话会先白屏等一次完整回放。
+      confirmedHistory.current.delete(v.session);
+      // 远端 plan 判 `none` 时会把缓存游标当续读起点发差量读。锚点之前的历史已经
+      // 不在内存里了，这一条差量补不上缺口；记下「刚被回收」，让下次选择退化成
+      // 完整尾部读。
+      evictedTranscripts.current.add(victimId);
+      // 内存里已经没有消息，旧游标指向一段不再存在的历史。
+      store.resetPagination(victimId);
+      // 移出 warm：下次切回必须走冷开，重新预填 + 对账。
+      warm.current.delete(victimId);
+      toppedUp.current.delete(victimId);
+      residencyRef.current.forget(victimId);
+    }
+  };
+
+  /**
    * 切（并加载）一个会话。
    *
    * 返回值是**走了哪条路径**（`SelectPath`），只用于握手耗时日志：服务端快路径
@@ -1769,6 +1854,8 @@ export default function App() {
     // 会话没变时（重连重放、点已选中的那一行）不存在错配，清掉纯属打断用户。
     const changed = prevId !== null && prevId !== id;
     store.select(id);
+    // 记为最近使用：LRU 淘汰据此决定谁先被回收。
+    residencyRef.current.touch(id);
     // 把「已读」上报给服务端：`store.select` 只清了本地蓝点，服务端水位不知道。
     // 不上报的话，下一次 `thread/listAll`（或重连后的 `seed`）会按旧水位把蓝点
     // 重新算回来；另一端也永远收不到 `thread/readStateChanged`，会一直亮着——
@@ -1791,6 +1878,8 @@ export default function App() {
       prefillFromCache(id);
     // 切走即把上一条会话的在途内容落盘（切回时预填的就是它）。
     if (prevId && prevId !== id) void flushContent(prevId);
+    // 摘要：当前会话与刚切走的那条都豁免（后者可能还有落盘在途）。
+    evictIdleTranscripts(prevId ? [id, prevId] : [id]);
     // 用户显式换会话 = 一次真实导航：退出并销毁当前旁问，递增导航代数，迟到的
     // `side/open` 回包不得再把用户拽回已离开的旁问（spec §6.1）。
     sideSessionRef.current.closeSide("session-switch");
@@ -1823,6 +1912,10 @@ export default function App() {
     if (isRemoteClient()) {
       const planEntry = syncPlanRef.current.get(id);
       const cached = cacheMetaRef.current.get(id) ?? null;
+      // 这条会话的正文刚被 LRU 回收过（见 `evictIdleTranscripts`）。它内存里是空的，
+      // 但盘上有完整快照；此时**不能**把缓存游标当成续读起点——锚点之前的历史已经
+      // 不在内存里，差量读补不回那段缺口，界面会只剩缓存之后的新帧。
+      const wasEvicted = isEvictedAndEmpty(id);
       const view = store.peek(id);
       if (view) {
         const summary =
@@ -1855,6 +1948,8 @@ export default function App() {
         if (action === "drop") {
           // 会话已不存在：丢掉本地状态与缓存，回落第一条。
           store.drop(id);
+          residencyRef.current.forget(id);
+          evictedTranscripts.current.delete(id);
           // 会话已删：它名下若还有在途回放的看门狗，必须一并停机，防定时器泄漏。
           syncWatchdogs.current.get(id)?.stop();
           syncWatchdogs.current.delete(id);
@@ -1873,11 +1968,13 @@ export default function App() {
           return "unknown";
         }
         const epoch = planEntry?.epoch ?? summary?.content_epoch ?? 0;
-        if (action === "none" && cached) {
+        if (action === "none" && cached && !wasEvicted) {
           // 缓存有效：不必整段重放，但**不表示已是最新**——用户手上的内容很可能
           // 落后于服务端尾部（两端并存的常态，spec §4.2/§7.2）。置 `warm` 让下方
           // 的 resume 守卫接管，同时**置位补齐标记**：下方会为它做一次只读
           // `thread/readItems`（不打断任何在途回合），把落后的尾部补回来。
+          // 注意这一支只在 `wasEvicted === false` 时进来：被回收过的会话内存里
+          // 是空的，沿用缓存游标发差量读会留下「锚点之前的缺口」。
           view.session.adoptEpoch(epoch, cached.lastServerItemId);
           warm.current.add(id);
           noneNeedsCatchUp = true;
@@ -2131,6 +2228,8 @@ export default function App() {
             cachedAt.current.delete(id);
             confirmedHistory.current.add(v.session);
             warm.current.add(id);
+            // 完整尾部读已把内存与盘上内容对齐：这条会话不再处于「被回收」状态。
+            evictedTranscripts.current.delete(id);
             // 只读态：服务端可能没有这条会话的内存 agent。但若会话正在跑/待审批，
             // 服务端必然已持有它（否则无从运行），故记 active——这样 `send()` 不会
             // 去清掉一条合法设置的 activationError，也不会白发一次 skipHistory。
@@ -2187,6 +2286,7 @@ export default function App() {
             if (v && v.session === target && clientRef.current === c0 && activeSlotRef.current === slot &&
                 !inFlightResume.current.has(id)) {
               confirmedHistory.current.add(v.session);
+              evictedTranscripts.current.delete(id);
               if (fullSnapshot) {
                 // Re-establish server order without deleting live items that
                 // arrived while the read-only snapshot was in flight.
@@ -2293,6 +2393,8 @@ export default function App() {
         const view = store.peek(id);
         if (!view || view.session !== replaySession) return false;
         warm.current.add(id);
+        // 全量 resume 已重建正文（含盘上快照），「被回收」标记到此失效。
+        evictedTranscripts.current.delete(id);
         // 子 agent 列表必须**在这里**再拉一次。
         //
         // `selectThread` 开头的那次 `refreshSubagents` 跑在 resume 之前，而服务端的
@@ -2384,7 +2486,7 @@ export default function App() {
    * 向上翻页：补拉当前已加载历史**前面**的那一页（spec §3.4 第 2 点）。
    *
    * 与冷开尾部读取互补：尾部读只拿 `initialSize`（60）条，头部更早的历史按需
-   * 用 `beforeItemId` 分页补（`pageSize` 200）。这是一次纯只读读，**绝不**建运行
+   * 用 `beforeItemId` 分页补（`pageSize` 100）。这是一次纯只读读，**绝不**建运行
    * 环境，也绝不碰 `lastServerItemId`（`prependItems` 只动头部）。
    *
    * 竞态防护就是快照三件套：发起时的 `(client, epoch, cursor)`。返回后任一变化
@@ -2396,7 +2498,7 @@ export default function App() {
     const client = clientRef.current;
     const remote = isRemoteClient();
     // 页长按客户端取值：远端经 relay 走 `REMOTE_HISTORY_LIMITS`（20/10），桌面本地
-    // 仍用 `DEFAULT_LIMITS`（200/60）。桌面目前被下面的 `!remote` 早退挡在分页之外，
+    // 仍用 `DEFAULT_LIMITS`（100/60）。桌面目前被下面的 `!remote` 早退挡在分页之外，
     // 但 `else` 分支必须留成桌面口径——否则一旦那道门被放松，桌面会静默拿到远端的
     // 小页长，正是 spec §3 非目标（"桌面行为必须不变"）要防的。
     const pageLimit = remote
@@ -2547,7 +2649,14 @@ export default function App() {
         resolveActivation(true);
         return true;
       }
-      warm.current.add(id);
+      // 轻量激活只建运行环境、**不回放历史**（`skipHistory: true`），它不是一次
+      // 对账。会话若因 LRU 被清空（或清理恰好发生在这次 resume 在途期间），
+      // 置 warm 会让下次切回在 warm 早退处直接返回——既不预填缓存、也不补读，
+      // 屏上就一直空着；摘掉「被回收」标记则会让远端退回缓存游标差量读，锚点
+      // 之前的缺口永远补不回来。故这两件事只对「本轮连接已完成对账」的会话做。
+      if (!isEvictedAndEmpty(id)) {
+        warm.current.add(id);
+      }
       view.runtimeState = "active";
       view.activationError = null;
       const fromResponse = permissionModeFromResponse(resumed);
@@ -2957,6 +3066,8 @@ export default function App() {
     const v = store.peek(id);
     if (v?.approval) dismissedApprovals.current.delete(v.approval.id);
     store.drop(id);
+    residencyRef.current.forget(id);
+    evictedTranscripts.current.delete(id);
     // 删除会话：先停掉可能仍在计时的回放看门狗（设计 §6 不变量 5）。
     syncWatchdogs.current.get(id)?.stop();
     syncWatchdogs.current.delete(id);
@@ -4569,6 +4680,8 @@ export default function App() {
           // useProcessState，换 ref 不会让它们换实例——旧会话仍在 `sess`/`proc`
           // 手里。必须就地清空同一个实例。
           store.reset();
+          residencyRef.current.clear();
+          evictedTranscripts.current.clear();
           warm.current.clear();
           inFlightResume.current.clear();
           pendingResumes.current.clear();
@@ -4914,6 +5027,10 @@ export default function App() {
       // 4) diff 是有主的（槽位 + 会话）：切槽位即清空，否则新槽位会先闪一眼旧
       //    槽位的 diff。
       diff.resetThreadDiff();
+      //    正文 LRU 与回收标记同样有主：旧槽位的 id 在新槽位上是**另一条**会话
+      //    （甚至不存在），留着旧槽位的顺序或标记只会错裁新槽位的正文或误降级读路径。
+      residencyRef.current.clear();
+      evictedTranscripts.current.clear();
       // 5) 恢复目标槽位记住的会话。目标槽位没有记忆就置空——绝不保留旧槽位那条
       //    会话：它的 id 在新机器上可能是**另一条**对话。
       const remembered = slotThreadMemory.current.get(target) ?? null;
