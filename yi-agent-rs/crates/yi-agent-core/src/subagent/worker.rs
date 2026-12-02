@@ -16,8 +16,8 @@ use crate::live_settings::AdmissionLimitsSource;
 use crate::message::Message;
 
 use super::task::{
-    AttemptId, ChildWriteMode, DeliveryReport, InheritedSandbox, MessageId, RootSessionId, TaskId,
-    WorkspaceLeaseId,
+    AttemptId, ChildWriteMode, DeliveryReport, InheritedSandbox, MessageId, RootSessionId,
+    SubagentRole, TaskId, WorkspaceLeaseId,
 };
 use super::trace::TraceFact;
 
@@ -94,6 +94,10 @@ pub struct WorkerStart {
     pub fork_messages: Option<Vec<Message>>,
     /// Per-child model override; empty means inherit the parent's model.
     pub model: String,
+    /// The role this task plays, used only to route it to a role-specific
+    /// model. Orthogonal to `workspace_mode`: it never changes sandbox or
+    /// worktree rules. `None` means "no role routing", exactly as before.
+    pub subagent_role: Option<SubagentRole>,
     /// The caller's linked roots (the primary root excluded), inherited at spawn
     /// time. Empty means single-root behavior, exactly as before this field.
     pub extra_roots: Vec<PathBuf>,
@@ -156,6 +160,7 @@ impl WorkerStart {
             objective: String::new(),
             fork_messages: None,
             model: String::new(),
+            subagent_role: None,
             extra_roots: Vec::new(),
         }
     }
@@ -198,6 +203,11 @@ impl WorkerStart {
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
+        self
+    }
+
+    pub fn with_subagent_role(mut self, role: Option<SubagentRole>) -> Self {
+        self.subagent_role = role;
         self
     }
 
@@ -280,6 +290,18 @@ mod tests {
         let forked = WorkerStart::new(TaskId::new(), AttemptId::new(), RootSessionId::new())
             .with_fork_messages(vec![Message::user("parent said")]);
         assert_eq!(forked.fork_messages.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn worker_start_defaults_to_no_subagent_role_and_accepts_an_override() {
+        let default = WorkerStart::new(TaskId::new(), AttemptId::new(), RootSessionId::new());
+        assert_eq!(default.subagent_role, None);
+
+        let routed = default.with_subagent_role(Some(SubagentRole::Plan));
+        assert_eq!(routed.subagent_role, Some(SubagentRole::Plan));
+
+        let cleared = routed.with_subagent_role(None);
+        assert_eq!(cleared.subagent_role, None);
     }
 }
 

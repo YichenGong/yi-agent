@@ -454,6 +454,48 @@ impl Default for ChildWriteMode {
     }
 }
 
+/// Subagent specialization used for model routing, orthogonal to `ChildWriteMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentRole {
+    Explore,
+    Plan,
+    Coding,
+    Review,
+}
+
+impl SubagentRole {
+    pub const ALL: [Self; 4] = [Self::Explore, Self::Plan, Self::Coding, Self::Review];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Explore => "explore",
+            Self::Plan => "plan",
+            Self::Coding => "coding",
+            Self::Review => "review",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "explore" => Some(Self::Explore),
+            "plan" => Some(Self::Plan),
+            "coding" => Some(Self::Coding),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Explore => "Explore",
+            Self::Plan => "Plan",
+            Self::Coding => "Coding",
+            Self::Review => "Review",
+        }
+    }
+}
+
 /// The OS sandbox a task inherits from its parent at spawn time.
 ///
 /// Lives in `core` so `yi-agent-store` (which does not depend on
@@ -1639,5 +1681,26 @@ mod state_label_tests {
         assert!(TaskState::from_state_label("").is_none());
         assert!(TaskState::from_state_label("not_a_state").is_none());
         assert!(TaskState::from_state_label("Completed").is_none());
+    }
+
+    #[test]
+    fn subagent_role_roundtrip_and_parse() {
+        assert_eq!(SubagentRole::ALL.len(), 4);
+        for (role, raw, label) in [
+            (SubagentRole::Explore, "explore", "Explore"),
+            (SubagentRole::Plan, "plan", "Plan"),
+            (SubagentRole::Coding, "coding", "Coding"),
+            (SubagentRole::Review, "review", "Review"),
+        ] {
+            assert_eq!(role.as_str(), raw);
+            assert_eq!(role.display_name(), label);
+            assert_eq!(SubagentRole::parse(raw), Some(role));
+            assert_eq!(SubagentRole::parse(&format!("  {}  ", label)), Some(role));
+            let json = serde_json::to_string(&role).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(serde_json::from_str::<SubagentRole>(&json).unwrap(), role);
+        }
+        assert_eq!(SubagentRole::parse("unknown"), None);
+        assert_eq!(SubagentRole::parse(""), None);
     }
 }
