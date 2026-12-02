@@ -2706,3 +2706,138 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
     expect((aside.firstElementChild as HTMLElement).textContent).toContain("+ New thread");
   });
 });
+
+describe("多选右键菜单", () => {
+  // 所有条目都未置顶：置顶行只渲染在 Pinned 区，不作为组内行出现，否则
+  // `[data-thread-row]` 取不到、组内点击也点不到它。
+  const mkGroups = (): WorkspaceGroup[] => [
+    {
+      workspace: "/work/projA",
+      exists: true,
+      threads: [
+        { ...thread("a", "A", "/work/projA", "red"), pinned: false },
+        { ...thread("b", "B", "/work/projA", "red"), pinned: false },
+        { ...thread("c", "C", "/work/projA", "blue"), pinned: false },
+      ],
+      groups: [
+        { id: "grp-1", name: "登录模块", description: "", threadIds: ["a"] },
+        { id: "grp-2", name: "本周重点", description: "", threadIds: ["b"] },
+      ],
+    },
+  ];
+
+  it("多选后右键已选行弹出多选菜单（显示数量、隐藏重命名），右键未选行清空多选并弹单选菜单", () => {
+    const { container } = renderSidebar({ groups: mkGroups() });
+    // 展开两个组框以便点击 a / b
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+    fireEvent.click(screen.getByLabelText("展开分组 本周重点"));
+
+    fireEvent.click(screen.getByText("A"), { ctrlKey: true });
+    fireEvent.click(screen.getByText("B"), { ctrlKey: true });
+    expect(container.querySelector("[data-selection-bar]")).toBeTruthy();
+
+    // 右键已选行 A：弹多选菜单
+    fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="a"]')!);
+    const menu = container.querySelector<HTMLElement>("[data-thread-menu]")!;
+    expect(menu).toBeTruthy();
+    expect(menu.textContent).toContain("已选 2 个会话");
+    expect(screen.queryByRole("menuitem", { name: "重命名" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "创建副本（2）" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "置顶（2）" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "删除（2）" })).toBeTruthy();
+    // a 和 b 同为红色标签，红点高亮
+    expect(screen.getByRole("menuitemradio", { name: "红" }).getAttribute("aria-checked")).toBe("true");
+
+    // 右键未选行 C：清空多选，弹单会话菜单
+    fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="c"]')!);
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "重命名" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "删除" })).toBeTruthy();
+  });
+
+  it("多选右键支持批量打标签、置顶、创建副本、加入/移出分组，并在完成后清空多选", async () => {
+    const onBatchSetTag = vi.fn();
+    const onBatchTogglePin = vi.fn();
+    const onBatchFork = vi.fn();
+    const onSetGroupMembers = vi.fn().mockResolvedValue(true);
+
+    const { container } = renderSidebar({
+      groups: mkGroups(),
+      onBatchSetTag,
+      onBatchTogglePin,
+      onBatchFork,
+      onSetGroupMembers,
+    });
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+    fireEvent.click(screen.getByLabelText("展开分组 本周重点"));
+
+    const selectAB = () => {
+      fireEvent.click(screen.getByText("A"), { ctrlKey: true });
+      fireEvent.click(screen.getByText("B"), { ctrlKey: true });
+      fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="a"]')!);
+    };
+
+    // 1) 批量打标签
+    selectAB();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "绿" }));
+    expect(onBatchSetTag).toHaveBeenCalledWith(["a", "b"], "green");
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+
+    // 2) 两条都未置顶：置顶目标是全部 2 条
+    selectAB();
+    fireEvent.click(screen.getByRole("menuitem", { name: "置顶（2）" }));
+    expect(onBatchTogglePin).toHaveBeenCalledWith(["a", "b"], true);
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+
+    // 3) 批量创建副本
+    selectAB();
+    fireEvent.click(screen.getByRole("menuitem", { name: "创建副本（2）" }));
+    expect(onBatchFork).toHaveBeenCalledWith(["a", "b"]);
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+
+    // 4) 批量加入分组（b 尚未在 登录模块 中）
+    selectAB();
+    fireEvent.click(screen.getByRole("menuitem", { name: "加入 登录模块" }));
+    await waitFor(() =>
+      expect(onSetGroupMembers).toHaveBeenCalledWith("/work/projA", "grp-1", ["a", "b"]),
+    );
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+
+    // 5) 涉及多个组时显示「移出所在分组」并分别从各组摘除
+    onSetGroupMembers.mockClear();
+    selectAB();
+    fireEvent.click(screen.getByRole("menuitem", { name: "移出所在分组" }));
+    await waitFor(() => {
+      expect(onSetGroupMembers).toHaveBeenCalledWith("/work/projA", "grp-1", []);
+      expect(onSetGroupMembers).toHaveBeenCalledWith("/work/projA", "grp-2", []);
+    });
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+  });
+
+  it("多选删除先弹确认框：取消时保留多选不删，确认后调用 onBatchDelete 并清空多选", () => {
+    const confirmSpy = vi.spyOn(window, "confirm");
+    const onBatchDelete = vi.fn();
+    const { container } = renderSidebar({ groups: mkGroups(), onBatchDelete });
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+    fireEvent.click(screen.getByLabelText("展开分组 本周重点"));
+
+    fireEvent.click(screen.getByText("A"), { ctrlKey: true });
+    fireEvent.click(screen.getByText("B"), { ctrlKey: true });
+
+    // 取消确认：不触发删除、保留多选
+    confirmSpy.mockReturnValueOnce(false);
+    fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="a"]')!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除（2）" }));
+    expect(confirmSpy).toHaveBeenCalledWith("确定删除选中的 2 个会话？");
+    expect(onBatchDelete).not.toHaveBeenCalled();
+    expect(container.querySelector("[data-selection-bar]")).toBeTruthy();
+
+    // 同意确认：触发批量删除并清空多选
+    confirmSpy.mockReturnValueOnce(true);
+    fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="a"]')!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除（2）" }));
+    expect(onBatchDelete).toHaveBeenCalledWith(["a", "b"]);
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+    confirmSpy.mockRestore();
+  });
+});
