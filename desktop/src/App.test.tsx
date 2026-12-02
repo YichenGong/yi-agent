@@ -10962,3 +10962,239 @@ describe("App 环境切换器接线", () => {
     await waitFor(() => expect(tone()).toBe("connected"));
   });
 });
+
+/**
+ * 多选右键菜单的批量动作：宿主 `App` 负责把它们收口成**一次**列表刷新。
+ *
+ * 这组用例断言的都是可观察行为（发出的 RPC、错误提示、侧栏行），不关心宿主
+ * 里叫什么函数——单条路径的既有用例已经钉住了单条行为，这里只补批量。
+ */
+describe("multi-select context menu batch actions", () => {
+  /** 打开 t1 的右键菜单；多选后点已选行才拿到整批目标。 */
+  async function openBatchMenu(container: HTMLElement) {
+    await waitFor(() => expect(screen.getByText("two")).toBeTruthy());
+    const listBefore = clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+    fireEvent.click(screen.getByText("one"), { ctrlKey: true });
+    fireEvent.click(screen.getByText("two"), { ctrlKey: true });
+    fireEvent.contextMenu(container.querySelector('[data-thread-row="t1"]')!);
+    return listBefore;
+  }
+
+  it("batches thread/setTag and refreshes thread list once", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    // 两条写回错开完成：逐条回落（每条自己刷一次列表）会因此发出两次
+    // `thread/listAll`，批量路径必须仍只刷一次。用真实延迟而不是同一 tick，
+    // 否则在飞的刷新会被合并，看起来两边「都只刷一次」。
+    state.dataSources["thread/setTag"] = (params) => {
+      const delay = (params as { threadId: string }).threadId === "t1" ? 20 : 60;
+      return new Promise((resolve) => setTimeout(() => resolve({}), delay));
+    };
+    const { container } = render(<App />);
+    const listBefore = await openBatchMenu(container);
+
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "红" }));
+
+    await waitFor(() => {
+      const tagCalls = clients[0].requests.filter((r) => r.method === "thread/setTag");
+      expect(tagCalls).toHaveLength(2);
+    });
+    const tagParams = clients[0].requests
+      .filter((r) => r.method === "thread/setTag")
+      .map((r) => r.params);
+    expect(tagParams).toContainEqual({ threadId: "t1", tag: "red" });
+    expect(tagParams).toContainEqual({ threadId: "t2", tag: "red" });
+    // 等两条写回都落定（最迟 60ms）再数：此刻的精确值才算「刷了几次」。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    // 批量动作只在全部落定后刷一次列表，不能逐条刷。
+    expect(clients[0].requests.filter((r) => r.method === "thread/listAll").length).toBe(
+      listBefore + 1,
+    );
+  });
+
+  it("pins only the unpinned threads in the batch and refreshes once", async () => {
+    // 多选时「置顶」只对未置顶的条目发请求：对已置顶项重发是多余的写。
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    state.pinnedIds = ["t1"];
+    const { container } = render(<App />);
+    const listBefore = await openBatchMenu(container);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "置顶（2）" }));
+
+    await waitFor(() =>
+      expect(
+        clients[0].requests.filter((r) => r.method === "thread/setPinned"),
+      ).toEqual([{ method: "thread/setPinned", params: { threadId: "t2", pinned: true } }]),
+    );
+    await waitFor(() =>
+      expect(
+        clients[0].requests.filter((r) => r.method === "thread/listAll").length,
+      ).toBe(listBefore + 1),
+    );
+  });
+
+  it("unpins every selected thread and refreshes once when they finish apart", async () => {
+    // 上面那条只动一个条目，无法区分「批量」与「逐条回落」。两条都已置顶时
+    // 批量取消置顶会同时发两个写；错开完成仍须只刷一次列表。
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    state.pinnedIds = ["t1", "t2"];
+    state.dataSources["thread/setPinned"] = (params) => {
+      const delay = (params as { threadId: string }).threadId === "t1" ? 20 : 60;
+      return new Promise((resolve) => setTimeout(() => resolve({}), delay));
+    };
+    const { container } = render(<App />);
+    const listBefore = await openBatchMenu(container);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "取消置顶（2）" }));
+
+    await waitFor(() => {
+      const pinParams = clients[0].requests
+        .filter((r) => r.method === "thread/setPinned")
+        .map((r) => r.params);
+      expect(pinParams).toContainEqual({ threadId: "t1", pinned: false });
+      expect(pinParams).toContainEqual({ threadId: "t2", pinned: false });
+      expect(pinParams).toHaveLength(2);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(clients[0].requests.filter((r) => r.method === "thread/listAll").length).toBe(
+      listBefore + 1,
+    );
+  });
+
+  it("summarizes partial failure on batch fork and still refreshes once", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    state.dataSources["thread/fork"] = (params) => {
+      const { threadId } = params as { threadId: string };
+      if (threadId === "t2") {
+        return Promise.reject(Object.assign(new Error("turn_in_progress"), { code: -32001 }));
+      }
+      return { thread: { thread_id: "t1-fork", title: "one (fork)" } };
+    };
+    const { container } = render(<App />);
+    const listBefore = await openBatchMenu(container);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "创建副本（2）" }));
+
+    await waitFor(() => expect(screen.getByText(/1\/2 项操作失败/)).toBeTruthy());
+    // 失败也要把成功那一半显示出来：一条刷新、且两条 fork 都发过。
+    await waitFor(() =>
+      expect(
+        clients[0].requests.filter((r) => r.method === "thread/listAll").length,
+      ).toBe(listBefore + 1),
+    );
+    expect(
+      clients[0].requests.filter((r) => r.method === "thread/fork"),
+    ).toHaveLength(2);
+  });
+
+  it("runs batch delete serially, respects per-thread confirmation, and refreshes once", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    state.dataSources["thread/delete"] = (params) => {
+      const { threadId, force } = params as { threadId: string; force?: boolean };
+      if (threadId === "t1" && !force) {
+        return { status: "needs_confirmation", active_children: 1 };
+      }
+      return { status: "deleted" };
+    };
+    const confirmSpy = vi
+      .spyOn(window, "confirm")
+      .mockReturnValueOnce(true) // batch confirmation
+      .mockReturnValueOnce(false); // cancel t1's needs_confirmation
+
+    try {
+      const { container } = render(<App />);
+      const listBefore = await openBatchMenu(container);
+
+      fireEvent.click(screen.getByRole("menuitem", { name: "删除（2）" }));
+
+      await waitFor(() =>
+        expect(
+          clients[0].requests.filter((r) => r.method === "thread/listAll").length,
+        ).toBe(listBefore + 1),
+      );
+      // 串行：t1 先发（要确认、被取消），t2 随后正常删除。并行发的话 t1 的
+      // 阻塞确认会与 t2 交错，顺序也就无从断言了。
+      expect(
+        clients[0].requests
+          .filter((r) => r.method === "thread/delete")
+          .map((r) => r.params),
+      ).toEqual([{ threadId: "t1" }, { threadId: "t2" }]);
+      // 取消 t1 的确认后绝不能再带 force 重发它。
+      expect(clients[0].requests).not.toContainEqual({
+        method: "thread/delete",
+        params: { threadId: "t1", force: true },
+      });
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it("resets the current thread and leaves the kanban when the current thread is deleted in a batch", async () => {
+    // 删掉的正是当前会话：主区域必须退出，且 localStorage 的复位记忆被清掉。
+    // 用看板占住主区域，删完若它还留在屏幕上，说明 `currentId` 没被重置。
+    state.groupWorkspaces = ["/proj"];
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    state.dataSources["thread/delete"] = () => ({ status: "deleted" });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    try {
+      const { container } = render(<App />);
+      // 选中 t1（当前会话），再打开看板占住主区域。
+      await waitFor(() => expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull());
+      fireEvent.click(screen.getByText("one"));
+      await waitFor(() =>
+        expect(document.querySelector('[data-thread-row="t1"]')?.getAttribute("aria-current")).toBe(
+          "true",
+        ),
+      );
+      fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
+      expect(await screen.findByText("项目卡")).toBeTruthy();
+
+      const listBefore = clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+      fireEvent.click(screen.getByText("one"), { ctrlKey: true });
+      fireEvent.click(screen.getByText("two"), { ctrlKey: true });
+      fireEvent.contextMenu(container.querySelector('[data-thread-row="t1"]')!);
+      fireEvent.click(screen.getByRole("menuitem", { name: "删除（2）" }));
+
+      // 当前会话被删 => 看板退场（与单条删除的 `setKanbanProject(null)` 同一条
+      // 清理路径）。批量删除必须复用它，不能只清 t1 而不动主区域。
+      await waitFor(() => expect(screen.queryByText("项目卡")).toBeNull());
+      expect(screen.queryByText("关闭看板")).toBeNull();
+      expect(localStorage.getItem("yi-agent.selectedThread")).toBeNull();
+      // 两条都在同一次刷新里落定。
+      await waitFor(() =>
+        expect(
+          clients[0].requests.filter((r) => r.method === "thread/listAll").length,
+        ).toBe(listBefore + 1),
+      );
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+});

@@ -36,6 +36,7 @@ import { filterThreadTree } from "../lib/threadSearch";
 import { Popover } from "../ui/Popover";
 import { LeadAvatar } from "./LeadAvatar";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
+import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadContextMenu";
 
 /** 与后端 `group_store::{NAME_MAX_CHARS, DESCRIPTION_MAX_CHARS}` 一致。 */
 const GROUP_NAME_MAX = 24;
@@ -187,6 +188,10 @@ export function ThreadSidebar({
   onTogglePin,
   onReorderPinned,
   onSetTag,
+  onBatchDelete,
+  onBatchTogglePin,
+  onBatchSetTag,
+  onBatchFork,
   onCreateGroup,
   onUpdateGroup,
   onSetGroupMembers,
@@ -228,6 +233,14 @@ export function ThreadSidebar({
   onReorderPinned: (orderedIds: string[]) => void;
   /** 给会话打 / 清颜色标签（`TagId` 或 null=清除）。 */
   onSetTag: (id: string, tag: TagId | null) => void;
+  /**
+   * 多选菜单的批量动作。缺省时组件退化为逐条调用上面的单条回调——
+   * 宿主尚未接上批量 RPC 时，多选菜单依然可用，只是多几条单条请求。
+   */
+  onBatchDelete?: (ids: string[]) => void | Promise<void>;
+  onBatchTogglePin?: (ids: string[], pinned: boolean) => void | Promise<void>;
+  onBatchSetTag?: (ids: string[], tag: TagId | null) => void | Promise<void>;
+  onBatchFork?: (ids: string[]) => void | Promise<void>;
   /** 用选中的会话建组。成功返回新组 id，null 表示失败（保留编辑器）。 */
   onCreateGroup: (
     workspace: string,
@@ -357,7 +370,7 @@ export function ThreadSidebar({
   const [menu, setMenu] = useState<
     | { kind: "group"; ws: string }
     | { kind: "child"; ws: string }
-    | { kind: "thread"; id: string }
+    | { kind: "thread"; anchorId: string; anchorRowKind: "group" | "pinned"; targetIds: string[] }
     | { kind: "groupBox"; ws: string; groupId: string }
     | null
   >(null);
@@ -505,7 +518,12 @@ export function ThreadSidebar({
       setNewMenuOpen(false);
       setMenu(
         t.kind === "thread"
-          ? { kind: "thread", id: t.id }
+          ? {
+              kind: "thread",
+              anchorId: t.id,
+              anchorRowKind: t.el.hasAttribute("data-pinned-row") ? "pinned" : "group",
+              targetIds: [t.id],
+            }
           : t.kind === "child"
             ? { kind: "child", ws: t.ws }
             : { kind: "group", ws: t.ws },
@@ -862,22 +880,103 @@ export function ThreadSidebar({
     [groups],
   );
 
-  /**
-   * 能把该会话加进去的组：同 workspace、且还不是它的成员。
-   *
-   * 渲染期一次性计算（不是 hook）：右键菜单一次只属于一条会话。
-   */
-  const joinableGroups = menu?.kind === "thread" ? joinableFor(menu.id) : [];
+  /** 退出多选：批量动作完成后选择态不该继续留着。 */
+  const clearSelection = () => {
+    setSelected(new Set());
+    setSelectionAnchor(null);
+  };
 
-  function joinableFor(id: string) {
-    const owner = workspaceOfThread(id);
-    if (!owner) return [];
-    const current = new Set(groupsForThread(id).map((g) => g.group.id));
-    const ws = groups.find((g) => g.workspace === owner);
-    return (ws?.groups ?? [])
-      .filter((group) => !current.has(group.id))
-      .map((group) => ({ workspace: owner, group }));
-  }
+  /**
+   * thread_id → 会话摘要，菜单计算所需。
+   *
+   * 先放 `pinned` 条目再被 `groups` 条目覆盖：两处都是服务端的同一份数据，
+   * `groups` 是侧栏行序的来源，以它为准即可；`pinned` 只补 `groups` 里缺失的条目。
+   */
+  const threadsById = useMemo(() => {
+    const map = new Map<string, ThreadSummary>();
+    for (const t of pinned) map.set(t.thread_id, t);
+    for (const g of groups) for (const t of g.threads) map.set(t.thread_id, t);
+    return map;
+  }, [pinned, groups]);
+
+  /** 每个项目组各自的组长（多选时跳过它们的置顶 / 删除）。 */
+  const leadIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!leadAgentEnabled) return ids;
+    for (const g of groups) {
+      const id = groupLeadId(g.threads);
+      if (id !== null) ids.add(id);
+    }
+    return ids;
+  }, [groups, leadAgentEnabled]);
+
+  /**
+   * 打开会话菜单。右键 / Enter-Space 都走这里，按键集规则与 Finder 一致：
+   * 多选态下点已选行 → 整批；点未选行 → 清空选择、只针对该行。
+   *
+   * `anchorRowKind` 区分 Pinned 区与分组区：置顶且在组框里的会话会渲染两行，
+   * 只在被点击的那一行上打开 Popover，避免叠出两份菜单。
+   */
+  const openThreadMenu = (clickedId: string, anchorRowKind: "group" | "pinned") => {
+    const { targetIds, clearSelection: clear } = resolveContextMenuTargets(
+      clickedId,
+      selected,
+      visibleThreadIds,
+    );
+    if (clear) clearSelection();
+    setNewMenuOpen(false);
+    setMenu({ kind: "thread", anchorId: clickedId, anchorRowKind, targetIds });
+  };
+
+  /** 当前会话菜单的目标集合解析结果；菜单没开时为 null。 */
+  const threadMenuState =
+    menu?.kind === "thread"
+      ? buildThreadMenuState({
+          targetIds: menu.targetIds,
+          threadsById,
+          workspaceOf: workspaceOfThread,
+          groupsFor: groupsForThread,
+          workspaceGroups: groups,
+          leadIds,
+        })
+      : null;
+
+  // 批量动作：多选走 batch 回调，宿主没传就逐条回落到单条回调。
+  const runSetTag = (ids: string[], tag: TagId | null) => {
+    if (ids.length > 1) {
+      if (onBatchSetTag) void onBatchSetTag(ids, tag);
+      else ids.forEach((id) => onSetTag(id, tag));
+    } else if (ids.length === 1) {
+      onSetTag(ids[0], tag);
+    }
+  };
+
+  const runTogglePin = (ids: string[], nextPinned: boolean) => {
+    if (ids.length > 1) {
+      if (onBatchTogglePin) void onBatchTogglePin(ids, nextPinned);
+      else ids.forEach((id) => onTogglePin(id, nextPinned));
+    } else if (ids.length === 1) {
+      onTogglePin(ids[0], nextPinned);
+    }
+  };
+
+  const runFork = (ids: string[]) => {
+    if (ids.length > 1) {
+      if (onBatchFork) void onBatchFork(ids);
+      else ids.forEach((id) => onFork(id));
+    } else if (ids.length === 1) {
+      onFork(ids[0]);
+    }
+  };
+
+  const runDelete = (ids: string[]) => {
+    if (ids.length > 1) {
+      if (onBatchDelete) void onBatchDelete(ids);
+      else ids.forEach((id) => onDelete(id));
+    } else if (ids.length === 1) {
+      onDelete(ids[0]);
+    }
+  };
 
   /**
    * 一个分组框：标题常显、描述只在展开时显示、成员缩进一档。
@@ -1072,8 +1171,15 @@ export function ThreadSidebar({
     const indent =
       opts.indentLevel === 2 ? "pl-11" : opts.indentLevel === 1 ? "pl-7" : "pl-3";
     const isLead = opts.isLead === true;
+    const rowKind: "group" | "pinned" = opts.rowAttr === "pinned" ? "pinned" : "group";
+    const isThreadMenuOpen =
+      menu?.kind === "thread" &&
+      menu.anchorId === t.thread_id &&
+      menu.anchorRowKind === rowKind &&
+      threadMenuState !== null &&
+      threadMenuState.count > 0;
     const dataAttr =
-      opts.rowAttr === "pinned" ? { "data-pinned-row": "" } : { "data-group-row": "" };
+      rowKind === "pinned" ? { "data-pinned-row": "" } : { "data-group-row": "" };
     // 「移出分组」的落点只认会话行：拖动一批组内成员时，悬停到框外任意一行都能
     // 松手移出。置顶行不做落点——它自己的拖拽是重排，两套语义别混。
     const canAcceptGroupDrop = dragPayload !== null && !dragging;
@@ -1156,23 +1262,21 @@ export function ThreadSidebar({
           // 桌面端打标签的入口：右键会话行打开与手机长按**同一份**菜单。
           e.preventDefault();
           if (editingId === t.thread_id) return;
-          setNewMenuOpen(false);
-          setMenu({ kind: "thread", id: t.thread_id });
+          openThreadMenu(t.thread_id, rowKind);
         }}
         tabIndex={0}
         aria-haspopup="menu"
-        aria-expanded={menu?.kind === "thread" && menu.id === t.thread_id}
+        aria-expanded={isThreadMenuOpen}
         onKeyDown={(e) => {
           // 键盘等价于右键：Enter/Space 开关本行的菜单。
           if (e.target !== e.currentTarget) return;
           if (e.key !== "Enter" && e.key !== " ") return;
           e.preventDefault();
-          setNewMenuOpen(false);
-          setMenu((cur) =>
-            cur?.kind === "thread" && cur.id === t.thread_id
-              ? null
-              : { kind: "thread", id: t.thread_id },
-          );
+          if (isThreadMenuOpen) {
+            setMenu(null);
+          } else {
+            openThreadMenu(t.thread_id, rowKind);
+          }
         }}
         className={`group relative flex items-center justify-between gap-1 ${indent} py-2 text-sm ${
           dragId === t.thread_id ? "opacity-50" : ""
@@ -1288,7 +1392,7 @@ export function ThreadSidebar({
           stopPropagation，否则行自身的 onClick 会顺手把这次点击当成选中会话。
         */}
         <Popover
-          open={menu?.kind === "thread" && menu.id === t.thread_id}
+          open={isThreadMenuOpen}
           onClose={closeMenus}
           backdropProps={{
             "data-thread-menu-overlay": "",
@@ -1298,136 +1402,175 @@ export function ThreadSidebar({
             },
           }}
         >
-          <div
-            role="menu"
-            data-thread-menu=""
-            onClick={(e) => e.stopPropagation()}
-            className="absolute top-full left-3 z-20 mt-0.5 min-w-32 rounded-md border border-line-strong bg-raised py-1 shadow-xl"
-          >
+          {threadMenuState !== null && (
             <div
-              role="group"
-              aria-label="标签"
-              className="flex items-center gap-1.5 border-b border-line px-2 py-1.5"
+              role="menu"
+              data-thread-menu=""
+              onClick={(e) => e.stopPropagation()}
+              className="absolute top-full left-3 z-20 mt-0.5 min-w-32 rounded-md border border-line-strong bg-raised py-1 shadow-xl"
             >
-              {TAG_IDS.map((id) => {
-                const active = t.tag === id;
-                const name = tagLabel(id, tagNames);
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={active}
-                    aria-label={name}
-                    title={name}
-                    onClick={() => {
-                      closeMenus();
-                      onSetTag(t.thread_id, id);
-                    }}
-                    className={`size-3.5 rounded-full ${TAG_DOT_CLASS[id]} ${
-                      active ? "ring-2 ring-fg ring-offset-1 ring-offset-raised" : ""
-                    }`}
-                  />
-                );
-              })}
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={!isValidTagId(t.tag)}
-                onClick={() => {
-                  closeMenus();
-                  onSetTag(t.thread_id, null);
-                }}
-                className="ml-auto px-1 text-xs whitespace-nowrap text-fg-muted hover:text-fg"
+              {threadMenuState.isMulti && (
+                <div className="border-b border-line px-3 py-1 text-xs text-fg-subtle">
+                  已选 {threadMenuState.count} 个会话
+                </div>
+              )}
+              <div
+                role="group"
+                aria-label="标签"
+                className="flex items-center gap-1.5 border-b border-line px-2 py-1.5"
               >
-                无标签
-              </button>
-            </div>
-            {groupsForThread(t.thread_id).length > 0 && (
+                {TAG_IDS.map((id) => {
+                  const active = threadMenuState.checkedTag === id;
+                  const name = tagLabel(id, tagNames);
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      aria-label={name}
+                      title={name}
+                      onClick={() => {
+                        closeMenus();
+                        runSetTag(threadMenuState.targetIds, id);
+                        if (threadMenuState.isMulti) clearSelection();
+                      }}
+                      className={`size-3.5 rounded-full ${TAG_DOT_CLASS[id]} ${
+                        active ? "ring-2 ring-fg ring-offset-1 ring-offset-raised" : ""
+                      }`}
+                    />
+                  );
+                })}
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={threadMenuState.checkedTag === "none"}
+                  onClick={() => {
+                    closeMenus();
+                    runSetTag(threadMenuState.targetIds, null);
+                    if (threadMenuState.isMulti) clearSelection();
+                  }}
+                  className="ml-auto px-1 text-xs whitespace-nowrap text-fg-muted hover:text-fg"
+                >
+                  无标签
+                </button>
+              </div>
+              {threadMenuState.leaveGroups.length > 0 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-leave-group=""
+                  onClick={() => {
+                    closeMenus();
+                    for (const { workspace, group, removeIds } of threadMenuState.leaveGroups) {
+                      const removeSet = new Set(removeIds);
+                      void onSetGroupMembers(
+                        workspace,
+                        group.id,
+                        group.threadIds.filter((id) => !removeSet.has(id)),
+                      );
+                    }
+                    if (threadMenuState.isMulti) clearSelection();
+                  }}
+                  className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                >
+                  {threadMenuState.leaveGroups.length === 1
+                    ? `移出分组（${threadMenuState.leaveGroups[0].group.name}）`
+                    : "移出所在分组"}
+                </button>
+              )}
+              {threadMenuState.joinableGroups.length > 0 && (
+                <div role="group" aria-label="加入分组" className="border-b border-line pb-1">
+                  {threadMenuState.joinableGroups.map(({ workspace, group, addIds }) => (
+                    <button
+                      key={group.id}
+                      type="button"
+                      role="menuitem"
+                      data-join-group={group.id}
+                      onClick={() => {
+                        closeMenus();
+                        void onSetGroupMembers(workspace, group.id, [...group.threadIds, ...addIds]);
+                        if (threadMenuState.isMulti) clearSelection();
+                      }}
+                      className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                    >
+                      加入 {group.name}
+                    </button>
+                  ))}
+                </div>
+              )}
               <button
                 type="button"
                 role="menuitem"
-                data-leave-group=""
+                data-fork-thread=""
                 onClick={() => {
                   closeMenus();
-                  const current = groupsForThread(t.thread_id)[0];
-                  void onSetGroupMembers(
-                    current.workspace,
-                    current.group.id,
-                    current.group.threadIds.filter((id) => id !== t.thread_id),
-                  );
+                  runFork(threadMenuState.forkTargetIds);
+                  if (threadMenuState.isMulti) clearSelection();
                 }}
                 className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
               >
-                移出分组（{groupsForThread(t.thread_id)[0].group.name}）
+                {threadMenuState.isMulti
+                  ? `创建副本（${threadMenuState.forkTargetIds.length}）`
+                  : "创建副本"}
               </button>
-            )}
-            {joinableGroups.length > 0 && (
-              <div role="group" aria-label="加入分组" className="border-b border-line pb-1">
-                {joinableGroups.map(({ workspace, group }) => (
-                  <button
-                    key={group.id}
-                    type="button"
-                    role="menuitem"
-                    data-join-group={group.id}
-                    onClick={() => {
-                      closeMenus();
-                      void onSetGroupMembers(workspace, group.id, [...group.threadIds, t.thread_id]);
-                    }}
-                    className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-                  >
-                    加入 {group.name}
-                  </button>
-                ))}
-              </div>
-            )}
-            <button
-              type="button"
-              role="menuitem"
-              data-fork-thread=""
-              onClick={() => {
-                closeMenus();
-                onFork(t.thread_id);
-              }}
-              className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-            >
-              创建副本
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                closeMenus();
-                setEditingId(t.thread_id);
-                setDraft(t.title ?? "");
-              }}
-              className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-            >
-              重命名
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                closeMenus();
-                onTogglePin(t.thread_id, !isPinned);
-              }}
-              className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-            >
-              {isPinned ? "取消置顶" : "置顶"}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                closeMenus();
-                onDelete(t.thread_id);
-              }}
-              className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-            >
-              删除
-            </button>
-          </div>
+              {threadMenuState.canRename && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenus();
+                    setEditingId(t.thread_id);
+                    setDraft(t.title ?? "");
+                  }}
+                  className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                >
+                  重命名
+                </button>
+              )}
+              {threadMenuState.pinAction !== null && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenus();
+                    runTogglePin(
+                      threadMenuState.pinAction!.targetIds,
+                      threadMenuState.pinAction!.nextPinned,
+                    );
+                    if (threadMenuState.isMulti) clearSelection();
+                  }}
+                  className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                >
+                  {`${threadMenuState.pinAction.nextPinned ? "置顶" : "取消置顶"}${
+                    threadMenuState.isMulti ? `（${threadMenuState.pinAction.displayCount}）` : ""
+                  }`}
+                </button>
+              )}
+              {threadMenuState.deleteTargetIds.length > 0 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenus();
+                    if (
+                      threadMenuState.isMulti &&
+                      !window.confirm(`确定删除选中的 ${threadMenuState.deleteTargetIds.length} 个会话？`)
+                    ) {
+                      return;
+                    }
+                    runDelete(threadMenuState.deleteTargetIds);
+                    if (threadMenuState.isMulti) clearSelection();
+                  }}
+                  className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                >
+                  {threadMenuState.isMulti
+                    ? `删除（${threadMenuState.deleteTargetIds.length}）`
+                    : "删除"}
+                </button>
+              )}
+            </div>
+          )}
         </Popover>
       </div>
     );
