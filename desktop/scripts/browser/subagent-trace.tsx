@@ -184,6 +184,8 @@ function childrenFor(scenario: Scenario): SubagentRow[] {
       finished: false,
       parentTaskId: "task-a",
       usage: usage(6500, 1600),
+      subagentRole: "coding",
+      model: "claude-sonnet-4-5",
     },
     {
       taskId: "task-a-1-1",
@@ -193,6 +195,8 @@ function childrenFor(scenario: Scenario): SubagentRow[] {
       finished: false,
       parentTaskId: "task-a-1",
       usage: usage(2400, 800),
+      subagentRole: "explore",
+      model: "gpt-4o-mini",
     },
     {
       taskId: "task-a-1-1-1",
@@ -202,6 +206,8 @@ function childrenFor(scenario: Scenario): SubagentRow[] {
       finished: false,
       parentTaskId: "task-a-1-1",
       usage: usage(1200, 400),
+      subagentRole: "review",
+      model: null,
     },
     {
       taskId: "task-a-1-1-1-1",
@@ -211,6 +217,8 @@ function childrenFor(scenario: Scenario): SubagentRow[] {
       finished: false,
       parentTaskId: "task-a-1-1-1",
       usage: usage(0, 0),
+      subagentRole: "plan",
+      model: "claude-opus-4-5",
     },
     {
       taskId: "task-a-2",
@@ -220,6 +228,8 @@ function childrenFor(scenario: Scenario): SubagentRow[] {
       finished: true,
       parentTaskId: "task-a",
       usage: usage(2800, 400),
+      subagentRole: null,
+      model: "gpt-4o-mini",
     },
     {
       taskId: "task-b",
@@ -229,6 +239,8 @@ function childrenFor(scenario: Scenario): SubagentRow[] {
       finished: true,
       parentTaskId: null,
       usage: usage(5600, 1200),
+      subagentRole: null,
+      model: null,
     },
   ];
 }
