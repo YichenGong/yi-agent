@@ -19,6 +19,11 @@ const URL_TOOLS = new Set(["web_fetch"]);
 const WEB_SEARCH = "web_search";
 /** 单向汇报工具：普通会话把进度写给本项目组长。 */
 const ASK_LEAD = "ask_lead";
+/** 组长编排工具：由组长会话调用，用于管理它下面的普通会话。 */
+const LEAD_CREATE_THREAD = "lead_create_thread";
+const LEAD_SEND_MESSAGE = "lead_send_message";
+const LEAD_CLOSE_THREAD = "lead_close_thread";
+const LEAD_DELETE_THREAD = "lead_delete_thread";
 const MAX_COLUMNS = 80;
 
 function pick(input: unknown, key: string): string | null {
@@ -45,7 +50,19 @@ export function toolCallSummary(name: string, input: unknown): string | null {
   else if (name === WEB_SEARCH) raw = pick(input, "query");
   else if (name === ASK_LEAD) {
     const message = pick(input, "message");
-    raw = message === null ? null : `向组长留言：${message}`;
+    raw = message === null ? null : `向组长发消息：${message}`;
+  } else if (name === LEAD_CREATE_THREAD) {
+    const title = pick(input, "title");
+    raw = title === null ? "创建会话" : `创建会话：${title}`;
+  } else if (name === LEAD_SEND_MESSAGE) {
+    const message = pick(input, "message");
+    raw = message === null ? "向会话发消息" : `向会话发消息：${message}`;
+  } else if (name === LEAD_CLOSE_THREAD) {
+    const threadId = pick(input, "thread_id");
+    raw = threadId === null ? "关闭会话" : `关闭会话：${threadId}`;
+  } else if (name === LEAD_DELETE_THREAD) {
+    const threadId = pick(input, "thread_id");
+    raw = threadId === null ? "删除会话" : `删除会话：${threadId}`;
   }
   return raw === null ? null : truncate(raw);
 }

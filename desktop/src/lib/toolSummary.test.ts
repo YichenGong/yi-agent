@@ -34,10 +34,32 @@ describe("toolCallSummary", () => {
 
   it("summarizes ask_lead message", () => {
     expect(toolCallSummary("ask_lead", { message: "已完成接口重构" })).toBe(
-      "向组长留言：已完成接口重构",
+      "向组长发消息：已完成接口重构",
     );
     // 没有 message 就没有可读摘要，回落到裸工具名。
     expect(toolCallSummary("ask_lead", {})).toBeNull();
+  });
+
+  it("summarizes lead orchestration tools", () => {
+    expect(toolCallSummary("lead_create_thread", { title: "修复登录" })).toBe("创建会话：修复登录");
+    expect(toolCallSummary("lead_create_thread", {})).toBe("创建会话");
+    expect(toolCallSummary("lead_send_message", { message: "开始干活" })).toBe(
+      "向会话发消息：开始干活",
+    );
+    expect(toolCallSummary("lead_send_message", {})).toBe("向会话发消息");
+    expect(toolCallSummary("lead_close_thread", { thread_id: "abc123" })).toBe("关闭会话：abc123");
+    expect(toolCallSummary("lead_close_thread", {})).toBe("关闭会话");
+    expect(toolCallSummary("lead_delete_thread", { thread_id: "abc123" })).toBe("删除会话：abc123");
+    expect(toolCallSummary("lead_delete_thread", {})).toBe("删除会话");
+  });
+
+  it("truncates lead tool summaries over 80 columns", () => {
+    const long = "x".repeat(200);
+    const out = toolCallSummary("lead_send_message", { message: long });
+    expect(out).not.toBeNull();
+    expect(out!.startsWith("向会话发消息：")).toBe(true);
+    expect(out!.endsWith("...")).toBe(true);
+    expect(out!.length).toBeLessThanOrEqual(80);
   });
 
   it("returns null when the field is absent", () => {
