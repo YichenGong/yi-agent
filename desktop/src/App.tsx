@@ -1799,7 +1799,9 @@ export default function App() {
         residencyRef.current.forget(victimId);
         continue;
       }
-      v.session.evictTranscript();
+      // 返回 false 说明正文本来就是空的（只剩游标/回放位），没有「被清空」可言：
+      // 此时记标记会让它谎称有内容被回收，且只能靠后续一次读来消退。
+      if (!v.session.evictTranscript()) continue;
       // `confirmedHistory` 的语义是「权威已对过账，迟到的磁盘读不该再注入」。
       // 正文被清空后这个结论不再成立：内存里什么都没有，而盘上还有一份完整快照。
       // 不摘掉它，`prefillFromCache` 会在下面的冷开判据处直接早退，「瞬显快照」
@@ -2648,7 +2650,7 @@ export default function App() {
         return true;
       }
       // 轻量激活只建运行环境、**不回放历史**（`skipHistory: true`），它不是一次
-      // 对对账。会话若因 LRU 被清空（或清理恰好发生在这次 resume 在途期间），
+      // 对账。会话若因 LRU 被清空（或清理恰好发生在这次 resume 在途期间），
       // 置 warm 会让下次切回在 warm 早退处直接返回——既不预填缓存、也不补读，
       // 屏上就一直空着；摘掉「被回收」标记则会让远端退回缓存游标差量读，锚点
       // 之前的缺口永远补不回来。故这两件事只对「本轮连接已完成对账」的会话做。
