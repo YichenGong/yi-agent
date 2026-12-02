@@ -280,6 +280,7 @@ fn spawn_child(
             thread_id: None,
             sandbox: None,
             fork_token: None,
+            subagent_role: None,
         },
     )
     .unwrap();
@@ -340,6 +341,7 @@ fn delivery_survives_restart_without_restarting_worker() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
+            subagent_role: None,
         },
     )
     .unwrap();
@@ -491,6 +493,7 @@ fn a_stalled_session_container_still_spawns_after_a_daemon_restart() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
+            subagent_role: None,
         },
     )
     .unwrap();
@@ -552,6 +555,7 @@ fn delivered_child_commit_survives_restart_and_is_reported_to_parent() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
+            subagent_role: None,
         },
     )
     .unwrap() else {

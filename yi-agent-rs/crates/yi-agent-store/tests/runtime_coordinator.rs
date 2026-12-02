@@ -720,6 +720,7 @@ async fn child_recovery_context_uses_the_in_memory_workspace_assignment() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -768,6 +769,7 @@ async fn child_delivery_uses_the_assigned_workspace_lease() {
             &root,
             "Complete the delegated task.".into(),
             ChildWriteMode::Coding,
+            None,
             None,
             None,
             None,
@@ -3005,6 +3007,7 @@ async fn a_coding_child_runs_in_the_workdir_its_parent_prepared() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3104,6 +3107,7 @@ async fn mode_only_changes_write_access_not_the_directory() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3160,6 +3164,7 @@ async fn a_relative_workdir_resolves_against_the_parents_position() {
             ChildWriteMode::Coding,
             None,
             Some(std::path::PathBuf::from("sub")),
+            None,
             None,
             None,
             None,
@@ -3306,6 +3311,7 @@ async fn non_git_read_only_child_accepts_an_explicit_workdir() {
             ChildWriteMode::ReadOnly,
             None,
             Some(plain),
+            None,
             None,
             None,
             None,
@@ -3755,6 +3761,7 @@ async fn inherited_sandbox_is_persisted_and_threaded_to_the_worker() {
             None,
             Some(InheritedSandbox::DangerFullAccess),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3874,6 +3881,7 @@ async fn a_no_roots_spawn_issues_no_extra_roots_update() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3898,6 +3906,7 @@ async fn a_no_roots_spawn_issues_no_extra_roots_update() {
             &root,
             "linked child".into(),
             ChildWriteMode::ReadOnly,
+            None,
             None,
             None,
             None,
@@ -4075,6 +4084,7 @@ async fn a_child_inherits_its_parents_linked_roots_transitively() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4086,6 +4096,7 @@ async fn a_child_inherits_its_parents_linked_roots_transitively() {
             &child,
             "grandchild".into(),
             ChildWriteMode::ReadOnly,
+            None,
             None,
             None,
             None,
@@ -4147,6 +4158,7 @@ async fn a_session_without_linked_roots_threads_nothing_to_its_workers() {
             &root,
             "child".into(),
             ChildWriteMode::ReadOnly,
+            None,
             None,
             None,
             None,
@@ -4281,6 +4293,7 @@ async fn reattaching_a_root_session_restores_its_linked_roots_on_the_supervisor(
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4336,6 +4349,7 @@ async fn a_reattach_restores_a_hydrated_childs_linked_roots() {
             &attached.root_task_id,
             "child".into(),
             ChildWriteMode::ReadOnly,
+            None,
             None,
             None,
             None,
@@ -4652,6 +4666,7 @@ async fn non_git_coding_child_is_refused_without_a_queued_row() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -4717,6 +4732,7 @@ async fn an_empty_repository_is_refused_for_missing_head() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -4765,6 +4781,7 @@ async fn a_settled_parent_cannot_spawn_and_the_gate_runs_before_the_fork_token()
             None,
             None,
             Some("definitely-not-a-real-fork-token".into()),
+            None,
         )
         .await
         .unwrap_err();
@@ -5624,6 +5641,7 @@ async fn session_delegation_lifecycle_managed_and_embedded_survive_worker_deadli
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap_or_else(|error| {
@@ -5631,4 +5649,162 @@ async fn session_delegation_lifecycle_managed_and_embedded_survive_worker_deadli
             });
         assert_ne!(child, root);
     }
+}
+
+// ---- per-role subagent routing -------------------------------------------
+
+/// Records the `subagent_role` on every `WorkerStart` it is asked to build, so a
+/// test can prove the store stamped the *persisted* role rather than a default.
+#[derive(Clone, Default)]
+struct RoleRecordingFactory {
+    seen: Arc<Mutex<Vec<Option<yi_agent_core::subagent::SubagentRole>>>>,
+}
+
+impl AgentWorkerFactory for RoleRecordingFactory {
+    fn recovery_context(&self) -> WorkerRecoveryContext {
+        durable_context()
+    }
+
+    fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+        self.seen.lock().unwrap().push(request.subagent_role);
+        Box::pin(async move { Ok(joined_handle(request.cancellation)) })
+    }
+}
+
+/// The role accepted at spawn must survive to the row *and* to the worker start.
+/// If either link breaks, a child spawned as `explore` silently runs on the
+/// generic model, which is the failure this whole feature exists to avoid.
+#[tokio::test]
+async fn a_spawned_role_is_persisted_and_reaches_the_worker_start() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let factory = RoleRecordingFactory::default();
+    let seen = Arc::clone(&factory.seen);
+    let coordinator = RuntimeCoordinator::open(&database, Arc::new(factory)).unwrap();
+
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    let child = coordinator
+        .spawn_child_and_admit(
+            &session,
+            &root,
+            "map the codebase".into(),
+            ChildWriteMode::ReadOnly,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(yi_agent_core::subagent::SubagentRole::Explore),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        coordinator.task_subagent_role(&child).unwrap(),
+        Some(yi_agent_core::subagent::SubagentRole::Explore),
+        "the role must be durable, not just in memory"
+    );
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[Some(yi_agent_core::subagent::SubagentRole::Explore)],
+        "the persisted role must reach WorkerStart"
+    );
+}
+
+/// `start_worker` reads the role from the row, not from a variable captured at
+/// spawn time. That is what makes recovery work: after a restart the only thing
+/// left is the row, and a role held only in memory would be lost.
+#[tokio::test]
+async fn the_worker_start_reads_the_role_from_the_row() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let factory = RoleRecordingFactory::default();
+    let seen = Arc::clone(&factory.seen);
+    let coordinator = RuntimeCoordinator::open(&database, Arc::new(factory)).unwrap();
+
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    // Queue without admitting, so the worker start happens after the row is
+    // rewritten: this is the shape a restart-recovery start has.
+    let child = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "review the patch".into(),
+            ChildWriteMode::ReadOnly,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(yi_agent_core::subagent::SubagentRole::Review),
+        )
+        .await
+        .unwrap();
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "queuing must not start a worker"
+    );
+
+    coordinator
+        .set_task_subagent_role(&child, Some(yi_agent_core::subagent::SubagentRole::Plan))
+        .unwrap();
+    coordinator.start_worker(&session, &child).await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[Some(yi_agent_core::subagent::SubagentRole::Plan)],
+        "the row is the source of truth at start time"
+    );
+}
+
+/// A generic child (no role) must keep running on the generic model: the store
+/// must not invent a role just because the column exists.
+#[tokio::test]
+async fn a_generic_child_reaches_the_worker_start_without_a_role() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let factory = RoleRecordingFactory::default();
+    let seen = Arc::clone(&factory.seen);
+    let coordinator = RuntimeCoordinator::open(&database, Arc::new(factory)).unwrap();
+
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    let child = coordinator.spawn_child(&session, &root).await.unwrap();
+    coordinator.start_worker(&session, &child).await.unwrap();
+
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[None],
+        "an unroled spawn must stay unroled"
+    );
+}
+
+/// `set_task_model` is what the worker-start path calls once it has resolved the
+/// real model name, and the summary readers must surface it.
+#[tokio::test]
+async fn the_resolved_model_is_recorded_and_listed() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let coordinator = RuntimeCoordinator::open(&database, Arc::new(RecordingFactory)).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    let child = coordinator.spawn_child(&session, &root).await.unwrap();
+
+    coordinator
+        .set_task_model(&child, "claude-sonnet-4.5")
+        .unwrap();
+    assert_eq!(
+        coordinator.task_model(&child).unwrap().as_deref(),
+        Some("claude-sonnet-4.5")
+    );
+    // The summary path is what the desktop/IPC list reads; assert the model
+    // actually surfaces there, over the same database the coordinator wrote.
+    let repository = RuntimeRepository::open(&database).unwrap();
+    let summaries = repository.task_summaries(Some(&session), false).unwrap();
+    let summary = summaries
+        .iter()
+        .find(|summary| summary.task_id == child.to_string())
+        .expect("the child is listed");
+    assert_eq!(summary.model.as_deref(), Some("claude-sonnet-4.5"));
 }

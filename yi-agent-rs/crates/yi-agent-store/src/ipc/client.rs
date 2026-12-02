@@ -475,6 +475,7 @@ mod frame_limit_tests {
             workdir: None,
             sandbox: None,
             fork_token: None,
+            subagent_role: None,
         };
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut client = client;
