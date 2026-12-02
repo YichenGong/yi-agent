@@ -174,6 +174,7 @@ pub fn ensure_lead_meta_with_baseline(
         model_ref: None,
         reasoning_effort: None,
         tag: None,
+        avatar: None,
         preserve_thinking: true,
         // 组长由 `thread/lead` 懒创建，不经 `thread/start` 的关联根快照路径；
         // 关联根是**会话级**能力增量，组长这里保持单根（空集）。
@@ -353,6 +354,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: Some(LEAD_ROLE.into()),

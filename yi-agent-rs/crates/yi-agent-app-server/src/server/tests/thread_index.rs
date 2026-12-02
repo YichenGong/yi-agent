@@ -411,6 +411,7 @@ async fn unknown_method_returns_method_not_found() {
         ("thread/rename", Domain::Thread),
         ("thread/reorderPinned", Domain::Thread),
         ("thread/resume", Domain::Thread),
+        ("thread/setAvatar", Domain::Thread),
         ("thread/setModel", Domain::Thread),
         ("thread/setPermissionMode", Domain::Thread),
         ("thread/setPinned", Domain::Thread),
@@ -1705,6 +1706,98 @@ async fn set_tag_broadcasts_tag_changed() {
     let ev = read_until_method(&mut h, "thread/tagChanged").await;
     assert_eq!(ev["params"]["thread_id"], tid);
     assert_eq!(ev["params"]["tag"], "purple");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_set_avatar_persists_broadcasts_and_rejects_invalid() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = pin_test_config(dir.path());
+    let mut h = Harness::with_config(cfg, build_test_agent, Duration::from_secs(5));
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}"#)
+        .await;
+    let tid = read_thread_start_response(&mut h, 2).await;
+
+    // 普通会话默认无头像：listAll 的 JSON 对象里**不含** `"avatar"` 键。
+    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"thread/listAll","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 3).await;
+    let row = v["result"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["threads"].as_array().unwrap().iter())
+        .find(|t| t["thread_id"].as_str() == Some(tid.as_str()))
+        .expect("in group");
+    assert!(
+        !row.as_object().unwrap().contains_key("avatar"),
+        "未设置头像时不得下发 avatar 键: {row}"
+    );
+
+    // 设置合法 emoji → ok + 广播权威值 + listAll 携带。
+    let set = serde_json::json!({"jsonrpc":"2.0","id":4,"method":"thread/setAvatar",
+        "params":{"threadId": tid, "avatar": "🦊"}});
+    h.send(&set.to_string()).await;
+    let resp = read_response(&mut h, 4).await;
+    assert!(resp.get("error").is_none(), "setAvatar 应成功: {resp}");
+
+    let ev = read_until_method(&mut h, "thread/avatarChanged").await;
+    assert_eq!(ev["params"]["thread_id"], tid);
+    assert_eq!(ev["params"]["avatar"], "🦊");
+
+    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"thread/listAll","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 5).await;
+    let row = v["result"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["threads"].as_array().unwrap().iter())
+        .find(|t| t["thread_id"].as_str() == Some(tid.as_str()))
+        .expect("in group");
+    assert_eq!(row["avatar"], "🦊");
+
+    // 非法值（普通多字长句）→ -32602，且不发生任何变更。
+    let bad = serde_json::json!({"jsonrpc":"2.0","id":6,"method":"thread/setAvatar",
+        "params":{"threadId": tid, "avatar": "abc"}});
+    h.send(&bad.to_string()).await;
+    let resp = read_response(&mut h, 6).await;
+    assert_eq!(resp["error"]["code"], serde_json::json!(-32602), "{resp}");
+
+    // 空串 → 清空并广播显式 null。
+    let clear = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"thread/setAvatar",
+        "params":{"threadId": tid, "avatar": ""}});
+    h.send(&clear.to_string()).await;
+    let resp = read_response(&mut h, 7).await;
+    assert!(resp.get("error").is_none(), "清空应成功: {resp}");
+    let ev = read_until_method(&mut h, "thread/avatarChanged").await;
+    assert_eq!(ev["params"]["thread_id"], tid);
+    assert!(
+        ev["params"].as_object().unwrap().contains_key("avatar"),
+        "清除必须带显式 avatar 键: {ev}"
+    );
+    assert!(
+        ev["params"]["avatar"].is_null(),
+        "清除的 avatar 应为 null: {ev}"
+    );
+
+    // 清除后 listAll 不再下发 avatar 键。
+    h.send(r#"{"jsonrpc":"2.0","id":8,"method":"thread/listAll","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 8).await;
+    let row = v["result"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["threads"].as_array().unwrap().iter())
+        .find(|t| t["thread_id"].as_str() == Some(tid.as_str()))
+        .expect("in group");
+    assert!(
+        !row.as_object().unwrap().contains_key("avatar"),
+        "清除后不得再下发 avatar 键: {row}"
+    );
     h.shutdown().await;
 }
 
@@ -3163,6 +3256,7 @@ async fn writer_lock_refuses_a_second_writer_on_the_same_thread() {
             reasoning_effort: None,
             tag: None,
             preserve_thinking: true,
+            avatar: None,
             extra_roots: Vec::new(),
             role: None,
             content_epoch: 0,
@@ -3551,6 +3645,7 @@ fn collect_pinned_orders_by_last_input_inside_the_pinned_partition() {
             reasoning_effort: None,
             tag: None,
             preserve_thinking: true,
+            avatar: None,
             extra_roots: Vec::new(),
             role: None,
             content_epoch: 0,
@@ -3642,6 +3737,7 @@ async fn list_all_orders_by_last_input_at() {
             reasoning_effort: None,
             tag: None,
             preserve_thinking: true,
+            avatar: None,
             extra_roots: Vec::new(),
             role: None,
             content_epoch: 0,

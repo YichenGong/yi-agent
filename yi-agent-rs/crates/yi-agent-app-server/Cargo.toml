@@ -52,6 +52,9 @@ futures.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
+# `normalize_avatar` 用扩展字形簇（grapheme cluster）判定「是不是单个 emoji」，
+# 才能正确接受 ZWJ/肤色组合。版本由 workspace 统一声明（与 `yi-agent` 同源）。
+unicode-segmentation = { workspace = true }
 sha2 = "0.10"
 # `devices.json` 的读-改-写要在内核 `flock` 下跨进程串行化(见 device_store.rs):
 # 该表被桌面侧车、`--relay` 实例与 CLI 共享,进程内 `Mutex` 挡不住别的进程。

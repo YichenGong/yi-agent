@@ -717,6 +717,11 @@ pub(crate) fn thread_summary_json_with_status(
     if crate::thread_store::is_lead_meta(m) {
         value["role"] = json!("lead");
     }
+    // 头像同理：只在**已设置**时下发。普通会话多一个 `"avatar": null` 会让旧
+    // 客户端的字节比对与快照测试失效，而我们只需要一个新值。
+    if let Some(avatar) = m.avatar.as_deref() {
+        value["avatar"] = json!(avatar);
+    }
     value
 }
 /// wire 上的决定标签,与 `parse_client_decision` 接受的取值互逆。
@@ -969,6 +974,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: None,

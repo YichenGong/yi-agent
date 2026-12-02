@@ -29,6 +29,7 @@ fn seed_cold_thread(
             reasoning_effort: None,
             tag: None,
             preserve_thinking: true,
+            avatar: None,
             content_epoch: 0,
             last_item_id: None,
             anchor_sha: None,
