@@ -1765,6 +1765,9 @@ describe("Session.evictTranscript", () => {
     s.lastError = "boom";
     s.turnActive = true;
     s.textVersion = 9;
+    // 上一轮全量回放留下的「已作废」必须随正文一起清掉：留着它，切回时
+    // `prefillFromCache` 会拒注盘上快照，被回收的会话就永久白屏。
+    s.epochInvalidated = true;
     const beforeVersion = s.structuralVersion;
 
     expect(s.evictTranscript()).toBe(true);
@@ -1772,6 +1775,8 @@ describe("Session.evictTranscript", () => {
     expect(s.items).toEqual([]);
     expect(s.lastServerItemId).toBeNull();
     expect(s.contentEpoch).toBeNull();
+    expect(s.epochInvalidated).toBe(false);
+    expect((s as unknown as { openReasoning: unknown }).openReasoning).toBeNull();
     expect(s.textVersion).toBe(0);
     expect(s.structuralVersion).toBeGreaterThan(beforeVersion);
     // 会话级状态与用量元数据是侧栏/状态栏的依据，回收正文不得牵连它们。

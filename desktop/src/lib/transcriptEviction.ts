@@ -58,12 +58,11 @@ export class TranscriptResidencyTracker {
 
     // 「未 touch」按 residentIds 的传入顺序并列；「已 touch」按 LRU 队列顺序。
     const untouched: string[] = [];
-    const touched: string[] = [];
     const listed = new Set<string>();
     for (const id of args.residentIds) {
       if (listed.has(id)) continue;
       listed.add(id);
-      (this.recency.has(id) ? touched : untouched).push(id);
+      if (!this.recency.has(id)) untouched.push(id);
     }
     const touchedByRecency = [...this.recency].filter((id) => listed.has(id));
 

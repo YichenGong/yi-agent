@@ -7525,6 +7525,9 @@ describe("App non-active transcript reclamation", () => {
     expect(resumesFor("t7")).toBe(t7Resumes);
   });
 
+  // 这条用例的保护**来自正文断言**，不要把它简化成只看 `resumesFor(...)`：
+  // 桌面端点开运行中会话走只读 `thread/readItems`，永远不发 `thread/resume`，
+  // 所以「resume 次数不变」对受保护与受回收两种情况都成立，单看它是空的。
   it("never evicts a running thread's transcript", async () => {
     const ids = Array.from({ length: 8 }, (_, i) => `t${i + 1}`);
     seedThreads(ids);
@@ -7550,6 +7553,101 @@ describe("App non-active transcript reclamation", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(resumesFor("t1")).toBe(before);
     expect(screen.getByText("t1 running content")).toBeTruthy();
+  });
+
+  it("restores an evicted thread's cached snapshot before the cold replay lands", async () => {
+    // 回收只清内存、盘上快照仍在。切回时必须先由 `prefillFromCache` 把快照垫上
+    // （用户零白屏），再走全量 `thread/resume` 补齐——与冷启动打开该会话一致。
+    // 回收若仍让 `confirmedHistory` 声称「已对过账」，预填会被跳过，这里就会
+    // 先白屏等一次完整回放。
+    const ids = Array.from({ length: 8 }, (_, i) => `t${i + 1}`);
+    seedThreads(ids);
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("t1")).toBeTruthy());
+    await waitFor(() => expect(resumesFor("t1")).toBe(1));
+    notifyCompleted("t1", "a-t1", "cached t1 body");
+    await waitFor(() => expect(screen.getByText("cached t1 body")).toBeTruthy());
+
+    // 8 条都留下正文；打开第 8 条时正文驻留数达 8、超预算 2，t1 是最旧的。
+    for (let i = 2; i <= 8; i += 1) {
+      await openWithContent(`t${i}`, `content t${i}`);
+    }
+
+    // 把冷开的重放扣住：此刻若没有缓存预填，屏上就是空的。
+    state.dataSources["thread/resume"] = () => new Promise(() => {});
+    fireEvent.click(screen.getByText("t1"));
+    await waitFor(() => expect(resumesFor("t1")).toBe(2));
+    // 「瞬显」：正文来自 IndexedDB 快照，不等重放落地。
+    await waitFor(() => expect(screen.getByText("cached t1 body")).toBeTruthy());
+    // 补齐必须是全量重放；桌面端的补齐读（运行中会话的只读快照）也不能锚定在
+    // 一段已不在内存里的历史上。
+    expect(
+      clients[0].requests.some(
+        (r) => r.method === "thread/readItems" &&
+          typeof (r.params as { afterItemId?: unknown } | undefined)?.afterItemId === "string",
+      ),
+    ).toBe(false);
+  });
+
+  it("restores an evicted remote thread from cache with a tail read, not a stale delta", async () => {
+    // 远端最坏情形：服务端 plan 判 `none`（缓存仍有效、锚点仍在），而客户端刚把
+    // 正文回收掉。若照旧用缓存游标发差量读，锚点之前的历史已不在内存里，屏上
+    // 只会剩「缓存之后的新帧」；缓存预填又因 `confirmedHistory` 未摘而跳过。
+    // 这里把两条都钉住：先垫快照，再发完整尾部读。
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+    state.platformUa =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+    state.dataSources["initialize"] = () =>
+      Promise.resolve({
+        serverInfo: {}, protocolVersion: 1, capabilities: {},
+        syncPlan: [{ threadId: "t1", action: "none", epoch: 3, reason: "match" }],
+      });
+    // 尾部读回该会话的正文；差量读只回一条「新帧」——真走了差量就拿不到原文。
+    state.dataSources["thread/readItems"] = (params) => {
+      const p = params as { threadId: string; afterItemId?: string; beforeItemId?: string };
+      if (p.beforeItemId) return { items: [], hasOlder: false };
+      if (p.afterItemId) {
+        return { items: [{ type: "agentMessage" as const, id: `late-${p.threadId}`, text: `late ${p.threadId}` }] };
+      }
+      return {
+        items: [{ type: "agentMessage" as const, id: `body-${p.threadId}`, text: `body ${p.threadId}` }],
+        hasOlder: false,
+      };
+    };
+    const readsFor = (threadId: string) =>
+      clients[0].requests
+        .filter(
+          (r) => r.method === "thread/readItems" &&
+            (r.params as { threadId?: string } | undefined)?.threadId === threadId,
+        )
+        .map((r) => r.params as { afterItemId?: string; limit?: number });
+
+    // 10 条：订阅窗口只装 8 条。选中第 9 条时窗口仍是 t1..t8（t1 在豁免集合里，
+    // 这一步不会回收它），选中第 10 条时窗口已滑到 t2..t9，t1 才真正可回收。
+    seedThreads(Array.from({ length: 10 }, (_, i) => `t${i + 1}`));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("body t1")).toBeTruthy());
+    for (let i = 2; i <= 10; i += 1) {
+      fireEvent.click(screen.getByText(`t${i}`));
+      await waitFor(() => expect(screen.getByText(`body t${i}`)).toBeTruthy());
+    }
+
+    const beforeReads = readsFor("t1").length;
+    fireEvent.click(screen.getByText("t1"));
+
+    // 切回后必须能看到缓存原文（差量读只回 "late t1"，拿不到它）。
+    await waitFor(() => expect(screen.getByText("body t1")).toBeTruthy());
+    await waitFor(() => expect(readsFor("t1").length).toBeGreaterThan(beforeReads));
+    const fresh = readsFor("t1").slice(beforeReads);
+    // 每一条新读都是完整尾部窗口：没有 `afterItemId` 锚点。
+    for (const params of fresh) {
+      expect(params.afterItemId).toBeUndefined();
+      expect(params.limit).toBe(10);
+    }
+    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
   });
 });
 
