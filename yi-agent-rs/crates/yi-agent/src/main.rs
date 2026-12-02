@@ -5089,6 +5089,7 @@ mod tests {
             models: vec![entry("Y", None)],
             default_model: Some("Y".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let checker = yi_agent_runtime::bootstrap::load_permission_checker(dir.path(), true)
@@ -5150,6 +5151,7 @@ mod tests {
             models: vec![entry("Y", Some("low"))],
             default_model: Some("Y".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         };
         let mut loud_effective = test_config();
         loud_effective.model = "Y".into();
@@ -5198,6 +5200,7 @@ mod tests {
             }],
             default_model: Some(default.into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         }
     }
 
@@ -5446,6 +5449,7 @@ mod tests {
             models: vec![entry("Y", None), entry("Z", Some("low"))],
             default_model: Some("Y".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let checker = yi_agent_runtime::bootstrap::load_permission_checker(dir.path(), true)
@@ -5538,6 +5542,7 @@ mod tests {
             ],
             default_model: Some(default.into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         };
 
         // The env model ("HORIZON-OG-Luna") is NOT the catalog default and
@@ -5603,6 +5608,7 @@ mod tests {
             ],
             default_model: Some("HORIZON-OG-Luna".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         };
 
         // The injected package: provider + api_key supplied out-of-band. The
@@ -5674,6 +5680,7 @@ mod tests {
             ],
             default_model: Some(default.into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         };
 
         // The default entry declares "chat": startup must send it (today it
@@ -5700,6 +5707,7 @@ mod tests {
             models: vec![entry("HORIZON-X", None)],
             default_model: Some("HORIZON-X".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         };
         let sent = yi_agent_runtime::models::resolve_effective(&config, &silent, None).api_style;
         assert_eq!(sent, ApiStyle::Auto);
