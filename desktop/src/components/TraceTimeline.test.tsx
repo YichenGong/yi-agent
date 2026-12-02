@@ -51,9 +51,11 @@ describe("role and model in the full task information", () => {
     expect(region.textContent).toContain("gpt-4o-mini");
   });
 
-  it("says the server provided nothing for a generic child", () => {
+  it("reads a generic child's missing role as 通用 and its missing model as not provided", () => {
     const region = openInfo({ subagentRole: null, model: null });
     expect(region.textContent).toContain("角色");
+    // No role IS the answer ("generic"); only the model is genuinely unknown.
+    expect(region.textContent).toContain("通用");
     expect(region.textContent).toContain("模型");
     expect(region.textContent).toContain("服务端未提供");
   });

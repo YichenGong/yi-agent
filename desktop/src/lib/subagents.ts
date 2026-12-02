@@ -56,7 +56,11 @@ const ROLE_LABELS: Readonly<Record<string, string>> = {
 export function formatSubagentRoleLabel(role: string | null | undefined): string | null {
   const trimmed = role?.trim() ?? "";
   if (trimmed.length === 0) return null;
-  return ROLE_LABELS[trimmed] ?? trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  // Own-property lookup only: a bare index into a plain object would resolve
+  // inherited members ("constructor", "__proto__", …) and hand a function or an
+  // object to React as a child, which either silently drops the badge or throws.
+  if (Object.hasOwn(ROLE_LABELS, trimmed)) return ROLE_LABELS[trimmed];
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
 /** 一个模型名在副行里怎么读，空白与缺省都为 `null`（不留悬空分隔符）。 */

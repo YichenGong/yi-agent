@@ -75,6 +75,8 @@ export interface TraceTimelineHandle {
 }
 
 const NOT_PROVIDED = "服务端未提供";
+/** 子代理没有指定角色时的读法：这是 daemon 的答案，不是「服务端没说」。 */
+const GENERIC_ROLE = "通用";
 
 /**
  * 精确 token 的千分位写法。
@@ -269,10 +271,12 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
                 <dd className="min-w-0 break-words text-fg">
                   {taskInfo.lastStep ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
                 </dd>
-                {/* 角色与模型：通用子任务 / 未开始时也占位，说清「没有」而不是留空白。 */}
+                {/* 角色与模型：通用子任务 / 未开始时也占位，说清「没有」而不是留空白。
+                    角色缺失读作「通用」（那是 daemon 给的答案：没指定角色），
+                    模型缺失才用 NOT_PROVIDED（服务端确实不知道）。 */}
                 <dt className="text-fg-subtle">角色</dt>
                 <dd className="min-w-0 break-words text-fg">
-                  {roleLabel ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
+                  {roleLabel ?? <span className="text-fg-subtle">{GENERIC_ROLE}</span>}
                 </dd>
                 <dt className="text-fg-subtle">模型</dt>
                 <dd className="min-w-0 break-all text-fg">

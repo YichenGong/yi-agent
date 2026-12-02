@@ -353,6 +353,15 @@ describe("subagent role and resolved model", () => {
     expect(formatSubagentRoleLabel("Explore")).toBe("Explore");
   });
 
+  it("never resolves an inherited object member as a label", () => {
+    // A plain-object lookup would return a function (or, for __proto__, an
+    // object) here; React either drops the badge silently or throws on the
+    // object child. Unknown keys must fall through to the capitalised string.
+    expect(formatSubagentRoleLabel("constructor")).toBe("Constructor");
+    expect(formatSubagentRoleLabel("__proto__")).toBe("__proto__");
+    expect(formatSubagentRoleLabel("toString")).toBe("ToString");
+  });
+
   it("answers null for the absence of a role", () => {
     expect(formatSubagentRoleLabel(null)).toBeNull();
     expect(formatSubagentRoleLabel(undefined as unknown as string | null)).toBeNull();
