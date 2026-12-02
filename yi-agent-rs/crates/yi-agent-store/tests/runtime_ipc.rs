@@ -5004,6 +5004,7 @@ fn workspace_mode_is_persisted_and_recovered() {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -5711,6 +5712,7 @@ fn inherited_sandbox_is_persisted_and_recovered() {
             None,
             None,
             Some(InheritedSandbox::DangerFullAccess),
+            None,
         )
         .unwrap();
     assert_eq!(

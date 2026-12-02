@@ -1722,6 +1722,7 @@ async fn recovered_child_resumes_after_runtime_restart() {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
     repository.recover_inflight_tasks().unwrap();
@@ -4209,6 +4210,7 @@ async fn recovery_hydration_restores_linked_roots_for_roots_and_children() {
             "running",
             "child objective",
             ChildWriteMode::ReadOnly,
+            None,
             None,
             None,
             None,

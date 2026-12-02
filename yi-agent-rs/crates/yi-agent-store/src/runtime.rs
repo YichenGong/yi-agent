@@ -419,6 +419,11 @@ impl AgentWorkerFactory for WorkspaceAssignedFactory<'_> {
 /// `WorkerStart` itself, so the store cannot set it at the call site. Wrapping
 /// the factory covers both first start and recovery, which share this path, and
 /// keeps every other factory capability delegated byte-for-byte.
+///
+/// Every trait method below is delegated by hand. Most of them have default
+/// bodies on `AgentWorkerFactory`, so a method added to the trait later would
+/// compile against this wrapper without delegating and silently answer with the
+/// trait default. Reviewers must add a delegation for any new trait method.
 struct RoleAssignedFactory<'a> {
     inner: &'a dyn AgentWorkerFactory,
     role: Option<SubagentRole>,
@@ -2116,16 +2121,12 @@ impl RuntimeCoordinator {
                             model.clone(),
                             thread_id.as_deref(),
                             inherited_sandbox,
+                            // The role rides in the same INSERT as the row so the
+                            // child never exists durably without the routing its
+                            // caller asked for: a failed write rolls back whole
+                            // instead of leaving a queued task nobody owns.
+                            subagent_role,
                         )?;
-                    // The role is routing metadata, so it is written outside the
-                    // row INSERT rather than widening that shared helper. It must
-                    // land inside this commit closure: a child admitted without a
-                    // role would run on the generic model even though its caller
-                    // asked for a specialization.
-                    if let Some(role) = subagent_role {
-                        lock_unpoisoned(&self.repository)
-                            .set_task_subagent_role(&stamp.task, Some(role))?;
-                    }
                     Ok(())
                 },
             );
@@ -2309,6 +2310,11 @@ impl RuntimeCoordinator {
             .active_attempt_id()
             .clone();
         let workspace_mode = supervisor.workspace_mode(task);
+        // Read once, and read EARLY: the role shapes the recovery probe and the
+        // factory both, and a second read could observe a different value
+        // mid-start. Reading before the resident-lease block keeps this new
+        // fallible call above every `?` that would otherwise strand a lease.
+        let subagent_role = lock_unpoisoned(&self.repository).task_subagent_role(task)?;
         let workspace_assignment = match self.prepare_task_workspace(
             &mut supervisor,
             session,
@@ -2455,9 +2461,6 @@ impl RuntimeCoordinator {
                 }
             }
         }
-        // Read once: the role shapes the recovery probe and the factory both, and
-        // a second read could observe a different value mid-start.
-        let subagent_role = lock_unpoisoned(&self.repository).task_subagent_role(task)?;
         let mut recovery_request = WorkerStart::new(task.clone(), attempt.clone(), session.clone());
         recovery_request = recovery_request.with_subagent_role(subagent_role);
         if let Some(workspace) = workspace_assignment.clone() {

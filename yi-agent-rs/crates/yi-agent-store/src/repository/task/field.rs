@@ -221,7 +221,8 @@ impl RuntimeRepository {
 
     /// Records the model name the worker actually resolved for this task, so the
     /// summary and observation readers can report what ran rather than a
-    /// guess. Null/blank clears it.
+    /// guess. A blank name is stored verbatim but reads back as `None`
+    /// (`read.rs` normalises it), which is how a caller "clears" this field.
     ///
     /// Deliberately lenient about a MISSING task (the affected-row count is
     /// ignored), matching `set_task_extra_roots`: every production call site runs

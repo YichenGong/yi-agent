@@ -473,6 +473,7 @@ mod summary_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         (child, attempt)
@@ -760,6 +761,7 @@ mod summary_tests {
                 None,
                 Some("thread-a"),
                 None,
+                None,
             )
             .unwrap();
         let child_b = TaskId::new();
@@ -776,6 +778,7 @@ mod summary_tests {
                 ChildWriteMode::ReadOnly,
                 None,
                 Some("thread-b"),
+                None,
                 None,
             )
             .unwrap();
