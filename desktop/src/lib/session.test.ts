@@ -1748,3 +1748,87 @@ describe("Session.replaceItemInPlace", () => {
     expect(s.lastServerItemId).toBe("a-1");
   });
 });
+
+describe("Session.evictTranscript", () => {
+  it("drops the transcript and cursor but keeps metadata and usage", () => {
+    const s = new Session();
+    s.items.push({ type: "agentMessage", id: "item-1", text: "hello" });
+    s.lastServerItemId = "item-1";
+    s.contentEpoch = 7;
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t", text: "thinking", kind: "Content" },
+    });
+    s.usage = { model: "m", input: 10, output: 20, cacheRead: 0, cacheWrite: 0 };
+    s.usageTotals = { input: 100, output: 200, cacheRead: 0, cacheWrite: 0 };
+    s.subagentTotals = { input: 1, output: 2, cacheRead: 3 };
+    s.lastError = "boom";
+    s.turnActive = true;
+    s.textVersion = 9;
+    const beforeVersion = s.structuralVersion;
+
+    expect(s.evictTranscript()).toBe(true);
+
+    expect(s.items).toEqual([]);
+    expect(s.lastServerItemId).toBeNull();
+    expect(s.contentEpoch).toBeNull();
+    expect(s.textVersion).toBe(0);
+    expect(s.structuralVersion).toBeGreaterThan(beforeVersion);
+    // 会话级状态与用量元数据是侧栏/状态栏的依据，回收正文不得牵连它们。
+    expect(s.usage).toEqual({ model: "m", input: 10, output: 20, cacheRead: 0, cacheWrite: 0 });
+    expect(s.usageTotals).toEqual({ input: 100, output: 200, cacheRead: 0, cacheWrite: 0 });
+    expect(s.subagentTotals).toEqual({ input: 1, output: 2, cacheRead: 3 });
+    expect(s.lastError).toBe("boom");
+    expect(s.turnActive).toBe(true);
+  });
+
+  it("returns false and leaves structuralVersion alone for an empty session", () => {
+    const s = new Session();
+    const beforeVersion = s.structuralVersion;
+
+    expect(s.evictTranscript()).toBe(false);
+
+    expect(s.structuralVersion).toBe(beforeVersion);
+    expect(s.items).toEqual([]);
+  });
+
+  it("still reports work to do when only a cursor or a replay remains", () => {
+    const withCursor = new Session();
+    withCursor.lastServerItemId = "item-1";
+    expect(withCursor.evictTranscript()).toBe(true);
+    expect(withCursor.lastServerItemId).toBeNull();
+
+    const inReplay = new Session();
+    inReplay.beginReplay();
+    expect(inReplay.evictTranscript()).toBe(true);
+    // 回放中途被回收后，残留的收集集合必须在下一帧抵达前清掉。
+    expect(inReplay.endReplay()).toBeNull();
+  });
+
+  it("accepts fresh content after eviction without stale reasoning or replay state", () => {
+    const s = new Session();
+    s.beginReplay();
+    s.apply({
+      method: "item/started",
+      params: { thread_id: "t", item: { type: "agentMessage", id: "a1", text: "" } },
+    });
+    s.apply({ method: "item/delta", params: { thread_id: "t", item_id: "a1", delta: "old" } });
+    s.endReplay();
+
+    expect(s.evictTranscript()).toBe(true);
+
+    s.upsertItems([{ type: "agentMessage", id: "a2", text: "new" }]);
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0]).toMatchObject({ id: "a2", text: "new" });
+    expect(s.lastServerItemId).toBe("a2");
+
+    // 新一轮的推理 delta 必须另起一块，不能续进被回收掉的那段思考。
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t", text: "fresh", kind: "Content" },
+    });
+    const reasoning = s.items.filter((i) => i.type === "reasoning");
+    expect(reasoning).toHaveLength(1);
+    expect((reasoning[0] as { text: string }).text).toBe("fresh");
+  });
+});
