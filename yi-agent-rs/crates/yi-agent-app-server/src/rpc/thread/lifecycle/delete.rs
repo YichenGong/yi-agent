@@ -12,6 +12,7 @@ use crate::server::{
 use crate::session::SessionCommand;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 pub(crate) async fn handle(
@@ -42,7 +43,23 @@ pub(crate) async fn handle(
                 .get("force")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            match delete_thread_core(state, &thread_id, force).await {
+            let mut ctx = ThreadLifecycleCtx {
+                threads: state.threads,
+                pending_activation: state.pending_activation,
+                process_watches: state.process_watches,
+                children_watches: state.children_watches,
+                trace_watches: state.trace_watches,
+                view_frames: state.view_frames,
+                runtimes: state.runtimes,
+                thread_roots: state.thread_roots,
+                turn_rx: state.turn_rx,
+                uploads: state.uploads,
+                workspaces: state.workspaces,
+                live_side_parents: state.live_side_parents,
+                side_bridge: state.side_bridge,
+                cfg: state.cfg,
+            };
+            match delete_thread_core(&mut ctx, &thread_id, force).await {
                 Ok(DeleteOutcome::NeedsConfirmation { children, worktree }) => {
                     let mut payload = json!({
                         "status": "needs_confirmation",
@@ -261,6 +278,34 @@ pub(crate) async fn handle(
     Ok(Flow::Continue)
 }
 
+/// `delete_thread_core` / `close_thread_runtime` 需要的宿主局部量。
+///
+/// 单独成结构体而不是收 `&mut AppState`:两个 helper 的调用方不止 RPC 臂,主循环
+/// 的组长动作分支也要用,而那里没有 `AppState`(它是按请求现造的)。字段全是
+/// 主循环的独占局部量,故仍按 `&mut` 借用,串行语义不变。
+pub(crate) struct ThreadLifecycleCtx<'a> {
+    pub(crate) threads: &'a mut std::collections::HashMap<String, crate::session::ThreadSession>,
+    pub(crate) pending_activation: &'a mut std::collections::HashMap<
+        String,
+        Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
+    >,
+    pub(crate) process_watches:
+        &'a mut std::collections::HashMap<String, crate::server::ProcessWatch>,
+    pub(crate) children_watches:
+        &'a mut std::collections::HashMap<String, crate::server::ChildrenWatch>,
+    pub(crate) trace_watches: &'a mut std::collections::HashMap<String, crate::server::TraceWatch>,
+    pub(crate) view_frames: &'a crate::server::ViewFrames,
+    pub(crate) runtimes: &'a crate::server::ProjectRuntimes,
+    pub(crate) thread_roots: &'a crate::server::ThreadRoots,
+    pub(crate) turn_rx: &'a mut tokio::sync::mpsc::Receiver<crate::server::TurnEvent>,
+    pub(crate) uploads: &'a mut crate::image_upload::UploadRegistry,
+    pub(crate) workspaces: &'a Arc<crate::workspace_index::WorkspaceIndex>,
+    pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
+    /// 旁支父屏障:删除前 `begin_parent_change`,删成功后 `commit`。
+    pub(crate) side_bridge: &'a crate::side_conversation::SideAppBridge,
+    pub(crate) cfg: &'a yi_agent_runtime::config::RuntimeConfig,
+}
+
 /// `delete_thread_core` 的结论。
 ///
 /// 成功路径的两种结论:**需确认**(未 force 且有子代理/破坏性 worktree,什么都没动)、
@@ -287,15 +332,15 @@ pub(crate) enum DeleteOutcome {
 /// `force` 时真的回收子代理,不返回「需确认」;否则活跃子代理或破坏性 worktree
 /// 处置先问一句,未确认就什么都不动。
 pub(crate) async fn delete_thread_core(
-    state: &mut AppState<'_>,
+    ctx: &mut ThreadLifecycleCtx<'_>,
     thread_id: &str,
     force: bool,
 ) -> Result<DeleteOutcome, RpcError> {
     // 优先用内存中该 thread 的权威 store(与其 driver 共享 lock),
     // 冷 thread 才按全局索引 / cfg.workdir 定位;存在性与删除都
     // 作用在该 thread 的真实目录上。
-    let thread_store = store_lookup(state.threads, state.workspaces, state.cfg, thread_id);
-    let in_memory = state.threads.contains_key(thread_id);
+    let thread_store = store_lookup(ctx.threads, ctx.workspaces, ctx.cfg, thread_id);
+    let in_memory = ctx.threads.contains_key(thread_id);
     let on_disk = thread_store.exists(thread_id);
     if !in_memory && !on_disk {
         return Err(RpcError::unknown_thread(thread_id));
@@ -330,7 +375,7 @@ pub(crate) async fn delete_thread_core(
     let children = if force {
         None
     } else {
-        match cancel_thread_children(state.runtimes, state.threads, thread_id, false) {
+        match cancel_thread_children(ctx.runtimes, ctx.threads, thread_id, false) {
             Ok(ThreadCancelOutcome::NeedsConfirmation(count)) => Some(count),
             // 无事可取消时按 0 处理，交给 worktree 判定决定是否确认。
             Ok(ThreadCancelOutcome::Cancelled(_)) => Some(0),
@@ -356,7 +401,7 @@ pub(crate) async fn delete_thread_core(
     // 排空销毁、把父槽位置为 `ParentChanging`(阻断并发的 `side/open`),
     // 并且只有删除成功后 `commit()` 才解除。删除失败(任一早返回)时
     // guard 随作用域 Drop,自动回滚——父会话仍可再开旁支。
-    let side_guard = state
+    let side_guard = ctx
         .side_bridge
         .begin_parent_change(
             thread_id,
@@ -365,7 +410,7 @@ pub(crate) async fn delete_thread_core(
         .await;
     if force {
         // force 下真的回收子代理（既有语义）。
-        match cancel_thread_children(state.runtimes, state.threads, thread_id, true) {
+        match cancel_thread_children(ctx.runtimes, ctx.threads, thread_id, true) {
             Ok(ThreadCancelOutcome::Cancelled(cancelled)) if cancelled > 0 => {
                 eprintln!("[app-server] cancelled {cancelled} subagent task(s) for {thread_id}");
             }
@@ -381,7 +426,7 @@ pub(crate) async fn delete_thread_core(
     // `store.exists` 仍为真、`thread/resume` 能把已删 thread 拉回。
     // 故复用 resume 的等待模式,等落盘后再删。
     let paused_writer =
-        match interrupt_and_wait_for_persist(state.threads, state.turn_rx, thread_id).await {
+        match interrupt_and_wait_for_persist(ctx.threads, ctx.turn_rx, thread_id).await {
             Ok(paused) => paused,
             Err(error) => {
                 let mut rpc_error = RpcError::internal(error);
@@ -398,12 +443,12 @@ pub(crate) async fn delete_thread_core(
         paused.stop();
     }
     // 落盘已结束:现在从内存移除(drop prompt_tx 让 driver 收尾)并删文件。
-    state.threads.remove(thread_id);
-    state.pending_activation.remove(thread_id);
+    ctx.threads.remove(thread_id);
+    ctx.pending_activation.remove(thread_id);
     // End this conversation's own root before the shared binding is
     // considered for detach: the root is per conversation, the
     // binding is per project and outlives any single conversation.
-    if let Some(root) = state
+    if let Some(root) = ctx
         .thread_roots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -413,21 +458,21 @@ pub(crate) async fn delete_thread_core(
     }
     stop_thread_watches(
         thread_id,
-        state.trace_watches,
-        state.children_watches,
-        state.process_watches,
+        ctx.trace_watches,
+        ctx.children_watches,
+        ctx.process_watches,
     )
     .await;
     // 视图帧与 thread 同生命周期:帧表按 thread_id 索引,不清理就永久驻留。
     // `thread/view/read` 有 `require_known_thread` 前置检查,故此处不影响
     // 正确性,只是不让已删会话的帧继续占内存。
-    state.view_frames.lock().await.remove(thread_id);
-    let live_cwds = state
+    ctx.view_frames.lock().await.remove(thread_id);
+    let live_cwds = ctx
         .threads
         .values()
         .map(|session| session.cwd.clone())
         .collect::<Vec<_>>();
-    detach_unused_runtimes(state.runtimes, &live_cwds);
+    detach_unused_runtimes(ctx.runtimes, &live_cwds);
     // 会话已删：成员表不能留悬空 id（spec「不变量 2」）。失败只记日志——
     // 会话删除本身已经成功，不该因为一次分组清理写失败而回滚。
     if let Some(cwd) = thread_store.root().parent().and_then(|p| p.parent())
@@ -450,7 +495,7 @@ pub(crate) async fn delete_thread_core(
     // 未 commit 的 staging 槽与进程级会话名额也被死 thread 白占。
     // `drop_thread` 只需内存与每条会话已记的 staging 路径，故这里
     // 拿不到 cwd 也无妨（已落盘的附件由上面 `remove_attachments` 收）。
-    state.uploads.drop_thread(thread_id);
+    ctx.uploads.drop_thread(thread_id);
     // 会话文件已摘除：按判定处置 worktree。删除失败只记日志，不阻断会话删除（D9）。
     // driver_project 已在进分支时留好——此处绝不能再 load（会话文件已不存在）。
     // 但失败这件事本身必须回报：用户刚被告知该 worktree 会被删掉，此刻会话
@@ -470,7 +515,7 @@ pub(crate) async fn delete_thread_core(
                 // 不再等下一次 `thread/listAll` 惰性清理。失败只记日志，
                 // 不影响会话删除成功态。
                 if crate::driver_worktree::is_driver_worktree(path)
-                    && let Err(e) = state.workspaces.remove(path)
+                    && let Err(e) = ctx.workspaces.remove(path)
                 {
                     eprintln!(
                         "[app-server] failed to prune removed worktree {} from workspace index: {e}",
@@ -493,7 +538,7 @@ pub(crate) async fn delete_thread_core(
     // 任何一个早返回(中断失败 / 删盘失败)都走不到这里,guard 随作用域
     // Drop 回滚,而 `live_side_parents` 也保持未动——否则父会话还在,
     // 后续 `side/open` 却会走冷路径读到过期的会话。
-    state.live_side_parents.map(|live| live.remove(thread_id));
+    ctx.live_side_parents.map(|live| live.remove(thread_id));
     side_guard.commit();
     Ok(DeleteOutcome::Deleted { worktree_failure })
 }
@@ -512,15 +557,15 @@ pub(crate) async fn delete_thread_core(
 ///
 /// 已处于冷态的同项目普通会话幂等返回 `Ok(false)`。
 pub(crate) async fn close_thread_runtime(
-    state: &mut AppState<'_>,
+    ctx: &mut ThreadLifecycleCtx<'_>,
     thread_id: &str,
     wait_timeout: std::time::Duration,
 ) -> Result<bool, String> {
-    if !state.threads.contains_key(thread_id) {
+    if !ctx.threads.contains_key(thread_id) {
         // 冷会话:没有运行态可释放,幂等成功。磁盘 meta/jsonl 原样保留。
         return Ok(false);
     }
-    let was_busy = state.threads.get(thread_id).is_some_and(|session| {
+    let was_busy = ctx.threads.get(thread_id).is_some_and(|session| {
         let status = *session
             .status
             .lock()
@@ -529,7 +574,7 @@ pub(crate) async fn close_thread_runtime(
     });
     let paused_writer = match tokio::time::timeout(
         wait_timeout,
-        interrupt_and_wait_for_persist(state.threads, state.turn_rx, thread_id),
+        interrupt_and_wait_for_persist(ctx.threads, ctx.turn_rx, thread_id),
     )
     .await
     {
@@ -546,9 +591,9 @@ pub(crate) async fn close_thread_runtime(
     if let Some(paused) = paused_writer {
         paused.stop();
     }
-    state.threads.remove(thread_id);
-    state.pending_activation.remove(thread_id);
-    if let Some(root) = state
+    ctx.threads.remove(thread_id);
+    ctx.pending_activation.remove(thread_id);
+    if let Some(root) = ctx
         .thread_roots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -558,17 +603,17 @@ pub(crate) async fn close_thread_runtime(
     }
     stop_thread_watches(
         thread_id,
-        state.trace_watches,
-        state.children_watches,
-        state.process_watches,
+        ctx.trace_watches,
+        ctx.children_watches,
+        ctx.process_watches,
     )
     .await;
-    state.view_frames.lock().await.remove(thread_id);
-    let live_cwds = state
+    ctx.view_frames.lock().await.remove(thread_id);
+    let live_cwds = ctx
         .threads
         .values()
         .map(|session| session.cwd.clone())
         .collect::<Vec<_>>();
-    detach_unused_runtimes(state.runtimes, &live_cwds);
+    detach_unused_runtimes(ctx.runtimes, &live_cwds);
     Ok(was_busy)
 }
