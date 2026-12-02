@@ -28,8 +28,9 @@ export interface RemoteServerView {
   binary_version?: string | null;
 }
 
-/** 用户可编辑的字段。`id` 由宿主生成，`remote_arch` 由探测得出。 */
+/** 用户可编辑的字段。新增时 `id` 缺省（由宿主生成），编辑时带上原 `id` 以便原位更新。 */
 export interface RemoteServerDraft {
+  id?: string;
   label: string;
   host: string;
   port: string;
@@ -136,6 +137,7 @@ function draftPayload(draft: RemoteServerDraft): Record<string, unknown> {
     label: draft.label.trim(),
     host: draft.host.trim(),
   };
+  if (draft.id && draft.id.trim() !== "") payload.id = draft.id.trim();
   const port = Number.parseInt(draft.port.trim(), 10);
   if (Number.isFinite(port) && port > 0) payload.port = port;
   const version = draft.binary_version.trim();
@@ -354,6 +356,7 @@ export function RemoteSettings({
               onPickFrom={(path) => setFromPath(server.id, path)}
               onEdit={() =>
                 setDraft({
+                  id: server.id,
                   label: server.label,
                   host: server.host,
                   port: server.port == null ? "" : String(server.port),
@@ -368,11 +371,13 @@ export function RemoteSettings({
               onConnect={() =>
                 act("连接", async () => {
                   // fromPath 只在自动安装失败后才有值：路径 3 是兜底，
-                  // 不是常规路径（spec §2.4）。
+                  // 不是常规路径（spec §2.4）。连接成功后清掉它，避免下次重连
+                  // 仍重复上传。
                   await invoke("remote_connect", {
                     serverId: server.id,
                     fromPath: fromPaths[server.id] ?? null,
                   });
+                  setFromPath(server.id, null);
                 })
               }
               onDisconnect={() =>

@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanup,
   fireEvent,
@@ -7,6 +7,11 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+
+const mockOpenDialog = vi.hoisted(() => vi.fn<() => Promise<string | null>>());
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: mockOpenDialog,
+}));
 import {
   RemoteSettings,
   type RemoteInvoke,
@@ -297,5 +302,81 @@ describe("RemoteSettings", () => {
       "textContent",
       expect.stringContaining("bad server id"),
     );
+  });
+
+  it("preserves server id when editing an existing server", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        servers: [
+          {
+            id: "build-box",
+            label: "构建机",
+            host: "dev@build-box",
+            port: 2222,
+          },
+        ],
+      },
+      remote_status: { slots: {} },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText(/显示名/), {
+      target: { value: "新构建机" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_upsert")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_upsert")?.args).toEqual({
+      server: {
+        id: "build-box",
+        label: "新构建机",
+        host: "dev@build-box",
+        port: 2222,
+      },
+    });
+  });
+
+  it("clears fallback fromPath after a successful connect", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        servers: [{ id: "build-box", label: "构建机", host: "dev@build-box" }],
+      },
+      remote_status: {
+        slots: {
+          "build-box": {
+            status: "disconnected",
+            lastError: "下载失败",
+          },
+        },
+      },
+    });
+    mockOpenDialog.mockResolvedValueOnce("/tmp/yi-agent");
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "手动上传二进制" }));
+    await screen.findByText(/将上传 \/tmp\/yi-agent/);
+    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    await waitFor(() =>
+      expect(calls.filter((c) => c.command === "remote_connect").length).toBe(1),
+    );
+    expect(calls.find((c) => c.command === "remote_connect")?.args).toEqual({
+      serverId: "build-box",
+      fromPath: "/tmp/yi-agent",
+    });
+
+    // 再次点击连接时，上次兜底路径应已被清掉，不再重复上传。
+    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    await waitFor(() =>
+      expect(calls.filter((c) => c.command === "remote_connect").length).toBe(2),
+    );
+    const second = calls.filter((c) => c.command === "remote_connect")[1];
+    expect(second.args).toEqual({
+      serverId: "build-box",
+      fromPath: null,
+    });
   });
 });

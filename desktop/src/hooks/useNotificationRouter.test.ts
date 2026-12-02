@@ -260,3 +260,78 @@ describe("列表结构变更的通知路由", () => {
     expect(refreshThreads).not.toHaveBeenCalled();
   });
 });
+
+describe("非活动槽位状态隔离", () => {
+  it("ignores status updates and exited cleanup of an inactive slot", () => {
+    const trace = createSubagentTraceController();
+    const setStatus = vi.fn();
+    const setListSynced = vi.fn();
+    const scheduleReconnect = vi.fn();
+    const forgetPushStatuses = vi.fn();
+    const dispose = vi.fn();
+    const warm = { current: new Set(["t-active"]) };
+    const toppedUp = { current: new Set(["t-active"]) };
+    let statusCb: ((s: { state: string; code?: number }) => void) | null = null;
+
+    const client = {
+      request: vi.fn().mockResolvedValue({}),
+      onNotification: () => () => {},
+      onApproval: () => () => {},
+      onStatus: (cb: (s: { state: string; code?: number }) => void) => {
+        statusCb = cb;
+        return () => {};
+      },
+      dispose,
+    };
+
+    const router = createNotificationRouter({
+      activeSlotRef: { current: LOCAL_SLOT },
+      sess: {
+        groupsRef: { current: [] },
+        pinnedRef: { current: [] },
+        currentIdRef: { current: "t-active" },
+        refreshThreads: vi.fn(),
+      } as never,
+      prefs: {
+        repairingRef: { current: false },
+        repairDismissedRef: { current: false },
+      } as never,
+      diff: {} as never,
+      proc: {} as never,
+      railStore: new SubagentRailStore(),
+      store: {
+        applyNotification: () => false,
+        forgetPushStatuses,
+      } as never,
+      subWindow: { current: {} } as never,
+      toppedUp,
+      warm,
+      setStatus,
+      setTagNames: () => {},
+      force: () => {},
+      markThreadRead: () => {},
+      schedulePersist: () => {},
+      setListSynced,
+      selectThread: async () => "unknown" as const,
+      notifySyncActivity: () => {},
+      disposed: false,
+      scheduleReconnect,
+      acceptSideNotification: () => {},
+      trace,
+      changeDetailTab: () => {},
+    });
+
+    router(client as unknown as RpcClient, "build-box");
+    statusCb!({ state: "exited" });
+
+    // 死掉的后台客户端本身必须 dispose，防止残留监听；但活动槽位的一切视图状态
+    // （状态栏、warm、toppedUp、pushStatuses、listSynced、重连器）都不得被污染。
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(setStatus).not.toHaveBeenCalled();
+    expect(setListSynced).not.toHaveBeenCalled();
+    expect(forgetPushStatuses).not.toHaveBeenCalled();
+    expect(scheduleReconnect).not.toHaveBeenCalled();
+    expect(warm.current.has("t-active")).toBe(true);
+    expect(toppedUp.current.has("t-active")).toBe(true);
+  });
+});

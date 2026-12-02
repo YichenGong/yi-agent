@@ -145,6 +145,12 @@ pub struct Sidecar {
     /// 与槽位句柄分开：句柄只回答「有没有子进程」，「进程起了但还没握手」与
     /// 「真的连上了」必须能区分。
     states: Mutex<HashMap<ProfileKey, SlotState>>,
+    /// 每个槽位当前活跃监督循环的代数（单调递增）。
+    ///
+    /// `spawn` 每次为同一槽位启动新的监督循环都会递增该值并杀掉旧进程；旧循环
+    /// 在每轮检查与子进程退出后核对自己的代数——若已过期则立刻静默退出，绝不
+    /// 动新循环的句柄或状态，避免重复点击「连接」造成双监督循环互踩或孤儿 ssh。
+    generations: Mutex<HashMap<ProfileKey, u64>>,
 
     /// 正在退出。
     ///
@@ -166,6 +172,7 @@ impl Sidecar {
             last_errors: Mutex::new(HashMap::new()),
             error_codes: Mutex::new(HashMap::new()),
             states: Mutex::new(HashMap::new()),
+            generations: Mutex::new(HashMap::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -285,6 +292,27 @@ impl Sidecar {
 }
 
 impl Sidecar {
+    /// 递增槽位的监督循环代数并返回新代数。
+    fn bump_generation(&self, key: &ProfileKey) -> u64 {
+        if let Ok(mut guard) = self.generations.lock() {
+            let entry = guard.entry(key.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        } else {
+            0
+        }
+    }
+
+    /// 校验给定的代数是否仍是该槽位当前的监督循环。
+    fn is_current_generation(&self, key: &ProfileKey, generation: u64) -> bool {
+        self.generations
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).copied())
+            .map(|current| current == generation)
+            .unwrap_or(false)
+    }
+
     /// 标记为「用户希望连着」。
     fn mark_desired(&self, key: &ProfileKey) {
         if let Ok(mut guard) = self.desired.lock() {
@@ -480,11 +508,22 @@ fn classify_exit(stderr_tail: &str) -> ExitVerdict {
 /// rather than spawned once — an unexpected exit is restarted with backoff and
 /// announced on `app-server://status` so the UI can reconnect.
 pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
+    // 同一槽位重新 spawn（例如重复点「连接」或安装后接管）时，递增代数并杀掉
+    // 旧子进程：旧监督循环醒来后看到代数过期会静默退出，不会覆盖新子进程句柄。
+    let my_gen = app.state::<Sidecar>().bump_generation(&key);
+    kill_sidecar(app, &key);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut consecutive_restarts: u32 = 0;
         loop {
             let state = app.state::<Sidecar>();
+            if !state.is_current_generation(&key, my_gen) {
+                eprintln!(
+                    "[{}] superseded by newer supervisor; stopping",
+                    key.as_str()
+                );
+                return;
+            }
             if !should_respawn(&state, &key) {
                 eprintln!("[{}] no longer desired; supervisor stops", key.as_str());
                 return;
@@ -506,6 +545,9 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                     // 为什么没连上」，进程已经在跑时答案是「没有」。
                     app.state::<Sidecar>().clear_error(&key);
                     while let Some(event) = rx.recv().await {
+                        if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                            return;
+                        }
                         match event {
                             CommandEvent::Stdout(bytes) => {
                                 if forward_stdout(&app, &key, &bytes) {
@@ -531,6 +573,11 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                             }
                             _ => {}
                         }
+                    }
+                    // 若在等待期间已被新一轮 spawn 接管，绝不能 clear_child 或改状态，
+                    // 否则会把新监督循环刚建好的子进程句柄和 Connected 状态清掉。
+                    if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                        return;
                     }
                     // The event stream closed: the process is gone. Drop the
                     // stale handle so `rpc` reports "sidecar not running" rather
@@ -581,9 +628,15 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                     eprintln!("[{}] exited; restarting", key.as_str());
                 }
                 Err(e) => {
+                    if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                        return;
+                    }
                     eprintln!("[{}] spawn failed: {e}", key.as_str());
                     app.state::<Sidecar>().note_error(&key, e);
                 }
+            }
+            if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                return;
             }
             if !should_retry(&key, consecutive_restarts) {
                 let last = app.state::<Sidecar>().last_error(&key);
@@ -1265,13 +1318,24 @@ pub async fn remote_upsert(server: serde_json::Value) -> Result<serde_json::Valu
         .map(|existing| existing.id.clone())
         .collect();
 
-    let validated = crate::remote::rpc::validate_server_payload(&server, &existing_ids)?;
+    let mut validated = crate::remote::rpc::validate_server_payload(&server, &existing_ids)?;
     match config
         .servers
         .iter()
         .position(|existing| existing.id == validated.id)
     {
-        Some(index) => config.servers[index] = validated.clone(),
+        Some(index) => {
+            // 编辑同一台服务器（host 与 port 未变）且表单未显式覆盖 remote_arch 时，
+            // 保留已探测到的架构，避免改个显示名或版本号后丢失缓存的 remote_arch。
+            let existing = &config.servers[index];
+            if validated.remote_arch.is_none()
+                && existing.host == validated.host
+                && existing.port == validated.port
+            {
+                validated.remote_arch = existing.remote_arch.clone();
+            }
+            config.servers[index] = validated.clone();
+        }
         None => config.servers.push(validated.clone()),
     }
     crate::remote::config::save(&path, &config).map_err(|error| error.to_string())?;
@@ -2446,5 +2510,27 @@ mod tests {
         let home = Path::new("/Users/example");
         assert_eq!(sidecar_cwd_from(None, Some(home)), Some(home.to_path_buf()));
         assert_eq!(sidecar_cwd_from(None, None), None);
+    }
+
+    /// 重复 spawn 同一槽位时，代数单调递增并令旧监督循环立即失效；不同槽位互不干扰。
+    #[test]
+    fn bumping_generation_invalidates_previous_supervisor_only_for_that_slot() {
+        let state = Sidecar::new();
+        let a = ProfileKey::Remote("box-a".into());
+        let b = ProfileKey::Remote("box-b".into());
+
+        let gen_a1 = state.bump_generation(&a);
+        let gen_b1 = state.bump_generation(&b);
+        assert!(state.is_current_generation(&a, gen_a1));
+        assert!(state.is_current_generation(&b, gen_b1));
+
+        let gen_a2 = state.bump_generation(&a);
+        assert_ne!(gen_a1, gen_a2);
+        assert!(!state.is_current_generation(&a, gen_a1));
+        assert!(state.is_current_generation(&a, gen_a2));
+        assert!(
+            state.is_current_generation(&b, gen_b1),
+            "bumping slot a must not invalidate slot b"
+        );
     }
 }

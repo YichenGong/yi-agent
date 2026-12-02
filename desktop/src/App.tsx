@@ -389,6 +389,12 @@ export default function App() {
     Record<Slot, ApprovalRequest_[]>
   >({});
   /**
+   * 后台待审批队列的 live 影子。`switchSlot` 跨多个 `await` 后再弹出队首时，
+   * 绝不能读闭包快照——否则 `await` 期间新到的审批会被旧快照覆盖丢失。
+   */
+  const pendingApprovalsRef = useRef<Record<Slot, ApprovalRequest_[]>>({});
+  pendingApprovalsRef.current = pendingApprovalsBySlot;
+  /**
    * 环境切换器的数据源：`remote_list` 的服务器清单与 `remote_status` 的状态。
    *
    * 只在远端闸门开着时加载；闸门关着时两者都为空，切换器整块不渲染（本地会话的
@@ -4889,21 +4895,28 @@ export default function App() {
       if (target === LOCAL_SLOT) setRemoteNeedsModels(false);
 
       // 7) 目标槽位若有后台审批，切过来后把队首弹出来。先移除再 `setApproval`：
-      //    留在队列里会让切换器一直亮红点。
-      const queued = pendingApprovalsBySlot[target];
-      if (queued && queued.length > 0) {
-        const [head, ...rest] = queued;
+      //    留在队列里会让切换器一直亮红点。从 live ref + 函数式 updater 取队首，
+      //    避免 `await` 期间新入队的审批被旧闭包快照覆盖丢失。
+      let popped: ApprovalRequest_ | null = null;
+      const latestQueue = pendingApprovalsRef.current[target];
+      if (latestQueue && latestQueue.length > 0) {
+        popped = latestQueue[0];
+        const poppedId = popped.id;
         setPendingApprovalsBySlot((prev) => {
+          const cur = prev[target];
+          if (!cur || cur.length === 0) return prev;
+          const rest = cur.filter((item) => item.id !== poppedId);
           const next = { ...prev };
           if (rest.length > 0) next[target] = rest;
           else delete next[target];
+          pendingApprovalsRef.current = next;
           return next;
         });
-        store.setApproval(head);
+        store.setApproval(popped);
       }
       force((v) => v + 1);
     },
-    [diff, pendingApprovalsBySlot, sess, store],
+    [diff, sess, store],
   );
   /**
    * 切换器红点要的是「条数」，而队列存的是「请求」。派生在这里，不在渲染处
@@ -5892,6 +5905,8 @@ export default function App() {
         // 模型 Tab 同样走当前 transport（桌面 stdio = Admin），能调 model/*。
         // 用稳定的 `modelCall`（见上），别在这里内联箭头。
         modelCall={modelCall}
+        // 远端槽位下告诉「模型」Tab 当前读写的是哪台服务器的 models.json。
+        modelsTargetServer={activeRemoteEnvironment}
         // 技能三层根同样按项目解析（`<项目>/.yi-agent/skills`），候选与默认值直接
         // 复用同一份项目列表——两者指的都是「项目目录下的 .yi-agent」，来源分叉会让
         // 用户在两个面板里看到不同的项目列表。

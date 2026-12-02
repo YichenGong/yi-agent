@@ -174,7 +174,8 @@ pub fn install_for_server(
                 &server.host,
                 server.port,
                 &format!(
-                    "mkdir -p {install_dir} && chmod +x {tmp} && mv -f {tmp} {binary}",
+                    "trap 'rm -f {tmp}' EXIT; \
+                     mkdir -p {install_dir} && chmod +x {tmp} && mv -f {tmp} {binary}",
                     tmp = sh_quote(&remote_tmp),
                 ),
             )?;
@@ -200,9 +201,10 @@ pub fn install_for_server(
                 &server.host,
                 server.port,
                 &format!(
-                    "mkdir -p {install_dir} && mkdir -p {stage} && \
+                    "trap 'rm -rf {tar} {stage}' EXIT; \
+                     mkdir -p {install_dir} && mkdir -p {stage} && \
                      tar -xzf {tar} -C {stage} && chmod +x {stage}/yi-agent && \
-                     mv -f {stage}/yi-agent {binary} && rm -rf {tar} {stage}",
+                     mv -f {stage}/yi-agent {binary}",
                     stage = sh_quote(&remote_stage),
                     tar = sh_quote(&remote_tar),
                 ),

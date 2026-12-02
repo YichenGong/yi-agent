@@ -11,7 +11,10 @@ import {
   defaultHostInvoke,
   type RemoteInvoke,
 } from "../RemoteSettings";
-import { SettingsModelsTab } from "./SettingsModelsTab";
+import {
+  SettingsModelsTab,
+  type ModelsTargetServer,
+} from "./SettingsModelsTab";
 import { SettingsSkillsTab } from "./SettingsSkillsTab";
 import { SettingsMcpTab } from "./SettingsMcpTab";
 import { SettingsWebSearchTab } from "./SettingsWebSearchTab";
@@ -63,6 +66,7 @@ export function SettingsDialog({
   hostInvoke,
   onSwitchSlot,
   modelCall,
+  modelsTargetServer,
   skillsCall,
   skillsProjects,
   skillsDefaultProject,
@@ -137,6 +141,8 @@ export function SettingsDialog({
   onSwitchSlot?: (slot: string) => void;
   /** 「模型」Tab 的宿主 RPC 接缝（model/list、model/upsert、...）。 */
   modelCall?: (method: string, params: unknown) => Promise<unknown>;
+  /** 非空时「模型」Tab 显示远端横幅，标明当前读写的是该服务器的 models.json。 */
+  modelsTargetServer?: ModelsTargetServer | null;
   /** 「技能」Tab 的宿主 RPC 接缝（skill/list、skill/read）。 */
   skillsCall?: SkillsCall;
   /** 「技能」Tab 可选的配置项目（绝对路径）。 */
@@ -431,7 +437,11 @@ export function SettingsDialog({
                 />
               </div>
             ) : active === "models" ? (
-              <SettingsModelsTab call={modelCall} isMobile={isMobile} />
+              <SettingsModelsTab
+                call={modelCall}
+                isMobile={isMobile}
+                targetServer={modelsTargetServer}
+              />
             ) : active === "skills" ? (
               <SettingsSkillsTab
                 call={skillsCall}
