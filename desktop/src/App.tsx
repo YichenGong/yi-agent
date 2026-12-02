@@ -3230,8 +3230,8 @@ export default function App() {
       // 只有本轮仍是最新时才宣布就绪（`handshakeEpochFor` 已保证是新一轮）。
       if (handshakeEpoch.current.get(client) === epoch) {
         // 自愈重握手同样要刷新旁支能力位（与常规握手同口径）：app-server 换进程
-        // 后 `side_conversation` 可能已经变了，不刷新的话手机/桌面会拿着旧答案
-        // 继续误报「不支持」或把 `/side` 发给一个已经不认它的宿主。
+        // 后 `capabilities.side_conversation_v2` 可能已经变了（例如跨版本切换），不刷
+        // 新的话手机/桌面会拿着旧答案继续误报「不支持」或把 `/side` 发给旧宿主。
         const scope = isRemoteClient()
           ? (storedRemoteConfig(localStorage)?.scope ?? "control")
           : "admin";

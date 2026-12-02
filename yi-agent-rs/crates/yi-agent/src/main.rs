@@ -3198,7 +3198,6 @@ fn run_tui_agent(
         let side_publisher = Some(publisher);
         let side_runtime = crate::tui::app::SideRuntime::new(handles.commands, handles.events);
 
-
         // resume/fork 带进来的提示词：预置进输入队列，driver 一启动就会
         // 把它当成第一条 prompt。容量 16 且尚未消费任何一条，try_send 不会失败。
         if let Some(text) = startup_prompt {

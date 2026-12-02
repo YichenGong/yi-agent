@@ -1594,8 +1594,6 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     // resume 带回来的会话初始状态。测试包装器与全新会话传 default。
     session_seed: TuiSessionSeed,
 ) -> std::io::Result<usize> {
-    // 能力判定必须在拆通道**之前**:`channels.side.is_some()` 是唯一判据,
-    // 拆开之后只剩 `Option`,各处很容易把「通道还在」当成「能力还在」。
     let SideRuntime {
         commands: side_commands,
         events: mut side_events,
