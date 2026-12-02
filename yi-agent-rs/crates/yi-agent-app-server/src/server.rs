@@ -369,6 +369,10 @@ pub(crate) struct RuntimeAttachments {
     /// `select!` 分支消费它。与 `theme`/`git_diff` 同样的注入理由——测试要在
     /// 主循环之外拿到**同一个**实例投递,自造一份会投进没人听的通道。
     pub(crate) lead_inbox: crate::lead::LeadInbox,
+    /// 组长动作信箱:组长经四个编排工具(`lead_create_thread` 等)投递的动作进这里,
+    /// 由主循环执行——`threads`/磁盘只能由主循环串行操作。与 `lead_inbox` 同样的
+    /// 注入理由:测试要能观察主循环是否被请求,工具侧只需要一个 clone。
+    pub(crate) lead_action_inbox: crate::lead::LeadActionInbox,
 }
 
 /// Installs the resident watchman (macOS LaunchAgent) for `exe` under `home`;

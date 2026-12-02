@@ -143,6 +143,7 @@ where
         watchman_uninstall,
         watchman_home,
         lead_inbox,
+        lead_action_inbox,
         // 活跃父来源表:注入优先(测试可观察),否则本函数自建。
         live_side_parents,
         // 旁支桥接:注入优先(测试),否则本函数自建(生产)。
@@ -346,6 +347,13 @@ where
     // 到 `tokio::spawn` 需要 `'static` 或共享可变状态,两者都会拆掉「一个主循环
     // 串行拥有 threads」这条前提(与通用会话驱动器同一约束)。
     let mut lead_rx = lead_inbox.subscribe();
+    // 组长动作信箱的消费端:四个编排工具经 `LeadActionInbox::send_and_wait` 投递,
+    // 主循环在这里串行执行(改动 `threads`/磁盘)。接收端只能取一次。
+    let mut lead_action_rx = lead_action_inbox.take_receiver();
+    // 「连续自动双向交互」计数表:普通会话的 `ask_lead` 与组长的 `lead_send_message`
+    // 共用同一张,主循环独占。
+    #[allow(unused_mut)]
+    let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
 
     // 电源三参数的唯一来源。三个值必须来自**同一份**设置快照：拆成三次读取时，
     // 主循环可能读到「新开关 + 旧宽限」，那一拍策略输入从未真实存在过。live 宿主
@@ -975,6 +983,28 @@ where
                         project.display()
                     );
                 }
+            }
+            // 组长动作:由编排工具(lead_create_thread 等)投放,主循环串行执行。
+            // `lead_action_rx` 为 `None`(接收端已被取走或未接)时该分支 `pending`,
+            // 不消耗 CPU。
+            Some(req) = async {
+                match lead_action_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // 实时门控:与 `ask_lead` 同一判定,运行期关掉开关后旧会话也不能
+                // 再让组长动手。
+                if !crate::lead_gate::is_lead_agent_enabled(Some(&lead_gate)) {
+                    let _ = req
+                        .reply
+                        .send(Err("lead_agent 开关已关闭，操作已拒绝。".to_string()));
+                    continue;
+                }
+                // 各动作的真实处理在 R2/R3 填充;此处占位,保持 `select!` 分支形状。
+                let _ = req
+                    .reply
+                    .send(Err("lead action handler not yet wired".to_string()));
             }
             envelope = lead_rx.recv() => {
                 let Ok(envelope) = envelope else { continue };

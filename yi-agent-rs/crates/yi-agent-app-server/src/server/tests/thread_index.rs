@@ -609,6 +609,7 @@ async fn eof_exits_gracefully() {
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
+            lead_action_inbox: crate::lead::LeadActionInbox::new(),
         },
         build_test_agent,
     ));
@@ -697,6 +698,7 @@ async fn oversized_frame_returns_err() {
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
+            lead_action_inbox: crate::lead::LeadActionInbox::new(),
         },
         build_test_agent,
     ));

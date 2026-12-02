@@ -1400,6 +1400,7 @@ impl Harness {
                 // sender):测试经 `lead_inbox` 直接投递的消息必须被主循环
                 // 收到,自造第二份会投进没人听的通道。
                 lead_inbox: lead_inbox.clone(),
+                lead_action_inbox: crate::lead::LeadActionInbox::new(),
             },
             build,
             scope,
@@ -2979,6 +2980,7 @@ impl MergedHarness {
                 watchman_home: PathBuf::new(),
                 // 测试注入:同上,不拉起真实 daemon。
                 lead_inbox: crate::lead::LeadInbox::new(),
+                lead_action_inbox: crate::lead::LeadActionInbox::new(),
             },
             build_test_agent,
             Scope::Admin,

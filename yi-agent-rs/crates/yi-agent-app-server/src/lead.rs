@@ -96,6 +96,125 @@ impl Default for LeadInbox {
     }
 }
 
+/// 一次组长动作的等待上限。主循环是唯一执行者,超时上限保护的是**调用侧**
+/// (`ask_lead` / 四个编排工具)不会因为主循环卡住而永久悬挂。
+pub const LEAD_ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 组长可对本项目的普通会话执行的编排动作。
+///
+/// 变体与 wire 上的四个工具一一对应(`lead_create_thread` / `lead_close_thread` /
+/// `lead_delete_thread` / `lead_send_message`)。动作**不在**工具里执行:工具只把
+/// 请求投放进 [`LeadActionInbox`],真正动 `threads` / 磁盘的是主循环——那正是
+/// 「一个主循环串行拥有 `threads`」这条前提的要求。
+#[derive(Debug)]
+pub enum LeadActionKind {
+    CreateThread {
+        title: Option<String>,
+        initial_message: Option<String>,
+    },
+    CloseThread {
+        thread_id: String,
+    },
+    DeleteThread {
+        thread_id: String,
+    },
+    SendMessage {
+        thread_id: String,
+        message: String,
+    },
+}
+
+/// 一条投给主循环的组长动作请求。
+///
+/// `project_key` 在工具侧就算好并随请求携带:主循环收到后据此定位该项目的根与
+/// 组长,不必从 thread id 反推。`reply` 是回执通道,主循环处理完(成功或失败)后
+/// 必须回包——否则调用侧只能等到超时。
+pub struct LeadActionRequest {
+    pub project_key: String,
+    pub from_lead_thread_id: String,
+    pub kind: LeadActionKind,
+    pub reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+
+/// 每进程一份的组长动作信箱。
+///
+/// 用 `mpsc` 而非 `broadcast`:每条请求都带一个一次性的 `reply` 回执通道,只有
+/// 一个消费者(主循环)能兑现它;`broadcast` 会把同一条请求发给所有订阅者,回执
+/// 端无从归属。接收端放在 `Arc<StdMutex<Option<..>>>` 里,使 [`new`](Self::new)
+/// 保持零参数、[`take_receiver`](Self::take_receiver) 幂等地把接收端交给主循环
+/// ——既有夹具(clone 一份进 `serve`、原件留在测试侧)零改动。
+#[derive(Clone)]
+pub struct LeadActionInbox {
+    tx: tokio::sync::mpsc::Sender<LeadActionRequest>,
+    rx: std::sync::Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<LeadActionRequest>>>>,
+}
+
+impl LeadActionInbox {
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        Self {
+            tx,
+            rx: std::sync::Arc::new(std::sync::Mutex::new(Some(rx))),
+        }
+    }
+
+    /// 取出接收端(只能取一次)。主循环在 `serve()` 里调用。
+    pub fn take_receiver(&self) -> Option<tokio::sync::mpsc::Receiver<LeadActionRequest>> {
+        self.rx.lock().ok()?.take()
+    }
+
+    /// 投递一条动作并等回执,使用默认超时。
+    pub async fn send_and_wait(
+        &self,
+        project_key: String,
+        from_lead_thread_id: String,
+        kind: LeadActionKind,
+    ) -> Result<String, String> {
+        self.send_and_wait_with_timeout(project_key, from_lead_thread_id, kind, LEAD_ACTION_TIMEOUT)
+            .await
+    }
+
+    /// 投递一条动作并等回执,超时可自定义(单测用它避免等满 15 秒)。
+    ///
+    /// 投递使用 `try_send`:工具跑在会话的 turn 里,而主循环是唯一消费端,
+    /// 在满队列上 `await` 会把调用方钉住。队列满即返回明确错误。
+    pub async fn send_and_wait_with_timeout(
+        &self,
+        project_key: String,
+        from_lead_thread_id: String,
+        kind: LeadActionKind,
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let req = LeadActionRequest {
+            project_key,
+            from_lead_thread_id,
+            kind,
+            reply: reply_tx,
+        };
+        match self.tx.try_send(req) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                return Err("组长动作队列已满，请稍后重试。".to_string());
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return Err("组长动作通道未连接（服务已关闭）。".to_string());
+            }
+        }
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("组长动作执行中断，未收到主循环回执。".to_string()),
+            Err(_) => Err("组长动作执行超时（超过 15 秒未收到回执）。".to_string()),
+        }
+    }
+}
+
+impl Default for LeadActionInbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 生成项目组长固定标题：优先使用项目 cwd 的最后一级目录名。
 pub(crate) fn lead_title_for_cwd(cwd: &Path) -> String {
     cwd.file_name()
@@ -324,6 +443,65 @@ mod tests {
         assert!(
             format!("{result:?}").contains("已投递") || format!("{result:?}").contains("delivered")
         );
+    }
+
+    /// 组长动作信箱的往返与错误语义:正常收到主循环回复;接收端 drop 后立即
+    /// 返回明确错误(不等满超时);超时返回超时错误。
+    #[tokio::test]
+    async fn lead_action_inbox_round_trip_and_closed_error() {
+        let inbox = LeadActionInbox::new();
+        let mut rx = inbox
+            .take_receiver()
+            .expect("the receiver is handed out once");
+        // 模拟主循环:取走请求并回执。与真实主循环同一形状(收到即回包)。
+        let handle = tokio::spawn(async move {
+            let req = rx.recv().await.expect("one request");
+            assert_eq!(req.project_key, "proj-A");
+            assert_eq!(req.from_lead_thread_id, "lead-1");
+            let _ = req.reply.send(Ok("handled".to_string()));
+        });
+        let reply = inbox
+            .send_and_wait(
+                "proj-A".into(),
+                "lead-1".into(),
+                LeadActionKind::CloseThread {
+                    thread_id: "t1".into(),
+                },
+            )
+            .await;
+        assert_eq!(reply.as_deref(), Ok("handled"));
+        handle.await.expect("the fake main loop must not panic");
+
+        // 接收端 drop ⇒ `try_send` 立即报 Closed,不进入超时等待。
+        let closed = LeadActionInbox::new();
+        drop(closed.take_receiver());
+        let err = closed
+            .send_and_wait(
+                "proj-A".into(),
+                "lead-1".into(),
+                LeadActionKind::CloseThread {
+                    thread_id: "t1".into(),
+                },
+            )
+            .await
+            .expect_err("a closed inbox must fail, not hang");
+        assert!(err.contains("通道未连接"), "got {err}");
+
+        // 接收端在但无人兑现回执 ⇒ 短超时后返回超时错误。
+        let hanging = LeadActionInbox::new();
+        let _rx = hanging.take_receiver().expect("receiver");
+        let err = hanging
+            .send_and_wait_with_timeout(
+                "proj-A".into(),
+                "lead-1".into(),
+                LeadActionKind::CloseThread {
+                    thread_id: "t1".into(),
+                },
+                std::time::Duration::from_millis(20),
+            )
+            .await
+            .expect_err("an unanswered request must time out");
+        assert!(err.contains("超时"), "got {err}");
     }
 
     /// 工具必须声明为只读(它不改工作区),否则沙箱读数会误导权限层。
