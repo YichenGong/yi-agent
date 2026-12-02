@@ -2961,15 +2961,6 @@ fn side_source_snapshot_with_session(
     }
 }
 
-/// TUI 判读旁支是否启用的实时入口。
-///
-/// 不冻结启动值:用户在设置里打开/关闭开关后,再敲一次 `/side` 就应看到结果。
-/// 关掉开关时 TUI 只需提示「未启用」,不需要拆掉已经建好的发布器/调度任务——
-/// 它们零磁盘副作用,且便宜的常驻正让动态开关成为可能。
-fn side_enabled_check() -> bool {
-    yi_agent_flags::is_enabled(yi_agent_flags::registry::SIDE_CONVERSATION_FLAG)
-}
-
 /// Run the ratatui TUI. Sets up channels, spawns agent driver task, calls run_tui.
 #[allow(clippy::too_many_arguments)]
 fn run_tui_agent(
@@ -3205,9 +3196,7 @@ fn run_tui_agent(
         let side_commands_tx_for_tui_exit = handles.commands.clone();
         let side_driver_join_for_exit = handles.join;
         let side_publisher = Some(publisher);
-        let side_runtime = crate::tui::app::SideRuntime::new(handles.commands, handles.events)
-            .with_live_enabled(side_enabled_check);
-
+        let side_runtime = crate::tui::app::SideRuntime::new(handles.commands, handles.events);
 
         // resume/fork 带进来的提示词：预置进输入队列，driver 一启动就会
         // 把它当成第一条 prompt。容量 16 且尚未消费任何一条，try_send 不会失败。

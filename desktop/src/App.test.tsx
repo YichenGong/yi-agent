@@ -116,9 +116,6 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     sideTurnStartError: null as { code: number; message: string } | null,
     // `side/turnStart` 返回的 turn id。
     sideTurnId: "side-turn-1",
-    // `flags/list` 里 `side_conversation` 的值。默认**开**：既有的旁支用例
-    // 假定能力可用；「关掉开关」的用例显式把它设成 false。
-    sideConversationFlagEnabled: true,
     // `ui/settings/read` 里 `dynamic_island_enabled` 的值。默认**关**：既有用例
     // 都不该因为多了一个浮窗上报而多出没预期的 invoke 调用。灵动岛已从实验开关
     // 毕业成 preferences 里的普通偏好，故不再由 `flags/list` 承载。
@@ -413,13 +410,6 @@ vi.mock("./lib/rpc", () => ({
               expires_on: "2027-01-31",
               source: state.leadFlagEnabled ? "file" : "default",
             },
-            {
-              name: "side_conversation",
-              summary: "旁问",
-              enabled: state.sideConversationFlagEnabled,
-              expires_on: "2027-06-30",
-              source: state.sideConversationFlagEnabled ? "file" : "default",
-            },
           ],
         };
       }
@@ -428,7 +418,6 @@ vi.mock("./lib/rpc", () => ({
         // 否则"设置页拨完开关，界面要跟着变"这条路径根本测不出来。
         const { name, enabled } = params as { name: string; enabled: boolean };
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
-        if (name === "side_conversation") state.sideConversationFlagEnabled = enabled;
         return { name, enabled };
       }
       if (method === "thread/lead") {
@@ -610,9 +599,6 @@ beforeEach(() => {
   state.sideOpenError = null;
   state.sideTurnStartError = null;
   state.sideTurnId = "side-turn-1";
-  // 实验开关也是逐用例的：有两条用例会把它拨关（本机/远端各一条），不复位
-  // 会让后面的用例根本没进旁支——表现为「Send 按钮还在」这种看似 UI 的失败。
-  state.sideConversationFlagEnabled = true;
   state.islandEnabledPreference = false;
   state.pingAnswers = ["hang"];
   state.connectionCount = 0;
@@ -8561,168 +8547,11 @@ describe("App 旁支视图", () => {
   });
 
   /**
-   * 关掉实验开关时，本地旁支必须一起消失，并发出 `side/close`（spec §6.1）。
-   * 宿主那边的 `close_all` 由 app-server 测试覆盖；这条钉住「拨完开关界面跟着变」。
-   */
-  it("closes the local side when the flag is turned off", async () => {
-    await readyWithSide();
-    await command("/btw why is it slow");
-    await waitFor(() => expect(methods()).toContain("side/open"));
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
-    reset();
-
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    const checkbox = (await screen.findByRole("checkbox", {
-      name: "side_conversation 开关",
-    })) as HTMLInputElement;
-    expect(checkbox.checked).toBe(true);
-    fireEvent.click(checkbox);
-
-    await waitFor(() => expect(methods()).toContain("flags/set"));
-    // 视图回到主会话，返回条与旁支标识一起消失。
-    await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
-    expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
-    // 本地槽位：退出即销毁，发一条 `side/close`。
-    await waitFor(() => expect(methods()).toContain("side/close"));
-  });
-
-  /**
-   * 初始关闭开关（握手拿到 `side_conversation_v2` 缺失/false），在设置页打开后
-   * 无需重启或重连，立刻可 `/side` 发起旁问。
-   */
-  it("enables /side immediately after turning side_conversation on in settings", async () => {
-    state.sideSupported = false;
-    state.sideConversationFlagEnabled = false;
-    render(<App />);
-    await waitFor(() =>
-      expect(
-        clients[0].requests.some(
-          (r) => r.method === "thread/resume" || r.method === "thread/readItems",
-        ),
-      ).toBe(true),
-    );
-    reset();
-
-    // 开启前被策略层拦截，且不发 `side/open`。
-    await command("/side");
-    expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
-    expect(methods()).not.toContain("side/open");
-
-    // 打开设置 → 实验功能 → 勾选 `side_conversation` 开关。
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    const checkbox = (await screen.findByRole("checkbox", {
-      name: "side_conversation 开关",
-    })) as HTMLInputElement;
-    expect(checkbox.checked).toBe(false);
-    fireEvent.click(checkbox);
-    await waitFor(() => expect(methods()).toContain("flags/set"));
-    await waitFor(() => expect(checkbox.checked).toBe(true));
-
-    // 关掉设置弹窗，不重连直接敲 `/side`，应立即发起 `side/open` 并进入旁问。
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    reset();
-    await command("/side");
-    await waitFor(() => expect(methods()).toContain("side/open"));
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
-  });
-
-  /**
-   * 关掉开关后，不仅当前旁问要退出，后续再次敲 `/side` 也必须在策略层被拦下
-   * 并提示「当前宿主不支持旁问」，而不是继续发出注定 `-32601` 的 `side/open`。
-   */
-  it("blocks subsequent /side at the policy layer after turning side_conversation off", async () => {
-    await readyWithSide();
-    reset();
-
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    const checkbox = (await screen.findByRole("checkbox", {
-      name: "side_conversation 开关",
-    })) as HTMLInputElement;
-    expect(checkbox.checked).toBe(true);
-    fireEvent.click(checkbox);
-    await waitFor(() => expect(methods()).toContain("flags/set"));
-    await waitFor(() => expect(checkbox.checked).toBe(false));
-
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    reset();
-    await command("/side");
-    expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
-    expect(methods()).not.toContain("side/open");
-  });
-
-  /**
-   * 能力位回灌必须以重读 `flags/list` 得到的权威值为准，而非 `flags/set` 入参。
-   * 即使 `flags/set` 传了 `enabled: true`，若宿主 `flags/list` 仍回 `enabled: false`，
-   * 前端必须维持不支持。
-   */
-  it("trusts authoritative flags/list over flags/set params when syncing side capability", async () => {
-    state.sideSupported = false;
-    state.sideConversationFlagEnabled = false;
-    // 桩掉 `flags/set` 使其不改 `state.sideConversationFlagEnabled`，模拟后端拒绝/硬闸。
-    state.dataSources["flags/set"] = (params: unknown) => params;
-    render(<App />);
-    await waitFor(() =>
-      expect(
-        clients[0].requests.some(
-          (r) => r.method === "thread/resume" || r.method === "thread/readItems",
-        ),
-      ).toBe(true),
-    );
-    reset();
-
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    const checkbox = (await screen.findByRole("checkbox", {
-      name: "side_conversation 开关",
-    })) as HTMLInputElement;
-    fireEvent.click(checkbox);
-    await waitFor(() => expect(methods()).toContain("flags/set"));
-    await waitFor(() => expect(methods()).toContain("flags/list"));
-
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    reset();
-    await command("/side");
-    expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
-    expect(methods()).not.toContain("side/open");
-  });
-
-  /**
-   * 反向验证权威值优先：原本已开启时，即使 `flags/set` 传了 `enabled: false`，
-   * 若宿主 `flags/list` 仍回 `enabled: true`，前端必须保持支持且不关闭能力。
-   */
-  it("keeps /side enabled when flags/set(false) is rejected and flags/list stays true", async () => {
-    await readyWithSide();
-    // 桩掉 `flags/set` 使其不改 `state.sideConversationFlagEnabled`（维持 true）。
-    state.dataSources["flags/set"] = (params: unknown) => params;
-    reset();
-
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    const checkbox = (await screen.findByRole("checkbox", {
-      name: "side_conversation 开关",
-    })) as HTMLInputElement;
-    expect(checkbox.checked).toBe(true);
-    fireEvent.click(checkbox);
-    await waitFor(() => expect(methods()).toContain("flags/set"));
-    await waitFor(() => expect(methods()).toContain("flags/list"));
-
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    reset();
-    await command("/side");
-    await waitFor(() => expect(methods()).toContain("side/open"));
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
-  });
-
-  /**
    * 经中继发生 `-32010` 自愈重握手时，服务端换进程后 `side_conversation_v2`
    * 可能已经改变；自愈路径必须用新 `initialize` 回包刷新旁问能力位。
    */
   it("refreshes side capability from initialize during -32010 recovery", async () => {
     state.sideSupported = false;
-    state.sideConversationFlagEnabled = false;
     render(<App />);
     await waitFor(() =>
       expect(
