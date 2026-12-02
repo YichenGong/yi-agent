@@ -10822,6 +10822,67 @@ describe("App remote stage2 paged history + lazy activation", () => {
       expect(screen.queryByRole("button", { name: "加载更早消息" })).toBeNull(),
     );
   });
+
+  it("轻量激活落在已被回收的会话上，不会把它标成 warm 而卡住下次补齐", async () => {
+    // 轻量激活只建运行环境、不回放历史（`skipHistory`）。若这次激活期间该会话的
+    // 正文被 LRU 回收掉，激活回包落地时正文仍是空的：此时若置 warm，下次切回就会
+    // 在 warm 早退处直接返回——既不预填缓存也不补读，屏上一直空着。
+    asRemote();
+    const ids = Array.from({ length: 10 }, (_, i) => `t${i + 1}`);
+    state.threads = ids.map((id) => ({
+      thread_id: id,
+      title: id,
+      permission_mode: "normal" as const,
+    }));
+    // 每条会话的尾部读都给自己的正文：切回时能凭正文指认补的是谁。
+    state.dataSources["thread/readItems"] = (params) => {
+      const id = (params as { threadId: string }).threadId;
+      return { items: [item(`body-${id}`, `body ${id}`)], hasOlder: false };
+    };
+    // 把 t1 的激活扣住：它必须在 t1 被回收**之后**才落地。
+    let releaseActivation: (() => void) | null = null;
+    state.dataSources["thread/resume"] = async (params) => {
+      const threadId = (params as { threadId: string }).threadId;
+      if (threadId !== "t1") return resumeOk(threadId);
+      await new Promise<void>((resolve) => { releaseActivation = resolve; });
+      return resumeOk(threadId);
+    };
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("body t1")).toBeTruthy());
+
+    // 在 t1 上发一条消息：`send()` 会先发 skipHistory 激活，然后把草稿等在那条
+    // resume 上（这里被扣住）。
+    typeMobile("pending activation");
+    clickSend();
+    await waitFor(() => expect(requests("thread/resume").length).toBe(1));
+
+    // 打开 t2..t10：每条都留下正文。订阅窗口只装 8 条，t1 被挤出窗口；
+    // 驻留正文超过预算 6，最旧的 t1 随之被回收（此刻它的激活仍在途）。
+    for (const id of ids.slice(1)) {
+      fireEvent.click(screen.getByText(id));
+      await waitFor(() => expect(screen.getByText(`body ${id}`)).toBeTruthy());
+    }
+
+    // 激活这时才落地。记下 t1 已有的读次数，之后必须看到新的一条补齐读。
+    if (!releaseActivation) throw new Error("t1 的激活没有被扣住");
+    (releaseActivation as () => void)();
+    await act(async () => { await Promise.resolve(); });
+
+    const readsForT1 = () =>
+      requests("thread/readItems")
+        .map((r) => r.params as { threadId: string; afterItemId?: string })
+        .filter((p) => p.threadId === "t1");
+    const before = readsForT1().length;
+
+    fireEvent.click(screen.getByText("t1"));
+
+    // 正文必须回来：缓存预填 + 一次完整尾部读（不带差量锚点）。
+    await waitFor(() => expect(screen.getByText("body t1")).toBeTruthy());
+    await waitFor(() => expect(readsForT1().length).toBeGreaterThan(before));
+    for (const p of readsForT1().slice(before)) {
+      expect(p.afterItemId).toBeUndefined();
+    }
+  });
 });
 
 /**
