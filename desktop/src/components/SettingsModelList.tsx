@@ -1,10 +1,19 @@
-import { looksMissingV1, type ModelEntryView } from "../lib/models";
+import {
+  looksMissingV1,
+  SUBAGENT_ROLE_META,
+  type ModelEntryView,
+  type SubagentRole,
+} from "../lib/models";
 import { supportedEffortsOf } from "../lib/modelPicker";
 
 export type SettingsModelListProps = {
   models: ModelEntryView[];
   defaultModel: string | null;
   subagentModel: string | null;
+  /**
+   * 角色 → 条目名的覆写表。缺省 = 老后端没发该字段，按「无覆写」渲染。
+   */
+  subagentRoleModels?: Partial<Record<SubagentRole, string>>;
   probing: ReadonlySet<string>;
   isMobile: boolean;
   onEdit: (entry: ModelEntryView) => void;
@@ -61,6 +70,7 @@ export function SettingsModelList({
   models,
   defaultModel,
   subagentModel,
+  subagentRoleModels,
   probing,
   isMobile,
   onEdit,
@@ -72,6 +82,10 @@ export function SettingsModelList({
       {models.map((entry) => {
         const isDefault = defaultModel === entry.name;
         const isSubagent = subagentModel === entry.name;
+        // 按规范顺序找出指向本条目的角色；顺序固定，扫读时角标位置才有意义。
+        const boundRoles = SUBAGENT_ROLE_META.filter(
+          (meta) => subagentRoleModels?.[meta.role] === entry.name,
+        );
         const missingV1 = looksMissingV1(entry.provider, entry.api_url);
         const isProbing = probing.has(entry.name);
 
@@ -106,6 +120,15 @@ export function SettingsModelList({
                     子代理
                   </span>
                 )}
+                {boundRoles.map((meta) => (
+                  <span
+                    key={meta.role}
+                    className="rounded border border-line bg-raised/60 px-1.5 py-0.5 text-[0.6875rem] leading-tight text-fg-muted"
+                    title={`${meta.label} 角色使用此模型：${meta.description}`}
+                  >
+                    {meta.label}
+                  </span>
+                ))}
                 {missingV1 && (
                   <span
                     className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[0.6875rem] leading-tight text-amber-400"

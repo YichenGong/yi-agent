@@ -651,3 +651,135 @@ describe("SettingsModelsTab phone layout", () => {
     expect(screen.queryByText(/不会复制本机密钥/)).toBeNull();
   });
 });
+
+describe("SettingsModelsTab per-role subagent models", () => {
+  /** 两个条目：A（默认）与 fast（可被角色引用），避免重复文本让查询有歧义。 */
+  function rolePayload(overrides: Partial<ModelList> = {}): ModelList {
+    return payload({
+      models: [ENTRY, { ...ENTRY, name: "fast", model: "m2" }],
+      ...overrides,
+    });
+  }
+
+  it("keeps the per-role section collapsed and says everything follows the subagent", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? rolePayload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    const toggle = screen.getByRole("button", { name: /按角色分配（高级）/ });
+    // 默认折叠：aria-expanded 为 false，4 个角色下拉都不渲染。
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    for (const label of ["Explore", "Plan", "Coding", "Review"]) {
+      expect(screen.queryByLabelText(label)).toBeNull();
+    }
+    // 无覆写时右侧副文案说明继承关系。
+    expect(screen.getByText("默认全部跟随子 agent")).toBeTruthy();
+  });
+
+  it("shows how many roles are overridden while collapsed", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? rolePayload({ subagent_role_models: { explore: "fast", review: "A" } })
+        : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    expect(screen.getByText("已覆写 2 项")).toBeTruthy();
+    expect(screen.queryByText("默认全部跟随子 agent")).toBeNull();
+    // 仍然折叠着，不该因为已有覆写就自动展开。
+    expect(screen.queryByLabelText("Explore")).toBeNull();
+  });
+
+  it("expands into four role selects showing the current bindings", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? rolePayload({ subagent_role_models: { explore: "fast", review: "A" } })
+        : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
+
+    const toggle = screen.getByRole("button", { name: /按角色分配（高级）/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    const explore = screen.getByLabelText("Explore") as HTMLSelectElement;
+    const plan = screen.getByLabelText("Plan") as HTMLSelectElement;
+    const coding = screen.getByLabelText("Coding") as HTMLSelectElement;
+    const review = screen.getByLabelText("Review") as HTMLSelectElement;
+
+    // 未覆写的角色停在「跟随子 agent 默认」（空串），已覆写的显示绑定条目。
+    expect(explore.value).toBe("fast");
+    expect(plan.value).toBe("");
+    expect(coding.value).toBe("");
+    expect(review.value).toBe("A");
+
+    // 首项固定是跟随子 agent 默认；id 与 spec 一致。
+    expect(explore.options[0].textContent).toBe("跟随子 agent 默认");
+    expect(explore.id).toBe("models-role-explore-select");
+    expect(plan.id).toBe("models-role-plan-select");
+    expect(coding.id).toBe("models-role-coding-select");
+    expect(review.id).toBe("models-role-review-select");
+  });
+
+  it("writes a role override and reloads the catalog", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? rolePayload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
+    fireEvent.change(screen.getByLabelText("Explore"), { target: { value: "fast" } });
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
+        role: "explore",
+        name: "fast",
+      }),
+    );
+    // 写后重读，与页面其它写入保持同一条规则。
+    await waitFor(() => expect(callsTo(call, "model/list").length).toBe(2));
+  });
+
+  it("clears a role override back to following the subagent default", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? rolePayload({ subagent_role_models: { explore: "fast" } })
+        : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
+    const explore = screen.getByLabelText("Explore") as HTMLSelectElement;
+    expect(explore.value).toBe("fast");
+
+    // 「跟随子 agent 默认」= 清除覆写（null）。
+    fireEvent.change(explore, { target: { value: "" } });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
+        role: "explore",
+        name: null,
+      }),
+    );
+  });
+
+  it("falls back to no overrides when an old backend omits subagent_role_models", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? { models: [ENTRY], default_model: "A", subagent_model: null, effective: null }
+        : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    expect(screen.getByText("默认全部跟随子 agent")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
+    expect((screen.getByLabelText("Explore") as HTMLSelectElement).value).toBe("");
+  });
+});
