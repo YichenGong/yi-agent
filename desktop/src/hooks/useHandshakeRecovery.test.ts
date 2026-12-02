@@ -208,7 +208,6 @@ function harness(
           },
         }
       : {}),
-    connectRemoteTargets: async () => {},
     scheduleReconnect: () => events.push("reconnect"),
     resetAttempt: () => events.push("resetAttempt"),
     buildResumeHints: () => ({}),

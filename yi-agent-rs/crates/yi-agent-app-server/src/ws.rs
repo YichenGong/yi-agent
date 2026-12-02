@@ -211,7 +211,6 @@ where
                     .join("preferences.json"),
                 resident_dir: resident_dir.clone(),
                 skills_home: crate::server::skills_home_dir(),
-                remote_dir: crate::server::instance_home_dir(),
                 live_side_parents: None,
                 side_bridge: None,
                 theme,
@@ -226,9 +225,6 @@ where
             serve_scopes,
             serve_initialized,
             // 纯 ws 路径无 stdio 读端,故无 EOF 观察者。
-            None,
-            // 纯 ws 入口没有 `--relay`:它是「别人连进来」的入口,不是中继客户
-            // 端。手机端清单里的 session 一律为 null,与事实相符。
             None,
             // 局域网直连地址:监听在非环回地址上（`--listen ws://0.0.0.0:<port>`）
             // 时通告,测试接缝的 `127.0.0.1:0` 恒为 `None`。

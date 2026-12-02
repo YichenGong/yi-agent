@@ -671,4 +671,26 @@ describe("SettingsDialog hides desktop-only runtime groups on the phone", () => 
     expect(await screen.findByRole("heading", { name: "Agent" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "终端通知" })).toBeNull();
   });
+
+  it("forwards modelsTargetServer to SettingsModelsTab when on a remote slot", async () => {
+    const modelCall = vi.fn(async (method: string) =>
+      method === "model/list"
+        ? { models: [], default_model: null, path: "/remote/.yi-agent/models.json" }
+        : { ok: true },
+    );
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        modelCall={modelCall}
+        modelsTargetServer={{ label: "构建机", host: "dev@build-box" }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "模型" }));
+    expect(
+      await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/),
+    ).toBeTruthy();
+  });
 });

@@ -314,10 +314,14 @@ function IslandRoot() {
   }, []);
 
   const open = useCallback(
-    (threadId: string) => {
-      // 失败必须吃掉：主窗口侧的校验会拒绝「已不在当前模型里的 id」，那是一个
+    (threadId: string, slot: string) => {
+      // 必须带上 `slot`：Rust 侧按 (slot, threadId) 校验快照，缺了就按
+      // "local" 兜底——远端环境那一行会被判为不存在，然后被这里的 `.catch`
+      // 静默吞掉，表现为「远端行点了没反应」。
+      //
+      // 失败仍然吃掉：主窗口侧的校验会拒绝「已不在当前模型里的 id」，那是一个
       // 正常的竞态（用户点得比新模型到达更快），不是要弹给用户的错误。
-      void invoke("island_open_thread", { threadId }).catch(() => {});
+      void invoke("island_open_thread", { threadId, slot }).catch(() => {});
       // 点完立刻收起：主窗口刚被前置，岛再挡在上面就正好糊住要看的内容
       // （设计文档 §4.1「点击行为」）。计时器一起清，避免 4 秒后又弹开。
       clearAllTimers();

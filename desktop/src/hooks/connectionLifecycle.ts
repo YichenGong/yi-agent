@@ -2,15 +2,8 @@ import { RpcClient, type RequestFn, type Transport } from "../lib/rpc";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ClientRegistry } from "../lib/clientRegistry";
 import { nextReconnectDelay } from "../lib/reconnect";
-import {
-  connectableTargets,
-  parseRelayTargets,
-  relayUrlForTarget,
-} from "../lib/relayTargets";
-import { storedRemoteConfig } from "../lib/remoteConfig";
-import { wsTransport } from "../wsTransport";
 import { formatError } from "../lib/errorMessage";
-import { parseSideCapability, type SideCapabilityRegistry } from "../lib/sideCapability";
+import type { SideCapabilityRegistry } from "../lib/sideCapability";
 import type { TraceConnection } from "../lib/subagentTraceSubscription";
 
 /**
@@ -98,8 +91,6 @@ export interface ConnectionLifecycle {
   /** 让 `clientRef` 指向当前活动槽位的客户端。切槽位/重连后都要调一次。 */
   syncActiveClient: () => void;
   connect: () => RpcClient;
-  /** 手机端：把 `remote/relayTargets` 里的每个可用项目各连一条。 */
-  connectRemoteTargets: (overLocal: RpcClient) => Promise<void>;
   reconnectNow: () => void;
   reconnectSlot: (slot: Slot) => void;
   scheduleReconnect: () => void;
@@ -160,7 +151,6 @@ export function createConnectionLifecycle(
     recoveryRef,
     handshake,
     wireClient,
-    sideCapability,
     onTraceConnection,
     serverBindingGeneration,
     nextTraceConnectionGeneration,
@@ -183,7 +173,7 @@ export function createConnectionLifecycle(
     // 同上：这一轮还没拿到列表，先按「未同步」处理（spec §4.5）。
     //
     // **只对活动槽位复位**：手机上每个远端项目各有一条连接（见
-    // `connectRemoteTargets`），若每条连接都复位，副项目建连会把「主项目的列表
+    // `reconnectSlot`），若每条连接都复位，副项目建连会把「主项目的列表
     // 已对账」这个结论抹掉——它的握手若一直失败，主项目就永久停在「未同步」，
     // 发送被永久拦住。这个布尔描述的是活动槽位手上那份列表。
     if (slot === activeSlotRef.current) setListSynced(false);
@@ -212,66 +202,6 @@ export function createConnectionLifecycle(
     const client = connectSlot(activeSlotRef.current);
     syncActiveClient();
     return client;
-  };
-
-  /**
-   * 手机端：把 `remote/relayTargets` 里的每个可用项目各连一条。
-   *
-   * 三条约束：
-   * - 只连 `available` 且带 `session` 的项。不可用 = 那台远端的进程还没握手；
-   *   `session` 为 null = 本设备是 `Observe` 域，凭据根本没发给它。
-   * - **单个失败不影响其它**：多连接的全部价值就在于此。某个 target 建连失败
-   *   只是它自己缺席，不抛、不回退、不删已建好的连接。
-   * - 已经在册的槽位**不重建**：握手里会跑多次（重连、切回前台），每次重建
-   *   都会掐掉一条正在用的连接，用户看到的是流式输出中断。
-   */
-  const connectRemoteTargets = async (overLocal: RpcClient) => {
-    let raw: unknown;
-    try {
-      raw = await overLocal.request("remote/relayTargets", {});
-    } catch {
-      // 旧宿主 / stable 上这个方法不存在（-32601）。手机不该因为对面版本老
-      // 就连本地会话都用不了，静默当「没有远端项目」。
-      return;
-    }
-    const targets = parseRelayTargets(raw);
-    const config = storedRemoteConfig(localStorage);
-    for (const target of connectableTargets(targets)) {
-      if (disposed()) return;
-      if (registryRef.current.get(target.profileId)) continue;
-      try {
-        const url = config
-          ? relayUrlForTarget(config.url, target.session)
-          : target.session;
-        if (!config) continue;
-        const next: RpcClient = new RpcClient(wsTransport(url, config.token), (r) =>
-          recoveryRef.current!(r, next, target.profileId),
-        );
-        onTraceConnection({
-          slot: target.profileId,
-          serverBindingGeneration: serverBindingGeneration(target.profileId),
-          connectionGeneration: nextTraceConnectionGeneration(),
-          client: next,
-        });
-        registryRef.current.put(target.profileId, next);
-        wireClient(next, target.profileId);
-        // 与主连接同样握手：不做 `initialize` 的话该连接上任何 `thread/*` 都
-        // 会得到 `-32010 not initialized`。
-        const initialized = await next.request<Record<string, unknown>>(
-          "initialize",
-          {},
-        );
-        // 旁路连接也要解析旁支能力（spec §7「包括旁路连接握手」）。漏了这一条，
-        // 手机上从「项目列表」切进某个远端项目时旁支入口永远不出现——而那条
-        // 连接其实完全支持。
-        const scope = storedRemoteConfig(localStorage)?.scope ?? "control";
-        sideCapability.set(next, parseSideCapability(initialized, scope));
-      } catch (e) {
-        // 只记这个项目：把它从注册表摘掉，避免留一条半死连接反复报错。
-        registryRef.current.remove(target.profileId);
-        console.warn(`remote project ${target.profileId} unavailable:`, e);
-      }
-    }
   };
 
   // 断开后的重连入口：清掉可能已在途的定时器，立刻建客户端重试。前台唤醒
@@ -409,7 +339,6 @@ export function createConnectionLifecycle(
     connectSlot,
     syncActiveClient,
     connect,
-    connectRemoteTargets,
     reconnectNow,
     reconnectSlot,
     scheduleReconnect,

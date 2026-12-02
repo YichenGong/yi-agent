@@ -125,6 +125,16 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 已建立的客户端个数。客户端按它取 `pingAnswers` 的下标，故「新连接」是否
     // 被探活可以精确到某一条连接，而不用依赖数组下标猜测。
     connectionCount: 0,
+    // 远端环境（`remote_*` 壳命令）的假宿主。默认关：既有用例全是本机，
+    // 除 `remote_enabled` 外的调用都不该出现，行为与「没有 Tauri host」一致。
+    remote: {
+      enabled: false,
+      servers: [] as Array<{ id: string; label: string; host: string }>,
+      slots: {} as Record<string, { status: string; errorCode?: string }>,
+      connectCalls: [] as string[],
+      /** `remote_connect` 的返回值；用例挂住它来制造切换竞态。 */
+      connectGate: undefined as Promise<void> | undefined,
+    },
   },
   // 捕获 `@tauri-apps/api/webview` 注册的拖放 handler，供用例驱动事件。
   dragDrop: { fn: null as null | ((event: unknown) => void) },
@@ -163,6 +173,28 @@ vi.mock("@tauri-apps/api/core", () => ({
     // 灵动岛的两条壳命令：jsdom 里没有真窗口，静默成功即可。调用本身已在上面的
     // `calls.push` 里留痕，用例据此断言「发了什么」。
     if (cmd === "island_report" || cmd === "island_set_enabled") return undefined;
+    // 远端环境（`remote_*`）：只有用例显式打开闸门才回答，否则仍按「没有宿主」抛。
+    if (state.remote.enabled) {
+      switch (cmd) {
+        case "remote_enabled":
+          return true;
+        case "remote_list":
+          return { enabled: true, servers: state.remote.servers };
+        case "remote_status":
+          return { slots: state.remote.slots };
+        case "remote_connect":
+          state.remote.connectCalls.push(
+            String((args as { serverId?: string })?.serverId ?? ""),
+          );
+          // 用例可以把它挂住来模拟「远端还在建连时用户又切走了」。
+          return state.remote.connectGate;
+
+        case "remote_disconnect":
+        case "kill_remote_slots":
+          return undefined;
+      }
+    }
+    if (cmd === "remote_enabled") return false;
     throw new Error(`no tauri host: ${cmd}`);
   },
 }));
@@ -598,6 +630,13 @@ beforeEach(() => {
   state.islandEnabledPreference = false;
   state.pingAnswers = ["hang"];
   state.connectionCount = 0;
+  // 远端环境逐用例复位：闸门默认关，否则每条用例都会多出
+  // `remote_list`/`remote_connect` 这些既有断言没预期的壳调用。
+  state.remote.enabled = false;
+  state.remote.servers = [];
+  state.remote.slots = {};
+  state.remote.connectCalls = [];
+  state.remote.connectGate = undefined;
   dragDrop.fn = null;
   tauriEvents.handlers.clear();
   contentStore.current = null;
@@ -9376,7 +9415,9 @@ describe("App 灵动岛接线", () => {
     const last = reports()[reports().length - 1];
     expect(last).toEqual({
       awaiting: [],
-      running: [{ threadId: "t1", title: "one" }],
+      // 每行都带 `slot`：浮窗按 (slot, threadId) 定位，缺了就一律当本机，
+      // 远端机器上的同名会话会打不开或被记到错误的槽位下。
+      running: [{ slot: "local", threadId: "t1", title: "one" }],
       finished: [],
       finishedOverflow: 0,
     });
@@ -10760,3 +10801,164 @@ describe("App foreground wake probe", () => {
   });
 });
 
+
+/**
+ * 环境切换器的入口行为都在 `App` 这一层判定（组件自己的渲染由
+ * `EnvironmentSwitcher.test.tsx` 覆盖）：
+ *
+ * 1. 闸门关着时整块不渲染——本机会话的侧栏逐像素不变；
+ * 2. 闸门开着时列出配置里的服务器，点一下才真的把活动槽位换过去（挂载时只拉
+ *    清单，不替用户开 ssh）；
+ * 3. 远端槽位上状态栏常驻 `SSH: <label>`，否则用户不知道自己在哪台机器上；
+ * 4. 宿主报 `errorCode`（主机指纹变更、认证失败）时必须画成红点，不能只画成
+ *    「已断开」的灰点——用户得看得出要去点「信任主机」。
+ */
+describe("App 环境切换器接线", () => {
+  /** 首屏握手完成即可操作切换器；断言都落在壳命令调用与 DOM 锚点上。 */
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+
+  /** 打开切换器并选一台远端服务器。 */
+  async function switchToGpu() {
+    fireEvent.click(await screen.findByRole("button", { name: "切换环境" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+  }
+
+  /** 当前切换器按钮上那颗状态点的分档（`data-status-tone`）。 */
+  const tone = () =>
+    document.querySelector("[data-status-tone]")?.getAttribute("data-status-tone");
+
+  it("renders no switcher while the remote gate is off", async () => {
+    state.remote.enabled = false;
+    await ready();
+    // 闸门关着连 `remote_list` 都不该发。
+    expect(runtimeNative.calls.filter((c) => c.cmd === "remote_list")).toEqual([]);
+    expect(screen.queryByRole("button", { name: "切换环境" })).toBeNull();
+  });
+
+  it("lists configured servers but does not connect until the user picks one", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    await ready();
+    // 挂载时只拉清单。连上就意味着开 ssh 子进程，用户没点之前不该付这个代价。
+    expect(await screen.findByRole("button", { name: "切换环境" })).toBeTruthy();
+    expect(state.remote.connectCalls).toEqual([]);
+    await switchToGpu();
+    // 点过之后才真的拉起通道；否则新槽位的 client 发什么都会落空。
+    expect(state.remote.connectCalls).toEqual(["gpu-1"]);
+  });
+
+  it("shows the SSH badge in the status bar only on a remote slot", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    await ready();
+    const badge = () => document.querySelector('[data-remote-badge="构建机"]');
+    expect(badge()).toBeNull();
+    await switchToGpu();
+    // 没有这枚徽章，用户会把发给远端的命令当成在本机跑。
+    await waitFor(() => expect(badge()).not.toBeNull());
+  });
+
+  it("paints an error dot when the host reports an errorCode", async () => {
+    // 主机指纹变更时宿主发的是 `disconnected` + `errorCode`：只读 `status` 会画成
+    // 灰点，用户看不出「这台机器根本没连上，得先信任主机」。
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    state.remote.slots = {
+      "gpu-1": { status: "disconnected", errorCode: "host_key_untrusted" },
+    };
+    await ready();
+    await switchToGpu();
+    expect(tone()).toBe("error");
+  });
+
+  it("ignores the view side of a switch the user already left", async () => {
+    // 建连/握手都要 await（远端可能要等安装上传），期间用户可能又切走。先发起
+    // 的那一次若在 await 之后照旧收尾，就会用**新**槽位的连接去恢复旧目标槽位
+    // 记住的会话——在一台机器上看到另一台机器的对话。
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    let release!: () => void;
+    state.remote.connectGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await ready();
+    fireEvent.click(await screen.findByRole("button", { name: "切换环境" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+
+    // 建连还没回来，用户已经切回本机。切回本机不需要重新握手（客户端还在），
+    // 所以判据是「切换器上又显示本机了」。
+    fireEvent.click(screen.getByRole("button", { name: "切换环境" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "切换环境" }).textContent,
+      ).toContain("本机"),
+    );
+
+    // 基线：切回本机之后，本机客户端已经收到多少次列表刷新。
+    const listCalls = () =>
+      clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+    const before = listCalls();
+
+    // 现在把那次迟到的建连放行，并把微任务队列跑空。只 `await Promise.resolve()`
+    // 一次的话，那条被挂住的路径还没走到收尾就断言了——测试会「通过」却什么
+    // 都没证明，所以这里让出一轮宏任务。
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    // 过时的那一次**只**完成它自己的连接，不碰视图：它不该再去刷新会话列表
+    // （收尾动作会 `syncActiveClient` + 恢复旧目标槽位的会话 + 重拉三份列表）。
+    // 判据取「列表刷新次数没变」：这是那条收尾路径必经、且本机路径可观测的副作用。
+    expect(listCalls()).toBe(before);
+    // 仍然停在本机：转录区还挂在 t1 上。
+    expect(
+      document.querySelector('[data-thread-id="t1"]'),
+    ).not.toBeNull();
+  });
+
+  it("writes a global preference to the local sidecar even on a remote slot", async () => {
+    // 主题/字号属于**这台电脑**。切到远端之后若用活动槽位的连接去写，写进去的
+    // 就是构建机的 preferences.json——用户在本机调主题，结果改的是别人机器。
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    await ready();
+    await switchToGpu();
+    // 远端槽位自己那条连接（`clients[0]` 是本机）。
+    expect(clients.length).toBeGreaterThan(1);
+    const remote = clients[clients.length - 1];
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("button", { name: "浅色" }));
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { theme: "light" },
+      }),
+    );
+    expect(
+      remote.requests.filter((r) => r.method === "ui/settings/write"),
+    ).toEqual([]);
+  });
+
+  it("paints a green dot once the host reports connected", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    await ready();
+    await switchToGpu();
+    const handler = tauriEvents.handlers.get("app-server://status/gpu-1");
+    expect(handler).toBeTruthy();
+    act(() => handler!({ payload: { state: "connected" } }));
+    await waitFor(() => expect(tone()).toBe("connected"));
+  });
+});

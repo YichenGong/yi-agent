@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { afterEach, describe, it, expect } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanup,
   fireEvent,
@@ -7,7 +7,16 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { RemoteSettings, type RemoteInvoke } from "./RemoteSettings";
+
+const mockOpenDialog = vi.hoisted(() => vi.fn<() => Promise<string | null>>());
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: mockOpenDialog,
+}));
+import {
+  RemoteSettings,
+  type RemoteInvoke,
+  type RemoteStatusListener,
+} from "./RemoteSettings";
 
 /** 最小的 IPC 替身：按 command 名回答，其余命令记录参数。 */
 function fakeInvoke(answers: Record<string, unknown>): {
@@ -26,7 +35,44 @@ function fakeInvoke(answers: Record<string, unknown>): {
   return { invoke, calls };
 }
 
+/**
+ * 事件总线的替身：记录注册过的监听器，测试手动「推一帧」进来。
+ *
+ * 不 mock `@tauri-apps/api/event` 模块：组件把这个接缝做成了显式 prop，注入比
+ * 模块级 mock 更快也更明确。
+ */
+function fakeBus(): {
+  listen: RemoteStatusListener;
+  emit: (event: string, payload: Record<string, unknown>) => void;
+  events: () => string[];
+} {
+  const handlers = new Map<
+    string,
+    (payload: Record<string, unknown>) => void
+  >();
+  const registered: string[] = [];
+  const listen: RemoteStatusListener = async (event, handler) => {
+    registered.push(event);
+    handlers.set(event, handler);
+    return () => handlers.delete(event);
+  };
+  return {
+    listen,
+    emit: (event, payload) => handlers.get(event)?.(payload),
+    events: () => registered,
+  };
+}
+
 afterEach(cleanup);
+
+const FOO = {
+  id: "build-box",
+  label: "构建机",
+  host: "dev@build-box",
+  port: 2222,
+  remote_arch: "x86_64-unknown-linux-gnu",
+  binary_version: "0.1.10",
+};
 
 describe("RemoteSettings", () => {
   /**
@@ -35,209 +81,218 @@ describe("RemoteSettings", () => {
   it("renders nothing when the gate is off", async () => {
     const { invoke } = fakeInvoke({ remote_enabled: false });
     const { container } = render(<RemoteSettings invoke={invoke} />);
-    await waitFor(() => expect(screen.queryByText("远程项目")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("远程服务器")).toBeNull());
     expect(container.innerHTML).toBe("");
   });
 
-  /**
-   * 远端连续失败 5 次后停止自动重试。此时只说「已断开」的话，用户唯一能做的
-   * 只有无意义地等待，所以必须给出原因与手动重连入口。
-   */
-  it("shows the disconnect reason and a manual reconnect button", async () => {
+  it("lists a configured server with its host and port", async () => {
     const { invoke } = fakeInvoke({
       remote_enabled: true,
-      remote_list: {
-        enabled: true,
-        profiles: [
-          {
-            id: "proj-foo",
-            label: "foo",
-            host: "dev@host",
-            local_path: "/Users/y/foo",
-            remote_path: "/home/dev/foo",
-            remote_arch: "x86_64-unknown-linux-gnu",
-            binary_version: "0.1.10",
-          },
-        ],
-      },
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: {} },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    expect(await screen.findByText("构建机")).toBeTruthy();
+    // 端口非空时与 host 合成一个 ssh 目标，避免用户以为连的是 22。
+    expect(screen.getByText(/dev@build-box:2222/)).toBeTruthy();
+  });
+
+  it("treats a server with no slot state as disconnected", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: {} },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    expect(await screen.findByText("已断开")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "连接" })).toBeTruthy();
+  });
+
+  /**
+   * 状态以事件为准：宿主宰了 5 次失败之后停止自动重试，此刻面板若不跟着变，
+   * 用户看到的是一个永远「连接中」的假状态。
+   */
+  it("updates the shown state from app-server://status/<id> events", async () => {
+    const bus = fakeBus();
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "connecting" } } },
+    });
+    render(<RemoteSettings invoke={invoke} listen={bus.listen} />);
+    expect(await screen.findByText("连接中")).toBeTruthy();
+    await waitFor(() => expect(bus.events()).toContain("app-server://status/build-box"));
+
+    bus.emit("app-server://status/build-box", {
+      state: "installing",
+      stage: "downloading",
+    });
+    expect(await screen.findByText("安装中")).toBeTruthy();
+    expect(screen.getByText(/正在下载远端组件/)).toBeTruthy();
+
+    bus.emit("app-server://status/build-box", {
+      state: "disconnected",
+      reason: "gave up after 5 attempts",
+    });
+    expect(await screen.findByText("gave up after 5 attempts")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "连接" })).toBeTruthy();
+  });
+
+  it("connects and disconnects through the server id", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: {} },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "连接" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_connect")).toBe(true),
+    );
+    // `fromPath` 常态为 null：路径 3 是兜底，不该在未失败时带上任何东西。
+    expect(calls.find((call) => call.command === "remote_connect")?.args).toEqual({
+      serverId: "build-box",
+      fromPath: null,
+    });
+  });
+
+  it("disconnects a connected server", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "connected" } } },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "断开" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_disconnect")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_disconnect")?.args).toEqual({
+      serverId: "build-box",
+    });
+  });
+
+  /**
+   * 主机指纹第一次见到时 ssh 直接失败。这不是「连接坏了」而是一次需要用户
+   * 确认的信任决定，所以要给明确的按钮与说明，而不是让他自己去敲 ssh-keyscan。
+   */
+  it("offers the trust-and-retry path when the host key is untrusted", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
       remote_status: {
         slots: {
-          "proj-foo": {
+          "build-box": {
             status: "disconnected",
-            lastError: "gave up after 5 attempts",
+            lastError: "Host key verification failed.",
+            errorCode: "host_key_untrusted",
           },
         },
       },
     });
     render(<RemoteSettings invoke={invoke} />);
-    expect(await screen.findByText(/gave up after 5 attempts/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "重连" })).toBeTruthy();
-  });
-
-  it("lists a configured project with its host and remote path", async () => {
-    const { invoke } = fakeInvoke({
-      remote_enabled: true,
-      remote_list: {
-        enabled: true,
-        profiles: [
-          {
-            id: "proj-foo",
-            label: "foo",
-            host: "dev@host",
-            local_path: "/Users/y/foo",
-            remote_path: "/home/dev/foo",
-            remote_arch: "x86_64-unknown-linux-gnu",
-            binary_version: "0.1.10",
-          },
-        ],
-      },
-      remote_status: { slots: {} },
-    });
-    render(<RemoteSettings invoke={invoke} />);
-    expect(await screen.findByText(/dev@host/)).toBeTruthy();
-    // 远端路径同时出现在行内摘要与（打开表单后）输入框里，故只断言存在。
-    expect(screen.getAllByText(/\/home\/dev\/foo/).length).toBeGreaterThan(0);
-  });
-
-  /** 未在 `remote_status` 里出现过的 profile 按断开处理，不是「未知」。 */
-  it("treats a profile with no slot state as disconnected", async () => {
-    const { invoke } = fakeInvoke({
-      remote_enabled: true,
-      remote_list: {
-        enabled: true,
-        profiles: [
-          {
-            id: "proj-foo",
-            label: "foo",
-            host: "dev@host",
-            local_path: "/Users/y/foo",
-            remote_path: "/home/dev/foo",
-            remote_arch: "x86_64-unknown-linux-gnu",
-            binary_version: "0.1.10",
-          },
-        ],
-      },
-      remote_status: { slots: {} },
-    });
-    render(<RemoteSettings invoke={invoke} />);
-    expect(await screen.findByText("已断开")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "重连" })).toBeTruthy();
-  });
-
-  it("connects through remote_connect with the profile id", async () => {
-    const { invoke, calls } = fakeInvoke({
-      remote_enabled: true,
-      remote_list: {
-        enabled: true,
-        profiles: [
-          {
-            id: "proj-foo",
-            label: "foo",
-            host: "dev@host",
-            local_path: "/Users/y/foo",
-            remote_path: "/home/dev/foo",
-            remote_arch: "x86_64-unknown-linux-gnu",
-            binary_version: "0.1.10",
-          },
-        ],
-      },
-      remote_status: { slots: {} },
-    });
-    render(<RemoteSettings invoke={invoke} />);
-    fireEvent.click(await screen.findByRole("button", { name: "重连" }));
+    expect(await screen.findByText(/主机密钥尚未被信任/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "信任主机并重试" }));
     await waitFor(() =>
-      expect(calls.some((call) => call.command === "remote_connect")).toBe(
-        true,
-      ),
+      expect(calls.some((call) => call.command === "remote_trust_host")).toBe(true),
     );
-    // `from` 常态为 null：路径 3 是兜底，不该在未失败时带上任何东西。
-    expect(
-      calls.find((call) => call.command === "remote_connect")?.args,
-    ).toEqual({
-      profileId: "proj-foo",
-      from: null,
+    expect(calls.find((call) => call.command === "remote_trust_host")?.args).toEqual({
+      host: "dev@build-box",
+      port: 2222,
     });
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_connect")).toBe(true),
+    );
+    // 信任之后顺序必须是「先信任再连」，否则重连还是会撞同一个指纹错误。
+    const trust = calls.findIndex((call) => call.command === "remote_trust_host");
+    const connect = calls.findIndex((call) => call.command === "remote_connect");
+    expect(trust).toBeGreaterThanOrEqual(0);
+    expect(connect).toBeGreaterThan(trust);
   });
 
-  /**
-   * 路径 3 的入口只在失败后出现。能自动装成时给一个「改用本地二进制」按钮，
-   * 会让人以为必须自己准备二进制——这类提示会把常规路径变成看起来像例外。
-   */
-  it("only offers the local-binary fallback after a failure", async () => {
+  it("does not offer the binary upload fallback when nothing has failed", async () => {
     const { invoke } = fakeInvoke({
       remote_enabled: true,
-      remote_list: {
-        enabled: true,
-        profiles: [
-          {
-            id: "proj-foo",
-            label: "foo",
-            host: "dev@host",
-            local_path: "/Users/y/foo",
-            remote_path: "/home/dev/foo",
-            remote_arch: "x86_64-unknown-linux-gnu",
-            binary_version: "0.1.10",
-          },
-        ],
-      },
-      remote_status: { slots: { "proj-foo": { status: "connected", lastError: null } } },
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "connected" } } },
     });
     render(<RemoteSettings invoke={invoke} />);
-    await screen.findByText(/dev@host/);
-    expect(screen.queryByRole("button", { name: "改用本地二进制" })).toBeNull();
+    await screen.findByText("构建机");
+    expect(screen.queryByRole("button", { name: "手动上传二进制" })).toBeNull();
   });
 
-  it("offers the local-binary fallback once there is an error to explain", async () => {
+  it("offers the manual upload once there is an error to explain", async () => {
     const { invoke } = fakeInvoke({
       remote_enabled: true,
-      remote_list: {
-        enabled: true,
-        profiles: [
-          {
-            id: "proj-foo",
-            label: "foo",
-            host: "dev@host",
-            local_path: "/Users/y/foo",
-            remote_path: "/home/dev/foo",
-            remote_arch: "x86_64-unknown-linux-gnu",
-            binary_version: "0.1.10",
-          },
-        ],
-      },
+      remote_list: { enabled: true, servers: [FOO] },
       remote_status: {
-        slots: { "proj-foo": { status: "disconnected", lastError: "下载失败" } },
+        slots: { "build-box": { status: "disconnected", lastError: "下载失败" } },
       },
     });
     render(<RemoteSettings invoke={invoke} />);
     expect(
-      await screen.findByRole("button", { name: "改用本地二进制" }),
+      await screen.findByRole("button", { name: "手动上传二进制" }),
     ).toBeTruthy();
   });
 
-  /**
-   * `instance_root` 按 profile id 派生（spec §4.9），表单里**不能**有它的输入框：
-   * 让用户填会让两个项目指向同一目录，配置看起来对但互相覆盖。
-   */
-  it("does not offer instance_root as a field", async () => {
+  it("switches to a server and closes the dialog", async () => {
+    const switched: string[] = [];
+    let closed = 0;
     const { invoke } = fakeInvoke({
       remote_enabled: true,
-      remote_list: { enabled: true, profiles: [] },
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "connected" } } },
+    });
+    render(
+      <RemoteSettings
+        invoke={invoke}
+        onSwitchSlot={(slot) => switched.push(slot)}
+        onClose={() => {
+          closed += 1;
+        }}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "切换到此服务器" }));
+    expect(switched).toEqual(["build-box"]);
+    expect(closed).toBe(1);
+  });
+
+  it("creates a server with only label/host/port/binary_version", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [] },
       remote_status: { slots: {} },
     });
     render(<RemoteSettings invoke={invoke} />);
     fireEvent.click(await screen.findByRole("button", { name: "新增" }));
-    expect(screen.queryByText(/instance_root/)).toBeNull();
-    // 同一个表单里该有的字段仍在，证明上面那条不是因为表单没渲染才通过。
-    expect(screen.getByText(/远端目录（那台机器上的项目路径）/)).toBeTruthy();
+    // v1 的路径字段不该再出现：路径属于会话，不再属于服务器。
+    expect(screen.queryByText(/远端目录/)).toBeNull();
+    expect(screen.queryByText(/本机目录/)).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/显示名/), {
+      target: { value: "构建机" },
+    });
+    fireEvent.change(screen.getByLabelText(/ssh 目标/), {
+      target: { value: "dev@build-box" },
+    });
+    fireEvent.change(screen.getByLabelText(/端口/), {
+      target: { value: "2222" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_upsert")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_upsert")?.args).toEqual({
+      server: { label: "构建机", host: "dev@build-box", port: 2222 },
+    });
   });
 
   it("surfaces an upsert error instead of failing silently", async () => {
     const invoke: RemoteInvoke = async <T,>(command: string) => {
       if (command === "remote_enabled") return true as T;
-      if (command === "remote_list")
-        return { enabled: true, profiles: [] } as T;
+      if (command === "remote_list") return { enabled: true, servers: [] } as T;
       if (command === "remote_status") return { slots: {} } as T;
-      if (command === "remote_upsert") throw new Error("bad profile id");
+      if (command === "remote_upsert") throw new Error("bad server id");
       return null as T;
     };
     render(<RemoteSettings invoke={invoke} />);
@@ -245,7 +300,83 @@ describe("RemoteSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(await screen.findByRole("alert")).toHaveProperty(
       "textContent",
-      expect.stringContaining("bad profile id"),
+      expect.stringContaining("bad server id"),
     );
+  });
+
+  it("preserves server id when editing an existing server", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        servers: [
+          {
+            id: "build-box",
+            label: "构建机",
+            host: "dev@build-box",
+            port: 2222,
+          },
+        ],
+      },
+      remote_status: { slots: {} },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText(/显示名/), {
+      target: { value: "新构建机" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_upsert")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_upsert")?.args).toEqual({
+      server: {
+        id: "build-box",
+        label: "新构建机",
+        host: "dev@build-box",
+        port: 2222,
+      },
+    });
+  });
+
+  it("clears fallback fromPath after a successful connect", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        servers: [{ id: "build-box", label: "构建机", host: "dev@build-box" }],
+      },
+      remote_status: {
+        slots: {
+          "build-box": {
+            status: "disconnected",
+            lastError: "下载失败",
+          },
+        },
+      },
+    });
+    mockOpenDialog.mockResolvedValueOnce("/tmp/yi-agent");
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "手动上传二进制" }));
+    await screen.findByText(/将上传 \/tmp\/yi-agent/);
+    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    await waitFor(() =>
+      expect(calls.filter((c) => c.command === "remote_connect").length).toBe(1),
+    );
+    expect(calls.find((c) => c.command === "remote_connect")?.args).toEqual({
+      serverId: "build-box",
+      fromPath: "/tmp/yi-agent",
+    });
+
+    // 再次点击连接时，上次兜底路径应已被清掉，不再重复上传。
+    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    await waitFor(() =>
+      expect(calls.filter((c) => c.command === "remote_connect").length).toBe(2),
+    );
+    const second = calls.filter((c) => c.command === "remote_connect")[1];
+    expect(second.args).toEqual({
+      serverId: "build-box",
+      fromPath: null,
+    });
   });
 });

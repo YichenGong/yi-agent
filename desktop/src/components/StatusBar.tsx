@@ -45,6 +45,7 @@ export function StatusBar({
   conversationLabel,
   actions,
   onRepair,
+  remoteEnvironment = null,
 }: {
   cwd: string | null;
   status: string;
@@ -95,6 +96,14 @@ export function StatusBar({
    * ——状态显示在哪，从该状态脱困的入口就在哪。
    */
   onRepair?: () => void;
+  /**
+   * 当前正在一台 SSH 服务器上工作时的环境徽章（`{ label, host }`）。
+   *
+   * 远端会话与本机会话长得一模一样，状态栏是唯一常驻的连接位置：不在这里
+   * 标一句「SSH: 构建机 (dev@box)」，用户会把一条在本机跑的命令当成在远端跑，
+   * 或反过来。缺省 `null` 即不渲染——本地会话的渲染逐像素不变。
+   */
+  remoteEnvironment?: { label: string; host: string } | null;
 }) {
   const connected = status === "connected";
   const [showUsage, setShowUsage] = useState(false);
@@ -140,6 +149,21 @@ export function StatusBar({
           ? conversationLabel
           : connectionStatusLabel(status)}
       </span>
+      {remoteEnvironment !== null && (
+        // 醒目但不用告警色：这不是故障，只是「你现在在另一台机器上」。
+        // 用强调边框 + 等宽宿主名，扫一眼就能与本地路径区分。
+        <span
+          className="inline-flex shrink-0 items-center gap-1 rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
+          title={`SSH: ${remoteEnvironment.host}`}
+          data-remote-badge={remoteEnvironment.label}
+        >
+          <span aria-hidden="true">SSH:</span>
+          <span className="max-w-40 truncate">{remoteEnvironment.label}</span>
+          <span className="max-w-56 truncate text-fg-muted">
+            ({remoteEnvironment.host})
+          </span>
+        </span>
+      )}
       {cwd && <span className="truncate font-mono">{cwd}</span>}
       <div className="ml-auto flex items-center gap-3">
         {shown && (

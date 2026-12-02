@@ -63,8 +63,8 @@ describe("buildCompactWings", () => {
     const wings = buildCompactWings({
       ...EMPTY,
       running: [
-        { threadId: "r1", title: "A" },
-        { threadId: "r2", title: "B" },
+        { slot: "local", threadId: "r1", title: "A" },
+        { slot: "local", threadId: "r2", title: "B" },
       ],
     });
     expect(wings).toEqual({
@@ -76,8 +76,8 @@ describe("buildCompactWings", () => {
 
   it("shows warning awaiting badge on right when running and awaiting coexist", () => {
     const wings = buildCompactWings({
-      awaiting: [{ threadId: "a1", title: "Approve", awaitingSince: 1000 }],
-      running: [{ threadId: "r1", title: "Run" }],
+      awaiting: [{ slot: "local", threadId: "a1", title: "Approve", awaitingSince: 1000 }],
+      running: [{ slot: "local", threadId: "r1", title: "Run" }],
       finished: [],
       finishedOverflow: 0,
     });
@@ -92,7 +92,7 @@ describe("buildCompactWings", () => {
     const wings = buildCompactWings({
       awaiting: [],
       running: [],
-      finished: [{ threadId: "f1", title: "Fail", outcome: "failed", completedAt: 1000 }],
+      finished: [{ slot: "local", threadId: "f1", title: "Fail", outcome: "failed", completedAt: 1000 }],
       finishedOverflow: 2,
     });
     expect(wings).toEqual({
@@ -106,7 +106,7 @@ describe("buildCompactWings", () => {
     const wings = buildCompactWings({
       awaiting: [],
       running: [],
-      finished: [{ threadId: "f1", title: "Done", outcome: "completed", completedAt: 1000 }],
+      finished: [{ slot: "local", threadId: "f1", title: "Done", outcome: "completed", completedAt: 1000 }],
       finishedOverflow: 0,
     });
     expect(wings).toEqual({

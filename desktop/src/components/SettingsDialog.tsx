@@ -11,7 +11,10 @@ import {
   defaultHostInvoke,
   type RemoteInvoke,
 } from "../RemoteSettings";
-import { SettingsModelsTab } from "./SettingsModelsTab";
+import {
+  SettingsModelsTab,
+  type ModelsTargetServer,
+} from "./SettingsModelsTab";
 import { SettingsSkillsTab } from "./SettingsSkillsTab";
 import { SettingsMcpTab } from "./SettingsMcpTab";
 import { SettingsWebSearchTab } from "./SettingsWebSearchTab";
@@ -61,7 +64,9 @@ export function SettingsDialog({
   onClose,
   remoteCall,
   hostInvoke,
+  onSwitchSlot,
   modelCall,
+  modelsTargetServer,
   skillsCall,
   skillsProjects,
   skillsDefaultProject,
@@ -127,8 +132,17 @@ export function SettingsDialog({
    * 错误在 `App.tsx`（唯一的产量调用点）会是编译错误，不会静默。
    */
   hostInvoke?: RemoteInvoke;
+  /**
+   * 「切到这台服务器」：由宿主把活动槽位换过去（并关掉设置对话框）。
+   *
+   * 面板自己切不了槽位——槽位牵动活动客户端、diff 归属、审批归属与三份列表，
+   * 只有 `App.tsx` 的 `switchSlot` 一处能按正确顺序做完。
+   */
+  onSwitchSlot?: (slot: string) => void;
   /** 「模型」Tab 的宿主 RPC 接缝（model/list、model/upsert、...）。 */
   modelCall?: (method: string, params: unknown) => Promise<unknown>;
+  /** 非空时「模型」Tab 显示远端横幅，标明当前读写的是该服务器的 models.json。 */
+  modelsTargetServer?: ModelsTargetServer | null;
   /** 「技能」Tab 的宿主 RPC 接缝（skill/list、skill/read）。 */
   skillsCall?: SkillsCall;
   /** 「技能」Tab 可选的配置项目（绝对路径）。 */
@@ -411,7 +425,11 @@ export function SettingsDialog({
               // 远端项目面板排在中继设置**之前**：先有项目，才有「经中继看到
               // 哪个项目」可配。闸门关着时它自己 `return null`，不占位置。
               <div className="flex flex-col gap-6">
-                <RemoteSettings invoke={hostInvoke ?? defaultHostInvoke} />
+                <RemoteSettings
+                  invoke={hostInvoke ?? defaultHostInvoke}
+                  onSwitchSlot={onSwitchSlot}
+                  onClose={onClose}
+                />
                 <SettingsRemoteTab
                   call={remoteCall}
                   initialRelayUrl={relayUrl}
@@ -419,7 +437,11 @@ export function SettingsDialog({
                 />
               </div>
             ) : active === "models" ? (
-              <SettingsModelsTab call={modelCall} isMobile={isMobile} />
+              <SettingsModelsTab
+                call={modelCall}
+                isMobile={isMobile}
+                targetServer={modelsTargetServer}
+              />
             ) : active === "skills" ? (
               <SettingsSkillsTab
                 call={skillsCall}

@@ -282,4 +282,31 @@ describe("StatusBar", () => {
     );
     expect(screen.queryByRole("button", { name: "Token usage details" })).toBeNull();
   });
+
+  it("renders no SSH badge for a local session", () => {
+    const { container } = render(
+      bar({ cwd: "/w", status: "connected", totals: null, fallbackUsage: null }),
+    );
+    // 本地会话的状态栏逐像素不变：没有徽章的锚点。
+    expect(container.querySelector("[data-remote-badge]")).toBeNull();
+    expect(screen.queryByText(/SSH:/)).toBeNull();
+  });
+
+  it("renders the SSH environment badge when working on a remote server", () => {
+    const { container } = render(
+      bar({
+        cwd: "/home/dev/proj",
+        status: "connected",
+        totals: null,
+        fallbackUsage: null,
+        remoteEnvironment: { label: "构建机", host: "dev@build-box" },
+      }),
+    );
+    const badge = container.querySelector("[data-remote-badge]")!;
+    expect(badge.getAttribute("data-remote-badge")).toBe("构建机");
+    // 徽章文本同时给出「是哪台」与「在哪连」：只说 label 的话，两台同名机器
+    // 就分不出来了；只说 host 的话，认不出用户给它的名字。
+    expect(badge.textContent).toContain("构建机");
+    expect(badge.textContent).toContain("dev@build-box");
+  });
 });

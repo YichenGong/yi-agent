@@ -112,11 +112,6 @@ pub(crate) async fn serve<F>(
     // 合并模式下 stdio 读端关闭的信号(见 `serve_scoped_core` 里 `read_lines` 的
     // oneshot);纯 stdio / 纯 ws 传 `None`,该 `select!` 分支 `pending`。
     mut stdio_eof: Option<std::pin::Pin<Box<tokio::sync::oneshot::Receiver<()>>>>,
-    // 本进程自己的中继地址（含 `?session=`），原样传自 `--relay`。只有
-    // `remote/relayTargets` 用它为每个项目派生 session；`None` = 本机没配中继。
-    // 传**原始串**而不是剥掉 session 的 base：桌面侧 `derive_relay` 的种子是
-    // 「原有 session」，两边输入必须同形才能派生出同一个 session。
-    relay_url: Option<String>,
     // 本进程 WS 前端当前通告的局域网端口。`Some(port)` = 监听在非环回地址上，
     // 同局域网的手机可以直连 `ws://<lan-ip>:<port>/ws`；`None` = 监听在环回上
     //（纯 stdio / 测试）或根本不起前端，故不下发 `lanUrls`。
@@ -141,7 +136,6 @@ where
         onboarding_preferences_path,
         resident_dir,
         skills_home,
-        remote_dir,
         theme,
         git_diff,
         view_frames,
@@ -665,8 +659,6 @@ where
                             lead_gate: &lead_gate,
                             side_gate: &side_gate,
                             kanban_gate: &kanban_gate,
-                            remote_dir: &remote_dir,
-                            relay_url: relay_url.as_deref(),
                             live_side_parents: Some(&live_parents),
                             live_sessions: Some(&live_sessions),
                             side_bridge: &side_bridge,
@@ -701,7 +693,7 @@ where
                     crate::rpc::Domain::Agent => dispatch_domain!(crate::rpc::agent::handle),
                     crate::rpc::Domain::Skill => dispatch_domain!(crate::rpc::skill::handle),
                     crate::rpc::Domain::Flags => dispatch_domain!(crate::rpc::flags::handle),
-                    crate::rpc::Domain::Remote => dispatch_domain!(crate::rpc::remote::handle),
+                    crate::rpc::Domain::Fs => dispatch_domain!(crate::rpc::fs::handle),
                     crate::rpc::Domain::Mcp => dispatch_domain!(crate::rpc::mcp::handle),
                     crate::rpc::Domain::Kanban => dispatch_domain!(crate::rpc::kanban::handle),
                     crate::rpc::Domain::WebSearch => dispatch_domain!(crate::rpc::websearch::handle),

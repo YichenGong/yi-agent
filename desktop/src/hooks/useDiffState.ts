@@ -23,12 +23,22 @@ import type { RpcClient } from "../lib/rpc";
 export function useDiffState({
   rpc,
   currentIdRef,
+  activeSlotRef,
   ensureActive,
 }: {
   /** 取当前的 RPC 客户端；未连接即 null（各动作据此静默返回）。 */
   rpc: () => RpcClient | null;
   /** 当前会话 id 的 live 影子（App 维护，与本 hook 只读共享）。 */
   currentIdRef: { current: string | null };
+  /**
+   * 当前活动槽位的 live 影子。
+   *
+   * diff 的归属是**复合**的：(槽位, 会话 id)。thread id 在各 app-server 之间
+   * 没有全局唯一性保证，两个槽位里都叫 `t-1` 完全可能；只比 thread id 会让
+   * 远端槽位在途的响应画进本地同 id 的会话。`App` 切槽位时同时调
+   * `resetThreadDiff()`，两者一起构成「切槽位即清空」的保证。
+   */
+  activeSlotRef: { current: string };
   /**
    * 手机端的懒激活接缝（spec §3.5）：`thread/diff/read` / `thread/view/read` 在
    * 服务端先过 `require_known_thread`，只读态（`runtimeState === "cold"`）的会话
@@ -54,6 +64,8 @@ export function useDiffState({
   const [diffBase, setDiffBase] = useState<string | null>(null);
   const [diffNote, setDiffNote] = useState<string | null>(null);
   const diffOwnerRef = useRef<string | null>(null);
+  /** 快照所属槽位：与 `diffOwnerRef` 一起构成复合归属判据。 */
+  const diffOwnerSlotRef = useRef<string | null>(null);
   // 自增的请求号：只有**最新**那次 `thread/diff/read` 有资格落盘。会话切换不改动它，
   // 所以「A 的在途响应在切换到 B 之后才回来」会被号数 + 归属两道门同时挡掉。
   const diffReqRef = useRef(0);
@@ -85,12 +97,17 @@ export function useDiffState({
     if (ensureActive && !(await ensureActive(threadId))) return;
     diffReqRef.current += 1;
     const token = diffReqRef.current;
-    const owned = () => token === diffReqRef.current && threadId === currentIdRef.current;
+    const slot = activeSlotRef.current;
+    const owned = () =>
+      token === diffReqRef.current &&
+      threadId === currentIdRef.current &&
+      slot === activeSlotRef.current;
     setDiffLoading(true);
     setDiffError(null);
     setActiveCommit(null);
     // 这次读取认领快照：提示语/基准只在它回来时才落，且必须配同一条会话。
     diffOwnerRef.current = threadId;
+    diffOwnerSlotRef.current = slot;
     try {
       const r = await c.request<ThreadDiffResult>("thread/diff/read", {
         threadId,
@@ -130,12 +147,15 @@ export function useDiffState({
     const c = rpc();
     if (!c) return;
     if (ensureActive && !(await ensureActive(threadId))) return;
+    const slot = activeSlotRef.current;
+    // 复合归属：切会话**或**切槽位之后，迟到的 commit 一律丢弃。
+    const owned = () => threadId === currentIdRef.current && slot === activeSlotRef.current;
     try {
       const r = await c.request<DiffTextResult>("thread/diff/read", { threadId, commit: sha });
-      if (threadId !== currentIdRef.current) return;
+      if (!owned()) return;
       setActiveCommit({ sha, text: r.unifiedDiff });
     } catch (e) {
-      if (threadId !== currentIdRef.current) return;
+      if (!owned()) return;
       setDiffError(formatError(e));
     }
   };
@@ -162,7 +182,11 @@ export function useDiffState({
     if (ensureActive && !(await ensureActive(threadId))) return;
     viewReqRef.current += 1;
     const token = viewReqRef.current;
-    const owned = () => token === viewReqRef.current && threadId === currentIdRef.current;
+    const slot = activeSlotRef.current;
+    const owned = () =>
+      token === viewReqRef.current &&
+      threadId === currentIdRef.current &&
+      slot === activeSlotRef.current;
     viewOwnerRef.current = threadId;
     try {
       const r = await c.request<ViewFrame | null>("thread/view/read", {
@@ -188,17 +212,20 @@ export function useDiffState({
     const c = rpc();
     if (!c) return;
     if (ensureActive && !(await ensureActive(threadId))) return;
+    const slot = activeSlotRef.current;
+    const owned = () => threadId === currentIdRef.current && slot === activeSlotRef.current;
     try {
       const r = await c.request<DiffTextResult>("thread/diff/read", { threadId, path });
-      if (threadId !== currentIdRef.current) return;
+      if (!owned()) return;
       setThreadDiff((prev) => {
         // 只并进**本会话**的快照；没有快照（还没有结构化数据）时无从并入。
-        if (!prev || diffOwnerRef.current !== threadId) return prev;
+        if (!prev || diffOwnerRef.current !== threadId || diffOwnerSlotRef.current !== slot)
+          return prev;
         if (r.unifiedDiff === "") return prev;
         return { ...prev, unifiedDiff: `${prev.unifiedDiff}\n${r.unifiedDiff}` };
       });
     } catch (e) {
-      if (threadId !== currentIdRef.current) return;
+      if (!owned()) return;
       setDiffError(formatError(e));
     }
   };
@@ -222,6 +249,7 @@ export function useDiffState({
     // （在途响应的 finally 因归属已失效而不再替我们清）。
     setDiffLoading(false);
     diffOwnerRef.current = null;
+    diffOwnerSlotRef.current = null;
     pendingNoteRef.current = null;
     // 帧与结构化快照是两份快照，一起复位：只清一份会让新会话先闪一眼旧帧
     // （或旧快照）——不过期的视图冒充当前会话，正是这里的头号风险。

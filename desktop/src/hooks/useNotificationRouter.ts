@@ -10,6 +10,7 @@ import type { SubagentRailStore } from "../lib/subagents";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { ownsThreadView } from "../lib/slotRouting";
 import type { Notification } from "../lib/generated/Notification";
+import type { ApprovalRequest } from "../lib/protocol";
 import { isSideNotification } from "../lib/sideNotification";
 import { parseTheme } from "../lib/theme";
 import { notifyModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
@@ -107,6 +108,14 @@ export interface NotificationRouterDeps {
    * 都走这里，Tab 的副作用只有一处。
    */
   changeDetailTab: (tab: "subagents" | "diff" | "processes") => void;
+  /**
+   * 后台槽位（非活动）到达的审批请求。
+   *
+   * 不弹当前对话框——那会让用户在本地界面上批准一台远端服务器的命令，而对话框
+   * 里没有任何地方说明这条请求来自哪台机器。改由这里登记到「按槽位的待审批
+   * 队列」，并让环境切换器亮红点；用户切过去时再把队首弹出来。
+   */
+  onBackgroundApproval?: (slot: Slot, request: ApprovalRequest) => void;
 }
 
 export function createNotificationRouter(deps: NotificationRouterDeps) {
@@ -133,6 +142,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     trace,
     changeDetailTab,
     setListSynced,
+    onBackgroundApproval,
   } = deps;
 
   return (client: RpcClient, slot: Slot = LOCAL_SLOT) => {
@@ -387,11 +397,26 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         if (n.method === "turn/completed") void sess.refreshThreads();
       });
       client.onApproval((r) => {
-        store.setApproval(r);
-        force((v) => v + 1);
+        // 审批绑定来源槽位：`respond` 必须回到**发出它的那条连接**。审批 id 只在
+        // 那条 app-server 里有意义，发到别的槽位是一个必然被拒的请求（甚至可能
+        // 撞上另一个槽位里同 id 的请求）。
+        const owned = { ...r, sourceSlot: slot };
+        // 只有活动槽位直接弹框。非活动槽位的请求若也弹，用户会在「本机」界面上
+        // 批准一台 SSH 服务器的命令，而对话框里没有任何东西说明来源。
+        if (ownsThreadView(slot, activeSlotRef.current, "thread/approval")) {
+          store.setApproval(owned);
+          force((v) => v + 1);
+          return;
+        }
+        onBackgroundApproval?.(slot, owned);
       });
       client.onStatus((s) => {
-        setStatus(s.state);
+        const isActiveSlot = slot === activeSlotRef.current;
+        // 只有活动槽位更新顶栏/全局连接状态：后台槽位断线或重连时不能把当前
+        // 正在看的槽位顶栏状态覆盖成 disconnected / exited。
+        if (isActiveSlot) {
+          setStatus(s.state);
+        }
         // 直连时服务端用 4401 明确拒绝这个 token（ws.rs 的 close_unauthorized）：
         // 重试一万次也不会有别的结局，直接把用户送上重配界面。中继路径不会出现
         // 4401（中继不校验手机 token），故该分支只在直连生效。
@@ -412,9 +437,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // 重启 App:等新进程起来、状态回到 connecting 时重新握手。断开时清掉
         // warm 缓存,免得切回旧对话时跳过 resume(新进程并不记得任何会话)。
         if (s.state === "exited" && !disposed) {
-          // 这条连接的列表对账结论到此作废：新进程还没给过列表（spec §4.5）。
-          // 同样只算活动槽位：副项目的连接退出不代表主项目那份列表过期了。
-          if (slot === activeSlotRef.current) setListSynced(false);
           // 先让轨迹知道这条连接没了：它的在途 watch 与预览都随连接作废，
           // 但已读到的历史与草稿留着——用户没走，等重连后手动 retry 即可。
           const traceSource = trace.connectionFor(client, slot);
@@ -424,6 +446,12 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           // 会收到新进程的帧——不摘掉就会与重连后的新客户端各应用一遍（逐字流
           // 重复，直到 item/completed 按 id 整条替换才"收敛"）。
           client.dispose();
+          // 下面几项（listSynced / warm / pushStatuses / subWindow / toppedUp /
+          // scheduleReconnect）全部描述**活动槽位**的当前视图与重连器。非活动
+          // 槽位退出时绝不能清空活动槽位的状态，也不能去重连当前活动槽位。
+          if (!isActiveSlot) return;
+          // 这条连接的列表对账结论到此作废：新进程还没给过列表（spec §4.5）。
+          setListSynced(false);
           // 这次握手已经废了:重新从 base 起算退避(handshake 成功时本就会归零,
           // 这里针对的是"连上后立刻断"——attempt 不能被永久抬到高位)。
           warm.current.clear();

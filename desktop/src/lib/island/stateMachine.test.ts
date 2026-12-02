@@ -8,7 +8,7 @@ describe("detectPeekTrigger", () => {
   it("returns false when only running items are added or changed", () => {
     const next: IslandModel = {
       ...EMPTY,
-      running: [{ threadId: "r1", title: "Task 1" }],
+      running: [{ slot: "local", threadId: "r1", title: "Task 1" }],
     };
     expect(detectPeekTrigger(EMPTY, next)).toBe(false);
   });
@@ -16,7 +16,7 @@ describe("detectPeekTrigger", () => {
   it("returns true when a new awaiting item appears", () => {
     const next: IslandModel = {
       ...EMPTY,
-      awaiting: [{ threadId: "a1", title: "Approve", awaitingSince: 1000 }],
+      awaiting: [{ slot: "local", threadId: "a1", title: "Approve", awaitingSince: 1000 }],
     };
     expect(detectPeekTrigger(EMPTY, next)).toBe(true);
   });
@@ -24,7 +24,7 @@ describe("detectPeekTrigger", () => {
   it("returns false when the same awaiting item remains unchanged", () => {
     const model: IslandModel = {
       ...EMPTY,
-      awaiting: [{ threadId: "a1", title: "Approve", awaitingSince: 1000 }],
+      awaiting: [{ slot: "local", threadId: "a1", title: "Approve", awaitingSince: 1000 }],
     };
     expect(detectPeekTrigger(model, model)).toBe(false);
   });
@@ -32,13 +32,13 @@ describe("detectPeekTrigger", () => {
   it("returns true when a new finished item appears", () => {
     const prev: IslandModel = {
       ...EMPTY,
-      finished: [{ threadId: "f1", title: "One", outcome: "completed", completedAt: 1000 }],
+      finished: [{ slot: "local", threadId: "f1", title: "One", outcome: "completed", completedAt: 1000 }],
     };
     const next: IslandModel = {
       ...EMPTY,
       finished: [
-        { threadId: "f2", title: "Two", outcome: "failed", completedAt: 2000 },
-        { threadId: "f1", title: "One", outcome: "completed", completedAt: 1000 },
+        { slot: "local", threadId: "f2", title: "Two", outcome: "failed", completedAt: 2000 },
+        { slot: "local", threadId: "f1", title: "One", outcome: "completed", completedAt: 1000 },
       ],
     };
     expect(detectPeekTrigger(prev, next)).toBe(true);
@@ -47,7 +47,7 @@ describe("detectPeekTrigger", () => {
   it("returns false when an item is removed (read/cleared)", () => {
     const prev: IslandModel = {
       ...EMPTY,
-      finished: [{ threadId: "f1", title: "One", outcome: "completed", completedAt: 1000 }],
+      finished: [{ slot: "local", threadId: "f1", title: "One", outcome: "completed", completedAt: 1000 }],
     };
     expect(detectPeekTrigger(prev, EMPTY)).toBe(false);
   });

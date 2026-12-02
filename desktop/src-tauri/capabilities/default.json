@@ -17,6 +17,7 @@
     "allow-remote-enabled",
     "allow-remote-list",
     "allow-remote-remove",
+    "allow-remote-trust-host",
     "allow-remote-status",
     "allow-remote-upsert",
     "allow-restart-sidecar",

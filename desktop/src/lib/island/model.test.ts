@@ -7,7 +7,7 @@ import {
 
 /** 一条「在跑」的输入。 */
 const running = (id: string): IslandInput => ({
-  threadId: id,
+  slot: "local", threadId: id,
   title: `title-${id}`,
   status: "running",
   unread: false,
@@ -18,7 +18,7 @@ const running = (id: string): IslandInput => ({
 
 /** 一条「跑完且未读」的输入。 */
 const finished = (id: string, completedAt: number, outcome: IslandInput["outcome"] = "completed"): IslandInput => ({
-  threadId: id,
+  slot: "local", threadId: id,
   title: `title-${id}`,
   status: "idle",
   unread: true,
@@ -29,7 +29,7 @@ const finished = (id: string, completedAt: number, outcome: IslandInput["outcome
 
 /** 一条「在等审批」的输入：状态是 awaiting_approval，且带审批到达时刻。 */
 const awaiting = (id: string, awaitingSince: number): IslandInput => ({
-  threadId: id,
+  slot: "local", threadId: id,
   title: `title-${id}`,
   status: "awaiting_approval",
   unread: false,

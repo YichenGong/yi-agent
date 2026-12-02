@@ -136,6 +136,22 @@ describe("OnboardingWizard", () => {
     expect(screen.getByText(/通常以 \/v1 结尾/)).toBeTruthy();
   });
 
+  it("names the target server and says local keys are not copied", () => {
+    const call = vi.fn(async () => ({ ok: true }));
+    render(
+      <OnboardingWizard
+        call={call as OnboardingRpc}
+        onDone={vi.fn()}
+        targetServer={{ label: "dev-box", host: "10.0.0.5" }}
+      />,
+    );
+    expect(screen.getByText("为服务器 dev-box 配置模型")).toBeTruthy();
+    // 位置与「不复制本机密钥」是这条文案的两个必要信息，缺任一条都会误导。
+    const body = screen.getByText(/仅写入远端，不会复制本机密钥/);
+    expect(body.textContent).toContain("dev-box (10.0.0.5)");
+    expect(body.textContent).toContain("~/.yi-agent/models.json");
+  });
+
   it("dismisses and finishes when the user chooses 'later'", async () => {
     const call = vi.fn(async () => ({ ok: true }));
     const { onDone } = renderWizard(call);

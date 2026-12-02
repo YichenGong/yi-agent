@@ -179,7 +179,6 @@ export interface HandshakeRecoveryDeps {
     mode: "tail" | "after",
     res: ReadItemsResponse,
   ) => void;
-  connectRemoteTargets: (client: RpcClient) => Promise<void>;
   scheduleReconnect: () => void;
   /** 退避计数清零（握手成功即复位）。 */
   resetAttempt: () => void;
@@ -238,7 +237,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     selectThread,
     prefetchInputs,
     applyPrefetchedTail,
-    connectRemoteTargets,
     scheduleReconnect,
     resetAttempt,
     buildResumeHints,
@@ -422,7 +420,10 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           font_scale_ios?: unknown;
         };
         try {
-          settings = await client.request("ui/settings/read", {});
+          // 全局设置一律问本机槽位（CONTRACTS「Frontend slot semantics」）：
+          // 远端跑的是它自己的二进制，它回的偏好描述的是那台机器。拿远端的
+          // 主题/字号/开关渲染本机，会得到一个来源错误的界面。
+          settings = await globalReader.request("ui/settings/read", {});
         } catch (e) {
           if (isStale()) return;
           // 记一条日志即可：保留缓存/默认值，等下一次握手或用户手动刷新。
@@ -683,14 +684,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         // 失败时（服务端半死），计数若在阶段 1 就归零，重连会永远停在 500ms
         // 疯狂重试。放在这里则 500→1s→2s→…→10s 正常增长。
         resetAttempt();
-        // 手机端：为每个可用远端项目各建一条连接（spec §4.6）。
-        //
-        // 桌面机上有 N 个远端项目，各自一个 app-server、各占一条 relay session。
-        // 只连主 session 的话手机上只能看到第一个项目，与「手机上看到的跟电脑上
-        // 一样」不符。**不 await**：多建 N 条 ws 不该推迟首屏；失败只影响它自己。
-        if (isRemoteClient()) {
-          void connectRemoteTargets(client);
-        }
         // 置顶分区在最上方，服务端给的顺序就是首屏该选中的第一个。
         // 握手（含重连/切回前台）**不是**「用户换了页面」：当前会话——冷启从缓存
         // 恢复的、或用户正看着的——必须保持，把它踢回第一条会让人丢掉正在看的

@@ -149,4 +149,3 @@ fn inline_scripts_are_not_allowed_in_the_main_window() {
          remove the main defence against injected markup"
     );
 }
-

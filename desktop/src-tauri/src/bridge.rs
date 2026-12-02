@@ -1,3 +1,4 @@
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,8 +8,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
-use crate::remote::profile::ProfileKey;
-use crate::remote::{run_remote, sh_quote};
+use crate::remote::profile::{
+    resolve_binary_version, validate_profile_id, ProfileKey, RemoteServer,
+};
+use crate::remote::{is_host_key_error, run_remote};
 
 /// `preferences.json` key the sidecar reads its relay URL from. Mirrors
 /// `yi_agent_app_server::settings_store::RELAY_URL_KEY`.
@@ -44,6 +47,74 @@ pub fn classify(value: &Value) -> Frame {
     }
 }
 
+/// 一个槽位的真实连接状态。
+///
+/// 以前这里只有一个「单元格里有没有子进程」的粗判据，于是「ssh 已起、还没收到
+/// 任何协议帧」被当成 `connected`——UI 会显示已连上，随后所有 RPC 超时。真实的
+/// 分档必须是：`Disconnected → Installing → Connecting → Connected`，且
+/// `Connected` 只由**第一帧合法 JSON-RPC** 触发。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotState {
+    Disconnected,
+    /// 安装中。`stage` 是 `probing` / `downloading` / `uploading` / `unpacking`。
+    Installing {
+        stage: String,
+    },
+    /// 进程已起，尚未收到任何协议帧。
+    Connecting,
+    /// 已收到第一帧协议帧。
+    Connected,
+}
+
+impl SlotState {
+    /// 状态字符串是**外部契约**（前端按字符串匹配，见 CONTRACTS.md）。
+    fn as_str(&self) -> &'static str {
+        match self {
+            SlotState::Disconnected => "disconnected",
+            SlotState::Installing { .. } => "installing",
+            SlotState::Connecting => "connecting",
+            SlotState::Connected => "connected",
+        }
+    }
+
+    fn stage(&self) -> Option<&str> {
+        match self {
+            SlotState::Installing { stage } => Some(stage.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// `app-server://status/<slot>` 的载荷。
+///
+/// 字段名是 camelCase：前端直接读 `errorCode` / `stage`。可选字段缺失时**不
+/// 序列化**，避免前端拿到 `undefined` 与 `null` 两种「没有」。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct StatusPayload {
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+}
+
+/// 纯构造：状态映射错了会在单测里直接暴露，而不是等前端显示错。
+fn status_payload(
+    state: &SlotState,
+    reason: Option<String>,
+    error_code: Option<String>,
+) -> StatusPayload {
+    StatusPayload {
+        state: state.as_str(),
+        stage: state.stage().map(str::to_string),
+        reason,
+        error_code,
+    }
+}
+
 /// Owns every spawned `app-server` child process, one per slot.
 ///
 /// **锁的粒度是刻意的**：外层锁只保护"查表"，每个槽位有自己的内层锁。写 pipe
@@ -64,6 +135,23 @@ pub struct Sidecar {
     /// 没有可操作性。成功起进程时清空——留着一条旧错误会让界面在已连上时仍
     /// 显示红字。
     last_errors: Mutex<HashMap<ProfileKey, String>>,
+    /// 每个槽位最近一次的错误码（机读）。目前只有一个值：`host_key_untrusted`。
+    ///
+    /// 与 `last_errors` 分开：`last_errors` 是给人看的一句话，这是给前端做分支
+    /// 判断的枚举值。混在一起会让前端去匹配自然语言。
+    error_codes: Mutex<HashMap<ProfileKey, String>>,
+    /// 槽位状态。`remote_status` 与 `set_state` 的唯一真源。
+    ///
+    /// 与槽位句柄分开：句柄只回答「有没有子进程」，「进程起了但还没握手」与
+    /// 「真的连上了」必须能区分。
+    states: Mutex<HashMap<ProfileKey, SlotState>>,
+    /// 每个槽位当前活跃监督循环的代数（单调递增）。
+    ///
+    /// `spawn` 每次为同一槽位启动新的监督循环都会递增该值并杀掉旧进程；旧循环
+    /// 在每轮检查与子进程退出后核对自己的代数——若已过期则立刻静默退出，绝不
+    /// 动新循环的句柄或状态，避免重复点击「连接」造成双监督循环互踩或孤儿 ssh。
+    generations: Mutex<HashMap<ProfileKey, u64>>,
+
     /// 正在退出。
     ///
     /// 与 `desired` 不同：`desired` 是「用户希望连着」，用户随时可以重新打开；
@@ -82,6 +170,9 @@ impl Sidecar {
             // 里的监督循环第一轮就退出，侧车永远起不来。
             desired: Mutex::new(std::collections::HashSet::from([ProfileKey::Local])),
             last_errors: Mutex::new(HashMap::new()),
+            error_codes: Mutex::new(HashMap::new()),
+            states: Mutex::new(HashMap::new()),
+            generations: Mutex::new(HashMap::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -122,6 +213,7 @@ impl Sidecar {
         if let Ok(mut guard) = self.last_errors.lock() {
             guard.remove(key);
         }
+        self.clear_error_code(key);
     }
 
     fn last_error(&self, key: &ProfileKey) -> Option<String> {
@@ -131,19 +223,96 @@ impl Sidecar {
             .and_then(|guard| guard.get(key).cloned())
     }
 
-    fn status_of(&self, key: &ProfileKey) -> &'static str {
-        match self.slot(key) {
-            None => "disconnected",
-            Some(cell) => match cell.lock() {
-                Ok(guard) if guard.is_some() => "connected",
-                Ok(_) => "connecting",
-                Err(_) => "disconnected",
-            },
+    fn note_error_code(&self, key: &ProfileKey, code: &str) {
+        if let Ok(mut guard) = self.error_codes.lock() {
+            guard.insert(key.clone(), code.to_string());
         }
+    }
+
+    fn clear_error_code(&self, key: &ProfileKey) {
+        if let Ok(mut guard) = self.error_codes.lock() {
+            guard.remove(key);
+        }
+    }
+
+    fn error_code(&self, key: &ProfileKey) -> Option<String> {
+        self.error_codes
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned())
+    }
+
+    /// 当前状态。未登记的槽位就是 `Disconnected`——没有进程，也没有安装在进行。
+    fn state_of(&self, key: &ProfileKey) -> SlotState {
+        self.states
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned())
+            .unwrap_or(SlotState::Disconnected)
+    }
+
+    fn store_state(&self, key: &ProfileKey, state: SlotState) {
+        if let Ok(mut guard) = self.states.lock() {
+            guard.insert(key.clone(), state);
+        }
+    }
+
+    /// 有状态记录的槽位键。`remote_status` 用它补齐「有红字但没有句柄」的槽位。
+    fn known_state_keys(&self) -> Vec<ProfileKey> {
+        match self.states.lock() {
+            Ok(guard) => guard.keys().cloned().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 统一的状态迁移入口：更新内存 + 推送 `app-server://status/<slot>`。
+    ///
+    /// 所有迁移都必须走这里。分散地 `emit` 会让「内存说什么」与「UI 看到什么」
+    /// 在某个分支上悄悄分叉，而这类分叉只能靠用户报告「界面显示已连上但没反应」
+    /// 才发现。
+    fn set_state(
+        &self,
+        app: &AppHandle,
+        key: &ProfileKey,
+        state: SlotState,
+        reason: Option<String>,
+        error_code: Option<String>,
+    ) {
+        self.store_state(key, state.clone());
+        match &error_code {
+            Some(code) => self.note_error_code(key, code),
+            None => self.clear_error_code(key),
+        }
+        if let Some(reason) = &reason {
+            self.note_error(key, reason.clone());
+        }
+        let payload = status_payload(&state, reason, error_code);
+        let _ = app.emit(&event_name("status", key), payload);
     }
 }
 
 impl Sidecar {
+    /// 递增槽位的监督循环代数并返回新代数。
+    fn bump_generation(&self, key: &ProfileKey) -> u64 {
+        if let Ok(mut guard) = self.generations.lock() {
+            let entry = guard.entry(key.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        } else {
+            0
+        }
+    }
+
+    /// 校验给定的代数是否仍是该槽位当前的监督循环。
+    fn is_current_generation(&self, key: &ProfileKey, generation: u64) -> bool {
+        self.generations
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).copied())
+            .map(|current| current == generation)
+            .unwrap_or(false)
+    }
+
     /// 标记为「用户希望连着」。
     fn mark_desired(&self, key: &ProfileKey) {
         if let Ok(mut guard) = self.desired.lock() {
@@ -290,6 +459,46 @@ fn should_respawn(state: &Sidecar, key: &ProfileKey) -> bool {
     !state.is_shutting_down() && state.is_desired(key)
 }
 
+/// 单次尝试保留的 SSH stderr 上限。
+///
+/// 只留**尾部**：真正的原因（`Host key verification failed`、`Permission denied`）
+/// 总在最后几行，而 ssh 可能在前面刷上百行 `Warning: Permanently added ...`。
+const STDERR_TAIL_LIMIT: usize = 4096;
+
+/// 保留缓冲区尾部；按字符边界截断，避免把多字节字符切成两半。
+fn append_tail(buffer: &mut String, chunk: &str) {
+    buffer.push_str(chunk);
+    if buffer.len() > STDERR_TAIL_LIMIT {
+        let excess = buffer.len() - STDERR_TAIL_LIMIT;
+        let cut = buffer
+            .char_indices()
+            .map(|(index, _)| index)
+            .find(|index| *index >= excess)
+            .unwrap_or(buffer.len());
+        buffer.drain(..cut);
+    }
+}
+
+/// 远端槽位在「从未连上就退出」时的判定结果。
+///
+/// 抽成纯函数：重试策略是这一层最容易出错、也最难端到端验证的部分
+/// （要真的伪造一台主机指纹变了/没变的服务器）。
+#[derive(Debug, PartialEq, Eq)]
+enum ExitVerdict {
+    /// 主机指纹未信任：立即停手，等用户点「信任此主机」。
+    HostKeyUntrusted,
+    /// 其它失败：照常退避重试，直到 5 次用尽。
+    Retry,
+}
+
+fn classify_exit(stderr_tail: &str) -> ExitVerdict {
+    if is_host_key_error(stderr_tail) {
+        ExitVerdict::HostKeyUntrusted
+    } else {
+        ExitVerdict::Retry
+    }
+}
+
 /// Spawn the sidecar, forward its stdout frames as Tauri events, and respawn it
 /// whenever it exits.
 ///
@@ -299,11 +508,22 @@ fn should_respawn(state: &Sidecar, key: &ProfileKey) -> bool {
 /// rather than spawned once — an unexpected exit is restarted with backoff and
 /// announced on `app-server://status` so the UI can reconnect.
 pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
+    // 同一槽位重新 spawn（例如重复点「连接」或安装后接管）时，递增代数并杀掉
+    // 旧子进程：旧监督循环醒来后看到代数过期会静默退出，不会覆盖新子进程句柄。
+    let my_gen = app.state::<Sidecar>().bump_generation(&key);
+    kill_sidecar(app, &key);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut consecutive_restarts: u32 = 0;
         loop {
             let state = app.state::<Sidecar>();
+            if !state.is_current_generation(&key, my_gen) {
+                eprintln!(
+                    "[{}] superseded by newer supervisor; stopping",
+                    key.as_str()
+                );
+                return;
+            }
             if !should_respawn(&state, &key) {
                 eprintln!("[{}] no longer desired; supervisor stops", key.as_str());
                 return;
@@ -311,39 +531,112 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
             // `tauri::State` is a handle, not a lock guard: dropping it releases
             // nothing, so the borrow ends here instead of pretending to unlock.
             let _ = &state;
+            // 每次尝试独立记账：上一轮的原因不能解释这一轮的退出。
+            let mut stderr_buf = String::new();
+            let mut reached_connected = false;
             match spawn_once(&app, &key) {
                 Ok(mut rx) => {
-                    // A successful launch resets the backoff: the previous exit
-                    // was a one-off, not a start-up loop.
-                    consecutive_restarts = 0;
+                    // `Ok(rx)` only means `ssh` was spawned; it says nothing about
+                    // reaching the host. A dead host still spawns successfully and
+                    // then exits, so resetting here would make the 5-attempt cap
+                    // unreachable and retry forever. The counter is reset after the
+                    // loop, only when a frame actually arrived (`reached_connected`).
                     // 起来过就不再显示上一次的原因：设置页的红字要回答「现在
                     // 为什么没连上」，进程已经在跑时答案是「没有」。
                     app.state::<Sidecar>().clear_error(&key);
                     while let Some(event) = rx.recv().await {
+                        if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                            return;
+                        }
                         match event {
-                            CommandEvent::Stdout(bytes) => forward_stdout(&app, &key, &bytes),
+                            CommandEvent::Stdout(bytes) => {
+                                if forward_stdout(&app, &key, &bytes) {
+                                    reached_connected = true;
+                                }
+                            }
                             CommandEvent::Stderr(bytes) => {
-                                eprintln!("[{}] {}", key.as_str(), String::from_utf8_lossy(&bytes));
+                                let text = String::from_utf8_lossy(&bytes);
+                                eprintln!("[{}] {text}", key.as_str());
+                                append_tail(&mut stderr_buf, &text);
                             }
                             CommandEvent::Terminated(payload) => {
-                                let _ = app.emit(
-                                    &event_name("status", &key),
-                                    serde_json::json!({"state":"exited","code":payload.code}),
-                                );
+                                // 本地槽位保留历史上的 `exited` 语义：前端靠它
+                                // 判定「宿主没了，需要重新握手」。远端槽位改由
+                                // 下面的 set_state 统一给出 `disconnected`，
+                                // 免得 UI 同时处理两种「断了」的表示。
+                                if matches!(key, ProfileKey::Local) {
+                                    let _ = app.emit(
+                                        &event_name("status", &key),
+                                        serde_json::json!({"state":"exited","code":payload.code}),
+                                    );
+                                }
                             }
                             _ => {}
                         }
+                    }
+                    // 若在等待期间已被新一轮 spawn 接管，绝不能 clear_child 或改状态，
+                    // 否则会把新监督循环刚建好的子进程句柄和 Connected 状态清掉。
+                    if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                        return;
                     }
                     // The event stream closed: the process is gone. Drop the
                     // stale handle so `rpc` reports "sidecar not running" rather
                     // than writing into a dead pipe while we restart.
                     clear_child(&app, &key);
+
+                    // 远端：从未连上就退出，且 stderr 里有内容时，把尾部原样交给
+                    // UI。用户能看到的 `ssh: Could not resolve hostname ...` 比
+                    // 一句「连接失败」有用得多。
+                    let tail = stderr_buf.trim().to_string();
+                    if matches!(key, ProfileKey::Remote(_)) && reached_connected {
+                        // 已经连上的远端掉线：立刻置 `Disconnected`。不置的话，
+                        // 状态表会一直停在 `Connected`，UI 在整个退避窗口（最长
+                        // 60s）里都显示「已连接」而实际什么都没有。
+                        app.state::<Sidecar>().set_state(
+                            &app,
+                            &key,
+                            SlotState::Disconnected,
+                            Some("connection lost".to_string()),
+                            None,
+                        );
+                    }
+                    if matches!(key, ProfileKey::Remote(_)) && !reached_connected {
+                        if !tail.is_empty() {
+                            app.state::<Sidecar>().note_error(&key, tail.clone());
+                        }
+                        if classify_exit(&tail) == ExitVerdict::HostKeyUntrusted {
+                            // 指纹没被信任时重试 5 次只是白撞同一面墙，而且每次
+                            // 都让用户多等一轮退避。立刻停手并给出可操作的码。
+                            let state = app.state::<Sidecar>();
+                            state.set_state(
+                                &app,
+                                &key,
+                                SlotState::Disconnected,
+                                Some(tail),
+                                Some("host_key_untrusted".to_string()),
+                            );
+                            state.unmark_desired(&key);
+                            eprintln!("[{}] host key not trusted; stopping retries", key.as_str());
+                            return;
+                        }
+                    }
+                    // 真的连上过才算「上一轮不是启动失败」：这样死主机连撞 5 次
+                    // 就会按 spec §4.3 停手，而不是顶着「成功启动」的名义无限重试。
+                    if reached_connected {
+                        consecutive_restarts = 0;
+                    }
                     eprintln!("[{}] exited; restarting", key.as_str());
                 }
                 Err(e) => {
+                    if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                        return;
+                    }
                     eprintln!("[{}] spawn failed: {e}", key.as_str());
                     app.state::<Sidecar>().note_error(&key, e);
                 }
+            }
+            if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                return;
             }
             if !should_retry(&key, consecutive_restarts) {
                 let last = app.state::<Sidecar>().last_error(&key);
@@ -353,9 +646,12 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                     }
                     None => format!("gave up after {REMOTE_MAX_RETRIES} attempts"),
                 };
-                let _ = app.emit(
-                    &event_name("status", &key),
-                    serde_json::json!({ "state": "disconnected", "reason": reason }),
+                app.state::<Sidecar>().set_state(
+                    &app,
+                    &key,
+                    SlotState::Disconnected,
+                    Some(reason.clone()),
+                    None,
                 );
                 eprintln!(
                     "[{}] giving up after {REMOTE_MAX_RETRIES} attempts",
@@ -679,13 +975,21 @@ pub fn kill_all_slots(app: &AppHandle) {
 #[tauri::command]
 pub fn kill_remote_slots(app: AppHandle) {
     let state = app.state::<Sidecar>();
-    for key in state.keys() {
+    let mut keys: Vec<ProfileKey> = state.keys();
+    for key in state.known_state_keys() {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    for key in keys {
         if matches!(key, ProfileKey::Remote(_)) {
             // 先撤销意图再杀：监督循环每轮都读 desired，漏掉这一步就会在
             // 关掉开关后立刻把 ssh 重新拉起来（"开关关了，远端还在跑"）。
             state.unmark_desired(&key);
             kill_sidecar(&app, &key);
             state.remove_slot(&key);
+            state.clear_error(&key);
+            state.set_state(&app, &key, SlotState::Disconnected, None, None);
         }
     }
 }
@@ -716,102 +1020,192 @@ fn remote_gate() -> Result<(), String> {
     }
 }
 
-/// 开始连一个远端项目。启动后由监督循环维持（断线自动重连、退避到 60s）。
+/// 开始连一台远端服务器。启动后由监督循环维持（断线自动重连、退避到 60s）。
+///
+/// 首次连接自动安装（不给用户一个手装步骤）。安装是阻塞的 ssh/scp/下载，绝不能
+/// 跑在 Tauri 的异步执行器线程上——那会让整个窗口在一次 20 秒的连接超时里僵住。
+/// 每个阶段都通过 `set_state` 推 `Installing { stage }`，设置页因此能显示
+/// 「正在下载 / 正在上传」，而不是一个静止的「连接中」。
 #[tauri::command]
 pub async fn remote_connect(
     app: AppHandle,
-    profile_id: String,
-    // 路径 3（spec §2.4.2）：用户自己给一份同架构二进制。只在前两条路径都失败
-    // 时才用得上——气隙环境、或发布渠道里没有这台机器的产物。
-    from: Option<String>,
+    server_id: String,
+    // 气隙环境、或发布渠道里没有这台机器的产物时，用户自带一份同架构二进制。
+    from_path: Option<String>,
 ) -> Result<(), String> {
     remote_gate()?;
-    crate::remote::profile::validate_profile_id(&profile_id).map_err(|e| e.to_string())?;
-    let key = ProfileKey::Remote(profile_id.clone());
+    validate_profile_id(&server_id).map_err(|e| e.to_string())?;
+    let key = ProfileKey::Remote(server_id.clone());
 
-    // 首次连接自动安装（用户选定的方案 A：不给用户一个手装步骤）。安装是
-    // 阻塞的 ssh/scp/下载，绝不能跑在 Tauri 的异步执行器线程上——那会让整个
-    // 窗口在一次 20 秒的连接超时里僵住。
-    let profile = crate::remote::config::load(&remote_config_path())
-        .profiles
+    let config_path = remote_config_path();
+    let server = crate::remote::config::load(&config_path)
+        .servers
         .into_iter()
-        .find(|profile| profile.id == profile_id)
-        .ok_or_else(|| format!("unknown remote profile `{profile_id}`"))?;
+        .find(|server| server.id == server_id)
+        .ok_or_else(|| format!("unknown remote server `{server_id}`"))?;
     let home = instance_home().ok_or_else(|| "home directory is unavailable".to_string())?;
+    let version = resolve_binary_version(server.binary_version.as_deref());
+    let from_path = from_path.map(std::path::PathBuf::from);
+
+    // 立刻给出「安装中」，免得 UI 在第一次 ssh 往返（最长 20s）里毫无反馈。
+    app.state::<Sidecar>().set_state(
+        &app,
+        &key,
+        SlotState::Installing {
+            stage: "probing".to_string(),
+        },
+        None,
+        None,
+    );
+
     let handle = app.clone();
-    let from_path = from.map(std::path::PathBuf::from);
-    tauri::async_runtime::spawn_blocking(move || {
-        ensure_installed(&handle, &home, &profile, from_path.as_deref())
+    let task_key = key.clone();
+    let task_server = server.clone();
+    let task_config = config_path.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let progress = |stage: &str| {
+            handle.state::<Sidecar>().set_state(
+                &handle,
+                &task_key,
+                SlotState::Installing {
+                    stage: stage.to_string(),
+                },
+                None,
+                None,
+            );
+        };
+        let outcome = ensure_installed(
+            &task_server,
+            &home,
+            &version,
+            from_path.as_deref(),
+            &progress,
+        );
+        if let Ok(Some(target)) = &outcome {
+            // 探测出来的架构要落盘：下一次连接就不必再问，也让设置页能显示它。
+            if task_server.remote_arch.is_none() {
+                persist_remote_arch(&task_config, &task_server.id, target);
+            }
+        }
+        outcome
     })
     .await
-    .map_err(|error| format!("install task failed: {error}"))??;
+    .map_err(|error| format!("install task failed: {error}"))?;
 
-    app.state::<Sidecar>().mark_desired(&key);
-    spawn(&app, key)
+    match outcome {
+        Ok(_) => {
+            app.state::<Sidecar>().mark_desired(&key);
+            spawn(&app, key)
+        }
+        Err(error) => {
+            let state = app.state::<Sidecar>();
+            state.note_error(&key, error.clone());
+            let code = if is_host_key_error(&error) {
+                Some("host_key_untrusted".to_string())
+            } else {
+                None
+            };
+            state.set_state(
+                &app,
+                &key,
+                SlotState::Disconnected,
+                Some(error.clone()),
+                code,
+            );
+            Err(error)
+        }
+    }
 }
 
-/// 远端已经有匹配版本的二进制就跳过，否则按决策表装一次。
+/// 把探测到的架构写回 `remote.json`。
+///
+/// 失败只记日志：这是一个可丢的加速信息，不该让一次成功的安装变成失败。
+fn persist_remote_arch(config_path: &Path, server_id: &str, target: &str) {
+    let mut config = crate::remote::config::load(config_path);
+    let Some(server) = config
+        .servers
+        .iter_mut()
+        .find(|server| server.id == server_id)
+    else {
+        return;
+    };
+    if server.remote_arch.as_deref() == Some(target) {
+        return;
+    }
+    server.remote_arch = Some(target.to_string());
+    if let Err(error) = crate::remote::config::save(config_path, &config) {
+        eprintln!("[remote] could not persist remote_arch: {error}");
+    }
+}
+
+/// 远端已经有匹配版本的二进制就跳过，否则按两条路径之一装一次。
+///
+/// 返回 `Some(target)` 表示这次真的探测过架构（调用方据此回写
+/// `remote_arch`）；`None` 表示命中了「远端已装好」的短路，没探测。
 ///
 /// 「先查后装」而不是「每次连接都装」：`--version` 一次 ssh 往返，比再传一次
 /// 十几 MB 便宜一个数量级，而且重连是常态（断线重连、切回前台）。
 fn ensure_installed(
-    app: &AppHandle,
-    home: &std::path::Path,
-    profile: &crate::remote::profile::RemoteProfile,
-    from: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let binary =
-        crate::remote::cache::remote_binary_path(&profile.instance_root, &profile.binary_version);
+    server: &RemoteServer,
+    home: &Path,
+    version: &str,
+    from: Option<&Path>,
+    progress: &dyn Fn(&str),
+) -> Result<Option<String>, String> {
     // 用户显式给了文件就是显式动作：不能被「远端已经有一份」短路掉。他之所以
-    // 走路径 3，往往正是因为远端的旧二进制跑不起来，保留它等于把问题留在原地。
-    if from.is_none() {
-        let probe = format!(
-            "if [ -x {binary} ]; then {binary} --version; fi",
-            binary = sh_quote(&binary)
-        );
-        if let Ok(output) = run_remote(&profile.host, &probe) {
-            let reported = output.trim();
-            if !reported.is_empty() && reported.contains(&profile.binary_version) {
-                return Ok(());
-            }
+    // 自带文件，往往正是因为远端那份跑不起来，保留它等于把问题留在原地。
+    if from.is_none() && server.remote_arch.is_some() && remote_reports_version(server, version) {
+        return Ok(None);
+    }
+
+    progress("probing");
+    let output = run_remote(
+        server.host.as_str(),
+        server.port,
+        crate::remote::probe::probe_command(),
+    )?;
+    let target = crate::remote::probe::parse_arch(&output)?;
+
+    if let Some(configured) = &server.remote_arch {
+        if configured != target {
+            return Err(format!(
+                "server `{}` is configured for {configured} but the remote is {target}; \
+                 refusing to upload a binary built for another architecture",
+                server.id
+            ));
         }
     }
 
-    let probe_output = run_remote(&profile.host, crate::remote::probe::probe_command())?;
-    let caps = crate::remote::probe::parse_caps(&probe_output, &probe_output)?;
-    if caps.target != profile.remote_arch {
-        return Err(format!(
-            "profile `{}` is configured for {} but the remote is {}; \
-             refusing to upload a binary built for another architecture",
-            profile.id, profile.remote_arch, caps.target
-        ));
+    if from.is_none() && remote_reports_version(server, version) {
+        return Ok(Some(target.to_string()));
     }
 
     let fetcher = crate::remote::fetch::HttpFetcher;
-    // 进度按**项目**回推（spec §4.1 第 7 步）：两个项目同时首次连接时，用户要能
-    // 分清是哪个在下载。事件名带 slot，与收帧的事件名同一套命名。
-    let slot = ProfileKey::Remote(profile.id.clone());
-    let progress = |stage: crate::remote::install::InstallStage| {
-        let _ = app.emit(
-            &event_name("install/progress", &slot),
-            serde_json::json!({ "stage": stage.as_str() }),
-        );
-    };
-    crate::remote::install::install(
+    crate::remote::install::install_for_server(
         &fetcher,
         home,
-        &profile.instance_root,
-        caps.target,
-        &profile.binary_version,
-        &caps,
-        &profile.host,
+        server,
+        version,
+        target,
         from,
-        Some(&progress),
+        Some(progress),
     )?;
-    // 装完立刻清旧版本缓存，避免每次升级多留十几 MB。
-    let _ = crate::remote::cache::prune(home, &profile.binary_version);
-    Ok(())
+    Ok(Some(target.to_string()))
 }
+
+/// 远端 `<binary> --version` 里是否出现了 `version`。
+///
+/// 任何失败（连不上、二进制不存在、输出里没有版本号）都返回 `false`——「查不到
+/// 就装一次」是安全的方向，反过来会把没装的机器当成装好了。
+fn remote_reports_version(server: &RemoteServer, version: &str) -> bool {
+    let binary = format!("\"{}\"", crate::remote::argv::remote_binary_expr(version));
+    let probe = format!("if [ -x {binary} ]; then {binary} --version; fi");
+    match run_remote(&server.host, server.port, &probe) {
+        Ok(output) => output.contains(version),
+        Err(_) => false,
+    }
+}
+
 /// 用户主动断开：撤销「希望连着」再杀进程。
 ///
 /// **顺序很重要**：先撤销意图，监督循环才不会在下一轮立刻把进程拉回来。
@@ -820,132 +1214,181 @@ fn ensure_installed(
 /// 「开关开着才能断开」会让远端进程留在那里没有入口可以杀——`kill_remote_slots`
 /// 同理。`every_remote_command_is_gated_or_is_cleanup` 把这条例外钉在测试里。
 #[tauri::command]
-pub fn remote_disconnect(app: AppHandle, profile_id: String) -> Result<(), String> {
-    let key = ProfileKey::Remote(profile_id);
-    app.state::<Sidecar>().unmark_desired(&key);
+pub fn remote_disconnect(app: AppHandle, server_id: String) -> Result<(), String> {
+    let key = ProfileKey::Remote(server_id);
+    let state = app.state::<Sidecar>();
+    state.unmark_desired(&key);
     kill_sidecar(&app, &key);
-    app.state::<Sidecar>().remove_slot(&key);
-    // 用户主动断开不是故障：清掉原因，否则设置页会一直挂着上一次的红字。
-    app.state::<Sidecar>().clear_error(&key);
+    state.remove_slot(&key);
+    // 用户主动断开不是故障：清掉原因与错误码，否则设置页会一直挂着上一次的红字。
+    state.clear_error(&key);
+    state.set_state(&app, &key, SlotState::Disconnected, None, None);
     Ok(())
 }
 
 /// 当前所有槽位状态。只在远端开关开着时可用。
+///
+/// 数据源是**内存里的状态表**，不是「槽位里有没有子进程」：后者无法区分
+/// 「ssh 起了但还没握手」与「真的连上了」。
 #[tauri::command]
 pub fn remote_status(app: AppHandle) -> Result<serde_json::Value, String> {
     remote_gate()?;
     let state = app.state::<Sidecar>();
-    let slots: serde_json::Map<String, serde_json::Value> = state
-        .keys()
-        .into_iter()
-        .map(|key| {
-            let status = state.status_of(&key).to_string();
-            let error = state.last_error(&key);
-            (
-                key.as_str().to_string(),
-                serde_json::json!({
-                    "status": status,
-                    "lastError": error,
-                }),
-            )
-        })
-        .collect();
+    let mut slots = serde_json::Map::new();
+    for key in remote_status_keys(&state) {
+        let slot_state = state.state_of(&key);
+        let mut entry = serde_json::json!({ "status": slot_state.as_str() });
+        if let Some(stage) = slot_state.stage() {
+            entry["stage"] = serde_json::Value::String(stage.to_string());
+        }
+        if let Some(error) = state.last_error(&key) {
+            entry["lastError"] = serde_json::Value::String(error);
+        }
+        if let Some(code) = state.error_code(&key) {
+            entry["errorCode"] = serde_json::Value::String(code);
+        }
+        slots.insert(key.as_str().to_string(), entry);
+    }
     Ok(serde_json::json!({ "slots": slots }))
 }
 
-/// 前端渲染入口用：开关关着就不渲染任何远端 UI（spec §5.3.1）。
+/// `remote_status` 要报告哪些槽位：已登记的句柄 + 有状态的槽位。
+///
+/// 两处都要看：安装失败时槽位从未登记句柄，但它有 `disconnected` 与错误码，
+/// 设置页正需要显示那条红字。
+fn remote_status_keys(state: &Sidecar) -> Vec<ProfileKey> {
+    // 本地槽位不进这份表：`remote_status` 是远端设置页的数据源，本地 sidecar
+    // 的可用性由 `rpc` 自己的错误回答，混进来只会让前端多一条要过滤的条目。
+    let mut keys: Vec<ProfileKey> = state
+        .keys()
+        .into_iter()
+        .filter(|key| matches!(key, ProfileKey::Remote(_)))
+        .collect();
+    for key in state.known_state_keys() {
+        if matches!(key, ProfileKey::Remote(_)) && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// 前端渲染入口用：开关关着就不渲染任何远端 UI。
 #[tauri::command]
 pub fn remote_enabled() -> bool {
     remote_enabled_now()
 }
 
-/// 已配置的远端项目 + 功能是否可用。
+/// 已配置的远端服务器 + 功能是否可用。
 ///
-/// 闸门关时返回 `{enabled:false, profiles:[]}` 而**不是**报错：设置页需要知道
+/// 闸门关时返回 `{enabled:false, servers:[]}` 而**不是**报错：设置页需要知道
 /// 「这个功能不可用」才能不渲染入口，报错只会让它显示一条红色异常。
 #[tauri::command]
 pub fn remote_list() -> Result<serde_json::Value, String> {
     if !remote_enabled_now() {
-        return Ok(serde_json::json!({ "enabled": false, "profiles": [] }));
+        return Ok(serde_json::json!({ "enabled": false, "servers": [] }));
     }
     let config = crate::remote::config::load(&remote_config_path());
     Ok(serde_json::json!({
         "enabled": true,
-        "profiles": config.profiles,
+        "servers": config.servers,
     }))
 }
 
-/// 新增或覆盖一个远端项目（按 `id` 匹配）。
+/// 新增或覆盖一台远端服务器（按 `id` 匹配）。
 ///
-/// 覆盖而不是新增是刻意的：设置页「编辑」与「新增」走同一个入口，用 id 判断
-/// 语义，避免出现两份同 id 的配置——那会让 `remote.json` 里的槽位概念失效。
+/// **纯本地操作，不发任何 ssh**：保存配置时连不上服务器是常态（用户先填好、
+/// 之后再连），在这里探测会让「保存」按钮在断网时变成一条报错。
 #[tauri::command]
-pub fn remote_upsert(profile: serde_json::Value) -> Result<serde_json::Value, String> {
+pub async fn remote_upsert(server: serde_json::Value) -> Result<serde_json::Value, String> {
     remote_gate()?;
-    let mut validated = crate::remote::rpc::validate_profile_payload(&profile)?;
-    // `instance_root` 由 App 派生，不由用户填（spec §4.9）：探测远端 `$HOME`，
-    // 拼成 `<home>/.yi-agent-projects/<id>/.yi-agent`。放在保存时做而不是连接时：
-    // 连接要重试很多次，而这个值一旦定下就该是确定的，每次连接重探只会让
-    // 「同一 profile 在不同时刻指向不同状态目录」成为可能。
-    if crate::remote::rpc::needs_instance_root(&validated) {
-        let home = run_remote(
-            &validated.host,
-            crate::remote::probe::expand_home_probe_command(),
-        )?
-        .trim()
-        .to_string();
-        validated.instance_root =
-            crate::remote::profile::derive_instance_root(&home, &validated.id)?;
-    }
-    // 判据 24：远端项目路径必须**现在**就验，而不是等 app-server 起来由
-    // `resolve_workdir` 报 `working directory does not exist`——那时用户已经
-    // 等了安装与握手，而真正的原因（路径写错）早就可查。
-    let check = format!(
-        "test -d {} && echo YI_PATH_OK",
-        crate::remote::sh_quote(&validated.remote_path)
-    );
-    let answer = run_remote(&validated.host, &check)?;
-    if !answer.contains("YI_PATH_OK") {
-        return Err(format!(
-            "remote path `{}` is not a directory on `{}`",
-            validated.remote_path, validated.host
-        ));
-    }
     let path = remote_config_path();
     let mut config = crate::remote::config::load(&path);
+    // 编辑时把被编辑的那一条从「已占用 id」里排除：否则它会与自己冲突，
+    // 被静默改名成 `<id>-2`。
+    let editing_id = server
+        .get("id")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let existing_ids: Vec<String> = config
+        .servers
+        .iter()
+        .filter(|existing| Some(&existing.id) != editing_id.as_ref())
+        .map(|existing| existing.id.clone())
+        .collect();
+
+    let mut validated = crate::remote::rpc::validate_server_payload(&server, &existing_ids)?;
     match config
-        .profiles
+        .servers
         .iter()
         .position(|existing| existing.id == validated.id)
     {
-        Some(index) => config.profiles[index] = validated.clone(),
-        None => config.profiles.push(validated.clone()),
+        Some(index) => {
+            // 编辑同一台服务器（host 与 port 未变）且表单未显式覆盖 remote_arch 时，
+            // 保留已探测到的架构，避免改个显示名或版本号后丢失缓存的 remote_arch。
+            let existing = &config.servers[index];
+            if validated.remote_arch.is_none()
+                && existing.host == validated.host
+                && existing.port == validated.port
+            {
+                validated.remote_arch = existing.remote_arch.clone();
+            }
+            config.servers[index] = validated.clone();
+        }
+        None => config.servers.push(validated.clone()),
     }
     crate::remote::config::save(&path, &config).map_err(|error| error.to_string())?;
-    Ok(serde_json::json!({ "id": validated.id }))
+    Ok(serde_json::json!({ "id": validated.id, "server": validated }))
 }
 
-/// 删掉一个远端项目：先断开（否则监督循环会继续为重连而持有它），再落盘。
+/// 删掉一台远端服务器：先断开（否则监督循环会继续为重连而持有它），再落盘。
 #[tauri::command]
-pub fn remote_remove(app: AppHandle, profile_id: String) -> Result<(), String> {
+pub fn remote_remove(app: AppHandle, server_id: String) -> Result<(), String> {
     remote_gate()?;
-    crate::remote::profile::validate_profile_id(&profile_id).map_err(|e| e.to_string())?;
+    validate_profile_id(&server_id).map_err(|e| e.to_string())?;
 
     let path = remote_config_path();
     let mut config = crate::remote::config::load(&path);
-    let before = config.profiles.len();
-    config.profiles.retain(|profile| profile.id != profile_id);
-    if config.profiles.len() == before {
-        return Err(format!("unknown remote profile `{profile_id}`"));
+    let before = config.servers.len();
+    config.servers.retain(|server| server.id != server_id);
+    if config.servers.len() == before {
+        return Err(format!("unknown remote server `{server_id}`"));
     }
-    // 顺序：先断开再落盘。断开撤销「希望连着」的意图并杀掉进程；此时 profile
-    // 还在 `remote.json` 里，所以即使监督循环恰好在这一刻醒来，它拉起的也是一
-    // 个已知 profile（随后被 kill_sidecar 收掉）。反过来的话，落盘成功后到断开
-    // 之间会有一个窗口：槽位仍被标记为 desired，而 `remote.json` 里已经找不到
-    // 它，重连表现为「unknown remote profile」这种看不出因果的错误。
-    remote_disconnect(app, profile_id)?;
+    // 顺序：先断开再落盘。断开撤销「希望连着」的意图并杀掉进程；此时 server
+    // 还在 `remote.json` 里，所以即使监督循环恰好在这一刻醒来，它拉起的也是
+    // 一个已知 server（随后被 kill_sidecar 收掉）。反过来的话，落盘成功后到
+    // 断开之间会有一个窗口：槽位仍被标记为 desired，而 `remote.json` 里已经
+    // 找不到它，重连表现为「unknown remote server」这种看不出因果的错误。
+    remote_disconnect(app, server_id)?;
     crate::remote::config::save(&path, &config).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// 信任一台主机：`ssh-keyscan` 取指纹并追加 `~/.ssh/known_hosts`。
+///
+/// **必须先过闸**：这是会往用户 `known_hosts` 写内容的动作，开关关着时不该
+/// 可达。静态审计 `every_remote_command_is_gated_or_is_cleanup` 也钉着这一点。
+#[tauri::command]
+pub async fn remote_trust_host(host: String, port: Option<u16>) -> Result<String, String> {
+    remote_gate()?;
+    let host = host.trim().to_string();
+    if host.is_empty() {
+        return Err("host must not be empty".to_string());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        // 这里也走 ssh 的白名单：把非法 host 交给 ssh-keyscan 等于把一条
+        // 未经校验的字符串递进外部进程。
+        if !crate::remote::profile::host_is_safe(&host) {
+            return Err(format!(
+                "host `{host}` must look like `user@host` with no shell metacharacters"
+            ));
+        }
+        crate::remote::trust_host_key(&host, port)
+    })
+    .await
+    .map_err(|error| format!("trust task failed: {error}"))?;
+    result
 }
 
 /// Launch one `yi-agent app-server` and return its event stream.
@@ -957,38 +1400,17 @@ fn spawn_once(
         ProfileKey::Local => spawn_local_once(app, key),
         ProfileKey::Remote(id) => {
             let config = crate::remote::config::load(&remote_config_path());
-            let profile = config
-                .profiles
+            let server = config
+                .servers
                 .iter()
-                .find(|profile| &profile.id == id)
-                .ok_or_else(|| format!("unknown remote profile `{id}`"))?;
-            spawn_remote_once(app, key, profile)
+                .find(|server| &server.id == id)
+                .ok_or_else(|| format!("unknown remote server `{id}`"))?;
+            spawn_remote_once(app, key, server)
         }
     }
 }
 
-/// `<本机 instance_home>/remote-status.json`，app-server 读它来回答
-/// `remote/relayTargets` 的 `available`（spec §4.6、§4.9）。
-fn remote_status_path() -> PathBuf {
-    instance_home()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("remote-status.json")
-}
-
-/// 把槽位状态写进旁路文件。失败**只记日志**：这是可丢的运行时状态，
-/// 不该让连接流程因为它失败。
-fn publish_status(slot: &ProfileKey, status: crate::remote::status::SlotStatus) {
-    let ProfileKey::Remote(id) = slot else {
-        // 本地槽位不该出现在这个文件里：它的可用性是显然的，
-        // 而且 phones 只关心远端项目。
-        return;
-    };
-    if let Err(error) = crate::remote::status::write_status(&remote_status_path(), id, status) {
-        eprintln!("[{}] could not publish status: {error}", slot.as_str());
-    }
-}
-
-/// `<本机 instance_home>/remote.json`（spec §4.9）。
+/// `<本机 instance_home>/remote.json`。
 fn remote_config_path() -> PathBuf {
     instance_home()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -999,17 +1421,16 @@ fn remote_config_path() -> PathBuf {
 ///
 /// 之所以能直接复用 stdio 协议：ssh 只负责把本地管道接到远端进程的
 /// stdin/stdout，对上层完全等价于本地 sidecar。**代价**是 stderr 会混入 ssh
-/// 自己的诊断信息（`Connection closed by ...`），所以远端日志必须能区分来源。
+/// 自己的诊断信息（`Connection closed by ...`），所以远端日志必须能区分来源，
+/// 而 `Host key verification failed` 更要被单独识别出来。
 fn spawn_remote_once(
     app: &AppHandle,
     key: &ProfileKey,
-    profile: &crate::remote::profile::RemoteProfile,
+    server: &RemoteServer,
 ) -> Result<tauri::async_runtime::Receiver<CommandEvent>, String> {
-    let binary =
-        crate::remote::cache::remote_binary_path(&profile.instance_root, &profile.binary_version);
-    let relay = crate::remote::profile::derive_relay(configured_relay().as_deref(), &profile.id);
-    let argv = crate::remote::argv::remote_argv(profile, &binary, relay.as_deref())
-        .map_err(|error| error.to_string())?;
+    let version = resolve_binary_version(server.binary_version.as_deref());
+    let argv =
+        crate::remote::argv::remote_argv(server, &version).map_err(|error| error.to_string())?;
 
     let (rx, child) = app
         .shell()
@@ -1020,8 +1441,9 @@ fn spawn_remote_once(
 
     app.state::<Sidecar>()
         .set_slot(key.clone(), Arc::new(Mutex::new(Some(child))));
-    // 进程起来了但还没握手：对手机而言「连接中」，不是「可用」。
-    publish_status(key, crate::remote::status::SlotStatus::Connecting);
+    // 进程起来了但还没收到任何协议帧：只能是 `Connecting`，绝不是 `Connected`。
+    app.state::<Sidecar>()
+        .set_state(app, key, SlotState::Connecting, None, None);
 
     Ok(rx)
 }
@@ -1072,15 +1494,6 @@ fn spawn_local_once(
 /// （spec §4.6 障碍二：任一槽位退出清空整张表，会让其余槽位的 RPC 立刻报
 /// "sidecar not running"）。
 fn clear_child(app: &AppHandle, key: &ProfileKey) {
-    if matches!(key, ProfileKey::Remote(_)) {
-        // 进程没了：手机会在下一次 `relayTargets` 看到不可用。
-        if let Ok(mut guard) = REPORTED_CONNECTED.lock() {
-            guard
-                .get_or_insert_with(std::collections::HashSet::new)
-                .remove(key.as_str());
-        }
-        publish_status(key, crate::remote::status::SlotStatus::Disconnected);
-    }
     if let Some(cell) = app.state::<Sidecar>().slot(key) {
         if let Ok(mut guard) = cell.lock() {
             *guard = None;
@@ -1088,35 +1501,41 @@ fn clear_child(app: &AppHandle, key: &ProfileKey) {
     }
 }
 
-/// 已标记为 `Connected` 的远端槽位。首帧之后不再重复写盘：这条路径每帧都跑，
-/// 每次都写 JSON 会在流式输出时把磁盘打满。
-static REPORTED_CONNECTED: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
-    std::sync::Mutex::new(None);
-
-fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) {
+/// 把一帧 stdout 分发给前端。返回「这一帧是否让远端槽位首次进入 `Connected`」。
+///
+/// 返回而不是自己判「已经连过没有」是有意的：监督循环的每一次尝试都需要知道
+/// **本轮**是否连上过，才能决定「从未连上就退出」时要不要把 stderr 尾部和
+/// `host_key_untrusted` 报出去。
+fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
     let line = text.trim();
     if line.is_empty() {
-        return;
+        return false;
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         eprintln!("[sidecar] dropping non-JSON line: {line}");
-        return;
+        return false;
     };
 
-    // 第一帧能解析 = 远端 app-server 真的在说话（ssh 已连上且进程已 exec）。
-    // 真正的 `initialize` 由前端发，桥接层只凭「有合法协议帧」判定可用。
-    if let ProfileKey::Remote(id) = slot {
-        let mut guard = REPORTED_CONNECTED
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let reported = guard.get_or_insert_with(std::collections::HashSet::new);
-        if reported.insert(id.clone()) {
-            publish_status(slot, crate::remote::status::SlotStatus::Connected);
+    // 第一帧能解析成 JSON-RPC = 远端 app-server 真的在说话（ssh 已连上且进程
+    // 已 exec）。真正的 `initialize` 由前端发，桥接层只凭「有合法协议帧」判定
+    // 可用——在那之前调用方看到的一直是 `Connecting`。
+    // 只有**真的**是 JSON-RPC 帧才算连上。任何能解析的 JSON（比如把 `{}` 当
+    // 答案）在 `classify` 里是 `Garbage`，而那说明对端根本没有在按协议说话——
+    // 此时报 `connected` 就是给用户点了一盏假绿灯，紧接着每个 RPC 都会超时。
+    let frame = classify(&value);
+    let mut became_connected = false;
+    if let ProfileKey::Remote(_) = slot {
+        if frame != Frame::Garbage {
+            let state = app.state::<Sidecar>();
+            if state.state_of(slot) != SlotState::Connected {
+                state.set_state(app, slot, SlotState::Connected, None, None);
+                became_connected = true;
+            }
         }
     }
 
-    match classify(&value) {
+    match frame {
         Frame::ReverseRequest => {
             let _ = app.emit(&event_name("request", slot), &value);
         }
@@ -1133,6 +1552,7 @@ fn forward_stdout(app: &AppHandle, slot: &ProfileKey, bytes: &[u8]) {
             );
         }
     }
+    became_connected
 }
 
 #[cfg(test)]
@@ -1421,15 +1841,19 @@ mod tests {
         );
     }
 
-    /// 槽位表的 status 只反映该槽位，不会因别的槽位有空句柄而误报。
+    /// 槽位状态只反映该槽位，不会因别的槽位有空句柄而误报。
+    ///
+    /// 「有句柄」**不再**等于 `connected`：进程起了但没握手的槽位是
+    /// `Connecting`，而从未安装过的槽位是 `Disconnected`。
     #[test]
-    fn status_is_per_slot() {
+    fn state_is_per_slot() {
         let state = Sidecar::new();
         state.set_slot(ProfileKey::Local, Arc::new(Mutex::new(None)));
-        assert_eq!(state.status_of(&ProfileKey::Local), "connecting");
+        state.store_state(&ProfileKey::Local, SlotState::Connecting);
+        assert_eq!(state.state_of(&ProfileKey::Local), SlotState::Connecting);
         assert_eq!(
-            state.status_of(&ProfileKey::Remote("alpha".into())),
-            "disconnected"
+            state.state_of(&ProfileKey::Remote("alpha".into())),
+            SlotState::Disconnected
         );
     }
 
@@ -1446,11 +1870,11 @@ mod tests {
     }
 
     #[test]
-    fn remote_status_starts_disconnected_for_an_unknown_profile() {
+    fn remote_status_starts_disconnected_for_an_unknown_server() {
         let state = Sidecar::new();
         assert_eq!(
-            state.status_of(&ProfileKey::Remote("nope".into())),
-            "disconnected"
+            state.state_of(&ProfileKey::Remote("nope".into())),
+            SlotState::Disconnected
         );
     }
 
@@ -1609,7 +2033,7 @@ mod tests {
         state.remove_slot(&key);
 
         assert!(!state.is_desired(&key), "a revoked slot must not respawn");
-        assert_eq!(state.status_of(&key), "disconnected");
+        assert_eq!(state.state_of(&key), SlotState::Disconnected);
         assert!(state.keys().is_empty());
     }
 
@@ -1670,41 +2094,136 @@ mod tests {
         assert!(should_retry(&ProfileKey::Local, 1_000));
     }
 
-    /// `Connected` 只在首帧写一次。
-    ///
-    /// 这条路径每帧都跑（流式输出一秒几十帧），每帧都做一次读-改-写 JSON
-    /// 会把磁盘打满，而且这些写没有任何新信息。
+    /// `SlotState` → 事件载荷：状态串必须与 CONTRACTS.md 逐字一致。
     #[test]
-    fn connected_is_published_once_per_slot() {
-        use crate::remote::status::SlotStatus;
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("remote-status.json");
-
-        // 模拟 forward_stdout 的记账逻辑。
-        let mut reported = std::collections::HashSet::new();
-        for _ in 0..50 {
-            if reported.insert("proj-foo".to_string()) {
-                crate::remote::status::write_status(&path, "proj-foo", SlotStatus::Connected)
-                    .unwrap();
+    fn slot_states_map_to_the_contract_strings() {
+        assert_eq!(SlotState::Disconnected.as_str(), "disconnected");
+        assert_eq!(SlotState::Connecting.as_str(), "connecting");
+        assert_eq!(SlotState::Connected.as_str(), "connected");
+        assert_eq!(
+            SlotState::Installing {
+                stage: "downloading".into()
             }
-        }
-
-        assert_eq!(reported.len(), 1);
-        let map = crate::remote::status::read_status(&path);
-        assert_eq!(map.get("proj-foo"), Some(&SlotStatus::Connected));
+            .as_str(),
+            "installing"
+        );
     }
 
-    /// 重连后必须能重新记为 Connected：清空记账的那一步不能漏。
+    /// `stage` 只出现在 `Installing` 上，且四种阶段名是外部契约。
     #[test]
-    fn a_reconnect_can_republish_connected() {
-        let mut reported: std::collections::HashSet<String> =
-            ["proj-foo".to_string()].into_iter().collect();
-        // clear_child 会把它摘掉。
-        reported.remove("proj-foo");
-        assert!(
-            reported.insert("proj-foo".to_string()),
-            "after a disconnect the slot must be reportable again"
+    fn only_the_installing_state_carries_a_stage() {
+        for stage in ["probing", "downloading", "uploading", "unpacking"] {
+            let payload = status_payload(
+                &SlotState::Installing {
+                    stage: stage.to_string(),
+                },
+                None,
+                None,
+            );
+            assert_eq!(payload.state, "installing");
+            assert_eq!(payload.stage.as_deref(), Some(stage));
+        }
+        for state in [
+            SlotState::Disconnected,
+            SlotState::Connecting,
+            SlotState::Connected,
+        ] {
+            let payload = status_payload(&state, None, None);
+            assert_eq!(payload.stage, None, "{state:?} must not claim a stage");
+        }
+    }
+
+    /// 序列化后的字段名是 camelCase：前端读的是 `errorCode`，不是 `error_code`。
+    #[test]
+    fn the_status_payload_serializes_to_the_contract_shape() {
+        let payload = status_payload(
+            &SlotState::Installing {
+                stage: "uploading".to_string(),
+            },
+            Some("boom".to_string()),
+            Some("host_key_untrusted".to_string()),
         );
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value["state"], "installing");
+        assert_eq!(value["stage"], "uploading");
+        assert_eq!(value["reason"], "boom");
+        assert_eq!(value["errorCode"], "host_key_untrusted");
+        assert!(value.get("error_code").is_none(), "{value}");
+    }
+
+    /// 没有的可选字段不该出现（而不是出现为 `null`）：前端据此区分「没设置」。
+    #[test]
+    fn absent_optional_fields_are_omitted_from_the_payload() {
+        let value =
+            serde_json::to_value(status_payload(&SlotState::Connected, None, None)).unwrap();
+        assert_eq!(value, serde_json::json!({"state": "connected"}));
+    }
+
+    /// 状态表是 `remote_status` 的唯一真源：未登记的槽位默认 `Disconnected`。
+    #[test]
+    fn an_unrecorded_slot_is_disconnected() {
+        let state = Sidecar::new();
+        let key = ProfileKey::Remote("nope".into());
+        assert_eq!(state.state_of(&key), SlotState::Disconnected);
+        assert_eq!(state.error_code(&key), None);
+    }
+
+    #[test]
+    fn the_state_map_tracks_the_latest_transition() {
+        let state = Sidecar::new();
+        let key = ProfileKey::Remote("a".into());
+        state.store_state(
+            &key,
+            SlotState::Installing {
+                stage: "probing".into(),
+            },
+        );
+        assert_eq!(state.state_of(&key).stage(), Some("probing"));
+        state.store_state(&key, SlotState::Connected);
+        assert_eq!(state.state_of(&key), SlotState::Connected);
+        assert!(state.known_state_keys().contains(&key));
+    }
+
+    /// 主机指纹未信任时必须立刻停手：重试 5 次只是白撞同一面墙。
+    #[test]
+    fn a_host_key_failure_short_circuits_the_retry_loop() {
+        assert_eq!(
+            classify_exit("Warning: Permanently added 'x'\nHost key verification failed."),
+            ExitVerdict::HostKeyUntrusted
+        );
+        assert_eq!(
+            classify_exit("ssh: connect to host example port 22: Connection refused"),
+            ExitVerdict::Retry
+        );
+        assert_eq!(classify_exit(""), ExitVerdict::Retry);
+    }
+
+    /// stderr 缓冲只保留尾部：真正的原因总在最后几行。
+    #[test]
+    fn the_stderr_buffer_keeps_only_the_tail() {
+        let mut buffer = String::new();
+        for _ in 0..100 {
+            append_tail(&mut buffer, "filler-line-before-the-real-error\n");
+        }
+        append_tail(&mut buffer, "Host key verification failed.\n");
+        assert!(buffer.len() <= STDERR_TAIL_LIMIT, "{}", buffer.len());
+        assert!(
+            buffer.ends_with("Host key verification failed.\n"),
+            "the tail must survive: {buffer}"
+        );
+        assert!(is_host_key_error(&buffer));
+    }
+
+    /// 多字节字符不能被截成半个（`String::drain` 的边界必须是字符边界）。
+    #[test]
+    fn the_stderr_buffer_never_splits_a_multibyte_char() {
+        let mut buffer = String::new();
+        for _ in 0..2000 {
+            append_tail(&mut buffer, "远端拒绝连接\n");
+        }
+        assert!(buffer.len() <= STDERR_TAIL_LIMIT + 32);
+        // 能走到这里就说明没有 panic；再确认它仍是合法 UTF-8 文本。
+        assert!(buffer.contains("远端"));
     }
 
     // `configured_relay` reads a process-global env var. Cargo runs tests in
@@ -1991,5 +2510,27 @@ mod tests {
         let home = Path::new("/Users/example");
         assert_eq!(sidecar_cwd_from(None, Some(home)), Some(home.to_path_buf()));
         assert_eq!(sidecar_cwd_from(None, None), None);
+    }
+
+    /// 重复 spawn 同一槽位时，代数单调递增并令旧监督循环立即失效；不同槽位互不干扰。
+    #[test]
+    fn bumping_generation_invalidates_previous_supervisor_only_for_that_slot() {
+        let state = Sidecar::new();
+        let a = ProfileKey::Remote("box-a".into());
+        let b = ProfileKey::Remote("box-b".into());
+
+        let gen_a1 = state.bump_generation(&a);
+        let gen_b1 = state.bump_generation(&b);
+        assert!(state.is_current_generation(&a, gen_a1));
+        assert!(state.is_current_generation(&b, gen_b1));
+
+        let gen_a2 = state.bump_generation(&a);
+        assert_ne!(gen_a1, gen_a2);
+        assert!(!state.is_current_generation(&a, gen_a1));
+        assert!(state.is_current_generation(&a, gen_a2));
+        assert!(
+            state.is_current_generation(&b, gen_b1),
+            "bumping slot a must not invalidate slot b"
+        );
     }
 }

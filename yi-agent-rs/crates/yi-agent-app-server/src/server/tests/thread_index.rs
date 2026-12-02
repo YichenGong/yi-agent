@@ -337,7 +337,7 @@ async fn unknown_method_returns_method_not_found() {
     // 每个域模块实现了的方法都必须路由到它自己的域。这是 `domain_for` 那张
     // 手维护表的回归网:漏掉一个前缀不会编译报错、也不会让任何测试失败,只会
     // 把一个**本来能工作**的 RPC 静默降级成 `method_not_found`(`device/*`
-    // 在重构期间就是这么坏的)。共 72 行,覆盖除 `initialize`(由 `serve()`
+    // 在重构期间就是这么坏的)。共 75 行,覆盖除 `initialize`(由 `serve()`
     // 自己处理)之外的全部域方法。新增域方法时必须同步加一行。
     for (method, expected) in [
         // ---- Ui(`ui/*`,外加并入的 `config/read`) ----
@@ -420,6 +420,8 @@ async fn unknown_method_returns_method_not_found() {
         ("thread/start", Domain::Thread),
         ("thread/subscribe", Domain::Thread),
         ("thread/view/read", Domain::Thread),
+        // ---- Fs(只读文件系统枚举,供远端槽位浏览服务器目录) ----
+        ("fs/listDir", Domain::Fs),
         // ---- Agent ----
         ("agent/cancel", Domain::Agent),
         ("agent/cancel/preview", Domain::Agent),
@@ -593,9 +595,6 @@ async fn eof_exits_gracefully() {
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
             skills_home: PathBuf::new(),
-            remote_dir: PathBuf::new(),
-            // 旁支宿主资源必须落在隔离目录:空 remote_dir + None 会让 serve()
-            // 把 side-conversations/ 建到当前工作目录(源码树)。
             live_side_parents: None,
             // 这些用例不碰旁支:桥接由 `serve()` 按生产路径自建。但活父表必须
             // 注入,否则解析器看到的不是本进程发布的那一张。
@@ -684,9 +683,6 @@ async fn oversized_frame_returns_err() {
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
             skills_home: PathBuf::new(),
-            remote_dir: PathBuf::new(),
-            // 旁支宿主资源必须落在隔离目录:空 remote_dir + None 会让 serve()
-            // 把 side-conversations/ 建到当前工作目录(源码树)。
             live_side_parents: None,
             // 这些用例不碰旁支:桥接由 `serve()` 按生产路径自建。但活父表必须
             // 注入,否则解析器看到的不是本进程发布的那一张。

@@ -60,6 +60,33 @@ function effectiveKeyLabel(effective: EffectiveModel): string {
 }
 
 /**
+ * 「这一页的模型清单属于谁」。
+ *
+ * 非空 = 目标是一台远端服务器：`model/*` 走的是那台机器的 app-server，读写的是它自己的
+ * `~/.yi-agent/models.json`。文案必须显式说出来，否则用户会以为在这里改的是本机清单
+ * （或以为本机密钥会自动带过去），两种误解都以「莫名 401 / 找不到模型」收场。
+ */
+export type ModelsTargetServer = { label: string; host: string };
+
+/** 远端目标的横幅：说明写入位置、且不复制本机密钥。 */
+function TargetServerBanner({ target }: { target: ModelsTargetServer }) {
+  return (
+    <div className="rounded-lg border border-line-strong bg-raised px-3 py-2 text-xs text-fg-muted">
+      <p>
+        {`正在为服务器 ${target.label} (${target.host}) 配置 `}
+        <code className="rounded bg-surface px-1 py-0.5 text-[11px]">
+          ~/.yi-agent/models.json
+        </code>
+        {` —— 仅写入远端，不会复制本机密钥。`}
+      </p>
+      <p className="mt-1 text-fg-subtle">
+        这里看到的是那台服务器上的模型清单，与本机清单互不影响。
+      </p>
+    </div>
+  );
+}
+
+/**
  * 桌面「模型」设置页。
  *
  * 机器级模型清单（`~/.yi-agent/models.json`）的增删改，外加两个全局引用
@@ -74,9 +101,15 @@ function effectiveKeyLabel(effective: EffectiveModel): string {
 export function SettingsModelsTab({
   call,
   isMobile = false,
+  targetServer = null,
 }: {
   call?: ModelsCall;
   isMobile?: boolean;
+  /**
+   * 非空时表示本页读写的是该服务器上的模型清单（文案见 `TargetServerBanner`）。
+   * 缺省（`null`/`undefined`）行为逐字节不变：仍是本机全局清单。
+   */
+  targetServer?: ModelsTargetServer | null;
 }) {
   const rpc = call as ModelRpc | undefined;
 
@@ -336,7 +369,7 @@ export function SettingsModelsTab({
   })();
 
   if (draft !== null) {
-    return (
+    const form = (
       <SettingsModelForm
         draft={draft}
         existingEntry={existingEntry}
@@ -355,6 +388,16 @@ export function SettingsModelsTab({
         onCancel={cancelDraft}
       />
     );
+    // 远端目标：表单上方多一条横幅，说明这条配置写在哪台机器上；本机目标原样返回。
+    if (targetServer === null) return form;
+    return (
+      <div className="flex flex-col">
+        <div className="px-5 pt-5">
+          <TargetServerBanner target={targetServer} />
+        </div>
+        {form}
+      </div>
+    );
   }
 
   return (
@@ -364,7 +407,9 @@ export function SettingsModelsTab({
         <div className="min-w-0">
           <h2 className="text-sm font-medium text-fg">模型</h2>
           <p className="mt-1 text-xs text-fg-subtle">
-            管理本机全局模型清单及默认分配。
+            {targetServer
+              ? `管理服务器 ${targetServer.label} (${targetServer.host}) 上的模型清单。`
+              : "管理本机全局模型清单及默认分配。"}
           </p>
         </div>
         <button
@@ -378,6 +423,8 @@ export function SettingsModelsTab({
           添加模型
         </button>
       </div>
+
+      {targetServer !== null && <TargetServerBanner target={targetServer} />}
 
       {/* 全局提示区 */}
       {actionError !== null && (

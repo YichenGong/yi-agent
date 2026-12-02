@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   SessionGroup,
   ThreadSummary,
@@ -199,6 +208,7 @@ export function ThreadSidebar({
   statusStale = false,
   leadAgentEnabled = false,
   revealRequest = null,
+  environmentSwitcher = null,
 }: {
   groups: WorkspaceGroup[];
   /** Recent dirs for the New-thread dropdown. */
@@ -288,6 +298,14 @@ export function ThreadSidebar({
    * 缺省 `null`：既有用法（含全部既有测试）行为逐字节不变。
    */
   revealRequest?: { threadId: string; nonce: number } | null;
+  /**
+   * 侧栏顶部的环境切换器（本机 ↔ SSH 服务器），由宿主预渲染后传入。
+   *
+   * 做成 `ReactNode` 而不是把服务器列表塞进来：切换器要知道的东西（连接状态、
+   * 后台待审批数）全在宿主手里，侧栏只负责给它一个位置。缺省 `null` 时整块
+   * 不渲染——远端开关关着的时候侧栏逐像素不变。
+   */
+  environmentSwitcher?: ReactNode;
 }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -1985,6 +2003,11 @@ export function ThreadSidebar({
       className="relative flex shrink-0 flex-col border-r border-line bg-panel"
       style={{ width }}
     >
+      {environmentSwitcher !== null && (
+        // 固定在最顶部：它回答的是「这个侧栏里所有会话属于哪台机器」，放在
+        // 列表中间或被滚走都会让这个前提时有时无。
+        <div className="border-b border-line p-2">{environmentSwitcher}</div>
+      )}
       <div className="relative p-2">
         <button
           type="button"

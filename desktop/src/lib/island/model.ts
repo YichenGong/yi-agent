@@ -7,7 +7,14 @@
 
 export type IslandOutcome = "completed" | "failed" | "interrupted";
 
+/**
+ * 每条岛上条目都带 `slot`：远端槽位的会话也可以出现在岛上，而 thread id 在
+ * 各 app-server 之间没有全局唯一性（两台机器都有 `t-1` 完全可能）。浮窗跳转
+ * 时要先切到该槽位，所以来源必须随条目一起上报——与 Rust 侧
+ * `IslandAwaiting/Running/Finished` 的 `slot`（serde default "local"）对齐。
+ */
 export interface IslandFinished {
+  slot: string;
   threadId: string;
   title: string;
   outcome: IslandOutcome;
@@ -16,11 +23,13 @@ export interface IslandFinished {
 }
 
 export interface IslandRunning {
+  slot: string;
   threadId: string;
   title: string;
 }
 
 export interface IslandAwaiting {
+  slot: string;
   threadId: string;
   title: string;
   /** 开始等的时刻（epoch 毫秒），排序用：卡得最久的在最上面。 */
@@ -37,6 +46,8 @@ export interface IslandModel {
 
 /** 主窗口交给本模块的扁平输入，由 App 从 ThreadStore 拼出。 */
 export interface IslandInput {
+  /** 这条会话属于哪个槽位（`local` 或服务器 id）。 */
+  slot: string;
   threadId: string;
   title: string;
   status: "idle" | "running" | "awaiting_approval";
@@ -101,6 +112,7 @@ export function buildIslandModel(
     // 三处都显示会让人以为是三个任务（spec §4.2）。
     if (input.awaitingSince !== null) {
       awaiting.push({
+        slot: input.slot,
         threadId: input.threadId,
         title: input.title,
         awaitingSince: input.awaitingSince,
@@ -108,11 +120,12 @@ export function buildIslandModel(
       continue;
     }
     if (input.status === "running") {
-      running.push({ threadId: input.threadId, title: input.title });
+      running.push({ slot: input.slot, threadId: input.threadId, title: input.title });
     }
     // 当前会话跑完不算「待关注」：用户正看着。等审批不受这条约束（决策 7）。
     if (input.unread && input.threadId !== currentId) {
       finished.push({
+        slot: input.slot,
         threadId: input.threadId,
         title: input.title,
         outcome: input.outcome ?? "completed",
