@@ -606,6 +606,10 @@ pub(crate) struct Harness {
     /// 被删除，后续 `thread/start` 就写不进去。`None` 表示调用方自带 workdir。
     pub(crate) _fallback_workdir: Option<tempfile::TempDir>,
     pub(crate) lead_inbox: crate::lead::LeadInbox,
+    /// 组长动作信箱。与宿主**共享**同一实例（`clone` 共用同一个 `mpsc` sender）：
+    /// 测试经 `send_and_wait` 投递的动作必须被主循环收到，自造第二份会投进没人
+    /// 听的通道。
+    pub(crate) lead_action_inbox: crate::lead::LeadActionInbox,
     pub(crate) view_frames: crate::server::ViewFrames,
     pub(crate) thread_roots: crate::server::ThreadRoots,
     /// 项目运行时登记表，与宿主共享同一实例（同一手法：`view_frames`）。
@@ -1331,6 +1335,8 @@ impl Harness {
         let models_dir = tempfile::TempDir::new().unwrap();
         // 组长信箱:先造一份,clone 进 `serve`,原件留在 `Harness` 上。
         let lead_inbox = crate::lead::LeadInbox::new();
+        // 组长动作信箱:同一手法,与主循环共享。
+        let lead_action_inbox = crate::lead::LeadActionInbox::new();
         // 视图帧表:与主循环共享同一 `Arc`(注入进 `RuntimeAttachments`)。测试据此
         // 直接注入帧,断言 `thread/view/read` 读的是同一张表。
         let view_frames: crate::server::ViewFrames =
@@ -1400,7 +1406,7 @@ impl Harness {
                 // sender):测试经 `lead_inbox` 直接投递的消息必须被主循环
                 // 收到,自造第二份会投进没人听的通道。
                 lead_inbox: lead_inbox.clone(),
-                lead_action_inbox: crate::lead::LeadActionInbox::new(),
+                lead_action_inbox: lead_action_inbox.clone(),
             },
             build,
             scope,
@@ -1417,6 +1423,7 @@ impl Harness {
             pairing,
             hub,
             lead_inbox,
+            lead_action_inbox,
             view_frames,
             thread_roots,
             runtimes,

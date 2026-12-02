@@ -1,0 +1,291 @@
+//! 组长编排动作在**主循环**里的执行端。
+//!
+//! 工具只把请求投放进 [`crate::lead::LeadActionInbox`];真正改 `threads`、改磁盘的
+//! 是这里。它必须跑在主循环的 `select!` 分支内(而不是 `tokio::spawn`):`threads`
+//! 是本函数所在的 `serve()` 独占的 `&mut HashMap`,投到 `'static` 任务就要把它改成
+//! 共享可变状态,那会拆掉「一个主循环串行拥有 threads」这条前提——与通用会话驱动
+//! 器同一约束。
+//!
+//! 本模块只借用主循环的局部量,不持有 `AppState`(那是按 RPC 请求现造的,这里没有)。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use tokio::sync::{Mutex, mpsc, oneshot};
+use yi_agent_core::permission::Decision;
+use yi_agent_runtime::config::RuntimeConfig;
+use yi_agent_subagent::thread_root::ThreadRoot;
+
+use crate::lead::{LeadActionKind, LeadInbox};
+use crate::protocol::Notification;
+use crate::server::driver::lead::{
+    LeadExchangeGuard, project_root_of, validate_lead_target_thread,
+};
+use crate::server::turn::failure::rollback_turn;
+use crate::server::{
+    BuiltAgent, ChildrenWatch, ProcessWatch, ProjectRuntimes, ThreadRoots, TraceWatch, TurnEvent,
+    ViewFrames, linked_extra_roots, prepare_turn_core, start_thread_core, turn_prepare_rpc_error,
+    write_notification,
+};
+use crate::session::ThreadSession;
+use crate::theme_tool::ThemeHandle;
+use crate::workspace_index::WorkspaceIndex;
+
+/// 执行一次组长动作所需的全部主循环局部量。
+///
+/// 逐字段 `&mut` 借用而不是共享状态:动作与 RPC 分支一样串行跑在主循环上,不需要
+/// 锁;字段与主循环里的同名局部量一一对应,避免再造第二份影子状态。
+///
+/// `build_agent` 用 `&dyn Fn` 而非泛型参数:动作处理体不关心工厂类型,把它摊成
+/// trait object 后本结构体与 `serve()` 的泛型参数解耦,调用点只需一次强转。
+pub(crate) struct LeadActionCtx<'a> {
+    /// 本次动作所属项目的键(`<项目根>/.yi-agent` 的 canonical 串)。请求里带来,
+    /// 主循环按它定位项目根与组长,不再从 thread id 反推。
+    pub(crate) project_key: String,
+    pub(crate) threads: &'a mut HashMap<String, ThreadSession>,
+    pub(crate) pending_activation: &'a mut HashMap<String, Option<Arc<ThreadRoot>>>,
+    pub(crate) process_watches: &'a mut HashMap<String, ProcessWatch>,
+    pub(crate) children_watches: &'a mut HashMap<String, ChildrenWatch>,
+    pub(crate) trace_watches: &'a mut HashMap<String, TraceWatch>,
+    pub(crate) view_frames: &'a ViewFrames,
+    pub(crate) runtimes: &'a ProjectRuntimes,
+    pub(crate) thread_roots: &'a ThreadRoots,
+    pub(crate) turn_rx: &'a mut mpsc::Receiver<TurnEvent>,
+    pub(crate) uploads: &'a mut crate::image_upload::UploadRegistry,
+    pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
+    pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
+    pub(crate) live_sessions: Option<&'a Arc<crate::live_sessions::LiveSessions>>,
+    pub(crate) side_bridge: &'a Arc<crate::side_conversation::SideAppBridge>,
+    pub(crate) cfg: &'a RuntimeConfig,
+    pub(crate) models_path: &'a Path,
+    pub(crate) hub: &'a Arc<crate::broadcast::Broadcaster>,
+    pub(crate) turn_tx: &'a mpsc::Sender<TurnEvent>,
+    pub(crate) pending: &'a Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pub(crate) permission_timeout: Duration,
+    pub(crate) perm_seq: &'a Arc<AtomicU64>,
+    pub(crate) theme: &'a ThemeHandle,
+    pub(crate) git_diff: &'a crate::git_diff_tool::GitDiffHandle,
+    pub(crate) lead_inbox: &'a LeadInbox,
+    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
+    pub(crate) lead_exchange_guard: &'a mut LeadExchangeGuard,
+    pub(crate) live_settings:
+        Option<&'a yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    pub(crate) build_agent: &'a (
+            dyn Fn(
+        Option<yi_agent_core::Session>,
+        &Path,
+        crate::thread_store::ThreadMode,
+    ) -> anyhow::Result<BuiltAgent>
+                + Send
+                + Sync
+        ),
+}
+
+impl LeadActionCtx<'_> {
+    /// 执行一条动作,返回给工具侧的回执。
+    ///
+    /// 回执是 `Result<String, String>`:成功值是工具要回给模型的一段文本(创建类
+    /// 动作带 `{"thread_id":…}` 这样的 JSON),失败值是可读原因。**每个分支都必须
+    /// 回包**——调用侧正等在这条回执上,漏回只能等到 15 秒超时。
+    pub(crate) async fn dispatch(&mut self, kind: LeadActionKind) -> Result<String, String> {
+        match kind {
+            LeadActionKind::CreateThread {
+                title,
+                initial_message,
+            } => self.create_thread(title, initial_message).await,
+            LeadActionKind::CloseThread { thread_id } => self.close_thread(thread_id).await,
+            LeadActionKind::DeleteThread { thread_id } => self.delete_thread(thread_id).await,
+            LeadActionKind::SendMessage { thread_id, message } => {
+                self.send_message(thread_id, message).await
+            }
+        }
+    }
+
+    /// `lead_create_thread`:在本项目里建一个**普通**会话(不是组长、不是看板卡片)。
+    async fn create_thread(
+        &mut self,
+        title: Option<String>,
+        initial_message: Option<String>,
+    ) -> Result<String, String> {
+        let cwd = project_root_of(&self.project_key)
+            .ok_or_else(|| "项目键没有对应的目录，无法创建会话。".to_string())?;
+        let thread_id = format!("thread-{}", uuid::Uuid::new_v4());
+        // 与 `thread/start` 同一装配口径:普通会话,关联根取索引快照。
+        let extra_roots = linked_extra_roots(self.workspaces, &cwd);
+        let built = crate::server::with_session_is_lead(false, || {
+            (self.build_agent)(
+                None,
+                Path::new(&cwd),
+                crate::thread_store::ThreadMode::Normal,
+            )
+        })
+        .map_err(|error| format!("创建会话失败：{error}"))?;
+        let model = built.agent.config().model.clone();
+        let client = crate::broadcast::ClientId::local();
+        let delegation_error = start_thread_core(
+            self.threads,
+            self.pending_activation,
+            self.process_watches,
+            self.children_watches,
+            self.runtimes,
+            self.thread_roots,
+            self.models_path,
+            self.cfg,
+            &cwd,
+            crate::thread_store::ThreadMode::Normal,
+            thread_id.clone(),
+            extra_roots,
+            built,
+            self.hub,
+            &client,
+            self.turn_tx,
+            self.pending,
+            self.permission_timeout,
+            self.perm_seq,
+            self.theme,
+            self.git_diff,
+            self.workspaces,
+            model,
+            None,
+            None,
+            None,
+            self.lead_inbox,
+            Some(self.lead_gate),
+            Vec::new(),
+            self.live_settings,
+            self.live_side_parents,
+            self.live_sessions,
+        )
+        .await
+        .map_err(|error| format!("创建会话失败：{error}"))?;
+        if let Some(reason) = delegation_error {
+            // 装配降级不阻止会话打开,但必须在线上说出来(与 `thread/start` 同款)。
+            if let Err(error) =
+                crate::server::notify_delegation_unavailable(self.hub, &thread_id, reason).await
+            {
+                tracing::warn!(%thread_id, %error, "could not announce degraded delegation");
+            }
+        }
+
+        // 标题:只在给定非空值时改;`rename` 对组长 meta 是空操作,而这里本就是普通会话。
+        let title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if let Some(title) = &title
+            && let Some(session) = self.threads.get(&thread_id)
+            && let Err(error) = session.store.rename(&thread_id, title)
+        {
+            // 标题是展示层信息,不该让会话创建失败。
+            eprintln!("[app-server] could not title lead-created thread {thread_id}: {error}");
+        }
+        // 新会话无论有没有首条消息都要让侧栏看见。
+        let _ = write_notification(self.hub, &Notification::ListChanged {}).await;
+
+        let message = initial_message
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        if let Some(message) = message {
+            self.start_first_lead_turn(&thread_id, &message).await?;
+            self.lead_exchange_guard
+                .increment(&self.project_key, &thread_id);
+        }
+
+        Ok(serde_json::json!({
+            "thread_id": thread_id,
+            "title": title.unwrap_or_default(),
+        })
+        .to_string())
+    }
+
+    /// 给刚建好的普通会话投第一条 `[来自项目组长]` 消息。
+    ///
+    /// 与 `deliver_prompt_to_thread` 的热路径不同,这里必须走 `prepare_turn_core`:
+    /// 会话刚登记、`active_turn_id` 还是空的,不占位就投递会让「运行中」判据失真。
+    async fn start_first_lead_turn(
+        &mut self,
+        thread_id: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        let text = format!("[来自项目组长] {message}");
+        let params = serde_json::json!({
+            "threadId": thread_id,
+            "input": [{ "type": "text", "text": text }],
+        });
+        let prepared =
+            prepare_turn_core(self.threads, self.pending_activation, self.uploads, &params)
+                .await
+                .map_err(|error| {
+                    format!("准备首轮失败：{}", turn_prepare_rpc_error(error).message)
+                })?;
+        // 主循环内**绝不** `await` 满队列:队列满就明确失败并撤回占位。
+        match prepared.prompt_tx.try_send(crate::session::TurnPrompt {
+            turn_id: prepared.turn_id.clone(),
+            prompt: prepared.prompt,
+            activate: prepared.activate,
+            attachments: prepared.attachments,
+            image_blocks: prepared.image_blocks,
+            image_refs: prepared.image_refs,
+            display_text: prepared.display_text,
+        }) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                rollback_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                )
+                .await;
+                return Err("目标会话消息队列已满，投递失败，请稍后重试。".to_string());
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                rollback_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                )
+                .await;
+                return Err("目标会话的驱动器已退出，投递失败。".to_string());
+            }
+        }
+        // 与热路径同款:按方案 B 补记排序键。失败只记日志。
+        if let Some(session) = self.threads.get(thread_id)
+            && let Err(error) = session.store.mark_input(thread_id)
+        {
+            eprintln!("[app-server] failed to record last_input_at for {thread_id}: {error}");
+        }
+        Ok(())
+    }
+
+    async fn close_thread(&mut self, _thread_id: String) -> Result<String, String> {
+        Err("lead action handler not yet wired".to_string())
+    }
+
+    async fn delete_thread(&mut self, _thread_id: String) -> Result<String, String> {
+        Err("lead action handler not yet wired".to_string())
+    }
+
+    async fn send_message(
+        &mut self,
+        _thread_id: String,
+        _message: String,
+    ) -> Result<String, String> {
+        Err("lead action handler not yet wired".to_string())
+    }
+}
+
+/// 校验目标会话,返回它的 meta。
+///
+/// 单独成函数是为了让「读 meta → 校验 → 再动手」这条顺序在三个写动作里一致;
+/// 返回的 meta 供调用方复用(如删除时处置 worktree)。
+pub(crate) fn validated_target(
+    store: &crate::thread_store::ThreadStore,
+    project_key: &str,
+    thread_id: &str,
+) -> Result<crate::thread_store::ThreadMeta, String> {
+    validate_lead_target_thread(store, project_key, thread_id)
+}

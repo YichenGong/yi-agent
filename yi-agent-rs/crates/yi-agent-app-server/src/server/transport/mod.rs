@@ -31,10 +31,10 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 // `serve()` 的签名与函数体用到的其余名字仍由 `server.rs` 提供。
 use crate::server::{
     BuiltAgent, ChildrenWatch, ClientInitialized, ClientScopes, DRIVER_TICK, EVICT_IDLE_AFTER,
-    POWER_TICK, ProcessWatch, RuntimeAttachments, ServeLauncher, SyncAction, TraceWatch, TurnEvent,
-    attached_runtimes, decision_label, driver_tick, err_response, evict_idle_runtimes, ok_response,
-    parse_resume_hints, plan_sync_lazy, resolve_lead_target, route_client_response, store_lookup,
-    write_notification, write_response,
+    LeadActionCtx, POWER_TICK, ProcessWatch, RuntimeAttachments, ServeLauncher, SyncAction,
+    TraceWatch, TurnEvent, attached_runtimes, decision_label, driver_tick, err_response,
+    evict_idle_runtimes, ok_response, parse_resume_hints, plan_sync_lazy, resolve_lead_target,
+    route_client_response, store_lookup, write_notification, write_response,
 };
 use crate::thread_store::ThreadMeta;
 pub(crate) mod scoped;
@@ -1001,10 +1001,42 @@ where
                         .send(Err("lead_agent 开关已关闭，操作已拒绝。".to_string()));
                     continue;
                 }
-                // 各动作的真实处理在 R2/R3 填充;此处占位,保持 `select!` 分支形状。
-                let _ = req
-                    .reply
-                    .send(Err("lead action handler not yet wired".to_string()));
+                // 动作在主循环里串行执行:它要改 `threads` / 磁盘,而这两样都是
+                // 本循环独占的局部量。执行器只借用它们,不另起任务。
+                let build_agent_fn = |session, cwd: &Path, mode| build_agent(session, cwd, mode);
+                let mut ctx = LeadActionCtx {
+                    project_key: req.project_key.clone(),
+                    threads: &mut threads,
+                    pending_activation: &mut pending_activation,
+                    process_watches: &mut process_watches,
+                    children_watches: &mut children_watches,
+                    trace_watches: &mut trace_watches,
+                    view_frames: &view_frames,
+                    runtimes: &runtimes,
+                    thread_roots: &thread_roots,
+                    turn_rx: &mut turn_rx,
+                    uploads: &mut uploads,
+                    workspaces: &workspaces,
+                    live_side_parents: Some(&live_parents),
+                    live_sessions: Some(&live_sessions),
+                    side_bridge: &side_bridge,
+                    cfg: &cfg,
+                    models_path: &models_path,
+                    hub: &hub,
+                    turn_tx: &turn_tx,
+                    pending: &pending,
+                    permission_timeout,
+                    perm_seq: &perm_seq,
+                    theme: &theme_handle,
+                    git_diff: &git_diff_handle,
+                    lead_inbox: &lead_inbox,
+                    lead_gate: &lead_gate,
+                    lead_exchange_guard: &mut lead_exchange_guard,
+                    live_settings: live_settings.as_ref(),
+                    build_agent: &build_agent_fn,
+                };
+                let reply = ctx.dispatch(req.kind).await;
+                let _ = req.reply.send(reply);
             }
             envelope = lead_rx.recv() => {
                 let Ok(envelope) = envelope else { continue };

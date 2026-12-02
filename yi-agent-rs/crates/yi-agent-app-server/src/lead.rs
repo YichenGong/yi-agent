@@ -399,6 +399,127 @@ impl Tool for AskLeadTool {
     }
 }
 
+/// 组长编排对话的四把工具的公共底座:投递一条动作、等主循环回执。
+///
+/// 四个工具只在名字、参数 schema 与动作变体上不同,投递/回执/错误包装完全一致,
+/// 故收敛到一处——分开写四遍最容易漂移的正是「满队列 / 超时」这两条文案。
+struct OrchestrationTool {
+    inbox: LeadActionInbox,
+    project_key: String,
+    from_lead_thread_id: String,
+}
+
+impl OrchestrationTool {
+    fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inbox,
+            project_key,
+            from_lead_thread_id,
+        }
+    }
+
+    async fn run(&self, kind: LeadActionKind) -> ToolResult {
+        match self
+            .inbox
+            .send_and_wait(
+                self.project_key.clone(),
+                self.from_lead_thread_id.clone(),
+                kind,
+            )
+            .await
+        {
+            Ok(reply) => ToolResult::text(reply),
+            Err(error) => ToolResult::error(error),
+        }
+    }
+
+    /// 编排动作会改 `threads` 与磁盘,故都不是只读工具;也不需要用户逐次确认
+    /// ——确认粒度是「组长这个能力开关」,不是每一次动作。
+    fn metadata() -> ToolMetadata {
+        ToolMetadata {
+            source: ToolSource::Extension {
+                name: "lead".to_string(),
+            },
+            requires_confirmation: false,
+            read_only: false,
+            version: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateThreadArgs {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    initial_message: Option<String>,
+}
+
+/// `lead_create_thread`:在本项目里起一个新的普通会话,可带标题与首条消息。
+pub struct LeadCreateThreadTool {
+    inner: OrchestrationTool,
+}
+
+impl LeadCreateThreadTool {
+    pub fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inner: OrchestrationTool::new(inbox, project_key, from_lead_thread_id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for LeadCreateThreadTool {
+    fn name(&self) -> &str {
+        "lead_create_thread"
+    }
+
+    fn description(&self) -> &str {
+        "在本项目里新建一个普通会话来承接一项具体工作。可给出标题与首条消息；首条消息以「[来自项目组长]」前缀投递并立刻开跑，不会等待它完成。"
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Optional short title for the new conversation, shown in the sidebar."
+                },
+                "initial_message": {
+                    "type": "string",
+                    "description": "Optional first message to deliver. It is prefixed with [来自项目组长] and starts a turn immediately; delivery is asynchronous."
+                }
+            }
+        })
+    }
+
+    async fn call(&self, args: Value) -> ToolResult {
+        let parsed: CreateThreadArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
+        };
+        let title = parsed
+            .title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let initial_message = parsed
+            .initial_message
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self.inner
+            .run(LeadActionKind::CreateThread {
+                title,
+                initial_message,
+            })
+            .await
+    }
+
+    fn metadata(&self) -> ToolMetadata {
+        OrchestrationTool::metadata()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

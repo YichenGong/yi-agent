@@ -160,8 +160,8 @@ pub use transport::{
 
 #[allow(unused_imports)]
 pub(crate) use driver::{
-    DRIVER_TICK, DeltaCoalescer, EVICT_IDLE_AFTER, LeadTarget, PERMISSION_TIMEOUT, POWER_TICK,
-    PartialTurnInput, ServeLauncher, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes,
+    DRIVER_TICK, DeltaCoalescer, EVICT_IDLE_AFTER, LeadActionCtx, LeadTarget, PERMISSION_TIMEOUT,
+    POWER_TICK, PartialTurnInput, ServeLauncher, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes,
     project_root_of, resolve_lead_target, run_thread_driver,
 };
 

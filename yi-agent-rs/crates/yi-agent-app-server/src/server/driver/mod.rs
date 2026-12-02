@@ -17,11 +17,13 @@ use crate::server::{
 
 pub(crate) mod launcher;
 pub(crate) mod lead;
+pub(crate) mod lead_actions;
 pub(crate) mod tick;
 pub(crate) mod turn_driver;
 
 pub(crate) use launcher::{DeltaCoalescer, PartialTurnInput, ServeLauncher};
 pub(crate) use lead::{LeadTarget, project_root_of, resolve_lead_target};
+pub(crate) use lead_actions::LeadActionCtx;
 pub(crate) use tick::driver_tick;
 pub(crate) use turn_driver::run_thread_driver;
 
