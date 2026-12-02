@@ -24,6 +24,8 @@ function row(taskId: string, parentTaskId: string | null = null, state = "runnin
     finished: false,
     parentTaskId,
     usage: ZERO,
+    subagentRole: null,
+    model: null,
   };
 }
 

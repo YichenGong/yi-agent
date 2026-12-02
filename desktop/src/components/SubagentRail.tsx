@@ -19,7 +19,14 @@
 import { type Ref, useState } from "react";
 import { formatCompact } from "../lib/compactNumber";
 import { buildSubagentTree, type SubagentTreeNode } from "../lib/subagentTree";
-import { shortTaskId, subagentState, totalTokens, type SubagentRow } from "../lib/subagents";
+import {
+  formatSubagentModel,
+  formatSubagentRoleLabel,
+  shortTaskId,
+  subagentState,
+  totalTokens,
+  type SubagentRow,
+} from "../lib/subagents";
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
 
 /** 每层缩进的宽度：引导线之间的水平距离。 */
@@ -55,6 +62,16 @@ function isQuietCompletion(state: string): boolean {
  *   等待类若带着旧步骤，一并附上，用「·」分隔。
  */
 function sublineFor(row: SubagentRow): string[] {
+  const parts = stateParts(row);
+  // 实际解析出的模型名接在状态/步骤之后：用户要能看出这一路真的跑在哪个模型上。
+  // 只在非空时追加，避免出现悬空的「·」。
+  const model = formatSubagentModel(row.model);
+  if (model !== null) parts.push(model);
+  return parts;
+}
+
+/** 状态相关的副行内容（不含模型名），按 spec §4.2 的规则生成。 */
+function stateParts(row: SubagentRow): string[] {
   const state = subagentState(row.state);
   // 终态与暂停都不展示旧步骤：一个旅程已结束，一个停下来了，继续写「正在跑测试」
   // 会让人以为它还在动。
@@ -148,6 +165,7 @@ function TreeRow({
   const state = subagentState(row.state);
   const tokens = rowTokens(row);
   const sublineParts = sublineFor(row);
+  const roleLabel = formatSubagentRoleLabel(row.subagentRole);
 
   return (
     <li className="min-w-0">
@@ -191,6 +209,16 @@ function TreeRow({
             >
               {row.objective ?? shortTaskId(row.taskId)}
             </span>
+            {roleLabel !== null ? (
+              // 角色角标与标题同排：它说明「这一路为何跑在这个模型上」。
+              // 没有角色时整个节点不渲染，不留空壳与悬空间隔。
+              <span
+                data-subagent-role=""
+                className="shrink-0 rounded border border-line px-1 text-[10px] leading-5 text-fg-subtle"
+              >
+                {roleLabel}
+              </span>
+            ) : null}
           </span>
           {sublineParts.length > 0 ? (
             <span className="mt-0.5 block truncate text-xs text-fg-subtle">

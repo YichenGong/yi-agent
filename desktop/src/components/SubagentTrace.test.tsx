@@ -26,6 +26,8 @@ function row(overrides: Partial<SubagentRow> = {}): SubagentRow {
     finished: false,
     parentTaskId: null,
     usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+    subagentRole: null,
+    model: null,
     ...overrides,
   };
 }
@@ -408,6 +410,51 @@ describe("task info", () => {
       .parentElement!;
     expect(region.textContent).toContain("task-a");
     expect(region.textContent).toContain("服务端未提供");
+  });
+});
+
+describe("role and model metadata", () => {
+  it("shows the role and the resolved model in the full task information", () => {
+    render(
+      <SubagentTrace
+        {...props({ row: row({ subagentRole: "coding", model: "claude-sonnet-4" }) })}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "查看完整任务信息" }));
+    const region = screen.getByRole("heading", { name: "完整任务信息" }).parentElement!
+      .parentElement!;
+    expect(region.textContent).toContain("角色");
+    expect(region.textContent).toContain("Coding");
+    expect(region.textContent).toContain("模型");
+    expect(region.textContent).toContain("claude-sonnet-4");
+  });
+
+  it("degrades to 服务端未提供 for a generic subagent with no resolved model", () => {
+    // 老 daemon / 通用子任务：两行都在，但值是说「没有」而不是空白。
+    render(<SubagentTrace {...props()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "查看完整任务信息" }));
+    const region = screen.getByRole("heading", { name: "完整任务信息" }).parentElement!
+      .parentElement!;
+    expect(region.querySelectorAll("dt").length).toBeGreaterThan(0);
+    expect(region.textContent).toContain("角色");
+    expect(region.textContent).toContain("模型");
+    expect(region.textContent).toContain("服务端未提供");
+  });
+
+  it("does not show a role badge in the header when there is none", () => {
+    render(<SubagentTrace {...props()} />);
+    // 头部元信息只有 状态 · 短 ID · token；没有角色时不能冒出空角标。
+    const header = screen.getByRole("heading", { name: "整理子 agent 的轨迹" }).closest("header")!;
+    expect(header.textContent).not.toContain("Explore");
+    expect(header.textContent).not.toContain("Coding");
+  });
+
+  it("shows a role badge in the header for a specialised child", () => {
+    render(<SubagentTrace {...props({ row: row({ subagentRole: "review" }) })} />);
+    const header = screen.getByRole("heading", { name: "整理子 agent 的轨迹" }).closest("header")!;
+    expect(header.textContent).toContain("Review");
   });
 });
 

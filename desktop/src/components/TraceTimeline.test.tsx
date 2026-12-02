@@ -29,6 +29,38 @@ function props(overrides: Partial<Parameters<typeof TraceTimeline>[0]> = {}) {
   };
 }
 
+describe("role and model in the full task information", () => {
+  function openInfo(taskInfo: Partial<Parameters<typeof TraceTimeline>[0]["taskInfo"]>) {
+    const handle = createRef<TraceTimelineHandle>();
+    render(<TraceTimeline ref={handle} {...props({ taskInfo: { ...props().taskInfo, ...taskInfo } })} />);
+    const entry = document.createElement("button");
+    document.body.append(entry);
+    act(() => {
+      handle.current!.showTaskInfo(entry);
+    });
+    const region = screen.getByText("完整任务信息").parentElement!.parentElement!;
+    entry.remove();
+    return region;
+  }
+
+  it("lists the role label and the resolved model", () => {
+    const region = openInfo({ subagentRole: "plan", model: "gpt-4o-mini" });
+    expect(region.textContent).toContain("角色");
+    expect(region.textContent).toContain("Plan");
+    expect(region.textContent).toContain("模型");
+    expect(region.textContent).toContain("gpt-4o-mini");
+  });
+
+  it("reads a generic child's missing role as 通用 and its missing model as not provided", () => {
+    const region = openInfo({ subagentRole: null, model: null });
+    expect(region.textContent).toContain("角色");
+    // No role IS the answer ("generic"); only the model is genuinely unknown.
+    expect(region.textContent).toContain("通用");
+    expect(region.textContent).toContain("模型");
+    expect(region.textContent).toContain("服务端未提供");
+  });
+});
+
 describe("window", () => {
   it("initially mounts the latest 200 blocks only", () => {
     render(<TraceTimeline {...props({ blocks: blocks(1000) })} />);
