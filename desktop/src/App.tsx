@@ -3083,7 +3083,6 @@ export default function App() {
    */
   const runBatchWrites = async (
     ids: string[],
-    total: number,
     write: (id: string) => Promise<unknown>,
   ): Promise<void> => {
     if (ids.length === 0) return;
@@ -3091,7 +3090,7 @@ export default function App() {
     const errors = results
       .filter((r): r is PromiseRejectedResult => r.status === "rejected")
       .map((r) => formatError(r.reason));
-    if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, total));
+    if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
     force((v) => v + 1);
     await sess.refreshThreads();
   };
@@ -3099,7 +3098,7 @@ export default function App() {
   const batchForkThreads = (ids: string[]) => {
     const c = clientRef.current;
     if (!c) return Promise.resolve();
-    return runBatchWrites(ids, ids.length, (id) =>
+    return runBatchWrites(ids, (id) =>
       c.request("thread/fork", { threadId: id }),
     );
   };
@@ -3107,7 +3106,7 @@ export default function App() {
   const batchTogglePin = (ids: string[], next: boolean) => {
     const c = clientRef.current;
     if (!c) return Promise.resolve();
-    return runBatchWrites(ids, ids.length, (id) =>
+    return runBatchWrites(ids, (id) =>
       c.request("thread/setPinned", { threadId: id, pinned: next }),
     );
   };
@@ -3115,7 +3114,7 @@ export default function App() {
   const batchSetTag = (ids: string[], tag: TagId | null) => {
     const c = clientRef.current;
     if (!c) return Promise.resolve();
-    return runBatchWrites(ids, ids.length, (id) =>
+    return runBatchWrites(ids, (id) =>
       c.request("thread/setTag", { threadId: id, tag }),
     );
   };

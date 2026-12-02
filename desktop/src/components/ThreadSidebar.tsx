@@ -370,7 +370,7 @@ export function ThreadSidebar({
   const [menu, setMenu] = useState<
     | { kind: "group"; ws: string }
     | { kind: "child"; ws: string }
-    | { kind: "thread"; anchorId: string; targetIds: string[] }
+    | { kind: "thread"; anchorId: string; anchorRowKind: "group" | "pinned"; targetIds: string[] }
     | { kind: "groupBox"; ws: string; groupId: string }
     | null
   >(null);
@@ -518,7 +518,12 @@ export function ThreadSidebar({
       setNewMenuOpen(false);
       setMenu(
         t.kind === "thread"
-          ? { kind: "thread", anchorId: t.id, targetIds: [t.id] }
+          ? {
+              kind: "thread",
+              anchorId: t.id,
+              anchorRowKind: t.el.hasAttribute("data-pinned-row") ? "pinned" : "group",
+              targetIds: [t.id],
+            }
           : t.kind === "child"
             ? { kind: "child", ws: t.ws }
             : { kind: "group", ws: t.ws },
@@ -908,8 +913,11 @@ export function ThreadSidebar({
   /**
    * 打开会话菜单。右键 / Enter-Space 都走这里，按键集规则与 Finder 一致：
    * 多选态下点已选行 → 整批；点未选行 → 清空选择、只针对该行。
+   *
+   * `anchorRowKind` 区分 Pinned 区与分组区：置顶且在组框里的会话会渲染两行，
+   * 只在被点击的那一行上打开 Popover，避免叠出两份菜单。
    */
-  const openThreadMenu = (clickedId: string) => {
+  const openThreadMenu = (clickedId: string, anchorRowKind: "group" | "pinned") => {
     const { targetIds, clearSelection: clear } = resolveContextMenuTargets(
       clickedId,
       selected,
@@ -917,7 +925,7 @@ export function ThreadSidebar({
     );
     if (clear) clearSelection();
     setNewMenuOpen(false);
-    setMenu({ kind: "thread", anchorId: clickedId, targetIds });
+    setMenu({ kind: "thread", anchorId: clickedId, anchorRowKind, targetIds });
   };
 
   /** 当前会话菜单的目标集合解析结果；菜单没开时为 null。 */
@@ -1163,8 +1171,15 @@ export function ThreadSidebar({
     const indent =
       opts.indentLevel === 2 ? "pl-11" : opts.indentLevel === 1 ? "pl-7" : "pl-3";
     const isLead = opts.isLead === true;
+    const rowKind: "group" | "pinned" = opts.rowAttr === "pinned" ? "pinned" : "group";
+    const isThreadMenuOpen =
+      menu?.kind === "thread" &&
+      menu.anchorId === t.thread_id &&
+      menu.anchorRowKind === rowKind &&
+      threadMenuState !== null &&
+      threadMenuState.count > 0;
     const dataAttr =
-      opts.rowAttr === "pinned" ? { "data-pinned-row": "" } : { "data-group-row": "" };
+      rowKind === "pinned" ? { "data-pinned-row": "" } : { "data-group-row": "" };
     // 「移出分组」的落点只认会话行：拖动一批组内成员时，悬停到框外任意一行都能
     // 松手移出。置顶行不做落点——它自己的拖拽是重排，两套语义别混。
     const canAcceptGroupDrop = dragPayload !== null && !dragging;
@@ -1247,20 +1262,20 @@ export function ThreadSidebar({
           // 桌面端打标签的入口：右键会话行打开与手机长按**同一份**菜单。
           e.preventDefault();
           if (editingId === t.thread_id) return;
-          openThreadMenu(t.thread_id);
+          openThreadMenu(t.thread_id, rowKind);
         }}
         tabIndex={0}
         aria-haspopup="menu"
-        aria-expanded={menu?.kind === "thread" && menu.anchorId === t.thread_id}
+        aria-expanded={isThreadMenuOpen}
         onKeyDown={(e) => {
           // 键盘等价于右键：Enter/Space 开关本行的菜单。
           if (e.target !== e.currentTarget) return;
           if (e.key !== "Enter" && e.key !== " ") return;
           e.preventDefault();
-          if (menu?.kind === "thread" && menu.anchorId === t.thread_id) {
+          if (isThreadMenuOpen) {
             setMenu(null);
           } else {
-            openThreadMenu(t.thread_id);
+            openThreadMenu(t.thread_id, rowKind);
           }
         }}
         className={`group relative flex items-center justify-between gap-1 ${indent} py-2 text-sm ${
@@ -1377,7 +1392,7 @@ export function ThreadSidebar({
           stopPropagation，否则行自身的 onClick 会顺手把这次点击当成选中会话。
         */}
         <Popover
-          open={menu?.kind === "thread" && menu.anchorId === t.thread_id && threadMenuState !== null}
+          open={isThreadMenuOpen}
           onClose={closeMenus}
           backdropProps={{
             "data-thread-menu-overlay": "",

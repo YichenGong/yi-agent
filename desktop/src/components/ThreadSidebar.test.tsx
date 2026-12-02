@@ -2888,4 +2888,52 @@ describe("多选右键菜单", () => {
     expect(screen.getByRole("menuitem", { name: "重命名" })).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "创建副本" })).toBeTruthy();
   });
+
+  it("置顶且在组框内的会话右键时只在被点击的那一行弹出单个菜单", () => {
+    const pinnedA = { ...thread("a", "A", "/work/projA", "red"), pinned: true };
+    const groupsWithPinnedA: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [pinnedA, { ...thread("b", "B", "/work/projA", "red"), pinned: false }],
+        groups: [{ id: "grp-1", name: "登录模块", description: "", threadIds: ["a"] }],
+      },
+    ];
+    const { container } = renderSidebar({ pinned: [pinnedA], groups: groupsWithPinnedA });
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+
+    const pinnedRow = container.querySelector<HTMLElement>('[data-pinned-row][data-thread-row="a"]')!;
+    const groupRow = container.querySelector<HTMLElement>('[data-group-row][data-thread-row="a"]')!;
+    expect(pinnedRow).toBeTruthy();
+    expect(groupRow).toBeTruthy();
+
+    fireEvent.contextMenu(pinnedRow);
+    expect(container.querySelectorAll("[data-thread-menu]")).toHaveLength(1);
+    expect(pinnedRow.getAttribute("aria-expanded")).toBe("true");
+    expect(groupRow.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("菜单打开期间目标会话全部消失时自动隐藏菜单，不留空壳", () => {
+    const initial = sidebarProps({ groups: mkGroups() });
+    const { container, rerender } = render(<ThreadSidebar {...initial} />);
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+    fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="a"]')!);
+    expect(container.querySelector("[data-thread-menu]")).toBeTruthy();
+
+    // 目标会话 a 从列表中移除后，菜单不得继续挂在屏幕上。
+    rerender(
+      <ThreadSidebar
+        {...initial}
+        groups={[
+          {
+            workspace: "/work/projA",
+            exists: true,
+            threads: [{ ...thread("c", "C", "/work/projA", "blue"), pinned: false }],
+            groups: [],
+          },
+        ]}
+      />,
+    );
+    expect(container.querySelector("[data-thread-menu]")).toBeNull();
+  });
 });
