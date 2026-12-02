@@ -35,6 +35,7 @@ import { formatRelativeTime, RELATIVE_TIME_UNKNOWN } from "../lib/relativeTime";
 import { filterThreadTree } from "../lib/threadSearch";
 import { Popover } from "../ui/Popover";
 import { LeadAvatar } from "./LeadAvatar";
+import { LeadAvatarPicker } from "./LeadAvatarPicker";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
 import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadContextMenu";
 
@@ -188,6 +189,7 @@ export function ThreadSidebar({
   onTogglePin,
   onReorderPinned,
   onSetTag,
+  onSetLeadAvatar,
   onBatchDelete,
   onBatchTogglePin,
   onBatchSetTag,
@@ -233,6 +235,11 @@ export function ThreadSidebar({
   onReorderPinned: (orderedIds: string[]) => void;
   /** 给会话打 / 清颜色标签（`TagId` 或 null=清除）。 */
   onSetTag: (id: string, tag: TagId | null) => void;
+  /**
+   * 设置 / 恢复组长头像（`null` = 恢复默认）。缺省时不渲染头像选择浮层，
+   * 头像仍是只读图标——宿主尚未接上 RPC 时侧栏依然可用。
+   */
+  onSetLeadAvatar?: (threadId: string, avatar: string | null) => void;
   /**
    * 多选菜单的批量动作。缺省时组件退化为逐条调用上面的单条回调——
    * 宿主尚未接上批量 RPC 时，多选菜单依然可用，只是多几条单条请求。
@@ -322,6 +329,9 @@ export function ThreadSidebar({
 }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  // 当前展开头像选择浮层的组长行 thread_id（null = 无）。与 `menu` 互斥：
+  // 打开头像浮层前先关掉会话菜单。
+  const [avatarMenuId, setAvatarMenuId] = useState<string | null>(null);
   // 侧栏搜索关键词。仅影响渲染，不进 ThreadStore，也不落盘。
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -1306,7 +1316,54 @@ export function ThreadSidebar({
           />
         ) : (
           <>
-            {isLead && <LeadAvatar />}
+            {isLead &&
+              (onSetLeadAvatar ? (
+                <div className="relative shrink-0">
+                  <button
+                    type="button"
+                    aria-label="更换组长头像"
+                    aria-haspopup="dialog"
+                    aria-expanded={avatarMenuId === t.thread_id}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeMenus();
+                      setAvatarMenuId((cur) => (cur === t.thread_id ? null : t.thread_id));
+                    }}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onContextMenu={(e) => e.stopPropagation()}
+                    className="rounded-full focus-visible:outline-none"
+                  >
+                    <LeadAvatar avatar={t.avatar} />
+                  </button>
+                  <Popover
+                    open={avatarMenuId === t.thread_id}
+                    onClose={() => setAvatarMenuId(null)}
+                    backdropProps={{
+                      onClick: (e) => {
+                        // 遮罩点击只关浮层，绝不能让行自身的 onClick 把这次
+                        // 点击当成「选中会话」。
+                        e.stopPropagation();
+                        setAvatarMenuId(null);
+                      },
+                    }}
+                  >
+                    <div
+                      className="absolute top-full left-0 z-20 mt-1"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <LeadAvatarPicker
+                        current={t.avatar}
+                        onSelect={(avatar) => {
+                          setAvatarMenuId(null);
+                          onSetLeadAvatar(t.thread_id, avatar);
+                        }}
+                      />
+                    </div>
+                  </Popover>
+                </div>
+              ) : (
+                <LeadAvatar avatar={t.avatar} />
+              ))}
             {dragging && dropIndex === opts.dragIndex && dragId !== null && dragFromIndex >= 0 && (
               <div
                 data-pin-drop-indicator=""

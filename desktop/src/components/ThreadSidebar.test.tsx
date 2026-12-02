@@ -1488,6 +1488,49 @@ describe("ThreadSidebar per-project lead row", () => {
     expect(firstRow.getAttribute("data-thread-row")).toBe("a-lead");
   });
 
+  it("renders the lead avatar as a picker button that does not select the thread", () => {
+    const onSelect = vi.fn();
+    const onSetLeadAvatar = vi.fn();
+    const g: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [{ ...thread("lead", "组长", "/work/projA"), role: "lead" }],
+      },
+    ];
+    const { container } = renderSidebar({
+      groups: g,
+      onSelect,
+      onSetLeadAvatar,
+      leadAgentEnabled: true,
+    });
+    // 默认头像：🧭。
+    const trigger = screen.getByRole("button", { name: "更换组长头像" });
+    expect(trigger.textContent).toContain("🧭");
+    fireEvent.click(trigger);
+    // 打开选择器，且没有把这次点击当成「选中会话」。
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(container.querySelector("[data-lead-avatar-picker]")).not.toBeNull();
+
+    // 选择 🦊 → 回调组长 thread_id 与新头像，并关闭浮层。
+    fireEvent.click(screen.getByRole("button", { name: "🦊" }));
+    expect(onSetLeadAvatar).toHaveBeenCalledWith("lead", "🦊");
+    expect(container.querySelector("[data-lead-avatar-picker]")).toBeNull();
+  });
+
+  it("renders a custom avatar emoji on the lead row", () => {
+    const g: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [{ ...thread("lead", "组长", "/work/projA"), role: "lead", avatar: "🐙" }],
+      },
+    ];
+    renderSidebar({ groups: g, leadAgentEnabled: true, onSetLeadAvatar: vi.fn() });
+    const trigger = screen.getByRole("button", { name: "更换组长头像" });
+    expect(trigger.textContent).toContain("🐙");
+  });
+
   it("does not show empty search message when only a lead matches search", () => {
     const { container } = renderSidebar({
       groups: twoLeadGroups,

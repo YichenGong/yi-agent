@@ -165,6 +165,11 @@ export interface ThreadSummary {
    */
   tag?: string | null;
   /**
+   * 自定义 emoji 头像（组长行渲染）。缺省 = 未设置，前端渲染默认 🧭。
+   * 旧服务端不发送此字段；服务端**只在该会话设置了头像时**才下发。
+   */
+  avatar?: string | null;
+  /**
    * 服务端的内容世代。旧服务端不发送此字段：读取时必须按"未知"处理
    * （保守全量 resume），绝不当作"一致"（spec §4.3）。`null` 与缺省同义。
    */

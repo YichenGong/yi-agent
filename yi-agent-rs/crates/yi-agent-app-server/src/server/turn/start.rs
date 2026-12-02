@@ -171,6 +171,7 @@ pub(crate) async fn start_thread_core(
         model_ref: model_ref.clone(),
         reasoning_effort: None,
         tag: None,
+        avatar: None,
         // 新会话默认开启跨轮保留(与 `ThreadMeta` 的缺省语义一致)。
         preserve_thinking: true,
         // 从索引快照下来的关联根：运行期不变（后续改索引不追改本会话）。

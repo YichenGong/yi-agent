@@ -304,6 +304,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: None,

@@ -752,6 +752,7 @@ fn resume_meta(
         model_ref: model_ref.map(str::to_string),
         reasoning_effort: Some("high".into()),
         tag: None,
+        avatar: None,
         preserve_thinking: false,
         extra_roots: Vec::new(),
         role: None,

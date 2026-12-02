@@ -27,6 +27,7 @@ pub(crate) fn owns(method: &str) -> bool {
             | "thread/setPermissionMode"
             | "thread/setPinned"
             | "thread/setTag"
+            | "thread/setAvatar"
             | "thread/markRead"
             | "thread/reorderPinned"
             | "thread/compact"
@@ -197,6 +198,77 @@ pub(crate) async fn handle(
                         &Notification::TagChanged {
                             thread_id: thread_id.clone(),
                             tag: tag.clone(),
+                        },
+                    )
+                    .await;
+                }
+                Ok(false) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::unknown_thread(&thread_id)),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(e.to_string())),
+                    )
+                    .await?;
+                }
+            }
+        }
+        "thread/setAvatar" => {
+            let Some(thread_id) =
+                require_thread_id(state.hub, state.client, &req.params, id.clone()).await?
+            else {
+                return Ok(Flow::Continue);
+            };
+            // 参数校验先于 thread 存在性：非法头像一律 `-32602`，与 setTag 同一顺序。
+            // `Null` / 缺省 / 空白串 ⇒ 恢复默认；其余必须过 `normalize_avatar`
+            // （单字形簇、<= 16 字节、无控制字符）。
+            let raw = req.params.get("avatar").and_then(|v| v.as_str());
+            if let Some(v) = req.params.get("avatar")
+                && !v.is_null()
+                && v.as_str().is_none()
+            {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        RpcError::invalid_params("avatar must be a string or null"),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let avatar = match crate::thread_store::normalize_avatar(raw) {
+                Ok(v) => v,
+                Err(message) => {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::invalid_params(message)),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            match store_lookup(state.threads, state.workspaces, state.cfg, &thread_id)
+                .set_avatar(&thread_id, avatar.as_deref())
+            {
+                Ok(true) => {
+                    write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
+                    // 广播给所有客户端（含本端）：内容层，按 thread 路由。订阅了
+                    // 该会话的连接就地更新头像，无需重拉 thread/listAll。
+                    let _ = write_notification(
+                        state.hub,
+                        &Notification::AvatarChanged {
+                            thread_id: thread_id.clone(),
+                            avatar: avatar.clone(),
                         },
                     )
                     .await;
