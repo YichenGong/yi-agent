@@ -18,7 +18,7 @@ import type { Item, WireTotals, WireUsage } from "./protocol";
 /**
  * Mobile/remote client paging bounds.
  *
- * Kept separate from `DEFAULT_LIMITS` (60/200) which governs desktop's local
+ * Kept separate from `DEFAULT_LIMITS` (60/100) which governs desktop's local
  * virtualized transcript window. Remote clients pull a small tail first so
  * opening a thread over the relay completes in milliseconds.
  */

@@ -4,7 +4,7 @@ import { StrictMode, useCallback, useState } from "react";
 import { render, cleanup, act } from "@testing-library/react";
 import { useTranscriptWindow } from "./useTranscriptWindow";
 import { createHeightBook } from "../lib/heightBook";
-import type { FocusRequest, WindowState } from "../lib/transcriptWindow";
+import { DEFAULT_LIMITS, type FocusRequest, type WindowState } from "../lib/transcriptWindow";
 import type { WindowMeasurement } from "../lib/transcriptGeometry";
 
 let last: WindowState = { start: 0, end: 0, following: true };
@@ -115,12 +115,12 @@ describe("useTranscriptWindow", () => {
     render(<Harness itemCount={3000} />);
     await tick();
     const initialStart = last.start;
-    // 贴顶只在**还没翻页**时成立：翻出一页后，新挂载的 200 条落到了视口上方，
+    // 贴顶只在**还没翻页**时成立：翻出一页后，新挂载的一页落到了视口上方，
     // topGap 自然变大。桩必须模拟这件事，否则每帧都会被判定为「仍在顶端」
     // 而无限翻页——真实 DOM 里不会这样。
     //
-    // 翻出一页后，新挂载的 200 条落到视口上方：历史区顶边因此远在视口上方
-    // （负 gap）。桩必须模拟这件事，否则每帧都会被判「仍在顶端」而无限翻页。
+    // 翻出一页后，新挂载的 `pageSize` 条落到视口上方：历史区顶边因此远在视口
+    // 上方（负 gap）。桩必须模拟这件事，否则每帧都会被判「仍在顶端」而无限翻页。
     measure = () =>
       edge({
         // 有符号：翻页后历史顶边在被翻到视口上方 -> 负值；底边远在视口下方 -> 负值。
@@ -132,8 +132,9 @@ describe("useTranscriptWindow", () => {
       nudge();
     });
     await tick();
-    expect(last.end - last.start).toBe(260);
-    expect(last.start).toBe(initialStart - 200);
+    // 首屏 60 + 一页 100 = 160，正好填满预算，首翻不裁剪。
+    expect(last.end - last.start).toBe(DEFAULT_LIMITS.initialSize + DEFAULT_LIMITS.pageSize);
+    expect(last.start).toBe(initialStart - DEFAULT_LIMITS.pageSize);
     expect(last.following).toBe(false);
   });
 
@@ -151,7 +152,7 @@ describe("useTranscriptWindow", () => {
       nudge();
     });
     await tick();
-    expect(last.start).toBe(initialStart - 200);
+    expect(last.start).toBe(initialStart - DEFAULT_LIMITS.pageSize);
   });
 
   it("nudge 每帧最多触发一次重算", async () => {
@@ -190,12 +191,13 @@ describe("useTranscriptWindow", () => {
         return edge({ first: 201, last: 599, gapTopPx: 41004, gapBottomPx: -489396, visible: null });
       }
       const step = asked - 1;
-      const start = Math.min(2500, 201 + 200 * step);
+      // 每帧向前推进一页，直到覆盖视口所在的中间区间。
+      const start = Math.min(2500, 201 + DEFAULT_LIMITS.pageSize * step);
       const covered = start <= 2400;
       return edge({
         first: start,
-        last: Math.min(start + 399, 2998),
-        gapTopPx: covered ? -900 : 41004 - 204 * 200 * step,
+        last: Math.min(start + (DEFAULT_LIMITS.maxMounted - 1), 2998),
+        gapTopPx: covered ? -900 : 41004 - 204 * DEFAULT_LIMITS.pageSize * step,
         gapBottomPx: covered ? -600000 : -600000,
         visible: covered ? { first: 2450, last: 2470 } : null,
       });
@@ -251,7 +253,7 @@ describe("useTranscriptWindow", () => {
       nudge();
     });
     await tick();
-    expect(last.end - last.start).toBe(260);
+    expect(last.end - last.start).toBe(DEFAULT_LIMITS.initialSize + DEFAULT_LIMITS.pageSize);
     externalBook = null;
   });
 
@@ -333,7 +335,7 @@ describe("useTranscriptWindow", () => {
       nudge();
     });
     await tick();
-    expect(last.end - last.start).toBe(260);
+    expect(last.end - last.start).toBe(DEFAULT_LIMITS.initialSize + DEFAULT_LIMITS.pageSize);
   });
 });
 

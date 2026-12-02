@@ -9055,13 +9055,13 @@ describe("App desktop history snapshot", () => {
 
   it("never pages a desktop trimmed cache with the remote page size", async () => {
     // 回归（fix round 1）：`loadOlderItems` 的两个 limit 改成"按客户端分支"后，桌面端
-    // 必须仍然落在 `DEFAULT_LIMITS`（200/60），绝不落到远端的 20/10。
+    // 必须仍然落在 `DEFAULT_LIMITS`（100/60），绝不落到远端的 20/10。
     //
     // 桌面端的裁剪缓存也会置 `hasOlder`，于是「加载更早消息」入口在桌面端同样出现
     // （与远端同一套 UI）。这里端到端钉住它的代价：点击后**不发任何**
     // `thread/readItems`——`loadOlderItems` 开头的 `isRemoteClient()` 门把桌面挡在
     // 翻页之外。若有人删掉那道门（让桌面也走分页），本用例立刻会看到一条带 limit 的
-    // 读，从而迫使改动者显式决定桌面端该用哪个页长（200，不是 20）。
+    // 读，从而迫使改动者显式决定桌面端该用哪个页长（100，不是 20）。
     await seed();
     const entry = (await contentStore.desktop!.read("t1"))!;
     await contentStore.desktop!.write({ ...entry, trimmed: true });
@@ -9077,7 +9077,7 @@ describe("App desktop history snapshot", () => {
     const reads = clients[0].requests
       .slice(before)
       .filter((r) => r.method === "thread/readItems");
-    // 桌面端不翻页：既没有远端页长（20）、也没有桌面页长（200）的读发出。
+    // 桌面端不翻页：既没有远端页长（20）、也没有桌面页长（100）的读发出。
     expect(reads).toEqual([]);
     // 明确把「远端页长泄漏到桌面」这一具体失败形态也钉住。
     expect(

@@ -2086,7 +2086,7 @@ describe("anchor restore with windowing", () => {
     // 而 hook 层的单测会自己传 threadId，照样全绿——这里才是接线的那道护栏。
     //
     // 真实浏览器实测（两条等长的 1024 条会话）：在 A 里上翻到历史中间后切到 B，
-    // B 直接落在 A 的中间区间（260 条），用户看不到最新内容。
+    // B 直接落在 A 的中间区间，用户看不到最新内容。
     const ROW = 40; // 与 `createHeightBook` 的 fallback 中位数一致，spacer 不随测量漂移
     const VIEWPORT = 600;
     const PAD = 12; // 容器 py-3
@@ -2162,7 +2162,7 @@ describe("anchor restore with windowing", () => {
       expect(mounted(container)).toHaveLength(60);
       expect(mounted(container)[mounted(container).length - 1]).toBe("a299");
 
-      // 滚到「挂载区顶边贴住视口顶」：这会触发向上分页 200 条。
+      // 滚到「挂载区顶边贴住视口顶」：这会触发向上分页一页（`pageSize`）。
       state.scrollTop = spacerOf("top") + PAD;
       await act(async () => {
         state.scroller!.dispatchEvent(new Event("scroll"));

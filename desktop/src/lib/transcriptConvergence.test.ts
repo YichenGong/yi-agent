@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   beginConvergence,
+  budgetFor,
   decideConvergence,
   noteAdvance,
   noteFocus,
@@ -15,8 +16,8 @@ const cycle = (over: Partial<ConvergenceCycle> = {}): ConvergenceCycle => ({
 
 describe("beginConvergence", () => {
   it("预算按 ceil(N/page)+2 计，固定条数不会无限补页", () => {
-    expect(beginConvergence("o", 600, 1).remaining).toBe(5);
-    expect(beginConvergence("o", 3000, 1).remaining).toBe(17);
+    expect(beginConvergence("o", 600, 1).remaining).toBe(budgetFor(600));
+    expect(beginConvergence("o", 3000, 1).remaining).toBe(budgetFor(3000));
     expect(beginConvergence("o", 0, 1).remaining).toBe(3);
   });
 });
@@ -59,7 +60,7 @@ describe("decideConvergence", () => {
 
   it("noteAdvance 扣一个预算并记录签名", () => {
     const next = noteAdvance(cycle(), "sig-a");
-    expect(next.remaining).toBe(4);
+    expect(next.remaining).toBe(budgetFor(600) - 1);
     expect(next.lastSignature).toBe("sig-a");
     expect(next.focusedOnce).toBe(false);
   });
