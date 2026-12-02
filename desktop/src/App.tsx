@@ -91,6 +91,7 @@ import {
   type TagId,
 } from "./lib/threadTags";
 import { SubscriptionWindow } from "./lib/subscriptionWindow";
+import { TranscriptResidencyTracker } from "./lib/transcriptEviction";
 import type { UsageTotals } from "./lib/protocol";
 import type { CurrentConversation } from "./lib/currentConversation";
 import type { ImageReadCall } from "./lib/useImageData";
@@ -483,6 +484,9 @@ export default function App() {
   // 切回它们不再重复发请求。若改用 `subWindow`（订阅窗口）判定则漏掉后一种重连
   // （窗口只在 `exited` 时清），正是「warm idle 会话永远停在缓存尾部」的残留缺口。
   const toppedUp = useRef(new Set<string>());
+  // 非当前会话正文的 LRU 记账：超过 `MAX_RESIDENT_TRANSCRIPTS` 后，最旧的空闲
+  // 会话正文被脱水（正文可透明重拉，几十个会话的全文没必要一直占着 JS 堆）。
+  const residencyRef = useRef(new TranscriptResidencyTracker());
   // Approvals the user has dismissed from the banner; keyed by approval id.
   const dismissedApprovals = useRef(new Set<string>());
   // 每个会话待发送的附件。按会话隔离，与草稿同理：切走时留在原会话、切回时
@@ -1736,6 +1740,57 @@ export default function App() {
   };
 
   /**
+   * 把超出预算的空闲会话正文从内存里脱水。
+   *
+   * 只清正文与分页锚点，`ThreadView` 的元数据（草稿、未读、权限模式、用量、
+   * 状态……）与 `Session` 的会话级字段全部保留；下次切回按冷开路径从缓存预填、
+   * 再由 resume/readItems 补齐，与冷启动打开该会话完全一致。
+   *
+   * `keepIds` 是显式豁免：当前会话与**刚切走的**会话。后者必须豁免——它可能还有
+   * 在途的 `flushContent` 未落盘，早一步清掉会让下次切回少一份瞬显快照。
+   */
+  const evictIdleTranscripts = (keepIds: readonly string[]): void => {
+    const residentIds: string[] = [];
+    const protectedIds = new Set<string>(keepIds);
+    if (store.currentId !== null) protectedIds.add(store.currentId);
+    for (const id of store.ids()) {
+      const v = store.peek(id);
+      if (!v) continue;
+      if (v.session.items.length > 0) residentIds.push(id);
+      // 运行中 / 待审批 / 回合未收尾 / 正在压缩：正文此刻仍在被写入或读取。
+      if (
+        v.status === "running" ||
+        v.status === "awaiting_approval" ||
+        v.session.turnActive ||
+        v.compacting
+      ) {
+        protectedIds.add(id);
+      }
+    }
+    // 全量回放进行中的会话：清掉正文会让随后到达的回放帧拼出半截对话。
+    for (const id of inFlightResume.current) protectedIds.add(id);
+    // 远端：订阅窗口内的会话仍在接收内容帧，淘汰了会留下半截消息流。
+    if (isRemoteClient()) {
+      for (const id of subWindow.current.current()) protectedIds.add(id);
+    }
+
+    for (const victimId of residencyRef.current.selectEvictions({ residentIds, protectedIds })) {
+      const v = store.peek(victimId);
+      if (!v) {
+        residencyRef.current.forget(victimId);
+        continue;
+      }
+      v.session.evictTranscript();
+      // 内存里已经没有消息，旧游标指向一段不再存在的历史。
+      store.resetPagination(victimId);
+      // 移出 warm：下次切回必须走冷开，重新预填 + 对账。
+      warm.current.delete(victimId);
+      toppedUp.current.delete(victimId);
+      residencyRef.current.forget(victimId);
+    }
+  };
+
+  /**
    * 切（并加载）一个会话。
    *
    * 返回值是**走了哪条路径**（`SelectPath`），只用于握手耗时日志：服务端快路径
@@ -1769,6 +1824,8 @@ export default function App() {
     // 会话没变时（重连重放、点已选中的那一行）不存在错配，清掉纯属打断用户。
     const changed = prevId !== null && prevId !== id;
     store.select(id);
+    // 记为最近使用：LRU 淘汰据此决定谁先被回收。
+    residencyRef.current.touch(id);
     // 把「已读」上报给服务端：`store.select` 只清了本地蓝点，服务端水位不知道。
     // 不上报的话，下一次 `thread/listAll`（或重连后的 `seed`）会按旧水位把蓝点
     // 重新算回来；另一端也永远收不到 `thread/readStateChanged`，会一直亮着——
@@ -1791,6 +1848,8 @@ export default function App() {
       prefillFromCache(id);
     // 切走即把上一条会话的在途内容落盘（切回时预填的就是它）。
     if (prevId && prevId !== id) void flushContent(prevId);
+    // 摘要：当前会话与刚切走的那条都豁免（后者可能还有落盘在途）。
+    evictIdleTranscripts(prevId ? [id, prevId] : [id]);
     // 用户显式换会话 = 一次真实导航：退出并销毁当前旁问，递增导航代数，迟到的
     // `side/open` 回包不得再把用户拽回已离开的旁问（spec §6.1）。
     sideSessionRef.current.closeSide("session-switch");
@@ -1855,6 +1914,7 @@ export default function App() {
         if (action === "drop") {
           // 会话已不存在：丢掉本地状态与缓存，回落第一条。
           store.drop(id);
+          residencyRef.current.forget(id);
           // 会话已删：它名下若还有在途回放的看门狗，必须一并停机，防定时器泄漏。
           syncWatchdogs.current.get(id)?.stop();
           syncWatchdogs.current.delete(id);
@@ -2948,6 +3008,7 @@ export default function App() {
     const v = store.peek(id);
     if (v?.approval) dismissedApprovals.current.delete(v.approval.id);
     store.drop(id);
+    residencyRef.current.forget(id);
     // 删除会话：先停掉可能仍在计时的回放看门狗（设计 §6 不变量 5）。
     syncWatchdogs.current.get(id)?.stop();
     syncWatchdogs.current.delete(id);
@@ -4465,6 +4526,7 @@ export default function App() {
           // useProcessState，换 ref 不会让它们换实例——旧会话仍在 `sess`/`proc`
           // 手里。必须就地清空同一个实例。
           store.reset();
+          residencyRef.current.clear();
           warm.current.clear();
           inFlightResume.current.clear();
           pendingResumes.current.clear();
