@@ -668,6 +668,16 @@ export default function App() {
    */
   const evictedTranscripts = useRef(new Set<string>());
   /**
+   * 这条会话是否「正文因 LRU 被清空、且仍未重新加载」。
+   *
+   * 标记只是提示，内存为空才是事实：标记可能在磁盘预填把它填回来之后仍然留着，
+   * 那时它已经不成立。判据合并两者，标记就**自愈**——任何一次把正文补回来的读
+   * 都让它自动失效，不必依赖每条成功/失败路径各自记得摘除。
+   */
+  const isEvictedAndEmpty = (id: string): boolean =>
+    evictedTranscripts.current.has(id) &&
+    (store.peek(id)?.session.items.length ?? 0) === 0;
+  /**
    * 「盘上是什么」的内存镜像：threadId → 内容指纹。
    *
    * 与 `cacheMetaRef`（盘上条目的元数据，供 hints 用）职责不同，不要合并。
@@ -1903,8 +1913,7 @@ export default function App() {
       // 这条会话的正文刚被 LRU 回收过（见 `evictIdleTranscripts`）。它内存里是空的，
       // 但盘上有完整快照；此时**不能**把缓存游标当成续读起点——锚点之前的历史已经
       // 不在内存里，差量读补不回那段缺口，界面会只剩缓存之后的新帧。
-      // 标记的含义是「正文因 LRU 被清空、尚未重新加载」。
-      const wasEvicted = evictedTranscripts.current.has(id);
+      const wasEvicted = isEvictedAndEmpty(id);
       const view = store.peek(id);
       if (view) {
         const summary =
@@ -2643,7 +2652,7 @@ export default function App() {
       // 置 warm 会让下次切回在 warm 早退处直接返回——既不预填缓存、也不补读，
       // 屏上就一直空着；摘掉「被回收」标记则会让远端退回缓存游标差量读，锚点
       // 之前的缺口永远补不回来。故这两件事只对「本轮连接已完成对账」的会话做。
-      if (!evictedTranscripts.current.has(id)) {
+      if (!isEvictedAndEmpty(id)) {
         warm.current.add(id);
       }
       view.runtimeState = "active";
