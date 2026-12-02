@@ -371,7 +371,11 @@ impl LeadActionCtx<'_> {
         let root = self.project_root()?;
         let store = crate::thread_store::ThreadStore::new(Path::new(&root));
         validated_target(&store, &self.project_key, &thread_id)?;
-        let limit = crate::settings_store::load_lead_max_auto_exchanges(Path::new(&root));
+        // 上限必须从**宿主 workdir** 读:`ui/settings/write` 写在那儿,`ask_lead`
+        // 也读那儿。此前这里误用项目根,两者只在「项目根 == 宿主 workdir」的测试
+        // 里重合;真机上宿主是实例家目录、项目根是任意 repo,于是组长→会话方向
+        // 永远停在默认 6,双向熔断退化成单向。
+        let limit = crate::settings_store::load_lead_max_auto_exchanges(self.theme.workdir());
         self.lead_exchange_guard
             .check(&self.project_key, &thread_id, limit)?;
         let text = format!("[来自项目组长] {message}");

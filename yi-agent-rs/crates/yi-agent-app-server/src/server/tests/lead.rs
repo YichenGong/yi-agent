@@ -2454,3 +2454,67 @@ async fn lead_send_message_trips_circuit_breaker_at_configured_limit() {
     assert!(err.contains("连续自动交互上限（2 次）"), "got {err}");
     h.shutdown().await;
 }
+
+/// `lead_send_message` 的熔断上限必须从**宿主 workdir**读,而不是项目根。
+///
+/// 真机上两者从不重合:sidecar 的 `cfg.workdir` 是实例家目录(`~`),
+/// `ui/settings/write` 把上限写在那儿;而动作的目标项目的根是任意 repo 目录。
+/// 修复前这里读项目根,于是组长→会话方向永远停在默认 6,`ask_lead` 却照配置走——
+/// 「双向」熔断实际是单向的。
+///
+/// 本用例**故意让两个路径分叉**:宿主 `cfg.workdir` 用一个临时目录,项目是另一个
+/// 临时目录。若实现退回读项目根,读到的就是项目侧那份 3,第 2 次投递不再触顶,
+/// 于是这条断言会红。项目侧特意写成**另一个合法值**而不是留空:读错路径时会读到
+/// 3,读不到文件时会回落默认 6——两个都不是宿主侧的 1,所以断言不会靠巧合变绿。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_send_message_reads_limit_from_host_workdir_not_project_root() {
+    // 宿主 workdir 与项目根是两个互不相干的目录,这正是生产里的常态。
+    let (mut h, host) = isolated_lead_harness().await;
+    let project = tempfile::TempDir::new().unwrap();
+    let project = project
+        .path()
+        .canonicalize()
+        .expect("project path canonicalizes");
+    assert_ne!(
+        host.path().canonicalize().expect("host path canonicalizes"),
+        project,
+        "the host workdir and the project root must diverge for this test to bite"
+    );
+    initialize(&mut h).await;
+
+    // 目标会话落在**项目**的 store 里(动作按 project_key 定位)。
+    let tid = plant_plain_thread(&project, "thread-plain-host", "普通会话");
+
+    // 宿主侧:上限 1。项目侧:另一个合法值 3——用来证明读的是宿主那份。
+    crate::settings_store::save_lead_max_auto_exchanges(host.path(), 1).unwrap();
+    crate::settings_store::save_lead_max_auto_exchanges(&project, 3).unwrap();
+
+    // 第 1 次在宿主上限(1)之内。
+    run_lead_action(
+        &h,
+        &project,
+        crate::lead::LeadActionKind::SendMessage {
+            thread_id: tid.clone(),
+            message: "第一条".into(),
+        },
+    )
+    .await
+    .expect("the first send is within the host-workdir limit");
+
+    // 第 2 次:只有宿主那份(1)会触顶;若误读项目根(3)则仍会放行。
+    let err = run_lead_action(
+        &h,
+        &project,
+        crate::lead::LeadActionKind::SendMessage {
+            thread_id: tid.clone(),
+            message: "第二条".into(),
+        },
+    )
+    .await
+    .expect_err("the second send must trip the host-workdir limit of 1");
+    assert!(
+        err.contains("连续自动交互上限（1 次）"),
+        "the limit must come from the host workdir, got {err}"
+    );
+    h.shutdown().await;
+}
