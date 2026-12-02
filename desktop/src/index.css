@@ -594,6 +594,10 @@ html[data-mobile="true"] {
  * 差补回来——而那个抵消依赖行盒正好 16px、居中正好取整。WKWebView 下按钮行盒
  * 实测 15px，居中落在半像素上，数字与 `in /` 就错开了（用户报的「没有对齐」）。
  * `1lh` 让窗口、格子与相邻文本共用同一套行盒规则，不再依赖居中抵消。
+ *
+ * `will-change: transform` 不写在这里：常驻声明会让每位数字的 `.rolling-strip`
+ * 在静止时也各占一个独立合成层。由 `RollingNumber` 按滚动状态内联设置，动画结束
+ * （`settle`）即降回 `auto`，不要把它搬回这段 CSS。
  */
 .rolling-number {
   display: inline-flex;
@@ -612,7 +616,6 @@ html[data-mobile="true"] {
 .rolling-strip {
   display: flex;
   flex-direction: column;
-  will-change: transform;
 }
 
 .rolling-strip > span {

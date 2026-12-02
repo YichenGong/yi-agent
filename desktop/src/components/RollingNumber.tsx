@@ -112,6 +112,10 @@ export function RollingNumber({
   /**
    * 过渡结束后把位置归一回中段（同一字符，视觉零变化）。不做这一步，位置会在
    * 长时间运行后漂到数字带边缘，下一次滚动就只能靠「直接跳」兜底了。
+   *
+   * 顺便把 `ms` 归零：它同时是「动画结束」的唯一信号。`willChange` 与内联
+   * `transition` 都看它，若只在中段归位时清零，落在中段的那些位会永远停在
+   * `ms > 0`——合成层不释放，却再也没有 `transitionend` 来收尾。
    */
   function settle(index: number) {
     setStates((old) =>
@@ -119,7 +123,10 @@ export function RollingNumber({
         if (i !== index) return state;
         const face = ((state.pos % 10) + 10) % 10;
         const normalized = facePos(face);
-        return state.pos === normalized ? state : { pos: normalized, ms: 0, delay: 0 };
+        const pos = state.pos === normalized ? state.pos : normalized;
+        return state.ms === 0 && state.pos === pos
+          ? state
+          : { pos, ms: 0, delay: 0 };
       }),
     );
   }
@@ -143,6 +150,10 @@ export function RollingNumber({
                 onTransitionEnd={() => settle(index)}
                 style={{
                   transform: stripY(state.pos),
+                  // 只在滚动期间提升为合成层；静止时 `auto` 让 WebKit 释放这层。
+                  // 换成常驻的 `will-change: transform` 会让状态栏每位数字都长期
+                  // 占一个独立 GPU 层（见 `index.css` 的 `.rolling-strip` 注释）。
+                  willChange: state.ms > 0 ? "transform" : "auto",
                   transition:
                     state.ms > 0 ? `transform ${state.ms}ms ${EASING} ${state.delay}ms` : "none",
                 }}

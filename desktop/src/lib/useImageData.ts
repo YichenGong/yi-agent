@@ -24,10 +24,12 @@ interface ImageChunk {
  * 对象 URL 的 LRU 上限。
  *
  * 一条长会话里图片可能很多，而每个 Blob URL 都会把整张图的字节钉在内存里直到
- * `revokeObjectURL`。上限取 60：足以覆盖「刚滚过去还想往上翻一眼」的窗口，又不至于
- * 让几百张截图把标签页拖垮。淘汰即释放。
+ * `revokeObjectURL`。上限取 24：刚好覆盖「当前视口 + 刚滚过去还想往上翻一眼」
+ * 的窗口，又不至于让几十张大截图把标签页拖垮。淘汰即 `revokeObjectURL`；
+ * 仍被 `<img>` 显示的由 `liveRefs` 计数挡住，转进 `deferredRevoke`，等最后一个
+ * 消费者卸载再回收，不会出现死图。
  */
-export const IMAGE_CACHE_LIMIT = 60;
+export const IMAGE_CACHE_LIMIT = 24;
 
 /**
  * 缓存键 → 对象 URL。用 `Map` 的插入顺序当 LRU：命中时 delete + set 把条目挪到
