@@ -17,7 +17,7 @@ const PATTERN_TOOLS = new Set(["grep", "glob"]);
 const URL_TOOLS = new Set(["web_fetch"]);
 
 const WEB_SEARCH = "web_search";
-/** 单向汇报工具：普通会话把进度写给本项目组长。 */
+/** 双向通信工具：普通会话把消息发给本项目组长，并等待组长回执。 */
 const ASK_LEAD = "ask_lead";
 /** 组长编排工具：由组长会话调用，用于管理它下面的普通会话。 */
 const LEAD_CREATE_THREAD = "lead_create_thread";
