@@ -4923,9 +4923,10 @@ export default function App() {
       // 4) diff 是有主的（槽位 + 会话）：切槽位即清空，否则新槽位会先闪一眼旧
       //    槽位的 diff。
       diff.resetThreadDiff();
-      //    正文 LRU 同样有主：旧槽位的 id 在新槽位上是**另一条**会话（甚至不存在），
-      //    留着它们的访问顺序只会让淘汰名单拿旧槽位的先后去裁新槽位的正文。
+      //    正文 LRU 与回收标记同样有主：旧槽位的 id 在新槽位上是**另一条**会话
+      //    （甚至不存在），留着旧槽位的顺序或标记只会错裁新槽位的正文或误降级读路径。
       residencyRef.current.clear();
+      evictedTranscripts.current.clear();
       // 5) 恢复目标槽位记住的会话。目标槽位没有记忆就置空——绝不保留旧槽位那条
       //    会话：它的 id 在新机器上可能是**另一条**对话。
       const remembered = slotThreadMemory.current.get(target) ?? null;

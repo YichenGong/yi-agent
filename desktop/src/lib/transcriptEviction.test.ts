@@ -126,4 +126,22 @@ describe("TranscriptResidencyTracker", () => {
 
     expect(resident).toEqual(["a", "b", "c"]);
   });
+
+  it("handles a single-pass Iterable without exhausting it on a second scan", () => {
+    const t = new TranscriptResidencyTracker();
+    t.touch("a");
+    t.touch("b");
+    function* ids() {
+      yield "untouched";
+      yield "a";
+      yield "b";
+    }
+
+    const evicted = t.selectEvictions({
+      residentIds: ids(),
+      protectedIds: new Set(),
+      maxResident: 1,
+    });
+    expect(evicted).toEqual(["untouched", "a"]);
+  });
 });

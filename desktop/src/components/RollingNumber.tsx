@@ -123,10 +123,9 @@ export function RollingNumber({
         if (i !== index) return state;
         const face = ((state.pos % 10) + 10) % 10;
         const normalized = facePos(face);
-        const pos = state.pos === normalized ? state.pos : normalized;
-        return state.ms === 0 && state.pos === pos
+        return state.ms === 0 && state.pos === normalized
           ? state
-          : { pos, ms: 0, delay: 0 };
+          : { pos: normalized, ms: 0, delay: 0 };
       }),
     );
   }
@@ -147,7 +146,13 @@ export function RollingNumber({
             <span className="rolling-digit">
               <span
                 className="rolling-strip"
-                onTransitionEnd={() => settle(index)}
+                onTransitionEnd={(e) => {
+                  // 忽略子节点冒泡上来的过渡，也忽略非 transform 的过渡（jsdom
+                  // 合成事件缺 propertyName，空串/undefined 时仍放行）。
+                  if (e.target !== e.currentTarget) return;
+                  if (e.propertyName && e.propertyName !== "transform") return;
+                  settle(index);
+                }}
                 style={{
                   transform: stripY(state.pos),
                   // 只在滚动期间提升为合成层；静止时 `auto` 让 WebKit 释放这层。

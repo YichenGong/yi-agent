@@ -56,15 +56,13 @@ export class TranscriptResidencyTracker {
     let excess = resident.size - maxResident;
     if (excess <= 0) return [];
 
-    // 「未 touch」按 residentIds 的传入顺序并列；「已 touch」按 LRU 队列顺序。
+    // 「未 touch」按 residentIds 首次出现的顺序并列；「已 touch」按 LRU 队列顺序。
+    // 只消费 `resident`（Set 保留首次插入顺序），避免对一次性 Iterable 二次遍历。
     const untouched: string[] = [];
-    const listed = new Set<string>();
-    for (const id of args.residentIds) {
-      if (listed.has(id)) continue;
-      listed.add(id);
+    for (const id of resident) {
       if (!this.recency.has(id)) untouched.push(id);
     }
-    const touchedByRecency = [...this.recency].filter((id) => listed.has(id));
+    const touchedByRecency = [...this.recency].filter((id) => resident.has(id));
 
     const evicted: string[] = [];
     for (const id of [...untouched, ...touchedByRecency]) {

@@ -10866,13 +10866,11 @@ describe("App remote stage2 paged history + lazy activation", () => {
     // 激活这时才落地。记下 t1 已有的读次数，之后必须看到新的一条补齐读。
     if (!releaseActivation) throw new Error("t1 的激活没有被扣住");
     (releaseActivation as () => void)();
-    // 激活的 await 链要走好几个微任务才落地（假 request 也是 async），单靠一次
-    // `Promise.resolve()` 不能证明它已收尾。激活成功会把 runtimeState 置成
-    // active；等这一刻，后面的切回才确实发生在「激活已落地」之后。
-    await waitFor(() =>
-      expect(clients[0].requests.filter((r) => r.method === "thread/resume")).toHaveLength(1),
-    );
-    await act(async () => { await Promise.resolve(); });
+    // 激活的 await 链跨越多次微任务（假 request 也是 async），用一拍宏任务把
+    // 整条异步链排空，确保 `ensureRuntimeActive` 的收尾分支确实已经执行完再切回。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
 
     const readsForT1 = () =>
       requests("thread/readItems")
