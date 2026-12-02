@@ -142,7 +142,7 @@
 
 - [x] **策略层**：`desktop/src/lib/sideCommands.ts::sideInputPolicy` 在 `platform === "mobile" && view === "main" && running` 时，仅当 `text.trim() === "" && attachmentCount === 0` 返回 `{ action: "stop" }`，否则回落 `sendMain`（既有 `turn/interject` 通路）；旁支视图运行中仍为 `stop`，精确旁支命令仍先返回 `executeSideCommand`/`blocked`。后端协议零改动。
 - [x] **组件层**：`desktop/src/components/MessageInput.tsx` 的 `isMobile` 分支恒为一颗主动作，优先级 `isSideView && turnActive` → Stop、`hasSideCommand` → 「执行命令」、`turnActive && policy.action === "stop"` → Stop、否则 Send；桌面 `!isMobile` 分支保持 Stop + Send 并排。slash 补全弹窗条件改为 `(!turnActive || !isSideView)`（手机主会话运行中可补全，旁支运行中仍关闭）。
-- [x] **判据**：`cd desktop && npx vitest run src/lib/sideCommands.test.ts src/components/MessageInput.test.tsx`（38 + 87 例全绿）→ `npx vitest run`（203 文件 / 3331 例全绿）→ `npx tsc --noEmit`（0 error）+ `npm run build`。关键断言：运行中空稿/纯空格只渲染 Stop；输入文本后 Stop 消失、点 Send 触发 `onSend`、Enter 仍不发送；清空后回到 Stop；运行中 `/btw ...` 只渲染「执行命令」不同时渲染 Stop；旁支运行中有文字也只渲染 Stop。
+- [x] **判据**：`cd desktop && npx vitest run src/lib/sideCommands.test.ts src/components/MessageInput.test.tsx`（38 + 88 例全绿）→ `npx vitest run`（203 文件 / 3332 例全绿）→ `npx tsc --noEmit`（0 error）+ `npm run build`。关键断言：运行中空稿/纯空格只渲染 Stop；输入文本后 Stop 消失、点 Send 触发 `onSend`、Enter 仍不发送；清空后回到 Stop；运行中 `/btw ...` 只渲染「执行命令」不同时渲染 Stop；旁支运行中有文字也只渲染 Stop。
 - **未做**：真机 iPhone/WKWebView 与 relay 联合验收（单测不能替代）；软键盘 Enter 仍只换行。
 - [设计](../superpowers/specs/2026-12-03-mobile-mid-turn-send-design.md) · [计划](../superpowers/plans/2026-12-03-mobile-mid-turn-send.md)
 
