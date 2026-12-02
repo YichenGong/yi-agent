@@ -2384,7 +2384,7 @@ export default function App() {
    * 向上翻页：补拉当前已加载历史**前面**的那一页（spec §3.4 第 2 点）。
    *
    * 与冷开尾部读取互补：尾部读只拿 `initialSize`（60）条，头部更早的历史按需
-   * 用 `beforeItemId` 分页补（`pageSize` 200）。这是一次纯只读读，**绝不**建运行
+   * 用 `beforeItemId` 分页补（`pageSize` 100）。这是一次纯只读读，**绝不**建运行
    * 环境，也绝不碰 `lastServerItemId`（`prependItems` 只动头部）。
    *
    * 竞态防护就是快照三件套：发起时的 `(client, epoch, cursor)`。返回后任一变化
@@ -2396,7 +2396,7 @@ export default function App() {
     const client = clientRef.current;
     const remote = isRemoteClient();
     // 页长按客户端取值：远端经 relay 走 `REMOTE_HISTORY_LIMITS`（20/10），桌面本地
-    // 仍用 `DEFAULT_LIMITS`（200/60）。桌面目前被下面的 `!remote` 早退挡在分页之外，
+    // 仍用 `DEFAULT_LIMITS`（100/60）。桌面目前被下面的 `!remote` 早退挡在分页之外，
     // 但 `else` 分支必须留成桌面口径——否则一旦那道门被放松，桌面会静默拿到远端的
     // 小页长，正是 spec §3 非目标（"桌面行为必须不变"）要防的。
     const pageLimit = remote

@@ -79,11 +79,23 @@ export interface WindowLimits {
   bufferPx: number;
 }
 
-/** 用户已确认的参数，不得擅自调整。 */
+/**
+ * 用户已确认的参数，不得擅自调整：60 / 100 / 160。
+ *
+ * 三个数不是各自独立拍的，`initialSize + pageSize === maxMounted` 是它们的关系：
+ * 冷启动挂满 60 条，第一次上翻补 100 条正好填满 160 的预算，因此首翻不触发
+ * 裁剪；只有第二次上翻（再 +100）才会从离视口远的一端裁到 `maxMounted - 1`。
+ * 恒挂的 `LiveTail` 始终占一个名额，所以裁剪目标是 159 而不是 160（见
+ * `nextWindow` 尾部的容量循环）。
+ *
+ * 为什么从 200 / 400 收紧：单会话最坏 400 条 `ChatItem` 会连同 Markdown AST、
+ * 代码高亮节点树、工具卡片与附件图片一起撑大 WebKit 的 Layout Tree 与光栅化
+ * 缓存。160 条仍覆盖多屏快速翻阅，最坏 DOM 节点数却压掉约 60%。
+ */
 export const DEFAULT_LIMITS: WindowLimits = {
   initialSize: 60,
-  pageSize: 200,
-  maxMounted: 400,
+  pageSize: 100,
+  maxMounted: 160,
   buffer: 20,
   // 默认按 40px 一条估；组件层会用真实中位数重算后覆盖。
   bufferPx: 20 * 40,

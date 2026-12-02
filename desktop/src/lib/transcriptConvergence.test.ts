@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   beginConvergence,
+  budgetFor,
   decideConvergence,
   noteAdvance,
   noteFocus,
@@ -15,8 +16,15 @@ const cycle = (over: Partial<ConvergenceCycle> = {}): ConvergenceCycle => ({
 
 describe("beginConvergence", () => {
   it("预算按 ceil(N/page)+2 计，固定条数不会无限补页", () => {
-    expect(beginConvergence("o", 600, 1).remaining).toBe(5);
-    expect(beginConvergence("o", 3000, 1).remaining).toBe(17);
+    // 这里的 8 / 32 是**故意写死的字面量**，不是从 budgetFor 抄回来的期望值：
+    // 用 budgetFor(N) 做期望就是 `x === x`，改成无上界也照样通过，那就失去了
+    // 唯一能钉住 ceil(N/page) 这个除法本身的断言。
+    // 数字绑定 DEFAULT_LIMITS.pageSize = 100：
+    //   Math.ceil(600 / 100) + 2  = 8
+    //   Math.ceil(3000 / 100) + 2 = 32
+    // 若将来调整 pageSize，这两个数需要随之重算（这是预期内的更新，不是回归）。
+    expect(beginConvergence("o", 600, 1).remaining).toBe(8);
+    expect(beginConvergence("o", 3000, 1).remaining).toBe(32);
     expect(beginConvergence("o", 0, 1).remaining).toBe(3);
   });
 });
@@ -59,7 +67,7 @@ describe("decideConvergence", () => {
 
   it("noteAdvance 扣一个预算并记录签名", () => {
     const next = noteAdvance(cycle(), "sig-a");
-    expect(next.remaining).toBe(4);
+    expect(next.remaining).toBe(budgetFor(600) - 1);
     expect(next.lastSignature).toBe("sig-a");
     expect(next.focusedOnce).toBe(false);
   });
