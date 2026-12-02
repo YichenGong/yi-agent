@@ -128,6 +128,39 @@ describe("RollingNumber", () => {
   });
 });
 
+describe("rolling-strip will-change", () => {
+  // `will-change` 决定 WebKit 是否给这条数字带单独开一个合成层。常驻提升会让
+  // 状态栏每位数字都长期占一层 GPU 内存，故只在滚动期间提升、落下后释放。
+  it("does not promote any strip on mount", () => {
+    const { container } = render(<RollingNumber value={1234} />);
+    expect(strips(container).map((el) => el.style.willChange)).toEqual([
+      "auto",
+      "auto",
+      "auto",
+      "auto",
+    ]);
+  });
+
+  it("promotes only the digits that are rolling", () => {
+    const { container, rerender } = render(<RollingNumber value={1234} />);
+    rerender(<RollingNumber value={1235} />);
+    const [thousands, hundreds, tens, units] = strips(container);
+    expect(thousands.style.willChange).toBe("auto");
+    expect(hundreds.style.willChange).toBe("auto");
+    expect(tens.style.willChange).toBe("auto");
+    expect(units.style.willChange).toBe("transform");
+  });
+
+  it("releases the layer once the roll settles", () => {
+    const { container, rerender } = render(<RollingNumber value={1234} />);
+    rerender(<RollingNumber value={1239} />);
+    const units = strips(container)[3];
+    expect(units.style.willChange).toBe("transform");
+    fireEvent.transitionEnd(units);
+    expect(units.style.willChange).toBe("auto");
+  });
+});
+
 describe("RollingNumber decimals and units", () => {
   /** `.rolling-number` 的直接子节点序列，小数点/单位/数字位都以标签名或类名标出。 */
   function layout(container: HTMLElement): string[] {
