@@ -49,6 +49,8 @@ function taskRow(state = "running", finished = false) {
     finished,
     parentTaskId: null,
     usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+    subagentRole: null,
+    model: null,
   };
 }
 

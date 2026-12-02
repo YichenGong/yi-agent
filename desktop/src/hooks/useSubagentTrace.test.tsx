@@ -37,6 +37,8 @@ function row(state = "running", finished = false, taskId = target.taskId): Subag
     finished,
     parentTaskId: null,
     usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+    subagentRole: null,
+    model: null,
   };
 }
 

@@ -32,6 +32,10 @@ import type { TraceBlock } from "../lib/subagentTraceModel";
 import type { TraceSubscriptionSnapshot } from "../lib/subagentTraceSubscription";
 import type { AgentChildUsage } from "../lib/protocol";
 import { useTraceScroll } from "../hooks/useTraceScroll";
+import {
+  formatSubagentModel,
+  formatSubagentRoleLabel,
+} from "../lib/subagents";
 
 /** How many blocks the first successful view and each "older" step mounts. */
 const WINDOW_STEP = 200;
@@ -42,6 +46,10 @@ export interface TraceTimelineTaskInfo {
   lastStep: string | null;
   /** 三项精确用量；调用方没有（行缺失）时为 null，此时不渲染用量行。 */
   usage?: AgentChildUsage | null;
+  /** 子任务角色（`explore` / `plan` / `coding` / `review`）；缺省/null = 通用子任务。 */
+  subagentRole?: string | null;
+  /** worker 实际解析出的模型名；缺省/null = 尚无（未开始或老 daemon）。 */
+  model?: string | null;
 }
 
 export interface TraceTimelineProps {
@@ -208,6 +216,8 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
 
     const hasEarlier = window.initialised && blocks.length > visible.length;
     const usage = taskInfo.usage ?? null;
+    const roleLabel = formatSubagentRoleLabel(taskInfo.subagentRole ?? null);
+    const modelLabel = formatSubagentModel(taskInfo.model ?? null);
 
     return (
       // 外层只负责定位浮钮：浮钮必须悬浮在视口之上，不能占正文流的空间，
@@ -258,6 +268,15 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
                 <dt className="text-fg-subtle">当前步骤</dt>
                 <dd className="min-w-0 break-words text-fg">
                   {taskInfo.lastStep ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
+                </dd>
+                {/* 角色与模型：通用子任务 / 未开始时也占位，说清「没有」而不是留空白。 */}
+                <dt className="text-fg-subtle">角色</dt>
+                <dd className="min-w-0 break-words text-fg">
+                  {roleLabel ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
+                </dd>
+                <dt className="text-fg-subtle">模型</dt>
+                <dd className="min-w-0 break-all text-fg">
+                  {modelLabel ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
                 </dd>
                 {usage !== null ? (
                   <>

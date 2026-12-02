@@ -3,6 +3,7 @@ import {
   activeSubagentCount,
   applyChildrenUpdated,
   childrenOf,
+  formatSubagentRoleLabel,
   isFinished,
   openTarget,
   shortTaskId,
@@ -310,5 +311,52 @@ describe("subagents folding", () => {
     expect(shortTaskId("task-a")).toBe("task-a");
     expect(shortTaskId("12345678")).toBe("12345678");
     expect(shortTaskId("")).toBe("");
+  });
+});
+
+describe("subagent role and resolved model", () => {
+  it("carries the role and model through to the row", () => {
+    const folded = toRow({
+      taskId: "a",
+      state: "running",
+      usage: ZERO_USAGE,
+      subagentRole: "explore",
+      model: "gpt-4o-mini",
+    });
+    expect(folded.subagentRole).toBe("explore");
+    expect(folded.model).toBe("gpt-4o-mini");
+  });
+
+  it("treats an old daemon's absent fields as null, not undefined", () => {
+    // 老 daemon 不发这两个键；行的形状必须稳定，渲染层只按 null 判断。
+    const folded = toRow({ taskId: "a", state: "running", usage: ZERO_USAGE });
+    expect(folded.subagentRole).toBeNull();
+    expect(folded.model).toBeNull();
+    expect(toRow({ taskId: "b", state: "running", usage: ZERO_USAGE, subagentRole: null, model: null }).model).toBeNull();
+  });
+
+  it("passes an unknown future role through unchanged rather than dropping it", () => {
+    const folded = toRow({ taskId: "a", state: "running", usage: ZERO_USAGE, subagentRole: "orchestrator" });
+    expect(folded.subagentRole).toBe("orchestrator");
+  });
+
+  it("labels the four known roles with their display names", () => {
+    expect(formatSubagentRoleLabel("explore")).toBe("Explore");
+    expect(formatSubagentRoleLabel("plan")).toBe("Plan");
+    expect(formatSubagentRoleLabel("coding")).toBe("Coding");
+    expect(formatSubagentRoleLabel("review")).toBe("Review");
+  });
+
+  it("capitalises an unknown role so it still reads as a badge", () => {
+    expect(formatSubagentRoleLabel("orchestrator")).toBe("Orchestrator");
+    // 首字母已大写的未知值不重复加冠。
+    expect(formatSubagentRoleLabel("Explore")).toBe("Explore");
+  });
+
+  it("answers null for the absence of a role", () => {
+    expect(formatSubagentRoleLabel(null)).toBeNull();
+    expect(formatSubagentRoleLabel(undefined as unknown as string | null)).toBeNull();
+    expect(formatSubagentRoleLabel("")).toBeNull();
+    expect(formatSubagentRoleLabel("   ")).toBeNull();
   });
 });
