@@ -1871,7 +1871,7 @@ async fn a_foreground_request_makes_the_background_turn_yield() {
         .to_string();
 
     // ---- 后台 turn 起来:真走生产投递路径(lead_inbox → 主循环 → 组长 driver)----
-    Harness::deliver_lead_message_for_test(&h, dir.path(), "thread-sender-1", BACKGROUND);
+    Harness::deliver_lead_message_ok_for_test(&h, dir.path(), "thread-sender-1", BACKGROUND).await;
 
     // 等后台这一轮真的跑起来(provider 已进入第 1 次对话调用、尚未返回)。
     tokio::time::timeout(EVENT_WAIT, provider.entered.notified())

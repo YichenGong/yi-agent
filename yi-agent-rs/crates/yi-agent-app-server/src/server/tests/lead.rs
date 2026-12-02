@@ -579,7 +579,8 @@ async fn a_delivered_message_reaches_the_lead_thread() {
     let lead_id = lead["result"]["thread_id"].as_str().unwrap().to_string();
 
     // 测试专用入口直接投递,避免依赖真实模型。
-    Harness::deliver_lead_message_for_test(&h, _dir.path(), "thread-sender-1", "需要你裁决 X");
+    Harness::deliver_lead_message_ok_for_test(&h, _dir.path(), "thread-sender-1", "需要你裁决 X")
+        .await;
 
     // 组长 thread 的**已落盘 item**里必须出现那条消息(以用户消息形式注入)。
     // 断言直接钉在**主存储**上:`ThreadStore::load` 在崩溃残留时也会采纳
@@ -669,7 +670,7 @@ async fn a_cold_lead_delivery_restores_the_persisted_history() {
     let _ = read_response(&mut h1, 1).await;
     let lead = rpc(&mut h1, 2, "thread/lead", json!({})).await;
     let lead_id = lead["result"]["thread_id"].as_str().unwrap().to_string();
-    Harness::deliver_lead_message_for_test(&h1, &workdir, "thread-sender-1", FIRST);
+    Harness::deliver_lead_message_ok_for_test(&h1, &workdir, "thread-sender-1", FIRST).await;
     wait_for_lead_turn_to_settle(&workdir, &lead_id, &[FIRST]).await;
     // 新建的组长没有历史:这一轮只带本次投递这一条 user 消息。
     assert_eq!(
@@ -704,7 +705,7 @@ async fn a_cold_lead_delivery_restores_the_persisted_history() {
         lead_id,
         "one project keeps one lead thread across a restart"
     );
-    Harness::deliver_lead_message_for_test(&h2, &workdir, "thread-sender-2", SECOND);
+    Harness::deliver_lead_message_ok_for_test(&h2, &workdir, "thread-sender-2", SECOND).await;
     // 等**本次**投递收尾(历史是否被恢复不在本等待里判:那是下面的断言,
     // 让失败信息直指「历史丢了」而非一句超时)。
     wait_for_lead_turn_to_settle(&workdir, &lead_id, &[SECOND]).await;
@@ -1612,16 +1613,19 @@ async fn lead_inbox_delivery_is_dropped_when_gate_flips_off() {
     initialize(&mut h).await;
 
     let project_key = project.join(".yi-agent").display().to_string();
-    h.lead_inbox
-        .deliver(crate::lead::LeadEnvelope {
+    let rejected = h
+        .lead_inbox
+        .deliver_with_receipt(
             project_key,
-            from_thread_id: "thread-sender".to_string(),
-            message: "开关关闭后不应送达".to_string(),
-        })
-        .expect("deliver");
-
-    // 给主循环一个机会消费 broadcast（用一次同步 RPC 作栅栏）。
-    let _ = list_all(&mut h).await;
+            "thread-sender".to_string(),
+            "开关关闭后不应送达".to_string(),
+            crate::lead::LEAD_ACTION_TIMEOUT,
+        )
+        .await;
+    assert!(
+        rejected.is_err(),
+        "gate-off delivery must be rejected with a receipt, got {rejected:?}"
+    );
     let store = crate::thread_store::ThreadStore::new(&project);
     assert!(
         store.find_lead().expect("find_lead").is_none(),
@@ -2181,6 +2185,209 @@ async fn lead_send_message_returns_error_when_queue_full() {
     )
     .await
     .expect_err("a full queue must be an explicit error");
+    assert!(err.contains("队列已满"), "got {err}");
+    provider.release.notify_one();
+    h.shutdown().await;
+}
+
+/// 经由主循环 `lead_rx` 真投递一条 `ask_lead`:等回执,返回结果。
+///
+/// 与 `run_lead_action` 同一手法,但走的是**另一条**通道(`LeadInbox`),因此
+/// 熔断表与组长的实际入队是真实路径,而不是测试自造的占位。
+async fn ask_lead_via_inbox(
+    h: &Harness,
+    project: &std::path::Path,
+    from_thread_id: &str,
+    text: &str,
+) -> Result<(), String> {
+    h.lead_inbox
+        .deliver_with_receipt(
+            crate::thread_store::ThreadStore::new(project).project_key(),
+            from_thread_id.to_string(),
+            text.to_string(),
+            EVENT_WAIT,
+        )
+        .await
+}
+
+/// 走生产 RPC 路径给某个会话发一轮用户输入(即 `turn/start`),等它的响应。
+///
+/// 响应本身是否成功不在本 helper 判定——调用方只关心它是否**被接受**(拿到
+/// 不是 `-32011`/`-32012` 的错误就算)与「重置钩子有没有跑」。
+async fn user_turn_start(h: &mut Harness, thread_id: &str, text: &str) {
+    let v = rpc(
+        h,
+        9_100,
+        "turn/start",
+        serde_json::json!({
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": text}]
+        }),
+    )
+    .await;
+    if let Some(error) = v.get("error") {
+        let code = error.get("code").and_then(serde_json::Value::as_i64);
+        assert!(
+            code != Some(-32011) && code != Some(-32012),
+            "a user turn on {thread_id} must be accepted, got {v}"
+        );
+    }
+}
+
+/// Task 9：`ask_lead` 与 `lead_send_message` 共用一张熔断表;用户对该普通会话
+/// 发一轮 `turn/start` 后只清它自己那一条,于是 `ask_lead` 又能送达。
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_lead_returns_error_on_circuit_breaker_and_resets_on_user_turn_start() {
+    let (mut h, dir) = isolated_lead_harness().await;
+    initialize(&mut h).await;
+    // 目标普通会话要先落盘:重置钩子按落盘 meta 判定角色。
+    let tid = plant_plain_thread(dir.path(), "thread-plain-a", "普通会话");
+    crate::settings_store::save_lead_max_auto_exchanges(dir.path(), 2).unwrap();
+
+    // 第 1 次:组长侧的 `lead_send_message`。
+    run_lead_action(
+        &h,
+        dir.path(),
+        crate::lead::LeadActionKind::SendMessage {
+            thread_id: tid.clone(),
+            message: "第一条".into(),
+        },
+    )
+    .await
+    .expect("the first exchange is within the budget");
+    // 第 2 次:会话侧的 `ask_lead`(真走主循环 `lead_rx`)。
+    ask_lead_via_inbox(&h, dir.path(), &tid, "回一条")
+        .await
+        .expect("the second exchange is within the budget");
+    // 第 3 次:双向联防触顶。
+    let tripped = ask_lead_via_inbox(&h, dir.path(), &tid, "第三条")
+        .await
+        .expect_err("the third exchange trips the shared breaker");
+    assert!(
+        tripped.contains("连续自动交互上限（2 次）"),
+        "got {tripped}"
+    );
+
+    // 用户回到这个普通会话:只清它自己那一条。
+    user_turn_start(&mut h, &tid, "我回来了").await;
+
+    ask_lead_via_inbox(&h, dir.path(), &tid, "重置后再投")
+        .await
+        .expect("a user turn on the plain thread must reset its own budget");
+    h.shutdown().await;
+}
+
+/// Task 9：用户对**组长**发一轮,清空整个项目的计数。
+#[tokio::test(flavor = "multi_thread")]
+async fn user_turn_start_on_lead_resets_all_threads_in_project() {
+    let (mut h, dir) = isolated_lead_harness().await;
+    initialize(&mut h).await;
+    // 组长 meta 先落盘,再让它真正跑过一轮——重置钩子要读到 Lead driver 已在
+    // `threads` 里,`turn/start` 才会走「用户对组长发一轮」的路径而不是冷启动。
+    let lead = rpc(&mut h, 2, "thread/lead", serde_json::json!({})).await;
+    let lead_id = lead["result"]["thread_id"]
+        .as_str()
+        .expect("thread/lead must answer with a thread_id")
+        .to_string();
+    // 一次投递把组长拉起(冷启动建 driver + 跑完一轮)。
+    Harness::deliver_lead_message_ok_for_test(&h, dir.path(), "thread-warmup", "热身").await;
+    wait_for_lead_turn_to_settle(dir.path(), &lead_id, &["热身"]).await;
+
+    // A、B 两个普通会话都触顶。
+    let a = plant_plain_thread(dir.path(), "thread-plain-a", "会话 A");
+    let b = plant_plain_thread(dir.path(), "thread-plain-b", "会话 B");
+    crate::settings_store::save_lead_max_auto_exchanges(dir.path(), 1).unwrap();
+    for tid in [&a, &b] {
+        run_lead_action(
+            &h,
+            dir.path(),
+            crate::lead::LeadActionKind::SendMessage {
+                thread_id: tid.clone(),
+                message: "预算内".into(),
+            },
+        )
+        .await
+        .expect("the first send fills the budget");
+        let tripped = run_lead_action(
+            &h,
+            dir.path(),
+            crate::lead::LeadActionKind::SendMessage {
+                thread_id: tid.clone(),
+                message: "越界".into(),
+            },
+        )
+        .await
+        .expect_err("the second send trips the breaker");
+        assert!(tripped.contains("连续自动交互上限"), "got {tripped}");
+    }
+
+    // 用户回到组长:一次清空整个项目的计数。
+    user_turn_start(&mut h, &lead_id, "统一恢复").await;
+
+    for tid in [&a, &b] {
+        let again = run_lead_action(
+            &h,
+            dir.path(),
+            crate::lead::LeadActionKind::SendMessage {
+                thread_id: tid.clone(),
+                message: "组长重置后".into(),
+            },
+        )
+        .await;
+        assert!(
+            again.is_ok() || !again.as_ref().unwrap_err().contains("连续自动交互上限"),
+            "a user turn on the lead must reset the whole project; got {again:?}"
+        );
+    }
+    h.shutdown().await;
+}
+
+/// Task 9：组长 `prompt_tx` 满时 `ask_lead` 返回明确错误,而不是静默成功。
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_lead_returns_error_when_lead_queue_full() {
+    let dir = tempfile::TempDir::new().unwrap();
+    // 组长的 provider 卡在第一次调用里 → 组长 driver 不再消费 `prompt_rx` →
+    // 它的容量 8 队列被填满。此后 `ask_lead` 必须拿到明确的「队列已满」。
+    let provider = Arc::new(GatedToolProvider {
+        conversation_calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        later_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut h = Harness::with_config_and_lead(
+        {
+            let mut cfg = test_config();
+            cfg.workdir = dir.path().to_path_buf();
+            cfg
+        },
+        gated_lead_factory(Arc::clone(&provider)),
+        PERMISSION_TIMEOUT,
+        true,
+    )
+    .await;
+    initialize(&mut h).await;
+    let lead = rpc(&mut h, 2, "thread/lead", serde_json::json!({})).await;
+    let _lead_id = lead["result"]["thread_id"]
+        .as_str()
+        .expect("thread/lead must answer with a thread_id")
+        .to_string();
+    // 首次投递把组长拉起并卡在 provider:此后 driver 不再读 prompt_rx。
+    // 上界是 50;填 8 槽队列必须高于它,否则第 7 条就撞熔断而不是撞队列。
+    crate::settings_store::save_lead_max_auto_exchanges(dir.path(), 50).unwrap();
+    Harness::deliver_lead_message_ok_for_test(&h, dir.path(), "thread-warmup", "占住").await;
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the lead turn must reach the provider");
+    let sender = plant_plain_thread(dir.path(), "thread-plain-q", "投递方");
+    // 填满组长的 8 槽队列(填满的那次仍会成功入队)。
+    for _ in 0..8 {
+        ask_lead_via_inbox(&h, dir.path(), &sender, "填满")
+            .await
+            .expect("the first eight deliveries fit the lead queue");
+    }
+    let err = ask_lead_via_inbox(&h, dir.path(), &sender, "第九条")
+        .await
+        .expect_err("a full lead queue must surface as an explicit error");
     assert!(err.contains("队列已满"), "got {err}");
     provider.release.notify_one();
     h.shutdown().await;

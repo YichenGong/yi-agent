@@ -1458,19 +1458,37 @@ impl Harness {
         self.client_w.flush().await.unwrap();
     }
 
-    pub(crate) fn deliver_lead_message_for_test(
+    /// 投一条消息给组长并等主循环回执,返回回执本身。
+    ///
+    /// 既然主循环现在对门控 / 熔断 / 队列满都回 `Err`,测试必须能看见那个 `Err`
+    /// (而不是像旧的 `broadcast` 那样静默成功)。等回执的另一层好处是它同时构成
+    /// 「主循环已处理」的栅栏,不需要再拿一次同步 RPC 当屏障。
+    pub(crate) async fn deliver_lead_message_for_test(
+        h: &Harness,
+        workdir: &std::path::Path,
+        from_thread_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        h.lead_inbox
+            .deliver_with_receipt(
+                crate::thread_store::ThreadStore::new(workdir).project_key(),
+                from_thread_id.to_string(),
+                text.to_string(),
+                crate::lead::LEAD_ACTION_TIMEOUT,
+            )
+            .await
+    }
+
+    /// 同上,但要求成功(既有用例的语义:这一步本来就不该被拒)。
+    pub(crate) async fn deliver_lead_message_ok_for_test(
         h: &Harness,
         workdir: &std::path::Path,
         from_thread_id: &str,
         text: &str,
     ) {
-        h.lead_inbox
-            .deliver(crate::lead::LeadEnvelope {
-                project_key: crate::thread_store::ThreadStore::new(workdir).project_key(),
-                from_thread_id: from_thread_id.to_string(),
-                message: text.to_string(),
-            })
-            .expect("deliver");
+        Harness::deliver_lead_message_for_test(h, workdir, from_thread_id, text)
+            .await
+            .expect("lead delivery must be accepted");
     }
 
     pub(crate) async fn read_value(&mut self) -> serde_json::Value {

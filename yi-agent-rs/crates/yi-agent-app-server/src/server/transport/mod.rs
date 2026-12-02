@@ -339,14 +339,15 @@ where
             Arc::clone(&hub),
         ))
     });
-    // 组长信箱的消费端。订阅**在这里**、而不是在 RPC 分支里懒订阅:订阅者一旦
-    // 晚于投递建立,那条消息就永远收不到(见 `LeadInbox::deliver` 的「无人订阅」
-    // 退化分支)。主循环是唯一消费者,故一条 `broadcast` 通道即可。
+    // 组长信箱的消费端。接收端**在这里**取出、而不是在 RPC 分支里懒取:取出者一旦
+    // 晚于投递建立,那条消息就永远收不到(见 `LeadInbox::deliver`)。主循环是唯一
+    // 消费者,故一条 `mpsc` 通道即可——每条消息还带一条一次性回执(见
+    // `LeadEnvelope::reply`)。
     //
     // 消费必须留在本循环的 `select!` 里:`threads` 是本函数独占的 `&mut`,投放
     // 到 `tokio::spawn` 需要 `'static` 或共享可变状态,两者都会拆掉「一个主循环
     // 串行拥有 threads」这条前提(与通用会话驱动器同一约束)。
-    let mut lead_rx = lead_inbox.subscribe();
+    let mut lead_rx = lead_inbox.take_receiver();
     // 组长动作信箱的消费端:四个编排工具经 `LeadActionInbox::send_and_wait` 投递,
     // 主循环在这里串行执行(改动 `threads`/磁盘)。接收端只能取一次。
     let mut lead_action_rx = lead_action_inbox.take_receiver();
@@ -666,6 +667,7 @@ where
                             lead_inbox: &lead_inbox,
                             lead_action_inbox: &lead_action_inbox,
                             lead_gate: &lead_gate,
+                            lead_exchange_guard: &mut lead_exchange_guard,
                             side_gate: &side_gate,
                             kanban_gate: &kanban_gate,
                             live_side_parents: Some(&live_parents),
@@ -1041,11 +1043,40 @@ where
                 let reply = ctx.dispatch(req.kind).await;
                 let _ = req.reply.send(reply);
             }
-            envelope = lead_rx.recv() => {
-                let Ok(envelope) = envelope else { continue };
+            Some(envelope) = async {
+                match lead_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // 回执只能兑现一次;每个提前返回处都必须回包,否则 `ask_lead`
+                // 只能等到 15 秒超时——那会把「被拒绝」伪装成「没响应」。
+                // `take` 只挖走 `reply` 字段,`envelope` 其余部分仍可 `&` 借用给
+                // `deliver_to_lead`。必须在这里就取走:门控 / 熔断 / 解析失败的
+                // 提前返回路径也要能回包。
+                let mut envelope = envelope;
+                let reply = envelope.reply.take();
+                let reject = |reply: Option<oneshot::Sender<Result<(), String>>>, message: &str| {
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(message.to_string()));
+                    }
+                };
                 // 实时门控(spec §4.5):开关在运行期关闭后,已打开的旧普通会话若再调用
                 // `ask_lead`,主循环不再懒建组长也不再投递,避免绕过关闭语义。
                 if !crate::lead_gate::is_lead_agent_enabled(Some(&lead_gate)) {
+                    reject(reply, "lead_agent 开关已关闭，投递已拒绝。");
+                    continue;
+                }
+                // 双向联防:普通会话经 `ask_lead` 向组长发消息也计入同一张表。
+                // 上限从配置读,配置坏了回落默认值(函数本身已兜底)。
+                let limit =
+                    crate::settings_store::load_lead_max_auto_exchanges(theme_handle.workdir());
+                if let Err(message) = lead_exchange_guard.check(
+                    &envelope.project_key,
+                    &envelope.from_thread_id,
+                    limit,
+                ) {
+                    reject(reply, &message);
                     continue;
                 }
                 // 按 project_key 找到该项目的组长。找不到就跳过并记日志:
@@ -1059,10 +1090,10 @@ where
                 let target = match resolve_lead_target(&envelope.project_key, Some(baseline)) {
                     Ok(target) => target,
                     Err(error) => {
-                        eprintln!(
-                            "[app-server] could not resolve a lead for {}: {error}",
-                            envelope.project_key
-                        );
+                        let message =
+                            format!("could not resolve a lead for {}: {error}", envelope.project_key);
+                        eprintln!("[app-server] {message}");
+                        reject(reply, &message);
                         continue;
                     }
                 };
@@ -1097,8 +1128,20 @@ where
                     #[cfg(test)]
                     before_prompt_send: None,
                 };
-                if let Err(error) = launcher.deliver_to_lead(&envelope).await {
-                    eprintln!("[app-server] lead delivery failed: {error}");
+                let from_thread_id = envelope.from_thread_id.clone();
+                match launcher.deliver_to_lead(&envelope).await {
+                    Ok(_) => {
+                        // 成功才记一次:先记再投会把「队列满而根本没送达」也算进
+                        // 配额,违背熔断的本意(与 `lead_send_message` 同口径)。
+                        lead_exchange_guard.increment(&envelope.project_key, &from_thread_id);
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("[app-server] lead delivery failed: {error}");
+                        reject(reply, &error.to_string());
+                    }
                 }
             }
         }

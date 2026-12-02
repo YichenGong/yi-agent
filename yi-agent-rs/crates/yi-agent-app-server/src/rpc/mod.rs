@@ -423,6 +423,11 @@ pub(crate) struct AppState<'a> {
     /// 决定「这个能力此刻存在不存在」。与 [`AppState::side_gate`] 同形状、同理由：
     /// 用户会在运行中拨开关，装配快照会让「关掉」在已运行的宿主上失效。
     pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
+    /// 「连续自动双向交互」计数表的唯一实例(主循环独占)。按 `&mut` 借用:
+    /// `turn/start` 与 `thread/delete` 的用户动作要就地清理对应计数(见
+    /// `crate::server::driver::lead::reset_for_user_turn`)。不另设第二份——
+    /// 两份计数会让熔断在两个方向上各自失效。
+    pub(crate) lead_exchange_guard: &'a mut crate::server::driver::lead::LeadExchangeGuard,
     /// 旁问开关的判定函数。每请求调一次，见 `RuntimeAttachments::side_gate`。
     pub(crate) side_gate: &'a crate::side_gate::SideGate,
     /// 看板开关的判定函数。`kanban/board` 的读板臂、`kanban/add`、

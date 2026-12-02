@@ -66,6 +66,14 @@ pub(crate) async fn handle(
             // 校验 / 占 `active_turn_id` / turn/started / Running 状态 /
             // 响应 / 投递 prompt 全在 start_turn_core 内,顺序与抽取前一致;
             // `Ok(None)` 表示已写过错误响应,这里 continue。
+            // 投递前记下目标 thread id:成功之后要用它清熔断计数(用户主动发
+            // 一轮 = 本轮自动交互到此为止)。缺 threadId 时 `start_turn_core`
+            // 会自己报错,这里取到 `None` 就不做任何重置。
+            let user_turn_thread = req
+                .params
+                .get("threadId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             if start_turn_core(
                 state.threads,
                 state.pending_activation,
@@ -79,6 +87,17 @@ pub(crate) async fn handle(
             .is_none()
             {
                 return Ok(Flow::Continue);
+            }
+            // 成功投递后清理计数。用落盘 meta 判定角色(组长 ⇒ 清整个项目,
+            // 普通会话 ⇒ 只清自己);meta 读不到时 fail-closed 不清(见 helper)。
+            if let Some(thread_id) = user_turn_thread {
+                let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
+                crate::server::driver::lead::reset_for_user_turn(
+                    &store,
+                    &store.project_key(),
+                    &thread_id,
+                    state.lead_exchange_guard,
+                );
             }
         }
         "turn/interrupt" => {

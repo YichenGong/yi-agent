@@ -43,6 +43,10 @@ pub(crate) async fn handle(
                 .get("force")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            // 删除成功后要清该会话的熔断计数;project_key 在删之前算好
+            // (删完之后 store 仍在,但这一份快照更省一次反推)。
+            let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
+            let project_key = store.project_key();
             let mut ctx = ThreadLifecycleCtx {
                 threads: state.threads,
                 pending_activation: state.pending_activation,
@@ -77,6 +81,10 @@ pub(crate) async fn handle(
                         Some(worktree) => json!({ "worktree": worktree }),
                         None => json!({}),
                     };
+                    // 会话已不存在:残留的熔断计数只会在 id 复用时变成幽灵配额。
+                    state
+                        .lead_exchange_guard
+                        .reset_thread(&project_key, &thread_id);
                     write_response(state.hub, state.client, ok_response(id, body)).await?;
                     // 真正删掉了才广播。被拒绝的删除（scope / 缺 threadId / 未知会话 /
                     // `needs_confirmation` / 中断或删盘失败）都走不到这里。

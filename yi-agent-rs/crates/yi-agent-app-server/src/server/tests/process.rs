@@ -1287,6 +1287,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         // 本用例只走 `agent/trace/unwatch`：看板写操作不可达，恒关。
         let kanban_gate: crate::kanban_gate::KanbanGate = Arc::new(|| false);
         let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
+        let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
         let flow = {
             let mut state = crate::rpc::AppState {
                 hub: &hub,
@@ -1328,6 +1329,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 lead_inbox: &lead_inbox,
                 lead_action_inbox: &lead_action_inbox,
                 lead_gate: &lead_gate,
+                lead_exchange_guard: &mut lead_exchange_guard,
                 side_gate: &side_gate,
                 kanban_gate: &kanban_gate,
                 side_bridge: &side_bridge,

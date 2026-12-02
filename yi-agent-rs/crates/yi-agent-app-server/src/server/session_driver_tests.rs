@@ -1888,6 +1888,7 @@ async fn sleep_hardening_cold_lead_prompt_failure_rolls_back_without_fabricating
                 project_key: "proj".into(),
                 from_thread_id: "thread-caller".into(),
                 message: "please merge".into(),
+                reply: None,
             })
             .await
             .expect_err("a closed lead driver must fail the delivery")
@@ -2003,6 +2004,7 @@ async fn deliver_to_lead_does_not_block_when_queue_is_full() {
                 project_key: "proj".into(),
                 from_thread_id: "thread-caller".into(),
                 message: "are you there".into(),
+                reply: None,
             }),
         )
         .await
@@ -2061,6 +2063,7 @@ async fn sleep_hardening_warm_append_failure_leaves_the_live_turn_alone() {
                 project_key: "proj".into(),
                 from_thread_id: "thread-caller".into(),
                 message: "more work".into(),
+                reply: None,
             })
             .await
             .expect_err("a closed warm lead driver must fail the delivery")

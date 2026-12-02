@@ -33,8 +33,8 @@ use crate::server::driver::lead::{
 };
 use crate::server::turn::failure::rollback_turn;
 use crate::server::{
-    BuiltAgent, ChildrenWatch, ProcessWatch, ProjectRuntimes, ThreadRoots, TraceWatch, TurnEvent,
-    ViewFrames, linked_extra_roots, prepare_turn_core, start_thread_core, turn_prepare_rpc_error,
+    ChildrenWatch, ProcessWatch, ProjectRuntimes, ThreadRoots, TraceWatch, TurnEvent, ViewFrames,
+    linked_extra_roots, prepare_turn_core, start_thread_core, turn_prepare_rpc_error,
     write_notification,
 };
 use crate::session::ThreadSession;
@@ -85,15 +85,10 @@ pub(crate) struct LeadActionCtx<'a> {
     pub(crate) lead_exchange_guard: &'a mut LeadExchangeGuard,
     pub(crate) live_settings:
         Option<&'a yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    pub(crate) build_agent: &'a (
-            dyn Fn(
-        Option<yi_agent_core::Session>,
-        &Path,
-        crate::thread_store::ThreadMode,
-    ) -> anyhow::Result<BuiltAgent>
-                + Send
-                + Sync
-        ),
+    /// 与 `rpc::BuildAgent` 同一份工厂类型。复用别名而不是就地展开:展开的那份
+    /// 会被 clippy 判为 `type_complexity`,而别名本就是「这里就是那个工厂」的
+    /// 唯一声明处。
+    pub(crate) build_agent: crate::rpc::BuildAgent<'a>,
 }
 
 impl LeadActionCtx<'_> {

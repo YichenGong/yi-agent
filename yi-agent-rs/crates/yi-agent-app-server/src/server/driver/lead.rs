@@ -110,6 +110,30 @@ impl LeadExchangeGuard {
     }
 }
 
+/// 一次真实用户输入应如何清理熔断计数。
+///
+/// 用户主动回到某个会话,就是「本轮自动交互到此为止,重新开始」的信号:
+/// - **组长会话**代表整个项目 → 清空该项目下所有会话的计数(`reset_project`)。
+///   只清组长自己那条是错的:组长开口正是要推进那些已触顶的普通会话。
+/// - **普通会话** → 只清它自己那一条(`reset_thread`)。
+///
+/// 用**落盘 meta 的角色**判定,且 meta 读不到时按「不清理」处理(fail-closed):
+/// 宁可少清一次,也不要在读失败时错误地清空整个项目的配额。
+pub(crate) fn reset_for_user_turn(
+    store: &crate::thread_store::ThreadStore,
+    project_key: &str,
+    thread_id: &str,
+    guard: &mut LeadExchangeGuard,
+) {
+    match store.read_meta(thread_id) {
+        Ok(Some(meta)) if crate::thread_store::is_lead_meta(&meta) => {
+            guard.reset_project(project_key);
+        }
+        Ok(Some(_)) => guard.reset_thread(project_key, thread_id),
+        Ok(None) | Err(_) => {}
+    }
+}
+
 /// 校验组长动作的目标会话:必须存在、属于当前项目、不是组长自身、不是看板卡片。
 ///
 /// 四道判据各自对应一条硬约束(spec 非目标):
