@@ -3798,6 +3798,13 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                 ));
                 popup_stack.model_probe = None;
             }
+            // `SubagentRoles` 不是普通子选择器：它没有模型条目，而是 4 行角色
+            // 列表，由独立构造函数装配。走 `new_subpicker` 会触发其中的
+            // `unreachable!`，把 Session 面板的主入口变成一次 panic。
+            PickerTransition::OpenSubpicker(ModelPickerKind::SubagentRoles) => {
+                popup_stack.model_picker =
+                    Some(ModelPicker::new_subagent_roles(model_state.catalog(), true));
+            }
             PickerTransition::OpenSubpicker(kind) => {
                 popup_stack.model_picker = Some(ModelPicker::new_subpicker(
                     kind,
@@ -17091,7 +17098,8 @@ mod tests {
         ));
     }
 
-    /// 清单为空时，`Session` 面板仅提供「+ 新增模型」，避免无意义的空操作项。
+    /// 清单为空时，`Session` 面板提供「+ 新增模型」与「按角色分配」两个出口，
+    /// 避免空清单下无路可走。
     #[test]
     fn session_picker_with_empty_catalog_offers_management_actions() {
         let empty = yi_agent_runtime::models::ModelCatalog::default();
@@ -17727,6 +17735,47 @@ mod tests {
                 item,
                 PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles)
             )));
+        }
+
+        /// Session 面板上 Enter 落在「按角色分配」行时，打开的必须是
+        /// `SubagentRoles` 角色列表本身。若误走 `new_subpicker`，该 kind 在
+        /// debug 被 `debug_assert!` 拦下、在 release 走 `unreachable!`——
+        /// 也就是用户唯一的入口会直接 panic。
+        #[test]
+        fn session_action_opens_subagent_roles_panel() {
+            let mut h = Harness::new(role_catalog());
+            let mut picker = ModelPicker::new_session(h.state.catalog(), None);
+            picker.selected = picker
+                .items
+                .iter()
+                .position(|item| {
+                    matches!(
+                        item,
+                        PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles)
+                    )
+                })
+                .expect("Session 面板提供「按角色分配」动作");
+            h.stack.model_picker = Some(picker);
+
+            assert!(h.press(KeyCode::Enter));
+
+            let opened = h.stack.model_picker.as_ref().expect("角色面板已打开");
+            assert_eq!(opened.kind, ModelPickerKind::SubagentRoles);
+            assert!(opened.return_to_session);
+            assert_eq!(
+                opened
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, PickerItem::Role { .. }))
+                    .count(),
+                4
+            );
+            // Esc: SubagentRoles -> Session。
+            assert!(h.press(KeyCode::Esc));
+            assert_eq!(
+                h.stack.model_picker.as_ref().map(|p| p.kind),
+                Some(ModelPickerKind::Session)
+            );
         }
 
         #[test]
