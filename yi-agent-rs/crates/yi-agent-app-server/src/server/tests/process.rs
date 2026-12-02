@@ -1253,6 +1253,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let git_diff = crate::git_diff_tool::GitDiffHandle::new();
         let view_frames: crate::server::ViewFrames = Arc::new(Mutex::new(HashMap::new()));
         let lead_inbox = crate::lead::LeadInbox::new();
+        let lead_action_inbox = crate::lead::LeadActionInbox::new();
         let watchman: crate::server::WatchmanInstall = Arc::new(|_, _| Ok(()));
         let unwatchman: crate::server::WatchmanUninstall = Arc::new(|_| Ok(()));
         let build_agent = build_test_agent;
@@ -1286,6 +1287,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         // 本用例只走 `agent/trace/unwatch`：看板写操作不可达，恒关。
         let kanban_gate: crate::kanban_gate::KanbanGate = Arc::new(|| false);
         let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
+        let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
         let flow = {
             let mut state = crate::rpc::AppState {
                 hub: &hub,
@@ -1325,7 +1327,9 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 view_frames: &view_frames,
                 skills_home: dir.path(),
                 lead_inbox: &lead_inbox,
+                lead_action_inbox: &lead_action_inbox,
                 lead_gate: &lead_gate,
+                lead_exchange_guard: &mut lead_exchange_guard,
                 side_gate: &side_gate,
                 kanban_gate: &kanban_gate,
                 side_bridge: &side_bridge,

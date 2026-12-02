@@ -100,6 +100,10 @@ pub(crate) async fn handle(
                 workdir,
                 crate::settings_store::FontScalePlatform::Ios,
             );
+            // 连续自动交互上限：与 theme/值守同处一个 preferences.json。
+            // 缺省/坏值一律回落默认值 6（见 `load_lead_max_auto_exchanges`）。
+            let lead_max_auto_exchanges =
+                crate::settings_store::load_lead_max_auto_exchanges(workdir);
             write_response(
                 state.hub,
                 state.client,
@@ -118,6 +122,7 @@ pub(crate) async fn handle(
                             .map(crate::settings_store::FontScale::as_str),
                         crate::settings_store::FONT_SCALE_IOS_KEY: font_scale_ios
                             .map(crate::settings_store::FontScale::as_str),
+                        crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY: lead_max_auto_exchanges,
                     }),
                 ),
             )
@@ -212,6 +217,57 @@ pub(crate) async fn handle(
             }
         }
         "ui/settings/write" => {
+            // 连续自动交互上限：先校验再落盘，非法值不该改动磁盘（与字号/主题
+            // 同一口径）。单独成一段并在最前处理:它不依赖其它键，且越界必须
+            // 立刻失败而不是静默折成上下界——折错会让「我的设置没生效」无从诊断。
+            if let Some(raw_limit) = req
+                .params
+                .get(crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY)
+            {
+                let Some(limit) = crate::settings_store::parse_lead_max_auto_exchanges(raw_limit)
+                else {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(
+                            id,
+                            RpcError::invalid_params(format!(
+                                "{} must be an integer between {} and {}",
+                                crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY,
+                                crate::settings_store::MIN_LEAD_MAX_AUTO_EXCHANGES,
+                                crate::settings_store::MAX_LEAD_MAX_AUTO_EXCHANGES,
+                            )),
+                        ),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                };
+                let workdir = state.theme_handle.workdir();
+                if let Err(error) =
+                    crate::settings_store::save_lead_max_auto_exchanges(workdir, limit)
+                {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(error.to_string())),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+                write_response(
+                    state.hub,
+                    state.client,
+                    ok_response(
+                        id,
+                        json!({
+                            "ok": true,
+                            crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY: limit,
+                        }),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
             // 新键优先，旧键兼容读：老客户端仍发旧键名，而一台机器上的桌面与
             // app-server 未必同批升级，故两条都要认。旧键名的字面量只留在
             // `settings_store` 一处（它是磁盘契约，不是这里的拼写）。

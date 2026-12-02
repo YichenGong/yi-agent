@@ -3015,3 +3015,74 @@ async fn reload_mcp_syncs_tool_buckets() {
         "the builtin tool's schema must contribute tokens: {breakdown:?}"
     );
 }
+
+/// `ui/settings/read|write` 必须透传 `lead_max_auto_exchanges`：首次读回默认 6，
+/// 写 15 后回 `ok: true` 且再读为 15。这条穿过真实的 RPC 层——键名与
+/// `settings_store` 常量之间接错线只在 RPC 层暴露。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_read_and_write_lead_max_auto_exchanges() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["result"][crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY],
+        crate::settings_store::DEFAULT_LEAD_MAX_AUTO_EXCHANGES,
+        "the default limit must be reported: {v}"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/write","params":{"lead_max_auto_exchanges":15}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+    assert_eq!(v["result"]["ok"], true, "got {v}");
+
+    h.send(r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(
+        v["result"][crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY],
+        15,
+        "the written limit must round-trip: {v}"
+    );
+    assert_eq!(
+        crate::settings_store::load_lead_max_auto_exchanges(dir.path()),
+        15
+    );
+}
+
+/// 越界或类型错误的值一律 `-32602`，且磁盘值保持原状——与字号/主题同一口径：
+/// 先校验再落盘，非法值不该把磁盘写坏。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_rejects_out_of_range_lead_max_auto_exchanges() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    crate::settings_store::save_lead_max_auto_exchanges(dir.path(), 7).unwrap();
+
+    for (id, raw) in [(2u64, "0"), (3, "51"), (4, "\"10\""), (5, "-3")] {
+        h.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"ui/settings/write","params":{{"lead_max_auto_exchanges":{raw}}}}}"#
+        ))
+        .await;
+        let v = read_response(&mut h, id).await;
+        assert_eq!(
+            v["error"]["code"], -32602,
+            "raw {raw} must be rejected: {v}"
+        );
+        assert_eq!(
+            crate::settings_store::load_lead_max_auto_exchanges(dir.path()),
+            7,
+            "a rejected value must leave the disk untouched (raw {raw})"
+        );
+    }
+}

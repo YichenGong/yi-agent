@@ -23,7 +23,7 @@ pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
-        summary: "组长（lead agent）：项目级常驻协调会话，可只读查看本项目会话与看板卡片、接收留言并记录决策",
+        summary: "组长（lead agent）：项目级常驻协调会话，可查看会话与看板、编排普通会话、双向异步沟通并记录决策",
         owner: "yichen",
         expires_on: "2027-01-31",
         default: false,

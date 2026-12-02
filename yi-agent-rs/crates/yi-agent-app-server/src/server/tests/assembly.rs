@@ -84,6 +84,7 @@ async fn a_git_project_gets_the_delegation_tools() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -174,6 +175,7 @@ fn a_git_project_gets_the_show_git_diff_tool() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -231,6 +233,7 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -299,6 +302,7 @@ async fn the_session_env_reaches_the_bash_child() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         Some(&crate::lead_gate::constant(false)),
@@ -364,6 +368,7 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -511,6 +516,7 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
+        &crate::lead::LeadActionInbox::new(),
         // 这些测试直接调 attach_delegation，不起会话，故无起点。
         None,
         // 组长开关：这些用例断言的是 root 复用，不涉组长工具，关着即可
@@ -538,6 +544,7 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
+        &crate::lead::LeadActionInbox::new(),
         // 这些测试直接调 attach_delegation，不起会话，故无起点。
         None,
         // 组长开关：这些用例断言的是 root 复用，不涉组长工具，关着即可
@@ -607,6 +614,7 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
+        &crate::lead::LeadActionInbox::new(),
         None,
         None,
         Vec::new(),
@@ -994,6 +1002,86 @@ fn lead_tools_follow_the_flag() {
     );
 }
 
+/// 四个编排写工具只在 `lead_enabled && is_lead` 时注册,且元数据必须是「需确认
+/// = 否 / 只读 = 否 / Extension{lead}」——它们是组长亲手改项目状态的手段,
+/// 伪装成只读或被要求逐次确认都会让编排直接不可用。
+#[test]
+fn lead_thread_registers_orchestration_tools_only_when_flag_enabled() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let project_key = repo.path().join(".yi-agent").display().to_string();
+    const ORCHESTRATION_TOOLS: [&str; 4] = [
+        "lead_create_thread",
+        "lead_close_thread",
+        "lead_delete_thread",
+        "lead_send_message",
+    ];
+
+    let registry_for = |thread_id: &str, enabled: Option<bool>| {
+        tooling_registry_for(
+            repo.path(),
+            runtime.path(),
+            thread_id,
+            project_key.clone(),
+            enabled,
+        )
+    };
+
+    let store = crate::thread_store::ThreadStore::new(repo.path());
+    let (lead_meta, _) = crate::lead::ensure_lead_meta(&store, repo.path()).expect("lead meta");
+
+    // 组长 + 开关开:四把工具俱在,且元数据符合编排语义。
+    let lead_on = registry_for(&lead_meta.thread_id, Some(true));
+    for name in ORCHESTRATION_TOOLS {
+        let tool = lead_on
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} must be registered for a lead with the flag on"));
+        let metadata = tool.metadata();
+        assert!(
+            !metadata.requires_confirmation,
+            "{name} is an orchestration tool and must not demand confirmation"
+        );
+        assert!(
+            !metadata.read_only,
+            "{name} mutates state and must not be read-only"
+        );
+        assert_eq!(
+            metadata.source,
+            yi_agent_core::ToolSource::Extension {
+                name: "lead".to_string()
+            },
+            "{name} must be attributed to the lead extension"
+        );
+    }
+    assert!(
+        lead_on.get("ask_lead").is_none(),
+        "a lead must not ask itself"
+    );
+
+    // 组长 + 开关关:四把工具都不注册。
+    let lead_off = registry_for(&lead_meta.thread_id, Some(false));
+    for name in ORCHESTRATION_TOOLS {
+        assert!(
+            lead_off.get(name).is_none(),
+            "{name} must not be registered when the lead flag is off"
+        );
+    }
+
+    // 普通会话 + 开关开:只有 ask_lead,没有编排写工具。
+    let plain_on = registry_for("thread-plain", Some(true));
+    assert!(
+        plain_on.get("ask_lead").is_some(),
+        "a plain session gets ask_lead when the flag is on"
+    );
+    for name in ORCHESTRATION_TOOLS {
+        assert!(
+            plain_on.get(name).is_none(),
+            "a plain session must never gain {name}"
+        );
+    }
+}
+
 /// `device/revoke` 对**在线** ws 设备的映射查找必须真的接上:撤销某设备时,
 /// 主循环经 `ws_clients_for_device` 找到它的 ws 连接并摘除。这里直接验证这条
 /// 查找路径——ws 的 E2E 里 B 是"另一台设备",它靠这条映射被踢下线。
@@ -1068,6 +1156,7 @@ fn delegation_tooling_carries_the_theme_tool() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、

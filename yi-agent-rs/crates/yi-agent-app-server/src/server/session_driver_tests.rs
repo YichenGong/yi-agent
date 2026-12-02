@@ -32,6 +32,7 @@ struct Host {
     models_path: PathBuf,
     /// 该 launcher 的组长信箱。测试不投递,故用一份空信箱即可。
     lead_inbox: crate::lead::LeadInbox,
+    lead_action_inbox: crate::lead::LeadActionInbox,
     /// 组长开关的判定函数。默认关 = stable 行为；需要组长工具的用例换成开着的
     /// 判定。给闭包而不是 `bool`：与生产同形状，`start_thread_core` 按它现读。
     lead_gate: crate::lead_gate::LeadGate,
@@ -71,6 +72,7 @@ impl Host {
             workdir,
             models_path: isolated_models_path(theme_dir.path()),
             lead_inbox: crate::lead::LeadInbox::new(),
+            lead_action_inbox: crate::lead::LeadActionInbox::new(),
             lead_gate: crate::lead_gate::constant(false),
             _workdir_dir: workdir_dir,
             _theme_dir: theme_dir,
@@ -89,6 +91,7 @@ impl Host {
     {
         ServeLauncher {
             lead_inbox: &self.lead_inbox,
+            lead_action_inbox: &self.lead_action_inbox,
             lead_gate: &self.lead_gate,
             lead_target: None,
             driver_gate: None,
@@ -1886,6 +1889,7 @@ async fn sleep_hardening_cold_lead_prompt_failure_rolls_back_without_fabricating
                 project_key: "proj".into(),
                 from_thread_id: "thread-caller".into(),
                 message: "please merge".into(),
+                reply: None,
             })
             .await
             .expect_err("a closed lead driver must fail the delivery")
@@ -1935,18 +1939,18 @@ async fn sleep_hardening_cold_lead_prompt_failure_rolls_back_without_fabricating
     );
 }
 
-/// `deliver_to_lead` 的热路径必须**非阻塞**：组长那一轮还在跑、`prompt_tx`
-/// 已经满到容量时,投递要立刻丢弃并返回,而不是 `await` 一个暂时没人消费的队列。
+/// `deliver_to_lead` 的热路径必须**非阻塞**:组长那一轮还在跑、`prompt_tx`
+/// 已经满到容量时,投递要立刻返回明确错误,而不是 `await` 一个暂时没人消费的队列。
 ///
 /// 这条不是性能优化,是隔离性要求:热路径跑在主循环的 `select!` 分支里,
 /// 在那里 await 一个满队列会把**整个宿主**(所有会话的 RPC、所有驱动 tick、
-/// 审批响应、看板唤醒)一起钉住,直到组长那一轮结束。丢弃一条留言的代价远小于
-/// 冻住所有会话。
+/// 审批响应、看板唤醒)一起钉住,直到组长那一轮结束。
 ///
-/// 夹具只摆队列,不拉 provider:把该会话的 `prompt_tx` 换成一个容量 8、接收端
-/// 持有但**从不消费**的通道,先填满 8 条,再在 200ms 预算内调 `deliver_to_lead`。
-/// 旧的 `send().await` 会一直等下去,于是这条用例超时失败;`try_send` 立刻命中
-/// `Full` 分支并返回 `Ok`。
+/// 契约在 2026-12-03 的 reshaping 中由「静默丢弃」改为「明确报错」:静默丢弃让
+/// 调用方以为送达了。夹具只摆队列,不拉 provider:把该会话的 `prompt_tx` 换成
+/// 一个容量 8、接收端持有但**从不消费**的通道,先填满 8 条,再在 200ms 预算内
+/// 调 `deliver_to_lead`。`try_send` 立刻命中 `Full` 分支并返回含「队列已满」的
+/// 错误;旧的 `send().await` 则会一直等下去,于是超时失败。
 #[tokio::test(flavor = "multi_thread")]
 async fn deliver_to_lead_does_not_block_when_queue_is_full() {
     let mut host = Host::new();
@@ -2001,15 +2005,16 @@ async fn deliver_to_lead_does_not_block_when_queue_is_full() {
                 project_key: "proj".into(),
                 from_thread_id: "thread-caller".into(),
                 message: "are you there".into(),
+                reply: None,
             }),
         )
         .await
         .expect("a full lead queue must not block the host loop")
     };
-    assert_eq!(
-        delivered.expect("a full queue drops the message but still succeeds"),
-        thread_id,
-        "dropping on a full queue is a delivered-to-the-lead outcome, not an error"
+    let error = delivered.expect_err("a full lead queue must be an explicit error");
+    assert!(
+        error.to_string().contains("队列已满"),
+        "the error must name the full queue, got {error}"
     );
     // 队列里仍是那 8 条填充消息:被丢掉的投递没有偷偷替换掉别人的位置。
     assert!(
@@ -2059,6 +2064,7 @@ async fn sleep_hardening_warm_append_failure_leaves_the_live_turn_alone() {
                 project_key: "proj".into(),
                 from_thread_id: "thread-caller".into(),
                 message: "more work".into(),
+                reply: None,
             })
             .await
             .expect_err("a closed warm lead driver must fail the delivery")

@@ -260,6 +260,48 @@ impl FontScalePlatform {
     }
 }
 
+/// 组长与普通会话连续自动双向交互上限的 preferences 键。
+pub const LEAD_MAX_AUTO_EXCHANGES_KEY: &str = "lead_max_auto_exchanges";
+/// 连续自动交互上限的默认值。
+pub const DEFAULT_LEAD_MAX_AUTO_EXCHANGES: u32 = 6;
+/// 连续自动交互上限的下界。
+pub const MIN_LEAD_MAX_AUTO_EXCHANGES: u32 = 1;
+/// 连续自动交互上限的上界。
+pub const MAX_LEAD_MAX_AUTO_EXCHANGES: u32 = 50;
+
+/// 校验并解析 JSON 中的 `lead_max_auto_exchanges`：仅接受 `1..=50` 的整数。
+pub fn parse_lead_max_auto_exchanges(value: &serde_json::Value) -> Option<u32> {
+    let raw = value.as_u64()?;
+    let n = u32::try_from(raw).ok()?;
+    (MIN_LEAD_MAX_AUTO_EXCHANGES..=MAX_LEAD_MAX_AUTO_EXCHANGES)
+        .contains(&n)
+        .then_some(n)
+}
+
+/// 读取连续自动交互上限；缺文件、坏文件或越界一律回落默认值 6。
+pub fn load_lead_max_auto_exchanges(workdir: &Path) -> u32 {
+    let path = preferences_path(workdir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return DEFAULT_LEAD_MAX_AUTO_EXCHANGES;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return DEFAULT_LEAD_MAX_AUTO_EXCHANGES;
+    };
+    value
+        .get(LEAD_MAX_AUTO_EXCHANGES_KEY)
+        .and_then(parse_lead_max_auto_exchanges)
+        .unwrap_or(DEFAULT_LEAD_MAX_AUTO_EXCHANGES)
+}
+
+/// 写入连续自动交互上限（调用方须先经 `parse_lead_max_auto_exchanges` 校验）。
+pub fn save_lead_max_auto_exchanges(workdir: &Path, limit: u32) -> std::io::Result<()> {
+    read_write_key(
+        workdir,
+        LEAD_MAX_AUTO_EXCHANGES_KEY,
+        Some(serde_json::Value::Number(serde_json::Number::from(limit))),
+    )
+}
+
 /// 桌面客户端的字号键。
 pub const FONT_SCALE_DESKTOP_KEY: &str = "font_scale_desktop";
 
@@ -1152,5 +1194,51 @@ mod font_scale_tests {
 
         let empty = tempfile::TempDir::new().unwrap();
         assert_eq!(load_font_scale(empty.path(), FontScalePlatform::Ios), None);
+    }
+    #[test]
+    fn lead_max_auto_exchanges_defaults_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_lead_max_auto_exchanges(dir.path()),
+            DEFAULT_LEAD_MAX_AUTO_EXCHANGES
+        );
+
+        save_lead_max_auto_exchanges(dir.path(), 12).unwrap();
+        assert_eq!(load_lead_max_auto_exchanges(dir.path()), 12);
+
+        // 越界或非法 JSON 值回落默认值
+        let pref = dir.path().join(".yi-agent").join("preferences.json");
+        std::fs::write(&pref, r#"{"lead_max_auto_exchanges": 0}"#).unwrap();
+        assert_eq!(
+            load_lead_max_auto_exchanges(dir.path()),
+            DEFAULT_LEAD_MAX_AUTO_EXCHANGES
+        );
+        std::fs::write(&pref, r#"{"lead_max_auto_exchanges": 51}"#).unwrap();
+        assert_eq!(
+            load_lead_max_auto_exchanges(dir.path()),
+            DEFAULT_LEAD_MAX_AUTO_EXCHANGES
+        );
+        std::fs::write(&pref, r#"{"lead_max_auto_exchanges": "10"}"#).unwrap();
+        assert_eq!(
+            load_lead_max_auto_exchanges(dir.path()),
+            DEFAULT_LEAD_MAX_AUTO_EXCHANGES
+        );
+    }
+
+    #[test]
+    fn parse_lead_max_auto_exchanges_validates_bounds() {
+        assert_eq!(
+            parse_lead_max_auto_exchanges(&serde_json::json!(1)),
+            Some(1)
+        );
+        assert_eq!(
+            parse_lead_max_auto_exchanges(&serde_json::json!(50)),
+            Some(50)
+        );
+        assert_eq!(parse_lead_max_auto_exchanges(&serde_json::json!(0)), None);
+        assert_eq!(parse_lead_max_auto_exchanges(&serde_json::json!(51)), None);
+        assert_eq!(parse_lead_max_auto_exchanges(&serde_json::json!(-1)), None);
+        assert_eq!(parse_lead_max_auto_exchanges(&serde_json::json!(6.5)), None);
+        assert_eq!(parse_lead_max_auto_exchanges(&serde_json::json!("6")), None);
     }
 }

@@ -1874,7 +1874,7 @@ async fn a_foreground_request_makes_the_background_turn_yield() {
         .to_string();
 
     // ---- 后台 turn 起来:真走生产投递路径(lead_inbox → 主循环 → 组长 driver)----
-    Harness::deliver_lead_message_for_test(&h, dir.path(), "thread-sender-1", BACKGROUND);
+    Harness::deliver_lead_message_ok_for_test(&h, dir.path(), "thread-sender-1", BACKGROUND).await;
 
     // 等后台这一轮真的跑起来(provider 已进入第 1 次对话调用、尚未返回)。
     tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
@@ -4421,6 +4421,55 @@ async fn persistence_barrier_timeout_retains_active_session() {
     let result = interrupt_and_wait_for_persist(&mut threads, &mut rx, "t").await;
     assert!(result.is_err());
     assert_eq!(threads["t"].active_turn_id.as_deref(), Some("active"));
+}
+
+/// 带 `_within` 的版本必须把**超时**与**失败**分开上报。
+///
+/// 这条区分是 `lead_close_thread` 的整个策略基础:超时它记 warn 继续释放运行态,
+/// 失败才把错误上报。若 `_within` 又把两者混成一个 `Err`(例如退回去用
+/// `.map_err()` 把超时压成文案),组长关会话就会被一次卡住的落盘拖成硬错误。
+///
+/// 用极短超时 + 永不完成的屏障制造超时分支;关闭掉的 completion 流制造失败分支。
+#[tokio::test]
+async fn persist_wait_distinguishes_timeout_from_failure() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // 超时:有一个在途轮次,但没人会发出完成事件。
+    let mut session = tick_test_session(dir.path(), "t", ThreadStatus::Running);
+    session.active_turn_id = Some("active".into());
+    let mut threads = HashMap::from([("t".into(), session)]);
+    let (_tx, mut rx) = mpsc::channel(1);
+    let timed_out = interrupt_and_wait_for_persist_within(
+        &mut threads,
+        &mut rx,
+        "t",
+        std::time::Duration::from_millis(10),
+    )
+    .await;
+    assert!(
+        matches!(timed_out, PersistWait::TimedOut),
+        "a barrier that never settles must report TimedOut, not Failed"
+    );
+    // 超时不碰会话:调用方仍能继续释放运行态。
+    assert!(threads.contains_key("t"));
+
+    // 失败:completion 流已关闭,永远等不到 Finished。
+    let mut session = tick_test_session(dir.path(), "t2", ThreadStatus::Running);
+    session.active_turn_id = Some("active".into());
+    let mut threads = HashMap::from([("t2".into(), session)]);
+    let (tx, mut rx) = mpsc::channel(1);
+    drop(tx);
+    let failed = interrupt_and_wait_for_persist_within(
+        &mut threads,
+        &mut rx,
+        "t2",
+        std::time::Duration::from_millis(10),
+    )
+    .await;
+    assert!(
+        matches!(failed, PersistWait::Failed(_)),
+        "a closed completion stream must report Failed"
+    );
 }
 
 #[tokio::test]

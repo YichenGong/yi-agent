@@ -2121,6 +2121,7 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、

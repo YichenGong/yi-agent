@@ -5,13 +5,15 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, Scope, ThreadStatus};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    ThreadCancelOutcome, cancel_thread_children, detach_unused_runtimes, err_response,
-    interrupt_and_wait_for_persist, ok_response, require_thread_id, stop_thread_watches,
-    store_lookup, thread_cwd, worktree_json, write_notification, write_response,
+    PersistWait, ThreadCancelOutcome, cancel_thread_children, detach_unused_runtimes, err_response,
+    interrupt_and_wait_for_persist, interrupt_and_wait_for_persist_within, ok_response,
+    require_thread_id, stop_thread_watches, store_lookup, thread_cwd, worktree_json,
+    write_notification, write_response,
 };
 use crate::session::SessionCommand;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 pub(crate) async fn handle(
@@ -37,257 +39,62 @@ pub(crate) async fn handle(
             else {
                 return Ok(Flow::Continue);
             };
-            // 优先用内存中该 thread 的权威 store(与其 driver 共享 lock),
-            // 冷 thread 才按全局索引 / cfg.workdir 定位;存在性与删除都
-            // 作用在该 thread 的真实目录上。
-            let thread_store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
-            let in_memory = state.threads.contains_key(&thread_id);
-            let on_disk = thread_store.exists(&thread_id);
-            if !in_memory && !on_disk {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(id, RpcError::unknown_thread(&thread_id)),
-                )
-                .await?;
-                return Ok(Flow::Continue);
-            }
-            // 删除前先问一句:这个会话还有子代理在跑吗?要问在中断 turn
-            // 之前——被拒的前提是不该动它分毫。子代理跑在项目 daemon 里,
-            // 对话文件不是它的权威,只删文件会把它留在无人可见的地方继续跑。
-            // force=true 才真的回收,由客户端在用户确认后携带。
             let force = req
                 .params
                 .get("force")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            // 卡片会话的 worktree 判定：只读会话自带 meta，不碰插件。
-            // 顺手把 driver_project 拷到局部变量：会话文件随后即被删除，
-            // 到执行删除时再读只会失败，故必须在此刻留下。
-            //
-            // 用 `read_meta` 而不是 `load`：这里只要 meta 的三个字段，
-            // 而 `load` 会把整份对话 jsonl 解析一遍（主循环上的无谓阻塞 IO，
-            // 与 `thread/diff/read` 同类）。计数语义不变：`load` 在 meta 缺失
-            // 时走 `rebuild_meta`，其对 `driver_ref` / `driver_project` 都填
-            // `None`，与 `read_meta` 返回 `None` 落到同一分支。
-            let mut driver_project: Option<String> = None;
-            let reclaim = match thread_store.read_meta(&thread_id) {
-                Ok(Some(meta)) => {
-                    driver_project = meta.driver_project.clone();
-                    crate::worktree_reclaim::decide(
-                        meta.driver_ref.as_deref(),
-                        meta.driver_project.as_deref(),
-                        Path::new(&meta.cwd),
-                    )
-                }
-                _ => crate::worktree_reclaim::WorktreeReclaim::None,
+            // 删除成功后要清该会话的熔断计数;project_key 在删之前算好
+            // (删完之后 store 仍在,但这一份快照更省一次反推)。
+            let store = store_lookup(state.threads, state.workspaces, state.cfg, &thread_id);
+            let project_key = store.project_key();
+            let mut ctx = ThreadLifecycleCtx {
+                threads: state.threads,
+                pending_activation: state.pending_activation,
+                process_watches: state.process_watches,
+                children_watches: state.children_watches,
+                trace_watches: state.trace_watches,
+                view_frames: state.view_frames,
+                runtimes: state.runtimes,
+                thread_roots: state.thread_roots,
+                turn_rx: state.turn_rx,
+                uploads: state.uploads,
+                workspaces: state.workspaces,
+                live_side_parents: state.live_side_parents,
+                side_bridge: state.side_bridge,
+                cfg: state.cfg,
             };
-            // 「需确认」= 有活跃子代理（既有）或 worktree 处置为破坏性/硬保留（新）。
-            let children = if force {
-                None
-            } else {
-                match cancel_thread_children(state.runtimes, state.threads, &thread_id, false) {
-                    Ok(ThreadCancelOutcome::NeedsConfirmation(count)) => Some(count),
-                    // 无事可取消时按 0 处理，交给 worktree 判定决定是否确认。
-                    Ok(ThreadCancelOutcome::Cancelled(_)) => Some(0),
-                    // 查询失败（如会话不在内存）按 0 处理，但照旧记日志——与既有行为一致。
-                    Err(cause) => {
-                        eprintln!(
-                            "[app-server] could not cancel subagents for {thread_id}: {cause}"
-                        );
-                        Some(0)
+            match delete_thread_core(&mut ctx, &thread_id, force).await {
+                Ok(DeleteOutcome::NeedsConfirmation { children, worktree }) => {
+                    let mut payload = json!({
+                        "status": "needs_confirmation",
+                        "active_children": children,
+                    });
+                    if let Some(worktree) = worktree {
+                        payload["worktree"] = worktree;
                     }
+                    write_response(state.hub, state.client, ok_response(id, payload)).await?;
                 }
-            };
-            let worktree_needs_confirm = matches!(
-                reclaim,
-                crate::worktree_reclaim::WorktreeReclaim::DestructiveDelete { .. }
-                    | crate::worktree_reclaim::WorktreeReclaim::Keep { .. }
-            );
-            if !force && (children.unwrap_or(0) > 0 || worktree_needs_confirm) {
-                let mut payload = json!({
-                    "status": "needs_confirmation",
-                    "active_children": children.unwrap_or(0),
-                });
-                if let Some(worktree) = worktree_json(&reclaim) {
-                    payload["worktree"] = worktree;
+                Ok(DeleteOutcome::Deleted { worktree_failure }) => {
+                    // 只有"被承诺会删、且确实没删成"才带字段；普通会话（reclaim=None）、
+                    // Keep、以及删除成功一律仍是空成功体，既有形状零变化。
+                    let body = match worktree_failure {
+                        Some(worktree) => json!({ "worktree": worktree }),
+                        None => json!({}),
+                    };
+                    // 会话已不存在:残留的熔断计数只会在 id 复用时变成幽灵配额。
+                    state
+                        .lead_exchange_guard
+                        .reset_thread(&project_key, &thread_id);
+                    write_response(state.hub, state.client, ok_response(id, body)).await?;
+                    // 真正删掉了才广播。被拒绝的删除（scope / 缺 threadId / 未知会话 /
+                    // `needs_confirmation` / 中断或删盘失败）都走不到这里。
+                    let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
                 }
-                write_response(state.hub, state.client, ok_response(id, payload)).await?;
-                return Ok(Flow::Continue);
-            }
-            // 旁支父屏障:在真正拆除父会话之前先拿到它。它会先把该父下的活旁支
-            // 排空销毁、把父槽位置为 `ParentChanging`(阻断并发的 `side/open`),
-            // 并且只有删除成功后 `commit()` 才解除。删除失败(任一早返回)时
-            // guard 随作用域 Drop,自动回滚——父会话仍可再开旁支。
-            let side_guard = state
-                .side_bridge
-                .begin_parent_change(
-                    &thread_id,
-                    yi_agent_runtime::side_conversation::CloseReason::ParentDeleted,
-                )
-                .await;
-            if force {
-                // force 下真的回收子代理（既有语义）。
-                match cancel_thread_children(state.runtimes, state.threads, &thread_id, true) {
-                    Ok(ThreadCancelOutcome::Cancelled(cancelled)) if cancelled > 0 => {
-                        eprintln!(
-                            "[app-server] cancelled {cancelled} subagent task(s) for {thread_id}"
-                        );
-                    }
-                    Err(cause) => eprintln!(
-                        "[app-server] could not cancel subagents for {thread_id}: {cause}"
-                    ),
-                    _ => {}
-                }
-            }
-            // 活跃 thread:先中断,再等 driver 落盘完成才删文件。若像旧
-            // 实现那样在 driver 落盘前就删文件,driver 的 `append_turn`
-            // (`create(true)`)会把 `<id>.jsonl` 复活,导致删除后
-            // `store.exists` 仍为真、`thread/resume` 能把已删 thread 拉回。
-            // 故复用 resume 的等待模式,等落盘后再删。
-            let paused_writer = match interrupt_and_wait_for_persist(
-                state.threads,
-                state.turn_rx,
-                &thread_id,
-            )
-            .await
-            {
-                Ok(paused) => paused,
                 Err(error) => {
-                    let mut rpc_error = RpcError::internal(error);
-                    rpc_error.data = Some(json!({"retryable":true,"sessionRetained":true}));
-                    write_response(state.hub, state.client, err_response(id, rpc_error)).await?;
-                    return Ok(Flow::Continue);
-                }
-            };
-            if let Err(error) = thread_store.delete(&thread_id) {
-                write_response(
-                    state.hub,
-                    state.client,
-                    err_response(
-                        id,
-                        RpcError::internal(format!(
-                            "failed to delete thread files: {error}; session retained"
-                        )),
-                    ),
-                )
-                .await?;
-                return Ok(Flow::Continue);
-            }
-            if let Some(paused) = paused_writer {
-                paused.stop();
-            }
-            // 落盘已结束:现在从内存移除(drop prompt_tx 让 driver 收尾)并删文件。
-            state.threads.remove(&thread_id);
-            state.pending_activation.remove(&thread_id);
-            // End this conversation's own root before the shared binding is
-            // considered for detach: the root is per conversation, the
-            // binding is per project and outlives any single conversation.
-            if let Some(root) = state
-                .thread_roots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&thread_id)
-            {
-                root.detach();
-            }
-            stop_thread_watches(
-                &thread_id,
-                state.trace_watches,
-                state.children_watches,
-                state.process_watches,
-            )
-            .await;
-            // 视图帧与 thread 同生命周期:帧表按 thread_id 索引,不清理就永久驻留。
-            // `thread/view/read` 有 `require_known_thread` 前置检查,故此处不影响
-            // 正确性,只是不让已删会话的帧继续占内存。
-            state.view_frames.lock().await.remove(&thread_id);
-            let live_cwds = state
-                .threads
-                .values()
-                .map(|session| session.cwd.clone())
-                .collect::<Vec<_>>();
-            detach_unused_runtimes(state.runtimes, &live_cwds);
-            // 会话已删：成员表不能留悬空 id（spec「不变量 2」）。失败只记日志——
-            // 会话删除本身已经成功，不该因为一次分组清理写失败而回滚。
-            if let Some(cwd) = thread_store.root().parent().and_then(|p| p.parent())
-                && let Err(e) = crate::group_store::remove_thread(cwd, &thread_id)
-            {
-                eprintln!("[app-server] could not prune {thread_id} from groups: {e}");
-            }
-            // 收走该会话的附件:与 thread 文件同一生命周期。放在 delete
-            // 之后(driver 已结束落盘),避免竞态——工作区被挪走时
-            // `remove_attachments` 尽力而为,不让删除失败。这里拿不到
-            // cwd(见 `detach_unused_runtimes` 的注释:不为它改
-            // `store_lookup` 签名),故由 store 的 root
-            // (`<cwd>/.yi-agent/threads`)上溯两级得到工作区。
-            if let Some(cwd) = thread_store.root().parent().and_then(|p| p.parent()) {
-                crate::attachments::remove_attachments(cwd, &thread_id);
-            }
-            // 上传登记表也随 thread 一起 prune：否则一条 `Committed`
-            // 记录会活到 10 分钟 TTL，让被删 thread 的 `uploadId` 仍能
-            // 反查到已被删掉的附件路径（随后 `prepare_image_file` 读空），
-            // 未 commit 的 staging 槽与进程级会话名额也被死 thread 白占。
-            // `drop_thread` 只需内存与每条会话已记的 staging 路径，故这里
-            // 拿不到 cwd 也无妨（已落盘的附件由上面 `remove_attachments` 收）。
-            state.uploads.drop_thread(&thread_id);
-            // 会话文件已摘除：按判定处置 worktree。删除失败只记日志，不阻断会话删除（D9）。
-            // driver_project 已在进分支时留好——此处绝不能再 load（会话文件已不存在）。
-            // 但失败这件事本身必须回报：用户刚被告知该 worktree 会被删掉，此刻会话
-            // 已摘除、应用内再也删不掉它，又按 D10 让卡片上的 thread_id 悬空——
-            // 若默默失败，worktree 就无声滞留、用户永远看不见。故除宿主日志外，
-            // 把这一次"该删却没删成"如实回给客户端（失败才现身，成功仍为空）。
-            let mut worktree_failure: Option<serde_json::Value> = None;
-            if let (
-                crate::worktree_reclaim::WorktreeReclaim::Delete { path }
-                | crate::worktree_reclaim::WorktreeReclaim::DestructiveDelete { path, .. },
-                Some(project),
-            ) = (&reclaim, driver_project.as_deref())
-            {
-                match crate::worktree_reclaim::remove(path, Path::new(project), force) {
-                    Ok(()) => {
-                        // worktree 已从磁盘删掉：同步把它从全局目录索引摘除，
-                        // 不再等下一次 `thread/listAll` 惰性清理。失败只记日志，
-                        // 不影响会话删除成功态。
-                        if crate::driver_worktree::is_driver_worktree(path)
-                            && let Err(e) = state.workspaces.remove(path)
-                        {
-                            eprintln!(
-                                "[app-server] failed to prune removed worktree {} from workspace index: {e}",
-                                path.display()
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "[app-server] could not remove the worktree for {thread_id}: {error}"
-                        );
-                        worktree_failure = Some(json!({
-                            "action": "remove",
-                            "removed": false,
-                            "path": path.to_string_lossy(),
-                            "reason": error,
-                        }));
-                    }
+                    write_response(state.hub, state.client, err_response(id, error)).await?;
                 }
             }
-            // 只有"被承诺会删、且确实没删成"才带字段；普通会话（reclaim=None）、
-            // Keep、以及删除成功一律仍是空成功体，既有形状零变化。
-            let body = match worktree_failure {
-                Some(worktree) => json!({ "worktree": worktree }),
-                None => json!({}),
-            };
-            // 拆除已成功:先摘掉活跃父句柄,再解除父屏障。二者都放在成功路径上:
-            // 任何一个早返回(中断失败 / 删盘失败)都走不到这里,guard 随作用域
-            // Drop 回滚,而 `live_side_parents` 也保持未动——否则父会话还在,
-            // 后续 `side/open` 却会走冷路径读到过期的会话。
-            state.live_side_parents.map(|live| live.remove(&thread_id));
-            side_guard.commit();
-            write_response(state.hub, state.client, ok_response(id, body)).await?;
-            // 真正删掉了才广播。本臂此前有五类早返回（scope / 缺 threadId /
-            // 未知会话 / `needs_confirmation` / 中断或删盘失败），它们都走不到这里
-            // ——那正是「被拒绝的删除不该让所有端白拉一次列表」的保证。
-            let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
         }
         "thread/fork" => {
             // 与 `thread/rename` / `thread/delete` 同档：Control 本就能
@@ -478,4 +285,361 @@ pub(crate) async fn handle(
         _ => return Ok(Flow::Unknown),
     }
     Ok(Flow::Continue)
+}
+
+/// `delete_thread_core` / `close_thread_runtime` 需要的宿主局部量。
+///
+/// 单独成结构体而不是收 `&mut AppState`:两个 helper 的调用方不止 RPC 臂,主循环
+/// 的组长动作分支也要用,而那里没有 `AppState`(它是按请求现造的)。字段全是
+/// 主循环的独占局部量,故仍按 `&mut` 借用,串行语义不变。
+pub(crate) struct ThreadLifecycleCtx<'a> {
+    pub(crate) threads: &'a mut std::collections::HashMap<String, crate::session::ThreadSession>,
+    pub(crate) pending_activation: &'a mut std::collections::HashMap<
+        String,
+        Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
+    >,
+    pub(crate) process_watches:
+        &'a mut std::collections::HashMap<String, crate::server::ProcessWatch>,
+    pub(crate) children_watches:
+        &'a mut std::collections::HashMap<String, crate::server::ChildrenWatch>,
+    pub(crate) trace_watches: &'a mut std::collections::HashMap<String, crate::server::TraceWatch>,
+    pub(crate) view_frames: &'a crate::server::ViewFrames,
+    pub(crate) runtimes: &'a crate::server::ProjectRuntimes,
+    pub(crate) thread_roots: &'a crate::server::ThreadRoots,
+    pub(crate) turn_rx: &'a mut tokio::sync::mpsc::Receiver<crate::server::TurnEvent>,
+    pub(crate) uploads: &'a mut crate::image_upload::UploadRegistry,
+    pub(crate) workspaces: &'a Arc<crate::workspace_index::WorkspaceIndex>,
+    pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
+    /// 旁支父屏障:删除前 `begin_parent_change`,删成功后 `commit`。
+    pub(crate) side_bridge: &'a crate::side_conversation::SideAppBridge,
+    pub(crate) cfg: &'a yi_agent_runtime::config::RuntimeConfig,
+}
+
+/// `delete_thread_core` 的结论。
+///
+/// 成功路径的两种结论:**需确认**(未 force 且有子代理/破坏性 worktree,什么都没动)、
+/// **已删除**(成功,可能带 worktree 处置失败的回执)。失败(中断或删盘)走 `Err(RpcError)`,
+/// 由 RPC 臂原样上送。抽成枚举而不是 `Value` 是为了让 `lead_delete_thread` 也能复用
+/// 同一段逻辑,而不必读 RPC 的 JSON 形状。
+pub(crate) enum DeleteOutcome {
+    NeedsConfirmation {
+        children: usize,
+        worktree: Option<serde_json::Value>,
+    },
+    Deleted {
+        worktree_failure: Option<serde_json::Value>,
+    },
+}
+
+/// 删除一个会话的完整落盘/运行态流程,供 `thread/delete` RPC 与 `lead_delete_thread`
+/// 共用。
+///
+/// 顺序是硬约束:**先中断活跃轮并等 driver 落盘,再删磁盘文件**。反过来的话,
+/// driver 的 `append_turn`(`create(true)`)会把 `<id>.jsonl` 复活,删除后
+/// `store.exists` 仍为真、`thread/resume` 能把已删 thread 拉回。
+///
+/// `force` 时真的回收子代理,不返回「需确认」;否则活跃子代理或破坏性 worktree
+/// 处置先问一句,未确认就什么都不动。
+pub(crate) async fn delete_thread_core(
+    ctx: &mut ThreadLifecycleCtx<'_>,
+    thread_id: &str,
+    force: bool,
+) -> Result<DeleteOutcome, RpcError> {
+    // 优先用内存中该 thread 的权威 store(与其 driver 共享 lock),
+    // 冷 thread 才按全局索引 / cfg.workdir 定位;存在性与删除都
+    // 作用在该 thread 的真实目录上。
+    let thread_store = store_lookup(ctx.threads, ctx.workspaces, ctx.cfg, thread_id);
+    let in_memory = ctx.threads.contains_key(thread_id);
+    let on_disk = thread_store.exists(thread_id);
+    if !in_memory && !on_disk {
+        return Err(RpcError::unknown_thread(thread_id));
+    }
+    // 删除前先问一句:这个会话还有子代理在跑吗?要问在中断 turn
+    // 之前——被拒的前提是不该动它分毫。子代理跑在项目 daemon 里,
+    // 对话文件不是它的权威,只删文件会把它留在无人可见的地方继续跑。
+    // force=true 才真的回收,由客户端在用户确认后携带。
+    //
+    // 卡片会话的 worktree 判定：只读会话自带 meta，不碰插件。
+    // 顺手把 driver_project 拷到局部变量：会话文件随后即被删除，
+    // 到执行删除时再读只会失败，故必须在此刻留下。
+    //
+    // 用 `read_meta` 而不是 `load`：这里只要 meta 的三个字段，
+    // 而 `load` 会把整份对话 jsonl 解析一遍（主循环上的无谓阻塞 IO，
+    // 与 `thread/diff/read` 同类）。计数语义不变：`load` 在 meta 缺失
+    // 时走 `rebuild_meta`，其对 `driver_ref` / `driver_project` 都填
+    // `None`，与 `read_meta` 返回 `None` 落到同一分支。
+    let mut driver_project: Option<String> = None;
+    let reclaim = match thread_store.read_meta(thread_id) {
+        Ok(Some(meta)) => {
+            driver_project = meta.driver_project.clone();
+            crate::worktree_reclaim::decide(
+                meta.driver_ref.as_deref(),
+                meta.driver_project.as_deref(),
+                Path::new(&meta.cwd),
+            )
+        }
+        _ => crate::worktree_reclaim::WorktreeReclaim::None,
+    };
+    // 「需确认」= 有活跃子代理（既有）或 worktree 处置为破坏性/硬保留（新）。
+    let children = if force {
+        None
+    } else {
+        match cancel_thread_children(ctx.runtimes, ctx.threads, thread_id, false) {
+            Ok(ThreadCancelOutcome::NeedsConfirmation(count)) => Some(count),
+            // 无事可取消时按 0 处理，交给 worktree 判定决定是否确认。
+            Ok(ThreadCancelOutcome::Cancelled(_)) => Some(0),
+            // 查询失败（如会话不在内存）按 0 处理，但照旧记日志——与既有行为一致。
+            Err(cause) => {
+                eprintln!("[app-server] could not cancel subagents for {thread_id}: {cause}");
+                Some(0)
+            }
+        }
+    };
+    let worktree_needs_confirm = matches!(
+        reclaim,
+        crate::worktree_reclaim::WorktreeReclaim::DestructiveDelete { .. }
+            | crate::worktree_reclaim::WorktreeReclaim::Keep { .. }
+    );
+    if !force && (children.unwrap_or(0) > 0 || worktree_needs_confirm) {
+        return Ok(DeleteOutcome::NeedsConfirmation {
+            children: children.unwrap_or(0),
+            worktree: worktree_json(&reclaim),
+        });
+    }
+    // 旁支父屏障:在真正拆除父会话之前先拿到它。它会先把该父下的活旁支
+    // 排空销毁、把父槽位置为 `ParentChanging`(阻断并发的 `side/open`),
+    // 并且只有删除成功后 `commit()` 才解除。删除失败(任一早返回)时
+    // guard 随作用域 Drop,自动回滚——父会话仍可再开旁支。
+    let side_guard = ctx
+        .side_bridge
+        .begin_parent_change(
+            thread_id,
+            yi_agent_runtime::side_conversation::CloseReason::ParentDeleted,
+        )
+        .await;
+    if force {
+        // force 下真的回收子代理（既有语义）。
+        match cancel_thread_children(ctx.runtimes, ctx.threads, thread_id, true) {
+            Ok(ThreadCancelOutcome::Cancelled(cancelled)) if cancelled > 0 => {
+                eprintln!("[app-server] cancelled {cancelled} subagent task(s) for {thread_id}");
+            }
+            Err(cause) => {
+                eprintln!("[app-server] could not cancel subagents for {thread_id}: {cause}")
+            }
+            _ => {}
+        }
+    }
+    // 活跃 thread:先中断,再等 driver 落盘完成才删文件。若像旧
+    // 实现那样在 driver 落盘前就删文件,driver 的 `append_turn`
+    // (`create(true)`)会把 `<id>.jsonl` 复活,导致删除后
+    // `store.exists` 仍为真、`thread/resume` 能把已删 thread 拉回。
+    // 故复用 resume 的等待模式,等落盘后再删。
+    let paused_writer =
+        match interrupt_and_wait_for_persist(ctx.threads, ctx.turn_rx, thread_id).await {
+            Ok(paused) => paused,
+            Err(error) => {
+                let mut rpc_error = RpcError::internal(error);
+                rpc_error.data = Some(json!({"retryable":true,"sessionRetained":true}));
+                return Err(rpc_error);
+            }
+        };
+    if let Err(error) = thread_store.delete(thread_id) {
+        return Err(RpcError::internal(format!(
+            "failed to delete thread files: {error}; session retained"
+        )));
+    }
+    if let Some(paused) = paused_writer {
+        paused.stop();
+    }
+    // 落盘已结束:现在从内存移除(drop prompt_tx 让 driver 收尾)并删文件。
+    ctx.threads.remove(thread_id);
+    ctx.pending_activation.remove(thread_id);
+    // End this conversation's own root before the shared binding is
+    // considered for detach: the root is per conversation, the
+    // binding is per project and outlives any single conversation.
+    if let Some(root) = ctx
+        .thread_roots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(thread_id)
+    {
+        root.detach();
+    }
+    stop_thread_watches(
+        thread_id,
+        ctx.trace_watches,
+        ctx.children_watches,
+        ctx.process_watches,
+    )
+    .await;
+    // 视图帧与 thread 同生命周期:帧表按 thread_id 索引,不清理就永久驻留。
+    // `thread/view/read` 有 `require_known_thread` 前置检查,故此处不影响
+    // 正确性,只是不让已删会话的帧继续占内存。
+    ctx.view_frames.lock().await.remove(thread_id);
+    let live_cwds = ctx
+        .threads
+        .values()
+        .map(|session| session.cwd.clone())
+        .collect::<Vec<_>>();
+    detach_unused_runtimes(ctx.runtimes, &live_cwds);
+    // 会话已删：成员表不能留悬空 id（spec「不变量 2」）。失败只记日志——
+    // 会话删除本身已经成功，不该因为一次分组清理写失败而回滚。
+    if let Some(cwd) = thread_store.root().parent().and_then(|p| p.parent())
+        && let Err(e) = crate::group_store::remove_thread(cwd, thread_id)
+    {
+        eprintln!("[app-server] could not prune {thread_id} from groups: {e}");
+    }
+    // 收走该会话的附件:与 thread 文件同一生命周期。放在 delete
+    // 之后(driver 已结束落盘),避免竞态——工作区被挪走时
+    // `remove_attachments` 尽力而为,不让删除失败。这里拿不到
+    // cwd(见 `detach_unused_runtimes` 的注释:不为它改
+    // `store_lookup` 签名),故由 store 的 root
+    // (`<cwd>/.yi-agent/threads`)上溯两级得到工作区。
+    if let Some(cwd) = thread_store.root().parent().and_then(|p| p.parent()) {
+        crate::attachments::remove_attachments(cwd, thread_id);
+    }
+    // 上传登记表也随 thread 一起 prune：否则一条 `Committed`
+    // 记录会活到 10 分钟 TTL，让被删 thread 的 `uploadId` 仍能
+    // 反查到已被删掉的附件路径（随后 `prepare_image_file` 读空），
+    // 未 commit 的 staging 槽与进程级会话名额也被死 thread 白占。
+    // `drop_thread` 只需内存与每条会话已记的 staging 路径，故这里
+    // 拿不到 cwd 也无妨（已落盘的附件由上面 `remove_attachments` 收）。
+    ctx.uploads.drop_thread(thread_id);
+    // 会话文件已摘除：按判定处置 worktree。删除失败只记日志，不阻断会话删除（D9）。
+    // driver_project 已在进分支时留好——此处绝不能再 load（会话文件已不存在）。
+    // 但失败这件事本身必须回报：用户刚被告知该 worktree 会被删掉，此刻会话
+    // 已摘除、应用内再也删不掉它，又按 D10 让卡片上的 thread_id 悬空——
+    // 若默默失败，worktree 就无声滞留、用户永远看不见。故除宿主日志外，
+    // 把这一次"该删却没删成"如实回给客户端（失败才现身，成功仍为空）。
+    let mut worktree_failure: Option<serde_json::Value> = None;
+    if let (
+        crate::worktree_reclaim::WorktreeReclaim::Delete { path }
+        | crate::worktree_reclaim::WorktreeReclaim::DestructiveDelete { path, .. },
+        Some(project),
+    ) = (&reclaim, driver_project.as_deref())
+    {
+        match crate::worktree_reclaim::remove(path, Path::new(project), force) {
+            Ok(()) => {
+                // worktree 已从磁盘删掉：同步把它从全局目录索引摘除，
+                // 不再等下一次 `thread/listAll` 惰性清理。失败只记日志，
+                // 不影响会话删除成功态。
+                if crate::driver_worktree::is_driver_worktree(path)
+                    && let Err(e) = ctx.workspaces.remove(path)
+                {
+                    eprintln!(
+                        "[app-server] failed to prune removed worktree {} from workspace index: {e}",
+                        path.display()
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("[app-server] could not remove the worktree for {thread_id}: {error}");
+                worktree_failure = Some(json!({
+                    "action": "remove",
+                    "removed": false,
+                    "path": path.to_string_lossy(),
+                    "reason": error,
+                }));
+            }
+        }
+    }
+    // 拆除已成功:先摘掉活跃父句柄,再解除父屏障。二者都放在成功路径上:
+    // 任何一个早返回(中断失败 / 删盘失败)都走不到这里,guard 随作用域
+    // Drop 回滚,而 `live_side_parents` 也保持未动——否则父会话还在,
+    // 后续 `side/open` 却会走冷路径读到过期的会话。
+    ctx.live_side_parents.map(|live| live.remove(thread_id));
+    side_guard.commit();
+    Ok(DeleteOutcome::Deleted { worktree_failure })
+}
+
+/// 关掉一个会话的**运行态**,但完整保留磁盘上的 meta 与 jsonl。
+///
+/// 供 `lead_close_thread` 使用(组长只关闭会话、不销毁历史)。返回关闭前该会话
+/// 是否**非 Idle**——调用方据此决定是否广播 `thread/status/updated { Idle }`
+/// (冷会话本来就没在跑,广播一帧 Idle 只会误导客户端)。
+///
+/// 与 `delete_thread_core` 的两点差别都是刻意的:
+/// - **不删磁盘文件**、不摘 worktree、不清理附件/分组/上传;
+/// - 中断活跃轮时带 5 秒超时保护,超时记 warn 后继续释放运行态——关闭动作跑在
+///   主循环的 `select!` 分支里,在这里无限等待会把整个宿主钉住。删除路径不需要
+///   该保护(`thread/delete` 的等待语义已由客户端确认流程兜底),故仍是裸等待。
+///
+/// 已处于冷态的同项目普通会话幂等返回 `Ok(false)`。
+pub(crate) async fn close_thread_runtime(
+    ctx: &mut ThreadLifecycleCtx<'_>,
+    thread_id: &str,
+    wait_timeout: std::time::Duration,
+) -> Result<bool, String> {
+    if !ctx.threads.contains_key(thread_id) {
+        // 冷会话:没有运行态可释放,幂等成功。磁盘 meta/jsonl 原样保留。
+        return Ok(false);
+    }
+    let was_busy = ctx.threads.get(thread_id).is_some_and(|session| {
+        let status = *session
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        session.active_turn_id.is_some() || !matches!(status, ThreadStatus::Idle)
+    });
+    // 关闭前先立旁支父屏障:与删除路径同源,理由也相同——父会话的运行态马上要
+    // 消失,期间的 `side/open` 不得读到即将过期的 live 源。
+    let side_guard = ctx
+        .side_bridge
+        .begin_parent_change(
+            thread_id,
+            yi_agent_runtime::side_conversation::CloseReason::UserClosed,
+        )
+        .await;
+    // 超时不是失败:关闭只释放运行态、磁盘历史原样保留,拖住落盘不该让组长
+    // 关不掉一个会话。真正的失败(通道关闭 / 写入器无响应)仍然上报。
+    let paused_writer = match interrupt_and_wait_for_persist_within(
+        ctx.threads,
+        ctx.turn_rx,
+        thread_id,
+        wait_timeout,
+    )
+    .await
+    {
+        PersistWait::Settled(paused) => paused,
+        PersistWait::TimedOut => {
+            tracing::warn!(
+                thread_id,
+                "timed out waiting for the thread to persist before closing; releasing runtime anyway"
+            );
+            None
+        }
+        PersistWait::Failed(error) => return Err(error),
+    };
+    if let Some(paused) = paused_writer {
+        paused.stop();
+    }
+    ctx.threads.remove(thread_id);
+    ctx.pending_activation.remove(thread_id);
+    if let Some(root) = ctx
+        .thread_roots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(thread_id)
+    {
+        root.detach();
+    }
+    stop_thread_watches(
+        thread_id,
+        ctx.trace_watches,
+        ctx.children_watches,
+        ctx.process_watches,
+    )
+    .await;
+    ctx.view_frames.lock().await.remove(thread_id);
+    let live_cwds = ctx
+        .threads
+        .values()
+        .map(|session| session.cwd.clone())
+        .collect::<Vec<_>>();
+    detach_unused_runtimes(ctx.runtimes, &live_cwds);
+    // 与删除路径同款:摘掉活跃父句柄再解除父屏障。留着过期条目会让后续
+    // `side/open` 复用一个已经不再被驱动的父会话。
+    ctx.live_side_parents.map(|live| live.remove(thread_id));
+    side_guard.commit();
+    Ok(was_busy)
 }

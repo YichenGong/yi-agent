@@ -185,6 +185,9 @@ pub(crate) fn build_runtime_tooling(
     // thread id,也不知道自己在哪个项目,只能由装配期注入。
     project_key: String,
     lead_inbox: crate::lead::LeadInbox,
+    // 组长动作信箱(四个编排工具的投递端)。与 `lead_inbox` 同源注入:测试要能
+    // 观察主循环是否被请求,组长会话本身则用 clone 投递。
+    lead_action_inbox: crate::lead::LeadActionInbox,
     // 全局工作区索引。组长工具要用它发现本项目名下的看板卡片:卡片活在
     // `.worktrees/<ns>/<slug>` 里,不在项目根的 store 下,没有索引就完全看不见
     // (spec §5.1)。与 `thread/listAll` 用的是同一份实例。
@@ -284,7 +287,7 @@ pub(crate) fn build_runtime_tooling(
     if lead_enabled && !is_lead && !crate::driver_worktree::is_driver_worktree(session_cwd) {
         registry.register(Arc::new(crate::lead::AskLeadTool::new(
             lead_inbox,
-            project_key,
+            project_key.clone(),
             thread_id.to_string(),
         )));
     }
@@ -318,6 +321,29 @@ pub(crate) fn build_runtime_tooling(
         )));
         registry.register(Arc::new(crate::lead_memory::LeadRecallTool::new(
             project_root,
+        )));
+        // 四个编排工具:组长对**本项目的普通会话**建/关/删/投。它们只把动作投进
+        // `lead_action_inbox`,真正改 `threads`/磁盘的是主循环(唯一串行拥有者)。
+        // 与只读视野工具同一开关条件:`lead_enabled && is_lead`。
+        registry.register(Arc::new(crate::lead::LeadCreateThreadTool::new(
+            lead_action_inbox.clone(),
+            project_key.clone(),
+            thread_id.to_string(),
+        )));
+        registry.register(Arc::new(crate::lead::LeadCloseThreadTool::new(
+            lead_action_inbox.clone(),
+            project_key.clone(),
+            thread_id.to_string(),
+        )));
+        registry.register(Arc::new(crate::lead::LeadDeleteThreadTool::new(
+            lead_action_inbox.clone(),
+            project_key.clone(),
+            thread_id.to_string(),
+        )));
+        registry.register(Arc::new(crate::lead::LeadSendMessageTool::new(
+            lead_action_inbox,
+            project_key,
+            thread_id.to_string(),
         )));
     }
     Ok(RuntimeTooling {
