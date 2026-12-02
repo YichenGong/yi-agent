@@ -458,6 +458,7 @@ mod tests {
                 }],
                 default_model: Some("old".into()),
                 subagent_model: None,
+                subagent_role_models: Default::default(),
             },
         )
         .unwrap();
