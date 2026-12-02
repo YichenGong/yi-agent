@@ -16,7 +16,7 @@ import { parseTheme } from "../lib/theme";
 import { notifyModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { notifyRuntimeSettingsInvalidated } from "../lib/runtimeSettingsBus";
 import type { ReasoningCapabilities } from "../lib/models";
-import { applyTagChange, applyTitleChange } from "../lib/threadListUpdate";
+import { applyAvatarChange, applyTagChange, applyTitleChange } from "../lib/threadListUpdate";
 import { resolveTagNames } from "../lib/threadTags";
 import { isRemoteClient } from "../lib/platform";
 import { REPAIR_REMOVED_TEXT } from "../lib/repairCopy";
@@ -333,6 +333,19 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
             sess.pinnedRef.current,
             n.params.thread_id,
             n.params.tag,
+          );
+          sess.setGroups(next.groups);
+          sess.setPinned(next.pinned);
+          force((v) => v + 1);
+          return;
+        }
+        if (n.method === "thread/avatarChanged") {
+          // 服务端推来的权威头像（null = 恢复默认）。就地落笔即可，不必重拉列表。
+          const next = applyAvatarChange(
+            sess.groupsRef.current,
+            sess.pinnedRef.current,
+            n.params.thread_id,
+            n.params.avatar,
           );
           sess.setGroups(next.groups);
           sess.setPinned(next.pinned);
