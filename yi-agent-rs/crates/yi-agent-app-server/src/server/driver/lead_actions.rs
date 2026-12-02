@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
+/// 关闭一个会话时等待它把在途轮次落盘的上限。超时即记 warn 并继续释放运行态。
+const CLOSE_THREAD_WAIT: Duration = Duration::from_secs(5);
+
 use tokio::sync::{Mutex, mpsc, oneshot};
 use yi_agent_core::permission::Decision;
 use yi_agent_runtime::config::RuntimeConfig;
@@ -21,6 +24,7 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 
 use crate::lead::{LeadActionKind, LeadInbox};
 use crate::protocol::Notification;
+use crate::rpc::thread::lifecycle::delete::{ThreadLifecycleCtx, close_thread_runtime};
 use crate::server::driver::lead::{
     LeadExchangeGuard, project_root_of, validate_lead_target_thread,
 };
@@ -261,8 +265,44 @@ impl LeadActionCtx<'_> {
         Ok(())
     }
 
-    async fn close_thread(&mut self, _thread_id: String) -> Result<String, String> {
-        Err("lead action handler not yet wired".to_string())
+    /// `lead_close_thread`:释放运行态、保留磁盘历史。冷会话幂等成功。
+    async fn close_thread(&mut self, thread_id: String) -> Result<String, String> {
+        let store = crate::thread_store::ThreadStore::new(Path::new(&self.project_root()?));
+        validated_target(&store, &self.project_key, &thread_id)?;
+        let mut lifecycle = ThreadLifecycleCtx {
+            threads: self.threads,
+            pending_activation: self.pending_activation,
+            process_watches: self.process_watches,
+            children_watches: self.children_watches,
+            trace_watches: self.trace_watches,
+            view_frames: self.view_frames,
+            runtimes: self.runtimes,
+            thread_roots: self.thread_roots,
+            turn_rx: self.turn_rx,
+            uploads: self.uploads,
+            workspaces: self.workspaces,
+            live_side_parents: self.live_side_parents,
+            side_bridge: self.side_bridge,
+            cfg: self.cfg,
+        };
+        // 关闭跑在主循环的 `select!` 分支里:超过 5 秒还没落盘就记 warn 继续释放,
+        // 绝不在这里无限等待(那会把整个宿主钉住)。判据与 `thread/delete` 的
+        // 等待语义同源,只是多了一层超时保护。
+        let was_busy = close_thread_runtime(&mut lifecycle, &thread_id, CLOSE_THREAD_WAIT).await?;
+        // 只有原本真在跑才广播 Idle:冷会话本来就没在跑,多发一帧只会误导客户端。
+        if was_busy
+            && let Err(error) = write_notification(
+                self.hub,
+                &Notification::ThreadStatusUpdated {
+                    thread_id: thread_id.clone(),
+                    status: crate::protocol::ThreadStatus::Idle,
+                },
+            )
+            .await
+        {
+            tracing::warn!(%thread_id, %error, "could not broadcast Idle after closing a thread");
+        }
+        Ok(serde_json::json!({ "thread_id": thread_id, "closed": true }).to_string())
     }
 
     async fn delete_thread(&mut self, _thread_id: String) -> Result<String, String> {
@@ -275,6 +315,14 @@ impl LeadActionCtx<'_> {
         _message: String,
     ) -> Result<String, String> {
         Err("lead action handler not yet wired".to_string())
+    }
+}
+
+impl LeadActionCtx<'_> {
+    /// 由动作所属项目的键反推项目根(去掉末尾的 `.yi-agent` 状态目录)。
+    fn project_root(&self) -> Result<String, String> {
+        project_root_of(&self.project_key)
+            .ok_or_else(|| "项目键没有对应的目录，无法处理该动作。".to_string())
     }
 }
 

@@ -1646,11 +1646,12 @@ async fn run_lead_action(
         .await
 }
 
-/// 会话是否还带着运行态（`turn/start` 能命中它）。
+/// 会话是否还带着运行态。
 ///
 /// `thread/list` 只报 `status`，冷会话也报 `Idle`，无法区分「已释放」与
-/// 「本来就没开」。真正的判据是 `prepare_turn_core` 的 `UnknownThread`：只有
-/// 从 `threads` 摘掉之后，`turn/start` 才会以该错误拒绝。
+/// 「本来就没开」。真正的判据是 `prepare_turn_core` 的错误码：只有从 `threads`
+/// 摘掉之后，`turn/start` 才会以 `-32011 unknown thread` 拒绝；仍在表里但正在
+/// 跑一轮则以 `-32012 turn already in progress` 拒绝——那也是「还活着」。
 async fn thread_is_loaded(h: &mut Harness, thread_id: &str) -> bool {
     let v = rpc(
         h,
@@ -1659,7 +1660,10 @@ async fn thread_is_loaded(h: &mut Harness, thread_id: &str) -> bool {
         serde_json::json!({"threadId": thread_id, "input": [{"type": "text", "text": "probe"}]}),
     )
     .await;
-    v.get("error").is_none()
+    v.get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(serde_json::Value::as_i64)
+        != Some(-32011)
 }
 
 /// 造一份同项目的普通会话 meta 并落盘，返回它的 `thread_id`。
@@ -1770,17 +1774,36 @@ async fn lead_create_thread_with_initial_message_starts_turn_with_prefix() {
     h.shutdown().await;
 }
 
-/// Task 6：关闭活跃会话会释放运行态（可从 `thread/list` 的 `running` 观察），
-/// 广播 `thread/status/updated { Idle }`，但**保留**磁盘 meta 与历史。
+/// Task 6：关闭**正在跑一轮**的会话会中断它、释放运行态，广播
+/// `thread/status/updated { Idle }`，但**保留**磁盘 meta 与历史。
+///
+/// 必须让那一轮真的卡在 provider 里（mock provider 秒回，关闭时早就 Idle 了，
+/// 也就没有 Idle 帧可断言）。
 #[tokio::test(flavor = "multi_thread")]
 async fn lead_close_thread_releases_runtime_and_preserves_history() {
-    let (mut h, dir) = isolated_lead_harness().await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let provider = Arc::new(GatedToolProvider {
+        conversation_calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        later_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut h = Harness::with_config_and_lead(
+        {
+            let mut cfg = test_config();
+            cfg.workdir = dir.path().to_path_buf();
+            cfg
+        },
+        gated_lead_factory(Arc::clone(&provider)),
+        PERMISSION_TIMEOUT,
+        true,
+    )
+    .await;
     initialize(&mut h).await;
     let tid = rpc(&mut h, 2, "thread/start", serde_json::json!({})).await["result"]["thread_id"]
         .as_str()
         .unwrap()
         .to_string();
-    // 起一轮让它进入运行态（mock provider 立刻收尾，但会话仍是活的）。
     let _ = rpc(
         &mut h,
         3,
@@ -1788,6 +1811,9 @@ async fn lead_close_thread_releases_runtime_and_preserves_history() {
         serde_json::json!({"threadId": tid, "input": [{"type": "text", "text": "hi"}]}),
     )
     .await;
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the hanging turn must reach the provider");
     assert!(
         thread_is_loaded(&mut h, &tid).await,
         "the thread must be open before closing"
@@ -1803,13 +1829,15 @@ async fn lead_close_thread_releases_runtime_and_preserves_history() {
     .await
     .expect("closing an open same-project thread must succeed");
 
+    // 先收 Idle 帧再探活：探活会 `turn/start`，而 `read_matching` 会丢弃不匹配
+    // 且无 `id` 的通知帧——先探的话这一帧就被它吃掉了。
+    let idle = read_notification(&mut h, "thread/status/updated").await;
+    assert_eq!(idle["params"]["thread_id"], tid.as_str());
+    assert_eq!(idle["params"]["status"], "idle");
     assert!(
         !thread_is_loaded(&mut h, &tid).await,
         "closing must release the runtime"
     );
-    let idle = read_notification(&mut h, "thread/status/updated").await;
-    assert_eq!(idle["params"]["thread_id"], tid.as_str());
-    assert_eq!(idle["params"]["status"], "Idle");
     assert!(
         crate::thread_store::ThreadStore::new(dir.path())
             .read_meta(&tid)
