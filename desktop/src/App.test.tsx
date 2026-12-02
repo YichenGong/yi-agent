@@ -10414,7 +10414,7 @@ describe("App remote stage2 paged history + lazy activation", () => {
     );
     const page = reads().find((r) => r.beforeItemId === "i-41")!;
     expect(page.threadId).toBe("t1");
-    // 远端向上翻页是 REMOTE_HISTORY_LIMITS.pageSize（20），不是桌面的 200。
+    // 远端向上翻页是 REMOTE_HISTORY_LIMITS.pageSize（20），不是桌面的 100。
     expect(page.limit).toBe(20);
     // 旧条目拼在头部、新条目仍在。
     await waitFor(() => expect(screen.getByText("older message")).toBeTruthy());
