@@ -755,6 +755,26 @@ describe("MessageInput", () => {
       expect(screen.queryByTestId("slash-popup")).toBeNull();
       expect(textarea.value).toBe("/he");
     });
+
+    it("keeps completion closed inside a running side on desktop", () => {
+      // 桌面运行中的主会话照常补全，但运行中的**旁支**不补全：旁支不支持插话，
+      // 也没有能重建上下文的命令（clear/compact/fork 都被策略拒绝）。补全弹窗
+      // 在这里只会暗示一条走不通的路，所以运行中的旁支保持关闭。
+      const side = { view: "side" as const, supported: true, canControl: true };
+      const { unmount } = renderInput({
+        conversation: side,
+        turnActive: true,
+        value: "",
+      });
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "/" } });
+      expect(screen.queryByTestId("slash-popup")).toBeNull();
+      unmount();
+
+      // 对照：旁支空闲时补全照常打开（关闭只针对「运行中」）。
+      renderInput({ conversation: side, turnActive: false, value: "" });
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "/" } });
+      expect(screen.getByTestId("slash-popup")).toBeTruthy();
+    });
   });
 
   describe("mobile composer", () => {
