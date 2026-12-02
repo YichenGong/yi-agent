@@ -204,7 +204,8 @@ where
                 with_session_reasoning_effort(loaded.meta.reasoning_effort.clone(), || {
                     with_session_preserve_thinking(loaded.meta.preserve_thinking, || {
                         crate::server::with_session_is_lead(
-                            crate::thread_store::is_lead_meta(&loaded.meta),
+                            crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate))
+                                && crate::thread_store::is_lead_meta(&loaded.meta),
                             || (self.build_agent)(Some(session), Path::new(&cwd), mode),
                         )
                     })

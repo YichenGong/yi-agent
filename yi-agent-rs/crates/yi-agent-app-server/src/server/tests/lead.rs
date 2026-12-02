@@ -1527,3 +1527,99 @@ fn lead_session_receives_lead_system_prompt_only_when_enabled() {
         "the role segment must come after the project instructions block"
     );
 }
+
+/// 组长会话经 `thread/resume` 恢复时，`with_session_is_lead` 必须同时受
+/// `is_lead_meta` 与 `lead_gate` 实时状态门控：开关开时注入角色提示词，
+/// 开关关时即使恢复的是既有组长，也不得把 `LEAD_SYSTEM_PROMPT` 注入到工厂。
+#[tokio::test]
+async fn lead_resume_injects_lead_prompt_only_when_gate_is_enabled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let project = tmp.path().join("proj");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let store = crate::thread_store::ThreadStore::new(&project);
+    let (lead_meta, _) = crate::lead::ensure_lead_meta(&store, &project).expect("seed lead");
+
+    // 两次 resume（一次开关开、一次开关关）分别起独立 harness，用工厂捕获
+    // `current_session_is_lead()` —— 这就是 `production_factory_with_binding`
+    // 决定是否写入 `thread_cfg.role_prompt` 的唯一判据。
+    for expected in [true, false] {
+        let seen = Arc::new(AtomicBool::new(!expected));
+        let seen_in_factory = Arc::clone(&seen);
+        let mut cfg = test_config();
+        cfg.workdir = project.clone();
+        let mut h = Harness::with_config_and_lead(
+            cfg,
+            move |session, cwd, mode| {
+                seen_in_factory.store(
+                    crate::server::runtime_binding::current_session_is_lead(),
+                    Ordering::SeqCst,
+                );
+                build_test_agent(session, cwd, mode)
+            },
+            PERMISSION_TIMEOUT,
+            expected,
+        )
+        .await;
+        initialize(&mut h).await;
+        add_workspace(&mut h, 10, &project.display().to_string()).await;
+        h.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"thread/resume","params":{{"threadId":"{}"}}}}"#,
+            lead_meta.thread_id
+        ))
+        .await;
+        let resumed = h
+            .read_matching(64, |v| v.get("id") == Some(&serde_json::json!(11)))
+            .await;
+        assert!(
+            resumed["result"].is_object(),
+            "resuming the lead must succeed when gate={expected}: {resumed}"
+        );
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            expected,
+            "thread/resume must pass is_lead={expected} to build_agent when lead_gate={expected}"
+        );
+        h.shutdown().await;
+    }
+}
+
+/// 主循环消费 `lead_rx` 时同样受 `lead_gate` 实时门控：开关运行期关闭后，
+/// 即使旧普通会话再往 `LeadInbox` 投递留言，主循环也不得再懒建组长或启动投递。
+#[tokio::test]
+async fn lead_inbox_delivery_is_dropped_when_gate_flips_off() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let project = tmp.path().join("proj");
+    std::fs::create_dir_all(&project).expect("project dir");
+
+    let switch = Arc::new(AtomicBool::new(false));
+    let gate_flag = Arc::clone(&switch);
+    let gate: crate::lead_gate::LeadGate = Arc::new(move || gate_flag.load(Ordering::Relaxed));
+
+    let mut cfg = test_config();
+    cfg.workdir = project.clone();
+    let mut h = Harness::with_cfg_and_lead_gate(cfg, gate).await;
+    initialize(&mut h).await;
+
+    let project_key = project.join(".yi-agent").display().to_string();
+    h.lead_inbox
+        .deliver(crate::lead::LeadEnvelope {
+            project_key,
+            from_thread_id: "thread-sender".to_string(),
+            message: "开关关闭后不应送达".to_string(),
+        })
+        .expect("deliver");
+
+    // 给主循环一个机会消费 broadcast（用一次同步 RPC 作栅栏）。
+    let _ = list_all(&mut h).await;
+    let store = crate::thread_store::ThreadStore::new(&project);
+    assert!(
+        store.find_lead().expect("find_lead").is_none(),
+        "disabled lead_gate must prevent lead_rx from lazily seeding or delivering to a lead"
+    );
+
+    h.shutdown().await;
+}

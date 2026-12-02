@@ -248,11 +248,12 @@ pub(crate) async fn handle(
                 with_session_extra_roots(extra_roots.clone(), || {
                     with_session_reasoning_effort(loaded.meta.reasoning_effort.clone(), || {
                         with_session_preserve_thinking(loaded.meta.preserve_thinking, || {
-                            // 组长身份取自**落盘 meta**(唯一权威),不是标题或 cwd。
-                            // 与上面 `is_lead_thread` 同一判据,只是这里已经有
-                            // `loaded.meta`,不必再读一次盘。
+                            // 组长身份取自**落盘 meta**(唯一权威),不是标题或 cwd,且必须
+                            // 与 `lead_gate` 实时状态做「与」运算(spec §4.3/§4.5):开关关闭时
+                            // 既有组长按普通会话恢复,不注册组长工具,也不应再拿到组长角色提示词。
                             crate::server::with_session_is_lead(
-                                crate::thread_store::is_lead_meta(&loaded.meta),
+                                crate::lead_gate::is_lead_agent_enabled(Some(state.lead_gate))
+                                    && crate::thread_store::is_lead_meta(&loaded.meta),
                                 || (state.build_agent)(Some(session), Path::new(&cwd), mode),
                             )
                         })

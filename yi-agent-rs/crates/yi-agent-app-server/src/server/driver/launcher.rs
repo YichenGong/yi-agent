@@ -533,9 +533,9 @@ where
             .ok_or_else(|| anyhow::anyhow!("this launcher has no lead target"))?;
         // `mut` 只为下方冷启动的历史恢复:「先建空会话、再就地填入历史」是
         // `apply_session` 的形式,它保住的正是 session 的 `Arc`(见那里的说明)。
-        // 这里装配的正是组长会话：注入角色提示词。冷启动与热复用两条路都
-        // 从这一次 `build_agent` 起，所以包在这里就覆盖全了。
-        let mut built = crate::server::with_session_is_lead(true, || {
+        // 实时门控:开关关闭时不注入组长角色提示词(与 `resume.rs` / `assembly.rs` 同口径)。
+        let inject_lead_prompt = crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate));
+        let mut built = crate::server::with_session_is_lead(inject_lead_prompt, || {
             (self.build_agent)(
                 None,
                 Path::new(&target.cwd),

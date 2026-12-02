@@ -986,6 +986,11 @@ where
             }
             envelope = lead_rx.recv() => {
                 let Ok(envelope) = envelope else { continue };
+                // 实时门控(spec §4.5):开关在运行期关闭后,已打开的旧普通会话若再调用
+                // `ask_lead`,主循环不再懒建组长也不再投递,避免绕过关闭语义。
+                if !crate::lead_gate::is_lead_agent_enabled(Some(&lead_gate)) {
+                    continue;
+                }
                 // 按 project_key 找到该项目的组长。找不到就跳过并记日志:
                 // 一条投递失效不该影响主循环处理其它请求。
                 // 懒建时写下这份配置的默认基线：不写的话，新组长在下一次激活
