@@ -2871,9 +2871,20 @@ export default function App() {
     await sess.refreshThreads();
   };
 
-  const deleteThread = async (id: string) => {
+  /**
+   * 删除一条会话的完整流程，**不发刷新、不重渲染**。
+   *
+   * 单条删除与批量删除共用它：拆出来是为了让批量路径也拿到确认流程、worktree
+   * 残留在 `window.alert` 里的告知、本地清理与 `currentId` 复位这一整套语义。
+   * 刷新与 `force` 交给调用方——批量只该在整批落定后各做一次。
+   *
+   * `cancelled` 只表示用户在确认框上拒绝了：什么都没删，调用方不得据此刷新。
+   */
+  const deleteThreadInternal = async (
+    id: string,
+  ): Promise<{ status: "deleted" | "cancelled" } | { status: "error"; message: string }> => {
     const c = clientRef.current;
-    if (!c) return;
+    if (!c) return { status: "cancelled" };
     // 删除成功后若 worktree 回收失败，会话本身已经没了、无法在应用内再删一次；
     // 若不在这里弹给用户，残留在磁盘上的那个目录就成了他永远看不见的孤儿。
     // 于是把「删除失败」的成功响应记下来，等确认流程走完再统一告知。
@@ -2915,7 +2926,7 @@ export default function App() {
         if (lines.length === 0) lines.push("删除不可逆。");
         lines.push("继续？");
         const ok = window.confirm(lines.join("\n"));
-        if (!ok) return;
+        if (!ok) return { status: "cancelled" };
         const forced = await c.request<{
           worktree?: {
             path: string;
@@ -2932,9 +2943,7 @@ export default function App() {
         }
       }
     } catch (e) {
-      setCurrentError(formatError(e));
-      force((v) => v + 1);
-      return;
+      return { status: "error", message: formatError(e) };
     }
     if (failed) {
       // 会话已删除，应用内无法重删；这里把残留的 worktree 路径与 git 报错原样
@@ -2979,6 +2988,18 @@ export default function App() {
       // 与 `newThread` 同理，这条路径不经过 `selectThread`。
       setKanbanProject(null);
     }
+    return { status: "deleted" };
+  };
+
+  /** 单条删除：保持既有外部行为——出错写错误位并重渲染，取消则什么都不做。 */
+  const deleteThread = async (id: string) => {
+    const result = await deleteThreadInternal(id);
+    if (result.status === "error") {
+      setCurrentError(result.message);
+      force((v) => v + 1);
+      return;
+    }
+    if (result.status === "cancelled") return;
     force((v) => v + 1);
     await sess.refreshThreads();
   };
@@ -3013,6 +3034,90 @@ export default function App() {
       await sess.refreshThreads();
       force((v) => v + 1);
     }
+  };
+
+  /**
+   * 批量动作的失败汇总：全批只有一条失败时原样说，否则报「几项里失败几项」。
+   *
+   * 逐条弹窗会让一批 10 条的错误糊满屏幕，只报最后一条又会让用户以为前面的
+   * 都成功了。首条错误足以让用户判断原因（同一批往往是同一个原因，如会话正
+   * 在跑），其余由「N/M」给出规模。
+   */
+  const summarizeBatchErrors = (errors: string[], total: number): string =>
+    errors.length === 1 && total === 1
+      ? errors[0]
+      : `${errors.length}/${total} 项操作失败：${errors[0]}`;
+
+  /**
+   * 批量删除：**串行**逐条走完整删除流程。
+   *
+   * 不能并行——每条都可能弹一个阻塞确认框，多个 `window.confirm` 叠在一起
+   * 用户根本分不清回答的是哪一条。串行也让每条的处理顺序与服务端所见一致。
+   * 整批结束后只刷一次列表、只重渲染一次：逐条刷会让侧栏闪动 N 次。
+   */
+  const batchDeleteThreads = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const errors: string[] = [];
+    let touched = false;
+    for (const id of ids) {
+      const result = await deleteThreadInternal(id);
+      if (result.status === "error") {
+        errors.push(result.message);
+        touched = true;
+      } else if (result.status === "deleted") {
+        touched = true;
+      }
+      // `cancelled` 什么都没删：不刷新，也不影响其余条目。
+    }
+    if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
+    if (!touched) return;
+    force((v) => v + 1);
+    await sess.refreshThreads();
+  };
+
+  /**
+   * 批量 fork / 置顶 / 打标签：三者都是彼此独立的幂等写，可以并行。
+   *
+   * 用 `allSettled` 而不是 `all`：一条失败不该把其余已成功的回包丢掉——它们
+   * 在服务端已经生效，列表刷新会把结果带回来。失败的只汇总成一条错误。
+   */
+  const runBatchWrites = async (
+    ids: string[],
+    total: number,
+    write: (id: string) => Promise<unknown>,
+  ): Promise<void> => {
+    if (ids.length === 0) return;
+    const results = await Promise.allSettled(ids.map(write));
+    const errors = results
+      .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+      .map((r) => formatError(r.reason));
+    if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, total));
+    force((v) => v + 1);
+    await sess.refreshThreads();
+  };
+
+  const batchForkThreads = (ids: string[]) => {
+    const c = clientRef.current;
+    if (!c) return Promise.resolve();
+    return runBatchWrites(ids, ids.length, (id) =>
+      c.request("thread/fork", { threadId: id }),
+    );
+  };
+
+  const batchTogglePin = (ids: string[], next: boolean) => {
+    const c = clientRef.current;
+    if (!c) return Promise.resolve();
+    return runBatchWrites(ids, ids.length, (id) =>
+      c.request("thread/setPinned", { threadId: id, pinned: next }),
+    );
+  };
+
+  const batchSetTag = (ids: string[], tag: TagId | null) => {
+    const c = clientRef.current;
+    if (!c) return Promise.resolve();
+    return runBatchWrites(ids, ids.length, (id) =>
+      c.request("thread/setTag", { threadId: id, tag }),
+    );
   };
 
   /**
@@ -5107,6 +5212,10 @@ export default function App() {
               onFork={(id) => void forkThread(id)}
               onTogglePin={onTogglePin}
               onSetTag={onSetTag}
+              onBatchDelete={batchDeleteThreads}
+              onBatchFork={(ids) => void batchForkThreads(ids)}
+              onBatchTogglePin={batchTogglePin}
+              onBatchSetTag={batchSetTag}
               onCreateGroup={sess.createGroup}
               onUpdateGroup={sess.updateGroup}
               onSetGroupMembers={sess.setGroupMembers}
