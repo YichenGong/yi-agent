@@ -453,6 +453,44 @@ export class Session {
   }
 
   /**
+   * 仅清空内存中的转录正文与回放/分页锚点，保留会话级状态与用量元数据。
+   *
+   * 用于后台空闲会话的 LRU 内存回收：这些会话的权威历史在服务端与 IndexedDB
+   * 缓存里，JS 堆上的副本只是渲染加速。与 {@link reset} 的区别是本方法**不动**
+   * `turnActive` / `lastStatus` / `lastError` / `usage*` / `returnedInterjections`
+   * ——侧栏红点、状态栏用量不因回收正文而闪烁。
+   *
+   * `structuralVersion` 必须递增：可能仍有组件持有旧 items 的引用，不换身份就
+   * 会命中旧 memo，把回收掉的条目继续画出来。
+   *
+   * 返回 `true` 表示确实释放了正文，`false` 表示本来就是空的（此时不递增版本，
+   * 免得白触发一次重绘）。
+   */
+  evictTranscript(): boolean {
+    if (
+      this.items.length === 0 &&
+      this.openReasoning === null &&
+      this.lastServerItemId === null &&
+      this.replayIds === null
+    ) {
+      return false;
+    }
+    this.items = [];
+    this.textVersion = 0;
+    this.structuralVersion += 1;
+    this.openReasoning = null;
+    this.lastServerItemId = null;
+    // 置 null 而不是保留：下次切回由缓存预填时，`cached.contentEpoch` 会重新
+    // 播种，保留旧值反而可能在那一刻被误判成「同代」而跳过应有的全量回放。
+    this.contentEpoch = null;
+    this.epochInvalidated = false;
+    this.replayIds = null;
+    this.replayOrder = null;
+    this.replaySeen = null;
+    return true;
+  }
+
+  /**
    * 本地乐观回声：用户刚发出的那条消息。
    *
    * `attachments` 是**发送时**的本地附件（名称/路径/大小），只用于立刻渲染出
