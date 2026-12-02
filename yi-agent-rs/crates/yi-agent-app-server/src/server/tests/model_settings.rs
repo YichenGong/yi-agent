@@ -3015,3 +3015,42 @@ async fn reload_mcp_syncs_tool_buckets() {
         "the builtin tool's schema must contribute tokens: {breakdown:?}"
     );
 }
+
+/// `model/setSubagentRole` 改的是机器级持久配置，与 `model/setDefault` /
+/// `model/setSubagent` 同档：`Observe` 必须被拒，`Control` 放行。
+///
+/// 门禁在参数解析之前，所以 `Observe` 那条连合法载荷都不用给——拒绝的理由必须
+/// 是权限而不是「参数不对」。`Control` 那条则必须真的走到业务层（本例里 `role`
+/// 非法，得到的是参数错误而非 -32014），证明门禁只挡最低档。
+#[tokio::test(flavor = "multi_thread")]
+async fn subagent_role_rpc_requires_control_scope() {
+    let mut h = (Harness::with_scope(Scope::Observe)).await;
+    initialize(&mut h).await;
+    h.send(
+        r#"{"jsonrpc":"2.0","id":30,"method":"model/setSubagentRole","params":{"role":"explore","name":"A"}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 30).await;
+    assert_eq!(
+        v["error"]["code"], -32014,
+        "an Observe client must not write a role binding: {v}"
+    );
+    assert!(
+        v.get("result").is_none(),
+        "a refused write must not carry a result: {v}"
+    );
+    h.shutdown().await;
+
+    let mut h = Harness::with_scope(Scope::Control).await;
+    initialize(&mut h).await;
+    h.send(
+        r#"{"jsonrpc":"2.0","id":31,"method":"model/setSubagentRole","params":{"role":"not-a-role","name":"A"}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 31).await;
+    assert_eq!(
+        v["error"]["code"], -32602,
+        "Control must reach the business layer, where the bad role is a parameter error: {v}"
+    );
+    h.shutdown().await;
+}
