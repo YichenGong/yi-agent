@@ -2840,4 +2840,52 @@ describe("多选右键菜单", () => {
     expect(container.querySelector("[data-selection-bar]")).toBeNull();
     confirmSpy.mockRestore();
   });
+
+  it("未传批量回调时，多选创建副本回落到逐条 onFork，按目标顺序调用并清空多选", () => {
+    // 刻意不传任何 onBatch*，只传单条回调。
+    const onFork = vi.fn();
+    const { container } = renderSidebar({ groups: mkGroups(), onFork });
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+    fireEvent.click(screen.getByLabelText("展开分组 本周重点"));
+
+    fireEvent.click(screen.getByText("A"), { ctrlKey: true });
+    fireEvent.click(screen.getByText("B"), { ctrlKey: true });
+    fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="a"]')!);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "创建副本（2）" }));
+    expect(onFork).toHaveBeenCalledTimes(2);
+    expect(onFork).toHaveBeenNthCalledWith(1, "a");
+    expect(onFork).toHaveBeenNthCalledWith(2, "b");
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+  });
+
+  it("键盘 Enter 与右键共用目标解析：多选时打开多选菜单，无选择时打开单选菜单", () => {
+    const { container } = renderSidebar({ groups: mkGroups() });
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+    fireEvent.click(screen.getByLabelText("展开分组 本周重点"));
+
+    fireEvent.click(screen.getByText("A"), { ctrlKey: true });
+    fireEvent.click(screen.getByText("B"), { ctrlKey: true });
+    const rowA = container.querySelector<HTMLElement>('[data-thread-row="a"]')!;
+    fireEvent.keyDown(rowA, { key: "Enter" });
+
+    expect(container.querySelector<HTMLElement>("[data-thread-menu]")!.textContent).toContain(
+      "已选 2 个会话",
+    );
+    expect(screen.queryByRole("menuitem", { name: "重命名" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "创建副本（2）" })).toBeTruthy();
+  });
+
+  it("无选择时 Enter 打开单选会话菜单，重命名可用", () => {
+    const { container } = renderSidebar({ groups: mkGroups() });
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+    fireEvent.click(screen.getByLabelText("展开分组 本周重点"));
+
+    const rowA = container.querySelector<HTMLElement>('[data-thread-row="a"]')!;
+    fireEvent.keyDown(rowA, { key: "Enter" });
+
+    expect(container.querySelector("[data-selection-bar]")).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "重命名" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "创建副本" })).toBeTruthy();
+  });
 });
