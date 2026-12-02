@@ -416,6 +416,9 @@ pub(crate) struct AppState<'a> {
     /// (后者转交给组长工具集),故与 [`AppState::runtimes`] 同路按 `&` 借用。
     /// 搬移前臂里的 `lead_inbox`。
     pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
+    /// 组长动作信箱:交给 `start_thread_core` / `attach_delegation`,使新起或
+    /// resume 的组长会话拿到四个编排工具。与主循环共享同一实例。
+    pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
     /// 组长开关的判定函数。`thread/lead` 与 `thread/listAll` 每次请求现调一次，
     /// 决定「这个能力此刻存在不存在」。与 [`AppState::side_gate`] 同形状、同理由：
     /// 用户会在运行中拨开关，装配快照会让「关掉」在已运行的宿主上失效。

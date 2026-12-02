@@ -27,6 +27,7 @@ use crate::protocol::Notification;
 use crate::rpc::thread::lifecycle::delete::{
     DeleteOutcome, ThreadLifecycleCtx, close_thread_runtime, delete_thread_core,
 };
+use crate::server::driver::launcher::ServeLauncher;
 use crate::server::driver::lead::{
     LeadExchangeGuard, project_root_of, validate_lead_target_thread,
 };
@@ -75,6 +76,11 @@ pub(crate) struct LeadActionCtx<'a> {
     pub(crate) theme: &'a ThemeHandle,
     pub(crate) git_diff: &'a crate::git_diff_tool::GitDiffHandle,
     pub(crate) lead_inbox: &'a LeadInbox,
+    /// 组长动作信箱。`send_message` 冷启动一个普通会话时要把它交给
+    /// `start_thread_core`——该会话装配后同样需要四个编排工具(若它是组长)与
+    /// `ask_lead`(若它是普通会话);共享主循环那一份,自造一份会让工具投进
+    /// 没人听的通道。
+    pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
     pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
     pub(crate) lead_exchange_guard: &'a mut LeadExchangeGuard,
     pub(crate) live_settings:
@@ -159,6 +165,7 @@ impl LeadActionCtx<'_> {
             None,
             None,
             self.lead_inbox,
+            self.lead_action_inbox,
             Some(self.lead_gate),
             Vec::new(),
             self.live_settings,
@@ -360,12 +367,59 @@ impl LeadActionCtx<'_> {
         Ok(serde_json::json!({ "thread_id": thread_id, "deleted": true }).to_string())
     }
 
-    async fn send_message(
-        &mut self,
-        _thread_id: String,
-        _message: String,
-    ) -> Result<String, String> {
-        Err("lead action handler not yet wired".to_string())
+    /// `lead_send_message`:向本项目的普通会话投一条 `[来自项目组长]` 消息。
+    ///
+    /// 四步顺序是硬约束:校验目标(组长自身 / 看板卡片 / 跨项目都在这一步被拒)
+    /// → 读配置上限 → 熔断检查 → 投递 → **成功才**记一次。先记再投会把「队列满
+    /// 而根本没送达」也算进配额,违背熔断的本意。
+    async fn send_message(&mut self, thread_id: String, message: String) -> Result<String, String> {
+        let root = self.project_root()?;
+        let store = crate::thread_store::ThreadStore::new(Path::new(&root));
+        validated_target(&store, &self.project_key, &thread_id)?;
+        let limit = crate::settings_store::load_lead_max_auto_exchanges(Path::new(&root));
+        self.lead_exchange_guard
+            .check(&self.project_key, &thread_id, limit)?;
+        let text = format!("[来自项目组长] {message}");
+        // 投递借用整组 `&mut` 宿主局部量;它们全在 `self` 里,故借 `self` 的字段
+        // 构造一个 launcher。`lead_target: None`——本动作是「主动投递」而非
+        // 「由 `ask_lead` 触发的组长唤醒」,目标由参数给定,不需要解析。
+        let mut launcher = ServeLauncher {
+            threads: self.threads,
+            pending_activation: self.pending_activation,
+            process_watches: self.process_watches,
+            children_watches: self.children_watches,
+            uploads: self.uploads,
+            runtimes: self.runtimes,
+            thread_roots: self.thread_roots,
+            models_path: self.models_path,
+            live_settings: self.live_settings,
+            cfg: self.cfg,
+            hub: self.hub,
+            turn_tx: self.turn_tx,
+            pending: self.pending,
+            permission_timeout: self.permission_timeout,
+            perm_seq: self.perm_seq,
+            theme: self.theme,
+            git_diff: self.git_diff,
+            workspaces: self.workspaces,
+            live_side_parents: self.live_side_parents,
+            live_sessions: self.live_sessions,
+            build_agent: self.build_agent,
+            lead_inbox: self.lead_inbox,
+            lead_action_inbox: self.lead_action_inbox,
+            lead_target: None,
+            lead_gate: self.lead_gate,
+            driver_gate: None,
+            #[cfg(test)]
+            before_prompt_send: None,
+        };
+        launcher
+            .deliver_prompt_to_thread(self.build_agent, Path::new(&root), &thread_id, false, text)
+            .await
+            .map_err(|error| format!("向会话 {thread_id} 投递失败：{error}"))?;
+        self.lead_exchange_guard
+            .increment(&self.project_key, &thread_id);
+        Ok(serde_json::json!({ "thread_id": thread_id, "delivered": true }).to_string())
     }
 }
 

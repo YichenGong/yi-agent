@@ -2278,6 +2278,7 @@ fn tooling_names_for(
         Vec::new(),
         project_key,
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         // 这些用例钉的是工具注册表，不涉 git diff 起点。
         None,

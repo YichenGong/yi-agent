@@ -521,6 +521,68 @@ impl Tool for LeadCreateThreadTool {
 }
 
 #[derive(Debug, Deserialize)]
+struct CloseThreadArgs {
+    thread_id: String,
+}
+
+/// `lead_close_thread`:释放一个普通会话的运行态,**保留**它的磁盘历史。
+///
+/// 这是回收资源而非销毁:`lead_delete_thread` 才是破坏性的。关闭对冷会话幂等。
+pub struct LeadCloseThreadTool {
+    inner: OrchestrationTool,
+}
+
+impl LeadCloseThreadTool {
+    pub fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inner: OrchestrationTool::new(inbox, project_key, from_lead_thread_id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for LeadCloseThreadTool {
+    fn name(&self) -> &str {
+        "lead_close_thread"
+    }
+
+    fn description(&self) -> &str {
+        "关闭本项目一个普通会话的运行态以释放资源，历史与元数据保留、之后可再次打开。不销毁任何内容。"
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "The id of the same-project normal conversation to close."
+                }
+            },
+            "required": ["thread_id"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> ToolResult {
+        let parsed: CloseThreadArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
+        };
+        let thread_id = parsed.thread_id.trim().to_string();
+        if thread_id.is_empty() {
+            return ToolResult::error("thread_id must not be empty");
+        }
+        self.inner
+            .run(LeadActionKind::CloseThread { thread_id })
+            .await
+    }
+
+    fn metadata(&self) -> ToolMetadata {
+        OrchestrationTool::metadata()
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct DeleteThreadArgs {
     thread_id: String,
 }
@@ -576,6 +638,78 @@ impl Tool for LeadDeleteThreadTool {
         }
         self.inner
             .run(LeadActionKind::DeleteThread { thread_id })
+            .await
+    }
+
+    fn metadata(&self) -> ToolMetadata {
+        OrchestrationTool::metadata()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SendMessageArgs {
+    thread_id: String,
+    message: String,
+}
+
+/// `lead_send_message`:向本项目的一个普通会话投一条消息并立刻开跑。
+///
+/// 这是组长「主动推进」的入口。投递是异步的:函数返回时消息已入队,不等待对方
+/// 那一轮结束。连续自动交互上限由主循环侧的熔断器把关,触顶时返回明确错误文案。
+pub struct LeadSendMessageTool {
+    inner: OrchestrationTool,
+}
+
+impl LeadSendMessageTool {
+    pub fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inner: OrchestrationTool::new(inbox, project_key, from_lead_thread_id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for LeadSendMessageTool {
+    fn name(&self) -> &str {
+        "lead_send_message"
+    }
+
+    fn description(&self) -> &str {
+        "向本项目的一个普通会话发送一条消息并立即开始它的一轮工作，不等待完成。消息会带「[来自项目组长]」前缀。"
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "The id of the same-project normal conversation to message."
+                },
+                "message": {
+                    "type": "string",
+                    "description": "What to tell that conversation. Be specific and self-contained."
+                }
+            },
+            "required": ["thread_id", "message"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> ToolResult {
+        let parsed: SendMessageArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
+        };
+        let thread_id = parsed.thread_id.trim().to_string();
+        if thread_id.is_empty() {
+            return ToolResult::error("thread_id must not be empty");
+        }
+        let message = parsed.message.trim().to_string();
+        if message.is_empty() {
+            return ToolResult::error("message must not be empty");
+        }
+        self.inner
+            .run(LeadActionKind::SendMessage { thread_id, message })
             .await
     }
 

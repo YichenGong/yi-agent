@@ -84,6 +84,7 @@ async fn a_git_project_gets_the_delegation_tools() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -174,6 +175,7 @@ fn a_git_project_gets_the_show_git_diff_tool() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -231,6 +233,7 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -299,6 +302,7 @@ async fn the_session_env_reaches_the_bash_child() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         Some(&crate::lead_gate::constant(false)),
@@ -364,6 +368,7 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -511,6 +516,7 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
+        &crate::lead::LeadActionInbox::new(),
         // 这些测试直接调 attach_delegation，不起会话，故无起点。
         None,
         // 组长开关：这些用例断言的是 root 复用，不涉组长工具，关着即可
@@ -538,6 +544,7 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
+        &crate::lead::LeadActionInbox::new(),
         // 这些测试直接调 attach_delegation，不起会话，故无起点。
         None,
         // 组长开关：这些用例断言的是 root 复用，不涉组长工具，关着即可
@@ -607,6 +614,7 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         &crate::git_diff_tool::GitDiffHandle::new(),
         Vec::new(),
         &crate::lead::LeadInbox::new(),
+        &crate::lead::LeadActionInbox::new(),
         None,
         None,
         Vec::new(),
@@ -1068,6 +1076,7 @@ fn delegation_tooling_carries_the_theme_tool() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
