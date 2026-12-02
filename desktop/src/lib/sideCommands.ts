@@ -149,7 +149,7 @@ export function sideInputPolicy(input: SideInputPolicyInput): SideInputDecision 
     // 旁支运行中可编辑，但按钮是它自己的 Stop。
     return { action: input.running ? "stop" : "sendSide" };
   }
-  if (input.platform === "mobile" && input.running) {
+  if (input.platform === "mobile" && input.view === "main" && input.running) {
     // 手机主视图运行中：没有有效输入（空或纯空格且无附件）时显示 Stop；
     // 一旦有文字或附件就允许走主会话发送——上层按既有 `turn/interject` 投递，
     // 与桌面的运行中插话是同一条路径，不需要新的协议。

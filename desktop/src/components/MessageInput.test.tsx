@@ -1109,7 +1109,7 @@ describe("MessageInput mobile side commands", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("does not let a lookalike command bypass the mobile stop", async () => {
+  it("treats a lookalike as ordinary slash input on a running mobile parent", async () => {
     const onSend = vi.fn(async () => true);
     const onSlashCommand = vi.fn(() => true);
     renderInput({
