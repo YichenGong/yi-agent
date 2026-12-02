@@ -545,6 +545,7 @@ mod tests {
             models: vec![entry("A"), entry("Dup")],
             default_model: Some("A".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         }
     }
 

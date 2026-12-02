@@ -1113,6 +1113,10 @@ enum ModelPickerKind {
     Session,
     Default,
     Subagent,
+    /// 4 个角色列表（高级：按角色覆写子 agent 模型）。
+    SubagentRoles,
+    /// 单个角色的模型选择子面板。
+    SubagentRole(yi_agent_core::subagent::SubagentRole),
 }
 
 /// `Session` 面板末尾的管理动作。
@@ -1121,6 +1125,7 @@ enum ModelPickerAction {
     AddModel,
     OpenSetDefault,
     OpenSetSubagent,
+    OpenSetSubagentRoles,
 }
 
 /// 选择器中的可选项。强类型替代哨兵字符串，避免与真实模型名冲突。
@@ -1136,10 +1141,18 @@ enum PickerItem {
     },
     FollowGlobal,
     Action(ModelPickerAction),
+    /// 角色列表中的一行，携带当前绑定的条目名（`None` = 跟随子 agent 默认）。
+    Role {
+        role: yi_agent_core::subagent::SubagentRole,
+        current: Option<String>,
+    },
 }
 
 /// subagent / session 选择器中「跟随全局默认」项的展示文案。
 const FOLLOW_GLOBAL_LABEL: &str = "（跟随全局默认）";
+
+/// 角色选择器里「不覆写、跟随子 agent 默认」的展示文案。
+const FOLLOW_SUBAGENT_LABEL: &str = "（跟随子 agent 默认）";
 
 /// 一条模型条目相对当前清单的三个**正交**状态。
 ///
@@ -1199,9 +1212,15 @@ impl ModelPicker {
         catalog: &yi_agent_runtime::models::ModelCatalog,
         return_to_session: bool,
     ) -> Self {
-        debug_assert!(kind != ModelPickerKind::Session);
+        debug_assert!(!matches!(
+            kind,
+            ModelPickerKind::Session | ModelPickerKind::SubagentRoles
+        ));
         let mut items: Vec<PickerItem> = Vec::new();
-        if kind == ModelPickerKind::Subagent {
+        if matches!(
+            kind,
+            ModelPickerKind::Subagent | ModelPickerKind::SubagentRole(_)
+        ) {
             items.push(PickerItem::FollowGlobal);
         }
         for entry in &catalog.models {
@@ -1219,10 +1238,11 @@ impl ModelPicker {
         let current = match kind {
             ModelPickerKind::Default => catalog.default_model.clone(),
             ModelPickerKind::Subagent => catalog.subagent_model.clone(),
-            // `debug_assert!` 已在入口拦下这条路径；release 构建里若真走到这里，
+            ModelPickerKind::SubagentRole(role) => catalog.subagent_role_models.get(&role).cloned(),
+            // `debug_assert!` 已在入口拦下这两条路径；release 构建里若真走到这里，
             // 静默选第 0 项会变成一次误改，故宁可响亮地失败。
-            ModelPickerKind::Session => {
-                unreachable!("new_subpicker is not used for the Session picker")
+            ModelPickerKind::Session | ModelPickerKind::SubagentRoles => {
+                unreachable!("new_subpicker is not used for the Session/roles picker")
             }
         };
         let selected = current
@@ -1251,12 +1271,15 @@ impl ModelPicker {
         if catalog.models.is_empty() {
             return Self {
                 kind: ModelPickerKind::Session,
-                items: vec![PickerItem::Action(ModelPickerAction::AddModel)],
+                items: vec![
+                    PickerItem::Action(ModelPickerAction::AddModel),
+                    PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles),
+                ],
                 selected: 0,
                 return_to_session: false,
             };
         }
-        let mut items: Vec<PickerItem> = Vec::with_capacity(catalog.models.len() + 4);
+        let mut items: Vec<PickerItem> = Vec::with_capacity(catalog.models.len() + 5);
         for entry in &catalog.models {
             let (is_default, is_subagent, is_current) =
                 model_marks(entry, catalog, current_model_ref);
@@ -1273,6 +1296,7 @@ impl ModelPicker {
         items.push(PickerItem::Action(ModelPickerAction::AddModel));
         items.push(PickerItem::Action(ModelPickerAction::OpenSetDefault));
         items.push(PickerItem::Action(ModelPickerAction::OpenSetSubagent));
+        items.push(PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles));
 
         let selected = items
             .iter()
@@ -1291,6 +1315,26 @@ impl ModelPicker {
             items,
             selected,
             return_to_session: false,
+        }
+    }
+
+    /// 4 个角色列表（`/model` 高级子面板）。每行携带当前绑定的条目名。
+    fn new_subagent_roles(
+        catalog: &yi_agent_runtime::models::ModelCatalog,
+        return_to_session: bool,
+    ) -> Self {
+        let items = yi_agent_core::subagent::SubagentRole::ALL
+            .iter()
+            .map(|role| PickerItem::Role {
+                role: *role,
+                current: catalog.subagent_role_models.get(role).cloned(),
+            })
+            .collect();
+        Self {
+            kind: ModelPickerKind::SubagentRoles,
+            items,
+            selected: 0,
+            return_to_session,
         }
     }
 
@@ -1313,7 +1357,7 @@ impl ModelPicker {
         match self.selected_item()? {
             PickerItem::FollowGlobal => Some(None),
             PickerItem::Model { name, .. } => Some(Some(name.clone())),
-            PickerItem::Action(_) => None,
+            PickerItem::Action(_) | PickerItem::Role { .. } => None,
         }
     }
 }
@@ -2241,8 +2285,13 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                                 model_state.catalog(),
                                 session_ui.current_model_ref.as_deref(),
                             ),
-                            ModelPickerKind::Default | ModelPickerKind::Subagent => {
+                            ModelPickerKind::Default
+                            | ModelPickerKind::Subagent
+                            | ModelPickerKind::SubagentRole(_) => {
                                 ModelPicker::new(kind, model_state.catalog())
+                            }
+                            ModelPickerKind::SubagentRoles => {
+                                ModelPicker::new_subagent_roles(model_state.catalog(), true)
                             }
                         });
                     }
@@ -3542,6 +3591,8 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             Keep,
             Close,
             ReturnToSession,
+            /// 从单角色面板退回 4 角色列表。
+            BackToRoles,
             OpenWizard,
             OpenSubpicker(ModelPickerKind),
         }
@@ -3560,7 +3611,10 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                 KeyCode::Esc => {
                     // 从 `Session` 面板钻进子选择器时，Esc 是「退一层」而不是
                     // 「全关」——误点了「设置默认模型」不该顺手丢掉整个面板。
-                    transition = if picker.return_to_session {
+                    transition = if matches!(picker.kind, ModelPickerKind::SubagentRole(_)) {
+                        // 单角色面板的上一层是 4 角色列表，而不是 Session。
+                        PickerTransition::BackToRoles
+                    } else if picker.return_to_session {
                         PickerTransition::ReturnToSession
                     } else {
                         PickerTransition::Close
@@ -3603,14 +3657,38 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                                 transition =
                                     PickerTransition::OpenSubpicker(ModelPickerKind::Subagent);
                             }
+                            Some(PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles)) => {
+                                transition =
+                                    PickerTransition::OpenSubpicker(ModelPickerKind::SubagentRoles);
+                            }
+                            // 角色行/跟随项只出现在角色面板里，Session 面板里不应出现。
+                            Some(PickerItem::Role { .. }) => {
+                                transition = PickerTransition::Close;
+                            }
                             // 手指落在空列表外（理论上不可能，但别让它变成 panic）。
                             None => transition = PickerTransition::Close,
                         }
                     }
-                    kind @ (ModelPickerKind::Default | ModelPickerKind::Subagent) => {
-                        // 无论有没有可选项，这一键结束都关掉选择器：留着一个
+                    ModelPickerKind::SubagentRoles => {
+                        transition = match picker.selected_item() {
+                            Some(PickerItem::Role { role, .. }) => PickerTransition::OpenSubpicker(
+                                ModelPickerKind::SubagentRole(*role),
+                            ),
+                            _ => PickerTransition::Keep,
+                        };
+                    }
+                    kind @ (ModelPickerKind::Default
+                    | ModelPickerKind::Subagent
+                    | ModelPickerKind::SubagentRole(_)) => {
+                        // 无论有没有可选项，这一键都要有出口：留着一个
                         // 「确认了没反应」的模态比让用户重来更糟。
-                        transition = PickerTransition::Close;
+                        // 单角色面板退回 4 角色列表（用户可能继续配置其他角色），
+                        // 其余子面板保持既有行为：直接关闭。
+                        transition = if matches!(kind, ModelPickerKind::SubagentRole(_)) {
+                            PickerTransition::BackToRoles
+                        } else {
+                            PickerTransition::Close
+                        };
                         match picker.selected_name() {
                             None => {
                                 history.push(
@@ -3636,19 +3714,38 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                                             selected.as_deref(),
                                         )
                                     }
-                                    ModelPickerKind::Session => unreachable!(),
+                                    ModelPickerKind::SubagentRole(role) => {
+                                        yi_agent_runtime::models::set_subagent_role_model(
+                                            model_state.path(),
+                                            role,
+                                            selected.as_deref(),
+                                        )
+                                    }
+                                    ModelPickerKind::Session | ModelPickerKind::SubagentRoles => {
+                                        unreachable!()
+                                    }
                                 };
                                 match result {
                                     Ok(()) => {
                                         wrote = true;
                                         let what = match kind {
-                                            ModelPickerKind::Default => "默认模型",
-                                            ModelPickerKind::Subagent => "子 agent 模型",
-                                            ModelPickerKind::Session => unreachable!(),
+                                            ModelPickerKind::Default => "默认模型".to_string(),
+                                            ModelPickerKind::Subagent => {
+                                                "子 agent 模型".to_string()
+                                            }
+                                            ModelPickerKind::SubagentRole(role) => {
+                                                format!("{} 子 agent 模型", role.display_name())
+                                            }
+                                            ModelPickerKind::Session
+                                            | ModelPickerKind::SubagentRoles => unreachable!(),
                                         };
-                                        let value = selected
-                                            .clone()
-                                            .unwrap_or_else(|| "跟随全局默认".to_string());
+                                        let value =
+                                            selected.clone().unwrap_or_else(|| match kind {
+                                                ModelPickerKind::SubagentRole(_) => {
+                                                    "跟随子 agent 默认".to_string()
+                                                }
+                                                _ => "跟随全局默认".to_string(),
+                                            });
                                         history.push(
                                             HistoryCell::Separator {
                                                 label: Some(format!(
@@ -3682,6 +3779,10 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             PickerTransition::Keep => {}
             PickerTransition::Close => {
                 popup_stack.model_picker = None;
+            }
+            PickerTransition::BackToRoles => {
+                popup_stack.model_picker =
+                    Some(ModelPicker::new_subagent_roles(model_state.catalog(), true));
             }
             PickerTransition::ReturnToSession => {
                 // 从子选择器按 Esc 退回：用当前清单与会话选择重建 `Session` 面板。
@@ -5163,11 +5264,25 @@ fn dispatch_session_model_switch(
 /// 不要再引入第二套词汇。
 fn format_picker_item(kind: ModelPickerKind, item: &PickerItem) -> String {
     match item {
-        PickerItem::FollowGlobal => format!("  {FOLLOW_GLOBAL_LABEL}"),
+        PickerItem::FollowGlobal => {
+            // 角色面板里「跟随」的对象是子 agent 默认，不是全局默认。
+            if matches!(kind, ModelPickerKind::SubagentRole(_)) {
+                format!("  {FOLLOW_SUBAGENT_LABEL}")
+            } else {
+                format!("  {FOLLOW_GLOBAL_LABEL}")
+            }
+        }
+        PickerItem::Role { role, current } => {
+            let bound = current.as_deref().unwrap_or(FOLLOW_SUBAGENT_LABEL);
+            format!("  {}  {bound}", role.display_name())
+        }
         PickerItem::Action(ModelPickerAction::AddModel) => "  + 新增模型".to_string(),
         PickerItem::Action(ModelPickerAction::OpenSetDefault) => "  设置默认模型...".to_string(),
         PickerItem::Action(ModelPickerAction::OpenSetSubagent) => {
             "  设置子 agent 模型...".to_string()
+        }
+        PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles) => {
+            "  按角色设置子 agent 模型（高级）...".to_string()
         }
         PickerItem::Model {
             name,
@@ -5216,9 +5331,11 @@ fn render_model_picker(
     use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
     let title = match picker.kind {
-        ModelPickerKind::Session => "选择模型",
-        ModelPickerKind::Default => "选择默认模型",
-        ModelPickerKind::Subagent => "选择子 agent 模型",
+        ModelPickerKind::Session => "选择模型".to_string(),
+        ModelPickerKind::Default => "选择默认模型".to_string(),
+        ModelPickerKind::Subagent => "选择子 agent 模型".to_string(),
+        ModelPickerKind::SubagentRoles => "按角色设置子 agent 模型".to_string(),
+        ModelPickerKind::SubagentRole(role) => format!("{} 子 agent 模型", role.display_name()),
     };
 
     let dim = Style::new().fg(theme.fg_faint).add_modifier(Modifier::DIM);
@@ -14215,6 +14332,7 @@ mod tests {
             ],
             default_model: Some("A".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         }
     }
 
@@ -16938,8 +17056,9 @@ mod tests {
                 ..
             }) if name == "B"
         ));
-        // 条目顺序：A, B, C, FollowGlobal, AddModel, OpenSetDefault, OpenSetSubagent
-        assert_eq!(picker.items.len(), 7);
+        // 条目顺序：A, B, C, FollowGlobal, AddModel, OpenSetDefault,
+        // OpenSetSubagent, OpenSetSubagentRoles
+        assert_eq!(picker.items.len(), 8);
         assert!(matches!(picker.items[3], PickerItem::FollowGlobal));
         assert!(matches!(
             picker.items[4],
@@ -16952,6 +17071,10 @@ mod tests {
         assert!(matches!(
             picker.items[6],
             PickerItem::Action(ModelPickerAction::OpenSetSubagent)
+        ));
+        assert!(matches!(
+            picker.items[7],
+            PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles)
         ));
 
         // 无会话覆盖：回落预选 default_model（A）。
@@ -16970,14 +17093,19 @@ mod tests {
 
     /// 清单为空时，`Session` 面板仅提供「+ 新增模型」，避免无意义的空操作项。
     #[test]
-    fn session_picker_with_empty_catalog_only_offers_add_model() {
+    fn session_picker_with_empty_catalog_offers_management_actions() {
         let empty = yi_agent_runtime::models::ModelCatalog::default();
         let picker = ModelPicker::new_session(&empty, None);
-        assert_eq!(picker.items.len(), 1);
+        // 空清单也要有退出路径：新增模型 + 按角色分配（两者都能打开后续面板）。
+        assert_eq!(picker.items.len(), 2);
         assert_eq!(picker.selected, 0);
         assert!(matches!(
             picker.selected_item(),
             Some(PickerItem::Action(ModelPickerAction::AddModel))
+        ));
+        assert!(matches!(
+            picker.items[1],
+            PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles)
         ));
     }
 
@@ -17420,6 +17548,7 @@ mod tests {
             models,
             default_model: Some("model-00".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         };
         let mut picker = ModelPicker::new_session(&catalog, None);
         for _ in 0..40 {
@@ -17427,7 +17556,7 @@ mod tests {
         }
         assert!(matches!(
             picker.selected_item(),
-            Some(PickerItem::Action(ModelPickerAction::OpenSetSubagent))
+            Some(PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles))
         ));
 
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
@@ -17439,13 +17568,13 @@ mod tests {
             .unwrap();
         let rendered = buffer_text(terminal.backend().buffer(), 80, 20);
         assert!(
-            rendered.contains("设置子 agent 模型..."),
+            rendered.contains("按角色设置子 agent 模型（高级）..."),
             "末项应滚动进可视区:\n{rendered}"
         );
         // 选中行必须真的落在可视区内，而不是仅仅因为名字碰巧出现。
         let selected_row = rendered
             .lines()
-            .find(|l| l.contains("设置子 agent 模型..."))
+            .find(|l| l.contains("按角色设置子 agent 模型（高级）..."))
             .expect("末项行");
         assert!(selected_row.trim_start().starts_with('│'), "{rendered}");
         // 顶部不能还是第 0 个模型：滚动应真的发生。
@@ -17506,6 +17635,194 @@ mod tests {
             "/hel",
             other_popup.as_ref()
         ));
+    }
+
+    // ---- per-role subagent model picker (/model 二级面板) ----
+
+    mod model_picker {
+        use super::*;
+        use yi_agent_core::subagent::SubagentRole;
+
+        fn role_catalog() -> yi_agent_runtime::models::ModelCatalog {
+            let mut catalog = model_catalog_for_tests();
+            catalog
+                .subagent_role_models
+                .insert(SubagentRole::Explore, "C".into());
+            catalog
+                .subagent_role_models
+                .insert(SubagentRole::Plan, "B".into());
+            catalog
+        }
+
+        /// 一次按键所需的全部夹具，避免每个断言前重建一堵样板。
+        struct Harness {
+            dir: tempfile::TempDir,
+            state: ModelState,
+            stack: PopupStack,
+            session_ui: SessionUi,
+            manager: std::sync::Arc<yi_agent_tools::ProcessManager>,
+            bookkeeping: LoopBookkeeping,
+            history: HistoryState,
+            channels: TuiChannels,
+            layout: LayoutInfo,
+        }
+
+        impl Harness {
+            fn new(catalog: yi_agent_runtime::models::ModelCatalog) -> Self {
+                let dir = tempfile::TempDir::new().unwrap();
+                let path = dir.path().join("models.json");
+                yi_agent_runtime::models::save_catalog_to(&path, &catalog).unwrap();
+                let state = ModelState::new(catalog, path);
+                let manager = yi_agent_tools::ProcessManager::new(dir.path().to_path_buf());
+                let notifier = crate::tui::notify::Notifier::new(
+                    crate::tui::notify::Method::Bel,
+                    crate::tui::notify::Condition::Unfocused,
+                    &crate::tui::notify::TerminalEnv::from_process(),
+                );
+                let bookkeeping = LoopBookkeeping::new(&manager, notifier);
+                let (input, _input_rx) = tokio::sync::mpsc::channel(1);
+                let (interrupt, _interrupt_rx) = tokio::sync::mpsc::channel(1);
+                let (kill, _kill_rx) = tokio::sync::mpsc::channel(1);
+                let (control, _control_rx) = tokio::sync::mpsc::channel(4);
+                let (decision, _decision_rx) = tokio::sync::mpsc::channel(1);
+                let channels =
+                    TuiChannels::from_senders(&input, &interrupt, &kill, &control, &decision);
+                let layout = LayoutInfo {
+                    chunks: vec![ratatui::layout::Rect::new(0, 0, 80, 24)],
+                };
+                Self {
+                    dir,
+                    state,
+                    stack: PopupStack::new(),
+                    session_ui: SessionUi::new("model-a"),
+                    manager,
+                    bookkeeping,
+                    history: HistoryState::new(),
+                    channels,
+                    layout,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) -> bool {
+                press_key(
+                    code,
+                    &mut self.stack,
+                    &mut self.bookkeeping,
+                    &mut self.history,
+                    self.dir.path(),
+                    &self.manager,
+                    &self.channels,
+                    &self.layout,
+                    &mut self.state,
+                    &mut self.session_ui,
+                )
+            }
+        }
+
+        #[test]
+        fn session_panel_offers_open_set_subagent_roles() {
+            let catalog = role_catalog();
+            let picker = ModelPicker::new_session(&catalog, None);
+            assert!(picker.items.iter().any(|item| matches!(
+                item,
+                PickerItem::Action(ModelPickerAction::OpenSetSubagentRoles)
+            )));
+        }
+
+        #[test]
+        fn subagent_roles_panel_lists_four_roles_with_current_binding() {
+            let catalog = role_catalog();
+            let picker = ModelPicker::new_subagent_roles(&catalog, true);
+            let roles: Vec<_> = picker
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    PickerItem::Role { role, current } => Some((*role, current.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                roles,
+                vec![
+                    (SubagentRole::Explore, Some("C".to_string())),
+                    (SubagentRole::Plan, Some("B".to_string())),
+                    (SubagentRole::Coding, None),
+                    (SubagentRole::Review, None),
+                ]
+            );
+        }
+
+        #[test]
+        fn subagent_roles_enter_opens_role_picker_with_follow_default_first() {
+            let mut h = Harness::new(role_catalog());
+            h.stack.model_picker = Some(ModelPicker::new_subagent_roles(h.state.catalog(), true));
+            // 第 1 行（Explore）按 Enter。
+            assert!(h.press(KeyCode::Enter));
+            let picker = h.stack.model_picker.as_ref().expect("role picker open");
+            assert_eq!(
+                picker.kind,
+                ModelPickerKind::SubagentRole(SubagentRole::Explore)
+            );
+            assert!(matches!(
+                picker.items.first(),
+                Some(PickerItem::FollowGlobal)
+            ));
+            // Explore 已绑定 C → 预选 C（Follow, A, B, C 中的索引 3）。
+            assert_eq!(picker.selected, 3);
+        }
+
+        #[test]
+        fn role_picker_writes_clears_and_esc_steps_back() {
+            let mut h = Harness::new(role_catalog());
+            h.stack.model_picker = Some(ModelPicker::new_subagent_roles(h.state.catalog(), true));
+            assert!(h.press(KeyCode::Enter)); // SubagentRoles -> SubagentRole(Explore)
+
+            // 选 B（索引 2：Follow, A, B, C）并写入。
+            h.stack.model_picker.as_mut().unwrap().selected = 2;
+            assert!(h.press(KeyCode::Enter));
+            let written = yi_agent_runtime::models::load_catalog_from(h.state.path());
+            assert_eq!(
+                written
+                    .subagent_role_models
+                    .get(&SubagentRole::Explore)
+                    .map(String::as_str),
+                Some("B")
+            );
+
+            // 写入后停在角色列表：重新进入 Explore 面板。
+            assert_eq!(
+                h.stack.model_picker.as_ref().map(|p| p.kind),
+                Some(ModelPickerKind::SubagentRoles)
+            );
+            h.stack.model_picker.as_mut().unwrap().selected = 0;
+            assert!(h.press(KeyCode::Enter));
+            assert_eq!(
+                h.stack.model_picker.as_ref().map(|p| p.kind),
+                Some(ModelPickerKind::SubagentRole(SubagentRole::Explore))
+            );
+
+            // 选首行「跟随子 agent 默认」清除覆写。
+            h.stack.model_picker.as_mut().unwrap().selected = 0;
+            assert!(h.press(KeyCode::Enter));
+            let cleared = yi_agent_runtime::models::load_catalog_from(h.state.path());
+            assert!(
+                !cleared
+                    .subagent_role_models
+                    .contains_key(&SubagentRole::Explore)
+            );
+
+            // 清除后同样退回角色列表。
+            assert_eq!(
+                h.stack.model_picker.as_ref().map(|p| p.kind),
+                Some(ModelPickerKind::SubagentRoles)
+            );
+            // Esc: SubagentRoles -> Session。
+            assert!(h.press(KeyCode::Esc));
+            assert_eq!(
+                h.stack.model_picker.as_ref().map(|p| p.kind),
+                Some(ModelPickerKind::Session)
+            );
+        }
     }
 }
 
