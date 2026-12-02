@@ -588,7 +588,7 @@ async fn eof_exits_gracefully() {
             settings_path: PathBuf::new(),
             // 这些用例不涉运行期设置：静态装配。
             live_settings: None,
-            lead_agent_enabled: false,
+            lead_gate: crate::lead_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -610,9 +610,6 @@ async fn eof_exits_gracefully() {
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
-            lead_replies: crate::lead::LeadReplies::new(),
-            lead_control: crate::lead_control::LeadControlInbox::new(),
-            lead_control_replies: crate::lead_control::LeadControlReplies::new(),
         },
         build_test_agent,
     ));
@@ -682,7 +679,7 @@ async fn oversized_frame_returns_err() {
             settings_path: PathBuf::new(),
             // 这些用例不涉运行期设置：静态装配。
             live_settings: None,
-            lead_agent_enabled: false,
+            lead_gate: crate::lead_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -704,9 +701,6 @@ async fn oversized_frame_returns_err() {
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
-            lead_replies: crate::lead::LeadReplies::new(),
-            lead_control: crate::lead_control::LeadControlInbox::new(),
-            lead_control_replies: crate::lead_control::LeadControlReplies::new(),
         },
         build_test_agent,
     ));

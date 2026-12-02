@@ -90,8 +90,8 @@ where
             settings_path: yi_agent_runtime::settings::settings_path(),
             // 本进程的绑定:内嵌项目 daemon 的 worker 工厂据此跟随保存。
             live_settings: binding.clone(),
-            // 开关的结论。生产构造点共用同一个解析函数，避免各写一份「怎么算」。
-            lead_agent_enabled: crate::lead_gate::from_process_environment(),
+            // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
+            lead_gate: crate::lead_gate::from_process_environment(),
             side_gate: Arc::new(crate::side_gate::from_process_environment),
             kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
             // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
@@ -110,11 +110,6 @@ where
             watchman_home: home_dir(),
             // 进程一条组长信箱,由 `serve` 的主循环消费。
             lead_inbox: crate::lead::LeadInbox::new(),
-            // 回信登记表与信箱同一实例范围:`blocking: true` 的 await 侧登记
-            // 在这里,回填由同一个 `serve` 主循环做。
-            lead_replies: crate::lead::LeadReplies::new(),
-            lead_control: crate::lead_control::LeadControlInbox::new(),
-            lead_control_replies: crate::lead_control::LeadControlReplies::new(),
         },
         production_factory_with_binding(cfg, theme_for_factory, catalog, binding),
     )
@@ -204,8 +199,8 @@ where
             settings_path: yi_agent_runtime::settings::settings_path(),
             // 本进程的绑定:内嵌项目 daemon 的 worker 工厂据此跟随保存。
             live_settings: binding.clone(),
-            // 开关的结论。生产构造点共用同一个解析函数，避免各写一份「怎么算」。
-            lead_agent_enabled: crate::lead_gate::from_process_environment(),
+            // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
+            lead_gate: crate::lead_gate::from_process_environment(),
             side_gate: Arc::new(crate::side_gate::from_process_environment),
             kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
             // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
@@ -224,11 +219,6 @@ where
             watchman_home: home_dir(),
             // 进程一条组长信箱,由 `serve` 的主循环消费。
             lead_inbox: crate::lead::LeadInbox::new(),
-            // 回信登记表与信箱同一实例范围:`blocking: true` 的 await 侧登记
-            // 在这里,回填由同一个 `serve` 主循环做。
-            lead_replies: crate::lead::LeadReplies::new(),
-            lead_control: crate::lead_control::LeadControlInbox::new(),
-            lead_control_replies: crate::lead_control::LeadControlReplies::new(),
         },
         production_factory_with_binding(cfg, theme_for_factory, catalog, binding),
         // 桌面 = Admin(与 `run`/`serve_stdio` 的 stdio 注册完全一致)。

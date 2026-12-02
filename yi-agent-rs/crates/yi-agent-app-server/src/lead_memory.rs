@@ -3,6 +3,19 @@
 //! 只装**不可再生**的信息（决策与理由、长期偏好、跨 thread 约定）——可再生的
 //! 一律现算，见 spec §7.3。行格式是有意为之的「一行一条 JSON」：条目里含换行
 //! （模型很爱写多行）也不会破坏结构，且追加是纯 `O_APPEND`，无读-改-写竞态。
+//!
+//! # 权限边界（应用内部状态工具）
+//!
+//! 本账本固定落在 `<project_root>/.yi-agent/lead_memory/memory.md`，而
+//! `project_root` 恒等于组长会话的 cwd（见 `assembly.rs` 里对 `cfg.workdir` 的
+//! 选用说明）。它是**应用内部状态**，不是用户项目文件：
+//!
+//! - 路径不由模型提供，也不接受 `..` 或绝对路径穿越；
+//! - `lead_remember` 的 `ToolMetadata.read_only = false`，`lead_recall` 为 `true`，
+//!   两者 `requires_confirmation` 恒为 `false`；
+//! - 因此它**不受会话文件系统沙箱的只读模式阻断**：把组长会话放进只读沙箱，是
+//!   为了禁止它改写用户的代码，而不是禁止它维护自己的账本。这条契约由 spec §4.4
+//!   第 2 条固定，改动前请先改 spec。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -25,21 +25,16 @@ struct Host {
     perm_seq: Arc<AtomicU64>,
     theme: crate::theme_tool::ThemeHandle,
     git_diff: crate::git_diff_tool::GitDiffHandle,
-    workspaces: WorkspaceIndex,
+    workspaces: Arc<WorkspaceIndex>,
     workdir: PathBuf,
     /// 委派链路要读的机器清单路径。指向本测试的隔离目录,避免读到开发者
     /// 真实的 `~/.yi-agent/models.json` 而改变解析出的 provider。
     models_path: PathBuf,
     /// 该 launcher 的组长信箱。测试不投递,故用一份空信箱即可。
     lead_inbox: crate::lead::LeadInbox,
-    /// 该 launcher 的回信登记表,与信箱同一理由:测试不投递,空表即可。
-    lead_replies: crate::lead::LeadReplies,
-    /// 该 launcher 的组长写通道,同上:测试不投递,空信箱即可。
-    lead_control: crate::lead_control::LeadControlInbox,
-    /// 该 launcher 的写结果登记表,同一理由:测试不投递,空表即可。
-    lead_control_replies: crate::lead_control::LeadControlReplies,
-    /// 组长开关。默认关 = stable 行为；需要组长工具的用例显式置 true。
-    lead_agent_enabled: bool,
+    /// 组长开关的判定函数。默认关 = stable 行为；需要组长工具的用例换成开着的
+    /// 判定。给闭包而不是 `bool`：与生产同形状，`start_thread_core` 按它现读。
+    lead_gate: crate::lead_gate::LeadGate,
     _workdir_dir: tempfile::TempDir,
     _theme_dir: tempfile::TempDir,
     _workspace_dir: tempfile::TempDir,
@@ -70,14 +65,13 @@ impl Host {
             perm_seq: Arc::new(AtomicU64::new(1)),
             theme: crate::theme_tool::ThemeHandle::new(theme_dir.path().to_path_buf()),
             git_diff: crate::git_diff_tool::GitDiffHandle::new(),
-            workspaces: WorkspaceIndex::new(workspace_dir.path().join("workspaces.json")),
+            workspaces: Arc::new(WorkspaceIndex::new(
+                workspace_dir.path().join("workspaces.json"),
+            )),
             workdir,
             models_path: isolated_models_path(theme_dir.path()),
             lead_inbox: crate::lead::LeadInbox::new(),
-            lead_replies: crate::lead::LeadReplies::new(),
-            lead_control: crate::lead_control::LeadControlInbox::new(),
-            lead_control_replies: crate::lead_control::LeadControlReplies::new(),
-            lead_agent_enabled: false,
+            lead_gate: crate::lead_gate::constant(false),
             _workdir_dir: workdir_dir,
             _theme_dir: theme_dir,
             _workspace_dir: workspace_dir,
@@ -95,10 +89,7 @@ impl Host {
     {
         ServeLauncher {
             lead_inbox: &self.lead_inbox,
-            lead_replies: &self.lead_replies,
-            lead_control: &self.lead_control,
-            lead_control_replies: &self.lead_control_replies,
-            lead_agent_enabled: self.lead_agent_enabled,
+            lead_gate: &self.lead_gate,
             lead_target: None,
             driver_gate: None,
             threads: &mut self.threads,
@@ -144,8 +135,6 @@ impl Host {
                 Ok(Some(TurnEvent::Finished {
                     thread_id: id,
                     turn_id,
-                    reply: _,
-                    lead_request_id: _,
                 })) => {
                     if let Some(session) = self.threads.get_mut(&id)
                         && session.active_turn_id.as_deref() == Some(turn_id.as_str())
@@ -1895,8 +1884,7 @@ async fn sleep_hardening_cold_lead_prompt_failure_rolls_back_without_fabricating
             .deliver_to_lead(&crate::lead::LeadEnvelope {
                 project_key: "proj".into(),
                 from_thread_id: "thread-caller".into(),
-                text: "please merge".into(),
-                request_id: None,
+                message: "please merge".into(),
             })
             .await
             .expect_err("a closed lead driver must fail the delivery")
@@ -1946,6 +1934,89 @@ async fn sleep_hardening_cold_lead_prompt_failure_rolls_back_without_fabricating
     );
 }
 
+/// `deliver_to_lead` 的热路径必须**非阻塞**：组长那一轮还在跑、`prompt_tx`
+/// 已经满到容量时,投递要立刻丢弃并返回,而不是 `await` 一个暂时没人消费的队列。
+///
+/// 这条不是性能优化,是隔离性要求:热路径跑在主循环的 `select!` 分支里,
+/// 在那里 await 一个满队列会把**整个宿主**(所有会话的 RPC、所有驱动 tick、
+/// 审批响应、看板唤醒)一起钉住,直到组长那一轮结束。丢弃一条留言的代价远小于
+/// 冻住所有会话。
+///
+/// 夹具只摆队列,不拉 provider:把该会话的 `prompt_tx` 换成一个容量 8、接收端
+/// 持有但**从不消费**的通道,先填满 8 条,再在 200ms 预算内调 `deliver_to_lead`。
+/// 旧的 `send().await` 会一直等下去,于是这条用例超时失败;`try_send` 立刻命中
+/// `Full` 分支并返回 `Ok`。
+#[tokio::test(flavor = "multi_thread")]
+async fn deliver_to_lead_does_not_block_when_queue_is_full() {
+    let mut host = Host::new();
+    let workdir = host.workdir.clone();
+    let workdir_str = workdir.to_string_lossy().to_string();
+
+    // 先走真实装配造出一个会话:store / status / 其它字段都与生产同形。
+    let thread_id = {
+        let mut launcher = host.launcher(&build_test_agent);
+        launch_via_driver(
+            &mut launcher,
+            &workdir_str,
+            "lead",
+            "objective",
+            (None, None),
+        )
+        .await
+        .expect("the session must start")
+    };
+    // 收尾首轮,免得后面的投递撞上「已有活跃轮」的无关分支。
+    let _ = host.settle_turn(&thread_id, Duration::from_secs(30)).await;
+    *host.threads[&thread_id].status.lock().unwrap() = ThreadStatus::Idle;
+
+    // 换成一个**满的、没人消费的**队列。`_gagged_rx` 必须活着:接收端一旦 drop,
+    // `try_send` 会命中 `Closed` 而不是 `Full`,测的就不是这条分支了。
+    let (full_tx, _gagged_rx) = mpsc::channel::<TurnPrompt>(8);
+    for n in 0..8 {
+        full_tx
+            .send(TurnPrompt {
+                turn_id: format!("filler-{n}"),
+                prompt: "filler".into(),
+                activate: None,
+                attachments: Vec::new(),
+                image_blocks: Vec::new(),
+                image_refs: Vec::new(),
+                display_text: "filler".into(),
+            })
+            .await
+            .expect("the queue has room for exactly eight");
+    }
+    host.threads.get_mut(&thread_id).unwrap().prompt_tx = full_tx;
+
+    let delivered = {
+        let mut launcher = host.launcher(&build_test_agent);
+        launcher.lead_target = Some(LeadTarget {
+            cwd: workdir_str.clone(),
+            thread_id: thread_id.clone(),
+        });
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            launcher.deliver_to_lead(&crate::lead::LeadEnvelope {
+                project_key: "proj".into(),
+                from_thread_id: "thread-caller".into(),
+                message: "are you there".into(),
+            }),
+        )
+        .await
+        .expect("a full lead queue must not block the host loop")
+    };
+    assert_eq!(
+        delivered.expect("a full queue drops the message but still succeeds"),
+        thread_id,
+        "dropping on a full queue is a delivered-to-the-lead outcome, not an error"
+    );
+    // 队列里仍是那 8 条填充消息:被丢掉的投递没有偷偷替换掉别人的位置。
+    assert!(
+        host.threads[&thread_id].active_turn_id.is_none(),
+        "a dropped delivery must not fabricate a turn"
+    );
+}
+
 /// T6：warm（已存在会话的追问）是非回归保护。
 ///
 /// warm 分支没有 prepared、不走 hook；它失败时**必须**保持原有 turn 的占位与
@@ -1986,8 +2057,7 @@ async fn sleep_hardening_warm_append_failure_leaves_the_live_turn_alone() {
             .deliver_to_lead(&crate::lead::LeadEnvelope {
                 project_key: "proj".into(),
                 from_thread_id: "thread-caller".into(),
-                text: "more work".into(),
-                request_id: None,
+                message: "more work".into(),
             })
             .await
             .expect_err("a closed warm lead driver must fail the delivery")

@@ -31,11 +31,10 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 // `serve()` 的签名与函数体用到的其余名字仍由 `server.rs` 提供。
 use crate::server::{
     BuiltAgent, ChildrenWatch, ClientInitialized, ClientScopes, DRIVER_TICK, EVICT_IDLE_AFTER,
-    LEAD_LOOP_SENDER, LEAD_TICK, POWER_TICK, ProcessWatch, RuntimeAttachments, ServeLauncher,
-    SyncAction, TraceWatch, TurnEvent, attached_runtimes, decision_label, driver_tick,
-    err_response, evict_idle_runtimes, lead_tick_once, ok_response, parse_resume_hints,
-    plan_sync_lazy, resolve_lead_target, route_client_response, settle_pending_lead_replies,
-    store_lookup, take_changed_digests, write_notification, write_response,
+    POWER_TICK, ProcessWatch, RuntimeAttachments, ServeLauncher, SyncAction, TraceWatch, TurnEvent,
+    attached_runtimes, decision_label, driver_tick, err_response, evict_idle_runtimes, ok_response,
+    parse_resume_hints, plan_sync_lazy, resolve_lead_target, route_client_response, store_lookup,
+    write_notification, write_response,
 };
 use crate::thread_store::ThreadMeta;
 pub(crate) mod scoped;
@@ -150,22 +149,16 @@ where
         watchman_uninstall,
         watchman_home,
         lead_inbox,
-        lead_replies,
-        lead_control,
-        lead_control_replies,
         // 活跃父来源表:注入优先(测试可观察),否则本函数自建。
         live_side_parents,
         // 旁支桥接:注入优先(测试),否则本函数自建(生产)。
         side_bridge,
-        // 结论由装配方算好：生产走 `from_process_environment`，测试直接给值。
-        // `serve()` 不再解析——它看得到的 `build_kind()` 是进程级的，测试里恒为
-        // `release`，在那儿解析会让注入永远失效。
-        lead_agent_enabled,
         // 进程级运行期设置绑定:只给本项目自己起的 daemon 的 worker 工厂用
         // (见 `attach_cwd_runtime`)。`None` = 历史静态行为。
         live_settings,
-        // 旁问开关。与 `lead_agent_enabled` 的差别只在形状：这是每请求重读的
-        // 闭包，因为用户会在运行中拨它（spec §3.2）。
+        // 组长与旁问开关。两者都是每请求重读的闭包：用户会在运行中拨它们
+        // （spec §4.5 / §3.2），装配快照会让「关掉」在已运行的宿主上失效。
+        lead_gate,
         side_gate,
         // 看板开关。同形状、同理由：用户拨完之后不该要求重启 sidecar。
         kanban_gate,
@@ -303,11 +296,6 @@ where
     // 请求等一轮 tick。
     let mut driver_ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + DRIVER_TICK, DRIVER_TICK);
-    // 组长后台循环的兜底 tick:30s 一次,与看板同款「首个 tick 推到门限之后」
-    // ——否则启动瞬间就会先跑一轮组长扫描,把第一个请求排在一整轮(可能落盘的)
-    // 组长 I/O 之后。低频是刻意的:唤醒组长要真花钱(见 `LEAD_TICK`)。
-    let mut lead_ticker =
-        tokio::time::interval_at(tokio::time::Instant::now() + LEAD_TICK, LEAD_TICK);
     // 设置变化的唤醒端：本地保存与观察到的外部改动都会推进它。用它把电源三参数
     // 的生效点从「下一拍 tick」提前到「变化到达」，否则用户把保活关掉后机器仍会
     // 被按住最多一个 `POWER_TICK`。
@@ -318,10 +306,6 @@ where
     // 真正的探测与断言在线程里（`power_guard`），这里不碰任何 I/O，
     // 所以用 `interval` 而不是 `interval_at`——立刻跑一次也无害。
     let mut power_ticker = tokio::time::interval(POWER_TICK);
-    // 上次**已投递**的 digest 文本(键 = project_key)。审批期的重复 tick 会给出
-    // 一模一样的文本,靠它压掉(见 `take_changed_digests`)。纯内存、不落盘:
-    // 重启后重投一次是可接受的代价,比多一个索引文件简单得多。
-    let mut lead_digest_latch: HashMap<String, String> = HashMap::new();
 
     // 主题变化 → ui/settings/updated(全局一条流,与 thread 无关)。经 hub 广播:
     // stdio 的 `local` 与任意 ws 设备都能收到并切 `data-theme`。
@@ -368,17 +352,6 @@ where
     // 到 `tokio::spawn` 需要 `'static` 或共享可变状态,两者都会拆掉「一个主循环
     // 串行拥有 threads」这条前提(与通用会话驱动器同一约束)。
     let mut lead_rx = lead_inbox.subscribe();
-    // 组长写通道的消费端。与 `lead_rx` 同一理由:订阅要在投递之前建立,
-    // 且消费必须留在本循环的 `select!`(`threads` 是本函数独占的 `&mut`)。
-    let mut lead_control_rx = lead_control.subscribe();
-    // 「哪条阻塞请求正等着哪个组长的本轮结束」。key 是组长 thread id、value 是
-    // 待回填的 `request_id` 队列:同一个组长可能同时被多个会话阻塞等待(它自己
-    // 串行跑 turn,但投递可以叠队),所以是一对多而非一对一。
-    //
-    // 在主循环本地而非 `LeadReplies` 内部记账:登记表只认 `request_id`,不知道
-    // 「谁在等哪一轮」;把「等哪一轮」也塞进它,就会让一个纯登记表长出路由知识。
-    // 与 `threads` 同属主循环局部量,同样串行访问,故无需加锁。
-    let mut pending_lead_replies: HashMap<String, Vec<String>> = HashMap::new();
 
     // 电源三参数的唯一来源。三个值必须来自**同一份**设置快照：拆成三次读取时，
     // 主循环可能读到「新开关 + 旧宽限」，那一拍策略输入从未真实存在过。live 宿主
@@ -689,13 +662,9 @@ where
                             view_frames: &view_frames,
                             skills_home: &skills_home,
                             lead_inbox: &lead_inbox,
-                            lead_replies: &lead_replies,
-                            lead_control: &lead_control,
-                            lead_control_replies: &lead_control_replies,
-                            lead_agent_enabled,
+                            lead_gate: &lead_gate,
                             side_gate: &side_gate,
                             kanban_gate: &kanban_gate,
-                            pending_lead_replies: &mut pending_lead_replies,
                             remote_dir: &remote_dir,
                             relay_url: relay_url.as_deref(),
                             live_side_parents: Some(&live_parents),
@@ -932,21 +901,11 @@ where
                 }
             }
             ev = turn_rx.recv() => {
-                if let Some(TurnEvent::Finished { thread_id, turn_id, reply, lead_request_id }) = ev {
+                if let Some(TurnEvent::Finished { thread_id, turn_id }) = ev {
                     // `complete_session_turn_async` 而不是只清占位：发 `finished_event`
                     // 的站点里有一半是 driver 中途放弃本轮（写帧失败/断连/清理失败），
                     // 它们不经过 `persist_and_finish_turn`，状态不会被置回 Idle。
                     complete_session_turn_async(&mut threads, &hub, &thread_id, &turn_id).await;
-                    // 组长那轮跑完 = 阻塞等待方的收口时刻。只回填**这一轮**替其跑
-                    // 的那个 request_id(身份随事件带上来);这一轮若与任何等待方
-                    // 无关(用户直接对组长说话),则谁都不回填。
-                    settle_pending_lead_replies(
-                        &thread_id,
-                        lead_request_id,
-                        reply,
-                        &mut pending_lead_replies,
-                        &lead_replies,
-                    );
                 }
             }
             // 旁支任务只在该集合被 poll 时推进(它持有 spawn 出去的 future)。
@@ -1000,10 +959,7 @@ where
                     &build_agent,
                     live_settings.as_ref(),
                     &lead_inbox,
-                    &lead_replies,
-                    &lead_control,
-                    &lead_control_replies,
-                    lead_agent_enabled,
+                    &lead_gate,
                     Some(&live_parents),
                     Some(&live_sessions),
                 )
@@ -1028,79 +984,22 @@ where
                     );
                 }
             }
-            _ = lead_ticker.tick() => {
-                // 关掉组长时这一臂整体空转:底下要算 digest、要投递、要起 turn,
-                // 全是为组长存在的。**continue 而不是 return**——主循环还得
-                // 继续服务其它 RPC。
-                if !lead_agent_enabled {
-                    continue;
-                }
-                // 组长后台循环的兜底轮,照看板 tick 内联跑:启动一轮要拿
-                // `&mut threads`(投递走 `deliver_to_lead`),而 `threads` 是主循环
-                // 独占的局部量,`tokio::spawn` 会拆掉这条前提(spec §6.1)。
-                //
-                // 「算」与「投」分两步:`lead_tick_once` 只读 `threads` 并返回 owned
-                // 的投递清单,返回时借用已归还,下面才借 `&mut`。投递失败不中断本轮,
-                // 更不能影响主循环处理其它请求。
-                //
-                // 再经 `take_changed_digests` 压掉与上次已投递文本相同的项:
-                // 审批期里状态没变的每个 30s tick 都会算出**一模一样**的 digest,
-                // 不过这一层就会把一次审批变成最多 10 个完整 LLM turn。
-                for delivery in
-                    take_changed_digests(lead_tick_once(&mut threads), &mut lead_digest_latch)
-                {
-                    let envelope = crate::lead::LeadEnvelope {
-                        project_key: delivery.project_key,
-                        from_thread_id: LEAD_LOOP_SENDER.to_string(),
-                        text: delivery.text,
-                        // 后台 digest 是**单向**的:没有请求方在等它的回复。
-                        // `None` 也让 `deliver_to_lead` 构造的 `TurnPrompt` 天然
-                        // 带上 `lead_request_id: None`,不会误挂进阻塞回填表。
-                        request_id: None,
-                    };
-                    let mut launcher = ServeLauncher {
-                        threads: &mut threads,
-                        pending_activation: &mut pending_activation,
-                        process_watches: &mut process_watches,
-                        children_watches: &mut children_watches,
-                        uploads: &mut uploads,
-                        runtimes: &runtimes,
-                        thread_roots: &thread_roots,
-                        models_path: &models_path,
-                        live_settings: live_settings.as_ref(),
-                        lead_agent_enabled,
-                        cfg: &cfg,
-                        hub: &hub,
-                        turn_tx: &turn_tx,
-                        pending: &pending,
-                        permission_timeout,
-                        perm_seq: &perm_seq,
-                        theme: &theme,
-                        git_diff: &git_diff_handle,
-                        workspaces: &workspaces,
-                        live_side_parents: Some(&live_parents),
-                        live_sessions: Some(&live_sessions),
-                        build_agent: &build_agent,
-                        lead_inbox: &lead_inbox,
-                        lead_replies: &lead_replies,
-                        lead_control: &lead_control,
-                        lead_control_replies: &lead_control_replies,
-                        lead_target: Some(delivery.lead),
-                        // 组长路径（投递 / 写指令）：不绑插件、不设准入闸门、不落绑定。
-                        driver_gate: None,
-                        #[cfg(test)]
-                        before_prompt_send: None,
-                    };
-                    if let Err(error) = launcher.deliver_to_lead(&envelope).await {
-                        eprintln!("[app-server] lead background delivery failed: {error}");
-                    }
-                }
-            }
             envelope = lead_rx.recv() => {
                 let Ok(envelope) = envelope else { continue };
+                // 实时门控(spec §4.5):开关在运行期关闭后,已打开的旧普通会话若再调用
+                // `ask_lead`,主循环不再懒建组长也不再投递,避免绕过关闭语义。
+                if !crate::lead_gate::is_lead_agent_enabled(Some(&lead_gate)) {
+                    continue;
+                }
                 // 按 project_key 找到该项目的组长。找不到就跳过并记日志:
                 // 一条投递失效不该影响主循环处理其它请求。
-                let target = match resolve_lead_target(&envelope.project_key) {
+                // 懒建时写下这份配置的默认基线：不写的话，新组长在下一次激活
+                // 时会被当成「历史无证据」而退回只读。
+                let baseline = crate::session_sandbox::SandboxBaseline::from_parts(
+                    cfg.sandbox,
+                    cfg.sandbox_promotable,
+                );
+                let target = match resolve_lead_target(&envelope.project_key, Some(baseline)) {
                     Ok(target) => target,
                     Err(error) => {
                         eprintln!(
@@ -1110,17 +1009,6 @@ where
                         continue;
                     }
                 };
-                // 记账必须在投递**之前**:组长那轮可能在 `deliver_to_lead` 返回前
-                // 就跑完并发出 Finished(空会话 + 快 provider 是常态),那时若还没
-                // 记下 request_id,这枚完成事件就会被当成「无人等待」丢掉,等待方
-                // 只能干等到超时。投递失败时再回滚(见下方 `Err` 分支)。
-                let lead_thread_id = target.thread_id.clone();
-                if let Some(request_id) = &envelope.request_id {
-                    pending_lead_replies
-                        .entry(lead_thread_id.clone())
-                        .or_default()
-                        .push(request_id.clone());
-                }
                 let mut launcher = ServeLauncher {
                     threads: &mut threads,
                     pending_activation: &mut pending_activation,
@@ -1131,7 +1019,7 @@ where
                     thread_roots: &thread_roots,
                     models_path: &models_path,
                     live_settings: live_settings.as_ref(),
-                    lead_agent_enabled,
+                    lead_gate: &lead_gate,
                     cfg: &cfg,
                     hub: &hub,
                     turn_tx: &turn_tx,
@@ -1145,73 +1033,15 @@ where
                     live_sessions: Some(&live_sessions),
                     build_agent: &build_agent,
                     lead_inbox: &lead_inbox,
-                    lead_replies: &lead_replies,
-                    lead_control: &lead_control,
-                    lead_control_replies: &lead_control_replies,
                     lead_target: Some(target),
-                    // 组长路径（投递 / 写指令）：不绑插件、不设准入闸门、不落绑定。
+                    // 组长路径：不绑插件、不设准入闸门、不落绑定。
                     driver_gate: None,
                     #[cfg(test)]
                     before_prompt_send: None,
                 };
                 if let Err(error) = launcher.deliver_to_lead(&envelope).await {
                     eprintln!("[app-server] lead delivery failed: {error}");
-                    // 回滚上面那条预付的记账:这条投递没有产生任何一轮,等待方
-                    // 已从工具那里拿到错误,再留一条待回填只会在下一轮投递时
-                    // 张冠李戴(把下一次的回复回填给这一次的 request_id)。
-                    // 摘的是**这一条** id(而非队尾):与收口路径同一口径,不依赖
-                    // 「刚 push 的一定在末尾」这条隐含前提。
-                    if let Some(request_id) = &envelope.request_id
-                        && let Some(ids) = pending_lead_replies.get_mut(&lead_thread_id) {
-                        ids.retain(|id| id != request_id);
-                        if ids.is_empty() {
-                            pending_lead_replies.remove(&lead_thread_id);
-                        }
-                    }
                 }
-            }
-            cmd = lead_control_rx.recv() => {
-                let Ok(cmd) = cmd else { continue };
-                // 照着 `lead_rx` 分支的形状构造 launcher（每个分支都得自带一份，
-                // 因为 `threads` 是 `&mut`，不能跨分支共享）。
-                let mut launcher = ServeLauncher {
-                    threads: &mut threads,
-                    pending_activation: &mut pending_activation,
-                    process_watches: &mut process_watches,
-                    children_watches: &mut children_watches,
-                    uploads: &mut uploads,
-                    runtimes: &runtimes,
-                    thread_roots: &thread_roots,
-                    models_path: &models_path,
-                    live_settings: live_settings.as_ref(),
-                    lead_agent_enabled,
-                    cfg: &cfg,
-                    hub: &hub,
-                    turn_tx: &turn_tx,
-                    pending: &pending,
-                    permission_timeout,
-                    perm_seq: &perm_seq,
-                    theme: &theme,
-                    git_diff: &git_diff_handle,
-                    workspaces: &workspaces,
-                    live_side_parents: Some(&live_parents),
-                    live_sessions: Some(&live_sessions),
-                    build_agent: &build_agent,
-                    lead_inbox: &lead_inbox,
-                    lead_replies: &lead_replies,
-                    lead_control: &lead_control,
-                    lead_control_replies: &lead_control_replies,
-                    // 写指令不投递给组长，故没有 lead target。
-                    lead_target: None,
-                    // 组长路径（投递 / 写指令）：不绑插件、不设准入闸门、不落绑定。
-                    driver_gate: None,
-                    #[cfg(test)]
-                    before_prompt_send: None,
-                };
-                let request_id = cmd.request_id.clone();
-                let outcome = launcher.apply_lead_control(cmd).await;
-                // 回填结果：工具侧按 request_id 收口。无人等待（已超时）是安全的。
-                lead_control_replies.resolve(&request_id, outcome);
             }
         }
     }

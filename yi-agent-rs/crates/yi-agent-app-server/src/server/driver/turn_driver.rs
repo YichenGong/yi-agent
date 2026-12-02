@@ -204,7 +204,6 @@ pub(crate) async fn run_thread_driver(
             image_blocks,
             image_refs,
             display_text,
-            lead_request_id,
         }) = turn_prompt
         else {
             break; // prompt_rx 关闭:driver 收尾退出
@@ -233,9 +232,7 @@ pub(crate) async fn run_thread_driver(
                 )
                 .await;
                 let _ = update_status(&hub, &status, &thread_id, ThreadStatus::Idle).await;
-                let _ = turn_tx
-                    .send(finished_event(&thread_id, &turn_id, None, lead_request_id))
-                    .await;
+                let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
                 continue;
             }
         }
@@ -571,7 +568,6 @@ pub(crate) async fn run_thread_driver(
                     Some(&user_prompt),
                     &user_attachments,
                     &user_image_refs,
-                    lead_request_id,
                     &agent,
                     std::mem::take(&mut completed_items),
                     last_usage.take(),
@@ -639,7 +635,7 @@ pub(crate) async fn run_thread_driver(
                                     tracing::error!("failed to serialize reverse request: {e}");
                                     pending.lock().await.remove(&perm_id);
                                     // 序列化失败即放弃本轮:无回复可回填。
-                                    let _ = turn_tx.send(finished_event(&thread_id, &turn_id, None, None)).await;
+                                    let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
                                     // 本轮就此结束：turn-start 写的 checkpoint 必须清掉，
                                     // 否则盘上留一条已结束 turn 的残留，重启后 resume 会
                                     // 把最后这一轮误标为 interrupted。与其它 clear 站点同款：
@@ -678,7 +674,7 @@ pub(crate) async fn run_thread_driver(
                                 // 发起客户端已断开:与旧语义一致(写失败即收尾)。
                                 pending.lock().await.remove(&perm_id);
                                 // 客户端断连即放弃本轮:无回复可回填。
-                                let _ = turn_tx.send(finished_event(&thread_id, &turn_id, None, None)).await;
+                                let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
                                 // 本轮就此结束（客户端断连，不是崩溃）：清掉 checkpoint，
                                 // 否则重启后会把这一轮误报为 interrupted。与其它站点同款。
                                 if let Err(e) = store.clear_partial(&thread_id) {
@@ -809,7 +805,7 @@ pub(crate) async fn run_thread_driver(
                                         // 客户端可能已断开;先上报 Finished,
                                         // 避免 active_turn_id 永久卡住。
                                         // 写帧失败即放弃本轮:无回复可回填。
-                                        let _ = turn_tx.send(finished_event(&thread_id, &turn_id, None, None)).await;
+                                        let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
                                         // 本轮就此结束（写失败，不是崩溃）：清掉 checkpoint，
                                         // 否则重启后会把这一轮误报为 interrupted。与其它站点同款。
                                         if let Err(e) = store.clear_partial(&thread_id) {
@@ -881,7 +877,7 @@ pub(crate) async fn run_thread_driver(
                     if write_notification(&hub, &notification).await.is_err() {
                         // 写帧失败即放弃本轮：与其它写失败站点同款。
                         let _ = turn_tx
-                            .send(finished_event(&thread_id, &turn_id, None, None))
+                            .send(finished_event(&thread_id, &turn_id))
                             .await;
                         if let Err(e) = store.clear_partial(&thread_id) {
                             eprintln!(
@@ -981,7 +977,6 @@ pub(crate) async fn run_thread_driver(
             Some(&user_prompt),
             &user_attachments,
             &user_image_refs,
-            lead_request_id.clone(),
             &agent,
             std::mem::take(&mut completed_items),
             last_usage.take(),

@@ -17,6 +17,8 @@ const PATTERN_TOOLS = new Set(["grep", "glob"]);
 const URL_TOOLS = new Set(["web_fetch"]);
 
 const WEB_SEARCH = "web_search";
+/** 单向汇报工具：普通会话把进度写给本项目组长。 */
+const ASK_LEAD = "ask_lead";
 const MAX_COLUMNS = 80;
 
 function pick(input: unknown, key: string): string | null {
@@ -41,5 +43,9 @@ export function toolCallSummary(name: string, input: unknown): string | null {
   else if (PATTERN_TOOLS.has(name)) raw = pick(input, "pattern");
   else if (URL_TOOLS.has(name)) raw = pick(input, "url");
   else if (name === WEB_SEARCH) raw = pick(input, "query");
+  else if (name === ASK_LEAD) {
+    const message = pick(input, "message");
+    raw = message === null ? null : `向组长留言：${message}`;
+  }
   return raw === null ? null : truncate(raw);
 }

@@ -203,7 +203,11 @@ where
             with_session_extra_roots(extra_roots.clone(), || {
                 with_session_reasoning_effort(loaded.meta.reasoning_effort.clone(), || {
                     with_session_preserve_thinking(loaded.meta.preserve_thinking, || {
-                        (self.build_agent)(Some(session), Path::new(&cwd), mode)
+                        crate::server::with_session_is_lead(
+                            crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate))
+                                && crate::thread_store::is_lead_meta(&loaded.meta),
+                            || (self.build_agent)(Some(session), Path::new(&cwd), mode),
+                        )
                     })
                 })
             })
@@ -223,7 +227,7 @@ where
         // restores a conversation that is not in `threads` yet, so there is no
         // live controller to consult: the persisted baseline is the evidence,
         // and a pre-baseline meta with real history falls back to read-only.
-        let resolved_baseline = crate::session_sandbox::resolve_activation_baseline(
+        let resolved_baseline = crate::session_sandbox::resolve_activation_baseline_for_role(
             loaded.meta.sandbox_baseline,
             None,
             None,
@@ -232,6 +236,7 @@ where
                 self.cfg.sandbox_promotable,
             ),
             has_history,
+            crate::thread_store::is_lead_meta(&loaded.meta),
         );
         if let Some(warning) = resolved_baseline.warning {
             tracing::warn!(
@@ -260,14 +265,12 @@ where
             self.git_diff,
             extra_roots.clone(),
             self.lead_inbox,
-            self.lead_replies,
-            self.lead_control,
-            self.lead_control_replies,
             // resume 路径:meta 已在盘上,起点取已落盘的 `anchor_sha`。旧会话没有
             // 该字段时是 `None`——「无起点」,不回填(与 RPC resume 同一口径)。
             loaded.meta.anchor_sha.clone(),
-            Some(self.lead_agent_enabled),
+            Some(self.lead_gate),
             env.clone(),
+            self.workspaces,
             self.live_settings,
             sandbox_baseline,
             built,

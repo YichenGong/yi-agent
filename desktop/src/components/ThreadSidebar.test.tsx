@@ -1442,81 +1442,67 @@ describe("ThreadSidebar linked folders", () => {
   });
 });
 
-describe("ThreadSidebar lead entry", () => {
-  it("renders the lead entry above the pinned section, and not twice", () => {
-    const lead: ThreadSummary = { ...thread("lead-1", "组长", "/p"), role: "lead" };
-    const pinned: ThreadSummary = pinnedThread("pin-1", "pinned");
+describe("ThreadSidebar per-project lead row", () => {
+  /// 两个项目各自带一条 `role: "lead"` 与普通会话。旧实现只认全列表里最早的一条，
+  /// 于是第二个项目的组长永远不显示——这正是本 reshape 要修的产品缺陷。
+  const twoLeadGroups: WorkspaceGroup[] = [
+    {
+      workspace: "/work/projA",
+      exists: true,
+      threads: [
+        { ...thread("a-1", "a-normal", "/work/projA"), updated_at: 30 },
+        { ...thread("a-lead", "A 组长", "/work/projA"), role: "lead", created_at: 5 },
+      ],
+    },
+    {
+      workspace: "/work/projB",
+      exists: true,
+      threads: [
+        { ...thread("b-1", "b-normal", "/work/projB"), updated_at: 20 },
+        { ...thread("b-lead", "B 组长", "/work/projB"), role: "lead", created_at: 7 },
+      ],
+    },
+  ];
+
+  it("renders one lead row at top of each project group when leadAgentEnabled is true", () => {
     const { container } = renderSidebar({
-      groups: [{ workspace: "/p", exists: true, threads: [lead] }],
-      pinned: [pinned],
-    });
-
-    const leadRow = container.querySelector<HTMLElement>("[data-lead-row]")!;
-    expect(leadRow).not.toBeNull();
-    const leadTitle = screen.getByText("组长");
-    const pinnedTitle = screen.getByText("pinned");
-    // 组长条目必须排在 Pinned 分区**之前**：它在列表顶部的固定分区里。
-    expect(
-      leadTitle.compareDocumentPosition(pinnedTitle) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    // 组长只出现一次：它由专属条目渲染，不再作为普通分组行重复一遍。
-    expect(container.querySelectorAll("[data-group-row]")).toHaveLength(0);
-  });
-
-  it("renders a lead avatar on the lead row", () => {
-    const lead: ThreadSummary = { ...thread("lead-1", "组长", "/p"), role: "lead" };
-    const { container } = renderSidebar({
-      groups: [{ workspace: "/p", exists: true, threads: [lead] }],
-    });
-
-    // 断言存在性（querySelector）而非样式：头像的具体配色属于呈现细节，不是契约。
-    const avatar = container.querySelector("[data-lead-row] [data-lead-avatar]");
-    expect(avatar).not.toBeNull();
-    // 头像在组长行左侧、标题之前。
-    const title = screen.getByText("组长");
-    expect(
-      avatar!.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-  });
-
-  it("does not render a lead avatar on a normal thread row", () => {
-    const { container } = renderSidebar();
-    expect(container.querySelector("[data-lead-avatar]")).toBeNull();
-  });
-
-  it("hides the lead row when the flag is off but keeps the thread selectable", () => {
-    const lead: ThreadSummary = { ...thread("lead-1", "组长", "/p"), role: "lead" };
-    const { container } = renderSidebar({
-      groups: [{ workspace: "/p", exists: true, threads: [lead] }],
-      leadAgentEnabled: false,
-    });
-
-    // 组长行没了。
-    expect(container.querySelector("[data-lead-row]")).toBeNull();
-    // 但那条会话**不能**跟着消失：`leadId` 也用来从普通分组里剔除组长，
-    // 只藏不剔会让它在两处都不显示（用户视角是"会话丢了"）。
-    const row = container.querySelector('[data-thread-row="lead-1"]');
-    expect(row).not.toBeNull();
-    expect(row!.hasAttribute("data-lead-row")).toBe(false);
-  });
-
-  it("shows the lead row when the flag is on", () => {
-    const lead: ThreadSummary = { ...thread("lead-1", "组长", "/p"), role: "lead" };
-    const { container } = renderSidebar({
-      groups: [{ workspace: "/p", exists: true, threads: [lead] }],
+      groups: twoLeadGroups,
       leadAgentEnabled: true,
     });
-    expect(container.querySelector("[data-lead-row]")).not.toBeNull();
+    const leadRows = Array.from(container.querySelectorAll<HTMLElement>("[data-lead-row]"));
+    expect(leadRows.map((r) => r.getAttribute("data-thread-row"))).toEqual([
+      "a-lead",
+      "b-lead",
+    ]);
+    // 每个组长行都带头像。
+    for (const row of leadRows) {
+      expect(row.querySelector("[data-lead-avatar]")).not.toBeNull();
+      // 组长是项目级固定入口：置顶/删除对它没有意义。
+      expect(row.querySelector('button[aria-label="Pin thread"]')).toBeNull();
+      expect(row.querySelector('button[aria-label="Delete thread"]')).toBeNull();
+    }
+    // 组内第一位就是组长（组头之后的第一条会话行）。
+    const aGroup = container.querySelector<HTMLElement>('[data-ws-header="/work/projA"]')!
+      .parentElement!;
+    const firstRow = aGroup.querySelector<HTMLElement>("[data-thread-row]")!;
+    expect(firstRow.getAttribute("data-thread-row")).toBe("a-lead");
   });
 
-  it("defaults to showing the lead row when the prop is omitted", () => {
-    // 缺省必须是 true：这个组件的其它调用点与既有测试都不传这个 prop，
-    // 缺省成 false 会让它们全部少一行。
-    const lead: ThreadSummary = { ...thread("lead-1", "组长", "/p"), role: "lead" };
+  it("does not show empty search message when only a lead matches search", () => {
     const { container } = renderSidebar({
-      groups: [{ workspace: "/p", exists: true, threads: [lead] }],
+      groups: twoLeadGroups,
+      leadAgentEnabled: true,
     });
-    expect(container.querySelector("[data-lead-row]")).not.toBeNull();
+    fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "组长" } });
+    expect(screen.queryByText("无匹配会话")).toBeNull();
+    expect(container.querySelectorAll("[data-lead-row]").length).toBe(2);
+  });
+
+  it("defaults leadAgentEnabled to false so the lead renders as a normal row", () => {
+    const { container } = renderSidebar({ groups: twoLeadGroups });
+    expect(container.querySelector("[data-lead-row]")).toBeNull();
+    // 数据不删：仍作为普通行可见。
+    expect(container.querySelector('[data-thread-row="a-lead"]')).not.toBeNull();
   });
 });
 
@@ -1614,7 +1600,7 @@ describe("会话分组框", () => {
       },
     ];
     const onSelect = vi.fn();
-    const { container } = renderSidebar({ groups: g, onSelect });
+    const { container } = renderSidebar({ groups: g, onSelect, leadAgentEnabled: true });
     fireEvent.click(container.querySelector("[data-lead-row]")!, { metaKey: true, detail: 1 });
     fireEvent.click(screen.getByText("B"), { metaKey: true, detail: 2 });
     fireEvent.click(screen.getByText("C"), { metaKey: true, detail: 3 });
@@ -2512,7 +2498,7 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
     expect(container.querySelector("[data-rename-input]")).toBeNull();
   });
 
-  it("组长行与未知 threadId 收到 revealRequest 时不报错、不误展开无关折叠目录", () => {
+  it("组长行的 revealRequest 走常规组内展开路径，未知 threadId 静默跳过", () => {
     const leadGroups: WorkspaceGroup[] = [
       {
         workspace: "/work/projA",
@@ -2523,29 +2509,39 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
         ],
       },
     ];
-    const { container, rerender } = renderSidebar({ groups: leadGroups, currentId: null });
+    const { container, rerender } = renderSidebar({
+      groups: leadGroups,
+      currentId: null,
+      leadAgentEnabled: true,
+    });
     fireEvent.click(container.querySelector('[aria-label="Collapse"]')!);
     expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+    expect(container.querySelector("[data-lead-row]")).toBeNull();
 
-    // 组长行常显在顶部，不应展开被收起的 projA 目录。
+    // 组长已归位到组内第一行：揭示它必须展开它所在的项目组（旧实现里组长
+    // 常显在列表顶部，有专门的早退分支；那条分支连同「全局唯一组长」一起删了）。
     rerender(
       <ThreadSidebar
         {...sidebarProps({
           groups: leadGroups,
           currentId: "lead-1",
+          leadAgentEnabled: true,
           revealRequest: reveal("lead-1", 1),
         })}
       />,
     );
-    expect(container.querySelector('[data-lead-row]')).not.toBeNull();
-    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
+    expect(container.querySelector("[data-lead-row]")).not.toBeNull();
+    expect(container.querySelector('[data-thread-row="1"]')).not.toBeNull();
 
     // 未知 threadId 静默跳过，同样不展开无关目录。
+    fireEvent.click(container.querySelector('[aria-label="Collapse"]')!);
+    expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
     rerender(
       <ThreadSidebar
         {...sidebarProps({
           groups: leadGroups,
           currentId: "lead-1",
+          leadAgentEnabled: true,
           revealRequest: reveal("missing-id", 2),
         })}
       />,

@@ -375,10 +375,6 @@ export default function App() {
    * 宿主接缝的 `Promise.reject`）。只闭合 ref，空依赖即稳定。
    */
   const rpc = useCallback(() => clientRef.current, []);
-  // 首屏是否为「缺组长的项目目录」补建过组长。组长是项目级固定入口，一个进程
-  // 只补一次即可：服务端创建幂等，且补过之后该目录的分组里就有组长条目了。
-  // 用 ref 而非 state：它不参与渲染，且需要跨多次握手/重连保持「已补过」。
-  const leadEnsured = useRef(false);
   // Threads whose history has already been replayed (resumed) this session;
   // switching back to them must not replay again.
   const warm = useRef(new Set<string>());
@@ -2999,11 +2995,9 @@ export default function App() {
       setListSynced: updateListSynced,
     });
     const handshake = createHandshakeRecovery({
-      activeSlotRef,
       clientRef,
       registryRef,
       syncPlanRef,
-      leadEnsured,
       sess,
       prefs,
       store,

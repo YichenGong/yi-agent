@@ -25,7 +25,6 @@ import { resolveSidebarPressTarget } from "../lib/sidebarPress";
 import { formatRelativeTime, RELATIVE_TIME_UNKNOWN } from "../lib/relativeTime";
 import { filterThreadTree } from "../lib/threadSearch";
 import { Popover } from "../ui/Popover";
-import { findLeadThread } from "../lib/leadThread";
 import { LeadAvatar } from "./LeadAvatar";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
 
@@ -149,6 +148,22 @@ function ActiveSessionCount({ count, stale = false }: { count: number; stale?: b
   );
 }
 
+/**
+ * 本项目组的组长：`role === "lead"` 且 `created_at` 最早的那条。
+ *
+ * 与服务端 `ThreadStore::find_lead` 同一条规则（多选一取最早），但**作用域是单个
+ * 项目组**：每个项目有自己的组长，全局只认一条会让其余项目的组长消失。
+ * 未知 `role` 一律忽略——将来新增的 role 不该悄悄抢占组内第一行。
+ */
+function groupLeadId(threads: ThreadSummary[]): string | null {
+  let best: ThreadSummary | null = null;
+  for (const thread of threads) {
+    if (thread.role !== "lead") continue;
+    if (best === null || thread.created_at < best.created_at) best = thread;
+  }
+  return best === null ? null : best.thread_id;
+}
+
 export function ThreadSidebar({
   groups,
   workspaces,
@@ -182,7 +197,7 @@ export function ThreadSidebar({
   onUnlinkFolder,
   isMobile = false,
   statusStale = false,
-  leadAgentEnabled = true,
+  leadAgentEnabled = false,
   revealRequest = null,
 }: {
   groups: WorkspaceGroup[];
@@ -1016,6 +1031,12 @@ export function ThreadSidebar({
        * 「看板会话」小节里），2=附属根小节里的会话行（嵌在缩进的附属根小节里）。
        * 默认 0，保持既有渲染逐像素不变。 */
       indentLevel?: 0 | 1 | 2;
+      /**
+       * 本行是本项目组的组长。只影响三处呈现：图标位换成 `LeadAvatar`、
+       * 隐藏置顶/删除按钮、带上 `data-lead-row`（移动端长按菜单据此跳过）。
+       * 置顶与否、拖拽语义、选中逻辑一概不变——它仍是一条普通会话。
+       */
+      isLead?: boolean;
     } = {},
   ) => {
     const active = t.thread_id === currentId;
@@ -1032,6 +1053,7 @@ export function ThreadSidebar({
     // 缩进逐档递增：0→pl-3（直属）、1→pl-7（看板会话）、2→pl-11（附属根会话）。
     const indent =
       opts.indentLevel === 2 ? "pl-11" : opts.indentLevel === 1 ? "pl-7" : "pl-3";
+    const isLead = opts.isLead === true;
     const dataAttr =
       opts.rowAttr === "pinned" ? { "data-pinned-row": "" } : { "data-group-row": "" };
     // 「移出分组」的落点只认会话行：拖动一批组内成员时，悬停到框外任意一行都能
@@ -1041,6 +1063,7 @@ export function ThreadSidebar({
       <div
         key={t.thread_id}
         {...dataAttr}
+        {...(isLead ? { "data-lead-row": "" } : {})}
         data-thread-row={t.thread_id}
         aria-current={active ? "true" : undefined}
         // 指针拖拽：按下先只记起点，越过 4px 阈值才算拖（否则仍是点击）。
@@ -1161,6 +1184,7 @@ export function ThreadSidebar({
           />
         ) : (
           <>
+            {isLead && <LeadAvatar />}
             {dragging && dropIndex === opts.dragIndex && dragId !== null && dragFromIndex >= 0 && (
               <div
                 data-pin-drop-indicator=""
@@ -1200,9 +1224,10 @@ export function ThreadSidebar({
                 className={`size-2 shrink-0 rounded-full ${unreadDotClass(un)}`}
               />
             )}
-            <button
-              type="button"
-              aria-label={isPinned ? "Unpin thread" : "Pin thread"}
+            {!isLead && (
+              <button
+                type="button"
+                aria-label={isPinned ? "Unpin thread" : "Pin thread"}
               aria-pressed={isPinned}
               title={isPinned ? "Unpin" : "Pin"}
               onClick={(e) => {
@@ -1218,19 +1243,22 @@ export function ThreadSidebar({
               <svg viewBox="0 0 16 16" className="size-3.5" fill="currentColor" aria-hidden="true">
                 <path d="M9.5 1 15 6.5l-2.6.6-1 3.1-2.6-2.6L4.3 12 3 13l1-4.4L6.6 6 4 3.4l3.1-1L9.5 1Z" />
               </svg>
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDelete(t.thread_id);
-              }}
-              title="Delete"
-              aria-label="Delete thread"
-              className="pointer-events-none shrink-0 rounded px-1 text-fg-subtle opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 hover:text-red-400 focus-visible:pointer-events-auto focus-visible:opacity-100"
-            >
-              ×
-            </button>
+              </button>
+            )}
+            {!isLead && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(t.thread_id);
+                }}
+                title="Delete"
+                aria-label="Delete thread"
+                className="pointer-events-none shrink-0 rounded px-1 text-fg-subtle opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 hover:text-red-400 focus-visible:pointer-events-auto focus-visible:opacity-100"
+              >
+                ×
+              </button>
+            )}
           </>
         )}
         {/*
@@ -1396,7 +1424,7 @@ export function ThreadSidebar({
    * 插件都可以驱动会话，宿主只认得这个字段本身。
    */
   const renderDriverThreads = (g: WorkspaceGroup) => {
-    const cards = g.threads.filter((t) => !t.pinned && t.driver_ref && t.thread_id !== leadId);
+    const cards = g.threads.filter((t) => !t.pinned && t.driver_ref);
     if (cards.length === 0) return null;
     // 搜索期间一律展开，且**关掉这一小节自身的折叠开关**：此时渲染忽略折叠态，
     // 点了看不到任何反馈，却会悄悄写进 `boardCollapsed`，清空搜索后视图就被改掉了。
@@ -1415,73 +1443,6 @@ export function ThreadSidebar({
           <span className="min-w-0 flex-1 truncate text-left">驱动会话 ({cards.length})</span>
         </button>
         {!isBoardCollapsed && cards.map((t) => renderThread(t, { rowAttr: "group", indentLevel: 1 }))}
-      </div>
-    );
-  };
-
-  // 组长条目：该项目若有 `role === "lead"` 的会话，它固定渲染在列表最顶部
-  // （Pinned 分区之上），并且**不再**作为普通分组行出现——同一条会话出现两次
-  // 会让人以为是两个入口。判定规则与服务端 `ThreadStore::find_lead` 一致
-  // （`role === "lead"` 且 `created_at` 最小），未知 role 一律忽略。
-  const lead = findLeadThread(groups.flatMap((g) => g.threads));
-  // 开关关掉时把 `leadId` 一并置空，**不只是**不渲染那一行：`leadId` 还用于
-  // 从普通分组里剔除组长会话（同一条会话不能出现两次）。只藏不剔的话，组长
-  // 会话会从两处都消失——用户看到的是"我的会话不见了"。
-  const leadId = leadAgentEnabled ? (lead?.thread_id ?? null) : null;
-
-  // 组长行：与普通会话行同构（同样的状态徽标、标题、相对时间、未读点、点击选
-  // 中），只多一个 `data-lead-row` 标记并去掉图钉/删除按钮——组长是项目级的固
-  // 定入口，置顶与删除对它没有意义。仍带 `data-thread-row`（选中逻辑与样式
-  // 规则要用），但 `resolveSidebarPressTarget` 会因 `data-lead-row` 先返回 null，
-  // 故手机长按组长行**不会**弹出会话菜单。
-  const renderLeadRow = (t: ThreadSummary) => {
-    const active = t.thread_id === currentId;
-    const st = statuses.get(t.thread_id) ?? "idle";
-    const un = unread.get(t.thread_id);
-    return (
-      <div
-        key={t.thread_id}
-        data-lead-row=""
-        data-thread-row={t.thread_id}
-        aria-current={active ? "true" : undefined}
-        onClick={(e) => {
-          if (editingId) return;
-          // 与普通会话行同一套多选语义：多选是"临时搭建的动作上下文"，
-          // 组长行没有理由例外——它也是一条会话。
-          if (e.metaKey || e.ctrlKey) {
-            e.preventDefault();
-            toggleSelected(t.thread_id);
-            return;
-          }
-          if (e.detail > 1) return;
-          if (selected.size > 0) {
-            setSelected(new Set());
-            setSelectionAnchor(null);
-            return;
-          }
-          onSelect(t.thread_id);
-        }}
-        className={`group relative flex items-center justify-between gap-1 pl-3 py-2 text-sm ${
-          active ? "bg-raised text-fg" : "text-fg-muted hover:bg-raised/50"
-        } cursor-pointer`}
-      >
-        <LeadAvatar />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <StatusBadge status={st} stale={statusStale} />
-            <div className="truncate" title={t.title ?? t.thread_id}>
-              {t.title ?? "(untitled)"}
-            </div>
-          </div>
-          <div className="text-xs text-fg-faint">{sidebarAge(t)}</div>
-        </div>
-        {un && !active && (
-          <span
-            aria-label="Unread"
-            title="Unread result"
-            className={`size-2 shrink-0 rounded-full ${unreadDotClass(un)}`}
-          />
-        )}
       </div>
     );
   };
@@ -1523,13 +1484,6 @@ export function ThreadSidebar({
     setMenu(null);
     setNewMenuOpen(false);
     setEditingId(null);
-
-    const isLead = leadId !== null && threadId === leadId;
-    // 组长行常显在列表最顶部：没有折叠层可展开。
-    if (isLead) {
-      setPendingScroll({ threadId, nonce: revealRequest.nonce });
-      return;
-    }
 
     const inPinned = pinned.some((t) => t.thread_id === threadId);
     const owner = workspaceOfThread(threadId);
@@ -1589,7 +1543,7 @@ export function ThreadSidebar({
     }
 
     setPendingScroll({ threadId, nonce: revealRequest.nonce });
-  }, [revealRequest, pinned, groups, leadId, workspaceOfThread, groupsForThread]);
+  }, [revealRequest, pinned, groups, workspaceOfThread, groupsForThread]);
 
   // 阶段 2：折叠状态已提交进 DOM 之后才量位置。依赖里带上四个折叠开关与
   // `query`/`groups`，是为了「展开改变了布局、行被推到别处」时也能重新对齐；
@@ -1631,18 +1585,6 @@ export function ThreadSidebar({
     }
     setPendingScroll(null);
   }, [pendingScroll, collapsed, boardCollapsed, expandedGroups, pinnedCollapsed, query, groups]);
-
-  // 组长行与搜索结果同口径：复用 `filterThreadTree` 的匹配规则（同一份
-  // haystack：标题 + 目录名 + 完整路径），避免出现「搜到了组内会话、组长却
-  // 凭空消失」或反之的分歧。无查询时 `filterThreadTree` 原样返回，恒可见。
-  const leadVisible =
-    leadAgentEnabled &&
-    lead !== null &&
-    filterThreadTree(
-      [{ workspace: lead.cwd, exists: true, threads: [lead] }],
-      [],
-      query,
-    ).groups.length > 0;
 
   const clearQuery = () => setQuery("");
 
@@ -1865,22 +1807,44 @@ export function ThreadSidebar({
         )}
         {!isCollapsed && renderDriverThreads(g)}
         {!isCollapsed &&
-          layoutWorkspace(g)
-            // 组长行单独渲染在列表最顶部（见 renderLeadRow），组内不再重复一条。
+          (() => {
+            // 本组的组长：每个项目组各自一条，排在本组列表第一位（spec §6.1）。
+            //
+            // 旧实现只在全列表里取一条最早的 `role === "lead"`，于是第二个项目
+            // 的组长永远不出现——多项目下这就是「我的组长不见了」。归位到组内后
+            // 组与组之间互不干扰。
+            //
+            // 判定与展示同源：只在开关打开时特殊化；关掉时组长按普通会话自然呈现
+            // （数据不删）。历史并发产生的多条组长里取 `created_at` 最早的一条。
+            const leadId = leadAgentEnabled ? groupLeadId(g.threads) : null;
             // `!pinned` 只作用于**框外**的行：置顶的组内会话仍留在框里（spec 刻意例外），
             // 于是同一个会话可以在顶部 Pinned 区与框内各出现一次。
-            .filter((row) =>
+            const rows = layoutWorkspace(g).filter((row) =>
               row.kind === "thread"
-                ? !row.thread.pinned &&
-                  !row.thread.driver_ref &&
-                  row.thread.thread_id !== leadId
+                ? !row.thread.pinned && !row.thread.driver_ref
                 : true,
-            )
-            .map((row) =>
+            );
+            // 组长排第一位：只重排直属会话行，不越过组框（组框有自己的标题与
+            // 折叠语义，把组长塞进去会让它跟着框一起消失）。
+            if (leadId !== null) {
+              const index = rows.findIndex(
+                (row) => row.kind === "thread" && row.thread.thread_id === leadId,
+              );
+              if (index > 0) {
+                const [leadRow] = rows.splice(index, 1);
+                rows.unshift(leadRow);
+              }
+            }
+            return rows.map((row) =>
               row.kind === "thread"
-                ? renderThread(row.thread, { rowAttr: "group", indentLevel: isChild ? 2 : 0 })
+                ? renderThread(row.thread, {
+                    rowAttr: "group",
+                    indentLevel: isChild ? 2 : 0,
+                    isLead: row.thread.thread_id === leadId,
+                  })
                 : renderGroupBox(g.workspace, row.group, row.members, isChild ? 2 : 0),
-            )}
+            );
+          })()}
         {children.map((child) => renderGroupNode(child, [], 1))}
       </div>
     );
@@ -2092,7 +2056,6 @@ export function ThreadSidebar({
           {searching && filtered.empty && (
             <p className="px-3 py-2 text-xs text-fg-faint">无匹配会话</p>
           )}
-          {leadVisible && lead && <div>{renderLeadRow(lead)}</div>}
           {visiblePinned.length > 0 && (
             <div>
               <div className="flex items-center gap-1 px-2 py-1.5 text-xs text-fg-subtle">

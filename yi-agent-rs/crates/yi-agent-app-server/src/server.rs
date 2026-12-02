@@ -43,8 +43,6 @@ use yi_agent_subagent::attach::AttachFailure;
 // lib target，会把"只在测试里被点名"的名字裁掉，导致 `cargo test` 编译失败。
 // 故统一放行——可达性同样是契约。
 #[allow(unused_imports)]
-use crate::lead_loop::{ThreadSnapshot, decide_wake, render_digest};
-#[allow(unused_imports)]
 use crate::protocol::{
     ClientResponse, JSONRPC_VERSION, Notification, PROTOCOL_VERSION, RequestEnvelope, RequestId,
     ReverseRequest, RpcError, Scope, SubagentTotals, ThreadStatus,
@@ -70,9 +68,10 @@ pub(crate) mod runtime_binding;
 // 统一 `#[allow(unused_imports)]`：可达性是契约，不是死代码。
 #[allow(unused_imports)]
 pub(crate) use runtime_binding::{
-    SESSION_PRESERVE_THINKING, current_session_preserve_thinking, extract_prompt, home_dir,
-    instance_home_dir, production_factory, production_factory_with_binding, project_key,
-    skills_home_dir, with_session_preserve_thinking,
+    SESSION_IS_LEAD, SESSION_PRESERVE_THINKING, current_session_is_lead,
+    current_session_preserve_thinking, extract_prompt, home_dir, instance_home_dir,
+    production_factory, production_factory_with_binding, project_key, skills_home_dir,
+    with_session_is_lead, with_session_preserve_thinking,
 };
 
 pub(crate) mod rpc_io;
@@ -161,20 +160,18 @@ pub use transport::{
 
 #[allow(unused_imports)]
 pub(crate) use driver::{
-    DRIVER_TICK, DeltaCoalescer, EVICT_IDLE_AFTER, LEAD_LOOP_SENDER, LEAD_TICK, LeadGroup,
-    LeadTarget, LeadTickDelivery, PERMISSION_TIMEOUT, POWER_TICK, PartialTurnInput, ServeLauncher,
-    TITLE_TIMEOUT, driver_tick, evict_idle_runtimes, lead_tick_once, project_root_of,
-    resolve_lead_target, run_thread_driver, snapshot_of, take_changed_digests,
+    DRIVER_TICK, DeltaCoalescer, EVICT_IDLE_AFTER, LeadTarget, PERMISSION_TIMEOUT, POWER_TICK,
+    PartialTurnInput, ServeLauncher, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes,
+    project_root_of, resolve_lead_target, run_thread_driver,
 };
 
 #[allow(unused_imports)]
 pub(crate) use turn::{
     PreparedTurn, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_MAX_ITEMS, TurnPrepareError, apply_session,
-    apply_session_command, build_partial, checkpoint, chunk_items_for_replay,
-    completed_items_agent_text, emit_item, finished_event, generate_title_for_first_input,
-    interrupt_and_wait_for_persist, lead_reply_text, linked_extra_roots, opening_user_item,
-    persist_and_finish_turn, prepare_turn_core, route_client_response, settle_pending_lead_replies,
-    start_thread_core, start_turn_core, turn_prepare_rpc_error,
+    apply_session_command, build_partial, checkpoint, chunk_items_for_replay, emit_item,
+    finished_event, generate_title_for_first_input, interrupt_and_wait_for_persist,
+    linked_extra_roots, opening_user_item, persist_and_finish_turn, prepare_turn_core,
+    route_client_response, start_thread_core, start_turn_core, turn_prepare_rpc_error,
 };
 
 /// Test seam only: production callers must pass the entry point's snapshot to
@@ -212,26 +209,7 @@ pub(crate) struct IdleFacts {
 
 /// driver task → 主循环的完成事件。
 pub(crate) enum TurnEvent {
-    Finished {
-        thread_id: String,
-        turn_id: String,
-        /// 本轮的助手回复文本(取法见 [`lead_reply_text`])。
-        ///
-        /// 主循环必须在这一刻拿到它:阻塞式 `ask_lead` 的等待方按 `request_id`
-        /// 收口,而收口用的正是这串文本。收尾之后 `items` 已 move 进落盘记录,
-        /// 再想取就得回读磁盘(还会被 compact 丢锚点),故随事件带上来。
-        ///
-        /// `None` = 本轮没有可回填的助手文本(失败轮、纯工具轮、写帧失败而中断
-        /// 的轮)。这类完成事件**不得**被当成一条空回复回填。
-        reply: Option<String>,
-        /// 本轮是替哪条阻塞式 `ask_lead` 跑的(见 [`TurnPrompt::lead_request_id`])。
-        ///
-        /// 收尾时**只**用它回填那一个等待方,故两个会话同时阻塞在同一个组长上时,
-        /// 各自只收到**自己那一轮**的文本(见 [`settle_pending_lead_replies`])。
-        /// `None` = 这一轮与任何等待方无关(普通用户 turn、看板卡、单向投递、失败
-        /// 轮等),收尾时谁都不回填。
-        lead_request_id: Option<String>,
-    },
+    Finished { thread_id: String, turn_id: String },
 }
 
 /// 工厂产出的 agent 及其重建所需的部件。
@@ -316,13 +294,13 @@ pub(crate) struct RuntimeAttachments {
     /// `serve_scoped`/`serve_stdio` shims keep using.
     pub(crate) live_settings:
         Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    /// 组长开关的**生效值**，装配时算一次。
+    /// 组长开关。**判定函数**而不是 `bool`：用户会在运行中拨开关，装配时算
+    /// 一次的快照会让「关掉」在已运行的宿主上无效（spec §4.5）。
     ///
-    /// 只放结论、不放路径：若把 `flags.json` 路径传下来再让 `serve()` 解析，
-    /// 就会用到进程级 `build_kind()`（测试里恒为 `release`），注入永远失效。
-    /// 生产的构造点统一调 [`crate::lead_gate::from_process_environment`]，
-    /// 测试直接给 `true` / `false`。
-    pub(crate) lead_agent_enabled: bool,
+    /// 生产构造点统一调 [`crate::lead_gate::from_process_environment`]（每次调用
+    /// 重读 `flags.json` + 构建类型硬闸）；测试直接给 [`crate::lead_gate::constant`]
+    /// 或自己的闭包，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
+    pub(crate) lead_gate: crate::lead_gate::LeadGate,
     /// 旁问开关。**判定函数**而不是 `bool`：用户会在运行中拨开关，装配时算
     /// 一次的快照会让「关掉」在已运行的宿主上无效（spec §3.2）。
     ///
@@ -394,20 +372,6 @@ pub(crate) struct RuntimeAttachments {
     /// `select!` 分支消费它。与 `theme`/`git_diff` 同样的注入理由——测试要在
     /// 主循环之外拿到**同一个**实例投递,自造一份会投进没人听的通道。
     pub(crate) lead_inbox: crate::lead::LeadInbox,
-    /// 阻塞式 `ask_lead` 的回信登记表:普通会话登记 `request_id` 后 await,
-    /// 主循环在组长那轮收尾时按 id 回填。
-    ///
-    /// 必须与 [`Self::lead_inbox`] 同一注入理由,且**必须真的传进装配**
-    /// (`attach_delegation` → `build_runtime_tooling` → `AskLeadTool::with_replies`):
-    /// 漏传一个字段没有任何编译错误,`blocking: true` 只是静默退化成 P1 的显式
-    /// 拒绝——这正是本任务最危险的一处,故测试用 `Harness::lead_repliers` 驱动
-    /// 真实装配(见 `a_blocking_ask_lead_receives_the_lead_reply`)。
-    pub(crate) lead_replies: crate::lead::LeadReplies,
-    /// 组长写通道:组长工具投递「取消 / 打回」,主循环消费。与 `lead_inbox` 相对、
-    /// 同一注入理由——测试要在主循环之外拿同一个实例投递。
-    pub(crate) lead_control: crate::lead_control::LeadControlInbox,
-    /// 组长写结果登记表:工具侧登记 `request_id`,主循环执行完回填。
-    pub(crate) lead_control_replies: crate::lead_control::LeadControlReplies,
 }
 
 /// Installs the resident watchman (macOS LaunchAgent) for `exe` under `home`;

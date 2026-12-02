@@ -1,9 +1,22 @@
 //! 组长的**只读视野**：从磁盘现算「名下有哪些 thread」与「某个 thread 最近说了什么」。
 //!
-//! 纯磁盘派（上级设计 §3.1）：**不读实时状态**。状态变化由后台 digest 推（P2 已有），
-//! 本模块只负责 digest 不承载的东西——目录、交付结论、转录尾部。
+//! 纯磁盘派（上级设计 §3.1）：**不读实时状态**。本模块按需提供目录概览、
+//! 交付结论与转录尾部。
 //!
-//! 全为纯函数：不起 app-server、不调 LLM、可单测（与 `lead_loop` 同一理由）。
+//! 全为纯函数：不起 app-server、不调 LLM、可单测。
+//!
+//! # 权限边界（应用内部状态工具）
+//!
+//! 扫描范围被**结构性地**限制在两类目录内：
+//!
+//! 1. 组长自己的项目根（`project_root` 参数）；
+//! 2. 归属该项目的卡片 worktree —— 仅限 `meta.driver_project` 规范化后等于
+//!    `project_root`、且该目录当前存在于磁盘上的条目。
+//!
+//! 其它项目的会话不可见，跨项目隔离靠这条归属判定而不是靠调用方自觉。四个
+//! `lead_*` 工具的 `ToolMetadata` 均为 `read_only: true` 且
+//! `requires_confirmation: false`：它们是**应用内部状态**的只读视图，不受会话
+//! 文件系统沙箱只读模式阻断（契约见 spec §4.4 第 2 条）。
 
 use std::path::Path;
 
@@ -16,6 +29,11 @@ pub struct ThreadSummary {
     pub item_count: usize,
     /// 最后一条非空助手消息的文本（截断到 [`LIST_LAST_TEXT_MAX`]）。
     pub last_text: Option<String>,
+    /// 该会话是否来自本项目的看板卡片 worktree（而不是项目根目录）。
+    ///
+    /// 组长需要它来区分「项目的常驻会话」与「某张卡片的一次执行」：同一个
+    /// `lead_read_thread` 读到的东西性质不同。渲染时标成 `[看板卡]`。
+    pub is_kanban_card: bool,
 }
 
 /// 一个 thread 的转录尾部窗口。
@@ -45,6 +63,15 @@ fn elide(text: &str, max: usize) -> String {
     } else {
         head
     }
+}
+
+/// `canonicalize`，失败时退回原路径。
+///
+/// 路径比较的唯一正确形式：软链、`/tmp` → `/private/tmp`、尾斜杠都会让同一个
+/// 目录有两种拼写。归属判定若按字符串比，就会「漏扫自己的卡片」或「把别人的
+/// 卡片算进来」——两者都是静默的。
+fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// 一份 thread 转录的**流式**扫描结果。
@@ -162,59 +189,162 @@ fn scan_legacy_log(path: &Path, keep_tail: usize) -> std::io::Result<TranscriptS
     })
 }
 
-/// 列出本项目（本 store）的 thread 概览，按 `updated_at` 降序。
+/// 把一个 meta 连同它所在的 store 根变成一个概览。
 ///
-/// 跳过组长自己（`role == LEAD_ROLE`）：它对「我手下有谁」没有信息量，且会让列表自指。
-/// 返回 `(窗口, 总数)`，总数**不含**被跳过的组长、含被 `limit` 截掉的部分。
-/// 不新增存储：只读既有 `*.meta.json` 与 `*.jsonl`。
-pub fn list_summaries(
+/// `store_root` 必须与 `meta` 同源：卡片会话的转录在 worktree 里，而项目根的
+/// store 读不到它（`scan_transcript` 会返回 `None`，概览就成了「0 条、无结论」
+/// 的假空）。
+fn summarize(
+    store_root: &Path,
+    meta: &crate::thread_store::ThreadMeta,
+    is_kanban_card: bool,
+) -> ThreadSummary {
+    let scan = scan_transcript(store_root, &meta.thread_id, 0)
+        .ok()
+        .flatten();
+    let (item_count, last_text) = match scan {
+        Some(s) => (
+            s.total_items,
+            s.last_agent_text
+                .as_deref()
+                .map(|t| elide(t, LIST_LAST_TEXT_MAX)),
+        ),
+        // 读不到（文件权限 / 非 NotFound 的 IO 错误）不让整个列表失败，
+        // 与 `ThreadStore::list` 跳损坏 meta 的宽容口径一致。
+        None => (0, None),
+    };
+    ThreadSummary {
+        thread_id: meta.thread_id.clone(),
+        title: meta.title.clone(),
+        updated_at: meta.updated_at,
+        item_count,
+        last_text,
+        is_kanban_card,
+    }
+}
+
+/// 列出本项目**名下全部**会话：项目根里的普通会话 + 归属本项目的看板卡片会话。
+///
+/// 归属判定与 `thread/listAll` 的 `fold_driver_cards` 同源（spec §5.1）：卡片会话
+/// 的 `meta.driver_project` 规范化后必须等于 `project_root`。其它项目的卡片一律
+/// 不可见——这条判据是跨项目隔离的唯一保证，不能靠调用方自觉。
+///
+/// 三处细节都是必需的：
+/// - `workspaces.list()` 里的目录按 `is_dir()` 过滤：索引会残留已删目录。
+/// - 项目根自身会被索引收录，扫两遍会重复计数，故按 canonical 形式跳过。
+/// - 同一 thread id 在两处出现时只保留一次（防御性：`driver_project` 写错的历史
+///   数据可能造成重叠）。
+pub fn list_summaries_with_workspaces(
     project_root: &Path,
+    workspaces: &crate::workspace_index::WorkspaceIndex,
     limit: usize,
 ) -> std::io::Result<(Vec<ThreadSummary>, usize)> {
-    let store = crate::thread_store::ThreadStore::new(project_root);
-    let metas: Vec<crate::thread_store::ThreadMeta> = store
-        .list()?
-        .into_iter()
-        .filter(|m| m.role.as_deref() != Some(crate::thread_store::LEAD_ROLE))
-        .collect();
-    let total = metas.len();
-    let window: Vec<crate::thread_store::ThreadMeta> = metas.into_iter().take(limit).collect();
-    let summaries = window
-        .into_iter()
-        .map(|m| {
-            let scan = scan_transcript(project_root, &m.thread_id, 0)
-                .ok()
-                .flatten();
-            let (item_count, last_text) = match scan {
-                Some(s) => (
-                    s.total_items,
-                    s.last_agent_text
-                        .as_deref()
-                        .map(|t| elide(t, LIST_LAST_TEXT_MAX)),
-                ),
-                // 读不到（文件权限 / 非 NotFound 的 IO 错误）不让整个列表失败，
-                // 与 `ThreadStore::list` 跳损坏 meta 的宽容口径一致。
-                None => (0, None),
-            };
-            ThreadSummary {
-                thread_id: m.thread_id,
-                title: m.title,
-                updated_at: m.updated_at,
-                item_count,
-                last_text,
+    let canonical_root = canonical_or_raw(project_root);
+    let mut entries: Vec<(std::path::PathBuf, crate::thread_store::ThreadMeta, bool)> = Vec::new();
+
+    let project_store = crate::thread_store::ThreadStore::new(project_root);
+    for meta in project_store.list()? {
+        // 组长自己不进列表；`driver_project` 指向别处的条目属于别的项目。
+        if crate::thread_store::is_lead_meta(&meta) {
+            continue;
+        }
+        if let Some(owner) = &meta.driver_project
+            && canonical_or_raw(Path::new(owner)) != canonical_root
+        {
+            continue;
+        }
+        let is_card = meta.driver_project.is_some();
+        entries.push((project_root.to_path_buf(), meta, is_card));
+    }
+
+    for dir in workspaces.list() {
+        let dir_path = std::path::PathBuf::from(&dir);
+        if !dir_path.is_dir() || canonical_or_raw(&dir_path) == canonical_root {
+            continue;
+        }
+        let store = crate::thread_store::ThreadStore::new(&dir_path);
+        let metas = match store.list() {
+            Ok(metas) => metas,
+            Err(e) => {
+                // 单个目录读失败不该让整份列表失败：这是发现路径，不是权威。
+                eprintln!("[app-server] lead_index could not list {dir}: {e}");
+                continue;
             }
-        })
+        };
+        for meta in metas {
+            let Some(owner) = &meta.driver_project else {
+                continue;
+            };
+            if canonical_or_raw(Path::new(owner)) != canonical_root {
+                continue;
+            }
+            entries.push((dir_path.clone(), meta, true));
+        }
+    }
+
+    // 防御性去重：同一 thread id 只留第一次出现的那份。
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|(_, meta, _)| seen.insert(meta.thread_id.clone()));
+
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.1.updated_at));
+    let total = entries.len();
+    let summaries = entries
+        .into_iter()
+        .take(limit)
+        .map(|(store_root, meta, is_card)| summarize(&store_root, &meta, is_card))
         .collect();
     Ok((summaries, total))
 }
 
-/// 读某 thread 转录的尾部窗口。`None` = 该 id 不属于本 store（绝不读项目外路径）。
-pub fn read_tail(
+/// 读本项目**名下**任一会话的尾部：先看项目根，再看归属本项目的卡片 worktree。
+///
+/// 顺序是刻意的：项目根是权威，命中即返回；只有那里没有时才去卡片目录找。这样
+/// 一个「项目根里也存在的 id」不会被卡片目录里的同名项劫持（注释见
+/// [`read_tail_with_workspaces`] 的实现）。
+pub fn read_tail_with_workspaces(
     project_root: &Path,
+    workspaces: &crate::workspace_index::WorkspaceIndex,
     thread_id: &str,
     limit: usize,
 ) -> std::io::Result<Option<ThreadTail>> {
-    let Some(scan) = scan_transcript(project_root, thread_id, limit)? else {
+    // 项目根优先：绝大多数读取都在这里命中，且它不需要读索引。
+    if let Some(tail) = render_tail_from(project_root, thread_id, limit)? {
+        return Ok(Some(tail));
+    }
+    let canonical_root = canonical_or_raw(project_root);
+    for dir in workspaces.list() {
+        let dir_path = std::path::PathBuf::from(&dir);
+        if !dir_path.is_dir() || canonical_or_raw(&dir_path) == canonical_root {
+            continue;
+        }
+        let store = crate::thread_store::ThreadStore::new(&dir_path);
+        // 归属先判：**只有** driver_project 指向本项目的卡片才可读。否则
+        // `scan_transcript` 会把别的项目的转录也读出来——跨项目越界正是本函数
+        // 唯一必须挡住的事。
+        let owned = store
+            .load(thread_id)
+            .ok()
+            .flatten()
+            .and_then(|loaded| loaded.meta.driver_project)
+            .map(|owner| canonical_or_raw(Path::new(&owner)) == canonical_root)
+            .unwrap_or(false);
+        if !owned {
+            continue;
+        }
+        if let Some(tail) = render_tail_from(&dir_path, thread_id, limit)? {
+            return Ok(Some(tail));
+        }
+    }
+    Ok(None)
+}
+
+/// 尾部读取的实现体：扫 + 渲染 + 字节上限。
+fn render_tail_from(
+    store_root: &Path,
+    thread_id: &str,
+    limit: usize,
+) -> std::io::Result<Option<ThreadTail>> {
+    let Some(scan) = scan_transcript(store_root, thread_id, limit)? else {
         return Ok(None);
     };
     let mut shown_items: Vec<String> = scan.tail_items.iter().map(render_item).collect();
@@ -253,18 +383,21 @@ fn render_item(item: &crate::protocol::Item) -> String {
 pub fn render_summaries(summaries: &[ThreadSummary], total: usize, project_root: &Path) -> String {
     if summaries.is_empty() {
         return format!(
-            "本目录（{}）目前没有任何会话。\n（本列表不含实时状态；状态变化会由后台唤醒推送。）",
+            "本项目（{}）目前没有任何会话。\n（本列表来自磁盘快照，不含实时运行态。）",
             project_root.display()
         );
     }
     let mut out = format!(
-        "本目录（{}）共有 {total} 个会话（本列表不含实时状态；状态变化会由后台唤醒推送）：\n",
+        "本目录（{}）共有 {total} 个会话（含归属本项目的看板卡片；来自磁盘快照，不含实时运行态）：\n",
         project_root.display()
     );
     for s in summaries {
         let title = s.title.as_deref().unwrap_or("(无标题)");
+        // 卡片会话与常驻会话在组长眼里是两种东西（一次执行 vs 持续存在），
+        // 不标注就只能靠 id 里的 worktree 名去猜。
+        let origin = if s.is_kanban_card { " [看板卡]" } else { "" };
         out.push_str(&format!(
-            "- {} 「{title}」 更新 {}（{} 条）",
+            "- {}{origin} 「{title}」 更新 {}（{} 条）",
             s.thread_id, s.updated_at, s.item_count
         ));
         if let Some(last) = &s.last_text {
@@ -302,13 +435,24 @@ use std::path::PathBuf;
 use yi_agent_core::{Tool, ToolResult};
 
 /// 列出本项目里组长的**手下会话**（磁盘真相，不含实时状态）。
+///
+/// 持有 `Arc<WorkspaceIndex>` 才能发现看板卡片：卡片活在
+/// `.worktrees/<ns>/<slug>` 里，不在项目根的 store 下，没有索引就完全看不见
+/// （spec §5.1）。索引在装配期传入、与 `thread/listAll` 用的是同一份。
 pub struct LeadListThreadsTool {
     project_root: PathBuf,
+    workspaces: std::sync::Arc<crate::workspace_index::WorkspaceIndex>,
 }
 
 impl LeadListThreadsTool {
-    pub fn new(project_root: PathBuf) -> Self {
-        Self { project_root }
+    pub fn new(
+        project_root: PathBuf,
+        workspaces: std::sync::Arc<crate::workspace_index::WorkspaceIndex>,
+    ) -> Self {
+        Self {
+            project_root,
+            workspaces,
+        }
     }
 }
 
@@ -325,7 +469,7 @@ impl Tool for LeadListThreadsTool {
     }
 
     fn description(&self) -> &str {
-        "List the conversations in this project that you (the lead) are responsible for. Shows each thread's id, title, last update time, item count, and its last assistant conclusion. This is a disk-only snapshot and does NOT include live status (running/awaiting approval) — status changes arrive via background wake-ups."
+        "List this project's conversations that you (the lead) are responsible for, including kanban card sessions owned by this project (marked [看板卡]). Shows each thread's id, title, last update time, item count, and its last assistant conclusion. This is a disk-only snapshot and does NOT include live status (running/awaiting approval); re-list when you need a fresher view."
     }
 
     fn schema(&self) -> Value {
@@ -346,7 +490,7 @@ impl Tool for LeadListThreadsTool {
             .limit
             .unwrap_or(LIST_DEFAULT_LIMIT)
             .min(LIST_MAX_LIMIT);
-        match list_summaries(&self.project_root, limit) {
+        match list_summaries_with_workspaces(&self.project_root, &self.workspaces, limit) {
             Ok((rows, total)) => {
                 ToolResult::text(render_summaries(&rows, total, &self.project_root))
             }
@@ -365,11 +509,18 @@ impl Tool for LeadListThreadsTool {
 /// 读某个手下会话的**转录尾部**（最近的来往）。
 pub struct LeadReadThreadTool {
     project_root: PathBuf,
+    workspaces: std::sync::Arc<crate::workspace_index::WorkspaceIndex>,
 }
 
 impl LeadReadThreadTool {
-    pub fn new(project_root: PathBuf) -> Self {
-        Self { project_root }
+    pub fn new(
+        project_root: PathBuf,
+        workspaces: std::sync::Arc<crate::workspace_index::WorkspaceIndex>,
+    ) -> Self {
+        Self {
+            project_root,
+            workspaces,
+        }
     }
 }
 
@@ -387,7 +538,7 @@ impl Tool for LeadReadThreadTool {
     }
 
     fn description(&self) -> &str {
-        "Read the tail of one of your project's conversation transcripts (the most recent items). Use it to see what a thread actually delivered or where it got stuck. Returns only the most recent items, and says how many were omitted."
+        "Read the tail of one of this project's conversation transcripts (the most recent items), including kanban card sessions owned by this project. Use it to see what a thread actually delivered or where it got stuck. Threads belonging to other projects are refused. Returns only the most recent items, and says how many were omitted."
     }
 
     fn schema(&self) -> Value {
@@ -410,7 +561,12 @@ impl Tool for LeadReadThreadTool {
             .limit
             .unwrap_or(READ_DEFAULT_ITEMS)
             .min(READ_MAX_ITEMS);
-        match read_tail(&self.project_root, &parsed.thread_id, limit) {
+        match read_tail_with_workspaces(
+            &self.project_root,
+            &self.workspaces,
+            &parsed.thread_id,
+            limit,
+        ) {
             Ok(Some(tail)) => ToolResult::text(render_tail(&tail)),
             Ok(None) => ToolResult::error(format!(
                 "no such thread in this project: {} (it may belong to another project)",
@@ -473,7 +629,12 @@ mod tests {
             .create(&meta("lead-1", Some("组长"), 30, Some(LEAD_ROLE)))
             .unwrap();
 
-        let (rows, total) = list_summaries(dir.path(), 50).expect("list");
+        let (rows, total) = list_summaries_with_workspaces(
+            dir.path(),
+            &crate::test_support::empty_workspace_index(),
+            50,
+        )
+        .expect("list");
         assert_eq!(total, 2, "the lead itself must not be counted");
         assert_eq!(rows.len(), 2);
         // 按 updated_at 降序（ThreadStore::list 的既有口径）。
@@ -509,7 +670,12 @@ mod tests {
             )
             .unwrap();
 
-        let (rows, _) = list_summaries(dir.path(), 50).expect("list");
+        let (rows, _) = list_summaries_with_workspaces(
+            dir.path(),
+            &crate::test_support::empty_workspace_index(),
+            50,
+        )
+        .expect("list");
         assert_eq!(rows[0].last_text.as_deref(), Some("已完成，等你验收"));
         assert_eq!(rows[0].item_count, 2);
     }
@@ -535,9 +701,14 @@ mod tests {
                 )
                 .unwrap();
         }
-        let tail = read_tail(dir.path(), "t-a", 2)
-            .expect("read")
-            .expect("some");
+        let tail = read_tail_with_workspaces(
+            dir.path(),
+            &crate::test_support::empty_workspace_index(),
+            "t-a",
+            2,
+        )
+        .expect("read")
+        .expect("some");
         assert_eq!(tail.total_items, 5);
         assert_eq!(tail.shown_items.len(), 2);
         // 取尾部：最近两条（第 3、4 条）。
@@ -557,9 +728,14 @@ mod tests {
     fn read_tail_returns_none_for_a_thread_outside_this_store() {
         let dir = tempfile::TempDir::new().unwrap();
         assert!(
-            read_tail(dir.path(), "not-here", 20)
-                .expect("read")
-                .is_none()
+            read_tail_with_workspaces(
+                dir.path(),
+                &crate::test_support::empty_workspace_index(),
+                "not-here",
+                20
+            )
+            .expect("read")
+            .is_none()
         );
     }
 
@@ -572,12 +748,165 @@ mod tests {
             updated_at: 10,
             item_count: 3,
             last_text: Some("等你验收".into()),
+            is_kanban_card: false,
         }];
         let out = render_summaries(&rows, 1, dir.path());
-        // 首行必须声明不含实时状态，否则组长会把「没看到状态」当成「没事」。
-        assert!(out.contains("不含实时状态"), "{out}");
+        // 首行必须声明这是磁盘快照、不含实时运行态，否则组长会把「没看到状态」
+        // 当成「没事」。Task 2 删掉了后台巡检，所以旧文案承诺的「后台唤醒推送」
+        // 也不许再出现——那会让组长一直等一个不会来的唤醒。
+        assert!(out.contains("不含实时运行态"), "{out}");
+        assert!(out.contains("磁盘快照"), "{out}");
+        assert!(!out.contains("后台唤醒"), "{out}");
         assert!(out.contains("t-a"));
         assert!(out.contains("等你验收"));
+    }
+
+    /// 建一个带 `driver_project` 的卡片会话 meta（看板卡片的落盘形状）。
+    fn card_meta(
+        id: &str,
+        title: Option<&str>,
+        updated_at: i64,
+        owner: &std::path::Path,
+    ) -> ThreadMeta {
+        ThreadMeta {
+            driver_project: Some(owner.to_string_lossy().to_string()),
+            ..meta(id, title, updated_at, None)
+        }
+    }
+
+    fn temp_index() -> (tempfile::TempDir, crate::workspace_index::WorkspaceIndex) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let index = crate::workspace_index::WorkspaceIndex::new(dir.path().join("workspaces.json"));
+        (dir, index)
+    }
+
+    fn append_agent_turn(store: &ThreadStore, id: &str, text: &str) {
+        store
+            .append_turn(
+                id,
+                &crate::thread_store::TurnLine::Turn {
+                    items: vec![crate::protocol::Item::AgentMessage {
+                        id: format!("a-{id}-{text}"),
+                        text: text.to_string(),
+                    }],
+                    usage: None,
+                    usage_total: None,
+                    messages: Vec::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn list_summaries_includes_owned_kanban_cards_and_excludes_foreign_projects() {
+        let project_a = tempfile::TempDir::new().unwrap();
+        let project_b = tempfile::TempDir::new().unwrap();
+        let worktree_a = tempfile::TempDir::new().unwrap();
+        let worktree_b = tempfile::TempDir::new().unwrap();
+
+        let store_a = ThreadStore::new(project_a.path());
+        store_a
+            .create(&meta("t-a", Some("常驻会话"), 10, None))
+            .unwrap();
+        store_a
+            .create(&meta("lead-a", Some("组长"), 99, Some(LEAD_ROLE)))
+            .unwrap();
+
+        let store_b = ThreadStore::new(project_b.path());
+        store_b
+            .create(&meta("t-b", Some("别的项目"), 20, None))
+            .unwrap();
+
+        let store_wt_a = ThreadStore::new(worktree_a.path());
+        store_wt_a
+            .create(&card_meta("c-a", Some("卡片 A"), 30, project_a.path()))
+            .unwrap();
+
+        let store_wt_b = ThreadStore::new(worktree_b.path());
+        store_wt_b
+            .create(&card_meta("c-b", Some("卡片 B"), 40, project_b.path()))
+            .unwrap();
+
+        let (_index_dir, index) = temp_index();
+        for dir in [
+            project_a.path(),
+            project_b.path(),
+            worktree_a.path(),
+            worktree_b.path(),
+        ] {
+            index.add(dir).unwrap();
+        }
+
+        let (rows, total) =
+            list_summaries_with_workspaces(project_a.path(), &index, 50).expect("list");
+        let ids: Vec<&str> = rows.iter().map(|r| r.thread_id.as_str()).collect();
+        assert_eq!(
+            total, 2,
+            "only project A's own thread and its card: {ids:?}"
+        );
+        assert_eq!(ids, vec!["c-a", "t-a"], "descending by updated_at: {ids:?}");
+
+        let card = rows.iter().find(|r| r.thread_id == "c-a").expect("card");
+        assert!(card.is_kanban_card, "a card session must be marked as such");
+        let normal = rows.iter().find(|r| r.thread_id == "t-a").expect("normal");
+        assert!(
+            !normal.is_kanban_card,
+            "a project-root session is not a card"
+        );
+
+        let rendered = render_summaries(&rows, total, project_a.path());
+        assert!(rendered.contains("[看板卡]"), "{rendered}");
+        // Task 2 删掉了后台巡检,所以这条承诺已不成立,必须消失。
+        assert!(
+            !rendered.contains("后台唤醒推送"),
+            "the old wake-up promise must be gone: {rendered}"
+        );
+    }
+
+    #[test]
+    fn read_tail_reads_owned_kanban_card_and_rejects_foreign_card() {
+        let project_a = tempfile::TempDir::new().unwrap();
+        let project_b = tempfile::TempDir::new().unwrap();
+        let worktree_a = tempfile::TempDir::new().unwrap();
+        let worktree_b = tempfile::TempDir::new().unwrap();
+
+        let store_wt_a = ThreadStore::new(worktree_a.path());
+        store_wt_a
+            .create(&card_meta("c-a", Some("卡片 A"), 30, project_a.path()))
+            .unwrap();
+        append_agent_turn(&store_wt_a, "c-a", "卡片 A 的结论");
+
+        let store_wt_b = ThreadStore::new(worktree_b.path());
+        store_wt_b
+            .create(&card_meta("c-b", Some("卡片 B"), 40, project_b.path()))
+            .unwrap();
+        append_agent_turn(&store_wt_b, "c-b", "别的项目的结论");
+
+        let (_index_dir, index) = temp_index();
+        for dir in [
+            project_a.path(),
+            project_b.path(),
+            worktree_a.path(),
+            worktree_b.path(),
+        ] {
+            index.add(dir).unwrap();
+        }
+
+        let tail = read_tail_with_workspaces(project_a.path(), &index, "c-a", 20)
+            .expect("read")
+            .expect("owned card must be readable");
+        assert!(
+            tail.shown_items.iter().any(|i| i.contains("卡片 A 的结论")),
+            "{:?}",
+            tail.shown_items
+        );
+
+        assert!(
+            read_tail_with_workspaces(project_a.path(), &index, "c-b", 20)
+                .expect("read")
+                .is_none(),
+            "another project's card must be invisible"
+        );
     }
 
     #[test]
@@ -598,7 +927,10 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = ThreadStore::new(dir.path());
         store.create(&meta("t-a", Some("A"), 10, None)).unwrap();
-        let tool = LeadListThreadsTool::new(dir.path().to_path_buf());
+        let tool = LeadListThreadsTool::new(
+            dir.path().to_path_buf(),
+            crate::test_support::empty_workspace_index(),
+        );
         assert_eq!(tool.name(), "lead_list_threads");
         assert!(tool.metadata().read_only);
         let out = tool.call(serde_json::json!({})).await;
@@ -611,7 +943,10 @@ mod tests {
     async fn lead_read_thread_tool_refuses_a_thread_outside_the_project() {
         use yi_agent_core::Tool;
         let dir = tempfile::TempDir::new().unwrap();
-        let tool = LeadReadThreadTool::new(dir.path().to_path_buf());
+        let tool = LeadReadThreadTool::new(
+            dir.path().to_path_buf(),
+            crate::test_support::empty_workspace_index(),
+        );
         assert_eq!(tool.name(), "lead_read_thread");
         let out = tool.call(serde_json::json!({ "thread_id": "nope" })).await;
         assert!(out.is_error, "must refuse an unknown thread: {out:?}");
@@ -621,7 +956,10 @@ mod tests {
     async fn lead_read_thread_tool_requires_a_thread_id() {
         use yi_agent_core::Tool;
         let dir = tempfile::TempDir::new().unwrap();
-        let tool = LeadReadThreadTool::new(dir.path().to_path_buf());
+        let tool = LeadReadThreadTool::new(
+            dir.path().to_path_buf(),
+            crate::test_support::empty_workspace_index(),
+        );
         let out = tool.call(serde_json::json!({})).await;
         assert!(out.is_error);
     }

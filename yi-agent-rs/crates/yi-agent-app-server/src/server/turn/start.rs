@@ -60,7 +60,7 @@ pub(crate) async fn start_thread_core(
     perm_seq: &Arc<AtomicU64>,
     theme: &crate::theme_tool::ThemeHandle,
     git_diff: &crate::git_diff_tool::GitDiffHandle,
-    workspaces: &WorkspaceIndex,
+    workspaces: &Arc<WorkspaceIndex>,
     // 该会话的生效模型串与覆盖名(由调用方按清单解析后传入),落进 ThreadMeta
     // 并写进 ThreadSession,与 `thread/start`/`thread/resume` 同一来源。
     model: String,
@@ -71,18 +71,10 @@ pub(crate) async fn start_thread_core(
     driver_ref: Option<&str>,
     // 进程的组长信箱:转交 `attach_delegation`,使本会话的 `ask_lead` 能投递。
     lead_inbox: &crate::lead::LeadInbox,
-    // 进程的回信登记表:与信箱同路转交,使本会话的 `ask_lead blocking: true`
-    // 真的能等到回信(`attach_delegation` 把它接进 `AskLeadTool::with_replies`)。
-    lead_replies: &crate::lead::LeadReplies,
-    // 组长写通道与结果登记表:与 `lead_inbox`/`lead_replies` 同路转交(经
-    // `attach_delegation` 进 `build_runtime_tooling`),使本会话若判定为组长便能
-    // 注册那两个写工具。必须是主循环共享的同一实例——自造一份只会投进没人听的
-    // 通道。
-    lead_control: &crate::lead_control::LeadControlInbox,
-    lead_control_replies: &crate::lead_control::LeadControlReplies,
-    // 组长开关。由调用方从实例状态取好后传入（见 `lead_gate` 的模块文档：
-    // 不在这里读全局量，那在并行测试里会互相污染）。
-    lead_agent_enabled: Option<bool>,
+    // 组长开关的判定函数。由调用方从实例状态取好后传入（见 `lead_gate` 的模块
+    // 文档：不在这里读全局量，那在并行测试里会互相污染）。装配这一刻现调一次，
+    // 于是新会话与 `thread/resume` 立即按当前值生效（spec §4.5）。
+    lead_gate: Option<&crate::lead_gate::LeadGate>,
     // 调用方额外注入给本会话 shell 的环境变量。被驱动的会话用它带插件给的卡片
     // 句柄；RPC 起的会话传空集（与改动前逐字一致）。
     extra_session_env: Vec<(String, String)>,
@@ -128,13 +120,11 @@ pub(crate) async fn start_thread_core(
         // 否则「meta 说有一根、实际工具集里没有」这类不一致无从察觉。
         extra_roots.clone(),
         lead_inbox,
-        lead_replies,
-        lead_control,
-        lead_control_replies,
         // 新建路径：起点就是刚刚取的 HEAD。
         anchor_sha.clone(),
-        lead_agent_enabled,
+        lead_gate,
         extra_session_env,
+        workspaces,
         live_settings,
         Some(sandbox_baseline),
         built,

@@ -1977,6 +1977,7 @@ mod resolve_tests {
             notification_method: "auto".to_string(),
             notification_condition: "unfocused".to_string(),
             terminal_title: true,
+            role_prompt: None,
         }
     }
 

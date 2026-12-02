@@ -116,7 +116,7 @@ pub(crate) struct ServeLauncher<'a, F> {
     pub(crate) perm_seq: &'a Arc<AtomicU64>,
     pub(crate) theme: &'a crate::theme_tool::ThemeHandle,
     pub(crate) git_diff: &'a crate::git_diff_tool::GitDiffHandle,
-    pub(crate) workspaces: &'a WorkspaceIndex,
+    pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
     /// 本进程正在驱动的父会话表（旁问来源）。`None` = 宿主无旁问能力。
     pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
     /// 本进程活会话表（只读视图），给后台探测投递图片上限。`None` = 宿主无此能力。
@@ -125,27 +125,14 @@ pub(crate) struct ServeLauncher<'a, F> {
     /// 组长信箱:普通会话经 `ask_lead` 投递的消息从这里被消费。与主循环共享
     /// 同一个实例(见 `serve` 的注入),自造一份会投进没人听的通道。
     pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
-    /// 阻塞式 `ask_lead` 的回信登记表:与 `lead_inbox` 同一实例、同一理由。
-    /// 它经 `start_thread_core` 一路进 `AskLeadTool::with_replies`。
-    pub(crate) lead_replies: &'a crate::lead::LeadReplies,
     /// 该 launcher 对应项目的组长 thread id 与 cwd,由消费方在调用前解析。
     /// 用 owned 值而非从 `threads` 反查:组长可能尚未被打开,不在 `threads` 里。
     /// `None` = 该 launcher 不承载组长投递(目前只有 `driver_tick` 构造的
     /// launcher,见其构造点)。
     pub(crate) lead_target: Option<LeadTarget>,
-    /// 组长写通道：工具侧把「取消 / 打回」投进这里，主循环消费它去动 `threads`。
-    /// 与 `lead_inbox` 相对（那个是 thread→lead，这个是 lead→thread），同一实例、
-    /// 同一注入理由——自造一份就投进没人听的通道。
-    ///
-    /// 它经 `start_thread_core` / `attach_delegation` 一路进 `build_runtime_tooling`，
-    /// 在装配期注册两个写工具（与上面 `lead_replies` 同一条通路）。
-    pub(crate) lead_control: &'a crate::lead_control::LeadControlInbox,
-    /// 写结果登记表：与 `lead_control` 成对转交（工具侧登记 `request_id`，主循环
-    /// 执行完回填）。只传通道而不传登记表，组长那侧将永远等不到结果。
-    pub(crate) lead_control_replies: &'a crate::lead_control::LeadControlReplies,
-    /// 组长开关的生效值。交给 `start_thread_core`，使被驱动的会话与手工会话
-    /// 用同一个判定。
-    pub(crate) lead_agent_enabled: bool,
+    /// 组长开关的判定函数。交给 `start_thread_core`，使被驱动的会话与手工会话
+    /// 用同一个判定；每请求现读（spec §4.5），不在装配时冻结。
+    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
     /// 驱动动作的准入闸门。`None` = 不设闸（RPC 路径用不着它：`turn/start` 的
     /// 权限由 RPC scope 管，与插件无关）。
     ///
@@ -294,11 +281,15 @@ where
         tracing::debug!(driver = %plugin, workdir, "launching a driven session");
         let thread_id = format!("thread-{}", uuid::Uuid::new_v4());
 
-        let built = (self.build_agent)(
-            None,
-            Path::new(workdir),
-            crate::thread_store::ThreadMode::Yolo,
-        )?;
+        // 被驱动的会话不是组长：组长只按项目懒创建，驱动会话永远带
+        // `driver_project`，两者互斥。
+        let built = crate::server::with_session_is_lead(false, || {
+            (self.build_agent)(
+                None,
+                Path::new(workdir),
+                crate::thread_store::ThreadMode::Yolo,
+            )
+        })?;
         // 生效串取自实际建出的 agent,与 `thread/start`/`thread/resume` 同口径,避免
         // 工厂快照与另读磁盘不一致而上报一个未真正采用的模型。
         let model = built.agent.config().model.clone();
@@ -339,10 +330,7 @@ where
             driver_project,
             driver_ref,
             self.lead_inbox,
-            self.lead_replies,
-            self.lead_control,
-            self.lead_control_replies,
-            Some(self.lead_agent_enabled),
+            Some(self.lead_gate),
             env,
             // 进程级运行期设置绑定:被驱动会话所在项目的内嵌 daemon 也跟随保存。
             self.live_settings,
@@ -372,78 +360,6 @@ where
         }
 
         self.prepare_and_deliver(&thread_id, objective).await
-    }
-
-    /// 执行一条组长写指令。
-    ///
-    /// 只有主循环能调：它持有 `&mut self.threads`。工具侧永远够不到这条路径
-    /// （它们只往 `lead_control` 投递），这就是「守住 §6.1 独占」的落点。
-    pub(crate) async fn apply_lead_control(
-        &mut self,
-        cmd: crate::lead_control::LeadControlCmd,
-    ) -> Result<String, String> {
-        use crate::lead_control::{ControlTarget, LeadControlKind, classify_target};
-
-        // 目标 thread 所属的项目键：从它的 store 现取（每个 thread 有自己的
-        // `cwd` → store，`threads` 里可能有多个项目的 thread）。取不到 = 目标不在场。
-        let target_project_key = self
-            .threads
-            .get(&cmd.thread_id)
-            .map(|s| s.store.project_key());
-        let target = classify_target(
-            &cmd.project_key,
-            target_project_key.as_deref().unwrap_or(""),
-            target_project_key.is_some(),
-        );
-        if target == ControlTarget::NotOpen {
-            return Err(format!(
-                "目标会话 {} 当前未打开（或不属于本项目），无法下达指令",
-                cmd.thread_id
-            ));
-        }
-
-        match cmd.kind {
-            LeadControlKind::Interrupt => {
-                let Some(session) = self.threads.get(&cmd.thread_id) else {
-                    return Err("目标会话不在场".to_string());
-                };
-                let Some(turn_id) = session.active_turn_id.clone() else {
-                    // 无活跃轮：报错，不静默 no-op（spec §3.2）。
-                    return Err("目标当前没有活跃轮，无法打断".to_string());
-                };
-                // 与 `turn/interrupt` 逐字同源：幂等 level 信号 + try_send 不阻塞。
-                let _ = session.interrupt_tx.try_send(turn_id);
-                Ok(format!("已打断 {} 的当前轮", cmd.thread_id))
-            }
-            LeadControlKind::Reject => {
-                let text = format!("[组长打回] {}", cmd.reason);
-                // 有活跃轮 → 走 interjection（与用户中途打字同一路径）；
-                // 无活跃轮 → 起一轮（spec §3.1）。
-                if let Some(session) = self.threads.get(&cmd.thread_id)
-                    && let Some(turn_id) = session.active_turn_id.clone()
-                {
-                    let interjection_id = format!("interject-{}-{}", turn_id, uuid::Uuid::new_v4());
-                    if session
-                        .interject_tx
-                        .send(crate::session::InterjectionRequest {
-                            turn_id,
-                            interjection_id,
-                            text,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return Err("目标 driver 已退出".to_string());
-                    }
-                    return Ok(format!("已把打回指令并入 {} 的当前轮", cmd.thread_id));
-                }
-                // 无活跃轮（或目标刚转为 idle）：起一轮，走 prepare_and_deliver。
-                self.prepare_and_deliver(&cmd.thread_id, &text)
-                    .await
-                    .map(|tid| format!("已向 {tid} 投递打回指令（起了新的一轮）"))
-                    .map_err(|e| e.to_string())
-            }
-        }
     }
 
     /// 准备并投递一轮,**不发任何 RPC 响应帧**。
@@ -571,7 +487,6 @@ where
                 image_blocks: prepared.image_blocks,
                 image_refs: prepared.image_refs,
                 display_text: prepared.display_text,
-                lead_request_id: None,
             })
             .await
         {
@@ -618,40 +533,44 @@ where
             .ok_or_else(|| anyhow::anyhow!("this launcher has no lead target"))?;
         // `mut` 只为下方冷启动的历史恢复:「先建空会话、再就地填入历史」是
         // `apply_session` 的形式,它保住的正是 session 的 `Arc`(见那里的说明)。
-        let mut built = (self.build_agent)(
-            None,
-            Path::new(&target.cwd),
-            crate::thread_store::ThreadMode::Normal,
-        )?;
+        // 实时门控:开关关闭时不注入组长角色提示词(与 `resume.rs` / `assembly.rs` 同口径)。
+        let inject_lead_prompt = crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate));
+        let mut built = crate::server::with_session_is_lead(inject_lead_prompt, || {
+            (self.build_agent)(
+                None,
+                Path::new(&target.cwd),
+                crate::thread_store::ThreadMode::Normal,
+            )
+        })?;
         let model = built.agent.config().model.clone();
 
         // 组长已在本进程内打开时,直接往它已有的 driver 投递,不必重建
         // (重建会丢掉该会话已累积的上下文,并让正在跑的那轮被替换)。
         if let Some(session) = self.threads.get(&target.thread_id) {
             let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
-            let text = format!("[来自会话 {}] {}", envelope.from_thread_id, envelope.text);
+            let text = format!(
+                "[来自会话 {}] {}",
+                envelope.from_thread_id, envelope.message
+            );
             // 与 `thread/resume` 同款:激活只在本 thread 首次起 driver 时做。
             let activate = self
                 .pending_activation
                 .get(&target.thread_id)
                 .cloned()
                 .flatten();
-            let send = session
-                .prompt_tx
-                .send(TurnPrompt {
-                    turn_id,
-                    prompt: text.clone(),
-                    activate,
-                    attachments: Vec::new(),
-                    image_blocks: Vec::new(),
-                    image_refs: Vec::new(),
-                    display_text: text,
-                    // 唯一会带身份的构造点:本轮就是替这条阻塞投递跑的,收尾时
-                    // 只回填这一个 request_id(见 `settle_pending_lead_replies`)。
-                    lead_request_id: envelope.request_id.clone(),
-                })
-                .await;
-            return match send {
+            // 非阻塞投递:`deliver_to_lead` 跑在主循环的 `select!` 分支里,在
+            // 这里 `await` 一个满队列会把**整个主循环**(所有会话的 RPC、所有
+            // 驱动 tick)钉住。`try_send` 失败即丢弃并记录,组长下一次被事件唤醒
+            // 时仍能看到后续消息——丢一条留言远好过冻住宿主。
+            return match session.prompt_tx.try_send(TurnPrompt {
+                turn_id,
+                prompt: text.clone(),
+                activate,
+                attachments: Vec::new(),
+                image_blocks: Vec::new(),
+                image_refs: Vec::new(),
+                display_text: text,
+            }) {
                 Ok(()) => {
                     // 组长热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
                     if let Err(e) = session.store.mark_input(&target.thread_id) {
@@ -662,7 +581,20 @@ where
                     }
                     Ok(target.thread_id)
                 }
-                Err(_) => Err(anyhow::anyhow!("lead driver is gone")),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    eprintln!(
+                        "[app-server] lead prompt queue full for {}; dropping ask_lead message",
+                        target.thread_id
+                    );
+                    Ok(target.thread_id)
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    eprintln!(
+                        "[app-server] lead prompt channel closed for {}",
+                        target.thread_id
+                    );
+                    Err(anyhow::anyhow!("lead driver is gone"))
+                }
             };
         }
 
@@ -748,10 +680,7 @@ where
             None,
             None,
             self.lead_inbox,
-            self.lead_replies,
-            self.lead_control,
-            self.lead_control_replies,
-            Some(self.lead_agent_enabled),
+            Some(self.lead_gate),
             // 组长会话不是驱动会话，没有驱动方句柄可注入。
             Vec::new(),
             self.live_settings,
@@ -776,7 +705,7 @@ where
         let params = json!({
             "threadId": target.thread_id,
             "input": [{ "type": "text",
-                        "text": format!("[来自会话 {}] {}", envelope.from_thread_id, envelope.text) }],
+                        "text": format!("[来自会话 {}] {}", envelope.from_thread_id, envelope.message) }],
         });
         #[allow(unused_mut)]
         let mut prepared =
@@ -806,7 +735,6 @@ where
                 image_blocks: prepared.image_blocks,
                 image_refs: prepared.image_refs,
                 display_text: prepared.display_text,
-                lead_request_id: envelope.request_id.clone(),
             })
             .await;
         if send_result.is_err() {

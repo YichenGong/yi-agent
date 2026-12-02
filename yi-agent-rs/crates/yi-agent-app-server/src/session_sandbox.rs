@@ -222,7 +222,39 @@ pub fn resolve_activation_baseline(
     configured: SandboxBaseline,
     has_history: bool,
 ) -> ResolvedSandboxBaseline {
-    if saved.is_none() && trusted_live.is_none() && !has_history {
+    resolve_activation_baseline_for_role(
+        saved,
+        trusted_live,
+        explicit_host,
+        configured,
+        has_history,
+        false,
+    )
+}
+
+/// [`resolve_activation_baseline`] with the conversation's role as an input.
+///
+/// `is_lead` exists because a lead is the one conversation whose history is
+/// *not* evidence of tools having run under unrecorded values. Leads are seeded
+/// lazily by `thread/listAll` / `thread/lead` / `resolve_lead_target`, i.e.
+/// outside `thread/start`, so a lead meta created before baselines were
+/// persisted has `sandbox_baseline == None`. Its `.jsonl` may also be missing
+/// (never ran) or present from a turn taken while the old default still
+/// applied. Either way, falling back to read-only would silently cripple the
+/// project lead after every restart on an upgraded install.
+///
+/// The exception is deliberately narrow: only "lead with no saved and no live
+/// baseline" adopts today's default. A lead that *did* record a baseline keeps
+/// exactly that baseline, through the ordinary trust order below.
+pub fn resolve_activation_baseline_for_role(
+    saved: Option<SandboxBaseline>,
+    trusted_live: Option<SandboxBaseline>,
+    explicit_host: Option<SandboxBaseline>,
+    configured: SandboxBaseline,
+    has_history: bool,
+    is_lead: bool,
+) -> ResolvedSandboxBaseline {
+    if saved.is_none() && trusted_live.is_none() && (is_lead || !has_history) {
         // Never ran: seed from today's default (still narrowed by the host) and
         // mark it for persistence.
         return ResolvedSandboxBaseline {

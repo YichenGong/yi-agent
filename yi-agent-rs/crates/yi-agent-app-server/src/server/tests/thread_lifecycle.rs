@@ -2120,13 +2120,11 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
-        crate::lead::LeadReplies::new(),
-        crate::lead_control::LeadControlInbox::new(),
-        crate::lead_control::LeadControlReplies::new(),
+        &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(true),
+        Some(&crate::lead_gate::constant(true)),
         Vec::new(),
     )
     .expect("tooling");
@@ -2546,31 +2544,6 @@ fn parse_resume_hints_is_bounded_and_skips_malformed() {
 
     assert!(parse_resume_hints(None).is_empty());
     assert!(parse_resume_hints(Some(&json!("nope"))).is_empty());
-}
-
-/// 打回到不在场的冷会话：回错，不起轮。
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reject_to_an_unknown_thread_is_an_error() {
-    let (mut h, dir) = isolated_harness().await;
-    h.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
-        .await;
-    let _ = read_response(&mut h, 1).await;
-    let project_key = crate::thread_store::ThreadStore::new(dir.path()).project_key();
-    let request_id = "ctl-2".to_string();
-    let rx = h.lead_control_replies.register(request_id.clone());
-    assert!(h.lead_control.send(crate::lead_control::LeadControlCmd {
-        project_key,
-        kind: crate::lead_control::LeadControlKind::Reject,
-        thread_id: "thread-does-not-exist".to_string(),
-        reason: "x".to_string(),
-        request_id,
-    }));
-    let outcome = tokio::time::timeout(EVENT_WAIT, rx)
-        .await
-        .expect("the main loop must answer")
-        .expect("an outcome");
-    assert!(outcome.is_err(), "an unreachable target must be an error");
-    h.shutdown().await;
 }
 
 /// `thread/fork` 的最小闭环：返回新 id、落盘能看到、源会话字节不变。

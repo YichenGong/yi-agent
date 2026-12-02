@@ -115,8 +115,6 @@ pub(crate) async fn handle(
                 state.threads,
                 state.turn_rx,
                 &thread_id,
-                state.pending_lead_replies,
-                state.lead_replies,
             )
             .await
             {
@@ -250,7 +248,14 @@ pub(crate) async fn handle(
                 with_session_extra_roots(extra_roots.clone(), || {
                     with_session_reasoning_effort(loaded.meta.reasoning_effort.clone(), || {
                         with_session_preserve_thinking(loaded.meta.preserve_thinking, || {
-                            (state.build_agent)(Some(session), Path::new(&cwd), mode)
+                            // 组长身份取自**落盘 meta**(唯一权威),不是标题或 cwd,且必须
+                            // 与 `lead_gate` 实时状态做「与」运算(spec §4.3/§4.5):开关关闭时
+                            // 既有组长按普通会话恢复,不注册组长工具,也不应再拿到组长角色提示词。
+                            crate::server::with_session_is_lead(
+                                crate::lead_gate::is_lead_agent_enabled(Some(state.lead_gate))
+                                    && crate::thread_store::is_lead_meta(&loaded.meta),
+                                || (state.build_agent)(Some(session), Path::new(&cwd), mode),
+                            )
                         })
                     })
                 })
@@ -285,7 +290,9 @@ pub(crate) async fn handle(
             // today's defaults: `state.cfg.sandbox` is what *new* conversations
             // start with, and applying it here would silently widen a session
             // resumed after an unrelated settings change.
-            let resolved_baseline = crate::session_sandbox::resolve_activation_baseline(
+            // 组长是唯一「历史不等于未记录证据」的会话：它是懒建出来的，
+            // 建的时候可能还没有基线机制。见 `resolve_activation_baseline_for_role`。
+            let resolved_baseline = crate::session_sandbox::resolve_activation_baseline_for_role(
                 loaded.meta.sandbox_baseline,
                 None,
                 None,
@@ -294,6 +301,7 @@ pub(crate) async fn handle(
                     state.cfg.sandbox_promotable,
                 ),
                 has_history,
+                crate::thread_store::is_lead_meta(&loaded.meta),
             );
             if let Some(warning) = resolved_baseline.warning {
                 tracing::warn!(
@@ -327,16 +335,14 @@ pub(crate) async fn handle(
                 // 重建 agent 时下发到工厂的根集一致。
                 extra_roots.clone(),
                 state.lead_inbox,
-                state.lead_replies,
-                state.lead_control,
-                state.lead_control_replies,
                 // resume 路径：meta 已在盘上，起点取已落盘的 `anchor_sha`。
                 // 旧会话没有该字段时是 `None`——那表示「无起点」，按方案 1 不回填。
                 loaded.meta.anchor_sha.clone(),
-                Some(state.lead_agent_enabled),
+                Some(state.lead_gate),
                 // resume 不重注环境变量：`session_env` 在会话装配期定值，
                 // 重开时沿用同一口径（空集），与 `thread/start` 一致。
                 Vec::new(),
+                state.workspaces,
                 state.live_settings,
                 Some(resolved_baseline.baseline),
                 built,

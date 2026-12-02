@@ -83,6 +83,12 @@ function harness(
     initialPinned?: unknown[];
     /** 握手开始时内存里持有的列表 ETag。 */
     initialEtag?: string | null;
+    /**
+     * 已登记的连接表。缺省为空表（此时 `forGlobalReads()` 回落成活动 client）。
+     * 远端槽位用例用它放一个**本地** client，验证 `flags/list` 问的是槽位而不是
+     * 「当前活动连接」——远端在跑自己的二进制，它的 flag 值描述的是那台机器。
+     */
+    registry?: ClientRegistry<RpcClient>;
   } = {},
 ) {
   const events: string[] = [];
@@ -134,11 +140,9 @@ function harness(
   clientRef.current = client;
 
   const handshake = createHandshakeRecovery({
-    activeSlotRef: { current: LOCAL_SLOT },
     clientRef,
-    registryRef: { current: new ClientRegistry<RpcClient>() },
+    registryRef: { current: options.registry ?? new ClientRegistry<RpcClient>() },
     syncPlanRef: { current: null },
-    leadEnsured: { current: false },
     sess: {
       refreshWorkspaces: async () => {
         requests.push("workspace/list");
@@ -172,7 +176,7 @@ function harness(
     setTagNames: () => {},
     setCurrentError: (msg: string) => events.push(`currentError:${msg}`),
     setBuildKind: () => {},
-    setLeadAgentEnabled: () => {},
+    setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
     watchmanTouchedRef: { current: true },
     islandTouchedRef: { current: options.islandTouched ?? false },
@@ -256,6 +260,43 @@ describe("握手与轨迹就绪的顺序", () => {
     expect(requests.filter((m) => m === "flags/list")).toHaveLength(1);
     // 看板派发已整条移除：即便 flags 里带着旧键，也一条看板事件都不该出现。
     expect(events.filter((e) => e.startsWith("kanban:"))).toEqual([]);
+  });
+
+  it("flags/list 问当前槽位而不是本地全局读取器，且不再补建组长", async () => {
+    // 本地槽位与活动槽位是两个不同的 client：只有「活动槽位」那个才反映用户
+    // 眼下所在项目的宿主。旧实现用 `forGlobalReads()`（恒本地）读组长开关，
+    // 于是连远端项目时侧栏会按本机的开关值渲染组长样式。
+    const seen = { local: 0, active: 0 };
+    const local = {
+      request: (method: string) => {
+        if (method === "flags/list") {
+          seen.local += 1;
+          return Promise.resolve({ flags: [{ name: "lead_agent", enabled: false }] });
+        }
+        return Promise.reject(new Error("local must only serve flags/list here"));
+      },
+    } as unknown as RpcClient;
+    const registry = new ClientRegistry<RpcClient>();
+    registry.put(LOCAL_SLOT, local);
+
+    const { handshake, events, requests } = harness({
+      registry,
+      flags: [{ name: "lead_agent", enabled: true }],
+      methods: {
+        "flags/list": () => {
+          seen.active += 1;
+          return Promise.resolve({ flags: [{ name: "lead_agent", enabled: true }] });
+        },
+      },
+    });
+    await handshake();
+
+    // 活动槽位的答案胜出（true），本地那份不被采用。
+    expect(seen.active).toBe(1);
+    expect(seen.local).toBe(0);
+    expect(events).toContain("lead:true");
+    // 组长由服务端 listAll 懒建，客户端不再补建：一个 thread/lead 都不该发出。
+    expect(requests.filter((m) => m === "thread/lead")).toHaveLength(0);
   });
 
   it("读不到 flags 时也不派发看板开关状态", async () => {
