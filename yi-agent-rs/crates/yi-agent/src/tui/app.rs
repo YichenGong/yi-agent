@@ -7138,9 +7138,9 @@ mod tests {
                 objective: "实现 parser".into(),
                 mode: Some("coding".into()),
                 model: None,
-
                 sandbox: None,
                 fork_token: None,
+                subagent_role: None,
             },
         )
         .unwrap();
@@ -7292,6 +7292,8 @@ mod tests {
                     historical_execution_state: None,
                     objective: None,
                     last_step: None,
+                    subagent_role: None,
+                    model: None,
                 },
                 yi_agent_store::ipc::IpcTaskSummary {
                     task_id: "child".into(),
@@ -7305,6 +7307,8 @@ mod tests {
                     historical_execution_state: None,
                     objective: None,
                     last_step: None,
+                    subagent_role: None,
+                    model: None,
                 },
             ],
             Some("root"),
@@ -7332,6 +7336,8 @@ mod tests {
                 historical_execution_state: None,
                 objective: None,
                 last_step: None,
+                subagent_role: None,
+                model: None,
             }],
             None,
             "暂无任务",
