@@ -378,16 +378,77 @@ describe("MessageInput", () => {
       expect(onInterrupt).not.toHaveBeenCalled();
     });
 
-    it("keeps mobile running turns Stop-only and Enter inert", () => {
+    it("shows Stop on mobile running turn when empty, switches to Send on input, and keeps Enter inert", () => {
       const onSend = vi.fn(async () => true);
       const onInterrupt = vi.fn();
-      renderInput({ isMobile: true, turnActive: true, onSend, onInterrupt, value: "draft" });
+      renderInput({ isMobile: true, turnActive: true, onSend, onInterrupt, value: "" });
+
+      // 空输入：仅显示 Stop，不显示 Send。
       expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
-      fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
-      expect(onSend).not.toHaveBeenCalled();
-      expect(onInterrupt).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
       expect(onInterrupt).toHaveBeenCalledTimes(1);
+
+      const textarea = screen.getByRole("textbox");
+      // 纯空格：仍视为无输入，保持 Stop（误敲空格不该把 Stop 藏起来）。
+      fireEvent.change(textarea, { target: { value: "   " } });
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+      expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
+
+      // 输入有效文本：Stop 隐藏，切换为 Send；Enter 仍只换行，不发送。
+      fireEvent.change(textarea, { target: { value: "draft" } });
+      expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      expect(onSend).not.toHaveBeenCalled();
+      expect(onInterrupt).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+      expect(onSend).toHaveBeenCalledWith("draft");
+
+      // 清空文本：Send 变回 Stop。
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+      expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
+    });
+
+    it("offers slash completion mid-turn on mobile main session", () => {
+      // 手机主会话运行中已允许输入并发送，补全弹窗也必须同步放开；
+      // 只有旁支运行中才保持关闭。
+      renderInput({ isMobile: true, turnActive: true, value: "" });
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "/" } });
+      expect(screen.getByTestId("slash-popup")).toBeTruthy();
+    });
+
+    it("switches Stop to Send on mobile running turn when attachments are pending with empty text", () => {
+      // 运行中附带附件也视作有效输入，展示 Send，由上层 App 守卫给出提示并保留附件。
+      const onSend = vi.fn(async () => false);
+      renderInput({
+        isMobile: true,
+        turnActive: true,
+        onSend,
+        value: "",
+        attachments: [{ path: "/tmp/note.pdf", name: "note.pdf", size: 12, kind: "document" }],
+      });
+      expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
+      const sendBtn = screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement;
+      expect(sendBtn.disabled).toBe(false);
+      fireEvent.click(sendBtn);
+      expect(onSend).toHaveBeenCalledWith("");
+    });
+
+    it("shows disabled Send with blocked reason on mobile running turn, then restores Stop when cleared", () => {
+      // 策略拦截（如带参数的 /back）时显示置灰的 Send + 原因提示；删空后自动回到 Stop。
+      renderInput({
+        isMobile: true,
+        turnActive: true,
+        value: "/back now",
+      });
+      expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
+      const sendBtn = screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement;
+      expect(sendBtn.disabled).toBe(true);
+      expect(screen.getByRole("status").textContent).toContain("/back");
+
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+      expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
     });
 
     it.each(["enter", "button"])("keeps rejected command input via %s", async (entry) => {
@@ -728,6 +789,26 @@ describe("MessageInput", () => {
       expect(screen.queryByTestId("slash-popup")).toBeNull();
       expect(textarea.value).toBe("/he");
     });
+
+    it("keeps completion closed inside a running side on desktop", () => {
+      // 桌面运行中的主会话照常补全，但运行中的**旁支**不补全：旁支不支持插话，
+      // 也没有能重建上下文的命令（clear/compact/fork 都被策略拒绝）。补全弹窗
+      // 在这里只会暗示一条走不通的路，所以运行中的旁支保持关闭。
+      const side = { view: "side" as const, supported: true, canControl: true };
+      const { unmount } = renderInput({
+        conversation: side,
+        turnActive: true,
+        value: "",
+      });
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "/" } });
+      expect(screen.queryByTestId("slash-popup")).toBeNull();
+      unmount();
+
+      // 对照：旁支空闲时补全照常打开（关闭只针对「运行中」）。
+      renderInput({ conversation: side, turnActive: false, value: "" });
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "/" } });
+      expect(screen.getByTestId("slash-popup")).toBeTruthy();
+    });
   });
 
   describe("mobile composer", () => {
@@ -976,7 +1057,7 @@ describe("MessageInput side routing", () => {
 describe("MessageInput mobile side commands", () => {
   const main = { view: "main" as const, supported: true, canControl: true };
 
-  it("keeps ordinary text stop-only on a running mobile parent", async () => {
+  it("switches ordinary text from Stop to Send on a running mobile parent", async () => {
     const onSend = vi.fn(async () => true);
     renderInput({
       isMobile: true,
@@ -985,10 +1066,10 @@ describe("MessageInput mobile side commands", () => {
       onSend,
       value: "extra context",
     });
-    expect(screen.queryByRole("button", { name: "命令" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
-    // Stop 打给本会话，普通文字不插话。
-    expect(onSend).not.toHaveBeenCalled();
+    // 有输入时主动作由 Stop 变成 Send：运行中也能插话，无需先打断。
+    expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    expect(onSend).toHaveBeenCalledWith("extra context");
   });
 
   it("offers an exact /btw command on a running mobile parent", async () => {
@@ -1004,7 +1085,7 @@ describe("MessageInput mobile side commands", () => {
     });
     // 只有一颗主动作：命令与 Stop 不并排，也不存在额外的「命令」按钮。
     expect(screen.queryByRole("button", { name: "命令" })).toBeNull();
-    expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "执行命令" }));
     await waitFor(() =>
       expect(onSideCommand).toHaveBeenCalledWith({
@@ -1046,7 +1127,23 @@ describe("MessageInput mobile side commands", () => {
     expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
   });
 
-  it("does not let a lookalike command bypass the mobile stop", async () => {
+  it("keeps ordinary text Stop-only on a running mobile side", async () => {
+    // 旁支不支持插话：即使有文字，运行中也只有它自己的 Stop，绝不出现 Send。
+    const onSend = vi.fn(async () => true);
+    renderInput({
+      isMobile: true,
+      conversation: { view: "side", supported: true, canControl: true },
+      turnActive: true,
+      onSend,
+      value: "follow up",
+    });
+    expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: "执行命令" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("treats a lookalike as ordinary slash input on a running mobile parent", async () => {
     const onSend = vi.fn(async () => true);
     const onSlashCommand = vi.fn(() => true);
     renderInput({
@@ -1057,11 +1154,18 @@ describe("MessageInput mobile side commands", () => {
       onSlashCommand,
       value: "/sidebar",
     });
+    // `/sidebar` 不是 `/side`：它是一条普通 slash 输入，不是旁支命令，因此
+    // 不会多出一颗「执行命令」。Enter 在手机上始终只换行。
     expect(screen.queryByRole("button", { name: "命令" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "执行命令" })).toBeNull();
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     await act(async () => {});
     expect(onSend).not.toHaveBeenCalled();
     expect(onSlashCommand).not.toHaveBeenCalled();
+    // 运行中也允许发送：点 Send 走的就是普通 slash 分派。
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() => expect(onSlashCommand).toHaveBeenCalledWith("sidebar", null));
+    expect(onSend).not.toHaveBeenCalled();
   });
 
   it("blocks side commands that carry attachments", async () => {

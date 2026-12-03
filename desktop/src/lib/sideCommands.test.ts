@@ -95,22 +95,35 @@ describe("sideInputPolicy: main view", () => {
     ).toEqual({ action: "sendMain" });
   });
 
-  it("keeps mobile main messages stop-only but permits exact side commands", () => {
+  it("returns stop on a running mobile parent only when input is empty or whitespace", () => {
     const mobile = base({ platform: "mobile", view: "main", running: true });
-    expect(sideInputPolicy({ ...mobile, text: "ordinary" }).action).toBe("stop");
+    expect(sideInputPolicy({ ...mobile, text: "" })).toEqual({ action: "stop" });
+    expect(sideInputPolicy({ ...mobile, text: "   \n\t  " })).toEqual({ action: "stop" });
+  });
+
+  it("allows mid-turn main send and exact side commands on mobile when input is non-empty", () => {
+    const mobile = base({ platform: "mobile", view: "main", running: true });
+    expect(sideInputPolicy({ ...mobile, text: "ordinary" })).toEqual({
+      action: "sendMain",
+    });
+    expect(sideInputPolicy({ ...mobile, text: "", attachmentCount: 1 })).toEqual({
+      action: "sendMain",
+    });
+    expect(sideInputPolicy({ ...mobile, text: "/sidebar" })).toEqual({
+      action: "sendMain",
+    });
+    expect(sideInputPolicy({ ...mobile, text: "/help" })).toEqual({
+      action: "sendMain",
+    });
+    expect(sideInputPolicy({ ...mobile, text: "/clear" })).toEqual({
+      action: "sendMain",
+    });
     expect(sideInputPolicy({ ...mobile, text: "/btw question" }).action).toBe(
       "executeSideCommand",
     );
     expect(sideInputPolicy({ ...mobile, text: "/side question" }).action).toBe(
       "executeSideCommand",
     );
-  });
-
-  it("keeps other commands stop-only on mobile while running", () => {
-    const mobile = base({ platform: "mobile", view: "main", running: true });
-    expect(sideInputPolicy({ ...mobile, text: "/sidebar" }).action).toBe("stop");
-    expect(sideInputPolicy({ ...mobile, text: "/help" }).action).toBe("stop");
-    expect(sideInputPolicy({ ...mobile, text: "/clear" }).action).toBe("stop");
   });
 
   it("allows commands when the mobile parent is idle", () => {
@@ -256,10 +269,13 @@ describe("sideInputPolicy: side view", () => {
 
 describe("sideInputPolicy: aliases and lookalikes", () => {
   it("is not fooled by a command prefix", () => {
+    // 前缀匹配永远不算命令：`/sides` 是一条普通消息，而不是「打开旁支」。
+    // 手机运行中也一样——它的归宿是普通发送，不是 executeSideCommand，
+    // 也不再被旧的 Stop-only 兜住。
     expect(sideInputPolicy(base({ text: "/sides" })).action).toBe("sendMain");
     expect(
       sideInputPolicy(base({ platform: "mobile", running: true, text: "/sides" })).action,
-    ).toBe("stop");
+    ).toBe("sendMain");
   });
 
   it("treats a path that starts with the command as an ordinary message", () => {

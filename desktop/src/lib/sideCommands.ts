@@ -1,11 +1,13 @@
 /**
  * 旁支命令的解析与「这条输入该做什么」的唯一判定（spec §4.1、§9.3）。
  *
- * 为什么要把判定收成一个纯函数：手机的 Stop-only 是一条**安全约束**，不是
- * 一种显示习惯。一旦它散落在「输入框的 disabled」「handleSendClick 的早退」
- * 「runSlash 的守卫」三处，就会长出第四个入口把它绕过去——而这恰恰是旁支
- * 引入时最容易犯的错（旁支需要一个例外，最省事的做法是在每个检查点各开一个
- * 口子）。所以：所有入口都问同一个 `sideInputPolicy`。
+ * 为什么要把判定收成一个纯函数：运行中能不能发、发去哪，是一条**行为约束**，
+ * 不是一种显示习惯。手机主会话运行中现在允许带内容的插话（走 `turn/interject`），
+ * 但空输入仍只给 Stop；旁支运行中则始终只给 Stop。这些规则一旦散落在「输入框的
+ * disabled」「handleSendClick 的早退」「runSlash 的守卫」三处，就会长出第四个
+ * 入口把某一条绕过去——而这恰恰是旁支引入时最容易犯的错（旁支需要一个例外，
+ * 最省事的做法是在每个检查点各开一个口子）。所以：所有入口都问同一个
+ * `sideInputPolicy`。
  *
  * 三个视图维度的含义：
  * - `view`：当前在看主会话还是旁支。旁支里输入的文字属于旁支。
@@ -38,7 +40,7 @@ export type SideCommand =
  * - `sendMain`：作为普通消息发给父会话。
  * - `sendSide`：发给旁支。
  * - `executeSideCommand`：执行 `side`/`btw`/`back`/`side-close`。
- * - `stop`：Stop-only 拦截（手机主视图跑着的时候）。
+ * - `stop`：显示 Stop（旁支跑着的时候，或手机主视图跑着且无有效输入）。
  * - `blocked`：不执行、不清稿，只给出 `reason`。
  */
 export type SideInputAction =
@@ -148,8 +150,12 @@ export function sideInputPolicy(input: SideInputPolicyInput): SideInputDecision 
     return { action: input.running ? "stop" : "sendSide" };
   }
   if (input.platform === "mobile" && input.running) {
-    // 手机主视图的既有约束：运行中只有 Stop，普通文字不插话。
-    return { action: "stop" };
+    // 手机主视图运行中：没有有效输入（空或纯空格且无附件）时显示 Stop；
+    // 一旦有文字或附件就允许走主会话发送——上层按既有 `turn/interject` 投递，
+    // 与桌面的运行中插话是同一条路径，不需要新的协议。
+    if (input.text.trim() === "" && input.attachmentCount === 0) {
+      return { action: "stop" };
+    }
   }
   return { action: "sendMain" };
 }
@@ -195,8 +201,9 @@ function validateSideCommand(
         // 也没有了（服务端定向通知只发给 owner 连接，旁支不再有多端旁观）。
         return { action: "blocked", reason: "只读设备不能发起旁问" };
       }
-      // 父会话跑着也能开旁支——这正是它存在的理由。手机上 Stop-only 的既有
-      // 约束只管普通文字，不管这条显式命令（spec §9.3「精确例外」）。
+      // 父会话跑着也能开旁支——这正是它存在的理由。手机运行中的 Stop 只出现在
+      // 「无有效输入」时，所以显式命令在这里仍先被识别为命令并直接执行，
+      // 而不是被当成普通文字发出去（spec §9.3「精确例外」）。
       return { action: "executeSideCommand", command };
   }
 }

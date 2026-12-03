@@ -83,8 +83,9 @@ export function MessageInput({
   onPickAttachments: () => void;
   /**
    * 手机端（配对 iPhone / iOS webview）：软键盘没有 Shift 键，回车恒为
-   * `shiftKey === false`。此时把回车让给「换行」，发送与命令执行收敛到 Send 按钮；
-   * 运行中只显示 Stop。桌面端为 false，运行中也可通过 Enter/Send 提交。
+   * `shiftKey === false`。此时把回车让给「换行」，发送与命令执行收敛到一颗主动作
+   * 按钮（有输入即 Send、空稿为 Stop、命令为「执行命令」）。桌面端为 false，
+   * 运行中也可通过 Enter/Send 提交。
    */
   isMobile?: boolean;
   /** 用户移除了某个 chip；参数是附件的本地路径。 */
@@ -223,7 +224,7 @@ export function MessageInput({
   /**
    * 这条输入该做什么。**所有入口都问它**：Enter、Send、禁用判定、手机例外。
    *
-   * 散落成三处各自判断的话，旁支与手机 Stop-only 会各长出一个例外，而第四个
+   * 散落成三处各自判断的话，旁支与手机的运行中规则会各长出一个例外，而第四个
    * 入口（新加的按钮、补全确认）永远会漏掉其中一个。
    */
   /** 策略的会话侧输入（与文本无关的那一半），供弹窗补全确认时复用。 */
@@ -239,8 +240,8 @@ export function MessageInput({
   /**
    * 有没有一条**可执行**的命令（而不是普通文字）。
    *
-   * 手机上运行中只显示 Stop，但旁支命令是显式例外：用户敲了 `/btw ...` 却只
-   * 看到 Stop，会以为功能不存在。为真时额外给出一颗「命令」按钮。
+   * 命令优先于发送：用户敲了 `/btw ...` 却点了 Send，会以为功能不存在。手机上
+   * 为真时主动作切到「执行命令」（仪表盘上仍只有一颗按钮）。
    */
   const hasSideCommand =
     policy.action === "executeSideCommand" &&
@@ -443,7 +444,7 @@ export function MessageInput({
   // 附件已在路上时按钮要亮着，否则「只发文件」这条路径在 UI 上根本走不通。
   //
   // 旁支里「运行中」时 Send 换成本会话的 Stop（见下方渲染）；策略判 `stop`
-  // 时只保留 Stop，普通文字不得插话。
+  // 时（手机主视图运行中且草稿为空）保留 Stop，其它情况允许发送。
   //
   // 旁支里不用 `sending` 禁用输入区：一次提交还在路上时用户仍要能编辑、能打
   // `/back`、能点 Stop。「别重复发」由 `takeLock` 按会话身份保证，而不是把整个
@@ -510,9 +511,9 @@ export function MessageInput({
               setCommandBlocked(null);
               onDraftChange(next);
               // Re-arm the popup whenever the text still looks like a command name.
-              // Desktop commands remain available mid-turn; mobile keeps its
-              // Stop-only running state.
-              setPopupOpen((!turnActive || !isMobile) && /^\/[^\s/]*$/.test(next.trim()));
+              // Main-session turns accept mid-turn input on both desktop and mobile;
+              // running side sessions remain Stop-only, so their popup stays shut.
+              setPopupOpen((!turnActive || !isSideView) && /^\/[^\s/]*$/.test(next.trim()));
             }}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
@@ -622,55 +623,44 @@ export function MessageInput({
               <ModeChip mode={mode} onChange={onModeChange} disabled={mode === null} />
               {modelPicker}
               {/*
-               * **一个主动作**。手机上尤其重要：软键盘没有 Enter-to-send，用户
-               * 唯一的出口就是这颗按钮，所以它必须根据输入自己变成「执行命令 /
-               * Stop / Send」，而不是并排三个按钮让用户猜该点哪个。
+               * 桌面（`!isMobile`）：Stop 与 Send 是**两颗独立**的按钮，也是既有
+               * 行为——运行中仍然可以投递插话，同时 Stop 必须随手可点。旁支运行中
+               * 只有它自己的 Stop：旁支不插话、不排队（spec §4.2），不能因为桌面
+               * 主会话可以插话就把 Send 也留给旁支。
                *
-               * 顺序就是策略的顺序：
-               * 1. 有一条**可执行**命令 → 执行它（桌面与手机都一样；这条是手机
-               *    Stop-only 的精确例外，`/btw ...`、`/back` 都走这里）。
-               * 2. 该轮在跑 → Stop（旁支里是旁支自己的 Stop）。
-               * 3. 否则 → Send。
-               */}
-              {/*
-               * Stop 与 Send 是**两颗独立**的按钮（桌面如此，也是既有行为）：
-               * 运行中仍然可以投递插话，同时 Stop 必须随手可点。
-               *
-               * 手机只留**一个主动作**：软键盘没有 Enter-to-send，用户唯一的出口
-               * 就是这颗按钮，所以它按输入自己变成「执行命令 / Stop / Send」。
-               * 也不能靠前缀（`/b`）绕过 Stop-only——只有**精确可执行**的命令
-               * 才切走 Stop（`policy.action === "executeSideCommand"`）。
+               * 手机（`isMobile`）：软键盘没有 Enter-to-send，用户唯一的出口就是
+               * 这颗按钮，所以工具栏右侧**恒为一颗**主动作，按输入自己决定是哪一颗：
+               * 1. 旁支运行中 → 它自己的 Stop（可编辑，但不可发送）。
+               * 2. 有一条**可执行**命令 → 「执行命令」（`/btw ...`、`/back` 都走
+               *    这里；不能靠前缀 `/b` 绕过）。
+               * 3. 主会话运行中且策略判「无有效输入」→ Stop（空稿/纯空格，
+               *    误敲空格不该把 Stop 藏起来）。
+               * 4. 否则 → Send（有文字或附件即可运行中插话，走 turn/interject）。
                *
                * 任何情况下都不再有第三颗「命令」按钮：命令与发送共用同一条分派
                * 与同一个主动作（spec §4.2）。
                */}
-              {turnActive && (
-                <button
-                  type="button"
-                  onClick={onInterrupt}
-                  disabled={stopDisabled}
-                  className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50 max-md:ml-auto"
-                >
-                  Stop
-                </button>
-              )}
-              {/*
-               * 旁支运行中：只有它自己的 Stop。文字仍可编辑，但「可编辑」不等于
-               * 「可发送」——旁支不插话、不排队（spec §4.2）。这里不能因为桌面
-               * 端主会话可以插话，就把 Send 也留给旁支。
-               */}
-              {/* 手机：命令与 Stop 共用同一颗主动作（不并排第三颗按钮）。 */}
-              {isSideView && turnActive ? null : isMobile && hasSideCommand ? (
-                <button
-                  type="button"
-                  onClick={handleSendClick}
-                  disabled={disabled || compacting}
-                  className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
-                >
-                  执行命令
-                </button>
-              ) : (
-                (!isMobile || !turnActive) && (
+              {isMobile ? (
+                (isSideView && turnActive) ||
+                (!hasSideCommand && turnActive && policy.action === "stop") ? (
+                  <button
+                    type="button"
+                    onClick={onInterrupt}
+                    disabled={stopDisabled}
+                    className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50 max-md:ml-auto"
+                  >
+                    Stop
+                  </button>
+                ) : hasSideCommand ? (
+                  <button
+                    type="button"
+                    onClick={handleSendClick}
+                    disabled={disabled || compacting}
+                    className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
+                  >
+                    执行命令
+                  </button>
+                ) : (
                   <button
                     type="button"
                     onClick={handleSendClick}
@@ -680,6 +670,29 @@ export function MessageInput({
                     {compacting ? "压缩中…" : "Send"}
                   </button>
                 )
+              ) : (
+                <>
+                  {turnActive && (
+                    <button
+                      type="button"
+                      onClick={onInterrupt}
+                      disabled={stopDisabled}
+                      className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50 max-md:ml-auto"
+                    >
+                      Stop
+                    </button>
+                  )}
+                  {!(isSideView && turnActive) && (
+                    <button
+                      type="button"
+                      onClick={handleSendClick}
+                      disabled={sendDisabled}
+                      className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
+                    >
+                      {compacting ? "压缩中…" : "Send"}
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </div>
