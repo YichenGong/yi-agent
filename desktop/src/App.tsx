@@ -259,6 +259,14 @@ const emptyStorageLike: StorageLike = {
 // 保留同名 re-export，既有 import 点与测试断言都不用改。
 export { REPAIR_REMOVED_TEXT } from "./lib/repairCopy";
 
+/**
+ * 冷态首次发送时，「运行环境正在准备」提示的延迟上屏时间（毫秒）。
+ *
+ * 唤醒通常只要几十到一两百毫秒，立刻上屏再清掉只会让用户看到一闪。拖过这个
+ * 窗口仍在等才值得提示；窗口内就绪则全程不弹（spec §3.2）。
+ */
+export const PREPARING_NOTICE_DELAY_MS = 400;
+
 export default function App() {
   // Per-thread state lives in a mutable store; the `force` tick is how React
   // learns that a view changed (the views are mutated in place, not setState'd).
@@ -4008,8 +4016,28 @@ export default function App() {
       const revision = selectionRevision.current;
       const submittedDraft = target?.draft;
       const preparing = "运行环境正在准备，完成后发送；切换会话或修改草稿将取消本次发送";
-      if (target) target.session.lastError = preparing;
-      force((v) => v + 1);
+      // 「这次等待还作数吗」的**唯一**判据。延迟提示与超时分支都要用它：窗口内
+      // 换了会话/改了草稿/换了连接/进了旁支，就不该再弹等待条，也不该续发。
+      const isStillWaiting = () =>
+        clientRef.current === c &&
+        selectionRevision.current === revision &&
+        store.currentId === id &&
+        store.peek(id) === target &&
+        target?.draft === submittedDraft &&
+        sideSessionRef.current.active === null;
+
+      // 不立刻写提示：绝大多数唤醒在 100ms 量级，同步上屏再清掉只会闪一下。
+      // 只有拖过 `PREPARING_NOTICE_DELAY_MS` 仍在等，才把长提示摆出来。
+      let noticeShown = false;
+      const noticeTimer = window.setTimeout(() => {
+        if (!isStillWaiting() || !pendingResumes.current.has(id)) return;
+        if (target) {
+          target.session.lastError = preparing;
+          noticeShown = true;
+          force((v) => v + 1);
+        }
+      }, PREPARING_NOTICE_DELAY_MS);
+
       let waitTimer: number | undefined;
       const activated = await Promise.race([
         activating.activation,
@@ -4017,21 +4045,37 @@ export default function App() {
           waitTimer = window.setTimeout(() => resolve("timeout"), SYNC_IDLE_TIMEOUT_MS);
         }),
       ]);
+      // 两边都清：激活先到就别再弹等待条，超时先到就别再留一个空转的等待定时器。
+      window.clearTimeout(noticeTimer);
       window.clearTimeout(waitTimer);
+
       if (activated === "timeout") {
-        if (store.peek(id) === target && target?.session.lastError === preparing) {
+        // 超时前没来得及弹提示（窗口内就超时了）也要说一句，否则用户只看到
+        // 什么都没发生；已经弹过提示的就换成「本次发送已取消」。
+        if (
+          store.peek(id) === target &&
+          target &&
+          (target.session.lastError === preparing || (!noticeShown && isStillWaiting()))
+        ) {
           target.session.lastError = "运行环境仍未就绪，本次发送已取消；草稿已保留，请稍后重新发送";
           force((v) => v + 1);
         }
         return false;
       }
-      if (target?.session.lastError === preparing) {
+      if (noticeShown && target?.session.lastError === preparing) {
         target.session.lastError = null;
         force((v) => v + 1);
       }
-      if (!activated || clientRef.current !== c || selectionRevision.current !== revision ||
-          store.currentId !== id || store.peek(id) !== target || target?.draft !== submittedDraft ||
-          sideSessionRef.current.active !== null || pendingResumes.current.has(id)) return false;
+      if (!activated) {
+        // 400ms 内唤醒就失败了：等待条还没来得及出现，若不在这里说原因，用户
+        // 会以为点击发送毫无反应。草稿原样保留，重试走点击发送那条路。
+        if (isStillWaiting() && target?.activationError) {
+          target.session.lastError = `运行环境未就绪：${target.activationError}；请重新选择此会话以重试`;
+          force((v) => v + 1);
+        }
+        return false;
+      }
+      if (!isStillWaiting() || pendingResumes.current.has(id)) return false;
     }
     const syncState = store.peek(id)?.syncState;
     if (syncState === "syncing" || syncState === "failed") {

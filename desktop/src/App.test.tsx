@@ -7915,7 +7915,13 @@ describe("App 同步状态机（手机端黑屏）", () => {
     render(<App />);
     await waitFor(() => expect(document.querySelector(".app-statusbar")?.textContent).toContain("已连接"));
     typeAndSendOnDesktop("wait for explicit send again");
-    expect(document.body.textContent).toContain("运行环境正在准备");
+    // 提示延迟 400ms 上屏（spec §3.2）：先确认窗口内**没有**提示，越过窗口后
+    // 才出现——这条既守住「不秒弹」，也保住本用例真正的断言（切走再切回不误发）。
+    expect(document.body.textContent).not.toContain("运行环境正在准备");
+    await waitFor(
+      () => expect(document.body.textContent).toContain("运行环境正在准备"),
+      { timeout: 1000 },
+    );
     fireEvent.click(screen.getByText("two"));
     fireEvent.click(screen.getByText("one"));
     await act(async () => { finish(resumeOk("t1")); });
@@ -10830,6 +10836,138 @@ describe("App remote stage2 paged history + lazy activation", () => {
     await waitFor(() =>
       expect(clients[1].requests.filter((r) => r.method === "thread/resume")).toHaveLength(1),
     );
+  });
+
+  // ---- 「运行环境正在准备」延迟 400ms 提示（spec §3.2） ----
+  //
+  // 冷态远端首次发送要先唤醒运行环境。唤醒通常只要几十到一两百毫秒，原来的实现
+  // 却在 `send()` 里同步把长提示写进横幅、唤醒完又立刻清掉，视觉上闪一下。现在
+  // 延迟 `PREPARING_NOTICE_DELAY_MS` 才提示：窗口内就绪则完全不弹；窗口内失败
+  // 必须给出失败提示（否则用户觉得点发送毫无反应）；窗口内切会话/改草稿则什么
+  // 都不弹、也不误发。
+  it("does not flash the preparing notice when activation finishes within 400ms", async () => {
+    vi.useFakeTimers();
+    try {
+      asRemote();
+      state.dataSources["thread/readItems"] = () => ({
+        items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+      });
+      let finishResume: ((v: unknown) => void) | null = null;
+      state.dataSources["thread/resume"] = () =>
+        new Promise((resolve) => { finishResume = resolve; });
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByText("tail message")).toBeTruthy();
+
+      typeMobile("quick send");
+      clickSend();
+      await act(async () => { await vi.advanceTimersByTimeAsync(399); });
+      expect(document.body.textContent).not.toContain("运行环境正在准备");
+
+      await act(async () => {
+        (finishResume as ((v: unknown) => void) | null)?.(resumeOk("t1"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(document.body.textContent).not.toContain("运行环境正在准备");
+      expect(requests("turn/start")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the preparing notice after 400ms and clears it once activation completes", async () => {
+    vi.useFakeTimers();
+    try {
+      asRemote();
+      state.dataSources["thread/readItems"] = () => ({
+        items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+      });
+      let finishResume: ((v: unknown) => void) | null = null;
+      state.dataSources["thread/resume"] = () =>
+        new Promise((resolve) => { finishResume = resolve; });
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      typeMobile("slow send");
+      clickSend();
+      await act(async () => { await vi.advanceTimersByTimeAsync(399); });
+      expect(document.body.textContent).not.toContain("运行环境正在准备");
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(document.body.textContent).toContain(
+        "运行环境正在准备，完成后发送；切换会话或修改草稿将取消本次发送",
+      );
+
+      await act(async () => {
+        (finishResume as ((v: unknown) => void) | null)?.(resumeOk("t1"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(document.body.textContent).not.toContain("运行环境正在准备");
+      expect(requests("turn/start")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never shows the preparing notice if the user edits draft or switches thread within 400ms", async () => {
+    vi.useFakeTimers();
+    try {
+      asRemote();
+      state.dataSources["thread/readItems"] = () => ({
+        items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+      });
+      let finishResume: ((v: unknown) => void) | null = null;
+      state.dataSources["thread/resume"] = () =>
+        new Promise((resolve) => { finishResume = resolve; });
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      typeMobile("first draft");
+      clickSend();
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      typeMobile("edited draft");
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(document.body.textContent).not.toContain("运行环境正在准备");
+
+      await act(async () => {
+        (finishResume as ((v: unknown) => void) | null)?.(resumeOk("t1"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(requests("turn/start")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows activation error instead of staying silent if activation fails within 400ms", async () => {
+    vi.useFakeTimers();
+    try {
+      asRemote();
+      state.dataSources["thread/readItems"] = () => ({
+        items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+      });
+      let rejectResume: ((e: unknown) => void) | null = null;
+      state.dataSources["thread/resume"] = () =>
+        new Promise((_resolve, reject) => { rejectResume = reject; });
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      typeMobile("will fail");
+      clickSend();
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(document.body.textContent).not.toContain("运行环境正在准备");
+
+      await act(async () => {
+        (rejectResume as ((e: unknown) => void) | null)?.({ code: -1, message: "agent crashed" });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(document.body.textContent).not.toContain("运行环境正在准备");
+      expect(document.body.textContent).toContain("运行环境未就绪：agent crashed");
+      expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe("will fail");
+      expect(requests("turn/start")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("resets runtimeState on reconnect and activates before reading the diff", async () => {
