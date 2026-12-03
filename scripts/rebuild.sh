@@ -527,8 +527,29 @@ build_cli() {
 }
 
 # --- B. 桌面 App ----------------------------------------------------------
+# 映射 rebuild.sh 的 PROFILE（dev/stable）到桌面壳 build.rs 识别的
+# YI_AGENT_BUILD_KIND（dev/release）。
+#
+# Tauri build 默认走 Cargo release profile，若不显式传 YI_AGENT_BUILD_KIND，
+# desktop/src-tauri/build.rs 会把壳编成 release，导致与 dev sidecar 分裂
+# （设置页能打开实验开关，但壳把 Remote SSH 等 dev-only 入口全藏起来）。
+# 若调用方已显式设了 YI_AGENT_BUILD_KIND，则尊重外部覆盖。
+desktop_build_kind() {
+  if [ -n "${YI_AGENT_BUILD_KIND:-}" ]; then
+    printf '%s\n' "$YI_AGENT_BUILD_KIND"
+    return 0
+  fi
+  if [ "$PROFILE" = "stable" ]; then
+    printf 'release\n'
+  else
+    printf 'dev\n'
+  fi
+}
+
 build_desktop() {
-  log "B. 编译桌面 App (release, 版本 $VERSION)"
+  local build_kind
+  build_kind="$(desktop_build_kind)"
+  log "B. 编译桌面 App (release, build_kind=$build_kind, 版本 $VERSION)"
 
   local sidecar_src="$RS_DIR/target/release/yi-agent"
   [ -x "$sidecar_src" ] || die "缺 sidecar 源 ${sidecar_src}；先跑 './scripts/rebuild.sh cli'"
@@ -541,7 +562,7 @@ build_desktop() {
   #
   # 只出 app：dmg 必须在签名之后从成品 .app 生成，否则打进去的是待签名的
   # 旧快照（打包器会快照 .app 目录，签名在其后做就变成了发出去的东西）。
-  ( cd "$DESKTOP_DIR" && npm run tauri -- build \
+  ( cd "$DESKTOP_DIR" && YI_AGENT_BUILD_KIND="$build_kind" npm run tauri -- build \
       --config "{\"version\":\"$VERSION\",\"bundle\":{\"targets\":[\"app\"]}}" )
 
   local app_src="$DESKTOP_DIR/src-tauri/target/release/bundle/macos/yi-agent.app"
