@@ -641,7 +641,8 @@ export function MessageInput({
                * 与同一个主动作（spec §4.2）。
                */}
               {isMobile ? (
-                isSideView && turnActive ? (
+                (isSideView && turnActive) ||
+                (!hasSideCommand && turnActive && policy.action === "stop") ? (
                   <button
                     type="button"
                     onClick={onInterrupt}
@@ -658,15 +659,6 @@ export function MessageInput({
                     className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
                   >
                     执行命令
-                  </button>
-                ) : turnActive && policy.action === "stop" ? (
-                  <button
-                    type="button"
-                    onClick={onInterrupt}
-                    disabled={stopDisabled}
-                    className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50 max-md:ml-auto"
-                  >
-                    Stop
                   </button>
                 ) : (
                   <button

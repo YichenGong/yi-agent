@@ -417,6 +417,40 @@ describe("MessageInput", () => {
       expect(screen.getByTestId("slash-popup")).toBeTruthy();
     });
 
+    it("switches Stop to Send on mobile running turn when attachments are pending with empty text", () => {
+      // 运行中附带附件也视作有效输入，展示 Send，由上层 App 守卫给出提示并保留附件。
+      const onSend = vi.fn(async () => false);
+      renderInput({
+        isMobile: true,
+        turnActive: true,
+        onSend,
+        value: "",
+        attachments: [{ path: "/tmp/note.pdf", name: "note.pdf", size: 12, kind: "document" }],
+      });
+      expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
+      const sendBtn = screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement;
+      expect(sendBtn.disabled).toBe(false);
+      fireEvent.click(sendBtn);
+      expect(onSend).toHaveBeenCalledWith("");
+    });
+
+    it("shows disabled Send with blocked reason on mobile running turn, then restores Stop when cleared", () => {
+      // 策略拦截（如带参数的 /back）时显示置灰的 Send + 原因提示；删空后自动回到 Stop。
+      renderInput({
+        isMobile: true,
+        turnActive: true,
+        value: "/back now",
+      });
+      expect(screen.queryByRole("button", { name: /^stop$/i })).toBeNull();
+      const sendBtn = screen.getByRole("button", { name: /^send$/i }) as HTMLButtonElement;
+      expect(sendBtn.disabled).toBe(true);
+      expect(screen.getByRole("status").textContent).toContain("/back");
+
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "" } });
+      expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+      expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();
+    });
+
     it.each(["enter", "button"])("keeps rejected command input via %s", async (entry) => {
       const onSlashCommand = vi.fn(async () => false);
       const onSend = vi.fn(async () => true);
