@@ -9753,6 +9753,62 @@ describe("App 灵动岛接线", () => {
     );
   });
 
+  /**
+   * 闭环回归：后台会话跑完 → 岛上出现该已完成行 → 打开它 → 岛立即变空。
+   *
+   * 这条用例钉的是用户报的那个现象：「已经打开了已完成的任务，灵动岛上依然显示
+   * 该任务」，再点那条残留行还没反应。断链有两处，缺一条这条用例就不该绿：
+   * 1. Rust 侧 `apply_model` 收到空模型时只 `hide()`、从不推 `island://model`，
+   *    浮窗 React 状态停在上一帧；收起动画结束后的 `island_resize` 又无条件
+   *    `window.show()`，把空快照下的窗口拉回屏幕（残留行就在那里，点它会被
+   *    `IslandSnapshot` 的校验拒掉，表现为点了没反应）。
+   * 2. 前端 `buildIslandModel` 排除「当前会话」时只比 `threadId`、不比槽位。
+   *
+   * 所以这里不满足于「没有 finished 行了」——那样在旧实现里也可能通过（模型
+   * 压根没重算或没重发）。断言的是**最新一次上报就是完整空模型**。
+   */
+  it("clears the finished thread from the island once it is opened", async () => {
+    state.islandEnabledPreference = true;
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    await ready();
+
+    // t2 在后台跑完（当前会话仍是 t1）：岛上应出现一条 local:t2 的已完成行。
+    notify("turn/completed", {
+      thread_id: "t2",
+      turn_id: "u2",
+      status: "completed",
+      completed_at: 700,
+    });
+    await waitFor(() =>
+      expect(
+        reports().some((m) => {
+          const model = m as {
+            finished: Array<{ threadId: string; slot: string; outcome: string }>;
+          };
+          return model.finished.some(
+            (f) => f.threadId === "t2" && f.slot === "local" && f.outcome === "completed",
+          );
+        }),
+      ).toBe(true),
+    );
+
+    // 打开 t2（selectThread：setCurrentId + markRead + 清未读）。
+    fireEvent.click(screen.getByText("two"));
+
+    // 打开之后岛必须整帧变空，而不是继续挂着那条已完成行。
+    await waitFor(() =>
+      expect(reports()[reports().length - 1]).toEqual({
+        awaiting: [],
+        running: [],
+        finished: [],
+        finishedOverflow: 0,
+      }),
+    );
+  });
+
   it("debounces repeated identical renders into one report", async () => {
     state.islandEnabledPreference = true;
     await ready();
