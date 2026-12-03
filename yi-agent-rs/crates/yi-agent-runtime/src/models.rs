@@ -370,18 +370,20 @@ fn role_models_from_value(
         return BTreeMap::new();
     };
     let Some(object) = value.as_object() else {
-        tracing::warn!("%{source}: subagent_role_models is not an object; ignoring it");
+        tracing::warn!(source = %source, "subagent_role_models is not an object; ignoring it");
         return BTreeMap::new();
     };
     let mut out = BTreeMap::new();
     for (key, raw) in object {
         let Some(role) = SubagentRole::parse(key) else {
-            tracing::warn!("%{source}: unknown subagent role {key}; ignoring it");
+            tracing::warn!(source = %source, role = %key, "unknown subagent role; ignoring it");
             continue;
         };
         let Some(name) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             tracing::warn!(
-                "%{source}: subagent role {key} model is not a non-empty string; ignoring it"
+                source = %source,
+                role = %key,
+                "subagent role model is not a non-empty string; ignoring it"
             );
             continue;
         };

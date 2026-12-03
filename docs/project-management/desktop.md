@@ -136,7 +136,7 @@
 
 - [x] 设置页「按角色分配（高级）」折叠区与列表角色角标 — `routes.ts` 的 `MODEL_SET_SUBAGENT_ROLE`；`models.ts` 的 `SubagentRole` / `SUBAGENT_ROLE_META` / `setSubagentRoleModel` / `ModelList.subagent_role_models`；`SettingsModelsTab` 默认折叠的「按角色分配（高级）」+ 4 个角色下拉 + 覆写计数，`SettingsModelList` 按 `SUBAGENT_ROLES` 顺序展示紧凑角色角标。判据：`cd desktop && npm test` 全绿（settings 相关用例覆盖折叠态、写值、清除）— [spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md)
 
-- [x] 子任务侧栏与追踪视图的角色徽标与实际模型 — `SubagentRow` 新增 `subagentRole` / `model`（`src/lib/subagents.ts:22`），`toRow` 把缺失折叠为 `null`；`formatSubagentRoleLabel`（`subagents.ts`，`Object.hasOwn` 查表，避免命中 `Object.prototype` 成员）与 `formatSubagentModel` 统一处理空白；`SubagentRail` 仅在角色非空时渲染徽标、副行在模型非空时追加模型名；`SubagentTrace` 头部徽标与分隔符同进同退；`TraceTimeline` 的「完整任务信息」显示「角色」/「模型」，角色缺失读作「通用」、模型缺失读作 `NOT_PROVIDED`。老 daemon 不回这两个键时两个常驻面渲染与改动前一致。判据：`cd desktop && npm test` → 3332 passed（含徽标缺失不留空包裹/悬空分隔符、原型键不当作标签）— [spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md)
+- [x] 子任务侧栏与追踪视图的角色徽标与实际模型 — `SubagentRow` 新增 `subagentRole` / `model`（`src/lib/subagents.ts:22`），`toRow` 把缺失折叠为 `null`；`formatSubagentRoleLabel`（`subagents.ts`，以 wire 值为键查 `Map` `ROLE_LABELS.get`，避免命中 `Object.prototype` 成员并兼容 ES2020 构建目标）与 `formatSubagentModel` 统一处理空白；`SubagentRail` 仅在角色非空时渲染徽标、副行在模型非空时追加模型名；`SubagentTrace` 头部徽标与分隔符同进同退；`TraceTimeline` 的「完整任务信息」显示「角色」/「模型」，角色缺失读作「通用」、模型缺失读作 `NOT_PROVIDED`。老 daemon 不回这两个键时两个常驻面渲染与改动前一致。判据：`cd desktop && npm test` → 3333 passed（含徽标缺失不留空包裹/悬空分隔符、原型键不当作标签）— [spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md)
 
 ### 侧栏按「用户最后一次输入时间」排序
 
