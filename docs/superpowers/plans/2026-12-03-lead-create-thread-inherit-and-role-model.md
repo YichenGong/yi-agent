@@ -31,7 +31,7 @@
   - `LeadActionKind::CreateThread { title: Option<String>, initial_message: Option<String>, role: Option<yi_agent_core::subagent::task::SubagentRole> }`
   - `LeadCreateThreadTool` schema 含可选 `role` 枚举与合法性校验
 
-- [ ] **Step 1: 在 `src/lead.rs` 编写工具解析失败测试**
+- [x] **Step 1: 在 `src/lead.rs` 编写工具解析失败测试**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/lead.rs` 的 `#[cfg(test)] mod tests` 末尾新增测试：
 
@@ -93,12 +93,12 @@
     }
 ```
 
-- [ ] **Step 2: 运行单测确认编译失败 / 测试失败**
+- [x] **Step 2: 运行单测确认编译失败 / 测试失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(lead_create_thread_tool_parses_optional_role_and_rejects_invalid)'`
 Expected: FAIL（`LeadActionKind::CreateThread` 无 `role` 字段）
 
-- [ ] **Step 3: 更新 `LeadActionKind::CreateThread` 与 `LeadCreateThreadTool`**
+- [x] **Step 3: 更新 `LeadActionKind::CreateThread` 与 `LeadCreateThreadTool`**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/lead.rs` 中：
 
@@ -158,12 +158,12 @@ struct CreateThreadArgs {
 
 3. 在 `yi-agent-rs/crates/yi-agent-app-server/src/server/driver/lead_actions.rs` 的 `dispatch` 匹配臂补上 `role: _`（Task 2 再消费），并在 `src/server/tests/lead.rs` 所有构造 `LeadActionKind::CreateThread` 的位置补上 `role: None`。
 
-- [ ] **Step 4: 运行测试验证通过**
+- [x] **Step 4: 运行测试验证通过**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(lead_create_thread_tool_parses_optional_role_and_rejects_invalid)'`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-app-server/src/lead.rs \
@@ -191,7 +191,7 @@ git commit -m "feat(app-server): add optional role argument to lead_create_threa
   - 纯函数 `resolve_lead_thread_model(catalog: &ModelCatalog, lead_meta: Option<&ThreadMeta>, role: Option<SubagentRole>) -> ResolvedLeadThreadModel`
   - `LeadActionCtx::create_thread` 按组长权限与解析出的模型装配、落盘，并在回执 JSON 中补充 `permission_mode`、`model`、`model_ref`
 
-- [ ] **Step 1: 在 `src/server/driver/lead_actions.rs` 编写模型解析纯函数单元测试**
+- [x] **Step 1: 在 `src/server/driver/lead_actions.rs` 编写模型解析纯函数单元测试**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/server/driver/lead_actions.rs` 末尾新增 `#[cfg(test)] mod tests`：
 
@@ -313,12 +313,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 运行单测确认编译失败**
+- [x] **Step 2: 运行单测确认编译失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(resolve_lead_thread_model)'`
 Expected: FAIL（`resolve_lead_thread_model` 未定义）
 
-- [ ] **Step 3: 实现 `from_lead_thread_id` 透传、`resolve_lead_thread_model` 与 `create_thread` 装配**
+- [x] **Step 3: 实现 `from_lead_thread_id` 透传、`resolve_lead_thread_model` 与 `create_thread` 装配**
 
 1. `yi-agent-rs/crates/yi-agent-app-server/src/server/transport/mod.rs`：
    在构造 `LeadActionCtx` 处增加：
@@ -410,12 +410,12 @@ Expected: FAIL（`resolve_lead_thread_model` 未定义）
      6. 在 `start_thread_core` 成功后，若 `resolved.reasoning_effort.is_some()` 或 `!resolved.preserve_thinking`，调用 `session.store.set_reasoning_effort(&thread_id, resolved.reasoning_effort.as_deref())` / `session.store.set_preserve_thinking(&thread_id, resolved.preserve_thinking)` 落盘（错误记 `tracing::warn!` 不阻断）。
      7. 返回 JSON 包含 `thread_id`、`title`、`permission_mode`、`model`、`model_ref`。
 
-- [ ] **Step 4: 运行单测验证通过**
+- [x] **Step 4: 运行单测验证通过**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(resolve_lead_thread_model)'`
 Expected: PASS（4 个测试全绿）
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-app-server/src/server/transport/mod.rs \
@@ -434,7 +434,7 @@ git commit -m "feat(app-server): inherit lead permission/model and support role 
 - Consumes: `LeadActionKind::CreateThread { title, initial_message, role }`, `Harness`, `ThreadStore`, `production_factory`, `save_catalog_to`
 - Produces: 覆盖权限继承（Normal / Yolo）、模型与推理参数继承、`role` 路由与回落（含跳过 `subagent_model`）的端到端测试
 
-- [ ] **Step 1: 在 `src/server/tests/lead.rs` 编写端到端集成测试**
+- [x] **Step 1: 在 `src/server/tests/lead.rs` 编写端到端集成测试**
 
 新增辅助 `run_lead_action_from(h, project, from_lead_thread_id, kind)`（不破坏现有 `run_lead_action`），并添加以下 3 个端到端测试：
 
@@ -458,19 +458,19 @@ git commit -m "feat(app-server): inherit lead permission/model and support role 
    - 传 `role: Some(SubagentRole::Coding)`：断言新会话 `meta.model_ref.as_deref() == Some("CoderModel")`、`meta.model == "m-coder"`、`meta.reasoning_effort == None`、`meta.preserve_thinking == true`；
    - 传 `role: Some(SubagentRole::Explore)`（未配置）：断言新会话回落继承组长，`meta.model_ref.as_deref() == Some("LeadModel")`、`meta.model == "m-lead"`、`meta.reasoning_effort.as_deref() == Some("high")`、`meta.preserve_thinking == false`（不落入 `CheapSub`）。
 
-- [ ] **Step 2: 运行新增集成测试与既有 `lead` 全套测试**
+- [x] **Step 2: 运行新增集成测试与既有 `lead` 全套测试**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(lead_create_thread)'`
 Expected: PASS（既有与新增测试全绿）
 
-- [ ] **Step 3: 同步更新项目进度文档与最终全量门禁验证**
+- [x] **Step 3: 同步更新项目进度文档与最终全量门禁验证**
 
 1. 在 `docs/project-management/` 下找到记录组长编排能力的模块文件，登记本次 `lead_create_thread` 权限/模型继承与角色路由能力及代码位置，并更新 `docs/project-management/README.md` 对应计数（如新增条目）。
 2. 运行格式化与完整 CI 门禁：
    Run: `cd yi-agent-rs && cargo fmt --all && just ci`
    Expected: 全绿（exit 0）
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-app-server/src/server/tests/lead.rs docs/project-management/

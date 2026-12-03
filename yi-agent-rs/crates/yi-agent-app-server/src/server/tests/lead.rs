@@ -2598,3 +2598,396 @@ async fn lead_send_message_cold_wake_announces_turn_and_opening_user_item() {
     wait_for_lead_turn_to_settle(dir.path(), &tid, &["[来自项目组长] 醒来干活"]).await;
     h.shutdown().await;
 }
+
+// ---- lead_create_thread: 权限/模型继承与角色路由（spec 2026-12-03）----
+
+/// 驱动一次组长动作，但显式指定发起方组长 id。
+///
+/// 与 [`run_lead_action`] 同一投递通道，只是把 `from_lead_thread_id` 交给真正的
+/// 组长，而不是占位串 `thread-lead-self`：主循环据此读取组长的内存权限与盘上
+/// meta。既有 [`run_lead_action`] 保持不动，没有组长的用例继续用它。
+async fn run_lead_action_from(
+    h: &Harness,
+    project: &std::path::Path,
+    from_lead_thread_id: &str,
+    kind: crate::lead::LeadActionKind,
+) -> Result<String, String> {
+    let project_key = crate::thread_store::ThreadStore::new(project).project_key();
+    h.lead_action_inbox
+        .send_and_wait_with_timeout(
+            project_key,
+            from_lead_thread_id.to_string(),
+            kind,
+            EVENT_WAIT,
+        )
+        .await
+}
+
+/// 建一份"真实清单"的 models.json 到 `models_path`，并返回同一份清单给调用方
+/// 复制到 harness 自己的 serve-loop 路径（后者的 `models_path` 是构造时才诞生的
+/// 独立 TempDir，只能构造后写入）。
+fn role_catalog(
+    default_model: &str,
+    subagent_model: Option<&str>,
+    role_models: &[(yi_agent_core::subagent::task::SubagentRole, &str, &str)],
+) -> yi_agent_runtime::models::ModelCatalog {
+    use yi_agent_runtime::models::{ModelCatalog, ModelEntry, ModelProvider};
+    let mut models = vec![
+        ModelEntry {
+            name: "LeadModel".to_string(),
+            provider: ModelProvider::Openai,
+            api_url: "http://127.0.0.1:9/v1".to_string(),
+            model: "m-lead".to_string(),
+            api_key: "k".to_string(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+            limits: None,
+        },
+        ModelEntry {
+            name: "DefaultModel".to_string(),
+            provider: ModelProvider::Openai,
+            api_url: "http://127.0.0.1:9/v1".to_string(),
+            model: "m-default".to_string(),
+            api_key: "k".to_string(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+            limits: None,
+        },
+    ];
+    if subagent_model.is_some() {
+        models.push(ModelEntry {
+            name: "CheapSub".to_string(),
+            provider: ModelProvider::Openai,
+            api_url: "http://127.0.0.1:9/v1".to_string(),
+            model: "m-cheap".to_string(),
+            api_key: "k".to_string(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+            limits: None,
+        });
+    }
+    for (_, name, model) in role_models {
+        if models.iter().any(|m| m.name == *name) {
+            continue;
+        }
+        models.push(ModelEntry {
+            name: (*name).to_string(),
+            provider: ModelProvider::Openai,
+            api_url: "http://127.0.0.1:9/v1".to_string(),
+            model: (*model).to_string(),
+            api_key: "k".to_string(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+            limits: None,
+        });
+    }
+    ModelCatalog {
+        models,
+        default_model: Some(default_model.to_string()),
+        subagent_model: subagent_model.map(str::to_string),
+        subagent_role_models: role_models
+            .iter()
+            .map(|(role, name, _)| (*role, (*name).to_string()))
+            .collect(),
+    }
+}
+
+/// 构造一份带真实清单的 harness：工厂与 serve-loop 两个读者都指向同一份清单。
+///
+/// 关键手法同 `model_settings.rs`：先建自己的 `dir/models.json` 给工厂的
+/// `CatalogWatcher`，再用 `Harness::with_config_and_lead` 起宿主，最后把同一份
+/// 清单写进 `h._models_dir/models.json`（serve-loop 的 `models_path` 只在构造时
+/// 才诞生，无法提前指过去）。两处内容一致，故 `create_thread` 的模型解析与
+/// 建出 agent 的生效模型来自同一份配置。
+async fn catalog_lead_harness(
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+) -> (Harness, tempfile::TempDir) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let models_path = dir.path().join("models.json");
+    yi_agent_runtime::models::save_catalog_to(&models_path, catalog).unwrap();
+
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    cfg.provider = "openai".to_string();
+    cfg.api_key = "k".to_string();
+
+    let watcher = yi_agent_runtime::models::CatalogWatcher::new(models_path.clone());
+    let factory = production_factory(cfg.clone(), test_theme(), Arc::clone(&watcher));
+    let h = Harness::with_config_and_lead(cfg, factory, PERMISSION_TIMEOUT, true).await;
+    // serve-loop 的清单路径与工厂不同，构造后补写同一份内容。
+    yi_agent_runtime::models::save_catalog_to(&h._models_dir.path().join("models.json"), catalog)
+        .unwrap();
+    (h, dir)
+}
+
+/// 权限模式严格快照继承：组长 `Normal` 建出的会话是 `Normal`，切到 `Yolo` 后
+/// 新建的是 `Yolo`，且**旧会话不受影响**（快照语义）。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_create_thread_inherits_lead_permission_mode_normal_and_yolo() {
+    let (mut h, dir) = isolated_lead_harness().await;
+    initialize(&mut h).await;
+
+    // 组长落盘并经 resume 进入内存（内存权限开关最权威）。
+    let lead = rpc(&mut h, 2, "thread/lead", json!({})).await;
+    let lead_id = lead["result"]["thread_id"]
+        .as_str()
+        .expect("thread/lead must answer with a thread_id")
+        .to_string();
+    let resumed = rpc(
+        &mut h,
+        3,
+        "thread/resume",
+        json!({ "threadId": lead_id.clone() }),
+    )
+    .await;
+    assert!(
+        resumed.get("error").is_none(),
+        "resume must succeed: {resumed}"
+    );
+
+    // 组长默认 Normal → 新会话 Normal。
+    let reply_normal = run_lead_action_from(
+        &h,
+        dir.path(),
+        &lead_id,
+        crate::lead::LeadActionKind::CreateThread {
+            title: Some("normal 继承".into()),
+            initial_message: None,
+            role: None,
+        },
+    )
+    .await
+    .expect("create thread while lead is Normal must succeed");
+    let payload_normal: serde_json::Value =
+        serde_json::from_str(&reply_normal).expect("reply is JSON");
+    assert_eq!(
+        payload_normal["permission_mode"], "normal",
+        "reply must report inherited Normal: {payload_normal}"
+    );
+    let normal_id = payload_normal["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    assert_eq!(
+        store
+            .read_meta(&normal_id)
+            .unwrap()
+            .unwrap()
+            .permission_mode,
+        crate::thread_store::ThreadMode::Normal,
+        "a Normal lead must create a Normal thread"
+    );
+
+    // 把组长切到 yolo（运行期开关 + 落盘）。
+    let switched = rpc(
+        &mut h,
+        4,
+        "thread/setPermissionMode",
+        json!({ "threadId": lead_id.clone(), "mode": "yolo" }),
+    )
+    .await;
+    assert!(
+        switched.get("error").is_none(),
+        "switch must succeed: {switched}"
+    );
+
+    // 组长 Yolo → 新会话 Yolo。
+    let reply_yolo = run_lead_action_from(
+        &h,
+        dir.path(),
+        &lead_id,
+        crate::lead::LeadActionKind::CreateThread {
+            title: Some("yolo 继承".into()),
+            initial_message: None,
+            role: None,
+        },
+    )
+    .await
+    .expect("create thread while lead is Yolo must succeed");
+    let payload_yolo: serde_json::Value = serde_json::from_str(&reply_yolo).expect("reply is JSON");
+    assert_eq!(
+        payload_yolo["permission_mode"], "yolo",
+        "reply must report inherited Yolo: {payload_yolo}"
+    );
+    let yolo_id = payload_yolo["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+    assert_eq!(
+        store.read_meta(&yolo_id).unwrap().unwrap().permission_mode,
+        crate::thread_store::ThreadMode::Yolo,
+        "a Yolo lead must create a Yolo thread"
+    );
+
+    // 快照语义：先建的会话不因组长后来切换而改变。
+    assert_eq!(
+        store
+            .read_meta(&normal_id)
+            .unwrap()
+            .unwrap()
+            .permission_mode,
+        crate::thread_store::ThreadMode::Normal,
+        "switching the lead must not mutate an already-created thread"
+    );
+
+    h.shutdown().await;
+}
+
+/// 模型与推理参数继承：不传 role 时新会话沿用组长的 `model_ref`、生效 model、
+/// `reasoning_effort` 与 `preserve_thinking`。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_create_thread_inherits_lead_model_and_reasoning_settings() {
+    let catalog = role_catalog("DefaultModel", None, &[]);
+    let (mut h, dir) = catalog_lead_harness(&catalog).await;
+    initialize(&mut h).await;
+
+    let lead = rpc(&mut h, 2, "thread/lead", json!({})).await;
+    let lead_id = lead["result"]["thread_id"]
+        .as_str()
+        .expect("thread/lead must answer with a thread_id")
+        .to_string();
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    store.set_model_ref(&lead_id, Some("LeadModel")).unwrap();
+    store.set_reasoning_effort(&lead_id, Some("high")).unwrap();
+    store.set_preserve_thinking(&lead_id, false).unwrap();
+
+    let reply = run_lead_action_from(
+        &h,
+        dir.path(),
+        &lead_id,
+        crate::lead::LeadActionKind::CreateThread {
+            title: Some("模型继承".into()),
+            initial_message: None,
+            role: None,
+        },
+    )
+    .await
+    .expect("create thread inheriting the lead model must succeed");
+    let payload: serde_json::Value = serde_json::from_str(&reply).expect("reply is JSON");
+    let thread_id = payload["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+    assert_eq!(payload["model"], "m-lead", "reply model: {payload}");
+    assert_eq!(
+        payload["model_ref"], "LeadModel",
+        "reply model_ref: {payload}"
+    );
+
+    let meta = store.read_meta(&thread_id).unwrap().unwrap();
+    assert_eq!(meta.model_ref.as_deref(), Some("LeadModel"));
+    assert_eq!(meta.model, "m-lead");
+    assert_eq!(meta.reasoning_effort.as_deref(), Some("high"));
+    assert!(
+        !meta.preserve_thinking,
+        "inherited preserve_thinking must be false"
+    );
+
+    h.shutdown().await;
+}
+
+/// 角色路由与回落：命中 `subagent_role_models[role]` 且条目有效时用该模型并清空
+/// 推理覆盖；未配置角色回落组长模型，**绝不**落入 `subagent_model`。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_create_thread_routes_by_role_and_falls_back_to_lead_skipping_subagent_model() {
+    use yi_agent_core::subagent::task::SubagentRole;
+    let catalog = role_catalog(
+        "DefaultModel",
+        Some("CheapSub"),
+        &[(SubagentRole::Coding, "CoderModel", "m-coder")],
+    );
+    let (mut h, dir) = catalog_lead_harness(&catalog).await;
+    initialize(&mut h).await;
+
+    let lead = rpc(&mut h, 2, "thread/lead", json!({})).await;
+    let lead_id = lead["result"]["thread_id"]
+        .as_str()
+        .expect("thread/lead must answer with a thread_id")
+        .to_string();
+    let store = crate::thread_store::ThreadStore::new(dir.path());
+    store.set_model_ref(&lead_id, Some("LeadModel")).unwrap();
+    store.set_reasoning_effort(&lead_id, Some("high")).unwrap();
+    store.set_preserve_thinking(&lead_id, false).unwrap();
+
+    // role = Coding：命中 CoderModel，清空推理覆盖、preserve_thinking 复位 true。
+    let reply = run_lead_action_from(
+        &h,
+        dir.path(),
+        &lead_id,
+        crate::lead::LeadActionKind::CreateThread {
+            title: Some("角色路由".into()),
+            initial_message: None,
+            role: Some(SubagentRole::Coding),
+        },
+    )
+    .await
+    .expect("role-routed create must succeed");
+    let payload: serde_json::Value = serde_json::from_str(&reply).expect("reply is JSON");
+    assert_eq!(payload["model"], "m-coder", "reply model: {payload}");
+    assert_eq!(
+        payload["model_ref"], "CoderModel",
+        "reply model_ref: {payload}"
+    );
+    let routed_id = payload["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+    let routed = store.read_meta(&routed_id).unwrap().unwrap();
+    assert_eq!(routed.model_ref.as_deref(), Some("CoderModel"));
+    assert_eq!(routed.model, "m-coder");
+    assert_eq!(
+        routed.reasoning_effort, None,
+        "role routing must drop the lead effort"
+    );
+    assert!(
+        routed.preserve_thinking,
+        "role routing must reset preserve_thinking to true"
+    );
+
+    // role = Explore（未配置）：回落组长模型，而不是 CheapSub（subagent_model）。
+    let reply = run_lead_action_from(
+        &h,
+        dir.path(),
+        &lead_id,
+        crate::lead::LeadActionKind::CreateThread {
+            title: Some("角色回落".into()),
+            initial_message: None,
+            role: Some(SubagentRole::Explore),
+        },
+    )
+    .await
+    .expect("unconfigured role must fall back, not fail");
+    let payload: serde_json::Value = serde_json::from_str(&reply).expect("reply is JSON");
+    assert_eq!(
+        payload["model"], "m-lead",
+        "fallback must be the lead model: {payload}"
+    );
+    assert_eq!(
+        payload["model_ref"], "LeadModel",
+        "fallback model_ref: {payload}"
+    );
+    let fallback_id = payload["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+    let fallback = store.read_meta(&fallback_id).unwrap().unwrap();
+    assert_eq!(fallback.model_ref.as_deref(), Some("LeadModel"));
+    assert_eq!(fallback.model, "m-lead");
+    assert_eq!(fallback.reasoning_effort.as_deref(), Some("high"));
+    assert!(!fallback.preserve_thinking);
+    assert_ne!(
+        fallback.model, "m-cheap",
+        "an unconfigured role must never fall into subagent_model"
+    );
+
+    h.shutdown().await;
+}
