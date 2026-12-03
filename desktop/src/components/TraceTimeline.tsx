@@ -46,7 +46,7 @@ export interface TraceTimelineTaskInfo {
   lastStep: string | null;
   /** 三项精确用量；调用方没有（行缺失）时为 null，此时不渲染用量行。 */
   usage?: AgentChildUsage | null;
-  /** 子任务角色（`explore` / `plan` / `coding` / `review`）；缺省/null = 通用子任务。 */
+  /** 子任务角色（`explore` / `plan` / `coding` / `review` / `chore`）；缺省/null = 通用子任务。 */
   subagentRole?: string | null;
   /** worker 实际解析出的模型名；缺省/null = 尚无（未开始或老 daemon）。 */
   model?: string | null;

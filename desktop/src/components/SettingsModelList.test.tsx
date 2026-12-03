@@ -188,7 +188,7 @@ describe("SettingsModelList per-role badges", () => {
         models={[makeEntry({ name: "all" })]}
         defaultModel="all"
         subagentModel="all"
-        subagentRoleModels={{ explore: "all", plan: "all", coding: "all", review: "all" }}
+        subagentRoleModels={{ explore: "all", plan: "all", coding: "all", review: "all", chore: "all" }}
         probing={new Set()}
         isMobile={false}
         onEdit={vi.fn()}
@@ -198,9 +198,14 @@ describe("SettingsModelList per-role badges", () => {
     );
 
     const row = container.querySelector("[data-model-row]") as HTMLElement;
-    for (const label of ["默认", "子代理", "Explore", "Plan", "Coding", "Review"]) {
+    for (const label of ["默认", "子代理", "Explore", "Plan", "Coding", "Review", "Chore"]) {
       expect(within(row).getByText(label)).toBeTruthy();
     }
+    // 角标按角色规范顺序排列，Chore 追加在末尾。
+    const badges = within(row)
+      .getAllByText(/^(Explore|Plan|Coding|Review|Chore)$/)
+      .map((el) => el.textContent);
+    expect(badges).toEqual(["Explore", "Plan", "Coding", "Review", "Chore"]);
   });
 
   it("renders no role badges when the prop is omitted (old backend)", () => {
@@ -218,7 +223,7 @@ describe("SettingsModelList per-role badges", () => {
     );
 
     const row = container.querySelector("[data-model-row]") as HTMLElement;
-    for (const label of ["Explore", "Plan", "Coding", "Review"]) {
+    for (const label of ["Explore", "Plan", "Coding", "Review", "Chore"]) {
       expect(within(row).queryByText(label)).toBeNull();
     }
   });
