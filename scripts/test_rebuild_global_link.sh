@@ -328,6 +328,34 @@ if ( cleanup_legacy_kanban ) >/dev/null 2>&1; then ok "cleanup: a malformed work
 else bad "cleanup: a malformed workspaces.json made the cleanup exit nonzero"; fi
 export HOME="$saved_home"
 
+# --- 用例 10：桌面壳 build_kind 映射（PROFILE -> YI_AGENT_BUILD_KIND） -----
+# `tauri build` 走 Cargo release profile，如果不显式传 YI_AGENT_BUILD_KIND，
+# 桌面壳会默认编成 release，与 dev sidecar 分裂（实验功能开关能开、但壳把
+# dev-only 入口全隐藏）。
+(
+  unset YI_AGENT_BUILD_KIND
+  PROFILE=dev
+  got="$(desktop_build_kind)"
+  [ "$got" = "dev" ]
+)
+check "desktop_build_kind: dev profile maps to dev" 0 $?
+
+(
+  unset YI_AGENT_BUILD_KIND
+  PROFILE=stable
+  got="$(desktop_build_kind)"
+  [ "$got" = "release" ]
+)
+check "desktop_build_kind: stable profile maps to release" 0 $?
+
+(
+  export YI_AGENT_BUILD_KIND=release
+  PROFILE=dev
+  got="$(desktop_build_kind)"
+  [ "$got" = "release" ]
+)
+check "desktop_build_kind: explicit env override wins over PROFILE" 0 $?
+
 echo
 if [ "$failn" -ne 0 ]; then echo "$failn failed, $pass passed"; exit 1; fi
 echo "$pass passed"
