@@ -52,6 +52,11 @@ pub(crate) struct LeadActionCtx<'a> {
     /// 本次动作所属项目的键(`<项目根>/.yi-agent` 的 canonical 串)。请求里带来,
     /// 主循环按它定位项目根与组长,不再从 thread id 反推。
     pub(crate) project_key: String,
+    /// 发起本次动作的组长会话 id(`LeadActionRequest.from_lead_thread_id`)。
+    ///
+    /// 创建普通会话时据此快照继承组长当前生效的权限与模型;此前主循环只拿到
+    /// `project_key`,无法反推出「是哪个组长在动手」。
+    pub(crate) from_lead_thread_id: String,
     pub(crate) threads: &'a mut HashMap<String, ThreadSession>,
     pub(crate) pending_activation: &'a mut HashMap<String, Option<Arc<ThreadRoot>>>,
     pub(crate) process_watches: &'a mut HashMap<String, ProcessWatch>,
@@ -102,8 +107,8 @@ impl LeadActionCtx<'_> {
             LeadActionKind::CreateThread {
                 title,
                 initial_message,
-                role: _,
-            } => self.create_thread(title, initial_message).await,
+                role,
+            } => self.create_thread(title, initial_message, role).await,
             LeadActionKind::CloseThread { thread_id } => self.close_thread(thread_id).await,
             LeadActionKind::DeleteThread { thread_id } => self.delete_thread(thread_id).await,
             LeadActionKind::SendMessage { thread_id, message } => {
@@ -117,18 +122,57 @@ impl LeadActionCtx<'_> {
         &mut self,
         title: Option<String>,
         initial_message: Option<String>,
+        role: Option<yi_agent_core::subagent::task::SubagentRole>,
     ) -> Result<String, String> {
         let cwd = project_root_of(&self.project_key)
             .ok_or_else(|| "项目键没有对应的目录，无法创建会话。".to_string())?;
         let thread_id = format!("thread-{}", uuid::Uuid::new_v4());
-        // 与 `thread/start` 同一装配口径:普通会话,关联根取索引快照。
+        // 组长当前状态:权限取内存活会话(优先)或盘上 meta,模型取自盘上 meta。
+        // 全部在**创建瞬间**读一次——此后改组长与本会话互不影响(快照语义)。
+        let store = crate::thread_store::ThreadStore::new(Path::new(&cwd));
+        let lead_meta = store
+            .load(&self.from_lead_thread_id)
+            .ok()
+            .flatten()
+            .map(|loaded| loaded.meta);
+        // 严格继承权限,不暴露覆盖参数:内存里的运行期开关最权威(组长可能刚切到
+        // Yolo 还没落盘),不在内存时回退盘上 meta,均不可得回退 Normal。
+        let mode = self
+            .threads
+            .get(&self.from_lead_thread_id)
+            .map(|s| {
+                if s.yolo.get() {
+                    crate::thread_store::ThreadMode::Yolo
+                } else {
+                    crate::thread_store::ThreadMode::Normal
+                }
+            })
+            .or_else(|| lead_meta.as_ref().map(|m| m.permission_mode))
+            .unwrap_or(crate::thread_store::ThreadMode::Normal);
+        // 模型与推理参数:先按 role 路由(`subagent_role_models` 命中且条目有效),
+        // 否则继承组长。**跳过** `subagent_model`——那是给短生命周期子代理的廉价
+        // 模型,不该让未配置角色的主会话悄悄降级。
+        let catalog = yi_agent_runtime::models::load_catalog_from(self.models_path);
+        let resolved = resolve_lead_thread_model(&catalog, lead_meta.as_ref(), role);
+        // 与 `thread/start` 同一装配口径:普通会话,关联根取索引快照。thread-local
+        // 顺序与 `thread/start`/`thread/resume` 一致,外层到内层不得调换。
         let extra_roots = linked_extra_roots(self.workspaces, &cwd);
-        let built = crate::server::with_session_is_lead(false, || {
-            (self.build_agent)(
-                None,
-                Path::new(&cwd),
-                crate::thread_store::ThreadMode::Normal,
-            )
+        let built = crate::server::with_session_model_ref(resolved.model_ref.clone(), || {
+            crate::server::with_session_extra_roots(extra_roots.clone(), || {
+                crate::server::with_session_reasoning_effort(
+                    resolved.reasoning_effort.clone(),
+                    || {
+                        crate::server::with_session_preserve_thinking(
+                            resolved.preserve_thinking,
+                            || {
+                                crate::server::with_session_is_lead(false, || {
+                                    (self.build_agent)(None, Path::new(&cwd), mode)
+                                })
+                            },
+                        )
+                    },
+                )
+            })
         })
         .map_err(|error| format!("创建会话失败：{error}"))?;
         let model = built.agent.config().model.clone();
@@ -143,7 +187,7 @@ impl LeadActionCtx<'_> {
             self.models_path,
             self.cfg,
             &cwd,
-            crate::thread_store::ThreadMode::Normal,
+            mode,
             thread_id.clone(),
             extra_roots,
             built,
@@ -156,8 +200,8 @@ impl LeadActionCtx<'_> {
             self.theme,
             self.git_diff,
             self.workspaces,
-            model,
-            None,
+            model.clone(),
+            resolved.model_ref.clone(),
             None,
             None,
             self.lead_inbox,
@@ -176,6 +220,31 @@ impl LeadActionCtx<'_> {
                 crate::server::notify_delegation_unavailable(self.hub, &thread_id, reason).await
             {
                 tracing::warn!(%thread_id, %error, "could not announce degraded delegation");
+            }
+        }
+
+        // `start_thread_core` 建 meta 时固定写 `reasoning_effort: None` 与
+        // `preserve_thinking: true`。继承路径若与之不同,必须补写落盘,否则重启后
+        // `thread/resume` 读回的值与创建时不一致。仅在确有差异时写(默认值不重复
+        // 落盘);失败只记日志,不阻断——会话已经建好,展示层参数不该让它失败。
+        if (resolved.reasoning_effort.is_some() || !resolved.preserve_thinking)
+            && let Some(session) = self.threads.get(&thread_id)
+        {
+            if let Err(error) = session
+                .store
+                .set_reasoning_effort(&thread_id, resolved.reasoning_effort.as_deref())
+            {
+                tracing::warn!(%thread_id, %error, "could not persist inherited reasoning_effort");
+            }
+            if let Err(error) = session
+                .store
+                .set_preserve_thinking(&thread_id, resolved.preserve_thinking)
+            {
+                tracing::warn!(
+                    %thread_id,
+                    %error,
+                    "could not persist inherited preserve_thinking"
+                );
             }
         }
 
@@ -213,6 +282,12 @@ impl LeadActionCtx<'_> {
         Ok(serde_json::json!({
             "thread_id": thread_id,
             "title": title.unwrap_or_default(),
+            "permission_mode": match mode {
+                crate::thread_store::ThreadMode::Yolo => "yolo",
+                crate::thread_store::ThreadMode::Normal => "normal",
+            },
+            "model": model,
+            "model_ref": resolved.model_ref,
         })
         .to_string())
     }
@@ -502,4 +577,161 @@ pub(crate) fn validated_target(
     thread_id: &str,
 ) -> Result<crate::thread_store::ThreadMeta, String> {
     validate_lead_target_thread(store, project_key, thread_id)
+}
+
+/// 一次组长建会话时最终生效的模型与推理参数(创建瞬间的快照)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedLeadThreadModel {
+    model_ref: Option<String>,
+    reasoning_effort: Option<String>,
+    preserve_thinking: bool,
+}
+
+/// 解析新会话应使用的模型与推理参数。
+///
+/// 优先级刻意为:`subagent_role_models[role]`(且条目确实存在于 `models`)→
+/// 继承组长。**跳过** `subagent_model`:用户常把后者配成廉价小模型专供短生命
+/// 周期子代理,不该让未配置角色的主会话悄悄降级。
+///
+/// 换模型不串用推理档位:走角色路由时目标是另一条模型条目,组长的
+/// `reasoning_effort` 对它未必有效,故清空(跟随目标条目默认档)并把
+/// `preserve_thinking` 复位为默认 `true`;继承路径才连推理参数一起继承。
+fn resolve_lead_thread_model(
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+    lead_meta: Option<&crate::thread_store::ThreadMeta>,
+    role: Option<yi_agent_core::subagent::task::SubagentRole>,
+) -> ResolvedLeadThreadModel {
+    if let Some(entry_name) = role
+        .and_then(|r| catalog.subagent_role_models.get(&r))
+        .filter(|name| catalog.models.iter().any(|m| m.name == name.as_str()))
+    {
+        return ResolvedLeadThreadModel {
+            model_ref: Some(entry_name.clone()),
+            reasoning_effort: None,
+            preserve_thinking: true,
+        };
+    }
+    ResolvedLeadThreadModel {
+        model_ref: lead_meta.and_then(|m| m.model_ref.clone()),
+        reasoning_effort: lead_meta.and_then(|m| m.reasoning_effort.clone()),
+        preserve_thinking: lead_meta.map(|m| m.preserve_thinking).unwrap_or(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use yi_agent_core::subagent::task::SubagentRole;
+    use yi_agent_runtime::models::{ModelCatalog, ModelEntry};
+
+    fn entry(name: &str, model: &str) -> ModelEntry {
+        ModelEntry {
+            name: name.to_string(),
+            provider: yi_agent_runtime::models::ModelProvider::Openai,
+            api_url: "https://example.invalid/v1".to_string(),
+            model: model.to_string(),
+            api_key: "k".to_string(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+            limits: None,
+        }
+    }
+
+    fn lead_meta(
+        model_ref: Option<&str>,
+        effort: Option<&str>,
+        preserve: bool,
+    ) -> crate::thread_store::ThreadMeta {
+        crate::thread_store::ThreadMeta {
+            thread_id: "thread-lead-1".to_string(),
+            cwd: "/tmp/proj".to_string(),
+            model: "lead-model".to_string(),
+            created_at: 1,
+            updated_at: 1,
+            title: Some("proj 组长".to_string()),
+            permission_mode: crate::thread_store::ThreadMode::Yolo,
+            pin_seq: None,
+            driver_project: None,
+            driver_ref: None,
+            model_ref: model_ref.map(str::to_string),
+            reasoning_effort: effort.map(str::to_string),
+            tag: None,
+            avatar: None,
+            preserve_thinking: preserve,
+            extra_roots: Vec::new(),
+            role: Some(crate::thread_store::LEAD_ROLE.to_string()),
+            content_epoch: 0,
+            last_item_id: None,
+            anchor_sha: None,
+            last_read_at: 0,
+            last_completed_at: 0,
+            last_input_at: 0,
+            forked_from: None,
+            sandbox_baseline: None,
+        }
+    }
+
+    #[test]
+    fn resolve_lead_thread_model_inherits_lead_when_role_omitted() {
+        let catalog = ModelCatalog::default();
+        let meta = lead_meta(Some("LeadPro"), Some("high"), false);
+        let got = resolve_lead_thread_model(&catalog, Some(&meta), None);
+        assert_eq!(got.model_ref.as_deref(), Some("LeadPro"));
+        assert_eq!(got.reasoning_effort.as_deref(), Some("high"));
+        assert!(!got.preserve_thinking);
+    }
+
+    #[test]
+    fn resolve_lead_thread_model_uses_configured_role_and_resets_reasoning_overrides() {
+        let catalog = ModelCatalog {
+            models: vec![entry("LeadPro", "m-lead"), entry("CoderFast", "m-code")],
+            default_model: Some("LeadPro".into()),
+            subagent_model: Some("LeadPro".into()),
+            subagent_role_models: BTreeMap::from([(SubagentRole::Coding, "CoderFast".into())]),
+        };
+        let meta = lead_meta(Some("LeadPro"), Some("high"), false);
+        let got = resolve_lead_thread_model(&catalog, Some(&meta), Some(SubagentRole::Coding));
+        assert_eq!(got.model_ref.as_deref(), Some("CoderFast"));
+        assert_eq!(got.reasoning_effort, None);
+        assert!(got.preserve_thinking);
+    }
+
+    #[test]
+    fn resolve_lead_thread_model_falls_back_to_lead_skipping_subagent_model() {
+        let catalog = ModelCatalog {
+            models: vec![entry("LeadPro", "m-lead"), entry("CheapSub", "m-cheap")],
+            default_model: Some("LeadPro".into()),
+            subagent_model: Some("CheapSub".into()),
+            subagent_role_models: BTreeMap::from([
+                // 悬空条目：不在 catalog.models 中
+                (SubagentRole::Review, "DeletedModel".into()),
+            ]),
+        };
+        let meta = lead_meta(Some("LeadPro"), Some("medium"), false);
+
+        // 未配置的 role（Explore）不落入 subagent_model，直接回落组长模型
+        let unconfigured =
+            resolve_lead_thread_model(&catalog, Some(&meta), Some(SubagentRole::Explore));
+        assert_eq!(unconfigured.model_ref.as_deref(), Some("LeadPro"));
+        assert_eq!(unconfigured.reasoning_effort.as_deref(), Some("medium"));
+        assert!(!unconfigured.preserve_thinking);
+
+        // 悬空条目（Review）同样回落组长模型
+        let dangling = resolve_lead_thread_model(&catalog, Some(&meta), Some(SubagentRole::Review));
+        assert_eq!(dangling.model_ref.as_deref(), Some("LeadPro"));
+        assert_eq!(dangling.reasoning_effort.as_deref(), Some("medium"));
+        assert!(!dangling.preserve_thinking);
+    }
+
+    #[test]
+    fn resolve_lead_thread_model_defaults_when_lead_meta_missing() {
+        let catalog = ModelCatalog::default();
+        let got = resolve_lead_thread_model(&catalog, None, None);
+        assert_eq!(got.model_ref, None);
+        assert_eq!(got.reasoning_effort, None);
+        assert!(got.preserve_thinking);
+    }
 }

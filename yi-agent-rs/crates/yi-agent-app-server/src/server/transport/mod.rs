@@ -1009,6 +1009,7 @@ where
                 let build_agent_fn = |session, cwd: &Path, mode| build_agent(session, cwd, mode);
                 let mut ctx = LeadActionCtx {
                     project_key: req.project_key.clone(),
+                    from_lead_thread_id: req.from_lead_thread_id.clone(),
                     threads: &mut threads,
                     pending_activation: &mut pending_activation,
                     process_watches: &mut process_watches,
