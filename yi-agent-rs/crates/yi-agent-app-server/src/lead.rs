@@ -1068,7 +1068,7 @@ mod tests {
             json!(["explore", "plan", "coding", "review"])
         );
 
-        // 1. 缺省 role -> None；合法 role（含大小写与空白）-> Some(Coding)
+        // 1. 缺省 role / 显式 null -> None；合法 role（含大小写与空白）-> Some(Coding)
         let server = tokio::spawn(async move {
             let req1 = rx.recv().await.expect("req1");
             match req1.kind {
@@ -1079,22 +1079,33 @@ mod tests {
 
             let req2 = rx.recv().await.expect("req2");
             match req2.kind {
+                LeadActionKind::CreateThread { role, .. } => assert_eq!(role, None),
+                other => panic!("expected CreateThread, got {other:?}"),
+            }
+            let _ = req2.reply.send(Ok("ok2".into()));
+
+            let req3 = rx.recv().await.expect("req3");
+            match req3.kind {
                 LeadActionKind::CreateThread { role, .. } => {
                     assert_eq!(role, Some(SubagentRole::Coding))
                 }
                 other => panic!("expected CreateThread, got {other:?}"),
             }
-            let _ = req2.reply.send(Ok("ok2".into()));
+            let _ = req3.reply.send(Ok("ok3".into()));
 
-            // 确认非法调用不会投递任何消息
-            assert!(rx.try_recv().is_err(), "invalid role must not enqueue");
+            rx
         });
 
         let r1 = tool.call(json!({"title": "t1"})).await;
         assert!(!r1.is_error, "missing role must succeed: {r1:?}");
 
-        let r2 = tool.call(json!({"title": "t2", "role": " Coding "})).await;
-        assert!(!r2.is_error, "valid role must succeed: {r2:?}");
+        let r2 = tool.call(json!({"title": "t_null", "role": null})).await;
+        assert!(!r2.is_error, "null role must succeed: {r2:?}");
+
+        let r3 = tool.call(json!({"title": "t2", "role": " Coding "})).await;
+        assert!(!r3.is_error, "valid role must succeed: {r3:?}");
+
+        let mut rx = server.await.expect("fake main loop must not panic");
 
         // 2. 非法字符串与非字符串均直接报错，不投递
         for bad in [
@@ -1118,6 +1129,7 @@ mod tests {
             );
         }
 
-        server.await.expect("fake main loop must not panic");
+        // 所有非法调用跑完后再校验队列仍为空
+        assert!(rx.try_recv().is_err(), "invalid role must not enqueue");
     }
 }

@@ -130,11 +130,7 @@ impl LeadActionCtx<'_> {
         // 组长当前状态:权限取内存活会话(优先)或盘上 meta,模型取自盘上 meta。
         // 全部在**创建瞬间**读一次——此后改组长与本会话互不影响(快照语义)。
         let store = crate::thread_store::ThreadStore::new(Path::new(&cwd));
-        let lead_meta = store
-            .load(&self.from_lead_thread_id)
-            .ok()
-            .flatten()
-            .map(|loaded| loaded.meta);
+        let lead_meta = store.read_meta(&self.from_lead_thread_id).ok().flatten();
         // 严格继承权限,不暴露覆盖参数:内存里的运行期开关最权威(组长可能刚切到
         // Yolo 还没落盘),不在内存时回退盘上 meta,均不可得回退 Normal。
         let mode = self
@@ -227,18 +223,18 @@ impl LeadActionCtx<'_> {
         // `preserve_thinking: true`。继承路径若与之不同,必须补写落盘,否则重启后
         // `thread/resume` 读回的值与创建时不一致。仅在确有差异时写(默认值不重复
         // 落盘);失败只记日志,不阻断——会话已经建好,展示层参数不该让它失败。
-        if (resolved.reasoning_effort.is_some() || !resolved.preserve_thinking)
-            && let Some(session) = self.threads.get(&thread_id)
-        {
-            if let Err(error) = session
-                .store
-                .set_reasoning_effort(&thread_id, resolved.reasoning_effort.as_deref())
+        if let Some(session) = self.threads.get(&thread_id) {
+            if resolved.reasoning_effort.is_some()
+                && let Err(error) = session
+                    .store
+                    .set_reasoning_effort(&thread_id, resolved.reasoning_effort.as_deref())
             {
                 tracing::warn!(%thread_id, %error, "could not persist inherited reasoning_effort");
             }
-            if let Err(error) = session
-                .store
-                .set_preserve_thinking(&thread_id, resolved.preserve_thinking)
+            if !resolved.preserve_thinking
+                && let Err(error) = session
+                    .store
+                    .set_preserve_thinking(&thread_id, resolved.preserve_thinking)
             {
                 tracing::warn!(
                     %thread_id,
