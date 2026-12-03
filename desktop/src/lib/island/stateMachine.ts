@@ -6,19 +6,22 @@ export const HOVER_LEAVE_DEBOUNCE_MS = 250;
 export const AUTO_PEEK_DURATION_MS = 4000;
 export const COLLAPSE_FALLBACK_MS = 260;
 
+const itemKey = (item: { slot: string; threadId: string }): string =>
+  `${item.slot}\0${item.threadId}`;
+
 /**
  * 判断新模型相对旧模型是否出现了需要短暂自动展开（peek）的关键事件：
  * 新增 `awaiting` 条目或新增 `finished` 条目。仅 `running` 变化不触发。
  */
 export function detectPeekTrigger(prev: IslandModel, next: IslandModel): boolean {
-  const prevAwaiting = new Set(prev.awaiting.map((item) => item.threadId));
+  const prevAwaiting = new Set(prev.awaiting.map(itemKey));
   for (const item of next.awaiting) {
-    if (!prevAwaiting.has(item.threadId)) return true;
+    if (!prevAwaiting.has(itemKey(item))) return true;
   }
 
-  const prevFinished = new Set(prev.finished.map((item) => item.threadId));
+  const prevFinished = new Set(prev.finished.map(itemKey));
   for (const item of next.finished) {
-    if (!prevFinished.has(item.threadId)) return true;
+    if (!prevFinished.has(itemKey(item))) return true;
   }
 
   return false;

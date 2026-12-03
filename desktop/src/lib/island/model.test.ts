@@ -199,6 +199,20 @@ describe("buildIslandModel", () => {
     buildIslandModel(inputs, null);
     expect(inputs.map((i) => i.threadId)).toEqual(["b", "a"]);
   });
+
+  it("only excludes the current thread when both slot and threadId match", () => {
+    const remoteFinished: IslandInput = {
+      ...finished("a", 100),
+      slot: "gpu-1",
+    };
+    const localFinished = finished("a", 100);
+
+    // 当前打开 local:a 时，应排除 local:a，但不应误排除 gpu-1:a。
+    const m = buildIslandModel([localFinished, remoteFinished], "a", "local");
+    expect(m.finished).toHaveLength(1);
+    expect(m.finished[0].slot).toBe("gpu-1");
+    expect(m.finished[0].threadId).toBe("a");
+  });
 });
 
 import { ISLAND_WIDTH_PX } from "./model";
