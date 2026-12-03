@@ -2623,9 +2623,9 @@ async fn run_lead_action_from(
         .await
 }
 
-/// 建一份"真实清单"的 models.json 到 `models_path`，并返回同一份清单给调用方
-/// 复制到 harness 自己的 serve-loop 路径（后者的 `models_path` 是构造时才诞生的
-/// 独立 TempDir，只能构造后写入）。
+/// 在内存里构造一份"真实清单"（`models` / `default_model` / `subagent_model` /
+/// `subagent_role_models`）交给调用方；写盘到工厂与 serve-loop 两条路径由
+/// [`catalog_lead_harness`] 负责。
 fn role_catalog(
     default_model: &str,
     subagent_model: Option<&str>,
