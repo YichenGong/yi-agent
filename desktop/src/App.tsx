@@ -260,6 +260,14 @@ const emptyStorageLike: StorageLike = {
 // 保留同名 re-export，既有 import 点与测试断言都不用改。
 export { REPAIR_REMOVED_TEXT } from "./lib/repairCopy";
 
+/**
+ * 冷态首次发送时，「运行环境正在准备」提示的延迟上屏时间（毫秒）。
+ *
+ * 唤醒通常只要几十到一两百毫秒，立刻上屏再清掉只会让用户看到一闪。拖过这个
+ * 窗口仍在等才值得提示；窗口内就绪则全程不弹（spec §3.2）。
+ */
+export const PREPARING_NOTICE_DELAY_MS = 400;
+
 export default function App() {
   // Per-thread state lives in a mutable store; the `force` tick is how React
   // learns that a view changed (the views are mutated in place, not setState'd).
@@ -2698,6 +2706,27 @@ export default function App() {
   ensureRuntimeActiveRef.current = ensureRuntimeActive;
 
   /**
+   * 后台静默预热冷态远端会话（仅在开始输入非空草稿或选图后调用）。
+   *
+   * 护栏：
+   * - 仅远端在线且列表已对账时触发；
+   * - 只针对 `runtimeState === "cold"` 且无上次失败记录（`activationError == null`）的会话，
+   *   避免预热失败后在每次击键上形成重试风暴；
+   * - 运行中/待审批或正文尚在加载/加载失败的会话不预热。
+   */
+  const maybePrewarmRuntime = (id: string): void => {
+    if (!isRemoteClient()) return;
+    if (offline || !listSyncedRef.current || !clientRef.current) return;
+    const view = store.peek(id);
+    if (!view) return;
+    if (view.runtimeState !== "cold") return;
+    if (view.activationError) return;
+    if (view.status === "running" || view.status === "awaiting_approval") return;
+    if (view.syncState === "syncing" || view.syncState === "failed") return;
+    void ensureRuntimeActive(id);
+  };
+
+  /**
    * 新建会话。`cwd` 只在**本地**槽位下发送（见 `threadStartParams`）：远端
    * 模式下本机路径在远端机器上不存在，送过去只会让 `canonicalize` 失败。
    *
@@ -4016,8 +4045,28 @@ export default function App() {
       const revision = selectionRevision.current;
       const submittedDraft = target?.draft;
       const preparing = "运行环境正在准备，完成后发送；切换会话或修改草稿将取消本次发送";
-      if (target) target.session.lastError = preparing;
-      force((v) => v + 1);
+      // 「这次等待还作数吗」的**唯一**判据。延迟提示与超时分支都要用它：窗口内
+      // 换了会话/改了草稿/换了连接/进了旁支，就不该再弹等待条，也不该续发。
+      const isStillWaiting = () =>
+        clientRef.current === c &&
+        selectionRevision.current === revision &&
+        store.currentId === id &&
+        store.peek(id) === target &&
+        target?.draft === submittedDraft &&
+        sideSessionRef.current.active === null;
+
+      // 不立刻写提示：绝大多数唤醒在 100ms 量级，同步上屏再清掉只会闪一下。
+      // 只有拖过 `PREPARING_NOTICE_DELAY_MS` 仍在等，才把长提示摆出来。
+      let noticeShown = false;
+      const noticeTimer = window.setTimeout(() => {
+        if (!isStillWaiting() || !pendingResumes.current.has(id)) return;
+        if (target) {
+          target.session.lastError = preparing;
+          noticeShown = true;
+          force((v) => v + 1);
+        }
+      }, PREPARING_NOTICE_DELAY_MS);
+
       let waitTimer: number | undefined;
       const activated = await Promise.race([
         activating.activation,
@@ -4025,21 +4074,37 @@ export default function App() {
           waitTimer = window.setTimeout(() => resolve("timeout"), SYNC_IDLE_TIMEOUT_MS);
         }),
       ]);
+      // 两边都清：激活先到就别再弹等待条，超时先到就别再留一个空转的等待定时器。
+      window.clearTimeout(noticeTimer);
       window.clearTimeout(waitTimer);
+
       if (activated === "timeout") {
-        if (store.peek(id) === target && target?.session.lastError === preparing) {
+        // 超时前没来得及弹提示（窗口内就超时了）也要说一句，否则用户只看到
+        // 什么都没发生；已经弹过提示的就换成「本次发送已取消」。
+        if (
+          store.peek(id) === target &&
+          target &&
+          (target.session.lastError === preparing || (!noticeShown && isStillWaiting()))
+        ) {
           target.session.lastError = "运行环境仍未就绪，本次发送已取消；草稿已保留，请稍后重新发送";
           force((v) => v + 1);
         }
         return false;
       }
-      if (target?.session.lastError === preparing) {
+      if (noticeShown && target?.session.lastError === preparing) {
         target.session.lastError = null;
         force((v) => v + 1);
       }
-      if (!activated || clientRef.current !== c || selectionRevision.current !== revision ||
-          store.currentId !== id || store.peek(id) !== target || target?.draft !== submittedDraft ||
-          sideSessionRef.current.active !== null || pendingResumes.current.has(id)) return false;
+      if (!activated) {
+        // 400ms 内唤醒就失败了：等待条还没来得及出现，若不在这里说原因，用户
+        // 会以为点击发送毫无反应。草稿原样保留，重试走点击发送那条路。
+        if (isStillWaiting() && target?.activationError) {
+          target.session.lastError = `运行环境未就绪：${target.activationError}；请重新选择此会话以重试`;
+          force((v) => v + 1);
+        }
+        return false;
+      }
+      if (!isStillWaiting() || pendingResumes.current.has(id)) return false;
     }
     const syncState = store.peek(id)?.syncState;
     if (syncState === "syncing" || syncState === "failed") {
@@ -4310,6 +4375,10 @@ export default function App() {
     // 一个就会让 iOS 静默地什么都不弹。
     const files = await pickImageFiles();
     if (files.length === 0) return;
+    // 预热与随后的分片上传并行：用户还在等上传时，运行环境已经在建了。
+    // 放在这里而不是 `pickImageFiles()` 之前——那会插入一次多余调用，干扰 iOS
+    // 系统选择器必须在用户手势同一任务里被打开这条约束（见上）。
+    maybePrewarmRuntime(id);
 
     const problems: string[] = [];
     const accepted: PendingAttachment[] = [];
@@ -4398,6 +4467,11 @@ export default function App() {
   const changeDraft = (text: string, id: string | null = store.currentId) => {
     if (!id) return;
     store.setDraft(id, text);
+    // 冷态远端会话：第一个非空字符就后台预热运行环境，把唤醒开销挪到打字阶段
+    // （spec §3.1）。空白字符不触发；旁支草稿走 `sideSessionRef.setDraft`，不经过这里。
+    if (text.trim().length > 0) {
+      maybePrewarmRuntime(id);
+    }
     force((v) => v + 1);
   };
   // `useSideSession` 首问失败时把原问题还回输入框（避免吞掉用户输入）。
