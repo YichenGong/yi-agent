@@ -570,6 +570,18 @@ describe("ThreadView pagination and runtime state", () => {
     expect(s.view("a").hasOlder).toBe(true);
     expect(s.view("a").oldestItemId).toBe("i-9");
   });
+
+  it("resetAllRuntimeStates clears stale activationError on reconnect", () => {
+    const s = new ThreadStore();
+    const a = s.view("a");
+    a.runtimeState = "cold";
+    a.activationError = "激活超时";
+
+    s.resetAllRuntimeStates("cold");
+
+    expect(s.view("a").runtimeState).toBe("cold");
+    expect(s.view("a").activationError).toBeNull();
+  });
 });
 
 describe("applyNotification: list-level notifications without a thread_id", () => {

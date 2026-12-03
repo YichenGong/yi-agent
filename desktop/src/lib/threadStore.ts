@@ -474,9 +474,15 @@ export class ThreadStore {
    * 回到 `"cold"`，下次操作再按需轻量激活。桌面端传 `"active"`。
    *
    * **不动分页态与内容**：那两者描述的是本地已经拿到的历史，与运行环境是两回事。
+   *
+   * 同时清掉 `activationError`：它是旧连接上一次激活失败的记录，留着会让新连接上
+   * 的后台静默预热被永久短路（预热只对无失败记录的冷态会话发起），故随重置一并清空。
    */
   resetAllRuntimeStates(state: RuntimeState): void {
-    for (const v of this.views.values()) v.runtimeState = state;
+    for (const v of this.views.values()) {
+      v.runtimeState = state;
+      v.activationError = null;
+    }
   }
 
   /** 待确认、且不是当前查看的 thread（供全局横幅）。 */
