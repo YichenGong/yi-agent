@@ -8,7 +8,22 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 /// 发布渠道前缀。实际 URL 是 `<BASE>/v<version>/yi-agent-<target>.tar.gz`。
-pub const RELEASE_BASE: &str = "https://github.com/gongyichen/yi-agent/releases/download";
+pub const RELEASE_BASE: &str = "https://github.com/YichenGong/yi-agent/releases/download";
+
+/// 把 `std::error::Error` 的整条 `source()` 链拼成一行。
+///
+/// `reqwest::Error` 的顶层 `Display` 只有一句笼统的 `error sending request for url (...)`，
+/// 真正的根因（DNS 失败、连接超时、代理拒绝、TLS 校验失败等）藏在 `source()` 里。
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        out.push_str(": ");
+        out.push_str(&source.to_string());
+        current = source.source();
+    }
+    out
+}
 
 /// 取一个 URL 的全部字节。只用于小文件（tar.gz 与它的 `.sha256`）。
 pub trait Fetcher {
@@ -32,14 +47,17 @@ impl Fetcher for HttpFetcher {
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .map_err(|e| format!("http client init failed: {e}"))?;
-        let response = client.get(url).send().map_err(|e| format!("{url}: {e}"))?;
+        let response = client
+            .get(url)
+            .send()
+            .map_err(|e| format!("{url}: {}", format_error_chain(&e)))?;
         if !response.status().is_success() {
             return Err(format!("{url}: HTTP {}", response.status()));
         }
         response
             .bytes()
             .map(|bytes| bytes.to_vec())
-            .map_err(|e| format!("{url}: {e}"))
+            .map_err(|e| format!("{url}: {}", format_error_chain(&e)))
     }
 }
 
@@ -252,5 +270,42 @@ mod tests {
             download_verified(&fetcher, BASE, TARGET, "0.1.10", &dir.path().join("p")).is_err(),
             "a different version must not be served from the same path"
         );
+    }
+
+    #[test]
+    fn release_base_points_to_the_real_github_repo() {
+        assert_eq!(
+            RELEASE_BASE,
+            "https://github.com/YichenGong/yi-agent/releases/download"
+        );
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_sources() {
+        #[derive(Debug)]
+        struct Leaf;
+        impl std::fmt::Display for Leaf {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "connection refused")
+            }
+        }
+        impl std::error::Error for Leaf {}
+
+        #[derive(Debug)]
+        struct Wrapper(Leaf);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "error sending request")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let formatted = format_error_chain(&Wrapper(Leaf));
+        assert!(formatted.contains("error sending request"), "{formatted}");
+        assert!(formatted.contains("connection refused"), "{formatted}");
     }
 }

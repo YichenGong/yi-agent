@@ -45,7 +45,9 @@ libc = "0.2"
 # 远端二进制下载后必须校验 sha256 才允许落盘。
 sha2 = "0.10"
 # 复用 tauri 已经拉进来的 reqwest（0.13）做阻塞下载，避免再多一棵依赖树。
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+# 显式开 `system-proxy`：因为 `default-features = false` 会关掉 reqwest 默认启用的
+# 系统/环境变量代理探测，macOS 桌面端在需要代理访问 GitHub 的环境里会直接连不上。
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
 # 开关判定的唯一真源。本 crate 刻意不依赖 `yi-agent-store`（它带 bundled
 # rusqlite），所以引入它不会把 SQLite 链进桌面二进制。
 yi-agent-flags = { path = "../../yi-agent-rs/crates/yi-agent-flags" }
