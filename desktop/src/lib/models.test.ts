@@ -152,6 +152,16 @@ describe("deleteModel / setDefaultModel / setSubagentModel", () => {
       role: "review",
       name: null,
     });
+    await setSubagentRoleModel(rpc, "chore", "B");
+    expect(rpc).toHaveBeenLastCalledWith("model/setSubagentRole", {
+      role: "chore",
+      name: "B",
+    });
+    await setSubagentRoleModel(rpc, "chore", null);
+    expect(rpc).toHaveBeenLastCalledWith("model/setSubagentRole", {
+      role: "chore",
+      name: null,
+    });
   });
 });
 

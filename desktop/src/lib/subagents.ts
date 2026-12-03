@@ -24,7 +24,7 @@ export interface SubagentRow {
   /** The child's cumulative usage, zeroed when the daemon did not report any. */
   usage: AgentChildUsage;
   /**
-   * 该子任务的角色（`explore` / `plan` / `coding` / `review`），`null` = 通用子任务。
+   * 该子任务的角色（`explore` / `plan` / `coding` / `review` / `chore`），`null` = 通用子任务。
    *
    * 与 `mode` 正交：角色只决定走哪个模型，不改变沙箱或工作树。老 daemon 不发该
    * 字段，`toRow` 把缺省折成 `null`，所以渲染层只需判断 `null`。
@@ -39,18 +39,19 @@ export interface SubagentRow {
   model: string | null;
 }
 
-/** The four known role wire values and how they read. */
+/** The known role wire values and how they read. */
 const ROLE_LABELS: ReadonlyMap<string, string> = new Map([
   ["explore", "Explore"],
   ["plan", "Plan"],
   ["coding", "Coding"],
   ["review", "Review"],
+  ["chore", "Chore"],
 ]);
 
 /**
  * 一个角色在界面上怎么读，`null` 表示不该显示角标。
  *
- * 四个已知角色走固定表；未知的非空值首字母大写后原样显示——未来宿主新增角色时
+ * 已知角色走固定表；未知的非空值首字母大写后原样显示——未来宿主新增角色时
  * 界面上仍能看到点什么，而不是静默消失。空串与纯空白等同于「没有角色」。
  */
 export function formatSubagentRoleLabel(role: string | null | undefined): string | null {

@@ -693,7 +693,7 @@ describe("SettingsModelsTab per-role subagent models", () => {
     expect(screen.queryByLabelText("Explore")).toBeNull();
   });
 
-  it("expands into four role selects showing the current bindings", async () => {
+  it("expands into all role selects showing the current bindings", async () => {
     const call = vi.fn(async (method: string, _params: unknown) =>
       method === "model/list"
         ? rolePayload({ subagent_role_models: { explore: "fast", review: "A" } })
@@ -724,6 +724,11 @@ describe("SettingsModelsTab per-role subagent models", () => {
     expect(plan.id).toBe("models-role-plan-select");
     expect(coding.id).toBe("models-role-coding-select");
     expect(review.id).toBe("models-role-review-select");
+
+    const chore = screen.getByLabelText("Chore") as HTMLSelectElement;
+    expect(chore.value).toBe("");
+    expect(chore.id).toBe("models-role-chore-select");
+    expect(screen.getByText("日常运维、清理与机械性整理")).toBeTruthy();
   });
 
   it("writes a role override and reloads the catalog", async () => {
@@ -764,6 +769,47 @@ describe("SettingsModelsTab per-role subagent models", () => {
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
         role: "explore",
+        name: null,
+      }),
+    );
+  });
+
+  it("writes a chore role override and reloads the catalog", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? rolePayload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
+    fireEvent.change(screen.getByLabelText("Chore"), { target: { value: "fast" } });
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
+        role: "chore",
+        name: "fast",
+      }),
+    );
+    await waitFor(() => expect(callsTo(call, "model/list").length).toBe(2));
+  });
+
+  it("clears a chore role override back to following the subagent default", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? rolePayload({ subagent_role_models: { chore: "fast" } })
+        : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
+    const chore = screen.getByLabelText("Chore") as HTMLSelectElement;
+    expect(chore.value).toBe("fast");
+
+    fireEvent.change(chore, { target: { value: "" } });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
+        role: "chore",
         name: null,
       }),
     );

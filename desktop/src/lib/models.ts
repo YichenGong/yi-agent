@@ -106,12 +106,12 @@ export type EffectiveModel = {
 };
 
 /**
- * 四个子代理角色。顺序即 UI 顺序：`Explore` / `Plan` / `Coding` / `Review`。
+ * 子代理角色。顺序即 UI 顺序：`Explore` / `Plan` / `Coding` / `Review` / `Chore`。
  *
  * 与宿主 `SubagentRole` 的线格式一致，名字绝不改写——它就是 `model/setSubagentRole`
  * 的 `role` 参数值。
  */
-export type SubagentRole = "explore" | "plan" | "coding" | "review";
+export type SubagentRole = "explore" | "plan" | "coding" | "review" | "chore";
 
 /** 角色顺序常量：角标、下拉、计数都按这个顺序走，避免多处各写一份。 */
 export const SUBAGENT_ROLES: readonly SubagentRole[] = [
@@ -119,6 +119,7 @@ export const SUBAGENT_ROLES: readonly SubagentRole[] = [
   "plan",
   "coding",
   "review",
+  "chore",
 ];
 
 /** 每个角色的展示文案（标签 + 一句用途说明）。 */
@@ -131,6 +132,7 @@ export const SUBAGENT_ROLE_META: ReadonlyArray<{
   { role: "plan", label: "Plan", description: "方案设计、拆解与架构权衡" },
   { role: "coding", label: "Coding", description: "代码编写、修改与调试实现" },
   { role: "review", label: "Review", description: "代码审校、风险检查与验收" },
+  { role: "chore", label: "Chore", description: "日常运维、清理与机械性整理" },
 ];
 
 /** `model/list` 的完整回包：清单 + 两个全局引用 + 实际生效的那一份。 */
