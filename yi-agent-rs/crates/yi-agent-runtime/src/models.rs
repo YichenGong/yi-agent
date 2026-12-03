@@ -355,7 +355,7 @@ pub struct ModelCatalog {
 /// 角色 → 模型名的容错读取：非法项只丢弃自己，绝不让整份清单失效。
 ///
 /// - 非对象（含 `null`）→ 空 map；
-/// - key 不是 [`SubagentRole`] 的四档之一 → 丢弃并 warn；
+/// - key 不是 [`SubagentRole`] 的五档之一 → 丢弃并 warn；
 /// - value 非字符串 / trim 后为空 → 丢弃并 warn。
 ///
 /// 与 `models` 的「逐条过滤」同一口径：一次手写错误不该让用户的整份配置读不出来。
@@ -2759,5 +2759,47 @@ mod resolve_tests {
         let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, Some(SubagentRole::Plan));
         assert_eq!(eff.model, "injected-cfg");
         assert_eq!(hit, None);
+    }
+
+    /// `Chore` 走与既有角色完全相同的落盘 / 命中 / 清除回退链：
+    /// 设置后写入 `subagent_role_models.chore`，清除后退回 `subagent_model`。
+    #[test]
+    fn chore_role_sets_resolves_and_falls_back_when_cleared() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let mut main = entry("main");
+        main.model = "m-main".into();
+        let mut sub = entry("sub");
+        sub.model = "m-sub".into();
+        let mut cheap = entry("cheap");
+        cheap.model = "m-cheap".into();
+        let initial = ModelCatalog {
+            models: vec![main, sub, cheap],
+            default_model: Some("main".into()),
+            subagent_model: Some("sub".into()),
+            subagent_role_models: BTreeMap::new(),
+        };
+        save_catalog_to(&path, &initial).unwrap();
+
+        set_subagent_role_model(&path, SubagentRole::Chore, Some("cheap")).unwrap();
+        let loaded = load_catalog_from(&path);
+        assert_eq!(
+            loaded
+                .subagent_role_models
+                .get(&SubagentRole::Chore)
+                .map(String::as_str),
+            Some("cheap")
+        );
+        let cfg = cfg();
+        let (eff, hit) = resolve_subagent_effective(&cfg, &loaded, Some(SubagentRole::Chore));
+        assert_eq!(hit.as_deref(), Some("cheap"));
+        assert_eq!(eff.model, "m-cheap");
+
+        set_subagent_role_model(&path, SubagentRole::Chore, None).unwrap();
+        let cleared = load_catalog_from(&path);
+        let (eff_fb, hit_fb) =
+            resolve_subagent_effective(&cfg, &cleared, Some(SubagentRole::Chore));
+        assert_eq!(hit_fb.as_deref(), Some("sub"));
+        assert_eq!(eff_fb.model, "m-sub");
     }
 }

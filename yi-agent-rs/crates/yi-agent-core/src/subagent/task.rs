@@ -462,10 +462,17 @@ pub enum SubagentRole {
     Plan,
     Coding,
     Review,
+    Chore,
 }
 
 impl SubagentRole {
-    pub const ALL: [Self; 4] = [Self::Explore, Self::Plan, Self::Coding, Self::Review];
+    pub const ALL: [Self; 5] = [
+        Self::Explore,
+        Self::Plan,
+        Self::Coding,
+        Self::Review,
+        Self::Chore,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -473,6 +480,7 @@ impl SubagentRole {
             Self::Plan => "plan",
             Self::Coding => "coding",
             Self::Review => "review",
+            Self::Chore => "chore",
         }
     }
 
@@ -482,6 +490,7 @@ impl SubagentRole {
             "plan" => Some(Self::Plan),
             "coding" => Some(Self::Coding),
             "review" => Some(Self::Review),
+            "chore" => Some(Self::Chore),
             _ => None,
         }
     }
@@ -492,6 +501,7 @@ impl SubagentRole {
             Self::Plan => "Plan",
             Self::Coding => "Coding",
             Self::Review => "Review",
+            Self::Chore => "Chore",
         }
     }
 }
@@ -1685,12 +1695,13 @@ mod state_label_tests {
 
     #[test]
     fn subagent_role_roundtrip_and_parse() {
-        assert_eq!(SubagentRole::ALL.len(), 4);
+        assert_eq!(SubagentRole::ALL.len(), 5);
         for (role, raw, label) in [
             (SubagentRole::Explore, "explore", "Explore"),
             (SubagentRole::Plan, "plan", "Plan"),
             (SubagentRole::Coding, "coding", "Coding"),
             (SubagentRole::Review, "review", "Review"),
+            (SubagentRole::Chore, "chore", "Chore"),
         ] {
             assert_eq!(role.as_str(), raw);
             assert_eq!(role.display_name(), label);
