@@ -5850,6 +5850,25 @@ describe("App 远端图片上传", () => {
     await picking;
   });
 
+  it("does not pre-warm a cold remote thread when the image picker is cancelled", async () => {
+    asRemote();
+    uploadServer();
+    state.dataSources["thread/resume"] = (params) => ({
+      thread_id: (params as { threadId: string }).threadId,
+      cwd: "/w",
+      model: "m",
+      permission_mode: "normal",
+    });
+    render(<App />);
+    await waitForColdOpen();
+
+    // 空文件列表 = 用户取消了系统相册。`files.length === 0` 早退，不该唤醒运行环境。
+    await pickImagesRemote([]);
+
+    expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(false);
+    expect(clients[0].requests.some((r) => r.method === "image/upload/begin")).toBe(false);
+  });
+
   it("keeps the successful files and reports the failed ones in place", async () => {
     asRemote();
     uploadServer({ failBeginFor: "坏的" });
@@ -10820,7 +10839,8 @@ describe("App remote stage2 paged history + lazy activation", () => {
     await waitFor(() => expect(resumes()).toHaveLength(2));
     await waitFor(() => expect(requests("turn/start").length).toBe(1));
 
-    // 断线重连后再次失败 -> 再重连 -> 打字可重新触发预热。
+    // 断线重连清掉旧连接的失败记录：新连接上再次打字可重新触发预热
+    // （若 `activationError` 没被清，预热护栏会一直早退，下面那条断言就永远等不到）。
     attempt = 0;
     act(() => {
       for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 });
@@ -10831,6 +10851,9 @@ describe("App remote stage2 paged history + lazy activation", () => {
       expect(clients[1].requests.some((r) => r.method === "thread/readItems")).toBe(true),
     );
     await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+    // 预热护栏在 `syncState === "syncing"` 时早退：必须等「正在同步」真的消失再打字，
+    // 否则这一次击键会被正确拦下，末尾的 waitFor 就只能超时。
+    await waitFor(() => expect(screen.queryByText(/正在同步/)).toBeNull());
 
     typeMobile("x");
     await waitFor(() =>
@@ -10909,7 +10932,7 @@ describe("App remote stage2 paged history + lazy activation", () => {
     }
   });
 
-  it("never shows the preparing notice if the user edits draft or switches thread within 400ms", async () => {
+  it("never shows the preparing notice if the user edits the draft within 400ms", async () => {
     vi.useFakeTimers();
     try {
       asRemote();
@@ -10934,6 +10957,59 @@ describe("App remote stage2 paged history + lazy activation", () => {
         await vi.advanceTimersByTimeAsync(0);
       });
       expect(requests("turn/start")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never shows the preparing notice if the user switches thread within 400ms", async () => {
+    vi.useFakeTimers();
+    try {
+      asRemote();
+      state.threads = [
+        { thread_id: "t1", title: "one", permission_mode: "normal" },
+        { thread_id: "t2", title: "two", permission_mode: "normal" },
+      ];
+      state.dataSources["thread/readItems"] = (params) => {
+        const id = (params as { threadId: string }).threadId;
+        return { items: [item(`i-${id}`, `body ${id}`)], hasOlder: false, oldestItemId: `i-${id}` };
+      };
+      let finishResume: ((v: unknown) => void) | null = null;
+      state.dataSources["thread/resume"] = (params) =>
+        (params as { threadId: string }).threadId === "t1"
+          ? new Promise((resolve) => { finishResume = resolve; })
+          : resumeOk("t2");
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByText("body t1")).toBeTruthy();
+
+      typeMobile("first draft");
+      clickSend();
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+
+      // 切走再切回同一会话：`selectionRevision` 已经变了，`isStillWaiting()` 为假。
+      // 必须回到 t1 再断言——否则横幅留在别的会话上，断言会空过。
+      await act(async () => {
+        fireEvent.click(screen.getByText("two"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByText("one"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // 越过 400ms 窗口：这次发送已被取消，横幅不该再冒出来。
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(document.body.textContent).not.toContain("运行环境正在准备");
+
+      await act(async () => {
+        (finishResume as ((v: unknown) => void) | null)?.(resumeOk("t1"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      // 切走后即便激活完成也绝不发 turn/start，草稿留在原会话上。
+      expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(false);
+      expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe("first draft");
     } finally {
       vi.useRealTimers();
     }
