@@ -325,6 +325,7 @@ async fn a_released_client_cannot_admit_new_descendants() {
             None,
             None,
             None,
+            None,
         )
         .await;
     assert!(
@@ -345,6 +346,7 @@ async fn a_descendant_inherits_its_parents_owner() {
             &root,
             "child".into(),
             yi_agent_core::subagent::task::ChildWriteMode::ReadOnly,
+            None,
             None,
             None,
             None,
@@ -407,6 +409,7 @@ async fn release_and_spawn_racing_never_leaves_an_admitted_orphan() {
                         &root,
                         "racer".into(),
                         yi_agent_core::subagent::task::ChildWriteMode::ReadOnly,
+                        None,
                         None,
                         None,
                         None,

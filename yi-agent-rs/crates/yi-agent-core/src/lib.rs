@@ -54,8 +54,8 @@ pub use side_context::{
     SideContextSnapshot, side_agent_config, side_system_prompt, snapshot_for_side,
 };
 pub use subagent::task::{
-    AgentTask, AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, TaskDepth, TaskEvent,
-    TaskId, TaskState,
+    AgentTask, AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, SubagentRole, TaskDepth,
+    TaskEvent, TaskId, TaskState,
 };
 pub use thinking::{message_has_tool_use, strip_thinking, strip_thinking_except_last_assistant};
 pub use title::{

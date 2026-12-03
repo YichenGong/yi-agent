@@ -80,6 +80,7 @@ fn catalog_with_default() -> ModelCatalog {
         }],
         default_model: Some("shared".into()),
         subagent_model: None,
+        subagent_role_models: Default::default(),
     }
 }
 

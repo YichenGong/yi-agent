@@ -7,6 +7,7 @@ import {
   listModels,
   setDefaultModel,
   setSubagentModel,
+  setSubagentRoleModel,
   setThreadModel,
   setThreadReasoningEffort,
   testModel,
@@ -135,6 +136,22 @@ describe("deleteModel / setDefaultModel / setSubagentModel", () => {
     expect(rpc).toHaveBeenCalledWith("model/setSubagent", { name: "B" });
     await setSubagentModel(rpc, null);
     expect(rpc).toHaveBeenLastCalledWith("model/setSubagent", { name: null });
+  });
+
+  it("binds and clears a per-role subagent model", async () => {
+    const rpc = vi.fn().mockResolvedValue({ ok: true });
+    await setSubagentRoleModel(rpc, "explore", "B");
+    expect(rpc).toHaveBeenCalledWith("model/setSubagentRole", {
+      role: "explore",
+      name: "B",
+    });
+    // Clearing sends an explicit null name, not an omitted key: the host reads
+    // null as "drop the binding".
+    await setSubagentRoleModel(rpc, "review", null);
+    expect(rpc).toHaveBeenLastCalledWith("model/setSubagentRole", {
+      role: "review",
+      name: null,
+    });
   });
 });
 

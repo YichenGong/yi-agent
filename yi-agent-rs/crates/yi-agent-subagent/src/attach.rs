@@ -164,11 +164,32 @@ pub fn worker_factory_with_binding(
     models_path: &Path,
     binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 ) -> anyhow::Result<std::sync::Arc<dyn AgentWorkerFactory>> {
+    // A caller that knows its runtime directory (the attach path does) should use
+    // [`worker_factory_with_binding_and_database`]; the standalone builders fall
+    // back to the default project runtime directory, which is where `daemon
+    // serve` and the embedded runtimes keep theirs.
+    let database = project_runtime_directory(&cfg.workdir).join("runtime.sqlite");
+    worker_factory_with_binding_and_database(cfg, runtime_socket, models_path, &database, binding)
+}
+
+/// [`worker_factory_with_binding`] with the runtime database named explicitly.
+///
+/// The worker records the model it resolved onto its task row; pointing the
+/// recorder at the database the daemon actually serves keeps the two from
+/// disagreeing when a caller overrides the runtime directory.
+fn worker_factory_with_binding_and_database(
+    cfg: &RuntimeConfig,
+    runtime_socket: PathBuf,
+    models_path: &Path,
+    runtime_database: &Path,
+    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+) -> anyhow::Result<std::sync::Arc<dyn AgentWorkerFactory>> {
     let mut factory = build_worker_factory(
         cfg,
         runtime_socket,
         &yi_agent_runtime::models::load_catalog_from(models_path),
         models_path,
+        runtime_database,
     )?;
     if let Some(binding) = binding {
         factory = factory.with_live_settings(cfg.clone(), binding);
@@ -186,16 +207,16 @@ fn build_worker_factory(
     runtime_socket: PathBuf,
     catalog: &yi_agent_runtime::models::ModelCatalog,
     models_path: &Path,
+    runtime_database: &Path,
 ) -> anyhow::Result<crate::DaemonAgentWorkerFactory> {
     use std::sync::Arc;
 
-    // The child runs on the catalog's `subagent_model` entry (falling back to the
-    // global default); with no entry at all the process cfg is used unchanged.
-    let effective = yi_agent_runtime::models::resolve_effective(
-        cfg,
-        catalog,
-        catalog.subagent_model.as_deref(),
-    );
+    // The child runs on the catalog's role/generic subagent entry (falling back to
+    // the global default); with no entry at all the process cfg is used unchanged.
+    // The factory computes its own `cfg` from this baseline per role, so starting
+    // from the generic resolution keeps the two in lockstep.
+    let (effective, _hit) =
+        yi_agent_runtime::models::resolve_subagent_effective(cfg, catalog, None);
     let effective = &effective;
     let provider = yi_agent_runtime::bootstrap::build_provider(effective)?;
     // Skills-only registry: the worker's deliberate contract is to NOT register
@@ -225,6 +246,12 @@ fn build_worker_factory(
     // Same reasoning for the direct-child limit: skipping this silently yields
     // the trait default and makes YI_AGENT_MAX_DIRECT_CHILDREN inert.
     .with_max_direct_children(usize::from(effective.max_direct_children))
+    // The worker writes the model it actually resolved back onto its task row,
+    // so the task list and child cards show it. The factory is built before the
+    // database exists; the recorder resolves it lazily at first write.
+    .with_task_model_recorder(Arc::new(crate::SqliteTaskModelRecorder::new(
+        runtime_database.to_path_buf(),
+    )))
     // 本次新增：装刷新器，使 daemon 跟随 models.json 的运行期变更。
     .with_catalog_watcher(
         cfg.clone(),
@@ -245,7 +272,15 @@ fn worker_factory_with_catalog(
         runtime_socket,
         &yi_agent_runtime::models::load_catalog_from(catalog_path),
         catalog_path,
+        &runtime_database_for(cfg),
     )
+}
+
+/// The runtime database a factory passed `cfg` records to: the default project
+/// runtime directory's store, which is where the embedded daemon keeps its own.
+#[cfg(test)]
+fn runtime_database_for(cfg: &RuntimeConfig) -> PathBuf {
+    project_runtime_directory(&cfg.workdir).join("runtime.sqlite")
 }
 
 /// Starts (or joins) the project daemon and attaches an application root.
@@ -332,8 +367,14 @@ pub fn attach_project_runtime_with_environment_and_binding(
     // Record the project-local state before the daemon creates it, otherwise the
     // root provisioning sees a checkout dirtied by our own store.
     ignore_project_local_runtime_state(&cfg.workdir);
-    let factory = worker_factory_with_binding(cfg, socket_path.clone(), models_path, binding)
-        .map_err(|error| AttachFailure::new("worker factory", error))?;
+    let factory = worker_factory_with_binding_and_database(
+        cfg,
+        socket_path.clone(),
+        models_path,
+        &database,
+        binding,
+    )
+    .map_err(|error| AttachFailure::new("worker factory", error))?;
     // A host that drives a conversation attaches an application root and mints a
     // capability; there is no per-turn fence to switch on any more.
     let embedded_daemon = match Daemon::start_with_factory(&runtime_dir, &database, factory) {
@@ -1183,6 +1224,7 @@ mod tests {
             directory.path().join("runtime.sock"),
             &yi_agent_runtime::models::load_catalog_from(&path),
             &path,
+            &super::runtime_database_for(&cfg),
         )
         .expect("factory");
         assert!(
@@ -1195,6 +1237,34 @@ mod tests {
         assert!(
             factory.has_live_settings_for_test(),
             "an attached factory must carry the live-settings source"
+        );
+    }
+
+    /// The production baseline must resolve through `resolve_subagent_effective`
+    /// with no role, so the static fields agree with what a generic worker gets.
+    #[test]
+    fn the_attached_worker_factory_uses_the_role_aware_resolution() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = catalog_file(
+            directory.path(),
+            r#"{"models":[
+                {"name":"A","provider":"anthropic","api_url":"https://a","model":"model-a","api_key":"k"},
+                {"name":"S","provider":"openai","api_url":"https://s","model":"model-s","api_key":"k"}
+            ],"default_model":"A","subagent_model":"S"}"#,
+        );
+        let cfg = base_config(directory.path());
+        let factory = super::build_worker_factory(
+            &cfg,
+            directory.path().join("runtime.sock"),
+            &yi_agent_runtime::models::load_catalog_from(&path),
+            &path,
+            &super::runtime_database_for(&cfg),
+        )
+        .expect("factory");
+        assert_eq!(
+            factory.worker_config_model("ignored"),
+            "model-s",
+            "the baseline must resolve to the generic subagent entry"
         );
     }
 
@@ -1219,6 +1289,7 @@ mod tests {
             socket,
             &yi_agent_runtime::models::load_catalog_from(&path),
             &path,
+            &super::runtime_database_for(&cfg),
         )
         .expect("factory");
         assert_eq!(
@@ -1257,6 +1328,7 @@ mod tests {
             directory.path().join("runtime.sock"),
             &yi_agent_runtime::models::load_catalog_from(&path),
             &path,
+            &super::runtime_database_for(&cfg),
         )
         .expect("factory");
         assert_eq!(factory.resolved_model_for_test(), "model-one");

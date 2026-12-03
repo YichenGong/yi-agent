@@ -529,6 +529,7 @@ fn a_spawned_child_inherits_the_conversations_linked_roots() {
             thread_id: None,
             sandbox: None,
             fork_token: None,
+            subagent_role: None,
         },
     )
     .expect("a delegated child must be admitted");

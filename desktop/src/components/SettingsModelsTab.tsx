@@ -6,6 +6,7 @@ import {
   listModels,
   setDefaultModel,
   setSubagentModel,
+  setSubagentRoleModel,
   probeModel,
   testModel,
   upsertModel,
@@ -14,6 +15,9 @@ import {
   type ModelList,
   type ModelRpc,
   type ModelUpsertInput,
+  SUBAGENT_ROLES,
+  SUBAGENT_ROLE_META,
+  type SubagentRole,
 } from "../lib/models";
 import { REASONING_EFFORTS, supportedEffortsOf } from "../lib/modelPicker";
 import { onModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
@@ -37,6 +41,7 @@ const EMPTY: ModelList = {
   models: [],
   default_model: null,
   subagent_model: null,
+  subagent_role_models: {},
   effective: null,
 };
 
@@ -124,6 +129,8 @@ export function SettingsModelsTab({
   >(null);
   const [testing, setTesting] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  // 按角色分配默认折叠：常规用户只需两个全局引用，细粒度覆写是进阶用法。
+  const [rolesExpanded, setRolesExpanded] = useState(false);
   const [probing, setProbing] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => {
@@ -339,6 +346,20 @@ export function SettingsModelsTab({
     }
   };
 
+  const changeSubagentRole = async (role: SubagentRole, value: string) => {
+    if (!rpc) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      await setSubagentRoleModel(rpc, role, value === FOLLOW_GLOBAL ? null : value);
+      await reload();
+    } catch (error) {
+      setActionError(saveErrorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const importCurrent = async () => {
     if (!rpc) return;
     setBusy(true);
@@ -352,6 +373,12 @@ export function SettingsModelsTab({
       setBusy(false);
     }
   };
+
+  // 只数已知角色的非空覆写：未知 key（未来角色 / 坏数据）不参与展示。
+  const roleOverrides = catalog.subagent_role_models ?? {};
+  const overrideCount = SUBAGENT_ROLES.filter(
+    (role) => typeof roleOverrides[role] === "string" && roleOverrides[role] !== "",
+  ).length;
 
   const existingEntry =
     draft && draft.original !== null
@@ -543,6 +570,57 @@ export function SettingsModelsTab({
                   </select>
                 </div>
               </div>
+
+              {/* 折叠触发行：左侧标题随展开切换箭头，右侧给覆写计数。 */}
+              <button
+                type="button"
+                aria-expanded={rolesExpanded}
+                onClick={() => setRolesExpanded((v) => !v)}
+                className="flex w-full items-center justify-between gap-4 px-3.5 py-2.5 text-left"
+              >
+                <span className="text-sm text-fg">
+                  {`${rolesExpanded ? "▾" : "▸"} 按角色分配（高级）`}
+                </span>
+                <span className="shrink-0 text-xs text-fg-subtle">
+                  {overrideCount === 0
+                    ? "默认全部跟随子 agent"
+                    : `已覆写 ${overrideCount} 项`}
+                </span>
+              </button>
+
+              {rolesExpanded &&
+                SUBAGENT_ROLE_META.map((meta) => (
+                  <div
+                    key={meta.role}
+                    className="flex flex-col gap-2 px-3.5 py-2.5 @md:flex-row @md:items-center @md:justify-between @md:gap-6"
+                  >
+                    <div className="min-w-0">
+                      <label
+                        htmlFor={`models-role-${meta.role}-select`}
+                        className="block text-sm text-fg"
+                      >
+                        {meta.label}
+                      </label>
+                      <p className="mt-0.5 text-xs text-fg-subtle">{meta.description}</p>
+                    </div>
+                    <div className="shrink-0 @md:w-52">
+                      <select
+                        id={`models-role-${meta.role}-select`}
+                        value={roleOverrides[meta.role] ?? FOLLOW_GLOBAL}
+                        onChange={(e) => void changeSubagentRole(meta.role, e.target.value)}
+                        disabled={!rpc || busy}
+                        className={SELECT_CLASS}
+                      >
+                        <option value={FOLLOW_GLOBAL}>跟随子 agent 默认</option>
+                        {catalog.models.map((entry) => (
+                          <option key={entry.name} value={entry.name}>
+                            {entry.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                ))}
             </div>
           </div>
 
@@ -562,6 +640,7 @@ export function SettingsModelsTab({
                 models={catalog.models}
                 defaultModel={catalog.default_model}
                 subagentModel={catalog.subagent_model}
+                subagentRoleModels={catalog.subagent_role_models}
                 probing={probing}
                 isMobile={isMobile}
                 onEdit={startEdit}

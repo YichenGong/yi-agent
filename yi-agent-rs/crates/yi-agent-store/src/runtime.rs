@@ -17,6 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 use yi_agent_core::Message;
 use yi_agent_core::ProviderTurnGate;
+use yi_agent_core::subagent::SubagentRole;
 use yi_agent_core::subagent::mailbox::MailboxMessage;
 use yi_agent_core::subagent::scheduler::{
     AdmissionCursor, AdmissionPriority, LeaseId, LeaseMode, ResourceCoordinator, ResourceRequest,
@@ -408,6 +409,103 @@ impl AgentWorkerFactory for WorkspaceAssignedFactory<'_> {
     ) -> futures::future::BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
         self.inner
             .start_with_provider_turn_gate(request.with_workspace(self.workspace.clone()), gate)
+    }
+}
+
+/// Stamps a task's persisted subagent role onto every `WorkerStart` the inner
+/// factory is asked to build.
+///
+/// The role lives on the task row, but `AgentSupervisor` assembles the final
+/// `WorkerStart` itself, so the store cannot set it at the call site. Wrapping
+/// the factory covers both first start and recovery, which share this path, and
+/// keeps every other factory capability delegated byte-for-byte.
+///
+/// Every trait method below is delegated by hand. Most of them have default
+/// bodies on `AgentWorkerFactory`, so a method added to the trait later would
+/// compile against this wrapper without delegating and silently answer with the
+/// trait default. Reviewers must add a delegation for any new trait method.
+struct RoleAssignedFactory<'a> {
+    inner: &'a dyn AgentWorkerFactory,
+    role: Option<SubagentRole>,
+}
+
+impl AgentWorkerFactory for RoleAssignedFactory<'_> {
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
+    }
+
+    fn provider_profile_id(&self) -> Option<String> {
+        self.inner.provider_profile_id()
+    }
+
+    fn max_resident_subagents(&self) -> u16 {
+        self.inner.max_resident_subagents()
+    }
+
+    fn max_direct_children(&self) -> usize {
+        self.inner.max_direct_children()
+    }
+
+    fn live_admission_limits(&self) -> Option<Arc<dyn yi_agent_core::AdmissionLimitsSource>> {
+        self.inner.live_admission_limits()
+    }
+
+    fn default_workspace_service(
+        &self,
+    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
+        self.inner.default_workspace_service()
+    }
+
+    fn worker_workspace_registry(
+        &self,
+    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceRegistry>> {
+        self.inner.worker_workspace_registry()
+    }
+
+    fn workspace_service_for_project(
+        &self,
+        workspace: &std::path::Path,
+    ) -> Option<Arc<dyn yi_agent_core::subagent::worker::WorkerWorkspaceProvider>> {
+        self.inner.workspace_service_for_project(workspace)
+    }
+
+    fn project_workspace_matches(
+        &self,
+        workspace: &std::path::Path,
+        recorded: &WorkerWorkspace,
+    ) -> bool {
+        self.inner.project_workspace_matches(workspace, recorded)
+    }
+
+    fn recovery_context(&self) -> WorkerRecoveryContext {
+        self.inner.recovery_context()
+    }
+
+    fn recovery_context_for(&self, request: &WorkerStart) -> WorkerRecoveryContext {
+        self.inner.recovery_context_for(request)
+    }
+
+    fn preflight_recovery(
+        &self,
+        request: WorkerRecoveryPreflight,
+    ) -> WorkerRecoveryPreflightResult {
+        self.inner.preflight_recovery(request)
+    }
+
+    fn start(
+        &self,
+        request: WorkerStart,
+    ) -> futures::future::BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+        self.inner.start(request.with_subagent_role(self.role))
+    }
+
+    fn start_with_provider_turn_gate(
+        &self,
+        request: WorkerStart,
+        gate: Option<Arc<dyn ProviderTurnGate>>,
+    ) -> futures::future::BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+        self.inner
+            .start_with_provider_turn_gate(request.with_subagent_role(self.role), gate)
     }
 }
 
@@ -1554,6 +1652,7 @@ impl RuntimeCoordinator {
         thread_id: Option<String>,
         inherited_sandbox: Option<yi_agent_core::InheritedSandbox>,
         fork_token: Option<String>,
+        subagent_role: Option<SubagentRole>,
     ) -> Result<TaskId, RuntimeCoordinatorError> {
         self.authorize_application_root(session, parent, capability)?;
         self.spawn_child_and_admit(
@@ -1566,6 +1665,7 @@ impl RuntimeCoordinator {
             thread_id,
             inherited_sandbox,
             fork_token,
+            subagent_role,
         )
         .await
     }
@@ -1579,6 +1679,43 @@ impl RuntimeCoordinator {
         self.live_admission
             .as_ref()
             .map(|source| source.subscribe())
+    }
+
+    /// Records the model name a worker resolved for `task_id`.
+    ///
+    /// Best-effort from the caller's point of view: it is display metadata for
+    /// the task list, so a missing row is not an error (the task may have settled
+    /// between resolution and this write).
+    pub fn set_task_model(
+        &self,
+        task_id: &TaskId,
+        model: &str,
+    ) -> Result<(), RuntimeCoordinatorError> {
+        lock_unpoisoned(&self.repository).set_task_model(task_id, model)?;
+        Ok(())
+    }
+
+    /// The model name recorded for `task_id`, if a worker has resolved one.
+    pub fn task_model(&self, task_id: &TaskId) -> Result<Option<String>, RuntimeCoordinatorError> {
+        Ok(lock_unpoisoned(&self.repository).task_model(task_id)?)
+    }
+
+    /// The subagent role recorded for `task_id`, or `None` for a generic child.
+    pub fn task_subagent_role(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<SubagentRole>, RuntimeCoordinatorError> {
+        Ok(lock_unpoisoned(&self.repository).task_subagent_role(task_id)?)
+    }
+
+    /// Rewrites the recorded subagent role for `task_id`.
+    pub fn set_task_subagent_role(
+        &self,
+        task_id: &TaskId,
+        role: Option<SubagentRole>,
+    ) -> Result<(), RuntimeCoordinatorError> {
+        lock_unpoisoned(&self.repository).set_task_subagent_role(task_id, role)?;
+        Ok(())
     }
 
     /// The live resident subagent capacity. Exists so tests assert the value
@@ -1730,6 +1867,7 @@ impl RuntimeCoordinator {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1758,6 +1896,7 @@ impl RuntimeCoordinator {
         thread_id: Option<String>,
         inherited_sandbox: Option<yi_agent_core::InheritedSandbox>,
         fork_token: Option<String>,
+        subagent_role: Option<SubagentRole>,
     ) -> Result<TaskId, RuntimeCoordinatorError> {
         self.ensure_admitting()?;
         // Every task-creating path shares this gate. Without it a descendant
@@ -1982,6 +2121,11 @@ impl RuntimeCoordinator {
                             model.clone(),
                             thread_id.as_deref(),
                             inherited_sandbox,
+                            // The role rides in the same INSERT as the row so the
+                            // child never exists durably without the routing its
+                            // caller asked for: a failed write rolls back whole
+                            // instead of leaving a queued task nobody owns.
+                            subagent_role,
                         )?;
                     Ok(())
                 },
@@ -2098,6 +2242,7 @@ impl RuntimeCoordinator {
         thread_id: Option<String>,
         inherited_sandbox: Option<yi_agent_core::InheritedSandbox>,
         fork_token: Option<String>,
+        subagent_role: Option<SubagentRole>,
     ) -> Result<TaskId, RuntimeCoordinatorError> {
         let child = self
             .spawn_child_with_objective(
@@ -2110,6 +2255,7 @@ impl RuntimeCoordinator {
                 thread_id,
                 inherited_sandbox,
                 fork_token,
+                subagent_role,
             )
             .await?;
         if self.factory.is_available() {
@@ -2164,6 +2310,11 @@ impl RuntimeCoordinator {
             .active_attempt_id()
             .clone();
         let workspace_mode = supervisor.workspace_mode(task);
+        // Read once, and read EARLY: the role shapes the recovery probe and the
+        // factory both, and a second read could observe a different value
+        // mid-start. Reading before the resident-lease block keeps this new
+        // fallible call above every `?` that would otherwise strand a lease.
+        let subagent_role = lock_unpoisoned(&self.repository).task_subagent_role(task)?;
         let workspace_assignment = match self.prepare_task_workspace(
             &mut supervisor,
             session,
@@ -2311,6 +2462,7 @@ impl RuntimeCoordinator {
             }
         }
         let mut recovery_request = WorkerStart::new(task.clone(), attempt.clone(), session.clone());
+        recovery_request = recovery_request.with_subagent_role(subagent_role);
         if let Some(workspace) = workspace_assignment.clone() {
             recovery_request = recovery_request.with_workspace(workspace);
         }
@@ -2381,6 +2533,13 @@ impl RuntimeCoordinator {
             .as_ref()
             .map(|factory| factory as &dyn AgentWorkerFactory)
             .unwrap_or_else(|| self.factory.as_ref());
+        // The supervisor assembles the final `WorkerStart`, so the persisted role
+        // is stamped on through the factory rather than at a call site.
+        let role_assigned_factory = RoleAssignedFactory {
+            inner: worker_factory,
+            role: subagent_role,
+        };
+        let worker_factory: &dyn AgentWorkerFactory = &role_assigned_factory;
         // The factory is wrapped so "user code may start" is a permission: the
         // wrapper refuses before delegating when the slot was released, installs the
         // slot's cancellation token on the worker it starts, and settles the slot on
@@ -5725,6 +5884,7 @@ mod child_snapshot_contention_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -5734,6 +5894,7 @@ mod child_snapshot_contention_tests {
                 &root,
                 "provider worker".into(),
                 ChildWriteMode::ReadOnly,
+                None,
                 None,
                 None,
                 None,

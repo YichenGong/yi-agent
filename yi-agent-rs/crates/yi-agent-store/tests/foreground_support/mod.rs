@@ -268,6 +268,7 @@ impl ForegroundFixture {
                 None,
                 None,
                 None,
+                None,
             )
             .await
     }
@@ -413,6 +414,7 @@ impl ForegroundFixture {
                 root,
                 objective.to_string(),
                 yi_agent_core::subagent::task::ChildWriteMode::ReadOnly,
+                None,
                 None,
                 None,
                 None,

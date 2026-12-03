@@ -25,7 +25,13 @@ import { formatCompact } from "../lib/compactNumber";
 import type { TraceActionSnapshot } from "../lib/subagentTraceActions";
 import { foldTraceRows } from "../lib/subagentTraceModel";
 import type { TraceSubscriptionSnapshot } from "../lib/subagentTraceSubscription";
-import { shortTaskId, subagentState, totalTokens, type SubagentRow } from "../lib/subagents";
+import {
+  formatSubagentRoleLabel,
+  shortTaskId,
+  subagentState,
+  totalTokens,
+  type SubagentRow,
+} from "../lib/subagents";
 
 export interface SubagentTraceProps {
   /** The target key; a new key is a new view (window, disclosure state). */
@@ -121,6 +127,7 @@ export function SubagentTrace({
   const blocks = useMemo(() => foldTraceRows(subscription.rows), [subscription.rows]);
 
   const presentation = row === null ? null : subagentState(row.state);
+  const roleLabel = row === null ? null : formatSubagentRoleLabel(row.subagentRole);
   const finished = row?.finished === true;
   // 只按共享状态表判断「还在等进展」：paused 与未知状态都不算。
   const waiting = presentation?.active === true;
@@ -231,6 +238,17 @@ export function SubagentTrace({
               {titleOf(row, taskId)}
             </h2>
             <div className="flex min-w-0 items-center gap-1.5 text-xs text-fg-subtle">
+              {roleLabel !== null ? (
+                <>
+                  <span
+                    data-subagent-role=""
+                    className="shrink-0 rounded border border-line px-1 text-[10px] text-fg-muted"
+                  >
+                    {roleLabel}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                </>
+              ) : null}
               <span
                 data-subagent-state-label=""
                 className={presentation ? TONE[presentation.tone] : TONE.neutral}
@@ -313,6 +331,8 @@ export function SubagentTrace({
           objective: row?.objective ?? null,
           lastStep: row?.lastStep ?? null,
           usage: row?.usage ?? null,
+          subagentRole: row?.subagentRole ?? null,
+          model: row?.model ?? null,
         }}
         status={status}
         waiting={waiting}

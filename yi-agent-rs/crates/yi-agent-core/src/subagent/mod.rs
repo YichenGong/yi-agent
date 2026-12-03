@@ -6,3 +6,5 @@ pub mod supervisor;
 pub mod task;
 pub mod trace;
 pub mod worker;
+
+pub use task::SubagentRole;

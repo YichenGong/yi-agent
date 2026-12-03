@@ -23,6 +23,52 @@ export interface SubagentRow {
   parentTaskId: string | null;
   /** The child's cumulative usage, zeroed when the daemon did not report any. */
   usage: AgentChildUsage;
+  /**
+   * 该子任务的角色（`explore` / `plan` / `coding` / `review`），`null` = 通用子任务。
+   *
+   * 与 `mode` 正交：角色只决定走哪个模型，不改变沙箱或工作树。老 daemon 不发该
+   * 字段，`toRow` 把缺省折成 `null`，所以渲染层只需判断 `null`。
+   */
+  subagentRole: string | null;
+  /**
+   * worker 实际解析出的模型名（清单条目名），`null` = 还没有（尚未开始 / 老 daemon）。
+   *
+   * 是「实际生效」而不是「请求值」：四层回落（角色 → 子 agent → 全局默认 → 配置）
+   * 之后命中的那一份，由 worker 启动时回填。
+   */
+  model: string | null;
+}
+
+/** The four known role wire values and how they read. */
+const ROLE_LABELS: ReadonlyMap<string, string> = new Map([
+  ["explore", "Explore"],
+  ["plan", "Plan"],
+  ["coding", "Coding"],
+  ["review", "Review"],
+]);
+
+/**
+ * 一个角色在界面上怎么读，`null` 表示不该显示角标。
+ *
+ * 四个已知角色走固定表；未知的非空值首字母大写后原样显示——未来宿主新增角色时
+ * 界面上仍能看到点什么，而不是静默消失。空串与纯空白等同于「没有角色」。
+ */
+export function formatSubagentRoleLabel(role: string | null | undefined): string | null {
+  const trimmed = role?.trim() ?? "";
+  if (trimmed.length === 0) return null;
+  // A `Map` keyed by the wire value: a plain-object lookup would resolve
+  // inherited members ("constructor", "__proto__", …) and hand a function or an
+  // object to React as a child, which either silently drops the badge or throws.
+  // (`Object.hasOwn` would also do, but the project targets ES2020.)
+  const known = ROLE_LABELS.get(trimmed);
+  if (known !== undefined) return known;
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+/** 一个模型名在副行里怎么读，空白与缺省都为 `null`（不留悬空分隔符）。 */
+export function formatSubagentModel(model: string | null | undefined): string | null {
+  const trimmed = model?.trim() ?? "";
+  return trimmed.length === 0 ? null : trimmed;
 }
 
 /**
@@ -166,6 +212,10 @@ export function toRow(child: AgentChild): SubagentRow {
     // Copied rather than referenced: the notification object outlives the row,
     // and a later mutation of one must not silently rewrite a rendered row.
     usage: { ...ZERO_USAGE, ...(child.usage ?? {}) },
+    // Absent on an old daemon: folded to `null` here so nothing downstream has
+    // to distinguish `undefined` from "no role".
+    subagentRole: child.subagentRole ?? null,
+    model: child.model ?? null,
   };
 }
 

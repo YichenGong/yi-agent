@@ -17,6 +17,7 @@ export const RPC = {
   modelDelete: "model/delete",
   modelSetDefault: "model/setDefault",
   modelSetSubagent: "model/setSubagent",
+  modelSetSubagentRole: "model/setSubagentRole",
   threadSetModel: "thread/setModel",
   threadSetReasoningEffort: "thread/setReasoningEffort",
   modelTest: "model/test",

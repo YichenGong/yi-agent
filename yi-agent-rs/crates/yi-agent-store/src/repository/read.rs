@@ -85,7 +85,7 @@ impl RuntimeRepository {
         const SUMMARY_OBJECTIVE_MAX_CHARS: usize = 200;
 
         let select = "SELECT t.id, t.state_json, t.parent_id IS NULL, t.parent_id, t.thread_id,
-                    t.role, c.closed, t.objective
+                    t.role, c.closed, t.objective, t.subagent_role, t.model
              FROM tasks t LEFT JOIN session_containers c ON c.root_task_id = t.id";
         let mut clauses: Vec<String> = Vec::new();
         let mut parameters: Vec<String> = Vec::new();
@@ -133,6 +133,8 @@ impl RuntimeRepository {
                 // path or an empty delegation would otherwise render as an
                 // empty clickable line.
                 let objective: Option<String> = row.get(7)?;
+                let subagent_role: Option<String> = row.get(8)?;
+                let model: Option<String> = row.get(9)?;
                 Ok(PersistedTaskSummary {
                     task_id: row.get(0)?,
                     state,
@@ -147,6 +149,10 @@ impl RuntimeRepository {
                         .map(|value| value.trim().to_string())
                         .filter(|value| !value.is_empty())
                         .map(|value| truncate_chars(&value, SUMMARY_OBJECTIVE_MAX_CHARS)),
+                    subagent_role: subagent_role.as_deref().and_then(SubagentRole::parse),
+                    model: model
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
                     last_step: None,
                 })
             })?
@@ -467,6 +473,7 @@ mod summary_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         (child, attempt)
@@ -513,7 +520,12 @@ mod summary_tests {
         }
 
         let repository = RuntimeRepository::open(&path).unwrap();
-        assert_eq!(repository.schema_version().unwrap(), 20);
+        // Opening runs every migration up to the latest, so a v19 database lands
+        // on the current ceiling (v21 included), not merely v20.
+        assert_eq!(
+            repository.schema_version().unwrap(),
+            crate::repository::LATEST_SCHEMA_VERSION
+        );
         let summaries = repository.task_summaries(None, false).unwrap();
         let summary = summaries
             .iter()
@@ -749,6 +761,7 @@ mod summary_tests {
                 None,
                 Some("thread-a"),
                 None,
+                None,
             )
             .unwrap();
         let child_b = TaskId::new();
@@ -765,6 +778,7 @@ mod summary_tests {
                 ChildWriteMode::ReadOnly,
                 None,
                 Some("thread-b"),
+                None,
                 None,
             )
             .unwrap();
@@ -806,5 +820,41 @@ mod summary_tests {
             objective.chars().count()
         );
         assert!(objective.starts_with("调研"));
+    }
+
+    #[test]
+    fn task_summaries_include_subagent_role_and_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        let session = RootSessionId::new();
+        let parent = TaskId::new();
+        repository
+            .create_task_with_attempt(&parent, &session, &AttemptId::new(), 1, "running")
+            .unwrap();
+        let (child, _attempt) = child_with_objective(&mut repository, &parent, &session, "work");
+        repository
+            .set_task_subagent_role(&child, Some(yi_agent_core::subagent::SubagentRole::Plan))
+            .unwrap();
+        repository.set_task_model(&child, "claude-opus").unwrap();
+
+        let summaries = repository.task_summaries(Some(&session), false).unwrap();
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.task_id == child.to_string())
+            .unwrap();
+        assert_eq!(
+            summary.subagent_role,
+            Some(yi_agent_core::subagent::SubagentRole::Plan)
+        );
+        assert_eq!(summary.model.as_deref(), Some("claude-opus"));
+
+        // The root has neither: absence must read as `None`, not a default.
+        let root = summaries
+            .iter()
+            .find(|summary| summary.task_id == parent.to_string())
+            .unwrap();
+        assert_eq!(root.subagent_role, None);
+        assert_eq!(root.model, None);
     }
 }

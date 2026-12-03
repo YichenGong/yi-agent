@@ -13,7 +13,13 @@ const child = (
   taskId: string,
   state: string,
   lastStep?: string,
-  opts: { parentTaskId?: string | null; usage?: typeof ZERO; objective?: string | null } = {},
+  opts: {
+    parentTaskId?: string | null;
+    usage?: typeof ZERO;
+    objective?: string | null;
+    subagentRole?: string | null;
+    model?: string | null;
+  } = {},
 ) => ({
   taskId,
   state,
@@ -21,6 +27,8 @@ const child = (
   lastStep,
   parentTaskId: opts.parentTaskId ?? null,
   usage: opts.usage ?? ZERO,
+  subagentRole: opts.subagentRole ?? null,
+  model: opts.model ?? null,
 });
 
 /**
@@ -472,5 +480,63 @@ describe("SubagentStatusIcon", () => {
     const { container } = render(<SubagentStatusIcon state="brand_new_state" />);
     expect(icon(container)!.getAttribute("data-variant")).toBe("dash");
     expect(icon(container)!.getAttribute("data-state")).toBe("brand_new_state");
+  });
+});
+
+describe("role badge and resolved model", () => {
+  it("shows a role badge and the model the worker actually resolved", () => {
+    render(
+      <SubagentRail
+        rows={applyChildrenUpdated([
+          child("a", "running", "reading files", { subagentRole: "explore", model: "gpt-4o-mini" }),
+        ])}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Explore")).toBeTruthy();
+    // 副行里带上实际解析出的模型名：用户要能看出来「这一路真的跑在哪」。
+    expect(row("a").textContent).toContain("gpt-4o-mini");
+  });
+
+  it("renders no role badge for a generic subagent", () => {
+    render(<SubagentRail rows={applyChildrenUpdated([child("a", "running")])} onOpen={vi.fn()} />);
+    expect(screen.queryByText("Explore")).toBeNull();
+    expect(screen.queryByText("Plan")).toBeNull();
+    expect(screen.queryByText("Coding")).toBeNull();
+    expect(screen.queryByText("Review")).toBeNull();
+    // 没有角色时不能留下空的角标容器或孤零零的分隔符。
+    expect(row("a").textContent).not.toContain("·  ");
+  });
+
+  it("does not leave a dangling separator when only the model is known", () => {
+    render(
+      <SubagentRail
+        rows={applyChildrenUpdated([child("a", "running", undefined, { model: "gpt-4o-mini" })])}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(row("a").textContent).toContain("gpt-4o-mini");
+    expect(row("a").textContent).not.toContain("·  ·");
+  });
+
+  it("treats a blank role or model as absent", () => {
+    render(
+      <SubagentRail
+        rows={applyChildrenUpdated([child("a", "running", undefined, { subagentRole: "   ", model: "  " })])}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("Explore")).toBeNull();
+    expect(row("a").textContent).not.toContain("·");
+  });
+
+  it("labels an unknown future role instead of dropping it", () => {
+    render(
+      <SubagentRail
+        rows={applyChildrenUpdated([child("a", "running", undefined, { subagentRole: "orchestrator" })])}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Orchestrator")).toBeTruthy();
   });
 });

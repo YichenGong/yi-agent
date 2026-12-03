@@ -7,12 +7,14 @@
 //! 落盘约定与 `yi-agent-app-server/src/settings_store.rs` 一致：读-改-写、
 //! 临时名逐次唯一、`rename` 原子替换；文件含密钥，权限收紧为 `0600`。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use yi_agent_core::ApiStyle;
+use yi_agent_core::subagent::SubagentRole;
 
 use crate::config::RuntimeConfig;
 
@@ -338,6 +340,69 @@ pub struct ModelCatalog {
     pub default_model: Option<String>,
     #[serde(default)]
     pub subagent_model: Option<String>,
+    /// 按角色覆盖子代理模型：`{"explore": "fast", ...}`。
+    ///
+    /// 这是**路由**而非能力开关：`mode` / 提示词 / 工具集完全不受它影响。
+    /// 空 map 不写出，老版 `models.json` 的形状逐字节不变。
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_subagent_role_models"
+    )]
+    pub subagent_role_models: BTreeMap<SubagentRole, String>,
+}
+
+/// 角色 → 模型名的容错读取：非法项只丢弃自己，绝不让整份清单失效。
+///
+/// - 非对象（含 `null`）→ 空 map；
+/// - key 不是 [`SubagentRole`] 的四档之一 → 丢弃并 warn；
+/// - value 非字符串 / trim 后为空 → 丢弃并 warn。
+///
+/// 与 `models` 的「逐条过滤」同一口径：一次手写错误不该让用户的整份配置读不出来。
+fn role_models_from_value(
+    value: Option<&serde_json::Value>,
+    // `&dyn Display` rather than `&str`: the disk path passes `path.display()`,
+    // which is zero-cost, so a watcher refresh does not allocate a path string
+    // just to carry a log field.
+    source: &dyn std::fmt::Display,
+) -> BTreeMap<SubagentRole, String> {
+    let Some(value) = value else {
+        return BTreeMap::new();
+    };
+    let Some(object) = value.as_object() else {
+        tracing::warn!(source = %source, "subagent_role_models is not an object; ignoring it");
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (key, raw) in object {
+        let Some(role) = SubagentRole::parse(key) else {
+            tracing::warn!(source = %source, role = %key, "unknown subagent role; ignoring it");
+            continue;
+        };
+        let Some(name) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            tracing::warn!(
+                source = %source,
+                role = %key,
+                "subagent role model is not a non-empty string; ignoring it"
+            );
+            continue;
+        };
+        out.insert(role, name.to_string());
+    }
+    out
+}
+
+fn deserialize_subagent_role_models<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<SubagentRole, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(role_models_from_value(
+        value.as_ref(),
+        &"models.json subagent_role_models",
+    ))
 }
 
 /// `<instance_home>/models.json`；实例目录不可解析时回退 `.yi-agent/models.json`，
@@ -552,6 +617,8 @@ fn parse_catalog(text: &str, path: &Path) -> Result<ModelCatalog, serde_json::Er
         .get("subagent_model")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    catalog.subagent_role_models =
+        role_models_from_value(object.get("subagent_role_models"), &path.display());
     Ok(catalog)
 }
 
@@ -689,6 +756,25 @@ pub fn set_default_model(path: &Path, name: Option<&str>) -> Result<(), CatalogE
 /// 设（或清空）默认 subagent 模型。`None` = 跟随全局默认。
 pub fn set_subagent_model(path: &Path, name: Option<&str>) -> Result<(), CatalogEditError> {
     set_reference(path, name, |catalog, value| catalog.subagent_model = value)
+}
+
+/// 设（或清空）某个角色的子代理模型。`None` = 该角色跟随 `subagent_model`。
+///
+/// 与 [`set_subagent_model`] 共用 [`set_reference`]：存在性检查与写入在同一把
+/// 锁里，不会留下指向已删条目的悬空映射。
+pub fn set_subagent_role_model(
+    path: &Path,
+    role: SubagentRole,
+    name: Option<&str>,
+) -> Result<(), CatalogEditError> {
+    set_reference(path, name, |catalog, value| match value {
+        Some(v) => {
+            catalog.subagent_role_models.insert(role, v);
+        }
+        None => {
+            catalog.subagent_role_models.remove(&role);
+        }
+    })
 }
 
 /// 两个 setter 的共同部分：存在性检查与写入在同一把锁里。
@@ -831,7 +917,8 @@ pub fn save_catalog_to(path: &Path, catalog: &ModelCatalog) -> std::io::Result<(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // 读-改-写：以既有对象为底，仅覆盖本模块拥有的三个键，其余顶层键原样保留。
+    // 读-改-写：以既有对象为底，仅覆盖本模块拥有的四个键（models /
+    // default_model / subagent_model / subagent_role_models），其余顶层键原样保留。
     let mut object = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
             .ok()
@@ -853,6 +940,11 @@ pub fn save_catalog_to(path: &Path, catalog: &ModelCatalog) -> std::io::Result<(
         for (key, value) in fields {
             object.insert(key, value);
         }
+    }
+    // 空 map 在序列化时被省略（老文件形状不变），所以「清空角色映射」不能靠
+    // 覆盖写：必须显式删掉本模块拥有的这个键，否则读-改-写会把它原样留下。
+    if catalog.subagent_role_models.is_empty() {
+        object.remove("subagent_role_models");
     }
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(object))
         .map_err(std::io::Error::other)?;
@@ -1023,13 +1115,55 @@ pub fn effective_entry<'a>(
 }
 
 /// 子 agent 条目：`subagent_model` → 全局默认 → None（调用方回退 cfg）。
+///
+/// 无角色的老语义，委托给 [`subagent_entry_for_role`] 保持只有一份解析逻辑。
 pub fn subagent_entry(catalog: &ModelCatalog) -> Option<&ModelEntry> {
+    subagent_entry_for_role(catalog, None)
+}
+
+/// 按角色解析子 agent 条目（纯清单视角，**不**看 `model_injected`）。
+///
+/// 优先级：`subagent_role_models[role]` → `subagent_model` → `default_model`。
+/// 每一层都要求名字能在 `catalog.models` 里找到；悬空的映射视为未配置，
+/// 继续往下回落，不产出「命中一个不存在的条目」。
+///
+/// 需要感知整包注入语义的调用方用 [`resolve_subagent_effective`]。
+pub fn subagent_entry_for_role(
+    catalog: &ModelCatalog,
+    role: Option<SubagentRole>,
+) -> Option<&ModelEntry> {
     let by_name = |name: &str| catalog.models.iter().find(|m| m.name == name);
-    catalog
-        .subagent_model
-        .as_deref()
+    role.and_then(|r| catalog.subagent_role_models.get(&r))
+        .map(String::as_str)
         .and_then(by_name)
+        .or_else(|| catalog.subagent_model.as_deref().and_then(by_name))
         .or_else(|| catalog.default_model.as_deref().and_then(by_name))
+}
+
+/// 解析子代理实际生效的 `RuntimeConfig` 与命中的条目名。
+/// 优先级：`subagent_role_models[role]` → `subagent_model` →（非整包注入时）`default_model` → `cfg`。
+///
+/// 角色/子代理覆盖作为「会话覆盖」传给 [`effective_entry_for`]：覆盖永远优先，
+/// `model_injected` 只挡它下面的 `default_model` 一层，与主会话语义逐字一致。
+pub fn resolve_subagent_effective(
+    cfg: &RuntimeConfig,
+    catalog: &ModelCatalog,
+    role: Option<SubagentRole>,
+) -> (RuntimeConfig, Option<String>) {
+    let by_name = |name: &str| catalog.models.iter().find(|m| m.name == name);
+    let override_name = role
+        .and_then(|r| catalog.subagent_role_models.get(&r))
+        .map(String::as_str)
+        .filter(|name| by_name(name).is_some())
+        .or_else(|| {
+            catalog
+                .subagent_model
+                .as_deref()
+                .filter(|name| by_name(name).is_some())
+        });
+    let hit = effective_entry_for(cfg, catalog, override_name).map(|e| e.name.clone());
+    let effective = resolve_effective(cfg, catalog, override_name);
+    (effective, hit)
 }
 
 #[cfg(test)]
@@ -1059,6 +1193,7 @@ mod tests {
             models: vec![entry("a")],
             default_model: Some("a".into()),
             subagent_model: None,
+            ..Default::default()
         };
         save_catalog_to(&path, &catalog).unwrap();
         assert_eq!(load_catalog_from(&path), catalog);
@@ -1133,6 +1268,7 @@ mod tests {
             models: vec![entry("a")],
             default_model: Some("a".into()),
             subagent_model: None,
+            ..Default::default()
         };
         save_catalog_to(&path, &catalog).unwrap();
 
@@ -1158,6 +1294,7 @@ mod tests {
                 models: vec![entry("a"), entry("b")],
                 default_model: None,
                 subagent_model: None,
+                subagent_role_models: Default::default(),
             },
         )
         .unwrap();
@@ -1222,6 +1359,7 @@ mod tests {
                 models: vec![entry("a")],
                 default_model: Some("a".into()),
                 subagent_model: None,
+                subagent_role_models: Default::default(),
             },
         )
         .unwrap();
@@ -1263,6 +1401,7 @@ mod tests {
                 models: vec![entry("a")],
                 default_model: Some("a".into()),
                 subagent_model: None,
+                subagent_role_models: Default::default(),
             },
         )
         .unwrap();
@@ -1278,6 +1417,7 @@ mod tests {
                     models: vec![entry("a")],
                     default_model: Some("a".into()),
                     subagent_model: None,
+                    subagent_role_models: Default::default(),
                 },
             );
             assert!(
@@ -1640,6 +1780,7 @@ mod tests {
             }],
             default_model: Some("A".into()),
             subagent_model: None,
+            ..Default::default()
         };
         save_catalog_to(&path, &catalog).unwrap();
         let landed = load_catalog_from(&path);
@@ -1669,6 +1810,7 @@ mod tests {
             }],
             default_model: Some("A".into()),
             subagent_model: None,
+            ..Default::default()
         };
         let value = serde_json::to_value(&catalog).unwrap();
         let limits = &value["models"][0]["limits"];
@@ -1783,6 +1925,7 @@ mod tests {
             models: Vec::new(),
             default_model: Some("PINNED".into()),
             subagent_model: None,
+            ..Default::default()
         };
         let watcher = CatalogWatcher::from_catalog(path, fixed);
         let a = watcher.current();
@@ -1818,6 +1961,7 @@ mod tests {
                 models: vec![entry("A")],
                 default_model: Some("A".into()),
                 subagent_model: None,
+                subagent_role_models: Default::default(),
             },
         )
         .unwrap();
@@ -1841,6 +1985,7 @@ mod tests {
                 models: vec![entry("A")],
                 default_model: Some("A".into()),
                 subagent_model: Some("A".into()),
+                subagent_role_models: Default::default(),
             },
         )
         .unwrap();
@@ -1882,6 +2027,7 @@ mod tests {
                 models: vec![entry("A")],
                 default_model: Some("A".into()),
                 subagent_model: None,
+                subagent_role_models: Default::default(),
             },
         )
         .unwrap();
@@ -1909,6 +2055,7 @@ mod tests {
                 models: vec![entry("A"), entry("B")],
                 default_model: Some("A".into()),
                 subagent_model: None,
+                subagent_role_models: Default::default(),
             },
         )
         .unwrap();
@@ -1935,6 +2082,145 @@ mod tests {
 
         assert!(matches!(error, CatalogEditError::Io(_)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    /// 老版 `models.json`（无 `subagent_role_models` 键）读成空 map；写回时同样
+    /// 省略该键，保证旧文件的字节形状不被这一版改写。
+    #[test]
+    fn a_legacy_catalog_reads_as_empty_and_omits_the_role_map() {
+        let raw = r#"{
+            "models": [],
+            "default_model": "main",
+            "subagent_model": null
+        }"#;
+        let catalog: ModelCatalog = serde_json::from_str(raw).unwrap();
+        assert!(catalog.subagent_role_models.is_empty());
+
+        let value = serde_json::to_value(&catalog).unwrap();
+        assert!(
+            value.get("subagent_role_models").is_none(),
+            "an empty role map must be omitted, got {value}"
+        );
+    }
+
+    /// 落盘读路径（`parse_catalog`）同样容忍非法项；保存一份没有角色映射的
+    /// 老文件时不得凭空长出 `subagent_role_models` 键。
+    #[test]
+    fn a_legacy_file_on_disk_stays_without_the_role_key_after_a_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        std::fs::write(
+            &path,
+            r#"{"models":[],"default_model":"main","subagent_model":null}"#,
+        )
+        .unwrap();
+
+        let mut catalog = load_catalog_from(&path);
+        assert!(catalog.subagent_role_models.is_empty());
+        catalog.subagent_model = Some("main".into());
+        save_catalog_to(&path, &catalog).unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            raw.get("subagent_role_models").is_none(),
+            "a save must not introduce an empty role map, got {raw}"
+        );
+    }
+
+    #[test]
+    fn subagent_role_models_roundtrip_and_unknown_keys_ignored() {
+        let raw = r#"{
+            "models": [],
+            "default_model": "main",
+            "subagent_role_models": {
+                "explore": "fast",
+                "unknown_role": "bad",
+                "plan": "   "
+            }
+        }"#;
+        let catalog: ModelCatalog = serde_json::from_str(raw).unwrap();
+        assert_eq!(catalog.subagent_role_models.len(), 1);
+        assert_eq!(
+            catalog
+                .subagent_role_models
+                .get(&SubagentRole::Explore)
+                .map(String::as_str),
+            Some("fast")
+        );
+    }
+
+    /// 存在同名条目时校验通过并落盘；覆写、`None` 清除、未知名字报
+    /// `CatalogEditError::NotFound`，且失败路径不得改动文件。
+    #[test]
+    fn set_subagent_role_model_sets_validates_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let catalog = ModelCatalog {
+            models: vec![entry("main"), entry("mini")],
+            default_model: Some("main".into()),
+            subagent_model: None,
+            subagent_role_models: BTreeMap::new(),
+        };
+        save_catalog_to(&path, &catalog).unwrap();
+
+        set_subagent_role_model(&path, SubagentRole::Explore, Some("mini")).unwrap();
+        let loaded = load_catalog_from(&path);
+        assert_eq!(
+            loaded
+                .subagent_role_models
+                .get(&SubagentRole::Explore)
+                .map(String::as_str),
+            Some("mini")
+        );
+
+        let err = set_subagent_role_model(&path, SubagentRole::Review, Some("ghost")).unwrap_err();
+        assert!(matches!(err, CatalogEditError::NotFound(_)));
+
+        set_subagent_role_model(&path, SubagentRole::Explore, None).unwrap();
+        let cleared = load_catalog_from(&path);
+        assert!(
+            !cleared
+                .subagent_role_models
+                .contains_key(&SubagentRole::Explore)
+        );
+    }
+
+    /// The on-disk and on-wire shape of a role binding is `{"<role>": "<entry>"}`
+    /// with the role spelled in snake_case. `model/list` and the desktop/TUI
+    /// pickers read exactly that shape, so pin it directly instead of only
+    /// asserting it transitively through a save/load round trip.
+    #[test]
+    fn a_role_binding_serializes_as_a_snake_case_role_to_entry_map() {
+        let catalog = ModelCatalog {
+            models: vec![entry("main"), entry("mini")],
+            default_model: Some("main".into()),
+            subagent_model: None,
+            subagent_role_models: [
+                (SubagentRole::Explore, "mini".to_string()),
+                (SubagentRole::Review, "main".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        let value = serde_json::to_value(&catalog).unwrap();
+        assert_eq!(
+            value["subagent_role_models"],
+            serde_json::json!({ "explore": "mini", "review": "main" }),
+            "role keys are the snake_case wire values, not the Rust variant names"
+        );
+
+        // An empty map is omitted entirely, so a legacy file keeps its shape.
+        let empty = ModelCatalog {
+            subagent_role_models: Default::default(),
+            ..catalog
+        };
+        let value = serde_json::to_value(&empty).unwrap();
+        assert!(
+            value.get("subagent_role_models").is_none(),
+            "no bindings must serialize to no key at all: {value}"
+        );
     }
 }
 
@@ -2013,11 +2299,28 @@ mod resolve_tests {
             }],
             default_model: Some("catalog-only".into()),
             subagent_model: None,
+            ..Default::default()
         };
         assert!(
             is_configured(&base, &catalog),
             "a model that exists only in models.json must count as configured"
         );
+    }
+
+    /// 角色路由测试用的最小条目：`name` / `model` 由测试自己覆写。
+    fn entry(name: &str) -> ModelEntry {
+        ModelEntry {
+            name: name.to_string(),
+            provider: ModelProvider::Anthropic,
+            api_url: "https://x".into(),
+            model: "claude-x".into(),
+            api_key: "sk-secret-1234".into(),
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+            limits: None,
+        }
     }
 
     fn openai_entry(api_style: Option<&str>, effort: Option<&str>) -> ModelEntry {
@@ -2062,6 +2365,7 @@ mod resolve_tests {
             }],
             default_model: Some("L".into()),
             subagent_model: None,
+            ..Default::default()
         };
         let out = resolve_effective(&cfg(), &catalog, None);
         assert_eq!(
@@ -2079,6 +2383,7 @@ mod resolve_tests {
             }],
             default_model: Some("L".into()),
             subagent_model: None,
+            ..Default::default()
         };
         assert_eq!(
             resolve_effective(&cfg(), &catalog, None).reasoning_effort,
@@ -2203,6 +2508,7 @@ mod resolve_tests {
             ],
             default_model: Some("A".into()),
             subagent_model: None,
+            subagent_role_models: Default::default(),
         }
     }
 
@@ -2367,5 +2673,91 @@ mod resolve_tests {
             out.compact_threshold,
             1_000_000_000u32.saturating_mul(80) / 100
         );
+    }
+    #[test]
+    fn resolve_subagent_effective_follows_four_tier_fallback() {
+        let mut mini = entry("mini");
+        mini.model = "claude-haiku".into();
+        let mut sub = entry("sub");
+        sub.model = "claude-sonnet".into();
+        let mut def = entry("def");
+        def.model = "claude-opus".into();
+
+        let mut catalog = ModelCatalog {
+            models: vec![mini, sub, def],
+            default_model: Some("def".into()),
+            subagent_model: Some("sub".into()),
+            subagent_role_models: BTreeMap::from([(SubagentRole::Explore, "mini".into())]),
+        };
+        let mut cfg = cfg();
+        cfg.model = "fallback-cfg".into();
+
+        let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, Some(SubagentRole::Explore));
+        assert_eq!(eff.model, "claude-haiku");
+        assert_eq!(hit.as_deref(), Some("mini"));
+
+        let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, Some(SubagentRole::Plan));
+        assert_eq!(eff.model, "claude-sonnet");
+        assert_eq!(hit.as_deref(), Some("sub"));
+
+        catalog.subagent_model = None;
+        let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, Some(SubagentRole::Plan));
+        assert_eq!(eff.model, "claude-opus");
+        assert_eq!(hit.as_deref(), Some("def"));
+
+        catalog.default_model = None;
+        let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, None);
+        assert_eq!(eff.model, "fallback-cfg");
+        assert_eq!(hit, None);
+    }
+
+    /// 角色映射指向一个已删除的条目：视为未配置，继续往下回落，不得产出悬空命中。
+    #[test]
+    fn a_dangling_role_reference_falls_through_to_subagent_model() {
+        let mut sub = entry("sub");
+        sub.model = "claude-sonnet".into();
+        let mut def = entry("def");
+        def.model = "claude-opus".into();
+        let catalog = ModelCatalog {
+            models: vec![sub, def],
+            default_model: Some("def".into()),
+            subagent_model: Some("sub".into()),
+            subagent_role_models: BTreeMap::from([(SubagentRole::Explore, "deleted".into())]),
+        };
+        let cfg = cfg();
+        assert_eq!(
+            subagent_entry_for_role(&catalog, Some(SubagentRole::Explore)).map(|e| e.name.as_str()),
+            Some("sub")
+        );
+        let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, Some(SubagentRole::Explore));
+        assert_eq!(eff.model, "claude-sonnet");
+        assert_eq!(hit.as_deref(), Some("sub"));
+    }
+
+    /// 整包注入（`model_injected`）语义与 `resolve_effective` 一致：角色/子代理
+    /// 覆盖仍然优先，但其后的 `default_model` 不再参与，直接回退进程 cfg。
+    #[test]
+    fn injected_model_blocks_the_default_tier_but_not_the_overrides() {
+        let mut mini = entry("mini");
+        mini.model = "claude-haiku".into();
+        let mut def = entry("def");
+        def.model = "claude-opus".into();
+        let catalog = ModelCatalog {
+            models: vec![mini, def],
+            default_model: Some("def".into()),
+            subagent_model: None,
+            subagent_role_models: BTreeMap::from([(SubagentRole::Explore, "mini".into())]),
+        };
+        let mut cfg = cfg();
+        cfg.model = "injected-cfg".into();
+        cfg.model_injected = true;
+
+        let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, Some(SubagentRole::Explore));
+        assert_eq!(eff.model, "claude-haiku");
+        assert_eq!(hit.as_deref(), Some("mini"));
+
+        let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, Some(SubagentRole::Plan));
+        assert_eq!(eff.model, "injected-cfg");
+        assert_eq!(hit, None);
     }
 }

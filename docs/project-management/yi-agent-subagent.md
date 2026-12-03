@@ -39,6 +39,8 @@ worker 工厂、daemon 客户端（attach / activate / detach）与六个委派�
 
 ## Features
 
+- [x] `spawn_agent` 的 `role` 参数与 worker 工厂按角色分槽热加载 — `spawn_role`（`src/lib.rs:2026`）接受省略/`null`/四个枚举值，其余报错；schema 的 `role` 是闭集 `enum` 且 `required` 仍为 `["task"]`；显式 `model` 继续被 `spawn_model`（`src/lib.rs:2010`）拒绝。`WorkerParts.display_model`（`src/lib.rs:76`）记录命中条目名（无命中写 `effective.model`）；`WorkerRefresh` 缓存改为`HashMap<Option<SubagentRole>, RoleSlot>`，每角色独立槽位：命中复用、未命中重建、重建失败保留该角色 last-good 否则回退基线，其余角色不受影响。`start_with_provider_turn_gate` 用 `refresh.parts(request.subagent_role)` 取 part，并在执行开始前经 `TaskModelRecorder` 把 `display_model` 回填 `tasks.model`（写失败只 `warn!`，不阻断启动）。判据：`cargo test -p yi-agent-subagent` → lib 113 + attach_lifecycle 18 passed（含分槽隔离、热更新、坏配置降级、「挂起 provider 仍先回填 model」）— [spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md)
+
 - [x] crate 骨架 + workspace 注册 — `yi-agent-rs/crates/yi-agent-subagent/`；
   `yi-agent-rs/Cargo.toml` 的 members 与 `workspace.dependencies` 均含本 crate
 - [x] daemon 工厂与六个委派工具整体平移 — `src/lib.rs`（`DaemonAgentWorkerFactory`

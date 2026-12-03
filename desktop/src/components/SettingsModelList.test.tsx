@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { SettingsModelList } from "./SettingsModelList";
 import type { ModelEntryView } from "../lib/models";
 
@@ -154,5 +154,72 @@ describe("SettingsModelList", () => {
     const modelSpan = container.querySelector('[title="claude-sonnet-4-5"]') as HTMLElement;
     expect(modelSpan.className).toContain("break-all");
     expect(modelSpan.className).not.toContain("truncate");
+  });
+});
+
+describe("SettingsModelList per-role badges", () => {
+  it("shows the roles bound to each model, in canonical role order", () => {
+    const { container } = render(
+      <SettingsModelList
+        models={[makeEntry({ name: "fast" }), makeEntry({ name: "opus" })]}
+        defaultModel={null}
+        subagentModel={null}
+        subagentRoleModels={{ review: "opus", explore: "fast" }}
+        probing={new Set()}
+        isMobile={false}
+        onEdit={vi.fn()}
+        onReprobe={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    const rows = container.querySelectorAll("[data-model-row]");
+    expect(rows).toHaveLength(2);
+
+    expect(within(rows[0] as HTMLElement).getByText("Explore")).toBeTruthy();
+    expect(within(rows[0] as HTMLElement).queryByText("Review")).toBeNull();
+    expect(within(rows[1] as HTMLElement).getByText("Review")).toBeTruthy();
+    expect(within(rows[1] as HTMLElement).queryByText("Explore")).toBeNull();
+  });
+
+  it("shows every role badge on one model and keeps the existing badges", () => {
+    const { container } = render(
+      <SettingsModelList
+        models={[makeEntry({ name: "all" })]}
+        defaultModel="all"
+        subagentModel="all"
+        subagentRoleModels={{ explore: "all", plan: "all", coding: "all", review: "all" }}
+        probing={new Set()}
+        isMobile={false}
+        onEdit={vi.fn()}
+        onReprobe={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    const row = container.querySelector("[data-model-row]") as HTMLElement;
+    for (const label of ["默认", "子代理", "Explore", "Plan", "Coding", "Review"]) {
+      expect(within(row).getByText(label)).toBeTruthy();
+    }
+  });
+
+  it("renders no role badges when the prop is omitted (old backend)", () => {
+    const { container } = render(
+      <SettingsModelList
+        models={[makeEntry({ name: "A" })]}
+        defaultModel={null}
+        subagentModel={null}
+        probing={new Set()}
+        isMobile={false}
+        onEdit={vi.fn()}
+        onReprobe={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    const row = container.querySelector("[data-model-row]") as HTMLElement;
+    for (const label of ["Explore", "Plan", "Coding", "Review"]) {
+      expect(within(row).queryByText(label)).toBeNull();
+    }
   });
 });

@@ -1690,6 +1690,8 @@ fn summary(
         container_activity: "unknown".to_string(),
         historical_execution_state: None,
         objective: None,
+        subagent_role: None,
+        model: None,
         last_step: None,
     }
 }
@@ -2905,6 +2907,7 @@ fn model_catalog_entries(default_model: Option<&str>) -> yi_agent_runtime::model
         ],
         default_model: default_model.map(str::to_string),
         subagent_model: None,
+        ..Default::default()
     }
 }
 

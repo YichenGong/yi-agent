@@ -762,6 +762,26 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), RepositoryError> {
         transaction.execute("INSERT INTO schema_migrations (version) VALUES (20)", [])?;
         transaction.commit()?;
     }
+
+    // v21：子代理角色（模型路由）。
+    //
+    // NULL 表示通用子代理（升级前写下的每一行）。角色是与 `workspace_mode`
+    // 正交的轻量路由元数据，不承载沙箱/worktree 语义，因此可空、无默认。
+    // `ALTER TABLE` 不可回滚（v16/v20 已说明同一风险），先探测再改，重放时
+    // 不会因「列已存在」失败。
+    if current_version < 21 {
+        let transaction = connection.unchecked_transaction()?;
+        let has_column = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'subagent_role')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_column {
+            transaction.execute_batch("ALTER TABLE tasks ADD COLUMN subagent_role TEXT;")?;
+        }
+        transaction.execute("INSERT INTO schema_migrations (version) VALUES (21)", [])?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 

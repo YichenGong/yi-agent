@@ -201,6 +201,7 @@ impl Fixture {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .map_err(|error| error.to_string())
@@ -561,6 +562,7 @@ async fn a_failing_source_refuses_admission_with_a_stable_code() {
             &attached.root_task_id,
             "refused".into(),
             ChildWriteMode::ReadOnly,
+            None,
             None,
             None,
             None,

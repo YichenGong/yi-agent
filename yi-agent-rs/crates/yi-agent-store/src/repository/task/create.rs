@@ -173,7 +173,8 @@ impl RuntimeRepository {
             ChildWriteMode::Coding,
             None,
             // No conversation marker and no inherited sandbox: this legacy
-            // wrapper predates both.
+            // wrapper predates both. The role is likewise a newer concept.
+            None,
             None,
             None,
         )
@@ -194,12 +195,16 @@ impl RuntimeRepository {
         model: Option<String>,
         thread_id: Option<&str>,
         inherited_sandbox: Option<InheritedSandbox>,
+        subagent_role: Option<SubagentRole>,
     ) -> Result<(), RepositoryError> {
         let transaction = self.connection.transaction()?;
         let delivery_json = serde_json::to_string(&serde_json::json!({ "objective": objective }))?;
+        // `subagent_role` rides in the INSERT rather than a follow-up UPDATE so
+        // the row and its routing metadata are committed together: a failure
+        // here rolls back cleanly instead of leaving a queued task with no role.
         transaction.execute(
-            "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json, workspace_mode, model, thread_id, inherited_sandbox, objective)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json, contract_version, active_attempt_id, delivery_json, workspace_mode, model, thread_id, inherited_sandbox, objective, subagent_role)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 task.to_string(),
                 root.to_string(),
@@ -213,6 +218,7 @@ impl RuntimeRepository {
                 thread_id,
                 inherited_sandbox.map(|value| value.as_str()),
                 objective,
+                subagent_role.map(|role| role.as_str()),
             ],
         )?;
         insert_attempt(&transaction, attempt, task, attempt_number, state)?;

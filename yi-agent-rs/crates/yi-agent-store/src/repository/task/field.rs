@@ -219,6 +219,59 @@ impl RuntimeRepository {
             .flatten())
     }
 
+    /// Records the model name the worker actually resolved for this task, so the
+    /// summary and observation readers can report what ran rather than a
+    /// guess. A blank name is stored verbatim but reads back as `None`
+    /// (`read.rs` normalises it), which is how a caller "clears" this field.
+    ///
+    /// Deliberately lenient about a MISSING task (the affected-row count is
+    /// ignored), matching `set_task_extra_roots`: every production call site runs
+    /// right after the task row exists, and a failed backfill must never abort a
+    /// worker that is otherwise ready to run.
+    pub fn set_task_model(&mut self, task: &TaskId, model: &str) -> Result<(), RepositoryError> {
+        self.connection.execute(
+            "UPDATE tasks SET model = ?1 WHERE id = ?2",
+            params![model, task.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The subagent specialization this task was spawned with, or `None` for a
+    /// generic subagent (every row written before v21).
+    ///
+    /// An unparsable value reads as `None` rather than an error: the role is a
+    /// lightweight routing hint, and a corrupt cell must never block the task
+    /// from starting.
+    pub fn task_subagent_role(
+        &self,
+        task: &TaskId,
+    ) -> Result<Option<SubagentRole>, RepositoryError> {
+        let stored: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT subagent_role FROM tasks WHERE id = ?1",
+                params![task.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(stored.as_deref().and_then(SubagentRole::parse))
+    }
+
+    /// Records this task's subagent role. `None` clears it back to the generic
+    /// subagent. Lenient about a missing task, like [`Self::set_task_model`].
+    pub fn set_task_subagent_role(
+        &mut self,
+        task: &TaskId,
+        role: Option<SubagentRole>,
+    ) -> Result<(), RepositoryError> {
+        self.connection.execute(
+            "UPDATE tasks SET subagent_role = ?1 WHERE id = ?2",
+            params![role.map(|role| role.as_str()), task.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Reads a task's persisted write mode. This lives on the task row, not the
     /// retired `task_workspaces` table.
     pub fn task_workspace_mode(&self, task: &TaskId) -> Result<ChildWriteMode, RepositoryError> {

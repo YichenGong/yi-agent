@@ -1265,6 +1265,7 @@ pub(crate) fn respond(
             workdir,
             sandbox,
             fork_token,
+            subagent_role,
         } => {
             let session_id = parse_id::<RootSessionId>(&session_id)?;
             let parent_task_id = parse_id::<TaskId>(&parent_task_id)?;
@@ -1286,6 +1287,7 @@ pub(crate) fn respond(
                 None,
                 inherited_sandbox,
                 fork_token,
+                subagent_role,
             ))?;
             Ok(IpcResponse::TaskSpawned {
                 task_id: task_id.to_string(),
@@ -1302,6 +1304,7 @@ pub(crate) fn respond(
             thread_id,
             sandbox,
             fork_token,
+            subagent_role,
         } => {
             let session_id = parse_id::<RootSessionId>(&session_id)?;
             let parent_task_id = parse_id::<TaskId>(&parent_task_id)?;
@@ -1322,6 +1325,7 @@ pub(crate) fn respond(
                 thread_id,
                 inherited_sandbox,
                 fork_token,
+                subagent_role,
             ))?;
             Ok(IpcResponse::TaskSpawned {
                 task_id: task_id.to_string(),
@@ -1727,6 +1731,8 @@ pub(crate) fn respond(
                     container_activity: task.container_activity,
                     historical_execution_state: task.historical_execution_state,
                     objective: task.objective,
+                    subagent_role: task.subagent_role,
+                    model: task.model,
                     last_step: task.last_step,
                 })
                 .collect();

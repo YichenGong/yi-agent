@@ -586,6 +586,7 @@ async fn a_child_caller_opens_a_fork_upload_and_forks_its_own_child() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -622,6 +623,7 @@ async fn a_child_caller_opens_a_fork_upload_and_forks_its_own_child() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -661,6 +663,7 @@ async fn a_wrong_capability_creates_no_upload() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -671,6 +674,7 @@ async fn a_wrong_capability_creates_no_upload() {
             &fixture.caller,
             "second child".into(),
             yi_agent_core::ChildWriteMode::ReadOnly,
+            None,
             None,
             None,
             None,

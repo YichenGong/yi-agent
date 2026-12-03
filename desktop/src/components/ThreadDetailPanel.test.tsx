@@ -116,6 +116,8 @@ describe("ThreadDetailPanel", () => {
         finished: false,
         parentTaskId: null,
         usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+        subagentRole: null,
+        model: null,
       },
     ];
     render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} onOpenTask={onOpenTask} />);
@@ -153,6 +155,8 @@ describe("ThreadDetailPanel", () => {
       finished: state === "completed",
       parentTaskId: null,
       usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+      subagentRole: null,
+      model: null,
     });
 
     it("names the tab plainly when there are no children", () => {

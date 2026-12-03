@@ -18,6 +18,7 @@ describe("RPC route table", () => {
     expect(RPC.modelDelete).toBe("model/delete");
     expect(RPC.modelSetDefault).toBe("model/setDefault");
     expect(RPC.modelSetSubagent).toBe("model/setSubagent");
+    expect(RPC.modelSetSubagentRole).toBe("model/setSubagentRole");
     expect(RPC.threadSetModel).toBe("thread/setModel");
     expect(RPC.threadSetReasoningEffort).toBe("thread/setReasoningEffort");
     expect(RPC.modelTest).toBe("model/test");

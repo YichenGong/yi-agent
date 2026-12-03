@@ -216,6 +216,7 @@ fn spawn_with_token(
             thread_id: None,
             sandbox: None,
             fork_token,
+            subagent_role: None,
         },
     )
     .unwrap()
@@ -443,6 +444,7 @@ fn spawn_child(socket: &std::path::Path, session: &str, parent: &str, objective:
             workdir: None,
             sandbox: None,
             fork_token: None,
+            subagent_role: None,
         },
     )
     .unwrap() else {
@@ -497,6 +499,7 @@ fn a_child_caller_forks_its_own_child_over_the_socket() {
                 workdir: None,
                 sandbox: None,
                 fork_token: Some(token),
+                subagent_role: None,
             },
         )
         .unwrap() else {

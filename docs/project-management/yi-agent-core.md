@@ -22,6 +22,8 @@ yi-agent 的核心库，定义消息模型、工具系统、Provider 抽象和 A
 
 ## Features
 
+- [x] `SubagentRole` 枚举与 `WorkerStart.subagent_role` — `crates/yi-agent-core/src/subagent/task.rs:460` 定义 `SubagentRole { Explore, Plan, Coding, Review }`（`ALL` / `as_str` / `parse` / `display_name`，serde `snake_case`），经 `subagent/mod.rs` 与 `lib.rs` re-export；`WorkerStart.subagent_role: Option<SubagentRole>` 与 builder `with_subagent_role`（`subagent/worker.rs:209`），默认 `None` 保持逐字兼容（`WorkerStart` 无 serde derive，故用 `Option` 而非 `#[serde(default)]`）。判据：`cargo test -p yi-agent-core` → lib 463 passed — [spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md)
+
 - [x] 消息模型（Role, Message, ContentBlock）— `crates/yi-agent-core/src/message.rs` 定义全部类型 — [设计](../plans/2026-07-18-yi-agent-core-design.md)
 - [x] Tool trait 与 ToolRegistry — `crates/yi-agent-core/src/tool.rs` 提供 `Tool` trait + `ToolRegistry` — [设计](../plans/2026-07-18-yi-agent-core-design.md)
 - [x] Provider trait 与 ProviderEvent — `crates/yi-agent-core/src/provider.rs` 定义 `Provider` trait + `ProviderEvent` 流式事件 — [设计](../plans/2026-07-18-yi-agent-core-design.md)

@@ -39,7 +39,11 @@ pub(crate) async fn handle(
                 }
             }
         }
-        "model/upsert" | "model/delete" | "model/setDefault" | "model/setSubagent"
+        "model/upsert"
+        | "model/delete"
+        | "model/setDefault"
+        | "model/setSubagent"
+        | "model/setSubagentRole"
         | "model/importEnv" => {
             if state.client_scope < Scope::Control {
                 write_response(
@@ -375,6 +379,7 @@ mod tests {
             models: names.iter().map(|name| entry(name)).collect(),
             default_model: Some(default.to_string()),
             subagent_model: None,
+            ..Default::default()
         }
     }
 
@@ -547,6 +552,7 @@ mod tests {
                 models: vec![entry(ENTRY)],
                 default_model: Some(ENTRY.to_string()),
                 subagent_model: None,
+                ..Default::default()
             },
         )
         .unwrap();

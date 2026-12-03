@@ -70,23 +70,25 @@ struct WorkerParts {
     /// The declared context window of the model these parts were built for; the
     /// live threshold must divide by the real window, not a default.
     model_context_length: u32,
+    /// The human-facing model name for this task: the catalog entry the role
+    /// resolved to, or the effective model string when nothing was hit. Written
+    /// back to `tasks.model` so the task list shows what actually ran.
+    display_model: String,
 }
 
 impl WorkerParts {
-    /// 从清单解析出 `effective` 并重建全部派生件。
+    /// 从清单按角色解析出 `effective` 并重建全部派生件。
     ///
     /// 装配口径与 `attach::build_worker_factory` 一致：skills-only 注册表、
     /// 同一组 `bootstrap` 构造函数。两处若漂移，刷新路径就会产出一个与启动
-    /// 路径不同的 worker。
-    fn rebuild(
+    /// 路径不同的 worker。`role` 只影响模型选择，不影响沙箱或提示词。
+    fn rebuild_for_role(
         cfg: &yi_agent_runtime::config::RuntimeConfig,
         catalog: &yi_agent_runtime::models::ModelCatalog,
+        role: Option<yi_agent_core::subagent::SubagentRole>,
     ) -> anyhow::Result<Self> {
-        let effective = yi_agent_runtime::models::resolve_effective(
-            cfg,
-            catalog,
-            catalog.subagent_model.as_deref(),
-        );
+        let (effective, hit) =
+            yi_agent_runtime::models::resolve_subagent_effective(cfg, catalog, role);
         let provider = yi_agent_runtime::bootstrap::build_provider(&effective)?;
         let prompt = yi_agent_runtime::bootstrap::build_prompt_setup(&effective)?;
         let mut registry = ToolRegistry::new();
@@ -100,6 +102,7 @@ impl WorkerParts {
         let model_context_length = effective
             .model_context_length
             .unwrap_or(yi_agent_runtime::live_settings::binding::FALLBACK_MODEL_CONTEXT_LENGTH);
+        let display_model = hit.unwrap_or_else(|| effective.model.clone());
         Ok(Self {
             provider,
             tools: Arc::new(registry),
@@ -107,6 +110,7 @@ impl WorkerParts {
             sandbox: effective.sandbox,
             composer,
             model_context_length,
+            display_model,
         })
     }
 }
@@ -137,41 +141,53 @@ impl EffectiveKey {
     }
 }
 
+/// 一个角色槽位：决定重建的键 + 该角色上次成功构建的派生件。
+///
+/// 键里带上解析命中的目录条目名（`Option<String>`），而不只是连接字段：
+/// 把某个角色从 `explore_fast` 重新绑定到连接字段逐字节相同、只是改了个名的
+/// `explore_model` 时，`EffectiveKey` 会命中，若键里没有条目名就会一直沿用旧
+/// 派生件，把已不是绑定条目的旧名字回填进 `tasks.model`。带上名字后这种
+/// 重绑定会重建槽位，展示值随之更新。
+type RoleSlot = ((EffectiveKey, Option<String>), Arc<WorkerParts>);
+
 /// 按指纹重建派生件所需的一切。
 struct WorkerRefresh {
     cfg: yi_agent_runtime::config::RuntimeConfig,
     watcher: Arc<CatalogWatcher>,
-    cache: Mutex<Option<(EffectiveKey, Arc<WorkerParts>)>>,
+    /// 每个角色一个槽位：`None` 是通用子代理，`Some(role)` 是某一角色的路由。
+    /// 单槽位会在「explore 与 review 交替委派」时反复重建，故按角色分开。
+    cache: Mutex<HashMap<Option<yi_agent_core::subagent::SubagentRole>, RoleSlot>>,
 }
 
 impl WorkerRefresh {
-    /// 取当前清单解析出的派生件；键命中则复用缓存。
+    /// 取该角色按当前清单解析出的派生件；键命中则复用该角色的缓存。
     ///
-    /// 重建失败（例如新条目 provider 名非法）时保留上一次可用派生件：
-    /// 一次坏编辑不该当场打断所有委派（与设计文档 §5 的降级策略一致）。
-    fn parts(&self) -> Option<Arc<WorkerParts>> {
+    /// 重建失败（例如新条目 provider 名非法）时保留**该角色**上一次可用派生件：
+    /// 一次坏编辑不该当场打断所有委派（与设计文档 §5 的降级策略一致）。若该
+    /// 槽位从未成功过，返回 `None`，由工厂回落到启动时装配的基线派生件。
+    fn parts(
+        &self,
+        role: Option<yi_agent_core::subagent::SubagentRole>,
+    ) -> Option<Arc<WorkerParts>> {
         let catalog = self.watcher.current();
-        let effective = yi_agent_runtime::models::resolve_effective(
-            &self.cfg,
-            &catalog,
-            catalog.subagent_model.as_deref(),
-        );
-        let key = EffectiveKey::of(&effective);
+        let (effective, hit) =
+            yi_agent_runtime::models::resolve_subagent_effective(&self.cfg, &catalog, role);
+        let key = (EffectiveKey::of(&effective), hit);
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((cached_key, parts)) = cache.as_ref()
+        if let Some((cached_key, parts)) = cache.get(&role)
             && *cached_key == key
         {
             return Some(Arc::clone(parts));
         }
-        match WorkerParts::rebuild(&self.cfg, &catalog) {
+        match WorkerParts::rebuild_for_role(&self.cfg, &catalog, role) {
             Ok(parts) => {
                 let parts = Arc::new(parts);
-                *cache = Some((key, Arc::clone(&parts)));
+                cache.insert(role, (key, Arc::clone(&parts)));
                 Some(parts)
             }
             Err(error) => {
-                tracing::warn!(%error, "could not rebuild worker parts from the current catalog; keeping the previous ones");
-                cache.as_ref().map(|(_, parts)| Arc::clone(parts))
+                tracing::warn!(%error, role = ?role, "could not rebuild worker parts from the current catalog; keeping this role's previous ones");
+                cache.get(&role).map(|(_, parts)| Arc::clone(parts))
             }
         }
     }
@@ -210,6 +226,60 @@ pub struct DaemonAgentWorkerFactory {
         Arc<yi_agent_runtime::live_settings::prompt::LivePromptComposer>,
         u32,
     )>,
+    /// 装了它，worker 启动前会把本次实际解析出的模型名回填到 `tasks.model`。
+    /// 未装时行为与历史逐字一致（不回填）。
+    task_model_recorder: Option<Arc<dyn TaskModelRecorder>>,
+}
+
+/// Writes the model name a worker actually resolved onto its task row.
+///
+/// The store owns `tasks.model`, so the factory depends on this narrow trait
+/// rather than on a coordinator or repository type: a ledger for display
+/// metadata must not be a cross-crate dependency, and a write failure is only a
+/// warning (execution never blocks on it).
+pub trait TaskModelRecorder: Send + Sync {
+    fn record(&self, task: &TaskId, model: &str) -> anyhow::Result<()>;
+}
+
+/// Default recorder: a lazily opened SQLite connection to the runtime database.
+///
+/// The factory is built before the daemon creates its database, so the path is
+/// resolved on the first write rather than at construction. [`set_task_model`]
+/// is a no-op for a missing row, so this never fails a start over a task that
+/// settled between resolution and the write.
+///
+/// [`set_task_model`]: yi_agent_store::repository::RuntimeRepository::set_task_model
+pub struct SqliteTaskModelRecorder {
+    database: PathBuf,
+    repository: Mutex<Option<yi_agent_store::repository::RuntimeRepository>>,
+}
+
+impl SqliteTaskModelRecorder {
+    pub fn new(database: PathBuf) -> Self {
+        Self {
+            database,
+            repository: Mutex::new(None),
+        }
+    }
+
+    fn write(&self, task: &TaskId, model: &str) -> anyhow::Result<()> {
+        let mut slot = self.repository.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(yi_agent_store::repository::RuntimeRepository::open(
+                &self.database,
+            )?);
+        }
+        slot.as_mut()
+            .expect("repository was just opened")
+            .set_task_model(task, model)?;
+        Ok(())
+    }
+}
+
+impl TaskModelRecorder for SqliteTaskModelRecorder {
+    fn record(&self, task: &TaskId, model: &str) -> anyhow::Result<()> {
+        self.write(task, model)
+    }
 }
 
 impl DaemonAgentWorkerFactory {
@@ -235,6 +305,7 @@ impl DaemonAgentWorkerFactory {
             refresh: None,
             live_settings: None,
             live_static: None,
+            task_model_recorder: None,
         }
     }
 
@@ -291,8 +362,18 @@ impl DaemonAgentWorkerFactory {
         self.refresh = Some(WorkerRefresh {
             cfg,
             watcher,
-            cache: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
         });
+        self
+    }
+
+    /// Records the model each worker actually resolved onto its task row.
+    ///
+    /// Installed on the production daemon path so the task list shows the role's
+    /// real model. A construction path that omits it is unchanged: no write, no
+    /// read, byte-for-byte today's behaviour.
+    pub fn with_task_model_recorder(mut self, recorder: Arc<dyn TaskModelRecorder>) -> Self {
+        self.task_model_recorder = Some(recorder);
         self
     }
 
@@ -311,7 +392,7 @@ impl DaemonAgentWorkerFactory {
     fn resolved_model_for_test(&self) -> String {
         match &self.refresh {
             Some(refresh) => refresh
-                .parts()
+                .parts(None)
                 .map(|parts| parts.config.model.clone())
                 .unwrap_or_else(|| self.config.model.clone()),
             None => self.config.model.clone(),
@@ -869,7 +950,26 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
         provider_turn_gate: Option<Arc<dyn ProviderTurnGate>>,
     ) -> futures::future::BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
         // 装了刷新器就用「当前清单」重建出的派生件；否则用 `new()` 传入的静态字段。
-        let refreshed = self.refresh.as_ref().and_then(|refresh| refresh.parts());
+        // The role is a lightweight model router: it picks which `WorkerParts`
+        // (and so which model) this task runs on, and nothing else. A role with no
+        // usable catalog entry falls back to the generic parts.
+        let refreshed = self
+            .refresh
+            .as_ref()
+            .and_then(|refresh| refresh.parts(request.subagent_role));
+        // Backfill the model this task actually resolved before execution starts,
+        // so every list/card read sees it immediately. Display metadata only: a
+        // write failure must never block the task.
+        if let (Some(recorder), Some(parts)) = (&self.task_model_recorder, refreshed.as_ref())
+            && let Err(error) = recorder.record(&request.task_id, &parts.display_model)
+        {
+            tracing::warn!(
+                %error,
+                task = %request.task_id,
+                model = %parts.display_model,
+                "could not record the resolved worker model on the task; continuing"
+            );
+        }
         let provider = refreshed
             .as_ref()
             .map(|parts| Arc::clone(&parts.provider))
@@ -1922,6 +2022,24 @@ fn spawn_model(args: &Value) -> Result<Option<String>, ToolResult> {
     }
 }
 
+/// Resolves the optional `role` argument for a daemon `spawn_agent` call.
+///
+/// A role only routes the child to a configured model; it changes no sandbox,
+/// worktree, or prompt. An omitted or explicit `null` role means "generic child",
+/// exactly as before this argument existed. Any other non-string or unknown value
+/// is rejected so a typo fails loudly instead of silently running on the generic
+/// model.
+fn spawn_role(args: &Value) -> Result<Option<yi_agent_core::subagent::SubagentRole>, String> {
+    let rejected = || format!("role must be one of: {}", subagent_role_names());
+    match args.get("role") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => yi_agent_core::subagent::SubagentRole::parse(value)
+            .map(Some)
+            .ok_or_else(rejected),
+        Some(_) => Err(rejected()),
+    }
+}
+
 /// The `sandbox` IPC field for a spawn: only a coding child inherits the
 /// caller's effective sandbox; a read-only child carries nothing.
 fn spawn_sandbox(
@@ -2258,6 +2376,25 @@ struct DaemonWaitAgentTool {
     root: Arc<crate::thread_root::ThreadRoot>,
 }
 
+/// The role names derived from the single source of truth so the schema enum and
+/// the rejection message cannot drift from `SubagentRole::ALL`.
+fn subagent_roles() -> Vec<&'static str> {
+    yi_agent_core::subagent::SubagentRole::ALL
+        .iter()
+        .map(|role| role.as_str())
+        .collect()
+}
+
+/// The schema's `enum` for the `role` property: exactly the four routing roles.
+fn subagent_role_enum() -> serde_json::Value {
+    serde_json::Value::from(subagent_roles())
+}
+
+/// The role names as one comma-separated list, for the rejection message.
+fn subagent_role_names() -> String {
+    subagent_roles().join(", ")
+}
+
 /// `spawn_agent` 面向模型的文案。
 ///
 /// 普通 worker（`DaemonSpawnAgentTool`）与应用级子代理
@@ -2267,7 +2404,9 @@ pub(crate) fn spawn_agent_description() -> &'static str {
      worktree with at least one commit; when the spawn is refused with 'coding_requires_git', \
      ask the user whether to create one there, and do not retry a coding spawn in this session \
      once they decline. The task tree is only two levels deep (root -> child -> leaf): an agent \
-     that is already a leaf cannot spawn, so do that work yourself instead."
+     that is already a leaf cannot spawn, so do that work yourself instead. Pass an optional `role` \
+     ('explore', 'plan', 'coding', 'review') to run the child on that role's configured model; \
+     omit it for a general child."
 }
 
 /// `spawn_agent` 的 JSON schema。
@@ -2292,6 +2431,11 @@ pub(crate) fn spawn_agent_schema() -> serde_json::Value {
                 "type": "boolean",
                 "default": true,
                 "description": "The child inherits this conversation's history by default. Pass false for an isolated child that should start clean."
+            },
+            "role": {
+                "type": "string",
+                "enum": subagent_role_enum(),
+                "description": "Optional specialization that selects the configured model for this child: 'explore' (codebase search and research), 'plan' (architecture and planning), 'coding' (implementation), 'review' (code review and verification). Omit for general tasks."
             }
         },
         "required": ["task"],
@@ -2327,6 +2471,10 @@ impl Tool for DaemonApplicationSpawnAgentTool {
         let model = match spawn_model(&args) {
             Ok(model) => model,
             Err(error) => return error,
+        };
+        let subagent_role = match spawn_role(&args) {
+            Ok(role) => role,
+            Err(error) => return ToolResult::error(error),
         };
         let workdir = match spawn_workdir(&args) {
             Ok(workdir) => workdir,
@@ -2364,6 +2512,7 @@ impl Tool for DaemonApplicationSpawnAgentTool {
                         sandbox: sandbox.clone(),
                         fork_token: fork_token.clone(),
                         thread_id: thread_id.clone(),
+                        subagent_role,
                     }
                 });
         spawn_outcome(response, &handle.socket_path, &fork_token, &objective)
@@ -2596,6 +2745,10 @@ impl Tool for DaemonSpawnAgentTool {
             Ok(model) => model,
             Err(error) => return error,
         };
+        let subagent_role = match spawn_role(&args) {
+            Ok(role) => role,
+            Err(error) => return ToolResult::error(error),
+        };
         let workdir = match spawn_workdir(&args) {
             Ok(workdir) => workdir,
             Err(error) => return error,
@@ -2629,6 +2782,7 @@ impl Tool for DaemonSpawnAgentTool {
                         workdir: workdir.clone(),
                         sandbox: sandbox.clone(),
                         fork_token: fork_token.clone(),
+                        subagent_role,
                     }
                 });
         spawn_outcome(response, &handle.socket_path, &fork_token, &objective)
@@ -5466,9 +5620,9 @@ mod tests {
                 objective: "Inspect the target".into(),
                 mode: None,
                 model: None,
-
                 sandbox: None,
                 fork_token: None,
+                subagent_role: None,
             },
         )
         .unwrap()
@@ -5520,9 +5674,9 @@ mod tests {
                 objective: "Inspect the target".into(),
                 mode: None,
                 model: None,
-
                 sandbox: None,
                 fork_token: None,
+                subagent_role: None,
             },
         )
         .unwrap()
@@ -5719,6 +5873,398 @@ mod tests {
                 note: "completed".into()
             }),
             "a clean completion must be labelled as such, got {facts:?}"
+        );
+    }
+
+    /// 角色路由的最小用例：一份清单配置 `subagent_role_models`，各角色槽位
+    /// 各自解析、各自缓存，改文件后按角色热更新，坏配置只降级自己。
+    fn route_entry(name: &str, model: &str) -> String {
+        format!(
+            r#"{{"name":"{name}","provider":"openai","api_url":"http://127.0.0.1:9/v1","model":"{model}","api_key":"k"}}"#
+        )
+    }
+
+    fn write_role_catalog(path: &std::path::Path, explore: &str, review: Option<&str>) {
+        let mut models = vec![
+            route_entry("default", "default-model"),
+            route_entry("sub", "sub-model"),
+            route_entry(explore, "explore-model"),
+        ];
+        if let Some(review) = review {
+            models.push(route_entry(review, "review-model"));
+        }
+        let mut document = format!(
+            r#"{{"models":[{}],"default_model":"default","subagent_model":"sub","subagent_role_models":{{"explore":"{explore}""#,
+            models.join(",")
+        );
+        if let Some(review) = review {
+            document.push_str(&format!(r#","review":"{review}""#));
+        }
+        document.push_str("}}");
+        std::fs::write(path, document).unwrap();
+    }
+
+    fn refresh_for(path: &std::path::Path) -> WorkerRefresh {
+        WorkerRefresh {
+            cfg: watcher_test_config(path.parent().unwrap()),
+            watcher: yi_agent_runtime::models::CatalogWatcher::new(path.to_path_buf()),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn worker_refresh_routes_each_role_to_its_own_model() {
+        use yi_agent_core::subagent::SubagentRole::{Explore, Review};
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("models.json");
+        write_role_catalog(&path, "explore_fast", None);
+        let refresh = refresh_for(&path);
+
+        assert_eq!(
+            refresh.parts(Some(Explore)).unwrap().display_model,
+            "explore_fast",
+            "the explore slot must resolve its own role override"
+        );
+        assert_eq!(
+            refresh.parts(Some(Review)).unwrap().display_model,
+            "sub",
+            "an unconfigured role falls back to the subagent entry, not explore's"
+        );
+        assert_eq!(
+            refresh.parts(None).unwrap().display_model,
+            "sub",
+            "a generic child falls back to the subagent entry"
+        );
+    }
+
+    /// Rebinding a role to a differently *named* entry whose connection fields are
+    /// byte-identical must not keep serving the old display name: the cache key
+    /// carries the resolved entry name for exactly this case.
+    #[test]
+    fn worker_refresh_rebuilds_when_only_the_entry_name_changes() {
+        use yi_agent_core::subagent::SubagentRole::Explore;
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("models.json");
+        // Two entries with identical connection fields, different names/models.
+        let document = format!(
+            r#"{{"models":[{}],"default_model":"default","subagent_model":"sub","subagent_role_models":{{"explore":"explore_fast"}}}}"#,
+            [
+                route_entry("default", "default-model"),
+                route_entry("sub", "sub-model"),
+                route_entry("explore_fast", "same-model"),
+                route_entry("explore_renamed", "same-model"),
+            ]
+            .join(",")
+        );
+        std::fs::write(&path, &document).unwrap();
+        let refresh = refresh_for(&path);
+        assert_eq!(
+            refresh.parts(Some(Explore)).unwrap().display_model,
+            "explore_fast"
+        );
+
+        // Same connection fields, only the bound entry name changes.
+        std::fs::write(
+            &path,
+            document.replace(
+                r#""explore":"explore_fast""#,
+                r#""explore":"explore_renamed""#,
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            refresh.parts(Some(Explore)).unwrap().display_model,
+            "explore_renamed",
+            "a rename with identical connection fields must still refresh the display name"
+        );
+    }
+
+    /// A recorder that fails must never stop a worker from starting: the backfill
+    /// is display metadata, not a precondition.
+    #[tokio::test]
+    async fn a_failing_model_recorder_does_not_block_the_start() {
+        use yi_agent_core::subagent::SubagentRole::Explore;
+
+        struct FailingRecorder;
+        impl TaskModelRecorder for FailingRecorder {
+            fn record(&self, _task: &TaskId, _model: &str) -> anyhow::Result<()> {
+                anyhow::bail!("recorder is broken")
+            }
+        }
+
+        let directory = TempDir::new().unwrap();
+        let models_path = directory.path().join("models.json");
+        write_role_catalog(&models_path, "explore_fast", None);
+        let database = directory.path().join("runtime.sqlite");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        initialize_git_repository(&workspace);
+
+        let factory = Arc::new(
+            DaemonAgentWorkerFactory::new(
+                Arc::new(RecordingHangingProvider::default()),
+                Arc::new(ToolRegistry::new()),
+                AgentConfig::default(),
+                directory.path().join("runtime.sock"),
+            )
+            .with_workspace(workspace)
+            .with_catalog_watcher(
+                watcher_test_config(directory.path()),
+                yi_agent_runtime::models::CatalogWatcher::new(models_path),
+            )
+            .with_task_model_recorder(Arc::new(FailingRecorder)),
+        );
+        let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+        let session = coordinator.create_session().unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+        let child = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "Explore the codebase.".into(),
+                yi_agent_core::subagent::task::ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Explore),
+            )
+            .await
+            .unwrap();
+
+        // A broken recorder must be swallowed into a warning: the start has to
+        // succeed, because the backfill is display metadata only.
+        coordinator.start_worker(&session, &child).await.unwrap();
+    }
+
+    #[test]
+    fn worker_refresh_keeps_one_slot_per_role() {
+        use yi_agent_core::subagent::SubagentRole::{Explore, Review};
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("models.json");
+        write_role_catalog(&path, "explore_fast", None);
+        let refresh = refresh_for(&path);
+
+        let explore = refresh.parts(Some(Explore)).unwrap();
+        let review = refresh.parts(Some(Review)).unwrap();
+        // Interleave: a single shared slot would evict one of them.
+        assert!(Arc::ptr_eq(
+            &explore,
+            &refresh.parts(Some(Explore)).unwrap()
+        ));
+        assert!(Arc::ptr_eq(&review, &refresh.parts(Some(Review)).unwrap()));
+    }
+
+    #[test]
+    fn worker_refresh_hot_reloads_each_role_slot() {
+        use yi_agent_core::subagent::SubagentRole::Review;
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("models.json");
+        write_role_catalog(&path, "explore_fast", None);
+        let refresh = refresh_for(&path);
+        assert_eq!(refresh.parts(Some(Review)).unwrap().display_model, "sub");
+
+        write_role_catalog(&path, "explore_fast", Some("review_fast"));
+        assert_eq!(
+            refresh.parts(Some(Review)).unwrap().display_model,
+            "review_fast",
+            "a changed role mapping must take effect without a new factory"
+        );
+    }
+
+    #[test]
+    fn worker_refresh_keeps_the_last_good_parts_per_role_slot() {
+        use yi_agent_core::subagent::SubagentRole::{Explore, Review};
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("models.json");
+        write_role_catalog(&path, "explore_fast", Some("review_fast"));
+        let refresh = refresh_for(&path);
+        let explore_before = refresh.parts(Some(Explore)).unwrap();
+        let review_before = refresh.parts(Some(Review)).unwrap();
+
+        // Unreadable mid-edit: the watcher keeps the last good catalog, and each
+        // role slot must keep serving its own previous parts rather than drop
+        // every delegation over one bad save.
+        std::fs::write(&path, "{ not json").unwrap();
+
+        assert!(
+            Arc::ptr_eq(&explore_before, &refresh.parts(Some(Explore)).unwrap()),
+            "a corrupt catalog must keep the explore slot's parts"
+        );
+        assert!(
+            Arc::ptr_eq(&review_before, &refresh.parts(Some(Review)).unwrap()),
+            "a corrupt catalog must keep the review slot's parts"
+        );
+    }
+
+    /// The rebuild-error branch is defensive depth: with a reachable catalog every
+    /// role resolves to an entry the parser already validated, so this path is
+    /// exercised directly instead of through a fake failure.
+    #[test]
+    fn rebuild_for_role_reports_an_unusable_model() {
+        let directory = TempDir::new().unwrap();
+        let mut cfg = watcher_test_config(directory.path());
+        cfg.model = String::new();
+        let error = match WorkerParts::rebuild_for_role(
+            &cfg,
+            &yi_agent_runtime::models::ModelCatalog::default(),
+            Some(yi_agent_core::subagent::SubagentRole::Explore),
+        ) {
+            Ok(_) => panic!("an empty effective model must not rebuild parts"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("模型未配置"), "got {error}");
+    }
+
+    /// A role slot that never succeeded reports `None` so the factory falls back
+    /// to the baseline parts, rather than panicking or borrowing another slot.
+    #[test]
+    fn worker_refresh_reports_no_parts_when_the_baseline_cannot_build() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("models.json");
+        std::fs::write(&path, r#"{"models":[]}"#).unwrap();
+        let mut refresh = refresh_for(&path);
+        refresh.cfg.model = String::new();
+
+        assert!(
+            refresh
+                .parts(Some(yi_agent_core::subagent::SubagentRole::Explore))
+                .is_none(),
+            "a failed first build has no last good parts to keep"
+        );
+    }
+
+    #[test]
+    fn spawn_role_accepts_omitted_null_and_each_valid_enum() {
+        use yi_agent_core::subagent::SubagentRole;
+
+        assert_eq!(spawn_role(&json!({})).unwrap(), None, "omitted is generic");
+        assert_eq!(
+            spawn_role(&json!({"role": null})).unwrap(),
+            None,
+            "null is generic"
+        );
+        for role in SubagentRole::ALL {
+            assert_eq!(
+                spawn_role(&json!({ "role": role.as_str() })).unwrap(),
+                Some(role),
+                "{} must be accepted",
+                role.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_role_rejects_invalid_values() {
+        for invalid in [json!({"role": "architect"}), json!({"role": 3})] {
+            let rejected = spawn_role(&invalid).expect_err("an invalid role must be rejected");
+            assert!(
+                format!("{rejected:?}").contains("role"),
+                "the error must name the field: {rejected:?}"
+            );
+        }
+        // An explicit model is still refused even alongside a valid role.
+        assert!(spawn_model(&json!({"model": "small", "role": "explore"})).is_err());
+    }
+
+    /// A worker started with a role must record the model it actually resolved
+    /// onto its task row *before* it executes, so the task list and child cards
+    /// show the role's model immediately.
+    #[tokio::test]
+    async fn starting_a_roled_worker_backfills_the_resolved_model() {
+        use yi_agent_core::subagent::SubagentRole::Explore;
+
+        let directory = TempDir::new().unwrap();
+        let models_path = directory.path().join("models.json");
+        write_role_catalog(&models_path, "explore_fast", None);
+        let database = directory.path().join("runtime.sqlite");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        initialize_git_repository(&workspace);
+
+        // The provider hangs, so the write can only be observed because it
+        // happens before execution starts -- not because a turn finished.
+        let provider = Arc::new(RecordingHangingProvider::default());
+        let factory = Arc::new(
+            DaemonAgentWorkerFactory::new(
+                provider,
+                Arc::new(ToolRegistry::new()),
+                AgentConfig::default(),
+                directory.path().join("runtime.sock"),
+            )
+            .with_workspace(workspace)
+            .with_catalog_watcher(
+                watcher_test_config(directory.path()),
+                yi_agent_runtime::models::CatalogWatcher::new(models_path),
+            )
+            .with_task_model_recorder(Arc::new(SqliteTaskModelRecorder::new(database.clone()))),
+        );
+        let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+        let session = coordinator.create_session().unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+        let child = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "Explore the codebase.".into(),
+                yi_agent_core::subagent::task::ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Explore),
+            )
+            .await
+            .unwrap();
+
+        coordinator.start_worker(&session, &child).await.unwrap();
+
+        wait_until(
+            || coordinator.task_model(&child).ok().flatten().as_deref() == Some("explore_fast"),
+            "the roled child's resolved model to be recorded",
+        )
+        .await;
+        assert_eq!(
+            coordinator.task_model(&child).unwrap().as_deref(),
+            Some("explore_fast"),
+            "the role's catalog entry name is what the task list shows"
+        );
+    }
+
+    #[test]
+    fn spawn_agent_schema_offers_a_closed_role_enum() {
+        use yi_agent_core::subagent::SubagentRole;
+
+        let schema = spawn_agent_schema();
+        // Compared against the single source of truth, not a copied literal: if a
+        // role is added to `ALL` and not to the schema (or vice versa), this fails.
+        assert_eq!(
+            schema["properties"]["role"]["enum"],
+            json!(
+                SubagentRole::ALL
+                    .iter()
+                    .map(|role| role.as_str())
+                    .collect::<Vec<_>>()
+            ),
+            "the schema must offer exactly the roles `SubagentRole::ALL` declares"
+        );
+        assert_eq!(
+            schema["required"],
+            json!(["task"]),
+            "role is optional, so the required set must not grow"
+        );
+        let description = spawn_agent_description();
+        assert!(
+            description.contains("role"),
+            "the model must learn the role argument exists: {description}"
         );
     }
 }

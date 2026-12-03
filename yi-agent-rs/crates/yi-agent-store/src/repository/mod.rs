@@ -6,8 +6,8 @@ pub(crate) use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub(crate) use yi_agent_core::subagent::task::{
-    BudgetKind, DeliveryReport, MessageId, PermissionDecision, PermissionRequestId, TaskRole,
-    TimeoutKind,
+    BudgetKind, DeliveryReport, MessageId, PermissionDecision, PermissionRequestId, SubagentRole,
+    TaskRole, TimeoutKind,
 };
 pub(crate) use yi_agent_core::subagent::worker::{
     WorkerRecoveryAttestation, WorkerRecoveryContext,
@@ -54,7 +54,7 @@ mod watchdog;
 /// any migration, task recovery, or orphan reclamation. The old check
 /// (`current_version >= LATEST` means success) silently accepted a future schema
 /// and then ran statements against columns that may not mean what it assumes.
-pub const LATEST_SCHEMA_VERSION: i64 = 20;
+pub const LATEST_SCHEMA_VERSION: i64 = 21;
 
 /// Hard ceiling on the trace rows a single task may retain. A worker's trace is
 /// observation data, not history: it must stay bounded no matter how long the
@@ -488,6 +488,13 @@ pub struct PersistedTaskSummary {
     /// while the task is pending, but `record_delivery` overwrites it with the
     /// delivery report, so a finished child would otherwise lose its title.
     pub objective: Option<String>,
+    /// The subagent specialization this task was spawned with, or `None` for a
+    /// generic subagent.
+    ///
+    /// A routing hint carried for display only; it never gates admission.
+    pub subagent_role: Option<SubagentRole>,
+    /// The model name the worker resolved for this task, when it has started.
+    pub model: Option<String>,
     /// A one-line description of the newest trace row, only for live tasks.
     ///
     /// Terminal and `paused` tasks derive none: their newest row describes work
@@ -1400,7 +1407,89 @@ mod extra_roots_tests {
             LATEST_SCHEMA_VERSION as u32,
             crate::schema_compat::SUPPORTED_SCHEMA_MAX
         );
-        assert_eq!(LATEST_SCHEMA_VERSION, 20);
+        assert_eq!(LATEST_SCHEMA_VERSION, 21);
+    }
+
+    /// v21 adds a nullable `subagent_role` column. A database written before the
+    /// column existed must gain it on open, and its pre-existing rows must read
+    /// back as "no role" (the generic subagent), never as an error.
+    #[test]
+    fn a_version_twenty_database_gains_the_subagent_role_column() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.sqlite");
+        let repository = RuntimeRepository::open(&path).unwrap();
+        let session = RootSessionId::new();
+        let task = TaskId::new();
+        repository
+            .connection_for_test()
+            .execute(
+                "INSERT INTO sessions (id, project_root, state, config_json)
+                 VALUES (?1, '', 'active', '{}')",
+                params![session.to_string()],
+            )
+            .unwrap();
+        repository
+            .connection_for_test()
+            .execute(
+                "INSERT INTO tasks (id, root_session_id, parent_id, depth, state_json,
+                                    contract_version, active_attempt_id, delivery_json)
+                 VALUES (?1, ?2, NULL, 0, 'running', 1, '', '{}')",
+                params![task.to_string(), session.to_string()],
+            )
+            .unwrap();
+        // Roll the database back to the v20 shape: no `subagent_role` column and
+        // no v21 row, so reopening must run the v21 migration.
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE tasks DROP COLUMN subagent_role;
+                 DELETE FROM schema_migrations WHERE version >= 21;",
+            )
+            .unwrap();
+        drop(connection);
+
+        let repository = RuntimeRepository::open(&path).unwrap();
+        assert_eq!(repository.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let has_column: bool = repository
+            .connection_for_test()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'subagent_role')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_column, "v21 must add tasks.subagent_role");
+        assert_eq!(
+            repository.task_subagent_role(&task).unwrap(),
+            None,
+            "a row written before v21 must read as the generic subagent"
+        );
+    }
+
+    /// `subagent_role` and `model` round-trip through the row: both are metadata
+    /// the worker-start path writes and the summary/IPC readers surface.
+    #[test]
+    fn subagent_role_and_model_round_trip() {
+        let (mut repository, task, _directory) = repository_with_one_task();
+        assert_eq!(repository.task_subagent_role(&task).unwrap(), None);
+
+        repository
+            .set_task_subagent_role(&task, Some(yi_agent_core::subagent::SubagentRole::Explore))
+            .unwrap();
+        assert_eq!(
+            repository.task_subagent_role(&task).unwrap(),
+            Some(yi_agent_core::subagent::SubagentRole::Explore)
+        );
+
+        repository.set_task_model(&task, "gpt-4o-mini").unwrap();
+        assert_eq!(
+            repository.task_model(&task).unwrap().as_deref(),
+            Some("gpt-4o-mini")
+        );
+
+        // Clearing the role returns the task to "generic", not an error.
+        repository.set_task_subagent_role(&task, None).unwrap();
+        assert_eq!(repository.task_subagent_role(&task).unwrap(), None);
     }
 
     /// v16 records who last owned a root and why it ended.

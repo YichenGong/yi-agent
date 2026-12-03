@@ -125,6 +125,11 @@ pub enum IpcRequest {
         /// spawns exactly as before.
         #[serde(default)]
         fork_token: Option<String>,
+        /// The subagent specialization used to route this child to a model.
+        /// Additive and optional: an older client omits it, which reads as the
+        /// generic subagent and spawns exactly as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_role: Option<yi_agent_core::subagent::SubagentRole>,
     },
     SpawnApplicationChild {
         session_id: String,
@@ -148,6 +153,11 @@ pub enum IpcRequest {
         /// optional, like `thread_id`: omitting it spawns an unforked child.
         #[serde(default)]
         fork_token: Option<String>,
+        /// The subagent specialization used to route this child to a model.
+        /// Additive and optional: an older client omits it, which reads as the
+        /// generic subagent and spawns exactly as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_role: Option<yi_agent_core::subagent::SubagentRole>,
     },
     /// Opens a fork-payload upload for an authorized application root. The
     /// caller then pushes the payload as base64 chunks and names the token on a
@@ -598,6 +608,15 @@ pub struct IpcTaskSummary {
     /// omitted when absent so an old client sees no new key at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
+    /// The subagent specialization used to route this task to a model.
+    ///
+    /// `serde(default)` keeps an old peer readable; omitted when absent so an
+    /// old client sees no new key at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_role: Option<yi_agent_core::subagent::SubagentRole>,
+    /// The model name the worker resolved for this task, when it has started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// A one-line description of the newest trace row, for live tasks only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_step: Option<String>,
@@ -1002,6 +1021,80 @@ mod fork_wire_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn spawn_requests_without_a_subagent_role_read_as_generic() {
+        // An older client omits `subagent_role`; the daemon must read it as the
+        // generic subagent, never reject the request.
+        for json in [
+            r#"{"type":"SpawnChild","session_id":"s","parent_task_id":"p","objective":"o"}"#,
+            r#"{"type":"SpawnApplicationChild","session_id":"s","parent_task_id":"p",
+                "capability":"c","objective":"o"}"#,
+        ] {
+            let parsed: IpcRequest = serde_json::from_str(json).unwrap();
+            match parsed {
+                IpcRequest::SpawnChild { subagent_role, .. }
+                | IpcRequest::SpawnApplicationChild { subagent_role, .. } => {
+                    assert_eq!(subagent_role, None);
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_spawn_request_carries_a_subagent_role_when_present() {
+        let json = r#"{"type":"SpawnChild","session_id":"s","parent_task_id":"p",
+            "objective":"o","subagent_role":"explore"}"#;
+        let parsed: IpcRequest = serde_json::from_str(json).unwrap();
+        let IpcRequest::SpawnChild { subagent_role, .. } = parsed else {
+            panic!("expected a SpawnChild");
+        };
+        assert_eq!(
+            subagent_role,
+            Some(yi_agent_core::subagent::SubagentRole::Explore)
+        );
+    }
+
+    #[test]
+    fn a_task_summary_omits_absent_role_and_model_and_reads_them_when_present() {
+        // Absent fields must be omitted entirely, so an old client sees no new
+        // key at all; present fields round-trip.
+        let base = IpcTaskSummary {
+            task_id: "t".into(),
+            state: "running".into(),
+            is_root: false,
+            parent_task_id: Some("p".into()),
+            thread_id: None,
+            usage: IpcTaskUsage::default(),
+            role: "execution".into(),
+            container_activity: "unknown".into(),
+            historical_execution_state: None,
+            objective: None,
+            last_step: None,
+            subagent_role: None,
+            model: None,
+        };
+        let encoded = serde_json::to_value(&base).unwrap();
+        assert!(encoded.get("subagent_role").is_none());
+        assert!(encoded.get("model").is_none());
+
+        let with_role = IpcTaskSummary {
+            subagent_role: Some(yi_agent_core::subagent::SubagentRole::Review),
+            model: Some("claude-opus".into()),
+            ..base
+        };
+        let encoded = serde_json::to_string(&with_role).unwrap();
+        assert!(
+            encoded.contains("\"subagent_role\":\"review\""),
+            "{encoded}"
+        );
+        assert!(encoded.contains("\"model\":\"claude-opus\""), "{encoded}");
+        assert_eq!(
+            serde_json::from_str::<IpcTaskSummary>(&encoded).unwrap(),
+            with_role
+        );
     }
 }
 

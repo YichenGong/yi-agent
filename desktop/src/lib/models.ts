@@ -105,11 +105,46 @@ export type EffectiveModel = {
   api_key_masked: string;
 };
 
+/**
+ * 四个子代理角色。顺序即 UI 顺序：`Explore` / `Plan` / `Coding` / `Review`。
+ *
+ * 与宿主 `SubagentRole` 的线格式一致，名字绝不改写——它就是 `model/setSubagentRole`
+ * 的 `role` 参数值。
+ */
+export type SubagentRole = "explore" | "plan" | "coding" | "review";
+
+/** 角色顺序常量：角标、下拉、计数都按这个顺序走，避免多处各写一份。 */
+export const SUBAGENT_ROLES: readonly SubagentRole[] = [
+  "explore",
+  "plan",
+  "coding",
+  "review",
+];
+
+/** 每个角色的展示文案（标签 + 一句用途说明）。 */
+export const SUBAGENT_ROLE_META: ReadonlyArray<{
+  role: SubagentRole;
+  label: string;
+  description: string;
+}> = [
+  { role: "explore", label: "Explore", description: "代码搜索、调研与信息收集" },
+  { role: "plan", label: "Plan", description: "方案设计、拆解与架构权衡" },
+  { role: "coding", label: "Coding", description: "代码编写、修改与调试实现" },
+  { role: "review", label: "Review", description: "代码审校、风险检查与验收" },
+];
+
 /** `model/list` 的完整回包：清单 + 两个全局引用 + 实际生效的那一份。 */
 export type ModelList = {
   models: ModelEntryView[];
   default_model: string | null;
   subagent_model: string | null;
+  /**
+   * 各角色的模型覆写：角色 → 清单条目名。
+   *
+   * 缺省 = 老后端不发送该字段，等价于「无覆写」（全部跟随子 agent 默认），
+   * **不是**一个需要显式开启的开关。读取方一律按 `{}` 处理。
+   */
+  subagent_role_models?: Partial<Record<SubagentRole, string>>;
   /** 宿主未提供时回 `null`，面板只渲染已知信息（老宿主/降级都能用）。 */
   effective: EffectiveModel | null;
 };
@@ -126,6 +161,8 @@ export async function listModels(rpc: ModelRpc): Promise<ModelList> {
     models: Array.isArray(result?.models) ? result.models : [],
     default_model: result?.default_model ?? null,
     subagent_model: result?.subagent_model ?? null,
+    // 老后端不发该字段：原样透传 `undefined`，类型上的 `?` 迫使读取方按 `{}` 兜底。
+    subagent_role_models: result?.subagent_role_models,
     effective: result?.effective ?? null,
   };
 }
@@ -189,6 +226,20 @@ export async function setDefaultModel(rpc: ModelRpc, name: string | null): Promi
 /** 设子代理模型；`null` 清除。 */
 export async function setSubagentModel(rpc: ModelRpc, name: string | null): Promise<void> {
   await rpc(RPC.modelSetSubagent, { name });
+}
+
+/**
+ * 设某个子代理角色的模型覆盖；`null` 清除（回落到子 agent 默认）。
+ *
+ * 与 `setSubagentModel` 同族，但粒度更细：只改该角色的槽位，其它角色与
+ * 子 agent 默认都不动。返回值不需要——页面照旧写后重读 `model/list`。
+ */
+export async function setSubagentRoleModel(
+  rpc: ModelRpc,
+  role: SubagentRole,
+  name: string | null,
+): Promise<void> {
+  await rpc(RPC.modelSetSubagentRole, { role, name });
 }
 
 /**
