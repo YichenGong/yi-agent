@@ -796,6 +796,7 @@ async fn a_cold_parent_opens_through_load_for_activation() {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: false,
             extra_roots: Vec::new(),
             role: None,

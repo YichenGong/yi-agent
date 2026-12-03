@@ -8,6 +8,11 @@ const rows = [
   { name: "b_flag", summary: "实验 B", enabled: true, expires_on: "2026-11-30", source: "file" },
 ];
 
+const leadRows = [
+  { name: "lead_agent", summary: "组长", enabled: true, expires_on: "2026-12-31", source: "default" },
+  { name: "remote_ssh", summary: "远程", enabled: false, expires_on: "2026-12-31", source: "default" },
+];
+
 afterEach(cleanup);
 
 describe("SettingsFlagsTab", () => {
@@ -27,15 +32,15 @@ describe("SettingsFlagsTab", () => {
   });
 
   it("writes a toggle and refreshes the row", async () => {
-    const call = vi
-      .fn()
-      .mockResolvedValueOnce({ flags: rows })
-      .mockResolvedValueOnce({ name: "a_flag", enabled: true })
-      .mockResolvedValueOnce({
-        flags: [{ ...rows[0], enabled: true, source: "file" }, rows[1]],
-      });
+    let enabled = false;
+    const call = vi.fn(async (method: string) => {
+      if (method === "flags/list") return { flags: [{ ...rows[0], enabled }, rows[1]] };
+      if (method === "ui/settings/read") return {};
+      return { name: "a_flag", enabled };
+    });
     render(<SettingsFlagsTab call={call} />);
     const toggle = await screen.findByRole("checkbox", { name: /a_flag/i });
+    enabled = true;
     fireEvent.click(toggle);
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith("flags/set", { name: "a_flag", enabled: true }),
@@ -57,5 +62,115 @@ describe("SettingsFlagsTab", () => {
     const call = vi.fn().mockRejectedValue(new Error("not connected"));
     render(<SettingsFlagsTab call={call} />);
     expect(await screen.findByText(/not connected/)).toBeTruthy();
+  });
+});
+
+describe("SettingsFlagsTab lead_max_auto_exchanges", () => {
+  function makeCall(
+    settings: unknown,
+    write: () => Promise<unknown> = async () => ({ ok: true }),
+    read: () => Promise<unknown> = async () => settings,
+  ) {
+    return vi.fn(async (method: string) => {
+      if (method === "flags/list") return { flags: leadRows };
+      if (method === "ui/settings/read") return read();
+      if (method === "ui/settings/write") return write();
+      return {};
+    });
+  }
+
+  it("loads the limit from ui/settings/read and shows it in the lead row", async () => {
+    const call = makeCall({ lead_max_auto_exchanges: 10 });
+    render(<SettingsFlagsTab call={call} />);
+    const input = (await screen.findByRole("spinbutton", {
+      name: "双向自动交互上限",
+    })) as HTMLInputElement;
+    expect(input.value).toBe("10");
+    expect(input.min).toBe("1");
+    expect(input.max).toBe("50");
+    expect(screen.getByText("双向自动交互上限（次）")).toBeTruthy();
+  });
+
+  it("defaults to 6 when ui/settings/read fails", async () => {
+    const call = makeCall(null, undefined, async () => {
+      throw new Error("boom");
+    });
+    render(<SettingsFlagsTab call={call} />);
+    const input = (await screen.findByRole("spinbutton", {
+      name: "双向自动交互上限",
+    })) as HTMLInputElement;
+    expect(input.value).toBe("6");
+  });
+
+  it("writes the new limit on blur", async () => {
+    const call = makeCall({ lead_max_auto_exchanges: 10 });
+    render(<SettingsFlagsTab call={call} />);
+    const input = await screen.findByRole("spinbutton", { name: "双向自动交互上限" });
+    fireEvent.change(input, { target: { value: "12" } });
+    fireEvent.blur(input);
+    await vi.waitFor(() =>
+      expect(call).toHaveBeenCalledWith("ui/settings/write", { lead_max_auto_exchanges: 12 }),
+    );
+    // 辅助说明本身含「1–50」，所以不能按文本判断是否报错：看 alert 角色。
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("writes the new limit on Enter", async () => {
+    const call = makeCall({ lead_max_auto_exchanges: 10 });
+    render(<SettingsFlagsTab call={call} />);
+    const input = await screen.findByRole("spinbutton", { name: "双向自动交互上限" });
+    fireEvent.change(input, { target: { value: "20" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() =>
+      expect(call).toHaveBeenCalledWith("ui/settings/write", { lead_max_auto_exchanges: 20 }),
+    );
+  });
+
+  it.each(["0", "99", "1.5", ""])(
+    "shows a range error for %j and sends no write",
+    async (value) => {
+      const call = makeCall({ lead_max_auto_exchanges: 10 });
+      render(<SettingsFlagsTab call={call} />);
+      const input = await screen.findByRole("spinbutton", { name: "双向自动交互上限" });
+      fireEvent.change(input, { target: { value } });
+      fireEvent.blur(input);
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toMatch(/1–50/);
+      expect(call).not.toHaveBeenCalledWith("ui/settings/write", expect.anything());
+    },
+  );
+
+  it("does not render the limit input for other flag rows", async () => {
+    const call = makeCall({ lead_max_auto_exchanges: 10 });
+    render(<SettingsFlagsTab call={call} />);
+    await screen.findByRole("spinbutton", { name: "双向自动交互上限" });
+    expect(screen.getAllByRole("spinbutton")).toHaveLength(1);
+    expect(screen.getByText("remote_ssh")).toBeTruthy();
+  });
+
+  it("restores the previous value and shows an error when the write rejects", async () => {
+    const call = makeCall({ lead_max_auto_exchanges: 10 }, async () => {
+      throw new Error("写入失败");
+    });
+    render(<SettingsFlagsTab call={call} />);
+    const input = (await screen.findByRole("spinbutton", {
+      name: "双向自动交互上限",
+    })) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "12" } });
+    fireEvent.blur(input);
+    expect(await screen.findByText(/写入失败/)).toBeTruthy();
+    expect(input.value).toBe("10");
+  });
+
+  it("treats a non-ok write response as failure", async () => {
+    const call = makeCall({ lead_max_auto_exchanges: 10 }, async () => ({ ok: false }));
+    render(<SettingsFlagsTab call={call} />);
+    const input = (await screen.findByRole("spinbutton", {
+      name: "双向自动交互上限",
+    })) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "12" } });
+    fireEvent.blur(input);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(input.value).toBe("10");
   });
 });

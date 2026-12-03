@@ -25,7 +25,7 @@
 use super::*;
 use crate::session_driver::{DriverActionFailure, DriverErrorCode};
 
-impl<F> ServeLauncher<'_, F>
+impl<F: ?Sized> ServeLauncher<'_, F>
 where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -265,6 +265,7 @@ where
             self.git_diff,
             extra_roots.clone(),
             self.lead_inbox,
+            self.lead_action_inbox,
             // resume 路径:meta 已在盘上,起点取已落盘的 `anchor_sha`。旧会话没有
             // 该字段时是 `None`——「无起点」,不回填(与 RPC resume 同一口径)。
             loaded.meta.anchor_sha.clone(),

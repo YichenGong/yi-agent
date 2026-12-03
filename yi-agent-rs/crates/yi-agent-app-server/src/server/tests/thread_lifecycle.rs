@@ -755,6 +755,7 @@ async fn thread_cwd_prefers_memory_then_the_index() {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             content_epoch: 0,
             last_item_id: None,
@@ -2120,6 +2121,7 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         Vec::new(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         None,
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
@@ -3536,6 +3538,7 @@ fn seed_cold_thread_with_history(dir: &std::path::Path, tid: &str, n: usize) -> 
             reasoning_effort: None,
             tag: None,
             preserve_thinking: true,
+            avatar: None,
             content_epoch: 0,
             last_item_id: None,
             anchor_sha: None,

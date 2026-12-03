@@ -17,6 +17,7 @@ thread/readItems
 thread/rename
 thread/reorderPinned
 thread/resume
+thread/setAvatar
 thread/setModel
 thread/setPermissionMode
 thread/setPinned

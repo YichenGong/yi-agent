@@ -100,6 +100,7 @@ import { sideItemsForChat } from "./lib/sideItems";
 import { createWatchdog, SYNC_IDLE_TIMEOUT_MS, type Watchdog } from "./lib/syncWatchdog";
 import { ConnectionError } from "./lib/connectionError";
 import { formatError } from "./lib/errorMessage";
+import { applyAvatarChange } from "./lib/threadListUpdate";
 import {
   ATTACHMENT_EXTENSIONS,
   attachmentProblem,
@@ -3131,6 +3132,34 @@ export default function App() {
     }
   };
 
+  /**
+   * 设置 / 恢复组长头像（`null` = 恢复默认）。
+   *
+   * 与置顶/标签不同，这里做**乐观更新**：头像切换要求即时反馈，等一次 RPC 往返
+   * 就会「点了没反应」。先把本地 `groups`/`pinned` 里该会话的 `avatar` 改掉，
+   * 失败再回滚到旧值并提示错误。服务端随后广播 `thread/avatarChanged`，届时
+   * 通知路由会用权威值再落一次笔（幂等）。
+   */
+  const handleSetLeadAvatar = async (id: string, avatar: string | null) => {
+    const c = clientRef.current;
+    if (!c) return;
+    const prevGroups = sess.groupsRef.current;
+    const prevPinned = sess.pinnedRef.current;
+    const optimistic = applyAvatarChange(prevGroups, prevPinned, id, avatar);
+    sess.setGroups(optimistic.groups);
+    sess.setPinned(optimistic.pinned);
+    force((v) => v + 1);
+    try {
+      await c.request("thread/setAvatar", { threadId: id, avatar });
+    } catch (e) {
+      // 回滚到点击前的快照（不是「再改回旧头像」：这期间别处可能已改动列表）。
+      sess.setGroups(prevGroups);
+      sess.setPinned(prevPinned);
+      force((v) => v + 1);
+      setCurrentError(`更换组长头像失败：${formatError(e)}`);
+    }
+  };
+
   /** 设置 / 清除某会话的颜色标签；成功后重拉列表，以服务端为权威。 */
   const onSetTag = async (id: string, tag: TagId | null) => {
     const c = clientRef.current;
@@ -5328,6 +5357,7 @@ export default function App() {
               onFork={(id) => void forkThread(id)}
               onTogglePin={onTogglePin}
               onSetTag={onSetTag}
+              onSetLeadAvatar={handleSetLeadAvatar}
               onBatchDelete={batchDeleteThreads}
               onBatchFork={(ids) => void batchForkThreads(ids)}
               onBatchTogglePin={batchTogglePin}

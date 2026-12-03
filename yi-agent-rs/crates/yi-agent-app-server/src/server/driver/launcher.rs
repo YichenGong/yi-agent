@@ -89,7 +89,7 @@ pub(crate) struct PartialTurnInput<'a> {
 /// `build_agent` 是 `serve` 的工厂参数(按引用借入,不要求 `'static`,也不要求
 /// launcher 自己拥有它)——与 `thread/start` 分支用同一个工厂,因此被驱动的会话与
 /// 手工会话的 agent 构造完全同源。
-pub(crate) struct ServeLauncher<'a, F> {
+pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     pub(crate) threads: &'a mut HashMap<String, ThreadSession>,
     pub(crate) pending_activation: &'a mut HashMap<String, Option<Arc<ThreadRoot>>>,
     pub(crate) process_watches: &'a mut HashMap<String, ProcessWatch>,
@@ -125,6 +125,9 @@ pub(crate) struct ServeLauncher<'a, F> {
     /// 组长信箱:普通会话经 `ask_lead` 投递的消息从这里被消费。与主循环共享
     /// 同一个实例(见 `serve` 的注入),自造一份会投进没人听的通道。
     pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
+    /// 组长动作信箱:冷启动的会话同样需要四个编排工具(若它是组长)与 `ask_lead`
+    /// (若它是普通会话)。与主循环共享同一实例,自造一份会让工具投进没人听的通道。
+    pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
     /// 该 launcher 对应项目的组长 thread id 与 cwd,由消费方在调用前解析。
     /// 用 owned 值而非从 `threads` 反查:组长可能尚未被打开,不在 `threads` 里。
     /// `None` = 该 launcher 不承载组长投递(目前只有 `driver_tick` 构造的
@@ -158,7 +161,7 @@ pub(crate) struct ServeLauncher<'a, F> {
 ///
 /// **一个 RPC 响应帧都不发**:动作不是客户端请求,没有可应答的 id。可发的只有
 /// thread-keyed 通知(`turn/started`、开启项、`thread/status/updated` 的 Running)。
-impl<F> SessionLauncher for ServeLauncher<'_, F>
+impl<F: ?Sized> SessionLauncher for ServeLauncher<'_, F>
 where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -248,7 +251,7 @@ where
         }
     }
 }
-impl<F> ServeLauncher<'_, F>
+impl<F: ?Sized> ServeLauncher<'_, F>
 where
     F: Fn(
         Option<yi_agent_core::Session>,
@@ -330,6 +333,7 @@ where
             driver_project,
             driver_ref,
             self.lead_inbox,
+            self.lead_action_inbox,
             Some(self.lead_gate),
             env,
             // 进程级运行期设置绑定:被驱动会话所在项目的内嵌 daemon 也跟随保存。
@@ -512,10 +516,11 @@ where
 
     /// 把一条投递给组长的消息转成组长 thread 的一次 turn。
     ///
-    /// 与 `launch_inner` 的三点差异,每一点都是刻意的:
+    /// 与 `produce_into_thread` 的三点差异,每一点都是刻意的:
     /// - 复用**已存在的**组长 thread id(不新铸 uuid),因此重复投递落在同一个会话;
-    /// - `mode` 用 Normal,而非被驱动会话所用的 Yolo 强制值(组长会话不是被驱动的会话);
-    /// - 不设 `driver_project` / `driver_ref`,组长不是被驱动的会话。
+    /// - `mode` 用 Normal,而非被动会话所用的 Yolo 强制值(组长会话不是被驱动的会话);
+    /// - 注入组长角色提示词(`with_session_is_lead`),且不设 `driver_project` /
+    ///   `driver_ref`——组长不是被驱动的会话。
     ///
     /// **不发任何 RPC 帧**:投递不是客户端请求,没有可应答的 id。唯一可发的是
     /// `thread/status/updated` 这类不带 id 的通知,这里也不发——投递方(某个普通
@@ -531,37 +536,59 @@ where
             .lead_target
             .clone()
             .ok_or_else(|| anyhow::anyhow!("this launcher has no lead target"))?;
-        // `mut` 只为下方冷启动的历史恢复:「先建空会话、再就地填入历史」是
-        // `apply_session` 的形式,它保住的正是 session 的 `Arc`(见那里的说明)。
-        // 实时门控:开关关闭时不注入组长角色提示词(与 `resume.rs` / `assembly.rs` 同口径)。
-        let inject_lead_prompt = crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate));
-        let mut built = crate::server::with_session_is_lead(inject_lead_prompt, || {
-            (self.build_agent)(
-                None,
-                Path::new(&target.cwd),
-                crate::thread_store::ThreadMode::Normal,
-            )
-        })?;
-        let model = built.agent.config().model.clone();
-
-        // 组长已在本进程内打开时,直接往它已有的 driver 投递,不必重建
-        // (重建会丢掉该会话已累积的上下文,并让正在跑的那轮被替换)。
-        if let Some(session) = self.threads.get(&target.thread_id) {
-            let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
-            let text = format!(
+        // 目标是组长会话——与开关无关。开关只决定冷启动时是否注入角色提示词
+        // (见 `deliver_prompt_to_thread` 内的 `inject_lead_prompt`)。把它和开关
+        // 混为一谈会让「开关关着时投递退化成普通会话语义」。
+        self.deliver_prompt_to_thread(
+            self.build_agent,
+            Path::new(&target.cwd),
+            &target.thread_id,
+            true,
+            format!(
                 "[来自会话 {}] {}",
                 envelope.from_thread_id, envelope.message
-            );
+            ),
+        )
+        .await
+    }
+
+    /// 把一条 prompt 投递到**已存在的** thread:在跑则走热路径,不在跑则冷启动。
+    ///
+    /// 组长投递(`deliver_to_lead`)与组长编排普通会话(`lead_send_message`)是同
+    /// 一件事,差别只在 `is_lead_target`:它决定冷启动时是否注入组长角色提示词。
+    /// 收敛到一处,是为了让「满队列要明确报错」「冷启动保留历史」这两条关键语义
+    /// 只有一份实现。
+    ///
+    /// 热路径用 `try_send`:本函数跑在主循环的 `select!` 分支里,`await` 一个满队列
+    /// 会把**整个宿主**钉住。队列满即返回明确错误(而不是静默丢弃)——调用方拿它
+    /// 回给模型,模型才能知道没送达。
+    ///
+    /// 冷路径镜像 `thread/resume` 的三件事:载入 → `apply_session` 恢复历史与用量
+    /// → 起 driver。`is_lead_target && lead_enabled` 才注入组长提示词(与
+    /// `resume.rs` / `assembly.rs` 同口径)。
+    pub(crate) async fn deliver_prompt_to_thread(
+        &mut self,
+        build_agent: &(
+             impl Fn(
+            Option<yi_agent_core::Session>,
+            &Path,
+            crate::thread_store::ThreadMode,
+        ) -> anyhow::Result<BuiltAgent>
+             + ?Sized
+         ),
+        cwd: &Path,
+        thread_id: &str,
+        is_lead_target: bool,
+        text: String,
+    ) -> anyhow::Result<String> {
+        // 组长提示词只在开关开着且目标确实是组长时注入。
+        let inject_lead_prompt =
+            is_lead_target && crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate));
+        // 冷启动需要的历史与关联根。热路径用不到,故先不读盘。
+        if let Some(session) = self.threads.get(thread_id) {
+            let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
             // 与 `thread/resume` 同款:激活只在本 thread 首次起 driver 时做。
-            let activate = self
-                .pending_activation
-                .get(&target.thread_id)
-                .cloned()
-                .flatten();
-            // 非阻塞投递:`deliver_to_lead` 跑在主循环的 `select!` 分支里,在
-            // 这里 `await` 一个满队列会把**整个主循环**(所有会话的 RPC、所有
-            // 驱动 tick)钉住。`try_send` 失败即丢弃并记录,组长下一次被事件唤醒
-            // 时仍能看到后续消息——丢一条留言远好过冻住宿主。
+            let activate = self.pending_activation.get(thread_id).cloned().flatten();
             return match session.prompt_tx.try_send(TurnPrompt {
                 turn_id,
                 prompt: text.clone(),
@@ -572,84 +599,74 @@ where
                 display_text: text,
             }) {
                 Ok(()) => {
-                    // 组长热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
-                    if let Err(e) = session.store.mark_input(&target.thread_id) {
+                    // 热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
+                    if let Err(e) = session.store.mark_input(thread_id) {
                         eprintln!(
-                            "[app-server] failed to record last_input_at for {}: {e}",
-                            target.thread_id
+                            "[app-server] failed to record last_input_at for {thread_id}: {e}"
                         );
                     }
-                    Ok(target.thread_id)
+                    Ok(thread_id.to_string())
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    eprintln!(
-                        "[app-server] lead prompt queue full for {}; dropping ask_lead message",
-                        target.thread_id
-                    );
-                    Ok(target.thread_id)
-                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(anyhow::anyhow!(
+                    "目标会话消息队列已满，投递失败，请稍后重试。"
+                )),
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    eprintln!(
-                        "[app-server] lead prompt channel closed for {}",
-                        target.thread_id
-                    );
-                    Err(anyhow::anyhow!("lead driver is gone"))
+                    // 组长投递沿用既有错误串(既有测试钉住了它);普通会话给出可读原因。
+                    if is_lead_target {
+                        Err(anyhow::anyhow!("lead driver is gone"))
+                    } else {
+                        Err(anyhow::anyhow!("目标会话的驱动器已退出，投递失败。"))
+                    }
                 }
             };
         }
 
-        // 冷启动:该组长的 driver 不在本进程(进程重启,或它的 driver 因
-        // `prompt_rx` 关闭而收尾)。`build_agent` 此刻建出的是**空会话**,而磁盘上的
-        // `.jsonl` 记着此前投递过的每一轮。不填回去,同一条 thread 就会有两种语义:
-        // warm 路径有记忆、cold 路径失忆。故这里镜像 `thread/resume` 的恢复三件事:
-        // 载入 → `replace_messages` → 恢复上次用量(使 auto-compact 在恢复后的首轮
-        // 即生效)。
+        // 冷启动:该会话的 driver 不在本进程(进程重启,或它因 `prompt_rx` 关闭而
+        // 收尾)。`build_agent` 此刻建出的是**空会话**,而磁盘上的历史记着此前每
+        // 一轮。不填回去,同一条 thread 就会有两种语义:warm 路径有记忆、cold 路径
+        // 失忆。故这里镜像 `thread/resume` 的恢复三件事:载入 → `replace_messages`
+        // → 恢复上次用量(使 auto-compact 在恢复后的首轮即生效)。
         //
-        // 组长的 meta 刚由 `ensure_lead_meta` 建、尚无 `.jsonl` 时 `load` 回 `None`:
-        // 维持现状(空会话),与一次全新 `thread/start` 完全一致。
-        // 关联根是**会话属性**（建会话时快照，之后不追改），所以这里取该会话自己
-        // meta 里的那份，而**不**现读索引——与 `thread/resume` 同源。组长由
-        // `thread/lead` 懒创建（未经 `thread/start` 的快照路径），故其 meta 里通常
-        // 是空集：这是如实反映"这个会话创建时没有关联根"，不是降级。
-        let lead_extra_roots: Vec<PathBuf> =
-            match crate::thread_store::ThreadStore::new(Path::new(&target.cwd))
-                .load(&target.thread_id)
-            {
-                Ok(Some(loaded)) => {
-                    let roots: Vec<PathBuf> = loaded
-                        .meta
-                        .extra_roots
-                        .iter()
-                        .map(PathBuf::from)
-                        .filter(|p| p.is_dir())
-                        .collect();
-                    let mut restored = yi_agent_core::Session::new();
-                    if let Some(usage) = &loaded.usage {
-                        restored.set_last_input_tokens(Some(
-                            usage.prompt_total_tokens.unwrap_or(usage.input_tokens),
-                        ));
-                        restored.set_last_output_tokens(Some(usage.output_tokens));
-                    }
-                    restored.replace_messages(loaded.messages);
-                    // `apply_session` 而非 `with_session`:前者就地替换内容、保住 session
-                    // 的 `Arc`,与 `thread/resume` 的重建路径走同一个助手,因此委派工具
-                    // 持有的 `CallerContext` 不会在恢复后指向一个被丢弃的旧会话。
-                    apply_session(&mut built.agent, Some(restored));
-                    roots
-                }
-                Ok(None) => Vec::new(),
-                // 按 `thread/resume` 的口径:读不出来就明确失败,绝不静默地起一个
-                // 失忆的组长。(id 由 `ensure_lead_meta` 铸造,恒合法;`load` 的读错误
-                // 内部已吞成空历史,故此处实际不可达。)
-                Err(e) => {
-                    return Err(anyhow::anyhow!(
-                        "could not load the lead's history for {}: {e}",
-                        target.thread_id
+        // 关联根是**会话属性**(建会话时快照),这里取该会话自己 meta 里的那份,
+        // 而**不**现读索引——与 `thread/resume` 同源。
+        let mut built = crate::server::with_session_is_lead(inject_lead_prompt, || {
+            (build_agent)(None, cwd, crate::thread_store::ThreadMode::Normal)
+        })?;
+        let model = built.agent.config().model.clone();
+        let store = crate::thread_store::ThreadStore::new(cwd);
+        let extra_roots: Vec<PathBuf> = match store.load(thread_id) {
+            Ok(Some(loaded)) => {
+                let roots: Vec<PathBuf> = loaded
+                    .meta
+                    .extra_roots
+                    .iter()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .collect();
+                let mut restored = yi_agent_core::Session::new();
+                if let Some(usage) = &loaded.usage {
+                    restored.set_last_input_tokens(Some(
+                        usage.prompt_total_tokens.unwrap_or(usage.input_tokens),
                     ));
+                    restored.set_last_output_tokens(Some(usage.output_tokens));
                 }
-            };
+                restored.replace_messages(loaded.messages);
+                // `apply_session` 就地替换内容、保住 session 的 `Arc`,与
+                // `thread/resume` 的重建路径走同一个助手。
+                apply_session(&mut built.agent, Some(restored));
+                roots
+            }
+            Ok(None) => Vec::new(),
+            // 按 `thread/resume` 的口径:读不出来就明确失败,绝不静默地起一个
+            // 失忆的会话。
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "could not load history for {thread_id}: {e}"
+                ));
+            }
+        };
 
-        // 冷启动:走与 `launch_inner` 相同的无帧内核(登记会话 + spawn driver)。
+        let cwd_str = cwd.display().to_string();
         let hub = Arc::clone(self.hub);
         let client = crate::broadcast::ClientId::local();
         let delegation_error = start_thread_core(
@@ -661,10 +678,10 @@ where
             self.thread_roots,
             self.models_path,
             self.cfg,
-            &target.cwd,
+            &cwd_str,
             crate::thread_store::ThreadMode::Normal,
-            target.thread_id.clone(),
-            lead_extra_roots,
+            thread_id.to_string(),
+            extra_roots,
             built,
             &hub,
             &client,
@@ -680,8 +697,9 @@ where
             None,
             None,
             self.lead_inbox,
+            self.lead_action_inbox,
             Some(self.lead_gate),
-            // 组长会话不是驱动会话，没有驱动方句柄可注入。
+            // 旁路投递不携带驱动方句柄。
             Vec::new(),
             self.live_settings,
             self.live_side_parents,
@@ -692,64 +710,143 @@ where
         // 与被驱动会话同一条契约:装配降级不阻止投递,但必须在线上说出来。
         if let Some(reason) = delegation_error
             && let Err(error) =
-                crate::server::notify_delegation_unavailable(&hub, &target.thread_id, reason).await
+                crate::server::notify_delegation_unavailable(&hub, thread_id, reason).await
         {
-            tracing::warn!(
-                thread_id = %target.thread_id,
-                %error,
-                "could not announce degraded delegation"
-            );
+            tracing::warn!(%thread_id, %error, "could not announce degraded delegation");
         }
 
         // 无帧地占好首个 turn,再自行投递 prompt——与 `launch_inner` 同一顺序。
         let params = json!({
-            "threadId": target.thread_id,
-            "input": [{ "type": "text",
-                        "text": format!("[来自会话 {}] {}", envelope.from_thread_id, envelope.message) }],
+            "threadId": thread_id,
+            "input": [{ "type": "text", "text": text }],
         });
         #[allow(unused_mut)]
         let mut prepared =
-            // 组长投递不占插件准入：它不属于任何插件。
             prepare_turn_core(self.threads, self.pending_activation, self.uploads, &params)
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!(
-                        "could not prepare the lead's first turn: {}",
+                        "could not prepare the first turn for {thread_id}: {}",
                         turn_prepare_rpc_error(error).message
                     )
                 })?;
+        // 非组长的普通会话冷唤醒(例如 `lead_send_message`)需要把 `turn/started`、
+        // `Running` 状态与首条用户气泡发到线上, 让桌面侧栏和打开的会话视图立刻看到
+        // 正在运行的 `[来自项目组长]` 消息。组长冷投递(`is_lead_target == true`)
+        // 维持「无帧」契约(由 `session_driver_tests` 钉住)。
+        let announced_normal = !is_lead_target;
+        if announced_normal {
+            if let Err(error) = write_notification(
+                &hub,
+                &Notification::TurnStarted {
+                    thread_id: prepared.thread_id.clone(),
+                    turn_id: prepared.turn_id.clone(),
+                },
+            )
+            .await
+            {
+                rollback_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                )
+                .await;
+                return Err(error);
+            }
+            let _ = update_status(
+                &hub,
+                &prepared.status_handle,
+                &prepared.thread_id,
+                ThreadStatus::Running,
+            )
+            .await;
+            if let Err(error) = emit_item(
+                &hub,
+                &prepared.thread_id,
+                opening_user_item(
+                    &prepared.turn_id,
+                    &prepared.display_text,
+                    prepared.attachments.clone(),
+                    prepared.image_refs.clone(),
+                ),
+            )
+            .await
+            {
+                fail_announced_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                    &error.to_string(),
+                )
+                .await;
+                return Err(error);
+            }
+        }
         #[cfg(test)]
         if let Some(hook) = self.before_prompt_send {
             hook(&mut prepared);
         }
-        // 冷启动这条路径**不**发 `turn/started`（投递不是客户端请求，见上文），
-        // 所以失败时不该编造开始/完成事件：只按身份撤回本次占位，保留原字符串
-        // 作为对外错误。
-        let send_result = prepared
-            .prompt_tx
-            .send(TurnPrompt {
-                turn_id: prepared.turn_id.clone(),
-                prompt: prepared.prompt,
-                activate: prepared.activate,
-                attachments: prepared.attachments,
-                image_blocks: prepared.image_blocks,
-                image_refs: prepared.image_refs,
-                display_text: prepared.display_text,
-            })
-            .await;
-        if send_result.is_err() {
-            rollback_turn(
-                self.threads,
-                self.hub,
-                &prepared.thread_id,
-                &prepared.turn_id,
-            )
-            .await;
-            return Err(anyhow::anyhow!(
-                "lead driver is gone before its first prompt"
-            ));
+        // 投递一律 `try_send`:本函数跑在主循环的 `select!` 分支里,全局约束
+        // 要求绝不对 `prompt_tx` 做 `send().await`。冷启动这条路径上队列通常是
+        // 空的(`start_thread_core` 刚拉起 driver),但用 `try_send` 让约束在代码
+        // 层面成立,而不依赖「队列恰好空着」。失败文案按目标类型区分:组长冷启动
+        // 沿用既有契约(`lead driver is gone before its first prompt`,既有测试
+        // 钉住了它),普通会话给出可读原因。
+        let prompt = TurnPrompt {
+            turn_id: prepared.turn_id.clone(),
+            prompt: prepared.prompt,
+            activate: prepared.activate,
+            attachments: prepared.attachments,
+            image_blocks: prepared.image_blocks,
+            image_refs: prepared.image_refs,
+            display_text: prepared.display_text,
+        };
+        let send_result: Result<(), String> =
+            prepared
+                .prompt_tx
+                .try_send(prompt)
+                .map_err(|error| match error {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                        "目标会话消息队列已满，投递失败，请稍后重试。".to_string()
+                    }
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                        if is_lead_target {
+                            "lead driver is gone before its first prompt".to_string()
+                        } else {
+                            "目标会话的驱动器已退出，投递失败。".to_string()
+                        }
+                    }
+                });
+        if let Err(message) = send_result {
+            if announced_normal {
+                fail_announced_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                    &message,
+                )
+                .await;
+            } else {
+                rollback_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                )
+                .await;
+            }
+            return Err(anyhow::anyhow!(message));
         }
-        Ok(target.thread_id)
+        // 冷启动路径补记排序键, 与热路径 / `start_first_lead_turn` 保持一致。
+        if let Some(session) = self.threads.get(thread_id)
+            && let Err(e) = session.store.mark_input(thread_id)
+        {
+            eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
+        }
+        Ok(thread_id.to_string())
     }
 }
 

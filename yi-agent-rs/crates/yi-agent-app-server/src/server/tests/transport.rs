@@ -115,6 +115,7 @@ async fn agent_factory_failure_returns_internal_error() {
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
+            lead_action_inbox: crate::lead::LeadActionInbox::new(),
         },
         |_s: Option<yi_agent_core::Session>,
          _cwd: &std::path::Path,

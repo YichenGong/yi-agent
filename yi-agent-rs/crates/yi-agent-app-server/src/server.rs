@@ -160,18 +160,19 @@ pub use transport::{
 
 #[allow(unused_imports)]
 pub(crate) use driver::{
-    DRIVER_TICK, DeltaCoalescer, EVICT_IDLE_AFTER, LeadTarget, PERMISSION_TIMEOUT, POWER_TICK,
-    PartialTurnInput, ServeLauncher, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes,
+    DRIVER_TICK, DeltaCoalescer, EVICT_IDLE_AFTER, LeadActionCtx, LeadTarget, PERMISSION_TIMEOUT,
+    POWER_TICK, PartialTurnInput, ServeLauncher, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes,
     project_root_of, resolve_lead_target, run_thread_driver,
 };
 
 #[allow(unused_imports)]
 pub(crate) use turn::{
-    PreparedTurn, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_MAX_ITEMS, TurnPrepareError, apply_session,
-    apply_session_command, build_partial, checkpoint, chunk_items_for_replay, emit_item,
-    finished_event, generate_title_for_first_input, interrupt_and_wait_for_persist,
-    linked_extra_roots, opening_user_item, persist_and_finish_turn, prepare_turn_core,
-    route_client_response, start_thread_core, start_turn_core, turn_prepare_rpc_error,
+    PersistWait, PreparedTurn, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_MAX_ITEMS, TurnPrepareError,
+    apply_session, apply_session_command, build_partial, checkpoint, chunk_items_for_replay,
+    emit_item, finished_event, generate_title_for_first_input, interrupt_and_wait_for_persist,
+    interrupt_and_wait_for_persist_within, linked_extra_roots, opening_user_item,
+    persist_and_finish_turn, prepare_turn_core, route_client_response, start_thread_core,
+    start_turn_core, turn_prepare_rpc_error,
 };
 
 /// Test seam only: production callers must pass the entry point's snapshot to
@@ -369,6 +370,10 @@ pub(crate) struct RuntimeAttachments {
     /// `select!` 分支消费它。与 `theme`/`git_diff` 同样的注入理由——测试要在
     /// 主循环之外拿到**同一个**实例投递,自造一份会投进没人听的通道。
     pub(crate) lead_inbox: crate::lead::LeadInbox,
+    /// 组长动作信箱:组长经四个编排工具(`lead_create_thread` 等)投递的动作进这里,
+    /// 由主循环执行——`threads`/磁盘只能由主循环串行操作。与 `lead_inbox` 同样的
+    /// 注入理由:测试要能观察主循环是否被请求,工具侧只需要一个 clone。
+    pub(crate) lead_action_inbox: crate::lead::LeadActionInbox,
 }
 
 /// Installs the resident watchman (macOS LaunchAgent) for `exe` under `home`;

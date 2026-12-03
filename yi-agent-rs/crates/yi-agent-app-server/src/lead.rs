@@ -17,7 +17,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{mpsc, oneshot};
 use yi_agent_core::{Tool, ToolMetadata, ToolResult, ToolSource};
 
 use crate::thread_store::{LEAD_ROLE, ThreadMeta, ThreadMode, ThreadStore};
@@ -31,66 +31,219 @@ use crate::thread_store::{LEAD_ROLE, ThreadMeta, ThreadMode, ThreadStore};
 /// 三条内容各自对应 spec §4.3 的一项要求：身份、工具边界、只读纪律。
 pub const LEAD_SYSTEM_PROMPT: &str = "\
 你是当前项目的常驻组长（Project Lead）。\n\
-职责：跨本项目的普通会话与看板卡片汇总进展、回答项目全局问题、沉淀长期决策与跨会话约定。\n\
+职责：跨本项目的普通会话与看板卡片汇总进展、回答项目全局问题、沉淀长期决策与跨会话约定，并在需要时编排本项目的普通会话。\n\
 工具规范：\n\
 - 使用 lead_list_threads 与 lead_read_thread 按需只读查看本项目会话与看板卡片，不要臆测未读内容。\n\
 - 使用 lead_remember 记录不可再生的决策理由与长期约定，使用 lead_recall 按需检索；不要把可从会话现算的瞬时状态写入记忆。\n\
-- 你是只读观察者，不直接修改或打断其它会话；若需要用户介入某个会话，请在回复中明确指出会话标题与建议动作。";
+- 可使用 lead_create_thread、lead_send_message、lead_close_thread、lead_delete_thread 编排本项目的普通会话，但禁止操作看板卡片会话。\n\
+- 所有会话间通信均为异步投递：发出消息或派发任务后不必空等；避免与同一会话反复来回确认，触及连续自动交互上限时应暂停并交由用户介入。";
 
 /// 一条投给组长的消息。
 ///
 /// `project_key` 在投递侧就算好并随消息携带:主循环收到后据此把消息路由给
 /// 该项目的组长 thread,不必重新反推发送方属于哪个项目。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct LeadEnvelope {
     pub project_key: String,
     pub from_thread_id: String,
     pub message: String,
+    /// 投递回执:主循环处理完(入队成功或明确失败)后回包。
+    ///
+    /// `None` 的投递给不出回执(仅供不需要确认的内部调用);`ask_lead` 必带。
+    /// 回执给的是「这条消息是否已进入组长的队列」,不是组长的答复——因此不会把
+    /// 普通会话钉在 turn 里等组长那一轮跑完。
+    pub reply: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 /// 每项目一份的组长信箱。
 ///
-/// 用 `broadcast` 而非 `mpsc`:主循环是唯一消费者,但后者在组长 thread 重启
-/// (driver 换新)时需要重建通道、丢掉已在路上的消息;`broadcast` 让订阅者
-/// 随到随取,发送侧无须知道谁在听。容量 64 与 `theme_tool` / `git_diff_tool`
-/// 的同类通道一致。
+/// 用 `mpsc` 而非 `broadcast`:每条消息要带一条一次性回执通道(见
+/// [`LeadEnvelope::reply`]),只有一个消费者能兑现它;`broadcast` 会把同一条消息
+/// 发给所有订阅者,回执端无从归属。接收端放在 `Arc<StdMutex<Option<..>>>` 里,
+/// 使 [`new`](Self::new) 保持零参数、[`take_receiver`](Self::take_receiver)
+/// 幂等地把接收端交给主循环——既有夹具(clone 一份进 `serve`、原件留在测试侧)
+/// 零改动。与 `LeadActionInbox` 同一手法。容量 64 亦与之一致。
 #[derive(Clone)]
 pub struct LeadInbox {
-    tx: broadcast::Sender<LeadEnvelope>,
+    tx: mpsc::Sender<LeadEnvelope>,
+    rx: std::sync::Arc<std::sync::Mutex<Option<mpsc::Receiver<LeadEnvelope>>>>,
 }
 
 impl LeadInbox {
     pub fn new() -> Self {
-        let (tx, _rx) = broadcast::channel(64);
-        Self { tx }
-    }
-
-    /// 投递一条消息。没有订阅者时返回 `Ok`:组长尚未被拉起不是错误,主循环
-    /// 稍后会以该项目的组长 thread 为消费者订阅。
-    pub fn deliver(&self, envelope: LeadEnvelope) -> Result<(), String> {
-        // `send` 只在没有任何接收者时报错;把订阅者数当容量判断是错的,
-        // 故这里忽略 Err 的具体原因,只区分「有没有人听」。
-        match self.tx.send(envelope.clone()) {
-            Ok(_) => Ok(()),
-            Err(_) => {
-                // 无人订阅:留待主循环订阅后仍能看到的是「后续」消息,
-                // 因此这里退化为无操作成功,并在调用侧记录。
-                tracing::info!(
-                    project_key = %envelope.project_key,
-                    from = %envelope.from_thread_id,
-                    "lead inbox has no subscriber yet; message dropped"
-                );
-                Ok(())
-            }
+        let (tx, rx) = mpsc::channel(64);
+        Self {
+            tx,
+            rx: std::sync::Arc::new(std::sync::Mutex::new(Some(rx))),
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<LeadEnvelope> {
-        self.tx.subscribe()
+    /// 取出接收端(只能取一次)。主循环在 `serve()` 里调用。
+    pub fn take_receiver(&self) -> Option<mpsc::Receiver<LeadEnvelope>> {
+        self.rx.lock().ok()?.take()
+    }
+
+    /// 投递一条消息(不等回执)。接收端已被取走且队列满、或服务已关闭时返回
+    /// `Err`——静默丢弃会让调用方以为送达了。需要确认的路径用
+    /// [`deliver_with_receipt`](Self::deliver_with_receipt)。
+    pub fn deliver(&self, envelope: LeadEnvelope) -> Result<(), String> {
+        // 与 `LeadActionInbox::send_and_wait_with_timeout` 同一条理由:投递跑在
+        // 会话的 turn 里,在满队列上 `await` 会把调用方钉住,故用 `try_send`。
+        self.tx.try_send(envelope).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => {
+                "组长信箱已满，投递失败，请稍后重试。".to_string()
+            }
+            mpsc::error::TrySendError::Closed(_) => "组长信箱未连接（服务已关闭）。".to_string(),
+        })
+    }
+
+    /// 投递一条消息并等待主循环的回执。
+    ///
+    /// 回执的语义是「主循环已处理这次投递」:成功即已入队给组长,失败即明确的
+    /// 拒绝(开关关闭 / 熔断触顶 / 组长队列满)。超时保护调用侧——主循环卡住时
+    /// 不让 turn 永久悬挂。
+    pub async fn deliver_with_receipt(
+        &self,
+        project_key: String,
+        from_thread_id: String,
+        message: String,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.deliver(LeadEnvelope {
+            project_key,
+            from_thread_id,
+            message,
+            reply: Some(reply_tx),
+        })?;
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("组长投递中断，未收到主循环回执。".to_string()),
+            Err(_) => Err("组长投递超时（超过 15 秒未收到回执）。".to_string()),
+        }
     }
 }
 
 impl Default for LeadInbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 一次组长动作的等待上限。主循环是唯一执行者,超时上限保护的是**调用侧**
+/// (`ask_lead` / 四个编排工具)不会因为主循环卡住而永久悬挂。
+pub const LEAD_ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 组长可对本项目的普通会话执行的编排动作。
+///
+/// 变体与 wire 上的四个工具一一对应(`lead_create_thread` / `lead_close_thread` /
+/// `lead_delete_thread` / `lead_send_message`)。动作**不在**工具里执行:工具只把
+/// 请求投放进 [`LeadActionInbox`],真正动 `threads` / 磁盘的是主循环——那正是
+/// 「一个主循环串行拥有 `threads`」这条前提的要求。
+#[derive(Debug)]
+pub enum LeadActionKind {
+    CreateThread {
+        title: Option<String>,
+        initial_message: Option<String>,
+    },
+    CloseThread {
+        thread_id: String,
+    },
+    DeleteThread {
+        thread_id: String,
+    },
+    SendMessage {
+        thread_id: String,
+        message: String,
+    },
+}
+
+/// 一条投给主循环的组长动作请求。
+///
+/// `project_key` 在工具侧就算好并随请求携带:主循环收到后据此定位该项目的根与
+/// 组长,不必从 thread id 反推。`reply` 是回执通道,主循环处理完(成功或失败)后
+/// 必须回包——否则调用侧只能等到超时。
+pub struct LeadActionRequest {
+    pub project_key: String,
+    pub from_lead_thread_id: String,
+    pub kind: LeadActionKind,
+    pub reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+
+/// 每进程一份的组长动作信箱。
+///
+/// 用 `mpsc` 而非 `broadcast`:每条请求都带一个一次性的 `reply` 回执通道,只有
+/// 一个消费者(主循环)能兑现它;`broadcast` 会把同一条请求发给所有订阅者,回执
+/// 端无从归属。接收端放在 `Arc<StdMutex<Option<..>>>` 里,使 [`new`](Self::new)
+/// 保持零参数、[`take_receiver`](Self::take_receiver) 幂等地把接收端交给主循环
+/// ——既有夹具(clone 一份进 `serve`、原件留在测试侧)零改动。
+#[derive(Clone)]
+pub struct LeadActionInbox {
+    tx: tokio::sync::mpsc::Sender<LeadActionRequest>,
+    rx: std::sync::Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<LeadActionRequest>>>>,
+}
+
+impl LeadActionInbox {
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        Self {
+            tx,
+            rx: std::sync::Arc::new(std::sync::Mutex::new(Some(rx))),
+        }
+    }
+
+    /// 取出接收端(只能取一次)。主循环在 `serve()` 里调用。
+    pub fn take_receiver(&self) -> Option<tokio::sync::mpsc::Receiver<LeadActionRequest>> {
+        self.rx.lock().ok()?.take()
+    }
+
+    /// 投递一条动作并等回执,使用默认超时。
+    pub async fn send_and_wait(
+        &self,
+        project_key: String,
+        from_lead_thread_id: String,
+        kind: LeadActionKind,
+    ) -> Result<String, String> {
+        self.send_and_wait_with_timeout(project_key, from_lead_thread_id, kind, LEAD_ACTION_TIMEOUT)
+            .await
+    }
+
+    /// 投递一条动作并等回执,超时可自定义(单测用它避免等满 15 秒)。
+    ///
+    /// 投递使用 `try_send`:工具跑在会话的 turn 里,而主循环是唯一消费端,
+    /// 在满队列上 `await` 会把调用方钉住。队列满即返回明确错误。
+    pub async fn send_and_wait_with_timeout(
+        &self,
+        project_key: String,
+        from_lead_thread_id: String,
+        kind: LeadActionKind,
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let req = LeadActionRequest {
+            project_key,
+            from_lead_thread_id,
+            kind,
+            reply: reply_tx,
+        };
+        match self.tx.try_send(req) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                return Err("组长动作队列已满，请稍后重试。".to_string());
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return Err("组长动作通道未连接（服务已关闭）。".to_string());
+            }
+        }
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("组长动作执行中断，未收到主循环回执。".to_string()),
+            Err(_) => Err("组长动作执行超时（超过 15 秒未收到回执）。".to_string()),
+        }
+    }
+}
+
+impl Default for LeadActionInbox {
     fn default() -> Self {
         Self::new()
     }
@@ -174,6 +327,7 @@ pub fn ensure_lead_meta_with_baseline(
         model_ref: None,
         reasoning_effort: None,
         tag: None,
+        avatar: None,
         preserve_thinking: true,
         // 组长由 `thread/lead` 懒创建，不经 `thread/start` 的关联根快照路径；
         // 关联根是**会话级**能力增量，组长这里保持单根（空集）。
@@ -229,7 +383,7 @@ impl Tool for AskLeadTool {
     }
 
     fn description(&self) -> &str {
-        "向本项目组长发送一条异步汇报或留言，投递后立即返回，不等待回复"
+        "向本项目组长发送一条异步汇报或确认请求，消息入队后立即返回，不阻塞等待。如果需要等组长答复，可以先结束本轮，组长回复时会自动唤醒本会话。"
     }
 
     fn schema(&self) -> Value {
@@ -254,14 +408,20 @@ impl Tool for AskLeadTool {
         if text.is_empty() {
             return ToolResult::error("message must not be empty");
         }
-        let envelope = LeadEnvelope {
-            project_key: self.project_key.clone(),
-            from_thread_id: self.from_thread_id.clone(),
-            message: text,
-        };
-        match self.inbox.deliver(envelope) {
+        // 等回执:送达(入队)与否是可观测的,开关关闭 / 熔断 / 队列满都如实返回
+        // 错误。回执不包含组长的答复——那要等组长自己那一轮,消息里已说明。
+        match self
+            .inbox
+            .deliver_with_receipt(
+                self.project_key.clone(),
+                self.from_thread_id.clone(),
+                text,
+                LEAD_ACTION_TIMEOUT,
+            )
+            .await
+        {
             Ok(()) => ToolResult::text(format!(
-                "已投递给你所在项目的组长 ({})。本条为单向投递,本轮不会收到回复;请继续手上的工作。",
+                "已投递给你所在项目的组长 ({})。本条已入队,组长会以自己的节奏处理;本轮不会收到回复,请继续手上的工作。",
                 self.project_key
             )),
             Err(e) => ToolResult::error(format!("failed to deliver to lead: {e}")),
@@ -280,32 +440,361 @@ impl Tool for AskLeadTool {
     }
 }
 
+/// 组长编排对话的四把工具的公共底座:投递一条动作、等主循环回执。
+///
+/// 四个工具只在名字、参数 schema 与动作变体上不同,投递/回执/错误包装完全一致,
+/// 故收敛到一处——分开写四遍最容易漂移的正是「满队列 / 超时」这两条文案。
+struct OrchestrationTool {
+    inbox: LeadActionInbox,
+    project_key: String,
+    from_lead_thread_id: String,
+}
+
+impl OrchestrationTool {
+    fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inbox,
+            project_key,
+            from_lead_thread_id,
+        }
+    }
+
+    async fn run(&self, kind: LeadActionKind) -> ToolResult {
+        match self
+            .inbox
+            .send_and_wait(
+                self.project_key.clone(),
+                self.from_lead_thread_id.clone(),
+                kind,
+            )
+            .await
+        {
+            Ok(reply) => ToolResult::text(reply),
+            Err(error) => ToolResult::error(error),
+        }
+    }
+
+    /// 编排动作会改 `threads` 与磁盘,故都不是只读工具;也不需要用户逐次确认
+    /// ——确认粒度是「组长这个能力开关」,不是每一次动作。
+    fn metadata() -> ToolMetadata {
+        ToolMetadata {
+            source: ToolSource::Extension {
+                name: "lead".to_string(),
+            },
+            requires_confirmation: false,
+            read_only: false,
+            version: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateThreadArgs {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    initial_message: Option<String>,
+}
+
+/// `lead_create_thread`:在本项目里起一个新的普通会话,可带标题与首条消息。
+pub struct LeadCreateThreadTool {
+    inner: OrchestrationTool,
+}
+
+impl LeadCreateThreadTool {
+    pub fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inner: OrchestrationTool::new(inbox, project_key, from_lead_thread_id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for LeadCreateThreadTool {
+    fn name(&self) -> &str {
+        "lead_create_thread"
+    }
+
+    fn description(&self) -> &str {
+        "在本项目里新建一个普通会话来承接一项具体工作。可给出标题与首条消息；首条消息以「[来自项目组长]」前缀投递并立刻开跑，不会等待它完成。"
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Optional short title for the new conversation, shown in the sidebar."
+                },
+                "initial_message": {
+                    "type": "string",
+                    "description": "Optional first message to deliver. It is prefixed with [来自项目组长] and starts a turn immediately; delivery is asynchronous."
+                }
+            }
+        })
+    }
+
+    async fn call(&self, args: Value) -> ToolResult {
+        let parsed: CreateThreadArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
+        };
+        let title = parsed
+            .title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let initial_message = parsed
+            .initial_message
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self.inner
+            .run(LeadActionKind::CreateThread {
+                title,
+                initial_message,
+            })
+            .await
+    }
+
+    fn metadata(&self) -> ToolMetadata {
+        OrchestrationTool::metadata()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CloseThreadArgs {
+    thread_id: String,
+}
+
+/// `lead_close_thread`:释放一个普通会话的运行态,**保留**它的磁盘历史。
+///
+/// 这是回收资源而非销毁:`lead_delete_thread` 才是破坏性的。关闭对冷会话幂等。
+pub struct LeadCloseThreadTool {
+    inner: OrchestrationTool,
+}
+
+impl LeadCloseThreadTool {
+    pub fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inner: OrchestrationTool::new(inbox, project_key, from_lead_thread_id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for LeadCloseThreadTool {
+    fn name(&self) -> &str {
+        "lead_close_thread"
+    }
+
+    fn description(&self) -> &str {
+        "关闭本项目一个普通会话的运行态以释放资源，历史与元数据保留、之后可再次打开。不销毁任何内容。"
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "The id of the same-project normal conversation to close."
+                }
+            },
+            "required": ["thread_id"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> ToolResult {
+        let parsed: CloseThreadArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
+        };
+        let thread_id = parsed.thread_id.trim().to_string();
+        if thread_id.is_empty() {
+            return ToolResult::error("thread_id must not be empty");
+        }
+        self.inner
+            .run(LeadActionKind::CloseThread { thread_id })
+            .await
+    }
+
+    fn metadata(&self) -> ToolMetadata {
+        OrchestrationTool::metadata()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteThreadArgs {
+    thread_id: String,
+}
+
+/// `lead_delete_thread`:删除本项目的普通会话,连同它的磁盘历史。
+///
+/// 与 `lead_close_thread` 的边界:`lead_close_thread` 只释放运行态、保留历史;
+/// 本工具是**破坏性**的,仅用于会话已完成且不再需要的情况。看板卡片与组长自身
+/// 不是合法目标(校验在主循环侧,工具不自行判定)。
+pub struct LeadDeleteThreadTool {
+    inner: OrchestrationTool,
+}
+
+impl LeadDeleteThreadTool {
+    pub fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inner: OrchestrationTool::new(inbox, project_key, from_lead_thread_id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for LeadDeleteThreadTool {
+    fn name(&self) -> &str {
+        "lead_delete_thread"
+    }
+
+    fn description(&self) -> &str {
+        "删除本项目的一个普通会话及其历史。不可恢复；只用于已经收尾、确定不再需要的会话，不适用于看板卡片。"
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "The id of the same-project normal conversation to delete permanently."
+                }
+            },
+            "required": ["thread_id"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> ToolResult {
+        let parsed: DeleteThreadArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
+        };
+        let thread_id = parsed.thread_id.trim().to_string();
+        if thread_id.is_empty() {
+            return ToolResult::error("thread_id must not be empty");
+        }
+        self.inner
+            .run(LeadActionKind::DeleteThread { thread_id })
+            .await
+    }
+
+    fn metadata(&self) -> ToolMetadata {
+        OrchestrationTool::metadata()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SendMessageArgs {
+    thread_id: String,
+    message: String,
+}
+
+/// `lead_send_message`:向本项目的一个普通会话投一条消息并立刻开跑。
+///
+/// 这是组长「主动推进」的入口。投递是异步的:函数返回时消息已入队,不等待对方
+/// 那一轮结束。连续自动交互上限由主循环侧的熔断器把关,触顶时返回明确错误文案。
+pub struct LeadSendMessageTool {
+    inner: OrchestrationTool,
+}
+
+impl LeadSendMessageTool {
+    pub fn new(inbox: LeadActionInbox, project_key: String, from_lead_thread_id: String) -> Self {
+        Self {
+            inner: OrchestrationTool::new(inbox, project_key, from_lead_thread_id),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for LeadSendMessageTool {
+    fn name(&self) -> &str {
+        "lead_send_message"
+    }
+
+    fn description(&self) -> &str {
+        "向本项目的一个普通会话发送一条消息并立即开始它的一轮工作，不等待完成。消息会带「[来自项目组长]」前缀。"
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "The id of the same-project normal conversation to message."
+                },
+                "message": {
+                    "type": "string",
+                    "description": "What to tell that conversation. Be specific and self-contained."
+                }
+            },
+            "required": ["thread_id", "message"]
+        })
+    }
+
+    async fn call(&self, args: Value) -> ToolResult {
+        let parsed: SendMessageArgs = match serde_json::from_value(args) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
+        };
+        let thread_id = parsed.thread_id.trim().to_string();
+        if thread_id.is_empty() {
+            return ToolResult::error("thread_id must not be empty");
+        }
+        let message = parsed.message.trim().to_string();
+        if message.is_empty() {
+            return ToolResult::error("message must not be empty");
+        }
+        self.inner
+            .run(LeadActionKind::SendMessage { thread_id, message })
+            .await
+    }
+
+    fn metadata(&self) -> ToolMetadata {
+        OrchestrationTool::metadata()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 投递带着发送方身份抵达,且主循环回执成功后工具返回成功文案。
+    /// 主循环用 mpsc 接收端模拟:收一条请求、验身份、回 `Ok`。
     #[tokio::test]
     async fn delivering_reaches_a_subscriber_with_the_sender_identity() {
         let inbox = LeadInbox::new();
-        let mut rx = inbox.subscribe();
+        let mut rx = inbox.take_receiver().expect("receiver handed out once");
+        let handle = tokio::spawn(async move {
+            let envelope = rx.recv().await.expect("one envelope");
+            assert_eq!(envelope.project_key, "proj-A");
+            assert_eq!(envelope.from_thread_id, "thread-1");
+            assert_eq!(envelope.message, "需要你裁决 X", "文本必须 trim");
+            envelope
+                .reply
+                .expect("ask_lead must request a receipt")
+                .send(Ok(()))
+                .expect("receipt receiver alive");
+        });
         let tool = AskLeadTool::new(inbox.clone(), "proj-A".into(), "thread-1".into());
 
         let result = tool.call(json!({"message": "  需要你裁决 X  "})).await;
 
-        let envelope = rx.try_recv().expect("envelope must be delivered");
-        assert_eq!(envelope.project_key, "proj-A");
-        assert_eq!(envelope.from_thread_id, "thread-1");
-        assert_eq!(envelope.message, "需要你裁决 X", "文本必须 trim");
         assert!(
             format!("{result:?}").contains("已投递") || format!("{result:?}").contains("delivered")
         );
+        handle.await.expect("fake main loop must not panic");
     }
 
     #[tokio::test]
     async fn an_empty_message_is_rejected_and_delivers_nothing() {
         let inbox = LeadInbox::new();
-        let mut rx = inbox.subscribe();
+        let mut rx = inbox.take_receiver().expect("receiver");
         let tool = AskLeadTool::new(inbox.clone(), "proj-A".into(), "thread-1".into());
 
         let result = tool.call(json!({"message": "   "})).await;
@@ -315,15 +804,116 @@ mod tests {
         assert!(!format!("{result:?}").contains("已投递"));
     }
 
-    /// 没有订阅者时投递不得报错:组长可能尚未被拉起,消息先落邮箱。
+    /// 主循环回执 `Err`(开关关闭 / 熔断 / 组长队列满)必须变成工具错误,
+    /// 不能吞成功——这正是换回执通道要换来的可观测性。
     #[tokio::test]
-    async fn delivering_with_no_subscriber_is_not_an_error() {
+    async fn a_rejected_receipt_surfaces_as_a_tool_error() {
         let inbox = LeadInbox::new();
+        let mut rx = inbox.take_receiver().expect("receiver");
+        let handle = tokio::spawn(async move {
+            let envelope = rx.recv().await.expect("one envelope");
+            envelope
+                .reply
+                .expect("receipt")
+                .send(Err("组长自动交互已达上限".to_string()))
+                .expect("receipt receiver alive");
+        });
+        let tool = AskLeadTool::new(inbox.clone(), "proj-A".into(), "thread-1".into());
+
+        let result = tool.call(json!({"message": "hi"})).await;
+
+        let debug = format!("{result:?}");
+        assert!(debug.contains("组长自动交互已达上限"), "got {debug}");
+        assert!(!debug.contains("已投递"), "被拒绝的投递不得报告成功");
+        handle.await.expect("fake main loop must not panic");
+    }
+
+    /// 没有接收端时投递报错:组长信箱未连接是明确失败,不是静默丢弃。
+    #[tokio::test]
+    async fn delivering_with_no_receiver_is_an_error() {
+        let inbox = LeadInbox::new();
+        drop(inbox.take_receiver());
         let tool = AskLeadTool::new(inbox.clone(), "proj-A".into(), "thread-1".into());
         let result = tool.call(json!({"message": "hi"})).await;
-        assert!(
-            format!("{result:?}").contains("已投递") || format!("{result:?}").contains("delivered")
-        );
+        let debug = format!("{result:?}");
+        assert!(!debug.contains("已投递"), "got {debug}");
+        assert!(debug.contains("未连接"), "got {debug}");
+    }
+
+    /// 接收端在但无人兑现回执 ⇒ `deliver_with_receipt` 在短超时后返回错误。
+    #[tokio::test]
+    async fn an_unanswered_receipt_times_out() {
+        let inbox = LeadInbox::new();
+        let _rx = inbox.take_receiver().expect("receiver");
+        let err = inbox
+            .deliver_with_receipt(
+                "proj-A".into(),
+                "thread-1".into(),
+                "hi".into(),
+                std::time::Duration::from_millis(20),
+            )
+            .await
+            .expect_err("unanswered receipt must time out");
+        assert!(err.contains("超时"), "got {err}");
+    }
+
+    /// 组长动作信箱的往返与错误语义:正常收到主循环回复;接收端 drop 后立即
+    /// 返回明确错误(不等满超时);超时返回超时错误。
+    #[tokio::test]
+    async fn lead_action_inbox_round_trip_and_closed_error() {
+        let inbox = LeadActionInbox::new();
+        let mut rx = inbox
+            .take_receiver()
+            .expect("the receiver is handed out once");
+        // 模拟主循环:取走请求并回执。与真实主循环同一形状(收到即回包)。
+        let handle = tokio::spawn(async move {
+            let req = rx.recv().await.expect("one request");
+            assert_eq!(req.project_key, "proj-A");
+            assert_eq!(req.from_lead_thread_id, "lead-1");
+            let _ = req.reply.send(Ok("handled".to_string()));
+        });
+        let reply = inbox
+            .send_and_wait(
+                "proj-A".into(),
+                "lead-1".into(),
+                LeadActionKind::CloseThread {
+                    thread_id: "t1".into(),
+                },
+            )
+            .await;
+        assert_eq!(reply.as_deref(), Ok("handled"));
+        handle.await.expect("the fake main loop must not panic");
+
+        // 接收端 drop ⇒ `try_send` 立即报 Closed,不进入超时等待。
+        let closed = LeadActionInbox::new();
+        drop(closed.take_receiver());
+        let err = closed
+            .send_and_wait(
+                "proj-A".into(),
+                "lead-1".into(),
+                LeadActionKind::CloseThread {
+                    thread_id: "t1".into(),
+                },
+            )
+            .await
+            .expect_err("a closed inbox must fail, not hang");
+        assert!(err.contains("通道未连接"), "got {err}");
+
+        // 接收端在但无人兑现回执 ⇒ 短超时后返回超时错误。
+        let hanging = LeadActionInbox::new();
+        let _rx = hanging.take_receiver().expect("receiver");
+        let err = hanging
+            .send_and_wait_with_timeout(
+                "proj-A".into(),
+                "lead-1".into(),
+                LeadActionKind::CloseThread {
+                    thread_id: "t1".into(),
+                },
+                std::time::Duration::from_millis(20),
+            )
+            .await
+            .expect_err("an unanswered request must time out");
+        assert!(err.contains("超时"), "got {err}");
     }
 
     /// 工具必须声明为只读(它不改工作区),否则沙箱读数会误导权限层。
@@ -353,6 +943,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: Some(LEAD_ROLE.into()),

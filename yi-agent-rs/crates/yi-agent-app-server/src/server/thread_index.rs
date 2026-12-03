@@ -279,6 +279,8 @@ pub(crate) fn attach_delegation(
     // 空集（或残留值）。
     extra_roots: Vec<PathBuf>,
     lead_inbox: &crate::lead::LeadInbox,
+    // 组长动作信箱。转交 `build_runtime_tooling`,使组长会话拿到四个编排工具。
+    lead_action_inbox: &crate::lead::LeadActionInbox,
     // 本会话的起点 sha(默认 diff 基准)。**由调用方给出,不在本函数里读盘**:
     // `thread/start` 走到这里时 meta 尚未落盘(`start_thread_core` 先 attach 再
     // `create`),在这里读只会永远读到 `None`,工具就落不到会话起点上。调用方
@@ -356,6 +358,7 @@ pub(crate) fn attach_delegation(
         // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
         crate::thread_store::ThreadStore::new(Path::new(cwd)).project_key(),
         lead_inbox.clone(),
+        lead_action_inbox.clone(),
         workspaces,
         anchor_sha,
         lead_gate,
@@ -717,6 +720,11 @@ pub(crate) fn thread_summary_json_with_status(
     if crate::thread_store::is_lead_meta(m) {
         value["role"] = json!("lead");
     }
+    // 头像同理：只在**已设置**时下发。普通会话多一个 `"avatar": null` 会让旧
+    // 客户端的字节比对与快照测试失效，而我们只需要一个新值。
+    if let Some(avatar) = m.avatar.as_deref() {
+        value["avatar"] = json!(avatar);
+    }
     value
 }
 /// wire 上的决定标签,与 `parse_client_decision` 接受的取值互逆。
@@ -969,6 +977,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: None,

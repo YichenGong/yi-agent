@@ -7317,6 +7317,54 @@ describe("App lead entry reachability", () => {
   });
 });
 
+describe("App lead avatar", () => {
+  it("updates the lead avatar in place from thread/avatarChanged without re-listing", async () => {
+    state.leadCwds = ["/w"];
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("组长")).toBeTruthy());
+    const trigger = screen.getByRole("button", { name: "更换组长头像" });
+    expect(trigger.textContent).toContain("🧭");
+
+    const listAllCount = () =>
+      clients[0].requests.filter((r) => r.method === "thread/listAll").length;
+    const before = listAllCount();
+
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({
+          method: "thread/avatarChanged",
+          params: { thread_id: "lead-/w", avatar: "🦊" },
+        });
+      }
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "更换组长头像" }).textContent).toContain("🦊"),
+    );
+    // 就地更新，不额外重拉整份列表。
+    expect(listAllCount()).toBe(before);
+  });
+
+  it("rolls back the optimistic avatar when thread/setAvatar fails", async () => {
+    state.leadCwds = ["/w"];
+    state.rejectCode = { "thread/setAvatar": -32000 };
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("组长")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "更换组长头像" }));
+    fireEvent.click(screen.getByRole("button", { name: "🦊" }));
+
+    // 乐观更新应发出请求；失败后回滚到默认 🧭（不是停在 🦊）。
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/setAvatar")).toBe(true),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "更换组长头像" }).textContent).toContain("🧭"),
+    );
+    expect(screen.getByRole("button", { name: "更换组长头像" }).textContent).not.toContain("🦊");
+  });
+});
+
 describe("拖入路径", () => {
   it("drop 落在输入卡片上时把路径写进当前会话草稿", async () => {
     render(<App />);

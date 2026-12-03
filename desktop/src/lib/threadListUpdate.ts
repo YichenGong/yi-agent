@@ -62,3 +62,35 @@ export function applyTagChange(
     pinned: pinned.some((t) => t.thread_id === threadId) ? pinned.map(retag) : pinned,
   };
 }
+
+/**
+ * 把一条 thread 的头像改写进分组与置顶两份列表（`null` = 恢复默认 ⇒ 清掉字段）。
+ *
+ * 清除时写 `undefined`（而非 `null`）与后端「只在 Some 时下发」的口径一致：列表
+ * 里「未设置」就是没有这个键，`LeadAvatar` 对两者同样回落默认 🧭，但保持形状一致
+ * 让快照与深比较不会因为一次清除而多出一个 `avatar: null`。
+ */
+export function applyAvatarChange(
+  groups: WorkspaceGroup[],
+  pinned: ThreadSummary[],
+  threadId: string,
+  avatar: string | null,
+): { groups: WorkspaceGroup[]; pinned: ThreadSummary[] } {
+  const hit =
+    groups.some((g) => g.threads.some((t) => t.thread_id === threadId)) ||
+    pinned.some((t) => t.thread_id === threadId);
+  if (!hit) return { groups, pinned };
+
+  const next: string | undefined = avatar ?? undefined;
+  const rerender = (t: ThreadSummary): ThreadSummary =>
+    t.thread_id === threadId ? { ...t, avatar: next } : t;
+
+  return {
+    groups: groups.map((g) =>
+      g.threads.some((t) => t.thread_id === threadId)
+        ? { ...g, threads: g.threads.map(rerender) }
+        : g,
+    ),
+    pinned: pinned.some((t) => t.thread_id === threadId) ? pinned.map(rerender) : pinned,
+  };
+}

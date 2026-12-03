@@ -43,6 +43,7 @@ fn meta(id: &str, cwd: &std::path::Path) -> crate::thread_store::ThreadMeta {
         model_ref: None,
         reasoning_effort: Some("high".into()),
         tag: None,
+        avatar: None,
         preserve_thinking: true,
         extra_roots: Vec::new(),
         role: None,

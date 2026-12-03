@@ -606,6 +606,10 @@ pub(crate) struct Harness {
     /// 被删除，后续 `thread/start` 就写不进去。`None` 表示调用方自带 workdir。
     pub(crate) _fallback_workdir: Option<tempfile::TempDir>,
     pub(crate) lead_inbox: crate::lead::LeadInbox,
+    /// 组长动作信箱。与宿主**共享**同一实例（`clone` 共用同一个 `mpsc` sender）：
+    /// 测试经 `send_and_wait` 投递的动作必须被主循环收到，自造第二份会投进没人
+    /// 听的通道。
+    pub(crate) lead_action_inbox: crate::lead::LeadActionInbox,
     pub(crate) view_frames: crate::server::ViewFrames,
     pub(crate) thread_roots: crate::server::ThreadRoots,
     /// 项目运行时登记表，与宿主共享同一实例（同一手法：`view_frames`）。
@@ -1331,6 +1335,8 @@ impl Harness {
         let models_dir = tempfile::TempDir::new().unwrap();
         // 组长信箱:先造一份,clone 进 `serve`,原件留在 `Harness` 上。
         let lead_inbox = crate::lead::LeadInbox::new();
+        // 组长动作信箱:同一手法,与主循环共享。
+        let lead_action_inbox = crate::lead::LeadActionInbox::new();
         // 视图帧表:与主循环共享同一 `Arc`(注入进 `RuntimeAttachments`)。测试据此
         // 直接注入帧,断言 `thread/view/read` 读的是同一张表。
         let view_frames: crate::server::ViewFrames =
@@ -1400,6 +1406,7 @@ impl Harness {
                 // sender):测试经 `lead_inbox` 直接投递的消息必须被主循环
                 // 收到,自造第二份会投进没人听的通道。
                 lead_inbox: lead_inbox.clone(),
+                lead_action_inbox: lead_action_inbox.clone(),
             },
             build,
             scope,
@@ -1416,6 +1423,7 @@ impl Harness {
             pairing,
             hub,
             lead_inbox,
+            lead_action_inbox,
             view_frames,
             thread_roots,
             runtimes,
@@ -1450,19 +1458,37 @@ impl Harness {
         self.client_w.flush().await.unwrap();
     }
 
-    pub(crate) fn deliver_lead_message_for_test(
+    /// 投一条消息给组长并等主循环回执,返回回执本身。
+    ///
+    /// 既然主循环现在对门控 / 熔断 / 队列满都回 `Err`,测试必须能看见那个 `Err`
+    /// (而不是像旧的 `broadcast` 那样静默成功)。等回执的另一层好处是它同时构成
+    /// 「主循环已处理」的栅栏,不需要再拿一次同步 RPC 当屏障。
+    pub(crate) async fn deliver_lead_message_for_test(
+        h: &Harness,
+        workdir: &std::path::Path,
+        from_thread_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        h.lead_inbox
+            .deliver_with_receipt(
+                crate::thread_store::ThreadStore::new(workdir).project_key(),
+                from_thread_id.to_string(),
+                text.to_string(),
+                crate::lead::LEAD_ACTION_TIMEOUT,
+            )
+            .await
+    }
+
+    /// 同上,但要求成功(既有用例的语义:这一步本来就不该被拒)。
+    pub(crate) async fn deliver_lead_message_ok_for_test(
         h: &Harness,
         workdir: &std::path::Path,
         from_thread_id: &str,
         text: &str,
     ) {
-        h.lead_inbox
-            .deliver(crate::lead::LeadEnvelope {
-                project_key: crate::thread_store::ThreadStore::new(workdir).project_key(),
-                from_thread_id: from_thread_id.to_string(),
-                message: text.to_string(),
-            })
-            .expect("deliver");
+        Harness::deliver_lead_message_for_test(h, workdir, from_thread_id, text)
+            .await
+            .expect("lead delivery must be accepted");
     }
 
     pub(crate) async fn read_value(&mut self) -> serde_json::Value {
@@ -2133,6 +2159,7 @@ fn write_meta(
         reasoning_effort: None,
         tag: None,
         preserve_thinking: true,
+        avatar: None,
         content_epoch: 0,
         last_item_id: None,
         anchor_sha: None,
@@ -2166,6 +2193,7 @@ fn write_lead_meta(dir: &Path, id: &str) {
         reasoning_effort: None,
         tag: None,
         preserve_thinking: true,
+        avatar: None,
         content_epoch: 0,
         last_item_id: None,
         extra_roots: Vec::new(),
@@ -2235,13 +2263,15 @@ async fn isolated_harness() -> (Harness, tempfile::TempDir) {
     (Harness::with_cfg(cfg).await, dir)
 }
 
-fn tooling_names_for(
+/// 与 [`tooling_names_for`] 同一装配,但返回整张注册表——需要断元数据
+/// (`requires_confirmation` / `read_only` / `source`)的用例用这个。
+fn tooling_registry_for(
     repo: &std::path::Path,
     runtime: &std::path::Path,
     thread_id: &str,
     project_key: String,
     lead_agent_enabled: Option<bool>,
-) -> Vec<String> {
+) -> Arc<yi_agent_core::ToolRegistry> {
     let mut cfg = test_config();
     cfg.workdir = repo.to_path_buf();
     let attached = Arc::new(
@@ -2270,6 +2300,7 @@ fn tooling_names_for(
         Vec::new(),
         project_key,
         crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
         // 这些用例钉的是工具注册表，不涉 git diff 起点。
         None,
@@ -2278,7 +2309,16 @@ fn tooling_names_for(
     )
     .expect("tooling")
     .registry
-    .names()
+}
+
+fn tooling_names_for(
+    repo: &std::path::Path,
+    runtime: &std::path::Path,
+    thread_id: &str,
+    project_key: String,
+    lead_agent_enabled: Option<bool>,
+) -> Vec<String> {
+    tooling_registry_for(repo, runtime, thread_id, project_key, lead_agent_enabled).names()
 }
 
 async fn isolated_lead_harness() -> (Harness, tempfile::TempDir) {
@@ -2979,6 +3019,7 @@ impl MergedHarness {
                 watchman_home: PathBuf::new(),
                 // 测试注入:同上,不拉起真实 daemon。
                 lead_inbox: crate::lead::LeadInbox::new(),
+                lead_action_inbox: crate::lead::LeadActionInbox::new(),
             },
             build_test_agent,
             Scope::Admin,

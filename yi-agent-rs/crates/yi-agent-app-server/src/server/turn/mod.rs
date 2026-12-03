@@ -28,8 +28,9 @@ pub(crate) use start::start_thread_core;
 pub(crate) use command::{apply_session, apply_session_command};
 pub(crate) use persist::{build_partial, checkpoint, persist_and_finish_turn};
 pub(crate) use replay::{
-    REPLAY_CHUNK_BYTES, REPLAY_CHUNK_MAX_ITEMS, chunk_items_for_replay, finished_event,
-    interrupt_and_wait_for_persist, linked_extra_roots, route_client_response,
+    PersistWait, REPLAY_CHUNK_BYTES, REPLAY_CHUNK_MAX_ITEMS, chunk_items_for_replay,
+    finished_event, interrupt_and_wait_for_persist, interrupt_and_wait_for_persist_within,
+    linked_extra_roots, route_client_response,
 };
 pub(crate) use title::generate_title_for_first_input;
 

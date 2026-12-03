@@ -94,6 +94,24 @@ impl Drop for PausedWriter {
     }
 }
 
+/// 等待落盘的结果。
+///
+/// 单独区分**超时**与**失败**，是因为两个调用方要的处理不同：
+/// - `thread/delete` 必须拒绝变更（超时也算失败，会话保留）；
+/// - `lead_close_thread` 只释放运行态、不销毁历史，超时后可以记 warn 继续释放，
+///   否则组长关会话会被一次卡住的落盘拖成硬错误。
+///
+/// 把超时从 `Err` 里分出来，是为了让后者能实现自己的策略，而不是靠再套一层
+/// `timeout` 去猜——内层已经自带 5 秒上限，外层再包一层永远不会先到期。
+pub(crate) enum PersistWait {
+    /// 已暂停写入，可以安全改动存储。
+    Settled(Option<PausedWriter>),
+    /// 超时仍未落盘；会话保持原样。
+    TimedOut,
+    /// 通道关闭 / 写入器无响应等真实失败，带用户可读文案。
+    Failed(String),
+}
+
 /// Interrupt, settle matching execution, then pause the writer at its idle boundary.
 /// Timeouts, closed channels and unsaved content refuse mutation, retaining the session.
 pub(crate) async fn interrupt_and_wait_for_persist(
@@ -101,8 +119,31 @@ pub(crate) async fn interrupt_and_wait_for_persist(
     turn_rx: &mut mpsc::Receiver<TurnEvent>,
     thread_id: &str,
 ) -> Result<Option<PausedWriter>, String> {
+    match interrupt_and_wait_for_persist_within(
+        threads,
+        turn_rx,
+        thread_id,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    {
+        PersistWait::Settled(paused) => Ok(paused),
+        PersistWait::TimedOut => {
+            Err("timed out waiting for safe persistence; session retained, retry later".to_string())
+        }
+        PersistWait::Failed(error) => Err(error),
+    }
+}
+
+/// [`interrupt_and_wait_for_persist`] 的可调超时版本，把「超时」与「失败」分开上报。
+pub(crate) async fn interrupt_and_wait_for_persist_within(
+    threads: &mut HashMap<String, ThreadSession>,
+    turn_rx: &mut mpsc::Receiver<TurnEvent>,
+    thread_id: &str,
+    limit: std::time::Duration,
+) -> PersistWait {
     if !threads.contains_key(thread_id) {
-        return Ok(None);
+        return PersistWait::Settled(None);
     }
     let barrier = async {
         if let Some(tid) = threads
@@ -140,13 +181,13 @@ pub(crate) async fn interrupt_and_wait_for_persist(
         let control = answer
             .await
             .map_err(|_| "writer did not acknowledge pause; retry later".to_string())??;
-        Ok(Some(PausedWriter(Some(control))))
+        Ok::<_, String>(Some(PausedWriter(Some(control))))
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), barrier)
-        .await
-        .map_err(|_| {
-            "timed out waiting for safe persistence; session retained, retry later".to_string()
-        })?
+    match tokio::time::timeout(limit, barrier).await {
+        Ok(Ok(paused)) => PersistWait::Settled(paused),
+        Ok(Err(error)) => PersistWait::Failed(error),
+        Err(_) => PersistWait::TimedOut,
+    }
 }
 /// 解析某主根当前关联的附属根：取索引里的记录，丢掉已不存在的目录。
 ///

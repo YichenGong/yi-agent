@@ -71,6 +71,8 @@ pub(crate) async fn start_thread_core(
     driver_ref: Option<&str>,
     // 进程的组长信箱:转交 `attach_delegation`,使本会话的 `ask_lead` 能投递。
     lead_inbox: &crate::lead::LeadInbox,
+    // 组长动作信箱:转交 `attach_delegation`,使组长会话拿到四个编排工具。
+    lead_action_inbox: &crate::lead::LeadActionInbox,
     // 组长开关的判定函数。由调用方从实例状态取好后传入（见 `lead_gate` 的模块
     // 文档：不在这里读全局量，那在并行测试里会互相污染）。装配这一刻现调一次，
     // 于是新会话与 `thread/resume` 立即按当前值生效（spec §4.5）。
@@ -120,6 +122,7 @@ pub(crate) async fn start_thread_core(
         // 否则「meta 说有一根、实际工具集里没有」这类不一致无从察觉。
         extra_roots.clone(),
         lead_inbox,
+        lead_action_inbox,
         // 新建路径：起点就是刚刚取的 HEAD。
         anchor_sha.clone(),
         lead_gate,
@@ -171,6 +174,7 @@ pub(crate) async fn start_thread_core(
         model_ref: model_ref.clone(),
         reasoning_effort: None,
         tag: None,
+        avatar: None,
         // 新会话默认开启跨轮保留(与 `ThreadMeta` 的缺省语义一致)。
         preserve_thinking: true,
         // 从索引快照下来的关联根：运行期不变（后续改索引不追改本会话）。

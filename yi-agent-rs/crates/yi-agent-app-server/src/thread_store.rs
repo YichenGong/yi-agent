@@ -46,6 +46,47 @@ pub fn is_valid_tag(id: &str) -> bool {
     TAG_IDS.contains(&id)
 }
 
+/// 头像的字节上限。ZWJ 组合（`👨‍💻` 11 字节）与国旗（8 字节）都在内；16 字节
+/// 足以容纳常见「单字形簇」emoji，同时挡住滥用长串。
+pub const AVATAR_MAX_BYTES: usize = 16;
+/// 头像的 Unicode 标量上限。单字形簇内可能由多个码位拼成（家庭 ZWJ、肤色），
+/// 8 个足够，且能挡掉未合并的长句。扩展字形簇计数才是「是不是一个 emoji」的
+/// 主判据（见 [`normalize_avatar`]）。
+pub const AVATAR_MAX_SCALARS: usize = 8;
+
+/// 校验并规范化用户提交的头像。
+///
+/// - `None` 或 trim 后为空串 ⇒ `Ok(None)`（恢复默认头像）。
+/// - 非空（取 trim 后的值）必须：无控制字符、`<= AVATAR_MAX_BYTES` 字节、
+///   恰好 1 个扩展字形簇、`<= AVATAR_MAX_SCALARS` 个标量，否则返回 `Err`。
+///
+/// 用**扩展字形簇**而非「字符数」判定，是为了正确接受 ZWJ/肤色组合 emoji——
+/// `chars().count()` 会把 `👨‍💻` 数成 3，从而误拒一个完全合法的单 emoji。
+pub fn normalize_avatar(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || "avatar must be a single emoji or character (<= 16 bytes)".to_string();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(invalid());
+    }
+    if trimmed.len() > AVATAR_MAX_BYTES {
+        return Err(invalid());
+    }
+    use unicode_segmentation::UnicodeSegmentation;
+    if trimmed.graphemes(true).count() != 1 {
+        return Err(invalid());
+    }
+    if trimmed.chars().count() > AVATAR_MAX_SCALARS {
+        return Err(invalid());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// thread 元数据(`.meta.json` 的内容)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadMeta {
@@ -88,6 +129,12 @@ pub struct ThreadMeta {
     /// 旧 meta 缺字段时默认 `None`（零迁移）。
     #[serde(default)]
     pub tag: Option<String>,
+    /// 组长（或任意会话）的自定义 emoji 头像。`None` = 未设置（前端渲染默认 🧭）。
+    ///
+    /// 只在设置后才序列化（`skip_serializing_if`），旧 meta 缺字段读成 `None`，
+    /// 零迁移。写入路径只经 [`ThreadStore::set_avatar`]，由它保证单字形簇/字节上限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// 是否跨轮保留思考块（Anthropic thinking / Responses encrypted_content 等）。
     ///
     /// `true`（默认）= 历史轮的推理凭证原样回传与落盘；`false` = 请求前剥离历史轮、
@@ -709,6 +756,7 @@ impl ThreadStore {
             model_ref: loaded.meta.model_ref.clone(),
             reasoning_effort: loaded.meta.reasoning_effort.clone(),
             tag: None,
+            avatar: None,
             preserve_thinking: loaded.meta.preserve_thinking,
             // 历史提到的文件可能在这些根里，不继承则 fork 后工具访问不到。
             // 已消失的目录要滤掉，否则 fork 出来的会话一启动就报错。
@@ -1573,6 +1621,20 @@ impl ThreadStore {
             .is_some())
     }
 
+    /// 写入会话的自定义 emoji 头像（`None` = 恢复默认）。
+    ///
+    /// 与 [`Self::set_tag`] 同构：有意**不**刷新 `updated_at`——换头像是用户视图
+    /// 标记而非会话活动，不应把会话顶到「最近更新」最前面。
+    ///
+    /// 调用方应先经 [`normalize_avatar`] 校验；这里只负责落盘。传入 `Some("")`
+    /// 这类未规范化值会被原样存下，故 RPC 层务必先 `normalize_avatar`。
+    /// 返回 false 表示 thread 不存在或 meta 不可读。
+    pub fn set_avatar(&self, id: &str, avatar: Option<&str>) -> io::Result<bool> {
+        Ok(self
+            .update_meta(id, |meta| meta.avatar = avatar.map(str::to_string))?
+            .is_some())
+    }
+
     /// 推进共享已读水位到「此刻」，返回 `(last_read_at, last_completed_at)`。
     ///
     /// 单调：取 `max(旧值, now)`，故重复调用、乱序调用、系统时钟回拨都不会让
@@ -2296,6 +2358,7 @@ fn rebuild_meta(id: &str, log: &Path, messages: &[Message]) -> ThreadMeta {
         model_ref: None,
         reasoning_effort: None,
         tag: None,
+        avatar: None,
         // 缺 meta 时从日志重建:无从得知曾经的开关,按默认「保留」解释。
         preserve_thinking: true,
         extra_roots: Vec::new(),
@@ -2508,6 +2571,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: None,
@@ -3777,6 +3841,64 @@ mod tests {
     }
 
     #[test]
+    fn normalize_avatar_accepts_single_emoji_and_rejects_the_rest() {
+        // 合法：单个 emoji / ZWJ 组合 / 普通单字符；trim 后非空即可。
+        for ok in ["🦊", "🧭", "👨‍💻", "A", " 🦊 "] {
+            let got = normalize_avatar(Some(ok)).unwrap();
+            assert!(got.is_some(), "{ok:?} 应被接受");
+        }
+        assert_eq!(
+            normalize_avatar(Some(" 🦊 ")).unwrap().as_deref(),
+            Some("🦊"),
+            "必须取 trim 后的值"
+        );
+
+        // 恢复默认：None 或 trim 后为空。
+        for empty in [None, Some(""), Some("   "), Some("\t")] {
+            assert_eq!(normalize_avatar(empty).unwrap(), None, "{empty:?} 应清空");
+        }
+
+        // 非法：两个字形簇、普通多字长句、控制字符、超出 16 字节。
+        for bad in [
+            "🦊🐶",
+            "hello",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\u{7}b",
+            "👨‍👩‍👧‍👦",                // 家庭 ZWJ：25 字节，超上限
+            "abcdefghijklmnopq", // 17 字节
+        ] {
+            assert!(normalize_avatar(Some(bad)).is_err(), "{bad:?} 必须被拒绝");
+        }
+    }
+
+    #[test]
+    fn set_avatar_persists_clears_and_validates() {
+        let (_d, s) = store();
+        let mut m = meta("thread-a");
+        m.updated_at = 7;
+        s.create(&m).unwrap();
+
+        // 合法写入后 read_meta 读回；不刷新 updated_at（与 set_tag 同理）。
+        assert!(s.set_avatar("thread-a", Some("🦊")).unwrap());
+        let got = s.read_meta("thread-a").unwrap().unwrap();
+        assert_eq!(got.avatar.as_deref(), Some("🦊"));
+        assert_eq!(got.updated_at, 7, "换头像不得刷新 updated_at");
+
+        // 传 None 清空。
+        assert!(s.set_avatar("thread-a", None).unwrap());
+        assert_eq!(
+            s.read_meta("thread-a").unwrap().unwrap().avatar,
+            None,
+            "None 必须清空头像"
+        );
+
+        // 不存在的 thread 返回 Ok(false)。
+        assert!(!s.set_avatar("nope", Some("🦊")).unwrap());
+    }
+
+    #[test]
     fn legacy_meta_without_tag_deserializes_to_none() {
         // 严格解析：直接对 **类型** `ThreadMeta` 断言，**绕过** `load()`。
         //
@@ -4432,6 +4554,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: None,
@@ -4830,6 +4953,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: None,
@@ -4885,6 +5009,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: None,
@@ -4965,6 +5090,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: None,
@@ -5095,6 +5221,7 @@ mod tests {
             model_ref: None,
             reasoning_effort: None,
             tag: None,
+            avatar: None,
             preserve_thinking: true,
             extra_roots: Vec::new(),
             role: Some(LEAD_ROLE.to_string()),
@@ -5179,6 +5306,7 @@ mod tests {
                     model_ref: None,
                     reasoning_effort: None,
                     tag: None,
+                    avatar: None,
                     preserve_thinking: true,
                     extra_roots: Vec::new(),
                     role: Some(LEAD_ROLE.to_string()),

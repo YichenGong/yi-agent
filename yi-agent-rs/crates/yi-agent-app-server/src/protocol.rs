@@ -472,6 +472,20 @@ pub enum Notification {
         thread_id: String,
         tag: Option<String>,
     },
+    /// 该会话的自定义头像已变（`thread/setAvatar`）。
+    ///
+    /// 与 `thread/tagChanged` 同族：直接携带权威值（`None` = 恢复默认），客户端
+    /// 就地落笔，不必重拉 `thread/listAll`。`thread_key()` 按会话路由。
+    ///
+    /// **投递层级是 `Content`（spec §5.1）**，不是 `List`：侧栏是内容层订阅者，
+    /// 自己的会话行必然在窗口内；把它拔到 `List` 会让未订阅该会话的远端也收一帧
+    /// 用不上的头像变更。`thread_key()` 与 `TagChanged` 保持一致（`Some`），故只
+    /// 发给关心这条会话的连接。
+    #[serde(rename = "thread/avatarChanged")]
+    AvatarChanged {
+        thread_id: String,
+        avatar: Option<String>,
+    },
     /// 某 workspace 的会话分组已变（`thread/group/*`）。
     ///
     /// 与 `thread/tagChanged` **不同族**：分组属于一个目录而不是某条会话，故
@@ -713,6 +727,7 @@ impl Notification {
             | Notification::PreserveThinkingChanged { thread_id, .. }
             | Notification::TitleChanged { thread_id, .. }
             | Notification::TagChanged { thread_id, .. }
+            | Notification::AvatarChanged { thread_id, .. }
             | Notification::Notice { thread_id, .. }
             | Notification::ReasoningDelta { thread_id, .. }
             | Notification::ItemStarted { thread_id, .. }
@@ -775,6 +790,7 @@ impl Notification {
             | Notification::PreserveThinkingChanged { .. }
             | Notification::TitleChanged { .. }
             | Notification::TagChanged { .. }
+            | Notification::AvatarChanged { .. }
             | Notification::GroupsChanged { .. }
             | Notification::ListChanged {}
             | Notification::ReadStateChanged { .. }
@@ -1788,6 +1804,39 @@ mod tests {
         assert_eq!(v["params"], serde_json::json!({}));
         assert_eq!(n.delivery(), Delivery::List);
         assert_eq!(n.thread_key(), None);
+    }
+
+    /// 头像变更通知的 wire 形状：`thread/avatarChanged`，参数 snake_case，
+    /// 投递层级 `List`（与 `TagChanged` / `TitleChanged` 一致：头像展示在侧栏列表，
+    /// 未订阅该会话的远端客户端也需要同步更新），按 thread 路由。
+    #[test]
+    fn avatar_changed_notification_carries_method_and_avatar() {
+        let n = Notification::AvatarChanged {
+            thread_id: "t1".into(),
+            avatar: Some("🦊".into()),
+        };
+        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
+        assert_eq!(v["method"], "thread/avatarChanged");
+        assert_eq!(v["params"]["thread_id"], "t1");
+        assert_eq!(v["params"]["avatar"], "🦊");
+        assert_eq!(n.delivery(), Delivery::List);
+        assert_eq!(n.thread_key(), Some("t1"));
+    }
+
+    /// 清除头像必须是**显式 null**，而不是键被省略：客户端读 `avatar === null`
+    /// 即知「恢复默认」，靠 `undefined` 在跨端解码里并不等价。
+    #[test]
+    fn avatar_changed_notification_serializes_a_cleared_avatar_as_null() {
+        let n = Notification::AvatarChanged {
+            thread_id: "t1".into(),
+            avatar: None,
+        };
+        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
+        assert!(
+            v["params"].as_object().unwrap().contains_key("avatar"),
+            "avatar 键必须存在: {v}"
+        );
+        assert!(v["params"]["avatar"].is_null(), "清除必须是显式 null: {v}");
     }
 
     #[test]
