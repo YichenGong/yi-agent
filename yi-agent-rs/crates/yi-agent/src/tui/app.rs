@@ -1113,7 +1113,7 @@ enum ModelPickerKind {
     Session,
     Default,
     Subagent,
-    /// 4 个角色列表（高级：按角色覆写子 agent 模型）。
+    /// 角色列表（高级：按角色覆写子 agent 模型）。
     SubagentRoles,
     /// 单个角色的模型选择子面板。
     SubagentRole(yi_agent_core::subagent::SubagentRole),
@@ -1318,7 +1318,7 @@ impl ModelPicker {
         }
     }
 
-    /// 4 个角色列表（`/model` 高级子面板）。每行携带当前绑定的条目名。
+    /// 角色列表（`/model` 高级子面板）。每行携带当前绑定的条目名。
     fn new_subagent_roles(
         catalog: &yi_agent_runtime::models::ModelCatalog,
         return_to_session: bool,
@@ -3591,7 +3591,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             Keep,
             Close,
             ReturnToSession,
-            /// 从单角色面板退回 4 角色列表。
+            /// 从单角色面板退回角色列表。
             BackToRoles,
             OpenWizard,
             OpenSubpicker(ModelPickerKind),
@@ -3612,7 +3612,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                     // 从 `Session` 面板钻进子选择器时，Esc 是「退一层」而不是
                     // 「全关」——误点了「设置默认模型」不该顺手丢掉整个面板。
                     transition = if matches!(picker.kind, ModelPickerKind::SubagentRole(_)) {
-                        // 单角色面板的上一层是 4 角色列表，而不是 Session。
+                        // 单角色面板的上一层是角色列表，而不是 Session。
                         PickerTransition::BackToRoles
                     } else if picker.return_to_session {
                         PickerTransition::ReturnToSession
@@ -3682,7 +3682,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                     | ModelPickerKind::SubagentRole(_)) => {
                         // 无论有没有可选项，这一键都要有出口：留着一个
                         // 「确认了没反应」的模态比让用户重来更糟。
-                        // 单角色面板退回 4 角色列表（用户可能继续配置其他角色），
+                        // 单角色面板退回角色列表（用户可能继续配置其他角色），
                         // 其余子面板保持既有行为：直接关闭。
                         transition = if matches!(kind, ModelPickerKind::SubagentRole(_)) {
                             PickerTransition::BackToRoles
@@ -3798,8 +3798,8 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                 ));
                 popup_stack.model_probe = None;
             }
-            // `SubagentRoles` 不是普通子选择器：它没有模型条目，而是 4 行角色
-            // 列表，由独立构造函数装配。走 `new_subpicker` 会触发其中的
+            // `SubagentRoles` 不是普通子选择器：它没有模型条目，而是角色列表，
+            // 由独立构造函数装配。走 `new_subpicker` 会触发其中的
             // `unreachable!`，把 Session 面板的主入口变成一次 panic。
             PickerTransition::OpenSubpicker(ModelPickerKind::SubagentRoles) => {
                 popup_stack.model_picker =
@@ -17774,7 +17774,7 @@ mod tests {
                     .iter()
                     .filter(|item| matches!(item, PickerItem::Role { .. }))
                     .count(),
-                4
+                5
             );
             // Esc: SubagentRoles -> Session。
             assert!(h.press(KeyCode::Esc));
@@ -17785,7 +17785,7 @@ mod tests {
         }
 
         #[test]
-        fn subagent_roles_panel_lists_four_roles_with_current_binding() {
+        fn subagent_roles_panel_lists_all_roles_with_current_binding() {
             let catalog = role_catalog();
             let picker = ModelPicker::new_subagent_roles(&catalog, true);
             let roles: Vec<_> = picker
@@ -17803,6 +17803,7 @@ mod tests {
                     (SubagentRole::Plan, Some("B".to_string())),
                     (SubagentRole::Coding, None),
                     (SubagentRole::Review, None),
+                    (SubagentRole::Chore, None),
                 ]
             );
         }
