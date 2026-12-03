@@ -223,7 +223,7 @@ describe("SettingsModelList per-role badges", () => {
     );
 
     const row = container.querySelector("[data-model-row]") as HTMLElement;
-    for (const label of ["Explore", "Plan", "Coding", "Review"]) {
+    for (const label of ["Explore", "Plan", "Coding", "Review", "Chore"]) {
       expect(within(row).queryByText(label)).toBeNull();
     }
   });

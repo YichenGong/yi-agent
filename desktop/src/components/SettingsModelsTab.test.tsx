@@ -669,9 +669,9 @@ describe("SettingsModelsTab per-role subagent models", () => {
     await screen.findByText("m");
 
     const toggle = screen.getByRole("button", { name: /按角色分配（高级）/ });
-    // 默认折叠：aria-expanded 为 false，4 个角色下拉都不渲染。
+    // 默认折叠：aria-expanded 为 false，各角色下拉都不渲染。
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    for (const label of ["Explore", "Plan", "Coding", "Review"]) {
+    for (const label of ["Explore", "Plan", "Coding", "Review", "Chore"]) {
       expect(screen.queryByLabelText(label)).toBeNull();
     }
     // 无覆写时右侧副文案说明继承关系。

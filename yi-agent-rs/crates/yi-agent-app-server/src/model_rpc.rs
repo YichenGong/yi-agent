@@ -213,7 +213,7 @@ fn effective_view(catalog: &ModelCatalog, cfg: &RuntimeConfig) -> Value {
 /// 角色覆写表的线上形状：一个总是存在的对象，没有绑定就是 `{}`。
 ///
 /// 直接序列化 `BTreeMap<SubagentRole, String>`：角色的 serde 是 `snake_case`，
-/// 键因此就是 `explore` / `plan` / `coding` / `review`，与 `models.json`、
+/// 键因此就是各角色名的 `snake_case` 拼写，与 `models.json`、
 /// 前端枚举、TUI 共用同一套拼写。这里不用 `json!` 内联字段，是为了绕开
 /// 「空 map 被 `skip_serializing_if` 省掉」的问题（见 `model/list` 的调用点）。
 ///
