@@ -340,11 +340,12 @@ describe("subagent role and resolved model", () => {
     expect(folded.subagentRole).toBe("orchestrator");
   });
 
-  it("labels the four known roles with their display names", () => {
+  it("labels the known roles with their display names", () => {
     expect(formatSubagentRoleLabel("explore")).toBe("Explore");
     expect(formatSubagentRoleLabel("plan")).toBe("Plan");
     expect(formatSubagentRoleLabel("coding")).toBe("Coding");
     expect(formatSubagentRoleLabel("review")).toBe("Review");
+    expect(formatSubagentRoleLabel("chore")).toBe("Chore");
   });
 
   it("capitalises an unknown role so it still reads as a badge", () => {
