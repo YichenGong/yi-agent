@@ -102,6 +102,7 @@ impl LeadActionCtx<'_> {
             LeadActionKind::CreateThread {
                 title,
                 initial_message,
+                role: _,
             } => self.create_thread(title, initial_message).await,
             LeadActionKind::CloseThread { thread_id } => self.close_thread(thread_id).await,
             LeadActionKind::DeleteThread { thread_id } => self.delete_thread(thread_id).await,

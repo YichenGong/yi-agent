@@ -1728,6 +1728,7 @@ async fn lead_create_thread_creates_normal_thread_and_broadcasts_list_changed() 
         crate::lead::LeadActionKind::CreateThread {
             title: Some("排查构建".into()),
             initial_message: None,
+            role: None,
         },
     )
     .await
@@ -1763,6 +1764,7 @@ async fn lead_create_thread_with_initial_message_starts_turn_with_prefix() {
         crate::lead::LeadActionKind::CreateThread {
             title: Some("构建排查".into()),
             initial_message: Some("请检查 cargo test".into()),
+            role: None,
         },
     )
     .await
@@ -2533,6 +2535,7 @@ async fn lead_create_thread_with_initial_message_announces_turn_and_opening_user
         crate::lead::LeadActionKind::CreateThread {
             title: Some("实时气泡".into()),
             initial_message: Some("先看测试".into()),
+            role: None,
         },
     )
     .await

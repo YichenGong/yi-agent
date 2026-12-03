@@ -145,6 +145,7 @@ pub enum LeadActionKind {
     CreateThread {
         title: Option<String>,
         initial_message: Option<String>,
+        role: Option<yi_agent_core::subagent::task::SubagentRole>,
     },
     CloseThread {
         thread_id: String,
@@ -494,6 +495,8 @@ struct CreateThreadArgs {
     title: Option<String>,
     #[serde(default)]
     initial_message: Option<String>,
+    #[serde(default)]
+    role: Option<Value>,
 }
 
 /// `lead_create_thread`:在本项目里起一个新的普通会话,可带标题与首条消息。
@@ -516,7 +519,7 @@ impl Tool for LeadCreateThreadTool {
     }
 
     fn description(&self) -> &str {
-        "在本项目里新建一个普通会话来承接一项具体工作。可给出标题与首条消息；首条消息以「[来自项目组长]」前缀投递并立刻开跑，不会等待它完成。"
+        "在本项目里新建一个普通会话来承接一项具体工作。新会话默认继承组长的权限模式与模型；可选传 role（explore / plan / coding / review）按用户配置的角色模型路由，未配置时回落继承组长模型。可给出标题与首条消息；首条消息以「[来自项目组长]」前缀投递并立刻开跑，不会等待它完成。"
     }
 
     fn schema(&self) -> Value {
@@ -530,6 +533,11 @@ impl Tool for LeadCreateThreadTool {
                 "initial_message": {
                     "type": "string",
                     "description": "Optional first message to deliver. It is prefixed with [来自项目组长] and starts a turn immediately; delivery is asynchronous."
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["explore", "plan", "coding", "review"],
+                    "description": "Optional specialization that selects the configured model for this conversation from subagent role settings: 'explore' (codebase search and research), 'plan' (architecture and planning), 'coding' (implementation), 'review' (code review and verification). Omit (or if that role is not configured) to inherit the lead's current model."
                 }
             }
         })
@@ -548,10 +556,27 @@ impl Tool for LeadCreateThreadTool {
             .initial_message
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
+        let role = match parsed.role {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                match yi_agent_core::subagent::task::SubagentRole::parse(&raw) {
+                    Some(r) => Some(r),
+                    None => {
+                        return ToolResult::error(
+                            "role must be one of: explore, plan, coding, review",
+                        );
+                    }
+                }
+            }
+            Some(_) => {
+                return ToolResult::error("role must be one of: explore, plan, coding, review");
+            }
+        };
         self.inner
             .run(LeadActionKind::CreateThread {
                 title,
                 initial_message,
+                role,
             })
             .await
     }
@@ -1027,5 +1052,72 @@ mod tests {
             store.find_lead().unwrap().is_none(),
             "nothing may be persisted inside a merge worktree"
         );
+    }
+
+    #[tokio::test]
+    async fn lead_create_thread_tool_parses_optional_role_and_rejects_invalid() {
+        use yi_agent_core::subagent::task::SubagentRole;
+
+        let inbox = LeadActionInbox::new();
+        let mut rx = inbox.take_receiver().expect("receiver");
+        let tool = LeadCreateThreadTool::new(inbox.clone(), "proj-A".into(), "lead-1".into());
+
+        let schema = tool.schema();
+        assert_eq!(
+            schema["properties"]["role"]["enum"],
+            json!(["explore", "plan", "coding", "review"])
+        );
+
+        // 1. 缺省 role -> None；合法 role（含大小写与空白）-> Some(Coding)
+        let server = tokio::spawn(async move {
+            let req1 = rx.recv().await.expect("req1");
+            match req1.kind {
+                LeadActionKind::CreateThread { role, .. } => assert_eq!(role, None),
+                other => panic!("expected CreateThread, got {other:?}"),
+            }
+            let _ = req1.reply.send(Ok("ok1".into()));
+
+            let req2 = rx.recv().await.expect("req2");
+            match req2.kind {
+                LeadActionKind::CreateThread { role, .. } => {
+                    assert_eq!(role, Some(SubagentRole::Coding))
+                }
+                other => panic!("expected CreateThread, got {other:?}"),
+            }
+            let _ = req2.reply.send(Ok("ok2".into()));
+
+            // 确认非法调用不会投递任何消息
+            assert!(rx.try_recv().is_err(), "invalid role must not enqueue");
+        });
+
+        let r1 = tool.call(json!({"title": "t1"})).await;
+        assert!(!r1.is_error, "missing role must succeed: {r1:?}");
+
+        let r2 = tool.call(json!({"title": "t2", "role": " Coding "})).await;
+        assert!(!r2.is_error, "valid role must succeed: {r2:?}");
+
+        // 2. 非法字符串与非字符串均直接报错，不投递
+        for bad in [
+            json!({"role": "fast"}),
+            json!({"role": 123}),
+            json!({"role": ""}),
+        ] {
+            let err = tool.call(bad).await;
+            assert!(err.is_error, "invalid role must error: {err:?}");
+            let text: String = err
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    yi_agent_core::message::ContentBlock::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                text.contains("explore, plan, coding, review"),
+                "unexpected error text: {text}"
+            );
+        }
+
+        server.await.expect("fake main loop must not panic");
     }
 }
