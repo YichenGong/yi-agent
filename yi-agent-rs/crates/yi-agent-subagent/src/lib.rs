@@ -2385,7 +2385,7 @@ fn subagent_roles() -> Vec<&'static str> {
         .collect()
 }
 
-/// The schema's `enum` for the `role` property: exactly the four routing roles.
+/// The schema's `enum` for the `role` property: exactly the five routing roles.
 fn subagent_role_enum() -> serde_json::Value {
     serde_json::Value::from(subagent_roles())
 }
@@ -2405,7 +2405,7 @@ pub(crate) fn spawn_agent_description() -> &'static str {
      ask the user whether to create one there, and do not retry a coding spawn in this session \
      once they decline. The task tree is only two levels deep (root -> child -> leaf): an agent \
      that is already a leaf cannot spawn, so do that work yourself instead. Pass an optional `role` \
-     ('explore', 'plan', 'coding', 'review') to run the child on that role's configured model; \
+     ('explore', 'plan', 'coding', 'review', 'chore') to run the child on that role's configured model; \
      omit it for a general child."
 }
 
@@ -2435,7 +2435,7 @@ pub(crate) fn spawn_agent_schema() -> serde_json::Value {
             "role": {
                 "type": "string",
                 "enum": subagent_role_enum(),
-                "description": "Optional specialization that selects the configured model for this child: 'explore' (codebase search and research), 'plan' (architecture and planning), 'coding' (implementation), 'review' (code review and verification). Omit for general tasks."
+                "description": "Optional specialization that selects the configured model for this child: 'explore' (codebase search and research), 'plan' (architecture and planning), 'coding' (implementation), 'review' (code review and verification), 'chore' (routine maintenance, cleanup, and mechanical tasks). Omit for general tasks."
             }
         },
         "required": ["task"],
@@ -6172,6 +6172,27 @@ mod tests {
         }
         // An explicit model is still refused even alongside a valid role.
         assert!(spawn_model(&json!({"model": "small", "role": "explore"})).is_err());
+    }
+
+    #[test]
+    fn spawn_agent_schema_and_description_include_chore_role() {
+        let schema = spawn_agent_schema();
+        assert_eq!(
+            schema["properties"]["role"]["enum"],
+            json!(["explore", "plan", "coding", "review", "chore"])
+        );
+        let role_desc = schema["properties"]["role"]["description"]
+            .as_str()
+            .expect("role description");
+        assert!(
+            role_desc.contains("'chore'"),
+            "missing chore in role desc: {role_desc}"
+        );
+        let tool_desc = spawn_agent_description();
+        assert!(
+            tool_desc.contains("'chore'"),
+            "missing chore in tool desc: {tool_desc}"
+        );
     }
 
     /// A worker started with a role must record the model it actually resolved
