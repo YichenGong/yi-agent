@@ -499,6 +499,25 @@ struct CreateThreadArgs {
     role: Option<Value>,
 }
 
+/// 合法角色的线格式名，逗号分隔——只从 `SubagentRole::ALL` 派生，避免再出现
+/// 「新增角色忘了改文案」的漂移。
+fn subagent_role_names() -> String {
+    yi_agent_core::subagent::task::SubagentRole::ALL
+        .iter()
+        .map(|r| r.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `role` 参数的 JSON Schema 枚举，同样派生自 `SubagentRole::ALL`。
+fn subagent_role_enum() -> Value {
+    let values: Vec<&'static str> = yi_agent_core::subagent::task::SubagentRole::ALL
+        .iter()
+        .map(|r| r.as_str())
+        .collect();
+    Value::from(values)
+}
+
 /// `lead_create_thread`:在本项目里起一个新的普通会话,可带标题与首条消息。
 pub struct LeadCreateThreadTool {
     inner: OrchestrationTool,
@@ -519,7 +538,7 @@ impl Tool for LeadCreateThreadTool {
     }
 
     fn description(&self) -> &str {
-        "在本项目里新建一个普通会话来承接一项具体工作。新会话默认继承组长的权限模式与模型；可选传 role（explore / plan / coding / review）按用户配置的角色模型路由，未配置时回落继承组长模型。可给出标题与首条消息；首条消息以「[来自项目组长]」前缀投递并立刻开跑，不会等待它完成。"
+        "在本项目里新建一个普通会话来承接一项具体工作。新会话默认继承组长的权限模式与模型；可选传 role（explore / plan / coding / review / chore）按用户配置的角色模型路由，未配置时回落继承组长模型。可给出标题与首条消息；首条消息以「[来自项目组长]」前缀投递并立刻开跑，不会等待它完成。"
     }
 
     fn schema(&self) -> Value {
@@ -536,8 +555,8 @@ impl Tool for LeadCreateThreadTool {
                 },
                 "role": {
                     "type": "string",
-                    "enum": ["explore", "plan", "coding", "review"],
-                    "description": "Optional specialization that selects the configured model for this conversation from subagent role settings: 'explore' (codebase search and research), 'plan' (architecture and planning), 'coding' (implementation), 'review' (code review and verification). Omit (or if that role is not configured) to inherit the lead's current model."
+                    "enum": subagent_role_enum(),
+                    "description": "Optional specialization that selects the configured model for this conversation from subagent role settings: 'explore' (codebase search and research), 'plan' (architecture and planning), 'coding' (implementation), 'review' (code review and verification), 'chore' (routine maintenance, cleanup, and mechanical tasks). Omit (or if that role is not configured) to inherit the lead's current model."
                 }
             }
         })
@@ -562,14 +581,18 @@ impl Tool for LeadCreateThreadTool {
                 match yi_agent_core::subagent::task::SubagentRole::parse(&raw) {
                     Some(r) => Some(r),
                     None => {
-                        return ToolResult::error(
-                            "role must be one of: explore, plan, coding, review",
-                        );
+                        return ToolResult::error(format!(
+                            "role must be one of: {}",
+                            subagent_role_names()
+                        ));
                     }
                 }
             }
             Some(_) => {
-                return ToolResult::error("role must be one of: explore, plan, coding, review");
+                return ToolResult::error(format!(
+                    "role must be one of: {}",
+                    subagent_role_names()
+                ));
             }
         };
         self.inner
@@ -1065,10 +1088,10 @@ mod tests {
         let schema = tool.schema();
         assert_eq!(
             schema["properties"]["role"]["enum"],
-            json!(["explore", "plan", "coding", "review"])
+            json!(["explore", "plan", "coding", "review", "chore"])
         );
 
-        // 1. 缺省 role / 显式 null -> None；合法 role（含大小写与空白）-> Some(Coding)
+        // 1. 缺省 role / 显式 null -> None；合法 role（含大小写与空白）-> Some(...)
         let server = tokio::spawn(async move {
             let req1 = rx.recv().await.expect("req1");
             match req1.kind {
@@ -1093,6 +1116,15 @@ mod tests {
             }
             let _ = req3.reply.send(Ok("ok3".into()));
 
+            let req4 = rx.recv().await.expect("req4");
+            match req4.kind {
+                LeadActionKind::CreateThread { role, .. } => {
+                    assert_eq!(role, Some(SubagentRole::Chore))
+                }
+                other => panic!("expected CreateThread, got {other:?}"),
+            }
+            let _ = req4.reply.send(Ok("ok4".into()));
+
             rx
         });
 
@@ -1104,6 +1136,9 @@ mod tests {
 
         let r3 = tool.call(json!({"title": "t2", "role": " Coding "})).await;
         assert!(!r3.is_error, "valid role must succeed: {r3:?}");
+
+        let r4 = tool.call(json!({"title": "t3", "role": " Chore "})).await;
+        assert!(!r4.is_error, "chore role must succeed: {r4:?}");
 
         let mut rx = server.await.expect("fake main loop must not panic");
 
@@ -1124,7 +1159,7 @@ mod tests {
                 })
                 .collect();
             assert!(
-                text.contains("explore, plan, coding, review"),
+                text.contains("explore, plan, coding, review, chore"),
                 "unexpected error text: {text}"
             );
         }

@@ -723,6 +723,37 @@ mod tests {
     }
 
     #[test]
+    fn resolve_lead_thread_model_routes_chore_and_resets_reasoning_overrides() {
+        let catalog = ModelCatalog {
+            models: vec![entry("LeadPro", "m-lead"), entry("ChoreCheap", "m-chore")],
+            default_model: Some("LeadPro".into()),
+            subagent_model: Some("LeadPro".into()),
+            subagent_role_models: BTreeMap::from([(SubagentRole::Chore, "ChoreCheap".into())]),
+        };
+        let meta = lead_meta(Some("LeadPro"), Some("high"), false);
+        let got = resolve_lead_thread_model(&catalog, Some(&meta), Some(SubagentRole::Chore));
+        assert_eq!(got.model_ref.as_deref(), Some("ChoreCheap"));
+        assert_eq!(got.reasoning_effort, None);
+        assert!(got.preserve_thinking);
+    }
+
+    #[test]
+    fn resolve_lead_thread_model_chore_unset_inherits_lead_skipping_subagent_model() {
+        let catalog = ModelCatalog {
+            models: vec![entry("LeadPro", "m-lead"), entry("CheapSub", "m-cheap")],
+            default_model: Some("LeadPro".into()),
+            // subagent_model 已配，但 chore 未配置时必须跳过它。
+            subagent_model: Some("CheapSub".into()),
+            subagent_role_models: BTreeMap::new(),
+        };
+        let meta = lead_meta(Some("LeadPro"), Some("medium"), false);
+        let got = resolve_lead_thread_model(&catalog, Some(&meta), Some(SubagentRole::Chore));
+        assert_eq!(got.model_ref.as_deref(), Some("LeadPro"));
+        assert_eq!(got.reasoning_effort.as_deref(), Some("medium"));
+        assert!(!got.preserve_thinking);
+    }
+
+    #[test]
     fn resolve_lead_thread_model_defaults_when_lead_meta_missing() {
         let catalog = ModelCatalog::default();
         let got = resolve_lead_thread_model(&catalog, None, None);

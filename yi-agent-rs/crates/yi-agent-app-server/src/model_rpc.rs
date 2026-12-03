@@ -389,8 +389,8 @@ fn delete(path: &Path, params: &Value) -> Result<Value, RpcError> {
 
 /// `model/setSubagentRole`：给某个角色绑定一个清单条目，或清除绑定。
 ///
-/// - `role` 必填且必须是四个角色之一，否则**参数错**（-32602）。这不是
-///   `invalid_model`：错的是调用的形状，不是模型的配置。
+/// - `role` 必填且必须是合法角色之一（`SubagentRole::ALL`），否则**参数错**
+///   （-32602）。这不是 `invalid_model`：错的是调用的形状，不是模型的配置。
 /// - `name` 缺失 / `null` / 空串 / 纯空白都表示「清除该角色的覆写」，回到
 ///   「跟随 subagent 默认」。
 /// - 非空 `name` 必须在清单里存在，否则 `model_not_found` 且零落盘。
@@ -400,8 +400,14 @@ fn delete(path: &Path, params: &Value) -> Result<Value, RpcError> {
 fn set_subagent_role(path: &Path, params: &Value) -> Result<Value, RpcError> {
     let role = match params.get("role").and_then(Value::as_str) {
         Some(raw) => SubagentRole::parse(raw).ok_or_else(|| {
+            // 合法角色列表只从 `SubagentRole::ALL` 派生，避免硬编码漂移。
+            let allowed = SubagentRole::ALL
+                .iter()
+                .map(|r| r.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             RpcError::invalid_params(format!(
-                "unknown subagent role: {raw} (expected one of explore, plan, coding, review)"
+                "unknown subagent role: {raw} (expected one of {allowed})"
             ))
         })?,
         None => {
@@ -1846,9 +1852,74 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, -32602, "an unknown role is a parameter error");
+        // 错误文案由 `SubagentRole::ALL` 派生，必须列出全部合法角色（含 chore）。
+        let message = err.message;
+        assert!(
+            message.contains("explore, plan, coding, review, chore"),
+            "unexpected error message: {message}"
+        );
         // 零落盘：清单里不该多出任何角色绑定。
         let list = call(&path, "model/list", json!({})).unwrap();
         assert_eq!(list["subagent_role_models"], json!({}));
+    }
+
+    /// `chore` 与既有四个角色同法：设值 → 读回 → `null` 清除。
+    #[test]
+    fn set_subagent_role_accepts_chore_and_null_clears_it() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "chore", "name": "A" }),
+        )
+        .unwrap();
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert_eq!(list["subagent_role_models"]["chore"], "A");
+
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "chore", "name": null }),
+        )
+        .unwrap();
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert!(
+            list["subagent_role_models"].get("chore").is_none(),
+            "a cleared chore role must disappear: {}",
+            list["subagent_role_models"]
+        );
+    }
+
+    /// 删掉被 `chore` 引用的条目，`subagent_role_models.chore` 必须同步消失。
+    #[test]
+    fn delete_clears_a_chore_binding_that_points_at_the_removed_entry() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call(&path, "model/upsert", entry_json("B")).unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "chore", "name": "A" }),
+        )
+        .unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "review", "name": "B" }),
+        )
+        .unwrap();
+
+        call(&path, "model/delete", json!({ "name": "A" })).unwrap();
+
+        let list = call(&path, "model/list", json!({})).unwrap();
+        assert!(
+            list["subagent_role_models"].get("chore").is_none(),
+            "the chore binding to the deleted entry must be cleaned up: {}",
+            list["subagent_role_models"]
+        );
+        assert_eq!(list["subagent_role_models"]["review"], "B");
     }
 
     /// 缺 `role` 同样是参数错。
