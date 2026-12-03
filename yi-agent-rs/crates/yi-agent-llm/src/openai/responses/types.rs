@@ -75,7 +75,12 @@ pub fn responses_request_from(req: ProviderRequest) -> ResponsesRequest {
                     })
                     .collect();
                 if !text.is_empty() {
+                    // `type: "message"` 必须显式在场：网关对缺少 type 的
+                    // assistant 文本 item 会按上游路由分流，部分路由直接
+                    // 400 `invalid_model_request`，表现为「第一轮正常、
+                    // 第二轮（带 assistant 历史）失败」。
                     input.push(serde_json::json!({
+                        "type": "message",
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": text}]
                     }));
@@ -580,6 +585,62 @@ mod tests {
             serde_json::Value::Array(summary),
             "the captured summary must be replayed verbatim"
         );
+    }
+
+    /// 第二轮（带历史）时，回放的 assistant 文本 item 必须显式带
+    /// `type: "message"`：网关（kev-router）对缺少 type 的 assistant
+    /// message 会按上游路由分流，部分路由直接 400 `invalid_model_request`，
+    /// 表现为「第一轮正常、第二轮（工具往返后带 assistant 历史）失败」。
+    /// user item 缺 type 也能过，但 assistant 文本 item 必须补。
+    #[test]
+    fn assistant_text_item_carries_explicit_message_type() {
+        let req = base_request(vec![
+            Message::user("run ls"),
+            Message::assistant(vec![ContentBlock::Text("running".into())]),
+        ]);
+        let body = serde_json::to_value(responses_request_from(req)).unwrap();
+        let input = body["input"].as_array().unwrap();
+
+        let assistant = input
+            .iter()
+            .find(|i| i["role"] == "assistant")
+            .expect("assistant item present");
+        assert_eq!(
+            assistant["type"], "message",
+            "assistant text item must carry type=message: {assistant:?}"
+        );
+        assert_eq!(assistant["content"][0]["type"], "output_text");
+    }
+
+    /// 真实故障形态：工具往返后回到第二轮，历史里同时有 assistant 文本、
+    /// function_call 与 function_call_output，assistant 文本 item 仍必须是
+    /// `type=message`，否则整轮被网关 400 拒绝。
+    #[test]
+    fn assistant_text_item_typed_in_tool_round_trip_history() {
+        let req = base_request(vec![
+            Message::user("run ls"),
+            Message::assistant(vec![
+                ContentBlock::Text("running".into()),
+                ContentBlock::ToolUse {
+                    id: "call_1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "ls"}),
+                },
+            ]),
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: vec![ContentBlock::Text("a.txt".into())],
+                is_error: false,
+            }]),
+        ]);
+        let body = serde_json::to_value(responses_request_from(req)).unwrap();
+        let input = body["input"].as_array().unwrap();
+
+        let assistant = input
+            .iter()
+            .find(|i| i["role"] == "assistant")
+            .expect("assistant item present");
+        assert_eq!(assistant["type"], "message", "{assistant:?}");
     }
 
     // ---- 以下为超出 brief 的防御性用例 ----
