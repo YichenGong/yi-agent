@@ -790,6 +790,7 @@ impl Notification {
             | Notification::PreserveThinkingChanged { .. }
             | Notification::TitleChanged { .. }
             | Notification::TagChanged { .. }
+            | Notification::AvatarChanged { .. }
             | Notification::GroupsChanged { .. }
             | Notification::ListChanged {}
             | Notification::ReadStateChanged { .. }
@@ -1806,7 +1807,8 @@ mod tests {
     }
 
     /// 头像变更通知的 wire 形状：`thread/avatarChanged`，参数 snake_case，
-    /// 投递层级 `Content`（spec §5.1），按 thread 路由（与 `TagChanged` 一致）。
+    /// 投递层级 `List`（与 `TagChanged` / `TitleChanged` 一致：头像展示在侧栏列表，
+    /// 未订阅该会话的远端客户端也需要同步更新），按 thread 路由。
     #[test]
     fn avatar_changed_notification_carries_method_and_avatar() {
         let n = Notification::AvatarChanged {
@@ -1817,7 +1819,7 @@ mod tests {
         assert_eq!(v["method"], "thread/avatarChanged");
         assert_eq!(v["params"]["thread_id"], "t1");
         assert_eq!(v["params"]["avatar"], "🦊");
-        assert_eq!(n.delivery(), Delivery::Content);
+        assert_eq!(n.delivery(), Delivery::List);
         assert_eq!(n.thread_key(), Some("t1"));
     }
 

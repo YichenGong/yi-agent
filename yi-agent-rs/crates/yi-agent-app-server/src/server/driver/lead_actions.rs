@@ -192,10 +192,18 @@ impl LeadActionCtx<'_> {
         // 新会话无论有没有首条消息都要让侧栏看见。
         let _ = write_notification(self.hub, &Notification::ListChanged {}).await;
 
+        // 广播新会话到侧栏后, 若给了首条消息再起第一轮。
+        // 与 `lead_send_message` 同口径: 首条消息也要走一次熔断检查(例如用户将
+        // `lead_max_auto_exchanges` 设为 0 或更低时同样生效), 投递成功后再记一次。
+        // 注意: 会话本身已经建好并落盘; 若首条消息被熔断或投递失败, 返回错误但
+        // 不把已建好的空会话删掉, 与 `lead_send_message` 的语义一致。
         let message = initial_message
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
         if let Some(message) = message {
+            let limit = crate::settings_store::load_lead_max_auto_exchanges(self.theme.workdir());
+            self.lead_exchange_guard
+                .check(&self.project_key, &thread_id, limit)?;
             self.start_first_lead_turn(&thread_id, &message).await?;
             self.lead_exchange_guard
                 .increment(&self.project_key, &thread_id);
@@ -228,6 +236,57 @@ impl LeadActionCtx<'_> {
                 .map_err(|error| {
                     format!("准备首轮失败：{}", turn_prepare_rpc_error(error).message)
                 })?;
+        // 同步向订阅端宣告本轮开始 + 运行中状态 + 首条用户气泡:
+        // 与 `ServeLauncher::launch_inner`、`start_turn_core` 同一顺序。少了这三步,
+        // 客户端正在看这个刚建好的会话时会先看到助手输出流, 首条 `[来自项目组长]`
+        // 气泡直到整轮落盘才补到末尾, 侧栏也不会立刻点亮 Running。
+        if let Err(error) = write_notification(
+            self.hub,
+            &Notification::TurnStarted {
+                thread_id: prepared.thread_id.clone(),
+                turn_id: prepared.turn_id.clone(),
+            },
+        )
+        .await
+        {
+            rollback_turn(
+                self.threads,
+                self.hub,
+                &prepared.thread_id,
+                &prepared.turn_id,
+            )
+            .await;
+            return Err(format!("宣告首轮开始失败：{error}"));
+        }
+        let _ = crate::server::update_status(
+            self.hub,
+            &prepared.status_handle,
+            &prepared.thread_id,
+            crate::protocol::ThreadStatus::Running,
+        )
+        .await;
+        if let Err(error) = crate::server::emit_item(
+            self.hub,
+            &prepared.thread_id,
+            crate::server::opening_user_item(
+                &prepared.turn_id,
+                &prepared.display_text,
+                prepared.attachments.clone(),
+                prepared.image_refs.clone(),
+            ),
+        )
+        .await
+        {
+            crate::server::turn::failure::fail_announced_turn(
+                self.threads,
+                self.hub,
+                &prepared.thread_id,
+                &prepared.turn_id,
+                &error.to_string(),
+            )
+            .await;
+            return Err(format!("广播首条消息失败：{error}"));
+        }
         // 主循环内**绝不** `await` 满队列:队列满就明确失败并撤回占位。
         match prepared.prompt_tx.try_send(crate::session::TurnPrompt {
             turn_id: prepared.turn_id.clone(),
@@ -240,21 +299,23 @@ impl LeadActionCtx<'_> {
         }) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                rollback_turn(
+                crate::server::turn::failure::fail_announced_turn(
                     self.threads,
                     self.hub,
                     &prepared.thread_id,
                     &prepared.turn_id,
+                    "目标会话消息队列已满，投递失败，请稍后重试。",
                 )
                 .await;
                 return Err("目标会话消息队列已满，投递失败，请稍后重试。".to_string());
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                rollback_turn(
+                crate::server::turn::failure::fail_announced_turn(
                     self.threads,
                     self.hub,
                     &prepared.thread_id,
                     &prepared.turn_id,
+                    "目标会话的驱动器已退出，投递失败。",
                 )
                 .await;
                 return Err("目标会话的驱动器已退出，投递失败。".to_string());

@@ -2518,3 +2518,80 @@ async fn lead_send_message_reads_limit_from_host_workdir_not_project_root() {
     );
     h.shutdown().await;
 }
+
+/// `lead_create_thread` 带 `initial_message` 时同样必须向客户端广播
+/// `turn/started`、`thread/status/updated(running)` 和首条 `userMessage` 气泡，
+/// 否则界面在首轮跑完前看不到组长发出的第一条消息。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_create_thread_with_initial_message_announces_turn_and_opening_user_item() {
+    let (mut h, dir) = isolated_lead_harness().await;
+    initialize(&mut h).await;
+
+    let reply = run_lead_action(
+        &h,
+        dir.path(),
+        crate::lead::LeadActionKind::CreateThread {
+            title: Some("实时气泡".into()),
+            initial_message: Some("先看测试".into()),
+        },
+    )
+    .await
+    .expect("create thread with initial_message must succeed");
+    let payload: serde_json::Value = serde_json::from_str(&reply).expect("reply is JSON");
+    let thread_id = payload["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+
+    let started = read_notification(&mut h, "turn/started").await;
+    assert_eq!(started["params"]["thread_id"], thread_id);
+    let turn_id = started["params"]["turn_id"]
+        .as_str()
+        .expect("turn_id")
+        .to_string();
+
+    let opening = read_notification(&mut h, "item/started").await;
+    assert_eq!(opening["params"]["thread_id"], thread_id);
+    assert_eq!(opening["params"]["item"]["type"], "userMessage");
+    assert_eq!(opening["params"]["item"]["id"], format!("user-{turn_id}"));
+    assert_eq!(opening["params"]["item"]["text"], "[来自项目组长] 先看测试");
+
+    wait_for_lead_turn_to_settle(dir.path(), &thread_id, &["[来自项目组长] 先看测试"]).await;
+    h.shutdown().await;
+}
+
+/// `lead_send_message` 冷唤醒普通会话时同样必须广播 `turn/started` 与首条
+/// `userMessage` 气泡，保证桌面端实时看到 `[来自项目组长]` 投递而非等落盘。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_send_message_cold_wake_announces_turn_and_opening_user_item() {
+    let (mut h, dir) = isolated_lead_harness().await;
+    initialize(&mut h).await;
+    let tid = plant_plain_thread(dir.path(), "thread-cold-announce", "冷唤醒通知");
+
+    run_lead_action(
+        &h,
+        dir.path(),
+        crate::lead::LeadActionKind::SendMessage {
+            thread_id: tid.clone(),
+            message: "醒来干活".into(),
+        },
+    )
+    .await
+    .expect("cold send must succeed");
+
+    let started = read_notification(&mut h, "turn/started").await;
+    assert_eq!(started["params"]["thread_id"], tid);
+    let turn_id = started["params"]["turn_id"]
+        .as_str()
+        .expect("turn_id")
+        .to_string();
+
+    let opening = read_notification(&mut h, "item/started").await;
+    assert_eq!(opening["params"]["thread_id"], tid);
+    assert_eq!(opening["params"]["item"]["type"], "userMessage");
+    assert_eq!(opening["params"]["item"]["id"], format!("user-{turn_id}"));
+    assert_eq!(opening["params"]["item"]["text"], "[来自项目组长] 醒来干活");
+
+    wait_for_lead_turn_to_settle(dir.path(), &tid, &["[来自项目组长] 醒来干活"]).await;
+    h.shutdown().await;
+}

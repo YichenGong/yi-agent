@@ -730,6 +730,60 @@ where
                         turn_prepare_rpc_error(error).message
                     )
                 })?;
+        // 非组长的普通会话冷唤醒(例如 `lead_send_message`)需要把 `turn/started`、
+        // `Running` 状态与首条用户气泡发到线上, 让桌面侧栏和打开的会话视图立刻看到
+        // 正在运行的 `[来自项目组长]` 消息。组长冷投递(`is_lead_target == true`)
+        // 维持「无帧」契约(由 `session_driver_tests` 钉住)。
+        let announced_normal = !is_lead_target;
+        if announced_normal {
+            if let Err(error) = write_notification(
+                &hub,
+                &Notification::TurnStarted {
+                    thread_id: prepared.thread_id.clone(),
+                    turn_id: prepared.turn_id.clone(),
+                },
+            )
+            .await
+            {
+                rollback_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                )
+                .await;
+                return Err(error);
+            }
+            let _ = update_status(
+                &hub,
+                &prepared.status_handle,
+                &prepared.thread_id,
+                ThreadStatus::Running,
+            )
+            .await;
+            if let Err(error) = emit_item(
+                &hub,
+                &prepared.thread_id,
+                opening_user_item(
+                    &prepared.turn_id,
+                    &prepared.display_text,
+                    prepared.attachments.clone(),
+                    prepared.image_refs.clone(),
+                ),
+            )
+            .await
+            {
+                fail_announced_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                    &error.to_string(),
+                )
+                .await;
+                return Err(error);
+            }
+        }
         #[cfg(test)]
         if let Some(hook) = self.before_prompt_send {
             hook(&mut prepared);
@@ -766,14 +820,31 @@ where
                     }
                 });
         if let Err(message) = send_result {
-            rollback_turn(
-                self.threads,
-                self.hub,
-                &prepared.thread_id,
-                &prepared.turn_id,
-            )
-            .await;
+            if announced_normal {
+                fail_announced_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                    &message,
+                )
+                .await;
+            } else {
+                rollback_turn(
+                    self.threads,
+                    self.hub,
+                    &prepared.thread_id,
+                    &prepared.turn_id,
+                )
+                .await;
+            }
             return Err(anyhow::anyhow!(message));
+        }
+        // 冷启动路径补记排序键, 与热路径 / `start_first_lead_turn` 保持一致。
+        if let Some(session) = self.threads.get(thread_id)
+            && let Err(e) = session.store.mark_input(thread_id)
+        {
+            eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
         }
         Ok(thread_id.to_string())
     }

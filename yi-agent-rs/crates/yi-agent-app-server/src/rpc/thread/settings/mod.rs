@@ -221,6 +221,15 @@ pub(crate) async fn handle(
             }
         }
         "thread/setAvatar" => {
+            if state.client_scope < Scope::Control {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(id, RpcError::insufficient_scope(Scope::Control)),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
             let Some(thread_id) =
                 require_thread_id(state.hub, state.client, &req.params, id.clone()).await?
             else {
@@ -262,8 +271,8 @@ pub(crate) async fn handle(
             {
                 Ok(true) => {
                     write_response(state.hub, state.client, ok_response(id, json!({}))).await?;
-                    // 广播给所有客户端（含本端）：内容层，按 thread 路由。订阅了
-                    // 该会话的连接就地更新头像，无需重拉 thread/listAll。
+                    // 广播给所有客户端（含本端）：列表层恒推（与 TagChanged / TitleChanged
+                    // 一致），未订阅该会话的远端连接也能同步刷新侧栏头像。
                     let _ = write_notification(
                         state.hub,
                         &Notification::AvatarChanged {
