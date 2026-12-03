@@ -16,7 +16,7 @@ parentTaskId?: string | null,
  */
 usage: AgentChildUsage, 
 /**
- * 该子任务的角色（`explore` / `plan` / `coding` / `review`），用于模型路由。
+ * 该子任务的角色（`explore` / `plan` / `coding` / `review` / `chore`），用于模型路由。
  *
  * `serde(default)` + `skip_serializing_if`：老 daemon 不回时读成 `None`，
  * 没指定角色时不发这个键——老客户端因此看不到任何新字段。
