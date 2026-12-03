@@ -216,8 +216,14 @@ fn effective_view(catalog: &ModelCatalog, cfg: &RuntimeConfig) -> Value {
 /// 键因此就是 `explore` / `plan` / `coding` / `review`，与 `models.json`、
 /// 前端枚举、TUI 共用同一套拼写。这里不用 `json!` 内联字段，是为了绕开
 /// 「空 map 被 `skip_serializing_if` 省掉」的问题（见 `model/list` 的调用点）。
+///
+/// 序列化不可能失败（`BTreeMap<enum-as-str, String>`），所以这里用 `expect`
+/// 把该不变量钉住：万一真的失败，宁可炸出告警也不要静默回一个 `{}` —— 那会让
+/// `model/list` 谎报「没有任何角色覆写」，而磁盘上明明有，前端随后据此写入
+/// 就会改错东西。
 fn role_models_view(catalog: &ModelCatalog) -> Value {
-    serde_json::to_value(&catalog.subagent_role_models).unwrap_or_else(|_| json!({}))
+    serde_json::to_value(&catalog.subagent_role_models)
+        .expect("a role->name map is always serializable")
 }
 
 /// One entry as the wire sees it: masked key + a `has_key` flag, **never** the

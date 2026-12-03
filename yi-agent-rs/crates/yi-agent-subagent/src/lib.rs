@@ -142,7 +142,13 @@ impl EffectiveKey {
 }
 
 /// 一个角色槽位：决定重建的键 + 该角色上次成功构建的派生件。
-type RoleSlot = (EffectiveKey, Arc<WorkerParts>);
+///
+/// 键里带上解析命中的目录条目名（`Option<String>`），而不只是连接字段：
+/// 把某个角色从 `explore_fast` 重新绑定到连接字段逐字节相同、只是改了个名的
+/// `explore_model` 时，`EffectiveKey` 会命中，若键里没有条目名就会一直沿用旧
+/// 派生件，把已不是绑定条目的旧名字回填进 `tasks.model`。带上名字后这种
+/// 重绑定会重建槽位，展示值随之更新。
+type RoleSlot = ((EffectiveKey, Option<String>), Arc<WorkerParts>);
 
 /// 按指纹重建派生件所需的一切。
 struct WorkerRefresh {
@@ -164,9 +170,9 @@ impl WorkerRefresh {
         role: Option<yi_agent_core::subagent::SubagentRole>,
     ) -> Option<Arc<WorkerParts>> {
         let catalog = self.watcher.current();
-        let (effective, _hit) =
+        let (effective, hit) =
             yi_agent_runtime::models::resolve_subagent_effective(&self.cfg, &catalog, role);
-        let key = EffectiveKey::of(&effective);
+        let key = (EffectiveKey::of(&effective), hit);
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((cached_key, parts)) = cache.get(&role)
             && *cached_key == key
@@ -2024,12 +2030,13 @@ fn spawn_model(args: &Value) -> Result<Option<String>, ToolResult> {
 /// is rejected so a typo fails loudly instead of silently running on the generic
 /// model.
 fn spawn_role(args: &Value) -> Result<Option<yi_agent_core::subagent::SubagentRole>, String> {
+    let rejected = || format!("role must be one of: {}", subagent_role_names());
     match args.get("role") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => yi_agent_core::subagent::SubagentRole::parse(value)
             .map(Some)
-            .ok_or_else(|| "role must be one of: explore, plan, coding, review".to_string()),
-        Some(_) => Err("role must be one of: explore, plan, coding, review".to_string()),
+            .ok_or_else(rejected),
+        Some(_) => Err(rejected()),
     }
 }
 
@@ -2369,6 +2376,25 @@ struct DaemonWaitAgentTool {
     root: Arc<crate::thread_root::ThreadRoot>,
 }
 
+/// The role names derived from the single source of truth so the schema enum and
+/// the rejection message cannot drift from `SubagentRole::ALL`.
+fn subagent_roles() -> Vec<&'static str> {
+    yi_agent_core::subagent::SubagentRole::ALL
+        .iter()
+        .map(|role| role.as_str())
+        .collect()
+}
+
+/// The schema's `enum` for the `role` property: exactly the four routing roles.
+fn subagent_role_enum() -> serde_json::Value {
+    serde_json::Value::from(subagent_roles())
+}
+
+/// The role names as one comma-separated list, for the rejection message.
+fn subagent_role_names() -> String {
+    subagent_roles().join(", ")
+}
+
 /// `spawn_agent` 面向模型的文案。
 ///
 /// 普通 worker（`DaemonSpawnAgentTool`）与应用级子代理
@@ -2408,7 +2434,7 @@ pub(crate) fn spawn_agent_schema() -> serde_json::Value {
             },
             "role": {
                 "type": "string",
-                "enum": ["explore", "plan", "coding", "review"],
+                "enum": subagent_role_enum(),
                 "description": "Optional specialization that selects the configured model for this child: 'explore' (codebase search and research), 'plan' (architecture and planning), 'coding' (implementation), 'review' (code review and verification). Omit for general tasks."
             }
         },
@@ -5912,6 +5938,109 @@ mod tests {
         );
     }
 
+    /// Rebinding a role to a differently *named* entry whose connection fields are
+    /// byte-identical must not keep serving the old display name: the cache key
+    /// carries the resolved entry name for exactly this case.
+    #[test]
+    fn worker_refresh_rebuilds_when_only_the_entry_name_changes() {
+        use yi_agent_core::subagent::SubagentRole::Explore;
+
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("models.json");
+        // Two entries with identical connection fields, different names/models.
+        let document = format!(
+            r#"{{"models":[{}],"default_model":"default","subagent_model":"sub","subagent_role_models":{{"explore":"explore_fast"}}}}"#,
+            [
+                route_entry("default", "default-model"),
+                route_entry("sub", "sub-model"),
+                route_entry("explore_fast", "same-model"),
+                route_entry("explore_renamed", "same-model"),
+            ]
+            .join(",")
+        );
+        std::fs::write(&path, &document).unwrap();
+        let refresh = refresh_for(&path);
+        assert_eq!(
+            refresh.parts(Some(Explore)).unwrap().display_model,
+            "explore_fast"
+        );
+
+        // Same connection fields, only the bound entry name changes.
+        std::fs::write(
+            &path,
+            document.replace(
+                r#""explore":"explore_fast""#,
+                r#""explore":"explore_renamed""#,
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            refresh.parts(Some(Explore)).unwrap().display_model,
+            "explore_renamed",
+            "a rename with identical connection fields must still refresh the display name"
+        );
+    }
+
+    /// A recorder that fails must never stop a worker from starting: the backfill
+    /// is display metadata, not a precondition.
+    #[tokio::test]
+    async fn a_failing_model_recorder_does_not_block_the_start() {
+        use yi_agent_core::subagent::SubagentRole::Explore;
+
+        struct FailingRecorder;
+        impl TaskModelRecorder for FailingRecorder {
+            fn record(&self, _task: &TaskId, _model: &str) -> anyhow::Result<()> {
+                anyhow::bail!("recorder is broken")
+            }
+        }
+
+        let directory = TempDir::new().unwrap();
+        let models_path = directory.path().join("models.json");
+        write_role_catalog(&models_path, "explore_fast", None);
+        let database = directory.path().join("runtime.sqlite");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        initialize_git_repository(&workspace);
+
+        let factory = Arc::new(
+            DaemonAgentWorkerFactory::new(
+                Arc::new(RecordingHangingProvider::default()),
+                Arc::new(ToolRegistry::new()),
+                AgentConfig::default(),
+                directory.path().join("runtime.sock"),
+            )
+            .with_workspace(workspace)
+            .with_catalog_watcher(
+                watcher_test_config(directory.path()),
+                yi_agent_runtime::models::CatalogWatcher::new(models_path),
+            )
+            .with_task_model_recorder(Arc::new(FailingRecorder)),
+        );
+        let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+        let session = coordinator.create_session().unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+        let child = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "Explore the codebase.".into(),
+                yi_agent_core::subagent::task::ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Explore),
+            )
+            .await
+            .unwrap();
+
+        // A broken recorder must be swallowed into a warning: the start has to
+        // succeed, because the backfill is display metadata only.
+        coordinator.start_worker(&session, &child).await.unwrap();
+    }
+
     #[test]
     fn worker_refresh_keeps_one_slot_per_role() {
         use yi_agent_core::subagent::SubagentRole::{Explore, Review};
@@ -6112,11 +6241,20 @@ mod tests {
 
     #[test]
     fn spawn_agent_schema_offers_a_closed_role_enum() {
+        use yi_agent_core::subagent::SubagentRole;
+
         let schema = spawn_agent_schema();
+        // Compared against the single source of truth, not a copied literal: if a
+        // role is added to `ALL` and not to the schema (or vice versa), this fails.
         assert_eq!(
             schema["properties"]["role"]["enum"],
-            json!(["explore", "plan", "coding", "review"]),
-            "the schema must offer exactly the four routing roles"
+            json!(
+                SubagentRole::ALL
+                    .iter()
+                    .map(|role| role.as_str())
+                    .collect::<Vec<_>>()
+            ),
+            "the schema must offer exactly the roles `SubagentRole::ALL` declares"
         );
         assert_eq!(
             schema["required"],
