@@ -40,12 +40,12 @@ export interface SubagentRow {
 }
 
 /** The four known role wire values and how they read. */
-const ROLE_LABELS: Readonly<Record<string, string>> = {
-  explore: "Explore",
-  plan: "Plan",
-  coding: "Coding",
-  review: "Review",
-};
+const ROLE_LABELS: ReadonlyMap<string, string> = new Map([
+  ["explore", "Explore"],
+  ["plan", "Plan"],
+  ["coding", "Coding"],
+  ["review", "Review"],
+]);
 
 /**
  * 一个角色在界面上怎么读，`null` 表示不该显示角标。
@@ -56,10 +56,12 @@ const ROLE_LABELS: Readonly<Record<string, string>> = {
 export function formatSubagentRoleLabel(role: string | null | undefined): string | null {
   const trimmed = role?.trim() ?? "";
   if (trimmed.length === 0) return null;
-  // Own-property lookup only: a bare index into a plain object would resolve
+  // A `Map` keyed by the wire value: a plain-object lookup would resolve
   // inherited members ("constructor", "__proto__", …) and hand a function or an
   // object to React as a child, which either silently drops the badge or throws.
-  if (Object.hasOwn(ROLE_LABELS, trimmed)) return ROLE_LABELS[trimmed];
+  // (`Object.hasOwn` would also do, but the project targets ES2020.)
+  const known = ROLE_LABELS.get(trimmed);
+  if (known !== undefined) return known;
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
