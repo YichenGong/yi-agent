@@ -175,7 +175,8 @@ function TreeRow({
         onClick={() => onOpen(row.taskId)}
         aria-current={selected ? "true" : undefined}
         // 完整 taskId 与状态词恒在无障碍名里：屏幕外也要能分辨「哪一个、什么状态」。
-        aria-label={`查看子 agent ${row.taskId}（${state.label}）`}
+        // 角色同理——徽标是颜色+边框信号，不写进名字的话读屏用户完全感知不到。
+        aria-label={`查看子 agent ${row.taskId}（${state.label}${roleLabel !== null ? `·${roleLabel}` : ""}）`}
         data-depth={depth}
         className={`group flex w-full min-w-0 items-start gap-2 border-l-2 py-1.5 pr-2 text-left transition-colors hover:bg-panel focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle ${
           selected ? "border-fg bg-raised" : "border-transparent"

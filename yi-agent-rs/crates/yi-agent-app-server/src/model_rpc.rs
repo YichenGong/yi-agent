@@ -434,7 +434,9 @@ fn set_subagent_role(path: &Path, params: &Value) -> Result<Value, RpcError> {
     match (outcome, requested) {
         (Some(_), _) => Ok(json!({ "ok": true })),
         (None, Some(name)) => Err(RpcError::model_not_found(&name)),
-        // 只有「清除」请求 + 外部改文件才会到这里：按成功处理。
+        // 只有「清除」请求 + 外部改文件才会到这里。请求要清除、绑定又已经被
+        // 别人删掉了，结果是所要求的状态，所以按成功返回；但它是**空操作**，
+        // 不是「刚清掉了一项」。调用方若关心「到底变没变」需要先读再写。
         (None, None) => Ok(json!({ "ok": true })),
     }
 }

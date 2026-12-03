@@ -361,23 +361,28 @@ pub struct ModelCatalog {
 /// 与 `models` 的「逐条过滤」同一口径：一次手写错误不该让用户的整份配置读不出来。
 fn role_models_from_value(
     value: Option<&serde_json::Value>,
-    source: &str,
+    // `&dyn Display` rather than `&str`: the disk path passes `path.display()`,
+    // which is zero-cost, so a watcher refresh does not allocate a path string
+    // just to carry a log field.
+    source: &dyn std::fmt::Display,
 ) -> BTreeMap<SubagentRole, String> {
     let Some(value) = value else {
         return BTreeMap::new();
     };
     let Some(object) = value.as_object() else {
-        tracing::warn!(source, "subagent_role_models is not an object; ignoring it");
+        tracing::warn!("%{source}: subagent_role_models is not an object; ignoring it");
         return BTreeMap::new();
     };
     let mut out = BTreeMap::new();
     for (key, raw) in object {
         let Some(role) = SubagentRole::parse(key) else {
-            tracing::warn!(source, role = %key, "unknown subagent role; ignoring it");
+            tracing::warn!("%{source}: unknown subagent role {key}; ignoring it");
             continue;
         };
         let Some(name) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            tracing::warn!(source, role = %key, "subagent role model is not a non-empty string; ignoring it");
+            tracing::warn!(
+                "%{source}: subagent role {key} model is not a non-empty string; ignoring it"
+            );
             continue;
         };
         out.insert(role, name.to_string());
@@ -394,7 +399,7 @@ where
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(role_models_from_value(
         value.as_ref(),
-        "models.json subagent_role_models",
+        &"models.json subagent_role_models",
     ))
 }
 
@@ -610,10 +615,8 @@ fn parse_catalog(text: &str, path: &Path) -> Result<ModelCatalog, serde_json::Er
         .get("subagent_model")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    catalog.subagent_role_models = role_models_from_value(
-        object.get("subagent_role_models"),
-        &path.display().to_string(),
-    );
+    catalog.subagent_role_models =
+        role_models_from_value(object.get("subagent_role_models"), &path.display());
     Ok(catalog)
 }
 
@@ -2178,6 +2181,43 @@ mod tests {
             !cleared
                 .subagent_role_models
                 .contains_key(&SubagentRole::Explore)
+        );
+    }
+
+    /// The on-disk and on-wire shape of a role binding is `{"<role>": "<entry>"}`
+    /// with the role spelled in snake_case. `model/list` and the desktop/TUI
+    /// pickers read exactly that shape, so pin it directly instead of only
+    /// asserting it transitively through a save/load round trip.
+    #[test]
+    fn a_role_binding_serializes_as_a_snake_case_role_to_entry_map() {
+        let catalog = ModelCatalog {
+            models: vec![entry("main"), entry("mini")],
+            default_model: Some("main".into()),
+            subagent_model: None,
+            subagent_role_models: [
+                (SubagentRole::Explore, "mini".to_string()),
+                (SubagentRole::Review, "main".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        let value = serde_json::to_value(&catalog).unwrap();
+        assert_eq!(
+            value["subagent_role_models"],
+            serde_json::json!({ "explore": "mini", "review": "main" }),
+            "role keys are the snake_case wire values, not the Rust variant names"
+        );
+
+        // An empty map is omitted entirely, so a legacy file keeps its shape.
+        let empty = ModelCatalog {
+            subagent_role_models: Default::default(),
+            ..catalog
+        };
+        let value = serde_json::to_value(&empty).unwrap();
+        assert!(
+            value.get("subagent_role_models").is_none(),
+            "no bindings must serialize to no key at all: {value}"
         );
     }
 }
