@@ -199,6 +199,27 @@ describe("buildIslandModel", () => {
     buildIslandModel(inputs, null);
     expect(inputs.map((i) => i.threadId)).toEqual(["b", "a"]);
   });
+
+  it("only excludes the current thread when both slot and threadId match", () => {
+    const remoteFinished: IslandInput = {
+      ...finished("a", 100),
+      slot: "gpu-1",
+    };
+    const localFinished = finished("a", 100);
+
+    // 当前打开 local:a 时，应排除 local:a，但不应误排除 gpu-1:a。
+    const m = buildIslandModel([localFinished, remoteFinished], "a", "local");
+    expect(m.finished).toHaveLength(1);
+    expect(m.finished[0].slot).toBe("gpu-1");
+    expect(m.finished[0].threadId).toBe("a");
+
+    // 反向用非默认槽位：若第三参数被忽略或写死成 "local"，这里会误排除 local:a，
+    // 只剩 gpu-1:a，下面的断言立刻失败（参数默认值的坑）。
+    const mirrored = buildIslandModel([localFinished, remoteFinished], "a", "gpu-1");
+    expect(mirrored.finished).toHaveLength(1);
+    expect(mirrored.finished[0].slot).toBe("local");
+    expect(mirrored.finished[0].threadId).toBe("a");
+  });
 });
 
 import { ISLAND_WIDTH_PX } from "./model";

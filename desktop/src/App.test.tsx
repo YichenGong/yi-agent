@@ -9753,6 +9753,61 @@ describe("App 灵动岛接线", () => {
     );
   });
 
+  /**
+   * 闭环接线：后台会话跑完 → 上报 `finished` → 打开该会话 → 最新一次
+   * `island_report` 就是完整空模型（spec §3.3 的 App 层闭环用例）。
+   *
+   * 钉的是主窗口 App 侧的接线：状态通知进来后模型确实带上 `finished`，
+   * `selectThread` 之后模型整帧清空，且这帧没被 `islandModelsEqual` 去重吞掉。
+   * 不满足于「没有 finished 行了」——那样旧实现也可能通过（模型没重算/没重发）。
+   *
+   * 根因不在这条用例的覆盖范围内，别指望它变红：jsdom 里 `island_report` 被
+   * mock，Rust 侧根本没跑；两条会话同属 `local` 槽，且 `selectThread` 会清未读。
+   * Rust 的空模型推送与 `island_resize` 守卫由 `island.rs` 的 `mod tests` 钉住，
+   * 跨槽位键控由 `model.test.ts` / `stateMachine.test.ts` 钉住。
+   */
+  it("clears the finished thread from the island once it is opened", async () => {
+    state.islandEnabledPreference = true;
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    await ready();
+
+    // t2 在后台跑完（当前会话仍是 t1）：岛上应出现一条 local:t2 的已完成行。
+    notify("turn/completed", {
+      thread_id: "t2",
+      turn_id: "u2",
+      status: "completed",
+      completed_at: 700,
+    });
+    await waitFor(() =>
+      expect(
+        reports().some((m) => {
+          const model = m as {
+            finished: Array<{ threadId: string; slot: string; outcome: string }>;
+          };
+          return model.finished.some(
+            (f) => f.threadId === "t2" && f.slot === "local" && f.outcome === "completed",
+          );
+        }),
+      ).toBe(true),
+    );
+
+    // 打开 t2（selectThread：setCurrentId + markRead + 清未读）。
+    fireEvent.click(screen.getByText("two"));
+
+    // 打开之后岛必须整帧变空，而不是继续挂着那条已完成行。
+    await waitFor(() =>
+      expect(reports()[reports().length - 1]).toEqual({
+        awaiting: [],
+        running: [],
+        finished: [],
+        finishedOverflow: 0,
+      }),
+    );
+  });
+
   it("debounces repeated identical renders into one report", async () => {
     state.islandEnabledPreference = true;
     await ready();

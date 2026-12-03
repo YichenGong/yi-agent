@@ -51,6 +51,36 @@ describe("detectPeekTrigger", () => {
     };
     expect(detectPeekTrigger(prev, EMPTY)).toBe(false);
   });
+
+  it("treats the same threadId in a different slot as a new item", () => {
+    const prevFinished: IslandModel = {
+      ...EMPTY,
+      finished: [
+        { slot: "local", threadId: "t1", title: "Local", outcome: "completed", completedAt: 1000 },
+      ],
+    };
+    const nextFinished: IslandModel = {
+      ...EMPTY,
+      finished: [
+        { slot: "gpu-1", threadId: "t1", title: "Remote", outcome: "completed", completedAt: 2000 },
+        { slot: "local", threadId: "t1", title: "Local", outcome: "completed", completedAt: 1000 },
+      ],
+    };
+    expect(detectPeekTrigger(prevFinished, nextFinished)).toBe(true);
+
+    const prevAwaiting: IslandModel = {
+      ...EMPTY,
+      awaiting: [{ slot: "local", threadId: "t1", title: "Local", awaitingSince: 1000 }],
+    };
+    const nextAwaiting: IslandModel = {
+      ...EMPTY,
+      awaiting: [
+        { slot: "local", threadId: "t1", title: "Local", awaitingSince: 1000 },
+        { slot: "gpu-1", threadId: "t1", title: "Remote", awaitingSince: 2000 },
+      ],
+    };
+    expect(detectPeekTrigger(prevAwaiting, nextAwaiting)).toBe(true);
+  });
 });
 
 describe("nextIslandPhase", () => {

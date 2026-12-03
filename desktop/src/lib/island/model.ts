@@ -102,6 +102,7 @@ export const ISLAND_WIDTH_PX = 472;
 export function buildIslandModel(
   inputs: readonly IslandInput[],
   currentId: string | null,
+  currentSlot: string = "local",
 ): IslandModel {
   const awaiting: IslandAwaiting[] = [];
   const running: IslandRunning[] = [];
@@ -122,8 +123,14 @@ export function buildIslandModel(
     if (input.status === "running") {
       running.push({ slot: input.slot, threadId: input.threadId, title: input.title });
     }
-    // 当前会话跑完不算「待关注」：用户正看着。等审批不受这条约束（决策 7）。
-    if (input.unread && input.threadId !== currentId) {
+    // 当前会话跑完不算「待关注」：用户正看着。必须同时匹配槽位与会话 id，
+    // 否则打开 local:t1 会误把另一台机器上的 t1 从已完成列表里滤掉。
+    // 等审批不受这条约束（决策 7）。
+    const isCurrent =
+      currentId !== null &&
+      input.threadId === currentId &&
+      input.slot === currentSlot;
+    if (input.unread && !isCurrent) {
       finished.push({
         slot: input.slot,
         threadId: input.threadId,

@@ -4666,6 +4666,7 @@ export default function App() {
       // `ownsThreadView`），故每一条都带当前槽位。浮窗跳转据此先切回来。
       collectIslandInputs(sess.groups, sess.pinned, store, activeSlotRef.current),
       sess.currentId,
+      activeSlotRef.current,
     );
     if (islandModelsEqual(islandModelRef.current, next)) return;
     // 先认下这一版再发：发不出去时下一帧会重算同一个模型，若这里不回退就会

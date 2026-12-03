@@ -223,11 +223,36 @@ pub fn apply_model<R: tauri::Runtime>(
     };
 
     if model.is_empty() {
+        // 必须先把空模型推给浮窗再隐藏：否则浮窗内部状态仍保留上一帧条目，
+        // 正在跑的收起动画结束后会上报正尺寸，且与 `island_state` 拉取结果不一致。
+        // 推送失败也照样收起：`island_report` 早已把快照写成空模型，窗口还留在
+        // 屏幕上就是「可见但空」的错位状态。故先取结果、hide 之后再抛错误。
+        let emitted = emit_model(app, model);
         window.hide()?;
+        emitted?;
         return Ok(());
     }
 
     show_model(app, &window, model)
+}
+
+/// 定向把一帧模型推给浮窗（无论空或非空）。
+///
+/// 空模型也走推送：浮窗只在收到事件时才会清掉上一帧的条目与计时器，
+/// 只 `hide()` 窗口会把它的 React 状态留在原地（本函数存在的全部理由）。
+fn emit_model<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    model: IslandModel,
+) -> tauri::Result<()> {
+    use tauri::{Emitter, EventTarget};
+
+    app.emit_to(
+        EventTarget::AnyLabel {
+            label: ISLAND_WINDOW.to_string(),
+        },
+        "island://model",
+        model,
+    )
 }
 
 /// 把一帧非空模型推给已经存在的窗口并让它可见。
@@ -236,18 +261,10 @@ fn show_model<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     model: IslandModel,
 ) -> tauri::Result<()> {
-    use tauri::{Emitter, EventTarget};
-
     // 先推模型再显示：顺序反了会先看到上一帧的旧内容。
     // 窗口真正的尺寸由前端测完通过 `island_resize` 设置（那里也会 `show`），
     // 这里的 `show` 只保证「有内容就一定可见」。
-    app.emit_to(
-        EventTarget::AnyLabel {
-            label: ISLAND_WINDOW.to_string(),
-        },
-        "island://model",
-        model,
-    )?;
+    emit_model(app, model)?;
     // 每次真正要显示之前对一次屏幕几何：插拔外接屏 / 切主屏后，浮窗的刘海
     // 占位与居中位置都要跟着变（设计文档 §2.3）。
     sync_screen_info(app, window);
@@ -423,6 +440,16 @@ pub fn island_resize<R: tauri::Runtime>(
         return Ok(());
     }
 
+    // 快照已空说明主窗口已宣告空闲：拒绝任何迟到的正尺寸回调（例如收起动画的
+    // 260ms 兜底定时器），防止把刚隐藏的窗口重新拉回屏幕。
+    if app
+        .try_state::<IslandSnapshot>()
+        .is_some_and(|snapshot| snapshot.is_empty())
+    {
+        let _ = window.hide();
+        return Ok(());
+    }
+
     // 尺寸贴着内容：透明窗口里多出来的每一像素都会挡住下面的点击
     // （设计文档 §6.3），所以这里不做「最小宽度」之类的兜底。
     window
@@ -554,6 +581,11 @@ impl IslandSnapshot {
                 finished_overflow: 0,
             },
         }
+    }
+
+    /// 当前快照是否为空模型。锁中毒时按空处理，避免把窗口凭空拉回可见。
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().map(|guard| guard.is_empty()).unwrap_or(true)
     }
 
     /// 这条 `(slot, thread_id)` 是否出现在浮窗当前看到的模型里。
@@ -992,6 +1024,147 @@ mod tests {
         };
         let value = serde_json::to_value(&model).expect("must serialize");
         assert_eq!(value["awaiting"][0]["slot"], "gpu-1");
+    }
+
+    /// 空模型必须先把空模型推给浮窗，再隐藏窗口。
+    ///
+    /// 主因回归：`apply_model` 的空分支原先只 `hide()`、从不发 `island://model`，
+    /// 浮窗 React 状态因此停在上一帧；收起动画结束后的正尺寸回调又把窗口拉回来，
+    /// 用户看到「打开了已完成任务，岛上还留着它」，再点那条残留行则因为
+    /// `IslandSnapshot` 已空而被 `island_open_thread` 拒绝、表现为点了没反应。
+    ///
+    /// 为什么不断言 `is_visible()`：`tauri::test` 的 MockRuntime 把 `is_visible`
+    /// 硬编码成常量 `Ok(true)`（tauri-2.11.6 `src/test/mock_runtime.rs:777`），
+    /// `hide` / `show` 都是不记账的空操作。写 `!is_visible()` 恒假、写
+    /// `is_visible()` 恒真，两种断言都不反映真实行为。所以这里断言**可观测的
+    /// 事件载荷**，那才是浮窗真正消费的东西。
+    #[test]
+    fn apply_model_emits_empty_model_before_hiding_existing_window() {
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+
+        let app = tauri::test::mock_app();
+        let island = tauri::WebviewWindowBuilder::new(&app, ISLAND_WINDOW, Default::default())
+            .visible(true)
+            .build()
+            .expect("mock island window");
+
+        let received: Arc<Mutex<Vec<IslandModel>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        island.listen("island://model", move |event| {
+            if let Ok(model) = serde_json::from_str::<IslandModel>(event.payload()) {
+                sink.lock().unwrap().push(model);
+            }
+        });
+
+        let empty = IslandModel {
+            awaiting: vec![],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        };
+        apply_model(app.handle(), empty.clone()).expect("apply_model must succeed");
+
+        let payloads = received.lock().unwrap();
+        assert_eq!(
+            payloads.as_slice(),
+            &[empty],
+            "empty model must be emitted to the island view so it clears stale state and timers"
+        );
+    }
+
+    /// 快照为空时，迟到的正尺寸上报不得走「显示」那条路径；快照非空时必须走。
+    ///
+    /// 为什么用 `island://screen` 做探针：MockRuntime 上报不了可见性（见上一条
+    /// 测试的说明），而 `island_resize` 的完整路径必定经过 `sync_screen_info`，
+    /// 它在几何变化时发 `island://screen`；空快照守卫在到达那里之前就返回。
+    /// 所以「屏幕同步事件有没有发出」精确对应「守卫有没有短路」。
+    #[test]
+    fn island_resize_does_not_reshow_when_snapshot_is_empty() {
+        use std::sync::{Arc, Mutex};
+        use tauri::{Listener, Manager};
+
+        let app = tauri::test::mock_app();
+        app.manage(IslandSnapshot::new());
+        app.manage(IslandScreenSnapshot::new());
+        let island = tauri::WebviewWindowBuilder::new(&app, ISLAND_WINDOW, Default::default())
+            .visible(false)
+            .build()
+            .expect("mock island window");
+
+        // 先塞一份与默认值不同的几何：全路径一旦跑到 `sync_screen_info`，
+        // `update_if_changed` 必然认为变了并发事件（默认值是 0/0/0/无刘海）。
+        app.state::<IslandScreenSnapshot>().update_if_changed(
+            crate::island_macos::ScreenNotchInfo {
+                has_notch: true,
+                notch_width: 180.0,
+                notch_height: 32.0,
+                screen_width: 3000.0,
+            },
+        );
+
+        let screens: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&screens);
+        island.listen("island://screen", move |event| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap_or(serde_json::Value::Null));
+        });
+
+        // 快照为空：守卫必须短路，屏幕同步一次都不该发生。
+        island_resize(island.clone(), 220.0, 32.0).expect("resize must succeed");
+        assert!(
+            screens.lock().unwrap().is_empty(),
+            "a late positive resize must short-circuit while the snapshot is empty \
+             (reaching screen-sync would mean it took the show path)"
+        );
+
+        // 快照非空：完整路径必须跑到，屏幕同步恰好一次（首次 0x0 隐藏后的自愈）。
+        app.state::<IslandSnapshot>().record(&IslandModel {
+            awaiting: vec![],
+            running: vec![IslandRunning {
+                thread_id: "r1".into(),
+                slot: "local".into(),
+                title: "Running".into(),
+            }],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+        island_resize(island.clone(), 220.0, 32.0).expect("resize must succeed");
+        assert_eq!(
+            screens.lock().unwrap().len(),
+            1,
+            "positive resize must still run the full path when the snapshot is non-empty"
+        );
+    }
+
+    /// `is_empty()` 只是最新一帧的镜像：初始为空、记录非空后为假、再记空回到真。
+    #[test]
+    fn snapshot_is_empty_tracks_latest_model() {
+        let snapshot = IslandSnapshot::new();
+        assert!(snapshot.is_empty());
+
+        snapshot.record(&IslandModel {
+            awaiting: vec![],
+            running: vec![],
+            finished: vec![IslandFinished {
+                thread_id: "t1".into(),
+                slot: "local".into(),
+                title: "Done".into(),
+                outcome: "completed".into(),
+                completed_at: 100,
+            }],
+            finished_overflow: 0,
+        });
+        assert!(!snapshot.is_empty());
+
+        snapshot.record(&IslandModel {
+            awaiting: vec![],
+            running: vec![],
+            finished: vec![],
+            finished_overflow: 0,
+        });
+        assert!(snapshot.is_empty());
     }
 
     #[test]
