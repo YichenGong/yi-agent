@@ -212,6 +212,13 @@ describe("buildIslandModel", () => {
     expect(m.finished).toHaveLength(1);
     expect(m.finished[0].slot).toBe("gpu-1");
     expect(m.finished[0].threadId).toBe("a");
+
+    // 反向用非默认槽位：若第三参数被忽略或写死成 "local"，这里会误排除 local:a，
+    // 只剩 gpu-1:a，下面的断言立刻失败（参数默认值的坑）。
+    const mirrored = buildIslandModel([localFinished, remoteFinished], "a", "gpu-1");
+    expect(mirrored.finished).toHaveLength(1);
+    expect(mirrored.finished[0].slot).toBe("local");
+    expect(mirrored.finished[0].threadId).toBe("a");
   });
 });
 

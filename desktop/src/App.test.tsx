@@ -9754,18 +9754,17 @@ describe("App 灵动岛接线", () => {
   });
 
   /**
-   * 闭环回归：后台会话跑完 → 岛上出现该已完成行 → 打开它 → 岛立即变空。
+   * 闭环接线：后台会话跑完 → 上报 `finished` → 打开该会话 → 最新一次
+   * `island_report` 就是完整空模型（spec §3.3 的 App 层闭环用例）。
    *
-   * 这条用例钉的是用户报的那个现象：「已经打开了已完成的任务，灵动岛上依然显示
-   * 该任务」，再点那条残留行还没反应。断链有两处，缺一条这条用例就不该绿：
-   * 1. Rust 侧 `apply_model` 收到空模型时只 `hide()`、从不推 `island://model`，
-   *    浮窗 React 状态停在上一帧；收起动画结束后的 `island_resize` 又无条件
-   *    `window.show()`，把空快照下的窗口拉回屏幕（残留行就在那里，点它会被
-   *    `IslandSnapshot` 的校验拒掉，表现为点了没反应）。
-   * 2. 前端 `buildIslandModel` 排除「当前会话」时只比 `threadId`、不比槽位。
+   * 钉的是主窗口 App 侧的接线：状态通知进来后模型确实带上 `finished`，
+   * `selectThread` 之后模型整帧清空，且这帧没被 `islandModelsEqual` 去重吞掉。
+   * 不满足于「没有 finished 行了」——那样旧实现也可能通过（模型没重算/没重发）。
    *
-   * 所以这里不满足于「没有 finished 行了」——那样在旧实现里也可能通过（模型
-   * 压根没重算或没重发）。断言的是**最新一次上报就是完整空模型**。
+   * 根因不在这条用例的覆盖范围内，别指望它变红：jsdom 里 `island_report` 被
+   * mock，Rust 侧根本没跑；两条会话同属 `local` 槽，且 `selectThread` 会清未读。
+   * Rust 的空模型推送与 `island_resize` 守卫由 `island.rs` 的 `mod tests` 钉住，
+   * 跨槽位键控由 `model.test.ts` / `stateMachine.test.ts` 钉住。
    */
   it("clears the finished thread from the island once it is opened", async () => {
     state.islandEnabledPreference = true;

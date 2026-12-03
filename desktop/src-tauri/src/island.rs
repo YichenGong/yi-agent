@@ -225,8 +225,11 @@ pub fn apply_model<R: tauri::Runtime>(
     if model.is_empty() {
         // 必须先把空模型推给浮窗再隐藏：否则浮窗内部状态仍保留上一帧条目，
         // 正在跑的收起动画结束后会上报正尺寸，且与 `island_state` 拉取结果不一致。
-        emit_model(app, model)?;
+        // 推送失败也照样收起：`island_report` 早已把快照写成空模型，窗口还留在
+        // 屏幕上就是「可见但空」的错位状态。故先取结果、hide 之后再抛错误。
+        let emitted = emit_model(app, model);
         window.hide()?;
+        emitted?;
         return Ok(());
     }
 
