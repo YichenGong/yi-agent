@@ -5809,6 +5809,47 @@ describe("App 远端图片上传", () => {
     });
   });
 
+  it("silently pre-warms a cold remote thread as soon as images are picked before upload finishes", async () => {
+    asRemote();
+    let releaseUpload: (() => void) | null = null;
+    state.dataSources["image/upload/begin"] = async () => {
+      await new Promise<void>((resolve) => { releaseUpload = resolve; });
+      return { uploadId: "u1", chunkSize: 1024 };
+    };
+    state.dataSources["image/upload/chunk"] = () => ({});
+    state.dataSources["image/upload/commit"] = () => ({
+      uploadId: "u1",
+      path: ".yi-agent/uploads/u1.png",
+    });
+    state.dataSources["thread/resume"] = (params) => ({
+      thread_id: (params as { threadId: string }).threadId,
+      cwd: "/w",
+      model: "m",
+      permission_mode: "normal",
+    });
+    render(<App />);
+    await waitForColdOpen();
+
+    // 启动选图（上传会卡在 begin），预热必须已经发出。
+    const picking = pickImagesRemote([
+      new File([new Uint8Array([1, 2, 3])], "截图.png", { type: "image/png" }),
+    ]);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    const resumeReq = clients[0].requests.find((r) => r.method === "thread/resume");
+    expect((resumeReq?.params as { skipHistory?: boolean })?.skipHistory).toBe(true);
+
+    // 等分片上传真的进到被扣住的 `begin`（此刻 `releaseUpload` 已就绪），再放行。
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "image/upload/begin")).toBe(true),
+    );
+    // TS 的控制流把闭包内赋值的 `let` 收窄成 never（同既有 `releaseActivation` 用例），
+    // 故显式取回可调用类型再放行上传。
+    (releaseUpload as (() => void) | null)?.();
+    await picking;
+  });
+
   it("keeps the successful files and reports the failed ones in place", async () => {
     asRemote();
     uploadServer({ failBeginFor: "坏的" });
@@ -10688,20 +10729,107 @@ describe("App remote stage2 paged history + lazy activation", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
 
+    // 生命周期变了：首个**非空**击键先发起一次后台静默预热（attempt 1），
+    // 点击发送之前 resume 就已经在途。这次预热失败必须对用户静默——不弹
+    // 「运行环境未就绪」横幅、草稿原样保留、一条 turn 都不发。
     typeMobile("keep my draft");
-    clickSend();
     await waitFor(() => expect(resumes()).toHaveLength(1));
-    // 失败：草稿保留、一条 turn 都不发。
+    // 等预热失败的 catch 落地（它只写 activationError，不写 lastError）。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     await waitFor(() =>
       expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe("keep my draft"),
     );
+    expect(document.body.textContent).not.toContain("运行环境未就绪");
     expect(requests("turn/start")).toHaveLength(0);
 
-    // 再次发送清掉旧 activationError 并重试激活，成功后继续发出。
+    // 点击发送：send() 清掉上次预热的失败记录并重试（attempt 2），成功后发出。
     clickSend();
     await waitFor(() => expect(resumes()).toHaveLength(2));
     expect((resumes()[1].params as { skipHistory?: boolean }).skipHistory).toBe(true);
     await waitFor(() => expect(requests("turn/start").length).toBe(1));
+    expect(attempt).toBe(2);
+  });
+
+  it("silently pre-warms a cold remote thread on first non-empty draft without repeating on further keystrokes", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+    });
+    state.dataSources["thread/resume"] = (params) => resumeOk((params as { threadId: string }).threadId);
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+    expect(resumes()).toHaveLength(0);
+
+    // 仅输入空白字符不触发预热。
+    typeMobile("   ");
+    expect(resumes()).toHaveLength(0);
+
+    // 输入首个非空字符：后台发起一次轻量激活，不发 turn/start。
+    typeMobile("h");
+    await waitFor(() => expect(resumes()).toHaveLength(1));
+    expect((resumes()[0].params as { skipHistory?: boolean }).skipHistory).toBe(true);
+    expect(requests("turn/start")).toHaveLength(0);
+
+    // 继续打字不重复触发。
+    typeMobile("hello there");
+    expect(resumes()).toHaveLength(1);
+
+    // 发送直接走 turn/start，不再额外 resume。
+    clickSend();
+    await waitFor(() => expect(requests("turn/start").length).toBe(1));
+    expect(resumes()).toHaveLength(1);
+  });
+
+  it("suppresses pre-warm error banner and retry storm while typing, then retries on send and after reconnect", async () => {
+    asRemote();
+    state.dataSources["thread/readItems"] = () => ({
+      items: [item("i-42", "tail message")], hasOlder: false, oldestItemId: "i-42",
+    });
+    let attempt = 0;
+    state.dataSources["thread/resume"] = (params) => {
+      attempt += 1;
+      if (attempt === 1) throw { code: -32602, message: "prewarm boom" };
+      return resumeOk((params as { threadId: string }).threadId);
+    };
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+
+    // 首次打字触发预热并失败：静默不弹错误，继续打字不再重发。
+    typeMobile("h");
+    await waitFor(() => expect(resumes()).toHaveLength(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.body.textContent).not.toContain("prewarm boom");
+    expect(document.body.textContent).not.toContain("运行环境未就绪");
+
+    typeMobile("hello");
+    typeMobile("hello world");
+    expect(resumes()).toHaveLength(1);
+
+    // 点发送会清掉旧错并重试激活，成功后发出。
+    clickSend();
+    await waitFor(() => expect(resumes()).toHaveLength(2));
+    await waitFor(() => expect(requests("turn/start").length).toBe(1));
+
+    // 断线重连后再次失败 -> 再重连 -> 打字可重新触发预热。
+    attempt = 0;
+    act(() => {
+      for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 });
+    });
+    await waitFor(() => expect(clients.length).toBe(2));
+    // 新连接要先把会话冷开回来（正文出现、对账收敛），否则输入框还不可用。
+    await waitFor(() =>
+      expect(clients[1].requests.some((r) => r.method === "thread/readItems")).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText("tail message")).toBeTruthy());
+
+    typeMobile("x");
+    await waitFor(() =>
+      expect(clients[1].requests.filter((r) => r.method === "thread/resume")).toHaveLength(1),
+    );
   });
 
   it("resets runtimeState on reconnect and activates before reading the diff", async () => {

@@ -2697,6 +2697,27 @@ export default function App() {
   ensureRuntimeActiveRef.current = ensureRuntimeActive;
 
   /**
+   * 后台静默预热冷态远端会话（仅在开始输入非空草稿或选图后调用）。
+   *
+   * 护栏：
+   * - 仅远端在线且列表已对账时触发；
+   * - 只针对 `runtimeState === "cold"` 且无上次失败记录（`activationError == null`）的会话，
+   *   避免预热失败后在每次击键上形成重试风暴；
+   * - 运行中/待审批或正文尚在加载/加载失败的会话不预热。
+   */
+  const maybePrewarmRuntime = (id: string): void => {
+    if (!isRemoteClient()) return;
+    if (offline || !listSyncedRef.current || !clientRef.current) return;
+    const view = store.peek(id);
+    if (!view) return;
+    if (view.runtimeState !== "cold") return;
+    if (view.activationError) return;
+    if (view.status === "running" || view.status === "awaiting_approval") return;
+    if (view.syncState === "syncing" || view.syncState === "failed") return;
+    void ensureRuntimeActive(id);
+  };
+
+  /**
    * 新建会话。`cwd` 只在**本地**槽位下发送（见 `threadStartParams`）：远端
    * 模式下本机路径在远端机器上不存在，送过去只会让 `canonicalize` 失败。
    *
@@ -4281,6 +4302,10 @@ export default function App() {
     // 一个就会让 iOS 静默地什么都不弹。
     const files = await pickImageFiles();
     if (files.length === 0) return;
+    // 预热与随后的分片上传并行：用户还在等上传时，运行环境已经在建了。
+    // 放在这里而不是 `pickImageFiles()` 之前——那会插入一次多余调用，干扰 iOS
+    // 系统选择器必须在用户手势同一任务里被打开这条约束（见上）。
+    maybePrewarmRuntime(id);
 
     const problems: string[] = [];
     const accepted: PendingAttachment[] = [];
@@ -4369,6 +4394,11 @@ export default function App() {
   const changeDraft = (text: string, id: string | null = store.currentId) => {
     if (!id) return;
     store.setDraft(id, text);
+    // 冷态远端会话：第一个非空字符就后台预热运行环境，把唤醒开销挪到打字阶段
+    // （spec §3.1）。空白字符不触发；旁支草稿走 `sideSessionRef.setDraft`，不经过这里。
+    if (text.trim().length > 0) {
+      maybePrewarmRuntime(id);
+    }
     force((v) => v + 1);
   };
   // `useSideSession` 首问失败时把原问题还回输入框（避免吞掉用户输入）。
