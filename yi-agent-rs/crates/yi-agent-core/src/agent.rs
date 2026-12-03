@@ -224,11 +224,13 @@ impl Default for AgentConfig {
             compact_threshold: Some(100_000),
             compact_user_budget_tokens: crate::compact::DEFAULT_COMPACT_USER_BUDGET_TOKENS,
             compact_tool_budget_tokens: crate::compact::DEFAULT_COMPACT_TOOL_BUDGET_TOKENS,
-            // Default idle timeout: 60s between provider events. This is
-            // intentionally generous (LLMs can pause between deltas while
-            // thinking) but bounded so a stalled connection eventually
-            // resolves instead of hanging forever.
-            think_idle_timeout: Some(std::time::Duration::from_secs(60)),
+            // Default idle timeout: 300s between provider events. Matches the
+            // HTTP layer's 300s read_timeout: some providers/gateways buffer an
+            // entire tool_call argument payload (e.g. writing a large file)
+            // before flushing it as a single SSE frame, during which no deltas
+            // arrive for over a minute. Still bounded so a genuinely dead
+            // connection resolves instead of hanging forever.
+            think_idle_timeout: Some(std::time::Duration::from_secs(300)),
             think_stall_retry_limit: 3,
             think_stall_backoff_base: std::time::Duration::from_secs(2),
             provider_error_retry_limit: 3,
@@ -6325,6 +6327,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn default_think_idle_timeout_matches_300s_http_read_timeout() {
+        assert_eq!(
+            AgentConfig::default().think_idle_timeout,
+            Some(std::time::Duration::from_secs(300)),
+        );
+    }
+
     /// When the provider stream emits a TextDelta then stalls (no Stop event),
     /// the agent must not hang forever. It should detect the idle stall and
     /// emit a terminal event (Done or Error) within a bounded time.
@@ -6333,7 +6343,7 @@ mod tests {
         let provider = Arc::new(StallAfterDeltaProvider);
         let tools = Arc::new(ToolRegistry::new());
         // Short idle timeout so the test runs fast (the stall is detected
-        // quickly instead of waiting for the 60s default). Stall retries are
+        // quickly instead of waiting for the 300s default). Stall retries are
         // disabled here: this test asserts the *terminal* outcome, and the
         // retry path is covered by the dedicated stall-retry tests below.
         let config = AgentConfig {
