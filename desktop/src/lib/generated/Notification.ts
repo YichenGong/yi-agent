@@ -32,7 +32,7 @@ reason: string, } } | { "method": "thread/reasoningEffortChanged", "params": { t
  * 可选：旧服务端不发这个字段，客户端退回自己的墙钟（只会多亮一次蓝点，
  * 不会漏），故不必为一个「更好一点」的时间戳把线协议变成破坏性变更。
  */
-completed_at?: number | null, } } | { "method": "turn/interjectionsReturned", "params": { thread_id: string, turn_id: string, items: Array<string>, } } | { "method": "turn/retry", "params": { thread_id: string, turn_id: string, attempt: number, max: number, 
+completed_at?: number | null, } } | { "method": "turn/interjectionsReturned", "params": { thread_id: string, turn_id: string, items: Array<string>, } } | { "method": "turn/interjectionQueued", "params": { thread_id: string, turn_id: string, interjection_id: string, text: string, } } | { "method": "turn/retry", "params": { thread_id: string, turn_id: string, attempt: number, max: number, 
 /**
  * Why the turn is being retried: `"idle_stall"` or `"request_timeout"`.
  */
