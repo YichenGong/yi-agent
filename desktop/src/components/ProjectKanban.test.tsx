@@ -949,6 +949,113 @@ describe("ProjectKanban", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
+
+  it("选中的卡从板面消失时抽屉关闭（而不是留一个指向已删卡的抽屉）", async () => {
+    let cards: unknown[] = [
+      { id: "gone", title: "会被归档的卡", state: "awaiting_merge" },
+      { id: "stay", title: "留下的卡", state: "running" },
+    ];
+    const call = vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/board") {
+        return { state: "ok", board: { cards } };
+      }
+      return { status: "ok" };
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("会被归档的卡"));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    // 下一轮轮询里这张卡已经不在了（合并成功后被归档）。点刷新触发一次真实重读。
+    cards = [{ id: "stay", title: "留下的卡", state: "running" }];
+    fireEvent.click(screen.getByRole("button", { name: "刷新看板" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("卡消失后同 id 的卡再出现，抽屉不会自己弹回来", async () => {
+    // 只把 `selectedCard` 算成 null 是不够的：残留的 `selectedCardId` 会让这张
+    // 同 id 的卡重新出现时抽屉自动打开，看起来像界面自己点了用户。
+    let cards: unknown[] = [
+      { id: "flappy", title: "会先消失的卡", state: "awaiting_merge" },
+    ];
+    const call = vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/board") {
+        return { state: "ok", board: { cards } };
+      }
+      return { status: "ok" };
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("会先消失的卡"));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    cards = [];
+    fireEvent.click(screen.getByRole("button", { name: "刷新看板" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 同 id 重新出现在板面上。
+    cards = [{ id: "flappy", title: "会先消失的卡", state: "awaiting_merge" }];
+    fireEvent.click(screen.getByRole("button", { name: "刷新看板" }));
+
+    expect(await screen.findByText("会先消失的卡")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("桌面端筛选筛空时给出一键清除筛选，而不是四列各说「无匹配卡片」", async () => {
+    const call = boardWith([
+      { id: "run", title: "正常运行中", state: "running" },
+      { id: "ok", title: "已完成的任务", state: "done" },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("正常运行中")).toBeTruthy();
+    // 两张都不是「需关注」，点开后面板一张不剩。
+    fireEvent.click(screen.getByRole("button", { name: /需关注/ }));
+
+    expect(screen.getByText("没有匹配的卡片")).toBeTruthy();
+    // 四列骨架仍在（不是塌成一块）；两张卡分别落在「进行中」「已完成」，
+    // 因此是这两列各自说「无匹配卡片」，另外两列本来就空，仍是「暂无任务」。
+    expect(kanbanColumn("queued")).toBeTruthy();
+    expect(kanbanColumn("done")).toBeTruthy();
+    expect(screen.getAllByText("无匹配卡片")).toHaveLength(2);
+    expect(screen.getAllByText("暂无任务")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+
+    expect(screen.getByText("正常运行中")).toBeTruthy();
+    expect(screen.getByText("已完成的任务")).toBeTruthy();
+    expect(screen.queryByText("没有匹配的卡片")).toBeNull();
+  });
+
+  it("顶栏的「关闭看板」回调经容器转发出去", async () => {
+    const onClose = vi.fn();
+    const call = boardWith([{ id: "c1", title: "随便一张卡", state: "queued" }]);
+    render(
+      <ProjectKanban
+        enabled
+        project="/proj/a"
+        call={call}
+        onClose={onClose}
+      />,
+    );
+
+    // 容器必须把 `onClose` 一直传到 `KanbanHeader`：漏传就只剩一个点了没反应的
+    // 按钮（`App.tsx` 已把旧的关闭入口整段删掉，这里是唯一出口）。
+    fireEvent.click(
+      await screen.findByRole("button", { name: "关闭看板" }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("板子本来就空时不给「清除筛选」——那是四列「暂无任务」", async () => {
+    const call = boardWith([]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findAllByText("暂无任务")).toHaveLength(4);
+    expect(screen.queryByText("没有匹配的卡片")).toBeNull();
+    expect(screen.queryByRole("button", { name: "清除筛选" })).toBeNull();
+  });
 });
 
 describe("ProjectKanban (mobile)", () => {

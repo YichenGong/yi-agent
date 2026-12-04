@@ -289,4 +289,29 @@ describe("MobileKanbanView", () => {
     fireEvent.click(screen.getByRole("button", { name: "打开会话" }));
     expect(onOpenThread).toHaveBeenCalledWith("t-1");
   });
+  it("正在合并的卡不给任何合并动作（与桌面卡片同一条判据）", () => {
+    const onMergeCancel = vi.fn();
+    const onMergeRequest = vi.fn();
+
+    // payload 把 `merging` 与 `awaiting_merge` 同时给出。旧实现只在
+    // `merge_queued` 分支上额外判了 `!merging`，`awaiting_merge` 分支没有兜底，
+    // 于是合并中的卡会冒出一个「合并」按钮（点了没有语义）。桌面卡片是先判
+    // `merging` 直接 return，手机端必须走同一条判据。
+    renderView(
+      [
+        {
+          id: "c1",
+          title: "正在合并的卡",
+          state: "awaiting_merge",
+          merging: true,
+          thread_id: "t-1",
+        },
+      ],
+      { onMergeCancel, onMergeRequest, mergeBusy: true },
+    );
+
+    expect(screen.queryByRole("button", { name: "取消排队" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "加入合并队列" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "合并" })).toBeNull();
+  });
 });

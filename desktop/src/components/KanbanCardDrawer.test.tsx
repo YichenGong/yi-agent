@@ -5,9 +5,23 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { toCards } from "../lib/kanbanColumns";
 import { KanbanCardDrawer } from "./KanbanCardDrawer";
 
+/** jsdom 里 navigator.clipboard 的原始形态，供 afterEach 还原。 */
+const originalClipboard = Object.getOwnPropertyDescriptor(
+  navigator,
+  "clipboard",
+)?.value ?? null;
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  // 恢复被 `Object.defineProperty` 覆盖的 clipboard：jsdom 的 navigator 在同一
+  // worker 内跨用例复用，留着桩会让后续用例读到假的 writeText。
+  if (originalClipboard !== null) {
+    Object.defineProperty(navigator, "clipboard", {
+      value: originalClipboard,
+      configurable: true,
+    });
+  }
 });
 
 describe("KanbanCardDrawer", () => {

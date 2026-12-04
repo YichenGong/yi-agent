@@ -152,6 +152,19 @@ export function ProjectKanban({
   const projectRef = useRef(project);
   projectRef.current = project;
 
+  /**
+   * 组件是否仍挂载。合并动作是异步的，用户可以在应答回来之前直接关掉看板；
+   * `projectRef` 只能挡住「换了项目」，挡不住「整个组件已经卸载」——那时再写
+   * state 就是往一个已经不存在的树里写。卸载后一律不再写。
+   */
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   // 换项目就清掉上一个项目的在途标记、错误条与筛选态：它们只对旧项目有意义。
   // 「已完成」的展开态也一并收掉：新项目该从折叠态开始，而不是继承上一个项目
   // 的展开动作。
@@ -203,6 +216,19 @@ export function ProjectKanban({
     }
   }, [filteredColumns.done.length]);
 
+  // 选中的卡从板面消失（合并后被归档、被删）时，把 id 也一并清掉。
+  // 只把 `selectedCard` 算成 `null` 还不够：id 留着的话，同一张卡若在本轮会话
+  // 里又回到板面上（重读、重新入队），抽屉会自己莫名其妙地又弹开。
+  // 只在这个 id 确实已经不存在时才写，避免 `cards` 每轮轮询都触发多余渲染。
+  useEffect(() => {
+    if (
+      selectedCardId !== null &&
+      !cards.some((card) => card.id === selectedCardId)
+    ) {
+      setSelectedCardId(null);
+    }
+  }, [cards, selectedCardId]);
+
   /** 把动作结果收敛成一句可读的话；`ok` 返回 null（没有错误）。 */
   const resultError = useCallback(
     (result: MergeActionResult, fallback: string): string | null => {
@@ -231,7 +257,7 @@ export function ProjectKanban({
           project: boundProject,
           cardId,
         })) as MergeActionResult;
-        if (projectRef.current !== boundProject) return;
+        if (!mountedRef.current || projectRef.current !== boundProject) return;
         const denied = resultError(result, deniedFallback);
         if (denied !== null) {
           setActionError(denied);
@@ -242,14 +268,14 @@ export function ProjectKanban({
         setActionError(null);
         refresh();
       } catch (error) {
-        if (projectRef.current !== boundProject) return;
+        if (!mountedRef.current || projectRef.current !== boundProject) return;
         setActionError(errorText(error));
         // 传输层/后端拒绝同样是「板面已经比界面新」：典型是点取消时 daemon
         // 恰好已把这卡拉起来合并（`merge_cancel` 拒绝），此时看板应立刻显示
         // 「合并中」，而不是停在旧的「取消排队」上等下一轮轮询。
         refresh();
       } finally {
-        if (projectRef.current === boundProject) {
+        if (mountedRef.current && projectRef.current === boundProject) {
           setPendingCards((prev) => {
             if (!(cardId in prev)) return prev;
             const next = { ...prev };
@@ -305,15 +331,17 @@ export function ProjectKanban({
           actionId: block.actionId,
           ...(targetState === undefined ? {} : { targetState }),
         });
-        if (projectRef.current !== boundProject) return;
+        if (!mountedRef.current || projectRef.current !== boundProject) return;
         setActionError(null);
         refresh();
       } catch (error) {
-        if (projectRef.current !== boundProject) return;
+        if (!mountedRef.current || projectRef.current !== boundProject) return;
         setActionError(errorText(error));
         refresh();
       } finally {
-        if (projectRef.current === boundProject) setRecovering(false);
+        if (mountedRef.current && projectRef.current === boundProject) {
+          setRecovering(false);
+        }
       }
     },
     [call, project, recovering, refresh],
@@ -327,6 +355,12 @@ export function ProjectKanban({
   const mergeBusy =
     mergeBlock !== null ||
     cards.some((card) => card.merging || card.state === "merge_queued");
+
+  /** 清掉全部筛选（检索词 + 需关注）。桌面与手机的「清除筛选」共用这一个。 */
+  const clearFilters = useCallback(() => {
+    setSearchQuery("");
+    setOnlyAttention(false);
+  }, []);
 
   if (!enabled) return null;
 
@@ -359,6 +393,14 @@ export function ProjectKanban({
     );
 
   const filterActive = searchQuery.trim() !== "" || onlyAttention;
+
+  /**
+   * 有筛选、且筛选后一张都不剩。桌面端四列会各自说「无匹配卡片」，但那样
+   * 用户只能自己去顶栏找开关；这里额外给一行可点的出口，和手机端措辞一致。
+   * 板子本来就空（`cards.length === 0`）不算筛选空态——那该是四列「暂无任务」。
+   */
+  const filterHidesEverything =
+    filterActive && cards.length > 0 && filteredCards.length === 0;
 
   /**
    * 板面上方的系统提示区（局部错误 / 合并异常 / 暂停派发 / 排空 / 冲突）。
@@ -412,10 +454,7 @@ export function ProjectKanban({
           columns={filteredColumns}
           totalColumns={columns}
           isFiltered={filterActive}
-          onClearFilters={() => {
-            setSearchQuery("");
-            setOnlyAttention(false);
-          }}
+          onClearFilters={clearFilters}
           selectedCardId={selectedCardId}
           onSelectCard={setSelectedCardId}
           pendingCards={pendingCards}
@@ -500,6 +539,18 @@ export function ProjectKanban({
             // 列内换成占位，不让整块区域塌成一行字。
             <div className="space-y-2">
               {systemBanners}
+              {filterHidesEverything && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line/70 bg-raised/20 px-3 py-2 text-xs text-fg-muted">
+                  <span>没有匹配的卡片</span>
+                  <button
+                    type="button"
+                    onClick={clearFilters}
+                    className="rounded border border-line px-2 py-1 text-[11px] text-fg hover:bg-raised"
+                  >
+                    清除筛选
+                  </button>
+                </div>
+              )}
               <div className="grid grid-cols-4 gap-3">
                 {COLUMN_ORDER.map((column) => {
                   const allCards = columns[column];

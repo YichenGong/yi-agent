@@ -88,9 +88,25 @@ export function KanbanCardDrawer({
   /** 正在显示「已复制」的那一行；同一时刻只会有一行。 */
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * 复制请求的序号。`writeText` 可能很慢，而抽屉可以在它 resolve 之前被关掉
+   * 或换成另一张卡；序号一变就说明这次复制已经过期，绝不再写 state、也不再
+   * 起定时器（那时清理 effect 早就跑过，定时器会没人收）。
+   */
+  const copySerialRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // 换卡就清掉复制反馈：上一张卡的「已复制」挂在新卡上会让人误会。
+  // 同时让在途的复制请求作废。
   useEffect(() => {
+    copySerialRef.current += 1;
     setCopiedKey(null);
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
@@ -104,18 +120,25 @@ export function KanbanCardDrawer({
     };
   }, []);
 
+  // `onClose` 由宿主以行内箭头传入，每次轮询都会换一个新函数；直接写进依赖
+  // 会让监听器每 5 秒重挂一次。挂在 ref 上即可保持行为不变而只按开/关重绑。
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const isOpen = card !== null;
+
   // Esc 关闭：挂在 document 上而不是面板上，焦点落在抽屉内任意元素时都能响应。
   useEffect(() => {
-    if (card === null) return;
+    if (!isOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") onCloseRef.current();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [card, onClose]);
+  }, [isOpen]);
 
   const copyPath = useCallback(
     async (key: string, value: string) => {
+      const serial = copySerialRef.current;
       try {
         const write = navigator.clipboard?.writeText;
         if (!write) return;
@@ -124,6 +147,7 @@ export function KanbanCardDrawer({
         // 无剪贴板权限时安静降级：路径仍可手动选中，且绝不误报「已复制」。
         return;
       }
+      if (!mountedRef.current || serial !== copySerialRef.current) return;
       setCopiedKey(key);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => {
@@ -285,7 +309,7 @@ export function KanbanCardDrawer({
                       : "合并"}
                 </button>
               )}
-              {card.state === "merge_queued" && (
+              {card.state === "merge_queued" && !card.merging && (
                 <button
                   type="button"
                   disabled={pendingCancel}
@@ -316,23 +340,26 @@ export function KanbanCardDrawer({
               {sessionDiagnostic !== null && (
                 <div className="space-y-1 rounded-md border border-line px-3 py-2">
                   <p className="text-xs text-fg">{sessionDiagnostic}</p>
-                  <p className="text-[11px] text-fg-muted">
-                    {card.lastAliveAt !== undefined && (
-                      <>
-                        最近心跳 {formatRelativeTime(card.lastAliveAt)}（
-                        {formatLocalTime(card.lastAliveAt)}）
-                      </>
-                    )}
-                    {card.lastAliveAt !== undefined &&
-                      card.observedAt !== undefined &&
-                      " · "}
-                    {card.observedAt !== undefined && (
-                      <>
-                        最近观测 {formatRelativeTime(card.observedAt)}（
-                        {formatLocalTime(card.observedAt)}）
-                      </>
-                    )}
-                  </p>
+                  {(card.lastAliveAt !== undefined ||
+                    card.observedAt !== undefined) && (
+                    <p className="text-[11px] text-fg-muted">
+                      {card.lastAliveAt !== undefined && (
+                        <>
+                          最近心跳 {formatRelativeTime(card.lastAliveAt)}（
+                          {formatLocalTime(card.lastAliveAt)}）
+                        </>
+                      )}
+                      {card.lastAliveAt !== undefined &&
+                        card.observedAt !== undefined &&
+                        " · "}
+                      {card.observedAt !== undefined && (
+                        <>
+                          最近观测 {formatRelativeTime(card.observedAt)}（
+                          {formatLocalTime(card.observedAt)}）
+                        </>
+                      )}
+                    </p>
+                  )}
                 </div>
               )}
             </section>

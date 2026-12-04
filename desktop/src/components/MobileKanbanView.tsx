@@ -149,6 +149,11 @@ export function MobileKanbanView({
   const renderMobileCardActions = (card: KanbanCard) => {
     const pending = pendingCards[card.id];
 
+    // 正在合并：只报状态，不给任何操作——与桌面卡片同一条判据（`KanbanCardItem`
+    // 也是先判 `merging`）。payload 若把 `merging` 与 `merge_queued` 同时给出，
+    // 取消排队在这里同样没有语义。
+    if (card.merging) return null;
+
     if (card.state === "merge_queued") {
       return (
         <div className="mt-2 flex items-center justify-end border-t border-line/60 pt-2">

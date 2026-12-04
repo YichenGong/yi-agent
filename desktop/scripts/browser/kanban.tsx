@@ -147,7 +147,7 @@ const MERGE = {
     phase: "uncertain",
     card_id: CARD.merging.id,
     action_id: "act-7f3c1a",
-    thread_id: CARD.merging.threadId,
+    thread_id: CARD.merging.thread_id,
     reason: "合并进程在写入 MERGE_HEAD 后重启，无法确定是否已完成",
   },
 };
@@ -156,7 +156,7 @@ const MERGE = {
 const SIGNALS = {
   cards: [CARD.running, CARD.needsYou, CARD.doneOne],
   launch_blocked: "上一个会话仍在占用工作区锁，等待它收尾后再派活。",
-  drain: { active: true, reason: "用户请求排空后退出" },
+  drain: { state: "draining", phase: "等待会话结束" },
   conflicts: [
     {
       name: "superpowers-kanban",
