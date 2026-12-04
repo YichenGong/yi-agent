@@ -100,6 +100,52 @@ describe("KanbanCardItem", () => {
     expect(screen.queryByRole("button", { name: /取消/ })).toBeNull();
   });
 
+  it("uses a motion-safe pulse on the status dot while merging", () => {
+    const [merging, idle] = toCards({
+      cards: [
+        { id: "m1", title: "Merging", state: "running", merging: true },
+        { id: "m2", title: "Running", state: "running" },
+      ],
+    });
+
+    const { rerender } = render(
+      <ul>
+        <KanbanCardItem
+          card={merging}
+          selected={false}
+          mergeBusy
+          onSelect={vi.fn()}
+          onMergeRequest={vi.fn()}
+          onMergeCancel={vi.fn()}
+        />
+      </ul>,
+    );
+
+    // 状态点在徽章里，取「合并中」文案所在胶囊的第一个 span。
+    const pill = screen.getByText("合并中").parentElement!;
+    const dot = pill.querySelector('span[aria-hidden="true"]')!;
+    expect(dot.className).toContain("motion-safe:animate-pulse");
+    // 裸动画类在 prefers-reduced-motion 下仍会播放，本仓库禁止裸用。
+    expect(dot.className).not.toMatch(/(^|\s)animate-pulse(\s|$)/);
+
+    rerender(
+      <ul>
+        <KanbanCardItem
+          card={idle}
+          selected={false}
+          mergeBusy
+          onSelect={vi.fn()}
+          onMergeRequest={vi.fn()}
+          onMergeCancel={vi.fn()}
+        />
+      </ul>,
+    );
+
+    const idlePill = screen.getByText("执行中").parentElement!;
+    const idleDot = idlePill.querySelector('span[aria-hidden="true"]')!;
+    expect(idleDot.className).not.toContain("animate-pulse");
+  });
+
   it("uses the danger tone dot for failed cards and shows the failure reason", () => {
     const [card] = toCards({
       cards: [

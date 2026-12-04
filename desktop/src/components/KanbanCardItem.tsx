@@ -150,7 +150,7 @@ export function KanbanCardItem({
           <span
             aria-hidden="true"
             className={`size-1.5 shrink-0 rounded-full ${toneDotClass(meta.tone)}${
-              card.merging ? " animate-pulse" : ""
+              card.merging ? " motion-safe:animate-pulse" : ""
             }`}
           />
           <span className="truncate">{meta.label}</span>
