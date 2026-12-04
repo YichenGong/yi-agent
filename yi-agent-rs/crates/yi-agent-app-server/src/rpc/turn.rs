@@ -184,6 +184,8 @@ pub(crate) async fn handle(
                     turn_id: turn_id.clone(),
                     interjection_id: interjection_id.clone(),
                     text,
+                    fallback_to_new_turn: false,
+                    counted: false,
                 })
                 .await
                 .is_err()

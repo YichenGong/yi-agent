@@ -282,6 +282,8 @@ pub(crate) async fn start_thread_core(
         super::command::build_context_metadata(&effective_for_context, &agent),
     ));
 
+    let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
     threads.insert(
         thread_id.clone(),
         ThreadSession {
@@ -294,6 +296,7 @@ pub(crate) async fn start_thread_core(
             prompt_tx,
             interrupt_tx,
             interject_tx,
+            in_flight_interjections: Arc::clone(&in_flight_interjections),
             session_tx,
             store: Arc::clone(&thread_store),
             status: Arc::clone(&store_status),

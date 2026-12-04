@@ -74,6 +74,7 @@ fn test_session(project: &Path, thread_id: &str, turn: Option<&str>) -> ThreadSe
         prompt_tx,
         interrupt_tx,
         interject_tx,
+        in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         session_tx,
         store: Arc::new(crate::thread_store::ThreadStore::new(project)),
         status: Arc::new(StdMutex::new(ThreadStatus::Idle)),

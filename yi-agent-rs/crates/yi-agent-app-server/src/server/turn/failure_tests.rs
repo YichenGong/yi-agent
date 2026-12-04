@@ -45,6 +45,7 @@ fn test_session(dir: &Path, thread_id: &str) -> (ThreadSession, mpsc::Receiver<T
             prompt_tx,
             interrupt_tx,
             interject_tx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_tx,
             store,
             status: ThreadSession::new_status(),
