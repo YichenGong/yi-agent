@@ -201,6 +201,11 @@ export class Session {
    */
   private openReasoning: ReasoningItem | null = null;
 
+  /** 当前仍在流式接收 `thread/reasoningDelta` 的思考块 id；无进行中思考时为 `null`。 */
+  get activeReasoningId(): string | null {
+    return this.openReasoning?.id ?? null;
+  }
+
   /**
    * 服务端 item 流里最新的、带服务端 id 的 item id（本地生成的用户气泡/通知
    * 不计入）。它同时是"续读游标"：远程客户端从冷会话返回时，用 `thread/readItems`
@@ -431,6 +436,7 @@ export class Session {
   clearTurn(): void {
     this.turnActive = false;
     this.retrying = null;
+    this.breakReasoningRun();
   }
 
   reset(): void {
@@ -1037,6 +1043,7 @@ export class Session {
       case "turn/completed":
         this.turnActive = false;
         this.retrying = null;
+        this.breakReasoningRun();
         this.lastStatus = notification.params.status;
         this.lastError = notification.params.error ?? null;
         visible = true;

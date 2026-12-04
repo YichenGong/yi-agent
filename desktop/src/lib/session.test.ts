@@ -1837,3 +1837,48 @@ describe("Session.evictTranscript", () => {
     expect((reasoning[0] as { text: string }).text).toBe("fresh");
   });
 });
+
+describe("Session activeReasoningId", () => {
+  it("tracks the open reasoning block while deltas stream and clears when answered", () => {
+    const s = new Session();
+    expect(s.activeReasoningId).toBeNull();
+
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t1", text: "first thought", kind: "Content" },
+    });
+    const blockId = s.items[0].id;
+    expect(s.activeReasoningId).toBe(blockId);
+
+    s.apply({
+      method: "item/delta",
+      params: { thread_id: "t1", item_id: "a1", delta: "answer" },
+    });
+    expect(s.activeReasoningId).toBeNull();
+  });
+
+  it("clears activeReasoningId on turn/completed and clearTurn", () => {
+    const s = new Session();
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t1", text: "thinking...", kind: "Content" },
+    });
+    expect(s.activeReasoningId).not.toBeNull();
+
+    s.apply({
+      method: "turn/completed",
+      params: { thread_id: "t1", turn_id: "u1", status: "interrupted" },
+    });
+    expect(s.activeReasoningId).toBeNull();
+
+    // Another turn cleared via clearTurn() (e.g. thread/status/updated: idle)
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t1", text: "more thinking", kind: "Content" },
+    });
+    expect(s.activeReasoningId).not.toBeNull();
+
+    s.clearTurn();
+    expect(s.activeReasoningId).toBeNull();
+  });
+});
