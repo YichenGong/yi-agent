@@ -116,7 +116,6 @@ import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
 import { uploadImage, isHeic } from "./lib/imageUpload";
 import { pickImageFiles } from "./lib/imagePicker";
 import { projectPaths } from "./lib/projectPaths";
-import { writeWatchman } from "./lib/watchman";
 import { writeDynamicIsland } from "./lib/dynamicIsland";
 import { collectIslandInputs } from "./lib/islandBridge";
 import { buildIslandModel, type IslandModel } from "./lib/island/model";
@@ -561,7 +560,7 @@ export default function App() {
    * 用户是否已拨过灵动岛开关。
    *
    * 拨过之后，在途的 `ui/settings/read`（重启重放的握手）回来时不能再把开关
-   * 拨回旧值——用户的选择才是当前选择。与值守同一做法，但各自一个标记。
+   * 拨回旧值——用户的选择才是当前选择。
    */
   const islandTouchedRef = useRef(false);
   /**
@@ -1142,16 +1141,8 @@ export default function App() {
       ? (threadId: string) => ensureRuntimeActiveRef.current(threadId)
       : undefined,
   });
-  // 后台值守是**宿主级**设置（登录项），不属于任何插件。以前它挂在看板 hook
-  // 里，随看板一起被删掉了；这里只留它自己的三样东西。
-  const [watchmanEnabled, setWatchmanEnabled] = useState<boolean | undefined>(
-    undefined,
-  );
-  const [watchmanWarning, setWatchmanWarning] = useState<string | null>(null);
-  const watchmanTouchedRef = useRef(false);
-
   /**
-   * 宿主级设置的 RPC 接缝（当前只给「后台值守」用）。必须稳定：它只闭合
+   * 宿主级设置的 RPC 接缝（供灵动岛开关等使用）。必须稳定：它只闭合
    * `clientRef`（一个 ref），所以空依赖即可。若每次渲染都换新函数身份，
    * 消费方为它建立的重试/加载 effect 会跟着重跑。
    */
@@ -3432,9 +3423,7 @@ export default function App() {
       setBuildKind,
       setLeadAgentEnabled,
       setIslandEnabled,
-      watchmanTouchedRef,
       islandTouchedRef,
-      setWatchmanEnabled,
       force,
       selectThread,
       /**
@@ -4554,23 +4543,6 @@ export default function App() {
     if (!view) return;
     view.reasoningEffort = effort;
     force((v) => v + 1);
-  };
-
-  /**
-   * 切换宿主级「后台值守」。不做乐观更新：值以宿主返回的为准，安装/卸载失败
-   * 的告知（warning）原样摆到面板上——静默会让用户以为已经生效。
-   */
-  const onToggleWatchman = async (next: boolean) => {
-    // 先标记已触碰，再发写入（与 changeTheme 对 theme 的做法一致）：此刻若还有
-    // 一趟 ui/settings/read 在途（如重启重放的握手），它回来时必须让位。
-    watchmanTouchedRef.current = true;
-    try {
-      const result = await writeWatchman(hostCall, next);
-      setWatchmanEnabled(next);
-      setWatchmanWarning(result?.warning ?? null);
-    } catch (error) {
-      setWatchmanWarning(formatError(error));
-    }
   };
 
   /**
@@ -6179,13 +6151,6 @@ export default function App() {
         onThemeChange={prefs.changeTheme}
         fontScale={prefs.fontScale}
         onFontScaleChange={prefs.changeFontScale}
-        // 值守从看板面板迁来：它装的是通用登录项，服务所有已登记的项目。
-        // **手机端整节不传**：它装的是桌面主机的登录项，手机拨不到，也不该让
-        // 一个手机端去改另一台机器的开机项。与 `saveRelayUrl` 的守卫同一先例
-        // （宿主传 `undefined`，组件自身的 `showWatchman` 判据负责不渲染）。
-        watchmanEnabled={isMobile ? undefined : watchmanEnabled}
-        onToggleWatchman={isMobile ? undefined : (next) => void onToggleWatchman(next)}
-        watchmanWarning={isMobile ? undefined : watchmanWarning}
         // 「特色功能」页的灵动岛开关。**手机端整节不传**：浮窗是桌面上的东西，
         // 手机上既看不到也拨不动（子组件同样按 isMobile 收成空状态，两处防呆）。
         dynamicIslandEnabled={isMobile ? undefined : islandEnabled === true}

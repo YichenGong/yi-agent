@@ -17,7 +17,6 @@ import { formatError } from "../lib/errorMessage";
 import { parseSyncPlan } from "../lib/syncPlan";
 import { parseTheme } from "../lib/theme";
 import { parseFontScale } from "../lib/fontScale";
-import { watchmanFromSettings } from "../lib/watchman";
 import { dynamicIslandFromSettings } from "../lib/dynamicIsland";
 import { resolveTagNames } from "../lib/threadTags";
 import { onboardingStatus } from "../lib/onboarding";
@@ -131,20 +130,16 @@ export interface HandshakeRecoveryDeps {
    * 灵动岛开关（`ui/settings/read` 的 `dynamic_island_enabled`）。
    *
    * 它已经从 `yi-agent-flags` 毕业成 `preferences.json` 里的普通偏好，所以与
-   * 主题/值守同一趟 read 就能拿到，不再多发一次 `flags/list`。
+   * 主题同一趟 read 就能拿到，不再多发一次 `flags/list`。
    */
   setIslandEnabled: (v: boolean) => void;
-  /** 用户是否已拨过后台值守开关；拨过就不再被迟到的 read 覆盖。 */
-  watchmanTouchedRef: React.MutableRefObject<boolean>;
   /**
    * 用户是否已拨过灵动岛开关。
    *
-   * 与值守同一用途：重启重放握手时设置页可能已在屏上，read 在途期间用户拨下的
-   * 开关不能被这趟迟到的旧值悄悄拨回去。分开一个 ref 而不是复用值守那个：两者
-   * 是互不相干的开关，拨其中一个不该让另一个失去保护。
+   * 重启重放握手时设置页可能已在屏上，read 在途期间用户拨下的开关不能被这趟
+   * 迟到的旧值悄悄拨回去。
    */
   islandTouchedRef: React.MutableRefObject<boolean>;
-  setWatchmanEnabled: (v: boolean) => void;
   force: (updater: (v: number) => number) => void;
   /**
    * 切会话。返回值是这次首屏选了哪条路（`cache_none` / `running_read` /
@@ -230,9 +225,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setBuildKind,
     setLeadAgentEnabled,
     setIslandEnabled,
-    watchmanTouchedRef,
     islandTouchedRef,
-    setWatchmanEnabled,
     force,
     selectThread,
     prefetchInputs,
@@ -410,9 +403,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           theme?: unknown;
           /** 灵动岛开关：已从实验开关毕业成普通偏好（缺省关）。 */
           dynamic_island_enabled?: unknown;
-          resident_daemon_watchman_enabled?: unknown;
-          /** 通用化之前的旧字段名：旧宿主仍只回它。 */
-          board_watchman_enabled?: unknown;
           relay_url?: unknown;
           tag_names?: unknown;
           /** 字号档位：两个平台各一个键，客户端只认自己那个。 */
@@ -451,16 +441,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
             isMobile ? settings.font_scale_ios : settings.font_scale_desktop,
           ),
         );
-        // 值守：直接读这份 settings（同一趟请求里就有），不再多发一次
-        // `ui/settings/read`。读序（新名优先、旧名兜底）与缺省口径都在
-        // `watchmanFromSettings` 里，与 `readWatchman` 共用同一份实现。
-        // 同样只在用户还没拨过开关时采纳：重启重放握手时面板已在屏上，read 在途
-        // 期间拨下的开关不能被这趟迟到的旧值悄悄覆盖回原样。
-        if (!watchmanTouchedRef.current) {
-          setWatchmanEnabled(
-            watchmanFromSettings(settings as Record<string, unknown>),
-          );
-        }
         // 灵动岛：同一趟 read 里就有 `dynamic_island_enabled`，缺省关（fail-closed）。
         // 只在用户还没拨过开关时采纳——重启重放握手时面板可能已在屏上。
         if (!islandTouchedRef.current) {

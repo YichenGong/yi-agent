@@ -178,9 +178,7 @@ function harness(
     setBuildKind: () => {},
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
     setIslandEnabled: (v: boolean) => events.push(`island:${v}`),
-    watchmanTouchedRef: { current: true },
     islandTouchedRef: { current: options.islandTouched ?? false },
-    setWatchmanEnabled: () => {},
     force: () => {},
     selectThread:
       options.selectThread ??
