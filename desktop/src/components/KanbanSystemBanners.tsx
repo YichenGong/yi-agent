@@ -35,13 +35,11 @@ export interface KanbanSystemBannersProps {
 }
 
 /** 语义色点：只做状态指示，不承担文字对比度。 */
-function ToneDot({ className, pulse = false }: { className: string; pulse?: boolean }) {
+function ToneDot({ className }: { className: string }) {
   return (
     <span
       aria-hidden="true"
-      className={`mt-1 h-1.5 w-1.5 shrink-0 rounded-full ${className}${
-        pulse ? " animate-pulse" : ""
-      }`}
+      className={`mt-1 h-1.5 w-1.5 shrink-0 rounded-full ${className}`}
     />
   );
 }
