@@ -17,6 +17,7 @@ import {
   type RuntimeDraftState,
 } from "../lib/runtimeSettingsDrafts";
 import { formatError } from "../lib/errorMessage";
+import { RuntimeFieldRow } from "./RuntimeFieldRow";
 
 export const GROUP_LABELS: Record<string, string> = {
   agent: "Agent",
@@ -66,18 +67,9 @@ const VALUE_LABELS: Record<string, Record<string, string>> = {
   "tui.terminal_title": { true: "开", false: "关" },
   "power.prevent_idle_sleep": { true: "开", false: "关" },
   "tui.notification_method": { auto: "自动", osc9: "OSC 9（带正文）", bel: "响铃" },
-  "tui.notification_condition": { unfocused: "仅窗口失焦时", always: "总是" },
+  "tui.notification_condition": { unfocused: "仅失焦", always: "总是" },
 };
 
-/**
- * 控件的外观。三个控件共用一份，避免 select / textarea / input 之间漂移。
- *
- * `bg-raised` + `border-line-strong` 而非 `bg-surface` + `border-line`：本页卡片底色
- * 是 `panel`，#0a0a0a 的 `surface` 落在 #171717 上是一块更黑的「洞」，边框也几乎
- * 看不见；`raised` 比 `panel` 亮一档，控件才读作「凸起的可编辑区」。
- */
-const CONTROL_CLASS =
-  "w-full rounded border border-line-strong bg-raised px-2.5 py-1.5 text-sm text-fg outline-none focus:border-fg-subtle disabled:opacity-50";
 
 /**
  * 字段值的中文显示。空串显示成破折号——它出现两处：`agent.system_prompt` 的
@@ -311,34 +303,42 @@ export function SettingsRuntimeTab({
 
   const values = visibleDrafts(draftState);
   const patch = pendingPatch(draftState);
-  const dirty = Object.keys(patch).length > 0;
+  const dirtyCount = Object.keys(patch).length;
+  const dirty = dirtyCount > 0;
   const dirtyFieldKeys = new Set(dirtyKeys(draftState));
 
   if (fields.length === 0) {
     return <p className="p-5 text-sm text-fg-subtle">没有可配置的运行参数</p>;
   }
 
+  /** 错误 / 降级 / 冲突共用的提示卡外观：语义 token，双主题都可读。 */
+  const WARNING_CARD_CLASS =
+    "rounded-lg border border-trace-warning/35 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-trace-warning";
+
   return (
     <div className="flex min-h-full flex-col">
       <div className="flex-1 space-y-6 p-5">
         {notice ? (
-          <p
+          <div
             role={notice.ok ? "status" : "alert"}
-            className={`rounded-md border px-3 py-2 text-xs ${
+            className={`flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed ${
               notice.ok
-                ? "border-line bg-raised/50 text-fg-muted"
-                : "border-amber-500/40 bg-amber-500/10 text-amber-500"
+                ? "border-line bg-raised/60 text-fg-muted"
+                : "border-trace-warning/35 bg-amber-500/10 text-trace-warning"
             }`}
           >
-            {notice.text}
-          </p>
+            <span
+              aria-hidden="true"
+              className={`mt-1.5 size-1.5 shrink-0 rounded-full ${
+                notice.ok ? "bg-trace-success" : "bg-trace-warning"
+              }`}
+            />
+            <span>{notice.text}</span>
+          </div>
         ) : null}
 
         {view?.health?.state === "degraded" ? (
-          <p
-            role="alert"
-            className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500"
-          >
+          <p role="alert" className={WARNING_CARD_CLASS}>
             {DEGRADED_TEXT[view.snapshot_origin === "startup_fallback" ? "startup_fallback" : "last_known_good"]}
             {view.health.code ? ` 错误类别：${view.health.code}。` : ""}
             {view.health.invalid_keys.length > 0
@@ -348,129 +348,65 @@ export function SettingsRuntimeTab({
         ) : null}
 
         {draftState.conflicts.length > 0 ? (
-          <p
-            role="status"
-            className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500"
-          >
+          <p role="status" className={WARNING_CARD_CLASS}>
             这些项在别处也被改过，你的草稿已保留：{draftState.conflicts.join("、")}。
           </p>
         ) : null}
 
-        {grouped.map(({ group, fields: rows }) => (
-          <section key={group}>
-            <h3 className="text-sm font-medium text-fg">{GROUP_LABELS[group] ?? group}</h3>
-            {GROUP_HINTS[group] ? (
-              <p className="mt-1 text-xs text-fg-subtle">{GROUP_HINTS[group]}</p>
-            ) : null}
-            <div className="@container mt-3 divide-y divide-line rounded-md border border-line">
-              {rows.map((field) => {
-                const isUnset = field.value === null;
-                return (
-                  <div
+        {grouped.map(({ group, fields: rows }) => {
+          const customCount = rows.filter((f) => f.value !== null).length;
+          return (
+            <section key={group}>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-fg">
+                  {GROUP_LABELS[group] ?? group}
+                </h3>
+                {customCount > 0 ? (
+                  <span className="rounded-full bg-raised px-2 py-0.5 text-[11px] font-normal text-fg-subtle">
+                    已自定义 {customCount} 项
+                  </span>
+                ) : null}
+              </div>
+              {GROUP_HINTS[group] ? (
+                <p className="mt-1 text-xs text-fg-subtle">{GROUP_HINTS[group]}</p>
+              ) : null}
+              <div className="@container mt-2.5 overflow-hidden rounded-lg border border-line bg-surface/40 divide-y divide-line">
+                {rows.map((field) => (
+                  <RuntimeFieldRow
                     key={field.key}
-                    className="flex flex-col gap-2 px-3 py-2.5 @lg:flex-row @lg:items-start @lg:justify-between @lg:gap-6"
-                  >
-                    <div className="min-w-0 @lg:flex-1">
-                      <label htmlFor={`runtime-${field.key}`} className="block text-sm text-fg">
-                        {field.label}
-                      </label>
-                      <p className="mt-0.5 text-xs leading-relaxed text-fg-subtle">
-                        {field.description}
-                      </p>
-                    </div>
-                    <div className="shrink-0 @lg:w-56">
-                      {field.type === "select" ? (
-                        <select
-                          id={`runtime-${field.key}`}
-                          value={values[field.key] ?? ""}
-                          onChange={(event) =>
-                            setDraftState((state) =>
-                              editRuntimeDraft(state, field.key, event.target.value),
-                            )
-                          }
-                          className={CONTROL_CLASS}
-                        >
-                          <option value="">
-                            未设置（默认 {labelFor(field.key, field.default)}）
-                          </option>
-                          {field.options.map((option) => (
-                            <option key={option} value={option}>
-                              {labelFor(field.key, option)}
-                            </option>
-                          ))}
-                        </select>
-                      ) : field.key === "agent.system_prompt" ? (
-                        <textarea
-                          id={`runtime-${field.key}`}
-                          rows={3}
-                          value={values[field.key] ?? ""}
-                          onChange={(event) =>
-                            setDraftState((state) =>
-                              editRuntimeDraft(state, field.key, event.target.value),
-                            )
-                          }
-                          className={`${CONTROL_CLASS} resize-y`}
-                        />
-                      ) : (
-                        <input
-                          id={`runtime-${field.key}`}
-                          type={field.type === "number" ? "number" : "text"}
-                          min={field.min ?? undefined}
-                          max={field.max ?? undefined}
-                          value={values[field.key] ?? ""}
-                          onChange={(event) =>
-                            setDraftState((state) =>
-                              editRuntimeDraft(state, field.key, event.target.value),
-                            )
-                          }
-                          className={CONTROL_CLASS}
-                        />
-                      )}
-                      <div className="mt-1 flex items-center justify-between gap-2 text-xs">
-                        <span className={isUnset ? "text-fg-subtle" : "text-fg-muted"}>
-                          {isUnset
-                            ? `默认 ${labelFor(field.key, field.default)}`
-                            : `已设为 ${labelFor(field.key, String(field.value))}`}
-                          {/* 草稿与已保存值不同：让用户一眼看出哪些还没提交。 */}
-                          {dirtyFieldKeys.has(field.key) ? "（未保存）" : ""}
-                          {/* 宿主的有效值来自显式来源时逐项说明，否则用户会以为自己
-                              在文件里改的值没生效。 */}
-                          {field.host_source === "override"
-                            ? `　宿主启动覆盖：${String(field.host_value ?? "")}`
-                            : field.host_source === "environment"
-                              ? `　宿主环境变量：${String(field.host_value ?? "")}`
-                              : ""}
-                        </span>
-                        {isUnset ? null : (
-                          <button
-                            type="button"
-                            disabled={saving}
-                            onClick={() => void save({ [field.key]: null })}
-                            className="rounded text-fg-subtle hover:text-fg disabled:opacity-50"
-                          >
-                            恢复默认
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        ))}
+                    field={field}
+                    value={values[field.key] ?? ""}
+                    isDirty={dirtyFieldKeys.has(field.key)}
+                    saving={saving}
+                    onChange={(next) =>
+                      setDraftState((state) => editRuntimeDraft(state, field.key, next))
+                    }
+                    onRestore={() => void save({ [field.key]: null })}
+                    labelFor={labelFor}
+                  />
+                ))}
+              </div>
+            </section>
+          );
+        })}
       </div>
 
-      <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-3 border-t border-line bg-panel px-5 py-3">
-        <span className="min-w-0 truncate text-xs text-fg-subtle" title={path}>
+      <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-3 border-t border-line bg-panel/95 px-5 py-3 backdrop-blur-xs">
+        <span
+          className="min-w-0 flex-1 truncate font-mono text-[11px] text-fg-subtle"
+          title={path}
+        >
           settings.json · {path}
         </span>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2.5">
+          {dirty ? (
+            <span className="text-xs text-trace-warning">已改动 {dirtyCount} 项</span>
+          ) : null}
           <button
             type="button"
             disabled={saving || !dirty}
             onClick={() => resetDrafts()}
-            className="rounded border border-line-strong px-3 py-1.5 text-sm text-fg-muted disabled:opacity-50"
+            className="rounded-md border border-line-strong px-3 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:bg-raised hover:text-fg disabled:opacity-40"
           >
             撤销改动
           </button>
@@ -478,7 +414,7 @@ export function SettingsRuntimeTab({
             type="button"
             disabled={saving || !dirty}
             onClick={() => void save(patch)}
-            className="rounded bg-fg px-3 py-1.5 text-sm text-surface disabled:opacity-50"
+            className="rounded-md bg-fg px-3.5 py-1.5 text-xs font-medium text-surface transition-opacity hover:opacity-90 disabled:opacity-40"
           >
             {saving ? "保存中…" : "保存"}
           </button>

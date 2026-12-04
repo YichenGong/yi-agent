@@ -165,6 +165,15 @@
 - 代价：本端 `turn/start` 时 (a)(b) 各触发一次，远端/驱动轮只触发 (b)；`thread/listAll` 走 `ThreadMetaCache`（按 `mtime+len` 命中），可接受。
 - 判据：`cd desktop && npx vitest run src/hooks/useNotificationRouter.test.ts src/components/ThreadSidebar.test.tsx src/App.test.tsx && npx tsc --noEmit`。
 
+### 运行参数页 UI/UX 精修（spec 2026-12-04-runtime-settings-uiux-design）
+
+- [x] 拆出 `RuntimeFieldControl` / `RuntimeFieldRow` — `desktop/src/components/RuntimeFieldControl.tsx`（`isBinarySelectField` / `isFullWidthField` 判定 + 三段式分段器 / 精修 `<select>` / `<input>` / 通栏 `<textarea>`）、`desktop/src/components/RuntimeFieldRow.tsx`（左栏标题 + `默认 …` / `已设为 …` / `未保存` / 宿主覆盖·环境变量徽章 + `恢复默认`（仅已设置时渲染）+ 说明，右栏或通栏控件）。**三态语义不变**：`value === null` 仍为未设置，绝不归一为默认值。
+- [x] `desktop/src/components/SettingsRuntimeTab.tsx` 渲染层重构 — 顶部三类提示条统一为 `rounded-lg` 语义 token 消息卡（`text-trace-warning` / `bg-trace-success`）、分组卡片加 `已自定义 N 项` 计数胶囊与 `bg-surface/40` 层次、底部粘性栏左路径右「已改动 N 项 / 撤销改动 / 保存」。RPC / 并发 / 草稿状态机与既有导出全部未动。
+- [x] 浏览器 fixture 与双主题截图验收 — `desktop/scripts/browser/runtime-settings.html` + `runtime-settings.tsx`（5 组 16 字段混合状态）、`shot.mjs` 注册 `runtime-settings`；暗/亮 760x900 与暗 390x844 三张 `--full-page` 截图目视核对（卡片层次、右栏对齐、通栏提示词、窄屏无横向溢出）。
+- 判据：`cd desktop && npm run shot:check && npx tsc --noEmit && npx vitest run && npm run build` → 206 files / 3413 tests 通过、构建 EXIT=0；`shot:check` ALL PASS。
+- 已知非阻断：`--full-page` 截图里 `sticky` 底栏绘在页面中部（截图产物特性，真实滚动视口下贴底）。
+- [设计](../superpowers/specs/2026-12-04-runtime-settings-uiux-design.md) · [计划](../superpowers/plans/2026-12-04-runtime-settings-uiux.md)
+
 ### 桌面 UI 截图 CLI（headless Chrome + CDP）
 
 - [x] 不依赖系统截图、puppeteer 或 sidecar 的 UI 截图工具 — `desktop/scripts/browser/shot.mjs`（`npm run shot`）。动态取端口起 Vite，再起 headless Chrome 走 CDP `Page.captureScreenshot`，产物落仓库根 `.artifacts/shots/`（已 gitignore），stdout 打印绝对路径。支持 `--page <fixture>` / `--url` / `--selector` / `--viewport WxH`（可逗号分隔多个）/ `--full-page` / `--probe` / `--wait-for` / `--settle` / `--out` / `--allow-blank`；零新增 npm 依赖（全为 `node:` 内置模块）。失败路径快速失败且不留文件：Chrome 缺失 0.49s 报 `chrome not found at <path> (set CHROME_BIN)`，不可达 `--url` 0.34s rc=1 报 `target URL unreachable`（此前会 rc=0 截下 Chrome 自己的错误页）。
