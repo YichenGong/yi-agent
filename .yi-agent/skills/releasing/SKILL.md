@@ -279,6 +279,42 @@ curl -s -o /dev/null -w "%{http_code}\n" https://uploads.github.com
 但注意——**只写小写两把**，写成四把会让 GitHub 判 workflow 无效（见上一节 0）。这两条坑是连着的：
 先为了绕代理加了四把键，反过来把整条流水线搞成零 job，症状完全不同，极易误判成「还没修好」。
 
+**v0.1.20 又踩了这同一块的第三层：job 级 env 管不到 `actions/checkout`。** 它只覆盖步骤**自带 shell**
+的环境；checkout 是 Node 动作，独立进程，继承的是**守护进程**环境，于是照样走那个死代理。症状与上面
+两种都不同：run 有 name、有 1 个 job，但只有 2 步——`Set up job` 成功、`actions/checkout@v4` 在约
+295 秒后失败，其余步骤全 skipped，两边产物一个都没有。报错是
+
+```
+unable to access 'https://github.com/<owner>/<repo>/': Error in the HTTP2 framing layer
+Recv failure: Operation timed out
+```
+
+取证位置是 runner 的 `Worker_*.log`：搜 `stepContextName": "__actions_checkout"` 的 `errorMessages`。
+
+修法：**在 checkout 之前**放一个 shell 步骤，把代理写进 `$GITHUB_ENV`。那个文件注入的是**后续所有步骤**
+（含 Node 动作）的环境，与「步骤 shell 自己的环境变量」是两条不同路径。
+
+```yaml
+    steps:
+      - name: Clear the dead corporate proxy for Node actions
+        run: |
+          echo "HTTP_PROXY=" >> "$GITHUB_ENV"
+          echo "HTTPS_PROXY=" >> "$GITHUB_ENV"
+          echo "http_proxy=" >> "$GITHUB_ENV"
+          echo "https_proxy=" >> "$GITHUB_ENV"
+          echo "ALL_PROXY=" >> "$GITHUB_ENV"
+          echo "all_proxy=" >> "$GITHUB_ENV"
+          echo "NO_PROXY=*" >> "$GITHUB_ENV"
+          echo "no_proxy=*" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+```
+
+逐行写、不要用 `for` 循环：静态门禁要能逐字看到每个变量名。这一步**不是** YAML 里的 `env:` 映射，
+所以大小写并存不会触发上面那条「workflow 被判无效」。Gate：`test_release_workflow_env.sh` 20 passed
+（含「清代理行号必须小于 checkout」「大写与小写都要进 GITHUB_ENV」「必须 no_proxy=*」三条，均做过变异测试）。
+
+**由此得出一条流程顺序**：tag 快照的是打 tag 那一刻的 workflow，**修完这类问题必须先合进 main 再打 tag**。
+顺序踩反的代价是移一次 tag（前提仍是「两端都没产物」，见第一节）。
 重启 runner 只能 `kill -9`：SIGTERM 被忽略，`launchctl kickstart` 报
 `Domain does not support specified action`（125），`launchctl stop` 被安全过滤器拦截。
 `kill -9 <pid>` 后 launchd 的 KeepAlive 会在 20~30 秒内拉起新实例。
