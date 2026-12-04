@@ -104,7 +104,7 @@ export function KanbanCardItem({
 
   return (
     <li
-      className={`rounded border px-2 py-1.5 text-xs transition-colors ${
+      className={`group rounded border px-2 py-1.5 text-xs transition-colors ${
         selected
           ? "border-line-strong bg-raised/50 ring-1 ring-line-strong/60"
           : "border-line bg-surface hover:border-line-strong hover:bg-raised/25"
@@ -129,7 +129,7 @@ export function KanbanCardItem({
             aria-label="打开会话"
             title="直接打开会话"
             onClick={() => card.threadId && onOpenThread?.(card.threadId)}
-            className="shrink-0 rounded p-0.5 text-fg-faint hover:bg-raised hover:text-fg"
+            className="shrink-0 rounded p-0.5 text-fg-faint transition-colors group-hover:text-fg-muted hover:bg-raised hover:text-fg"
           >
             <svg
               viewBox="0 0 16 16"
