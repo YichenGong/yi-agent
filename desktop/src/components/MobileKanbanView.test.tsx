@@ -193,4 +193,100 @@ describe("MobileKanbanView", () => {
       "合并提示",
     );
   });
+
+  it("有筛选条件且全板无匹配时显示「没有匹配的卡片」与可用的「清除筛选」", () => {
+    const onClearFilters = vi.fn();
+    // columns 已经是过滤后的结果（空），totalColumns 保留未过滤的卡：
+    // 这正是「有卡但被筛没」的真实输入形状。
+    const totalColumns = boardColumns(
+      toCards({ cards: [{ id: "c1", title: "被筛掉的卡", state: "queued" }] }),
+    );
+    const emptyColumns = boardColumns([]);
+    render(
+      <MobileKanbanView
+        project="/proj/a"
+        columns={emptyColumns}
+        totalColumns={totalColumns}
+        isFiltered
+        onClearFilters={onClearFilters}
+        pendingCards={{}}
+        mergeBusy={false}
+        doneExpanded={false}
+        onToggleDoneExpanded={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("没有匹配的卡片")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect(onClearFilters).toHaveBeenCalledTimes(1);
+  });
+
+  it("部分筛选时分组头显示 visible / total，提示有卡被筛掉", () => {
+    // 同一列里过滤后还剩 1 张，未过滤总数是 2：分组头应显示 `1 / 2`。
+    const totalColumns = boardColumns(
+      toCards({
+        cards: [
+          { id: "c1", title: "命中的卡", state: "queued" },
+          { id: "c2", title: "被筛掉的卡", state: "queued" },
+        ],
+      }),
+    );
+    const visibleColumns = boardColumns(
+      toCards({ cards: [{ id: "c1", title: "命中的卡", state: "queued" }] }),
+    );
+    render(
+      <MobileKanbanView
+        project="/proj/a"
+        columns={visibleColumns}
+        totalColumns={totalColumns}
+        isFiltered
+        onClearFilters={vi.fn()}
+        pendingCards={{}}
+        mergeBusy={false}
+        doneExpanded={false}
+        onToggleDoneExpanded={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+      />,
+    );
+
+    // 「排队中」既是概览格也是分组头，两者名字都含它；分组头带 aria-expanded，
+    // 概览格没有，以此唯一锁定分组头。
+    const header = screen
+      .getAllByRole("button", { name: /排队中/ })
+      .find((el) => el.hasAttribute("aria-expanded"))!;
+    expect(header.textContent).toContain("1 / 2");
+    // 只剩一张可见卡；另一张不再渲染。
+    expect(screen.getByText("命中的卡")).toBeTruthy();
+    expect(screen.queryByText("被筛掉的卡")).toBeNull();
+  });
+
+  it("点标题调用 onSelectCard 打开抽屉语义；快捷「打开会话」按钮直接进会话", () => {
+    const onSelectCard = vi.fn();
+    const onOpenThread = vi.fn();
+    renderView(
+      [
+        {
+          id: "c1",
+          title: "可选中看详情的卡",
+          state: "running",
+          thread_id: "t-1",
+        },
+      ],
+      { onSelectCard, onOpenThread },
+    );
+
+    // 标题按钮：交给宿主打开抽屉，不再直接跳会话。
+    fireEvent.click(
+      screen.getByRole("button", { name: /可选中看详情的卡/ }),
+    );
+    expect(onSelectCard).toHaveBeenCalledWith("c1");
+    expect(onOpenThread).not.toHaveBeenCalled();
+
+    // 右上角快捷入口：一步直达会话。
+    fireEvent.click(screen.getByRole("button", { name: "打开会话" }));
+    expect(onOpenThread).toHaveBeenCalledWith("t-1");
+  });
 });

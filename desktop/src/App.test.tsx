@@ -10102,6 +10102,27 @@ describe("App 项目看板入口", () => {
     expect(document.querySelector("[data-mobile-kanban]")).not.toBeNull();
   });
 
+  it("看板打开时只有一层顶栏：项目名与「关闭看板」都在统一顶栏内", async () => {
+    state.groupWorkspaces = ["/proj"];
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
+    state.dataSources["kanban/board"] = () => ({ state: "ok", board: { cards: [] } });
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
+
+    fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
+    const section = await screen.findByRole("region", { name: "项目看板" });
+    // 「关闭看板」只出现一次——旧的 App 外层顶栏已删除，若还在就会有两个。
+    expect(within(section).getAllByRole("button", { name: "关闭看板" })).toHaveLength(1);
+    // 项目名也在同一层顶栏里（顶栏是 section 的直接 header 子节点）。
+    expect(
+      within(section as HTMLElement).getAllByText("proj").length,
+    ).toBeGreaterThan(0);
+    // section 内只有一个 header：双层顶栏会渲染出两个 header。
+    expect((section as HTMLElement).querySelectorAll("header")).toHaveLength(1);
+  });
+
   it("看板打开时对应侧栏行标 aria-current，关闭后取消", async () => {
     state.groupWorkspaces = ["/proj"];
     state.dataSources["kanban/installed"] = () => ({ installed: ["/proj"] });
