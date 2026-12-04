@@ -57,7 +57,7 @@ export function RuntimeFieldControl({
               aria-checked={active}
               disabled={disabled}
               onClick={() => onChange(seg.raw)}
-              className={`rounded px-2.5 py-1 text-xs whitespace-nowrap transition-colors disabled:opacity-50 ${
+              className={`rounded px-2.5 py-1.5 @lg:py-1 text-xs whitespace-nowrap transition-colors disabled:opacity-50 ${
                 active
                   ? "bg-raised font-medium text-fg shadow-xs"
                   : "text-fg-subtle hover:text-fg"
