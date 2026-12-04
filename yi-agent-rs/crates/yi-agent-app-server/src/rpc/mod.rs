@@ -317,10 +317,9 @@ pub(crate) struct AppState<'a> {
     /// `onboarding_preferences_path`。
     pub(crate) onboarding_preferences_path: &'a Path,
     /// 通用常驻登记目录（`$HOME/.yi-agent`）。`resident/list` 的唯一输入，
-    /// 与值守读登记表用的是同一份，故同属「路径与宿主偏好」这一层，按 `&` 借用。
+    /// 属「路径与宿主偏好」这一层，按 `&` 借用。
     pub(crate) resident_dir: &'a Path,
 
-    // ---- 注入句柄(测试可替身) ----
     // ---- 主循环的可变局部量(按域逐批搬入) ----
     /// 分片上传登记表(`image/upload/*`)。搬移前臂里的 `uploads`,按 `&mut` 借用
     /// —— 臂内 `begin` / `append` / `commit` / `abort` 都要改它。

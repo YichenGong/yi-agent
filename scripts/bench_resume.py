@@ -56,7 +56,6 @@ def resolve_bin(project, override):
 class Server:
     def __init__(self, binary, project):
         env = dict(os.environ)
-        env["YI_AGENT_DISABLE_WATCHMAN"] = "1"
         self.p = subprocess.Popen(
             [binary, "app-server", "--listen", "stdio://"],
             stdin=subprocess.PIPE,
