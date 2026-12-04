@@ -84,9 +84,9 @@
 
   **根因（结构性，三个条件叠加成死区）。** 插件进程只由「项目 daemon 里的监督线程」按清单拉起（`yi-agent-runtime/src/supervise.rs:16`，500ms 对账，首轮立即执行）；而 daemon 只在三处被拉起，现场三条全不成立：
   1. **应用内自愈循环被设计成跳过。** `resident_watch.rs:42` 算出 `embedded`，`watch.rs:138` 在 `!embedded` 时**直接 `return None`**——受管前端（本机 /Applications 版即如此）一个 daemon 都不起，理由是避免与 guardian 抢同一个 runtime socket。见本文件 11-09 那条 P1 的同一处判据。
-  2. **值守 watchman 被用户关掉。** `~/.yi-agent/preferences.json` 里 `resident_daemon_watchman_enabled: false`（`settings_store.rs:93` 是现行键；旧键 `board_watchman_enabled: true` 只作兜底读）。现在只在用户对该项目执行 `kanban/add` 时才写监督清单。
+  2. **值守 watchman 被用户关掉。** `~/.yi-agent/preferences.json` 里 `resident_daemon_watchman_enabled: false`（`settings_store.rs:93` 是当时的键；旧键 `board_watchman_enabled: true` 只作兜底读）。现在只在用户对该项目执行 `kanban/add` 时才写监督清单。**注（2026-12-04）：`resident_daemon_watchman_enabled` 键本身已随「后台值守」整体移除**（`settings_store.rs` 不再读它，`ui/settings/write` 当作未知键忽略），所以今天这条判据不再有「开关被关」这一支——但「项目无活跃会话 + 无人拉起 daemon」的死区仍成立，本条其余部分与修复判据不变。
   3. **桌面 build kind 虽为 dev（`0.1.15-dev+f2eb5b4a`，故 `kanban/add` 可用、`store.rs:114` 的 dev 闸门未拦），但看板数据查询走的是纯只读路径**：`kanban/board` 只调 `board_payload_for`，链上没有 `ensure_running`，不会自愈。
 
   于是「开关为真 + 进程不在 + 该项目无活跃会话 + 值守关闭」时没有任何通道触发 reconcile；UI 每 5s 重读一次、无退避、永不放弃，把同一条底层错误稳定刷了 17 小时。另一个**独立的可观测缺口**：开关曾被关过（日志写 `switch off`），而 `ProjectKanban` 的「已暂停」分支依赖 UI 的 `kanbanEnabled`（`App.tsx:4028`），开关为真/未知时这个保护不生效，底层错误就直接露在面板上，把真正原因（进程没起）掩盖成一条 socket 报错。
 
-  **完成判据（修复时须满足）。** ① `kanban/board` 在 `Err(QueryError::Connect{..})` 时做一次有预算的 `ensure_running`（或等价的自愈入口），并新增回退即红的用例：清单在、socket 无人监听时，一次 `kanban/board` 之后 `lsof -U` 能看到该 socket 的 listener；② `Supervisor::stop` 在 kill 后清理清单声明的 query socket（含 `plugin-<hash>.sock` 回退路径），新增用例断言 stop 之后 `connect` 得到 ENOENT 而非 ECONNREFUSED；③ 面板在 `state=unavailable` 且错误为 `Connect` 时，文案指明「进程未在运行」，不把 `os error 61` 原文直接给用户；④ 端到端：隔离实例 + 关掉 watchman + 杀掉插件进程，打开看板，判定在 30s 内自动恢复，而不是等到用户重新添加。
+  **完成判据（修复时须满足）。** ① `kanban/board` 在 `Err(QueryError::Connect{..})` 时做一次有预算的 `ensure_running`（或等价的自愈入口），并新增回退即红的用例：清单在、socket 无人监听时，一次 `kanban/board` 之后 `lsof -U` 能看到该 socket 的 listener；② `Supervisor::stop` 在 kill 后清理清单声明的 query socket（含 `plugin-<hash>.sock` 回退路径），新增用例断言 stop 之后 `connect` 得到 ENOENT 而非 ECONNREFUSED；③ 面板在 `state=unavailable` 且错误为 `Connect` 时，文案指明「进程未在运行」，不把 `os error 61` 原文直接给用户；④ 端到端：隔离实例 + 杀掉插件进程（原「关掉 watchman」这一步已随该功能移除而失效），打开看板，判定在 30s 内自动恢复，而不是等到用户重新添加。

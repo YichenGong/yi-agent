@@ -120,9 +120,13 @@ preflight() {
 
 # --- 停掉所有依附进程 ---------------------------------------------------
 # 重建必须先把旧二进制从进程里赶走，否则 /Applications 里的 bundle 就算换成
-# 新的也没人用：daemon serve 已 setsid 脱离、resident watch 由 launchd
-# KeepAlive 托管、看板又挂在 daemon 名下。顺序与理由见
-# docs/superpowers/specs/2026-11-01-rebuild-stop-dependents-design.md §2.1。
+# 新的也没人用：daemon serve 已 setsid 脱离、看板又挂在 daemon 名下。顺序与
+# 理由见 docs/superpowers/specs/2026-11-01-rebuild-stop-dependents-design.md §2.1。
+#
+# 2026-12-04 起「后台值守」已整体移除（宿主启动期会静默清理历史 plist），
+# 下面两个标签只为**升级前的老机器**保留：它们的 KeepAlive LaunchAgent 若还活着，
+# 会每隔 10s 去拉一个已删掉的 `resident watch`。bootout 后不删 plist——宿主下次
+# 启动会删，这脚本不该越权改用户的登录项。
 
 WATCHMAN_LABEL="ai.yi-agent.resident-daemon-watchman"
 LEGACY_WATCHMAN_LABEL="ai.yi-agent.board-watchman"
@@ -355,10 +359,10 @@ stop_dependents() {
   stop_test_helpers
   stop_orphaned_test_binaries
 
-  # ① 先 bootout 值守。KeepAlive=true：先 kill 会在 10s 内复活一个新的
-  #    resident watch，而它的第一个动作就是把刚杀掉的 daemon 拉回来。
-  #    只 bootout、不删 plist：下次登录 launchd 会自动重新加载，值守自回来
-  #    （spec §2.2）。
+  # ① 先 bootout 残留值守（仅老机器有）。历史上 KeepAlive=true：先 kill 会在
+  #    10s 内复活一个新的 resident watch，而它的第一个动作就是把刚杀掉的
+  #    daemon 拉回来。所以必须先解除 launchd 托管，再杀进程。
+  #    只 bootout、不删 plist：清理登录项是宿主启动期的职责，这脚本不改用户配置。
   local domain="gui/$(id -u)" label
   for label in "$WATCHMAN_LABEL" "$LEGACY_WATCHMAN_LABEL"; do
     if launchctl print "$domain/$label" >/dev/null 2>&1; then
