@@ -174,6 +174,16 @@
 - 已知非阻断：`--full-page` 截图里 `sticky` 底栏绘在页面中部（截图产物特性，真实滚动视口下贴底）。
 - [设计](../superpowers/specs/2026-12-04-runtime-settings-uiux-design.md) · [计划](../superpowers/plans/2026-12-04-runtime-settings-uiux.md)
 
+### 折叠态 CoT 思考卡片的单行走马灯（spec 2026-12-05-cot-marquee-design）
+
+- [x] **纯切分内核** — `desktop/src/lib/reasoningMarquee.ts`：`MAX_LINE_UNITS = 44`（44 ≈ 22 汉字，按视觉宽度而非码点计数，`visualUnits` 把 CJK/全角记 2）、`MIN_PUNCT_BREAK_UNITS = 10`、`WORD_BREAK_LOOKBACK_UNITS = 12`；`splitReasoningLines` 三条断行规则（标点、空白、定长硬切）且**永不丢字符**（每轮至少前进 1）；`pickNextMarqueeCursor` 在落后 ≤3 行时逐行推进、落后更多时跳到 `last - 2` 以免一次翻太多行。**与 spec §3.1 的一处偏离（已接受）**：ASCII `.`/`!`/`?`/`;` 只在词边界（串尾 / 空白 / 另一个句读）断行，否则 `正在检查 session.ts 里的事件路由逻辑。` 会被切成 `session.` + `ts …`；中文 `。！？；` 仍无条件断。由 4 条精确 `toEqual` 用例覆盖，且对去掉守卫的实现会红 3 条。
+- [x] **组件** — `desktop/src/components/ReasoningBlock.tsx`：`streaming && !redacted && !expanded` 时渲染 10px 细环（`useSpinPhase` / WAAPI，`motion-safe:animate-spin` 兜底）+「思考」+ 竖分隔 + `1lh` 高、上下渐隐遮罩的单行走马灯；翻页是两行轨道 `translateY(-1lh)` + 110ms `transition`，`transitionend` 与 160ms 兜底定时器取先到者落地（隐藏 tab 不会卡在半截）；`prefers-reduced-motion` 直接跳到最新行。收拢/展开时复位 phase，展开时隐藏走马灯（不重复一行）。`aria-hidden` 包住装饰件、`aria-expanded` 标在按钮上，无障碍名恒为「思考」。
+- [x] **`activeReasoningId` 契约** — `Session.activeReasoningId`（`desktop/src/lib/session.ts`，`openReasoning?.id ?? null`），`clearTurn()` 与 `turn/completed` 都调 `breakReasoningRun()`（纯幂等一行 `openReasoning = null`，不动其它状态），因此轮次结束的那一刻走马灯必然收拢。`App` → 主 `ChatView`（旁支快照刻意不传）→ `LiveTail`（只有 `item.id === activeReasoningId` 才 `streaming`）→ `ChatItem`（memo 比较器补 `streaming`，否则文本没变的 `true → false` 翻转会被跳过、走马灯不消失）→ `ReasoningBlock`。`HistoryWindow` 一字未动，历史块恒 `streaming = false`。
+- [x] **真实浏览器回归（几何，jsdom 测不了）** — `desktop/scripts/browser/reasoning-marquee.{html,tsx}` + `reasoning-marquee-check.mjs`（`npm run test:browser:reasoning-marquee`，`shot.mjs` 同时注册该页供截图）。两条验收判据都是纯布局：走马灯是否真的 `1lh`、`turn/completed` 收拢是否零垂直位移。fixture 走真实 `Session.apply` 事件顺序（先一轮已结束的历史、再起一轮流式 CoT、再 `turn/completed`、再展开），深色与浅色各断言三态。实测：`marqueeHeight 16px == 浏览器解析的 1lh`，`streaming` 与 `settled` 的卡片高度同为 `26px`（零抖动），展开态隐藏走马灯且正文完整；历史块 `historyMarquees: 0`、无横向溢出。
+- 判据：`cd desktop && npx vitest run`（208 文件 / 3437 测试）、`npx tsc --noEmit`（exit 0）、`npm run build`（exit 0）、`npm run test:browser:reasoning-marquee`（深浅双主题 PASS）、`npm run shot:check`（ALL PASS）。
+- **未验**：原生 WKWebView 真机（Chrome 的排版与 WebKit 不同）；`1lh` 之外的字号档位（小/标准/大）组合未逐一截图。
+- [设计](../superpowers/specs/2026-12-05-cot-marquee-design.md) · [计划](../superpowers/plans/2026-12-05-cot-marquee.md)
+
 ### 桌面 UI 截图 CLI（headless Chrome + CDP）
 
 - [x] 不依赖系统截图、puppeteer 或 sidecar 的 UI 截图工具 — `desktop/scripts/browser/shot.mjs`（`npm run shot`）。动态取端口起 Vite，再起 headless Chrome 走 CDP `Page.captureScreenshot`，产物落仓库根 `.artifacts/shots/`（已 gitignore），stdout 打印绝对路径。支持 `--page <fixture>` / `--url` / `--selector` / `--viewport WxH`（可逗号分隔多个）/ `--full-page` / `--probe` / `--wait-for` / `--settle` / `--out` / `--allow-blank`；零新增 npm 依赖（全为 `node:` 内置模块）。失败路径快速失败且不留文件：Chrome 缺失 0.49s 报 `chrome not found at <path> (set CHROME_BIN)`，不可达 `--url` 0.34s rc=1 报 `target URL unreachable`（此前会 rc=0 截下 Chrome 自己的错误页）。
