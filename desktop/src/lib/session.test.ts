@@ -532,6 +532,107 @@ describe("Session", () => {
     expect(s.returnedInterjections).toEqual([]);
   });
 
+  it("renders an optimistic user bubble on turn/interjectionQueued without advancing lastServerItemId", () => {
+    const s = new Session();
+    s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u1" } });
+    s.apply({
+      method: "item/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        item: { type: "userMessage", id: "u1-user", text: "first" },
+      },
+    } as never);
+    s.apply({
+      method: "turn/interjectionQueued",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        interjection_id: "interject-u1-1",
+        text: "[来自项目组长] 补充约束",
+      },
+    } as never);
+
+    expect(s.items).toHaveLength(2);
+    expect(s.items[1].type).toBe("userMessage");
+    expect((s.items[1] as { text: string }).text).toBe("[来自项目组长] 补充约束");
+
+    // 随后到来的当前轮 agent 正文仍锚定在上一条服务端项之后，不会越过乐观气泡错序
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        item: { type: "agentMessage", id: "a1", text: "replying" },
+      },
+    } as never);
+    expect(s.items.map((i) => i.type)).toEqual(["userMessage", "agentMessage", "userMessage"]);
+  });
+
+  it("claims the optimistic bubble when UserInterjection arrives without duplication", () => {
+    const s = new Session();
+    s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u1" } });
+    s.apply({
+      method: "turn/interjectionQueued",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        interjection_id: "interject-u1-1",
+        text: "[来自项目组长] 补充约束",
+      },
+    } as never);
+    s.apply({
+      method: "item/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        item: {
+          type: "userInterjection",
+          id: "interject-u1-1",
+          text: "[来自项目组长] 补充约束",
+        },
+      },
+    } as never);
+
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0].id).toBe("interject-u1-1");
+    expect(s.items[0].type).toBe("userMessage");
+  });
+
+  it("claims the optimistic bubble when fallback starts a new turn with UserMessage", () => {
+    const s = new Session();
+    s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u1" } });
+    s.apply({
+      method: "turn/interjectionQueued",
+      params: {
+        thread_id: "t",
+        turn_id: "u1",
+        interjection_id: "interject-u1-1",
+        text: "[来自项目组长] 补充约束",
+      },
+    } as never);
+    s.apply({
+      method: "turn/completed",
+      params: { thread_id: "t", turn_id: "u1", status: "cancelled" },
+    } as never);
+    s.apply({ method: "turn/started", params: { thread_id: "t", turn_id: "u2" } });
+    s.apply({
+      method: "item/completed",
+      params: {
+        thread_id: "t",
+        turn_id: "u2",
+        item: {
+          type: "userMessage",
+          id: "u2-user",
+          text: "[来自项目组长] 补充约束",
+        },
+      },
+    } as never);
+
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0].id).toBe("u2-user");
+  });
+
   it("reset clears all state and starts a fresh items array", () => {
     const s = new Session();
     const before = s.items;
