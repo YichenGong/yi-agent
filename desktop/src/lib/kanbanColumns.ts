@@ -35,13 +35,39 @@ export const COLUMN_TITLES: Record<KanbanColumn, string> = {
  */
 export const DONE_COLLAPSED_LIMIT = 10;
 
+/** 卡片的来源：直接实现的任务，还是为某张实现卡准备的合并任务。 */
+export type KanbanCardKind = "implementation" | "merge";
+
+/** 宿主对卡片会话的观测结果。缺省即「没给」，交给界面按未知处理。 */
+export type KanbanSessionObservation = "loaded" | "not_loaded" | "unknown";
+
 export interface KanbanCard {
   id: string;
   title: string;
   /** 看板原始状态串（`awaiting_merge` / `merge_queued` / …），交互按它分流。 */
   state: string;
   column: KanbanColumn;
+  kind: KanbanCardKind;
   threadId?: string;
+  /** 发起讨论的来源会话：合并卡想「回到讨论」时用它，不一定等于执行会话。 */
+  originThreadId?: string;
+  specPath?: string;
+  planPath?: string;
+  workdir?: string;
+  /** 合并卡的源分支 / 目标分支；实现卡没有。 */
+  source?: string;
+  base?: string;
+  /** 合并卡对应的实现卡 id。 */
+  originCard?: string;
+  /** 失败或需要处理的原因，列内摘要与详情抽屉都读它。 */
+  detail?: string;
+  /** 进入合并队列的时刻；早于它无法判断等待了多久。 */
+  mergeQueuedAt?: string;
+  sessionObservation?: KanbanSessionObservation;
+  /** 最近一次观测会话的时刻。 */
+  observedAt?: string;
+  /** 会话最近一次仍然活着的时刻：失联诊断用它区分「刚断」与「断很久」。 */
+  lastAliveAt?: string;
   /** 看板派生的展示角标：卡说 running 但会话没了。 */
   stale: boolean;
   /** 看板说这张卡**正在**合并（`state == running` 且合并已启动）。 */
@@ -120,7 +146,21 @@ export function toCards(board: unknown): KanbanCard[] {
       title: titleOf(record, id),
       state,
       column: columnForState(state),
-      threadId: typeof record.thread_id === "string" ? record.thread_id : undefined,
+      // 只认契约里的两个字面量：其它值（含旧 daemon 的缺失）都当实现卡。
+      kind: record.kind === "merge" ? "merge" : "implementation",
+      threadId: nonEmptyString(record.thread_id),
+      originThreadId: nonEmptyString(record.origin_thread_id),
+      specPath: nonEmptyString(record.spec_path),
+      planPath: nonEmptyString(record.plan_path),
+      workdir: nonEmptyString(record.workdir),
+      source: nonEmptyString(record.source),
+      base: nonEmptyString(record.base),
+      originCard: nonEmptyString(record.origin_card),
+      detail: nonEmptyString(record.detail),
+      mergeQueuedAt: nonEmptyString(record.merge_queued_at),
+      sessionObservation: sessionObservationOf(record.session_observation),
+      observedAt: nonEmptyString(record.observed_at),
+      lastAliveAt: nonEmptyString(record.last_alive_at),
       stale: record.stale === true,
       merging: record.merging === true,
       mergeQueuePosition,
@@ -268,33 +308,225 @@ export function visibleDoneCards(
 }
 
 /**
- * 手机端单列卡片的状态副标签：区分同列内的不同子状态。
+ * 子状态的视觉语义：文案 + 色调 + 是否要用户关注。
+ *
+ * 桌面端与移动端必须共用同一套定义，否则同一种状态在两个视口里会说法不一。
+ * `tone` 只决定色点 / 轻描边用哪个 `--trace-*` token；正文文字仍走
+ * `fg` / `fg-muted`，保证深浅两个主题都够对比度。
  */
-export function cardStatusLabel(card: KanbanCard): string {
-  if (card.merging) return "合并中";
+export type KanbanStatusTone =
+  | "neutral"
+  | "info"
+  | "warning"
+  | "danger"
+  | "success";
+
+export interface KanbanStatusMeta {
+  label: string;
+  tone: KanbanStatusTone;
+  /** 是否需要用户关注（驱动「需关注」筛选与角标）。 */
+  needsAttention: boolean;
+}
+
+/**
+ * 卡片子状态 → 文案 / 色调 / 是否需要关注。
+ *
+ * `merging` 压过 `state`：后端在合并时状态仍是 `running`，但界面上「合并中」
+ * 比「执行中」信息量大得多。随后按状态分流，未知状态沿用旧的兜底文案，避免
+ * 后端加状态时界面出现空白徽章。
+ */
+export function cardStatusMeta(card: KanbanCard): KanbanStatusMeta {
+  if (card.merging) {
+    return { label: "合并中", tone: "info", needsAttention: false };
+  }
   if (card.state === "merge_queued") {
-    return card.mergeQueuePosition != null
-      ? `合并队列 #${card.mergeQueuePosition}`
-      : "合并排队中";
+    return {
+      label:
+        card.mergeQueuePosition != null
+          ? `合并队列 #${card.mergeQueuePosition}`
+          : "合并排队中",
+      tone: "info",
+      needsAttention: false,
+    };
   }
   switch (card.state) {
     case "pre_queued":
-      return "待入队";
+      return { label: "待入队", tone: "neutral", needsAttention: false };
     case "queued":
-      return "排队中";
+      return { label: "排队中", tone: "neutral", needsAttention: false };
     case "running":
-      return card.stale ? "执行中 · 已失联" : "执行中";
+      return card.stale
+        ? { label: "执行中 · 已失联", tone: "warning", needsAttention: true }
+        : { label: "执行中", tone: "info", needsAttention: false };
     case "needs_you":
-      return "需要处理";
+      return { label: "需要处理", tone: "warning", needsAttention: true };
     case "awaiting_merge":
-      return "待合并";
+      return { label: "待合并", tone: "warning", needsAttention: true };
     case "done":
-      return "已完成";
+      return { label: "已完成", tone: "success", needsAttention: false };
     case "failed":
-      return "失败";
+      return { label: "失败", tone: "danger", needsAttention: true };
     case "cancelled":
-      return "已取消";
+      return { label: "已取消", tone: "neutral", needsAttention: false };
     default:
-      return card.stale ? "进行中 · 已失联" : "进行中";
+      return card.stale
+        ? { label: "进行中 · 已失联", tone: "warning", needsAttention: true }
+        : { label: "进行中", tone: "info", needsAttention: false };
   }
+}
+
+/** 状态副标签。保留为独立导出，旧调用点不必改成解构 `cardStatusMeta`。 */
+export function cardStatusLabel(card: KanbanCard): string {
+  return cardStatusMeta(card).label;
+}
+
+/** 这张卡是否需要用户关注：等价于 {@link cardStatusMeta} 的判定。 */
+export function isCardAttention(card: KanbanCard): boolean {
+  return cardStatusMeta(card).needsAttention;
+}
+
+/**
+ * 卡片主时间戳：决定列内右对齐显示哪一刻。
+ *
+ * `done` 列看完成时刻（排序也用这个键），排队的合并卡看进队时刻——用户关心
+ * 的都是「什么时候发生的那件事」，而不是最初入队的时间。
+ */
+export function cardPrimaryTimestamp(card: KanbanCard): string | undefined {
+  if (card.column === "done") return card.terminalAt ?? card.enqueuedAt;
+  if (card.state === "merge_queued") {
+    return card.mergeQueuedAt ?? card.enqueuedAt;
+  }
+  return card.enqueuedAt;
+}
+
+/**
+ * 相对时间：列里显示「3 分钟前」比一长串 RFC3339 好扫。
+ *
+ * 超过 30 天退回 `YYYY-MM-DD`：那时「N 天前」已经失去精度感，具体日期更有用。
+ * 缺失或解析不了返回 `null`，由调用方决定不渲染——不要编一个「刚刚」出来。
+ */
+export function formatRelativeTime(
+  iso: string | undefined,
+  nowMs = Date.now(),
+): string | null {
+  const ms = parseTimestampMs(iso);
+  if (ms === null) return null;
+  const deltaMs = nowMs - ms;
+  if (deltaMs < 60_000) return "刚刚";
+  if (deltaMs < 3_600_000) return `${Math.floor(deltaMs / 60_000)} 分钟前`;
+  if (deltaMs < 86_400_000) return `${Math.floor(deltaMs / 3_600_000)} 小时前`;
+  if (deltaMs < 30 * 86_400_000) {
+    return `${Math.floor(deltaMs / 86_400_000)} 天前`;
+  }
+  const date = new Date(ms);
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `${date.getUTCFullYear()}-${month}-${day}`;
+}
+
+/**
+ * 顶栏搜索 + 「需关注」筛选。
+ *
+ * 查询串去掉首尾空白再转小写，对标题、原因、id、分支与状态文案做子串匹配：
+ * 用户记得的往往是「那个 OOM 的」或「待合并那几张」，而不是卡片 id。
+ */
+export function filterCards(
+  cards: KanbanCard[],
+  query: string,
+  onlyAttention: boolean,
+): KanbanCard[] {
+  const needle = query.trim().toLowerCase();
+  return cards.filter((card) => {
+    if (onlyAttention && !isCardAttention(card)) return false;
+    if (needle === "") return true;
+    const haystacks = [
+      card.title,
+      card.detail,
+      card.id,
+      card.source,
+      card.base,
+      cardStatusMeta(card).label,
+    ];
+    return haystacks.some(
+      (field) => field !== undefined && field.toLowerCase().includes(needle),
+    );
+  });
+}
+
+/** 看板排空状态：队列暂时不派发新任务时，用户需要知道为什么。 */
+export type KanbanDrainState =
+  | { state: "idle" }
+  | { state: "other_plugin" }
+  | { state: "draining"; phase?: string }
+  | { state: "unknown"; detail?: string };
+
+/** 同名 Skill 出现在多个目录：看起来能用，实际全是旧版本。 */
+export interface KanbanConflict {
+  name: string;
+  paths: string[];
+}
+
+/** 看板顶层健康字段。旧 daemon 缺这些字段时全部按「没有」处理。 */
+export interface KanbanBoardMeta {
+  launchBlocked?: string;
+  drain?: KanbanDrainState;
+  conflicts: KanbanConflict[];
+}
+
+/** `session_observation` 只认三个字面量，其余（含缺失）当没给。 */
+function sessionObservationOf(value: unknown): KanbanSessionObservation | undefined {
+  return value === "loaded" || value === "not_loaded" || value === "unknown"
+    ? value
+    : undefined;
+}
+
+function drainStateOf(value: unknown): KanbanDrainState | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  switch (record.state) {
+    case "idle":
+      return { state: "idle" };
+    case "other_plugin":
+      return { state: "other_plugin" };
+    case "draining":
+      return { state: "draining", phase: nonEmptyString(record.phase) };
+    case "unknown":
+      return { state: "unknown", detail: nonEmptyString(record.detail) };
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * 看板顶层的健康字段收敛。
+ *
+ * 缺字段（旧 daemon）与形状漂移一律折成「没有」：这里任何一条读错都只会让
+ * 界面多一块看不懂的提示，不如少显示一块。
+ */
+export function parseBoardMeta(board: unknown): KanbanBoardMeta {
+  if (typeof board !== "object" || board === null) return { conflicts: [] };
+  const record = board as Record<string, unknown>;
+
+  const conflicts: KanbanConflict[] = [];
+  if (Array.isArray(record.conflicts)) {
+    for (const entry of record.conflicts) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const conflict = entry as Record<string, unknown>;
+      const name = nonEmptyString(conflict.name);
+      // 没有名字的冲突没法解释给用户听，路径也拼不出「哪两个版本打架」。
+      if (name === undefined) continue;
+      const paths = Array.isArray(conflict.paths)
+        ? conflict.paths
+            .map(nonEmptyString)
+            .filter((path): path is string => path !== undefined)
+        : [];
+      conflicts.push({ name, paths });
+    }
+  }
+
+  return {
+    launchBlocked: nonEmptyString(record.launch_blocked),
+    drain: drainStateOf(record.drain),
+    conflicts,
+  };
 }

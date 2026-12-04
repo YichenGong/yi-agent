@@ -5529,33 +5529,22 @@ export default function App() {
              会话。板头的「关闭看板」按钮用于"不切会话、只想退出看板"的情形。
             */}
             {kanbanProject !== null ? (
-              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-                <div className="flex shrink-0 items-center justify-between border-b border-line px-3 py-1">
-                  <span className="truncate text-xs text-fg-muted" title={kanbanProject}>
-                    {kanbanProject.split("/").filter(Boolean).pop() ?? kanbanProject}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setKanbanProject(null)}
-                    className="shrink-0 rounded px-2 py-0.5 text-xs text-fg-muted hover:bg-raised hover:text-fg"
-                  >
-                    关闭看板
-                  </button>
-                </div>
-                <ProjectKanban
-                  enabled
-                  isMobile={isMobile}
-                  project={kanbanProject}
-                  call={kanbanCall}
-                  onOpenThread={(threadId) => {
-                    setKanbanProject(null);
-                    void selectThread(threadId, { reveal: true });
-                  }}
-                  // 「使用说明」是用户主动重看引导的入口，与「首次自动弹出」
-                  // 无关：看过一次之后，自动弹窗不会再出现，只能从这里回来。
-                  onOpenGuide={() => setKanbanGuideOpen(true)}
-                />
-              </div>
+              // 看板顶栏（项目名、筛选、刷新、关闭）由 `ProjectKanban` 内部的
+              // `KanbanHeader` 负责，这里不再套一层「项目名 + 关闭看板」。
+              <ProjectKanban
+                enabled
+                isMobile={isMobile}
+                project={kanbanProject}
+                call={kanbanCall}
+                onOpenThread={(threadId) => {
+                  setKanbanProject(null);
+                  void selectThread(threadId, { reveal: true });
+                }}
+                // 「使用说明」是用户主动重看引导的入口，与「首次自动弹出」
+                // 无关：看过一次之后，自动弹窗不会再出现，只能从这里回来。
+                onOpenGuide={() => setKanbanGuideOpen(true)}
+                onClose={() => setKanbanProject(null)}
+              />
             ) : (
             <>
                 {sess.currentId !== null &&

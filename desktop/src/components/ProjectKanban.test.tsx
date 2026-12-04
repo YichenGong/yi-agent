@@ -6,6 +6,14 @@ import { ProjectKanban } from "./ProjectKanban";
 
 const callWith = (payload: unknown) => vi.fn().mockResolvedValue(payload);
 
+/**
+ * 按列取该列的 DOM 容器。新列头把「列名」与「计数胶囊」拆成两个节点，
+ * 旧的 `已完成 (12)` 单串断言不再成立，改为在列容器内分别断言。
+ */
+const kanbanColumn = (column: string) =>
+  document.querySelector(`[data-kanban-column="${column}"]`) as HTMLElement | null;
+
+
 afterEach(() => {
   cleanup();
   // 假定时器必须在每个用例后复位：断言失败时用例内的恢复语句不会执行，
@@ -132,8 +140,17 @@ describe("ProjectKanban", () => {
 
     expect(await screen.findByText("排队卡")).toBeTruthy();
     expect(screen.getByText("在跑卡")).toBeTruthy();
-    expect(screen.getByText(/排队中 \(1\)/)).toBeTruthy();
-    expect(screen.getByText(/进行中 \(1\)/)).toBeTruthy();
+    // 列头现在是「色点 + 列名 + 独立计数胶囊」，旧的 `排队中 (1)` 单串不存在了。
+    // 意图不变：两列都渲染出来，且各自的计数为 1。
+    // 列名同时出现在列头与卡片状态徽章里，故用 getAllByText 只验「存在」。
+    expect(
+      within(kanbanColumn("queued")!).getAllByText("排队中").length,
+    ).toBeGreaterThan(0);
+    expect(within(kanbanColumn("queued")!).getByText("1")).toBeTruthy();
+    expect(
+      within(kanbanColumn("doing")!).getAllByText("进行中").length,
+    ).toBeGreaterThan(0);
+    expect(within(kanbanColumn("doing")!).getByText("1")).toBeTruthy();
   });
 
   it("空队列时四列框体与「暂无任务」占位都在，不是一片空白", async () => {
@@ -143,19 +160,30 @@ describe("ProjectKanban", () => {
     );
 
     // 四列标题都在，且每列计数为 0——空队列也要让人看见「板子的形状」。
-    for (const title of ["排队中", "进行中", "待处理", "已完成"]) {
-      expect(await screen.findByText(`${title} (0)`)).toBeTruthy();
+    for (const [column, title] of [
+      ["queued", "排队中"],
+      ["doing", "进行中"],
+      ["needDecision", "待处理"],
+      ["done", "已完成"],
+    ] as const) {
+      const el = await waitFor(() => {
+        const found = kanbanColumn(column);
+        expect(found).not.toBeNull();
+        return found!;
+      });
+      expect(within(el).getByText(title)).toBeTruthy();
+      expect(within(el).getByText("0")).toBeTruthy();
     }
     // 每列各有自己的占位，四份而不是一份。
     expect(screen.getAllByText("暂无任务")).toHaveLength(4);
     expect(screen.getByText("0 张卡")).toBeTruthy();
-    // 每列都有独立框体（边框 + 最小高度），空态不等于没渲染。
-    // 4 个列框 + 卡片区的 1 个分隔线，至少 4 条 .border-line。
-    expect(container.querySelectorAll(".border-line").length).toBeGreaterThanOrEqual(4);
-    expect(container.querySelectorAll(".min-h-36")).toHaveLength(4);
+    // 每列都有独立框体：用稳定的 `data-kanban-column` 结构钩子断言，而不是
+    // 脆弱的 `min-h-36` 类名——后者只是视觉尺寸，将来调整高度时不该让
+    // 「四列都渲染了」这条意图失败。
+    expect(container.querySelectorAll("[data-kanban-column]")).toHaveLength(4);
   });
 
-  it("卡片有会话时可点开", async () => {
+  it("点卡片标题打开详情抽屉，抽屉里的「打开执行会话」跳会话；快捷按钮直接跳会话", async () => {
     const onOpenThread = vi.fn();
     const call = callWith({
       state: "ok",
@@ -171,8 +199,42 @@ describe("ProjectKanban", () => {
         onOpenThread={onOpenThread}
       />,
     );
+
+    // 意图从「点标题即跳会话」改为「点标题看详情」：抽屉是新的默认行为。
     fireEvent.click(await screen.findByText("可点"));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("可点")).toBeTruthy();
+    // 此时还没跳走：详情抽屉是原地展开，不打断看板浏览。
+    expect(onOpenThread).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "打开执行会话" }),
+    );
     expect(onOpenThread).toHaveBeenCalledWith("t-9");
+  });
+
+  it("卡片右侧快捷「打开会话」按钮一步直达会话", async () => {
+    const onOpenThread = vi.fn();
+    const call = callWith({
+      state: "ok",
+      board: {
+        cards: [{ id: "a", title: "快捷卡", state: "running", thread_id: "t-7" }],
+      },
+    });
+    render(
+      <ProjectKanban
+        enabled
+        project="/proj/a"
+        call={call}
+        onOpenThread={onOpenThread}
+      />,
+    );
+    // 快捷按钮与标题是兄弟节点；它绕过抽屉直接跳会话，保留「一键直达」的老习惯。
+    const quick = await screen.findByRole("button", { name: "打开会话" });
+    fireEvent.click(quick);
+    expect(onOpenThread).toHaveBeenCalledWith("t-7");
+    // 直达路径不打开抽屉。
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("切换项目后显示的是新项目的卡片", async () => {
@@ -484,7 +546,10 @@ describe("ProjectKanban", () => {
     // 卡上不再出现误导性的「合并中」。
     expect(screen.queryByText("合并中")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "打开会话" }));
+    // 提示条自己也带「打开会话」；卡片现在也有一个快捷入口，两个同名按钮。
+    // 这里要验证的是**提示条**的入口，所以在 status 提示条内取按钮。
+    const banner = screen.getByRole("status");
+    fireEvent.click(within(banner).getByRole("button", { name: "打开会话" }));
     expect(onOpenThread).toHaveBeenCalledWith("t-1");
 
     const before = boardReads(call).length;
@@ -616,8 +681,13 @@ describe("ProjectKanban", () => {
     const call = boardWith(doneCards);
     render(<ProjectKanban enabled project="/proj/a" call={call} />);
 
-    // 列头与顶部计数始终反映总数 12。
-    expect(await screen.findByText("已完成 (12)")).toBeTruthy();
+    // 列头与顶部计数始终反映总数 12。列头把名字与计数拆开，这里在「已完成」
+    // 列内断言计数胶囊为 12（意图不变：折叠只影响画几张，不改总数）。
+    await screen.findByText("已完成卡 #12");
+    expect(
+      within(kanbanColumn("done")!).getAllByText("已完成").length,
+    ).toBeGreaterThan(0);
+    expect(within(kanbanColumn("done")!).getByText("12")).toBeTruthy();
     expect(screen.getByText("12 张卡")).toBeTruthy();
 
     // 默认展示最新 10 张（#12 到 #3），最早的 #1、#2 被折叠。
@@ -648,7 +718,11 @@ describe("ProjectKanban", () => {
     const call = boardWith(doneCards);
     render(<ProjectKanban enabled project="/proj/a" call={call} />);
 
-    expect(await screen.findByText("已完成 (10)")).toBeTruthy();
+    await screen.findByText("已完成卡 #10");
+    expect(
+      within(kanbanColumn("done")!).getAllByText("已完成").length,
+    ).toBeGreaterThan(0);
+    expect(within(kanbanColumn("done")!).getByText("10")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /展开其余/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "收起" })).toBeNull();
   });
@@ -733,7 +807,7 @@ describe("ProjectKanban", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);
     });
-    expect(screen.getByText("已完成 (5)")).toBeTruthy();
+    expect(within(kanbanColumn("done")!).getByText("5")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "收起" })).toBeNull();
 
     // 再次增至 11 张后下一轮轮询：应回到默认折叠态。
@@ -741,7 +815,7 @@ describe("ProjectKanban", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);
     });
-    expect(screen.getByText("已完成 (11)")).toBeTruthy();
+    expect(within(kanbanColumn("done")!).getByText("11")).toBeTruthy();
     expect(screen.queryByText("已完成卡 #1")).toBeNull();
     expect(screen.getByRole("button", { name: "展开其余 1 张" })).toBeTruthy();
   });
@@ -779,6 +853,208 @@ describe("ProjectKanban", () => {
     const btn = await screen.findByRole("button", { name: "查看看板使用说明" });
     fireEvent.click(btn);
     expect(onOpenGuide).toHaveBeenCalledTimes(1);
+  });
+
+  it("搜索过滤卡片，顶栏计数切换为 可见 / 总数", async () => {
+    const call = boardWith([
+      { id: "c1", title: "修复登录超时", state: "queued" },
+      { id: "c2", title: "重构看板布局", state: "running" },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    // 初始：两张都在，顶栏只报总数。
+    expect(await screen.findByText("修复登录超时")).toBeTruthy();
+    expect(screen.getByText("重构看板布局")).toBeTruthy();
+    expect(screen.getByText("2 张卡")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("筛选卡片"), {
+      target: { value: "登录" },
+    });
+
+    // 只剩匹配的一张；顶栏改为 `1 / 2 张卡`，让用户知道被筛掉了一张。
+    expect(screen.getByText("修复登录超时")).toBeTruthy();
+    expect(screen.queryByText("重构看板布局")).toBeNull();
+    expect(screen.getByText("1 / 2 张卡")).toBeTruthy();
+
+    // 清空搜索后恢复全量。
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect(screen.getByText("重构看板布局")).toBeTruthy();
+    expect(screen.getByText("2 张卡")).toBeTruthy();
+  });
+
+  it("「需关注」开关只保留失败 / 待合并 / 需要处理 / 失联的卡", async () => {
+    const call = boardWith([
+      { id: "run", title: "正常运行中", state: "running" },
+      { id: "fail", title: "失败的任务", state: "failed" },
+      { id: "await", title: "等待合并的任务", state: "awaiting_merge" },
+      { id: "need", title: "需要人工处理", state: "needs_you" },
+      { id: "stale", title: "失联的运行卡", state: "running", stale: true },
+      { id: "ok", title: "已完成的任务", state: "done" },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("正常运行中")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /需关注/ }));
+
+    expect(screen.getByText("失败的任务")).toBeTruthy();
+    expect(screen.getByText("等待合并的任务")).toBeTruthy();
+    expect(screen.getByText("需要人工处理")).toBeTruthy();
+    expect(screen.getByText("失联的运行卡")).toBeTruthy();
+    // 正常完成 / 正常运行的卡被筛掉。
+    expect(screen.queryByText("正常运行中")).toBeNull();
+    expect(screen.queryByText("已完成的任务")).toBeNull();
+  });
+
+  it("launch_blocked / drain / conflicts 渲染在系统提示区", async () => {
+    const call = boardWith(
+      [{ id: "c1", title: "随便一张卡", state: "queued" }],
+      undefined,
+      {
+        launch_blocked: "main repository has in-progress git operation",
+        drain: { state: "draining", phase: "等待会话结束" },
+        conflicts: [{ name: "brainstorming", paths: ["/a/skills", "/b/skills"] }],
+      },
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("当前暂停派发新任务")).toBeTruthy();
+    expect(
+      screen.getByText(/main repository has in-progress git operation/),
+    ).toBeTruthy();
+    expect(screen.getByText(/队列排空中（等待会话结束）/)).toBeTruthy();
+    expect(screen.getByText(/检测到 1 个 Skill 命名冲突/)).toBeTruthy();
+    // 冲突详情收在折叠条里，展开后才看到路径。
+    fireEvent.click(screen.getByText(/检测到 1 个 Skill 命名冲突/));
+    expect(screen.getByText("/a/skills")).toBeTruthy();
+    expect(screen.getByText("/b/skills")).toBeTruthy();
+  });
+
+  it("点卡片打开抽屉并展示 detail 全文，Esc 关闭", async () => {
+    const call = boardWith([
+      {
+        id: "c1",
+        title: "失败详情的卡",
+        state: "failed",
+        detail: "构建在 42 秒时因 OOM 退出，请调高内存上限后重试。",
+      },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("失败详情的卡"));
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByText(/构建在 42 秒时因 OOM 退出/),
+    ).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("选中的卡从板面消失时抽屉关闭（而不是留一个指向已删卡的抽屉）", async () => {
+    let cards: unknown[] = [
+      { id: "gone", title: "会被归档的卡", state: "awaiting_merge" },
+      { id: "stay", title: "留下的卡", state: "running" },
+    ];
+    const call = vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/board") {
+        return { state: "ok", board: { cards } };
+      }
+      return { status: "ok" };
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("会被归档的卡"));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    // 下一轮轮询里这张卡已经不在了（合并成功后被归档）。点刷新触发一次真实重读。
+    cards = [{ id: "stay", title: "留下的卡", state: "running" }];
+    fireEvent.click(screen.getByRole("button", { name: "刷新看板" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("卡消失后同 id 的卡再出现，抽屉不会自己弹回来", async () => {
+    // 只把 `selectedCard` 算成 null 是不够的：残留的 `selectedCardId` 会让这张
+    // 同 id 的卡重新出现时抽屉自动打开，看起来像界面自己点了用户。
+    let cards: unknown[] = [
+      { id: "flappy", title: "会先消失的卡", state: "awaiting_merge" },
+    ];
+    const call = vi.fn().mockImplementation(async (method: string) => {
+      if (method === "kanban/board") {
+        return { state: "ok", board: { cards } };
+      }
+      return { status: "ok" };
+    });
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("会先消失的卡"));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    cards = [];
+    fireEvent.click(screen.getByRole("button", { name: "刷新看板" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 同 id 重新出现在板面上。
+    cards = [{ id: "flappy", title: "会先消失的卡", state: "awaiting_merge" }];
+    fireEvent.click(screen.getByRole("button", { name: "刷新看板" }));
+
+    expect(await screen.findByText("会先消失的卡")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("桌面端筛选筛空时给出一键清除筛选，而不是四列各说「无匹配卡片」", async () => {
+    const call = boardWith([
+      { id: "run", title: "正常运行中", state: "running" },
+      { id: "ok", title: "已完成的任务", state: "done" },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("正常运行中")).toBeTruthy();
+    // 两张都不是「需关注」，点开后面板一张不剩。
+    fireEvent.click(screen.getByRole("button", { name: /需关注/ }));
+
+    expect(screen.getByText("没有匹配的卡片")).toBeTruthy();
+    // 四列骨架仍在（不是塌成一块）；两张卡分别落在「进行中」「已完成」，
+    // 因此是这两列各自说「无匹配卡片」，另外两列本来就空，仍是「暂无任务」。
+    expect(kanbanColumn("queued")).toBeTruthy();
+    expect(kanbanColumn("done")).toBeTruthy();
+    expect(screen.getAllByText("无匹配卡片")).toHaveLength(2);
+    expect(screen.getAllByText("暂无任务")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+
+    expect(screen.getByText("正常运行中")).toBeTruthy();
+    expect(screen.getByText("已完成的任务")).toBeTruthy();
+    expect(screen.queryByText("没有匹配的卡片")).toBeNull();
+  });
+
+  it("顶栏的「关闭看板」回调经容器转发出去", async () => {
+    const onClose = vi.fn();
+    const call = boardWith([{ id: "c1", title: "随便一张卡", state: "queued" }]);
+    render(
+      <ProjectKanban
+        enabled
+        project="/proj/a"
+        call={call}
+        onClose={onClose}
+      />,
+    );
+
+    // 容器必须把 `onClose` 一直传到 `KanbanHeader`：漏传就只剩一个点了没反应的
+    // 按钮（`App.tsx` 已把旧的关闭入口整段删掉，这里是唯一出口）。
+    fireEvent.click(
+      await screen.findByRole("button", { name: "关闭看板" }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("板子本来就空时不给「清除筛选」——那是四列「暂无任务」", async () => {
+    const call = boardWith([]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findAllByText("暂无任务")).toHaveLength(4);
+    expect(screen.queryByText("没有匹配的卡片")).toBeNull();
+    expect(screen.queryByRole("button", { name: "清除筛选" })).toBeNull();
   });
 });
 
@@ -818,7 +1094,10 @@ describe("ProjectKanban (mobile)", () => {
     // 已完成默认折叠
     expect(screen.queryByText("已完成的历史卡")).toBeNull();
 
+    // 手机端也接入了抽屉：点标题看详情，再从抽屉里进会话。
     fireEvent.click(cardBtn);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "打开执行会话" }));
     expect(onOpenThread).toHaveBeenCalledWith("t-1");
   });
 

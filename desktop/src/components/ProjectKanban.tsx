@@ -15,6 +15,10 @@
  * 把它们都写成「看板不可用」只会让用户以为坏了。原始底层错误（socket 路径、
  * 连接拒绝）收在可折叠的诊断里：排障时需要，平时不该占版面。
  *
+ * 顶栏只有一层（{@link KanbanHeader}）：项目名、计数、搜索、筛选、刷新与关闭
+ * 都在这里，原先 `App.tsx` 里那行「项目名 + 关闭看板」已被吸收，避免两行顶栏
+ * 平权、窄屏上要先读完两行才知道自己在哪里。
+ *
  * 数据来源是宿主接口，且必须带 `project`：看板的状态目录、清单与查询 socket
  * 都在 `<项目>/.yi-agent/` 下，而桌面 sidecar 的 workdir 是用户主目录，不带
  * 项目就永远读不到。
@@ -34,14 +38,21 @@ import {
   COLUMN_ORDER,
   COLUMN_TITLES,
   DONE_COLLAPSED_LIMIT,
-  type KanbanCard,
+  type KanbanColumn,
   type KanbanMergeBlock,
   boardColumns,
+  filterCards,
+  isCardAttention,
+  parseBoardMeta,
   parseMergeBlock,
   toCards,
   visibleDoneCards,
 } from "../lib/kanbanColumns";
 import type { RpcCall } from "../lib/rpcCall";
+import { KanbanCardDrawer } from "./KanbanCardDrawer";
+import { KanbanCardItem } from "./KanbanCardItem";
+import { KanbanHeader } from "./KanbanHeader";
+import { KanbanSystemBanners } from "./KanbanSystemBanners";
 import { MobileKanbanView } from "./MobileKanbanView";
 
 /** 原始错误折叠在诊断里：平时不占版面，排障时一眼能看到。 */
@@ -54,12 +65,6 @@ function Diagnostics({ detail }: { detail: string }) {
   );
 }
 
-/** 保底态下的轻量提示：卡片还在，只是后台在忙。 */
-const SYNC_NOTICE_TEXT = {
-  starting: "看板服务启动中…",
-  busy: "正在同步…",
-} as const;
-
 /** 某张卡正在进行的动作，用于挡住重复点击并切换按钮文案。 */
 type PendingAction = "request" | "cancel";
 
@@ -71,135 +76,21 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
-/** 一次在线解锁可能需要的两种结论：卡仍 `running` 时必须二选一。 */
-type RecoverTarget = "done" | "needs_you";
+/** 列头语义色点：只做状态指示，不承担文字对比度。 */
+const COLUMN_DOT: Record<KanbanColumn, string> = {
+  queued: "bg-fg-faint",
+  doing: "bg-trace-info",
+  needDecision: "bg-trace-warning",
+  done: "bg-trace-success",
+};
 
-/**
- * 顶部「合并待确认 / 合并状态异常」提示条（spec §3.4 C）。
- *
- * 它**独立于四列**：被卡住的那张卡可能已经归档或被删掉，四列里根本没有它，
- * 但合并队列仍然停着——把入口绑在卡片上等于让人无处可点。
- */
-function MergeBlockBanner({
-  block,
-  card,
-  recovering,
-  onOpenThread,
-  onRecover,
-  isMobile = false,
-}: {
-  block: KanbanMergeBlock;
-  /** 看板里能找得到的那张卡；找不到就是 `undefined`（已归档 / 已删）。 */
-  card: KanbanCard | undefined;
-  recovering: boolean;
-  onOpenThread?: (threadId: string) => void;
-  onRecover: (
-    block: Extract<KanbanMergeBlock, { kind: "uncertain" }>,
-    targetState?: RecoverTarget,
-  ) => void;
-  /**
-   * 窄屏：按钮放大到可点区域（`min-h-9`），标题允许换行而不是截断。
-   *
-   * 桌面端保持原来的紧凑尺寸与 `truncate`：那一版是既有 DOM，测试与视觉都
-   * 按字符对齐着，不做任何改动。
-   */
-  isMobile?: boolean;
-}) {
-  const buttonClass = isMobile
-    ? "shrink-0 min-h-9 rounded border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
-    : "shrink-0 rounded border border-line px-2 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60";
-  const secondaryClass = isMobile
-    ? "shrink-0 min-h-9 rounded px-2.5 py-1.5 text-xs text-fg-muted hover:bg-raised hover:text-fg"
-    : "shrink-0 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-raised hover:text-fg";
-
-  if (block.kind === "corrupt") {
-    return (
-      <div className="space-y-1 rounded border border-line bg-raised/60 px-2.5 py-2">
-        <p className="text-xs font-medium text-fg">合并状态异常</p>
-        <p className="break-all text-[11px] text-fg-muted">{block.reason}</p>
-        <p className="text-[11px] text-fg-muted">
-          盘上的合并记录无法读取，无法在线清理。请先确认没有合并进程在运行，
-          再检查项目的合并状态文件（需要人工处理，界面不会替你删除）。
-        </p>
-      </div>
-    );
-  }
-
-  // 卡片仍在跑：解锁前必须替它定一个结局，否则等于让界面替模型编结论。
-  const running = card?.state === "running";
-  const threadId = block.threadId;
-  return (
-    <div
-      role="status"
-      className="space-y-1 rounded border border-line bg-raised/60 px-2.5 py-2"
-    >
-      <div className="flex items-baseline justify-between gap-2">
-        <p
-          className={
-            isMobile
-              ? "min-w-0 break-words text-xs font-medium text-fg"
-              : "truncate text-xs font-medium text-fg"
-          }
-        >
-          合并待确认
-          <span className="ml-1.5 font-normal text-fg-muted">
-            {card?.title ?? block.cardId}
-          </span>
-        </p>
-        {threadId && onOpenThread && (
-          <button
-            type="button"
-            onClick={() => onOpenThread(threadId)}
-            className={secondaryClass}
-          >
-            打开会话
-          </button>
-        )}
-      </div>
-      <p className="break-all text-[11px] text-fg-muted">
-        {block.reason ??
-          "上次合并在重启或异常中断后未能自动确认，合并队列已暂停。"}
-      </p>
-      <div className="flex flex-wrap items-center justify-end gap-1.5">
-        {running ? (
-          <>
-            <button
-              type="button"
-              disabled={recovering}
-              onClick={() => onRecover(block, "needs_you")}
-              className={buttonClass}
-            >
-              {recovering ? "解锁中…" : "转为待处理并解锁"}
-            </button>
-            <button
-              type="button"
-              disabled={recovering}
-              onClick={() => onRecover(block, "done")}
-              className={buttonClass}
-            >
-              {recovering ? "解锁中…" : "标为已完成并解锁"}
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            disabled={recovering}
-            onClick={() => onRecover(block)}
-            className={buttonClass}
-          >
-            {recovering ? "解锁中…" : "确认并解锁"}
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
 export function ProjectKanban({
   enabled,
   project,
   call,
   onOpenThread,
   onOpenGuide,
+  onClose,
   isMobile = false,
 }: {
   enabled: boolean;
@@ -215,12 +106,13 @@ export function ProjectKanban({
    * 按钮——不传就一个按钮都不多出来，免得平白占掉顶栏空间。
    */
   onOpenGuide?: () => void;
+  /** 退出看板、回到会话视图。由顶栏的「关闭看板」按钮触发。 */
+  onClose?: () => void;
   /**
    * 窄屏（手机）布局。
    *
    * 为 `true` 且板面可用时，整块看板换成单列纵向视图（{@link MobileKanbanView}），
-   * 顶部概览条固定在滚动区之外。桌面端完全不经过这条分支：默认 `false` 时渲染
-   * 的 DOM 与引入本属性之前逐字节一致。
+   * 顶部概览条固定在滚动区之外。桌面端完全不经过这条分支。
    */
   isMobile?: boolean;
 }) {
@@ -229,6 +121,8 @@ export function ProjectKanban({
 
   const cards = useMemo(() => toCards(displayBoard), [displayBoard]);
   const columns = useMemo(() => boardColumns(cards), [cards]);
+  /** 看板顶层的健康 / 阻塞字段（暂停派发、排空、Skill 冲突）。 */
+  const boardMeta = useMemo(() => parseBoardMeta(displayBoard), [displayBoard]);
 
   /** 按 `card.id` 记在途动作：挡重复点击，并让按钮显示「提交中…」。 */
   const [pendingCards, setPendingCards] = useState<Record<string, PendingAction>>(
@@ -244,6 +138,12 @@ export function ProjectKanban({
    * 展开态不持久化：切项目或重开看板都回到折叠。
    */
   const [doneExpanded, setDoneExpanded] = useState(false);
+  /** 顶栏检索词。空串即不筛选。 */
+  const [searchQuery, setSearchQuery] = useState("");
+  /** 「需关注」开关：只看需要用户动手的卡。 */
+  const [onlyAttention, setOnlyAttention] = useState(false);
+  /** 详情抽屉里那张卡的 id；`null` 表示抽屉关闭。 */
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
 
   /**
    * 当前绑定的项目。异步应答回来时用它校验「项目还没被切走」——否则 A 项目的
@@ -252,7 +152,20 @@ export function ProjectKanban({
   const projectRef = useRef(project);
   projectRef.current = project;
 
-  // 换项目就清掉上一个项目的在途标记与错误条：它们只对旧项目有意义。
+  /**
+   * 组件是否仍挂载。合并动作是异步的，用户可以在应答回来之前直接关掉看板；
+   * `projectRef` 只能挡住「换了项目」，挡不住「整个组件已经卸载」——那时再写
+   * state 就是往一个已经不存在的树里写。卸载后一律不再写。
+   */
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // 换项目就清掉上一个项目的在途标记、错误条与筛选态：它们只对旧项目有意义。
   // 「已完成」的展开态也一并收掉：新项目该从折叠态开始，而不是继承上一个项目
   // 的展开动作。
   useEffect(() => {
@@ -260,25 +173,61 @@ export function ProjectKanban({
     setActionError(null);
     setRecovering(false);
     setDoneExpanded(false);
+    setSearchQuery("");
+    setOnlyAttention(false);
+    setSelectedCardId(null);
   }, [project]);
 
-  // 看板开关关掉时也清一遍，避免开关重开后先闪一条旧错误。
+  // 看板开关关掉时也清一遍，避免开关重开后先闪一条旧错误或一个旧筛选。
   useEffect(() => {
     if (!enabled) {
       setPendingCards({});
       setActionError(null);
       setRecovering(false);
       setDoneExpanded(false);
+      setSearchQuery("");
+      setOnlyAttention(false);
+      setSelectedCardId(null);
     }
   }, [enabled]);
 
   // 已完成卡缩容到不超过折叠上限时，自动归回折叠态，避免后续重新超过上限时
-  // 沿用旧的展开状态。
+  // 沿用旧的展开状态。判据用**筛选后**的列表：按钮操作的就是这个列表。
+  const filteredCards = useMemo(
+    () => filterCards(cards, searchQuery, onlyAttention),
+    [cards, searchQuery, onlyAttention],
+  );
+  const filteredColumns = useMemo(
+    () => boardColumns(filteredCards),
+    [filteredCards],
+  );
+  const attentionCount = useMemo(
+    () => cards.filter(isCardAttention).length,
+    [cards],
+  );
+  const selectedCard = useMemo(
+    () => cards.find((card) => card.id === selectedCardId) ?? null,
+    [cards, selectedCardId],
+  );
+
   useEffect(() => {
-    if (columns.done.length <= DONE_COLLAPSED_LIMIT) {
+    if (filteredColumns.done.length <= DONE_COLLAPSED_LIMIT) {
       setDoneExpanded(false);
     }
-  }, [columns.done.length]);
+  }, [filteredColumns.done.length]);
+
+  // 选中的卡从板面消失（合并后被归档、被删）时，把 id 也一并清掉。
+  // 只把 `selectedCard` 算成 `null` 还不够：id 留着的话，同一张卡若在本轮会话
+  // 里又回到板面上（重读、重新入队），抽屉会自己莫名其妙地又弹开。
+  // 只在这个 id 确实已经不存在时才写，避免 `cards` 每轮轮询都触发多余渲染。
+  useEffect(() => {
+    if (
+      selectedCardId !== null &&
+      !cards.some((card) => card.id === selectedCardId)
+    ) {
+      setSelectedCardId(null);
+    }
+  }, [cards, selectedCardId]);
 
   /** 把动作结果收敛成一句可读的话；`ok` 返回 null（没有错误）。 */
   const resultError = useCallback(
@@ -308,7 +257,7 @@ export function ProjectKanban({
           project: boundProject,
           cardId,
         })) as MergeActionResult;
-        if (projectRef.current !== boundProject) return;
+        if (!mountedRef.current || projectRef.current !== boundProject) return;
         const denied = resultError(result, deniedFallback);
         if (denied !== null) {
           setActionError(denied);
@@ -319,14 +268,14 @@ export function ProjectKanban({
         setActionError(null);
         refresh();
       } catch (error) {
-        if (projectRef.current !== boundProject) return;
+        if (!mountedRef.current || projectRef.current !== boundProject) return;
         setActionError(errorText(error));
         // 传输层/后端拒绝同样是「板面已经比界面新」：典型是点取消时 daemon
         // 恰好已把这卡拉起来合并（`merge_cancel` 拒绝），此时看板应立刻显示
         // 「合并中」，而不是停在旧的「取消排队」上等下一轮轮询。
         refresh();
       } finally {
-        if (projectRef.current === boundProject) {
+        if (mountedRef.current && projectRef.current === boundProject) {
           setPendingCards((prev) => {
             if (!(cardId in prev)) return prev;
             const next = { ...prev };
@@ -382,15 +331,17 @@ export function ProjectKanban({
           actionId: block.actionId,
           ...(targetState === undefined ? {} : { targetState }),
         });
-        if (projectRef.current !== boundProject) return;
+        if (!mountedRef.current || projectRef.current !== boundProject) return;
         setActionError(null);
         refresh();
       } catch (error) {
-        if (projectRef.current !== boundProject) return;
+        if (!mountedRef.current || projectRef.current !== boundProject) return;
         setActionError(errorText(error));
         refresh();
       } finally {
-        if (projectRef.current === boundProject) setRecovering(false);
+        if (mountedRef.current && projectRef.current === boundProject) {
+          setRecovering(false);
+        }
       }
     },
     [call, project, recovering, refresh],
@@ -404,6 +355,12 @@ export function ProjectKanban({
   const mergeBusy =
     mergeBlock !== null ||
     cards.some((card) => card.merging || card.state === "merge_queued");
+
+  /** 清掉全部筛选（检索词 + 需关注）。桌面与手机的「清除筛选」共用这一个。 */
+  const clearFilters = useCallback(() => {
+    setSearchQuery("");
+    setOnlyAttention(false);
+  }, []);
 
   if (!enabled) return null;
 
@@ -435,131 +392,71 @@ export function ProjectKanban({
         payload.state === "unavailable")
     );
 
+  const filterActive = searchQuery.trim() !== "" || onlyAttention;
+
   /**
-   * 板面上方的两条提示（局部错误条 + 合并异常条）。桌面端与手机端都要显示、
-   * 位置都在滚动内容最上面，所以只构造一次由两边共用——避免复制出两份会逐渐
-   * 不一致的 DOM。
+   * 有筛选、且筛选后一张都不剩。桌面端四列会各自说「无匹配卡片」，但那样
+   * 用户只能自己去顶栏找开关；这里额外给一行可点的出口，和手机端措辞一致。
+   * 板子本来就空（`cards.length === 0`）不算筛选空态——那该是四列「暂无任务」。
    */
-  const notices = (
-    <>
-      {actionError !== null && (
-        <div
-          role="alert"
-          className="flex items-start justify-between gap-2 rounded border border-line bg-raised/60 px-2 py-1.5 text-xs text-fg"
-        >
-          <span className="break-all">{actionError}</span>
-          <button
-            type="button"
-            aria-label="关闭错误提示"
-            onClick={() => setActionError(null)}
-            className="shrink-0 rounded px-1 text-fg-muted hover:bg-raised hover:text-fg"
-          >
-            ×
-          </button>
-        </div>
-      )}
-      {mergeBlock !== null && (
-        <MergeBlockBanner
-          block={mergeBlock}
-          card={blockedCard}
-          recovering={recovering}
-          onOpenThread={onOpenThread}
-          onRecover={handleMergeRecover}
-          isMobile={isMobile}
-        />
-      )}
-    </>
+  const filterHidesEverything =
+    filterActive && cards.length > 0 && filteredCards.length === 0;
+
+  /**
+   * 板面上方的系统提示区（局部错误 / 合并异常 / 暂停派发 / 排空 / 冲突）。
+   * 桌面端与手机端共用同一份：手机端把它塞进滚动区最上方（`topNotices`）。
+   */
+  const systemBanners = (
+    <KanbanSystemBanners
+      actionError={actionError}
+      onDismissActionError={() => setActionError(null)}
+      mergeBlock={mergeBlock}
+      blockedCard={blockedCard}
+      recovering={recovering}
+      onOpenThread={onOpenThread}
+      onRecover={handleMergeRecover}
+      meta={boardMeta}
+      isMobile={isMobile}
+    />
   );
-
-  const renderCardActions = (card: KanbanCard) => {
-    const pending = pendingCards[card.id];
-
-    if (card.merging) {
-      // 正在合并：只报状态，不给任何操作——这时取消没有语义（不是排队）。
-      return (
-        <span className="rounded bg-raised px-1.5 py-0.5 text-[11px] text-fg-muted">
-          合并中
-        </span>
-      );
-    }
-
-    if (card.state === "merge_queued") {
-      return (
-        <div className="mt-1 flex items-center justify-between gap-2">
-          <span className="truncate rounded bg-raised px-1.5 py-0.5 text-[11px] text-fg-muted">
-            {card.mergeQueuePosition != null
-              ? `合并队列 #${card.mergeQueuePosition}`
-              : "合并排队中"}
-          </span>
-          <button
-            type="button"
-            disabled={pending === "cancel"}
-            onClick={() => handleMergeCancel(card.id)}
-            className="shrink-0 rounded border border-line px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
-          >
-            {pending === "cancel" ? "取消中…" : "取消排队"}
-          </button>
-        </div>
-      );
-    }
-
-    if (card.state === "awaiting_merge") {
-      const pendingRequest = pending === "request";
-      return (
-        <div className="mt-1 flex items-center justify-end">
-          <button
-            type="button"
-            disabled={pendingRequest}
-            onClick={() => handleMergeRequest(card.id)}
-            className="shrink-0 rounded border border-line px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
-          >
-            {pendingRequest
-              ? "提交中…"
-              : mergeBusy
-                ? "加入合并队列"
-                : "合并"}
-          </button>
-        </div>
-      );
-    }
-
-    return null;
-  };
 
   return (
     <section
       aria-label="项目看板"
-      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
     >
-      <header className="flex shrink-0 items-baseline justify-between border-b border-line px-4 py-2">
-        <h2 className="text-sm font-medium text-fg">看板</h2>
-        <span className="flex items-baseline gap-2 text-xs text-fg-muted">
-          {/*
-            保底态：卡片照常显示，后台状态只在旁边轻描一句。整页清空再重画
-            那种闪屏，比多等一秒难看得多。
-          */}
-          {syncNotice !== null && (
-            <span className="text-fg-muted">{SYNC_NOTICE_TEXT[syncNotice]}</span>
-          )}
-          <span>{cards.length} 张卡</span>
-          {onOpenGuide && (
-            <button
-              type="button"
-              onClick={onOpenGuide}
-              className="rounded px-1.5 py-0.5 text-xs text-fg-muted hover:bg-raised hover:text-fg"
-            >
-              使用说明
-            </button>
-          )}
-        </span>
-      </header>
+      {/*
+        顶栏始终渲染（含非就绪态）：项目名、同步状态、使用说明与关闭入口
+        任何时候都该够得到，不能因为板子没读出来就把退出口一起藏掉。
+      */}
+      <KanbanHeader
+        project={project}
+        totalCount={cards.length}
+        filteredCount={filteredCards.length}
+        attentionCount={attentionCount}
+        isReadyBoard={isReadyBoard}
+        isMobile={isMobile}
+        syncNotice={syncNotice}
+        searchQuery={searchQuery}
+        onSearchQueryChange={setSearchQuery}
+        onlyAttention={onlyAttention}
+        onToggleOnlyAttention={() => setOnlyAttention((prev) => !prev)}
+        onRefresh={refresh}
+        onOpenGuide={onOpenGuide}
+        onClose={onClose}
+      />
       {isMobile && isReadyBoard ? (
-        // 手机端：概览条必须固定在滚动区之上（spec §3.1），所以单列视图是
+        // 手机端：概览条必须固定在滚动区之上（spec §4.5），所以单列视图是
         // `<section>` 的直接 flex 主体，不套外层 `overflow-y-auto p-4`——否则
         // 顶部四格概览会跟着列表一起滚走。
         <MobileKanbanView
           project={project}
-          columns={columns}
+          columns={filteredColumns}
+          totalColumns={columns}
+          isFiltered={filterActive}
+          onClearFilters={clearFilters}
+          selectedCardId={selectedCardId}
+          onSelectCard={setSelectedCardId}
           pendingCards={pendingCards}
           mergeBusy={mergeBusy}
           doneExpanded={doneExpanded}
@@ -567,7 +464,7 @@ export function ProjectKanban({
           onOpenThread={onOpenThread}
           onMergeRequest={handleMergeRequest}
           onMergeCancel={handleMergeCancel}
-          topNotices={notices}
+          topNotices={systemBanners}
         />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -641,57 +538,84 @@ export function ProjectKanban({
             // 读到板面就画四列——空队列也画。四列是看板的固定形状，空态只把
             // 列内换成占位，不让整块区域塌成一行字。
             <div className="space-y-2">
-              {notices}
+              {systemBanners}
+              {filterHidesEverything && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line/70 bg-raised/20 px-3 py-2 text-xs text-fg-muted">
+                  <span>没有匹配的卡片</span>
+                  <button
+                    type="button"
+                    onClick={clearFilters}
+                    className="rounded border border-line px-2 py-1 text-[11px] text-fg hover:bg-raised"
+                  >
+                    清除筛选
+                  </button>
+                </div>
+              )}
               <div className="grid grid-cols-4 gap-3">
                 {COLUMN_ORDER.map((column) => {
                   const allCards = columns[column];
+                  const visibleCards = filteredColumns[column];
                   // 只有「已完成」列折叠：其余三列是活的队列，越少越好，藏起来
                   // 反而误事。列头计数始终给总数，折叠只影响列表里画几张。
                   const isDone = column === "done";
                   const shownCards = isDone
-                    ? visibleDoneCards(allCards, doneExpanded)
-                    : allCards;
+                    ? visibleDoneCards(visibleCards, doneExpanded)
+                    : visibleCards;
                   const hiddenCount = isDone
-                    ? Math.max(0, allCards.length - DONE_COLLAPSED_LIMIT)
+                    ? Math.max(0, visibleCards.length - DONE_COLLAPSED_LIMIT)
                     : 0;
+                  // 计数胶囊：真实总数优先；筛选后变少时给 `可见/总数`。
+                  const pillText =
+                    filterActive && visibleCards.length < allCards.length
+                      ? `${visibleCards.length}/${allCards.length}`
+                      : `${allCards.length}`;
+                  const highlight =
+                    column === "needDecision" && allCards.length > 0;
+                  const emptyCopy =
+                    allCards.length > 0 ? "无匹配卡片" : "暂无任务";
                   return (
                     <div
                       key={column}
-                      className="flex min-h-36 min-w-0 flex-col rounded-md border border-line bg-raised/30 p-2.5"
+                      data-kanban-column={column}
+                      className={`flex min-h-36 min-w-0 flex-col rounded-lg border p-2.5 ${
+                        highlight
+                          ? "border-trace-warning/50 bg-panel"
+                          : "border-line bg-panel/70"
+                      }`}
                     >
-                      <div className="mb-2 flex items-baseline justify-between text-xs font-medium text-fg-muted">
-                        <span>
-                          {COLUMN_TITLES[column]} ({allCards.length})
+                      <div className="flex items-center justify-between px-1 pb-2.5">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            aria-hidden="true"
+                            className={`size-2 shrink-0 rounded-full ${COLUMN_DOT[column]}`}
+                          />
+                          <span className="truncate text-xs font-medium text-fg">
+                            {COLUMN_TITLES[column]}
+                          </span>
+                        </div>
+                        <span className="rounded-full bg-raised px-1.5 py-0.5 text-[11px] tabular-nums text-fg-muted">
+                          {pillText}
                         </span>
                       </div>
-                      {allCards.length === 0 ? (
-                        <p className="py-4 text-center text-xs text-fg-muted">暂无任务</p>
+                      {visibleCards.length === 0 ? (
+                        <p className="py-4 text-center text-xs text-fg-muted">
+                          {emptyCopy}
+                        </p>
                       ) : (
                         <>
                           <ul className="space-y-1.5">
                             {shownCards.map((card) => (
-                              <li
+                              <KanbanCardItem
                                 key={card.id}
-                                className="rounded border border-line bg-surface px-2 py-1.5 text-xs"
-                              >
-                                {/*
-                                  标题单独一个按钮：整张卡外面不能是按钮，否则合并 /
-                                  取消排队这些按钮会嵌在里面（非法的 <button> 嵌套）。
-                                */}
-                                <button
-                                  type="button"
-                                  disabled={!card.threadId || !onOpenThread}
-                                  onClick={() =>
-                                    card.threadId && onOpenThread?.(card.threadId)
-                                  }
-                                  className="w-full truncate text-left text-xs hover:underline disabled:cursor-default disabled:no-underline"
-                                  title={card.title}
-                                >
-                                  {card.title}
-                                  {card.stale ? " · 已失联" : ""}
-                                </button>
-                                {renderCardActions(card)}
-                              </li>
+                                card={card}
+                                selected={card.id === selectedCardId}
+                                pendingAction={pendingCards[card.id]}
+                                mergeBusy={mergeBusy}
+                                onSelect={setSelectedCardId}
+                                onOpenThread={onOpenThread}
+                                onMergeRequest={handleMergeRequest}
+                                onMergeCancel={handleMergeCancel}
+                              />
                             ))}
                           </ul>
                           {hiddenCount > 0 && (
@@ -713,6 +637,20 @@ export function ProjectKanban({
           )}
         </div>
       )}
+      {/*
+        详情抽屉必须是 `<section>` 的最后一个子节点：它自带 `absolute inset-0`
+        遮罩与右侧面板，只有落在 `relative` 的看板区域内才盖得住四列而不挤压宽度。
+      */}
+      <KanbanCardDrawer
+        card={selectedCard}
+        pendingAction={selectedCard ? pendingCards[selectedCard.id] : undefined}
+        mergeBusy={mergeBusy}
+        isMobile={isMobile}
+        onClose={() => setSelectedCardId(null)}
+        onOpenThread={onOpenThread}
+        onMergeRequest={handleMergeRequest}
+        onMergeCancel={handleMergeCancel}
+      />
     </section>
   );
 }

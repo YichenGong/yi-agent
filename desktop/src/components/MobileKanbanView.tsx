@@ -6,7 +6,9 @@ import {
   DONE_COLLAPSED_LIMIT,
   type KanbanCard,
   type KanbanColumn,
-  cardStatusLabel,
+  cardPrimaryTimestamp,
+  cardStatusMeta,
+  formatRelativeTime,
   visibleDoneCards,
 } from "../lib/kanbanColumns";
 
@@ -20,8 +22,47 @@ export interface MobileKanbanViewProps {
   onOpenThread?: (threadId: string) => void;
   onMergeRequest: (cardId: string) => void;
   onMergeCancel: (cardId: string) => void;
-  /** 顶部区域（错误提示条、合并异常条），由 ProjectKanban 传入并放在滚动区最上方。 */
+  /** 顶部区域（系统横幅），由 ProjectKanban 传入并放在滚动区最上方。 */
   topNotices?: ReactNode;
+  /** 当前在详情抽屉里打开的卡 id；`null` 表示抽屉关闭。 */
+  selectedCardId?: string | null;
+  /**
+   * 点卡片主体打开详情抽屉。
+   *
+   * 可选：不传时退回旧行为（点标题直接进会话），保证独立使用本组件时仍能
+   * 一键到会话；传入后标题按钮不再要求卡带会话——它是打开抽屉，不是跳转。
+   */
+  onSelectCard?: (cardId: string) => void;
+  /** 筛选前的真实分组，仅用于在列头展示 `可见 / 总数`。 */
+  totalColumns?: Record<KanbanColumn, KanbanCard[]>;
+  /** 当前是否处于筛选态（检索词或「需关注」）：决定列头与空态措辞。 */
+  isFiltered?: boolean;
+  /** 清除全部筛选条件。 */
+  onClearFilters?: () => void;
+}
+
+/** 列头语义色点：只做状态指示，不承担文字对比度。 */
+const COLUMN_DOT: Record<KanbanColumn, string> = {
+  queued: "bg-fg-faint",
+  doing: "bg-trace-info",
+  needDecision: "bg-trace-warning",
+  done: "bg-trace-success",
+};
+
+/** 子状态色调 → 色点类名。只有圆点吃 `--trace-*`，文字仍走 `fg` 系。 */
+function toneDotClass(tone: ReturnType<typeof cardStatusMeta>["tone"]): string {
+  switch (tone) {
+    case "success":
+      return "bg-trace-success";
+    case "warning":
+      return "bg-trace-warning";
+    case "danger":
+      return "bg-trace-danger";
+    case "info":
+      return "bg-trace-info";
+    default:
+      return "bg-fg-faint";
+  }
 }
 
 /**
@@ -46,6 +87,9 @@ function defaultOpenSections(): Record<KanbanColumn, boolean> {
  * 与桌面端四列布局完全隔离，保持 `COLUMN_ORDER`（排队中 → 进行中 → 待处理 → 已完成）
  * 顺序一致，同时让每张卡片拿满屏幕宽度、标题自动换行并带明确状态副标签。
  * 窄屏上四列并排只会让每列挤成一两个字宽，所以这里改成单列纵向滚动。
+ *
+ * 点击卡片主体打开详情抽屉（与桌面端一致），右上角另留一个「打开会话」快捷
+ * 按钮维持一键直达的老习惯。
  */
 export function MobileKanbanView({
   project,
@@ -58,6 +102,11 @@ export function MobileKanbanView({
   onMergeRequest,
   onMergeCancel,
   topNotices,
+  selectedCardId = null,
+  onSelectCard,
+  totalColumns,
+  isFiltered = false,
+  onClearFilters,
 }: MobileKanbanViewProps) {
   const [openSections, setOpenSections] =
     useState<Record<KanbanColumn, boolean>>(defaultOpenSections);
@@ -100,6 +149,11 @@ export function MobileKanbanView({
   const renderMobileCardActions = (card: KanbanCard) => {
     const pending = pendingCards[card.id];
 
+    // 正在合并：只报状态，不给任何操作——与桌面卡片同一条判据（`KanbanCardItem`
+    // 也是先判 `merging`）。payload 若把 `merging` 与 `merge_queued` 同时给出，
+    // 取消排队在这里同样没有语义。
+    if (card.merging) return null;
+
     if (card.state === "merge_queued") {
       return (
         <div className="mt-2 flex items-center justify-end border-t border-line/60 pt-2">
@@ -138,6 +192,13 @@ export function MobileKanbanView({
     return null;
   };
 
+  const totalVisible = COLUMN_ORDER.reduce(
+    (sum, column) => sum + columns[column].length,
+    0,
+  );
+  // 有筛选且整块板都被筛空：给一条明确的空态与出口，别让用户以为板子坏了。
+  const showFilterEmpty = isFiltered && totalVisible === 0;
+
   return (
     <div data-mobile-kanban="" className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <nav
@@ -161,7 +222,11 @@ export function MobileKanbanView({
                   : "border-line bg-raised/40 text-fg-muted hover:bg-raised hover:text-fg"
               }`}
             >
-              <span className="text-[11px] leading-tight">
+              <span className="flex items-center gap-1 text-[11px] leading-tight">
+                <span
+                  aria-hidden="true"
+                  className={`size-1.5 shrink-0 rounded-full ${COLUMN_DOT[column]}`}
+                />
                 {COLUMN_TITLES[column]}
               </span>
               <span
@@ -179,19 +244,61 @@ export function MobileKanbanView({
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
         {topNotices}
 
-        {COLUMN_ORDER.map((column) => {
-          const allCards = columns[column];
-          const isDone = column === "done";
-          const isOpen = openSections[column];
-          const shownCards = isDone
-            ? visibleDoneCards(allCards, doneExpanded)
-            : allCards;
-          const hiddenCount = isDone
-            ? Math.max(0, allCards.length - DONE_COLLAPSED_LIMIT)
-            : 0;
+        {showFilterEmpty ? (
+          <div className="flex flex-col items-center gap-2 rounded-md border border-line/70 bg-raised/20 px-3 py-8 text-center text-xs text-fg-muted">
+            <p>没有匹配的卡片</p>
+            {onClearFilters && (
+              <button
+                type="button"
+                onClick={onClearFilters}
+                className="min-h-9 rounded border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised"
+              >
+                清除筛选
+              </button>
+            )}
+          </div>
+        ) : (
+          COLUMN_ORDER.map((column) => {
+            const allCards = columns[column];
+            const totalCount = totalColumns?.[column].length ?? allCards.length;
+            const filteredHidden =
+              isFiltered && totalCount > allCards.length;
+            const countLabel = filteredHidden
+              ? `${COLUMN_TITLES[column]} (${allCards.length} / ${totalCount})`
+              : `${COLUMN_TITLES[column]} (${allCards.length})`;
+            const isDone = column === "done";
+            const isOpen = openSections[column];
+            const shownCards = isDone
+              ? visibleDoneCards(allCards, doneExpanded)
+              : allCards;
+            const hiddenCount = isDone
+              ? Math.max(0, allCards.length - DONE_COLLAPSED_LIMIT)
+              : 0;
 
-          if (allCards.length === 0) {
-            // 空分组收成一行：窄屏上大片空白只会让人以为没加载出来。
+            if (allCards.length === 0) {
+              // 空分组收成一行：窄屏上大片空白只会让人以为没加载出来。
+              // 有卡但被筛掉时改说「无匹配卡片」，与桌面端措辞一致。
+              return (
+                <section
+                  key={column}
+                  ref={(el) => {
+                    sectionRefs.current[column] = el;
+                  }}
+                  aria-label={COLUMN_TITLES[column]}
+                  className="flex items-center justify-between rounded-md border border-line/70 bg-raised/20 px-3 py-2 text-xs text-fg-muted"
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <span
+                      aria-hidden="true"
+                      className={`size-1.5 shrink-0 rounded-full ${COLUMN_DOT[column]}`}
+                    />
+                    {countLabel}
+                  </span>
+                  <span>{filteredHidden ? "无匹配卡片" : "暂无任务"}</span>
+                </section>
+              );
+            }
+
             return (
               <section
                 key={column}
@@ -199,103 +306,154 @@ export function MobileKanbanView({
                   sectionRefs.current[column] = el;
                 }}
                 aria-label={COLUMN_TITLES[column]}
-                className="flex items-center justify-between rounded-md border border-line/70 bg-raised/20 px-3 py-2 text-xs text-fg-muted"
+                className="rounded-md border border-line bg-raised/30"
               >
-                <span className="font-medium">
-                  {COLUMN_TITLES[column]} (0)
-                </span>
-                <span>暂无任务</span>
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => toggleSection(column)}
+                  className="flex min-h-10 w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-fg-muted hover:text-fg"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <span
+                      aria-hidden="true"
+                      className={`size-1.5 shrink-0 rounded-full ${COLUMN_DOT[column]}`}
+                    />
+                    {countLabel}
+                  </span>
+                  <span aria-hidden="true" className="text-[11px]">
+                    {isOpen ? "收起 ▾" : "展开 ▸"}
+                  </span>
+                </button>
+
+                {isOpen && (
+                  <div className="border-t border-line/60 px-2.5 py-2">
+                    <ul className="space-y-2">
+                      {shownCards.map((card) => {
+                        const meta = cardStatusMeta(card);
+                        const relativeTime = formatRelativeTime(
+                          cardPrimaryTimestamp(card),
+                        );
+                        // 传了 onSelectCard 就打开抽屉，不再要求卡带会话；
+                        // 否则退回旧行为：有会话就点标题直达。
+                        const canOpenThread = Boolean(
+                          card.threadId && onOpenThread,
+                        );
+                        const canOpen = onSelectCard
+                          ? true
+                          : canOpenThread;
+                        const showQuickOpen =
+                          onSelectCard !== undefined &&
+                          canOpenThread;
+                        return (
+                          <li
+                            key={card.id}
+                            className={`rounded-md border p-2.5 ${
+                              card.id === selectedCardId
+                                ? "border-line-strong bg-raised/50"
+                                : "border-line bg-surface"
+                            }`}
+                          >
+                            {/*
+                              标题单独一个按钮，和下面的合并/取消按钮、右上角
+                              快捷进会话按钮都做兄弟节点：把整张卡包成按钮会让
+                              操作按钮嵌在里面（非法嵌套）。标题用 break-words
+                              自动折行，不用 truncate——移动端一屏本来就窄，
+                              截断后用户就分不清是哪个任务了。
+                            */}
+                            <div className="flex items-start justify-between gap-2">
+                              <button
+                                type="button"
+                                disabled={!canOpen}
+                                onClick={() => {
+                                  if (onSelectCard) {
+                                    onSelectCard(card.id);
+                                  } else if (card.threadId) {
+                                    onOpenThread?.(card.threadId);
+                                  }
+                                }}
+                                className="flex min-h-10 min-w-0 flex-1 items-start justify-between gap-2 break-words whitespace-normal text-left text-sm leading-snug text-fg hover:underline disabled:cursor-default disabled:no-underline"
+                                title={card.title}
+                              >
+                                <span className="min-w-0 flex-1 break-words">
+                                  {card.title}
+                                </span>
+                                {canOpen && (
+                                  <span
+                                    aria-hidden="true"
+                                    className="shrink-0 text-base leading-snug text-fg-muted"
+                                  >
+                                    ›
+                                  </span>
+                                )}
+                              </button>
+                              {showQuickOpen && (
+                                <button
+                                  type="button"
+                                  aria-label="打开会话"
+                                  title="直接打开会话"
+                                  onClick={() =>
+                                    card.threadId &&
+                                    onOpenThread?.(card.threadId)
+                                  }
+                                  className="flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded text-fg-muted hover:bg-raised hover:text-fg"
+                                >
+                                  <svg
+                                    viewBox="0 0 16 16"
+                                    className="size-4"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.5"
+                                    aria-hidden="true"
+                                  >
+                                    <path d="M6 3h7v7M13 3 6.5 9.5M3 7v6h6" />
+                                  </svg>
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="mt-1.5 flex items-center justify-between gap-2">
+                              <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full bg-raised px-2 py-0.5 text-[11px] text-fg-muted">
+                                <span
+                                  aria-hidden="true"
+                                  className={`size-1.5 shrink-0 rounded-full ${toneDotClass(meta.tone)}`}
+                                />
+                                <span className="truncate">{meta.label}</span>
+                              </span>
+                              {relativeTime !== null && (
+                                <span className="shrink-0 text-[11px] text-fg-faint tabular-nums">
+                                  {relativeTime}
+                                </span>
+                              )}
+                            </div>
+
+                            {card.detail && (
+                              <p className="mt-1 truncate text-[11px] text-fg-subtle">
+                                {card.detail}
+                              </p>
+                            )}
+
+                            {renderMobileCardActions(card)}
+                          </li>
+                        );
+                      })}
+                    </ul>
+
+                    {hiddenCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={onToggleDoneExpanded}
+                        className="mt-2 min-h-9 w-full rounded border border-line px-2 py-1.5 text-center text-xs text-fg-muted hover:bg-raised hover:text-fg"
+                      >
+                        {doneExpanded ? "收起" : `展开其余 ${hiddenCount} 张`}
+                      </button>
+                    )}
+                  </div>
+                )}
               </section>
             );
-          }
-
-          return (
-            <section
-              key={column}
-              ref={(el) => {
-                sectionRefs.current[column] = el;
-              }}
-              aria-label={COLUMN_TITLES[column]}
-              className="rounded-md border border-line bg-raised/30"
-            >
-              <button
-                type="button"
-                aria-expanded={isOpen}
-                onClick={() => toggleSection(column)}
-                className="flex min-h-10 w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-fg-muted hover:text-fg"
-              >
-                <span>
-                  {COLUMN_TITLES[column]} ({allCards.length})
-                </span>
-                <span aria-hidden="true" className="text-[11px]">
-                  {isOpen ? "收起 ▾" : "展开 ▸"}
-                </span>
-              </button>
-
-              {isOpen && (
-                <div className="border-t border-line/60 px-2.5 py-2">
-                  <ul className="space-y-2">
-                    {shownCards.map((card) => {
-                      const canOpen = Boolean(card.threadId && onOpenThread);
-                      return (
-                        <li
-                          key={card.id}
-                          className="rounded-md border border-line bg-surface p-2.5"
-                        >
-                          {/*
-                            标题单独一个按钮，和下面的合并/取消按钮做兄弟节点：
-                            把整张卡包成按钮会让操作按钮嵌在里面（非法嵌套）。
-                            标题用 break-words 自动折行，不用 truncate——移动端
-                            一屏本来就窄，截断后用户就分不清是哪个任务了。
-                          */}
-                          <button
-                            type="button"
-                            disabled={!canOpen}
-                            onClick={() =>
-                              card.threadId && onOpenThread?.(card.threadId)
-                            }
-                            className="flex min-h-10 w-full items-start justify-between gap-2 break-words whitespace-normal text-left text-sm leading-snug text-fg hover:underline disabled:cursor-default disabled:no-underline"
-                            title={card.title}
-                          >
-                            <span className="min-w-0 flex-1 break-words">
-                              {card.title}
-                            </span>
-                            {canOpen && (
-                              <span
-                                aria-hidden="true"
-                                className="shrink-0 text-base leading-snug text-fg-muted"
-                              >
-                                ›
-                              </span>
-                            )}
-                          </button>
-
-                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                            <span className="inline-block rounded bg-raised px-2 py-0.5 text-[11px] text-fg-muted">
-                              {cardStatusLabel(card)}
-                            </span>
-                          </div>
-
-                          {renderMobileCardActions(card)}
-                        </li>
-                      );
-                    })}
-                  </ul>
-
-                  {hiddenCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={onToggleDoneExpanded}
-                      className="mt-2 min-h-9 w-full rounded border border-line px-2 py-1.5 text-center text-xs text-fg-muted hover:bg-raised hover:text-fg"
-                    >
-                      {doneExpanded ? "收起" : `展开其余 ${hiddenCount} 张`}
-                    </button>
-                  )}
-                </div>
-              )}
-            </section>
-          );
-        })}
+          })
+        )}
       </div>
     </div>
   );
