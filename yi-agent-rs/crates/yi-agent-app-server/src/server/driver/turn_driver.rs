@@ -647,7 +647,7 @@ pub(crate) async fn run_thread_driver(
         // 本轮已 `+1` 且尚未归还的受计数插话 tag。任何终结路径都从这里移除并
         // `release_in_flight`：被消耗（`InterjectionAccepted`）、被退回
         // （`InterjectionsReturned`）、或流异常提前结束（收尾兜底）。
-        // 本轮已 `+1` 且尚未归还的受计数插话 tag。`CountedInFlight` 自带 Drop
+        // `CountedInFlight` 自带 Drop
         // 兜底：内层 `select!` 有几处「写帧失败 / 客户端断连」直接 `return`，
         // 不经过正常收尾 drain；离开作用域时把仍未归还的 tag 逐个 release，
         // 保证计数器永不泄漏。正常收尾会先 `drain_all()`，届时 guard 内已空，
@@ -827,9 +827,8 @@ pub(crate) async fn run_thread_driver(
                                 }
                                 other => Some(other),
                             };
-                            let events: Vec<_> = e.into_iter().collect();
                             let mut notifications = Vec::new();
-                            for event in events {
+                            if let Some(event) = e {
                                 notifications.extend(translator.on_event(event));
                             }
                             for n in notifications {
