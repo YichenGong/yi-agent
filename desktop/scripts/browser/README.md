@@ -74,6 +74,40 @@ npm run test:browser:stream-live
 
 不调用真实 LLM、sidecar 或生产会话数据，退出时关闭子进程并删除临时 Chrome 配置。
 
+# 折叠态 CoT 卡片的几何（真实浏览器回归）
+
+```sh
+cd desktop
+npm run test:browser:reasoning-marquee
+```
+
+`ReasoningBlock` 的两条验收判据都是纯几何，jsdom 一律测不出：
+
+1. **走马灯窗口真的正好 `1lh`。** `1lh` 是布局相关的单位，jsdom 里恒为 0；
+   `overflow-hidden` + 上下渐隐遮罩下若行高不等于 `1lh`，遮罩会切出半行，
+   翻页看起来像跳一下。
+2. **`turn/completed` 收拢时卡片高度零抖动。** 从「spinner + 分隔线 + 走马灯」
+   收成极简 `▸ 思考` 必须一像素都不移动，否则上一轮结束的瞬间整段转录会弹一下。
+
+脚本渲染**真实** `ChatView`（含真实 `Session.apply` 事件顺序）与项目 CSS，
+在深浅两个主题下依次断言三态：
+
+| 状态 | 断言 |
+| --- | --- |
+| streaming 折叠 | 有走马灯、高度 === `1lh`、每行 === `1lh`、有 spinner、无横向溢出、历史块不发声 |
+| settled 折叠 | 走马灯与 spinner 消失，**卡片高度与 streaming 完全相同** |
+| expanded | 走马灯隐藏（不重复一行）、正文完整可见、比折叠态高 |
+
+fixture 的 CoT 文本特意含 `session.ts`、`1.5 秒` 与中文句号，用来覆盖切分器的
+ASCII 词边界保护——切错会直接显示成一条不通顺的走马灯。
+
+- `REASONING_MARQUEE_PORT`：Vite 端口，默认 1459，需空闲。
+- `REASONING_MARQUEE_DEBUG_PORT`：Chrome CDP 端口，默认 9369，需空闲。
+- `CHROME_BIN`：Chrome 可执行文件绝对路径。
+
+不调用真实 LLM、sidecar 或生产会话数据，退出时关闭子进程并删除临时 Chrome 配置。
+这不是原生 WKWebView 真机验收。
+
 # 子 agent 轨迹面板（真实浏览器验收）
 
 ```sh
