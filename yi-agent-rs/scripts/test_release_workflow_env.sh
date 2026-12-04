@@ -214,6 +214,38 @@ else
   ok "release.yml contains no reference to the dead corporate proxy"
 fi
 
+# 13) job 级 env 的空代理**不覆盖** actions/checkout。checkout 是 Node 动作，
+#     跑在独立进程里、继承 runner 守护进程的环境（带着那个已死代理）。
+#     v0.1.20 因此 checkout 295 秒超时（HTTP2 framing layer / Recv failure），
+#     后续步骤全 skipped。必须在 checkout 之前用 $GITHUB_ENV 把代理清掉。
+#     这里按行号比顺序：清代理步骤的行号必须小于第一个 `uses: actions/checkout`。
+clear_line="$(printf '%s\n' "$config" | grep -n 'Clear the dead corporate proxy for Node actions' | head -1 | cut -d: -f1)"
+checkout_line="$(printf '%s\n' "$config" | grep -n 'uses: actions/checkout' | head -1 | cut -d: -f1)"
+if [ -n "$clear_line" ] && [ -n "$checkout_line" ] && [ "$clear_line" -lt "$checkout_line" ]; then
+  ok "a proxy-clearing step runs before actions/checkout (Node action inherits the daemon env)"
+else
+  bad "release.yml must clear the proxy into GITHUB_ENV before actions/checkout (found clear=$clear_line checkout=$checkout_line)"
+fi
+
+# 14) 该步骤必须真的写进 $GITHUB_ENV（而不是只 echo 到自己的 shell）。
+#     判据紧贴那一行 echo：变量名要覆盖大写与小写两类代理。
+CLEAR_EXPORT="$(printf '%s\n' "$config" \
+  | grep -cE 'echo "[^"]*(HTTP_PROXY|HTTPS_PROXY|http_proxy|https_proxy)[^"]*"[[:space:]]*>>[[:space:]]*"\$GITHUB_ENV"')"
+has_upper="$(printf '%s\n' "$config" | grep -cE 'echo "[^"]*HTTP_PROXY[^"]*"[[:space:]]*>>[[:space:]]*"\$GITHUB_ENV"')"
+has_lower="$(printf '%s\n' "$config" | grep -cE 'echo "[^"]*http_proxy[^"]*"[[:space:]]*>>[[:space:]]*"\$GITHUB_ENV"')"
+if [ "$CLEAR_EXPORT" -ge 1 ] && [ "$has_upper" -ge 1 ] && [ "$has_lower" -ge 1 ]; then
+  ok "the pre-checkout step exports cleared proxies through GITHUB_ENV for later steps"
+else
+  bad "the pre-checkout step must append clears for HTTP_PROXY/HTTPS_PROXY/http_proxy/https_proxy to GITHUB_ENV (found $CLEAR_EXPORT, upper=$has_upper lower=$has_lower)"
+fi
+
+# 15) 回环变量也要盖住，防止某些客户端只认 NO_PROXY。
+if printf '%s\n' "$config" | grep -qE 'echo "no_proxy=\*"[[:space:]]*>>[[:space:]]*"\$GITHUB_ENV"'; then
+  ok "the pre-checkout step also sets no_proxy=* for later steps"
+else
+  bad "the pre-checkout step must set no_proxy=* through GITHUB_ENV"
+fi
+
 echo
 if [ "$failn" -eq 0 ]; then
   echo "$pass passed"

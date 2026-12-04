@@ -39,9 +39,41 @@ jobs:
       # 判成无效（run 名退化成文件路径、job 数为 0），整条 release 连 runner
       # 都没上去。macOS/Linux 上大小写是不同的变量，但 Node 的 undici 与 curl
       # 都读小写形式，两把已足够。
+      #
+      # 关键补充（v0.1.20 实测）：这两个空值只作用于**步骤自带的 shell**，
+      # 对 `actions/checkout` 无效。checkout 是 Node 动作，跑在独立进程里，
+      # 继承的是 runner 守护进程的环境，而守护进程带着上面那个已死代理：
+      #   HTTP_PROXY=http://10.9.0.31:8838  HTTPS_PROXY=http://10.9.0.31:8838
+      # 结果 v0.1.20 的 checkout 在 295 秒后失败，报
+      #   unable to access 'https://github.com/YichenGong/yi-agent/':
+      #   Error in the HTTP2 framing layer / Recv failure: Operation timed out
+      # 后续步骤全部 skipped，GitHub Release、npm、Homebrew 一个都没发。
+      # 同一 tag 推给 GitLab 侧却全绿，可见不是仓库或 tag 的问题。
+      #
+      # 修法：在 checkout 之前放一个 shell 步骤，把代理写进 $GITHUB_ENV。
+      # 写进那个文件的变量会注入**后续所有步骤**（包括 Node 动作）的环境，
+      # 与「步骤 shell 自己的环境变量」是两条不同的路径。
       http_proxy: ""
       https_proxy: ""
     steps:
+      # 必须在 checkout 之前（理由见上：checkout 读的是守护进程环境）。
+      - name: Clear the dead corporate proxy for Node actions
+        run: |
+          # GITHUB_ENV 写进去的变量作用于后续步骤，不影响这个步骤自己。
+          # 大小写都写：undici 与 curl 读小写，部分 Node 代码路径读大写。
+          # 这不是 workflow/job 级 env，因此不会触发「大小写重复键让整个
+          # workflow 失效」那条（那条只针对 YAML 里的 env 映射）。
+          # 逐行写而不是 for 循环：静态门禁要能直视到每个变量名。
+          echo "HTTP_PROXY=" >> "$GITHUB_ENV"
+          echo "HTTPS_PROXY=" >> "$GITHUB_ENV"
+          echo "http_proxy=" >> "$GITHUB_ENV"
+          echo "https_proxy=" >> "$GITHUB_ENV"
+          echo "ALL_PROXY=" >> "$GITHUB_ENV"
+          echo "all_proxy=" >> "$GITHUB_ENV"
+          echo "NO_PROXY=*" >> "$GITHUB_ENV"
+          echo "no_proxy=*" >> "$GITHUB_ENV"
+          echo "proxy env cleared for subsequent steps"
+
       # fetch-depth: 0 是必须的：构建期版本标识靠 `git describe --tags`
       # 判定 release/dev，浅克隆里没有 tag，二进制会被标成 `+nogit`，
       # 流水线末尾的门禁会拒绝发布。
