@@ -1,0 +1,178 @@
+import {
+  type KanbanCard,
+  type KanbanStatusTone,
+  cardPrimaryTimestamp,
+  cardStatusMeta,
+  formatRelativeTime,
+} from "../lib/kanbanColumns";
+
+export interface KanbanCardItemProps {
+  card: KanbanCard;
+  selected: boolean;
+  pendingAction?: "request" | "cancel";
+  mergeBusy: boolean;
+  onSelect: (cardId: string) => void;
+  onOpenThread?: (threadId: string) => void;
+  onMergeRequest: (cardId: string) => void;
+  onMergeCancel: (cardId: string) => void;
+}
+
+/** 子状态色调 → 色点类名。只有圆点吃 `--trace-*`，文字仍走 `fg` 系。 */
+function toneDotClass(tone: KanbanStatusTone): string {
+  switch (tone) {
+    case "success":
+      return "bg-trace-success";
+    case "warning":
+      return "bg-trace-warning";
+    case "danger":
+      return "bg-trace-danger";
+    case "info":
+      return "bg-trace-info";
+    default:
+      return "bg-fg-faint";
+  }
+}
+
+/**
+ * 桌面端单张看板卡。
+ *
+ * 结构是固定的三段：标题主区（点开详情抽屉）/ 元信息行（状态、分支、时间、
+ * 失败摘要）/ 合并动作区。整张卡是 `<li>` 而不是按钮——标题与快捷进会话是
+ * **兄弟**按钮，合并 / 取消再放在动作区，任何一层都不能把按钮嵌进按钮里
+ * （非法的 `<button>` 嵌套会让内层点击失灵）。
+ *
+ * 状态文案统一来自 {@link cardStatusMeta}，与手机端共用同一套说法：同一种
+ * 子状态在两个视口里绝不会出现两种叫法。
+ */
+export function KanbanCardItem({
+  card,
+  selected,
+  pendingAction,
+  mergeBusy,
+  onSelect,
+  onOpenThread,
+  onMergeRequest,
+  onMergeCancel,
+}: KanbanCardItemProps) {
+  const meta = cardStatusMeta(card);
+  const relativeTime = formatRelativeTime(cardPrimaryTimestamp(card));
+  const canOpenThread = Boolean(card.threadId && onOpenThread);
+
+  const renderActions = () => {
+    // 正在合并：只报状态（徽章里已经有「合并中」），不给任何操作——
+    // 这时取消没有语义（不是排队）。
+    if (card.merging) return null;
+
+    if (card.state === "merge_queued") {
+      // 队列号已经在状态徽章里，动作区只留取消，避免同一句话出现两次。
+      return (
+        <div className="mt-1.5 flex items-center justify-end">
+          <button
+            type="button"
+            disabled={pendingAction === "cancel"}
+            onClick={() => onMergeCancel(card.id)}
+            className="shrink-0 rounded border border-line px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
+          >
+            {pendingAction === "cancel" ? "取消中…" : "取消排队"}
+          </button>
+        </div>
+      );
+    }
+
+    if (card.state === "awaiting_merge") {
+      const pendingRequest = pendingAction === "request";
+      return (
+        <div className="mt-1.5 flex items-center justify-end">
+          <button
+            type="button"
+            disabled={pendingRequest}
+            onClick={() => onMergeRequest(card.id)}
+            className="shrink-0 rounded border border-line-strong bg-raised px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-panel disabled:cursor-default disabled:opacity-60"
+          >
+            {pendingRequest
+              ? "提交中…"
+              : mergeBusy
+                ? "加入合并队列"
+                : "合并"}
+          </button>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  return (
+    <li
+      className={`group rounded border px-2 py-1.5 text-xs transition-colors ${
+        selected
+          ? "border-line-strong bg-raised/50 ring-1 ring-line-strong/60"
+          : "border-line bg-surface hover:border-line-strong hover:bg-raised/25"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-1.5">
+        {/*
+          标题与快捷进会话是兄弟节点：点标题看详情，点图标直接跳会话，
+          想「一键直达」的老习惯仍然一步到位。
+        */}
+        <button
+          type="button"
+          onClick={() => onSelect(card.id)}
+          className="line-clamp-2 min-w-0 flex-1 text-left text-[13px] leading-snug font-medium text-fg hover:underline"
+          title={card.title}
+        >
+          {card.title}
+        </button>
+        {canOpenThread && (
+          <button
+            type="button"
+            aria-label="打开会话"
+            title="直接打开会话"
+            onClick={() => card.threadId && onOpenThread?.(card.threadId)}
+            className="shrink-0 rounded p-0.5 text-fg-faint transition-colors group-hover:text-fg-muted hover:bg-raised hover:text-fg"
+          >
+            <svg
+              viewBox="0 0 16 16"
+              className="size-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              aria-hidden="true"
+            >
+              <path d="M6 3h7v7M13 3 6.5 9.5M3 7v6h6" />
+            </svg>
+          </button>
+        )}
+      </div>
+
+      <div className="mt-1 flex items-center justify-between gap-2">
+        <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full bg-raised/80 px-2 py-0.5 text-[11px] text-fg-muted">
+          <span
+            aria-hidden="true"
+            className={`size-1.5 shrink-0 rounded-full ${toneDotClass(meta.tone)}${
+              card.merging ? " animate-pulse" : ""
+            }`}
+          />
+          <span className="truncate">{meta.label}</span>
+        </span>
+        {relativeTime !== null && (
+          <span className="shrink-0 text-[11px] text-fg-faint tabular-nums">
+            {relativeTime}
+          </span>
+        )}
+      </div>
+
+      {card.kind === "merge" && card.source && (
+        <p className="mt-1 truncate font-mono text-[11px] text-fg-subtle">
+          {`${card.source}${card.base ? ` → ${card.base}` : ""}`}
+        </p>
+      )}
+
+      {card.detail && (
+        <p className="mt-1 truncate text-[11px] text-fg-subtle">{card.detail}</p>
+      )}
+
+      {renderActions()}
+    </li>
+  );
+}
