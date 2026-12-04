@@ -54,7 +54,6 @@ export_env() {
   local home="$1"
   export YI_AGENT_HOME="$home"
   export YI_AGENT_RUNTIME_DIR="$home/runtime"
-  export YI_AGENT_DISABLE_WATCHMAN=1
   export YI_AGENT_INSTANCE_ID="$(instance_id)"
 }
 

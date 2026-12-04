@@ -19,14 +19,11 @@ id2="$(YI_AGENT_INSTANCES_ROOT="$TMP/instances" "$SCRIPT" id)"
 pass "id is stable: $id1"
 
 # 2. run 导出了正确的环境
-out="$(YI_AGENT_INSTANCES_ROOT="$TMP/instances" "$SCRIPT" run sh -c 'printf "%s|%s|%s" "$YI_AGENT_HOME" "$YI_AGENT_RUNTIME_DIR" "$YI_AGENT_DISABLE_WATCHMAN"')"
+out="$(YI_AGENT_INSTANCES_ROOT="$TMP/instances" "$SCRIPT" run sh -c 'printf "%s|%s" "$YI_AGENT_HOME" "$YI_AGENT_RUNTIME_DIR"')"
 home="${out%%|*}"
-rest="${out#*|}"
-runtime="${rest%%|*}"
-watchman="${rest#*|}"
+runtime="${out#*|}"
 [ "$home" = "$TMP/instances/$id1/.yi-agent" ] || fail "YI_AGENT_HOME=$home, want $TMP/instances/$id1/.yi-agent"
 [ "$runtime" = "$home/runtime" ] || fail "YI_AGENT_RUNTIME_DIR=$runtime"
-[ "$watchman" = "1" ] || fail "YI_AGENT_DISABLE_WATCHMAN=$watchman"
 pass "run exports an isolated environment"
 
 # 3. run 会创建实例目录
