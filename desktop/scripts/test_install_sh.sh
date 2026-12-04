@@ -239,6 +239,51 @@ assert_eq "dead_plists removes only fully-dead entries" \
   "$(YI_AGENT_LAUNCH_AGENTS_DIR="$LA" YI_AGENT_LAUNCHCTL_CMD=false \
      dead_plists "/Applications/yi-agent.app" | while read -r p; do plist_label "$p"; done | tr '\n' ' ' | sed 's/ $//')"
 
+# --- cleanup_legacy_watchman：只清理两个历史登录项，绝不 bootstrap ---
+CLEAN_LA="$TMPROOT/cleanup-la"; mkdir -p "$CLEAN_LA"
+CLEANW_LOG="$TMPROOT/cleanup-launchctl.log"
+cleanup_record() { printf '%s\n' "$*" >> "$CLEANW_LOG"; return 0; }
+mk_plist "$CLEAN_LA/ai.yi-agent.resident-daemon-watchman.plist" \
+  "ai.yi-agent.resident-daemon-watchman" "/Applications/yi-agent.app/Contents/MacOS/yi-agent"
+mk_plist "$CLEAN_LA/ai.yi-agent.board-watchman.plist" \
+  "ai.yi-agent.board-watchman" "/Applications/yi-agent.app/Contents/MacOS/yi-agent"
+mk_plist "$CLEAN_LA/ai.yi-agent.unrelated.plist" \
+  "ai.yi-agent.unrelated" "/Applications/yi-agent.app/Contents/MacOS/yi-agent"
+
+: > "$CLEANW_LOG"
+CLEANW_OUT="$(YI_AGENT_LAUNCH_AGENTS_DIR="$CLEAN_LA" YI_AGENT_LAUNCHCTL_CMD=cleanup_record \
+  cleanup_legacy_watchman 2>&1)"; CLEANW_RC=$?
+assert_eq "cleanup_legacy_watchman exits 0 when plists exist" "0" "$CLEANW_RC"
+assert_eq "cleanup_legacy_watchman boots out exactly the two legacy labels" \
+  "$(printf 'bootout gui/%s/ai.yi-agent.board-watchman\nbootout gui/%s/ai.yi-agent.resident-daemon-watchman\n' \
+      "$(id -u)" "$(id -u)" | sort)" \
+  "$(sort "$CLEANW_LOG")"
+assert_eq "cleanup_legacy_watchman never bootstraps" "0" \
+  "$(grep -c '^bootstrap' "$CLEANW_LOG" 2>/dev/null || true)"
+assert_eq "cleanup_legacy_watchman removes the resident watchman plist" "absent" \
+  "$([ -e "$CLEAN_LA/ai.yi-agent.resident-daemon-watchman.plist" ] && echo present || echo absent)"
+assert_eq "cleanup_legacy_watchman removes the legacy board-watchman plist" "absent" \
+  "$([ -e "$CLEAN_LA/ai.yi-agent.board-watchman.plist" ] && echo present || echo absent)"
+assert_eq "cleanup_legacy_watchman leaves unrelated plists alone" "present" \
+  "$([ -e "$CLEAN_LA/ai.yi-agent.unrelated.plist" ] && echo present || echo absent)"
+assert_eq "cleanup_legacy_watchman reports each cleaned label" \
+  "$(printf '已清理历史后台值守登录项：%s\n' \
+      "ai.yi-agent.board-watchman" "ai.yi-agent.resident-daemon-watchman" | sort)" \
+  "$(printf '%s\n' "$CLEANW_OUT" | sort)"
+
+# 两个历史 plist 都不存在：零 launchctl 调用，退出 0。
+CLEAN_EMPTY="$TMPROOT/cleanup-empty"; mkdir -p "$CLEAN_EMPTY"
+mk_plist "$CLEAN_EMPTY/ai.yi-agent.unrelated.plist" \
+  "ai.yi-agent.unrelated" "/Applications/yi-agent.app/Contents/MacOS/yi-agent"
+: > "$CLEANW_LOG"
+CLEANW_RC="$(YI_AGENT_LAUNCH_AGENTS_DIR="$CLEAN_EMPTY" YI_AGENT_LAUNCHCTL_CMD=cleanup_record \
+  cleanup_legacy_watchman >/dev/null 2>&1; echo $?)"
+assert_eq "cleanup_legacy_watchman exits 0 when nothing to clean" "0" "$CLEANW_RC"
+assert_eq "cleanup_legacy_watchman calls launchctl zero times when nothing to clean" "empty" \
+  "$([ -s "$CLEANW_LOG" ] && echo present || echo empty)"
+assert_eq "cleanup_legacy_watchman keeps the unrelated plist when nothing to clean" "present" \
+  "$([ -e "$CLEAN_EMPTY/ai.yi-agent.unrelated.plist" ] && echo present || echo absent)"
+
 # --- confirm_stop（纯函数，便于测） ---
 assert_eq "confirm_stop true when nothing to stop" "yes" \
   "$(confirm_stop 0 "" && echo yes || echo no)"
