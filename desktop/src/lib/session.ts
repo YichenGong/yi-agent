@@ -1047,6 +1047,14 @@ export class Session {
         this.returnedInterjections = [...notification.params.items];
         visible = true;
         break;
+      case "turn/interjectionQueued": {
+        // 服务端主动投递的 mid-turn 插话（如项目组长补发）：立即追加一条本地乐观气泡，
+        // 不推进 `lastServerItemId`；后续 `userInterjection` 或降级新轮的 `userMessage`
+        // 到达时会按既有本地认领路径就地替换去重。
+        this.addUserMessage(notification.params.text);
+        visible = true;
+        break;
+      }
       case "turn/retry":
         this.retrying = {
           attempt: notification.params.attempt,
