@@ -93,3 +93,36 @@ describe("pickNextMarqueeCursor", () => {
     expect(pickNextMarqueeCursor(8, 10)).toBe(9);
   });
 });
+
+describe("splitReasoningLines ASCII punctuation word-edge guard", () => {
+  // spec §3.1 说「遇到句末标点就切」。ASCII 的 `.`/`!`/`?`/`;` 还大量出现在
+  // 标识符、小数、缩写里（`session.ts`、`1.5`、`e.g.`），无条件断开会把它们腰斩。
+  // 新规则：ASCII 句读标点只有在其后是串尾、空白或另一个句读标点时才切分。
+  // 下面四例都已满 10 视觉宽度，保证真的走到句读切点、不是被长度提前截断。
+
+  it("does not split inside a filename or identifier containing a dot", () => {
+    expect(splitReasoningLines("正在检查 session.ts 里的事件路由逻辑。")).toEqual([
+      "正在检查 session.ts 里的事件路由逻辑。",
+    ]);
+  });
+
+  it("does not split a decimal number at the dot", () => {
+    expect(splitReasoningLines("the timeout is 1.5 seconds")).toEqual([
+      "the timeout is 1.5 seconds",
+    ]);
+  });
+
+  it("does not split an abbreviation at its inner dots", () => {
+    expect(splitReasoningLines("我们需要格外注意 e.g. 这种写法")).toEqual([
+      "我们需要格外注意 e.g.",
+      "这种写法",
+    ]);
+  });
+
+  it("still splits a real ASCII sentence end followed by whitespace", () => {
+    expect(splitReasoningLines("First sentence. Second sentence here.")).toEqual([
+      "First sentence.",
+      "Second sentence here.",
+    ]);
+  });
+});

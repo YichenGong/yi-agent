@@ -9,6 +9,19 @@ const WORD_BREAK_LOOKBACK_UNITS = 12;
 
 const SENTENCE_PUNCT = new Set(["。", "！", "？", "；", ".", "!", "?", ";"]);
 
+/**
+ * 需要「词尾」判定的 ASCII 句读标点。中文句读永远可以断；但 ASCII 的 `.` / `!` /
+ * `?` / `;` 还大量出现在标识符、文件名、缩写与小数里（`session.ts`、`e.g.`、
+ * `1.5`、`foo();`），无条件断开会把 `session.ts` 切成 `session.` + `ts`——既不是
+ * 句子边界，又会让单行快翻窗把一行拆成无意义的两截。
+ */
+const ASCII_SENTENCE_PUNCT = new Set([".", "!", "?", ";"]);
+
+/** ASCII 标点之后是否已到词尾：串尾、空白或另一个句读标点。 */
+function atAsciiTokenEdge(next: string | undefined): boolean {
+  return next === undefined || next === " " || SENTENCE_PUNCT.has(next);
+}
+
 /** 估算单个字符（码点）的视觉宽度：ASCII 计 1，其余宽字符计 2。 */
 export function visualUnits(ch: string): number {
   const cp = ch.codePointAt(0) ?? 0;
@@ -76,7 +89,8 @@ export function splitReasoningLines(text: string): string[] {
       if (
         SENTENCE_PUNCT.has(ch) &&
         units >= MIN_PUNCT_BREAK_UNITS &&
-        i + 1 < chars.length
+        i + 1 < chars.length &&
+        (!ASCII_SENTENCE_PUNCT.has(ch) || atAsciiTokenEdge(chars[i + 1]))
       ) {
         const flushed = buf.trim();
         if (flushed) out.push(flushed);
