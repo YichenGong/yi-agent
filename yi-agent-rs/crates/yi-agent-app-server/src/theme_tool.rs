@@ -41,7 +41,8 @@ impl ThemeHandle {
     ///
     /// `ui/settings/read|write` 用它读写与 `theme` 同处
     /// `<workdir>/.yi-agent/preferences.json` 的其它宿主级偏好（如
-    /// `board_watchman_enabled`）——两处若各取各的目录，就会各写一个文件。
+    /// `relay_url` 与 `dynamic_island_enabled`）——两处若各取各的目录，
+    /// 就会各写一个文件。
     pub fn workdir(&self) -> &Path {
         &self.workdir
     }

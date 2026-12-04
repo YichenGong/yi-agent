@@ -139,9 +139,6 @@ where
         theme,
         git_diff,
         view_frames,
-        watchman_install,
-        watchman_uninstall,
-        watchman_home,
         lead_inbox,
         lead_action_inbox,
         // 活跃父来源表:注入优先(测试可观察),否则本函数自建。
@@ -624,9 +621,8 @@ where
                 macro_rules! app_state {
                     () => {
                         // 字段名逐项写出(而非位置参数):`models_path` /
-                        // `onboarding_preferences_path` / `watchman_home` 三个相邻
-                        // 字段同为 `&Path`,位置一旦写错照样编译通过、却会静默把
-                        // 机器级路径接错。
+                        // `onboarding_preferences_path` 相邻且同为 `&Path`,位置
+                        // 一旦写错照样编译通过、却会静默把机器级路径接错。
                         crate::rpc::AppState {
                             hub: &hub,
                             client: &client,
@@ -640,10 +636,7 @@ where
                             probes: &probes,
                             kanban_wakes: &kanban_wakes,
                             onboarding_preferences_path: &onboarding_preferences_path,
-                            watchman_home: &watchman_home,
                             resident_dir: &resident_dir,
-                            watchman_install: &watchman_install,
-                            watchman_uninstall: &watchman_uninstall,
                             uploads: &mut uploads,
                             threads: &mut threads,
                             workspaces: &workspaces,

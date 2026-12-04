@@ -173,6 +173,75 @@ fn every_production_entry_runs_the_migration_at_startup() {
     );
 }
 
+/// 历史「后台值守」的 plist 清理必须挂在三条生产入口上，且**不得**落进测试接缝。
+///
+/// 反面同样要钉住:接缝跑在 libtest 二进制里,若在 `serve_stdio` / `serve_ws_body`
+/// 里调清理,每个单元测试都会去扫宿主真实的 `~/Library/LaunchAgents`——那既污染
+/// 开发者机器,也让测试受本机安装状态影响。
+#[test]
+fn every_production_entry_cleans_up_the_legacy_watchman() {
+    let production = production_source();
+    let call = "cleanup_legacy_watchman_on_startup()";
+    // 定义本身在 `migration.rs`,不在 `production_source()` 读到的两份文件里,
+    // 故这里数到的每一条都是**调用**,不是函数头。
+    assert_eq!(
+        production.matches(call).count(),
+        2,
+        "`run` and `serve_stdio_with_relay` must each clean up once"
+    );
+
+    let ws = include_str!("../ws.rs");
+    let ws_production = ws
+        .split("#[cfg(test)]")
+        .next()
+        .expect("ws.rs must have a production part");
+    assert_eq!(
+        ws_production.matches(call).count(),
+        1,
+        "`ws::serve_ws_with_binding` is the third production entry"
+    );
+
+    // 测试接缝里一处都不能有。按函数体切片,而不是全文件计数:接缝文件里
+    // 还有生产函数,全文件计数会把生产那份算进来。
+    let scoped = include_str!("../server/transport/scoped.rs");
+    let stdio_seam = scoped
+        .split("pub(crate) async fn serve_stdio<")
+        .nth(1)
+        .expect("the stdio seam must exist")
+        .split("pub(crate) fn parse_relay_url(")
+        .next()
+        .expect("the stdio seam must be terminated");
+    assert!(
+        !stdio_seam.contains(call),
+        "`serve_stdio` is a test seam and must not touch real LaunchAgents"
+    );
+
+    // `Harness` 走 `serve_scoped`,同为接缝。
+    let scoped_seam = scoped
+        .split("pub(crate) async fn serve_scoped<")
+        .nth(1)
+        .expect("the scoped seam must exist")
+        .split("/// stdio(+ 可选环回 ws / 中继)的共享实现。")
+        .next()
+        .expect("the scoped seam must be terminated");
+    assert!(
+        !scoped_seam.contains(call),
+        "`serve_scoped` is the Harness seam and must not touch real LaunchAgents"
+    );
+
+    let ws_seam = ws_production
+        .split("pub(crate) async fn serve_ws_body(")
+        .nth(1)
+        .expect("the ws seam must exist")
+        .split("pub(crate) async fn serve_ws_body_inner(")
+        .next()
+        .expect("the ws seam must be terminated");
+    assert!(
+        !ws_seam.contains(call),
+        "`serve_ws_body` is a test seam and must not touch real LaunchAgents"
+    );
+}
+
 /// 常驻自愈循环必须走自带显式预算的那条变体。
 ///
 /// 换成 `once_unattended`（它硬编码内置 2s 默认预算）或去掉

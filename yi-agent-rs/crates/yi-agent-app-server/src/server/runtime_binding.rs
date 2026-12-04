@@ -13,13 +13,14 @@ use yi_agent_runtime::config::RuntimeConfig;
 use crate::server::{
     BuiltAgent, current_session_extra_roots, current_session_model_ref,
     current_session_reasoning_effort, rebuild_thread_agent_with_theme, skills_home_from,
-    watchman_home_from,
 };
 
-/// 生产环境的 `$HOME`。未设置时回退空路径——与 `resident_dir` 同一策略：宁可把
-/// 值守装进一个无人读取的目录，也不要因为环境缺失让整个服务起不来。
+/// 生产环境的 `$HOME`。未设置时回退空路径——与 `resident_dir` 同一策略：宁可让
+/// 路径解析落进一个无人读取的目录，也不要因为环境缺失让整个服务起不来。
 pub(crate) fn home_dir() -> PathBuf {
-    watchman_home_from(std::env::var_os("HOME").as_deref())
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 /// 实例状态根。preferences、skills 等随实例走。
 pub(crate) fn instance_home_dir() -> PathBuf {

@@ -112,16 +112,10 @@ pub(crate) fn thread_config_view(
 
 use yi_agent_subagent::thread_root::ThreadRoot;
 
-/// 值守安装句柄。与 `server.rs` 里的 `pub(crate) type WatchmanInstall` 是**同一个**
-/// 类型(同一个 `Arc<dyn Fn ..>`),在对齐处互换无碍。`ui/*` 从那一份类型走。
-pub(crate) type WatchmanInstall = Arc<dyn Fn(&Path, &Path) -> Result<(), String> + Send + Sync>;
-/// 值守卸载句柄,同 [`WatchmanInstall`]。
-pub(crate) type WatchmanUninstall = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
-
 /// 项目的共享 runtime 登记表(按 canonical cwd 键)。与 `server.rs` 里的私有
 /// `type ProjectRuntimes` 是**同一个**类型(同一个 `Arc<StdMutex<HashMap<..>>>`),
-/// 在对齐处互换无碍——与 [`WatchmanInstall`] 同一手法。`agent/*` 与 `thread/*`
-/// 的臂把它转发给 daemon 查询 helper(`socket_for_thread` 等)。
+/// 在对齐处互换无碍。`agent/*` 与 `thread/*` 的臂把它转发给 daemon 查询 helper
+/// (`socket_for_thread` 等)。
 pub(crate) type ProjectRuntimes = crate::server::ProjectRuntimes;
 
 /// 每会话自身的 root 表(建在项目共享 binding 之上)。同 [`ProjectRuntimes`],
@@ -322,18 +316,11 @@ pub(crate) struct AppState<'a> {
     /// 引导是否已关闭的标记文件路径。搬移前臂里的
     /// `onboarding_preferences_path`。
     pub(crate) onboarding_preferences_path: &'a Path,
-    /// 值守安装/卸载所针对的 home。搬移前臂里的 `watchman_home`。
-    pub(crate) watchman_home: &'a Path,
     /// 通用常驻登记目录（`$HOME/.yi-agent`）。`resident/list` 的唯一输入，
     /// 与值守读登记表用的是同一份，故同属「路径与宿主偏好」这一层，按 `&` 借用。
     pub(crate) resident_dir: &'a Path,
 
     // ---- 注入句柄(测试可替身) ----
-    /// 安装常驻值守。搬移前臂里的 `watchman_install`。
-    pub(crate) watchman_install: &'a WatchmanInstall,
-    /// 卸载常驻值守。`ui/*` 的卸载臂用它。搬移前臂里的 `watchman_uninstall`。
-    pub(crate) watchman_uninstall: &'a WatchmanUninstall,
-
     // ---- 主循环的可变局部量(按域逐批搬入) ----
     /// 分片上传登记表(`image/upload/*`)。搬移前臂里的 `uploads`,按 `&mut` 借用
     /// —— 臂内 `begin` / `append` / `commit` / `abort` 都要改它。

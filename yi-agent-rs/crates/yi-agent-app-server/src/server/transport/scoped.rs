@@ -14,10 +14,10 @@ use yi_agent_runtime::config::RuntimeConfig;
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::server::{
     BuiltAgent, ClientInitialized, ClientScopes, PERMISSION_TIMEOUT, ProjectRuntimes,
-    RuntimeAttachments, ThreadRoots, home_dir, install_device_registry, instance_home_dir,
-    migrate_legacy_model_keys_on_startup, migrate_legacy_resident_requests_on_startup,
-    production_factory_with_binding, production_watchman_install, production_watchman_uninstall,
-    pump_stdout, read_lines, serve, skills_home_dir, spawn_resident_watch_loop,
+    RuntimeAttachments, ThreadRoots, cleanup_legacy_watchman_on_startup, install_device_registry,
+    instance_home_dir, migrate_legacy_model_keys_on_startup,
+    migrate_legacy_resident_requests_on_startup, production_factory_with_binding, pump_stdout,
+    read_lines, serve, skills_home_dir, spawn_resident_watch_loop,
 };
 
 /// app-server 入口:在 stdio(或任意读写流)上跑 JSON-RPC 主循环。
@@ -59,9 +59,9 @@ where
     // directory nobody lists from, which is the same as having no resident need
     // — better than losing every unrelated RPC.
     let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
-    // 会话期自愈:app 打开期间后台每 ~30s 重新确保每个登记项目都有活着的 daemon,
-    // 与 launchd watchman 互补。只在生产入口启动;`serve_stdio`/`serve_scoped` 不装,
-    // 故单元测试永远不会拉起真实进程。传入已算好的 `resident_dir`,循环内不重读 HOME。
+    // 会话期自愈:app 打开期间后台每 ~30s 重新确保每个登记项目都有活着的 daemon。
+    // 只在生产入口启动;`serve_stdio`/`serve_scoped` 不装,故单元测试永远不会拉起
+    // 真实进程。传入已算好的 `resident_dir`,循环内不重读 HOME。
     spawn_resident_watch_loop(resident_dir.clone());
     // 主题句柄:`ui/settings/read|write` 与每个 thread 的 `set_theme` 工具共用。
     // 工厂闭包 `'static`,拿不到主循环里的 `theme`;先克隆一份专供工厂。
@@ -74,6 +74,8 @@ where
     migrate_legacy_model_keys_on_startup();
     // 启动期把旧登记表导入通用常驻登记（一次性、幂等；失败只 warn）。
     migrate_legacy_resident_requests_on_startup(&resident_dir);
+    // 启动期静默清理历史后台值守 LaunchAgent（一次性、幂等；非阻塞；失败只 warn）。
+    cleanup_legacy_watchman_on_startup();
     serve_stdio(
         reader,
         writer,
@@ -104,9 +106,6 @@ where
             theme,
             git_diff: crate::git_diff_tool::GitDiffHandle::new(),
             view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            watchman_install: production_watchman_install(),
-            watchman_uninstall: production_watchman_uninstall(),
-            watchman_home: home_dir(),
             // 进程一条组长信箱,由 `serve` 的主循环消费。
             lead_inbox: crate::lead::LeadInbox::new(),
             lead_action_inbox: crate::lead::LeadActionInbox::new(),
@@ -179,6 +178,8 @@ where
     migrate_legacy_model_keys_on_startup();
     // 与 `run` 一致:启动期把旧登记表导入通用常驻登记(一次性、幂等)。
     migrate_legacy_resident_requests_on_startup(&resident_dir);
+    // 与 `run` 一致:启动期静默清理历史后台值守 LaunchAgent(非阻塞、幂等)。
+    cleanup_legacy_watchman_on_startup();
     // 监听 `0.0.0.0`：同一个前端既服务中继桥的环回连接，也服务同局域网手机的
     // 直连。准入不变——每条入站连接照样过 `PairingState::authenticate`。
     let listener =
@@ -213,9 +214,6 @@ where
             theme,
             git_diff: crate::git_diff_tool::GitDiffHandle::new(),
             view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            watchman_install: production_watchman_install(),
-            watchman_uninstall: production_watchman_uninstall(),
-            watchman_home: home_dir(),
             // 进程一条组长信箱,由 `serve` 的主循环消费。
             lead_inbox: crate::lead::LeadInbox::new(),
             lead_action_inbox: crate::lead::LeadActionInbox::new(),

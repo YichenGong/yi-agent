@@ -108,10 +108,6 @@ async fn agent_factory_failure_returns_internal_error() {
             theme: test_theme(),
             git_diff: crate::git_diff_tool::GitDiffHandle::new(),
             view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            // 测试注入:只记录调用,不碰真实 launchd / home。
-            watchman_install: Arc::new(|_exe: &Path, _home: &Path| Ok(())),
-            watchman_uninstall: Arc::new(|_home: &Path| Ok(())),
-            watchman_home: PathBuf::new(),
             // 测试注入:绝不为一次安装真的拉起 detached daemon(那会拿测试
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),

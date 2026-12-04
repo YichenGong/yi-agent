@@ -77,6 +77,8 @@ pub async fn serve_ws_with_binding(
     let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
     crate::server::migrate_legacy_model_keys_on_startup();
     crate::server::migrate_legacy_resident_requests_on_startup(&resident_dir);
+    // 启动期静默清理历史后台值守 LaunchAgent（一次性、幂等；非阻塞；失败只 warn）。
+    crate::server::cleanup_legacy_watchman_on_startup();
     crate::server::spawn_resident_watch_loop(resident_dir);
     serve_ws_body_inner(listener, cfg, workspaces, pairing, binding).await
 }
@@ -216,9 +218,6 @@ where
                 theme,
                 git_diff: crate::git_diff_tool::GitDiffHandle::new(),
                 view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-                watchman_install: crate::server::production_watchman_install(),
-                watchman_uninstall: crate::server::production_watchman_uninstall(),
-                watchman_home: crate::server::home_dir(),
                 lead_inbox: crate::lead::LeadInbox::new(),
                 lead_action_inbox: crate::lead::LeadActionInbox::new(),
             },

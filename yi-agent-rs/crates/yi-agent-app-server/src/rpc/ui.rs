@@ -73,20 +73,19 @@ pub(crate) async fn handle(
         "ui/settings/read" => {
             // 以共享句柄的当前值为权威（与 `set_theme` 工具同一实例）;
             // 句柄在构造时已从磁盘载入，故首次读即反映持久化值。
-            // 值守开关是宿主级偏好，与 theme 同处一个文件，目录取
-            // 句柄的 workdir 以保证两者读写的是同一个 preferences.json。
+            // 宿主级偏好与 theme 同处一个文件，目录取句柄的 workdir 以保证
+            // 读写的是同一个 preferences.json。
             let theme = state.theme_handle.current();
             let workdir = state.theme_handle.workdir();
-            let watchman_enabled = crate::settings_store::load_watchman_enabled(workdir);
-            // 侧车中继地址（桌面设置页写入）：与 theme/值守同处一个
+            // 侧车中继地址（桌面设置页写入）：与 theme 同处一个
             // preferences.json，故一并从同一个 workdir 读。未配置即
             // `null`，桌面首屏据此回填空串。
             let relay_url = crate::settings_store::load_relay_url(workdir);
-            // 灵动岛开关（「特色功能」页）：与 theme/值守/中继同处一个
+            // 灵动岛开关（「特色功能」页）：与 theme/中继同处一个
             // preferences.json，故一并从同一个 workdir 读。缺省 `false`。
             let dynamic_island_enabled =
                 crate::settings_store::load_dynamic_island_enabled(workdir);
-            // 标签显示名：与 theme/值守/中继同处一个 preferences.json，
+            // 标签显示名：与 theme/中继同处一个 preferences.json，
             // 故同样从 workdir 读。只回**用户覆盖项**，默认名由前端持有。
             let tag_names = crate::settings_store::load_tag_names(workdir);
             // 字号档位：两个平台**各一个键**，同时回给客户端，由它按自己的平台
@@ -100,7 +99,7 @@ pub(crate) async fn handle(
                 workdir,
                 crate::settings_store::FontScalePlatform::Ios,
             );
-            // 连续自动交互上限：与 theme/值守同处一个 preferences.json。
+            // 连续自动交互上限：与 theme 同处一个 preferences.json。
             // 缺省/坏值一律回落默认值 6（见 `load_lead_max_auto_exchanges`）。
             let lead_max_auto_exchanges =
                 crate::settings_store::load_lead_max_auto_exchanges(workdir);
@@ -111,10 +110,6 @@ pub(crate) async fn handle(
                     id,
                     json!({
                         "theme": theme.as_str(),
-                        // 通用键名（旧名见 `settings_store::LEGACY_WATCHMAN_KEY`）。
-                        // 桌面同时读旧名做兼容，但宿主只回新名——回旧名等于把
-                        // 看板语义留在宿主源码里（验收 §6.2）。
-                        crate::settings_store::WATCHMAN_KEY: watchman_enabled,
                         "relay_url": relay_url,
                         crate::settings_store::DYNAMIC_ISLAND_KEY: dynamic_island_enabled,
                         "tag_names": tag_names,
@@ -264,49 +259,6 @@ pub(crate) async fn handle(
                             crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY: limit,
                         }),
                     ),
-                )
-                .await?;
-                return Ok(Flow::Continue);
-            }
-            // 新键优先，旧键兼容读：老客户端仍发旧键名，而一台机器上的桌面与
-            // app-server 未必同批升级，故两条都要认。旧键名的字面量只留在
-            // `settings_store` 一处（它是磁盘契约，不是这里的拼写）。
-            if let Some(enabled) = req
-                .params
-                .get(crate::settings_store::WATCHMAN_KEY)
-                .or_else(|| req.params.get(crate::settings_store::LEGACY_WATCHMAN_KEY))
-                .and_then(|v| v.as_bool())
-            {
-                let workdir = state.theme_handle.workdir();
-                // 落盘失败就整体失败：偏好没写成功却去动系统状态，
-                // 会让开关与磁盘记录不一致。
-                if let Err(error) = crate::settings_store::save_watchman_enabled(workdir, enabled) {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
-                    return Ok(Flow::Continue);
-                }
-                // 落盘成功但装/卸失败不能静默：开关状态与系统实际
-                // 状态已经不一致，前端需要拿到原因做内联提示。
-                let outcome = if enabled {
-                    match std::env::current_exe() {
-                        Ok(exe) => (state.watchman_install)(&exe, state.watchman_home),
-                        Err(error) => Err(error.to_string()),
-                    }
-                } else {
-                    (state.watchman_uninstall)(state.watchman_home)
-                };
-                let warning = outcome.err();
-                if let Some(warning) = &warning {
-                    tracing::warn!(%warning, enabled, "watchman switch did not take effect");
-                }
-                write_response(
-                    state.hub,
-                    state.client,
-                    ok_response(id, json!({ "ok": true, "warning": warning })),
                 )
                 .await?;
                 return Ok(Flow::Continue);
