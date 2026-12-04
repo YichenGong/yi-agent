@@ -23,6 +23,7 @@ import { ToolCallCard } from "./ToolCallCard";
 import { HighlightText } from "./HighlightText";
 import { SEARCH_HIT_SELECTOR } from "../hooks/useTranscriptSearch";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
+import { ReasoningBlock } from "./ReasoningBlock";
 
 /**
  * 一张图片引用（path → 分片读取 → 对象 URL）。`refs` 由服务端下发、长度固定，
@@ -53,48 +54,6 @@ function BubbleImage({
       data-testid="bubble-image"
       className="max-h-64 max-w-full rounded"
     />
-  );
-}
-
-/**
- * 一段 dim 色的「思考」块（design §6.1）。
- *
- * 服务端在实时期间只以 `thread/reasoningDelta` 流式推送，session 层已把连续 delta
- * 合并成一块；一旦块级 `item/thinking` 到达，该服务端条目即就地接管同一张卡片。
- * 历史回放期则由 `Item::Thinking` 直接渲染。这里只渲染一块。默认折叠，标题可点开
- * （Mac/iOS 的「默认折叠、可展开」）。`redacted` 块无明文（凭证不下发前端），呈现
- * 「已加密」占位；明文为空的非 redacted 块呈现「已推理（无明文）」占位。
- *
- * 折叠状态是**每块**的局部 state：不放进 item，因为 item 归 session 所有、且会被
- * 流式追加就地改写；把 UI 状态塞进去会让「展开」也被序列化进缓存。
- */
-function ReasoningBlock({ text, redacted = false }: { text: string; redacted?: boolean }) {
-  const [expanded, setExpanded] = useState(false);
-  return (
-    <div
-      data-testid="reasoning-block"
-      className="my-1 self-start rounded-md border border-line px-2 py-1 text-xs text-fg-subtle"
-    >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-        className="flex items-center gap-1 font-medium hover:text-fg-muted"
-      >
-        <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
-        思考
-      </button>
-      {expanded && (
-        <div className="mt-1 whitespace-pre-wrap">
-          {/*
-            三态：redacted 块无明文（凭证不下发）→「已加密」；有明文 → 原文；
-            模型推理过但本次没有可展示的明文 →「已推理（无明文）」。最后一档
-            此前会渲染成一片空白。
-          */}
-          {redacted ? "已加密的思考" : text !== "" ? text : "已推理（无明文）"}
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -154,6 +113,7 @@ const ChatItem = memo(
     region = "history",
     onRetryCompact,
     compactRetryDisabled = false,
+    streaming = false,
   }: {
     item: Item | NoticeItem | ReasoningItem;
     text: string;
@@ -178,6 +138,11 @@ const ChatItem = memo(
     onRetryCompact?: (noticeId: string) => void;
     /** 本会话正在压缩或正跑一轮时禁用重试，避免与进行中的工作冲突。 */
     compactRetryDisabled?: boolean;
+    /**
+     * 该思考块是否仍在流式接收 delta。只对 `LiveTail` 里 `id === activeReasoningId`
+     * 的那一条为 `true`；历史块与已结束的块恒为 `false`，因此不产生任何动画。
+     */
+    streaming?: boolean;
   }) {
     // 阅读锚点必须挂在实际生成布局盒的节点上：`display: contents` 的矩形恒为
     // 零，采集会把所有消息视为同一位置并错误选中最后一条。用纵向 flex 容器
@@ -229,9 +194,9 @@ const ChatItem = memo(
           );
         }
       case "reasoning":
-        return <ReasoningBlock text={item.text} />;
+        return <ReasoningBlock text={text} streaming={streaming} />;
       case "thinking":
-        return <ReasoningBlock text={item.text} redacted={item.redacted} />;
+        return <ReasoningBlock text={text} redacted={item.redacted} streaming={streaming} />;
       case "userMessage":
         return (
           <div className="my-1 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap text-white">
@@ -311,7 +276,10 @@ const ChatItem = memo(
     // 重试回调与它的禁用位：禁用位会在压缩开始/结束、turn 起止时翻转，不比较就
     // 会让失败卡上的「重试」按钮停在旧的可点/不可点状态。
     prev.onRetryCompact === next.onRetryCompact &&
-    prev.compactRetryDisabled === next.compactRetryDisabled,
+    prev.compactRetryDisabled === next.compactRetryDisabled &&
+    // `streaming` 必须比较：`turn/completed` 只把它从 true 翻成 false、文本不变，
+    // 不比较的话尾部思考块不会重绘，走马灯就永远收不拢。
+    prev.streaming === next.streaming,
 );
 
 /**
@@ -348,6 +316,7 @@ function LiveTail({
   query,
   onRetryCompact,
   compactRetryDisabled,
+  activeReasoningId = null,
 }: {
   item: Item | NoticeItem | ReasoningItem;
   /** 该条在 `items` 里的绝对 index（tail 恒为 `items.length - 1`）。 */
@@ -358,6 +327,8 @@ function LiveTail({
   query: string;
   onRetryCompact?: (noticeId: string) => void;
   compactRetryDisabled?: boolean;
+  /** 当前仍在流式接收 delta 的思考块 id；只有它渲染走马灯。 */
+  activeReasoningId?: string | null;
 }) {
   const streamingAgent = item.type === "agentMessage";
   const throttled = useThrottledText(streamingAgent ? item.text : "");
@@ -373,6 +344,7 @@ function LiveTail({
       region="tail"
       onRetryCompact={onRetryCompact}
       compactRetryDisabled={compactRetryDisabled}
+      streaming={activeReasoningId !== null && item.id === activeReasoningId}
     />
   );
 }
@@ -515,6 +487,7 @@ export function ChatView({
   loadingOlder = false,
   olderError = null,
   onLoadOlder,
+  activeReasoningId = null,
 }: {
   items: (Item | NoticeItem | ReasoningItem)[];
   error?: string | null;
@@ -630,6 +603,11 @@ export function ChatView({
    * `loadingOlder` 为真时**绝不**再调它。
    */
   onLoadOlder?: () => void;
+  /**
+   * 当前仍在流式接收 CoT delta 的思考块 id（`Session.activeReasoningId`）。
+   * 只有尾部这一条拿到 `streaming = true`；历史窗口恒为 `false`，保持冻结不重绘。
+   */
+  activeReasoningId?: string | null;
 }) {
   // 布局归属 = **只有会话身份**。换会话时上一条的位置不属于这一条（继承它正是
   // 「切到等长会话却停在中段」的成因），所以必须重建协调器。
@@ -1274,6 +1252,7 @@ export function ChatView({
           query={query}
           onRetryCompact={onRetryCompact}
           compactRetryDisabled={compactRetryDisabled}
+          activeReasoningId={activeReasoningId}
         />
       )}
       <div
