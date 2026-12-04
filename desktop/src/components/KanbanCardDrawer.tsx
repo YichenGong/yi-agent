@@ -1,0 +1,400 @@
+/**
+ * 卡片详情抽屉：不打断看板浏览的前提下，把一张卡的全部事实摊开。
+ *
+ * 为什么是抽屉而不是跳会话：四列上的卡片只能容纳 1–2 行标题，而「为什么失败」
+ * 「在哪个 worktree」「合并到哪个分支」这些恰恰是用户点开卡片时想问的。跳走会
+ * 丢掉看板的上下文（尤其手机端回来还要重新展开分组），侧滑抽屉则能在轮询刷新
+ * 时原地跟着卡片状态变化。
+ *
+ * 组件本身不持有看板数据：`card` 由宿主从当轮 `cards` 里按 id 取最新快照传入，
+ * 卡片从板面消失时宿主传 `null`，抽屉随之关闭。这里只负责展示与把点击交回去。
+ *
+ * 布局：抽屉是**覆盖层**（`absolute inset-0` 遮罩 + 右侧面板），不挤压四列宽度；
+ * 挤压会让列在每次开合时重排，看着像界面抖了一下。
+ */
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import {
+  type KanbanCard,
+  type KanbanStatusTone,
+  cardStatusMeta,
+  formatRelativeTime,
+} from "../lib/kanbanColumns";
+
+export interface KanbanCardDrawerProps {
+  /** 当前选中的卡；`null` 表示抽屉关闭。 */
+  card: KanbanCard | null;
+  /** 这张卡正在进行的合并动作，用于切换按钮文案并挡住重复点击。 */
+  pendingAction?: "request" | "cancel";
+  /** 整块板是否已有卡在合并 / 排队：决定按钮说「合并」还是「加入合并队列」。 */
+  mergeBusy: boolean;
+  isMobile?: boolean;
+  onClose: () => void;
+  onOpenThread?: (threadId: string) => void;
+  onMergeRequest: (cardId: string) => void;
+  onMergeCancel: (cardId: string) => void;
+}
+
+/** 「已复制」停留时长：够看清，又不会一直挂着让人以为还能再点。 */
+const COPIED_RESET_MS = 1500;
+
+/** 语义色只用于状态点与轻描边；色值全部走 `--trace-*` 派生的工具类。 */
+function toneDotClass(tone: KanbanStatusTone): string {
+  switch (tone) {
+    case "success":
+      return "bg-trace-success";
+    case "warning":
+      return "bg-trace-warning";
+    case "danger":
+      return "bg-trace-danger";
+    case "info":
+      return "bg-trace-info";
+    default:
+      return "bg-fg-faint";
+  }
+}
+
+/** 本地绝对时间：相对时间给「多久以前」，绝对时间给「到底是哪一刻」。 */
+function formatLocalTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toLocaleString();
+}
+
+/** 时间线的一行（仅在有值时渲染）。 */
+function TimelineRow({ label, iso }: { label: string; iso: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3 text-[11px]">
+      <span className="shrink-0 text-fg-muted">{label}</span>
+      <span className="min-w-0 text-right text-fg-subtle">
+        <span className="tabular-nums">{formatRelativeTime(iso) ?? iso}</span>
+        <span className="ml-1.5 text-fg-faint">{formatLocalTime(iso)}</span>
+      </span>
+    </div>
+  );
+}
+
+export function KanbanCardDrawer({
+  card,
+  pendingAction,
+  mergeBusy,
+  isMobile = false,
+  onClose,
+  onOpenThread,
+  onMergeRequest,
+  onMergeCancel,
+}: KanbanCardDrawerProps) {
+  /** 正在显示「已复制」的那一行；同一时刻只会有一行。 */
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 换卡就清掉复制反馈：上一张卡的「已复制」挂在新卡上会让人误会。
+  useEffect(() => {
+    setCopiedKey(null);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [card?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  // Esc 关闭：挂在 document 上而不是面板上，焦点落在抽屉内任意元素时都能响应。
+  useEffect(() => {
+    if (card === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [card, onClose]);
+
+  const copyPath = useCallback(
+    async (key: string, value: string) => {
+      try {
+        const write = navigator.clipboard?.writeText;
+        if (!write) return;
+        await write.call(navigator.clipboard, value);
+      } catch {
+        // 无剪贴板权限时安静降级：路径仍可手动选中，且绝不误报「已复制」。
+        return;
+      }
+      setCopiedKey(key);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedKey(null);
+      }, COPIED_RESET_MS);
+    },
+    [],
+  );
+
+  if (card === null) return null;
+
+  const meta = cardStatusMeta(card);
+  const pendingRequest = pendingAction === "request";
+  const pendingCancel = pendingAction === "cancel";
+  const canOpenThread = Boolean(card.threadId && onOpenThread);
+  const canOpenOrigin = Boolean(
+    card.originThreadId &&
+      card.originThreadId !== card.threadId &&
+      onOpenThread,
+  );
+  const sessionDiagnostic =
+    card.stale || card.sessionObservation === "not_loaded"
+      ? "当前宿主未加载（历史可能仍存在）"
+      : card.sessionObservation === "unknown"
+        ? "当前宿主未观测到（历史可能仍存在）"
+        : null;
+
+  const hasExceptions =
+    card.detail !== undefined || sessionDiagnostic !== null;
+  const hasBranches =
+    card.source !== undefined ||
+    card.base !== undefined ||
+    card.originCard !== undefined;
+  const timeline: Array<{ label: string; iso: string }> = [];
+  if (card.enqueuedAt) timeline.push({ label: "入队", iso: card.enqueuedAt });
+  if (card.mergeQueuedAt) {
+    timeline.push({ label: "进入合并队列", iso: card.mergeQueuedAt });
+  }
+  if (card.terminalAt) timeline.push({ label: "终态", iso: card.terminalAt });
+  if (card.lastAliveAt) timeline.push({ label: "最近心跳", iso: card.lastAliveAt });
+  if (card.observedAt) timeline.push({ label: "最近观测", iso: card.observedAt });
+
+  const paths: Array<{ key: string; label: string; copyLabel: string; value: string }> =
+    [];
+  if (card.specPath) {
+    paths.push({ key: "spec", label: "Spec", copyLabel: "复制 spec 路径", value: card.specPath });
+  }
+  if (card.planPath) {
+    paths.push({ key: "plan", label: "Plan", copyLabel: "复制 plan 路径", value: card.planPath });
+  }
+  if (card.workdir) {
+    paths.push({ key: "workdir", label: "工作目录", copyLabel: "复制工作目录", value: card.workdir });
+  }
+
+  const primaryButton =
+    "min-h-9 rounded-md border border-line-strong bg-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-panel disabled:cursor-default disabled:opacity-60";
+  const secondaryButton =
+    "min-h-9 rounded-md px-3 py-1.5 text-xs text-fg-muted hover:bg-raised hover:text-fg";
+
+  return (
+    <div
+      // 遮罩兼点击区：只有点在遮罩本身（面板之外）才关闭。面板上的点击在
+      // 内层 stopPropagation，避免抽屉里任何一次点击都冒泡成「关掉自己」。
+      className="absolute inset-0 z-20 bg-black/30"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="kanban-drawer-title"
+        onClick={(event) => event.stopPropagation()}
+        className={`absolute inset-y-0 right-0 flex flex-col border-l border-line-strong bg-panel shadow-xl ${
+          isMobile ? "w-full max-w-[92%]" : "w-[380px] max-w-[90%]"
+        }`}
+      >
+        <header className="shrink-0 space-y-2 border-b border-line px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-raised/80 px-2 py-0.5 text-[11px] text-fg-muted">
+                <span
+                  aria-hidden="true"
+                  className={`size-1.5 shrink-0 rounded-full ${toneDotClass(meta.tone)}`}
+                />
+                {meta.label}
+              </span>
+              <span className="rounded-full bg-raised/80 px-2 py-0.5 text-[11px] text-fg-subtle">
+                {card.kind === "merge" ? "合并任务" : "实现任务"}
+              </span>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭详情"
+              onClick={onClose}
+              className={`-mr-1 flex shrink-0 items-center justify-center rounded text-fg-muted hover:bg-raised hover:text-fg ${
+                isMobile ? "min-h-10 w-10" : "size-8"
+              }`}
+            >
+              ×
+            </button>
+          </div>
+          <h2
+            id="kanban-drawer-title"
+            className="break-words text-sm font-semibold text-fg"
+          >
+            {card.title}
+          </h2>
+          <div className="flex items-center gap-1.5">
+            <span className="min-w-0 break-all font-mono text-[11px] text-fg-faint">
+              {card.id}
+            </span>
+            <button
+              type="button"
+              aria-label="复制卡片 ID"
+              onClick={() => void copyPath("id", card.id)}
+              className="shrink-0 rounded px-1 text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
+            >
+              {copiedKey === "id" ? "已复制" : "复制"}
+            </button>
+          </div>
+        </header>
+
+        {(canOpenThread || canOpenOrigin || card.state === "awaiting_merge" || card.state === "merge_queued") && (
+          // 主操作条吸顶在正文之上：滚到时间线底部时，「合并」「打开会话」仍
+          // 在拇指够得着的地方，不必先滚回顶部。
+          <div className="shrink-0 border-b border-line px-4 py-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {canOpenThread && (
+                <button
+                  type="button"
+                  onClick={() => card.threadId && onOpenThread?.(card.threadId)}
+                  className={primaryButton}
+                >
+                  打开执行会话
+                </button>
+              )}
+              {canOpenOrigin && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    card.originThreadId && onOpenThread?.(card.originThreadId)
+                  }
+                  className={secondaryButton}
+                >
+                  打开来源讨论
+                </button>
+              )}
+              {card.state === "awaiting_merge" && (
+                <button
+                  type="button"
+                  disabled={pendingRequest}
+                  onClick={() => onMergeRequest(card.id)}
+                  className={primaryButton}
+                >
+                  {pendingRequest
+                    ? "提交中…"
+                    : mergeBusy
+                      ? "加入合并队列"
+                      : "合并"}
+                </button>
+              )}
+              {card.state === "merge_queued" && (
+                <button
+                  type="button"
+                  disabled={pendingCancel}
+                  onClick={() => onMergeCancel(card.id)}
+                  className={secondaryButton}
+                >
+                  {pendingCancel ? "取消中…" : "取消排队"}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3">
+          {hasExceptions && (
+            <section className="space-y-2">
+              {card.detail !== undefined && (
+                <div
+                  className={`whitespace-pre-wrap break-words rounded-md border px-3 py-2 text-xs text-fg ${
+                    card.state === "failed"
+                      ? "border-trace-danger/50"
+                      : "border-line"
+                  }`}
+                >
+                  {card.detail}
+                </div>
+              )}
+              {sessionDiagnostic !== null && (
+                <div className="space-y-1 rounded-md border border-line px-3 py-2">
+                  <p className="text-xs text-fg">{sessionDiagnostic}</p>
+                  <p className="text-[11px] text-fg-muted">
+                    {card.lastAliveAt !== undefined && (
+                      <>
+                        最近心跳 {formatRelativeTime(card.lastAliveAt)}（
+                        {formatLocalTime(card.lastAliveAt)}）
+                      </>
+                    )}
+                    {card.lastAliveAt !== undefined &&
+                      card.observedAt !== undefined &&
+                      " · "}
+                    {card.observedAt !== undefined && (
+                      <>
+                        最近观测 {formatRelativeTime(card.observedAt)}（
+                        {formatLocalTime(card.observedAt)}）
+                      </>
+                    )}
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
+
+          {hasBranches && (
+            <section className="space-y-1">
+              <h3 className="text-[11px] font-medium text-fg-muted">分支与关联</h3>
+              {card.source !== undefined && (
+                <p className="break-all font-mono text-[11px] text-fg-subtle">
+                  {card.source}
+                  {card.base !== undefined ? ` → ${card.base}` : ""}
+                </p>
+              )}
+              {card.source === undefined && card.base !== undefined && (
+                <p className="break-all font-mono text-[11px] text-fg-subtle">
+                  → {card.base}
+                </p>
+              )}
+              {card.originCard !== undefined && (
+                <p className="break-all text-[11px] text-fg-muted">
+                  关联实现卡{" "}
+                  <span className="font-mono text-fg-subtle">{card.originCard}</span>
+                </p>
+              )}
+            </section>
+          )}
+
+          {timeline.length > 0 && (
+            <section className="space-y-1">
+              <h3 className="text-[11px] font-medium text-fg-muted">时间线</h3>
+              {timeline.map((item) => (
+                <TimelineRow key={item.label} label={item.label} iso={item.iso} />
+              ))}
+            </section>
+          )}
+
+          {paths.length > 0 && (
+            <section className="space-y-1.5">
+              <h3 className="text-[11px] font-medium text-fg-muted">关联文件与目录</h3>
+              {paths.map((item) => (
+                <div key={item.key} className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[11px] text-fg-muted">{item.label}</p>
+                    <p className="break-all font-mono text-[11px] text-fg-subtle">
+                      {item.value}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={item.copyLabel}
+                    onClick={() => void copyPath(item.key, item.value)}
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
+                  >
+                    {copiedKey === item.key ? "已复制" : "复制"}
+                  </button>
+                </div>
+              ))}
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
