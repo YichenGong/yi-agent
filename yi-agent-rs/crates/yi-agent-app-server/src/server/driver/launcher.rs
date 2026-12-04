@@ -585,40 +585,26 @@ where
         let inject_lead_prompt =
             is_lead_target && crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate));
         // 冷启动需要的历史与关联根。热路径用不到,故先不读盘。
-        if let Some(session) = self.threads.get(thread_id) {
-            let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
-            // 与 `thread/resume` 同款:激活只在本 thread 首次起 driver 时做。
-            let activate = self.pending_activation.get(thread_id).cloned().flatten();
-            return match session.prompt_tx.try_send(TurnPrompt {
-                turn_id,
-                prompt: text.clone(),
-                activate,
-                attachments: Vec::new(),
-                image_blocks: Vec::new(),
-                image_refs: Vec::new(),
-                display_text: text,
-            }) {
-                Ok(()) => {
-                    // 热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
-                    if let Err(e) = session.store.mark_input(thread_id) {
-                        eprintln!(
-                            "[app-server] failed to record last_input_at for {thread_id}: {e}"
-                        );
-                    }
-                    Ok(thread_id.to_string())
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(anyhow::anyhow!(
-                    "目标会话消息队列已满，投递失败，请稍后重试。"
-                )),
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    // 组长投递沿用既有错误串(既有测试钉住了它);普通会话给出可读原因。
-                    if is_lead_target {
-                        Err(anyhow::anyhow!("lead driver is gone"))
-                    } else {
-                        Err(anyhow::anyhow!("目标会话的驱动器已退出，投递失败。"))
-                    }
-                }
-            };
+        if self.threads.contains_key(thread_id) {
+            if is_lead_target {
+                // `ask_lead` / 驱动投递给**组长**:维持既有排队与「无帧」契约。
+                return self.enqueue_prompt_untracked(thread_id, text);
+            }
+
+            // 普通会话热运行中：像用户插话一样并入当前轮，立刻广播
+            // `turn/interjectionQueued`（spec §3.2），背压由在途计数把关（§3.4）。
+            let active_turn_id = self
+                .threads
+                .get(thread_id)
+                .and_then(|s| s.active_turn_id.clone());
+            if let Some(turn_id) = active_turn_id {
+                return self.interject_hot_running(thread_id, turn_id, text).await;
+            }
+
+            // 普通会话热空闲：统一走 `prepare_turn_core` + 宣告开场三件套，与冷启动
+            // 对齐。旧实现无帧地 `prompt_tx.try_send`，桌面端要等落盘才看到这轮已被
+            // 开启（spec §3.1 要根治的既有缺口）。
+            return self.dispatch_prepared_turn(thread_id, text, true).await;
         }
 
         // 冷启动:该会话的 driver 不在本进程(进程重启,或它因 `prompt_rx` 关闭而
@@ -716,28 +702,168 @@ where
         }
 
         // 无帧地占好首个 turn,再自行投递 prompt——与 `launch_inner` 同一顺序。
-        let params = json!({
-            "threadId": thread_id,
-            "input": [{ "type": "text", "text": text }],
-        });
-        #[allow(unused_mut)]
-        let mut prepared =
-            prepare_turn_core(self.threads, self.pending_activation, self.uploads, &params)
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "could not prepare the first turn for {thread_id}: {}",
-                        turn_prepare_rpc_error(error).message
-                    )
-                })?;
         // 非组长的普通会话冷唤醒(例如 `lead_send_message`)需要把 `turn/started`、
         // `Running` 状态与首条用户气泡发到线上, 让桌面侧栏和打开的会话视图立刻看到
         // 正在运行的 `[来自项目组长]` 消息。组长冷投递(`is_lead_target == true`)
         // 维持「无帧」契约(由 `session_driver_tests` 钉住)。
-        let announced_normal = !is_lead_target;
-        if announced_normal {
+        self.dispatch_prepared_turn(thread_id, text, !is_lead_target)
+            .await
+    }
+
+    /// 组长目标 / `ask_lead` 驱动的热排队：`try_send` 进 `prompt_tx`，**不发任何帧**。
+    ///
+    /// 这与普通会话的热路径刻意不同：组长投递的既有契约是「排队、由组长自己开轮」，
+    /// 且 `session_driver_tests` 用「冷投递不发 `turn/started`」把这条钉住了。把它的
+    /// 行为保持逐字不变，是避免一次路由重构顺带改掉组长语义的关键。
+    fn enqueue_prompt_untracked(
+        &mut self,
+        thread_id: &str,
+        text: String,
+    ) -> anyhow::Result<String> {
+        let session = self
+            .threads
+            .get(thread_id)
+            .expect("caller checked the thread is resident");
+        let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+        // 与 `thread/resume` 同款:激活只在本 thread 首次起 driver 时做。
+        let activate = self.pending_activation.get(thread_id).cloned().flatten();
+        match session.prompt_tx.try_send(TurnPrompt {
+            turn_id,
+            prompt: text.clone(),
+            activate,
+            attachments: Vec::new(),
+            image_blocks: Vec::new(),
+            image_refs: Vec::new(),
+            display_text: text,
+        }) {
+            Ok(()) => {
+                // 热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
+                if let Err(e) = session.store.mark_input(thread_id) {
+                    eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
+                }
+                Ok(thread_id.to_string())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(anyhow::anyhow!(
+                "目标会话消息队列已满，投递失败，请稍后重试。"
+            )),
+            // 组长投递沿用既有错误串(既有测试钉住了它)。
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(anyhow::anyhow!("lead driver is gone"))
+            }
+        }
+    }
+
+    /// 普通会话**热运行中**：把消息作为 mid-turn 插话并入 `turn_id` 这一轮。
+    ///
+    /// 四步，缺一不可（spec §3.1 / §3.4）：
+    /// 1. 先在 `in_flight_interjections` 上 CAS 预占一个槽位——`try_send` 本身感知
+    ///    不到 core 的 `Inbox` 已满，只有这个计数器能同步拒绝；
+    /// 2. `interject_tx.try_send`；失败（`Full` / `Closed`）立刻归还槽位并报错；
+    /// 3. 广播 `turn/interjectionQueued`，让桌面端立刻渲染本地乐观气泡；
+    /// 4. `mark_input` 记排序键。
+    ///
+    /// driver 侧（Task 4）在插话被吸收 / 退回 / 本轮收尾时任一路径上归还 `-1`。
+    async fn interject_hot_running(
+        &mut self,
+        thread_id: &str,
+        turn_id: String,
+        text: String,
+    ) -> anyhow::Result<String> {
+        let (interject_tx, counter, store) = {
+            let session = self
+                .threads
+                .get(thread_id)
+                .expect("caller checked the thread is resident");
+            (
+                session.interject_tx.clone(),
+                Arc::clone(&session.in_flight_interjections),
+                Arc::clone(&session.store),
+            )
+        };
+        if !crate::session::try_reserve_in_flight(
+            &counter,
+            crate::session::INTERJECTION_IN_FLIGHT_CAP,
+        ) {
+            return Err(anyhow::anyhow!(
+                "目标会话消息队列已满，投递失败，请稍后重试。"
+            ));
+        }
+        let interjection_id = format!("interject-{turn_id}-{}", uuid::Uuid::new_v4());
+        let request = crate::session::InterjectionRequest {
+            turn_id: turn_id.clone(),
+            interjection_id: interjection_id.clone(),
+            text: text.clone(),
+            // 组长投递：未能并入当前轮时由 driver 降级为新开一轮，绝不退回输入框。
+            fallback_to_new_turn: true,
+            // 投递前已 +1，driver 在任一终结路径上必须 -1。
+            counted: true,
+        };
+        match interject_tx.try_send(request) {
+            Ok(()) => {
+                let _ = write_notification(
+                    self.hub,
+                    &Notification::InterjectionQueued {
+                        thread_id: thread_id.to_string(),
+                        turn_id,
+                        interjection_id,
+                        text,
+                    },
+                )
+                .await;
+                if let Err(e) = store.mark_input(thread_id) {
+                    eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
+                }
+                Ok(thread_id.to_string())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                crate::session::release_in_flight(&counter);
+                Err(anyhow::anyhow!(
+                    "目标会话消息队列已满，投递失败，请稍后重试。"
+                ))
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                crate::session::release_in_flight(&counter);
+                Err(anyhow::anyhow!("目标会话的驱动器已退出，投递失败。"))
+            }
+        }
+    }
+
+    /// 起一轮的「准备 + 宣告 + 投递」公共段：热空闲与冷启动共用，因此两者不会漂移。
+    ///
+    /// 顺序与 `start_turn_core` 一致：`prepare_turn_core` 占位 → `turn/started`
+    /// → `Running` → 开启项（`item/started` + `item/completed`）→ `try_send`。
+    /// `announce == false`（组长冷投递）时跳过所有帧，只占位投递，维持既有契约。
+    ///
+    /// 失败收口按**是否已宣告**分流：`turn/started` 之前失败只 `rollback_turn`；
+    /// 之后失败走 `fail_announced_turn`（补 `turn/completed(failed)` 再回滚），
+    /// 否则界面会永远停在「运行中」。
+    async fn dispatch_prepared_turn(
+        &mut self,
+        thread_id: &str,
+        text: String,
+        announce: bool,
+    ) -> anyhow::Result<String> {
+        #[allow(unused_mut)]
+        let mut prepared = prepare_turn_core(
+            self.threads,
+            self.pending_activation,
+            self.uploads,
+            &json!({
+                "threadId": thread_id,
+                "input": [{ "type": "text", "text": text }],
+            }),
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "could not prepare a turn for {thread_id}: {}",
+                turn_prepare_rpc_error(error).message
+            )
+        })?;
+
+        if announce {
             if let Err(error) = write_notification(
-                &hub,
+                self.hub,
                 &Notification::TurnStarted {
                     thread_id: prepared.thread_id.clone(),
                     turn_id: prepared.turn_id.clone(),
@@ -755,14 +881,14 @@ where
                 return Err(error);
             }
             let _ = update_status(
-                &hub,
+                self.hub,
                 &prepared.status_handle,
                 &prepared.thread_id,
                 ThreadStatus::Running,
             )
             .await;
             if let Err(error) = emit_item(
-                &hub,
+                self.hub,
                 &prepared.thread_id,
                 opening_user_item(
                     &prepared.turn_id,
@@ -784,16 +910,14 @@ where
                 return Err(error);
             }
         }
+
         #[cfg(test)]
         if let Some(hook) = self.before_prompt_send {
             hook(&mut prepared);
         }
-        // 投递一律 `try_send`:本函数跑在主循环的 `select!` 分支里,全局约束
-        // 要求绝不对 `prompt_tx` 做 `send().await`。冷启动这条路径上队列通常是
-        // 空的(`start_thread_core` 刚拉起 driver),但用 `try_send` 让约束在代码
-        // 层面成立,而不依赖「队列恰好空着」。失败文案按目标类型区分:组长冷启动
-        // 沿用既有契约(`lead driver is gone before its first prompt`,既有测试
-        // 钉住了它),普通会话给出可读原因。
+        // 投递一律 `try_send`:本函数跑在主循环的 `select!` 分支里,全局约束要求绝不
+        // 对 `prompt_tx` 做 `send().await`。失败文案保留组长冷启动的既有契约
+        // (`lead driver is gone before its first prompt`,既有测试钉住了它)。
         let prompt = TurnPrompt {
             turn_id: prepared.turn_id.clone(),
             prompt: prepared.prompt,
@@ -812,15 +936,15 @@ where
                         "目标会话消息队列已满，投递失败，请稍后重试。".to_string()
                     }
                     tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                        if is_lead_target {
-                            "lead driver is gone before its first prompt".to_string()
-                        } else {
+                        if announce {
                             "目标会话的驱动器已退出，投递失败。".to_string()
+                        } else {
+                            "lead driver is gone before its first prompt".to_string()
                         }
                     }
                 });
         if let Err(message) = send_result {
-            if announced_normal {
+            if announce {
                 fail_announced_turn(
                     self.threads,
                     self.hub,
@@ -840,7 +964,8 @@ where
             }
             return Err(anyhow::anyhow!(message));
         }
-        // 冷启动路径补记排序键, 与热路径 / `start_first_lead_turn` 保持一致。
+        // `prepare_turn_core` 已经把排序键记好了;这里对热空闲再补一次是无害的饱和
+        // 写,但对冷启动不是(它走同一段)。为与旧冷路径逐字一致,保留这次补写。
         if let Some(session) = self.threads.get(thread_id)
             && let Err(e) = session.store.mark_input(thread_id)
         {
