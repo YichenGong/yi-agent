@@ -177,4 +177,65 @@ describe("KanbanCardDrawer", () => {
     expect(writeText).toHaveBeenCalledWith("/repo/wt");
     await waitFor(() => expect(screen.getByText("已复制")).toBeTruthy());
   });
+  it("正在合并的卡不给任何合并动作，也不留空操作条", () => {
+    const onMergeCancel = vi.fn();
+    const onMergeRequest = vi.fn();
+
+    // payload 把 `merging` 与 `awaiting_merge` 同时给出：卡片本体与手机端都
+    // 先判 `merging` 就 return，抽屉必须同一条判据，否则会冒出一个卡片上
+    // 根本没有的「合并」按钮。
+    const [awaiting] = toCards({
+      cards: [
+        {
+          id: "c-merge",
+          title: "正在合并",
+          state: "awaiting_merge",
+          kind: "implementation",
+          merging: true,
+        },
+      ],
+    });
+    const { unmount } = render(
+      <KanbanCardDrawer
+        card={awaiting}
+        mergeBusy
+        onClose={vi.fn()}
+        onMergeRequest={onMergeRequest}
+        onMergeCancel={onMergeCancel}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "合并" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "加入合并队列" })).toBeNull();
+    unmount();
+
+    // 队列中的卡同时标了 `merging`：取消按钮同样不该出现，操作条也不该
+    // 留下一条只有边框、里面什么按钮都没有的空条。
+    const [queued] = toCards({
+      cards: [
+        {
+          id: "c-queued",
+          title: "排队中又在合并",
+          state: "merge_queued",
+          kind: "implementation",
+          merging: true,
+          merge_queue_position: 1,
+        },
+      ],
+    });
+    render(
+      <KanbanCardDrawer
+        card={queued}
+        mergeBusy
+        onClose={vi.fn()}
+        onMergeRequest={onMergeRequest}
+        onMergeCancel={onMergeCancel}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "取消排队" })).toBeNull();
+    // 操作条本身（px-4 py-2）不该只剩一条空边框；顶部 header 是 px-4 py-3，
+    // 必须用 py-2 精确区分，否则这条断言会误伤 header。
+    expect(
+      screen.getByRole("dialog").querySelector("div.py-2.border-b.border-line"),
+    ).toBeNull();
+  });
 });

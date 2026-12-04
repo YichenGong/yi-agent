@@ -164,6 +164,11 @@ export function KanbanCardDrawer({
   const pendingRequest = pendingAction === "request";
   const pendingCancel = pendingAction === "cancel";
   const canOpenThread = Boolean(card.threadId && onOpenThread);
+  // 合并中的卡不给任何合并动作——判据与 `KanbanCardItem` / `MobileKanbanView`
+  // 一致：先判 `merging`。否则 payload 万一同时给出 `merging` 与
+  // `awaiting_merge`，抽屉里会冒出一个卡片上没有的「合并」按钮。
+  const canMergeRequest = !card.merging && card.state === "awaiting_merge";
+  const canMergeCancel = !card.merging && card.state === "merge_queued";
   const canOpenOrigin = Boolean(
     card.originThreadId &&
       card.originThreadId !== card.threadId &&
@@ -270,7 +275,7 @@ export function KanbanCardDrawer({
           </div>
         </header>
 
-        {(canOpenThread || canOpenOrigin || card.state === "awaiting_merge" || card.state === "merge_queued") && (
+        {(canOpenThread || canOpenOrigin || canMergeRequest || canMergeCancel) && (
           // 主操作条吸顶在正文之上：滚到时间线底部时，「合并」「打开会话」仍
           // 在拇指够得着的地方，不必先滚回顶部。
           <div className="shrink-0 border-b border-line px-4 py-2">
@@ -295,7 +300,7 @@ export function KanbanCardDrawer({
                   打开来源讨论
                 </button>
               )}
-              {card.state === "awaiting_merge" && (
+              {canMergeRequest && (
                 <button
                   type="button"
                   disabled={pendingRequest}
@@ -309,7 +314,7 @@ export function KanbanCardDrawer({
                       : "合并"}
                 </button>
               )}
-              {card.state === "merge_queued" && !card.merging && (
+              {canMergeCancel && (
                 <button
                   type="button"
                   disabled={pendingCancel}
