@@ -74,7 +74,9 @@ export function RuntimeFieldControl({
   if (field.type === "select") {
     const isUnsetDraft = value === "";
     return (
-      <div className="relative w-full @lg:w-48">
+      // `@lg:w-64`（256px）是量出来的下限：首项「未设置（默认 工作区可写）」+ 右
+      // 侧 8px 箭头留白，`w-48`（192px）会把文案截在箭头后面。
+      <div className="relative w-full @lg:w-64">
         <select
           id={inputId}
           disabled={disabled}
