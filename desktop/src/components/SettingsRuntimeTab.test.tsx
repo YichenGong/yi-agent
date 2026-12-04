@@ -427,14 +427,14 @@ describe("SettingsRuntimeTab concurrency", () => {
     fireEvent.change(input, { target: { value: "201" } });
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
 
-    // 草稿必须已被确认清理：保存按钮回到禁用，且不再标「（未保存）」。
+    // 草稿必须已被确认清理：保存按钮回到禁用，且不再标「未保存」。
     await waitFor(() => {
       const btn = screen.getByRole("button", { name: /^保存$/ }) as HTMLButtonElement;
       expect(btn.disabled).toBe(true);
     });
     const saveBtn = screen.getByRole("button", { name: /^保存$/ }) as HTMLButtonElement;
     expect(saveBtn.disabled).toBe(true);
-    expect(screen.queryByText(/（未保存）/)).toBeNull();
+    expect(screen.queryByText("未保存")).toBeNull();
   });
 
   it("adopts a remote change for a field the user has not touched", async () => {
@@ -567,8 +567,9 @@ describe("SettingsRuntimeTab concurrency", () => {
       return { ok: true, live_apply_version: 1, changed_keys: ["startup.sandbox"] };
     });
     render(<SettingsRuntimeTab call={call} />);
-    const select = (await screen.findByLabelText("默认沙箱")) as HTMLSelectElement;
-    fireEvent.change(select, { target: { value: "workspace-write" } });
+    // 两项枚举现在是三段式分段控件（默认 / 只读 / 工作区可写），不再是原生
+    // <select>，故按 radio 交互；提交的仍是原始后端值。
+    fireEvent.click(await screen.findByRole("radio", { name: "工作区可写" }));
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
 
     await waitFor(() => expect(screen.getByText(/仅影响保存后新建会话/)).toBeTruthy());
@@ -622,5 +623,72 @@ describe("SettingsRuntimeTab concurrency", () => {
     invalidate!();
     await waitFor(() => expect(screen.getByText(/read failed/)).toBeTruthy());
     expect((screen.getByLabelText("最大轮次") as HTMLInputElement).value).toBe("777");
+  });
+});
+
+describe("SettingsRuntimeTab visual polish", () => {
+  it("shows customised count pill on group header only when fields are customised", async () => {
+    const fields = [
+      field({ key: "agent.max_turns", value: 300 }),
+      field({ key: "agent.max_direct_children", label: "直接子 agent 上限", value: null }),
+      field({ key: "compact.ratio", group: "compact", label: "压缩触发占比（%）", value: null }),
+    ];
+    render(<SettingsRuntimeTab call={callWith(fields)} />);
+
+    expect(await screen.findByText("已自定义 1 项")).toBeTruthy();
+    expect(screen.queryByText("已自定义 0 项")).toBeNull();
+  });
+
+  it("supports 3-state segmented control for binary select and shows pending count in footer", async () => {
+    const power = field({
+      key: "power.prevent_idle_sleep",
+      group: "power",
+      label: "干活期间防止休眠",
+      type: "select",
+      value: null,
+      default: "true",
+      options: ["true", "false"],
+      min: null,
+    });
+    const call = callWith([power]);
+    render(<SettingsRuntimeTab call={call} />);
+
+    const offBtn = await screen.findByRole("radio", { name: "关" });
+    fireEvent.click(offBtn);
+
+    expect(screen.getByText("未保存")).toBeTruthy();
+    expect(screen.getByText("已改动 1 项")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith("settings/write", {
+        patch: { "power.prevent_idle_sleep": "false" },
+      });
+    });
+  });
+
+  it("submits null when switching a customised binary select back to default segment", async () => {
+    const power = field({
+      key: "power.prevent_idle_sleep",
+      group: "power",
+      label: "干活期间防止休眠",
+      type: "select",
+      value: "false",
+      default: "true",
+      options: ["true", "false"],
+      min: null,
+    });
+    const call = callWith([power]);
+    render(<SettingsRuntimeTab call={call} />);
+
+    const defaultBtn = await screen.findByRole("radio", { name: "默认（开）" });
+    fireEvent.click(defaultBtn);
+    fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
+
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith("settings/write", {
+        patch: { "power.prevent_idle_sleep": null },
+      });
+    });
   });
 });
