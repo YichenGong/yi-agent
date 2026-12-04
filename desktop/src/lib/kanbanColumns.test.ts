@@ -6,7 +6,13 @@ import {
   COLUMN_TITLES,
   DONE_COLLAPSED_LIMIT,
   boardColumns,
+  cardPrimaryTimestamp,
   cardStatusLabel,
+  cardStatusMeta,
+  filterCards,
+  formatRelativeTime,
+  isCardAttention,
+  parseBoardMeta,
   parseMergeBlock,
   toCards,
   visibleDoneCards,
@@ -367,6 +373,7 @@ describe("cardStatusLabel", () => {
     title: "测试卡",
     state: "running",
     column: "doing",
+    kind: "implementation",
     stale: false,
     merging: false,
     ...overrides,
@@ -401,5 +408,125 @@ describe("cardStatusLabel", () => {
     expect(
       cardStatusLabel(cardOf({ state: "unknown_future_state", stale: true })),
     ).toBe("进行中 · 已失联");
+  });
+});
+
+describe("extended card fields & board meta", () => {
+  it("parses all backend card metadata fields with safe defaults", () => {
+    const cards = toCards({
+      cards: [
+        {
+          id: "c1",
+          title: "Merge feature",
+          state: "failed",
+          kind: "merge",
+          spec_path: "docs/spec.md",
+          plan_path: "docs/plan.md",
+          workdir: "/repo/.worktrees/kanban/c1",
+          thread_id: "t-exec",
+          origin_thread_id: "t-origin",
+          source: "kanban/feat",
+          base: "main",
+          origin_card: "c0",
+          detail: "merge conflict in App.tsx",
+          enqueued_at: "2026-12-04T09:00:00Z",
+          merge_queued_at: "2026-12-04T09:30:00Z",
+          terminal_at: "2026-12-04T10:00:00Z",
+          session_observation: "not_loaded",
+          observed_at: "2026-12-04T09:50:00Z",
+          last_alive_at: "2026-12-04T09:40:00Z",
+          stale: true,
+        },
+        { id: "c2", state: "queued" },
+      ],
+    });
+    expect(cards[0]).toMatchObject({
+      id: "c1",
+      kind: "merge",
+      specPath: "docs/spec.md",
+      planPath: "docs/plan.md",
+      workdir: "/repo/.worktrees/kanban/c1",
+      threadId: "t-exec",
+      originThreadId: "t-origin",
+      source: "kanban/feat",
+      base: "main",
+      originCard: "c0",
+      detail: "merge conflict in App.tsx",
+      mergeQueuedAt: "2026-12-04T09:30:00Z",
+      sessionObservation: "not_loaded",
+      observedAt: "2026-12-04T09:50:00Z",
+      lastAliveAt: "2026-12-04T09:40:00Z",
+    });
+    expect(cards[1].kind).toBe("implementation");
+    expect(cards[1].sessionObservation).toBeUndefined();
+  });
+
+  it("parses top-level launch_blocked, drain, and conflicts safely", () => {
+    expect(parseBoardMeta(null)).toEqual({ conflicts: [] });
+    expect(
+      parseBoardMeta({
+        launch_blocked: "missing skill: brainstorming",
+        drain: { state: "draining", phase: "waiting_idle" },
+        conflicts: [
+          { name: "brainstorming", paths: ["/a/SKILL.md", "/b/SKILL.md"] },
+          { name: "", paths: [] },
+        ],
+      }),
+    ).toEqual({
+      launchBlocked: "missing skill: brainstorming",
+      drain: { state: "draining", phase: "waiting_idle" },
+      conflicts: [{ name: "brainstorming", paths: ["/a/SKILL.md", "/b/SKILL.md"] }],
+    });
+  });
+
+  it("computes cardStatusMeta tone and needsAttention accurately", () => {
+    const cards = toCards({
+      cards: [
+        { id: "1", state: "done" },
+        { id: "2", state: "failed" },
+        { id: "3", state: "awaiting_merge" },
+        { id: "4", state: "running", stale: true },
+        { id: "5", state: "running", merging: true },
+        { id: "6", state: "cancelled" },
+      ],
+    });
+    expect(cardStatusMeta(cards[0])).toEqual({ label: "已完成", tone: "success", needsAttention: false });
+    expect(cardStatusMeta(cards[1])).toEqual({ label: "失败", tone: "danger", needsAttention: true });
+    expect(cardStatusMeta(cards[2])).toEqual({ label: "待合并", tone: "warning", needsAttention: true });
+    expect(cardStatusMeta(cards[3])).toEqual({ label: "执行中 · 已失联", tone: "warning", needsAttention: true });
+    expect(cardStatusMeta(cards[4])).toEqual({ label: "合并中", tone: "info", needsAttention: false });
+    expect(cardStatusMeta(cards[5])).toEqual({ label: "已取消", tone: "neutral", needsAttention: false });
+    expect(isCardAttention(cards[1])).toBe(true);
+    expect(isCardAttention(cards[0])).toBe(false);
+  });
+
+  it("filters cards by query and attention flag", () => {
+    const cards = toCards({
+      cards: [
+        { id: "a", title: "Fix login", state: "done" },
+        { id: "b", title: "Refactor cache", state: "failed", detail: "OOM in worker" },
+        { id: "c", title: "Add search", state: "awaiting_merge" },
+      ],
+    });
+    expect(filterCards(cards, "", false)).toHaveLength(3);
+    expect(filterCards(cards, "", true).map((c) => c.id)).toEqual(["b", "c"]);
+    expect(filterCards(cards, "oom", false).map((c) => c.id)).toEqual(["b"]);
+    expect(filterCards(cards, "待合并", true).map((c) => c.id)).toEqual(["c"]);
+  });
+
+  it("formats relative timestamps and picks primary timestamp by state", () => {
+    const now = Date.parse("2026-12-04T12:00:00Z");
+    expect(formatRelativeTime(undefined, now)).toBeNull();
+    expect(formatRelativeTime("invalid", now)).toBeNull();
+    expect(formatRelativeTime("2026-12-04T11:59:30Z", now)).toBe("刚刚");
+    expect(formatRelativeTime("2026-12-04T11:45:00Z", now)).toBe("15 分钟前");
+    expect(formatRelativeTime("2026-12-04T09:00:00Z", now)).toBe("3 小时前");
+    expect(formatRelativeTime("2026-12-01T12:00:00Z", now)).toBe("3 天前");
+    expect(formatRelativeTime("2026-10-01T12:00:00Z", now)).toBe("2026-10-01");
+
+    const [doneCard] = toCards({
+      cards: [{ id: "d", state: "done", enqueued_at: "2026-12-04T08:00:00Z", terminal_at: "2026-12-04T10:00:00Z" }],
+    });
+    expect(cardPrimaryTimestamp(doneCard)).toBe("2026-12-04T10:00:00Z");
   });
 });
