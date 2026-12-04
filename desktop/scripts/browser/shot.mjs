@@ -23,6 +23,7 @@ const PAGES = {
   "stream-live": "/scripts/browser/stream-live.html",
   "subagent-trace": "/scripts/browser/subagent-trace.html",
   "session-completeness": "/scripts/browser/session-completeness.html",
+  "runtime-settings": "/scripts/browser/runtime-settings.html",
   "process-panel": "/scripts/browser/process-panel.html",
   "compact-card": "/scripts/browser/compact-card.html",
   "island": "/scripts/browser/island.html",
