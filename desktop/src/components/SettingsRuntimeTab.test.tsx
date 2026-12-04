@@ -201,6 +201,9 @@ describe("runtime settings labels", () => {
     expect(labelFor("tui.notification_method", "bel")).toBe("响铃");
     expect(labelFor("tui.terminal_title", "false")).toBe("关");
     expect(labelFor("tui.terminal_title", "true")).toBe("开");
+    // 二值枚举的分段器只用短标签，太长会把三段挤到换行。
+    expect(labelFor("tui.notification_condition", "unfocused")).toBe("仅失焦");
+    expect(labelFor("tui.notification_condition", "always")).toBe("总是");
     // 后端将来加选项时，前端不该留空或抛错。
     expect(labelFor("startup.sandbox", "some-future-mode")).toBe("some-future-mode");
     // 没有映射表的字段（数字）原样返回。

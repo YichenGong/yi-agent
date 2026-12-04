@@ -168,7 +168,7 @@
 ### 运行参数页 UI/UX 精修（spec 2026-12-04-runtime-settings-uiux-design）
 
 - [x] 拆出 `RuntimeFieldControl` / `RuntimeFieldRow` — `desktop/src/components/RuntimeFieldControl.tsx`（`isBinarySelectField` / `isFullWidthField` 判定 + 三段式分段器 / 精修 `<select>` / `<input>` / 通栏 `<textarea>`）、`desktop/src/components/RuntimeFieldRow.tsx`（左栏标题 + `默认 …` / `已设为 …` / `未保存` / 宿主覆盖·环境变量徽章 + `恢复默认`（仅已设置时渲染）+ 说明，右栏或通栏控件）。**三态语义不变**：`value === null` 仍为未设置，绝不归一为默认值。
-- [x] `desktop/src/components/SettingsRuntimeTab.tsx` 渲染层重构 — 顶部三类提示条统一为 `rounded-lg` 语义 token 消息卡（`text-trace-warning` / `bg-trace-success`）、分组卡片加 `已自定义 N 项` 计数胶囊与 `bg-surface/40` 层次、底部粘性栏左路径右「已改动 N 项 / 撤销改动 / 保存」。RPС / 并发 / 草稿状态机与既有导出全部未动。
+- [x] `desktop/src/components/SettingsRuntimeTab.tsx` 渲染层重构 — 顶部三类提示条统一为 `rounded-lg` 语义 token 消息卡（`text-trace-warning` / `bg-trace-success`）、分组卡片加 `已自定义 N 项` 计数胶囊与 `bg-surface/40` 层次、底部粘性栏左路径右「已改动 N 项 / 撤销改动 / 保存」。RPC / 并发 / 草稿状态机与既有导出全部未动。
 - [x] 浏览器 fixture 与双主题截图验收 — `desktop/scripts/browser/runtime-settings.html` + `runtime-settings.tsx`（5 组 16 字段混合状态）、`shot.mjs` 注册 `runtime-settings`；暗/亮 760x900 与暗 390x844 三张 `--full-page` 截图目视核对（卡片层次、右栏对齐、通栏提示词、窄屏无横向溢出）。
 - 判据：`cd desktop && npm run shot:check && npx tsc --noEmit && npx vitest run && npm run build` → 206 files / 3413 tests 通过、构建 EXIT=0；`shot:check` ALL PASS。
 - 已知非阻断：`--full-page` 截图里 `sticky` 底栏绘在页面中部（截图产物特性，真实滚动视口下贴底）。
