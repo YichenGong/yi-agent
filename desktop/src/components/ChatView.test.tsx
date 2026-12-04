@@ -477,6 +477,35 @@ describe("ChatView reasoning", () => {
     expect(screen.getByText("真实摘要")).toBeTruthy();
     expect(screen.queryByText("已推理（无明文）")).toBeNull();
   });
+
+  it("passes streaming=true only to the active tail reasoning block and collapses marquee when settled", () => {
+    const oldBlock = { type: "reasoning", id: "r0", text: "历史思考内容。" };
+    const activeBlock = { type: "reasoning", id: "r1", text: "正在高速推理这段逻辑。" };
+    const { rerender } = render(
+      <ChatView
+        items={[oldBlock, activeBlock] as unknown as (Item | NoticeItem)[]}
+        activeReasoningId="r1"
+      />,
+    );
+    const blocks = screen.getAllByTestId("reasoning-block");
+    expect(blocks).toHaveLength(2);
+    // 历史块不显示走马灯
+    expect(blocks[0].querySelector("[data-reasoning-marquee]")).toBeNull();
+    // 尾部活跃块显示走马灯
+    expect(blocks[1].querySelector("[data-reasoning-marquee]")?.textContent).toContain(
+      "正在高速推理这段逻辑。",
+    );
+
+    // 思考结束后（activeReasoningId 变为 null）即使文本没变，尾部块也立刻收拢
+    rerender(
+      <ChatView
+        items={[oldBlock, activeBlock] as unknown as (Item | NoticeItem)[]}
+        activeReasoningId={null}
+      />,
+    );
+    const settledBlocks = screen.getAllByTestId("reasoning-block");
+    expect(settledBlocks[1].querySelector("[data-reasoning-marquee]")).toBeNull();
+  });
 });
 
 describe("ChatView server notices", () => {
