@@ -46,12 +46,15 @@ function start(command, args) {
   return child;
 }
 
-/** One line of a text row, resolved by the browser — the value `1lh` must equal. */
+/** Sub-pixel slack for the box measurements: fractional layout, not a real gap. */
 const TOLERANCE = 0.5;
 
 try {
+  // `--strictPort`: if something already holds the port, fail loudly instead of
+  // silently testing another checkout's modules (a stale Vite would answer
+  // `ready()` and the whole run would be a false pass).
   start(process.execPath, [resolve(root, "node_modules/vite/bin/vite.js"),
-    "--port", String(port), "--host", "127.0.0.1"]);
+    "--port", String(port), "--strictPort", "--host", "127.0.0.1"]);
   const pageUrl = `http://127.0.0.1:${port}/scripts/browser/reasoning-marquee.html`;
   await ready(pageUrl);
   start(chrome, ["--headless=new", "--no-first-run", "--no-default-browser-check",
@@ -178,6 +181,11 @@ try {
   ws?.close();
   for (const child of children) child.kill("SIGTERM");
   await Promise.all(children.map((child) => child.exitCode !== null || child.signalCode !== null
-    ? Promise.resolve() : new Promise((resolveExit) => child.once("exit", resolveExit))));
+    ? Promise.resolve()
+    : new Promise((resolveExit) => {
+      // A wedged Chrome would otherwise hang teardown forever; escalate once.
+      const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+      child.once("exit", () => { clearTimeout(timer); resolveExit(); });
+    })));
   await rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
 }
