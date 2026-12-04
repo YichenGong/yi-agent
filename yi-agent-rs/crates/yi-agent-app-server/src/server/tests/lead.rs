@@ -2362,11 +2362,9 @@ async fn lead_send_message_hot_idle_announces_turn_and_opening_user_item() {
 /// 立刻广播 `turn/interjectionQueued`（并入**当前这一轮**，不开新轮），并像用户
 /// 插话一样在同一轮内被模型吸收。
 ///
-/// 本用例需要 `run_thread_driver` 侧的插话收口（计数归还 + 本轮内折叠），由
-/// 计划 Task 4 落地；Task 3 先把它按最终形态写好并 `#[ignore]`，Task 4 移除
-/// ignore 即成为回归护栏。
+/// 本用例需要 `run_thread_driver` 侧的插话收口（计数归还 + 本轮内折叠），
+/// 由计划 Task 4 落地；它是「热运行中确实被同一轮吸收」的回归护栏。
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "closed by Task 4: consumes the interjection inside run_thread_driver"]
 async fn lead_send_message_hot_running_interjects_and_broadcasts_queued() {
     const MESSAGE: &str = "运行中补一条";
     const PREFIXED: &str = "[来自项目组长] 运行中补一条";
@@ -3276,4 +3274,313 @@ async fn lead_create_thread_routes_by_role_and_falls_back_to_lead_skipping_subag
     );
 
     h.shutdown().await;
+}
+
+// ===================== Task 4: 竞态降级 + 计数精确归还 =====================
+//
+// 这两条用例**不经过主循环**去断言「新开一轮」——主循环的 `FallbackPrompt`
+// → `deliver_prompt_to_thread` 合并路径由热空闲用例与 launcher 的既有覆盖
+// 保障。这里要钉的是 driver 侧的契约：消息没被消费时不能静默丢失，必须以
+// `TurnEvent::FallbackPrompt` 交出，并且 `in_flight_interjections` 一定归零。
+// 直接驱动 `run_thread_driver` 是唯一能精确观察计数器的方式（主循环的
+// `threads` 表是局部量，测试拿不到）。
+
+/// 第一轮阻塞在 `call_stream` 中（可被 `turn/interrupt` 取消），第二轮立即
+/// 返回。用来复现「组长插话投递后、被消费前，本轮恰被取消」的竞态。
+struct CancelFirstTurnProvider {
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for CancelFirstTurnProvider {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
+        // 标题请求不是对话轮，不参与编号，否则首轮会错位。
+        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
+            return Ok(futures::stream::iter(vec![
+                E::TextDelta("t".into()),
+                E::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ])
+            .boxed());
+        }
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // 第一轮：停在这里直到被放行或被取消（`select!` 的另一臂是 cancel）。
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(futures::stream::iter(vec![
+            E::TextDelta("ok".into()),
+            E::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ])
+        .boxed())
+    }
+}
+
+fn cancel_first_turn_factory(
+    provider: Arc<CancelFirstTurnProvider>,
+) -> impl Fn(
+    Option<yi_agent_core::Session>,
+    &std::path::Path,
+    crate::thread_store::ThreadMode,
+) -> anyhow::Result<BuiltAgent>
++ Send
++ Sync
++ 'static {
+    let provider: Arc<dyn yi_agent_core::Provider> = provider;
+    move |session, cwd, mode| {
+        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode)
+    }
+}
+
+/// 一个用于 driver 级用例的线程装配结果：driver 句柄 + 投递端 + 计数器。
+struct RaceDriver {
+    prompt_tx: tokio::sync::mpsc::Sender<TurnPrompt>,
+    interrupt_tx: tokio::sync::mpsc::Sender<String>,
+    interject_tx: tokio::sync::mpsc::Sender<InterjectionRequest>,
+    in_flight: Arc<AtomicUsize>,
+    turn_rx: tokio::sync::mpsc::Receiver<TurnEvent>,
+    client_r: BufReader<tokio::io::DuplexStream>,
+    handle: tokio::task::JoinHandle<()>,
+    _store_dir: tempfile::TempDir,
+}
+
+fn spawn_race_driver<F>(build: F) -> RaceDriver
+where
+    F: Fn(
+            Option<yi_agent_core::Session>,
+            &std::path::Path,
+            crate::thread_store::ThreadMode,
+        ) -> anyhow::Result<BuiltAgent>
+        + Send
+        + Sync
+        + 'static,
+{
+    let (prompt_tx, prompt_rx) = tokio::sync::mpsc::channel::<TurnPrompt>(8);
+    let (interrupt_tx, interrupt_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (interject_tx, interject_rx) = tokio::sync::mpsc::channel::<InterjectionRequest>(16);
+    let (turn_tx, turn_rx) = tokio::sync::mpsc::channel::<TurnEvent>(8);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let (hub, client) = test_hub(server_w);
+
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(crate::thread_store::ThreadStore::new(store_dir.path()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let (_session_tx, session_rx) = tokio::sync::mpsc::channel::<SessionCommand>(8);
+    let built = build(
+        None,
+        std::path::Path::new("/tmp"),
+        crate::thread_store::ThreadMode::Normal,
+    )
+    .unwrap();
+    let handle = tokio::spawn(run_thread_driver(
+        "thread-race".into(),
+        built.agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        Arc::clone(&in_flight),
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(60),
+        Arc::new(AtomicU64::new(1)),
+        None,
+        store,
+        ThreadSession::new_status(),
+        built.provider,
+        built.config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        std::env::temp_dir(),
+        None,
+        None,
+        crate::session::empty_context_inspector(),
+    ));
+
+    RaceDriver {
+        prompt_tx,
+        interrupt_tx,
+        interject_tx,
+        in_flight,
+        turn_rx,
+        client_r: BufReader::new(client_r),
+        handle,
+        _store_dir: store_dir,
+    }
+}
+
+fn race_turn_prompt(turn_id: &str) -> TurnPrompt {
+    TurnPrompt {
+        turn_id: turn_id.into(),
+        prompt: "work".into(),
+        activate: None,
+        attachments: Vec::new(),
+        image_blocks: Vec::new(),
+        image_refs: Vec::new(),
+        display_text: "work".into(),
+    }
+}
+
+/// 读到本轮的 `turn/completed`，返回其 status。
+async fn race_read_completed(client_r: &mut BufReader<tokio::io::DuplexStream>) -> String {
+    for _ in 0..200 {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(EVENT_WAIT, client_r.read_line(&mut buf))
+            .await
+            .expect("timed out waiting for a driver frame")
+            .unwrap();
+        if n == 0 {
+            panic!("driver closed the writer before turn/completed");
+        }
+        let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+        if v.get("method").and_then(|m| m.as_str()) == Some("turn/completed") {
+            return v["params"]["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+        }
+    }
+    panic!("the driver never emitted turn/completed");
+}
+
+/// 竞态点 B/C：一轮运行中投递的组长插话，在被消费前本轮被取消——driver 必须
+/// 以 `TurnEvent::FallbackPrompt` 把文本交回（而不是静默丢弃或退回草稿框），
+/// 并归还计数。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_send_message_interjection_falls_back_to_new_turn_on_cancel() {
+    let provider = Arc::new(CancelFirstTurnProvider {
+        calls: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let mut d = spawn_race_driver(cancel_first_turn_factory(Arc::clone(&provider)));
+
+    // 第一轮开跑，等它进入 provider（此时 driver 内层 `select!` 已就绪接收插话）。
+    d.prompt_tx.send(race_turn_prompt("turn-1")).await.unwrap();
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the first turn must reach the provider");
+
+    // 组长投递：计数先 +1（模拟 launcher 的预占），再投一条受计数、要求降级的插话。
+    assert!(crate::session::try_reserve_in_flight(
+        &d.in_flight,
+        crate::session::INTERJECTION_IN_FLIGHT_CAP
+    ));
+    d.interject_tx
+        .send(InterjectionRequest {
+            turn_id: "turn-1".into(),
+            interjection_id: "lead-ij-1".into(),
+            text: "[来自项目组长] 别停".into(),
+            fallback_to_new_turn: true,
+            counted: true,
+        })
+        .await
+        .unwrap();
+
+    // 让 driver 先吸收这条插话进 inbox，再取消本轮，确保是「已收下但未消费」。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    d.interrupt_tx.try_send("turn-1".into()).unwrap();
+
+    let status = race_read_completed(&mut d.client_r).await;
+    assert_eq!(status, "interrupted", "the first turn must be cancelled");
+
+    // 取消后：driver 必须发 FallbackPrompt（不是 Finished 之外的静默丢帧）。
+    let mut fallback = None;
+    for _ in 0..20 {
+        match tokio::time::timeout(EVENT_WAIT, d.turn_rx.recv()).await {
+            Ok(Some(TurnEvent::FallbackPrompt { thread_id, text })) => {
+                fallback = Some((thread_id, text));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let (thread_id, text) =
+        fallback.expect("an unconsumed lead interjection must become a FallbackPrompt");
+    assert_eq!(thread_id, "thread-race");
+    assert_eq!(text, "[来自项目组长] 别停");
+
+    assert_eq!(
+        d.in_flight.load(Ordering::SeqCst),
+        0,
+        "the in-flight counter must be returned once the interjection falls back"
+    );
+
+    drop(d.prompt_tx);
+    drop(d.interrupt_tx);
+    drop(d.interject_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, d.handle).await;
+}
+
+/// 竞态点 A：投递瞬间原轮刚好结束、driver 已回到空闲 `select!`。此时到达的
+/// 组长插话必须降级为新开一轮（`TurnEvent::FallbackPrompt`），且计数归零、
+/// 绝不发 `turn/interjectionsReturned`。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_send_message_interjection_falls_back_when_arriving_at_idle_boundary() {
+    let provider = Arc::new(CancelFirstTurnProvider {
+        calls: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let mut d = spawn_race_driver(cancel_first_turn_factory(Arc::clone(&provider)));
+
+    // 不启动任何一轮：driver 停在空闲 `select!`。直接投一条「指向已消失 turn」
+    // 的受计数降级插话，模拟 TOCTOU 竞态。
+    assert!(crate::session::try_reserve_in_flight(
+        &d.in_flight,
+        crate::session::INTERJECTION_IN_FLIGHT_CAP
+    ));
+    d.interject_tx
+        .send(InterjectionRequest {
+            turn_id: "stale-turn".into(),
+            interjection_id: "lead-ij-idle".into(),
+            text: "[来自项目组长] 空闲到达".into(),
+            fallback_to_new_turn: true,
+            counted: true,
+        })
+        .await
+        .unwrap();
+
+    let fallback = tokio::time::timeout(EVENT_WAIT, d.turn_rx.recv())
+        .await
+        .expect("the idle driver must answer with a TurnEvent")
+        .expect("the driver must stay alive");
+    match fallback {
+        TurnEvent::FallbackPrompt { thread_id, text } => {
+            assert_eq!(thread_id, "thread-race");
+            assert_eq!(text, "[来自项目组长] 空闲到达");
+        }
+        TurnEvent::Finished { thread_id, turn_id } => panic!(
+            "an idle-boundary lead interjection must fall back, got Finished {{ {thread_id}, {turn_id} }}"
+        ),
+    }
+
+    assert_eq!(
+        d.in_flight.load(Ordering::SeqCst),
+        0,
+        "the idle-release path must return the reserved slot"
+    );
+
+    drop(d.prompt_tx);
+    drop(d.interrupt_tx);
+    drop(d.interject_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, d.handle).await;
 }

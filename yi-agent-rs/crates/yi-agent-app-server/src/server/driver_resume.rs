@@ -419,6 +419,7 @@ where
             prompt_rx,
             interrupt_rx,
             interject_rx,
+            Arc::clone(&in_flight_interjections),
             session_rx,
             driver_hub,
             driver_client,

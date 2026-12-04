@@ -903,11 +903,73 @@ where
                 }
             }
             ev = turn_rx.recv() => {
-                if let Some(TurnEvent::Finished { thread_id, turn_id }) = ev {
-                    // `complete_session_turn_async` 而不是只清占位：发 `finished_event`
-                    // 的站点里有一半是 driver 中途放弃本轮（写帧失败/断连/清理失败），
-                    // 它们不经过 `persist_and_finish_turn`，状态不会被置回 Idle。
-                    complete_session_turn_async(&mut threads, &hub, &thread_id, &turn_id).await;
+                match ev {
+                    Some(TurnEvent::Finished { thread_id, turn_id }) => {
+                        // `complete_session_turn_async` 而不是只清占位：发 `finished_event`
+                        // 的站点里有一半是 driver 中途放弃本轮（写帧失败/断连/清理失败），
+                        // 它们不经过 `persist_and_finish_turn`，状态不会被置回 Idle。
+                        complete_session_turn_async(&mut threads, &hub, &thread_id, &turn_id).await;
+                    }
+                    Some(TurnEvent::FallbackPrompt { thread_id, text }) => {
+                        // driver 本轮未能消费的组长插话：本轮已 `Finished`（同一 FIFO
+                        // 通道先发），此刻会话应已回到 Idle。按热空闲路径自动新开一轮，
+                        // 让这条消息不会被静默丢弃（spec §3.3 竞态点 B/C 的最终兜底）。
+                        // 失败只记日志：一条投递落空不该拖垮主循环。
+                        //
+                        // cwd 取自会话自身（`ThreadSession.cwd`），而不是主循环的某个
+                        // 全局路径——会话可能仍加载着、也可能已被拆掉，但 `cwd` 是会话
+                        // 属性；拿不到就如实记日志，不猜一个目录去起轮。
+                        let Some(cwd) = threads
+                            .get(&thread_id)
+                            .map(|s| std::path::PathBuf::from(&s.cwd))
+                        else {
+                            eprintln!(
+                                "[app-server] fallback prompt dropped: thread {thread_id} is no longer loaded"
+                            );
+                            continue;
+                        };
+                        let mut launcher = ServeLauncher {
+                            threads: &mut threads,
+                            pending_activation: &mut pending_activation,
+                            process_watches: &mut process_watches,
+                            children_watches: &mut children_watches,
+                            uploads: &mut uploads,
+                            runtimes: &runtimes,
+                            thread_roots: &thread_roots,
+                            models_path: &models_path,
+                            live_settings: live_settings.as_ref(),
+                            lead_gate: &lead_gate,
+                            cfg: &cfg,
+                            hub: &hub,
+                            turn_tx: &turn_tx,
+                            pending: &pending,
+                            permission_timeout,
+                            perm_seq: &perm_seq,
+                            theme: &theme,
+                            git_diff: &git_diff_handle,
+                            workspaces: &workspaces,
+                            live_side_parents: Some(&live_parents),
+                            live_sessions: Some(&live_sessions),
+                            build_agent: &build_agent,
+                            lead_inbox: &lead_inbox,
+                            lead_action_inbox: &lead_action_inbox,
+                            // 本动作是「把已投递的消息补开一轮」而非组长唤醒：
+                            // 目标由事件给定，不需要解析，也不需要落盘组长 meta。
+                            lead_target: None,
+                            driver_gate: None,
+                            #[cfg(test)]
+                            before_prompt_send: None,
+                        };
+                        if let Err(error) = launcher
+                            .deliver_prompt_to_thread(&build_agent, &cwd, &thread_id, false, text)
+                            .await
+                        {
+                            eprintln!(
+                                "[app-server] fallback prompt delivery failed for {thread_id}: {error}"
+                            );
+                        }
+                    }
+                    None => {}
                 }
             }
             // 旁支任务只在该集合被 poll 时推进(它持有 spawn 出去的 future)。
