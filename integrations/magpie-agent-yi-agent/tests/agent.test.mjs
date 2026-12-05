@@ -28,17 +28,20 @@ test("agent export carries the icon Magpie's Agents page draws", () => {
   // Magpie renders the Agents row from `agent.icon` (agentplug Desc.Icon); it
   // does not fall back to package.json's `magpie.icon`, which only feeds the
   // Installed list. Without this field the row shows the generic placeholder.
+  const expectedUrl =
+    "https://raw.githubusercontent.com/YichenGong/yi-agent/main/integrations/magpie-agent-yi-agent/icon.png";
   assert.equal(typeof agent.icon, "string");
-  assert.match(agent.icon, /^data:image\/png;base64,/);
+  assert.equal(agent.icon, expectedUrl);
 
   // Same picture as the one the Installed list uses, so both rows match.
+  const pluginDir = join(dirname(fileURLToPath(import.meta.url)), "..");
   const pkg = JSON.parse(
-    readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"),
+    readFileSync(join(pluginDir, "package.json"), "utf8"),
   );
   assert.equal(agent.icon, pkg.magpie.icon);
 
-  // Decodes to a real PNG (signature + IHDR), not a truncated string.
-  const png = Buffer.from(agent.icon.split(",")[1], "base64");
+  // The referenced icon.png in this directory is a real PNG (signature + IHDR).
+  const png = readFileSync(join(pluginDir, "icon.png"));
   assert.deepEqual(png.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   assert.equal(png.subarray(12, 16).toString("latin1"), "IHDR");
 });
