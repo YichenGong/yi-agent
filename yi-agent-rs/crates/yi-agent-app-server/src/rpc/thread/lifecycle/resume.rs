@@ -450,6 +450,8 @@ pub(crate) async fn handle(
                 ),
             ));
 
+            let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
             state.threads.insert(
                 thread_id.clone(),
                 ThreadSession {
@@ -462,6 +464,7 @@ pub(crate) async fn handle(
                     prompt_tx,
                     interrupt_tx,
                     interject_tx,
+                    in_flight_interjections: Arc::clone(&in_flight_interjections),
                     session_tx,
                     store: Arc::clone(&thread_store),
                     status: Arc::clone(&store_status),
@@ -526,6 +529,7 @@ pub(crate) async fn handle(
                 prompt_rx,
                 interrupt_rx,
                 interject_rx,
+                Arc::clone(&in_flight_interjections),
                 session_rx,
                 driver_hub,
                 driver_client,

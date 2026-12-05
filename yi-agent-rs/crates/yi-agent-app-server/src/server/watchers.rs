@@ -371,6 +371,7 @@ mod tests {
             prompt_tx,
             interrupt_tx,
             interject_tx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_tx,
             store: Arc::new(crate::thread_store::ThreadStore::new(dir)),
             status: Arc::new(StdMutex::new(crate::protocol::ThreadStatus::Idle)),

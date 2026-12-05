@@ -92,7 +92,14 @@
 - 入参：`{ thread_id: string, message: string }`（`message` trim 后非空）。
 - 走 `LeadActionInbox`，经 `validate_lead_target_thread` 校验归属后检查熔断计数。
 - 消息格式：投递给普通会话的 prompt 统一附加来源前缀 `[来自项目组长] {message}`（`display_text` 同步保留该前缀，用户在普通会话转录中可清晰识别是组长发来的消息）。
-- **热会话路径**：对 `session.prompt_tx` 使用非阻塞 `try_send`。若目标空闲，立即启动新一轮；若目标正在运行，排在当前轮之后自然承接，不打断正在执行的工具调用。队列满（容量 8）时立即返回明确错误，绝不在主循环 `select!` 分支中 `send().await`。
+- **热会话路径**：按目标会话此刻是否在跑分四象限（`deliver_prompt_to_thread` 的 `launcher.rs::interject_hot_running` / `dispatch_prepared_turn`）。
+  - 目标**空闲**（`active_turn_id == None`）：走与冷启动同一份「宣告三件套」helper（`prepare_turn_core` 占位 → 广播 `turn/started` + `thread/status/updated(running)` + 开场 `userMessage` item → 入 `prompt_tx`），当场开新一轮。热空闲与冷启动共用一份实现，避免两条路径漂移。
+  - 目标**正在运行**：改为**像用户插话一样并入当前轮**（mid-turn interjection）——这是相对旧版「排在当前轮之后自然承接」的语义变更。投递前先对会话的在途插话计数器 `in_flight_interjections`（`Arc<AtomicUsize>`，`session.rs::INTERJECTION_IN_FLIGHT_CAP = 16`）CAS 预占一个名额，再 `interject_tx.try_send(InterjectionRequest { fallback_to_new_turn: true, counted: true, .. })`；成功后立即向订阅端广播 `Notification::InterjectionQueued { thread_id, turn_id, interjection_id, text }`（`protocol.rs`），让用户当场看到自己这条消息。main 循环 `select!` 内**绝不** `send().await`。
+  - 竞态兜底：若消息到达时本轮已收尾/被取消，driver 不静默丢弃，而是在 `Finished` 之后发 `TurnEvent::FallbackPrompt`，由主循环按热空闲路径**自动新开一轮**（`turn_driver.rs` 的空闲分支与竞态点 B/C 收口，`transport/mod.rs` 处理该事件）。
+  - 背压：预占名额达到 `INTERJECTION_IN_FLIGHT_CAP`（16，与 `core::Inbox::CAPACITY` 对齐）时立即返回明确错误；`try_send` 失败（`Full`/`Closed`）会回滚名额并返回对应错误。绝不在主循环 `select!` 分支中 `send().await`。
+  - 计数器精确归还：每条受计数请求在**任一**终结路径（进入 `inbox` 后被消耗、本轮提前结束被退回、未命中当前轮、空闲期到达、流异常提前终止）恰好归还一次；`turn_driver.rs::CountedInFlight` 的 `Drop` 兜住内层早退，`remove` 门控保证幂等不重复归还。
+- **用户手动 `turn/interject` 不受影响**：其请求 `fallback_to_new_turn = false, counted = false`，仍走原有「未并入即退回 `turn/interjectionsReturned`」语义，与组长投递互不干扰。
+- **`ask_lead` 保持排队语义**（`is_lead_target == true` 分支）：组长自身作为目标时仍是帧内无回显的非阻塞 `try_send`，不做 mid-turn 折叠、不发 `InterjectionQueued`。
 - **冷会话路径**：复用 `deliver_to_lead` 的冷启动 helper（`build_agent` → 从 `ThreadStore` 加载历史 → `replace_messages` + 恢复 token 用量 → `apply_session` → `start_thread_core` → `prepare_turn_core` → 投递），确保冷会话带完整上下文唤醒，不失忆。
 - 投递成功后调用 `session.store.mark_input(&thread_id)` 更新排序时间，并递增自动交互计数。
 

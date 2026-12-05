@@ -2149,12 +2149,22 @@ async fn lead_send_message_delivers_to_hot_thread() {
     h.shutdown().await;
 }
 
-/// Task 8：队列满时明确报错，绝不静默丢弃，也不增加熔断计数。
+/// Task 8 / spec §3.4：运行中连发超过 `INTERJECTION_IN_FLIGHT_CAP` 条时明确报错，
+/// 绝不静默丢弃，且**失败的投递不增加熔断计数**。
+///
+/// 容量从 8 改为 16：热运行中的 `lead_send_message` 不再走 `prompt_tx`（容量 8），
+/// 而是像用户插话一样进 `interject_tx`，其上限对齐 `core::Inbox::CAPACITY = 16`。
+///
+/// 「不增熔断计数」用**熔断上限设成 17** 来钉：16 次成功把计数推到 16，第 17 次
+/// 撞队列上限（16，留一格给熔断检查通过）。若这次失败被误记了一次，计数就成了
+/// 17 ≥ 上限 17，于是第 18 次会先被熔断拦下、报「连续自动交互上限」；反之它仍是
+/// 队列已满。两条错误串截然不同，断言因此不会靠巧合变绿。
 #[tokio::test(flavor = "multi_thread")]
 async fn lead_send_message_returns_error_when_queue_full() {
+    const CAP: usize = crate::session::INTERJECTION_IN_FLIGHT_CAP;
     let dir = tempfile::TempDir::new().unwrap();
-    // 让目标会话的一轮卡在 provider 里（driver 不读 prompt_rx），随后用
-    // `lead_send_message` 填满容量 8 的队列；第 9 次必须明确报「队列已满」。
+    // 让目标会话的一轮卡在 provider 里（driver 不读 prompt_rx / interject_rx），
+    // 随后用 `lead_send_message` 填满在途上限；下一条必须明确报「队列已满」。
     let provider = Arc::new(GatedToolProvider {
         conversation_calls: std::sync::atomic::AtomicUsize::new(0),
         entered: Arc::new(tokio::sync::Notify::new()),
@@ -2184,12 +2194,18 @@ async fn lead_send_message_returns_error_when_queue_full() {
         serde_json::json!({"threadId": tid, "input": [{"type": "text", "text": "hang"}]}),
     )
     .await;
-    // 等第一轮真的进入 provider（此后 driver 不再消费 prompt_rx）。
+    // 等第一轮真的进入 provider（此后 driver 不再消费 prompt_rx / interject_rx）。
     tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
         .await
         .expect("the hanging turn must reach the provider");
-    crate::settings_store::save_lead_max_auto_exchanges(dir.path(), 50).unwrap();
-    for _ in 0..8 {
+    // 熔断上限设在「刚好比在途上限多一格」：成功的 CAP 次把计数推到 CAP，
+    // 失败的那次必须仍落在熔断线之下（见上方注释的判别逻辑）。
+    crate::settings_store::save_lead_max_auto_exchanges(
+        dir.path(),
+        u32::try_from(CAP + 1).expect("cap fits in u32"),
+    )
+    .unwrap();
+    for _ in 0..CAP {
         run_lead_action(
             &h,
             dir.path(),
@@ -2199,20 +2215,288 @@ async fn lead_send_message_returns_error_when_queue_full() {
             },
         )
         .await
-        .expect("the first eight deliveries fit the queue");
+        .expect("the first `cap` deliveries fit the in-flight budget");
     }
     let err = run_lead_action(
         &h,
         dir.path(),
         crate::lead::LeadActionKind::SendMessage {
             thread_id: tid.clone(),
-            message: "第九条".into(),
+            message: "第 cap+1 条".into(),
         },
     )
     .await
-    .expect_err("a full queue must be an explicit error");
+    .expect_err("a full in-flight budget must be an explicit error");
     assert!(err.contains("队列已满"), "got {err}");
+    // 再发一条：只有「上一次失败没有记账」时它才会继续报队列已满。
+    let err_again = run_lead_action(
+        &h,
+        dir.path(),
+        crate::lead::LeadActionKind::SendMessage {
+            thread_id: tid.clone(),
+            message: "第 cap+2 条".into(),
+        },
+    )
+    .await
+    .expect_err("still full");
+    assert!(
+        err_again.contains("队列已满"),
+        "a refused delivery must not consume the circuit-breaker budget: {err_again}"
+    );
+    assert!(
+        !err_again.contains("连续自动交互上限"),
+        "a refused delivery must not increment the breaker: {err_again}"
+    );
     provider.release.notify_one();
+    h.shutdown().await;
+}
+
+/// spec §3.1 热空闲象限：目标普通会话已在内存中且空闲时，`lead_send_message`
+/// 必须**统一走 `prepare_turn_core` + 宣告开场三件套**，而不是无帧地把 prompt
+/// 塞进 `prompt_tx`（旧行为让桌面端要等落盘才看到这轮已经被开启）。
+///
+/// 断言四件事：
+/// 1. 立刻广播 `turn/started`，其 `turn_id` 与随后开启项的 `user-<turn_id>` 同源；
+/// 2. 立刻广播 `thread/status/updated(running)`；
+/// 3. 立刻广播 `item/started` + `item/completed` 的 `userMessage`，正文带
+///    `[来自项目组长]` 前缀；
+/// 4. `active_turn_id` 已被真实占位——占位期间对同会话 `turn/start` 必须以
+///    `-32012 turn already in progress` 拒绝（而不是起出第二轮）。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_send_message_hot_idle_announces_turn_and_opening_user_item() {
+    const MESSAGE: &str = "热空闲补一句";
+    const PREFIXED: &str = "[来自项目组长] 热空闲补一句";
+    let dir = tempfile::TempDir::new().unwrap();
+    // 门控 provider：首轮停在 provider 调用上，使占位窗口足够稳定地可观测。
+    let provider = Arc::new(GatedToolProvider {
+        conversation_calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        later_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut h = Harness::with_config_and_lead(
+        {
+            let mut cfg = test_config();
+            cfg.workdir = dir.path().to_path_buf();
+            cfg
+        },
+        gated_lead_factory(Arc::clone(&provider)),
+        PERMISSION_TIMEOUT,
+        true,
+    )
+    .await;
+    initialize(&mut h).await;
+    // `thread/start` 建出的会话在内存里且空闲（`active_turn_id == None`）——这正是
+    // 热空闲象限，旧实现会绕过 `prepare_turn_core` 直接 `prompt_tx.try_send`。
+    let tid = rpc(&mut h, 2, "thread/start", serde_json::json!({})).await["result"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::settings_store::save_lead_max_auto_exchanges(dir.path(), 50).unwrap();
+
+    run_lead_action(
+        &h,
+        dir.path(),
+        crate::lead::LeadActionKind::SendMessage {
+            thread_id: tid.clone(),
+            message: MESSAGE.into(),
+        },
+    )
+    .await
+    .expect("hot-idle send must succeed");
+
+    // 帧序与 `start_turn_core` 同款：turn/started → Running → 开启项。
+    let started = read_notification(&mut h, "turn/started").await;
+    assert_eq!(started["params"]["thread_id"], tid);
+    let turn_id = started["params"]["turn_id"]
+        .as_str()
+        .expect("turn/started must carry turn_id")
+        .to_string();
+
+    let running = read_notification(&mut h, "thread/status/updated").await;
+    assert_eq!(running["params"]["thread_id"], tid);
+    assert_eq!(running["params"]["status"], "running");
+
+    let opening_started = read_notification(&mut h, "item/started").await;
+    assert_eq!(opening_started["params"]["thread_id"], tid);
+    assert_eq!(opening_started["params"]["item"]["type"], "userMessage");
+    assert_eq!(
+        opening_started["params"]["item"]["id"],
+        format!("user-{turn_id}"),
+        "the opening item id must be derived from the announced turn"
+    );
+    assert_eq!(opening_started["params"]["item"]["text"], PREFIXED);
+
+    let opening_completed = read_notification(&mut h, "item/completed").await;
+    assert_eq!(opening_completed["params"]["item"]["type"], "userMessage");
+    assert_eq!(
+        opening_completed["params"]["item"]["id"],
+        format!("user-{turn_id}")
+    );
+    assert_eq!(opening_completed["params"]["item"]["text"], PREFIXED);
+
+    // 占位判据：此刻 `active_turn_id` 必须是 `Some(turn_id)`，故 `turn/start`
+    // 只能以 -32012 拒绝，绝不会再起一轮。
+    let probe = rpc(
+        &mut h,
+        9_002,
+        "turn/start",
+        serde_json::json!({"threadId": tid, "input": [{"type": "text", "text": "probe"}]}),
+    )
+    .await;
+    assert_eq!(
+        probe
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(serde_json::Value::as_i64),
+        Some(-32012),
+        "the hot-idle delivery must have occupied active_turn_id: {probe}"
+    );
+
+    provider.release.notify_one();
+    wait_for_lead_turn_to_settle(dir.path(), &tid, &[PREFIXED]).await;
+    h.shutdown().await;
+}
+
+/// spec §3.1 热运行中象限：目标普通会话正在运行中时，`lead_send_message` 必须
+/// 立刻广播 `turn/interjectionQueued`（并入**当前这一轮**，不开新轮），并像用户
+/// 插话一样在同一轮内被模型吸收。
+///
+/// 本用例需要 `run_thread_driver` 侧的插话收口（计数归还 + 本轮内折叠），
+/// 由计划 Task 4 落地；它是「热运行中确实被同一轮吸收」的回归护栏。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_send_message_hot_running_interjects_and_broadcasts_queued() {
+    const MESSAGE: &str = "运行中补一条";
+    const PREFIXED: &str = "[来自项目组长] 运行中补一条";
+    let dir = tempfile::TempDir::new().unwrap();
+    let provider = Arc::new(GatedToolProvider {
+        conversation_calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        later_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut h = Harness::with_config_and_lead(
+        {
+            let mut cfg = test_config();
+            cfg.workdir = dir.path().to_path_buf();
+            cfg
+        },
+        gated_lead_factory(Arc::clone(&provider)),
+        PERMISSION_TIMEOUT,
+        true,
+    )
+    .await;
+    initialize(&mut h).await;
+    let tid = rpc(&mut h, 2, "thread/start", serde_json::json!({})).await["result"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let running_turn = rpc(
+        &mut h,
+        3,
+        "turn/start",
+        serde_json::json!({"threadId": tid, "input": [{"type": "text", "text": "自己先忙"}]}),
+    )
+    .await;
+    let running_turn_id = running_turn["result"]["turn_id"]
+        .as_str()
+        .expect("the first turn must be announced")
+        .to_string();
+    // 第一轮已进入 provider 调用、尚未返回：此刻 `active_turn_id.is_some()`。
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the running turn must reach the provider");
+    crate::settings_store::save_lead_max_auto_exchanges(dir.path(), 50).unwrap();
+
+    run_lead_action(
+        &h,
+        dir.path(),
+        crate::lead::LeadActionKind::SendMessage {
+            thread_id: tid.clone(),
+            message: MESSAGE.into(),
+        },
+    )
+    .await
+    .expect("a hot-running send must be accepted as a mid-turn interjection");
+
+    // 第一轮尚未结束前就必须看到 `turn/interjectionQueued`，且指向**正在跑的那一轮**。
+    let queued = read_notification(&mut h, "turn/interjectionQueued").await;
+    assert_eq!(queued["params"]["thread_id"], tid);
+    assert_eq!(
+        queued["params"]["turn_id"], running_turn_id,
+        "the queued frame must name the turn it is folded into: {queued}"
+    );
+    assert_eq!(queued["params"]["text"], PREFIXED);
+    assert!(
+        queued["params"]["interjection_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "the queued frame must carry its interjection id: {queued}"
+    );
+
+    // 放行第一轮：插话必须在**同一轮**内被吸收，绝不开新轮。
+    provider.release.notify_one();
+    let mut completed: Option<serde_json::Value> = None;
+    let mut restarted = 0usize;
+    let mut folded_item: Option<serde_json::Value> = None;
+    let mut returned: Vec<serde_json::Value> = Vec::new();
+    for _ in 0..200 {
+        let v = h.read_value().await;
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("turn/started") => restarted += 1,
+            Some("item/completed") => {
+                let item = &v["params"]["item"];
+                if item["type"] == "userInterjection" {
+                    folded_item = Some(item.clone());
+                }
+            }
+            Some("turn/interjectionsReturned") => returned.push(v.clone()),
+            Some("turn/completed") => {
+                completed = Some(v);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let completed = completed.expect("the running turn must finish");
+    assert_eq!(
+        completed["params"]["status"], "completed",
+        "the running turn must absorb the interjection, not fail: {completed}"
+    );
+    assert_eq!(
+        completed["params"]["turn_id"], running_turn_id,
+        "the interjection must be folded into the turn that was already running"
+    );
+    assert_eq!(
+        restarted, 0,
+        "a hot-running interjection must never announce a new turn"
+    );
+    assert!(
+        returned.is_empty(),
+        "a lead interjection must not be handed back to the client: {returned:?}"
+    );
+    let folded = folded_item.expect("the folded interjection must surface as a userInterjection");
+    assert!(
+        folded["text"].as_str().is_some_and(|t| t.contains(MESSAGE)),
+        "the folded item must carry the lead's message: {folded}"
+    );
+    // 同一轮的下一次模型调用必须看得见这条插话（折叠进上下文，而不是重放成新 prompt）。
+    let later = provider
+        .later_messages
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let saw_it = later.iter().any(|messages| {
+        messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, yi_agent_core::ContentBlock::Text(t) if t.contains(MESSAGE)))
+        })
+    });
+    assert!(
+        saw_it,
+        "the folded message must reach the model within the same turn: {later:?}"
+    );
     h.shutdown().await;
 }
 
@@ -2990,4 +3274,313 @@ async fn lead_create_thread_routes_by_role_and_falls_back_to_lead_skipping_subag
     );
 
     h.shutdown().await;
+}
+
+// ===================== Task 4: 竞态降级 + 计数精确归还 =====================
+//
+// 这两条用例**不经过主循环**去断言「新开一轮」——主循环的 `FallbackPrompt`
+// → `deliver_prompt_to_thread` 合并路径由热空闲用例与 launcher 的既有覆盖
+// 保障。这里要钉的是 driver 侧的契约：消息没被消费时不能静默丢失，必须以
+// `TurnEvent::FallbackPrompt` 交出，并且 `in_flight_interjections` 一定归零。
+// 直接驱动 `run_thread_driver` 是唯一能精确观察计数器的方式（主循环的
+// `threads` 表是局部量，测试拿不到）。
+
+/// 第一轮阻塞在 `call_stream` 中（可被 `turn/interrupt` 取消），第二轮立即
+/// 返回。用来复现「组长插话投递后、被消费前，本轮恰被取消」的竞态。
+struct CancelFirstTurnProvider {
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl yi_agent_core::Provider for CancelFirstTurnProvider {
+    async fn call_stream(
+        &self,
+        req: yi_agent_core::provider::ProviderRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, yi_agent_core::provider::ProviderEvent>,
+        yi_agent_core::provider::ProviderError,
+    > {
+        use yi_agent_core::provider::{ProviderEvent as E, StopReason};
+        // 标题请求不是对话轮，不参与编号，否则首轮会错位。
+        if req.system.as_deref() == Some(yi_agent_core::title::TITLE_INSTRUCTIONS) {
+            return Ok(futures::stream::iter(vec![
+                E::TextDelta("t".into()),
+                E::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ])
+            .boxed());
+        }
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // 第一轮：停在这里直到被放行或被取消（`select!` 的另一臂是 cancel）。
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(futures::stream::iter(vec![
+            E::TextDelta("ok".into()),
+            E::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ])
+        .boxed())
+    }
+}
+
+fn cancel_first_turn_factory(
+    provider: Arc<CancelFirstTurnProvider>,
+) -> impl Fn(
+    Option<yi_agent_core::Session>,
+    &std::path::Path,
+    crate::thread_store::ThreadMode,
+) -> anyhow::Result<BuiltAgent>
++ Send
++ Sync
++ 'static {
+    let provider: Arc<dyn yi_agent_core::Provider> = provider;
+    move |session, cwd, mode| {
+        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode)
+    }
+}
+
+/// 一个用于 driver 级用例的线程装配结果：driver 句柄 + 投递端 + 计数器。
+struct RaceDriver {
+    prompt_tx: tokio::sync::mpsc::Sender<TurnPrompt>,
+    interrupt_tx: tokio::sync::mpsc::Sender<String>,
+    interject_tx: tokio::sync::mpsc::Sender<InterjectionRequest>,
+    in_flight: Arc<AtomicUsize>,
+    turn_rx: tokio::sync::mpsc::Receiver<TurnEvent>,
+    client_r: BufReader<tokio::io::DuplexStream>,
+    handle: tokio::task::JoinHandle<()>,
+    _store_dir: tempfile::TempDir,
+}
+
+fn spawn_race_driver<F>(build: F) -> RaceDriver
+where
+    F: Fn(
+            Option<yi_agent_core::Session>,
+            &std::path::Path,
+            crate::thread_store::ThreadMode,
+        ) -> anyhow::Result<BuiltAgent>
+        + Send
+        + Sync
+        + 'static,
+{
+    let (prompt_tx, prompt_rx) = tokio::sync::mpsc::channel::<TurnPrompt>(8);
+    let (interrupt_tx, interrupt_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (interject_tx, interject_rx) = tokio::sync::mpsc::channel::<InterjectionRequest>(16);
+    let (turn_tx, turn_rx) = tokio::sync::mpsc::channel::<TurnEvent>(8);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let (hub, client) = test_hub(server_w);
+
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(crate::thread_store::ThreadStore::new(store_dir.path()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let (_session_tx, session_rx) = tokio::sync::mpsc::channel::<SessionCommand>(8);
+    let built = build(
+        None,
+        std::path::Path::new("/tmp"),
+        crate::thread_store::ThreadMode::Normal,
+    )
+    .unwrap();
+    let handle = tokio::spawn(run_thread_driver(
+        "thread-race".into(),
+        built.agent,
+        prompt_rx,
+        interrupt_rx,
+        interject_rx,
+        Arc::clone(&in_flight),
+        session_rx,
+        hub,
+        client,
+        turn_tx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Duration::from_secs(60),
+        Arc::new(AtomicU64::new(1)),
+        None,
+        store,
+        ThreadSession::new_status(),
+        built.provider,
+        built.config,
+        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        None,
+        std::env::temp_dir(),
+        None,
+        None,
+        crate::session::empty_context_inspector(),
+    ));
+
+    RaceDriver {
+        prompt_tx,
+        interrupt_tx,
+        interject_tx,
+        in_flight,
+        turn_rx,
+        client_r: BufReader::new(client_r),
+        handle,
+        _store_dir: store_dir,
+    }
+}
+
+fn race_turn_prompt(turn_id: &str) -> TurnPrompt {
+    TurnPrompt {
+        turn_id: turn_id.into(),
+        prompt: "work".into(),
+        activate: None,
+        attachments: Vec::new(),
+        image_blocks: Vec::new(),
+        image_refs: Vec::new(),
+        display_text: "work".into(),
+    }
+}
+
+/// 读到本轮的 `turn/completed`，返回其 status。
+async fn race_read_completed(client_r: &mut BufReader<tokio::io::DuplexStream>) -> String {
+    for _ in 0..200 {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(EVENT_WAIT, client_r.read_line(&mut buf))
+            .await
+            .expect("timed out waiting for a driver frame")
+            .unwrap();
+        if n == 0 {
+            panic!("driver closed the writer before turn/completed");
+        }
+        let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+        if v.get("method").and_then(|m| m.as_str()) == Some("turn/completed") {
+            return v["params"]["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+        }
+    }
+    panic!("the driver never emitted turn/completed");
+}
+
+/// 竞态点 B/C：一轮运行中投递的组长插话，在被消费前本轮被取消——driver 必须
+/// 以 `TurnEvent::FallbackPrompt` 把文本交回（而不是静默丢弃或退回草稿框），
+/// 并归还计数。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_send_message_interjection_falls_back_to_new_turn_on_cancel() {
+    let provider = Arc::new(CancelFirstTurnProvider {
+        calls: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let mut d = spawn_race_driver(cancel_first_turn_factory(Arc::clone(&provider)));
+
+    // 第一轮开跑，等它进入 provider（此时 driver 内层 `select!` 已就绪接收插话）。
+    d.prompt_tx.send(race_turn_prompt("turn-1")).await.unwrap();
+    tokio::time::timeout(EVENT_WAIT, provider.entered.notified())
+        .await
+        .expect("the first turn must reach the provider");
+
+    // 组长投递：计数先 +1（模拟 launcher 的预占），再投一条受计数、要求降级的插话。
+    assert!(crate::session::try_reserve_in_flight(
+        &d.in_flight,
+        crate::session::INTERJECTION_IN_FLIGHT_CAP
+    ));
+    d.interject_tx
+        .send(InterjectionRequest {
+            turn_id: "turn-1".into(),
+            interjection_id: "lead-ij-1".into(),
+            text: "[来自项目组长] 别停".into(),
+            fallback_to_new_turn: true,
+            counted: true,
+        })
+        .await
+        .unwrap();
+
+    // 让 driver 先吸收这条插话进 inbox，再取消本轮，确保是「已收下但未消费」。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    d.interrupt_tx.try_send("turn-1".into()).unwrap();
+
+    let status = race_read_completed(&mut d.client_r).await;
+    assert_eq!(status, "interrupted", "the first turn must be cancelled");
+
+    // 取消后：driver 必须发 FallbackPrompt（不是 Finished 之外的静默丢帧）。
+    let mut fallback = None;
+    for _ in 0..20 {
+        match tokio::time::timeout(EVENT_WAIT, d.turn_rx.recv()).await {
+            Ok(Some(TurnEvent::FallbackPrompt { thread_id, text })) => {
+                fallback = Some((thread_id, text));
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let (thread_id, text) =
+        fallback.expect("an unconsumed lead interjection must become a FallbackPrompt");
+    assert_eq!(thread_id, "thread-race");
+    assert_eq!(text, "[来自项目组长] 别停");
+
+    assert_eq!(
+        d.in_flight.load(Ordering::SeqCst),
+        0,
+        "the in-flight counter must be returned once the interjection falls back"
+    );
+
+    drop(d.prompt_tx);
+    drop(d.interrupt_tx);
+    drop(d.interject_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, d.handle).await;
+}
+
+/// 竞态点 A：投递瞬间原轮刚好结束、driver 已回到空闲 `select!`。此时到达的
+/// 组长插话必须降级为新开一轮（`TurnEvent::FallbackPrompt`），且计数归零、
+/// 绝不发 `turn/interjectionsReturned`。
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_send_message_interjection_falls_back_when_arriving_at_idle_boundary() {
+    let provider = Arc::new(CancelFirstTurnProvider {
+        calls: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let mut d = spawn_race_driver(cancel_first_turn_factory(Arc::clone(&provider)));
+
+    // 不启动任何一轮：driver 停在空闲 `select!`。直接投一条「指向已消失 turn」
+    // 的受计数降级插话，模拟 TOCTOU 竞态。
+    assert!(crate::session::try_reserve_in_flight(
+        &d.in_flight,
+        crate::session::INTERJECTION_IN_FLIGHT_CAP
+    ));
+    d.interject_tx
+        .send(InterjectionRequest {
+            turn_id: "stale-turn".into(),
+            interjection_id: "lead-ij-idle".into(),
+            text: "[来自项目组长] 空闲到达".into(),
+            fallback_to_new_turn: true,
+            counted: true,
+        })
+        .await
+        .unwrap();
+
+    let fallback = tokio::time::timeout(EVENT_WAIT, d.turn_rx.recv())
+        .await
+        .expect("the idle driver must answer with a TurnEvent")
+        .expect("the driver must stay alive");
+    match fallback {
+        TurnEvent::FallbackPrompt { thread_id, text } => {
+            assert_eq!(thread_id, "thread-race");
+            assert_eq!(text, "[来自项目组长] 空闲到达");
+        }
+        TurnEvent::Finished { thread_id, turn_id } => panic!(
+            "an idle-boundary lead interjection must fall back, got Finished {{ {thread_id}, {turn_id} }}"
+        ),
+    }
+
+    assert_eq!(
+        d.in_flight.load(Ordering::SeqCst),
+        0,
+        "the idle-release path must return the reserved slot"
+    );
+
+    drop(d.prompt_tx);
+    drop(d.interrupt_tx);
+    drop(d.interject_tx);
+    let _ = tokio::time::timeout(EVENT_WAIT, d.handle).await;
 }

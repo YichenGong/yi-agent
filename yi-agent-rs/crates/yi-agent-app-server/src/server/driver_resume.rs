@@ -364,6 +364,8 @@ where
             crate::server::turn::command::build_context_metadata(&effective_for_context, &agent),
         ));
 
+        let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
         self.threads.insert(
             thread_id.to_string(),
             ThreadSession {
@@ -376,6 +378,7 @@ where
                 prompt_tx,
                 interrupt_tx,
                 interject_tx,
+                in_flight_interjections: Arc::clone(&in_flight_interjections),
                 session_tx,
                 store: Arc::clone(&store),
                 status: Arc::clone(&store_status),
@@ -416,6 +419,7 @@ where
             prompt_rx,
             interrupt_rx,
             interject_rx,
+            Arc::clone(&in_flight_interjections),
             session_rx,
             driver_hub,
             driver_client,

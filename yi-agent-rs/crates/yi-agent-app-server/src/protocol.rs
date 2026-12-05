@@ -573,6 +573,17 @@ pub enum Notification {
         turn_id: String,
         items: Vec<String>,
     },
+    /// Mid-turn message injected by a server-side caller (such as `lead_send_message`)
+    /// rather than typed in the local composer. Clients that render optimistic bubbles
+    /// on submit use this frame to display the queued message immediately; it will be
+    /// claimed and replaced when `item/started` / `item/completed` arrives.
+    #[serde(rename = "turn/interjectionQueued")]
+    InterjectionQueued {
+        thread_id: String,
+        turn_id: String,
+        interjection_id: String,
+        text: String,
+    },
     #[serde(rename = "turn/retry")]
     TurnRetry {
         thread_id: String,
@@ -736,6 +747,7 @@ impl Notification {
             | Notification::ItemsCompleted { thread_id, .. }
             | Notification::TurnCompleted { thread_id, .. }
             | Notification::InterjectionsReturned { thread_id, .. }
+            | Notification::InterjectionQueued { thread_id, .. }
             | Notification::TurnRetry { thread_id, .. }
             | Notification::TokenUsage { thread_id, .. }
             | Notification::AgentTraceEvent { thread_id, .. }
@@ -2225,6 +2237,24 @@ mod tests {
             serde_json::json!("userMessage")
         );
         assert_eq!(n.thread_key(), Some("t1"));
+    }
+
+    #[test]
+    fn interjection_queued_serializes_with_method_and_is_content_delivery() {
+        let n = Notification::InterjectionQueued {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-1".into(),
+            interjection_id: "interject-turn-1-1".into(),
+            text: "[来自项目组长] 补充一条约束".into(),
+        };
+        let v = serde_json::to_value(&n).expect("serialize");
+        assert_eq!(v["method"], "turn/interjectionQueued");
+        assert_eq!(v["params"]["thread_id"], "thread-1");
+        assert_eq!(v["params"]["turn_id"], "turn-1");
+        assert_eq!(v["params"]["interjection_id"], "interject-turn-1-1");
+        assert_eq!(v["params"]["text"], "[来自项目组长] 补充一条约束");
+        assert_eq!(n.thread_key(), Some("thread-1"));
+        assert_eq!(n.delivery(), Delivery::Content);
     }
 
     /// The marker that ends the early replay phase: content delivery (so a

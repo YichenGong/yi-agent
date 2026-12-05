@@ -8,9 +8,9 @@ use crate::protocol::{
 use crate::session::{CompactOutcome, InterjectionRequest, SessionCommand, TurnPrompt};
 use crate::translate::Translator;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use yi_agent_core::permission::Decision;
@@ -40,6 +40,9 @@ pub(crate) async fn run_thread_driver(
     mut prompt_rx: mpsc::Receiver<TurnPrompt>,
     mut interrupt_rx: mpsc::Receiver<String>,
     mut interject_rx: mpsc::Receiver<InterjectionRequest>,
+    // 与 `ThreadSession.in_flight_interjections` 是同一个 `Arc`：`lead_send_message`
+    // 的热运行路径在投递前 `+1`，这里在每条受计数请求的任何终结路径上 `-1`。
+    in_flight_interjections: Arc<AtomicUsize>,
     mut session_rx: mpsc::Receiver<SessionCommand>,
     hub: Arc<crate::broadcast::Broadcaster>,
     // 发起本 thread 的客户端(取自某次 thread/start)。反向审批请求**广播**给
@@ -192,6 +195,41 @@ pub(crate) async fn run_thread_driver(
                 let totals = subagent_raw.saturating_sub(subagent_baseline);
                 let notification = translator.set_subagent_totals(totals);
                 let _ = write_notification(&hub, &notification).await;
+                continue;
+            }
+            // 竞态点 A（spec §3.3）：主循环看到 `active_turn_id.is_some()` 后把请求
+            // `try_send` 进 `interject_tx`，但 driver 读到它之前本轮已收尾、回到了
+            // 这个空闲 `select!`。此刻兜底：
+            // * 先归还计数（投递前已 `+1`）——无论后面怎么处理，这条请求到此终结；
+            // * 组长投递（`fallback_to_new_turn`）绝不能静默丢：交给主循环按热空闲
+            //   路径自动新开一轮；
+            // * 用户手动插话仍照旧退回草稿框（`turn/interjectionsReturned`）。
+            Some(request) = interject_rx.recv() => {
+                if request.counted {
+                    crate::session::release_in_flight(&in_flight_interjections);
+                }
+                if request.fallback_to_new_turn {
+                    // `.await` 不能省：`mpsc::Sender::send` 是异步的，丢掉这个
+                    // Future 就等于什么都没发（消息会静默消失）。
+                    let _ = turn_tx
+                        .send(TurnEvent::FallbackPrompt {
+                            thread_id: thread_id.clone(),
+                            text: request.text,
+                        })
+                        .await;
+                } else {
+                    for n in translator.on_event(
+                        yi_agent_core::AgentEvent::InterjectionsReturned {
+                            items: vec![yi_agent_core::Interjection {
+                                seq: 0,
+                                text: request.text,
+                                tag: Some(request.interjection_id),
+                            }],
+                        },
+                    ) {
+                        let _ = write_notification(&hub, &n).await;
+                    }
+                }
                 continue;
             }
             maybe_prompt = prompt_rx.recv() => maybe_prompt,
@@ -603,6 +641,21 @@ pub(crate) async fn run_thread_driver(
         let mut checkpoint_tick = tokio::time::interval(Duration::from_millis(500));
         checkpoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut checkpoint_dirty = false;
+        // 本轮已进入 `inbox`、且要求「未消费就降级新开」的插话 tag（spec §3.3 竞态点 C）。
+        // 收到 `InterjectionAccepted` 时移除；收到 `InterjectionsReturned` 时命中即降级。
+        let mut fallback_tags: HashSet<String> = HashSet::new();
+        // 本轮已 `+1` 且尚未归还的受计数插话 tag。任何终结路径都从这里移除并
+        // `release_in_flight`：被消耗（`InterjectionAccepted`）、被退回
+        // （`InterjectionsReturned`）、或流异常提前结束（收尾兜底）。
+        // `CountedInFlight` 自带 Drop
+        // 兜底：内层 `select!` 有几处「写帧失败 / 客户端断连」直接 `return`，
+        // 不经过正常收尾 drain；离开作用域时把仍未归还的 tag 逐个 release，
+        // 保证计数器永不泄漏。正常收尾会先 `drain_all()`，届时 guard 内已空，
+        // 不会重复归还。
+        let mut counted = CountedInFlight::new(&in_flight_interjections);
+        // 本轮未能消费的降级插话文本，待 `persist_and_finish_turn` 发出 `Finished`
+        // 之后统一以 `TurnEvent::FallbackPrompt` 交回主循环开新轮。
+        let mut pending_fallbacks: Vec<String> = Vec::new();
 
         loop {
             tokio::select! {
@@ -724,7 +777,61 @@ pub(crate) async fn run_thread_driver(
                             }
                         }
                         Some(e) => {
-                            for n in translator.on_event(e) {
+                            // 竞态点 C（spec §3.3）：这批插话事件既决定计数归还，
+                            // 也决定未消费的组长插话要不要降级新开。必须在交给
+                            // translator 之前分流，否则用户会看到本不该有的
+                            // `turn/interjectionsReturned`。
+                            let e = match e {
+                                yi_agent_core::AgentEvent::InterjectionAccepted {
+                                    seq,
+                                    text,
+                                    tag,
+                                } => {
+                                    if let Some(t) = tag.as_deref() {
+                                        // 已进入本轮上下文：不再需要降级。
+                                        fallback_tags.remove(t);
+                                        // 受计数的那条到此终结，归还槽位（仅一次）。
+                                        counted.consume(t);
+                                    }
+                                    Some(yi_agent_core::AgentEvent::InterjectionAccepted {
+                                        seq,
+                                        text,
+                                        tag,
+                                    })
+                                }
+                                yi_agent_core::AgentEvent::InterjectionsReturned { items } => {
+                                    // 逐条分流：受计数的归还；组长插话降级新开；其余
+                                    // （用户手动插话）照旧退回前端草稿框。
+                                    let mut user_returned = Vec::new();
+                                    for item in items {
+                                        let tag = item.tag.clone();
+                                        if let Some(t) = tag.as_deref() {
+                                            counted.consume(t);
+                                        }
+                                        let falls_back = tag
+                                            .as_deref()
+                                            .is_some_and(|t| fallback_tags.remove(t));
+                                        if falls_back {
+                                            pending_fallbacks.push(item.text);
+                                        } else {
+                                            user_returned.push(item);
+                                        }
+                                    }
+                                    // 全是组长插话时**不**转发：否则会凭空产生一条
+                                    // 空的 `turn/interjectionsReturned`（spec §3.3）。
+                                    (!user_returned.is_empty()).then_some(
+                                        yi_agent_core::AgentEvent::InterjectionsReturned {
+                                            items: user_returned,
+                                        },
+                                    )
+                                }
+                                other => Some(other),
+                            };
+                            let mut notifications = Vec::new();
+                            if let Some(event) = e {
+                                notifications.extend(translator.on_event(event));
+                            }
+                            for n in notifications {
                                 if let crate::protocol::Notification::ItemCompleted { item, .. } = &n {
                                     completed_items.push(item.clone());
                                     checkpoint_dirty = true;
@@ -896,8 +1003,8 @@ pub(crate) async fn run_thread_driver(
                     // 继续消费 stream,直到 run loop 发 Cancelled 并结束。
                 }
                 Some(request) = interject_rx.recv() => {
-                    // 只并入这条请求所指的 turn;上一轮的残留请求直接还回客户端,
-                    // 否则它会落进错误的上下文。
+                    // 只并入这条请求所指的 turn;上一轮的残留请求（竞态点 B，
+                    // spec §3.3）不能落进错误的上下文。
                     let matches_turn = request.turn_id == turn_id;
                     let accepted = matches_turn
                         && inbox
@@ -907,19 +1014,38 @@ pub(crate) async fn run_thread_driver(
                                     .interject(request.text.clone(), Some(request.interjection_id.clone()))
                                     .is_ok()
                             });
-                    if !accepted {
-                        // 未能并入(非当前 turn / 无句柄 / inbox 满):把文本还回去,
-                        // 让客户端能恢复输入而不是静默丢弃。
-                        for n in translator.on_event(
-                            yi_agent_core::AgentEvent::InterjectionsReturned {
-                                items: vec![yi_agent_core::Interjection {
-                                    seq: 0,
-                                    text: request.text,
-                                    tag: Some(request.interjection_id),
-                                }],
-                            },
-                        ) {
-                            let _ = write_notification(&hub, &n).await;
+                    if accepted {
+                        // 已进 `inbox`：记下 tag，等后续 `InterjectionAccepted`
+                        // （被消耗）或 `InterjectionsReturned`（本轮提前结束）决定
+                        // 归还计数与是否降级。
+                        if request.fallback_to_new_turn {
+                            fallback_tags.insert(request.interjection_id.clone());
+                        }
+                        if request.counted {
+                            counted.track(request.interjection_id);
+                        }
+                    } else {
+                        // 未能并入(非当前 turn / 无句柄 / inbox 满):这条请求到此
+                        // 终结，先归还计数。
+                        if request.counted {
+                            crate::session::release_in_flight(&in_flight_interjections);
+                        }
+                        if request.fallback_to_new_turn {
+                            // 组长投递：绝不退回草稿框，交给主循环开新轮。
+                            pending_fallbacks.push(request.text);
+                        } else {
+                            // 用户手动插话：照旧还回客户端，让它恢复输入。
+                            for n in translator.on_event(
+                                yi_agent_core::AgentEvent::InterjectionsReturned {
+                                    items: vec![yi_agent_core::Interjection {
+                                        seq: 0,
+                                        text: request.text,
+                                        tag: Some(request.interjection_id),
+                                    }],
+                                },
+                            ) {
+                                let _ = write_notification(&hub, &n).await;
+                            }
                         }
                     }
                 }
@@ -989,7 +1115,23 @@ pub(crate) async fn run_thread_driver(
         )
         .await;
 
-        // 此刻本轮已经保存；暂存命令可以安全地变更上下文。
+        // 此刻本轮已经保存。凡未在 stream 事件里结算的受计数插话到此终结：
+        // 正常路径下 `InterjectionAccepted` / `InterjectionsReturned` 已把它们
+        // 移出，这里通常为空；流异常中断时它兜住剩余 tag，保证计数不泄漏。
+        // `persist_and_finish_turn` 已同步发出 `Finished`，`turn_tx` 是 FIFO，
+        // 因此下面的 `FallbackPrompt` 一定排在 `Finished` 之后，主循环会先
+        // 回到 Idle 再被要求新开一轮。
+        counted.drain_all();
+        for text in pending_fallbacks.drain(..) {
+            let _ = turn_tx
+                .send(TurnEvent::FallbackPrompt {
+                    thread_id: thread_id.clone(),
+                    text,
+                })
+                .await;
+        }
+
+        // 暂存命令可以安全地变更上下文了。
         //
         // 探测的上限先应用：它是纯配置改动、无回执、不影响历史，且必须在本轮
         // 落盘之后（否则正在跑的这轮会被改写语义）。用户命令若也在排队，随后
@@ -1100,6 +1242,50 @@ fn delegation_failure(
         return None;
     }
     Some(reattach_error.unwrap_or_else(|| "this conversation has no delegation root".to_string()))
+}
+
+/// 跟踪「已 `+1` 但尚未归还」的插话 tag，并在 drop 时兜底归还。
+///
+/// driver 的内层事件循环有几处「写帧失败 / 客户端断连」直接 `return`，正常收尾
+/// 的 `drain_all()` 到不了。guard 让这些早退也安全：离开作用域时把残留 tag 逐个
+/// `release_in_flight`。正常收尾先 `drain_all()` 清空，drop 时无残留，不会重复归还。
+struct CountedInFlight<'a> {
+    tags: HashSet<String>,
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> CountedInFlight<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        Self {
+            tags: HashSet::new(),
+            counter,
+        }
+    }
+
+    /// 记下一条尚未终结的受计数插话。
+    fn track(&mut self, tag: String) {
+        self.tags.insert(tag);
+    }
+
+    /// 该 tag 已终结：归还槽位。重复调用是幂等的（第二次 `remove` 为 `false`）。
+    fn consume(&mut self, tag: &str) {
+        if self.tags.remove(tag) {
+            crate::session::release_in_flight(self.counter);
+        }
+    }
+
+    /// 归还所有残留并清空（正常收尾用）。
+    fn drain_all(&mut self) {
+        for _ in self.tags.drain() {
+            crate::session::release_in_flight(self.counter);
+        }
+    }
+}
+
+impl Drop for CountedInFlight<'_> {
+    fn drop(&mut self) {
+        self.drain_all();
+    }
 }
 
 /// Decides which root (if any) needs `activate()` on this turn.

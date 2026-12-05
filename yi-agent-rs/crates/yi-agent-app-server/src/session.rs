@@ -2,10 +2,31 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::protocol::ThreadStatus;
+
+/// 服务端发出的带背压插话（如 `lead_send_message`）在途上限，对齐
+/// `yi_agent_core::Inbox::CAPACITY`。
+pub(crate) const INTERJECTION_IN_FLIGHT_CAP: usize = 16;
+
+/// 尝试为一条受背压约束的插话预占一个槽位；若已达 `cap` 则返回 `false` 不自增。
+pub(crate) fn try_reserve_in_flight(counter: &AtomicUsize, cap: usize) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < cap).then_some(cur + 1)
+        })
+        .is_ok()
+}
+
+/// 归还一个已占用的插话槽位（饱和减法，防止异常路径下溢）。
+pub(crate) fn release_in_flight(counter: &AtomicUsize) {
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_sub(1))
+    });
+}
 
 /// 一次 turn 的输入(由 driver task 消费)。
 ///
@@ -49,9 +70,16 @@ pub struct TurnPrompt {
 pub struct InterjectionRequest {
     /// 这条消息要并入的 turn。driver 只接受与当前 turn 匹配的请求。
     pub turn_id: String,
-    /// 协议层 item id,在 RPC 入口铸好,便于客户端精确对账。
+    /// 协议层 item id,在 RPC 入口或服务端投递入口铸好,便于客户端精确对账。
     pub interjection_id: String,
     pub text: String,
+    /// 为 `true` 时，若未能并入当前轮（空闲到达 / turn_id 不匹配 / inbox 满 / 本轮
+    /// 结束或被取消前未被消耗），不发 `turn/interjectionsReturned`，而是通过
+    /// `TurnEvent::FallbackPrompt` 交给主循环自动新开一轮。
+    pub fallback_to_new_turn: bool,
+    /// 为 `true` 时，调用方在投递前已对 `ThreadSession.in_flight_interjections` 执行
+    /// `+1`，driver 在任何终结路径（被消耗 / 未命中 / 退回 / 空闲收到）必须归还 `-1`。
+    pub counted: bool,
 }
 
 /// 发给 driver 的会话级命令（清空 / 压缩 / 切模型）。
@@ -181,6 +209,9 @@ pub struct ThreadSession {
     pub(crate) interrupt_tx: mpsc::Sender<String>,
     /// 向该 thread 的 driver 投递中途追加消息(与 prompt_tx/interrupt_tx 同类)。
     pub(crate) interject_tx: mpsc::Sender<InterjectionRequest>,
+    /// `lead_send_message` 等服务端受背压插话的在途计数（含 `interject_tx` 缓冲与
+    /// `core::Inbox` 未消费项）。达到 `INTERJECTION_IN_FLIGHT_CAP` 时同步拒绝新投递。
+    pub in_flight_interjections: Arc<AtomicUsize>,
     /// 会话级命令（清空 / 压缩）的投递端；与 prompt_tx/interrupt_tx 同类。
     pub(crate) session_tx: mpsc::Sender<SessionCommand>,
     /// 该 thread 的 store;driver 与主循环的 rename/delete 共用同一实例,
@@ -260,6 +291,21 @@ pub(crate) fn empty_context_inspector() -> Arc<yi_agent_core::ContextInspector> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_flight_counter_caps_at_limit_and_saturates_at_zero() {
+        let c = AtomicUsize::new(0);
+        for _ in 0..INTERJECTION_IN_FLIGHT_CAP {
+            assert!(try_reserve_in_flight(&c, INTERJECTION_IN_FLIGHT_CAP));
+        }
+        assert!(!try_reserve_in_flight(&c, INTERJECTION_IN_FLIGHT_CAP));
+        assert_eq!(c.load(Ordering::Acquire), INTERJECTION_IN_FLIGHT_CAP);
+
+        for _ in 0..(INTERJECTION_IN_FLIGHT_CAP + 3) {
+            release_in_flight(&c);
+        }
+        assert_eq!(c.load(Ordering::Acquire), 0);
+    }
 
     /// `SessionCommand` 是 driver 与主循环之间的请求/应答桥：reply 通道必须
     /// 能原样把结果带回调用方（clear 的结果、compact 的三态）。

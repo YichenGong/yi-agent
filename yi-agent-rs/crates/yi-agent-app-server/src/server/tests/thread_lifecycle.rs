@@ -728,6 +728,7 @@ async fn thread_cwd_prefers_memory_then_the_index() {
             prompt_tx,
             interrupt_tx,
             interject_tx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_tx,
             store: Arc::new(crate::thread_store::ThreadStore::new(warm.path())),
             status: Arc::new(StdMutex::new(ThreadStatus::Idle)),

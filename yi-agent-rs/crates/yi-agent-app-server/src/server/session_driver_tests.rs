@@ -148,6 +148,9 @@ impl Host {
                         return true;
                     }
                 }
+                // 这条夹具只关心 `Finished`。其它事件（目前只有 Task 4 的
+                // `FallbackPrompt`，其生产处理在主循环 transport 里）忽略并继续等。
+                Ok(Some(TurnEvent::FallbackPrompt { .. })) => continue,
                 Ok(None) => return false,
                 Err(_) => return self.is_idle(thread_id),
             }

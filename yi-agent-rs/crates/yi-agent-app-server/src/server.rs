@@ -207,7 +207,17 @@ pub(crate) struct IdleFacts {
 
 /// driver task → 主循环的完成事件。
 pub(crate) enum TurnEvent {
-    Finished { thread_id: String, turn_id: String },
+    Finished {
+        thread_id: String,
+        turn_id: String,
+    },
+    /// 一条带 `fallback_to_new_turn` 的插话未能在原轮次被消费（竞态到达空闲、
+    /// turn 已切换、inbox 满、或原轮次结束/取消前未被消费）。driver 在本轮
+    /// `Finished` 发出之后补发本事件，由主循环按普通热路径新开一轮。
+    FallbackPrompt {
+        thread_id: String,
+        text: String,
+    },
 }
 
 /// 工厂产出的 agent 及其重建所需的部件。
