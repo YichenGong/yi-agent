@@ -8,10 +8,13 @@ use std::fmt;
 
 /// 本机桌面壳对齐的 yi-agent CLI 版本。
 ///
-/// 必须跟住已发布的 yi-agent CLI 版本；release 脚本把同一个值注入
-/// `tauri.conf.json`，两处要一起改。用户没有显式填写 `binary_version` 时，
-/// 远端就装这个版本。
-pub const DEFAULT_BINARY_VERSION: &str = "0.1.19";
+/// **必须与 `tauri.conf.json` 的 `version` 一致**（由下面的
+/// `default_binary_version_matches_tauri_conf` 断言守住）。之所以不能只留一处：
+/// 2026-12-05 真机调试时这里停在 `0.1.19`，而仓库已到 `0.1.20`；后果不是「旧一点」
+/// 那么无害——`fs/listDir` 是 0.1.20 才发布的，默认版本落后会让远端目录选择器
+/// 直接 `method not found`，而 UI 上只表现为「浏览目录失败」。
+/// 用户没有显式填写 `binary_version` 时，远端就装这个版本。
+pub const DEFAULT_BINARY_VERSION: &str = "0.1.20";
 
 /// 一个进程槽的键。本地是唯一的内建槽位，远端的名字来自 `remote.json` 的
 /// server id。
@@ -243,6 +246,21 @@ mod tests {
             DEFAULT_BINARY_VERSION.to_string()
         );
         assert_eq!(resolve_binary_version(Some("0.2.0")), "0.2.0".to_string());
+    }
+
+    /// 防的是默认远端版本落后于真实发布：常量必须与 `tauri.conf.json` 同源，
+    /// 那是 release 脚本改版本号的地方。2026-12-05 真机调试时它停在 `0.1.19`
+    /// 而仓库已到 `0.1.20`，导致远端 `fs/listDir`（0.1.20 才发布）直接
+    /// `method not found`。
+    #[test]
+    fn default_binary_version_matches_tauri_conf() {
+        let raw = include_str!("../../tauri.conf.json");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
+        assert_eq!(
+            config["version"].as_str(),
+            Some(DEFAULT_BINARY_VERSION),
+            "DEFAULT_BINARY_VERSION drifted from tauri.conf.json; update it together"
+        );
     }
 
     #[test]

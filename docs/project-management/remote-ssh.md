@@ -29,7 +29,7 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
 ## 完成情况（12 项验收）
 
 - [x] **1 开关与门禁**：`remote_ssh` 关时侧栏无切换器、设置页无远程分区，非
-      清理类命令一律被闸门拒绝 — `desktop/src-tauri/src/bridge.rs:1508`
+      清理类命令一律被闸门拒绝 — `desktop/src-tauri/src/bridge.rs:1572`
       （`every_remote_command_is_gated_or_is_cleanup`）；
       `desktop/src/components/ThreadSidebar.tsx`（`remoteEnabled` 条件下才挂
       `EnvironmentSwitcher`）
@@ -37,10 +37,12 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
       `desktop/src-tauri/src/bridge.rs`（`remote_upsert`）；
       `desktop/src-tauri/src/remote/config.rs:40`（v2 载入，v1/损坏视为空）
 - [x] **3 首次主机信任**：识别 `Host key verification failed` → 提示指纹 →
-      「信任并重试」写入 `known_hosts` — `desktop/src-tauri/src/remote/install.rs:327`
-      （`trust_host_key`）；`:384`（`append_known_hosts`，0700/0600、去重、只收
-      公钥行，剥掉 `user@`）；`desktop/src-tauri/src/bridge.rs:1309`
-      （`remote_trust_host`）
+      「信任并重试」写入 `known_hosts`。走一次真实 ssh 连接学指纹（继承 SSH
+      配置别名 / `ProxyJump` / 端口），`ssh-keyscan` 仅作直连兜底 —
+      `desktop/src-tauri/src/remote/install.rs:340`（`learn_host_key`）；
+      `:413`（`trust_host_key`）；`:494`（`append_known_hosts_for_port`，0700/0600、
+      去重、只收公钥行、非默认端口补 `[host]:port`）；
+      `desktop/src-tauri/src/bridge.rs:1373`（`remote_trust_host`）
 - [x] **4 自动安装与原子落位**：下载校验 → 唯一临时路径 `scp` → 原子 `mv`，
       并发连接同机不互踩 — `desktop/src-tauri/src/remote/install.rs:138`
       （`install_for_server`）；`:88`（`install_lock`，键 `(host,port,version)`）
@@ -48,11 +50,11 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
       只有收到**真正的 JSON-RPC 帧**才置 `connected`；SSH 失败带 stderr 尾部与原
       因，不假绿灯 — `desktop/src-tauri/src/bridge.rs:57`（`SlotState`）、
       `:1445`（`forward_stdout`）、`:105`（`status_payload`）；
-      `desktop/src/App.tsx:4950`（`toneOfStatusRow`：有 `errorCode` 即红点）
+      `desktop/src/App.tsx:5229`（`toneOfStatusRow`：有 `errorCode` 即红点）
 - [x] **6 端到端远端对话**：切槽位可看到该服务器的工作区与历史会话 —
-      `desktop/src/App.tsx:4794`（`switchSlot`）
+      `desktop/src/App.tsx:5062`（`switchSlot`）
 - [x] **7 远端添加项目**：`RemoteDirPicker` 经 `fs/listDir` 浏览后
-      `workspace/add` — `desktop/src/components/RemoteDirPicker.tsx:55`；
+      `workspace/add` — `desktop/src/components/RemoteDirPicker.tsx:87`；
       `yi-agent-rs/crates/yi-agent-app-server/src/rpc/fs.rs:111`（`fs/listDir`，
       只读、需 `Admin` scope，见 `:116`）
 - [x] **8 远端模型引导**：指向那台服务器的 `~/.yi-agent/models.json`，**不**重启
@@ -79,20 +81,32 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
 
 ### 待真机验证
 
-- [ ] **验收 6 / 9 的真机部分**：需要一台可达的 SSH 服务器。本机等价拓扑下的
-      单测与静态检查全绿，但「远端流式输出完整、无帧串台」尚未在真机跑过。
-- [ ] **验收 3 / 4 的真机部分**：`known_hosts` 与安装流程的单元测试覆盖了文件
-      语义与 watchdog 行为；真实 `ssh-keyscan` / `scp` 的端到端仍未在真机验证。
+- [x] **验收 6 / 9 的真机部分**：2026-12-05 在 `AgenticDev`（Linux x86_64，
+      经 `ProxyJump gpu-jump`）上跑通。install 链路 13s scp + 2s 原子落位；
+      以代码同款 argv `ssh … 'exec "$HOME/.yi-agent/bin/0.1.20/yi-agent" app-server
+      --listen stdio://'` 起服务后完成一轮真实对话（`thread/reasoningDelta` →
+      `item/delta` → `turn/completed`，1.2s 内流式到齐，无断流）。
+- [x] **验收 3 / 4 的真机部分**：2026-12-05 真机确认了两处原实现不通的场景，并已修：
+      `ssh-keyscan 10.11.0.76` 直连被对端关闭（0 行）、`ssh-keyscan AgenticDev`
+      不解析 SSH 配置别名；现改为先用一次真实 ssh 连接（`accept-new` + 临时
+      `UserKnownHostsFile`）学指纹，`ssh-keyscan` 仅作直连兜底。真机验证：学到
+      指纹后仅凭该文件 `StrictHostKeyChecking=yes` 可连上。
+- [ ] **桌面 GUI 点击级验证**：上面用与代码一致的 argv 驱动同一台机器，尚未在
+      图形界面里点「连接 → 切换槽位 → 新建会话」。前端单测与静态检查全绿。
 
 ## 已知限制
 
 - 远端需自行配置模型；未配置时 `model/list` 返回 `-32027 model_not_configured`
-  （属预期，前端据此请出引导）。
+  （属预期，前端据此请出引导）。GUI 引导写入的是**远端** `~/.yi-agent/models.json`，
+  不会复制本机密钥。
 - 不做会话恢复：远端通道断开会重连，进程内状态不保留。
 - `remote.json` v2 **不迁移** v1：升级后旧配置视为空（需重新添加服务器）。
   v1 是实验功能且默认关，故按数据丢失风险可接受处理。
-- `platform.rs` 里的默认二进制版本常量与 `tauri.conf.json` 的版本号没有自动
-  绑定，发版时要一起改。
+- 默认远端版本 `DEFAULT_BINARY_VERSION` 必须与 `tauri.conf.json` 的 `version`
+  一致；由 `default_binary_version_matches_tauri_conf` 在编译产物里断言守住
+  （2026-12-05 曾停在 `0.1.19`，导致 0.1.20 才发布的 `fs/listDir` 在远端
+  `method not found`）。
+- 默认版本指向的发布版本必须真的带 `fs/listDir`：远端目录选择器依赖它。
 
 ## 验证命令
 
