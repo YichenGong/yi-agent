@@ -325,8 +325,111 @@ pub fn host_only(host: &str) -> &str {
     }
 }
 
+/// 用一个**临时** `known_hosts` 让 ssh 自己把主机密钥学下来。
+///
+/// 为什么不能只靠 `ssh-keyscan`：它绕过 `~/.ssh/config` 的所有语义，于是
+/// - `Host AgenticDev` 这类别名直接 `getaddrinfo` 失败；
+/// - 需要 `ProxyJump` 才能到的主机，直连 22 端口被对端关闭（实测 2026-12-05：
+///   `ssh-keyscan 10.11.0.76` 返回 0 行，而 `ssh AgenticDev` 正常）。
+///
+/// 走一次真实 ssh 连接则天然继承别名、ProxyJump、端口与密钥。`accept-new` 表示
+/// 「第一次见到就记下、变化了就拒绝」——比 `no` 安全，也不打断首次连接。
+///
+/// 用临时文件而不是直接写用户的 `known_hosts`：连接失败时必须能干净放弃，
+/// 不能留下半条记录或改动用户文件。
+pub fn learn_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
+    let unique = format!(
+        "yi-agent-known-hosts-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let temp = std::env::temp_dir().join(unique);
+    // 先放一个空文件：`UserKnownHostsFile` 指向不存在的路径时，ssh 会把它当成
+    // 「用户明确要求不读任何已知主机」，`accept-new` 于是失去判据。
+    std::fs::write(&temp, b"").map_err(|error| format!("{}: {error}", temp.display()))?;
+
+    let mut command = Command::new("ssh");
+    command.args(learn_host_key_args(host, port, &temp));
+
+    let outcome: Result<(), String> =
+        match run_guarded(command, "ssh (learn host key)", SSH_TIMEOUT) {
+            Ok(_) => Ok(()),
+            // 指纹变化/算法不匹配是**拒绝**，不是「没学会」：这时绝不能再去扫一遍
+            // 然后追加，那等于把中间人告警当成待确认的新主机。
+            Err(error) if error.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") => Err(error),
+            Err(_) => Err("ssh could not complete the handshake".to_string()),
+        };
+
+    let learned = std::fs::read_to_string(&temp).unwrap_or_default();
+    let _ = std::fs::remove_file(&temp);
+    let scanned = key_lines(&learned);
+
+    match outcome {
+        Ok(()) if !scanned.trim().is_empty() => Ok(scanned),
+        Ok(()) => Err("ssh completed but recorded no host key".to_string()),
+        Err(error) if error.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") => Err(error),
+        Err(_) => {
+            // ssh 没连上（比如别名的跳板机临时不可达），但可能仍已写下密钥；
+            // 有就用，没有就由调用方回退到直连扫描。
+            if !scanned.trim().is_empty() {
+                Ok(scanned)
+            } else {
+                Err("ssh could not learn the host key".to_string())
+            }
+        }
+    }
+}
+
+/// `learn_host_key` 的 ssh 参数（纯函数，便于断言而不起进程）。
+fn learn_host_key_args(host: &str, port: Option<u16>, known_hosts: &Path) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=20".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        format!("UserKnownHostsFile={}", known_hosts.display()),
+        "-o".into(),
+        "GlobalKnownHostsFile=/dev/null".into(),
+    ];
+    if let Some(port) = port {
+        args.push("-p".into());
+        args.push(port.to_string());
+    }
+    // host 原样传入：SSH config 的别名必须保持原样才能命中 `Host` 段，
+    // 而 `user@host` 也是合法写法。
+    args.push(host.to_string());
+    args.push("true".into());
+    args
+}
+
 /// 扫描主机公钥并追加到 `~/.ssh/known_hosts`。
+///
+/// 顺序是**先 ssh 后 keyscan**：ssh 走用户配置（别名 / ProxyJump / 自定义端口），
+/// keyscan 只对「直连可达的裸主机」有效。反过来会让受限网络下的服务器永远信任
+/// 不了，而错误信息只是一句「returned no keys」。
 pub fn trust_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
+    let keys = match learn_host_key(host, port) {
+        Ok(keys) => keys,
+        Err(handshake_error) => scan_host_keys(host, port).map_err(|scan_error| {
+            format!("{handshake_error}; ssh-keyscan fallback also failed: {scan_error}")
+        })?,
+    };
+
+    let home = dirs::home_dir().ok_or_else(|| "home directory is unavailable".to_string())?;
+    let path = home.join(".ssh").join("known_hosts");
+    let wrote = append_known_hosts_for_port(&path, &keys, port)?;
+    Ok(if wrote {
+        format!("trusted {host}")
+    } else {
+        format!("{host} was already trusted")
+    })
+}
+
+/// 直连扫描兜底：`ssh-keyscan` 不需要任何既有信任，也不需要用户配置。
+fn scan_host_keys(host: &str, port: Option<u16>) -> Result<String, String> {
     let target = host_only(host);
     let mut args: Vec<String> = Vec::new();
     if let Some(port) = port {
@@ -349,15 +452,7 @@ pub fn trust_host_key(host: &str, port: Option<u16>) -> Result<String, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-
-    let home = dirs::home_dir().ok_or_else(|| "home directory is unavailable".to_string())?;
-    let path = home.join(".ssh").join("known_hosts");
-    let wrote = append_known_hosts(&path, &scanned)?;
-    Ok(if wrote {
-        format!("trusted {host}")
-    } else {
-        format!("{host} was already trusted")
-    })
+    Ok(scanned)
 }
 
 /// 从 `ssh-keyscan` 的输出里只留真正的公钥行。
@@ -384,6 +479,23 @@ fn key_lines(raw: &str) -> String {
 ///
 /// 纯文件操作（无网络、无 ssh），所以能直接单测。返回是否真的写了内容。
 pub fn append_known_hosts(path: &Path, scanned: &str) -> Result<bool, String> {
+    append_known_hosts_for_port(path, scanned, None)
+}
+
+/// 同 [`append_known_hosts`]，但按**配置的端口**补齐查找形式。
+///
+/// ssh 用 `[host]:port` 查非默认端口的条目；只写裸 `host` 会让
+/// `StrictHostKeyChecking=yes` 继续拒绝，用户会看到「信任了但还是连不上」。
+///
+/// 走 ssh 学指纹（`learn_host_key`）拿到的是**裸主机名**——ssh 在连接时用的
+/// `HostKeyAlias`/跳板后的端口不一定是配置里那个，无法反推。所以非默认端口时
+/// 同时写裸名与 `[host]:port`：前者让 ssh 本身认得（真实连接用的键在这条上），
+/// 后者让按端口查找的路径也命中，两边都不漏。
+pub fn append_known_hosts_for_port(
+    path: &Path,
+    scanned: &str,
+    port: Option<u16>,
+) -> Result<bool, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("{}: {error}", parent.display()))?;
@@ -398,13 +510,28 @@ pub fn append_known_hosts(path: &Path, scanned: &str) -> Result<bool, String> {
         .filter(|line| !line.is_empty())
         .collect();
 
-    let mut additions = String::new();
+    let mut candidates: Vec<String> = Vec::new();
     for line in scanned.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || known.contains(trimmed) {
+        if trimmed.is_empty() {
             continue;
         }
-        additions.push_str(trimmed);
+        candidates.push(trimmed.to_string());
+        if let Some(port) = port.filter(|port| *port != 22) {
+            for variant in with_port_form(trimmed, port) {
+                candidates.push(variant);
+            }
+        }
+    }
+
+    let mut additions = String::new();
+    let mut written: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for candidate in &candidates {
+        let line = candidate.as_str();
+        if known.contains(line) || !written.insert(line) {
+            continue;
+        }
+        additions.push_str(line);
         additions.push('\n');
     }
     if additions.is_empty() {
@@ -421,6 +548,29 @@ pub fn append_known_hosts(path: &Path, scanned: &str) -> Result<bool, String> {
         .map_err(|error| format!("{}: {error}", path.display()))?;
     set_mode(path, 0o600)?;
     Ok(true)
+}
+
+/// 把一行 `<host> <type> <key>` 变成 `<host> ...` 加 `[host]:port ...`。
+///
+/// 输入若已经是 `[host]:port` 形式则原样保留（不重复加）。`@cert-authority` 等
+/// 标记行第一列不是主机名，跳过——它们不是某台主机的查找条目。
+fn with_port_form(line: &str, port: u16) -> Vec<String> {
+    let mut fields = line.split_whitespace();
+    let Some(host_field) = fields.next() else {
+        return Vec::new();
+    };
+    if host_field.starts_with('@') || host_field.starts_with('[') {
+        return Vec::new();
+    }
+    let rest: Vec<&str> = fields.collect();
+    if rest.len() < 2 {
+        return Vec::new();
+    }
+    // 一条记录可能覆盖多个 name (`h1,h2`)，逐个加方括号端口。
+    host_field
+        .split(',')
+        .map(|name| format!("[{name}]:{port} {}", rest.join(" ")))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -586,6 +736,51 @@ mod tests {
         assert!(text.starts_with("[host]:2222 "), "{text}");
     }
 
+    /// 非默认端口时，靠 ssh 学到的**裸主机名**也要补一条 `[host]:port`。
+    ///
+    /// 真实 `ssh -p 2222 host` 查的是 `[host]:2222`；只写裸名会让用户点了
+    /// 「信任主机」之后仍然被 `StrictHostKeyChecking=yes` 拒绝——这正是
+    /// 2026-12-05 真机调试遇到的问题之一的具体形态。
+    #[test]
+    fn a_non_default_port_also_records_the_bracketed_lookup_form() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("known_hosts");
+        let keys = "10.11.0.76 ssh-ed25519 AAAAKEY\n";
+        assert!(append_known_hosts_for_port(&path, keys, Some(2222)).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("10.11.0.76 ssh-ed25519 AAAAKEY"), "{text}");
+        assert!(
+            text.contains("[10.11.0.76]:2222 ssh-ed25519 AAAAKEY"),
+            "{text}"
+        );
+    }
+
+    /// 默认端口 22 与未指定端口都不加方括号形式：`[host]:22` 不是 ssh 的查找键。
+    #[test]
+    fn the_default_port_adds_no_bracketed_form() {
+        for port in [None, Some(22)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("known_hosts");
+            append_known_hosts_for_port(&path, "host ssh-ed25519 K\n", port).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text, "host ssh-ed25519 K\n", "port {port:?}");
+        }
+    }
+
+    /// 已经是 `[host]:port` 的输入不再被二次包裹；多主机名逐个补。
+    #[test]
+    fn the_bracketed_form_is_not_double_wrapped() {
+        assert!(with_port_form("[host]:2222 ssh-ed25519 K", 2222).is_empty());
+        assert_eq!(
+            with_port_form("h1,h2 ssh-rsa K", 2200),
+            vec![
+                "[h1]:2200 ssh-rsa K".to_string(),
+                "[h2]:2200 ssh-rsa K".to_string()
+            ]
+        );
+        assert!(with_port_form("@cert-authority host ssh-rsa K", 2200).is_empty());
+    }
+
     /// 追加是幂等的：同一份扫描结果写两次只留一份。
     #[test]
     fn append_known_hosts_is_idempotent() {
@@ -729,5 +924,78 @@ mod tests {
     fn a_failing_command_surfaces_stderr() {
         let error = run_local_within("echo boom >&2; exit 3", Duration::from_secs(10)).unwrap_err();
         assert!(error.contains("boom"), "{error}");
+    }
+
+    // ---- 主机指纹：必须走用户 ssh 配置，而不是裸 ssh-keyscan ----
+
+    /// 学指纹的 ssh 必须用 `accept-new` + 临时 known_hosts。
+    ///
+    /// 断言的是参数契约，因为这条路径的关键性质「会不会绕过 ProxyJump/别名」
+    /// 只有在真实网络上才看得出（2026-12-05 实测：`ssh-keyscan 10.11.0.76`
+    /// 拿不到任何键，而 `ssh AgenticDev` 正常）。参数写错就是退回旧行为。
+    #[test]
+    fn learn_host_key_args_use_accept_new_and_a_private_known_hosts_file() {
+        let temp = Path::new("/tmp/yi-agent-known-hosts-test");
+        let args = learn_host_key_args("AgenticDev", None, temp);
+        for expected in [
+            "BatchMode=yes",
+            "ConnectTimeout=20",
+            "StrictHostKeyChecking=accept-new",
+            "GlobalKnownHostsFile=/dev/null",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == expected),
+                "missing `-o {expected}`: {args:?}"
+            );
+        }
+        assert!(
+            args.contains(&format!("UserKnownHostsFile={}", temp.display())),
+            "must isolate the learned key in a temp file: {args:?}"
+        );
+        // 别名原样传：改成解析后的 IP 就丢掉了 ProxyJump。
+        assert_eq!(args[args.len() - 2], "AgenticDev");
+        assert_eq!(args.last().unwrap(), "true");
+        // 绝不能因为「学指纹」就把校验关掉。
+        assert!(
+            !args.iter().any(|arg| arg == "StrictHostKeyChecking=no"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn learn_host_key_args_pass_the_port_with_lowercase_p() {
+        let args = learn_host_key_args("dev@host", Some(2222), Path::new("/tmp/kh"));
+        let index = args.iter().position(|arg| arg == "-p").expect("-p");
+        assert_eq!(args[index + 1], "2222");
+        assert_eq!(args[index + 2], "dev@host");
+    }
+
+    /// 本机可连 `localhost` 时才跑（真实 ssh 往返）。它验证的是「临时文件真的
+    /// 会被 ssh 写入公钥」这一条，参数形状由上面的测试钉住。
+    #[test]
+    fn learn_host_key_records_a_key_from_a_reachable_local_sshd() {
+        let reachable = run_local_within(
+            "nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1",
+            Duration::from_secs(5),
+        )
+        .is_ok();
+        if !reachable {
+            eprintln!("skipping: no local sshd on 127.0.0.1:22");
+            return;
+        }
+        let keys = learn_host_key("127.0.0.1", None).expect("local sshd should yield a key");
+        assert!(
+            keys.lines()
+                .all(|line| !line.starts_with('#') && !line.trim().is_empty()),
+            "only key lines may be returned: {keys:?}"
+        );
+        assert!(
+            keys.split_whitespace()
+                .any(|token| token.starts_with("ssh-")
+                    || token.starts_with("ecdsa-")
+                    || token.starts_with("sk-")),
+            "expected an SSH key type token: {keys:?}"
+        );
     }
 }
