@@ -73,11 +73,13 @@ describe("phone layout CSS", () => {
     expect(rule).toMatch(/white-space:\s*nowrap/);
   });
 
-  it("tints the safe-area bands so they read as panel, not as a void", () => {
-    // 上下两条安全区留白必须由 `body` 自己铺色。不铺色时它们是**没有背景**的区域，
-    // 深色主题下就是两条很长的黑边——正是用户报的「上下黑边太长」。`--panel` 与
-    // 底部 `MessageInput` / `StatusBar` 同色，留白与面板接成一片，看不出边界。
-    expect(css()).toMatch(/\[data-mobile="true"\]\s+body\s*\{[^}]*background:\s*var\(--panel\)/);
+  it("matches top safe area to surface and keeps bottom safe area as panel", () => {
+    // 上下两条安全区留白由 `body` 自己铺色：上半部分与正文 `.app-shell` 的 `--surface`
+    // 对齐，避免顶部出现一条与正文断层的色带；下半部分保持 `--panel`，与底部
+    // `MessageInput` / `StatusBar` 接成一片。50% 处的分界线完全被满屏 `.app-shell` 遮住。
+    expect(css()).toMatch(
+      /\[data-mobile="true"\]\s+body\s*\{[^}]*background:\s*linear-gradient\(\s*to bottom,\s*var\(--surface\)\s+50%,\s*var\(--panel\)\s+50%\s*\)/,
+    );
   });
 
   it("trims the bottom inset to the clearance the home indicator needs", () => {

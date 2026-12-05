@@ -263,11 +263,11 @@ html[data-font-scale] .prose {
   padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
   overflow: hidden;
-  /* 上下两条安全区留白由 `body` 自己铺色，而不是露出透明的空洞：iPhone 上
-   * 那 59pt / 34pt 才会呈现为与底部面板同色的连续区域，而不是"两条黑边"。
-   * `background-color` 默认铺满整个 border-box（含 padding 区），`--panel`
-   * 与 `MessageInput` / `StatusBar` 的底色一致，接缝因此不可见。 */
-  background: var(--panel);
+  /* 上下两条安全区留白由 `body` 自己铺色，而不是露出透明的空洞：
+   * 上半部分取 `--surface` 与正文 `.app-shell` 融为一体，下半部分取 `--panel`
+   * 与底部 `MessageInput` / `StatusBar` 接成一片；50% 处的交界线完全被满屏
+   * `.app-shell` 盖住，不可见。 */
+  background: linear-gradient(to bottom, var(--surface) 50%, var(--panel) 50%);
 }
 [data-mobile="true"] #root {
   height: 100%;
