@@ -477,6 +477,13 @@
 
 - [x] **组长编排工具卡摘要** — `toolSummary.ts:51-66` 给 `ask_lead` / `lead_create_thread` / `lead_send_message` / `lead_close_thread` / `lead_delete_thread` 各加一行摘要，字段名取自工具的实参约定（`message`、`title`、`thread_id`）。`ask_lead` 的标签由「向组长留言」改为「向组长发消息」（`:53`）——它现在会等回执，是双向通信而不是单向汇报。摘要仍复用既有 80 列单行截断（`:67`），无对应字段时回落裸工具名。判据：`cd desktop && npx vitest run src/lib/toolSummary.test.ts`（12 例）。
 
+## 手机端顶部安全区配色对齐正文 + 菜单按钮去衬底（spec 2026-12-05-mobile-top-color-and-menu-button-design）
+
+设计见 [2026-12-05-mobile-top-color-and-menu-button-design.md](../superpowers/specs/2026-12-05-mobile-top-color-and-menu-button-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-05-mobile-top-color-and-menu-button.md)。
+
+- [x] **顶部安全区对齐正文、底部保持面板色** — `[data-mobile="true"] body` 的 `background` 由单一 `var(--panel)` 改为硬切渐变 `linear-gradient(to bottom, var(--surface) 50%, var(--panel) 50%)`（`desktop/src/index.css:266-270`）。上半部取 `--surface` 与正文 `.app-shell` 的 `bg-surface`（`desktop/src/App.tsx:5368`）无缝衔接，消掉深色 `#171717`/`#0a0a0a`、浅色 `#f5f5f5`/`#ffffff` 之间那条断层色带；下半部仍取 `--panel` 与底部 `MessageInput` / `StatusBar` 接成一片。`50%` 分界线落在 `#root` / `.app-shell` 满屏内容背后被完全遮住，不可见；深浅主题随 CSS 变量自动跟随。`height` / `padding` / `overflow` 几何与桌面规则逐字节未改。判据：`desktop/src/mobileLayout.test.ts` 的 `matches top safe area to surface and keeps bottom safe area as panel`（正则钉住方向、token 顺序与两个 `50%` 停点）。
+- [x] **菜单按钮去掉衬底色块** — 手机端左上角抽屉开关按钮（`aria-label="会话列表"`，`desktop/src/App.tsx:5482`）移除 `bg-panel/80`，改为透明底直接浮在正文背景上；定位 `absolute left-1 top-1 z-10`、44px 触控目标 `size-11`、图标色 `text-fg-muted hover:text-fg` 与 `.app-main` 顶部让位内边距全部保留。判据：`desktop/src/App.test.tsx` 的 `floats the toggle over the chat column instead of a fixed rail` 新增 `expect(toggle.className).not.toMatch(/\bbg-/)`。
+
 ## 看板 UI/UX 重设计：统一顶栏、系统提示、卡片与详情抽屉（spec 2026-12-04-kanban-uiux-redesign-design）
 
 设计见 [2026-12-04-kanban-uiux-redesign-design.md](../superpowers/specs/2026-12-04-kanban-uiux-redesign-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-04-kanban-uiux-redesign.md)。
