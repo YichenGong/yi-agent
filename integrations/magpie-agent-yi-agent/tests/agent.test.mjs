@@ -56,7 +56,7 @@ test("agent declaration uses the models.json convention", () => {
   assert.match(agent.notice, /\/model default/);
 });
 
-test("package.json declares magpie metadata for Installed list", () => {
+test("package.json declares magpie metadata for Installed list and Discover cards", () => {
   const pkg = JSON.parse(
     readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"),
   );
@@ -203,14 +203,41 @@ test("connect maps every model and syncs subagent_model to the selection", () =>
     gateway: { v1: "http://127.0.0.1:3425/v1", key: "yi-agent-key" },
     model: { id: "anthropic/claude-sonnet-4-5", context: 200000 },
     models: [
-      { id: "anthropic/claude-sonnet-4-5", context: 200000 },
-      { id: "openai/gpt-4o", context: 128000 },
+      {
+        id: "anthropic/claude-sonnet-4-5",
+        context: 200000,
+        native_endpoints: ["/v1/messages"],
+        efforts: ["high", "low"],
+      },
+      {
+        id: "openai/gpt-5",
+        context: 128000,
+        native_endpoints: ["/v1/responses"],
+        efforts: ["xhigh", "medium", "unknown"],
+      },
+      {
+        id: "openai/gpt-4o",
+        context: 128000,
+        native_endpoints: ["/v1/chat/completions"],
+        efforts: [],
+      },
     ],
   };
   const out = connect(input);
-  assert.equal(out.models.length, 2);
+  assert.equal(out.models.length, 3);
   assert.equal(out.models[0].name, "magpie/anthropic/claude-sonnet-4-5");
-  assert.equal(out.models[1].name, "magpie/openai/gpt-4o");
+  assert.equal(out.models[0].api_style, "chat");
+  assert.deepEqual(out.models[0].reasoning_capabilities, {
+    chat: { supported: ["low", "high"], probed_at: 1 },
+  });
+  assert.equal(out.models[1].name, "magpie/openai/gpt-5");
+  assert.equal(out.models[1].api_style, "responses");
+  assert.deepEqual(out.models[1].reasoning_capabilities, {
+    responses: { supported: ["medium", "xhigh"], probed_at: 1 },
+  });
+  assert.equal(out.models[2].name, "magpie/openai/gpt-4o");
+  assert.equal(out.models[2].api_style, "chat");
+  assert.equal(out.models[2].reasoning_capabilities, undefined);
   assert.equal(out.subagent_model, "magpie/anthropic/claude-sonnet-4-5");
   assert.deepEqual(out.subagent_role_models, {});
 });
@@ -336,7 +363,14 @@ test("no existing config file: connect creates it, disconnect removes it", () =>
   const input = {
     gateway: { v1: "g/v1", key: "k" },
     model: { id: "a", context: 100 },
-    models: [{ id: "a", context: 100 }],
+    models: [
+      {
+        id: "a",
+        context: 100,
+        native_endpoints: ["/v1/responses"],
+        efforts: ["high", "none"],
+      },
+    ],
   };
   const out = connect(input);
   const backup = snapshotKeys(original, MANAGED_KEYS);
@@ -347,6 +381,10 @@ test("no existing config file: connect creates it, disconnect removes it", () =>
   assert.equal(connected.subagent_model, "magpie/a");
   assert.deepEqual(connected.subagent_role_models, {});
   assert.equal(connected.models.length, 1);
+  assert.equal(connected.models[0].api_style, "responses");
+  assert.deepEqual(connected.models[0].reasoning_capabilities, {
+    responses: { supported: ["none", "high"], probed_at: 1 },
+  });
 
   restore(path, backup);
   assert.deepEqual(loadModels(path), {}, "disconnect must remove every managed key");

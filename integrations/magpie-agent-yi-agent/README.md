@@ -79,19 +79,23 @@ otherwise to avoid unnecessary protocol translation.
   Magpie expands a `$VAR` in a declared path, and an unset variable expands to
   an empty string, which would leave Magpie writing `/models.json`. Use the
   default location, or leave this plugin off.
-- **Desktop hot-reloads `models.json`; a running TUI does not.** Yi Agent
-  Desktop watches `models.json` and picks up changes automatically. Yi Agent's
-  TUI reads `models.json` at startup and re-reads it only when you switch the
-  model with `/model`. After connecting, switching models, or disconnecting in
-  Magpie, a TUI that was already running keeps using the old model — restart
-  it, or run `/model default` to pick up the change.
+- **Desktop reloads `models.json` lazily; a running TUI does not.** Yi Agent
+  Desktop re-reads `models.json` automatically for new or resumed threads,
+  subagent spawns, and when you open the model picker; already-open Desktop
+  threads keep their active model until you switch models in the picker or start
+  a new thread. Yi Agent's TUI reads `models.json` at startup and re-reads it
+  only when you switch the model with `/model`. After connecting, switching
+  models, or disconnecting in Magpie, a TUI that was already running keeps using
+  the old model — restart it, or run `/model default` to pick up the change.
 - **Known limitation (technical debt): Magpie's "Provider in model names" setting has no effect yet.**
   Magpie passes each model's formatted display name in `model.name`, but Yi Agent's
   `ModelEntry` currently has no separate `display_name` field — `models[].name` is
   both the lookup key (referenced by `default_model` as `magpie/<id>`) and the UI
   label, so the plugin cannot substitute `model.name` into `models[].name`. In
   addition, Magpie's agent-plugin schema (`agentplug.Desc`) does not yet expose a
-  `noNames` flag for plugins to hide or mute that dropdown in the Agent detail UI.
+  `noNames` flag for plugins to annotate Magpie's model-name controls in
+  Settings, Routing, and provider settings with a notice that the setting does
+  not affect Yi Agent.
   Once Yi Agent adds a `display_name` field on `ModelEntry` (and renders it in
   Desktop/TUI pickers), wire `display_name: model.name` in `toEntry()` to enable
   this setting end-to-end.

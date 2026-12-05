@@ -60,7 +60,7 @@ export const agent = {
   model: "default_model",
   prefix: PREFIX,
   notice:
-    "Yi Agent Desktop hot-reloads models.json automatically. A running yi-agent TUI does not — restart it, or run /model default after connecting or switching, to pick up the new model.",
+    "Yi Agent Desktop picks up models.json changes automatically for new or resumed threads, subagents, and when opening the model picker (existing open threads keep their current model until switched). A running yi-agent TUI does not — restart it, or run /model default after connecting or switching.",
 };
 
 // Picks the OpenAI wire channel from Magpie's `native_endpoints`:
