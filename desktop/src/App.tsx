@@ -5617,6 +5617,10 @@ export default function App() {
                         // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
                         onLoadFullItem={loadFullToolItem}
                         structuralVersion={current?.session.structuralVersion ?? 0}
+                        // 折叠态 CoT 走马灯只驱动「仍在流式思考」的那一块：只有尾部
+                        // 且 id 命中 activeReasoningId 的块会拿到 streaming=true，
+                        // 历史块恒为 false，保持 HistoryWindow 冻结不重绘。
+                        activeReasoningId={current?.session.activeReasoningId ?? null}
                         // 纯文本增长（流式 delta / CoT 摘要）不会动结构版本，但
                         // 跟随贴底必须知道它：回答被 CoT 块或工具卡顶到非尾部时，
                         // 「尾部文本」信号恒为空，视口会冻住（真机可复现）。
