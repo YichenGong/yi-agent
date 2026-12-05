@@ -64,6 +64,13 @@ otherwise to avoid unnecessary protocol translation.
   entries in `models`. Clearing them to `{}` during connection prevents stale
   references to temporarily swapped-out user entries, and ensures any
   `magpie/...` role overrides set while connected are cleaned up on disconnect.
+  Note: Magpie's agent-plugin schema (`agentplug.Desc`) currently exposes only a
+  single primary model selector per plugin — it does not yet support extra
+  plugin-defined fields for `subagent_model` or per-role `subagent_role_models`
+  in Magpie's Agent detail UI. Any role overrides edited inside Yi Agent while
+  connected will also be reset to `{}` on the next Magpie model switch or
+  catalog sync. Supporting per-role selection in Magpie's UI requires either
+  multi-field support in Magpie's plugin protocol or built-in agent integration.
 - **Reasoning effort capabilities are only written when known.** When Magpie
   reports a non-empty `efforts` list for a model, the plugin seeds
   `reasoning_capabilities.<channel>.supported` so Yi Agent's picker shows the
