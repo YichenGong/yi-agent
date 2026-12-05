@@ -26,6 +26,18 @@ const PREFIX = "magpie/";
 // make serde reject the whole entry, so it is omitted instead of passed through.
 const U32_MAX = 4294967295;
 
+// Reasoning effort tiers accepted by Yi Agent, in UI display order
+// (mirrors `REASONING_TIERS` in `yi-agent-runtime/src/models.rs`).
+const REASONING_TIERS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
 // Magpie's Agents page draws the row icon from the agent module's own `icon`
 // (agentplug Desc.Icon) and does not fall back to package.json's
 // `magpie.icon` — that one only feeds the Installed list. moejs cannot read
@@ -38,6 +50,9 @@ export const agent = {
   id: "yi-agent",
   name: "Yi Agent",
   bin: "yi-agent",
+  // Lets Magpie detect Desktop-only installs where `yi-agent` is not on PATH
+  // and `models.json` has not been written yet.
+  dir: "~/.yi-agent",
   icon: ICON_PNG,
   // The file Magpie edits. `~` is expanded by Magpie to the user's HOME.
   config: "~/.yi-agent/models.json",
@@ -45,8 +60,49 @@ export const agent = {
   model: "default_model",
   prefix: PREFIX,
   notice:
-    "A running yi-agent TUI does not hot-reload models.json — restart it, or run /model default after connecting or switching, to pick up the new model.",
+    "Yi Agent Desktop hot-reloads models.json automatically. A running yi-agent TUI does not — restart it, or run /model default after connecting or switching, to pick up the new model.",
 };
+
+// Picks the OpenAI wire channel from Magpie's `native_endpoints`:
+// - `/v1/responses` available natively -> "responses"
+// - otherwise (Chat-native, Anthropic-native, translated subscriptions, or
+//   heterogeneous groups) -> "chat", because Yi Agent's `"auto"` defaults to
+//   `/v1/responses` and Magpie exposes `/v1/responses` for every model.
+function pickApiStyle(model) {
+  const endpoints =
+    model && Array.isArray(model.native_endpoints) ? model.native_endpoints : null;
+  if (!endpoints || endpoints.length === 0) {
+    return "chat";
+  }
+  if (endpoints.includes("/v1/responses")) {
+    return "responses";
+  }
+  return "chat";
+}
+
+// Maps Magpie's `efforts` array onto Yi Agent's `reasoning_capabilities` slot
+// for the entry's active channel. Only emitted when Magpie reports at least one
+// supported tier: Magpie sends `efforts: []` for models whose capability is
+// unknown too, and writing `supported: []` (with no `error`) tells Yi Agent's
+// allowlist that zero tiers are allowed.
+function buildReasoningCapabilities(model, apiStyle) {
+  const raw = model && Array.isArray(model.efforts) ? model.efforts : [];
+  if (raw.length === 0) {
+    return undefined;
+  }
+  const seen = new Set(raw.filter((tier) => typeof tier === "string"));
+  const supported = REASONING_TIERS.filter((tier) => seen.has(tier));
+  if (supported.length === 0) {
+    return undefined;
+  }
+  const channel = apiStyle === "responses" ? "responses" : "chat";
+  return {
+    [channel]: {
+      supported,
+      probed_at: 1,
+    },
+  };
+}
 
 // A Magpie model id (e.g. "anthropic/claude-sonnet-4-5") mapped to a Yi Agent
 // catalog entry. Every model is surfaced as provider "openai" pointing at the
@@ -54,12 +110,14 @@ export const agent = {
 // to whatever API the model speaks.
 function toEntry(model, gateway) {
   const id = model && typeof model.id === "string" ? model.id : "";
+  const apiStyle = pickApiStyle(model);
   const entry = {
     name: PREFIX + id,
     provider: "openai",
     api_url: gateway.v1,
     api_key: gateway.key,
     model: id,
+    api_style: apiStyle,
   };
   const context = model && model.context;
   if (
@@ -69,6 +127,10 @@ function toEntry(model, gateway) {
     context <= U32_MAX
   ) {
     entry.context_length = context;
+  }
+  const caps = buildReasoningCapabilities(model, apiStyle);
+  if (caps !== undefined) {
+    entry.reasoning_capabilities = caps;
   }
   return entry;
 }
@@ -88,7 +150,14 @@ export function connect(input) {
     .map((m) => toEntry(m, gateway))
     .filter((e) => e.model !== "");
 
-  const result = { models: entries };
+  // `subagent_role_models` (explore/plan/coding/review/chore) references entry
+  // names in `models`. Returning `{}` makes Magpie back up the user's role
+  // overrides, clear dangling references while connected, and restore (or
+  // delete any magpie-bound overrides) on disconnect.
+  const result = {
+    models: entries,
+    subagent_role_models: {},
+  };
 
   // default_model is written by Magpie as `prefix + model.id`. subagent_model
   // must name an entry that exists in `models`, so while connected it points at
@@ -105,4 +174,10 @@ export function connect(input) {
 }
 
 // Test seams only. Magpie ignores every export other than `agent`/`connect`.
-export const _internal = { PREFIX, toEntry };
+export const _internal = {
+  PREFIX,
+  REASONING_TIERS,
+  pickApiStyle,
+  buildReasoningCapabilities,
+  toEntry,
+};

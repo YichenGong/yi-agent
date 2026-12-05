@@ -16,8 +16,9 @@ and everything goes back to how you had it.
 ## What it does
 
 Yi Agent keeps its machine-wide model catalog in `~/.yi-agent/models.json` (a
-JSON object with `models`, `default_model` and `subagent_model`). While the
-agent is connected, Magpie rewrites that file:
+JSON object with `models`, `default_model`, `subagent_model`, and
+`subagent_role_models`). While the agent is connected, Magpie rewrites that
+file:
 
 | Yi Agent field | Value written while connected |
 | --- | --- |
@@ -26,12 +27,17 @@ agent is connected, Magpie rewrites that file:
 | `models[].api_url` | `gateway.v1` (the gateway's OpenAI-compatible `/v1` root) |
 | `models[].api_key` | the key Magpie assigned to Yi Agent |
 | `models[].model` | the Magpie model id, passed through unchanged |
+| `models[].api_style` | `"responses"` when Magpie reports `/v1/responses` in `native_endpoints`, otherwise `"chat"` |
 | `models[].context_length` | filled in when Magpie reports a valid positive context length |
+| `models[].reasoning_capabilities` | filled for the entry's active channel (`responses` or `chat`) when Magpie reports non-empty supported `efforts` |
 | `default_model` | written by Magpie as `magpie/` + the selected model id |
 | `subagent_model` | `magpie/` + the selected model id while connected |
+| `subagent_role_models` | `{}` while connected (original per-role overrides backed up and restored on disconnect) |
 
 The gateway translates requests to whatever API each model speaks, so Yi Agent
-talks to every Magpie model through one OpenAI-compatible endpoint.
+talks to every Magpie model through its OpenAI-compatible `/v1` gateway, using
+`/v1/responses` only for models that speak Responses natively and `/v1/chat/completions`
+otherwise to avoid unnecessary protocol translation.
 
 ## Things to know
 
@@ -53,6 +59,17 @@ talks to every Magpie model through one OpenAI-compatible endpoint.
   the plugin points `subagent_model` at the current Magpie model instead. On
   disconnect Magpie restores your original value (or removes the key if it
   wasn't there).
+- **`subagent_role_models` is cleared while connected and restored on disconnect.**
+  Per-role overrides (`explore`, `plan`, `coding`, `review`, `chore`) also name
+  entries in `models`. Clearing them to `{}` during connection prevents stale
+  references to temporarily swapped-out user entries, and ensures any
+  `magpie/...` role overrides set while connected are cleaned up on disconnect.
+- **Reasoning effort capabilities are only written when known.** When Magpie
+  reports a non-empty `efforts` list for a model, the plugin seeds
+  `reasoning_capabilities.<channel>.supported` so Yi Agent's picker shows the
+  right tiers immediately without probing. When Magpie reports `efforts: []`,
+  the field is omitted (leaving capability unknown) so Yi Agent does not treat
+  an uncatalogued model as supporting zero tiers.
 - **Path: a custom `YI_AGENT_HOME` is not supported.** The config path is
   fixed at `~/.yi-agent/models.json`. Yi Agent also reads `YI_AGENT_HOME`, but
   this plugin does not: it declares the literal `~/.yi-agent/models.json`, so
@@ -62,11 +79,22 @@ talks to every Magpie model through one OpenAI-compatible endpoint.
   Magpie expands a `$VAR` in a declared path, and an unset variable expands to
   an empty string, which would leave Magpie writing `/models.json`. Use the
   default location, or leave this plugin off.
-- **A running TUI does not hot-reload the model.** Yi Agent's TUI reads
-  `models.json` at startup and re-reads it only when you switch the model with
-  `/model`. After connecting, switching models, or disconnecting in Magpie, a
-  TUI that was already running keeps using the old model — restart it, or run
-  `/model default` to pick up the change.
+- **Desktop hot-reloads `models.json`; a running TUI does not.** Yi Agent
+  Desktop watches `models.json` and picks up changes automatically. Yi Agent's
+  TUI reads `models.json` at startup and re-reads it only when you switch the
+  model with `/model`. After connecting, switching models, or disconnecting in
+  Magpie, a TUI that was already running keeps using the old model — restart
+  it, or run `/model default` to pick up the change.
+- **Known limitation (technical debt): Magpie's "Provider in model names" setting has no effect yet.**
+  Magpie passes each model's formatted display name in `model.name`, but Yi Agent's
+  `ModelEntry` currently has no separate `display_name` field — `models[].name` is
+  both the lookup key (referenced by `default_model` as `magpie/<id>`) and the UI
+  label, so the plugin cannot substitute `model.name` into `models[].name`. In
+  addition, Magpie's agent-plugin schema (`agentplug.Desc`) does not yet expose a
+  `noNames` flag for plugins to hide or mute that dropdown in the Agent detail UI.
+  Once Yi Agent adds a `display_name` field on `ModelEntry` (and renders it in
+  Desktop/TUI pickers), wire `display_name: model.name` in `toEntry()` to enable
+  this setting end-to-end.
 
 ## Development
 
