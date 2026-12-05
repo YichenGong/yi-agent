@@ -4171,6 +4171,8 @@ describe("App mobile layout (phone client)", () => {
     expect(toggle.className).toContain("absolute");
     // 手机端唯一会话入口：44px 触控目标（Apple HIG）不能丢。
     expect(toggle.className).toContain("size-11");
+    // 菜单按钮不带衬底色块，直接透明浮在正文背景上。
+    expect(toggle.className).not.toMatch(/\bbg-/);
     // 收起态：抽屉未打开时按钮必须报 aria-expanded="false"。
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });

@@ -5486,7 +5486,7 @@ export default function App() {
                 // 不再占一条常驻的左侧竖条——抽屉本身是 fixed 离屏的，收起时聊天区
                 // 因此能拿满整宽。顶部让位内边距由 .app-main 提供（见 index.css），
                 // 免得按钮压住首条消息或看板顶栏。
-                className="absolute left-1 top-1 z-10 flex size-11 items-center justify-center rounded-md bg-panel/80 text-fg-muted hover:text-fg"
+                className="absolute left-1 top-1 z-10 flex size-11 items-center justify-center rounded-md text-fg-muted hover:text-fg"
               >
                 <svg
                   viewBox="0 0 16 16"
