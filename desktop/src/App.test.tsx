@@ -9983,13 +9983,83 @@ describe("App 项目看板入口", () => {
       state: "ok",
       board: { cards: [{ id: "p1", title: "手机端项目卡", state: "queued" }] },
     });
-    render(<App />);
+    const { container } = render(<App />);
+    await waitFor(() => expect(screen.getByLabelText("会话列表")).toBeTruthy());
+    fireEvent.click(screen.getByLabelText("会话列表"));
+    expect(container.querySelector(".app-sidebar")!.className).toContain("sidebar-open");
     await waitFor(() =>
       expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
     );
     fireEvent.click(document.querySelector('[data-kanban-row="/proj"]')!);
     expect(await screen.findByText("手机端项目卡")).toBeTruthy();
     expect(document.querySelector("[data-mobile-kanban]")).not.toBeNull();
+    // 手机上从侧栏点进看板后，抽屉应自动收起（与选中会话一致），不挡住看板主视图。
+    expect(container.querySelector(".app-sidebar")!.className).not.toContain("sidebar-open");
+  });
+
+  it("手机端命中缓存且 listAll 返回 unchanged 时，连接就绪后仍能露出看板入口", async () => {
+    // 冷启动场景：手机先从 localStorage 画出缓存的项目列表，此时连接尚未就绪
+    // （首次 `kanban/installed` 不会成功）；随后握手连上，服务端 `thread/listAll`
+    // 命中 ETag 返回 `{ unchanged: true }`，`sess.groups` 引用不变。连接就绪后
+    // 仍必须补查一次 `kanban/installed`，否则侧栏里的看板常驻行永远不出现。
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({
+        url: "wss://relay.test/ws",
+        token: "yia_tok",
+        projects: [{ profileId: "local", session: "s1" }],
+      }),
+    );
+    localStorage.setItem(
+      "yi-agent.threadListCache",
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        selectedId: null,
+        etag: "v1:cached-etag",
+        pinned: [],
+        groups: [
+          {
+            workspace: "/proj",
+            exists: true,
+            threads: [
+              {
+                thread_id: "t1",
+                cwd: "/proj",
+                model: "m",
+                created_at: 0,
+                updated_at: 0,
+                title: "cached-one",
+                permission_mode: "normal",
+                status: "idle",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    state.dataSources["thread/listAll"] = () => ({
+      unchanged: true,
+      etag: "v1:cached-etag",
+    });
+    // 模拟握手尚未完成前的失败（或连接前无响应），握手后 `kanban/installed` 才可用。
+    let connected = false;
+    const origInit = state.dataSources["initialize"];
+    state.dataSources["initialize"] = (params) => {
+      connected = true;
+      return origInit ? origInit(params) : { capabilities: {} };
+    };
+    state.dataSources["kanban/installed"] = () => {
+      if (!connected) throw new Error("not connected");
+      return { installed: ["/proj"] };
+    };
+
+    render(<App />);
+    // 缓存项目已先画出来，随后握手完成、listAll 返回 unchanged。
+    expect(document.querySelector('[data-ws-header="/proj"]')).not.toBeNull();
+    await waitFor(() =>
+      expect(document.querySelector('[data-kanban-row="/proj"]')).not.toBeNull(),
+    );
   });
 
   it("看板打开时只有一层顶栏：项目名与「关闭看板」都在统一顶栏内", async () => {
