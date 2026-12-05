@@ -1621,15 +1621,20 @@ export default function App() {
   }, []);
 
   /**
-   * `thread/listAll` 的分组变化时重读「哪些项目装了看板」。
+   * `thread/listAll` 的分组变化或连接就绪时重读「哪些项目装了看板」。
    *
    * 这里必须显式依赖 `sess.groups`：`refreshKanbanAdded` 读的是 `groupsRef`、
    * 身份稳定（依赖数组为空），只依赖它是不会在分组变化时重跑的。`sess.workspaces`
    * （`workspace/list`）不参与：入口挂在组头上，而组头只来自 `thread/listAll`。
+   *
+   * 同时依赖 `status`：手机冷启动先用本地缓存渲染分组，此时连接尚未就绪，首次
+   * `kanban/installed` 会失败并把 `kanbanAdded` 置空；随后握手成功且 `thread/listAll`
+   * 命中 ETag 返回 `unchanged: true` 时，`sess.groups` 引用不变，若不监听
+   * `status === "connected"`，侧栏看板入口就会一直不出现。
    */
   useEffect(() => {
     void refreshKanbanAdded();
-  }, [refreshKanbanAdded, sess.groups]);
+  }, [refreshKanbanAdded, sess.groups, status]);
 
   /**
    * 页面离开：**尽力**通知一次旁问退出（spec §6.4）。
@@ -5427,6 +5432,7 @@ export default function App() {
               // 另一条也就不再打扰。
               onOpenKanban={(cwd: string) => {
                 setKanbanProject(cwd);
+                if (isMobile) sess.setSidebarOpen(false);
                 if (!hasSeenKanbanGuide()) setKanbanGuideOpen(true);
               }}
               // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
@@ -5473,6 +5479,7 @@ export default function App() {
                   // ——`refreshThreads` 走 `rpc()`，没有客户端时只会安静地返回 null。
                   if (clientRef.current !== null && status === "connected") {
                     void sess.refreshThreads();
+                    void refreshKanbanAdded();
                   }
                 }}
                 // 手机上的唯一会话入口：44px 触控目标（Apple HIG），浮在主列左上角，
