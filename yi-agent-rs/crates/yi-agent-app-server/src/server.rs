@@ -121,15 +121,12 @@ pub(crate) mod watchman;
 
 #[allow(unused_imports)]
 pub(crate) use migration::{
-    migrate_legacy_model_keys_on_startup, migrate_legacy_registry_file,
-    migrate_legacy_resident_requests_on_startup,
+    cleanup_legacy_watchman_on_startup, migrate_legacy_model_keys_on_startup,
+    migrate_legacy_registry_file, migrate_legacy_resident_requests_on_startup,
 };
-#[cfg(test)]
-pub(crate) use watchman::ensure_watchman_installed_in;
 #[allow(unused_imports)]
 pub(crate) use watchman::{
-    agent_trace_row, production_watchman_install, production_watchman_uninstall,
-    project_has_plugin_manifest, should_evict, skills_home_from, watchman_home_from,
+    agent_trace_row, project_has_plugin_manifest, should_evict, skills_home_from,
 };
 
 pub(crate) use resident_watch::spawn_resident_watch_loop;
@@ -357,15 +354,6 @@ pub(crate) struct RuntimeAttachments {
     /// 注入的理由同 `lead_inbox`：`thread/view/read` 读它与写它的 watcher 必须
     /// 是**同一个** `Arc`，测试也要能在主循环之外往同一张表里塞帧。
     pub(crate) view_frames: ViewFrames,
-    /// 安装常驻值守（macOS LaunchAgent）。可注入的理由同 `launcher`：测试里
-    /// 绝不能真的调 `launchctl`，也绝不能碰用户真实的 `~/Library/LaunchAgents`。
-    pub(crate) watchman_install: WatchmanInstall,
-    /// 卸载常驻值守。可注入的理由同 `watchman_install`。
-    pub(crate) watchman_uninstall: WatchmanUninstall,
-    /// 值守安装/卸载所针对的 home（生产：真实 `$HOME`；测试：tempdir）。
-    /// 它是「往哪个 `Library/LaunchAgents` 写」与「读哪个 plist 判已装」的
-    /// 唯一来源，抽出来测试才不会误判真实 home 里的安装状态。
-    pub(crate) watchman_home: PathBuf,
     /// 组长信箱:普通会话经 `ask_lead` 投递的消息进这里,主循环的
     /// `select!` 分支消费它。与 `theme`/`git_diff` 同样的注入理由——测试要在
     /// 主循环之外拿到**同一个**实例投递,自造一份会投进没人听的通道。
@@ -375,14 +363,6 @@ pub(crate) struct RuntimeAttachments {
     /// 注入理由:测试要能观察主循环是否被请求,工具侧只需要一个 clone。
     pub(crate) lead_action_inbox: crate::lead::LeadActionInbox,
 }
-
-/// Installs the resident watchman (macOS LaunchAgent) for `exe` under `home`;
-/// see [`yi_agent_supervisors::watchman::install`].
-pub(crate) type WatchmanInstall = Arc<dyn Fn(&Path, &Path) -> Result<(), String> + Send + Sync>;
-
-/// Removes the resident watchman under `home`; see
-/// [`yi_agent_supervisors::watchman::uninstall`].
-pub(crate) type WatchmanUninstall = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 #[cfg(test)]
 mod path_semantics_tests;
@@ -485,9 +465,6 @@ mod theme_watcher_tests;
 
 #[cfg(test)]
 mod git_diff_watcher_tests;
-
-#[cfg(test)]
-mod watchman_install_tests;
 
 #[cfg(test)]
 mod evict_idle_tests;

@@ -3,8 +3,8 @@ import { RPC } from "./routes";
 /**
  * 宿主设置的 RPC 接缝形状。
  *
- * 与 `watchman.ts` 的 `RpcCallFn` 同因：`App` 手上的 `hostCall` 是非泛型的
- * `(method, params) => Promise<unknown>`，声明成泛型会让它无法直接赋值。
+ * `App` 手上的 `hostCall` 是非泛型的 `(method, params) => Promise<unknown>`，
+ * 声明成泛型会让它无法直接赋值。
  */
 export type HostSettingsCall = (
   method: string,
@@ -15,7 +15,7 @@ export type HostSettingsCall = (
  * 「灵动岛」开关——宿主级偏好，落在 `<workdir>/.yi-agent/preferences.json`。
  *
  * 它已经不在 `yi-agent-flags` 里了（那个开关只对 dev 构建生效）。毕业后与主题、
- * 字号、后台值守同源：走 `ui/settings/*`，桌面壳启动时也直接读这个键决定要不要
+ * 字号同源：走 `ui/settings/*`，桌面壳启动时也直接读这个键决定要不要
  * 预先建窗。键名必须与 Rust 侧 `settings_store::DYNAMIC_ISLAND_KEY` 逐字一致。
  */
 export const DYNAMIC_ISLAND_KEY = "dynamic_island_enabled";

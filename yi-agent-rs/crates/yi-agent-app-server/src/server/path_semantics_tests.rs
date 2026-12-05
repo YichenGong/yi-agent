@@ -1,14 +1,6 @@
 use super::*;
 
 #[test]
-fn watchman_home_is_the_real_home_not_the_instance_home() {
-    assert_eq!(
-        watchman_home_from(Some(std::ffi::OsStr::new("/Users/me"))),
-        PathBuf::from("/Users/me")
-    );
-}
-
-#[test]
 fn skills_home_follows_the_instance_override_and_normalizes_it() {
     assert_eq!(
         skills_home_from(

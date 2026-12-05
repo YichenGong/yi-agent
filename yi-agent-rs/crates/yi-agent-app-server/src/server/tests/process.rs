@@ -1295,8 +1295,6 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let view_frames: crate::server::ViewFrames = Arc::new(Mutex::new(HashMap::new()));
         let lead_inbox = crate::lead::LeadInbox::new();
         let lead_action_inbox = crate::lead::LeadActionInbox::new();
-        let watchman: crate::server::WatchmanInstall = Arc::new(|_, _| Ok(()));
-        let unwatchman: crate::server::WatchmanUninstall = Arc::new(|_| Ok(()));
         let build_agent = build_test_agent;
 
         // 两个兄弟守望者的 task:收 ping 直到 ping 端被丢的循环。本测试持有 ping
@@ -1344,10 +1342,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 probes: &probes,
                 kanban_wakes: &kanban_wakes,
                 onboarding_preferences_path: &dir.path().join("preferences.json"),
-                watchman_home: dir.path(),
                 resident_dir: dir.path(),
-                watchman_install: &watchman,
-                watchman_uninstall: &unwatchman,
                 uploads: &mut uploads,
                 threads: &mut threads,
                 workspaces: &workspaces,

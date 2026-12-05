@@ -29,8 +29,7 @@ use yi_agent_core::Provider;
 use yi_agent_runtime::bootstrap::ToolSetup as HeadlessSetup;
 
 use crate::config::{
-    AgentAction, Cli, Command, DaemonAction, FlagsAction, PairAction, ResidentAction,
-    ScheduleAction,
+    AgentAction, Cli, Command, DaemonAction, FlagsAction, PairAction, ScheduleAction,
 };
 
 fn format_ipc_error(code: yi_agent_store::ipc::IpcErrorCode, message: Option<String>) -> String {
@@ -124,13 +123,6 @@ fn main() -> Result<()> {
         Some(Command::Kanban { .. }) => unreachable!("handled before tracing init"),
         Some(Command::Pair { ref action }) => run_pair(action),
         Some(Command::Flags { ref action }) => run_flags(action),
-        Some(Command::Resident { ref action }) => match action {
-            // 死循环（或 HOME 缺失时 exit），正常控制流不会回到这里。
-            ResidentAction::Watch { interval_secs } => {
-                run_resident_watch(*interval_secs);
-                Ok(())
-            }
-        },
         Some(Command::Resume {
             ref thread_id,
             last,
@@ -326,24 +318,6 @@ fn run_flags(action: &FlagsAction) -> Result<()> {
         std::process::exit(code);
     }
     Ok(())
-}
-
-/// 常驻值守循环。由 launchd 托管，KeepAlive 负责它自己的存活。
-///
-/// 通用：读通用常驻登记，保证登记在册的项目各有一个活着的 daemon。见
-/// `yi_agent_supervisors::watch`（同一份逻辑也被 app-server 内循环调用）。
-fn run_resident_watch(interval_secs: u64) {
-    let Some(resident_dir) = yi_agent_store::resident::default_dir() else {
-        eprintln!("yi-agent: cannot run the resident watch: HOME is not set");
-        std::process::exit(1);
-    };
-    let interval = std::time::Duration::from_secs(interval_secs);
-    loop {
-        yi_agent_supervisors::watch::once_unattended(&resident_dir, &mut |projects| {
-            yi_agent_supervisors::watch::ensure_daemons(projects);
-        });
-        std::thread::sleep(interval);
-    }
 }
 
 /// `ABCD-EFGH` + `(valid 300s)` — pure so it can be unit-tested.
@@ -4153,7 +4127,6 @@ mod tests {
             vec!["yi-agent", "run", "hi"],
             vec!["yi-agent", "app-server", "--listen", "stdio://"],
             vec!["yi-agent", "daemon", "status"],
-            vec!["yi-agent", "resident", "watch"],
             vec!["yi-agent", "web"],
             vec!["yi-agent", "agents"],
             vec!["yi-agent", "completions", "zsh"],
@@ -7309,34 +7282,26 @@ mod tests {
         drop(daemon);
     }
 
+    /// `yi-agent resident watch` was the launchd-driven watch loop. The feature
+    /// (and its LaunchAgent installer) is gone, so the subcommand must no longer
+    /// parse — a machine still running an old plist must fail fast rather than
+    /// silently drive a loop the product no longer owns.
     #[test]
-    fn resident_watch_parses_with_a_default_interval() {
-        let cli = Cli::try_parse_from(["yi-agent", "resident", "watch"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Resident {
-                action: ResidentAction::Watch { interval_secs: 30 }
-            })
-        ));
+    fn resident_watch_is_gone() {
+        assert!(
+            Cli::try_parse_from(["yi-agent", "resident", "watch"]).is_err(),
+            "the resident watch subcommand must no longer exist"
+        );
     }
 
-    /// 旧别名 `boards` 已随看板面删除。这是个**有意的**破坏性变更：一台尚未
-    /// 重装 launchd plist 的机器仍会跑 `boards watch`，它将在下次登录时解析
-    /// 失败（直到重装值守）。现代替品是通用子命令 `resident watch`。
+    /// 旧别名 `boards` 已随看板面删除，通用子命令 `resident watch` 也随后台值守
+    /// 功能整体移除。两者都不得回来。
     #[test]
     fn the_legacy_boards_alias_is_gone() {
         assert!(
             Cli::try_parse_from(["yi-agent", "boards", "watch"]).is_err(),
             "the board-named alias must not come back"
         );
-        // 通用子命令仍在，且是唯一入口。
-        let cli = Cli::try_parse_from(["yi-agent", "resident", "watch"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Resident {
-                action: ResidentAction::Watch { interval_secs: 30 }
-            })
-        ));
     }
 
     #[test]

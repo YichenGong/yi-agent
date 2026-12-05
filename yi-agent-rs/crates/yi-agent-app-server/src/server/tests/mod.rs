@@ -641,8 +641,6 @@ pub(crate) struct Harness {
         Arc<StdMutex<Option<Arc<crate::side_conversation::SideAppBridge>>>>,
 }
 
-pub(crate) type WatchmanCalls = Arc<StdMutex<Vec<(bool, PathBuf)>>>;
-
 /// 在 hub 建好之后才构造旁支桥接的工厂。
 ///
 /// 为什么是工厂而不是现成的 `SideAppBridge`:桥接必须持有**主循环自己那个**
@@ -736,29 +734,11 @@ impl Harness {
         scope: Scope,
         side_bridge: Option<SideBridgeFactory>,
     ) -> Self {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
         Self::with_config_and_scope_and_watchman(
             test_config(),
             build_test_agent,
             PERMISSION_TIMEOUT,
             scope,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
             crate::lead_gate::constant(false),
             side_bridge,
             Arc::new(|| true),
@@ -775,9 +755,6 @@ impl Harness {
     /// 现读的，而不是装配时的快照。
     #[allow(dead_code)]
     pub(crate) async fn with_scope_and_kanban(scope: Scope, enabled: bool) -> Self {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
         let switch = Arc::new(std::sync::atomic::AtomicBool::new(enabled));
         let gate: crate::kanban_gate::KanbanGate = {
             let switch = Arc::clone(&switch);
@@ -788,21 +765,6 @@ impl Harness {
             build_test_agent,
             PERMISSION_TIMEOUT,
             scope,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
             crate::lead_gate::constant(false),
             None,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
@@ -835,29 +797,11 @@ impl Harness {
     /// `with_scope` 同一形状。需要注入注册表的用例走下面那个构造器。
     #[allow(dead_code)]
     pub(crate) async fn with_side_flag(enabled: bool) -> Self {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
         Self::with_config_and_scope_and_watchman_in(
             test_config(),
             build_test_agent,
             PERMISSION_TIMEOUT,
             Scope::Admin,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
             crate::lead_gate::constant(false),
             None,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
@@ -876,29 +820,11 @@ impl Harness {
         side_bridge: Option<SideBridgeFactory>,
         side_enabled: bool,
     ) -> Self {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
         Self::with_config_and_scope_and_watchman_in(
             test_config(),
             build_test_agent,
             PERMISSION_TIMEOUT,
             scope,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
             crate::lead_gate::constant(false),
             side_bridge,
             // 静态装配：只有 `with_live_settings` 注入共享实例。
@@ -934,29 +860,11 @@ impl Harness {
             + Sync
             + 'static,
     {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
         Self::with_config_and_scope_and_watchman_in(
             test_config(),
             build,
             PERMISSION_TIMEOUT,
             scope,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
             crate::lead_gate::constant(false),
             Some(live_bridge_factory()),
             // 静态装配：只有 `with_live_settings` 注入共享实例。
@@ -1025,29 +933,11 @@ impl Harness {
             + Sync
             + 'static,
     {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
         Self::with_config_and_scope_and_watchman(
             cfg,
             build,
             permission_timeout,
             scope,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
             lead_gate,
             None,
             Arc::new(|| true),
@@ -1063,29 +953,11 @@ impl Harness {
     pub(crate) async fn with_live_settings(
         binding: yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding,
     ) -> Self {
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
         Self::with_config_and_scope_and_watchman_in(
             test_config(),
             build_test_agent,
             PERMISSION_TIMEOUT,
             Scope::Admin,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
             // 这条构造器只关心运行期设置：组长关（stable 行为）。
             crate::lead_gate::constant(false),
             None,
@@ -1112,46 +984,26 @@ impl Harness {
             + 'static,
     {
         // 默认注入:只记录调用,不碰真实 launchd / home。
-        let calls: WatchmanCalls = Arc::new(StdMutex::new(Vec::new()));
-        let install_calls = Arc::clone(&calls);
-        let uninstall_calls = Arc::clone(&calls);
         Self::with_config_and_scope_and_watchman(
             cfg,
             build,
             permission_timeout,
             scope,
-            Arc::new(move |_exe: &Path, home: &Path| {
-                install_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((true, home.to_path_buf()));
-                Ok(())
-            }),
-            Arc::new(move |home: &Path| {
-                uninstall_calls
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((false, home.to_path_buf()));
-                Ok(())
-            }),
-            calls,
             crate::lead_gate::constant(false),
             None,
             Arc::new(|| true),
         )
     }
 
-    // 9 个参数：cfg + 工厂 + 超时 + scope + 两个 watchman 闭包 + 记录表 + 组长
-    // 开关 + 旁支注册表。再拆一个 builder 只会让"哪些组合真的存在"更难读。
+    // 参数较多：cfg + 工厂 + 超时 + scope + 组长开关 + 旁支注册表。再拆一个
+    // builder 只会让"哪些组合真的存在"更难读。（名字里的 `watchman` 是历史
+    // 遗留：后台值守的注入闭包已移除，构造器名未改以免大范围搅动。）
     #[allow(clippy::too_many_arguments)]
     fn with_config_and_scope_and_watchman<F>(
         cfg: RuntimeConfig,
         build: F,
         permission_timeout: Duration,
         scope: Scope,
-        install: WatchmanInstall,
-        uninstall: WatchmanUninstall,
-        calls: WatchmanCalls,
         // 组长开关的判定函数。走这里注入而不是写 `flags.json`：后者要求
         // build_kind == "dev" 且共享进程级 `YI_AGENT_HOME`，并行测试必然互相
         // 污染；本 crate 的 lib 测试从不注入 build info，`build_kind()` 恒为
@@ -1177,9 +1029,6 @@ impl Harness {
             build,
             permission_timeout,
             scope,
-            install,
-            uninstall,
-            calls,
             lead_gate,
             side_bridge,
             // 默认静态装配；只有 `with_live_settings` 才注入共享实例。
@@ -1201,9 +1050,6 @@ impl Harness {
         build: F,
         permission_timeout: Duration,
         scope: Scope,
-        install: WatchmanInstall,
-        uninstall: WatchmanUninstall,
-        calls: WatchmanCalls,
         lead_gate: crate::lead_gate::LeadGate,
         side_bridge: Option<SideBridgeFactory>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
@@ -1227,9 +1073,6 @@ impl Harness {
             build,
             permission_timeout,
             scope,
-            install,
-            uninstall,
-            calls,
             lead_gate,
             side_bridge,
             live_settings,
@@ -1247,9 +1090,6 @@ impl Harness {
         build: F,
         permission_timeout: Duration,
         scope: Scope,
-        install: WatchmanInstall,
-        uninstall: WatchmanUninstall,
-        _calls: WatchmanCalls,
         lead_gate: crate::lead_gate::LeadGate,
         side_bridge: Option<SideBridgeFactory>,
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
@@ -1324,9 +1164,6 @@ impl Harness {
         // 主题句柄与 `cfg.workdir` 一致：`ui/settings/read` 从 `cfg.workdir`
         // 读、`write` 经句柄落盘，两者不同则会各看各的。
         let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
-        // 值守的 home 也落在隔离目录里:安装/卸载经调用方注入的闭包,绝不
-        // 触碰真实的 `~/Library/LaunchAgents`。
-        let watchman_home = tempfile::TempDir::new().unwrap();
         // skill 根同样落在隔离目录里:`skill/list` 不得枚举开发者真实的
         // `~/.yi-agent/skills`。
         let skills_home = tempfile::TempDir::new().unwrap();
@@ -1399,9 +1236,6 @@ impl Harness {
                 // 与 `Harness::view_frames` 是**同一个** `Arc`(见上方 `lead_inbox`
                 // 的同一手法):自造一份,测试注入的帧就没人读。
                 view_frames: Arc::clone(&view_frames),
-                watchman_install: install,
-                watchman_uninstall: uninstall,
-                watchman_home: watchman_home.path().to_path_buf(),
                 // 与主循环**共享**同一份信箱(clone 共用同一个 broadcast
                 // sender):测试经 `lead_inbox` 直接投递的消息必须被主循环
                 // 收到,自造第二份会投进没人听的通道。
@@ -3016,10 +2850,6 @@ impl MergedHarness {
                 theme,
                 git_diff: crate::git_diff_tool::GitDiffHandle::new(),
                 view_frames: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-                // 测试注入:只记账,不碰真实 launchd / home。
-                watchman_install: Arc::new(|_exe: &Path, _home: &Path| Ok(())),
-                watchman_uninstall: Arc::new(|_home: &Path| Ok(())),
-                watchman_home: PathBuf::new(),
                 // 测试注入:同上,不拉起真实 daemon。
                 lead_inbox: crate::lead::LeadInbox::new(),
                 lead_action_inbox: crate::lead::LeadActionInbox::new(),

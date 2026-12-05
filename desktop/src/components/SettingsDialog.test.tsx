@@ -514,8 +514,7 @@ describe("SettingsDialog phone layout hooks", () => {
  * 字号档位的接线，以及「只显示当前平台需要的参数」。
  *
  * 两条都穿过真实接线（Dialog → GeneralTab），因为断线时子组件测试仍然全绿：
- * Dialog 忘了透传 `fontScale` 就什么都不渲染，忘了吞掉值守 props 手机端就多出
- * 一个能拨到桌面主机的开关。
+ * Dialog 忘了透传 `fontScale` 就什么都不渲染。
  */
 describe("SettingsDialog general tab per platform", () => {
   it("passes the font scale down and reports the choice", () => {
@@ -532,20 +531,6 @@ describe("SettingsDialog general tab per platform", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "大" }));
     expect(onFontScaleChange).toHaveBeenCalledWith("large");
-  });
-
-  it("shows the watchman toggle on the desktop", () => {
-    render(
-      <SettingsDialog
-        open
-        theme="dark"
-        onThemeChange={() => {}}
-        watchmanEnabled
-        onToggleWatchman={() => {}}
-        onClose={() => {}}
-      />,
-    );
-    expect(screen.getByLabelText("后台值守（开机自启）开关")).toBeTruthy();
   });
 
   it("renders the 特色功能 panel with the island toggle on the desktop", () => {
@@ -580,30 +565,6 @@ describe("SettingsDialog general tab per platform", () => {
     fireEvent.click(row);
     expect(screen.queryByRole("checkbox", { name: "灵动岛开关" })).toBeNull();
     expect(screen.getByText("当前没有适用于手机端的特色功能。")).toBeTruthy();
-  });
-
-  it("hides the watchman toggle on the phone, which cannot reach the host", () => {
-    // 值守装的是**桌面主机**的登录项。手机上拨它等于远程改另一台机器的开机项，
-    // 而手机端从没被赋予这个语义，故由宿主传 `undefined` 让它整节消失。
-    render(
-      <SettingsDialog
-        open
-        isMobile
-        theme="dark"
-        onThemeChange={() => {}}
-        fontScale="small"
-        onFontScaleChange={() => {}}
-        onClose={() => {}}
-      />,
-    );
-    // 手机端先落在分类列表，故先进「通用」子页再断言——否则这条会因为
-    // 「面板根本没渲染」而假通过。
-    fireEvent.click(
-      document.querySelector('[data-settings-category="general"]') as HTMLElement,
-    );
-    expect(screen.queryByLabelText("后台值守（开机自启）开关")).toBeNull();
-    // 字号在手机上必须有（这是它最需要的参数）。
-    expect(screen.getByRole("button", { name: "大" })).toBeTruthy();
   });
 });
 

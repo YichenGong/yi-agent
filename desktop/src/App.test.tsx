@@ -476,7 +476,6 @@ vi.mock("./lib/rpc", () => ({
       if (method === "ui/settings/read") {
         return {
           theme: "dark",
-          resident_daemon_watchman_enabled: true,
           dynamic_island_enabled: state.islandEnabledPreference,
         };
       }
@@ -2757,9 +2756,9 @@ describe("App settings & theme wiring", () => {
     await waitFor(() => expect(trigger().textContent).toContain("model-from-phone"));
   });
 
-  /** Defer `ui/settings/read` so a test can interleave a newer choice (theme 或值守). */
+  /** Defer `ui/settings/read` so a test can interleave a newer theme choice. */
   function deferRead() {
-    type ReadValue = { theme?: unknown; resident_daemon_watchman_enabled?: unknown };
+    type ReadValue = { theme?: unknown };
     let resolveRead: (v: ReadValue) => void = () => {};
     state.dataSources["ui/settings/read"] = () =>
       new Promise((resolve) => {
@@ -2837,115 +2836,6 @@ describe("App settings & theme wiring", () => {
     await act(async () => deferred[1].reject({ code: -32000, message: "second failed" }));
 
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("dark"));
-  });
-
-  it("reads resident_daemon_watchman_enabled and writes it back from 设置 > 通用", async () => {
-    // 值守是宿主级设置，与主题同走 ui/settings/*（而不是带 project 的项目级
-    // 查询）：这里只是把这趟 read 的值 stub 成 false；默认口径其实是开
-    // （配置里没这个键也当开），点一下要写回 true。
-    //
-    // 值守服务所有项目，放在某个项目页里会让用户以为自己只对这个项目生效。
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["ui/settings/read"] = () => ({ theme: "dark", resident_daemon_watchman_enabled: false });
-    render(<App />);
-    await settle();
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(screen.getByRole("tab", { name: "通用" }));
-
-    const box = (await screen.findByLabelText("后台值守（开机自启）开关")) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    fireEvent.click(box);
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "ui/settings/write",
-        params: { resident_daemon_watchman_enabled: true },
-      }),
-    );
-  });
-
-  it("reads the legacy watchman field when an older host only returns that one", async () => {
-    // 新旧宿主未必同批升级：旧宿主只回旧字段名。读不到新名时必须回退到旧名，
-    // 否则用户关掉的值守会被 parseBoardWatchman 的缺省（开）悄悄翻回开。
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["ui/settings/read"] = () => ({ theme: "dark", board_watchman_enabled: false });
-    render(<App />);
-    await settle();
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(screen.getByRole("tab", { name: "通用" }));
-
-    const box = (await screen.findByLabelText("后台值守（开机自启）开关")) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-  });
-
-  it("surfaces the watchman warning ui/settings/write returns", async () => {
-    state.groupWorkspaces = ["/proj"];
-    state.dataSources["ui/settings/read"] = () => ({ theme: "dark", resident_daemon_watchman_enabled: true });
-    // 写入落盘了，但宿主没能装上登录项：它把原因放在 warning 里，面板必须原样
-    // 摆出来，而不是静默让人以为已经生效。
-    state.dataSources["ui/settings/write"] = (params: unknown) =>
-      (params as { resident_daemon_watchman_enabled?: boolean }).resident_daemon_watchman_enabled === false
-        ? { warning: "未能在登录项中安装值守" }
-        : {};
-    render(<App />);
-    await settle();
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(screen.getByRole("tab", { name: "通用" }));
-
-    const box = (await screen.findByLabelText("后台值守（开机自启）开关")) as HTMLInputElement;
-    expect(box.checked).toBe(true);
-    fireEvent.click(box);
-
-    expect(await screen.findByText("未能在登录项中安装值守")).toBeTruthy();
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "ui/settings/write",
-        params: { resident_daemon_watchman_enabled: false },
-      }),
-    );
-  });
-
-  it("does not let an in-flight re-handshake read clobber a fresh watchman toggle", async () => {
-    state.groupWorkspaces = ["/proj"];
-    // 两趟 read 都返回 true：迟到的旧值一旦被采纳，开关会弹回 true，断言即红。
-    const resolveRead = deferRead();
-    render(<App />);
-    await settle();
-    // 首屏 read 在途，面板还没法开——先把 handshake 放过去把面板拿到屏上。
-    await resolveRead({ theme: "dark", resident_daemon_watchman_enabled: true });
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(screen.getByRole("tab", { name: "通用" }));
-    const box = (await screen.findByLabelText("后台值守（开机自启）开关")) as HTMLInputElement;
-    expect(box.checked).toBe(true);
-
-    // 新一轮 read 在途（这正是重启后重放握手发的那趟），此时面板已在屏上。
-    const resolveStale = deferRead();
-    act(() => {
-      for (const cb of state.statusHandlers) cb({ state: "exited", code: 1 });
-    });
-    await waitFor(() => expect(clients.length).toBe(2));
-    await waitFor(() =>
-      expect(clients[1].requests.some((r) => r.method === "ui/settings/read")).toBe(true),
-    );
-
-    // read 在途：用户把值守关掉（写入返回成功，界面随之变为关）。
-    fireEvent.click(screen.getByLabelText("后台值守（开机自启）开关"));
-    await waitFor(() =>
-      expect(clients[1].requests).toContainEqual({
-        method: "ui/settings/write",
-        params: { resident_daemon_watchman_enabled: false },
-      }),
-    );
-    await waitFor(() =>
-      expect((screen.getByLabelText("后台值守（开机自启）开关") as HTMLInputElement).checked).toBe(
-        false,
-      ),
-    );
-
-    // 迟到的权威 read 带回旧值 true，必须被忽略：用户的选择才是当前选择。
-    await resolveStale({ theme: "dark", resident_daemon_watchman_enabled: true });
-    expect((screen.getByLabelText("后台值守（开机自启）开关") as HTMLInputElement).checked).toBe(
-      false,
-    );
   });
 
   it("re-handshakes on a fresh client after the sidecar exits and the host restarts it", async () => {

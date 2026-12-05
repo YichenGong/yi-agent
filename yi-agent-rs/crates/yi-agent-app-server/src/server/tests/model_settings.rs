@@ -1532,10 +1532,17 @@ async fn ui_settings_read_and_write_round_trip() {
         .await;
     let v = read_response(&mut h, 2).await;
     assert_eq!(v["result"]["theme"], "auto", "default before any write");
-    assert_eq!(
-        v["result"][crate::settings_store::WATCHMAN_KEY],
-        true,
-        "缺省为开:{v}"
+    // 「后台值守（开机自启）」已整体移除：读响应不得再暴露它的旧键名，
+    // 否则前端会以为这个功能还在。
+    assert!(
+        v["result"]
+            .get("resident_daemon_watchman_enabled")
+            .is_none(),
+        "the removed watchman key must not be reported: {v}"
+    );
+    assert!(
+        v["result"].get("board_watchman_enabled").is_none(),
+        "the legacy watchman key must not be reported: {v}"
     );
 
     h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/write","params":{"theme":"light"}}"#)
@@ -1563,6 +1570,62 @@ async fn ui_settings_read_and_write_round_trip() {
     assert_eq!(
         crate::settings_store::load(dir.path()),
         crate::settings_store::Theme::Auto
+    );
+    h.shutdown().await;
+}
+
+/// 旧桌面/旧前端仍可能发「后台值守」的两个键名（新名与看板时代旧名）。
+/// 功能已移除，宿主必须**静默忽略**它们：返回 `{"ok": true}` 且不报错、
+/// 不落盘、不影响同一次写里的其它已知键。报错会让老客户端弹一个修不好的错误。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_ignores_legacy_watchman_keys() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    initialize(&mut h).await;
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"resident_daemon_watchman_enabled":false}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["result"]["ok"], true,
+        "new legacy key must be ignored: {v}"
+    );
+    assert!(
+        v.get("error").is_none(),
+        "no error for the removed key: {v}"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/write","params":{"board_watchman_enabled":true}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+    assert_eq!(
+        v["result"]["ok"], true,
+        "board-era key must be ignored: {v}"
+    );
+    assert!(
+        v.get("error").is_none(),
+        "no error for the removed key: {v}"
+    );
+
+    // 与已知键同批写入：已知键照常生效，旧键不干扰。
+    h.send(
+        r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"theme":"dark","board_watchman_enabled":true}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["result"]["ok"], true);
+    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 5).await;
+    assert_eq!(
+        v["result"]["theme"], "dark",
+        "known key must still land: {v}"
     );
     h.shutdown().await;
 }

@@ -182,8 +182,10 @@ main() {
   local new_version; new_version="$(app_version "$mount/$APP_NAME")"
   version_banner "$old_version" "$new_version"
 
-  # 3. 先停值守，再用 SIGTERM 停旧 daemon（顺序不可交换）。
-  restart_own_watchman "$dest" || true
+  # 3. 先清理历史值守登录项，再用 SIGTERM 停旧 daemon（顺序不可交换）。
+  #    旧值守的 plist 指向已删除的子命令，不先 bootout 就会在停旧 daemon 之后
+  #    又把它拉起来。
+  cleanup_legacy_watchman || true
 
   local pids_count; pids_count="$(daemon_pids "$dest" | wc -l | tr -d ' ')"
   if [ "$pids_count" -gt 0 ]; then
@@ -436,31 +438,23 @@ watchman_plists() {
   done
 }
 
-# 只处理「指向本 App 且原本已加载」的那一份。未加载的不替你开服务。
-restart_own_watchman() {
-  local app="$1"
-  local want="$app/Contents/MacOS/yi-agent"
-  local plist label loaded
-  while IFS= read -r plist; do
-    [ "$(plist_exe "$plist")" = "$want" ] || continue
-    label="$(plist_label "$plist")"
-    loaded=no
-    is_loaded "$label" && loaded=yes
-    if [ "$loaded" = no ]; then
-      echo "提示：$label 未加载，本次不改动。" >&2
-      continue
-    fi
-    launchctl_run bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || \
-      echo "WARN: bootout $label 失败，继续" >&2
-    # plist 内容不变（exe 路径固定），重写只是为了确保文件是最新格式。
-    if launchctl_run bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1; then
-      echo "已重启常驻值守：$label"
-    else
-      echo "WARN: 重新加载 $label 失败；该服务当前未运行" >&2
-    fi
-  done <<EOF
-$(watchman_plists)
-EOF
+# 清理历史遗留的后台值守 LaunchAgent。
+#
+# 新版本已移除「后台值守（开机自启）」功能，不再安装任何 LaunchAgent；这里只
+# 负责把老机器上残留的两个历史登录项 bootout 并删掉。旧 plist 的
+# `ProgramArguments` 指向已删除的子命令，留着它每次登录都会拉起一个立刻失败的
+# 进程。两个 plist 都不存在时零 `launchctl` 调用。
+cleanup_legacy_watchman() {
+  local dir label plist
+  dir="$(launch_agents_dir)"
+  [ -d "$dir" ] || return 0
+  for label in ai.yi-agent.resident-daemon-watchman ai.yi-agent.board-watchman; do
+    plist="$dir/$label.plist"
+    [ -f "$plist" ] || continue
+    launchctl_run bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+    rm -f "$plist"
+    echo "已清理历史后台值守登录项：$label"
+  done
 }
 
 # 三重失效才删：未加载 + 不指向本 App + 指向的可执行文件不存在。

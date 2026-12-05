@@ -34,6 +34,44 @@ pub(crate) fn migrate_legacy_model_keys_on_startup() {
         yi_agent_runtime::migrate::migrate_env_settings(&env_path, &settings_path, &websearch_path);
     yi_agent_runtime::migrate::log_env_settings_outcome(&outcome, &env_path);
 }
+/// 生产启动期的一次性静默清理：移除历史遗留的 macOS 后台值守 LaunchAgent。
+///
+/// 「后台值守（开机自启）」已整体移除，但其历史 plist 的 `ProgramArguments`
+/// 指向已删的 `yi-agent resident watch`，留着它每次登录都会拉起一个立刻失败的
+/// 进程。清理只在 macOS 生效；解析真实 `$HOME`（不跟随 `YI_AGENT_HOME`，因为
+/// `~/Library/LaunchAgents` 固定位于真实 `$HOME` 下），并放到阻塞线程池非阻塞
+/// 执行：绝不拖慢首屏握手，即使内部有 `launchctl` 调用也不阻塞 Tokio reactor。
+///
+/// 两个 plist 均不存在时零 `launchctl` 开销；失败只记 warn，绝不阻断启动。
+///
+/// 只在生产入口调用：测试接缝（`serve_stdio`/`serve_scoped`/`serve_ws_body`/
+/// `Harness`）绝不调用，故单元测试永远不碰宿主真实的 `~/Library/LaunchAgents`。
+pub(crate) fn cleanup_legacy_watchman_on_startup() {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if home.as_os_str().is_empty() {
+            return;
+        }
+        tokio::task::spawn_blocking(move || {
+            match yi_agent_supervisors::watchman::cleanup_legacy_launch_agents(&home) {
+                Ok(true) => tracing::info!(
+                    home = %home.display(),
+                    "cleaned up legacy background watchman LaunchAgent"
+                ),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    home = %home.display(),
+                    "failed to clean up legacy background watchman LaunchAgent"
+                ),
+            }
+        });
+    }
+}
+
 /// 旧常驻登记表（看板时代）里登记的项目路径，按 `{"boards":[{"project":"<abs>"}]}` 解析。
 ///
 /// 这里**故意不依赖任何生产代码**：旧格式只有 `boards[].project` 一个字段有意义，

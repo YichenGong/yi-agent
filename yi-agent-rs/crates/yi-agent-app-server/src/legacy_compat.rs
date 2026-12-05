@@ -6,8 +6,7 @@
 //! | 兼容项 | 为什么不能删 |
 //! |---|---|
 //! | [`LEGACY_BOARD_REGISTRY`] 迁移 | 老机器上 `boards.json` 里的项目是**用户的数据**；不迁移就等于升级后看板凭空消失（验收 §6.6） |
-//! | 旧 plist 标签的清理 | 不清理会在老机器上**同时跑两个值守**（见 [`yi_agent_supervisors::watchman::LEGACY_LABEL`]） |
-//! | 旧偏好键的读取 | 老机器上写下的「关掉登录自启」必须仍生效，否则开关静默复位（见 [`crate::settings_store::LEGACY_WATCHMAN_KEY`]） |
+//! | 旧 plist 标签的清理 | 「后台值守」已移除，但老机器上残留的 plist 指向已删子命令，留着会每次登录拉起一个立刻失败的进程；启动期静默清理（见 [`yi_agent_supervisors::watchman::LEGACY_LABEL`] 与 [`crate::server::cleanup_legacy_watchman_on_startup`]） |
 //! | [`crate::driver_worktree`] 的命名空间 | 幽灵组长的过滤与 worktree 回收的判据都靠它（真机已有 9 例幽灵组长） |
 //!
 //! 每一项都必须活到「所有老环境都升级过一轮」为止。本模块把它们的**路径来源**
