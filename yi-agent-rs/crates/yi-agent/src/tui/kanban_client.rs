@@ -261,12 +261,11 @@ pub fn request_merge(workdir: &Path, card_id: &str) -> Result<String, String> {
     let value = merge_query(workdir, "merge_request", json!({ "card_id": card_id }))?;
     match value.get("status").and_then(Value::as_str) {
         Some("queued") => match value.get("position").and_then(Value::as_u64) {
-            // 线上 `position` 是「前面还有几张」（0 = 队首），不是 1-based 名次；
-            // 展示给人看要加一。别把它改回 1-based，那会让队首显示「第 0 位」。
+            // 线上 `position` 是「前面还有几张」（0 = 队首），不是从 1 起
+            // 的名次；展示给人看要加一。别把它当成 1-based 直接用，那会让
+            // 队首显示「第 0 位」。
             Some(position) => {
-                let rank = usize::try_from(position)
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(1);
+                let rank = position.saturating_add(1);
                 Ok(format!("已加入合并队列，当前排第 {rank} 位"))
             }
             None => Ok("已加入合并队列".to_string()),

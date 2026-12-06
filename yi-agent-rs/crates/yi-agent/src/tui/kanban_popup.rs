@@ -1,7 +1,7 @@
 //! 看板交互状态机与渲染：纯内存，零 I/O。
 //!
 //! 这一层只接收 [`KanbanBoardSnapshot`] 与 [`KeyEvent`]，把用户意图翻译成
-//! [`KanbanAction`]，由事件循环（Task 4）去执行。渲染只读快照，不碰 socket、
+//! [`KanbanAction`]，由事件循环去执行。渲染只读快照，不碰 socket、
 //! 不碰文件系统，因此可以用 `TestBackend` 完全离线验证。
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -59,8 +59,9 @@ pub(crate) enum KanbanView {
 
 /// 等待用户确认的写操作。
 ///
-/// 变体名带 `Merge` 前缀是任务契约的一部分（Task 4 会按这些**精确名字**匹配），
-/// 所以这里对 `enum_variant_names` 做定点豁免，而不是改名。
+/// 变体名带 `Merge` 前缀是调用方的契约：事件循环按这些名字匹配后转成
+/// [`KanbanAction`]。改名要同步改 `app.rs` 里的匹配点，所以这里对
+/// `enum_variant_names` 做定点豁免，而不是改名。
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PendingConfirm {
@@ -135,6 +136,20 @@ impl KanbanPopup {
         }
     }
 
+    /// 写操作之后紧跟的那次刷新。
+    ///
+    /// 与 [`Self::apply_snapshot`] 的唯一区别是**保留**底栏反馈：写操作的结果
+    /// 与错误（「项目看板已关闭」「看板服务未运行…」「合并请求被拒绝：…」）由
+    /// 事件循环先写入 `status`，紧接着同一个后台任务就会送回刷新后的快照。
+    /// 若这次刷新也清空 `status`，两条事件会在同一帧被排空，用户连一帧都看不到
+    /// 自己的操作结果。所以写操作后的刷新只更新数据，不动反馈；反馈仍由下一次
+    /// 按键或下一次普通刷新（`r` / 3 秒轮询）清除。
+    pub fn apply_snapshot_after_action(&mut self, snapshot: KanbanBoardSnapshot) {
+        let status = self.status.take();
+        self.apply_snapshot(snapshot);
+        self.status = status;
+    }
+
     /// 设置底栏反馈（会被下一次刷新覆盖）。
     pub fn set_status(&mut self, message: String) {
         self.status = Some(message);
@@ -167,6 +182,24 @@ impl KanbanPopup {
 
     pub fn is_detail_open(&self) -> bool {
         matches!(self.view, KanbanView::Detail { .. })
+    }
+
+    /// 测试专用：底栏反馈当前是什么。生产代码只写不读（渲染直接取字段）。
+    #[cfg(test)]
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// 测试专用：是否还没拿到任何快照。
+    #[cfg(test)]
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// 测试专用：当前快照是否已落地。
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Option<&KanbanBoardSnapshot> {
+        self.snapshot.as_ref()
     }
 
     // ---- 按键：确认态 ----
@@ -552,13 +585,15 @@ fn render_header(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiT
         format!("{mode_label} "),
         Style::new().fg(mode_color),
     )];
+    // 开关与各列计数优先于离线原因：80 列终端上 `note` 往往长到把这两项挤
+    // 出屏幕，而它们才是用户扫一眼就想看的信息。原因放最后，被截断也无妨。
+    spans.push(Span::styled(summary, Style::new().fg(theme.fg_muted)));
     if let Some(note) = note {
         spans.push(Span::styled(
-            format!("{note}   "),
+            format!("  {note}"),
             Style::new().fg(theme.fg_faint),
         ));
     }
-    spans.push(Span::styled(summary, Style::new().fg(theme.fg_muted)));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -573,13 +608,18 @@ fn render_warnings(
     };
     let mut lines = Vec::new();
     if let Some(block) = snapshot.merge_block.as_ref() {
-        lines.push(Line::from(Span::styled(
+        // 损坏/不完整的记录会缺 `card_id` 或 `action_id`，那时按 R 只会得到
+        // 「当前没有可恢复的合并锁」。所以只有真能恢复时才提示按键。
+        let recoverable = !block.card_id.is_empty() && block.action_id.is_some();
+        let text = if recoverable {
             format!(
                 "合并锁: {} 卡住 - {}（按 R 恢复合并锁）",
                 block.card_id, block.reason
-            ),
-            Style::new().fg(theme.warn),
-        )));
+            )
+        } else {
+            format!("合并锁: 卡住 - {}（记录不完整，无法恢复）", block.reason)
+        };
+        lines.push(Line::from(Span::styled(text, Style::new().fg(theme.warn))));
     }
     if let Some(warning) = snapshot.parse_warning.as_ref() {
         lines.push(Line::from(Span::styled(
@@ -698,6 +738,12 @@ fn render_column(
         if hidden > 0 {
             lines.push(Line::from(Span::styled(
                 format!("... 还有 {hidden} 张，按 a 展开"),
+                Style::new().fg(theme.fg_faint),
+            )));
+        } else if popup.show_all_done && snapshot.total_in(KanbanColumn::Done) > 0 {
+            // 展开后要能看出怎么收回，否则 `a` 的作用是单向的。
+            lines.push(Line::from(Span::styled(
+                "... 按 a 收起已完成",
                 Style::new().fg(theme.fg_faint),
             )));
         }
@@ -1314,6 +1360,59 @@ mod tests {
             );
         }
         assert!(!text.contains("还有 2 张"));
+        // 展开后必须给出收回的入口，否则 `a` 看起来是单向的。
+        assert!(
+            text.contains("按 a 收起"),
+            "expanded Done column must advertise how to collapse:\n{text}"
+        );
+
+        // 再按一次 `a`：收起回 10 张。
+        assert_eq!(
+            popup.handle_key(key(KeyCode::Char('a'))),
+            KanbanKeyResult::Handled
+        );
+        let text = render(&popup, 120, 30);
+        assert!(text.contains("还有 2 张"), "re-collapsed:\n{text}");
+        assert!(!text.contains("done-12"), "12th hidden again:\n{text}");
+
+        // 空 Done 列不该出现「收起」提示。
+        let mut empty = popup_with(Vec::new(), BoardMode::Online, None);
+        empty.handle_key(key(KeyCode::Char('a')));
+        let text = render(&empty, 120, 30);
+        assert!(
+            !text.contains("按 a 收起"),
+            "an empty Done column must not advertise collapsing:\n{text}"
+        );
+    }
+
+    /// 记录不完整（缺 `card_id` / `action_id`）的合并锁不可恢复：不能提示
+    /// 用户按 R ——那只会得到「当前没有可恢复的合并锁」。
+    #[test]
+    fn unrecoverable_merge_block_does_not_advertise_recovery() {
+        let block = crate::tui::kanban_client::MergeBlockInfo {
+            card_id: String::new(),
+            action_id: None,
+            reason: "记录损坏".to_string(),
+            phase: None,
+        };
+        let popup = popup_with(
+            vec![card("c1", "Card", "done")],
+            BoardMode::Online,
+            Some(block),
+        );
+
+        let text = render(&popup, 120, 30);
+        assert!(text.contains("记录不完整"), "banner:\n{text}");
+        assert!(
+            !text.contains("按 R"),
+            "an unrecoverable block must not advertise the R key:\n{text}"
+        );
+
+        // 按 R 也确认不了：底栏给出明确的解释，而不是静默无响应。
+        let mut popup = popup;
+        popup.handle_key(key(KeyCode::Char('R')));
+        assert!(popup.confirm.is_none());
+        assert_eq!(popup.status(), Some("当前没有可恢复的合并锁"));
     }
 
     #[test]

@@ -1530,11 +1530,19 @@ enum KanbanAsyncEvent {
     Snapshot {
         generation: u64,
         snapshot: KanbanBoardSnapshot,
+        /// 这次刷新是否紧跟在一次写操作之后。写操作的结果/错误先以
+        /// [`Self::ActionResult`] 写入底栏，随后同一后台任务送回刷新后的快照。
+        /// 这种「收尾快照」必须保留底栏反馈，否则用户永远看不到自己的操作结果。
+        after_action: bool,
     },
     /// 一次写操作（开关 / 合并 / 取消 / 恢复）的结果，或失败原因。
     ActionResult {
         generation: u64,
         result: Result<String, String>,
+        /// 是否不会再有后续快照。后台任务 panic 的兜底事件是唯一的 `true`
+        /// 情况——它没有后续 `Snapshot`，必须自己解除在途标志，否则 3 秒
+        /// 轮询会永久停摆。
+        terminal: bool,
     },
 }
 
@@ -1543,6 +1551,18 @@ impl KanbanAsyncEvent {
         match self {
             KanbanAsyncEvent::Snapshot { generation, .. }
             | KanbanAsyncEvent::ActionResult { generation, .. } => *generation,
+        }
+    }
+
+    /// 这条事件被采纳后是否解除 `poll_in_flight`。
+    ///
+    /// 一次写操作会依次产生 `ActionResult` 与收尾 `Snapshot`，真正结束的是
+    /// 后者；若在 `ActionResult` 就解锁，收尾的 `fetch_board` 还在跑，
+    /// 定时轮询会叠加出第二个请求。
+    fn clears_poll_guard(&self) -> bool {
+        match self {
+            KanbanAsyncEvent::Snapshot { .. } => true,
+            KanbanAsyncEvent::ActionResult { terminal, .. } => *terminal,
         }
     }
 }
@@ -1610,8 +1630,16 @@ fn apply_kanban_event(
         return false;
     };
     match event {
-        KanbanAsyncEvent::Snapshot { snapshot, .. } => {
-            kanban.apply_snapshot(snapshot);
+        KanbanAsyncEvent::Snapshot {
+            snapshot,
+            after_action,
+            ..
+        } => {
+            if after_action {
+                kanban.apply_snapshot_after_action(snapshot);
+            } else {
+                kanban.apply_snapshot(snapshot);
+            }
         }
         KanbanAsyncEvent::ActionResult { result, .. } => {
             kanban.set_loading(false);
@@ -1633,6 +1661,8 @@ fn kanban_task_panic_event(generation: u64) -> KanbanAsyncEvent {
     KanbanAsyncEvent::ActionResult {
         generation,
         result: Err("看板后台任务异常终止，请按 r 重试".to_string()),
+        // 没有后续快照来解标志，必须在这里自己解。
+        terminal: true,
     }
 }
 
@@ -1677,6 +1707,7 @@ fn spawn_kanban_fetch(
     spawn_kanban_task(tx, generation, move || KanbanAsyncEvent::Snapshot {
         generation,
         snapshot: super::kanban_client::fetch_board(&workdir),
+        after_action: false,
     })
 }
 
@@ -1692,12 +1723,18 @@ fn spawn_kanban_action(
     let workdir_for_action = workdir.clone();
     spawn_kanban_task(tx, generation, move || {
         let result = dispatch_kanban_action(&action, &workdir_for_action);
-        let _ = tx_for_action.send(KanbanAsyncEvent::ActionResult { generation, result });
+        let _ = tx_for_action.send(KanbanAsyncEvent::ActionResult {
+            generation,
+            result,
+            terminal: false,
+        });
         // 写操作后立刻刷新：调用方在下一帧看到的就是新状态，而不是要再等
-        // 一次 3 秒轮询。
+        // 一次 3 秒轮询。这条快照必须保留底栏反馈（`after_action`），否则
+        // 上面那条 `ActionResult` 会在同一帧被清掉。
         KanbanAsyncEvent::Snapshot {
             generation,
             snapshot: super::kanban_client::fetch_board(&workdir_for_action),
+            after_action: true,
         }
     })
 }
@@ -2347,12 +2384,13 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
         // 看板异步结果：每帧排空。只采纳当前代号、且弹窗仍在 Kanban 页的
         // 结果；迟到的（弹窗已关/已切走/代号已作废）一律丢弃。
         while let Ok(event) = loop_bk.kanban.rx.try_recv() {
+            let clears_guard = event.clears_poll_guard();
             let applied = apply_kanban_event(
                 &mut popup_stack.runtime_popup,
                 loop_bk.kanban.generation,
                 event,
             );
-            if applied {
+            if applied && clears_guard {
                 loop_bk.kanban.poll_in_flight = false;
             }
         }
@@ -2592,14 +2630,15 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                     KeyOutcome::OpenKanban => {
                         popup_stack.runtime_popup =
                             RuntimePopup::Kanban(Box::new(KanbanPopup::new_loading()));
-                        let generation = loop_bk.kanban.open();
-                        // 立刻拉一次，别等下一帧的定时轮询；同时标记在途，
-                        // 否则下一帧的 `poll_kanban_if_due` 会再发一次。
-                        loop_bk.kanban.poll_in_flight = true;
-                        loop_bk.kanban.last_poll = Some(std::time::Instant::now());
-                        if !spawn_kanban_fetch(&loop_bk.kanban.tx, workdir.clone(), generation) {
-                            loop_bk.kanban.poll_in_flight = false;
-                        }
+                        loop_bk.kanban.open();
+                        // 复用定时轮询那条路径：`open()` 已把 `last_poll` 置空，
+                        // 这里立刻判定就会派发第一次拉取。手写一份重复的
+                        // 「置标志 / 记时刻 / 起任务」逻辑只会和它悄悄走散。
+                        poll_kanban_if_due(
+                            &mut loop_bk.kanban,
+                            &popup_stack.runtime_popup,
+                            &workdir,
+                        );
                     }
                     KeyOutcome::None => {}
                 }
@@ -12354,19 +12393,32 @@ mod tests {
         let stale = KanbanAsyncEvent::Snapshot {
             generation: 1,
             snapshot: snapshot.clone(),
+            after_action: false,
         };
         assert!(
             !apply_kanban_event(&mut popup, 2, stale),
             "a stale-generation snapshot must be discarded"
         );
-        // The popup is still loading; the stale snapshot must not have landed.
-        assert!(matches!(popup, RuntimePopup::Kanban(_)));
+        // Assert on real popup state, not just the variant: a discarded snapshot
+        // must leave the popup exactly as it was -- still loading, no data.
+        let RuntimePopup::Kanban(kanban) = &popup else {
+            panic!("still on the kanban tab");
+        };
+        assert!(
+            kanban.is_loading(),
+            "a stale snapshot must not clear the loading state"
+        );
+        assert!(
+            kanban.snapshot().is_none(),
+            "a stale snapshot must not land its data"
+        );
 
         // Close the popup, then deliver a *current-generation* snapshot: the
         // tab is gone, so it is still discarded and nothing is reopened.
         let stale = KanbanAsyncEvent::Snapshot {
             generation: 2,
             snapshot,
+            after_action: false,
         };
         popup = RuntimePopup::None;
         assert!(
@@ -12384,6 +12436,7 @@ mod tests {
         let current = KanbanAsyncEvent::Snapshot {
             generation: 2,
             snapshot: crate::tui::kanban_client::fetch_board(std::path::Path::new("/nonexistent")),
+            after_action: false,
         };
         assert!(
             !apply_kanban_event(&mut popup, 2, current),
@@ -12506,6 +12559,95 @@ mod tests {
         );
     }
 
+    /// 写操作的结果必须在紧随其后的刷新快照之后**仍然可见**。
+    ///
+    /// 这是整个分支唯一一个跨任务的接缝缺陷：`spawn_kanban_action` 先送
+    /// `ActionResult`、再送刷新后的快照，两条事件通常在同一帧被排空。若刷新
+    /// 清掉底栏反馈，用户连一帧都看不到「项目看板已关闭」或
+    /// 「看板服务未运行」。这里按真实顺序喂两条事件，断言反馈还在。
+    #[test]
+    fn action_feedback_survives_the_trailing_refresh() {
+        let mut popup = RuntimePopup::Kanban(Box::new(KanbanPopup::new_loading()));
+
+        let result = KanbanAsyncEvent::ActionResult {
+            generation: 1,
+            result: Err("看板服务未运行，请先启动项目 daemon 后再试".to_string()),
+            terminal: false,
+        };
+        assert!(apply_kanban_event(&mut popup, 1, result));
+
+        let snapshot = KanbanAsyncEvent::Snapshot {
+            generation: 1,
+            snapshot: crate::tui::kanban_client::fetch_board(std::path::Path::new(
+                "/nonexistent-action-feedback",
+            )),
+            after_action: true,
+        };
+        assert!(apply_kanban_event(&mut popup, 1, snapshot));
+
+        let RuntimePopup::Kanban(kanban) = &popup else {
+            panic!("still on the kanban tab");
+        };
+        assert_eq!(
+            kanban.status(),
+            Some("看板服务未运行，请先启动项目 daemon 后再试"),
+            "the write result must survive the refresh snapshot that follows it"
+        );
+        assert!(
+            !kanban.is_loading(),
+            "the trailing snapshot must still land its data"
+        );
+
+        // A plain refresh (r / the 3s poll) does clear the stale feedback.
+        let plain = KanbanAsyncEvent::Snapshot {
+            generation: 1,
+            snapshot: crate::tui::kanban_client::fetch_board(std::path::Path::new(
+                "/nonexistent-action-feedback",
+            )),
+            after_action: false,
+        };
+        assert!(apply_kanban_event(&mut popup, 1, plain));
+        let RuntimePopup::Kanban(kanban) = &popup else {
+            panic!("still on the kanban tab");
+        };
+        assert!(
+            kanban.status().is_none(),
+            "an ordinary refresh must still clear transient feedback"
+        );
+    }
+
+    /// 只有收尾的那条事件才解除在途标志：一次写操作会先回 `ActionResult`、
+    /// 再回刷新快照，若在第一条就解锁，收尾的 `fetch_board` 还在跑，
+    /// 定时轮询会叠加出第二个请求。panic 兜底事件没有后续快照，必须自己解锁。
+    #[test]
+    fn poll_guard_clears_only_on_the_event_that_ends_the_task() {
+        let action_result = KanbanAsyncEvent::ActionResult {
+            generation: 1,
+            result: Ok("已生效".to_string()),
+            terminal: false,
+        };
+        assert!(
+            !action_result.clears_poll_guard(),
+            "a write result is followed by a refresh; the task is not done yet"
+        );
+
+        let panic_fallback = kanban_task_panic_event(1);
+        assert!(
+            panic_fallback.clears_poll_guard(),
+            "nothing follows a panic fallback, so it must release the guard"
+        );
+
+        let snapshot = KanbanAsyncEvent::Snapshot {
+            generation: 1,
+            snapshot: crate::tui::kanban_client::fetch_board(std::path::Path::new("/nonexistent")),
+            after_action: false,
+        };
+        assert!(
+            snapshot.clears_poll_guard(),
+            "a snapshot is the terminal event of both fetches and writes"
+        );
+    }
+
     /// 端到端复现「后台任务 panic」：真的让 `spawn_blocking` 里的闭包 panic，
     /// 断言主循环仍会收到一条带当前代号的失败事件。若 `JoinError` 被吞掉，
     /// 这里会在超时后失败——那正是 3 秒轮询被永久卡死的原因。
@@ -12522,7 +12664,10 @@ mod tests {
             .await
             .expect("a panicking job must still produce an event, or the guard wedges")
             .expect("the sender is still alive");
-        let KanbanAsyncEvent::ActionResult { generation, result } = event else {
+        let KanbanAsyncEvent::ActionResult {
+            generation, result, ..
+        } = event
+        else {
             panic!("expected an ActionResult fallback, got {event:?}");
         };
         assert_eq!(

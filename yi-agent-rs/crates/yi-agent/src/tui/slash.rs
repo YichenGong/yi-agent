@@ -791,12 +791,22 @@ pub fn render_kanban_list_summary(snapshot: &KanbanBoardSnapshot, show_all: bool
     }
 
     if let Some(block) = &snapshot.merge_block {
-        out.push_str(&format!(
-            "\n⚠ 合并锁: `{}` {}（action {}，按 `/kanban merge-recover` 恢复）\n",
-            block.card_id,
-            block.reason,
-            block.action_id.as_deref().unwrap_or("-"),
-        ));
+        // 记录不完整时 `/kanban merge-recover` 也会回「当前没有可恢复的合并锁」，
+        // 所以别给用户一个必然失败的提示。
+        let recoverable = !block.card_id.is_empty() && block.action_id.is_some();
+        if recoverable {
+            out.push_str(&format!(
+                "\n⚠ 合并锁: `{}` {}（action {}，按 `/kanban merge-recover` 恢复）\n",
+                block.card_id,
+                block.reason,
+                block.action_id.as_deref().unwrap_or("-"),
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n⚠ 合并锁: {}（记录不完整，无法恢复）\n",
+                block.reason,
+            ));
+        }
     }
 
     out
@@ -1697,8 +1707,24 @@ mod tests {
         for heading in ["排队中", "进行中", "待处理", "已完成"] {
             assert!(text.contains(heading), "column {heading} missing: {text}");
         }
-        // 每列计数（这里各 1 张）。
-        assert!(text.contains('1'), "counts missing: {text}");
+        // 每列计数（这里各 1 张）。断言完整的表头，而不是裸的 `'1'`——
+        // `card-q1` 里本来就有 1，那种断言在计数彻底坏掉时也会通过。
+        assert!(
+            text.contains("**排队中 (1)**"),
+            "queued count missing: {text}"
+        );
+        assert!(
+            text.contains("**进行中 (1)**"),
+            "doing count missing: {text}"
+        );
+        assert!(
+            text.contains("**待处理 (1)**"),
+            "need-decision count missing: {text}"
+        );
+        assert!(
+            text.contains("**已完成 (1)**"),
+            "done count missing: {text}"
+        );
         assert!(text.contains("card-q1"), "queued card id missing: {text}");
         assert!(
             text.contains("Queued title"),
@@ -1711,6 +1737,38 @@ mod tests {
             "merge block reason missing: {text}"
         );
         assert!(text.contains("card-d1"), "merge block card missing: {text}");
+        assert!(
+            text.contains("/kanban merge-recover"),
+            "recoverable block must advertise the command: {text}"
+        );
+    }
+
+    /// 记录不完整的合并锁不可恢复：不能引导用户去跑注定失败的
+    /// `/kanban merge-recover`。
+    #[test]
+    fn render_kanban_list_summary_hides_recovery_for_incomplete_block() {
+        use crate::tui::kanban_client::MergeBlockInfo;
+
+        let snapshot = KanbanBoardSnapshot {
+            mode: BoardMode::Online,
+            switch_enabled: true,
+            switch_scope: "project".to_string(),
+            cards: Vec::new(),
+            merge_block: Some(MergeBlockInfo {
+                card_id: String::new(),
+                action_id: None,
+                reason: "记录损坏".into(),
+                phase: None,
+            }),
+            parse_warning: None,
+        };
+
+        let text = render_kanban_list_summary(&snapshot, false);
+        assert!(text.contains("记录不完整"), "banner missing: {text}");
+        assert!(
+            !text.contains("merge-recover"),
+            "an unrecoverable block must not advertise the command: {text}"
+        );
     }
 
     #[test]
