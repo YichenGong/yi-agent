@@ -285,7 +285,7 @@ export function ReasoningBlock({
           if (!isLastActiveRow) {
             return (
               <span
-                key={`${row.startChar}-${idx}`}
+                key={row.startChar}
                 className="block truncate whitespace-nowrap"
                 style={{ height: "1lh" }}
               >
@@ -297,7 +297,7 @@ export function ReasoningBlock({
           const slices = sliceHighlightTail(row, freshFromNormalized);
           return (
             <span
-              key={`${row.startChar}-${idx}`}
+              key={row.startChar}
               className="block truncate whitespace-nowrap"
               style={{ height: "1lh" }}
             >

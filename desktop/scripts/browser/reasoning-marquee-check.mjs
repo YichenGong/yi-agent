@@ -134,7 +134,7 @@ try {
       `preview must be exactly 3lh (got ${streaming.previewHeight}px, 3lh = ${streaming.oneLh * 3}px)`,
     );
     assert.equal(streaming.previewMasked, "true", "a > 3 line preview must apply the top fog mask");
-    assert.ok(streaming.rowHeights.length >= 1, "the track must render at least one row");
+    assert.ok(streaming.rowHeights.length >= 3, "the >3-line track must render at least 3 rows");
     for (const h of streaming.rowHeights) {
       assert.ok(
         Math.abs(h - streaming.oneLh) <= TOLERANCE,
@@ -150,6 +150,10 @@ try {
     assert.ok(
       streaming.historyPreviewHeight <= streaming.oneLh * 3 + TOLERANCE,
       `a short history preview must not exceed 3lh (got ${streaming.historyPreviewHeight}px)`,
+    );
+    assert.ok(
+      streaming.historyPreviewHeight >= streaming.oneLh - TOLERANCE,
+      `a short history preview must not collapse below 1lh (got ${streaming.historyPreviewHeight}px)`,
     );
     assert.equal(streaming.overflowsX, false, "the card must not overflow horizontally");
     assert.ok(
