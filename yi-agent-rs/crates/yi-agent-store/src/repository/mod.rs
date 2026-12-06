@@ -657,28 +657,12 @@ impl RuntimeRepository {
         Ok(Self { connection })
     }
 
-    /// Runs one statement against the fixture database.
-    ///
-    /// Test-only escape hatch. The production writers cannot produce every shape a
-    /// reader must tolerate (a contradiction between rows, for instance), so a test
-    /// that wants to exercise that verdict has to build the row itself.
-    #[cfg(test)]
-    pub fn execute_test_statement(
-        &self,
-        statement: &str,
-        parameter: &str,
-    ) -> Result<(), RepositoryError> {
-        self.connection
-            .execute(statement, rusqlite::params![parameter])?;
-        Ok(())
-    }
-
     /// Runs one query against the fixture database and returns a single number.
     ///
-    /// Test-only, next to `execute_test_statement` and for the same reason: some
-    /// assertions are about what the writer left behind (how many attempts exist, what
-    /// a settled attempt's terminal says) and reading that back through a projection
-    /// the test is meant to distrust would defeat the purpose.
+    /// Test-only. Some assertions are about what the writer left behind (how
+    /// many attempts exist, what a settled attempt's terminal says) and reading
+    /// that back through a projection the test is meant to distrust would defeat
+    /// the purpose.
     #[cfg(test)]
     pub fn execute_test_scalar(
         &self,
@@ -688,25 +672,6 @@ impl RuntimeRepository {
         Ok(self
             .connection
             .query_row(statement, rusqlite::params![parameter], |row| row.get(0))?)
-    }
-
-    /// Runs one statement against the fixture database with several parameters.
-    ///
-    /// The single-parameter variant covers most fixtures; settling a task *and* its
-    /// attempt in one statement needs more than one value, and splitting it would let
-    /// the two rows disagree between the two writes.
-    #[cfg(test)]
-    pub fn execute_test_statement_params(
-        &self,
-        statement: &str,
-        parameters: &[&str],
-    ) -> Result<(), RepositoryError> {
-        let parameters: Vec<&dyn rusqlite::ToSql> = parameters
-            .iter()
-            .map(|value| value as &dyn rusqlite::ToSql)
-            .collect();
-        self.connection.execute(statement, parameters.as_slice())?;
-        Ok(())
     }
 
     /// The text twin of `execute_test_scalar`, for one optional column.

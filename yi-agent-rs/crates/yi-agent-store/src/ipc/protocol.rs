@@ -1164,15 +1164,15 @@ mod settled_parent_wire_tests {
         );
     }
 
-    /// The attach gate's two refusals must not share a wire code.
+    /// A client with no vouched authority is refused on that authority.
     ///
-    /// A client decides whether to retry from the code alone -- the daemon strips
-    /// the message before the frame leaves, so "the guardian has not vouched for you
-    /// yet" is indistinguishable from "your root stopped admitting" unless the codes
-    /// differ. They mean opposite things: the first is a startup race that resolves
-    /// in milliseconds, the second is a settled refusal that retrying cannot fix.
+    /// The point of pinning the code is that a client decides whether to retry
+    /// from the code alone -- the daemon strips the message before the frame
+    /// leaves. `AuthorityDenied` means the caller may be able to act (present
+    /// credentials, re-attach); folding it into a generic refusal would tell the
+    /// client to give up instead of what to do next.
     #[test]
-    fn an_unvouched_client_is_denied_on_its_authority_not_by_a_closed_admission() {
+    fn an_unvouched_client_is_denied_on_its_authority() {
         let unvouched = IpcError::Runtime(RuntimeCoordinatorError::AuthorityDenied(
             "client app-run-1 holds no root authorization on this daemon".into(),
         ));

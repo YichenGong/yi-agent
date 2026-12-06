@@ -1998,9 +1998,21 @@ impl RuntimeCoordinator {
             (child, depth, attempt)
         };
         // The commit step. Admission is re-checked immediately before the row is
-        // written, so a spawn cannot slip into a plumbing-tree that a concurrent
+        // written, so a spawn cannot slip into a task tree that a concurrent
         // drain closed between the early check and the write.
-        self.ensure_admitting()?;
+        //
+        // A refusal here still has the child in the supervisor, and no row will
+        // ever describe it. Abandoning it is the only honest outcome: keeping it
+        // would make work enumerable that was never admitted, and the drain's
+        // reclamation would chase a task that does not exist durably.
+        if let Err(error) = self.ensure_admitting() {
+            supervisor
+                .lock()
+                .await
+                .abandon_uncommitted_task(&child)
+                .map_err(RuntimeCoordinatorError::Supervisor)?;
+            return Err(error);
+        }
         // Bound first so the repository guard is dropped at the semicolon. Holding
         // it in the `if let` scrutinee would keep a `std::sync::MutexGuard` alive
         // across the `.await` below, making the whole future non-`Send`.
@@ -5338,6 +5350,104 @@ mod child_snapshot_contention_tests {
             )
             .unwrap();
         assert!(lease.is_some());
+    }
+}
+
+#[cfg(test)]
+mod admission_race_tests {
+    use super::*;
+
+    /// A factory is never started here; only the coordinator's bookkeeping is
+    /// exercised, so an unavailable worker is the honest answer.
+    struct IdleFactory;
+
+    impl AgentWorkerFactory for IdleFactory {
+        fn is_available(&self) -> bool {
+            false
+        }
+        fn start(
+            &self,
+            _request: yi_agent_core::subagent::worker::WorkerStart,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<WorkerHandle, yi_agent_core::subagent::worker::WorkerError>,
+        > {
+            Box::pin(async {
+                Err(yi_agent_core::subagent::worker::WorkerError::Startup(
+                    "unused".into(),
+                ))
+            })
+        }
+    }
+
+    /// A drain that lands after the child is built in the supervisor but before
+    /// its row is written must not leave the child behind in memory.
+    ///
+    /// Admission is re-checked immediately before the INSERT, so a concurrent
+    /// drain is refused there rather than admitted into a tree that is shutting
+    /// down. By then the child already exists in the supervisor and nothing in
+    /// the repository describes it: keeping it would make work enumerable that
+    /// was never admitted, and the drain's reclamation would chase a task with
+    /// no row.
+    ///
+    /// The window is reached deterministically rather than by racing: the spawn
+    /// is held at the supervisor guard it takes before building the child,
+    /// which is the last suspension point ahead of the re-check. The drain flag
+    /// is set directly because `begin_draining()` would block on that same
+    /// guard; it is the only thing `begin_draining()` writes before it walks the
+    /// supervisors.
+    #[tokio::test]
+    async fn a_drain_between_commit_and_insert_does_not_leave_an_uncommitted_child() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(&database, Arc::new(IdleFactory)).unwrap();
+
+        // The supervisor is installed directly so the spawn takes the same lock
+        // it would take through `self.supervisor(session)`; the session is never
+        // hydrated because nothing here needs the repository's view of it.
+        let session = RootSessionId::new();
+        let supervisor = Arc::new(AsyncMutex::new(AgentSupervisor::new(session.clone())));
+        let caller = supervisor.lock().await.root_task_id().clone();
+        coordinator
+            .supervisors
+            .lock()
+            .expect("runtime supervisor mutex poisoned")
+            .insert(session.clone(), Arc::clone(&supervisor));
+        let tasks_before = supervisor.lock().await.task_ids().len();
+
+        // Hold the guard so the spawn suspends before it builds the child, then
+        // arm the drain while it is suspended.
+        let guard = supervisor.lock().await;
+        let mut spawn = Box::pin(coordinator.spawn_child_with_objective(
+            &session,
+            &caller,
+            "must not outlive a refused commit".into(),
+            ChildWriteMode::ReadOnly,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(
+            futures::poll!(&mut spawn).is_pending(),
+            "the spawn must be waiting for the supervisor guard this test holds"
+        );
+        coordinator.draining.store(true, Ordering::Release);
+        drop(guard);
+
+        let outcome = spawn.await;
+        let tasks_after = supervisor.lock().await.task_ids().len();
+        assert_eq!(
+            tasks_after, tasks_before,
+            "a commit refused for draining must abandon the child it already built \
+             in the supervisor; a child with no row is work nobody can reclaim"
+        );
+        match outcome {
+            Err(RuntimeCoordinatorError::Draining) => {}
+            other => panic!("expected the commit to be refused with Draining, got {other:?}"),
+        }
     }
 }
 
