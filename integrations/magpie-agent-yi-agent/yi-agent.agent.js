@@ -1,10 +1,17 @@
 // Magpie agent plugin for Yi Agent.
 //
-// Yi Agent keeps its machine-wide model catalog in `~/.yi-agent/models.json`
-// (see `yi-agent-rs/crates/yi-agent-runtime/src/models.rs`). This plugin makes
-// Magpie's model directory available to Yi Agent by rewriting that file while
-// the agent is connected, and relies on Magpie's per-key backup/restore to put
-// it back on disconnect.
+// Yi Agent keeps its user-managed model catalog and active pointers in
+// `~/.yi-agent/models.json` and merges read-only Magpie entries from the
+// sibling `~/.yi-agent/magpie.models.json` overlay
+// (see `yi-agent-rs/crates/yi-agent-runtime/src/models.rs`).
+//
+// This plugin keeps the two files strictly separated:
+//   - `config` (`~/.yi-agent/magpie.models.json`): `connect()` writes only the
+//     Magpie-managed `models` array here, so the user's own entries in
+//     `models.json` are never touched or lost while connected.
+//   - `startup` (`~/.yi-agent/models.json`): Magpie sets `default_model` to
+//     `magpie/<id>` on connect and restores it on disconnect (leaving it alone
+//     if the user later switches to one of their own models inside Yi Agent).
 //
 // This file runs in Magpie's agent runtime (moejs), NOT Node.js or Bun:
 //   - no Node APIs (fs, process, fetch, timers)
@@ -19,7 +26,8 @@
 
 // Written before a Magpie model id. `agent.prefix` and `connect()` must agree
 // on this: Magpie writes `default_model = prefix + model.id`, and the entry we
-// emit must carry that exact string as its `name`, or Yi Agent can't resolve it.
+// emit in `magpie.models.json` must carry that exact string as its `name`, or
+// Yi Agent can't resolve it.
 const PREFIX = "magpie/";
 
 // `context_length` in Yi Agent is Option<u32>. A value outside this range would
@@ -54,13 +62,20 @@ export const agent = {
   // and `models.json` has not been written yet.
   dir: "~/.yi-agent",
   icon: ICON_URL,
-  // The file Magpie edits. `~` is expanded by Magpie to the user's HOME.
-  config: "~/.yi-agent/models.json",
-  // The key of the model in models.json.
-  model: "default_model",
+  // Dedicated overlay file owned by Magpie so `~/.yi-agent/models.json` keeps
+  // all user-defined models intact while connected.
+  config: "~/.yi-agent/magpie.models.json",
+  format: "json",
+  // Startup model pointer lives in `~/.yi-agent/models.json` beside the user's
+  // own entries; Magpie stashes and restores only `default_model` there.
+  startup: {
+    config: "~/.yi-agent/models.json",
+    format: "json",
+    model: "default_model",
+  },
   prefix: PREFIX,
   notice:
-    "Yi Agent Desktop picks up models.json changes automatically for new or resumed threads, subagents, and when opening the model picker (existing open threads keep their current model until switched). A running yi-agent TUI does not — restart it, or run /model default after connecting or switching.",
+    "Yi Agent Desktop picks up magpie.models.json and models.json changes automatically for new or resumed threads, subagents, and when opening the model picker (existing open threads keep their current model until switched). A running yi-agent TUI does not — restart it, or run /model default after connecting or switching.",
 };
 
 // Picks the OpenAI wire channel from Magpie's `native_endpoints`:
@@ -135,42 +150,26 @@ function toEntry(model, gateway) {
   return entry;
 }
 
-// `connect(input)` returns the keys Magpie writes beside the model. It is called
-// again when Magpie's models change, so the `models` array it returns stays in
-// sync with Magpie's directory. It receives:
+// `connect(input)` returns the keys Magpie writes into
+// `~/.yi-agent/magpie.models.json`. It is called again when Magpie's models
+// change, so the overlay stays in sync with Magpie's directory without
+// touching the user's own entries, `subagent_model`, or `subagent_role_models`
+// in `~/.yi-agent/models.json`. It receives:
 //   gateway: { url, v1, key }   — the gateway address and the agent's own key
-//   model:   the currently selected model (id, name, context, output, …)
+//   model:   the currently selected model when startup is wired (may be omitted
+//            during a catalog sync after the user switched to their own model)
 //   models:  every model Magpie offers the agent, in the same shape
 //   agent:   { id, config }
 export function connect(input) {
   const gateway = input.gateway || {};
-  const model = input.model;
   const list = Array.isArray(input.models) ? input.models : [];
   const entries = list
     .map((m) => toEntry(m, gateway))
     .filter((e) => e.model !== "");
 
-  // `subagent_role_models` (explore/plan/coding/review/chore) references entry
-  // names in `models`. Returning `{}` makes Magpie back up the user's role
-  // overrides, clear dangling references while connected, and restore (or
-  // delete any magpie-bound overrides) on disconnect.
-  const result = {
+  return {
     models: entries,
-    subagent_role_models: {},
   };
-
-  // default_model is written by Magpie as `prefix + model.id`. subagent_model
-  // must name an entry that exists in `models`, so while connected it points at
-  // the same selected model; Magpie backs up the original value and restores it
-  // (or removes the key, when it wasn't there) on disconnect. Without this,
-  // a subagent_model pointing at an original entry (which is temporarily out of
-  // the array) would be a dangling reference.
-  const selectedId = model && typeof model.id === "string" ? model.id : "";
-  if (selectedId !== "") {
-    result.subagent_model = PREFIX + selectedId;
-  }
-
-  return result;
 }
 
 // Test seams only. Magpie ignores every export other than `agent`/`connect`.
