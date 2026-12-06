@@ -131,3 +131,51 @@ describe("parseKanbanSettings all-day windows", () => {
     ]);
   });
 });
+
+describe("parseKanbanSettings round-trips", () => {
+  it("keeps a midnight-start non-all-day window unchanged", () => {
+    const parsed = parseKanbanSettings({
+      windows: [
+        { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+      ],
+    });
+    expect(parsed.windows).toEqual([
+      { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+    ]);
+  });
+
+  it("normalizes a 24:00 start on a non-all-day window to 00:00 instead of dropping it", () => {
+    const parsed = parseKanbanSettings({
+      windows: [
+        { days: "Mon-Fri", start: "24:00", end: "09:00", all_day: false, max_tasks: 5 },
+      ],
+    });
+    expect(parsed.windows).toEqual([
+      { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+    ]);
+  });
+
+  it("round-trips an all_day window serialized with 24:00 boundaries", () => {
+    const parsed = parseKanbanSettings({
+      windows: [
+        { days: "Sat,Sun", start: "24:00", end: "24:00", all_day: true, max_tasks: 10 },
+      ],
+    });
+    expect(parsed.windows).toEqual([
+      { days: "Sat,Sun", start: "00:00", end: "24:00", all_day: true, max_tasks: 10 },
+    ]);
+  });
+
+  it("drops rows whose days parse to nothing (reversed range or unknown name)", () => {
+    const parsed = parseKanbanSettings({
+      windows: [
+        { days: "Fri-Mon", start: "00:00", end: "09:00", all_day: false, max_tasks: 2 },
+        { days: "Foo", start: "00:00", end: "09:00", all_day: false, max_tasks: 2 },
+        { days: "Mon", start: "00:00", end: "09:00", all_day: false, max_tasks: 2 },
+      ],
+    });
+    expect(parsed.windows).toEqual([
+      { days: "Mon", start: "00:00", end: "09:00", all_day: false, max_tasks: 2 },
+    ]);
+  });
+});

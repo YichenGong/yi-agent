@@ -7,8 +7,9 @@
  *
  * 语义刻意与后端 `calendar.rs` 对齐：
  * - 星期只认 `Mon..Sun` 三字母缩写（大小写不敏感），区间左闭右闭；
- * - {@link renderDays} 把长度 `>= 3` 的连续段压成 `X-Y`，长度 2 的保持逗号分隔
- *   （`Sat,Sun`），与后端的序列化保持逐字节一致；
+ * - {@link renderDays} 把长度 `>= 3` 的连续段压成 `X-Y`；长度 2 的**故意**
+ *   写成逗号分隔（`Sat,Sun`），而后端对任意长度 `>= 2` 的连续段都写成 `Sat-Sun`。
+ *   两种写法解析结果完全相同，因此可以互换，线上传输谁都用得上；
  * - 时间只认 `HH:MM` 与当日末尾的 `24:00`（按 1440 分钟处理）。
  */
 
@@ -105,8 +106,9 @@ export function parseDays(spec: string): boolean[] {
 /**
  * 把 7 个布尔标记渲染回星期串。
  *
- * 连续段长度 `>= 3` 才压成 `X-Y`；长度 2 保持 `Sat,Sun` 逗号分隔，与后端
- * `calendar.rs` 的 `render_days` 保持一致（否则同样的设置在两处会写出不同字面）。
+ * 连续段长度 `>= 3` 才压成 `X-Y`；长度 2 **故意**写成 `Sat,Sun` 逗号分隔。
+ * 后端对任意长度 `>= 2` 的连续段都写成 `Sat-Sun`；两者解析结果相同，故可互换，
+ * 不要求逐字节一致。
  */
 export function renderDays(flags: readonly boolean[]): string {
   const parts: string[] = [];
@@ -189,10 +191,15 @@ function parseWindow(raw: unknown): KanbanConcurrencyWindow | null {
     typeof raw.max_tasks === "number" && isTaskLimit(raw.max_tasks)
       ? raw.max_tasks
       : 0;
-  // 空星期整行丢弃：留给界面展示一个坏行，用户既改不动也存不回。
-  if (days.trim() === "") return null;
+  // 星期解析不出任何一天（`Foo`、反向区间 `Fri-Mon`）时整行丢弃：留给界面展示
+  // 一个没按下任何星期的坏行，用户既改不动也存不回。
+  const flags = parseDays(days);
+  if (flags.every((day) => !day)) return null;
+  // 午夜开始时间既可能被序列化成 "00:00"，也可能因旧数据 / 另一种表示写成 "24:00"，
+  // 所以对**每个**窗口都先归一成 "00:00" 再套格式检查；否则非全天窗口会整行消失，
+  // 下一次保存就把它从服务端删掉。
+  if (start === "24:00") start = "00:00";
   if (allDay) {
-    // 后端把 `all_day` 的 `NaiveTime::MIN` 渲染成 "24:00"，与开始时间正则天然冲突。
     // 全天窗口不依赖具体时刻，这里只做安全归一，绝不因此丢行（否则一次保存就会
     // 把这些窗口从配置里抹掉）。
     if (!START_TIME_RE.test(start)) start = "00:00";

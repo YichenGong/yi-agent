@@ -46,6 +46,34 @@ describe("SettingsKanbanTab", () => {
     });
   });
 
+  it("keeps the default 00:00-09:00 window visible and unchanged through a save", async () => {
+    const call = vi.fn().mockResolvedValueOnce({
+      default_max_tasks: 2,
+      windows: [
+        { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+      ],
+      effective_limit: 5,
+      running_sessions: 0,
+    });
+
+    render(<SettingsKanbanTab call={call} />);
+    const startInput = (await screen.findByLabelText("时段 1 开始时间")) as HTMLInputElement;
+    expect(startInput.value).toBe("00:00");
+
+    const defaultInput = screen.getByLabelText("默认并发数") as HTMLInputElement;
+    fireEvent.change(defaultInput, { target: { value: "1" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith("kanban/settingsWrite", {
+        default_max_tasks: 1,
+        windows: [
+          { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+        ],
+      });
+    });
+  });
+
   it("blocks invalid time ranges client-side and preserves user input", async () => {
     const call = vi.fn().mockResolvedValueOnce({
       default_max_tasks: 3,
