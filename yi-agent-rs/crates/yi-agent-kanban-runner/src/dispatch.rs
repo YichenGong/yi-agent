@@ -1773,6 +1773,97 @@ mod tests {
         );
     }
 
+    /// 默认或命中窗口的并发上限为 0 时，即使整机空闲也不派发任何看板任务。
+    #[test]
+    fn zero_concurrency_limit_pauses_kanban_dispatch_even_when_idle() {
+        let workdir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(workdir.path());
+        let state = state_dir(&project);
+        let service = service_with_one_card(&project);
+        let home = project.join("home");
+        yi_agent_kanban_core::calendar::ConcurrencyCalendar {
+            default_max_tasks: 0,
+            ..Default::default()
+        }
+        .save_global_in(&home)
+        .unwrap();
+
+        let value = dispatch_with_service(
+            &service,
+            &state,
+            None,
+            "driver/next",
+            &json!({ "threads": [], "results": [], "sessions": { "running": 0 } }),
+        )
+        .unwrap();
+        assert_eq!(value["kind"].as_str(), None, "limit=0 时不应派发：{value}");
+        assert_eq!(
+            crate::persist::read_board(&state)
+                .get(&yi_agent_kanban_core::card::CardId::new("card-1"))
+                .unwrap()
+                .state,
+            yi_agent_kanban_core::card::CardState::Queued,
+            "card must remain queued when concurrency limit is 0"
+        );
+    }
+
+    /// 命中全天窗口（上限 5）时，普通会话 + 看板会话合计 5 个即占满不派发；
+    /// 合计 4 个时仍有 1 个余量允许派发。
+    #[test]
+    fn window_limit_counts_plain_and_board_sessions_together() {
+        let workdir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(workdir.path());
+        let state = state_dir(&project);
+        let service = service_with_one_card(&project);
+        let home = project.join("home");
+        yi_agent_kanban_core::calendar::ConcurrencyCalendar::from_toml(
+            r#"
+default_max_tasks = 1
+
+[[window]]
+days = "Mon-Sun"
+all_day = true
+max_tasks = 5
+"#,
+        )
+        .unwrap()
+        .save_global_in(&home)
+        .unwrap();
+
+        // 5 个运行中会话（例如 2 个普通会话 + 3 个看板会话）→ 余量为 0，不派发。
+        let full = dispatch_with_service(
+            &service,
+            &state,
+            None,
+            "driver/next",
+            &json!({ "threads": [], "results": [], "sessions": { "running": 5 } }),
+        )
+        .unwrap();
+        assert_eq!(full["kind"].as_str(), None, "5/5 时不应派发：{full}");
+        assert_eq!(
+            crate::persist::read_board(&state)
+                .get(&yi_agent_kanban_core::card::CardId::new("card-1"))
+                .unwrap()
+                .state,
+            yi_agent_kanban_core::card::CardState::Queued
+        );
+
+        // 降到 4 个运行中会话 → 余量为 1，允许派发。
+        let open = dispatch_with_service(
+            &service,
+            &state,
+            None,
+            "driver/next",
+            &json!({ "threads": [], "results": [], "sessions": { "running": 4 } }),
+        )
+        .unwrap();
+        assert_eq!(
+            open["kind"].as_str(),
+            Some("launch"),
+            "4/5 时应派发：{open}"
+        );
+    }
+
     /// 实例关停后不能留下虚假活动继续扣额度。
     #[test]
     fn a_closed_instance_leaves_no_phantom_activity() {
