@@ -279,10 +279,9 @@ impl ConcurrencyCalendar {
         let default_max_tasks = value
             .get("default_max_tasks")
             .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| SettingsError("default_max_tasks must be a positive integer".into()))?;
-        if default_max_tasks < 1 {
-            return Err(SettingsError("default_max_tasks must be >= 1".into()));
-        }
+            .ok_or_else(|| {
+                SettingsError("default_max_tasks must be a non-negative integer".into())
+            })?;
         let default_max_tasks = u16::try_from(default_max_tasks).map_err(|_| {
             SettingsError(format!(
                 "default_max_tasks must be <= {}, got {default_max_tasks}",
@@ -330,6 +329,41 @@ impl ConcurrencyCalendar {
             interval_secs,
             archive_grace_hours,
             instance_wait_secs,
+            windows,
+        })
+    }
+
+    /// 仅更新全局并发字段（`default_max_tasks` 与 `windows`），保留既有节拍与
+    /// 归档/抢锁参数。任何非法字段都在此拒绝，保证调用方零落盘。
+    pub fn from_global_patch_json(&self, value: &serde_json::Value) -> Result<Self, SettingsError> {
+        let default_max_tasks = value
+            .get("default_max_tasks")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                SettingsError("default_max_tasks must be a non-negative integer".into())
+            })?;
+        let default_max_tasks = u16::try_from(default_max_tasks).map_err(|_| {
+            SettingsError(format!(
+                "default_max_tasks must be <= {}, got {default_max_tasks}",
+                u16::MAX
+            ))
+        })?;
+        let raw_windows = value
+            .get("windows")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| SettingsError("windows must be an array".into()))?;
+        let mut windows = Vec::with_capacity(raw_windows.len());
+        for (index, raw) in raw_windows.iter().enumerate() {
+            windows.push(
+                decode_window(raw)
+                    .map_err(|error| SettingsError(format!("window #{index}: {error}")))?,
+            );
+        }
+        Ok(Self {
+            default_max_tasks,
+            interval_secs: self.interval_secs,
+            archive_grace_hours: self.archive_grace_hours,
+            instance_wait_secs: self.instance_wait_secs,
             windows,
         })
     }
@@ -541,10 +575,7 @@ fn decode_window(value: &serde_json::Value) -> Result<ConcurrencyWindow, String>
     let max_tasks = value
         .get("max_tasks")
         .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| "max_tasks must be a positive integer".to_string())?;
-    if max_tasks < 1 {
-        return Err("max_tasks must be >= 1".into());
-    }
+        .ok_or_else(|| "max_tasks must be a non-negative integer".to_string())?;
     let max_tasks = u16::try_from(max_tasks)
         .map_err(|_| format!("max_tasks must be <= {}, got {max_tasks}", u16::MAX))?;
     let raw = RawWindow {
@@ -862,13 +893,73 @@ max_tasks = 3
     }
 
     #[test]
-    fn from_settings_json_rejects_a_zero_max_tasks() {
-        let json = serde_json::json!({
+    fn from_settings_json_accepts_zero_max_tasks() {
+        let payload = serde_json::json!({
             "default_max_tasks": 0,
+            "interval_secs": 10,
+            "windows": [
+                { "days": "Mon-Fri", "start": "00:00", "end": "09:00", "max_tasks": 0 }
+            ]
+        });
+        let parsed = ConcurrencyCalendar::from_settings_json(&payload).unwrap();
+        assert_eq!(parsed.default_max_tasks, 0);
+        assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].max_tasks, 0);
+        // 2026-10-01 是周四，08:00 命中窗口，10:00 回退默认，两者均为 0。
+        assert_eq!(parsed.limit_at(at(10, 1, 8, 0)), 0);
+        assert_eq!(parsed.limit_at(at(10, 1, 10, 0)), 0);
+    }
+
+    #[test]
+    fn from_settings_json_rejects_negative_max_tasks() {
+        let payload = serde_json::json!({
+            "default_max_tasks": -1,
             "interval_secs": 10,
             "windows": []
         });
-        assert!(ConcurrencyCalendar::from_settings_json(&json).is_err());
+        assert!(ConcurrencyCalendar::from_settings_json(&payload).is_err());
+
+        let bad_window = serde_json::json!({
+            "default_max_tasks": 3,
+            "interval_secs": 10,
+            "windows": [
+                { "days": "Mon", "all_day": true, "max_tasks": -2 }
+            ]
+        });
+        assert!(ConcurrencyCalendar::from_settings_json(&bad_window).is_err());
+    }
+
+    #[test]
+    fn from_global_patch_json_preserves_runtime_fields_and_validates_concurrency() {
+        let base = ConcurrencyCalendar {
+            default_max_tasks: 3,
+            interval_secs: 45,
+            archive_grace_hours: 72,
+            instance_wait_secs: 25,
+            windows: Vec::new(),
+        };
+        let patch = serde_json::json!({
+            "default_max_tasks": 0,
+            "windows": [
+                { "days": "Mon-Fri", "start": "00:00", "end": "09:00", "all_day": false, "max_tasks": 5 }
+            ]
+        });
+        let updated = base.from_global_patch_json(&patch).unwrap();
+        assert_eq!(updated.default_max_tasks, 0);
+        assert_eq!(updated.windows.len(), 1);
+        assert_eq!(updated.windows[0].max_tasks, 5);
+        assert_eq!(updated.interval_secs, 45);
+        assert_eq!(updated.archive_grace_hours, 72);
+        assert_eq!(updated.instance_wait_secs, 25);
+
+        // 非法窗口（start >= end）仍被拒绝。
+        let bad_patch = serde_json::json!({
+            "default_max_tasks": 2,
+            "windows": [
+                { "days": "Mon", "start": "12:00", "end": "09:00", "all_day": false, "max_tasks": 2 }
+            ]
+        });
+        assert!(base.from_global_patch_json(&bad_patch).is_err());
     }
 
     #[test]
