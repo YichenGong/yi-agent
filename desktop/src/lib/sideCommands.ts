@@ -16,6 +16,7 @@
  */
 
 import { parseSlashInput } from "./slash";
+import { t } from "./i18n";
 
 /**
  * 一条要执行的命令。
@@ -102,11 +103,11 @@ export function parseSideCommand(input: string): SideCommand | null {
       // 更安全——静默忽略会让用户以为自己的话发出去了。
       return rest.trim() === ""
         ? { kind: "back" }
-        : { kind: "invalid", message: "/back 不接受参数" };
+        : { kind: "invalid", message: t("common.slash.noArgs", { command: "/back" }) };
     case "side-close":
       return rest.trim() === ""
         ? { kind: "close" }
-        : { kind: "invalid", message: "/side-close 不接受参数" };
+        : { kind: "invalid", message: t("common.slash.noArgs", { command: "/side-close" }) };
     default:
       return null;
   }
@@ -125,7 +126,7 @@ export function sideInputPolicy(input: SideInputPolicyInput): SideInputDecision 
 
   if (isCommand && input.attachmentCount > 0) {
     // 命令带附件没有意义，而「静默把附件丢掉」会让用户以为发出去了。
-    return { action: "blocked", reason: "先处理待发附件" };
+    return { action: "blocked", reason: t("common.side.blocked.attachments") };
   }
 
   if (sideCommand !== null) return validateSideCommand(sideCommand, input);
@@ -136,7 +137,7 @@ export function sideInputPolicy(input: SideInputPolicyInput): SideInputDecision 
     if (!SIDE_SAFE_COMMANDS.has(slash.name)) {
       return {
         action: "blocked",
-        reason: `旁问里不能执行 /${slash.name}，先返回主会话`,
+        reason: t("common.side.blocked.commandInSide", { command: slash.name }),
       };
     }
     return {
@@ -185,21 +186,21 @@ function validateSideCommand(
       // 关闭需要 Control：它改变服务端状态。但**不**要求当前就在旁支视图里
       // ——主视图也应能关掉后台旁问（spec §4.2「不能因未在旁问视图而简单拒绝」）。
       if (!input.canControl) {
-        return { action: "blocked", reason: "只读设备不能关闭旁问" };
+        return { action: "blocked", reason: t("common.side.blocked.readonlyClose") };
       }
       return { action: "executeSideCommand", command };
     case "open":
       if (!input.supported) {
-        return { action: "blocked", reason: "当前宿主不支持旁问" };
+        return { action: "blocked", reason: t("common.side.blocked.unsupported") };
       }
       if (input.view === "side") {
         // 不嵌套：转成主输入会把用户的话发到父会话上，那是更糟的误解。
-        return { action: "blocked", reason: "旁问里不能再次发起旁问" };
+        return { action: "blocked", reason: t("common.side.blocked.nested") };
       }
       if (!input.canControl) {
         // 单活模型删掉了 Observe 旁观入口：只读设备不能发起旁问，连「查看已有」
         // 也没有了（服务端定向通知只发给 owner 连接，旁支不再有多端旁观）。
-        return { action: "blocked", reason: "只读设备不能发起旁问" };
+        return { action: "blocked", reason: t("common.side.blocked.readonlyOpen") };
       }
       // 父会话跑着也能开旁支——这正是它存在的理由。手机运行中的 Stop 只出现在
       // 「无有效输入」时，所以显式命令在这里仍先被识别为命令并直接执行，
@@ -218,22 +219,22 @@ function validateSideCommand(
 export function describeCloseReason(reason: string): string {
   switch (reason) {
     case "user_closed":
-      return "这条旁问已关闭";
+      return t("common.side.closed.userClosed");
     case "expired":
-      return "这条旁问因长时间空闲已关闭";
+      return t("common.side.closed.expired");
     case "parent_cleared":
-      return "父会话被清空，这条旁问已关闭";
+      return t("common.side.closed.parentCleared");
     case "parent_deleted":
-      return "父会话被删除，这条旁问已关闭";
+      return t("common.side.closed.parentDeleted");
     case "host_shutdown":
-      return "宿主已退出，这条旁问已关闭";
+      return t("common.side.closed.hostShutdown");
     case "client_disconnected":
-      return "连接已断开，这条旁问已关闭";
+      return t("common.side.closed.clientDisconnected");
     case "feature_disabled":
-      return "旁问功能已关闭，这条旁问已关闭";
+      return t("common.side.closed.featureDisabled");
     case "resource_lost":
-      return "旁问依赖的资源已失效，这条旁问已关闭";
+      return t("common.side.closed.resourceLost");
     default:
-      return `这条旁问已关闭（${reason}）`;
+      return t("common.side.closed.unknown", { reason });
   }
 }

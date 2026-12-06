@@ -8,6 +8,8 @@
  * daemon over a Unix socket, which the frontend never touches.
  */
 
+import { t } from "./i18n";
+
 export interface SlashCommandSpec {
   name: string;
   description: string;
@@ -17,22 +19,33 @@ export interface SlashCommandSpec {
   availableDuringTurn: boolean;
 }
 
-export const SLASH_COMMANDS: SlashCommandSpec[] = [
-  { name: "clear", description: "清空对话上下文", usage: null, needsArg: false, availableDuringTurn: false },
-  { name: "compact", description: "压缩对话历史", usage: null, needsArg: false, availableDuringTurn: false },
-  { name: "fork", description: "从当前会话分叉出一个新副本（需会话空闲）", usage: "[message]", needsArg: false, availableDuringTurn: false },
-  { name: "config", description: "显示当前配置", usage: null, needsArg: false, availableDuringTurn: true },
-  { name: "usage", description: "查看 token 用量与上下文占用", usage: null, needsArg: false, availableDuringTurn: true },
-  // `/context` 是纯只读快照：turn 运行中也能立刻查看（spec §5.1 / §7）。
-  { name: "context", description: "查看当前上下文占用与组成", usage: null, needsArg: false, availableDuringTurn: true },
-  { name: "help", description: "显示帮助信息", usage: "[command]", needsArg: false, availableDuringTurn: true },
-  // 旁支命令。`side` 是规范名，`btw` 是别名（见 `SLASH_ALIASES`）：两者语义完全
-  // 相同，但**只有规范名进目录**——别名也进目录的话，帮助与补全里会出现两条
-  // 一模一样的「打开旁问」，用户没法判断该记哪个。
-  { name: "side", description: "打开临时旁问（基于创建时上下文，只读）", usage: "[问题]", needsArg: false, availableDuringTurn: true },
-  { name: "back", description: "从旁问返回主会话", usage: null, needsArg: false, availableDuringTurn: true },
-  { name: "side-close", description: "关闭当前旁问", usage: null, needsArg: false, availableDuringTurn: true },
-];
+/**
+ * 命令目录，每次调用按**当前 locale** 取描述（`name` / `usage` 是协议，不翻译）。
+ *
+ * 组件在 render 里调用它即可随语言切换即时更新；{@link SLASH_COMMANDS} 是兼容
+ * 导出，只在模块加载时求值。
+ */
+export function getSlashCommands(): SlashCommandSpec[] {
+  return [
+    { name: "clear", description: t("common.slash.clear"), usage: null, needsArg: false, availableDuringTurn: false },
+    { name: "compact", description: t("common.slash.compact"), usage: null, needsArg: false, availableDuringTurn: false },
+    { name: "fork", description: t("common.slash.fork"), usage: "[message]", needsArg: false, availableDuringTurn: false },
+    { name: "config", description: t("common.slash.config"), usage: null, needsArg: false, availableDuringTurn: true },
+    { name: "usage", description: t("common.slash.usage"), usage: null, needsArg: false, availableDuringTurn: true },
+    // `/context` 是纯只读快照：turn 运行中也能立刻查看（spec §5.1 / §7）。
+    { name: "context", description: t("common.slash.context"), usage: null, needsArg: false, availableDuringTurn: true },
+    { name: "help", description: t("common.slash.help"), usage: "[command]", needsArg: false, availableDuringTurn: true },
+    // 旁支命令。`side` 是规范名，`btw` 是别名（见 `SLASH_ALIASES`）：两者语义完全
+    // 相同，但**只有规范名进目录**——别名也进目录的话，帮助与补全里会出现两条
+    // 一模一样的「打开旁问」，用户没法判断该记哪个。
+    { name: "side", description: t("common.slash.side"), usage: t("common.slash.sideUsage"), needsArg: false, availableDuringTurn: true },
+    { name: "back", description: t("common.slash.back"), usage: null, needsArg: false, availableDuringTurn: true },
+    { name: "side-close", description: t("common.slash.sideClose"), usage: null, needsArg: false, availableDuringTurn: true },
+  ];
+}
+
+/** 兼容导出：模块加载时的目录。渲染路径请改用 {@link getSlashCommands}。 */
+export const SLASH_COMMANDS: SlashCommandSpec[] = getSlashCommands();
 
 /**
  * 命令别名 → 规范名。
@@ -55,12 +68,17 @@ export function canonicalCommandName(name: string): string {
  * 一致性由测试保证：拍平后必须恰好等于命令目录（不重、不漏、同序）。新增命令
  * 却忘了分组时，`slash.test.ts` 直接红。
  */
-export const HELP_GROUPS: { title: string; commands: string[] }[] = [
-  { title: "会话", commands: ["clear", "compact", "fork"] },
-  { title: "旁问", commands: ["side", "back", "side-close"] },
-  { title: "状态", commands: ["config", "usage", "context"] },
-  { title: "帮助", commands: ["help"] },
-];
+export function getHelpGroups(): { title: string; commands: string[] }[] {
+  return [
+    { title: t("common.slash.group.session"), commands: ["clear", "compact", "fork"] },
+    { title: t("common.slash.group.side"), commands: ["side", "back", "side-close"] },
+    { title: t("common.slash.group.status"), commands: ["config", "usage", "context"] },
+    { title: t("common.slash.group.help"), commands: ["help"] },
+  ];
+}
+
+/** 兼容导出：模块加载时的分组标题。渲染路径请改用 {@link getHelpGroups}。 */
+export const HELP_GROUPS: { title: string; commands: string[] }[] = getHelpGroups();
 
 /**
  * Prefix filter, matching the TUI's `CommandPopup::filter` (not fuzzy).
@@ -70,9 +88,10 @@ export const HELP_GROUPS: { title: string; commands: string[] }[] = [
  */
 export function filterCommands(prefix: string): SlashCommandSpec[] {
   const p = prefix.trim();
-  if (p === "") return SLASH_COMMANDS;
+  const commands = getSlashCommands();
+  if (p === "") return commands;
   const canonical = canonicalCommandName(p);
-  return SLASH_COMMANDS.filter(
+  return commands.filter(
     (c) => c.name.startsWith(canonical) || c.name.startsWith(p),
   );
 }
@@ -106,5 +125,5 @@ export function parseSlashInput(text: string): ParsedSlashInput {
 /** Unknown commands are never implicitly allowed to mutate an active turn. */
 export function canRunSlashDuringTurn(name: string): boolean {
   const canonical = canonicalCommandName(name);
-  return SLASH_COMMANDS.some((c) => c.name === canonical && c.availableDuringTurn);
+  return getSlashCommands().some((c) => c.name === canonical && c.availableDuringTurn);
 }

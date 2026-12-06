@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { toolCallSummary } from "./toolSummary";
 
+import { setActiveLocale } from "./i18n";
 describe("toolCallSummary", () => {
   it("uses the command for bash and process_start", () => {
     expect(toolCallSummary("bash", { command: "git status" })).toBe("git status");
@@ -93,3 +94,24 @@ describe("toolCallSummary", () => {
     expect(toolCallSummary("bash", { command: exact })).toBe(exact);
   });
 });
+
+describe("toolCallSummary (en)", () => {
+  it("renders English lead-tool prose while tool names and payloads stay raw", () => {
+    setActiveLocale("en");
+    try {
+      expect(toolCallSummary("ask_lead", { message: "ship it" })).toBe("Message the lead: ship it");
+      expect(toolCallSummary("lead_create_thread", { title: "Fix login" })).toBe(
+        "Create session: Fix login",
+      );
+      expect(toolCallSummary("lead_create_thread", {})).toBe("Create session");
+      expect(toolCallSummary("lead_delete_thread", { thread_id: "abc123" })).toBe(
+        "Delete session: abc123",
+      );
+      // 普通工具仍只回命令/路径原文，不翻译。
+      expect(toolCallSummary("bash", { command: "git status" })).toBe("git status");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+});
+

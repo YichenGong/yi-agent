@@ -7,7 +7,10 @@ import {
   HELP_GROUPS,
   canRunSlashDuringTurn,
   canonicalCommandName,
+  getSlashCommands,
+  getHelpGroups,
 } from "./slash";
+import { setActiveLocale } from "./i18n";
 
 describe("slash command catalog", () => {
   it("lists exactly the supported commands, in popup order", () => {
@@ -133,5 +136,34 @@ describe("mid-turn slash policy", () => {
     ["clear", false], ["compact", false], ["fork", false], ["nope", false],
   ])("classifies %s as available=%s", (name, available) => {
     expect(canRunSlashDuringTurn(name)).toBe(available);
+  });
+});
+
+describe("localization", () => {
+  it("localizes descriptions and group titles while leaving names protocol-stable", () => {
+    setActiveLocale("en");
+    try {
+      const commands = getSlashCommands();
+      // 命令名是协议，永不翻译。
+      expect(commands.map((c) => c.name)).toEqual(
+        SLASH_COMMANDS.map((c) => c.name),
+      );
+      const clear = commands.find((c) => c.name === "clear");
+      expect(clear?.description).toBe("Clear the conversation context");
+      expect(getHelpGroups().map((g) => g.title)).toEqual([
+        "Session",
+        "Aside",
+        "Status",
+        "Help",
+      ]);
+      // filterCommands 用的也是当前 locale 的目录。
+      expect(filterCommands("cl")[0].description).toBe("Clear the conversation context");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+    // 复原后描述回到中文。
+    expect(getSlashCommands().find((c) => c.name === "clear")?.description).toBe(
+      "清空对话上下文",
+    );
   });
 });

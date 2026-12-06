@@ -20,6 +20,7 @@ afterEach(() => {
  * 「配成 standard」必须能区分。折成默认档会让手机端在缺键时误取桌面默认，
  * 也就是「iOS 一装上字号没变小」——正是本次要修的症状。
  */
+import { setActiveLocale } from "./i18n";
 describe("parseFontScale", () => {
   it("recognises the three tiers", () => {
     expect(parseFontScale("small")).toBe("small");
@@ -89,3 +90,21 @@ describe("readCachedFontScale", () => {
     expect(readCachedFontScale()).toBeNull();
   });
 });
+
+describe("FONT_SCALES", () => {
+  it("localizes the option labels and the legacy constant stays Chinese", async () => {
+    const { FONT_SCALES, getFontScales } = await import("./fontScale");
+    expect(FONT_SCALES.map((s) => s.label)).toEqual(["小", "标准", "大"]);
+    setActiveLocale("en");
+    try {
+      expect(getFontScales()).toEqual([
+        { value: "small", label: "Small" },
+        { value: "standard", label: "Standard" },
+        { value: "large", label: "Large" },
+      ]);
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+});
+

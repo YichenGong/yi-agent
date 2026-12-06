@@ -7,6 +7,8 @@
  * tool name — we never stringify an arbitrary payload into the title.
  */
 
+import { t } from "./i18n";
+
 /** Tools whose most informative argument is `command`. */
 const COMMAND_TOOLS = new Set(["bash", "process_start"]);
 /** Tools whose most informative argument is `path`. */
@@ -50,19 +52,27 @@ export function toolCallSummary(name: string, input: unknown): string | null {
   else if (name === WEB_SEARCH) raw = pick(input, "query");
   else if (name === ASK_LEAD) {
     const message = pick(input, "message");
-    raw = message === null ? null : `向组长发消息：${message}`;
+    raw = message === null ? null : t("common.tool.askLead", { message });
   } else if (name === LEAD_CREATE_THREAD) {
     const title = pick(input, "title");
-    raw = title === null ? "创建会话" : `创建会话：${title}`;
+    raw = title === null
+      ? t("common.tool.leadCreateThread")
+      : t("common.tool.leadCreateThreadWithTitle", { title });
   } else if (name === LEAD_SEND_MESSAGE) {
     const message = pick(input, "message");
-    raw = message === null ? "向会话发消息" : `向会话发消息：${message}`;
+    raw = message === null
+      ? t("common.tool.leadSendMessage")
+      : t("common.tool.leadSendMessageWithBody", { message });
   } else if (name === LEAD_CLOSE_THREAD) {
     const threadId = pick(input, "thread_id");
-    raw = threadId === null ? "关闭会话" : `关闭会话：${threadId}`;
+    raw = threadId === null
+      ? t("common.tool.leadCloseThread")
+      : t("common.tool.leadCloseThreadWithId", { id: threadId });
   } else if (name === LEAD_DELETE_THREAD) {
     const threadId = pick(input, "thread_id");
-    raw = threadId === null ? "删除会话" : `删除会话：${threadId}`;
+    raw = threadId === null
+      ? t("common.tool.leadDeleteThread")
+      : t("common.tool.leadDeleteThreadWithId", { id: threadId });
   }
   return raw === null ? null : truncate(raw);
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { connectionStatusLabel } from "./connectionStatus";
+import { setActiveLocale } from "./i18n";
 
 describe("connectionStatusLabel", () => {
   it("translates the states the transport reports", () => {
@@ -19,5 +20,21 @@ describe("connectionStatusLabel", () => {
 
   it("passes an unknown state through unchanged", () => {
     expect(connectionStatusLabel("something-else")).toBe("something-else");
+  });
+});
+
+describe("connectionStatusLabel (en)", () => {
+  it("renders English for known states and the failure label", () => {
+    setActiveLocale("en");
+    try {
+      expect(connectionStatusLabel("connected")).toBe("Connected");
+      expect(connectionStatusLabel("connecting")).toBe("Connecting…");
+      expect(connectionStatusLabel("exited")).toBe("Disconnected, reconnecting…");
+      expect(connectionStatusLabel("error: boom")).toBe("Connection failed, retrying…");
+      // 未知状态不翻译，原样透传。
+      expect(connectionStatusLabel("something-else")).toBe("something-else");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
   });
 });

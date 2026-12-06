@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { formatRelativeTime, RELATIVE_TIME_UNKNOWN } from "./relativeTime";
+import { setActiveLocale } from "./i18n";
 
 const T = 1_000_000_000_000; // fixed "now"
 
@@ -38,5 +39,20 @@ describe("formatRelativeTime", () => {
     expect(formatRelativeTime(Number.POSITIVE_INFINITY, T)).toBe(RELATIVE_TIME_UNKNOWN);
     expect(formatRelativeTime(undefined as unknown as number, T)).toBe(RELATIVE_TIME_UNKNOWN);
     expect(formatRelativeTime(null as unknown as number, T)).toBe(RELATIVE_TIME_UNKNOWN);
+  });
+
+  it("stays locale-neutral in both languages", () => {
+    // 本模块输出 `now` / `3m` / `2h` / `5d`，都是语言中立的紧凑单位（`now` 本就是
+    // 英文），刻意不进字典：切到任何语言都不该改变它，否则侧栏宽度会跳。
+    setActiveLocale("en");
+    try {
+      expect(formatRelativeTime(T + 10_000, T)).toBe("now");
+      expect(formatRelativeTime(T - 3 * 60_000, T)).toBe("3m");
+      expect(formatRelativeTime(T - 2 * 60 * 60_000, T)).toBe("2h");
+      expect(formatRelativeTime(T - 5 * 24 * 60 * 60_000, T)).toBe("5d");
+      expect(formatRelativeTime(0, T)).toBe(RELATIVE_TIME_UNKNOWN);
+    } finally {
+      setActiveLocale("zh-CN");
+    }
   });
 });

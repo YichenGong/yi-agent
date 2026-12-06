@@ -7,6 +7,7 @@
  * state bug, and the two deserve separate tests.
  */
 import type { AgentChild, AgentChildUsage } from "./protocol";
+import { t } from "./i18n";
 
 /** The usage a row shows when the daemon sent none: zeroed, not absent. */
 const ZERO_USAGE: AgentChildUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
@@ -121,33 +122,82 @@ export interface StatePresentation {
  * about the container's lifetime, and whether a message can still be delivered
  * stays the server's call.
  */
-const STATE_PRESENTATION: Readonly<Record<string, StatePresentation>> = {
-  queued: { label: "排队中", tone: "neutral", finished: false, active: true },
-  running: { label: "运行中", tone: "warning", finished: false, active: true },
-  waiting_for_resource: { label: "等待资源", tone: "warning", finished: false, active: true },
-  waiting_for_permission: { label: "等待授权", tone: "warning", finished: false, active: true },
-  waiting_for_children: { label: "等待子任务", tone: "warning", finished: false, active: true },
-  paused: { label: "已暂停", tone: "neutral", finished: false, active: false },
-  completed: { label: "已完成", tone: "success", finished: true, active: false },
-  completed_no_changes: { label: "已完成，无变更", tone: "success", finished: true, active: false },
-  blocked: { label: "已阻塞", tone: "danger", finished: true, active: false },
-  stalled: { label: "已停滞", tone: "danger", finished: true, active: false },
-  timed_out: { label: "已超时", tone: "danger", finished: true, active: false },
-  budget_exhausted: { label: "预算耗尽", tone: "danger", finished: true, active: false },
-  failed: { label: "失败", tone: "danger", finished: true, active: false },
-  cancelled: { label: "已取消", tone: "neutral", finished: true, active: false },
-  recovery_required: { label: "需要恢复", tone: "danger", finished: true, active: false },
-  // `recovery_gated` and `recovery_attested` reach the desktop verbatim: the
-  // watchdog writes both straight into `tasks.state_json`, which is the column
-  // the child list reads. Runtime hydration folds all three into the one
-  // `TaskState::RecoveryRequired`, and so does this table — they are the same
-  // user-visible situation, and a parked task must not keep advertising a step.
-  recovery_gated: { label: "需要恢复", tone: "danger", finished: true, active: false },
-  recovery_attested: { label: "需要恢复", tone: "danger", finished: true, active: false },
-};
+function statePresentation(): Readonly<Record<string, StatePresentation>> {
+  return {
+    queued: { label: t("common.subagent.state.queued"), tone: "neutral", finished: false, active: true },
+    running: { label: t("common.subagent.state.running"), tone: "warning", finished: false, active: true },
+    waiting_for_resource: {
+      label: t("common.subagent.state.waitingForResource"),
+      tone: "warning",
+      finished: false,
+      active: true,
+    },
+    waiting_for_permission: {
+      label: t("common.subagent.state.waitingForPermission"),
+      tone: "warning",
+      finished: false,
+      active: true,
+    },
+    waiting_for_children: {
+      label: t("common.subagent.state.waitingForChildren"),
+      tone: "warning",
+      finished: false,
+      active: true,
+    },
+    paused: { label: t("common.subagent.state.paused"), tone: "neutral", finished: false, active: false },
+    completed: { label: t("common.subagent.state.completed"), tone: "success", finished: true, active: false },
+    completed_no_changes: {
+      label: t("common.subagent.state.completedNoChanges"),
+      tone: "success",
+      finished: true,
+      active: false,
+    },
+    blocked: { label: t("common.subagent.state.blocked"), tone: "danger", finished: true, active: false },
+    stalled: { label: t("common.subagent.state.stalled"), tone: "danger", finished: true, active: false },
+    timed_out: { label: t("common.subagent.state.timedOut"), tone: "danger", finished: true, active: false },
+    budget_exhausted: {
+      label: t("common.subagent.state.budgetExhausted"),
+      tone: "danger",
+      finished: true,
+      active: false,
+    },
+    failed: { label: t("common.subagent.state.failed"), tone: "danger", finished: true, active: false },
+    cancelled: { label: t("common.subagent.state.cancelled"), tone: "neutral", finished: true, active: false },
+    recovery_required: {
+      label: t("common.subagent.state.recoveryRequired"),
+      tone: "danger",
+      finished: true,
+      active: false,
+    },
+    // `recovery_gated` and `recovery_attested` reach the desktop verbatim: the
+    // watchdog writes both straight into `tasks.state_json`, which is the column
+    // the child list reads. Runtime hydration folds all three into the one
+    // `TaskState::RecoveryRequired`, and so does this table — they are the same
+    // user-visible situation, and a parked task must not keep advertising a step.
+    recovery_gated: {
+      label: t("common.subagent.state.recoveryRequired"),
+      tone: "danger",
+      finished: true,
+      active: false,
+    },
+    recovery_attested: {
+      label: t("common.subagent.state.recoveryRequired"),
+      tone: "danger",
+      finished: true,
+      active: false,
+    },
+  };
+}
 
 /** What an unrecognised state reads as: unknown, neither terminal nor active. */
-const UNKNOWN = { label: "状态未知", tone: "neutral", finished: false, active: false } as const;
+function unknownPresentation(): StatePresentation {
+  return {
+    label: t("common.subagent.state.unknown"),
+    tone: "neutral",
+    finished: false,
+    active: false,
+  };
+}
 
 /**
  * How one state reads, looked up in the shared table.
@@ -158,9 +208,10 @@ const UNKNOWN = { label: "状态未知", tone: "neutral", finished: false, activ
  * a newer daemon is visible rather than silently indistinguishable.
  */
 export function subagentState(state: string): StatePresentation {
-  return Object.prototype.hasOwnProperty.call(STATE_PRESENTATION, state)
-    ? STATE_PRESENTATION[state]
-    : { ...UNKNOWN, label: state || UNKNOWN.label };
+  const table = statePresentation();
+  return Object.prototype.hasOwnProperty.call(table, state)
+    ? table[state]
+    : { ...unknownPresentation(), label: state || t("common.subagent.state.unknown") };
 }
 
 /**
@@ -169,8 +220,8 @@ export function subagentState(state: string): StatePresentation {
  * Derived from `STATE_PRESENTATION` so the terminal list and the labels cannot
  * disagree; adding a state to the table cannot leave the rail behind.
  */
-export const TERMINAL_STATES: string[] = Object.keys(STATE_PRESENTATION).filter(
-  (state) => STATE_PRESENTATION[state].finished,
+export const TERMINAL_STATES: string[] = Object.keys(statePresentation()).filter(
+  (state) => statePresentation()[state].finished,
 );
 
 export function isFinished(state: string): boolean {

@@ -1,4 +1,5 @@
 import type { SkillList } from "./skills";
+import { t } from "./i18n";
 
 export const KANBAN_GUIDE_STORAGE_KEY = "yi-agent.kanban.guide.seen";
 export const KANBAN_GUIDE_VERSION = "v1";
@@ -80,10 +81,10 @@ export const SUPERPOWERS_MANUAL_INSTALL_CMD = [
   "rm -rf /tmp/superpowers",
 ].join("\n");
 
-export const SUPERPOWERS_INSTALL_PROMPT = [
-  "请帮我安装 Superpowers 技能集到 `~/.yi-agent/skills/`，步骤如下：",
-  "1. 使用 `git clone --depth 1 https://github.com/obra/superpowers.git /tmp/superpowers-install` 克隆仓库（若临时目录已存在先清理）；",
-  "2. 确保 `~/.yi-agent/skills` 目录存在，将 `/tmp/superpowers-install/skills/` 下的全部子目录复制到 `~/.yi-agent/skills/`；",
-  "3. 清理 `/tmp/superpowers-install` 临时目录；",
-  "4. 检查 `~/.yi-agent/skills/` 下已包含 `brainstorming` 和 `writing-plans`，向我简短汇报已安装的技能列表，并提醒下一轮对话即可生效。",
-].join("\n");
+/** 让当前 agent 帮忙安装 Superpowers 的指令；它是要发出去的消息内容，随语言切换。 */
+export function superpowersInstallPrompt(): string {
+  return t("common.misc.superpowersInstallPrompt");
+}
+
+/** 兼容导出：模块加载时的指令。渲染路径请改用 {@link superpowersInstallPrompt}。 */
+export const SUPERPOWERS_INSTALL_PROMPT = superpowersInstallPrompt();

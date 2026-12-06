@@ -16,6 +16,7 @@ const response = {
   roots: { project: "/proj/.yi-agent/skills", user: "/home/.yi-agent/skills", system: "/home/.yi-agent/skills/.system" },
 };
 
+import { setActiveLocale } from "./i18n";
 describe("listSkills", () => {
   it("keeps the server's group order and fields", async () => {
     const seen: Array<{ method: string; params: unknown }> = [];
@@ -85,3 +86,18 @@ describe("SCOPE_LABELS", () => {
     expect(SCOPE_LABELS.system).toBe("系统内置");
   });
 });
+
+describe("SCOPE_LABELS (en)", () => {
+  it("localizes scope headings via the getter", async () => {
+    const { getScopeLabels } = await import("./skills");
+    setActiveLocale("en");
+    try {
+      expect(getScopeLabels()).toEqual({ project: "Project", user: "User", system: "Built-in" });
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+    // 兼容常量在语言复原后重新读取==中文。
+    expect(getScopeLabels().system).toBe("系统内置");
+  });
+});
+

@@ -5,6 +5,8 @@
  * 只做一次形状收敛：坏行丢掉、缺失字段补空，绝不把半成品往下传——面板宁可少列，
  * 也不能因为一条脏数据整页崩掉（与 `mcp.ts` 的 `parseServers` 同一取向）。
  */
+
+import { t } from "./i18n";
 export type SkillsRpc = <T = unknown>(method: string, params: unknown) => Promise<T>;
 
 /**
@@ -19,12 +21,17 @@ export type SkillsCall = (method: string, params: unknown) => Promise<unknown>;
 /** 三层 skill 根，与服务端 `roots` 的键一一对应。 */
 export type SkillScope = "project" | "user" | "system";
 
-/** 分组标题：系统内置的 3 个不是用户装的，措辞上要区分开。 */
-export const SCOPE_LABELS: Record<SkillScope, string> = {
-  project: "项目",
-  user: "用户",
-  system: "系统内置",
-};
+/** 分组标题（按当前 locale）：系统内置的 3 个不是用户装的，措辞上要区分开。 */
+export function getScopeLabels(): Record<SkillScope, string> {
+  return {
+    project: t("common.skills.scope.project"),
+    user: t("common.skills.scope.user"),
+    system: t("common.skills.scope.system"),
+  };
+}
+
+/** 兼容导出：模块加载时的标题。渲染路径请改用 {@link getScopeLabels}。 */
+export const SCOPE_LABELS: Record<SkillScope, string> = getScopeLabels();
 
 export interface SkillSummary {
   name: string;

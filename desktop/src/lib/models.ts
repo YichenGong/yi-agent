@@ -8,6 +8,7 @@
  */
 import type { RpcCall } from "./rpcCall";
 import { RPC } from "./routes";
+import { t } from "./i18n";
 
 export type ModelRpc = RpcCall;
 
@@ -122,18 +123,32 @@ export const SUBAGENT_ROLES: readonly SubagentRole[] = [
   "chore",
 ];
 
-/** 每个角色的展示文案（标签 + 一句用途说明）。 */
+/**
+ * 每个角色的展示文案（标签 + 一句用途说明）。
+ *
+ * 标签是英文专有名词（Explore/Plan/…），与 wire 值一致，**不翻译**；描述按
+ * 当前 locale 取。渲染路径调用它即可随语言切换即时更新。
+ */
+export function getSubagentRoleMeta(): ReadonlyArray<{
+  role: SubagentRole;
+  label: string;
+  description: string;
+}> {
+  return [
+    { role: "explore", label: "Explore", description: t("common.models.role.explore") },
+    { role: "plan", label: "Plan", description: t("common.models.role.plan") },
+    { role: "coding", label: "Coding", description: t("common.models.role.coding") },
+    { role: "review", label: "Review", description: t("common.models.role.review") },
+    { role: "chore", label: "Chore", description: t("common.models.role.chore") },
+  ];
+}
+
+/** 兼容导出：模块加载时的文案。渲染路径请改用 {@link getSubagentRoleMeta}。 */
 export const SUBAGENT_ROLE_META: ReadonlyArray<{
   role: SubagentRole;
   label: string;
   description: string;
-}> = [
-  { role: "explore", label: "Explore", description: "代码搜索、调研与信息收集" },
-  { role: "plan", label: "Plan", description: "方案设计、拆解与架构权衡" },
-  { role: "coding", label: "Coding", description: "代码编写、修改与调试实现" },
-  { role: "review", label: "Review", description: "代码审校、风险检查与验收" },
-  { role: "chore", label: "Chore", description: "日常运维、清理与机械性整理" },
-];
+}> = getSubagentRoleMeta();
 
 /** `model/list` 的完整回包：清单 + 两个全局引用 + 实际生效的那一份。 */
 export type ModelList = {
