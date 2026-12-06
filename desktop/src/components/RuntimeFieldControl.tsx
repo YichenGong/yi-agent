@@ -1,4 +1,5 @@
 import type { RuntimeField } from "../lib/runtimeSettings";
+import { useI18n } from "../lib/i18n";
 
 const INPUT_BASE_CLASS =
   "rounded-md border border-line-strong bg-raised px-2.5 text-sm text-fg outline-none transition-colors placeholder:text-fg-subtle/70 focus:border-fg-subtle focus:ring-1 focus:ring-fg-subtle/30 disabled:opacity-50";
@@ -32,9 +33,10 @@ export function RuntimeFieldControl({
   onChange,
   labelFor,
 }: RuntimeFieldControlProps) {
+  const { t } = useI18n();
   if (isBinarySelectField(field)) {
     const segments: Array<{ raw: string; label: string }> = [
-      { raw: "", label: `默认（${labelFor(field.key, field.default)}）` },
+      { raw: "", label: t("settings.runtime.control.defaultOption", { value: labelFor(field.key, field.default) }) },
       ...field.options.map((opt) => ({
         raw: opt,
         label: labelFor(field.key, opt),
@@ -87,7 +89,7 @@ export function RuntimeFieldControl({
           }`}
         >
           <option value="">
-            未设置（默认 {labelFor(field.key, field.default)}）
+            {t("settings.runtime.control.unsetOption", { value: labelFor(field.key, field.default) })}
           </option>
           {field.options.map((option) => (
             <option key={option} value={option}>
@@ -120,14 +122,19 @@ export function RuntimeFieldControl({
         rows={4}
         disabled={disabled}
         value={value}
-        placeholder="留空表示使用默认系统提示词"
+        placeholder={t("settings.runtime.control.systemPromptPlaceholder")}
         onChange={(event) => onChange(event.target.value)}
         className={`${INPUT_BASE_CLASS} min-h-24 w-full resize-y py-2 leading-relaxed`}
       />
     );
   }
 
-  const placeholder = field.default !== "" ? `默认 ${labelFor(field.key, field.default)}` : undefined;
+  const placeholder =
+    field.default !== ""
+      ? t("settings.runtime.control.defaultPlaceholder", {
+          value: labelFor(field.key, field.default),
+        })
+      : undefined;
   return (
     <input
       id={inputId}

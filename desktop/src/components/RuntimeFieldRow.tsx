@@ -1,4 +1,5 @@
 import type { RuntimeField } from "../lib/runtimeSettings";
+import { useI18n } from "../lib/i18n";
 import {
   RuntimeFieldControl,
   isBinarySelectField,
@@ -24,6 +25,7 @@ export function RuntimeFieldRow({
   onRestore,
   labelFor,
 }: RuntimeFieldRowProps) {
+  const { t } = useI18n();
   const isUnset = field.value === null;
   const fullWidth = isFullWidthField(field);
   const binarySelect = isBinarySelectField(field);
@@ -32,9 +34,9 @@ export function RuntimeFieldRow({
 
   const hostBadgeText =
     field.host_source === "override"
-      ? `宿主启动覆盖：${String(field.host_value ?? "")}`
+      ? t("settings.runtime.field.hostOverride", { value: String(field.host_value ?? "") })
       : field.host_source === "environment"
-        ? `宿主环境变量：${String(field.host_value ?? "")}`
+        ? t("settings.runtime.field.hostEnvironment", { value: String(field.host_value ?? "") })
         : null;
 
   const headerAndMeta = (
@@ -52,17 +54,17 @@ export function RuntimeFieldRow({
 
         {isUnset ? (
           <span className="text-xs text-fg-subtle">
-            默认 {labelFor(field.key, field.default)}
+            {t("settings.runtime.field.defaultValue", { value: labelFor(field.key, field.default) })}
           </span>
         ) : (
           <span className="rounded bg-raised px-1.5 py-0.5 text-[11px] text-fg-muted">
-            已设为 {labelFor(field.key, String(field.value))}
+            {t("settings.runtime.field.isSet", { value: labelFor(field.key, String(field.value)) })}
           </span>
         )}
 
         {isDirty ? (
           <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-trace-warning">
-            未保存
+            {t("settings.runtime.field.unsaved")}
           </span>
         ) : null}
 
@@ -79,7 +81,7 @@ export function RuntimeFieldRow({
             onClick={onRestore}
             className="text-xs text-fg-subtle underline-offset-2 transition-colors hover:text-fg hover:underline disabled:opacity-50"
           >
-            恢复默认
+            {t("settings.runtime.field.restore")}
           </button>
         )}
       </div>

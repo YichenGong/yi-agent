@@ -17,30 +17,33 @@ import {
   type RuntimeDraftState,
 } from "../lib/runtimeSettingsDrafts";
 import { formatError } from "../lib/errorMessage";
+import { getActiveLocale, t as translate, useI18n } from "../lib/i18n";
+import type { Locale } from "../lib/i18n";
 import { RuntimeFieldRow } from "./RuntimeFieldRow";
-
-export const GROUP_LABELS: Record<string, string> = {
-  agent: "Agent",
-  compact: "上下文压缩",
-  startup: "启动",
-  tui: "终端通知",
-  power: "电源与休眠",
-};
-
-/** 每组一句话说明在管什么。后端新增分组时查不到就不渲染，不造空话。 */
-export const GROUP_HINTS: Record<string, string> = {
-  agent: "单次对话的执行上限与提示词覆盖",
-  compact: "上下文接近上限时的自动压缩策略",
-  tui: "命令行界面在回合结束时的提示方式",
-  startup: "启动时生效的默认档位",
-  power: "有网且（插电 或 有活在跑）时阻止系统空闲休眠",
-};
 
 /**
  * 按「影响面从大到小」排：agent 是主循环，compact 是它的兜底，tui 是另一个前端。
  * `power` 影响整机、改动频率最低，放末尾。
  */
 export const GROUP_ORDER = ["agent", "compact", "tui", "startup", "power"];
+
+/** 已知分组的标题（按当前 locale）。未知分组由调用方回落到后端原始 group 名。 */
+const GROUP_LABEL_KEYS: Record<string, Keyed> = {
+  agent: "settings.runtime.group.agent",
+  compact: "settings.runtime.group.compact",
+  startup: "settings.runtime.group.startup",
+  tui: "settings.runtime.group.tui",
+  power: "settings.runtime.group.power",
+};
+
+/** 每组一句话说明。后端新增分组时查不到就不渲染，不造空话。 */
+const GROUP_HINT_KEYS: Record<string, Keyed> = {
+  agent: "settings.runtime.group.agent.hint",
+  compact: "settings.runtime.group.compact.hint",
+  tui: "settings.runtime.group.tui.hint",
+  startup: "settings.runtime.group.startup.hint",
+  power: "settings.runtime.group.power.hint",
+};
 
 /**
  * 只在桌面有意义的组。
@@ -57,28 +60,111 @@ export const DESKTOP_ONLY_GROUPS: ReadonlySet<string> = new Set(["tui"]);
  * 不在此表里的字段（数字、自由文本）原样返回——这张表是「补充说明」而不是白名单，
  * 后端将来加选项时前端不至于留空。
  */
-const VALUE_LABELS: Record<string, Record<string, string>> = {
+const VALUE_LABEL_KEYS: Record<string, Record<string, Keyed>> = {
   "startup.sandbox": {
-    "read-only": "只读",
-    "workspace-write": "工作区可写",
-    "danger-full-access": "完全访问",
+    "read-only": "settings.runtime.value.sandbox.readOnly",
+    "workspace-write": "settings.runtime.value.sandbox.workspaceWrite",
+    "danger-full-access": "settings.runtime.value.sandbox.dangerFullAccess",
   },
-  "tui.notifications": { true: "开", false: "关" },
-  "tui.terminal_title": { true: "开", false: "关" },
-  "power.prevent_idle_sleep": { true: "开", false: "关" },
-  "tui.notification_method": { auto: "自动", osc9: "OSC 9（带正文）", bel: "响铃" },
-  "tui.notification_condition": { unfocused: "仅失焦", always: "总是" },
+  "tui.notifications": { true: "settings.runtime.value.on", false: "settings.runtime.value.off" },
+  "tui.terminal_title": { true: "settings.runtime.value.on", false: "settings.runtime.value.off" },
+  "power.prevent_idle_sleep": { true: "settings.runtime.value.on", false: "settings.runtime.value.off" },
+  "tui.notification_method": {
+    auto: "settings.runtime.value.notificationMethod.auto",
+    osc9: "settings.runtime.value.notificationMethod.osc9",
+    bel: "settings.runtime.value.notificationMethod.bel",
+  },
+  "tui.notification_condition": {
+    unfocused: "settings.runtime.value.notificationCondition.unfocused",
+    always: "settings.runtime.value.notificationCondition.always",
+  },
 };
 
+/**
+ * 字面量闭合的 key 表。
+ *
+ * `t()` 的入参是字符串字面量联合；运行时按后端数据拼出来的 key（如
+ * `settings.runtime.group.${group}`）无法通过类型检查，也不该那样做——这里把
+ * 每个已知用例列成常量表，查不到就回落后端原文。
+ */
+type Keyed = Parameters<typeof translate>[0];
 
 /**
  * 字段值的中文显示。空串显示成破折号——它出现两处：`agent.system_prompt` 的
  * `default_display`（默认就是「不覆盖」），以及用户清空输入框后的草稿值。
  */
-export function labelFor(key: string, raw: string): string {
-  if (raw === "") return "—";
-  return VALUE_LABELS[key]?.[raw] ?? raw;
+export function labelFor(key: string, raw: string, locale: Locale = getActiveLocale()): string {
+  if (raw === "") return translate("settings.runtime.value.none", undefined, locale);
+  const keyed = VALUE_LABEL_KEYS[key]?.[raw];
+  return keyed !== undefined ? translate(keyed, undefined, locale) : raw;
 }
+
+/** 已知后端字段的标题；未知 key 回落后端原文（将来加字段不至于露出 key）。 */
+export function fieldLabel(field: RuntimeField, locale: Locale = getActiveLocale()): string {
+  if (field.key === "agent.max_turns") return translate("settings.runtime.field.agent.max_turns.label", undefined, locale);
+  if (field.key === "agent.max_direct_children") return translate("settings.runtime.field.agent.max_direct_children.label", undefined, locale);
+  if (field.key === "agent.max_resident_subagents") return translate("settings.runtime.field.agent.max_resident_subagents.label", undefined, locale);
+  if (field.key === "agent.system_prompt") return translate("settings.runtime.field.agent.system_prompt.label", undefined, locale);
+  if (field.key === "agent.skills_catalog_budget") return translate("settings.runtime.field.agent.skills_catalog_budget.label", undefined, locale);
+  if (field.key === "power.prevent_idle_sleep") return translate("settings.runtime.field.power.prevent_idle_sleep.label", undefined, locale);
+  if (field.key === "power.idle_grace_minutes") return translate("settings.runtime.field.power.idle_grace_minutes.label", undefined, locale);
+  if (field.key === "power.remote_touch_minutes") return translate("settings.runtime.field.power.remote_touch_minutes.label", undefined, locale);
+  if (field.key === "compact.ratio") return translate("settings.runtime.field.compact.ratio.label", undefined, locale);
+  if (field.key === "compact.user_budget_tokens") return translate("settings.runtime.field.compact.user_budget_tokens.label", undefined, locale);
+  if (field.key === "compact.tool_budget_tokens") return translate("settings.runtime.field.compact.tool_budget_tokens.label", undefined, locale);
+  if (field.key === "startup.sandbox") return translate("settings.runtime.field.startup.sandbox.label", undefined, locale);
+  if (field.key === "tui.notifications") return translate("settings.runtime.field.tui.notifications.label", undefined, locale);
+  if (field.key === "tui.terminal_title") return translate("settings.runtime.field.tui.terminal_title.label", undefined, locale);
+  if (field.key === "tui.notification_method") return translate("settings.runtime.field.tui.notification_method.label", undefined, locale);
+  if (field.key === "tui.notification_condition") return translate("settings.runtime.field.tui.notification_condition.label", undefined, locale);
+  return field.label;
+}
+
+/** 已知后端字段的说明；未知 key 回落后端原文。 */
+export function fieldDescription(field: RuntimeField, locale: Locale = getActiveLocale()): string {
+  if (field.description === "") return "";
+  if (field.key === "agent.max_turns") return translate("settings.runtime.field.agent.max_turns.description", undefined, locale);
+  if (field.key === "agent.max_direct_children") return translate("settings.runtime.field.agent.max_direct_children.description", undefined, locale);
+  if (field.key === "agent.max_resident_subagents") return translate("settings.runtime.field.agent.max_resident_subagents.description", undefined, locale);
+  if (field.key === "agent.system_prompt") return translate("settings.runtime.field.agent.system_prompt.description", undefined, locale);
+  if (field.key === "agent.skills_catalog_budget") return translate("settings.runtime.field.agent.skills_catalog_budget.description", undefined, locale);
+  if (field.key === "power.prevent_idle_sleep") return translate("settings.runtime.field.power.prevent_idle_sleep.description", undefined, locale);
+  if (field.key === "power.idle_grace_minutes") return translate("settings.runtime.field.power.idle_grace_minutes.description", undefined, locale);
+  if (field.key === "power.remote_touch_minutes") return translate("settings.runtime.field.power.remote_touch_minutes.description", undefined, locale);
+  if (field.key === "compact.ratio") return translate("settings.runtime.field.compact.ratio.description", undefined, locale);
+  if (field.key === "compact.user_budget_tokens") return translate("settings.runtime.field.compact.user_budget_tokens.description", undefined, locale);
+  if (field.key === "compact.tool_budget_tokens") return translate("settings.runtime.field.compact.tool_budget_tokens.description", undefined, locale);
+  if (field.key === "startup.sandbox") return translate("settings.runtime.field.startup.sandbox.description", undefined, locale);
+  if (field.key === "tui.notifications") return translate("settings.runtime.field.tui.notifications.description", undefined, locale);
+  if (field.key === "tui.terminal_title") return translate("settings.runtime.field.tui.terminal_title.description", undefined, locale);
+  if (field.key === "tui.notification_method") return translate("settings.runtime.field.tui.notification_method.description", undefined, locale);
+  if (field.key === "tui.notification_condition") return translate("settings.runtime.field.tui.notification_condition.description", undefined, locale);
+  return field.description;
+}
+
+/** 分组标题表（当前 locale）。未知分组不在表里，由调用方回落原始 group 名。 */
+export function getGroupLabels(locale: Locale = getActiveLocale()): Record<string, string> {
+  const labels: Record<string, string> = {};
+  for (const [group, key] of Object.entries(GROUP_LABEL_KEYS)) {
+    labels[group] = translate(key, undefined, locale);
+  }
+  return labels;
+}
+
+/** 分组说明表（当前 locale）。 */
+export function getGroupHints(locale: Locale = getActiveLocale()): Record<string, string> {
+  const hints: Record<string, string> = {};
+  for (const [group, key] of Object.entries(GROUP_HINT_KEYS)) {
+    hints[group] = translate(key, undefined, locale);
+  }
+  return hints;
+}
+
+/** 兼容导出：模块加载时的分组标题。渲染路径请改用 {@link getGroupLabels}。 */
+export const GROUP_LABELS: Record<string, string> = getGroupLabels();
+
+/** 兼容导出：模块加载时的分组说明。渲染路径请改用 {@link getGroupHints}。 */
+export const GROUP_HINTS: Record<string, string> = getGroupHints();
 
 /**
  * 「运行参数」页。
@@ -90,30 +176,18 @@ export function labelFor(key: string, raw: string): string {
  * 保存只发用户改过的字段（`buildPatch`），故不会把其余项的当前值整体回写。
  */
 /**
- * 一般成功文案。
+ * 成功 / 降级文案的字典 key。
  *
- * 逐字取自 spec §8.3。刻意不说「所有会话均已采用」：保存只表示提交，而显式启动
- * 覆盖、角色安全限制和默认沙箱都可能让某些工作更晚才变。
+ * 放在模块级而不是组件内联：`describeSuccess` 由保存回调在异步路径上调用，
+ * 文案必须走当前 locale（`t(key, ..., locale)`），不能把中文写死在闭包里。
  */
-const SAVED_LIVE_TEXT =
-  "已保存；支持热更新的同实例会话将在下一个安全执行点采用，通常无需重启。显式启动覆盖、角色安全限制和默认沙箱的例外见各字段。";
+const SAVED_LIVE_KEY: Keyed = "settings.runtime.savedLive";
+const SAVED_LEGACY_KEY: Keyed = "settings.runtime.savedLegacy";
+const SANDBOX_EXCEPTION_KEY: Keyed = "settings.runtime.sandboxException";
 
-/**
- * 旧宿主只回 `{ok:true}` 时的文案。
- *
- * 只敢说「已保存」：那台宿主不会把改动送到已开始的工作，承诺热更新就是撒谎。
- */
-const SAVED_LEGACY_TEXT = "已保存。";
-
-/** 同批里含默认沙箱时的补充说明（spec §8.3）。 */
-const SANDBOX_EXCEPTION_TEXT =
-  "其中默认沙箱仅影响保存后新建会话；已有会话使用固化基线，旧历史缺少基线时按只读恢复并提示。";
-
-const DEGRADED_TEXT: Record<"last_known_good" | "startup_fallback", string> = {
-  last_known_good:
-    "配置读取异常，当前使用最后有效值，尚不能保证采用新设置。",
-  startup_fallback:
-    "配置读取异常，当前使用启动回退值，尚不能保证采用新设置。",
+const DEGRADED_KEYS: Record<"last_known_good" | "startup_fallback", Keyed> = {
+  last_known_good: "settings.runtime.degraded.lastKnownGood",
+  startup_fallback: "settings.runtime.degraded.startupFallback",
 };
 
 export function SettingsRuntimeTab({
@@ -137,6 +211,7 @@ export function SettingsRuntimeTab({
    */
   subscribe?: (listener: () => void) => () => void;
 }) {
+  const { t, locale } = useI18n();
   const [fields, setFields] = useState<RuntimeField[]>([]);
   const [path, setPath] = useState("");
   const [view, setView] = useState<RuntimeSettingsView | null>(null);
@@ -230,6 +305,9 @@ export function SettingsRuntimeTab({
     }));
   }, [fields, isMobile]);
 
+  const groupLabels = useMemo(() => getGroupLabels(locale), [locale]);
+  const groupHints = useMemo(() => getGroupHints(locale), [locale]);
+
   const save = async (patch: Record<string, string | null>) => {
     if (Object.keys(patch).length === 0) return;
     // 发起保存时快照代数：保存期间若有新编辑，代数会变，那些键不能被清掉。
@@ -282,14 +360,27 @@ export function SettingsRuntimeTab({
     receipt: ReturnType<typeof parseRuntimeSettingsWrite>,
     patch: Record<string, string | null>,
   ): string => {
-    if (receipt.live_apply_version !== 1) return SAVED_LEGACY_TEXT;
+    if (receipt.live_apply_version !== 1) return translate(SAVED_LEGACY_KEY, undefined, locale);
     const touchesSandbox = Object.keys(patch).some((key) => key.startsWith("startup.sandbox"));
     const overridden = receipt.overridden_keys
       .filter((entry) => entry.key in patch)
-      .map((entry) => `${entry.key}（被${entry.source === "override" ? "启动覆盖" : "环境变量"}遮蔽）`);
-    const parts = [SAVED_LIVE_TEXT];
-    if (touchesSandbox) parts.push(SANDBOX_EXCEPTION_TEXT);
-    if (overridden.length > 0) parts.push(`未采用：${overridden.join("、")}。`);
+      .map((entry) =>
+        translate("settings.runtime.overriddenEntry", {
+          key: entry.key,
+          source: translate(
+            entry.source === "override"
+              ? "settings.runtime.overriddenBy.override"
+              : "settings.runtime.overriddenBy.environment",
+            undefined,
+            locale,
+          ),
+        }, locale),
+      );
+    const parts = [translate(SAVED_LIVE_KEY, undefined, locale)];
+    if (touchesSandbox) parts.push(translate(SANDBOX_EXCEPTION_KEY, undefined, locale));
+    if (overridden.length > 0) {
+      parts.push(translate("settings.runtime.notApplied", { keys: overridden.join("、") }, locale));
+    }
     return parts.join(" ");
   };
 
@@ -299,7 +390,7 @@ export function SettingsRuntimeTab({
     setNotice(null);
   };
 
-  if (loading) return <p className="p-5 text-sm text-fg-subtle">读取中…</p>;
+  if (loading) return <p className="p-5 text-sm text-fg-subtle">{t("settings.runtime.loading")}</p>;
 
   const values = visibleDrafts(draftState);
   const patch = pendingPatch(draftState);
@@ -308,7 +399,7 @@ export function SettingsRuntimeTab({
   const dirtyFieldKeys = new Set(dirtyKeys(draftState));
 
   if (fields.length === 0) {
-    return <p className="p-5 text-sm text-fg-subtle">没有可配置的运行参数</p>;
+    return <p className="p-5 text-sm text-fg-subtle">{t("settings.runtime.empty")}</p>;
   }
 
   /** 错误 / 降级 / 冲突共用的提示卡外观：语义 token，双主题都可读。 */
@@ -339,17 +430,17 @@ export function SettingsRuntimeTab({
 
         {view?.health?.state === "degraded" ? (
           <p role="alert" className={WARNING_CARD_CLASS}>
-            {DEGRADED_TEXT[view.snapshot_origin === "startup_fallback" ? "startup_fallback" : "last_known_good"]}
-            {view.health.code ? ` 错误类别：${view.health.code}。` : ""}
+            {t(DEGRADED_KEYS[view.snapshot_origin === "startup_fallback" ? "startup_fallback" : "last_known_good"])}
+            {view.health.code ? t("settings.runtime.degraded.code", { code: view.health.code }) : ""}
             {view.health.invalid_keys.length > 0
-              ? ` 需修复：${view.health.invalid_keys.join("、")}。`
+              ? t("settings.runtime.degraded.invalidKeys", { keys: view.health.invalid_keys.join("、") })
               : ""}
           </p>
         ) : null}
 
         {draftState.conflicts.length > 0 ? (
           <p role="status" className={WARNING_CARD_CLASS}>
-            这些项在别处也被改过，你的草稿已保留：{draftState.conflicts.join("、")}。
+            {t("settings.runtime.conflicts", { keys: draftState.conflicts.join("、") })}
           </p>
         ) : null}
 
@@ -359,22 +450,26 @@ export function SettingsRuntimeTab({
             <section key={group}>
               <div className="flex items-center gap-2">
                 <h3 className="text-sm font-semibold text-fg">
-                  {GROUP_LABELS[group] ?? group}
+                  {groupLabels[group] ?? group}
                 </h3>
                 {customCount > 0 ? (
                   <span className="rounded-full bg-raised px-2 py-0.5 text-[11px] font-normal text-fg-subtle">
-                    已自定义 {customCount} 项
+                    {t("settings.runtime.customizedCount", { count: customCount })}
                   </span>
                 ) : null}
               </div>
-              {GROUP_HINTS[group] ? (
-                <p className="mt-1 text-xs text-fg-subtle">{GROUP_HINTS[group]}</p>
+              {groupHints[group] ? (
+                <p className="mt-1 text-xs text-fg-subtle">{groupHints[group]}</p>
               ) : null}
               <div className="@container mt-2.5 overflow-hidden rounded-lg border border-line bg-surface/40 divide-y divide-line">
                 {rows.map((field) => (
                   <RuntimeFieldRow
                     key={field.key}
-                    field={field}
+                    field={{
+                      ...field,
+                      label: fieldLabel(field, locale),
+                      description: fieldDescription(field, locale),
+                    }}
                     value={values[field.key] ?? ""}
                     isDirty={dirtyFieldKeys.has(field.key)}
                     saving={saving}
@@ -400,7 +495,7 @@ export function SettingsRuntimeTab({
         </span>
         <div className="flex shrink-0 items-center gap-2.5">
           {dirty ? (
-            <span className="text-xs text-trace-warning">已改动 {dirtyCount} 项</span>
+            <span className="text-xs text-trace-warning">{t("settings.runtime.dirtyCount", { count: dirtyCount })}</span>
           ) : null}
           <button
             type="button"
@@ -408,7 +503,7 @@ export function SettingsRuntimeTab({
             onClick={() => resetDrafts()}
             className="rounded-md border border-line-strong px-3 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:bg-raised hover:text-fg disabled:opacity-40"
           >
-            撤销改动
+            {t("settings.runtime.undo")}
           </button>
           <button
             type="button"
@@ -416,7 +511,7 @@ export function SettingsRuntimeTab({
             onClick={() => void save(patch)}
             className="rounded-md bg-fg px-3.5 py-1.5 text-xs font-medium text-surface transition-opacity hover:opacity-90 disabled:opacity-40"
           >
-            {saving ? "保存中…" : "保存"}
+            {saving ? t("settings.runtime.saving") : t("settings.runtime.save")}
           </button>
         </div>
       </div>

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsModelsTab } from "./SettingsModelsTab";
 import type { ModelEntryView, ModelList } from "../lib/models";
+import { I18nProvider } from "../lib/i18n";
 
 afterEach(cleanup);
 
@@ -827,5 +828,24 @@ describe("SettingsModelsTab per-role subagent models", () => {
     expect(screen.getByText("默认全部跟随子 agent")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
     expect((screen.getByLabelText("Explore") as HTMLSelectElement).value).toBe("");
+  });
+});
+
+describe("SettingsModelsTab (en)", () => {
+  it("renders headings and section labels in English", async () => {
+    const call = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload();
+      return {};
+    });
+    render(
+      <I18nProvider language="en">
+        <SettingsModelsTab call={call} />
+      </I18nProvider>,
+    );
+    expect(await screen.findByRole("heading", { name: "Models" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Add model" }),
+    ).toBeTruthy();
+    expect(screen.getByText("Default assignments")).toBeTruthy();
   });
 });

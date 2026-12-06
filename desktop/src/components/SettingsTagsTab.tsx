@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
+import { useI18n } from "../lib/i18n";
 import {
   DEFAULT_TAG_NAMES,
   TAG_DOT_CLASS,
@@ -27,6 +28,7 @@ export function SettingsTagsTab({
   tagNames: Record<TagId, string>;
   onSave: (tagId: TagId, name: string) => Promise<void> | void;
 }) {
+  const { t } = useI18n();
   const ime = useImeGuard();
   const [rows, setRows] = useState<Record<TagId, RowState>>(() => {
     const initial = {} as Record<TagId, RowState>;
@@ -38,13 +40,13 @@ export function SettingsTagsTab({
     const raw = rows[id].value;
     const name = raw.trim();
     if (name === "") {
-      setRows((prev) => ({ ...prev, [id]: { ...prev[id], error: "名字不能为空" } }));
+      setRows((prev) => ({ ...prev, [id]: { ...prev[id], error: t("settings.tags.nameEmpty") } }));
       return;
     }
     if (name.length > TAG_NAME_MAX_LEN) {
       setRows((prev) => ({
         ...prev,
-        [id]: { ...prev[id], error: `名字最多 ${TAG_NAME_MAX_LEN} 个字符` },
+        [id]: { ...prev[id], error: t("settings.tags.nameTooLong", { max: TAG_NAME_MAX_LEN }) },
       }));
       return;
     }
@@ -59,9 +61,9 @@ export function SettingsTagsTab({
 
   return (
     <section className="p-5">
-      <h2 className="text-sm font-medium text-fg">标签</h2>
+      <h2 className="text-sm font-medium text-fg">{t("settings.tags.title")}</h2>
       <p className="mt-2 text-xs text-fg-subtle">
-        6 个固定颜色，名字由你定义；改名字对所有会话立即生效，已打的标签颜色不变。
+        {t("settings.tags.hint")}
       </p>
       <ul className="mt-4 space-y-2">
         {TAG_IDS.map((id) => (
@@ -71,7 +73,7 @@ export function SettingsTagsTab({
               className={`size-3.5 shrink-0 rounded-full ${TAG_DOT_CLASS[id]}`}
             />
             <input
-              aria-label={`${DEFAULT_TAG_NAMES[id]}标签名`}
+              aria-label={t("settings.tags.inputAria", { default: DEFAULT_TAG_NAMES[id] })}
               data-tag-name-input={id}
               value={rows[id].value}
               maxLength={TAG_NAME_MAX_LEN}

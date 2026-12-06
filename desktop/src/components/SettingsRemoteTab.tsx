@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { buildPairUri, phoneRelayUrl } from "../lib/pairUri";
+import { getActiveLocale, t as translate, useI18n } from "../lib/i18n";
 
 /**
  * 桌面「远程访问」设置页。
@@ -42,11 +43,25 @@ export interface PairedDeviceRow {
   last_seen_at?: number;
 }
 
-/** 服务端拒绝「非管理员」。桌面 stdio 客户端是 Admin；网络客户端一律得这个码。 */
-export const ADMIN_REQUIRED_TEXT = "需要桌面端权限";
+/**
+ * 服务端拒绝「非管理员」。桌面 stdio 客户端是 Admin；网络客户端一律得这个码。
+ *
+ * 模块级常量保留为**兼容导出**：错误映射在异步路径上无法拿 React 上下文，走
+ * 模块级 `t()`。渲染文案请用组件内的 `t("settings.remote.adminRequired")`。
+ */
+export function adminRequiredText(locale = getActiveLocale()): string {
+  return translate("settings.remote.adminRequired", undefined, locale);
+}
 
 /** 无 `call`（宿主没接缝）时的中性提示：不是错误，只是这个面板没接通。 */
-export const DISCONNECTED_TEXT = "未连接到桌面服务";
+export function disconnectedText(locale = getActiveLocale()): string {
+  return translate("settings.remote.disconnected", undefined, locale);
+}
+
+/** 兼容导出：模块加载时的文案。渲染路径请改用组件内的 `t()`。 */
+export const ADMIN_REQUIRED_TEXT = adminRequiredText();
+/** 兼容导出：模块加载时的文案。渲染路径请改用组件内的 `t()`。 */
+export const DISCONNECTED_TEXT = disconnectedText();
 
 function isAdminRequired(e: unknown): boolean {
   return (e as { code?: unknown } | null)?.code === -32014;
@@ -59,7 +74,7 @@ function isAdminRequired(e: unknown): boolean {
  * 点名原因比回显协议码有用；其余错误优先回显服务端文案，退而求其次 toString。
  */
 function errorText(e: unknown): string {
-  if (isAdminRequired(e)) return ADMIN_REQUIRED_TEXT;
+  if (isAdminRequired(e)) return adminRequiredText();
   const message = (e as { message?: unknown } | null)?.message;
   if (typeof message === "string" && message.length > 0) return message;
   return e instanceof Error ? e.message : String(e);
@@ -70,6 +85,7 @@ export function SettingsRemoteTab({
   initialRelayUrl,
   saveRelayUrl,
 }: SettingsRemoteTabProps) {
+  const { t } = useI18n();
   const [relayUrl, setRelayUrl] = useState(initialRelayUrl ?? "");
   const [code, setCode] = useState<string | null>(null);
   const [remaining, setRemaining] = useState(0);
@@ -194,11 +210,13 @@ export function SettingsRemoteTab({
 
   return (
     <section className="p-5">
-      <h2 className="text-sm font-medium text-fg">远程访问</h2>
+      <h2 className="text-sm font-medium text-fg">{t("settings.remote.title")}</h2>
       <p className="mt-2 text-xs text-fg-subtle">
-        扫下面的二维码即可让手机按<strong>手机侧端点</strong>（<code>…/ws?session=…</code>）配对；
-        也可手填配对码与手机侧地址。下面输入框填的是中继的<strong>电脑侧端点</strong>
-        （<code>…/connect?session=…</code>），保存后由本机侧车使用。
+        {t("settings.remote.qrHintPrefix")}
+        <strong>{t("settings.remote.phoneEndpoint")}</strong>（<code>…/ws?session=…</code>
+        ）{t("settings.remote.qrHintBody")}
+        <strong>{t("settings.remote.desktopEndpoint")}</strong>
+        （<code>…/connect?session=…</code>）{t("settings.remote.qrHintSuffix")}
       </p>
 
       <div className="mt-4">
@@ -208,22 +226,22 @@ export function SettingsRemoteTab({
           disabled={!call || minting}
           className="rounded-md border border-line-strong px-3 py-1.5 text-sm text-fg-muted hover:text-fg disabled:opacity-50"
         >
-          {minting ? "生成中…" : "生成配对码"}
+          {minting ? t("settings.remote.minting") : t("settings.remote.mint")}
         </button>
 
         {code !== null && (
           <div
-            aria-label="配对码"
+            aria-label={t("settings.remote.pairCodeLabel")}
             className="mt-3 inline-flex items-center gap-3 rounded-md border border-line bg-surface px-3 py-2"
           >
             <span className="text-lg tracking-widest text-fg">{code}</span>
-            <span className="text-xs text-fg-muted">剩余 {remaining} 秒</span>
+            <span className="text-xs text-fg-muted">{t("settings.remote.remaining", { seconds: remaining })}</span>
           </div>
         )}
 
         {qrSvg !== null && (
           <div
-            aria-label="配对二维码"
+            aria-label={t("settings.remote.qrLabel")}
             className="mt-3 h-40 w-40 [&>svg]:h-full [&>svg]:w-full"
             // QRCode 生成的 SVG 是本地确定性输出（无外部输入拼进标签），故内联安全。
             dangerouslySetInnerHTML={{ __html: qrSvg }}
@@ -238,7 +256,7 @@ export function SettingsRemoteTab({
       </div>
 
       <label className="mt-4 block text-xs text-fg-muted" htmlFor="remote-relay-url">
-        中继地址
+        {t("settings.remote.relayLabel")}
         <input
           id="remote-relay-url"
           type="text"
@@ -254,8 +272,10 @@ export function SettingsRemoteTab({
       </label>
 
       <p className="mt-1 text-xs text-fg-subtle">
-        填中继的电脑侧端点（<code>…/connect?session=…</code>），保存后本机侧车会用新地址
-        重连。手机自己要填的是另一个地址：<code>…/ws?session=…</code>。
+        {t("settings.remote.relayHintPrefix")}
+        <code>…/connect?session=…</code>
+        {t("settings.remote.relayHintMiddle")}
+        <code>…/ws?session=…</code>。
       </p>
 
       <div className="mt-2 flex items-center gap-3">
@@ -265,11 +285,11 @@ export function SettingsRemoteTab({
           disabled={!saveRelayUrl}
           className="rounded-md border border-line-strong px-3 py-1.5 text-sm text-fg-muted hover:text-fg disabled:opacity-50"
         >
-          保存
+          {t("settings.remote.save")}
         </button>
         {saveState === true && (
           <span role="status" className="text-xs text-fg-muted">
-            已保存，正在重连
+            {t("settings.remote.savedReconnecting")}
           </span>
         )}
         {typeof saveState === "string" && (
@@ -280,7 +300,7 @@ export function SettingsRemoteTab({
       </div>
 
       <div className="mt-5">
-        <h3 className="text-sm font-medium text-fg">已配对设备</h3>
+        <h3 className="text-sm font-medium text-fg">{t("settings.remote.devicesTitle")}</h3>
         {deviceError !== null && (
           <p role="alert" className="mt-2 text-xs text-red-400">
             {deviceError}
@@ -289,7 +309,7 @@ export function SettingsRemoteTab({
         {devices.length === 0 ? (
           deviceError === null && (
             <p className="mt-2 text-xs text-fg-subtle">
-              {call ? "还没有已配对的设备。" : DISCONNECTED_TEXT}
+              {call ? t("settings.remote.noDevices") : t("settings.remote.disconnected")}
             </p>
           )
         ) : (
@@ -300,12 +320,12 @@ export function SettingsRemoteTab({
                 <span className="ml-3 shrink-0 text-xs text-fg-subtle">{device.scope}</span>
                 <button
                   type="button"
-                  aria-label={`撤销 ${device.name}`}
+                  aria-label={t("settings.remote.revokeDevice", { name: device.name })}
                   onClick={() => void revoke(device.id)}
                   disabled={!call || revokingId === device.id}
                   className="ml-3 shrink-0 rounded px-2 py-0.5 text-xs text-fg-muted hover:text-fg disabled:opacity-50"
                 >
-                  撤销
+                  {t("settings.remote.revoke")}
                 </button>
               </li>
             ))}

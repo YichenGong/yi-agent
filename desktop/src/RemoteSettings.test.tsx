@@ -17,6 +17,7 @@ import {
   type RemoteInvoke,
   type RemoteStatusListener,
 } from "./RemoteSettings";
+import { I18nProvider } from "./lib/i18n";
 
 /** 最小的 IPC 替身：按 command 名回答，其余命令记录参数。 */
 function fakeInvoke(answers: Record<string, unknown>): {
@@ -378,5 +379,18 @@ describe("RemoteSettings", () => {
       serverId: "build-box",
       fromPath: null,
     });
+  });
+});
+
+describe("RemoteSettings (en)", () => {
+  it("renders the section title and add button in English", async () => {
+    const { invoke } = fakeInvoke({ remote_enabled: true, remote_list: { enabled: true, servers: [] } });
+    render(
+      <I18nProvider language="en">
+        <RemoteSettings invoke={invoke} />
+      </I18nProvider>,
+    );
+    expect(await screen.findByText("Remote Servers")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add" })).toBeTruthy();
   });
 });

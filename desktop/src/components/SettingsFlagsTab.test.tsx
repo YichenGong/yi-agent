@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SettingsFlagsTab } from "./SettingsFlagsTab";
+import { I18nProvider } from "../lib/i18n";
 
 const rows = [
   { name: "a_flag", summary: "实验 A", enabled: false, expires_on: "2026-12-31", source: "default" },
@@ -172,5 +173,24 @@ describe("SettingsFlagsTab lead_max_auto_exchanges", () => {
     fireEvent.blur(input);
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(input.value).toBe("10");
+  });
+});
+
+describe("SettingsFlagsTab (en)", () => {
+  it("renders the intro and switch labels in English", async () => {
+    const call = vi.fn().mockResolvedValue({ flags: rows });
+    render(
+      <I18nProvider language="en">
+        <SettingsFlagsTab call={call} />
+      </I18nProvider>,
+    );
+    expect(
+      await screen.findByText(
+        "These are experimental features togglable only in this development build; this page does not exist in stable.",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("checkbox", { name: "a_flag switch" }),
+    ).toBeTruthy();
   });
 });

@@ -1,3 +1,5 @@
+import { useI18n } from "../lib/i18n";
+
 /**
  * 「特色功能」页：内建在正式版里的可选功能，目前只有灵动岛一项。
  *
@@ -22,11 +24,12 @@ export function SettingsFeaturesTab({
   dynamicIslandEnabled?: boolean;
   onToggleDynamicIsland?: (next: boolean) => void;
 }) {
+  const { t } = useI18n();
   // 手机端没有可用的特色功能；即使宿主误传了开关状态也不渲染。
   if (isMobile) {
     return (
       <section className="p-5">
-        <p className="text-sm text-fg-muted">当前没有适用于手机端的特色功能。</p>
+        <p className="text-sm text-fg-muted">{t("settings.features.mobileEmpty")}</p>
       </section>
     );
   }
@@ -39,14 +42,14 @@ export function SettingsFeaturesTab({
           <label className="flex items-center gap-3 text-sm">
             <input
               type="checkbox"
-              aria-label="灵动岛开关"
+              aria-label={t("settings.features.dynamicIslandToggle")}
               checked={dynamicIslandEnabled}
               onChange={(event) => onToggleDynamicIsland(event.target.checked)}
             />
-            <span>灵动岛</span>
+            <span>{t("settings.features.dynamicIsland")}</span>
           </label>
           <p className="mt-1 text-xs text-fg-subtle">
-            开启后在屏幕顶部显示常驻浮窗，实时展示进行中、待确认与已完成的任务。默认关闭。
+            {t("settings.features.dynamicIslandHint")}
           </p>
         </div>
       )}
