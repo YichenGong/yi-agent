@@ -5078,6 +5078,10 @@ export default function App() {
       activeSlotRef.current = target;
       setActiveSlot(target);
       registryRef.current.setActive(target);
+      // 运行中的 subagent 数属于旧环境：切走的瞬间归零，新环境的快照由
+      // 第 3 步之后的 `refreshThreads()`（`thread/listAll`）带回来，避免在
+      // 新槽位上先闪一眼旧环境的计数。
+      sess.setRunningSubagents(0);
 
       // 2) 目标槽位还没有客户端就建一条并握手。远端要先让宿主把 ssh 通道拉起来
       //    （`remote_connect` 负责安装/上传/监管），否则建出来的 client 发什么
@@ -5402,6 +5406,7 @@ export default function App() {
               revealRequest={revealRequest}
               pinned={sess.pinned}
               statuses={statuses}
+              runningSubagents={sess.runningSubagents}
               unread={unread}
               onSelect={selectThread}
               onRename={renameThread}

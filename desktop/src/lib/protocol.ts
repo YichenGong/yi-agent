@@ -325,6 +325,8 @@ export type ListAllResponse =
       groups: WorkspaceGroup[];
       pinned?: ThreadSummary[];
       etag?: string;
+      /** 全局运行中的 subagent 总数；旧服务端缺省视为 0。 */
+      running_subagents?: number;
     };
 
 /**

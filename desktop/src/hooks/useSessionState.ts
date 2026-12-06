@@ -92,6 +92,9 @@ export function useSessionState({
   // 服务端排好序的全部置顶会话（从顶到底）。置顶项仍留在各自的分组内，侧栏
   // 渲染分组时需自行过滤，否则会重复渲染。
   const [pinned, setPinned] = useState<ThreadSummary[]>(initialListCache?.pinned ?? []);
+  // 全局运行中的 subagent 总数（与「会话数」分开：一个会话可以跑多个 subagent）。
+  // 冷启缺省 0；`thread/listAll` 全量响应与 `agent/runningCount/updated` 都会更新它。
+  const [runningSubagents, setRunningSubagents] = useState(0);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // 服务端上一次全量 `listAll` 返回的 ETag。远端客户端在内存已有非空列表时可
@@ -153,6 +156,7 @@ export function useSessionState({
     setCurrentId(null);
     setGroups([]);
     setPinned([]);
+    setRunningSubagents(0);
     setWorkspaces([]);
     setPanelOpen(false);
     // 阅读位置按 thread_id 记，A 的 id 在 B 上没有意义，留着只是占内存。
@@ -207,6 +211,10 @@ export function useSessionState({
         listEtagRef.current = nextEtag;
         setGroups(r.groups);
         setPinned(r.pinned ?? []);
+        // 全量响应携带全局 subagent 运行数；旧服务端没有该字段时保持现值。
+        if (typeof r.running_subagents === "number") {
+          setRunningSubagents(r.running_subagents);
+        }
         // seed 喂全集：置顶项仍在分组里，所以不会漏；store 的视图与侧栏的分区
         // 划分无关（状态徽章、未读点都按 thread_id 查 store）。
         store.seed(r.groups.flatMap((g) => g.threads));
@@ -360,6 +368,8 @@ export function useSessionState({
     currentId,
     groups,
     pinned,
+    // 全局运行中的 subagent 总数（侧栏指示器与「会话数」并列展示）。
+    runningSubagents,
     workspaces,
     sidebarOpen,
     // 当前对话的子 agent 行。状态栏入口（数量徽标、是否有内容）与右侧面板共用同一份，
@@ -371,6 +381,7 @@ export function useSessionState({
     setCurrentId,
     setGroups,
     setPinned,
+    setRunningSubagents,
     setWorkspaces,
     setSidebarOpen,
     setPanelOpen,
