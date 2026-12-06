@@ -1,4 +1,8 @@
-/** 看板、首启引导、配对、扫码、远端目录与灵动岛。Task 3 只搬入 Task 2 的预置 key。 */
+/**
+ * 看板、首启引导、配对、扫码、远端目录与灵动岛。Task 3 只搬入 Task 2 的预置 key。
+ *
+ * 所有 zh 值必须与迁移前的内联字符串**逐字节相同**——既有测试以它们为回归基线。
+ */
 export const zhKanban = {
   "kanban.title": "看板",
   "kanban.empty": "暂无任务",
@@ -6,4 +10,244 @@ export const zhKanban = {
   // —— 灵动岛 ——
   "island.running": "进行中",
   "island.finished": "已完成",
+  "island.awaiting": "待审批",
+  "island.overflow": "还有 {count} 个",
+  "island.runningCount": "{count} 个运行中",
+  "island.runningLabel": "{count} 个运行中 ·",
+
+  // —— 看板：通用与空态 ——
+  "kanban.aria.project": "项目看板",
+  "kanban.diagnostics.summary": "查看诊断信息",
+  "kanban.count.total": "{count} 张卡",
+  "kanban.count.filtered": "{filtered} / {total} 张卡",
+  "kanban.merge.requestFailed": "无法合并这张卡",
+  "kanban.merge.cancelFailed": "无法取消排队",
+  "kanban.merge.submit": "合并",
+  "kanban.merge.submitting": "提交中…",
+  "kanban.merge.enqueue": "加入合并队列",
+  "kanban.merge.cancel": "取消排队",
+  "kanban.merge.cancelling": "取消中…",
+  "kanban.filter.empty": "没有匹配的卡片",
+  "kanban.filter.noMatch": "无匹配卡片",
+  "kanban.filter.clear": "清除筛选",
+  "kanban.filter.card": "筛选卡片",
+  "kanban.filter.cardPlaceholder": "筛选卡片…",
+  "kanban.filter.attention": "需关注",
+  "kanban.done.collapse": "收起",
+  "kanban.done.expand": "展开其余 {count} 张",
+  "kanban.openThread": "打开会话",
+  "kanban.openThreadTitle": "直接打开会话",
+  "kanban.mobile.overview": "看板状态概览",
+  "kanban.section.collapse": "收起 ▾",
+  "kanban.section.expand": "展开 ▸",
+
+  // —— 看板：顶栏 ——
+  "kanban.header.sync.starting": "看板服务启动中…",
+  "kanban.header.sync.busy": "正在同步…",
+  "kanban.header.refresh": "刷新看板",
+  "kanban.header.guide": "使用说明",
+  "kanban.header.close": "关闭看板",
+
+  // —— 看板：板面状态 ——
+  "kanban.state.disabled.title": "看板已暂停",
+  "kanban.state.disabled.body":
+    "看板当前已暂停。卡片数据仍然保留，恢复看板服务后即可继续使用。",
+  "kanban.state.loading": "正在读看板…",
+  "kanban.state.starting.title": "正在启动看板服务…",
+  "kanban.state.starting.body": "服务就绪后会自动刷新，通常只需几秒。",
+  "kanban.state.slow.title": "看板响应较慢",
+  "kanban.state.slow.body": "服务正在处理任务，正在自动重试…",
+  "kanban.state.notAdded.title": "该项目尚未启用看板",
+  "kanban.state.notAdded.body": "在项目上右键选择「添加看板」即可开始。",
+  "kanban.state.notAdded.guide": "查看看板使用说明",
+  "kanban.state.unavailable.title": "看板暂时不可用",
+  "kanban.state.unavailable.body":
+    "看板进程可能已经退出。可以立即重试，服务就绪后会自动刷新。",
+  "kanban.retry": "立即重试",
+  "kanban.retrying": "重试中…",
+
+  // —— 看板：详情抽屉 ——
+  "kanban.drawer.kind.merge": "合并任务",
+  "kanban.drawer.kind.implementation": "实现任务",
+  "kanban.drawer.close": "关闭详情",
+  "kanban.drawer.copyId": "复制卡片 ID",
+  "kanban.drawer.openExec": "打开执行会话",
+  "kanban.drawer.openOrigin": "打开来源讨论",
+  "kanban.drawer.section.branches": "分支与关联",
+  "kanban.drawer.section.timeline": "时间线",
+  "kanban.drawer.section.paths": "关联文件与目录",
+  "kanban.drawer.originCard": "关联实现卡",
+  "kanban.drawer.session.notLoaded": "当前宿主未加载（历史可能仍存在）",
+  "kanban.drawer.session.unobserved": "当前宿主未观测到（历史可能仍存在）",
+  "kanban.drawer.timeline.enqueued": "入队",
+  "kanban.drawer.timeline.mergeQueued": "进入合并队列",
+  "kanban.drawer.timeline.terminal": "终态",
+  "kanban.drawer.timeline.lastAlive": "最近心跳",
+  "kanban.drawer.timeline.observed": "最近观测",
+  "kanban.drawer.path.workdir": "工作目录",
+  "kanban.drawer.path.specCopy": "复制 spec 路径",
+  "kanban.drawer.path.planCopy": "复制 plan 路径",
+  "kanban.drawer.path.workdirCopy": "复制工作目录",
+
+  // —— 看板：系统提示区 ——
+  "kanban.banner.dismissError": "关闭错误提示",
+  "kanban.banner.mergeCorrupt.title": "合并状态异常",
+  "kanban.banner.mergeCorrupt.body":
+    "盘上的合并记录无法读取，无法在线清理。请先确认没有合并进程在运行，再检查项目的合并状态文件（需要人工处理，界面不会替你删除）。",
+  "kanban.banner.mergeUncertain.title": "合并待确认",
+  "kanban.banner.mergeUncertain.fallback":
+    "上次合并在重启或异常中断后未能自动确认，合并队列已暂停。",
+  "kanban.banner.recovering": "解锁中…",
+  "kanban.banner.unlockToNeedsYou": "转为待处理并解锁",
+  "kanban.banner.unlockToDone": "标为已完成并解锁",
+  "kanban.banner.unlock": "确认并解锁",
+  "kanban.banner.launchBlocked": "当前暂停派发新任务",
+  "kanban.banner.drainingWithPhase": "队列排空中（{phase}）",
+  "kanban.banner.draining": "队列排空中",
+  "kanban.banner.otherPlugin": "当前由其他插件占用，新任务暂缓派发",
+  "kanban.banner.conflicts": "检测到 {count} 个 Skill 命名冲突",
+
+  // —— 看板：首次引导 ——
+  "kanban.guide.title": "认识项目看板",
+  "kanban.guide.stepsAria": "引导步骤",
+  "kanban.guide.step.concept": "设计理念",
+  "kanban.guide.step.columns": "四列运转",
+  "kanban.guide.step.setup": "准备与上手",
+  "kanban.guide.stepProgress": "{current} / {total}",
+  "kanban.guide.previous": "上一步",
+  "kanban.guide.next": "下一步",
+  "kanban.guide.start": "开始使用",
+  "kanban.guide.concept.title": "把「想清楚」和「写代码」拆开",
+  "kanban.guide.concept.body":
+    "看板不是待办清单，而是把「人与 AI 对齐需求」和「AI 后台自动实现」解耦的工程流水线。",
+  "kanban.guide.value.noScreen.title": "不用守着屏幕",
+  "kanban.guide.value.noScreen.body":
+    "对齐完 spec/plan 就能把任务交给看板，立刻去开下一个需求。",
+  "kanban.guide.value.isolated.title": "多任务互不污染",
+  "kanban.guide.value.isolated.body":
+    "每张卡在独立 git worktree 里编码，主分支始终干净。",
+  "kanban.guide.value.serialMerge.title": "串行合并更安全",
+  "kanban.guide.value.serialMerge.body":
+    "写代码可以并行，合入 main 按队列串行把关，需要拍板时才叫你。",
+  "kanban.guide.diagram.aria":
+    "看板双轨流程图：前台对话对齐 spec 与 plan 后入队，由看板在后台独立 worktree 开发并串行合入 main",
+  "kanban.guide.diagram.topLabel": "你和 AI 对齐（前台对话）",
+  "kanban.guide.diagram.node.brainstorm": "头脑风暴",
+  "kanban.guide.diagram.node.spec": "设计稿",
+  "kanban.guide.diagram.node.plan": "实施计划",
+  "kanban.guide.diagram.node.enqueue": "说一句「加到看板」",
+  "kanban.guide.diagram.handoff": "入队交接",
+  "kanban.guide.diagram.bottomLabel": "看板自动推进（后台隔离）",
+  "kanban.guide.diagram.node.worktree": "独立 worktree 开发",
+  "kanban.guide.diagram.node.verify": "自动跑测与验证",
+  "kanban.guide.diagram.node.mergeQueue": "串行合并队列 → main",
+  "kanban.guide.diagram.node.mergeQueueHint": "按队列逐张合入",
+  "kanban.guide.columns.title": "一眼看懂每张卡在哪、何时需要你",
+  "kanban.guide.columns.body":
+    "列名与真实看板一一对应。卡片自己从左往右走，只有停在「需要你介入」那一列时才等你。",
+  "kanban.guide.legend.ai": "AI 自动推进",
+  "kanban.guide.legend.needsYou": "需要你介入",
+  "kanban.guide.legend.ended": "已结束",
+  "kanban.guide.card.idea": "待排期想法",
+  "kanban.guide.card.ready": "已就绪任务",
+  "kanban.guide.card.implementing": "实现中 · 独立 worktree",
+  "kanban.guide.card.mergingQueue": "合并队列 #1 / 合并中",
+  "kanban.guide.card.pendingDecision": "待确认决策",
+  "kanban.guide.card.doneMerge": "已完成 · [合并]",
+  "kanban.guide.card.mergedMain": "已合入 main",
+  "kanban.guide.hint.queued": "按入队顺序等待空位，自动领取。",
+  "kanban.guide.hint.doing": "AI 自动写代码，或按序合入主分支。",
+  "kanban.guide.hint.needDecision": "遇到歧义，或等你点「合并」时才停在这里。",
+  "kanban.guide.hint.done": "终态归档，默认折叠只展示最新 10 张。",
+  "kanban.guide.caption.clickCard":
+    "点击任意卡片标题，可以直接进入这张卡的完整对话，随时查看过程或补充指令。",
+  "kanban.guide.setup.title": "装好 Superpowers，看板才转得起来",
+  "kanban.guide.setup.body":
+    "看板的「先对齐 spec/plan、再入队」靠的是 Superpowers 的 brainstorming 与 writing-plans 流程。",
+  "kanban.guide.setup.install": "一键安装 Superpowers",
+  "kanban.guide.setup.installing": "正在启动安装会话…",
+  "kanban.guide.setup.reinstall": "重新安装 / 更新",
+  "kanban.guide.setup.checking": "正在检测 Superpowers 安装状态…",
+  "kanban.guide.setup.detectError":
+    "无法自动检测安装状态（连接或读取技能列表失败）。你仍然可以直接安装。",
+  "kanban.guide.setup.ready": "Superpowers 已就绪",
+  "kanban.guide.setup.missing": "尚未安装 Superpowers",
+  "kanban.guide.setup.missingBody":
+    "看板需要配合 Superpowers 的 spec 与 plan 流程使用。点下面的按钮会在新会话里让 agent 帮你装好（安装过程按当前权限模式正常审批）。",
+  "kanban.guide.setup.missingList": "缺少：{skills}",
+  "kanban.guide.setup.installFailed": "安装会话启动失败，请稍后重试",
+  "kanban.guide.setup.manual": "手动安装命令",
+  "kanban.guide.setup.copyCommand": "复制命令",
+  "kanban.guide.setup.quickstart": "三步快速上手",
+  "kanban.guide.setup.step1":
+    "在项目里新建会话，和 AI 聊需求并确认 spec 与 plan；",
+  "kanban.guide.setup.step2":
+    "对 AI 说一句「加到看板」（还没细化的想法可以先说「先记着」占位）；",
+  "kanban.guide.setup.step3":
+    "回到看板观察进度，完成后在「待处理」列点击「合并」。",
+
+  // —— 首启引导 ——
+  "onboarding.target.title": "为服务器 {label} 配置模型",
+  "onboarding.welcome.title": "欢迎使用 Yi-Agent",
+  "onboarding.later": "稍后设置",
+  "onboarding.target.introPrefix": "正在为服务器 {label} ({host}) 配置 ",
+  "onboarding.target.introSuffix": " —— 仅写入远端，不会复制本机密钥。",
+  "onboarding.target.body":
+    "本机已有的模型配置与密钥不会同步到这台服务器，需要在这里单独填写一组。",
+  "onboarding.welcome.body":
+    "配置一个模型就能开始对话。所有信息存在本机，写入 `~/.yi-agent/models.json`。",
+  "onboarding.start": "开始",
+  "onboarding.apiFormat": "选择 API 格式：",
+  "onboarding.next": "下一步",
+  "onboarding.apiKey": "API 密钥",
+  "onboarding.modelId": "模型标识",
+  "onboarding.modelPlaceholder": "例如 claude-sonnet-4-20250514 或 gpt-4o",
+  "onboarding.apiUrl": "API 地址",
+  "onboarding.missingV1": "OpenAI 兼容接口的地址通常以 /v1 结尾，请确认地址是否正确。",
+  "onboarding.testPassed": "连接正常",
+  "onboarding.requiredNote":
+    "API 密钥与模型标识为必填；本次只验证地址、密钥与模型标识，必须测试通过才能保存。",
+  "onboarding.test": "测试连接",
+  "onboarding.save": "保存",
+  "onboarding.testFallback": "连接失败",
+  "onboarding.saveFailed": "保存失败",
+
+  // —— 配对 ——
+  "pairing.form": "配对",
+  "pairing.title": "连接桌面",
+  "pairing.intro": "在桌面端「远程访问」生成配对码，把中继地址和码填到这里。",
+  "pairing.url": "服务器地址",
+  "pairing.code": "配对码",
+  "pairing.deviceName": "设备名称",
+  "pairing.progressAria": "配对进度",
+  "pairing.progressScan": "已识别二维码，正在连接桌面…",
+  "pairing.progress": "正在连接桌面…",
+  "pairing.pairing": "配对中…",
+  "pairing.submit": "配对",
+  "pairing.cancelHint": "返回不会撤销已发出的配对请求",
+  "pairing.back": "返回",
+  "pairing.scan": "扫码",
+  "pairing.scanDialog": "扫描二维码",
+  "pairing.scanHint": "对准桌面端显示的二维码",
+  "pairing.invalidCode": "配对码无效或已过期，请在桌面重新生成",
+  "pairing.connectFailed": "无法连接服务器",
+  "pairing.notPairingQr": "不是有效的配对二维码",
+  "pairing.cameraUnavailable": "无法访问相机，可手输配对码",
+
+  // —— 扫码 ——
+  "qr.preview": "相机预览",
+
+  // —— 远端目录 ——
+  "remote.dialogAria": "选择远端目录",
+  "remote.title": "选择项目目录",
+  "remote.parent": "返回上级",
+  "remote.path": "路径",
+  "remote.showHidden": "显示隐藏项",
+  "remote.loading": "正在读取…",
+  "remote.notConnected": "未连接",
+  "remote.empty": "此目录为空",
+  "remote.dir": "目录",
+  "remote.file": "文件",
+  "remote.notLoaded": "尚未读取目录",
+  "remote.select": "选择此目录",
 } as const;

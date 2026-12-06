@@ -1,3 +1,4 @@
+import { useI18n } from "../lib/i18n";
 import {
   type KanbanCard,
   type KanbanStatusTone,
@@ -54,6 +55,7 @@ export function KanbanCardItem({
   onMergeRequest,
   onMergeCancel,
 }: KanbanCardItemProps) {
+  const { t } = useI18n();
   const meta = cardStatusMeta(card);
   const relativeTime = formatRelativeTime(cardPrimaryTimestamp(card));
   const canOpenThread = Boolean(card.threadId && onOpenThread);
@@ -73,7 +75,7 @@ export function KanbanCardItem({
             onClick={() => onMergeCancel(card.id)}
             className="shrink-0 rounded border border-line px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
           >
-            {pendingAction === "cancel" ? "取消中…" : "取消排队"}
+            {pendingAction === "cancel" ? t("kanban.merge.cancelling") : t("kanban.merge.cancel")}
           </button>
         </div>
       );
@@ -90,10 +92,10 @@ export function KanbanCardItem({
             className="shrink-0 rounded border border-line-strong bg-raised px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-panel disabled:cursor-default disabled:opacity-60"
           >
             {pendingRequest
-              ? "提交中…"
+              ? t("kanban.merge.submitting")
               : mergeBusy
-                ? "加入合并队列"
-                : "合并"}
+                ? t("kanban.merge.enqueue")
+                : t("kanban.merge.submit")}
           </button>
         </div>
       );
@@ -126,8 +128,8 @@ export function KanbanCardItem({
         {canOpenThread && (
           <button
             type="button"
-            aria-label="打开会话"
-            title="直接打开会话"
+            aria-label={t("kanban.openThread")}
+            title={t("kanban.openThreadTitle")}
             onClick={() => card.threadId && onOpenThread?.(card.threadId)}
             className="shrink-0 rounded p-0.5 text-fg-faint transition-colors group-hover:text-fg-muted hover:bg-raised hover:text-fg"
           >

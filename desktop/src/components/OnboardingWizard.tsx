@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useI18n } from "../lib/i18n";
 import { looksMissingV1 } from "../lib/models";
 import {
   applyOnboarding,
@@ -52,6 +53,7 @@ export function OnboardingWizard({
   /** 非空时文案改为「为服务器 <label> (<host>) 配置」，并声明不复制本机密钥。 */
   targetServer?: OnboardingTargetServer | null;
 }) {
+  const { t } = useI18n();
   const [step, setStep] = useState<Step>("welcome");
   const [provider, setProvider] = useState<"anthropic" | "openai">("openai");
   const [apiKey, setApiKey] = useState("");
@@ -100,7 +102,7 @@ export function OnboardingWizard({
         setTestState("passed");
       } else {
         setTestState("failed");
-        setTestReason(result.reason ?? "连接失败");
+        setTestReason(result.reason ?? t("onboarding.testFallback"));
       }
     } catch (e) {
       setTestState("failed");
@@ -119,7 +121,7 @@ export function OnboardingWizard({
       // `ok:false` 不是抛错，但与抛错同路：不 dismiss、不进主界面，把失败留在
       // 向导里内联显示。否则「没保存成功却看着像完成」会静默丢掉用户的配置。
       if (!result.ok) {
-        setError("保存失败");
+        setError(t("onboarding.saveFailed"));
         return;
       }
       await dismissOnboarding(call);
@@ -136,14 +138,14 @@ export function OnboardingWizard({
       <div className="w-[32rem] rounded-lg border border-line bg-panel p-6 text-fg">
         <div className="flex items-center justify-between">
           <h1 className="text-lg font-medium">
-            {targetServer ? `为服务器 ${targetServer.label} 配置模型` : "欢迎使用 Yi-Agent"}
+            {targetServer ? t("onboarding.target.title", { label: targetServer.label }) : t("onboarding.welcome.title")}
           </h1>
           <button
             type="button"
             onClick={() => void dismiss()}
             className="rounded px-2 py-0.5 text-xs text-fg-subtle hover:text-fg"
           >
-            稍后设置
+            {t("onboarding.later")}
           </button>
         </div>
 
@@ -152,19 +154,22 @@ export function OnboardingWizard({
             {targetServer ? (
               <>
                 <p className="text-sm text-fg-muted">
-                  {`正在为服务器 ${targetServer.label} (${targetServer.host}) 配置 `}
+                  {t("onboarding.target.introPrefix", {
+                    label: targetServer.label,
+                    host: targetServer.host,
+                  })}
                   <code className="rounded bg-surface px-1 py-0.5 text-xs">
                     ~/.yi-agent/models.json
                   </code>
-                  {` —— 仅写入远端，不会复制本机密钥。`}
+                  {t("onboarding.target.introSuffix")}
                 </p>
                 <p className="mt-2 text-xs text-fg-subtle">
-                  本机已有的模型配置与密钥不会同步到这台服务器，需要在这里单独填写一组。
+                  {t("onboarding.target.body")}
                 </p>
               </>
             ) : (
               <p className="text-sm text-fg-muted">
-                配置一个模型就能开始对话。所有信息存在本机，写入 `~/.yi-agent/models.json`。
+                {t("onboarding.welcome.body")}
               </p>
             )}
             {reasons.length > 0 && (
@@ -179,14 +184,14 @@ export function OnboardingWizard({
               onClick={() => setStep("provider")}
               className="mt-4 rounded-md border border-line-strong px-3 py-1.5 text-sm hover:text-fg"
             >
-              开始
+              {t("onboarding.start")}
             </button>
           </div>
         )}
 
         {step === "provider" && (
           <div className="mt-4">
-            <p className="text-sm text-fg-muted">选择 API 格式：</p>
+            <p className="text-sm text-fg-muted">{t("onboarding.apiFormat")}</p>
             <div className="mt-2 flex gap-2">
               {(["anthropic", "openai"] as const).map((p) => (
                 <button
@@ -210,7 +215,7 @@ export function OnboardingWizard({
               onClick={() => setStep("form")}
               className="mt-4 rounded-md border border-line-strong px-3 py-1.5 text-sm hover:text-fg"
             >
-              下一步
+              {t("onboarding.next")}
             </button>
           </div>
         )}
@@ -218,7 +223,7 @@ export function OnboardingWizard({
         {step === "form" && (
           <div className="mt-4 flex flex-col gap-3">
             <label className="flex flex-col gap-1 text-xs text-fg-muted">
-              API 密钥
+              {t("onboarding.apiKey")}
               <input
                 type="password"
                 aria-required="true"
@@ -231,11 +236,11 @@ export function OnboardingWizard({
               />
             </label>
             <label className="flex flex-col gap-1 text-xs text-fg-muted">
-              模型标识
+              {t("onboarding.modelId")}
               <input
                 aria-required="true"
                 value={model}
-                placeholder="例如 claude-sonnet-4-20250514 或 gpt-4o"
+                placeholder={t("onboarding.modelPlaceholder")}
                 onChange={(e) => {
                   setModel(e.target.value);
                   invalidateTest();
@@ -244,7 +249,7 @@ export function OnboardingWizard({
               />
             </label>
             <label className="flex flex-col gap-1 text-xs text-fg-muted">
-              API 地址
+              {t("onboarding.apiUrl")}
               <input
                 value={apiUrl}
                 placeholder={DEFAULT_URL[provider]}
@@ -256,14 +261,14 @@ export function OnboardingWizard({
               />
               {looksMissingV1(provider, apiUrl) && (
                 <p role="status" className="text-xs text-amber-400">
-                  OpenAI 兼容接口的地址通常以 /v1 结尾，请确认地址是否正确。
+                  {t("onboarding.missingV1")}
                 </p>
               )}
             </label>
 
             {testState === "passed" && (
               <p role="status" className="text-xs text-emerald-400">
-                连接正常
+                {t("onboarding.testPassed")}
               </p>
             )}
             {testState === "failed" && testReason !== null && (
@@ -278,7 +283,7 @@ export function OnboardingWizard({
             )}
 
             <p className="text-xs text-fg-subtle">
-              API 密钥与模型标识为必填；本次只验证地址、密钥与模型标识，必须测试通过才能保存。
+              {t("onboarding.requiredNote")}
             </p>
 
             <div className="flex items-center gap-2">
@@ -288,7 +293,7 @@ export function OnboardingWizard({
                 disabled={busy || !call || !fieldsReady}
                 className="rounded-md border border-line px-3 py-1.5 text-sm text-fg-muted hover:text-fg disabled:opacity-50"
               >
-                测试连接
+                {t("onboarding.test")}
               </button>
               <button
                 type="button"
@@ -296,7 +301,7 @@ export function OnboardingWizard({
                 disabled={busy || !call || !canSave}
                 className="rounded-md border border-line-strong px-3 py-1.5 text-sm hover:text-fg disabled:opacity-50"
               >
-                保存
+                {t("onboarding.save")}
               </button>
             </div>
           </div>

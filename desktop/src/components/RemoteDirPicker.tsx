@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { useI18n } from "../lib/i18n";
 import { formatError } from "../lib/errorMessage";
 import { Modal } from "../ui/Modal";
 
@@ -59,6 +60,7 @@ export function RemoteDirPicker({
   onSelect,
   onClose,
 }: RemoteDirPickerProps) {
+  const { t } = useI18n();
   const [currentPath, setCurrentPath] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState("");
   const [parent, setParent] = useState<string | null>(null);
@@ -162,16 +164,16 @@ export function RemoteDirPicker({
       onClose={onClose}
       overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       panelClassName="flex max-h-[80vh] w-full max-w-[36rem] flex-col rounded-xl border border-line-strong bg-panel text-fg shadow-xl"
-      ariaLabel="选择远端目录"
+      ariaLabel={t("remote.dialogAria")}
     >
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-4 py-3">
         <div className="min-w-0">
-          <h2 className="text-sm font-semibold text-fg">选择项目目录</h2>
+          <h2 className="text-sm font-semibold text-fg">{t("remote.title")}</h2>
           <p className="truncate text-xs text-fg-subtle">{serverLabel}</p>
         </div>
         <button
           type="button"
-          aria-label="关闭"
+          aria-label={t("common.close")}
           onClick={onClose}
           className="shrink-0 rounded px-2 py-0.5 text-base leading-none text-fg-muted hover:bg-raised hover:text-fg"
         >
@@ -188,10 +190,10 @@ export function RemoteDirPicker({
           disabled={parent === null || loading}
           className="shrink-0 rounded-md border border-line px-2.5 py-1 text-xs text-fg-muted hover:text-fg disabled:cursor-default disabled:opacity-50"
         >
-          返回上级
+          {t("remote.parent")}
         </button>
         <input
-          aria-label="路径"
+          aria-label={t("remote.path")}
           value={pathInput}
           spellCheck={false}
           onChange={(e) => setPathInput(e.target.value)}
@@ -211,16 +213,16 @@ export function RemoteDirPicker({
             checked={includeHidden}
             onChange={(e) => toggleHidden(e.target.checked)}
           />
-          显示隐藏项
+          {t("remote.showHidden")}
         </label>
-        {loading && <span className="text-fg-subtle">正在读取…</span>}
+        {loading && <span className="text-fg-subtle">{t("remote.loading")}</span>}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
         {client === null ? (
-          <p className="px-2 py-3 text-xs text-fg-subtle">未连接</p>
+          <p className="px-2 py-3 text-xs text-fg-subtle">{t("remote.notConnected")}</p>
         ) : entries.length === 0 && !loading && error === null ? (
-          <p className="px-2 py-3 text-xs text-fg-subtle">此目录为空</p>
+          <p className="px-2 py-3 text-xs text-fg-subtle">{t("remote.empty")}</p>
         ) : (
           <ul className="flex flex-col">
             {entries.map((entry) => (
@@ -243,7 +245,7 @@ export function RemoteDirPicker({
                   </span>
                   <span className="truncate">{entry.name}</span>
                   <span className="ml-auto shrink-0 text-[10px] text-fg-subtle">
-                    {entry.isDir ? "目录" : "文件"}
+                    {entry.isDir ? t("remote.dir") : t("remote.file")}
                   </span>
                 </button>
               </li>
@@ -260,7 +262,7 @@ export function RemoteDirPicker({
         )}
         <div className="flex items-center justify-between gap-2">
           <span className="min-w-0 truncate font-mono text-[11px] text-fg-subtle">
-            {currentPath !== null ? currentPath : "尚未读取目录"}
+            {currentPath !== null ? currentPath : t("remote.notLoaded")}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             <button
@@ -268,7 +270,7 @@ export function RemoteDirPicker({
               onClick={onClose}
               className="rounded-md border border-line px-3 py-1.5 text-xs text-fg-muted hover:text-fg"
             >
-              取消
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -276,7 +278,7 @@ export function RemoteDirPicker({
               disabled={currentPath === null || confirming}
               className="rounded-md border border-line-strong bg-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-panel disabled:cursor-default disabled:opacity-50"
             >
-              选择此目录
+              {t("remote.select")}
             </button>
           </div>
         </div>

@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, type FormEvent } from "react";
+import { useI18n } from "../lib/i18n";
 import { type PairedDevice, defaultRedeem } from "../pairing";
 import { parsePairUri } from "../lib/pairUri";
 import type { Scope } from "../lib/generated/Scope";
@@ -24,6 +25,8 @@ import {
  * 单测因此能给出假的兑换器与内存 storage，并且默认值只在调用时才求值。
  */
 
+// 四条文案保留为导出的兼容常量：既有测试 import 它们，与渲染结果（zh-CN 下）逐字比对。
+// 真正渲染走 `useI18n().t(...)`；这里的字面量与 `zh` 字典中的值逐字节相同。
 /** 服务端用 4401 表示「码不存在 / 已用过 / 已过期」，三者对客户端不可区分。 */
 export const INVALID_CODE_TEXT = "配对码无效或已过期，请在桌面重新生成";
 /** 其余失败（网络、TLS、中继不可达……）统一说法，不臆断原因。 */
@@ -139,6 +142,7 @@ export function PairingScreen({
   scan,
 }: PairingScreenProps) {
   const [url, setUrl] = useState(initialUrl ?? "");
+  const { t } = useI18n();
   const [code, setCode] = useState("");
   const [deviceName, setDeviceName] = useState(() => inferDeviceName());
   const [busy, setBusy] = useState(false);
@@ -226,7 +230,7 @@ export function PairingScreen({
         if (live()) onPaired?.();
       } catch (err) {
         if (live()) {
-          setError(isInvalidCode(err) ? INVALID_CODE_TEXT : CONNECT_FAILED_TEXT);
+          setError(isInvalidCode(err) ? t("pairing.invalidCode") : t("pairing.connectFailed"));
         }
       } finally {
         if (live()) {
@@ -256,7 +260,7 @@ export function PairingScreen({
     if (!mounted.current || !scanActive.current || attempt.current) return true;
     const parsed = parsePairUri(text); // 同步纯函数，中间没有让出执行权
     if (!parsed) {
-      setError(NOT_A_PAIRING_QR_TEXT);
+      setError(t("pairing.notPairingQr"));
       return false; // 扫描器保持打开，可重试
     }
     runRedeem(parsed.relay, parsed.code, "scan");
@@ -266,7 +270,7 @@ export function PairingScreen({
   const handleScanError = () => {
     if (!mounted.current || !scanActive.current || attempt.current) return;
     scanActive.current = false;
-    setError(CAMERA_UNAVAILABLE_TEXT);
+    setError(t("pairing.cameraUnavailable"));
     setScanning(false);
   };
 
@@ -286,13 +290,13 @@ export function PairingScreen({
   return (
     <div className="flex h-screen items-center justify-center bg-surface p-4 text-fg">
       <form
-        aria-label="配对"
+        aria-label={t("pairing.form")}
         onSubmit={submit}
         className="w-full max-w-sm rounded-lg border border-line bg-panel p-5"
       >
-        <h1 className="text-sm font-medium text-fg">连接桌面</h1>
+        <h1 className="text-sm font-medium text-fg">{t("pairing.title")}</h1>
         <p className="mt-2 text-xs text-fg-subtle">
-          在桌面端「远程访问」生成配对码，把中继地址和码填到这里。
+          {t("pairing.intro")}
         </p>
 
         {notice !== undefined && (
@@ -302,7 +306,7 @@ export function PairingScreen({
         )}
 
         <label className="mt-4 block text-xs text-fg-muted" htmlFor="pairing-url">
-          服务器地址
+          {t("pairing.url")}
           <input
             id="pairing-url"
             type="text"
@@ -321,7 +325,7 @@ export function PairingScreen({
         </label>
 
         <label className="mt-3 block text-xs text-fg-muted" htmlFor="pairing-code">
-          配对码
+          {t("pairing.code")}
           <input
             id="pairing-code"
             type="text"
@@ -339,7 +343,7 @@ export function PairingScreen({
         </label>
 
         <label className="mt-3 block text-xs text-fg-muted" htmlFor="pairing-name">
-          设备名称
+          {t("pairing.deviceName")}
           <input
             id="pairing-name"
             type="text"
@@ -363,10 +367,10 @@ export function PairingScreen({
         {busy && (
           <p
             role="status"
-            aria-label="配对进度"
+            aria-label={t("pairing.progressAria")}
             className="mt-3 text-xs text-fg-muted"
           >
-            {source === "scan" ? "已识别二维码，正在连接桌面…" : "正在连接桌面…"}
+            {source === "scan" ? t("pairing.progressScan") : t("pairing.progress")}
           </p>
         )}
 
@@ -375,12 +379,12 @@ export function PairingScreen({
           disabled={!canSubmit}
           className="mt-4 w-full rounded-md border border-line-strong px-3 py-2 text-sm text-fg-muted hover:text-fg disabled:opacity-50"
         >
-          {busy ? "配对中…" : "配对"}
+          {busy ? t("pairing.pairing") : t("pairing.submit")}
         </button>
 
         {onCancel && busy && (
           <p className="mt-2 text-xs text-fg-subtle">
-            返回不会撤销已发出的配对请求
+            {t("pairing.cancelHint")}
           </p>
         )}
 
@@ -390,7 +394,7 @@ export function PairingScreen({
             onClick={cancel}
             className="mt-3 w-full rounded-md border border-line-strong px-3 py-2 text-sm text-fg-muted hover:text-fg"
           >
-            返回
+            {t("pairing.back")}
           </button>
         )}
 
@@ -405,14 +409,14 @@ export function PairingScreen({
             }}
             className="mt-3 w-full rounded-md border border-line-strong px-3 py-2 text-sm text-fg-muted hover:text-fg"
           >
-            扫码
+            {t("pairing.scan")}
           </button>
         )}
 
         {scanning && !busy && (
           <div
             role="dialog"
-            aria-label="扫描二维码"
+            aria-label={t("pairing.scanDialog")}
             className="fixed inset-0 z-50 flex flex-col bg-black"
           >
             {/*
@@ -421,7 +425,7 @@ export function PairingScreen({
               唯一的出口——用户此前看不到、也点不到它。
             */}
             <div className="scan-overlay-bar flex items-center justify-between gap-3 px-4 pb-3">
-              <span className="text-xs text-white/70">对准桌面端显示的二维码</span>
+              <span className="text-xs text-white/70">{t("pairing.scanHint")}</span>
               <button
                 type="button"
                 onClick={() => {
@@ -431,7 +435,7 @@ export function PairingScreen({
                 // 明确的出口，且触控目标 ≥44px：12px 的「取消」在手机上又小又靠边。
                 className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded px-3 text-sm text-white/90 hover:text-white"
               >
-                返回
+                {t("pairing.back")}
               </button>
             </div>
             <div className="relative min-h-0 flex-1">

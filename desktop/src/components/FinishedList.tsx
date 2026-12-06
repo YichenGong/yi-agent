@@ -1,5 +1,6 @@
 import { AwaitingRow } from "./AwaitingRow";
 import { FinishedRow } from "./FinishedRow";
+import { useI18n } from "../lib/i18n";
 import type { IslandAwaiting, IslandFinished } from "../lib/island/model";
 
 /**
@@ -29,6 +30,7 @@ export function FinishedList({
   onOpen: (threadId: string, slot: string) => void;
 }) {
   // 空时既要有节点，又不能占位：`sr-only` 是绝对定位的视觉隐藏，不产生高度。
+  const { t } = useI18n();
   const isEmpty = awaiting.length === 0 && items.length === 0;
   const containerClass = isEmpty ? "sr-only" : "flex flex-col gap-0.5 py-1";
 
@@ -56,7 +58,7 @@ export function FinishedList({
       {overflow > 0 && (
         // 纯文本，不可点：展开更多不在本期范围（设计文档 §12）。
         // 计的是两类合计的超出数（等审批优先占位）。
-        <div className="px-3 py-0.5 text-xs text-fg-subtle">{`还有 ${overflow} 个`}</div>
+        <div className="px-3 py-0.5 text-xs text-fg-subtle">{t("island.overflow", { count: overflow })}</div>
       )}
     </div>
   );

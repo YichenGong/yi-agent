@@ -1,4 +1,5 @@
 import { IslandRow } from "./IslandRow";
+import { useI18n } from "../lib/i18n";
 import type { IslandAwaiting } from "../lib/island/model";
 
 /**
@@ -15,12 +16,13 @@ export function AwaitingRow({
   item: IslandAwaiting;
   onOpen: (threadId: string) => void;
 }) {
+  const { t } = useI18n();
   return (
     <IslandRow
       icon="⏸"
       iconClassName="text-fg-muted"
       title={item.title}
-      meta="待审批"
+      meta={t("island.awaiting")}
       testId="island-confirm-row"
       threadId={item.threadId}
       onOpen={onOpen}

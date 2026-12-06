@@ -34,14 +34,15 @@ import {
   type KanbanBoardPayload,
   useKanbanBoard,
 } from "../hooks/useKanbanBoard";
+import { useI18n } from "../lib/i18n";
 import {
   COLUMN_ORDER,
-  COLUMN_TITLES,
   DONE_COLLAPSED_LIMIT,
   type KanbanColumn,
   type KanbanMergeBlock,
   boardColumns,
   filterCards,
+  getColumnTitles,
   isCardAttention,
   parseBoardMeta,
   parseMergeBlock,
@@ -57,9 +58,10 @@ import { MobileKanbanView } from "./MobileKanbanView";
 
 /** 原始错误折叠在诊断里：平时不占版面，排障时一眼能看到。 */
 function Diagnostics({ detail }: { detail: string }) {
+  const { t } = useI18n();
   return (
     <details className="text-xs text-fg-muted">
-      <summary className="cursor-pointer select-none">查看诊断信息</summary>
+      <summary className="cursor-pointer select-none">{t("kanban.diagnostics.summary")}</summary>
       <p className="mt-1 break-all">{detail}</p>
     </details>
   );
@@ -116,6 +118,8 @@ export function ProjectKanban({
    */
   isMobile?: boolean;
 }) {
+  const { t } = useI18n();
+  const columnTitles = getColumnTitles();
   const { payload, displayBoard, syncNotice, retrying, retryNow, refresh } =
     useKanbanBoard({ enabled, call, project });
 
@@ -290,16 +294,16 @@ export function ProjectKanban({
 
   const handleMergeRequest = useCallback(
     (cardId: string) => {
-      void runAction(cardId, "request", "kanban/mergeRequest", "无法合并这张卡");
+      void runAction(cardId, "request", "kanban/mergeRequest", t("kanban.merge.requestFailed"));
     },
-    [runAction],
+    [runAction, t],
   );
 
   const handleMergeCancel = useCallback(
     (cardId: string) => {
-      void runAction(cardId, "cancel", "kanban/mergeCancel", "无法取消排队");
+      void runAction(cardId, "cancel", "kanban/mergeCancel", t("kanban.merge.cancelFailed"));
     },
-    [runAction],
+    [runAction, t],
   );
 
   /** 顶层的「合并被卡住」视图：`uncertain` 可在线解锁，`corrupt` 只能解释。 */
@@ -422,7 +426,7 @@ export function ProjectKanban({
 
   return (
     <section
-      aria-label="项目看板"
+      aria-label={t("kanban.aria.project")}
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
     >
       {/*
@@ -472,34 +476,34 @@ export function ProjectKanban({
             // 看板服务被暂停时读到的必然是「连不上」，那条底层错误会掩盖真正
             // 的原因（服务停了），所以这里只讲暂停、并说明数据仍在。
             <div className="max-w-prose space-y-1">
-              <p className="text-sm text-fg">看板已暂停</p>
+              <p className="text-sm text-fg">{t("kanban.state.disabled.title")}</p>
               <p className="text-xs text-fg-muted">
-                看板当前已暂停。卡片数据仍然保留，恢复看板服务后即可继续使用。
+                {t("kanban.state.disabled.body")}
               </p>
             </div>
           ) : payload === null ? (
             // 还没读到第一份应答：说「正在读」，不要空白——用户刚点进来。
-            <p className="text-xs text-fg-muted">正在读看板…</p>
+            <p className="text-xs text-fg-muted">{t("kanban.state.loading")}</p>
           ) : displayBoard === null && reason === "starting" ? (
             // 冷启动是正常等待，不是故障：别用「不可用」吓人。
             <div className="max-w-prose space-y-1">
-              <p className="text-sm text-fg">正在启动看板服务…</p>
+              <p className="text-sm text-fg">{t("kanban.state.starting.title")}</p>
               <p className="text-xs text-fg-muted">
-                服务就绪后会自动刷新，通常只需几秒。
+                {t("kanban.state.starting.body")}
               </p>
             </div>
           ) : displayBoard === null && reason === "busy" ? (
             <div className="max-w-prose space-y-1">
-              <p className="text-sm text-fg">看板响应较慢</p>
+              <p className="text-sm text-fg">{t("kanban.state.slow.title")}</p>
               <p className="text-xs text-fg-muted">
-                服务正在处理任务，正在自动重试…
+                {t("kanban.state.slow.body")}
               </p>
             </div>
           ) : displayBoard === null && reason === "not_added" ? (
             <div className="max-w-prose space-y-1">
-              <p className="text-sm text-fg">该项目尚未启用看板</p>
+              <p className="text-sm text-fg">{t("kanban.state.notAdded.title")}</p>
               <p className="text-xs text-fg-muted">
-                在项目上右键选择「添加看板」即可开始。
+                {t("kanban.state.notAdded.body")}
               </p>
               {/*
                 空态是最需要解释「看板到底怎么用」的时刻：板子是空的，用户手里
@@ -511,7 +515,7 @@ export function ProjectKanban({
                   onClick={onOpenGuide}
                   className="mt-2 rounded border border-line px-2 py-1 text-xs text-fg hover:bg-raised"
                 >
-                  查看看板使用说明
+                  {t("kanban.state.notAdded.guide")}
                 </button>
               )}
             </div>
@@ -519,9 +523,9 @@ export function ProjectKanban({
             // 真故障（或旧后端没有 reason）：给原因、给动作、给诊断。
             <div className="max-w-prose space-y-2">
               <div className="space-y-1">
-                <p className="text-sm text-fg">看板暂时不可用</p>
+                <p className="text-sm text-fg">{t("kanban.state.unavailable.title")}</p>
                 <p className="text-xs text-fg-muted">
-                  看板进程可能已经退出。可以立即重试，服务就绪后会自动刷新。
+                  {t("kanban.state.unavailable.body")}
                 </p>
               </div>
               <button
@@ -530,7 +534,7 @@ export function ProjectKanban({
                 disabled={retrying}
                 className="rounded border border-line px-2 py-1 text-xs text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
               >
-                {retrying ? "重试中…" : "立即重试"}
+                {retrying ? t("kanban.retrying") : t("kanban.retry")}
               </button>
               <Diagnostics detail={payload.detail} />
             </div>
@@ -541,13 +545,13 @@ export function ProjectKanban({
               {systemBanners}
               {filterHidesEverything && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line/70 bg-raised/20 px-3 py-2 text-xs text-fg-muted">
-                  <span>没有匹配的卡片</span>
+                  <span>{t("kanban.filter.empty")}</span>
                   <button
                     type="button"
                     onClick={clearFilters}
                     className="rounded border border-line px-2 py-1 text-[11px] text-fg hover:bg-raised"
                   >
-                    清除筛选
+                    {t("kanban.filter.clear")}
                   </button>
                 </div>
               )}
@@ -572,7 +576,7 @@ export function ProjectKanban({
                   const highlight =
                     column === "needDecision" && allCards.length > 0;
                   const emptyCopy =
-                    allCards.length > 0 ? "无匹配卡片" : "暂无任务";
+                    allCards.length > 0 ? t("kanban.filter.noMatch") : t("kanban.empty");
                   return (
                     <div
                       key={column}
@@ -590,7 +594,7 @@ export function ProjectKanban({
                             className={`size-2 shrink-0 rounded-full ${COLUMN_DOT[column]}`}
                           />
                           <span className="truncate text-xs font-medium text-fg">
-                            {COLUMN_TITLES[column]}
+                            {columnTitles[column]}
                           </span>
                         </div>
                         <span className="rounded-full bg-raised px-1.5 py-0.5 text-[11px] tabular-nums text-fg-muted">
@@ -624,7 +628,7 @@ export function ProjectKanban({
                               onClick={() => setDoneExpanded((prev) => !prev)}
                               className="mt-2 w-full rounded border border-line px-2 py-1 text-center text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
                             >
-                              {doneExpanded ? "收起" : `展开其余 ${hiddenCount} 张`}
+                              {doneExpanded ? t("kanban.done.collapse") : t("kanban.done.expand", { count: hiddenCount })}
                             </button>
                           )}
                         </>
