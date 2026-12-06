@@ -791,9 +791,11 @@ pub fn render_kanban_list_summary(snapshot: &KanbanBoardSnapshot, show_all: bool
     }
 
     if let Some(block) = &snapshot.merge_block {
-        // 记录不完整时 `/kanban merge-recover` 也会回「当前没有可恢复的合并锁」，
-        // 所以别给用户一个必然失败的提示。
-        let recoverable = !block.card_id.is_empty() && block.action_id.is_some();
+        // 与弹窗里的判定一致：离线或记录不完整时，`/kanban merge-recover`
+        // 也只会失败，别引导用户去跑一条注定失败的命令。
+        let recoverable = matches!(snapshot.mode, BoardMode::Online)
+            && !block.card_id.is_empty()
+            && block.action_id.is_some();
         if recoverable {
             out.push_str(&format!(
                 "\n⚠ 合并锁: `{}` {}（action {}，按 `/kanban merge-recover` 恢复）\n",
@@ -803,7 +805,7 @@ pub fn render_kanban_list_summary(snapshot: &KanbanBoardSnapshot, show_all: bool
             ));
         } else {
             out.push_str(&format!(
-                "\n⚠ 合并锁: {}（记录不完整，无法恢复）\n",
+                "\n⚠ 合并锁: {}（记录不完整或离线，无法恢复）\n",
                 block.reason,
             ));
         }
@@ -1737,10 +1739,40 @@ mod tests {
             "merge block reason missing: {text}"
         );
         assert!(text.contains("card-d1"), "merge block card missing: {text}");
+        // This fixture is offline, and recovery requires an online board, so the
+        // command must NOT be advertised even though the record is complete.
+        assert!(
+            !text.contains("/kanban merge-recover"),
+            "offline mode must not advertise recovery: {text}"
+        );
+        assert!(text.contains("无法恢复"), "offline banner: {text}");
+    }
+
+    /// 在线且记录完整时才提示 `/kanban merge-recover`。
+    #[test]
+    fn render_kanban_list_summary_advertises_recovery_when_online_and_complete() {
+        use crate::tui::kanban_client::MergeBlockInfo;
+
+        let snapshot = KanbanBoardSnapshot {
+            mode: BoardMode::Online,
+            switch_enabled: true,
+            switch_scope: "project".to_string(),
+            cards: Vec::new(),
+            merge_block: Some(MergeBlockInfo {
+                card_id: "card-x".into(),
+                action_id: Some("act-1".into()),
+                reason: "合并结果不确定".into(),
+                phase: Some("uncertain".into()),
+            }),
+            parse_warning: None,
+        };
+
+        let text = render_kanban_list_summary(&snapshot, false);
         assert!(
             text.contains("/kanban merge-recover"),
-            "recoverable block must advertise the command: {text}"
+            "an online complete block must advertise recovery: {text}"
         );
+        assert!(text.contains("act-1"), "action id missing: {text}");
     }
 
     /// 记录不完整的合并锁不可恢复：不能引导用户去跑注定失败的

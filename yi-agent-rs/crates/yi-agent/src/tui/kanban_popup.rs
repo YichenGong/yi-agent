@@ -608,16 +608,22 @@ fn render_warnings(
     };
     let mut lines = Vec::new();
     if let Some(block) = snapshot.merge_block.as_ref() {
-        // 损坏/不完整的记录会缺 `card_id` 或 `action_id`，那时按 R 只会得到
-        // 「当前没有可恢复的合并锁」。所以只有真能恢复时才提示按键。
-        let recoverable = !block.card_id.is_empty() && block.action_id.is_some();
+        // 恢复必须同时满足三条：在线、有 `card_id`、有 `action_id`。缺任何一条
+        // 按 R 都只会得到「当前没有可恢复的合并锁」或离线错误，那就别提示按键。
+        // 这与 `request_recover` 的判定条件保持一致。
+        let recoverable = matches!(snapshot.mode, BoardMode::Online)
+            && !block.card_id.is_empty()
+            && block.action_id.is_some();
         let text = if recoverable {
             format!(
                 "合并锁: {} 卡住 - {}（按 R 恢复合并锁）",
                 block.card_id, block.reason
             )
         } else {
-            format!("合并锁: 卡住 - {}（记录不完整，无法恢复）", block.reason)
+            format!(
+                "合并锁: 卡住 - {}（记录不完整或离线，无法恢复）",
+                block.reason
+            )
         };
         lines.push(Line::from(Span::styled(text, Style::new().fg(theme.warn))));
     }
@@ -1413,6 +1419,32 @@ mod tests {
         popup.handle_key(key(KeyCode::Char('R')));
         assert!(popup.confirm.is_none());
         assert_eq!(popup.status(), Some("当前没有可恢复的合并锁"));
+    }
+
+    /// 离线模式下即使记录完整也不能恢复（`request_recover` 要求在线），
+    /// 所以横幅同样不该提示按 R。
+    #[test]
+    fn offline_merge_block_does_not_advertise_recovery() {
+        let block = crate::tui::kanban_client::MergeBlockInfo {
+            card_id: "c9".to_string(),
+            action_id: Some("act-9".to_string()),
+            reason: "合并结果不确定".to_string(),
+            phase: Some("uncertain".to_string()),
+        };
+        let popup = popup_with(
+            vec![card("c9", "Stuck card", "done")],
+            BoardMode::OfflineReadOnly {
+                reason: "看板服务未连接".to_string(),
+            },
+            Some(block),
+        );
+
+        let text = render(&popup, 120, 30);
+        assert!(text.contains("无法恢复"), "banner:\n{text}");
+        assert!(
+            !text.contains("按 R"),
+            "offline mode must not advertise the R key:\n{text}"
+        );
     }
 
     #[test]
