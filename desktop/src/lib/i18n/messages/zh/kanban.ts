@@ -46,6 +46,7 @@ export const zhKanban = {
   "kanban.header.sync.busy": "正在同步…",
   "kanban.header.refresh": "刷新看板",
   "kanban.header.guide": "使用说明",
+  "kanban.header.concurrency": "并发设置",
   "kanban.header.close": "关闭看板",
 
   // —— 看板：板面状态 ——

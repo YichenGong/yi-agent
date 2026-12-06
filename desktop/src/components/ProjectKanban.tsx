@@ -91,6 +91,7 @@ export function ProjectKanban({
   project,
   call,
   onOpenThread,
+  onOpenSettings,
   onOpenGuide,
   onClose,
   isMobile = false,
@@ -100,6 +101,13 @@ export function ProjectKanban({
   project: string;
   call: RpcCall;
   onOpenThread?: (threadId: string) => void;
+  /**
+   * 打开「看板」设置页（并发上限）。
+   *
+   * 可选：与 {@link onOpenGuide} 一样，只在宿主给出入口时渲染，不让既有只读
+   * 使用场景平白多出一个按钮。
+   */
+  onOpenSettings?: () => void;
   /**
    * 重看新手引导。
    *
@@ -446,6 +454,7 @@ export function ProjectKanban({
         onlyAttention={onlyAttention}
         onToggleOnlyAttention={() => setOnlyAttention((prev) => !prev)}
         onRefresh={refresh}
+        onOpenSettings={onOpenSettings}
         onOpenGuide={onOpenGuide}
         onClose={onClose}
       />

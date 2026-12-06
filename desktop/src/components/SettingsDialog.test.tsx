@@ -758,3 +758,77 @@ describe("SettingsDialog language", () => {
     expect(screen.queryByRole("tab", { name: "实验功能" })).toBeNull();
   });
 });
+
+describe("SettingsDialog kanban settings tab", () => {
+  const kanbanSettings = {
+    default_max_tasks: 3,
+    windows: [],
+    effective_limit: 3,
+    running_sessions: 0,
+  };
+
+  it("selects the 看板 tab on open when initialTab is kanban and a seam is provided", async () => {
+    const kanbanSettingsCall = vi.fn(async () => kanbanSettings);
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        initialTab="kanban"
+        kanbanSettingsCall={kanbanSettingsCall}
+      />,
+    );
+
+    expect(
+      screen.getByRole("tab", { name: "看板" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    // 面板真正挂载并走注入接缝读到设置，而不是只把 Tab 选中。
+    expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
+    expect(kanbanSettingsCall).toHaveBeenCalledWith("kanban/settingsRead", {});
+  });
+
+  it("opens straight into the kanban panel on mobile when initialTab is kanban", async () => {
+    const kanbanSettingsCall = vi.fn(async () => kanbanSettings);
+    render(
+      <SettingsDialog
+        open
+        isMobile
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        initialTab="kanban"
+        kanbanSettingsCall={kanbanSettingsCall}
+      />,
+    );
+
+    // 手机端要越过分类列表直接落到该分类页。
+    expect(
+      screen.queryByRole("button", { name: "通用" }),
+    ).toBeNull();
+    expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
+  });
+
+  it("hides the 看板 tab when no kanbanSettingsCall is provided", () => {
+    render(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+    );
+    expect(screen.queryByRole("tab", { name: "看板" })).toBeNull();
+  });
+
+  it("falls back to 通用 when initialTab is requested but the tab is hidden", () => {
+    // 没有接缝 → 看板 Tab 不在可见表里，不能留下一个选中却没有面板的死状态。
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        initialTab="kanban"
+      />,
+    );
+    expect(
+      screen.getByRole("tab", { name: "通用" }).getAttribute("aria-selected"),
+    ).toBe("true");
+  });
+});
