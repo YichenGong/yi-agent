@@ -207,7 +207,8 @@ pub(crate) enum Domain {
     Skill,
     /// `mcp/*`(设置页 MCP 面板:项目级 mcp.json + 工具 schema 缓存的只读视图)。
     Mcp,
-    /// `kanban/*`(会话页看板面板:只读取数)。
+    /// `kanban/*`(会话页看板面板的只读取数，外加 `kanban/add`、
+    /// `kanban/remove`、`kanban/settingsWrite` 三个 `Control` 域写入口)。
     Kanban,
     /// `websearch/*`(设置页「网页搜索」面板:机器级 websearch.json 的读写与
     /// 连通性测试)。
