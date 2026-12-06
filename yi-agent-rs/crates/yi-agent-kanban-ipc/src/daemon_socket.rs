@@ -6,7 +6,7 @@
 //! 的 runtime.sock，太长就回退到 TMPDIR」解析，宿主换成新布局后两者再也不会
 //! 指向同一个文件——探活必然 connection refused，插件三次失败后退出。
 //!
-//! 本模块是宿主 `yi-agent-lifecycle::scope` 的**独立复刻**：插件不得依赖任何
+//! 本模块是宿主 `yi-agent-store::scope` 的**独立复刻**：插件不得依赖任何
 //! `yi-agent-*` crate，否则它无法独立安装。两侧用同一份公共夹具
 //! `contracts/fixtures/daemon-socket.json` 与跨进程真实函数对照锁死，
 //! 任何一侧改了规则而没同步都会被测试拦住。

@@ -394,7 +394,7 @@ impl RuntimeRepository {
                         "execution" => TaskRole::Execution,
                         "session_container" => TaskRole::SessionContainer,
                         other => {
-                            return Err(RepositoryError::InvalidForegroundFact {
+                            return Err(RepositoryError::InvalidTaskFact {
                                 root: task,
                                 reason: format!("unknown task role {other}"),
                             });

@@ -134,7 +134,7 @@ jobs:
 
       # daemon socket 契约在 macOS 上最容易漂移：`/var` 与 `/private/var` 是同一
       # 目录，两种拼写会算出两个 socket 路径。它由下面的 nextest 步骤里的
-      # `-p yi-agent-lifecycle` 覆盖（`tests/daemon_socket_contract.rs`），故不单列。
+      # `-p yi-agent-store` 覆盖（`tests/daemon_socket_contract.rs`），故不单列。
 
       - name: Run macOS-gated tests
         working-directory: yi-agent-rs
@@ -142,7 +142,7 @@ jobs:
           cargo nextest run --all-features \
             -p yi-agent-power -p yi-agent-tools -p yi-agent-app-server \
             -p yi-agent-supervisors -p yi-agent-subagent -p yi-agent-store \
-            -p yi-agent-lifecycle -p yi-agent \
+            -p yi-agent \
             --profile ci
 
       # 桌面端原生壳层（Tauri Rust）测试：独立于 `yi-agent-rs` workspace，

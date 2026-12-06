@@ -369,8 +369,9 @@ kill <pid>
   的认知成本大于收益。慢的根因是全量编译与 6020 个测试,解法是范围分层。
 - **`--all-targets` 不能省(L0)。** 默认不检查 `tests/`,而本仓有 108 个集成测试
   target。实测在 `crates/*/tests/` 放类型错误,不带该 flag 报 0 error(漏检)。
-- **`--all-features` 不能省(L1/L2)。** `yi-agent-store` 的
-  `foreground-test-support` feature 门控了测试辅助方法,漏掉直接 `error[E0599]`。
+- **`--all-features` 不能省(L1/L2)。** `yi-agent-app-server` 的 `test-support`
+  feature 门控了测试观察钩子(如 `persisted_item_count_for_test`),漏掉直接
+  `error[E0599]`。
 - **L2 用 nextest 原生 `rdeps()`,不手工算闭包**,依赖图漂移交给 nextest。
   闭包条数是验收依据: 改 `core` 得 12 个、`relay` 得 3 个、`flags` 得 8 个。
 - **L2 默认基准必须是 merge-base 的两点 diff**,不是三点 `main...HEAD`。

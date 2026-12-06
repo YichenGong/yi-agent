@@ -26,17 +26,8 @@ fn instance_home_from(
     override_value: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = override_value {
-        let dir = PathBuf::from(dir);
-        if dir.as_os_str().is_empty() {
-            // fall through to the default
-        } else if dir.file_name() == Some(std::ffi::OsStr::new(".yi-agent")) {
-            return Some(dir);
-        } else {
-            return Some(dir.join(".yi-agent"));
-        }
-    }
-    home.map(|home| home.join(".yi-agent"))
+    // One implementation only: `scope` owns the `.yi-agent` normalisation rule.
+    crate::scope::instance_home_from_env(override_value, home)
 }
 
 /// `<instance_home>` 的父目录，即「像一个 HOME 的目录」。
@@ -75,29 +66,6 @@ mod tests {
         home: Option<&Path>,
     ) -> Option<PathBuf> {
         instance_home_from(override_value.map(AsRef::as_ref), home)
-    }
-
-    /// `lifecycle::scope` 复刻了一份 `.yi-agent` 归一化（`store` 依赖它，反向不行）。
-    /// 这条断言让两份实现不会漂移：归一化一旦不一致，同一个 `YI_AGENT_HOME`
-    /// 就会在两侧解析出不同实例目录，socket 与 claim 也随之分裂。
-    #[test]
-    fn the_lifecycle_copy_of_the_instance_home_rule_agrees_with_this_one() {
-        for (override_value, home) in [
-            (Some(OsStr::new("/tmp/dev-a")), Some(Path::new("/Users/me"))),
-            (
-                Some(OsStr::new("/tmp/dev-a/.yi-agent")),
-                Some(Path::new("/Users/me")),
-            ),
-            (Some(OsStr::new("")), Some(Path::new("/Users/me"))),
-            (None, Some(Path::new("/Users/me"))),
-            (None, None),
-        ] {
-            assert_eq!(
-                from(override_value, home),
-                yi_agent_lifecycle::scope::instance_home_from_env(override_value, home),
-                "override={override_value:?} home={home:?}"
-            );
-        }
     }
 
     #[test]

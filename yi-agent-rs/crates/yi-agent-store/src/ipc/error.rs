@@ -188,12 +188,6 @@ pub(crate) fn ipc_error_message(error: &IpcError) -> Option<String> {
         // daemon never reopens admission. The client has to wait for the next
         // generation instead, and this sentence is what says that.
         IpcError::Runtime(error @ RuntimeCoordinatorError::Draining) => Some(error.to_string()),
-        // The reason is written by the daemon *for the caller* -- which root, which
-        // client, which project is still holding it. Withholding it leaves
-        // `invalid_state` naming neither the resource nor the fix. This is the arm
-        // that turns the observed `InvalidState` + `message: None` on an attach into
-        // something the caller can act on.
-        IpcError::Runtime(RuntimeCoordinatorError::AdmissionClosed(reason)) => Some(reason.clone()),
         _ => None,
     }
 }
@@ -267,16 +261,12 @@ pub(crate) fn repository_error_code(error: &crate::repository::RepositoryError) 
         // the caller must report, not an internal defect: mapping it to `Internal`
         // would send it down the "daemon is broken, restart it" path.
         crate::repository::RepositoryError::SchemaIncompatible { .. } => IpcErrorCode::InvalidState,
-        // A foreground rejection is a policy answer, not a daemon fault: the client
-        // must see a stable code it can dispatch on (Task 3 turns the typed error
-        // into a wire `ForegroundFailure`), so it must not fall into `Internal`.
-        crate::repository::RepositoryError::Foreground(_) => IpcErrorCode::InvalidState,
         crate::repository::RepositoryError::Sql(_)
         | crate::repository::RepositoryError::Json(_)
         | crate::repository::RepositoryError::InvalidWorkerRecoveryContext { .. }
         | crate::repository::RepositoryError::InvalidAdmissionCursor { .. }
         | crate::repository::RepositoryError::InvalidWatchdogSnapshot { .. }
-        | crate::repository::RepositoryError::InvalidForegroundFact { .. }
+        | crate::repository::RepositoryError::InvalidTaskFact { .. }
         | crate::repository::RepositoryError::UnknownEventKind { .. } => IpcErrorCode::Internal,
     }
 }
@@ -301,24 +291,6 @@ mod tests {
             Some("runtime is draining and rejects new admissions"),
             "a draining refusal must explain itself; an opaque invalid_state sends the \
              caller into a retry loop against a daemon that will never admit it"
-        );
-    }
-
-    /// The reason `AdmissionClosed` carries is written by the daemon for the caller
-    /// (which root, which client, which project), so dropping it loses the only part
-    /// that tells the caller what to change.
-    #[test]
-    fn admission_closed_keeps_the_reason_it_was_given() {
-        let message = ipc_error_message(&IpcError::Runtime(
-            RuntimeCoordinatorError::AdmissionClosed(
-                "root t-1 is still owned by an active client".into(),
-            ),
-        ));
-        assert_eq!(
-            message.as_deref(),
-            Some("root t-1 is still owned by an active client"),
-            "the daemon already phrased this for the caller; withholding it leaves \
-             invalid_state with no owner, root or project named"
         );
     }
 

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use yi_agent_lifecycle::deadline::Deadline;
+use yi_agent_store::deadline::Deadline;
 use yi_agent_store::ipc::{IpcResponse, PROTOCOL_VERSION, send_status_until};
 
 fn socket_path(directory: &TempDir) -> PathBuf {

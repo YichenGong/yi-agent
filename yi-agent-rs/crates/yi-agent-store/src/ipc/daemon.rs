@@ -93,26 +93,6 @@ impl Daemon {
         database_path: impl AsRef<Path>,
         factory: Arc<dyn AgentWorkerFactory>,
     ) -> Result<Self, IpcError> {
-        Self::start_with_factory_and_activation(
-            runtime_dir,
-            database_path,
-            factory,
-            crate::foreground::ForegroundActivation::Disabled,
-        )
-    }
-
-    /// The real startup sequence, with the foreground switch made explicit.
-    ///
-    /// `Disabled` reproduces the historical order exactly; `Enabled` additionally
-    /// reconciles the persisted foreground facts *after* the generic sweeps and
-    /// *before* the coordinator hydrates, which is the only window where no work is
-    /// admitted yet and no in-memory authority exists to disagree with the rows.
-    pub fn start_with_factory_and_activation(
-        runtime_dir: impl AsRef<Path>,
-        database_path: impl AsRef<Path>,
-        factory: Arc<dyn AgentWorkerFactory>,
-        activation: crate::foreground::ForegroundActivation,
-    ) -> Result<Self, IpcError> {
         raise_file_descriptor_limit();
         let runtime_dir = runtime_dir.as_ref();
         fs::create_dir_all(runtime_dir)?;
@@ -133,23 +113,7 @@ impl Daemon {
         // before we bind our own listener.
         remove_if_exists(&socket_path)?;
         let mut repository = RuntimeRepository::open(database_path.as_ref())?;
-        if activation.is_enabled() {
-            // Before the generic sweeps, because those are exactly the paths that would
-            // otherwise park a managed container or promote a half-prepared root. Both
-            // operations are idempotent and neither needs an authorization: they only
-            // ever *close* admission or cancel a reservation nothing can resume.
-            let cancelled_pending = repository.cancel_pending_foreground_roots()?;
-            if !cancelled_pending.is_empty() {
-                eprintln!(
-                    "yi-agent: cancelled {} abandoned foreground root reservation(s)",
-                    cancelled_pending.len()
-                );
-            }
-            // A new generation holds no authorization, so every persisted root starts
-            // closed. A `managed` root keeps its identity here and nothing more.
-            repository.close_foreground_admission()?;
-        }
-        repository.recover_inflight_tasks_with_activation(activation)?;
+        repository.recover_inflight_tasks()?;
         // The sweep above parks interrupted work in `recovery_required`, which
         // is a terminal state, so anything that cannot actually resume would sit
         // there forever and pin its session's supervisor. Reclaim those, plus
@@ -167,11 +131,7 @@ impl Daemon {
             );
         }
         drop(repository);
-        let coordinator = Arc::new(RuntimeCoordinator::open_with_activation(
-            database_path.as_ref(),
-            factory,
-            activation,
-        )?);
+        let coordinator = Arc::new(RuntimeCoordinator::open(database_path.as_ref(), factory)?);
         // The socket now lives under the instance home, in a directory nothing else
         // creates; without it the bind fails with ENOENT, a worse failure than the
         // over-long path this layout replaced because ENOENT does not name its cause.
@@ -400,17 +360,6 @@ impl Daemon {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
-    }
-
-    /// The coordinator this daemon serves.
-    ///
-    /// Test hook: the foreground lifecycle tests drive a real daemon over its socket
-    /// and then assert on coordinator state (which children exist, which are
-    /// attributable to an owner). Reading it from a projection instead would let the
-    /// two disagree, which is the failure class this work is about.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn coordinator_for_test(&self) -> &Arc<RuntimeCoordinator> {
-        &self.coordinator
     }
 
     /// 每分钟的周期维护。抽成方法是为了让测试能驱动**线程每分会调用的同一条

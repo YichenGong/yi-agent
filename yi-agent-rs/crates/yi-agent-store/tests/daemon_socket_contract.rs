@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use yi_agent_lifecycle::scope;
+use yi_agent_store::scope;
 
 const CONTRACT: &str = include_str!("../../../contracts/fixtures/daemon-socket.json");
 

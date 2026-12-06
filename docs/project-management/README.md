@@ -19,8 +19,7 @@
 | yi-agent-web | 12 / 12 | [详情](./yi-agent-web.md) |
 | yi-agent-relay | 2 / 2 | [详情](./yi-agent-relay.md) |
 | yi-agent-mcp | 6 / 6 | [详情](./yi-agent-mcp.md) |
-| yi-agent-store | 16 / 18 | [详情](./yi-agent-store.md) · [会话 spawn 常驻 spec](../superpowers/specs/2026-11-22-session-spawn-always-available-design.md) · [plan](../superpowers/plans/2026-11-22-session-spawn-always-available-impl.md) · [按角色分配 Subagent 模型 spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md) |
-| yi-agent-lifecycle | 5 / 26 | [详情](./yi-agent-lifecycle.md) |
+| yi-agent-store | 19 / 21 | [详情](./yi-agent-store.md) · [会话 spawn 常驻 spec](../superpowers/specs/2026-11-22-session-spawn-always-available-design.md) · [plan](../superpowers/plans/2026-11-22-session-spawn-always-available-impl.md) · [按角色分配 Subagent 模型 spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md) |
 | yi-agent-flags | 13 / 13 | [详情](./yi-agent-flags.md) |
 | yi-agent-runtime | 36 / 42 | [详情](./yi-agent-runtime.md) · [旁问瘦身 spec](../superpowers/specs/2026-11-30-side-conversation-simplification-design.md) · [plan](../superpowers/plans/2026-11-30-side-conversation-simplification.md) · [运行参数即时生效 spec](../superpowers/specs/2026-11-04-runtime-settings-live-apply-design.md) · [plan](../superpowers/plans/2026-11-04-runtime-settings-live-apply-impl.md) · [validation](../research/2026-11-04-runtime-settings-live-apply-validation.md) · [清单刷新 plan](../superpowers/plans/2026-11-03-supervisor-manifest-describe-bounds-impl.md) · [旁支快照 spec](../superpowers/specs/2026-12-01-side-snapshot-truncation-design.md) · [plan](../superpowers/plans/2026-12-01-side-snapshot-truncation.md) · [按角色分配 Subagent 模型 spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md) |
 | yi-agent-power | 12 / 12 | [详情](./yi-agent-power.md) |
@@ -37,6 +36,8 @@
 临时旁问（三端）：新需求见[一次性对话快照旁问 spec](../superpowers/specs/2026-11-09-side-snapshot-lifecycle-design.md)（规格已复核，[plan](../superpowers/plans/2026-11-09-side-snapshot-lifecycle-impl.md) Task 1–12 已实施、Task 13 自动检查通过；[审查记录](../superpowers/reviews/2026-11-09-side-snapshot-lifecycle-spec-review.md)、[验收记录](../superpowers/reviews/2026-11-09-side-snapshot-lifecycle-acceptance.md)）：固定当前对话快照、允许追问、退出销毁、再进入新环境；对应待办分别登记在 runtime、app-server、desktop 和 TUI。旧[设计基线](../superpowers/specs/2026-11-03-side-conversation-design.md)、[实施计划](../superpowers/plans/2026-11-03-side-conversation-impl.md)及[修复 spec](../superpowers/specs/2026-11-05-side-conversation-repair-design.md)/[修复 plan](../superpowers/plans/2026-11-05-side-conversation-repair-impl.md)保留为历史记录，其中“返回保留/后台续聊/文件及网络只读工具”的行为与验收拟由新规格覆盖；真实联合验收仍未完成。
 
 本轮同步复核以上四模块计数：统计模块文件中的 checklist 条目（包括子项及已放弃项），排除明确指向其他主条目的“不重复计数”交叉引用；运行参数即时生效的主条目保留计数。已完成数变化只校正索引滞后，未将本次旁问待办标为完成。
+
+2026-12-06 remove-managed-runtime Phase 3/4 收尾：`yi-agent-lifecycle` 模块文档随 crate 删除一并移除（其 `scope`/`deadline` 折进 `yi-agent-store`），索引表对应行已删；`yi-agent-store` 行按该文件的新增条目重算为 19 / 21（统计口径：`grep -cE "^- \[x\]"` 得已完成数、`grep -cE "^- \[( |x|-)\]"` 得总数，均为顶层主条目，不含缩进的 Task 子项——与既有 16 / 18 的口径一致）。
 
 ## 已知问题
 

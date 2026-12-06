@@ -30,7 +30,7 @@ pub(crate) fn spawn_resident_watch_loop(resident_dir: PathBuf) {
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 // One budget for the whole tick, shared across every ensure call.
                 // A tick that ran out of time starts nothing further.
-                let budget = yi_agent_lifecycle::deadline::Deadline::after(WATCH_TICK_BUDGET);
+                let budget = yi_agent_store::deadline::Deadline::after(WATCH_TICK_BUDGET);
                 yi_agent_supervisors::watch::once_unattended_within(
                     &tick_dir,
                     &budget,

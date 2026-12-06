@@ -60,7 +60,7 @@ fn classify_reply_error(error: std::io::Error, deadline: Duration) -> IpcError {
 /// The longest socket path `sockaddr_un.sun_path` accepts, excluding the
 /// terminating NUL. Linux allows 108; macOS and the BSDs allow 104. Taking the
 /// smaller bound keeps one behaviour across platforms.
-pub const MAX_SOCKET_PATH_BYTES: usize = 103;
+pub use crate::scope::MAX_SOCKET_PATH_BYTES;
 
 /// The business daemon's socket for a runtime directory.
 ///
@@ -71,11 +71,11 @@ pub const MAX_SOCKET_PATH_BYTES: usize = 103;
 ///
 /// The instance home is resolved from the environment because most callers hold
 /// only a `runtime_dir`. A caller that already knows it should pass it to
-/// `yi_agent_lifecycle::scope::daemon_socket` directly rather than relying on this.
+/// `crate::scope::daemon_socket` directly rather than relying on this.
 pub fn socket_path_for(runtime_dir: &Path) -> Result<PathBuf, IpcError> {
-    let home = yi_agent_lifecycle::scope::instance_home_for_sockets()
-        .ok_or(IpcError::InstanceHomeUnavailable)?;
-    let socket = yi_agent_lifecycle::scope::daemon_socket(runtime_dir, &home);
+    let home =
+        crate::scope::instance_home_for_sockets().ok_or(IpcError::InstanceHomeUnavailable)?;
+    let socket = crate::scope::daemon_socket(runtime_dir, &home);
     if socket.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
         return Err(IpcError::SocketPathTooLong {
             path: socket.display().to_string(),
@@ -210,7 +210,7 @@ pub fn subscribe_with_filters(
 /// daemon it is looking at.
 pub fn send_status_until(
     socket_path: impl AsRef<Path>,
-    deadline: &yi_agent_lifecycle::deadline::Deadline,
+    deadline: &crate::deadline::Deadline,
 ) -> Result<IpcResponse, IpcError> {
     let socket_path = socket_path.as_ref();
     let mut stream = connect_until(socket_path, deadline)?;
@@ -249,7 +249,7 @@ pub fn send_status_until(
 /// writability, then read `SO_ERROR` for the result.
 fn connect_until(
     socket_path: &Path,
-    deadline: &yi_agent_lifecycle::deadline::Deadline,
+    deadline: &crate::deadline::Deadline,
 ) -> Result<UnixStream, IpcError> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -333,7 +333,7 @@ fn connect_until(
 fn write_all_until(
     stream: &mut UnixStream,
     bytes: &[u8],
-    deadline: &yi_agent_lifecycle::deadline::Deadline,
+    deadline: &crate::deadline::Deadline,
 ) -> Result<(), IpcError> {
     use std::io::Write;
     stream.set_nonblocking(true)?;
@@ -360,7 +360,7 @@ fn write_all_until(
 /// Read one newline-terminated frame, polling on the remaining budget.
 fn read_line_until(
     stream: &mut UnixStream,
-    deadline: &yi_agent_lifecycle::deadline::Deadline,
+    deadline: &crate::deadline::Deadline,
 ) -> Result<Vec<u8>, IpcError> {
     use std::io::Read;
     stream.set_nonblocking(true)?;
@@ -404,7 +404,7 @@ fn read_line_until(
 fn wait_for(
     fd: std::os::unix::io::RawFd,
     events: libc::c_short,
-    deadline: &yi_agent_lifecycle::deadline::Deadline,
+    deadline: &crate::deadline::Deadline,
 ) -> Result<(), IpcError> {
     let remaining = deadline.remaining();
     if remaining.is_zero() {

@@ -44,7 +44,7 @@ impl RuntimeRepository {
         match role.as_str() {
             "execution" => Ok(TaskRole::Execution),
             "session_container" => Ok(TaskRole::SessionContainer),
-            other => Err(RepositoryError::InvalidForegroundFact {
+            other => Err(RepositoryError::InvalidTaskFact {
                 root: task.to_string(),
                 reason: format!("unknown task role {other}"),
             }),

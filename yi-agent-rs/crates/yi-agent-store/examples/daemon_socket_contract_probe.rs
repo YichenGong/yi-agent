@@ -20,7 +20,7 @@
 
 use std::path::PathBuf;
 
-use yi_agent_lifecycle::scope;
+use yi_agent_store::scope;
 
 fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
     if !text.len().is_multiple_of(2) {

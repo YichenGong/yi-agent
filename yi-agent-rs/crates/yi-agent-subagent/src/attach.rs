@@ -103,11 +103,11 @@ impl AttachedProjectRuntime {
 }
 
 /// The project-local runtime directory. The TUI's slash commands, the CLI, the
-/// app-server and the desktop shell all resolve through `yi-agent-lifecycle`, so
-/// they cannot disagree -- including for a git linked worktree, which shares the
-/// runtime of the checkout it was branched from.
+/// app-server, the supervisors and the subagent runtime all resolve through
+/// `yi-agent-store`, so they cannot disagree -- including for a git linked
+/// worktree, which shares the runtime of the checkout it was branched from.
 pub fn project_runtime_directory(workdir: &Path) -> PathBuf {
-    yi_agent_lifecycle::scope::runtime_directory(workdir)
+    yi_agent_store::scope::runtime_directory(workdir)
 }
 
 /// Records the project-local state root in the shared git exclude.
@@ -1120,11 +1120,11 @@ mod tests {
             ],
         );
 
-        let expected = yi_agent_lifecycle::scope::canonicalize_allowing_missing(&main_repo)
+        let expected = yi_agent_store::scope::canonicalize_allowing_missing(&main_repo)
             .unwrap()
             .join(".yi-agent/runtime");
         assert_eq!(
-            yi_agent_lifecycle::scope::canonicalize_allowing_missing(&project_runtime_directory(
+            yi_agent_store::scope::canonicalize_allowing_missing(&project_runtime_directory(
                 &worktree
             ))
             .unwrap(),
@@ -1132,11 +1132,11 @@ mod tests {
             "a worktree must land on the main checkout's runtime directory"
         );
         assert_eq!(
-            yi_agent_lifecycle::scope::canonicalize_allowing_missing(&project_runtime_directory(
+            yi_agent_store::scope::canonicalize_allowing_missing(&project_runtime_directory(
                 &main_repo
             ))
             .unwrap(),
-            yi_agent_lifecycle::scope::canonicalize_allowing_missing(&project_runtime_directory(
+            yi_agent_store::scope::canonicalize_allowing_missing(&project_runtime_directory(
                 &worktree
             ))
             .unwrap(),

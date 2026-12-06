@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use yi_agent_lifecycle::deadline::Deadline;
+use yi_agent_store::deadline::Deadline;
 
 /// 通用化之后的 LaunchAgent 标签（现已不再安装，仅用于清理）。
 pub const LABEL: &str = "ai.yi-agent.resident-daemon-watchman";

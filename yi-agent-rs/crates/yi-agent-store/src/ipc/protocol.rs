@@ -1164,15 +1164,15 @@ mod settled_parent_wire_tests {
         );
     }
 
-    /// The attach gate's two refusals must not share a wire code.
+    /// A client with no vouched authority is refused on that authority.
     ///
-    /// A client decides whether to retry from the code alone -- the daemon strips
-    /// the message before the frame leaves, so "the guardian has not vouched for you
-    /// yet" is indistinguishable from "your root stopped admitting" unless the codes
-    /// differ. They mean opposite things: the first is a startup race that resolves
-    /// in milliseconds, the second is a settled refusal that retrying cannot fix.
+    /// The point of pinning the code is that a client decides whether to retry
+    /// from the code alone -- the daemon strips the message before the frame
+    /// leaves. `AuthorityDenied` means the caller may be able to act (present
+    /// credentials, re-attach); folding it into a generic refusal would tell the
+    /// client to give up instead of what to do next.
     #[test]
-    fn an_unvouched_client_is_denied_on_its_authority_not_by_a_closed_admission() {
+    fn an_unvouched_client_is_denied_on_its_authority() {
         let unvouched = IpcError::Runtime(RuntimeCoordinatorError::AuthorityDenied(
             "client app-run-1 holds no root authorization on this daemon".into(),
         ));
@@ -1180,16 +1180,6 @@ mod settled_parent_wire_tests {
             ipc_error_code(&unvouched),
             IpcErrorCode::AuthorityDenied,
             "an unvouched client must be retryable, and only the code can say so"
-        );
-        let closed = IpcError::Runtime(RuntimeCoordinatorError::AdmissionClosed(
-            "this root is not admitting work".into(),
-        ));
-        assert_eq!(ipc_error_code(&closed), IpcErrorCode::Internal);
-        assert_ne!(
-            ipc_error_code(&unvouched),
-            ipc_error_code(&closed),
-            "a retryable authority refusal and a settled admission closure must not collapse \
-             into the same code, or a client either retries forever or gives up too early"
         );
     }
 }

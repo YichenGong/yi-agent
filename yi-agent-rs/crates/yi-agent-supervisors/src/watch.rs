@@ -21,7 +21,7 @@ pub fn ensure_daemons(projects: &[PathBuf]) {
 /// budget" must hold for every project, not just the first one.
 pub fn ensure_daemons_until(
     projects: &[PathBuf],
-    budget: &yi_agent_lifecycle::deadline::Deadline,
+    budget: &yi_agent_store::deadline::Deadline,
 ) -> Vec<PathBuf> {
     ensure_daemons_with(projects, &mut |project: &Path| {
         crate::daemon::ensure_running_until(project, budget)
@@ -63,7 +63,7 @@ const DEFAULT_TICK_BUDGET: std::time::Duration = std::time::Duration::from_secs(
 pub fn once_unattended(resident_dir: &Path, ensure: &mut dyn FnMut(&[PathBuf])) -> usize {
     once_unattended_within(
         resident_dir,
-        &yi_agent_lifecycle::deadline::Deadline::after(DEFAULT_TICK_BUDGET),
+        &yi_agent_store::deadline::Deadline::after(DEFAULT_TICK_BUDGET),
         ensure,
     )
 }
@@ -74,7 +74,7 @@ pub fn once_unattended(resident_dir: &Path, ensure: &mut dyn FnMut(&[PathBuf])) 
 /// after the caller gave up would spend time nobody is waiting for.
 pub fn once_unattended_within(
     resident_dir: &Path,
-    budget: &yi_agent_lifecycle::deadline::Deadline,
+    budget: &yi_agent_store::deadline::Deadline,
     ensure: &mut dyn FnMut(&[PathBuf]),
 ) -> usize {
     if budget.is_expired() {
@@ -109,7 +109,7 @@ mod tests {
         )
         .unwrap();
         let seen = RefCell::new(Vec::new());
-        let budget = yi_agent_lifecycle::deadline::Deadline::after(std::time::Duration::ZERO);
+        let budget = yi_agent_store::deadline::Deadline::after(std::time::Duration::ZERO);
 
         let outcome = once_unattended_within(dir.path(), &budget, &mut |projects| {
             seen.borrow_mut().push(projects.len());
@@ -133,8 +133,7 @@ mod tests {
         )
         .unwrap();
         let seen = RefCell::new(Vec::new());
-        let budget =
-            yi_agent_lifecycle::deadline::Deadline::after(std::time::Duration::from_secs(5));
+        let budget = yi_agent_store::deadline::Deadline::after(std::time::Duration::from_secs(5));
 
         let outcome = once_unattended_within(dir.path(), &budget, &mut |projects| {
             seen.borrow_mut().push(projects.len());

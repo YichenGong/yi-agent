@@ -5150,7 +5150,6 @@ dependencies = [
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
  "yi-agent-kanban-runner",
- "yi-agent-lifecycle",
  "yi-agent-mcp",
  "yi-agent-relay",
  "yi-agent-runtime",
@@ -5192,7 +5191,6 @@ dependencies = [
  "wiremock",
  "yi-agent-core",
  "yi-agent-flags",
- "yi-agent-lifecycle",
  "yi-agent-mcp",
  "yi-agent-power",
  "yi-agent-relay",
@@ -5269,16 +5267,6 @@ dependencies = [
  "toml",
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
-]
-
-[[package]]
-name = "yi-agent-lifecycle"
-version = "0.1.20"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
 ]
 
 [[package]]
@@ -5406,7 +5394,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "yi-agent-core",
- "yi-agent-lifecycle",
 ]
 
 [[package]]
@@ -5426,7 +5413,6 @@ dependencies = [
  "tracing",
  "uuid",
  "yi-agent-core",
- "yi-agent-lifecycle",
  "yi-agent-runtime",
  "yi-agent-store",
  "yi-agent-tools",
@@ -5444,7 +5430,6 @@ dependencies = [
  "tempfile",
  "tracing",
  "yi-agent-flags",
- "yi-agent-lifecycle",
  "yi-agent-store",
 ]
 
