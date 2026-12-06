@@ -386,7 +386,6 @@ pub fn render_statusbar_with_side_activity<'a>(
     }
 
     if subagent_activity.total() > 0 {
-        let dot = Span::styled("●", Style::new().fg(theme.accent));
         let total = subagent_activity.total();
         let label = if subagent_activity.active_grandchildren > 0 {
             format!(
@@ -396,8 +395,17 @@ pub fn render_statusbar_with_side_activity<'a>(
         } else {
             format!(" 子agent {total}  ")
         };
-        push(&mut spans, dot, &mut used);
-        push(&mut spans, Span::raw(label), &mut used);
+        // The dot and its label are one visual unit: if the label cannot fit,
+        // drop the whole segment rather than leaving a stray `●` behind.
+        let seg_width = UnicodeWidthStr::width("●") + UnicodeWidthStr::width(label.as_str());
+        if used + seg_width <= budget {
+            push(
+                &mut spans,
+                Span::styled("●", Style::new().fg(theme.accent)),
+                &mut used,
+            );
+            push(&mut spans, Span::raw(label), &mut used);
+        }
     }
 
     if active_process_count > 0 {

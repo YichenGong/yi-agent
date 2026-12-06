@@ -4606,7 +4606,15 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             .iter()
             .filter(|snapshot| is_active_managed_process(&snapshot.status))
             .count();
-        let subagent_count = popup_stack.subagent_children.activity().total();
+        // Spec §3.6: land on Agents when there is any subagent — active OR a
+        // non-empty list. `activity().total()` only counts active tasks, so a
+        // session whose agents all finished would otherwise open an empty Bash
+        // tab. `len()` covers both (it includes the active ones too).
+        let subagent_count = popup_stack
+            .subagent_children
+            .activity()
+            .total()
+            .max(popup_stack.subagent_children.len());
         let target = choose_initial_runtime_tab(ids.len(), process_count, subagent_count);
         popup_stack.runtime_popup = match target {
             RuntimeTab::BashTasks => RuntimePopup::Bash(BashPopup::List(ListPopup::new(ids))),
@@ -7388,7 +7396,9 @@ fn format_agents_summary(
         if total > 0 {
             line.push_str(&format!("  {}", format_tokens_compact(total)));
         }
-        if let Some(step) = &task.last_step {
+        if !presentation.is_terminal
+            && let Some(step) = &task.last_step
+        {
             line.push_str(&format!(" · {step}"));
         }
         if task.is_root && excluded_task_id.is_none() {
@@ -8281,6 +8291,26 @@ mod tests {
             "unexpected depth-2 prefix: {grandchild_line:?}"
         );
         assert!(grandchild_line.contains("[Coding]"), "{grandchild_line}");
+    }
+
+    #[test]
+    fn ctrl_p_lands_on_agents_when_all_subagents_finished_but_list_non_empty() {
+        // Spec §3.6: "有活跃或非空列表" — a finished-but-present list must still
+        // land on Agents, not an empty Bash tab. This pins the exact expression
+        // the Ctrl+P handler uses: activity().total().max(len()).
+        let mut children = subagent_items();
+        for item in &mut children.items {
+            item.state = "completed".into();
+            item.active = false;
+        }
+        assert_eq!(children.activity().total(), 0, "no active subagents");
+        assert_eq!(children.len(), 2, "but two are listed");
+        let subagent_count = children.activity().total().max(children.len());
+        assert_eq!(
+            choose_initial_runtime_tab(0, 0, subagent_count),
+            RuntimeTab::Agents,
+            "a non-empty finished list still lands on Agents"
+        );
     }
 
     #[test]
