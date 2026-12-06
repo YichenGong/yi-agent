@@ -7,6 +7,7 @@ pub mod context;
 pub mod cost;
 pub mod history;
 pub mod input;
+pub mod kanban_client;
 pub mod markdown;
 pub mod model_wizard;
 pub mod notify;

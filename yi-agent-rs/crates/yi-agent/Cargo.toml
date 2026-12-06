@@ -28,6 +28,11 @@ yi-agent-supervisors = { path = "../yi-agent-supervisors" }
 # point (`cli::run_from_args`) before tracing and managed-context install, so the
 # board CLI shares the single shipped binary instead of a second one.
 yi-agent-kanban-runner = { path = "../yi-agent-kanban-runner" }
+# The TUI kanban popup reads the board over the plugin query socket and falls
+# back to the on-disk `board.json` / project preferences, so the state model,
+# path rules and socket resolver are production dependencies now.
+yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
+yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
 
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -86,9 +91,8 @@ toml = "0.8"
 regex = "1"
 # Migrated from `yi-agent-kanban-runner/tests/`: the daemon liveness suite drives
 # the real `yi-agent kanban run` process, so it needs the board crates' state,
-# socket and status-stub helpers.
-yi-agent-kanban-core = { path = "../yi-agent-kanban-core" }
-yi-agent-kanban-ipc = { path = "../yi-agent-kanban-ipc" }
+# socket and status-stub helpers. `yi-agent-kanban-core` and
+# `yi-agent-kanban-ipc` moved to `[dependencies]` for the TUI kanban client.
 chrono = { workspace = true }
 
 [features]

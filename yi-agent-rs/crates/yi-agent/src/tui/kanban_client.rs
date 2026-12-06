@@ -1,0 +1,965 @@
+//! 看板数据层：把「在线 socket」与「离线 board.json」两路数据统一成一份快照。
+//!
+//! 这一层只做 I/O 与数据归一化，不含任何 TUI 渲染或状态机。所有函数都是
+//! **同步阻塞**的普通 `fn`，不依赖 tokio 运行时——TUI 主循环负责把它们丢进
+//! `spawn_blocking`，因此这里既不能 `await`，也不能假定自己跑在 reactor 里。
+//!
+//! 两条路径的字符串表示必须不可能漂移：离线卡的状态名由
+//! `serde_json::to_value(card.state)` 产出，与 `board/list` 的在线 JSON 同源。
+//!
+//! 只读约束：`fetch_board` 绝不创建 `.yi-agent/` 目录、绝不写
+//! `preferences.json`；只有用户显式切换开关时才由 `set_project_switch` 落盘。
+
+// 后续任务（弹窗状态机、斜杠命令、事件循环接线）才会消费这里的每一项；
+// 在那之前它们对 dead-code 检查而言都是「未使用」。与 `tui/queued.rs` /
+// `process_popup.rs` 里同类的「待接线」标注一致。
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use yi_agent_kanban_core::board::Board;
+use yi_agent_kanban_core::card::Card;
+use yi_agent_kanban_core::layout::{global_preferences_path, project_preferences_path};
+use yi_agent_kanban_core::switch::{SwitchValue, read_layer, resolve, write_layer};
+use yi_agent_kanban_ipc::server::socket_path;
+use yi_agent_supervisors::query_client::{QueryError, query};
+
+/// 「已完成」列默认最多展示的卡片数；超出时由界面提供展开 / 收起。
+pub const DONE_COLLAPSED_LIMIT: usize = 10;
+
+/// 单次查询超时。桌面端同值；1.5s 既能让断掉的 daemon 尽快降级，又不至于
+/// 把一次正常的合并请求误杀。
+const QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// 合并类写操作在服务不可达时的统一提示。
+const OFFLINE_MERGE_ERROR: &str = "看板服务未运行，请先启动项目 daemon 后再试";
+
+/// 看板快照的来源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardMode {
+    /// 通过插件查询 socket 读到的实时看板。
+    Online,
+    /// socket 不可达，读的是磁盘上的 `board.json`；写操作不可用。
+    OfflineReadOnly { reason: String },
+    /// 项目还没有看板记录（`board.json` 不存在）。
+    EmptyNoBoard,
+}
+
+/// 看板四列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KanbanColumn {
+    /// `pre_queued`、`queued`
+    Queued,
+    /// `running`、`merge_queued`，以及任何未知状态串
+    Doing,
+    /// `needs_you`、`awaiting_merge`
+    NeedDecision,
+    /// `done`、`failed`、`cancelled`
+    Done,
+}
+
+impl KanbanColumn {
+    /// 四列的固定顺序（与桌面端一致）。
+    pub const ALL: [KanbanColumn; 4] = [
+        KanbanColumn::Queued,
+        KanbanColumn::Doing,
+        KanbanColumn::NeedDecision,
+        KanbanColumn::Done,
+    ];
+
+    /// 列头文案，与桌面端 `COLUMN_TITLES` 逐字一致。
+    pub fn title(&self) -> &'static str {
+        match self {
+            KanbanColumn::Queued => "排队中",
+            KanbanColumn::Doing => "进行中",
+            KanbanColumn::NeedDecision => "待处理",
+            KanbanColumn::Done => "已完成",
+        }
+    }
+
+    /// 状态串 → 列。未知状态兜底到 `Doing`，与桌面端 `columnForState` 一致。
+    pub fn from_state(state: &str) -> Self {
+        match state {
+            "pre_queued" | "queued" => KanbanColumn::Queued,
+            "needs_you" | "awaiting_merge" => KanbanColumn::NeedDecision,
+            "done" | "failed" | "cancelled" => KanbanColumn::Done,
+            // `running`、`merge_queued` 以及任何不认识的状态串。
+            _ => KanbanColumn::Doing,
+        }
+    }
+}
+
+/// 一张卡片的展示视图。字段全部归一化为字符串 / 布尔，避免把后端类型泄漏到 UI。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanCardView {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub column: KanbanColumn,
+    pub kind: String,
+    pub spec_path: Option<String>,
+    pub plan_path: Option<String>,
+    pub workdir: Option<String>,
+    pub thread_id: Option<String>,
+    pub origin_thread_id: Option<String>,
+    pub source_ref: Option<String>,
+    pub base_ref: Option<String>,
+    pub origin_card: Option<String>,
+    pub detail: Option<String>,
+    pub enqueued_at: Option<String>,
+    pub terminal_at: Option<String>,
+    pub merge_queued_at: Option<String>,
+    pub observed_at: Option<String>,
+    pub last_alive_at: Option<String>,
+    pub stale: bool,
+    pub merging: bool,
+    pub merge_queue_position: Option<usize>,
+}
+
+/// 合并被卡住的信息。`phase == "uncertain"` 时可在线恢复。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeBlockInfo {
+    pub card_id: String,
+    pub action_id: Option<String>,
+    pub reason: String,
+    pub phase: Option<String>,
+}
+
+/// 统一的看板快照：在线与离线共用同一个结构。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanBoardSnapshot {
+    pub mode: BoardMode,
+    pub switch_enabled: bool,
+    /// 开关来源：`"project"` / `"global"` / `"default"`。
+    pub switch_scope: String,
+    pub cards: Vec<KanbanCardView>,
+    pub merge_block: Option<MergeBlockInfo>,
+    pub parse_warning: Option<String>,
+}
+
+impl KanbanBoardSnapshot {
+    /// 某一列的卡片。`Done` 列按 `terminal_at ?? enqueued_at` 倒序；
+    /// `show_all_done == false` 时截断到 [`DONE_COLLAPSED_LIMIT`]。
+    pub fn cards_in(&self, col: KanbanColumn, show_all_done: bool) -> Vec<&KanbanCardView> {
+        let mut cards: Vec<&KanbanCardView> = self
+            .cards
+            .iter()
+            .filter(|card| card.column == col)
+            .collect();
+        if col == KanbanColumn::Done {
+            // 倒序：有时间的在前，时间大的在前。同键时 `sort_by` 稳定，
+            // 保留看板原始顺序（与桌面端「后入队的仍在前」一致）。
+            cards.sort_by(|left, right| {
+                let left_key = left.terminal_at.as_deref().or(left.enqueued_at.as_deref());
+                let right_key = right
+                    .terminal_at
+                    .as_deref()
+                    .or(right.enqueued_at.as_deref());
+                right_key.cmp(&left_key)
+            });
+            if !show_all_done {
+                cards.truncate(DONE_COLLAPSED_LIMIT);
+            }
+        }
+        cards
+    }
+
+    /// 某一列的总数（不受折叠影响）。
+    pub fn total_in(&self, col: KanbanColumn) -> usize {
+        self.cards.iter().filter(|card| card.column == col).count()
+    }
+
+    /// `Done` 列被折叠隐藏的张数。
+    pub fn hidden_done_count(&self, show_all_done: bool) -> usize {
+        if show_all_done {
+            return 0;
+        }
+        self.total_in(KanbanColumn::Done)
+            .saturating_sub(DONE_COLLAPSED_LIMIT)
+    }
+
+    /// 按 id 找卡片。
+    pub fn find_card(&self, id: &str) -> Option<&KanbanCardView> {
+        self.cards.iter().find(|card| card.id == id)
+    }
+}
+
+/// `workdir` 对应的看板状态目录：`<workdir>/.yi-agent/superpowers-kanban`。
+pub fn state_dir_for(workdir: &Path) -> PathBuf {
+    workdir.join(".yi-agent").join("superpowers-kanban")
+}
+
+/// 读取一份看板快照。在线优先，socket 不可达时降级读本地 `board.json`。
+///
+/// 只读：绝不创建 `.yi-agent/`，绝不写 `preferences.json`。
+pub fn fetch_board(workdir: &Path) -> KanbanBoardSnapshot {
+    let state_dir = state_dir_for(workdir);
+    match socket_path(&state_dir) {
+        Ok(socket) => match query(&socket, "board/list", &json!({}), QUERY_TIMEOUT) {
+            Ok(value) => {
+                let (cards, parse_warning) = parse_online_cards(&value);
+                let merge_block = parse_merge_block(&value);
+                let (switch_enabled, switch_scope) = fetch_switch_online(&socket, &state_dir);
+                KanbanBoardSnapshot {
+                    mode: BoardMode::Online,
+                    switch_enabled,
+                    switch_scope,
+                    cards,
+                    merge_block,
+                    parse_warning,
+                }
+            }
+            Err(error) => offline_board(&state_dir, format!("看板服务未连接：{error}")),
+        },
+        Err(error) => offline_board(&state_dir, format!("无法解析看板 socket：{error}")),
+    }
+}
+
+/// 切换当前项目的看板开关。在线优先，socket 不可达时写项目层偏好。
+pub fn set_project_switch(workdir: &Path, enabled: bool) -> Result<String, String> {
+    let state_dir = state_dir_for(workdir);
+    let message = if enabled {
+        "项目看板已开启"
+    } else {
+        "项目看板已关闭"
+    };
+    match socket_path(&state_dir) {
+        Ok(socket) => {
+            match query(
+                &socket,
+                "board/writeSwitch",
+                &json!({ "on": enabled }),
+                QUERY_TIMEOUT,
+            ) {
+                Ok(_) => Ok(message.to_string()),
+                Err(QueryError::Connect { .. }) => {
+                    write_switch_offline(&state_dir, enabled, message)
+                }
+                Err(error) => Err(format!("切换看板开关失败：{error}")),
+            }
+        }
+        Err(error) => Err(format!("无法解析看板 socket：{error}")),
+    }
+}
+
+/// 请求合并。仅在线可用。
+pub fn request_merge(workdir: &Path, card_id: &str) -> Result<String, String> {
+    let value = merge_query(workdir, "merge_request", json!({ "card_id": card_id }))?;
+    match value.get("status").and_then(Value::as_str) {
+        Some("queued") => match value.get("position").and_then(Value::as_u64) {
+            Some(position) => Ok(format!("已加入合并队列，当前排第 {position} 位")),
+            None => Ok("已加入合并队列".to_string()),
+        },
+        Some("denied") => {
+            let reason = non_empty(value.get("reason").and_then(Value::as_str))
+                .unwrap_or_else(|| "未说明原因".to_string());
+            Err(format!("合并请求被拒绝：{reason}"))
+        }
+        other => Err(format!(
+            "合并请求返回了未知状态：{}",
+            other.unwrap_or("<missing>")
+        )),
+    }
+}
+
+/// 取消合并请求。仅在线可用。
+pub fn cancel_merge(workdir: &Path, card_id: &str) -> Result<String, String> {
+    let value = merge_query(workdir, "merge_cancel", json!({ "card_id": card_id }))?;
+    match value.get("status").and_then(Value::as_str) {
+        Some(status) if !status.is_empty() => Ok(format!("已取消合并请求（{status}）")),
+        _ => Ok("已取消合并请求".to_string()),
+    }
+}
+
+/// 恢复一条 `uncertain` 的合并锁。仅在线可用。
+pub fn recover_merge(
+    workdir: &Path,
+    card_id: &str,
+    action_id: &str,
+    target_state: Option<&str>,
+) -> Result<String, String> {
+    let params = json!({
+        "card_id": card_id,
+        "action_id": action_id,
+        "target_state": target_state,
+    });
+    let value = merge_query(workdir, "merge_recover", params)?;
+    match value.get("card_state").and_then(Value::as_str) {
+        Some(state) => Ok(format!("已恢复合并锁，卡片状态：{state}")),
+        None => Ok("已恢复合并锁".to_string()),
+    }
+}
+
+// -- 在线读 ---------------------------------------------------------------
+
+/// `board/list` 应答 → 卡片视图。缺少 `cards` 数组时给出 `parse_warning`。
+fn parse_online_cards(value: &Value) -> (Vec<KanbanCardView>, Option<String>) {
+    let Some(entries) = value.get("cards").and_then(Value::as_array) else {
+        return (
+            Vec::new(),
+            Some("board/list 应答缺少 `cards` 数组".to_string()),
+        );
+    };
+    let mut cards = Vec::with_capacity(entries.len());
+    for entry in entries {
+        // 线上应答已由 `board.visible()` 过滤归档卡，但字段若出现仍要尊重它。
+        if entry.get("archived").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(id) = non_empty(entry.get("id").and_then(Value::as_str)) else {
+            continue;
+        };
+        let spec_path = non_empty(entry.get("spec_path").and_then(Value::as_str));
+        let state = entry
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let kind = if entry.get("kind").and_then(Value::as_str) == Some("merge") {
+            "merge".to_string()
+        } else {
+            "implementation".to_string()
+        };
+        let title = derive_title(
+            entry.get("title").and_then(Value::as_str),
+            spec_path.as_deref(),
+            &id,
+        );
+        cards.push(KanbanCardView {
+            title,
+            column: KanbanColumn::from_state(&state),
+            state,
+            kind,
+            spec_path,
+            plan_path: non_empty(entry.get("plan_path").and_then(Value::as_str)),
+            workdir: non_empty(entry.get("workdir").and_then(Value::as_str)),
+            thread_id: non_empty(entry.get("thread_id").and_then(Value::as_str)),
+            origin_thread_id: non_empty(entry.get("origin_thread_id").and_then(Value::as_str)),
+            source_ref: non_empty(entry.get("source").and_then(Value::as_str)),
+            base_ref: non_empty(entry.get("base").and_then(Value::as_str)),
+            origin_card: non_empty(entry.get("origin_card").and_then(Value::as_str)),
+            detail: non_empty(entry.get("detail").and_then(Value::as_str)),
+            enqueued_at: non_empty(entry.get("enqueued_at").and_then(Value::as_str)),
+            terminal_at: non_empty(entry.get("terminal_at").and_then(Value::as_str)),
+            merge_queued_at: non_empty(entry.get("merge_queued_at").and_then(Value::as_str)),
+            observed_at: non_empty(entry.get("observed_at").and_then(Value::as_str)),
+            last_alive_at: non_empty(entry.get("last_alive_at").and_then(Value::as_str)),
+            stale: entry.get("stale").and_then(Value::as_bool) == Some(true),
+            merging: entry.get("merging").and_then(Value::as_bool) == Some(true),
+            merge_queue_position: merge_queue_position(entry),
+            id,
+        });
+    }
+    (cards, None)
+}
+
+/// 解析顶层合并锁。`uncertain` 才是阻塞；`pending` / `accepted` 是正常进行中。
+fn parse_merge_block(value: &Value) -> Option<MergeBlockInfo> {
+    if let Some(attempt) = value.get("merge_attempt").filter(|value| value.is_object()) {
+        if attempt.get("phase").and_then(Value::as_str) == Some("uncertain") {
+            // 解锁需要 `card_id` 坐标；缺了就退化成「没有可操作的阻塞」。
+            let card_id = non_empty(attempt.get("card_id").and_then(Value::as_str))?;
+            let action_id = non_empty(attempt.get("action_id").and_then(Value::as_str));
+            let reason = non_empty(attempt.get("reason").and_then(Value::as_str))
+                .unwrap_or_else(|| "合并结果不确定，需要人工确认".to_string());
+            return Some(MergeBlockInfo {
+                card_id,
+                action_id,
+                reason,
+                phase: Some("uncertain".to_string()),
+            });
+        }
+        // 正常进行中的合并（`pending` / `accepted`）不构成阻塞。
+        return None;
+    }
+    // 记录读不出来时后端只给一句原因，没有可解锁的坐标。
+    non_empty(value.get("merge_blocked_reason").and_then(Value::as_str)).map(|reason| {
+        MergeBlockInfo {
+            card_id: String::new(),
+            action_id: None,
+            reason,
+            phase: None,
+        }
+    })
+}
+
+fn fetch_switch_online(socket: &Path, state_dir: &Path) -> (bool, String) {
+    match query(socket, "board/readSwitch", &json!({}), QUERY_TIMEOUT) {
+        Ok(value) => match value.get("on").and_then(Value::as_bool) {
+            Some(on) => {
+                let scope = value
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string();
+                (on, scope)
+            }
+            None => read_switch_offline(state_dir),
+        },
+        Err(_) => read_switch_offline(state_dir),
+    }
+}
+
+// -- 离线读 ---------------------------------------------------------------
+
+fn offline_board(state_dir: &Path, reason: String) -> KanbanBoardSnapshot {
+    let (switch_enabled, switch_scope) = read_switch_offline(state_dir);
+    let path = state_dir.join("board.json");
+    if !path.exists() {
+        return KanbanBoardSnapshot {
+            mode: BoardMode::EmptyNoBoard,
+            switch_enabled,
+            switch_scope,
+            cards: Vec::new(),
+            merge_block: None,
+            parse_warning: None,
+        };
+    }
+    let mut parse_warning = None;
+    let cards = match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Board>(&text) {
+            Ok(board) => board.visible().map(card_to_view).collect(),
+            Err(error) => {
+                parse_warning = Some(format!("board.json 解析失败：{error}"));
+                Vec::new()
+            }
+        },
+        Err(error) => {
+            parse_warning = Some(format!("board.json 读取失败：{error}"));
+            Vec::new()
+        }
+    };
+    KanbanBoardSnapshot {
+        mode: BoardMode::OfflineReadOnly { reason },
+        switch_enabled,
+        switch_scope,
+        cards,
+        merge_block: None,
+        parse_warning,
+    }
+}
+
+fn read_switch_offline(state_dir: &Path) -> (bool, String) {
+    let project = read_layer(&project_preferences_path(state_dir));
+    let global = global_preferences_path().and_then(|path| read_layer(&path));
+    let scope = if project.is_some() {
+        "project"
+    } else if global.is_some() {
+        "global"
+    } else {
+        "default"
+    };
+    (resolve(global, project).is_enabled(), scope.to_string())
+}
+
+fn card_to_view(card: &Card) -> KanbanCardView {
+    let id = card.id.0.clone();
+    let spec_path = path_string(&card.spec_path);
+    // 状态与种类都走 serde：与 `board/list` 的在线 JSON 同源，绝不自写 match。
+    let state = enum_name(card.state);
+    KanbanCardView {
+        title: derive_title(card.title.as_deref(), spec_path.as_deref(), &id),
+        column: KanbanColumn::from_state(&state),
+        state,
+        kind: enum_name(card.kind),
+        spec_path,
+        plan_path: path_string(&card.plan_path),
+        workdir: card.workdir.as_deref().and_then(path_string),
+        thread_id: non_empty(card.thread_id.as_deref()),
+        origin_thread_id: non_empty(card.origin_thread_id.as_deref()),
+        source_ref: non_empty(card.source_ref.as_deref()),
+        base_ref: non_empty(card.base_ref.as_deref()),
+        origin_card: card
+            .origin_card
+            .as_ref()
+            .and_then(|card_id| non_empty(Some(card_id.0.as_str()))),
+        detail: non_empty(card.detail.as_deref()),
+        enqueued_at: Some(card.enqueued_at.to_rfc3339()),
+        terminal_at: card.terminal_at.map(|at| at.to_rfc3339()),
+        merge_queued_at: card.merge_queued_at.map(|at| at.to_rfc3339()),
+        // 离线没有观测数据，也没有运行中的合并者。
+        observed_at: None,
+        last_alive_at: None,
+        stale: false,
+        merging: false,
+        merge_queue_position: None,
+        id,
+    }
+}
+
+// -- 写操作 ---------------------------------------------------------------
+
+fn merge_query(workdir: &Path, method: &str, params: Value) -> Result<Value, String> {
+    let state_dir = state_dir_for(workdir);
+    let socket =
+        socket_path(&state_dir).map_err(|error| format!("无法解析看板 socket：{error}"))?;
+    match query(&socket, method, &params, QUERY_TIMEOUT) {
+        Ok(value) => Ok(value),
+        Err(QueryError::Connect { .. }) => Err(OFFLINE_MERGE_ERROR.to_string()),
+        Err(error) => Err(format!("看板操作失败：{error}")),
+    }
+}
+
+fn write_switch_offline(state_dir: &Path, enabled: bool, message: &str) -> Result<String, String> {
+    let path = project_preferences_path(state_dir);
+    let value = if enabled {
+        SwitchValue::Enabled
+    } else {
+        SwitchValue::Disabled
+    };
+    write_layer(&path, value).map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
+    Ok(message.to_string())
+}
+
+// -- 归一化工具 -----------------------------------------------------------
+
+/// 非空（trim 后）字符串才有意义；空白与错类型一律当成「没给」。
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn path_string(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path.to_string_lossy().into_owned())
+    }
+}
+
+/// 标题回落：看板给的 `title` → `spec_path` 的文件名 → 卡片 id。
+fn derive_title(title: Option<&str>, spec_path: Option<&str>, id: &str) -> String {
+    if let Some(title) = non_empty(title) {
+        return title;
+    }
+    if let Some(name) = non_empty(spec_path)
+        .as_deref()
+        .and_then(|spec_path| Path::new(spec_path).file_name())
+        .and_then(|name| name.to_str())
+    {
+        let name = name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    id.to_string()
+}
+
+/// 用 serde 的 snake_case 名字，保证离线与在线字符串不可能漂移。
+fn enum_name<T: serde::Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// 队列名次只认正整数：`null` 表示不在队列，0 / 负数都算契约漂移。
+fn merge_queue_position(entry: &Value) -> Option<usize> {
+    entry
+        .get("merge_queue_position")
+        .and_then(Value::as_u64)
+        .filter(|position| *position >= 1)
+        .and_then(|position| usize::try_from(position).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+    use yi_agent_kanban_core::board::Board;
+    use yi_agent_kanban_core::card::CardId;
+    use yi_agent_kanban_ipc::server::socket_path;
+
+    // -- helpers -----------------------------------------------------------
+
+    /// 起一个「每次连接答一条」的假插件服务端。返回 socket 路径与收到的请求。
+    ///
+    /// `expected` 是预期连接数：服务端只处理这么多条，避免测试结束时线程
+    /// 永久阻塞在 `accept` 上。
+    fn serve(
+        state_dir: &Path,
+        expected: usize,
+        reply: impl Fn(&str, &Value) -> Value + Send + 'static,
+    ) -> (PathBuf, Arc<Mutex<Vec<Value>>>) {
+        let socket = socket_path(state_dir).expect("socket path");
+        std::fs::create_dir_all(socket.parent().expect("socket parent")).expect("state dir");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for _ in 0..expected {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    break;
+                }
+                let request: Value = serde_json::from_str(&line).expect("request json");
+                captured.lock().expect("lock").push(request.clone());
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let params = request.get("params").cloned().unwrap_or(Value::Null);
+                let value = reply(method, &params);
+                let frame = json!({"type": "plugin.result", "value": value});
+                let mut bytes = serde_json::to_vec(&frame).expect("encode");
+                bytes.push(b'\n');
+                let mut stream = stream;
+                let _ = stream.write_all(&bytes);
+            }
+        });
+        (socket, seen)
+    }
+
+    fn card(id: &str, state: &str, enqueued_at: &str) -> Value {
+        json!({
+            "id": id,
+            "state": state,
+            "spec_path": format!("/proj/{id}.spec.md"),
+            "plan_path": format!("/proj/{id}.plan.md"),
+            "enqueued_at": enqueued_at,
+        })
+    }
+
+    fn done_card(id: &str, terminal_at: Option<&str>, enqueued_at: &str) -> Value {
+        let mut value = card(id, "done", enqueued_at);
+        value["terminal_at"] = json!(terminal_at);
+        value
+    }
+
+    fn wait_for_requests(seen: &Arc<Mutex<Vec<Value>>>, count: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while seen.lock().expect("lock").len() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server did not receive {count} requests"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    // -- tests -------------------------------------------------------------
+
+    #[test]
+    fn column_mapping_matches_desktop_rules() {
+        assert_eq!(KanbanColumn::from_state("pre_queued"), KanbanColumn::Queued);
+        assert_eq!(KanbanColumn::from_state("queued"), KanbanColumn::Queued);
+        assert_eq!(KanbanColumn::from_state("running"), KanbanColumn::Doing);
+        assert_eq!(
+            KanbanColumn::from_state("merge_queued"),
+            KanbanColumn::Doing
+        );
+        assert_eq!(
+            KanbanColumn::from_state("needs_you"),
+            KanbanColumn::NeedDecision
+        );
+        assert_eq!(
+            KanbanColumn::from_state("awaiting_merge"),
+            KanbanColumn::NeedDecision
+        );
+        assert_eq!(KanbanColumn::from_state("done"), KanbanColumn::Done);
+        assert_eq!(KanbanColumn::from_state("failed"), KanbanColumn::Done);
+        assert_eq!(KanbanColumn::from_state("cancelled"), KanbanColumn::Done);
+        // 未知状态兜底到「进行中」。
+        assert_eq!(
+            KanbanColumn::from_state("brand_new_state"),
+            KanbanColumn::Doing
+        );
+        assert_eq!(KanbanColumn::from_state(""), KanbanColumn::Doing);
+
+        assert_eq!(KanbanColumn::ALL.len(), 4);
+        assert_eq!(KanbanColumn::Queued.title(), "排队中");
+        assert_eq!(KanbanColumn::Doing.title(), "进行中");
+        assert_eq!(KanbanColumn::NeedDecision.title(), "待处理");
+        assert_eq!(KanbanColumn::Done.title(), "已完成");
+    }
+
+    #[test]
+    fn fetch_board_reads_online_socket_and_sorts_done_newest_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+
+        let cards = vec![
+            // 在线已归档卡：必须被过滤。
+            {
+                let mut archived = done_card(
+                    "archived-1",
+                    Some("2026-11-09T00:00:00+08:00"),
+                    "2026-11-01T00:00:00+08:00",
+                );
+                archived["archived"] = json!(true);
+                archived
+            },
+            done_card(
+                "done-a",
+                Some("2026-11-01T00:00:00+08:00"),
+                "2026-10-30T00:00:00+08:00",
+            ),
+            done_card(
+                "done-b",
+                Some("2026-11-03T00:00:00+08:00"),
+                "2026-10-30T00:00:00+08:00",
+            ),
+            // 没有 terminal_at：排序要回退到 enqueued_at，且它是最近完成的。
+            done_card("done-c", None, "2026-11-05T00:00:00+08:00"),
+            card("run-1", "running", "2026-11-02T00:00:00+08:00"),
+            card("needs-1", "needs_you", "2026-11-02T00:00:00+08:00"),
+            card("mergeq-1", "merge_queued", "2026-11-02T00:00:00+08:00"),
+            card("weird-1", "brand_new_state", "2026-11-02T00:00:00+08:00"),
+            card("q-1", "queued", "2026-11-02T00:00:00+08:00"),
+            card("pre-1", "pre_queued", "2026-11-02T00:00:00+08:00"),
+            card("fail-1", "failed", "2026-10-01T00:00:00+08:00"),
+            card("cancel-1", "cancelled", "2026-10-01T00:00:00+08:00"),
+        ];
+
+        let board = json!({
+            "cards": cards,
+            "merge_attempt": {
+                "action_id": "act-1",
+                "card_id": "done-a",
+                "thread_id": "thread-1",
+                "phase": "uncertain",
+                "reason": "merge outcome unknown",
+            },
+            "merge_blocked_reason": null,
+        });
+
+        let _ = serve(&state_dir, 2, move |method, _params| match method {
+            "board/list" => board.clone(),
+            "board/readSwitch" => json!({"on": true, "source": "project"}),
+            other => panic!("unexpected method: {other}"),
+        });
+
+        let snapshot = fetch_board(workdir);
+
+        assert_eq!(snapshot.mode, BoardMode::Online);
+        assert!(snapshot.switch_enabled);
+        assert_eq!(snapshot.switch_scope, "project");
+        assert!(snapshot.parse_warning.is_none());
+
+        // 归档卡被过滤。
+        assert!(snapshot.find_card("archived-1").is_none());
+        assert_eq!(snapshot.cards.len(), 11);
+
+        // Done 列：done-c（回退 enqueued_at 最新）> done-b > done-a > failed > cancelled。
+        let done = snapshot.cards_in(KanbanColumn::Done, true);
+        assert_eq!(
+            done.iter().map(|card| card.id.as_str()).collect::<Vec<_>>(),
+            vec!["done-c", "done-b", "done-a", "fail-1", "cancel-1"]
+        );
+        assert_eq!(snapshot.total_in(KanbanColumn::Done), 5);
+        assert_eq!(snapshot.hidden_done_count(true), 0);
+
+        // 列归属。
+        let doing: Vec<&str> = snapshot
+            .cards_in(KanbanColumn::Doing, true)
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect();
+        assert_eq!(doing, vec!["run-1", "mergeq-1", "weird-1"]);
+        assert_eq!(
+            snapshot
+                .cards_in(KanbanColumn::NeedDecision, true)
+                .iter()
+                .map(|card| card.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["needs-1"]
+        );
+
+        // 字段归一化的代表性断言（含后续任务会读取的观测字段）。
+        let run = snapshot.find_card("run-1").expect("run-1");
+        assert_eq!(run.column, KanbanColumn::Doing);
+        assert_eq!(run.title, "run-1.spec.md");
+        assert_eq!(run.spec_path.as_deref(), Some("/proj/run-1.spec.md"));
+        assert_eq!(run.plan_path.as_deref(), Some("/proj/run-1.plan.md"));
+        assert_eq!(
+            run.enqueued_at.as_deref(),
+            Some("2026-11-02T00:00:00+08:00")
+        );
+        assert_eq!(run.observed_at, None);
+        assert_eq!(run.last_alive_at, None);
+        assert!(!run.stale);
+        assert!(!run.merging);
+        assert_eq!(run.merge_queue_position, None);
+        assert_eq!(run.origin_thread_id, None);
+        assert_eq!(run.source_ref, None);
+        assert_eq!(run.base_ref, None);
+        assert_eq!(run.origin_card, None);
+        assert_eq!(run.detail, None);
+        assert_eq!(run.kind, "implementation");
+
+        // 合并锁。
+        let block = snapshot.merge_block.expect("merge block");
+        assert_eq!(block.card_id, "done-a");
+        assert_eq!(block.action_id.as_deref(), Some("act-1"));
+        assert_eq!(block.phase.as_deref(), Some("uncertain"));
+        assert_eq!(block.reason, "merge outcome unknown");
+    }
+
+    #[test]
+    fn fetch_board_falls_back_to_offline_board_json_without_mutating_preferences() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+
+        let mut board = Board::new();
+        board.enqueue_prequeued(
+            CardId::new("pre-1"),
+            "预排队卡".to_string(),
+            None,
+            chrono::Local::now(),
+        );
+        board.enqueue(
+            CardId::new("q-1"),
+            PathBuf::from("/proj/q.spec.md"),
+            PathBuf::from("/proj/q.plan.md"),
+            chrono::Local::now(),
+        );
+        let text = serde_json::to_string(&board).expect("encode board");
+        std::fs::write(state_dir.join("board.json"), text).expect("write board");
+
+        let snapshot = fetch_board(workdir);
+
+        assert!(matches!(snapshot.mode, BoardMode::OfflineReadOnly { .. }));
+        assert_eq!(snapshot.cards.len(), 2);
+        // 状态名走 serde，与在线 JSON 同源。
+        let pre = snapshot.find_card("pre-1").expect("pre-1");
+        assert_eq!(pre.state, "pre_queued");
+        assert_eq!(pre.column, KanbanColumn::Queued);
+        assert_eq!(pre.title, "预排队卡");
+        let q = snapshot.find_card("q-1").expect("q-1");
+        assert_eq!(q.state, "queued");
+        assert_eq!(q.title, "q.spec.md");
+        assert_eq!(q.spec_path.as_deref(), Some("/proj/q.spec.md"));
+
+        // 只读：不得创建项目偏好文件。
+        assert!(
+            !workdir.join(".yi-agent/preferences.json").exists(),
+            "fetch_board must not create preferences.json"
+        );
+    }
+
+    #[test]
+    fn fetch_board_returns_empty_no_board_when_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+
+        let snapshot = fetch_board(workdir);
+
+        assert_eq!(snapshot.mode, BoardMode::EmptyNoBoard);
+        assert!(snapshot.cards.is_empty());
+        assert!(snapshot.parse_warning.is_none());
+        // 只读：连 `.yi-agent/` 都不应出现。
+        assert!(
+            !workdir.join(".yi-agent").exists(),
+            "fetch_board must not create .yi-agent"
+        );
+    }
+
+    #[test]
+    fn fetch_board_handles_corrupt_board_json_safely() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::write(state_dir.join("board.json"), "{ this is not json").expect("write board");
+
+        let snapshot = fetch_board(workdir);
+
+        assert!(matches!(snapshot.mode, BoardMode::OfflineReadOnly { .. }));
+        assert!(snapshot.cards.is_empty());
+        assert!(snapshot.parse_warning.is_some());
+    }
+
+    #[test]
+    fn offline_merge_commands_return_clear_error_and_switch_writes_project_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+
+        for result in [
+            request_merge(workdir, "card-1"),
+            cancel_merge(workdir, "card-1"),
+            recover_merge(workdir, "card-1", "act-1", Some("done")),
+        ] {
+            let error = result.expect_err("offline merge must fail");
+            assert!(
+                error.contains("看板服务未运行"),
+                "unexpected error: {error}"
+            );
+        }
+        // 上述只读失败不应创建任何目录。
+        assert!(!workdir.join(".yi-agent").exists());
+
+        let message = set_project_switch(workdir, false).expect("switch writes offline");
+        assert!(!message.is_empty());
+        let prefs = workdir.join(".yi-agent/preferences.json");
+        assert!(prefs.exists(), "switch must write project preferences");
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&prefs).expect("read prefs"))
+                .expect("prefs json");
+        assert_eq!(value["superpowers_kanban"], json!(false));
+    }
+
+    #[test]
+    fn online_write_commands_send_expected_plugin_query_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+
+        let (_, seen) = serve(&state_dir, 4, |method, params| match method {
+            "board/writeSwitch" => json!({"on": params["on"]}),
+            "merge_request" => json!({"status": "queued", "position": 2}),
+            "merge_cancel" => json!({"status": "cancelled"}),
+            "merge_recover" => json!({
+                "status": "recovered",
+                "card_id": params["card_id"],
+                "action_id": params["action_id"],
+                "card_state": "done",
+            }),
+            other => panic!("unexpected method: {other}"),
+        });
+
+        set_project_switch(workdir, false).expect("switch online");
+        let queued = request_merge(workdir, "card-1").expect("merge request");
+        assert!(queued.contains('2'), "position should surface: {queued}");
+        cancel_merge(workdir, "card-1").expect("merge cancel");
+        recover_merge(workdir, "card-1", "act-1", Some("done")).expect("merge recover");
+
+        wait_for_requests(&seen, 4);
+        let requests = seen.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 4);
+
+        for request in &requests {
+            assert_eq!(request["type"], json!("plugin.query"));
+        }
+
+        assert_eq!(requests[0]["method"], json!("board/writeSwitch"));
+        assert_eq!(requests[0]["params"], json!({"on": false}));
+
+        assert_eq!(requests[1]["method"], json!("merge_request"));
+        assert_eq!(requests[1]["params"], json!({"card_id": "card-1"}));
+
+        assert_eq!(requests[2]["method"], json!("merge_cancel"));
+        assert_eq!(requests[2]["params"], json!({"card_id": "card-1"}));
+
+        assert_eq!(requests[3]["method"], json!("merge_recover"));
+        assert_eq!(
+            requests[3]["params"],
+            json!({"card_id": "card-1", "action_id": "act-1", "target_state": "done"})
+        );
+    }
+}
