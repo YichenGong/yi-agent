@@ -17,6 +17,7 @@ import { formatError } from "../lib/errorMessage";
 import { parseSyncPlan } from "../lib/syncPlan";
 import { parseTheme } from "../lib/theme";
 import { parseFontScale } from "../lib/fontScale";
+import { parseLanguage } from "../lib/language";
 import { dynamicIslandFromSettings } from "../lib/dynamicIsland";
 import { resolveTagNames } from "../lib/threadTags";
 import { onboardingStatus } from "../lib/onboarding";
@@ -408,6 +409,8 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           /** 字号档位：两个平台各一个键，客户端只认自己那个。 */
           font_scale_desktop?: unknown;
           font_scale_ios?: unknown;
+          /** 界面语言偏好：三态（auto / zh-CN / en），两端共用同一个键。 */
+          language?: unknown;
         };
         try {
           // 全局设置一律问本机槽位（CONTRACTS「Frontend slot semantics」）：
@@ -432,6 +435,14 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           const authoritative = parseTheme(settings.theme);
           prefs.confirmedThemeRef.current = authoritative;
           prefs.setTheme(authoritative);
+        }
+        // 语言：与主题同一处、同一守卫。`parseLanguage` 把缺省与非法值都归一成
+        // "auto"，所以这里不需要 `parseFontScale` 那种「null 即保持现值」的分支：
+        // 没设过语言就等于跟随系统，这正是默认语义。
+        if (!prefs.languageTouchedRef.current) {
+          const authoritative = parseLanguage(settings.language);
+          prefs.confirmedLanguageRef.current = authoritative;
+          prefs.setLanguage(authoritative);
         }
         // 字号：只认本平台那个键。`parseFontScale` 对未设置/非法值返回 `null`，
         // 此时**保持当前值**（首屏缓存或平台默认），不要把它抹成默认——

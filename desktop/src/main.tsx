@@ -2,6 +2,8 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { syncCacheScope } from "./lib/cacheScope";
+import { applyLanguage, readCachedLanguage } from "./lib/language";
+import { setActiveLocale } from "./lib/i18n";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
 import { AppCrashedScreen } from "./ui/AppCrashedScreen";
 import "./index.css";
@@ -10,6 +12,14 @@ import "./index.css";
 // 放进 App.tsx 的 render body（如 initialListCache 那行旁边）会导致每次重渲染
 // 都比对一遍并可能重写 localStorage，StrictMode 的双次渲染会放大这个问题。
 syncCacheScope();
+
+// 同一理由：首帧（以及首帧崩溃时的兜底页）就该是用户上次选的语言。`I18nProvider`
+// 挂载后还会再同步一次，但那是**渲染期**；在此之前 out of React 的代码（含
+// `AppCrashedScreen` 这类兜底页）读的是模块级 locale，不在这里先写就会先闪一帧
+// 中文。没有缓存时按「跟随系统」解析，与偏好默认值一致。
+// `setActiveLocale` 一并写模块级 locale——`applyLanguage` 只落 `<html lang>` 与缓存，
+// 而 React 之外（首帧兜底页、纯函数里的 `t()`）读的是模块级 locale。
+setActiveLocale(applyLanguage(readCachedLanguage() ?? "auto"));
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

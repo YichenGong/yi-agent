@@ -3,6 +3,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { zhCN } from "./zh-CN";
 import { en } from "./en";
+import { zhCommon } from "./messages/zh/common";
+import { zhSettingsGeneral } from "./messages/zh/settings-general";
+import { zhSettings } from "./messages/zh/settings";
+import { zhShell } from "./messages/zh/shell";
+import { zhCards } from "./messages/zh/cards";
+import { zhKanban } from "./messages/zh/kanban";
 import { I18nProvider, getActiveLocale, setActiveLocale, t, useI18n } from "./index";
 
 function Sample() {
@@ -39,6 +45,24 @@ describe("i18n", () => {
         `placeholder mismatch for ${key}`,
       ).toEqual(placeholders(zhCN[key]));
     }
+  });
+
+  /**
+   * 防止跨任务 key 冲突：聚合器用对象展开，同一 key 出现在两个领域模块时后者
+   * 静默覆盖前者——两边的文案都"存在"，但只有一个能渲染出来，而 key 对齐测试
+   * 看不出来。用「总数 == 各模块之和」把重复暴露成失败。
+   */
+  it("has no key defined in more than one domain module", () => {
+    const modules = [
+      zhCommon,
+      zhSettingsGeneral,
+      zhSettings,
+      zhShell,
+      zhCards,
+      zhKanban,
+    ];
+    const sum = modules.reduce<number>((n, m) => n + Object.keys(m).length, 0);
+    expect(Object.keys(zhCN).length).toBe(sum);
   });
 
   it("interpolates placeholders and switches locale via I18nProvider", () => {

@@ -335,3 +335,103 @@ describe("非活动槽位状态隔离", () => {
     expect(toppedUp.current.has("t-active")).toBe(true);
   });
 });
+
+/**
+ * 界面语言通知：另一台设备（或设置页自己）改了语言后，本端要跟随。
+ *
+ * 与主题的 `ui/settings/updated` 分开成一条独立通知：语言只经
+ * `ui/settings/write` 变更、没有文件 watcher，塞进主题那条会让它语义失真。
+ */
+describe("ui/language/updated", () => {
+  function languageHarness() {
+    const handlers = {
+      notification: null as null | ((n: unknown) => void),
+    };
+    const client = {
+      request: vi.fn().mockResolvedValue({}),
+      onNotification: (cb: (n: unknown) => void) => {
+        handlers.notification = cb;
+        return () => {};
+      },
+      onApproval: () => () => {},
+      onStatus: () => () => {},
+    };
+    const prefs = {
+      repairingRef: { current: false },
+      repairDismissedRef: { current: false },
+      languageTouchedRef: { current: false },
+      confirmedLanguageRef: { current: "auto" as const },
+      setLanguage: vi.fn(),
+      setTheme: vi.fn(),
+      setFontScale: vi.fn(),
+    };
+    const router = createNotificationRouter({
+      activeSlotRef: { current: LOCAL_SLOT },
+      sess: {
+        groupsRef: { current: [] },
+        pinnedRef: { current: [] },
+        currentIdRef: { current: "t1" },
+        refreshThreads: vi.fn(),
+      } as never,
+      prefs: prefs as never,
+      diff: {} as never,
+      proc: {} as never,
+      railStore: new SubagentRailStore(),
+      store: { applyNotification: () => false } as never,
+      subWindow: { current: {} } as never,
+      toppedUp: { current: new Set<string>() },
+      warm: { current: new Set<string>() },
+      setStatus: () => {},
+      setTagNames: () => {},
+      force: () => {},
+      markThreadRead: () => {},
+      schedulePersist: () => {},
+      selectThread: async () => "unknown" as const,
+      notifySyncActivity: () => {},
+      disposed: false,
+      scheduleReconnect: () => {},
+      acceptSideNotification: () => {},
+      trace: createSubagentTraceController(),
+      changeDetailTab: () => {},
+      setListSynced: () => {},
+    });
+    router(client as unknown as RpcClient, LOCAL_SLOT);
+    return { handlers, prefs };
+  }
+
+  it("follows a language pushed by another client", () => {
+    const { handlers, prefs } = languageHarness();
+
+    handlers.notification!({
+      method: "ui/language/updated",
+      params: { language: "en" },
+    });
+
+    expect(prefs.setLanguage).toHaveBeenCalledWith("en");
+    // 服务端推来的即权威值：记作回退基线，并标记已触碰，
+    // 免得仍在途的首屏 read 用旧值覆盖回去。
+    expect(prefs.confirmedLanguageRef.current).toBe("en");
+    expect(prefs.languageTouchedRef.current).toBe(true);
+  });
+
+  it("normalizes an unknown pushed value to follow-system", () => {
+    const { handlers, prefs } = languageHarness();
+
+    handlers.notification!({
+      method: "ui/language/updated",
+      params: { language: "klingon" },
+    });
+
+    expect(prefs.setLanguage).toHaveBeenCalledWith("auto");
+  });
+
+  it("does not touch theme state", () => {
+    // 两条通知各管一件事，串了就会让改语言顺带重置主题。
+    const { handlers, prefs } = languageHarness();
+    handlers.notification!({
+      method: "ui/language/updated",
+      params: { language: "en" },
+    });
+    expect(prefs.setTheme).not.toHaveBeenCalled();
+  });
+});

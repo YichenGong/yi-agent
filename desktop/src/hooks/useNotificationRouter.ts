@@ -13,6 +13,7 @@ import type { Notification } from "../lib/generated/Notification";
 import type { ApprovalRequest } from "../lib/protocol";
 import { isSideNotification } from "../lib/sideNotification";
 import { parseTheme } from "../lib/theme";
+import { parseLanguage } from "../lib/language";
 import { notifyModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { notifyRuntimeSettingsInvalidated } from "../lib/runtimeSettingsBus";
 import type { ReasoningCapabilities } from "../lib/models";
@@ -256,6 +257,15 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           const next = parseTheme(n.params.theme);
           prefs.confirmedThemeRef.current = next;
           prefs.setTheme(next);
+          return;
+        }
+        if (n.method === "ui/language/updated") {
+          // 另一台设备（或经 ws 的设置页）改了语言：跟随它。与主题那条同构——
+          // 标记已触碰，免得在途的首屏 read 用旧值覆盖；推来的即权威值，记作基线。
+          prefs.languageTouchedRef.current = true;
+          const next = parseLanguage(n.params.language);
+          prefs.confirmedLanguageRef.current = next;
+          prefs.setLanguage(next);
           return;
         }
         if (n.method === "model/capabilitiesChanged") {

@@ -24,6 +24,7 @@ import { useProcessState } from "./hooks/useProcessState";
 import { useSessionState } from "./hooks/useSessionState";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useSettingsState } from "./hooks/useSettingsState";
+import { I18nProvider } from "./lib/i18n";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { defaultRedeem } from "./pairing";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
@@ -6151,6 +6152,9 @@ export default function App() {
         onThemeChange={prefs.changeTheme}
         fontScale={prefs.fontScale}
         onFontScaleChange={prefs.changeFontScale}
+        // 界面语言（三态偏好）：`prefs` 负责落盘与回滚，这里只接线。
+        language={prefs.language}
+        onLanguageChange={prefs.changeLanguage}
         // 「特色功能」页的灵动岛开关。**手机端整节不传**：浮窗是桌面上的东西，
         // 手机上既看不到也拨不动（子组件同样按 isMobile 收成空状态，两处防呆）。
         dynamicIslandEnabled={isMobile ? undefined : islandEnabled === true}
@@ -6201,9 +6205,13 @@ export default function App() {
   // hook（环境切换器的订阅、`switchSlot`）就写在这块之前，若让早退先返回，两次
   // 渲染经历的 hook 数不同，React 会报 "Rendered more hooks than during the
   // previous render"。所以早退改成在外层壳里挑视图：`shell`.
-  if (needsPairing(isIos()) || prefs.repairing) {
-    return shell;
-  }
-  return body;
+  // 整棵树包在 `I18nProvider` 里：配对页、重配页与主界面都要说对语言。
+  // Provider 只吃三态偏好、自己做解析与 `<html lang>` 同步，App 不再关心二态。
+  // 包裹放在最后统一挑视图处，而不是分别包两层——早退分支就不再需要各写一遍。
+  return (
+    <I18nProvider language={prefs.language}>
+      {needsPairing(isIos()) || prefs.repairing ? shell : body}
+    </I18nProvider>
+  );
 }
 

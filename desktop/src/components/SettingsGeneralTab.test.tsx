@@ -1,10 +1,14 @@
 /** @vitest-environment jsdom */
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { SettingsGeneralTab } from "./SettingsGeneralTab";
+import { I18nProvider, setActiveLocale } from "../lib/i18n";
 
 afterEach(() => {
   cleanup();
+  // Provider 会把模块级 locale 同步成界面语言，跨用例泄漏会让后续断言串语言。
+  setActiveLocale("zh-CN");
+  document.documentElement.lang = "";
 });
 
 /**
@@ -115,5 +119,111 @@ describe("SettingsGeneralTab font size", () => {
     // 只读 / 老宿主没有这个接缝：不渲染一个拨不动的控件。
     render(<SettingsGeneralTab {...base} />);
     expect(screen.queryByRole("button", { name: "大" })).toBeNull();
+  });
+});
+
+/**
+ * 语言：三态偏好（跟随系统 / 简体中文 / English），与主题、字号同一套分段按钮。
+ *
+ * 原生语言名（简体中文 / English）在两种界面语言下都保持原生写法——用户在自己
+ * 读不懂的界面里也要能认出母语选项。只有「跟随系统」这一项随界面语言翻译。
+ */
+describe("SettingsGeneralTab language", () => {
+  const base = {
+    theme: "dark" as const,
+    onThemeChange: () => {},
+  };
+  /**
+   * 页面上有两组「跟随系统」（主题与语言各一组），按文字查会撞车——这正是
+   * 分节标记的用处：语言用例只在自己那一节里找按钮。
+   */
+  const languageSection = () => {
+    const el = document.querySelector<HTMLElement>('[data-settings-section="language"]');
+    if (el === null) throw new Error("language section not rendered");
+    return within(el);
+  };
+
+  it("renders the three choices and marks the active preference", () => {
+    render(
+      <SettingsGeneralTab
+        {...base}
+        language="zh-CN"
+        onLanguageChange={() => {}}
+      />,
+    );
+    const section = languageSection();
+    expect(section.getByText("语言")).toBeTruthy();
+    for (const [label, pressed] of [
+      ["跟随系统", "false"],
+      ["简体中文", "true"],
+      ["English", "false"],
+    ]) {
+      expect(
+        section.getByRole("button", { name: label }).getAttribute("aria-pressed"),
+      ).toBe(pressed);
+    }
+  });
+
+  it("reports the chosen language", () => {
+    const onLanguageChange = vi.fn();
+    render(
+      <SettingsGeneralTab
+        {...base}
+        language="auto"
+        onLanguageChange={onLanguageChange}
+      />,
+    );
+    fireEvent.click(languageSection().getByRole("button", { name: "English" }));
+    expect(onLanguageChange).toHaveBeenCalledWith("en");
+    fireEvent.click(languageSection().getByRole("button", { name: "简体中文" }));
+    expect(onLanguageChange).toHaveBeenCalledWith("zh-CN");
+  });
+
+  it("explains that the system option follows the OS language", () => {
+    render(
+      <SettingsGeneralTab {...base} language="auto" onLanguageChange={() => {}} />,
+    );
+    expect(languageSection().getByText(/根据操作系统语言/)).toBeTruthy();
+  });
+
+  it("hides the language section when the host does not offer it", () => {
+    render(<SettingsGeneralTab {...base} />);
+    expect(screen.queryByText("语言")).toBeNull();
+    expect(
+      document.querySelector('[data-settings-section="language"]'),
+    ).toBeNull();
+  });
+
+  it("renders the whole tab in English under an English provider", () => {
+    render(
+      <I18nProvider language="en">
+        <SettingsGeneralTab
+          theme="auto"
+          onThemeChange={() => {}}
+          fontScale="standard"
+          onFontScaleChange={() => {}}
+          language="en"
+          onLanguageChange={() => {}}
+        />
+      </I18nProvider>,
+    );
+    const heading = (text: string) =>
+      screen.getAllByText(text).length > 0;
+
+    expect(heading("Theme")).toBe(true);
+    expect(heading("System")).toBe(true);
+    expect(heading("Dark")).toBe(true);
+    expect(heading("Light")).toBe(true);
+    expect(heading("Font Size")).toBe(true);
+    expect(heading("Small")).toBe(true);
+    expect(heading("Standard")).toBe(true);
+    expect(heading("Large")).toBe(true);
+    expect(heading("Language")).toBe(true);
+    // 原生语言名不随界面语言变化。
+    expect(screen.getByRole("button", { name: "简体中文" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "English" })).toBeTruthy();
+    // 中文文案必须一个不剩。
+    expect(screen.queryByText("主题")).toBeNull();
+    expect(screen.queryByText("字体大小")).toBeNull();
   });
 });
