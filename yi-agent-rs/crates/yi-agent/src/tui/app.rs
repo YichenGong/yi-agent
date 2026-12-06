@@ -38,8 +38,11 @@ use super::slash::{
     parse_mcp_args, render_mcp_status,
 };
 use super::state::RunningTaskRegistry;
-use super::statusbar::{SideStatusLabel, StatusBarState, render_statusbar_with_side};
-use super::subagent_tree::task_state_presentation;
+use super::statusbar::{SideStatusLabel, StatusBarState, render_statusbar_with_side_activity};
+use super::subagent_tree::{
+    TreeNodeSource, build_subagent_tree, format_role_badge, format_tokens_compact, short_task_id,
+    task_state_presentation, tree_prefix,
+};
 use super::theme::TuiTheme;
 use super::trace::{
     CancelPreviewInfo, SubagentListItem, SubagentListState, SubagentUsage, TraceAction,
@@ -1994,7 +1997,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
             }
 
             // Status bar.
-            let statusbar_line = render_statusbar_with_side(
+            let statusbar_line = render_statusbar_with_side_activity(
                 &session_ui.statusbar_state,
                 &loop_bk.task_registry,
                 active_process_count,
@@ -2003,6 +2006,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                 chunks[2].width,
                 theme,
                 side_label.as_ref(),
+                popup_stack.subagent_children.activity(),
             );
             f.render_widget(statusbar_line, chunks[2]);
 
@@ -2413,6 +2417,30 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
 
 /// Top-level runtime popup: a Bash-tasks tab and a managed-processes tab,
 /// switched with Tab. Wraps the per-tab popup state machines.
+/// Pick the tab Ctrl+P lands on, given what is actually running.
+///
+/// Bash work outranks managed processes, which outrank subagents: the first
+/// tab with a live count wins, and an empty board still opens Bash so Ctrl+P is
+/// never a no-op. Subagents only take the landing when they are the *only*
+/// thing running (e.g. the root is waiting on its children and nothing else is
+/// in flight). This pins `(0,0,2) -> Agents`, `(1,0,2) -> BashTasks`,
+/// `(0,1,2) -> Processes`, and the all-empty case to BashTasks.
+fn choose_initial_runtime_tab(
+    bash_count: usize,
+    process_count: usize,
+    subagent_count: usize,
+) -> RuntimeTab {
+    if bash_count > 0 {
+        RuntimeTab::BashTasks
+    } else if process_count > 0 {
+        RuntimeTab::Processes
+    } else if subagent_count > 0 {
+        RuntimeTab::Agents
+    } else {
+        RuntimeTab::BashTasks
+    }
+}
+
 #[derive(Debug)]
 enum RuntimePopup {
     None,
@@ -4573,7 +4601,22 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
         if let Ok(socket) = crate::runtime_socket_for(workdir) {
             popup_stack.subagent_children = subagent_children_at(&socket);
         }
-        popup_stack.runtime_popup = RuntimePopup::Bash(BashPopup::List(ListPopup::new(ids)));
+        let process_count = loop_bk
+            .process_snapshots
+            .iter()
+            .filter(|snapshot| is_active_managed_process(&snapshot.status))
+            .count();
+        let subagent_count = popup_stack.subagent_children.activity().total();
+        let target = choose_initial_runtime_tab(ids.len(), process_count, subagent_count);
+        popup_stack.runtime_popup = match target {
+            RuntimeTab::BashTasks => RuntimePopup::Bash(BashPopup::List(ListPopup::new(ids))),
+            RuntimeTab::Processes => {
+                RuntimePopup::Processes(ProcessPopup::List(ProcessListPopup::new()))
+            }
+            RuntimeTab::Agents => RuntimePopup::Agents(Box::new(AgentsPopup::new(
+                popup_stack.subagent_children.clone(),
+            ))),
+        };
         return true;
     }
     // Route keys to the runtime popup when active.
@@ -7276,6 +7319,33 @@ fn subagent_children_at(socket: &std::path::Path) -> SubagentListState {
     SubagentListState::with_root(items, Some(root.task_id))
 }
 
+/// The subset of a task summary the tree builder reads.
+///
+/// `IpcTaskSummary` is a foreign type but `TreeNodeSource` is local, so the impl
+/// is allowed here. It lets `/agents` render the same `├─`/`└─` tree the popup
+/// list uses, from the daemon's flat snapshot.
+impl TreeNodeSource for yi_agent_store::ipc::IpcTaskSummary {
+    fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    fn parent_task_id(&self) -> Option<&str> {
+        self.parent_task_id.as_deref()
+    }
+
+    fn state(&self) -> &str {
+        &self.state
+    }
+}
+
+/// `/agents` output: a `├─`/`└─`-indented tree instead of the old flat list.
+///
+/// The daemon returns a flat snapshot with `parent_task_id` links; the shared
+/// tree builder turns it into the same hierarchical rows the Ctrl+P list draws.
+/// When `excluded_task_id` is set (the current-session view) that task is the
+/// implicit root and its children are the depth-0 rows; otherwise every
+/// `is_root` task becomes a depth-0 row marked `**root**`, so `/agents --all`
+/// reads as one forest grouped by root.
 fn format_agents_summary(
     title: &str,
     tasks: Vec<yi_agent_store::ipc::IpcTaskSummary>,
@@ -7290,12 +7360,42 @@ fn format_agents_summary(
         return format!("**{title}**\n\n{empty_label}");
     }
     let mut output = format!("**{title} ({})**", tasks.len());
-    for task in tasks {
-        let root_label = if task.is_root { " **root**" } else { "" };
-        output.push_str(&format!(
-            "\n- `{}`: {}{}",
-            task.task_id, task.state, root_label
-        ));
+    // The current-session view roots at the excluded task; `--all` roots at the
+    // forest's own root tasks. Either way the builder yields the display order.
+    let nodes = build_subagent_tree(
+        &tasks,
+        excluded_task_id,
+        &std::collections::HashSet::new(),
+        false,
+    );
+    for node in nodes {
+        let task = &tasks[node.item_index];
+        let presentation = task_state_presentation(&task.state);
+        let prefix = tree_prefix(node.depth, node.is_last_sibling, &node.ancestor_guides);
+        let role = format_role_badge(task.subagent_role)
+            .map(|badge| format!("[{badge}] "))
+            .unwrap_or_default();
+        let label = task
+            .objective
+            .clone()
+            .unwrap_or_else(|| short_task_id(&task.task_id).to_string());
+
+        let mut line = format!("{prefix}{} {role}{label}", presentation.icon);
+        let total = task
+            .usage
+            .input_tokens
+            .saturating_add(task.usage.output_tokens);
+        if total > 0 {
+            line.push_str(&format!("  {}", format_tokens_compact(total)));
+        }
+        if let Some(step) = &task.last_step {
+            line.push_str(&format!(" · {step}"));
+        }
+        if task.is_root && excluded_task_id.is_none() {
+            line.push_str(" **root**");
+        }
+        output.push('\n');
+        output.push_str(&line);
     }
     output
 }
@@ -8013,9 +8113,12 @@ mod tests {
         let summary = daemon_agents_summary_at(daemon.socket_path(), Some("--all")).unwrap();
 
         assert!(summary.starts_with("**All agents (1)**"));
-        assert!(summary.contains(&format!("- `{task}`: queued")));
-        assert!(summary.contains(&task.to_string()));
-        assert!(summary.contains("queued"));
+        // A root with no objective shows its short id, the queued icon, and the
+        // `--all` root marker; the old flat `id: state` form is gone.
+        assert!(summary.contains(short_task_id(&task.to_string())));
+        assert!(summary.contains('○'));
+        assert!(summary.contains("**root**"));
+        assert!(!summary.contains(": queued"));
     }
 
     #[test]
@@ -8060,7 +8163,10 @@ mod tests {
 
         assert!(!summary.contains("root"));
         assert!(summary.contains("Current session (1)"));
-        assert!(summary.contains("`child`: running"));
+        assert!(summary.contains("child"));
+        // A running child renders with the running icon, not a flat `id: state`.
+        assert!(summary.contains("●"));
+        assert!(!summary.contains(": running"));
     }
 
     #[test]
@@ -8086,7 +8192,120 @@ mod tests {
             "暂无任务",
         );
 
-        assert!(summary.contains("`root`: running **root**"));
+        // `--all` roots at the forest's root tasks; the row keeps the marker.
+        assert!(summary.contains("root"));
+        assert!(summary.contains("**root**"));
+    }
+
+    #[test]
+    fn format_agents_summary_renders_tree_hierarchy() {
+        use yi_agent_core::subagent::SubagentRole;
+
+        let summary = format_agents_summary(
+            "All agents",
+            vec![
+                yi_agent_store::ipc::IpcTaskSummary {
+                    task_id: "aaaaaaaa-root".into(),
+                    state: "running".into(),
+                    is_root: true,
+                    parent_task_id: None,
+                    thread_id: None,
+                    usage: Default::default(),
+                    role: "session_container".to_string(),
+                    container_activity: "open".to_string(),
+                    historical_execution_state: None,
+                    objective: Some("root goal".into()),
+                    last_step: None,
+                    subagent_role: None,
+                    model: None,
+                },
+                yi_agent_store::ipc::IpcTaskSummary {
+                    task_id: "bbbbbbbb-child".into(),
+                    state: "running".into(),
+                    is_root: false,
+                    parent_task_id: Some("aaaaaaaa-root".into()),
+                    thread_id: None,
+                    usage: yi_agent_store::ipc::IpcTaskUsage {
+                        input_tokens: 2_400,
+                        output_tokens: 600,
+                        cache_read_tokens: 0,
+                    },
+                    role: "execution".to_string(),
+                    container_activity: "unknown".to_string(),
+                    historical_execution_state: None,
+                    objective: Some("explore the parser".into()),
+                    last_step: Some("reading grammar.rs".into()),
+                    subagent_role: Some(SubagentRole::Explore),
+                    model: None,
+                },
+                yi_agent_store::ipc::IpcTaskSummary {
+                    task_id: "cccccccc-grandchild".into(),
+                    state: "queued".into(),
+                    is_root: false,
+                    parent_task_id: Some("bbbbbbbb-child".into()),
+                    thread_id: None,
+                    usage: Default::default(),
+                    role: "execution".to_string(),
+                    container_activity: "unknown".to_string(),
+                    historical_execution_state: None,
+                    objective: Some("draft the tests".into()),
+                    last_step: None,
+                    subagent_role: Some(SubagentRole::Coding),
+                    model: None,
+                },
+            ],
+            None,
+            "暂无任务",
+        );
+
+        // The parent line is a depth-0 row with its objective and tokens.
+        assert!(
+            summary.contains("[Explore] explore the parser"),
+            "{summary}"
+        );
+        assert!(summary.contains("3k"), "token count missing: {summary}");
+        assert!(summary.contains("reading grammar.rs"), "{summary}");
+
+        // The grandchild sits under the parent on a `├─`/`└─` branch row.
+        let grandchild_line = summary
+            .lines()
+            .find(|line| line.contains("draft the tests"))
+            .unwrap_or_else(|| panic!("grandchild row missing: {summary}"));
+        assert!(
+            grandchild_line.contains("├─") || grandchild_line.contains("└─"),
+            "grandchild row not tree-indented: {grandchild_line}"
+        );
+        // Depth 2: one guide column for the parent, then `└─` (only child).
+        assert!(
+            grandchild_line.starts_with("  └─"),
+            "unexpected depth-2 prefix: {grandchild_line:?}"
+        );
+        assert!(grandchild_line.contains("[Coding]"), "{grandchild_line}");
+    }
+
+    #[test]
+    fn ctrl_p_lands_on_agents_tab_when_only_subagents_exist() {
+        // Pins the three brief cases plus the empty default.
+        assert_eq!(
+            choose_initial_runtime_tab(0, 0, 2),
+            RuntimeTab::Agents,
+            "only subagents running -> Agents"
+        );
+        assert_eq!(
+            choose_initial_runtime_tab(1, 0, 2),
+            RuntimeTab::BashTasks,
+            "any bash task outranks subagents"
+        );
+        assert_eq!(
+            choose_initial_runtime_tab(0, 1, 2),
+            RuntimeTab::Processes,
+            "managed processes outrank subagents"
+        );
+        assert_eq!(
+            choose_initial_runtime_tab(0, 0, 0),
+            RuntimeTab::BashTasks,
+            "empty board still opens Bash"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::tui::state::{RunningTaskRegistry, TaskStatus};
+use crate::tui::subagent_tree::SubagentActivitySummary;
 use crate::tui::theme::TuiTheme;
 
 /// State for the status bar. Tick at ~30hz for smooth interpolation + spinner.
@@ -314,6 +315,37 @@ pub fn render_statusbar_with_side<'a>(
     theme: TuiTheme,
     side: Option<&SideStatusLabel>,
 ) -> Line<'a> {
+    render_statusbar_with_side_activity(
+        state,
+        tasks,
+        active_process_count,
+        trimmed_history,
+        model,
+        width,
+        theme,
+        side,
+        SubagentActivitySummary::default(),
+    )
+}
+
+/// 带旁支标识与子 agent 活跃计数的状态栏。
+///
+/// 子 agent 段直接承接 spec §3.6：有活跃子/孙任务时在运行态之后显示
+/// `● 子agent N`（有孙任务时 `● 子agent N(含M孙)`），全为 0 时整段隐藏。
+/// N 是**子 + 孙**的总数（`total()`），与「含 M 孙」里的 M 是子集关系。
+/// 该段骑在同一套宽度预算上，并排在费用/模型段之前，窄屏先让位的是后者。
+#[allow(clippy::too_many_arguments)]
+pub fn render_statusbar_with_side_activity<'a>(
+    state: &'a StatusBarState,
+    tasks: &'a RunningTaskRegistry,
+    active_process_count: usize,
+    trimmed_history: usize,
+    model: &'a str,
+    width: u16,
+    theme: TuiTheme,
+    side: Option<&SideStatusLabel>,
+    subagent_activity: SubagentActivitySummary,
+) -> Line<'a> {
     let mut spans: Vec<Span<'a>> = Vec::new();
     // The status row is exactly one terminal row tall, so the assembled line
     // must never exceed `width`; an over-wide line is right-clipped by ratatui
@@ -351,6 +383,21 @@ pub fn render_statusbar_with_side<'a>(
         push(&mut spans, dot, &mut used);
         push(&mut spans, Span::raw(label), &mut used);
         push(&mut spans, Span::raw("  "), &mut used);
+    }
+
+    if subagent_activity.total() > 0 {
+        let dot = Span::styled("●", Style::new().fg(theme.accent));
+        let total = subagent_activity.total();
+        let label = if subagent_activity.active_grandchildren > 0 {
+            format!(
+                " 子agent {total}(含{}孙)  ",
+                subagent_activity.active_grandchildren
+            )
+        } else {
+            format!(" 子agent {total}  ")
+        };
+        push(&mut spans, dot, &mut used);
+        push(&mut spans, Span::raw(label), &mut used);
     }
 
     if active_process_count > 0 {
@@ -434,6 +481,67 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>()
+    }
+
+    #[test]
+    fn statusbar_shows_active_subagent_and_grandchild_count() {
+        let state = StatusBarState::default();
+        let tasks = RunningTaskRegistry::new();
+
+        // Children only: `● 子agent 2`, no grandchild suffix.
+        let two_children = render_statusbar_with_side_activity(
+            &state,
+            &tasks,
+            0,
+            0,
+            "test-model",
+            120,
+            TuiTheme::DARK,
+            None,
+            SubagentActivitySummary {
+                active_children: 2,
+                active_grandchildren: 0,
+            },
+        );
+        let text = line_text(&two_children);
+        assert!(text.contains("● 子agent 2"), "实际: {text}");
+        assert!(!text.contains("孙"), "无孙任务时不应出现「孙」: {text}");
+
+        // One child + two grandchildren: total 3, notes the 2 grandchildren.
+        let with_grandchildren = render_statusbar_with_side_activity(
+            &state,
+            &tasks,
+            0,
+            0,
+            "test-model",
+            120,
+            TuiTheme::DARK,
+            None,
+            SubagentActivitySummary {
+                active_children: 1,
+                active_grandchildren: 2,
+            },
+        );
+        let text = line_text(&with_grandchildren);
+        assert!(text.contains("● 子agent 3(含2孙)"), "实际: {text}");
+
+        // Nothing active: the whole segment disappears.
+        let idle = render_statusbar_with_side_activity(
+            &state,
+            &tasks,
+            0,
+            0,
+            "test-model",
+            120,
+            TuiTheme::DARK,
+            None,
+            SubagentActivitySummary::default(),
+        );
+        let text = line_text(&idle);
+        assert!(
+            !text.contains("子agent"),
+            "空闲时不应出现子 agent 段: {text}"
+        );
     }
 
     #[test]
