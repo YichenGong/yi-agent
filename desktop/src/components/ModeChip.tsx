@@ -7,10 +7,17 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import type { ThreadMode } from "../lib/threadPermissionMode";
+import { useI18n, type TranslateFn } from "../lib/i18n";
 import { Modal } from "../ui/Modal";
 import { Popover } from "../ui/Popover";
 
-const LABEL: Record<ThreadMode, string> = { normal: "Normal", yolo: "YOLO" };
+/**
+ * 模式名在两种语言下都是英文（`Normal` / `YOLO`）：它是产品里的既有权宜名，
+ * 也是权限模式的协议词汇，翻译只会让用户对不上文档与既有测试。
+ */
+function modeLabel(mode: ThreadMode, t: TranslateFn): string {
+  return mode === "yolo" ? t("ui.mode.yolo") : t("ui.mode.normal");
+}
 const OPTIONS = ["normal", "yolo"] as const;
 
 /** Per-thread permission-mode chip. Selecting YOLO asks for confirmation first;
@@ -24,6 +31,7 @@ export function ModeChip({
   onChange: (mode: ThreadMode) => void;
   disabled?: boolean;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const headingId = useId();
@@ -53,7 +61,7 @@ export function ModeChip({
 
   const isYolo = mode === "yolo";
   // An unknown mode (no thread / failed lookup) must not masquerade as "Normal".
-  const label = mode === null ? "Mode" : LABEL[mode];
+  const label = mode === null ? t("ui.mode.unknown") : modeLabel(mode, t);
 
   const choose = (next: ThreadMode) => {
     if (next === mode) {
@@ -100,7 +108,9 @@ export function ModeChip({
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`Permission mode: ${mode === null ? "unknown" : LABEL[mode]}`}
+        aria-label={t("ui.mode.aria", {
+          mode: mode === null ? t("ui.mode.unknownValue") : modeLabel(mode, t),
+        })}
         disabled={disabled}
         onClick={() => {
           if (!confirming) setOpen((v) => !v);
@@ -134,7 +144,7 @@ export function ModeChip({
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
             >
               <span className="w-3 text-fg-muted">{m === mode ? "✓" : ""}</span>
-              {LABEL[m]}
+              {modeLabel(m, t)}
             </button>
           ))}
         </div>
@@ -148,12 +158,12 @@ export function ModeChip({
         labelledBy={headingId}
       >
         <h2 id={headingId} className="mb-2 text-sm font-semibold text-fg">
-          Enable YOLO mode?
+          {t("ui.mode.confirmTitle")}
         </h2>
         <ul className="mb-4 list-disc space-y-1 pl-5 text-xs text-fg-muted">
-          <li>Skips tool-approval prompts.</li>
-          <li>Relaxes the OS sandbox to full access.</li>
-          <li>Blacklisted commands are still hard-denied.</li>
+          <li>{t("ui.mode.confirmSkip")}</li>
+          <li>{t("ui.mode.confirmSandbox")}</li>
+          <li>{t("ui.mode.confirmBlacklist")}</li>
         </ul>
         <div className="flex justify-end gap-2">
           <button
@@ -162,7 +172,7 @@ export function ModeChip({
             onClick={close}
             className="rounded-md border border-line-strong px-3 py-1.5 text-sm text-fg hover:bg-raised"
           >
-            Cancel
+            {t("ui.mode.cancel")}
           </button>
           <button
             type="button"
@@ -172,7 +182,7 @@ export function ModeChip({
             }}
             className="rounded-md bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-500"
           >
-            Confirm YOLO
+            {t("ui.mode.confirm")}
           </button>
         </div>
       </Modal>

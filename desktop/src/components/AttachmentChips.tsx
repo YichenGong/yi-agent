@@ -1,3 +1,4 @@
+import { useI18n } from "../lib/i18n";
 import { AttachmentThumb } from "./AttachmentThumb";
 import { fileNameOf } from "../lib/attachmentLimits";
 import type { PendingAttachment } from "../lib/attachmentLimits";
@@ -52,6 +53,7 @@ export function AttachmentChips({
    */
   pending?: boolean;
 }) {
+  const { t } = useI18n();
   if (attachments.length === 0) return null;
   return (
     <div className="flex flex-wrap gap-1 px-2 pt-2" data-testid="attachment-chips">
@@ -83,7 +85,7 @@ export function AttachmentChips({
             <button
               type="button"
               // 逐附件定位：多个 chip 时必须说清移除的是哪一个。
-              aria-label={`移除 ${label}`}
+              aria-label={t("input.removeAttachment", { name: label })}
               className="text-fg-subtle hover:text-red-400"
               onClick={() => onRemove(a.path)}
             >

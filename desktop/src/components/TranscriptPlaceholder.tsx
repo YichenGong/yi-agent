@@ -7,6 +7,8 @@
  *
  * 只做展示：不读 store、不发 RPC、不持有状态。重试由宿主注入。
  */
+import { useI18n } from "../lib/i18n";
+
 export type PlaceholderKind = "loading" | "failed" | "crashed";
 
 const SKELETON_WIDTHS = ["88%", "64%", "78%", "42%"];
@@ -22,6 +24,7 @@ export function TranscriptPlaceholder({
   /** 重试回调。不传则不渲染按钮（`crashed` 的复位由宿主负责）。 */
   onRetry?: () => void;
 }) {
+  const { t } = useI18n();
   if (kind === "loading") {
     return (
       <div
@@ -29,7 +32,7 @@ export function TranscriptPlaceholder({
         className="flex flex-col gap-3 px-1 py-3"
         aria-live="polite"
       >
-        <span className="sr-only">正在加载会话内容</span>
+        <span className="sr-only">{t("chat.loadingMessages")}</span>
         <div data-testid="sync-skeleton" aria-hidden="true" className="flex flex-col gap-3">
           {SKELETON_WIDTHS.map((width, i) => (
             <div
@@ -50,7 +53,7 @@ export function TranscriptPlaceholder({
       className="flex flex-col items-center gap-3 px-4 py-10 text-center"
     >
       <div className="text-sm font-medium text-fg">
-        {crashed ? "这段内容渲染失败" : "内容加载失败"}
+        {crashed ? t("chat.state.renderFailed") : t("chat.state.loadFailed")}
       </div>
       {reason ? (
         <p className="max-w-sm break-words text-xs text-fg-muted">{reason}</p>
@@ -61,12 +64,12 @@ export function TranscriptPlaceholder({
           onClick={onRetry}
           className="rounded-md border border-line-strong px-4 py-2 text-sm hover:bg-raised"
         >
-          重试
+          {t("chat.retry")}
         </button>
       ) : null}
       {crashed ? (
         <p className="max-w-sm text-xs text-fg-subtle">
-          侧栏和输入框还可以用：可以切到其它会话，或重新连接。
+          {t("chat.state.retryHint")}
         </p>
       ) : null}
     </div>

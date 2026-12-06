@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useI18n } from "../lib/i18n";
 
 export type SearchBarProps = {
   /** 当前输入（受控）。 */
@@ -29,6 +30,7 @@ export function SearchBar({
   onPrev,
   onClose,
 }: SearchBarProps) {
+  const { t } = useI18n();
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -43,16 +45,16 @@ export function SearchBar({
   return (
     <div
       role="search"
-      aria-label="会话内搜索"
+      aria-label={t("search.aria")}
       className="absolute right-3 top-3 z-20 flex items-center gap-2 rounded-md border border-line-strong bg-panel px-2 py-1 shadow-lg"
     >
       <input
         ref={inputRef}
         type="search"
         role="searchbox"
-        aria-label="查找文本"
+        aria-label={t("search.inputAria")}
         value={value}
-        placeholder="在会话中查找"
+        placeholder={t("search.placeholder")}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
           if (e.key !== "Enter") return;
@@ -68,11 +70,11 @@ export function SearchBar({
         aria-live="polite"
         className={hasHits ? "shrink-0 text-xs text-fg-muted" : "shrink-0 text-xs text-amber-400"}
       >
-        {hasHits ? `${active + 1}/${total}` : value.trim() === "" ? "" : "无结果"}
+        {hasHits ? `${active + 1}/${total}` : value.trim() === "" ? "" : t("search.noResults")}
       </span>
       <button
         type="button"
-        aria-label="上一个"
+        aria-label={t("search.prev")}
         disabled={!hasHits}
         onClick={onPrev}
         className="rounded px-1 text-fg-muted hover:text-fg disabled:opacity-40"
@@ -81,7 +83,7 @@ export function SearchBar({
       </button>
       <button
         type="button"
-        aria-label="下一个"
+        aria-label={t("search.next")}
         disabled={!hasHits}
         onClick={onNext}
         className="rounded px-1 text-fg-muted hover:text-fg disabled:opacity-40"
@@ -90,7 +92,7 @@ export function SearchBar({
       </button>
       <button
         type="button"
-        aria-label="关闭查找"
+        aria-label={t("search.close")}
         onClick={onClose}
         className="rounded px-1 text-fg-muted hover:text-fg"
       >
