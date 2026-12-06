@@ -10,11 +10,6 @@
 //! 只读约束：`fetch_board` 绝不创建 `.yi-agent/` 目录、绝不写
 //! `preferences.json`；只有用户显式切换开关时才由 `set_project_switch` 落盘。
 
-// 后续任务（弹窗状态机、斜杠命令、事件循环接线）才会消费这里的每一项；
-// 在那之前它们对 dead-code 检查而言都是「未使用」。与 `tui/queued.rs` /
-// `process_popup.rs` 里同类的「待接线」标注一致。
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

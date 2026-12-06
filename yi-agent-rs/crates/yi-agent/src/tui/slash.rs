@@ -677,15 +677,12 @@ pub fn parse_daemon_args(args: &str) -> Result<DaemonAction, String> {
 }
 
 /// Usage line shared by `/kanban` parse errors.
-// TODO(task-4): remove the allow once the app dispatch consumes these.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const KANBAN_USAGE: &str = "用法: /kanban [list [--all]|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]";
 
 /// A parsed `/kanban` action.
 ///
 /// Pure data: the merge variants only carry ids. Performing the socket call is
 /// the caller's job (the TUI event loop), so this parser stays free of I/O.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KanbanSlashAction {
     /// `/kanban` with no arguments: open the runtime popup on the Kanban tab.
@@ -710,7 +707,6 @@ pub enum KanbanSlashAction {
 ///
 /// Pure: no socket, no filesystem. `/kanban list` renders from an
 /// already-fetched snapshot via [`render_kanban_list_summary`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_kanban_args(args: &str) -> Result<KanbanSlashAction, String> {
     match args.split_whitespace().collect::<Vec<_>>().as_slice() {
         [] => Ok(KanbanSlashAction::OpenPopup),
@@ -747,7 +743,6 @@ pub fn parse_kanban_args(args: &str) -> Result<KanbanSlashAction, String> {
 /// caller already fetched, so no I/O happens here.
 ///
 /// Markdown-friendly so `HistoryCell::Markdown` renders it as a list.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_kanban_list_summary(snapshot: &KanbanBoardSnapshot, show_all: bool) -> String {
     let (mode_label, mode_note) = match &snapshot.mode {
         BoardMode::Online => ("[在线]", None),

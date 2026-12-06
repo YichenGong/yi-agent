@@ -4,11 +4,6 @@
 //! [`KanbanAction`]，由事件循环（Task 4）去执行。渲染只读快照，不碰 socket、
 //! 不碰文件系统，因此可以用 `TestBackend` 完全离线验证。
 
-// Task 4 的事件循环接线之前，这里的每一项在非测试构建中都还没有调用点。
-// `yi-agent` 是 binary crate，`pub` 并不能让 rustc 认为它们「可达」，所以需要
-// 与 `tui/kanban_client.rs` 相同的模块级标注。
-#![allow(dead_code)]
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -75,6 +70,7 @@ pub(crate) enum PendingConfirm {
 }
 
 /// 看板弹窗的全部内存状态。
+#[derive(Debug)]
 pub struct KanbanPopup {
     snapshot: Option<KanbanBoardSnapshot>,
     loading: bool,
