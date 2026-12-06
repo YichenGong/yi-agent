@@ -2349,6 +2349,12 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                     wizard.insert_paste(&text);
                     continue;
                 }
+                // Typing a message into an open subagent detail owns the paste:
+                // it must land in the detail's compose field, never the main
+                // prompt, or the user's bytes would leak into the wrong view.
+                if popup_stack.runtime_popup.route_agents_compose_paste(&text) {
+                    continue;
+                }
                 if popup_stack.model_picker.is_some() {
                     // 选择器没有编辑器；粘贴不能在取消后变成待发送的聊天草稿。
                     continue;
@@ -2515,6 +2521,23 @@ impl AgentsPopup {
 impl RuntimePopup {
     fn is_none(&self) -> bool {
         matches!(self, Self::None)
+    }
+
+    /// Route a paste into an open subagent detail's compose field when the user
+    /// is composing a message there. Returns `true` when the paste was consumed
+    /// (so it must not also land in the main prompt), `false` otherwise.
+    fn route_agents_compose_paste(&mut self, text: &str) -> bool {
+        let RuntimePopup::Agents(agents) = self else {
+            return false;
+        };
+        if !agents.composing {
+            return false;
+        }
+        let Some(detail) = agents.detail.as_mut() else {
+            return false;
+        };
+        detail.input_push_str(text);
+        true
     }
 
     fn blocks_text_input(&self) -> bool {
@@ -2934,11 +2957,18 @@ fn handle_runtime_popup_key(
             _ => {}
         },
         RuntimePopup::Agents(agents) => {
+            // Tab must not switch tabs while the user is typing a message or
+            // confirming a cancel: a stray Tab there would silently move them
+            // to another tab and lose the pending intervention. Swallow it
+            // rather than risk the switch.
             if key.code == KeyCode::Tab {
+                if agents.composing || agents.cancel_preview.is_some() {
+                    return None;
+                }
                 switch_runtime_tab(runtime_popup, task_registry, children);
                 return None;
             }
-            if handle_agents_key(key, agents, children, detail_width) {
+            if handle_agents_key(key, agents, children, detail_width, detail_height) {
                 *runtime_popup = RuntimePopup::None;
             }
         }
@@ -2973,6 +3003,7 @@ fn handle_agents_key(
     agents: &mut AgentsPopup,
     children: &SubagentListState,
     detail_width: u16,
+    detail_height: u16,
 ) -> bool {
     if let Some(detail) = &mut agents.detail {
         // A pending cancel confirmation takes every key, so a stray `m` cannot
@@ -3065,22 +3096,74 @@ fn handle_agents_key(
             KeyCode::Enter => {
                 let task_id = detail.task_id().to_string();
                 let targets = super::trace::drill_targets(children, &task_id);
-                if let Some(target) = targets.first() {
-                    let child = target.task_id.clone();
-                    detail.push(child);
-                    agents.status = None;
-                    agents.clear_action_state();
-                } else {
-                    agents.status = Some("该任务没有可进入的子任务".into());
+                match targets.len() {
+                    0 => agents.status = Some("该任务没有可进入的子任务".into()),
+                    1 => {
+                        let child = targets[0].task_id.clone();
+                        detail.push(child);
+                        agents.status = None;
+                        agents.clear_action_state();
+                    }
+                    n => {
+                        agents.status = Some(format!("该任务有 {n} 个下级子任务，按数字键进入"));
+                    }
                 }
             }
-            KeyCode::Up | KeyCode::PageUp => detail.feed_mut().scroll(-1),
-            KeyCode::Down | KeyCode::PageDown => detail.feed_mut().scroll(1),
+            // `1`-`9` drill straight into that indexed child. Only the keys
+            // that name a visible row act; anything past the count is a hint,
+            // never an index panic.
+            KeyCode::Char(c @ '1'..='9') => {
+                let task_id = detail.task_id().to_string();
+                let targets = super::trace::drill_targets(children, &task_id);
+                let index = (c as u8 - b'1') as usize;
+                match targets.get(index) {
+                    Some(target) => {
+                        let child = target.task_id.clone();
+                        detail.push(child);
+                        agents.status = None;
+                        agents.clear_action_state();
+                    }
+                    None => {
+                        agents.status = Some(format!(
+                            "没有第 {} 个下级子任务（共 {} 个）",
+                            index + 1,
+                            targets.len()
+                        ));
+                    }
+                }
+            }
+            // `c` flips the children bar between auto/collapsed and expanded.
+            KeyCode::Char('c') => {
+                let task_id = detail.task_id().to_string();
+                let count = super::trace::drill_targets(children, &task_id).len();
+                if count == 0 {
+                    agents.status = Some("该任务没有下级子任务".into());
+                } else {
+                    detail.toggle_children_expanded(count);
+                }
+            }
+            KeyCode::Up => detail
+                .feed_mut()
+                .scroll_clamped(-1, detail_width, detail_height),
+            KeyCode::Down => detail
+                .feed_mut()
+                .scroll_clamped(1, detail_width, detail_height),
+            // A page scrolls by one viewport (the trace body height), not one
+            // line; the clamp keeps it from running past either end.
+            KeyCode::PageUp => detail.feed_mut().scroll_clamped(
+                -(detail_height as isize),
+                detail_width,
+                detail_height,
+            ),
+            KeyCode::PageDown => detail.feed_mut().scroll_clamped(
+                detail_height as isize,
+                detail_width,
+                detail_height,
+            ),
             KeyCode::Char('g') => detail.feed_mut().scroll_to_top(),
             KeyCode::Char('G') => detail.feed_mut().scroll_to_bottom(),
             _ => {}
         }
-        let _ = detail_width;
         return false;
     }
 
@@ -3881,6 +3964,36 @@ fn handle_mouse(
                 d.scroll_down(delta, max);
             } else {
                 d.scroll_up_from_bottom(delta, max);
+            }
+        }
+        return;
+    }
+
+    // The subagent tab owns the wheel: it must scroll the popup (detail trace
+    // or list cursor), never the transcript behind it.
+    if let RuntimePopup::Agents(agents) = runtime_popup {
+        if history_area.contains(pos) {
+            let lines = if is_scroll_down {
+                delta as isize
+            } else {
+                -(delta as isize)
+            };
+            match agents.detail.as_mut() {
+                Some(detail) => {
+                    detail
+                        .feed_mut()
+                        .scroll_clamped(lines, history_area.width, history_area.height)
+                }
+                None => {
+                    let view = agents.children.clone();
+                    for _ in 0..delta {
+                        if is_scroll_down {
+                            agents.list.move_down(&view);
+                        } else {
+                            agents.list.move_up(&view);
+                        }
+                    }
+                }
             }
         }
         return;
@@ -12689,6 +12802,344 @@ mod tests {
         agents_key(key(KeyCode::Esc), &mut popup, &children);
 
         assert!(matches!(popup, RuntimePopup::None));
+    }
+
+    fn subagent_item(task_id: &str, parent: &str) -> SubagentListItem {
+        SubagentListItem {
+            task_id: task_id.into(),
+            objective: Some(format!("objective of {task_id}")),
+            state: "running".into(),
+            last_step: None,
+            active: true,
+            parent_task_id: Some(parent.into()),
+            subagent_role: None,
+            model: None,
+            usage: SubagentUsage::default(),
+        }
+    }
+
+    /// `task-1` has two grandchildren that themselves have one child each, so a
+    /// `2` drills to the second grandchild and removes the ambiguity `Enter`
+    /// would otherwise face.
+    fn nested_items() -> SubagentListState {
+        SubagentListState::with_root(
+            vec![
+                subagent_item("task-1", "root"),
+                subagent_item("grand-a", "task-1"),
+                subagent_item("grand-b", "task-1"),
+                subagent_item("leaf-a", "grand-b"),
+            ],
+            Some("root".into()),
+        )
+    }
+
+    fn detail_task_id(popup: &RuntimePopup) -> Option<String> {
+        match popup {
+            RuntimePopup::Agents(agents) => agents.detail.as_ref().map(|d| d.task_id().to_string()),
+            _ => None,
+        }
+    }
+
+    fn agents_mut(popup: &mut RuntimePopup) -> &mut AgentsPopup {
+        match popup {
+            RuntimePopup::Agents(agents) => agents,
+            other => panic!("expected the agents tab, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agents_detail_number_keys_drill_into_specific_grandchild() {
+        let children = nested_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        // Open task-1's detail, which has two grandchildren (grand-a, grand-b).
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        assert_eq!(detail_task_id(&popup).as_deref(), Some("task-1"));
+
+        // `2` drills into the second grandchild.
+        agents_key(key(KeyCode::Char('2')), &mut popup, &children);
+        assert_eq!(detail_task_id(&popup).as_deref(), Some("grand-b"));
+
+        // Esc walks back up one level to task-1, not all the way to the list.
+        agents_key(key(KeyCode::Esc), &mut popup, &children);
+        assert_eq!(detail_task_id(&popup).as_deref(), Some("task-1"));
+
+        // A second Esc closes the detail, leaving the list.
+        agents_key(key(KeyCode::Esc), &mut popup, &children);
+        let agents = agents_mut(&mut popup);
+        assert!(agents.detail.is_none(), "back at the list");
+    }
+
+    #[test]
+    fn agents_detail_enter_with_multiple_children_prompts_for_a_number() {
+        let children = nested_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+
+        // Enter on a task with two children must not silently pick the first.
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        let agents = agents_mut(&mut popup);
+        assert_eq!(
+            agents.detail.as_ref().map(|d| d.task_id()),
+            Some("task-1"),
+            "an ambiguous Enter must not drill"
+        );
+        assert!(
+            agents
+                .status
+                .as_deref()
+                .is_some_and(|s| s.contains("按数字键")),
+            "the status should tell the user to press a number: {:?}",
+            agents.status
+        );
+    }
+
+    #[test]
+    fn agents_detail_cancel_r_toggles_recursive_preview() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+
+        // Arm a confirmation as if a this-task-only preview had returned.
+        {
+            let agents = agents_mut(&mut popup);
+            agents.awaiting_cancel = Some("tok-1".into());
+            agents.cancel_preview = Some(CancelPreviewInfo {
+                token: "tok-1".into(),
+                recursive: false,
+                affected_tasks: 1,
+                unmerged_deliveries: 0,
+            });
+        }
+
+        // `r` re-scopes to recursive and re-asks the daemon (no token: a fresh
+        // preview for a different task set invalidates the old one).
+        agents_key(key(KeyCode::Char('r')), &mut popup, &children);
+        {
+            let agents = agents_mut(&mut popup);
+            assert!(agents.cancel_recursive, "r flips the scope to recursive");
+            assert!(
+                agents.awaiting_cancel.is_none(),
+                "the old confirm is dropped"
+            );
+            match agents.pending.as_ref() {
+                Some(TraceAction::Cancel {
+                    confirmation_token: None,
+                    ..
+                }) => {}
+                other => panic!("expected a fresh preview request, got {other:?}"),
+            }
+        }
+
+        // A recursive preview comes back; `y` now confirms WITH a token.
+        {
+            let agents = agents_mut(&mut popup);
+            agents.awaiting_cancel = Some("tok-2".into());
+            agents.cancel_preview = Some(CancelPreviewInfo {
+                token: "tok-2".into(),
+                recursive: true,
+                affected_tasks: 3,
+                unmerged_deliveries: 1,
+            });
+            agents.pending = None;
+        }
+        agents_key(key(KeyCode::Char('y')), &mut popup, &children);
+        let agents = agents_mut(&mut popup);
+        match agents.pending.as_ref() {
+            Some(TraceAction::Cancel {
+                confirmation_token: Some(token),
+                ..
+            }) => assert_eq!(
+                token, "tok-2",
+                "confirm carries the recursive preview token"
+            ),
+            other => panic!("expected a confirm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agents_tab_does_not_switch_while_composing() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        agents_key(key(KeyCode::Char('m')), &mut popup, &children);
+        assert!(agents_mut(&mut popup).composing);
+
+        agents_key(key(KeyCode::Tab), &mut popup, &children);
+
+        assert!(
+            matches!(popup, RuntimePopup::Agents(_)),
+            "Tab must not switch tabs while typing a message"
+        );
+    }
+
+    #[test]
+    fn agents_detail_paste_inserts_into_compose_input() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        agents_key(key(KeyCode::Char('m')), &mut popup, &children);
+
+        // Exercise the real paste router: while composing it consumes the text
+        // into the detail's field, so the main prompt never receives it.
+        let consumed = popup.route_agents_compose_paste("hello\nworld");
+        assert!(consumed, "a composing detail consumes the paste");
+
+        let agents = agents_mut(&mut popup);
+        let detail = agents.detail.as_ref().expect("detail still open");
+        assert_eq!(
+            detail.input(),
+            "hello world",
+            "newlines become spaces in the single-line field"
+        );
+    }
+
+    #[test]
+    fn agents_detail_page_down_scrolls_by_viewport_height() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+
+        // Fill the trace so the viewport actually overflows.
+        {
+            let agents = agents_mut(&mut popup);
+            let detail = agents.detail.as_mut().unwrap();
+            // Distinct tool calls, not assistant text: consecutive text merges
+            // into one growing cell, while each tool call is its own line, so
+            // the trace overflows the viewport and scrolling is meaningful.
+            for i in 0..60 {
+                detail.feed_mut().push_row(
+                    i + 1,
+                    "tool_call",
+                    &serde_json::json!({
+                        "type": "tool_call",
+                        "name": "bash",
+                        "summary": format!("cmd {i}"),
+                    })
+                    .to_string(),
+                    60,
+                );
+            }
+        }
+
+        // Start at the top so a page-up/down has room to move.
+        agents_key(key(KeyCode::Char('g')), &mut popup, &children);
+        let at_top = {
+            let agents = agents_mut(&mut popup);
+            agents
+                .detail
+                .as_ref()
+                .unwrap()
+                .feed()
+                .history()
+                .scroll_offset
+        };
+
+        // PageDown on a 24-row detail scrolls by the viewport, well past one.
+        agents_key(key(KeyCode::PageDown), &mut popup, &children);
+        let after_page_down = {
+            let agents = agents_mut(&mut popup);
+            agents
+                .detail
+                .as_ref()
+                .unwrap()
+                .feed()
+                .history()
+                .scroll_offset
+        };
+        assert!(
+            after_page_down > 1 && after_page_down < at_top,
+            "PageDown should move by the viewport, not one line (top {at_top}, after {after_page_down})"
+        );
+
+        // A single Down moves exactly one line, proving the two are distinct.
+        agents_key(key(KeyCode::Down), &mut popup, &children);
+        let after_down = {
+            let agents = agents_mut(&mut popup);
+            agents
+                .detail
+                .as_ref()
+                .unwrap()
+                .feed()
+                .history()
+                .scroll_offset
+        };
+        assert_eq!(
+            after_page_down.saturating_sub(after_down),
+            1,
+            "a plain Down scrolls a single line"
+        );
+    }
+
+    #[test]
+    fn agents_mouse_wheel_scrolls_popup_instead_of_main_history() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        // Give the detail a scrollable trace.
+        {
+            let agents = agents_mut(&mut popup);
+            let detail = agents.detail.as_mut().unwrap();
+            // Distinct tool calls, not assistant text: consecutive text merges
+            // into one growing cell, while each tool call is its own line, so
+            // the trace overflows the viewport and scrolling is meaningful.
+            for i in 0..60 {
+                detail.feed_mut().push_row(
+                    i + 1,
+                    "tool_call",
+                    &serde_json::json!({
+                        "type": "tool_call",
+                        "name": "bash",
+                        "summary": format!("cmd {i}"),
+                    })
+                    .to_string(),
+                    60,
+                );
+            }
+        }
+
+        let (layout, history_area) = layout_80x24();
+        let mut hist = HistoryState::new();
+        for _ in 0..50 {
+            hist.push(
+                HistoryCell::UserMessage {
+                    text: "background transcript line".into(),
+                },
+                80,
+            );
+        }
+        let history_offset_before = hist.scroll_offset;
+
+        let registry = RunningTaskRegistry::new();
+        let mut pending_quit = false;
+        handle_mouse(
+            make_mouse(MouseEventKind::ScrollUp, 0, history_area.y),
+            &layout,
+            &mut popup,
+            &mut hist,
+            &registry,
+            &[],
+            &std::collections::HashMap::new(),
+            &mut pending_quit,
+        );
+
+        assert_eq!(
+            hist.scroll_offset, history_offset_before,
+            "the main transcript must not scroll under an open agents popup"
+        );
+        let popup_offset = {
+            let agents = agents_mut(&mut popup);
+            agents
+                .detail
+                .as_ref()
+                .unwrap()
+                .feed()
+                .history()
+                .scroll_offset
+        };
+        assert!(
+            popup_offset > 0,
+            "the wheel must scroll the detail trace (got {popup_offset})"
+        );
     }
 
     #[test]

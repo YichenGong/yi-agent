@@ -316,21 +316,15 @@ impl TraceFeed {
         self.history.cells.len()
     }
 
-    /// Scroll the view. Negative moves up from the bottom.
-    pub fn scroll(&mut self, delta: isize) {
-        let offset = self.history.scroll_offset as isize + delta;
-        self.history.scroll_offset = offset.max(0) as usize;
-    }
-
-    /// Scroll with the same sign convention as [`Self::scroll`] (negative = up),
-    /// but clamp the offset to what the trace actually has to show.
+    /// Scroll with a sign convention of negative = up (increases the
+    /// bottom-anchored offset) and positive = down, clamping the offset to what
+    /// the trace actually has to show.
     ///
     /// `max_scroll_offset` measures the overflow in rendered lines, so an
     /// unclamped up-scroll would let the offset run past the top and force the
     /// user to press down many times before the view moved. Offsets are
     /// bottom-anchored (0 = bottom, larger = further up), matching
     /// `HistoryState::scroll_up`/`scroll_down`.
-    #[cfg_attr(not(test), expect(dead_code))] // Wired by Task 5 mouse/PageUp scrolling.
     pub fn scroll_clamped(&mut self, delta: isize, viewport_width: u16, viewport_height: u16) {
         let max = self
             .history
@@ -534,7 +528,6 @@ impl TraceDetailPopup {
     /// A single-line field cannot hold newlines, so a carriage return is
     /// dropped and a line feed becomes a space; everything else is appended
     /// verbatim.
-    #[cfg_attr(not(test), expect(dead_code))] // Wired by Task 5 paste handling.
     pub fn input_push_str(&mut self, text: &str) {
         for ch in text.chars() {
             match ch {
@@ -566,7 +559,6 @@ impl TraceDetailPopup {
 
     /// Flip the children bar between collapsed and expanded. Only meaningful
     /// when there are children, but harmless otherwise.
-    #[cfg_attr(not(test), expect(dead_code))] // Wired by Task 5's `c` key.
     pub fn toggle_children_expanded(&mut self, child_count: usize) {
         let next = !self.is_children_expanded(child_count);
         self.children_expanded = Some(next);
