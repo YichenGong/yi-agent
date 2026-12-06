@@ -709,10 +709,6 @@ pub enum Notification {
         #[ts(type = "Record<string, string>")]
         tag_names: std::collections::BTreeMap<String, String>,
     },
-    /// 模型（`show_git_diff` 工具）请求桌面端聚焦 Git Diff 视图。
-    ///
-    /// 不再携带 `base`：基准现在由**帧**承载（`thread/view/read` 读回），
-    /// 前端不必自己解析基准。
     /// 界面语言偏好已变（`auto` / `zh-CN` / `en`）。
     ///
     /// **全局**帧：语言是宿主级偏好，对所有会话生效，与任何 thread 上下文无关。
@@ -723,6 +719,10 @@ pub enum Notification {
     /// 同理）。
     #[serde(rename = "ui/language/updated")]
     LanguageUpdated { language: String },
+    /// 模型（`show_git_diff` 工具）请求桌面端聚焦 Git Diff 视图。
+    ///
+    /// 不再携带 `base`：基准现在由**帧**承载（`thread/view/read` 读回），
+    /// 前端不必自己解析基准。
     #[serde(rename = "ui/gitDiff/focus", rename_all = "camelCase")]
     UiGitDiffFocus {
         thread_id: Option<String>,
