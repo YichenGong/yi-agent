@@ -14,7 +14,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::kanban_client::{BoardMode, KanbanBoardSnapshot, KanbanCardView, KanbanColumn};
@@ -154,6 +154,10 @@ impl KanbanPopup {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
             return KanbanKeyResult::Handled;
         }
+
+        // spec §4.2：底栏临时反馈可被下一次按键覆盖。先清空，再让本次按键的
+        // 处理器按需写入新消息（`request_merge_for` 等仍能覆盖）。
+        self.status = None;
 
         if self.confirm.is_some() {
             return self.handle_confirm(key);
@@ -496,6 +500,9 @@ pub fn render_kanban_popup_with(
     constraints.push(Constraint::Length(1));
     let chunks = Layout::vertical(constraints).split(inner);
 
+    // spec §4.2 的阈值按**弹窗外框**宽度判定，而不是去掉边框后的 inner。
+    let wide = area.width >= WIDE_LAYOUT_MIN_WIDTH;
+
     let mut cursor = 0;
     render_header(f, popup, chunks[cursor], theme);
     cursor += 1;
@@ -503,7 +510,7 @@ pub fn render_kanban_popup_with(
         render_warnings(f, snapshot, chunks[cursor], theme);
         cursor += 1;
     }
-    render_body(f, popup, chunks[cursor], theme);
+    render_body(f, popup, chunks[cursor], wide, theme);
     cursor += 1;
     render_footer(f, popup, chunks[cursor], theme);
 }
@@ -587,18 +594,18 @@ fn render_warnings(
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_body(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiTheme) {
+fn render_body(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, wide: bool, theme: TuiTheme) {
     match &popup.view {
-        KanbanView::Board => render_board(f, popup, area, theme),
+        KanbanView::Board => render_board(f, popup, area, wide, theme),
         KanbanView::Detail { card_id, scroll } => {
             render_detail(f, popup, card_id, *scroll, area, theme)
         }
     }
 }
 
-fn render_board(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, theme: TuiTheme) {
+fn render_board(f: &mut Frame<'_>, popup: &KanbanPopup, area: Rect, wide: bool, theme: TuiTheme) {
     let snapshot = popup.snapshot.as_ref();
-    if area.width >= WIDE_LAYOUT_MIN_WIDTH {
+    if wide {
         let columns = Layout::horizontal([Constraint::Ratio(1, 4); 4]).split(area);
         for (index, column) in KanbanColumn::ALL.iter().enumerate() {
             render_column(f, popup, snapshot, *column, index, columns[index], theme);
@@ -685,7 +692,7 @@ fn render_column(
         )));
     }
     for (row, card) in cards.iter().enumerate() {
-        let selected = row == popup.col_selected[index];
+        let selected = active && row == popup.col_selected[index];
         lines.push(card_line(card, selected, width, theme));
     }
     if let Some(snapshot) = snapshot
@@ -796,17 +803,37 @@ fn render_detail(
     };
     let paragraph = Paragraph::new(lines)
         .style(Style::new().bg(theme.bg_raised))
+        .wrap(Wrap { trim: false })
         .scroll((scroll.min(u16::MAX as usize) as u16, 0));
     f.render_widget(paragraph, inner);
 }
 
 fn detail_lines(card: &KanbanCardView, theme: TuiTheme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    // 值里可能带换行（例如失败原因），拆成多行，避免在详情页里只显示第一行或
+    // 被右边界裁掉；首行带标签，后续行只显示内容。
     let mut push = |label: &'static str, value: String| {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{label}: "), Style::new().fg(theme.fg_faint)),
-            Span::styled(value, Style::new().fg(theme.fg)),
-        ]));
+        let mut segments = value.lines();
+        match segments.next() {
+            Some(first) => {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{label}: "), Style::new().fg(theme.fg_faint)),
+                    Span::styled(first.to_string(), Style::new().fg(theme.fg)),
+                ]));
+            }
+            None => {
+                lines.push(Line::from(Span::styled(
+                    format!("{label}: "),
+                    Style::new().fg(theme.fg_faint),
+                )));
+            }
+        }
+        for segment in segments {
+            lines.push(Line::from(Span::styled(
+                segment.to_string(),
+                Style::new().fg(theme.fg),
+            )));
+        }
     };
 
     push("Card ID", card.id.clone());
@@ -1081,6 +1108,46 @@ mod tests {
     }
 
     #[test]
+    fn wide_layout_threshold_is_measured_on_outer_popup_width() {
+        // spec §4.2：>= 100 走 4 列并排，< 100 走窄版列标签条。阈值必须按弹窗
+        // 外框判定：100 的弹窗 inner 只有 98 宽，若按 inner 判定会错误降级。
+        let cards = vec![
+            card("q1", "Queued task", "queued"),
+            card("d1", "Doing task", "running"),
+            card("n1", "Need task", "needs_you"),
+            card("e1", "Done task", "done"),
+        ];
+
+        let popup = popup_with(cards.clone(), BoardMode::Online, None);
+        let wide = render(&popup, 100, 30);
+        for needle in ["Queued task", "Doing task", "Need task", "Done task"] {
+            assert!(
+                wide.contains(needle),
+                "width 100 should render all four columns, missing {needle:?}:\n{wide}"
+            );
+        }
+
+        let narrow = render(&popup, 99, 30);
+        assert!(
+            narrow.contains("Queued task"),
+            "width 99 active col:\n{narrow}"
+        );
+        for needle in ["Doing task", "Need task", "Done task"] {
+            assert!(
+                !narrow.contains(needle),
+                "width 99 should render only the active column, found {needle:?}:\n{narrow}"
+            );
+        }
+        // 窄版仍有列标签条。
+        for needle in ["排队中", "进行中", "待处理", "已完成"] {
+            assert!(
+                narrow.contains(needle),
+                "width 99 tab strip missing {needle:?}:\n{narrow}"
+            );
+        }
+    }
+
+    #[test]
     fn board_navigation_and_detail_view_roundtrip() {
         let mut second = card("q2", "Second task", "queued");
         second.spec_path = Some("/proj/q2.spec.md".to_string());
@@ -1106,7 +1173,17 @@ mod tests {
         }
 
         popup.handle_key(key(KeyCode::Char('j')));
+        assert!(
+            matches!(popup.view, KanbanView::Detail { scroll: 1, .. }),
+            "j must scroll detail down: {:?}",
+            popup.view
+        );
         popup.handle_key(key(KeyCode::Char('k')));
+        assert!(
+            matches!(popup.view, KanbanView::Detail { scroll: 0, .. }),
+            "k must scroll detail back up: {:?}",
+            popup.view
+        );
 
         assert_eq!(
             popup.handle_key(key(KeyCode::Esc)),
@@ -1255,20 +1332,23 @@ mod tests {
         );
         assert_eq!(selected_id(&popup).as_deref(), Some("c1"));
 
-        // c1 从 Queued 移到 Doing：焦点跟随过去。
+        // c1 从 Queued 移到 Doing：焦点跟随过去。Doing 里另有一张卡排在 c1 前面，
+        // 使选中下标为 1，后续删除才能真正走到钳位分支。
         popup.apply_snapshot(snapshot(
             BoardMode::Online,
             vec![
+                card("d2", "Other doing", "running"),
                 card("c1", "Moving card", "running"),
                 card("q2", "Stable queued", "queued"),
-                card("d2", "Other doing", "running"),
+                card("d3", "Third doing", "running"),
             ],
             None,
         ));
         assert_eq!(popup.active_col, 1);
+        assert_eq!(popup.col_selected[1], 1);
         assert_eq!(selected_id(&popup).as_deref(), Some("c1"));
 
-        // c1 消失：停在当前列，索引钳位到有效范围。
+        // c1 消失：停在当前列，索引从 1 钳位到 0。
         popup.apply_snapshot(snapshot(
             BoardMode::Online,
             vec![
@@ -1278,13 +1358,6 @@ mod tests {
             None,
         ));
         assert_eq!(popup.active_col, 1);
-        let doing_len = popup
-            .snapshot
-            .as_ref()
-            .expect("snapshot")
-            .cards_in(KanbanColumn::Doing, false)
-            .len();
-        assert!(popup.col_selected[1] < doing_len.max(1));
         assert_eq!(popup.col_selected[1], 0);
 
         // 当前列变空也不 panic。
@@ -1318,5 +1391,48 @@ mod tests {
             KanbanKeyResult::Handled
         );
         assert!(popup.is_detail_open());
+    }
+
+    #[test]
+    fn transient_status_is_cleared_on_next_key_press() {
+        let mut popup = popup_with(
+            vec![
+                card("q1", "Queued card", "queued"),
+                card("d1", "Doing card", "running"),
+            ],
+            BoardMode::Online,
+            None,
+        );
+
+        // `queued` 不可合并：底栏应写入临时提示。
+        popup.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(popup.status.as_deref(), Some("当前状态不可合并（queued）"));
+
+        // 下一次无关按键先清空旧提示，随后处理器写入的新提示生效（先清后写）。
+        popup.handle_key(key(KeyCode::Right));
+        assert!(popup.status.is_none(), "status should clear on next key");
+        popup.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(popup.status.as_deref(), Some("当前状态不可合并（running）"));
+
+        // 详情视图同样清空。
+        popup.handle_key(key(KeyCode::Enter));
+        assert!(popup.is_detail_open());
+        assert!(popup.status.is_none());
+        popup.handle_key(key(KeyCode::Down));
+        assert!(popup.status.is_none());
+    }
+
+    #[test]
+    fn detail_renders_multiline_detail_field() {
+        let mut card = card("q1", "Multi detail", "queued");
+        card.detail = Some("第一行\n第二行".to_string());
+        let mut popup = popup_with(vec![card], BoardMode::Online, None);
+
+        popup.handle_key(key(KeyCode::Enter));
+        assert!(popup.is_detail_open());
+
+        let text = render(&popup, 120, 30);
+        assert!(text.contains("第一行"), "first line:\n{text}");
+        assert!(text.contains("第二行"), "second line:\n{text}");
     }
 }
