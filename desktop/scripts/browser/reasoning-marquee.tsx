@@ -7,8 +7,9 @@
 // here re-creates the card markup.
 //
 // What only a real layout engine can answer (and jsdom cannot):
-//   - does the collapsed marquee window really occupy exactly `1lh`?
-//   - does collapsing on `turn/completed` keep the card's height identical, i.e.
+//   - does the 3-line preview window really occupy exactly `3lh` while streaming,
+//     and `<= 3lh` (natural height) for a short settled history card?
+//   - does settling on `turn/completed` keep the card's height identical, i.e.
 //     zero vertical layout shift? (`1lh` is a layout-dependent unit; the class
 //     `truncate`/`1lh` parity is unverifiable in jsdom.)
 //
@@ -29,15 +30,17 @@ const session = new Session();
 let turnSeq = 0;
 
 /**
- * A realistic CoT stream. Deliberately mixes a filename with a dot
- * (`session.ts`), a decimal (`1.5 秒`), and CJK sentence punctuation: those are the
- * cases the splitter's ASCII word-edge guard exists for, so a bad split shows up
- * as a nonsensical marquee line right on the screenshot.
+ * A realistic CoT stream. Four explicit paragraphs, each long enough to wrap past
+ * 64 visual units, so the collapsed preview is guaranteed to overflow the 3-line
+ * viewport (total lines > 3) and exercise the top fog mask + 4-row push-up. It
+ * deliberately mixes a filename with a dot (`session.ts`) and the tail marker
+ * `turn/completed` so the expanded-body assertions can locate both.
  */
 const COT =
-  "正在检查 session.ts 里的事件路由逻辑。" +
-  "接着核对 1.5 秒的翻页节奏是否和 spinner 对齐。" +
-  "最后确认 turn/completed 到达时走马灯能立刻收拢，高度不变。";
+  "第一段：正在检查 session.ts 里的事件路由逻辑，确认 thread/reasoningDelta 的增量文本能够稳定进入 LiveTail。\n" +
+  "第二段：接着核对 60fps 弹性逐字吐出节奏，观察聚光前沿与 75ms 微弹入在深浅主题下的对比度是否自然。\n" +
+  "第三段：当新折出的第四行把旧行顶入顶部雾化遮罩时，视窗高度应严格锁定在 3lh 且不出现水平溢出。\n" +
+  "第四段：最后确认 turn/completed 到达后保留最后三行静态预览，撤除光标与 spinner 且整体高度零抖动。";
 
 function startTurn(question: string) {
   turnSeq += 1;
@@ -76,7 +79,7 @@ function tail(): HTMLElement | undefined {
   return all[all.length - 1];
 }
 
-/** The `1lh` the marquee window is supposed to be, resolved by the browser. */
+/** The `1lh` the preview rows are supposed to be, resolved by the browser. */
 function oneLh(el: HTMLElement): number {
   const probe = document.createElement("div");
   probe.style.cssText = "position:absolute;visibility:hidden;height:1lh";
@@ -89,13 +92,20 @@ function oneLh(el: HTMLElement): number {
 function measure() {
   const card = tail();
   if (!card) return { cards: 0 };
-  const marquee = card.querySelector<HTMLElement>("[data-reasoning-marquee]");
+  const preview = card.querySelector<HTMLElement>("[data-reasoning-preview]");
   const rows = Array.from(
     card.querySelectorAll<HTMLElement>("[data-reasoning-track] > span"),
   );
   const button = card.querySelector<HTMLElement>("button");
   const cardBox = card.getBoundingClientRect();
   const btnBox = button?.getBoundingClientRect();
+  const historyCards = cards().slice(0, -1);
+  // The seeded short history card (<= 3 lines) is the earliest one; later theme
+  // passes accumulate long CoT cards from previous iterations, so target [0].
+  const firstHistory = historyCards[0];
+  const historyPreview = firstHistory?.querySelector<HTMLElement>(
+    "[data-reasoning-preview]",
+  );
   return {
     cards: cards().length,
     // Card height is the number the zero-layout-shift requirement is about:
@@ -104,22 +114,35 @@ function measure() {
     cardWidth: cardBox.width,
     cardTop: cardBox.top,
     headerHeight: btnBox?.height ?? null,
-    marqueePresent: Boolean(marquee),
-    marqueeHeight: marquee?.getBoundingClientRect().height ?? null,
-    marqueeWidth: marquee?.getBoundingClientRect().width ?? null,
+    previewPresent: Boolean(preview),
+    previewHeight: preview?.getBoundingClientRect().height ?? null,
+    previewWidth: preview?.getBoundingClientRect().width ?? null,
+    previewMasked: preview?.getAttribute("data-reasoning-masked") ?? null,
     oneLh: oneLh(card),
-    marqueeText: marquee?.textContent?.trim() ?? null,
+    previewText: preview?.textContent?.trim() ?? null,
     // Each track row must be exactly one line tall, or the fade mask shows a
-    // half-row and the flip looks like a jump.
+    // half-row and the push-up looks like a jump.
     rowHeights: rows.map((r) => r.getBoundingClientRect().height),
     spinner: Boolean(card.querySelector("[data-reasoning-spinner]")),
+    cursor: Boolean(card.querySelector("[data-reasoning-cursor]")),
     expanded: button?.getAttribute("aria-expanded") ?? null,
     // Any history card still animating would be a bug: only the open block may.
-    historyMarquees: cards()
-      .slice(0, -1)
-      .filter((c) => c.querySelector("[data-reasoning-marquee]")).length,
+    historyAnimating: historyCards.filter(
+      (c) =>
+        Boolean(c.querySelector("[data-reasoning-spinner]")) ||
+        Boolean(c.querySelector("[data-reasoning-cursor]")),
+    ).length,
+    // Every settled history card must still show its static 3-line preview.
+    historyPreviews: historyCards.filter((c) =>
+      Boolean(c.querySelector("[data-reasoning-preview]")),
+    ).length,
+    // The short history card (<= 3 lines) must show natural height, no mask.
+    historyMasked:
+      historyPreview?.getAttribute("data-reasoning-masked") ?? null,
+    historyPreviewHeight:
+      historyPreview?.getBoundingClientRect().height ?? null,
     bodyText: card.textContent ?? "",
-    // Horizontal clipping: a truncated marquee row must not push the card wider
+    // Horizontal clipping: a truncated preview row must not push the card wider
     // than its own max-width, and must not create a horizontal scrollbar.
     overflowsX: card.scrollWidth > card.clientWidth + 1,
   };
