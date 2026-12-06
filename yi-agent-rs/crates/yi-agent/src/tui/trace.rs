@@ -195,7 +195,6 @@ impl TraceListPopup {
     }
 
     /// Toggle collapse on the selected node (no-op on a leaf).
-    #[allow(dead_code)] // Wired to `Space` in Task 5.
     pub fn toggle_collapse(&mut self, state: &SubagentListState) {
         let nodes = self.visible_nodes(state);
         if nodes.is_empty() {
@@ -212,7 +211,6 @@ impl TraceListPopup {
     }
 
     /// Collapse the selected node.
-    #[allow(dead_code)] // Wired to `←`/`Space` in Task 5.
     pub fn collapse_selected(&mut self, state: &SubagentListState) {
         let nodes = self.visible_nodes(state);
         if nodes.is_empty() {
@@ -226,7 +224,6 @@ impl TraceListPopup {
     }
 
     /// Expand the selected node.
-    #[allow(dead_code)] // Wired to `→` in Task 5.
     pub fn expand_selected(&mut self, state: &SubagentListState) {
         let nodes = self.visible_nodes(state);
         if nodes.is_empty() {
@@ -237,7 +234,6 @@ impl TraceListPopup {
     }
 
     /// Flip the "only in progress" filter, then re-clamp the cursor.
-    #[allow(dead_code)] // Wired to `f` in Task 5.
     pub fn toggle_active_only(&mut self, state: &SubagentListState) {
         self.active_only = !self.active_only;
         self.reconcile(state);
@@ -972,6 +968,96 @@ pub fn render_subagent_detail(
     render_subagent_detail_with(f, detail, children, prompt, area, TuiTheme::DARK);
 }
 
+/// The fixed identity header height (border included).
+const DETAIL_HEADER_H: u16 = 4;
+/// The smallest the trace body may shrink to before the children bar degrades.
+const DETAIL_TRACE_MIN: u16 = 3;
+
+/// The section heights of the detail popup for a given `area.height`.
+///
+/// Pure layout math shared by the renderer and the input handlers: the scroll
+/// clamp and the PageUp/PageDown step must use the TRACE body height, not the
+/// whole popup. If they guessed independently they would drift, and the user
+/// could never scroll to the top of a long trace (an over-large viewport makes
+/// `max_scroll_offset` too small).
+struct DetailSections {
+    /// Height of the children bar, 0 when there is nothing to drill into or it
+    /// was degraded away to keep the trace visible.
+    bar_h: u16,
+    /// Whether the children bar (if any) is drawn expanded.
+    render_expanded: bool,
+    /// Height budget for the trace row, border included.
+    trace_h: u16,
+    /// Height of the footer block, border included.
+    footer_h: u16,
+}
+
+fn detail_sections(
+    detail: &TraceDetailPopup,
+    children: &SubagentListState,
+    prompt: &DetailPrompt<'_>,
+    area_height: u16,
+) -> DetailSections {
+    let task_id = detail.task_id().to_string();
+    let targets = drill_targets(children, &task_id);
+    let footer_h = footer_line_count(detail, prompt) as u16 + 2;
+
+    // Decide the children bar's height. A task with more than three children
+    // defaults to collapsed; the user can flip it. Any variant that would push
+    // the trace below its minimum or clip the footer steps down: expanded ->
+    // collapsed -> hidden.
+    let preferred_expanded = detail.is_children_expanded(targets.len());
+    let expanded_h = targets.len().min(5) as u16 + 2;
+    let collapsed_h = 3u16;
+    let fits = |bar_h: u16| DETAIL_HEADER_H + bar_h + DETAIL_TRACE_MIN + footer_h <= area_height;
+    let (bar_h, render_expanded) = if targets.is_empty() {
+        (0, false)
+    } else if preferred_expanded && fits(expanded_h) {
+        (expanded_h, true)
+    } else if fits(collapsed_h) {
+        (collapsed_h, false)
+    } else {
+        (0, false)
+    };
+
+    // The trace takes whatever the fixed sections leave, never below the drawn
+    // minimum unless the whole popup is too short (then it is whatever remains).
+    let trace_h = area_height
+        .saturating_sub(DETAIL_HEADER_H)
+        .saturating_sub(bar_h)
+        .saturating_sub(footer_h);
+
+    DetailSections {
+        bar_h,
+        render_expanded,
+        trace_h,
+        footer_h,
+    }
+}
+
+/// The inner `(width, height)` of the detail popup's TRACE body, border
+/// subtracted, for the area the detail is actually drawn in.
+///
+/// Callers that scroll the trace (`Up`/`Down`, `PageUp`/`PageDown`, the wheel)
+/// must pass these dimensions to [`TraceFeed::scroll_clamped`] rather than the
+/// whole popup size, or the clamp and the page step disagree with what is
+/// rendered. This mirrors [`render_subagent_detail_with`]'s layout exactly.
+pub fn detail_trace_viewport(
+    detail: &TraceDetailPopup,
+    children: &SubagentListState,
+    prompt: &DetailPrompt<'_>,
+    area: Rect,
+) -> (u16, u16) {
+    if area.width < 4 || area.height < 4 {
+        return (area.width, 1);
+    }
+    let sections = detail_sections(detail, children, prompt, area.height);
+    let width = area.width.saturating_sub(2);
+    // The trace row has a border; the content is what lies inside it.
+    let height = sections.trace_h.saturating_sub(2).max(1);
+    (width, height)
+}
+
 /// Theme-aware [`render_subagent_detail`]. The theme reaches the embedded
 /// [`HistoryView`] too: a light popup around a dark-palette transcript would be
 /// half-themed.
@@ -999,37 +1085,24 @@ pub fn render_subagent_detail_with(
         area,
     );
 
-    const HEADER_H: u16 = 4;
-    const TRACE_MIN: u16 = 3;
     let task_id = detail.task_id().to_string();
     let targets = drill_targets(children, &task_id);
 
     let footer = footer_lines(detail, prompt, theme);
-    let footer_h = footer.len() as u16 + 2;
+    // One source of truth for the section heights: the same helper the input
+    // handlers use to size their scroll viewport.
+    let DetailSections {
+        bar_h,
+        render_expanded,
+        footer_h,
+        ..
+    } = detail_sections(detail, children, prompt, area.height);
 
-    // Decide the children bar's height. A task with more than three children
-    // defaults to collapsed; the user can flip it. Any variant that would push
-    // the trace below its minimum or clip the footer steps down: expanded ->
-    // collapsed -> hidden.
-    let preferred_expanded = detail.is_children_expanded(targets.len());
-    let expanded_h = targets.len().min(5) as u16 + 2;
-    let collapsed_h = 3u16;
-    let fits = |bar_h: u16| HEADER_H + bar_h + TRACE_MIN + footer_h <= area.height;
-    let (bar_h, render_expanded) = if targets.is_empty() {
-        (0, false)
-    } else if preferred_expanded && fits(expanded_h) {
-        (expanded_h, true)
-    } else if fits(collapsed_h) {
-        (collapsed_h, false)
-    } else {
-        (0, false)
-    };
-
-    let mut constraints = vec![Constraint::Length(HEADER_H)];
+    let mut constraints = vec![Constraint::Length(DETAIL_HEADER_H)];
     if bar_h > 0 {
         constraints.push(Constraint::Length(bar_h));
     }
-    constraints.push(Constraint::Min(TRACE_MIN));
+    constraints.push(Constraint::Min(DETAIL_TRACE_MIN));
     constraints.push(Constraint::Length(footer_h));
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -1339,10 +1412,37 @@ fn child_row(
     Line::from(spans)
 }
 
+/// How many rows [`footer_lines`] will produce for this state.
+///
+/// The footer height (and therefore the trace viewport) must match the drawn
+/// footer exactly. Rather than duplicate the branching, the layout helper and
+/// the renderer both derive the height from this one function, so a new footer
+/// row can never silently overrun the space the layout reserved for it.
+fn footer_line_count(detail: &TraceDetailPopup, prompt: &DetailPrompt<'_>) -> usize {
+    let mut count = 0;
+    if prompt.status.is_some() {
+        count += 1;
+    }
+    if prompt.busy_label.is_some() {
+        count += 1;
+    }
+    if prompt.composing {
+        // The input row plus its `Enter 发送 · Esc 取消` hint.
+        return count + 2;
+    }
+    if prompt.cancel_preview.is_some() {
+        // The impact row plus the `y 确认 · r 切换递归 · 其他键放弃` hint.
+        return count + 2;
+    }
+    let _ = detail;
+    // The single default action-hint row.
+    count + 1
+}
+
 /// The footer: the optional status/busy lines, then the action state
 /// (composing, or the pending cancel confirmation) so the user can see what a
 /// keypress will do. One `Line` per row; the caller sizes the footer to this
-/// length so nothing is ever clipped.
+/// length (see [`footer_line_count`]) so nothing is ever clipped.
 fn footer_lines(
     detail: &TraceDetailPopup,
     prompt: &DetailPrompt<'_>,

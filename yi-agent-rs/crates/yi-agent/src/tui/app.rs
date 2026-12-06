@@ -2349,14 +2349,16 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                     wizard.insert_paste(&text);
                     continue;
                 }
+                if popup_stack.model_picker.is_some() {
+                    // 选择器没有编辑器；粘贴不能在取消后变成待发送的聊天草稿。
+                    continue;
+                }
                 // Typing a message into an open subagent detail owns the paste:
                 // it must land in the detail's compose field, never the main
                 // prompt, or the user's bytes would leak into the wrong view.
+                // Checked after the modals above: a picker/wizard overlay sits
+                // on top of a hidden detail and must absorb the paste first.
                 if popup_stack.runtime_popup.route_agents_compose_paste(&text) {
-                    continue;
-                }
-                if popup_stack.model_picker.is_some() {
-                    // 选择器没有编辑器；粘贴不能在取消后变成待发送的聊天草稿。
                     continue;
                 }
                 // 粘贴也必须按**可见会话**路由（spec §6.1）。旁支里把字节写进
@@ -2572,24 +2574,6 @@ fn switch_runtime_tab(
 ) {
     let ids = task_registry.list().iter().map(|t| t.id.clone()).collect();
     runtime_popup.switch_tab(ids, children.clone());
-}
-
-#[cfg(test)]
-fn switch_runtime_tab_for_test(
-    runtime_popup: &mut RuntimePopup,
-    bash_ids: &[String],
-    children: SubagentListState,
-) {
-    *runtime_popup = match runtime_popup.tab().map(RuntimeTab::next) {
-        Some(RuntimeTab::Processes) => {
-            RuntimePopup::Processes(ProcessPopup::List(ProcessListPopup::new()))
-        }
-        Some(RuntimeTab::BashTasks) => {
-            RuntimePopup::Bash(BashPopup::List(ListPopup::new(bash_ids.to_vec())))
-        }
-        Some(RuntimeTab::Agents) => RuntimePopup::Agents(Box::new(AgentsPopup::new(children))),
-        None => RuntimePopup::None,
-    };
 }
 
 /// Refresh the managed-process snapshot list and, for each process, read its
@@ -2843,11 +2827,12 @@ fn handle_runtime_popup_key_for_test(
     bash_ids: &[String],
     processes: &[yi_agent_tools::ManagedProcessSnapshot],
 ) {
-    if key.code == KeyCode::Tab {
-        switch_runtime_tab_for_test(runtime_popup, bash_ids, SubagentListState::default());
-        return;
+    // Drive the REAL handler (including its Tab guard): a hardcoded Tab shortcut
+    // here would let a regression in the guard pass the tab-switch tests.
+    let mut registry = RunningTaskRegistry::new();
+    for id in bash_ids {
+        registry.on_tool_call(id, "bash", "true", 120);
     }
-    let registry = RunningTaskRegistry::new();
     let outputs = std::collections::HashMap::new();
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let _ = handle_runtime_popup_key(
@@ -2962,7 +2947,13 @@ fn handle_runtime_popup_key(
             // to another tab and lose the pending intervention. Swallow it
             // rather than risk the switch.
             if key.code == KeyCode::Tab {
-                if agents.composing || agents.cancel_preview.is_some() {
+                // `awaiting_cancel` is the state `handle_agents_key` actually
+                // gates the confirm keys on, so it must also block the tab
+                // switch (a preview object alone is not enough).
+                if agents.composing
+                    || agents.cancel_preview.is_some()
+                    || agents.awaiting_cancel.is_some()
+                {
                     return None;
                 }
                 switch_runtime_tab(runtime_popup, task_registry, children);
@@ -3001,10 +2992,18 @@ fn open_agent_detail(
 fn handle_agents_key(
     key: KeyEvent,
     agents: &mut AgentsPopup,
-    children: &SubagentListState,
+    // The tab is the authority on its own snapshot (`agents.children`), which the
+    // poller keeps current. The caller's copy is kept in the signature for API
+    // stability but is no longer read here.
+    _children: &SubagentListState,
     detail_width: u16,
     detail_height: u16,
 ) -> bool {
+    // A clone of the snapshot so the cursor's `&mut self` and the state's
+    // `&self` never overlap. The children are a snapshot; a clone per keypress
+    // is cheap next to the socket fetches around it. Both the detail and the
+    // list below read this one view, so they agree on what is on screen.
+    let children_view = agents.children.clone();
     if let Some(detail) = &mut agents.detail {
         // A pending cancel confirmation takes every key, so a stray `m` cannot
         // quietly turn into a message while the daemon is asking to confirm.
@@ -3063,7 +3062,14 @@ fn handle_agents_key(
                     agents.composing = false;
                 }
                 KeyCode::Backspace => detail.input_backspace(),
-                KeyCode::Char(ch) => detail.input_push(ch),
+                // A bare character (or Shift+char for uppercase/symbols) is
+                // text. Ctrl/Alt combinations are commands, not literal input;
+                // inserting them would send junk like "a" for Ctrl+a.
+                KeyCode::Char(ch)
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    detail.input_push(ch)
+                }
                 _ => {}
             }
             return false;
@@ -3095,7 +3101,7 @@ fn handle_agents_key(
             }
             KeyCode::Enter => {
                 let task_id = detail.task_id().to_string();
-                let targets = super::trace::drill_targets(children, &task_id);
+                let targets = super::trace::drill_targets(&children_view, &task_id);
                 match targets.len() {
                     0 => agents.status = Some("该任务没有可进入的子任务".into()),
                     1 => {
@@ -3114,7 +3120,7 @@ fn handle_agents_key(
             // never an index panic.
             KeyCode::Char(c @ '1'..='9') => {
                 let task_id = detail.task_id().to_string();
-                let targets = super::trace::drill_targets(children, &task_id);
+                let targets = super::trace::drill_targets(&children_view, &task_id);
                 let index = (c as u8 - b'1') as usize;
                 match targets.get(index) {
                     Some(target) => {
@@ -3135,31 +3141,35 @@ fn handle_agents_key(
             // `c` flips the children bar between auto/collapsed and expanded.
             KeyCode::Char('c') => {
                 let task_id = detail.task_id().to_string();
-                let count = super::trace::drill_targets(children, &task_id).len();
+                let count = super::trace::drill_targets(&children_view, &task_id).len();
                 if count == 0 {
                     agents.status = Some("该任务没有下级子任务".into());
                 } else {
                     detail.toggle_children_expanded(count);
                 }
             }
-            KeyCode::Up => detail
-                .feed_mut()
-                .scroll_clamped(-1, detail_width, detail_height),
-            KeyCode::Down => detail
-                .feed_mut()
-                .scroll_clamped(1, detail_width, detail_height),
+            // Scrolling is over the TRACE body, not the whole popup. Clamp and
+            // page-step against the same viewport the renderer draws, or the
+            // user could never reach the top of a long trace and PageUp/Down
+            // would skip unread lines.
+            KeyCode::Up => {
+                let (w, h) = trace_viewport(detail, &children_view, detail_width, detail_height);
+                detail.feed_mut().scroll_clamped(-1, w, h);
+            }
+            KeyCode::Down => {
+                let (w, h) = trace_viewport(detail, &children_view, detail_width, detail_height);
+                detail.feed_mut().scroll_clamped(1, w, h);
+            }
             // A page scrolls by one viewport (the trace body height), not one
             // line; the clamp keeps it from running past either end.
-            KeyCode::PageUp => detail.feed_mut().scroll_clamped(
-                -(detail_height as isize),
-                detail_width,
-                detail_height,
-            ),
-            KeyCode::PageDown => detail.feed_mut().scroll_clamped(
-                detail_height as isize,
-                detail_width,
-                detail_height,
-            ),
+            KeyCode::PageUp => {
+                let (w, h) = trace_viewport(detail, &children_view, detail_width, detail_height);
+                detail.feed_mut().scroll_clamped(-(h as isize), w, h);
+            }
+            KeyCode::PageDown => {
+                let (w, h) = trace_viewport(detail, &children_view, detail_width, detail_height);
+                detail.feed_mut().scroll_clamped(h as isize, w, h);
+            }
             KeyCode::Char('g') => detail.feed_mut().scroll_to_top(),
             KeyCode::Char('G') => detail.feed_mut().scroll_to_bottom(),
             _ => {}
@@ -3167,13 +3177,15 @@ fn handle_agents_key(
         return false;
     }
 
-    // Clone the snapshot view so the cursor's `&mut self` and the state's
-    // `&self` never overlap in one call. The children are a snapshot; a clone
-    // per keypress is cheap next to the socket fetches around it.
-    let children_view = agents.children.clone();
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => agents.list.move_up(&children_view),
         KeyCode::Down | KeyCode::Char('j') => agents.list.move_down(&children_view),
+        // Space toggles the selected parent's fold; ← / → collapse / expand it.
+        KeyCode::Char(' ') => agents.list.toggle_collapse(&children_view),
+        KeyCode::Left => agents.list.collapse_selected(&children_view),
+        KeyCode::Right => agents.list.expand_selected(&children_view),
+        // `f` flips the active-only filter the list header advertises.
+        KeyCode::Char('f') => agents.list.toggle_active_only(&children_view),
         KeyCode::Enter => {
             if let Some(task_id) = agents.list.selected_id(&children_view) {
                 agents.detail = Some(TraceDetailPopup::new(task_id.to_string()));
@@ -3183,6 +3195,28 @@ fn handle_agents_key(
         _ => {}
     }
     false
+}
+
+/// The trace body's inner `(width, height)` for the detail drawn in the runtime
+/// popup area `(area_width, area_height)`.
+///
+/// The detail owns the popup's whole area; the trace sits below its header and
+/// optional children bar and above its dynamic footer, inside a border. This
+/// wraps [`super::trace::detail_trace_viewport`] so the key/mouse handlers can
+/// size their scroll clamp and page step with one call.
+fn trace_viewport(
+    detail: &TraceDetailPopup,
+    children: &SubagentListState,
+    area_width: u16,
+    area_height: u16,
+) -> (u16, u16) {
+    let prompt = super::trace::DetailPrompt::default();
+    super::trace::detail_trace_viewport(
+        detail,
+        children,
+        &prompt,
+        ratatui::layout::Rect::new(0, 0, area_width, area_height),
+    )
 }
 
 /// A background action's reply, tagged with the task it belongs to so a reply
@@ -3980,9 +4014,12 @@ fn handle_mouse(
             };
             match agents.detail.as_mut() {
                 Some(detail) => {
-                    detail
-                        .feed_mut()
-                        .scroll_clamped(lines, history_area.width, history_area.height)
+                    // Scroll by the TRACE body viewport, not the whole popup, so
+                    // the clamp matches what the renderer draws.
+                    let view = agents.children.clone();
+                    let (w, h) =
+                        trace_viewport(detail, &view, history_area.width, history_area.height);
+                    detail.feed_mut().scroll_clamped(lines, w, h)
                 }
                 None => {
                     let view = agents.children.clone();
@@ -13139,6 +13176,325 @@ mod tests {
         assert!(
             popup_offset > 0,
             "the wheel must scroll the detail trace (got {popup_offset})"
+        );
+    }
+
+    /// List mode: Space / Left / Right fold and unfold the selected parent, and
+    /// `f` flips the active-only filter. These keys were advertised in the list
+    /// footer but never wired, which left the tree un-navigable.
+    #[test]
+    fn agents_list_space_left_right_and_f_toggle_collapse_and_filter() {
+        let children = nested_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+
+        // The cursor starts on task-1 ("first child"), whose visible subtree is
+        // task-1 plus grand-a and grand-b.
+        let visible = |popup: &RuntimePopup| match popup {
+            RuntimePopup::Agents(agents) => agents.list.visible_nodes(&agents.children).len(),
+            _ => panic!("expected agents tab"),
+        };
+        let before = visible(&popup);
+        assert!(before >= 3, "nested items should show children: {before}");
+
+        // Space collapses task-1: its children drop out of the visible nodes.
+        agents_key(key(KeyCode::Char(' ')), &mut popup, &children);
+        let RuntimePopup::Agents(agents) = &popup else {
+            panic!("expected agents tab");
+        };
+        let collapsed = agents.list.visible_nodes(&agents.children).len();
+        assert!(
+            collapsed < before,
+            "Space must fold the selected parent ({before} -> {collapsed})"
+        );
+        assert!(agents.list.collapsed.contains("task-1"));
+
+        // Right expands it again.
+        agents_key(key(KeyCode::Right), &mut popup, &children);
+        let RuntimePopup::Agents(agents) = &popup else {
+            panic!("expected agents tab");
+        };
+        assert_eq!(
+            agents.list.visible_nodes(&agents.children).len(),
+            before,
+            "Right must expand the selected parent"
+        );
+
+        // Left collapses it once more.
+        agents_key(key(KeyCode::Left), &mut popup, &children);
+        let RuntimePopup::Agents(agents) = &popup else {
+            panic!("expected agents tab");
+        };
+        assert!(agents.list.collapsed.contains("task-1"));
+
+        // `f` flips the active-only filter and reconcile clears the stale fold so
+        // the (only) active rows stay visible.
+        agents_key(key(KeyCode::Char('f')), &mut popup, &children);
+        let RuntimePopup::Agents(agents) = &popup else {
+            panic!("expected agents tab");
+        };
+        assert!(
+            agents.list.active_only,
+            "`f` turns on the active-only filter"
+        );
+    }
+
+    /// Composing must ignore command chords: Ctrl+a is not the letter `a`.
+    #[test]
+    fn agents_compose_ignores_ctrl_chars() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        agents_key(key(KeyCode::Char('m')), &mut popup, &children);
+
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        agents_key(ctrl_a, &mut popup, &children);
+
+        let agents = agents_mut(&mut popup);
+        let detail = agents.detail.as_ref().expect("detail open");
+        assert_eq!(detail.input(), "", "Ctrl+a must not insert 'a'");
+    }
+
+    /// Tab must not switch tabs while a cancel confirmation is pending, not just
+    /// while composing.
+    #[test]
+    fn agents_tab_does_not_switch_while_confirming_cancel() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        {
+            let agents = agents_mut(&mut popup);
+            agents.awaiting_cancel = Some("tok".into());
+            agents.cancel_preview = Some(CancelPreviewInfo {
+                token: "tok".into(),
+                recursive: false,
+                affected_tasks: 1,
+                unmerged_deliveries: 0,
+            });
+        }
+
+        agents_key(key(KeyCode::Tab), &mut popup, &children);
+
+        assert!(
+            matches!(popup, RuntimePopup::Agents(_)),
+            "Tab must not switch tabs while a cancel is awaiting confirmation"
+        );
+    }
+
+    /// PageUp/PageDown move by the TRACE body viewport (not the whole popup, and
+    /// not one line), in both directions, and the top is reachable.
+    #[test]
+    fn agents_detail_page_up_down_scrolls_by_trace_viewport() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        {
+            let agents = agents_mut(&mut popup);
+            let detail = agents.detail.as_mut().unwrap();
+            for i in 0..80 {
+                detail.feed_mut().push_row(
+                    i + 1,
+                    "tool_call",
+                    &serde_json::json!({
+                        "type": "tool_call",
+                        "name": "bash",
+                        "summary": format!("cmd {i}"),
+                    })
+                    .to_string(),
+                    60,
+                );
+            }
+        }
+
+        // The expected page step is the trace body height for the 80x24 area the
+        // key helper uses. Compute it from the same pure helper the handlers use.
+        let expected = {
+            let agents = agents_mut(&mut popup);
+            let detail = agents.detail.as_ref().unwrap();
+            let view = agents.children.clone();
+            super::super::trace::detail_trace_viewport(
+                detail,
+                &view,
+                &super::super::trace::DetailPrompt::default(),
+                ratatui::layout::Rect::new(0, 0, 80, 24),
+            )
+            .1 as usize
+        };
+        assert!(
+            expected > 1,
+            "the trace viewport must be taller than a line"
+        );
+
+        let offset = |popup: &RuntimePopup| match popup {
+            RuntimePopup::Agents(a) => a.detail.as_ref().unwrap().feed().history().scroll_offset,
+            _ => panic!("expected agents"),
+        };
+
+        // Start at the bottom (`G` sets offset 0) so the trace overflows. Then a
+        // PageUp climbs to the very top and clamps exactly at `max_scroll_offset`
+        // computed for the TRACE viewport height, not the whole popup.
+        agents_key(key(KeyCode::Char('G')), &mut popup, &children);
+        assert_eq!(offset(&popup), 0, "G parks at the bottom");
+
+        let trace_max = {
+            let agents = agents_mut(&mut popup);
+            let detail = agents.detail.as_ref().unwrap();
+            let view = agents.children.clone();
+            let (w, h) = super::super::trace::detail_trace_viewport(
+                detail,
+                &view,
+                &super::super::trace::DetailPrompt::default(),
+                ratatui::layout::Rect::new(0, 0, 80, 24),
+            );
+            detail.feed().history().max_scroll_offset(w, h)
+        };
+
+        // Each full page from the bottom is exactly one viewport, until the last
+        // page clamps at the true top. Walk it and check both properties.
+        let mut previous = offset(&popup);
+        loop {
+            agents_key(key(KeyCode::PageUp), &mut popup, &children);
+            let now = offset(&popup);
+            assert!(now > previous, "PageUp advances toward the top");
+            if now == trace_max {
+                break;
+            }
+            assert_eq!(
+                now - previous,
+                expected,
+                "a non-final PageUp moves by the trace viewport height"
+            );
+            previous = now;
+        }
+        // The final (clamped) page lands exactly on the true trace top, which is
+        // only reachable because the clamp uses the TRACE height. With the old
+        // whole-popup height it would stop short.
+        assert_eq!(
+            offset(&popup),
+            trace_max,
+            "PageUp clamps at the true trace top (max_scroll_offset for the trace viewport)"
+        );
+        let at_top = offset(&popup);
+
+        // PageDown moves back down by the viewport from the top.
+        agents_key(key(KeyCode::PageDown), &mut popup, &children);
+        assert_eq!(
+            at_top.saturating_sub(offset(&popup)),
+            expected,
+            "PageDown moves by the trace viewport height"
+        );
+    }
+
+    /// A one-line Down is still exactly one line, distinct from a page.
+    #[test]
+    fn agents_detail_arrow_scrolls_one_line() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+        agents_key(key(KeyCode::Enter), &mut popup, &children);
+        {
+            let agents = agents_mut(&mut popup);
+            let detail = agents.detail.as_mut().unwrap();
+            for i in 0..80 {
+                detail.feed_mut().push_row(
+                    i + 1,
+                    "tool_call",
+                    &serde_json::json!({
+                        "type": "tool_call",
+                        "name": "bash",
+                        "summary": format!("cmd {i}"),
+                    })
+                    .to_string(),
+                    60,
+                );
+            }
+        }
+        // From the bottom, the first Down is a no-op; climb one page first so
+        // there is room to move, then a single Down must move exactly one line.
+        agents_key(key(KeyCode::Char('G')), &mut popup, &children);
+        agents_key(key(KeyCode::PageUp), &mut popup, &children);
+        let before = {
+            let agents = agents_mut(&mut popup);
+            agents
+                .detail
+                .as_ref()
+                .unwrap()
+                .feed()
+                .history()
+                .scroll_offset
+        };
+        agents_key(key(KeyCode::Down), &mut popup, &children);
+        let after = {
+            let agents = agents_mut(&mut popup);
+            agents
+                .detail
+                .as_ref()
+                .unwrap()
+                .feed()
+                .history()
+                .scroll_offset
+        };
+        assert_eq!(before.saturating_sub(after), 1, "Down is one line");
+    }
+
+    /// The mouse wheel on a LIST-level Agents popup moves the cursor and never
+    /// scrolls the main transcript.
+    #[test]
+    fn agents_mouse_wheel_moves_list_cursor_not_history() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children.clone())));
+
+        let (layout, history_area) = layout_80x24();
+        let mut hist = HistoryState::new();
+        for _ in 0..50 {
+            hist.push(
+                HistoryCell::UserMessage {
+                    text: "background transcript line".into(),
+                },
+                80,
+            );
+        }
+        let history_offset_before = hist.scroll_offset;
+
+        let selected_before = {
+            let agents = agents_mut(&mut popup);
+            agents
+                .list
+                .selected_id(&agents.children)
+                .map(str::to_string)
+        };
+
+        let registry = RunningTaskRegistry::new();
+        let mut pending_quit = false;
+        handle_mouse(
+            make_mouse(MouseEventKind::ScrollDown, 0, history_area.y),
+            &layout,
+            &mut popup,
+            &mut hist,
+            &registry,
+            &[],
+            &std::collections::HashMap::new(),
+            &mut pending_quit,
+        );
+
+        assert_eq!(
+            hist.scroll_offset, history_offset_before,
+            "the main transcript must not scroll under an open agents list"
+        );
+        let selected_after = {
+            let agents = agents_mut(&mut popup);
+            agents
+                .detail
+                .as_ref()
+                .map(|d| d.task_id().to_string())
+                .or_else(|| {
+                    agents
+                        .list
+                        .selected_id(&agents.children)
+                        .map(str::to_string)
+                })
+        };
+        assert_ne!(
+            selected_before, selected_after,
+            "the wheel must move the list cursor"
         );
     }
 
