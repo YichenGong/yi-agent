@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { useI18n } from "../lib/i18n";
 import type { Item, ToolStatus } from "../lib/protocol";
 import { toolCallSummary } from "../lib/toolSummary";
 import { useImageData, type ImageReadCall } from "../lib/useImageData";
@@ -21,11 +22,12 @@ function ToolImage({
   threadId: string | null;
   call: ImageReadCall;
 }) {
+  const { t } = useI18n();
   const { url, error } = useImageData(path, { threadId, call });
   if (error) {
     return (
       <div className="rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-xs text-red-300">
-        图片读取失败：{error}
+        {t("tool.image.readFailed", { error })}
       </div>
     );
   }
@@ -33,7 +35,7 @@ function ToolImage({
   return url ? (
     <img
       src={url}
-      alt="tool image"
+      alt={t("tool.image.alt")}
       data-testid="tool-image"
       className="max-h-64 max-w-full rounded border border-line"
     />
@@ -69,6 +71,7 @@ export function ToolCallCard({
    */
   onLoadFullItem?: (itemId: string) => Promise<void>;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [loadingFull, setLoadingFull] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -113,7 +116,7 @@ export function ToolCallCard({
       >
         <span className="text-fg-subtle">{open ? "▾" : "▸"}</span>
         <span className="font-mono font-medium text-fg">
-          {item.name || "(unknown tool)"}
+          {item.name || t("tool.unknownName")}
         </span>
         {summary && (
           <span className="min-w-0 truncate font-mono text-fg-muted" title={summary}>
@@ -129,35 +132,37 @@ export function ToolCallCard({
       <div id={regionId} hidden={!open} className="space-y-2 border-t border-line px-3 py-2">
         {truncated && (
           <div className="text-xs text-fg-subtle">
-            {loadingFull && <span>正在加载完整内容…</span>}
+            {loadingFull && <span>{t("tool.loadingFull")}</span>}
             {!loadingFull && loadError !== null && (
               <span className="text-red-300">
-                完整内容加载失败：{loadError}{" "}
+                {t("tool.loadFullFailed", { error: loadError })}{" "}
                 <button
                   type="button"
                   onClick={() => void triggerLoadFull()}
                   className="underline hover:text-fg"
                 >
-                  重试
+                  {t("common.retry")}
                 </button>
               </span>
             )}
             {!loadingFull && loadError === null && (
               <span>
-                内容已截断{" "}
+                {t("tool.truncated")}{" "}
                 <button
                   type="button"
                   onClick={() => void triggerLoadFull()}
                   className="underline hover:text-fg"
                 >
-                  加载完整内容
+                  {t("tool.loadFull")}
                 </button>
               </span>
             )}
           </div>
         )}
         <div>
-          <div className="mb-1 text-xs uppercase tracking-wide text-fg-subtle">Input</div>
+          <div className="mb-1 text-xs uppercase tracking-wide text-fg-subtle">
+            {t("tool.inputLabel")}
+          </div>
           <pre className="overflow-x-auto rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">
             {JSON.stringify(item.input, null, 2)}
           </pre>
@@ -171,7 +176,9 @@ export function ToolCallCard({
         )}
         {item.result !== undefined && (
           <div>
-            <div className="mb-1 text-xs uppercase tracking-wide text-fg-subtle">Result</div>
+            <div className="mb-1 text-xs uppercase tracking-wide text-fg-subtle">
+              {t("tool.resultLabel")}
+            </div>
             <pre className="max-h-64 overflow-y-auto rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">
               {item.result}
             </pre>

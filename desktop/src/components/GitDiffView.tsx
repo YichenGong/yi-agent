@@ -13,6 +13,7 @@ import { formatRelativeTime, RELATIVE_TIME_UNKNOWN } from "../lib/relativeTime";
 import type { CommitInfo, FileStat, ThreadDiffResult } from "../lib/protocol";
 import { parseUnifiedDiff, type FileDiff } from "../lib/gitDiff";
 import { parseLog, resolveKind, type LogEntry, type ViewFrame } from "../lib/viewFrame";
+import { useI18n } from "../lib/i18n";
 
 const DEFAULT_EXPANDED = 3;
 
@@ -73,9 +74,12 @@ function frameHasContent(f: ViewFrame | null | undefined): boolean {
 }
 
 /** 帧的可读基准标签：`session` → 「本次会话」，否则用 ref，都没有则「工作区」。 */
-function frameBaseLabel(f: ViewFrame): string {
-  if (f.baseKind === "session") return "本次会话";
-  return f.base ?? "工作区";
+function frameBaseLabel(
+  f: ViewFrame,
+  t: (key: "diff.base.session" | "diff.base.workspace") => string,
+): string {
+  if (f.baseKind === "session") return t("diff.base.session");
+  return f.base ?? t("diff.base.workspace");
 }
 
 /**
@@ -95,23 +99,28 @@ function FrameHead({
   note: string | null;
   onRefresh: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <>
       <div className="flex items-center justify-between px-3 py-2">
-        <span className="truncate text-xs text-fg-muted">对比 {baseLabel}</span>
+        <span className="truncate text-xs text-fg-muted">
+          {t("diff.compare", { base: baseLabel })}
+        </span>
         <button type="button" className="text-xs text-fg-subtle hover:text-fg-muted" onClick={onRefresh}>
-          刷新
+          {t("common.refresh")}
         </button>
       </div>
       <div className="flex items-center gap-2 px-3 pb-1">
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-fg-subtle">
-          {frame.command ?? "（结构化默认）"}
+          {frame.command ?? t("diff.structuredDefault")}
         </span>
-        {frame.timedOut && <span className="text-xs text-red-300">命令超时</span>}
-        {frame.truncated && <span className="text-xs text-amber-300">输出已截断</span>}
+        {frame.timedOut && <span className="text-xs text-red-300">{t("diff.timedOut")}</span>}
+        {frame.truncated && (
+          <span className="text-xs text-amber-300">{t("diff.outputTruncated")}</span>
+        )}
         {frame.exitCode !== null && (
           <span className={`text-xs ${frame.exitCode === 0 ? "text-fg-faint" : "text-red-300"}`}>
-            退出码 {frame.exitCode}
+            {t("diff.exitCode", { code: frame.exitCode })}
           </span>
         )}
       </div>
@@ -161,8 +170,9 @@ const FileBlock = memo(function FileBlock({ file, open }: { file: FileDiff; open
 
 /** `log` 原语：短 sha + 描述。丢弃解析不出的行（装饰、噪声）。 */
 function LogBlock({ entries }: { entries: LogEntry[] }) {
+  const { t } = useI18n();
   if (entries.length === 0) {
-    return <p className="px-3 pb-3 text-xs text-fg-faint">没有可显示的提交</p>;
+    return <p className="px-3 pb-3 text-xs text-fg-faint">{t("diff.noCommits")}</p>;
   }
   return (
     <ul className="px-3 pb-3">
@@ -178,9 +188,10 @@ function LogBlock({ entries }: { entries: LogEntry[] }) {
 
 /** `diff` 原语：复用 `parseUnifiedDiff`，无 hunk 的文件显式说明而不是留白。 */
 function FrameDiffBody({ text }: { text: string }) {
+  const { t } = useI18n();
   const files = parseUnifiedDiff(text);
   if (files.length === 0) {
-    return <p className="px-3 pb-3 text-xs text-fg-faint">没有可显示的改动</p>;
+    return <p className="px-3 pb-3 text-xs text-fg-faint">{t("diff.noChangesInFrame")}</p>;
   }
   return (
     <div className="px-3 pb-3">
@@ -195,9 +206,9 @@ function FrameDiffBody({ text }: { text: string }) {
             <span className="text-xs text-diff-del-fg">-{f.deletions}</span>
           </div>
           {f.binary ? (
-            <p className="px-1 pb-1 text-xs text-fg-faint">二进制文件，不显示内容</p>
+            <p className="px-1 pb-1 text-xs text-fg-faint">{t("diff.binary")}</p>
           ) : f.hunks.length === 0 ? (
-            <p className="px-1 pb-1 text-xs text-fg-faint">无内容变化</p>
+            <p className="px-1 pb-1 text-xs text-fg-faint">{t("diff.unchanged")}</p>
           ) : (
             <FileBlock file={f} open />
           )}
@@ -244,6 +255,7 @@ export function GitDiffView({
   /** 单文件正文懒加载：文件被截断、正文缺席时点标注回调（spec §5.6 D1）。 */
   onLoadFile?: (path: string) => void;
 }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const parsed = diff ? parseUnifiedDiff(diff.unifiedDiff) : [];
 
@@ -253,7 +265,7 @@ export function GitDiffView({
       <div className="flex min-h-0 flex-1 flex-col px-3 py-2">
         <div className="flex items-center gap-2">
           <button type="button" className="text-xs text-sky-300 hover:text-sky-200" onClick={onCloseCommit}>
-            ← 返回全部改动
+            {t("diff.backToAll")}
           </button>
           <span className="font-mono text-xs text-fg-muted">{activeCommit.sha.slice(0, 8)}</span>
         </div>
@@ -275,7 +287,7 @@ export function GitDiffView({
     return <p className="px-3 py-2 text-sm text-red-300">{error}</p>;
   }
   if (loading && !diff && !frameBody) {
-    return <p className="px-3 py-2 text-sm text-fg-subtle">正在计算 diff…</p>;
+    return <p className="px-3 py-2 text-sm text-fg-subtle">{t("diff.calculating")}</p>;
   }
   // 只有帧、没有结构化正文（没有快照，或快照为空）：头部/汇总行拿不到
   // commits/files，只画命令条 + 基准 + 正文。
@@ -286,7 +298,7 @@ export function GitDiffView({
         <div className="flex min-h-0 flex-1 flex-col">
           <FrameHead
             frame={frameBody}
-            baseLabel={frameBaseLabel(frameBody)}
+            baseLabel={frameBaseLabel(frameBody, t)}
             note={note}
             onRefresh={onRefresh}
           />
@@ -296,12 +308,17 @@ export function GitDiffView({
         </div>
       );
     }
-    if (!diff) return <p className="px-3 py-2 text-sm text-fg-subtle">尚无 diff 数据</p>;
+    if (!diff) return <p className="px-3 py-2 text-sm text-fg-subtle">{t("diff.none")}</p>;
     return (
       <div className="px-3 py-2 text-sm text-fg-muted">
-        <p>没有改动</p>
+        <p>{t("diff.empty")}</p>
         <p className="mt-1 text-xs text-fg-faint">
-          基准：{diff.baseKind === "session" ? "本次会话" : diff.base ?? "（无默认分支，仅看工作区）"}
+          {t("diff.basePrefix", {
+            base:
+              diff.baseKind === "session"
+                ? t("diff.base.session")
+                : diff.base ?? t("diff.base.noDefault"),
+          })}
         </p>
       </div>
     );
@@ -309,40 +326,48 @@ export function GitDiffView({
 
   // 帧存在且有内容时正文由它说了算；否则退回结构化 diff（一字不改的旧路径）。
   const { additions, deletions } = totals(diff.files);
-  const baseLabel = frameBody ? frameBaseLabel(frameBody) : diff.baseKind === "session" ? "本次会话" : diff.base ?? "工作区";
+  const baseLabel = frameBody
+    ? frameBaseLabel(frameBody, t)
+    : diff.baseKind === "session"
+      ? t("diff.base.session")
+      : diff.base ?? t("diff.base.workspace");
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center justify-between px-3 py-2">
         <span className="truncate text-xs text-fg-muted">
-          对比 {baseLabel}
+          {t("diff.compare", { base: baseLabel })}
           {diff.mergeBase && ` · merge-base ${diff.mergeBase.slice(0, 7)}`}
-          {` · ${diff.commits.length} commits · ${diff.files.length} files`}
+          {t("diff.counts", { commits: diff.commits.length, files: diff.files.length })}
           {` · +${additions} −${deletions}`}
         </span>
         <button type="button" className="text-xs text-fg-subtle hover:text-fg-muted" onClick={onRefresh}>
-          刷新
+          {t("common.refresh")}
         </button>
       </div>
       {frameBody && (
         <div className="flex items-center gap-2 px-3 pb-1">
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-fg-subtle">
-            {frameBody.command ?? "（结构化默认）"}
+            {frameBody.command ?? t("diff.structuredDefault")}
           </span>
-          {frameBody.timedOut && <span className="text-xs text-red-300">命令超时</span>}
-          {frameBody.truncated && <span className="text-xs text-amber-300">输出已截断</span>}
+          {frameBody.timedOut && (
+            <span className="text-xs text-red-300">{t("diff.timedOut")}</span>
+          )}
+          {frameBody.truncated && (
+            <span className="text-xs text-amber-300">{t("diff.outputTruncated")}</span>
+          )}
           {frameBody.exitCode !== null && (
             <span
               className={`text-xs ${frameBody.exitCode === 0 ? "text-fg-faint" : "text-red-300"}`}
             >
-              退出码 {frameBody.exitCode}
+              {t("diff.exitCode", { code: frameBody.exitCode })}
             </span>
           )}
         </div>
       )}
       {note && <p className="px-3 pb-1 text-xs text-sky-300">{note}</p>}
       {diff.truncated && (
-        <p className="px-3 pb-1 text-xs text-amber-300">diff 过长已截断，仅显示前一部分</p>
+        <p className="px-3 pb-1 text-xs text-amber-300">{t("diff.tooLong")}</p>
       )}
 
       {frameBody ? (
@@ -353,7 +378,7 @@ export function GitDiffView({
         <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
           {diff.commits.length > 0 && (
             <div className="mb-2">
-              <p className="text-xs text-fg-subtle">Commits</p>
+              <p className="text-xs text-fg-subtle">{t("diff.commits")}</p>
               <ul>
                 {diff.commits.map((c: CommitInfo) => (
                   <li key={c.sha}>
@@ -372,7 +397,7 @@ export function GitDiffView({
             </div>
           )}
 
-          <p className="text-xs text-fg-subtle">Files changed</p>
+          <p className="text-xs text-fg-subtle">{t("diff.filesChanged")}</p>
           <ul>
             {diff.files.map((f: FileStat, i: number) => {
               const open = expanded[f.path] ?? i < DEFAULT_EXPANDED;
@@ -396,14 +421,14 @@ export function GitDiffView({
                     <span className="text-xs text-diff-del-fg">-{f.deletions}</span>
                   </button>
                   {f.binary ? (
-                    <p className="px-1 pb-1 text-xs text-fg-faint">二进制文件，不显示内容</p>
+                    <p className="px-1 pb-1 text-xs text-fg-faint">{t("diff.binary")}</p>
                   ) : missingBody ? (
                     <button
                       type="button"
                       className="px-1 pb-1 text-left text-xs text-amber-300 hover:text-amber-200"
                       onClick={() => onLoadFile?.(f.path)}
                     >
-                      正文已截断，点击重新加载
+                      {t("diff.bodyTruncatedReload")}
                     </button>
                   ) : (
                     <FileBlock file={body ?? { ...f, hunks: [] }} open={open} />

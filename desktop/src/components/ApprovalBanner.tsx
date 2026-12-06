@@ -1,3 +1,4 @@
+import { useI18n } from "../lib/i18n";
 import type { ApprovalRequest } from "../lib/protocol";
 
 /**
@@ -16,6 +17,7 @@ export function ApprovalBanner({
   onJump: (threadId: string) => void;
   onDismiss: () => void;
 }) {
+  const { t } = useI18n();
   if (items.length === 0) return null;
   return (
     <div
@@ -25,24 +27,24 @@ export function ApprovalBanner({
     >
       <span className="min-w-0 truncate">
         {items.length === 1
-          ? "1 thread needs approval"
-          : `${items.length} threads need approval`}
+          ? t("approval.banner.one")
+          : t("approval.banner.many", { count: items.length })}
       </span>
       {items.map((r) => (
         <button
           key={r.id}
           type="button"
           onClick={() => onJump(r.params.thread_id)}
-          aria-label={`Jump to ${r.params.thread_id}`}
+          aria-label={t("approval.banner.jumpAria", { thread: r.params.thread_id })}
           className="rounded bg-amber-800/70 px-2 py-0.5 hover:bg-amber-700/70"
         >
-          {`Jump · ${r.params.tool_name}`}
+          {t("approval.banner.jump", { tool: r.params.tool_name })}
         </button>
       ))}
       <button
         type="button"
         onClick={onDismiss}
-        aria-label="Dismiss"
+        aria-label={t("approval.banner.dismiss")}
         className="ml-auto rounded px-1 text-amber-300 hover:text-amber-100"
       >
         ✕

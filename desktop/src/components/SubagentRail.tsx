@@ -18,6 +18,7 @@
  */
 import { type Ref, useState } from "react";
 import { formatCompact } from "../lib/compactNumber";
+import { useI18n } from "../lib/i18n";
 import { buildSubagentTree, type SubagentTreeNode } from "../lib/subagentTree";
 import {
   formatSubagentModel,
@@ -161,6 +162,7 @@ function TreeRow({
   onOpen: (taskId: string) => void;
   rowRef?: (taskId: string, node: HTMLButtonElement | null) => void;
 }) {
+  const { t } = useI18n();
   const { row, depth } = node;
   const state = subagentState(row.state);
   const tokens = rowTokens(row);
@@ -176,7 +178,11 @@ function TreeRow({
         aria-current={selected ? "true" : undefined}
         // 完整 taskId 与状态词恒在无障碍名里：屏幕外也要能分辨「哪一个、什么状态」。
         // 角色同理——徽标是颜色+边框信号，不写进名字的话读屏用户完全感知不到。
-        aria-label={`查看子 agent ${row.taskId}（${state.label}${roleLabel !== null ? `·${roleLabel}` : ""}）`}
+        aria-label={t("subagent.rail.rowAria", {
+          taskId: row.taskId,
+          state: state.label,
+          role: roleLabel !== null ? `·${roleLabel}` : "",
+        })}
         data-depth={depth}
         className={`group flex w-full min-w-0 items-start gap-2 border-l-2 py-1.5 pr-2 text-left transition-colors hover:bg-panel focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle ${
           selected ? "border-fg bg-raised" : "border-transparent"
@@ -253,6 +259,7 @@ function TreeRow({
 
 /** 空态：一条委派线索都没有时，说明这里会长出什么。 */
 function EmptyState() {
+  const { t } = useI18n();
   return (
     <div className="flex flex-col items-center justify-center gap-1.5 px-6 py-10 text-center">
       <svg
@@ -270,8 +277,8 @@ function EmptyState() {
         <path d="M4 2.5v11" />
         <path d="M9.6 6.6 11.8 8.7 9.6 10.8" />
       </svg>
-      <p className="text-sm text-fg-subtle">暂无子 agent</p>
-      <p className="text-xs text-fg-faint">委派子任务后，执行树与实时进展会显示在这里</p>
+      <p className="text-sm text-fg-subtle">{t("subagent.rail.empty")}</p>
+      <p className="text-xs text-fg-faint">{t("subagent.rail.emptyHint")}</p>
     </div>
   );
 }
@@ -297,6 +304,7 @@ export function SubagentRail({
   /** 每一行自己的节点，离开详情时把焦点还给点开它的那一行。 */
   rowRef?: (taskId: string, node: HTMLButtonElement | null) => void;
 }) {
+  const { t } = useI18n();
   const [filter, setFilter] = useState<"all" | "active">("all");
 
   const activeRows = rows.filter((row) => subagentState(row.state).active);
@@ -329,7 +337,7 @@ export function SubagentRail({
                 effectiveFilter === "all" ? "bg-raised text-fg" : "text-fg-muted hover:text-fg"
               }`}
             >
-              {`全部 ${rows.length}`}
+              {t("subagent.rail.filterAll", { count: rows.length })}
             </button>
             {activeCount > 0 && (
               <button
@@ -340,13 +348,13 @@ export function SubagentRail({
                   effectiveFilter === "active" ? "bg-raised text-fg" : "text-fg-muted hover:text-fg"
                 }`}
               >
-                {`进行中 ${activeCount}`}
+                {t("subagent.rail.filterActive", { count: activeCount })}
               </button>
             )}
           </div>
           {totalUsage > 0 && (
             <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg-faint">
-              {`总计 ${formatCompact(totalUsage)}`}
+              {t("subagent.rail.total", { usage: formatCompact(totalUsage) })}
             </span>
           )}
         </div>
@@ -376,21 +384,21 @@ export function SubagentRail({
 
   return (
     <aside
-      aria-label="子 agent"
+      aria-label={t("subagent.rail.asideAria")}
       className="flex w-72 min-w-0 shrink-0 flex-col border-l border-line bg-raised"
     >
       <div className="flex items-center justify-between gap-2 px-3 py-2">
         <h2 ref={headingRef} tabIndex={-1} className="truncate text-xs font-medium tracking-wide text-fg-muted">
-          子 agent
+          {t("subagent.rail.heading")}
         </h2>
         {onCollapse && (
           <button
             type="button"
-            aria-label="收起子 agent"
+            aria-label={t("subagent.rail.collapseAria")}
             className="shrink-0 text-xs text-fg-subtle hover:text-fg-muted"
             onClick={onCollapse}
           >
-            收起
+            {t("subagent.rail.collapse")}
           </button>
         )}
       </div>

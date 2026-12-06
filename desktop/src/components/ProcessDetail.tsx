@@ -28,11 +28,9 @@ import {
   requestsIdleSleepPrevention,
 } from "../lib/processes";
 import { ProcessStatusIcon } from "./ProcessStatusIcon";
+import { useI18n } from "../lib/i18n";
 
 type Stream = "stdout" | "stderr";
-
-/** `output === null`（首帧，还没读到）与「读到了但这一路是空的」是两件事。 */
-const READING = "正在读取输出…";
 
 /** 距底多少像素以内仍算「贴底」。与 `ChatView` 的追尾阈值保持一致。 */
 const FOLLOW_THRESHOLD_PX = 8;
@@ -61,6 +59,7 @@ export function ProcessDetail({
   onClose: () => void;
   onKill: () => Promise<void>;
 }) {
+  const { t } = useI18n();
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   /** 同步门闩：state 更新是异步的，双击确认按钮会在同一帧里各进一次。 */
@@ -86,7 +85,13 @@ export function ProcessDetail({
   const stderr = output?.stderr ?? "";
   const text = stream === "stdout" ? stdout : stderr;
   const stderrLines = countLines(stderr);
-  const placeholder = output === null ? READING : text.length === 0 ? `暂无 ${stream} 输出` : null;
+  // `output === null`（首帧，还没读到）与「读到了但这一路是空的」是两件事。
+  const placeholder =
+    output === null
+      ? t("process.detail.reading")
+      : text.length === 0
+        ? t("process.detail.emptyStream", { stream })
+        : null;
 
   // 进入或切换进程时把焦点交给标题：键盘用户需要落在面板里，而不是留在列表按钮上。
   useLayoutEffect(() => {
@@ -210,7 +215,7 @@ export function ProcessDetail({
 
   return (
     <section
-      aria-label={`进程详情 ${info.process_id}`}
+      aria-label={t("process.detail.aria", { id: info.process_id })}
       className="relative flex min-h-0 flex-1 flex-col border-t border-line bg-surface"
     >
       {/* 单行面包屑：左侧唯一的返回路径，右侧是完整信息开关。 */}
@@ -218,16 +223,17 @@ export function ProcessDetail({
         <button
           type="button"
           onClick={onClose}
-          aria-label="返回进程列表"
+          aria-label={t("process.detail.backAria")}
           className="min-w-0 truncate rounded px-1 py-0.5 text-xs text-fg-muted hover:bg-panel hover:text-fg"
         >
-          <span aria-hidden="true">‹ </span>全部
+          <span aria-hidden="true">‹ </span>
+          {t("process.detail.backAll")}
         </button>
         <button
           type="button"
           onClick={() => setInfoOpen((open) => !open)}
           aria-expanded={infoOpen}
-          aria-label="查看完整进程信息"
+          aria-label={t("process.detail.showInfo")}
           className="shrink-0 rounded px-1 text-xs text-fg-subtle hover:bg-panel hover:text-fg"
         >
           <span aria-hidden="true">ⓘ</span>
@@ -257,7 +263,7 @@ export function ProcessDetail({
               {info.pid !== null ? (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">pid {info.pid}</span>
+                  <span className="tabular-nums">{t("process.pid", { pid: info.pid })}</span>
                 </>
               ) : null}
               <span aria-hidden="true">·</span>
@@ -265,13 +271,15 @@ export function ProcessDetail({
               {terminal && info.exit_code !== null ? (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">退出码 {info.exit_code}</span>
+                  <span className="tabular-nums">
+                    {t("process.exitCode", { code: info.exit_code })}
+                  </span>
                 </>
               ) : null}
               {!terminal && sleeping ? (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span>防休眠</span>
+                  <span>{t("process.sleepGuard")}</span>
                 </>
               ) : null}
             </div>
@@ -288,19 +296,29 @@ export function ProcessDetail({
 
       {infoOpen ? (
         <dl className="grid shrink-0 grid-cols-[auto_1fr] gap-x-2 gap-y-1 border-b border-line px-3 py-2 text-xs">
-          <DetailRow label="命令">{info.command}</DetailRow>
-          <DetailRow label="工作目录">{info.cwd}</DetailRow>
-          <DetailRow label="进程 ID">{info.process_id}</DetailRow>
-          <DetailRow label="退出策略">
-            {info.on_exit === "kill" ? "会话结束时自动终止" : "会话结束后保留运行"}
+          <DetailRow label={t("process.detail.field.command")}>{info.command}</DetailRow>
+          <DetailRow label={t("process.detail.field.workdir")}>{info.cwd}</DetailRow>
+          <DetailRow label={t("process.detail.field.processId")}>
+            {info.process_id}
           </DetailRow>
-          <DetailRow label="防休眠">{sleeping ? "已开启" : "未开启"}</DetailRow>
+          <DetailRow label={t("process.detail.field.onExit")}>
+            {info.on_exit === "kill"
+              ? t("process.detail.onExit.kill")
+              : t("process.detail.onExit.keep")}
+          </DetailRow>
+          <DetailRow label={t("process.sleepGuard")}>
+            {sleeping ? t("process.detail.sleepOn") : t("process.detail.sleepOff")}
+          </DetailRow>
         </dl>
       ) : null}
 
       {/* 分段 Tab + 复制。行数与红点只属于 stderr：stdout 是常态，不需要提醒。 */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-1.5">
-        <div role="tablist" aria-label="输出流" className="flex min-w-0 items-center gap-1">
+        <div
+          role="tablist"
+          aria-label={t("process.detail.streamAria")}
+          className="flex min-w-0 items-center gap-1"
+        >
           <button
             type="button"
             role="tab"
@@ -336,14 +354,14 @@ export function ProcessDetail({
           disabled={copyText.length === 0}
           className="shrink-0 rounded px-1.5 py-0.5 text-xs text-fg-muted hover:bg-panel hover:text-fg disabled:cursor-not-allowed disabled:text-fg-faint"
         >
-          {copied ? "已复制" : "复制"}
+          {copied ? t("common.copied") : t("common.copy")}
         </button>
       </div>
 
       <div className="relative flex min-h-0 flex-1 flex-col">
         {output?.truncated ? (
           <div className="shrink-0 border-b border-line bg-panel px-3 py-1 text-xs text-trace-warning">
-            较早输出已滚出缓冲区
+            {t("process.detail.scrolledOut")}
           </div>
         ) : null}
         {/*
@@ -370,10 +388,10 @@ export function ProcessDetail({
           <button
             type="button"
             onClick={jumpToLatest}
-            aria-label="回到最新输出"
+            aria-label={t("process.detail.jumpToLatestAria")}
             className="absolute bottom-2 right-2 rounded border border-line-strong bg-panel px-2 py-1 text-xs text-fg-muted shadow hover:text-fg"
           >
-            <span aria-hidden="true">回到最新 ↓</span>
+            <span aria-hidden="true">{t("process.detail.jumpToLatest")}</span>
           </button>
         ) : null}
       </div>
@@ -392,12 +410,18 @@ export function ProcessDetail({
                 }}
                 className="rounded border border-trace-danger/40 px-2.5 py-1 text-xs text-trace-danger hover:bg-diff-del-bg"
               >
-                终止进程
+                {t("process.detail.kill")}
               </button>
             </div>
           ) : (
-            <div role="region" aria-label="确认终止进程" className="flex flex-col gap-1.5">
-              <p className="truncate text-xs text-fg">确定终止 {name}？</p>
+            <div
+              role="region"
+              aria-label={t("process.detail.confirmAria")}
+              className="flex flex-col gap-1.5"
+            >
+              <p className="truncate text-xs text-fg">
+                {t("process.detail.confirm", { name })}
+              </p>
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
@@ -405,7 +429,7 @@ export function ProcessDetail({
                   disabled={killing}
                   className="rounded px-2 py-1 text-xs text-fg-muted hover:text-fg disabled:cursor-not-allowed disabled:text-fg-faint"
                 >
-                  取消
+                  {t("common.cancel")}
                 </button>
                 <button
                   type="button"
@@ -413,12 +437,12 @@ export function ProcessDetail({
                   disabled={killing}
                   className="rounded bg-trace-danger px-2 py-1 text-xs font-medium text-surface disabled:cursor-not-allowed disabled:opacity-70"
                 >
-                  {killing ? "终止中…" : "确认终止"}
+                  {killing ? t("process.detail.killing") : t("process.detail.confirmKill")}
                 </button>
               </div>
               {killError ? (
                 <p role="alert" className="text-right text-xs text-trace-danger">
-                  终止失败，请重试
+                  {t("process.detail.killFailed")}
                 </p>
               ) : null}
             </div>
