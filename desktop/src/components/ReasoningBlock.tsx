@@ -1,30 +1,35 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { prefersReducedMotion } from "../lib/prefersReducedMotion";
 import {
-  pickNextMarqueeCursor,
-  splitReasoningLines,
-} from "../lib/reasoningMarquee";
+  PREVIEW_LINES,
+  computeRevealStep,
+  sliceHighlightTail,
+  wrapReasoningLines,
+  type WrappedLine,
+} from "../lib/reasoningStream";
 import { supportsWaapi } from "../lib/spinPhase";
 import { useSpinPhase } from "../lib/useSpinPhase";
 
-/** 单次向上翻页时长（ms）：干脆紧凑，形成「字跳得很快」的节奏感。 */
-const FLIP_DURATION_MS = 110;
+/** 满 3 行后新行折出时的整块上推时长（ms）。 */
+const PUSH_DURATION_MS = 85;
 
-/** 兜底落地超时（ms）：防隐藏标签页或跳帧导致 `transitionend` 不触发。 */
-const FLIP_FALLBACK_MS = FLIP_DURATION_MS + 50;
+/** 兜底落地超时（ms）：防隐藏标签页或 jsdom 不触发 `transitionend`。 */
+const PUSH_FALLBACK_MS = PUSH_DURATION_MS + 50;
 
-/** 上下边缘渐隐遮罩：让顶出顶部与滑入底部的文字自然淡入淡出。 */
-const MARQUEE_MASK =
-  "linear-gradient(to bottom, transparent 0%, black 18%, black 82%, transparent 100%)";
+/** 仅顶部雾化渐隐，底部保持 100% 清晰，让当前正在写入的末行锐利可读。 */
+const TOP_FOG_MASK =
+  "linear-gradient(to bottom, transparent 0%, black 38%, black 100%)";
 
 /**
- * 折叠态 CoT 思考块。
+ * 折叠态 CoT 思考块（三行逐字高速吐出 + 聚光前沿 + 字元微弹入）。
  *
- * - 思考进行中（`streaming === true`）且默认折叠时：单行内联展示 10px 细环旋转标 +
- *   「思考」 + 竖分隔 + 单行纵向快翻走马灯（`1lh` 高，上下渐隐遮罩）。
- * - 思考结束（`streaming === false`）且折叠时：静默收拢回极简 `▸ 思考`，单行高度不变，
- *   零垂直布局抖动。
- * - 点击整条头部随时展开/收起完整思考正文；展开时隐藏单行快翻窗，避免内容重复。
+ * - 全站统一「3 行预览 ↔ 展开全文」两态：
+ *   - 思考进行中（`streaming === true`）：通过 `requestAnimationFrame` 弹性逐字吐出，
+ *     末行叠加聚光前沿、75ms 微弹入（`.cot-char-pop`）与细竖光标；超过 3 行时触发
+ *     4 行轨道 `translateY(-1lh)` 顺滑上推并开启顶部雾化遮罩。
+ *   - 思考结束（`streaming === false`，含历史对话）：保留最后 3 行静态预览（`text-fg-faint`），
+ *     零 `rAF`、零光标、零高度抖动；超过 3 行时保留顶部雾化作为折叠提示。
+ *   - 展开态：隐藏 3 行预览窗，仅头部按钮负责收起，正文区可自由框选复制。
  */
 export function ReasoningBlock({
   text,
@@ -36,151 +41,301 @@ export function ReasoningBlock({
   streaming?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const reduced = prefersReducedMotion();
+
+  const chars = useMemo(() => Array.from(text), [text]);
+  const totalChars = chars.length;
+
+  // 挂载时即同步到当前完整文本：历史块零 rAF；流式块从后续新 delta 开始逐字吐出。
+  const [reveal, setReveal] = useState<{ count: number; freshFrom: number }>(() => ({
+    count: totalChars,
+    freshFrom: totalChars,
+  }));
+
+  // 追踪是否正处于“思考刚结束的短暂冲刷”阶段，避免历史块误启动 rAF。
+  const wasStreamingRef = useRef(streaming);
+  const [flushing, setFlushing] = useState(false);
+
+  // `streaming` 从 true 切到 false 且仍有未吐完的字符时进入短暂冲刷。
+  useEffect(() => {
+    const wasStreaming = wasStreamingRef.current;
+    wasStreamingRef.current = streaming;
+    if (streaming) {
+      setFlushing(false);
+      return;
+    }
+    if (wasStreaming && !reduced && !expanded && !redacted) {
+      setFlushing((prev) => prev || reveal.count < totalChars);
+    } else {
+      setFlushing(false);
+      setReveal({ count: totalChars, freshFrom: totalChars });
+    }
+  }, [streaming, reduced, expanded, redacted, totalChars]);
+
+  // 降级模式、已展开或 redacted 时直接对齐末尾，不保留积压。
+  useEffect(() => {
+    if (reduced || expanded || redacted || (!streaming && !flushing)) {
+      setReveal({ count: totalChars, freshFrom: totalChars });
+    }
+  }, [reduced, expanded, redacted, streaming, flushing, totalChars]);
+
+  // rAF 驱动的弹性逐字吐出：仅在流式/冲刷且存在积压时运行，零空闲开销。
+  const targetCharsRef = useRef(totalChars);
+  targetCharsRef.current = totalChars;
+  const flushingRef = useRef(flushing);
+  flushingRef.current = flushing;
+
+  const shouldAnimateChars =
+    !reduced && !expanded && !redacted && (streaming || flushing);
+
+  useEffect(() => {
+    if (!shouldAnimateChars) return;
+    if (reveal.count >= totalChars) {
+      if (flushing) setFlushing(false);
+      return;
+    }
+
+    const frameId = window.requestAnimationFrame(() => {
+      setReveal((prev) => {
+        const target = targetCharsRef.current;
+        const backlog = target - prev.count;
+        if (backlog <= 0) {
+          if (flushingRef.current) setFlushing(false);
+          return prev;
+        }
+        const step = computeRevealStep(backlog, flushingRef.current);
+        const nextCount = Math.min(target, prev.count + step);
+        if (flushingRef.current && nextCount >= target) {
+          setFlushing(false);
+        }
+        return { count: nextCount, freshFrom: prev.count };
+      });
+    });
+
+    return () => window.cancelAnimationFrame(frameId);
+  }, [shouldAnimateChars, reveal.count, totalChars, flushing]);
+
+  const effectiveCount = shouldAnimateChars
+    ? Math.min(reveal.count, totalChars)
+    : totalChars;
+
+  const visibleText = useMemo(() => {
+    if (redacted || expanded) return "";
+    if (effectiveCount >= totalChars) return text;
+    return chars.slice(0, effectiveCount).join("");
+  }, [redacted, expanded, effectiveCount, totalChars, text, chars]);
 
   const lines = useMemo(
-    () => (streaming && !redacted && !expanded ? splitReasoningLines(text) : []),
-    [streaming, redacted, expanded, text],
+    () => (redacted || expanded ? [] : wrapReasoningLines(visibleText)),
+    [redacted, expanded, visibleText],
   );
-  const showMarquee = streaming && !redacted && !expanded && lines.length > 0;
 
-  const [cursor, setCursor] = useState(() => Math.max(0, lines.length - 1));
-  const [phase, setPhase] = useState<"idle" | "moving">("idle");
-  const [nextIndex, setNextIndex] = useState(0);
+  const showPreview = !redacted && !expanded && lines.length > 0;
+  const isActivelyAnimating =
+    showPreview && !reduced && (streaming || flushing);
 
-  const spinnerRef = useRef<HTMLSpanElement>(null);
-  const reduced = prefersReducedMotion();
-  useSpinPhase(spinnerRef, streaming && !reduced);
+  // 4 行垂直上推轨道状态
+  const [windowStart, setWindowStart] = useState(() =>
+    Math.max(0, lines.length - PREVIEW_LINES),
+  );
+  const [scrollPhase, setScrollPhase] = useState<"idle" | "moving">("idle");
+  const [nextWindowStart, setNextWindowStart] = useState(0);
 
-  // 走马灯隐藏（收拢或展开）时复位阶段，避免下次再显示时卡在半截 moving。
   useEffect(() => {
-    if (!showMarquee) {
-      setPhase("idle");
+    if (!showPreview) {
+      setScrollPhase("idle");
+      setWindowStart(0);
       return;
     }
-    setCursor((prev) => {
-      if (lines.length === 0) return 0;
-      return prev >= lines.length ? lines.length - 1 : prev;
-    });
-  }, [showMarquee, lines.length]);
-
-  // 有新行顶出来时启动一次 110ms 上滑翻页（reduced-motion 直接跳到最新行）。
-  useEffect(() => {
-    if (!showMarquee || phase !== "idle") return;
-    const last = lines.length - 1;
-    if (last <= cursor) return;
-    if (prefersReducedMotion()) {
-      setCursor(last);
+    const maxStart = Math.max(0, lines.length - PREVIEW_LINES);
+    if (!isActivelyAnimating) {
+      setScrollPhase("idle");
+      setWindowStart(maxStart);
       return;
     }
-    setNextIndex(pickNextMarqueeCursor(cursor, lines.length));
-    setPhase("moving");
-  }, [showMarquee, phase, cursor, lines.length]);
+    setWindowStart((prev) => (prev > maxStart ? maxStart : prev));
+  }, [showPreview, isActivelyAnimating, lines.length]);
 
-  // 兜底定时器：确保隐藏 tab / jsdom 等不触发 transitionend 的环境也能正常落地。
   useEffect(() => {
-    if (phase !== "moving") return;
+    if (!showPreview || !isActivelyAnimating || scrollPhase !== "idle") return;
+    const maxStart = Math.max(0, lines.length - PREVIEW_LINES);
+    if (maxStart <= windowStart) return;
+    setNextWindowStart(maxStart);
+    setScrollPhase("moving");
+  }, [showPreview, isActivelyAnimating, scrollPhase, windowStart, lines.length]);
+
+  useEffect(() => {
+    if (scrollPhase !== "moving") return;
     const timer = setTimeout(() => {
-      setCursor(nextIndex);
-      setPhase("idle");
-    }, FLIP_FALLBACK_MS);
+      setWindowStart(nextWindowStart);
+      setScrollPhase("idle");
+    }, PUSH_FALLBACK_MS);
     return () => clearTimeout(timer);
-  }, [phase, nextIndex]);
+  }, [scrollPhase, nextWindowStart]);
 
-  const finishFlip = () => {
-    if (phase !== "moving") return;
-    setCursor(nextIndex);
-    setPhase("idle");
+  const finishPush = () => {
+    if (scrollPhase !== "moving") return;
+    setWindowStart(nextWindowStart);
+    setScrollPhase("idle");
   };
 
-  const safeCursor = lines.length > 0 ? Math.min(cursor, lines.length - 1) : 0;
-  const safeNext = lines.length > 0 ? Math.min(nextIndex, lines.length - 1) : 0;
-  const trackRows =
-    phase === "moving" ? [lines[safeCursor], lines[safeNext]] : [lines[safeCursor] ?? ""];
+  const spinnerRef = useRef<HTMLSpanElement>(null);
+  useSpinPhase(spinnerRef, streaming && !reduced);
+
+  const maxStart = Math.max(0, lines.length - PREVIEW_LINES);
+  const safeStart = Math.min(windowStart, maxStart);
+  const safeNextStart = Math.min(nextWindowStart, maxStart);
+
+  // moving 阶段渲染 4 行：[旧顶行, 新第1行, 新第2行, 新第3行]；idle 阶段渲染当前可见 1–3 行
+  const trackRows: WrappedLine[] = useMemo(() => {
+    if (!showPreview) return [];
+    if (scrollPhase === "moving") {
+      const leaving = lines[safeStart];
+      const incoming = lines.slice(safeNextStart, safeNextStart + PREVIEW_LINES);
+      return leaving ? [leaving, ...incoming] : incoming;
+    }
+    return lines.slice(safeStart, safeStart + PREVIEW_LINES);
+  }, [showPreview, scrollPhase, lines, safeStart, safeNextStart]);
+
+  const hasHiddenLinesAbove =
+    lines.length > PREVIEW_LINES || scrollPhase === "moving";
+
+  const handleToggle = () => {
+    setExpanded((wasExpanded) => {
+      const nextExpanded = !wasExpanded;
+      if (!nextExpanded) {
+        // 收起时直接同步到最新文本，避免重播已看过的历史
+        setFlushing(false);
+        setReveal({ count: totalChars, freshFrom: totalChars });
+        const latestLines = redacted ? [] : wrapReasoningLines(text);
+        setWindowStart(Math.max(0, latestLines.length - PREVIEW_LINES));
+        setScrollPhase("idle");
+      }
+      return nextExpanded;
+    });
+  };
+
+  // 将全局码点 `freshFrom` 映射到规范化后的行坐标：用当前总规范化长度反推本帧新增量。
+  const freshCount = Math.max(0, effectiveCount - reveal.freshFrom);
+  const lastLine = lines[lines.length - 1];
+  const freshFromNormalized = lastLine
+    ? Math.max(0, lastLine.endChar - freshCount)
+    : 0;
+
+  const headerContent = (
+    <span className="flex w-full max-w-full items-center gap-1.5 text-left font-medium hover:text-fg-muted">
+      <span aria-hidden="true" className="shrink-0">
+        {expanded ? "▾" : "▸"}
+      </span>
+      {streaming && (
+        <span
+          ref={spinnerRef}
+          aria-hidden="true"
+          data-reasoning-spinner=""
+          className={[
+            "size-2.5 shrink-0 rounded-full border-[1.5px] border-line-strong border-t-fg-muted",
+            !reduced && !supportsWaapi() ? "motion-safe:animate-spin" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+        />
+      )}
+      <span className="shrink-0">思考</span>
+    </span>
+  );
+
+  const previewViewport = showPreview ? (
+    <span
+      aria-hidden="true"
+      data-reasoning-preview=""
+      data-reasoning-masked={hasHiddenLinesAbove ? "true" : "false"}
+      className="relative mt-1 block w-full overflow-hidden text-left font-normal text-fg-faint"
+      style={{
+        height: hasHiddenLinesAbove ? `${PREVIEW_LINES}lh` : undefined,
+        maskImage: hasHiddenLinesAbove ? TOP_FOG_MASK : undefined,
+        WebkitMaskImage: hasHiddenLinesAbove ? TOP_FOG_MASK : undefined,
+      }}
+    >
+      <span
+        data-reasoning-track=""
+        className="block"
+        style={{
+          transform:
+            scrollPhase === "moving" ? "translateY(-1lh)" : "translateY(0px)",
+          transition:
+            reduced || scrollPhase !== "moving"
+              ? "none"
+              : `transform ${PUSH_DURATION_MS}ms ease-out`,
+        }}
+        onTransitionEnd={scrollPhase === "moving" ? finishPush : undefined}
+      >
+        {trackRows.map((row, idx) => {
+          const isLastActiveRow =
+            isActivelyAnimating && idx === trackRows.length - 1;
+          if (!isLastActiveRow) {
+            return (
+              <span
+                key={`${row.startChar}-${idx}`}
+                className="block truncate whitespace-nowrap"
+                style={{ height: "1lh" }}
+              >
+                {row.text}
+              </span>
+            );
+          }
+
+          const slices = sliceHighlightTail(row, freshFromNormalized);
+          return (
+            <span
+              key={`${row.startChar}-${idx}`}
+              className="block truncate whitespace-nowrap"
+              style={{ height: "1lh" }}
+            >
+              {slices.base}
+              {slices.warm && (
+                <span className="text-fg-subtle">{slices.warm}</span>
+              )}
+              {slices.bright && (
+                <span className="text-fg-muted">{slices.bright}</span>
+              )}
+              {slices.fresh.map(({ ch, key }) =>
+                ch === " " ? (
+                  <span key={key}> </span>
+                ) : (
+                  <span
+                    key={key}
+                    data-reasoning-fresh=""
+                    className="cot-char-pop text-fg"
+                  >
+                    {ch}
+                  </span>
+                ),
+              )}
+              <span
+                aria-hidden="true"
+                data-reasoning-cursor=""
+                className="ml-px inline-block h-[0.95em] w-[1.5px] align-[-0.12em] bg-fg-muted/80"
+              />
+            </span>
+          );
+        })}
+      </span>
+    </span>
+  ) : null;
 
   return (
     <div
       data-testid="reasoning-block"
-      className={
-        showMarquee
-          ? "my-1 max-w-[min(100%,34rem)] self-start rounded-md border border-line px-2 py-1 text-xs text-fg-subtle"
-          : "my-1 self-start rounded-md border border-line px-2 py-1 text-xs text-fg-subtle"
-      }
+      className="my-1 max-w-[min(100%,38rem)] self-start rounded-md border border-line px-2.5 py-1.5 text-xs text-fg-subtle"
     >
       <button
         type="button"
         aria-expanded={expanded}
-        onClick={() => {
-          setExpanded((wasExpanded) => {
-            const nextExpanded = !wasExpanded;
-            // 从展开切回折叠时直接定位到最新行，避免从第 0 行重播。
-            if (!nextExpanded && streaming && !redacted) {
-              const currentLines = splitReasoningLines(text);
-              setCursor(Math.max(0, currentLines.length - 1));
-              setPhase("idle");
-            }
-            return nextExpanded;
-          });
-        }}
-        className="flex w-full max-w-full items-center gap-1.5 text-left font-medium hover:text-fg-muted"
+        onClick={handleToggle}
+        className="block w-full max-w-full text-left"
       >
-        <span aria-hidden="true" className="shrink-0">
-          {expanded ? "▾" : "▸"}
-        </span>
-        {streaming && (
-          <span
-            ref={spinnerRef}
-            aria-hidden="true"
-            data-reasoning-spinner=""
-            className={[
-              "size-2.5 shrink-0 rounded-full border-[1.5px] border-line-strong border-t-fg-muted",
-              !reduced && !supportsWaapi() ? "motion-safe:animate-spin" : "",
-            ]
-              .filter(Boolean)
-              .join(" ")}
-          />
-        )}
-        <span className="shrink-0">思考</span>
-        {showMarquee && (
-          <>
-            <span
-              aria-hidden="true"
-              className="h-[0.85em] w-px shrink-0 bg-line-strong/60"
-            />
-            <span
-              aria-hidden="true"
-              data-reasoning-marquee=""
-              className="relative min-w-0 flex-1 overflow-hidden font-normal text-fg-faint"
-              style={{
-                height: "1lh",
-                maskImage: MARQUEE_MASK,
-                WebkitMaskImage: MARQUEE_MASK,
-              }}
-            >
-              <span
-                data-reasoning-track=""
-                className="block"
-                style={{
-                  transform: phase === "moving" ? "translateY(-1lh)" : "translateY(0px)",
-                  transition:
-                    reduced || phase !== "moving"
-                      ? "none"
-                      : `transform ${FLIP_DURATION_MS}ms ease-out`,
-                }}
-                onTransitionEnd={phase === "moving" ? finishFlip : undefined}
-              >
-                {trackRows.map((row, idx) => (
-                  <span
-                    key={`${safeCursor}-${idx}`}
-                    className="block truncate whitespace-nowrap"
-                    style={{ height: "1lh" }}
-                  >
-                    {row}
-                  </span>
-                ))}
-              </span>
-            </span>
-          </>
-        )}
+        {headerContent}
+        {previewViewport}
       </button>
       {expanded && (
         <div className="mt-1 whitespace-pre-wrap">

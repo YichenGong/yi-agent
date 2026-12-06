@@ -3,6 +3,29 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ReasoningBlock } from "./ReasoningBlock";
 
+function mockRafQueue() {
+  const callbacks: FrameRequestCallback[] = [];
+  const spy = vi
+    .spyOn(window, "requestAnimationFrame")
+    .mockImplementation((cb: FrameRequestCallback) => {
+      callbacks.push(cb);
+      return callbacks.length;
+    });
+  const cancelSpy = vi
+    .spyOn(window, "cancelAnimationFrame")
+    .mockImplementation(() => {});
+  const flushFrame = (count = 1) => {
+    for (let i = 0; i < count; i += 1) {
+      const next = callbacks.shift();
+      if (!next) break;
+      act(() => {
+        next(performance.now());
+      });
+    }
+  };
+  return { spy, cancelSpy, callbacks, flushFrame };
+}
+
 describe("ReasoningBlock", () => {
   afterEach(() => {
     cleanup();
@@ -10,99 +33,157 @@ describe("ReasoningBlock", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders minimal collapsed label when settled (streaming=false)", () => {
-    render(<ReasoningBlock text="一段历史思考内容。" streaming={false} />);
-    const block = screen.getByTestId("reasoning-block");
-    expect(block.className).toContain("text-fg-subtle");
-    const toggle = screen.getByRole("button", { name: /思考/ });
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(block.querySelector("[data-reasoning-marquee]")).toBeNull();
-    expect(block.querySelector("[data-reasoning-spinner]")).toBeNull();
-    expect(screen.queryByText("一段历史思考内容。")).toBeNull();
-  });
-
-  it("shows single-line marquee and spinner while streaming and collapsed", () => {
-    render(<ReasoningBlock text="正在检查 session.ts 里的事件路由逻辑。" streaming={true} />);
-    const block = screen.getByTestId("reasoning-block");
-    const marquee = block.querySelector("[data-reasoning-marquee]");
-    expect(marquee).not.toBeNull();
-    expect(marquee?.getAttribute("aria-hidden")).toBe("true");
-    expect(block.querySelector("[data-reasoning-spinner]")).not.toBeNull();
-    expect(marquee?.textContent).toContain("正在检查 session.ts 里的事件路由逻辑。");
-  });
-
-  it("scrolls vertically to new lines as streaming text grows and settles cleanly", () => {
-    vi.useFakeTimers();
-    const { rerender } = render(
-      <ReasoningBlock text="第一段思考内容完成。" streaming={true} />,
-    );
-    const block = screen.getByTestId("reasoning-block");
-    expect(block.querySelector("[data-reasoning-marquee]")?.textContent).toContain(
-      "第一段思考内容完成。",
-    );
-
-    rerender(
+  it("renders static 3-line preview for settled/history block without scheduling rAF", () => {
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+    render(
       <ReasoningBlock
-        text="第一段思考内容完成。第二段思考内容正在生成。"
-        streaming={true}
+        text={"第一行历史思考。\n第二行历史思考。\n第三行历史思考。\n第四行历史思考。"}
+        streaming={false}
       />,
     );
-    // Moving phase renders 2-row track with translateY(-1lh)
+    const block = screen.getByTestId("reasoning-block");
+    const toggle = screen.getByRole("button", { name: /思考/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(block.querySelector("[data-reasoning-spinner]")).toBeNull();
+    expect(block.querySelector("[data-reasoning-cursor]")).toBeNull();
+
+    const preview = block.querySelector("[data-reasoning-preview]");
+    expect(preview).not.toBeNull();
+    expect(preview?.getAttribute("aria-hidden")).toBe("true");
+    expect(preview?.getAttribute("data-reasoning-masked")).toBe("true");
+    expect(preview?.textContent).toContain("第二行历史思考。");
+    expect(preview?.textContent).toContain("第三行历史思考。");
+    expect(preview?.textContent).toContain("第四行历史思考。");
+    expect(preview?.textContent).not.toContain("第一行历史思考。");
+    expect(rafSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not apply top fade mask when total lines <= 3", () => {
+    render(<ReasoningBlock text={"短思考第一行。\n短思考第二行。"} streaming={false} />);
+    const block = screen.getByTestId("reasoning-block");
+    const preview = block.querySelector("[data-reasoning-preview]");
+    expect(preview).not.toBeNull();
+    expect(preview?.getAttribute("data-reasoning-masked")).toBe("false");
+    expect(preview?.textContent).toContain("短思考第一行。");
+    expect(preview?.textContent).toContain("短思考第二行。");
+  });
+
+  it("reveals characters via rAF with fresh pop-in spans and trailing cursor while streaming", () => {
+    const { flushFrame } = mockRafQueue();
+    const { rerender } = render(<ReasoningBlock text="" streaming={true} />);
+    const block = screen.getByTestId("reasoning-block");
+    expect(block.querySelector("[data-reasoning-preview]")).toBeNull();
+    expect(block.querySelector("[data-reasoning-spinner]")).not.toBeNull();
+
+    rerender(<ReasoningBlock text="你好世界" streaming={true} />);
+    // Frame 1: backlog = 4 -> reveals 1 char ("你")
+    flushFrame(1);
+    const preview = block.querySelector("[data-reasoning-preview]");
+    expect(preview?.textContent).toBe("你");
+    expect(block.querySelectorAll("[data-reasoning-fresh]").length).toBe(1);
+    expect(block.querySelector("[data-reasoning-cursor]")).not.toBeNull();
+
+    // Frame 2..4: reveals remaining 3 chars one by one
+    flushFrame(3);
+    expect(preview?.textContent).toBe("你好世界");
+  });
+
+  it("keeps last 3 lines statically and removes cursor/spinner after streaming settles", () => {
+    const { flushFrame } = mockRafQueue();
+    const text = "第一行。\n第二行。\n第三行。\n第四行。";
+    const { rerender } = render(<ReasoningBlock text="" streaming={true} />);
+    rerender(<ReasoningBlock text={text} streaming={true} />);
+    // Advance partially so some backlog remains when streaming ends
+    flushFrame(2);
+
+    rerender(<ReasoningBlock text={text} streaming={false} />);
+    // Flush remaining frames (<= 40 chars flushes rapidly)
+    flushFrame(10);
+
+    const block = screen.getByTestId("reasoning-block");
+    expect(block.querySelector("[data-reasoning-spinner]")).toBeNull();
+    expect(block.querySelector("[data-reasoning-cursor]")).toBeNull();
+    expect(block.querySelectorAll("[data-reasoning-fresh]").length).toBe(0);
+    const preview = block.querySelector("[data-reasoning-preview]");
+    expect(preview).not.toBeNull();
+    expect(preview?.textContent).toContain("第二行。");
+    expect(preview?.textContent).toContain("第三行。");
+    expect(preview?.textContent).toContain("第四行。");
+    expect(preview?.textContent).not.toContain("第一行。");
+  });
+
+  it("triggers 4-row vertical push-up animation when a 4th line appears", () => {
+    vi.useFakeTimers();
+    const { flushFrame } = mockRafQueue();
+    const initial = "第一行内容。\n第二行内容。\n第三行内容。";
+    const { rerender } = render(<ReasoningBlock text={initial} streaming={true} />);
+    const block = screen.getByTestId("reasoning-block");
+
+    rerender(
+      <ReasoningBlock text={`${initial}\n第四行内容。`} streaming={true} />,
+    );
+    flushFrame(6);
+
     const track = block.querySelector("[data-reasoning-track]") as HTMLElement | null;
     expect(track).not.toBeNull();
     expect(track?.style.transform).toBe("translateY(-1lh)");
 
-    // Fallback timer lands on the new line
     act(() => {
-      vi.advanceTimersByTime(170);
+      vi.advanceTimersByTime(150);
     });
-    expect(block.querySelector("[data-reasoning-marquee]")?.textContent).toBe(
-      "第二段思考内容正在生成。",
+    expect(track?.style.transform).toBe("translateY(0px)");
+    expect(block.querySelector("[data-reasoning-preview]")?.textContent).toContain(
+      "第四行内容。",
     );
-
-    // Streaming ends -> marquee and spinner disappear, minimal header remains
-    rerender(
-      <ReasoningBlock
-        text="第一段思考内容完成。第二段思考内容正在生成。"
-        streaming={false}
-      />,
+    expect(block.querySelector("[data-reasoning-preview]")?.textContent).not.toContain(
+      "第一行内容。",
     );
-    expect(block.querySelector("[data-reasoning-marquee]")).toBeNull();
-    expect(block.querySelector("[data-reasoning-spinner]")).toBeNull();
   });
 
-  it("hides marquee when expanded and restores it when collapsed again while streaming", () => {
-    render(<ReasoningBlock text="完整思考正文。" streaming={true} />);
+  it("toggles between 3-line preview and expanded full text without replaying history on collapse", () => {
+    const { flushFrame } = mockRafQueue();
+    const text = "第一行。\n第二行。\n第三行。\n第四行。";
+    const { rerender } = render(<ReasoningBlock text={text} streaming={true} />);
     const block = screen.getByTestId("reasoning-block");
     const toggle = screen.getByRole("button", { name: /思考/ });
 
-    expect(block.querySelector("[data-reasoning-marquee]")).not.toBeNull();
+    expect(block.querySelector("[data-reasoning-preview]")).not.toBeNull();
 
+    // Expand -> preview hidden, full text shown outside toggle button
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(block.querySelector("[data-reasoning-marquee]")).toBeNull();
-    expect(block.querySelector("[data-reasoning-spinner]")).not.toBeNull();
-    expect(screen.getByText("完整思考正文。")).toBeTruthy();
+    expect(block.querySelector("[data-reasoning-preview]")).toBeNull();
+    const body = screen.getByText(/第一行。/);
+    expect(body.closest("button")).toBeNull();
 
+    // New text arrives while expanded
+    const grown = `${text}\n第五行。`;
+    rerender(<ReasoningBlock text={grown} streaming={true} />);
+
+    // Collapse -> immediately at latest text without replaying from char 0
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(block.querySelector("[data-reasoning-marquee]")).not.toBeNull();
+    const preview = block.querySelector("[data-reasoning-preview]");
+    expect(preview).not.toBeNull();
+    expect(preview?.textContent).toContain("第五行。");
+    flushFrame(1);
+    expect(preview?.textContent).toContain("第五行。");
   });
 
-  it("does not render marquee for redacted or empty text even while streaming", () => {
+  it("hides preview for empty or redacted blocks even while streaming", () => {
     const { rerender } = render(<ReasoningBlock text="" streaming={true} />);
     let block = screen.getByTestId("reasoning-block");
-    expect(block.querySelector("[data-reasoning-marquee]")).toBeNull();
+    expect(block.querySelector("[data-reasoning-preview]")).toBeNull();
     expect(block.querySelector("[data-reasoning-spinner]")).not.toBeNull();
 
     rerender(<ReasoningBlock text="secret" redacted={true} streaming={true} />);
     block = screen.getByTestId("reasoning-block");
-    expect(block.querySelector("[data-reasoning-marquee]")).toBeNull();
+    expect(block.querySelector("[data-reasoning-preview]")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /思考/ }));
     expect(screen.getByText("已加密的思考")).toBeTruthy();
   });
 
-  it("jumps directly to the latest line without transform animation under prefers-reduced-motion", () => {
+  it("skips rAF stepping, pop-in, and push-up transform under prefers-reduced-motion", () => {
     vi.spyOn(window, "matchMedia").mockImplementation(
       (query: string) =>
         ({
@@ -116,22 +197,20 @@ describe("ReasoningBlock", () => {
           dispatchEvent: vi.fn(),
         }) as unknown as MediaQueryList,
     );
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame");
 
     const { rerender } = render(
-      <ReasoningBlock text="第一段思考内容完成。" streaming={true} />,
+      <ReasoningBlock text={"一\n二\n三"} streaming={true} />,
     );
-    rerender(
-      <ReasoningBlock
-        text="第一段思考内容完成。第二段思考内容正在生成。"
-        streaming={true}
-      />,
-    );
+    rerender(<ReasoningBlock text={"一\n二\n三\n四"} streaming={true} />);
+
     const block = screen.getByTestId("reasoning-block");
     const track = block.querySelector("[data-reasoning-track]") as HTMLElement | null;
     expect(track?.style.transform).toBe("translateY(0px)");
     expect(track?.style.transition).toBe("none");
-    expect(block.querySelector("[data-reasoning-marquee]")?.textContent).toBe(
-      "第二段思考内容正在生成。",
-    );
+    expect(block.querySelector("[data-reasoning-cursor]")).toBeNull();
+    expect(block.querySelectorAll("[data-reasoning-fresh]").length).toBe(0);
+    expect(block.querySelector("[data-reasoning-preview]")?.textContent).toContain("四");
+    expect(rafSpy).not.toHaveBeenCalled();
   });
 });
