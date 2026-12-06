@@ -479,9 +479,109 @@ pub(crate) async fn handle(
             };
             write_response(state.hub, state.client, ok_response(id, payload)).await?;
         }
+        // 全机并发设置：读是纯文件事实，与 `kanban/installed` 同档（Observe）。
+        // 直接读 `~/.yi-agent` 下的全局日历，不经项目 daemon——没装看板或
+        // daemon 没起时也要能看到当前设置。
+        "kanban/settingsRead" => {
+            let home = current_home_dir();
+            let running = crate::session_driver::running_sessions(state.threads);
+            let payload = read_global_settings_in(home.as_deref(), chrono::Local::now(), running);
+            write_response(state.hub, state.client, ok_response(id, payload)).await?;
+        }
+        // 写操作，与 `kanban/add` 同档要求 Control。
+        "kanban/settingsWrite" => {
+            if state.client_scope < crate::protocol::Scope::Control {
+                write_response(
+                    state.hub,
+                    state.client,
+                    err_response(
+                        id,
+                        crate::protocol::RpcError::insufficient_scope(
+                            crate::protocol::Scope::Control,
+                        ),
+                    ),
+                )
+                .await?;
+                return Ok(Flow::Continue);
+            }
+            let home = current_home_dir();
+            let running = crate::session_driver::running_sessions(state.threads);
+            let response = match write_global_settings_in(
+                home.as_deref(),
+                &req.params,
+                chrono::Local::now(),
+                running,
+            ) {
+                Ok(payload) => ok_response(id, payload),
+                Err(error) => err_response(id, error),
+            };
+            write_response(state.hub, state.client, response).await?;
+        }
         _ => return Ok(Flow::Unknown),
     }
     Ok(Flow::Continue)
+}
+
+/// 面向 UI 的并发设置载荷：全局日历字段 + 当前生效额度 + 正在跑的会话数。
+fn settings_payload(
+    calendar: &yi_agent_kanban_core::calendar::ConcurrencyCalendar,
+    now: chrono::DateTime<chrono::Local>,
+    running_sessions: u32,
+) -> serde_json::Value {
+    let base = calendar.settings_json();
+    let windows = base
+        .get("windows")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    let default_max_tasks = base
+        .get("default_max_tasks")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!(calendar.default_max_tasks));
+    serde_json::json!({
+        "default_max_tasks": default_max_tasks,
+        "windows": windows,
+        "effective_limit": calendar.limit_at(now),
+        "running_sessions": running_sessions,
+    })
+}
+
+fn current_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn read_global_settings_in(
+    home: Option<&Path>,
+    now: chrono::DateTime<chrono::Local>,
+    running_sessions: u32,
+) -> serde_json::Value {
+    let calendar = match home {
+        Some(home) => yi_agent_kanban_core::calendar::ConcurrencyCalendar::load_global_in(home),
+        None => yi_agent_kanban_core::calendar::ConcurrencyCalendar::default(),
+    };
+    settings_payload(&calendar, now, running_sessions)
+}
+
+fn write_global_settings_in(
+    home: Option<&Path>,
+    params: &serde_json::Value,
+    now: chrono::DateTime<chrono::Local>,
+    running_sessions: u32,
+) -> Result<serde_json::Value, crate::protocol::RpcError> {
+    let Some(home) = home else {
+        return Err(crate::protocol::RpcError::internal(
+            "HOME 未设置，无法保存全局看板设置",
+        ));
+    };
+    let existing = yi_agent_kanban_core::calendar::ConcurrencyCalendar::load_global_in(home);
+    let updated = existing
+        .from_global_patch_json(params)
+        .map_err(|error| crate::protocol::RpcError::invalid_params(error.to_string()))?;
+    updated.save_global_in(home).map_err(|error| {
+        crate::protocol::RpcError::internal(format!("保存全局看板设置失败：{error}"))
+    })?;
+    Ok(settings_payload(&updated, now, running_sessions))
 }
 
 /// 给**单个项目**装配看板：写监督清单，再记下「已添加」。
@@ -1321,5 +1421,82 @@ mod tests {
                 "reason {reason:?} must not trigger auto-wake"
             );
         }
+    }
+
+    #[test]
+    fn settings_read_defaults_when_missing_and_reports_running_sessions() {
+        use chrono::TimeZone;
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 10, 1, 8, 0, 0)
+            .single()
+            .unwrap();
+        let value = read_global_settings_in(Some(dir.path()), now, 2);
+        assert_eq!(value["default_max_tasks"], 3);
+        assert_eq!(value["windows"].as_array().unwrap().len(), 0);
+        assert_eq!(value["effective_limit"], 3);
+        assert_eq!(value["running_sessions"], 2);
+    }
+
+    #[test]
+    fn settings_write_preserves_runtime_fields_and_allows_zero() {
+        use chrono::TimeZone;
+        let dir = tempfile::tempdir().unwrap();
+        let initial = yi_agent_kanban_core::calendar::ConcurrencyCalendar {
+            default_max_tasks: 3,
+            interval_secs: 45,
+            archive_grace_hours: 72,
+            instance_wait_secs: 20,
+            windows: Vec::new(),
+        };
+        initial.save_global_in(dir.path()).unwrap();
+
+        let params = serde_json::json!({
+            "default_max_tasks": 0,
+            "windows": [
+                { "days": "Mon-Fri", "start": "00:00", "end": "09:00", "all_day": false, "max_tasks": 5 }
+            ]
+        });
+        // 2026-10-01 是周四 08:00，命中窗口 → effective_limit = 5
+        let thursday_morning = chrono::Local
+            .with_ymd_and_hms(2026, 10, 1, 8, 0, 0)
+            .single()
+            .unwrap();
+        let written = write_global_settings_in(Some(dir.path()), &params, thursday_morning, 3)
+            .expect("valid patch must succeed");
+        assert_eq!(written["default_max_tasks"], 0);
+        assert_eq!(written["effective_limit"], 5);
+        assert_eq!(written["running_sessions"], 3);
+
+        // 2026-10-01 周四 10:00，未命中窗口 → 回退默认 0
+        let thursday_midday = chrono::Local
+            .with_ymd_and_hms(2026, 10, 1, 10, 0, 0)
+            .single()
+            .unwrap();
+        let reloaded_midday = read_global_settings_in(Some(dir.path()), thursday_midday, 1);
+        assert_eq!(reloaded_midday["effective_limit"], 0);
+
+        // 校验非并发字段未被覆盖
+        let on_disk =
+            yi_agent_kanban_core::calendar::ConcurrencyCalendar::load_global_in(dir.path());
+        assert_eq!(on_disk.interval_secs, 45);
+        assert_eq!(on_disk.archive_grace_hours, 72);
+        assert_eq!(on_disk.instance_wait_secs, 20);
+    }
+
+    #[test]
+    fn settings_write_rejects_invalid_payload_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local::now();
+        let bad = serde_json::json!({
+            "default_max_tasks": 2,
+            "windows": [
+                { "days": "Mon", "start": "18:00", "end": "09:00", "all_day": false, "max_tasks": 2 }
+            ]
+        });
+        let err = write_global_settings_in(Some(dir.path()), &bad, now, 0).unwrap_err();
+        assert_eq!(err.code, -32602);
+        let path = yi_agent_kanban_core::layout::global_settings_path_in(dir.path()).unwrap();
+        assert!(!path.exists(), "invalid write must not touch disk");
     }
 }
