@@ -1950,6 +1950,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
             &mut popup_stack.trace_streams,
             &mut popup_stack.trace_runtime,
             &mut popup_stack.runtime_popup,
+            &mut popup_stack.subagent_children,
             &workdir,
             layout.chunks[0].width,
         );
@@ -2437,6 +2438,10 @@ struct AgentsPopup {
     /// What is in flight in the background, shown in the footer. `None` when no
     /// action is pending, so a stale label never outlives its request.
     busy_label: Option<String>,
+    /// The task whose action is currently in flight. A reply for any other
+    /// task is stale; its guard still clears `busy_label` only when it matches
+    /// this, so a label can never stick if the user switched tasks mid-action.
+    in_flight_task: Option<String>,
     /// The result of the last action, shown in the footer so it is not silent.
     status: Option<String>,
 }
@@ -2457,6 +2462,7 @@ impl AgentsPopup {
             cancel_preview: None,
             cancel_recursive: false,
             busy_label: None,
+            in_flight_task: None,
             status: None,
         }
     }
@@ -2467,6 +2473,18 @@ impl AgentsPopup {
         self.detail
             .as_ref()
             .is_some_and(|detail| detail.task_id() == task_id)
+    }
+
+    /// Drop any per-task action state when the detail switches off `task_id`:
+    /// a pending confirmation belongs to the task that produced it, and a
+    /// busy label must not follow the user to a different task. The in-flight
+    /// task stays recorded so a late reply can still clear the (now-stale)
+    /// label without touching the new task's state.
+    fn clear_action_state(&mut self) {
+        self.awaiting_cancel = None;
+        self.cancel_preview = None;
+        self.composing = false;
+        self.busy_label = None;
     }
 
     /// Fold a background snapshot in without moving the cursor off its task.
@@ -3022,16 +3040,23 @@ fn handle_agents_key(
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                if !detail.pop() {
+                let popped = detail.pop();
+                if !popped {
                     agents.detail = None;
                 }
                 agents.status = None;
+                // Leaving/switching the task drops its pending confirmation and
+                // in-flight label: they belong to the task being left.
+                agents.clear_action_state();
             }
             KeyCode::Char('m') => {
                 agents.composing = true;
                 detail.take_input();
             }
             KeyCode::Char('k') => {
+                // A fresh cancel always starts scoped to this task only; `r` is
+                // the explicit per-preview opt-in to recurse.
+                agents.cancel_recursive = false;
                 agents.pending = Some(super::trace::TraceAction::Cancel {
                     task_id: detail.task_id().to_string(),
                     confirmation_token: None,
@@ -3044,6 +3069,7 @@ fn handle_agents_key(
                     let child = target.task_id.clone();
                     detail.push(child);
                     agents.status = None;
+                    agents.clear_action_state();
                 } else {
                     agents.status = Some("该任务没有可进入的子任务".into());
                 }
@@ -3126,6 +3152,16 @@ impl TraceSocketCache {
     /// Resolve the socket now, or `None` while the backoff from the last miss
     /// is still running.
     fn get_or_resolve(&mut self, workdir: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.get_or_resolve_with(|| trace_socket_for(workdir))
+    }
+
+    /// The seam behind [`Self::get_or_resolve`]: the resolver is injectable so a
+    /// test can pin the result and count how often it is consulted without
+    /// touching process-wide environment or the real socket layout.
+    fn get_or_resolve_with(
+        &mut self,
+        resolve: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) -> Option<std::path::PathBuf> {
         if let Some(path) = &self.resolved {
             return Some(path.clone());
         }
@@ -3134,7 +3170,7 @@ impl TraceSocketCache {
         {
             return None;
         }
-        match trace_socket_for(workdir) {
+        match resolve() {
             Some(path) => {
                 self.resolved = Some(path.clone());
                 self.retry_at = None;
@@ -3236,6 +3272,10 @@ struct SubagentPollerHandle {
     popup_open: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     rx: tokio::sync::mpsc::UnboundedReceiver<SubagentListState>,
+    /// Kept in tests so a snapshot can be injected without a daemon or a
+    /// spawned task; unused in production where the task owns the sender.
+    #[cfg(test)]
+    tx: tokio::sync::mpsc::UnboundedSender<SubagentListState>,
 }
 
 impl SubagentPollerHandle {
@@ -3245,6 +3285,8 @@ impl SubagentPollerHandle {
         let popup_open = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        #[cfg(test)]
+        let test_tx = tx.clone();
         let open_flag = Arc::clone(&popup_open);
         let stop_flag = Arc::clone(&stop);
         handle.spawn(async move {
@@ -3289,6 +3331,8 @@ impl SubagentPollerHandle {
             popup_open,
             stop,
             rx,
+            #[cfg(test)]
+            tx: test_tx,
         })
     }
 
@@ -3311,6 +3355,25 @@ impl SubagentPollerHandle {
     fn stop(self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+
+    /// A handle backed by nothing: no task, no runtime. Tests push snapshots in
+    /// with [`Self::push_snapshot`] to exercise the frame loop's drain path.
+    #[cfg(test)]
+    fn detached() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            popup_open: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            rx,
+            tx,
+        }
+    }
+
+    /// Queue one snapshot as if the poller had just produced it.
+    #[cfg(test)]
+    fn push_snapshot(&self, snapshot: SubagentListState) {
+        let _ = self.tx.send(snapshot);
+    }
 }
 
 /// How often the snapshot poller runs while the popup is open / closed.
@@ -3330,10 +3393,21 @@ fn dispatch_trace_action(
         return;
     };
     let tx = tx.clone();
-    tokio::task::spawn_blocking(move || {
-        let outcome = run_trace_action(action, recursive, &socket);
-        let _ = tx.send(outcome);
-    });
+    // `sync_trace_streams` normally runs inside the TUI's tokio runtime, but a
+    // synchronous test or a no-runtime caller must not panic here. Without a
+    // handle, fail the action immediately so the caller still gets a terminal
+    // outcome and its `busy_label` clears.
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(move || {
+                let outcome = run_trace_action(action, recursive, &socket);
+                let _ = tx.send(outcome);
+            });
+        }
+        Err(_) => {
+            let _ = tx.send(failed_outcome(action, recursive));
+        }
+    }
 }
 
 /// The outcome for an action that could not even reach a socket.
@@ -3383,7 +3457,7 @@ fn run_trace_action(
             confirmation_token: Some(token),
         } => TraceActionOutcome::CancelConfirmed {
             task_id: task_id.clone(),
-            result: daemon_cancel_at(socket, &task_id, false, Some(&token)),
+            result: daemon_cancel_at(socket, &task_id, recursive, Some(&token)),
         },
     }
 }
@@ -3397,6 +3471,7 @@ fn apply_trace_action_outcome(agents: &mut AgentsPopup, outcome: TraceActionOutc
     match outcome {
         TraceActionOutcome::MessageSent(result) => {
             agents.busy_label = None;
+            agents.in_flight_task = None;
             agents.status = Some(match result {
                 Ok(message) => message,
                 Err(error) => format!("发送失败: {error}"),
@@ -3407,10 +3482,16 @@ fn apply_trace_action_outcome(agents: &mut AgentsPopup, outcome: TraceActionOutc
             recursive,
             result,
         } => {
+            // Clear the busy label when this is the request we were waiting on,
+            // even if the user has since switched tasks: otherwise the footer
+            // would keep saying "正在获取取消预览…" forever.
+            if agents.in_flight_task.as_deref() == Some(task_id.as_str()) {
+                agents.busy_label = None;
+                agents.in_flight_task = None;
+            }
             if !agents.is_current_task(&task_id) {
                 return;
             }
-            agents.busy_label = None;
             match result {
                 Ok(mut preview) => {
                     preview.recursive = recursive;
@@ -3426,10 +3507,13 @@ fn apply_trace_action_outcome(agents: &mut AgentsPopup, outcome: TraceActionOutc
             }
         }
         TraceActionOutcome::CancelConfirmed { task_id, result } => {
+            if agents.in_flight_task.as_deref() == Some(task_id.as_str()) {
+                agents.busy_label = None;
+                agents.in_flight_task = None;
+            }
             if !agents.is_current_task(&task_id) {
                 return;
             }
-            agents.busy_label = None;
             agents.awaiting_cancel = None;
             agents.cancel_preview = None;
             agents.status = Some(match result {
@@ -3484,23 +3568,31 @@ fn sync_trace_streams(
     streams: &mut Option<super::trace::TraceStreams>,
     trace: &mut TraceRuntime,
     runtime_popup: &mut RuntimePopup,
+    list: &mut SubagentListState,
     workdir: &std::path::Path,
     width: u16,
 ) {
     let socket = trace.socket.get_or_resolve(workdir);
 
-    // 1. Apply whatever finished in the background since the last frame.
-    if trace.outcomes.is_some() {
-        let pending: Vec<TraceActionOutcome> = match trace.outcomes.as_mut() {
-            Some(channel) => std::iter::from_fn(|| channel.rx.try_recv().ok()).collect(),
-            None => Vec::new(),
-        };
+    // 1a. Fold in the newest poller snapshot every frame, regardless of any
+    //     action being in flight. The poller also runs while the popup is
+    //     closed, so the shared list (status bar, list tab) must adopt it —
+    //     otherwise a closed popup queues snapshots nobody reads.
+    if let Some(snapshot) = trace.latest_snapshot() {
+        *list = snapshot.clone();
+        if let RuntimePopup::Agents(agents) = runtime_popup {
+            agents.apply_snapshot(snapshot);
+        }
+    }
+
+    // 1b. Apply whatever actions finished in the background since the last
+    //     frame. Only an open tab can show their effect.
+    if let Some(channel) = trace.outcomes.as_mut() {
+        let pending: Vec<TraceActionOutcome> =
+            std::iter::from_fn(|| channel.rx.try_recv().ok()).collect();
         if let RuntimePopup::Agents(agents) = runtime_popup {
             for outcome in pending {
                 apply_trace_action_outcome(agents, outcome);
-            }
-            if let Some(snapshot) = trace.latest_snapshot() {
-                agents.apply_snapshot(snapshot);
             }
         }
     }
@@ -3512,6 +3604,7 @@ fn sync_trace_streams(
             if let Some(action) = action.as_ref() {
                 let channel = trace.outcomes.get_or_insert_with(TraceOutcomeChannel::new);
                 agents.busy_label = Some(busy_label_for(action));
+                agents.in_flight_task = Some(action_task_id(action));
                 dispatch_trace_action(
                     action.clone(),
                     agents.cancel_recursive,
@@ -3545,7 +3638,12 @@ fn sync_trace_streams(
         }
         trace.built_socket = None;
         if let RuntimePopup::Agents(agents) = runtime_popup {
-            agents.status = Some("无法连接 daemon: 未找到 runtime socket".into());
+            // Only on the transition into "no socket": a per-frame overwrite
+            // would clobber a status the user just earned (a send failure, a
+            // preview result) while the 2s backoff is still running.
+            if agents.status.is_none() {
+                agents.status = Some("无法连接 daemon: 未找到 runtime socket".into());
+            }
         }
         return;
     };
@@ -3579,6 +3677,16 @@ fn busy_label_for(action: &TraceAction) -> String {
             confirmation_token: Some(_),
             ..
         } => "正在取消…".into(),
+    }
+}
+
+/// The task an action belongs to, recorded so a stale reply can be told apart
+/// from the one the current footer is waiting on.
+fn action_task_id(action: &TraceAction) -> String {
+    match action {
+        TraceAction::SendMessage { task_id, .. } | TraceAction::Cancel { task_id, .. } => {
+            task_id.clone()
+        }
     }
 }
 
@@ -12243,6 +12351,226 @@ mod tests {
         assert!(
             text.contains("stillworking"),
             "detail header must show the refreshed objective:\n{text}"
+        );
+    }
+
+    /// A polled snapshot must refresh the shared list even when no action is in
+    /// flight and the popup is closed. The pre-fix code only drained it under
+    /// `trace.outcomes.is_some()` and only while the Agents tab was open, so
+    /// plain browsing never saw updates and a closed tab queued them forever.
+    #[test]
+    fn poller_snapshot_refreshes_list_without_any_action() {
+        let mut trace = TraceRuntime::default();
+        let poller = SubagentPollerHandle::detached();
+        let mut refreshed = subagent_items();
+        refreshed.items[0].objective = Some("polled objective".into());
+        poller.push_snapshot(refreshed);
+        trace.poller = Some(poller);
+
+        let mut popup = RuntimePopup::None; // closed: still must refresh the list
+        let mut list = SubagentListState::default();
+        let mut streams = None;
+        sync_trace_streams(
+            &mut streams,
+            &mut trace,
+            &mut popup,
+            &mut list,
+            std::path::Path::new("/nonexistent"),
+            80,
+        );
+
+        assert_eq!(
+            list.items[0].objective.as_deref(),
+            Some("polled objective"),
+            "a polled snapshot must reach the shared list with no action dispatched"
+        );
+        assert!(
+            trace.latest_snapshot().is_none(),
+            "the snapshot is consumed, not left queued"
+        );
+    }
+
+    /// A polled snapshot while the Agents tab is open must flow into the tab's
+    /// children too, so the list and cursor stay in sync with the daemon.
+    #[test]
+    fn poller_snapshot_applies_to_open_agents_tab() {
+        let mut trace = TraceRuntime::default();
+        let poller = SubagentPollerHandle::detached();
+        let mut refreshed = subagent_items();
+        refreshed.items[1].state = "running".into();
+        poller.push_snapshot(refreshed);
+        trace.poller = Some(poller);
+
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(subagent_items())));
+        let mut list = SubagentListState::default();
+        let mut streams = None;
+        sync_trace_streams(
+            &mut streams,
+            &mut trace,
+            &mut popup,
+            &mut list,
+            std::path::Path::new("/nonexistent"),
+            80,
+        );
+
+        let RuntimePopup::Agents(agents) = &popup else {
+            panic!("the tab stays open");
+        };
+        assert_eq!(agents.children.items[1].state, "running");
+    }
+
+    /// `y` after `r` must forward the recursive scope to `ConfirmCancel`, not the
+    /// single-task `false`. A mismatch makes the daemon reject the token or
+    /// cancel only the one task instead of the previewed subtree.
+    #[test]
+    fn cancel_confirm_forwards_current_recursive_scope() {
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let daemon =
+            yi_agent_store::ipc::Daemon::start(directory.path().join("runtime"), &database)
+                .unwrap();
+        let yi_agent_store::ipc::IpcResponse::SessionCreated { root_task_id, .. } =
+            yi_agent_store::ipc::send_request(
+                daemon.socket_path(),
+                yi_agent_store::ipc::IpcRequest::CreateSession,
+            )
+            .unwrap()
+        else {
+            panic!("expected a created session");
+        };
+
+        // Preview with `recursive = true` as `r` does.
+        let outcome = run_trace_action(
+            super::super::trace::TraceAction::Cancel {
+                task_id: root_task_id.clone(),
+                confirmation_token: None,
+            },
+            true,
+            daemon.socket_path(),
+        );
+        let TraceActionOutcome::CancelPreviewReady {
+            recursive,
+            result: Ok(preview),
+            ..
+        } = outcome
+        else {
+            panic!("expected a successful recursive preview");
+        };
+        assert!(recursive, "the preview carries the recursive scope");
+
+        // Confirm with the same scope; the daemon only accepts a matching scope.
+        let confirmed = run_trace_action(
+            super::super::trace::TraceAction::Cancel {
+                task_id: root_task_id.clone(),
+                confirmation_token: Some(preview.token.clone()),
+            },
+            true,
+            daemon.socket_path(),
+        );
+        match confirmed {
+            TraceActionOutcome::CancelConfirmed {
+                result: Ok(message),
+                ..
+            } => assert!(
+                message.contains("递归"),
+                "a recursive confirm reports a recursive cancel: {message}"
+            ),
+            other => panic!("expected a successful recursive confirm, got {other:?}"),
+        }
+    }
+
+    /// Switching tasks mid-preview must clear the in-flight label so it cannot
+    /// stick in the footer forever once the reply finally arrives.
+    #[test]
+    fn busy_label_cleared_when_switching_task_mid_preview() {
+        let mut agents = AgentsPopup::new(subagent_items());
+        agents.detail = Some(detail_for("task-1"));
+        agents.busy_label = Some("正在获取取消预览…".into());
+        agents.in_flight_task = Some("task-1".into());
+
+        // Simulate the user walking to another task: the key path calls this.
+        agents.detail = Some(detail_for("task-2"));
+        agents.clear_action_state();
+        assert!(
+            agents.busy_label.is_none(),
+            "switching tasks drops the label of the request that targeted the old task"
+        );
+
+        // The late reply for the old in-flight task still finds its match and
+        // stays clear rather than re-arming anything on the new task.
+        let stale = TraceActionOutcome::CancelPreviewReady {
+            task_id: "task-1".into(),
+            recursive: false,
+            result: Ok(super::super::trace::CancelPreviewInfo {
+                token: "t".into(),
+                recursive: false,
+                affected_tasks: 1,
+                unmerged_deliveries: 0,
+            }),
+        };
+        apply_trace_action_outcome(&mut agents, stale);
+        assert!(agents.busy_label.is_none());
+        assert!(
+            agents.awaiting_cancel.is_none(),
+            "a reply for the old task must not arm the new one"
+        );
+    }
+
+    /// The socket cache must resolve once, reuse that path, and back off instead
+    /// of re-resolving while a miss is still cooling down. This is the part the
+    /// old test never exercised: it only checked the path helper.
+    #[test]
+    fn socket_cache_resolves_once_and_backs_off_after_a_miss() {
+        use std::cell::Cell;
+
+        // A success caches and is reused: the resolver runs exactly once.
+        let calls = Cell::new(0);
+        let mut cache = TraceSocketCache::default();
+        let path = std::path::PathBuf::from("/tmp/runtime.sock");
+        let first = cache.get_or_resolve_with(|| {
+            calls.set(calls.get() + 1);
+            Some(path.clone())
+        });
+        let second = cache.get_or_resolve_with(|| {
+            calls.set(calls.get() + 1);
+            Some(std::path::PathBuf::from("/tmp/other.sock"))
+        });
+        assert_eq!(first.as_deref(), Some(path.as_path()));
+        assert_eq!(
+            second.as_deref(),
+            Some(path.as_path()),
+            "a cached path wins over a fresh resolve"
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "the resolver runs once, then the cache serves"
+        );
+
+        // A miss backs off: the second call within the window never resolves.
+        let misses = Cell::new(0);
+        let mut cache = TraceSocketCache::default();
+        assert!(
+            cache
+                .get_or_resolve_with(|| {
+                    misses.set(misses.get() + 1);
+                    None
+                })
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_or_resolve_with(|| {
+                    misses.set(misses.get() + 1);
+                    Some(path.clone())
+                })
+                .is_none(),
+            "still inside the backoff window"
+        );
+        assert_eq!(
+            misses.get(),
+            1,
+            "a miss is not retried until the backoff ends"
         );
     }
 
