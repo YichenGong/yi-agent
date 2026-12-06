@@ -86,7 +86,9 @@ pub fn engagement_objective_for_paths_in(
          when you are waiting on a user decision or intervention; run \
          `yi-agent kanban state --self failed --detail '<reason>'` when an \
          environment blocker prevents progress; and only use `done` once the branch \
-         is actually merged (do not write `done` in this implementation turn)."
+         is actually merged (do not write `done` in this implementation turn). \
+         Only this main session updates card state; spawned subagents must NEVER \
+         run `yi-agent kanban state`."
     )
 }
 
@@ -296,7 +298,9 @@ mod tests {
              when you are waiting on a user decision or intervention; run \
              `yi-agent kanban state --self failed --detail '<reason>'` when an \
              environment blocker prevents progress; and only use `done` once the branch \
-             is actually merged (do not write `done` in this implementation turn)."
+             is actually merged (do not write `done` in this implementation turn). \
+             Only this main session updates card state; spawned subagents must NEVER \
+             run `yi-agent kanban state`."
         );
     }
 
