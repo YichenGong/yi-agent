@@ -1624,6 +1624,18 @@ fn apply_kanban_event(
     true
 }
 
+/// 后台任务异常（panic / 取消）时回给主循环的兜底事件。
+///
+/// `spawn_blocking` 的任务 panic 时返回 `JoinError`，而不是结果。若什么都不
+/// 回，`poll_in_flight` 就再没人清，3 秒自动轮询会一直停摆到用户切走标签页。
+/// 所以补一条「操作失败」事件：既能清标志，也把原因显示在底栏。
+fn kanban_task_panic_event(generation: u64) -> KanbanAsyncEvent {
+    KanbanAsyncEvent::ActionResult {
+        generation,
+        result: Err("看板后台任务异常终止，请按 r 重试".to_string()),
+    }
+}
+
 /// 在 tokio 运行时上派发一次后台看板任务，结果写回通道。
 ///
 /// 主循环跑在 `spawn_blocking` 线程上，因此这里不能用 `spawn_blocking(...)`
@@ -1632,7 +1644,13 @@ fn apply_kanban_event(
 /// （纯测试路径）时什么都不做——不能因缺少 reactor 而卡死主循环。
 /// Returns `false` when there is no tokio runtime to run it on, so the caller
 /// can clear its in-flight flag instead of waiting forever for a result.
-fn spawn_kanban_task<F>(tx: &tokio::sync::mpsc::UnboundedSender<KanbanAsyncEvent>, job: F) -> bool
+///
+/// `generation` 只用于任务异常时的兜底事件；正常结果自带代号。
+fn spawn_kanban_task<F>(
+    tx: &tokio::sync::mpsc::UnboundedSender<KanbanAsyncEvent>,
+    generation: u64,
+    job: F,
+) -> bool
 where
     F: FnOnce() -> KanbanAsyncEvent + Send + 'static,
 {
@@ -1641,9 +1659,11 @@ where
     };
     let tx = tx.clone();
     handle.spawn(async move {
-        if let Ok(event) = tokio::task::spawn_blocking(job).await {
-            let _ = tx.send(event);
-        }
+        let event = match tokio::task::spawn_blocking(job).await {
+            Ok(event) => event,
+            Err(_) => kanban_task_panic_event(generation),
+        };
+        let _ = tx.send(event);
     });
     true
 }
@@ -1654,22 +1674,23 @@ fn spawn_kanban_fetch(
     workdir: std::path::PathBuf,
     generation: u64,
 ) -> bool {
-    spawn_kanban_task(tx, move || KanbanAsyncEvent::Snapshot {
+    spawn_kanban_task(tx, generation, move || KanbanAsyncEvent::Snapshot {
         generation,
         snapshot: super::kanban_client::fetch_board(&workdir),
     })
 }
 
 /// 发起一次后台写操作，并在成功后顺手刷新一次界面。
+/// 返回 `false` 表示没有运行时可用（结果不会回来）。
 fn spawn_kanban_action(
     tx: &tokio::sync::mpsc::UnboundedSender<KanbanAsyncEvent>,
     workdir: std::path::PathBuf,
     generation: u64,
     action: KanbanAction,
-) {
+) -> bool {
     let tx_for_action = tx.clone();
     let workdir_for_action = workdir.clone();
-    let _ = spawn_kanban_task(tx, move || {
+    spawn_kanban_task(tx, generation, move || {
         let result = dispatch_kanban_action(&action, &workdir_for_action);
         let _ = tx_for_action.send(KanbanAsyncEvent::ActionResult { generation, result });
         // 写操作后立刻刷新：调用方在下一帧看到的就是新状态，而不是要再等
@@ -1678,7 +1699,7 @@ fn spawn_kanban_action(
             generation,
             snapshot: super::kanban_client::fetch_board(&workdir_for_action),
         }
-    });
+    })
 }
 
 /// 在事件循环里派发一条看板写操作（或立即刷新）。
@@ -1690,16 +1711,23 @@ fn dispatch_kanban_action_async(
     workdir: &std::path::Path,
     action: KanbanAction,
 ) {
+    // 刷新是幂等的：已有请求在途就直接并进那一次，否则按住 `r` 会派发
+    // 一串各自可能阻塞到 1.5 秒超时的拉取。写操作（开关 / 合并）是用户
+    // 意图，绝不能合并丢弃，所以只有 `Refresh` 走这条捷径。
+    if matches!(action, KanbanAction::Refresh) && state.poll_in_flight {
+        return;
+    }
     let generation = state.generation;
     state.last_poll = Some(std::time::Instant::now());
     state.poll_in_flight = true;
-    if matches!(action, KanbanAction::Refresh) {
-        if !spawn_kanban_fetch(&state.tx, workdir.to_path_buf(), generation) {
-            state.poll_in_flight = false;
-        }
-        return;
+    let started = if matches!(action, KanbanAction::Refresh) {
+        spawn_kanban_fetch(&state.tx, workdir.to_path_buf(), generation)
+    } else {
+        spawn_kanban_action(&state.tx, workdir.to_path_buf(), generation, action)
+    };
+    if !started {
+        state.poll_in_flight = false;
     }
-    spawn_kanban_action(&state.tx, workdir.to_path_buf(), generation, action);
 }
 
 /// 每帧维护看板定时轮询：弹窗在 Kanban 页且距上次超过 3 秒时发起一次拉取。
@@ -12383,6 +12411,127 @@ mod tests {
         assert!(
             state.last_poll.is_none(),
             "reopen forces an immediate fetch"
+        );
+    }
+
+    /// 在没有 tokio runtime 时，任何看板动作都必须把 `poll_in_flight` 回滚，
+    /// 否则主循环会一直以为有请求在途，3 秒轮询和手动刷新都不会再发起。
+    #[test]
+    fn kanban_dispatch_clears_the_poll_guard_when_no_runtime_is_available() {
+        // 普通 `#[test]` 跑在没有 reactor 的线程上，`Handle::try_current()`
+        // 必然失败——正是要复现的「无运行时」情形。
+        let dir = tempfile::tempdir().expect("tempdir");
+        for action in [
+            KanbanAction::Refresh,
+            KanbanAction::ToggleSwitch {
+                target_enabled: false,
+            },
+            KanbanAction::MergeRequest {
+                card_id: "card-1".into(),
+            },
+            KanbanAction::MergeCancel {
+                card_id: "card-1".into(),
+            },
+            KanbanAction::MergeRecover {
+                card_id: "card-1".into(),
+                action_id: "act-1".into(),
+                target_state: Some("done".into()),
+            },
+        ] {
+            let mut state = KanbanLoopState::new();
+            dispatch_kanban_action_async(&mut state, dir.path(), action.clone());
+            assert!(
+                !state.poll_in_flight,
+                "{action:?} must roll the guard back when it cannot be spawned"
+            );
+        }
+    }
+
+    /// 已有拉取在途时按住 `r` 不能一次次派发新任务；写操作却必须照常派发，
+    /// 因为丢掉一次开关/合并就是丢掉了用户的操作意图。
+    #[test]
+    fn kanban_refresh_coalesces_but_writes_still_dispatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 十秒前刚轮询过：不变量是「合并掉的 Refresh 连计时都不碰」，
+        // 所以必须从一个确定的旧时刻开始比，而不是从 `None` 开始。
+        let stale = std::time::Instant::now() - Duration::from_secs(10);
+
+        let mut state = KanbanLoopState::new();
+        state.open();
+        state.poll_in_flight = true;
+        state.last_poll = Some(stale);
+        dispatch_kanban_action_async(&mut state, dir.path(), KanbanAction::Refresh);
+        assert!(state.poll_in_flight, "the in-flight guard is untouched");
+        assert_eq!(
+            state.last_poll,
+            Some(stale),
+            "a coalesced refresh must not even restart the poll timer"
+        );
+
+        let mut state = KanbanLoopState::new();
+        state.open();
+        state.poll_in_flight = true;
+        state.last_poll = Some(stale);
+        dispatch_kanban_action_async(
+            &mut state,
+            dir.path(),
+            KanbanAction::ToggleSwitch {
+                target_enabled: true,
+            },
+        );
+        assert_ne!(
+            state.last_poll,
+            Some(stale),
+            "a write is dispatched even with a fetch in flight, so it records a new attempt"
+        );
+    }
+
+    /// `spawn_blocking` 里的任务 panic 时等不到正常结果；兜底事件必须带上
+    /// 正确的代号，否则主循环会当成过期结果丢掉，标志位又回到「永不解除」。
+    #[test]
+    fn kanban_task_panic_surfaces_a_retryable_action_failure() {
+        let event = kanban_task_panic_event(7);
+        assert_eq!(
+            event.generation(),
+            7,
+            "the fallback must carry the generating generation"
+        );
+        let KanbanAsyncEvent::ActionResult { result, .. } = event else {
+            panic!("a panic fallback must be an ActionResult, never a fake snapshot");
+        };
+        let error = result.expect_err("a panic fallback is a failure, not a success");
+        assert!(
+            error.contains('r'),
+            "the message must tell the user how to retry: {error}"
+        );
+    }
+
+    /// 端到端复现「后台任务 panic」：真的让 `spawn_blocking` 里的闭包 panic，
+    /// 断言主循环仍会收到一条带当前代号的失败事件。若 `JoinError` 被吞掉，
+    /// 这里会在超时后失败——那正是 3 秒轮询被永久卡死的原因。
+    #[tokio::test]
+    async fn kanban_task_panic_still_delivers_an_event() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<KanbanAsyncEvent>();
+        assert!(
+            spawn_kanban_task(&tx, 42, || -> KanbanAsyncEvent {
+                panic!("simulated background panic");
+            }),
+            "a tokio runtime is present, so the task must be spawned"
+        );
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a panicking job must still produce an event, or the guard wedges")
+            .expect("the sender is still alive");
+        let KanbanAsyncEvent::ActionResult { generation, result } = event else {
+            panic!("expected an ActionResult fallback, got {event:?}");
+        };
+        assert_eq!(
+            generation, 42,
+            "the fallback carries the generating generation"
+        );
+        assert!(
+            result.is_err(),
+            "a panicked job must surface as a failure, not a success"
         );
     }
 
