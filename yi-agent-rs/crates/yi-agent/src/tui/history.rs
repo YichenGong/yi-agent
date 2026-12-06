@@ -7,7 +7,7 @@ use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, Stateful
 
 use yi_agent_core::{AgentEvent, DoneReason, RetryCause};
 
-use super::cell::HistoryCell;
+use super::cell::{CallState, HistoryCell};
 use super::theme::{TuiTheme, TuiThemeKind};
 
 /// Render a runtime notice for the status line.
@@ -352,6 +352,40 @@ impl HistoryState {
         self.invalidate_cell(self.cells.len() - 1);
         self.note_content_change();
         self.apply_scroll_delta(was_scrolled, lines_before, width);
+        true
+    }
+
+    /// Set the state of the most recent `ToolCall` cell named `name` that is
+    /// still [`CallState::Running`], walking back from the tail.
+    ///
+    /// A persisted trace stream carries a `ToolResult` as a separate row, so
+    /// without this backfill every folded tool call would stay "running"
+    /// forever. The mutation is in place, so the cell has to be registered with
+    /// the render cache exactly like `extend_last_assistant_text` does.
+    /// Returns whether a match was found.
+    pub(crate) fn resolve_running_tool_call(&mut self, name: &str, ok: bool) -> bool {
+        let Some(index) = self.cells.iter().rposition(|cell| {
+            matches!(
+                cell,
+                HistoryCell::ToolCall {
+                    name: n,
+                    state: CallState::Running,
+                    ..
+                } if n == name
+            )
+        }) else {
+            return false;
+        };
+        let Some(HistoryCell::ToolCall { state, .. }) = self.cells.get_mut(index) else {
+            return false;
+        };
+        *state = if ok {
+            CallState::Success
+        } else {
+            CallState::Failed
+        };
+        self.invalidate_cell(index);
+        self.note_content_change();
         true
     }
 

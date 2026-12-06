@@ -13,7 +13,7 @@
 | yi-agent-llm | 19 / 22 | [详情](./yi-agent-llm.md) · [流内重试 spec](../superpowers/specs/2026-11-19-provider-response-retry-design.md) · [plan](../superpowers/plans/2026-11-19-provider-response-retry-impl.md) |
 | yi-agent-tools | 27 / 29 | [详情](./yi-agent-tools.md) |
 | yi-agent-skills | 11 / 11 | [详情](./yi-agent-skills.md) |
-| yi-agent-tui | 55 / 59 | [详情](./yi-agent-tui.md) · [旁问瘦身 spec](../superpowers/specs/2026-11-30-side-conversation-simplification-design.md) · [plan](../superpowers/plans/2026-11-30-side-conversation-simplification.md) · [旁问修复 spec](../superpowers/specs/2026-11-05-side-conversation-repair-design.md) · [按角色分配 Subagent 模型 spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md) |
+| yi-agent-tui | 56 / 60 | [详情](./yi-agent-tui.md) · [旁问瘦身 spec](../superpowers/specs/2026-11-30-side-conversation-simplification-design.md) · [plan](../superpowers/plans/2026-11-30-side-conversation-simplification.md) · [旁问修复 spec](../superpowers/specs/2026-11-05-side-conversation-repair-design.md) · [按角色分配 Subagent 模型 spec](../superpowers/specs/2026-12-02-subagent-role-models-design.md) · [plan](../superpowers/plans/2026-12-02-subagent-role-models.md) |
 | yi-agent-run | 10 / 12 | [详情](./yi-agent-run.md) |
 | yi-agent-cli | 8 / 10 | [详情](./yi-agent-cli.md) |
 | yi-agent-web | 12 / 12 | [详情](./yi-agent-web.md) |

@@ -17,6 +17,7 @@ pub mod side;
 pub mod slash;
 pub mod state;
 pub mod statusbar;
+pub mod subagent_tree;
 pub mod subagents;
 pub mod theme;
 pub mod title;

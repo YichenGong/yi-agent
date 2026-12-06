@@ -5,15 +5,29 @@
 //! socket, so the caller resolves it and hands the popup the result; that keeps
 //! this file testable without a daemon.
 
+use std::collections::HashSet;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Style};
+#[cfg(test)]
+use ratatui::style::Color;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+pub use super::subagent_tree::SubagentUsage;
 
 use super::cell::{CallState, HistoryCell};
 use super::history::{HistoryState, HistoryView};
+use super::subagent_tree::{
+    self, SubagentActivitySummary, SubagentTreeNode, TreeNodeSource, build_subagent_tree,
+    format_role_badge, format_tokens_compact, short_task_id, state_color_for, subline_prefix,
+    task_state_presentation, tree_prefix,
+};
 use super::theme::TuiTheme;
+use super::wrap::truncate_to_width;
+use yi_agent_core::subagent::SubagentRole;
 use yi_agent_core::subagent::trace::TraceFact;
 
 /// The persisted row kinds the daemon can report, and what a subscription asks
@@ -21,7 +35,11 @@ use yi_agent_core::subagent::trace::TraceFact;
 pub const TRACE_FACT_KINDS: [&str; 4] =
     ["assistant_text", "tool_call", "tool_result", "state_note"];
 
-/// One child of the root the popup is looking at.
+/// One task in the root's subtree, as the daemon reported it.
+///
+/// Everything but `task_id`/`state`/`parent_task_id`/`active` is optional: an
+/// old daemon omits the newer fields and they read as absent, and the row falls
+/// back to the task id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentListItem {
     pub task_id: String,
@@ -29,6 +47,8 @@ pub struct SubagentListItem {
     /// identity and state, in which case the id is rendered instead.
     pub objective: Option<String>,
     pub state: String,
+    /// The newest trace row's one-line summary. Live tasks only; the daemon
+    /// omits it (and the mapping clears it) once the task is terminal.
     pub last_step: Option<String>,
     /// True while the child can still make progress; a finished child stays in
     /// the list but stops advertising a current step.
@@ -36,41 +56,199 @@ pub struct SubagentListItem {
     /// The task's parent. Lets the detail level show only the children of the
     /// task on screen, which is what makes drilling down a tree walk.
     pub parent_task_id: Option<String>,
+    /// The specialization the task was routed to, shown as a `[Role]` badge.
+    pub subagent_role: Option<SubagentRole>,
+    /// The model the worker resolved, shown trailing the subline when present.
+    pub model: Option<String>,
+    /// Cumulative token usage, summed into the list header and each row.
+    pub usage: SubagentUsage,
 }
 
 impl SubagentListItem {
+    #[allow(dead_code)] // Read by the terminal-state presentation; tests assert it.
     pub fn is_finished(&self) -> bool {
         !self.active
     }
 }
 
-#[derive(Debug)]
-pub enum TracePopup {
-    Detail(TraceDetailPopup),
+impl TreeNodeSource for SubagentListItem {
+    fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    fn parent_task_id(&self) -> Option<&str> {
+        self.parent_task_id.as_deref()
+    }
+
+    fn state(&self) -> &str {
+        &self.state
+    }
 }
 
+/// The list cursor and its view state.
+///
+/// The selection is tracked by `task_id`, not index, so a snapshot refresh that
+/// inserts or reorders rows keeps the cursor on the task the user picked. The
+/// other fields are presentation: which parents are collapsed, whether the
+/// "only in progress" filter is on, and the top of the scroll window (maintained
+/// for the mouse; rendering recomputes its own window so it stays pure).
 #[derive(Debug, Clone)]
 pub struct TraceListPopup {
-    pub selected: usize,
+    pub selected_task_id: Option<String>,
+    pub scroll_top: usize,
+    pub collapsed: HashSet<String>,
+    pub active_only: bool,
 }
 
 impl TraceListPopup {
     pub fn new() -> Self {
-        Self { selected: 0 }
-    }
-
-    pub fn move_up(&mut self) {
-        self.selected = self.selected.saturating_sub(1);
-    }
-
-    pub fn move_down(&mut self, len: usize) {
-        if len > 0 && self.selected + 1 < len {
-            self.selected += 1;
+        Self {
+            selected_task_id: None,
+            scroll_top: 0,
+            collapsed: HashSet::new(),
+            active_only: false,
         }
     }
 
-    pub fn selected_id<'a>(&self, items: &'a [SubagentListItem]) -> Option<&'a str> {
-        items.get(self.selected).map(|item| item.task_id.as_str())
+    /// The flattened, visible tree for the current state.
+    pub fn visible_nodes(&self, state: &SubagentListState) -> Vec<SubagentTreeNode> {
+        build_subagent_tree(
+            &state.items,
+            state.root_task_id.as_deref(),
+            &self.collapsed,
+            self.active_only,
+        )
+    }
+
+    /// Bring the cursor and filter in line with a fresh snapshot.
+    ///
+    /// Keeps the selected task selected if it is still visible. When it is not
+    /// — a collapsed parent hid it, or the filter dropped it — the cursor climbs
+    /// to the nearest *visible* ancestor, which is the row that now represents
+    /// it (a collapsed parent stands in for its hidden subtree). Only when no
+    /// ancestor is visible either does it fall back to the first row. When the
+    /// "only in progress" filter is on and no task is active any more, the
+    /// filter switches itself off: an empty list would otherwise read as
+    /// "no agents" rather than "none running".
+    pub fn reconcile(&mut self, state: &SubagentListState) {
+        if self.active_only && state.active_count() == 0 {
+            self.active_only = false;
+        }
+        let nodes = self.visible_nodes(state);
+        if nodes.is_empty() {
+            self.selected_task_id = None;
+            self.scroll_top = 0;
+            return;
+        }
+        let visible = |id: &str| nodes.iter().any(|node| node.task_id == id);
+        if self.selected_task_id.as_deref().is_some_and(visible) {
+            return;
+        }
+        let mut chosen = None;
+        if let Some(mut id) = self.selected_task_id.clone() {
+            // Walk up the parent chain until a still-visible ancestor appears.
+            // `seen` guards against a malformed self/cyclic parent link.
+            let mut seen = HashSet::new();
+            while seen.insert(id.clone()) {
+                let Some(parent) = state.get(&id).and_then(|item| item.parent_task_id.clone())
+                else {
+                    break;
+                };
+                if visible(&parent) {
+                    chosen = Some(parent);
+                    break;
+                }
+                id = parent;
+            }
+        }
+        self.selected_task_id = Some(chosen.unwrap_or_else(|| nodes[0].task_id.clone()));
+    }
+
+    /// Index of the selected node within `nodes`, clamped into range.
+    fn selected_index(&self, nodes: &[SubagentTreeNode]) -> usize {
+        let Some(selected) = self.selected_task_id.as_deref() else {
+            return 0;
+        };
+        nodes
+            .iter()
+            .position(|node| node.task_id == selected)
+            .unwrap_or(0)
+            .min(nodes.len().saturating_sub(1))
+    }
+
+    pub fn move_up(&mut self, state: &SubagentListState) {
+        let nodes = self.visible_nodes(state);
+        if nodes.is_empty() {
+            return;
+        }
+        let index = self.selected_index(&nodes).saturating_sub(1);
+        self.selected_task_id = Some(nodes[index].task_id.clone());
+    }
+
+    pub fn move_down(&mut self, state: &SubagentListState) {
+        let nodes = self.visible_nodes(state);
+        if nodes.is_empty() {
+            return;
+        }
+        let index = (self.selected_index(&nodes) + 1).min(nodes.len() - 1);
+        self.selected_task_id = Some(nodes[index].task_id.clone());
+    }
+
+    /// Toggle collapse on the selected node (no-op on a leaf).
+    pub fn toggle_collapse(&mut self, state: &SubagentListState) {
+        let nodes = self.visible_nodes(state);
+        if nodes.is_empty() {
+            return;
+        }
+        let node = &nodes[self.selected_index(&nodes)];
+        if node.child_count == 0 {
+            return;
+        }
+        let task_id = node.task_id.clone();
+        if !self.collapsed.remove(&task_id) {
+            self.collapsed.insert(task_id);
+        }
+    }
+
+    /// Collapse the selected node.
+    pub fn collapse_selected(&mut self, state: &SubagentListState) {
+        let nodes = self.visible_nodes(state);
+        if nodes.is_empty() {
+            return;
+        }
+        let node = &nodes[self.selected_index(&nodes)];
+        if node.child_count == 0 {
+            return;
+        }
+        self.collapsed.insert(node.task_id.clone());
+    }
+
+    /// Expand the selected node.
+    pub fn expand_selected(&mut self, state: &SubagentListState) {
+        let nodes = self.visible_nodes(state);
+        if nodes.is_empty() {
+            return;
+        }
+        let node = &nodes[self.selected_index(&nodes)];
+        self.collapsed.remove(&node.task_id);
+    }
+
+    /// Flip the "only in progress" filter, then re-clamp the cursor.
+    pub fn toggle_active_only(&mut self, state: &SubagentListState) {
+        self.active_only = !self.active_only;
+        self.reconcile(state);
+    }
+
+    /// The id of the task under the cursor, if any.
+    pub fn selected_id<'a>(&self, state: &'a SubagentListState) -> Option<&'a str> {
+        let selected = self.selected_task_id.as_deref()?;
+        let nodes = self.visible_nodes(state);
+        if !nodes.iter().any(|node| node.task_id == selected) {
+            return None;
+        }
+        // Borrow the id back out of `state` so the returned lifetime is the
+        // caller's, not this popup's.
+        state.get(selected).map(|item| item.task_id.as_str())
     }
 }
 
@@ -134,10 +312,35 @@ impl TraceFeed {
         self.history.cells.len()
     }
 
-    /// Scroll the view. Negative moves up from the bottom.
-    pub fn scroll(&mut self, delta: isize) {
-        let offset = self.history.scroll_offset as isize + delta;
-        self.history.scroll_offset = offset.max(0) as usize;
+    /// Scroll with a sign convention of negative = up (increases the
+    /// bottom-anchored offset) and positive = down, clamping the offset to what
+    /// the trace actually has to show.
+    ///
+    /// `max_scroll_offset` measures the overflow in rendered lines, so an
+    /// unclamped up-scroll would let the offset run past the top and force the
+    /// user to press down many times before the view moved. Offsets are
+    /// bottom-anchored (0 = bottom, larger = further up), matching
+    /// `HistoryState::scroll_up`/`scroll_down`.
+    pub fn scroll_clamped(&mut self, delta: isize, viewport_width: u16, viewport_height: u16) {
+        let max = self
+            .history
+            .max_scroll_offset(viewport_width, viewport_height);
+        if delta < 0 {
+            self.history.scroll_offset = self
+                .history
+                .scroll_offset
+                .saturating_add(delta.unsigned_abs())
+                .min(max);
+        } else {
+            // Clamp before subtracting: `scroll_to_top` parks the offset at
+            // `usize::MAX`, so an unclamped `saturating_sub` would leave the
+            // view stuck far above the top and a single down-step invisible.
+            self.history.scroll_offset = self
+                .history
+                .scroll_offset
+                .min(max)
+                .saturating_sub(delta as usize);
+        }
     }
 
     pub fn scroll_to_top(&mut self) {
@@ -177,6 +380,10 @@ impl TraceFeed {
                 is_error,
                 summary,
             } => {
+                // A result row closes the tool call it belongs to. The writer
+                // persists call and result as separate rows, so the call cell
+                // would otherwise stay "running" forever.
+                self.history.resolve_running_tool_call(name, !*is_error);
                 self.history
                     .push(tool_result_cell(name, *is_error, summary), width);
             }
@@ -262,6 +469,10 @@ pub struct TraceDetailPopup {
     /// The trace of the task on screen. Reset whenever the level changes, so a
     /// drill-down never shows the previous task's rows.
     feed: TraceFeed,
+    /// Whether the children bar is expanded. `None` defers to the child count:
+    /// up to three children are shown expanded, more collapse by default. Reset
+    /// on every level change, since the new level has a different child list.
+    children_expanded: Option<bool>,
 }
 
 impl TraceDetailPopup {
@@ -270,6 +481,7 @@ impl TraceDetailPopup {
             stack: vec![task_id],
             input: String::new(),
             feed: TraceFeed::new(),
+            children_expanded: None,
         }
     }
 
@@ -278,6 +490,12 @@ impl TraceDetailPopup {
             .last()
             .map(String::as_str)
             .expect("a detail popup always has a task")
+    }
+
+    /// The breadcrumb path, outermost first. The last entry is the task on
+    /// screen.
+    pub fn stack(&self) -> &[String] {
+        &self.stack
     }
 
     pub fn depth(&self) -> usize {
@@ -301,6 +519,21 @@ impl TraceDetailPopup {
         self.input.push(ch);
     }
 
+    /// Push pasted text into the message being composed.
+    ///
+    /// A single-line field cannot hold newlines, so a carriage return is
+    /// dropped and a line feed becomes a space; everything else is appended
+    /// verbatim.
+    pub fn input_push_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            match ch {
+                '\r' => {}
+                '\n' => self.input.push(' '),
+                other => self.input.push(other),
+            }
+        }
+    }
+
     /// Drop the last character of the message being composed. Deliberately not
     /// grapheme-aware: the popup's input is a one-shot intervention message, and
     /// the full editor upstream is what handles composition properly.
@@ -313,11 +546,26 @@ impl TraceDetailPopup {
         std::mem::take(&mut self.input)
     }
 
+    /// Whether the children bar is expanded for a task with `child_count`
+    /// children. An unset preference tracks the count: up to three expand,
+    /// more collapse.
+    pub fn is_children_expanded(&self, child_count: usize) -> bool {
+        self.children_expanded.unwrap_or(child_count <= 3)
+    }
+
+    /// Flip the children bar between collapsed and expanded. Only meaningful
+    /// when there are children, but harmless otherwise.
+    pub fn toggle_children_expanded(&mut self, child_count: usize) {
+        let next = !self.is_children_expanded(child_count);
+        self.children_expanded = Some(next);
+    }
+
     /// Drill into a descendant, remembering where to return to. The trace is
     /// dropped because it belongs to the task being left.
     pub fn push(&mut self, task_id: String) {
         self.input.clear();
         self.feed = TraceFeed::new();
+        self.children_expanded = None;
         self.stack.push(task_id);
     }
 
@@ -329,21 +577,52 @@ impl TraceDetailPopup {
         }
         self.input.clear();
         self.feed = TraceFeed::new();
+        self.children_expanded = None;
         self.stack.pop();
         true
     }
 }
 
-/// The children of the current root, in the order the daemon reported them
-/// (creation order), with the root itself excluded by the caller.
+/// The tasks of the current root's subtree, in the order the daemon reported
+/// them (creation order), with the root itself excluded by the caller.
 #[derive(Debug, Clone, Default)]
 pub struct SubagentListState {
     pub items: Vec<SubagentListItem>,
+    /// The root whose subtree these are. Children whose parent is the root are
+    /// top-level rows; everyone else nests under their parent.
+    pub root_task_id: Option<String>,
+    /// Why the snapshot could not be fetched, when it could not. Distinct from
+    /// an empty list: "no children" and "cannot reach the daemon" are not the
+    /// same thing to show the user.
+    pub fetch_error: Option<String>,
 }
 
 impl SubagentListState {
+    #[allow(dead_code)] // Root-less constructor kept for fixtures; list uses `with_root`.
     pub fn new(items: Vec<SubagentListItem>) -> Self {
-        Self { items }
+        Self {
+            items,
+            root_task_id: None,
+            fetch_error: None,
+        }
+    }
+
+    pub fn with_root(items: Vec<SubagentListItem>, root_task_id: Option<String>) -> Self {
+        Self {
+            items,
+            root_task_id,
+            fetch_error: None,
+        }
+    }
+
+    /// A fetch that failed. Rendered as an explicit error, never as an empty
+    /// list, so a dead daemon is not mistaken for plain inactivity.
+    pub fn from_error(error: impl Into<String>) -> Self {
+        Self {
+            items: Vec::new(),
+            root_task_id: None,
+            fetch_error: Some(error.into()),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -357,27 +636,36 @@ impl SubagentListState {
     pub fn get(&self, task_id: &str) -> Option<&SubagentListItem> {
         self.items.iter().find(|item| item.task_id == task_id)
     }
-}
 
-/// State marker color, with the colors of [`TuiTheme::DARK`].
-///
-/// Kept as the pre-theming helper and used as the documented dark default;
-/// render paths that know the terminal background call [`state_color_with`].
-#[allow(dead_code)]
-fn state_color(state: &str) -> Color {
-    state_color_with(state, TuiTheme::DARK)
-}
-
-/// Completion is `success`, failure and cancellation are `danger`, in-flight
-/// states are `warn`. An unknown state must not be a raw ANSI slot: it was
-/// `DarkGray` (2.34:1 on dark), so it falls back to the faint slot.
-fn state_color_with(state: &str, theme: TuiTheme) -> Color {
-    match state {
-        "completed" | "completed_no_changes" => theme.success,
-        "failed" | "cancelled" => theme.danger,
-        "running" | "waiting_for_children" => theme.warn,
-        _ => theme.fg_faint,
+    /// Sum of every task's input+output tokens.
+    pub fn total_tokens(&self) -> u64 {
+        self.items
+            .iter()
+            .map(|item| item.usage.total_tokens())
+            .fold(0u64, u64::saturating_add)
     }
+
+    /// How many tasks can still make progress.
+    pub fn active_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| task_state_presentation(&item.state).is_active)
+            .count()
+    }
+
+    /// Active children and grandchildren, for the status bar.
+    #[allow(dead_code)] // Wired to the status bar in Task 6.
+    pub fn activity(&self) -> SubagentActivitySummary {
+        subagent_tree::summarize_activity(&self.items, self.root_task_id.as_deref())
+    }
+}
+
+/// Completion is `success`, failure is `danger`, in-flight is `warn`, and an
+/// unknown state must not be a raw ANSI slot. Reads the single state table so
+/// this helper cannot drift from the list, detail, `/agents` and status bar.
+#[cfg(test)] // Exercises that the state table maps onto the theme slots.
+fn state_color_with(state: &str, theme: TuiTheme) -> Color {
+    state_color_for(task_state_presentation(state).tone, theme)
 }
 
 /// Colors come from [`TuiTheme::DARK`]. Render paths that know the terminal
@@ -392,47 +680,252 @@ pub fn render_subagent_list(
 }
 
 /// Theme-aware [`render_subagent_list`]. Also paints the raised surface.
+///
+/// Pure in `popup`/`children`/`area`/`theme`: the scroll window is computed
+/// locally from the cursor (seeded by `scroll_top`) and never written back.
 pub fn render_subagent_list_with(
     popup: &TraceListPopup,
     children: &SubagentListState,
-    _area: Rect,
+    area: Rect,
     theme: TuiTheme,
 ) -> Paragraph<'static> {
+    let nodes = popup.visible_nodes(children);
+    let inner_width = area.width.saturating_sub(2) as usize;
+
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if children.is_empty() {
-        lines.push(Line::raw("暂无子 agent"));
-    }
-    for (index, item) in children.items.iter().enumerate() {
-        let marker = if index == popup.selected { "> " } else { "  " };
-        let step = match (!item.is_finished(), item.last_step.as_deref()) {
-            (true, Some(step)) => format!("  {step}"),
-            _ => String::new(),
-        };
-        let label = item
-            .objective
-            .clone()
-            .unwrap_or_else(|| item.task_id.clone());
-        lines.push(Line::from(vec![
-            Span::raw(marker),
-            Span::styled(
-                format!("[{}] ", item.state),
-                Style::default().fg(state_color_with(&item.state, theme)),
-            ),
-            Span::raw(label),
-            Span::styled(step, Style::default().fg(theme.fg_faint)),
-        ]));
+    if let Some(error) = &children.fetch_error {
         lines.push(Line::styled(
-            format!("    {}", item.task_id),
+            truncate_to_width(&format!("无法连接子 agent runtime：{error}"), inner_width),
+            Style::default().fg(theme.danger),
+        ));
+    } else if nodes.is_empty() {
+        let label = if popup.active_only && !children.is_empty() {
+            "暂无进行中的子 agent"
+        } else {
+            "暂无子 agent"
+        };
+        lines.push(Line::styled(
+            label.to_string(),
             Style::default().fg(theme.fg_faint),
         ));
+    } else {
+        let selected_index = selected_node_index(popup, &nodes);
+        let (start, end) = list_window(popup.scroll_top, selected_index, nodes.len(), area);
+        for (offset, node) in nodes[start..end].iter().enumerate() {
+            let position = start + offset;
+            let item = &children.items[node.item_index];
+            let selected = position == selected_index;
+            lines.push(subagent_main_row(item, node, selected, inner_width, theme));
+            lines.push(subagent_sub_row(item, node, inner_width, theme));
+        }
     }
+
     Paragraph::new(lines)
         .style(Style::new().bg(theme.bg_raised))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("子 agent (Enter 查看, Esc 关闭)"),
+                .title(list_top_title(popup, children, &nodes, area))
+                .title_bottom(Line::raw(truncate_to_width(
+                    "Enter 详情 · Space/←→ 折叠 · f 筛选 · Tab 切页签 · Esc 关闭",
+                    inner_width,
+                ))),
         )
+}
+
+/// Index of the selected node within `nodes`, clamping a stale selection to 0.
+fn selected_node_index(popup: &TraceListPopup, nodes: &[SubagentTreeNode]) -> usize {
+    let Some(selected) = popup.selected_task_id.as_deref() else {
+        return 0;
+    };
+    nodes
+        .iter()
+        .position(|node| node.task_id == selected)
+        .unwrap_or(0)
+        .min(nodes.len().saturating_sub(1))
+}
+
+/// The `[start..end)` slice of nodes to draw so the selected one is visible.
+///
+/// `seed_top` is the popup's remembered top (mouse scrolling); it is only a
+/// starting point — the cursor always wins over a stale seed.
+fn list_window(seed_top: usize, selected_index: usize, len: usize, area: Rect) -> (usize, usize) {
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let items_per_page = (inner_height / 2).max(1);
+    if len <= items_per_page {
+        return (0, len);
+    }
+    let mut start = seed_top.min(len.saturating_sub(items_per_page));
+    if selected_index < start {
+        start = selected_index;
+    }
+    if selected_index >= start + items_per_page {
+        start = selected_index + 1 - items_per_page;
+    }
+    let start = start.min(len.saturating_sub(items_per_page));
+    let end = (start + items_per_page).min(len);
+    (start, end)
+}
+
+/// The top border: totals, usage, filter hint and scroll position.
+fn list_top_title(
+    popup: &TraceListPopup,
+    children: &SubagentListState,
+    nodes: &[SubagentTreeNode],
+    area: Rect,
+) -> String {
+    let total = children.len();
+    let active = children.active_count();
+    let mut title = format!("子 agent · 全部 {total} · 进行中 {active}");
+    let total_tokens = children.total_tokens();
+    if total_tokens > 0 {
+        title.push_str(&format!(" · 总计 {}", format_tokens_compact(total_tokens)));
+    }
+    if popup.active_only {
+        title.push_str(" [f 显示全部]");
+    } else if active > 0 {
+        title.push_str(" [f 仅看进行中]");
+    }
+    if !nodes.is_empty() {
+        let inner_height = area.height.saturating_sub(2) as usize;
+        let items_per_page = (inner_height / 2).max(1);
+        if nodes.len() > items_per_page {
+            let selected = selected_node_index(popup, nodes) + 1;
+            title.push_str(&format!(" ({selected}/{})", nodes.len()));
+        }
+    }
+    title
+}
+
+/// Main row of one node: marker, tree guides, state icon, role, title, tokens.
+fn subagent_main_row(
+    item: &SubagentListItem,
+    node: &SubagentTreeNode,
+    selected: bool,
+    inner_width: usize,
+    theme: TuiTheme,
+) -> Line<'static> {
+    let presentation = task_state_presentation(&item.state);
+    let tone_color = state_color_for(presentation.tone, theme);
+    let marker = if selected { "> " } else { "  " };
+    let marker_style = if selected {
+        Style::default().fg(theme.accent)
+    } else {
+        Style::default()
+    };
+    let prefix = tree_prefix(node.depth, node.is_last_sibling, &node.ancestor_guides);
+    let icon = format!("{} ", presentation.icon);
+    let role = format_role_badge(item.subagent_role)
+        .map(|badge| format!("[{badge}] "))
+        .unwrap_or_default();
+    let collapse_hint = collapse_hint(node);
+    let tokens = if item.usage.total_tokens() > 0 {
+        format_tokens_compact(item.usage.total_tokens())
+    } else {
+        String::new()
+    };
+
+    let fixed_width = UnicodeWidthStr::width(marker)
+        + UnicodeWidthStr::width(prefix.as_str())
+        + UnicodeWidthStr::width(icon.as_str())
+        + UnicodeWidthStr::width(role.as_str())
+        + UnicodeWidthStr::width(collapse_hint.as_str());
+    // Reserve the token column and one gap before it when there is one.
+    let reserved = if tokens.is_empty() {
+        0
+    } else {
+        UnicodeWidthStr::width(tokens.as_str()) + 1
+    };
+    let title_budget = inner_width.saturating_sub(fixed_width + reserved);
+    let raw_title = item
+        .objective
+        .clone()
+        .unwrap_or_else(|| short_task_id(&item.task_id).to_string());
+    let title = truncate_to_width(&raw_title, title_budget);
+    let used = fixed_width + UnicodeWidthStr::width(title.as_str());
+    let padding = if tokens.is_empty() {
+        String::new()
+    } else {
+        " ".repeat(
+            inner_width
+                .saturating_sub(used + UnicodeWidthStr::width(tokens.as_str()))
+                .max(1),
+        )
+    };
+
+    Line::from(vec![
+        Span::styled(marker.to_string(), marker_style),
+        Span::styled(prefix, Style::default().fg(theme.fg_faint)),
+        Span::styled(icon, Style::default().fg(tone_color)),
+        Span::styled(role, Style::default().fg(theme.accent)),
+        Span::raw(title),
+        Span::styled(collapse_hint, Style::default().fg(theme.fg_faint)),
+        Span::raw(padding),
+        Span::styled(tokens, Style::default().fg(theme.fg_faint)),
+    ])
+}
+
+/// Second row of one node: aligned under the main row, state/step/model/id.
+fn subagent_sub_row(
+    item: &SubagentListItem,
+    node: &SubagentTreeNode,
+    inner_width: usize,
+    theme: TuiTheme,
+) -> Line<'static> {
+    let presentation = task_state_presentation(&item.state);
+    let has_visible_children = node.child_count > 0 && !node.collapsed;
+    let prefix = subline_prefix(
+        node.depth,
+        node.is_last_sibling,
+        &node.ancestor_guides,
+        has_visible_children,
+    );
+
+    let mut parts: Vec<String> = Vec::new();
+    match (presentation.is_active, item.last_step.as_deref()) {
+        (true, Some(step)) => parts.push(format!("{} · {step}", presentation.label)),
+        _ => {
+            // A completed task says nothing on its subline (the checkmark and
+            // row color already carry it); `completed_no_changes` still says so.
+            if item.state == "completed" {
+                // quiet on success
+            } else if presentation.label == "未知状态" {
+                // A state this build does not know: show the raw value rather
+                // than a generic word, so a newer daemon's state is legible.
+                parts.push(item.state.clone());
+            } else {
+                parts.push(presentation.label.to_string());
+            }
+        }
+    }
+    if let Some(model) = &item.model {
+        parts.push(model.clone());
+    }
+    parts.push(short_task_id(&item.task_id).to_string());
+
+    let body = parts.join(" · ");
+    // The leading two columns are the subline's indentation, so the text itself
+    // may only use what remains — otherwise it overflows under the right border.
+    let text = truncate_to_width(&format!("{prefix}{body}"), inner_width.saturating_sub(2));
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(text, Style::default().fg(theme.fg_faint)),
+    ])
+}
+
+/// The `(含 K 个孙任务[, M 进行中]) [▸]` hint on a collapsed parent row.
+fn collapse_hint(node: &SubagentTreeNode) -> String {
+    if !node.collapsed || node.child_count == 0 {
+        return String::new();
+    }
+    if node.active_child_count > 0 {
+        format!(
+            " (含 {} 个孙任务，{} 进行中) [▸]",
+            node.child_count, node.active_child_count
+        )
+    } else {
+        format!(" (含 {} 个孙任务) [▸]", node.child_count)
+    }
 }
 
 /// The children of `task_id`, in daemon order. The root's children are the
@@ -475,9 +968,105 @@ pub fn render_subagent_detail(
     render_subagent_detail_with(f, detail, children, prompt, area, TuiTheme::DARK);
 }
 
+/// The fixed identity header height (border included).
+const DETAIL_HEADER_H: u16 = 4;
+/// The smallest the trace body may shrink to before the children bar degrades.
+const DETAIL_TRACE_MIN: u16 = 3;
+
+/// The section heights of the detail popup for a given `area.height`.
+///
+/// Pure layout math shared by the renderer and the input handlers: the scroll
+/// clamp and the PageUp/PageDown step must use the TRACE body height, not the
+/// whole popup. If they guessed independently they would drift, and the user
+/// could never scroll to the top of a long trace (an over-large viewport makes
+/// `max_scroll_offset` too small).
+struct DetailSections {
+    /// Height of the children bar, 0 when there is nothing to drill into or it
+    /// was degraded away to keep the trace visible.
+    bar_h: u16,
+    /// Whether the children bar (if any) is drawn expanded.
+    render_expanded: bool,
+    /// Height budget for the trace row, border included.
+    trace_h: u16,
+    /// Height of the footer block, border included.
+    footer_h: u16,
+}
+
+fn detail_sections(
+    detail: &TraceDetailPopup,
+    children: &SubagentListState,
+    prompt: &DetailPrompt<'_>,
+    area_height: u16,
+) -> DetailSections {
+    let task_id = detail.task_id().to_string();
+    let targets = drill_targets(children, &task_id);
+    let footer_h = footer_line_count(detail, prompt) as u16 + 2;
+
+    // Decide the children bar's height. A task with more than three children
+    // defaults to collapsed; the user can flip it. Any variant that would push
+    // the trace below its minimum or clip the footer steps down: expanded ->
+    // collapsed -> hidden.
+    let preferred_expanded = detail.is_children_expanded(targets.len());
+    let expanded_h = targets.len().min(5) as u16 + 2;
+    let collapsed_h = 3u16;
+    let fits = |bar_h: u16| DETAIL_HEADER_H + bar_h + DETAIL_TRACE_MIN + footer_h <= area_height;
+    let (bar_h, render_expanded) = if targets.is_empty() {
+        (0, false)
+    } else if preferred_expanded && fits(expanded_h) {
+        (expanded_h, true)
+    } else if fits(collapsed_h) {
+        (collapsed_h, false)
+    } else {
+        (0, false)
+    };
+
+    // The trace takes whatever the fixed sections leave, never below the drawn
+    // minimum unless the whole popup is too short (then it is whatever remains).
+    let trace_h = area_height
+        .saturating_sub(DETAIL_HEADER_H)
+        .saturating_sub(bar_h)
+        .saturating_sub(footer_h);
+
+    DetailSections {
+        bar_h,
+        render_expanded,
+        trace_h,
+        footer_h,
+    }
+}
+
+/// The inner `(width, height)` of the detail popup's TRACE body, border
+/// subtracted, for the area the detail is actually drawn in.
+///
+/// Callers that scroll the trace (`Up`/`Down`, `PageUp`/`PageDown`, the wheel)
+/// must pass these dimensions to [`TraceFeed::scroll_clamped`] rather than the
+/// whole popup size, or the clamp and the page step disagree with what is
+/// rendered. This mirrors [`render_subagent_detail_with`]'s layout exactly.
+pub fn detail_trace_viewport(
+    detail: &TraceDetailPopup,
+    children: &SubagentListState,
+    prompt: &DetailPrompt<'_>,
+    area: Rect,
+) -> (u16, u16) {
+    if area.width < 4 || area.height < 4 {
+        return (area.width, 1);
+    }
+    let sections = detail_sections(detail, children, prompt, area.height);
+    let width = area.width.saturating_sub(2);
+    // The trace row has a border; the content is what lies inside it.
+    let height = sections.trace_h.saturating_sub(2).max(1);
+    (width, height)
+}
+
 /// Theme-aware [`render_subagent_detail`]. The theme reaches the embedded
 /// [`HistoryView`] too: a light popup around a dark-palette transcript would be
 /// half-themed.
+///
+/// The layout is four optional sections: a fixed identity header, a children
+/// bar only when there is something to drill into, the trace itself, and a
+/// footer whose height is the number of lines it actually has. The footer is
+/// never squeezed into a fixed box, because that is what used to clip the
+/// `m 发消息 · k 取消` hints.
 pub fn render_subagent_detail_with(
     f: &mut Frame,
     detail: &TraceDetailPopup,
@@ -489,56 +1078,60 @@ pub fn render_subagent_detail_with(
     if area.width < 4 || area.height < 4 {
         return;
     }
-    // Paint the whole popup as a raised card before any section renders. The
-    // three `rows` below span `area` exactly (3 + Min(1) + 4), so one background
-    // pass is enough; per-Paragraph styling would miss the block borders, and
-    // `HistoryView` paints only foregrounds, so its cells keep this background.
+    // Paint the whole popup as a raised card before any section renders, so the
+    // block borders and the foreground-only `HistoryView` share one surface.
     f.render_widget(
         Block::default().style(Style::new().bg(theme.bg_raised)),
         area,
     );
+
     let task_id = detail.task_id().to_string();
+    let targets = drill_targets(children, &task_id);
+
+    let footer = footer_lines(detail, prompt, theme);
+    // One source of truth for the section heights: the same helper the input
+    // handlers use to size their scroll viewport.
+    let DetailSections {
+        bar_h,
+        render_expanded,
+        footer_h,
+        ..
+    } = detail_sections(detail, children, prompt, area.height);
+
+    let mut constraints = vec![Constraint::Length(DETAIL_HEADER_H)];
+    if bar_h > 0 {
+        constraints.push(Constraint::Length(bar_h));
+    }
+    constraints.push(Constraint::Min(DETAIL_TRACE_MIN));
+    constraints.push(Constraint::Length(footer_h));
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(1),
-            Constraint::Length(4),
-        ])
+        .constraints(constraints)
         .split(area);
+    let mut index = 0;
 
-    let mut title = format!("子 agent 详情 · {task_id}");
-    if detail.depth() > 1 {
-        title.push_str(&format!(" (层级 {})", detail.depth()));
+    // --- Header: breadcrumb title plus two identity rows. ---
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let title = build_breadcrumb(detail.stack(), children, inner_width);
+    f.render_widget(
+        Paragraph::new(header_lines(&task_id, children, detail, theme, inner_width))
+            .block(titled(&title)),
+        rows[index],
+    );
+    index += 1;
+
+    // --- Children bar, when the task has any. ---
+    if bar_h > 0 {
+        let bar = if render_expanded {
+            expanded_children_bar(&targets, inner_width, theme)
+        } else {
+            collapsed_children_bar(&targets, inner_width, theme)
+        };
+        f.render_widget(bar, rows[index]);
+        index += 1;
     }
-    title.push_str(" (Esc 返回)");
 
-    // Identity: whatever the snapshot knows about the task on screen.
-    let mut header = vec![match children.get(&task_id) {
-        Some(item) => Line::from(vec![
-            Span::styled(
-                format!("[{}] ", item.state),
-                Style::default().fg(state_color_with(&item.state, theme)),
-            ),
-            Span::raw(
-                item.objective
-                    .clone()
-                    .unwrap_or_else(|| item.task_id.clone()),
-            ),
-        ]),
-        None => Line::raw(format!("{task_id}（不在当前子 agent 快照中）")),
-    }];
-    header.push(Line::styled(
-        format!(
-            "轨迹 {} 条 · 高位 {}",
-            detail.feed().row_count(),
-            detail.feed().high_water_id()
-        ),
-        Style::default().fg(theme.fg_faint),
-    ));
-    f.render_widget(Paragraph::new(header).block(titled(&title)), rows[0]);
-
-    // The trace itself.
+    // --- The trace itself. ---
     if detail.feed().is_empty() {
         f.render_widget(
             Paragraph::new(Line::styled(
@@ -546,12 +1139,12 @@ pub fn render_subagent_detail_with(
                 Style::default().fg(theme.fg_faint),
             ))
             .block(titled("轨迹")),
-            rows[1],
+            rows[index],
         );
     } else {
         let block = titled("轨迹");
-        let inner = block.inner(rows[1]);
-        f.render_widget(block, rows[1]);
+        let inner = block.inner(rows[index]);
+        f.render_widget(block, rows[index]);
         f.render_widget(
             HistoryView {
                 state: detail.feed().history(),
@@ -563,22 +1156,32 @@ pub fn render_subagent_detail_with(
             inner,
         );
     }
+    index += 1;
 
-    // Children to drill into, then the two actions and the current action state.
-    f.render_widget(
-        Paragraph::new(footer_lines(detail, children, &task_id, prompt, theme)).block(titled("")),
-        rows[2],
-    );
+    // --- Footer, sized to its own content. ---
+    f.render_widget(Paragraph::new(footer).block(titled("")), rows[index]);
 }
 
 /// The transient state the detail footer needs from its owner: whether a
-/// message is being typed, whether a cancel is awaiting confirmation, and what
-/// the last action reported.
+/// message is being typed, the pending cancel preview, a background-operation
+/// label, and what the last action reported.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DetailPrompt<'a> {
     pub composing: bool,
-    pub awaiting_cancel: bool,
+    pub cancel_preview: Option<&'a CancelPreviewInfo>,
+    pub busy_label: Option<&'a str>,
     pub status: Option<&'a str>,
+}
+
+/// The impact of cancelling a task, as the daemon's preview reported it. The
+/// footer shows the counts and whether the scope includes descendants; the
+/// token is carried so the confirming press can present it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelPreviewInfo {
+    pub token: String,
+    pub recursive: bool,
+    pub affected_tasks: usize,
+    pub unmerged_deliveries: usize,
 }
 
 fn titled(title: &str) -> Block<'static> {
@@ -587,12 +1190,261 @@ fn titled(title: &str) -> Block<'static> {
         .title(title.to_string())
 }
 
-/// The footer: the drill targets, plus the action state (composing, or the
-/// pending cancel confirmation) so the user can see what a keypress will do.
+/// The breadcrumb title: the literal `全部`, then one segment per task on the
+/// stack, joined by ` / `. A task's segment is its objective cut to 20 display
+/// columns, or its short id when there is no objective. When the whole path is
+/// wider than `max_width`, early segments are dropped from the left and an
+/// ellipsis stands in for them; the current (trailing) segment is always kept.
+fn build_breadcrumb(stack: &[String], children: &SubagentListState, max_width: usize) -> String {
+    let mut segments: Vec<String> = vec!["全部".to_string()];
+    for task_id in stack {
+        let label = children
+            .get(task_id)
+            .and_then(|item| item.objective.as_deref())
+            .map(|objective| truncate_to_width(objective, 20))
+            .unwrap_or_else(|| short_task_id(task_id).to_string());
+        segments.push(label);
+    }
+
+    let width_of = |parts: &[String]| -> usize {
+        parts
+            .iter()
+            .map(|part| UnicodeWidthStr::width(part.as_str()))
+            .sum::<usize>()
+            + parts.len().saturating_sub(1) * 3 // " / " between parts
+    };
+
+    let mut dropped = false;
+    // Keep at least the trailing (current) segment; drop earlier ones first.
+    // Once a segment is dropped, the `"… / "` prefix costs four more columns,
+    // so reserve it in the budget — otherwise the loop can stop early and the
+    // final truncate would clip the current (trailing) task on the right.
+    while width_of(&segments) + if dropped { 4 } else { 0 } > max_width && segments.len() > 1 {
+        segments.remove(0);
+        dropped = true;
+    }
+    let mut joined = segments.join(" / ");
+    if dropped {
+        joined = format!("… / {joined}");
+    }
+    truncate_to_width(&joined, max_width)
+}
+
+/// The two identity rows inside the header block.
+fn header_lines(
+    task_id: &str,
+    children: &SubagentListState,
+    detail: &TraceDetailPopup,
+    theme: TuiTheme,
+    inner_width: usize,
+) -> Vec<Line<'static>> {
+    let Some(item) = children.get(task_id) else {
+        let line = truncate_to_width(
+            &format!("{}（不在当前会话快照中）", short_task_id(task_id)),
+            inner_width,
+        );
+        return vec![Line::raw(line)];
+    };
+
+    let presentation = task_state_presentation(&item.state);
+    let tone = state_color_for(presentation.tone, theme);
+    let objective = item
+        .objective
+        .clone()
+        .unwrap_or_else(|| short_task_id(&item.task_id).to_string());
+    let role = format_role_badge(item.subagent_role);
+    // The icon and optional role badge precede the objective on this row, so
+    // budget the objective against what is left or the line overflows the
+    // inner width and gets hard-clipped by the right border.
+    let prefix_width = UnicodeWidthStr::width(format!("{} ", presentation.icon).as_str())
+        + role
+            .as_ref()
+            .map(|badge| UnicodeWidthStr::width(format!("[{badge}] ").as_str()))
+            .unwrap_or(0);
+    let objective_budget = inner_width.saturating_sub(prefix_width);
+    let mut identity = vec![Span::styled(
+        format!("{} ", presentation.icon),
+        Style::default().fg(tone),
+    )];
+    if let Some(badge) = role {
+        identity.push(Span::styled(
+            format!("[{badge}] "),
+            Style::default().fg(theme.accent),
+        ));
+    }
+    identity.push(Span::raw(truncate_to_width(&objective, objective_budget)));
+
+    // The state label; an unknown state shows the raw daemon value so a newer
+    // daemon's state stays legible instead of reading "未知状态".
+    let label = if presentation.label == "未知状态" {
+        item.state.as_str()
+    } else {
+        presentation.label
+    };
+    let mut parts: Vec<String> = vec![label.to_string()];
+    if let Some(model) = &item.model {
+        parts.push(model.clone());
+    }
+    parts.push(short_task_id(&item.task_id).to_string());
+    if item.usage.total_tokens() > 0 {
+        parts.push(format!(
+            "tokens {} (入 {} / 出 {} / 缓存 {})",
+            format_tokens_compact(item.usage.total_tokens()),
+            format_tokens_compact(item.usage.input_tokens),
+            format_tokens_compact(item.usage.output_tokens),
+            format_tokens_compact(item.usage.cache_read_tokens),
+        ));
+    }
+    if detail.depth() > 1 {
+        parts.push(format!("层级 {}", detail.depth()));
+    }
+    if detail.feed().row_count() > 0 {
+        parts.push(format!("轨迹 {} 条", detail.feed().row_count()));
+    }
+    let subline = truncate_to_width(&parts.join(" · "), inner_width);
+
+    vec![
+        Line::from(identity),
+        Line::styled(subline, Style::default().fg(theme.fg_faint)),
+    ]
+}
+
+/// The children bar when collapsed: a border with the count and the `c` hint.
+fn collapsed_children_bar(
+    targets: &[&SubagentListItem],
+    inner_width: usize,
+    theme: TuiTheme,
+) -> Paragraph<'static> {
+    let active = targets
+        .iter()
+        .filter(|item| task_state_presentation(&item.state).is_active)
+        .count();
+    Paragraph::new(Line::styled(
+        truncate_to_width(
+            &format!("按 c 展开查看全部 {} 个下级子任务", targets.len()),
+            inner_width,
+        ),
+        Style::default().fg(theme.fg_faint),
+    ))
+    .block(titled(&children_bar_title(targets.len(), active)))
+}
+
+/// The children bar when expanded: up to five rows, the numbers `1`-`9`
+/// addressing a drill-down, and an ellipsis row when there are more.
+fn expanded_children_bar(
+    targets: &[&SubagentListItem],
+    inner_width: usize,
+    theme: TuiTheme,
+) -> Paragraph<'static> {
+    let active = targets
+        .iter()
+        .filter(|item| task_state_presentation(&item.state).is_active)
+        .count();
+    let shown = targets.len().min(5);
+    let mut lines = Vec::with_capacity(shown);
+    for (index, item) in targets.iter().take(shown).enumerate() {
+        if targets.len() > 5 && index == shown - 1 {
+            lines.push(Line::styled(
+                truncate_to_width(&format!("… 共 {} 个下级子任务", targets.len()), inner_width),
+                Style::default().fg(theme.fg_faint),
+            ));
+            continue;
+        }
+        lines.push(child_row(index + 1, item, inner_width, theme));
+    }
+    Paragraph::new(lines).block(titled(&children_bar_title(targets.len(), active)))
+}
+
+fn children_bar_title(count: usize, active: usize) -> String {
+    if active > 0 {
+        format!("下级子任务 ({count} · {active} 进行中)")
+    } else {
+        format!("下级子任务 ({count})")
+    }
+}
+
+/// One numbered child row: `[k] {icon} [{Role}] {objective}  {tokens}`.
+fn child_row(
+    number: usize,
+    item: &SubagentListItem,
+    inner_width: usize,
+    theme: TuiTheme,
+) -> Line<'static> {
+    let presentation = task_state_presentation(&item.state);
+    let tone = state_color_for(presentation.tone, theme);
+    let objective = item
+        .objective
+        .clone()
+        .unwrap_or_else(|| short_task_id(&item.task_id).to_string());
+    let role = format_role_badge(item.subagent_role)
+        .map(|badge| format!("[{badge}] "))
+        .unwrap_or_default();
+    let tokens = if item.usage.total_tokens() > 0 {
+        format_tokens_compact(item.usage.total_tokens())
+    } else {
+        String::new()
+    };
+    // Leave room for the number, icon, role and tokens; truncate the title.
+    let fixed = UnicodeWidthStr::width("[0] ")
+        + UnicodeWidthStr::width(presentation.icon)
+        + 1
+        + UnicodeWidthStr::width(role.as_str())
+        + if tokens.is_empty() {
+            0
+        } else {
+            tokens.len() + 2
+        };
+    let title_budget = inner_width.saturating_sub(fixed);
+    let title = truncate_to_width(&objective, title_budget);
+
+    let mut spans = vec![
+        Span::styled(format!("[{number}] "), Style::default().fg(theme.accent)),
+        Span::styled(format!("{} ", presentation.icon), Style::default().fg(tone)),
+    ];
+    if !role.is_empty() {
+        spans.push(Span::styled(role, Style::default().fg(theme.accent)));
+    }
+    spans.push(Span::raw(title));
+    if !tokens.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(tokens, Style::default().fg(theme.fg_faint)));
+    }
+    Line::from(spans)
+}
+
+/// How many rows [`footer_lines`] will produce for this state.
+///
+/// The footer height (and therefore the trace viewport) must match the drawn
+/// footer exactly. Rather than duplicate the branching, the layout helper and
+/// the renderer both derive the height from this one function, so a new footer
+/// row can never silently overrun the space the layout reserved for it.
+fn footer_line_count(detail: &TraceDetailPopup, prompt: &DetailPrompt<'_>) -> usize {
+    let mut count = 0;
+    if prompt.status.is_some() {
+        count += 1;
+    }
+    if prompt.busy_label.is_some() {
+        count += 1;
+    }
+    if prompt.composing {
+        // The input row plus its `Enter 发送 · Esc 取消` hint.
+        return count + 2;
+    }
+    if prompt.cancel_preview.is_some() {
+        // The impact row plus the `y 确认 · r 切换递归 · 其他键放弃` hint.
+        return count + 2;
+    }
+    let _ = detail;
+    // The single default action-hint row.
+    count + 1
+}
+
+/// The footer: the optional status/busy lines, then the action state
+/// (composing, or the pending cancel confirmation) so the user can see what a
+/// keypress will do. One `Line` per row; the caller sizes the footer to this
+/// length (see [`footer_line_count`]) so nothing is ever clipped.
 fn footer_lines(
     detail: &TraceDetailPopup,
-    children: &SubagentListState,
-    task_id: &str,
     prompt: &DetailPrompt<'_>,
     theme: TuiTheme,
 ) -> Vec<Line<'static>> {
@@ -603,10 +1455,10 @@ fn footer_lines(
             Style::default().fg(theme.warn),
         ));
     }
-    if prompt.awaiting_cancel {
+    if let Some(busy) = prompt.busy_label {
         lines.push(Line::styled(
-            "确认取消？y 确认 / 其他键放弃",
-            Style::default().fg(theme.danger),
+            busy.to_string(),
+            Style::default().fg(theme.fg_faint),
         ));
     }
     if prompt.composing {
@@ -621,32 +1473,27 @@ fn footer_lines(
         ));
         return lines;
     }
-    let targets = drill_targets(children, task_id);
-    if targets.is_empty() {
+    if let Some(preview) = prompt.cancel_preview {
+        let scope = if preview.recursive {
+            "含下级递归"
+        } else {
+            "仅本任务"
+        };
         lines.push(Line::styled(
-            "无直接子任务",
+            format!(
+                "将取消 {} 个任务（含 {} 个未合并交付）· 范围：{scope}",
+                preview.affected_tasks, preview.unmerged_deliveries
+            ),
+            Style::default().fg(theme.danger),
+        ));
+        lines.push(Line::styled(
+            "y 确认 · r 切换递归 · 其他键放弃",
             Style::default().fg(theme.fg_faint),
         ));
-    } else {
-        let mut spans = vec![Span::styled(
-            "子任务: ",
-            Style::default().fg(theme.fg_faint),
-        )];
-        for (index, item) in targets.iter().enumerate() {
-            spans.push(Span::styled(
-                format!("[{}] {}", index + 1, item.task_id),
-                Style::default().fg(state_color_with(&item.state, theme)),
-            ));
-            spans.push(Span::raw(" "));
-        }
-        lines.push(Line::from(spans));
-        lines.push(Line::styled(
-            "Enter 进入子任务",
-            Style::default().fg(theme.fg_faint),
-        ));
+        return lines;
     }
     lines.push(Line::styled(
-        "m 发消息 · k 取消该任务",
+        "m 发消息 · k 取消 · 1-9 进入子任务(有子任务时) · ↑↓/PgUp/PgDn/g/G 滚动 · Esc 返回",
         Style::default().fg(theme.fg_faint),
     ));
     lines
@@ -831,6 +1678,9 @@ mod tests {
             last_step: None,
             active: true,
             parent_task_id: parent.map(str::to_string),
+            subagent_role: None,
+            model: None,
+            usage: SubagentUsage::default(),
         }
     }
 
@@ -842,7 +1692,72 @@ mod tests {
             last_step: None,
             active,
             parent_task_id: Some("root".into()),
+            subagent_role: None,
+            model: None,
+            usage: SubagentUsage::default(),
         }
+    }
+
+    /// One tree row with everything the list renders set explicitly.
+    #[allow(clippy::too_many_arguments)]
+    fn tree_item(
+        task_id: &str,
+        parent: Option<&str>,
+        state: &str,
+        objective: Option<&str>,
+        role: Option<SubagentRole>,
+        model: Option<&str>,
+        input_tokens: u64,
+    ) -> SubagentListItem {
+        SubagentListItem {
+            task_id: task_id.into(),
+            objective: objective.map(str::to_string),
+            state: state.into(),
+            last_step: None,
+            active: task_state_presentation(state).is_active,
+            parent_task_id: parent.map(str::to_string),
+            subagent_role: role,
+            model: model.map(str::to_string),
+            usage: SubagentUsage {
+                input_tokens,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+            },
+        }
+    }
+
+    /// Render the list into an off-screen terminal and return its text with
+    /// whitespace stripped, so CJK two-cell layout does not defeat substring
+    /// assertions. One `\n` per terminal row.
+    fn rendered_list(
+        popup: &TraceListPopup,
+        state: &SubagentListState,
+        width: u16,
+        height: u16,
+    ) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let area = Rect::new(0, 0, width, height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        terminal
+            .draw(|f| {
+                f.render_widget(
+                    render_subagent_list_with(popup, state, area, TuiTheme::DARK),
+                    area,
+                );
+            })
+            .expect("draw the list");
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text.retain(|c| !c.is_whitespace());
+        text
     }
 
     fn row(event_id: i64, fact: &TraceFact) -> (i64, String, String) {
@@ -1180,27 +2095,304 @@ mod tests {
         assert!(children_of(&state, "d").is_empty());
     }
 
+    fn tree_state() -> SubagentListState {
+        SubagentListState::with_root(
+            vec![
+                tree_item(
+                    "child",
+                    Some("root"),
+                    "running",
+                    Some("child objective"),
+                    Some(SubagentRole::Coding),
+                    Some("claude-x"),
+                    4_000,
+                ),
+                tree_item(
+                    "g1",
+                    Some("child"),
+                    "running",
+                    Some("first grandchild"),
+                    Some(SubagentRole::Explore),
+                    None,
+                    1_000,
+                ),
+                tree_item(
+                    "g2",
+                    Some("child"),
+                    "completed",
+                    Some("second grandchild"),
+                    None,
+                    None,
+                    500,
+                ),
+            ],
+            Some("root".into()),
+        )
+    }
+
+    /// [`tree_state`] plus a finished sibling *before* `child`, so `child` is no
+    /// longer the first visible row. Tests that must prove a fallback lands on
+    /// the collapsed parent (not simply on row 0) use this.
+    fn tree_state_with_leading_sibling() -> SubagentListState {
+        let mut items = vec![tree_item(
+            "sibling",
+            Some("root"),
+            "completed",
+            Some("leading sibling"),
+            None,
+            None,
+            0,
+        )];
+        items.extend(tree_state().items);
+        SubagentListState::with_root(items, Some("root".into()))
+    }
+
     #[test]
     fn the_subagent_list_moves_within_its_bounds() {
+        let state = tree_state();
         let mut popup = TraceListPopup::new();
-        popup.move_up();
-        assert_eq!(popup.selected, 0);
-        popup.move_down(3);
-        assert_eq!(popup.selected, 1);
-        popup.move_down(3);
-        popup.move_down(3);
-        assert_eq!(popup.selected, 2, "never past the last row");
-        popup.move_down(0);
-        assert_eq!(popup.selected, 2, "an empty list cannot move the selection");
+        popup.reconcile(&state);
+        assert_eq!(popup.selected_task_id.as_deref(), Some("child"));
+
+        popup.move_up(&state);
+        assert_eq!(popup.selected_task_id.as_deref(), Some("child"), "at top");
+        popup.move_down(&state);
+        assert_eq!(popup.selected_task_id.as_deref(), Some("g1"));
+        popup.move_down(&state);
+        assert_eq!(popup.selected_task_id.as_deref(), Some("g2"));
+        popup.move_down(&state);
+        assert_eq!(popup.selected_task_id.as_deref(), Some("g2"), "never past");
+
+        let empty = SubagentListState::default();
+        popup.move_down(&empty);
+        assert_eq!(
+            popup.selected_task_id.as_deref(),
+            Some("g2"),
+            "empty is a no-op"
+        );
     }
 
     #[test]
     fn selected_id_addresses_the_item_under_the_cursor() {
-        let popup = TraceListPopup { selected: 1 };
-        let items = vec![item("a", "running", true), item("b", "completed", false)];
-        assert_eq!(popup.selected_id(&items), Some("b"));
-        let empty: Vec<SubagentListItem> = Vec::new();
+        let state = tree_state();
+        let mut popup = TraceListPopup::new();
+        popup.reconcile(&state);
+        popup.move_down(&state);
+        assert_eq!(popup.selected_id(&state), Some("g1"));
+
+        let empty = SubagentListState::default();
+        let mut popup = TraceListPopup::new();
+        popup.reconcile(&empty);
         assert_eq!(popup.selected_id(&empty), None);
+    }
+
+    // --- Task 2 brief cases: tree rendering, collapse, filter, viewport, error ---
+
+    #[test]
+    fn renders_parent_and_grandchild_with_tree_guides() {
+        let state = tree_state();
+        let mut popup = TraceListPopup::new();
+        popup.reconcile(&state);
+        let text = rendered_list(&popup, &state, 80, 12);
+
+        assert!(
+            text.contains("├─"),
+            "a non-last grandchild draws ├─: {text}"
+        );
+        assert!(text.contains("└─"), "the last grandchild draws └─: {text}");
+        assert!(text.contains("childobjective"), "parent objective: {text}");
+        assert!(text.contains("[Coding]"), "parent role badge: {text}");
+        assert!(text.contains("[Explore]"), "grandchild role badge: {text}");
+        assert!(
+            text.contains("firstgrandchild"),
+            "grandchild objective: {text}"
+        );
+        assert!(
+            text.contains("4k"),
+            "parent total tokens right-aligned: {text}"
+        );
+        assert!(text.contains("全部3"), "header carries total: {text}");
+        assert!(
+            text.contains("进行中2"),
+            "header carries active count: {text}"
+        );
+    }
+
+    #[test]
+    fn collapsing_parent_hides_grandchildren_and_moves_selection_to_parent() {
+        // A leading sibling means `child` is not row 0: a bug that clamped the
+        // fallback to `nodes[0]` would land on `sibling`, not the parent.
+        let state = tree_state_with_leading_sibling();
+        let mut popup = TraceListPopup::new();
+        popup.reconcile(&state);
+        assert_eq!(
+            popup.selected_task_id.as_deref(),
+            Some("sibling"),
+            "reconcile selects the first row"
+        );
+        // Move onto the grandchild whose parent we will collapse.
+        popup.move_down(&state); // child
+        popup.move_down(&state); // g1
+        popup.move_down(&state); // g2
+        assert_eq!(
+            popup.selected_task_id.as_deref(),
+            Some("g2"),
+            "start on a grandchild"
+        );
+
+        popup.collapsed.insert("child".into());
+        popup.reconcile(&state);
+        assert_eq!(
+            popup.selected_task_id.as_deref(),
+            Some("child"),
+            "the hidden grandchild falls back to its collapsed parent, not row 0"
+        );
+
+        let text = rendered_list(&popup, &state, 80, 14);
+        assert!(
+            !text.contains("firstgrandchild"),
+            "a collapsed parent hides its grandchildren: {text}"
+        );
+        assert!(
+            text.contains("含2个孙任务，1进行中"),
+            "the collapsed row counts them and how many run: {text}"
+        );
+        assert!(text.contains("[▸]"), "and marks itself collapsed: {text}");
+    }
+
+    #[test]
+    fn active_only_keeps_parent_path_and_auto_resets_when_empty() {
+        // The parent is finished but a grandchild still runs: the parent path
+        // must survive the filter so the live grandchild is reachable.
+        let mut items = tree_state().items;
+        items[0].state = "completed".into();
+        items[0].active = false;
+        let running = SubagentListState::with_root(items, Some("root".into()));
+
+        let mut popup = TraceListPopup {
+            active_only: true,
+            ..TraceListPopup::new()
+        };
+        popup.reconcile(&running);
+        let visible = popup.visible_nodes(&running);
+        let ids: Vec<_> = visible.iter().map(|n| n.task_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["child", "g1"],
+            "parent path keeps the live grandchild"
+        );
+
+        // Everything terminal: reconcile turns the filter back off instead of
+        // showing an empty list.
+        let all_done = SubagentListState::with_root(
+            tree_state()
+                .items
+                .into_iter()
+                .map(|mut item| {
+                    item.state = "completed".into();
+                    item.active = false;
+                    item
+                })
+                .collect(),
+            Some("root".into()),
+        );
+        popup.reconcile(&all_done);
+        assert!(
+            !popup.active_only,
+            "no active tasks -> filter self-disables"
+        );
+        assert_eq!(
+            popup.visible_nodes(&all_done).len(),
+            3,
+            "and the full list is shown again"
+        );
+    }
+
+    #[test]
+    fn list_viewport_scrolls_to_keep_selected_item_visible() {
+        // Six root tasks; height 8 leaves inner 6 rows = 3 two-row nodes.
+        let items: Vec<_> = (0..6)
+            .map(|i| {
+                tree_item(
+                    &format!("t{i}"),
+                    Some("root"),
+                    "running",
+                    Some(&format!("objective number {i}")),
+                    None,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        let state = SubagentListState::with_root(items, Some("root".into()));
+        let mut popup = TraceListPopup::new();
+        popup.reconcile(&state);
+        for _ in 0..4 {
+            popup.move_down(&state);
+        }
+        assert_eq!(popup.selected_task_id.as_deref(), Some("t4"));
+
+        let text = rendered_list(&popup, &state, 80, 8);
+        assert!(
+            text.contains("objectivenumber4"),
+            "the 5th item is visible: {text}"
+        );
+        assert!(
+            !text.contains("objectivenumber0"),
+            "the first item scrolled out of view: {text}"
+        );
+        assert!(
+            text.contains("(5/6)"),
+            "header shows the scroll position: {text}"
+        );
+    }
+
+    #[test]
+    fn fetch_error_is_distinguished_from_empty_list() {
+        let popup = TraceListPopup::new();
+        let error = SubagentListState::from_error("socket refused");
+        let text = rendered_list(&popup, &error, 80, 8);
+        assert!(
+            text.contains("无法连接子agentruntime"),
+            "explicit error: {text}"
+        );
+        assert!(text.contains("socketrefused"), "carries the reason: {text}");
+        assert!(!text.contains("暂无子agent"), "not mistaken for empty");
+
+        let empty = SubagentListState::default();
+        let text = rendered_list(&popup, &empty, 80, 8);
+        assert!(text.contains("暂无子agent"), "empty says so: {text}");
+    }
+
+    #[test]
+    fn selection_sticks_to_task_id_across_snapshot_refresh() {
+        let state = tree_state();
+        let mut popup = TraceListPopup::new();
+        popup.reconcile(&state);
+        popup.move_down(&state);
+        assert_eq!(popup.selected_task_id.as_deref(), Some("g1"));
+
+        // A refresh inserts a new first sibling ahead of everything.
+        let mut items = state.items.clone();
+        items.insert(
+            0,
+            tree_item(
+                "new",
+                Some("root"),
+                "running",
+                Some("brand new"),
+                None,
+                None,
+                0,
+            ),
+        );
+        let refreshed = SubagentListState::with_root(items, Some("root".into()));
+        popup.reconcile(&refreshed);
+        assert_eq!(
+            popup.selected_task_id.as_deref(),
+            Some("g1"),
+            "the cursor follows the task, not the index"
+        );
     }
 
     /// `state_color` fell back to `Color::DarkGray` (2.34:1 on dark).
@@ -1274,9 +2466,8 @@ mod tests {
     /// The detail used raw ANSI slots (`Yellow` / `Red` / `Cyan` / `DarkGray`),
     /// so a light terminal got a footer that ranged from muddy to invisible.
     ///
-    /// The footer is `Constraint::Length(4)`, i.e. two text rows after the
-    /// border, so each prompt state is drawn on its own: a render with every
-    /// flag set would clip the composing line out of the frame.
+    /// Each prompt state is drawn on its own so a taller footer state does not
+    /// push another state's rows out of the frame.
     #[test]
     fn the_detail_header_and_footer_use_the_passed_theme() {
         let state = SubagentListState::new(vec![item("task-1", "running", true)]);
@@ -1286,12 +2477,13 @@ mod tests {
         // empty-trace notice are faint.
         let composing = DetailPrompt {
             composing: true,
-            awaiting_cancel: false,
+            cancel_preview: None,
+            busy_label: None,
             status: None,
         };
         let light = drawn_detail(&detail, &state, &composing, TuiTheme::LIGHT, 80, 20);
-        // Row 16 is the first of the footer's 4 rows; the header's colors must
-        // not be able to satisfy these two assertions.
+        // The composing footer is 4 rows (border + 2 text), so row 16 is its
+        // first row; the header's colors must not satisfy these two assertions.
         let footer = 20 - 4;
         assert!(
             any_cell_has_fg(&light, TuiTheme::LIGHT.accent),
@@ -1308,14 +2500,23 @@ mod tests {
             );
         }
 
-        // A pending cancel and the last action's status are the two rows the
-        // footer shows when nothing is being typed.
+        // A pending cancel preview and the last action's status are the rows
+        // the footer shows when nothing is being typed.
+        let preview = CancelPreviewInfo {
+            token: "t".into(),
+            recursive: false,
+            affected_tasks: 2,
+            unmerged_deliveries: 0,
+        };
         let confirming = DetailPrompt {
             composing: false,
-            awaiting_cancel: true,
-            status: Some("已取消该次操作"),
+            cancel_preview: Some(&preview),
+            busy_label: None,
+            status: Some("继续按 y 确认取消 task-1"),
         };
         let light = drawn_detail(&detail, &state, &confirming, TuiTheme::LIGHT, 80, 20);
+        // That footer is 5 rows; scope the assertions to its first row.
+        let footer = 20 - 5;
         assert!(
             any_cell_has_fg_in_rows(&light, TuiTheme::LIGHT.warn, footer),
             "the advisory status line must use the light warn slot in the footer"
@@ -1364,7 +2565,7 @@ mod tests {
         // (x, y) at 80x20: the header's identity row, the trace body (filled by
         // `HistoryView`, which paints foregrounds only), and the footer.
         let buffer = drawn_detail(&detail, &state, &prompt, TuiTheme::LIGHT, 80, 20);
-        for (x, y) in [(78, 1), (78, 4), (78, 18)] {
+        for (x, y) in [(78, 1), (78, 6), (78, 18)] {
             assert_eq!(buffer[(x, y)].symbol(), " ", "({x}, {y}) must be blank");
             assert_eq!(
                 buffer[(x, y)].bg,
@@ -1481,8 +2682,8 @@ mod tests {
         let state = SubagentListState::new(vec![item("task-1", "running", true)]);
         let detail = TraceDetailPopup::new("task-1".into());
         let text = rendered_detail(&detail, &state);
-        assert!(text.contains("task-1"));
-        assert!(text.contains("running"));
+        assert!(text.contains("task-1"), "shows the short id: {text}");
+        assert!(text.contains("运行中"), "shows the state label: {text}");
         assert!(text.contains("objectiveoftask-1"), "shows the objective");
         assert!(text.contains("暂无轨迹"), "an empty trace says so");
     }
@@ -1494,7 +2695,7 @@ mod tests {
         let text = rendered_detail(&detail, &state);
         assert!(text.contains("task-9"));
         assert!(
-            text.contains("不在当前子agent快照中"),
+            text.contains("不在当前会话快照中"),
             "says the task is not in the snapshot"
         );
     }
@@ -1504,26 +2705,358 @@ mod tests {
         let mut finished = item("task-2", "completed", false);
         finished.last_step = Some("should not render as a current step".into());
         let state = SubagentListState::new(vec![item("task-1", "running", true), finished]);
-        let text = format!(
-            "{:?}",
-            render_subagent_list(&TraceListPopup::new(), &state, Rect::new(0, 0, 80, 10))
-        );
-        assert!(text.contains("objective of task-1"), "shows the objective");
-        assert!(text.contains("task-2"));
-        assert!(text.contains("completed"));
+        let text = rendered_list(&TraceListPopup::new(), &state, 80, 10);
+        assert!(text.contains("objectiveoftask-1"), "shows the objective");
+        assert!(text.contains("task-2"), "the finished child stays listed");
         assert!(
             !text.contains("should not render as a current step"),
             "a finished child must not advertise a current step"
+        );
+        // Success is quiet on the subline: the ✓ icon and color carry it, so
+        // the word "已完成" is deliberately not printed.
+        assert!(
+            !text.contains("已完成"),
+            "a completed row does not repeat its success label: {text}"
         );
     }
 
     #[test]
     fn an_empty_list_says_so_instead_of_rendering_a_blank_box() {
         let state = SubagentListState::new(Vec::new());
-        let text = format!(
-            "{:?}",
-            render_subagent_list(&TraceListPopup::new(), &state, Rect::new(0, 0, 80, 6))
+        let text = rendered_list(&TraceListPopup::new(), &state, 80, 6);
+        assert!(text.contains("暂无子agent"));
+    }
+
+    // --- Task 3 brief cases: breadcrumb, footer, children bar, cancel, backfill, scroll ---
+
+    fn detail_text_at(
+        detail: &TraceDetailPopup,
+        state: &SubagentListState,
+        prompt: &DetailPrompt<'_>,
+        width: u16,
+        height: u16,
+    ) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_subagent_detail_with(f, detail, state, prompt, area, TuiTheme::DARK);
+            })
+            .expect("draw the detail");
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text.retain(|c| !c.is_whitespace());
+        text
+    }
+
+    #[test]
+    fn detail_header_renders_breadcrumb_and_truncates_left_when_narrow() {
+        let state = SubagentListState::new(vec![
+            item("child", "running", true),
+            item("grandchild", "running", true),
+        ]);
+        let mut detail = TraceDetailPopup::new("child".into());
+        detail.push("grandchild".into());
+
+        // Wide: the whole path is drawn.
+        let wide = detail_text_at(&detail, &state, &DetailPrompt::default(), 100, 16);
+        assert!(wide.contains("全部"), "breadcrumb starts at 全部: {wide}");
+        assert!(
+            wide.contains("objectiveofchild"),
+            "the parent segment is the objective: {wide}"
         );
-        assert!(text.contains("暂无子 agent"));
+        assert!(
+            wide.contains("objectiveofgrandchild"),
+            "the current segment is on screen: {wide}"
+        );
+
+        // Narrow: earlier segments are dropped from the left, but the current
+        // task's segment survives.
+        let narrow = detail_text_at(&detail, &state, &DetailPrompt::default(), 32, 16);
+        assert!(
+            narrow.contains("objectiveofgrandchild"),
+            "the trailing segment is always kept: {narrow}"
+        );
+        assert!(
+            !narrow.contains("objectiveofchild"),
+            "an early segment is dropped when the path is too wide: {narrow}"
+        );
+        assert!(
+            narrow.contains("…"),
+            "the dropped prefix is marked with an ellipsis: {narrow}"
+        );
+    }
+
+    #[test]
+    fn breadcrumb_drops_left_and_keeps_trailing_when_prefix_would_overflow() {
+        // No objectives, so each segment falls back to its short id:
+        // 全部(4) / child(5) / grandchi(8). Segments after dropping 全部 are 16
+        // wide; at max_width 18 the buggy loop stopped there, but the `… / `
+        // prefix pushes the result to 20 and the trailing task gets clipped.
+        let state = SubagentListState::new(vec![
+            item_with_parent("child", Some("root")),
+            item_with_parent("grandchild", Some("child")),
+        ]);
+        let breadcrumb = build_breadcrumb(&["child".into(), "grandchild".into()], &state, 18);
+        assert!(
+            breadcrumb.starts_with("… / "),
+            "an early segment is dropped from the left: {breadcrumb}"
+        );
+        assert!(
+            breadcrumb.ends_with("grandchi"),
+            "the trailing task survives intact: {breadcrumb}"
+        );
+        assert!(
+            !breadcrumb.ends_with('…'),
+            "the trailing segment is not right-clipped: {breadcrumb}"
+        );
+    }
+
+    #[test]
+    fn detail_footer_never_clips_action_hints_even_with_status() {
+        // Four children default to collapsed, but the status line and the
+        // multi-line footer must all still fit without cutting off the hints.
+        let items: Vec<_> = (0..4)
+            .map(|i| item_with_parent(&format!("g{i}"), Some("child")))
+            .collect();
+        let state = SubagentListState::new(items);
+        let detail = TraceDetailPopup::new("child".into());
+        let prompt = DetailPrompt {
+            composing: false,
+            cancel_preview: None,
+            busy_label: None,
+            status: Some("已取消该次操作"),
+        };
+        let text = detail_text_at(&detail, &state, &prompt, 80, 20);
+        assert!(text.contains("已取消该次操作"), "status is drawn: {text}");
+        assert!(
+            text.contains("m发消息"),
+            "the message hint survives: {text}"
+        );
+        assert!(text.contains("k取消"), "the cancel hint survives: {text}");
+    }
+
+    #[test]
+    fn detail_children_bar_auto_expands_up_to_three_and_collapses_above_three() {
+        // Three children: expanded by default, numbered [1]..[3].
+        let three: Vec<_> = (0..3)
+            .map(|i| item_with_parent(&format!("g{i}"), Some("child")))
+            .collect();
+        let state = SubagentListState::new(three);
+        let detail = TraceDetailPopup::new("child".into());
+        assert!(detail.is_children_expanded(3), "<= 3 expands by default");
+        let text = detail_text_at(&detail, &state, &DetailPrompt::default(), 80, 24);
+        for n in 1..=3 {
+            assert!(
+                text.contains(&format!("[{n}]")),
+                "child {n} is numbered: {text}"
+            );
+        }
+
+        // Four children: collapsed by default, with the `c` hint.
+        let four: Vec<_> = (0..4)
+            .map(|i| item_with_parent(&format!("g{i}"), Some("child")))
+            .collect();
+        let state = SubagentListState::new(four);
+        let mut detail = TraceDetailPopup::new("child".into());
+        assert!(!detail.is_children_expanded(4), "> 3 collapses by default");
+        let text = detail_text_at(&detail, &state, &DetailPrompt::default(), 80, 24);
+        assert!(
+            text.contains("按c展开"),
+            "a collapsed bar hints at c: {text}"
+        );
+        assert!(
+            !text.contains("[1]"),
+            "a collapsed bar does not number children: {text}"
+        );
+        assert!(
+            text.contains("4·"),
+            "a collapsed bar still counts the active children: {text}"
+        );
+        assert!(
+            text.contains("进行中"),
+            "a collapsed bar surfaces the in-flight count: {text}"
+        );
+
+        // Toggling expands it, and the numbering appears.
+        detail.toggle_children_expanded(4);
+        assert!(detail.is_children_expanded(4), "the toggle expands");
+        let text = detail_text_at(&detail, &state, &DetailPrompt::default(), 80, 24);
+        assert!(text.contains("[1]"), "expanded shows numbers: {text}");
+        assert!(!text.contains("按c展开"), "and drops the collapsed hint");
+    }
+
+    #[test]
+    fn detail_cancel_preview_shows_affected_count_and_recursive_toggle() {
+        let state = SubagentListState::new(vec![item("task-1", "running", true)]);
+        let detail = TraceDetailPopup::new("task-1".into());
+        let preview = CancelPreviewInfo {
+            token: "tok".into(),
+            recursive: true,
+            affected_tasks: 3,
+            unmerged_deliveries: 1,
+        };
+        let prompt = DetailPrompt {
+            composing: false,
+            cancel_preview: Some(&preview),
+            busy_label: None,
+            status: None,
+        };
+        let text = detail_text_at(&detail, &state, &prompt, 80, 20);
+        assert!(text.contains("3个任务"), "shows the affected count: {text}");
+        assert!(
+            text.contains("1个未合并交付"),
+            "shows unmerged deliveries: {text}"
+        );
+        assert!(
+            text.contains("含下级递归"),
+            "recursive scope is shown: {text}"
+        );
+        assert!(
+            text.contains("r切换递归"),
+            "offers the recursive toggle: {text}"
+        );
+
+        // A non-recursive preview says so and counts zero deliveries.
+        let preview = CancelPreviewInfo {
+            token: "tok".into(),
+            recursive: false,
+            affected_tasks: 1,
+            unmerged_deliveries: 0,
+        };
+        let prompt = DetailPrompt {
+            composing: false,
+            cancel_preview: Some(&preview),
+            busy_label: None,
+            status: None,
+        };
+        let text = detail_text_at(&detail, &state, &prompt, 80, 20);
+        assert!(text.contains("仅本任务"), "non-recursive scope: {text}");
+        assert!(text.contains("0个未合并交付"), "zero deliveries: {text}");
+    }
+
+    #[test]
+    fn tool_result_backfills_previous_running_tool_call_state() {
+        let mut feed = TraceFeed::new();
+        feed.push_fact(
+            &TraceFact::ToolCall {
+                name: "bash".into(),
+                summary: "cargo test".into(),
+            },
+            80,
+        );
+        // Success result: the call flips to Success.
+        feed.push_fact(
+            &TraceFact::ToolResult {
+                name: "bash".into(),
+                is_error: false,
+                summary: "ok".into(),
+            },
+            80,
+        );
+        match &feed.history().cells[0] {
+            HistoryCell::ToolCall { state, .. } => {
+                assert_eq!(*state, CallState::Success, "a clean result is Success")
+            }
+            other => panic!("expected the tool call cell, got {other:?}"),
+        }
+
+        // Error result: the call flips to Failed.
+        let mut feed = TraceFeed::new();
+        feed.push_fact(
+            &TraceFact::ToolCall {
+                name: "bash".into(),
+                summary: "cargo test".into(),
+            },
+            80,
+        );
+        feed.push_fact(
+            &TraceFact::ToolResult {
+                name: "bash".into(),
+                is_error: true,
+                summary: "boom".into(),
+            },
+            80,
+        );
+        match &feed.history().cells[0] {
+            HistoryCell::ToolCall { state, .. } => {
+                assert_eq!(*state, CallState::Failed, "an errored result is Failed")
+            }
+            other => panic!("expected the tool call cell, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pasted_text_drops_carriage_returns_and_turns_newlines_into_spaces() {
+        let mut detail = TraceDetailPopup::new("task-1".into());
+        detail.input_push_str("line one\r\nline two\nthree");
+        assert_eq!(
+            detail.input(),
+            "line one line two three",
+            "\r is dropped and \n becomes a space"
+        );
+        detail.input_push_str("!");
+        assert_eq!(detail.input(), "line one line two three!");
+    }
+
+    #[test]
+    fn scroll_clamped_does_not_overshoot_top() {
+        let mut feed = TraceFeed::new();
+        for i in 0..40 {
+            feed.push_fact(
+                &TraceFact::AssistantText {
+                    text: format!("line {i} with enough text to wrap onto its own rows"),
+                },
+                80,
+            );
+        }
+        // Each push may merge into one message; make many distinct cells so the
+        // trace is taller than the viewport.
+        for i in 0..40 {
+            feed.push_fact(
+                &TraceFact::ToolCall {
+                    name: "bash".into(),
+                    summary: format!("cmd {i}"),
+                },
+                80,
+            );
+        }
+        let max = feed.history().max_scroll_offset(80, 6);
+        assert!(max > 0, "the trace must be taller than the viewport");
+
+        // A huge up-scroll clamps to the maximum instead of running past it.
+        feed.scroll_clamped(-10_000, 80, 6);
+        assert_eq!(
+            feed.history().scroll_offset,
+            max,
+            "the offset is clamped to max_scroll_offset"
+        );
+
+        // One step down immediately takes effect.
+        feed.scroll_clamped(1, 80, 6);
+        assert_eq!(feed.history().scroll_offset, max - 1, "down moves by one");
+
+        // And a down-scroll past the bottom floors at zero.
+        feed.scroll_clamped(10_000, 80, 6);
+        assert_eq!(feed.history().scroll_offset, 0, "down floors at zero");
+
+        // `scroll_to_top` parks at `usize::MAX`; one down-step must still clamp
+        // into range and move visibly, not leave the view stuck above the top.
+        feed.scroll_to_top();
+        feed.scroll_clamped(1, 80, 6);
+        assert_eq!(
+            feed.history().scroll_offset,
+            max - 1,
+            "one down-step from top clamps to max then moves"
+        );
     }
 }
