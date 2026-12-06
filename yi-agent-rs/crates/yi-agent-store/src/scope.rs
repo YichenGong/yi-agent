@@ -10,12 +10,13 @@
 //! start it does not exist yet. So resolution canonicalises the deepest existing
 //! ancestor and appends the remainder.
 //!
-//! This lives in `yi-agent-store` rather than in the supervisors because the
-//! desktop shell must resolve the *same* paths; it deliberately does not link
-//! the supervisors (which carry the SQLite-backed runtime and session layers).
-//! It used to live in a separate, dependency-light lifecycle crate that also
-//! resolved the guardian's control socket — that corridor is gone with the
-//! managed runtime, so what remains is the daemon socket contract.
+//! This lives in `yi-agent-store` because every component that needs a runtime
+//! path — the CLI, the app-server, the supervisors and the subagent runtime —
+//! already depends on this crate. One implementation therefore serves them all,
+//! and they cannot end up disagreeing about which directory is the runtime. It
+//! used to live in a separate, dependency-light `yi-agent-lifecycle` crate that
+//! also resolved the guardian's control socket; that crate was deleted with the
+//! managed runtime, leaving only the daemon socket contract.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -40,8 +41,8 @@ pub const MAX_SOCKET_PATH_BYTES: usize = 103;
 /// (whose common dir is not named `.git`), and a submodule (which has no
 /// `commondir`, so it stays its own project rather than joining its parent).
 ///
-/// This is a pure filesystem read: no `git` subprocess, because this module is
-/// linked by the desktop shell and must stay light.
+/// This is a pure filesystem read: no `git` subprocess, so path resolution never
+/// blocks on process spawn.
 pub fn runtime_project_root(project: &Path) -> PathBuf {
     let start = canonicalize_allowing_missing(project).unwrap_or_else(|_| project.to_path_buf());
     for directory in start.ancestors() {
@@ -234,9 +235,12 @@ pub fn instance_home_for_sockets() -> Option<PathBuf> {
 /// `YI_AGENT_HOME` / `$HOME` -> instance home, including the `.yi-agent` suffix
 /// normalisation.
 ///
-/// This must stay semantically identical to `paths::instance_home()`. It now
-/// lives in the same crate, so `paths` delegates here; there is no second copy
-/// left to drift. It stays `#[doc(hidden)] pub` so `paths` can call it.
+/// This is the single source of truth: `paths::instance_home()` delegates here
+/// rather than carrying its own copy, so there is no second implementation to
+/// drift. It stays `#[doc(hidden)] pub` because the `daemon_socket_contract`
+/// integration test calls it directly to check the fixture's suffix rules; a
+/// sibling module would only need `pub(crate)`, but an integration test lives
+/// outside the crate.
 #[doc(hidden)]
 pub fn instance_home_from_env(
     override_value: Option<&std::ffi::OsStr>,

@@ -10,7 +10,8 @@
 //! Time is read from a [`Clock`] rather than directly from `Instant::now()`, so a
 //! test can drive a whole teardown sequence without sleeping, and a suspend/resume
 //! adapter can substitute a suspend-aware clock where one exists. `Clock` itself
-//! has no Tokio or business dependency: this crate is linked by the desktop shell.
+//! has no Tokio or business dependency, so it stays usable from the smallest
+//! consumers that need only a budget.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

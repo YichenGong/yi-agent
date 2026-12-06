@@ -1,6 +1,6 @@
 # 通用契约夹具
 
-这些 JSON 是**通用设施**（store IPC、lifecycle socket、session driver 协议）与
+这些 JSON 是**通用设施**（store IPC、daemon socket、session driver 协议）与
 看板共用的契约，被两侧用 `include_str!` 在编译期读取。
 
 不属于插件平台，**不要**随 `plugins/contracts/` 一起删除。

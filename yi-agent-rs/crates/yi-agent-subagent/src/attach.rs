@@ -103,9 +103,9 @@ impl AttachedProjectRuntime {
 }
 
 /// The project-local runtime directory. The TUI's slash commands, the CLI, the
-/// app-server and the desktop shell all resolve through `yi-agent-store`, so
-/// they cannot disagree -- including for a git linked worktree, which shares the
-/// runtime of the checkout it was branched from.
+/// app-server, the supervisors and the subagent runtime all resolve through
+/// `yi-agent-store`, so they cannot disagree -- including for a git linked
+/// worktree, which shares the runtime of the checkout it was branched from.
 pub fn project_runtime_directory(workdir: &Path) -> PathBuf {
     yi_agent_store::scope::runtime_directory(workdir)
 }
