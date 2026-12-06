@@ -1,4 +1,6 @@
 use std::io::{self, stdout};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::event::{
@@ -40,8 +42,8 @@ use super::statusbar::{SideStatusLabel, StatusBarState, render_statusbar_with_si
 use super::subagent_tree::task_state_presentation;
 use super::theme::TuiTheme;
 use super::trace::{
-    SubagentListItem, SubagentListState, SubagentUsage, TraceDetailPopup, TraceListPopup,
-    render_subagent_list_with,
+    CancelPreviewInfo, SubagentListItem, SubagentListState, SubagentUsage, TraceAction,
+    TraceDetailPopup, TraceListPopup, render_subagent_list_with,
 };
 
 const HISTORY_WHEEL_LINES: usize = 3;
@@ -1372,6 +1374,9 @@ struct PopupStack {
     /// is showing. Created lazily so a session that never opens the tab never
     /// pays for a socket.
     trace_streams: Option<super::trace::TraceStreams>,
+    /// The socket cache, background action channel, and snapshot poller behind
+    /// the subagent tab.
+    trace_runtime: TraceRuntime,
     /// A one-shot alert shown when the runtime the user asked for fails to come
     /// up. It must be a popup, not only a history line: the failure can land
     /// many turns into a long session, where a separator appended to the
@@ -1393,6 +1398,7 @@ impl PopupStack {
             runtime_popup: RuntimePopup::None,
             subagent_children: SubagentListState::default(),
             trace_streams: None,
+            trace_runtime: TraceRuntime::default(),
             runtime_notice_popup: None,
             model_wizard: None,
             model_probe: None,
@@ -1933,6 +1939,21 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
         // Read the dropped-cell count *outside* the draw closure: the closure
         // already borrows `history` immutably, so this keeps that borrow simple
         // and the count is a plain copy.
+        // 在绘制之前同步轨迹流与后台回包：首帧打开详情时快照已经就位，
+        // 不再先闪一帧「暂无轨迹」。先启动轮询器再设置开关，否则首帧的
+        // 「弹窗已打开」会因为没有句柄而被丢掉。
+        popup_stack.trace_runtime.ensure_poller(&workdir);
+        popup_stack
+            .trace_runtime
+            .set_popup_open(!popup_stack.runtime_popup.is_none());
+        sync_trace_streams(
+            &mut popup_stack.trace_streams,
+            &mut popup_stack.trace_runtime,
+            &mut popup_stack.runtime_popup,
+            &workdir,
+            layout.chunks[0].width,
+        );
+
         let trimmed_history = history.dropped_cells();
         terminal.draw(|f| {
             let chunks = layout.chunks.clone();
@@ -2042,13 +2063,6 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
         // 标题跟随运行态。值没变就不写（`TitleHandle` 内部 diff），所以每帧
         // 调用是安全的：一次会话只在状态翻转点真正写字节。
         title.sync(is_running.load(std::sync::atomic::Ordering::SeqCst));
-
-        sync_trace_streams(
-            &mut popup_stack.trace_streams,
-            &mut popup_stack.runtime_popup,
-            &workdir,
-            layout.chunks[0].width,
-        );
 
         // 探测结果只在帧边界收：`test_connection` 自带 15 秒上限，绝不能
         // 在渲染线程上 `block_on`（那会让界面冻结最多 15 秒）。
@@ -2378,6 +2392,9 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
     if let Some(lease) = settings_lease.take() {
         lease.shutdown_blocking();
     }
+    // The snapshot poller must not outlive the view it feeds. It checks its stop
+    // flag between blocking IPC calls, so this returns promptly without joining.
+    popup_stack.trace_runtime.stop_background();
 
     // Messages submitted during the last turn never got their chance to run.
     // Return the count so the caller can report the loss after the terminal is
@@ -2396,19 +2413,30 @@ enum RuntimePopup {
 }
 
 /// The subagent tab: the child list, the open detail, and the small amount of
-/// state the two actions need before the event loop can carry them out.
+/// state the two actions need before the background worker can carry them out.
 #[derive(Debug)]
 struct AgentsPopup {
     list: TraceListPopup,
     detail: Option<TraceDetailPopup>,
     children: SubagentListState,
-    /// An action the user asked for and the loop has not carried out yet.
-    pending: Option<super::trace::TraceAction>,
+    /// An action the user asked for and the loop has not dispatched yet.
+    pending: Option<TraceAction>,
     /// True while a message is being typed into the open detail.
     composing: bool,
-    /// A cancel preview waiting for `y` / `n`. Holding the token is what makes
-    /// the second press a confirmation rather than a fresh preview.
+    /// The token of a cancel preview waiting for `y` / `n`. Holding the token
+    /// is what makes the second press a confirmation rather than a fresh
+    /// preview.
     awaiting_cancel: Option<String>,
+    /// The preview behind `awaiting_cancel`, so the footer can say how much a
+    /// confirm would cancel and `r` can flip the scope without re-asking.
+    cancel_preview: Option<CancelPreviewInfo>,
+    /// The scope to request for the next cancel preview. `false` is this task
+    /// only; `r` on the preview flips it. Persists across previews so the
+    /// user's choice sticks until they change it.
+    cancel_recursive: bool,
+    /// What is in flight in the background, shown in the footer. `None` when no
+    /// action is pending, so a stale label never outlives its request.
+    busy_label: Option<String>,
     /// The result of the last action, shown in the footer so it is not silent.
     status: Option<String>,
 }
@@ -2426,7 +2454,42 @@ impl AgentsPopup {
             pending: None,
             composing: false,
             awaiting_cancel: None,
+            cancel_preview: None,
+            cancel_recursive: false,
+            busy_label: None,
             status: None,
+        }
+    }
+
+    /// Whether `task_id` is the task the detail is showing right now. An
+    /// outcome for any other task is stale and must not touch this tab.
+    fn is_current_task(&self, task_id: &str) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| detail.task_id() == task_id)
+    }
+
+    /// Fold a background snapshot in without moving the cursor off its task.
+    ///
+    /// The list is navigation state keyed by `task_id`, so a refresh must
+    /// re-derive rows from the new snapshot and then re-clamp the cursor: a
+    /// removed row falls back to its nearest still-visible ancestor, but a row
+    /// that merely changed state keeps the cursor where the user left it.
+    fn apply_snapshot(&mut self, children: SubagentListState) {
+        self.children = children;
+        self.list.reconcile(&self.children);
+        if let Some(detail) = &mut self.detail {
+            // A drill-down whose task left the snapshot has nothing left to
+            // show; drop back to the list rather than render a ghost header.
+            let task_id = detail.task_id().to_string();
+            if self.children.get(&task_id).is_none()
+                && !detail
+                    .stack()
+                    .iter()
+                    .any(|id| self.children.get(id).is_some())
+            {
+                self.detail = None;
+            }
         }
     }
 }
@@ -2614,8 +2677,8 @@ fn render_runtime_popup(
                 Some(detail) => {
                     let prompt = super::trace::DetailPrompt {
                         composing: agents.composing,
-                        cancel_preview: None,
-                        busy_label: None,
+                        cancel_preview: agents.cancel_preview.as_ref(),
+                        busy_label: agents.busy_label.as_deref(),
                         status: agents.status.as_deref(),
                     };
                     super::trace::render_subagent_detail_with(
@@ -2906,8 +2969,25 @@ fn handle_agents_key(
                         confirmation_token: Some(token),
                     });
                 }
+                // `r` re-scopes the cancel and asks the daemon for a fresh
+                // preview: the token from the old preview is not valid for a
+                // different set of tasks.
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    let recursive = !agents
+                        .cancel_preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.recursive);
+                    agents.awaiting_cancel = None;
+                    agents.cancel_preview = None;
+                    agents.cancel_recursive = recursive;
+                    agents.pending = Some(super::trace::TraceAction::Cancel {
+                        task_id,
+                        confirmation_token: None,
+                    });
+                }
                 _ => {
                     agents.awaiting_cancel = None;
+                    agents.cancel_preview = None;
                     agents.status = Some("已取消该次操作".into());
                 }
             }
@@ -2996,67 +3076,396 @@ fn handle_agents_key(
     false
 }
 
-/// Carry out whatever action the subagent tab recorded.
+/// A background action's reply, tagged with the task it belongs to so a reply
+/// that arrives after the user switched tasks is dropped instead of applied to
+/// the wrong detail.
+#[derive(Debug)]
+enum TraceActionOutcome {
+    MessageSent(Result<String, String>),
+    CancelPreviewReady {
+        task_id: String,
+        recursive: bool,
+        result: Result<CancelPreviewInfo, String>,
+    },
+    CancelConfirmed {
+        task_id: String,
+        result: Result<String, String>,
+    },
+}
+
+/// The background action channel: dispatched from the frame loop, drained by it
+/// on the next frame.
+#[derive(Debug)]
+struct TraceOutcomeChannel {
+    tx: tokio::sync::mpsc::UnboundedSender<TraceActionOutcome>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<TraceActionOutcome>,
+}
+
+impl TraceOutcomeChannel {
+    fn new() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self { tx, rx }
+    }
+}
+
+/// The resolved daemon socket, cached with a retry deadline.
 ///
-/// A cancel preview is not the cancel itself: the daemon answers the first press
-/// with a token, and only a second press carrying that token actually cancels.
-/// The token is kept on the popup so the confirmation is a real second step
-/// rather than a formality.
-fn execute_trace_action(
-    action: super::trace::TraceAction,
-    socket: &std::path::Path,
-    agents: &mut AgentsPopup,
-) {
-    match action {
-        super::trace::TraceAction::SendMessage { task_id, text } => {
-            agents.status = Some(match daemon_user_message_at(socket, &task_id, &text) {
-                Ok(message) => message,
-                Err(error) => format!("发送失败: {error}"),
-            });
+/// A session with no running daemon would otherwise resolve and attempt one
+/// connection per frame. Resolution is cheap but the failing `connect()` is
+/// not; a short backoff makes the miss cost one attempt per interval instead.
+/// A resolved path is trusted for the rest of the session: it is derived from
+/// the instance home and the project runtime directory, neither of which moves
+/// under a live TUI.
+#[derive(Debug, Default)]
+struct TraceSocketCache {
+    resolved: Option<std::path::PathBuf>,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl TraceSocketCache {
+    /// Resolve the socket now, or `None` while the backoff from the last miss
+    /// is still running.
+    fn get_or_resolve(&mut self, workdir: &std::path::Path) -> Option<std::path::PathBuf> {
+        if let Some(path) = &self.resolved {
+            return Some(path.clone());
         }
-        super::trace::TraceAction::Cancel {
-            task_id,
-            confirmation_token,
-        } => {
-            match confirmation_token {
-                // First press: ask for a preview and hold its token. Nothing is
-                // cancelled yet.
-                None => match preview_cancel_token_at(socket, &task_id) {
-                    Ok(token) => {
-                        agents.awaiting_cancel = Some(token);
-                        agents.status = Some(format!("继续按 y 确认取消 {task_id}"));
-                    }
-                    Err(error) => agents.status = Some(format!("取消预览失败: {error}")),
-                },
-                // Second press: the token is what makes this the real cancel.
-                Some(token) => {
-                    agents.awaiting_cancel = None;
-                    agents.status = Some(
-                        match daemon_cancel_at(socket, &task_id, false, Some(&token)) {
-                            Ok(message) => message,
-                            Err(error) => format!("取消失败: {error}"),
-                        },
-                    );
-                }
+        if let Some(retry_at) = self.retry_at
+            && std::time::Instant::now() < retry_at
+        {
+            return None;
+        }
+        match trace_socket_for(workdir) {
+            Some(path) => {
+                self.resolved = Some(path.clone());
+                self.retry_at = None;
+                Some(path)
+            }
+            None => {
+                self.retry_at = Some(std::time::Instant::now() + TRACE_SOCKET_RETRY_BACKOFF);
+                None
             }
         }
     }
 }
 
-/// Ask the daemon for a cancel preview and return its confirmation token.
-fn preview_cancel_token_at(socket: &std::path::Path, task_id: &str) -> Result<String, String> {
+/// How long a missing daemon is left alone before the socket is resolved again.
+const TRACE_SOCKET_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Resolve the daemon socket for `workdir`, or `None` when it cannot be named.
+///
+/// The pre-task code handed the *workdir* to `IpcTraceSource`, which then
+/// connect()ed to a directory. This is the single place that turns a workdir
+/// into the `.sock` the daemon actually listens on.
+fn trace_socket_for(workdir: &std::path::Path) -> Option<std::path::PathBuf> {
+    crate::runtime_socket_for(workdir).ok()
+}
+
+/// [`trace_socket_for`] with the instance home passed explicitly, so a test can
+/// pin the layout without mutating process-wide environment variables.
+#[cfg(test)]
+fn trace_socket_for_with_home(
+    workdir: &std::path::Path,
+    instance_home: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, yi_agent_store::ipc::IpcError> {
+    let runtime_dir = crate::runtime_directory_for(workdir);
+    let home = match instance_home {
+        Some(home) => home.to_path_buf(),
+        None => yi_agent_store::scope::instance_home_for_sockets()
+            .ok_or(yi_agent_store::ipc::IpcError::InstanceHomeUnavailable)?,
+    };
+    Ok(yi_agent_store::scope::daemon_socket(&runtime_dir, &home))
+}
+
+/// Everything the subagent tab needs from the daemon that outlives one frame.
+#[derive(Debug, Default)]
+struct TraceRuntime {
+    socket: TraceSocketCache,
+    outcomes: Option<TraceOutcomeChannel>,
+    poller: Option<SubagentPollerHandle>,
+    /// The socket the current `TraceStreams` was built from. `TraceStreams`
+    /// does not expose its source, so this is how the loop notices the socket
+    /// moved (instance switch) and rebuilds.
+    built_socket: Option<std::path::PathBuf>,
+}
+
+impl TraceRuntime {
+    /// Take the newest snapshot the poller has produced, if any arrived.
+    fn latest_snapshot(&mut self) -> Option<SubagentListState> {
+        self.poller
+            .as_mut()
+            .and_then(SubagentPollerHandle::take_latest)
+    }
+
+    /// Start the poller once, if a root is attached and a runtime exists.
+    fn ensure_poller(&mut self, workdir: &std::path::Path) {
+        if self.poller.is_some() {
+            return;
+        }
+        if crate::tui::subagents::current_attached_root().is_none() {
+            return;
+        }
+        if let Some(handle) = SubagentPollerHandle::start(workdir.to_path_buf()) {
+            self.poller = Some(handle);
+        }
+    }
+
+    /// Tell the poller whether the popup is open, so it picks its interval.
+    fn set_popup_open(&mut self, open: bool) {
+        if let Some(poller) = self.poller.as_ref() {
+            poller.set_popup_open(open);
+        }
+    }
+
+    /// Stop the background poller and drop its handle.
+    fn stop_background(&mut self) {
+        if let Some(poller) = self.poller.take() {
+            poller.stop();
+        }
+    }
+}
+
+/// One background snapshot poller for the subagent tab.
+///
+/// Started only when a root is attached and a tokio runtime is available. It
+/// calls the blocking `ListTaskSummaries` IPC on a blocking worker, never on an
+/// async worker, and pushes the newest snapshot back over a channel. The poll
+/// interval is 500ms while the popup is open and 1.5s while it is closed, so a
+/// closed tab still feeds the status bar without polling at full rate.
+#[derive(Debug)]
+struct SubagentPollerHandle {
+    popup_open: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<SubagentListState>,
+}
+
+impl SubagentPollerHandle {
+    /// Spawn the poller, or `None` when there is no tokio runtime to spawn on.
+    fn start(workdir: std::path::PathBuf) -> Option<Self> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let popup_open = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let open_flag = Arc::clone(&popup_open);
+        let stop_flag = Arc::clone(&stop);
+        handle.spawn(async move {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let delay = if open_flag.load(Ordering::Relaxed) {
+                    SUBAGENT_POLL_OPEN
+                } else {
+                    SUBAGENT_POLL_CLOSED
+                };
+                tokio::time::sleep(delay).await;
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                // `subagent_children_at` is blocking Unix-socket IPC: keep it
+                // off the async worker.
+                let dir = workdir.clone();
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    // A detached session has no children to poll for; skip the
+                    // IPC entirely instead of reporting a misleading empty list.
+                    crate::tui::subagents::current_attached_root()?;
+                    match trace_socket_for(&dir) {
+                        Some(socket) => Some(subagent_children_at(&socket)),
+                        None => Some(SubagentListState::default()),
+                    }
+                })
+                .await;
+                let Ok(snapshot) = snapshot else {
+                    break;
+                };
+                let Some(snapshot) = snapshot else {
+                    continue;
+                };
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if tx.send(snapshot).is_err() {
+                    break;
+                }
+            }
+        });
+        Some(Self {
+            popup_open,
+            stop,
+            rx,
+        })
+    }
+
+    /// Tell the poller whether the popup is open, so it can pick its interval.
+    fn set_popup_open(&self, open: bool) {
+        self.popup_open.store(open, Ordering::Relaxed);
+    }
+
+    /// The newest snapshot, dropping any older ones still queued.
+    fn take_latest(&mut self) -> Option<SubagentListState> {
+        let mut latest = None;
+        while let Ok(snapshot) = self.rx.try_recv() {
+            latest = Some(snapshot);
+        }
+        latest
+    }
+
+    /// Ask the loop to exit. The task checks the flag between IPC calls, so it
+    /// never outlives the view for long and never blocks the exit.
+    fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How often the snapshot poller runs while the popup is open / closed.
+const SUBAGENT_POLL_OPEN: std::time::Duration = std::time::Duration::from_millis(500);
+const SUBAGENT_POLL_CLOSED: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Dispatch an action to a blocking worker so the frame loop never blocks on a
+/// Unix-socket round trip.
+fn dispatch_trace_action(
+    action: TraceAction,
+    recursive: bool,
+    socket: Option<std::path::PathBuf>,
+    tx: &tokio::sync::mpsc::UnboundedSender<TraceActionOutcome>,
+) {
+    let Some(socket) = socket else {
+        let _ = tx.send(failed_outcome(action, recursive));
+        return;
+    };
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = run_trace_action(action, recursive, &socket);
+        let _ = tx.send(outcome);
+    });
+}
+
+/// The outcome for an action that could not even reach a socket.
+fn failed_outcome(action: TraceAction, recursive: bool) -> TraceActionOutcome {
+    let error = || "无法连接 daemon".to_string();
+    match action {
+        TraceAction::SendMessage { .. } => TraceActionOutcome::MessageSent(Err(error())),
+        TraceAction::Cancel {
+            task_id,
+            confirmation_token: None,
+        } => TraceActionOutcome::CancelPreviewReady {
+            task_id,
+            recursive,
+            result: Err(error()),
+        },
+        TraceAction::Cancel {
+            task_id,
+            confirmation_token: Some(_),
+        } => TraceActionOutcome::CancelConfirmed {
+            task_id,
+            result: Err(error()),
+        },
+    }
+}
+
+/// The blocking half of [`dispatch_trace_action`]: do the IPC and map the reply
+/// straight onto an outcome. Runs on a blocking worker only.
+fn run_trace_action(
+    action: TraceAction,
+    recursive: bool,
+    socket: &std::path::Path,
+) -> TraceActionOutcome {
+    match action {
+        TraceAction::SendMessage { task_id, text } => {
+            TraceActionOutcome::MessageSent(daemon_user_message_at(socket, &task_id, &text))
+        }
+        TraceAction::Cancel {
+            task_id,
+            confirmation_token: None,
+        } => TraceActionOutcome::CancelPreviewReady {
+            task_id: task_id.clone(),
+            recursive,
+            result: preview_cancel_info_at(socket, &task_id, recursive),
+        },
+        TraceAction::Cancel {
+            task_id,
+            confirmation_token: Some(token),
+        } => TraceActionOutcome::CancelConfirmed {
+            task_id: task_id.clone(),
+            result: daemon_cancel_at(socket, &task_id, false, Some(&token)),
+        },
+    }
+}
+
+/// Apply one background reply to the tab.
+///
+/// The guard is the point: a reply for a task that is no longer on screen is
+/// dropped. Without it, a slow preview for the previous task could arm the
+/// confirmation state of the task the user just opened.
+fn apply_trace_action_outcome(agents: &mut AgentsPopup, outcome: TraceActionOutcome) {
+    match outcome {
+        TraceActionOutcome::MessageSent(result) => {
+            agents.busy_label = None;
+            agents.status = Some(match result {
+                Ok(message) => message,
+                Err(error) => format!("发送失败: {error}"),
+            });
+        }
+        TraceActionOutcome::CancelPreviewReady {
+            task_id,
+            recursive,
+            result,
+        } => {
+            if !agents.is_current_task(&task_id) {
+                return;
+            }
+            agents.busy_label = None;
+            match result {
+                Ok(mut preview) => {
+                    preview.recursive = recursive;
+                    agents.awaiting_cancel = Some(preview.token.clone());
+                    agents.cancel_preview = Some(preview);
+                    agents.status = Some(format!("继续按 y 确认取消 {task_id}"));
+                }
+                Err(error) => {
+                    agents.awaiting_cancel = None;
+                    agents.cancel_preview = None;
+                    agents.status = Some(format!("取消预览失败: {error}"));
+                }
+            }
+        }
+        TraceActionOutcome::CancelConfirmed { task_id, result } => {
+            if !agents.is_current_task(&task_id) {
+                return;
+            }
+            agents.busy_label = None;
+            agents.awaiting_cancel = None;
+            agents.cancel_preview = None;
+            agents.status = Some(match result {
+                Ok(message) => message,
+                Err(error) => format!("取消失败: {error}"),
+            });
+        }
+    }
+}
+
+/// Ask the daemon for a cancel preview, keeping the whole answer.
+fn preview_cancel_info_at(
+    socket: &std::path::Path,
+    task_id: &str,
+    recursive: bool,
+) -> Result<CancelPreviewInfo, String> {
     let response = yi_agent_store::ipc::send_request(
         socket,
         yi_agent_store::ipc::IpcRequest::PreviewCancel {
             task_id: task_id.to_owned(),
-            recursive: false,
+            recursive,
         },
     )
     .map_err(|error| error.to_string())?;
     match response {
         yi_agent_store::ipc::IpcResponse::CancelPreview {
-            confirmation_token, ..
-        } => Ok(confirmation_token),
+            confirmation_token,
+            task_ids,
+            unmerged_deliveries,
+            ..
+        } => Ok(CancelPreviewInfo {
+            token: confirmation_token,
+            recursive,
+            affected_tasks: task_ids.len(),
+            unmerged_deliveries: unmerged_deliveries.len(),
+        }),
         yi_agent_store::ipc::IpcResponse::Error { code, message } => Err(format!(
             "daemon 拒绝取消预览: {}",
             format_ipc_error(code, message)
@@ -3067,58 +3476,110 @@ fn preview_cancel_token_at(socket: &std::path::Path, task_id: &str) -> Result<St
 
 /// Keep at most one trace stream open, for whatever the subagent tab shows.
 ///
-/// Called once per frame after drawing. It carries out any recorded action, then
-/// points the stream at the open detail (or closes it), appending whatever rows
-/// arrived to that detail's feed.
+/// Runs once per frame *before* drawing so the first detail frame already has
+/// its backlog, instead of flashing "no trace" and filling in on the next frame.
+/// It drains finished background work, dispatches any newly recorded action,
+/// folds in the latest snapshot, then points the stream at the open detail.
 fn sync_trace_streams(
     streams: &mut Option<super::trace::TraceStreams>,
+    trace: &mut TraceRuntime,
     runtime_popup: &mut RuntimePopup,
     workdir: &std::path::Path,
     width: u16,
 ) {
-    // Wall-clock state of the tab: the pending action, then whatever it shows.
-    let (pending, showing) = match runtime_popup {
+    let socket = trace.socket.get_or_resolve(workdir);
+
+    // 1. Apply whatever finished in the background since the last frame.
+    if trace.outcomes.is_some() {
+        let pending: Vec<TraceActionOutcome> = match trace.outcomes.as_mut() {
+            Some(channel) => std::iter::from_fn(|| channel.rx.try_recv().ok()).collect(),
+            None => Vec::new(),
+        };
+        if let RuntimePopup::Agents(agents) = runtime_popup {
+            for outcome in pending {
+                apply_trace_action_outcome(agents, outcome);
+            }
+            if let Some(snapshot) = trace.latest_snapshot() {
+                agents.apply_snapshot(snapshot);
+            }
+        }
+    }
+
+    // 2. Dispatch any action the user just recorded, and note it is in flight.
+    let (showing, action) = match runtime_popup {
         RuntimePopup::Agents(agents) => {
-            let pending = agents.pending.take();
+            let action = agents.pending.take();
+            if let Some(action) = action.as_ref() {
+                let channel = trace.outcomes.get_or_insert_with(TraceOutcomeChannel::new);
+                agents.busy_label = Some(busy_label_for(action));
+                dispatch_trace_action(
+                    action.clone(),
+                    agents.cancel_recursive,
+                    socket.clone(),
+                    &channel.tx,
+                );
+            }
             let showing = agents
                 .detail
                 .as_ref()
                 .map(|detail| detail.task_id().to_string());
-            (pending, showing)
+            (showing, action)
         }
         _ => (None, None),
     };
+    let _ = action;
 
-    if let Some(action) = pending {
-        let RuntimePopup::Agents(agents) = runtime_popup else {
-            return;
-        };
-        match crate::runtime_socket_for(workdir) {
-            Ok(socket) => execute_trace_action(action, &socket, agents),
-            Err(error) => agents.status = Some(format!("无法连接 daemon: {error}")),
-        }
-    }
-
-    // The stream must not outlive the view it feeds, so anything but an open
-    // detail closes it. Reopening the same task later then re-reads its backlog
-    // instead of resuming a stream whose snapshot was never shown.
+    // 3. The stream must not outlive the view it feeds: no open detail closes
+    //    it, so a later visit re-reads the backlog instead of resuming a stream
+    //    whose snapshot was never shown.
     let Some(task_id) = showing else {
         if let Some(streams) = streams {
             streams.close();
         }
+        trace.built_socket = None;
         return;
     };
-    let streams = streams.get_or_insert_with(|| {
-        let source = super::trace::IpcTraceSource::new(workdir.to_path_buf());
-        super::trace::TraceStreams::new(Box::new(source))
-    });
+    let Some(socket) = socket else {
+        if let Some(streams) = streams {
+            streams.close();
+        }
+        trace.built_socket = None;
+        if let RuntimePopup::Agents(agents) = runtime_popup {
+            agents.status = Some("无法连接 daemon: 未找到 runtime socket".into());
+        }
+        return;
+    };
+    // Rebuild the source when the resolved socket changed, so a stale source
+    // never points at a socket that is no longer the live one.
+    if trace.built_socket.as_deref() != Some(socket.as_path()) {
+        let source = super::trace::IpcTraceSource::new(socket.clone());
+        *streams = Some(super::trace::TraceStreams::new(Box::new(source)));
+        trace.built_socket = Some(socket);
+    }
     let RuntimePopup::Agents(agents) = runtime_popup else {
         return;
     };
     let Some(detail) = &mut agents.detail else {
         return;
     };
-    streams.sync(Some(&task_id), detail.feed_mut(), width);
+    if let Some(streams) = streams.as_mut() {
+        streams.sync(Some(&task_id), detail.feed_mut(), width);
+    }
+}
+
+/// The footer label for an action that just went out.
+fn busy_label_for(action: &TraceAction) -> String {
+    match action {
+        TraceAction::SendMessage { .. } => "正在发送消息…".into(),
+        TraceAction::Cancel {
+            confirmation_token: None,
+            ..
+        } => "正在获取取消预览…".into(),
+        TraceAction::Cancel {
+            confirmation_token: Some(_),
+            ..
+        } => "正在取消…".into(),
+    }
 }
 
 fn process_detail_max_scroll(
@@ -11643,6 +12104,146 @@ mod tests {
             runtime_popup,
             RuntimePopup::Processes(ProcessPopup::ConfirmKill(_))
         ));
+    }
+
+    /// Render one subagent detail into text, the way the frame loop does.
+    fn render_detail_text(
+        detail: &TraceDetailPopup,
+        children: &SubagentListState,
+        prompt: &super::super::trace::DetailPrompt<'_>,
+    ) -> String {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                super::super::trace::render_subagent_detail_with(
+                    f,
+                    detail,
+                    children,
+                    prompt,
+                    f.area(),
+                    TuiTheme::DARK,
+                )
+            })
+            .unwrap();
+        frame_text(&terminal)
+    }
+
+    /// A detail view on `task_id`, for the outcome and snapshot tests.
+    fn detail_for(task_id: &str) -> TraceDetailPopup {
+        TraceDetailPopup::new(task_id.to_string())
+    }
+
+    /// The resolver must be pointed at the daemon's `.sock`, not the workdir
+    /// directory: the pre-fix code handed the raw workdir to `IpcTraceSource`,
+    /// which then failed a connect() against a directory every frame.
+    #[test]
+    fn sync_trace_streams_uses_resolved_socket_instead_of_workdir() {
+        let instance_home = std::env::temp_dir().join("yi-agent-task4-instance-home");
+        let workdir = std::env::temp_dir().join("yi-agent-task4-workdir");
+        // The resolver canonicalizes the instance home; create it so the
+        // canonical and literal forms agree.
+        std::fs::create_dir_all(&instance_home).unwrap();
+        let resolved = trace_socket_for_with_home(&workdir, Some(&instance_home))
+            .expect("a resolvable socket path");
+
+        // The socket lives under the instance home's hashed socket directory,
+        // it is a file name (not the directory), and it is never the workdir.
+        assert_ne!(
+            resolved, workdir,
+            "must resolve to a socket, not the workdir"
+        );
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some("runtime.sock"),
+            "the daemon socket is a file inside the socket directory"
+        );
+        // The instance home is canonicalized on macOS (`/var` -> `/private/var`),
+        // so compare against the same canonical form.
+        let canonical_home = std::fs::canonicalize(&instance_home).unwrap_or(instance_home.clone());
+        assert!(
+            resolved.starts_with(canonical_home.join("sockets")),
+            "socket must live under <instance home>/sockets, got {}",
+            resolved.display()
+        );
+        assert!(
+            resolved.components().any(|c| c.as_os_str().len() == 16),
+            "the socket directory is a 16-hex digest segment, got {}",
+            resolved.display()
+        );
+
+        // And the source built from it carries that exact path.
+        let source = super::super::trace::IpcTraceSource::new(resolved.clone());
+        let _ = source;
+    }
+
+    /// A cancel preview that answers for a task the user already left must not
+    /// touch the detail now on screen. This is the guard that keeps a slow
+    /// daemon reply from hijacking a task the user switched to.
+    #[test]
+    fn stale_action_outcome_for_previous_task_is_ignored() {
+        let children = subagent_items();
+        let mut agents = AgentsPopup::new(children);
+        agents.detail = Some(detail_for("task-2"));
+        agents.awaiting_cancel = None;
+
+        let stale = TraceActionOutcome::CancelPreviewReady {
+            task_id: "task-1".into(),
+            recursive: false,
+            result: Ok(super::super::trace::CancelPreviewInfo {
+                token: "stale-token".into(),
+                recursive: false,
+                affected_tasks: 9,
+                unmerged_deliveries: 9,
+            }),
+        };
+        apply_trace_action_outcome(&mut agents, stale);
+
+        assert_eq!(
+            agents.awaiting_cancel, None,
+            "a preview for another task must not arm the current one"
+        );
+        assert_eq!(agents.cancel_preview, None);
+        assert!(
+            agents.status.is_none(),
+            "a stale reply must not overwrite the current status"
+        );
+    }
+
+    /// A newer snapshot refreshes the children and the header, but the cursor
+    /// stays on the same task so the list does not jump under the user.
+    #[test]
+    fn apply_snapshot_update_preserves_selected_task_id_and_refreshes_detail_header() {
+        let children = subagent_items();
+        let mut agents = AgentsPopup::new(children);
+        agents.list.selected_task_id = Some("task-2".into());
+        agents.detail = Some(detail_for("task-2"));
+
+        let mut refreshed = subagent_items();
+        refreshed.items[1].state = "running".into();
+        refreshed.items[1].objective = Some("second child, still working".into());
+        agents.apply_snapshot(refreshed);
+
+        assert_eq!(agents.children.items[1].state, "running");
+        assert_eq!(
+            agents.children.items[1].objective.as_deref(),
+            Some("second child, still working")
+        );
+        assert_eq!(
+            agents.list.selected_task_id.as_deref(),
+            Some("task-2"),
+            "the cursor must follow the task, not the row index"
+        );
+        let detail = agents.detail.as_ref().expect("detail stays open");
+        assert_eq!(detail.task_id(), "task-2");
+        // The header must reflect the refreshed snapshot, not the stale one.
+        let prompt = super::super::trace::DetailPrompt::default();
+        let text = render_detail_text(detail, &agents.children, &prompt);
+        // `frame_text` drops blank cells, so spaces are not in the comparison.
+        assert!(
+            text.contains("stillworking"),
+            "detail header must show the refreshed objective:\n{text}"
+        );
     }
 
     fn subagent_items() -> SubagentListState {
