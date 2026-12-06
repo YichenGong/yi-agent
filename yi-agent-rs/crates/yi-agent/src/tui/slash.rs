@@ -791,23 +791,21 @@ pub fn render_kanban_list_summary(snapshot: &KanbanBoardSnapshot, show_all: bool
     }
 
     if let Some(block) = &snapshot.merge_block {
-        // 与弹窗里的判定一致：离线或记录不完整时，`/kanban merge-recover`
+        // 可恢复性由快照统一判定：离线或记录不完整时，`/kanban merge-recover`
         // 也只会失败，别引导用户去跑一条注定失败的命令。
-        let recoverable = matches!(snapshot.mode, BoardMode::Online)
-            && !block.card_id.is_empty()
-            && block.action_id.is_some();
-        if recoverable {
-            out.push_str(&format!(
-                "\n⚠ 合并锁: `{}` {}（action {}，按 `/kanban merge-recover` 恢复）\n",
-                block.card_id,
-                block.reason,
-                block.action_id.as_deref().unwrap_or("-"),
-            ));
-        } else {
-            out.push_str(&format!(
-                "\n⚠ 合并锁: {}（记录不完整或离线，无法恢复）\n",
-                block.reason,
-            ));
+        match snapshot.recoverable_merge_block() {
+            Some((card_id, action_id)) => {
+                out.push_str(&format!(
+                    "\n⚠ 合并锁: `{card_id}` {}（action {action_id}，按 `/kanban merge-recover` 恢复）\n",
+                    block.reason,
+                ));
+            }
+            None => {
+                out.push_str(&format!(
+                    "\n⚠ 合并锁: {}（记录不完整或离线，无法恢复）\n",
+                    block.reason,
+                ));
+            }
         }
     }
 

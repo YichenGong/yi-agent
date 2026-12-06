@@ -180,6 +180,25 @@ impl KanbanBoardSnapshot {
     pub fn find_card(&self, id: &str) -> Option<&KanbanCardView> {
         self.cards.iter().find(|card| card.id == id)
     }
+
+    /// 这份快照里可恢复的合并锁坐标：`(card_id, action_id)`。
+    ///
+    /// 恢复是**在线写操作**，并且需要完整的阻塞记录，所以同时要求：在线、
+    /// `card_id` 非空、`action_id` 存在。三处判断（能否按 `R` / 横幅写什么 /
+    /// `/kanban list` 写什么）都必须用这一个函数——之前它们是三份手抄的
+    /// 条件，漏掉「在线」这一条就导致离线时提示用户按 R，按了却只会回
+    /// 「当前没有可恢复的合并锁」。
+    pub fn recoverable_merge_block(&self) -> Option<(&str, &str)> {
+        if !matches!(self.mode, BoardMode::Online) {
+            return None;
+        }
+        let block = self.merge_block.as_ref()?;
+        if block.card_id.is_empty() {
+            return None;
+        }
+        let action_id = block.action_id.as_deref()?;
+        Some((block.card_id.as_str(), action_id))
+    }
 }
 
 /// `workdir` 对应的看板状态目录：`<workdir>/.yi-agent/superpowers-kanban`。
@@ -900,6 +919,62 @@ mod tests {
         assert!(matches!(snapshot.mode, BoardMode::OfflineReadOnly { .. }));
         assert!(snapshot.cards.is_empty());
         assert!(snapshot.parse_warning.is_some());
+    }
+
+    /// 可恢复性只有一处判定：离线时即使记录完整也不可恢复，确保「能否按 R」
+    /// 与「横幅是否提示按 R」不会因为两份手抄的条件而走散。
+    #[test]
+    fn recoverable_merge_block_requires_online_and_a_complete_record() {
+        fn snapshot(
+            mode: &BoardMode,
+            card_id: &str,
+            action_id: Option<&str>,
+        ) -> KanbanBoardSnapshot {
+            KanbanBoardSnapshot {
+                mode: mode.clone(),
+                switch_enabled: true,
+                switch_scope: "project".to_string(),
+                cards: Vec::new(),
+                merge_block: Some(MergeBlockInfo {
+                    card_id: card_id.to_string(),
+                    action_id: action_id.map(str::to_string),
+                    reason: "合并结果不确定".to_string(),
+                    phase: Some("uncertain".to_string()),
+                }),
+                parse_warning: None,
+            }
+        }
+
+        let online = BoardMode::Online;
+        let offline = BoardMode::OfflineReadOnly {
+            reason: "看板服务未连接".to_string(),
+        };
+
+        assert_eq!(
+            snapshot(&online, "card-1", Some("act-1")).recoverable_merge_block(),
+            Some(("card-1", "act-1")),
+            "online + complete record is recoverable"
+        );
+        assert_eq!(
+            snapshot(&offline, "card-1", Some("act-1")).recoverable_merge_block(),
+            None,
+            "offline is never recoverable, even with a complete record"
+        );
+        assert_eq!(
+            snapshot(&online, "", Some("act-1")).recoverable_merge_block(),
+            None,
+            "an empty card_id is not recoverable"
+        );
+        assert_eq!(
+            snapshot(&online, "card-1", None).recoverable_merge_block(),
+            None,
+            "a missing action_id is not recoverable"
+        );
+
+        // 没有合并锁时也返回 None，而不是 panic。
+        let mut no_block = snapshot(&online, "card-1", Some("act-1"));
+        no_block.merge_block = None;
+        assert_eq!(no_block.recoverable_merge_block(), None);
     }
 
     #[test]

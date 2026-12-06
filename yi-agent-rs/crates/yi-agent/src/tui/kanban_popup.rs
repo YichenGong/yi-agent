@@ -396,19 +396,13 @@ impl KanbanPopup {
     }
 
     fn request_recover(&mut self) -> KanbanKeyResult {
-        // 恢复是「在线写操作」：离线、没有阻塞坐标（空 `card_id`）或缺
-        // `action_id` 都不提供确认。
-        let target = self.snapshot.as_ref().and_then(|snapshot| {
-            if !matches!(snapshot.mode, BoardMode::Online) {
-                return None;
-            }
-            let block = snapshot.merge_block.as_ref()?;
-            if block.card_id.is_empty() {
-                return None;
-            }
-            let action_id = block.action_id.clone()?;
-            Some((block.card_id.clone(), action_id))
-        });
+        // 可恢复坐标由 `KanbanBoardSnapshot::recoverable_merge_block` 统一判定，
+        // 这样「能否按 R」与「横幅要不要提示按 R」共用同一个条件，不会走散。
+        let target = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.recoverable_merge_block())
+            .map(|(card_id, action_id)| (card_id.to_string(), action_id.to_string()));
         match target {
             Some((card_id, action_id)) => {
                 self.confirm = Some(PendingConfirm::MergeRecover { card_id, action_id });
@@ -608,16 +602,13 @@ fn render_warnings(
     };
     let mut lines = Vec::new();
     if let Some(block) = snapshot.merge_block.as_ref() {
-        // 恢复必须同时满足三条：在线、有 `card_id`、有 `action_id`。缺任何一条
-        // 按 R 都只会得到「当前没有可恢复的合并锁」或离线错误，那就别提示按键。
-        // 这与 `request_recover` 的判定条件保持一致。
-        let recoverable = matches!(snapshot.mode, BoardMode::Online)
-            && !block.card_id.is_empty()
-            && block.action_id.is_some();
-        let text = if recoverable {
+        // 是否可恢复由快照统一判定，和 `request_recover` 共用同一个条件：
+        // 离线或缺 `card_id`/`action_id` 时提示按键只会得到「当前没有可恢复
+        // 的合并锁」，那就别提示。
+        let text = if let Some((card_id, _)) = snapshot.recoverable_merge_block() {
             format!(
                 "合并锁: {} 卡住 - {}（按 R 恢复合并锁）",
-                block.card_id, block.reason
+                card_id, block.reason
             )
         } else {
             format!(
