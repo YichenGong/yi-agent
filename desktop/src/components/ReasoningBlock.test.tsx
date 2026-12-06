@@ -213,4 +213,32 @@ describe("ReasoningBlock", () => {
     expect(block.querySelector("[data-reasoning-preview]")?.textContent).toContain("四");
     expect(rafSpy).not.toHaveBeenCalled();
   });
+
+  it("flushes remaining chars via rAF after streaming ends instead of snapping to full text", () => {
+    const { flushFrame } = mockRafQueue();
+    const text = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸";
+    const fullLen = Array.from(text).length;
+    const { rerender } = render(<ReasoningBlock text="" streaming={true} />);
+
+    rerender(<ReasoningBlock text={text} streaming={true} />);
+    // Reveal only the first frame so a backlog (< 40) remains when streaming ends.
+    flushFrame(1);
+    const block = screen.getByTestId("reasoning-block");
+    const preview = block.querySelector("[data-reasoning-preview]");
+    const partial = preview?.textContent ?? "";
+    expect(Array.from(partial).length).toBeLessThan(fullLen);
+    expect(Array.from(partial).length).toBeGreaterThan(0);
+
+    // streaming true -> false with backlog: MUST keep partial text + cursor, not snap.
+    rerender(<ReasoningBlock text={text} streaming={false} />);
+    expect(block.querySelector("[data-reasoning-preview]")?.textContent).toBe(partial);
+    expect(Array.from(block.querySelector("[data-reasoning-preview]")?.textContent ?? "").length)
+      .toBe(Array.from(partial).length);
+    expect(block.querySelector("[data-reasoning-cursor]")).not.toBeNull();
+
+    // Flush the remaining frames -> reaches full text, cursor gone.
+    flushFrame(10);
+    expect(block.querySelector("[data-reasoning-preview]")?.textContent).toBe(text);
+    expect(block.querySelector("[data-reasoning-cursor]")).toBeNull();
+  });
 });

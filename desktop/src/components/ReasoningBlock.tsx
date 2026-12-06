@@ -52,30 +52,33 @@ export function ReasoningBlock({
     freshFrom: totalChars,
   }));
 
-  // 追踪是否正处于“思考刚结束的短暂冲刷”阶段，避免历史块误启动 rAF。
-  const wasStreamingRef = useRef(streaming);
+  // 追踪「思考刚结束的短暂冲刷」阶段：`streaming` 从 true 切到 false 且仍有未吐完
+  // 的字符时，本帧就要继续逐字冲刷（否则会瞬间跳到全文并抹掉光标）。
   const [flushing, setFlushing] = useState(false);
+  const [prevStreaming, setPrevStreaming] = useState(streaming);
 
-  // `streaming` 从 true 切到 false 且仍有未吐完的字符时进入短暂冲刷。
-  useEffect(() => {
-    const wasStreaming = wasStreamingRef.current;
-    wasStreamingRef.current = streaming;
-    if (streaming) {
+  // 在渲染期同步感知 `streaming` 翻转（React 官方「props 变化时调整 state」模式）：
+  // 同一次渲染内立即重算 `flushing`，避免出现「先 snap 成全量再回退」的一帧闪烁，
+  // 也不会与后续 effect 抢跑。历史块首次挂载时 `prevStreaming === streaming`，
+  // 不会进入此分支，因而不注册任何 rAF。
+  if (prevStreaming !== streaming) {
+    setPrevStreaming(streaming);
+    if (streaming || reduced || expanded || redacted || reveal.count >= totalChars) {
       setFlushing(false);
-      return;
-    }
-    if (wasStreaming && !reduced && !expanded && !redacted) {
-      setFlushing((prev) => prev || reveal.count < totalChars);
     } else {
-      setFlushing(false);
-      setReveal({ count: totalChars, freshFrom: totalChars });
+      setFlushing(true);
     }
-  }, [streaming, reduced, expanded, redacted, totalChars]);
+  }
 
   // 降级模式、已展开或 redacted 时直接对齐末尾，不保留积压。
+  // 用函数式更新并在已对齐时返回 `prev`，避免历史块每次挂载多渲染一帧。
   useEffect(() => {
     if (reduced || expanded || redacted || (!streaming && !flushing)) {
-      setReveal({ count: totalChars, freshFrom: totalChars });
+      setReveal((prev) =>
+        prev.count === totalChars && prev.freshFrom === totalChars
+          ? prev
+          : { count: totalChars, freshFrom: totalChars },
+      );
     }
   }, [reduced, expanded, redacted, streaming, flushing, totalChars]);
 
@@ -84,6 +87,8 @@ export function ReasoningBlock({
   targetCharsRef.current = totalChars;
   const flushingRef = useRef(flushing);
   flushingRef.current = flushing;
+  const revealRef = useRef(reveal);
+  revealRef.current = reveal;
 
   const shouldAnimateChars =
     !reduced && !expanded && !redacted && (streaming || flushing);
@@ -96,20 +101,23 @@ export function ReasoningBlock({
     }
 
     const frameId = window.requestAnimationFrame(() => {
-      setReveal((prev) => {
-        const target = targetCharsRef.current;
-        const backlog = target - prev.count;
-        if (backlog <= 0) {
-          if (flushingRef.current) setFlushing(false);
-          return prev;
-        }
-        const step = computeRevealStep(backlog, flushingRef.current);
-        const nextCount = Math.min(target, prev.count + step);
-        if (flushingRef.current && nextCount >= target) {
-          setFlushing(false);
-        }
-        return { count: nextCount, freshFrom: prev.count };
-      });
+      // 在回调里直接读取最新游标并算出下一帧，避免把 setState 塞进 `setReveal`
+      // 的更新函数（React 19 StrictMode 会把更新函数跑两遍，副作用不应发生其中）。
+      const prev = revealRef.current;
+      const target = targetCharsRef.current;
+      const backlog = target - prev.count;
+      if (backlog <= 0) {
+        if (flushingRef.current) setFlushing(false);
+        return;
+      }
+      const step = computeRevealStep(backlog, flushingRef.current);
+      const nextCount = Math.min(target, prev.count + step);
+      const next = { count: nextCount, freshFrom: prev.count };
+      revealRef.current = next;
+      setReveal(next);
+      if (flushingRef.current && nextCount >= target) {
+        setFlushing(false);
+      }
     });
 
     return () => window.cancelAnimationFrame(frameId);
@@ -201,18 +209,20 @@ export function ReasoningBlock({
     lines.length > PREVIEW_LINES || scrollPhase === "moving";
 
   const handleToggle = () => {
-    setExpanded((wasExpanded) => {
-      const nextExpanded = !wasExpanded;
-      if (!nextExpanded) {
-        // 收起时直接同步到最新文本，避免重播已看过的历史
-        setFlushing(false);
-        setReveal({ count: totalChars, freshFrom: totalChars });
-        const latestLines = redacted ? [] : wrapReasoningLines(text);
-        setWindowStart(Math.max(0, latestLines.length - PREVIEW_LINES));
-        setScrollPhase("idle");
-      }
-      return nextExpanded;
-    });
+    const nextExpanded = !expanded;
+    setExpanded(nextExpanded);
+    if (!nextExpanded) {
+      // 收起时直接同步到最新文本，避免重播已看过的历史
+      setFlushing(false);
+      setReveal((prev) =>
+        prev.count === totalChars && prev.freshFrom === totalChars
+          ? prev
+          : { count: totalChars, freshFrom: totalChars },
+      );
+      const latestLines = redacted ? [] : wrapReasoningLines(text);
+      setWindowStart(Math.max(0, latestLines.length - PREVIEW_LINES));
+      setScrollPhase("idle");
+    }
   };
 
   // 将全局码点 `freshFrom` 映射到规范化后的行坐标：用当前总规范化长度反推本帧新增量。
