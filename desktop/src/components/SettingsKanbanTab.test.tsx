@@ -1,0 +1,137 @@
+/** @vitest-environment jsdom */
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SettingsKanbanTab } from "./SettingsKanbanTab";
+
+afterEach(cleanup);
+
+describe("SettingsKanbanTab", () => {
+  it("loads settings, displays live load, and saves zero default limit", async () => {
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({
+        default_max_tasks: 3,
+        windows: [
+          { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+        ],
+        effective_limit: 5,
+        running_sessions: 2,
+      })
+      .mockResolvedValueOnce({
+        default_max_tasks: 0,
+        windows: [
+          { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+        ],
+        effective_limit: 5,
+        running_sessions: 2,
+      });
+
+    render(<SettingsKanbanTab call={call} />);
+
+    expect(await screen.findByText("当前生效上限")).toBeTruthy();
+    expect(screen.getByTestId("kanban-effective-limit").textContent).toBe("5");
+    expect(screen.getByTestId("kanban-running-sessions").textContent).toBe("2");
+
+    const defaultInput = screen.getByLabelText("默认并发数") as HTMLInputElement;
+    fireEvent.change(defaultInput, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith("kanban/settingsWrite", {
+        default_max_tasks: 0,
+        windows: [
+          { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+        ],
+      });
+    });
+  });
+
+  it("blocks invalid time ranges client-side and preserves user input", async () => {
+    const call = vi.fn().mockResolvedValueOnce({
+      default_max_tasks: 3,
+      windows: [
+        { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+      ],
+      effective_limit: 3,
+      running_sessions: 0,
+    });
+
+    render(<SettingsKanbanTab call={call} />);
+    const startInput = (await screen.findByLabelText("时段 1 开始时间")) as HTMLInputElement;
+    fireEvent.change(startInput, { target: { value: "12:00" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(startInput.value).toBe("12:00");
+  });
+
+  it("supports adding, reordering, and deleting windows", async () => {
+    const call = vi.fn().mockResolvedValueOnce({
+      default_max_tasks: 3,
+      windows: [
+        { days: "Sat,Sun", start: "00:00", end: "24:00", all_day: true, max_tasks: 10 },
+      ],
+      effective_limit: 3,
+      running_sessions: 0,
+    });
+
+    render(<SettingsKanbanTab call={call} />);
+    await screen.findByLabelText("默认并发数");
+
+    fireEvent.click(screen.getByRole("button", { name: "添加时段" }));
+    expect(screen.getByLabelText("时段 2 并发上限")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "上移时段 2" }));
+    expect((screen.getByLabelText("时段 1 并发上限") as HTMLInputElement).value).toBe("5");
+
+    fireEvent.click(screen.getByRole("button", { name: "删除时段 1" }));
+    expect(screen.queryByLabelText("时段 2 并发上限")).toBeNull();
+  });
+
+  it("keeps the user's input when the backend rejects the write", async () => {
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({
+        default_max_tasks: 3,
+        windows: [
+          { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+        ],
+        effective_limit: 3,
+        running_sessions: 0,
+      })
+      .mockRejectedValueOnce(new Error("权限不足"));
+
+    render(<SettingsKanbanTab call={call} />);
+    const startInput = (await screen.findByLabelText("时段 1 开始时间")) as HTMLInputElement;
+    fireEvent.change(startInput, { target: { value: "01:00" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("权限不足");
+    expect(startInput.value).toBe("01:00");
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it("disables the last selected weekday and the time inputs when all-day is on", async () => {
+    const call = vi.fn().mockResolvedValueOnce({
+      default_max_tasks: 3,
+      windows: [{ days: "Mon", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 }],
+      effective_limit: 3,
+      running_sessions: 0,
+    });
+
+    render(<SettingsKanbanTab call={call} />);
+    const startInput = (await screen.findByLabelText("时段 1 开始时间")) as HTMLInputElement;
+
+    const monday = screen.getByRole("button", { name: "时段 1 周一" });
+    expect(monday.getAttribute("aria-pressed")).toBe("true");
+    expect((monday as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "时段 1 周二" }));
+    expect((monday as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByLabelText("时段 1 全天"));
+    expect(startInput.disabled).toBe(true);
+  });
+});

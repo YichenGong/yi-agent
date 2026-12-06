@@ -1,0 +1,431 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  WEEKDAYS,
+  parseDays,
+  readKanbanSettings,
+  renderDays,
+  validateKanbanSettings,
+  writeKanbanSettings,
+  type KanbanConcurrencySettings,
+  type KanbanSettingsCall,
+  type KanbanSettingsDraft,
+} from "../lib/kanbanSettings";
+
+/** 表单里一条时段的可编辑形态：数字与时间都以字符串保存，保留用户原始输入。 */
+interface EditableWindow {
+  days: string;
+  start: string;
+  end: string;
+  all_day: boolean;
+  max_tasks: string;
+}
+
+/** 整个表单的可编辑形态。 */
+interface EditableSettings {
+  default_max_tasks: string;
+  windows: EditableWindow[];
+}
+
+/** 后端算出的只读观测值，刷新只影响这一块，不动正在编辑的表单。 */
+interface LiveLoad {
+  effective_limit: number;
+  running_sessions: number;
+}
+
+const EMPTY_DRAFT: EditableSettings = { default_max_tasks: "3", windows: [] };
+
+/** 新增时段的默认值，与短任务说明保持一致。 */
+const NEW_WINDOW: EditableWindow = {
+  days: "Mon-Fri",
+  start: "00:00",
+  end: "09:00",
+  all_day: false,
+  max_tasks: "5",
+};
+
+/** 空串按非法处理，避免 `Number("") === 0` 把「没填」悄悄存成「暂停」。 */
+function toCount(value: string): number {
+  const trimmed = value.trim();
+  return trimmed === "" ? Number.NaN : Number(trimmed);
+}
+
+/** 把服务端设置收敛成可编辑表单。 */
+function toDraft(settings: KanbanConcurrencySettings): EditableSettings {
+  return {
+    default_max_tasks: String(settings.default_max_tasks),
+    windows: settings.windows.map((window) => ({
+      days: window.days,
+      start: window.start,
+      end: window.end,
+      all_day: window.all_day,
+      max_tasks: String(window.max_tasks),
+    })),
+  };
+}
+
+/** 把可编辑表单转成后端载荷。仅在校验通过后调用。 */
+function toPayload(draft: EditableSettings): KanbanSettingsDraft {
+  return {
+    default_max_tasks: toCount(draft.default_max_tasks),
+    windows: draft.windows.map((window) => ({
+      days: window.days,
+      start: window.start,
+      end: window.end,
+      all_day: window.all_day,
+      max_tasks: toCount(window.max_tasks),
+    })),
+  };
+}
+
+/** 判断表单是否偏离了上次读/存时的快照。 */
+function isDirty(draft: EditableSettings, saved: EditableSettings): boolean {
+  return JSON.stringify(draft) !== JSON.stringify(saved);
+}
+
+/**
+ * 「看板」设置页：按服务机器本地时间给看板任务分配并发额度。
+ *
+ * 数据全部走宿主接缝（`kanban/settingsRead` / `kanban/settingsWrite`）。校验在
+ * 客户端先跑一遍（见 `lib/kanbanSettings`），失败时保留用户输入并把原因就地
+ * 展示，绝不清空表单——这些人正在调的是会影响真实任务的参数。
+ */
+export function SettingsKanbanTab({
+  call,
+  isMobile = false,
+}: {
+  call: KanbanSettingsCall;
+  isMobile?: boolean;
+}) {
+  const [draft, setDraft] = useState<EditableSettings>(EMPTY_DRAFT);
+  const [saved, setSaved] = useState<EditableSettings>(EMPTY_DRAFT);
+  const [live, setLive] = useState<LiveLoad>({ effective_limit: 0, running_sessions: 0 });
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const touch = isMobile ? "min-h-11" : "";
+
+  const applySettings = useCallback((settings: KanbanConcurrencySettings) => {
+    const next = toDraft(settings);
+    setDraft(next);
+    setSaved(next);
+    setLive({
+      effective_limit: settings.effective_limit,
+      running_sessions: settings.running_sessions,
+    });
+  }, []);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      applySettings(await readKanbanSettings(call));
+    } catch (e) {
+      setError(`读取设置失败：${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [applySettings, call]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  /** 刷新只更新负载数字；用户还没保存的编辑保持原样。 */
+  const refresh = async () => {
+    setRefreshing(true);
+    setError(null);
+    try {
+      const settings = await readKanbanSettings(call);
+      setLive({
+        effective_limit: settings.effective_limit,
+        running_sessions: settings.running_sessions,
+      });
+    } catch (e) {
+      setError(`刷新负载失败：${String(e)}`);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const dirty = useMemo(() => isDirty(draft, saved), [draft, saved]);
+
+  const updateWindow = (index: number, patch: Partial<EditableWindow>) => {
+    setDraft((prev) => ({
+      ...prev,
+      windows: prev.windows.map((window, i) => (i === index ? { ...window, ...patch } : window)),
+    }));
+    setToast(null);
+  };
+
+  const toggleDay = (index: number, dayIndex: number) => {
+    setDraft((prev) => ({
+      ...prev,
+      windows: prev.windows.map((window, i) => {
+        if (i !== index) return window;
+        const flags = parseDays(window.days);
+        flags[dayIndex] = !flags[dayIndex];
+        // 最后一个选中项不允许取消：空星期在服务端是非法状态。
+        if (flags.every((day) => !day)) return window;
+        return { ...window, days: renderDays(flags) };
+      }),
+    }));
+    setToast(null);
+  };
+
+  const moveWindow = (index: number, direction: -1 | 1) => {
+    setDraft((prev) => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.windows.length) return prev;
+      const windows = [...prev.windows];
+      const [moved] = windows.splice(index, 1);
+      windows.splice(target, 0, moved);
+      return { ...prev, windows };
+    });
+    setToast(null);
+  };
+
+  const removeWindow = (index: number) => {
+    setDraft((prev) => ({
+      ...prev,
+      windows: prev.windows.filter((_, i) => i !== index),
+    }));
+    setToast(null);
+  };
+
+  const addWindow = () => {
+    setDraft((prev) => ({ ...prev, windows: [...prev.windows, { ...NEW_WINDOW }] }));
+    setToast(null);
+  };
+
+  const save = async () => {
+    const payload = toPayload(draft);
+    const problem = validateKanbanSettings(payload);
+    if (problem) {
+      setToast(null);
+      setError(problem);
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+    setToast(null);
+    try {
+      const settings = await writeKanbanSettings(call, payload);
+      applySettings(settings);
+      setToast("已保存");
+    } catch (e) {
+      // 失败时不动 draft：用户刚填的值必须留在屏幕上。
+      setError(`保存失败：${String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading) return <section className="p-5 text-sm text-fg-muted">读取中…</section>;
+
+  return (
+    <section className="p-5">
+      <h2 className="text-sm font-medium text-fg">当前负载</h2>
+      <div className="mt-3 rounded-md border border-line bg-panel p-4">
+        <div className="flex flex-wrap gap-x-8 gap-y-3">
+          <div>
+            <div className="text-xs text-fg-muted">当前生效上限</div>
+            <div className="mt-1 text-2xl font-medium text-fg" data-testid="kanban-effective-limit">
+              {live.effective_limit}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs text-fg-muted">当前活跃会话</div>
+            <div className="mt-1 text-2xl font-medium text-fg" data-testid="kanban-running-sessions">
+              {live.running_sessions}
+            </div>
+          </div>
+        </div>
+        <p className="mt-3 text-xs text-fg-subtle">
+          含普通会话与看板任务。生效上限按下面的时段规则和默认值实时算出。
+        </p>
+        <button
+          type="button"
+          onClick={() => void refresh()}
+          disabled={refreshing}
+          className={`mt-3 rounded border border-line-strong px-4 py-1.5 text-sm text-fg disabled:opacity-50 ${touch}`}
+        >
+          刷新
+        </button>
+      </div>
+
+      <h2 className="mt-8 text-sm font-medium text-fg">默认并发数</h2>
+      <div className="mt-3 rounded-md border border-line bg-panel p-4">
+        <input
+          type="number"
+          aria-label="默认并发数"
+          min={0}
+          max={65535}
+          step={1}
+          value={draft.default_max_tasks}
+          onChange={(e) => {
+            setDraft((prev) => ({ ...prev, default_max_tasks: e.target.value }));
+            setToast(null);
+          }}
+          className={`w-32 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg ${touch}`}
+        />
+        <p className="mt-3 text-xs text-fg-subtle">
+          未命中任何时段时使用。设为 0 会暂停看板自动派发，但不会影响手动发起的会话。
+        </p>
+      </div>
+
+      <h2 className="mt-8 text-sm font-medium text-fg">时段并发规则</h2>
+      <p className="mt-2 text-xs text-fg-subtle">
+        按服务所在机器的本地时间判定，从上到下匹配第一条命中的规则。
+      </p>
+
+      <div className="mt-3 flex flex-col gap-3">
+        {draft.windows.map((window, index) => {
+          const flags = parseDays(window.days);
+          const n = index + 1;
+          return (
+            <div key={index} className="rounded-md border border-line bg-panel p-4">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-medium text-fg">时段 {n}</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label={`上移时段 ${n}`}
+                    disabled={index === 0}
+                    onClick={() => moveWindow(index, -1)}
+                    className={`rounded border border-line-strong px-3 py-1 text-xs text-fg disabled:opacity-40 ${touch}`}
+                  >
+                    上移
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`下移时段 ${n}`}
+                    disabled={index === draft.windows.length - 1}
+                    onClick={() => moveWindow(index, 1)}
+                    className={`rounded border border-line-strong px-3 py-1 text-xs text-fg disabled:opacity-40 ${touch}`}
+                  >
+                    下移
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`删除时段 ${n}`}
+                    onClick={() => removeWindow(index)}
+                    className={`rounded border border-line-strong px-3 py-1 text-xs text-fg ${touch}`}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-3 flex flex-wrap gap-1">
+                {WEEKDAYS.map((day, dayIndex) => {
+                  const active = flags[dayIndex];
+                  const lastSelected = active && flags.filter(Boolean).length === 1;
+                  return (
+                    <button
+                      key={day.en}
+                      type="button"
+                      aria-label={`时段 ${n} 周${day.zh}`}
+                      aria-pressed={active}
+                      disabled={lastSelected}
+                      onClick={() => toggleDay(index, dayIndex)}
+                      className={`rounded px-3 py-1 text-xs ${
+                        active
+                          ? "bg-raised text-fg"
+                          : "border border-line text-fg-muted hover:bg-raised/50"
+                      } disabled:opacity-50 ${touch}`}
+                    >
+                      {day.zh}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-2 text-xs text-fg-muted">
+                  <input
+                    type="checkbox"
+                    aria-label={`时段 ${n} 全天`}
+                    checked={window.all_day}
+                    onChange={(e) => updateWindow(index, { all_day: e.target.checked })}
+                    className={isMobile ? "size-11" : undefined}
+                  />
+                  全天
+                </label>
+
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  aria-label={`时段 ${n} 开始时间`}
+                  placeholder="00:00"
+                  value={window.start}
+                  disabled={window.all_day}
+                  onChange={(e) => updateWindow(index, { start: e.target.value })}
+                  className={`w-24 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg disabled:opacity-40 ${touch}`}
+                />
+                <span className="text-xs text-fg-faint">至</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  aria-label={`时段 ${n} 结束时间`}
+                  placeholder="24:00"
+                  value={window.end}
+                  disabled={window.all_day}
+                  onChange={(e) => updateWindow(index, { end: e.target.value })}
+                  className={`w-24 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg disabled:opacity-40 ${touch}`}
+                />
+
+                <label className="flex items-center gap-2 text-xs text-fg-muted">
+                  并发上限
+                  <input
+                    type="number"
+                    aria-label={`时段 ${n} 并发上限`}
+                    min={0}
+                    max={65535}
+                    step={1}
+                    value={window.max_tasks}
+                    onChange={(e) => updateWindow(index, { max_tasks: e.target.value })}
+                    className={`w-24 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg ${touch}`}
+                  />
+                </label>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <button
+        type="button"
+        onClick={addWindow}
+        className={`mt-3 rounded border border-line-strong px-4 py-1.5 text-sm text-fg ${touch}`}
+      >
+        添加时段
+      </button>
+
+      <div className="mt-8 flex flex-wrap items-center gap-3 border-t border-line pt-4">
+        <button
+          type="button"
+          onClick={() => void save()}
+          disabled={saving || !dirty}
+          className={`rounded bg-raised px-4 py-1.5 text-sm text-fg disabled:opacity-50 ${touch}`}
+        >
+          {saving ? "保存中…" : "保存"}
+        </button>
+        {toast && (
+          <span role="status" className="text-xs text-fg-muted">
+            {toast}
+          </span>
+        )}
+      </div>
+
+      {error && (
+        <p role="alert" className="mt-3 text-xs text-fg">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
