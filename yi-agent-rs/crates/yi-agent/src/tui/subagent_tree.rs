@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(nodes[0].depth, 0);
         assert!(nodes[0].is_last_sibling, "only one visible root remains");
         assert_eq!(nodes[1].depth, 1, "the live grandchild keeps its parent");
-        assert_eq!(nodes[1].is_last_sibling, true);
+        assert!(nodes[1].is_last_sibling);
         assert_eq!(
             nodes[0].child_count, 1,
             "counts describe the visible subtree"

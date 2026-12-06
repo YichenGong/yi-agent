@@ -342,7 +342,14 @@ impl TraceFeed {
                 .saturating_add(delta.unsigned_abs())
                 .min(max);
         } else {
-            self.history.scroll_offset = self.history.scroll_offset.saturating_sub(delta as usize);
+            // Clamp before subtracting: `scroll_to_top` parks the offset at
+            // `usize::MAX`, so an unclamped `saturating_sub` would leave the
+            // view stuck far above the top and a single down-step invisible.
+            self.history.scroll_offset = self
+                .history
+                .scroll_offset
+                .min(max)
+                .saturating_sub(delta as usize);
         }
     }
 
@@ -1053,7 +1060,7 @@ pub fn render_subagent_detail_with(
         let bar = if render_expanded {
             expanded_children_bar(&targets, inner_width, theme)
         } else {
-            collapsed_children_bar(targets.len(), inner_width, theme)
+            collapsed_children_bar(&targets, inner_width, theme)
         };
         f.render_widget(bar, rows[index]);
         index += 1;
@@ -1144,7 +1151,10 @@ fn build_breadcrumb(stack: &[String], children: &SubagentListState, max_width: u
 
     let mut dropped = false;
     // Keep at least the trailing (current) segment; drop earlier ones first.
-    while width_of(&segments) > max_width && segments.len() > 1 {
+    // Once a segment is dropped, the `"… / "` prefix costs four more columns,
+    // so reserve it in the budget — otherwise the loop can stop early and the
+    // final truncate would clip the current (trailing) task on the right.
+    while width_of(&segments) + if dropped { 4 } else { 0 } > max_width && segments.len() > 1 {
         segments.remove(0);
         dropped = true;
     }
@@ -1177,17 +1187,27 @@ fn header_lines(
         .objective
         .clone()
         .unwrap_or_else(|| short_task_id(&item.task_id).to_string());
+    let role = format_role_badge(item.subagent_role);
+    // The icon and optional role badge precede the objective on this row, so
+    // budget the objective against what is left or the line overflows the
+    // inner width and gets hard-clipped by the right border.
+    let prefix_width = UnicodeWidthStr::width(format!("{} ", presentation.icon).as_str())
+        + role
+            .as_ref()
+            .map(|badge| UnicodeWidthStr::width(format!("[{badge}] ").as_str()))
+            .unwrap_or(0);
+    let objective_budget = inner_width.saturating_sub(prefix_width);
     let mut identity = vec![Span::styled(
         format!("{} ", presentation.icon),
         Style::default().fg(tone),
     )];
-    if let Some(badge) = format_role_badge(item.subagent_role) {
+    if let Some(badge) = role {
         identity.push(Span::styled(
             format!("[{badge}] "),
             Style::default().fg(theme.accent),
         ));
     }
-    identity.push(Span::raw(truncate_to_width(&objective, inner_width)));
+    identity.push(Span::raw(truncate_to_width(&objective, objective_budget)));
 
     // The state label; an unknown state shows the raw daemon value so a newer
     // daemon's state stays legible instead of reading "未知状态".
@@ -1225,15 +1245,23 @@ fn header_lines(
 }
 
 /// The children bar when collapsed: a border with the count and the `c` hint.
-fn collapsed_children_bar(count: usize, inner_width: usize, theme: TuiTheme) -> Paragraph<'static> {
+fn collapsed_children_bar(
+    targets: &[&SubagentListItem],
+    inner_width: usize,
+    theme: TuiTheme,
+) -> Paragraph<'static> {
+    let active = targets
+        .iter()
+        .filter(|item| task_state_presentation(&item.state).is_active)
+        .count();
     Paragraph::new(Line::styled(
         truncate_to_width(
-            &format!("按 c 展开查看全部 {count} 个下级子任务"),
+            &format!("按 c 展开查看全部 {} 个下级子任务", targets.len()),
             inner_width,
         ),
         Style::default().fg(theme.fg_faint),
     ))
-    .block(titled(&children_bar_title(count, 0)))
+    .block(titled(&children_bar_title(targets.len(), active)))
 }
 
 /// The children bar when expanded: up to five rows, the numbers `1`-`9`
@@ -1296,8 +1324,11 @@ fn child_row(
         + UnicodeWidthStr::width(presentation.icon)
         + 1
         + UnicodeWidthStr::width(role.as_str())
-        + tokens.len()
-        + 2;
+        + if tokens.is_empty() {
+            0
+        } else {
+            tokens.len() + 2
+        };
     let title_budget = inner_width.saturating_sub(fixed);
     let title = truncate_to_width(&objective, title_budget);
 
@@ -2674,6 +2705,31 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_drops_left_and_keeps_trailing_when_prefix_would_overflow() {
+        // No objectives, so each segment falls back to its short id:
+        // 全部(4) / child(5) / grandchi(8). Segments after dropping 全部 are 16
+        // wide; at max_width 18 the buggy loop stopped there, but the `… / `
+        // prefix pushes the result to 20 and the trailing task gets clipped.
+        let state = SubagentListState::new(vec![
+            item_with_parent("child", Some("root")),
+            item_with_parent("grandchild", Some("child")),
+        ]);
+        let breadcrumb = build_breadcrumb(&["child".into(), "grandchild".into()], &state, 18);
+        assert!(
+            breadcrumb.starts_with("… / "),
+            "an early segment is dropped from the left: {breadcrumb}"
+        );
+        assert!(
+            breadcrumb.ends_with("grandchi"),
+            "the trailing task survives intact: {breadcrumb}"
+        );
+        assert!(
+            !breadcrumb.ends_with('…'),
+            "the trailing segment is not right-clipped: {breadcrumb}"
+        );
+    }
+
+    #[test]
     fn detail_footer_never_clips_action_hints_even_with_status() {
         // Four children default to collapsed, but the status line and the
         // multi-line footer must all still fit without cutting off the hints.
@@ -2729,6 +2785,14 @@ mod tests {
         assert!(
             !text.contains("[1]"),
             "a collapsed bar does not number children: {text}"
+        );
+        assert!(
+            text.contains("4·"),
+            "a collapsed bar still counts the active children: {text}"
+        );
+        assert!(
+            text.contains("进行中"),
+            "a collapsed bar surfaces the in-flight count: {text}"
         );
 
         // Toggling expands it, and the numbering appears.
@@ -2892,5 +2956,15 @@ mod tests {
         // And a down-scroll past the bottom floors at zero.
         feed.scroll_clamped(10_000, 80, 6);
         assert_eq!(feed.history().scroll_offset, 0, "down floors at zero");
+
+        // `scroll_to_top` parks at `usize::MAX`; one down-step must still clamp
+        // into range and move visibly, not leave the view stuck above the top.
+        feed.scroll_to_top();
+        feed.scroll_clamped(1, 80, 6);
+        assert_eq!(
+            feed.history().scroll_offset,
+            max - 1,
+            "one down-step from top clamps to max then moves"
+        );
     }
 }
