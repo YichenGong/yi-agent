@@ -17,6 +17,7 @@
  * （spec §4.3）。/back 与 /side-close 是同一件事，没有「返回但保留」。
  */
 import { useSyncExternalStore } from "react";
+import { useI18n } from "../lib/i18n";
 import {
   currentSidebarWidth,
   subscribeSidebarWidth,
@@ -36,6 +37,7 @@ export function SideBackBar({
    */
   onBack: () => void;
 }) {
+  const { t } = useI18n();
   // 与侧栏同一份数值、同一时刻：拖动分隔条时两边一起变宽变窄。
   const width = useSyncExternalStore(subscribeSidebarWidth, currentSidebarWidth);
 
@@ -47,11 +49,11 @@ export function SideBackBar({
         type="button"
         // 无障碍名只用动作本身，不含父标题：读屏念出「返回主会话：某个标题」
         // 太长，而标题在正文里已经可见。`title` 里补全文供悬停查看。
-        aria-label="返回主会话"
+        aria-label={t("chat.side.back")}
         title={
           parentTitle
-            ? `退出旁问并回到主会话：${parentTitle}`
-            : "退出旁问并回到主会话"
+            ? t("chat.side.backTitle", { title: parentTitle })
+            : t("chat.side.backTitleNoParent")
         }
         onClick={onBack}
         // `maxWidth: 100%` 只是兜底：窗口窄到主列比侧栏还窄时，宁可让它略窄
@@ -69,7 +71,7 @@ export function SideBackBar({
         <span aria-hidden="true" className="shrink-0 text-base leading-none">
           ←
         </span>
-        <span className="shrink-0">返回主会话</span>
+        <span className="shrink-0">{t("chat.side.back")}</span>
         {parentTitle ? (
           // 父标题可能很长：截断而不是把按钮撑开，`title` 里保留全文。
           <span className="min-w-0 truncate text-xs text-fg-subtle">

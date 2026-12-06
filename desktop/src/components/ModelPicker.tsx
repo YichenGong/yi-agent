@@ -16,6 +16,7 @@ import {
 } from "../lib/modelPicker";
 import { onModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { Popover } from "../ui/Popover";
+import { t, useI18n } from "../lib/i18n";
 
 /**
  * 宿主注入的模型 RPC 接缝。
@@ -29,7 +30,9 @@ const EMPTY: ModelList = { models: [], default_model: null, subagent_model: null
 
 /** 把写失败翻成一句给人看的话；「模型不存在」单列，因为它对应的是「被删了」。 */
 function saveErrorText(error: unknown): string {
-  if (isModelNotFound(error)) return "模型不存在，可能已被删除";
+  // 这里有两个调用点（模型写入 / effort 写入），都发生在事件回调里而不是渲染期：
+  // 模块级 `t()` 读的是同步中的活动 locale，与界面当前语言一致。
+  if (isModelNotFound(error)) return t("input.modelNotFound");
   const message = (error as { message?: unknown } | null)?.message;
   if (typeof message === "string" && message.length > 0) return message;
   return error instanceof Error ? error.message : String(error);
@@ -88,6 +91,7 @@ export function ModelPicker({
    */
   onEffortChanged?: (threadId: string, effort: string | null) => void;
 }) {
+  const { t } = useI18n();
   // 接缝在运行时就是 ModelRpc 的形状；一次性补回调用方自选返回类型的泛型能力。
   const rpc = call as ModelRpc | undefined;
 
@@ -231,7 +235,7 @@ export function ModelPicker({
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`模型：${current.label}`}
+        aria-label={t("input.modelAria", { label: current.label })}
         disabled={!rpc || !threadId}
         onClick={() => setOpen((v) => !v)}
         className="max-w-[16rem] max-md:max-w-[8rem] truncate rounded-full border border-line-strong px-2 py-0.5 text-xs font-medium text-fg-muted hover:bg-raised disabled:opacity-50"
@@ -285,7 +289,7 @@ export function ModelPicker({
         type="button"
         aria-haspopup="menu"
         aria-expanded={effortOpen}
-        aria-label={`推理档位：${currentEffortOption.label}`}
+        aria-label={t("input.effortAria", { label: currentEffortOption.label })}
         disabled={!rpc || !threadId}
         onClick={() => setEffortOpen((v) => !v)}
         className="max-w-[10rem] max-md:max-w-[8rem] truncate rounded-full border border-line-strong px-2 py-0.5 text-xs font-medium text-fg-muted hover:bg-raised disabled:opacity-50"

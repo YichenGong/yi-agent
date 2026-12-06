@@ -23,6 +23,7 @@ import { ToolCallCard } from "./ToolCallCard";
 import { HighlightText } from "./HighlightText";
 import { SEARCH_HIT_SELECTOR } from "../hooks/useTranscriptSearch";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
+import { useI18n } from "../lib/i18n";
 import { ReasoningBlock } from "./ReasoningBlock";
 
 /**
@@ -38,11 +39,12 @@ function BubbleImage({
   threadId: string | null;
   call: ImageReadCall;
 }) {
+  const { t } = useI18n();
   const { url, error } = useImageData(path, { threadId, call });
   if (error) {
     return (
       <div className="rounded border border-red-400/40 bg-red-500/10 px-2 py-1 text-xs text-red-200">
-        图片读取失败：{error}
+        {t("chat.imageLoadFailed", { error })}
       </div>
     );
   }
@@ -453,12 +455,23 @@ const HistoryWindow = memo(
 
 /// How each retry cause is worded in the amber retry banner. Kept as a lookup so
 /// adding a cause is a one-line change instead of another ternary branch.
-const RETRY_CAUSE_LABELS: Record<RetryCause, string> = {
-  idle_stall: "Provider stalled",
-  request_timeout: "Provider request timed out",
-  rate_limited: "Provider rate limited (429)",
-  server_error: "Provider server error (5xx)",
-  network_error: "Provider unreachable",
+/**
+ * 重试原因的说法。存 key 而不是文案：模块级常量在语言切换后不会重新求值，
+ * 渲染期按当前 locale 取（`chat.retryCause.*` 两种语言都是英文，见 shell.ts）。
+ */
+const RETRY_CAUSE_KEYS: Record<
+  RetryCause,
+  | "chat.retryCause.idle_stall"
+  | "chat.retryCause.request_timeout"
+  | "chat.retryCause.rate_limited"
+  | "chat.retryCause.server_error"
+  | "chat.retryCause.network_error"
+> = {
+  idle_stall: "chat.retryCause.idle_stall",
+  request_timeout: "chat.retryCause.request_timeout",
+  rate_limited: "chat.retryCause.rate_limited",
+  server_error: "chat.retryCause.server_error",
+  network_error: "chat.retryCause.network_error",
 };
 
 export function ChatView({
@@ -609,6 +622,7 @@ export function ChatView({
    */
   activeReasoningId?: string | null;
 }) {
+  const { t } = useI18n();
   // 布局归属 = **只有会话身份**。换会话时上一条的位置不属于这一条（继承它正是
   // 「切到等长会话却停在中段」的成因），所以必须重建协调器。
   //
@@ -1194,7 +1208,7 @@ export function ChatView({
           className="shrink-0 py-1 text-center text-xs"
         >
           {loadingOlder ? (
-            <span className="text-fg-subtle">正在加载更早消息…</span>
+            <span className="text-fg-subtle">{t("chat.loadOlder")}</span>
           ) : olderError !== null ? (
             <span className="inline-flex items-center gap-2 text-[var(--trace-danger)]">
               <span className="whitespace-pre-wrap break-words">{olderError}</span>
@@ -1204,7 +1218,7 @@ export function ChatView({
                   onClick={onLoadOlder}
                   className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
                 >
-                  重试
+                  {t("chat.retry")}
                 </button>
               )}
             </span>
@@ -1215,7 +1229,7 @@ export function ChatView({
                 onClick={onLoadOlder}
                 className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
               >
-                加载更早消息
+                {t("chat.loadOlderButton")}
               </button>
             )
           )}
@@ -1264,8 +1278,11 @@ export function ChatView({
       />
       {retrying && (
         <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-[var(--trace-warning)]">
-          {RETRY_CAUSE_LABELS[retrying.cause]} — retrying {retrying.attempt}/
-          {retrying.max}…
+          {t("chat.retrying", {
+            cause: t(RETRY_CAUSE_KEYS[retrying.cause]),
+            attempt: retrying.attempt,
+            max: retrying.max,
+          })}
         </div>
       )}
       {error && (

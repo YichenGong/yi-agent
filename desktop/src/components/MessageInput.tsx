@@ -8,6 +8,7 @@ import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import type { ThreadMode } from "../lib/threadPermissionMode";
 import type { PendingAttachment } from "../lib/attachmentLimits";
 import type { ImageReadCall } from "../lib/useImageData";
+import { useI18n } from "../lib/i18n";
 
 /** 输入框所属会话的形状。既有调用点不需要关心它（见 `DEFAULT_CONVERSATION`）。 */
 export interface ComposerConversation {
@@ -172,6 +173,7 @@ export function MessageInput({
    */
   compacting?: boolean;
 }) {
+  const { t } = useI18n();
   const [inflightKeys, setInflightKeys] = useState<readonly string[]>([]);
   // Latch: whether the popup should currently be offered. Escape clears it to
   // dismiss; typing re-arms it from the text's own shape (see onChange).
@@ -391,7 +393,7 @@ export function MessageInput({
   const dispatchCommandText = (commandText: string) => {
     const decision = sideInputPolicy({ ...policyContext, text: commandText });
     if (decision.action === "blocked") {
-      setCommandBlocked(decision.reason ?? "这条命令在当前会话不可用");
+      setCommandBlocked(decision.reason ?? t("input.blocked"));
       return;
     }
     setCommandBlocked(null);
@@ -575,11 +577,11 @@ export function MessageInput({
             placeholder={
               isSideView
                 ? isMobile
-                  ? "旁问 · 输入问题（Enter 换行，点发送）· /back 返回"
-                  : "旁问 · 输入问题（Enter 发送，Shift+Enter 换行）· /back 返回"
+                  ? t("input.placeholder.sideMobile")
+                  : t("input.placeholder.sideDesktop")
                 : isMobile
-                  ? "Type a message… (Enter for newline, tap Send to send)"
-                  : "Type a message… (Enter to send, Shift+Enter for newline)"
+                  ? t("input.placeholder.mobile")
+                  : t("input.placeholder.desktop")
             }
             // 无边框、透明底的文本区：边框与聚焦指示都归卡片（见上）。卡片内是竖排，
             // 故 textarea 直接占满整行；宽度由 `w-full` 决定，不再需要 `flex-1` / `max-md:*`。
@@ -611,13 +613,13 @@ export function MessageInput({
               // 文档与图片共用这一个入口：一次选择里可以混选，父级按扩展名分流（两个
               // 白名单互斥）。合并的是「入口」，不是「预检」——各自的上限与协议形态
               // 在 App 与发送端照旧。
-              aria-label="附加文件"
-              title="附加文件"
+              aria-label={t("input.attach")}
+              title={t("input.attach")}
               className="rounded-md border border-line-strong px-2 py-0.5 text-xs text-fg-muted hover:bg-raised hover:text-fg disabled:opacity-50"
               onClick={onPickAttachments}
               disabled={disabled}
             >
-              附加文件
+              {t("input.attach")}
             </button>
             <div className="flex items-center gap-2 max-md:flex-wrap max-md:min-w-0 max-md:basis-full">
               <ModeChip mode={mode} onChange={onModeChange} disabled={mode === null} />
@@ -649,7 +651,7 @@ export function MessageInput({
                     disabled={stopDisabled}
                     className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50 max-md:ml-auto"
                   >
-                    Stop
+                    {t("input.stop")}
                   </button>
                 ) : hasSideCommand ? (
                   <button
@@ -658,7 +660,7 @@ export function MessageInput({
                     disabled={disabled || compacting}
                     className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
                   >
-                    执行命令
+                    {t("input.runCommand")}
                   </button>
                 ) : (
                   <button
@@ -667,7 +669,7 @@ export function MessageInput({
                     disabled={sendDisabled}
                     className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
                   >
-                    {compacting ? "压缩中…" : "Send"}
+                    {compacting ? t("input.compacting") : t("input.send")}
                   </button>
                 )
               ) : (
@@ -679,7 +681,7 @@ export function MessageInput({
                       disabled={stopDisabled}
                       className="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50 max-md:ml-auto"
                     >
-                      Stop
+                      {t("input.stop")}
                     </button>
                   )}
                   {!(isSideView && turnActive) && (
@@ -689,7 +691,7 @@ export function MessageInput({
                       disabled={sendDisabled}
                       className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:ml-auto"
                     >
-                      {compacting ? "压缩中…" : "Send"}
+                      {compacting ? t("input.compacting") : t("input.send")}
                     </button>
                   )}
                 </>

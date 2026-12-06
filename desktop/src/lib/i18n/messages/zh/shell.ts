@@ -3,6 +3,19 @@
  *
  * Task 3 只把 Task 2 预置的少量 key 搬进来并接进聚合器，好让后续任务（Task 6）
  * 只往本文件追加 key，不必再改 `zh-CN.ts`——几个任务并行时也就不会在聚合器上撞车。
+ *
+ * 命名空间（Task 6 独占）：`app.`（App 外壳与跨组件通知）、`ui.`（通用控件）、
+ * `sidebar.`、`chat.`、`input.`、`status.`、`search.`、`env.`。
+ *
+ * 两类文案的处理口径：
+ * - **原本就是中文的**：`zh` 逐字节照抄原字符串（既有测试按中文断言），`en` 给英文。
+ * - **原本就是英文的**（`Send`/`Stop`/`Mode`/`Pinned`/`Token usage details` 等）：
+ *   两种语言都保持英文。这些串历史上就是英文产品文案，既有测试按英文名选中控件；
+ *   强行改成中文会让 28 处 `name: /send/i` 之类的断言集体失败，且对用户没有收益。
+ *   这类 key 在注释里标 `[both-en]`。
+ *
+ * 刻意不翻译：用户消息、路径、模型 ID、工具原始输出、后端原始报错、斜杠命令名、
+ * 品牌名 `Yi-Agent`。
  */
 export const zhShell = {
   // —— 侧边栏 ——
@@ -13,4 +26,270 @@ export const zhShell = {
   "chat.send": "发送",
   "chat.stop": "停止",
   "chat.placeholder": "输入消息，回车发送",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // app.* —— App 外壳：崩溃页、运行环境提示、删除确认、附件筛选器、旁支提示
+  // ══════════════════════════════════════════════════════════════════════════
+
+  // —— 根级崩溃页（`AppCrashedScreen`，渲染在 <App /> 之外，用模块级 t） ——
+  "app.crashed.title": "界面出了点问题",
+  "app.crashed.body":
+    "刚才的某个界面错误让整个页面停了下来。会话内容都在服务端，重新加载不会 丢东西。",
+  "app.crashed.reload": "重新加载",
+
+  // —— 内容同步 / 运行环境激活 ——
+  "app.loadTimeout": "内容加载超时，请重试",
+  "app.activationFailed": "激活失败",
+  "app.activationTimeout": "激活超时",
+  "app.runtimeNotReady": "运行环境未就绪：{reason}；请重新选择此会话以重试",
+  "app.connectionRebuiltSync": "连接已重建，内容尚未加载完成，请重试恢复会话",
+  "app.connectionRebuilt": "连接已重建",
+  "app.connectionRebuiltRetry": "连接已重建，请重新选择此会话以重试",
+
+  // —— 斜杠命令的拦截与结果 ——
+  "app.compactBusy": "/compact 需等待当前任务结束或先 Stop",
+  "app.compactNotReady": "运行环境尚未就绪，压缩已取消",
+  "app.unknownResult": "未知结果",
+  "app.slashBusy": "/{name} 需等待当前任务结束或先 Stop",
+  "app.noUsageYet": "本会话还没有用量记录",
+  "app.forkRunning": "这个会话正在运行，跑完再 fork",
+  "app.forkFailed": "分叉失败: {error}",
+  "app.clearNotReady": "运行环境尚未就绪，清空已取消",
+  "app.cleared": "对话已清空",
+  "app.clearFailed": "清空失败: {error}",
+  "app.unknownCommand": "未知命令: /{name}",
+
+  // —— 发送前的闸门 ——
+  "app.connectingWait": "正在连接，请稍候",
+  "app.syncingWait": "正在同步，请稍候",
+  "app.preparingSend": "运行环境正在准备，完成后发送；切换会话或修改草稿将取消本次发送",
+  "app.sendCancelledNotReady": "运行环境仍未就绪，本次发送已取消；草稿已保留，请稍后重新发送",
+  "app.contentNotLoaded": "内容尚未加载完成，请先重试",
+  "app.sendBlockedAttachment": "当前任务进行中，附件需等待结束或先停止后发送",
+  "app.clearedElsewhere": "会话内容已在别处被清空，正在重新加载",
+
+  // —— 一键安装 Superpowers ——
+  "app.kanbanAddFailed": "添加看板失败：{error}",
+  "app.kanbanRemoveFailed": "移除看板失败：{error}",
+  "app.installSessionFailed": "无法创建安装会话，请检查连接后重试",
+  "app.installSendFailed": "已创建安装会话，但发送安装指令失败，请稍后重试",
+
+  // —— 附件筛选器与预检失败 ——
+  "app.filter.all": "全部支持的格式",
+  "app.filter.documents": "文档",
+  "app.filter.images": "图片",
+  "app.attachmentProblem": "{name}：{problem}",
+  "app.attachmentReadError": "{name}：{error}",
+
+  // —— 删除会话的确认与善后 ——
+  "app.delete.childrenRunning": "这个会话还有 {count} 个子代理正在运行，删除会一并终止它们。",
+  "app.delete.worktreeRemove": "将一并删除卡片 worktree：{path}（{reason}）",
+  "app.delete.worktreeKeep": "卡片 worktree 将保留：{reason}",
+  "app.delete.irreversible": "删除不可逆。",
+  "app.delete.continue": "继续？",
+  "app.delete.worktreeLeft": "卡片 worktree 未能删除，仍保留在：{path}\n原因：{reason}",
+  "app.avatarFailed": "更换组长头像失败：{error}",
+  "app.batchErrors": "{failed}/{total} 项操作失败：{first}",
+
+  // —— 旁支（side conversation）的提示 ——
+  "app.readonlyDevice": "只读设备：可以查看旁问与 /back 返回，不能提问或关闭",
+  "app.status.side.readonly": "只读",
+  "app.status.side.back": "/back 返回",
+  "app.status.side.parentApproval": "父会话等待审批，回主会话处理",
+  "app.side.help":
+    "旁问基于创建时的上下文，只读。可连续提问；/back 或 /side-close 都会退出并丢弃本次旁问（回答随之停止），再次进入是全新环境。/usage 查看本旁问用量。",
+  "app.side.helpArgSuffix": "{command} 的帮助请在主会话查看。",
+  "app.side.config":
+    "这条旁问沿用创建时的模型与配置；新的模型/权限改动请回主会话调整后重开旁问。",
+  "app.side.usage":
+    "输入 {input}，输出 {output}，缓存写 {cacheCreation}，缓存读 {cacheRead}，推理 {reasoning}",
+  "app.side.usageComplete": "。",
+  "app.side.usageInProgress": "（进行中）。",
+  "app.side.noneOpen": "当前没有打开的旁问",
+  "app.side.alreadyMain": "已经在主会话了",
+  "app.side.turnFailed": "旁问这一轮失败了",
+
+  // —— 转录区兜底与无障碍名 ——
+  "app.transcriptUnrenderable": "这条会话里有一段内容无法渲染",
+  "app.loadFailed": "加载失败",
+  "app.aria.threadList": "会话列表",
+  "app.aria.detailPanel": "会话详情",
+  "app.aria.detailPanelToggle": "会话详情面板",
+  "app.detail.expand": "展开会话详情",
+  "app.detail.collapse": "收起会话详情",
+  "app.detail.resizeAria": "调整会话详情栏宽度",
+  "app.detail.close": "关闭详情",
+  "app.detail.tab.subagents": "子 agent",
+  "app.detail.tab.processes": "后台进程",
+  "app.detail.tab.diff": "Git Diff", // [both-en]
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // ui.* —— 通用控件（权限模式）
+  // ══════════════════════════════════════════════════════════════════════════
+  "ui.mode.normal": "Normal", // [both-en]
+  "ui.mode.yolo": "YOLO", // [both-en]
+  "ui.mode.unknown": "Mode", // [both-en]
+  "ui.mode.aria": "Permission mode: {mode}", // [both-en]
+  "ui.mode.unknownValue": "unknown", // [both-en]
+  "ui.mode.confirmTitle": "Enable YOLO mode?", // [both-en]
+  "ui.mode.confirmSkip": "Skips tool-approval prompts.", // [both-en]
+  "ui.mode.confirmSandbox": "Relaxes the OS sandbox to full access.", // [both-en]
+  "ui.mode.confirmBlacklist": "Blacklisted commands are still hard-denied.", // [both-en]
+  "ui.mode.cancel": "Cancel", // [both-en]
+  "ui.mode.confirm": "Confirm YOLO", // [both-en]
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // sidebar.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "sidebar.searchPlaceholder": "搜索会话…",
+  "sidebar.clearSearch": "清除搜索",
+  "sidebar.settings": "设置",
+  "sidebar.chooseDirectory": "选择一个目录开始",
+  "sidebar.noMatches": "无匹配会话",
+  "sidebar.pinned": "Pinned", // [both-en]
+  "sidebar.collapse": "Collapse", // [both-en]
+  "sidebar.expand": "Expand", // [both-en]
+  "sidebar.collapsePinned": "Collapse pinned", // [both-en]
+  "sidebar.expandPinned": "Expand pinned", // [both-en]
+  "sidebar.newThreadHere": "New thread here", // [both-en]
+  "sidebar.removeFromList": "Remove from list", // [both-en]
+  "sidebar.browse": "Browse…", // [both-en]
+  "sidebar.openKanban": "打开看板",
+  "sidebar.addKanban": "添加看板",
+  "sidebar.removeKanban": "移除看板",
+  "sidebar.unlink": "取消关联",
+  "sidebar.linkFolder": "关联文件夹…",
+  "sidebar.kanbanRow": "看板",
+  "sidebar.openKanbanAria": "打开 {name} 的看板",
+  "sidebar.group.collapseAria": "折叠分组 {name}",
+  "sidebar.group.expandAria": "展开分组 {name}",
+  "sidebar.group.descriptionPlaceholder": "（点击添加描述）",
+  "sidebar.group.delete": "删除组",
+  "sidebar.group.namePlaceholder": "组名",
+  "sidebar.group.descriptionFieldPlaceholder": "描述（可选）",
+  "sidebar.group.create": "创建",
+  "sidebar.group.cancel": "取消",
+  "sidebar.group.crossWorkspace": "所选会话不在同一个 workspace，无法归于一组",
+  "sidebar.group.newGroupButton": "新建组（{count}）",
+  "sidebar.menu.selectedCount": "已选 {count} 个会话",
+  "sidebar.menu.tagsAria": "标签",
+  "sidebar.menu.noTags": "无标签",
+  "sidebar.menu.leaveGroupNamed": "移出分组（{name}）",
+  "sidebar.menu.leaveGroup": "移出所在分组",
+  "sidebar.menu.joinGroupAria": "加入分组",
+  "sidebar.menu.joinGroup": "加入 {name}",
+  "sidebar.menu.forkMulti": "创建副本（{count}）",
+  "sidebar.menu.fork": "创建副本",
+  "sidebar.menu.rename": "重命名",
+  "sidebar.menu.pin": "置顶",
+  "sidebar.menu.unpin": "取消置顶",
+  "sidebar.menu.pinMulti": "置顶（{count}）",
+  "sidebar.menu.unpinMulti": "取消置顶（{count}）",
+  "sidebar.menu.deleteConfirm": "确定删除选中的 {count} 个会话？",
+  "sidebar.menu.deleteMulti": "删除（{count}）",
+  "sidebar.menu.delete": "删除",
+  "sidebar.driverThreads": "驱动会话",
+  "sidebar.driverThreadsLabel": "驱动会话 ({count})",
+  "sidebar.leadAvatar": "更换组长头像",
+  "sidebar.newThreadButton": "+ New thread", // [both-en]
+  "sidebar.missing": "(missing)", // [both-en]
+  "sidebar.unreadAria": "Unread", // [both-en]
+  "sidebar.unreadTitle": "Unread result", // [both-en]
+  "sidebar.pinAria": "Pin thread", // [both-en]
+  "sidebar.unpinAria": "Unpin thread", // [both-en]
+  "sidebar.pinShort": "Pin", // [both-en]
+  "sidebar.unpinShort": "Unpin", // [both-en]
+  "sidebar.deleteAria": "Delete thread", // [both-en]
+  "sidebar.deleteShort": "Delete", // [both-en]
+  "sidebar.resizeAria": "Resize sidebar", // [both-en]
+  "sidebar.statusRunning": "Running", // [both-en]
+  "sidebar.statusAwaiting": "Awaiting approval", // [both-en]
+  "sidebar.statusAria": "Thread status", // [both-en]
+  "sidebar.statusStaleTitle": "{label}（可能过期）",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // chat.* —— 转录区、缓存提示、错误条、委派警告、旁支返回条
+  // ══════════════════════════════════════════════════════════════════════════
+  "chat.imageLoadFailed": "图片读取失败：{error}",
+  "chat.loadOlder": "正在加载更早消息…",
+  "chat.loadOlderButton": "加载更早消息",
+  "chat.retry": "重试",
+  "chat.cache.syncing": "正在同步…",
+  "chat.cache.failed": "内容加载失败 · 可重试",
+  "chat.cache.none": "内容未缓存 · 连接断开",
+  "chat.cache.offline": "离线内容 · 更新于 {age}",
+  "chat.loadingMessages": "正在加载会话内容",
+  "chat.state.renderFailed": "这段内容渲染失败",
+  "chat.state.loadFailed": "内容加载失败",
+  "chat.state.retryHint": "侧栏和输入框还可以用：可以切到其它会话，或重新连接。",
+  "chat.delegation.show": "详情",
+  "chat.delegation.hide": "收起",
+  "chat.error.copy": "复制",
+  "chat.error.copied": "已复制",
+  "chat.error.close": "关闭",
+  "chat.error.dismissAria": "关闭错误提示",
+  "chat.retryCause.idle_stall": "Provider stalled", // [both-en]
+  "chat.retryCause.request_timeout": "Provider request timed out", // [both-en]
+  "chat.retryCause.rate_limited": "Provider rate limited (429)", // [both-en]
+  "chat.retryCause.server_error": "Provider server error (5xx)", // [both-en]
+  "chat.retryCause.network_error": "Provider unreachable", // [both-en]
+  "chat.retrying": "{cause} — retrying {attempt}/{max}…", // [both-en]
+  "chat.side.back": "返回主会话",
+  "chat.side.backTitle": "退出旁问并回到主会话：{title}",
+  "chat.side.backTitleNoParent": "退出旁问并回到主会话",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // input.* —— 输入区、模型 / 档位选择、附件 chip
+  // ══════════════════════════════════════════════════════════════════════════
+  "input.blocked": "这条命令在当前会话不可用",
+  "input.placeholder.sideMobile": "旁问 · 输入问题（Enter 换行，点发送）· /back 返回",
+  "input.placeholder.sideDesktop": "旁问 · 输入问题（Enter 发送，Shift+Enter 换行）· /back 返回",
+  "input.placeholder.mobile": "Type a message… (Enter for newline, tap Send to send)", // [both-en]
+  "input.placeholder.desktop": "Type a message… (Enter to send, Shift+Enter for newline)", // [both-en]
+  "input.attach": "附加文件",
+  "input.runCommand": "执行命令",
+  "input.send": "Send", // [both-en]
+  "input.stop": "Stop", // [both-en]
+  "input.compacting": "压缩中…",
+  "input.removeAttachment": "移除 {name}",
+  "input.modelAria": "模型：{label}",
+  "input.effortAria": "推理档位：{label}",
+  "input.modelNotFound": "模型不存在，可能已被删除",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // status.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "status.repair": "重新配对",
+  "status.usageAria": "Token usage details", // [both-en]
+  "status.usageIn": "in", // [both-en]
+  "status.usageCache": "cache", // [both-en]
+  "status.usageOut": "out", // [both-en]
+  "status.sr.fallback": "{input} in / {output} out", // [both-en]
+  "status.sr.withSubagents":
+    "{input} cumulative input / {cacheRead} cumulative cache read / {output} cumulative output, including subagents, {count} subagents", // [both-en]
+  "status.sr.plain":
+    "{input} cumulative input / {cacheRead} cumulative cache read / {output} cumulative output", // [both-en]
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // search.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "search.aria": "会话内搜索",
+  "search.inputAria": "查找文本",
+  "search.placeholder": "在会话中查找",
+  "search.noResults": "无结果",
+  "search.prev": "上一个",
+  "search.next": "下一个",
+  "search.close": "关闭查找",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // env.* —— 环境切换器
+  // ══════════════════════════════════════════════════════════════════════════
+  "env.switch": "切换环境",
+  "env.local": "本机",
+  "env.manage": "管理服务器...",
+  "env.dot.connected": "已连接",
+  "env.dot.busy": "连接中",
+  "env.dot.offline": "已断开",
+  "env.dot.error": "连接失败",
+  "env.pendingAria": "{count} 个待审批",
 } as const;

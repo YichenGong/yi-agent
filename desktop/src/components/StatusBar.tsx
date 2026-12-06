@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { compact } from "../lib/compactNumber";
 import { connectionStatusLabel } from "../lib/connectionStatus";
+import { useI18n } from "../lib/i18n";
 import type { SubagentTotals, Usage, UsageTotals } from "../lib/protocol";
 import { RollingNumber } from "./RollingNumber";
 import { UsagePanel } from "./UsagePanel";
@@ -105,6 +106,7 @@ export function StatusBar({
    */
   remoteEnvironment?: { label: string; host: string } | null;
 }) {
+  const { t } = useI18n();
   const connected = status === "connected";
   const [showUsage, setShowUsage] = useState(false);
   // 有累计值就只显示累计值；没有才退回快照（老服务端）。
@@ -172,7 +174,7 @@ export function StatusBar({
             className="inline-flex cursor-pointer items-center gap-1 font-mono hover:text-fg"
             aria-expanded={showUsage}
             aria-controls="usage-panel"
-            aria-label="Token usage details"
+            aria-label={t("status.usageAria")}
             onClick={() => setShowUsage((v) => !v)}
           >
             {/*
@@ -187,17 +189,42 @@ export function StatusBar({
               {combined === null
                 ? ""
                 : !totals
-                  ? `${thousands(combined.input)} in / ${thousands(combined.output)} out`
+                  ? t("status.sr.fallback", {
+                      input: thousands(combined.input),
+                      output: thousands(combined.output),
+                    })
                   : hasSubagents
-                    ? `${thousands(combined.input)} cumulative input / ${thousands(combined.cacheRead)} cumulative cache read / ${thousands(combined.output)} cumulative output, including subagents, ${subagentCount} subagents`
-                    : `${thousands(combined.input)} cumulative input / ${thousands(combined.cacheRead)} cumulative cache read / ${thousands(combined.output)} cumulative output`}
+                    ? t("status.sr.withSubagents", {
+                        input: thousands(combined.input),
+                        cacheRead: thousands(combined.cacheRead),
+                        output: thousands(combined.output),
+                        count: subagentCount,
+                      })
+                    : t("status.sr.plain", {
+                        input: thousands(combined.input),
+                        cacheRead: thousands(combined.cacheRead),
+                        output: thousands(combined.output),
+                      })}
             </span>
             <span aria-hidden="true" className="inline-flex items-center gap-1">
-              <RollingToken value={combined!.input} label="in" usageKey={usageId} />
+              <RollingToken
+                value={combined!.input}
+                label={t("status.usageIn")}
+                usageKey={usageId}
+              />
               <span className="text-fg-muted/60">/</span>
-              <RollingToken value={combined!.cacheRead} label="cache" usageKey={usageId} />
+              <RollingToken
+                value={combined!.cacheRead}
+                label={t("status.usageCache")}
+                usageKey={usageId}
+              />
               <span className="text-fg-muted/60">/</span>
-              <RollingToken value={combined!.output} label="out" usageKey={usageId} />
+              <RollingToken
+                value={combined!.output}
+                label={t("status.usageOut")}
+                usageKey={usageId}
+              />
+
             </span>
           </button>
         )}
@@ -207,7 +234,7 @@ export function StatusBar({
             onClick={onRepair}
             className="rounded border border-line-strong px-2 py-0.5 text-fg-muted hover:text-fg"
           >
-            重新配对
+            {t("status.repair")}
           </button>
         )}
         {actions}

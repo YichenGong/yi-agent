@@ -27,6 +27,7 @@ import {
   savePanelWidth,
 } from "../lib/panelWidth";
 import type { ComponentProps } from "react";
+import { useI18n } from "../lib/i18n";
 
 type Tab = "subagents" | "diff" | "processes";
 
@@ -74,6 +75,7 @@ export function ThreadDetailPanel({
   /** 手机端不渲染拖拽手柄（那里宽度由媒体查询定）。 */
   isMobile: boolean;
 }) {
+  const { t } = useI18n();
   const [width, setWidth] = useState(loadPanelWidth);
   const widthRef = useRef(width);
   const cleanupDrag = useRef<(() => void) | null>(null);
@@ -147,7 +149,7 @@ export function ThreadDetailPanel({
 
   return (
     <aside
-      aria-label="会话详情"
+      aria-label={t("app.aria.detailPanel")}
       className="relative flex min-h-0 shrink-0 flex-col border-l border-line bg-surface"
       style={isMobile ? undefined : { width }}
     >
@@ -155,7 +157,7 @@ export function ThreadDetailPanel({
       {!isMobile && (
         <div
           role="separator"
-          aria-label="调整会话详情栏宽度"
+          aria-label={t("app.detail.resizeAria")}
           aria-orientation="vertical"
           onMouseDown={onHandleDown}
           className="absolute inset-y-0 left-0 z-30 w-1.5 cursor-col-resize hover:bg-raised/50"
@@ -179,7 +181,7 @@ export function ThreadDetailPanel({
             className={`flex items-center gap-[3px] ${tabClass("subagents")}`}
             onClick={() => onTabChange("subagents")}
           >
-            <span>子 agent</span>
+            <span>{t("app.detail.tab.subagents")}</span>
             {activeCount > 0 ? (
               <>
                 <SubagentStatusIcon state="running" size="sm" />
@@ -198,7 +200,7 @@ export function ThreadDetailPanel({
             className={`flex items-center gap-[3px] ${tabClass("processes")}`}
             onClick={() => onTabChange("processes")}
           >
-            <span>后台进程</span>
+            <span>{t("app.detail.tab.processes")}</span>
             {activeProcesses > 0 ? (
               <>
                 <ProcessStatusIcon status={processStatus} size="sm" />
@@ -217,12 +219,12 @@ export function ThreadDetailPanel({
             className={tabClass("diff")}
             onClick={() => onTabChange("diff")}
           >
-            Git Diff
+            {t("app.detail.tab.diff")}
           </button>
         </div>
         <button
           type="button"
-          aria-label="关闭详情"
+          aria-label={t("app.detail.close")}
           className="shrink-0 rounded px-1 text-xs text-fg-subtle hover:text-fg-muted"
           onClick={onClose}
         >
