@@ -15,6 +15,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useI18n } from "../lib/i18n";
 import {
   type KanbanCard,
   type KanbanStatusTone,
@@ -55,21 +56,27 @@ function toneDotClass(tone: KanbanStatusTone): string {
   }
 }
 
-/** 本地绝对时间：相对时间给「多久以前」，绝对时间给「到底是哪一刻」。 */
-function formatLocalTime(iso: string): string {
+/**
+ * 本地绝对时间：相对时间给「多久以前」，绝对时间给「到底是哪一刻」。
+ *
+ * 按当前显示语言格式化，切到英文后日期也应是英文习惯；中文结果与旧实现一致
+ * （旧实现不传 locale，jsdom / 浏览器默认给中文）。
+ */
+function formatLocalTime(iso: string, locale: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return iso;
-  return new Date(ms).toLocaleString();
+  return new Date(ms).toLocaleString(locale);
 }
 
 /** 时间线的一行（仅在有值时渲染）。 */
 function TimelineRow({ label, iso }: { label: string; iso: string }) {
+  const { locale } = useI18n();
   return (
     <div className="flex items-baseline justify-between gap-3 text-[11px]">
       <span className="shrink-0 text-fg-muted">{label}</span>
       <span className="min-w-0 text-right text-fg-subtle">
         <span className="tabular-nums">{formatRelativeTime(iso) ?? iso}</span>
-        <span className="ml-1.5 text-fg-faint">{formatLocalTime(iso)}</span>
+        <span className="ml-1.5 text-fg-faint">{formatLocalTime(iso, locale)}</span>
       </span>
     </div>
   );
@@ -85,6 +92,7 @@ export function KanbanCardDrawer({
   onMergeRequest,
   onMergeCancel,
 }: KanbanCardDrawerProps) {
+  const { t, locale } = useI18n();
   /** 正在显示「已复制」的那一行；同一时刻只会有一行。 */
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -176,9 +184,9 @@ export function KanbanCardDrawer({
   );
   const sessionDiagnostic =
     card.stale || card.sessionObservation === "not_loaded"
-      ? "当前宿主未加载（历史可能仍存在）"
+      ? t("kanban.drawer.session.notLoaded")
       : card.sessionObservation === "unknown"
-        ? "当前宿主未观测到（历史可能仍存在）"
+        ? t("kanban.drawer.session.unobserved")
         : null;
 
   const hasExceptions =
@@ -188,24 +196,24 @@ export function KanbanCardDrawer({
     card.base !== undefined ||
     card.originCard !== undefined;
   const timeline: Array<{ label: string; iso: string }> = [];
-  if (card.enqueuedAt) timeline.push({ label: "入队", iso: card.enqueuedAt });
+  if (card.enqueuedAt) timeline.push({ label: t("kanban.drawer.timeline.enqueued"), iso: card.enqueuedAt });
   if (card.mergeQueuedAt) {
-    timeline.push({ label: "进入合并队列", iso: card.mergeQueuedAt });
+    timeline.push({ label: t("kanban.drawer.timeline.mergeQueued"), iso: card.mergeQueuedAt });
   }
-  if (card.terminalAt) timeline.push({ label: "终态", iso: card.terminalAt });
-  if (card.lastAliveAt) timeline.push({ label: "最近心跳", iso: card.lastAliveAt });
-  if (card.observedAt) timeline.push({ label: "最近观测", iso: card.observedAt });
+  if (card.terminalAt) timeline.push({ label: t("kanban.drawer.timeline.terminal"), iso: card.terminalAt });
+  if (card.lastAliveAt) timeline.push({ label: t("kanban.drawer.timeline.lastAlive"), iso: card.lastAliveAt });
+  if (card.observedAt) timeline.push({ label: t("kanban.drawer.timeline.observed"), iso: card.observedAt });
 
   const paths: Array<{ key: string; label: string; copyLabel: string; value: string }> =
     [];
   if (card.specPath) {
-    paths.push({ key: "spec", label: "Spec", copyLabel: "复制 spec 路径", value: card.specPath });
+    paths.push({ key: "spec", label: "Spec", copyLabel: t("kanban.drawer.path.specCopy"), value: card.specPath });
   }
   if (card.planPath) {
-    paths.push({ key: "plan", label: "Plan", copyLabel: "复制 plan 路径", value: card.planPath });
+    paths.push({ key: "plan", label: "Plan", copyLabel: t("kanban.drawer.path.planCopy"), value: card.planPath });
   }
   if (card.workdir) {
-    paths.push({ key: "workdir", label: "工作目录", copyLabel: "复制工作目录", value: card.workdir });
+    paths.push({ key: "workdir", label: t("kanban.drawer.path.workdir"), copyLabel: t("kanban.drawer.path.workdirCopy"), value: card.workdir });
   }
 
   const primaryButton =
@@ -240,12 +248,12 @@ export function KanbanCardDrawer({
                 {meta.label}
               </span>
               <span className="rounded-full bg-raised/80 px-2 py-0.5 text-[11px] text-fg-subtle">
-                {card.kind === "merge" ? "合并任务" : "实现任务"}
+                {card.kind === "merge" ? t("kanban.drawer.kind.merge") : t("kanban.drawer.kind.implementation")}
               </span>
             </div>
             <button
               type="button"
-              aria-label="关闭详情"
+              aria-label={t("kanban.drawer.close")}
               onClick={onClose}
               className={`-mr-1 flex shrink-0 items-center justify-center rounded text-fg-muted hover:bg-raised hover:text-fg ${
                 isMobile ? "min-h-10 w-10" : "size-8"
@@ -266,11 +274,11 @@ export function KanbanCardDrawer({
             </span>
             <button
               type="button"
-              aria-label="复制卡片 ID"
+              aria-label={t("kanban.drawer.copyId")}
               onClick={() => void copyPath("id", card.id)}
               className="shrink-0 rounded px-1 text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
             >
-              {copiedKey === "id" ? "已复制" : "复制"}
+              {copiedKey === "id" ? t("common.copied") : t("common.copy")}
             </button>
           </div>
         </header>
@@ -286,7 +294,7 @@ export function KanbanCardDrawer({
                   onClick={() => card.threadId && onOpenThread?.(card.threadId)}
                   className={primaryButton}
                 >
-                  打开执行会话
+                  {t("kanban.drawer.openExec")}
                 </button>
               )}
               {canOpenOrigin && (
@@ -297,7 +305,7 @@ export function KanbanCardDrawer({
                   }
                   className={secondaryButton}
                 >
-                  打开来源讨论
+                  {t("kanban.drawer.openOrigin")}
                 </button>
               )}
               {canMergeRequest && (
@@ -308,10 +316,10 @@ export function KanbanCardDrawer({
                   className={primaryButton}
                 >
                   {pendingRequest
-                    ? "提交中…"
+                    ? t("kanban.merge.submitting")
                     : mergeBusy
-                      ? "加入合并队列"
-                      : "合并"}
+                      ? t("kanban.merge.enqueue")
+                      : t("kanban.merge.submit")}
                 </button>
               )}
               {canMergeCancel && (
@@ -321,7 +329,7 @@ export function KanbanCardDrawer({
                   onClick={() => onMergeCancel(card.id)}
                   className={secondaryButton}
                 >
-                  {pendingCancel ? "取消中…" : "取消排队"}
+                  {pendingCancel ? t("kanban.merge.cancelling") : t("kanban.merge.cancel")}
                 </button>
               )}
             </div>
@@ -350,8 +358,9 @@ export function KanbanCardDrawer({
                     <p className="text-[11px] text-fg-muted">
                       {card.lastAliveAt !== undefined && (
                         <>
-                          最近心跳 {formatRelativeTime(card.lastAliveAt)}（
-                          {formatLocalTime(card.lastAliveAt)}）
+                          {t("kanban.drawer.timeline.lastAlive")}{" "}
+                          {formatRelativeTime(card.lastAliveAt)}（
+                          {formatLocalTime(card.lastAliveAt, locale)}）
                         </>
                       )}
                       {card.lastAliveAt !== undefined &&
@@ -359,8 +368,9 @@ export function KanbanCardDrawer({
                         " · "}
                       {card.observedAt !== undefined && (
                         <>
-                          最近观测 {formatRelativeTime(card.observedAt)}（
-                          {formatLocalTime(card.observedAt)}）
+                          {t("kanban.drawer.timeline.observed")}{" "}
+                          {formatRelativeTime(card.observedAt)}（
+                          {formatLocalTime(card.observedAt, locale)}）
                         </>
                       )}
                     </p>
@@ -372,7 +382,7 @@ export function KanbanCardDrawer({
 
           {hasBranches && (
             <section className="space-y-1">
-              <h3 className="text-[11px] font-medium text-fg-muted">分支与关联</h3>
+              <h3 className="text-[11px] font-medium text-fg-muted">{t("kanban.drawer.section.branches")}</h3>
               {card.source !== undefined && (
                 <p className="break-all font-mono text-[11px] text-fg-subtle">
                   {card.source}
@@ -386,7 +396,7 @@ export function KanbanCardDrawer({
               )}
               {card.originCard !== undefined && (
                 <p className="break-all text-[11px] text-fg-muted">
-                  关联实现卡{" "}
+                  {t("kanban.drawer.originCard")}{" "}
                   <span className="font-mono text-fg-subtle">{card.originCard}</span>
                 </p>
               )}
@@ -395,7 +405,7 @@ export function KanbanCardDrawer({
 
           {timeline.length > 0 && (
             <section className="space-y-1">
-              <h3 className="text-[11px] font-medium text-fg-muted">时间线</h3>
+              <h3 className="text-[11px] font-medium text-fg-muted">{t("kanban.drawer.section.timeline")}</h3>
               {timeline.map((item) => (
                 <TimelineRow key={item.label} label={item.label} iso={item.iso} />
               ))}
@@ -404,7 +414,7 @@ export function KanbanCardDrawer({
 
           {paths.length > 0 && (
             <section className="space-y-1.5">
-              <h3 className="text-[11px] font-medium text-fg-muted">关联文件与目录</h3>
+              <h3 className="text-[11px] font-medium text-fg-muted">{t("kanban.drawer.section.paths")}</h3>
               {paths.map((item) => (
                 <div key={item.key} className="flex items-start gap-2">
                   <div className="min-w-0 flex-1">
@@ -419,7 +429,7 @@ export function KanbanCardDrawer({
                     onClick={() => void copyPath(item.key, item.value)}
                     className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-raised hover:text-fg"
                   >
-                    {copiedKey === item.key ? "已复制" : "复制"}
+                    {copiedKey === item.key ? t("common.copied") : t("common.copy")}
                   </button>
                 </div>
               ))}

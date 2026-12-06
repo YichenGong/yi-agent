@@ -14,6 +14,7 @@
 
 import { useEffect, useRef } from "react";
 
+import { useI18n } from "../lib/i18n";
 import type { KanbanSyncNotice } from "../hooks/useKanbanBoard";
 
 export interface KanbanHeaderProps {
@@ -35,12 +36,6 @@ export interface KanbanHeaderProps {
   onOpenGuide?: () => void;
   onClose?: () => void;
 }
-
-/** 保底态下的轻量提示：卡片还在，只是后台在忙。与 `ProjectKanban` 同一套文案。 */
-const SYNC_NOTICE_TEXT: Record<Exclude<KanbanSyncNotice, null>, string> = {
-  starting: "看板服务启动中…",
-  busy: "正在同步…",
-};
 
 /** 2×2 看板图标：四列的形状本身，不借用任何图标库。 */
 function BoardIcon() {
@@ -115,6 +110,7 @@ export function KanbanHeader({
   onClose,
 }: KanbanHeaderProps) {
   const searchRef = useRef<HTMLInputElement>(null);
+  const { t } = useI18n();
 
   // 看板就绪时按 `/` 聚焦搜索框（GitHub 的那套习惯）。正在输入框里打字时不能
   // 抢——否则用户想打一个斜杠就被吞掉。
@@ -138,10 +134,16 @@ export function KanbanHeader({
 
   const displayName = project.split("/").filter(Boolean).pop() ?? project;
   const filterActive = searchQuery.trim() !== "" || onlyAttention;
-  const countLabel =
-    isReadyBoard && filterActive
-      ? `${filteredCount} / ${totalCount} 张卡`
-      : `${totalCount} 张卡`;
+  const countLabel = t("kanban.count.total", { count: totalCount });
+  const filteredCountLabel = t("kanban.count.filtered", {
+    filtered: filteredCount,
+    total: totalCount,
+  });
+  // 保底态下的轻量提示：卡片还在，只是后台在忙。与 `ProjectKanban` 同一套文案。
+  const syncNoticeText =
+    syncNotice === "starting"
+      ? t("kanban.header.sync.starting")
+      : t("kanban.header.sync.busy");
 
   const textButtonClass = isMobile
     ? "shrink-0 min-h-9 rounded px-2.5 py-1 text-xs text-fg-muted hover:bg-raised hover:text-fg"
@@ -154,7 +156,7 @@ export function KanbanHeader({
         {displayName}
       </h2>
       <span className="shrink-0 rounded-full bg-raised px-2 py-0.5 text-[11px] tabular-nums text-fg-muted">
-        {countLabel}
+        {isReadyBoard && filterActive ? filteredCountLabel : countLabel}
       </span>
       {syncNotice !== null && (
         <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-fg-muted">
@@ -162,7 +164,7 @@ export function KanbanHeader({
             aria-hidden="true"
             className="h-1.5 w-1.5 rounded-full bg-trace-info motion-safe:animate-pulse"
           />
-          {SYNC_NOTICE_TEXT[syncNotice]}
+          {syncNoticeText}
         </span>
       )}
     </div>
@@ -181,8 +183,8 @@ export function KanbanHeader({
         <input
           ref={searchRef}
           type="search"
-          aria-label="筛选卡片"
-          placeholder="筛选卡片…"
+          aria-label={t("kanban.filter.card")}
+          placeholder={t("kanban.filter.cardPlaceholder")}
           value={searchQuery}
           onChange={(event) => onSearchQueryChange(event.target.value)}
           className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-fg-faint"
@@ -190,7 +192,7 @@ export function KanbanHeader({
         {searchQuery !== "" && (
           <button
             type="button"
-            aria-label="清除筛选"
+            aria-label={t("kanban.filter.clear")}
             onClick={() => onSearchQueryChange("")}
             className="shrink-0 rounded px-0.5 text-fg-muted hover:bg-raised hover:text-fg"
           >
@@ -216,7 +218,7 @@ export function KanbanHeader({
             className="h-1.5 w-1.5 rounded-full bg-trace-warning"
           />
         )}
-        <span>需关注</span>
+        <span>{t("kanban.filter.attention")}</span>
         {attentionCount > 0 && (
           <span className="tabular-nums text-fg-muted">{attentionCount}</span>
         )}
@@ -228,8 +230,8 @@ export function KanbanHeader({
     <>
       <button
         type="button"
-        aria-label="刷新看板"
-        title="刷新看板"
+        aria-label={t("kanban.header.refresh")}
+        title={t("kanban.header.refresh")}
         onClick={onRefresh}
         className={
           isMobile
@@ -241,12 +243,12 @@ export function KanbanHeader({
       </button>
       {onOpenGuide && (
         <button type="button" onClick={onOpenGuide} className={textButtonClass}>
-          使用说明
+          {t("kanban.header.guide")}
         </button>
       )}
       {onClose && (
         <button type="button" onClick={onClose} className={textButtonClass}>
-          关闭看板
+          {t("kanban.header.close")}
         </button>
       )}
     </>

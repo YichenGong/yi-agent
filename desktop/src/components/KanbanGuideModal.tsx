@@ -23,6 +23,8 @@ import {
   detectSuperpowersInstall,
   type SuperpowersStatus,
 } from "../lib/kanbanGuide";
+import { useI18n } from "../lib/i18n";
+import { getColumnTitles } from "../lib/kanbanColumns";
 import { listSkills, type SkillsCall, type SkillsRpc } from "../lib/skills";
 
 export interface KanbanGuideModalProps {
@@ -37,9 +39,6 @@ export interface KanbanGuideModalProps {
    */
   onInstallSuperpowers: () => Promise<void>;
 }
-
-/** 步骤标题只在这里定义一次：tab、面板标题与 aria 属性都从它派生。 */
-const STEPS = ["设计理念", "四列运转", "准备与上手"] as const;
 
 /** 「已复制」的停留时长。够看清，又不会一直挂着让人以为还能再点一次。 */
 const COPIED_RESET_MS = 2000;
@@ -57,6 +56,13 @@ export function KanbanGuideModal({
   onClose,
   onInstallSuperpowers,
 }: KanbanGuideModalProps) {
+  const { t } = useI18n();
+  /** 步骤标题：tab、面板标题与 aria 属性都从它派生；随语言即时切换。 */
+  const STEPS = [
+    t("kanban.guide.step.concept"),
+    t("kanban.guide.step.columns"),
+    t("kanban.guide.step.setup"),
+  ];
   const [step, setStep] = useState(0);
   const [probe, setProbe] = useState<Probe>({ kind: "checking" });
   const [installing, setInstalling] = useState(false);
@@ -138,7 +144,7 @@ export function KanbanGuideModal({
     } catch (e) {
       if (openGenRef.current !== gen) return;
       setInstallError(
-        e instanceof Error && e.message !== "" ? e.message : "安装会话启动失败，请稍后重试",
+        e instanceof Error && e.message !== "" ? e.message : t("kanban.guide.setup.installFailed"),
       );
     } finally {
       if (openGenRef.current === gen) setInstalling(false);
@@ -189,11 +195,11 @@ export function KanbanGuideModal({
       >
         <header className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3">
           <h2 id={titleId} className="text-sm font-semibold text-fg">
-            认识项目看板
+            {t("kanban.guide.title")}
           </h2>
           <button
             type="button"
-            aria-label="关闭"
+            aria-label={t("common.close")}
             onClick={onClose}
             className="shrink-0 rounded px-2 py-0.5 text-base leading-none text-fg-muted hover:bg-raised hover:text-fg"
           >
@@ -203,7 +209,7 @@ export function KanbanGuideModal({
 
         <div
           role="tablist"
-          aria-label="引导步骤"
+          aria-label={t("kanban.guide.stepsAria")}
           className="flex shrink-0 gap-1 overflow-x-auto border-b border-line px-3 py-2"
         >
           {STEPS.map((label, index) => (
@@ -260,11 +266,11 @@ export function KanbanGuideModal({
         </div>
 
         <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-4 py-2.5">
-          <span className="text-xs tabular-nums text-fg-subtle">{`${step + 1} / 3`}</span>
+          <span className="text-xs tabular-nums text-fg-subtle">{t("kanban.guide.stepProgress", { current: step + 1, total: STEPS.length })}</span>
           <div className="flex items-center gap-1.5">
             {step > 0 && (
               <button type="button" onClick={() => setStep(step - 1)} className={secondaryButton}>
-                上一步
+                {t("kanban.guide.previous")}
               </button>
             )}
             {step < STEPS.length - 1 ? (
@@ -273,11 +279,11 @@ export function KanbanGuideModal({
                 onClick={() => setStep(step + 1)}
                 className={primaryButton}
               >
-                下一步
+                {t("kanban.guide.next")}
               </button>
             ) : (
               <button type="button" onClick={onClose} className={primaryButton}>
-                开始使用
+                {t("kanban.guide.start")}
               </button>
             )}
           </div>
@@ -289,12 +295,13 @@ export function KanbanGuideModal({
 
 /** 第 1 步：把「想清楚」和「写代码」拆开——双轨流程图 + 三条价值。 */
 function StepConcept() {
+  const { t } = useI18n();
   return (
     <div className="space-y-3">
       <div className="space-y-1">
-        <p className="text-sm font-medium text-fg">把「想清楚」和「写代码」拆开</p>
+        <p className="text-sm font-medium text-fg">{t("kanban.guide.concept.title")}</p>
         <p className="text-xs text-fg-muted">
-          看板不是待办清单，而是把「人与 AI 对齐需求」和「AI 后台自动实现」解耦的工程流水线。
+          {t("kanban.guide.concept.body")}
         </p>
       </div>
 
@@ -302,16 +309,16 @@ function StepConcept() {
 
       <div className="grid grid-cols-3 gap-2">
         <ValueCard
-          title="不用守着屏幕"
-          body="对齐完 spec/plan 就能把任务交给看板，立刻去开下一个需求。"
+          title={t("kanban.guide.value.noScreen.title")}
+          body={t("kanban.guide.value.noScreen.body")}
         />
         <ValueCard
-          title="多任务互不污染"
-          body="每张卡在独立 git worktree 里编码，主分支始终干净。"
+          title={t("kanban.guide.value.isolated.title")}
+          body={t("kanban.guide.value.isolated.body")}
         />
         <ValueCard
-          title="串行合并更安全"
-          body="写代码可以并行，合入 main 按队列串行把关，需要拍板时才叫你。"
+          title={t("kanban.guide.value.serialMerge.title")}
+          body={t("kanban.guide.value.serialMerge.body")}
         />
       </div>
     </div>
@@ -337,6 +344,7 @@ function ValueCard({ title, body }: { title: string; body: string }) {
  * `viewBox` + `w-full` 让它随卡片宽度缩放；颜色全部来自 token，深色浅色都成立。
  */
 function DualTrackDiagram() {
+  const { t } = useI18n();
   const node = (x: number, y: number, w: number, primary: string, secondary?: string) => (
     <g key={`${x}-${y}-${primary}`}>
       <rect
@@ -392,19 +400,19 @@ function DualTrackDiagram() {
     <svg
       viewBox="0 0 600 186"
       role="img"
-      aria-label="看板双轨流程图：前台对话对齐 spec 与 plan 后入队，由看板在后台独立 worktree 开发并串行合入 main"
+      aria-label={t("kanban.guide.diagram.aria")}
       className="w-full"
     >
       <text x={8} y={13} fontSize={10} fill="var(--trace-info)">
-        你和 AI 对齐（前台对话）
+        {t("kanban.guide.diagram.topLabel")}
       </text>
-      {node(8, 20, 140, "头脑风暴", "brainstorming")}
+      {node(8, 20, 140, t("kanban.guide.diagram.node.brainstorm"), "brainstorming")}
       {arrow(150, 42, 160, 42, "a1")}
-      {node(162, 20, 140, "设计稿", "spec")}
+      {node(162, 20, 140, t("kanban.guide.diagram.node.spec"), "spec")}
       {arrow(304, 42, 314, 42, "a2")}
-      {node(316, 20, 140, "实施计划", "plan")}
+      {node(316, 20, 140, t("kanban.guide.diagram.node.plan"), "plan")}
       {arrow(458, 42, 468, 42, "a3")}
-      {node(470, 20, 122, "说一句「加到看板」")}
+      {node(470, 20, 122, t("kanban.guide.diagram.node.enqueue"))}
 
       <line
         x1={300}
@@ -417,17 +425,17 @@ function DualTrackDiagram() {
       />
       <polygon points="300,108 295,100 305,100" fill="var(--trace-warning)" />
       <text x={308} y={92} fontSize={9.5} fill="var(--trace-warning)">
-        入队交接
+        {t("kanban.guide.diagram.handoff")}
       </text>
 
       <text x={8} y={122} fontSize={10} fill="var(--trace-success)">
-        看板自动推进（后台隔离）
+        {t("kanban.guide.diagram.bottomLabel")}
       </text>
-      {node(8, 129, 186, "独立 worktree 开发")}
+      {node(8, 129, 186, t("kanban.guide.diagram.node.worktree"))}
       {arrow(196, 151, 206, 151, "b1")}
-      {node(208, 129, 186, "自动跑测与验证")}
+      {node(208, 129, 186, t("kanban.guide.diagram.node.verify"))}
       {arrow(396, 151, 406, 151, "b2")}
-      {node(408, 129, 184, "串行合并队列 → main", "按队列逐张合入")}
+      {node(408, 129, 184, t("kanban.guide.diagram.node.mergeQueue"), t("kanban.guide.diagram.node.mergeQueueHint"))}
     </svg>
   );
 }
@@ -487,60 +495,65 @@ function LegendDot({ color, label }: { color: string; label: string }) {
 
 /** 第 2 步：四列运转——每张卡在哪、什么时候需要你。 */
 function StepColumns() {
+  const { t } = useI18n();
+  const columnTitles = getColumnTitles();
   return (
     <div className="space-y-3">
       <div className="space-y-1">
-        <p className="text-sm font-medium text-fg">一眼看懂每张卡在哪、何时需要你</p>
+        <p className="text-sm font-medium text-fg">{t("kanban.guide.columns.title")}</p>
         <p className="text-xs text-fg-muted">
-          列名与真实看板一一对应。卡片自己从左往右走，只有停在「需要你介入」那一列时才等你。
+          {t("kanban.guide.columns.body")}
         </p>
       </div>
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <LegendDot color="var(--trace-info)" label="AI 自动推进" />
-        <LegendDot color="var(--trace-warning)" label="需要你介入" />
-        <LegendDot color="var(--trace-success)" label="已结束" />
+        <LegendDot color="var(--trace-info)" label={t("kanban.guide.legend.ai")} />
+        <LegendDot color="var(--trace-warning)" label={t("kanban.guide.legend.needsYou")} />
+        <LegendDot color="var(--trace-success)" label={t("kanban.guide.legend.ended")} />
       </div>
 
       <div className="flex items-stretch gap-1">
         <MiniColumn
-          title="排队中"
+          title={columnTitles.queued}
           accent="var(--trace-info)"
           cards={[
-            { title: "待排期想法", meta: "pre_queued" },
-            { title: "已就绪任务", meta: "queued" },
+            { title: t("kanban.guide.card.idea"), meta: "pre_queued" },
+            { title: t("kanban.guide.card.ready"), meta: "queued" },
           ]}
-          hint="按入队顺序等待空位，自动领取。"
+          hint={t("kanban.guide.hint.queued")}
         />
         <span className="self-center text-xs text-fg-subtle">→</span>
         <MiniColumn
-          title="进行中"
+          title={columnTitles.doing}
           accent="var(--trace-info)"
           cards={[
-            { title: "实现中 · 独立 worktree" },
-            { title: "合并队列 #1 / 合并中" },
+            { title: t("kanban.guide.card.implementing") },
+            { title: t("kanban.guide.card.mergingQueue") },
           ]}
-          hint="AI 自动写代码，或按序合入主分支。"
+          hint={t("kanban.guide.hint.doing")}
         />
         <span className="self-center text-xs text-fg-subtle">→</span>
         <MiniColumn
-          title="待处理"
+          title={columnTitles.needDecision}
           accent="var(--trace-warning)"
           emphasized
-          cards={[{ title: "待确认决策" }, { title: "已完成 · [合并]" }]}
-          hint="遇到歧义，或等你点「合并」时才停在这里。"
+          cards={[
+            { title: t("kanban.guide.card.pendingDecision") },
+            { title: t("kanban.guide.card.doneMerge") },
+          ]}
+          hint={t("kanban.guide.hint.needDecision")}
         />
         <span className="self-center text-xs text-fg-subtle">→</span>
         <MiniColumn
-          title="已完成"
+          title={columnTitles.done}
           accent="var(--trace-success)"
-          cards={[{ title: "已合入 main" }]}
-          hint="终态归档，默认折叠只展示最新 10 张。"
+          cards={[{ title: t("kanban.guide.card.mergedMain") }]}
+          hint={t("kanban.guide.hint.done")}
         />
       </div>
 
       <p className="rounded-lg border border-line bg-surface px-2.5 py-2 text-[11px] text-fg-muted">
-        点击任意卡片标题，可以直接进入这张卡的完整对话，随时查看过程或补充指令。
+        {t("kanban.guide.caption.clickCard")}
       </p>
     </div>
   );
@@ -572,7 +585,10 @@ function StepSetup({
   onInstall: () => void;
   onCopy: () => void;
 }) {
-  const installLabel = installing ? "正在启动安装会话…" : "一键安装 Superpowers";
+  const { t } = useI18n();
+  const installLabel = installing
+    ? t("kanban.guide.setup.installing")
+    : t("kanban.guide.setup.install");
   const installButton = (
     <button
       type="button"
@@ -587,22 +603,21 @@ function StepSetup({
   return (
     <div className="space-y-3">
       <div className="space-y-1">
-        <p className="text-sm font-medium text-fg">装好 Superpowers，看板才转得起来</p>
+        <p className="text-sm font-medium text-fg">{t("kanban.guide.setup.title")}</p>
         <p className="text-xs text-fg-muted">
-          看板的「先对齐 spec/plan、再入队」靠的是 Superpowers 的 brainstorming 与
-          writing-plans 流程。
+          {t("kanban.guide.setup.body")}
         </p>
       </div>
 
       <div className="space-y-2 rounded-lg border border-line bg-surface px-3 py-2.5">
         {probe.kind === "checking" && (
-          <p className="text-xs text-fg-muted">正在检测 Superpowers 安装状态…</p>
+          <p className="text-xs text-fg-muted">{t("kanban.guide.setup.checking")}</p>
         )}
 
         {probe.kind === "error" && (
           <>
             <p className="text-xs text-fg-muted">
-              无法自动检测安装状态（连接或读取技能列表失败）。你仍然可以直接安装。
+              {t("kanban.guide.setup.detectError")}
             </p>
             <div className="flex items-center justify-between gap-2">{installButton}</div>
           </>
@@ -612,14 +627,14 @@ function StepSetup({
           (probe.status.installed ? (
             <>
               <div className="flex items-center justify-between gap-2">
-                <ProbeBadge color="var(--trace-success)" label="Superpowers 已就绪" />
+                <ProbeBadge color="var(--trace-success)" label={t("kanban.guide.setup.ready")} />
                 <button
                   type="button"
                   disabled={installing}
                   onClick={onInstall}
                   className="shrink-0 rounded-md px-2.5 py-1 text-[11px] text-fg-muted hover:bg-raised hover:text-fg disabled:cursor-default disabled:opacity-60"
                 >
-                  {installing ? "正在启动安装会话…" : "重新安装 / 更新"}
+                  {installing ? t("kanban.guide.setup.installing") : t("kanban.guide.setup.reinstall")}
                 </button>
               </div>
               <div className="flex flex-wrap gap-1">
@@ -635,14 +650,13 @@ function StepSetup({
             </>
           ) : (
             <>
-              <ProbeBadge color="var(--trace-warning)" label="尚未安装 Superpowers" />
+              <ProbeBadge color="var(--trace-warning)" label={t("kanban.guide.setup.missing")} />
               <p className="text-[11px] leading-relaxed text-fg-muted">
-                看板需要配合 Superpowers 的 spec 与 plan 流程使用。点下面的按钮会在新会话里让
-                agent 帮你装好（安装过程按当前权限模式正常审批）。
+                {t("kanban.guide.setup.missingBody")}
               </p>
               {probe.status.missingSkills.length > 0 && (
                 <p className="text-[10.5px] text-fg-subtle">
-                  {`缺少：${probe.status.missingSkills.join("、")}`}
+                  {t("kanban.guide.setup.missingList", { skills: probe.status.missingSkills.join("、") })}
                 </p>
               )}
               <div className="flex items-center justify-between gap-2">{installButton}</div>
@@ -661,7 +675,7 @@ function StepSetup({
 
       <details className="rounded-lg border border-line bg-surface px-3 py-2">
         <summary className="cursor-pointer select-none text-xs text-fg-muted hover:text-fg">
-          手动安装命令
+          {t("kanban.guide.setup.manual")}
         </summary>
         <pre className="mt-2 overflow-x-auto rounded bg-panel p-2 font-mono text-[10.5px] leading-relaxed text-fg-muted">
           {SUPERPOWERS_MANUAL_INSTALL_CMD}
@@ -672,23 +686,21 @@ function StepSetup({
             onClick={onCopy}
             className="rounded border border-line px-2 py-0.5 text-[11px] text-fg hover:bg-raised"
           >
-            复制命令
+            {t("kanban.guide.setup.copyCommand")}
           </button>
-          {copied && <span className="text-[11px] text-fg-subtle">已复制</span>}
+          {copied && <span className="text-[11px] text-fg-subtle">{t("common.copied")}</span>}
         </div>
       </details>
 
       <div className="rounded-lg border border-line bg-surface px-3 py-2">
-        <p className="text-xs font-medium text-fg">三步快速上手</p>
+        <p className="text-xs font-medium text-fg">{t("kanban.guide.setup.quickstart")}</p>
         <ol className="mt-1 list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-fg-muted">
-          <li>在项目里新建会话，和 AI 聊需求并确认 spec 与 plan；</li>
+          <li>{t("kanban.guide.setup.step1")}</li>
           <li>
-            对 AI 说一句「<span className="font-medium text-fg">加到看板</span>
-            」（还没细化的想法可以先说「先记着」占位）；
+            {t("kanban.guide.setup.step2")}
           </li>
           <li>
-            回到看板观察进度，完成后在「待处理」列点击「
-            <span className="font-medium text-fg">合并</span>」。
+            {t("kanban.guide.setup.step3")}
           </li>
         </ol>
       </div>

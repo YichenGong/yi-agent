@@ -1,14 +1,15 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
+import { useI18n } from "../lib/i18n";
 import {
   COLUMN_ORDER,
-  COLUMN_TITLES,
   DONE_COLLAPSED_LIMIT,
   type KanbanCard,
   type KanbanColumn,
   cardPrimaryTimestamp,
   cardStatusMeta,
   formatRelativeTime,
+  getColumnTitles,
   visibleDoneCards,
 } from "../lib/kanbanColumns";
 
@@ -108,6 +109,8 @@ export function MobileKanbanView({
   isFiltered = false,
   onClearFilters,
 }: MobileKanbanViewProps) {
+  const { t } = useI18n();
+  const columnTitles = getColumnTitles();
   const [openSections, setOpenSections] =
     useState<Record<KanbanColumn, boolean>>(defaultOpenSections);
   const [pendingScroll, setPendingScroll] = useState<{
@@ -163,7 +166,7 @@ export function MobileKanbanView({
             onClick={() => onMergeCancel(card.id)}
             className="min-h-9 rounded border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
           >
-            {pending === "cancel" ? "取消中…" : "取消排队"}
+            {pending === "cancel" ? t("kanban.merge.cancelling") : t("kanban.merge.cancel")}
           </button>
         </div>
       );
@@ -180,10 +183,10 @@ export function MobileKanbanView({
             className="min-h-9 rounded border border-line px-3 py-1.5 text-xs font-medium text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
           >
             {pendingRequest
-              ? "提交中…"
+              ? t("kanban.merge.submitting")
               : mergeBusy
-                ? "加入合并队列"
-                : "合并"}
+                ? t("kanban.merge.enqueue")
+                : t("kanban.merge.submit")}
           </button>
         </div>
       );
@@ -202,7 +205,7 @@ export function MobileKanbanView({
   return (
     <div data-mobile-kanban="" className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <nav
-        aria-label="看板状态概览"
+        aria-label={t("kanban.mobile.overview")}
         className="grid shrink-0 grid-cols-4 gap-1.5 border-b border-line bg-surface px-3 py-2"
       >
         {COLUMN_ORDER.map((column) => {
@@ -227,7 +230,7 @@ export function MobileKanbanView({
                   aria-hidden="true"
                   className={`size-1.5 shrink-0 rounded-full ${COLUMN_DOT[column]}`}
                 />
-                {COLUMN_TITLES[column]}
+                {columnTitles[column]}
               </span>
               <span
                 className={`mt-0.5 text-sm leading-tight ${
@@ -246,14 +249,14 @@ export function MobileKanbanView({
 
         {showFilterEmpty ? (
           <div className="flex flex-col items-center gap-2 rounded-md border border-line/70 bg-raised/20 px-3 py-8 text-center text-xs text-fg-muted">
-            <p>没有匹配的卡片</p>
+            <p>{t("kanban.filter.empty")}</p>
             {onClearFilters && (
               <button
                 type="button"
                 onClick={onClearFilters}
                 className="min-h-9 rounded border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised"
               >
-                清除筛选
+                {t("kanban.filter.clear")}
               </button>
             )}
           </div>
@@ -264,8 +267,8 @@ export function MobileKanbanView({
             const filteredHidden =
               isFiltered && totalCount > allCards.length;
             const countLabel = filteredHidden
-              ? `${COLUMN_TITLES[column]} (${allCards.length} / ${totalCount})`
-              : `${COLUMN_TITLES[column]} (${allCards.length})`;
+              ? `${columnTitles[column]} (${allCards.length} / ${totalCount})`
+              : `${columnTitles[column]} (${allCards.length})`;
             const isDone = column === "done";
             const isOpen = openSections[column];
             const shownCards = isDone
@@ -284,7 +287,7 @@ export function MobileKanbanView({
                   ref={(el) => {
                     sectionRefs.current[column] = el;
                   }}
-                  aria-label={COLUMN_TITLES[column]}
+                  aria-label={columnTitles[column]}
                   className="flex items-center justify-between rounded-md border border-line/70 bg-raised/20 px-3 py-2 text-xs text-fg-muted"
                 >
                   <span className="flex items-center gap-1.5 font-medium">
@@ -294,7 +297,7 @@ export function MobileKanbanView({
                     />
                     {countLabel}
                   </span>
-                  <span>{filteredHidden ? "无匹配卡片" : "暂无任务"}</span>
+                  <span>{filteredHidden ? t("kanban.filter.noMatch") : t("kanban.empty")}</span>
                 </section>
               );
             }
@@ -305,7 +308,7 @@ export function MobileKanbanView({
                 ref={(el) => {
                   sectionRefs.current[column] = el;
                 }}
-                aria-label={COLUMN_TITLES[column]}
+                aria-label={columnTitles[column]}
                 className="rounded-md border border-line bg-raised/30"
               >
                 <button
@@ -322,7 +325,7 @@ export function MobileKanbanView({
                     {countLabel}
                   </span>
                   <span aria-hidden="true" className="text-[11px]">
-                    {isOpen ? "收起 ▾" : "展开 ▸"}
+                    {isOpen ? t("kanban.section.collapse") : t("kanban.section.expand")}
                   </span>
                 </button>
 
@@ -390,8 +393,8 @@ export function MobileKanbanView({
                               {showQuickOpen && (
                                 <button
                                   type="button"
-                                  aria-label="打开会话"
-                                  title="直接打开会话"
+                                  aria-label={t("kanban.openThread")}
+                                  title={t("kanban.openThreadTitle")}
                                   onClick={() =>
                                     card.threadId &&
                                     onOpenThread?.(card.threadId)
@@ -445,7 +448,7 @@ export function MobileKanbanView({
                         onClick={onToggleDoneExpanded}
                         className="mt-2 min-h-9 w-full rounded border border-line px-2 py-1.5 text-center text-xs text-fg-muted hover:bg-raised hover:text-fg"
                       >
-                        {doneExpanded ? "收起" : `展开其余 ${hiddenCount} 张`}
+                        {doneExpanded ? t("kanban.done.collapse") : t("kanban.done.expand", { count: hiddenCount })}
                       </button>
                     )}
                   </div>

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../lib/i18n";
 import { marqueeRows, nextMarqueeIndex, safeMarqueeIndex, type MarqueePhase } from "../lib/island/marquee";
 import { prefersReducedMotion } from "../lib/prefersReducedMotion";
 import { supportsWaapi } from "../lib/spinPhase";
@@ -32,6 +33,7 @@ export function RunningMarquee({
   const [index, setIndex] = useState(0);
   const [phase, setPhase] = useState<MarqueePhase>("idle");
   const [paused, setPaused] = useState(false);
+  const { t } = useI18n();
 
   // 旋转指示器（spec §4）。用 WAAPI 有两个理由，都不是「CSS 在这里会重置」：
   // 一是与侧栏 StatusBadge 的驱动机制一致（一致不只是长得像）；二是防御——
@@ -93,7 +95,7 @@ export function RunningMarquee({
       className="flex w-full items-center gap-2 rounded-full px-3 py-1 text-left text-xs text-fg hover:bg-raised"
       // 走马灯整体不进播报区：标题每 4 秒变一次，让它参与播报会把完成提示淹掉。
       // 给它一个静态 aria-label，辅助技术仍能知道「有几个在跑」，但不会被打断。
-      aria-label={`${items.length} 个运行中`}
+      aria-label={t("island.runningCount", { count: items.length })}
       // 设计文档 §5：悬停暂停，否则想点时它正好换走。
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
@@ -114,7 +116,7 @@ export function RunningMarquee({
           .filter(Boolean)
           .join(" ")}
       />
-      <span aria-hidden="true" className="shrink-0 text-fg-muted">{`${items.length} 个运行中 ·`}</span>
+      <span aria-hidden="true" className="shrink-0 text-fg-muted">{t("island.runningLabel", { count: items.length })}</span>
       {/* 裁切窗口：高度 1lh，内部的轨道上移一行时不会露出旁边的行。
           高度用 1lh 而非固定 px —— 字号随 data-font-scale 缩放（spec §4.2）。 */}
       <span
