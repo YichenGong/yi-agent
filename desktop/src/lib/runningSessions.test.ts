@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { countRunningSessions, runningSessionsLabel } from "./runningSessions";
+import {
+  countRunningSessions,
+  runningAgentsLabel,
+  runningIndicatorItems,
+  runningIndicatorSummary,
+  runningSessionsLabel,
+} from "./runningSessions";
 import type { ThreadStatus } from "./protocol";
 
 /** 按 [id, status] 对构造入参,避免测试里手写一大堆 Map.set。 */
@@ -39,5 +45,45 @@ describe("runningSessionsLabel", () => {
   it("renders the exact copy", () => {
     expect(runningSessionsLabel(3)).toBe("3 个会话运行中");
     expect(runningSessionsLabel(1)).toBe("1 个会话运行中");
+  });
+});
+
+describe("runningAgentsLabel", () => {
+  it("renders the exact copy", () => {
+    expect(runningAgentsLabel(5)).toBe("5 个智能体运行中");
+    expect(runningAgentsLabel(1)).toBe("1 个智能体运行中");
+  });
+});
+
+describe("runningIndicatorItems", () => {
+  it("returns empty array when neither sessions nor subagents are running", () => {
+    expect(runningIndicatorItems(0, 0)).toEqual([]);
+  });
+
+  it("returns only the session label when no subagents are running", () => {
+    expect(runningIndicatorItems(2, 0)).toEqual(["2 个会话运行中"]);
+  });
+
+  it("returns only the agents label when only subagents are running", () => {
+    expect(runningIndicatorItems(0, 3)).toEqual(["3 个智能体运行中"]);
+  });
+
+  it("returns both session and total-agent labels when both are running", () => {
+    expect(runningIndicatorItems(2, 3)).toEqual(["2 个会话运行中", "5 个智能体运行中"]);
+  });
+});
+
+describe("runningIndicatorSummary", () => {
+  it("returns empty string when nothing is running", () => {
+    expect(runningIndicatorSummary(0, 0)).toBe("");
+  });
+
+  it("matches the single label when only one kind is running", () => {
+    expect(runningIndicatorSummary(2, 0)).toBe("2 个会话运行中");
+    expect(runningIndicatorSummary(0, 3)).toBe("3 个智能体运行中");
+  });
+
+  it("combines both figures when both are running", () => {
+    expect(runningIndicatorSummary(2, 3)).toBe("2 个会话运行中，共 5 个智能体运行中");
   });
 });
