@@ -304,6 +304,11 @@ export function ThreadSidebar({
    * 仅手机端离线时为 true；桌面端恒为 false，渲染逐字节不变。 */
   statusStale?: boolean;
   /**
+   * 全局运行中的 subagent 总数。当前只占位（由 `App` 透传）：
+   * 侧栏指示器的马赛克轮播由后续任务消费，这里先让传参能通过 `tsc`。
+   */
+  runningSubagents?: number;
+  /**
    * 组长功能是否开启（`flags/list` 里的 `lead_agent`）。
    *
    * 缺省 `true`：这个组件的既有用法（含测试）都不传它，缺省成 `false` 会让

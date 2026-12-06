@@ -290,6 +290,11 @@ export class ThreadStore {
     if (
       n.method === "agent/children/updated" ||
       n.method === "agent/trace/event" ||
+      // 全局 subagent 运行数：无 thread 归属（`thread_key()` = None），由 App 的
+      // 通知分支写入侧栏指示器。掉进下面的 `n.params.thread_id` 兜底分支既过不了
+      // 类型收窄（该臂没有 `thread_id`），运行期还会把计数错记到 `undefined` 这个
+      // 假会话上。
+      n.method === "agent/runningCount/updated" ||
       n.method === "ui/settings/updated" ||
       n.method === "ui/gitDiff/focus" ||
       // 标签显示名是宿主级偏好，无 thread 归属（`thread_key()` = None），

@@ -232,6 +232,13 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         ) {
           void sess.refreshThreads();
         }
+        // 全局 subagent 运行数：`thread/listAll` 只给冷启/切换槽位时的快照，
+        // 真正的持续更新来自这条 `Delivery::List` 帧（任何端起停 subagent 都会推）。
+        // 放在槽位归属判定之后：显示的计数属于**当前活动环境**，别台的帧不能覆盖它。
+        if (n.method === "agent/runningCount/updated") {
+          sess.setRunningSubagents(n.params.count);
+          return;
+        }
         // 子 agent 的通知不进 ThreadStore:它们是对话的附属视图,不是对话本身。
         if (n.method === "agent/children/updated") {
           railStore.applyNotification(n.params.threadId, n.params.children);
@@ -465,6 +472,9 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           if (!isActiveSlot) return;
           // 这条连接的列表对账结论到此作废：新进程还没给过列表（spec §4.5）。
           setListSynced(false);
+          // 新进程不记得任何 subagent，旧计数会一直挂在那里直到下一次 listAll；
+          // 立刻归零，免得侧栏显示一个已经不存在的运行数。
+          sess.setRunningSubagents(0);
           // 这次握手已经废了:重新从 base 起算退避(handshake 成功时本就会归零,
           // 这里针对的是"连上后立刻断"——attempt 不能被永久抬到高位)。
           warm.current.clear();

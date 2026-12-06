@@ -59,6 +59,7 @@ function harness() {
     pinnedRef: { current: [] as ThreadSummary[] },
     currentIdRef: { current: "t1" },
     refreshThreads,
+    setRunningSubagents: vi.fn(),
   };
   const router = createNotificationRouter({
     activeSlotRef: { current: LOCAL_SLOT },
@@ -204,6 +205,17 @@ describe("通知路由与轨迹控制器的接线", () => {
     });
 
     expect(sess.refreshThreads).toHaveBeenCalled();
+  });
+
+  it("updates runningSubagents on agent/runningCount/updated", () => {
+    const { handlers, sess } = harness();
+
+    handlers.notification!({
+      method: "agent/runningCount/updated",
+      params: { count: 4 },
+    });
+
+    expect(sess.setRunningSubagents).toHaveBeenCalledWith(4);
   });
 });
 
