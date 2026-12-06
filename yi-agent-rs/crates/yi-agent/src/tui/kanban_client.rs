@@ -226,7 +226,20 @@ pub fn set_project_switch(workdir: &Path, enabled: bool) -> Result<String, Strin
     } else {
         "项目看板已关闭"
     };
-    match socket_path(&state_dir) {
+    set_project_switch_at(&state_dir, socket_path(&state_dir), enabled, message)
+}
+
+/// `set_project_switch` 的纯逻辑体：socket 解析结果由调用方传入，好让「算不出
+/// socket 就走离线」这条分支可被确定性地测到——真实的 `SocketPathError` 需要
+/// `$TMPDIR` 本身深到回退也超长，那只能靠改进程全局环境变量造出来，在并行测试
+/// 里不安全。
+fn set_project_switch_at(
+    state_dir: &Path,
+    socket: Result<PathBuf, yi_agent_kanban_ipc::socket::SocketPathError>,
+    enabled: bool,
+    message: &str,
+) -> Result<String, String> {
+    match socket {
         Ok(socket) => {
             match query(
                 &socket,
@@ -236,12 +249,15 @@ pub fn set_project_switch(workdir: &Path, enabled: bool) -> Result<String, Strin
             ) {
                 Ok(_) => Ok(message.to_string()),
                 Err(QueryError::Connect { .. }) => {
-                    write_switch_offline(&state_dir, enabled, message)
+                    write_switch_offline(state_dir, enabled, message)
                 }
                 Err(error) => Err(format!("切换看板开关失败：{error}")),
             }
         }
-        Err(error) => Err(format!("无法解析看板 socket：{error}")),
+        // 解析不出 socket 路径（深项目路径下回退后仍超过 `sun_path` 上限）时
+        // 只能走离线写：`write_switch_offline` 本来就不需要 socket，只有
+        // `state_dir`，没有理由因为算不出 socket 就拒绝写开关。
+        Err(_) => write_switch_offline(state_dir, enabled, message),
     }
 }
 
@@ -250,7 +266,14 @@ pub fn request_merge(workdir: &Path, card_id: &str) -> Result<String, String> {
     let value = merge_query(workdir, "merge_request", json!({ "card_id": card_id }))?;
     match value.get("status").and_then(Value::as_str) {
         Some("queued") => match value.get("position").and_then(Value::as_u64) {
-            Some(position) => Ok(format!("已加入合并队列，当前排第 {position} 位")),
+            // 线上 `position` 是「前面还有几张」（0 = 队首），不是 1-based 名次；
+            // 展示给人看要加一。别把它改回 1-based，那会让队首显示「第 0 位」。
+            Some(position) => {
+                let rank = usize::try_from(position)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1);
+                Ok(format!("已加入合并队列，当前排第 {rank} 位"))
+            }
             None => Ok("已加入合并队列".to_string()),
         },
         Some("denied") => {
@@ -935,7 +958,10 @@ mod tests {
 
         set_project_switch(workdir, false).expect("switch online");
         let queued = request_merge(workdir, "card-1").expect("merge request");
-        assert!(queued.contains('2'), "position should surface: {queued}");
+        assert!(
+            queued.contains("第 3 位"),
+            "wire position 2 (two cards ahead) must display as 第 3 位: {queued}"
+        );
         cancel_merge(workdir, "card-1").expect("merge cancel");
         recover_merge(workdir, "card-1", "act-1", Some("done")).expect("merge recover");
 
@@ -961,5 +987,59 @@ mod tests {
             requests[3]["params"],
             json!({"card_id": "card-1", "action_id": "act-1", "target_state": "done"})
         );
+    }
+
+    /// 队首必须是「第 1 位」，不是线上 0-based 的「第 0 位」。
+    #[test]
+    fn request_merge_displays_the_queue_head_as_first_position() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+
+        let (_, _) = serve(&state_dir, 1, |method, _| match method {
+            "merge_request" => json!({"status": "queued", "position": 0}),
+            other => panic!("unexpected method: {other}"),
+        });
+
+        let queued = request_merge(workdir, "card-1").expect("merge request");
+        assert!(
+            queued.contains("第 1 位"),
+            "wire position 0 (queue head) must display as 第 1 位: {queued}"
+        );
+        assert!(
+            !queued.contains("第 0 位"),
+            "a 0-based wire value must never reach the user: {queued}"
+        );
+    }
+
+    /// 深项目路径下算不出 socket 时，开关仍要能离线写进项目偏好。
+    ///
+    /// 真实的 `SocketPathError` 需要 `$TMPDIR` 本身深到回退也超长；造它只能靠
+    /// 改进程全局环境变量，在并行测试里不安全，所以在逻辑入口直接注入那个
+    /// `Err`（`set_project_switch_at` 的参数就是为此开的）。被测分支与真实
+    /// 深路径撞上的是同一条 `Err(_)` 臂。
+    #[test]
+    fn set_project_switch_writes_offline_when_socket_path_cannot_resolve() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path();
+        let state_dir = state_dir_for(workdir);
+        let unresolved = Err(yi_agent_kanban_ipc::socket::SocketPathError {
+            path: "/deep/nowhere/superpowers-kanban.sock".to_string(),
+            limit: 103,
+        });
+
+        let message = set_project_switch_at(&state_dir, unresolved, false, "项目看板已关闭")
+            .expect("switch writes offline");
+        assert!(!message.is_empty());
+
+        let prefs = workdir.join(".yi-agent/preferences.json");
+        assert!(
+            prefs.exists(),
+            "the switch must still land in the project preferences file"
+        );
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&prefs).expect("read prefs"))
+                .expect("prefs json");
+        assert_eq!(value["superpowers_kanban"], json!(false));
     }
 }
