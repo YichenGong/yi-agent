@@ -53,7 +53,7 @@ prompt_total_tokens: number, total_input_tokens: number, total_output_tokens: nu
  * 与主会话是两组独立的数：`/usage` 与展开面板要分开呈现，合并会让
  * 「主 Agent 自己花了多少」无从得知。恒为具体数字，没有 subagent 时是 0。
  */
-subagent_input_tokens: number, subagent_output_tokens: number, subagent_cache_read_tokens: number, } } | { "method": "agent/trace/event", "params": { threadId: string, taskId: string, row: AgentTraceRow, } } | { "method": "agent/children/updated", "params": { threadId: string, children: Array<AgentChild>, } } | { "method": "process/updated", "params": { thread_id: string, process_id: string, 
+subagent_input_tokens: number, subagent_output_tokens: number, subagent_cache_read_tokens: number, } } | { "method": "agent/trace/event", "params": { threadId: string, taskId: string, row: AgentTraceRow, } } | { "method": "agent/children/updated", "params": { threadId: string, children: Array<AgentChild>, } } | { "method": "agent/runningCount/updated", "params": { count: number, } } | { "method": "process/updated", "params": { thread_id: string, process_id: string, 
 /**
  * `ProcessStatus` 的 serde 标签：starting / running / ready / exited /
  * killed / failed_to_start。

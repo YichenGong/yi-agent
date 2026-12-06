@@ -69,6 +69,8 @@ pub(crate) async fn handle(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            // 在搬进别处之前先读快照：本臂之后不再持有 `state`。
+            let running_subagents = state.running_subagents;
             tokio::spawn(async move {
                 let reply = tokio::task::spawn_blocking(move || {
                     let payload = build_list_all_response(
@@ -78,7 +80,11 @@ pub(crate) async fn handle(
                         seed_lead,
                         seed_baseline,
                     );
-                    apply_list_etag(payload, if_none_match.as_deref())
+                    apply_list_etag_with_subagents(
+                        payload,
+                        if_none_match.as_deref(),
+                        running_subagents,
+                    )
                 })
                 .await;
                 let body = match reply {
@@ -340,6 +346,27 @@ fn apply_list_etag(
     payload
 }
 
+/// 在 `apply_list_etag` 的基础上附带全局运行中 subagent 数快照。
+///
+/// 委托给 `apply_list_etag` 算摘要并插入 `etag`，**再**追加 `running_subagents`：
+/// 前者对不含该字段的 payload 计算摘要，所以 subagent 数天然不进 ETag（否则每个
+/// subagent 启停都会让全量会话列表缓存失效）。`unchanged` 响应**不带**该字段——
+/// 命中条件请求时沿用客户端已有的值，实时变化另由 `agent/runningCount/updated` 推送。
+fn apply_list_etag_with_subagents(
+    payload: serde_json::Value,
+    if_none_match: Option<&str>,
+    running_subagents: usize,
+) -> serde_json::Value {
+    let mut result = apply_list_etag(payload, if_none_match);
+    if result.get("unchanged").is_some() {
+        return result;
+    }
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("running_subagents".to_string(), json!(running_subagents));
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +451,22 @@ mod tests {
         let res_bad = apply_list_etag(payload, Some("not-an-etag"));
         assert!(res_bad.get("unchanged").is_none());
         assert!(res_bad["groups"].is_array());
+    }
+
+    /// `running_subagents` 是**展示快照**，不进 ETag：否则每个 subagent 启停
+    /// 都会令全量会话列表缓存失效。数字变化不得改变摘要，也不得让 `unchanged`
+    /// 的条件请求落空。
+    #[test]
+    fn attach_running_subagents_does_not_change_etag() {
+        let base = json!({ "groups": [], "pinned": [] });
+        let first = apply_list_etag_with_subagents(base.clone(), None, 0);
+        let second = apply_list_etag_with_subagents(base.clone(), None, 5);
+        assert_eq!(first["etag"], second["etag"]);
+        assert_eq!(first["running_subagents"], 0);
+        assert_eq!(second["running_subagents"], 5);
+
+        let etag = first["etag"].as_str().unwrap();
+        let unchanged = apply_list_etag_with_subagents(base, Some(etag), 9);
+        assert_eq!(unchanged["unchanged"], true);
     }
 }

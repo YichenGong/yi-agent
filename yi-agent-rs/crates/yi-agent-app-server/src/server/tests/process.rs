@@ -1332,6 +1332,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 hub: &hub,
                 client: &client,
                 client_scope: Scope::Admin,
+                running_subagents: 0,
                 live_side_parents: None,
                 live_sessions: None,
                 cfg: &cfg,
