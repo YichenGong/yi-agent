@@ -10,6 +10,7 @@ pub enum RuntimeTab {
     BashTasks,
     Processes,
     Agents,
+    Kanban,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +42,8 @@ impl RuntimeTab {
         match self {
             Self::BashTasks => Self::Processes,
             Self::Processes => Self::Agents,
-            Self::Agents => Self::BashTasks,
+            Self::Agents => Self::Kanban,
+            Self::Kanban => Self::BashTasks,
         }
     }
 }
@@ -583,5 +585,13 @@ mod tests {
 
         assert!(!popup.scroll_locked);
         assert_eq!(popup.scroll, max_scroll.saturating_sub(1));
+    }
+
+    #[test]
+    fn runtime_tabs_cycle_through_kanban_back_to_bash_tasks() {
+        assert_eq!(RuntimeTab::BashTasks.next(), RuntimeTab::Processes);
+        assert_eq!(RuntimeTab::Processes.next(), RuntimeTab::Agents);
+        assert_eq!(RuntimeTab::Agents.next(), RuntimeTab::Kanban);
+        assert_eq!(RuntimeTab::Kanban.next(), RuntimeTab::BashTasks);
     }
 }

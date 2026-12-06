@@ -25,6 +25,8 @@ use super::cell::HistoryCell;
 use super::cost::CostTracker;
 use super::history::{HistoryState, HistoryView, ViewportAnchor};
 use super::input::{InputAction, InputLine};
+use super::kanban_client::KanbanBoardSnapshot;
+use super::kanban_popup::{KanbanAction, KanbanKeyResult, KanbanPopup, render_kanban_popup_with};
 use super::process_popup::{
     ConfirmProcessKill as ConfirmProcessKillPopup, ProcessDetailPopup, ProcessListPopup,
     ProcessPopup, RuntimeTab,
@@ -1540,6 +1542,301 @@ fn handle_wizard_action(
     }
 }
 
+/// 看板异步结果：事件循环从不直接做 socket/文件 I/O，而是把它丢进
+/// `spawn_blocking`，结果从这条通道回到下一帧。
+#[derive(Debug)]
+enum KanbanAsyncEvent {
+    /// 一次 `fetch_board` 的结果。`generation` 是发起它时的弹窗代号。
+    Snapshot {
+        generation: u64,
+        snapshot: KanbanBoardSnapshot,
+        /// 这次刷新是否紧跟在一次写操作之后。写操作的结果/错误先以
+        /// [`Self::ActionResult`] 写入底栏，随后同一后台任务送回刷新后的快照。
+        /// 这种「收尾快照」必须保留底栏反馈，否则用户永远看不到自己的操作结果。
+        after_action: bool,
+    },
+    /// 一次写操作（开关 / 合并 / 取消 / 恢复）的结果，或失败原因。
+    ActionResult {
+        generation: u64,
+        result: Result<String, String>,
+        /// 是否不会再有后续快照。后台任务 panic 的兜底事件是唯一的 `true`
+        /// 情况——它没有后续 `Snapshot`，必须自己解除在途标志，否则 3 秒
+        /// 轮询会永久停摆。
+        terminal: bool,
+    },
+}
+
+impl KanbanAsyncEvent {
+    fn generation(&self) -> u64 {
+        match self {
+            KanbanAsyncEvent::Snapshot { generation, .. }
+            | KanbanAsyncEvent::ActionResult { generation, .. } => *generation,
+        }
+    }
+
+    /// 这条事件被采纳后是否解除 `poll_in_flight`。
+    ///
+    /// 一次写操作会依次产生 `ActionResult` 与收尾 `Snapshot`，真正结束的是
+    /// 后者；若在 `ActionResult` 就解锁，收尾的 `fetch_board` 还在跑，
+    /// 定时轮询会叠加出第二个请求。
+    fn clears_poll_guard(&self) -> bool {
+        match self {
+            KanbanAsyncEvent::Snapshot { .. } => true,
+            KanbanAsyncEvent::ActionResult { terminal, .. } => *terminal,
+        }
+    }
+}
+
+/// 看板弹窗之外的循环状态：代号、上次轮询时刻、在途请求标志、结果通道。
+///
+/// 代号（`generation`）是丢弃过期结果的唯一依据：每次打开/关闭/切走看板
+/// 弹窗都会自增，迟到的结果携带旧代号，与当前值不等即被丢弃。这样既不会
+/// 把上一份快照糊到新弹窗上，也不会在弹窗关闭后又被异步结果「复活」。
+struct KanbanLoopState {
+    tx: tokio::sync::mpsc::UnboundedSender<KanbanAsyncEvent>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<KanbanAsyncEvent>,
+    generation: u64,
+    /// 上一次发起定时轮询的时刻。仅在看板弹窗打开时有意义。
+    last_poll: Option<std::time::Instant>,
+    /// 有请求在途时不重复发起，避免积压与重复覆盖。
+    poll_in_flight: bool,
+}
+
+/// 自动轮询间隔。spec §4.4：弹窗停留在看板页时每 3 秒刷新一次。
+const KANBAN_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+impl KanbanLoopState {
+    fn new() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            tx,
+            rx,
+            generation: 0,
+            last_poll: None,
+            poll_in_flight: false,
+        }
+    }
+
+    /// 打开或切到看板弹窗时调用：作废旧代号并重置轮询计时，使下一帧立刻
+    /// 派发一次拉取。
+    fn open(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_poll = None;
+        self.poll_in_flight = false;
+        self.generation
+    }
+
+    /// 弹窗关闭/切走时调用：只作废旧代号，这样在途结果回来时会被丢弃。
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_poll = None;
+        self.poll_in_flight = false;
+    }
+}
+
+/// 把一条看板异步结果应用到当前弹窗。返回 `true` 表示它被采纳。
+///
+/// 丢弃规则（spec §4.4）：代号不符，或此刻根本不是看板弹窗，一律丢弃。
+/// 这是过期结果不 panic、不污染别页的全部保障。
+fn apply_kanban_event(
+    runtime_popup: &mut RuntimePopup,
+    current_generation: u64,
+    event: KanbanAsyncEvent,
+) -> bool {
+    if event.generation() != current_generation {
+        return false;
+    }
+    let RuntimePopup::Kanban(kanban) = runtime_popup else {
+        return false;
+    };
+    match event {
+        KanbanAsyncEvent::Snapshot {
+            snapshot,
+            after_action,
+            ..
+        } => {
+            if after_action {
+                kanban.apply_snapshot_after_action(snapshot);
+            } else {
+                kanban.apply_snapshot(snapshot);
+            }
+        }
+        KanbanAsyncEvent::ActionResult { result, .. } => {
+            kanban.set_loading(false);
+            match result {
+                Ok(message) => kanban.set_status(message),
+                Err(error) => kanban.set_status(error),
+            }
+        }
+    }
+    true
+}
+
+/// 后台任务异常（panic / 取消）时回给主循环的兜底事件。
+///
+/// `spawn_blocking` 的任务 panic 时返回 `JoinError`，而不是结果。若什么都不
+/// 回，`poll_in_flight` 就再没人清，3 秒自动轮询会一直停摆到用户切走标签页。
+/// 所以补一条「操作失败」事件：既能清标志，也把原因显示在底栏。
+fn kanban_task_panic_event(generation: u64) -> KanbanAsyncEvent {
+    KanbanAsyncEvent::ActionResult {
+        generation,
+        result: Err("看板后台任务异常终止，请按 r 重试".to_string()),
+        // 没有后续快照来解标志，必须在这里自己解。
+        terminal: true,
+    }
+}
+
+/// 在 tokio 运行时上派发一次后台看板任务，结果写回通道。
+///
+/// 主循环跑在 `spawn_blocking` 线程上，因此这里不能用 `spawn_blocking(...)`
+/// 直接起任务（那需要 reactor 上下文）；先取 `Handle`，再 `spawn` 一个
+/// async 任务，由它在 reactor 里 `spawn_blocking` 执行同步 I/O。没有运行时
+/// （纯测试路径）时什么都不做——不能因缺少 reactor 而卡死主循环。
+/// Returns `false` when there is no tokio runtime to run it on, so the caller
+/// can clear its in-flight flag instead of waiting forever for a result.
+///
+/// `generation` 只用于任务异常时的兜底事件；正常结果自带代号。
+fn spawn_kanban_task<F>(
+    tx: &tokio::sync::mpsc::UnboundedSender<KanbanAsyncEvent>,
+    generation: u64,
+    job: F,
+) -> bool
+where
+    F: FnOnce() -> KanbanAsyncEvent + Send + 'static,
+{
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let tx = tx.clone();
+    handle.spawn(async move {
+        let event = match tokio::task::spawn_blocking(job).await {
+            Ok(event) => event,
+            Err(_) => kanban_task_panic_event(generation),
+        };
+        let _ = tx.send(event);
+    });
+    true
+}
+
+/// 发起一次后台快照拉取。返回 `false` 表示没有运行时可用（结果不会回来）。
+fn spawn_kanban_fetch(
+    tx: &tokio::sync::mpsc::UnboundedSender<KanbanAsyncEvent>,
+    workdir: std::path::PathBuf,
+    generation: u64,
+) -> bool {
+    spawn_kanban_task(tx, generation, move || KanbanAsyncEvent::Snapshot {
+        generation,
+        snapshot: super::kanban_client::fetch_board(&workdir),
+        after_action: false,
+    })
+}
+
+/// 发起一次后台写操作，并在成功后顺手刷新一次界面。
+/// 返回 `false` 表示没有运行时可用（结果不会回来）。
+fn spawn_kanban_action(
+    tx: &tokio::sync::mpsc::UnboundedSender<KanbanAsyncEvent>,
+    workdir: std::path::PathBuf,
+    generation: u64,
+    action: KanbanAction,
+) -> bool {
+    let tx_for_action = tx.clone();
+    let workdir_for_action = workdir.clone();
+    spawn_kanban_task(tx, generation, move || {
+        let result = dispatch_kanban_action(&action, &workdir_for_action);
+        let _ = tx_for_action.send(KanbanAsyncEvent::ActionResult {
+            generation,
+            result,
+            terminal: false,
+        });
+        // 写操作后立刻刷新：调用方在下一帧看到的就是新状态，而不是要再等
+        // 一次 3 秒轮询。这条快照必须保留底栏反馈（`after_action`），否则
+        // 上面那条 `ActionResult` 会在同一帧被清掉。
+        KanbanAsyncEvent::Snapshot {
+            generation,
+            snapshot: super::kanban_client::fetch_board(&workdir_for_action),
+            after_action: true,
+        }
+    })
+}
+
+/// 在事件循环里派发一条看板写操作（或立即刷新）。
+///
+/// 纯 `Refresh` 只是再拉一次快照，不需要写；其它动作成功后由
+/// [`spawn_kanban_action`] 顺带刷新。在途拉取被标记后，下一帧的快照会解除它。
+fn dispatch_kanban_action_async(
+    state: &mut KanbanLoopState,
+    workdir: &std::path::Path,
+    action: KanbanAction,
+) {
+    // 刷新是幂等的：已有请求在途就直接并进那一次，否则按住 `r` 会派发
+    // 一串各自可能阻塞到 1.5 秒超时的拉取。写操作（开关 / 合并）是用户
+    // 意图，绝不能合并丢弃，所以只有 `Refresh` 走这条捷径。
+    if matches!(action, KanbanAction::Refresh) && state.poll_in_flight {
+        return;
+    }
+    let generation = state.generation;
+    state.last_poll = Some(std::time::Instant::now());
+    state.poll_in_flight = true;
+    let started = if matches!(action, KanbanAction::Refresh) {
+        spawn_kanban_fetch(&state.tx, workdir.to_path_buf(), generation)
+    } else {
+        spawn_kanban_action(&state.tx, workdir.to_path_buf(), generation, action)
+    };
+    if !started {
+        state.poll_in_flight = false;
+    }
+}
+
+/// 每帧维护看板定时轮询：弹窗在 Kanban 页且距上次超过 3 秒时发起一次拉取。
+///
+/// 只在这个位置判定「是否该刷新」，所以进入/离开标签页的代号处理仍然只写在
+/// 一处（`handle_key_intercepts`）。`poll_in_flight` 防止慢 socket 让请求堆积。
+fn poll_kanban_if_due(
+    state: &mut KanbanLoopState,
+    runtime_popup: &RuntimePopup,
+    workdir: &std::path::Path,
+) {
+    if !matches!(runtime_popup, RuntimePopup::Kanban(_)) {
+        return;
+    }
+    if state.poll_in_flight {
+        return;
+    }
+    let due = match state.last_poll {
+        None => true,
+        Some(last) => last.elapsed() >= KANBAN_POLL_INTERVAL,
+    };
+    if !due {
+        return;
+    }
+    state.last_poll = Some(std::time::Instant::now());
+    state.poll_in_flight = true;
+    if !spawn_kanban_fetch(&state.tx, workdir.to_path_buf(), state.generation) {
+        state.poll_in_flight = false;
+    }
+}
+
+/// 执行一条看板写操作。纯同步 I/O，供 [`spawn_kanban_action`] 在后台线程调用。
+fn dispatch_kanban_action(
+    action: &KanbanAction,
+    workdir: &std::path::Path,
+) -> Result<String, String> {
+    use super::kanban_client::{cancel_merge, recover_merge, request_merge, set_project_switch};
+    match action {
+        KanbanAction::Refresh => Ok("已刷新看板".to_string()),
+        KanbanAction::ToggleSwitch { target_enabled } => {
+            set_project_switch(workdir, *target_enabled)
+        }
+        KanbanAction::MergeRequest { card_id } => request_merge(workdir, card_id),
+        KanbanAction::MergeCancel { card_id } => cancel_merge(workdir, card_id),
+        KanbanAction::MergeRecover {
+            card_id,
+            action_id,
+            target_state,
+        } => recover_merge(workdir, card_id, action_id, target_state.as_deref()),
+    }
+}
+
 /// 循环本身的记账：退出标志、待发消息、在跑的任务、进程快照、视口锚点、
 /// 通知状态。
 struct LoopBookkeeping {
@@ -1565,6 +1862,8 @@ struct LoopBookkeeping {
     /// 真正把通知送出去的终端器（方法 / 触发条件 / 终端环境）。
     /// 与 `notifications` 同属「终端通知」这一件事，故与它同组。
     notifier: crate::tui::notify::Notifier,
+    /// 看板弹窗的异步结果通道、代号与轮询计时。
+    kanban: KanbanLoopState,
 }
 
 impl LoopBookkeeping {
@@ -1584,6 +1883,7 @@ impl LoopBookkeeping {
             previous_viewport: None,
             notifications: NotificationState::new(),
             notifier,
+            kanban: KanbanLoopState::new(),
         }
     }
 }
@@ -2111,6 +2411,22 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
             }
         }
 
+        // 看板异步结果：每帧排空。只采纳当前代号、且弹窗仍在 Kanban 页的
+        // 结果；迟到的（弹窗已关/已切走/代号已作废）一律丢弃。
+        while let Ok(event) = loop_bk.kanban.rx.try_recv() {
+            let clears_guard = event.clears_poll_guard();
+            let applied = apply_kanban_event(
+                &mut popup_stack.runtime_popup,
+                loop_bk.kanban.generation,
+                event,
+            );
+            if applied && clears_guard {
+                loop_bk.kanban.poll_in_flight = false;
+            }
+        }
+        // 进入 Kanban 页的第一次拉取与每 3 秒的自动轮询都在这里判定。
+        poll_kanban_if_due(&mut loop_bk.kanban, &popup_stack.runtime_popup, &workdir);
+
         // Poll for events with timeout (33ms → ~30hz refresh)
         match events.poll(Duration::from_millis(33))? {
             Some(event @ (Event::FocusGained | Event::FocusLost)) => {
@@ -2342,6 +2658,19 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                         );
                         reconcile_open_agents(&mut popup_stack);
                     }
+                    KeyOutcome::OpenKanban => {
+                        popup_stack.runtime_popup =
+                            RuntimePopup::Kanban(Box::new(KanbanPopup::new_loading()));
+                        loop_bk.kanban.open();
+                        // 复用定时轮询那条路径：`open()` 已把 `last_poll` 置空，
+                        // 这里立刻判定就会派发第一次拉取。手写一份重复的
+                        // 「置标志 / 记时刻 / 起任务」逻辑只会和它悄悄走散。
+                        poll_kanban_if_due(
+                            &mut loop_bk.kanban,
+                            &popup_stack.runtime_popup,
+                            &workdir,
+                        );
+                    }
                     KeyOutcome::None => {}
                 }
                 // After any key, sync popup state with the (possibly modified) buffer
@@ -2447,6 +2776,7 @@ enum RuntimePopup {
     Bash(BashPopup),
     Processes(ProcessPopup),
     Agents(Box<AgentsPopup>),
+    Kanban(Box<KanbanPopup>),
 }
 
 /// The subagent tab: the child list, the open detail, and the small amount of
@@ -2581,6 +2911,7 @@ impl RuntimePopup {
             }
             Some(RuntimeTab::BashTasks) => Self::Bash(BashPopup::List(ListPopup::new(process_ids))),
             Some(RuntimeTab::Agents) => Self::Agents(Box::new(AgentsPopup::new(children))),
+            Some(RuntimeTab::Kanban) => Self::Kanban(Box::new(KanbanPopup::new_loading())),
             None => Self::None,
         };
     }
@@ -2591,6 +2922,7 @@ impl RuntimePopup {
             Self::Bash(_) => Some(RuntimeTab::BashTasks),
             Self::Processes(_) => Some(RuntimeTab::Processes),
             Self::Agents(_) => Some(RuntimeTab::Agents),
+            Self::Kanban(_) => Some(RuntimeTab::Kanban),
         }
     }
 }
@@ -2717,6 +3049,9 @@ fn render_runtime_popup(
                     area,
                 );
             }
+        }
+        RuntimePopup::Kanban(kanban) => {
+            render_kanban_popup_with(f, kanban, area, theme);
         }
         RuntimePopup::Agents(agents) => {
             f.render_widget(Clear, area);
@@ -2876,8 +3211,21 @@ fn handle_runtime_popup_key_for_test(
     );
 }
 
-/// Route a key to the active runtime popup. Returns `Some(process_id)` when the
-/// user confirms a kill in the managed-processes tab.
+/// `handle_runtime_popup_key` 的另一半输出：弹窗本身不做 I/O，需要事件循环
+/// 代劳的意图由这里向上返回。
+///
+/// 收成结构体而不是再加一个 `Option` 返回值：两个字段共用一次调用，分开返回
+/// 会让调用点误以为只有其中之一可能发生。
+#[derive(Debug, Default)]
+struct RuntimePopupKeyOutcome {
+    /// 用户确认了托管进程 kill：要发给 driver 的进程 id。
+    kill_process: Option<String>,
+    /// 看板弹窗产出的写操作意图，交给事件循环异步执行。
+    kanban_action: Option<KanbanAction>,
+}
+
+/// Route a key to the active runtime popup. Returns the side effects the loop
+/// must carry out (a confirmed process kill and/or a kanban write action).
 #[allow(clippy::too_many_arguments)]
 fn handle_runtime_popup_key(
     key: KeyEvent,
@@ -2889,7 +3237,8 @@ fn handle_runtime_popup_key(
     children: &SubagentListState,
     detail_width: u16,
     detail_height: u16,
-) -> Option<String> {
+) -> RuntimePopupKeyOutcome {
+    let mut outcome = RuntimePopupKeyOutcome::default();
     match runtime_popup {
         RuntimePopup::None => {}
         RuntimePopup::Bash(bash_popup) => {
@@ -2965,7 +3314,8 @@ fn handle_runtime_popup_key(
                 let process_id = ck.process_id.clone();
                 *runtime_popup =
                     RuntimePopup::Processes(ProcessPopup::List(ProcessListPopup::new()));
-                return Some(process_id);
+                outcome.kill_process = Some(process_id);
+                return outcome;
             }
             _ => {}
         },
@@ -2982,17 +3332,28 @@ fn handle_runtime_popup_key(
                     || agents.cancel_preview.is_some()
                     || agents.awaiting_cancel.is_some()
                 {
-                    return None;
+                    return outcome;
                 }
                 switch_runtime_tab(runtime_popup, task_registry, children);
-                return None;
+                return outcome;
             }
             if handle_agents_key(key, agents, children, detail_width, detail_height) {
                 *runtime_popup = RuntimePopup::None;
             }
         }
+        RuntimePopup::Kanban(kanban) => match kanban.handle_key(key) {
+            KanbanKeyResult::Handled => {}
+            KanbanKeyResult::Close => *runtime_popup = RuntimePopup::None,
+            KanbanKeyResult::SwitchTab => {
+                switch_runtime_tab(runtime_popup, task_registry, children);
+            }
+            // 弹窗本身不做 I/O：把意图交还事件循环，由它丢进后台线程。
+            KanbanKeyResult::Action(action) => {
+                outcome.kanban_action = Some(action);
+            }
+        },
     }
-    None
+    outcome
 }
 
 /// Keys for the subagent tab. Returns true when the tab should close.
@@ -4182,6 +4543,8 @@ enum KeyOutcome {
     OpenModelWizard,
     /// `/model`（`Session`）或 `/model set-default` / `set-subagent` 已请求打开选择器。
     OpenModelPicker(ModelPickerKind),
+    /// `/kanban` 无参数：打开运行时弹窗并切到 Kanban 标签页。
+    OpenKanban,
 }
 
 fn starts_with_multi_segment_absolute_path(text: &str) -> bool {
@@ -4624,12 +4987,16 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             RuntimeTab::Agents => RuntimePopup::Agents(Box::new(AgentsPopup::new(
                 popup_stack.subagent_children.clone(),
             ))),
+            // `choose_initial_runtime_tab` never picks Kanban; the arm exists so
+            // the match stays exhaustive when the enum grows.
+            RuntimeTab::Kanban => RuntimePopup::Kanban(Box::new(KanbanPopup::new_loading())),
         };
         return true;
     }
     // Route keys to the runtime popup when active.
     if !popup_stack.runtime_popup.is_none() {
-        let process_to_kill = handle_runtime_popup_key(
+        let was_kanban = matches!(popup_stack.runtime_popup, RuntimePopup::Kanban(_));
+        let key_outcome = handle_runtime_popup_key(
             key,
             &mut popup_stack.runtime_popup,
             &loop_bk.task_registry,
@@ -4640,7 +5007,7 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
             layout.chunks[0].width,
             layout.chunks[0].height,
         );
-        if let Some(process_id) = process_to_kill {
+        if let Some(process_id) = key_outcome.kill_process {
             let _ = tokio::runtime::Handle::current()
                 .block_on(process_manager.kill(yi_agent_tools::ProcessSelector::Id(process_id)));
             refresh_process_snapshots(
@@ -4648,6 +5015,21 @@ fn handle_key_intercepts(key: KeyEvent, ctx: &mut InterceptContext<'_>) -> bool 
                 &mut loop_bk.process_snapshots,
                 &mut loop_bk.process_outputs,
             );
+        }
+        let now_kanban = matches!(popup_stack.runtime_popup, RuntimePopup::Kanban(_));
+        if was_kanban
+            && now_kanban
+            && let Some(action) = key_outcome.kanban_action
+        {
+            dispatch_kanban_action_async(&mut loop_bk.kanban, workdir, action);
+        }
+        // 刚切到 Kanban：作废旧代号、重新计轮询，下一帧 `poll_kanban_if_due`
+        // 会立即发起一次拉取。刚离开（关闭或切到别页）则作废旧代号，
+        // 让在途结果回来时被丢弃，不会糊到别的页上。
+        if !was_kanban && now_kanban {
+            loop_bk.kanban.open();
+        } else if was_kanban && !now_kanban {
+            loop_bk.kanban.invalidate();
         }
         return true;
     }
@@ -6705,6 +7087,68 @@ fn execute_slash_command(
                 Err(msg) => history.push(HistoryCell::Separator { label: Some(msg) }, width),
             }
             KeyOutcome::None
+        }
+        SlashCommand::Kanban => {
+            // `/kanban` 的每个子命令都落在这里。`list` 与 `on/off` 是同步 I/O：
+            // 斜杠命令本就走阻塞路径（同 `/daemon`），同步执行换来确定性的
+            // 历史输出，测试可以直接断言。弹窗里的定时刷新与写操作则另行异步。
+            use crate::tui::slash::{KanbanSlashAction, parse_kanban_args};
+            match parse_kanban_args(args.as_deref().unwrap_or("")) {
+                // 打开弹窗这件事由调用方完成：`execute_slash_command` 只返回意图，
+                // 不持有 `RuntimePopup`。
+                Ok(KanbanSlashAction::OpenPopup) => KeyOutcome::OpenKanban,
+                Ok(KanbanSlashAction::List { show_all }) => {
+                    let snapshot = super::kanban_client::fetch_board(workdir);
+                    let text = crate::tui::slash::render_kanban_list_summary(&snapshot, show_all);
+                    history.push(HistoryCell::Markdown { text }, width);
+                    KeyOutcome::None
+                }
+                Ok(KanbanSlashAction::Switch(enabled)) => {
+                    let label = match super::kanban_client::set_project_switch(workdir, enabled) {
+                        Ok(message) => message,
+                        Err(error) => error,
+                    };
+                    history.push(HistoryCell::Separator { label: Some(label) }, width);
+                    KeyOutcome::None
+                }
+                Ok(KanbanSlashAction::MergeRequest { card_id }) => {
+                    let label = match super::kanban_client::request_merge(workdir, &card_id) {
+                        Ok(message) => message,
+                        Err(error) => error,
+                    };
+                    history.push(HistoryCell::Separator { label: Some(label) }, width);
+                    KeyOutcome::None
+                }
+                Ok(KanbanSlashAction::MergeCancel { card_id }) => {
+                    let label = match super::kanban_client::cancel_merge(workdir, &card_id) {
+                        Ok(message) => message,
+                        Err(error) => error,
+                    };
+                    history.push(HistoryCell::Separator { label: Some(label) }, width);
+                    KeyOutcome::None
+                }
+                Ok(KanbanSlashAction::MergeRecover {
+                    card_id,
+                    action_id,
+                    target_state,
+                }) => {
+                    let label = match super::kanban_client::recover_merge(
+                        workdir,
+                        &card_id,
+                        &action_id,
+                        target_state.as_deref(),
+                    ) {
+                        Ok(message) => message,
+                        Err(error) => error,
+                    };
+                    history.push(HistoryCell::Separator { label: Some(label) }, width);
+                    KeyOutcome::None
+                }
+                Err(usage) => {
+                    history.push(HistoryCell::Separator { label: Some(usage) }, width);
+                    KeyOutcome::None
+                }
+            }
         }
         SlashCommand::Review => {
             let label = match parse_review_args(args.as_deref()) {
@@ -13021,6 +13465,7 @@ mod tests {
             80,
             24,
         )
+        .kill_process
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -13031,7 +13476,571 @@ mod tests {
     fn the_runtime_popup_cycles_bash_processes_and_agents() {
         assert_eq!(RuntimeTab::BashTasks.next(), RuntimeTab::Processes);
         assert_eq!(RuntimeTab::Processes.next(), RuntimeTab::Agents);
-        assert_eq!(RuntimeTab::Agents.next(), RuntimeTab::BashTasks);
+        assert_eq!(RuntimeTab::Agents.next(), RuntimeTab::Kanban);
+        assert_eq!(RuntimeTab::Kanban.next(), RuntimeTab::BashTasks);
+
+        // The cycle must also build the real popup for every tab, including a
+        // genuine `RuntimePopup::Kanban` — not an Agents fallback.
+        let mut popup = RuntimePopup::Bash(BashPopup::List(ListPopup::new(Vec::new())));
+        popup.switch_tab(Vec::new(), SubagentListState::default());
+        assert!(matches!(popup, RuntimePopup::Processes(_)));
+        popup.switch_tab(Vec::new(), SubagentListState::default());
+        assert!(matches!(popup, RuntimePopup::Agents(_)));
+        popup.switch_tab(Vec::new(), SubagentListState::default());
+        assert!(
+            matches!(popup, RuntimePopup::Kanban(_)),
+            "the fourth tab must be a real Kanban popup"
+        );
+        assert_eq!(popup.tab(), Some(RuntimeTab::Kanban));
+        popup.switch_tab(Vec::new(), SubagentListState::default());
+        assert!(
+            matches!(popup, RuntimePopup::Bash(_)),
+            "the cycle must wrap back to Bash"
+        );
+    }
+
+    #[test]
+    fn switching_from_the_agents_tab_builds_the_kanban_tab() {
+        let children = subagent_items();
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(children)));
+
+        popup.switch_tab(Vec::new(), SubagentListState::default());
+
+        assert!(
+            matches!(popup, RuntimePopup::Kanban(_)),
+            "the tab after Agents must be the real kanban popup, not the Agents fallback"
+        );
+        assert_eq!(popup.tab(), Some(RuntimeTab::Kanban));
+    }
+
+    // ---- kanban: /kanban slash dispatch -----------------------------------
+
+    /// A temp project with a real offline `board.json`, matching the layout the
+    /// client expects (`<workdir>/.yi-agent/superpowers-kanban/board.json`).
+    /// Returns the temp dir so the caller can assert on `preferences.json`.
+    fn kanban_offline_project() -> tempfile::TempDir {
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::CardId;
+
+        let project = tempfile::TempDir::new().unwrap();
+        let state_dir = crate::tui::kanban_client::state_dir_for(project.path());
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut board = Board::new();
+        board.enqueue_prequeued(
+            CardId::new("card-q1"),
+            "离线排队卡片".to_string(),
+            None,
+            chrono::Local::now(),
+        );
+        std::fs::write(
+            state_dir.join("board.json"),
+            serde_json::to_string(&board).unwrap(),
+        )
+        .unwrap();
+        project
+    }
+
+    /// Run one `/kanban` invocation through the real dispatch path.
+    fn run_kanban_slash(
+        args: Option<&str>,
+        workdir: &std::path::Path,
+    ) -> (KeyOutcome, HistoryState) {
+        let mut history = HistoryState::new();
+        let mut queued = crate::tui::queued::DeliveredInterjections::new();
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(1);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(1);
+        let outcome = execute_slash_command(
+            SlashCommand::Kanban,
+            args.map(str::to_string),
+            &mut history,
+            80,
+            &CostTracker::default(),
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            workdir,
+            &mut queued,
+            &yi_agent_mcp::McpManager::empty(),
+            &snapshot_for_tests(),
+            "test-model",
+            None,
+            &catalog_for_tests(),
+            None,
+            EffortSource::Unset,
+            None,
+        );
+        (outcome, history)
+    }
+
+    fn markdown_text(history: &HistoryState) -> String {
+        history
+            .cells
+            .iter()
+            .filter_map(|cell| match cell {
+                HistoryCell::Markdown { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn slash_kanban_without_args_opens_kanban_tab() {
+        let project = tempfile::TempDir::new().unwrap();
+
+        let (outcome, _history) = run_kanban_slash(None, project.path());
+
+        assert!(
+            matches!(outcome, KeyOutcome::OpenKanban),
+            "bare /kanban must ask the loop to open the kanban tab, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn slash_kanban_list_renders_offline_summary_in_history() {
+        let project = kanban_offline_project();
+        let prefs = project.path().join(".yi-agent/preferences.json");
+
+        let (outcome, history) = run_kanban_slash(Some("list"), project.path());
+
+        assert_eq!(outcome, KeyOutcome::None);
+        let text = markdown_text(&history);
+        assert!(
+            text.contains("离线排队卡片"),
+            "the card title must appear in the summary: {text}"
+        );
+        assert!(
+            text.contains("只读离线"),
+            "the offline hint must appear in the summary: {text}"
+        );
+        assert!(
+            !prefs.exists(),
+            "/kanban list is read-only and must not create preferences.json"
+        );
+
+        // And on a project with no state dir at all, reading must not create
+        // `<workdir>/.yi-agent/` either: `fetch_board` only reads.
+        let bare = tempfile::TempDir::new().unwrap();
+        let (bare_outcome, bare_history) = run_kanban_slash(Some("list"), bare.path());
+        assert_eq!(bare_outcome, KeyOutcome::None);
+        assert!(
+            !bare.path().join(".yi-agent").exists(),
+            "/kanban list must not create <workdir>/.yi-agent/"
+        );
+        assert!(
+            markdown_text(&bare_history).contains("当前项目暂无看板记录"),
+            "an absent board must report EmptyNoBoard: {}",
+            markdown_text(&bare_history)
+        );
+    }
+
+    #[test]
+    fn slash_kanban_on_off_writes_project_preferences() {
+        let project = tempfile::TempDir::new().unwrap();
+        let prefs = project.path().join(".yi-agent/preferences.json");
+
+        let (off_outcome, off_history) = run_kanban_slash(Some("off"), project.path());
+        assert_eq!(off_outcome, KeyOutcome::None);
+        assert!(
+            separator_labels(&off_history)
+                .iter()
+                .any(|label| label.contains("关闭")),
+            "the off result must be reported: {:?}",
+            separator_labels(&off_history)
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(written["superpowers_kanban"], serde_json::json!(false));
+
+        let (on_outcome, on_history) = run_kanban_slash(Some("on"), project.path());
+        assert_eq!(on_outcome, KeyOutcome::None);
+        assert!(
+            separator_labels(&on_history)
+                .iter()
+                .any(|label| label.contains("开启")),
+            "the on result must be reported: {:?}",
+            separator_labels(&on_history)
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(written["superpowers_kanban"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn kanban_popup_allows_ctrl_q_global_quit() {
+        // Drive the real loop: Ctrl+P opens the popup on Bash, Tab must cycle
+        // all the way to Kanban, then Ctrl+Q must still quit.
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let (_agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(16);
+        let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(16);
+        let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+        let (decision_tx, _decision_rx) =
+            tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
+        let is_running = Arc::new(AtomicBool::new(false));
+        // `poll` pops from the back, so the vec is the delivery order reversed:
+        // Ctrl+P, then three Tabs (Bash -> Processes -> Agents -> Kanban),
+        // then Ctrl+Q while the kanban tab is open.
+        let events = vec![
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)), // -> Kanban
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)), // -> Agents
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)), // -> Processes
+            Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        ];
+        let source = ScriptedEvents {
+            events: Rc::new(RefCell::new(events)),
+        };
+
+        let project = tempfile::TempDir::new().unwrap();
+        let mut title = crate::tui::title::TitleHandle::disabled();
+        run_loop(
+            &mut terminal,
+            &mut agent_rx,
+            &mut HistoryState::new(),
+            &mut InputLine::new(),
+            TuiChannels::from_senders(
+                &input_tx,
+                &interrupt_tx,
+                &kill_tx,
+                &control_tx,
+                &decision_tx,
+            ),
+            &is_running,
+            &source,
+            "test-model",
+            yi_agent_tools::ProcessManager::new(project.path().to_path_buf()),
+            project.path().to_path_buf(),
+            yi_agent_mcp::McpManager::empty(),
+            &snapshot_for_tests(),
+            &catalog_for_tests(),
+            TuiTheme::DARK,
+            &mut title,
+        )
+        .expect("Ctrl+Q must quit cleanly while the kanban tab is open");
+
+        // Non-vacuous proof the popup really was on the Kanban tab: the loop
+        // draws each frame *before* polling, so the last frame drawn is the one
+        // that saw all three Tabs already applied. Read the buffer by display
+        // width so CJK continuation cells do not split the title in half.
+        let buffer = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buffer.area.height {
+            let mut x = 0;
+            while x < buffer.area.width {
+                let symbol = buffer[(x, y)].symbol();
+                rendered.push_str(symbol);
+                x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+            }
+        }
+        assert!(
+            rendered.contains("kanban (Tab 切页"),
+            "the kanban popup must have been on screen when Ctrl+Q quit: {rendered}"
+        );
+    }
+
+    #[test]
+    fn kanban_stale_snapshot_after_close_is_discarded() {
+        // A refresh result that arrives for a generation that was superseded,
+        // or after the popup closed, must be dropped: no panic, no change to
+        // whatever is showing now.
+        let snapshot = crate::tui::kanban_client::fetch_board(std::path::Path::new("/nonexistent"));
+        let mut popup = RuntimePopup::Kanban(Box::new(KanbanPopup::new_loading()));
+
+        // Current generation is 2; deliver a generation-1 snapshot: discarded.
+        let stale = KanbanAsyncEvent::Snapshot {
+            generation: 1,
+            snapshot: snapshot.clone(),
+            after_action: false,
+        };
+        assert!(
+            !apply_kanban_event(&mut popup, 2, stale),
+            "a stale-generation snapshot must be discarded"
+        );
+        // Assert on real popup state, not just the variant: a discarded snapshot
+        // must leave the popup exactly as it was -- still loading, no data.
+        let RuntimePopup::Kanban(kanban) = &popup else {
+            panic!("still on the kanban tab");
+        };
+        assert!(
+            kanban.is_loading(),
+            "a stale snapshot must not clear the loading state"
+        );
+        assert!(
+            kanban.snapshot().is_none(),
+            "a stale snapshot must not land its data"
+        );
+
+        // Close the popup, then deliver a *current-generation* snapshot: the
+        // tab is gone, so it is still discarded and nothing is reopened.
+        let stale = KanbanAsyncEvent::Snapshot {
+            generation: 2,
+            snapshot,
+            after_action: false,
+        };
+        popup = RuntimePopup::None;
+        assert!(
+            !apply_kanban_event(&mut popup, 2, stale),
+            "a snapshot that arrives after close must be discarded"
+        );
+        assert!(
+            popup.is_none(),
+            "a stale result must not reopen a closed popup"
+        );
+
+        // Switched to another tab while a current-generation result is in
+        // flight: it must not paint onto the new tab either.
+        let mut popup = RuntimePopup::Agents(Box::new(AgentsPopup::new(subagent_items())));
+        let current = KanbanAsyncEvent::Snapshot {
+            generation: 2,
+            snapshot: crate::tui::kanban_client::fetch_board(std::path::Path::new("/nonexistent")),
+            after_action: false,
+        };
+        assert!(
+            !apply_kanban_event(&mut popup, 2, current),
+            "a snapshot must be dropped once the popup left the kanban tab"
+        );
+        assert!(
+            matches!(popup, RuntimePopup::Agents(_)),
+            "the agents tab is untouched"
+        );
+    }
+
+    #[test]
+    fn kanban_generation_invalidates_in_flight_results_on_close_and_reopen() {
+        let mut state = KanbanLoopState::new();
+        let opened = state.open();
+        // A result tagged with the open generation would be accepted...
+        assert_eq!(state.generation, opened);
+        // ...but closing the popup supersedes it: that generation is now stale.
+        state.invalidate();
+        assert_ne!(state.generation, opened);
+        // Reopening starts yet another generation, never reusing a stale one.
+        let reopened = state.open();
+        assert_ne!(reopened, opened);
+        assert!(!state.poll_in_flight, "reopen resets the poll guard");
+        assert!(
+            state.last_poll.is_none(),
+            "reopen forces an immediate fetch"
+        );
+    }
+
+    /// 在没有 tokio runtime 时，任何看板动作都必须把 `poll_in_flight` 回滚，
+    /// 否则主循环会一直以为有请求在途，3 秒轮询和手动刷新都不会再发起。
+    #[test]
+    fn kanban_dispatch_clears_the_poll_guard_when_no_runtime_is_available() {
+        // 普通 `#[test]` 跑在没有 reactor 的线程上，`Handle::try_current()`
+        // 必然失败——正是要复现的「无运行时」情形。
+        let dir = tempfile::tempdir().expect("tempdir");
+        for action in [
+            KanbanAction::Refresh,
+            KanbanAction::ToggleSwitch {
+                target_enabled: false,
+            },
+            KanbanAction::MergeRequest {
+                card_id: "card-1".into(),
+            },
+            KanbanAction::MergeCancel {
+                card_id: "card-1".into(),
+            },
+            KanbanAction::MergeRecover {
+                card_id: "card-1".into(),
+                action_id: "act-1".into(),
+                target_state: Some("done".into()),
+            },
+        ] {
+            let mut state = KanbanLoopState::new();
+            dispatch_kanban_action_async(&mut state, dir.path(), action.clone());
+            assert!(
+                !state.poll_in_flight,
+                "{action:?} must roll the guard back when it cannot be spawned"
+            );
+        }
+    }
+
+    /// 已有拉取在途时按住 `r` 不能一次次派发新任务；写操作却必须照常派发，
+    /// 因为丢掉一次开关/合并就是丢掉了用户的操作意图。
+    #[test]
+    fn kanban_refresh_coalesces_but_writes_still_dispatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 十秒前刚轮询过：不变量是「合并掉的 Refresh 连计时都不碰」，
+        // 所以必须从一个确定的旧时刻开始比，而不是从 `None` 开始。
+        let stale = std::time::Instant::now() - Duration::from_secs(10);
+
+        let mut state = KanbanLoopState::new();
+        state.open();
+        state.poll_in_flight = true;
+        state.last_poll = Some(stale);
+        dispatch_kanban_action_async(&mut state, dir.path(), KanbanAction::Refresh);
+        assert!(state.poll_in_flight, "the in-flight guard is untouched");
+        assert_eq!(
+            state.last_poll,
+            Some(stale),
+            "a coalesced refresh must not even restart the poll timer"
+        );
+
+        let mut state = KanbanLoopState::new();
+        state.open();
+        state.poll_in_flight = true;
+        state.last_poll = Some(stale);
+        dispatch_kanban_action_async(
+            &mut state,
+            dir.path(),
+            KanbanAction::ToggleSwitch {
+                target_enabled: true,
+            },
+        );
+        assert_ne!(
+            state.last_poll,
+            Some(stale),
+            "a write is dispatched even with a fetch in flight, so it records a new attempt"
+        );
+    }
+
+    /// `spawn_blocking` 里的任务 panic 时等不到正常结果；兜底事件必须带上
+    /// 正确的代号，否则主循环会当成过期结果丢掉，标志位又回到「永不解除」。
+    #[test]
+    fn kanban_task_panic_surfaces_a_retryable_action_failure() {
+        let event = kanban_task_panic_event(7);
+        assert_eq!(
+            event.generation(),
+            7,
+            "the fallback must carry the generating generation"
+        );
+        let KanbanAsyncEvent::ActionResult { result, .. } = event else {
+            panic!("a panic fallback must be an ActionResult, never a fake snapshot");
+        };
+        let error = result.expect_err("a panic fallback is a failure, not a success");
+        assert!(
+            error.contains('r'),
+            "the message must tell the user how to retry: {error}"
+        );
+    }
+
+    /// 写操作的结果必须在紧随其后的刷新快照之后**仍然可见**。
+    ///
+    /// 这是整个分支唯一一个跨任务的接缝缺陷：`spawn_kanban_action` 先送
+    /// `ActionResult`、再送刷新后的快照，两条事件通常在同一帧被排空。若刷新
+    /// 清掉底栏反馈，用户连一帧都看不到「项目看板已关闭」或
+    /// 「看板服务未运行」。这里按真实顺序喂两条事件，断言反馈还在。
+    #[test]
+    fn action_feedback_survives_the_trailing_refresh() {
+        let mut popup = RuntimePopup::Kanban(Box::new(KanbanPopup::new_loading()));
+
+        let result = KanbanAsyncEvent::ActionResult {
+            generation: 1,
+            result: Err("看板服务未运行，请先启动项目 daemon 后再试".to_string()),
+            terminal: false,
+        };
+        assert!(apply_kanban_event(&mut popup, 1, result));
+
+        let snapshot = KanbanAsyncEvent::Snapshot {
+            generation: 1,
+            snapshot: crate::tui::kanban_client::fetch_board(std::path::Path::new(
+                "/nonexistent-action-feedback",
+            )),
+            after_action: true,
+        };
+        assert!(apply_kanban_event(&mut popup, 1, snapshot));
+
+        let RuntimePopup::Kanban(kanban) = &popup else {
+            panic!("still on the kanban tab");
+        };
+        assert_eq!(
+            kanban.status(),
+            Some("看板服务未运行，请先启动项目 daemon 后再试"),
+            "the write result must survive the refresh snapshot that follows it"
+        );
+        assert!(
+            !kanban.is_loading(),
+            "the trailing snapshot must still land its data"
+        );
+
+        // A plain refresh (r / the 3s poll) does clear the stale feedback.
+        let plain = KanbanAsyncEvent::Snapshot {
+            generation: 1,
+            snapshot: crate::tui::kanban_client::fetch_board(std::path::Path::new(
+                "/nonexistent-action-feedback",
+            )),
+            after_action: false,
+        };
+        assert!(apply_kanban_event(&mut popup, 1, plain));
+        let RuntimePopup::Kanban(kanban) = &popup else {
+            panic!("still on the kanban tab");
+        };
+        assert!(
+            kanban.status().is_none(),
+            "an ordinary refresh must still clear transient feedback"
+        );
+    }
+
+    /// 只有收尾的那条事件才解除在途标志：一次写操作会先回 `ActionResult`、
+    /// 再回刷新快照，若在第一条就解锁，收尾的 `fetch_board` 还在跑，
+    /// 定时轮询会叠加出第二个请求。panic 兜底事件没有后续快照，必须自己解锁。
+    #[test]
+    fn poll_guard_clears_only_on_the_event_that_ends_the_task() {
+        let action_result = KanbanAsyncEvent::ActionResult {
+            generation: 1,
+            result: Ok("已生效".to_string()),
+            terminal: false,
+        };
+        assert!(
+            !action_result.clears_poll_guard(),
+            "a write result is followed by a refresh; the task is not done yet"
+        );
+
+        let panic_fallback = kanban_task_panic_event(1);
+        assert!(
+            panic_fallback.clears_poll_guard(),
+            "nothing follows a panic fallback, so it must release the guard"
+        );
+
+        let snapshot = KanbanAsyncEvent::Snapshot {
+            generation: 1,
+            snapshot: crate::tui::kanban_client::fetch_board(std::path::Path::new("/nonexistent")),
+            after_action: false,
+        };
+        assert!(
+            snapshot.clears_poll_guard(),
+            "a snapshot is the terminal event of both fetches and writes"
+        );
+    }
+
+    /// 端到端复现「后台任务 panic」：真的让 `spawn_blocking` 里的闭包 panic，
+    /// 断言主循环仍会收到一条带当前代号的失败事件。若 `JoinError` 被吞掉，
+    /// 这里会在超时后失败——那正是 3 秒轮询被永久卡死的原因。
+    #[tokio::test]
+    async fn kanban_task_panic_still_delivers_an_event() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<KanbanAsyncEvent>();
+        assert!(
+            spawn_kanban_task(&tx, 42, || -> KanbanAsyncEvent {
+                panic!("simulated background panic");
+            }),
+            "a tokio runtime is present, so the task must be spawned"
+        );
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a panicking job must still produce an event, or the guard wedges")
+            .expect("the sender is still alive");
+        let KanbanAsyncEvent::ActionResult {
+            generation, result, ..
+        } = event
+        else {
+            panic!("expected an ActionResult fallback, got {event:?}");
+        };
+        assert_eq!(
+            generation, 42,
+            "the fallback carries the generating generation"
+        );
+        assert!(
+            result.is_err(),
+            "a panicked job must surface as a failure, not a success"
+        );
     }
 
     #[test]
