@@ -335,38 +335,6 @@ pub(crate) async fn handle(
                     }
                 }
             }
-            if !font_scales.is_empty() {
-                let workdir = state.theme_handle.workdir();
-                for (platform, scale) in &font_scales {
-                    if let Err(error) =
-                        crate::settings_store::save_font_scale(workdir, *platform, Some(*scale))
-                    {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(id, RpcError::internal(error.to_string())),
-                        )
-                        .await?;
-                        return Ok(Flow::Continue);
-                    }
-                }
-            }
-
-            // 界面语言（已在上方校验）：与 font_scale 同一约定——全部校验通过后
-            // 才落盘，读写同一个 preferences.json。
-            if let Some(lang) = requested_language {
-                let workdir = state.theme_handle.workdir();
-                if let Err(error) = crate::settings_store::save_language(workdir, lang) {
-                    write_response(
-                        state.hub,
-                        state.client,
-                        err_response(id, RpcError::internal(error.to_string())),
-                    )
-                    .await?;
-                    return Ok(Flow::Continue);
-                }
-            }
-
             // theme 只在请求里显式带上时才校验/应用：只写 relay_url
             // 的请求不该因为「没有 theme」而被拒绝。先校验再落盘，
             // 免得非法 theme 把一个有效的 relay_url 写了一半。
@@ -457,6 +425,41 @@ pub(crate) async fn handle(
                         }
                     }
                 };
+            // 全部校验（font_scale / language / theme / tag_names）通过后，才按原顺序
+            // 落盘。校验与落盘必须分开：多键请求里任一键非法都返回 -32602，
+            // 此时不允许把同一请求里其它键写一半（部分写盘且不发通知）。
+            if !font_scales.is_empty() {
+                let workdir = state.theme_handle.workdir();
+                for (platform, scale) in &font_scales {
+                    if let Err(error) =
+                        crate::settings_store::save_font_scale(workdir, *platform, Some(*scale))
+                    {
+                        write_response(
+                            state.hub,
+                            state.client,
+                            err_response(id, RpcError::internal(error.to_string())),
+                        )
+                        .await?;
+                        return Ok(Flow::Continue);
+                    }
+                }
+            }
+
+            // 界面语言（已在上方校验）：与 font_scale 同一约定——全部校验通过后
+            // 才落盘，读写同一个 preferences.json。
+            if let Some(lang) = requested_language {
+                let workdir = state.theme_handle.workdir();
+                if let Err(error) = crate::settings_store::save_language(workdir, lang) {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(error.to_string())),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            }
+
             if let Some(updates) = &tag_updates {
                 let workdir = state.theme_handle.workdir();
                 if let Err(error) = crate::settings_store::save_tag_names(workdir, updates) {

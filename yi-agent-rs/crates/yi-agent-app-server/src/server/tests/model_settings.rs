@@ -3266,6 +3266,32 @@ async fn ui_settings_write_rejects_an_unknown_language() {
         crate::settings_store::Theme::Auto,
         "a rejected language must not write half of the request"
     );
+
+    // 反向：language 合法但 theme 非法时，language 同样**不能**先落盘。
+    // 校验必须先于任何持久化，否则多键请求会留下「只写了一半」的磁盘状态。
+    h.send(r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"language":"en","theme":"bogus"}}"#)
+        .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["error"]["code"], serde_json::json!(-32602), "{v}");
+    assert_eq!(
+        crate::settings_store::load_language(dir.path()),
+        crate::settings_store::Language::Auto,
+        "language must not be persisted when a sibling key in the same request is invalid"
+    );
+
+    // 同口径：合法的 font_scale 也不得在 tag_names 非法时先落盘。
+    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/write","params":{"font_scale_desktop":"large","tag_names":{"bad":"x"}}}"#)
+        .await;
+    let v = read_response(&mut h, 5).await;
+    assert_eq!(v["error"]["code"], serde_json::json!(-32602), "{v}");
+    assert_eq!(
+        crate::settings_store::load_font_scale(
+            dir.path(),
+            crate::settings_store::FontScalePlatform::Desktop
+        ),
+        None,
+        "font_scale must not be persisted when tag_names in the same request is invalid"
+    );
     h.shutdown().await;
 }
 
