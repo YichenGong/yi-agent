@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use yi_agent_core::subagent::SubagentRole;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_runtime::models::{
-    ModelCatalog, ModelEntry, ModelProvider, effective_entry_for, load_catalog_from, mask_key,
-    models_path, update_catalog, update_catalog_if,
+    ModelCatalog, ModelEntry, ModelProvider, effective_entry_for, has_overlay_model,
+    load_catalog_from, load_overlay_models_for, mask_key, models_path, try_load_catalog_from,
+    update_catalog, update_catalog_if,
 };
 use yi_agent_runtime::reasoning_probe::ProbeOutcome;
 
@@ -57,9 +58,12 @@ pub fn handle_model_request_at(
         // （它要发网络请求，不能放在这个同步纯函数里）。
         "model/probe" => {
             let name = string_field(params, "name").unwrap_or_default();
-            let catalog = load_catalog_from(path);
-            match catalog.models.iter().find(|m| m.name == name) {
+            let primary = try_load_catalog_from(path).unwrap_or_default();
+            match primary.models.iter().find(|m| m.name == name) {
                 Some(_) => Ok(json!({ "ok": true })),
+                None if has_overlay_model(path, &name) => Err(RpcError::invalid_model(format!(
+                    "model '{name}' is managed externally in magpie.models.json and cannot be probed here"
+                ))),
                 None => Err(RpcError::model_not_found(&name)),
             }
         }
@@ -293,8 +297,11 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
     // any other string overwrites. A brand-new entry with no key is keyless.
     let key_input = key_field(params)?;
     // 读与写必须在同一把锁里：后台探测可能同时在写回能力，分开做会互相覆盖。
-    let default_model = update_catalog(path, |catalog| {
+    let outcome = update_catalog_if(path, |catalog| {
         let existing = catalog.models.iter().position(|m| m.name == name);
+        if existing.is_none() && has_overlay_model(path, &name) {
+            return None;
+        }
         let api_key = match key_input {
             KeyInput::Keep => existing
                 .map(|i| catalog.models[i].api_key.clone())
@@ -354,9 +361,14 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
         if catalog.default_model.is_none() {
             catalog.default_model = Some(name.clone());
         }
-        catalog.default_model.clone()
+        Some(catalog.default_model.clone())
     })
     .map_err(|error| RpcError::internal(error.to_string()))?;
+    let Some(default_model) = outcome else {
+        return Err(RpcError::invalid_model(format!(
+            "model '{name}' is managed externally in magpie.models.json and cannot be edited here"
+        )));
+    };
     Ok(json!({ "ok": true, "default_model": default_model }))
 }
 
@@ -364,8 +376,10 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
 /// 一并清掉，否则会留下悬空引用（解析时静默回退，用户看不见）。
 fn delete(path: &Path, params: &Value) -> Result<Value, RpcError> {
     let name = string_field(params, "name").unwrap_or_default();
-    update_catalog_if(path, |catalog| {
+    let mut managed_externally = false;
+    let outcome = update_catalog_if(path, |catalog| {
         if !catalog.models.iter().any(|m| m.name == name) {
+            managed_externally = has_overlay_model(path, &name);
             return None;
         }
         catalog.models.retain(|m| m.name != name);
@@ -382,8 +396,15 @@ fn delete(path: &Path, params: &Value) -> Result<Value, RpcError> {
             .retain(|_, model| model != &name);
         Some(())
     })
-    .map_err(|error| RpcError::internal(error.to_string()))?
-    .ok_or_else(|| RpcError::model_not_found(&name))?;
+    .map_err(|error| RpcError::internal(error.to_string()))?;
+    if outcome.is_none() {
+        if managed_externally {
+            return Err(RpcError::invalid_model(format!(
+                "model '{name}' is managed externally in magpie.models.json and cannot be deleted here"
+            )));
+        }
+        return Err(RpcError::model_not_found(&name));
+    }
     Ok(json!({ "ok": true }))
 }
 
@@ -426,7 +447,7 @@ fn set_subagent_role(path: &Path, params: &Value) -> Result<Value, RpcError> {
 
     let outcome = update_catalog_if(path, |catalog| {
         if let Some(name) = &requested {
-            if !catalog.models.iter().any(|m| &m.name == name) {
+            if !catalog.models.iter().any(|m| &m.name == name) && !has_overlay_model(path, name) {
                 return None;
             }
             catalog.subagent_role_models.insert(role, name.clone());
@@ -465,7 +486,7 @@ fn set_reference(path: &Path, params: &Value, which: Reference) -> Result<Value,
     let outcome = update_catalog_if(path, |catalog| {
         if let Some(name) = &requested {
             // 存在性也在锁内判：判完到落盘之间不许有别的写者把它删掉。
-            if !catalog.models.iter().any(|m| &m.name == name) {
+            if !catalog.models.iter().any(|m| &m.name == name) && !has_overlay_model(path, name) {
                 return None;
             }
         }
@@ -505,11 +526,14 @@ fn import_env(path: &Path, cfg: &RuntimeConfig) -> Result<Value, RpcError> {
 
     // 加后缀 + 落盘必须原子：否则并发两次导入会挑到同一个名字。
     let name = update_catalog(path, |catalog| {
+        let overlay_models = load_overlay_models_for(path);
         let base = cfg.model.trim().to_string();
         // 重名自动加后缀，静默成功（收边是「零摩擦固化」，不该被重名卡住）。
         let mut name = base.clone();
         let mut n = 2u32;
-        while catalog.models.iter().any(|m| m.name == name) {
+        while catalog.models.iter().any(|m| m.name == name)
+            || overlay_models.iter().any(|m| m.name == name)
+        {
             name = format!("{base}-{n}");
             n += 1;
         }
@@ -2019,5 +2043,132 @@ mod tests {
             "name": "missing",
         });
         assert!(resolve_test_settings(&path, &params).is_err());
+    }
+
+    /// 叠加层 `magpie.models.json` 的条目在 `model/list` 可见，可被设为默认/子代理/角色，
+    /// 但在 `model/upsert` 与 `model/delete` 上受保护，绝不把叠加条目写进 `models.json`。
+    #[test]
+    fn magpie_overlay_entries_are_selectable_and_protected_from_user_mutations() {
+        let (_dir, path) = catalog_path();
+        let overlay_path = yi_agent_runtime::models::magpie_models_path_for(&path).unwrap();
+        call(&path, "model/upsert", entry_json("UserModel")).unwrap();
+        std::fs::write(
+            &overlay_path,
+            r#"{"models":[{"name":"magpie/deepseek/pro","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"deepseek/pro","api_key":"secret-magpie","api_style":"chat"}]}"#,
+        )
+        .unwrap();
+
+        let list = call(&path, "model/list", json!({})).unwrap();
+        let names: Vec<&str> = list["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["UserModel", "magpie/deepseek/pro"]);
+
+        // 设为默认、子代理、角色均应成功。
+        call(
+            &path,
+            "model/setDefault",
+            json!({ "name": "magpie/deepseek/pro" }),
+        )
+        .unwrap();
+        call(
+            &path,
+            "model/setSubagent",
+            json!({ "name": "magpie/deepseek/pro" }),
+        )
+        .unwrap();
+        call(
+            &path,
+            "model/setSubagentRole",
+            json!({ "role": "explore", "name": "magpie/deepseek/pro" }),
+        )
+        .unwrap();
+
+        // `models.json` 中绝不能混入叠加条目。
+        let primary = yi_agent_runtime::models::try_load_catalog_from(&path).unwrap();
+        assert_eq!(primary.models.len(), 1);
+        assert_eq!(primary.models[0].name, "UserModel");
+        assert_eq!(
+            primary.default_model.as_deref(),
+            Some("magpie/deepseek/pro")
+        );
+
+        // 不能通过 upsert / delete / probe 改删或探测只读叠加条目。
+        let edit_err = call(&path, "model/upsert", entry_json("magpie/deepseek/pro")).unwrap_err();
+        assert!(
+            edit_err.message.contains("magpie.models.json"),
+            "unexpected upsert error: {}",
+            edit_err.message
+        );
+        let delete_err = call(
+            &path,
+            "model/delete",
+            json!({ "name": "magpie/deepseek/pro" }),
+        )
+        .unwrap_err();
+        assert!(
+            delete_err.message.contains("magpie.models.json"),
+            "unexpected delete error: {}",
+            delete_err.message
+        );
+        let probe_err = call(
+            &path,
+            "model/probe",
+            json!({ "name": "magpie/deepseek/pro" }),
+        )
+        .unwrap_err();
+        assert!(
+            probe_err.message.contains("magpie.models.json"),
+            "unexpected probe error: {}",
+            probe_err.message
+        );
+
+        // 在连接着 Magpie 叠加层时，新增/编辑用户自己的模型不受影响。
+        call(&path, "model/upsert", entry_json("UserAddedWhileConnected")).unwrap();
+        let primary_after = yi_agent_runtime::models::try_load_catalog_from(&path).unwrap();
+        let primary_names: Vec<&str> = primary_after
+            .models
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(primary_names, vec!["UserModel", "UserAddedWhileConnected"]);
+
+        // 若主清单与叠加层同名（用户条目优先），允许编辑和删除用户那份，不误伤叠加层。
+        std::fs::write(
+            &overlay_path,
+            r#"{"models":[{"name":"magpie/deepseek/pro","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"deepseek/pro","api_key":"secret-magpie","api_style":"chat"},{"name":"UserModel","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"overlay-shadow","api_key":"secret-magpie"}]}"#,
+        )
+        .unwrap();
+        call(&path, "model/upsert", entry_json("UserModel")).unwrap();
+        call(&path, "model/delete", json!({ "name": "UserModel" })).unwrap();
+        let primary_after_delete = yi_agent_runtime::models::try_load_catalog_from(&path).unwrap();
+        assert_eq!(primary_after_delete.models.len(), 1);
+        assert_eq!(
+            primary_after_delete.models[0].name,
+            "UserAddedWhileConnected"
+        );
+    }
+
+    /// `model/importEnv` 自动避让叠加层中的同名条目（加 `-2` 后缀），且不把叠加条目写进 `models.json`。
+    #[test]
+    fn import_env_avoids_magpie_overlay_name_collision() {
+        let (_dir, path) = catalog_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let overlay_path = yi_agent_runtime::models::magpie_models_path_for(&path).unwrap();
+        std::fs::write(
+            &overlay_path,
+            r#"{"models":[{"name":"env-model","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"env-model","api_key":"k-magpie"}]}"#,
+        )
+        .unwrap();
+
+        let result = call(&path, "model/importEnv", json!({})).unwrap();
+        assert_eq!(result["name"], "env-model-2");
+        assert_eq!(result["default_model"], "env-model-2");
+        let primary = yi_agent_runtime::models::try_load_catalog_from(&path).unwrap();
+        assert_eq!(primary.models.len(), 1);
+        assert_eq!(primary.models[0].name, "env-model-2");
     }
 }

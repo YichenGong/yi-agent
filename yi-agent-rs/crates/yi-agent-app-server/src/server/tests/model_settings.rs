@@ -850,6 +850,31 @@ async fn model_probe_on_an_unknown_entry_is_a_structured_error() {
     h.shutdown().await;
 }
 
+/// 探测只读叠加层 `magpie.models.json` 条目立即回 `invalid_model`，不发起后台探测。
+#[tokio::test(flavor = "multi_thread")]
+async fn model_probe_on_a_magpie_overlay_entry_is_rejected_immediately() {
+    let mut h = Harness::new();
+    initialize(&mut h).await;
+    let overlay = h._models_dir.path().join("magpie.models.json");
+    std::fs::write(
+        &overlay,
+        r#"{"models":[{"name":"magpie/deepseek/pro","provider":"openai","api_url":"http://127.0.0.1:3425/v1","model":"deepseek/pro","api_key":"k-magpie"}]}"#,
+    )
+    .unwrap();
+    h.send(r#"{"jsonrpc":"2.0","id":10,"method":"model/probe","params":{"name":"magpie/deepseek/pro"}}"#)
+        .await;
+    let v = read_response(&mut h, 10).await;
+    assert_eq!(v["error"]["data"]["code"], "invalid_model", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("magpie.models.json"),
+        "{v}"
+    );
+    h.shutdown().await;
+}
+
 /// 只改密钥不触发重测：能力与连接字段都未变，重测是纯浪费。
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upsert_that_only_changes_the_key_does_not_reprobe() {
