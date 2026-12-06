@@ -358,7 +358,7 @@ export default function App() {
    * ——那会拿宿主去读一张属于父会话、在旁支进程里根本不存在的图。
    */
   const rejectImageRead = useMemo<ImageReadCall>(
-    () => () => Promise.reject(new Error("旁问不读取父会话的图片")),
+    () => () => Promise.reject(new Error(translate("app.sideImageReadForbidden"))),
     [],
   );
 

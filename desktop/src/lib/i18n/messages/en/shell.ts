@@ -63,6 +63,9 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.filter.images": "Images",
   "app.attachmentProblem": "{name}: {problem}",
   "app.attachmentReadError": "{name}: {error}",
+  "app.attachmentPendingPreview": "Preview available after sending",
+  "app.sideImageReadForbidden": "Side questions never read the parent conversation's images",
+  "app.attachmentImageReadFailed": "Could not read image: {error}",
 
   "app.delete.childrenRunning":
     "This session still has {count} subagents running; deleting it will stop them too.",

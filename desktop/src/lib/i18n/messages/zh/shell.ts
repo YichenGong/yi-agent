@@ -80,6 +80,13 @@ export const zhShell = {
   "app.filter.images": "图片",
   "app.attachmentProblem": "{name}：{problem}",
   "app.attachmentReadError": "{name}：{error}",
+  // —— 待发图片缩略图 ——
+  // 待发图片是 OS 给的绝对路径，`image/read` 以 cwd 为根必然读不回来，这是预期内
+  // 的事实而非错误，所以占位块给一句中性说明，不画红色失败标记。
+  "app.attachmentPendingPreview": "发送后可预览",
+  // 开发期不变式：旁支正文已剥掉媒体引用，任何一次读图请求都说明接缝漏了。
+  "app.sideImageReadForbidden": "旁问不读取父会话的图片",
+  "app.attachmentImageReadFailed": "图片读取失败：{error}",
 
   // —— 删除会话的确认与善后 ——
   "app.delete.childrenRunning": "这个会话还有 {count} 个子代理正在运行，删除会一并终止它们。",

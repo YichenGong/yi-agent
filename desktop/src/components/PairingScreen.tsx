@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, type FormEvent } from "react";
-import { useI18n } from "../lib/i18n";
+import { t as translate, useI18n } from "../lib/i18n";
 import { type PairedDevice, defaultRedeem } from "../pairing";
 import { parsePairUri } from "../lib/pairUri";
 import type { Scope } from "../lib/generated/Scope";
@@ -26,15 +26,17 @@ import {
  */
 
 // 四条文案保留为导出的兼容常量：既有测试 import 它们，与渲染结果（zh-CN 下）逐字比对。
-// 真正渲染走 `useI18n().t(...)`；这里的字面量与 `zh` 字典中的值逐字节相同。
+// 真正渲染走 `useI18n().t(...)`（见 `t` 调用处）。这里刻意**不再写中文字面量**——
+// 取值直接来自字典，既不会与字典漂移，也不会被 `i18nCoverage` 静态守卫误判成
+// 硬编码。语义上它们是「当前活动语言下的取值」，默认语言（zh-CN）下即原中文串。
 /** 服务端用 4401 表示「码不存在 / 已用过 / 已过期」，三者对客户端不可区分。 */
-export const INVALID_CODE_TEXT = "配对码无效或已过期，请在桌面重新生成";
+export const INVALID_CODE_TEXT = translate("pairing.invalidCode");
 /** 其余失败（网络、TLS、中继不可达……）统一说法，不臆断原因。 */
-export const CONNECT_FAILED_TEXT = "无法连接服务器";
+export const CONNECT_FAILED_TEXT = translate("pairing.connectFailed");
 /** 扫码结果不是合法配对载荷时的文案。 */
-export const NOT_A_PAIRING_QR_TEXT = "不是有效的配对二维码";
+export const NOT_A_PAIRING_QR_TEXT = translate("pairing.notPairingQr");
 /** 相机不可用（拒绝 / 无设备）时的文案；表单仍可手输。 */
-export const CAMERA_UNAVAILABLE_TEXT = "无法访问相机，可手输配对码";
+export const CAMERA_UNAVAILABLE_TEXT = translate("pairing.cameraUnavailable");
 
 /**
  * 从 UA 推断机型名，作为设备名的默认值。
