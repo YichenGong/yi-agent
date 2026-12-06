@@ -20,8 +20,19 @@ import { layoutWorkspace } from "../lib/sessionGroups";
 
 import { basename, groupCount, nestLinkedGroups } from "../lib/workspaceGroups";
 import { useSpinPhase } from "../lib/useSpinPhase";
-import { countRunningSessions, runningSessionsLabel } from "../lib/runningSessions";
+import {
+  countRunningSessions,
+  runningIndicatorItems,
+  runningIndicatorSummary,
+} from "../lib/runningSessions";
 import { supportsWaapi } from "../lib/spinPhase";
+import {
+  marqueeRows,
+  nextMarqueeIndex,
+  safeMarqueeIndex,
+  type MarqueePhase,
+} from "../lib/island/marquee";
+import { prefersReducedMotion } from "../lib/prefersReducedMotion";
 import {
   clampSidebarWidth,
   loadSidebarWidth,
@@ -133,19 +144,81 @@ export const StatusBadge = memo(function StatusBadge({
  *
  * 计数为 0 时整个节点不渲染,footer 与改动前逐像素一致。
  */
-function ActiveSessionCount({ count, stale = false }: { count: number; stale?: boolean }) {
+const SIDEBAR_MARQUEE_INTERVAL_MS = 3000;
+const SIDEBAR_MARQUEE_DURATION_MS = 260;
+
+function ActiveSessionCount({
+  count,
+  subagentCount = 0,
+  stale = false,
+}: {
+  count: number;
+  subagentCount?: number;
+  stale?: boolean;
+}) {
+  const items = runningIndicatorItems(count, subagentCount);
+  const summary = runningIndicatorSummary(count, subagentCount);
+  const visible = items.length > 0;
+  const rotating = items.length > 1;
+
   const ref = useRef<HTMLSpanElement>(null);
-  useSpinPhase(ref, count > 0);
-  if (count === 0) return null;
-  const label = runningSessionsLabel(count);
+  useSpinPhase(ref, visible);
+
+  const [index, setIndex] = useState(0);
+  const [phase, setPhase] = useState<MarqueePhase>("idle");
+  const [paused, setPaused] = useState(false);
+
+  // 条数退化为 <= 1 时归零并回到静止态；维持 2 条仅数字变化时不打断当前展示项。
+  useEffect(() => {
+    if (!rotating) {
+      setIndex(0);
+      setPhase("idle");
+    }
+  }, [rotating]);
+
+  // 兜底：transitionend 可能在隐藏/无动画环境中不触发。
+  useEffect(() => {
+    if (phase !== "moving") return;
+    const timer = setTimeout(() => {
+      setIndex((current) => nextMarqueeIndex(current, items.length));
+      setPhase("idle");
+    }, SIDEBAR_MARQUEE_DURATION_MS + 100);
+    return () => clearTimeout(timer);
+  }, [phase, items.length]);
+
+  useEffect(() => {
+    if (!rotating || paused || phase === "moving") return;
+    const timer = setInterval(() => {
+      if (prefersReducedMotion()) {
+        setIndex((current) => nextMarqueeIndex(current, items.length));
+        return;
+      }
+      setPhase("moving");
+    }, SIDEBAR_MARQUEE_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [rotating, paused, phase, items.length]);
+
+  if (!visible) return null;
+
+  const shownIndex = safeMarqueeIndex(index, items.length);
+  const rows = marqueeRows(items, shownIndex, phase === "moving");
+  const reduced = prefersReducedMotion();
   const cssFallback = !supportsWaapi();
+
+  const advance = () => {
+    setIndex((current) => nextMarqueeIndex(current, items.length));
+    setPhase("idle");
+  };
+
   return (
     <span
       role="status"
       aria-live="polite"
-      aria-label={label}
-      title={stale ? `${label}（可能过期）` : label}
-      className={`ml-2 flex min-w-0 items-center gap-1.5 text-xs text-fg-subtle ${
+      aria-label={summary}
+      title={stale ? `${summary}（可能过期）` : summary}
+      onMouseEnter={rotating ? () => setPaused(true) : undefined}
+      onMouseLeave={rotating ? () => setPaused(false) : undefined}
+      className={`ml-2 flex min-w-0 flex-1 items-center gap-1.5 text-xs text-fg-subtle ${
         stale ? "opacity-40" : ""
       }`}
     >
@@ -154,7 +227,34 @@ function ActiveSessionCount({ count, stale = false }: { count: number; stale?: b
         aria-hidden="true"
         className={`shrink-0 rounded-full ${cssFallback ? "animate-spin" : ""} size-3 border-2 border-line-strong border-t-fg`}
       />
-      <span className="truncate">{label}</span>
+      {rotating ? (
+        <span
+          aria-hidden="true"
+          className="relative min-w-0 flex-1 overflow-hidden"
+          style={{ height: "1lh" }}
+        >
+          <span
+            data-sidebar-marquee-track=""
+            className="block"
+            style={{
+              transform: phase === "moving" ? "translateY(-1lh)" : "translateY(0px)",
+              transition:
+                reduced || phase !== "moving"
+                  ? "none"
+                  : `transform ${SIDEBAR_MARQUEE_DURATION_MS}ms ease`,
+            }}
+            onTransitionEnd={phase === "moving" ? advance : undefined}
+          >
+            {rows.map((text, i) => (
+              <span key={`${shownIndex}-${i}`} className="block truncate" style={{ height: "1lh" }}>
+                {text}
+              </span>
+            ))}
+          </span>
+        </span>
+      ) : (
+        <span className="truncate">{items[0]}</span>
+      )}
     </span>
   );
 }
@@ -213,6 +313,7 @@ export function ThreadSidebar({
   onUnlinkFolder,
   isMobile = false,
   statusStale = false,
+  runningSubagents = 0,
   leadAgentEnabled = false,
   revealRequest = null,
   environmentSwitcher = null,
@@ -304,8 +405,9 @@ export function ThreadSidebar({
    * 仅手机端离线时为 true；桌面端恒为 false，渲染逐字节不变。 */
   statusStale?: boolean;
   /**
-   * 全局运行中的 subagent 总数。当前只占位（由 `App` 透传）：
-   * 侧栏指示器的马赛克轮播由后续任务消费，这里先让传参能通过 `tsc`。
+   * 全局运行中的 subagent 总数（由 `App` 从 `thread/listAll` 快照与
+   * `agent/runningCount/updated` 维护）。侧栏指示器把它与主会话数合成两行文案：
+   * 两者都有时每 3 秒向上翻一页。
    */
   runningSubagents?: number;
   /**
@@ -2331,7 +2433,11 @@ export function ThreadSidebar({
             <path d="M6.9 1.3a.7.7 0 0 0-.7.6l-.1.9a5.4 5.4 0 0 0-.9.5l-.9-.3a.7.7 0 0 0-.8.3l-.7 1.2a.7.7 0 0 0 .1.9l.7.6a5.5 5.5 0 0 0 0 1l-.7.6a.7.7 0 0 0-.1.9l.7 1.2a.7.7 0 0 0 .8.3l.9-.3c.3.2.6.4.9.5l.1.9a.7.7 0 0 0 .7.6h1.4a.7.7 0 0 0 .7-.6l.1-.9c.3-.1.6-.3.9-.5l.9.3a.7.7 0 0 0 .8-.3l.7-1.2a.7.7 0 0 0-.1-.9l-.7-.6a5.5 5.5 0 0 0 0-1l.7-.6a.7.7 0 0 0 .1-.9l-.7-1.2a.7.7 0 0 0-.8-.3l-.9.3a5.4 5.4 0 0 0-.9-.5l-.1-.9a.7.7 0 0 0-.7-.6H6.9Zm1.1 8a1.6 1.6 0 1 1 0-3.2 1.6 1.6 0 0 1 0 3.2Z" />
           </svg>
         </button>
-        <ActiveSessionCount count={runningCount} stale={statusStale} />
+        <ActiveSessionCount
+          count={runningCount}
+          subagentCount={runningSubagents}
+          stale={statusStale}
+        />
       </div>
       <div
         role="separator"
