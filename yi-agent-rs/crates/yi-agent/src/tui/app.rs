@@ -6532,9 +6532,10 @@ fn subagent_children_at(socket: &std::path::Path) -> SubagentListState {
         .into_iter()
         .filter(|task| !task.is_root && task.task_id != root.task_id)
         .map(|task| {
-            let terminal = task_state_presentation(&task.state).is_terminal;
+            let presentation = task_state_presentation(&task.state);
+            let terminal = presentation.is_terminal;
             SubagentListItem {
-                active: !task_state_presentation(&task.state).is_terminal,
+                active: !terminal,
                 task_id: task.task_id,
                 objective: task.objective,
                 state: task.state,

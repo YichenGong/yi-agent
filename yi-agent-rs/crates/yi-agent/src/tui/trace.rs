@@ -120,10 +120,14 @@ impl TraceListPopup {
 
     /// Bring the cursor and filter in line with a fresh snapshot.
     ///
-    /// Keeps the selected task selected if it is still visible, otherwise clamps
-    /// to a neighbouring row. When the "only in progress" filter is on and no
-    /// task is active any more, the filter switches itself off: an empty list
-    /// would otherwise read as "no agents" rather than "none running".
+    /// Keeps the selected task selected if it is still visible. When it is not
+    /// — a collapsed parent hid it, or the filter dropped it — the cursor climbs
+    /// to the nearest *visible* ancestor, which is the row that now represents
+    /// it (a collapsed parent stands in for its hidden subtree). Only when no
+    /// ancestor is visible either does it fall back to the first row. When the
+    /// "only in progress" filter is on and no task is active any more, the
+    /// filter switches itself off: an empty list would otherwise read as
+    /// "no agents" rather than "none running".
     pub fn reconcile(&mut self, state: &SubagentListState) {
         if self.active_only && state.active_count() == 0 {
             self.active_only = false;
@@ -134,10 +138,28 @@ impl TraceListPopup {
             self.scroll_top = 0;
             return;
         }
-        match self.selected_task_id.as_deref() {
-            Some(selected) if nodes.iter().any(|node| node.task_id == selected) => {}
-            _ => self.selected_task_id = Some(nodes[0].task_id.clone()),
+        let visible = |id: &str| nodes.iter().any(|node| node.task_id == id);
+        if self.selected_task_id.as_deref().is_some_and(visible) {
+            return;
         }
+        let mut chosen = None;
+        if let Some(mut id) = self.selected_task_id.clone() {
+            // Walk up the parent chain until a still-visible ancestor appears.
+            // `seen` guards against a malformed self/cyclic parent link.
+            let mut seen = HashSet::new();
+            while seen.insert(id.clone()) {
+                let Some(parent) = state.get(&id).and_then(|item| item.parent_task_id.clone())
+                else {
+                    break;
+                };
+                if visible(&parent) {
+                    chosen = Some(parent);
+                    break;
+                }
+                id = parent;
+            }
+        }
+        self.selected_task_id = Some(chosen.unwrap_or_else(|| nodes[0].task_id.clone()));
     }
 
     /// Index of the selected node within `nodes`, clamped into range.
@@ -635,9 +657,10 @@ pub fn render_subagent_list_with(
             Block::default()
                 .borders(Borders::ALL)
                 .title(list_top_title(popup, children, &nodes, area))
-                .title_bottom(Line::raw(
+                .title_bottom(Line::raw(truncate_to_width(
                     "Enter 详情 · Space/←→ 折叠 · f 筛选 · Tab 切页签 · Esc 关闭",
-                )),
+                    inner_width,
+                ))),
         )
 }
 
@@ -797,6 +820,10 @@ fn subagent_sub_row(
             // row color already carry it); `completed_no_changes` still says so.
             if item.state == "completed" {
                 // quiet on success
+            } else if presentation.label == "未知状态" {
+                // A state this build does not know: show the raw value rather
+                // than a generic word, so a newer daemon's state is legible.
+                parts.push(item.state.clone());
             } else {
                 parts.push(presentation.label.to_string());
             }
@@ -808,7 +835,9 @@ fn subagent_sub_row(
     parts.push(short_task_id(&item.task_id).to_string());
 
     let body = parts.join(" · ");
-    let text = truncate_to_width(&format!("{prefix}{body}"), inner_width);
+    // The leading two columns are the subline's indentation, so the text itself
+    // may only use what remains — otherwise it overflows under the right border.
+    let text = truncate_to_width(&format!("{prefix}{body}"), inner_width.saturating_sub(2));
     Line::from(vec![
         Span::raw("  "),
         Span::styled(text, Style::default().fg(theme.fg_faint)),
@@ -1678,6 +1707,23 @@ mod tests {
         )
     }
 
+    /// [`tree_state`] plus a finished sibling *before* `child`, so `child` is no
+    /// longer the first visible row. Tests that must prove a fallback lands on
+    /// the collapsed parent (not simply on row 0) use this.
+    fn tree_state_with_leading_sibling() -> SubagentListState {
+        let mut items = vec![tree_item(
+            "sibling",
+            Some("root"),
+            "completed",
+            Some("leading sibling"),
+            None,
+            None,
+            0,
+        )];
+        items.extend(tree_state().items);
+        SubagentListState::with_root(items, Some("root".into()))
+    }
+
     #[test]
     fn the_subagent_list_moves_within_its_bounds() {
         let state = tree_state();
@@ -1751,11 +1797,20 @@ mod tests {
 
     #[test]
     fn collapsing_parent_hides_grandchildren_and_moves_selection_to_parent() {
-        let state = tree_state();
+        // A leading sibling means `child` is not row 0: a bug that clamped the
+        // fallback to `nodes[0]` would land on `sibling`, not the parent.
+        let state = tree_state_with_leading_sibling();
         let mut popup = TraceListPopup::new();
         popup.reconcile(&state);
-        popup.move_down(&state);
-        popup.move_down(&state);
+        assert_eq!(
+            popup.selected_task_id.as_deref(),
+            Some("sibling"),
+            "reconcile selects the first row"
+        );
+        // Move onto the grandchild whose parent we will collapse.
+        popup.move_down(&state); // child
+        popup.move_down(&state); // g1
+        popup.move_down(&state); // g2
         assert_eq!(
             popup.selected_task_id.as_deref(),
             Some("g2"),
@@ -1767,10 +1822,10 @@ mod tests {
         assert_eq!(
             popup.selected_task_id.as_deref(),
             Some("child"),
-            "the hidden grandchild falls back to its parent"
+            "the hidden grandchild falls back to its collapsed parent, not row 0"
         );
 
-        let text = rendered_list(&popup, &state, 80, 12);
+        let text = rendered_list(&popup, &state, 80, 14);
         assert!(
             !text.contains("firstgrandchild"),
             "a collapsed parent hides its grandchildren: {text}"
