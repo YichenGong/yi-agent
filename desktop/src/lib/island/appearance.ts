@@ -131,9 +131,14 @@ export function reconcileAppearance(onLanguageChange?: (language: Language) => v
   // 语言对账：`storage` 事件在跨 WebView 时可能不派发，浮窗每秒顺带读一次缓存。
   // 只在偏好真的变化时才回调，避免每秒触发一次 React 重渲染。
   const language = readCachedIslandLanguage();
+  // 没有基线（`applyCachedAppearance` 还没跑过）时先只记下当前值，不回调：
+  // 「没观测过」不等于「变了」，否则挂载首帧会白白给回调推一次同值，
+  // 让浮窗 React 树多渲染一帧。浮窗自己已在模块加载时调过
+  // `applyCachedAppearance()`，正常路径下这个分支根本不会走到。
+  const hadBaseline = lastSeenLanguage !== null;
   if (language !== lastSeenLanguage) {
     lastSeenLanguage = language;
-    onLanguageChange?.(language);
+    if (hadBaseline) onLanguageChange?.(language);
   }
 
   // 主题兜底：万一有别的代码把它改成过 light，这里拉回深色。
