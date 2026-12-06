@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SettingsSkillsTab } from "./SettingsSkillsTab";
 import type { SkillsCall } from "../lib/skills";
+import { I18nProvider } from "../lib/i18n";
 
 /** `vi.fn` 推断不出泛型签名，按既有约定一次性断言（同 `skills.test.ts`）。 */
 const seam = (fn: unknown) => fn as unknown as SkillsCall;
@@ -121,5 +122,19 @@ describe("SettingsSkillsTab", () => {
     expect(help).toContain("/home/.yi-agent/skills/.system");
     expect(help).toContain("skill-creator");
     expect(help).toContain("skill-installer");
+  });
+});
+
+describe("SettingsSkillsTab (en)", () => {
+  it("renders scope headings and the add-skill help in English", async () => {
+    const call = vi.fn(async () => LIST);
+    render(
+      <I18nProvider language="en">
+        <SettingsSkillsTab call={seam(call)} projects={[]} />
+      </I18nProvider>,
+    );
+    expect(await screen.findByText("Project")).toBeTruthy();
+    expect(screen.getByText("Built-in")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "How to add a Skill" })).toBeTruthy();
   });
 });

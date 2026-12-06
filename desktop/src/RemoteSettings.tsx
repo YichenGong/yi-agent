@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { getActiveLocale, t as translate, useI18n } from "./lib/i18n";
 
 /**
  * 「远程服务器」设置面板：增删 SSH 服务器、看连接/安装状态、手动连接与切换。
@@ -146,19 +147,19 @@ function draftPayload(draft: RemoteServerDraft): Record<string, unknown> {
 }
 
 /** 状态 → 用户能读懂的一句话。未知状态回落到原文，便于排查新加的值。 */
-function statusLabel(status: string): string {
+function statusLabel(status: string, locale = getActiveLocale()): string {
   switch (status) {
     case "connected":
-      return "已连接";
+      return translate("settings.remoteServer.status.connected", undefined, locale);
     case "connecting":
-      return "连接中";
+      return translate("settings.remoteServer.status.connecting", undefined, locale);
     case "installing":
-      return "安装中";
+      return translate("settings.remoteServer.status.installing", undefined, locale);
     case "disconnected":
-      return "已断开";
+      return translate("settings.remoteServer.status.disconnected", undefined, locale);
     case "error":
       // 宿主也可能把「连接彻底失败」直接报成 `error`（不只是靠 errorCode）。
-      return "连接失败";
+      return translate("settings.remoteServer.status.error", undefined, locale);
     default:
       return status;
   }
@@ -170,16 +171,16 @@ function statusLabel(status: string): string {
  * 首次连接要下载十几 MB（spec §8.2）：没有这句话，用户看到的是一个静止的
  * 「连接中」，会以为卡死。
  */
-function stageLabel(stage: string): string {
+function stageLabel(stage: string, locale = getActiveLocale()): string {
   switch (stage) {
     case "probing":
-      return "正在探测远端平台…";
+      return translate("settings.remoteServer.stage.probing", undefined, locale);
     case "downloading":
-      return "正在下载远端组件…";
+      return translate("settings.remoteServer.stage.downloading", undefined, locale);
     case "uploading":
-      return "正在上传到远端…";
+      return translate("settings.remoteServer.stage.uploading", undefined, locale);
     case "unpacking":
-      return "正在远端安装…";
+      return translate("settings.remoteServer.stage.unpacking", undefined, locale);
     default:
       return stage;
   }
@@ -199,6 +200,7 @@ export function RemoteSettings({
   /** 关闭承载本面板的对话框（「切换到此服务器」之后调用）。 */
   onClose?: () => void;
 }) {
+  const { t } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [servers, setServers] = useState<RemoteServerView[]>([]);
   const [slots, setSlots] = useState<Record<string, RemoteSlotState>>({});
@@ -293,14 +295,14 @@ export function RemoteSettings({
       await run();
       await refresh();
     } catch (e) {
-      setError(`${label}失败：${String(e)}`);
+      setError(t("settings.remoteServer.actionFailed", { action: label, message: String(e) }));
     } finally {
       setBusy(false);
     }
   };
 
   const save = () =>
-    act("保存", async () => {
+    act(t("settings.remoteServer.action.save"), async () => {
       if (!draft) return;
       await invoke("remote_upsert", { server: draftPayload(draft) });
       setDraft(null);
@@ -323,14 +325,14 @@ export function RemoteSettings({
   return (
     <section className="flex flex-col gap-4">
       <header className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">远程服务器</h3>
+        <h3 className="text-sm font-medium">{t("settings.remoteServer.title")}</h3>
         <button
           type="button"
           className="rounded border border-line px-2 py-1 text-xs"
           disabled={busy}
           onClick={() => setDraft(emptyDraft())}
         >
-          新增
+          {t("settings.remoteServer.add")}
         </button>
       </header>
 
@@ -342,7 +344,7 @@ export function RemoteSettings({
 
       {servers.length === 0 ? (
         <p className="text-xs text-fg-subtle">
-          还没有服务器。新增后会用 ssh 在那台机器上跑一个常驻 yi-agent。
+          {t("settings.remoteServer.emptyState")}
         </p>
       ) : (
         <ul className="flex flex-col gap-3">
@@ -364,12 +366,12 @@ export function RemoteSettings({
                 })
               }
               onRemove={() =>
-                act("删除", async () => {
+                act(t("settings.remoteServer.action.remove"), async () => {
                   await invoke("remote_remove", { serverId: server.id });
                 })
               }
               onConnect={() =>
-                act("连接", async () => {
+                act(t("settings.remoteServer.action.connect"), async () => {
                   // fromPath 只在自动安装失败后才有值：路径 3 是兜底，
                   // 不是常规路径（spec §2.4）。连接成功后清掉它，避免下次重连
                   // 仍重复上传。
@@ -381,12 +383,12 @@ export function RemoteSettings({
                 })
               }
               onDisconnect={() =>
-                act("断开", async () => {
+                act(t("settings.remoteServer.action.disconnect"), async () => {
                   await invoke("remote_disconnect", { serverId: server.id });
                 })
               }
               onTrustAndRetry={() =>
-                act("信任主机", async () => {
+                act(t("settings.remoteServer.action.trust"), async () => {
                   await invoke("remote_trust_host", {
                     host: server.host,
                     port: server.port ?? null,
@@ -438,6 +440,7 @@ function ServerRow({
   onTrustAndRetry: () => void;
   onSwitch: () => void;
 }) {
+  const { t } = useI18n();
   const status = slot?.status ?? "disconnected";
   const reason = slot?.reason ?? null;
   const stage = slot?.stage ?? null;
@@ -450,7 +453,9 @@ function ServerRow({
           <p className="truncate text-sm">{server.label || server.id}</p>
           <p className="truncate text-xs text-fg-subtle">
             {target}
-            {server.binary_version ? ` · 版本 ${server.binary_version}` : ""}
+            {server.binary_version
+              ? t("settings.remoteServer.version", { version: server.binary_version })
+              : ""}
           </p>
         </div>
         <StatusPill status={status} />
@@ -470,8 +475,7 @@ function ServerRow({
       {untrustedHostKey ? (
         <div className="mt-2 flex flex-wrap items-center gap-2 rounded border border-amber-400/40 bg-amber-500/10 p-2">
           <p className="min-w-0 flex-1 text-xs text-fg-muted">
-            这台主机的主机密钥尚未被信任。信任后会把它的指纹写入 known_hosts，
-            之后的连接不再询问。
+            {t("settings.remoteServer.trustHint")}
           </p>
           <button
             type="button"
@@ -479,7 +483,7 @@ function ServerRow({
             disabled={busy}
             onClick={onTrustAndRetry}
           >
-            信任主机并重试
+            {t("settings.remoteServer.trustAndRetry")}
           </button>
         </div>
       ) : null}
@@ -497,18 +501,18 @@ function ServerRow({
               if (picked !== null) onPickFrom(picked);
             }}
           >
-            手动上传二进制
+            {t("settings.remoteServer.manualUpload")}
           </button>
           {fromPath !== null ? (
             <>
-              <span className="truncate text-xs text-fg-subtle">将上传 {fromPath}</span>
+              <span className="truncate text-xs text-fg-subtle">{t("settings.remoteServer.willUpload", { path: fromPath })}</span>
               <button
                 type="button"
                 className="rounded border border-line px-2 py-1 text-xs"
                 disabled={busy}
                 onClick={() => onPickFrom(null)}
               >
-                取消
+                {t("settings.remoteServer.cancel")}
               </button>
             </>
           ) : null}
@@ -527,7 +531,7 @@ function ServerRow({
             disabled={busy}
             onClick={onDisconnect}
           >
-            断开
+            {t("settings.remoteServer.disconnect")}
           </button>
         ) : (
           <button
@@ -536,7 +540,7 @@ function ServerRow({
             disabled={busy}
             onClick={onConnect}
           >
-            连接
+            {t("settings.remoteServer.connect")}
           </button>
         )}
         <button
@@ -545,7 +549,7 @@ function ServerRow({
           disabled={busy}
           onClick={onSwitch}
         >
-          切换到此服务器
+          {t("settings.remoteServer.switchTo")}
         </button>
         <button
           type="button"
@@ -553,7 +557,7 @@ function ServerRow({
           disabled={busy}
           onClick={onEdit}
         >
-          编辑
+          {t("settings.remoteServer.edit")}
         </button>
         <button
           type="button"
@@ -561,7 +565,7 @@ function ServerRow({
           disabled={busy}
           onClick={onRemove}
         >
-          删除
+          {t("settings.remoteServer.remove")}
         </button>
       </div>
     </li>
@@ -569,13 +573,14 @@ function ServerRow({
 }
 
 function StatusPill({ status }: { status: string }) {
+  const { locale } = useI18n();
   const tone = status === "connected" ? "emerald" : status === "error" ? "red" : "fg";
   const dot =
     tone === "emerald" ? "bg-emerald-500" : tone === "red" ? "bg-red-500" : "bg-fg-faint";
   return (
     <span className="inline-flex shrink-0 items-center gap-1 rounded bg-surface px-2 py-0.5 text-xs">
       <span aria-hidden="true" className={`inline-block size-2 rounded-full ${dot}`} />
-      {statusLabel(status)}
+      {statusLabel(status, locale)}
     </span>
   );
 }
@@ -593,6 +598,7 @@ function ServerForm({
   onSave: () => void;
   onCancel: () => void;
 }) {
+  const { t } = useI18n();
   const field = (key: keyof RemoteServerDraft) => ({
     value: draft[key],
     onChange: (event: { target: { value: string } }) =>
@@ -608,21 +614,21 @@ function ServerForm({
       }}
     >
       <label className="text-xs">
-        显示名
+        {t("settings.remoteServer.form.label")}
         <input
           className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
           {...field("label")}
         />
       </label>
       <label className="text-xs">
-        ssh 目标（`user@host`，可用 ~/.ssh/config 里的别名）
+        {t("settings.remoteServer.form.host")}
         <input
           className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
           {...field("host")}
         />
       </label>
       <label className="text-xs">
-        端口（留空则用 ssh 默认的 22）
+        {t("settings.remoteServer.form.port")}
         <input
           className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
           inputMode="numeric"
@@ -630,7 +636,7 @@ function ServerForm({
         />
       </label>
       <label className="text-xs">
-        远端二进制版本（留空则与本机对齐）
+        {t("settings.remoteServer.form.binaryVersion")}
         <input
           className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
           {...field("binary_version")}
@@ -642,14 +648,14 @@ function ServerForm({
           className="rounded border border-line px-2 py-1 text-xs"
           disabled={busy}
         >
-          保存
+          {t("settings.remoteServer.action.save")}
         </button>
         <button
           type="button"
           className="rounded border border-line px-2 py-1 text-xs"
           onClick={onCancel}
         >
-          取消
+          {t("settings.remoteServer.cancel")}
         </button>
       </div>
     </form>

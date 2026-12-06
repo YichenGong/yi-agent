@@ -1,4 +1,5 @@
 import { looksMissingV1, type ModelEntryView } from "../lib/models";
+import { useI18n } from "../lib/i18n";
 
 /** 「未设置」哨兵值：空串不可能是合法档位 / 通道，故安全。 */
 export const UNSET = "";
@@ -66,6 +67,7 @@ export function SettingsModelForm({
   onSave,
   onCancel,
 }: SettingsModelFormProps) {
+  const { t } = useI18n();
   const showMissingV1Hint = looksMissingV1(draft.provider, draft.api_url);
   const buttonPad = isMobile ? "px-3.5 py-2 text-sm" : "px-3 py-1.5 text-sm";
 
@@ -77,10 +79,12 @@ export function SettingsModelForm({
           onClick={onCancel}
           className="rounded px-2 py-1 text-xs text-fg-muted hover:bg-raised/60 hover:text-fg"
         >
-          ← 返回
+          {t("settings.models.form.back")}
         </button>
         <h2 className="min-w-0 truncate text-sm font-medium text-fg">
-          {draft.original === null ? "新增模型" : `编辑 ${draft.original}`}
+          {draft.original === null
+            ? t("settings.models.form.title.add")
+            : t("settings.models.form.title.edit", { name: draft.original })}
         </h2>
       </div>
 
@@ -92,10 +96,10 @@ export function SettingsModelForm({
 
       {/* 分组 1：基础信息 */}
       <div className="space-y-3">
-        <h3 className="text-xs font-medium text-fg-muted">基础信息</h3>
+        <h3 className="text-xs font-medium text-fg-muted">{t("settings.models.form.section.basic")}</h3>
         <div className={`grid gap-3 ${isMobile ? "grid-cols-1" : "grid-cols-2"}`}>
           <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
-            名称
+            {t("settings.models.form.name")}
             <input
               value={draft.name}
               onChange={(e) => onPatch({ name: e.target.value })}
@@ -104,7 +108,7 @@ export function SettingsModelForm({
             />
           </label>
           <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
-            模型标识
+            {t("settings.models.form.modelId")}
             <input
               value={draft.model}
               onChange={(e) => onPatch({ model: e.target.value })}
@@ -117,10 +121,10 @@ export function SettingsModelForm({
 
       {/* 分组 2：连接配置 */}
       <div className="space-y-3 border-t border-line pt-4">
-        <h3 className="text-xs font-medium text-fg-muted">连接配置</h3>
+        <h3 className="text-xs font-medium text-fg-muted">{t("settings.models.form.section.connection")}</h3>
         <div className="space-y-3">
           <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
-            API 格式
+            {t("settings.models.form.apiFormat")}
             <select
               value={draft.provider}
               onChange={(e) => onPatch({ provider: e.target.value as ModelDraft["provider"] })}
@@ -134,7 +138,7 @@ export function SettingsModelForm({
 
           <div className="flex flex-col gap-1.5">
             <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
-              API 地址
+              {t("settings.models.form.apiUrl")}
               <input
                 value={draft.api_url}
                 onChange={(e) => onPatch({ api_url: e.target.value })}
@@ -144,7 +148,7 @@ export function SettingsModelForm({
             </label>
             {showMissingV1Hint && (
               <p className="text-xs text-amber-400">
-                OpenAI 兼容接口地址通常以 /v1 结尾，请确认
+                {t("settings.models.missingV1Hint")}
               </p>
             )}
           </div>
@@ -152,13 +156,13 @@ export function SettingsModelForm({
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2 text-xs">
               <label htmlFor="model-form-api-key" className="text-fg-muted">
-                API 密钥
+                {t("settings.models.form.apiKey")}
               </label>
               {draft.original !== null && existingEntry && (
                 <span className="font-mono text-fg-subtle">
                   {existingEntry.has_key
-                    ? `已保存 ${existingEntry.api_key_masked}`
-                    : "当前未设置"}
+                    ? t("settings.models.form.keySaved", { masked: existingEntry.api_key_masked })
+                    : t("settings.models.form.keyNotSet")}
                 </span>
               )}
             </div>
@@ -166,7 +170,11 @@ export function SettingsModelForm({
               id="model-form-api-key"
               type="password"
               value={draft.api_key}
-              placeholder={draft.original === null ? "请输入 API 密钥" : "留空则保留原密钥"}
+              placeholder={
+                draft.original === null
+                  ? t("settings.models.form.keyPlaceholderAdd")
+                  : t("settings.models.form.keyPlaceholderEdit")
+              }
               onChange={(e) => onPatch({ api_key: e.target.value, keyEdited: true })}
               disabled={disabled}
               className={CONTROL_CLASS}
@@ -177,16 +185,16 @@ export function SettingsModelForm({
 
       {/* 分组 3：推理与高级 */}
       <div className="space-y-3 border-t border-line pt-4">
-        <h3 className="text-xs font-medium text-fg-muted">推理与高级</h3>
+        <h3 className="text-xs font-medium text-fg-muted">{t("settings.models.form.section.advanced")}</h3>
         <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
-          推理档位
+          {t("settings.models.form.reasoningEffort")}
           <select
             value={draft.reasoning_effort}
             onChange={(e) => onPatch({ reasoning_effort: e.target.value })}
             disabled={disabled}
             className={`${CONTROL_CLASS} ${isMobile ? "" : "max-w-[14rem]"}`}
           >
-            <option value={UNSET}>未设置</option>
+            <option value={UNSET}>{t("settings.models.form.effortUnset")}</option>
             {effortTiers.map((tier) => (
               <option key={tier} value={tier}>
                 {tier}
@@ -195,7 +203,7 @@ export function SettingsModelForm({
             {draft.reasoning_effort !== UNSET &&
               !effortTiers.includes(draft.reasoning_effort) && (
                 <option value={draft.reasoning_effort}>
-                  {draft.reasoning_effort}（该模型不支持）
+                  {t("settings.models.form.effortUnsupported", { tier: draft.reasoning_effort })}
                 </option>
               )}
           </select>
@@ -208,18 +216,18 @@ export function SettingsModelForm({
             onClick={onToggleAdvanced}
             className="text-xs text-fg-subtle hover:text-fg-muted"
           >
-            {advancedOpen ? "▾" : "▸"} 高级
+            {`${advancedOpen ? "▾" : "▸"} ${t("settings.models.form.advanced")}`}
           </button>
           {advancedOpen && (
             <label className="mt-2 flex flex-col gap-1.5 text-xs text-fg-muted">
-              API 通道
+              {t("settings.models.form.apiStyle")}
               <select
                 value={draft.api_style}
                 onChange={(e) => onPatch({ api_style: e.target.value })}
                 disabled={disabled}
                 className={`${CONTROL_CLASS} ${isMobile ? "" : "max-w-[14rem]"}`}
               >
-                <option value={UNSET}>自动</option>
+                <option value={UNSET}>{t("settings.models.form.apiStyleAuto")}</option>
                 <option value="responses">responses</option>
                 <option value="chat">chat</option>
               </select>
@@ -237,7 +245,9 @@ export function SettingsModelForm({
               : ALERT_ERROR_CLASS
           }
         >
-          {testResult.ok ? "连接成功" : (testResult.reason ?? "连接失败")}
+          {testResult.ok
+            ? t("settings.models.form.testOk")
+            : (testResult.reason ?? t("settings.models.form.testFail"))}
         </p>
       )}
 
@@ -248,7 +258,7 @@ export function SettingsModelForm({
           disabled={testing || disabled}
           className={`rounded-md border border-line-strong text-fg-muted hover:text-fg disabled:opacity-50 ${buttonPad}`}
         >
-          {testing ? "测试中…" : "测试"}
+          {testing ? t("settings.models.form.testing") : t("settings.models.form.test")}
         </button>
         <div className="flex items-center gap-2">
           <button
@@ -256,7 +266,7 @@ export function SettingsModelForm({
             onClick={onCancel}
             className={`rounded-md text-fg-subtle hover:text-fg ${buttonPad}`}
           >
-            取消
+            {t("settings.models.form.cancel")}
           </button>
           <button
             type="button"
@@ -264,7 +274,7 @@ export function SettingsModelForm({
             disabled={busy || disabled}
             className={`rounded-md bg-fg font-medium text-surface hover:opacity-90 disabled:opacity-50 ${buttonPad}`}
           >
-            保存
+            {t("settings.models.form.save")}
           </button>
         </div>
       </div>

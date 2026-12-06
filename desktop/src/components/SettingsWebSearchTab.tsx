@@ -5,13 +5,15 @@ import {
   type Freshness,
   type WebSearchCall,
 } from "../lib/websearch";
+import { useI18n, type TranslateFn } from "../lib/i18n";
 
-const FRESHNESS_CHOICES: Array<{ value: Freshness; label: string }> = [
-  { value: "noLimit", label: "不限时间" },
-  { value: "oneDay", label: "最近一天" },
-  { value: "oneWeek", label: "最近一周" },
-  { value: "oneMonth", label: "最近一月" },
-  { value: "oneYear", label: "最近一年" },
+/** 时效范围 → 字典 key（渲染时按当前 locale 取文案）。 */
+const FRESHNESS_KEYS: ReadonlyArray<{ value: Freshness; key: Parameters<TranslateFn>[0] }> = [
+  { value: "noLimit", key: "settings.webSearch.freshness.noLimit" },
+  { value: "oneDay", key: "settings.webSearch.freshness.oneDay" },
+  { value: "oneWeek", key: "settings.webSearch.freshness.oneWeek" },
+  { value: "oneMonth", key: "settings.webSearch.freshness.oneMonth" },
+  { value: "oneYear", key: "settings.webSearch.freshness.oneYear" },
 ];
 
 /** 上次读/存时的值，用来算出「用户改了哪几项」。 */
@@ -39,6 +41,7 @@ const EMPTY_BASELINE: Baseline = {
  * 明文：服务端只给掩码，空值等于「不改」。
  */
 export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
+  const { t } = useI18n();
   const [enabled, setEnabled] = useState(true);
   const [apiKey, setApiKey] = useState("");
   const [keyMask, setKeyMask] = useState("");
@@ -72,7 +75,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
         freshness: bocha.freshness,
       });
     } catch (e) {
-      setNotice({ ok: false, text: `读取配置失败：${String(e)}` });
+      setNotice({ ok: false, text: t("settings.webSearch.readFailed", { message: String(e) }) });
     } finally {
       setLoading(false);
     }
@@ -96,7 +99,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
     if (Object.keys(enginePatch).length > 0) body.engines = { bocha: enginePatch };
 
     if (Object.keys(body).length === 0) {
-      setNotice({ ok: true, text: "没有需要保存的改动" });
+      setNotice({ ok: true, text: t("settings.webSearch.noChanges") });
       return;
     }
 
@@ -104,10 +107,10 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
     setNotice(null);
     try {
       await call("websearch/set", body);
-      setNotice({ ok: true, text: "已保存" });
+      setNotice({ ok: true, text: t("settings.webSearch.saved") });
       await load();
     } catch (e) {
-      setNotice({ ok: false, text: `保存失败：${String(e)}` });
+      setNotice({ ok: false, text: t("settings.webSearch.saveFailed", { message: String(e) }) });
     } finally {
       setSaving(false);
     }
@@ -122,94 +125,94 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
       const result = parseTestResult(await call("websearch/test", params));
       setNotice({
         ok: result.ok,
-        text: `${result.message}（${result.elapsedMs} ms）`,
+        text: t("settings.webSearch.testDone", { message: result.message, ms: result.elapsedMs }),
       });
     } catch (e) {
-      setNotice({ ok: false, text: `测试失败：${String(e)}` });
+      setNotice({ ok: false, text: t("settings.webSearch.testFailed", { message: String(e) }) });
     } finally {
       setTesting(false);
     }
   };
 
-  if (loading) return <section className="p-5 text-sm text-fg-muted">读取中…</section>;
+  if (loading) return <section className="p-5 text-sm text-fg-muted">{t("settings.webSearch.loading")}</section>;
 
   return (
     <section className="p-5">
       <label className="flex items-center gap-3 text-sm">
         <input
           type="checkbox"
-          aria-label="启用网页搜索"
+          aria-label={t("settings.webSearch.enable")}
           checked={enabled}
           onChange={(e) => setEnabled(e.target.checked)}
         />
-        <span>启用网页搜索</span>
+        <span>{t("settings.webSearch.enable")}</span>
       </label>
 
-      <h3 className="mt-6 text-sm font-medium text-fg">搜索引擎</h3>
+      <h3 className="mt-6 text-sm font-medium text-fg">{t("settings.webSearch.engineTitle")}</h3>
       <div className="mt-3 rounded-md border border-line p-4">
         <div className="flex items-center justify-between">
           <span className="text-sm font-medium text-fg">Bocha</span>
-          <span className="rounded bg-raised px-2 py-0.5 text-xs text-fg-muted">当前引擎</span>
+          <span className="rounded bg-raised px-2 py-0.5 text-xs text-fg-muted">{t("settings.webSearch.currentEngine")}</span>
         </div>
 
         <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-api-key">
-          API Key
+          {t("settings.webSearch.apiKey")}
         </label>
         <input
           id="ws-api-key"
           type="password"
-          aria-label="API Key"
+          aria-label={t("settings.webSearch.apiKey")}
           value={apiKey}
-          placeholder={keyMask || "请输入 API Key"}
+          placeholder={keyMask || t("settings.webSearch.apiKeyPlaceholder")}
           onChange={(e) => setApiKey(e.target.value)}
           className="mt-1 w-full rounded border border-line bg-base px-3 py-1.5 text-sm"
         />
 
         <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-base-url">
-          Base URL
+          {t("settings.webSearch.baseUrl")}
         </label>
         <input
           id="ws-base-url"
-          aria-label="Base URL"
+          aria-label={t("settings.webSearch.baseUrl")}
           value={baseUrl}
           onChange={(e) => setBaseUrl(e.target.value)}
           className="mt-1 w-full rounded border border-line bg-base px-3 py-1.5 text-sm"
         />
 
         <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-count">
-          结果条数
+          {t("settings.webSearch.count")}
         </label>
         <input
           id="ws-count"
           type="number"
           min={1}
           max={50}
-          aria-label="结果条数"
+          aria-label={t("settings.webSearch.count")}
           value={count}
           onChange={(e) => setCount(Number(e.target.value))}
           className="mt-1 w-32 rounded border border-line bg-base px-3 py-1.5 text-sm"
         />
 
         <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-freshness">
-          时效范围
+          {t("settings.webSearch.freshness")}
         </label>
         <select
           id="ws-freshness"
-          aria-label="时效范围"
+          aria-label={t("settings.webSearch.freshness")}
           value={freshness}
           onChange={(e) => setFreshness(e.target.value as Freshness)}
           className="mt-1 w-48 rounded border border-line bg-base px-3 py-1.5 text-sm"
         >
-          {FRESHNESS_CHOICES.map((c) => (
+          {FRESHNESS_KEYS.map((c) => (
             <option key={c.value} value={c.value}>
-              {c.label}
+              {t(c.key)}
             </option>
           ))}
         </select>
 
         {!hasKey && !apiKey.trim() && (
           <p role="alert" className="mt-4 text-xs text-amber-500">
-            未配置 API Key，网页搜索将不可用。
+            {t("settings.webSearch.missingKey")}
           </p>
         )}
       </div>
@@ -221,7 +224,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
           disabled={saving}
           className="rounded bg-accent px-4 py-1.5 text-sm text-white disabled:opacity-50"
         >
-          {saving ? "保存中…" : "保存"}
+          {saving ? t("settings.webSearch.saving") : t("settings.webSearch.save")}
         </button>
         <button
           type="button"
@@ -229,7 +232,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
           disabled={testing}
           className="rounded border border-line px-4 py-1.5 text-sm disabled:opacity-50"
         >
-          {testing ? "测试中…" : "测试连接"}
+          {testing ? t("settings.webSearch.testing") : t("settings.webSearch.test")}
         </button>
       </div>
 

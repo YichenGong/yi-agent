@@ -6,8 +6,12 @@ import {
   GROUP_LABELS,
   GROUP_ORDER,
   SettingsRuntimeTab,
+  fieldDescription,
+  fieldLabel,
+  getGroupLabels,
   labelFor,
 } from "./SettingsRuntimeTab";
+import { I18nProvider } from "../lib/i18n";
 
 afterEach(cleanup);
 
@@ -693,5 +697,57 @@ describe("SettingsRuntimeTab visual polish", () => {
         patch: { "power.prevent_idle_sleep": null },
       });
     });
+  });
+});
+
+describe("runtime settings labels (en)", () => {
+  it("localizes known groups and enums, and falls back to backend strings for unknown keys", () => {
+    const labels = getGroupLabels("en");
+    expect(labels.compact).toBe("Context compaction");
+    expect(labelFor("startup.sandbox", "workspace-write", "en")).toBe("Workspace write");
+
+    // 未知分组 / 枚举值原样返回后端字符串，不造空话。
+    expect(labels.unknown_group).toBeUndefined();
+    expect(labelFor("startup.sandbox", "unknown-value", "en")).toBe("unknown-value");
+  });
+
+  it("renders group headings and buttons in English inside a provider", async () => {
+    const tuiField = field({
+      key: "tui.notification_method",
+      group: "tui",
+      label: "通知协议",
+      type: "select",
+      options: ["auto", "osc9", "bel"],
+      default: "auto",
+      description: "auto 按终端自动选择；osc9 带正文，bel 只响铃",
+      min: null,
+    });
+    render(
+      <I18nProvider language="en">
+        <SettingsRuntimeTab call={callWith([tuiField])} />
+      </I18nProvider>,
+    );
+    expect(await screen.findByText("Terminal notifications")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Save$/ })).toBeTruthy();
+  });
+});
+
+describe("runtime field localization", () => {
+  it("maps known backend keys to localized label/description", () => {
+    const known = field();
+    expect(fieldLabel(known as never, "en")).toBe("Max turns");
+    expect(fieldDescription(known as never, "en")).toBe(
+      "Maximum number of turns the agent may take in one conversation",
+    );
+  });
+
+  it("falls back to the raw backend label/description for unknown keys", () => {
+    const unknown = field({
+      key: "future.brand_new",
+      label: "未来字段",
+      description: "后端新加，前端还不知道",
+    });
+    expect(fieldLabel(unknown as never, "en")).toBe("未来字段");
+    expect(fieldDescription(unknown as never, "en")).toBe("后端新加，前端还不知道");
   });
 });
