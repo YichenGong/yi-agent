@@ -49,6 +49,11 @@ function toCount(value: string): number {
   return trimmed === "" ? Number.NaN : Number(trimmed);
 }
 
+/** 取异常里的可读文案，避免把 `Error: ` 前缀混进中文提示。 */
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 /** 把服务端设置收敛成可编辑表单。 */
 function toDraft(settings: KanbanConcurrencySettings): EditableSettings {
   return {
@@ -100,6 +105,7 @@ export function SettingsKanbanTab({
   const [saved, setSaved] = useState<EditableSettings>(EMPTY_DRAFT);
   const [live, setLive] = useState<LiveLoad>({ effective_limit: 0, running_sessions: 0 });
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -117,20 +123,34 @@ export function SettingsKanbanTab({
     });
   }, []);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      applySettings(await readKanbanSettings(call));
-    } catch (e) {
-      setError(`读取设置失败：${String(e)}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [applySettings, call]);
+  const load = useCallback(
+    async (isCancelled?: () => boolean) => {
+      setLoading(true);
+      setLoadFailed(false);
+      setError(null);
+      try {
+        const settings = await readKanbanSettings(call);
+        if (isCancelled?.()) return;
+        applySettings(settings);
+      } catch (e) {
+        if (isCancelled?.()) return;
+        // 读不到服务端设置时绝不能退化成可编辑的空表单：那会让一次保存把真实
+        // 时段规则整片抹掉。改为阻断表单，只给重新读取。
+        setError(`读取看板并发设置失败：${errText(e)}`);
+        setLoadFailed(true);
+      } finally {
+        if (!isCancelled?.()) setLoading(false);
+      }
+    },
+    [applySettings, call],
+  );
 
   useEffect(() => {
-    void load();
+    let cancelled = false;
+    void load(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [load]);
 
   /** 刷新只更新负载数字；用户还没保存的编辑保持原样。 */
@@ -144,7 +164,7 @@ export function SettingsKanbanTab({
         running_sessions: settings.running_sessions,
       });
     } catch (e) {
-      setError(`刷新负载失败：${String(e)}`);
+      setError(`刷新负载失败：${errText(e)}`);
     } finally {
       setRefreshing(false);
     }
@@ -218,13 +238,32 @@ export function SettingsKanbanTab({
       setToast("已保存");
     } catch (e) {
       // 失败时不动 draft：用户刚填的值必须留在屏幕上。
-      setError(`保存失败：${String(e)}`);
+      setError(`保存失败：${errText(e)}`);
     } finally {
       setSaving(false);
     }
   };
 
   if (loading) return <section className="p-5 text-sm text-fg-muted">读取中…</section>;
+
+  if (loadFailed) {
+    return (
+      <section className="p-5">
+        <div className="rounded-md border border-line bg-panel p-4">
+          <p role="alert" className="text-sm text-fg">
+            {error ?? "读取看板并发设置失败，未加载到服务端设置。"}
+          </p>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className={`mt-3 rounded border border-line-strong px-4 py-1.5 text-sm text-fg ${touch}`}
+          >
+            重新读取
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="p-5">

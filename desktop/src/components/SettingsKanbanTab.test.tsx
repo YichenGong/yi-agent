@@ -84,6 +84,19 @@ describe("SettingsKanbanTab", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "上移时段 2" }));
     expect((screen.getByLabelText("时段 1 并发上限") as HTMLInputElement).value).toBe("5");
+    expect(
+      (screen.getByRole("button", { name: "下移时段 2" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "下移时段 1" }));
+    expect((screen.getByLabelText("时段 1 并发上限") as HTMLInputElement).value).toBe("10");
+    expect((screen.getByLabelText("时段 2 并发上限") as HTMLInputElement).value).toBe("5");
+    expect(
+      (screen.getByRole("button", { name: "下移时段 2" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "上移时段 1" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "删除时段 1" }));
     expect(screen.queryByLabelText("时段 2 并发上限")).toBeNull();
@@ -108,7 +121,8 @@ describe("SettingsKanbanTab", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("权限不足");
+    expect(alert.textContent).toBe("保存失败：权限不足");
+    expect(alert.textContent).not.toContain("Error: ");
     expect(startInput.value).toBe("01:00");
     expect(call).toHaveBeenCalledTimes(2);
   });
@@ -133,5 +147,46 @@ describe("SettingsKanbanTab", () => {
 
     fireEvent.click(screen.getByLabelText("时段 1 全天"));
     expect(startInput.disabled).toBe(true);
+  });
+
+  it("blocks the editable form and offers a retry when the initial read fails", async () => {
+    const call = vi.fn().mockRejectedValueOnce(new Error("daemon 未就绪"));
+
+    render(<SettingsKanbanTab call={call} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("读取看板并发设置失败");
+    expect(alert.textContent).not.toContain("Error: ");
+
+    expect(screen.queryByLabelText("默认并发数")).toBeNull();
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    expect(screen.queryByText("当前生效上限")).toBeNull();
+    expect(screen.getByRole("button", { name: "重新读取" })).toBeTruthy();
+  });
+
+  it("reseeds the form from the server values when retrying after a failed load", async () => {
+    const call = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("daemon 未就绪"))
+      .mockResolvedValueOnce({
+        default_max_tasks: 7,
+        windows: [
+          { days: "Sat,Sun", start: "00:00", end: "24:00", all_day: true, max_tasks: 9 },
+        ],
+        effective_limit: 4,
+        running_sessions: 1,
+      });
+
+    render(<SettingsKanbanTab call={call} />);
+    fireEvent.click(await screen.findByRole("button", { name: "重新读取" }));
+
+    expect(
+      (await screen.findByLabelText("默认并发数") as HTMLInputElement).value,
+    ).toBe("7");
+    expect(screen.getByTestId("kanban-effective-limit").textContent).toBe("4");
+    const save = screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(call).toHaveBeenCalledTimes(2);
   });
 });
