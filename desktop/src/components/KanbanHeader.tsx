@@ -32,6 +32,8 @@ export interface KanbanHeaderProps {
   onlyAttention: boolean;
   onToggleOnlyAttention: () => void;
   onRefresh: () => void;
+  /** 打开「看板」设置页（看板并发上限）。缺省时不渲染入口。 */
+  onOpenSettings?: () => void;
   onOpenGuide?: () => void;
   onClose?: () => void;
 }
@@ -111,6 +113,7 @@ export function KanbanHeader({
   onlyAttention,
   onToggleOnlyAttention,
   onRefresh,
+  onOpenSettings,
   onOpenGuide,
   onClose,
 }: KanbanHeaderProps) {
@@ -239,6 +242,11 @@ export function KanbanHeader({
       >
         <RefreshIcon />
       </button>
+      {onOpenSettings && (
+        <button type="button" onClick={onOpenSettings} className={textButtonClass}>
+          并发设置
+        </button>
+      )}
       {onOpenGuide && (
         <button type="button" onClick={onOpenGuide} className={textButtonClass}>
           使用说明

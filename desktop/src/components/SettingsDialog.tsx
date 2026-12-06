@@ -19,9 +19,11 @@ import { SettingsSkillsTab } from "./SettingsSkillsTab";
 import { SettingsMcpTab } from "./SettingsMcpTab";
 import { SettingsWebSearchTab } from "./SettingsWebSearchTab";
 import { SettingsRuntimeTab } from "./SettingsRuntimeTab";
+import { SettingsKanbanTab } from "./SettingsKanbanTab";
 import type { RuntimeSettingsCall } from "../lib/runtimeSettings";
 import type { McpCall } from "../lib/mcp";
 import type { WebSearchCall } from "../lib/websearch";
+import type { KanbanSettingsCall } from "../lib/kanbanSettings";
 import type { SkillsCall } from "../lib/skills";
 import { SettingsTagsTab } from "./SettingsTagsTab";
 import { SettingsFlagsTab, type FlagsCall } from "./SettingsFlagsTab";
@@ -38,12 +40,16 @@ const TABS = [
   { id: "skills", label: "技能" },
   { id: "mcp", label: "MCP" },
   { id: "websearch", label: "网页搜索" },
+  { id: "kanban", label: "看板" },
   { id: "tags", label: "标签" },
   // 只有 dev 构建可见；过滤在渲染期做（见 `visibleTabs`），常量表保持完整。
   { id: "flags", label: "实验功能" },
 ] as const;
 
-type TabId = (typeof TABS)[number]["id"];
+/** 对外可见的 Tab id：宿主用 `initialTab` 打开指定分类。 */
+export type SettingsTabId = (typeof TABS)[number]["id"];
+
+type TabId = SettingsTabId;
 
 /** Tab 与面板的 id 约定：`aria-controls`/`aria-labelledby` 靠它俩对上。 */
 const tabId = (id: TabId) => `settings-tab-${id}`;
@@ -81,6 +87,8 @@ export function SettingsDialog({
   saveTagName,
   buildKind,
   flagsCall,
+  initialTab,
+  kanbanSettingsCall,
 }: {
   open: boolean;
   /**
@@ -173,6 +181,13 @@ export function SettingsDialog({
   buildKind?: "dev" | "release" | "nogit";
   /** 「实验功能」Tab 的 RPC 接缝（flags/list、flags/set）。 */
   flagsCall?: FlagsCall;
+  /**
+   * 打开时直接落到哪个分类。由宿主传「本次打开要看的页」——看板顶栏的「并发设置」
+   * 用它一步进到「看板」页，而不是让人再找一遍。不在可见表里时忽略（回落到通用）。
+   */
+  initialTab?: SettingsTabId;
+  /** 「看板」Tab 的宿主 RPC 接缝（kanban/settingsRead、kanban/settingsWrite）。 */
+  kanbanSettingsCall?: KanbanSettingsCall;
 }) {
   /**
    * 手机端的两级导航位置。桌面端恒为 `"panel"`（从不渲染分类列表）。
@@ -186,6 +201,9 @@ export function SettingsDialog({
    */
   const visibleTabs = TABS.filter((tab) => {
     if (tab.id === "flags") return buildKind === "dev";
+    // 「看板」页要读写后端设置：没有接缝时藏起来，避免渲染一个点了只会报错的面板
+    // （与 runtime / websearch 同一模式）。
+    if (tab.id === "kanban") return kanbanSettingsCall !== undefined;
     // 「远程访问」是**桌面主机侧**的配置：铸配对码、填侧车要连的中继端点。
     // 手机是已经被配对的那一端——它既铸不出码，也改不了另一台机器的侧车地址，
     // 所以整页不出现（连分类行也不留，免得点进一个空页）。
@@ -214,16 +232,24 @@ export function SettingsDialog({
     if (!open) return;
     // 桌面端恒为 "panel"（从不渲染分类列表）；手机端每次打开都从分类列表起步——
     // 上次停在哪个子页与本次打开无关，留着会让人以为设置只有那一页。
-    setPhonePane(isMobile ? "list" : "panel");
+    const requested =
+      initialTab !== undefined && visibleTabs.some((tab) => tab.id === initialTab)
+        ? initialTab
+        : null;
+    if (requested !== null) setActive(requested);
+    // 指定了分类就直奔它：手机端也直接进子页，而不是先停在分类列表。
+    setPhonePane(isMobile && requested === null ? "list" : "panel");
     restoreRef.current =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
     // 落焦在选中的 Tab 上：键盘用户一进来就在 tablist 里，箭头键随即可用。
-    tabRefs.current[activeAtOpen.current]?.focus();
+    // `initialTab` 的 `setActive` 要到下一帧才生效，这里直接读它，避免焦点停在旧页。
+    tabRefs.current[requested ?? activeAtOpen.current]?.focus();
     // 关闭（open 转 false）或卸载时把焦点还给来处。
     return () => restoreRef.current?.focus();
-  }, [open, isMobile]);
+    // `visibleTabs` 由 props 推导、无独立身份，故依赖表只列输入本身。
+  }, [open, isMobile, initialTab, kanbanSettingsCall]);
   // 手机端进子页后落焦在「返回」：这是该页唯一的导航控件，键盘/读屏用户一进来就能
   // 退回去。桌面端没有返回按钮，该 effect 自然不生效。
   useEffect(() => {
@@ -446,6 +472,8 @@ export function SettingsDialog({
               />
             ) : active === "websearch" && websearchCall ? (
               <SettingsWebSearchTab call={websearchCall} />
+            ) : active === "kanban" && kanbanSettingsCall ? (
+              <SettingsKanbanTab call={kanbanSettingsCall} isMobile={isMobile} />
             ) : active === "tags" ? (
               <SettingsTagsTab
                 tagNames={tagNames ?? DEFAULT_TAG_NAMES}

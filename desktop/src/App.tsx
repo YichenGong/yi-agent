@@ -13,6 +13,7 @@ import { createHeightBook } from "./lib/heightBook";
 import { DEFAULT_LIMITS } from "./lib/transcriptWindow";
 import type { TranscriptWindowApi } from "./hooks/useTranscriptWindow";
 import type { RpcCall } from "./lib/rpcCall";
+import type { KanbanSettingsCall } from "./lib/kanbanSettings";
 import { useDiffState } from "./hooks/useDiffState";
 import { createNotificationRouter } from "./hooks/useNotificationRouter";
 import {
@@ -128,7 +129,10 @@ import {
 } from "./lib/threadPermissionMode";
 import { configReadParams } from "./lib/configRequest";
 import { buildUsageReport } from "./lib/usageCommand";
-import { SettingsDialog } from "./components/SettingsDialog";
+import {
+  SettingsDialog,
+  type SettingsTabId,
+} from "./components/SettingsDialog";
 import { PairingScreen, needsPairing } from "./components/PairingScreen";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { readListCache, DESKTOP_THREAD_LIST_CACHE_KEY } from "./lib/sessionCache";
@@ -586,6 +590,15 @@ export default function App() {
    * 「使用说明」把引导调回来。两者生命周期不同，合在一起就会互相牵连。
    */
   const [kanbanGuideOpen, setKanbanGuideOpen] = useState(false);
+  /**
+   * 本次打开设置时直接落到哪个分类。
+   *
+   * 只有「看板顶栏 → 并发设置」会设它（值恒为 `"kanban"`）；普通「设置」入口
+   * 保持 `undefined`，打开即通用页。关闭时清掉，免得下次打开又跳回看板。
+   */
+  const [settingsInitialTab, setSettingsInitialTab] = useState<
+    SettingsTabId | undefined
+  >(undefined);
   /**
    * 关掉引导，并**顺手记为已读**。
    *
@@ -1235,6 +1248,19 @@ export default function App() {
       if (!c) return Promise.reject(new ConnectionError("disconnected", "not connected"));
       return c.request(method, params);
     }) as RpcCall,
+    [],
+  );
+
+  /**
+   * 「看板」设置页的宿主接缝。与 `kanbanCall` 同理只闭合 `clientRef`、空依赖即
+   * 稳定：否则「看板」Tab 的读取 effect 会随每次渲染重跑。
+   */
+  const kanbanSettingsCall = useCallback<KanbanSettingsCall>(
+    (method, params) => {
+      const client = clientRef.current;
+      if (!client) return Promise.reject(new Error("未连接到服务端"));
+      return client.request(method, params ?? {});
+    },
     [],
   );
 
@@ -5521,6 +5547,11 @@ export default function App() {
                 }}
                 // 「使用说明」是用户主动重看引导的入口，与「首次自动弹出」
                 // 无关：看过一次之后，自动弹窗不会再出现，只能从这里回来。
+                // 「并发设置」：一步进到设置的「看板」页，比让人自己找分类快。
+                onOpenSettings={() => {
+                  setSettingsInitialTab("kanban");
+                  prefs.setSettingsOpen(true);
+                }}
                 onOpenGuide={() => setKanbanGuideOpen(true)}
                 onClose={() => setKanbanProject(null)}
               />
@@ -6141,6 +6172,8 @@ export default function App() {
         // 审批归属与三份列表），交回唯一的 `switchSlot`，并顺手关掉对话框
         // ——用户要的是去那台机器上工作，不是继续看设置。
         onSwitchSlot={(slot) => {
+          // 这也是关闭设置的一条路径：不清掉的话，下次普通打开会莫名落到「看板」页。
+          setSettingsInitialTab(undefined);
           prefs.setSettingsOpen(false);
           void switchSlot(slot);
         }}
@@ -6155,7 +6188,13 @@ export default function App() {
         // 手机上既看不到也拨不动（子组件同样按 isMobile 收成空状态，两处防呆）。
         dynamicIslandEnabled={isMobile ? undefined : islandEnabled === true}
         onToggleDynamicIsland={isMobile ? undefined : onToggleDynamicIsland}
-        onClose={() => prefs.setSettingsOpen(false)}
+        // 看板顶栏来时落到「看板」页；关闭时清掉，下次普通打开仍回通用页。
+        initialTab={settingsInitialTab}
+        kanbanSettingsCall={kanbanSettingsCall}
+        onClose={() => {
+          setSettingsInitialTab(undefined);
+          prefs.setSettingsOpen(false);
+        }}
         // 远程访问 Tab 走**当前 transport**（桌面 stdio = Admin），所以能调
         // pair/create、device/revoke；网络客户端会拿到 -32014，Tab 会提示权限。
         remoteCall={(method, params) =>

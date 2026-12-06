@@ -177,3 +177,78 @@ describe("KanbanHeader", () => {
     ).toBe("true");
   });
 });
+
+describe("KanbanHeader concurrency settings shortcut", () => {
+  it("renders a 并发设置 button that fires onOpenSettings before 使用说明", () => {
+    const onOpenSettings = vi.fn();
+    const onOpenGuide = vi.fn();
+    render(
+      <KanbanHeader
+        project="/Users/dev/my-project"
+        totalCount={1}
+        filteredCount={1}
+        attentionCount={0}
+        isReadyBoard
+        isMobile={false}
+        syncNotice={null}
+        searchQuery=""
+        onSearchQueryChange={vi.fn()}
+        onlyAttention={false}
+        onToggleOnlyAttention={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenSettings={onOpenSettings}
+        onOpenGuide={onOpenGuide}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "并发设置" }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    // 顺序：并发设置在「使用说明」之前。
+    const labels = screen
+      .getAllByRole("button")
+      .map((button) => button.textContent?.trim());
+    expect(labels.indexOf("并发设置")).toBeLessThan(labels.indexOf("使用说明"));
+  });
+
+  it("renders the 并发设置 button even while the board is not ready", () => {
+    render(
+      <KanbanHeader
+        project="/Users/dev/my-project"
+        totalCount={0}
+        filteredCount={0}
+        attentionCount={0}
+        isReadyBoard={false}
+        isMobile={false}
+        syncNotice={null}
+        searchQuery=""
+        onSearchQueryChange={vi.fn()}
+        onlyAttention={false}
+        onToggleOnlyAttention={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "并发设置" })).toBeTruthy();
+  });
+
+  it("does not render 并发设置 without onOpenSettings", () => {
+    render(
+      <KanbanHeader
+        project="/Users/dev/my-project"
+        totalCount={1}
+        filteredCount={1}
+        attentionCount={0}
+        isReadyBoard
+        isMobile={false}
+        syncNotice={null}
+        searchQuery=""
+        onSearchQueryChange={vi.fn()}
+        onlyAttention={false}
+        onToggleOnlyAttention={vi.fn()}
+        onRefresh={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "并发设置" })).toBeNull();
+  });
+});
