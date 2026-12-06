@@ -45,7 +45,7 @@
 - Consumes: Existing `RuntimeCoordinator`, `Daemon`, `RuntimeRepository`, and `TaskRole::SessionContainer` behavior on `main`.
 - Produces: Simplified `RuntimeCoordinator::open(database_path, factory)`, `Daemon::start_with_factory(runtime_dir, database_path, factory)`, and `RuntimeRepository::recover_inflight_tasks(&mut self)` with no `ForegroundActivation`, `RuntimeClients`, `ForegroundCommitGate`, `foreground`, `lifecycle`, or `foreground-test-support` feature.
 
-- [ ] **Step 1: Delete the 7 dead foreground/lifecycle files and `tests/foreground_support/`**
+- [x] **Step 1: Delete the 7 dead foreground/lifecycle files and `tests/foreground_support/`**
 
 ```bash
 rm -f \
@@ -58,7 +58,7 @@ rm -f \
 rm -rf yi-agent-rs/crates/yi-agent-store/tests/foreground_support
 ```
 
-- [ ] **Step 2: Remove `foreground` and `lifecycle` modules from `yi-agent-store/src/lib.rs` and remove `foreground-test-support` feature from manifests**
+- [x] **Step 2: Remove `foreground` and `lifecycle` modules from `yi-agent-store/src/lib.rs` and remove `foreground-test-support` feature from manifests**
 
 In `yi-agent-rs/crates/yi-agent-store/src/lib.rs`, remove `pub mod foreground;` (lines 7–8) and `pub mod lifecycle;` (line 10).
 
@@ -66,7 +66,7 @@ In `yi-agent-rs/crates/yi-agent-store/Cargo.toml`, remove the `[features]` block
 
 In `yi-agent-rs/crates/yi-agent-subagent/Cargo.toml`, change the `[dev-dependencies]` entry for `yi-agent-store` (lines 31–34) to drop `features = ["foreground-test-support"]` (or remove the duplicate dev-dependency if `yi-agent-store = { workspace = true }` is already in `[dependencies]`).
 
-- [ ] **Step 3: Clean `src/repository/mod.rs` and `src/repository/watchdog.rs`**
+- [x] **Step 3: Clean `src/repository/mod.rs` and `src/repository/watchdog.rs`**
 
 In `yi-agent-rs/crates/yi-agent-store/src/repository/mod.rs`:
 - Remove `pub mod foreground;` (line 40).
@@ -82,7 +82,7 @@ In `yi-agent-rs/crates/yi-agent-store/src/repository/watchdog.rs`:
   - Remove the `exclusion` correlated subquery on `foreground_root_state` (lines 625–632) and the `if activation.is_enabled()` branch in `attempt_exclusion` (lines 744–750).
   - Keep `AND tasks.role = 'execution'` (line 636) and `AND task_id NOT IN (SELECT id FROM tasks WHERE role = 'session_container')` (lines 741–743).
 
-- [ ] **Step 4: Clean `src/runtime.rs` and `src/ipc/daemon.rs`**
+- [x] **Step 4: Clean `src/runtime.rs` and `src/ipc/daemon.rs`**
 
 In `yi-agent-rs/crates/yi-agent-store/src/runtime.rs`:
 - Remove `pub(crate) mod foreground;` (line 3) and `use crate::lifecycle::{ExitReason, RootId, RuntimeClients};` (line 43).
@@ -106,7 +106,7 @@ In `yi-agent-rs/crates/yi-agent-store/src/ipc/daemon.rs`:
 - Remove the `#[cfg(any(test, feature = "foreground-test-support"))]` test hook at line 411.
 - Check if any `match` arm in `daemon.rs` handles `RuntimeCoordinatorError::AdmissionClosed` or `StopUnproven` and remove it.
 
-- [ ] **Step 5: Prune managed foreground tests in `tests/runtime_coordinator.rs`, `tests/runtime_ipc.rs`, and `tests/restart_recovery.rs`**
+- [x] **Step 5: Prune managed foreground tests in `tests/runtime_coordinator.rs`, `tests/runtime_ipc.rs`, and `tests/restart_recovery.rs`**
 
 In `yi-agent-rs/crates/yi-agent-store/tests/runtime_coordinator.rs`:
 - Remove the `foreground_root_lifecycle_*` tests and `mod foreground_support;` / `use foreground_support::ForegroundFixture;` (lines ~4982–5610, all 14 `#[cfg(feature = "foreground-test-support")]` blocks and any helper only used by them). Keep all non-foreground coordinator tests intact.
@@ -118,7 +118,7 @@ In `yi-agent-rs/crates/yi-agent-store/tests/restart_recovery.rs`:
 - Remove `use yi_agent_store::foreground::ForegroundActivation;` (line 23).
 - Replace `.recover_inflight_tasks_with_activation(ForegroundActivation::Disabled)` (line 156) with `.recover_inflight_tasks()`.
 
-- [ ] **Step 6: Verify compilation and tests for `yi-agent-store` and `yi-agent-subagent`**
+- [x] **Step 6: Verify compilation and tests for `yi-agent-store` and `yi-agent-subagent`**
 
 Run:
 ```bash
@@ -126,7 +126,7 @@ cd yi-agent-rs && cargo fmt --all && cargo nextest run --all-features -p yi-agen
 ```
 Expected: All remaining tests in `yi-agent-store` and `yi-agent-subagent` pass with zero compiler warnings.
 
-- [ ] **Step 7: Commit Task 1**
+- [x] **Step 7: Commit Task 1**
 
 ```bash
 git add -A yi-agent-rs/crates/yi-agent-store yi-agent-rs/crates/yi-agent-subagent
@@ -174,7 +174,7 @@ git commit -m "refactor(store): remove managed foreground lifecycle and client o
   - `yi-agent-store` integration test `daemon_socket_contract` and example `daemon_socket_contract_probe`
   - Complete removal of `yi-agent-lifecycle` from workspace and CI.
 
-- [ ] **Step 1: Move `scope.rs`, `deadline.rs`, `daemon_socket_contract.rs`, and `daemon_socket_contract_probe.rs` into `yi-agent-store`**
+- [x] **Step 1: Move `scope.rs`, `deadline.rs`, `daemon_socket_contract.rs`, and `daemon_socket_contract_probe.rs` into `yi-agent-store`**
 
 ```bash
 cp yi-agent-rs/crates/yi-agent-lifecycle/src/scope.rs yi-agent-rs/crates/yi-agent-store/src/scope.rs
@@ -190,7 +190,7 @@ Update the moved files:
 - In `yi-agent-rs/crates/yi-agent-store/tests/daemon_socket_contract.rs`: change `use yi_agent_lifecycle::scope;` (line 9) to `use yi_agent_store::scope;`. (`include_str!("../../../contracts/fixtures/daemon-socket.json")` stays identical because `yi-agent-store` is a sibling directory.)
 - In `yi-agent-rs/crates/yi-agent-store/examples/daemon_socket_contract_probe.rs`: change `use yi_agent_lifecycle::scope;` (line 23) to `use yi_agent_store::scope;`.
 
-- [ ] **Step 2: Deduplicate `paths.rs` and `ipc/client.rs` inside `yi-agent-store`**
+- [x] **Step 2: Deduplicate `paths.rs` and `ipc/client.rs` inside `yi-agent-store`**
 
 In `yi-agent-rs/crates/yi-agent-store/src/paths.rs`:
 - Have `instance_home_from` delegate directly to `crate::scope::instance_home_from_env(override_value, home)`.
@@ -204,7 +204,7 @@ In `yi-agent-rs/crates/yi-agent-store/src/ipc/client.rs`:
 In `yi-agent-rs/crates/yi-agent-store/tests/business_status_probe.rs`:
 - Replace `use yi_agent_lifecycle::deadline::Deadline;` (line 16) with `use yi_agent_store::deadline::Deadline;`.
 
-- [ ] **Step 3: Switch all consumer crates from `yi_agent_lifecycle` to `yi_agent_store` and update comments**
+- [x] **Step 3: Switch all consumer crates from `yi_agent_lifecycle` to `yi_agent_store` and update comments**
 
 Update imports and doc comments in:
 - `yi-agent-rs/crates/yi-agent-subagent/src/attach.rs` (lines 106, 110, 1123, 1127, 1135, 1139): `yi_agent_lifecycle::scope::*` → `yi_agent_store::scope::*`, and update doc comment at line 106 (`yi-agent-store`).
@@ -217,7 +217,7 @@ Update imports and doc comments in:
 - `yi-agent-rs/crates/yi-agent/tests/subagent_real_e2e.rs` (line 93): `yi_agent_lifecycle::scope::*` → `yi_agent_store::scope::*`.
 - `yi-agent-rs/crates/yi-agent-kanban-ipc/src/daemon_socket.rs` (line 9): update doc comment from `` `yi-agent-lifecycle::scope` `` to `` `yi-agent-store::scope` ``.
 
-- [ ] **Step 4: Delete `crates/yi-agent-lifecycle/` and remove it from workspace manifests, contracts README, and GitHub CI**
+- [x] **Step 4: Delete `crates/yi-agent-lifecycle/` and remove it from workspace manifests, contracts README, and GitHub CI**
 
 ```bash
 rm -rf yi-agent-rs/crates/yi-agent-lifecycle
@@ -233,7 +233,7 @@ Remove `yi-agent-lifecycle` from:
 - `yi-agent-rs/contracts/README.md`: line 11 (`yi-agent-lifecycle` → `yi-agent-store`).
 - `.github/workflows/ci.yml`: line 137 comment (`-p yi-agent-lifecycle` → `-p yi-agent-store`) and line 145 (remove `-p yi-agent-lifecycle`; `-p yi-agent-store` is already on line 144).
 
-- [ ] **Step 5: Run Cargo check, socket contract tests, and cross-process probe**
+- [x] **Step 5: Run Cargo check, socket contract tests, and cross-process probe**
 
 Run:
 ```bash
@@ -248,7 +248,7 @@ cd yi-agent-rs && cargo fmt --all && \
 ```
 Expected: All contract tests and the cross-process probe pass, and `Cargo.lock` is in sync (if `cargo metadata --locked` reports `Cargo.lock` needs update, run `cargo metadata --format-version 1 >/dev/null` once to refresh `Cargo.lock` and re-verify with `--locked`).
 
-- [ ] **Step 6: Commit Task 2**
+- [x] **Step 6: Commit Task 2**
 
 ```bash
 git add -A yi-agent-rs .github/workflows/ci.yml
@@ -273,7 +273,7 @@ git commit -m "refactor(store): fold scope and deadline into yi-agent-store and 
 - Consumes: Completed Tasks 1 and 2.
 - Produces: Up-to-date project-management index/module docs, accurate `justfile` / `CLAUDE.md` comments, and a green `just ci` + zero-match verification report.
 
-- [ ] **Step 1: Delete `docs/project-management/yi-agent-lifecycle.md` and update `docs/project-management/`**
+- [x] **Step 1: Delete `docs/project-management/yi-agent-lifecycle.md` and update `docs/project-management/`**
 
 ```bash
 rm -f docs/project-management/yi-agent-lifecycle.md
@@ -286,12 +286,12 @@ Update:
 - `docs/project-management/superpowers-kanban.md`: update lines 78 and 80 from `yi-agent-lifecycle` to `yi-agent-store` (`cargo test -p yi-agent-store --test daemon_socket_contract`, `yi-agent-store/examples/daemon_socket_contract_probe.rs`).
 - `docs/project-management/desktop.md`: update line 85 criterion (no longer `ls yi-agent-rs/crates/yi-agent-lifecycle/src` → `yi-agent-lifecycle` deleted, `scope.rs` and `deadline.rs` folded into `yi-agent-store`).
 
-- [ ] **Step 2: Update stale `foreground-test-support` comments in `yi-agent-rs/justfile` and `CLAUDE.md`**
+- [x] **Step 2: Update stale `foreground-test-support` comments in `yi-agent-rs/justfile` and `CLAUDE.md`**
 
 In `yi-agent-rs/justfile` (lines 40–41) and `CLAUDE.md` (line 373):
 - Update the comment explaining `--all-features` so it no longer cites the deleted `yi-agent-store` `foreground-test-support` feature (note `yi-agent-app-server`'s `test-support` feature or general workspace feature coverage instead).
 
-- [ ] **Step 3: Run the zero-match grep check and full `just ci` gate**
+- [x] **Step 3: Run the zero-match grep check and full `just ci` gate**
 
 Run:
 ```bash
@@ -307,7 +307,7 @@ cd yi-agent-rs && cargo fmt --all && just ci
 ```
 Expected: All 24 gates pass cleanly.
 
-- [ ] **Step 4: Commit Task 3**
+- [x] **Step 4: Commit Task 3**
 
 ```bash
 git add -A docs/project-management yi-agent-rs/justfile CLAUDE.md
