@@ -11,7 +11,10 @@
  * 刻意不翻译的内容：用户消息、项目路径、模型 ID、工具原始输出、后端原始报错、
  * 斜杠命令名（`/clear` 等）、品牌名 `Yi-Agent`。
  */
+import { zhCommon } from "./messages/zh/common";
+
 export const zhCN = {
+  ...zhCommon,
   // —— 通用 ——
   "common.ok": "确定",
   "common.cancel": "取消",

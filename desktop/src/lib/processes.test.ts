@@ -30,6 +30,7 @@ const p = (id: string, state: string, name?: string): ProcessInfo => ({
   elapsed_sec: 1.5,
 });
 
+import { setActiveLocale } from "./i18n";
 describe("processes folding", () => {
   it("treats starting/running/ready as active", () => {
     expect(isActive(st("starting"))).toBe(true);
@@ -323,3 +324,19 @@ describe("prevent_idle_sleep backward compatibility", () => {
     ).toBe(true);
   });
 });
+
+describe("process presentation (en)", () => {
+  it("localizes labels and keeps an unknown state echoed raw", () => {
+    setActiveLocale("en");
+    try {
+      expect(statusLabel(st("starting"))).toBe("Starting");
+      expect(statusLabel(st("ready"))).toBe("Ready");
+      expect(statusLabel(st("exited"), 0)).toBe("Exited");
+      expect(statusLabel(st("exited"), 1)).toBe("Abnormal exit");
+      expect(statusLabel({ state: "some_future_state" })).toBe("some_future_state");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+});
+

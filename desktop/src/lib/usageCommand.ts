@@ -13,6 +13,7 @@
  * 这种消极方式表达。
  */
 import { estimateCost, formatCost } from "./pricing";
+import { t } from "./i18n";
 import type { SubagentTotals, Usage, UsageTotals } from "./protocol";
 
 /** 一组「标签 + token 数」。`value` 保持原始数字，格式化属于呈现。 */
@@ -88,7 +89,7 @@ export function buildUsageReport(
   const billable: Usage = totals ? { ...snapshot, ...totals } : snapshot;
 
   return {
-    title: totals ? "Token 用量" : "本轮用量",
+    title: totals ? t("common.usage.titleTotals") : t("common.usage.titleSnapshot"),
     model: snapshot.model,
     // 上下文占用要含缓存命中；计费行（session/totals）继续用 `input`。
     context: { used: snapshot.promptTotal ?? snapshot.input, limit: contextLimit },

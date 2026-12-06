@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type { ThreadStatus } from "./protocol";
 
 /**
@@ -20,5 +21,5 @@ export function countRunningSessions(statuses: ReadonlyMap<string, ThreadStatus>
  * 两者一起改才不容易失配。
  */
 export function runningSessionsLabel(n: number): string {
-  return `${n} 个会话运行中`;
+  return t("common.misc.runningSessions", { count: n });
 }

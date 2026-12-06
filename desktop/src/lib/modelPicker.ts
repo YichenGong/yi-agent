@@ -5,6 +5,7 @@
  * 用户看到的必须是**解析后**的模型标识，而不是一个干巴巴的「默认」。
  */
 import type { ChannelCapability, ModelEntryView, ModelList, ReasoningCapabilities } from "./models";
+import { t } from "./i18n";
 
 /** 下拉里的一项。`value === null` 即「跟随全局默认」（清除会话覆盖）。 */
 export type ModelOption = {
@@ -44,8 +45,8 @@ export function buildModelOptions(
     (currentRef === null ? currentModel : null) ?? defaultEntry?.model ?? null;
   const followLabel =
     resolvedDefaultModel !== null
-      ? `跟随全局默认 · ${resolvedDefaultModel}`
-      : "跟随全局默认";
+      ? t("common.models.followDefaultWith", { model: resolvedDefaultModel })
+      : t("common.models.followDefault");
 
   // 见上方「去重」说明：默认条目的显示名 == 默认项模型标识时才合并。
   const collapsedDefault =
@@ -119,7 +120,10 @@ export function buildEffortOptions(
 ): EffortOption[] {
   const unset: EffortOption = {
     value: null,
-    label: entryDefault !== null ? `自动（${entryDefault}）` : "自动",
+    label:
+      entryDefault !== null
+        ? t("common.models.effortAutoWith", { effort: entryDefault })
+        : t("common.models.effortAuto"),
     selected: current === null,
   };
   // `null` = 能力未知：平铺七档，与探测功能上线前的行为一致。
@@ -133,7 +137,11 @@ export function buildEffortOptions(
   // 出来，静默把用户的档位从菜单里抹掉会让人以为设置丢了。标上「不支持」，
   // 由用户自己决定换哪一档（服务端也会拒绝写回这一档）。
   if (current !== null && !tiers.includes(current)) {
-    options.push({ value: current, label: `${current}（该模型不支持）`, selected: true });
+    options.push({
+      value: current,
+      label: t("common.models.effortUnsupported", { effort: current }),
+      selected: true,
+    });
   }
   return [unset, ...options];
 }

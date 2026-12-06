@@ -7,6 +7,7 @@ import {
   testOnboarding,
 } from "./onboarding";
 
+import { setActiveLocale } from "./i18n";
 describe("onboardingStatus", () => {
   it("carries the host payload through", async () => {
     const rpc = vi.fn().mockResolvedValue({ needed: true, dismissed: false, reasons: ["api_key"] });
@@ -74,3 +75,19 @@ describe("reasonLabel", () => {
     expect(reasonLabel("mystery")).toBe("mystery");
   });
 });
+
+describe("reasonLabel (en)", () => {
+  it("renders English reasons and passes unknown codes through", () => {
+    setActiveLocale("en");
+    try {
+      expect(reasonLabel("provider")).toBe("No API format selected");
+      expect(reasonLabel("model")).toBe("No model identifier set");
+      expect(reasonLabel("api_url")).toBe("API URL format is invalid");
+      expect(reasonLabel("api_key")).toBe("No API key set");
+      expect(reasonLabel("mystery")).toBe("mystery");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+});
+

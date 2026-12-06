@@ -8,19 +8,27 @@
  * 与 `connectionError.ts` 分开：那边是**一次失败**的文案（会进对话红条），这边是
  * **当前连接态**的标签（常驻底栏），两者的生命周期和位置都不同。
  */
+import { t } from "./i18n";
 
 /** 传输层已知状态的显示名。 */
-const LABELS: Record<string, string> = {
-  connected: "已连接",
-  connecting: "正在连接…",
-  exited: "已断开，正在重连…",
-};
+/** 传输层已知状态的显示名；每次调用按当前 locale 取。 */
+function labels(): Record<string, string> {
+  return {
+    connected: t("common.conn.connected"),
+    connecting: t("common.conn.connecting"),
+    exited: t("common.conn.exited"),
+  };
+}
 
-/** 握手失败的统一说法：具体原因太长太技术，且下一轮重试就会换掉。 */
-export const CONNECTION_FAILED_LABEL = "连接失败，正在重试…";
+/**
+ * 握手失败的统一说法：具体原因太长太技术，且下一轮重试就会换掉。
+ *
+ * 兼容导出：模块加载时的值。组件请用 {@link connectionStatusLabel}，它随语言切换。
+ */
+export const CONNECTION_FAILED_LABEL = t("common.conn.failed");
 
 /** 把状态位翻成给人看的一行；未知状态原样返回，免得吞掉新状态。 */
 export function connectionStatusLabel(status: string): string {
-  if (status.startsWith("error:")) return CONNECTION_FAILED_LABEL;
-  return LABELS[status] ?? status;
+  if (status.startsWith("error:")) return t("common.conn.failed");
+  return labels()[status] ?? status;
 }

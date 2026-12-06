@@ -400,6 +400,13 @@ export class ThreadStore {
       // 单独路由，绝不能掉进下面的兜底分支去读一个不存在的字段。
       return false;
     }
+    if (n.method === "ui/language/updated") {
+      // 全局界面语言通知，同样没有 `thread_id`（`Delivery::Global`）：它由
+      // `useNotificationRouter` 处理并驱动整棵树的语言切换，与会话正文无关。
+      // 不显式吞掉的话，兜底分支会去读 `n.params.thread_id` —— 类型上失败、
+      // 运行期则往 `undefined` 这个假会话写正文。
+      return false;
+    }
     const id = n.params.thread_id;
     const v = this.view(id);
     const visible = v.session.apply(n);

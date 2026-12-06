@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { islandModelIsEmpty, type IslandModel } from "./model";
 
 export interface ScreenNotchInfo {
@@ -84,7 +85,10 @@ export function buildCompactWings(model: IslandModel): CompactWings | null {
       return {
         left: { kind: "spinner", label: String(runningCount), tone: "neutral" },
         right: { kind: "icon", icon: "⏸", label: String(awaitingCount), tone: "warning" },
-        ariaLabel: `${runningCount} 个运行中，${awaitingCount} 个待审批`,
+        ariaLabel: t("common.island.aria.runningAwaiting", {
+          running: runningCount,
+          awaiting: awaitingCount,
+        }),
       };
     }
     const tone: WingTone = hasFailed ? "danger" : "success";
@@ -93,24 +97,38 @@ export function buildCompactWings(model: IslandModel): CompactWings | null {
       left: { kind: "spinner", label: String(runningCount), tone: "neutral" },
       right: { kind: "icon", icon, label: String(finishedCount), tone },
       ariaLabel: hasFailed
-        ? `${runningCount} 个运行中，${finishedCount} 个已完成（含失败）`
-        : `${runningCount} 个运行中，${finishedCount} 个已完成`,
+        ? t("common.island.aria.runningFinishedFailed", {
+            running: runningCount,
+            finished: finishedCount,
+          })
+        : t("common.island.aria.runningFinished", {
+            running: runningCount,
+            finished: finishedCount,
+          }),
     };
   }
 
   if (runningCount > 0) {
     return {
       left: { kind: "spinner", tone: "neutral" },
-      right: { kind: "icon", label: `${runningCount} 运行`, tone: "neutral" },
-      ariaLabel: `${runningCount} 个运行中`,
+      right: {
+        kind: "icon",
+        label: t("common.island.wing.runningCount", { count: runningCount }),
+        tone: "neutral",
+      },
+      ariaLabel: t("common.island.aria.running", { running: runningCount }),
     };
   }
 
   if (awaitingCount > 0) {
     return {
       left: { kind: "icon", icon: "⏸", tone: "warning" },
-      right: { kind: "icon", label: `${awaitingCount} 待审`, tone: "warning" },
-      ariaLabel: `${awaitingCount} 个待审批`,
+      right: {
+        kind: "icon",
+        label: t("common.island.wing.awaitingCount", { count: awaitingCount }),
+        tone: "warning",
+      },
+      ariaLabel: t("common.island.aria.awaiting", { awaiting: awaitingCount }),
     };
   }
 
@@ -118,7 +136,13 @@ export function buildCompactWings(model: IslandModel): CompactWings | null {
   const icon = hasFailed ? "✗" : "✓";
   return {
     left: { kind: "icon", icon, tone },
-    right: { kind: "icon", label: `${finishedCount} 完成`, tone },
-    ariaLabel: hasFailed ? `${finishedCount} 个已完成（含失败）` : `${finishedCount} 个已完成`,
+    right: {
+      kind: "icon",
+      label: t("common.island.wing.finishedCount", { count: finishedCount }),
+      tone,
+    },
+    ariaLabel: hasFailed
+      ? t("common.island.aria.finishedFailed", { finished: finishedCount })
+      : t("common.island.aria.finished", { finished: finishedCount }),
   };
 }

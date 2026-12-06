@@ -11,14 +11,26 @@
  * 配对手机经 ws 写的是桌面主机上的同一个 `preferences.json`，共用一个键就会
  * 一端改字号、另一端观感跟着变。
  */
+import { t } from "./i18n";
 export type FontScale = "small" | "standard" | "large";
 
-/** 界面上的顺序即数组顺序。 */
-export const FONT_SCALES: ReadonlyArray<{ value: FontScale; label: string }> = [
-  { value: "small", label: "小" },
-  { value: "standard", label: "标准" },
-  { value: "large", label: "大" },
-];
+/**
+ * 界面上的顺序即数组顺序。
+ *
+ * 每次调用按**当前 locale** 取标签：语言切换后组件下一次渲染就会读到新文案。
+ * 旧常量 {@link FONT_SCALES} 仍在（兼容既有 import），但它只在模块加载时求值，
+ * 不随语言切换变化；组件请改用本函数。
+ */
+export function getFontScales(): ReadonlyArray<{ value: FontScale; label: string }> {
+  return [
+    { value: "small", label: t("common.misc.fontScale.small") },
+    { value: "standard", label: t("common.misc.fontScale.standard") },
+    { value: "large", label: t("common.misc.fontScale.large") },
+  ];
+}
+
+/** 兼容导出：模块加载时的档位标签。需要随语言切换的调用方请用 {@link getFontScales}。 */
+export const FONT_SCALES: ReadonlyArray<{ value: FontScale; label: string }> = getFontScales();
 
 export const FONT_SCALE_STORAGE_KEY = "app.fontScale";
 

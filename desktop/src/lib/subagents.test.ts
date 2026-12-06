@@ -35,6 +35,7 @@ const child = (
   usage: ZERO_USAGE,
 });
 
+import { setActiveLocale } from "./i18n";
 describe("activeSubagentCount", () => {
   it("counts exactly the rows the state table calls active", () => {
     const rows = applyChildrenUpdated([
@@ -370,3 +371,25 @@ describe("subagent role and resolved model", () => {
     expect(formatSubagentRoleLabel("   ")).toBeNull();
   });
 });
+
+describe("subagents (en)", () => {
+  it("localizes the known state labels and the unknown fallback, echoing raw states", () => {
+    setActiveLocale("en");
+    try {
+      expect(subagentState("paused")).toMatchObject({ label: "Paused", active: false });
+      expect(subagentState("waiting_for_permission")).toMatchObject({
+        label: "Waiting for approval",
+        active: true,
+      });
+      expect(subagentState("completed_no_changes")).toMatchObject({
+        label: "Completed, no changes",
+      });
+      // 未知状态原样回显；空串回落到「未知」。
+      expect(subagentState("future_state")).toMatchObject({ label: "future_state" });
+      expect(subagentState("").label).toBe("Unknown state");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+});
+

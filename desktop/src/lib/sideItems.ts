@@ -1,5 +1,6 @@
 import type { ImageRef } from "../lib/generated/ImageRef";
 import type { Item } from "../lib/generated/Item";
+import { t } from "./i18n";
 
 /**
  * 把旁支的线上 `Item[]` 转成 `ChatView` 能吃的展示数组。
@@ -56,8 +57,8 @@ export function neutralizeRemoteImages(text: string): string {
   if (!text.includes("![")) return text;
   return text.replace(MARKDOWN_IMAGE, (whole, alt: string, url: string) => {
     if (url.startsWith("data:")) return whole;
-    const label = alt.trim() === "" ? "图片" : alt.trim();
-    return `[${label}内容未包含在快照中]`;
+    const label = alt.trim() === "" ? t("common.image.placeholder") : alt.trim();
+    return t("common.image.strippedNote", { label });
   });
 }
 

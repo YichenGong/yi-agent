@@ -19,6 +19,7 @@ function base(over: Partial<SideInputPolicyInput> = {}): SideInputPolicyInput {
   };
 }
 
+import { setActiveLocale } from "./i18n";
 describe("parseSideCommand", () => {
   it("parses /side with a question, trimming only the command boundary", () => {
     expect(parseSideCommand("/side why is this slow?")).toEqual({
@@ -314,3 +315,41 @@ describe("describeCloseReason", () => {
     expect(describeCloseReason("something_new")).toBe("这条旁问已关闭（something_new）");
   });
 });
+
+describe("sideCommands (en)", () => {
+  it("localizes close reasons and blocked messages while echoing unknown reasons raw", () => {
+    setActiveLocale("en");
+    try {
+      expect(describeCloseReason("user_closed")).toBe("This aside was closed");
+      expect(describeCloseReason("parent_deleted")).toBe(
+        "The parent conversation was deleted; this aside was closed",
+      );
+      // 未知原因按原文回显。
+      expect(describeCloseReason("something_new")).toBe("This aside was closed (something_new)");
+      const base: SideInputPolicyInput = {
+        platform: "desktop",
+        view: "main",
+        running: false,
+        attachmentCount: 0,
+        text: "",
+        supported: true,
+        canControl: true,
+      };
+      expect(sideInputPolicy({ ...base, text: "/side", attachmentCount: 1 })).toMatchObject({
+        action: "blocked",
+        reason: "Handle the pending attachments first",
+      });
+      expect(
+        sideInputPolicy({ ...base, text: "/side", supported: false }),
+      ).toMatchObject({ action: "blocked", reason: "The current host does not support asides" });
+      // 命令名是协议，不翻译。
+      expect(parseSideCommand("/back x")).toMatchObject({
+        kind: "invalid",
+        message: "/back takes no arguments",
+      });
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+});
+

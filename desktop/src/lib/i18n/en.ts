@@ -6,8 +6,10 @@
  * `settings.general.language.*`。品牌名 `Yi-Agent`、斜杠命令名等不翻译。
  */
 import type { MessageKey } from "./zh-CN";
+import { enCommon } from "./messages/en/common";
 
 export const en: Record<MessageKey, string> = {
+  ...enCommon,
   // —— Common ——
   "common.ok": "OK",
   "common.cancel": "Cancel",

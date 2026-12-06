@@ -15,16 +15,29 @@
  *   常常几秒就好，红条要是留着，反而像是一个还没解决的问题。
  */
 
+import { t } from "./i18n";
+
 /** 中继在没有电脑时回的错误码（`yi-agent-relay/src/lib.rs` 的 `NO_AGENT_ERROR_CODE`）。 */
 export const NO_AGENT_ERROR_CODE = -32000;
 
 /** 连接被换掉 / socket 断开 / 客户端还没建好：属于同一件事，等自动重连即可。 */
-export const CONNECTION_DISCONNECTED_TEXT =
-  "与电脑的连接已断开，正在自动重连，无需操作。";
+export function connectionDisconnectedText(): string {
+  return t("common.conn.disconnected");
+}
+
+/**
+ * 兼容导出：模块加载时的文案。像 `App.test.tsx` 那样以它为查询串的调用方可以
+ * 继续用；需要随语言切换的渲染路径请用 {@link connectionDisconnectedText}。
+ */
+export const CONNECTION_DISCONNECTED_TEXT = connectionDisconnectedText();
 
 /** 中继上没有电脑：手机侧等多久都不会好，需要人去开桌面端。 */
-export const NO_COMPUTER_TEXT =
-  "电脑端未连接。请确认桌面端 App 已打开，连上后会自动恢复。";
+export function noComputerText(): string {
+  return t("common.conn.noComputer");
+}
+
+/** 兼容导出：模块加载时的文案。渲染路径请用 {@link noComputerText}。 */
+export const NO_COMPUTER_TEXT = noComputerText();
 
 /** 连接失败的两类原因。 */
 export type ConnectionErrorKind = "disconnected" | "no_computer";
@@ -84,12 +97,17 @@ export function connectionErrorKind(error: unknown): ConnectionErrorKind | null 
 export function connectionErrorText(error: unknown): string | null {
   const kind = connectionErrorKind(error);
   if (kind === null) return null;
-  return kind === "no_computer" ? NO_COMPUTER_TEXT : CONNECTION_DISCONNECTED_TEXT;
+  return kind === "no_computer" ? noComputerText() : connectionDisconnectedText();
 }
 
 /** 这段文案是否是我们写进去的连接提示（重连成功时据此收起，不误伤业务错误）。 */
 export function isConnectionMessage(text: string | null | undefined): boolean {
-  return text === CONNECTION_DISCONNECTED_TEXT || text === NO_COMPUTER_TEXT;
+  return (
+    text === connectionDisconnectedText() ||
+    text === noComputerText() ||
+    text === CONNECTION_DISCONNECTED_TEXT ||
+    text === NO_COMPUTER_TEXT
+  );
 }
 
 /**
