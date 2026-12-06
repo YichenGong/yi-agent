@@ -1181,15 +1181,5 @@ mod settled_parent_wire_tests {
             IpcErrorCode::AuthorityDenied,
             "an unvouched client must be retryable, and only the code can say so"
         );
-        let closed = IpcError::Runtime(RuntimeCoordinatorError::AdmissionClosed(
-            "this root is not admitting work".into(),
-        ));
-        assert_eq!(ipc_error_code(&closed), IpcErrorCode::Internal);
-        assert_ne!(
-            ipc_error_code(&unvouched),
-            ipc_error_code(&closed),
-            "a retryable authority refusal and a settled admission closure must not collapse \
-             into the same code, or a client either retries forever or gives up too early"
-        );
     }
 }

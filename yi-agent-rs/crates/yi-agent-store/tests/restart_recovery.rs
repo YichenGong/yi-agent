@@ -20,7 +20,6 @@ use yi_agent_core::subagent::worker::{
     WorkerRecoveryContext, WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart,
     WorkerWorkspace, WorkerWorkspaceProvider,
 };
-use yi_agent_store::foreground::ForegroundActivation;
 use yi_agent_store::repository::RuntimeRepository;
 use yi_agent_store::runtime::RuntimeCoordinator;
 
@@ -153,7 +152,7 @@ fn reopen_interrupted(database: &std::path::Path) {
     // the sweep runs against.
     RuntimeRepository::open(database)
         .unwrap()
-        .recover_inflight_tasks_with_activation(ForegroundActivation::Disabled)
+        .recover_inflight_tasks()
         .unwrap();
 }
 
@@ -440,4 +439,72 @@ async fn a_resumed_child_receives_its_project_workspace_from_the_attachment() {
         vec![Some(PathBuf::from("/tmp/workspace"))],
         "boot-time hydration must wire the attachment's project workspace service"
     );
+}
+
+/// A live child of a session container is an execution: it is parked on restart
+/// even though its root is not.
+///
+/// The container itself is never swept (a conversation has no worker to recover),
+/// so the recovered child has no recovered root. That shape is expected after a
+/// restart, not corruption: the sweep must still park the child, and the
+/// coordinator's hydration must tolerate the missing root instead of refusing the
+/// whole daemon. The role -- not a foreground classification -- is what decides it.
+#[tokio::test]
+async fn a_live_child_of_a_session_container_is_parked_and_does_not_block_hydration() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let session = RootSessionId::new();
+    let container = TaskId::new();
+    let child = TaskId::new();
+    {
+        let mut repository = RuntimeRepository::open(&database).unwrap();
+        let container_attempt = AttemptId::new();
+        repository
+            .create_task_with_attempt(&container, &session, &container_attempt, 1, "running")
+            .unwrap();
+        // The attachment is what promotes the root to `session_container` durably.
+        repository
+            .record_application_root_attachment(
+                "thread-key",
+                &session,
+                &container,
+                "digest",
+                "secret",
+                "/tmp/workspace",
+            )
+            .unwrap();
+        let child_attempt = AttemptId::new();
+        repository
+            .create_child_task_with_attempt(
+                &child,
+                &session,
+                &container,
+                1,
+                &child_attempt,
+                1,
+                "running",
+            )
+            .unwrap();
+    }
+
+    reopen_interrupted(&database);
+
+    let parked = RuntimeRepository::open(&database).unwrap();
+    assert_eq!(
+        parked.task_state(&container).unwrap(),
+        "running",
+        "a session container is a conversation, not an attempt: it is never parked"
+    );
+    assert_eq!(
+        parked.task_state(&child).unwrap(),
+        "recovery_required",
+        "a live child of a container is still an execution and is parked"
+    );
+    drop(parked);
+
+    // Hydration must tolerate the recovered child whose root did not come back.
+    // A factory that cannot run the child leaves it parked; the point here is that
+    // `open` succeeds rather than refusing the daemon as a corrupt database.
+    let factory = Arc::new(CountingFactory::default());
+    RuntimeCoordinator::open(&database, factory).unwrap();
 }

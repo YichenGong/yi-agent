@@ -37,7 +37,6 @@ mod application_root;
 /// survive the protocol simplification.
 mod container;
 mod event;
-pub mod foreground;
 mod mailbox;
 mod permission;
 mod read;
@@ -181,16 +180,10 @@ pub enum RepositoryError {
     /// it, keep the file) from "the database is corrupt".
     #[error("schema incompatible: {reason}")]
     SchemaIncompatible { reason: String },
-    /// A structured foreground rejection. Kept as a typed variant rather than a
-    /// flattened string: callers dispatch on [`ForegroundError::code`], and an
-    /// English message cannot be matched on without becoming a parsing problem.
-    #[error("foreground root lifecycle: {0}")]
-    Foreground(#[from] crate::foreground::ForegroundError),
-    /// A foreground fact that cannot be stored as asked (an out-of-range epoch, an
-    /// unknown enum spelling). Separate from `Foreground` because it is an internal
-    /// contract violation, not a client rejection.
-    #[error("foreground state for {root} is invalid: {reason}")]
-    InvalidForegroundFact { root: String, reason: String },
+    /// A stored task fact that cannot be parsed (an unknown role spelling).
+    /// An internal contract violation, never a client rejection.
+    #[error("stored task state for {root} is invalid: {reason}")]
+    InvalidTaskFact { root: String, reason: String },
 }
 
 #[derive(Debug, Error)]
@@ -321,10 +314,9 @@ pub struct PersistedAttemptWatchdog {
 /// What one watchdog terminal commit actually did.
 ///
 /// The distinction is load-bearing: `StaleSnapshot` is "someone else already
-/// decided", `ForegroundContainer` is "this root is not governed by these budgets",
-/// and `ClosedRoot` is "this root is not admissible, so neither settling nor
-/// ignoring it is correct". Collapsing them into a bool would let a caller report
-/// "settled" for work it skipped.
+/// decided" and `ForegroundContainer` is "this root is not governed by these
+/// budgets". Collapsing them into a bool would let a caller report "settled" for
+/// work it skipped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchdogTerminalOutcome {
     /// The terminal was written and its audit event appended.
@@ -332,13 +324,9 @@ pub enum WatchdogTerminalOutcome {
     /// The attempt is no longer the task's active attempt, or the task is already
     /// terminal: a later scan is a no-op rather than a second audit event.
     StaleSnapshot,
-    /// The root is a confirmed foreground container. Its budgets are the host's,
-    /// not this watchdog's, so nothing is written and nothing is kept alive.
+    /// The root is a session container. Its budgets are the host's, not this
+    /// watchdog's, so nothing is written and nothing is kept alive.
     ForegroundContainer,
-    /// The root declares a foreground role but may not accept business (pending or
-    /// an unrecognised/corrupt classification). The caller must reclaim or diagnose
-    /// it; the watchdog must not manufacture a liveness verdict for it.
-    ClosedRoot { reason: String },
 }
 
 impl WatchdogTerminalOutcome {
@@ -346,7 +334,7 @@ impl WatchdogTerminalOutcome {
     pub fn committed_event_id(&self) -> Option<i64> {
         match self {
             Self::Committed { event_id } => *event_id,
-            Self::StaleSnapshot | Self::ForegroundContainer | Self::ClosedRoot { .. } => None,
+            Self::StaleSnapshot | Self::ForegroundContainer => None,
         }
     }
 
@@ -671,11 +659,10 @@ impl RuntimeRepository {
 
     /// Runs one statement against the fixture database.
     ///
-    /// Test-only escape hatch: `foreground_class` treats a hand-made contradiction
-    /// as `Corrupt`, and the production writer cannot make one (that is the point of
-    /// the migration writing no classification rows). A test that wants the reader's
-    /// verdict on a corrupt row therefore has to build the row itself.
-    #[cfg(any(test, feature = "foreground-test-support"))]
+    /// Test-only escape hatch. The production writers cannot produce every shape a
+    /// reader must tolerate (a contradiction between rows, for instance), so a test
+    /// that wants to exercise that verdict has to build the row itself.
+    #[cfg(test)]
     pub fn execute_test_statement(
         &self,
         statement: &str,
@@ -692,7 +679,7 @@ impl RuntimeRepository {
     /// assertions are about what the writer left behind (how many attempts exist, what
     /// a settled attempt's terminal says) and reading that back through a projection
     /// the test is meant to distrust would defeat the purpose.
-    #[cfg(any(test, feature = "foreground-test-support"))]
+    #[cfg(test)]
     pub fn execute_test_scalar(
         &self,
         statement: &str,
@@ -708,7 +695,7 @@ impl RuntimeRepository {
     /// The single-parameter variant covers most fixtures; settling a task *and* its
     /// attempt in one statement needs more than one value, and splitting it would let
     /// the two rows disagree between the two writes.
-    #[cfg(any(test, feature = "foreground-test-support"))]
+    #[cfg(test)]
     pub fn execute_test_statement_params(
         &self,
         statement: &str,
@@ -723,7 +710,7 @@ impl RuntimeRepository {
     }
 
     /// The text twin of `execute_test_scalar`, for one optional column.
-    #[cfg(any(test, feature = "foreground-test-support"))]
+    #[cfg(test)]
     pub fn execute_test_scalar_text(
         &self,
         statement: &str,

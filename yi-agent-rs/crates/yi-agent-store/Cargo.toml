@@ -33,12 +33,6 @@ libc = "0.2"
 # keep the wire contract stable, so without a log the cause is unrecoverable.
 tracing = { workspace = true }
 
-[features]
-# Test-only construction hooks (fixtures, barriers, clock injection). It must never
-# change production semantics: enabling it does not turn on ForegroundActivation, so
-# `--all-features` in CI does not alter runtime behaviour.
-foreground-test-support = []
-
 [dev-dependencies]
 tempfile = "3"
 tracing-subscriber = { workspace = true }

@@ -411,13 +411,11 @@ impl RuntimeRepository {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Re-read the policy inside the write transaction. The scan already excluded
-        // containers, but a snapshot can be minutes old: a root may have become
-        // managed after the scan listed it, and settling it then would kill a live
-        // conversation over a budget it no longer has.
-        //
-        // The role is re-read first and independently of the classification: a
-        // session container is never a worker, whatever its authorization state.
+        // Re-read the role inside the write transaction. The scan already excluded
+        // containers, but a snapshot can be minutes old: a task may have become a
+        // session container after the scan listed it, and settling it then would
+        // kill a live conversation over a budget it no longer has. A session
+        // container is never a worker, whatever its authorization state.
         let role: Option<String> = transaction
             .query_row(
                 "SELECT role FROM tasks WHERE id = ?1",
@@ -428,40 +426,6 @@ impl RuntimeRepository {
         if role.as_deref() == Some("session_container") {
             transaction.commit()?;
             return Ok(WatchdogTerminalOutcome::ForegroundContainer);
-        }
-        let classification = {
-            let mut statement = transaction.prepare(
-                "SELECT classification FROM foreground_root_state WHERE root_task_id = ?1",
-            )?;
-            statement
-                .query_row(params![task.to_string()], |row| row.get::<_, String>(0))
-                .ok()
-        };
-        match classification.as_deref() {
-            // A migrated-but-unauthorized root takes no business, so it must not be
-            // kept alive by the watchdog's silence either. Refusing here means the
-            // caller has to explain it (reclaim, re-authorize, or diagnose).
-            Some("pending") => {
-                transaction.commit()?;
-                return Ok(WatchdogTerminalOutcome::ClosedRoot {
-                    reason: "the foreground root is still pending authentication".into(),
-                });
-            }
-            Some("managed") => {
-                transaction.commit()?;
-                return Ok(WatchdogTerminalOutcome::ForegroundContainer);
-            }
-            // `legacy` keeps the execution policy: the migration records the role, it
-            // does not grant the exemption. A corrupt record is refused by the
-            // classifier before it ever becomes `Execution`, so it lands here as an
-            // unknown value only if the row was written by hand; treat that as closed.
-            Some("legacy") | None => {}
-            Some(other) => {
-                transaction.commit()?;
-                return Ok(WatchdogTerminalOutcome::ClosedRoot {
-                    reason: format!("unrecognised foreground classification {other}"),
-                });
-            }
         }
         let changed = transaction.execute(
             "UPDATE tasks SET state_json = ?1, updated_at = CURRENT_TIMESTAMP
@@ -590,53 +554,25 @@ impl RuntimeRepository {
         Ok(event_id)
     }
 
+    /// Startup recovery.
+    ///
+    /// Every live execution attempt is parked in `recovery_required` so that
+    /// hydration re-establishes it explicitly instead of trusting a stale
+    /// `running` row. A session container is never swept: it never had a worker
+    /// to recover, and parking it as `recovery_required` would end a conversation
+    /// that is fine. Its historic execution attempts are excluded for the same
+    /// reason.
     pub fn recover_inflight_tasks(&mut self) -> Result<usize, RepositoryError> {
-        self.recover_inflight_tasks_with_activation(
-            crate::foreground::ForegroundActivation::Disabled,
-        )
-    }
-
-    /// Startup recovery, with the foreground switch applied.
-    ///
-    /// `Disabled` is byte-for-byte the historical behaviour (and the only production
-    /// path until Task 11). `Enabled` additionally leaves `pending` and `managed`
-    /// foreground roots in place: neither may be parked in `recovery_required`,
-    /// because
-    ///
-    /// * a `pending` root never ran anything, so there is nothing to recover and no
-    ///   authorization survives the restart that would let it resume — the sweep
-    ///   cancels those instead of parking them; and
-    /// * a `managed` root is the user's live conversation container: parking it would
-    ///   end the conversation, while leaving it alone is safe because its admission is
-    ///   closed at boot and only a fresh authorization reopens it.
-    ///
-    /// `legacy` roots are deliberately *not* excluded. They keep the execution budget
-    /// policy, so they must keep the execution recovery policy with it.
-    pub fn recover_inflight_tasks_with_activation(
-        &mut self,
-        activation: crate::foreground::ForegroundActivation,
-    ) -> Result<usize, RepositoryError> {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // The exclusion is expressed as a correlated subquery over the persisted
-        // classification rather than a precomputed id list so a row cannot slip
-        // between the two statements.
-        let exclusion = if activation.is_enabled() {
-            " AND NOT EXISTS(
-                  SELECT 1 FROM foreground_root_state f
-                  WHERE f.root_task_id = tasks.id
-                    AND f.classification IN ('pending', 'managed'))"
-        } else {
-            ""
-        };
-        // Role is enforced whether or not the foreground switch is on: a session
-        // container never had a worker to recover, and parking it as
-        // `recovery_required` would end a conversation that is fine.
+        // Role is enforced for every live row: a session container never had a
+        // worker to recover, and parking it as `recovery_required` would end a
+        // conversation that is fine.
         let role_exclusion = " AND tasks.role = 'execution'";
         let task_ids = {
             let mut statement = transaction.prepare(&format!(
-                "SELECT id FROM tasks WHERE state_json IN ('running', 'waiting_for_resource', 'waiting_for_permission', 'waiting_for_children'){exclusion}{role_exclusion}"
+                "SELECT id FROM tasks WHERE state_json IN ('running', 'waiting_for_resource', 'waiting_for_permission', 'waiting_for_children'){role_exclusion}"
             ))?;
             statement
                 .query_map([], |row| row.get::<_, String>(0))?
@@ -730,25 +666,12 @@ impl RuntimeRepository {
                 [],
             )?;
         }
-        // Attempts follow their task. Without this guard an excluded managed root would
-        // keep a live task row while its attempt was parked, and every later query that
-        // joins the two would disagree with `foreground_class`.
-        //
-        // Session containers are excluded unconditionally: their attempt belongs to
-        // a finished historical execution, and marking it `recovery_required` would
-        // both misdescribe the container and invite a worker resume that must never
-        // happen.
-        let attempt_exclusion = format!(
-            " AND task_id NOT IN (
-                  SELECT id FROM tasks WHERE role = 'session_container'){}",
-            if activation.is_enabled() {
-                " AND task_id NOT IN (
-                      SELECT f.root_task_id FROM foreground_root_state f
-                      WHERE f.classification IN ('pending', 'managed'))"
-            } else {
-                ""
-            }
-        );
+        // Attempts follow their task. Session containers are excluded: their
+        // attempt belongs to a finished historical execution, and marking it
+        // `recovery_required` would both misdescribe the container and invite a
+        // worker resume that must never happen.
+        let attempt_exclusion = " AND task_id NOT IN (
+                  SELECT id FROM tasks WHERE role = 'session_container')";
         transaction.execute(
             &format!(
                 "UPDATE attempts SET state = 'recovery_required', ended_at = CURRENT_TIMESTAMP

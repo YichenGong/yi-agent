@@ -1,7 +1,5 @@
 //! Process-local ownership of subagent supervisors and application workers.
 
-pub(crate) mod foreground;
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,7 +38,6 @@ use yi_agent_core::subagent::worker::{
     WorkerWorkspace,
 };
 
-use crate::lifecycle::{ExitReason, RootId, RuntimeClients};
 use crate::repository::{
     RepositoryError, RuntimeEvent, RuntimeRepository, ScheduleOccurrenceResult, WatchdogEvidence,
     WatchdogTerminal,
@@ -112,13 +109,6 @@ pub enum RuntimeCoordinatorError {
     /// silently different limit. The code is stable and carries no values.
     #[error("runtime settings unavailable for admission: {code}")]
     LiveSettings { code: &'static str },
-    #[error("runtime root rejects new work: {0}")]
-    AdmissionClosed(String),
-    #[error("the release could not prove that {outstanding} execution(s) under {roots:?} stopped")]
-    StopUnproven {
-        outstanding: usize,
-        roots: Vec<RootId>,
-    },
     #[error("runtime is draining and rejects new admissions")]
     Draining,
     #[error("fork payload of {total} bytes exceeds the {max}-byte limit")]
@@ -325,29 +315,6 @@ pub struct RuntimeCoordinator {
     /// read side has to outlive it. Entries are removed when the stop is
     /// confirmed and recorded.
     pending_stops: Mutex<HashMap<TaskId, PendingStop>>,
-    /// Root ownership and admission, in the daemon's own generation vocabulary.
-    ///
-    /// Plain state, deliberately not a second lock: it is only ever mutated
-    /// through this coordinator's serialized entry points, which is what makes
-    /// "check the lease, then spawn" atomic against a concurrent release.
-    clients: Mutex<RuntimeClients>,
-    /// Permits for committed children whose factory has not been reached yet.
-    ///
-    /// The permit is the right to start user code for one task. It is parked here
-    /// between the commit and the factory call because those happen in different
-    /// functions, and it is taken out exactly once (`remove`), so the permission
-    /// cannot be reused for a second start.
-    foreground_starting: Mutex<HashMap<TaskId, crate::runtime::foreground::StartingPermit>>,
-    /// The commit gate: "check admission, register the starting execution, write the
-    /// child and its owner" is one step.
-    ///
-    /// Lock order is supervisor -> commit gate -> clients -> repository, and nothing
-    /// inside the gate may await: a network wait or a worker join held here would make
-    /// every release wait for unrelated work. The gate exits because the previous
-    /// shape read admission, dropped the lock, and wrote -- a release landing in that
-    /// window was followed by a child nobody owned and no slot to stop.
-    foreground_commit_gate: Arc<crate::runtime::foreground::ForegroundCommitGate>,
-    generation: String,
     /// Monotonic ordinal for pending-stop entries, so old confirmed records can
     /// be pruned instead of accumulating for the daemon's whole life.
     stop_sequence: AtomicU64,
@@ -358,7 +325,6 @@ pub struct RuntimeCoordinator {
 struct PendingStop {
     attempt: String,
     confirmation: StopConfirmation,
-    abnormal: bool,
     /// Set once the lease has actually been released for this stop.
     released: bool,
     /// Insertion order, used to prune old confirmed entries in a long-lived daemon.
@@ -635,40 +601,23 @@ impl RuntimeCoordinator {
         lock_unpoisoned(&self.resource_coordinator).admission_cursor("resident:global")
     }
 
+    /// Hydrates the coordinator from a database and a worker factory.
+    ///
+    /// Recovered children whose root did not come back are tolerated only when the
+    /// parent is a **session container**: a container is a conversation, not an
+    /// attempt, so the sweep in `watchdog.rs` never recovers it, and its historic
+    /// execution can still be parked. That shape is expected after a restart, so the
+    /// child is left parked for whoever rebinds the container. For any other role a
+    /// recovered child with no recovered parent is a corrupt database and must fail
+    /// loudly.
     pub fn open(
         database_path: impl AsRef<Path>,
         factory: Arc<dyn AgentWorkerFactory>,
-    ) -> Result<Self, RuntimeCoordinatorError> {
-        Self::open_with_activation(
-            database_path,
-            factory,
-            crate::foreground::ForegroundActivation::Disabled,
-        )
-    }
-
-    /// Hydrates the coordinator, with the foreground switch made explicit.
-    ///
-    /// The switch matters in exactly one place today: a `managed` foreground root is
-    /// deliberately left out of the startup sweep (it is the user's live conversation,
-    /// not a parked worker), so its children are parked *without* a recovered root
-    /// under them. `Disabled` keeps the original strictness — a recovered child with no
-    /// recovered parent is a corrupt database and must fail loudly — while `Enabled`
-    /// treats that shape as the expected consequence of a container that survived, and
-    /// leaves the child parked for its owner instead of failing the whole daemon.
-    pub fn open_with_activation(
-        database_path: impl AsRef<Path>,
-        factory: Arc<dyn AgentWorkerFactory>,
-        activation: crate::foreground::ForegroundActivation,
     ) -> Result<Self, RuntimeCoordinatorError> {
         let mut repository = RuntimeRepository::open(database_path)?;
         // Provider-turn leases are process-local. A restarted daemon must not
         // count an abandoned request against the new process's capacity.
         repository.release_provider_turn_leases()?;
-        // A fresh generation for every process. Root bindings from a previous
-        // generation are recorded in `root_owners` for explanation, but never
-        // authorize work here: a restart must not resurrect an identity whose
-        // lease was already gone.
-        let generation = Uuid::new_v4().to_string();
         let resident_cursor = repository.admission_cursor("resident:global")?;
         let mut resource_coordinator =
             ResourceCoordinator::with_resident_capacity(factory.max_resident_subagents());
@@ -738,7 +687,7 @@ impl RuntimeCoordinator {
                             .is_ok_and(|role| role == TaskRole::SessionContainer),
                         Err(_) => false,
                     };
-                    if activation.is_enabled() || parent_is_container {
+                    if parent_is_container {
                         continue;
                     }
                     return Err(RuntimeCoordinatorError::Supervisor(
@@ -871,12 +820,6 @@ impl RuntimeCoordinator {
             static_resident_capacity: resident_capacity,
             draining: AtomicBool::new(false),
             pending_stops: Mutex::new(HashMap::new()),
-            clients: Mutex::new(RuntimeClients::new()),
-            foreground_starting: Mutex::new(HashMap::new()),
-            foreground_commit_gate: Arc::new(
-                crate::runtime::foreground::ForegroundCommitGate::new(),
-            ),
-            generation,
             stop_sequence: AtomicU64::new(0),
         })
     }
@@ -1054,10 +997,6 @@ impl RuntimeCoordinator {
     ) -> Result<AttachedApplicationRoot, RuntimeCoordinatorError> {
         let _attach_guard = lock_unpoisoned(&self.application_root_attach_lock);
         self.ensure_admitting()?;
-        // The key is the app-server's own idempotency key and the owner is that key:
-        // there is no guardian to authenticate a capability against.
-        let owner = idempotency_key.to_string();
-        self.ensure_owner_open(&owner)?;
         if idempotency_key.trim().is_empty() {
             return Err(RuntimeCoordinatorError::Supervisor(
                 "application root idempotency key is required".into(),
@@ -1123,10 +1062,6 @@ impl RuntimeCoordinator {
                 .capability_secret
                 .clone()
                 .unwrap_or_else(|| legacy_application_root_capability(&attachment_key));
-            // Re-attaching in this generation re-establishes ownership: the root
-            // is that app's again, and a closed owner was refused above. The binding
-            // stays strict, so a guessed root id cannot take a live session over.
-            self.bind_root(&owner, &existing.root_task_id.to_string())?;
             return Ok(AttachedApplicationRoot {
                 session_id: existing.root_session_id,
                 root_task_id: existing.root_task_id,
@@ -1203,7 +1138,6 @@ impl RuntimeCoordinator {
             &root_task_id,
             extra_roots.iter().map(PathBuf::from).collect(),
         );
-        self.bind_root(&owner, &root_task_id.to_string())?;
         Ok(AttachedApplicationRoot {
             session_id,
             root_task_id,
@@ -1899,17 +1833,6 @@ impl RuntimeCoordinator {
         subagent_role: Option<SubagentRole>,
     ) -> Result<TaskId, RuntimeCoordinatorError> {
         self.ensure_admitting()?;
-        // Every task-creating path shares this gate. Without it a descendant
-        // spawned microseconds after its client's release would be admitted into
-        // a tree nobody can reclaim.
-        let session_root = self.session_root(session).await?;
-        let admission_owner = {
-            let clients = lock_unpoisoned(&self.clients);
-            clients
-                .root_is_open(&session_root.to_string(), &self.generation)
-                .map_err(RuntimeCoordinatorError::AdmissionClosed)?;
-            clients.owner_of(&session_root.to_string())
-        };
         if lock_unpoisoned(&self.repository).queued_task_count()?
             >= Self::DEFAULT_GLOBAL_QUEUED_SUBAGENTS
         {
@@ -2074,111 +1997,44 @@ impl RuntimeCoordinator {
             }
             (child, depth, attempt)
         };
-        // The commit step. Admission is re-checked *inside* the gate, the row is
-        // written, and the starting execution is registered before the gate is
-        // released -- so a release that lands during this window either sees the
-        // child and its slot (and can stop both) or closed admission first (and this
-        // commit is refused). Nothing here awaits: the factory is called later.
-        let session_root_key = session_root.to_string();
-        // Test hook: before the commit, so a test can release the owner and prove the
-        // spawn is then refused rather than admitted into a closed tree.
-        #[cfg(any(test, feature = "foreground-test-support"))]
-        self.foreground_commit_gate
-            .hold_at("before_admission_commit")
-            .await;
-        let (admitted, starting, ()) = {
-            let admitted = self.foreground_commit_gate.clone().commit(
-                || {
-                    self.ensure_admitting()?;
-                    self.ensure_root_open(&session_root_key)?;
-                    // A root that is only *pending* authentication, or whose
-                    // declaration contradicts its rows, may not dispatch. Keeping
-                    // this inside the commit check rather than in the caller means a
-                    // root cannot be reclassified between "the check passed" and
-                    // "the child row exists": `foreground_class` reads the same
-                    // durable facts the settlement path reads.
-                    self.ensure_root_dispatchable(&session_root)?;
-                    Ok(crate::runtime::foreground::AdmissionStamp {
-                        owner: admission_owner.clone(),
-                        task: child.clone(),
-                        attempt: attempt.id.clone(),
-                        generation: self.generation.clone(),
-                        authority_sequence: 0,
-                    })
-                },
-                |stamp| -> Result<(), crate::repository::RepositoryError> {
-                    lock_unpoisoned(&self.repository)
-                        .create_child_task_with_attempt_and_objective(
-                            &stamp.task,
-                            session,
-                            parent,
-                            depth,
-                            &stamp.attempt,
-                            attempt.number,
-                            "queued",
-                            &objective,
-                            workspace_mode,
-                            model.clone(),
-                            thread_id.as_deref(),
-                            inherited_sandbox,
-                            // The role rides in the same INSERT as the row so the
-                            // child never exists durably without the routing its
-                            // caller asked for: a failed write rolls back whole
-                            // instead of leaving a queued task nobody owns.
-                            subagent_role,
-                        )?;
-                    Ok(())
-                },
+        // The commit step. Admission is re-checked immediately before the row is
+        // written, so a spawn cannot slip into a plumbing-tree that a concurrent
+        // drain closed between the early check and the write.
+        self.ensure_admitting()?;
+        // Bound first so the repository guard is dropped at the semicolon. Holding
+        // it in the `if let` scrutinee would keep a `std::sync::MutexGuard` alive
+        // across the `.await` below, making the whole future non-`Send`.
+        let created = lock_unpoisoned(&self.repository)
+            .create_child_task_with_attempt_and_objective(
+                &child,
+                session,
+                parent,
+                depth,
+                &attempt.id,
+                attempt.number,
+                "queued",
+                &objective,
+                workspace_mode,
+                model.clone(),
+                thread_id.as_deref(),
+                inherited_sandbox,
+                // The role rides in the same INSERT as the row so the child never
+                // exists durably without the routing its caller asked for: a failed
+                // write rolls back whole instead of leaving a queued task nobody
+                // owns.
+                subagent_role,
             );
-            match admitted {
-                Ok((stamp, permit, ())) => (stamp, permit, ()),
-                Err(crate::runtime::foreground::CommitRefusal::Refused(error)) => {
-                    // The child was built in the supervisor but no row describes it.
-                    // Abandoning it is the only honest outcome: leaving it would make
-                    // work enumerable that was never admitted, and a later release
-                    // would try to stop a task that does not exist durably.
-                    supervisor
-                        .lock()
-                        .await
-                        .abandon_uncommitted_task(&child)
-                        .map_err(RuntimeCoordinatorError::Supervisor)?;
-                    return Err(error);
-                }
-                Err(crate::runtime::foreground::CommitRefusal::Commit(error)) => {
-                    supervisor
-                        .lock()
-                        .await
-                        .abandon_uncommitted_task(&child)
-                        .map_err(RuntimeCoordinatorError::Supervisor)?;
-                    return Err(RuntimeCoordinatorError::Repository(error));
-                }
-            }
-        };
-        debug_assert_eq!(admitted.task, child);
-        // Ownership is recorded immediately after the row, before the gate's
-        // exclusion ends: `bind_child_root` takes the clients lock, so calling it
-        // inside `register` would nest a lock the caller may already hold.
-        //
-        // A parent root that was never bound is not a spawn failure. Root binding is
-        // an attach-time concern, and many callers (schedules, tests, headless runs)
-        // never bind a client at all; refusing the spawn would break every such path
-        // for a bookkeeping gap that a release's own enumeration is what defines.
-        if let Err(error) = self.bind_child_root(&session_root_key, &child.to_string()) {
-            tracing::debug!(
-                %child,
-                "child ownership was not recorded: {error}"
-            );
+        if let Err(error) = created {
+            // The child was built in the supervisor but no row describes it.
+            // Abandoning it is the only honest outcome: leaving it would make work
+            // enumerable that was never admitted.
+            supervisor
+                .lock()
+                .await
+                .abandon_uncommitted_task(&child)
+                .map_err(RuntimeCoordinatorError::Supervisor)?;
+            return Err(RuntimeCoordinatorError::Repository(error));
         }
-        // Test hook: the window between "committed" and "factory asked" is where a
-        // release must be able to see the child. Nothing is installed in production.
-        #[cfg(any(test, feature = "foreground-test-support"))]
-        self.foreground_commit_gate
-            .hold_at("after_admission_commit")
-            .await;
-        // Parked until `start_worker` hands it to the factory wrapper. A child that
-        // is never started keeps the permit, which keeps the slot visible as
-        // starting -- and therefore cancellable by a release.
-        lock_unpoisoned(&self.foreground_starting).insert(child.clone(), starting);
         // Persisted beside the row above: an inherited set that lived only in
         // memory would be lost on restart while the row survived, and the two
         // would silently disagree. Skipped when empty so a no-roots spawn
@@ -2261,15 +2117,7 @@ impl RuntimeCoordinator {
         if self.factory.is_available() {
             match self.start_worker(session, &child).await {
                 Ok(()) | Err(RuntimeCoordinatorError::ResidentCapacityExhausted) => {}
-                Err(error) => {
-                    // The start failed before a factory was asked (workspace
-                    // provisioning, a recovery gate, capacity). The slot must not stay
-                    // "starting" for the daemon's life: nobody is going to answer for
-                    // it, and a release would then report an unproven stop for work
-                    // that never existed.
-                    self.abandon_foreground_start(&child);
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         }
         Ok(child)
@@ -2540,29 +2388,8 @@ impl RuntimeCoordinator {
             role: subagent_role,
         };
         let worker_factory: &dyn AgentWorkerFactory = &role_assigned_factory;
-        // The factory is wrapped so "user code may start" is a permission: the
-        // wrapper refuses before delegating when the slot was released, installs the
-        // slot's cancellation token on the worker it starts, and settles the slot on
-        // failure or cancellation. Without the wrapper a release could cancel a slot
-        // whose `Start` frame had already been sent.
-        let permit = match lock_unpoisoned(&self.foreground_starting).remove(task) {
-            Some(permit) => permit,
-            // A root task is created by its supervisor rather than by a spawn, so it
-            // has no commit to ride on. It still gets a slot: otherwise the first
-            // execution of a session would be the one a release cannot see.
-            None => {
-                let root = supervisor.root_task_id().to_string();
-                let owner = lock_unpoisoned(&self.clients).owner_of(&root);
-                self.foreground_commit_gate
-                    .begin_root_start(task.clone(), owner)
-            }
-        };
-        let admitted_factory = crate::runtime::foreground::AdmittedWorkerFactory {
-            inner: worker_factory,
-            permit,
-        };
         let start_outcome = supervisor
-            .start_worker_with_provider_turn_gate(&admitted_factory, task, provider_turn_gate)
+            .start_worker_with_provider_turn_gate(worker_factory, task, provider_turn_gate)
             .await;
         if let Err(error) = start_outcome {
             let (message, affected) = match error {
@@ -3030,14 +2857,6 @@ impl RuntimeCoordinator {
                 );
                 return Ok(false);
             }
-            crate::repository::WatchdogTerminalOutcome::ClosedRoot { reason } => {
-                tracing::warn!(
-                    %task,
-                    %reason,
-                    "watchdog verdict refused: the root may not accept business"
-                );
-                return Ok(false);
-            }
         }
 
         // The repository transaction above durably recorded the watchdog
@@ -3189,7 +3008,6 @@ impl RuntimeCoordinator {
                             &task,
                             &attempt.to_string(),
                             confirmations.get(&task),
-                            false,
                         );
                         awaiting_stop.push(task);
                     }
@@ -3870,7 +3688,6 @@ impl RuntimeCoordinator {
                     &task_id,
                     &attempt.to_string(),
                     confirmations.get(&task_id),
-                    false,
                 );
                 awaiting_stop.push(task_id);
             }
@@ -3902,15 +3719,12 @@ impl RuntimeCoordinator {
             } else {
                 // Any terminal state reached here is a non-steady one from the
                 // worker's own account: a pause for draining, a cancellation, a
-                // failure. Paused and recovery_required are legitimate endings;
-                // anything else that goes terminal without a join is recorded as
-                // abnormal so the lease is not silently freed forever.
-                let abnormal = !matches!(state, "paused" | "recovery_required");
+                // failure. The lease stays held until a join observer proves the
+                // execution gone, so it is never silently freed forever.
                 self.remember_pending_stop(
                     &task_id,
                     &attempt.to_string(),
                     confirmations.get(&task_id),
-                    abnormal,
                 );
                 awaiting_stop.push(task_id);
             }
@@ -3986,10 +3800,6 @@ impl RuntimeCoordinator {
     /// daemon process; restart owns recovery and future admissions.
     pub async fn begin_draining(&self) -> Result<(), RuntimeCoordinatorError> {
         self.draining.store(true, Ordering::Release);
-        // The ownership table has to agree with the coordinator's own flag. A
-        // project-level drain that left `authorize` answering "yes" would admit new
-        // roots into a runtime that is already going away.
-        lock_unpoisoned(&self.clients).begin_global_drain();
         let supervisors = lock_unpoisoned(&self.supervisors)
             .values()
             .cloned()
@@ -4126,426 +3936,6 @@ impl RuntimeCoordinator {
         tasks
     }
 
-    /// The daemon generation this coordinator belongs to.
-    pub fn generation(&self) -> &str {
-        &self.generation
-    }
-
-    pub fn bind_root(&self, client: &str, root: &str) -> Result<(), RuntimeCoordinatorError> {
-        lock_unpoisoned(&self.clients)
-            .bind_root(client, root, &self.generation)
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
-        let repository = lock_unpoisoned(&self.repository);
-        crate::lifecycle::store::record_binding(
-            &repository,
-            &root.to_string(),
-            client,
-            &self.generation,
-        )?;
-        Ok(())
-    }
-
-    /// Records a descendant's ownership, inheriting from its parent root.
-    pub fn bind_child_root(
-        &self,
-        parent_root: &str,
-        root: &str,
-    ) -> Result<(), RuntimeCoordinatorError> {
-        let mut clients = lock_unpoisoned(&self.clients);
-        clients
-            .adopt_descendant(parent_root, root, &self.generation)
-            .map_err(RuntimeCoordinatorError::Supervisor)?;
-        let owner = clients
-            .owner_of(root)
-            .expect("just-bound root has an owner");
-        let repository = lock_unpoisoned(&self.repository);
-        crate::lifecycle::store::record_binding(
-            &repository,
-            &root.to_string(),
-            &owner,
-            &self.generation,
-        )?;
-        Ok(())
-    }
-
-    /// Refuses new work under a root whose client has left, whose generation is
-    /// stale, or while a maintenance barrier is up.
-    ///
-    /// Used at the task-entry points that create work (spawn). It needs no caller
-    /// identity, so it cannot be bypassed by a self-reported client id.
-    /// Refuses dispatch under a root whose classification forbids it.
-    ///
-    /// `ForegroundPending` is a root that is being authenticated but is not yet
-    /// bound: it runs nothing, so delegating under it would create work in a tree
-    /// that has no owner to stop it. `Corrupt` is a record that contradicts its own
-    /// attachment, and guessing an exemption for it is how an immortal container
-    /// gets created. Only `Execution` and `ForegroundManaged` may dispatch.
-    ///
-    /// The class is read from the repository, not from a cached copy, so a
-    /// reclassification committed by the prepare path is observed here rather than
-    /// one admission later.
-    fn ensure_root_dispatchable(&self, root: &TaskId) -> Result<(), RuntimeCoordinatorError> {
-        // The root is passed in rather than re-derived: this runs inside the commit
-        // gate, and re-deriving it would take the supervisor map lock in the opposite
-        // order (gate -> supervisor) from the documented one.
-        let class = lock_unpoisoned(&self.repository).foreground_class(root)?;
-        match class {
-            crate::foreground::RootExecutionClass::Execution
-            | crate::foreground::RootExecutionClass::ForegroundManaged => Ok(()),
-            crate::foreground::RootExecutionClass::ForegroundPending => {
-                Err(RuntimeCoordinatorError::AdmissionClosed(
-                    "the foreground root is still pending authentication".into(),
-                ))
-            }
-            crate::foreground::RootExecutionClass::Corrupt => {
-                Err(RuntimeCoordinatorError::AdmissionClosed(
-                    "the foreground root's classification contradicts its rows".into(),
-                ))
-            }
-        }
-    }
-
-    fn ensure_root_open(&self, root: &str) -> Result<(), RuntimeCoordinatorError> {
-        lock_unpoisoned(&self.clients)
-            .root_is_open(root, &self.generation)
-            .map_err(RuntimeCoordinatorError::AdmissionClosed)
-    }
-
-    /// Refuses a fresh attach (and with it any work) for an owner whose
-    /// admission was closed.
-    fn ensure_owner_open(&self, owner: &str) -> Result<(), RuntimeCoordinatorError> {
-        let clients = lock_unpoisoned(&self.clients);
-        if clients.is_closed(owner) {
-            return Err(RuntimeCoordinatorError::AdmissionClosed(format!(
-                "client {owner} has closed admission"
-            )));
-        }
-        Ok(())
-    }
-
-    /// The session's root task id, which is the key ownership is bound under.
-    ///
-    /// Waits for the supervisor instead of `try_lock`: a busy supervisor means the
-    /// session is *running*, not that the request is invalid. Refusing on
-    /// contention turned a second concurrent spawn into `invalid_state: session is
-    /// busy` -- an error the caller can neither understand nor retry with
-    /// confidence, and one that showed up as a flaky e2e failure only when the
-    /// machine was loaded enough to overlap two requests.
-    async fn session_root(
-        &self,
-        session: &RootSessionId,
-    ) -> Result<TaskId, RuntimeCoordinatorError> {
-        let supervisor = self.supervisor(session)?;
-        let guard = supervisor.lock().await;
-        Ok(guard.root_task_id().clone())
-    }
-
-    /// Refuses work under a root whose client has left or whose generation is
-    /// stale. Every path that can create work consults this before acting.
-    pub fn authorize_work(&self, client: &str, root: &str) -> Result<(), RuntimeCoordinatorError> {
-        let clients = lock_unpoisoned(&self.clients);
-        clients
-            .authorize(client, root, &self.generation)
-            .map_err(RuntimeCoordinatorError::Supervisor)
-    }
-
-    /// Closes one client's admission and returns the roots it owned.
-    ///
-    /// Idempotent. Only this client's tree is affected: other clients keep
-    /// admitting work, which is the difference between a client drain and the
-    /// project-level drain [`Self::begin_draining`] performs.
-    pub fn close_client_admission(&self, client: &str) -> Vec<RootId> {
-        // Closing admission and cancelling the client's starting executions are one
-        // step, for the same reason commit is: a spawn that commits after this must
-        // be refused, and a spawn that committed before it must be cancelled rather
-        // than left running with nobody to ask. Nothing awaits inside.
-        // Close the gate first: commit observes this owner's tombstone even
-        // before the client ledger is updated. Never hold clients while taking
-        // the gate (commit takes them in the opposite order).
-        self.foreground_commit_gate.release_owner(client);
-        let roots = lock_unpoisoned(&self.clients).close_client_admission(client);
-        let repository = lock_unpoisoned(&self.repository);
-        for root in &roots {
-            // Best effort: a failure to *record* the exit must not reopen
-            // admission that the in-memory table already closed.
-            let _ =
-                crate::lifecycle::store::record_exit(&repository, root, ExitReason::ClientReleased);
-        }
-        roots
-    }
-
-    /// Close one client's admission and report whether it was the last one.
-    ///
-    /// Returns `true` when the departing client was the final open one, i.e. when
-    /// this exit means the whole scope must drain. That distinction is the whole
-    /// point: a single frontend leaving closes only its own tree, and a still-open
-    /// TUI must never be told the project is draining.
-    pub fn release_client(&self, client: &str) -> bool {
-        let _ = self.close_client_admission(client);
-        let mut clients = lock_unpoisoned(&self.clients);
-        if clients.open_clients() == 0 {
-            clients.begin_global_drain();
-            self.draining.store(true, Ordering::Release);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Close admission, then stop everything the gate registered.
-    ///
-    /// The two halves are deliberately split. Closing and enumerating happens under
-    /// the gate, because that is what makes "nothing new is admitted" and "this is
-    /// the complete set" true together. Stopping happens *after* the gate is
-    /// released: a cancel, a join or a supervisor lock held here would make an
-    /// unrelated session's spawn wait for this client's teardown, and the plan
-    /// forbids exactly that.
-    ///
-    /// `starting` slots are cancelled by the gate already; this waits for their
-    /// answer. `running` slots already have a handle and are cancelled here.
-    pub async fn release_owner_and_stop(
-        &self,
-        client: &str,
-    ) -> Result<Vec<RootId>, RuntimeCoordinatorError> {
-        let roots = self.close_client_admission(client);
-        let released = self.foreground_commit_gate.release_owner(client);
-        for task in &released.running {
-            self.foreground_commit_gate.stopped(task);
-        }
-        for task in &released.starting {
-            // A starting slot may still be waiting for a factory. Its own token was
-            // cancelled under the gate, so the answer arrives without us holding
-            // anything; wait for the slot to settle rather than reporting success on
-            // an execution that may yet run.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while self.foreground_commit_gate.is_starting(task) && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }
-        // A release must not claim more than it proved. Slots still live here either
-        // ignored their cancellation or are running and their stop has not been
-        // recorded; reporting them is what lets a caller retry instead of believing a
-        // teardown succeeded.
-        let outstanding = released
-            .starting
-            .iter()
-            .chain(&released.running)
-            .filter(|task| self.foreground_commit_gate.is_unsettled(task))
-            .count();
-        if outstanding > 0 {
-            return Err(RuntimeCoordinatorError::StopUnproven {
-                outstanding,
-                roots: roots.clone(),
-            });
-        }
-        Ok(roots)
-    }
-
-    /// Every task the session's supervisor knows about, root included.
-    ///
-    /// Test hook: the assertions are about what was *registered*, so they must read
-    /// the live supervisor rather than a projection of it.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn children_of_root(&self, session: &RootSessionId) -> Vec<TaskId> {
-        lock_unpoisoned(&self.supervisors)
-            .get(session)
-            .map(|supervisor| {
-                supervisor
-                    .try_lock()
-                    .map(|supervisor| supervisor.task_ids())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default()
-    }
-
-    /// One watchdog scan that lists its candidates *before* the caller acts.
-    ///
-    /// Exists so a test can hold the scan's view of the world still while the
-    /// classification changes underneath it -- the exact shape of the race the
-    /// commit-time re-check defends against. Production calls
-    /// [`Self::evaluate_watchdogs`] directly; this only splits the two phases.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub async fn evaluate_watchdogs_with_stale_candidates(
-        &self,
-        now: DateTime<Utc>,
-        on_listed: impl FnOnce(),
-    ) -> Result<usize, RuntimeCoordinatorError> {
-        let watchdogs = lock_unpoisoned(&self.repository).active_attempt_watchdogs()?;
-        // The world changes after the scan read it.
-        on_listed();
-        let mut terminal_count = 0;
-        for watchdog in watchdogs {
-            let Some(outcome) = evaluate_watchdog(
-                &watchdog.snapshot.limits,
-                &watchdog.snapshot.observation,
-                now,
-            ) else {
-                continue;
-            };
-            let terminal = match outcome {
-                WatchdogOutcome::Stalled => WatchdogTerminal::Stalled,
-                WatchdogOutcome::TimedOut(kind) => WatchdogTerminal::TimedOut(kind),
-                WatchdogOutcome::BudgetExhausted(kind) => WatchdogTerminal::BudgetExhausted(kind),
-            };
-            let elapsed_secs = now
-                .signed_duration_since(watchdog.snapshot.observation.last_meaningful_at)
-                .num_seconds()
-                .max(0) as u64;
-            let evidence = WatchdogEvidence {
-                last_meaningful_event_id: watchdog.snapshot.last_meaningful_event_id,
-                last_meaningful_at: watchdog.snapshot.observation.last_meaningful_at,
-                elapsed_secs,
-                current_wait: watchdog.snapshot.current_wait.clone(),
-            };
-            if self
-                .record_watchdog_terminal(
-                    &watchdog.session_id,
-                    &watchdog.task_id,
-                    terminal,
-                    evidence,
-                )
-                .await?
-            {
-                terminal_count += 1;
-            }
-        }
-        Ok(terminal_count)
-    }
-
-    /// A task's active attempt, read from the live supervisor.
-    ///
-    /// Test hook: watchdog tests must name the attempt the durable row points at,
-    /// which is exactly the value a stale snapshot would disagree with.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn active_attempt_for_test(&self, task: &TaskId) -> Option<AttemptId> {
-        lock_unpoisoned(&self.supervisors)
-            .values()
-            .find_map(|supervisor| {
-                supervisor.try_lock().ok().and_then(|supervisor| {
-                    supervisor
-                        .task(task)
-                        .map(|task| task.active_attempt_id().clone())
-                })
-            })
-    }
-
-    /// How many registered executions have not been proven stopped.
-    ///
-    /// Test hook: a cancelled handle that was never settled would still count here,
-    /// so the assertion is about the gate's own bookkeeping rather than a projection.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn live_execution_count(&self) -> usize {
-        self.foreground_commit_gate.live_count()
-    }
-
-    /// The fixture's direct repository handle, for building the durable
-    /// contradictions the reader must refuse.
-    ///
-    /// Test hook only: production code never reaches around the coordinator to the
-    /// repository, and doing so here is the point -- a corrupt row is something the
-    /// production path cannot produce, so a test must be able to.
-    ///
-    /// Contention here is expected: the daemon's own threads take this lock while
-    /// the test is between statements. A bare `try_lock()` therefore turned ordinary
-    /// scheduling into a spurious `None` (and a `unwrap()` panic under the full
-    /// workspace run). Waiting is bounded so a real same-thread re-entry -- which
-    /// would deadlock a plain `lock()` -- still fails loudly instead of hanging.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn repository_for_test(&self) -> Option<std::sync::MutexGuard<'_, RuntimeRepository>> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match self.repository.try_lock() {
-                Ok(guard) => return Some(guard),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    return Some(poisoned.into_inner());
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the test repository stayed locked for 10s; a test hook is being \
-                         called while the guard is already held on this thread"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-            }
-        }
-    }
-
-    /// Marks a root's classification for the admission tests.
-    ///
-    /// Test hook only: the real writer is the authenticated prepare (Task 3/9). The
-    /// tests here need a root that is *already* pending or corrupt, and building one
-    /// through the real bridge would test the bridge instead of the gate.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn record_foreground_class_for_test(
-        &self,
-        root: &TaskId,
-        classification: crate::repository::foreground::ForegroundClassification,
-    ) -> Result<(), RuntimeCoordinatorError> {
-        lock_unpoisoned(&self.repository).record_foreground_root(
-            &crate::repository::foreground::PersistedForegroundRoot {
-                root: root.clone(),
-                classification,
-                binding_epoch: 0,
-                driver_epoch: 0,
-                owner_client_id: None,
-                admission: crate::repository::foreground::AdmissionState::Closed,
-                driver_bind_operation_id: None,
-            },
-        )?;
-        Ok(())
-    }
-
-    /// Runs the guard a spawn commit consults, without spawning.
-    ///
-    /// Exposed so a test can prove a pending or corrupt root is refused *by name*
-    /// instead of inferring it from a failed spawn that might have failed earlier.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn check_root_dispatchable_for_test(
-        &self,
-        session: &RootSessionId,
-    ) -> Result<(), RuntimeCoordinatorError> {
-        // `session_root` awaits the supervisor, which a synchronous test hook cannot
-        // do. The assertion here is about the *dispatch guard*, not about waiting, so
-        // a momentary busy supervisor is reported as such rather than being hidden.
-        let supervisor = self.supervisor(session)?;
-        let guard = supervisor
-            .try_lock()
-            .map_err(|_| RuntimeCoordinatorError::Supervisor("session is busy".to_string()))?;
-        let root = guard.root_task_id().clone();
-        drop(guard);
-        self.ensure_root_dispatchable(&root)
-    }
-
-    /// Installs a test barrier inside the admission protocol.
-    #[cfg(any(test, feature = "foreground-test-support"))]
-    pub fn install_test_barrier(
-        &self,
-        point: &'static str,
-        barrier: Arc<crate::foreground::TestBarrier>,
-    ) {
-        self.foreground_commit_gate
-            .install_test_barrier(point, barrier);
-    }
-
-    /// Settles a start that will never be attempted.
-    ///
-    /// A committed child can fail before the factory is reached (workspace
-    /// provisioning, a recovery gate, a provider profile refusal). The row and the
-    /// slot already exist, so the honest outcome is to record that the execution is
-    /// over rather than leave a starting slot that no one will ever answer for. The
-    /// permit is dropped here too: a parked permit is a second claim on a slot that
-    /// has none.
-    fn abandon_foreground_start(&self, task: &TaskId) {
-        lock_unpoisoned(&self.foreground_starting).remove(task);
-        self.foreground_commit_gate.stopped(task);
-    }
-
-    /// Every root a client owns, for reclamation and diagnostics.
-    pub fn owned_roots_of(&self, client: &str) -> Vec<RootId> {
-        lock_unpoisoned(&self.clients).roots_of(client)
-    }
-
     /// Whether a task's execution is proven to have stopped.
     ///
     /// Stays true after the lease is released, so a caller that checks late
@@ -4603,7 +3993,6 @@ impl RuntimeCoordinator {
         task: &TaskId,
         attempt: &str,
         confirmation: Option<&StopConfirmation>,
-        abnormal: bool,
     ) {
         let mut pending = lock_unpoisoned(&self.pending_stops);
         // Keep the first record: a later pass observes the same unconfirmed
@@ -4623,7 +4012,6 @@ impl RuntimeCoordinator {
                 confirmation: confirmation
                     .cloned()
                     .unwrap_or_else(StopConfirmation::never),
-                abnormal,
                 released: false,
                 sequence,
             },
@@ -4633,26 +4021,17 @@ impl RuntimeCoordinator {
     /// Releases the running lease for tasks whose joins have now been proven.
     ///
     /// Returns the tasks released in this call, so the caller can log or assert
-    /// on them. A task that ends abnormally is recorded in `root_owners` with
-    /// `recovery_required` before its lease goes, which keeps the reason visible
-    /// after a restart without changing the delivery or workspace retention rules.
+    /// on them.
     fn release_confirmed_stops(&self) -> Vec<TaskId> {
-        let confirmed: Vec<(TaskId, String, bool, u64)> = {
+        let confirmed: Vec<(TaskId, String, u64)> = {
             let pending = lock_unpoisoned(&self.pending_stops);
             pending
                 .iter()
                 .filter(|(_, entry)| !entry.released && entry.confirmation.is_stopped())
-                .map(|(task, entry)| {
-                    (
-                        task.clone(),
-                        entry.attempt.clone(),
-                        entry.abnormal,
-                        entry.sequence,
-                    )
-                })
+                .map(|(task, entry)| (task.clone(), entry.attempt.clone(), entry.sequence))
                 .collect()
         };
-        for (task, _attempt, abnormal, sequence) in &confirmed {
+        for (task, _attempt, sequence) in &confirmed {
             {
                 let mut pending = lock_unpoisoned(&self.pending_stops);
                 if let Some(entry) = pending.get_mut(task) {
@@ -4675,18 +4054,10 @@ impl RuntimeCoordinator {
                     }
                 }
             }
-            if *abnormal {
-                let repository = lock_unpoisoned(&self.repository);
-                let _ = crate::lifecycle::store::record_exit(
-                    &repository,
-                    &task.to_string(),
-                    ExitReason::Maintenance,
-                );
-            }
             let _ = sequence;
             self.release_resident_lease(task);
         }
-        confirmed.into_iter().map(|(task, _, _, _)| task).collect()
+        confirmed.into_iter().map(|(task, _, _)| task).collect()
     }
 
     /// The two capacities as they stand *now*.

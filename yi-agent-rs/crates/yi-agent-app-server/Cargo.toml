@@ -101,6 +101,6 @@ tempfile = "3"
 # `rename_thread_rows_for_test`). Integration tests in downstream crates (e.g.
 # `yi-agent/tests/e2e_resume.rs`) cannot see `#[cfg(test)]` items, and after the
 # SQLite migration they can no longer observe persistence by reading `<id>.jsonl`.
-# Mirrors `yi-agent-store`'s `foreground-test-support`: enabling it must never
+# Test-only observation hooks for integration tests. Enabling it must never
 # change production semantics, so `--all-features` in CI stays safe.
 test-support = []
