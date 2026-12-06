@@ -3191,3 +3191,124 @@ async fn subagent_role_rpc_requires_control_scope() {
     );
     h.shutdown().await;
 }
+
+/// 界面语言：`ui/settings/read` 缺省回 `auto`，write 落盘后可读回。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_language_round_trips() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = pin_test_config(dir.path());
+    let mut h = Harness::with_config(cfg, build_test_agent, Duration::from_secs(5));
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["result"]["language"], "auto",
+        "default before any write: {v}"
+    );
+
+    // 大小写敏感地落盘：写 `ZH-CN` 也必须读回规范的 `zh-CN`。
+    h.send(
+        r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/write","params":{"language":"ZH-CN"}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+    assert!(v.get("error").is_none(), "{v}");
+
+    h.send(r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["result"]["language"], "zh-CN", "{v}");
+    assert_eq!(
+        crate::settings_store::load_language(dir.path()),
+        crate::settings_store::Language::ZhCn,
+        "the choice must be on disk for the next boot"
+    );
+
+    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/write","params":{"language":"en"}}"#)
+        .await;
+    let v = read_response(&mut h, 5).await;
+    assert!(v.get("error").is_none(), "{v}");
+    h.send(r#"{"jsonrpc":"2.0","id":6,"method":"ui/settings/read","params":{}}"#)
+        .await;
+    let v = read_response(&mut h, 6).await;
+    assert_eq!(v["result"]["language"], "en", "{v}");
+    h.shutdown().await;
+}
+
+/// 非法语言必须被拒绝（先校验后落盘），且同请求里有效的 `theme` 不得被写一半。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_rejects_an_unknown_language() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = pin_test_config(dir.path());
+    let mut h = Harness::with_config(cfg, build_test_agent, Duration::from_secs(5));
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"theme":"light","language":"fr"}}"#)
+        .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(v["error"]["code"], serde_json::json!(-32602), "{v}");
+
+    // 非字符串同样非法：非法值不该落盘，也不该把同请求的 theme 写一半。
+    h.send(r#"{"jsonrpc":"2.0","id":3,"method":"ui/settings/write","params":{"language":5}}"#)
+        .await;
+    let v = read_response(&mut h, 3).await;
+    assert_eq!(v["error"]["code"], serde_json::json!(-32602), "{v}");
+
+    assert_eq!(
+        crate::settings_store::load_language(dir.path()),
+        crate::settings_store::Language::Auto,
+        "a rejected value must not be persisted"
+    );
+    assert_eq!(
+        crate::settings_store::load(dir.path()),
+        crate::settings_store::Theme::Auto,
+        "a rejected language must not write half of the request"
+    );
+
+    // 反向：language 合法但 theme 非法时，language 同样**不能**先落盘。
+    // 校验必须先于任何持久化，否则多键请求会留下「只写了一半」的磁盘状态。
+    h.send(r#"{"jsonrpc":"2.0","id":4,"method":"ui/settings/write","params":{"language":"en","theme":"bogus"}}"#)
+        .await;
+    let v = read_response(&mut h, 4).await;
+    assert_eq!(v["error"]["code"], serde_json::json!(-32602), "{v}");
+    assert_eq!(
+        crate::settings_store::load_language(dir.path()),
+        crate::settings_store::Language::Auto,
+        "language must not be persisted when a sibling key in the same request is invalid"
+    );
+
+    // 同口径：合法的 font_scale 也不得在 tag_names 非法时先落盘。
+    h.send(r#"{"jsonrpc":"2.0","id":5,"method":"ui/settings/write","params":{"font_scale_desktop":"large","tag_names":{"bad":"x"}}}"#)
+        .await;
+    let v = read_response(&mut h, 5).await;
+    assert_eq!(v["error"]["code"], serde_json::json!(-32602), "{v}");
+    assert_eq!(
+        crate::settings_store::load_font_scale(
+            dir.path(),
+            crate::settings_store::FontScalePlatform::Desktop
+        ),
+        None,
+        "font_scale must not be persisted when tag_names in the same request is invalid"
+    );
+    h.shutdown().await;
+}
+
+/// 语言落盘后必须广播全局帧 `ui/language/updated`，让其它设备立即跟随。
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_settings_write_broadcasts_language_updated() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = pin_test_config(dir.path());
+    let mut h = Harness::with_config(cfg, build_test_agent, Duration::from_secs(5));
+    initialize(&mut h).await;
+
+    h.send(r#"{"jsonrpc":"2.0","id":2,"method":"ui/settings/write","params":{"language":"en"}}"#)
+        .await;
+    let v = read_response(&mut h, 2).await;
+    assert!(v.get("error").is_none(), "{v}");
+
+    let ev = read_until_method(&mut h, "ui/language/updated").await;
+    assert_eq!(ev["params"]["language"], "en", "{ev}");
+    h.shutdown().await;
+}

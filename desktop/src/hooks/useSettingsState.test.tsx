@@ -4,12 +4,14 @@ import { act, renderHook } from "@testing-library/react";
 import { useSettingsState } from "./useSettingsState";
 import { FONT_SCALE_STORAGE_KEY, type FontScale } from "../lib/fontScale";
 import { SYSTEM_LIGHT_QUERY } from "../lib/theme";
+import { LANGUAGE_STORAGE_KEY } from "../lib/language";
 
 afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   delete document.documentElement.dataset.fontScale;
   delete document.documentElement.dataset.theme;
+  document.documentElement.lang = "";
 });
 
 /** 一个只回成功的 RPC 替身：记录每次 `ui/settings/write` 的参数。 */
@@ -201,5 +203,87 @@ describe("useSettingsState theme", () => {
       params: { theme: "auto" },
     });
     expect(hook.result.current.theme).toBe("auto");
+  });
+});
+
+/**
+ * 语言：三态偏好，写 `language` 键，与主题/字号同一套「乐观更新 + 失败回退」。
+ *
+ * 除了落盘，它还要产出界面语言——`document.documentElement.lang` 是 `resolveLanguage`
+ * 的结果（二态），localStorage 里存的却是原始偏好（三态）。混成一个会让
+ * 「跟随系统」在系统语言变化后失去意义。
+ */
+describe("useSettingsState language", () => {
+  it("defaults to follow-system and prefers the cached preference", () => {
+    expect(mount().result.current.language).toBe("auto");
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    expect(mount().result.current.language).toBe("en");
+  });
+
+  it("writes the raw preference and applies the resolved locale", async () => {
+    const rpc = okRpc();
+    const hook = mount({ rpc });
+    await act(async () => {
+      hook.result.current.changeLanguage("en");
+      await Promise.resolve();
+    });
+    expect(rpc.calls).toContainEqual({
+      method: "ui/settings/write",
+      params: { language: "en" },
+    });
+    expect(hook.result.current.language).toBe("en");
+    expect(document.documentElement.lang).toBe("en");
+    // 缓存存的是偏好本身，"en" 恰好与解析结果相同，再验一次 auto 才分得清。
+    expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("en");
+    expect(hook.result.current.confirmedLanguageRef.current).toBe("en");
+  });
+
+  it("caches the raw preference rather than the resolved locale", async () => {
+    const hook = mount();
+    await act(async () => {
+      hook.result.current.changeLanguage("auto");
+      await Promise.resolve();
+    });
+    // 测试环境 auto 解析为 zh-CN，但偏好必须原样存 "auto"。
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("auto");
+  });
+
+  it("rolls back to the confirmed preference when the write fails", async () => {
+    const setCurrentError = vi.fn();
+    const failing = { request: () => Promise.reject(new Error("boom")) };
+    const hook = renderHook(() =>
+      useSettingsState({
+        rpc: () => failing as never,
+        force: vi.fn(),
+        setCurrentError,
+        isMobile: false,
+      }),
+    );
+    await act(async () => {
+      hook.result.current.changeLanguage("en");
+      await Promise.resolve();
+    });
+    expect(hook.result.current.language).toBe("auto");
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(setCurrentError).toHaveBeenCalled();
+  });
+
+  it("accepts the choice locally when there is no client", async () => {
+    // 未连接时没有可写的通道：保持乐观值，不报错（与主题/字号同一口径）。
+    const hook = renderHook(() =>
+      useSettingsState({
+        rpc: () => null,
+        force: vi.fn(),
+        setCurrentError: vi.fn(),
+        isMobile: false,
+      }),
+    );
+    await act(async () => {
+      hook.result.current.changeLanguage("en");
+      await Promise.resolve();
+    });
+    expect(hook.result.current.language).toBe("en");
+    expect(hook.result.current.confirmedLanguageRef.current).toBe("en");
   });
 });

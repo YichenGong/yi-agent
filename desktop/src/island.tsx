@@ -21,6 +21,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { DynamicIsland } from "./components/DynamicIsland";
+import { I18nProvider } from "./lib/i18n";
+import { readCachedLanguage, type Language } from "./lib/language";
 import type { IslandModel } from "./lib/island/model";
 import { islandModelIsEmpty } from "./lib/island/model";
 import {
@@ -59,6 +61,9 @@ function clearTimer(slot: { current: number | null }): void {
 
 function IslandRoot() {
   const [model, setModel] = useState<IslandModel>(EMPTY);
+  // 界面语言偏好：首帧直接读主窗口缓存，避免先画一帧中文再跳英文。主窗口切换
+  // 语言时靠下面的 appearance 订阅（storage 事件 + 每秒对账）把新偏好推进来。
+  const [language, setLanguage] = useState<Language>(() => readCachedLanguage() ?? "auto");
   // 主屏物理刘海几何。默认「无刘海」：AppKit 探测回来之前按无刘海排布（220px
   // 药丸），比先猜一个 180px 的空洞要稳——猜错会先闪出一条假的刘海占位。
   const [screen, setScreen] = useState<ScreenNotchInfo>(DEFAULT_SCREEN_NOTCH);
@@ -155,13 +160,13 @@ function IslandRoot() {
     // 后者不能只靠 `storage` 事件（跨 WebView 是否派发不可靠），见 appearance.ts。
     const timer = setInterval(() => {
       setNow(Date.now());
-      reconcileAppearance();
+      reconcileAppearance(setLanguage);
     }, 1000);
     return () => clearInterval(timer);
   }, []);
 
-  // 字号跟随主窗口；主题由 appearance.ts 锁成纯黑，这里不用管。
-  useEffect(() => watchAppearance(), []);
+  // 字号与界面语言跟随主窗口；主题由 appearance.ts 锁成纯黑，这里不用管。
+  useEffect(() => watchAppearance(setLanguage), []);
 
   // ── 模型变化：短路 / peek 判定 ───────────────────────────────────────────
   //
@@ -340,17 +345,19 @@ function IslandRoot() {
   }, [phase]);
 
   return (
-    <DynamicIsland
-      model={model}
-      now={now}
-      onOpen={open}
-      screen={screen}
-      phase={phase}
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
-      onCompactClick={handleCompactClick}
-      onCollapseTransitionEnd={handleCollapseTransitionEnd}
-    />
+    <I18nProvider language={language}>
+      <DynamicIsland
+        model={model}
+        now={now}
+        onOpen={open}
+        screen={screen}
+        phase={phase}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+        onCompactClick={handleCompactClick}
+        onCollapseTransitionEnd={handleCollapseTransitionEnd}
+      />
+    </I18nProvider>
   );
 }
 

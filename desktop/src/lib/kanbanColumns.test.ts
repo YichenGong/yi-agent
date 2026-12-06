@@ -16,7 +16,9 @@ import {
   parseMergeBlock,
   toCards,
   visibleDoneCards,
+  getColumnTitles,
 } from "./kanbanColumns";
+import { setActiveLocale } from "./i18n";
 
 describe("toCards", () => {
   it("把九种状态映射到四列", () => {
@@ -528,5 +530,44 @@ describe("extended card fields & board meta", () => {
       cards: [{ id: "d", state: "done", enqueued_at: "2026-12-04T08:00:00Z", terminal_at: "2026-12-04T10:00:00Z" }],
     });
     expect(cardPrimaryTimestamp(doneCard)).toBe("2026-12-04T10:00:00Z");
+  });
+});
+
+describe("localization", () => {
+  it("localizes column titles, status labels, and relative time", () => {
+    setActiveLocale("en");
+    try {
+      expect(getColumnTitles()).toEqual({
+        queued: "Queued",
+        doing: "In progress",
+        needDecision: "Needs attention",
+        done: "Done",
+      });
+      const cardOf = (patch: Partial<KanbanCard>): KanbanCard => ({
+        id: "c",
+        title: "t",
+        state: "queued",
+        column: "queued",
+        kind: "implementation",
+        stale: false,
+        merging: false,
+        ...patch,
+      });
+      expect(cardStatusLabel(cardOf({ state: "running", merging: true }))).toBe("Merging");
+      expect(cardStatusLabel(cardOf({ state: "merge_queued", mergeQueuePosition: 2 }))).toBe(
+        "Merge queue #2",
+      );
+      expect(cardStatusLabel(cardOf({ state: "merge_queued" }))).toBe("In merge queue");
+      expect(cardStatusLabel(cardOf({ state: "awaiting_merge" }))).toBe("Awaiting merge");
+      expect(
+        cardStatusLabel(cardOf({ state: "running", stale: true })),
+      ).toBe("Running · lost contact");
+      const now = Date.parse("2026-12-04T12:00:00Z");
+      expect(formatRelativeTime("2026-12-04T11:59:30Z", now)).toBe("Just now");
+      expect(formatRelativeTime("2026-12-04T11:45:00Z", now)).toBe("15 min ago");
+      expect(formatRelativeTime("2026-12-04T09:00:00Z", now)).toBe("3 hr ago");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
   });
 });

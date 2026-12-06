@@ -11,6 +11,7 @@
 
 import { MAX_IMAGE_BYTES } from "./attachmentLimits";
 import { RPC } from "./routes";
+import { t } from "./i18n";
 
 /** 与 app-server 的 `image_upload::UPLOAD_CHUNK_BYTES` 保持一致（512 KiB）。 */
 export const UPLOAD_CHUNK_BYTES = 512 * 1024;
@@ -66,7 +67,8 @@ function jpegName(name: string): string {
 function readBytes(file: File): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(reader.error ?? new Error(`无法读取文件：${file.name}`));
+    reader.onerror = () =>
+      reject(reader.error ?? new Error(t("common.error.imageReadFailed", { name: file.name })));
     reader.onload = () => {
       const result = reader.result;
       resolve(result instanceof ArrayBuffer ? new Uint8Array(result) : new Uint8Array(0));
@@ -92,10 +94,7 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 /** 转码失败时的统一说法：说清「为什么不行」和「怎么办」，不要静默上传 HEIC。 */
 function heicFailure(file: File): Error {
-  return new Error(
-    `无法转码 HEIC 图片「${file.name}」：当前设备不能在浏览器里解码 HEIC。` +
-      `请在系统相册里把它导出为 JPEG 后重试。`,
-  );
+  return new Error(t("common.error.heicTranscode", { name: file.name }));
 }
 
 /**
@@ -112,8 +111,11 @@ function heicFailure(file: File): Error {
 function transcodedTooLarge(file: File): Error {
   const limit = Math.round(MAX_IMAGE_BYTES / (1024 * 1024));
   return new Error(
-    `转码后的图片「${file.name}」超过 ${limit} MB 上限（约 ${(file.size / (1024 * 1024)).toFixed(1)} MB）；` +
-      `请先把它裁小或降低分辨率后重试。`,
+    t("common.error.transcodedTooLarge", {
+      name: file.name,
+      limit: String(limit),
+      size: (file.size / (1024 * 1024)).toFixed(1),
+    }),
   );
 }
 
@@ -163,7 +165,7 @@ async function transcodeHeicToJpeg(file: File): Promise<File> {
 function readUploadId(raw: unknown): string {
   const uploadId = (raw as { uploadId?: unknown } | null)?.uploadId;
   if (typeof uploadId !== "string" || uploadId.length === 0) {
-    throw new Error("image/upload/begin 的响应缺少 uploadId");
+    throw new Error(t("common.image.missingUploadId"));
   }
   return uploadId;
 }
@@ -172,7 +174,7 @@ function readUploadId(raw: unknown): string {
 function readCommittedPath(raw: unknown): string {
   const path = (raw as { path?: unknown } | null)?.path;
   if (typeof path !== "string" || path.length === 0) {
-    throw new Error("image/upload/commit 的响应缺少 path");
+    throw new Error(t("common.image.missingCommittedPath"));
   }
   return path;
 }

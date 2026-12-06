@@ -24,6 +24,8 @@ import { useProcessState } from "./hooks/useProcessState";
 import { useSessionState } from "./hooks/useSessionState";
 import { useSubagentTrace } from "./hooks/useSubagentTrace";
 import { useSettingsState } from "./hooks/useSettingsState";
+import { I18nProvider, t as translate } from "./lib/i18n";
+import { resolveLanguage } from "./lib/language";
 import { RpcClient, type RequestFn } from "./lib/rpc";
 import { defaultRedeem } from "./pairing";
 import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
@@ -42,7 +44,7 @@ import { KanbanGuideModal } from "./components/KanbanGuideModal";
 import {
   hasSeenKanbanGuide,
   markKanbanGuideSeen,
-  SUPERPOWERS_INSTALL_PROMPT,
+  superpowersInstallPrompt,
 } from "./lib/kanbanGuide";
 import { SideBackBar } from "./components/SideBackBar";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
@@ -86,10 +88,7 @@ import {
 } from "./lib/subagents";
 import { activeProcessCount, aggregateProcessStatus } from "./lib/processes";
 import { traceTargetKey } from "./lib/subagentTraceSubscription";
-import {
-  DEFAULT_TAG_NAMES,
-  type TagId,
-} from "./lib/threadTags";
+import { resolveTagNames, type TagId } from "./lib/threadTags";
 import { SubscriptionWindow } from "./lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "./lib/transcriptEviction";
 import type { UsageTotals } from "./lib/protocol";
@@ -356,7 +355,7 @@ export default function App() {
    * ——那会拿宿主去读一张属于父会话、在旁支进程里根本不存在的图。
    */
   const rejectImageRead = useMemo<ImageReadCall>(
-    () => () => Promise.reject(new Error("旁问不读取父会话的图片")),
+    () => () => Promise.reject(new Error(translate("app.sideImageReadForbidden"))),
     [],
   );
 
@@ -524,9 +523,15 @@ export default function App() {
   const initialListCache = useRef(
     isRemoteClient() ? readListCache() : readListCache(localStorage, DESKTOP_THREAD_LIST_CACHE_KEY),
   ).current;
-  /** 标签显示名（6 键齐全）。默认名来自 threadTags.ts，服务端只给覆盖项。 */
-  const [tagNames, setTagNames] =
-    useState<Record<TagId, string>>(DEFAULT_TAG_NAMES);
+  /**
+   * 标签显示名（6 键齐全）。默认名来自 threadTags.ts，服务端只给覆盖项。
+   *
+   * 存的是**原始覆盖项**，完整映射在渲染时按当前语言现算：若在握手时就把默认名
+   * 合并进 state，合并那一瞬的语言会被冻结，切到英文后侧栏标签仍是中文
+   * （`DEFAULT_TAG_NAMES` 是模块加载时的兼容导出）。`prefs.language` 一变，
+   * `useMemo` 重算，默认名随之换语言；用户自定义的覆盖项原样保留。
+   */
+  const [tagOverrides, setTagOverrides] = useState<Record<string, string>>({});
   /**
    * 宿主的构建类型（`build/info`）。`null` = 还不知道，此时**不**渲染「实验功能」
    * Tab——宁可晚一帧出现，也不要在 stable 上闪一个必然报错的面板。
@@ -918,6 +923,23 @@ export default function App() {
     isMobile,
   });
 
+  const languageLocale = resolveLanguage(prefs.language);
+  const tagNames = useMemo<Record<TagId, string>>(
+    () => resolveTagNames(tagOverrides, languageLocale),
+    [tagOverrides, languageLocale],
+  );
+
+  /**
+   * 本组件自己的翻译函数：**绑定当前语言偏好**。
+   *
+   * `App` 自己渲染在最后那层 `<I18nProvider>` 之外（Provider 在 return 里才包住
+   * `shell`/`body`），所以不能靠模块级 `t()`——模块级 locale 要等 Provider 渲染
+   * 才同步，而 App 的字符串在 Provider 之前就求值了。这里按 `prefs.language`
+   * 显式解析二态语言，语言一改 `prefs` 重渲染，所有回调与 JSX 自然换语言。
+   */
+  const tr = (key: Parameters<typeof translate>[0], params?: Parameters<typeof translate>[1]) =>
+    translate(key, params, resolveLanguage(prefs.language));
+
   // 会话关注点（当前会话 id/会话列表与置顶/最近目录/侧栏抽屉/详情栈与右侧
   // 详情栏开合，连同它们的 ref 影子与读取器）整体搬进 hook，见
   // `hooks/useSessionState.ts`。跨关注点的编排不在这里：`selectThread`/
@@ -1294,7 +1316,7 @@ export default function App() {
         setKanbanGuideOpen(true);
       }
     } catch (e) {
-      setCurrentError(`添加看板失败：${formatError(e)}`);
+      setCurrentError(tr("app.kanbanAddFailed", { error: formatError(e) }));
       force((v) => v + 1);
     }
   };
@@ -1314,7 +1336,7 @@ export default function App() {
       if (kanbanProject === cwd) setKanbanProject(null);
       await refreshKanbanAdded();
     } catch (e) {
-      setCurrentError(`移除看板失败：${formatError(e)}`);
+      setCurrentError(tr("app.kanbanRemoveFailed", { error: formatError(e) }));
       force((v) => v + 1);
     }
   };
@@ -2195,7 +2217,7 @@ export default function App() {
           settled = true;
           clearWatchdog(watchdog);
           if (v.session.items.length === 0) {
-            failSync(id, "内容加载超时，请重试");
+            failSync(id, tr("app.loadTimeout"));
           } else {
             v.syncState = "synced";
             force((n) => n + 1);
@@ -2350,7 +2372,7 @@ export default function App() {
     const activationFailed = (reason: string) => {
       if (!currentAttempt()) return;
       coldView.activationError = reason;
-      coldView.session.lastError = `运行环境未就绪：${reason}；请重新选择此会话以重试`;
+      coldView.session.lastError = tr("app.runtimeNotReady", { reason });
       warm.current.delete(id);
       force((v) => v + 1);
     };
@@ -2380,7 +2402,7 @@ export default function App() {
         replayStarted = true;
         replaySession.beginReplay();
         watchdog = createWatchdog(SYNC_IDLE_TIMEOUT_MS, () => {
-          if (currentAttempt()) failSync(id, "内容加载超时，请重试");
+          if (currentAttempt()) failSync(id, tr("app.loadTimeout"));
         });
         syncWatchdogs.current.set(id, watchdog);
         force((v) => v + 1);
@@ -2449,14 +2471,16 @@ export default function App() {
         const view = store.peek(id);
         if (view?.session === replaySession) {
           if (reconciled || !replayStarted) {
-            activationFailed(localPreparation ? "激活失败" : formatError(e));
+            activationFailed(
+              localPreparation ? tr("app.activationFailed") : formatError(e),
+            );
           } else {
             failSync(id, formatError(e));
             // Disposal may reject replay before the replacement client is
             // created. Preserve the same local recovery gate even after this
             // attempt's finally removes its pending entry.
             if (localPreparation && e instanceof ConnectionError) {
-              activationFailed("激活失败");
+              activationFailed(tr("app.activationFailed"));
             }
           }
         }
@@ -2678,7 +2702,7 @@ export default function App() {
         // 等待期间会话开跑了（别的端启动）：服务端已持有它，不当作失败。
         if (now === view && !(now.status === "running" || now.status === "awaiting_approval")) {
           now.runtimeState = "cold";
-          now.activationError = timedOut ? "激活超时" : formatError(e);
+          now.activationError = timedOut ? tr("app.activationTimeout") : formatError(e);
           force((n) => n + 1);
         } else if (now === view) {
           now.runtimeState = "active";
@@ -3046,20 +3070,21 @@ export default function App() {
         const count = first.active_children ?? 0;
         const lines: string[] = [];
         if (count > 0) {
-          lines.push(
-            `这个会话还有 ${count} 个子代理正在运行，删除会一并终止它们。`,
-          );
+          lines.push(tr("app.delete.childrenRunning", { count }));
         }
         if (first.worktree) {
           lines.push(
             first.worktree.action === "remove"
-              ? `将一并删除卡片 worktree：${first.worktree.path}（${first.worktree.reason}）`
-              : `卡片 worktree 将保留：${first.worktree.reason}`,
+              ? tr("app.delete.worktreeRemove", {
+                  path: first.worktree.path,
+                  reason: first.worktree.reason,
+                })
+              : tr("app.delete.worktreeKeep", { reason: first.worktree.reason }),
           );
         }
         // 兜底：后端返回了需要确认、却没给出任何可读原因时，绝不弹空框。
-        if (lines.length === 0) lines.push("删除不可逆。");
-        lines.push("继续？");
+        if (lines.length === 0) lines.push(tr("app.delete.irreversible"));
+        lines.push(tr("app.delete.continue"));
         const ok = window.confirm(lines.join("\n"));
         if (!ok) return { status: "cancelled" };
         const forced = await c.request<{
@@ -3084,7 +3109,10 @@ export default function App() {
       // 会话已删除，应用内无法重删；这里把残留的 worktree 路径与 git 报错原样
       // 告诉用户，让他能自己去处理，而不是让目录无声地留在磁盘上。
       window.alert(
-        `卡片 worktree 未能删除，仍保留在：${failed.path}\n原因：${failed.reason}`,
+        tr("app.delete.worktreeLeft", {
+          path: failed.path,
+          reason: failed.reason,
+        }),
       );
     }
     // dismissedApprovals 以 approval id 为键;删除 thread 前先摘掉它名下那条
@@ -3181,7 +3209,7 @@ export default function App() {
       sess.setGroups(prevGroups);
       sess.setPinned(prevPinned);
       force((v) => v + 1);
-      setCurrentError(`更换组长头像失败：${formatError(e)}`);
+      setCurrentError(tr("app.avatarFailed", { error: formatError(e) }));
     }
   };
 
@@ -3211,7 +3239,7 @@ export default function App() {
   const summarizeBatchErrors = (errors: string[], total: number): string =>
     errors.length === 1 && total === 1
       ? errors[0]
-      : `${errors.length}/${total} 项操作失败：${errors[0]}`;
+      : tr("app.batchErrors", { failed: errors.length, total, first: errors[0] });
 
   /**
    * 批量删除：**串行**逐条走完整删除流程。
@@ -3389,7 +3417,7 @@ export default function App() {
       toppedUp,
       warm,
       setStatus,
-      setTagNames,
+      setTagOverrides,
       force,
       markThreadRead,
       notifySyncActivity: (id) => notifySyncActivity.current(id),
@@ -3423,7 +3451,7 @@ export default function App() {
       store,
       isMobile,
       setStatus,
-      setTagNames,
+      setTagOverrides,
       setCurrentError,
       setBuildKind,
       setLeadAgentEnabled,
@@ -3531,11 +3559,11 @@ export default function App() {
             // activation or a permanently syncing transcript with no retry.
             const view = store.peek(id);
             if (view?.syncState === "syncing") {
-              failSync(id, "连接已重建，内容尚未加载完成，请重试恢复会话");
+              failSync(id, tr("app.connectionRebuiltSync"));
             }
             if (view && connection.slot === LOCAL_SLOT && !isRemoteClient()) {
-              view.activationError = "连接已重建";
-              view.session.lastError = "连接已重建，请重新选择此会话以重试";
+              view.activationError = tr("app.connectionRebuilt");
+              view.session.lastError = tr("app.connectionRebuiltRetry");
               warm.current.delete(id);
               force((v) => v + 1);
             }
@@ -3698,7 +3726,7 @@ export default function App() {
       // 压缩要动服务端正在跑的上下文：运行中/待审批时拒绝，提示与其它命令同款。
       if (isCompactBlockedByTurn(view)) {
         if (!isRetry) {
-          session.notice("/compact 需等待当前任务结束或先 Stop");
+          session.notice(tr("app.compactBusy"));
           force((v) => v + 1);
         }
         return false;
@@ -3715,10 +3743,10 @@ export default function App() {
             phase: "failed",
             startedAt,
             finishedAt: startedAt,
-            error: "运行环境尚未就绪，压缩已取消",
+            error: tr("app.compactNotReady"),
           });
         } else {
-          session.notice("运行环境尚未就绪，压缩已取消");
+          session.notice(tr("app.compactNotReady"));
         }
         force((v) => v + 1);
         return false;
@@ -3775,7 +3803,7 @@ export default function App() {
             phase: "failed",
             startedAt,
             finishedAt,
-            error: r.error ?? "未知结果",
+            error: r.error ?? tr("app.unknownResult"),
           });
         }
       } catch (e) {
@@ -3827,7 +3855,7 @@ export default function App() {
     if (known && !isMobile &&
         (session.turnActive || view.status === "running" || view.status === "awaiting_approval") &&
         !canRunSlashDuringTurn(name)) {
-      session.notice(`/${name} 需等待当前任务结束或先 Stop`);
+      session.notice(tr("app.slashBusy", { name }));
       force(v => v + 1);
       return false;
     }
@@ -3840,7 +3868,7 @@ export default function App() {
       case "usage": {
         const u = session.usage;
         if (!u) {
-          session.notice("本会话还没有用量记录");
+          session.notice(tr("app.noUsageYet"));
           break;
         }
         // 上下文上限按**当前会话**取（与 `/config` 同一条路）：进程级快照的
@@ -3920,8 +3948,8 @@ export default function App() {
           accepted = false;
           session.notice(
             (e as { code?: number })?.code === -32012
-              ? "这个会话正在运行，跑完再 fork"
-              : `分叉失败: ${formatError(e)}`,
+              ? tr("app.forkRunning")
+              : tr("app.forkFailed", { error: formatError(e) }),
           );
           break;
         }
@@ -3939,7 +3967,7 @@ export default function App() {
         // 先轻量激活，失败就明确告知并保留界面。
         if (isRemoteClient() && !(await ensureRuntimeActive(id))) {
           accepted = false;
-          session.notice("运行环境尚未就绪，清空已取消");
+          session.notice(tr("app.clearNotReady"));
           break;
         }
         try {
@@ -3951,11 +3979,11 @@ export default function App() {
           // 冷启预填会把刚清掉的内容画回来。
           deleteCachedContent(id);
           cachedAt.current.delete(id);
-          session.notice("对话已清空");
+          session.notice(tr("app.cleared"));
         } catch (e) {
           accepted = false;
           // 失败绝不清界面:否则会出现"看着清了、服务端还记得"的假象。
-          session.notice(`清空失败: ${formatError(e)}`);
+          session.notice(tr("app.clearFailed", { error: formatError(e) }));
         }
         break;
       case "compact":
@@ -3970,7 +3998,7 @@ export default function App() {
         session.noticeBody({
           kind: "help",
           target: null,
-          error: `未知命令: /${name}`,
+          error: tr("app.unknownCommand", { name }),
         });
         break;
     }
@@ -4005,7 +4033,7 @@ export default function App() {
     // 完整上下文，其实一条都没到。这是加 failed 时最容易漏的一处。
     const connecting = !isRemoteClient() && status !== "connected";
     if (offline || connecting) {
-      store.view(id).session.lastError = "正在连接，请稍候";
+      store.view(id).session.lastError = tr("app.connectingWait");
       force((v) => v + 1);
       return false;
     }
@@ -4013,7 +4041,7 @@ export default function App() {
     // 落进一个可能已被别的端删掉的会话。**只拦远端**：桌面端本地模式下没有这层
     // 不一致，保持原有行为。
     if (isRemoteClient() && !listSyncedRef.current) {
-      store.view(id).session.lastError = "正在同步，请稍候";
+      store.view(id).session.lastError = tr("app.syncingWait");
       force((v) => v + 1);
       return false;
     }
@@ -4029,7 +4057,9 @@ export default function App() {
     }
     const activationError = store.peek(id)?.activationError;
     if (activationError) {
-      store.view(id).session.lastError = `运行环境未就绪：${activationError}；请重新选择此会话以重试`;
+      store.view(id).session.lastError = tr("app.runtimeNotReady", {
+        reason: activationError,
+      });
       force((v) => v + 1);
       return false;
     }
@@ -4038,7 +4068,7 @@ export default function App() {
       const target = store.peek(id);
       const revision = selectionRevision.current;
       const submittedDraft = target?.draft;
-      const preparing = "运行环境正在准备，完成后发送；切换会话或修改草稿将取消本次发送";
+      const preparing = tr("app.preparingSend");
       // 「这次等待还作数吗」的**唯一**判据。延迟提示与超时分支都要用它：窗口内
       // 换了会话/改了草稿/换了连接/进了旁支，就不该再弹等待条，也不该续发。
       const isStillWaiting = () =>
@@ -4080,7 +4110,7 @@ export default function App() {
           target &&
           (target.session.lastError === preparing || (!noticeShown && isStillWaiting()))
         ) {
-          target.session.lastError = "运行环境仍未就绪，本次发送已取消；草稿已保留，请稍后重新发送";
+          target.session.lastError = tr("app.sendCancelledNotReady");
           force((v) => v + 1);
         }
         return false;
@@ -4093,7 +4123,9 @@ export default function App() {
         // 400ms 内唤醒就失败了：等待条还没来得及出现，若不在这里说原因，用户
         // 会以为点击发送毫无反应。草稿原样保留，重试走点击发送那条路。
         if (isStillWaiting() && target?.activationError) {
-          target.session.lastError = `运行环境未就绪：${target.activationError}；请重新选择此会话以重试`;
+          target.session.lastError = tr("app.runtimeNotReady", {
+        reason: target.activationError,
+      });
           force((v) => v + 1);
         }
         return false;
@@ -4103,7 +4135,8 @@ export default function App() {
     const syncState = store.peek(id)?.syncState;
     if (syncState === "syncing" || syncState === "failed") {
       store.view(id).session.lastError = syncState === "failed"
-        ? "内容尚未加载完成，请先重试" : "正在同步，请稍候";
+        ? tr("app.contentNotLoaded")
+            : tr("app.syncingWait");
       force((v) => v + 1);
       return false;
     }
@@ -4119,7 +4152,7 @@ export default function App() {
     const session = view.session;
     if (files.length > 0 &&
         (session.turnActive || view.status === "running" || view.status === "awaiting_approval")) {
-      session.lastError = "当前任务进行中，附件需等待结束或先停止后发送";
+      session.lastError = tr("app.sendBlockedAttachment");
       force(v => v + 1);
       return false;
     }
@@ -4208,7 +4241,7 @@ export default function App() {
           warm.current.delete(id);
           inFlightResume.current.delete(id);
           store.view(id).session.lastError =
-            "会话内容已在别处被清空，正在重新加载";
+            tr("app.clearedElsewhere");
           // 发送没有成功：乐观回声必须回滚，否则转录里会留下一条「已发出」的幽灵
           // 消息（与下方的普通失败路径一致）。草稿与待发附件保留，用户确认后可重发
           //（spec §7.3「草稿保留」）。
@@ -4257,16 +4290,17 @@ export default function App() {
     const threadId = await newThread(targetProject);
     if (!threadId) {
       // 抛给弹窗内联展示：弹窗不关，用户还能重试或改用手动命令。
-      throw new Error("无法创建安装会话，请检查连接后重试");
+      throw new Error(tr("app.installSessionFailed"));
     }
     markKanbanGuideSeen();
     setKanbanGuideOpen(false);
     // 显式带上 `threadId`：`newThread` 末尾还有一次 `refreshThreads()`，期间用户
     // 切了会话的话 `store.currentId` 已经不是这一条了。
-    const sent = await send(SUPERPOWERS_INSTALL_PROMPT, threadId);
+    // 指令是要**发出去的消息内容**：按发送时的界面语言取，而不是模块加载时的。
+    const sent = await send(superpowersInstallPrompt(), threadId);
     if (!sent) {
       store.view(threadId).session.lastError =
-        "已创建安装会话，但发送安装指令失败，请稍后重试";
+        tr("app.installSendFailed");
       force((v) => v + 1);
     }
   };
@@ -4296,11 +4330,11 @@ export default function App() {
       filters: [
         // 默认项是并集：一次选择里文档与图片都能选。
         {
-          name: "全部支持的格式",
+          name: tr("app.filter.all"),
           extensions: [...ATTACHMENT_EXTENSIONS, ...IMAGE_EXTENSIONS],
         },
-        { name: "文档", extensions: [...ATTACHMENT_EXTENSIONS] },
-        { name: "图片", extensions: [...IMAGE_EXTENSIONS] },
+        { name: tr("app.filter.documents"), extensions: [...ATTACHMENT_EXTENSIONS] },
+        { name: tr("app.filter.images"), extensions: [...IMAGE_EXTENSIONS] },
       ],
     });
     // 多选回数组；单选/取消回字符串或 null。统一成数组再处理。
@@ -4323,7 +4357,7 @@ export default function App() {
           ? imageAttachmentProblem(p, 0)
           : attachmentProblem(p, 0);
       if (problem) {
-        problems.push(`${name}：${problem}`);
+        problems.push(tr("app.attachmentProblem", { name, problem }));
         continue;
       }
       accepted.push({ path: p, name, size: 0, kind });
@@ -4402,7 +4436,9 @@ export default function App() {
           uploadId,
         });
       } catch (e) {
-        problems.push(`${file.name}：${formatError(e)}`);
+        problems.push(
+          tr("app.attachmentReadError", { name: file.name, error: formatError(e) }),
+        );
       }
     }
     if (accepted.length > 0) {
@@ -4898,7 +4934,7 @@ export default function App() {
         // 只读设备：说明**为什么**发不出去，而不是让用户对着灰按钮猜。
         return {
           tone: "info",
-          text: "只读设备：可以查看旁问与 /back 返回，不能提问或关闭",
+          text: tr("app.readonlyDevice"),
         };
       }
       return sideNotice !== null ? { tone: "info", text: sideNotice } : null;
@@ -4929,10 +4965,14 @@ export default function App() {
    */
   const statusConversationLabel: string | null = (() => {
     if (activeSide === null) return null;
-    const parts = ["/side", "只读", "/back 返回"];
+    const parts = [
+      "/side",
+      tr("app.status.side.readonly"),
+      tr("app.status.side.back"),
+    ];
     const parent = store.currentId !== null ? store.peek(store.currentId) : undefined;
     if (parent?.approval !== null && parent?.approval !== undefined) {
-      parts.push("父会话等待审批，回主会话处理");
+      parts.push(tr("app.status.side.parentApproval"));
     }
     return parts.join(" · ");
   })();
@@ -4974,25 +5014,28 @@ export default function App() {
       // 文案必须把**后果**写在前面：`/back` 与 `/side-close` 都会停止回答并
       // 丢弃本次旁问（spec §6.1），没有「返回但保留」这条路。
       setSideNotice(
-        `旁问基于创建时的上下文，只读。可连续提问；/back 或 /side-close ` +
-          `都会退出并丢弃本次旁问（回答随之停止），再次进入是全新环境。` +
-          `/usage 查看本旁问用量。` +
-          (args ? `${args} 的帮助请在主会话查看。` : ""),
+        tr("app.side.help") +
+          (args ? tr("app.side.helpArgSuffix", { command: args }) : ""),
       );
       return;
     }
     if (name === "config") {
-      setSideNotice(
-        "这条旁问沿用创建时的模型与配置；新的模型/权限改动请回主会话调整后重开旁问。",
-      );
+      setSideNotice(tr("app.side.config"));
       return;
     }
     if (name === "usage") {
-      const t = a.usage.total;
+      const totals = a.usage.total;
       setSideNotice(
-        `输入 ${t.input}，输出 ${t.output}，缓存写 ${t.cache_creation}，` +
-          `缓存读 ${t.cache_read}，推理 ${t.reasoning}` +
-          (a.usage.complete ? "。" : "（进行中）。"),
+        tr("app.side.usage", {
+          input: totals.input,
+          output: totals.output,
+          cacheCreation: totals.cache_creation,
+          cacheRead: totals.cache_read,
+          reasoning: totals.reasoning,
+        }) +
+          (a.usage.complete
+            ? tr("app.side.usageComplete")
+            : tr("app.side.usageInProgress")),
       );
     }
   };
@@ -5005,7 +5048,7 @@ export default function App() {
    */
   const beginSideClose = (): void => {
     if (sideSessionRef.current.active === null) {
-      setSideNotice("当前没有打开的旁问");
+      setSideNotice(tr("app.side.noneOpen"));
       return;
     }
     sideSessionRef.current.closeSide("command");
@@ -5034,7 +5077,7 @@ export default function App() {
         // 主视图里 `/back` 是空操作，但**必须说一句**：否则用户敲了之后既没
         // 换视图也没有反馈，会以为没生效。
         if (sideSessionRef.current.active === null) {
-          setSideNotice("已经在主会话了");
+          setSideNotice(tr("app.side.alreadyMain"));
           force((v) => v + 1);
         } else {
           sideSessionRef.current.closeSide("back");
@@ -5470,7 +5513,7 @@ export default function App() {
             {isMobile && (
               <button
                 type="button"
-                aria-label="会话列表"
+                aria-label={tr("app.aria.threadList")}
                 aria-expanded={sess.sidebarOpen}
                 onClick={() => {
                   sess.setSidebarOpen(true);
@@ -5570,7 +5613,7 @@ export default function App() {
                     fallback={
                       <TranscriptPlaceholder
                         kind="crashed"
-                        reason="这条会话里有一段内容无法渲染"
+                        reason={tr("app.transcriptUnrenderable")}
                         // 换 resetKey 才能真的清掉 hasError；只 force 重渲染
                         // 的话 boundary 会一直停在 fallback 上。
                         onRetry={() => setTranscriptEpoch((n) => n + 1)}
@@ -5659,7 +5702,7 @@ export default function App() {
                         syncError={
                           sess.currentId
                             ? store.peek(sess.currentId)?.syncState === "failed"
-                              ? (store.peek(sess.currentId)?.syncError ?? "加载失败")
+                              ? (store.peek(sess.currentId)?.syncError ?? tr("app.loadFailed"))
                               : null
                             : null
                         }
@@ -5767,7 +5810,7 @@ export default function App() {
                       ? conversation.view.error !== null
                         ? conversation.view.error.message ||
                           conversation.view.error.reason ||
-                          "旁问这一轮失败了"
+                          tr("app.side.turnFailed")
                         : null
                       : (current?.session.lastError ?? null)
                   }
@@ -5941,9 +5984,13 @@ export default function App() {
                 sess.currentId && !isMobile ? (
                   <button
                     type="button"
-                    aria-label="会话详情面板"
+                    aria-label={tr("app.aria.detailPanelToggle")}
                     aria-expanded={sess.panelOpen}
-                    title={sess.panelOpen ? "收起会话详情" : "展开会话详情"}
+                    title={
+              sess.panelOpen
+                ? tr("app.detail.collapse")
+                : tr("app.detail.expand")
+            }
                     onClick={() => {
                       sess.setPanelOpen((v) => !v);
                       // 每次打开都拿一份当前 diff：面板可能开着很久，快照会过期。
@@ -6151,6 +6198,9 @@ export default function App() {
         onThemeChange={prefs.changeTheme}
         fontScale={prefs.fontScale}
         onFontScaleChange={prefs.changeFontScale}
+        // 界面语言（三态偏好）：`prefs` 负责落盘与回滚，这里只接线。
+        language={prefs.language}
+        onLanguageChange={prefs.changeLanguage}
         // 「特色功能」页的灵动岛开关。**手机端整节不传**：浮窗是桌面上的东西，
         // 手机上既看不到也拨不动（子组件同样按 isMobile 收成空状态，两处防呆）。
         dynamicIslandEnabled={isMobile ? undefined : islandEnabled === true}
@@ -6201,9 +6251,13 @@ export default function App() {
   // hook（环境切换器的订阅、`switchSlot`）就写在这块之前，若让早退先返回，两次
   // 渲染经历的 hook 数不同，React 会报 "Rendered more hooks than during the
   // previous render"。所以早退改成在外层壳里挑视图：`shell`.
-  if (needsPairing(isIos()) || prefs.repairing) {
-    return shell;
-  }
-  return body;
+  // 整棵树包在 `I18nProvider` 里：配对页、重配页与主界面都要说对语言。
+  // Provider 只吃三态偏好、自己做解析与 `<html lang>` 同步，App 不再关心二态。
+  // 包裹放在最后统一挑视图处，而不是分别包两层——早退分支就不再需要各写一遍。
+  return (
+    <I18nProvider language={prefs.language}>
+      {needsPairing(isIos()) || prefs.repairing ? shell : body}
+    </I18nProvider>
+  );
 }
 

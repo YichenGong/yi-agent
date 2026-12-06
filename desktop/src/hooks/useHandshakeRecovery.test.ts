@@ -50,6 +50,8 @@ function harness(
     settings?: Record<string, unknown>;
     /** 模拟「用户已经拨过灵动岛开关」，此时握手不该覆盖它。 */
     islandTouched?: boolean;
+    /** 模拟「用户已经改过界面语言」，此时握手不该覆盖它。 */
+    languageTouched?: boolean;
     /**
      * 逐方法的替身，优先于下面的默认表。用来扣住某些回包（并发断言）
      * 或让它们失败（降级断言）。
@@ -160,6 +162,9 @@ function harness(
       themeTouchedRef: { current: true },
       confirmedThemeRef: { current: "dark" },
       setTheme: () => {},
+      languageTouchedRef: { current: options.languageTouched ?? false },
+      confirmedLanguageRef: { current: "auto" },
+      setLanguage: (v: string) => events.push(`lang:${v}`),
       setFontScaleFromServer: () => {},
       setOnboarding: () => {},
       repairDismissedRef: { current: true },
@@ -173,7 +178,7 @@ function harness(
     } as never,
     isMobile: false,
     setStatus: (status: string) => events.push(`status:${status}`),
-    setTagNames: () => {},
+    setTagOverrides: () => {},
     setCurrentError: (msg: string) => events.push(`currentError:${msg}`),
     setBuildKind: () => {},
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
@@ -330,6 +335,38 @@ describe("握手与轨迹就绪的顺序", () => {
     await handshake();
     // 一次都不该写：在途 read 的旧值会让开关弹回去。
     expect(events.filter((e) => e.startsWith("island:"))).toEqual([]);
+  });
+
+  it("从 ui/settings/read 采纳界面语言", async () => {
+    // 权威值在 preferences.json：本端首屏必须按它渲染，否则另一台设备改过
+    // 语言后，这台重连会先用缓存画一帧别的语言。
+    const zh = harness({ settings: { language: "zh-CN" } });
+    await zh.handshake();
+    expect(zh.events).toContain("lang:zh-CN");
+
+    const en = harness({ settings: { language: "en" } });
+    await en.handshake();
+    expect(en.events).toContain("lang:en");
+  });
+
+  it("未设或非法的语言值回退跟随系统", async () => {
+    const missing = harness();
+    await missing.handshake();
+    expect(missing.events).toContain("lang:auto");
+
+    const bogus = harness({ settings: { language: "klingon" } });
+    await bogus.handshake();
+    expect(bogus.events).toContain("lang:auto");
+  });
+
+  it("用户已经改过语言时，握手不再覆盖它", async () => {
+    const { handshake, events } = harness({
+      settings: { language: "en" },
+      languageTouched: true,
+    });
+    await handshake();
+    // 在途 read 的旧值会让用户刚选的语言弹回去。
+    expect(events.filter((e) => e.startsWith("lang:"))).toEqual([]);
   });
 
   it("不再从 flags/list 读灵动岛（它已毕业成普通偏好）", async () => {

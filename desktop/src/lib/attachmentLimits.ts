@@ -6,6 +6,8 @@
  * （`yi-agent-app-server/src/attachments.rs`）。
  */
 
+import { t } from "./i18n";
+
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
 /** 与 `read_document` 支持的格式一致。 */
@@ -68,10 +70,12 @@ function extensionOf(path: string): string {
 export function attachmentProblem(path: string, size: number): string | null {
   const ext = extensionOf(path);
   if (!(ATTACHMENT_EXTENSIONS as readonly string[]).includes(ext)) {
-    return `不支持的文件类型：${ext || "（无扩展名）"}`;
+    return ext
+      ? t("common.attach.unsupportedType", { ext })
+      : t("common.attach.unsupportedTypeNoExt");
   }
   if (size > MAX_ATTACHMENT_BYTES) {
-    return "文件超过 50 MB 上限";
+    return t("common.attach.tooLargeFile");
   }
   return null;
 }
@@ -83,7 +87,7 @@ export function attachmentProblem(path: string, size: number): string | null {
  * 白名单会把它当「不支持的图片类型」拦下），但 20 MB 上限对所有图片一律先查。
  */
 export function imageSizeProblem(size: number): string | null {
-  return size > MAX_IMAGE_BYTES ? "图片超过 20 MB 上限" : null;
+  return size > MAX_IMAGE_BYTES ? t("common.attach.tooLargeImage") : null;
 }
 
 /**
@@ -95,7 +99,9 @@ export function imageSizeProblem(size: number): string | null {
 export function imageAttachmentProblem(path: string, size: number): string | null {
   const ext = extensionOf(path);
   if (!(IMAGE_EXTENSIONS as readonly string[]).includes(ext)) {
-    return `不支持的图片类型：${ext || "（无扩展名）"}`;
+    return ext
+      ? t("common.attach.unsupportedImageType", { ext })
+      : t("common.attach.unsupportedImageTypeNoExt");
   }
   return imageSizeProblem(size);
 }

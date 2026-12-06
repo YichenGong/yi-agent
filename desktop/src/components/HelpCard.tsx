@@ -11,7 +11,8 @@
  * - target 未命中或宿主带 error：红字报错，**下面照常给完整目录**——「拼错了」
  *   的下一句往往是「那到底有哪些」，不该逼用户再敲一次 `/help`。
  */
-import { HELP_GROUPS, SLASH_COMMANDS, type SlashCommandSpec } from "../lib/slash";
+import { useI18n } from "../lib/i18n";
+import { getHelpGroups, getSlashCommands, type SlashCommandSpec } from "../lib/slash";
 
 const EM_DASH = "—";
 
@@ -20,8 +21,8 @@ function normalizeTarget(target?: string | null): string {
   return (target ?? "").trim().replace(/^\//, "");
 }
 
-function byName(name: string): SlashCommandSpec | undefined {
-  return SLASH_COMMANDS.find((c) => c.name === name);
+function byName(name: string, commands: SlashCommandSpec[]): SlashCommandSpec | undefined {
+  return commands.find((c) => c.name === name);
 }
 
 /**
@@ -41,15 +42,21 @@ function CommandLabel({ command }: { command: SlashCommandSpec }) {
 }
 
 /** 完整目录：每个分组一个小标题，下面是「命令 + 说明」行。 */
-function Catalog() {
+function Catalog({
+  groups,
+  commands,
+}: {
+  groups: ReturnType<typeof getHelpGroups>;
+  commands: SlashCommandSpec[];
+}) {
   return (
     <div className="flex flex-col gap-2">
-      {HELP_GROUPS.map((group) => (
+      {groups.map((group) => (
         <div key={group.title} className="flex flex-col gap-0.5">
           <div className="text-xs text-fg-subtle">{group.title}</div>
           {group.commands.map((name) => {
             // 分组表与目录由测试绑定；查不到就跳过而不是渲染半行空壳。
-            const command = byName(name);
+            const command = byName(name, commands);
             if (!command) return null;
             return (
               <div key={command.name} className="flex gap-3">
@@ -68,10 +75,11 @@ function Catalog() {
 
 /** 单条详情：用法 / 说明两行，标签列宽与 `ConfigCard` 一致（`w-24`）。 */
 function Detail({ command }: { command: SlashCommandSpec }) {
+  const { t } = useI18n();
   return (
     <div className="flex flex-col gap-0.5">
       <div className="flex gap-3">
-        <span className="w-24 shrink-0 text-fg-muted">用法</span>
+        <span className="w-24 shrink-0 text-fg-muted">{t("card.help.usage")}</span>
         <span className="min-w-0 break-all font-mono text-fg">
           /{command.name}
           {command.usage ? ` ${command.usage}` : ""}
@@ -80,7 +88,7 @@ function Detail({ command }: { command: SlashCommandSpec }) {
         {!command.usage && <span className="text-fg-muted">{EM_DASH}</span>}
       </div>
       <div className="flex gap-3">
-        <span className="w-24 shrink-0 text-fg-muted">说明</span>
+        <span className="w-24 shrink-0 text-fg-muted">{t("card.help.description")}</span>
         <span className="min-w-0 break-all text-fg">{command.description}</span>
       </div>
     </div>
@@ -96,10 +104,15 @@ export function HelpCard({
   /** 宿主代填的错误行（未知命令 `/nope` 走这里，与 `/help nope` 同形）。 */
   error?: string | null;
 }) {
+  const { t } = useI18n();
+  // 目录每次渲染按当前 locale 取：`HELP_GROUPS` / `SLASH_COMMANDS` 是模块加载时的兼容导出，
+  // 不随语言切换更新。
+  const commands = getSlashCommands();
+  const groups = getHelpGroups();
   const name = normalizeTarget(target);
-  const command = name ? byName(name) : undefined;
+  const command = name ? byName(name, commands) : undefined;
   // 显式 error 优先；否则命中的 target 就是详情，未命中就是「未知命令」。
-  const problem = error ?? (name && !command ? `未知命令: /${name}` : null);
+  const problem = error ?? (name && !command ? t("card.help.unknownCommand", { name }) : null);
 
   return (
     <div
@@ -107,10 +120,16 @@ export function HelpCard({
       className="my-2 self-stretch rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm"
     >
       <div className="mb-1 font-medium text-fg">
-        {command && !problem ? `命令 /${command.name}` : "可用命令"}
+        {command && !problem
+          ? t("card.help.commandTitle", { name: command.name })
+          : t("card.help.catalogTitle")}
       </div>
       {problem != null && <div className="mb-1 text-red-300">{problem}</div>}
-      {command && !problem ? <Detail command={command} /> : <Catalog />}
+      {command && !problem ? (
+        <Detail command={command} />
+      ) : (
+        <Catalog groups={groups} commands={commands} />
+      )}
     </div>
   );
 }

@@ -25,23 +25,30 @@ import type { WebSearchCall } from "../lib/websearch";
 import type { SkillsCall } from "../lib/skills";
 import { SettingsTagsTab } from "./SettingsTagsTab";
 import { SettingsFlagsTab, type FlagsCall } from "./SettingsFlagsTab";
-import { DEFAULT_TAG_NAMES, type TagId } from "../lib/threadTags";
+import { getDefaultTagNames, type TagId } from "../lib/threadTags";
+import type { Language } from "../lib/language";
+import { useI18n, type MessageKey } from "../lib/i18n";
 
-/** 左侧 Tab 栏。加一个 Tab 只需往这张表里加项，再在下面渲染它的面板。 */
+/**
+ * 左侧 Tab 栏。加一个 Tab 只需往这张表里加项，再在下面渲染它的面板。
+ *
+ * `label` 存的是**文案 key** 而不是成品文案：`MCP` 这类专名在两种语言下同形，
+ * 但 key 仍然走字典，免得日后出现「中文改了、英文忘改」的分叉。
+ */
 const TABS = [
-  { id: "general", label: "通用" },
+  { id: "general", label: "settings.tabs.general" },
   // 正式版可见：灵动岛等内建特色功能不再受 build kind 闸门约束。
-  { id: "features", label: "特色功能" },
-  { id: "runtime", label: "运行参数" },
-  { id: "remote", label: "远程访问" },
-  { id: "models", label: "模型" },
-  { id: "skills", label: "技能" },
-  { id: "mcp", label: "MCP" },
-  { id: "websearch", label: "网页搜索" },
-  { id: "tags", label: "标签" },
+  { id: "features", label: "settings.tabs.features" },
+  { id: "runtime", label: "settings.tabs.runtime" },
+  { id: "remote", label: "settings.tabs.remote" },
+  { id: "models", label: "settings.tabs.models" },
+  { id: "skills", label: "settings.tabs.skills" },
+  { id: "mcp", label: "settings.tabs.mcp" },
+  { id: "websearch", label: "settings.tabs.webSearch" },
+  { id: "tags", label: "settings.tabs.tags" },
   // 只有 dev 构建可见；过滤在渲染期做（见 `visibleTabs`），常量表保持完整。
-  { id: "flags", label: "实验功能" },
-] as const;
+  { id: "flags", label: "settings.tabs.flags" },
+] as const satisfies ReadonlyArray<{ id: string; label: MessageKey }>;
 
 type TabId = (typeof TABS)[number]["id"];
 
@@ -56,6 +63,8 @@ export function SettingsDialog({
   onThemeChange,
   fontScale,
   onFontScaleChange,
+  language,
+  onLanguageChange,
   dynamicIslandEnabled,
   onToggleDynamicIsland,
   onClose,
@@ -99,6 +108,12 @@ export function SettingsDialog({
    */
   fontScale?: FontScale;
   onFontScaleChange?: (scale: FontScale) => void;
+  /**
+   * 当前界面语言偏好（三态）。缺省时「通用」页不渲染语言这一节——与字号同一
+   * 口径：宿主没提供能力就不给一组点了没反应的按钮。
+   */
+  language?: Language;
+  onLanguageChange?: (language: Language) => void;
   /**
    * 「特色功能」页的灵动岛开关。缺省 `undefined` 表示宿主没提供（手机端由宿主
    * 显式不传）：此时该页不渲染这一项，而不是给一个拨不动的复选框。
@@ -174,6 +189,8 @@ export function SettingsDialog({
   /** 「实验功能」Tab 的 RPC 接缝（flags/list、flags/set）。 */
   flagsCall?: FlagsCall;
 }) {
+  // 译函数叫 `tr` 而非 `t`：Tab 循环里的局部变量也叫 `t`（Tab 项），同名会遮蔽。
+  const { t: tr } = useI18n();
   /**
    * 手机端的两级导航位置。桌面端恒为 `"panel"`（从不渲染分类列表）。
    *
@@ -274,7 +291,7 @@ export function SettingsDialog({
           onClick={onClose}
         />
       }
-      ariaLabel="设置"
+      ariaLabel={tr("settings.dialog.title")}
       panelClassName="settings-shell relative flex h-[70vh] w-[70vw] max-w-3xl overflow-hidden rounded-lg border border-line bg-panel text-fg shadow-2xl"
     >
       {/*
@@ -303,7 +320,7 @@ export function SettingsDialog({
               onClick={() => setActive(t.id)}
               className="rounded px-3 py-1.5 text-left text-sm text-fg-muted hover:bg-raised/50 aria-selected:text-fg"
             >
-              {t.label}
+              {tr(t.label)}
             </button>
           ))}
         </nav>
@@ -322,7 +339,7 @@ export function SettingsDialog({
               <button
                 ref={backRef}
                 type="button"
-                aria-label="返回设置分类"
+                aria-label={tr("settings.dialog.back")}
                 onClick={() => {
                   // 记下来源分类，等列表挂载后由上面的 effect 落焦。
                   setPendingFocus(active);
@@ -333,14 +350,14 @@ export function SettingsDialog({
                 ‹
               </button>
             )}
-            <span className="text-xs text-fg-subtle">设置</span>
+            <span className="text-xs text-fg-subtle">{tr("settings.dialog.title")}</span>
           </div>
           {/* 手机端给足 44px 触控目标（Apple HIG，与抽屉按钮同一标准）——手机上
               遮罩被 CSS 隐藏，关闭只能靠这颗按钮或 Escape。桌面沿用原样（`px-2`），
               保持「桌面逐字节不变」这条硬不变量。 */}
           <button
             type="button"
-            aria-label="关闭设置"
+            aria-label={tr("settings.dialog.close")}
             onClick={onClose}
             className={`${
               isMobile
@@ -368,7 +385,7 @@ export function SettingsDialog({
                 }}
                 className="flex items-center justify-between border-b border-line px-4 text-left text-sm text-fg"
               >
-                {t.label}
+                {tr(t.label)}
                 <span aria-hidden="true" className="text-fg-subtle">
                   ›
                 </span>
@@ -390,6 +407,8 @@ export function SettingsDialog({
                 onThemeChange={onThemeChange}
                 fontScale={fontScale}
                 onFontScaleChange={onFontScaleChange}
+                language={language}
+                onLanguageChange={onLanguageChange}
               />
             ) : active === "features" ? (
               // 桌面端拨灵动岛；手机端由子组件自己按 isMobile 收成空状态
@@ -448,7 +467,8 @@ export function SettingsDialog({
               <SettingsWebSearchTab call={websearchCall} />
             ) : active === "tags" ? (
               <SettingsTagsTab
-                tagNames={tagNames ?? DEFAULT_TAG_NAMES}
+                // 兜底也按当前 locale 取：模块加载时的常量会把中文默认名冻到英文界面里。
+                tagNames={tagNames ?? getDefaultTagNames()}
                 onSave={saveTagName ?? (() => {})}
               />
             ) : active === "flags" && flagsCall ? (

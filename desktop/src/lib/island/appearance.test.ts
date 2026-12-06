@@ -1,12 +1,15 @@
 /** @vitest-environment jsdom */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FONT_SCALE_STORAGE_KEY } from "../fontScale";
+import { LANGUAGE_STORAGE_KEY } from "../language";
 import { THEME_STORAGE_KEY } from "../theme";
 import {
   applyCachedAppearance,
   applyFontScaleValue,
   applyThemeValue,
+  readCachedIslandLanguage,
+  readCachedIslandLocale,
   reconcileAppearance,
   watchAppearance,
 } from "./appearance";
@@ -199,5 +202,67 @@ describe("single-value appliers", () => {
     expect(scale()).toBe("large");
     applyFontScaleValue("nonsense");
     expect(scale()).toBe("large");
+  });
+});
+
+describe("language sync", () => {
+  it("reads the cached language preference, defaulting to auto", () => {
+    expect(readCachedIslandLanguage()).toBe("auto");
+    // 测试环境下 auto 解析为 zh-CN。
+    expect(readCachedIslandLocale()).toBe("zh-CN");
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    expect(readCachedIslandLanguage()).toBe("en");
+    expect(readCachedIslandLocale()).toBe("en");
+  });
+
+  it("notifies on a storage language change, and only on real change during reconcile", () => {
+    const seen: string[] = [];
+    const stop = watchAppearance((language) => seen.push(language));
+
+    window.dispatchEvent(new StorageEvent("storage", { key: LANGUAGE_STORAGE_KEY, newValue: "en" }));
+    expect(seen).toEqual(["en"]);
+
+    // reconcile 每秒跑：同样的缓存值不该反复回调。
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    reconcileAppearance((language) => seen.push(language));
+    reconcileAppearance((language) => seen.push(language));
+    expect(seen).toEqual(["en"]);
+
+    // 缓存真的变了才回调一次。
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, "zh-CN");
+    reconcileAppearance((language) => seen.push(language));
+    reconcileAppearance((language) => seen.push(language));
+    expect(seen).toEqual(["en", "zh-CN"]);
+
+    stop();
+  });
+
+  it("does not fire a spurious callback on the very first reconcile without a baseline", async () => {
+    // `lastSeenLanguage` 是模块级状态，同一文件里前面的用例已经把它写过。
+    // 用一个全新的模块实例来复现「浮窗刚加载、还没建立基线」的那一帧。
+    vi.resetModules();
+    const fresh = await import("./appearance");
+
+    // 不先调 `applyCachedAppearance()`：`lastSeenLanguage` 仍是 null。
+    // 「没观测过」不等于「变了」——挂载首帧不该给回调推一次同值。
+    const seen: string[] = [];
+    fresh.reconcileAppearance((language) => seen.push(language));
+    expect(seen).toEqual([]);
+
+    // 基线已建立：此后的真实变化才回调。
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    fresh.reconcileAppearance((language) => seen.push(language));
+    expect(seen).toEqual(["en"]);
+  });
+
+  it("treats a cleared localStorage as back to auto", () => {
+    const seen: string[] = [];
+    applyCachedAppearance(); // 对齐 lastSeenLanguage
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    reconcileAppearance((language) => seen.push(language));
+    expect(seen).toEqual(["en"]);
+    localStorage.clear();
+    reconcileAppearance((language) => seen.push(language));
+    expect(seen).toEqual(["en", "auto"]);
   });
 });

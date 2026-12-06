@@ -5,10 +5,12 @@ import {
   TAG_IDS,
   TAG_NAME_MAX_LEN,
   isValidTagId,
+  getDefaultTagNames,
   resolveTagNames,
   tagLabel,
   type TagId,
 } from "./threadTags";
+import { setActiveLocale } from "./i18n";
 
 describe("threadTags", () => {
   it("has exactly six ids in the fixed menu order", () => {
@@ -61,5 +63,50 @@ describe("threadTags", () => {
     expect(tagLabel("blue", {} as unknown as Record<TagId, string>)).toBe(
       DEFAULT_TAG_NAMES.blue,
     );
+  });
+
+  it("honours an explicit locale even while the module locale disagrees", () => {
+    // `App.tsx` 渲染在 `<I18nProvider>` 之外，模块级 locale 比 `prefs.language`
+    // 晚一帧同步。显式 locale 参数必须能盖过模块级状态，否则切语言当帧会把旧
+    // 语言的标签名画出去。
+    try {
+      setActiveLocale("zh-CN");
+      expect(getDefaultTagNames("en").red).toBe("Red");
+      expect(resolveTagNames({ blue: "My Blue" }, "en")).toEqual({
+        red: "Red",
+        orange: "Orange",
+        yellow: "Yellow",
+        green: "Green",
+        blue: "My Blue",
+        purple: "Purple",
+      });
+      // 省略参数时仍跟模块级 locale。
+      expect(getDefaultTagNames().red).toBe("红");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+
+  it("localizes default names and keeps user overrides verbatim", () => {
+    setActiveLocale("en");
+    try {
+      expect(getDefaultTagNames()).toEqual({
+        red: "Red",
+        orange: "Orange",
+        yellow: "Yellow",
+        green: "Green",
+        blue: "Blue",
+        purple: "Purple",
+      });
+      // 用户覆盖原样保留，未被覆盖的 id 用当前 locale 的默认名。
+      const names = resolveTagNames({ red: "Urgent" });
+      expect(names.red).toBe("Urgent");
+      expect(names.blue).toBe("Blue");
+      expect(tagLabel("green", resolveTagNames({}))).toBe("Green");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+    // 复原后默认名回到中文。
+    expect(getDefaultTagNames().red).toBe("红");
   });
 });

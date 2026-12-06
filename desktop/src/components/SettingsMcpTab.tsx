@@ -8,6 +8,7 @@ import {
   type McpServerView,
 } from "../lib/mcp";
 import { SettingsProjectPicker } from "./SettingsProjectPicker";
+import { useI18n } from "../lib/i18n";
 
 const EMPTY: McpList = { configured: false, path: "", enabled: false, servers: [] };
 
@@ -88,6 +89,7 @@ export function SettingsMcpTab({
   /** 该会话的工作目录，用于判断上面的「同一个项目」。 */
   threadProject?: string;
 }) {
+  const { t } = useI18n();
   const [listed, setListed] = useState<McpList>(EMPTY);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -139,7 +141,7 @@ export function SettingsMcpTab({
         const result = await listMcpServers(rpc, projectRef.current || undefined);
         if (!cancelled) setListed(result);
       } catch {
-        if (!cancelled) setError("无法读取 MCP 配置");
+        if (!cancelled) setError(t("settings.mcp.loadError"));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -189,7 +191,7 @@ export function SettingsMcpTab({
         setListed(result);
       } catch {
         setListed(before);
-        setWriteError("保存失败，已恢复原状态");
+        setWriteError(t("settings.mcp.writeFailed"));
       } finally {
         setPending(null);
       }
@@ -197,7 +199,7 @@ export function SettingsMcpTab({
   };
 
   if (!call) {
-    return <p className="p-4 text-xs text-fg-subtle">当前连接无法读取 MCP 配置</p>;
+    return <p className="p-4 text-xs text-fg-subtle">{t("settings.mcp.unavailable")}</p>;
   }
   if (error) {
     return (
@@ -215,23 +217,23 @@ export function SettingsMcpTab({
         options={options}
         selected={selected}
         onSelect={setSelected}
-        ariaLabel="MCP 设置项目"
+        ariaLabel={t("settings.mcp.pickerAria")}
       />
       {loading ? (
-        <p className="p-4 text-xs text-fg-subtle">正在读取 MCP 配置…</p>
+        <p className="p-4 text-xs text-fg-subtle">{t("settings.mcp.loading")}</p>
       ) : !listed.configured || visible.length === 0 ? (
         <div>
-          <p className="p-4 text-sm text-fg-muted">未安装任何 MCP server</p>
+          <p className="p-4 text-sm text-fg-muted">{t("settings.mcp.empty")}</p>
           <AddMcpHelp path={listed.path} />
         </div>
       ) : (
         <>
           <div className="flex items-center justify-between border-b border-line p-4">
             <span className="text-xs text-fg-subtle">
-              全局 MCP {listed.enabled ? "已启用" : "已停用"}
+              {listed.enabled ? t("settings.mcp.masterEnabled") : t("settings.mcp.masterDisabled")}
             </span>
             <Switch
-              label="全局 MCP 开关"
+              label={t("settings.mcp.masterSwitch")}
               checked={listed.enabled}
               disabled={pending !== null}
               onChange={(next) => toggle({ scope: "master" }, next)}
@@ -250,7 +252,7 @@ export function SettingsMcpTab({
                   <div className="flex items-center gap-2">
                     <h2 className="min-w-0 truncate text-sm font-medium text-fg">{server.name}</h2>
                     <Switch
-                      label={`${server.name} 开关`}
+                      label={t("settings.mcp.serverSwitch", { name: server.name })}
                       checked={server.enabled}
                       disabled={pending !== null}
                       onChange={(next) => toggle({ scope: "server", name: server.name }, next)}
@@ -270,7 +272,7 @@ export function SettingsMcpTab({
                   <button
                     type="button"
                     aria-expanded={open}
-                    aria-label={`展开 ${server.name} 的工具清单`}
+                    aria-label={t("settings.mcp.expandTools", { name: server.name })}
                     onClick={() => setExpanded((e) => ({ ...e, [server.name]: !open }))}
                     className="mt-2 flex w-full items-start gap-2 px-1 py-1 text-left"
                   >
@@ -279,10 +281,13 @@ export function SettingsMcpTab({
                     </span>
                     <span className="text-xs text-fg-subtle">
                       {server.tools === null
-                        ? "工具清单尚未探测（首次调用该 server 时自动拉取）"
+                        ? t("settings.mcp.toolsUnprobed")
                         : server.tools.length === 0
-                          ? "该 server 未提供任何工具"
-                          : `${server.toolCount} 个工具（${server.readOnlyCount} 个只读）`}
+                          ? t("settings.mcp.toolsEmpty")
+                          : t("settings.mcp.toolCount", {
+                              count: server.toolCount,
+                              readOnly: server.readOnlyCount,
+                            })}
                     </span>
                   </button>
                   {open && server.tools !== null && server.tools.length > 0 && (
@@ -292,7 +297,7 @@ export function SettingsMcpTab({
                           <span className="block text-sm text-fg">
                             {tool.name}
                             {tool.read_only && (
-                              <span className="ml-2 text-xs text-fg-subtle">只读</span>
+                              <span className="ml-2 text-xs text-fg-subtle">{t("settings.mcp.readOnly")}</span>
                             )}
                           </span>
                           <span className="block text-xs text-fg-subtle">{tool.description}</span>
@@ -317,13 +322,14 @@ export function SettingsMcpTab({
  * 硬编码的文案会与事实脱节（与技能 Tab 的 `AddSkillHelp` 同一理由）。
  */
 function AddMcpHelp({ path }: { path: string }) {
+  const { t } = useI18n();
   return (
     <section className="border-t border-line p-4">
-      <h3 className="text-sm font-medium text-fg">如何添加 MCP server</h3>
+      <h3 className="text-sm font-medium text-fg">{t("settings.mcp.addTitle")}</h3>
       <p className="mt-2 text-xs text-fg-muted">
-        直接对助手说「帮我加一个 xxx MCP」（它会调用 mcp_reload 工具写配置），
-        或者把 server 手动写进下面这个文件（Claude Desktop 兼容的 schema）。
-        <strong className="text-fg">改完下一轮对话生效</strong>，不需要重启：
+        {t("settings.mcp.addIntroPrefix")}
+        <strong className="text-fg">{t("settings.mcp.addIntroStrong")}</strong>
+        {t("settings.mcp.addIntroSuffix")}
       </p>
       {path !== "" && <p className="mt-1 break-all font-mono text-xs text-fg-subtle">{path}</p>}
       <pre className="mt-3 overflow-x-auto rounded border border-line bg-surface p-2 font-mono text-xs text-fg-muted">
@@ -335,8 +341,7 @@ function AddMcpHelp({ path }: { path: string }) {
 }`}
       </pre>
       <p className="mt-2 text-xs text-fg-subtle">
-        工具清单在首次调用该 server 时自动探测并缓存；上方的开关会立刻写盘并让当前
-        会话重载，但新工具从下一条消息起才会出现在工具集里。
+        {t("settings.mcp.addFootnote")}
       </p>
     </section>
   );

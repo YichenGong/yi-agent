@@ -16,11 +16,12 @@ import {
   type ModelRpc,
   type ModelUpsertInput,
   SUBAGENT_ROLES,
-  SUBAGENT_ROLE_META,
+  getSubagentRoleMeta,
   type SubagentRole,
 } from "../lib/models";
 import { REASONING_EFFORTS, supportedEffortsOf } from "../lib/modelPicker";
 import { onModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
+import { getActiveLocale, t as translate, useI18n } from "../lib/i18n";
 import { SettingsModelList } from "./SettingsModelList";
 import {
   ALERT_ERROR_CLASS,
@@ -52,16 +53,18 @@ const SELECT_CLASS =
   "w-full rounded border border-line-strong bg-raised px-2.5 py-1.5 text-xs text-fg outline-none focus:border-fg-subtle disabled:opacity-50";
 
 /** 把写失败翻成一句给人看的话；「模型不存在」单列，因为它对应的是「被删了」。 */
-function saveErrorText(error: unknown): string {
-  if (isModelNotFound(error)) return "模型不存在，可能已被删除";
+function saveErrorText(error: unknown, locale = getActiveLocale()): string {
+  if (isModelNotFound(error)) return translate("settings.models.notFoundError", undefined, locale);
   const message = (error as { message?: unknown } | null)?.message;
   if (typeof message === "string" && message.length > 0) return message;
   return error instanceof Error ? error.message : String(error);
 }
 
 /** 生效来源的密钥指示：只说「有没有」和掩码，原文从不经过桌面端。 */
-function effectiveKeyLabel(effective: EffectiveModel): string {
-  return effective.has_key ? `密钥 ${effective.api_key_masked}` : "未设置密钥";
+function effectiveKeyLabel(effective: EffectiveModel, locale = getActiveLocale()): string {
+  return effective.has_key
+    ? translate("settings.models.keySet", { masked: effective.api_key_masked }, locale)
+    : translate("settings.models.keyUnset", undefined, locale);
 }
 
 /**
@@ -75,17 +78,18 @@ export type ModelsTargetServer = { label: string; host: string };
 
 /** 远端目标的横幅：说明写入位置、且不复制本机密钥。 */
 function TargetServerBanner({ target }: { target: ModelsTargetServer }) {
+  const { t } = useI18n();
   return (
     <div className="rounded-lg border border-line-strong bg-raised px-3 py-2 text-xs text-fg-muted">
       <p>
-        {`正在为服务器 ${target.label} (${target.host}) 配置 `}
+        {t("settings.models.targetBanner.prefix", { label: target.label, host: target.host })}{" "}
         <code className="rounded bg-surface px-1 py-0.5 text-[11px]">
           ~/.yi-agent/models.json
         </code>
-        {` —— 仅写入远端，不会复制本机密钥。`}
+        {t("settings.models.targetBanner.suffix")}
       </p>
       <p className="mt-1 text-fg-subtle">
-        这里看到的是那台服务器上的模型清单，与本机清单互不影响。
+        {t("settings.models.targetBanner.note")}
       </p>
     </div>
   );
@@ -116,6 +120,7 @@ export function SettingsModelsTab({
    */
   targetServer?: ModelsTargetServer | null;
 }) {
+  const { t, locale } = useI18n();
   const rpc = call as ModelRpc | undefined;
 
   const [catalog, setCatalog] = useState<ModelList>(EMPTY);
@@ -149,7 +154,7 @@ export function SettingsModelsTab({
           setLoadError(null);
         }
       } catch {
-        if (!cancelled) setLoadError("无法读取模型清单");
+        if (!cancelled) setLoadError(t("settings.models.loadError"));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -165,7 +170,7 @@ export function SettingsModelsTab({
       setCatalog(await listModels(rpc));
       setLoadError(null);
     } catch {
-      setLoadError("无法读取模型清单");
+      setLoadError(t("settings.models.loadError"));
     }
   };
 
@@ -258,7 +263,7 @@ export function SettingsModelsTab({
       setDraft(null);
       await reload();
     } catch (error) {
-      setActionError(saveErrorText(error));
+      setActionError(saveErrorText(error, locale));
     } finally {
       setBusy(false);
     }
@@ -282,7 +287,7 @@ export function SettingsModelsTab({
       });
       setTestResult(result);
     } catch (error) {
-      setTestResult({ ok: false, reason: saveErrorText(error) });
+      setTestResult({ ok: false, reason: saveErrorText(error, locale) });
     } finally {
       setTesting(false);
     }
@@ -300,7 +305,7 @@ export function SettingsModelsTab({
         next.delete(name);
         return next;
       });
-      setActionError(saveErrorText(error));
+      setActionError(saveErrorText(error, locale));
     }
   };
 
@@ -312,7 +317,7 @@ export function SettingsModelsTab({
       await deleteModel(rpc, name);
       await reload();
     } catch (error) {
-      setActionError(saveErrorText(error));
+      setActionError(saveErrorText(error, locale));
     } finally {
       setBusy(false);
     }
@@ -326,7 +331,7 @@ export function SettingsModelsTab({
       await setDefaultModel(rpc, value === FOLLOW_GLOBAL ? null : value);
       await reload();
     } catch (error) {
-      setActionError(saveErrorText(error));
+      setActionError(saveErrorText(error, locale));
     } finally {
       setBusy(false);
     }
@@ -340,7 +345,7 @@ export function SettingsModelsTab({
       await setSubagentModel(rpc, value === FOLLOW_GLOBAL ? null : value);
       await reload();
     } catch (error) {
-      setActionError(saveErrorText(error));
+      setActionError(saveErrorText(error, locale));
     } finally {
       setBusy(false);
     }
@@ -354,7 +359,7 @@ export function SettingsModelsTab({
       await setSubagentRoleModel(rpc, role, value === FOLLOW_GLOBAL ? null : value);
       await reload();
     } catch (error) {
-      setActionError(saveErrorText(error));
+      setActionError(saveErrorText(error, locale));
     } finally {
       setBusy(false);
     }
@@ -368,13 +373,14 @@ export function SettingsModelsTab({
       await importEnvModel(rpc);
       await reload();
     } catch (error) {
-      setActionError(saveErrorText(error));
+      setActionError(saveErrorText(error, locale));
     } finally {
       setBusy(false);
     }
   };
 
   // 只数已知角色的非空覆写：未知 key（未来角色 / 坏数据）不参与展示。
+  const roleMeta = getSubagentRoleMeta();
   const roleOverrides = catalog.subagent_role_models ?? {};
   const overrideCount = SUBAGENT_ROLES.filter(
     (role) => typeof roleOverrides[role] === "string" && roleOverrides[role] !== "",
@@ -432,11 +438,14 @@ export function SettingsModelsTab({
       {/* 顶栏 */}
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
-          <h2 className="text-sm font-medium text-fg">模型</h2>
+          <h2 className="text-sm font-medium text-fg">{t("settings.models.title")}</h2>
           <p className="mt-1 text-xs text-fg-subtle">
             {targetServer
-              ? `管理服务器 ${targetServer.label} (${targetServer.host}) 上的模型清单。`
-              : "管理本机全局模型清单及默认分配。"}
+              ? t("settings.models.subtitle.server", {
+                  label: targetServer.label,
+                  host: targetServer.host,
+                })
+              : t("settings.models.subtitle.local")}
           </p>
         </div>
         <button
@@ -447,7 +456,7 @@ export function SettingsModelsTab({
             isMobile ? "px-3.5 py-2 text-sm" : "px-3 py-1.5 text-xs"
           }`}
         >
-          添加模型
+          {t("settings.models.addModel")}
         </button>
       </div>
 
@@ -461,9 +470,9 @@ export function SettingsModelsTab({
       )}
 
       {!rpc ? (
-        <p className="text-xs text-fg-subtle">未连接到桌面服务</p>
+        <p className="text-xs text-fg-subtle">{t("settings.models.notConnected")}</p>
       ) : loading ? (
-        <p className="text-xs text-fg-subtle">正在读取模型…</p>
+        <p className="text-xs text-fg-subtle">{t("settings.models.loading")}</p>
       ) : loadError !== null ? (
         <p role="alert" className={ALERT_ERROR_CLASS}>
           {loadError}
@@ -475,13 +484,13 @@ export function SettingsModelsTab({
               role="status"
               className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-400"
             >
-              <span>还没有设置默认模型：新建会话会提示「未配置模型」。</span>
+              <span>{t("settings.models.noDefaultWarning")}</span>
               <button
                 type="button"
                 onClick={() => void changeDefault(catalog.models[0].name)}
                 className="shrink-0 underline"
               >
-                把「{catalog.models[0].name}」设为默认
+                {t("settings.models.setDefaultAction", { name: catalog.models[0].name })}
               </button>
             </div>
           )}
@@ -490,16 +499,16 @@ export function SettingsModelsTab({
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-raised/40 px-3.5 py-3">
               <div className="min-w-0 flex-1 text-xs">
                 <p className="text-fg">
-                  当前实际在用{" "}
+                  {t("settings.models.envInUsePrefix")}{" "}
                   <span className="font-mono">{catalog.effective.model}</span>
-                  （来自 .env，尚未纳入清单）
+                  {t("settings.models.envInUseSuffix")}
                 </p>
                 <p className="mt-1 truncate text-fg-subtle">
                   {catalog.effective.provider}
                   {" · "}
                   <span className="font-mono">{catalog.effective.api_url}</span>
                   {" · "}
-                  {effectiveKeyLabel(catalog.effective)}
+                  {effectiveKeyLabel(catalog.effective, locale)}
                 </p>
               </div>
               <button
@@ -510,21 +519,21 @@ export function SettingsModelsTab({
                   isMobile ? "px-3 py-2 text-sm" : "px-2.5 py-1 text-xs"
                 }`}
               >
-                导入当前配置
+                {t("settings.models.importCurrent")}
               </button>
             </div>
           )}
 
           {/* 区块 1：默认分配 */}
           <div>
-            <h3 className="text-xs font-medium text-fg-muted">默认分配</h3>
+            <h3 className="text-xs font-medium text-fg-muted">{t("settings.models.section.defaults")}</h3>
             <div className="@container mt-2 divide-y divide-line rounded-md border border-line">
               <div className="flex flex-col gap-2 px-3.5 py-2.5 @md:flex-row @md:items-center @md:justify-between @md:gap-6">
                 <div className="min-w-0">
                   <label htmlFor="models-default-select" className="block text-sm text-fg">
-                    全局默认模型
+                    {t("settings.models.defaultModel")}
                   </label>
-                  <p className="mt-0.5 text-xs text-fg-subtle">用于普通对话</p>
+                  <p className="mt-0.5 text-xs text-fg-subtle">{t("settings.models.defaultModelHint")}</p>
                 </div>
                 <div className="shrink-0 @md:w-52">
                   <select
@@ -534,7 +543,7 @@ export function SettingsModelsTab({
                     disabled={!rpc || busy}
                     className={SELECT_CLASS}
                   >
-                    <option value={FOLLOW_GLOBAL}>跟随全局默认</option>
+                    <option value={FOLLOW_GLOBAL}>{t("settings.models.followGlobal")}</option>
                     {catalog.models.map((entry) => (
                       <option key={entry.name} value={entry.name}>
                         {entry.name}
@@ -547,10 +556,10 @@ export function SettingsModelsTab({
               <div className="flex flex-col gap-2 px-3.5 py-2.5 @md:flex-row @md:items-center @md:justify-between @md:gap-6">
                 <div className="min-w-0">
                   <label htmlFor="models-subagent-select" className="block text-sm text-fg">
-                    子 agent 模型
+                    {t("settings.models.subagentModel")}
                   </label>
                   <p className="mt-0.5 text-xs text-fg-subtle">
-                    用于后台子任务，默认跟随全局
+                    {t("settings.models.subagentModelHint")}
                   </p>
                 </div>
                 <div className="shrink-0 @md:w-52">
@@ -561,7 +570,7 @@ export function SettingsModelsTab({
                     disabled={!rpc || busy}
                     className={SELECT_CLASS}
                   >
-                    <option value={FOLLOW_GLOBAL}>跟随全局默认</option>
+                    <option value={FOLLOW_GLOBAL}>{t("settings.models.followGlobal")}</option>
                     {catalog.models.map((entry) => (
                       <option key={entry.name} value={entry.name}>
                         {entry.name}
@@ -579,17 +588,17 @@ export function SettingsModelsTab({
                 className="flex w-full items-center justify-between gap-4 px-3.5 py-2.5 text-left"
               >
                 <span className="text-sm text-fg">
-                  {`${rolesExpanded ? "▾" : "▸"} 按角色分配（高级）`}
+                  {`${rolesExpanded ? "▾" : "▸"} ${t("settings.models.rolesToggle")}`}
                 </span>
                 <span className="shrink-0 text-xs text-fg-subtle">
                   {overrideCount === 0
-                    ? "默认全部跟随子 agent"
-                    : `已覆写 ${overrideCount} 项`}
+                    ? t("settings.models.rolesDefaultAll")
+                    : t("settings.models.rolesOverridden", { count: overrideCount })}
                 </span>
               </button>
 
               {rolesExpanded &&
-                SUBAGENT_ROLE_META.map((meta) => (
+                roleMeta.map((meta) => (
                   <div
                     key={meta.role}
                     className="flex flex-col gap-2 px-3.5 py-2.5 @md:flex-row @md:items-center @md:justify-between @md:gap-6"
@@ -611,7 +620,7 @@ export function SettingsModelsTab({
                         disabled={!rpc || busy}
                         className={SELECT_CLASS}
                       >
-                        <option value={FOLLOW_GLOBAL}>跟随子 agent 默认</option>
+                        <option value={FOLLOW_GLOBAL}>{t("settings.models.followSubagent")}</option>
                         {catalog.models.map((entry) => (
                           <option key={entry.name} value={entry.name}>
                             {entry.name}
@@ -627,13 +636,15 @@ export function SettingsModelsTab({
           {/* 区块 2：模型清单 */}
           <div>
             <h3 className="text-xs font-medium text-fg-muted">
-              模型清单{catalog.models.length > 0 ? `（${catalog.models.length}）` : ""}
+              {catalog.models.length > 0
+                ? t("settings.models.listTitleCount", { count: catalog.models.length })
+                : t("settings.models.listTitle")}
             </h3>
             {catalog.models.length === 0 ? (
               <p className="mt-2 rounded-md border border-line px-3.5 py-6 text-center text-sm text-fg-muted">
                 {catalog.effective?.source === "env"
-                  ? "清单里还没有条目"
-                  : "还没有配置任何模型"}
+                  ? t("settings.models.emptyWithEnv")
+                  : t("settings.models.empty")}
               </p>
             ) : (
               <SettingsModelList

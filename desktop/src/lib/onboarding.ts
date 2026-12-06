@@ -7,6 +7,7 @@
  */
 import type { RpcCall } from "./rpcCall";
 import { RPC } from "./routes";
+import { t } from "./i18n";
 
 export type OnboardingRpc = RpcCall;
 
@@ -35,13 +36,13 @@ export type TestResult = { ok: boolean; reason: string | null };
 export function reasonLabel(code: string): string {
   switch (code) {
     case "provider":
-      return "未选择 API 格式";
+      return t("common.onboarding.missingProvider");
     case "model":
-      return "未设置模型标识";
+      return t("common.onboarding.missingModel");
     case "api_url":
-      return "API 地址格式不正确";
+      return t("common.onboarding.invalidApiUrl");
     case "api_key":
-      return "未设置 API 密钥";
+      return t("common.onboarding.missingApiKey");
     default:
       return code;
   }

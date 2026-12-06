@@ -2,8 +2,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { SettingsDialog } from "./SettingsDialog";
+import { I18nProvider, setActiveLocale } from "../lib/i18n";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // Provider 渲染期会写模块级 locale，跨用例不清会让后续中文断言随机翻英文。
+  setActiveLocale("zh-CN");
+  document.documentElement.lang = "";
+});
 
 describe("SettingsDialog", () => {
   it("renders nothing while closed", () => {
@@ -653,5 +659,102 @@ describe("SettingsDialog hides desktop-only runtime groups on the phone", () => 
     expect(
       await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/),
     ).toBeTruthy();
+  });
+});
+
+/**
+ * 界面语言：对话框外壳把 `language`/`onLanguageChange` 透给「通用」页，并让自己的
+ * 外壳文案（标题、Tab 名、aria-label）跟着当前语言走。
+ */
+describe("SettingsDialog language", () => {
+  it("forwards the language preference to the General tab", () => {
+    const onLanguageChange = vi.fn();
+    render(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        language="zh-CN"
+        onLanguageChange={onLanguageChange}
+        onClose={() => {}}
+      />,
+    );
+    const section = document.querySelector<HTMLElement>(
+      '[data-settings-section="language"]',
+    );
+    expect(section).not.toBeNull();
+    const buttons = Array.from(
+      section!.querySelectorAll<HTMLButtonElement>("button"),
+    );
+    const english = buttons.find((b) => b.textContent === "English")!;
+    fireEvent.click(english);
+    expect(onLanguageChange).toHaveBeenCalledWith("en");
+  });
+
+  it("does not render the language section when the host does not offer it", () => {
+    // 只传主题的既有调用方（测试、只读宿主）不该突然多出一节拨不动的控件。
+    render(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+    );
+    expect(
+      document.querySelector('[data-settings-section="language"]'),
+    ).toBeNull();
+  });
+
+  it("translates the shell and tab labels under an English provider", () => {
+    render(
+      <I18nProvider language="en">
+        <SettingsDialog
+          open
+          theme="dark"
+          onThemeChange={() => {}}
+          language="auto"
+          onLanguageChange={() => {}}
+          onClose={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(screen.getByRole("tab", { name: "General" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Features" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Runtime" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Models" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Skills" })).toBeTruthy();
+    // MCP 是专名，两种语言同形——但必须仍在（key 走字典不等于文案会变）。
+    expect(screen.getByRole("tab", { name: "MCP" })).toBeTruthy();
+    expect(screen.getByLabelText("Close settings")).toBeTruthy();
+    expect(screen.getByRole("dialog").getAttribute("aria-label")).toBe("Settings");
+    // 中文 Tab 名一个不剩。
+    expect(screen.queryByRole("tab", { name: "通用" })).toBeNull();
+  });
+
+  it("keeps tab ids and aria wiring intact after translation", () => {
+    // id 是 `aria-controls`/`aria-labelledby` 的配对依据，翻译只该换文案。
+    render(
+      <I18nProvider language="en">
+        <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />
+      </I18nProvider>,
+    );
+    const tab = screen.getByRole("tab", { name: "General" });
+    expect(tab.id).toBe("settings-tab-general");
+    expect(tab.getAttribute("aria-controls")).toBe("settings-panel-general");
+    expect(screen.getByRole("tabpanel").getAttribute("aria-labelledby")).toBe(
+      "settings-tab-general",
+    );
+  });
+
+  it("still hides the flags tab outside dev builds", () => {
+    render(
+      <I18nProvider language="en">
+        <SettingsDialog
+          open
+          theme="dark"
+          onThemeChange={() => {}}
+          buildKind="release"
+          onClose={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(screen.queryByRole("tab", { name: "Flags" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "实验功能" })).toBeNull();
   });
 });

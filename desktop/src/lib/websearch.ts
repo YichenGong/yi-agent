@@ -4,6 +4,8 @@
  * 坏行丢掉、缺失字段补安全默认，绝不把半成品往下传。
  */
 
+import { t } from "./i18n";
+
 export type WebSearchCall = (method: string, params: unknown) => Promise<unknown>;
 
 export type Freshness = "noLimit" | "oneDay" | "oneWeek" | "oneMonth" | "oneYear";
@@ -99,7 +101,7 @@ export function parseTestResult(raw: unknown): TestResult {
   const o = (raw ?? {}) as Record<string, unknown>;
   return {
     ok: bool(o.ok, false),
-    message: str(o.message, "测试失败：响应无法解析"),
+    message: str(o.message, t("common.error.webSearchTestFailed")),
     elapsedMs: typeof o.elapsed_ms === "number" ? o.elapsed_ms : 0,
   };
 }

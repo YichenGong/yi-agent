@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import type { RpcClient } from "../lib/rpc";
 import { formatError } from "../lib/errorMessage";
+import { t } from "../lib/i18n";
 import type { Item } from "../lib/generated/Item";
 import type { SideStatusWire } from "../lib/generated/SideStatusWire";
 import type { SideUsageWire } from "../lib/generated/SideUsageWire";
@@ -162,21 +163,21 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
 
       const target = resolveTarget();
       if (target === null) {
-        setOpenError("还没有连上，无法发起旁问");
+        setOpenError(t("common.side.blocked.notConnected"));
         return false;
       }
       if (!target.supported) {
-        setOpenError("当前宿主不支持旁问");
+        setOpenError(t("common.side.blocked.unsupported"));
         return false;
       }
       if (!target.canControl) {
         // 单活模型下删掉了 Observe 旁观入口：只读设备不能发起旁问。
-        setOpenError("只读设备不能发起旁问");
+        setOpenError(t("common.side.blocked.readonlyOpen"));
         return false;
       }
       const parent = parentId;
       if (parent === null) {
-        setOpenError("先打开一条会话，再发起旁问");
+        setOpenError(t("common.side.blocked.noParent"));
         return false;
       }
 
@@ -276,7 +277,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         // 运行中（或首包在途）提交：保留草稿，说明为什么没发出去（spec §6.2）。
         patch((prev) => ({
           ...prev,
-          notice: "旁问正在回答，请等待本轮结束或按 Esc 停止",
+          notice: t("common.side.busy"),
         }));
         return;
       }
@@ -284,7 +285,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
       if (target === null) {
         patch((prev) => ({
           ...prev,
-          error: { message: "连接已断开，无法提问", reason: null },
+          error: { message: t("common.side.disconnectedCannotAsk"), reason: null },
         }));
         return;
       }
@@ -355,7 +356,7 @@ export function useSideSession(deps: UseSideSessionDeps): UseSideSession {
         .then((res) => {
           if (res?.state === "failed") {
             // 失败只留一条可关闭的提示，不再设阻塞重入的屏障（D-P0-2）。
-            setOpenError(res.message ?? "旁问关闭未确认，可稍后重试");
+            setOpenError(res.message ?? t("common.side.closeUnconfirmed"));
           }
         })
         .catch(() => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { delegationWarningFor, describeDelegationFailure } from "./delegationStatus";
 
+import { setActiveLocale } from "./i18n";
 describe("describeDelegationFailure", () => {
   it("maps known failure codes to concise Chinese copy while preserving raw detail", () => {
     expect(
@@ -77,3 +78,25 @@ describe("delegationWarningFor", () => {
     });
   });
 });
+
+describe("delegationStatus (en)", () => {
+  it("localizes the message while keeping the raw code:reason detail", () => {
+    setActiveLocale("en");
+    try {
+      const warning = describeDelegationFailure({ code: "unavailable", reason: "boom" });
+      expect(warning.message).toBe("This conversation cannot delegate to a subagent right now");
+      // detail 是排查用的原文，永不翻译。
+      expect(warning.detail).toBe("unavailable: boom");
+      expect(warning.code).toBe("unavailable");
+      expect(
+        describeDelegationFailure({ code: "session_closed", reason: "" }).message,
+      ).toBe("This conversation is closed and cannot delegate to a subagent");
+      expect(
+        describeDelegationFailure({ code: "something_new", reason: "" }).message,
+      ).toBe("Subagent delegation is in an unexpected state");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+});
+

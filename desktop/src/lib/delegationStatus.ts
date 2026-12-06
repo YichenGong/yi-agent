@@ -3,6 +3,8 @@
  * 按稳定 `code` 映射简短中文提示，保留原始 `code + reason` 供悬停与展开排查。
  */
 
+import { t } from "./i18n";
+
 export interface DelegationFailurePayload {
   code: string;
   reason: string;
@@ -17,20 +19,20 @@ export interface DelegationWarning {
 function messageForCode(code: string): string {
   switch (code) {
     case "unavailable":
-      return "当前会话暂无法委派子 agent";
+      return t("common.misc.delegation.unavailable");
     case "authority_denied":
     case "session_identity_required":
-      return "运行环境拒绝了当前会话的委派权限";
+      return t("common.misc.delegation.authorityDenied");
     case "session_closed":
     case "admission_closed":
-      return "当前会话已关闭，无法委派子 agent";
+      return t("common.misc.delegation.sessionClosed");
     case "owner_conflict":
     case "stale_generation":
     case "stale_binding":
     case "stale_turn":
-      return "当前会话的委派连接已失效，将在下一回合重试";
+      return t("common.misc.delegation.stale");
     default:
-      return "子 agent 委派状态异常";
+      return t("common.misc.delegation.unknown");
   }
 }
 

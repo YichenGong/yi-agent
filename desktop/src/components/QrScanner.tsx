@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useI18n } from "../lib/i18n";
 import {
   startCameraScan,
   type ScanDeps,
@@ -15,6 +16,7 @@ export interface QrScannerProps {
 }
 
 export function QrScanner({ onText, onError, deps }: QrScannerProps) {
+  const { t } = useI18n();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   // 回调只从 ref 读：父组件每次渲染都会新建闭包，若让它们进依赖数组，effect
   // 会在每次渲染后 `stop()` 再重新取流——相机会被反复开关（用户看到黑屏/闪断）。
@@ -34,7 +36,7 @@ export function QrScanner({ onText, onError, deps }: QrScannerProps) {
   return (
     <video
       ref={videoRef}
-      aria-label="相机预览"
+      aria-label={t("qr.preview")}
       autoPlay
       muted
       playsInline

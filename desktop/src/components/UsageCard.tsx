@@ -8,6 +8,7 @@
  * 分两组：主会话是「主 Agent 自己」，subagent 是它派出去的子任务。只有存在
  * subagent 时才给两个分组加标题 —— 没有对照对象时「主会话」是空指涉。
  */
+import { useI18n } from "../lib/i18n";
 import type { UsageGroupRow, UsageReport } from "../lib/usageCommand";
 
 /** 千分位。卡片里数字要能一眼扫读，`12,345` 比 `12345` 容易。 */
@@ -36,15 +37,17 @@ function Rows({ rows }: { rows: UsageGroupRow[] }) {
 
 /** 一组内的一行成本。标签列与 `Rows` 对齐，值列同样右看齐到同一栏。 */
 function CostRow({ value }: { value: string }) {
+  const { t } = useI18n();
   return (
     <div className="flex gap-3">
-      <span className="w-24 shrink-0 text-fg-muted">成本</span>
+      <span className="w-24 shrink-0 text-fg-muted">{t("card.field.cost")}</span>
       <span className="min-w-0 break-all text-fg">{value}</span>
     </div>
   );
 }
 
 export function UsageCard({ report }: { report: UsageReport }) {
+  const { t } = useI18n();
   const grouped = report.subagent !== null;
   return (
     <div
@@ -55,24 +58,24 @@ export function UsageCard({ report }: { report: UsageReport }) {
       <div className="flex flex-col gap-2">
         <div className="flex flex-col gap-0.5">
           <div className="flex gap-3">
-            <span className="w-24 shrink-0 text-fg-muted">模型</span>
+            <span className="w-24 shrink-0 text-fg-muted">{t("card.field.model")}</span>
             <span className="min-w-0 break-all text-fg">{report.model}</span>
           </div>
           <div className="flex gap-3">
-            <span className="w-24 shrink-0 text-fg-muted">上下文</span>
+            <span className="w-24 shrink-0 text-fg-muted">{t("card.field.context")}</span>
             <span className="min-w-0 break-all text-fg">{contextText(report.context)}</span>
           </div>
         </div>
 
         <div className="flex flex-col gap-0.5">
-          {grouped && <div className="text-xs text-fg-subtle">主会话</div>}
+          {grouped && <div className="text-xs text-fg-subtle">{t("usage.group.session")}</div>}
           <Rows rows={report.session.rows} />
           <CostRow value={report.cost} />
         </div>
 
         {report.subagent !== null && (
           <div className="flex flex-col gap-0.5">
-            <div className="text-xs text-fg-subtle">Subagents</div>
+            <div className="text-xs text-fg-subtle">{t("usage.group.subagents")}</div>
             <Rows rows={report.subagent} />
             {/*
              * subagent 的成本恒为 —：它跑在独立 daemon 进程里，上报的只有三个

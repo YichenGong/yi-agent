@@ -8,6 +8,7 @@
  * 动手的那条永远在最上面。全部为空时返回 `null`，一个空壳都不留。
  */
 
+import { useI18n } from "../lib/i18n";
 import type {
   KanbanBoardMeta,
   KanbanCard,
@@ -69,6 +70,7 @@ function MergeBlockBanner({
   ) => void;
   isMobile?: boolean;
 }) {
+  const { t } = useI18n();
   const buttonClass = isMobile
     ? "shrink-0 min-h-9 rounded border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
     : "shrink-0 rounded border border-line px-2 py-0.5 text-[11px] text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60";
@@ -81,12 +83,11 @@ function MergeBlockBanner({
       <div className="space-y-1 rounded-md border border-trace-danger/60 bg-raised/60 px-2.5 py-2">
         <p className="flex items-center gap-1.5 text-xs font-medium text-fg">
           <ToneDot className="bg-trace-danger" />
-          合并状态异常
+          {t("kanban.banner.mergeCorrupt.title")}
         </p>
         <p className="break-all text-[11px] text-fg-muted">{block.reason}</p>
         <p className="text-[11px] text-fg-muted">
-          盘上的合并记录无法读取，无法在线清理。请先确认没有合并进程在运行，
-          再检查项目的合并状态文件（需要人工处理，界面不会替你删除）。
+          {t("kanban.banner.mergeCorrupt.body")}
         </p>
       </div>
     );
@@ -110,7 +111,7 @@ function MergeBlockBanner({
         >
           <ToneDot className="bg-trace-warning" />
           <span className="min-w-0">
-            合并待确认
+            {t("kanban.banner.mergeUncertain.title")}
             <span className="ml-1.5 font-normal text-fg-muted">
               {card?.title ?? block.cardId}
             </span>
@@ -122,13 +123,12 @@ function MergeBlockBanner({
             onClick={() => onOpenThread(threadId)}
             className={secondaryClass}
           >
-            打开会话
+            {t("kanban.openThread")}
           </button>
         )}
       </div>
       <p className="break-all text-[11px] text-fg-muted">
-        {block.reason ??
-          "上次合并在重启或异常中断后未能自动确认，合并队列已暂停。"}
+        {block.reason ?? t("kanban.banner.mergeUncertain.fallback")}
       </p>
       <div className="flex flex-wrap items-center justify-end gap-1.5">
         {running ? (
@@ -139,7 +139,7 @@ function MergeBlockBanner({
               onClick={() => onRecover(block, "needs_you")}
               className={buttonClass}
             >
-              {recovering ? "解锁中…" : "转为待处理并解锁"}
+              {recovering ? t("kanban.banner.recovering") : t("kanban.banner.unlockToNeedsYou")}
             </button>
             <button
               type="button"
@@ -147,7 +147,7 @@ function MergeBlockBanner({
               onClick={() => onRecover(block, "done")}
               className={buttonClass}
             >
-              {recovering ? "解锁中…" : "标为已完成并解锁"}
+              {recovering ? t("kanban.banner.recovering") : t("kanban.banner.unlockToDone")}
             </button>
           </>
         ) : (
@@ -157,7 +157,7 @@ function MergeBlockBanner({
             onClick={() => onRecover(block)}
             className={buttonClass}
           >
-            {recovering ? "解锁中…" : "确认并解锁"}
+            {recovering ? t("kanban.banner.recovering") : t("kanban.banner.unlock")}
           </button>
         )}
       </div>
@@ -176,6 +176,7 @@ export function KanbanSystemBanners({
   meta,
   isMobile = false,
 }: KanbanSystemBannersProps) {
+  const { t } = useI18n();
   const drain =
     meta.drain?.state === "draining" || meta.drain?.state === "other_plugin"
       ? meta.drain
@@ -195,7 +196,7 @@ export function KanbanSystemBanners({
           <span className="break-all">{actionError}</span>
           <button
             type="button"
-            aria-label="关闭错误提示"
+            aria-label={t("kanban.banner.dismissError")}
             onClick={onDismissActionError}
             className="shrink-0 rounded px-1 text-fg-muted hover:bg-raised hover:text-fg"
           >
@@ -222,7 +223,7 @@ export function KanbanSystemBanners({
         >
           <ToneDot className="bg-trace-warning" />
           <div className="min-w-0 space-y-1">
-            <p className="text-xs font-medium text-fg">当前暂停派发新任务</p>
+            <p className="text-xs font-medium text-fg">{t("kanban.banner.launchBlocked")}</p>
             <p className="break-all text-[11px] text-fg-muted">
               {meta.launchBlocked}
             </p>
@@ -236,9 +237,9 @@ export function KanbanSystemBanners({
           <p className="text-[11px] text-fg-muted">
             {drain.state === "draining"
               ? drain.phase
-                ? `队列排空中（${drain.phase}）`
-                : "队列排空中"
-              : "当前由其他插件占用，新任务暂缓派发"}
+                ? t("kanban.banner.drainingWithPhase", { phase: drain.phase })
+                : t("kanban.banner.draining")
+              : t("kanban.banner.otherPlugin")}
           </p>
         </div>
       )}
@@ -246,7 +247,7 @@ export function KanbanSystemBanners({
       {meta.conflicts.length > 0 && (
         <details className="rounded-md border border-line bg-raised/40 px-2.5 py-2 text-[11px] text-fg-muted">
           <summary className="cursor-pointer select-none text-xs text-fg">
-            检测到 {meta.conflicts.length} 个 Skill 命名冲突
+            {t("kanban.banner.conflicts", { count: meta.conflicts.length })}
           </summary>
           <ul className="mt-1.5 space-y-1.5">
             {meta.conflicts.map((conflict) => (

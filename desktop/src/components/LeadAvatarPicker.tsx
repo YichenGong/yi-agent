@@ -1,5 +1,7 @@
 import { useState } from "react";
 
+import { t, useI18n } from "../lib/i18n";
+
 /**
  * 组长头像的精选 emoji（6 列 × 5 行 = 30 个）。覆盖角色、工具、自然与符号，
  * 供选择器网格直接渲染；顺序即视觉顺序。
@@ -54,11 +56,11 @@ const AVATAR_MAX_SCALARS = 8;
  */
 export function validateAvatarInput(raw: string): string | null {
   const trimmed = raw.trim();
-  if (trimmed === "") return "请输入一个 emoji";
-  if (trimmed.length > AVATAR_MAX_BYTES) return "头像过长（最多 16 字节）";
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "头像不能包含控制字符";
-  if (graphemeLength(trimmed) !== 1) return "只能选择一个 emoji";
-  if (Array.from(trimmed).length > AVATAR_MAX_SCALARS) return "只能选择一个 emoji";
+  if (trimmed === "") return t("card.leadAvatar.empty");
+  if (trimmed.length > AVATAR_MAX_BYTES) return t("card.leadAvatar.tooLong");
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return t("card.leadAvatar.controlChars");
+  if (graphemeLength(trimmed) !== 1) return t("card.leadAvatar.single");
+  if (Array.from(trimmed).length > AVATAR_MAX_SCALARS) return t("card.leadAvatar.single");
   return null;
 }
 
@@ -103,6 +105,7 @@ export function LeadAvatarPicker({
   current?: string | null;
   onSelect: (avatar: string | null) => void;
 }) {
+  const { t: tr } = useI18n();
   const applied = current || DEFAULT_LEAD_AVATAR;
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -150,7 +153,7 @@ export function LeadAvatarPicker({
         <input
           type="text"
           value={draft}
-          placeholder="粘贴或输入 emoji"
+          placeholder={tr("card.leadAvatar.placeholder")}
           onChange={(e) => {
             setDraft(e.target.value);
             setError(null);
@@ -168,7 +171,7 @@ export function LeadAvatarPicker({
           onClick={submitCustom}
           className="shrink-0 rounded border border-line px-2 py-1 text-xs text-fg-muted hover:bg-surface hover:text-fg"
         >
-          应用
+          {tr("card.leadAvatar.apply")}
         </button>
       </div>
 
@@ -186,7 +189,7 @@ export function LeadAvatarPicker({
         }}
         className="mt-2 w-full rounded border border-line px-2 py-1 text-xs text-fg-muted hover:bg-surface hover:text-fg"
       >
-        恢复默认
+        {tr("card.leadAvatar.reset")}
       </button>
     </div>
   );

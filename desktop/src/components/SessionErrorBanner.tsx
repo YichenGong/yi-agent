@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useI18n } from "../lib/i18n";
 
 export interface SessionErrorBannerProps {
   /** 要展示的错误文本；为 null / 空串时不渲染。 */
@@ -16,6 +17,7 @@ export interface SessionErrorBannerProps {
  * - 长错误信息（如后端结构化错误）自动换行且限高可滚，提供可关闭按钮，避免把输入区顶出视口。
  */
 export function SessionErrorBanner({ message, onDismiss }: SessionErrorBannerProps) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
 
   if (!message) return null;
@@ -51,16 +53,16 @@ export function SessionErrorBanner({ message, onDismiss }: SessionErrorBannerPro
             onClick={handleCopy}
             className="rounded px-1.5 py-0.5 text-[11px] text-[var(--trace-danger)]/80 hover:bg-red-500/15 hover:text-[var(--trace-danger)]"
           >
-            {copied ? "已复制" : "复制"}
+            {copied ? t("chat.error.copied") : t("chat.error.copy")}
           </button>
           {onDismiss && (
             <button
               type="button"
-              aria-label="关闭错误提示"
+              aria-label={t("chat.error.dismissAria")}
               onClick={onDismiss}
               className="rounded px-1.5 py-0.5 text-[11px] text-[var(--trace-danger)]/80 hover:bg-red-500/15 hover:text-[var(--trace-danger)]"
             >
-              关闭
+              {t("chat.error.close")}
             </button>
           )}
         </div>

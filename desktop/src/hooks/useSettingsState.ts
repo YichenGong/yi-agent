@@ -12,7 +12,13 @@ import {
   readCachedFontScale,
   type FontScale,
 } from "../lib/fontScale";
+import {
+  applyLanguage,
+  readCachedLanguage,
+  type Language,
+} from "../lib/language";
 import { formatError } from "../lib/errorMessage";
+import { t } from "../lib/i18n";
 import type { RpcClient } from "../lib/rpc";
 
 /**
@@ -124,6 +130,16 @@ export function useSettingsState({
     readCachedFontScale() ?? defaultFontScale(isMobile ?? false),
   );
 
+  // 界面语言：三态偏好（跟随系统 / 简体中文 / English），与主题、字号同构。
+  // 默认「跟随系统」——没有缓存的新用户由操作系统语言决定，而不是被替着挑一个。
+  const [language, setLanguage] = useState<Language>(() => readCachedLanguage() ?? "auto");
+  // 用户是否已改过语言。首屏 `ui/settings/read` 在途期间若已被触碰（用户点了
+  // 分段按钮，或另一台设备推了 `ui/language/updated`），迟到的旧值不得覆盖它。
+  const languageTouchedRef = useRef(false);
+  // 服务端已确认（或首屏 read 采纳、或通知推来）的语言，即乐观更新可以回退到的
+  // 基线。用 ref 而非 state：失败回调读到的是最新基线，而不是陈旧闭包值。
+  const confirmedLanguageRef = useRef<Language>(readCachedLanguage() ?? "auto");
+
   /**
    * 按平台取 `preferences.json` 里的键名。
    *
@@ -140,7 +156,7 @@ export function useSettingsState({
    * 杀掉侧车让监管循环用新值重启；成功后本地状态跟上，失败原样抛出由组件内联提示。
    */
   const saveRelayUrl = async (value: string | null): Promise<void> => {
-    if (isRemoteClient()) throw new Error("远程客户端不支持配置本机侧车");
+    if (isRemoteClient()) throw new Error(t("common.misc.remoteCannotSetSidecar"));
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("set_relay_url", { url: value });
     setRelayUrl(value ?? "");
@@ -187,6 +203,34 @@ export function useSettingsState({
     setFontScale(stored);
   };
 
+  /**
+   * 改界面语言：立即生效并落盘，失败回退到最近一次已确认的偏好。
+   *
+   * 与 `changeFontScale` 逐字同构——含「无客户端时只在本机生效」这条：未连接时
+   * 没有可写的通道，用户此刻的选择仍是有效选择，不该报错。
+   * 落盘的是**原始偏好**（`auto` 也是合法值），解析成二态显示语言是 effect 里
+   * `applyLanguage` 的事——缓存与界面各存各的形态，混了「跟随系统」就失效了。
+   */
+  const changeLanguage = (next: Language) => {
+    languageTouchedRef.current = true;
+    setLanguage(next);
+    const client = rpc();
+    if (!client) {
+      confirmedLanguageRef.current = next;
+      return;
+    }
+    client.request("ui/settings/write", { language: next }).then(
+      () => {
+        confirmedLanguageRef.current = next;
+      },
+      (e) => {
+        setLanguage(confirmedLanguageRef.current);
+        setCurrentError(formatError(e));
+        force((v) => v + 1);
+      },
+    );
+  };
+
   const changeTheme = (next: Theme) => {
     // 立即生效，再落盘。
     themeTouchedRef.current = true;
@@ -218,6 +262,11 @@ export function useSettingsState({
     applyFontScale(fontScale);
   }, [fontScale]);
 
+  useEffect(() => {
+    // 缓存存偏好（三态）、`<html lang>` 存解析结果（二态）；由 applyLanguage 一并维护。
+    applyLanguage(language);
+  }, [language]);
+
   return {
     // state：设置/配对 JSX 与生命周期 effect 直接消费。
     onboarding,
@@ -228,6 +277,7 @@ export function useSettingsState({
     relayUrl,
     theme,
     fontScale,
+    language,
     // setters：JSX 与生命周期 effect 直接写（跟随推送主题、采纳首屏权威值、
     // 进/出重配、开合设置页、回填中继地址）。
     setOnboarding,
@@ -237,6 +287,7 @@ export function useSettingsState({
     setSettingsOpen,
     setRelayUrl,
     setTheme,
+    setLanguage,
     // refs：一次性通知闭包与渲染期读它们——主题是否已被触碰/已确认的回退基线、
     // 是否已在重配界面、用户是否已答过那次 4401 自动提示。
     repairingRef,
@@ -245,10 +296,13 @@ export function useSettingsState({
     confirmedThemeRef,
     fontScaleTouchedRef,
     confirmedFontScaleRef,
+    languageTouchedRef,
+    confirmedLanguageRef,
     // actions：JSX 直接消费（设置页的主题切换与中继地址保存）。
     saveRelayUrl,
     changeTheme,
     changeFontScale,
     setFontScaleFromServer,
+    changeLanguage,
   };
 }

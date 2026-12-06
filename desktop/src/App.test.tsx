@@ -2538,7 +2538,12 @@ describe("App settings & theme wiring", () => {
     render(<App />);
     await settle();
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(screen.getByRole("button", { name: "跟随系统" }));
+    // 「通用」页现在有两组「跟随系统」（主题与界面语言各一组），
+    // 按文字查会撞车，故在主题那一节里找。
+    const themeSection = within(
+      document.querySelector<HTMLElement>('[data-settings-section="theme"]')!,
+    );
+    fireEvent.click(themeSection.getByRole("button", { name: "跟随系统" }));
     await waitFor(() =>
       expect(clients[0].requests).toContainEqual({
         method: "ui/settings/write",
@@ -2595,6 +2600,56 @@ describe("App settings & theme wiring", () => {
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("dark"));
     notify("ui/settings/updated", { theme: "light" });
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("light"));
+  });
+
+  it("switches the whole shell to English when the settings dialog picks it", async () => {
+    // 端到端：设置页分段按钮 → `ui/settings/write` 落盘 → 偏好 state → <html lang>
+    // → 整棵树重新渲染。这条覆盖的不只是「写了一个 RPC」，而是「界面真的换语言」：
+    // 语言只在本机高亮、其它文案还是中文，是这类功能最常见的漏接线。
+    render(<App />);
+    await settle();
+    await waitFor(() => expect(document.documentElement.lang).toBe("zh-CN"));
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    // 语言那一节里有 `English`（母语自称，两种界面语言下都一样）。
+    const languageSection = within(
+      document.querySelector<HTMLElement>('[data-settings-section="language"]')!,
+    );
+    fireEvent.click(languageSection.getByRole("button", { name: "English" }));
+
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "ui/settings/write",
+        params: { language: "en" },
+      }),
+    );
+
+    // `<html lang>` 立刻跟上，Tab 名与页内标题同步切成英文。
+    await waitFor(() => expect(document.documentElement.lang).toBe("en"));
+    expect(screen.getByRole("tab", { name: "General" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Models" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Language" })).toBeTruthy();
+
+    // 另一台设备把偏好推回简体中文：整棵树要跟着回来，而不只是那个分段按钮。
+    notify("ui/language/updated", { language: "zh-CN" });
+    await waitFor(() => expect(document.documentElement.lang).toBe("zh-CN"));
+    expect(screen.getByRole("tab", { name: "通用" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "语言" })).toBeTruthy();
+  });
+
+  it("follows a ui/language/updated notification", async () => {
+    // 端到端接线：通知 → 路由分支 → prefs.setLanguage → effect → <html lang>。
+    // 单测只验证路由器那一跳，这里验证它真的接到了 App 的偏好状态上。
+    render(<App />);
+    await settle();
+    expect(document.documentElement.lang).toBe("zh-CN");
+
+    notify("ui/language/updated", { language: "en" });
+    await waitFor(() => expect(document.documentElement.lang).toBe("en"));
+
+    // 语言是可逆的三态：切回「跟随系统」时测试环境解析为 zh-CN。
+    notify("ui/language/updated", { language: "auto" });
+    await waitFor(() => expect(document.documentElement.lang).toBe("zh-CN"));
   });
 
   it("reflects a thread/titleChanged in the sidebar without re-listing", async () => {

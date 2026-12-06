@@ -14,6 +14,8 @@
  * {@link DONE_COLLAPSED_LIMIT} 张可见，详见 {@link visibleDoneCards}。
  */
 
+import { t } from "./i18n";
+
 export type KanbanColumn = "queued" | "doing" | "needDecision" | "done";
 
 export const COLUMN_ORDER: KanbanColumn[] = [
@@ -23,12 +25,18 @@ export const COLUMN_ORDER: KanbanColumn[] = [
   "done",
 ];
 
-export const COLUMN_TITLES: Record<KanbanColumn, string> = {
-  queued: "排队中",
-  doing: "进行中",
-  needDecision: "待处理",
-  done: "已完成",
-};
+/** 列标题（按当前 locale）。渲染路径调用它即可随语言切换即时更新。 */
+export function getColumnTitles(): Record<KanbanColumn, string> {
+  return {
+    queued: t("common.kanban.column.queued"),
+    doing: t("common.kanban.column.doing"),
+    needDecision: t("common.kanban.column.needDecision"),
+    done: t("common.kanban.column.done"),
+  };
+}
+
+/** 兼容导出：模块加载时的标题。渲染路径请改用 {@link getColumnTitles}。 */
+export const COLUMN_TITLES: Record<KanbanColumn, string> = getColumnTitles();
 
 /**
  * 「已完成」列默认只展示这么多张。超过时由界面提供展开 / 收起。
@@ -337,41 +345,63 @@ export interface KanbanStatusMeta {
  */
 export function cardStatusMeta(card: KanbanCard): KanbanStatusMeta {
   if (card.merging) {
-    return { label: "合并中", tone: "info", needsAttention: false };
+    return { label: t("common.kanban.status.merging"), tone: "info", needsAttention: false };
   }
   if (card.state === "merge_queued") {
     return {
       label:
         card.mergeQueuePosition != null
-          ? `合并队列 #${card.mergeQueuePosition}`
-          : "合并排队中",
+          ? t("common.kanban.status.mergeQueuedPosition", {
+              position: card.mergeQueuePosition,
+            })
+          : t("common.kanban.status.mergeQueued"),
       tone: "info",
       needsAttention: false,
     };
   }
   switch (card.state) {
     case "pre_queued":
-      return { label: "待入队", tone: "neutral", needsAttention: false };
+      return {
+        label: t("common.kanban.status.preQueued"),
+        tone: "neutral",
+        needsAttention: false,
+      };
     case "queued":
-      return { label: "排队中", tone: "neutral", needsAttention: false };
+      return {
+        label: t("common.kanban.status.queued"),
+        tone: "neutral",
+        needsAttention: false,
+      };
     case "running":
       return card.stale
-        ? { label: "执行中 · 已失联", tone: "warning", needsAttention: true }
-        : { label: "执行中", tone: "info", needsAttention: false };
+        ? {
+            label: t("common.kanban.status.runningStale"),
+            tone: "warning",
+            needsAttention: true,
+          }
+        : { label: t("common.kanban.status.running"), tone: "info", needsAttention: false };
     case "needs_you":
-      return { label: "需要处理", tone: "warning", needsAttention: true };
+      return { label: t("common.kanban.status.needsYou"), tone: "warning", needsAttention: true };
     case "awaiting_merge":
-      return { label: "待合并", tone: "warning", needsAttention: true };
+      return {
+        label: t("common.kanban.status.awaitingMerge"),
+        tone: "warning",
+        needsAttention: true,
+      };
     case "done":
-      return { label: "已完成", tone: "success", needsAttention: false };
+      return { label: t("common.kanban.status.done"), tone: "success", needsAttention: false };
     case "failed":
-      return { label: "失败", tone: "danger", needsAttention: true };
+      return { label: t("common.kanban.status.failed"), tone: "danger", needsAttention: true };
     case "cancelled":
-      return { label: "已取消", tone: "neutral", needsAttention: false };
+      return {
+        label: t("common.kanban.status.cancelled"),
+        tone: "neutral",
+        needsAttention: false,
+      };
     default:
       return card.stale
-        ? { label: "进行中 · 已失联", tone: "warning", needsAttention: true }
-        : { label: "进行中", tone: "info", needsAttention: false };
+        ? { label: t("common.kanban.status.doingStale"), tone: "warning", needsAttention: true }
+        : { label: t("common.kanban.status.doing"), tone: "info", needsAttention: false };
   }
 }
 
@@ -412,11 +442,11 @@ export function formatRelativeTime(
   const ms = parseTimestampMs(iso);
   if (ms === null) return null;
   const deltaMs = nowMs - ms;
-  if (deltaMs < 60_000) return "刚刚";
-  if (deltaMs < 3_600_000) return `${Math.floor(deltaMs / 60_000)} 分钟前`;
-  if (deltaMs < 86_400_000) return `${Math.floor(deltaMs / 3_600_000)} 小时前`;
+  if (deltaMs < 60_000) return t("common.time.justNow");
+  if (deltaMs < 3_600_000) return t("common.time.minutesAgo", { count: Math.floor(deltaMs / 60_000) });
+  if (deltaMs < 86_400_000) return t("common.time.hoursAgo", { count: Math.floor(deltaMs / 3_600_000) });
   if (deltaMs < 30 * 86_400_000) {
-    return `${Math.floor(deltaMs / 86_400_000)} 天前`;
+    return t("common.time.daysAgo", { count: Math.floor(deltaMs / 86_400_000) });
   }
   const date = new Date(ms);
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");

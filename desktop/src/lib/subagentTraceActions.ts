@@ -21,6 +21,7 @@
  */
 import { ConnectionError } from "./connectionError";
 import { formatError } from "./errorMessage";
+import { t } from "./i18n";
 import type { AgentCancelPreviewResult } from "./protocol";
 import type { SubagentRow } from "./subagents";
 import { cancelDeadline } from "./subagentTraceModel";
@@ -59,15 +60,21 @@ const ACTION_WAIT_HINT_MS = 15_000;
 
 const NO_CONNECTION = "not connected";
 
-const BLANK_TEXT = "消息不能为空";
-const MOTD_QUEUED = "消息已入队";
-const MOTD_CANCELLED = "取消请求已提交";
-const NOTHING_TO_CANCEL = "该任务当前没有可取消的子任务。";
-const CONFIRMATION_EXPIRED = "取消确认已失效，请重新预览后再确认。";
-const CANCEL_FAILED = "取消失败，请重新预览后再试。";
-const WAITING_MESSAGE = "仍在等待服务端确认，结果尚未返回。";
-const WAITING_PREVIEW = "预览请求尚未返回，结果尚未确定。";
-const WAITING_CONFIRM = "取消请求尚未返回，结果尚未确定。";
+/**
+ * 落进 `record.error` / `record.notice` 的用户可见文案。
+ *
+ * 必须是函数而非模块常量：这些值在异步操作的回调里被写入（超时提示、请求
+ * 回包），写成常量会在模块加载时把语言冻住。每次读取按当前 locale 取值。
+ */
+const blankText = () => t("common.misc.trace.blankText");
+const motdQueued = () => t("common.misc.trace.queued");
+const motdCancelled = () => t("common.misc.trace.cancelSubmitted");
+const nothingToCancel = () => t("common.misc.trace.nothingToCancel");
+const confirmationExpired = () => t("common.misc.trace.confirmationExpired");
+const cancelFailed = () => t("common.misc.trace.cancelFailed");
+const waitingMessage = () => t("common.misc.trace.waitingMessage");
+const waitingPreview = () => t("common.misc.trace.waitingPreview");
+const waitingConfirm = () => t("common.misc.trace.waitingConfirm");
 
 /** The public face of a preview the actions still own. */
 interface PendingConfirmation {
@@ -282,7 +289,7 @@ export class TraceActions {
     }
     if (record.messagePending) return;
     if (record.draft.trim().length === 0) {
-      record.error = BLANK_TEXT;
+      record.error = blankText();
       this.publish(record);
       return;
     }
@@ -301,7 +308,7 @@ export class TraceActions {
       // The hint never releases the lock: only the transport may do that.
       if (record.messageOperation !== operation || !record.messagePending) return;
       record.messageTimedOut = true;
-      record.notice = WAITING_MESSAGE;
+      record.notice = waitingMessage();
       this.publish(record);
     }, ACTION_WAIT_HINT_MS);
     this.publish(record);
@@ -325,7 +332,7 @@ export class TraceActions {
       // The draft is cleared only while it still holds exactly what was sent, the
       // task can still take it, and nobody has been told the outcome is unknown.
       if (!timedOut && record.draftRevision === revision && !record.finished) record.draft = "";
-      record.notice = MOTD_QUEUED;
+      record.notice = motdQueued();
     });
   }
 
@@ -374,7 +381,7 @@ export class TraceActions {
       record.previewTimer = null;
       if (record.previewOperation !== operation || !record.previewPending) return;
       record.previewTimedOut = true;
-      record.notice = WAITING_PREVIEW;
+      record.notice = waitingPreview();
       this.publish(record);
     }, ACTION_WAIT_HINT_MS);
     this.publish(record);
@@ -440,7 +447,7 @@ export class TraceActions {
 
     const confirmation = record.confirmation;
     if (confirmation === null) {
-      record.error = CONFIRMATION_EXPIRED;
+      record.error = confirmationExpired();
       this.publish(record);
       return;
     }
@@ -458,19 +465,19 @@ export class TraceActions {
       || !sameTarget(target, confirmation.targetKey)) {
       record.confirmation = null;
       this.clearConfirmationTimer(record);
-      record.error = CONFIRMATION_EXPIRED;
+      record.error = confirmationExpired();
       this.publish(record);
       return;
     }
     if (confirmation.deadline <= this.now()) {
       record.confirmation = null;
       this.clearConfirmationTimer(record);
-      record.error = CONFIRMATION_EXPIRED;
+      record.error = confirmationExpired();
       this.publish(record);
       return;
     }
     if (confirmation.taskIds.length === 0) {
-      record.error = NOTHING_TO_CANCEL;
+      record.error = nothingToCancel();
       this.publish(record);
       return;
     }
@@ -487,7 +494,7 @@ export class TraceActions {
       record.confirmTimer = null;
       if (record.confirmOperation !== operation || !record.confirmPending) return;
       record.confirmTimedOut = true;
-      record.notice = WAITING_CONFIRM;
+      record.notice = waitingConfirm();
       this.publish(record);
     }, ACTION_WAIT_HINT_MS);
     this.publish(record);
@@ -502,9 +509,16 @@ export class TraceActions {
       this.settleConfirm(record, operation, epoch, token, () => {
         record.confirmation = null;
         this.clearConfirmationTimer(record);
-        record.error = formatError(error) === CANCEL_FAILED
-          ? CANCEL_FAILED
-          : `${CANCEL_FAILED}（${formatError(error)}）`;
+        {
+          const detail = formatError(error);
+          record.error =
+            detail === cancelFailed()
+              ? cancelFailed()
+              : t("common.misc.trace.cancelFailedDetail", {
+                  base: cancelFailed(),
+                  detail,
+                });
+        }
       });
       throw error;
     }
@@ -512,7 +526,7 @@ export class TraceActions {
     this.settleConfirm(record, operation, epoch, token, () => {
       record.confirmation = null;
       this.clearConfirmationTimer(record);
-      record.notice = MOTD_CANCELLED;
+      record.notice = motdCancelled();
     });
   }
 

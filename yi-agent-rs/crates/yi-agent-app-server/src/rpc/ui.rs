@@ -103,6 +103,9 @@ pub(crate) async fn handle(
             // 缺省/坏值一律回落默认值 6（见 `load_lead_max_auto_exchanges`）。
             let lead_max_auto_exchanges =
                 crate::settings_store::load_lead_max_auto_exchanges(workdir);
+            // 界面语言：与 theme 同处一个 preferences.json。缺省/坏值回落 `auto`，
+            // 与 `load` 的容错策略一致。
+            let language = crate::settings_store::load_language(workdir);
             write_response(
                 state.hub,
                 state.client,
@@ -118,6 +121,7 @@ pub(crate) async fn handle(
                         crate::settings_store::FONT_SCALE_IOS_KEY: font_scale_ios
                             .map(crate::settings_store::FontScale::as_str),
                         crate::settings_store::LEAD_MAX_AUTO_EXCHANGES_KEY: lead_max_auto_exchanges,
+                        crate::settings_store::LANGUAGE_KEY: language.as_str(),
                     }),
                 ),
             )
@@ -263,6 +267,36 @@ pub(crate) async fn handle(
                 .await?;
                 return Ok(Flow::Continue);
             }
+            // 界面语言：先校验后落盘，非法值不改动磁盘（与字号/主题同一口径）。
+            // 单独成一段：它不依赖其它键，且未知取值必须立刻失败而不是静默折成
+            // `auto`——折错会让「我的设置没生效」无从诊断。
+            let requested_language =
+                if let Some(value) = req.params.get(crate::settings_store::LANGUAGE_KEY) {
+                    let parsed = value
+                        .as_str()
+                        .and_then(crate::settings_store::Language::parse_strict);
+                    match parsed {
+                        Some(lang) => Some(lang),
+                        None => {
+                            write_response(
+                            state.hub,
+                            state.client,
+                            err_response(
+                                id,
+                                RpcError::invalid_params(format!(
+                                    "unsupported language '{}': expected 'auto', 'zh-CN' or 'en'",
+                                    value.as_str().unwrap_or("<non-string>")
+                                )),
+                            ),
+                        )
+                        .await?;
+                            return Ok(Flow::Continue);
+                        }
+                    }
+                } else {
+                    None
+                };
+
             // 字号档位：两个平台的键各自独立，客户端只写自己那一半。先全部校验，
             // 全部合法才落盘——与 theme/tag_names 同一口径：非法值不该把同一请求
             // 里其它有效的键写了一半。未知档位直接失败（`FontScale::parse` 返回
@@ -301,23 +335,6 @@ pub(crate) async fn handle(
                     }
                 }
             }
-            if !font_scales.is_empty() {
-                let workdir = state.theme_handle.workdir();
-                for (platform, scale) in &font_scales {
-                    if let Err(error) =
-                        crate::settings_store::save_font_scale(workdir, *platform, Some(*scale))
-                    {
-                        write_response(
-                            state.hub,
-                            state.client,
-                            err_response(id, RpcError::internal(error.to_string())),
-                        )
-                        .await?;
-                        return Ok(Flow::Continue);
-                    }
-                }
-            }
-
             // theme 只在请求里显式带上时才校验/应用：只写 relay_url
             // 的请求不该因为「没有 theme」而被拒绝。先校验再落盘，
             // 免得非法 theme 把一个有效的 relay_url 写了一半。
@@ -408,6 +425,41 @@ pub(crate) async fn handle(
                         }
                     }
                 };
+            // 全部校验（font_scale / language / theme / tag_names）通过后，才按原顺序
+            // 落盘。校验与落盘必须分开：多键请求里任一键非法都返回 -32602，
+            // 此时不允许把同一请求里其它键写一半（部分写盘且不发通知）。
+            if !font_scales.is_empty() {
+                let workdir = state.theme_handle.workdir();
+                for (platform, scale) in &font_scales {
+                    if let Err(error) =
+                        crate::settings_store::save_font_scale(workdir, *platform, Some(*scale))
+                    {
+                        write_response(
+                            state.hub,
+                            state.client,
+                            err_response(id, RpcError::internal(error.to_string())),
+                        )
+                        .await?;
+                        return Ok(Flow::Continue);
+                    }
+                }
+            }
+
+            // 界面语言（已在上方校验）：与 font_scale 同一约定——全部校验通过后
+            // 才落盘，读写同一个 preferences.json。
+            if let Some(lang) = requested_language {
+                let workdir = state.theme_handle.workdir();
+                if let Err(error) = crate::settings_store::save_language(workdir, lang) {
+                    write_response(
+                        state.hub,
+                        state.client,
+                        err_response(id, RpcError::internal(error.to_string())),
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            }
+
             if let Some(updates) = &tag_updates {
                 let workdir = state.theme_handle.workdir();
                 if let Err(error) = crate::settings_store::save_tag_names(workdir, updates) {
@@ -480,6 +532,17 @@ pub(crate) async fn handle(
                 let _ = write_notification(
                     state.hub,
                     &Notification::TagNamesUpdated { tag_names: names },
+                )
+                .await;
+            }
+            // 语言落盘成功后广播全局帧，让其它设备立即跟随。同样放在响应之后：
+            // 读响应的一方必先见到 id，再见到通知。
+            if let Some(lang) = requested_language {
+                let _ = write_notification(
+                    state.hub,
+                    &Notification::LanguageUpdated {
+                        language: lang.as_str().to_string(),
+                    },
                 )
                 .await;
             }

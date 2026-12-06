@@ -1,3 +1,4 @@
+import { useI18n } from "../lib/i18n";
 import { useImageData, type ImageReadCall } from "../lib/useImageData";
 
 /**
@@ -27,6 +28,7 @@ export function AttachmentThumb({
   /** 这张 chip 是否还在待发列表（尚未发送）。见组件头部注释里的限制说明。 */
   pending?: boolean;
 }) {
+  const { t } = useI18n();
   const { url, error } = useImageData(path, { threadId, call });
 
   if (error && pending) {
@@ -35,7 +37,7 @@ export function AttachmentThumb({
     return (
       <span
         data-testid="attachment-thumb"
-        title="发送后可预览"
+        title={t("app.attachmentPendingPreview")}
         className="h-10 w-10 shrink-0 rounded border border-line bg-surface"
       />
     );
@@ -47,7 +49,7 @@ export function AttachmentThumb({
     return (
       <span
         data-testid="attachment-thumb-error"
-        title={`图片读取失败：${error}`}
+        title={t("app.attachmentImageReadFailed", { error })}
         className="flex h-10 w-10 shrink-0 items-center justify-center rounded border border-red-400/40 bg-red-500/10 text-[10px] text-red-300"
       >
         ×

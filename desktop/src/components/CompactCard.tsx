@@ -7,6 +7,7 @@
  * 组件被卸载重挂，显示的时间也仍然正确。
  */
 import { useEffect, useState } from "react";
+import { useI18n } from "../lib/i18n";
 import type { CompactNoticeBody } from "../lib/session";
 
 /** 千分位。与 `UsageCard` / `ContextCard` 同一实现：卡片里数字要能一眼扫读。 */
@@ -42,6 +43,7 @@ export function CompactCard({
   onRetry?: () => void;
   retryDisabled?: boolean;
 }) {
+  const { t } = useI18n();
   const [elapsedSec, setElapsedSec] = useState(() =>
     body.phase === "running" ? Math.max(0, Math.floor((Date.now() - body.startedAt) / 1000)) : 0,
   );
@@ -68,12 +70,12 @@ export function CompactCard({
         <div className="flex items-center justify-between gap-2">
           <span className="flex items-center gap-2 font-medium text-fg">
             <span aria-hidden="true" className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
-            正在压缩上下文
+            {t("card.compact.running")}
           </span>
           <span className="tabular-nums text-fg-subtle">{elapsedSec}s</span>
         </div>
         <p className="mt-1.5 text-fg-muted">
-          正在整理历史对话并生成摘要，期间可继续输入下一条消息
+          {t("card.compact.runningHint")}
         </p>
         <div className="mt-2 h-0.5 w-full overflow-hidden rounded-full bg-raised">
           <div className="compact-progress-bar h-full w-1/3 rounded-full bg-sky-500/80" />
@@ -101,7 +103,7 @@ export function CompactCard({
         <div className="flex items-center justify-between gap-2">
           <span className="flex items-center gap-2 font-medium text-fg">
             <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-            上下文已压缩
+            {t("card.compact.compacted")}
           </span>
           <span className="tabular-nums text-fg-subtle">
             {formatDuration(body.startedAt, body.finishedAt)}
@@ -110,7 +112,7 @@ export function CompactCard({
         {stats ? (
           <div className="mt-2 flex flex-col gap-1.5">
             <div className="flex items-baseline justify-between gap-2">
-              <span className="text-fg-muted">估算 Token</span>
+              <span className="text-fg-muted">{t("card.compact.estimatedTokens")}</span>
               <span className="flex items-baseline gap-1.5 tabular-nums text-fg">
                 <span>
                   {thousands(stats.beforeTokens)} → {thousands(stats.afterTokens)}
@@ -134,16 +136,19 @@ export function CompactCard({
               </div>
             )}
             <div className="flex items-baseline justify-between gap-2">
-              <span className="text-fg-muted">消息条数</span>
+              <span className="text-fg-muted">{t("card.compact.messageCount")}</span>
               <span className="tabular-nums text-fg">
-                {thousands(stats.beforeMessages)} 条 → {thousands(stats.afterMessages)} 条
+                {t("card.compact.messagesReduced", {
+                  before: thousands(stats.beforeMessages),
+                  after: thousands(stats.afterMessages),
+                })}
               </span>
             </div>
           </div>
         ) : (
-          <p className="mt-1.5 text-fg-muted">已完成历史摘要整理</p>
+          <p className="mt-1.5 text-fg-muted">{t("card.compact.summaryDone")}</p>
         )}
-        <p className="mt-2 text-fg-subtle">后续对话将基于压缩后的摘要继续</p>
+        <p className="mt-2 text-fg-subtle">{t("card.compact.followup")}</p>
       </div>
     );
   }
@@ -157,9 +162,9 @@ export function CompactCard({
       >
         <div className="flex items-center gap-2 font-medium text-fg">
           <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-fg-subtle" />
-          无需压缩
+          {t("card.compact.notReduced")}
         </div>
-        <p className="mt-1.5 text-fg-muted">当前对话历史较短，压缩不会减少上下文体积</p>
+        <p className="mt-1.5 text-fg-muted">{t("card.compact.notReducedHint")}</p>
       </div>
     );
   }
@@ -173,7 +178,7 @@ export function CompactCard({
     >
       <div className="flex items-center gap-2 font-medium text-fg">
         <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-red-500" />
-        压缩失败
+        {t("card.compact.failed")}
       </div>
       <p className="mt-1.5 whitespace-pre-wrap break-words text-[var(--trace-danger)]">
         {body.error}
@@ -186,7 +191,7 @@ export function CompactCard({
             onClick={onRetry}
             className="rounded-md border border-line-strong px-2.5 py-1 text-xs text-fg hover:bg-raised disabled:opacity-50"
           >
-            重试
+            {t("common.retry")}
           </button>
         </div>
       )}

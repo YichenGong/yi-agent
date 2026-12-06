@@ -1,3 +1,5 @@
+import { useI18n } from "../lib/i18n";
+
 /**
  * 设置页各 Tab 共用的「在配置哪个项目」选择器。
  *
@@ -19,10 +21,11 @@ export function SettingsProjectPicker({
   onSelect: (project: string) => void;
   ariaLabel: string;
 }) {
+  const { t } = useI18n();
   if (options.length === 0) return null;
   return (
     <label className="flex items-center gap-3 border-b border-line p-4 text-sm">
-      <span>项目</span>
+      <span>{t("settings.projectPicker.label")}</span>
       <select
         aria-label={ariaLabel}
         className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 font-mono text-xs"

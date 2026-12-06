@@ -21,6 +21,7 @@ import {
   noteFocus,
   type ConvergenceCycle,
 } from "../lib/transcriptConvergence";
+import { t } from "../lib/i18n";
 
 export interface UseTranscriptWindowArgs {
   itemCount: number;
@@ -83,8 +84,13 @@ export interface TranscriptWindowApi {
   retry: () => void;
 }
 
-/** 收敛异常文案。**不要**把它写进日志当作已完成——它明确表示显示仍有缺口。 */
-export const DISPLAY_STALLED_MESSAGE = "阅读位置暂时无法定位，可点击重定位";
+/**
+ * 收敛异常文案。**不要**把它写进日志当作已完成——它明确表示显示仍有缺口。
+ *
+ * 存的是字典 key 而不是求值后的字符串：它是一个**渲染**给用户的提示，必须按
+ * 当前语言取，模块加载时求值会把中文冻结进英文界面。
+ */
+export const DISPLAY_STALLED_MESSAGE_KEY = "common.misc.transcriptStalled";
 
 /**
  * 维护转录窗口。
@@ -284,7 +290,7 @@ export function useTranscriptWindow({
       }
       cycleRef.current = cycle;
       if (decision === "stalled") {
-        setDisplayError(DISPLAY_STALLED_MESSAGE);
+        setDisplayError(t(DISPLAY_STALLED_MESSAGE_KEY));
       } else if (decision === "settled" && displayErrorRef.current !== null) {
         setDisplayError(null);
       }

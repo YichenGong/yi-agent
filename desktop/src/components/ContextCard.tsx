@@ -9,6 +9,7 @@
  * - 分桶占比：`bucket.tokens / estimated_total_tokens`（空会话时它是 0，spec §3.3）。
  * 漏掉任何一个守卫都会把 `NaN%` 直接送进 DOM。
  */
+import { useI18n, type TranslateFn } from "../lib/i18n";
 import type { ThreadContextStatus } from "../lib/protocol";
 
 /** 千分位。与 `UsageCard` 同一实现：卡片里数字要能一眼扫读。 */
@@ -22,6 +23,13 @@ function percentOf(numerator: number, denominator: number): number {
   return (numerator / denominator) * 100;
 }
 
+/** 每桶的数量文案 key；System Prompt 没有数量概念，用 `null`。 */
+type CountKey =
+  | "card.context.count.tools"
+  | "card.context.count.messages"
+  | "card.context.count.calls"
+  | "card.context.count.images";
+
 /** 一行的组成桶。`count === null` 表示该桶没有「数量」概念（System Prompt）。 */
 type BucketRow = {
   key: string;
@@ -29,81 +37,84 @@ type BucketRow = {
   color: string;
   tokens: number;
   count: number | null;
-  countSuffix: string;
+  countKey: CountKey | null;
   note?: string;
 };
 
 /** 七个色段，顺序即明细行顺序，深/浅主题下都用固定 Tailwind 色（彼此可分辨）。 */
-function bucketRows(data: ThreadContextStatus): BucketRow[] {
+function bucketRows(data: ThreadContextStatus, t: TranslateFn): BucketRow[] {
   const b = data.breakdown;
   const assistant = b.assistant_messages;
   return [
     {
       key: "system",
-      label: "System Prompt",
+      label: t("card.context.systemPrompt"),
       color: "bg-sky-500",
       tokens: b.system_prompt_tokens,
       count: null,
-      countSuffix: "",
+      countKey: null,
     },
     {
       key: "builtin",
-      label: "内置工具",
+      label: t("card.context.builtinTools"),
       color: "bg-emerald-500",
       tokens: b.builtin_tools.tokens,
       count: b.builtin_tools.count,
-      countSuffix: "个",
+      countKey: "card.context.count.tools",
     },
     {
       key: "mcp",
-      label: "MCP 工具",
+      label: t("card.context.mcpTools"),
       color: "bg-violet-500",
       tokens: b.mcp_tools.tokens,
       count: b.mcp_tools.count,
-      countSuffix: "个",
+      countKey: "card.context.count.tools",
     },
     {
       key: "user",
-      label: "用户消息",
+      label: t("card.context.userMessages"),
       color: "bg-amber-500",
       tokens: b.user_messages.tokens,
       count: b.user_messages.count,
-      countSuffix: "条",
+      countKey: "card.context.count.messages",
     },
     {
       key: "assistant",
-      label: "助手消息",
+      label: t("card.context.assistantMessages"),
       color: "bg-rose-500",
       tokens: assistant.tokens,
       count: assistant.count,
-      countSuffix: "条",
+      countKey: "card.context.count.messages",
       note:
         assistant.thinking_tokens > 0
-          ? `含 thinking ${thousands(assistant.thinking_tokens)}`
+          ? t("card.context.thinkingNote", {
+              count: thousands(assistant.thinking_tokens),
+            })
           : undefined,
     },
     {
       key: "tool",
-      label: "工具调用与结果",
+      label: t("card.context.toolActivity"),
       color: "bg-teal-500",
       tokens: b.tool_activity.tokens,
       count: b.tool_activity.count,
-      countSuffix: "次",
+      countKey: "card.context.count.calls",
     },
     {
       key: "images",
-      label: "图片",
+      label: t("card.context.images"),
       color: "bg-fuchsia-500",
       tokens: b.images.tokens,
       count: b.images.count,
-      countSuffix: "张",
+      countKey: "card.context.count.images",
     },
   ];
 }
 
 /** 数量列文案：System Prompt 没有条数概念，用破折号而不是「0 个」。 */
-function countText(row: BucketRow): string {
-  return row.count === null ? "—" : `${row.count} ${row.countSuffix}`;
+function countText(row: BucketRow, t: TranslateFn): string {
+  if (row.count === null || row.countKey === null) return "—";
+  return t(row.countKey, { count: row.count });
 }
 
 function Badge({ children, tone = "muted" }: { children: string; tone?: "muted" | "cold" }) {
@@ -138,9 +149,11 @@ function PolicyRow({ label, value }: { label: string; value: string }) {
 function BreakdownRow({
   row,
   estimatedTotal,
+  t,
 }: {
   row: BucketRow;
   estimatedTotal: number;
+  t: TranslateFn;
 }) {
   const share = percentOf(row.tokens, estimatedTotal);
   return (
@@ -156,7 +169,7 @@ function BreakdownRow({
         )}
       </span>
       <span className="w-14 shrink-0 text-right tabular-nums text-fg-subtle">
-        {countText(row)}
+        {countText(row, t)}
       </span>
       <span className="w-20 shrink-0 text-right tabular-nums text-fg">
         {thousands(row.tokens)}
@@ -175,31 +188,38 @@ export function ContextCard({
   data?: ThreadContextStatus | null;
   error?: string | null;
 }) {
+  const { t } = useI18n();
   return (
     <div
       data-testid="context-card"
       className="my-2 self-stretch rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm"
     >
       <div className="mb-1 flex items-center gap-2">
-        <span className="font-medium text-fg">上下文状态</span>
+        <span className="font-medium text-fg">{t("card.context.title")}</span>
         {error == null && data != null && (
           <>
-            <Badge>{data.used_source === "measured" ? "实测" : "估算"}</Badge>
-            {data.is_cold && <Badge tone="cold">历史快照</Badge>}
+            <Badge>
+              {data.used_source === "measured"
+                ? t("card.context.measured")
+                : t("card.context.estimated")}
+            </Badge>
+            {data.is_cold && <Badge tone="cold">{t("card.context.cold")}</Badge>}
           </>
         )}
       </div>
       {error != null ? (
-        <div className="text-trace-danger">{`读取上下文状态失败: ${error}`}</div>
+        <div className="text-trace-danger">
+          {t("card.context.readFailed", { error })}
+        </div>
       ) : data != null ? (
-        <ContextBody data={data} />
+        <ContextBody data={data} t={t} />
       ) : null}
     </div>
   );
 }
 
-function ContextBody({ data }: { data: ThreadContextStatus }) {
-  const rows = bucketRows(data);
+function ContextBody({ data, t }: { data: ThreadContextStatus; t: TranslateFn }) {
+  const rows = bucketRows(data, t);
   const estimatedTotal = data.estimated_total_tokens;
   const windowPct = percentOf(data.used_tokens, data.context_window);
   const over = windowPct >= 100;
@@ -221,29 +241,35 @@ function ContextBody({ data }: { data: ThreadContextStatus }) {
   // 余量提示行。阈值为「已超过」时不再报负余量，改成明确的即将压缩提示。
   const headroom = (() => {
     if (threshold === null) {
-      return `自动压缩已关闭 · 距窗口上限余量 ${thousands(data.remaining_to_window)} tokens`;
+      return t("card.context.compactOff", {
+        remaining: thousands(data.remaining_to_window),
+      });
     }
     if (data.used_tokens >= threshold) {
-      return "已超过自动压缩阈值，将在下一轮前自动压缩";
+      return t("card.context.overThreshold");
     }
     const toCompact = data.remaining_to_compact ?? Math.max(threshold - data.used_tokens, 0);
-    return `距自动压缩余量 ${thousands(toCompact)} tokens · 距窗口上限余量 ${thousands(
-      data.remaining_to_window,
-    )} tokens`;
+    return t("card.context.headroom", {
+      compact: thousands(toCompact),
+      window: thousands(data.remaining_to_window),
+    });
   })();
 
   // 政策摘要。
   const thresholdText =
     threshold === null
-      ? "已关闭"
+      ? t("card.context.thresholdOff")
       : data.compact_ratio != null
         ? `${thousands(threshold)} (${data.compact_ratio}%)`
         : thousands(threshold);
   const imageCount = data.breakdown.images.count;
   const imageText =
     data.request_max_images != null
-      ? `当前 ${imageCount} / 上限 ${data.request_max_images} 张`
-      : `当前 ${imageCount} 张`;
+      ? t("card.context.imagesWithLimit", {
+          current: imageCount,
+          max: data.request_max_images,
+        })
+      : t("card.context.imagesOnly", { current: imageCount });
 
   return (
     <div className="flex flex-col gap-2">
@@ -257,7 +283,7 @@ function ContextBody({ data }: { data: ThreadContextStatus }) {
             {`${thousands(data.used_tokens)} / ${thousands(data.context_window)} (${windowPct.toFixed(1)}%)`}
           </span>
           {data.context_window_is_default && (
-            <span className="text-xs text-fg-subtle">默认窗口</span>
+            <span className="text-xs text-fg-subtle">{t("card.context.defaultWindow")}</span>
           )}
         </div>
 
@@ -292,16 +318,22 @@ function ContextBody({ data }: { data: ThreadContextStatus }) {
 
       <div className="flex flex-col gap-0.5 text-xs">
         {rows.map((row) => (
-          <BreakdownRow key={row.key} row={row} estimatedTotal={estimatedTotal} />
+          <BreakdownRow key={row.key} row={row} estimatedTotal={estimatedTotal} t={t} />
         ))}
       </div>
 
       <div className="flex flex-col gap-0.5">
-        <PolicyRow label="模型" value={data.model} />
-        <PolicyRow label="自动压缩阈值" value={thresholdText} />
-        <PolicyRow label="图片上限" value={imageText} />
-        <PolicyRow label="保留思考" value={data.preserve_thinking ? "开" : "关"} />
-        <PolicyRow label="消息总数" value={`${data.message_count} 条`} />
+        <PolicyRow label={t("card.field.model")} value={data.model} />
+        <PolicyRow label={t("card.context.field.compactThreshold")} value={thresholdText} />
+        <PolicyRow label={t("card.context.field.imageLimit")} value={imageText} />
+        <PolicyRow
+          label={t("card.context.field.preserveThinking")}
+          value={data.preserve_thinking ? t("card.context.on") : t("card.context.off")}
+        />
+        <PolicyRow
+          label={t("card.context.field.messageTotal")}
+          value={t("card.context.messageTotalValue", { count: data.message_count })}
+        />
       </div>
     </div>
   );

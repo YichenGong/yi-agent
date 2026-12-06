@@ -22,9 +22,25 @@
  * 「浮窗是哑终端」这条边界弄脏。`localStorage` 天然同源共享，不需要新协议。
  */
 import { FONT_SCALE_STORAGE_KEY, parseFontScale } from "../fontScale";
+import {
+  LANGUAGE_STORAGE_KEY,
+  parseLanguage,
+  resolveLanguage,
+  type Language,
+  type Locale,
+} from "../language";
 
 /** 岛体的唯一主题。物理刘海是纯黑硬件，岛不能比它亮。 */
 const ISLAND_THEME = "dark";
+
+/**
+ * 上一次对账时看到的语言偏好。
+ *
+ * `reconcileAppearance` 每秒跑一次：只有偏好**真的变化**时才回调，否则每秒都会
+ * 让浮窗 React 树重渲染一帧。`applyCachedAppearance`（启动时的首读）也刷新它，
+ * 让首帧值与之后的对账对齐。
+ */
+let lastSeenLanguage: Language | null = null;
 
 /**
  * 把缓存里的字号应用到当前文档，并把主题钉成深色。
@@ -44,6 +60,8 @@ export function applyCachedAppearance(): void {
   } catch {
     /* 受限环境读不到 localStorage：用 index.css 里的标准档 */
   }
+
+  lastSeenLanguage = readCachedIslandLanguage();
 }
 
 /**
@@ -53,19 +71,50 @@ export function applyCachedAppearance(): void {
  * 我们要的语义。主窗口写主题的那条事件被**刻意忽略**（岛恒为深色）。返回
  * 取消订阅函数。
  */
-export function watchAppearance(): () => void {
+export function watchAppearance(onLanguageChange?: (language: Language) => void): () => void {
   const onStorage = (event: StorageEvent) => {
     if (event.key === null) {
-      // key 为 null = 整个 localStorage 被清空，此时按「字号回到默认」重读。
+      // key 为 null = 整个 localStorage 被清空，此时按「字号回到默认 + 语言回默认」重读。
       applyCachedAppearance();
+      onLanguageChange?.(lastSeenLanguage ?? readCachedIslandLanguage());
       return;
     }
     if (event.key === FONT_SCALE_STORAGE_KEY) {
       applyFontScaleValue(event.newValue);
     }
+    if (event.key === LANGUAGE_STORAGE_KEY) {
+      // 主窗口写的是**偏好**（可能是 `auto`）：原样交给回调，由浮窗自己解析。
+      const next = parseLanguage(event.newValue);
+      lastSeenLanguage = next;
+      onLanguageChange?.(next);
+    }
   };
   window.addEventListener("storage", onStorage);
   return () => window.removeEventListener("storage", onStorage);
+}
+
+/**
+ * 读主窗口缓存里的**界面语言偏好**（`"auto" | "zh-CN" | "en"`）。
+ *
+ * 与字号同一条路径：浮窗可能后于主窗口创建，此时 localStorage 里已是当前值。
+ * 缓存缺失或受限环境读不到时回落 `"auto"`（由 `resolveLanguage` 再解析，测试环境
+ * 下落到 `zh-CN`）。
+ */
+export function readCachedIslandLanguage(): Language {
+  try {
+    return parseLanguage(localStorage.getItem(LANGUAGE_STORAGE_KEY));
+  } catch {
+    return "auto";
+  }
+}
+
+/**
+ * 读缓存语言并解析成显示语言（`"zh-CN" | "en"`）。
+ *
+ * 浮窗首帧用它决定 `I18nProvider` 的 `language`，避免先画一帧中文再跳英文。
+ */
+export function readCachedIslandLocale(): Locale {
+  return resolveLanguage(readCachedIslandLanguage());
 }
 
 /**
@@ -78,7 +127,20 @@ export function watchAppearance(): () => void {
  *
  * 先比较再写：每秒无条件写 dataset 会让属性赋值反复走一遍样式失效判定。
  */
-export function reconcileAppearance(): void {
+export function reconcileAppearance(onLanguageChange?: (language: Language) => void): void {
+  // 语言对账：`storage` 事件在跨 WebView 时可能不派发，浮窗每秒顺带读一次缓存。
+  // 只在偏好真的变化时才回调，避免每秒触发一次 React 重渲染。
+  const language = readCachedIslandLanguage();
+  // 没有基线（`applyCachedAppearance` 还没跑过）时先只记下当前值，不回调：
+  // 「没观测过」不等于「变了」，否则挂载首帧会白白给回调推一次同值，
+  // 让浮窗 React 树多渲染一帧。浮窗自己已在模块加载时调过
+  // `applyCachedAppearance()`，正常路径下这个分支根本不会走到。
+  const hadBaseline = lastSeenLanguage !== null;
+  if (language !== lastSeenLanguage) {
+    lastSeenLanguage = language;
+    if (hadBaseline) onLanguageChange?.(language);
+  }
+
   // 主题兜底：万一有别的代码把它改成过 light，这里拉回深色。
   if (document.documentElement.dataset.theme !== ISLAND_THEME) {
     document.documentElement.dataset.theme = ISLAND_THEME;

@@ -38,6 +38,8 @@ import { LeadAvatar } from "./LeadAvatar";
 import { LeadAvatarPicker } from "./LeadAvatarPicker";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
 import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadContextMenu";
+import { useI18n } from "../lib/i18n";
+import { t as translate } from "../lib/i18n";
 
 /** 与后端 `group_store::{NAME_MAX_CHARS, DESCRIPTION_MAX_CHARS}` 一致。 */
 const GROUP_NAME_MAX = 24;
@@ -99,10 +101,13 @@ export const StatusBadge = memo(function StatusBadge({
   status: ThreadStatus;
   stale?: boolean;
 }) {
+  const { t } = useI18n();
   const ref = useRef<HTMLSpanElement>(null);
   useSpinPhase(ref, status !== "idle");
   if (status === "idle") return null;
-  const label = status === "running" ? "Running" : "Awaiting approval";
+  const label = status === "running"
+    ? t("sidebar.statusRunning")
+    : t("sidebar.statusAwaiting");
   // Exactly one mechanism drives the spin. Where WAAPI exists it is the driver
   // and the CSS class is omitted (two animations on `transform` would be
   // ambiguous and redundant); where it does not (jsdom, ancient webviews) we fall
@@ -113,10 +118,10 @@ export const StatusBadge = memo(function StatusBadge({
     <span
       ref={ref}
       role="img"
-      aria-label="Thread status"
+      aria-label={t("sidebar.statusAria")}
       data-status={status}
       data-stale={stale ? "true" : undefined}
-      title={stale ? `${label}（可能过期）` : label}
+      title={stale ? t("sidebar.statusStaleTitle", { label }) : label}
       className={`shrink-0 rounded-full ${cssFallback ? "animate-spin" : ""} ${
         stale ? "opacity-40" : ""
       } ${status === "running" ? "size-3 border-2 border-line-strong border-t-fg" : "size-2 bg-amber-400"}`}
@@ -134,6 +139,7 @@ export const StatusBadge = memo(function StatusBadge({
  * 计数为 0 时整个节点不渲染,footer 与改动前逐像素一致。
  */
 function ActiveSessionCount({ count, stale = false }: { count: number; stale?: boolean }) {
+  const { t } = useI18n();
   const ref = useRef<HTMLSpanElement>(null);
   useSpinPhase(ref, count > 0);
   if (count === 0) return null;
@@ -144,7 +150,7 @@ function ActiveSessionCount({ count, stale = false }: { count: number; stale?: b
       role="status"
       aria-live="polite"
       aria-label={label}
-      title={stale ? `${label}（可能过期）` : label}
+      title={stale ? t("sidebar.statusStaleTitle", { label }) : label}
       className={`ml-2 flex min-w-0 items-center gap-1.5 text-xs text-fg-subtle ${
         stale ? "opacity-40" : ""
       }`}
@@ -329,6 +335,7 @@ export function ThreadSidebar({
 }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const { t } = useI18n();
   // 当前展开头像选择浮层的组长行 thread_id（null = 无）。与 `menu` 互斥：
   // 打开头像浮层前先关掉会话菜单。
   const [avatarMenuId, setAvatarMenuId] = useState<string | null>(null);
@@ -1037,8 +1044,12 @@ export function ThreadSidebar({
         <div className="flex items-center gap-1 px-2 py-1">
           <button
             type="button"
-            aria-label={`${expanded ? "折叠" : "展开"}分组 ${group.name}`}
-            title={expanded ? "Collapse" : "Expand"}
+            aria-label={
+              expanded
+                ? t("sidebar.group.collapseAria", { name: group.name })
+                : t("sidebar.group.expandAria", { name: group.name })
+            }
+            title={expanded ? t("sidebar.collapse") : t("sidebar.expand")}
             onClick={() =>
               setExpandedGroups((prev) => {
                 const next = new Set(prev);
@@ -1117,7 +1128,7 @@ export function ThreadSidebar({
                   setGroupDraft(group.description);
                 }}
               >
-                {group.description || "（点击添加描述）"}
+                {group.description || t("sidebar.group.descriptionPlaceholder")}
               </div>
             )}
           </div>
@@ -1141,7 +1152,7 @@ export function ThreadSidebar({
               }}
               className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
             >
-              删除组
+              {t("sidebar.group.delete")}
             </button>
           </div>
         </Popover>
@@ -1150,7 +1161,7 @@ export function ThreadSidebar({
   };
 
   const renderThread = (
-    t: ThreadSummary,
+    thread: ThreadSummary,
     opts: {
       rowAttr?: "group" | "pinned";
       dragIndex?: number;
@@ -1166,10 +1177,10 @@ export function ThreadSidebar({
       isLead?: boolean;
     } = {},
   ) => {
-    const active = t.thread_id === currentId;
-    const st = statuses.get(t.thread_id) ?? "idle";
-    const un = unread.get(t.thread_id);
-    const isPinned = t.pinned ?? false;
+    const active = thread.thread_id === currentId;
+    const st = statuses.get(thread.thread_id) ?? "idle";
+    const un = unread.get(thread.thread_id);
+    const isPinned = thread.pinned ?? false;
     const dragging = opts.rowAttr === "pinned";
     // 整行可拖：手柄几乎没人发现，而拖拽是「把会话放进框」最直觉的表达。
     // 按着修饰键时不拖——那时用户点的是多选，不是拖拽（见 `modifierDown`）。
@@ -1184,7 +1195,7 @@ export function ThreadSidebar({
     const rowKind: "group" | "pinned" = opts.rowAttr === "pinned" ? "pinned" : "group";
     const isThreadMenuOpen =
       menu?.kind === "thread" &&
-      menu.anchorId === t.thread_id &&
+      menu.anchorId === thread.thread_id &&
       menu.anchorRowKind === rowKind &&
       threadMenuState !== null &&
       threadMenuState.count > 0;
@@ -1195,21 +1206,21 @@ export function ThreadSidebar({
     const canAcceptGroupDrop = dragPayload !== null && !dragging;
     return (
       <div
-        key={t.thread_id}
+        key={thread.thread_id}
         {...dataAttr}
         {...(isLead ? { "data-lead-row": "" } : {})}
-        data-thread-row={t.thread_id}
+        data-thread-row={thread.thread_id}
         aria-current={active ? "true" : undefined}
         // 指针拖拽：按下先只记起点，越过 4px 阈值才算拖（否则仍是点击）。
         onPointerDown={
           dragging
-            ? (e) => onRowPointerDown(t.thread_id, "pinned", e)
+            ? (e) => onRowPointerDown(thread.thread_id, "pinned", e)
             : canDragIntoGroup
-              ? (e) => onRowPointerDown(t.thread_id, "group", e)
+              ? (e) => onRowPointerDown(thread.thread_id, "group", e)
               : undefined
         }
-        {...(canAcceptGroupDrop && dropOverThread === t.thread_id
-          ? { "data-group-drop-target": t.thread_id }
+        {...(canAcceptGroupDrop && dropOverThread === thread.thread_id
+          ? { "data-group-drop-target": thread.thread_id }
           : {})}
         onPointerEnter={
           // 置顶行：重排落点。其它行：移出分组的落点。两者互斥。
@@ -1223,13 +1234,13 @@ export function ThreadSidebar({
                   // 拖着的东西压根不在任何组里时，哪儿都不是「移出」落点，
                   // 否则整片侧栏都会亮起来而松手无事发生。
                   if (!dragOrigin || !groupOf(dragOrigin.id)) return;
-                  setDropOverThread(t.thread_id);
+                  setDropOverThread(thread.thread_id);
                 }
               : undefined
         }
         onPointerLeave={
           canAcceptGroupDrop
-            ? () => setDropOverThread((cur) => (cur === t.thread_id ? null : cur))
+            ? () => setDropOverThread((cur) => (cur === thread.thread_id ? null : cur))
             : undefined
         }
         onClick={(e) => {
@@ -1242,13 +1253,13 @@ export function ThreadSidebar({
           // 会把那次加选直接吞掉——多选两条、最后只进去一条。
           if (e.metaKey || e.ctrlKey) {
             e.preventDefault();
-            toggleSelected(t.thread_id);
+            toggleSelected(thread.thread_id);
             return;
           }
           if (e.shiftKey && selectionAnchor) {
             e.preventDefault();
             const from = visibleThreadIds.indexOf(selectionAnchor);
-            const to = visibleThreadIds.indexOf(t.thread_id);
+            const to = visibleThreadIds.indexOf(thread.thread_id);
             if (from >= 0 && to >= 0) {
               const [lo, hi] = from < to ? [from, to] : [to, from];
               setSelected(new Set(visibleThreadIds.slice(lo, hi + 1)));
@@ -1266,13 +1277,13 @@ export function ThreadSidebar({
             setSelectionAnchor(null);
             return;
           }
-          onSelect(t.thread_id);
+          onSelect(thread.thread_id);
         }}
         onContextMenu={(e) => {
           // 桌面端打标签的入口：右键会话行打开与手机长按**同一份**菜单。
           e.preventDefault();
-          if (editingId === t.thread_id) return;
-          openThreadMenu(t.thread_id, rowKind);
+          if (editingId === thread.thread_id) return;
+          openThreadMenu(thread.thread_id, rowKind);
         }}
         tabIndex={0}
         aria-haspopup="menu"
@@ -1285,18 +1296,18 @@ export function ThreadSidebar({
           if (isThreadMenuOpen) {
             setMenu(null);
           } else {
-            openThreadMenu(t.thread_id, rowKind);
+            openThreadMenu(thread.thread_id, rowKind);
           }
         }}
         className={`group relative flex items-center justify-between gap-1 ${indent} py-2 text-sm ${
-          dragId === t.thread_id ? "opacity-50" : ""
-        } ${isSelected(t.thread_id) ? "bg-raised ring-1 ring-line-strong ring-inset" : ""} ${
-          dropOverThread === t.thread_id ? "ring-1 ring-amber-400 ring-inset" : ""
+          dragId === thread.thread_id ? "opacity-50" : ""
+        } ${isSelected(thread.thread_id) ? "bg-raised ring-1 ring-line-strong ring-inset" : ""} ${
+          dropOverThread === thread.thread_id ? "ring-1 ring-amber-400 ring-inset" : ""
         } ${
           active ? "bg-raised text-fg" : "text-fg-muted hover:bg-raised/50"
         } cursor-pointer`}
       >
-        {editingId === t.thread_id ? (
+        {editingId === thread.thread_id ? (
           <input
             data-rename-input=""
             autoFocus
@@ -1306,10 +1317,10 @@ export function ThreadSidebar({
             onCompositionEnd={ime.onCompositionEnd}
             onBlur={() => {
               ime.resetComposition();
-              commit(t.thread_id);
+              commit(thread.thread_id);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !isImeEnter(e, ime.composing.current)) commit(t.thread_id);
+              if (e.key === "Enter" && !isImeEnter(e, ime.composing.current)) commit(thread.thread_id);
               if (e.key === "Escape") setEditingId(null);
             }}
             className="w-full rounded bg-surface px-1 py-0.5 text-sm text-fg outline-none"
@@ -1321,22 +1332,22 @@ export function ThreadSidebar({
                 <div className="relative shrink-0">
                   <button
                     type="button"
-                    aria-label="更换组长头像"
+                    aria-label={t("sidebar.leadAvatar")}
                     aria-haspopup="dialog"
-                    aria-expanded={avatarMenuId === t.thread_id}
+                    aria-expanded={avatarMenuId === thread.thread_id}
                     onClick={(e) => {
                       e.stopPropagation();
                       closeMenus();
-                      setAvatarMenuId((cur) => (cur === t.thread_id ? null : t.thread_id));
+                      setAvatarMenuId((cur) => (cur === thread.thread_id ? null : thread.thread_id));
                     }}
                     onPointerDown={(e) => e.stopPropagation()}
                     onContextMenu={(e) => e.stopPropagation()}
                     className="rounded-full focus-visible:outline-none"
                   >
-                    <LeadAvatar avatar={t.avatar} />
+                    <LeadAvatar avatar={thread.avatar} />
                   </button>
                   <Popover
-                    open={avatarMenuId === t.thread_id}
+                    open={avatarMenuId === thread.thread_id}
                     onClose={() => setAvatarMenuId(null)}
                     backdropProps={{
                       onClick: (e) => {
@@ -1352,17 +1363,17 @@ export function ThreadSidebar({
                       onClick={(e) => e.stopPropagation()}
                     >
                       <LeadAvatarPicker
-                        current={t.avatar}
+                        current={thread.avatar}
                         onSelect={(avatar) => {
                           setAvatarMenuId(null);
-                          onSetLeadAvatar(t.thread_id, avatar);
+                          onSetLeadAvatar(thread.thread_id, avatar);
                         }}
                       />
                     </div>
                   </Popover>
                 </div>
               ) : (
-                <LeadAvatar avatar={t.avatar} />
+                <LeadAvatar avatar={thread.avatar} />
               ))}
             {dragging && dropIndex === opts.dragIndex && dragId !== null && dragFromIndex >= 0 && (
               <div
@@ -1375,43 +1386,43 @@ export function ThreadSidebar({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <StatusBadge status={st} stale={statusStale} />
-                {isValidTagId(t.tag) && (
+                {isValidTagId(thread.tag) && (
                   <span
-                    data-thread-tag={t.tag}
-                    aria-label={tagLabel(t.tag, tagNames)}
-                    title={tagLabel(t.tag, tagNames)}
-                    className={`size-2 shrink-0 rounded-full ${TAG_DOT_CLASS[t.tag]}`}
+                    data-thread-tag={thread.tag}
+                    aria-label={tagLabel(thread.tag, tagNames)}
+                    title={tagLabel(thread.tag, tagNames)}
+                    className={`size-2 shrink-0 rounded-full ${TAG_DOT_CLASS[thread.tag]}`}
                   />
                 )}
                 <div
                   className="truncate"
-                  title={t.title ?? t.thread_id}
+                  title={thread.title ?? thread.thread_id}
                   onDoubleClick={() => {
-                    setEditingId(t.thread_id);
-                    setDraft(t.title ?? "");
+                    setEditingId(thread.thread_id);
+                    setDraft(thread.title ?? "");
                   }}
                 >
-                  {t.title ?? "(untitled)"}
+                  {thread.title ?? "(untitled)"}
                 </div>
               </div>
-              <div className="text-xs text-fg-faint">{sidebarAge(t)}</div>
+              <div className="text-xs text-fg-faint">{sidebarAge(thread)}</div>
             </div>
             {un && !active && (
               <span
-                aria-label="Unread"
-                title="Unread result"
+                aria-label={t("sidebar.unreadAria")}
+                title={t("sidebar.unreadTitle")}
                 className={`size-2 shrink-0 rounded-full ${unreadDotClass(un)}`}
               />
             )}
             {!isLead && (
               <button
                 type="button"
-                aria-label={isPinned ? "Unpin thread" : "Pin thread"}
+                aria-label={isPinned ? t("sidebar.unpinAria") : t("sidebar.pinAria")}
               aria-pressed={isPinned}
-              title={isPinned ? "Unpin" : "Pin"}
+              title={isPinned ? t("sidebar.unpinShort") : t("sidebar.pinShort")}
               onClick={(e) => {
                 e.stopPropagation();
-                onTogglePin(t.thread_id, !isPinned);
+                onTogglePin(thread.thread_id, !isPinned);
               }}
               className={`shrink-0 rounded px-1 ${
                 isPinned
@@ -1429,10 +1440,10 @@ export function ThreadSidebar({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDelete(t.thread_id);
+                  onDelete(thread.thread_id);
                 }}
-                title="Delete"
-                aria-label="Delete thread"
+                title={t("sidebar.deleteShort")}
+                aria-label={t("sidebar.deleteAria")}
                 className="pointer-events-none shrink-0 rounded px-1 text-fg-subtle opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 hover:text-red-400 focus-visible:pointer-events-auto focus-visible:opacity-100"
               >
                 ×
@@ -1468,12 +1479,12 @@ export function ThreadSidebar({
             >
               {threadMenuState.isMulti && (
                 <div className="border-b border-line px-3 py-1 text-xs text-fg-subtle">
-                  已选 {threadMenuState.count} 个会话
+                  {t("sidebar.menu.selectedCount", { count: threadMenuState.count })}
                 </div>
               )}
               <div
                 role="group"
-                aria-label="标签"
+                aria-label={t("sidebar.menu.tagsAria")}
                 className="flex items-center gap-1.5 border-b border-line px-2 py-1.5"
               >
                 {TAG_IDS.map((id) => {
@@ -1509,7 +1520,7 @@ export function ThreadSidebar({
                   }}
                   className="ml-auto px-1 text-xs whitespace-nowrap text-fg-muted hover:text-fg"
                 >
-                  无标签
+                  {t("sidebar.menu.noTags")}
                 </button>
               </div>
               {threadMenuState.leaveGroups.length > 0 && (
@@ -1532,12 +1543,18 @@ export function ThreadSidebar({
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                 >
                   {threadMenuState.leaveGroups.length === 1
-                    ? `移出分组（${threadMenuState.leaveGroups[0].group.name}）`
-                    : "移出所在分组"}
+                    ? t("sidebar.menu.leaveGroupNamed", {
+                        name: threadMenuState.leaveGroups[0].group.name,
+                      })
+                    : t("sidebar.menu.leaveGroup")}
                 </button>
               )}
               {threadMenuState.joinableGroups.length > 0 && (
-                <div role="group" aria-label="加入分组" className="border-b border-line pb-1">
+                <div
+                  role="group"
+                  aria-label={t("sidebar.menu.joinGroupAria")}
+                  className="border-b border-line pb-1"
+                >
                   {threadMenuState.joinableGroups.map(({ workspace, group, addIds }) => (
                     <button
                       key={group.id}
@@ -1551,7 +1568,7 @@ export function ThreadSidebar({
                       }}
                       className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                     >
-                      加入 {group.name}
+                      {t("sidebar.menu.joinGroup", { name: group.name })}
                     </button>
                   ))}
                 </div>
@@ -1568,8 +1585,10 @@ export function ThreadSidebar({
                 className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
               >
                 {threadMenuState.isMulti
-                  ? `创建副本（${threadMenuState.forkTargetIds.length}）`
-                  : "创建副本"}
+                  ? t("sidebar.menu.forkMulti", {
+                      count: threadMenuState.forkTargetIds.length,
+                    })
+                  : t("sidebar.menu.fork")}
               </button>
               {threadMenuState.canRename && (
                 <button
@@ -1577,12 +1596,12 @@ export function ThreadSidebar({
                   role="menuitem"
                   onClick={() => {
                     closeMenus();
-                    setEditingId(t.thread_id);
-                    setDraft(t.title ?? "");
+                    setEditingId(thread.thread_id);
+                    setDraft(thread.title ?? "");
                   }}
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                 >
-                  重命名
+                  {t("sidebar.menu.rename")}
                 </button>
               )}
               {threadMenuState.pinAction !== null && (
@@ -1599,9 +1618,17 @@ export function ThreadSidebar({
                   }}
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                 >
-                  {`${threadMenuState.pinAction.nextPinned ? "置顶" : "取消置顶"}${
-                    threadMenuState.isMulti ? `（${threadMenuState.pinAction.displayCount}）` : ""
-                  }`}
+                  {threadMenuState.isMulti
+                    ? (threadMenuState.pinAction.nextPinned
+                        ? t("sidebar.menu.pinMulti", {
+                            count: threadMenuState.pinAction.displayCount,
+                          })
+                        : t("sidebar.menu.unpinMulti", {
+                            count: threadMenuState.pinAction.displayCount,
+                          }))
+                    : threadMenuState.pinAction.nextPinned
+                      ? t("sidebar.menu.pin")
+                      : t("sidebar.menu.unpin")}
                 </button>
               )}
               {threadMenuState.deleteTargetIds.length > 0 && (
@@ -1612,7 +1639,11 @@ export function ThreadSidebar({
                     closeMenus();
                     if (
                       threadMenuState.isMulti &&
-                      !window.confirm(`确定删除选中的 ${threadMenuState.deleteTargetIds.length} 个会话？`)
+                      !window.confirm(
+                        translate("sidebar.menu.deleteConfirm", {
+                          count: threadMenuState.deleteTargetIds.length,
+                        }),
+                      )
                     ) {
                       return;
                     }
@@ -1622,8 +1653,10 @@ export function ThreadSidebar({
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                 >
                   {threadMenuState.isMulti
-                    ? `删除（${threadMenuState.deleteTargetIds.length}）`
-                    : "删除"}
+                    ? t("sidebar.menu.deleteMulti", {
+                        count: threadMenuState.deleteTargetIds.length,
+                      })
+                    : t("sidebar.menu.delete")}
                 </button>
               )}
             </div>
@@ -1651,14 +1684,16 @@ export function ThreadSidebar({
       <div key={`board-threads:${g.workspace}`}>
         <button
           type="button"
-          aria-label="驱动会话"
+          aria-label={t("sidebar.driverThreads")}
           aria-expanded={!isBoardCollapsed}
           disabled={searching}
           onClick={() => toggleBoardCollapse(g.workspace)}
           className="flex w-full items-center gap-1 px-2 py-1 text-xs text-fg-subtle hover:bg-raised/50 focus:bg-raised/50 focus:outline-none"
         >
           <span className="shrink-0 px-0.5">{isBoardCollapsed ? "▸" : "▾"}</span>
-          <span className="min-w-0 flex-1 truncate text-left">驱动会话 ({cards.length})</span>
+          <span className="min-w-0 flex-1 truncate text-left">
+            {t("sidebar.driverThreadsLabel", { count: cards.length })}
+          </span>
         </button>
         {!isBoardCollapsed && cards.map((t) => renderThread(t, { rowAttr: "group", indentLevel: 1 }))}
       </div>
@@ -1868,8 +1903,8 @@ export function ThreadSidebar({
             type="button"
             onClick={() => toggleCollapse(g.workspace)}
             disabled={searching}
-            aria-label={isCollapsed ? "Expand" : "Collapse"}
-            title={isCollapsed ? "Expand" : "Collapse"}
+            aria-label={isCollapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            title={isCollapsed ? t("sidebar.expand") : t("sidebar.collapse")}
             className="shrink-0 px-0.5 text-fg-subtle hover:text-fg-muted"
           >
             {isCollapsed ? "▸" : "▾"}
@@ -1881,7 +1916,7 @@ export function ThreadSidebar({
             title={g.workspace}
           >
             {basename(g.workspace)}
-            {!g.exists && " (missing)"}
+            {!g.exists && ` ${t("sidebar.missing")}`}
           </div>
         </div>
         <Popover open={menuOpen} onClose={closeMenus}>
@@ -1901,7 +1936,7 @@ export function ThreadSidebar({
                 }}
                 className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
               >
-                New thread here
+                {t("sidebar.newThreadHere")}
               </button>
             )}
             {!isChild && (() => {
@@ -1919,7 +1954,7 @@ export function ThreadSidebar({
                       }}
                       className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                     >
-                      打开看板
+                      {t("sidebar.openKanban")}
                     </button>
                   ) : (
                     <button
@@ -1931,7 +1966,7 @@ export function ThreadSidebar({
                       }}
                       className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                     >
-                      添加看板
+                      {t("sidebar.addKanban")}
                     </button>
                   )}
                   {added && onRemoveKanban && (
@@ -1944,7 +1979,7 @@ export function ThreadSidebar({
                       }}
                       className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg-muted hover:bg-raised"
                     >
-                      移除看板
+                      {t("sidebar.removeKanban")}
                     </button>
                   )}
                 </>
@@ -1960,7 +1995,7 @@ export function ThreadSidebar({
                 }}
                 className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
               >
-                取消关联
+                {t("sidebar.unlink")}
               </button>
             ) : (
               <>
@@ -1973,7 +2008,7 @@ export function ThreadSidebar({
                   }}
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                 >
-                  关联文件夹…
+                  {t("sidebar.linkFolder")}
                 </button>
                 <button
                   type="button"
@@ -1984,7 +2019,7 @@ export function ThreadSidebar({
                   }}
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                 >
-                  Remove from list
+                  {t("sidebar.removeFromList")}
                 </button>
               </>
             )}
@@ -2008,7 +2043,7 @@ export function ThreadSidebar({
               准确选中目标。<span> 里的文本是「看板」，只在行内可见，不构成名称歧义
               ——会话页那条折叠看板栏已于 2026-11-26 删除，现在只剩这一处入口。
             */
-            aria-label={`打开 ${basename(g.workspace)} 的看板`}
+            aria-label={t("sidebar.openKanbanAria", { name: basename(g.workspace) })}
             aria-current={activeKanbanProject === g.workspace ? "page" : undefined}
             onClick={() => onOpenKanban?.(g.workspace)}
             className={`flex w-full items-center gap-1 py-1 pl-7 pr-2 text-left text-xs hover:bg-raised/50 focus:bg-raised/50 focus:outline-none ${
@@ -2020,7 +2055,7 @@ export function ThreadSidebar({
             <span className="shrink-0 px-0.5" aria-hidden="true">
               ▦
             </span>
-            <span className="min-w-0 flex-1 truncate">看板</span>
+            <span className="min-w-0 flex-1 truncate">{t("sidebar.kanbanRow")}</span>
           </button>
         )}
         {!isCollapsed && renderDriverThreads(g)}
@@ -2103,7 +2138,7 @@ export function ThreadSidebar({
           <input
             data-new-group-name=""
             autoFocus
-            placeholder="组名"
+            placeholder={t("sidebar.group.namePlaceholder")}
             maxLength={GROUP_NAME_MAX}
             value={newGroup.name}
             onChange={(e) => setNewGroup({ ...newGroup, name: e.target.value })}
@@ -2119,7 +2154,7 @@ export function ThreadSidebar({
           />
           <input
             data-new-group-description=""
-            placeholder="描述（可选）"
+            placeholder={t("sidebar.group.descriptionFieldPlaceholder")}
             maxLength={GROUP_DESCRIPTION_MAX}
             value={newGroup.description}
             onChange={(e) => setNewGroup({ ...newGroup, description: e.target.value })}
@@ -2131,14 +2166,14 @@ export function ThreadSidebar({
               onClick={() => void submitNewGroup()}
               className="rounded-md bg-raised px-3 py-1 text-xs text-fg hover:bg-raised/80"
             >
-              创建
+              {t("sidebar.group.create")}
             </button>
             <button
               type="button"
               onClick={() => setNewGroup(null)}
               className="rounded-md px-3 py-1 text-xs text-fg-subtle hover:text-fg"
             >
-              取消
+              {t("sidebar.group.cancel")}
             </button>
           </div>
         </div>
@@ -2150,7 +2185,7 @@ export function ThreadSidebar({
             const owner = workspaceOfThread(ids[0]);
             if (!owner) return;
             if (ids.some((id) => workspaceOfThread(id) !== owner)) {
-              onError("所选会话不在同一个 workspace，无法归于一组");
+              onError(t("sidebar.group.crossWorkspace"));
               setSelected(new Set());
               setSelectionAnchor(null);
               return;
@@ -2159,7 +2194,7 @@ export function ThreadSidebar({
           }}
           className="w-full rounded-md bg-raised px-3 py-2 text-sm text-fg hover:bg-raised/80"
         >
-          新建组（{selected.size}）
+          {t("sidebar.group.newGroupButton", { count: selected.size })}
         </button>
       )}
     </div>
@@ -2172,8 +2207,8 @@ export function ThreadSidebar({
       <div className="relative">
         <input
           type="search"
-          aria-label="搜索会话"
-          placeholder="搜索会话…"
+          aria-label={t("sidebar.search")}
+          placeholder={t("sidebar.searchPlaceholder")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
@@ -2185,8 +2220,8 @@ export function ThreadSidebar({
         {query !== "" && (
           <button
             type="button"
-            aria-label="清除搜索"
-            title="清除搜索"
+            aria-label={t("sidebar.clearSearch")}
+            title={t("sidebar.clearSearch")}
             onClick={clearQuery}
             className="absolute top-1/2 right-3.5 -translate-y-1/2 rounded px-1 text-fg-subtle hover:text-fg"
           >
@@ -2228,7 +2263,7 @@ export function ThreadSidebar({
               style={{ left: r.x, top: r.y, width: r.size, height: r.size }}
             />
           ))}
-          <span className="relative">+ New thread</span>
+          <span className="relative">{t("sidebar.newThreadButton")}</span>
         </button>
         <Popover open={newMenuOpen} onClose={closeMenus}>
           <div
@@ -2264,7 +2299,7 @@ export function ThreadSidebar({
               }}
               className="block w-full px-3 py-1.5 text-left text-xs text-fg-muted hover:bg-raised"
             >
-              Browse…
+              {t("sidebar.browse")}
             </button>
           </div>
         </Popover>
@@ -2274,10 +2309,10 @@ export function ThreadSidebar({
         {isMobile && searchBar}
         <div data-thread-list-content="" className="pr-4">
           {groupCount(groups) === 0 && !searching && (
-            <p className="px-3 py-2 text-xs text-fg-faint">选择一个目录开始</p>
+            <p className="px-3 py-2 text-xs text-fg-faint">{t("sidebar.chooseDirectory")}</p>
           )}
           {searching && filtered.empty && (
-            <p className="px-3 py-2 text-xs text-fg-faint">无匹配会话</p>
+            <p className="px-3 py-2 text-xs text-fg-faint">{t("sidebar.noMatches")}</p>
           )}
           {visiblePinned.length > 0 && (
             <div>
@@ -2286,13 +2321,15 @@ export function ThreadSidebar({
                   type="button"
                   onClick={() => setPinnedCollapsed((v) => !v)}
                   disabled={searching}
-                  aria-label={pinnedCollapsedNow ? "Expand pinned" : "Collapse pinned"}
-                  title={pinnedCollapsedNow ? "Expand" : "Collapse"}
+                  aria-label={
+              pinnedCollapsedNow ? t("sidebar.expandPinned") : t("sidebar.collapsePinned")
+            }
+                  title={pinnedCollapsedNow ? t("sidebar.expand") : t("sidebar.collapse")}
                   className="shrink-0 px-0.5 text-fg-subtle hover:text-fg-muted"
                 >
                   {pinnedCollapsedNow ? "▸" : "▾"}
                 </button>
-                <div className="min-w-0 flex-1 truncate text-fg-muted">Pinned</div>
+                <div className="min-w-0 flex-1 truncate text-fg-muted">{t("sidebar.pinned")}</div>
               </div>
               {!pinnedCollapsedNow &&
                 visiblePinned.map((t, i) => renderThread(t, { rowAttr: "pinned", dragIndex: i }))}
@@ -2316,8 +2353,8 @@ export function ThreadSidebar({
       <div className="mt-auto flex items-center border-t border-line p-2">
         <button
           type="button"
-          aria-label="设置"
-          title="设置"
+          aria-label={t("sidebar.settings")}
+          title={t("sidebar.settings")}
           onClick={onOpenSettings}
           className="rounded p-1 text-fg-subtle hover:bg-raised/50 hover:text-fg"
         >
@@ -2331,7 +2368,7 @@ export function ThreadSidebar({
       <div
         role="separator"
         aria-orientation="vertical"
-        aria-label="Resize sidebar"
+        aria-label={t("sidebar.resizeAria")}
         onMouseDown={onHandleDown}
         className="absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize hover:bg-raised/50"
       />

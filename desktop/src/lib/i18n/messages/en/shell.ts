@@ -1,0 +1,287 @@
+import type { zhShell } from "../zh/shell";
+
+export const enShell: Record<keyof typeof zhShell, string> = {
+  // —— Sidebar / chat / input (seeded by Task 3) ——
+  "sidebar.newThread": "New session",
+  "sidebar.search": "Search sessions",
+  "chat.send": "Send",
+  "chat.stop": "Stop",
+  "chat.placeholder": "Type a message, Enter to send",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // app.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "app.crashed.title": "Something went wrong",
+  "app.crashed.body":
+    "An interface error stopped the whole page. Your conversations live on the server, so reloading loses nothing.",
+  "app.crashed.reload": "Reload",
+
+  "app.loadTimeout": "Loading timed out. Please retry.",
+  "app.activationFailed": "Activation failed",
+  "app.activationTimeout": "Activation timed out",
+  "app.runtimeNotReady":
+    "Runtime not ready: {reason}. Reselect this session to retry.",
+  "app.connectionRebuiltSync":
+    "The connection was rebuilt and content has not finished loading. Retry to resume the session.",
+  "app.connectionRebuilt": "The connection was rebuilt",
+  "app.connectionRebuiltRetry":
+    "The connection was rebuilt. Reselect this session to retry.",
+
+  "app.compactBusy": "/compact must wait for the current task to finish or Stop first",
+  "app.compactNotReady": "Runtime not ready; compaction cancelled",
+  "app.unknownResult": "Unknown result",
+  "app.slashBusy": "/{name} must wait for the current task to finish or Stop first",
+  "app.noUsageYet": "This session has no usage recorded yet",
+  "app.forkRunning": "This session is running; fork it after it finishes",
+  "app.forkFailed": "Fork failed: {error}",
+  "app.clearNotReady": "Runtime not ready; clear cancelled",
+  "app.cleared": "Conversation cleared",
+  "app.clearFailed": "Clear failed: {error}",
+  "app.unknownCommand": "Unknown command: /{name}",
+
+  "app.connectingWait": "Connecting, please wait",
+  "app.syncingWait": "Syncing, please wait",
+  "app.preparingSend":
+    "The runtime is being prepared; it will send when ready. Switching sessions or editing the draft cancels this send.",
+  "app.sendCancelledNotReady":
+    "The runtime is still not ready and this send was cancelled. Your draft is saved; try again later.",
+  "app.contentNotLoaded": "Content has not finished loading; retry first",
+  "app.sendBlockedAttachment":
+    "A task is running; attachments must wait until it finishes or you stop it",
+  "app.clearedElsewhere":
+    "The conversation was cleared elsewhere. Reloading it now.",
+
+  "app.kanbanAddFailed": "Failed to add the kanban board: {error}",
+  "app.kanbanRemoveFailed": "Failed to remove the kanban board: {error}",
+  "app.installSessionFailed":
+    "Could not create the install session. Check the connection and retry.",
+  "app.installSendFailed":
+    "The install session was created, but sending the install command failed. Try again later.",
+
+  "app.filter.all": "All supported formats",
+  "app.filter.documents": "Documents",
+  "app.filter.images": "Images",
+  "app.attachmentProblem": "{name}: {problem}",
+  "app.attachmentReadError": "{name}: {error}",
+  "app.attachmentPendingPreview": "Preview available after sending",
+  "app.sideImageReadForbidden": "Side questions never read the parent conversation's images",
+  "app.attachmentImageReadFailed": "Could not read image: {error}",
+
+  "app.delete.childrenRunning":
+    "This session still has {count} subagents running; deleting it will stop them too.",
+  "app.delete.worktreeRemove":
+    "The card worktree will also be deleted: {path} ({reason})",
+  "app.delete.worktreeKeep": "The card worktree will be kept: {reason}",
+  "app.delete.irreversible": "Deletion is irreversible.",
+  "app.delete.continue": "Continue?",
+  "app.delete.worktreeLeft":
+    "The card worktree could not be deleted and remains at: {path}\nReason: {reason}",
+  "app.avatarFailed": "Failed to change the lead avatar: {error}",
+  "app.batchErrors": "{failed}/{total} operations failed: {first}",
+
+  "app.readonlyDevice":
+    "Read-only device: you can view side conversations and return with /back, but cannot ask or close",
+  "app.status.side.readonly": "read-only",
+  "app.status.side.back": "/back to return",
+  "app.status.side.parentApproval":
+    "The parent session is awaiting approval; return to the main session to handle it",
+  "app.side.help":
+    "Side conversations use the context from when they were created and are read-only. You can keep asking; /back or /side-close both exit and discard this side conversation (the answer stops), and re-entering starts fresh. Use /usage to see this side conversation's usage.",
+  "app.side.helpArgSuffix": "For help on {command}, see the main session.",
+  "app.side.config":
+    "This side conversation uses the model and configuration from when it was created; return to the main session to change models or permissions, then reopen it.",
+  "app.side.usage":
+    "Input {input}, output {output}, cache write {cacheCreation}, cache read {cacheRead}, reasoning {reasoning}",
+  "app.side.usageComplete": ".",
+  "app.side.usageInProgress": " (in progress).",
+  "app.side.noneOpen": "No side conversation is open",
+  "app.side.alreadyMain": "Already in the main session",
+  "app.side.turnFailed": "This side conversation turn failed",
+
+  "app.transcriptUnrenderable": "Part of this session's content could not be rendered",
+  "app.loadFailed": "Loading failed",
+  "app.aria.threadList": "Session list",
+  "app.aria.detailPanel": "Session details",
+  "app.aria.detailPanelToggle": "Session details panel",
+  "app.detail.expand": "Expand session details",
+  "app.detail.collapse": "Collapse session details",
+  "app.detail.resizeAria": "Resize the session details panel",
+  "app.detail.close": "Close details",
+  "app.detail.tab.subagents": "Subagents",
+  "app.detail.tab.processes": "Background processes",
+  "app.detail.tab.diff": "Git Diff",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // ui.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "ui.mode.normal": "Normal",
+  "ui.mode.yolo": "YOLO",
+  "ui.mode.unknown": "Mode",
+  "ui.mode.aria": "Permission mode: {mode}",
+  "ui.mode.unknownValue": "unknown",
+  "ui.mode.confirmTitle": "Enable YOLO mode?",
+  "ui.mode.confirmSkip": "Skips tool-approval prompts.",
+  "ui.mode.confirmSandbox": "Relaxes the OS sandbox to full access.",
+  "ui.mode.confirmBlacklist": "Blacklisted commands are still hard-denied.",
+  "ui.mode.cancel": "Cancel",
+  "ui.mode.confirm": "Confirm YOLO",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // sidebar.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "sidebar.searchPlaceholder": "Search sessions…",
+  "sidebar.clearSearch": "Clear search",
+  "sidebar.settings": "Settings",
+  "sidebar.chooseDirectory": "Choose a directory to begin",
+  "sidebar.noMatches": "No matching sessions",
+  "sidebar.pinned": "Pinned",
+  "sidebar.collapse": "Collapse",
+  "sidebar.expand": "Expand",
+  "sidebar.collapsePinned": "Collapse pinned",
+  "sidebar.expandPinned": "Expand pinned",
+  "sidebar.newThreadHere": "New thread here",
+  "sidebar.removeFromList": "Remove from list",
+  "sidebar.browse": "Browse…",
+  "sidebar.openKanban": "Open board",
+  "sidebar.addKanban": "Add board",
+  "sidebar.removeKanban": "Remove board",
+  "sidebar.unlink": "Unlink",
+  "sidebar.linkFolder": "Link folder…",
+  "sidebar.kanbanRow": "Board",
+  "sidebar.openKanbanAria": "Open the board for {name}",
+  "sidebar.group.collapseAria": "Collapse group {name}",
+  "sidebar.group.expandAria": "Expand group {name}",
+  "sidebar.group.descriptionPlaceholder": "(Click to add a description)",
+  "sidebar.group.delete": "Delete group",
+  "sidebar.group.namePlaceholder": "Group name",
+  "sidebar.group.descriptionFieldPlaceholder": "Description (optional)",
+  "sidebar.group.create": "Create",
+  "sidebar.group.cancel": "Cancel",
+  "sidebar.group.crossWorkspace":
+    "The selected sessions are not in the same workspace and cannot be grouped",
+  "sidebar.group.newGroupButton": "New group ({count})",
+  "sidebar.menu.selectedCount": "{count} sessions selected",
+  "sidebar.menu.tagsAria": "Tags",
+  "sidebar.menu.noTags": "No tag",
+  "sidebar.menu.leaveGroupNamed": "Remove from group ({name})",
+  "sidebar.menu.leaveGroup": "Remove from its groups",
+  "sidebar.menu.joinGroupAria": "Add to group",
+  "sidebar.menu.joinGroup": "Add to {name}",
+  "sidebar.menu.forkMulti": "Duplicate ({count})",
+  "sidebar.menu.fork": "Duplicate",
+  "sidebar.menu.rename": "Rename",
+  "sidebar.menu.pin": "Pin",
+  "sidebar.menu.unpin": "Unpin",
+  "sidebar.menu.pinMulti": "Pin ({count})",
+  "sidebar.menu.unpinMulti": "Unpin ({count})",
+  "sidebar.menu.deleteConfirm": "Delete the {count} selected sessions?",
+  "sidebar.menu.deleteMulti": "Delete ({count})",
+  "sidebar.menu.delete": "Delete",
+  "sidebar.driverThreads": "Driven sessions",
+  "sidebar.driverThreadsLabel": "Driven sessions ({count})",
+  "sidebar.leadAvatar": "Change lead avatar",
+  "sidebar.newThreadButton": "+ New thread",
+  "sidebar.missing": "(missing)",
+  "sidebar.unreadAria": "Unread",
+  "sidebar.unreadTitle": "Unread result",
+  "sidebar.pinAria": "Pin thread",
+  "sidebar.unpinAria": "Unpin thread",
+  "sidebar.pinShort": "Pin",
+  "sidebar.unpinShort": "Unpin",
+  "sidebar.deleteAria": "Delete thread",
+  "sidebar.deleteShort": "Delete",
+  "sidebar.resizeAria": "Resize sidebar",
+  "sidebar.statusRunning": "Running",
+  "sidebar.statusAwaiting": "Awaiting approval",
+  "sidebar.statusAria": "Thread status",
+  "sidebar.statusStaleTitle": "{label} (possibly stale)",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // chat.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "chat.imageLoadFailed": "Failed to load image: {error}",
+  "chat.loadOlder": "Loading earlier messages…",
+  "chat.loadOlderButton": "Load earlier messages",
+  "chat.retry": "Retry",
+  "chat.cache.syncing": "Syncing…",
+  "chat.cache.failed": "Content failed to load · retry available",
+  "chat.cache.none": "Content not cached · disconnected",
+  "chat.cache.offline": "Offline content · updated {age}",
+  "chat.loadingMessages": "Loading conversation",
+  "chat.state.renderFailed": "This content failed to render",
+  "chat.state.loadFailed": "Content failed to load",
+  "chat.state.retryHint":
+    "The sidebar and input still work: switch to another session or reconnect.",
+  "chat.delegation.show": "Details",
+  "chat.delegation.hide": "Hide",
+  "chat.error.copy": "Copy",
+  "chat.error.copied": "Copied",
+  "chat.error.close": "Close",
+  "chat.error.dismissAria": "Dismiss error",
+  "chat.retryCause.idle_stall": "Provider stalled",
+  "chat.retryCause.request_timeout": "Provider request timed out",
+  "chat.retryCause.rate_limited": "Provider rate limited (429)",
+  "chat.retryCause.server_error": "Provider server error (5xx)",
+  "chat.retryCause.network_error": "Provider unreachable",
+  "chat.retrying": "{cause} — retrying {attempt}/{max}…",
+  "chat.side.back": "Back to main session",
+  "chat.side.backTitle": "Exit the side conversation and return to the main session: {title}",
+  "chat.side.backTitleNoParent": "Exit the side conversation and return to the main session",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // input.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "input.blocked": "This command is not available in the current session",
+  "input.placeholder.sideMobile":
+    "Side conversation · ask a question (Enter for newline, tap Send) · /back to return",
+  "input.placeholder.sideDesktop":
+    "Side conversation · ask a question (Enter to send, Shift+Enter for newline) · /back to return",
+  "input.placeholder.mobile": "Type a message… (Enter for newline, tap Send to send)",
+  "input.placeholder.desktop": "Type a message… (Enter to send, Shift+Enter for newline)",
+  "input.attach": "Attach file",
+  "input.runCommand": "Run command",
+  "input.send": "Send",
+  "input.stop": "Stop",
+  "input.compacting": "Compacting…",
+  "input.removeAttachment": "Remove {name}",
+  "input.modelAria": "Model: {label}",
+  "input.effortAria": "Reasoning effort: {label}",
+  "input.modelNotFound": "Model not found; it may have been deleted",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // status.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "status.repair": "Repair pairing",
+  "status.usageAria": "Token usage details",
+  "status.usageIn": "in",
+  "status.usageCache": "cache",
+  "status.usageOut": "out",
+  "status.sr.fallback": "{input} in / {output} out",
+  "status.sr.withSubagents":
+    "{input} cumulative input / {cacheRead} cumulative cache read / {output} cumulative output, including subagents, {count} subagents",
+  "status.sr.plain":
+    "{input} cumulative input / {cacheRead} cumulative cache read / {output} cumulative output",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // search.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "search.aria": "Search in conversation",
+  "search.inputAria": "Find text",
+  "search.placeholder": "Find in conversation",
+  "search.noResults": "No results",
+  "search.prev": "Previous",
+  "search.next": "Next",
+  "search.close": "Close search",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // env.*
+  // ══════════════════════════════════════════════════════════════════════════
+  "env.switch": "Switch environment",
+  "env.local": "Local",
+  "env.manage": "Manage servers...",
+  "env.dot.connected": "Connected",
+  "env.dot.busy": "Connecting",
+  "env.dot.offline": "Disconnected",
+  "env.dot.error": "Connection failed",
+  "env.pendingAria": "{count} awaiting approval",
+};

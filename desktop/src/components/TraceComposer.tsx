@@ -19,6 +19,7 @@
  */
 import { useEffect, useLayoutEffect, useRef } from "react";
 
+import { useI18n } from "../lib/i18n";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import type { TraceActionSnapshot } from "../lib/subagentTraceActions";
 
@@ -39,9 +40,6 @@ export interface TraceComposerProps {
 const MIN_ROWS = 2;
 const MAX_ROWS = 4;
 
-const NOTHING_TO_CANCEL = "当前没有可取消的任务";
-const EXPIRED = "确认已过期，请重新预览";
-
 function taskCount(ids: readonly string[]): number {
   return new Set(ids).size;
 }
@@ -56,6 +54,7 @@ export function TraceComposer({
   onDismiss,
   onFallbackFocus,
 }: TraceComposerProps) {
+  const { t } = useI18n();
   const ime = useImeGuard();
   /**
    * 同步闸门：从按下 Enter 到 React 把 `messagePending` 送回来之间还有一帧，
@@ -184,12 +183,12 @@ export function TraceComposer({
 
       <div className="flex items-end gap-2">
         <label className="sr-only" htmlFor="subagent-message">
-          向这个 agent 发送消息
+          {t("trace.composer.sendAria")}
         </label>
         <textarea
           id="subagent-message"
           ref={textareaRef}
-          aria-label="向这个 agent 发送消息"
+          aria-label={t("trace.composer.sendAria")}
           rows={MIN_ROWS}
           value={value.draft}
           onChange={(event) => onDraftChange(event.target.value)}
@@ -215,7 +214,7 @@ export function TraceComposer({
               onClick={send}
               className="rounded border border-line px-2 py-1 text-xs text-fg-muted hover:text-fg disabled:opacity-50"
             >
-              发送
+              {t("trace.composer.send")}
             </button>
             {!finished ? (
               <button
@@ -225,7 +224,7 @@ export function TraceComposer({
                 onClick={preview}
                 className="text-xs text-trace-danger hover:opacity-80 disabled:opacity-50"
               >
-                停止任务
+                {t("trace.composer.stop")}
               </button>
             ) : null}
           </div>
@@ -239,12 +238,14 @@ export function TraceComposer({
           >
             <span className="text-xs text-fg">
               {scope === 0
-                ? NOTHING_TO_CANCEL
+                ? t("trace.composer.nothingToCancel")
                 : scope === 1
-                  ? "停止该任务？"
-                  : `将停止 ${scope} 个任务`}
+                  ? t("trace.composer.confirmOne")
+                  : t("trace.composer.confirmMany", { count: scope })}
             </span>
-            {expired ? <span className="text-xs text-trace-warning">{EXPIRED}</span> : null}
+            {expired ? (
+              <span className="text-xs text-trace-warning">{t("trace.composer.expired")}</span>
+            ) : null}
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -255,7 +256,7 @@ export function TraceComposer({
                 }}
                 className="text-xs text-trace-danger hover:opacity-80 disabled:opacity-50"
               >
-                确认停止
+                {t("trace.composer.confirm")}
               </button>
               <button
                 type="button"
@@ -267,7 +268,7 @@ export function TraceComposer({
                 }}
                 className="text-xs text-fg-muted hover:text-fg disabled:opacity-50"
               >
-                放弃
+                {t("trace.composer.discard")}
               </button>
             </div>
           </div>

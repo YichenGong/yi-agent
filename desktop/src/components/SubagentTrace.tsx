@@ -22,6 +22,7 @@ import { SubagentStatusIcon } from "./SubagentStatusIcon";
 import { TraceComposer } from "./TraceComposer";
 import { TraceTimeline, type TraceTimelineHandle } from "./TraceTimeline";
 import { formatCompact } from "../lib/compactNumber";
+import { useI18n } from "../lib/i18n";
 import type { TraceActionSnapshot } from "../lib/subagentTraceActions";
 import { foldTraceRows } from "../lib/subagentTraceModel";
 import type { TraceSubscriptionSnapshot } from "../lib/subagentTraceSubscription";
@@ -51,10 +52,6 @@ export interface SubagentTraceProps {
   onConfirm(): Promise<void>;
   onDismiss(): void;
 }
-
-const NO_TRACE = "该任务暂无轨迹";
-const LOADING = "正在加载轨迹…";
-const DISCONNECTED = "连接已断开";
 
 /** 子任务条默认展开的上限：再多就折叠，别让它抢占轨迹空间（spec §5.2）。 */
 const CHILDREN_EXPAND_LIMIT = 3;
@@ -89,6 +86,7 @@ export function SubagentTrace({
   onConfirm,
   onDismiss,
 }: SubagentTraceProps) {
+  const { t } = useI18n();
   const timelineRef = useRef<TraceTimelineHandle | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const childrenId = useId();
@@ -135,14 +133,14 @@ export function SubagentTrace({
 
   const status = (() => {
     if (subscription.phase === "loading" && blocks.length === 0) {
-      return <p className="text-xs text-fg-subtle">{LOADING}</p>;
+      return <p className="text-xs text-fg-subtle">{t("subagent.trace.loading")}</p>;
     }
     if (subscription.disconnected) {
       return (
         <div className="flex items-center gap-2 text-xs text-trace-warning">
-          <span>{DISCONNECTED}</span>
+          <span>{t("subagent.trace.disconnected")}</span>
           <button type="button" onClick={onRetry} className="underline hover:text-fg">
-            重新订阅
+            {t("subagent.trace.resubscribe")}
           </button>
         </div>
       );
@@ -150,15 +148,15 @@ export function SubagentTrace({
     if (subscription.phase === "error") {
       return (
         <div className="flex items-center gap-2 text-xs text-trace-danger">
-          <span>{subscription.error ?? DISCONNECTED}</span>
+          <span>{subscription.error ?? t("subagent.trace.disconnected")}</span>
           <button type="button" onClick={onRetry} className="underline hover:text-fg">
-            重新订阅
+            {t("subagent.trace.resubscribe")}
           </button>
         </div>
       );
     }
     if (subscription.phase === "ready" && blocks.length === 0) {
-      return <p className="text-xs text-fg-subtle">{NO_TRACE}</p>;
+      return <p className="text-xs text-fg-subtle">{t("subagent.trace.noTrace")}</p>;
     }
     return null;
   })();
@@ -176,13 +174,17 @@ export function SubagentTrace({
       <header className="shrink-0 border-b border-line px-3 py-2">
         {/* 单行面包屑：左侧唯一的返回路径，右侧是刷新与完整信息入口。 */}
         <div className="flex min-w-0 items-center justify-between gap-2">
-          <nav aria-label="轨迹导航" className="flex min-w-0 items-center gap-1 text-xs">
+          <nav
+            aria-label={t("subagent.trace.navAria")}
+            className="flex min-w-0 items-center gap-1 text-xs"
+          >
             <button
               type="button"
               onClick={onBack}
               className="shrink-0 rounded px-1 py-0.5 text-fg-muted hover:bg-panel hover:text-fg"
             >
-              <span aria-hidden="true">‹ </span>全部
+              <span aria-hidden="true">‹ </span>
+              {t("subagent.trace.backAll")}
             </button>
             {parentIsOther ? (
               <>
@@ -192,7 +194,9 @@ export function SubagentTrace({
                 <button
                   type="button"
                   onClick={() => onDrill(parent.taskId)}
-                  aria-label={`返回父任务 ${parent.objective ?? shortTaskId(parent.taskId)}`}
+                  aria-label={t("subagent.trace.backToParent", {
+                    name: parent.objective ?? shortTaskId(parent.taskId),
+                  })}
                   className="min-w-0 truncate rounded px-1 py-0.5 text-fg-muted hover:bg-panel hover:text-fg"
                 >
                   {parent.objective ?? shortTaskId(parent.taskId)}
@@ -208,13 +212,13 @@ export function SubagentTrace({
                 onClick={onRetry}
                 className="text-xs text-fg-subtle hover:text-fg"
               >
-                刷新
+                {t("common.refresh")}
               </button>
             ) : null}
             <button
               type="button"
               onClick={(event) => timelineRef.current?.showTaskInfo(event.currentTarget)}
-              aria-label="查看完整任务信息"
+              aria-label={t("subagent.trace.showInfo")}
               className="rounded px-1 text-xs text-fg-subtle hover:bg-panel hover:text-fg"
             >
               <span aria-hidden="true">ⓘ</span>
@@ -253,14 +257,16 @@ export function SubagentTrace({
                 data-subagent-state-label=""
                 className={presentation ? TONE[presentation.tone] : TONE.neutral}
               >
-                {presentation?.label ?? "状态未知"}
+                {presentation?.label ?? t("common.subagent.state.unknown")}
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono">{shortTaskId(taskId)}</span>
               {tokens > 0 ? (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{formatCompact(tokens)} tok</span>
+                  <span className="tabular-nums">
+                    {t("subagent.trace.tokens", { value: formatCompact(tokens) })}
+                  </span>
                 </>
               ) : null}
             </div>
@@ -284,9 +290,13 @@ export function SubagentTrace({
             <span aria-hidden="true" className="shrink-0 text-fg-faint">
               {childrenOpen ? "▾" : "▸"}
             </span>
-            <span className="shrink-0">下级子任务 ({visibleChildren.length})</span>
+            <span className="shrink-0">
+              {t("subagent.trace.children", { count: visibleChildren.length })}
+            </span>
             {activeChildren > 0 ? (
-              <span className="shrink-0 text-trace-warning">{activeChildren} 进行中</span>
+              <span className="shrink-0 text-trace-warning">
+                {t("subagent.trace.childrenActive", { count: activeChildren })}
+              </span>
             ) : null}
           </button>
           <ul
@@ -298,7 +308,9 @@ export function SubagentTrace({
               <li key={child.taskId}>
                 <button
                   type="button"
-                  aria-label={`进入子任务 ${child.objective ?? shortTaskId(child.taskId)}`}
+                  aria-label={t("subagent.trace.enterChild", {
+                    name: child.objective ?? shortTaskId(child.taskId),
+                  })}
                   onClick={() => onDrill(child.taskId)}
                   className="flex w-full min-w-0 items-center gap-2 rounded px-1 py-1 text-left text-xs hover:bg-panel"
                 >

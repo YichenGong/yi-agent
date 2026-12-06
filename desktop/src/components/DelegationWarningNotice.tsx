@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { DelegationWarning } from "../lib/delegationStatus";
+import { useI18n } from "../lib/i18n";
 
 export interface DelegationWarningNoticeProps {
   /** 结构化委派警告；`null` 时不渲染。 */
@@ -8,6 +9,7 @@ export interface DelegationWarningNoticeProps {
 
 /** 委派不可用时的会话级横幅：主文案简短中文，原始诊断默认折叠。 */
 export function DelegationWarningNotice({ warning }: DelegationWarningNoticeProps) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const warningKey = warning ? `${warning.code}\0${warning.detail}` : "";
 
@@ -27,7 +29,7 @@ export function DelegationWarningNotice({ warning }: DelegationWarningNoticeProp
           aria-expanded={expanded}
           onClick={() => setExpanded((prev) => !prev)}
         >
-          {expanded ? "收起" : "详情"}
+          {expanded ? t("chat.delegation.hide") : t("chat.delegation.show")}
         </button>
       )}
       {expanded && warning.detail && (

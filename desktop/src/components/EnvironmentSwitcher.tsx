@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { LOCAL_SLOT } from "../lib/slots";
+import { useI18n } from "../lib/i18n";
 import { Popover } from "../ui/Popover";
 
 /**
@@ -73,21 +74,31 @@ const DOT_CLASS: Record<DotTone, string> = {
   error: "bg-red-500",
 };
 
-/** 读屏/悬浮提示用的中文说法；颜色本身对屏幕阅读器不可见，必须另给文字。 */
-const DOT_LABEL: Record<DotTone, string> = {
-  connected: "已连接",
-  busy: "连接中",
-  offline: "已断开",
-  error: "连接失败",
+/**
+ * 读屏/悬浮提示用的说法；颜色本身对屏幕阅读器不可见，必须另给文字。
+ *
+ * 存 key 而不是文案：这个模块曾经在加载期求值一份中文常量，语言切换后那张
+ * 常量不会跟着变。这里每次渲染按当前 locale 取。
+ */
+const DOT_LABEL_KEY: Record<
+  DotTone,
+  "env.dot.connected" | "env.dot.busy" | "env.dot.offline" | "env.dot.error"
+> = {
+  connected: "env.dot.connected",
+  busy: "env.dot.busy",
+  offline: "env.dot.offline",
+  error: "env.dot.error",
 };
 
 function StatusDot({ status }: { status: string | undefined }) {
+  const { t } = useI18n();
   const tone = toneOf(status);
+  const label = t(DOT_LABEL_KEY[tone]);
   return (
     <span
       data-status-tone={tone}
-      title={DOT_LABEL[tone]}
-      aria-label={DOT_LABEL[tone]}
+      title={label}
+      aria-label={label}
       className={`inline-block size-2 shrink-0 rounded-full ${DOT_CLASS[tone]}`}
     />
   );
@@ -138,10 +149,11 @@ function ServerIcon() {
 
 /** 后台待审批红点：数字 + 计数，超过 99 截断（宽度是固定的，多出来的位数挤不下）。 */
 function PendingBadge({ count }: { count: number }) {
+  const { t } = useI18n();
   return (
     <span
       data-pending-badge={count}
-      aria-label={`${count} 个待审批`}
+      aria-label={t("env.pendingAria", { count })}
       className="ml-auto inline-flex min-w-4 shrink-0 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] leading-4 text-white"
     >
       {count > 99 ? "99+" : count}
@@ -157,6 +169,7 @@ export function EnvironmentSwitcher({
   onSelectSlot,
   onManageServers,
 }: EnvironmentSwitcherProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const activeRemote =
     activeSlot === LOCAL_SLOT
@@ -174,7 +187,7 @@ export function EnvironmentSwitcher({
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label="切换环境"
+        aria-label={t("env.switch")}
         onClick={() => setOpen((v) => !v)}
         className={`flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-left text-xs ${
           activeRemote
@@ -184,7 +197,7 @@ export function EnvironmentSwitcher({
       >
         {activeRemote ? <ServerIcon /> : <ComputerIcon />}
         <span className="min-w-0 flex-1 truncate">
-          {activeRemote ? activeRemote.label : "本机"}
+          {activeRemote ? activeRemote.label : t("env.local")}
         </span>
         {activeRemote ? <StatusDot status={statuses[activeRemote.id]} /> : null}
         <span aria-hidden="true" className="shrink-0 text-fg-faint">
@@ -206,7 +219,7 @@ export function EnvironmentSwitcher({
             }`}
           >
             <ComputerIcon />
-            <span className="min-w-0 flex-1 truncate">本机</span>
+            <span className="min-w-0 flex-1 truncate">{t("env.local")}</span>
           </button>
           {servers.map((server) => {
             const pending = pendingApprovalsBySlot[server.id] ?? 0;
@@ -238,7 +251,7 @@ export function EnvironmentSwitcher({
             }}
             className="flex w-full items-center px-2 py-1.5 text-left text-xs text-fg-muted hover:bg-surface/60 hover:text-fg"
           >
-            管理服务器...
+            {t("env.manage")}
           </button>
         </div>
       </Popover>

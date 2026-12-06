@@ -20,6 +20,7 @@
  */
 const SLOT_AGNOSTIC = new Set([
   "ui/settings/updated",
+  "ui/language/updated",
   "model/capabilitiesChanged",
 ]);
 

@@ -13,6 +13,7 @@
  * 这种自相矛盾的界面。
  */
 import type { ProcessInfo, ProcessReadResult, ProcessStatus } from "./protocol";
+import { t } from "./i18n";
 
 /**
  * 语义语气。组件用它选图标形状,`colorClass` 是它对应的文本色类。
@@ -44,15 +45,17 @@ const TONE_COLOR: Record<ProcessTone, string> = {
  * `exited` 只给出基线(正常退出),真正的语气由退出码在
  * `processPresentation()` 里决定。
  */
-const BASE: Record<string, { label: string; active: boolean; tone: ProcessTone }> = {
-  starting: { label: "启动中", active: true, tone: "warning" },
-  running: { label: "运行中", active: true, tone: "info" },
-  ready: { label: "就绪", active: true, tone: "success" },
-  exited: { label: "已退出", active: false, tone: "neutral" },
-  // 用户自己点的终止,不是故障:不该染红。
-  killed: { label: "已终止", active: false, tone: "neutral" },
-  failed_to_start: { label: "启动失败", active: false, tone: "danger" },
-};
+function basePresentations(): Record<string, { label: string; active: boolean; tone: ProcessTone }> {
+  return {
+    starting: { label: t("common.process.starting"), active: true, tone: "warning" },
+    running: { label: t("common.process.running"), active: true, tone: "info" },
+    ready: { label: t("common.process.ready"), active: true, tone: "success" },
+    exited: { label: t("common.process.exited"), active: false, tone: "neutral" },
+    // 用户自己点的终止,不是故障:不该染红。
+    killed: { label: t("common.process.killed"), active: false, tone: "neutral" },
+    failed_to_start: { label: t("common.process.failedToStart"), active: false, tone: "danger" },
+  };
+}
 
 /**
  * 一个状态的完整展示信息。
@@ -66,7 +69,7 @@ export function processPresentation(
   status: ProcessStatus,
   exitCode?: number | null,
 ): ProcessPresentation {
-  const base = BASE[status.state];
+  const base = basePresentations()[status.state];
   if (base === undefined) {
     // 未知状态原样回显:后端将来加状态时不至于显示成空白,也不抛错。
     return {
@@ -85,7 +88,7 @@ export function processPresentation(
   const abnormal = code !== null && code !== 0;
   const tone: ProcessTone = abnormal ? "danger" : "neutral";
   return {
-    label: abnormal ? "异常退出" : "已退出",
+    label: abnormal ? t("common.process.abnormalExit") : t("common.process.exited"),
     active: false,
     tone,
     colorClass: TONE_COLOR[tone],
