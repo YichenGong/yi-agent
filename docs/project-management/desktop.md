@@ -80,9 +80,11 @@
 
 ## 托管运行时控制面移除 · Phase 3 & 4（后端、CLI 与包级删除）
 
+> 2026-12-06 收尾：`yi-agent-lifecycle` crate 本身也已删除，其 `scope` + `deadline` 折进 `yi-agent-store`（`src/scope.rs`、`src/deadline.rs`），契约测试与探针示例随之迁入；本节的 `yi-agent-lifecycle` 字眼均指该 crate 删除前的状态。判据：`test ! -d yi-agent-rs/crates/yi-agent-lifecycle && test -f yi-agent-rs/crates/yi-agent-store/src/scope.rs`。
+
 - [x] 删除 `guardian` / 租约 / `authority` 整个受管运行时，运行时可嵌入即自持守护 — 代码层证据（逐 crate 已核）：
   `yi-agent-supervisors` 不再有 `src/lifecycle/`（`test ! -e yi-agent-rs/crates/yi-agent-supervisors/src/lifecycle`）；
-  `yi-agent-lifecycle` 只剩 `scope` + `deadline`（`ls yi-agent-rs/crates/yi-agent-lifecycle/src` → `deadline.rs lib.rs scope.rs`，`grep -c "GUARDIAN_SOCKET_FILE\|fn control_path" crates/yi-agent-lifecycle/src/scope.rs` → 0）；
+  `yi-agent-lifecycle` crate 已整体删除，其 `scope` + `deadline` 折进 `yi-agent-store`（`test ! -d yi-agent-rs/crates/yi-agent-lifecycle && test -f yi-agent-rs/crates/yi-agent-store/src/scope.rs && test -f yi-agent-rs/crates/yi-agent-store/src/deadline.rs`；`grep -c "GUARDIAN_SOCKET_FILE\|fn control_path" yi-agent-rs/crates/yi-agent-store/src/scope.rs` → 0。2026-12-06 remove-managed-runtime Phase 3/4 收尾：`yi-agent-lifecycle` 目录、`members` 与 `[workspace.dependencies]` 条目、`tests/daemon_socket_contract.rs` 与探针示例均已迁走/删除）；
   `FrontendLease` / `LeaseTable` / `ClientLeased` / `ManagedAuthority` / `BringUpPolicy` / `attach_managed_project_runtime` 在 `yi-agent-rs/crates` 内零命中（`grep -rl FrontendLease --include=*.rs crates/ | wc -l` → 0）；
   CLI 不再有 `internal-runtime` 子命令，改由回归测试钉住（`cargo test -p yi-agent --bin yi-agent the_managed_runtime_subcommand_is_gone_but_embedded_entries_parse`，见 `crates/yi-agent/src/main.rs:3926`）。
   验收门禁：`cd yi-agent-rs && just ci` exit 0（26 道门禁，`test` 6121 passed / 26 skipped）；桌面 `cd desktop && npx tsc --noEmit`（0 error）+ `npx vitest run`（201 files / 3331 tests passed）+ `npm run build`（产出 `dist/`）。

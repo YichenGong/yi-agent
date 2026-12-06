@@ -37,8 +37,8 @@ test:
 check-fast:
     bash scripts/test-tiers.sh check
 
-# L1 单 crate 测试。--all-features 不能省：yi-agent-store 的
-# foreground-test-support feature 门控了测试辅助方法，漏掉会直接编译失败。
+# L1 单 crate 测试。--all-features 不能省：yi-agent-app-server 的 test-support
+# feature 门控了测试观察钩子，漏掉下游集成测试直接 error[E0599] 编译失败。
 test-crate crate:
     bash scripts/test-tiers.sh crate {{crate}}
     cargo nextest run --all-features -p {{crate}} --profile ci

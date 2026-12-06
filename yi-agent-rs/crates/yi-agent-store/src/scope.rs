@@ -14,9 +14,9 @@
 //! path — the CLI, the app-server, the supervisors and the subagent runtime —
 //! already depends on this crate. One implementation therefore serves them all,
 //! and they cannot end up disagreeing about which directory is the runtime. It
-//! used to live in a separate, dependency-light `yi-agent-lifecycle` crate that
-//! also resolved the guardian's control socket; that crate was deleted with the
-//! managed runtime, leaving only the daemon socket contract.
+//! used to live in a separate, deliberately minimal crate that also resolved the
+//! guardian's control socket; that crate was deleted with the managed runtime,
+//! leaving only the daemon socket contract.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
