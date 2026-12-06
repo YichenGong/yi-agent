@@ -130,15 +130,35 @@ pub(crate) fn remote_touch_busy(
     last_remote_touch.is_some_and(|stamp| clock.since(stamp) < window)
 }
 
-/// (b) 项目 daemon 里是否有在推进的任务。
+/// 一次 daemon 采样的汇总结果：防休眠用的 `busy` 与侧栏展示用的 `running_subagents`
+/// 共享同一轮 `ListTaskSummaries` IPC，不增加额外往返。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DaemonSample {
+    pub(crate) busy: bool,
+    pub(crate) running_subagents: usize,
+}
+
+/// 统计严格处于 `running` 态的非 root 子任务数。
 ///
-/// **同步阻塞**，最长 `DAEMON_PROBE_TIMEOUT`；只能从 `spawn_blocking` 调。
-/// 任一项目有 running 类任务即 `true`。
+/// 与主会话的 `countRunningSessions` 同一口径：只数正在干活的，不数
+/// `waiting_for_*`、`queued`、`paused` 或终态。
+pub(crate) fn count_running_subagents(tasks: &[yi_agent_store::ipc::IpcTaskSummary]) -> usize {
+    tasks
+        .iter()
+        .filter(|task| !task.is_root && task.state == "running")
+        .count()
+}
+
+/// (b) 项目 daemon 里是否有在推进的任务，并顺带统计运行中的 subagent。
+///
+/// **同步阻塞**，**每个已挂载项目**最长 `DAEMON_PROBE_TIMEOUT`（遍历全部 binding，
+/// 不短路）；只能从 `spawn_blocking` 调。
+/// 任一项目有 running 类任务即 `busy = true`。
 ///
 /// 已知盲区（刻意）：`runtimes` 只含**已挂载过**的项目。看板在某个用户从没在
 /// 本进程打开过的项目上推卡片时查不到——那种情况下判成「无活」让机器睡是正确
 /// 行为；为覆盖率去扫磁盘上所有 `runtime.sock` 会把 10s tick 撑坏。
-pub(crate) fn daemon_busy(runtimes: &ProjectRuntimes) -> bool {
+pub(crate) fn daemon_sample(runtimes: &ProjectRuntimes) -> DaemonSample {
     // 先取快照再放锁：不能在持锁期间做 IPC。
     let bindings: Vec<Arc<RuntimeBinding>> = runtimes
         .lock()
@@ -147,10 +167,12 @@ pub(crate) fn daemon_busy(runtimes: &ProjectRuntimes) -> bool {
         .filter_map(|entry| entry.as_ref().ok().cloned())
         .collect();
 
-    bindings.iter().any(|binding| {
+    // 遍历**全部** binding，不再短路：`running_subagents` 要跨所有已挂载项目求和。
+    let mut sample = DaemonSample::default();
+    for binding in &bindings {
         // 关键：`current_handle_no_touch` 而不是 `current()`。
         let Ok(handle) = binding.current_handle_no_touch() else {
-            return false;
+            continue;
         };
         let response = yi_agent_store::ipc::send_request_with_version_timeout(
             &handle.socket_path,
@@ -162,57 +184,101 @@ pub(crate) fn daemon_busy(runtimes: &ProjectRuntimes) -> bool {
             },
             DAEMON_PROBE_TIMEOUT,
         );
-        match response {
-            Ok(yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks }) => {
-                // `active_only: true` 的 SQL 口径比我们需要的宽：它只排除
-                // completed/completed_no_changes/failed/cancelled，仍会返回
-                // blocked/stalled/timed_out/budget_exhausted/recovery_required
-                // 这些「已经停下、要人介入才会动」的状态。必须再过滤一遍。
-                tasks.iter().any(|task| state_counts_as_busy(&task.state))
+        if let Ok(yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks }) = response {
+            // `active_only: true` 的 SQL 口径比我们需要的宽：它只排除
+            // completed/completed_no_changes/failed/cancelled，仍会返回
+            // blocked/stalled/timed_out/budget_exhausted/recovery_required
+            // 这些「已经停下、要人介入才会动」的状态。busy 必须再过滤一遍。
+            if tasks.iter().any(|task| state_counts_as_busy(&task.state)) {
+                sample.busy = true;
             }
-            // daemon 不在 / 超时 / 拒绝：按无活处理（宁可睡），不 panic，
-            // 也不因为探测而拉起 daemon。
-            _ => false,
+            sample.running_subagents = sample
+                .running_subagents
+                .saturating_add(count_running_subagents(&tasks));
         }
-    })
+        // daemon 不在 / 超时 / 拒绝：上面 `if let Ok(..)` 不成立，本拍跳过该项目
+        // （宁可睡），不 panic，也不因为探测而拉起 daemon。
+    }
+    sample
+}
+
+/// busy 的薄包装：只关心防休眠的既有调用点与测试无需感知采样结构。
+///
+/// 生产路径已改走 `daemon_sample`（`BusySampler::spawn`），本包装现在只被测试
+/// （本模块与 `server::evict_idle_tests`）引用，故 `#[cfg(test)]` 以免在非测试
+/// 构建里触发 dead-code。
+#[cfg(test)]
+pub(crate) fn daemon_busy(runtimes: &ProjectRuntimes) -> bool {
+    daemon_sample(runtimes).busy
 }
 
 /// 独立采样任务：把 `(b)` 从主循环里摘出去。
 ///
 /// 主循环每拍只读最新值，取不到就沿用上一拍。这样最坏情况是「busy 晚一拍」，
-/// 而不是「主循环卡 500ms」。
+/// 而不是「主循环卡 500ms」。同一轮采样还顺带统计 `running_subagents`，变化时
+/// 经 `tokio::sync::watch` 唤醒一个轻量 async pump（Task 2 消费）。
 pub(crate) struct BusySampler {
-    latest: Arc<StdMutex<bool>>,
+    latest: Arc<StdMutex<DaemonSample>>,
+    running_tx: tokio::sync::watch::Sender<usize>,
     stop: Arc<AtomicBool>,
 }
 
 impl BusySampler {
     /// 启动采样任务。`runtimes` 是共享表，任务自己 clone 一份 `Arc`。
     pub(crate) fn spawn(runtimes: ProjectRuntimes) -> Self {
-        let latest = Arc::new(StdMutex::new(false));
+        let latest = Arc::new(StdMutex::new(DaemonSample::default()));
+        let (running_tx, _rx) = tokio::sync::watch::channel(0usize);
         let stop = Arc::new(AtomicBool::new(false));
         let writer = Arc::clone(&latest);
+        let tx = running_tx.clone();
         let stop_flag = Arc::clone(&stop);
         // `spawn_blocking` 里用 `std::thread::sleep` 而不是 `tokio::time::sleep`：
         // 那是阻塞线程池，用 async sleep 会白占一个 worker。
         tokio::task::spawn_blocking(move || {
             while !stop_flag.load(Ordering::Relaxed) {
-                let busy = daemon_busy(&runtimes);
+                let sample = daemon_sample(&runtimes);
                 *writer
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = busy;
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = sample;
+                // 高频抖动自动合并到最新值：值没变就不唤醒（`send_if_modified`）。
+                tx.send_if_modified(|current| {
+                    if *current == sample.running_subagents {
+                        false
+                    } else {
+                        *current = sample.running_subagents;
+                        true
+                    }
+                });
                 std::thread::sleep(DAEMON_PROBE_TIMEOUT);
             }
         });
-        Self { latest, stop }
+        Self {
+            latest,
+            running_tx,
+            stop,
+        }
     }
 
     /// 非阻塞读取：永远返回上一拍的值，绝不等待。
     pub(crate) fn latest(&self) -> bool {
-        *self
-            .latest
+        self.latest
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .busy
+    }
+
+    /// 非阻塞读取上一拍的全局运行中 subagent 数。
+    pub(crate) fn running_subagents(&self) -> usize {
+        self.latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running_subagents
+    }
+
+    /// 订阅 `running_subagents` 变化。调用方（Task 2 的 pump）在 `changed()` 上
+    /// 醒来后 `borrow_and_update()` 取最新值。
+    pub(crate) fn subscribe_running_subagents(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.running_tx.subscribe()
     }
 }
 
@@ -380,6 +446,146 @@ mod tests {
             "probe must be bounded by its 500ms timeout, took {elapsed:?}"
         );
         let _ = server.join();
+    }
+
+    // ---- Task: running subagents 口径（严格 `running`、仅非 root） ----
+
+    fn summary_fixture(is_root: bool, state: &str) -> yi_agent_store::ipc::IpcTaskSummary {
+        yi_agent_store::ipc::IpcTaskSummary {
+            task_id: format!("task-{is_root}-{state}"),
+            state: state.into(),
+            is_root,
+            parent_task_id: (!is_root).then(|| "root".into()),
+            thread_id: Some("t1".into()),
+            usage: Default::default(),
+            role: "execution".into(),
+            container_activity: "unknown".into(),
+            historical_execution_state: None,
+            objective: None,
+            subagent_role: None,
+            model: None,
+            last_step: None,
+        }
+    }
+
+    #[test]
+    fn count_running_subagents_counts_only_non_root_running_tasks() {
+        let tasks = vec![
+            summary_fixture(true, "running"),
+            summary_fixture(false, "running"),
+            summary_fixture(false, "running"),
+            summary_fixture(false, "waiting_for_permission"),
+            summary_fixture(false, "waiting_for_children"),
+            summary_fixture(false, "waiting_for_resource"),
+            summary_fixture(false, "queued"),
+            summary_fixture(false, "paused"),
+            summary_fixture(false, "completed"),
+            summary_fixture(false, "failed"),
+        ];
+        assert_eq!(count_running_subagents(&tasks), 2);
+    }
+
+    #[test]
+    fn count_running_subagents_returns_zero_for_empty_or_root_only() {
+        assert_eq!(count_running_subagents(&[]), 0);
+        assert_eq!(
+            count_running_subagents(&[summary_fixture(true, "running")]),
+            0
+        );
+    }
+
+    /// 造一个只回一帧 `TaskSummaries` 的假 daemon，监听在 `socket`。
+    ///
+    /// 复用 `send_request_with_version_timeout` 的线格式：读出请求帧、按同一
+    /// `request_id` 回一帧 `ResponseEnvelope`。这样 `daemon_sample` 走的是与生产
+    /// 完全相同的 IPC 往返，测的是真实聚合路径而不是替身。
+    fn spawn_summaries_daemon(
+        socket: std::path::PathBuf,
+        tasks: Vec<yi_agent_store::ipc::IpcTaskSummary>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                return;
+            }
+            let request: yi_agent_store::ipc::RequestEnvelope =
+                serde_json::from_str(line.trim_end()).expect("request frame must parse");
+            let response = yi_agent_store::ipc::ResponseEnvelope {
+                protocol_version: yi_agent_store::ipc::PROTOCOL_VERSION,
+                request_id: request.request_id,
+                event_id: None,
+                event: None,
+                result: yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks },
+            };
+            let mut stream = stream;
+            let _ = writeln!(
+                stream,
+                "{}",
+                serde_json::to_string(&response).expect("response frame must serialize")
+            );
+            let _ = stream.flush();
+        })
+    }
+
+    /// spec §6：多项目 daemon 汇总——`running_subagents` 跨项目求和，
+    /// `busy` 仍只在任一项目有推进类任务时为真。
+    #[test]
+    fn daemon_sample_sums_running_subagents_across_projects() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // 项目 A：空闲，但有一个 running subagent（父会话已不在 running）。
+        let socket_a = dir.path().join("a.sock");
+        let daemon_a = spawn_summaries_daemon(
+            socket_a.clone(),
+            vec![
+                summary_fixture(true, "waiting_for_permission"),
+                summary_fixture(false, "running"),
+            ],
+        );
+
+        // 项目 B：running 主会话 + 一个 running subagent + 一个 queued subagent
+        // ——后者不计入，证明口径严格。
+        let socket_b = dir.path().join("b.sock");
+        let daemon_b = spawn_summaries_daemon(
+            socket_b.clone(),
+            vec![
+                summary_fixture(true, "running"),
+                summary_fixture(false, "running"),
+                summary_fixture(false, "queued"),
+            ],
+        );
+
+        let runtimes: ProjectRuntimes = Arc::new(StdMutex::new(HashMap::new()));
+        for (i, socket) in [socket_a, socket_b].into_iter().enumerate() {
+            let binding = RuntimeBinding::fixed(yi_agent_subagent::binding::RuntimeHandle {
+                socket_path: socket,
+                workspace_root: dir.path().join(format!("ws-{i}")),
+                session_id: String::new(),
+                task_id: String::new(),
+                capability: String::new(),
+            });
+            runtimes
+                .lock()
+                .unwrap()
+                .insert(dir.path().join(format!("ws-{i}")), Ok(binding));
+        }
+
+        let sample = daemon_sample(&runtimes);
+        // A 贡献 1 + B 贡献 1；root 与 queued 都不计。
+        assert_eq!(sample.running_subagents, 2);
+        // A 有 waiting_for_permission、B 主会话 running —— busy 仍按既有语义为真。
+        assert!(sample.busy);
+
+        let _ = daemon_a.join();
+        let _ = daemon_b.join();
     }
 
     /// B5/B6：会话完全空闲，但它在托管一个显式请求防休眠的有限后台工作。

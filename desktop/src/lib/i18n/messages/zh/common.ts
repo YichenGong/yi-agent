@@ -215,6 +215,8 @@ export const zhCommon = {
 
   // —— 杂项 ——
   "common.misc.runningSessions": "{count} 个会话运行中",
+  "common.misc.runningAgents": "{count} 个智能体运行中",
+  "common.misc.runningSessionsAndAgents": "{sessions}，共 {agents}",
   "common.misc.remoteCannotSetSidecar": "远程客户端不支持配置本机侧车",
   "common.misc.transcriptStalled": "阅读位置暂时无法定位，可点击重定位",
   "common.misc.fontScale.small": "小",

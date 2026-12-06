@@ -98,6 +98,7 @@ function harness(
   const perfSummaries: HandshakePerfSummary[] = [];
   const groupSets: unknown[] = [];
   const pinnedSets: unknown[] = [];
+  const runningSubagentSets: number[] = [];
   /** 握手期间的 `store.seed` 次数（304 路径仍必须 seed 一次）。 */
   let seedCalls = 0;
   const listEtagRef: { current: string | null } = {
@@ -152,6 +153,7 @@ function harness(
       },
       setGroups: (groups: unknown) => void groupSets.push(groups),
       setPinned: (pinned: unknown) => void pinnedSets.push(pinned),
+      setRunningSubagents: (n: number) => void runningSubagentSets.push(n),
       currentIdRef: { current: null },
       groupsRef: { current: options.initialGroups ?? [] },
       pinnedRef: { current: options.initialPinned ?? [] },
@@ -233,6 +235,7 @@ function harness(
     perfSummaries,
     groupSets,
     pinnedSets,
+    runningSubagentSets,
     listEtagRef,
     get seedCalls() {
       return seedCalls;
@@ -1047,6 +1050,58 @@ describe("handshake thread/listAll ETag 304", () => {
     expect(h.listEtagRef.current).toBeNull();
     expect(h.events).toContain("listSynced:false");
     expect(h.events).not.toContain("listSynced:true");
+  });
+
+  it("initializes runningSubagents from a full thread/listAll on handshake", async () => {
+    // spec §3.2：冷启动/重连的权威计数取自全量回包。广播只在数字变化时触发，
+    // 若既有 subagent 稳定在跑，缺这一步就会一直显示 0。
+    const serverGroups = [
+      {
+        workspace: "/w",
+        exists: true,
+        threads: [
+          {
+            thread_id: "t1",
+            cwd: "/w",
+            model: "m",
+            created_at: 1,
+            updated_at: 1,
+            title: null,
+          },
+        ],
+      },
+    ];
+    const h = harness({
+      remote: true,
+      initialGroups: [],
+      initialPinned: [],
+      methods: {
+        "thread/listAll": async () => ({
+          groups: serverGroups,
+          pinned: [],
+          running_subagents: 3,
+        }),
+      },
+    });
+
+    await h.handshake();
+
+    expect(h.runningSubagentSets).toEqual([3]);
+  });
+
+  it("leaves runningSubagents at 0 when an old server omits the field", async () => {
+    const h = harness({
+      remote: true,
+      initialGroups: [],
+      initialPinned: [],
+      methods: {
+        "thread/listAll": async () => ({ groups: [], pinned: [] }),
+      },
+    });
+
+    await h.handshake();
+
+    expect(h.runningSubagentSets).toEqual([]);
   });
 });
 

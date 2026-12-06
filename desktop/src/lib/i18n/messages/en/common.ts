@@ -219,6 +219,8 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
 
   // —— Misc ——
   "common.misc.runningSessions": "{count} sessions running",
+  "common.misc.runningAgents": "{count} agents running",
+  "common.misc.runningSessionsAndAgents": "{sessions}, {agents} total",
   "common.misc.remoteCannotSetSidecar":
     "A remote client cannot configure the local sidecar",
   "common.misc.transcriptStalled":

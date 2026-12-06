@@ -286,6 +286,11 @@ pub(crate) struct AppState<'a> {
     /// dispatch 前查好,handler 用它做臂内的门禁(如 `model/*` 的写操作)。
     /// 搬移前臂里的 `client_scope`。
     pub(crate) client_scope: Scope,
+    /// 全局运行中的 subagent 总数快照（`BusySampler` 上一拍采到的值）。
+    ///
+    /// 廉价 `Copy`：`thread/listAll` 把它塞进响应顶层，供客户端冷启动/重连初始化。
+    /// 实时变化另经 `agent/runningCount/updated` 推送；此值刻意**不进** ETag。
+    pub(crate) running_subagents: usize,
 
     // ---- 路径与宿主偏好(共享只读) ----
     /// 生效的运行时配置。搬移前臂里的 `cfg`。

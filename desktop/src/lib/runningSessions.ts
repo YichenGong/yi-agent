@@ -23,3 +23,43 @@ export function countRunningSessions(statuses: ReadonlyMap<string, ThreadStatus>
 export function runningSessionsLabel(n: number): string {
   return t("common.misc.runningSessions", { count: n });
 }
+
+/**
+ * 智能体文案。与 `runningSessionsLabel` 并列:一个数主会话,一个数含 subagent 的
+ * 全局智能体总数,两处文案进而从中派生。
+ */
+export function runningAgentsLabel(n: number): string {
+  return t("common.misc.runningAgents", { count: n });
+}
+
+/**
+ * 侧栏底部运行中指示器要展示的文案列表:
+ * - 两者都为 0 → `[]`(隐藏)
+ * - 仅主会话 → `[N 个会话运行中]`(静止)
+ * - 仅 subagent → `[K 个智能体运行中]`(静止)
+ * - 两者皆有 → `[N 个会话运行中, (N + K) 个智能体运行中]`(3 秒走马灯)
+ */
+export function runningIndicatorItems(sessionCount: number, subagentCount: number): string[] {
+  const sessions = Math.max(0, Math.floor(sessionCount));
+  const subagents = Math.max(0, Math.floor(subagentCount));
+  if (sessions === 0 && subagents === 0) return [];
+  if (subagents === 0) return [runningSessionsLabel(sessions)];
+  if (sessions === 0) return [runningAgentsLabel(subagents)];
+  return [runningSessionsLabel(sessions), runningAgentsLabel(sessions + subagents)];
+}
+
+/**
+ * `aria-label` 与 `title` 用的静态摘要:不随 3 秒走马灯切换,避免读屏反复播报。
+ */
+export function runningIndicatorSummary(sessionCount: number, subagentCount: number): string {
+  const sessions = Math.max(0, Math.floor(sessionCount));
+  const subagents = Math.max(0, Math.floor(subagentCount));
+  if (sessions === 0 && subagents === 0) return "";
+  if (subagents === 0) return runningSessionsLabel(sessions);
+  if (sessions === 0) return runningAgentsLabel(subagents);
+  return t("common.misc.runningSessionsAndAgents", {
+    sessions: runningSessionsLabel(sessions),
+    agents: runningAgentsLabel(sessions + subagents),
+  });
+}
+

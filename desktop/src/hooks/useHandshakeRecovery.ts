@@ -598,6 +598,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           const pinned = full.pinned ?? [];
           sess.setGroups(groups);
           sess.setPinned(pinned);
+          // 冷启动/重连的权威计数来自全量回包（spec §3.2）。`send_if_modified`
+          // 只在数字变化时广播，若此刻已有 subagent 在跑且数量不再变，仅靠广播
+          // 会一直停在 0；旧服务端不带该字段时保持默认 0。
+          if (typeof full.running_subagents === "number") {
+            sess.setRunningSubagents(full.running_subagents);
+          }
           if (isRemoteClient()) {
             writeListCache(localStorage, groups, pinned, store.currentId, undefined, nextEtag);
           }

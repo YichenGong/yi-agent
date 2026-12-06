@@ -897,6 +897,116 @@ describe("ThreadSidebar pinned section", () => {
     expect(screen.getByTitle("1 个会话运行中（可能过期）")).toBeTruthy();
   });
 
+  it("stays static when only main sessions are running (no subagents)", () => {
+    vi.useFakeTimers();
+    try {
+      const statuses = new Map<string, ThreadStatus>([
+        ["1", "running"],
+        ["2", "running"],
+      ]);
+      renderSidebar({ statuses, runningSubagents: 0 });
+
+      expect(screen.getByText("2 个会话运行中")).toBeTruthy();
+      expect(screen.queryByText(/智能体运行中/)).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(9000);
+      });
+      expect(screen.getByText("2 个会话运行中")).toBeTruthy();
+      expect(screen.queryByText(/智能体运行中/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows only the agents label when only subagents are running", () => {
+    renderSidebar({
+      statuses: new Map([["1", "idle"]]),
+      runningSubagents: 3,
+    });
+
+    const status = screen.getByRole("status");
+    expect(status.getAttribute("aria-label")).toBe("3 个智能体运行中");
+    expect(screen.getByText("3 个智能体运行中")).toBeTruthy();
+  });
+
+  it("alternates between session count and total agent count every 3 seconds", () => {
+    vi.useFakeTimers();
+    try {
+      const statuses = new Map<string, ThreadStatus>([
+        ["1", "running"],
+        ["2", "running"],
+      ]);
+      const { container } = renderSidebar({ statuses, runningSubagents: 3 });
+
+      const status = screen.getByRole("status");
+      expect(status.getAttribute("aria-label")).toBe("2 个会话运行中，共 5 个智能体运行中");
+      expect(screen.getByText("2 个会话运行中")).toBeTruthy();
+
+      // 3000ms triggers moving phase (both current and next row rendered)
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      const track = container.querySelector("[data-sidebar-marquee-track]")!;
+      expect(track.textContent).toContain("2 个会话运行中");
+      expect(track.textContent).toContain("5 个智能体运行中");
+
+      // Completing transition lands on second item
+      fireEvent.transitionEnd(track);
+      expect(screen.getByText("5 个智能体运行中")).toBeTruthy();
+
+      // Hover pauses rotation
+      fireEvent.mouseEnter(status);
+      act(() => {
+        vi.advanceTimersByTime(6000);
+      });
+      expect(screen.getByText("5 个智能体运行中")).toBeTruthy();
+
+      // Mouse leave resumes rotation back to first item
+      fireEvent.mouseLeave(status);
+      act(() => {
+        vi.advanceTimersByTime(3000 + 360);
+      });
+      expect(screen.getByText("2 个会话运行中")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes rotation after a hover-pause that coincided with rotation stopping", () => {
+    vi.useFakeTimers();
+    try {
+      const running = new Map<string, ThreadStatus>([
+        ["1", "running"],
+        ["2", "running"],
+      ]);
+      const { rerender } = render(<ThreadSidebar {...sidebarProps({ statuses: running, runningSubagents: 3 })} />);
+
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      fireEvent.transitionEnd(screen.getByText("2 个会话运行中").parentElement!);
+      expect(screen.getByText("5 个智能体运行中")).toBeTruthy();
+
+      // Hover pauses, then subagents finish: rotating drops true -> false while paused.
+      fireEvent.mouseEnter(screen.getByRole("status"));
+      rerender(<ThreadSidebar {...sidebarProps({ statuses: running, runningSubagents: 0 })} />);
+      expect(screen.getByText("2 个会话运行中")).toBeTruthy();
+      expect(screen.queryByText(/智能体运行中/)).toBeNull();
+
+      // Subagents return. If `paused` had latched, the marquee would stay frozen on
+      // the first row forever; it must rotate again after one interval.
+      rerender(<ThreadSidebar {...sidebarProps({ statuses: running, runningSubagents: 3 })} />);
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      const track = document.querySelector("[data-sidebar-marquee-track]")!;
+      expect(track.textContent).toContain("2 个会话运行中");
+      expect(track.textContent).toContain("5 个智能体运行中");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("spawns a ripple at the pointer position on the New-thread button", () => {
     const { container } = renderSidebar({
       workspaces: [{ path: "/a/alpha", exists: true }],
