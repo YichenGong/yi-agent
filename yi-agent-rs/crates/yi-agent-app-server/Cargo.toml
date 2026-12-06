@@ -34,6 +34,9 @@ yi-agent-relay = { workspace = true }
 # `plugins/list` reads the plugin manifests under `<workdir>/.yi-agent/supervisors`,
 # and `runtime/status` classifies compatibility with the same rule bring-up uses.
 yi-agent-supervisors = { path = "../yi-agent-supervisors" }
+# `kanban/settingsRead` / `kanban/settingsWrite` 直接复用全机时段并发日历模型与校验，
+# 不经项目 daemon 转发，确保未装项目看板或 daemon 未启动时也能读写全机并发设置。
+yi-agent-kanban-core = { workspace = true }
 anyhow.workspace = true
 axum = { workspace = true, features = ["ws"] }
 # `lead::ensure_lead_meta` 给组长 meta 盖创建时间戳(epoch 毫秒)。与

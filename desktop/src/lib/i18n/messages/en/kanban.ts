@@ -40,6 +40,7 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "kanban.header.sync.busy": "Syncing…",
   "kanban.header.refresh": "Refresh kanban",
   "kanban.header.guide": "Guide",
+  "kanban.header.concurrency": "Concurrency",
   "kanban.header.close": "Close kanban",
 
   "kanban.state.disabled.title": "Kanban paused",
