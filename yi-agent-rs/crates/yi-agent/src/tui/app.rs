@@ -2431,6 +2431,9 @@ impl RuntimePopup {
             }
             Some(RuntimeTab::BashTasks) => Self::Bash(BashPopup::List(ListPopup::new(process_ids))),
             Some(RuntimeTab::Agents) => Self::Agents(Box::new(AgentsPopup::new(children))),
+            // TODO(task-4): build the real `RuntimePopup::Kanban` tab here; for
+            // now fall back to the Agents tab so the 4-tab cycle still compiles.
+            Some(RuntimeTab::Kanban) => Self::Agents(Box::new(AgentsPopup::new(children))),
             None => Self::None,
         };
     }
@@ -2468,6 +2471,9 @@ fn switch_runtime_tab_for_test(
             RuntimePopup::Bash(BashPopup::List(ListPopup::new(bash_ids.to_vec())))
         }
         Some(RuntimeTab::Agents) => RuntimePopup::Agents(Box::new(AgentsPopup::new(children))),
+        // TODO(task-4): build the real `RuntimePopup::Kanban` tab here; for now
+        // fall back to the Agents tab so the 4-tab cycle still compiles in tests.
+        Some(RuntimeTab::Kanban) => RuntimePopup::Agents(Box::new(AgentsPopup::new(children))),
         None => RuntimePopup::None,
     };
 }
@@ -5917,6 +5923,10 @@ fn execute_slash_command(
             }
             KeyOutcome::None
         }
+        // TODO(task-4): route `/kanban` to the runtime popup, `/kanban list` to
+        // an async fetch + `render_kanban_list_summary`, and `on|off|merge*` to
+        // the socket client. For now the parser exists but dispatch is a no-op.
+        SlashCommand::Kanban => KeyOutcome::None,
         SlashCommand::Review => {
             let label = match parse_review_args(args.as_deref()) {
                 Ok(task_id) => match daemon_review(workdir, task_id) {
@@ -11670,7 +11680,8 @@ mod tests {
     fn the_runtime_popup_cycles_bash_processes_and_agents() {
         assert_eq!(RuntimeTab::BashTasks.next(), RuntimeTab::Processes);
         assert_eq!(RuntimeTab::Processes.next(), RuntimeTab::Agents);
-        assert_eq!(RuntimeTab::Agents.next(), RuntimeTab::BashTasks);
+        assert_eq!(RuntimeTab::Agents.next(), RuntimeTab::Kanban);
+        assert_eq!(RuntimeTab::Kanban.next(), RuntimeTab::BashTasks);
     }
 
     #[test]

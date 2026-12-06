@@ -1,6 +1,7 @@
 //! Slash command definitions and popup state for the TUI.
 
 use crate::control_commands::{CommandSpec, ControlCommand};
+use crate::tui::kanban_client::{BoardMode, KanbanBoardSnapshot, KanbanColumn};
 
 /// The seven reasoning-effort tiers, in ascending order.
 ///
@@ -43,6 +44,7 @@ pub enum SlashCommand {
     Budget,
     Daemon,
     Mcp,
+    Kanban,
 }
 
 impl SlashCommand {
@@ -73,7 +75,8 @@ impl SlashCommand {
             | Self::Cost
             | Self::Compact
             | Self::Config
-            | Self::Context => {
+            | Self::Context
+            | Self::Kanban => {
                 return None;
             }
         };
@@ -94,6 +97,7 @@ impl SlashCommand {
             SlashCommand::Compact => "compact",
             SlashCommand::Config => "config",
             SlashCommand::Context => "context",
+            SlashCommand::Kanban => "kanban",
             // 其余变体都由上面的 `control_spec()` 提前返回。
             _ => unreachable!("control commands return their name from the catalog"),
         }
@@ -113,6 +117,7 @@ impl SlashCommand {
             SlashCommand::Compact => "压缩对话历史",
             SlashCommand::Config => "显示当前配置",
             SlashCommand::Context => "查看当前上下文占用与组成",
+            SlashCommand::Kanban => "查看或控制项目看板",
             // 其余变体都由上面的 `control_spec()` 提前返回。
             _ => unreachable!("control commands return their name from the catalog"),
         }
@@ -130,6 +135,9 @@ impl SlashCommand {
             SlashCommand::Model => Some("[<name>|default|add|set-default|set-subagent]"),
             // `default` 同 `/model` 是保留字（清空本会话覆盖、回落条目默认）。
             SlashCommand::Effort => Some("[none|minimal|low|medium|high|xhigh|max|default]"),
+            SlashCommand::Kanban => Some(
+                "[list [--all]|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]",
+            ),
             // 其余变体的 usage 由 `control_spec()` 提供；没有 usage 的返回 `None`。
             _ => None,
         }
@@ -170,6 +178,7 @@ impl SlashCommand {
             SlashCommand::Budget,
             SlashCommand::Daemon,
             SlashCommand::Mcp,
+            SlashCommand::Kanban,
         ]
     }
 
@@ -665,6 +674,137 @@ pub fn parse_daemon_args(args: &str) -> Result<DaemonAction, String> {
         ["stop"] => Ok(DaemonAction::Stop),
         _ => Err("用法: /daemon [status|stop]".into()),
     }
+}
+
+/// Usage line shared by `/kanban` parse errors.
+// TODO(task-4): remove the allow once the app dispatch consumes these.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const KANBAN_USAGE: &str = "用法: /kanban [list [--all]|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]";
+
+/// A parsed `/kanban` action.
+///
+/// Pure data: the merge variants only carry ids. Performing the socket call is
+/// the caller's job (the TUI event loop), so this parser stays free of I/O.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KanbanSlashAction {
+    /// `/kanban` with no arguments: open the runtime popup on the Kanban tab.
+    OpenPopup,
+    /// `/kanban list [--all]`: render the board summary into history.
+    List { show_all: bool },
+    /// `/kanban on|off`: flip the current project's kanban switch.
+    Switch(bool),
+    /// `/kanban merge <id>`: queue the card for merge.
+    MergeRequest { card_id: String },
+    /// `/kanban merge-cancel <id>`: cancel the card's queued merge.
+    MergeCancel { card_id: String },
+    /// `/kanban merge-recover <id> <action-id> [done|needs_you]`.
+    MergeRecover {
+        card_id: String,
+        action_id: String,
+        target_state: Option<String>,
+    },
+}
+
+/// Parse `/kanban` arguments. Returns a user-facing usage error on bad input.
+///
+/// Pure: no socket, no filesystem. `/kanban list` renders from an
+/// already-fetched snapshot via [`render_kanban_list_summary`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_kanban_args(args: &str) -> Result<KanbanSlashAction, String> {
+    match args.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [] => Ok(KanbanSlashAction::OpenPopup),
+        ["list"] => Ok(KanbanSlashAction::List { show_all: false }),
+        ["list", "--all"] => Ok(KanbanSlashAction::List { show_all: true }),
+        ["on"] => Ok(KanbanSlashAction::Switch(true)),
+        ["off"] => Ok(KanbanSlashAction::Switch(false)),
+        ["merge", card_id] => Ok(KanbanSlashAction::MergeRequest {
+            card_id: (*card_id).into(),
+        }),
+        ["merge-cancel", card_id] => Ok(KanbanSlashAction::MergeCancel {
+            card_id: (*card_id).into(),
+        }),
+        ["merge-recover", card_id, action_id] => Ok(KanbanSlashAction::MergeRecover {
+            card_id: (*card_id).into(),
+            action_id: (*action_id).into(),
+            target_state: None,
+        }),
+        [
+            "merge-recover",
+            card_id,
+            action_id,
+            state @ ("done" | "needs_you"),
+        ] => Ok(KanbanSlashAction::MergeRecover {
+            card_id: (*card_id).into(),
+            action_id: (*action_id).into(),
+            target_state: Some((*state).into()),
+        }),
+        _ => Err(KANBAN_USAGE.into()),
+    }
+}
+
+/// Render the board summary for `/kanban list`. Pure: consumes a snapshot the
+/// caller already fetched, so no I/O happens here.
+///
+/// Markdown-friendly so `HistoryCell::Markdown` renders it as a list.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render_kanban_list_summary(snapshot: &KanbanBoardSnapshot, show_all: bool) -> String {
+    let (mode_label, mode_note) = match &snapshot.mode {
+        BoardMode::Online => ("[在线]", None),
+        BoardMode::OfflineReadOnly { reason } => ("[只读离线]", Some(reason.as_str())),
+        BoardMode::EmptyNoBoard => ("[未初始化]", Some("当前项目暂无看板记录")),
+    };
+    let switch_state = if snapshot.switch_enabled {
+        "开"
+    } else {
+        "关"
+    };
+
+    let mut out = format!("**看板** {mode_label}");
+    if let Some(note) = mode_note {
+        out.push_str(&format!("（{note}）"));
+    }
+    out.push('\n');
+    out.push_str(&format!(
+        "开关: {switch_state} ({})\n",
+        snapshot.switch_scope
+    ));
+    if let Some(warning) = &snapshot.parse_warning {
+        out.push_str(&format!("⚠ 解析警告: {warning}\n"));
+    }
+
+    for column in KanbanColumn::ALL {
+        let total = snapshot.total_in(column);
+        out.push_str(&format!("\n**{} ({})**\n", column.title(), total));
+        let cards = snapshot.cards_in(column, show_all);
+        if cards.is_empty() {
+            out.push_str("  （空）\n");
+        } else {
+            for card in cards {
+                out.push_str(&format!(
+                    "  - `{}` {} [{}]\n",
+                    card.id, card.title, card.state
+                ));
+            }
+        }
+        let hidden = snapshot.hidden_done_count(show_all);
+        if column == KanbanColumn::Done && hidden > 0 {
+            out.push_str(&format!(
+                "  … 还有 {hidden} 张已完成卡片（用 `/kanban list --all` 展开）\n"
+            ));
+        }
+    }
+
+    if let Some(block) = &snapshot.merge_block {
+        out.push_str(&format!(
+            "\n⚠ 合并锁: `{}` {}（action {}，按 `/kanban merge-recover` 恢复）\n",
+            block.card_id,
+            block.reason,
+            block.action_id.as_deref().unwrap_or("-"),
+        ));
+    }
+
+    out
 }
 
 /// Render `/mcp status` output. Pure so it is unit-testable without a manager.
@@ -1425,6 +1565,157 @@ mod tests {
     fn daemon_usage_advertises_only_status_and_stop() {
         let usage = SlashCommand::Daemon.argument_usage().unwrap();
         assert_eq!(usage, "[status|stop]");
+    }
+
+    #[test]
+    fn kanban_command_registered_in_catalog_and_help() {
+        assert_eq!(
+            SlashCommand::from_name("kanban"),
+            Some(SlashCommand::Kanban)
+        );
+        assert!(SlashCommand::completable().contains(&SlashCommand::Kanban));
+        assert!(help_text(Some("kanban")).contains("/kanban"));
+        assert_eq!(
+            SlashCommand::Kanban.argument_usage(),
+            Some(
+                "[list [--all]|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]"
+            )
+        );
+    }
+
+    #[test]
+    fn parse_kanban_args_covers_all_subcommands_and_errors() {
+        assert_eq!(parse_kanban_args(""), Ok(KanbanSlashAction::OpenPopup));
+        assert_eq!(parse_kanban_args("   "), Ok(KanbanSlashAction::OpenPopup));
+        assert_eq!(
+            parse_kanban_args("list"),
+            Ok(KanbanSlashAction::List { show_all: false })
+        );
+        assert_eq!(
+            parse_kanban_args("list --all"),
+            Ok(KanbanSlashAction::List { show_all: true })
+        );
+        assert_eq!(parse_kanban_args("on"), Ok(KanbanSlashAction::Switch(true)));
+        assert_eq!(
+            parse_kanban_args("off"),
+            Ok(KanbanSlashAction::Switch(false))
+        );
+        assert_eq!(
+            parse_kanban_args("merge card-1"),
+            Ok(KanbanSlashAction::MergeRequest {
+                card_id: "card-1".into()
+            })
+        );
+        assert_eq!(
+            parse_kanban_args("merge-cancel card-1"),
+            Ok(KanbanSlashAction::MergeCancel {
+                card_id: "card-1".into()
+            })
+        );
+        assert_eq!(
+            parse_kanban_args("merge-recover card-1 act-1 done"),
+            Ok(KanbanSlashAction::MergeRecover {
+                card_id: "card-1".into(),
+                action_id: "act-1".into(),
+                target_state: Some("done".into()),
+            })
+        );
+        assert_eq!(
+            parse_kanban_args("merge-recover card-1 act-1"),
+            Ok(KanbanSlashAction::MergeRecover {
+                card_id: "card-1".into(),
+                action_id: "act-1".into(),
+                target_state: None,
+            })
+        );
+
+        // 错误路径的提示必须带用法说明，否则用户不知道子命令形状。
+        for bad in [
+            "merge",
+            "merge-recover card-1 act-1 invalid",
+            "merge-recover card-1",
+            "unknown",
+            "merge-cancel",
+        ] {
+            let err = parse_kanban_args(bad).expect_err(bad);
+            assert!(err.contains("/kanban"), "usage missing in: {err}");
+            assert!(err.contains("merge-recover"), "usage missing in: {err}");
+        }
+    }
+
+    #[test]
+    fn render_kanban_list_summary_formats_columns_counts_and_merge_block() {
+        use crate::tui::kanban_client::{KanbanCardView, MergeBlockInfo};
+
+        fn card(id: &str, title: &str, state: &str) -> KanbanCardView {
+            KanbanCardView {
+                id: id.to_string(),
+                title: title.to_string(),
+                state: state.to_string(),
+                column: KanbanColumn::from_state(state),
+                kind: "implementation".to_string(),
+                spec_path: None,
+                plan_path: None,
+                workdir: None,
+                thread_id: None,
+                origin_thread_id: None,
+                source_ref: None,
+                base_ref: None,
+                origin_card: None,
+                detail: None,
+                enqueued_at: None,
+                terminal_at: None,
+                merge_queued_at: None,
+                observed_at: None,
+                last_alive_at: None,
+                stale: false,
+                merging: false,
+                merge_queue_position: None,
+            }
+        }
+
+        let snapshot = KanbanBoardSnapshot {
+            mode: BoardMode::OfflineReadOnly {
+                reason: "socket not running".into(),
+            },
+            switch_enabled: true,
+            switch_scope: "project".to_string(),
+            cards: vec![
+                card("card-q1", "Queued title", "queued"),
+                card("card-d1", "Doing title", "running"),
+                card("card-n1", "Need title", "needs_you"),
+                card("card-e1", "Done title", "done"),
+            ],
+            merge_block: Some(MergeBlockInfo {
+                card_id: "card-d1".into(),
+                action_id: Some("act-9".into()),
+                reason: "合并锁未释放".into(),
+                phase: Some("uncertain".into()),
+            }),
+            parse_warning: None,
+        };
+
+        let text = render_kanban_list_summary(&snapshot, false);
+
+        assert!(text.contains("只读离线"), "mode missing: {text}");
+        assert!(text.contains("开关"), "switch state missing: {text}");
+        for heading in ["排队中", "进行中", "待处理", "已完成"] {
+            assert!(text.contains(heading), "column {heading} missing: {text}");
+        }
+        // 每列计数（这里各 1 张）。
+        assert!(text.contains('1'), "counts missing: {text}");
+        assert!(text.contains("card-q1"), "queued card id missing: {text}");
+        assert!(
+            text.contains("Queued title"),
+            "queued title missing: {text}"
+        );
+        assert!(text.contains("card-d1"), "doing card id missing: {text}");
+        assert!(text.contains("card-e1"), "done card id missing: {text}");
+        assert!(
+            text.contains("合并锁未释放"),
+            "merge block reason missing: {text}"
+        );
+        assert!(text.contains("card-d1"), "merge block card missing: {text}");
     }
 
     #[test]
