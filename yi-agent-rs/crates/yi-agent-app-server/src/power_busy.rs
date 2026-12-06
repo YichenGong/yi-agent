@@ -151,7 +151,8 @@ pub(crate) fn count_running_subagents(tasks: &[yi_agent_store::ipc::IpcTaskSumma
 
 /// (b) 项目 daemon 里是否有在推进的任务，并顺带统计运行中的 subagent。
 ///
-/// **同步阻塞**，最长 `DAEMON_PROBE_TIMEOUT`；只能从 `spawn_blocking` 调。
+/// **同步阻塞**，**每个已挂载项目**最长 `DAEMON_PROBE_TIMEOUT`（遍历全部 binding，
+/// 不短路）；只能从 `spawn_blocking` 调。
 /// 任一项目有 running 类任务即 `busy = true`。
 ///
 /// 已知盲区（刻意）：`runtimes` 只含**已挂载过**的项目。看板在某个用户从没在

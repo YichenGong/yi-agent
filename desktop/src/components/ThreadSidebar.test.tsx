@@ -972,6 +972,41 @@ describe("ThreadSidebar pinned section", () => {
     }
   });
 
+  it("resumes rotation after a hover-pause that coincided with rotation stopping", () => {
+    vi.useFakeTimers();
+    try {
+      const running = new Map<string, ThreadStatus>([
+        ["1", "running"],
+        ["2", "running"],
+      ]);
+      const { rerender } = render(<ThreadSidebar {...sidebarProps({ statuses: running, runningSubagents: 3 })} />);
+
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      fireEvent.transitionEnd(screen.getByText("2 个会话运行中").parentElement!);
+      expect(screen.getByText("5 个智能体运行中")).toBeTruthy();
+
+      // Hover pauses, then subagents finish: rotating drops true -> false while paused.
+      fireEvent.mouseEnter(screen.getByRole("status"));
+      rerender(<ThreadSidebar {...sidebarProps({ statuses: running, runningSubagents: 0 })} />);
+      expect(screen.getByText("2 个会话运行中")).toBeTruthy();
+      expect(screen.queryByText(/智能体运行中/)).toBeNull();
+
+      // Subagents return. If `paused` had latched, the marquee would stay frozen on
+      // the first row forever; it must rotate again after one interval.
+      rerender(<ThreadSidebar {...sidebarProps({ statuses: running, runningSubagents: 3 })} />);
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      const track = document.querySelector("[data-sidebar-marquee-track]")!;
+      expect(track.textContent).toContain("2 个会话运行中");
+      expect(track.textContent).toContain("5 个智能体运行中");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("spawns a ripple at the pointer position on the New-thread button", () => {
     const { container } = renderSidebar({
       workspaces: [{ path: "/a/alpha", exists: true }],

@@ -468,5 +468,7 @@ mod tests {
         let etag = first["etag"].as_str().unwrap();
         let unchanged = apply_list_etag_with_subagents(base, Some(etag), 9);
         assert_eq!(unchanged["unchanged"], true);
+        // 条件命中时不得携带计数：缓存保持原样，计数只走全量回包与广播。
+        assert!(unchanged.get("running_subagents").is_none());
     }
 }

@@ -173,6 +173,9 @@ function ActiveSessionCount({
     if (!rotating) {
       setIndex(0);
       setPhase("idle");
+      // 旋转停掉时 `onMouseLeave` 被解除，若此刻仍处于 hover 暂停会永久锁死；
+      // 一并复位，待下次重新旋转时从静止态正常开始。
+      setPaused(false);
     }
   }, [rotating]);
 
