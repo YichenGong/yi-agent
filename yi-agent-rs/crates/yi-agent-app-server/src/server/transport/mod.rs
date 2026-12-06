@@ -255,6 +255,26 @@ where
         crate::power_guard::PowerGuard::spawn(initial_enabled, initial_grace_min * 60);
     // daemon 侧的 busy 另由 `BusySampler` 采（同样是阻塞 IPC，同样不能进主循环）。
     let busy_sampler = crate::power_busy::BusySampler::spawn(Arc::clone(&runtimes));
+    // 全局运行中 subagent 数的变化泵：采样线程发现计数变化就经 `watch` 唤醒这里，
+    // 由 async 上下文调用 `write_notification` 广播，避免在 `spawn_blocking` 线程里
+    // `block_on`。`watch` 自动把高频抖动合并到最新值。
+    {
+        let mut running_subagents_rx = busy_sampler.subscribe_running_subagents();
+        let running_hub = Arc::clone(&hub);
+        tokio::spawn(async move {
+            while running_subagents_rx.changed().await.is_ok() {
+                let count = *running_subagents_rx.borrow_and_update();
+                let notification =
+                    crate::protocol::Notification::AgentRunningCountUpdated { count };
+                if crate::server::write_notification(&running_hub, &notification)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
     // 远端最后一次发来请求的时刻。**只**由非 local 客户端刷新：桌面壳用 stdio
     // 连的，若不排除，「本地桌面每发一条消息」都会把它刷成真，于是 busy 恒真、
     // 电池下永不释放。
@@ -627,6 +647,7 @@ where
                             hub: &hub,
                             client: &client,
                             client_scope,
+                            running_subagents: busy_sampler.running_subagents(),
                             cfg: &cfg,
                             theme_handle: &theme_handle,
                             models_path: &models_path,

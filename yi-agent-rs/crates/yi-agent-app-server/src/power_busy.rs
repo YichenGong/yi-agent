@@ -202,6 +202,11 @@ pub(crate) fn daemon_sample(runtimes: &ProjectRuntimes) -> DaemonSample {
 }
 
 /// busy 的薄包装：只关心防休眠的既有调用点与测试无需感知采样结构。
+///
+/// 生产路径已改走 `daemon_sample`（`BusySampler::spawn`），本包装现在只被测试
+/// （本模块与 `server::evict_idle_tests`）引用，故 `#[cfg(test)]` 以免在非测试
+/// 构建里触发 dead-code。
+#[cfg(test)]
 pub(crate) fn daemon_busy(runtimes: &ProjectRuntimes) -> bool {
     daemon_sample(runtimes).busy
 }

@@ -649,6 +649,15 @@ pub enum Notification {
         thread_id: String,
         children: Vec<AgentChild>,
     },
+    /// 全局运行中的 subagent 总数发生变化（跨所有已挂载项目 daemon 汇总）。
+    ///
+    /// 走 `Delivery::List` 恒推：侧栏底部走马灯需要全局实时总数，与客户端当前
+    /// 打开或订阅了哪条会话无关。
+    #[serde(rename = "agent/runningCount/updated", rename_all = "camelCase")]
+    AgentRunningCountUpdated {
+        #[ts(type = "number")]
+        count: usize,
+    },
     /// 该 thread 的某个受管进程状态发生了变化。
     ///
     /// 只由 `Started / Ready / Exited / Killed` 触发，**不含 `Output`**：stdout
@@ -768,6 +777,7 @@ impl Notification {
             | Notification::ModelCapabilitiesChanged { .. }
             | Notification::GroupsChanged { .. }
             | Notification::ListChanged {}
+            | Notification::AgentRunningCountUpdated { .. }
             | Notification::Error { .. } => None,
         }
     }
@@ -806,6 +816,7 @@ impl Notification {
             | Notification::GroupsChanged { .. }
             | Notification::ListChanged {}
             | Notification::ReadStateChanged { .. }
+            | Notification::AgentRunningCountUpdated { .. }
             | Notification::TurnCompleted { .. } => Delivery::List,
             Notification::UiSettingsUpdated { .. }
             | Notification::SettingsChanged { .. }
@@ -2272,5 +2283,20 @@ mod tests {
         assert_eq!(v["params"]["request_token"], serde_json::json!("tok-9"));
         assert_eq!(n.delivery(), Delivery::Content);
         assert_eq!(n.thread_key(), Some("t1"));
+    }
+
+    /// 全局运行中 subagent 数的变化帧：无 thread 键、走列表层恒推。
+    ///
+    /// 侧栏底部走马灯需要与「当前打开/订阅了哪条会话」无关的全局实时总数，
+    /// 所以它必须和主题、列表存在性一样恒推（`Delivery::List`），而不是按
+    /// `thread_key` 过滤的内容层。
+    #[test]
+    fn agent_running_count_updated_serializes_and_routes_to_list_delivery() {
+        let notif = Notification::AgentRunningCountUpdated { count: 3 };
+        let v = serde_json::to_value(&notif).expect("serialize");
+        assert_eq!(v["method"], "agent/runningCount/updated");
+        assert_eq!(v["params"]["count"], 3);
+        assert_eq!(notif.thread_key(), None);
+        assert_eq!(notif.delivery(), Delivery::List);
     }
 }
