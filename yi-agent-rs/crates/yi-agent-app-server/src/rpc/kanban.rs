@@ -4,8 +4,9 @@
 //! 看看板」这个问题——与 `mcp/list`、`skill/list` 同档。与它们同构：臂体在域内
 //! 应答后回主循环下一轮，`_` 交回 `serve()`。
 //!
-//! 例外是 `kanban/add` 与 `kanban/remove`：它们写/删监督清单与「已添加」记录，
-//! 与 `model/upsert` 同档要求 `Control`。看板是默认功能，两种构建下都开放。
+//! 例外是 `kanban/add`、`kanban/remove` 与 `kanban/settingsWrite`：它们写/删
+//! 监督清单、“已添加”记录或全局并发设置，与 `model/upsert` 同档要求 `Control`。
+//! 看板是默认功能，两种构建下都开放。
 
 use std::path::{Path, PathBuf};
 
@@ -1467,6 +1468,12 @@ mod tests {
         assert_eq!(written["default_max_tasks"], 0);
         assert_eq!(written["effective_limit"], 5);
         assert_eq!(written["running_sessions"], 3);
+        // 开始时间必须原样是 `00:00`：桌面端只接受 `00:00..=23:59` 作为开始时间，
+        // 若这里回 `24:00`，前端读回时会把这条默认时段丢掉、下次保存再从盘上抹掉。
+        assert_eq!(written["windows"][0]["start"], "00:00");
+        assert_eq!(written["windows"][0]["end"], "09:00");
+        assert_eq!(written["windows"][0]["all_day"], false);
+        assert_eq!(written["windows"][0]["max_tasks"], 5);
 
         // 2026-10-01 周四 10:00，未命中窗口 → 回退默认 0
         let thursday_midday = chrono::Local
@@ -1482,6 +1489,25 @@ mod tests {
         assert_eq!(on_disk.interval_secs, 45);
         assert_eq!(on_disk.archive_grace_hours, 72);
         assert_eq!(on_disk.instance_wait_secs, 20);
+    }
+
+    #[test]
+    fn settings_helpers_handle_a_missing_home_without_touching_disk() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 10, 1, 8, 0, 0)
+            .single()
+            .unwrap();
+        // 没有 HOME 时读侧退回默认日历，不 panic、不写盘。
+        let value = read_global_settings_in(None, now, 1);
+        assert_eq!(value["default_max_tasks"], 3);
+        assert_eq!(value["windows"].as_array().unwrap().len(), 0);
+        assert_eq!(value["running_sessions"], 1);
+
+        // 写侧没有落点，必须报内部错误而不是假装成功。
+        let params = serde_json::json!({ "default_max_tasks": 0, "windows": [] });
+        let err = write_global_settings_in(None, &params, now, 0).unwrap_err();
+        assert_eq!(err.code, -32603);
     }
 
     #[test]

@@ -242,7 +242,10 @@ impl ConcurrencyCalendar {
             if window.all_day {
                 out.push_str("all_day = true\n");
             } else {
-                out.push_str(&format!("start = \"{}\"\n", render_time(window.start)));
+                out.push_str(&format!(
+                    "start = \"{}\"\n",
+                    render_start_time(window.start)
+                ));
                 out.push_str(&format!("end = \"{}\"\n", render_time(window.end)));
             }
             out.push_str(&format!("max_tasks = {}\n", window.max_tasks));
@@ -258,7 +261,7 @@ impl ConcurrencyCalendar {
             .map(|window| {
                 serde_json::json!({
                     "days": render_days(&window.days),
-                    "start": render_time(window.start),
+                    "start": render_start_time(window.start),
                     "end": render_time(window.end),
                     "all_day": window.all_day,
                     "max_tasks": window.max_tasks,
@@ -558,11 +561,18 @@ fn render_days(days: &[Weekday]) -> String {
     parts.join(",")
 }
 
-/// 反渲染 `HH:MM`；当日末尾（`NaiveTime::MIN`）写回 `24:00`。
+/// 反渲染结束时间 `HH:MM`；当日末尾（`NaiveTime::MIN`）写回 `24:00`。
 fn render_time(time: NaiveTime) -> String {
     if time == NaiveTime::MIN {
         return "24:00".to_string();
     }
+    time.format("%H:%M").to_string()
+}
+
+/// 反渲染开始时间。开始时间合法值只到 `23:59`，`00:00` 必须原样写出——
+/// 不能套用 `render_time`，否则午夜的开始时间会被写成 `24:00`，前端会当成
+/// 非法开始时间把整条时段丢掉（默认新加的 `00:00-09:00` 时段正踩这条）。
+fn render_start_time(time: NaiveTime) -> String {
     time.format("%H:%M").to_string()
 }
 
@@ -879,6 +889,49 @@ max_tasks = 3
         let json = calendar.settings_json();
         let rebuilt = ConcurrencyCalendar::from_settings_json(&json).unwrap();
         assert_eq!(rebuilt, calendar);
+    }
+
+    #[test]
+    fn settings_json_writes_a_midnight_start_as_00_00_and_an_end_as_24_00() {
+        // 桌面端把开始时间限定在 `00:00..=23:59`，`24:00` 只允许出现在结束时间上。
+        // 若开始时间也写成 `24:00`，前端会把整条时段当成非法丢掉——默认新加的
+        // `00:00-09:00` 时段正踩这条，所以这里同时钉住正常时段与全天时段。
+        let calendar = ConcurrencyCalendar {
+            default_max_tasks: 3,
+            interval_secs: 10,
+            archive_grace_hours: 24,
+            instance_wait_secs: 30,
+            windows: vec![
+                ConcurrencyWindow {
+                    days: vec![Weekday::Mon],
+                    start: NaiveTime::MIN,
+                    end: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                    all_day: false,
+                    max_tasks: 5,
+                },
+                ConcurrencyWindow {
+                    days: vec![Weekday::Sat, Weekday::Sun],
+                    start: NaiveTime::MIN,
+                    end: NaiveTime::MIN,
+                    all_day: true,
+                    max_tasks: 10,
+                },
+            ],
+        };
+
+        let json = calendar.settings_json();
+        let windows = json["windows"].as_array().unwrap();
+        assert_eq!(windows[0]["start"], "00:00");
+        assert_eq!(windows[0]["end"], "09:00");
+        assert_eq!(windows[1]["start"], "00:00");
+        assert_eq!(windows[1]["end"], "24:00");
+
+        // 写回的载荷必须能被解析回等价日历，且 TOML 侧同样写出 `00:00`。
+        let rebuilt = ConcurrencyCalendar::from_settings_json(&json).unwrap();
+        assert_eq!(rebuilt, calendar);
+        let toml = calendar.to_toml();
+        assert!(toml.contains("start = \"00:00\""), "{toml}");
+        assert!(!toml.contains("start = \"24:00\""), "{toml}");
     }
 
     #[test]
