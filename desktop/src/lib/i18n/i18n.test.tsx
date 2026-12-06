@@ -74,4 +74,39 @@ describe("i18n", () => {
     render(<Bare />);
     expect(screen.getByText("Language").getAttribute("data-locale")).toBe("en");
   });
+
+  /**
+   * Regression: the provider must align the module-level locale during render, not in
+   * an effect. Later `lib/` helpers call the module-level `t()` from a component's
+   * render body; with an effect-based sync the first commit after a language switch
+   * renders in the old locale and is never re-rendered.
+   */
+  it("lets a render-time module-level t() see the new locale on the first commit", () => {
+    // Snapshot of what the child saw during render, in commit order.
+    const seen: Array<{ text: string; lang: string }> = [];
+    function ModuleReader() {
+      // Deliberately the module-level helper, not `useI18n().t`.
+      const text = t("settings.general.language");
+      seen.push({ text, lang: document.documentElement.lang });
+      return <div>{text}</div>;
+    }
+
+    const { rerender } = render(
+      <I18nProvider language="zh-CN">
+        <ModuleReader />
+      </I18nProvider>,
+    );
+    expect(seen[0]).toEqual({ text: "语言", lang: "zh-CN" });
+
+    seen.length = 0;
+    rerender(
+      <I18nProvider language="en">
+        <ModuleReader />
+      </I18nProvider>,
+    );
+
+    // The very first render of the new commit must already be English.
+    expect(seen[0]).toEqual({ text: "Language", lang: "en" });
+    expect(seen.every((s) => s.text === "Language")).toBe(true);
+  });
 });

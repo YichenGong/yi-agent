@@ -16,7 +16,6 @@
 import {
   createContext,
   useContext,
-  useEffect,
   useMemo,
   type ReactElement,
   type ReactNode,
@@ -35,7 +34,7 @@ export type TranslateParams = Record<string, string | number>;
 /** 已绑定语言的翻译函数，组件拿到后不必再传 locale。 */
 export type TranslateFn = (key: MessageKey, params?: TranslateParams) => string;
 
-const DICTIONARIES: Record<Locale, Record<string, string>> = {
+const DICTIONARIES: Record<Locale, Record<MessageKey, string>> = {
   "zh-CN": zhCN,
   en,
 };
@@ -50,11 +49,30 @@ export function getActiveLocale(): Locale {
 /**
  * 切换模块级显示语言。
  *
- * 主要给测试与启动期初始化用；`I18nProvider` 在渲染 effect 里也会调用它，
- * 让同一帧里的非 React 调用看到一致的值。
+ * 主要给测试与启动期初始化用；`I18nProvider` 在渲染期也会对齐它，见
+ * `syncModuleLocale`。
  */
 export function setActiveLocale(locale: Locale): void {
   activeLocale = locale;
+}
+
+/**
+ * 把模块级 locale 与 `<html lang>` 对齐到 `locale`，**只在真的不同时写**。
+ *
+ * 为什么在渲染期同步而不是 effect 里：后续任务会把用户可见文案搬进 `lib/` 的
+ * 纯函数（`getSlashCommands()`、`formatRelativeTime()` …），组件在 render 里
+ * 直接调模块级 `t()`。若等 effect 提交后才更新，语言切换后的第一帧会读到旧
+ * locale，而那个子组件的输入并没有变化、不会再重渲染——错语言会一直挂着。
+ *
+ * 为什么可以承受「渲染期写外部可变状态」：写进去的是**由 props 推导出的幂等值**，
+ * 不是事件产生的状态；写前比对、只在不同时写，StrictMode 的双次渲染与并发渲染
+ * 的重复执行都收敛到同一个结果，不存在可观察的顺序差异。
+ */
+function syncModuleLocale(locale: Locale): void {
+  if (activeLocale !== locale) activeLocale = locale;
+  if (document.documentElement.lang !== locale) {
+    document.documentElement.lang = locale;
+  }
 }
 
 /**
@@ -84,10 +102,10 @@ const I18nContext = createContext<I18nContextValue | null>(null);
 /**
  * 语言 Provider：解析偏好并把显示语言广播给整棵 React 树。
  *
- * 同步 `<html lang>` 与模块级 locale 放在 effect 里——渲染期不写外部可变状态，
- * 否则 StrictMode 的双次渲染会把它写成两遍，且并发渲染下的写入顺序不可控。
- * 首屏的 `<html lang>` 由启动流程（`main.tsx` / `App` 的 `applyLanguage`）负责，
- * 不依赖本组件。
+ * 模块级 locale 与 `<html lang>` 在**渲染路径上**同步（`syncModuleLocale`），
+ * 早于任何子组件 render——理由见该函数的注释：render 期的非 React 调用依赖它。
+ * 首屏的 `<html lang>` 仍由启动流程（`main.tsx` / `App` 的 `applyLanguage`）
+ * 负责，本组件只是保持一致。
  */
 export function I18nProvider({
   language,
@@ -97,11 +115,7 @@ export function I18nProvider({
   children: ReactNode;
 }): ReactElement {
   const locale = resolveLanguage(language);
-
-  useEffect(() => {
-    setActiveLocale(locale);
-    document.documentElement.lang = locale;
-  }, [locale]);
+  syncModuleLocale(locale);
 
   const value = useMemo<I18nContextValue>(
     () => ({

@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LANGUAGE_STORAGE_KEY,
   applyLanguage,
@@ -40,5 +40,31 @@ describe("language", () => {
     expect(locale).toBe("en");
     expect(document.documentElement.lang).toBe("en");
     expect(readCachedLanguage()).toBe("en");
+  });
+
+  it("caches the raw preference while writing the resolved locale", () => {
+    // Test environment resolves "auto" to "zh-CN"; the cache must keep "auto" so a
+    // later OS-language change is honoured on the next boot.
+    expect(applyLanguage("auto")).toBe("zh-CN");
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(readCachedLanguage()).toBe("auto");
+  });
+
+  it("survives a throwing localStorage in both read and apply", () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    try {
+      expect(readCachedLanguage()).toBeNull();
+      expect(() => applyLanguage("en")).not.toThrow();
+      // The DOM write must still happen even though the cache write failed.
+      expect(document.documentElement.lang).toBe("en");
+    } finally {
+      getItem.mockRestore();
+      setItem.mockRestore();
+    }
   });
 });
