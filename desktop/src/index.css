@@ -681,3 +681,26 @@ mark.search-hit[data-search-active="true"] {
 .compact-progress-bar {
   animation: compact-indeterminate 1.4s ease-in-out infinite;
 }
+
+/* CoT 折叠态三行逐字吐出：刚蹦出的字符 75ms 微位移淡入，强化高速推理颗粒感。 */
+@keyframes cot-char-pop {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cot-char-pop {
+  display: inline-block;
+  animation: cot-char-pop 75ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cot-char-pop {
+    animation: none;
+  }
+}
