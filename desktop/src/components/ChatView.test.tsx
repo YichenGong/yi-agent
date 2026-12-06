@@ -424,9 +424,11 @@ describe("ChatView reasoning", () => {
     // dim 前景（fg-subtle）+ 「思考」前缀。
     expect(el.className).toContain("text-fg-subtle");
     const toggle = screen.getByRole("button", { name: /思考/ });
-    // 默认折叠：正文不在 DOM 里。
-    expect(screen.queryByText("let me think about this")).toBeNull();
+    // 默认折叠：展示 3 行静态预览（不是整段正文，但预览里有文本）。
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    const preview = el.querySelector("[data-reasoning-preview]");
+    expect(preview).not.toBeNull();
+    expect(preview?.textContent).toContain("let me think about this");
     // 可展开。
     fireEvent.click(toggle);
     expect(screen.getByText("let me think about this")).toBeTruthy();
@@ -446,7 +448,9 @@ describe("ChatView reasoning", () => {
     const el = screen.getByTestId("reasoning-block");
     expect(el.className).toContain("text-fg-subtle");
     const toggle = screen.getByRole("button", { name: /思考/ });
-    expect(screen.queryByText("历史思考内容")).toBeNull();
+    const preview = el.querySelector("[data-reasoning-preview]");
+    expect(preview).not.toBeNull();
+    expect(preview?.textContent).toContain("历史思考内容");
     fireEvent.click(toggle);
     expect(screen.getByText("历史思考内容")).toBeTruthy();
   });
@@ -478,7 +482,7 @@ describe("ChatView reasoning", () => {
     expect(screen.queryByText("已推理（无明文）")).toBeNull();
   });
 
-  it("passes streaming=true only to the active tail reasoning block and collapses marquee when settled", () => {
+  it("passes streaming=true only to the active tail reasoning block and keeps static 3-line preview when settled", () => {
     const oldBlock = { type: "reasoning", id: "r0", text: "历史思考内容。" };
     const activeBlock = { type: "reasoning", id: "r1", text: "正在高速推理这段逻辑。" };
     const { rerender } = render(
@@ -489,14 +493,20 @@ describe("ChatView reasoning", () => {
     );
     const blocks = screen.getAllByTestId("reasoning-block");
     expect(blocks).toHaveLength(2);
-    // 历史块不显示走马灯
-    expect(blocks[0].querySelector("[data-reasoning-marquee]")).toBeNull();
-    // 尾部活跃块显示走马灯
-    expect(blocks[1].querySelector("[data-reasoning-marquee]")?.textContent).toContain(
+    // 历史块静态展示预览，不带 spinner 与光标
+    expect(blocks[0].querySelector("[data-reasoning-spinner]")).toBeNull();
+    expect(blocks[0].querySelector("[data-reasoning-cursor]")).toBeNull();
+    expect(blocks[0].querySelector("[data-reasoning-preview]")?.textContent).toContain(
+      "历史思考内容。",
+    );
+    // 尾部活跃块带 spinner、光标与预览
+    expect(blocks[1].querySelector("[data-reasoning-spinner]")).not.toBeNull();
+    expect(blocks[1].querySelector("[data-reasoning-cursor]")).not.toBeNull();
+    expect(blocks[1].querySelector("[data-reasoning-preview]")?.textContent).toContain(
       "正在高速推理这段逻辑。",
     );
 
-    // 思考结束后（activeReasoningId 变为 null）即使文本没变，尾部块也立刻收拢
+    // 思考结束后（activeReasoningId 变为 null）保留 3 行预览，撤除 spinner 与光标
     rerender(
       <ChatView
         items={[oldBlock, activeBlock] as unknown as (Item | NoticeItem)[]}
@@ -504,7 +514,11 @@ describe("ChatView reasoning", () => {
       />,
     );
     const settledBlocks = screen.getAllByTestId("reasoning-block");
-    expect(settledBlocks[1].querySelector("[data-reasoning-marquee]")).toBeNull();
+    expect(settledBlocks[1].querySelector("[data-reasoning-spinner]")).toBeNull();
+    expect(settledBlocks[1].querySelector("[data-reasoning-cursor]")).toBeNull();
+    expect(
+      settledBlocks[1].querySelector("[data-reasoning-preview]")?.textContent,
+    ).toContain("正在高速推理这段逻辑。");
   });
 });
 
