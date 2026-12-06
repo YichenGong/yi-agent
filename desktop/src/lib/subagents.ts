@@ -220,9 +220,13 @@ export function subagentState(state: string): StatePresentation {
  * Derived from `STATE_PRESENTATION` so the terminal list and the labels cannot
  * disagree; adding a state to the table cannot leave the rail behind.
  */
-export const TERMINAL_STATES: string[] = Object.keys(statePresentation()).filter(
-  (state) => statePresentation()[state].finished,
-);
+export const TERMINAL_STATES: string[] = (() => {
+  // 只建一次表：`finished` 与语言无关，但 `statePresentation()` 会为每个状态调
+  // `t()`。逐项 `statePresentation()[state]` 会把整表重建 N+1 次（约 300 次无效
+  // `t()` 调用，发生在每次 import 时）。
+  const table = statePresentation();
+  return Object.keys(table).filter((state) => table[state].finished);
+})();
 
 export function isFinished(state: string): boolean {
   return subagentState(state).finished;

@@ -198,6 +198,8 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
   "common.side.blocked.unsupported": "The current host does not support asides",
   "common.side.blocked.nested": "Cannot start an aside from within an aside",
   "common.side.blocked.readonlyOpen": "Read-only devices cannot start an aside",
+  "common.side.blocked.notConnected": "Not connected yet; cannot start an aside",
+  "common.side.blocked.noParent": "Open a conversation first, then start an aside",
   "common.side.closed.userClosed": "This aside was closed",
   "common.side.closed.expired": "This aside was closed after a long idle period",
   "common.side.closed.parentCleared": "The parent conversation was cleared; this aside was closed",
@@ -207,6 +209,9 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
   "common.side.closed.featureDisabled": "Asides were turned off; this aside was closed",
   "common.side.closed.resourceLost": "A resource the aside depended on was lost; this aside was closed",
   "common.side.closed.unknown": "This aside was closed ({reason})",
+  "common.side.closeUnconfirmed": "The aside close was not confirmed; try again shortly",
+  "common.side.busy": "The aside is still answering; wait for this turn to end or press Esc to stop",
+  "common.side.disconnectedCannotAsk": "The connection dropped; cannot ask",
 
   // —— Image placeholders ——
   "common.image.placeholder": "Image",
@@ -214,6 +219,10 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
 
   // —— Misc ——
   "common.misc.runningSessions": "{count} sessions running",
+  "common.misc.remoteCannotSetSidecar":
+    "A remote client cannot configure the local sidecar",
+  "common.misc.transcriptStalled":
+    "The reading position could not be located; click to relocate",
   "common.misc.fontScale.small": "Small",
   "common.misc.fontScale.standard": "Standard",
   "common.misc.fontScale.large": "Large",

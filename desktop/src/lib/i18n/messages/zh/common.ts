@@ -194,6 +194,8 @@ export const zhCommon = {
   "common.side.blocked.unsupported": "当前宿主不支持旁问",
   "common.side.blocked.nested": "旁问里不能再次发起旁问",
   "common.side.blocked.readonlyOpen": "只读设备不能发起旁问",
+  "common.side.blocked.notConnected": "还没有连上，无法发起旁问",
+  "common.side.blocked.noParent": "先打开一条会话，再发起旁问",
   "common.side.closed.userClosed": "这条旁问已关闭",
   "common.side.closed.expired": "这条旁问因长时间空闲已关闭",
   "common.side.closed.parentCleared": "父会话被清空，这条旁问已关闭",
@@ -203,6 +205,9 @@ export const zhCommon = {
   "common.side.closed.featureDisabled": "旁问功能已关闭，这条旁问已关闭",
   "common.side.closed.resourceLost": "旁问依赖的资源已失效，这条旁问已关闭",
   "common.side.closed.unknown": "这条旁问已关闭（{reason}）",
+  "common.side.closeUnconfirmed": "旁问关闭未确认，可稍后重试",
+  "common.side.busy": "旁问正在回答，请等待本轮结束或按 Esc 停止",
+  "common.side.disconnectedCannotAsk": "连接已断开，无法提问",
 
   // —— 图片占位 ——
   "common.image.placeholder": "图片",
@@ -210,6 +215,8 @@ export const zhCommon = {
 
   // —— 杂项 ——
   "common.misc.runningSessions": "{count} 个会话运行中",
+  "common.misc.remoteCannotSetSidecar": "远程客户端不支持配置本机侧车",
+  "common.misc.transcriptStalled": "阅读位置暂时无法定位，可点击重定位",
   "common.misc.fontScale.small": "小",
   "common.misc.fontScale.standard": "标准",
   "common.misc.fontScale.large": "大",

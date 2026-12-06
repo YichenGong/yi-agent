@@ -18,6 +18,7 @@ import {
   type Language,
 } from "../lib/language";
 import { formatError } from "../lib/errorMessage";
+import { t } from "../lib/i18n";
 import type { RpcClient } from "../lib/rpc";
 
 /**
@@ -155,7 +156,7 @@ export function useSettingsState({
    * 杀掉侧车让监管循环用新值重启；成功后本地状态跟上，失败原样抛出由组件内联提示。
    */
   const saveRelayUrl = async (value: string | null): Promise<void> => {
-    if (isRemoteClient()) throw new Error("远程客户端不支持配置本机侧车");
+    if (isRemoteClient()) throw new Error(t("common.misc.remoteCannotSetSidecar"));
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("set_relay_url", { url: value });
     setRelayUrl(value ?? "");
