@@ -7250,7 +7250,7 @@ mod tests {
             }
         }
         let _restore_instance_home = RestoreInstanceHome(previous_instance_home);
-        let socket = yi_agent_lifecycle::scope::daemon_socket(&runtime_dir, &instance_home);
+        let socket = yi_agent_store::scope::daemon_socket(&runtime_dir, &instance_home);
 
         let probe = InternalErrorDaemon::start(&socket);
         assert!(

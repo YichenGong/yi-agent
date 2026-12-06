@@ -32,7 +32,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// instance run beside a stable one in the same worktree: the instance lock and
 /// socket live in the runtime directory, so two daemons must not share it.
 ///
-/// Resolved through `yi-agent-lifecycle`, the one rule every other component
+/// Resolved through `yi-agent-store`, the one rule every other component
 /// uses. Keeping a private copy of the join here is how a git linked worktree
 /// would end up pointing its supervised children at a socket the host daemon
 /// never bound.
@@ -50,7 +50,7 @@ fn runtime_dir_from(override_dir: Option<&std::ffi::OsStr>, project: &Path) -> P
     override_dir
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| yi_agent_lifecycle::scope::default_runtime_directory(project))
+        .unwrap_or_else(|| yi_agent_store::scope::default_runtime_directory(project))
 }
 
 /// Make sure `project` has a live daemon: reuse the one already answering,
@@ -76,19 +76,19 @@ pub fn ensure_running(project: &Path) -> Result<bool, String> {
 /// "I did not start anything" when it runs out of time.
 pub fn ensure_running_until(
     project: &Path,
-    deadline: &yi_agent_lifecycle::deadline::Deadline,
+    deadline: &yi_agent_store::deadline::Deadline,
 ) -> Result<bool, String> {
     ensure_running_for_deadline(project, deadline)
 }
 
 fn ensure_running_for(project: &Path, timeout: Duration) -> Result<bool, String> {
-    let deadline = yi_agent_lifecycle::deadline::Deadline::after(timeout);
+    let deadline = yi_agent_store::deadline::Deadline::after(timeout);
     ensure_running_for_deadline(project, &deadline)
 }
 
 fn ensure_running_for_deadline(
     project: &Path,
-    deadline: &yi_agent_lifecycle::deadline::Deadline,
+    deadline: &yi_agent_store::deadline::Deadline,
 ) -> Result<bool, String> {
     if is_running(project) {
         return Ok(true);
@@ -137,29 +137,26 @@ pub fn spawn_detached(exe: &Path, project: &Path) -> std::io::Result<u32> {
 /// Poll `project`'s daemon socket until it answers a `Status`, or `timeout`
 /// elapses. Returns whether it became ready in time.
 pub fn wait_ready(project: &Path, timeout: Duration) -> bool {
-    wait_ready_until(
-        project,
-        &yi_agent_lifecycle::deadline::Deadline::after(timeout),
-    )
+    wait_ready_until(project, &yi_agent_store::deadline::Deadline::after(timeout))
 }
 
 /// [`wait_ready`] against a shared budget, so the wait cannot outlive the
 /// caller's own remaining time.
-pub fn wait_ready_until(project: &Path, limit: &yi_agent_lifecycle::deadline::Deadline) -> bool {
+pub fn wait_ready_until(project: &Path, limit: &yi_agent_store::deadline::Deadline) -> bool {
     wait_ready_for(project, limit)
 }
 
-fn wait_ready_for(project: &Path, limit: &yi_agent_lifecycle::deadline::Deadline) -> bool {
+fn wait_ready_for(project: &Path, limit: &yi_agent_store::deadline::Deadline) -> bool {
     wait_ready_in_for(&runtime_dir(project), limit)
 }
 
 #[cfg(test)]
 fn wait_ready_in(runtime: &Path, timeout: Duration) -> bool {
-    let deadline = yi_agent_lifecycle::deadline::Deadline::after(timeout);
+    let deadline = yi_agent_store::deadline::Deadline::after(timeout);
     wait_ready_in_for(runtime, &deadline)
 }
 
-fn wait_ready_in_for(runtime: &Path, limit: &yi_agent_lifecycle::deadline::Deadline) -> bool {
+fn wait_ready_in_for(runtime: &Path, limit: &yi_agent_store::deadline::Deadline) -> bool {
     let deadline = Instant::now() + limit.remaining();
     loop {
         if is_running_in(runtime) {

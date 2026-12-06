@@ -90,7 +90,7 @@ fn start_real_runtime_fixture(config: Option<&RealLlmTestConfig>) -> RealRuntime
         .env("YI_AGENT_HOME", &instance_home)
         .spawn()
         .expect("start isolated runtime daemon");
-    let socket = yi_agent_lifecycle::scope::daemon_socket(&runtime_dir, &instance_home);
+    let socket = yi_agent_store::scope::daemon_socket(&runtime_dir, &instance_home);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if matches!(

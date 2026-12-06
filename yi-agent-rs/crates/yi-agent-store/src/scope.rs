@@ -10,11 +10,12 @@
 //! start it does not exist yet. So resolution canonicalises the deepest existing
 //! ancestor and appends the remainder.
 //!
-//! This lives in `yi-agent-lifecycle` rather than in the supervisors because the
-//! desktop shell must resolve the *same* paths, and it deliberately does not link
-//! the supervisors (they carry the store, and therefore SQLite). It used to also
-//! resolve the guardian's control socket; that corridor is gone with the managed
-//! runtime, so what remains is the daemon socket contract.
+//! This lives in `yi-agent-store` rather than in the supervisors because the
+//! desktop shell must resolve the *same* paths; it deliberately does not link
+//! the supervisors (which carry the SQLite-backed runtime and session layers).
+//! It used to live in a separate, dependency-light lifecycle crate that also
+//! resolved the guardian's control socket — that corridor is gone with the
+//! managed runtime, so what remains is the daemon socket contract.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -39,7 +40,7 @@ pub const MAX_SOCKET_PATH_BYTES: usize = 103;
 /// (whose common dir is not named `.git`), and a submodule (which has no
 /// `commondir`, so it stays its own project rather than joining its parent).
 ///
-/// This is a pure filesystem read: no `git` subprocess, because `lifecycle` is
+/// This is a pure filesystem read: no `git` subprocess, because this module is
 /// linked by the desktop shell and must stay light.
 pub fn runtime_project_root(project: &Path) -> PathBuf {
     let start = canonicalize_allowing_missing(project).unwrap_or_else(|_| project.to_path_buf());
@@ -233,10 +234,9 @@ pub fn instance_home_for_sockets() -> Option<PathBuf> {
 /// `YI_AGENT_HOME` / `$HOME` -> instance home, including the `.yi-agent` suffix
 /// normalisation.
 ///
-/// This must stay semantically identical to `store::paths::instance_home()`
-/// (`paths.rs:20`). It is duplicated here because `lifecycle` cannot depend on
-/// `store` (the dependency runs the other way). A test in `store` pins the two
-/// together, which is why this is `#[doc(hidden)] pub` rather than private.
+/// This must stay semantically identical to `paths::instance_home()`. It now
+/// lives in the same crate, so `paths` delegates here; there is no second copy
+/// left to drift. It stays `#[doc(hidden)] pub` so `paths` can call it.
 #[doc(hidden)]
 pub fn instance_home_from_env(
     override_value: Option<&std::ffi::OsStr>,

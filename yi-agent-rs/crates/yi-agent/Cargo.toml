@@ -63,10 +63,6 @@ async-trait = "0.1"
 libc = "0.2"
 
 [dev-dependencies]
-# `yi-agent-lifecycle` survives as the cross-crate socket contract (`scope` +
-# `deadline`). Only the integration tests that derive a daemon socket path from
-# an explicit instance home still use it; the binary itself no longer does.
-yi-agent-lifecycle = { workspace = true }
 # `test-support` 暴露 `ThreadStore` 的只读观察钩子：迁移后 `.jsonl` 不再被写，
 # 集成测试（`e2e_resume`）不能再靠读文件判断「是否落盘」。放在 dev-dependencies
 # 以保证生产 release 二进制不带入测试钩子。

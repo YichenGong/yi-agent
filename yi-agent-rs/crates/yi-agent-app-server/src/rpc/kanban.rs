@@ -545,7 +545,7 @@ pub(crate) fn wake_project_daemon_within(
 ) -> Result<bool, String> {
     yi_agent_supervisors::daemon::ensure_running_until(
         project,
-        &yi_agent_lifecycle::deadline::Deadline::after(budget),
+        &yi_agent_store::deadline::Deadline::after(budget),
     )
 }
 
