@@ -2614,7 +2614,8 @@ fn render_runtime_popup(
                 Some(detail) => {
                     let prompt = super::trace::DetailPrompt {
                         composing: agents.composing,
-                        awaiting_cancel: agents.awaiting_cancel.is_some(),
+                        cancel_preview: None,
+                        busy_label: None,
                         status: agents.status.as_deref(),
                     };
                     super::trace::render_subagent_detail_with(
