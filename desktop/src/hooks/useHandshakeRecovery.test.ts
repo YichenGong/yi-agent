@@ -178,7 +178,7 @@ function harness(
     } as never,
     isMobile: false,
     setStatus: (status: string) => events.push(`status:${status}`),
-    setTagNames: () => {},
+    setTagOverrides: () => {},
     setCurrentError: (msg: string) => events.push(`currentError:${msg}`),
     setBuildKind: () => {},
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),

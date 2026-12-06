@@ -8,6 +8,7 @@
  * 手工保持同步，迟早漂移。
  */
 import { t } from "./i18n";
+import type { Locale } from "./i18n";
 
 /** 6 个固定颜色 id，顺序即菜单顺序。**不含灰色**：深色主题下灰点与「无标签」难以区分。 */
 export const TAG_IDS = ["red", "orange", "yellow", "green", "blue", "purple"] as const;
@@ -17,15 +18,19 @@ export type TagId = (typeof TAG_IDS)[number];
 /**
  * 颜色 id → 默认显示名（按**当前 locale**）。用户可在设置里覆盖，未覆盖的键
  * 回退到这里。语言的切换在下一次调用时即生效。
+ *
+ * `locale` 显式传入时以它为准。`App.tsx` 必须传：它渲染在 `<I18nProvider>`
+ * **之外**，模块级 locale 要等 Provider 那一层渲染才同步，只读模块级会落后一帧
+ * （切语言的当帧侧栏标签仍是旧语言）。
  */
-export function getDefaultTagNames(): Record<TagId, string> {
+export function getDefaultTagNames(locale?: Locale): Record<TagId, string> {
   return {
-    red: t("common.color.red"),
-    orange: t("common.color.orange"),
-    yellow: t("common.color.yellow"),
-    green: t("common.color.green"),
-    blue: t("common.color.blue"),
-    purple: t("common.color.purple"),
+    red: t("common.color.red", undefined, locale),
+    orange: t("common.color.orange", undefined, locale),
+    yellow: t("common.color.yellow", undefined, locale),
+    green: t("common.color.green", undefined, locale),
+    blue: t("common.color.blue", undefined, locale),
+    purple: t("common.color.purple", undefined, locale),
   };
 }
 
@@ -62,8 +67,9 @@ export function isValidTagId(value: unknown): value is TagId {
  */
 export function resolveTagNames(
   overrides?: Record<string, string> | null,
+  locale?: Locale,
 ): Record<TagId, string> {
-  const resolved: Record<TagId, string> = getDefaultTagNames();
+  const resolved: Record<TagId, string> = getDefaultTagNames(locale);
   if (!overrides) return resolved;
   for (const id of TAG_IDS) {
     const value = overrides[id];

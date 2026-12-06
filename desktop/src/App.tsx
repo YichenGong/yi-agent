@@ -44,7 +44,7 @@ import { KanbanGuideModal } from "./components/KanbanGuideModal";
 import {
   hasSeenKanbanGuide,
   markKanbanGuideSeen,
-  SUPERPOWERS_INSTALL_PROMPT,
+  superpowersInstallPrompt,
 } from "./lib/kanbanGuide";
 import { SideBackBar } from "./components/SideBackBar";
 import { TranscriptPlaceholder } from "./components/TranscriptPlaceholder";
@@ -88,10 +88,7 @@ import {
 } from "./lib/subagents";
 import { activeProcessCount, aggregateProcessStatus } from "./lib/processes";
 import { traceTargetKey } from "./lib/subagentTraceSubscription";
-import {
-  DEFAULT_TAG_NAMES,
-  type TagId,
-} from "./lib/threadTags";
+import { resolveTagNames, type TagId } from "./lib/threadTags";
 import { SubscriptionWindow } from "./lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "./lib/transcriptEviction";
 import type { UsageTotals } from "./lib/protocol";
@@ -526,9 +523,15 @@ export default function App() {
   const initialListCache = useRef(
     isRemoteClient() ? readListCache() : readListCache(localStorage, DESKTOP_THREAD_LIST_CACHE_KEY),
   ).current;
-  /** 标签显示名（6 键齐全）。默认名来自 threadTags.ts，服务端只给覆盖项。 */
-  const [tagNames, setTagNames] =
-    useState<Record<TagId, string>>(DEFAULT_TAG_NAMES);
+  /**
+   * 标签显示名（6 键齐全）。默认名来自 threadTags.ts，服务端只给覆盖项。
+   *
+   * 存的是**原始覆盖项**，完整映射在渲染时按当前语言现算：若在握手时就把默认名
+   * 合并进 state，合并那一瞬的语言会被冻结，切到英文后侧栏标签仍是中文
+   * （`DEFAULT_TAG_NAMES` 是模块加载时的兼容导出）。`prefs.language` 一变，
+   * `useMemo` 重算，默认名随之换语言；用户自定义的覆盖项原样保留。
+   */
+  const [tagOverrides, setTagOverrides] = useState<Record<string, string>>({});
   /**
    * 宿主的构建类型（`build/info`）。`null` = 还不知道，此时**不**渲染「实验功能」
    * Tab——宁可晚一帧出现，也不要在 stable 上闪一个必然报错的面板。
@@ -919,6 +922,12 @@ export default function App() {
     setCurrentError,
     isMobile,
   });
+
+  const languageLocale = resolveLanguage(prefs.language);
+  const tagNames = useMemo<Record<TagId, string>>(
+    () => resolveTagNames(tagOverrides, languageLocale),
+    [tagOverrides, languageLocale],
+  );
 
   /**
    * 本组件自己的翻译函数：**绑定当前语言偏好**。
@@ -3408,7 +3417,7 @@ export default function App() {
       toppedUp,
       warm,
       setStatus,
-      setTagNames,
+      setTagOverrides,
       force,
       markThreadRead,
       notifySyncActivity: (id) => notifySyncActivity.current(id),
@@ -3442,7 +3451,7 @@ export default function App() {
       store,
       isMobile,
       setStatus,
-      setTagNames,
+      setTagOverrides,
       setCurrentError,
       setBuildKind,
       setLeadAgentEnabled,
@@ -4287,7 +4296,8 @@ export default function App() {
     setKanbanGuideOpen(false);
     // 显式带上 `threadId`：`newThread` 末尾还有一次 `refreshThreads()`，期间用户
     // 切了会话的话 `store.currentId` 已经不是这一条了。
-    const sent = await send(SUPERPOWERS_INSTALL_PROMPT, threadId);
+    // 指令是要**发出去的消息内容**：按发送时的界面语言取，而不是模块加载时的。
+    const sent = await send(superpowersInstallPrompt(), threadId);
     if (!sent) {
       store.view(threadId).session.lastError =
         tr("app.installSendFailed");

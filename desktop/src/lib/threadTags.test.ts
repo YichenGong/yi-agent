@@ -65,6 +65,28 @@ describe("threadTags", () => {
     );
   });
 
+  it("honours an explicit locale even while the module locale disagrees", () => {
+    // `App.tsx` 渲染在 `<I18nProvider>` 之外，模块级 locale 比 `prefs.language`
+    // 晚一帧同步。显式 locale 参数必须能盖过模块级状态，否则切语言当帧会把旧
+    // 语言的标签名画出去。
+    try {
+      setActiveLocale("zh-CN");
+      expect(getDefaultTagNames("en").red).toBe("Red");
+      expect(resolveTagNames({ blue: "My Blue" }, "en")).toEqual({
+        red: "Red",
+        orange: "Orange",
+        yellow: "Yellow",
+        green: "Green",
+        blue: "My Blue",
+        purple: "Purple",
+      });
+      // 省略参数时仍跟模块级 locale。
+      expect(getDefaultTagNames().red).toBe("红");
+    } finally {
+      setActiveLocale("zh-CN");
+    }
+  });
+
   it("localizes default names and keeps user overrides verbatim", () => {
     setActiveLocale("en");
     try {

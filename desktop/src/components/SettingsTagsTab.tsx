@@ -2,7 +2,7 @@ import { useState } from "react";
 import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import { useI18n } from "../lib/i18n";
 import {
-  DEFAULT_TAG_NAMES,
+  getDefaultTagNames,
   TAG_DOT_CLASS,
   TAG_IDS,
   TAG_NAME_MAX_LEN,
@@ -73,7 +73,11 @@ export function SettingsTagsTab({
               className={`size-3.5 shrink-0 rounded-full ${TAG_DOT_CLASS[id]}`}
             />
             <input
-              aria-label={t("settings.tags.inputAria", { default: DEFAULT_TAG_NAMES[id] })}
+              // 默认名按当前 locale 现取：`DEFAULT_TAG_NAMES` 是模块加载时的兼容
+              // 导出，切到英文后它仍是中文，aria-label 会变成「Red标签名」的混搭。
+              aria-label={t("settings.tags.inputAria", {
+                default: getDefaultTagNames()[id],
+              })}
               data-tag-name-input={id}
               value={rows[id].value}
               maxLength={TAG_NAME_MAX_LEN}

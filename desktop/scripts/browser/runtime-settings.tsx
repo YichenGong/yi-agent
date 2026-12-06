@@ -1,6 +1,8 @@
 import "../../src/index.css";
+import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { SettingsRuntimeTab } from "../../src/components/SettingsRuntimeTab";
+import { setActiveLocale, type Locale } from "../../src/lib/i18n";
 import type { RuntimeSettingsCall } from "../../src/lib/runtimeSettings";
 
 const MOCK_FIELDS = [
@@ -214,8 +216,31 @@ const mockCall: RuntimeSettingsCall = async (method) => {
   return { ok: true, live_apply_version: 1, changed_keys: [] };
 };
 
-createRoot(document.getElementById("root")!).render(
-  <div className="mx-auto min-h-screen max-w-2xl bg-panel text-fg">
-    <SettingsRuntimeTab call={mockCall} />
-  </div>,
-);
+/**
+ * fixture 外壳：`SettingsRuntimeTab` 走 `useI18n()` 的模块级回退，切 locale 需要
+ * 一次重挂才重新求值文案。`probe.locale("en")` 供 shot-mjs 的 `--probe` 调用。
+ */
+function Fixture() {
+  const [mount, setMount] = useState(0);
+  const [locale, setLocale] = useState<Locale>("zh-CN");
+  Object.assign(window, {
+    probe: {
+      locale(next: Locale) {
+        setActiveLocale(next);
+        setLocale(next);
+        setMount((v) => v + 1);
+      },
+    },
+  });
+  return (
+    <div
+      key={`${locale}-${mount}`}
+      data-locale={locale}
+      className="mx-auto min-h-screen max-w-2xl bg-panel text-fg"
+    >
+      <SettingsRuntimeTab call={mockCall} />
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<Fixture />);

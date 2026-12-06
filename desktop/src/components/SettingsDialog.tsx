@@ -25,7 +25,7 @@ import type { WebSearchCall } from "../lib/websearch";
 import type { SkillsCall } from "../lib/skills";
 import { SettingsTagsTab } from "./SettingsTagsTab";
 import { SettingsFlagsTab, type FlagsCall } from "./SettingsFlagsTab";
-import { DEFAULT_TAG_NAMES, type TagId } from "../lib/threadTags";
+import { getDefaultTagNames, type TagId } from "../lib/threadTags";
 import type { Language } from "../lib/language";
 import { useI18n, type MessageKey } from "../lib/i18n";
 
@@ -467,7 +467,8 @@ export function SettingsDialog({
               <SettingsWebSearchTab call={websearchCall} />
             ) : active === "tags" ? (
               <SettingsTagsTab
-                tagNames={tagNames ?? DEFAULT_TAG_NAMES}
+                // 兜底也按当前 locale 取：模块加载时的常量会把中文默认名冻到英文界面里。
+                tagNames={tagNames ?? getDefaultTagNames()}
                 onSave={saveTagName ?? (() => {})}
               />
             ) : active === "flags" && flagsCall ? (

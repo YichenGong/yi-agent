@@ -18,9 +18,8 @@ import { notifyModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { notifyRuntimeSettingsInvalidated } from "../lib/runtimeSettingsBus";
 import type { ReasoningCapabilities } from "../lib/models";
 import { applyAvatarChange, applyTagChange, applyTitleChange } from "../lib/threadListUpdate";
-import { resolveTagNames } from "../lib/threadTags";
 import { isRemoteClient } from "../lib/platform";
-import { REPAIR_REMOVED_TEXT } from "../lib/repairCopy";
+import { repairRemovedText } from "../lib/repairCopy";
 import type { SubagentTraceController } from "./useSubagentTrace";
 
 type SettingsState = ReturnType<typeof useSettingsState>;
@@ -55,7 +54,8 @@ export interface NotificationRouterDeps {
   toppedUp: React.MutableRefObject<Set<string>>;
   warm: React.MutableRefObject<Set<string>>;
   setStatus: (v: string) => void;
-  setTagNames: (v: Record<"red" | "orange" | "yellow" | "green" | "blue" | "purple", string>) => void;
+  /** 与握手同口径：只存用户覆盖项，默认名由 `App` 按当前 locale 现算。 */
+  setTagOverrides: (v: Record<string, string>) => void;
   force: (updater: (v: number) => number) => void;
   markThreadRead: (id: string) => void;
   schedulePersist: (id: string) => void;
@@ -132,7 +132,7 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     toppedUp,
     warm,
     setStatus,
-    setTagNames,
+    setTagOverrides,
     force,
     markThreadRead,
     notifySyncActivity,
@@ -379,9 +379,9 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           return;
         }
         if (n.method === "ui/tagNames/updated") {
-          // 标签显示名变更（全局帧）：合成完整映射后重渲染，色点 title / 菜单
-          // aria-label / 搜索匹配全部随之更新。
-          setTagNames(resolveTagNames(n.params.tag_names));
+          // 标签显示名变更（全局帧）：只存**用户覆盖项**，默认名由 `App` 按当前
+          // locale 现算。色点 title / 菜单 aria-label / 搜索匹配随之更新。
+          setTagOverrides(n.params.tag_names ?? {});
           force((v) => v + 1);
           return;
         }
@@ -453,7 +453,9 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           !prefs.repairingRef.current &&
           !prefs.repairDismissedRef.current
         ) {
-          prefs.setRepairNotice(REPAIR_REMOVED_TEXT);
+          // 在**发射时**取文案：这条通知可能发生在一台已切到英文的设备上，
+          // 模块加载时冻结的中文串会让它突兀地冒中文。
+          prefs.setRepairNotice(repairRemovedText());
           prefs.setRepairing(true);
         }
         // sidecar 退出后宿主会自动重启它(bridge 的监管循环)。重连不能依赖用户
