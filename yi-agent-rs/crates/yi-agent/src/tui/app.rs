@@ -37,9 +37,11 @@ use super::slash::{
 };
 use super::state::RunningTaskRegistry;
 use super::statusbar::{SideStatusLabel, StatusBarState, render_statusbar_with_side};
+use super::subagent_tree::task_state_presentation;
 use super::theme::TuiTheme;
 use super::trace::{
-    SubagentListState, TraceDetailPopup, TraceListPopup, TracePopup, render_subagent_list_with,
+    SubagentListItem, SubagentListState, SubagentUsage, TraceDetailPopup, TraceListPopup,
+    render_subagent_list_with,
 };
 
 const HISTORY_WHEEL_LINES: usize = 3;
@@ -1399,6 +1401,15 @@ impl PopupStack {
     }
 }
 
+/// Keep an open Agents tab consistent after the snapshot was refreshed: adopt
+/// the new children and re-clamp the cursor/filter against them.
+fn reconcile_open_agents(popup_stack: &mut PopupStack) {
+    if let RuntimePopup::Agents(agents) = &mut popup_stack.runtime_popup {
+        agents.children = popup_stack.subagent_children.clone();
+        agents.list.reconcile(&agents.children);
+    }
+}
+
 fn dispatch_saved_model(
     command: crate::DriverControl,
     channel: &tokio::sync::mpsc::Sender<crate::DriverControl>,
@@ -2310,6 +2321,7 @@ fn run_loop_with_side<B: Backend, E: EventSource>(
                             &popup_stack.subagent_children,
                             task_id,
                         );
+                        reconcile_open_agents(&mut popup_stack);
                     }
                     KeyOutcome::None => {}
                 }
@@ -2388,7 +2400,7 @@ enum RuntimePopup {
 #[derive(Debug)]
 struct AgentsPopup {
     list: TraceListPopup,
-    detail: Option<TracePopup>,
+    detail: Option<TraceDetailPopup>,
     children: SubagentListState,
     /// An action the user asked for and the loop has not carried out yet.
     pending: Option<super::trace::TraceAction>,
@@ -2403,8 +2415,12 @@ struct AgentsPopup {
 
 impl AgentsPopup {
     fn new(children: SubagentListState) -> Self {
+        // Seed the cursor on the first visible row so Enter works immediately,
+        // exactly as the pre-tree list did with its index-based selection.
+        let mut list = TraceListPopup::new();
+        list.reconcile(&children);
         Self {
-            list: TraceListPopup::new(),
+            list,
             detail: None,
             children,
             pending: None,
@@ -2595,7 +2611,7 @@ fn render_runtime_popup(
                         area,
                     );
                 }
-                Some(TracePopup::Detail(detail)) => {
+                Some(detail) => {
                     let prompt = super::trace::DetailPrompt {
                         composing: agents.composing,
                         awaiting_cancel: agents.awaiting_cancel.is_some(),
@@ -2866,7 +2882,7 @@ fn open_agent_detail(
     task_id: String,
 ) {
     let mut agents = AgentsPopup::new(children.clone());
-    agents.detail = Some(TracePopup::Detail(TraceDetailPopup::new(task_id)));
+    agents.detail = Some(TraceDetailPopup::new(task_id));
     *runtime_popup = RuntimePopup::Agents(Box::new(agents));
 }
 
@@ -2876,7 +2892,7 @@ fn handle_agents_key(
     children: &SubagentListState,
     detail_width: u16,
 ) -> bool {
-    if let Some(TracePopup::Detail(detail)) = &mut agents.detail {
+    if let Some(detail) = &mut agents.detail {
         // A pending cancel confirmation takes every key, so a stray `m` cannot
         // quietly turn into a message while the daemon is asking to confirm.
         if let Some(token) = agents.awaiting_cancel.clone() {
@@ -2961,14 +2977,16 @@ fn handle_agents_key(
         return false;
     }
 
+    // Clone the snapshot view so the cursor's `&mut self` and the state's
+    // `&self` never overlap in one call. The children are a snapshot; a clone
+    // per keypress is cheap next to the socket fetches around it.
+    let children_view = agents.children.clone();
     match key.code {
-        KeyCode::Up => agents.list.move_up(),
-        KeyCode::Down => agents.list.move_down(agents.children.len()),
+        KeyCode::Up | KeyCode::Char('k') => agents.list.move_up(&children_view),
+        KeyCode::Down | KeyCode::Char('j') => agents.list.move_down(&children_view),
         KeyCode::Enter => {
-            if let Some(task_id) = agents.list.selected_id(&agents.children.items) {
-                agents.detail = Some(TracePopup::Detail(TraceDetailPopup::new(
-                    task_id.to_string(),
-                )));
+            if let Some(task_id) = agents.list.selected_id(&children_view) {
+                agents.detail = Some(TraceDetailPopup::new(task_id.to_string()));
             }
         }
         KeyCode::Esc | KeyCode::Char('q') => return true,
@@ -3064,7 +3082,7 @@ fn sync_trace_streams(
             let showing = agents
                 .detail
                 .as_ref()
-                .map(|TracePopup::Detail(detail)| detail.task_id().to_string());
+                .map(|detail| detail.task_id().to_string());
             (pending, showing)
         }
         _ => (None, None),
@@ -3096,7 +3114,7 @@ fn sync_trace_streams(
     let RuntimePopup::Agents(agents) = runtime_popup else {
         return;
     };
-    let Some(TracePopup::Detail(detail)) = &mut agents.detail else {
+    let Some(detail) = &mut agents.detail else {
         return;
     };
     streams.sync(Some(&task_id), detail.feed_mut(), width);
@@ -6487,9 +6505,11 @@ fn daemon_agents_summary_at(
 
 /// The children of the root this TUI is attached to, for the subagent tab.
 ///
-/// A list is navigation, not a work surface: an unreachable daemon or a
-/// detached root yields an empty list rather than an error the user has to
-/// dismiss, so Ctrl+P keeps working in every runtime state.
+/// A list is navigation, not a work surface: a detached root yields an empty
+/// list rather than an error the user has to dismiss, so Ctrl+P keeps working
+/// in every runtime state. But a *connected* root whose fetch fails must not
+/// masquerade as "no children": the failure is carried as `fetch_error` so the
+/// list can say it could not reach the daemon.
 fn subagent_children_at(socket: &std::path::Path) -> SubagentListState {
     let Some(root) = crate::tui::subagents::current_attached_root() else {
         return SubagentListState::default();
@@ -6503,34 +6523,36 @@ fn subagent_children_at(socket: &std::path::Path) -> SubagentListState {
         },
     ) {
         Ok(response) => response,
-        Err(_) => return SubagentListState::default(),
+        Err(error) => return SubagentListState::from_error(error.to_string()),
     };
     let yi_agent_store::ipc::IpcResponse::TaskSummaries { tasks } = response else {
-        return SubagentListState::default();
+        return SubagentListState::from_error("daemon 返回了非任务摘要响应");
     };
-    SubagentListState::new(
-        tasks
-            .into_iter()
-            .filter(|task| !task.is_root && task.task_id != root.task_id)
-            .map(|task| super::trace::SubagentListItem {
-                active: !is_terminal_task_state(&task.state),
+    let items = tasks
+        .into_iter()
+        .filter(|task| !task.is_root && task.task_id != root.task_id)
+        .map(|task| {
+            let terminal = task_state_presentation(&task.state).is_terminal;
+            SubagentListItem {
+                active: !task_state_presentation(&task.state).is_terminal,
                 task_id: task.task_id,
-                objective: None,
+                objective: task.objective,
                 state: task.state,
-                last_step: None,
+                // A finished task has no current step; the daemon may omit it,
+                // and the mapping drops it defensively for terminal rows.
+                last_step: if terminal { None } else { task.last_step },
                 parent_task_id: task.parent_task_id,
-            })
-            .collect(),
-    )
-}
-
-/// Whether a task can no longer make progress. Mirrors the daemon's own
-/// terminal vocabulary so the tab agrees with `/agents`.
-fn is_terminal_task_state(state: &str) -> bool {
-    matches!(
-        state,
-        "completed" | "completed_no_changes" | "failed" | "cancelled"
-    )
+                subagent_role: task.subagent_role,
+                model: task.model,
+                usage: SubagentUsage {
+                    input_tokens: task.usage.input_tokens,
+                    output_tokens: task.usage.output_tokens,
+                    cache_read_tokens: task.usage.cache_read_tokens,
+                },
+            }
+        })
+        .collect();
+    SubagentListState::with_root(items, Some(root.task_id))
 }
 
 fn format_agents_summary(
@@ -11622,24 +11644,33 @@ mod tests {
     }
 
     fn subagent_items() -> SubagentListState {
-        SubagentListState::new(vec![
-            super::super::trace::SubagentListItem {
-                task_id: "task-1".into(),
-                objective: Some("first child".into()),
-                state: "running".into(),
-                last_step: None,
-                active: true,
-                parent_task_id: Some("root".into()),
-            },
-            super::super::trace::SubagentListItem {
-                task_id: "task-2".into(),
-                objective: Some("second child".into()),
-                state: "completed".into(),
-                last_step: None,
-                active: false,
-                parent_task_id: Some("root".into()),
-            },
-        ])
+        SubagentListState::with_root(
+            vec![
+                SubagentListItem {
+                    task_id: "task-1".into(),
+                    objective: Some("first child".into()),
+                    state: "running".into(),
+                    last_step: None,
+                    active: true,
+                    parent_task_id: Some("root".into()),
+                    subagent_role: None,
+                    model: None,
+                    usage: SubagentUsage::default(),
+                },
+                SubagentListItem {
+                    task_id: "task-2".into(),
+                    objective: Some("second child".into()),
+                    state: "completed".into(),
+                    last_step: None,
+                    active: false,
+                    parent_task_id: Some("root".into()),
+                    subagent_role: None,
+                    model: None,
+                    usage: SubagentUsage::default(),
+                },
+            ],
+            Some("root".into()),
+        )
     }
 
     fn agents_key(
@@ -11699,7 +11730,7 @@ mod tests {
         let RuntimePopup::Agents(agents) = popup else {
             panic!("expected the agents tab");
         };
-        let Some(super::super::trace::TracePopup::Detail(detail)) = agents.detail else {
+        let Some(detail) = agents.detail else {
             panic!("expected a detail view");
         };
         assert_eq!(detail.task_id(), "task-2", "the row under the cursor opens");
