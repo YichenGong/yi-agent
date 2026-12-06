@@ -594,7 +594,8 @@ export default function App() {
    * 本次打开设置时直接落到哪个分类。
    *
    * 只有「看板顶栏 → 并发设置」会设它（值恒为 `"kanban"`）；普通「设置」入口
-   * 保持 `undefined`，打开即通用页。关闭时清掉，免得下次打开又跳回看板。
+   * 保持 `undefined`，由 `SettingsDialog` 沿用本次会话上次停留的分类（首次为
+   * 通用页）。关闭时清掉，免得下次从普通入口打开又被强制拽回看板。
    */
   const [settingsInitialTab, setSettingsInitialTab] = useState<
     SettingsTabId | undefined
