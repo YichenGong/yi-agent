@@ -27,6 +27,7 @@ import {
 import type { ReactNode } from "react";
 
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
+import { useI18n } from "../lib/i18n";
 import { TraceEvent } from "./TraceEvent";
 import type { TraceBlock } from "../lib/subagentTraceModel";
 import type { TraceSubscriptionSnapshot } from "../lib/subagentTraceSubscription";
@@ -74,10 +75,6 @@ export interface TraceTimelineHandle {
   showTaskInfo(entry: HTMLButtonElement): void;
 }
 
-const NOT_PROVIDED = "服务端未提供";
-/** 子代理没有指定角色时的读法：这是 daemon 的答案，不是「服务端没说」。 */
-const GENERIC_ROLE = "通用";
-
 /**
  * 精确 token 的千分位写法。
  *
@@ -110,6 +107,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
     { identityKey, phase, blocks, taskInfo, status, onFallbackFocus, waiting = false, tailState = "running" },
     ref,
   ) {
+    const { t } = useI18n();
     const [window, setWindow] = useState<WindowState>(() => initialWindow(identityKey));
     const [infoOpen, setInfoOpen] = useState(false);
     const scroll = useTraceScroll(identityKey, phase === "ready", onFallbackFocus);
@@ -229,7 +227,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
           ref={scroll.ref}
           data-trace-viewport=""
           role="log"
-          aria-label="子 agent 轨迹"
+          aria-label={t("trace.timelineAria")}
           className="subagent-trace min-h-0 flex-1 overflow-y-auto px-3 py-2"
           style={{ overflowAnchor: scroll.following ? undefined : "none" }}
         >
@@ -247,7 +245,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
                   tabIndex={-1}
                   className="text-xs font-medium text-fg"
                 >
-                  完整任务信息
+                  {t("trace.taskInfo.title")}
                 </h3>
                 <button
                   type="button"
@@ -257,38 +255,44 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
                   }}
                   className="shrink-0 text-xs text-fg-subtle hover:text-fg-muted"
                 >
-                  收起完整信息
+                  {t("trace.taskInfo.collapse")}
                 </button>
               </div>
               <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-                <dt className="text-fg-subtle">任务 ID</dt>
+                <dt className="text-fg-subtle">{t("trace.field.taskId")}</dt>
                 <dd className="min-w-0 break-all font-mono text-fg">{taskInfo.taskId}</dd>
-                <dt className="text-fg-subtle">目标</dt>
+                <dt className="text-fg-subtle">{t("trace.field.objective")}</dt>
                 <dd className="min-w-0 break-words text-fg">
-                  {taskInfo.objective ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
+                  {taskInfo.objective ?? (
+                    <span className="text-fg-subtle">{t("trace.notProvided")}</span>
+                  )}
                 </dd>
-                <dt className="text-fg-subtle">当前步骤</dt>
+                <dt className="text-fg-subtle">{t("trace.field.currentStep")}</dt>
                 <dd className="min-w-0 break-words text-fg">
-                  {taskInfo.lastStep ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
+                  {taskInfo.lastStep ?? (
+                    <span className="text-fg-subtle">{t("trace.notProvided")}</span>
+                  )}
                 </dd>
                 {/* 角色与模型：通用子任务 / 未开始时也占位，说清「没有」而不是留空白。
                     角色缺失读作「通用」（那是 daemon 给的答案：没指定角色），
                     模型缺失才用 NOT_PROVIDED（服务端确实不知道）。 */}
-                <dt className="text-fg-subtle">角色</dt>
+                <dt className="text-fg-subtle">{t("trace.field.role")}</dt>
                 <dd className="min-w-0 break-words text-fg">
-                  {roleLabel ?? <span className="text-fg-subtle">{GENERIC_ROLE}</span>}
+                  {roleLabel ?? <span className="text-fg-subtle">{t("trace.genericRole")}</span>}
                 </dd>
-                <dt className="text-fg-subtle">模型</dt>
+                <dt className="text-fg-subtle">{t("trace.field.model")}</dt>
                 <dd className="min-w-0 break-all text-fg">
-                  {modelLabel ?? <span className="text-fg-subtle">{NOT_PROVIDED}</span>}
+                  {modelLabel ?? (
+                    <span className="text-fg-subtle">{t("trace.notProvided")}</span>
+                  )}
                 </dd>
                 {usage !== null ? (
                   <>
-                    <dt className="text-fg-subtle">输入</dt>
+                    <dt className="text-fg-subtle">{t("trace.field.input")}</dt>
                     <dd className="min-w-0 text-right font-mono text-fg">{thousands(usage.inputTokens)}</dd>
-                    <dt className="text-fg-subtle">输出</dt>
+                    <dt className="text-fg-subtle">{t("trace.field.output")}</dt>
                     <dd className="min-w-0 text-right font-mono text-fg">{thousands(usage.outputTokens)}</dd>
-                    <dt className="text-fg-subtle">缓存读取</dt>
+                    <dt className="text-fg-subtle">{t("trace.field.cacheRead")}</dt>
                     <dd className="min-w-0 text-right font-mono text-fg">{thousands(usage.cacheReadTokens)}</dd>
                   </>
                 ) : null}
@@ -301,7 +305,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
                 onClick={(event) => loadEarlier(event.currentTarget)}
                 className="self-center rounded border border-line px-2 py-1 text-xs text-fg-muted hover:border-line-strong hover:text-fg"
               >
-                载入更早 200 段
+                {t("trace.loadEarlier", { count: WINDOW_STEP })}
               </button>
             ) : null}
 
@@ -324,7 +328,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
                   <span className="absolute -left-[22px] top-1/2 flex -translate-y-1/2">
                     <SubagentStatusIcon state={tailState} size="sm" />
                   </span>
-                  <span className="text-xs text-fg-faint">等待新的执行进展…</span>
+                  <span className="text-xs text-fg-faint">{t("trace.waiting")}</span>
                 </li>
               ) : null}
             </ol>
@@ -337,7 +341,7 @@ export const TraceTimeline = forwardRef<TraceTimelineHandle, TraceTimelineProps>
             onClick={scroll.scrollToBottom}
             className="absolute bottom-2 right-3 rounded-full border border-line bg-raised px-3 py-1 text-xs text-fg-muted shadow hover:text-fg"
           >
-            回到最新 ↓
+            {t("trace.jumpToLatest")}
           </button>
         ) : null}
       </div>

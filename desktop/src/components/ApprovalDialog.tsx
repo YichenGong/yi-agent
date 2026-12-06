@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useI18n } from "../lib/i18n";
 import type { ApprovalRequest, Decision } from "../lib/protocol";
 
 export function ApprovalDialog({
@@ -8,6 +9,7 @@ export function ApprovalDialog({
   request: ApprovalRequest;
   onDecide: (d: Decision) => void;
 }) {
+  const { t } = useI18n();
   const { tool_name, tool_input, prefix_suggestion, kind } = request.params;
   const headingId = useId();
   // Focus starts on the safe action: a reflexive Enter/Space must not approve
@@ -61,20 +63,23 @@ export function ApprovalDialog({
         className="my-auto flex max-h-full w-full max-w-lg flex-col overflow-y-auto rounded-lg border border-line-strong bg-panel p-4 shadow-xl"
       >
         <h2 id={headingId} className="mb-2 shrink-0 text-sm font-semibold text-fg">
-          Approve tool call: <span className="font-mono">{tool_name}</span>
+          {t("approval.dialog.heading")}
+          <span className="font-mono">{tool_name}</span>
         </h2>
 
         <div className="mb-2 shrink-0 text-xs">
           {blacklisted !== null ? (
-            <span className="font-medium text-red-400">Blacklisted: {blacklisted}</span>
+            <span className="font-medium text-red-400">
+              {t("approval.dialog.blacklisted", { kind: blacklisted })}
+            </span>
           ) : (
-            <span className="text-fg-muted">Normal</span>
+            <span className="text-fg-muted">{t("approval.dialog.normal")}</span>
           )}
         </div>
 
         {prefix_suggestion !== null && (
           <div className="mb-2 shrink-0 break-all text-xs text-fg-muted">
-            Prefix:{" "}
+            {t("approval.dialog.prefix")}
             <code className="rounded bg-surface px-1 font-mono text-fg">
               {prefix_suggestion}
             </code>
@@ -93,7 +98,7 @@ export function ApprovalDialog({
             onClick={() => decide({ decision: "deny" })}
             className="rounded-md border border-line-strong px-3 py-1.5 text-sm text-fg hover:bg-raised disabled:opacity-50 max-md:w-full"
           >
-            Deny
+            {t("approval.dialog.deny")}
           </button>
           <button
             type="button"
@@ -101,7 +106,7 @@ export function ApprovalDialog({
             onClick={() => decide({ decision: "allow_once" })}
             className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 max-md:w-full"
           >
-            Allow once
+            {t("approval.dialog.allowOnce")}
           </button>
           <button
             type="button"
@@ -109,7 +114,7 @@ export function ApprovalDialog({
             onClick={() => decide({ decision: "always_allow_tool" })}
             className="rounded-md border border-line-strong px-3 py-1.5 text-sm text-fg hover:bg-raised disabled:opacity-50 max-md:w-full"
           >
-            Always allow tool
+            {t("approval.dialog.alwaysAllowTool")}
           </button>
           {prefix_suggestion !== null && (
             <button
@@ -120,7 +125,8 @@ export function ApprovalDialog({
               }
               className="rounded-md border border-line-strong px-3 py-1.5 text-sm break-all text-fg hover:bg-raised disabled:opacity-50 max-md:w-full"
             >
-              Always allow <span className="font-mono">{prefix_suggestion}</span>
+              {t("approval.dialog.alwaysAllowPrefix")}
+              <span className="font-mono">{prefix_suggestion}</span>
             </button>
           )}
         </div>

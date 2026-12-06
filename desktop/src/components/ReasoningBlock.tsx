@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useI18n } from "../lib/i18n";
 import { prefersReducedMotion } from "../lib/prefersReducedMotion";
 import {
   pickNextMarqueeCursor,
@@ -35,6 +36,7 @@ export function ReasoningBlock({
   redacted?: boolean;
   streaming?: boolean;
 }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
 
   const lines = useMemo(
@@ -139,7 +141,7 @@ export function ReasoningBlock({
               .join(" ")}
           />
         )}
-        <span className="shrink-0">思考</span>
+        <span className="shrink-0">{t("tool.reasoning.label")}</span>
         {showMarquee && (
           <>
             <span
@@ -184,7 +186,11 @@ export function ReasoningBlock({
       </button>
       {expanded && (
         <div className="mt-1 whitespace-pre-wrap">
-          {redacted ? "已加密的思考" : text !== "" ? text : "已推理（无明文）"}
+          {redacted
+            ? t("tool.reasoning.redacted")
+            : text !== ""
+              ? text
+              : t("tool.reasoning.empty")}
         </div>
       )}
     </div>

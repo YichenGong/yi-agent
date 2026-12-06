@@ -1,3 +1,4 @@
+import { useI18n } from "../lib/i18n";
 import { estimateCost, formatCost } from "../lib/pricing";
 import type { SubagentTotals, UsageTotals } from "../lib/protocol";
 
@@ -30,6 +31,7 @@ export function UsagePanel({
   isFallback: boolean;
   model: string | null;
 }) {
+  const { t } = useI18n();
   // 快照兜底（老服务端）时没有 subagent 数据可言：那种情况下 subagentTotals 恒为
   // 零，hasSubagents 自然为假，两处无需再特判。
   const sessionCost = model
@@ -59,7 +61,7 @@ export function UsagePanel({
       className="absolute right-4 bottom-full z-10 mb-1 w-64 rounded-md border border-line-strong bg-panel p-3 text-xs shadow-lg"
     >
       <div className="mb-2 font-semibold text-fg">
-        {isFallback ? "Usage (last call)" : "Usage (this session)"}
+        {isFallback ? t("usage.panel.titleLastCall") : t("usage.panel.titleSession")}
       </div>
       <dl className="grid grid-cols-2 gap-y-1 font-mono">
         {/*
@@ -67,39 +69,53 @@ export function UsagePanel({
          * 有 subagent 时给主会话加一行组标题，否则保持原样（不无谓改动）。
          */}
         {hasSubagents && (
-          <dt className="col-span-2 mt-1 text-fg">Session</dt>
+          <dt className="col-span-2 mt-1 text-fg">{t("usage.panel.groupSession")}</dt>
         )}
-        <dt className="text-fg-muted">Input</dt>
-        <dd className="text-right">{thousands(totals.input)} tokens</dd>
-        <dt className="text-fg-muted">Output</dt>
-        <dd className="text-right">{thousands(totals.output)} tokens</dd>
-        <dt className="text-fg-muted">Cache read</dt>
-        <dd className="text-right">{thousands(totals.cacheRead)} tokens</dd>
+        <dt className="text-fg-muted">{t("usage.row.input")}</dt>
+        <dd className="text-right">
+          {t("usage.row.tokens", { value: thousands(totals.input) })}
+        </dd>
+        <dt className="text-fg-muted">{t("usage.row.output")}</dt>
+        <dd className="text-right">
+          {t("usage.row.tokens", { value: thousands(totals.output) })}
+        </dd>
+        <dt className="text-fg-muted">{t("usage.row.cacheRead")}</dt>
+        <dd className="text-right">
+          {t("usage.row.tokens", { value: thousands(totals.cacheRead) })}
+        </dd>
         {/* cache write 累计后通常远小于 cache read，为零时不留空行。 */}
         {totals.cacheWrite > 0 && (
           <>
-            <dt className="text-fg-muted">Cache write</dt>
-            <dd className="text-right">{thousands(totals.cacheWrite)} tokens</dd>
+            <dt className="text-fg-muted">{t("usage.row.cacheWrite")}</dt>
+            <dd className="text-right">
+              {t("usage.row.tokens", { value: thousands(totals.cacheWrite) })}
+            </dd>
           </>
         )}
-        <dt className="text-fg-muted">Cost</dt>
+        <dt className="text-fg-muted">{t("usage.row.cost")}</dt>
         <dd className="text-right">{sessionCost}</dd>
         {hasSubagents && (
           <>
-            <dt className="col-span-2 mt-2 text-fg">Subagents</dt>
-            <dt className="text-fg-muted">Input</dt>
-            <dd className="text-right">{thousands(subagentTotals.input)} tokens</dd>
-            <dt className="text-fg-muted">Output</dt>
-            <dd className="text-right">{thousands(subagentTotals.output)} tokens</dd>
-            <dt className="text-fg-muted">Cache read</dt>
-            <dd className="text-right">{thousands(subagentTotals.cacheRead)} tokens</dd>
-            <dt className="text-fg-muted">Cost</dt>
+            <dt className="col-span-2 mt-2 text-fg">{t("usage.group.subagents")}</dt>
+            <dt className="text-fg-muted">{t("usage.row.input")}</dt>
+            <dd className="text-right">
+              {t("usage.row.tokens", { value: thousands(subagentTotals.input) })}
+            </dd>
+            <dt className="text-fg-muted">{t("usage.row.output")}</dt>
+            <dd className="text-right">
+              {t("usage.row.tokens", { value: thousands(subagentTotals.output) })}
+            </dd>
+            <dt className="text-fg-muted">{t("usage.row.cacheRead")}</dt>
+            <dd className="text-right">
+              {t("usage.row.tokens", { value: thousands(subagentTotals.cacheRead) })}
+            </dd>
+            <dt className="text-fg-muted">{t("usage.row.cost")}</dt>
             <dd className="text-right">{SUBAGENT_COST}</dd>
           </>
         )}
         {model && (
           <>
-            <dt className="text-fg-muted">Model</dt>
+            <dt className="text-fg-muted">{t("usage.row.model")}</dt>
             <dd className="truncate text-right" title={model}>
               {model}
             </dd>

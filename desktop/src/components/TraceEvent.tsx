@@ -23,6 +23,7 @@ import { memo, useId, useState } from "react";
 import type { ReactNode } from "react";
 
 import { MarkdownText } from "./MarkdownText";
+import { useI18n } from "../lib/i18n";
 import { summarizeTrace, type TraceBlock } from "../lib/subagentTraceModel";
 
 /** 在改动 DOM 前捕获锚点，再把改动跑完。 */
@@ -32,9 +33,6 @@ function run(change: () => void, onPreserve?: TracePreserve): void {
   if (onPreserve) onPreserve(change);
   else change();
 }
-
-const EMPTY_SUCCESS = "（无输出）";
-const EMPTY_ERROR = "（失败且无输出）";
 
 /**
  * 竖轨上的节点圆点。
@@ -56,13 +54,16 @@ function RailNode({ tone, label }: { tone: string; label: string }) {
 
 /** 一条工具调用的名字与参数摘要，分层显示。 */
 function ToolCall({ block }: { block: TraceBlock }) {
+  const { t } = useI18n();
   return (
     <div
       data-trace-card=""
       className="rounded bg-panel/60 px-2.5 py-1.5"
     >
       <div className="flex min-w-0 items-center gap-2">
-        <span className="min-w-0 truncate font-mono text-xs text-fg">{block.name ?? "工具"}</span>
+        <span className="min-w-0 truncate font-mono text-xs text-fg">
+          {block.name ?? t("trace.event.toolFallback")}
+        </span>
       </div>
       {block.text.length > 0 ? (
         <div className="mt-1 whitespace-pre-wrap break-words text-xs text-fg-muted">{block.text}</div>
@@ -79,13 +80,16 @@ function ToolResult({
   block: TraceBlock;
   onPreserve?: TracePreserve;
 }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const summary = summarizeTrace(block.text);
   const bodyId = useId();
 
   // 空内容不是「没什么可显示」，而是一个需要说清楚的事实：成功还是失败。
   const empty = block.text.length === 0;
-  const emptyText = block.isError ? EMPTY_ERROR : EMPTY_SUCCESS;
+  const emptyText = block.isError
+    ? t("trace.event.emptyError")
+    : t("trace.event.emptySuccess");
 
   return (
     <div
@@ -96,7 +100,7 @@ function ToolResult({
       }`}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="text-xs text-fg-muted">结果摘要</span>
+        <span className="text-xs text-fg-muted">{t("trace.event.resultSummary")}</span>
         {block.name !== null ? (
           <span className="min-w-0 truncate font-mono text-xs text-fg-subtle">{block.name}</span>
         ) : null}
@@ -108,7 +112,7 @@ function ToolResult({
             onClick={() => run(() => setExpanded((value) => !value), onPreserve)}
             className="ml-auto shrink-0 rounded px-1 text-xs text-trace-info hover:underline"
           >
-            {expanded ? "收起结果摘要" : "展开结果摘要"}
+            {expanded ? t("trace.event.collapseResult") : t("trace.event.expandResult")}
           </button>
         ) : null}
       </div>
@@ -121,9 +125,7 @@ function ToolResult({
             <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-fg">
               {block.text}
             </pre>
-            <p className="mt-1 text-[11px] text-fg-faint">
-              这是服务端提供的摘要，不是完整输出。
-            </p>
+            <p className="mt-1 text-[11px] text-fg-faint">{t("trace.event.summaryNote")}</p>
           </>
         ) : (
           <p className="whitespace-pre-wrap break-words text-xs text-fg-muted">{summary.preview}</p>
@@ -140,6 +142,7 @@ function StateNote({ block }: { block: TraceBlock }) {
 
 /** 无法解析的事件：原文保留，可展开，绝不执行其中的 HTML。 */
 function RawPayload({ block, onPreserve }: { block: TraceBlock; onPreserve?: TracePreserve }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const bodyId = useId();
   const payload = block.rawPayload ?? block.text;
@@ -147,7 +150,7 @@ function RawPayload({ block, onPreserve }: { block: TraceBlock; onPreserve?: Tra
   return (
     <div className="rounded border border-line-strong border-dashed px-2.5 py-1.5">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="text-xs text-fg-muted">无法解析的事件</span>
+        <span className="text-xs text-fg-muted">{t("trace.event.raw")}</span>
         <span className="min-w-0 truncate font-mono text-xs text-fg-faint">{block.sourceKind}</span>
         <button
           type="button"
@@ -156,7 +159,7 @@ function RawPayload({ block, onPreserve }: { block: TraceBlock; onPreserve?: Tra
           onClick={() => run(() => setExpanded((value) => !value), onPreserve)}
           className="ml-auto shrink-0 rounded px-1 text-xs text-trace-info hover:underline"
         >
-          {expanded ? "收起原始载荷" : "查看原始载荷"}
+          {expanded ? t("trace.event.collapseRaw") : t("trace.event.viewRaw")}
         </button>
       </div>
       {expanded ? (

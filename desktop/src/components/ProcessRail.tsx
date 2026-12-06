@@ -23,6 +23,7 @@ import {
   requestsIdleSleepPrevention,
 } from "../lib/processes";
 import { ProcessStatusIcon } from "./ProcessStatusIcon";
+import { useI18n } from "../lib/i18n";
 
 /**
  * 这一行的副行该说什么（spec §5.2）。
@@ -31,13 +32,14 @@ import { ProcessStatusIcon } from "./ProcessStatusIcon";
  * 再复述命令没有信息量：用户要判断的是「它成功了吗」，不是「它原本跑什么」。
  */
 function Subline({ info }: { info: ProcessInfo }) {
+  const { t } = useI18n();
   const state = info.status.state;
 
   if (state === "starting") {
     // 命令拉起之前，光给命令看不出它在等什么；「启动中」是这一行唯一的新信息。
     return (
       <>
-        <span className="text-fg-subtle">启动中 · </span>
+        <span className="text-fg-subtle">{t("process.rail.startingPrefix")}</span>
         <span className="font-mono text-fg-subtle">{info.command}</span>
       </>
     );
@@ -52,7 +54,7 @@ function Subline({ info }: { info: ProcessInfo }) {
     // 只读 `exit_code` 会让「旧 sidecar 只回 status.code」的行丢掉退出码。
     const code = info.exit_code ?? info.status.code ?? null;
     const abnormal = code !== null && code !== 0;
-    const suffix = code !== null ? ` · 退出码 ${code}` : "";
+    const suffix = code !== null ? t("process.exitCodeSuffix", { code }) : "";
     return (
       <span className={abnormal ? "text-trace-danger" : "text-fg-subtle"}>
         {`${processPresentation(info.status, info.exit_code).label}${suffix}`}
@@ -62,12 +64,17 @@ function Subline({ info }: { info: ProcessInfo }) {
 
   if (state === "failed_to_start") {
     const reason = info.status.reason;
-    const suffix = reason !== undefined && reason.length > 0 ? ` · ${reason}` : "";
-    return <span className="text-trace-danger">{`启动失败${suffix}`}</span>;
+    const suffix = reason !== undefined && reason.length > 0 ? t("process.reasonSuffix", { reason }) : "";
+    return (
+      <span className="text-trace-danger">
+        {t("common.process.failedToStart")}
+        {suffix}
+      </span>
+    );
   }
 
   if (state === "killed") {
-    return <span className="text-fg-subtle">已终止</span>;
+    return <span className="text-fg-subtle">{t("common.process.killed")}</span>;
   }
 
   // 后端将来加状态时不至于显示空白：原样回显，不猜语义。
@@ -84,13 +91,14 @@ function ProcessRow({
   selected: boolean;
   onOpen: (processId: string) => void;
 }) {
+  const { t } = useI18n();
   const presentation = processPresentation(info.status, info.exit_code);
   const name = processDisplayName(info);
   // 正常收尾（含用户主动终止）弱化标题色：它们不再是需要盯着的活物。
   const quiet = presentation.tone === "neutral";
   // 防休眠只在活跃态有意义：进程已经结束，角标只是噪音。
   const showSleepGuard = presentation.active && requestsIdleSleepPrevention(info);
-  const pidPart = info.pid !== null ? `，pid ${info.pid}` : "";
+  const pidPart = info.pid !== null ? t("process.pidSuffix", { pid: info.pid }) : "";
 
   return (
     <li className="min-w-0">
@@ -99,7 +107,11 @@ function ProcessRow({
         onClick={() => onOpen(info.process_id)}
         aria-current={selected ? "true" : undefined}
         // 名称、状态词与 pid 恒在无障碍名里：屏幕外也要能分辨「哪一个、什么状态」。
-        aria-label={`查看进程 ${name}（${presentation.label}${pidPart}）`}
+        aria-label={t("process.rail.rowAria", {
+          name,
+          state: presentation.label,
+          pid: pidPart,
+        })}
         className={`group flex w-full min-w-0 items-start gap-2 border-l-2 py-1.5 pl-3 pr-2 text-left transition-colors hover:bg-panel focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-fg-subtle ${
           selected ? "border-fg bg-raised" : "border-transparent"
         }`}
@@ -119,7 +131,9 @@ function ProcessRow({
           {showSleepGuard && (
             // 蓝本是一条注释而不是权重大于标题的标签：它说明「这台机器暂时不会睡」，
             // 而不是让用户立刻处理的事。
-            <span className="rounded bg-raised px-1 text-[10px] text-fg-subtle">防休眠</span>
+            <span className="rounded bg-raised px-1 text-[10px] text-fg-subtle">
+              {t("process.sleepGuard")}
+            </span>
           )}
           <span className="font-mono text-[11px] tabular-nums text-fg-subtle">
             {formatElapsed(info.elapsed_sec)}
@@ -139,6 +153,7 @@ function ProcessRow({
 
 /** 空态：一条进程都没有时，说明这里会长出什么。 */
 function EmptyState() {
+  const { t } = useI18n();
   return (
     <div className="flex flex-col items-center justify-center gap-1.5 px-6 py-10 text-center">
       <svg
@@ -157,10 +172,8 @@ function EmptyState() {
         <path d="M4.2 6.4 6 8.2 4.2 10" />
         <path d="M7.8 10.2h3.2" />
       </svg>
-      <p className="text-sm text-fg-subtle">暂无后台进程</p>
-      <p className="text-xs text-fg-faint">
-        启动长期运行的服务或后台命令后，状态与实时日志会显示在这里
-      </p>
+      <p className="text-sm text-fg-subtle">{t("process.rail.empty")}</p>
+      <p className="text-xs text-fg-faint">{t("process.rail.emptyHint")}</p>
     </div>
   );
 }
@@ -184,6 +197,7 @@ export function ProcessRail({
   /** 嵌入右栏时不再自带外框（容器已提供）。 */
   embedded?: boolean;
 }) {
+  const { t } = useI18n();
   const [filter, setFilter] = useState<"all" | "active">("all");
 
   const { active, finished } = partitionProcesses(processes);
@@ -213,7 +227,7 @@ export function ProcessRail({
               onClick={() => setFilter("all")}
               className={filterClass("all")}
             >
-              {`全部 ${processes.length}`}
+              {t("process.rail.filterAll", { count: processes.length })}
             </button>
             {active.length > 0 && (
               <button
@@ -222,7 +236,7 @@ export function ProcessRail({
                 onClick={() => setFilter("active")}
                 className={filterClass("active")}
               >
-                {`运行中 ${active.length}`}
+                {t("process.rail.filterActive", { count: active.length })}
               </button>
             )}
           </div>
@@ -252,11 +266,13 @@ export function ProcessRail({
 
   return (
     <aside
-      aria-label="后台进程"
+      aria-label={t("process.rail.asideAria")}
       className="flex w-72 min-w-0 shrink-0 flex-col border-l border-line bg-raised"
     >
       <div className="flex items-center justify-between gap-2 px-3 py-2">
-        <h2 className="truncate text-xs font-medium tracking-wide text-fg-muted">后台进程</h2>
+        <h2 className="truncate text-xs font-medium tracking-wide text-fg-muted">
+          {t("process.rail.heading")}
+        </h2>
       </div>
       {list}
     </aside>
