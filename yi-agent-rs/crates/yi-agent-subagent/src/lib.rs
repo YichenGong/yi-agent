@@ -499,11 +499,21 @@ impl DaemonAgentWorkerFactory {
         // `writable_roots`（含 git 内部目录）是 shell 沙箱专属，**不得**混进
         // FS 根集——否则 FS 工具能写 git 内部目录。`fs_roots` 里只有该 worker
         // 自己的 worktree 与继承来的关联根。
-        yi_agent_tools::register_builtin_tools_with_sandbox(
+        //
+        // 子代理 shell 必须带上 `YI_AGENT_SUBAGENT=1`：即使继承了父会话历史里的
+        // 看板卡片指令，卡片级 CLI（`yi-agent kanban state`）也能据此硬拦截子代理
+        // 越权修改整张卡的状态。
+        let controller = yi_agent_tools::SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            sandbox,
+            false,
+        );
+        yi_agent_tools::register_builtin_tools_with_controller_and_env(
             &mut tools,
             fs_roots,
-            sandbox,
+            controller,
             writable_roots,
+            vec![("YI_AGENT_SUBAGENT".to_string(), "1".to_string())],
         );
         tools
     }
@@ -6376,6 +6386,38 @@ mod sandbox_inheritance_tests {
             Vec::new(),
         );
         assert_eq!(tools.get("bash").unwrap().sandbox_mode(), Some("read-only"));
+    }
+
+    /// 子代理的 `bash` 必须向子进程注入 `YI_AGENT_SUBAGENT=1`，以便卡片级
+    /// 命令（如 `yi-agent kanban state`）硬拦截来自子代理的调用。
+    #[tokio::test]
+    async fn subagent_bash_injects_subagent_env_marker() {
+        use yi_agent_tools::SandboxMode;
+
+        let factory = factory_with_sandbox(SandboxMode::DangerFullAccess);
+        let workspace = workspace();
+        let tools =
+            factory.worker_tool_registry(&workspace, ChildWriteMode::Coding, None, Vec::new());
+        let bash = tools.get("bash").expect("bash tool registered");
+        let result = bash
+            .call(serde_json::json!({
+                "command": "echo \"marker=${YI_AGENT_SUBAGENT:-unset}\""
+            }))
+            .await;
+        assert!(!result.is_error, "bash failed: {:?}", result.content);
+        let text = result
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                yi_agent_core::ContentBlock::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("marker=1"),
+            "subagent bash must inject YI_AGENT_SUBAGENT=1, got: {text}"
+        );
     }
 
     #[test]

@@ -973,6 +973,13 @@ fn command_list(state_dir: &std::path::Path, all: bool) -> Result<String, String
     Ok(lines.join("\n"))
 }
 
+/// 子代理 shell 的身份标记，由 `yi-agent-subagent` 装配 worker 工具时注入。
+///
+/// 子代理会默认继承父会话（看板主会话）的历史，从而看到「结束前必须把卡片设为
+/// `awaiting_merge`」和带 `--state-dir` 的兜底命令。只要这个变量非空，
+/// `kanban state` 就必须硬拒绝——子代理只负责自己的子任务，无权改整张卡的状态。
+const SUBAGENT_ENV: &str = "YI_AGENT_SUBAGENT";
+
 /// `state`：模型声明一张卡的状态。
 ///
 /// `--self` 时卡号取自 `SUPERPOWERS_KANBAN_CARD`（宿主在驱动会话的 shell 里注入）。
@@ -982,6 +989,12 @@ fn command_state(
     state: &str,
     detail: Option<&str>,
 ) -> Result<String, String> {
+    if std::env::var(SUBAGENT_ENV).is_ok_and(|value| !value.trim().is_empty()) {
+        return Err(
+            "refused: subagents cannot change kanban card state (only the main session owns card state; report your subtask result to your parent instead)"
+                .to_string(),
+        );
+    }
     let card_id = match card_id {
         Some(id) => id.to_string(),
         None => std::env::var("SUPERPOWERS_KANBAN_CARD").map_err(|_| {
@@ -3433,6 +3446,7 @@ mod tests {
         .unwrap();
 
         // 受管上下文不参与这条路径：显式确认进程里没有半套 binding 干扰。
+        let _subagent = EnvVarGuard::unset("YI_AGENT_SUBAGENT");
         let _home = EnvVarGuard::unset("YI_AGENT_HOME");
         let _host = EnvVarGuard::unset("YI_AGENT_PLUGIN_INSTANCE");
         let _binding = EnvVarGuard::unset("YI_AGENT_PLUGIN_BINDING");
@@ -3469,6 +3483,50 @@ mod tests {
                 .unwrap()
                 .state,
             yi_agent_kanban_core::card::CardState::AwaitingMerge
+        );
+    }
+
+    /// 子代理的 shell 带有 `YI_AGENT_SUBAGENT=1`，无论是 `--self` 还是显式
+    /// `<card_id> --state-dir` 都必须被 `command_state` 硬拒绝，且绝不改写
+    /// 看板上的卡片状态。
+    #[test]
+    fn state_rejects_subagent_even_with_explicit_card_id_and_state_dir() {
+        let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let main_state_dir = dir.path().join("repo/.yi-agent/superpowers-kanban");
+        std::fs::create_dir_all(&main_state_dir).unwrap();
+
+        crate::persist::with_board(&main_state_dir, |board| {
+            let id = yi_agent_kanban_core::card::CardId::new("card-1");
+            board.enqueue(
+                id.clone(),
+                PathBuf::from("spec.md"),
+                PathBuf::from("plan.md"),
+                chrono::Local::now(),
+            );
+            board
+                .transition(&id, yi_agent_kanban_core::card::CardState::Running)
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+
+        let _subagent = EnvVarGuard::set("YI_AGENT_SUBAGENT", "1");
+        let err = command_state(&main_state_dir, Some("card-1"), "awaiting_merge", None)
+            .expect_err("subagent must not be allowed to change card state");
+        assert!(
+            err.contains("subagent") && err.contains("main session"),
+            "error should explain subagent restriction, got: {err}"
+        );
+
+        let board = crate::persist::load_board(&main_state_dir.join("board.json"));
+        assert_eq!(
+            board
+                .get(&yi_agent_kanban_core::card::CardId::new("card-1"))
+                .unwrap()
+                .state,
+            yi_agent_kanban_core::card::CardState::Running,
+            "card state must remain Running after rejected subagent call"
         );
     }
 }
