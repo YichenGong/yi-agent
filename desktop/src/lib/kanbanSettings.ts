@@ -131,9 +131,14 @@ export function renderDays(flags: readonly boolean[]): string {
   return parts.join(",");
 }
 
-/** `0..=65535` 的整数才算合法并发数。 */
-function isTaskLimit(value: number): boolean {
-  return Number.isInteger(value) && value >= 0 && value <= MAX_TASKS_LIMIT;
+/** `0..=65535` 的整数才算合法并发数；接受 `unknown` 便于直接窄化原始载荷。 */
+function isTaskLimit(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= MAX_TASKS_LIMIT
+  );
 }
 
 /**
@@ -177,16 +182,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function parseWindow(raw: unknown): KanbanConcurrencyWindow | null {
   if (!isRecord(raw)) return null;
   const days = typeof raw.days === "string" ? raw.days : "";
-  const start = typeof raw.start === "string" ? raw.start : "00:00";
-  const end = typeof raw.end === "string" ? raw.end : "24:00";
   const allDay = raw.all_day === true;
+  let start = typeof raw.start === "string" ? raw.start : "00:00";
+  let end = typeof raw.end === "string" ? raw.end : "24:00";
   const maxTasks =
     typeof raw.max_tasks === "number" && isTaskLimit(raw.max_tasks)
       ? raw.max_tasks
       : 0;
-  // 空星期或格式非法的时间整行丢弃：留给界面展示一个坏行，用户既改不动也存不回。
+  // 空星期整行丢弃：留给界面展示一个坏行，用户既改不动也存不回。
   if (days.trim() === "") return null;
-  if (!START_TIME_RE.test(start) || !END_TIME_RE.test(end)) return null;
+  if (allDay) {
+    // 后端把 `all_day` 的 `NaiveTime::MIN` 渲染成 "24:00"，与开始时间正则天然冲突。
+    // 全天窗口不依赖具体时刻，这里只做安全归一，绝不因此丢行（否则一次保存就会
+    // 把这些窗口从配置里抹掉）。
+    if (!START_TIME_RE.test(start)) start = "00:00";
+    if (!END_TIME_RE.test(end)) end = "24:00";
+  } else if (!START_TIME_RE.test(start) || !END_TIME_RE.test(end)) {
+    // 非全天窗口的时间格式非法才整行丢弃。
+    return null;
+  }
   return { days, start, end, all_day: allDay, max_tasks: maxTasks };
 }
 
@@ -204,8 +218,8 @@ export function parseKanbanSettings(raw: unknown): KanbanConcurrencySettings {
         .filter((window): window is KanbanConcurrencyWindow => window !== null)
     : [];
   return {
-    default_max_tasks: isTaskLimit(record.default_max_tasks as number)
-      ? (record.default_max_tasks as number)
+    default_max_tasks: isTaskLimit(record.default_max_tasks)
+      ? record.default_max_tasks
       : 3,
     windows,
     effective_limit:

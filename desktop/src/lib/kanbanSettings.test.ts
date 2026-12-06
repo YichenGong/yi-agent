@@ -96,3 +96,38 @@ describe("parseKanbanSettings & RPC wrappers", () => {
     });
   });
 });
+
+describe("parseKanbanSettings all-day windows", () => {
+  it("keeps an all_day window serialized with 24:00 boundaries", () => {
+    const parsed = parseKanbanSettings({
+      default_max_tasks: 10,
+      windows: [
+        { days: "Sat,Sun", start: "24:00", end: "24:00", all_day: true, max_tasks: 10 },
+      ],
+    });
+    expect(parsed.windows).toEqual([
+      { days: "Sat,Sun", start: "00:00", end: "24:00", all_day: true, max_tasks: 10 },
+    ]);
+  });
+
+  it("keeps an all_day window with empty times by normalizing them", () => {
+    const parsed = parseKanbanSettings({
+      windows: [{ days: "Mon-Fri", start: "", end: "", all_day: true, max_tasks: 5 }],
+    });
+    expect(parsed.windows).toEqual([
+      { days: "Mon-Fri", start: "00:00", end: "24:00", all_day: true, max_tasks: 5 },
+    ]);
+  });
+
+  it("still drops a non-all-day window with invalid times", () => {
+    const parsed = parseKanbanSettings({
+      windows: [
+        { days: "Mon", start: "25:00", end: "09:00", all_day: false, max_tasks: 2 },
+        { days: "Tue", start: "00:00", end: "09:00", all_day: false, max_tasks: 2 },
+      ],
+    });
+    expect(parsed.windows).toEqual([
+      { days: "Tue", start: "00:00", end: "09:00", all_day: false, max_tasks: 2 },
+    ]);
+  });
+});
