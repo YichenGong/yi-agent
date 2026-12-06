@@ -713,6 +713,16 @@ pub enum Notification {
     ///
     /// 不再携带 `base`：基准现在由**帧**承载（`thread/view/read` 读回），
     /// 前端不必自己解析基准。
+    /// 界面语言偏好已变（`auto` / `zh-CN` / `en`）。
+    ///
+    /// **全局**帧：语言是宿主级偏好，对所有会话生效，与任何 thread 上下文无关。
+    ///
+    /// 为什么独立成一条而不是挤进 `ui/settings/updated`：后者只由主题 watcher
+    /// 泵出，语义是「主题变了」；语言只经 `ui/settings/write` 变更、没有 watcher。
+    /// 塞进去会让该通知时而带 `language` 时而不带，语义含混（与 `TagNamesUpdated`
+    /// 同理）。
+    #[serde(rename = "ui/language/updated")]
+    LanguageUpdated { language: String },
     #[serde(rename = "ui/gitDiff/focus", rename_all = "camelCase")]
     UiGitDiffFocus {
         thread_id: Option<String>,
@@ -765,6 +775,7 @@ impl Notification {
             | Notification::UiSettingsUpdated { .. }
             | Notification::SettingsChanged { .. }
             | Notification::TagNamesUpdated { .. }
+            | Notification::LanguageUpdated { .. }
             | Notification::ModelCapabilitiesChanged { .. }
             | Notification::GroupsChanged { .. }
             | Notification::ListChanged {}
@@ -810,6 +821,7 @@ impl Notification {
             Notification::UiSettingsUpdated { .. }
             | Notification::SettingsChanged { .. }
             | Notification::TagNamesUpdated { .. }
+            | Notification::LanguageUpdated { .. }
             | Notification::ModelCapabilitiesChanged { .. }
             | Notification::Error { .. }
             | Notification::ToolCallApprovalResolved { .. } => Delivery::Global,
@@ -1885,6 +1897,19 @@ mod tests {
         let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
         assert_eq!(v["method"], "ui/tagNames/updated");
         assert_eq!(v["params"]["tag_names"]["red"], "紧急");
+        assert_eq!(n.delivery(), Delivery::Global);
+        assert_eq!(n.thread_key(), None);
+    }
+
+    /// 界面语言变更通知：**全局**帧，不属于任何 thread。
+    #[test]
+    fn language_updated_notification_is_global() {
+        let n = Notification::LanguageUpdated {
+            language: "en".to_string(),
+        };
+        let v: Value = serde_json::to_value(NotificationEnvelope::new(&n)).unwrap();
+        assert_eq!(v["method"], "ui/language/updated");
+        assert_eq!(v["params"]["language"], "en");
         assert_eq!(n.delivery(), Delivery::Global);
         assert_eq!(n.thread_key(), None);
     }

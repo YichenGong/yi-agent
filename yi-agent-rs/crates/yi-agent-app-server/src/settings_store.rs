@@ -132,6 +132,98 @@ pub fn save_relay_url(workdir: &Path, url: Option<&str>) -> std::io::Result<()> 
     read_write_key(workdir, RELAY_URL_KEY, value)
 }
 
+/// `preferences.json` 里界面语言的键名。
+pub const LANGUAGE_KEY: &str = "language";
+
+/// 界面语言。默认跟随系统（`auto`）。
+///
+/// 与 [`Theme`] 完全同构：三态**偏好**（`auto` 是合法值）落盘，二态**显示语言**
+/// （`zh-CN` / `en`）由前端 [`resolveLanguage`] 解析后写到 `<html lang>`。后端
+/// 不认识系统语言，也不该假装认识——`auto` 的解析属于展示层。
+///
+/// 线上与磁盘上的取值是 `"auto"` / `"zh-CN"` / `"en"`（注意 `zh-CN` 是大小写敏感的
+/// 规范写法）。这是给前端 `Language` 类型直接消费的字符串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "en")]
+    En,
+}
+
+impl Language {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Language::Auto => "auto",
+            Language::ZhCn => "zh-CN",
+            Language::En => "en",
+        }
+    }
+
+    /// 严格解析：大小写与空白不敏感，**未知值返回 `None`**。
+    ///
+    /// 与 [`FontScale::parse`] 同一口径：`ui/settings/write` 用它拒绝非法值，
+    /// 不把写错的取值静默折成 `auto`——折错会让「我的设置没生效」无从诊断。
+    pub fn parse_strict(s: &str) -> Option<Language> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Language::Auto),
+            "zh-cn" => Some(Language::ZhCn),
+            "en" => Some(Language::En),
+            _ => None,
+        }
+    }
+
+    /// 宽松解析：未知值回退 [`Language::Auto`]，用于磁盘读取容错。
+    pub fn parse_lenient(s: &str) -> Language {
+        Self::parse_strict(s).unwrap_or(Language::Auto)
+    }
+}
+
+/// 读界面语言。缺文件 / 不可读 / 损坏 / 缺键 / 未知取值一律回退 `Auto`——
+/// 坏偏好绝不阻断启动（与 [`load`] 同一策略）。
+pub fn load_language(workdir: &Path) -> Language {
+    let path = preferences_path(workdir);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Language::Auto,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                path = %path.display(),
+                "could not read the language preference; using the default"
+            );
+            return Language::Auto;
+        }
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(value) => value
+            .get(LANGUAGE_KEY)
+            .and_then(|v| v.as_str())
+            .map(Language::parse_lenient)
+            .unwrap_or(Language::Auto),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                path = %path.display(),
+                "invalid language preference; using the default"
+            );
+            Language::Auto
+        }
+    }
+}
+
+/// 写界面语言：读-改-写，保留无关的顶层键，最后原子替换（与 [`save`] 同一约定）。
+pub fn save_language(workdir: &Path, language: Language) -> std::io::Result<()> {
+    set_object_value(
+        workdir,
+        LANGUAGE_KEY,
+        serde_json::Value::String(language.as_str().to_string()),
+    )
+}
+
 /// 灵动岛开关的偏好键。写入 `<workdir>/.yi-agent/preferences.json`，
 /// 桌面壳（`desktop/src-tauri/src/bridge.rs`）启动时也直接读这个键。
 pub const DYNAMIC_ISLAND_KEY: &str = "dynamic_island_enabled";
@@ -1091,5 +1183,57 @@ mod font_scale_tests {
         assert_eq!(parse_lead_max_auto_exchanges(&serde_json::json!(-1)), None);
         assert_eq!(parse_lead_max_auto_exchanges(&serde_json::json!(6.5)), None);
         assert_eq!(parse_lead_max_auto_exchanges(&serde_json::json!("6")), None);
+    }
+}
+
+/// 界面语言的读写测试。
+///
+/// `language` 与 `theme` 同处一个 `preferences.json`，故同样断言写不覆盖无关
+/// 键；坏值（坏 JSON、未知取值、非字符串、顶层不是对象）一律回落 `Auto`——
+/// 坏偏好绝不阻断启动，与主题同一策略。
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_defaults_to_auto() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(load_language(dir.path()), Language::Auto);
+    }
+
+    #[test]
+    fn save_then_load_round_trips_and_preserves_other_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        save(dir.path(), Theme::Light).unwrap();
+        for lang in [Language::ZhCn, Language::En, Language::Auto] {
+            save_language(dir.path(), lang).unwrap();
+            assert_eq!(load_language(dir.path()), lang);
+        }
+        assert_eq!(load(dir.path()), Theme::Light);
+    }
+
+    #[test]
+    fn parse_strict_accepts_canonical_values_case_insensitively_and_rejects_others() {
+        assert_eq!(Language::parse_strict("auto"), Some(Language::Auto));
+        assert_eq!(Language::parse_strict("  ZH-CN "), Some(Language::ZhCn));
+        assert_eq!(Language::parse_strict("en"), Some(Language::En));
+        assert_eq!(Language::parse_strict("EN"), Some(Language::En));
+        assert_eq!(Language::parse_strict("fr"), None);
+        assert_eq!(Language::parse_strict(""), None);
+    }
+
+    #[test]
+    fn broken_file_falls_back_to_auto() {
+        for body in [
+            "not json",
+            r#"{"language":"fr"}"#,
+            r#"{"language":5}"#,
+            "[]",
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
+            std::fs::write(preferences_path(dir.path()), body).unwrap();
+            assert_eq!(load_language(dir.path()), Language::Auto, "body: {body}");
+        }
     }
 }
