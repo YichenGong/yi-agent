@@ -14,7 +14,7 @@
 - **Dual-theme semantic tokens only:** No literal `*-neutral-*` Tailwind classes in components (`themeTokens.test.ts`). Both dark (default) and light themes must pass `themeContrast.test.ts` (text >= 4.5:1 on all backgrounds, focus rings >= 3:1, `--line-strong` on `--surface` < 3:1, highlight-light comment/keyword >= 4.5:1).
 - **Mobile compatibility:** Preserve `[data-mobile="true"] .app-titlebar { display: none }`, `.app-main { padding-top: 48px }`, and all `mobileLayout.test.ts` invariants.
 - **No emoji** in any UI copy, comments, or commit messages.
-- **Worktree only:** All work happens in `.worktrees/home-page-redesign` on branch `feat/home-page-redesign`.
+- **Worktree isolation:** Run inside the current worktree/branch (kanban worker worktree or feature worktree); do not modify `main` directly.
 
 ---
 
@@ -46,7 +46,7 @@ const BACKGROUNDS = ["--surface", "--panel", "--panel-top", "--raised"];
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/lib/themeTokens.test.ts src/themeContrast.test.ts`
+Run: `cd desktop && npx vitest run src/lib/themeTokens.test.ts src/themeContrast.test.ts`
 Expected: FAIL — missing `--color-panel-top` and `--panel-top`.
 
 - [ ] **Step 3: Update `desktop/src/index.css` semantic tokens**
@@ -88,13 +88,13 @@ Update `@theme inline`:
 
 - [ ] **Step 4: Run token & contrast tests to verify pass**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/lib/themeTokens.test.ts src/themeContrast.test.ts`
+Run: `cd desktop && npx vitest run src/lib/themeTokens.test.ts src/themeContrast.test.ts`
 Expected: PASS (0 failures).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd .worktrees/home-page-redesign && git add desktop/src/index.css desktop/src/lib/themeTokens.test.ts desktop/src/themeContrast.test.ts && git commit -m "feat(desktop): update dual-theme cool-gray semantic tokens"
+git add desktop/src/index.css desktop/src/lib/themeTokens.test.ts desktop/src/themeContrast.test.ts && git commit -m "feat(desktop): update dual-theme cool-gray semantic tokens"
 ```
 
 ---
@@ -150,7 +150,7 @@ describe("HomeHero", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/components/HomeHero.test.tsx`
+Run: `cd desktop && npx vitest run src/components/HomeHero.test.tsx`
 Expected: FAIL — `HomeHero` module does not exist.
 
 - [ ] **Step 3: Add i18n keys and create `HomeHero.tsx`**
@@ -183,13 +183,13 @@ export function HomeHero() {
 
 - [ ] **Step 4: Run `HomeHero` and `i18nCoverage` tests**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/components/HomeHero.test.tsx src/lib/i18n/i18nCoverage.test.ts`
+Run: `cd desktop && npx vitest run src/components/HomeHero.test.tsx src/lib/i18n/i18nCoverage.test.ts`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd .worktrees/home-page-redesign && git add desktop/src/lib/i18n/messages/zh/shell.ts desktop/src/lib/i18n/messages/en/shell.ts desktop/src/components/HomeHero.tsx desktop/src/components/HomeHero.test.tsx && git commit -m "feat(desktop): add HomeHero component and home.headline i18n copy"
+git add desktop/src/lib/i18n/messages/zh/shell.ts desktop/src/lib/i18n/messages/en/shell.ts desktop/src/components/HomeHero.tsx desktop/src/components/HomeHero.test.tsx && git commit -m "feat(desktop): add HomeHero component and home.headline i18n copy"
 ```
 
 ---
@@ -242,7 +242,7 @@ Add a test verifying `variant="home"` vs default `"chat"`:
 
 - [ ] **Step 2: Run `MessageInput.test.tsx` to verify failure**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/components/MessageInput.test.tsx`
+Run: `cd desktop && npx vitest run src/components/MessageInput.test.tsx`
 Expected: FAIL — `rounded-2xl` and `data-composer-variant` not yet implemented.
 
 - [ ] **Step 3: Implement `variant` styling in `MessageInput.tsx`**
@@ -290,13 +290,13 @@ Keep all button roles, labels, disabled logic, IME guards, slash popup, and atta
 
 - [ ] **Step 4: Run `MessageInput.test.tsx`**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/components/MessageInput.test.tsx`
+Run: `cd desktop && npx vitest run src/components/MessageInput.test.tsx`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd .worktrees/home-page-redesign && git add desktop/src/components/MessageInput.tsx desktop/src/components/MessageInput.test.tsx && git commit -m "feat(desktop): add home variant and rounded card styling to MessageInput"
+git add desktop/src/components/MessageInput.tsx desktop/src/components/MessageInput.test.tsx && git commit -m "feat(desktop): add home variant and rounded card styling to MessageInput"
 ```
 
 ---
@@ -337,7 +337,7 @@ Add a test checking the top header section, drag region, `Yi-Agent` brand, and c
 
 - [ ] **Step 2: Run `ThreadSidebar.test.tsx` to verify failure**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/components/ThreadSidebar.test.tsx`
+Run: `cd desktop && npx vitest run src/components/ThreadSidebar.test.tsx`
 Expected: FAIL — `[data-sidebar-top]` not found.
 
 - [ ] **Step 3: Implement full-bleed sidebar top header in `ThreadSidebar.tsx`**
@@ -392,13 +392,13 @@ Keep search bar, pinned list, workspace groups, linked children, selection bar, 
 
 - [ ] **Step 4: Run `ThreadSidebar.test.tsx`**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/components/ThreadSidebar.test.tsx`
+Run: `cd desktop && npx vitest run src/components/ThreadSidebar.test.tsx`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd .worktrees/home-page-redesign && git add desktop/src/components/ThreadSidebar.tsx desktop/src/components/ThreadSidebar.test.tsx && git commit -m "feat(desktop): add full-bleed top brand header to ThreadSidebar"
+git add desktop/src/components/ThreadSidebar.tsx desktop/src/components/ThreadSidebar.test.tsx && git commit -m "feat(desktop): add full-bleed top brand header to ThreadSidebar"
 ```
 
 ---
@@ -429,7 +429,7 @@ Add tests in `desktop/src/App.test.tsx`:
 
 - [ ] **Step 2: Run the new `App.test.tsx` cases to verify failure**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npx vitest run src/App.test.tsx -t "home-page redesign"`
+Run: `cd desktop && npx vitest run src/App.test.tsx -t "home-page redesign"`
 Expected: FAIL.
 
 - [ ] **Step 3: Update `App.tsx` and remove obsolete `TitleBar.tsx` / `TitleBar.test.tsx`**
@@ -477,13 +477,13 @@ Expected: FAIL.
 
 - [ ] **Step 4: Run `desktop` full test suite and typecheck**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npm test && npm run build`
+Run: `cd desktop && npm test && npm run build`
 Expected: All tests PASS, `tsc && vite build` exits 0.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd .worktrees/home-page-redesign && git add -A desktop/src && git commit -m "feat(desktop): switch to full-bleed shell and centered empty-session home layout"
+git add -A desktop/src && git commit -m "feat(desktop): switch to full-bleed shell and centered empty-session home layout"
 ```
 
 ---
@@ -495,7 +495,7 @@ cd .worktrees/home-page-redesign && git add -A desktop/src && git commit -m "fea
 
 - [ ] **Step 1: Verify `mobileLayout.test.ts`, `themeContrast.test.ts`, `themeTokens.test.ts`, and `npm run build`**
 
-Run: `cd .worktrees/home-page-redesign/desktop && npm test && npm run build`
+Run: `cd desktop && npm test && npm run build`
 Expected: 100% pass.
 
 - [ ] **Step 2: Capture screenshots for light & dark themes (if fixtures apply) or verify built app visuals**
@@ -504,4 +504,4 @@ Check existing screenshot fixtures under `desktop/scripts/browser/` and run `npm
 
 - [ ] **Step 3: Run `just ci` / desktop checks before merging**
 
-Run repository CI verification appropriate for desktop-only changes (`cd .worktrees/home-page-redesign/desktop && npm test && npm run build` and check `yi-agent-rs/justfile` for any desktop gate).
+Run repository CI verification appropriate for desktop-only changes (`cd desktop && npm test && npm run build` and check `yi-agent-rs/justfile` for any desktop gate).
