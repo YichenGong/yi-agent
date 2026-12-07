@@ -5427,6 +5427,11 @@ export default function App() {
     (current?.session.items.length ?? 0) === 0 &&
     !mainSyncing &&
     mainSyncError === null &&
+    // 重试横幅（`ChatView` 内的 `retrying`）与本地缓存提示都只活在转录分支里。
+    // 零条消息时它们唯一可能出现的位置就是这里，漏掉守卫会把「正在重试」与
+    // 「离线读缓存」两种状态静默吞成一张干净的首页。
+    (current?.session.retrying ?? null) === null &&
+    !(sess.currentId !== null && offline && cachedAt.current.has(sess.currentId)) &&
     approval === null;
 
   /*

@@ -12025,4 +12025,25 @@ describe("App home-page redesign", () => {
     fireEvent.click(toggle);
     await waitFor(() => expect(screen.queryByLabelText("会话详情")).toBeNull());
   });
+
+  // 零条消息时「正在重试」横幅只活在转录分支里，首页分支会把它整个吞掉——
+  // 用户会看到一张干净的首页，而实际上服务端正在重试上一轮。
+  it("keeps the transcript layout while a zero-message session is retrying", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+    expect(await screen.findByTestId("home-hero")).toBeTruthy();
+
+    act(() => {
+      for (const cb of state.notifHandlers)
+        cb({
+          method: "turn/retry",
+          params: { thread_id: "t1", attempt: 1, max: 3, cause: "request_timeout" },
+        });
+    });
+
+    await waitFor(() => expect(screen.queryByTestId("home-hero")).toBeNull());
+    expect(document.querySelector('[data-composer-variant="chat"]')).not.toBeNull();
+  });
 });
