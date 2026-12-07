@@ -26,6 +26,7 @@ const PAGES = {
   "runtime-settings": "/scripts/browser/runtime-settings.html",
   "process-panel": "/scripts/browser/process-panel.html",
   "compact-card": "/scripts/browser/compact-card.html",
+  "home-page": "/scripts/browser/home-page.html",
   kanban: "/scripts/browser/kanban.html",
   "reasoning-marquee": "/scripts/browser/reasoning-marquee.html",
   "island": "/scripts/browser/island.html",
