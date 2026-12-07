@@ -5935,23 +5935,24 @@ export default function App() {
               >
                 {isHomeEmpty ? (
                   /*
-                   * 空主会话首页只有 hero + 输入卡：没有历史可显示，故不渲染转录
-                   * 容器；`isHomeEmpty` 已含 `approval === null`，审批弹窗也不必
-                   * 进来。hero 只活在这一支里，整页因此只有一个 `<h1>`。
+                   * 空主会话首页：hero，加上（仅在 Cmd+F 后出现的）搜索栏与输入卡。
+                   * 没有历史可显示，故不渲染转录容器；`isHomeEmpty` 已含
+                   * `approval === null`，审批弹窗也不必进来。hero 只活在这一支里，
+                   * 主壳内因此只有一个 `<h1>`。
                    */
                   <HomeHero />
                 ) : (
                   <>
                     {sess.currentId !== null &&
                       ((offline && cachedAt.current.has(sess.currentId)) ||
-                        store.peek(sess.currentId)?.syncState === "syncing" ||
-                        store.peek(sess.currentId)?.syncState === "failed") && (
+                        mainSyncing ||
+                        mainSyncError !== null) && (
                         <CacheNotice
                           savedAt={cachedAt.current.get(sess.currentId) ?? null}
                           // 不再要求 !offline：冷启动时 offline 为真只是因为握手还没
                           // 走完（status 尚未置 connected），而 syncState 是更强的证据。
-                          syncing={store.peek(sess.currentId)?.syncState === "syncing"}
-                          failed={store.peek(sess.currentId)?.syncState === "failed"}
+                          syncing={mainSyncing}
+                          failed={mainSyncError !== null}
                         />
                       )}
                     {/*
@@ -6066,19 +6067,11 @@ export default function App() {
                               const id = sess.currentId;
                               if (id) void loadOlderItems(id);
                             }}
-                            syncing={
-                              sess.currentId
-                                ? store.peek(sess.currentId)?.syncState === "syncing"
-                                : false
-                            }
+                            // 与 `isHomeEmpty` 同源（见上）：两处各写一遍同一段 `store.peek`
+                            // 就会漂移——表现为「会话还在同步，却先闪了一下空首页」。
+                            syncing={mainSyncing}
                             // 失败原因：非 null 即失败态。有内容时不渲染占位（ChatView 内判）。
-                            syncError={
-                              sess.currentId
-                                ? store.peek(sess.currentId)?.syncState === "failed"
-                                  ? (store.peek(sess.currentId)?.syncError ?? tr("app.loadFailed"))
-                                  : null
-                                : null
-                            }
+                            syncError={mainSyncError}
                             onRetrySync={() => {
                               const id = sess.currentId;
                               // `forceResume` 跳过 selectThread 的全部早退，是唯一可靠的
@@ -6199,8 +6192,8 @@ export default function App() {
           右侧详情栏：`[子 agent | Git Diff]`，与左侧会话侧栏同级的独立列。
           它取代了此前的两处——底部的详情面板、以及独立的子 agent 栏；子 agent 的
           卡片列表与轨迹详情都收在这个栏的「子 agent」Tab 内。
-          可见性由状态栏那颗图标管（`panelOpen`）；手机端不渲染（窄屏上它会挤没
-          聊天区，与侧栏同一理由）。
+          可见性由主区顶部拖拽条右端那颗图标管（`panelOpen`）；手机端不渲染（窄屏
+          上它会挤没聊天区，与侧栏同一理由）。
         */}
           {sess.currentId && sess.panelOpen && !isMobile && (
             <ThreadDetailPanel
