@@ -197,12 +197,32 @@ describe("MessageInput", () => {
     expect(textarea.className).not.toMatch(/(^|\s)focus:border-/);
   });
 
+  it("renders a floating surface card in home variant without bottom bar chrome", () => {
+    const { container } = renderInput({ variant: "home" });
+    const root = container.querySelector<HTMLElement>("[data-composer-variant='home']");
+    expect(root).not.toBeNull();
+    expect(root!.className).not.toContain("border-t");
+    expect(root!.className).not.toContain("bg-panel");
+    const card = screen.getByTestId("composer-card");
+    expect(card.className).toContain("rounded-2xl");
+    expect(card.className).toContain("shadow-sm");
+  });
+
+  it("keeps the docked chat variant as the default composer shape", () => {
+    const { container } = renderInput();
+    const root = container.querySelector<HTMLElement>("[data-composer-variant='chat']");
+    expect(root).not.toBeNull();
+    const card = screen.getByTestId("composer-card");
+    expect(card.className).toContain("rounded-2xl");
+    expect(card.className).toContain("shadow-xs");
+  });
+
   it("draws one card around the composer, with a borderless textarea", () => {
     renderInput();
     const textarea = screen.getByRole("textbox");
     const card = screen.getByTestId("composer-card");
     // 边框搬到卡片上：整卡就是「输入框」的视觉边界，聚焦时整卡高亮。
-    expect(card.className).toContain("rounded-lg");
+    expect(card.className).toContain("rounded-2xl");
     expect(card.className).toContain("border-line-strong");
     expect(card.className).toContain("bg-surface");
     expect(card.className).toContain("focus-within:border-fg-subtle");
@@ -902,7 +922,7 @@ describe("拖入高亮与光标", () => {
     const card = screen.getByTestId("composer-card");
     expect(card.getAttribute("data-drop-active")).toBeNull();
     expect(card.className).not.toContain("ring-2");
-    expect(card.className).toContain("rounded-lg");
+    expect(card.className).toContain("rounded-2xl");
     expect(card.className).toContain("border-line-strong");
   });
 
