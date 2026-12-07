@@ -64,7 +64,7 @@ const themes = [
 ];
 
 /** 每套主题里所有可能承载正文的底色。 */
-const BACKGROUNDS = ["--surface", "--panel", "--raised"];
+const BACKGROUNDS = ["--surface", "--panel", "--panel-top", "--raised"];
 
 /** 会以文字形式出现在这些小字号位置的 token。 */
 const FOREGROUNDS = ["--fg", "--fg-muted", "--fg-subtle", "--fg-faint"];

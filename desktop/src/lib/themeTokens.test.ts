@@ -48,7 +48,7 @@ describe("theme tokens", () => {
 
   it("defines every semantic token it exposes to components", () => {
     const css = readFileSync(`${dir}/../index.css`, "utf8");
-    for (const token of ["surface", "panel", "raised", "line", "line-strong", "fg", "fg-muted", "fg-subtle", "fg-faint"]) {
+    for (const token of ["surface", "panel", "panel-top", "raised", "line", "line-strong", "fg", "fg-muted", "fg-subtle", "fg-faint"]) {
       expect(css).toContain(`--color-${token}:`);
     }
     // 亮色主题必须重指同一批 token，否则「切主题」只是半个换肤。
