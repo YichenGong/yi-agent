@@ -2355,7 +2355,13 @@ export function ThreadSidebar({
       <div data-sidebar-top="" className="shrink-0 border-b border-line bg-panel-top">
         {/* 桌面端给 macOS 交通灯留出拖拽净空；手机端由 `.app-titlebar { display: none }` 隐藏。 */}
         <div data-tauri-drag-region className="app-titlebar h-9 shrink-0" />
-        <div className="px-3.5 pb-2.5">
+        {/*
+          上内边距不能指望上面那条拖拽条：手机端 `.app-titlebar` 被整条
+          `display: none` 隐藏，净空随之消失，`Yi-Agent` 会贴着 `aside` 的安全区
+          边缘（非刘海机型 `env(safe-area-inset-top)` 为 0，就是完全贴顶）。
+          因此品牌块自带上下对称的留白，两种布局都不贴顶。
+        */}
+        <div className="px-3.5 pt-2.5 pb-2.5">
           <div
             data-testid="sidebar-brand"
             className="text-base font-semibold tracking-tight text-fg select-none"

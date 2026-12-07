@@ -370,6 +370,21 @@ describe("ThreadSidebar", () => {
     expect(newBtn.className).toContain("rounded-xl");
     expect(newBtn.className).toContain("text-center");
   });
+
+  it("keeps the brand block clear of the top edge when the drag strip is hidden", () => {
+    // 手机端 `.app-titlebar` 被 `display: none` 整条隐藏，品牌块上方那条 36px 的
+    // 拖拽净空随之消失。品牌块若自己没有上内边距，`Yi-Agent` 就会贴着 `aside` 的
+    // 安全区边缘（无刘海/横屏时 `env(safe-area-inset-top)` 为 0，等于完全贴顶）。
+    // 因此上内边距不能由那条会被隐藏的拖拽条承担。
+    const { container } = renderSidebar();
+    const brand = screen.getByTestId("sidebar-brand");
+    const block = brand.parentElement!;
+    expect(block.className).toMatch(/(^|\s)pt-/);
+    // 它仍然位于顶部区块内，且拖拽条仍是它的前一个兄弟。
+    const top = container.querySelector<HTMLElement>("[data-sidebar-top]")!;
+    expect(top.contains(block)).toBe(true);
+    expect(top.firstElementChild?.className).toContain("app-titlebar");
+  });
 });
 
 const aside = (container: HTMLElement) => container.querySelector("aside")!;
