@@ -284,4 +284,9 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "env.dot.offline": "Disconnected",
   "env.dot.error": "Connection failed",
   "env.pendingAria": "{count} awaiting approval",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // home.* — empty-session home view (centered main canvas)
+  // ══════════════════════════════════════════════════════════════════════════
+  "home.headline": "Build your future.",
 };
