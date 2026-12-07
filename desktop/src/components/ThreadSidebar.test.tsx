@@ -357,6 +357,19 @@ describe("ThreadSidebar", () => {
       vi.useRealTimers();
     }
   });
+  it("renders the full-bleed top header with drag strip, Yi-Agent brand, and rounded new-session button", () => {
+    const { container } = renderSidebar();
+    const topSection = container.querySelector<HTMLElement>("[data-sidebar-top]");
+    expect(topSection).not.toBeNull();
+    expect(topSection!.className).toContain("bg-panel-top");
+    const dragStrip = topSection!.querySelector<HTMLElement>("[data-tauri-drag-region]");
+    expect(dragStrip).not.toBeNull();
+    expect(dragStrip!.className).toContain("app-titlebar");
+    expect(screen.getByTestId("sidebar-brand").textContent?.trim()).toBe("Yi-Agent");
+    const newBtn = screen.getByRole("button", { name: /new thread|新建会话/i });
+    expect(newBtn.className).toContain("rounded-xl");
+    expect(newBtn.className).toContain("text-center");
+  });
 });
 
 const aside = (container: HTMLElement) => container.querySelector("aside")!;

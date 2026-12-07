@@ -2347,71 +2347,88 @@ export function ThreadSidebar({
       className="relative flex shrink-0 flex-col border-r border-line bg-panel"
       style={{ width }}
     >
-      {environmentSwitcher !== null && (
-        // 固定在最顶部：它回答的是「这个侧栏里所有会话属于哪台机器」，放在
-        // 列表中间或被滚走都会让这个前提时有时无。
-        <div className="border-b border-line p-2">{environmentSwitcher}</div>
-      )}
-      <div className="relative p-2">
-        <button
-          type="button"
-          aria-haspopup="menu"
-          aria-expanded={newMenuOpen}
-          onPointerDown={onNewThreadPointerDown}
-          onKeyDown={onNewThreadKeyDown}
-          onClick={onNewThreadClick}
-          className="relative w-full overflow-hidden rounded-md bg-raised px-3 py-2 text-left text-sm text-fg hover:bg-raised"
-        >
-          {ripples.map((r) => (
-            <span
-              key={r.id}
-              data-ripple
-              aria-hidden="true"
-              onAnimationEnd={() => removeRipple(r.id)}
-              className="thread-ripple"
-              style={{ left: r.x, top: r.y, width: r.size, height: r.size }}
-            />
-          ))}
-          <span className="relative">{t("sidebar.newThreadButton")}</span>
-        </button>
-        <Popover open={newMenuOpen} onClose={closeMenus}>
+      {/*
+       * 通顶的侧栏头部：底色用 `--panel-top` 比下方列表区（`--panel`）略深，
+       * 还原参考稿里「顶部品牌区 + 下方列表」的冷暖层次。整块不滚走——品牌、
+       * 环境切换器与「新建会话」都是回答「这个侧栏是什么」的前提。
+       */}
+      <div data-sidebar-top="" className="shrink-0 border-b border-line bg-panel-top">
+        {/* 桌面端给 macOS 交通灯留出拖拽净空；手机端由 `.app-titlebar { display: none }` 隐藏。 */}
+        <div data-tauri-drag-region className="app-titlebar h-9 shrink-0" />
+        <div className="px-3.5 pb-2.5">
           <div
-            role="menu"
-            className="absolute right-2 left-2 top-full z-20 -mt-1 rounded-md border border-line-strong bg-raised py-1 shadow-xl"
+            data-testid="sidebar-brand"
+            className="text-base font-semibold tracking-tight text-fg select-none"
           >
-            {workspaces.map((w) => (
+            Yi-Agent
+          </div>
+        </div>
+        {environmentSwitcher !== null && (
+          // 固定在最顶部：它回答的是「这个侧栏里所有会话属于哪台机器」，放在
+          // 列表中间或被滚走都会让这个前提时有时无。
+          <div className="border-t border-line/70 px-2.5 py-2">{environmentSwitcher}</div>
+        )}
+        <div className="relative px-2.5 pb-3">
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={newMenuOpen}
+            onPointerDown={onNewThreadPointerDown}
+            onKeyDown={onNewThreadKeyDown}
+            onClick={onNewThreadClick}
+            className="relative w-full overflow-hidden rounded-xl border border-line bg-surface/90 px-3 py-2 text-center text-sm font-medium text-fg shadow-2xs transition-colors hover:bg-surface"
+          >
+            {ripples.map((r) => (
+              <span
+                key={r.id}
+                data-ripple
+                aria-hidden="true"
+                onAnimationEnd={() => removeRipple(r.id)}
+                className="thread-ripple"
+                style={{ left: r.x, top: r.y, width: r.size, height: r.size }}
+              />
+            ))}
+            <span className="relative">{t("sidebar.newThreadButton")}</span>
+          </button>
+          <Popover open={newMenuOpen} onClose={closeMenus}>
+            <div
+              role="menu"
+              className="absolute right-2 left-2 top-full z-20 -mt-1 rounded-md border border-line-strong bg-raised py-1 shadow-xl"
+            >
+              {workspaces.map((w) => (
+                <button
+                  key={w.path}
+                  type="button"
+                  role="menuitem"
+                  disabled={!w.exists}
+                  title={w.path}
+                  onClick={() => {
+                    closeMenus();
+                    onNew(w.path);
+                  }}
+                  className={`block w-full truncate px-3 py-1.5 text-left text-xs ${
+                    w.exists
+                      ? "text-fg hover:bg-raised"
+                      : "cursor-not-allowed text-fg-faint"
+                  }`}
+                >
+                  {basename(w.path)}
+                </button>
+              ))}
               <button
-                key={w.path}
                 type="button"
                 role="menuitem"
-                disabled={!w.exists}
-                title={w.path}
                 onClick={() => {
                   closeMenus();
-                  onNew(w.path);
+                  onBrowse();
                 }}
-                className={`block w-full truncate px-3 py-1.5 text-left text-xs ${
-                  w.exists
-                    ? "text-fg hover:bg-raised"
-                    : "cursor-not-allowed text-fg-faint"
-                }`}
+                className="block w-full px-3 py-1.5 text-left text-xs text-fg-muted hover:bg-raised"
               >
-                {basename(w.path)}
+                {t("sidebar.browse")}
               </button>
-            ))}
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                closeMenus();
-                onBrowse();
-              }}
-              className="block w-full px-3 py-1.5 text-left text-xs text-fg-muted hover:bg-raised"
-            >
-              {t("sidebar.browse")}
-            </button>
-          </div>
-        </Popover>
+            </div>
+          </Popover>
+        </div>
       </div>
       {!isMobile && searchBar}
       <div ref={scrollRef} className="flex-1 overflow-y-auto">
