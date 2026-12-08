@@ -1423,7 +1423,7 @@ export function ThreadSidebar({
             openThreadMenu(thread.thread_id, rowKind);
           }
         }}
-        className={`group relative flex items-center justify-between gap-1 ${indent} py-2 text-sm ${
+        className={`group relative flex items-center justify-between gap-1 ${indent} py-2 text-[13px] ${
           dragId === thread.thread_id ? "opacity-50" : ""
         } ${isSelected(thread.thread_id) ? "bg-raised ring-1 ring-line-strong ring-inset" : ""} ${
           dropOverThread === thread.thread_id ? "ring-1 ring-amber-400 ring-inset" : ""
@@ -1991,7 +1991,7 @@ export function ThreadSidebar({
       data-workspaces-header=""
       className="flex items-center justify-between px-3 pt-2.5 pb-1"
     >
-      <span className="text-xs font-medium text-fg-subtle select-none">
+      <span className="text-sm font-medium text-fg-subtle select-none">
         {t("sidebar.workspaces")}
       </span>
       <div className="flex items-center gap-0.5">
@@ -2160,8 +2160,8 @@ export function ThreadSidebar({
           }}
           className={
             isChild
-              ? "mx-1 flex items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] font-medium text-fg-subtle hover:bg-raised/60 focus:bg-raised/60 focus:outline-none"
-              : "mx-1 flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-fg-subtle hover:bg-raised/60 focus:bg-raised/60 focus:outline-none"
+              ? "mx-1 flex items-center gap-1.5 rounded-lg px-2 py-1 text-sm font-medium text-fg-subtle hover:bg-raised/60 focus:bg-raised/60 focus:outline-none"
+              : "mx-1 flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[15px] font-medium text-fg hover:bg-raised/60 focus:bg-raised/60 focus:outline-none"
           }
         >
           <button
@@ -2185,7 +2185,7 @@ export function ThreadSidebar({
             strokeLinejoin="round"
             aria-hidden="true"
             data-workspace-folder-icon=""
-            className={`size-3.5 shrink-0 ${
+            className={`size-4 shrink-0 ${
               isChild || !g.exists ? "text-fg-faint" : "text-fg-subtle"
             }`}
           >
@@ -2193,7 +2193,7 @@ export function ThreadSidebar({
           </svg>
           <div
             className={`min-w-0 flex-1 truncate ${
-              isChild ? "text-fg-faint" : g.exists ? "text-fg-muted" : "text-fg-faint"
+              isChild ? "text-fg-faint" : g.exists ? "text-fg" : "text-fg-faint"
             }`}
             title={g.workspace}
           >
