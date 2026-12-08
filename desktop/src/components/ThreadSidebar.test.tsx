@@ -233,19 +233,16 @@ describe("ThreadSidebar", () => {
     expect(wrappers[0].parentElement!.className.split(/\s+/)).toContain("space-y-2");
   });
 
-  it("工作区标题为 13px、会话行为 14px（2026-12-08 参考稿刻意收小标题行）", () => {
+  it("工作区标题大于会话行，且 Workspaces 小标题在工作区标题与会话行之间（参考稿字号层级）", () => {
     const { container } = renderSidebar();
     // jsdom 不加载 Tailwind，`getComputedStyle` 拿不到字号，故按类名折算。
-    //
-    // 历史：曾经这里钉的是「文件夹名 > 会话名」——当时文件夹头是 text-base(16px)、
-    // 会话行 text-sm(14px)，用来修「分组头比它底下的条目还小」那个层级倒置。
-    // 2026-12-08 参考稿把工作区标题刻意收到 13px（略小于会话行，标题更克制轻盈），
-    // 相对关系因此反转。所以这里改成**两侧都钉死**：谁再把它改回 16px（或误改成
-    // 12px）都会立刻变红，避免有人凭旧注释把它"修回去"。
+    // 参考稿（home-page.css 2x 导出）：工作区目录名与导航项同档（主色 + 大一号），
+    // Workspaces 小标题同档略灰，会话子项略小于工作区目录名，形成清晰的父子层级。
     const FONT_PX: Record<string, number> = {
       "text-xs": 12,
       "text-[13px]": 13,
       "text-sm": 14,
+      "text-[15px]": 15,
       "text-base": 16,
     };
     const px = (el: HTMLElement) => {
@@ -253,13 +250,17 @@ describe("ThreadSidebar", () => {
       return cls === undefined ? NaN : FONT_PX[cls];
     };
 
+    const sectionTitle = container.querySelector<HTMLElement>("[data-workspaces-header] span")!;
     const header = container.querySelector<HTMLElement>("[data-ws-header]")!;
     const row = container.querySelector<HTMLElement>("[data-group-row]")!;
-    // 两侧都得取到字号，否则比较没有意义（NaN 会误报通过）。
+    // 均须取到字号，否则比较没有意义（NaN 会误报通过）。
+    expect(Number.isNaN(px(sectionTitle))).toBe(false);
     expect(Number.isNaN(px(header))).toBe(false);
     expect(Number.isNaN(px(row))).toBe(false);
-    expect(px(header)).toBe(13);
-    expect(px(row)).toBe(14);
+    expect(px(header)).toBe(15);
+    expect(px(sectionTitle)).toBe(14);
+    expect(px(row)).toBe(13);
+    expect(px(header)).toBeGreaterThan(px(row));
   });
 
   it("每个文件夹上方有一条分隔线", () => {
