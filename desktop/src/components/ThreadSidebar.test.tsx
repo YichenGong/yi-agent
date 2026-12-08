@@ -3185,4 +3185,42 @@ describe("ThreadSidebar Workspaces 区域与图标", () => {
       expect(h.querySelector("[data-workspace-folder-icon]")).not.toBeNull();
     }
   });
+
+  it("再次点击放大镜收起搜索框，并清空查询（不留下看不见的过滤）", () => {
+    renderSidebar();
+    const toggle = screen.getByLabelText("搜索开关");
+    fireEvent.click(toggle);
+    const input = screen.getByLabelText("搜索会话") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "alpha" } });
+
+    // 已展开时再点一次：查询被清空、输入框收起。若只收起不清空，列表会继续被
+    // 一个用户已经看不见的关键词过滤。
+    fireEvent.click(toggle);
+    expect(screen.queryByLabelText("搜索会话")).toBeNull();
+
+    // 重新展开后输入框是空的，证明上面确实清了 query。
+    fireEvent.click(toggle);
+    expect((screen.getByLabelText("搜索会话") as HTMLInputElement).value).toBe("");
+  });
+
+  it("外部揭示请求会收起已展开的桌面搜索框", () => {
+    const { rerender } = renderSidebar({ currentId: null });
+    fireEvent.click(screen.getByLabelText("搜索开关"));
+    expect(screen.queryByLabelText("搜索会话")).not.toBeNull();
+
+    // revealRequest 清 query 的同时必须收搜索条：留着一条空搜索条会占掉列表高度，
+    // 被揭示的目标行反而还要再滚一下才看得见。
+    rerender(
+      <ThreadSidebar
+        {...sidebarProps({ currentId: "1", revealRequest: { threadId: "1", nonce: 7 } })}
+      />,
+    );
+    expect(screen.queryByLabelText("搜索会话")).toBeNull();
+  });
+
+  it("手机端不渲染放大镜按钮（搜索框常驻展开）", () => {
+    renderSidebar({ isMobile: true });
+    expect(screen.queryByLabelText("搜索开关")).toBeNull();
+    expect(screen.queryByLabelText("搜索会话")).not.toBeNull();
+  });
 });
