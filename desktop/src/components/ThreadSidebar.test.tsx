@@ -81,6 +81,21 @@ function renderSidebar(overrides: Partial<ComponentProps<typeof ThreadSidebar>> 
 const newThreadTrigger = (container: HTMLElement) =>
   container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
 
+/**
+ * 取侧栏搜索输入框，必要时先展开。
+ *
+ * 桌面端搜索框默认收起（藏在 Workspaces 标题行的放大镜按钮后面），手机端则常驻
+ * 展开。这里先看输入框是否已在 DOM 里：手机端直接拿到、**不点按钮**，因而「手机端
+ * 默认展开」这条断言仍然是真断言；桌面端才点一次放大镜。所有原本直接 grab 输入框
+ * 的用例都走这一个入口，避免在每个用例里重复「先展开」。
+ */
+function openSearchBox(): HTMLInputElement {
+  const existing = screen.queryByLabelText("搜索会话") as HTMLInputElement | null;
+  if (existing !== null) return existing;
+  fireEvent.click(screen.getByLabelText("搜索开关"));
+  return screen.getByLabelText("搜索会话") as HTMLInputElement;
+}
+
 describe("ThreadSidebar", () => {
   it("keeps the rename field open when Enter confirms an IME candidate", () => {
     const onRename = vi.fn();
@@ -218,12 +233,21 @@ describe("ThreadSidebar", () => {
     expect(wrappers[0].parentElement!.className.split(/\s+/)).toContain("space-y-2");
   });
 
-  it("文件夹名比会话名更大，层级不再倒置", () => {
+  it("工作区标题为 13px、会话行为 14px（2026-12-08 参考稿刻意收小标题行）", () => {
     const { container } = renderSidebar();
-    // jsdom 不加载 Tailwind，`getComputedStyle` 拿不到字号，故按类名折算。这里只
-    // 钉住「文件夹名 > 会话名」这一相对关系：此前文件夹头是 `text-xs`(12px)、会话
-    // 行是 `text-sm`(14px)，分组头比它底下的条目还小，层级是反的。
-    const FONT_PX: Record<string, number> = { "text-xs": 12, "text-sm": 14, "text-base": 16 };
+    // jsdom 不加载 Tailwind，`getComputedStyle` 拿不到字号，故按类名折算。
+    //
+    // 历史：曾经这里钉的是「文件夹名 > 会话名」——当时文件夹头是 text-base(16px)、
+    // 会话行 text-sm(14px)，用来修「分组头比它底下的条目还小」那个层级倒置。
+    // 2026-12-08 参考稿把工作区标题刻意收到 13px（略小于会话行，标题更克制轻盈），
+    // 相对关系因此反转。所以这里改成**两侧都钉死**：谁再把它改回 16px（或误改成
+    // 12px）都会立刻变红，避免有人凭旧注释把它"修回去"。
+    const FONT_PX: Record<string, number> = {
+      "text-xs": 12,
+      "text-[13px]": 13,
+      "text-sm": 14,
+      "text-base": 16,
+    };
     const px = (el: HTMLElement) => {
       const cls = el.className.split(/\s+/).find((c) => c in FONT_PX);
       return cls === undefined ? NaN : FONT_PX[cls];
@@ -231,10 +255,11 @@ describe("ThreadSidebar", () => {
 
     const header = container.querySelector<HTMLElement>("[data-ws-header]")!;
     const row = container.querySelector<HTMLElement>("[data-group-row]")!;
-    // 两边都得取到字号，否则比较没有意义（NaN > NaN 恒为 false 会误报通过）。
+    // 两侧都得取到字号，否则比较没有意义（NaN 会误报通过）。
     expect(Number.isNaN(px(header))).toBe(false);
     expect(Number.isNaN(px(row))).toBe(false);
-    expect(px(header)).toBeGreaterThan(px(row));
+    expect(px(header)).toBe(13);
+    expect(px(row)).toBe(14);
   });
 
   it("每个文件夹上方有一条分隔线", () => {
@@ -1209,7 +1234,7 @@ describe("ThreadSidebar 手机长按", () => {
 });
 
 describe("ThreadSidebar 搜索", () => {
-  const searchBox = () => screen.getByLabelText("搜索会话") as HTMLInputElement;
+  const searchBox = () => openSearchBox();
 
   it("手机端：搜索框与会话行同属滚动容器（随列表滚动）", () => {
     const { container } = renderSidebar({ isMobile: true });
@@ -1512,7 +1537,7 @@ describe("ThreadSidebar linked folders", () => {
       groups: searchGroups,
       workspaces: searchWorkspaces,
     });
-    fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "proj" } });
+    fireEvent.change(openSearchBox(), { target: { value: "proj" } });
     expect(container.querySelector('[data-linked-child="/proj/docs"]')).not.toBeNull();
     expect(container.textContent).toContain("guide");
   });
@@ -1521,7 +1546,7 @@ describe("ThreadSidebar linked folders", () => {
     // 只命中附属根时它会临时落到顶层：菜单口径必须与嵌套时一致——附属根不能作
     // cwd。断言菜单真的开了，避免"元素不存在"造成的假通过。
     const { container } = renderSidebar({ groups: linkedGroups, workspaces: linkedWorkspaces });
-    fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "two" } });
+    fireEvent.change(openSearchBox(), { target: { value: "two" } });
     fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-linked-child="/b"]')!);
     expect(screen.getByRole("menu").textContent).toContain("取消关联");
     expect(screen.queryByText("New thread here")).toBeNull();
@@ -1538,7 +1563,7 @@ describe("ThreadSidebar linked folders", () => {
         .querySelector('button[aria-label="Collapse"]')!,
     );
     expect(container.textContent).not.toContain("guide");
-    fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "proj" } });
+    fireEvent.change(openSearchBox(), { target: { value: "proj" } });
     expect(container.textContent).toContain("guide");
   });
 
@@ -1674,7 +1699,7 @@ describe("ThreadSidebar per-project lead row", () => {
       groups: twoLeadGroups,
       leadAgentEnabled: true,
     });
-    fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "组长" } });
+    fireEvent.change(openSearchBox(), { target: { value: "组长" } });
     expect(screen.queryByText("无匹配会话")).toBeNull();
     expect(container.querySelectorAll("[data-lead-row]").length).toBe(2);
   });
@@ -2039,7 +2064,7 @@ describe("会话分组框", () => {
     // 折叠态下 b/c 都不渲染。
     expect(container.querySelectorAll('[data-thread-row="b"]').length).toBe(0);
 
-    fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "C" } });
+    fireEvent.change(openSearchBox(), { target: { value: "C" } });
     // 命中 c 的框自动展开：c 出现，未命中的 b 不出现。
     expect(container.querySelectorAll('[data-thread-row="c"]').length).toBe(1);
     expect(container.querySelectorAll('[data-thread-row="b"]').length).toBe(0);
@@ -2049,7 +2074,7 @@ describe("会话分组框", () => {
 
   it("搜索组名时整框保留并展开", () => {
     const { container } = renderSidebar({ groups: boxGroups });
-    fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "登录模块" } });
+    fireEvent.change(openSearchBox(), { target: { value: "登录模块" } });
     expect(container.querySelectorAll('[data-thread-row="b"]').length).toBe(1);
     expect(container.querySelectorAll('[data-thread-row="c"]').length).toBe(1);
   });
@@ -2628,7 +2653,7 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
 
   it("清空搜索让被过滤掉的目标行重新出现", () => {
     const { container, rerender } = renderSidebar({ currentId: null });
-    fireEvent.change(container.querySelector('input[type="search"]')!, {
+    fireEvent.change(openSearchBox(), {
       target: { value: "no-such-thing" },
     });
     expect(container.querySelector('[data-thread-row="1"]')).toBeNull();
@@ -3116,5 +3141,48 @@ describe("多选右键菜单", () => {
       />,
     );
     expect(container.querySelector("[data-thread-menu]")).toBeNull();
+  });
+});
+
+describe("ThreadSidebar Workspaces 区域与图标", () => {
+  it("渲染 Workspaces 标题行，默认收起桌面搜索框，点击放大镜展开并聚焦", () => {
+    const { container } = renderSidebar();
+    const header = container.querySelector<HTMLElement>("[data-workspaces-header]");
+    expect(header).not.toBeNull();
+    expect(header!.textContent).toContain("工作区");
+    expect(screen.queryByLabelText("搜索会话")).toBeNull();
+
+    const toggle = screen.getByLabelText("搜索开关");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(toggle);
+    const input = screen.getByLabelText("搜索会话") as HTMLInputElement;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(input);
+
+    // 输入内容后按一次 Escape 只清空，再按一次 Escape 收起。
+    fireEvent.change(input, { target: { value: "alpha" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.value).toBe("");
+    expect(screen.queryByLabelText("搜索会话")).not.toBeNull();
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByLabelText("搜索会话")).toBeNull();
+  });
+
+  it("点击 Workspaces 标题行的添加工作区图标调用 onBrowse", () => {
+    const props = sidebarProps();
+    render(<ThreadSidebar {...props} />);
+    fireEvent.click(screen.getByLabelText("添加工作区"));
+    expect(props.onBrowse).toHaveBeenCalledTimes(1);
+  });
+
+  it("为每个工作区组头渲染文件夹图标", () => {
+    const { container } = renderSidebar();
+    const headers = Array.from(container.querySelectorAll<HTMLElement>("[data-ws-header]"));
+    expect(headers.length).toBeGreaterThan(0);
+    for (const h of headers) {
+      expect(h.querySelector("[data-workspace-folder-icon]")).not.toBeNull();
+    }
   });
 });
