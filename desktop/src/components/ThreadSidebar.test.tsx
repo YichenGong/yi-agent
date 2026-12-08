@@ -740,16 +740,16 @@ describe("ThreadSidebar 驱动会话", () => {
     ];
     const { container } = renderSidebar({ groups: withCard });
 
-    // 小节存在，但默认折叠 → 驱动会话不可见，普通行仍在。
-    expect(screen.getByLabelText("驱动会话")).toBeTruthy();
+    // 小节存在，但默认折叠 → 看板会话不可见，普通行仍在。
+    expect(screen.getByLabelText("看板会话")).toBeTruthy();
     expect(container.textContent).not.toContain("driven · card-1");
     expect(container.textContent).toContain("plain-thread");
 
-    fireEvent.click(screen.getByLabelText("驱动会话"));
+    fireEvent.click(screen.getByLabelText("看板会话"));
     expect(container.textContent).toContain("driven · card-1");
   });
 
-  it("驱动会话行比项目组直属会话行多缩进一档", () => {
+  it("看板会话标题与直属会话行左对齐，看板会话行再多缩进一档", () => {
     const withCard: WorkspaceGroup[] = [
       {
         workspace: "/proj",
@@ -761,19 +761,21 @@ describe("ThreadSidebar 驱动会话", () => {
       },
     ];
     const { container } = renderSidebar({ groups: withCard });
-    fireEvent.click(screen.getByLabelText("驱动会话"));
+    const toggle = screen.getByLabelText("看板会话");
+    expect(toggle.className).toContain("pl-7");
+    fireEvent.click(toggle);
 
     const rows = Array.from(container.querySelectorAll("[data-group-row]"));
     const plain = rows.find((r) => r.textContent!.includes("plain-thread"))!;
     const card = rows.find((r) => r.textContent!.includes("driven · card-1"))!;
-    // 直属行 pl-3；驱动会话 pl-7，缩进一档让层级可读。
-    expect(plain.className).toContain("pl-3");
-    expect(card.className).toContain("pl-7");
+    // 直属行 pl-7（与看板入口、看板会话标题齐平）；看板会话行 pl-10，多缩进一档。
+    expect(plain.className).toContain("pl-7");
+    expect(card.className).toContain("pl-10");
   });
 
   it("没有驱动会话时不渲染该小节", () => {
     const { container } = renderSidebar({ groups: driverGroups });
-    expect(container.querySelector('[aria-label="驱动会话"]')).toBeNull();
+    expect(container.querySelector('[aria-label="看板会话"]')).toBeNull();
     expect(container.textContent).toContain("plain-thread");
   });
 
@@ -1379,19 +1381,19 @@ describe("ThreadSidebar 搜索", () => {
     fireEvent.change(searchBox(), { target: { value: "proj" } });
 
     const collapse = container.querySelector<HTMLButtonElement>('[aria-label="Collapse"]')!;
-    const boardToggle = container.querySelector<HTMLButtonElement>('[aria-label="驱动会话"]')!;
-    // 默认态：项目组展开（caret 是 Collapse），驱动会话小节折叠（aria-expanded=false）。
+    const boardToggle = container.querySelector<HTMLButtonElement>('[aria-label="看板会话"]')!;
+    // 默认态：项目组展开（caret 是 Collapse），看板会话小节折叠（aria-expanded=false）。
     expect(collapse.disabled).toBe(true);
     expect(boardToggle.disabled).toBe(true);
     expect(boardToggle.getAttribute("aria-expanded")).toBe("true");
     fireEvent.click(collapse);
     fireEvent.click(boardToggle);
 
-    // 清空后回到搜索前的折叠态：项目组仍展开、驱动会话小节仍折叠。
+    // 清空后回到搜索前的折叠态：项目组仍展开、看板会话小节仍折叠。
     // 若上面两次点击写进了 Set，二者之一就会翻转，这里即失败。
     fireEvent.change(searchBox(), { target: { value: "" } });
     expect(container.querySelector('[aria-label="Collapse"]')).not.toBeNull();
-    expect(container.querySelector('[aria-label="驱动会话"]')!.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector('[aria-label="看板会话"]')!.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("搜索期间置顶分区处于展开态", () => {
@@ -1579,8 +1581,8 @@ describe("ThreadSidebar linked folders", () => {
     const rows = Array.from(container.querySelectorAll<HTMLElement>("[data-group-row]"));
     const direct = rows.find((r) => r.textContent!.includes("one"))!;
     const inChild = rows.find((r) => r.textContent!.includes("two"))!;
-    expect(direct.className).toContain("pl-3");
-    expect(inChild.className).toContain("pl-11");
+    expect(direct.className).toContain("pl-7");
+    expect(inChild.className).toContain("pl-12");
   });
 
   it("collapses a linked child section from its own caret", () => {

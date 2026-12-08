@@ -198,8 +198,8 @@ export const zhShell = {
   "sidebar.menu.deleteConfirm": "确定删除选中的 {count} 个会话？",
   "sidebar.menu.deleteMulti": "删除（{count}）",
   "sidebar.menu.delete": "删除",
-  "sidebar.driverThreads": "驱动会话",
-  "sidebar.driverThreadsLabel": "驱动会话 ({count})",
+  "sidebar.driverThreads": "看板会话",
+  "sidebar.driverThreadsLabel": "看板会话 ({count})",
   "sidebar.leadAvatar": "更换组长头像",
   "sidebar.newThreadButton": "+ New thread", // [both-en]
   "sidebar.missing": "(missing)", // [both-en]

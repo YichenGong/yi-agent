@@ -2383,8 +2383,8 @@ describe("App driven-session sidebar refresh", () => {
       }
     });
 
-    await waitFor(() => expect(screen.getByText("驱动会话 (1)")).toBeTruthy());
-    fireEvent.click(screen.getByLabelText("驱动会话"));
+    await waitFor(() => expect(screen.getByText("看板会话 (1)")).toBeTruthy());
+    fireEvent.click(screen.getByLabelText("看板会话"));
     expect(screen.getByText("driven · card-1")).toBeTruthy();
   });
 });

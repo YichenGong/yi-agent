@@ -1309,12 +1309,17 @@ export function ThreadSidebar({
     // 整行可拖：手柄几乎没人发现，而拖拽是「把会话放进框」最直觉的表达。
     // 按着修饰键时不拖——那时用户点的是多选，不是拖拽（见 `modifierDown`）。
     const canDragIntoGroup = opts.rowAttr === "group";
-    // 看板会话行多缩进一档（pl-7 vs pl-3）：折叠小节头是 ▸ 视觉起点，其下的
-    // 会话若与直属行同一起点，就分不清谁属于谁。缩进让「小节头 → 卡片会话」的
-    // 从属关系一眼可读。仅改左内边距，不影响拖拽/点击。
-    // 缩进逐档递增：0→pl-3（直属）、1→pl-7（看板会话）、2→pl-11（附属根会话）。
+    // 缩进逐档递增，与工作区组头（mx-1 + px-2 + caret + folder icon ≈ 28px）对齐：
+    // 0→pl-7（直属会话，落在文件夹图标起点）、1→pl-10（看板会话 / 组框内成员）、
+    // 2→pl-12（附属根内会话）；置顶区没有工作区头，保持 pl-3。
     const indent =
-      opts.indentLevel === 2 ? "pl-11" : opts.indentLevel === 1 ? "pl-7" : "pl-3";
+      opts.rowAttr === "pinned"
+        ? "pl-3"
+        : opts.indentLevel === 2
+          ? "pl-12"
+          : opts.indentLevel === 1
+            ? "pl-10"
+            : "pl-7";
     const isLead = opts.isLead === true;
     const rowKind: "group" | "pinned" = opts.rowAttr === "pinned" ? "pinned" : "group";
     const isThreadMenuOpen =
@@ -1423,7 +1428,7 @@ export function ThreadSidebar({
             openThreadMenu(thread.thread_id, rowKind);
           }
         }}
-        className={`group relative flex items-center justify-between gap-1 ${indent} py-2 text-[13px] ${
+        className={`group relative flex items-center justify-between gap-1 ${indent} pr-2 py-2 text-[13px] ${
           dragId === thread.thread_id ? "opacity-50" : ""
         } ${isSelected(thread.thread_id) ? "bg-raised ring-1 ring-line-strong ring-inset" : ""} ${
           dropOverThread === thread.thread_id ? "ring-1 ring-amber-400 ring-inset" : ""
@@ -1812,7 +1817,7 @@ export function ThreadSidebar({
           aria-expanded={!isBoardCollapsed}
           disabled={searching}
           onClick={() => toggleBoardCollapse(g.workspace)}
-          className="flex w-full items-center gap-1 px-2 py-1 text-xs text-fg-subtle hover:bg-raised/50 focus:bg-raised/50 focus:outline-none"
+          className="flex w-full items-center gap-1 py-1 pr-2 pl-7 text-xs text-fg-subtle hover:bg-raised/50 focus:bg-raised/50 focus:outline-none"
         >
           <span className="shrink-0 px-0.5">{isBoardCollapsed ? "▸" : "▾"}</span>
           <span className="min-w-0 flex-1 truncate text-left">
