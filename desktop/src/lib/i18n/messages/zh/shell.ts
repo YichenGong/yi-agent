@@ -149,6 +149,9 @@ export const zhShell = {
   // sidebar.*
   // ══════════════════════════════════════════════════════════════════════════
   "sidebar.searchPlaceholder": "搜索会话…",
+  "sidebar.workspaces": "工作区",
+  "sidebar.toggleSearch": "搜索开关",
+  "sidebar.addWorkspace": "添加工作区",
   "sidebar.clearSearch": "清除搜索",
   "sidebar.settings": "设置",
   "sidebar.chooseDirectory": "选择一个目录开始",

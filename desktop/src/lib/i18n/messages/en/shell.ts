@@ -130,6 +130,9 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   // sidebar.*
   // ══════════════════════════════════════════════════════════════════════════
   "sidebar.searchPlaceholder": "Search sessions…",
+  "sidebar.workspaces": "Workspaces",
+  "sidebar.toggleSearch": "Toggle search",
+  "sidebar.addWorkspace": "Add workspace",
   "sidebar.clearSearch": "Clear search",
   "sidebar.settings": "Settings",
   "sidebar.chooseDirectory": "Choose a directory to begin",

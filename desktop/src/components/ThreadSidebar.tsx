@@ -450,6 +450,14 @@ export function ThreadSidebar({
   const [avatarMenuId, setAvatarMenuId] = useState<string | null>(null);
   // 侧栏搜索关键词。仅影响渲染，不进 ThreadStore，也不落盘。
   const [query, setQuery] = useState("");
+  // 桌面端搜索框的展开态：默认收起，藏在 Workspaces 标题行的放大镜按钮后面，
+  // 点开后自动聚焦。手机端不认这个开关（搜索框常驻展开，见 `searchVisible`）。
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  // 手机端始终可见；桌面端「已展开」或「有查询词」时可见。带查询词却显示不出输入框
+  // 会让人没法清空它，所以 query 非空也强制可见——这条同时兜住「外部程序化写入
+  // query」的路径。
+  const searchVisible = isMobile || searchOpen || query !== "";
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   // 置顶分区自身的折叠状态（与工作区分组的折叠互不影响）。
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
@@ -558,6 +566,13 @@ export function ThreadSidebar({
   // `animationend` 后移除，避免节点堆积。键盘激活没有坐标，退化为居中涟漪。
   const [ripples, setRipples] = useState<{ id: number; x: number; y: number; size: number }[]>([]);
   const rippleSeq = useRef(0);
+  // 展开桌面搜索框后把焦点交给输入框：点放大镜的目的就是马上打字，
+  // 还让用户再点一次输入区是多余的。手机端不走这条路（它的搜索框本来就开着）。
+  useEffect(() => {
+    if (!isMobile && searchOpen) {
+      searchInputRef.current?.focus();
+    }
+  }, [isMobile, searchOpen]);
   const [width, setWidth] = useState(loadSidebarWidth);
   const widthRef = useRef(width);
   // 把宽度广播出去：旁支的返回条要跟这颗「+ New thread」一样宽，而它只能靠
@@ -1841,6 +1856,9 @@ export function ThreadSidebar({
     // 清干扰态：搜索会把目标行过滤掉，多选会让旧行的 ring 盖过当前行，
     // 打开的菜单会挡住行本身，未退出的行内重命名会拦截后续点击。
     setQuery("");
+    // 外部导航揭示目标行时顺带收起桌面搜索框：清空后若还留着一条空搜索条，
+    // 被展开的面板会占掉列表高度、让「揭示」后的目标行仍需滚动才能看见。
+    setSearchOpen(false);
     setSelected(new Set());
     setSelectionAnchor(null);
     setMenu(null);
@@ -1951,6 +1969,144 @@ export function ThreadSidebar({
   const clearQuery = () => setQuery("");
 
   /**
+   * 桌面端放大镜按钮：已展开就收起（顺带清空，避免"看不见却还在过滤"），
+   * 未展开就展开并聚焦。
+   */
+  const toggleDesktopSearch = () => {
+    if (searchVisible) {
+      setQuery("");
+      setSearchOpen(false);
+    } else {
+      setSearchOpen(true);
+    }
+  };
+
+  /**
+   * Workspaces 标题行。桌面端固定在滚动容器之外（不随会话列表滚走），手机端放进
+   * 滚动容器里随列表滚。手机端不渲染放大镜按钮——那边的搜索框常驻展开，多一颗
+   * 开关只会让人以为它能把搜索收起来。
+   */
+  const workspacesHeader = (
+    <div
+      data-workspaces-header=""
+      className="flex items-center justify-between px-3 pt-2.5 pb-1"
+    >
+      <span className="text-xs font-medium text-fg-subtle select-none">
+        {t("sidebar.workspaces")}
+      </span>
+      <div className="flex items-center gap-0.5">
+        {!isMobile && (
+          <button
+            type="button"
+            data-sidebar-search-toggle=""
+            aria-label={t("sidebar.toggleSearch")}
+            aria-expanded={searchVisible}
+            title={t("sidebar.search")}
+            onClick={toggleDesktopSearch}
+            className={`flex size-7 items-center justify-center rounded-md transition-colors ${
+              searchVisible
+                ? "bg-raised text-fg"
+                : "text-fg-subtle hover:bg-raised/70 hover:text-fg"
+            }`}
+          >
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="size-3.5"
+              aria-hidden="true"
+            >
+              <circle cx="7.25" cy="7.25" r="4.5" />
+              <path d="m10.75 10.75 3 3" />
+            </svg>
+          </button>
+        )}
+        {/* 复用既有的 `onBrowse`（原生目录选择器）：不新增功能，只是把入口从
+            新建下拉里的「Browse…」提到标题行。 */}
+        <button
+          type="button"
+          data-sidebar-add-workspace=""
+          aria-label={t("sidebar.addWorkspace")}
+          title={t("sidebar.addWorkspace")}
+          onClick={onBrowse}
+          className="flex size-7 items-center justify-center rounded-md text-fg-subtle transition-colors hover:bg-raised/70 hover:text-fg"
+        >
+          <svg
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="size-3.5"
+            aria-hidden="true"
+          >
+            <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h2.8a1.25 1.25 0 0 1 .94.43l.76.87c.19.22.46.35.75.35h4.25A1.25 1.25 0 0 1 14 5.9v5.85A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" />
+            <path d="M8 6.8v3.6M6.2 8.6h3.6" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  );
+
+  const searchBar = (
+    <div className="px-2.5 pb-2">
+      {/* 按钮的定位父级必须是输入框自身这一层：外层 `pb-2` 会让 `top-1/2`
+          落在「输入框 + 8px 下留白」的中心，按钮因此在视觉上偏低 4px。 */}
+      <div className="relative">
+        {/* 放大镜只是装饰：`pointer-events-none` 让它不吃点击，点哪儿都能聚焦输入框。 */}
+        <svg
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-fg-faint"
+        >
+          <circle cx="7.25" cy="7.25" r="4.5" />
+          <path d="m10.75 10.75 3 3" />
+        </svg>
+        <input
+          ref={searchInputRef}
+          type="search"
+          aria-label={t("sidebar.search")}
+          placeholder={t("sidebar.searchPlaceholder")}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            // 两段式 Escape：有内容先清空（幂等，不做 IME 特判——输入法组合期按
+            // Esc 取消候选也不会损坏状态），已经是空的了才收起（仅桌面端）。
+            if (e.key === "Escape") {
+              if (query !== "") {
+                clearQuery();
+              } else if (!isMobile) {
+                setSearchOpen(false);
+              }
+            }
+          }}
+          className="thread-search-input w-full rounded-lg border border-line bg-surface py-1.5 pr-8 pl-7 text-sm text-fg placeholder:text-fg-faint focus:border-fg-subtle focus:outline-none"
+        />
+        {query !== "" && (
+          <button
+            type="button"
+            aria-label={t("sidebar.clearSearch")}
+            title={t("sidebar.clearSearch")}
+            onClick={clearQuery}
+            className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded px-1 text-fg-subtle hover:text-fg"
+          >
+            ×
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  /**
    * 渲染一个目录分组节点。`indent === 0` 是主根（顶层组头，功能齐全）；`indent === 1`
    * 是附属根小节（缩进一档，菜单只有「取消关联」）。
    *
@@ -2004,8 +2160,8 @@ export function ThreadSidebar({
           }}
           className={
             isChild
-              ? "flex items-center gap-1 px-2 py-1 text-base font-medium text-fg-subtle hover:bg-raised/50 focus:bg-raised/50 focus:outline-none"
-              : "flex items-center gap-1 px-2 py-1.5 text-base font-medium text-fg-subtle hover:bg-raised/50 focus:bg-raised/50 focus:outline-none"
+              ? "mx-1 flex items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] font-medium text-fg-subtle hover:bg-raised/60 focus:bg-raised/60 focus:outline-none"
+              : "mx-1 flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-fg-subtle hover:bg-raised/60 focus:bg-raised/60 focus:outline-none"
           }
         >
           <button
@@ -2018,6 +2174,23 @@ export function ThreadSidebar({
           >
             {isCollapsed ? "▸" : "▾"}
           </button>
+          {/* 工作区文件夹图标：对象是"目录"，用文件夹轮廓比任何文字前缀都直观。
+              附属根与缺失目录降一档到 `text-fg-faint`，与目录名的弱化口径一致。 */}
+          <svg
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            data-workspace-folder-icon=""
+            className={`size-3.5 shrink-0 ${
+              isChild || !g.exists ? "text-fg-faint" : "text-fg-subtle"
+            }`}
+          >
+            <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h2.8a1.25 1.25 0 0 1 .94.43l.76.87c.19.22.46.35.75.35h4.25A1.25 1.25 0 0 1 14 5.9v5.85A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" />
+          </svg>
           <div
             className={`min-w-0 flex-1 truncate ${
               isChild ? "text-fg-faint" : g.exists ? "text-fg-muted" : "text-fg-faint"
@@ -2309,38 +2482,6 @@ export function ThreadSidebar({
     </div>
   );
 
-  const searchBar = (
-    <div className="px-2 pb-2">
-      {/* 按钮的定位父级必须是输入框自身这一层：外层 `pb-2` 会让 `top-1/2`
-          落在「输入框 + 8px 下留白」的中心，按钮因此在视觉上偏低 4px。 */}
-      <div className="relative">
-        <input
-          type="search"
-          aria-label={t("sidebar.search")}
-          placeholder={t("sidebar.searchPlaceholder")}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            // 清空是幂等动作，不做 IME 特判：输入法组合期按 Esc 取消候选也不会损坏状态。
-            if (e.key === "Escape") clearQuery();
-          }}
-          className="thread-search-input w-full rounded-md border border-line bg-surface px-2 pr-8 py-1.5 text-sm text-fg placeholder:text-fg-faint focus:border-fg-subtle focus:outline-none"
-        />
-        {query !== "" && (
-          <button
-            type="button"
-            aria-label={t("sidebar.clearSearch")}
-            title={t("sidebar.clearSearch")}
-            onClick={clearQuery}
-            className="absolute top-1/2 right-3.5 -translate-y-1/2 rounded px-1 text-fg-subtle hover:text-fg"
-          >
-            ×
-          </button>
-        )}
-      </div>
-    </div>
-  );
-
   return (
     <aside
       {...(isMobile ? { ...longPress, "data-sidebar-longpress": "" } : {})}
@@ -2436,9 +2577,19 @@ export function ThreadSidebar({
           </Popover>
         </div>
       </div>
-      {!isMobile && searchBar}
+      {!isMobile && (
+        <>
+          {workspacesHeader}
+          {searchVisible && searchBar}
+        </>
+      )}
       <div ref={scrollRef} className="flex-1 overflow-y-auto">
-        {isMobile && searchBar}
+        {isMobile && (
+          <>
+            {workspacesHeader}
+            {searchBar}
+          </>
+        )}
         <div data-thread-list-content="" className="pr-4">
           {groupCount(groups) === 0 && !searching && (
             <p className="px-3 py-2 text-xs text-fg-faint">{t("sidebar.chooseDirectory")}</p>
