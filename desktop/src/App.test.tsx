@@ -12003,6 +12003,17 @@ describe("App home-page redesign", () => {
     await waitFor(() => expect(screen.queryByTestId("home-hero")).toBeNull());
     expect(document.querySelector('[data-composer-variant="chat"]')).not.toBeNull();
     expect(document.querySelector('[data-composer-variant="home"]')).toBeNull();
+
+    // chat 形态的输入区外层同样收在 768px 列里，且与首页不同、需要自己居中：
+    // 首页布局自带宽度的居中列，chat 分支是铺满的外壳，所以 `mx-auto` 只能加在这里。
+    const chatComposer = document.querySelector<HTMLElement>('[data-composer-variant="chat"]');
+    expect(chatComposer).not.toBeNull();
+    expect(document.querySelector('[data-composer-variant="home"]')).toBeNull();
+    const composerWrap = chatComposer!.parentElement;
+    expect(composerWrap).not.toBeNull();
+    expect(composerWrap!.className).toContain("mx-auto");
+    expect(composerWrap!.className).toContain("w-full");
+    expect(composerWrap!.className).toContain("max-w-3xl");
   });
 
   it("moves the detail panel toggle into the main top bar and keeps it toggling", async () => {
